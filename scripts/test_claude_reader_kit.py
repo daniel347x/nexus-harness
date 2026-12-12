@@ -504,9 +504,9 @@ def case_slow_and_abandoned(socket_path, packet, slow=16, abandoned=64):
 
 
 def populate(base):
-    """A store with a real fixture session's events, raw frames, rows and receipts (an in-process host and the
-    fixture CLI, torn down), plus an open escalation, a recovery and a quota check written through the Store.
-    Answers the facts the tests ask about."""
+    """A store with a real fixture session's receipts and raw files (an in-process host and the fixture CLI, torn
+    down), plus an open escalation, a recovery and a quota check written through the Store. Answers the facts the
+    tests ask about."""
     from test_claude_headless_host import send, setup, teardown, until as host_until
     from claude_headless.store import Store
 
@@ -531,11 +531,10 @@ def populate(base):
                                        'category': 'fixture', 'handler': 'retain', 'source_cursor': None,
                                        'message_uuids': [], 'detail': {}, 'task_acceptance': 'unjudged',
                                        'escalation': None}, key='inc-1')
-        store.event(sid, generation, 'incident', {'incident_id': 'inc-1', 'category': 'fixture'})
         store.put('recoveries', sid, {'recovery_id': 'rec-1', 'status': 'blocked', 'reason': 'fixture'},
                   key='rec-1')
         store.put('quota_checks', sid, {'check_id': 'q-1', 'state': 'fixture'}, key='q-1')
-        frames = [item['cursor'] for item in store.replay(sid=sid, limit=500)['events'] if item['stream']]
+        frames = [store.cursor(n) for n in range(1, 8)]  # conversation raw cursors are retired; the shape is enough
     finally:
         store.db.close()
     return {'root': root, 'execution_id': row['execution_id'], 'sid': sid, 'generation': row['generation'],

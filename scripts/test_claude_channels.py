@@ -45,11 +45,6 @@ def seen(session):
     return [json.loads(value) for value in complete.splitlines()]
 
 
-def events(session, kind=None):
-    return [dict(row) for row in session.store.db.execute('SELECT * FROM events WHERE sid=? ORDER BY seq',
-            (session.sid,)) if kind is None or row['kind'] == kind]
-
-
 async def launch(host, cwd):
     row = await host.launch(native_uuid=str(uuid.uuid4()), cwd=str(cwd), model='haiku', effort='low',
                             system_prompt='fixture')
@@ -187,21 +182,12 @@ def test_partial_utf8_checkpoint_fsync_and_stderr_extents(tmp_path, monkeypatch)
             await emit(session, raw[cut:], reply=False)
             await until(lambda: channels.stream_end(host.store, session.sid, 1, 'stdout') == start + len(raw))
             host.store.db.set_trace_callback(None)
-            indexed = [row for row in events(session, 'unknown_frame') if row['offset'] == start]
-            assert len(indexed) == 1 and indexed[0]['length'] == len(raw)
             assert session.store.path(session.sid, 1, 'stdout').read_bytes()[start:] == raw
             assert order
-            # Input-intent commits precede the output read in this trace; select the READ's writes/commit.
-            first_output = next(i for i, sql in enumerate(trace) if 'INSERT INTO events(' in sql and
-                                "'unknown_frame'" in sql)
-            assert order[0] <= first_output
-            assert next(i for i in range(first_output, len(trace)) if trace[i] == 'COMMIT') > first_output
-            assert not events(session, 'malformed_frame')
             err = b'error\x00\xff\r\n' * 15000
             await emit(session, err, stderr=True)
             await until(lambda: channels.stream_end(host.store, session.sid, 1, 'stderr') == len(err))
             assert host.store.path(session.sid, 1, 'stderr').read_bytes() == err
-            assert sum(row['length'] for row in events(session, 'stderr_bytes')) == len(err)
     asyncio.run(scenario())
 
 
@@ -211,9 +197,6 @@ def test_over_64_mib_frame_is_retained_not_parsed_or_duplicated(tmp_path):
             start = channels.stream_end(host.store, session.sid, 1, 'stdout')
             rid = session.control('fixture_oversize')['request_id']
             await until(lambda: (host.store.get('controls', session.sid, rid) or {}).get('status') == 'success')
-            row, = events(session, 'unsupported_frame')
-            size = len(b'{"type":"future","value":"') + 65 * 1024 * 1024 + len(b'"}\n')
-            assert (row['offset'], row['length']) == (start, size)
             path = host.store.path(session.sid, 1, 'stdout')
             with path.open('rb') as raw:
                 raw.seek(start)
@@ -254,11 +237,7 @@ def test_failed_read_rolls_back_decisions_stops_and_replays_from_checkpoint(tmp_
             responses = [frame for frame in seen(session) if frame.get('type') == 'control_response']
             assert len(responses) == 1 and responses[0]['response']['request_id'] == 'permission-cut'
             assert responses[0]['response']['response']['updatedInput'] == {'snow': '雪'}
-            assert len([row for row in events(session, 'native_frame') if row['offset'] == before]) == 1
             assert not [row for row in gap['raw_gaps'] if row['stream'] in ('stdout', 'stderr')]
-            assert not events(session, 'raw_resync_fragment')
-            assert not [row for row in events(session, 'raw_reconciliation_gap')
-                        if row['stream'] in ('stdout', 'stderr')]
     asyncio.run(scenario())
 
 
@@ -285,26 +264,24 @@ def test_storage_failure_in_eof_batch_retries_unterminated_tail_before_settling(
             start = channels.stream_end(host.store, session.sid, 1, 'stdout')
             await emit(session, raw, reply=False)
             await until(lambda: session.process.stdout.offset == start + len(raw))
-            event, failed = session.event, [False]
-            def fail_eof(kind, *args, **kwargs):
-                if kind == 'stdout_eof' and not failed[0]:
-                    failed[0] = True
+            update, failed = session.update, []
+            def fail_eof(**values):
+                if values.get('stdout_eof') and not failed:
+                    failed.append(True)
                     raise sqlite3.OperationalError('fixture EOF commit cut')
-                return event(kind, *args, **kwargs)
-            monkeypatch.setattr(session, 'event', fail_eof)
-            session.record['close_reason'] = 'manual'  # fixture cleanup is intentionally not crash recovery
+                return update(**values)
+            monkeypatch.setattr(session, 'update', fail_eof)
+            session.record['close_reason'] = 'manual'
             session.process.terminate()
             await until(lambda: bool(session.infrastructure_error))
             assert session.record['owner'] != 'gone' and not session.tasks[1].done()
             assert channels.stream_end(host.store, session.sid, 1, 'stdout') == start
-            assert not [row for row in events(session, 'unknown_frame') if row['offset'] == start]
-            monkeypatch.setattr(session, 'event', event)
+            monkeypatch.setattr(session, 'update', update)
             session.clear_infrastructure_error('EOF storage works again')
             await until(lambda: session.record.get('owner') == 'gone')
-            suffix = [row for row in events(session, 'unknown_frame') if row['offset'] == start]
-            assert len(suffix) == 1 and suffix[0]['length'] == len(raw)
-            assert len(events(session, 'stdout_eof')) == 1
-            assert not events(session, 'raw_resync_fragment')
+            assert channels.stream_end(host.store, session.sid, 1, 'stdout') == start + len(raw)
+            assert session.record.get('stdout_eof') is True
+            assert session.record.get('protocol_attention') is True
     asyncio.run(scenario())
 
 
@@ -353,7 +330,6 @@ def test_statvfs_zero_flip_and_automatic_release_only_its_sessions(tmp_path, mon
             assert session.infrastructure_error and session.process.paused
             assert not pipe.infrastructure_error and host.disk_full_sessions == {session.sid}
             host.channel_storage_tick()
-            assert len(events(session, 'incident')) == 1  # no repeated flip while full
             available[0] = 1  # no threshold above zero
             host.channel_storage_tick()
             assert not session.infrastructure_error and not session.process.paused and not host.disk_full_sessions
@@ -364,7 +340,6 @@ def test_statvfs_zero_flip_and_automatic_release_only_its_sessions(tmp_path, mon
             readback = [frame for frame in seen(session)
                         if frame.get('request', {}).get('subtype') == 'initialize'][-1]
             assert 'hooks' not in readback['request']
-            assert not events(session, 'recovery_continue')
     asyncio.run(scenario())
 
 
@@ -466,10 +441,6 @@ def test_unknown_exit_is_null_in_records_and_drains_with_no_owned_lock(tmp_path)
             await asyncio.wait_for(asyncio.gather(*session.tasks), 5)
             assert record['exit_code'] is None and record['exit_code_unknown'] is True
             assert record['owner'] == 'gone' and sid not in host.sessions
-            row, = events(session, 'process_exit')
-            assert json.loads(row['detail'])['exit_code_unknown'] is True
-            assert json.loads(row['detail'])['exit_code'] is None
-            assert len(events(session, 'unknown_frame')) == 1
             assert channels.stream_end(host.store, sid, 1, 'stderr') == len(b'late diagnostic')
         finally:
             host.store.db.close()

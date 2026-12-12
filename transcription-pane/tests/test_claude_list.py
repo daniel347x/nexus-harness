@@ -13,7 +13,7 @@ from unittest.mock import patch
 import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from claude_live import ClaudeFacade, LiveIndex, _ListRows
+from claude_live import ClaudeFacade, _ListRows
 from claude_reader import ClaudeReader, ReaderError
 from claude_headless import card_writer
 from claude_headless.catalog.rules import in_window, program_of

@@ -11,7 +11,7 @@ import pytest
 import claude_headless.host as host_module
 from claude_headless.host import Host
 from test_claude_headless_host import auth, builder, until
-from test_claude_rows_backfill import close
+from test_claude_headless_host import close
 
 
 PROOF = {'pid': 123, 'start_ticks': '7', 'boot_id': 'fake-boot'}

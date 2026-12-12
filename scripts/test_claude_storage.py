@@ -77,7 +77,6 @@ def test_one_read_is_one_transaction_after_its_raw_bytes_are_fsynced(tmp_path, m
         trace, order = [], []
         host.store.db.set_trace_callback(trace.append)
         real_append = host.store.append_bytes
-
         def append(*args):
             offset = real_append(*args)
             order.append(('raw fsynced', len(trace)))
@@ -87,103 +86,98 @@ def test_one_read_is_one_transaction_after_its_raw_bytes_are_fsynced(tmp_path, m
             frames = _stream_frames(12)
             await _read(process, b''.join(frames))
             commits = [i for i, sql in enumerate(trace) if sql == 'COMMIT']
-            record_writes = [sql for sql in trace if sql.startswith('INSERT INTO sessions')]
-            assert len(commits) == 1 and len(record_writes) == 1  # twelve frames, one transaction, one record write
-            assert order == [('raw fsynced', order[0][1])] and order[0][1] < commits[0]  # bytes before the index
-            rows = host.store.db.execute("SELECT offset, length FROM events WHERE kind='native_frame' ORDER BY seq")
-            assert [tuple(r) for r in rows] == [(sum(map(len, frames[:i])), len(f)) for i, f in enumerate(frames)]
+            assert len(commits) == 1
+            assert len([sql for sql in trace if sql.startswith('INSERT INTO sessions')]) == 1
+            assert len(order) == 1 and order[0][1] < commits[0]
+            assert host.store.db.execute(
+                "SELECT end FROM stream_ends WHERE sid=? AND generation=1 AND stream='stdout'",
+                (session.sid,)).fetchone()[0] == sum(map(len, frames))
             assert host.store.get('sessions', session.sid)['last_activity_at'] == session.record['last_activity_at']
-            # A frame split across two reads is indexed by the read that completes it, once.
             trace.clear()
             tail = _stream_frames(1)[0]
             await _read(process, tail[:10])
             await _read(process, tail[10:])
             assert trace.count('COMMIT') == 2
-            assert host.store.db.execute("SELECT COUNT(*) FROM events WHERE kind='native_frame'").fetchone()[0] == 13
+            assert host.store.db.execute(
+                "SELECT end FROM stream_ends WHERE sid=? AND generation=1 AND stream='stdout'",
+                (session.sid,)).fetchone()[0] == sum(map(len, frames)) + len(tail)
         finally:
             process.stdout.feed_eof()
             await task
             host.store.db.close()
+            os.close(host.host_lock)
     asyncio.run(scenario())
 
 
-def test_a_failure_inside_a_read_rolls_it_back_whole_and_no_cursor_is_ever_reused(tmp_path, monkeypatch):
+def test_a_failure_inside_a_read_rolls_back_its_direct_control_projection(tmp_path, monkeypatch):
     async def scenario():
         host, session, process, task = await _fed_session(tmp_path)
         try:
-            await _read(process, b''.join(_stream_frames(2)))
-            committed = host.store.db.execute('SELECT MAX(seq) FROM events').fetchone()[0]
-            real_event, handed = host.store.event, []
-
-            def event(sid, generation, kind, *args, **kwargs):
-                if kind == 'native_frame' and len(handed) == 2:
+            initial = b''.join(_stream_frames(2))
+            await _read(process, initial)
+            frame, seen = session.frame, []
+            def failing(data, *args, **kwargs):
+                if len(seen) == 2:
                     raise sqlite3.OperationalError('disk I/O error (fixture)')
-                cursor = real_event(sid, generation, kind, *args, **kwargs)
-                if kind == 'native_frame':
-                    handed.append(cursor)
-                return cursor
-            monkeypatch.setattr(host.store, 'event', event)
-            frames = _stream_frames(4)
-            await _read(process, b''.join(frames))
-            monkeypatch.setattr(host.store, 'event', real_event)
-            # Nothing of that read is indexed (only the failure's own incident is journaled), and the session
-            # declares the failure.
-            after = host.store.db.execute('SELECT seq, kind FROM events WHERE seq>?', (committed,)).fetchall()
-            assert [row['kind'] for row in after] == ['incident']
+                frame(data, *args, **kwargs)
+                seen.append(session.frame_ref['cursor'])
+            monkeypatch.setattr(session, 'frame', failing)
+            frames = b''.join(_stream_frames(4))
+            await _read(process, frames)
+            monkeypatch.setattr(session, 'frame', frame)
             assert session.infrastructure_error == 'OperationalError' and session.stdout_broken
-            stdout = host.store.path(session.sid, 1, 'stdout').read_bytes()
-            assert stdout.endswith(b''.join(frames))  # the raw bytes were retained (fsynced first)
-            # Cursors handed out inside the rolled-back read never name another event later.
-            assert len(handed) == 2 and all(int(c.split(':')[1]) > committed for c in handed)
-            assert after[0]['seq'] > max(int(c.split(':')[1]) for c in handed)
+            assert host.store.db.execute(
+                "SELECT end FROM stream_ends WHERE sid=? AND generation=1 AND stream='stdout'",
+                (session.sid,)).fetchone()[0] == len(initial)
+            assert host.store.path(session.sid, 1, 'stdout').read_bytes() == initial + frames
             gap = session.clear_infrastructure_error('storage works again (fixture)')
-            later = host.store.event(session.sid, 1, 'fixture_after_gap')
-            assert int(later.split(':')[1]) > max(int(c.split(':')[1]) for c in handed)
-            assert gap['raw_gaps'] == [{'stream': 'stdout', 'offset': len(stdout) - len(b''.join(frames)),
-                                        'length': len(b''.join(frames))}]
-            await _read(process, _stream_frames(1)[0])  # parses on at the next frame boundary
-            assert host.store.db.execute("SELECT COUNT(*) FROM events WHERE kind='native_frame'").fetchone()[0] == 3
+            assert gap['raw_gaps'] == [{'stream': 'stdout', 'offset': len(initial), 'length': len(frames)}]
+            tail = _stream_frames(1)[0]
+            await _read(process, tail)
+            assert host.store.db.execute(
+                "SELECT end FROM stream_ends WHERE sid=? AND generation=1 AND stream='stdout'",
+                (session.sid,)).fetchone()[0] == len(initial + frames + tail)
+            assert session.frame_ref['cursor'] not in seen
         finally:
             process.stdout.feed_eof()
             await task
             host.store.db.close()
+            os.close(host.host_lock)
     asyncio.run(scenario())
 
 
 def test_after_a_rolled_back_read_memory_matches_the_store_again(tmp_path, monkeypatch):
-    """Nothing a rolled-back read set outlives it: no escalation key without its incident, no input marked answered
-    whose receipt says otherwise (it stays pending for release_input, as the gap contract says)."""
     async def scenario():
         host, session, process, task = await _fed_session(tmp_path)
         try:
             mid = str(uuid.uuid4())
             host.store.put('receipts', session.sid, {'message_uuid': mid, 'submitted': 'x', 'original': 'x',
-                                                    'status': 'acknowledged', 'completed': False, 'results': []}, mid)
+                'status': 'acknowledged', 'completed': False, 'results': []}, mid)
             session.pending.add(mid)
             session.update(pending_message_uuids=[mid])
-            real_event = host.store.event
-
-            def event(sid, generation, kind, *args, **kwargs):
-                if kind == 'unknown_system_subtype':
+            frame = session.frame
+            def failing(data, *args, **kwargs):
+                if data is not None and b'fixture_unknown' in data:
                     raise sqlite3.OperationalError('disk I/O error (fixture)')
-                return real_event(sid, generation, kind, *args, **kwargs)
-            monkeypatch.setattr(host.store, 'event', event)
+                return frame(data, *args, **kwargs)
+            monkeypatch.setattr(session, 'frame', failing)
             await _read(process, b''.join([
                 _line({'type': 'result', 'uuid': 'r', 'subtype': 'success', 'is_error': False,
                        'user_message_uuid': mid, 'result': 'answered'}),
-                _line({'type': 'system', 'subtype': 'init', 'apiKeySource': 'ANTHROPIC_API_KEY'}),  # an alert
-                _line({'type': 'system', 'subtype': 'fixture_unknown'})]))                            # fails here
-            monkeypatch.setattr(host.store, 'event', real_event)
+                _line({'type': 'system', 'subtype': 'init', 'apiKeySource': 'ANTHROPIC_API_KEY'}),
+                _line({'type': 'system', 'subtype': 'fixture_unknown'})]))
             assert session.infrastructure_error == 'OperationalError'
             assert mid in session.pending and session.record['pending_message_uuids'] == [mid]
             assert not session.record.get('financial_route_attention') and not session.record.get('last_result_cursor')
-            for key in session.record['pending_escalations']:  # only the failure's own, committed incident
-                assert host.store.incident(session.sid, key)['category'] == 'infrastructure_error'
             assert not host.store.get('receipts', session.sid, mid)['completed']
+            assert not host.store.db.execute('SELECT 1 FROM results WHERE sid=?', (session.sid,)).fetchone()
+            for key in session.record['pending_escalations']:
+                assert host.store.incident(session.sid, key)['category'] == 'infrastructure_error'
         finally:
             process.stdout.feed_eof()
             await task
             host.store.db.close()
+            os.close(host.host_lock)
     asyncio.run(scenario())
 
 
@@ -204,9 +198,8 @@ def test_batch_reads_see_their_own_deferred_record_and_nest(tmp_path):
     with pytest.raises(RuntimeError):
         with store.batch():
             store.put('sessions', 's', {'native_uuid': 's', 'n': 4})
-            store.event('s', 1, 'fixture')
             raise RuntimeError('fixture')
-    assert store.get('sessions', 's')['n'] == 3 and not store.db.execute("SELECT 1 FROM events").fetchone()
+    assert store.get('sessions', 's')['n'] == 3
     store.db.close()
 
 
@@ -217,9 +210,7 @@ def test_result_copies_are_rows_of_their_own_and_duplicates_are_still_caught(tmp
             wake = _line({'type': 'result', 'uuid': 'wake-1', 'subtype': 'success', 'is_error': False,
                           'origin': {'kind': 'task-notification'}, 'result': 'the worker is done.'})
             await _read(process, wake)
-            await _read(process, wake)  # the same native result again
-            kinds = [r[0] for r in host.store.db.execute('SELECT kind FROM events ORDER BY seq')]
-            assert kinds.count('result_duplicate') == 1
+            await _read(process, wake)  # the same native result again, caught by the result identity
             assert 'synthetic_results' not in session.record and 'result_identities' not in session.record
             assert 'synthetic_results' not in host.store.get('sessions', session.sid)
             state = await host.dispatch({'method': 'state', 'params': {'execution_id': session.record['execution_id']}})
@@ -239,7 +230,6 @@ def test_old_records_are_migrated_once_on_open(tmp_path, capfd):
     root = tmp_path / 'state'
     store = Store(root)
     sid = str(uuid.uuid4())
-    store.event(sid, 1, 'fixture')
     legacy = {'native_uuid': sid, 'execution_id': 'cc-' + sid, 'generation': 1, 'last_result_cursor': f'{store.identity}:9',
               'result_identities': ['a' * 64, 'b' * 64],
               'synthetic_results': [{'cursor': f'{store.identity}:5', 'result': 'older'},
@@ -247,7 +237,7 @@ def test_old_records_are_migrated_once_on_open(tmp_path, capfd):
     store.put('sessions', sid, legacy)
     store.put('sessions', 'unreadable', {'native_uuid': 'unreadable'})
     store.db.execute("UPDATE sessions SET record='{not json' || '\"result_identities\"' WHERE sid='unreadable'")
-    store.db.execute('DROP INDEX events_by_session')
+    store.db.execute("DELETE FROM meta WHERE key='migration_unit2_scanned'")  # a pre-line-E store: the scan has not run
     store.db.commit()
     store.db.close()
     capfd.readouterr()
@@ -260,10 +250,6 @@ def test_old_records_are_migrated_once_on_open(tmp_path, capfd):
     assert reopened.last_background_result(sid)['result'] == 'newest wake-up'
     assert oc_claude._wake_result({**record, 'last_synthetic_result': reopened.last_background_result(sid)})
     assert json.loads(reopened.db.execute("SELECT value FROM meta WHERE key='migration_unit2'").fetchone()[0])
-    plan = ' '.join(str(tuple(r)) for r in reopened.db.execute(
-        'EXPLAIN QUERY PLAN SELECT COALESCE(MAX(offset+length),0) FROM events WHERE sid=? AND generation=? '
-        'AND stream=?', (sid, 1, 'stdout')))
-    assert 'events_by_session' in plan  # startup gap checks no longer walk every session's events
     reopened.db.close()
     capfd.readouterr()
     Store(root).db.close()
@@ -284,9 +270,6 @@ def test_an_ended_session_is_released_and_everything_reads_its_stored_record(tmp
             state = await host.dispatch({'method': 'state', 'params': {'execution_id': eid}})
             assert state['owner'] == 'gone' and state['state'] == 'exited' and state['generation'] == 1
             assert eid in [r['execution_id'] for r in await host.dispatch({'method': 'list', 'params': {}})]
-            page = await host.dispatch({'method': 'replay', 'params': {'execution_id': eid, 'limit': 500}})
-            frame = next(e for e in page['events'] if e['kind'] == 'native_frame')
-            assert (await host.dispatch({'method': 'raw', 'params': {'cursor': frame['cursor']}}))['total'] > 0
             assert (await host.dispatch({'method': 'receipt', 'params': {'execution_id': eid,
                                                                          'message_uuid': mid}}))['completed']
             released = await host.dispatch({'method': 'release_input', 'params': {'execution_id': eid,
@@ -315,70 +298,6 @@ def _assistant_frames():
 
 
 
-def test_stream_ends_follow_offsets_in_the_event_transaction_and_after_restart(tmp_path):
-    root = tmp_path / 'state'
-    store = Store(root)
-    try:
-        trace = []
-        store.db.set_trace_callback(trace.append)
-        with store.batch():
-            store.event('s', 1, 'fixture', stream='stdout', offset=0, length=12)
-            store.event('s', 1, 'fixture', stream='stdout', offset=2, length=3)  # never decrease an end
-            store.event('s', 1, 'fixture', stream='stderr', offset=0, length=7)
-            store.event('s', 2, 'fixture', stream='stdout', offset=0, length=4)
-            store.event('other', 1, 'fixture', stream='stdout', offset=0, length=9)
-            store.event('s', 1, 'fixture_without_bytes')
-        assert trace.count('COMMIT') == 1
-        expected = [('other', 1, 'stdout', 9), ('s', 1, 'stderr', 7),
-                    ('s', 1, 'stdout', 12), ('s', 2, 'stdout', 4)]
-        ends = lambda: [tuple(row) for row in store.db.execute('SELECT * FROM stream_ends ORDER BY 1,2,3')]
-        assert ends() == expected
-        before = store.db.execute('SELECT COUNT(*) FROM events').fetchone()[0]
-        with pytest.raises(RuntimeError, match='rollback'):
-            with store.batch():
-                store.event('s', 1, 'fixture', stream='stdout', offset=12, length=30)
-                store.event('new', 1, 'fixture', stream='stdin', offset=0, length=99)
-                raise RuntimeError('rollback')
-        assert ends() == expected
-        assert store.db.execute('SELECT COUNT(*) FROM events').fetchone()[0] == before
-        # An ordinary later append also exercises the seq_floor path after rollback.
-        store.event('s', 1, 'fixture_after_rollback')
-        store.db.close()
-        store = Store(root)
-        assert ends() == expected
-        actual = [tuple(row) for row in store.db.execute(
-            'SELECT sid,generation,stream,MAX(offset+length) FROM events '
-            'WHERE offset IS NOT NULL AND length IS NOT NULL GROUP BY sid,generation,stream ORDER BY 1,2,3')]
-        assert ends() == actual
-    finally:
-        store.db.close()
-
-
-def test_stream_ends_keep_evidence_and_extend_on_append_after_an_older_writer(tmp_path):
-    root = tmp_path / 'state'
-    store = Store(root)
-    store.event('s', 1, 'fixture', stream='stdout', offset=0, length=12)
-    store.db.close()
-    store = Store(root)
-    assert store.db.execute('SELECT end FROM stream_ends').fetchone()[0] == 12
-    store.db.close()
-    # A pre-U4.1 Store knows nothing about the new table or its event watermark.
-    with sqlite3.connect(root / 'host.sqlite3') as old:
-        old.execute('INSERT INTO events(sid,generation,kind,detail,stream,offset,length) VALUES (?,?,?,?,?,?,?)',
-                    ('s', 1, 'old_writer', '{}', 'stdout', 12, 8))
-    store = Store(root)
-    try:
-        # The retired stream_ends_through invalidation no longer drops the cache: evidence is kept untouched and the
-        # cached end stays until a later append extends it.
-        assert store.db.execute('SELECT end FROM stream_ends').fetchone()[0] == 12
-        assert store.db.execute('SELECT MAX(offset+length) FROM events WHERE sid=?', ('s',)).fetchone()[0] == 20
-        assert store.db.execute('SELECT COUNT(*) FROM events').fetchone()[0] == 2  # evidence was not invalidated
-        store.event('s', 1, 'fixture', stream='stdout', offset=20, length=3)
-        assert store.db.execute('SELECT end FROM stream_ends').fetchone()[0] == 23
-    finally:
-        store.db.close()
-
-
 def test_every_startup_event_read_uses_one_sid_index_range_or_the_event_primary_key(tmp_path, monkeypatch):
     root = tmp_path / 'state'
     sid = str(uuid.uuid4())
@@ -386,7 +305,6 @@ def test_every_startup_event_read_uses_one_sid_index_range_or_the_event_primary_
     private_dir(root / sid / 'g000001')
     store.put('sessions', sid, {'native_uuid': sid, 'execution_id': 'cc-' + sid, 'generation': 1})
     store.append_bytes(sid, 1, 'stdout', b'abc')
-    store.event(sid, 1, 'fixture', stream='stdout', offset=0, length=3)
     # The startup transfer already settled this checkpoint; a settled start needs no event re-derivation.
     store.db.commit()
     store.db.close()

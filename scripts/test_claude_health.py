@@ -6,7 +6,7 @@ import tempfile
 
 import pytest
 
-from test_claude_rows_backfill import close, host_at
+from test_claude_headless_host import close, host_at
 
 
 def test_health_load_is_additive_and_uses_existing_bound_receipt_instant(tmp_path):
@@ -21,10 +21,9 @@ def test_health_load_is_additive_and_uses_existing_bound_receipt_instant(tmp_pat
                 before = await host.dispatch({'method': 'health'})
                 assert before['load']['startup']['bound_at'] is None
                 load = (await host.dispatch({'method': 'health'}))['load']
-                assert set(load) == {'loop_lag_ms_max_60s', 'rows_behind_sets', 'rows_behind_events',
-                                     'startup', 'wal_bytes', 'free_bytes', 'sessions_held', 'sessions_running'}
+                assert set(load) == {'loop_lag_ms_max_60s', 'startup', 'wal_bytes', 'free_bytes',
+                                     'sessions_held', 'sessions_running'}
                 assert load['sessions_held'] == load['sessions_running'] == 0   # nothing launched in this fixture
-                assert load['rows_behind_sets'] in (None, 0) and load['rows_behind_events'] in (None, 0)  # unknown or none queued
                 assert before['load']['loop_lag_ms_max_60s'] == 0
                 serving = asyncio.create_task(host.serve())
                 await until(lambda: host.start_receipt.get('phase') == 'bound')
@@ -54,11 +53,10 @@ def test_startup_names_first_stream_end_seed_and_ordinary_second_start(tmp_path)
     host = host_at(tmp_path)
     try:
         record = ended(host, owner='unknown', state='ownership_unknown')  # unproved: startup walks it
-        host.store.event(record['native_uuid'], 1, 'ignored')
         close(host)
         host = host_at(tmp_path)
         first = host.load_health()['startup']
-        assert first['stream_ends_seeded'] == 3  # stdout/stderr/stdin, each in the reconstruct transaction.
+        assert first['stream_ends_seeded'] == 0  # reconstruction no longer invents stream ends without bytes
         assert (first['reconstructed'], first['finished_skipped']) == (1, 0)
         assert first['bound_at'] is None
         close(host)
@@ -116,7 +114,5 @@ def test_serve_owns_and_cancels_the_single_lag_ticker_at_shutdown(tmp_path):
                 await asyncio.gather(serving, return_exceptions=True)
                 assert host.loop_lag_task.cancelled()
                 assert host.supervisor_task.done()
-                # The inline rows-backfill worker is retired in file mode; when absent there is nothing to cancel.
-                assert host.rows_backfill_task is None or host.rows_backfill_task.done()
                 close(host)
     asyncio.run(scenario())

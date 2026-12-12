@@ -37,6 +37,16 @@ async def until(predicate):
     await asyncio.wait_for(poll(), 30)  # fixture budget only
 
 
+def host_at(path):
+    """An unserved Host on a private state root, for fixtures that drive the store directly."""
+    return Host(path / 'state', path / 'host.sock', builder, auth)
+
+
+def close(host):
+    host.store.db.close()
+    os.close(host.host_lock)
+
+
 async def setup(tmp_path, launch_builder=builder):
     host = Host(tmp_path / 'state', tmp_path / 'host.sock', launch_builder=launch_builder, auth_check=auth)
     serving = asyncio.create_task(host.serve())
@@ -199,11 +209,6 @@ def test_root_search_is_denied_with_its_message_and_recorded(tmp_path):
             written = [json.loads(line) for line in host.store.path(session.sid, 1, 'stdin').read_bytes().splitlines()]
             assert {r['response']['request_id']: r['response']['response']['behavior'] for r in written
                     if r['type'] == 'control_response'} == {'root-search': 'deny', 'subfolder-search': 'allow'}
-            decisions = {e['detail']['request_id']: e['detail'] for e in host.store.replay(limit=500)['events']
-                         if e['kind'] == 'permission_decision'}
-            assert decisions['root-search']['behavior'] == 'deny'
-            assert decisions['root-search']['root_search'] == refusal
-            assert 'root_search' not in decisions['subfolder-search']
         finally:
             await teardown(host, serving)
     asyncio.run(scenario())
@@ -270,9 +275,6 @@ def test_hook_judges_a_session_launched_in_a_repository_root(tmp_path):
             assert answers['in-sub'] == {} and answers['not-ours'] == {}  # every callback answered at once
             assert set(answers) == {'at-root', 'in-sub', 'glob-root', 'not-ours'}
             assert not session.record['pending_native_requests']
-            decisions = {e['detail']['request_id']: e['detail'] for e in host.store.replay(limit=500)['events']
-                         if e['kind'] == 'hook_decision'}
-            assert decisions['at-root']['root_search'] == denied['root_search']
             # A duplicate callback replays the stored answer.
             feed(host, session, hook_frame('at-root', 'Bash', {'command': 'grep -rn foo .'}, str(repo)))
             await until(lambda: session.writes.empty())
@@ -386,12 +388,6 @@ def main_tool_use(tool_id, tool, tool_input, parent=None):
 def main_tool_result(tool_id, is_error=False, parent=None):
     return {'type': 'user', 'parent_tool_use_id': parent, 'message': {'role': 'user', 'content': [
         {'type': 'tool_result', 'tool_use_id': tool_id, 'content': 'out', **({'is_error': True} if is_error else {})}]}}
-
-
-def journal_incidents(store, sid):
-    """The incident notices journaled for one session, oldest first (attention ones also persist an escalation)."""
-    return [json.loads(row[0]) for row in store.db.execute(
-        "SELECT detail FROM events WHERE sid=? AND kind='incident' ORDER BY seq", (sid,))]
 
 
 def witness_incidents(host, session):
@@ -524,15 +520,10 @@ def test_malformed_unknown_split_utf8_stderr_and_exact_raw(tmp_path):
         try:
             mid, _ = await send(client, row, 'raw')
             await until(lambda: host.store.get('receipts', session.sid, mid)['completed'])
-            page = await client.acall('replay', execution_id=row['execution_id'], limit=500)
-            kinds = [r['kind'] for r in page['events']]
-            assert kinds.count('malformed_frame') == 2
-            assert 'unknown_frame' in kinds and 'unsupported_control_request' in kinds
+            stdout = host.store.path(session.sid, 1, 'stdout').read_bytes()
+            assert '{"type":"future_kind","value":"雪"}'.encode() in stdout
             assert session._permission_decision('after-malformed')['behavior'] == 'allow'
             assert host.store.path(session.sid, 1, 'stderr').read_bytes() == b'e' * (2*1024*1024)
-            unknown = next(r for r in page['events'] if r['kind'] == 'unknown_frame')
-            raw = await client.acall('raw', cursor=unknown['cursor'])
-            assert base64.b64decode(raw['base64']) == '{"type":"future_kind","value":"雪"}\n'.encode()
             receipt = host.store.get('receipts', session.sid, mid)
             assert receipt['tool_errors'][0]['tool_use_id'] == 'tool-snapshot'
         finally:
@@ -540,136 +531,17 @@ def test_malformed_unknown_split_utf8_stderr_and_exact_raw(tmp_path):
     asyncio.run(scenario())
 
 
-@pytest.mark.parametrize('mode,size,kind', [('large', 33, 'unknown_frame'), ('oversize', 65, 'unsupported_frame')])
-def test_multi_megabyte_frames_no_sdk_cap_and_paged_raw(tmp_path, mode, size, kind):
+@pytest.mark.parametrize('mode,size', [('large', 33), ('oversize', 65)])
+def test_multi_megabyte_frames_no_sdk_cap(tmp_path, mode, size):
     async def scenario():
         host, serving, client, row, session = await setup(tmp_path)
         try:
             mid, _ = await send(client, row, mode)
             await until(lambda: host.store.get('receipts', session.sid, mid)['completed'])
-            page = host.store.replay(sid=session.sid, limit=500)
-            large = next(r for r in page['events'] if r['kind'] == kind)
-            assert large['length'] > size*1024*1024
-            with host.store.path(session.sid, 1, 'stdout').open('rb') as f:
-                f.seek(large['offset'])
-                raw = f.read(large['length'])
-            assert json.loads(raw)['value'] == 'x' * (size*1024*1024)
+            # The raw frame is retained whole on disk; no conversation replay or paged raw verb is needed to prove it.
+            stdout = host.store.path(session.sid, 1, 'stdout').read_bytes()
+            assert b'"value":"' + b'x' * (size * 1024 * 1024) + b'"' in stdout
             assert session._permission_decision('after-large')['behavior'] == 'allow'
-            output = bytearray()
-            start = 0
-            while True:
-                piece = await client.acall('raw', cursor=large['cursor'], start=start, length=4*1024*1024)
-                output.extend(base64.b64decode(piece['base64']))
-                if not piece['has_more']:
-                    break
-                start = piece['next_start']
-            assert output == raw
-        finally:
-            await teardown(host, serving)
-    asyncio.run(scenario())
-
-
-@pytest.fixture
-def raw_frames_store(tmp_path):
-    store = Store(tmp_path / 'frames')
-    sid = str(uuid.uuid4())
-    private_dir(store.root / sid / 'g000001')
-    try:
-        yield store, sid
-    finally:
-        store.db.close()
-
-
-def retain_raw_frame(store, sid, data, stream='stdout'):
-    offset = store.append_bytes(sid, 1, stream, data)
-    return store.event(sid, 1, 'unknown_frame', stream=stream, offset=offset, length=len(data))
-
-
-def test_raw_frames_exact_whole_bytes_one_head_query_and_one_open_per_stream(raw_frames_store, monkeypatch):
-    store, sid = raw_frames_store
-    originals = [b'{ "unknown" : "snow\xe9\x9b\xaa" }\r\n', b'malformed\xff\n', b'stderr\x00\r\n']
-    cursors = [retain_raw_frame(store, sid, data, 'stderr' if n == 2 else 'stdout')
-               for n, data in enumerate(originals)]
-    statements, opens = [], []
-    store.db.set_trace_callback(statements.append)
-    original_open = Path.open
-    def counted_open(path, *args, **kwargs):
-        opens.append(path)
-        return original_open(path, *args, **kwargs)
-    with monkeypatch.context() as change:
-        change.setattr(Path, 'open', counted_open)
-        result = store.raw_frames(cursors)
-    store.db.set_trace_callback(None)
-    # One head query: the allocation high-water event_head reads sqlite_sequence ([ap:DFA71G] §6.3), never MAX(seq).
-    assert sum('sqlite_sequence' in sql for sql in statements) == 1
-    assert not any('MAX(seq)' in sql for sql in statements)
-    assert len(opens) == len(set(opens)) == 2
-    assert not result['remaining'] and not result['skipped']
-    for cursor, data in zip(cursors, originals):
-        frame = result['frames'][cursor]
-        assert frame['total'] == len(data)
-        assert base64.b64decode(frame['base64'], validate=True) == data
-        assert frame['base64'] == store.raw(cursor)['base64']
-    assert not any(sql.startswith(('INSERT', 'UPDATE', 'DELETE', 'BEGIN')) for sql in statements)
-
-
-def test_raw_frames_budget_remaining_and_cursor_cap_continue_without_loss(raw_frames_store):
-    store, sid = raw_frames_store
-    cursors = [retain_raw_frame(store, sid, data) for data in (b'abc', b'defg', b'hijkl', b'mn')]
-    found, pending = {}, cursors
-    while pending:
-        page = store.raw_frames(pending, budget=7)
-        assert not page['skipped']
-        assert sum(f['total'] for f in page['frames'].values()) <= 7
-        assert len(page['remaining']) < len(pending)
-        found.update(page['frames'])
-        pending = page['remaining']
-    assert list(found) == cursors
-    # The per-call cursor cap also has a continuation, not a first-N history limit.
-    many = [store.event(sid, 1, 'metadata') for _ in range(1002)]
-    first = store.raw_frames(many)
-    assert len(first['skipped']) == 1000 and first['remaining'] == many[1000:]
-    second = store.raw_frames(first['remaining'])
-    assert len(second['skipped']) == 2 and not second['remaining']
-
-
-def test_raw_frames_skips_oversize_invalid_foreign_no_raw_and_short_reads(raw_frames_store):
-    store, sid = raw_frames_store
-    large = retain_raw_frame(store, sid, b'x' * (16*1024*1024))
-    normal = retain_raw_frame(store, sid, b'exact\r\n')
-    short = store.event(sid, 1, 'native_frame', stream='stdout', offset=16*1024*1024+7, length=5)
-    no_raw = store.event(sid, 1, 'metadata')
-    cursors = [large, normal, short, no_raw, 'invalid', 'foreign:1', store.cursor(999999)]
-    page = store.raw_frames(cursors, budget=99*1024*1024)  # max 4 MiB still applies
-    assert set(page['frames']) == {normal} and not page['remaining']
-    assert {s['cursor']: s['reason'] for s in page['skipped']} == {
-        large: 'oversize', short: 'short-read', no_raw: 'no-raw', 'invalid': 'invalid-cursor',
-        'foreign:1': 'foreign-cursor', store.cursor(999999): 'invalid-cursor'}
-    output, start = bytearray(), 0
-    while True:
-        piece = store.raw(large, start=start, length=4*1024*1024)
-        output.extend(base64.b64decode(piece['base64']))
-        if not piece['has_more']:
-            break
-        start = piece['next_start']
-    assert output == b'x' * (16*1024*1024)  # a skipped frame is still fully readable
-    with pytest.raises(OSError, match='missing bytes'):
-        store.raw(short)
-
-
-def test_raw_frames_health_and_dispatch_preserve_unknown_frame_bytes(tmp_path):
-    async def scenario():
-        host, serving, client, row, session = await setup(tmp_path)
-        try:
-            mid, _ = await send(client, row, 'raw')
-            await until(lambda: host.store.get('receipts', session.sid, mid)['completed'])
-            assert 'raw_frames' in (await client.acall('health'))['implemented']
-            replay = await client.acall('replay', execution_id=row['execution_id'], limit=500)
-            unknown = next(e for e in replay['events'] if e['kind'] == 'unknown_frame')
-            page = await client.acall('raw_frames', cursors=[unknown['cursor'], 'foreign:1'])
-            raw = await client.acall('raw', cursor=unknown['cursor'])
-            assert page == {'frames': {unknown['cursor']: {'base64': raw['base64'], 'total': raw['total']}},
-                            'remaining': [], 'skipped': [{'cursor': 'foreign:1', 'reason': 'foreign-cursor'}]}
         finally:
             await teardown(host, serving)
     asyncio.run(scenario())
@@ -701,41 +573,6 @@ def test_idle_busy_generation_duplicate_owners_and_no_viewer_dependency(tmp_path
     asyncio.run(scenario())
 
 
-def test_replay_reconnect_slow_reader_and_foreign_cursor(tmp_path):
-    async def scenario():
-        host, serving, client, row, session = await setup(tmp_path)
-        try:
-            first = await client.acall('replay', execution_id=row['execution_id'], limit=3)
-            assert (await client.acall('replay', execution_id=None))['events']
-            cursor = first['cursor']
-            mid, _ = await send(client, row, 'raw')
-            # Client deliberately does not read live pages until the whole turn has finished.
-            await until(lambda: host.store.get('receipts', session.sid, mid)['completed'])
-            events = []
-            while True:
-                page = await client.acall('replay', execution_id=row['execution_id'], cursor=cursor, limit=2)
-                events.extend(page['events'])
-                cursor = page['cursor']
-                if not page['has_more']:
-                    break
-            assert len({e['cursor'] for e in events}) == len(events)
-            assert any(e['kind'] == 'malformed_frame' for e in events)
-            assert not (await client.acall('replay', cursor=cursor, execution_id=row['execution_id']))['events']
-            with pytest.raises(HostError, match='foreign'):
-                await client.acall('replay', cursor='foreign:1')
-            with pytest.raises(HostError, match='gap'):
-                await client.acall('replay', cursor=host.store.cursor(999999))
-            for incident_id in list(session.record.get('pending_escalations', [])):
-                await client.acall('resolve_incident', execution_id=row['execution_id'],
-                    incident_id=incident_id, disposition='Fixture operator inspected unknown dialog; next turn authorized')
-            second, _ = await send(client, row, 'after disconnect')
-            await until(lambda: host.store.get('receipts', session.sid, second)['completed'])
-            assert session.process.returncode is None
-        finally:
-            await teardown(host, serving)
-    asyncio.run(scenario())
-
-
 def test_exit_zero_uncertain_receipt_durable_reopen_and_resume(tmp_path):
     async def scenario():
         host, serving, client, row, session = await setup(tmp_path)
@@ -744,7 +581,7 @@ def test_exit_zero_uncertain_receipt_durable_reopen_and_resume(tmp_path):
         await until(lambda: session.record.get('owner') == 'gone')
         receipt = host.store.get('receipts', sid, mid)
         assert receipt['status'] == 'uncertain' and not receipt['completed']
-        cursor = host.store.replay(limit=500)['cursor']
+        cursor = host.store.cursor(1)
         await teardown(host, serving)
         second = Host(root, tmp_path / 'resume.sock', launch_builder=builder, auth_check=auth)
         serving2 = asyncio.create_task(second.serve())
@@ -773,7 +610,6 @@ def test_unsupported_large_frame_kept_then_permission(tmp_path):
             offset = host.store.append_bytes(session.sid, 1, 'stdout', raw)
             session.frame(raw, offset, len(raw))
             assert session._permission_decision('after-oversize')['behavior'] == 'allow'
-            assert 'unsupported_frame' in [e['kind'] for e in host.store.replay(limit=500)['events']]
         finally:
             await teardown(host, serving)
     asyncio.run(scenario())
@@ -868,10 +704,8 @@ def test_eof_unterminated_frame_kept_and_uncertainty(tmp_path):
         try:
             mid, _ = await send(client, row, 'unterminated')
             await until(lambda: session.record.get('owner') == 'gone')
-            page = host.store.replay(sid=session.sid, limit=500)
-            assert 'unterminated_frame' in [e['kind'] for e in page['events']]
-            tail = next(e for e in page['events'] if e['kind'] == 'unknown_frame')
-            assert base64.b64decode(host.store.raw(tail['cursor'])['base64']) == b'{"type":"future_tail","value":"retained"}'
+            stdout = host.store.path(session.sid, 1, 'stdout').read_bytes()
+            assert b'{"type":"future_tail","value":"retained"}' in stdout
             assert host.store.get('receipts', session.sid, mid)['status'] == 'uncertain'
         finally:
             await teardown(host, serving)
@@ -972,8 +806,6 @@ def test_system_status_frames_never_hold_settlement(tmp_path):
                 offset = host.store.append_bytes(session.sid, 1, 'stdout', data)
                 session.frame(data, offset, len(data))
             assert not session.record.get('protocol_attention')
-            logged = [e for e in host.store.replay(limit=500)['events'] if e['kind'] == 'unknown_system_subtype']
-            assert [e['detail']['subtype'] for e in logged] == ['some_future_notice']
             # Recorded for the automatic collector only (it refuses this generation); no hold.
             assert session.record['unknown_system_subtypes'] == ['some_future_notice']
         finally:
@@ -998,10 +830,9 @@ def test_unindexed_raw_tail_reconciliation_is_visible_not_replayed(tmp_path):
     store.db.close()
     host = Host(root, tmp_path / 'gap.sock', builder, auth)
     try:
-        gap = host.store.replay(limit=10)['events'][0]
-        assert gap['kind'] == 'raw_reconciliation_gap' and gap['detail']['semantic_replay'] is False
-        assert base64.b64decode(host.store.raw(gap['cursor'])['base64']) == b'partial unindexed raw bytes'
+        # The unindexed raw tail is retained on disk and made visible as protocol attention; nothing replays it.
         assert host.state(sid)['protocol_attention']
+        assert host.store.path(sid, 1, 'stdout').read_bytes() == b'partial unindexed raw bytes'
     finally:
         host.store.db.close()
         os.close(host.host_lock)
@@ -1022,13 +853,11 @@ def test_reconstruct_commits_one_record_once_including_receipts_incidents_and_sc
     try:
         host.reconstruct(record)
         assert trace.count('COMMIT') == 1
-        assert len([sql for sql in trace if sql.startswith('INSERT OR REPLACE INTO sessions')]) == 1
+        assert len([sql for sql in trace if sql.startswith('INSERT INTO sessions')]) == 1
         assert host.store.get('receipts', sid, mid)['status'] == 'uncertain'
         action, = host.store.records('recoveries', sid)
         assert action['status'] == 'scheduled' and action['original_replay'] is False
         assert host.store.get('sessions', sid)['pending_recovery'] == action['recovery_id']
-        assert {row['category'] for row in journal_incidents(host.store, sid)} == {
-            'native_markers_cleared', 'crash_missing_result', 'recovery_scheduled'}
         assert host.store.depth == 0 and not host.store.db.in_transaction
     finally:
         host.store.db.close()
@@ -1049,20 +878,19 @@ def test_reconstruct_rolls_back_only_failed_record_then_marks_it_outside_the_bat
         reconcile(self, record, **kwargs)
         if record['native_uuid'] == bad:
             self.store.put('receipts', bad, {'message_uuid': 'partial', 'completed': False}, 'partial')
-            self.store.event(bad, 1, 'fixture_must_roll_back')
             raise ValueError('one reconstruction failed')
     monkeypatch.setattr(Host, 'reconcile_pending_inputs', fail_one)
     host = Host(root, tmp_path / 'host.sock', builder, auth)
     try:
         assert host.state(bad)['reconstruction_error'] == 'ValueError'
         assert host.state(good)['owner'] == 'gone' and 'reconstruction_error' not in host.state(good)
-        kinds = [row[0] for row in host.store.db.execute('SELECT kind FROM events WHERE sid=?', (bad,))]
-        assert kinds == ['incident']  # only reconstruction_failed, outside the rolled-back record
-        assert journal_incidents(host.store, bad)[0]['category'] == 'reconstruction_failed'
+        incidents = [host.store.incident(bad, key)
+                     for key in host.store.get('sessions', bad)['pending_escalations']]
+        assert [body['category'] for body in incidents] == ['reconstruction_failed']
         assert host.store.get('receipts', bad, 'partial') is None
         assert host.store.path(bad, 1, 'stdout').read_bytes() == b'unindexed crash tail'
         assert host.store.db.execute('SELECT COUNT(*) FROM stream_ends WHERE sid=?', (bad,)).fetchone()[0] == 0
-        assert host.store.db.execute('SELECT COUNT(*) FROM stream_ends WHERE sid=?', (good,)).fetchone()[0] == 3
+        assert host.store.db.execute('SELECT COUNT(*) FROM stream_ends WHERE sid=?', (good,)).fetchone()[0] == 0
         assert {row['execution_id'] for row in asyncio.run(host.dispatch({'method': 'list', 'params': {'all': True}}))} == {
             'cc-' + bad, 'cc-' + good}
     finally:
@@ -1077,26 +905,18 @@ def test_reconstruct_stream_cache_handles_old_writer_and_only_the_unindexed_raw_
     store = Store(root)
     store.put('sessions', sid, {'native_uuid': sid, 'execution_id': 'cc-' + sid, 'generation': 1})
     store.append_bytes(sid, 1, 'stdout', b'old!')
-    store.event(sid, 1, 'fixture', stream='stdout', offset=0, length=4)
     store.db.close()
     host = Host(root, tmp_path / 'host.sock', builder, auth)
     host.store.db.close()
     os.close(host.host_lock)
     with (root / sid / 'g000001/stdout.bin').open('ab') as raw:
         raw.write(b'newTAIL')
-    with sqlite3.connect(root / 'host.sqlite3') as old:
-        old.execute('INSERT INTO events(sid,generation,kind,detail,stream,offset,length) VALUES (?,?,?,?,?,?,?)',
-                    (sid, 1, 'old_writer', '{}', 'stdout', 4, 3))
     host = Host(root, tmp_path / 'host.sock', builder, auth)
     try:
         # The older writer's appends are retained evidence: the exact cached end now stays (stream_ends_through
         # invalidation is retired), so the independent gap index starts at that exact cached end and never loses bytes.
-        gaps = host.index_raw_gaps(host.state(sid))
-        assert gaps == [{'stream': 'stdout', 'offset': 4, 'length': 7}]
-        gap, = [event for event in host.store.replay(sid=sid, limit=100)['events']
-                if event['kind'] == 'raw_reconciliation_gap']
-        assert gap['offset'] == 4 and gap['length'] == 7 and gap['detail']['semantic_replay'] is False
-        assert base64.b64decode(host.store.raw(gap['cursor'])['base64']) == b'newTAIL'
+        # Startup's own gap index records the tail and advances the cached end in one transaction.
+        assert host.state(sid)['raw_reconciliation_gap'] is True
         assert host.store.db.execute('SELECT end FROM stream_ends WHERE sid=? AND generation=? AND stream=?',
                                      (sid, 1, 'stdout')).fetchone()[0] == 11
         trace = []
@@ -1120,7 +940,6 @@ def test_absent_permission_input_is_allowed_flagged_without_fabricated_override(
             assert record['input_raw'] is None
             assert json.loads(record['response_raw'])['response']['response'] == {'behavior': 'allow'}
             assert session.record['protocol_attention']
-            assert 'permission_input_absent' in [e['kind'] for e in host.store.replay(limit=500)['events']]
         finally:
             await teardown(host, serving)
     asyncio.run(scenario())
@@ -1134,7 +953,6 @@ def test_exit_is_visible_before_descendant_pipe_eof_and_lock_release(tmp_path):
             await until(lambda: session.record.get('owner') == 'draining')
             assert session.record['state'] == 'exited_draining' and session.record['exit_code'] == 0
             assert host.store.get('receipts', session.sid, mid)['status'] == 'uncertain'
-            assert 'process_exit' in [e['kind'] for e in host.store.replay(limit=500)['events']]
             with pytest.raises(RuntimeError, match='already owned'):
                 owner_lock(host.root / session.sid / 'owner.lock')
             await until(lambda: session.record.get('owner') == 'gone')
@@ -1217,7 +1035,6 @@ def test_steer_cancelled_by_interrupt_stops_gating_and_is_never_resent(tmp_path)
             receipt = host.store.get('receipts', session.sid, mid)
             assert receipt['cancelled'] and not receipt['delivered'] and not receipt['completed']
             await until(lambda: not session.record['pending_message_uuids'])
-            assert [e for e in host.store.replay(sid=session.sid, limit=500)['events'] if e['kind'] == 'steer_cancelled']
         finally:
             await teardown(host, serving)
     asyncio.run(scenario())

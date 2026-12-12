@@ -25,7 +25,7 @@ from claude_headless.store import Store
 from test_claude_accounts import fake_native_status, native
 from test_claude_catalog_v1 import Clock, MONO, NOW, auth, builder
 from test_claude_default_account import logins  # noqa: F401  (autouse: a private home with two enrolled Max logins)
-from test_claude_rows_backfill import close
+from test_claude_headless_host import close
 
 RULE = accounts.recovery_peer  # the choosing rule itself, kept before any test records its calls
 WHOLE_STORE = ('cached_sessions', 'session_records', 'sessions')

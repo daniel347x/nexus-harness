@@ -12,6 +12,14 @@ from claude_headless.controls import dispatch_control
 from claude_headless.host import witness
 from claude_headless.store import Store, private_dir
 
+_CURSOR = [100]
+
+
+def _cursor(store):
+    """A distinct opaque native coordinate; conversation event rows are gone in Phase 3."""
+    _CURSOR[0] += 1
+    return store.cursor(_CURSOR[0])
+
 
 @pytest.mark.parametrize('command,kind', [
     ('sleep 7190; date -u', 'timer'),
@@ -83,8 +91,7 @@ def fixture(tmp_path, monkeypatch, *, command='sleep 7190; date -u', role='condu
     # not correlated the task yet (``correlate=False``), so only a later lifecycle frame binds task/run.
     store.capture_background_inputs(sid, 1, frame, text, {'task-one': task} if correlate else {})
     data = text.encode() + b'\n'
-    offset = store.append_bytes(sid, 1, 'stdout', data)
-    store.event(sid, 1, 'native_frame', stream='stdout', offset=offset, length=len(data))
+    store.append_bytes(sid, 1, 'stdout', data)
     host = SimpleNamespace(store=store, sessions={})
     session = SimpleNamespace(host=host, store=store, sid=sid, generation=1, record=record,
                               process=SimpleNamespace(pid=os.getpid(), returncode=None), command_lock=asyncio.Lock(),
@@ -115,13 +122,13 @@ def fixture(tmp_path, monkeypatch, *, command='sleep 7190; date -u', role='condu
 
 
 def emit_terminal(store, ledger, session, status, *, run='run-one', level=True):
-    cursor = store.event(session.sid, 1, 'fixture_terminal')
+    cursor = _cursor(store)
     ledger.task_event(session, {'task_id': 'task-one', 'run_id': run,
         'subtype': 'task_notification', 'status': status}, cursor)
     if run == 'run-one':
         session.record['background_tasks'] = {}
     if level:
-        session.record['background_level_cursor'] = store.event(session.sid, 1, 'fixture_level')
+        session.record['background_level_cursor'] = _cursor(store)
     store.put('sessions', session.sid, session.record)
     return cursor
 
@@ -158,7 +165,7 @@ def test_exact_stop_retains_intent_and_replay_never_resends_empty_success_not_pr
         assert ledger.records()[0]['status'] == 'stop_uncertain'
         emit_terminal(host.store, ledger, session, 'stopped', level=False)
         assert ledger.records()[0]['status'] == 'stop_uncertain'  # no later registry level
-        session.record['background_level_cursor'] = host.store.event(session.sid, 1, 'fresh_level')
+        session.record['background_level_cursor'] = _cursor(host.store)
         assert ledger.records()[0]['status'] == 'stop_uncertain'  # original process still lives
         state['present'] = False
         assert ledger.records()[0]['status'] == 'stopped'
@@ -304,7 +311,7 @@ def test_naturally_ended_observer_keeps_typed_obligation_and_pending_native_wake
     # A queued observer wake's init is still attributable before any new assistant/tool work.
     session.record.update(primary_turn_open=True, native_session_state='running')
     assert not ledger.switch_inventory()['blockers']
-    session.record['last_assistant_cursor'] = host.store.event(session.sid, 1, 'new_model_or_tool_work')
+    session.record['last_assistant_cursor'] = _cursor(host.store)
     assert ledger.switch_inventory()['blockers']  # substantive new native work is not disposable
     assert state['controls'] == []
     host.store.db.close()
@@ -396,7 +403,6 @@ def test_writer_revalidates_exact_task_run_before_native_stop_bytes(tmp_path, mo
         host.store.put('controls', session.sid, {'request_id': 'stop-request', 'subtype': 'stop_task', 'status': 'pending',
             'qualified_owner': {'session': session.record['execution_id'], 'generation': 1, 'task_id': 'task-one',
                                 'run_id': 'run-one', 'tool_use_id': 'tool-one'}}, 'stop-request')
-        session.event = lambda kind, detail: host.store.event(session.sid, 1, kind, detail)
         session.writes = asyncio.Queue()
         session.writes.put_nowait((b'NEVER WRITE', 'cursor', 'control', {'request_id': 'stop-request'}))
         session.writes.put_nowait(None)
@@ -418,7 +424,7 @@ def test_watched_target_completion_failure_race_is_evidence_not_worker_acceptanc
     host.store.put('receipts', target_sid, {'message_uuid': mid, 'status': 'started', 'completed': False}, mid)
     row = ledger.inventory()[0]
     assert row['watched_target_snapshots'][0]['before']['native_receipt']['completed'] is False
-    target.update(native_session_state='idle', last_result_cursor=host.store.event(target_sid, 3, 'fixture_result'))
+    target.update(native_session_state='idle', last_result_cursor=_cursor(host.store))
     host.store.put('sessions', target_sid, target)
     host.store.put('receipts', target_sid, {'message_uuid': mid, 'status': 'completed', 'completed': True,
         'results': [{'subtype': 'error', 'is_error': True, 'terminal_reason': 'usage_limit', 'cursor': target['last_result_cursor']}]}, mid)
@@ -445,7 +451,7 @@ def _capture(store, sid, event, *, generation=1, tasks=None):
     store.capture_background_inputs(sid, generation, event, text, tasks or {})
     raw = text.encode() + b'\n'
     offset = store.append_bytes(sid, generation, 'stdout', raw)
-    return store.event(sid, generation, 'native_frame', stream='stdout', offset=offset, length=len(raw))
+    return _cursor(store)
 
 
 def _input_store(tmp_path):
@@ -542,22 +548,25 @@ def test_observation_inventories_use_read_only_cached_execution_id_map(tmp_path,
 
 def test_an_unchanged_observation_is_inventoried_once_not_on_every_progress_frame(tmp_path, monkeypatch):
     """Stop-gap (quick job I4WXPW): each progress frame of a non-detachable task re-runs the whole inventory. An
-    unchanged row is neither rewritten nor announced again; a real change still writes one observation_inventoried."""
+    unchanged row is not rewritten; a real change still writes the direct observation once."""
     host, session, ledger, task, state = fixture(tmp_path, monkeypatch, command='sleep 60; touch written')
+    saves, save = [], ledger.save
+    def saving(row, kind):
+        saves.append(kind)
+        return save(row, kind)
+    monkeypatch.setattr(ledger, 'save', saving)
 
-    def announced():
-        return host.store.db.execute("SELECT count(*) FROM events WHERE kind='observation_inventoried'").fetchone()[0]
     first = ledger.inventory()[0]
-    assert not first['detachable'] and announced() == 1
+    assert not first['detachable']
     for n in range(5):
-        cursor = host.store.event(session.sid, 1, 'fixture_progress')
+        cursor = _cursor(host.store)
         ledger.task_event(session, {'task_id': 'task-one', 'run_id': 'run-one', 'subtype': 'task_progress'}, cursor)
     again = ledger.inventory()[0]
-    assert announced() == 1 and again['last_event_cursor'] == first['last_event_cursor']
+    assert again['last_event_cursor'] == first['last_event_cursor']
     assert again == ledger.get(first['observation_id'])
     task['task_type'] = 'local_agent'  # a real change is still recorded, once
     changed = ledger.inventory()[0]
-    assert announced() == 2 and 'local_agent' in changed['reason']
+    assert 'local_agent' in changed['reason']
     ledger.inventory()
-    assert announced() == 2 and state['controls'] == []
+    assert len(saves) == 2 and state['controls'] == []
     host.store.db.close()

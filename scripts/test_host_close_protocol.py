@@ -29,6 +29,12 @@ def request(record, mode='operator'):
             'decider': {'kind': 'keeper', 'ref': 'R2 protocol fixture', 'attested': True}}
 
 
+def stdin_closed_generation(store, sid):
+    """The surviving EOF proof: the generation whose stdin the writer closed, never a retired event row."""
+    row = store.db.execute('SELECT stdin_closed_generation FROM sessions WHERE sid=?', (sid,)).fetchone()
+    return row[0] if row is not None else None
+
+
 @pytest.mark.parametrize('blocker', ['input', 'hold'])
 def test_neon_fresh_work_after_engine_admission_preempts_before_any_effect(feed, monkeypatch, tmp_path,
                                                                         engine_wire, blocker):
@@ -296,8 +302,6 @@ def test_claude_writer_failure_resolves_engine_close_boundedly(tmp_path, monkeyp
             if forced:
                 await until(lambda: session.record.get('release', {}).get('released_at') is not None)
             await until(lambda: not getattr(host, 'close_tasks', {}))
-            assert not host.store.db.execute(
-                "SELECT 1 FROM events WHERE sid=? AND kind='close_task_failed'", (session.sid,)).fetchone()
     asyncio.run(scenario())
 
 
@@ -318,8 +322,7 @@ def test_claude_post_write_failure_resolves_without_fabricating_journaled_eof(tm
             assert session._close_effect.done() and session._close_effect.result() == 'fallback_terminate'
             assert session.record['close']['effect_started']
             assert not session.record['close'].get('preempted') and not session.input_ended.is_set()
-            assert not host.store.db.execute(
-                "SELECT 1 FROM events WHERE sid=? AND kind='stdin_closed'", (session.sid,)).fetchone()
+            assert stdin_closed_generation(host.store, session.sid) != session.generation
             monkeypatch.setattr(session.process.stdin, 'drain', original)
             await until(lambda: session.process.returncode is not None)
             session.clear_infrastructure_error('isolated drain repaired')
@@ -343,8 +346,7 @@ def assert_unwritten_close_rolled_back(session, code, request_id=None):
         control = session.store.get('controls', session.sid, request_id)
         assert control['subtype'] == 'end_session' and control['status'] == 'withheld'
     assert not session.input_ended.is_set() and session.process.returncode is None
-    assert not session.store.db.execute(
-        "SELECT 1 FROM events WHERE sid=? AND kind='stdin_closed'", (session.sid,)).fetchone()
+    assert stdin_closed_generation(session.store, session.sid) != session.generation
     assert not [frame for frame in seen(session)
                 if (frame.get('request') or {}).get('subtype') == 'end_session']
 

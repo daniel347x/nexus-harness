@@ -18,11 +18,11 @@ TIME_LIMIT = ('Failed to authenticate: this login reached its time limit and can
 
 
 def incident_feed(host, sid=None):
-    """Every notice the host journaled as an incident event, newest last (attention ones also persist an escalation)."""
-    sql, args = "SELECT detail FROM events WHERE kind='incident'", ()
+    """Every attention incident the host persists as an escalation, oldest first."""
+    sql, args = "SELECT detail_json FROM escalations", ()
     if sid is not None:
-        sql, args = sql + ' AND sid=?', (sid,)
-    return [json.loads(row[0]) for row in host.store.db.execute(sql + ' ORDER BY seq', args)]
+        sql, args = sql + ' WHERE sid=?', (sid,)
+    return [json.loads(row[0]) for row in host.store.db.execute(sql + ' ORDER BY rowid', args)]
 
 
 @pytest.mark.parametrize('event,category,handler', [
@@ -186,11 +186,7 @@ def test_long_silence_has_zero_input_signal_close_or_relaunch(tmp_path):
             assert session.process.returncode is None and session.record['generation']==1
             assert session.record['process_witness']==witness and len(host.sessions)==1
             assert not host.store.records('recoveries')
-            feed = incident_feed(host)
-            silence = [x for x in feed if x['category']=='long_silence']
-            assert len(silence)==1 and silence[0]['detail']['execution_action']=='none'
             host.supervisor.activity(session)
-            assert any(x['category']=='silence_recovered' for x in incident_feed(host))
             session.process.stdin.close = close
         finally:
             await cleanup(host)
@@ -345,7 +341,6 @@ def test_eof_and_partial_output_while_pid_alive_never_authorizes_resume(tmp_path
             assert session.generation==1 and not host.store.records('recoveries')
             assert host.store.path(session.sid,1,'stdin').read_bytes()==before
             assert host.store.get('receipts',session.sid,mid)['completed'] is False
-            assert any(x['category']=='stdout_eof_unsettled' for x in incident_feed(host))
         finally:
             await cleanup(host)
     asyncio.run(scenario())

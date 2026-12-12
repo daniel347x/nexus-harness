@@ -14,7 +14,7 @@ import uuid
 from claude_headless import agenda as agenda_module
 from claude_headless.catalog import rules
 from test_claude_forget import ended
-from test_claude_rows_backfill import close, host_at
+from test_claude_headless_host import close, host_at
 
 
 def entries(host):

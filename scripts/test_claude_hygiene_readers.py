@@ -12,7 +12,7 @@ import pytest
 
 from claude_headless.observations import Owners, identity, ownership
 from test_claude_forget import ended
-from test_claude_rows_backfill import close, host_at
+from test_claude_headless_host import close, host_at
 
 
 def no_cache(host, monkeypatch):
@@ -84,7 +84,7 @@ def wake_session(host, task, run, *, frame=True):
                        'status': 'completed'}).encode()
     if frame:
         (host.root / sid / 'g000001' / 'stdout.bin').write_bytes(data)
-    cursor = host.store.event(sid, 1, 'fixture', stream='stdout', offset=0, length=len(data))
+    cursor = host.store.cursor(1)  # a terminal coordinate; conversation event rows are gone
     record['native_wake_cursor'] = cursor
     return types.SimpleNamespace(record=record, generation=1), cursor
 

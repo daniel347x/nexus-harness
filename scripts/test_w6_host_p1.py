@@ -18,7 +18,8 @@ from claude_headless.supervision import Supervisor
 from claude_headless import syncer
 
 SCRIPTS = Path(__file__).parent
-DEAD = {'permissions', 'incidents', 'watch_coverage', 'watch_notices', 'row_sets'}
+DEAD = {'permissions', 'incidents', 'watch_coverage', 'watch_notices', 'row_sets', 'events', 'working_store',
+        'rows', 'row_parts', 'row_keys', 'row_diagnostics', 'row_incidents', 'inventory_duplicates_seen'}
 FLAGS = ('acknowledged', 'delivered', 'started', 'completed', 'withheld', 'status',
          'superseded_by_recovery', 'released_by_reconnect', 'released_by_operator', 'released_as_stale')
 
@@ -56,12 +57,13 @@ def legacy(root, *, receipt=True, v2=False):
         db.execute(f'CREATE TABLE {table}(body TEXT)')
         db.execute(f'INSERT INTO {table} VALUES (?)', ('junk bytes',))
     store.put('sessions', sid, record(sid, pending_escalations=['open-alert']))
-    cursor = store.event(sid, 1, 'stdin_intent', {'intent_kind': 'user', 'message_uuid': mid})
+    cursor = f'{store.identity}:27'  # a legacy intent coordinate; the event log itself is dead in Phase 3
     db.execute('DROP TABLE receipts')
     db.execute('CREATE TABLE receipts(sid TEXT,mid TEXT,body TEXT NOT NULL,PRIMARY KEY(sid,mid))')
     if receipt:
         db.execute('INSERT INTO receipts VALUES (?,?,?)', (sid, mid, json.dumps({
             'message_uuid': mid, 'original': original, 'submitted': original, 'accepted_at': 42.5,
+            'intent_cursor': cursor,
             'status': 'accepted', **{flag: {'exact': flag} for flag in FLAGS if flag != 'status'}})))
     db.execute("INSERT OR REPLACE INTO meta VALUES ('stream_ends_through','999')")
     db.commit()
@@ -77,9 +79,8 @@ def test_direct_v1_drop_and_open_escalation_transfer(tmp_path, v2):
     try:
         tables = {row[0] for row in store.db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
         assert not DEAD & tables
-        assert {'events', 'agy_records', 'rows', 'row_parts', 'row_keys', 'row_diagnostics',
-                'row_incidents', 'background_task_inputs', 'working_store', 'escalations',
-                'workflowy_invocations'} <= tables
+        assert {'agy_records', 'background_task_inputs', 'escalations', 'workflowy_invocations',
+                'receipts', 'stream_ends'} <= tables
         assert store.db.execute("SELECT value FROM meta WHERE key='stream_ends_through'").fetchone() is None
         assert store.incident(sid, 'open-alert') == {**alert, 'disposition': None, 'resolved_at': None}
         assert store.incident(sid, 'junk') is None

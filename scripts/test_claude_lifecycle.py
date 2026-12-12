@@ -14,7 +14,7 @@ from claude_headless.collection import collect_session
 from claude_headless.host import Host, NativeSession, owner_lock, witness
 from claude_headless.restart import settlement_blockers as restart_blockers
 from claude_headless.settlement import settlement_advisories, settlement_blockers
-from claude_headless.store import private_file
+from claude_headless.store import Store, private_file
 from test_claude_headless_host import teardown, until
 
 
@@ -105,7 +105,6 @@ def test_collected_conversation_reconnects_once_for_ten_requests_and_new_reply(t
             assert receipt['generation'] == 2
             writes = host.store.path(session.sid, 2, 'stdin').read_text().splitlines()
             assert sum(json.loads(line).get('type') == 'user' for line in writes) == 1
-            assert host.store.db.execute("SELECT count(*) FROM events WHERE kind='process_started'").fetchone()[0] == 2
         finally:
             await teardown(host, serving)
     asyncio.run(run())
@@ -274,16 +273,23 @@ def test_native_only_turn_resets_age_and_old_task_run_cannot_remove_new(tmp_path
 
 
 @pytest.fixture
-def wait_projection(monkeypatch):
-    """Real Session projector/update, inert in-memory record sink; no Host, process or live store."""
+def wait_projection(tmp_path, monkeypatch):
+    """Real Session projection and scratch control store; no Host, process or live store."""
     writes = []
-    store = SimpleNamespace(put=lambda category, sid, record: writes.append(copy.deepcopy(record)),
-                            workflowy_invocation_facts=lambda sid, generation: ([], []))
-    monkeypatch.setattr('claude_headless.host.SqliteRows', lambda store, sid: None)
+    store = Store(tmp_path / 'state')
+    put = store.put
+    def recording(category, sid, record, key=None):
+        if category == 'sessions':
+            writes.append(copy.deepcopy(record))
+        return put(category, sid, record, key)
+    monkeypatch.setattr(store, 'put', recording)
     record = {'native_uuid': 'u4-synthetic', 'generation': 1, 'state': 'ready', 'owner': 'owned',
               'primary_turn_open': False, 'background_tasks': {}, 'background_level_known': True}
-    session = NativeSession(SimpleNamespace(store=store, monotonic=Clock()), record, None, None)
-    return session, writes
+    host = SimpleNamespace(store=store, monotonic=Clock(), changed=asyncio.Event(), collector=None)
+    store.put('sessions', record['native_uuid'], record)
+    session = NativeSession(host, record, SimpleNamespace(returncode=None, stdin=None, pid=123), None)
+    yield session, writes
+    store.db.close()
 
 
 def background_call(tool_id='tool1', command='bash /x/oc_seat.sh wait cc-abc --max 540', **fields):
@@ -308,14 +314,17 @@ def test_u4_t41_background_tool_before_start_keeps_command_start_time_and_progre
     start = background_start()
     session.project(start, json.dumps(start), 'start')
     task = session.record['background_tasks']['task1']
-    assert task['tool_input'] == {'name': 'Bash', 'command': call['message']['content'][1]['input']['command'],
-                                 'description': 'Wait for the worker'}
+    source = session.store.get_background_task_input(session.sid, session.generation, task_id='task1', run_id='run1')
+    assert source['tool_name'] == 'Bash'
+    assert json.loads(source['input_raw']) == call['message']['content'][1]['input']
+    assert 'tool_input' not in task
     assert task['started_at'] == 1700000000.25
     for subtype in ('task_progress', 'task_updated'):
         event = {'type': 'system', 'subtype': subtype, 'task_id': 'task1', 'run_id': 'run1',
                  'patch': {'status': 'running', 'last_tool_name': 'fixture'}}
         session.project(event, json.dumps(event), subtype)
-        assert session.record['background_tasks']['task1']['tool_input'] == task['tool_input']
+        assert session.store.get_background_task_input(session.sid, session.generation,
+            task_id='task1', run_id='run1') == source
         assert session.record['background_tasks']['task1']['started_at'] == task['started_at']
     assert writes[-1]['background_tasks'] == session.record['background_tasks']
     event['patch']['status'] = 'completed'
@@ -336,7 +345,8 @@ def test_u4_t42_start_before_tool_attaches_even_after_a_trimmed_same_run_level(w
     call = background_call()
     session.project(call, json.dumps(call), 'late-call')
     task = session.record['background_tasks']['task1']
-    assert task['tool_input']['command'] == call['message']['content'][1]['input']['command']
+    source = session.store.get_background_task_input(session.sid, session.generation, task_id='task1', run_id='run1')
+    assert json.loads(source['input_raw'])['command'] == call['message']['content'][1]['input']['command']
     assert task['tool_use_id'] == 'tool1' and task['started_at'] == 1700000001.5
     assert task['cursor'] == 'level', 'attaching input is not a new task lifecycle event'
     assert set(session.record['background_tasks']) == {'task1'}
@@ -366,7 +376,7 @@ def test_u4_t43_level_preserves_only_same_run_details_and_exact_level_membership
     assert session.record['background_level_known'] is True and session.record['background_unsettled'] is True
 
 
-def test_u4_t44_only_primary_explicit_background_inputs_are_captured_cropped_and_bounded(wait_projection):
+def test_u4_t44_primary_inputs_are_exact_and_child_frames_are_isolated(wait_projection):
     session, _ = wait_projection
     for value in (False, None, 1, 'true'):
         call = background_call('foreground', run_in_background=value)
@@ -374,20 +384,24 @@ def test_u4_t44_only_primary_explicit_background_inputs_are_captured_cropped_and
     for fields in ({'parent_tool_use_id': 'parent'}, {'isSidechain': True}):
         call = {**background_call('child'), **fields}
         session.project(call, json.dumps(call), 'child')
-    assert not getattr(session, 'background_inputs', {}), 'foreground and child calls are not captured'
+    assert session.store.get_background_task_input(session.sid, session.generation, tool_use_id='child') is None
+    foreground = session.store.get_background_task_input(session.sid, session.generation, tool_use_id='foreground')
+    assert json.loads(foreground['input_raw'])['run_in_background'] is False  # the first exact tool input is immutable
     call = background_call(command='🌈' * 2000, description='d' * 300)
     session.project(call, json.dumps(call), 'long-call')
     start = background_start()
     session.project(start, json.dumps(start), 'start')
     task = session.record['background_tasks']['task1']
-    assert task['tool_input'] == {'name': 'Bash', 'command': '🌈' * 1024, 'description': 'd' * 256}
+    source = session.store.get_background_task_input(session.sid, session.generation, tool_use_id='tool1')
+    assert json.loads(source['input_raw']) == call['message']['content'][1]['input']
+    assert not source['oversize'] and 'tool_input' not in task
     assert len(call['message']['content'][1]['input']['command']) == 2000, 'native input is not rewritten'
     for n in range(65):
         call = background_call('extra-' + str(n), command=42, description=None)
         session.project(call, json.dumps(call), 'extra-' + str(n))
-    assert len(session.background_inputs) == 64
-    assert 'tool1' not in session.background_inputs and 'extra-0' not in session.background_inputs
-    assert session.background_inputs['extra-64'] == {'name': 'Bash', 'command': '', 'description': ''}
+    assert session.store.get_background_task_input(session.sid, session.generation, tool_use_id='tool1') == source
+    extra = session.store.get_background_task_input(session.sid, session.generation, tool_use_id='extra-64')
+    assert json.loads(extra['input_raw']) == {'command': 42, 'description': None, 'run_in_background': True}
     assert set(session.record['background_tasks']) == {'task1'}, 'eviction never changes task membership'
     assert session.record['background_tasks']['task1'] == task, 'eviction never discards attached metadata'
 
@@ -486,10 +500,6 @@ def test_native_readback_is_not_a_reinitialize_auth_or_settings_reset(tmp_path):
             await until(lambda: session.record['owner'] == 'gone')
             assert (session.record['initialize_request_id'], session.record['controls_effective']) == prior
             assert not session.record['setting_control_pending']
-            authority = [json.loads(row[0]) for row in host.store.db.execute(
-                "SELECT detail FROM events WHERE sid=? AND kind='control_authority' ORDER BY seq",
-                (session.sid,))]
-            assert sum(row.get('operation') == 'get_settings' for row in authority) == 1
         finally:
             await teardown(host, serving)
     asyncio.run(run())
@@ -550,9 +560,7 @@ def test_a_readback_without_a_well_formed_version_refuses_that_process_and_says_
             for _ in range(2):
                 assert not await collect_session(host, session)
             assert session.process.returncode is None and session.record['state'] == 'ready'
-            skipped = [e['detail']['reason'] for e in host.store.replay(sid=session.sid, limit=500)['events']
-                       if e['kind'] == 'collection_skipped']
-            assert skipped and all('initialize readback missing or malformed' in reason for reason in skipped)
+            assert 'initialize readback missing or malformed' in (session.record.get('collection_refusal') or '')
         finally:
             await teardown(host, serving)
     asyncio.run(run())
@@ -571,9 +579,6 @@ def test_a_release_without_session_state_pushes_is_refused_once_it_ran_a_turn(tm
             for _ in range(3):
                 assert not await collect_session(host, session)
             assert 'session_state_changed' in session.record['collection_refusal']
-            refused = [e for e in host.store.replay(sid=session.sid, limit=500)['events']
-                       if e['kind'] == 'collection_refused']
-            assert len(refused) == 1 and 'session-state events missing' in refused[0]['detail']['reason']
             assert session.process.returncode is None
             # Only the automatic collector refuses; a deliberate operator close is unaffected.
             closed = await host.dispatch({'method': 'close_input', 'params': {
@@ -638,9 +643,6 @@ def test_host_resume_gateway_migration_preserves_other_bytes_and_records_change(
             assert proof['url_only'] and not proof['identical']
             assert proof['current_url'] == 'http://172.22.0.1:8766/mcp'
             assert resumed['launch']['workflowy_url_source'] == 'gateway'
-            page = host.store.replay(sid=session.sid, limit=500)
-            evidence = next(event for event in page['events'] if event['kind'] == 'workflowy_endpoint_reresolved')
-            assert evidence['detail']['all_other_snapshot_bytes'] == 'identical'
             # Readiness belongs to the new generation, not the launch response itself.
             replacement = host.sessions[session.sid]
             await until(lambda: replacement.record['native_session_state'] == 'idle' and
@@ -687,7 +689,6 @@ def test_ten_concurrent_send_intents_restore_one_process_without_a_hidden_messag
             assert sum(isinstance(value, RuntimeError) and 'busy' in str(value) for value in outcomes) == 9
             row = host.state(old.sid)
             assert row['generation'] == 2 and len(row['pending_message_uuids']) == 1
-            assert host.store.db.execute("SELECT count(*) FROM events WHERE kind='process_started'").fetchone()[0] == 2
             stdin = host.store.path(old.sid, 2, 'stdin').read_text().splitlines()
             await until(lambda: host.store.get('receipts', old.sid, row['pending_message_uuids'][0])['written'])
             stdin = host.store.path(old.sid, 2, 'stdin').read_text().splitlines()
@@ -708,8 +709,6 @@ def test_work_arriving_after_close_authorization_revokes_eof_and_reconnect_reuse
             assert row['generation'] == 1 and row['pid'] == session.process.pid
             assert session.process.returncode is None and row['state'] == 'ready'
             assert row['close_reason'] is None
-            kinds = [event['kind'] for event in host.store.replay(sid=session.sid, limit=500)['events']]
-            assert 'input_close_revoked' in kinds and 'stdin_closed' not in kinds
         finally:
             await teardown(host, serving)
     asyncio.run(run())
@@ -817,10 +816,6 @@ def test_host_health_advertises_context_tool_rebind_and_admits_rebound_resume(tm
             assert proof['url_only'] and not proof['identical'] and proof['context_script_changed']
             assert proof['previous_context_script'] == stale_script
             assert proof['current_context_script'] == context_mcp_script()
-            page = host.store.replay(sid=session.sid, limit=500)
-            evidence = next(event for event in page['events'] if event['kind'] == 'context_tool_rebound')
-            assert evidence['detail']['current_context_script'] == context_mcp_script()
-            assert evidence['detail']['all_other_snapshot_bytes'] == 'identical'
 
             # Host.launch refuses a context-tool path rewritten to anything other than the running host's script.
             replacement = host.sessions[session.sid]

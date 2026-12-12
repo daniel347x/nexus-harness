@@ -68,8 +68,25 @@ def written(session):
 
 
 def indexed(store, sid):
-    return store.db.execute("SELECT COUNT(*) FROM events WHERE sid=? AND stream='stdout' AND kind IN "
-                            "('native_frame','unknown_frame','malformed_frame','unsupported_frame')", (sid,)).fetchone()[0]
+    """Count complete fixture frames only through committed direct stdout checkpoints."""
+    total = 0
+    for generation, end in store.db.execute(
+            "SELECT generation,end FROM stream_ends WHERE sid=? AND stream='stdout'", (sid,)):
+        path = store.path(sid, generation, 'stdout')
+        if path.exists():
+            total += path.read_bytes()[:end].count(b'\n')
+    return total
+
+
+def capture_intents(monkeypatch, session):
+    """Observe the existing enqueue seam without reconstructing a retired event journal."""
+    intents, enqueue = {}, session.enqueue
+    def capture(data, kind, detail=None, **options):
+        cursor = enqueue(data, kind, detail, **options)
+        intents[cursor] = {'intent_kind': kind, **(detail or {})}
+        return cursor
+    monkeypatch.setattr(session, 'enqueue', capture)
+    return intents
 
 
 @pytest.fixture
@@ -82,10 +99,6 @@ def mode():
 @asynccontextmanager
 async def hosted(root):
     host = Host(root / 'state', root / 'host.sock', builder, auth, stdio_proof={'ok': True})
-    # Phase 1 drops row_sets before Phase 3 retires the legacy Projector. These journal/durability
-    # proofs do not execute that unavailable component or its failed-build retry loop.
-    host.serve_parts.remove(host.projector)
-    host.projector = None
     serving = asyncio.create_task(host.serve())
     await until(lambda: host.supervisor_task is not None)  # bound (an old socket file proves nothing)
     try:
@@ -211,32 +224,25 @@ def test_group_round_trip_tail_barriers_and_counters(tmp_path, mode):
 # ----------------------------------------------------------------------------------------------- R2.10 item 2
 
 VOLATILE = {'pid', 'process_witness', 'context_binding_sha256', 'native_transcript_path_expected', 'auth'}
-SEQ_KEYS = {'built_through', 'changed', 'seq', 'events_through', 'head', 'through'}  # event seqs held as numbers
+SEQ_KEYS = {'seq'}  # opaque control source coordinates, not receipt acceptance order
 OPAQUE = re.compile(r'[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|[0-9a-f]{64}|[0-9a-f]{32}')
 
 
 def dump(root):
-    """Every table of one finished store, normalized: times, pids and paths out; cursors and seqs as event ordinals;
-    opaque ids as placeholders by first appearance in event order."""
+    """Compare surviving control facts after the same script, ignoring clocks and opaque source identities."""
     db = sqlite3.connect(f'file:{root / "host.sqlite3"}?mode=ro', uri=True)
     db.row_factory = sqlite3.Row
     identity = db.execute("SELECT value FROM meta WHERE key='identity'").fetchone()[0]
-    seqs = [row[0] for row in db.execute('SELECT seq FROM events ORDER BY seq')]
-    ordinal = {seq: index for index, seq in enumerate(seqs)}
-
-    def rank(value):
-        return bisect_right(seqs, value)  # a watermark as the count of surviving events at or below it
-    names = {}
-
     def name(match):
         text = match.group(0)
         if text == FIXED_SID or text.startswith(FIXED_SID):
             return text
-        return names.setdefault(text, f'<{len(names)}>')
+        return '<opaque>'
 
     def normal(value):
         if isinstance(value, dict):
-            return {key: rank(item) if key in SEQ_KEYS and type(item) is int else normal(item)
+            return {key: 0 if (key in SEQ_KEYS or key.endswith('_seq')) and key != 'accepted_seq'
+                    and type(item) is int else normal(item)
                     for key, item in sorted(value.items()) if key not in VOLATILE}
         if isinstance(value, list):
             return [normal(item) for item in value]
@@ -244,7 +250,7 @@ def dump(root):
             return 0.0
         if isinstance(value, str):
             value = value.replace(str(root.parent), 'ROOT')
-            value = re.sub(re.escape(identity) + r':(\d+)', lambda m: f'C{ordinal.get(int(m.group(1)), "?")}', value)
+            value = re.sub(re.escape(identity) + r':(\d+)', 'CONTROL', value)
             return OPAQUE.sub(name, value)
         return value
 
@@ -253,32 +259,23 @@ def dump(root):
             return normal(json.loads(text))
         except (TypeError, ValueError):
             return normal(text)
-    out = {'events': [(row['sid'], row['generation'], row['kind'], body(row['detail']), row['stream'], row['offset'],
-                       row['length']) for row in db.execute('SELECT * FROM events ORDER BY seq')]}
-    for table, key, body_column in (('receipts', 'mid', 'body'), ('controls', 'rid', 'body'),
-                                    ('escalations', 'id', 'detail_json'),
-                                    ('workflowy_invocations', 'invocation_id', 'outcomes_json'),
-                                    ('recoveries', 'rid', 'body')):
-        out[table] = sorted((normal(row['sid']), normal(row[key]), json.dumps(body(row[body_column]), sort_keys=True))
-                            for row in db.execute(f'SELECT * FROM {table}'))
-    out['sessions'] = sorted((row['sid'], json.dumps(body(row['record']), sort_keys=True))
-                             for row in db.execute('SELECT * FROM sessions'))
-    out['stream_ends'] = sorted(tuple(row) for row in db.execute('SELECT * FROM stream_ends'))
-    out['task_inputs'] = sorted((row['sid'], row['generation'], row['kind'], normal(str(row['lookup_key'])),
-                                 ordinal.get(row['seq'], row['seq'])) for row in db.execute('SELECT * FROM task_inputs'))
-    out['results'] = sorted((row['sid'], normal(row['identity']), ordinal.get(row['seq']), row['background'],
-                             json.dumps(body(row['body']), sort_keys=True)) for row in db.execute('SELECT * FROM results'))
-    for table in ('rows', 'row_parts', 'row_keys', 'row_diagnostics', 'row_incidents'):
-        out[table] = sorted(json.dumps(normal({key: (rank(row[key]) if key in SEQ_KEYS and type(row[key]) is int else
-                                                     (body(row[key]) if key == 'body' else row[key]))
-                                               for key in row.keys()}), sort_keys=True)
-                            for row in db.execute(f'SELECT * FROM {table}'))
+    out = {}
+    for table in ('sessions', 'receipts', 'controls', 'escalations', 'workflowy_invocations',
+                  'recoveries', 'stream_ends', 'background_task_inputs', 'results'):
+        values = []
+        for row in db.execute(f'SELECT * FROM {table}'):
+            decoded = {key: body(row[key]) if key in ('body', 'record', 'input_raw') or key.endswith('_json')
+                       else normal(row[key]) for key in row.keys()}
+            if 'seq' in decoded:
+                decoded['seq'] = 0
+            values.append(json.dumps(normal(decoded), sort_keys=True))
+        out[table] = sorted(values)
     db.close()
     return out
 
 
 def test_the_same_scripted_run_leaves_the_same_rows_either_mode(tmp_path, mode, monkeypatch):
-    # The storage path's proof, event for event: the read-coalescing window (clarification 110(5)) moves only when a
+    # The surviving control-store proof: the read-coalescing window (clarification 110(5)) moves only when a
     # read happens, and so how the reads interleave with the writer's evidence; it has its own test.
     monkeypatch.setattr(syncer, 'COALESCE_SECONDS', 0.0)
     original, failed = NativeSession.frame, []
@@ -312,7 +309,8 @@ def test_the_same_scripted_run_leaves_the_same_rows_either_mode(tmp_path, mode, 
         return dump(root / 'state')
     inline = asyncio.run(run('inline'))
     group = asyncio.run(run('group'))
-    assert len(inline['events']) > 60 and any(event[2] == 'infrastructure_error_cleared' for event in inline['events'])
+    assert len(inline['receipts']) == 5 and inline['results'] and inline['stream_ends']
+    assert inline['controls'] == group['controls'] == []  # terminal controls retire at generation exit
     for table in inline:
         assert group[table] == inline[table], table
 
@@ -869,21 +867,19 @@ def test_a_write_error_in_the_barrier_release_is_the_writer_s_stdin_uncertain(tm
         async with hosted(tmp_path) as host:
             session = await launch(host, tmp_path)
             sync, real = host.syncer, host.syncer.durable
+            intents, caught = capture_intents(monkeypatch, session), []
 
-            async def failing(seq=None, session=None, intent=None, write=None):
-                if intent is not None:  # an answer's barrier: its release's write fails
-                    row = host.store.db.execute('SELECT detail FROM events WHERE seq=?',
-                                                (host.store.parse_cursor(intent),)).fetchone()
-                    if row and json.loads(row[0]).get('intent_kind') == 'permission':
-                        return BrokenPipeError(32, 'Broken pipe')
-                return await real(seq, session, intent, write)
+            async def failing(seq=None, session=None, intent=None, write=None, reply=None):
+                detail = intents.get(intent, {})
+                if detail.get('intent_kind') == 'permission':
+                    caught.append(detail['request_id'])
+                    return BrokenPipeError(32, 'Broken pipe')
+                return await real(seq, session, intent, write, reply)
             monkeypatch.setattr(sync, 'durable', failing)
             await send(session, 'script 1', done=False)  # a hook request, its answer awaited by the stand-in
 
-            def uncertain():
-                return [json.loads(row[0]) for row in host.store.db.execute(
-                    "SELECT detail FROM events WHERE sid=? AND kind='stdin_uncertain'", (session.sid,))]
-            await until(lambda: any(item.get('intent_kind') == 'permission' for item in uncertain()))
+            await until(lambda: caught and not session.writer_busy)
+            assert caught[0] in session.record.get('pending_native_requests', {})
             assert session.infrastructure_error is None and not session.withheld
             assert not answers(session)  # nothing reached the stand-in
     asyncio.run(scenario())
@@ -925,8 +921,6 @@ def test_a_writer_waiting_at_its_barrier_stays_withheld_after_a_storage_failure(
             assert await session.send(mid, 'Audit storage failure', 'Audit storage failure') == stored  # no replay
             await asyncio.sleep(.3)
             assert mid not in [frame.get('uuid') for frame in seen(session)]
-            assert not host.store.db.execute("SELECT COUNT(*) FROM events WHERE sid=? AND kind='stdin_written' AND "
-                                             "json_extract(detail,'$.message_uuid')=?", (session.sid, mid)).fetchone()[0]
     asyncio.run(scenario())
 
 
@@ -945,11 +939,10 @@ def test_a_storage_failure_while_an_input_waits_withholds_it_at_its_actual_write
             session = await launch(host, tmp_path)
             sync, real, armed, caught = host.syncer, host.syncer.durable, [kind], []
             loop = asyncio.get_running_loop()
+            intents = capture_intents(monkeypatch, session)
 
             def intent_detail(intent):
-                row = host.store.db.execute('SELECT detail FROM events WHERE seq=?',
-                                            (host.store.parse_cursor(intent),)).fetchone()
-                return json.loads(row[0]) if row else {}
+                return intents.get(intent, {})
 
             async def failing(seq=None, session=None, intent=None, write=None, reply=None):
                 if write is None or not armed or intent_detail(intent).get('intent_kind') != armed[0]:
@@ -992,9 +985,8 @@ def test_a_storage_failure_while_an_input_waits_withholds_it_at_its_actual_write
                 assert not control.done()  # its caller waits for a reply, as for a control withheld before the wait
                 control.cancel()
                 await asyncio.gather(control, return_exceptions=True)
-            assert not host.store.db.execute("SELECT COUNT(*) FROM events WHERE sid=? AND kind='stdin_written' AND "
-                                             "json_extract(detail,'$.intent_cursor')=?",
-                                             (session.sid, detail['intent_cursor'])).fetchone()[0]
+            if kind == 'user':
+                assert not host.store.get('receipts', session.sid, detail['message_uuid']).get('written')
             if way == 'release':  # held back at the release's write, or at the writer's own after a met-at-call one
                 assert sync.withheld_in_release == held_back + 1
             else:
@@ -1227,9 +1219,10 @@ def test_a_request_read_past_what_is_durable_is_answered_only_after_its_bytes_ar
             await asyncio.sleep(.3)  # answers whose bytes were synced before land now
             before, asked_before = dict(answers(session)), len(asked(session))
             await asyncio.sleep(1.5)
-            newest = host.store.db.execute(
-                "SELECT MAX(offset+length) FROM events WHERE sid=? AND kind='native_frame' AND stream='stdout' "
-                "AND detail LIKE '%control_request%'", (session.sid,)).fetchone()[0]
+            newest = max((item['offset'] + item['length']
+                          for item in session.record.get('pending_native_requests', {}).values()
+                          if 'offset' in item and 'length' in item), default=0)
+            assert newest > 0
             assert len(asked(session)) > asked_before and answers(session) == before  # read and decided, none answered
             assert host.syncer.durable_files.get(key, 0) < newest
             assert (await host.dispatch({'method': 'health'}))['sync']['state'] == 'running'
@@ -1248,7 +1241,7 @@ def test_a_launch_spawns_only_after_its_journal_is_synced(tmp_path, mode, monkey
         async with hosted(tmp_path) as host:
             def spawn(*args, **kwargs):
                 store = host.store
-                intent = store.db.execute("SELECT COUNT(*) FROM events WHERE kind='launch_intent'").fetchone()[0]
+                intent = store.db.execute("SELECT COUNT(*) FROM sessions").fetchone()[0]
                 spawned.append((host.syncer.durable_seq, store.commit_seq, intent))
                 return real(*args, **kwargs)
             monkeypatch.setattr(channels, 'spawn', spawn)
@@ -1333,7 +1326,7 @@ def test_a_control_s_commits_are_deferred_and_its_caller_is_answered_only_once_t
         sync.hold.set()  # every commit of the control made; from here no round runs
         await until(lambda: not sync.in_cycle)
         with session.store.deferred():
-            session.event('fixture_after_hold', {})  # one commit no round can cover while held
+            session.store.meta_set('fixture_after_hold', True)  # one control commit no round can cover while held
         done.append(session.store.commit_seq)
         return answer
     monkeypatch.setattr(controls, '_dispatch', dispatching)
@@ -1648,12 +1641,8 @@ def test_the_collectors_commits_are_deferred(tmp_path, mode, monkeypatch):
             assert await collection.collect_session(host, session) is False  # refused: logged, deferred
             monkeypatch.setattr(collection, 'collection_refusal', lambda session: None)
             assert await collection.collect_session(host, session) is False  # the seed readback, then late
-            assert host.store.commit_seq > seq + 4 and sync.inline_count == inline  # none synced on the core's thread
+            assert host.store.commit_seq > seq and sync.inline_count == inline  # typed writes stay off the core's sync
             await sync.durable()
-            kinds = [row[0] for row in host.store.db.execute(
-                "SELECT kind FROM events WHERE sid=? AND kind IN ('collection_refused','collection_readback_requested',"
-                "'collection_skipped') ORDER BY seq", (session.sid,))]
-            assert kinds == ['collection_refused', 'collection_readback_requested', 'collection_skipped']
             assert session.record['collection_refusal'] is None
             readbacks = [row[0] for row in host.store.db.execute(
                 "SELECT rid FROM controls WHERE sid=? AND body LIKE '%settlement_readback%'", (session.sid,))]
@@ -2109,9 +2098,8 @@ def test_a_reader_cannot_accept_the_first_receipt_before_its_input_intent_exists
                     assert sampled.wait(5), 'the Reader took no snapshot inside the admission'
                     sync.hold.clear()  # an actual covering round may run now
                     observed['answered'] = answered.wait(1)
-                    observed['intents'] = host.store.db.execute(
-                        "SELECT COUNT(*) FROM events WHERE kind='stdin_intent' AND json_extract(detail,'$.message_uuid')=?",
-                        (mid,)).fetchone()[0]
+                    observed['intents'] = int(bool(
+                        (host.store.get('receipts', session.sid, mid) or {}).get('intent_cursor')))
                     observed['answer'] = dict(result)
                 return enqueue(data, kind, detail, **options)
             monkeypatch.setattr(session, 'enqueue', before_intent)
@@ -2201,9 +2189,7 @@ def test_a_rolled_back_input_is_not_written_when_storage_is_released_before_the_
             session.clear_infrastructure_error('Fixture: storage has recovered before the writer resumes.')
             await until(lambda: session.writes.empty() and not session.writer_busy)
             await asyncio.sleep(.3)
-            intents = host.store.db.execute("SELECT COUNT(*) FROM events WHERE kind='stdin_intent' "
-                                            "AND json_extract(detail,'$.message_uuid')=?", (mid,)).fetchone()[0]
-            assert failed and intents == 0 and host.store.get('receipts', session.sid, mid) is None
+            assert failed and host.store.get('receipts', session.sid, mid) is None
             assert mid not in [frame.get('uuid') for frame in seen(session)], (
                 'The CLI received an input whose admission and intent had rolled back.')
             assert session.infrastructure_error is None and mid not in session.pending
@@ -2211,22 +2197,22 @@ def test_a_rolled_back_input_is_not_written_when_storage_is_released_before_the_
 
 
 def test_an_admission_whose_intent_fails_leaves_no_pending_message(tmp_path, mode, monkeypatch):
-    """R2 leg 13, item 4 (a rollback after a live side effect, earlier in the admission): the input intent's own event
-    fails inside enqueue, after the receipt was written and the UUID made pending. The rollback takes that live state
+    """R2 leg 13, item 4: the retained stdin intent fails inside enqueue after the receipt and pending UUID.
+    The rollback takes that live state
     with it: no pending UUID, nothing queued, and after the release the next Send goes through."""
     mode('group')
 
     async def scenario():
         async with hosted(tmp_path) as host:
             session = await launch(host, tmp_path)
-            mid, event, failed = str(uuid.uuid4()), host.store.event, []
+            mid, append, failed = str(uuid.uuid4()), host.store.append_bytes, []
 
-            def failing(sid, generation, kind, detail=None, **raw):
-                if kind == 'stdin_intent' and (detail or {}).get('message_uuid') == mid and not failed:
+            def failing(sid, generation, stream, data):
+                if stream == 'stdin' and mid.encode() in data and not failed:
                     failed.append(mid)
                     raise sqlite3.OperationalError('Fixture: the input intent could not be written.')
-                return event(sid, generation, kind, detail, **raw)
-            monkeypatch.setattr(host.store, 'event', failing)
+                return append(sid, generation, stream, data)
+            monkeypatch.setattr(host.store, 'append_bytes', failing)
             with pytest.raises(sqlite3.Error):
                 await host.dispatch(send_packet(session, mid, 'The admission whose intent fails'))
             assert failed and session.writes.empty()

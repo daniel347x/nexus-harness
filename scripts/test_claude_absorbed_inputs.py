@@ -4,6 +4,7 @@ import copy
 import hashlib
 import json
 import os
+import time
 from types import SimpleNamespace
 import uuid
 
@@ -20,20 +21,21 @@ from test_claude_headless_host import setup, teardown, until
 ORIGIN = {'kind': 'task-notification', 'producer': 'session-task', 'task_id': 'wake'}
 
 
-def events(host, kind):
-    return [e for e in host.store.replay(limit=500)['events'] if e['kind'] == kind]
+def settlement(receipt):
+    """The receipt's direct settlement evidence, or {} before any reconciliation."""
+    return (receipt or {}).get('settlement_evidence') or {}
+
+
+def result_rows(session):
+    return session.store.db.execute('SELECT COUNT(*) FROM results WHERE sid=?', (session.sid,)).fetchone()[0]
 
 
 def frame(session, value):
     data = (json.dumps(value, ensure_ascii=False) + '\n').encode()
     with session.store.batch():
-        before = session.store.db.execute(
-            'SELECT COALESCE(MAX(seq),0) FROM events WHERE sid=?', (session.sid,)).fetchone()[0]
         offset = session.store.append_bytes(session.sid, session.generation, 'stdout', data)
         session.frame(data, offset, len(data))
-        seq = session.store.db.execute(
-            'SELECT MIN(seq) FROM events WHERE sid=? AND seq>?', (session.sid, before)).fetchone()[0]
-    return session.store.cursor(seq)
+    return session.frame_ref['cursor']
 
 
 def result(mid=None, origin=ORIGIN, **extra):
@@ -53,8 +55,8 @@ def accept(session):
     submitted, original = 'refined 雪\r\n', 'ORIGINAL\x00\r\n雪'
     raw = (json.dumps({'type': 'user', 'uuid': mid, 'message': {'content': submitted}}) + '\n').encode()
     with session.store.batch():
-        offset = session.store.append_bytes(session.sid, session.generation, 'stdin', raw)
-        intent = session.event('stdin_intent', {'message_uuid': mid}, stream='stdin', offset=offset, length=len(raw))
+        session.store.append_bytes(session.sid, session.generation, 'stdin', raw)
+        intent = session.store.cursor(time.time_ns())  # the admitted input's direct control cursor
         receipt = {'message_uuid': mid, 'execution_id': session.record['execution_id'],
                    'generation': session.generation, 'submitted': submitted, 'original': original,
                    'submitted_sha256': hashlib.sha256(submitted.encode()).hexdigest(),
@@ -123,9 +125,9 @@ def test_u11_task_notification_wire_names_and_settles_absorbed_input(tmp_path, s
             assert receipt['results'][0]['user_message_uuids'] == [mid]
             assert not steer or (receipt['queued'] and receipt['delivered'])
             clear(session.record)
-            settled = [e for e in events(host, 'input_settled') if e['detail']['message_uuid'] == mid]
-            assert len(settled) == 1
-            assert settled[0]['detail']['result_cursor'] == receipt['results'][0]['cursor']
+            settled = settlement(receipt)
+            assert settled['reason'] == 'named_primary_result'
+            assert settled['result_cursor'] == receipt['results'][0]['cursor']
             before = host.store.path(session.sid, 1, 'stdin').read_bytes()
             assert await session.send(mid, text, 'original\r\n雪', steer=steer) == receipt
             assert host.store.path(session.sid, 1, 'stdin').read_bytes() == before
@@ -145,12 +147,12 @@ def test_u11_named_primary_results_journal_completion_without_changing_user_rece
     cursor = frame(session, value)
     receipt = host.store.get('receipts', session.sid, mid)
     assert receipt['completed'] and mid not in session.pending
-    assert len(events(host, 'input_settled')) == 1
-    assert receipt['settlement_evidence']['result_cursor'] == cursor
+    assert settlement(receipt)['reason'] == 'named_primary_result'
+    assert settlement(receipt)['result_cursor'] == cursor
     for key in ('original', 'submitted', 'original_sha256', 'submitted_sha256', 'acknowledgement_cursor', 'written'):
         assert receipt[key] == old[key]
     frame(session, value)  # exact duplicate result: no second receipt/result/settlement
-    assert len(events(host, 'input_settled')) == 1 and len(events(host, 'result_duplicate')) == 1
+    assert result_rows(session) == 1
     assert host.store.get('receipts', session.sid, mid) == receipt
     clear(session.record)
 
@@ -174,9 +176,9 @@ def test_u11_idle_closed_turn_reports_unnamed_delivered_input_stale_not_complete
     receipt = host.store.get('receipts', session.sid, mid)
     assert receipt['status'] == 'stale' and not receipt['completed']
     assert receipt['released_as_stale'] and receipt['effects'] == 'uncertain' and receipt['results'] == []
-    assert receipt['settlement_evidence']['delivery_cursor'] == delivery_cursor
-    assert receipt['settlement_evidence']['result_cursor'] == cursor
-    assert len(events(host, 'input_stale')) == 1
+    assert settlement(receipt)['reason'] == 'idle_closed_turn_after_delivery'
+    assert settlement(receipt)['delivery_cursor'] == delivery_cursor
+    assert settlement(receipt)['result_cursor'] == cursor
     assert oc_claude._seat_phase_typed(session.record, receipt=receipt)[0] == 'attention'  # honest, never busy/done
     clear(session.record)
 
@@ -186,23 +188,23 @@ def test_u11_not_yet_started_send_and_queued_steer_stay_pending_despite_idle_and
     frame(session, result())  # a PREVIOUS turn's result, not this new input's
     mid = accept(session)
     frame(session, {'type': 'system', 'subtype': 'session_state_changed', 'state': 'idle'})
-    assert mid in session.pending and not events(host, 'input_stale')
+    assert mid in session.pending and not settlement(host.store.get('receipts', session.sid, mid))
     frame(session, result())  # even a later unrelated result is insufficient without delivery/start
-    assert mid in session.pending and not events(host, 'input_stale')
+    assert mid in session.pending and not settlement(host.store.get('receipts', session.sid, mid))
     frame(session, {'type': 'command_lifecycle', 'command_uuid': mid, 'state': 'queued'})
     frame(session, {'type': 'system', 'subtype': 'session_state_changed', 'state': 'idle'})
-    assert mid in session.pending and not events(host, 'input_stale')
+    assert mid in session.pending and not settlement(host.store.get('receipts', session.sid, mid))
     assert 'accepted input awaiting its result' in oc_claude.busy_reasons(session.record)
     echo(session, mid)  # an ordinary Send can be acknowledged before its native turn starts
     frame(session, result(queued_turn_count=None))  # a wake result without any explicit queue level
-    assert mid in session.pending and not events(host, 'input_stale')
+    assert mid in session.pending and not settlement(host.store.get('receipts', session.sid, mid))
     # A child result naming it proves nothing either.
     frame(session, result(mid, parent_tool_use_id='child'))
     assert mid in session.pending
-    # Once the actual native turn names it, the existing user-origin path is unchanged, now journaled.
+    # Once the actual native turn names it, the existing user-origin path is unchanged, now direct.
     frame(session, result(mid, origin=None))
     clear(session.record)
-    assert len(events(host, 'input_settled')) == 1
+    assert settlement(host.store.get('receipts', session.sid, mid))['reason'] == 'named_primary_result'
 
 
 @pytest.mark.parametrize('hold', [
@@ -224,13 +226,15 @@ def test_u11_stale_requires_idle_closed_unqueued_request_free_turn(projection, h
     host.sessions.pop(session.sid)
     host.reconstruct(copy.deepcopy(session.record))
     assert host.store.get('sessions', session.sid)['pending_message_uuids'] == [mid]
-    assert not events(host, 'input_stale')
+    assert not settlement(host.store.get('receipts', session.sid, mid))
     stored = host.store.get('sessions', session.sid)
     stored.update(native_session_state='idle', primary_turn_open=False, native_queued_turns=0,
                   pending_native_requests={}, native_wake_pending=False)
     host.reconstruct(stored)
     assert host.store.get('sessions', session.sid)['pending_message_uuids'] == []
-    assert host.store.get('receipts', session.sid, mid)['status'] == 'stale'
+    stale = host.store.get('receipts', session.sid, mid)
+    assert stale['status'] == 'stale'
+    assert settlement(stale)['reason'] == 'idle_closed_turn_after_delivery'
 
 
 @pytest.mark.parametrize('named', [True, False], ids=['named-background-completes', 'unnamed-stale-reported'])
@@ -243,9 +247,11 @@ def test_u11_reconstruct_repairs_old_receipts_without_replay_or_duplicate_events
     # Invent the old host's persisted state: raw/index/result evidence, but no settlement.
     raw = (json.dumps(value) + '\n').encode()
     with host.store.batch():
-        offset = host.store.append_bytes(session.sid, 1, 'stdout', raw)
-        cursor = session.event('native_frame', {'type': 'result', 'uuid': value['uuid']},
-                               stream='stdout', offset=offset, length=len(raw), _frame=raw)
+        host.store.append_bytes(session.sid, 1, 'stdout', raw)
+        cursor = host.store.cursor(time.time_ns())
+        host.store.put_result(session.sid, value['uuid'], cursor, background=not named,
+                              summary={key: value.get(key) for key in ('subtype', 'is_error', 'terminal_reason',
+                                  'result', 'origin', 'result_index', 'user_message_uuids')}, generation=1)
         receipt = host.store.get('receipts', session.sid, mid)
         if named:
             receipt['results'] = [{'identity': [value['uuid'], 1, ORIGIN, 1], **value, 'cursor': cursor}]
@@ -258,10 +264,11 @@ def test_u11_reconstruct_repairs_old_receipts_without_replay_or_duplicate_events
     assert repaired['completed'] if named else repaired['status'] == 'stale'
     assert host.store.get('sessions', session.sid)['pending_message_uuids'] == []
     assert not host.store.records('recoveries')
-    kind = 'input_settled' if named else 'input_stale'
-    assert len(events(host, kind)) == 1 and events(host, kind)[0]['detail']['result_cursor'] == cursor
+    assert settlement(repaired)['reason'] == ('named_primary_result' if named else 'idle_closed_turn_after_delivery')
+    assert settlement(repaired)['result_cursor'] == cursor
+    assert result_rows(session) == 1
     host.reconstruct(host.store.get('sessions', session.sid))
-    assert len(events(host, kind)) == 1
+    assert result_rows(session) == 1
     assert host.store.get('receipts', session.sid, mid) == repaired
     assert host.store.path(session.sid, 1, 'stdin').read_bytes() == stdin
 
@@ -290,7 +297,7 @@ def test_u11_background_supervision_and_recovery_classification_are_unchanged(pr
     assert session.record['interrupt_authorized'] == {'authority': 'fixture'}
     assert session.record['native_retry_active'] is error  # existing background success/error rule
     incident = [json.loads(row[0]) for row in host.store.db.execute(
-        "SELECT detail FROM events WHERE kind='incident' ORDER BY seq")
+        'SELECT detail_json FROM escalations WHERE sid=? ORDER BY created_at', (session.sid,))
         if json.loads(row[0])['category'] == 'capacity_quota']
     assert len(incident) == int(error)
     if error:
@@ -320,14 +327,15 @@ def test_u11_settlement_receipt_event_and_pending_rollback_with_native_read(proj
             frame(session, result(mid))
     session.restore_committed()  # the stdout drain's ordinary after-rollback recovery, not a new repair path
     assert host.store.get('receipts', session.sid, mid) == old_receipt
-    assert mid in session.pending and not events(host, 'input_settled')
-    assert not events(host, 'native_frame')
+    assert mid in session.pending and not settlement(old_receipt)
+    assert host.store.get('sessions', session.sid).get('last_result_cursor') is None
     assert not host.store.db.execute('SELECT 1 FROM results WHERE sid=?', (session.sid,)).fetchall()
     # Retained bytes are still exact raw; next indexed cursor does not reuse any rolled-back cursor.
     assert b'task-notification' in host.store.path(session.sid, 1, 'stdout').read_bytes()
     frame(session, result(mid))
-    assert host.store.get('receipts', session.sid, mid)['completed']
-    assert len(events(host, 'input_settled')) == 1
+    receipt = host.store.get('receipts', session.sid, mid)
+    assert receipt['completed'] and settlement(receipt)['reason'] == 'named_primary_result'
+    assert result_rows(session) == 1
 
 
 @pytest.mark.parametrize('origin', [None, ORIGIN], ids=['user-origin-compatibility', 'absorbed-background'])
@@ -342,8 +350,8 @@ def test_u11_late_named_result_completes_even_an_already_released_receipt(projec
     cursor = frame(session, result(mid, origin))
     receipt = host.store.get('receipts', session.sid, mid)
     assert receipt['completed'] and receipt['released_by_operator']  # keep the earlier disposition evidence
-    assert len(events(host, 'input_settled')) == 1
-    assert receipt['settlement_evidence']['result_cursor'] == cursor
+    assert settlement(receipt)['reason'] == 'named_primary_result'
+    assert settlement(receipt)['result_cursor'] == cursor
 
 
 def test_u11_old_generation_delivery_never_proves_a_new_inputs_turn_ended(projection):
@@ -354,18 +362,18 @@ def test_u11_old_generation_delivery_never_proves_a_new_inputs_turn_ended(projec
     receipt['generation'] = 2  # the echo and later result still belong to generation 1
     host.store.put('receipts', session.sid, receipt, mid)
     frame(session, result())
-    assert mid in session.pending and not events(host, 'input_stale')
+    assert mid in session.pending and not settlement(host.store.get('receipts', session.sid, mid))
     host.sessions.pop(session.sid)
     host.reconstruct(copy.deepcopy(session.record))
     assert host.store.get('sessions', session.sid)['pending_message_uuids'] == [mid]
-    assert not events(host, 'input_stale')
+    assert not settlement(host.store.get('receipts', session.sid, mid))
     # The generation-1 receipt can be settled by generation-1 explicit evidence, not by an idle guess.
     receipt['generation'] = 1
     host.store.put('receipts', session.sid, receipt, mid)
     host.sessions[session.sid] = session
     frame(session, result(mid, user_message_uuids=None, user_message_uuid=mid))
     clear(session.record)
-    assert len(events(host, 'input_settled')) == 1
+    assert settlement(host.store.get('receipts', session.sid, mid))['reason'] == 'named_primary_result'
 
 
 @pytest.mark.parametrize('origin', [None, ORIGIN])
@@ -378,8 +386,8 @@ def test_u11_explicitly_named_old_input_can_complete_in_a_later_generation(proje
     cursor = frame(session, result(mid, origin))
     receipt = host.store.get('receipts', session.sid, mid)
     assert receipt['completed'] and receipt['generation'] == 1
-    assert len(events(host, 'input_settled')) == 1
-    assert receipt['settlement_evidence']['result_cursor'] == cursor
+    assert settlement(receipt)['reason'] == 'named_primary_result'
+    assert settlement(receipt)['result_cursor'] == cursor
     clear(session.record)
 
 
@@ -391,8 +399,9 @@ def test_u11_due_wake_turn_prevents_unnamed_stale_release(projection):
     frame(session, result())
     session.update(native_wake_pending=True)
     frame(session, {'type': 'system', 'subtype': 'session_state_changed', 'state': 'idle'})
-    assert mid in session.pending and not events(host, 'input_stale')
+    assert mid in session.pending and not settlement(host.store.get('receipts', session.sid, mid))
     frame(session, result(mid))
-    assert host.store.get('receipts', session.sid, mid)['completed']
-    assert len(events(host, 'input_settled')) == 1
+    receipt = host.store.get('receipts', session.sid, mid)
+    assert receipt['completed']
+    assert settlement(receipt)['reason'] == 'named_primary_result'
     clear(session.record)

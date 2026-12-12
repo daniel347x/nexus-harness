@@ -1,7 +1,6 @@
 """The seams line R1 plugs into (contract R1 [ap:8QQOSQ] R1.10, clarification [ap:BQKQDF] item 69): a second kind of
-child of the fork parent (reader.child), the rows-readiness hook of a held rows_changed (catalog.set_rows_ready), an
-extra database the Reader's watcher follows (ReaderLink.watch_file), and the per-statement cut on any read
-connection (reader.StatementBudget).
+child of the fork parent (reader.child), an extra database the Reader's watcher follows (ReaderLink.watch_file), and
+the per-statement cut on any read connection (reader.StatementBudget).
 """
 import json
 from pathlib import Path
@@ -93,25 +92,8 @@ def test_child_needs_a_fork_parent_and_a_short_comm():
     assert reader.child(Bare(), 'x', 'm:f', comm='x') is None   # an in-process core: no child, nothing attached
 
 
-def test_the_rows_readiness_hook_and_its_default(tmp_path):
-    db = sqlite3.connect(tmp_path / 'rows.sqlite3')
-    db.execute('CREATE TABLE rows(sid TEXT, scope TEXT, seq INTEGER, changed INTEGER)')
-    db.execute("INSERT INTO rows VALUES ('a', 'main', 5, 9)")
-    params = {'execution_id': 'cc-a', 'since_changed': 3}
-    assert catalog.hold_ready(db, 'rows_changed', params, 3)       # today's read
-    asked, stand_in = [], object()
-    catalog.set_rows_ready(lambda store, params_, since: asked.append((store, params_, since)) or False)
-    try:
-        assert catalog.hold_ready(db, 'rows_changed', params, 3)      # no store given: today's read
-        assert not catalog.hold_ready(db, 'rows_changed', params, 3, store=stand_in)
-        assert asked == [(stand_in, params, 3)]                      # item 72b: the worker's store stand-in
-    finally:
-        catalog.set_rows_ready(None)
-    assert catalog.hold_ready(db, 'rows_changed', params, 3)
-
-
 def test_the_watcher_follows_an_extra_database(tmp_path):
-    extra = tmp_path / 'rows.sqlite3'
+    extra = tmp_path / 'extra.sqlite3'
     core, ours = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
     try:
         watcher = reader._Reader(ours, {'root': str(tmp_path), 'watch': [str(extra)]})

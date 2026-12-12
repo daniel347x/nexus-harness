@@ -63,9 +63,9 @@ async def halted(host, session, statuses=("closed",)):
 
 
 def incidents(host, category):
-    return [json.loads(row[0]) for row in host.store.db.execute(
-        "SELECT detail FROM events WHERE kind='incident' ORDER BY seq")
-        if json.loads(row[0]).get("category") == category]
+    return [body for body in (json.loads(row[0]) for row in host.store.db.execute(
+        'SELECT detail_json FROM escalations ORDER BY rowid'))
+        if body.get("category") == category]
 
 
 @pytest.mark.parametrize("role,text", [("worker", "lockout"), ("conductor", "lockout-wake"), ("Manager", "lockout")])
@@ -77,12 +77,7 @@ def test_lockout_ends_the_turn_halts_and_closes_without_session_recovery(tmp_pat
             await session.send(mid, text, "ORIGINAL")
             halt = await halted(host, session)
             sid = session.sid
-            # The host ended the native retry itself, through its own authorized interrupt, with a recorded authority.
-            authority = [json.loads(row[0]) for row in host.store.db.execute(
-                "SELECT detail FROM events WHERE sid=? AND kind='control_authority' "
-                "AND json_extract(detail, '$.operation')='interrupt' ORDER BY seq", (sid,))]
-            assert len(authority) == 1 and authority[0]["authority"].startswith(
-                "usage-limit lockout: seven_day, resets ")
+            # The host ended the native retry itself: the interrupted result and the quota-halt close are the proof.
             assert halt["rate_limit_type"] == "seven_day" and halt["resets_at"] > NOW and halt["attempts"] == 1
             receipt = host.store.get("receipts", sid, mid)
             assert receipt["completed"] and receipt["results"][0]["category"] == "interrupted"

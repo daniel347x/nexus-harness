@@ -19,7 +19,7 @@ import uuid
 
 import pytest
 
-from claude_headless import accounts, projector, restart, restart_state, syncer
+from claude_headless import accounts, restart, restart_state, syncer
 from claude_headless.host import Host
 from claude_headless.store import Store, private_dir
 from test_claude_accounts import native
@@ -66,11 +66,9 @@ def test_compaction_guarded_boundary_and_group_syncer_reclaim(tmp_path, monkeypa
         fresh_store.db.close()
 
     # 2. Pre-incremental populated DB converts via guarded --compact-store on owner.store.db outside a transaction,
-    #    preserving integrity, identity, store_epoch, working_store_revision, sqlite_sequence, and bumping
-    #    working_store_compaction_generation; offline rows.sqlite3 compacts too.
+    #    preserving integrity, identity, store_epoch and receipt_seq, and bumping compaction_generation.
     h = _make_guarded_harness(tmp_path, monkeypatch, 'convert')
     host_db_path = Path(h.state_root) / 'host.sqlite3'
-    rows_db_path = Path(h.state_root) / 'rows.sqlite3'
 
     # Re-create host.sqlite3 as a genuine pre-incremental (auto_vacuum=0) populated DB with bloated free pages.
     with restart_state.journal(h.state_root) as owner:
@@ -78,36 +76,21 @@ def test_compaction_guarded_boundary_and_group_syncer_reclaim(tmp_path, monkeypa
         sid = str(uuid.uuid4())
         with st.batch():
             for i in range(60):
-                st.event(sid, 1, 'native_frame', {'type': 'stream_event', 'pad': 'X' * 4096})
+                st.put('receipts', sid, {'message_uuid': f'pad-{i}', 'submitted': 'X' * 4096,
+                                         'status': 'accepted'}, f'pad-{i}')
         # Convert the fixture DB down to auto_vacuum=0 (simulating pre-U01 DB) then create free space.
         st.db.execute('PRAGMA wal_checkpoint(TRUNCATE)')
         st.db.execute('PRAGMA auto_vacuum=NONE')
         st.db.execute('VACUUM')
         assert st.db.execute('PRAGMA auto_vacuum').fetchone()[0] == 0
         with st.batch():
-            st.db.execute("DELETE FROM events WHERE sid=? AND seq <= 55", (sid,))
-            st.db.execute("INSERT OR REPLACE INTO meta VALUES ('working_store_revision', '7')")
+            st.db.execute("DELETE FROM receipts WHERE sid=? AND mid NOT IN ('pad-0','pad-1','pad-2','pad-3','pad-4')",
+                          (sid,))
         before_identity = st.identity
         before_epoch = st._store_epoch()
-        before_head = st.event_head()
-        before_rev = st.source_revision()
+        before_seq = int(st.db.execute("SELECT value FROM meta WHERE key='receipt_seq'").fetchone()[0])
         before_bytes = host_db_path.stat().st_size
-        assert before_head >= 60
-
-    # Also create a populated pre-incremental rows.sqlite3 beside it to verify offline rows compaction.
-    rdb = sqlite3.connect(str(rows_db_path), isolation_level=None)
-    try:
-        rdb.execute('PRAGMA auto_vacuum=NONE')
-        rdb.execute('PRAGMA journal_mode=WAL')
-        rdb.execute('CREATE TABLE rows_meta(key TEXT PRIMARY KEY, value TEXT NOT NULL)')
-        rdb.execute('CREATE TABLE pad(id INTEGER PRIMARY KEY, body TEXT)')
-        for i in range(40):
-            rdb.execute('INSERT INTO pad(body) VALUES (?)', ('Y' * 4096,))
-        rdb.execute('DELETE FROM pad WHERE id <= 38')
-        rdb.execute('PRAGMA wal_checkpoint(TRUNCATE)')
-    finally:
-        rdb.close()
-    assert rows_db_path.stat().st_size > 16384
+        assert before_bytes > 16384
 
     # Track exact compact_store calls and verify it executes on owner.store.db outside a transaction.
     compact_calls = []
@@ -132,9 +115,8 @@ def test_compaction_guarded_boundary_and_group_syncer_reclaim(tmp_path, monkeypa
     assert comp['host']['after']['db_bytes'] < before_bytes
     assert comp['host']['after']['identity'] == before_identity
     assert comp['host']['after']['store_epoch'] == before_epoch
-    assert comp['host']['after']['working_store_revision'] == before_rev
-    assert comp['host']['after']['event_head'] == before_head
-    assert comp['rows']['after']['auto_vacuum'] == 2 and comp['rows']['after']['integrity_ok'] is True
+    assert comp['host']['after']['receipt_seq'] == before_seq
+    assert 'rows' not in comp and 'event_head' not in comp['host']['after']
 
     # Replaying the completed operation never re-runs compact_store.
     replayed = _invoke_guarded(h, compact_store=True)
@@ -145,7 +127,7 @@ def test_compaction_guarded_boundary_and_group_syncer_reclaim(tmp_path, monkeypa
     with restart_state.journal(h.state_root) as owner:
         assert owner.store.db.execute(
             "SELECT value FROM meta WHERE key='working_store_compaction_generation'").fetchone()[0] == '1'
-        assert owner.store.event_head() == before_head
+        assert int(owner.store.db.execute("SELECT value FROM meta WHERE key='receipt_seq'").fetchone()[0]) == before_seq
         assert owner.store.db.execute('PRAGMA auto_vacuum').fetchone()[0] == 2
 
     # 3. Recovery bypass & crash-after-started -> interrupted + normal service restoration without re-running compaction.
@@ -336,12 +318,10 @@ def test_compaction_guarded_boundary_and_group_syncer_reclaim(tmp_path, monkeypa
     async def group_scenario():
         g_root = tmp_path / 'group-sync'
         prev_sync = syncer.start_override('group')
-        prev_proj = projector.start_override('inline')
         try:
             host = Host(g_root / 'state', g_root / 'host.sock', builder, auth)
         finally:
             syncer.start_override(prev_sync)
-            projector.start_override(prev_proj)
         assert host.syncer is not None
         await host.syncer.start()
         try:
@@ -351,7 +331,8 @@ def test_compaction_guarded_boundary_and_group_syncer_reclaim(tmp_path, monkeypa
             sid = str(uuid.uuid4())
             with st.batch():
                 for i in range(120):
-                    st.event(sid, 1, 'native_frame', {'type': 'stream_event', 'pad': 'Z' * 4096})
+                    st.put('receipts', sid, {'message_uuid': f'pad-{i}', 'submitted': 'Z' * 4096,
+                                             'status': 'accepted'}, f'pad-{i}')
             await host.syncer.durable()
             # Force initial checkpoint so main file grows to accommodate the 120 bloated rows.
             db_file = st.root / 'host.sqlite3'
@@ -363,9 +344,10 @@ def test_compaction_guarded_boundary_and_group_syncer_reclaim(tmp_path, monkeypa
             main_grown = db_file.stat().st_size
             assert main_grown > 250_000
 
-            # Delete most events to populate SQLite freelist.
+            # Delete most receipts to populate SQLite freelist.
             with st.batch():
-                st.db.execute('DELETE FROM events WHERE sid=? AND seq <= 110', (sid,))
+                st.db.execute("DELETE FROM receipts WHERE sid=? AND mid NOT IN ('pad-0','pad-1','pad-2','pad-3','pad-4')",
+                              (sid,))
             await host.syncer.durable()
             assert st.db.execute('PRAGMA freelist_count').fetchone()[0] > 0
 
@@ -373,7 +355,7 @@ def test_compaction_guarded_boundary_and_group_syncer_reclaim(tmp_path, monkeypa
             reader = sqlite3.connect(f'file:{db_file}?mode=ro', uri=True, isolation_level=None)
             try:
                 reader.execute('BEGIN')
-                reader.execute('SELECT COUNT(*) FROM events').fetchone()
+                reader.execute('SELECT COUNT(*) FROM receipts').fetchone()
 
                 commit_before = st.commit_seq
                 core_syncs_before = host.syncer.core_sync_count
@@ -416,10 +398,11 @@ def test_compaction_guarded_boundary_and_group_syncer_reclaim(tmp_path, monkeypa
             # Also verify Syncer's real _finish_log tail-checkpoint path runs after a deferred reclaim commit.
             with st.batch(defer_sync=True):
                 for i in range(40):
-                    st.event(sid, 1, 'native_frame', {'type': 'stream_event', 'pad': 'W' * 4096})
+                    st.put('receipts', sid, {'message_uuid': f'tail-{i}', 'submitted': 'W' * 4096,
+                                             'status': 'accepted'}, f'tail-{i}')
             await host.syncer.durable()
             with st.batch(defer_sync=True):
-                st.db.execute('DELETE FROM events WHERE sid=? AND seq > 110', (sid,))
+                st.db.execute("DELETE FROM receipts WHERE sid=? AND mid LIKE 'tail-%'", (sid,))
             await host.syncer.durable()
             tail_before = host.syncer.tail_checkpoints
             monkeypatch.setattr(syncer, 'RESTART_FRAMES', 1)
@@ -456,15 +439,16 @@ def test_wal_size_limit_and_post_vacuum_truncate(tmp_path, monkeypatch):
         sid = str(uuid.uuid4())
         with st.batch():
             for i in range(60):
-                st.event(sid, 1, 'native_frame', {'type': 'stream_event', 'pad': 'Z' * 4096})
-        before_head = st.event_head()
+                st.put('receipts', sid, {'message_uuid': f'pad-{i}', 'submitted': 'Z' * 4096,
+                                         'status': 'accepted'}, f'pad-{i}')
+        before_seq = int(st.db.execute("SELECT value FROM meta WHERE key='receipt_seq'").fetchone()[0])
 
     result = _invoke_guarded(h, compact_store=True)
     assert result['service']['state'] == 'ready' and result['requested_transition'] == 'succeeded'
     comp = result['compaction']
     assert comp['state'] == 'completed'
     assert comp['host']['after']['integrity_ok'] is True
-    assert comp['host']['after']['event_head'] == before_head
+    assert comp['host']['after']['receipt_seq'] == before_seq
     # Without the post-VACUUM TRUNCATE the WAL holds every page VACUUM rewrote (about the database's size).
     assert comp['host']['after']['wal_bytes'] == 0
 
@@ -472,27 +456,27 @@ def test_wal_size_limit_and_post_vacuum_truncate(tmp_path, monkeypatch):
 def test_maintain_working_store_reclaim_is_idle_gated_adaptive_and_cooled_down(tmp_path):
     """[ap:13XBRB] / [ap:K6C5Y5]: incremental page reclamation never stalls the 1s supervision loop during active
     writes or forgets, adapts page count to RECLAIM_TARGET_MS (5 ms), and backs off after slow seeks."""
-    from claude_headless import host as host_mod, projector, syncer
+    from claude_headless import host as host_mod, syncer
 
     clock = [1000.0]
     prev_sync = syncer.start_override('inline')
-    prev_proj = projector.start_override('inline')
     try:
         host = host_mod.Host(tmp_path / 'state', tmp_path / 'host.sock',
                              lambda *a, **k: None, lambda *a, **k: None,
                              monotonic=lambda: clock[0])
     finally:
         syncer.start_override(prev_sync)
-        projector.start_override(prev_proj)
 
     try:
         st = host.store
         sid = str(uuid.uuid4())
         with st.batch():
             for i in range(40):
-                st.event(sid, 1, 'native_frame', {'type': 'stream_event', 'pad': 'X' * 4096})
+                st.put('receipts', sid, {'message_uuid': f'pad-{i}', 'submitted': 'X' * 4096,
+                                         'status': 'accepted'}, f'pad-{i}')
         with st.batch():
-            st.db.execute('DELETE FROM events WHERE sid=? AND seq <= 35', (sid,))
+            st.db.execute("DELETE FROM receipts WHERE sid=? AND mid NOT IN ('pad-0','pad-1','pad-2','pad-3','pad-4')",
+                          (sid,))
         assert st.db.execute('PRAGMA freelist_count').fetchone()[0] > 0
 
         calls = []
@@ -515,7 +499,7 @@ def test_maintain_working_store_reclaim_is_idle_gated_adaptive_and_cooled_down(t
 
         # 3. Active write resets quiet window -> 0 reclaim even after +4s.
         with st.batch():
-            st.event(sid, 1, 'native_frame', {'type': 'user', 'pad': 'Y'})
+            st.put('receipts', sid, {'message_uuid': 'quiet', 'submitted': 'Y', 'status': 'accepted'}, 'quiet')
         assert host._reclaim_working_store_step() == 0 and calls == []
         clock[0] += host_mod.RECLAIM_IDLE_SECONDS - 1.0
         assert host._reclaim_working_store_step() == 0 and calls == []

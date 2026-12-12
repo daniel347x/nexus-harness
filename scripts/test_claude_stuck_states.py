@@ -39,9 +39,9 @@ async def finished(host, session, text):
 
 
 def incidents(host, category):
-    return [json.loads(row[0]) for row in host.store.db.execute(
-        "SELECT detail FROM events WHERE kind='incident' ORDER BY seq")
-        if json.loads(row[0]).get('category') == category]
+    return [body for body in (json.loads(row[0]) for row in host.store.db.execute(
+        'SELECT detail_json FROM escalations ORDER BY rowid'))
+        if body.get('category') == category]
 
 
 # ------------------------------------------------------------------------------------ 1 · scoped supervision
@@ -118,7 +118,6 @@ def test_a_cleared_durability_failure_resumes_retention_with_the_gap_journaled(t
             assert row['cleared'] and row['state'] == 'ready' and not row.get('infrastructure_error')
             assert row['retention_gap']['lost_bytes']['stdout'] > 0 and row['protocol_attention']
             assert not any('durability' in r for r in settlement_blockers(session.record, automatic=False))
-            assert incidents(host, 'infrastructure_error_cleared')
             await finished(host, session, 'after the gap')   # the stdout parser resumed at a frame boundary
         finally:
             await cleanup(host)
@@ -133,8 +132,7 @@ def test_a_resync_mid_frame_retains_the_broken_rest_and_parses_on(tmp_path):
             mid = str(uuid.uuid4())
             await session.send(mid, 'a turn after a mid-frame gap', 'x')
             await until(lambda: host.store.get('receipts', session.sid, mid)['completed'])
-            kinds = [row['kind'] for row in host.store.db.execute('SELECT kind FROM events WHERE sid=?', (session.sid,))]
-            assert 'raw_resync_fragment' in kinds
+            assert not session.stdout_resync  # the fragment was skipped and parsing continued
         finally:
             await cleanup(host)
     asyncio.run(scenario())
@@ -257,7 +255,6 @@ def test_overnight_crash_failed_login_recovery_then_release_and_resume(tmp_path)
             await until(lambda: resumed.record.get('initialized') and not resumed.record.get('setting_control_pending'))
             assert resumed.generation == 2 and not resumed.pending
             await finished(host, resumed, 'morning follow-up')
-            assert incidents(host, 'input_released')
             again = host.supervisor.release_input(sid, 'nothing left')
             assert again['released'] == [] and again['held'] == []
         finally:

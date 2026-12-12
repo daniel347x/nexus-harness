@@ -8,7 +8,7 @@ import pytest
 from claude_headless.host import Host
 from claude_headless import adoption
 from test_claude_forget import ended
-from test_claude_rows_backfill import close, host_at
+from test_claude_headless_host import close, host_at
 
 DEAD = {'pid': 2 ** 30 + 7, 'start_ticks': '1', 'boot_id': 'not-this-boot'}  # no such PID: witness() is None
 
@@ -46,7 +46,7 @@ def finished_shapes(host):
     sids['settled_inputs'] = settled
     streamed = ended(host)['native_uuid']
     (host.root / streamed / 'g000001' / 'stdout.bin').write_bytes(b'12345')
-    host.store.event(streamed, 1, 'fixture', stream='stdout', offset=0, length=5)
+    host.store.advance_stream(streamed, 1, 'stdout', 5)
     sids['streamed'] = streamed
     sids['halt_closed'] = ended(host, quota_halt={'generation': 1, 'status': 'closed'})['native_uuid']
     sids['halt_older_generation'] = ended(host, quota_halt={'generation': 0, 'status': 'halted'})['native_uuid']

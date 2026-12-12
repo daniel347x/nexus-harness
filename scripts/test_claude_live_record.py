@@ -105,17 +105,15 @@ def test_a_later_host_takes_over_the_first_hosts_live_generation(tmp_path, monke
             assert session.process.pid == child.pid and session.generation == GENERATION and session.lock_fd is None
             assert record['context_binding_sha256'] == session.record['context_binding_sha256']
             assert host.warm == {'adopted': ['cc-' + sid], 'ended': [], 'pipe': [], 'uncertain': []}
-            kinds = lambda kind: [dict(row) for row in host.store.db.execute(
-                'SELECT * FROM events WHERE sid=? AND kind=? ORDER BY seq', (sid, kind))]
             await until(lambda: any(json.loads(raw).get('request', {}).get('subtype') == 'initialize' for raw in written(run)))
 
-            # The suffix projected once; the partial frame stays unindexed, to be read again from its start.
+            # The suffix was parsed once from its start; the partial frame stays unindexed, to be read again.
             size = (run / 'stdout.bin').stat().st_size
-            frames = [json.loads(row['detail']) for row in kinds('native_frame') if row['offset'] >= start]
+            suffix = (run / 'stdout.bin').read_bytes()[start:].rpartition(b'\n')[0]
+            frames = [json.loads(line) for line in suffix.splitlines() if line]
             assert [frame.get('uuid') for frame in frames if frame.get('type') == 'assistant'] == ['fixture-suffix-assistant']
             partial = (run / 'stdout.bin').read_bytes().rindex(b'\n') + 1
             assert channels.stream_end(host.store, sid, GENERATION, 'stdout') == partial < size
-            assert not [row for row in kinds('raw_reconciliation_gap') if row['stream'] in ('stdout', 'stderr')]
             assert channels.stream_end(host.store, sid, GENERATION, 'stderr') == (run / 'stderr.bin').stat().st_size
             assert not session.record.get('protocol_attention')
 

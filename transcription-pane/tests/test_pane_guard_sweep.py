@@ -10,8 +10,8 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import server  # noqa: F401  (puts scripts/ on sys.path the way production does)
-from claude_live import ClaudeFacade, LiveIndex
-from claude_reader import ClaudeReader, ReaderError, parse_record
+from claude_live import ClaudeFacade
+from claude_reader import ClaudeReader, ReaderError
 
 UUID = '0f0f0f0f-1111-4111-8111-222222222222'
 EX = 'cc-' + UUID
@@ -37,8 +37,6 @@ class Host:
             return [dict(self.record)]
         if method == 'reconnect':
             return {**self.record, 'generation': 2, 'state': 'initializing', 'owner': 'host'}
-        if method == 'replay':
-            return {'events': [], 'cursor': params.get('cursor'), 'has_more': False, 'gap': False}
         if method == 'get_settings':
             self.readbacks = getattr(self, 'readbacks', 0) + 1
             return {'state': 'applied', 'applied': True, 'model': 'claude-opus-5-5', 'effort': 'high',
@@ -103,33 +101,6 @@ class RecheckSettings(unittest.TestCase):
             self.assertEqual(result['settingsReadback']['model'], 'claude-opus-5-5')
             self.assertEqual(host.readbacks, 1)
             self.assertNotIn('begin_control', host.calls)
-
-
-class SubagentPermissionIsNotTheManagersTurn(unittest.TestCase):
-    def setUp(self):
-        self.temp = tempfile.TemporaryDirectory()
-        self.facade = ClaudeFacade(ClaudeReader([{'id': 'f', 'root': self.temp.name}]), Host(dead()))
-
-    def tearDown(self):
-        self.temp.cleanup()
-
-    def observe(self, idx, value, kind='native_frame', detail=None):
-        text, root = parse_record((json.dumps(value) + '\n').encode())
-        event = {'generation': 1, 'kind': kind, 'time': 1.0, 'detail': detail or {}}
-        self.facade._observe_activity(idx, event, root.members(), text)
-
-    def test_child_permission_prompts_leave_an_idle_manager_idle(self):
-        idx = LiveIndex(EX)
-        self.observe(idx, {'type': 'result', 'subtype': 'success', 'session_id': UUID})
-        self.assertEqual(idx.activity[1]['state'], 'idle')
-        self.observe(idx, {'type': 'control_request', 'request_id': 'r1', 'session_id': UUID,
-                           'request': {'subtype': 'can_use_tool', 'tool_name': 'Bash', 'agent_id': 'a1'}})
-        self.assertEqual(idx.activity[1]['state'], 'idle')
-        self.assertEqual(idx.permission_requests, {})
-        # The Manager's own permission prompt still shows.
-        self.observe(idx, {'type': 'control_request', 'request_id': 'r2', 'session_id': UUID,
-                           'request': {'subtype': 'can_use_tool', 'tool_name': 'Bash'}})
-        self.assertEqual(idx.activity[1]['state'], 'permission')
 
 
 if __name__ == '__main__':

@@ -70,7 +70,6 @@ def emit(session, frame):
     with session.store.batch():
         offset = session.store.append_bytes(session.sid, session.generation, 'stdout', data)
         session.frame(data, offset, len(data))
-    return session.store.cursor(session.store.event_head())
 
 
 @contextmanager
@@ -106,8 +105,6 @@ def retained(store, sid, generation, started_at, label):
     (folder / 'stdin.bin').write_text(json.dumps({'type': 'control_request', 'request_id': request_id,
                                                'request': {'subtype': 'initialize'}}) + '\n')
     (folder / 'stdout.bin').write_text(json.dumps(response) + '\n' + json.dumps(init) + '\n')
-    store.event(sid, generation, 'launch_intent', arrival_time=started_at)
-    store.event(sid, generation, 'stdin_written', {'intent_kind': 'control', 'request_id': request_id})
     return generation_auth_witness(launch, sid, generation, request_id, response, init)
 
 
@@ -165,23 +162,19 @@ def test_existing_schema_adds_columns_and_transfers_control_facts(tmp_path):
     db.execute('INSERT INTO sessions VALUES (?,?)', (sid, json.dumps(row)))
     db.execute('INSERT INTO receipts VALUES (?,?,?)', (sid, 'mid', json.dumps(receipt)))
     db.execute('INSERT INTO results VALUES (?,?,?,?,?)', (sid, 'result', 11, 0, None))
-    for seq, kind, detail, stream, length in [
-            (10, 'native_frame', {'type': 'command_lifecycle'}, None, None),
-            (11, 'native_frame', {'type': 'result', 'parent_tool_use_id': None}, None, None),
-            (12, 'native_frame', {'type': 'control_request'}, 'stdout', len(raw)),
-            (13, 'stdin_closed', {}, None, None)]:
-        db.execute('INSERT INTO events VALUES (?,?,?,?,?,?,?,?,?)',
-                   (seq, sid, 1, float(seq), kind, json.dumps(detail), stream, 0, length))
     db.commit()
     db.close()
     value = Store(root)
     try:
+        # The dead event table and its history are dropped on this open; no control fact is re-read from them.
+        tables = {row[0] for row in value.db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        assert not tables & {'events', 'working_store', 'rows', 'row_parts', 'row_keys', 'row_diagnostics',
+                             'row_incidents', 'inventory_duplicates_seen'}
         facts = value.db.execute('SELECT * FROM sessions WHERE sid=?', (sid,)).fetchone()
-        assert facts['first_turn_at'] == 10.0 and facts['stdin_closed_generation'] == 1
-        assert json.loads(facts['pending_native_requests_json'])['dialog']['length'] == len(raw)
-        assert tuple(value.db.execute('SELECT generation,parent_tool_use_id FROM results').fetchone()) == (1, None)
+        assert facts['first_turn_at'] is None  # the deleted event log is never consulted
+        assert value.db.execute('SELECT parent_tool_use_id FROM results').fetchone()[0] is None
         stored = value.get('receipts', sid, 'mid')
-        assert stored['lifecycle'][0]['is_primary'] is True and stored['delivered_kind'] == 'command_lifecycle'
+        assert stored['lifecycle'][0]['state'] == 'started' and stored['original'] == 'hello'
         assert value.generation_auth_entries(sid) == []  # no initialization is invented
     finally:
         value.db.close()
@@ -222,10 +215,6 @@ def test_active_workflowy_control_transfer_preserves_recovery_and_drops_legacy_p
     for sid, gen in ((active, 1), (closed, 1)):
         key, _, stale, _ = legacy_invocation(sid, gen, v2=v2)
         store.db.execute('INSERT INTO permissions VALUES (?,?,?,?)', (sid, gen, 'permission-one', json.dumps(stale)))
-        store.event(sid, gen, 'workflowy_invocation_outcome',
-                    {'invocation_id': key, 'tool_use_id': 'original-tool', 'state': 'resolved'})
-    store.event(active, 2, 'workflowy_invocation_outcome',
-                {'invocation_id': expected, 'tool_use_id': 'original-tool', 'state': 'ambiguous'})
     store.commit()
     store.phase1_control_schema()
     assert store.db.execute("SELECT name FROM sqlite_master WHERE name='permissions'").fetchone() is None
@@ -237,11 +226,8 @@ def test_active_workflowy_control_transfer_preserves_recovery_and_drops_legacy_p
         assert decision['request_hash'] == digest
         assert decision['response_raw'] == '{"type":"control_response","exact":1.50,"note":"雪"}'
         assert 'request_raw' not in decision and 'unused_legacy_payload' not in decision
-        calls = WorkflowyInvocations()
-        calls.restore(decisions, outcomes)
-        reissue = calls.prepare({'request_id': 'reissue', 'tool_use_id': 'next-tool',
-                                 'tool_name': 'mcp__workflowy__node'}, invocation['input_raw'])
-        assert reissue['invocation_id'] == expected and reissue['intent'] == 'recover'
+        # The event log that carried historical outcomes is gone; the latest permission decision alone survives.
+        assert outcomes == []
     store.phase1_control_schema()  # a settled start has no legacy table to transfer again
     assert store.db.execute('SELECT COUNT(*) FROM workflowy_invocations').fetchone()[0] == 1
 
@@ -331,9 +317,8 @@ def test_live_auth_witness_current_generation_one_waits_for_both_facts(store, re
 
 
 @pytest.mark.parametrize('reverse', [False, True])
-@pytest.mark.parametrize('startup_transfer', [False, True])
 def test_adoption_between_initialization_facts_keeps_the_generation_witness(
-        store, reverse, startup_transfer, monkeypatch):
+        store, reverse, monkeypatch):
     async def scenario():
         host, session = host_session(store, initialize_request_id='initialize-one')
         launch, response, init = initialization(session.sid, 1)
@@ -345,13 +330,6 @@ def test_adoption_between_initialization_facts_keeps_the_generation_witness(
         monkeypatch.setattr(session, 'verify_initial_settings', no_settings)
         frames = [init, response] if reverse else [response, init]
         emit(session, frames[0])
-        if startup_transfer:
-            # An older writer had no tiny init proof; startup must transfer that partial fact while raw exists.
-            session.record.pop('generation_init_auth', None)
-            store.put('sessions', session.sid, session.record)
-            store.db.execute("DELETE FROM meta WHERE key='phase2_control_backfill'")
-            store.commit()
-            store.phase2_control_schema()
         adopted = NativeSession(host, store.get('sessions', session.sid), session.process, None)
         host.sessions[session.sid] = adopted
         monkeypatch.setattr(adopted, 'verify_initial_settings', no_settings)
@@ -393,29 +371,6 @@ def test_generation_rollover_preserves_witness_before_record_overwrite(store):
                                                              source.index('stamp_generation_end'))
 
 
-@pytest.mark.parametrize('generations', [1, 3])
-def test_startup_backfills_every_generation_including_current_one(store, generations):
-    sid = str(uuid.uuid4())
-    store.put('sessions', sid, record(sid, generations, context_generation_started_at=100.0 * generations))
-    expected = {g: retained(store, sid, g, 100.0 * g, f'account-{g}') for g in range(1, generations + 1)}
-    store.db.execute("DELETE FROM meta WHERE key='phase2_control_backfill'")
-    store.commit()
-    root = store.root
-    store.db.close()
-    store.db = sqlite3.connect(root / 'host.sqlite3')
-    store.db.row_factory = sqlite3.Row
-    store.phase2_control_schema()
-    entries = store.generation_auth_entries(sid)
-    assert [entry['generation'] for entry in entries] == list(range(1, generations + 1))
-    for entry in entries:
-        gen = entry['generation']
-        assert entry['auth_witness'] == expected[gen]
-        assert entry['started_at'] == 100.0 * gen
-        assert entry['ended_at'] == (100.0 * (gen + 1) if gen < generations else None)
-    with no_event_reads(store):
-        store.phase2_control_schema()  # the startup marker prevents another history scan
-
-
 def test_pretruncation_helper_and_usage_cross_account_need_no_event_or_stdout_reads(store, monkeypatch):
     sid = str(uuid.uuid4())
     current = record(sid, 2, account=account('second'), context_generation_started_at=200.0,
@@ -427,8 +382,7 @@ def test_pretruncation_helper_and_usage_cross_account_need_no_event_or_stdout_re
         entry = ensure_generation_auth_witness(store, store.path(sid, 1, 'stdout').parent, sid, 1,
                                                started_at=100.0, ended_at=200.0)
     assert entry['auth_witness'] == expected
-    store.db.execute('DROP TABLE events')
-    store.commit()
+    assert not store.db.execute("SELECT 1 FROM sqlite_master WHERE name='events'").fetchone()
     original = Path.open
     def no_stdout(path, *args, **kwargs):
         if path.name == 'stdout.bin':
@@ -525,37 +479,12 @@ def test_writer_commits_closed_generation_atomically(store, monkeypatch):
         assert session.input_ended.is_set()
         assert store.db.execute('SELECT stdin_closed_generation FROM sessions WHERE sid=?',
                                 (session.sid,)).fetchone()[0] == 1
-        assert store.db.execute("SELECT COUNT(*) FROM events WHERE sid=? AND kind='stdin_closed'",
-                                (session.sid,)).fetchone()[0] == 1
     asyncio.run(scenario())
 
 
 def background_frame(tool_id='tool', command='sleep 60', *, name='Bash'):
     return {'type': 'assistant', 'message': {'content': [{'type': 'tool_use', 'id': tool_id, 'name': name,
              'input': {'command': command, 'run_in_background': True}}]}}
-
-
-@pytest.mark.parametrize('task_first', [False, True])
-def test_startup_transfers_active_input_and_lifecycle_without_record_tool_binding(store, task_first):
-    host, session = host_session(store, background_tasks={
-        'task': {'task_id': 'task', 'run_id': 'run', 'tool_input': {'command': 'old preview ' * 1000}}})
-    assistant = background_frame(command='sleep 60; ' + ' ' * 2000 + 'date -u')
-    lifecycle = {'type': 'system', 'subtype': 'task_started', 'task_id': 'task', 'run_id': 'run',
-                 'tool_use_id': 'tool', 'is_backgrounded': True}
-    for event in ([lifecycle, assistant] if task_first else [assistant, lifecycle]):
-        raw = (json.dumps(event) + '\n').encode()
-        with store.batch():
-            offset = store.append_bytes(session.sid, 1, 'stdout', raw)
-            store.event(session.sid, 1, 'native_frame', {key: event.get(key) for key in ('type', 'subtype')},
-                        stream='stdout', offset=offset, length=len(raw))
-    assert store.get_background_task_input(session.sid, 1, 'tool') is None
-    store.db.execute("DELETE FROM meta WHERE key='phase2_control_backfill'")
-    store.commit()
-    store.phase2_control_schema()
-    with no_event_reads(store):
-        item = store.get_background_task_input(session.sid, 1, task_id='task', run_id='run')
-        assert item['tool_use_id'] == 'tool' and len(json.loads(item['input_raw'])['command']) > 2000
-        assert 'tool_input' not in store.get('sessions', session.sid)['background_tasks']['task']
 
 
 @pytest.mark.parametrize('task_first', [False, True])
@@ -776,7 +705,8 @@ def test_cutover_removes_nonconversation_fallbacks_and_trim():
     assert source.count('phases unavailable') >= 2
     assert (SCRIPTS / 'usage_db_phases.py').is_file()
     assert callable(oc_telemetry.agy_steps)
-    # Keep Phase 3 and Phase 4 artifacts intact.
-    for name in ('projector.py', 'rows.py'):
-        assert (SCRIPTS / 'claude_headless' / name).is_file()
+    # Phase 3 removed the projector, the row module and the comparison tool outright.
+    for path in (SCRIPTS / 'claude_headless' / 'projector.py', SCRIPTS / 'claude_headless' / 'rows.py',
+                 SCRIPTS / 'claude_rows_compare.py'):
+        assert not path.exists(), path
     ast.parse(source)
