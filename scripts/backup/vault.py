@@ -38,6 +38,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterator, Protocol
 
+from adapters import os_probes
+
 from . import catalog as _catalog
 from . import decisions as _decisions
 from .catalog import Asset, Catalog, is_clean_group_receipt
@@ -1559,6 +1561,15 @@ def restore_git_group(
     return restored
 
 
+def _check_snapshot_receipt_schema(receipt: Any, snapshot: str) -> None:
+    """Accept a v2 receipt with no `schema` (historical) or `backup-snapshot/1`; refuse any other value."""
+    if not isinstance(receipt, dict):
+        return
+    schema = receipt.get("schema")
+    if schema is not None and schema != "backup-snapshot/1":
+        raise SnapshotError(f"{snapshot}: unsupported backup snapshot schema {schema!r}")
+
+
 # @beacon[
 #   id=backup@restore_group,
 #   slice_labels=opc-backup,
@@ -1593,6 +1604,7 @@ def restore_group(
     receipt = read_json(snap_path / "receipt.json")
     if not SNAPSHOT_RE.fullmatch(snapshot) or not isinstance(receipt, dict):
         raise GuardError(f"no readable snapshot {snapshot}")
+    _check_snapshot_receipt_schema(receipt, snapshot)
     result = (receipt.get("groups") or {}).get(group)
     asset = cat.groups.get(group)
     if not is_clean_group_receipt(result) or asset is None:
@@ -1619,6 +1631,7 @@ def restore_group(
         holder = result.get("held_in") or snapshot
         holder_path = root / "snapshots" / holder
         held = read_json(holder_path / "receipt.json")
+        _check_snapshot_receipt_schema(held, holder)
         held_group = ((held or {}).get("groups") or {}).get(group)
         if not is_clean_group_receipt(held_group):
             raise SnapshotError(f"{holder} holds no good copy of group {group}")
@@ -1684,51 +1697,6 @@ def restore_side(
 # ---------------------------------------------------------------- owner_running & restore_in_place
 
 
-def _holders(paths: list[Path | str]) -> tuple[list[tuple[int, str, str]], int]:
-    wanted = {os.path.realpath(str(p)) for p in paths}
-    found: list[tuple[int, str, str]] = []
-    hidden = 0
-    try:
-        entries = list(os.scandir("/proc"))
-    except OSError:
-        return found, hidden
-    for entry in entries:
-        if not entry.name.isdigit() or int(entry.name) == os.getpid():
-            continue
-        try:
-            fds = os.listdir(f"/proc/{entry.name}/fd")
-        except PermissionError:
-            hidden += 1
-            continue
-        except OSError:
-            continue
-        for fd in fds:
-            try:
-                target = os.readlink(f"/proc/{entry.name}/fd/{fd}")
-            except OSError:
-                continue
-            if target in wanted:
-                try:
-                    name = Path(f"/proc/{entry.name}/comm").read_text(encoding="utf-8", errors="replace").strip()
-                except OSError:
-                    name = "?"
-                found.append((int(entry.name), name, target))
-    return found, hidden
-
-
-def _lock_held(path: Path) -> bool:
-    try:
-        st = os.stat(path)
-    except FileNotFoundError:
-        return False
-    key = f"{os.major(st.st_dev):02x}:{os.minor(st.st_dev):02x}:{st.st_ino}"
-    try:
-        with open("/proc/locks", encoding="utf-8") as handle:
-            return any(len(fields) > 5 and fields[5] == key for fields in (line.split() for line in handle))
-    except OSError:
-        return False
-
-
 def _unit_active(unit: str, user: bool = False) -> bool | None:
     try:
         done = subprocess.run(
@@ -1759,9 +1727,13 @@ def owner_running(cat: Catalog, group: str, target: Path, *, systemd_port: Any =
     asset = cat.groups[group]
     rules = asset.restore or {}
     reasons: list[str] = []
-    holders, _ = _holders([target, *(f"{target}{s}" for s in SQLITE_SIDECARS)])
-    for pid, name, path in holders[:5]:
-        reasons.append(f"{name} (pid {pid}) holds {Path(path).name} open")
+    scan = os_probes.scan_proc_fds(
+        [target, *(f"{target}{s}" for s in SQLITE_SIDECARS)],
+        match_descendants=False,
+        include_comm=True,
+    )
+    for holder in scan.holders[:5]:
+        reasons.append(f"{holder.comm} (pid {holder.pid}) holds {Path(holder.target).name} open")
     for port in rules.get("ports") or []:
         if _port_open(int(port)):
             reasons.append(f"something answers on 127.0.0.1:{port}")
@@ -1784,7 +1756,7 @@ def owner_running(cat: Catalog, group: str, target: Path, *, systemd_port: Any =
             elif active:
                 reasons.append(f"{unit} is active")
     for lock in rules.get("locks") or []:
-        if _lock_held(cat.home / lock):
+        if os_probes.lock_held(cat.home / lock):
             reasons.append(f"{Path(lock).name} is held")
     return reasons
 
@@ -1793,7 +1765,7 @@ def owner_running(cat: Catalog, group: str, target: Path, *, systemd_port: Any =
 #   id=backup@restore_in_place,
 #   slice_labels=opc-backup,
 #   kind=ast,
-#   comment=In-place database restore for every catalog SQLite group whose restore.in_place_enabled is true, with the allowed list derived from cat.groups instead of a letter literal (refusing a missing or non-SQLite group, and any group explicitly disabled): refuses while owner_running, selects only a clean receipt (status ok, no missing_required, holder included), runs pre-link quick_check, and for a group carrying restore.restore_marker (Group N or P) fsyncs restore-marker.json (0600, phase="linking", consumed_at null) plus its parent directory strictly BEFORE moving the old database and -wal/-shm/-journal aside under unique dated names and BEFORE hard-linking the verified staged copy in, then runs post-link PRAGMA quick_check and atomically advances that same marker to phase="linked" with the final moved_aside record, keeping group|snapshot|restored_at|engine_db byte-identical so receipt_id is invariant across both phases.,
+#   comment=In-place database restore for every catalog SQLite group whose restore.in_place_enabled is true, with the allowed list derived from cat.groups instead of a letter literal (refusing a missing or non-SQLite group, and any group explicitly disabled): refuses while owner_running (os_probes fd holders and lock files, local unit/port probes), selects only a clean receipt (status ok, no missing_required, holder included, schema absent or backup-snapshot/1), runs pre-link quick_check, and for a group carrying restore.restore_marker (Group N or P) fsyncs restore-marker.json (0600, schema engine-restore-marker/1, schema_version 1, phase="linking", consumed_at null) plus its parent directory strictly BEFORE moving the old database and -wal/-shm/-journal aside under unique dated names and BEFORE hard-linking the verified staged copy in, then runs post-link PRAGMA quick_check and atomically advances that same marker to phase="linked" with the final moved_aside record, keeping group|snapshot|restored_at|engine_db byte-identical so receipt_id is invariant across both phases.,
 # ]
 def restore_in_place(
     cat: Catalog,
@@ -1839,11 +1811,14 @@ def restore_in_place(
     root = check_root(cat.local_root, LOCAL_ID, cat)
     stage = zones(cat)["stage"]
     receipt = read_json(root / "snapshots" / snapshot / "receipt.json") if SNAPSHOT_RE.fullmatch(snapshot) else None
+    _check_snapshot_receipt_schema(receipt, snapshot)
     result = ((receipt or {}).get("groups") or {}).get(group)
     if not is_clean_group_receipt(result):
         raise SnapshotError(f"{snapshot} holds no good copy of group {group}")
     holder = result.get("held_in") or snapshot
-    held = (((read_json(root / "snapshots" / holder / "receipt.json") or {}).get("groups") or {}).get(group)) or {}
+    held_receipt = read_json(root / "snapshots" / holder / "receipt.json")
+    _check_snapshot_receipt_schema(held_receipt, holder)
+    held = (((held_receipt or {}).get("groups") or {}).get(group)) or {}
     if not is_clean_group_receipt(held):
         raise SnapshotError(f"{holder} holds no good copy of group {group} (its copy lives there)")
     restored_dt = now or utc_now()
@@ -1883,6 +1858,7 @@ def restore_in_place(
         if isinstance(marker_rel, str) and marker_rel.strip():
             marker_path = Path(marker_rel) if os.path.isabs(marker_rel) else (cat.home / marker_rel)
             marker_payload = {
+                "schema": "engine-restore-marker/1",
                 "schema_version": 1,
                 "group": group,
                 "snapshot": snapshot,

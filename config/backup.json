@@ -7,7 +7,8 @@
   "library_root": "/mnt/e/__daniel347x/__Files/ManagerLibrary/system-backup",
   "library_credentials": "none",
   "library_repository": {
-    "source": "/mnt/e/__daniel347x/__Dan_Root/__repos/nexus-data",
+    "export_settings_path": "~/.config/opencode-companion/export.json",
+    "default_source": "/mnt/e/__daniel347x/__Dan_Root/__repos/nexus-data",
     "newest": 3,
     "level": 6
   },
@@ -641,7 +642,6 @@
         "/etc/wsl.conf"
       ],
       "repo_local": [
-        "/mnt/e/__daniel347x/__Dan_Root/__repos/opencode-companion/scripts/.oc_config.json",
         "/mnt/e/__daniel347x/__Dan_Root/__repos/opencode-companion/packages/seatbases.json",
         "/mnt/e/__daniel347x/__Dan_Root/__repos/opencode-companion/packages/measure_cache.json"
       ],

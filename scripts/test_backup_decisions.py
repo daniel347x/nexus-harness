@@ -91,6 +91,9 @@ def test_decisions_module_uses_pure_python_stdlib_only():
     src = (REPO_ROOT / "scripts" / "backup" / "decisions.py").read_text(encoding="utf-8")
     tree = ast.parse(src)
     allowed = set(sys.stdlib_module_names) | {"__future__"}
+    # W7 adds the project's own pure-stdlib H19 codecs and OS/NEXUS adapters (each imports only the
+    # standard library itself); the isolated `-I` runtime import below still proves no site-packages need.
+    allowed |= {"anchor_ids", "memory", "manager_session_ids", "adapters"}
     imported: set[str] = set()
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
@@ -184,7 +187,7 @@ def test_create_decision_refuses_bad_roles_refs_relative_globs_danger_managed_an
     # Role / ref / reason checks.
     with pytest.raises(bd.GuardError):
         bd.create_decision(
-            bd.DecisionRequest("delete", [str(good)], "unknown-role", "[ap:1]", "reason"),
+            bd.DecisionRequest("delete", [str(good)], "unknown-role", "[ap:000001]", "reason"),
             cat,
             dec_dir,
         )
@@ -196,7 +199,7 @@ def test_create_decision_refuses_bad_roles_refs_relative_globs_danger_managed_an
         )
     with pytest.raises(bd.GuardError):
         bd.create_decision(
-            bd.DecisionRequest("delete", [str(good)], "manager", "[ap:1]", ""),
+            bd.DecisionRequest("delete", [str(good)], "manager", "[ap:000001]", ""),
             cat,
             dec_dir,
         )
@@ -205,7 +208,7 @@ def test_create_decision_refuses_bad_roles_refs_relative_globs_danger_managed_an
     for bad in ("relative/dir", "./dir", f"{home}/.config/chrome*", f"{home}/.config/a?b", f"{home}/.config/[a]", f"{home}/.config/a/../b"):
         with pytest.raises(bd.GuardError):
             bd.create_decision(
-                bd.DecisionRequest("delete", [bad], "dan", "[ap:1]", "test"),
+                bd.DecisionRequest("delete", [bad], "dan", "[ap:000001]", "test"),
                 cat,
                 dec_dir,
             )
@@ -225,7 +228,7 @@ def test_create_decision_refuses_bad_roles_refs_relative_globs_danger_managed_an
     ):
         with pytest.raises(bd.GuardError):
             bd.create_decision(
-                bd.DecisionRequest("delete", [dpath], "dan", "[ap:1]", "test"),
+                bd.DecisionRequest("delete", [dpath], "dan", "[ap:000001]", "test"),
                 cat,
                 dec_dir,
             )
@@ -244,7 +247,7 @@ def test_create_decision_refuses_bad_roles_refs_relative_globs_danger_managed_an
         mpath.mkdir(parents=True, exist_ok=True)
         with pytest.raises(bd.GuardError, match=r"oc\.sh history prune --key K \[--now\]"):
             bd.create_decision(
-                bd.DecisionRequest("delete", [str(mpath)], "dan", "[ap:1]", "test"),
+                bd.DecisionRequest("delete", [str(mpath)], "dan", "[ap:000001]", "test"),
                 cat,
                 dec_dir,
             )
@@ -267,7 +270,7 @@ def test_create_decision_refuses_bad_roles_refs_relative_globs_danger_managed_an
     for vpath in vault_cases:
         with pytest.raises(bd.GuardError):
             bd.create_decision(
-                bd.DecisionRequest("delete", [str(vpath)], "dan", "[ap:1]", "test"),
+                bd.DecisionRequest("delete", [str(vpath)], "dan", "[ap:000001]", "test"),
                 cat,
                 dec_dir,
             )
@@ -291,7 +294,7 @@ def test_canonicalize_resolves_parent_symlink_without_following_top_level_symlin
     assert canon == str(real_parent / "link-to-secret")
 
     rec = bd.create_decision(
-        bd.DecisionRequest("delete", [str(parent_link / "link-to-secret")], "manager", "[ap:1]", "remove symlink"),
+        bd.DecisionRequest("delete", [str(parent_link / "link-to-secret")], "manager", "[ap:000001]", "remove symlink"),
         cat,
         dec_dir,
     )
@@ -374,7 +377,7 @@ def test_verify_target_catches_parent_symlink_swap_and_inode_replacement(tmp_pat
     (child / "data.txt").write_text("abc", encoding="utf-8")
 
     rec = bd.create_decision(
-        bd.DecisionRequest("delete", [str(child)], "dan", "[ap:1]", "test swap"),
+        bd.DecisionRequest("delete", [str(child)], "dan", "[ap:000001]", "test swap"),
         cat,
         dec_dir,
     )
@@ -394,7 +397,7 @@ def test_verify_target_catches_parent_symlink_swap_and_inode_replacement(tmp_pat
 
     # Re-create fresh decision on the new inode, then swap parent dir for a symlink.
     rec2 = bd.create_decision(
-        bd.DecisionRequest("delete", [str(child)], "dan", "[ap:1]", "test parent swap"),
+        bd.DecisionRequest("delete", [str(child)], "dan", "[ap:000001]", "test parent swap"),
         cat,
         dec_dir,
     )
@@ -417,7 +420,7 @@ def test_verify_target_detects_live_open_fd_and_singleton_lock_pid(tmp_path):
     held_file.write_text("busy", encoding="utf-8")
 
     rec = bd.create_decision(
-        bd.DecisionRequest("delete", [str(prof)], "dan", "[ap:1]", "test live fd"),
+        bd.DecisionRequest("delete", [str(prof)], "dan", "[ap:000001]", "test live fd"),
         cat,
         dec_dir,
     )
@@ -454,7 +457,7 @@ def test_verify_target_detects_live_open_fd_and_singleton_lock_pid(tmp_path):
     try:
         lock_link.symlink_to(f"{socket.gethostname()}-{sleeper.pid}")
         rec2 = bd.create_decision(
-            bd.DecisionRequest("delete", [str(prof2)], "dan", "[ap:1]", "test singleton lock"),
+            bd.DecisionRequest("delete", [str(prof2)], "dan", "[ap:000001]", "test singleton lock"),
             cat,
             dec_dir,
         )
@@ -513,29 +516,31 @@ def test_decisions_lock_never_held_during_proc_scan_or_witness_walk(tmp_path, mo
             os.close(fd)
         probe_calls.append(label)
 
-    orig_scan = bd._scan_proc_fds
+    from adapters import os_probes
+
+    orig_scan = os_probes.scan_proc_fds
     orig_witness = bd.capture_witness
 
-    def wrapped_scan(path: str) -> list[int]:
-        assert_lock_free("_scan_proc_fds")
-        return orig_scan(path)
+    def wrapped_scan(paths, **kwargs):
+        assert_lock_free("scan_proc_fds")
+        return orig_scan(paths, **kwargs)
 
     def wrapped_witness(path: str) -> bd.Witness:
         assert_lock_free("capture_witness")
         return orig_witness(path)
 
-    monkeypatch.setattr(bd, "_scan_proc_fds", wrapped_scan)
+    monkeypatch.setattr(os_probes, "scan_proc_fds", wrapped_scan)
     monkeypatch.setattr(bd, "capture_witness", wrapped_witness)
 
     rec = bd.create_decision(
-        bd.DecisionRequest("delete", [str(target)], "dan", "[ap:1]", "lock boundary test"),
+        bd.DecisionRequest("delete", [str(target)], "dan", "[ap:000001]", "lock boundary test"),
         cat,
         dec_dir,
     )
     admit = bd.verify_and_admit_for_guard([str(target)], {"home": str(home), "catalog": cat}, dec_dir)
     assert admit.ok is True
     bd.consume_shrink_credits("A", "2020-01-01T00:00:00Z", "snap-lock", dec_dir, cat=cat)
-    assert "_scan_proc_fds" in probe_calls
+    assert "scan_proc_fds" in probe_calls
     assert probe_calls.count("capture_witness") >= 3
 
 
@@ -824,7 +829,7 @@ def test_strict_shrink_credit_predicate_excludes_floor_only_unbacked_and_exclude
     p_al = home / ".config" / "allowlisted-tool" / "cache-dir"
     p_al.mkdir(parents=True)
     bd.create_decision(
-        bd.DecisionRequest("allowlist", [str(home / ".config" / "allowlisted-tool")], "dan", "[ap:1]", "al", allowlist_group="A"),
+        bd.DecisionRequest("allowlist", [str(home / ".config" / "allowlisted-tool")], "dan", "[ap:000001]", "al", allowlist_group="A"),
         cat,
         dec_dir,
     )
@@ -847,7 +852,7 @@ def test_90_day_pruning_and_list_delete_receipts_ordering(tmp_path):
     fresh_dec.write_text(json.dumps({"schema_version": 1, "created_at": fresh_iso, "targets": []}), encoding="utf-8")
 
     # Seed old, fresh, and newest receipts.
-    auth = bd.AuthorizedBy("dan", "Dan", "[ap:1]", None)
+    auth = bd.AuthorizedBy("dan", "Dan", "[ap:000001]", None)
     for rid, ts in (
         ("dr-20260101T000000Z-00000001", old_iso),
         ("dr-20261207T000000Z-00000002", fresh_iso),
@@ -874,7 +879,7 @@ def test_90_day_pruning_and_list_delete_receipts_ordering(tmp_path):
     p = home / ".config" / "prune-trigger"
     p.mkdir(parents=True)
     (p / "a").write_text("1", encoding="utf-8")
-    bd.create_decision(bd.DecisionRequest("delete", [str(p)], "dan", "[ap:1]", "trigger prune"), cat, dec_dir)
+    bd.create_decision(bd.DecisionRequest("delete", [str(p)], "dan", "[ap:000001]", "trigger prune"), cat, dec_dir)
 
     assert not old_dec.exists()
     assert fresh_dec.is_file()
@@ -962,7 +967,7 @@ def test_vault_partial_fields_are_optional_and_never_change_the_decision_sha256(
     target.mkdir(parents=True)
     (target / "x.txt").write_text("x", encoding="utf-8")
     rec = bd.create_decision(
-        bd.DecisionRequest("delete", [str(target)], "dan", "[ap:1]", "sha stability"), cat, dec_dir
+        bd.DecisionRequest("delete", [str(target)], "dan", "[ap:000001]", "sha stability"), cat, dec_dir
     )
     active_file = dec_dir / "active" / f"{rec.decision_id}.json"
     raw = json.loads(active_file.read_text(encoding="utf-8"))

@@ -4,11 +4,12 @@ Implements MasterSpec [ap:K22O85] §5.1, §5.3, §5.4, and §6.5 (C6, C9, C10, C
 - `evaluate_health`: 100% read-only evaluation of `ok | degraded | red` across all 6 tiers
   (`15m`, `1h`, `6h`, `daily`, `library`, `verify`), preserving unrelated tiers' `last_good_at`
   and re-evaluating every tier's `stale` against `now` so an hourly/daily run NEVER masks a stale 15m tier.
-- `publish_health`: atomic temp + `os.replace` publication of `receipts/health.json` strictly under
-  `run.lock`, plus write-only backward-compatible `last-success.json` / `library-last-success.json`
-  on `ok | degraded` (never on `red`) so the pre-U4 Windows watchdog never cries wolf.
-- `alarms.json` v2 per-domain latching + one-time `ALARM.json` migration (never writes `ALARM.json`),
-  and `ack_alarms` per-domain or `--all` acknowledgement with atomic `health.json` republication.
+- `publish_health`: atomic temp + `os.replace` publication of `receipts/health.json` (schema
+  `backup-health/2`) strictly under `run.lock`; the retired `last-success.json` /
+  `library-last-success.json` shims are never written or read (only `verify-*` success files remain).
+- `alarms.json` v2 (`schema: backup-alarms/2`) per-domain latching + one-time `ALARM.json` migration
+  (never writes `ALARM.json`), and `ack_alarms` per-domain or `--all` acknowledgement with atomic
+  `health.json` republication.
 - `render_text` revealing every `degraded` notice immediately from run #1 (D2) and `render_unaccounted`.
 """
 from __future__ import annotations
@@ -309,6 +310,7 @@ class HealthVerdict:
 
     def to_dict(self) -> dict[str, Any]:
         out: dict[str, Any] = {
+            "schema": "backup-health/2",
             "schema_version": self.schema_version,
             "state": self.state,
             "checked_at": self.checked_at,
@@ -507,7 +509,7 @@ def migrate_legacy_alarm(
         migrated = _legacy_alarm_to_domains(legacy, cat)
         for dom, entry in migrated.items():
             domains.setdefault(dom, entry)
-    write_json_atomic(v2_path, {"schema_version": 2, "domains": domains})
+    write_json_atomic(v2_path, {"schema": "backup-alarms/2", "schema_version": 2, "domains": domains})
     stamp = (now or utc_now()).astimezone(timezone.utc).strftime(STAMP)
     archived = receipts / f"alarm-{stamp}-migrated.json"
     idx = 0
@@ -548,7 +550,7 @@ def latch_domain_alarms(
             "bytes_after": item.get("bytes_after"),
             "credits_applied": list(item.get("credits_applied") or []),
         }
-    write_json_atomic(receipts / "alarms.json", {"schema_version": 2, "domains": domains})
+    write_json_atomic(receipts / "alarms.json", {"schema": "backup-alarms/2", "schema_version": 2, "domains": domains})
     return domains
 
 
@@ -562,13 +564,14 @@ def write_current_run(vault_root: Path, payload: dict[str, Any]) -> None:
 
 
 def record_run(vault_root: Path, entry: dict[str, Any], prefix: str = "", *, allow_last_success: bool = True) -> None:
-    """Write last-run, last-success (on ok|degraded when allowed) or last-failure, and append runs.jsonl."""
+    """Write last-run, a verify-only last-success (on ok|degraded when allowed) or last-failure, and append runs.jsonl."""
     folder = Path(vault_root) / "receipts"
     folder.mkdir(parents=True, exist_ok=True)
     write_json_atomic(folder / f"{prefix}last-run.json", entry)
     outcome = entry.get("outcome")
     if outcome in ("ok", "degraded") and allow_last_success:
-        write_json_atomic(folder / f"{prefix}last-success.json", entry)
+        if prefix in ("verify-", "verify-one-"):
+            write_json_atomic(folder / f"{prefix}last-success.json", entry)
     elif outcome in ("failed", "alarm", "red"):
         write_json_atomic(folder / f"{prefix}last-failure.json", entry)
     log = folder / "runs.jsonl"
@@ -873,7 +876,6 @@ def evaluate_health(
     prev_domains = prev_health.get("domains") if isinstance(prev_health.get("domains"), dict) else {}
 
     last_run = read_json(receipts_dir / "last-run.json")
-    last_success_file = read_json(receipts_dir / "last-success.json")
     last_failure = read_json(receipts_dir / "last-failure.json")
     current_run = read_json(receipts_dir / "current-run.json")
     alarms = load_alarms(root, cat)
@@ -902,10 +904,8 @@ def evaluate_health(
             u_copy["pending_decision_id"] = active.pending_delete_id(cp)
             unaccounted_list.append(u_copy)
 
-    # Gather historical good runs across runs.jsonl(.1) and per-tier last-success files for unit recovery & tier times.
+    # Gather historical good runs across runs.jsonl(.1) and the preserved verify last-success file.
     good_runs: list[dict[str, Any]] = []
-    if isinstance(last_success_file, dict):
-        good_runs.append(last_success_file)
     for log_name in ("runs.jsonl.1", "runs.jsonl"):
         log_path = receipts_dir / log_name
         try:
@@ -917,10 +917,9 @@ def evaluate_health(
                             good_runs.append(row)
         except OSError:
             pass
-    for prefix, tname in (("verify-", "verify"), ("library-", "library")):
-        row = read_json(receipts_dir / f"{prefix}last-success.json")
-        if isinstance(row, dict):
-            good_runs.append(dict(row, tier=tname))
+    verify_success = read_json(receipts_dir / "verify-last-success.json")
+    if isinstance(verify_success, dict):
+        good_runs.append(dict(verify_success, tier="verify"))
 
     # Query systemd unit states via injected SystemdPort.
     unit_states = systemd_port.unit_states(list(TIER_TO_UNIT.values())) if systemd_port is not None else {}
@@ -1110,9 +1109,6 @@ def evaluate_health(
         elif tier_name == "library":
             if lib_stat and (lib_stat.get("daily") or {}).get("finished_at"):
                 _consider(lib_stat["daily"]["finished_at"], lib_stat["daily"].get("newest"), "ok")
-            lib_ok = read_json(receipts_dir / "library-last-success.json")
-            if isinstance(lib_ok, dict):
-                _consider(lib_ok.get("finished_at"), lib_ok.get("set"), lib_ok.get("outcome") or "ok")
         elif tier_name == "verify":
             v_ok = verify_stat.get("last_ok")
             if isinstance(v_ok, dict):
@@ -1251,7 +1247,7 @@ def evaluate_health(
             seen_p.add(p)
             dedup_problems.append(p)
 
-    # Top-level backward-compatible last_success (reflects newest good 15m/daily run if present, else last-success.json).
+    # Top-level backward-compatible last_success (reflects the newest good 15m/daily run if present).
     last_good_summary: dict[str, Any] | None = None
     t15 = tiers_out.get("15m") or {}
     if t15.get("last_good_at"):
@@ -1259,12 +1255,6 @@ def evaluate_health(
             "snapshot": t15.get("last_good_snapshot"),
             "tier": "15m",
             "finished_at": t15.get("last_good_at"),
-        }
-    elif isinstance(last_success_file, dict) and last_success_file.get("finished_at"):
-        last_good_summary = {
-            "snapshot": last_success_file.get("snapshot"),
-            "tier": last_success_file.get("tier"),
-            "finished_at": last_success_file.get("finished_at"),
         }
     else:
         # Fall back to newest configured tier with a good run (e.g., daily-only test catalogs).
@@ -1345,7 +1335,7 @@ def evaluate_health(
 #   id=backup@publish_health,
 #   slice_labels=opc-backup,
 #   kind=ast,
-#   comment=Publishes receipts/health.json atomically (temp + os.replace) strictly under run.lock, and maintains write-only backward-compatible last-success.json (and library-last-success.json) strictly on ok|degraded states (never on red) so the Windows watchdog never cries wolf.,
+#   comment=Publishes receipts/health.json (schema backup-health/2) atomically (temp + os.replace) strictly under run.lock, and records the run; the retired last-success.json and library-last-success.json shims are neither written nor read (only verify-* last-success files are kept).,
 # ]
 def publish_health(
     verdict: HealthVerdict,
@@ -1363,31 +1353,21 @@ def publish_health(
     if run_entry is not None:
         allow_success = verdict.state in ("ok", "degraded") or run_prefix in ("library-", "verify-", "verify-one-")
         record_run(Path(vault_root), run_entry, prefix=run_prefix, allow_last_success=allow_success)
-    elif verdict.state in ("ok", "degraded") and isinstance(verdict.last_success, dict):
-        # Maintain backward-compatible write-only last-success.json on ok|degraded (never on red; §5.3, C18).
-        ls_path = receipts / "last-success.json"
-        existing = read_json(ls_path)
-        new_ts = _parse_iso(verdict.last_success.get("finished_at"))
-        old_ts = _parse_iso(existing.get("finished_at")) if isinstance(existing, dict) else None
-        if new_ts is not None and (old_ts is None or new_ts >= old_ts):
-            write_json_atomic(
-                ls_path,
-                {
-                    "snapshot": verdict.last_success.get("snapshot"),
-                    "tier": verdict.last_success.get("tier"),
-                    "outcome": verdict.state,
-                    "finished_at": verdict.last_success.get("finished_at"),
-                },
-            )
     return health_path
 
 
 def read_health_observer(vault_root: Path | str) -> dict[str, Any]:
-    """Read receipts/health.json as an observer: missing or corrupt ALWAYS evaluates red (C6, §5.3 #8)."""
+    """Read receipts/health.json as an observer: missing, corrupt or unknown-schema ALWAYS evaluates red (C6, §5.3 #8)."""
     path = Path(vault_root) / "receipts" / "health.json"
     data = read_json(path)
-    if not isinstance(data, dict) or data.get("state") not in ("ok", "degraded", "red"):
+    schema = data.get("schema") if isinstance(data, dict) else None
+    if (
+        not isinstance(data, dict)
+        or data.get("state") not in ("ok", "degraded", "red")
+        or (schema is not None and schema != "backup-health/2")
+    ):
         return {
+            "schema": "backup-health/2",
             "schema_version": 2,
             "state": "red",
             "checked_at": iso(utc_now()),
@@ -1397,7 +1377,7 @@ def read_health_observer(vault_root: Path | str) -> dict[str, Any]:
             "unaccounted_count": 0,
             "alarm": False,
         }
-    return data
+    return {**data, "schema": schema or "backup-health/2"}
 
 
 # @beacon[
@@ -1454,7 +1434,7 @@ def ack_alarms(
             )
             acked.append(dom)
 
-        write_json_atomic(receipts / "alarms.json", {"schema_version": 2, "domains": domains})
+        write_json_atomic(receipts / "alarms.json", {"schema": "backup-alarms/2", "schema_version": 2, "domains": domains})
         port = systemd_port if systemd_port is not None else DefaultSystemdPort()
         verdict = evaluate_health(cat, root, port, now_dt, decisions_dir=cat.decisions_dir)
         publish_health(verdict, root)

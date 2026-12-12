@@ -12,7 +12,7 @@ from typing import Any
 from backup import catalog, decisions, engine, health, vault
 from backup.catalog import Catalog, DEFAULT_CONFIG_PATH as CONFIG_PATH, load_catalog
 from backup.decisions import DecisionRequest, GuardError, cancel_decision, create_decision
-from backup.engine import _nodes_snapshot, _run_capture, discover_units
+from backup.engine import _run_capture, discover_units
 from backup.vault import (
     EXIT_FAILED,
     TIERS,
