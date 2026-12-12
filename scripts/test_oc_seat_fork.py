@@ -6,7 +6,8 @@ import io
 import json
 import time
 import uuid
-from contextlib import redirect_stdout
+from contextlib import nullcontext, redirect_stdout
+from types import SimpleNamespace
 
 import pytest
 
@@ -92,7 +93,7 @@ def test_a_cc_base_is_forked_natively_with_the_base_choices_and_its_own_first_me
                                                                                      "cc-cond", None)
     labels = p["labels"]
     assert (labels["kind"], labels["seat_base"], labels["variant"], labels["model_ref"]) == (
-        "fork", base, "high", "anthropic/claude-opus-5-5#high")
+        "seat_fork", base, "high", "anthropic/claude-opus-5-5#high")
     assert (labels["composer"], labels["prompt_sha256"], labels["conductor_id"]) == (
         "cast-worker", "0123456789abcdef", "cc-cond")
     assert "pre_pass" not in labels                                             # a fork is not a base
@@ -232,6 +233,12 @@ def test_info_and_the_wait_done_line_show_the_base_and_the_cache(host, monkeypat
     rec = fork_record(2, {"cache_read_input_tokens": 69_700, "cache_creation_input_tokens": 80})
     host.records[rec["execution_id"]] = rec
     done_receipt(host, rec["execution_id"], text="PROMPT WRITTEN")
+    # Supply both current lifecycle authorities: Room's verdict and the native diagnostic card.
+    import oc_meta
+    import seat_turn
+    monkeypatch.setattr(seat_turn, "_host_client", lambda: host)
+    monkeypatch.setattr(oc_meta, "open_room", lambda: nullcontext(SimpleNamespace(
+        session=lambda sid, **kwargs: {"ok": True, "data": {"id": sid, "state": "open", "phase": "done"}})))
     line = (f"🍴 forked from {eid_of(1)} · first-turn cache HIT: read "
             "69.7 KT of the base's 69.8 KT (100%), wrote 0.1 KT · warm: no extra cost")
     code, out = cli(monkeypatch, "info", rec["execution_id"])

@@ -30,6 +30,8 @@ import oc_kimi_seats
 import oc_pack
 import oc_running
 import oc_seat
+from engine.seats import forks as fork_reports
+from engine.store import Store
 
 ME = "ses_7c1f0e2a9b3d4e5f6001122334455aab"
 NEW = "ses_0a1b2c3d4e5f60718293a4b5c6d7e8f9"
@@ -41,6 +43,15 @@ NEXT = "msg_after_call"
 FIRST = "msg_first_input"
 NOW_MS = 1_800_000_000_000
 MODEL = {"providerID": "openrouter", "id": "deepseek-v4.1-flash-1017", "variant": "high"}
+
+
+def commit_report(sid=NEW, *, receipt="[ap:RESULT]", route="done", kind="quick_fork", ring_mode=None, programs=()):
+    """One committed seats_fork_reports row in the test's own engine store."""
+    with Store.open() as store:
+        return fork_reports.ForkReports(store).record(
+            sid, manager_session_num=227, manager_session_id=ME, fork_kind=kind, route_kind=route,
+            receipt_ap=receipt, ring_mode=ring_mode, programs=list(programs))
+
 
 BELLS = {
     "auto": "It runs on in the Manager's background as its doorbell: when you finish, it rings the Manager and prints your final message, with every launch line if you launched programs; for the one quick program you launch, your RING line (the launch doctrine) may make it ring once instead, when that program stops.",
@@ -621,9 +632,11 @@ def test_a_forklift_keeps_the_shared_note_and_adds_its_own_stamp(native, capsys)
     assert native["forks"][0]["title"] == f"Manager-Session-227 ▸ 🚜 forklift · {TITLE}"
     assert BELLS["auto"] in native["sends"][0]["prompt"]
     assert "The call carries `--forklift`" in native["sends"][0]["prompt"]
-    for words in (f"`🚜 Forklift · {TITLE}`, `ap_id: auto`", f"forklift of Manager-Session-227 ({ME})",  # as on Claude
+    for words in (f"`🚜 Forklift · {TITLE}`, `ap_id: auto`", f"`manager_session_id: {ME}`",
+                  "`manager_session_num: 227`", "`fork_kind: forklift`",
                   'oc.sh seat report --receipt "[ap:RECEIPT]"', "prints a two-line receipt naming the human child's AP-ID",
-                  "the receipt's AP-ID first, then the report starting with ROUTE", "`verb: point.capture`, with `ap_id: auto`"):
+                  "the receipt's AP-ID first, then your account with `For the human → [ap:…]` filled in",
+                  "oc.sh seat report --report-json", "`ap_id: auto`, no `Created by` line"):
         assert words in native["sends"][0]["prompt"], words
     assert f"🚜 FORKLIFT {NEW} · fork of {ME} (Manager-Session-227)" in capsys.readouterr().out
 
@@ -941,6 +954,7 @@ def test_seat_quick_reaches_the_native_leg_without_a_claude_host(monkeypatch):
                                "- none · The fork completed its result.")
         return 0
     monkeypatch.setattr(oc_seat, "wait_any", done)
+    commit_report(NEW)
     monkeypatch.setattr(sys, "argv", ["oc_seat.py", "quick", "--fork-self", "--title", TITLE, "--row", "IMPL.repair"])
     assert oc_seat.main() == 0
     assert seen and seen[0]["title"] == TITLE and seen[0]["forklift"] is False and seen[0]["doorbell"] is None
@@ -1049,6 +1063,8 @@ def test_a_native_forklift_finds_its_opencode_conductor_with_the_claude_host_dow
         "kind": "conductor", "launched_by": NEW, "program": "[ap:ROOT]", "quick_program": True}}])
     monkeypatch.setattr(oc_seat, "oc_messages", lambda sid: [])
     monkeypatch.setattr(oc_seat, "oc_inbox", lambda sid: [{"id": "msg_ignition"}])
+    commit_report(NEW, route="launched", programs=[
+        {"program_ap": "[ap:ROOT]", "disposition": "created", "note": "The quick program"}])
     waits = []
     monkeypatch.setattr(oc_seat, "wait_any", lambda sid, max_s, superseded=None, tail=None, result_text=None:
                         (waits.append((sid, max_s, tail)), result_text is not None and result_text.append(
@@ -1067,6 +1083,7 @@ def test_a_native_fork_that_launched_nothing_is_clean_with_the_claude_host_down(
         raise oc_backend.SeatError("❌ Claude host unavailable: no socket", oc_backend.EXIT_NO_HOST)
     monkeypatch.setattr(oc_claude, "connect", down)
     monkeypatch.setattr(oc_seat, "oc_sessions", lambda: [])
+    commit_report(NEW)
 
     def wait(sid, max_s, superseded=None, tail=None, result_text=None):
         result_text.append("[ap:RESULT]\nROUTE: PROCEED\nWorker: native worker\nPrograms:\n"
@@ -1113,6 +1130,17 @@ def conducting(native, monkeypatch):
 
     from test_oc_seat_conductor_fork import _wire_holder_evidence
     _wire_holder_evidence(monkeypatch, native, PROG)
+
+    import oc_meta
+
+    def room_holder(program, **_kw):
+        """The current typed holder seam: one registry read of `program`, then the row `native['bound']` names."""
+        native["registry"].append(program)                       # the read the real Room would log
+        bound = native["bound"]
+        if isinstance(bound, Exception):
+            raise bound
+        return tuple(bound) if bound else None
+    monkeypatch.setattr(oc_meta, "room_holder", room_holder)
 
     def root_is_quick(program):
         native["roots"].append(program)
@@ -1610,7 +1638,11 @@ def test_conductor_return_action_native_transaction(conducting, monkeypatch, tmp
         "packet": PACKET}, runtime="opencode")
     assert st["sends"] == [{"sid": NEW, "stamp": oc_seat.send_stamp_for("launch", leg=1), "prompt": prompt}]
     assert "PACKET: the worker landed its Result" in st["sends"][0]["prompt"]
-    assert "CONDUCTOR PAGE · [ap:PAGE]" in st["sends"][0]["prompt"]
+    # the one work instruction: write U1's return page and register it (the engine reads the page from the action row)
+    took = st["sends"][0]["prompt"]
+    assert "write U1's one return page" in took and "no separate account" in took
+    assert (f"oc.sh switchboard fork-register-page --action-id rf_t01 --page \"[ap:PAGE]\" --attempt 1 --session {NEW}"
+            in took)
     assert st["api"].requests == [("PATCH", f"/api/session/{NEW}", {"metadata": {
         **meta, "fork_launch_pending": False, "fork_prompt": FIRST}})]
     claims = json.loads((tmp_path / "manager-forks" / f"{ME}.json").read_text())

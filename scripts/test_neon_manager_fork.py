@@ -10,8 +10,19 @@ import pytest
 import oc_agy
 import oc_backend
 import oc_seat
+from engine.seats import forks as fork_reports
+from engine.store import Store
 from test_neon_manager_cli import EID, EID2, ManagerHost, manager_record
 from test_oc_doorbells import Host
+
+
+def commit_report(fork=EID2, *, receipt="[ap:RESULT99]", route="done"):
+    """One committed seats_fork_reports row in the test's own engine store."""
+    with Store.open() as store:
+        return fork_reports.ForkReports(store).record(
+            fork, manager_session_num=260, manager_session_id=EID, fork_kind="quick_fork",
+            route_kind=route, receipt_ap=receipt,
+            programs=[{"disposition": "none", "program_ap": None, "note": "The job needed no program."}])
 
 
 def test_native_fork_prompt_and_launch_doctrine_reuse_the_shared_worker_contract_without_a_context_cutoff():
@@ -78,6 +89,7 @@ def test_native_manager_fork_bell_uses_existing_socketless_turn_reply_wait(monke
         return 0
 
     monkeypatch.setattr(oc_agy, "wait_turn", wait)
+    commit_report()
     assert oc_seat.fork_wait(EID2, doorbell="auto", max_s=1, caller=None) == 0
     assert waited[0][0] == EID2 and waited[0][1]["max_s"] == pytest.approx(1, abs=0.1)
 
@@ -114,6 +126,7 @@ def test_native_bell_accepts_narrative_reports_with_optional_metadata(monkeypatc
         return 0
     monkeypatch.setattr(oc_agy, "wait_turn", wait)
     monkeypatch.setattr(oc_agy, "connect", lambda **kw: pytest.fail("a reported fork needs no continuation"))
+    commit_report()
     assert oc_seat.fork_wait(EID2, doorbell="auto", max_s=1, caller=None) == 0
 
 
@@ -136,13 +149,16 @@ def test_zero_tool_native_fork_gets_one_receipt_keyed_continue_then_an_honest_be
             return 2
         else:
             kwargs["result_text"].append(native_bell if followup == "report" else "Another reading plan.")
+            if followup == "report":
+                commit_report()
         return 0
     monkeypatch.setattr(oc_agy, "wait_turn", wait)
     expected = {"report": 0, "another plan": 4, "still running": 2}[followup]
     assert oc_seat.fork_wait(EID2, doorbell="auto", max_s=60, caller=None) == expected
     assert len(host.sent) == 1 and len(waits) == 2
     assert host.sent[0]["only_if_idle"] is True
-    assert "run oc.sh seat report, and finish with the receipt AP-ID first" in host.sent[0]["submitted"]
+    assert ("run oc.sh seat report, with --report-json to commit its structured fields, then finish with the "
+            "receipt AP-ID first") in host.sent[0]["submitted"]
     assert "exactly the output of oc.sh seat report" not in host.sent[0]["submitted"]
     assert waits[1]["message_uuid"] == host.sent[0]["message_uuid"]
     output = capsys.readouterr().out
@@ -177,6 +193,8 @@ def test_native_rearm_follows_admitted_continuation_after_collecting_an_older_pl
         if outcome == "pending":
             return 2
         kwargs["result_text"].append(native_bell if outcome == "reported" else "Another reading plan.")
+        if outcome == "reported":
+            commit_report()
         return 0
     monkeypatch.setattr(oc_agy, "wait_turn", wait)
     assert oc_seat.fork_wait(EID2, doorbell="auto", max_s=60, caller=None) == {
@@ -233,6 +251,8 @@ def test_native_bell_uses_real_turn_wait_without_an_early_success_announcement(
     host.replies[(EID2, mid)] = {"completed": True,
                                 "text": native_bell if reported else "**Reading plan (Round 1):**"}
     monkeypatch.setattr(oc_agy, "connect", lambda **kw: host)
+    if reported:
+        commit_report()
     assert oc_seat.fork_wait(EID2, doorbell="auto", max_s=0, caller=None) == (0 if reported else 4)
     output = capsys.readouterr().out
     assert "✅" not in output and f"{EID2} done" not in output
@@ -254,6 +274,7 @@ def test_real_native_turn_wait_continues_plan_only_fork_to_its_report(monkeypatc
         if params.get("operation") == "send":
             host.replies[(EID2, params["message_uuid"])] = {"completed": True, "text": native_bell}
             host.records[EID2]["hook_coverage"]["counts"]["PreToolUse"] = 3
+            commit_report()
             host.version += 1
         return answer
     host.call = call
@@ -347,7 +368,7 @@ def test_public_native_manager_fork_reuses_transport_packet_result_and_one_call_
     assert params["parent"] == EID and params["model"] == "gemini-4-neon" and params["effort"] == "xhigh"
     labels = params["labels"]
     assert labels["fork_call"] == "generation-3:creating native call"
-    assert labels["kind"] == "fork" and labels["fork_source"] == "manager" and labels["result_required"] == "false"
+    assert labels["kind"] == "manager_fork" and labels["fork_source"] == "manager" and labels["result_required"] == "false"
     assert labels["manager_session"] == "260" and labels["result"] == "[ap:FORK99]"
     assert "mcp_context_context_status" in rig.sends[0][2] and rig.sends[0][4] == {"only_if_idle": True}
     with pytest.raises(SystemExit, match="already made or attempted"):
@@ -356,17 +377,19 @@ def test_public_native_manager_fork_reuses_transport_packet_result_and_one_call_
 
 
 def test_native_manager_fork_normalizes_unsupported_inherited_effort(native_manager_start, capsys):
+    """The registry registers gemini-4-neon at xhigh and high only: an inherited level it does not register falls back to
+    the model's registered default (`xhigh`, as in test_oc_backend's registry checks) with one explanation line."""
     rig = native_manager_start
-    rig.host.records[EID]["effort"] = "high"
+    rig.host.records[EID]["effort"] = "low"
     oc_seat.start_manager_fork(title=rig.title, row="IMPL.repair", environ=rig.env)
     assert rig.forks[0][1]["effort"] == "xhigh"
-    assert "inherited thinking level 'high'" in capsys.readouterr().out
+    assert "inherited thinking level 'low'" in capsys.readouterr().out
 
 
 def test_native_manager_fork_preserves_explicit_unsupported_variant_refusal(native_manager_start):
     rig = native_manager_start
-    with pytest.raises(oc_backend.SeatError, match="thinking level 'high'.*not supported"):
-        oc_seat.start_manager_fork(title=rig.title, row="IMPL.repair", variant="high", environ=rig.env)
+    with pytest.raises(oc_backend.SeatError, match="thinking level 'low'.*not supported"):
+        oc_seat.start_manager_fork(title=rig.title, row="IMPL.repair", variant="low", environ=rig.env)
     assert rig.forks == [] and rig.sends == []
 
 

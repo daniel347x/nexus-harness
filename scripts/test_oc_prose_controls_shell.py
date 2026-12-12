@@ -67,8 +67,7 @@ def test_seat_note_title_and_line_files_reach_the_same_destination(tmp_path):
         parser.parse_args(["fork", "--self", "--note-file", str(source)])
     with pytest.raises(SystemExit):
         parser.parse_args(["cancel", "cc-1", "--note", "x", "--note-file", str(source)])
-    with pytest.raises(SystemExit):
-        parser.parse_args(["report", "--receipt", "[ap:R]", "--human-file", "h", "--report-file", "r"])
+    assert parser.parse_args(["report", "--report-file", "r"]).report_file == "r"
 
 
 def test_quick_title_parser_keeps_defaults_inline_bytes_and_pair_exclusivity(tmp_path, monkeypatch):
@@ -315,9 +314,13 @@ def test_the_launcher_keeps_dans_words_in_a_seat_cancel_note(tmp_path):
 
 def test_the_launcher_keeps_dans_words_in_the_report_title_and_files(tmp_path):
     (tmp_path / "human.txt").write_text("  " + WORDS + "  \n", encoding="utf-8")
-    report = (f"ROUTE: PROCEED\n{WORDS}\n\nPrograms:\n- none · the fork did it itself\n\n"
-              "For the human →\n\nDone.\n")
-    (tmp_path / "report.txt").write_text(report, encoding="utf-8")
+    (tmp_path / "report.txt").write_text(WORDS + "\n", encoding="utf-8")
+    (tmp_path / "report.json").write_text(json.dumps({
+        "fork_session": "ses_reportprose1", "manager_session_num": 219,
+        "manager_session_id": "ses_managerprose1", "fork_kind": "quick_fork",
+        "route_kind": "done", "receipt_ap": "[ap:RCPT]",
+        "programs": [{"disposition": "none", "program_ap": None, "note": "the fork did it itself"}],
+    }), encoding="utf-8")
     setup = setup_text(
         """
         import json
@@ -342,7 +345,7 @@ def test_the_launcher_keeps_dans_words_in_the_report_title_and_files(tmp_path):
         assert «WORDS» in appended["text"], appended
         """, tmp_path)
     run_prose_command(tmp_path, "seat report --receipt '[ap:RCPT]' --title-file - "
-                                "--human-file human.txt --report-file report.txt", setup)
+                                "--human-file human.txt --report-json report.json --report-file report.txt", setup)
 
 
 def test_the_launcher_keeps_dans_words_in_the_relay_then(tmp_path):

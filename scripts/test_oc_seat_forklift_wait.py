@@ -148,6 +148,13 @@ def world(monkeypatch):
         raise AssertionError("a forklift's doorbell reads no registry (no Workflowy)")
     monkeypatch.setattr(oc_seat, "Workflowy", no_workflowy)
     monkeypatch.setattr(oc_seat, "WorkflowyHTTP", lambda: Notes(state["notes"], state["reads"]))
+    # quick_result first asks the existing Room program-kind seam, then reads the authored result note.
+    # Fork-report reads still use the real Room constructor and the isolated committed SQLite rows.
+    from engine.room import Room
+    monkeypatch.setattr(Room, "open", lambda: SimpleNamespace(
+        program=lambda root: {"ok": True, "data": {"kind": "quick"}},
+        holder=lambda *args, **kwargs: {"ok": False, "error": {"code": "not_found"}},
+        store=SimpleNamespace(close=lambda: None)))
     return state
 
 
@@ -499,7 +506,8 @@ def test_no_registry_is_ever_read(world, monkeypatch):
     row, st = conductor(16)
     add(world, (row, st))
     run(world, monkeypatch, {FORK: 0, row["execution_id"]: 0})
-    assert set(world["host"].calls) == {"list", "state"}
+    # The native session/card question is not the authored Workflowy program registry.
+    assert set(world["host"].calls) == {"list", "state", "session"}
 
 
 def test_a_conductor_never_ignited_is_4_and_never_waited_on(world, monkeypatch, capsys):
