@@ -39,12 +39,15 @@ _STEP_RE = re.compile(r"^step-(\d+)$")
 _SYNTHETIC_TURN_PREFIXES = ("hist-", "btrd-", "u-", "a-", "s-")
 _GLOBAL_REV_KINDS = (
     "stars",
+    "item-favorites",
+    "turn",
     "showcase",
     "bookmarks",
     "item-tags",
     "session-names",
     "round-reads-since",
 )
+_LEGITIMATE_MANAGER_STATES = frozenset(("starting", "open", "closed"))
 _TAG_ALPHABET = "abcdefghijklmnopqrstuvwxyz0123456789"
 
 
@@ -256,6 +259,39 @@ def _drain_room_marks(
             break
         cursor = ans["next_cursor"]
     return items, tag_defs
+
+
+def _drain_room_notes(
+    room: Room,
+    *,
+    subject_kind: str | None = None,
+    state: str = "live",
+    include_empty: bool = False,
+) -> list[dict[str, Any]]:
+    """Page Room.notes() to completion without keeping any store handle open past the caller's finally."""
+    items: list[dict[str, Any]] = []
+    cursor: str | None = None
+    while True:
+        ans = room.notes(
+            subject_kind=subject_kind,
+            state=state,
+            include_empty=include_empty,
+            include_parts=False,
+            limit=500,
+            cursor=cursor,
+        )
+        if not isinstance(ans, dict) or not ans.get("ok"):
+            err = ans.get("error") if isinstance(ans, dict) else None
+            code = err.get("code") if isinstance(err, dict) else "read_error"
+            msg = err.get("message") if isinstance(err, dict) else "Room.notes failed"
+            if code == "mark_migration_pending":
+                raise MarkMigrationPendingError(msg)
+            raise MarkBridgeError(502, str(code or "read_error"), str(msg or "Room.notes failed"))
+        items.extend(ans.get("items") or [])
+        if not ans.get("has_more") or not ans.get("next_cursor"):
+            break
+        cursor = ans["next_cursor"]
+    return items
 
 
 def _empty_program_marks() -> dict[str, Any]:
@@ -509,6 +545,350 @@ def read_session_room_info(
     return {"available": True, "session": session_data, "marks": sess_marks}
 
 
+# @beacon[
+#   id=opc-v2@read_recent_managers,
+#   slice_labels=opc-v2,opc-v2-reader,opc-marks,
+#   kind=ast,
+#   comment=Reads the most recent Manager sessions with legitimate canonical Room states (starting, open, closed; ended and unknown excluded) strictly through Room.tenures("primary"), Room.sessions(kind="manager"), and Room.marks(kind="name") via engine.store.default_path(), closing Room in finally for 0 idle FDs.,
+# ]
+def read_recent_managers(
+    engine_db_path: Path | str | None | Any = USE_DEFAULT_ENGINE_DB,
+    *,
+    room: Room | None = None,
+    session_names: dict[str, dict[str, Any]] | None = None,
+    limit: int = 12,
+) -> dict[str, Any]:
+    """Read bounded recent Managers strictly through Room, keeping only legitimate available states."""
+    cap = max(1, min(int(limit), 30))
+    own_room = room is None
+    if own_room:
+        room = _open_room_for_path(engine_db_path)
+        if room is None:
+            return {"available": False, "managers": []}
+    assert room is not None
+    try:
+        ten_ans = room.tenures("primary", limit=max(cap, 12))
+        ten_items = list((ten_ans.get("items") or []) if isinstance(ten_ans, dict) and ten_ans.get("ok") else [])
+        sess_ans = room.sessions(kind="manager", limit=max(cap * 2, 20))
+        sess_items = list((sess_ans.get("items") or []) if isinstance(sess_ans, dict) and sess_ans.get("ok") else [])
+        names_map = session_names
+        if names_map is None:
+            try:
+                name_rows, _ = _drain_room_marks(room, kind="name", subject_prefix="session:")
+                names_map = _fold_session_rows(name_rows)
+            except (MarkMigrationPendingError, MarkBridgeError):
+                names_map = {}
+    except Exception:  # noqa: BLE001
+        return {"available": False, "managers": []}
+    finally:
+        if own_room:
+            try:
+                room.store.close()
+            except Exception:  # noqa: BLE001
+                pass
+
+    by_sid: dict[str, dict[str, Any]] = {}
+    for row in sess_items:
+        sid = row.get("id")
+        if not isinstance(sid, str) or not sid:
+            continue
+        state = str(row.get("state") or "unknown")
+        if state not in _LEGITIMATE_MANAGER_STATES:
+            continue
+        rec = row.get("recency") or row.get("state_at") or row.get("created") or 0
+        rec_s = float(rec) / 1000.0 if isinstance(rec, (int, float)) and rec > 1e11 else (float(rec) if isinstance(rec, (int, float)) else 0.0)
+        by_sid[sid] = {
+            "id": sid,
+            "runtime": str(row.get("backend") or ("opencode" if sid.startswith("ses_") else ("antigravity" if sid.startswith("agy-") else "claude"))),
+            "state": state,
+            "phase": row.get("phase"),
+            "turn_live": bool(row.get("turn_live")),
+            "is_primary": False,
+            "tenure_state": None,
+            "tenure_number": None,
+            "tenure_title": None,
+            "title": row.get("title"),
+            "recency": rec_s,
+            "started_at": None,
+            "ended_at": None,
+        }
+
+    for trow in ten_items:
+        sid = trow.get("session")
+        if not isinstance(sid, str) or not sid:
+            continue
+        state = str(trow.get("state") or "unknown")
+        if state not in _LEGITIMATE_MANAGER_STATES:
+            by_sid.pop(sid, None)
+            continue
+        started = float(trow["started_at"]) if isinstance(trow.get("started_at"), (int, float)) else 0.0
+        ended = float(trow["ended_at"]) if isinstance(trow.get("ended_at"), (int, float)) else None
+        is_primary = str(trow.get("tenure_state") or "") == "open"
+        entry = by_sid.get(sid)
+        if entry is None:
+            entry = {
+                "id": sid,
+                "runtime": str(trow.get("backend") or ("opencode" if sid.startswith("ses_") else ("antigravity" if sid.startswith("agy-") else "claude"))),
+                "state": state,
+                "phase": trow.get("phase"),
+                "turn_live": False,
+                "is_primary": is_primary,
+                "tenure_state": trow.get("tenure_state"),
+                "tenure_number": trow.get("number"),
+                "tenure_title": trow.get("title"),
+                "title": trow.get("title"),
+                "recency": started,
+                "started_at": started or None,
+                "ended_at": ended,
+            }
+            by_sid[sid] = entry
+        else:
+            entry["is_primary"] = entry["is_primary"] or is_primary
+            if entry["tenure_number"] is None or is_primary:
+                entry["tenure_state"] = trow.get("tenure_state")
+                entry["tenure_number"] = trow.get("number")
+                entry["tenure_title"] = trow.get("title")
+                entry["started_at"] = started or entry.get("started_at")
+                entry["ended_at"] = ended
+            if started > (entry.get("recency") or 0):
+                entry["recency"] = started
+
+    managers: list[dict[str, Any]] = []
+    for sid, entry in by_sid.items():
+        nm = (names_map or {}).get(sid) if isinstance(names_map, dict) else None
+        mark_name = nm.get("name") if isinstance(nm, dict) and isinstance(nm.get("name"), str) and nm["name"].strip() else None
+        ms_num = nm.get("manager_session") if isinstance(nm, dict) else None
+        entry["display_name"] = mark_name or entry.get("tenure_title") or entry.get("title") or sid
+        entry["manager_session"] = ms_num
+        managers.append(entry)
+
+    managers.sort(
+        key=lambda m: (
+            not bool(m.get("is_primary")),
+            m.get("state") not in ("starting", "open"),
+            -(float(m.get("recency") or 0.0)),
+            str(m.get("id") or ""),
+        )
+    )
+    return {"available": True, "managers": managers[:cap]}
+
+
+# @beacon[
+#   id=opc-v2@read_turn_items,
+#   slice_labels=opc-v2,opc-v2-reader,opc-marks,
+#   kind=ast,
+#   comment=Reads all active turn stars, turn tags, and live non-empty turn notes strictly through Room.marks and Room.notes via engine.store.default_path() (closing Room in finally for 0 idle FDs) to power V2's unified Rounds and Starred pane.,
+# ]
+def read_turn_items(
+    engine_db_path: Path | str | None | Any = USE_DEFAULT_ENGINE_DB,
+    *,
+    room: Room | None = None,
+    session_names: dict[str, dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Read starred, noted, and tagged turn items across all conversations strictly through Room."""
+    own_room = room is None
+    if own_room:
+        room = _open_room_for_path(engine_db_path)
+        if room is None:
+            return {
+                "available": False,
+                "tag_defs": [],
+                "round_reads_since": None,
+                "session_names": {},
+                "items": {},
+                "witness": (),
+            }
+    assert room is not None
+    try:
+        star_rows, tag_defs = _drain_room_marks(room, kind="star", subject_prefix="turn:", include_tag_defs=True)
+        tag_rows, _ = _drain_room_marks(room, kind="tag", subject_prefix="turn:")
+        note_rows = _drain_room_notes(room, subject_kind="turn", state="live", include_empty=False)
+        names_map = session_names
+        if names_map is None:
+            name_rows, _ = _drain_room_marks(room, kind="name", subject_prefix="session:")
+            names_map = _fold_session_rows(name_rows)
+        since = _read_round_reads_since(room)
+        witness = read_marks_witness(room)
+    except MarkMigrationPendingError:
+        return {
+            "available": False,
+            "tag_defs": [],
+            "round_reads_since": None,
+            "session_names": {},
+            "items": {},
+            "witness": (),
+        }
+    finally:
+        if own_room:
+            try:
+                room.store.close()
+            except Exception:  # noqa: BLE001
+                pass
+
+    valid_tag_ids = {d["tag_id"] for d in tag_defs}
+    items: dict[str, dict[str, Any]] = {}
+
+    def ensure_item(subj: str) -> dict[str, Any] | None:
+        if not subj.startswith("turn:") or "@" not in subj:
+            return None
+        sid = subj[len("turn:"):].partition("@")[0]
+        if not sid:
+            return None
+        return items.setdefault(
+            subj,
+            {
+                "subject": subj,
+                "session_id": sid,
+                "starred": False,
+                "set_at": None,
+                "meta": {},
+                "note": "",
+                "noted_at": None,
+                "note_version": None,
+                "tags": [],
+            },
+        )
+
+    for row in star_rows:
+        entry = ensure_item(str(row.get("subject") or ""))
+        if entry is None:
+            continue
+        entry["starred"] = True
+        if isinstance(row.get("set_at"), (int, float)):
+            entry["set_at"] = float(row["set_at"])
+        meta = row.get("meta")
+        if isinstance(meta, dict):
+            entry["meta"] = {
+                "role": meta.get("role"),
+                "time": meta.get("time"),
+                "excerpt": meta.get("excerpt") or "",
+                "seq": meta.get("seq"),
+                "backend": meta.get("backend"),
+                "label": dict(meta["label"]) if isinstance(meta.get("label"), dict) else {},
+            }
+
+    for row in note_rows:
+        entry = ensure_item(str(row.get("subject") or ""))
+        if entry is None:
+            continue
+        text = str(row.get("text") or "")
+        if not text.strip():
+            continue
+        entry["note"] = text
+        nat = row.get("noted_at") or row.get("updated_at") or row.get("created_at")
+        entry["noted_at"] = float(nat) if isinstance(nat, (int, float)) else None
+        entry["note_version"] = int(row["version"]) if isinstance(row.get("version"), int) else None
+
+    for row in tag_rows:
+        entry = ensure_item(str(row.get("subject") or ""))
+        if entry is None:
+            continue
+        tid = str(row.get("value") or "")
+        if tid and (not valid_tag_ids or tid in valid_tag_ids) and tid not in entry["tags"]:
+            entry["tags"].append(tid)
+
+    return {
+        "available": True,
+        "tag_defs": tag_defs,
+        "round_reads_since": since,
+        "session_names": dict(names_map or {}),
+        "items": items,
+        "witness": witness,
+    }
+
+
+# @beacon[
+#   id=opc-v2@read_desk_decisions,
+#   slice_labels=opc-v2,opc-v2-reader,opc-marks,
+#   kind=ast,
+#   comment=On-demand Room read for the V2 Rounds scale icon (⚖️): queries Room.cards() and Room.decisions(open_only=True) strictly through Room via engine.store.default_path() and closes Room immediately in finally for 0 idle FDs.,
+# ]
+def read_desk_decisions(
+    engine_db_path: Path | str | None | Any = USE_DEFAULT_ENGINE_DB,
+    *,
+    program: str | None = None,
+) -> dict[str, Any]:
+    """Read open Desk cards and open Docket decisions strictly through Room."""
+    clean_prog: str | None = None
+    if isinstance(program, str) and program.strip():
+        m = _CORE_RE.fullmatch(program.strip())
+        if m:
+            clean_prog = f"[ap:{m.group(1)}]"
+    room = _open_room_for_path(engine_db_path)
+    if room is None:
+        return {"ok": True, "available": False, "program": clean_prog, "cards": [], "decisions": []}
+    try:
+        cards_ans = room.cards(program=clean_prog, limit=100)
+        decs_ans = room.decisions(open_only=True, program=clean_prog, limit=100)
+    except Exception as exc:  # noqa: BLE001
+        return {"ok": True, "available": False, "program": clean_prog, "error": str(exc), "cards": [], "decisions": []}
+    finally:
+        try:
+            room.store.close()
+        except Exception:  # noqa: BLE001
+            pass
+
+    cards_ok = isinstance(cards_ans, dict) and bool(cards_ans.get("ok"))
+    decs_ok = isinstance(decs_ans, dict) and bool(decs_ans.get("ok"))
+    if not cards_ok and not decs_ok:
+        return {"ok": True, "available": False, "program": clean_prog, "cards": [], "decisions": []}
+
+    cards_out: list[dict[str, Any]] = []
+    bound_decision_ids: set[str] = set()
+    for c in (cards_ans.get("items") or []) if cards_ok else []:
+        if not isinstance(c, dict):
+            continue
+        did = c.get("decision_id")
+        if isinstance(did, str) and did:
+            bound_decision_ids.add(did)
+        item = c.get("item") if isinstance(c.get("item"), dict) else {}
+        written = c.get("written") if isinstance(c.get("written"), dict) else {}
+        cards_out.append({
+            "id": c.get("id"),
+            "decision_id": did,
+            "outcome": c.get("outcome"),
+            "state": c.get("state"),
+            "decider": c.get("decider"),
+            "program": item.get("program"),
+            "title": c.get("title") or "",
+            "question": c.get("question") or "",
+            "ruling": c.get("ruling") or "",
+            "recommend": c.get("recommend") or "",
+            "desk": written.get("desk"),
+            "written_at": written.get("at"),
+            "ref": item.get("ref"),
+        })
+
+    decs_out: list[dict[str, Any]] = []
+    for d in (decs_ans.get("items") or []) if decs_ok else []:
+        if not isinstance(d, dict):
+            continue
+        did = d.get("id")
+        decs_out.append({
+            "id": did,
+            "seq": d.get("seq"),
+            "program": d.get("program"),
+            "asker": d.get("asker"),
+            "decider": d.get("decider"),
+            "state": d.get("state"),
+            "effective_rev": d.get("effective_rev"),
+            "effective_authority": d.get("effective_authority"),
+            "applied_rev": d.get("applied_rev"),
+            "resume_owed": bool(d.get("resume_owed")),
+            "opened_at": d.get("opened_at"),
+            "refs": list(d.get("refs") or []),
+            "has_open_card": bool(did and did in bound_decision_ids),
+        })
+
+    return {
+        "ok": True,
+        "available": True,
+        "program": clean_prog,
+        "cards": cards_out,
+        "decisions": decs_out,
+    }
+
+
 # --------------------------------------------------------------------------- Write via MarkStore (0 idle FDs)
 
 def _build_turn_star_capture(
@@ -646,7 +1026,7 @@ def _star_program_or_session(marks: MarkStore, subject: str, on: bool) -> bool:
 #   id=opc-v2@mutate_mark,
 #   slice_labels=opc-v2,opc-v2-reader,opc-marks,
 #   kind=ast,
-#   comment=Applies one validated V2 mark write strictly through engine.mark.MarkStore (resolved via engine.store.default_path() and closed immediately in finally for 0 idle engine store FDs) using exact V1 subjects and semantics for read/unread, stars (+ turn captured note & program Keep/retention), showcase pins, bookmarks, shared tags, session names, batch_read, and create_tag.,
+#   comment=Applies one validated V2 mark or turn-note write strictly through engine.mark.MarkStore (resolved via engine.store.default_path() and closed immediately in finally for 0 idle engine store FDs) using exact V1 subjects and semantics for read/unread, stars (+ turn captured note & program Keep/retention), turn notes (put_note/delete_note), showcase pins, bookmarks, shared tags, session names, batch_read, and create_tag.,
 # ]
 def mutate_mark(
     engine_db_path: Path | str | None | Any,
@@ -758,9 +1138,9 @@ def mutate_mark(
                 want = (cur is None) if action == "toggle" else (action == "set")
                 if want:
                     how = _star_turn(marks, subject, reader, payload.get("capture"), now)
-                    return {"ok": True, "subject": subject, "kind": "star", "active": True, "saved": how, "scope": "turn"}
+                    return {"ok": True, "subject": subject, "kind": "star", "active": True, "saved": how, "scope": "turn", "turn_items_changed": True}
                 marks.clear_mark(subject, "star", retain=True)
-                return {"ok": True, "subject": subject, "kind": "star", "active": False, "scope": "turn"}
+                return {"ok": True, "subject": subject, "kind": "star", "active": False, "scope": "turn", "turn_items_changed": True}
             if subject.startswith(("program:", "session:")):
                 cur = marks.get_mark(subject, "star")
                 want = (cur is None) if action == "toggle" else (action == "set")
@@ -818,9 +1198,50 @@ def mutate_mark(
                     raise MarkBridgeError(404, "missing", f"unknown tag definition: {value}")
                 if cur is None:
                     marks.set_mark(subject, "tag", value=value, preserve_set_at=False)
-                return {"ok": True, "subject": subject, "kind": "tag", "value": value, "active": True, "scope": scope}
+                return {"ok": True, "subject": subject, "kind": "tag", "value": value, "active": True, "scope": scope, "turn_items_changed": scope == "turn"}
             marks.clear_mark(subject, "tag", value=value, retain=False)
-            return {"ok": True, "subject": subject, "kind": "tag", "value": value, "active": False, "scope": scope}
+            return {"ok": True, "subject": subject, "kind": "tag", "value": value, "active": False, "scope": scope, "turn_items_changed": scope == "turn"}
+
+        if kind == "note":
+            if not subject.startswith("turn:"):
+                raise MarkBridgeError(400, "schema", "turn notes apply to turn: subjects only")
+            note_id = subject[len("turn:"):]
+            raw_text = "" if (action == "clear" or value is None) else str(value)
+            if not raw_text.strip():
+                marks.delete_note("turn", note_id)
+                return {"ok": True, "subject": subject, "kind": "note", "text": "", "active": False, "scope": "turn", "turn_items_changed": True}
+            base = payload.get("base")
+            if base is not None and not isinstance(base, str):
+                base = None
+            raw_cap: str | None = None
+            cap_sha: str | None = None
+            try:
+                _fields, body_value = _build_turn_star_capture(subject, reader, payload.get("capture"), now)
+                raw_cap = json.dumps(body_value, ensure_ascii=False, separators=(",", ":"))
+                cap_sha = hashlib.sha256(raw_cap.encode("utf-8")).hexdigest()
+            except MarkBridgeError:
+                raw_cap = None
+                cap_sha = None
+            row, outcome = marks.put_note(
+                "turn",
+                note_id,
+                text=raw_text,
+                captured=raw_cap,
+                captured_sha256=cap_sha,
+                base=base,
+            )
+            return {
+                "ok": True,
+                "subject": subject,
+                "kind": "note",
+                "text": row.text,
+                "noted_at": row.noted_at,
+                "version": row.version,
+                "outcome": outcome.outcome,
+                "active": bool(row.text.strip()),
+                "scope": "turn",
+                "turn_items_changed": True,
+            }
 
         if kind == "name":
             if not subject.startswith("session:"):

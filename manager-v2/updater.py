@@ -91,7 +91,7 @@ def _epoch_ms(val: Any) -> int | None:
 #   id=opc-v2@V2Updater,
 #   slice_labels=opc-v2,opc-v2-updater,
 #   kind=ast,
-#   comment=Sole read-write owner of v2.sqlite3 running a 3-second delta tick with persisted bootstrap floor cutoff across restarts, realpath-deduplicated Claude JSONL roots, OpenCode SQLite (mode=ro, closed per tick), Antigravity transcript_full.jsonl (zero host.sqlite3 reads), and Room (closed per tick, canonical status/turn_live/context, archived/sealed excluded, plus Room.marks program/session marks and shared tag_defs refreshed on witness change), plus on-demand single-session ingest and daily 30-day archive pruning.,
+#   comment=Sole read-write owner of v2.sqlite3 running a 3-second delta tick with persisted bootstrap floor cutoff across restarts, realpath-deduplicated Claude JSONL roots, OpenCode SQLite (mode=ro, closed per tick), Antigravity transcript_full.jsonl (zero host.sqlite3 reads), and Room (closed per tick, canonical status/turn_live/context, archived/sealed excluded, bounded recent Managers via Room.tenures+Room.sessions, plus Room.marks/Room.notes program/session/turn snapshots refreshed on witness change), plus on-demand single-session ingest and daily 30-day archive pruning.,
 # ]
 class V2Updater:
     def __init__(
@@ -143,7 +143,9 @@ class V2Updater:
         # In-memory Room state (never persisted as a programs table).
         self._room_programs: list[dict[str, Any]] = []
         self._room_sessions: dict[str, dict[str, Any]] = {}
+        self._room_managers: list[dict[str, Any]] | None = None
         self._room_marks: dict[str, Any] | None = None
+        self._room_turn_items: dict[str, Any] | None = None
         self._room_marks_witness: tuple[tuple[str, str], ...] = ()
         self._room_cursor: int = 0
         self._room_initialized: bool = False
@@ -315,6 +317,8 @@ class V2Updater:
             programs_snapshot=list(self._room_programs) if programs_changed else None,
             room_sessions=dict(self._room_sessions) if programs_changed else None,
             marks_snapshot=self._room_marks if programs_changed else None,
+            recent_managers=list(self._room_managers) if (programs_changed and self._room_managers is not None) else None,
+            turn_items_snapshot=self._room_turn_items if programs_changed else None,
         )
 
     # ------------------------------------------------------------------ Claude Code
@@ -1009,8 +1013,8 @@ class V2Updater:
             if not self._room_initialized:
                 head_ans = room.changes(since=0, limit=1)
                 self._room_cursor = int((head_ans.get("data") or {}).get("head") or 0)
-                self._load_room_full(room, changed_seqs)
                 self._load_room_marks(room)
+                self._load_room_full(room, changed_seqs)
                 self._room_initialized = True
                 self._room_last_full_refresh = now_mono
                 v2db.set_cursor(self._conn, "room:events", {"event_id": self._room_cursor})
@@ -1033,8 +1037,8 @@ class V2Updater:
                 v2db.set_cursor(self._conn, "room:events", {"event_id": self._room_cursor})
 
             if reset or periodic or any(ev.get("program") for ev in items):
-                self._load_room_full(room, changed_seqs)
                 self._load_room_marks(room)
+                self._load_room_full(room, changed_seqs)
                 self._room_last_full_refresh = now_mono
                 return True
 
@@ -1046,9 +1050,18 @@ class V2Updater:
             affected_sids = list({ev["session"] for ev in items if ev.get("session")})
             if affected_sids:
                 refreshed = room.sessions_by_id(affected_sids)
+                mgr_touched = False
                 for sid, sdata in refreshed.items():
-                    self._room_sessions[sid] = self._compact_room_session(sdata)
-                    self._apply_room_meta_to_db(sid, self._room_sessions[sid], changed_seqs)
+                    compact = self._compact_room_session(sdata)
+                    self._room_sessions[sid] = compact
+                    self._apply_room_meta_to_db(sid, compact, changed_seqs)
+                    if compact.get("kind") == "manager" or compact.get("role") == "manager":
+                        mgr_touched = True
+                if mgr_touched or any("tenure" in str(ev.get("kind") or "") for ev in items):
+                    self._load_room_managers(room)
+                changed_any = True
+            elif any("tenure" in str(ev.get("kind") or "") for ev in items):
+                self._load_room_managers(room)
                 changed_any = True
             return changed_any
         except Exception:  # noqa: BLE001
@@ -1108,11 +1121,19 @@ class V2Updater:
             compact = self._compact_room_session(sdata)
             self._room_sessions[sid] = compact
             self._apply_room_meta_to_db(sid, compact, changed_seqs)
+        self._load_room_managers(room)
+
+    def _load_room_managers(self, room: Any) -> None:
+        sess_names = (self._room_marks or {}).get("sessions") if isinstance(self._room_marks, dict) else None
+        mgr_ans = marks_bridge.read_recent_managers(self.engine_db_path, room=room, session_names=sess_names)
+        if mgr_ans.get("available"):
+            self._room_managers = list(mgr_ans.get("managers") or [])
 
     def _load_room_marks(self, room: Any) -> None:
         snap = marks_bridge.read_global_marks(self.engine_db_path, room=room)
         self._room_marks = snap
         self._room_marks_witness = tuple(snap.get("witness") or ())
+        self._room_turn_items = marks_bridge.read_turn_items(self.engine_db_path, room=room, session_names=snap.get("sessions"))
 
     @staticmethod
     def _compact_room_session(sdata: dict[str, Any]) -> dict[str, Any]:

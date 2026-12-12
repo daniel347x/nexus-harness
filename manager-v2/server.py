@@ -316,7 +316,7 @@ def inspect_process_fds(engine_db_path: Path | str | None = None) -> dict[str, i
 #   id=opc-v2@V2Handler,
 #   slice_labels=opc-v2,opc-v2-reader,
 #   kind=ast,
-#   comment=HTTP/1.1 handler for Manager App v2 with bounded socket timeout, pipe-safe durable logging, dynamic engine.store.default_path() FD health checks, and loud 500/error reporting serving / and /v2/ static UI plus /api/v2/{health,programs,marks,sessions/<id>,sessions/<id>/turns,sessions/<id>/tools/<call_id>} through V2Reader, on-demand tool_fetch, on-demand Room.session + Room.marks(kind="name") enrichment, Room.marks reads, and MarkStore writes.,
+#   comment=HTTP/1.1 handler for Manager App v2 with bounded socket timeout, pipe-safe durable logging, dynamic engine.store.default_path() FD health checks, and loud 500/error reporting serving / and /v2/ static UI plus /api/v2/{health,programs,managers,rounds,decisions,marks,sessions/<id>,sessions/<id>/turns,sessions/<id>/tools/<call_id>} through V2Reader, on-demand tool_fetch, on-demand Room lookups (tenures, sessions, decisions, cards, marks, notes), and MarkStore writes.,
 # ]
 class V2Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
@@ -471,6 +471,12 @@ class V2Handler(BaseHTTPRequestHandler):
             return self._handle_health()
         if path == "/api/v2/programs":
             return self._handle_programs()
+        if path == "/api/v2/managers":
+            return self._handle_managers()
+        if path == "/api/v2/rounds":
+            return self._handle_rounds(query)
+        if path == "/api/v2/decisions":
+            return self._handle_decisions(query)
         if path.startswith("/api/v2/sessions/"):
             return self._handle_sessions(path[len("/api/v2/sessions/"):], query)
 
@@ -522,6 +528,42 @@ class V2Handler(BaseHTTPRequestHandler):
 
     def _handle_programs(self) -> None:
         self._json(200, self.server.v2_reader.get_programs())
+
+    def _handle_managers(self) -> None:
+        engine_db = self._engine_db_arg()
+        res = self.server.v2_reader.get_managers(
+            on_demand_managers=lambda: marks_bridge.read_recent_managers(engine_db),
+        )
+        self._json(200, res)
+
+    def _handle_rounds(self, query: dict[str, list[str]]) -> None:
+        engine_db = self._engine_db_arg()
+        scope = (query.get("scope") or ["conversation"])[0]
+        if scope not in ("conversation", "all"):
+            self._json(400, {"ok": False, "error": "scope must be conversation or all"})
+            return
+        sid = (query.get("session") or [None])[0]
+        updater: v2updater.V2Updater | None = self.server.v2_updater
+        on_demand = updater.request_ingest if updater is not None else None
+        try:
+            res = self.server.v2_reader.get_rounds(
+                scope=scope,
+                session_id=sid,
+                on_demand_ingest=on_demand,
+                on_demand_room=self._on_demand_room,
+                on_demand_session_marks=lambda s: marks_bridge.read_session_marks(engine_db, s),
+                on_demand_turn_items=lambda: marks_bridge.read_turn_items(engine_db),
+            )
+        except marks_bridge.MarkBridgeError as exc:
+            self._json(exc.code, {"ok": False, "status": exc.status, "error": str(exc)})
+            return
+        self._json(200, res)
+
+    def _handle_decisions(self, query: dict[str, list[str]]) -> None:
+        engine_db = self._engine_db_arg()
+        prog = (query.get("program") or [None])[0]
+        res = marks_bridge.read_desk_decisions(engine_db, program=prog)
+        self._json(200, res)
 
     def _check_write_origin(self) -> tuple[int, str] | None:
         """Same-origin JSON guard for standalone :9912 writes (V1's _v2_proxy also enforces _claude_origin)."""
@@ -606,7 +648,13 @@ class V2Handler(BaseHTTPRequestHandler):
                 snap = marks_bridge.read_global_marks(engine_db)
                 self.server.v2_reader.set_marks_snapshot(snap)
                 res["marks"] = {k: v for k, v in snap.items() if k != "witness"}
+                if res.get("action") == "create_tag":
+                    ti = marks_bridge.read_turn_items(engine_db)
+                    self.server.v2_reader.set_turn_items_snapshot(ti)
             else:
+                if res.get("turn_items_changed"):
+                    ti = marks_bridge.read_turn_items(engine_db)
+                    self.server.v2_reader.set_turn_items_snapshot(ti)
                 subj = str(res.get("subject") or "")
                 sid = res.get("session")
                 if not sid and subj.startswith("turn:"):
