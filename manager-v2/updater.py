@@ -24,7 +24,6 @@ DEFAULT_CLAUDE_ROOTS = (
 DEFAULT_OPENCODE_DB = Path.home() / ".local/share/opencode/opencode.db"
 DEFAULT_AGY_BRAIN_ROOT = Path.home() / ".gemini/antigravity-cli/brain"
 DEFAULT_AGY_RUNS_ROOT = Path.home() / ".local/state/opencode-companion/claude-headless/antigravity"
-DEFAULT_ENGINE_DB = Path.home() / ".local/state/opencode-companion/engine/engine.sqlite3"
 
 _SCRIPTS_DIR = Path(__file__).resolve().parent.parent / "scripts"
 if str(_SCRIPTS_DIR) not in sys.path:
@@ -106,7 +105,7 @@ class V2Updater:
         opencode_db_path: Path | str = DEFAULT_OPENCODE_DB,
         agy_brain_root: Path | str = DEFAULT_AGY_BRAIN_ROOT,
         agy_runs_root: Path | str = DEFAULT_AGY_RUNS_ROOT,
-        engine_db_path: Path | str | None = DEFAULT_ENGINE_DB,
+        engine_db_path: Path | str | None | Any = marks_bridge.USE_DEFAULT_ENGINE_DB,
         archive_dir: Path | str = v2db.DEFAULT_ARCHIVE_DIR,
         prune_age_days: int = 30,
         log_error: Callable[..., None] | None = None,
@@ -119,7 +118,8 @@ class V2Updater:
         self.opencode_db_path = Path(opencode_db_path)
         self.agy_brain_root = Path(agy_brain_root)
         self.agy_runs_root = Path(agy_runs_root)
-        self.engine_db_path = Path(engine_db_path) if engine_db_path is not None else None
+        self._engine_db_arg = engine_db_path
+        self.engine_db_path = marks_bridge.resolve_engine_db_path(engine_db_path)
         self.archive_dir = Path(archive_dir)
         self.prune_age_days = int(prune_age_days)
         self._log_error = log_error
@@ -990,10 +990,12 @@ class V2Updater:
             return False
         return False
 
-    # ------------------------------------------------------------------ Room metadata (0 idle engine.sqlite3 FDs)
+    # ------------------------------------------------------------------ Room metadata (0 idle engine store FDs)
 
     def _sync_room(self, changed_seqs: dict[str, int]) -> bool:
-        if self.engine_db_path is None or not self.engine_db_path.is_file():
+        engine_path = marks_bridge.resolve_engine_db_path(self._engine_db_arg)
+        self.engine_db_path = engine_path
+        if engine_path is None or not engine_path.is_file():
             return False
         try:
             from engine.room import Room
@@ -1002,7 +1004,7 @@ class V2Updater:
 
         room = None
         try:
-            room = Room.open(self.engine_db_path)
+            room = Room.open(None if self._engine_db_arg is marks_bridge.USE_DEFAULT_ENGINE_DB else engine_path)
             now_mono = time.monotonic()
             if not self._room_initialized:
                 head_ans = room.changes(since=0, limit=1)

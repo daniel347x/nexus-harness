@@ -259,8 +259,28 @@ def detect_source_identity() -> dict[str, Any]:
     return {"commit": commit, "root": str(HERE.parent), "published": False, "repository": "opencode-companion"}
 
 
-def inspect_process_fds() -> dict[str, int]:
-    """Count open FDs and verify 0 idle engine.sqlite3 FDs via /proc/self/fd."""
+def _engine_store_matchers(engine_db_path: Path | str | None = None) -> tuple[tuple[str, ...], str]:
+    """Derive engine store path prefixes and basename dynamically from engine.store.default_path()."""
+    default_db = marks_bridge.default_engine_db_path()
+    paths: list[str] = [str(default_db.expanduser().resolve())]
+    if engine_db_path is not None:
+        extra = str(Path(engine_db_path).expanduser().resolve())
+        if extra not in paths:
+            paths.append(extra)
+    return tuple(paths), default_db.name
+
+
+def _is_engine_fd_target(target: str, engine_paths: tuple[str, ...], engine_name: str) -> bool:
+    clean = target[:-10] if target.endswith(" (deleted)") else target
+    for ep in engine_paths:
+        if clean == ep or clean.startswith(ep + "-"):
+            return True
+    base = Path(clean).name
+    return base == engine_name or base.startswith(engine_name + "-")
+
+
+def inspect_process_fds(engine_db_path: Path | str | None = None) -> dict[str, int]:
+    """Count open FDs and verify 0 idle engine store FDs via /proc/self/fd using engine.store.default_path()."""
     fd_dir = Path("/proc/self/fd")
     total = 0
     engine_fds = 0
@@ -268,6 +288,7 @@ def inspect_process_fds() -> dict[str, int]:
     opencode_fds = 0
     if not fd_dir.is_dir():
         return {"open_fds": 0, "engine_fds": 0, "v2_db_fds": 0, "opencode_db_fds": 0}
+    engine_paths, engine_name = _engine_store_matchers(engine_db_path)
     try:
         for entry in os.scandir(fd_dir):
             total += 1
@@ -275,7 +296,7 @@ def inspect_process_fds() -> dict[str, int]:
                 target = os.readlink(entry.path)
             except OSError:
                 continue
-            if "engine.sqlite3" in target:
+            if _is_engine_fd_target(target, engine_paths, engine_name):
                 engine_fds += 1
             elif "v2.sqlite3" in target:
                 v2_fds += 1
@@ -295,7 +316,7 @@ def inspect_process_fds() -> dict[str, int]:
 #   id=opc-v2@V2Handler,
 #   slice_labels=opc-v2,opc-v2-reader,
 #   kind=ast,
-#   comment=HTTP/1.1 handler for Manager App v2 with bounded socket timeout, pipe-safe durable logging, and loud 500/error reporting serving / and /v2/ static UI plus /api/v2/{health,programs,marks,sessions/<id>,sessions/<id>/turns,sessions/<id>/tools/<call_id>} through V2Reader, on-demand tool_fetch, Room.marks reads, and MarkStore writes.,
+#   comment=HTTP/1.1 handler for Manager App v2 with bounded socket timeout, pipe-safe durable logging, dynamic engine.store.default_path() FD health checks, and loud 500/error reporting serving / and /v2/ static UI plus /api/v2/{health,programs,marks,sessions/<id>,sessions/<id>/turns,sessions/<id>/tools/<call_id>} through V2Reader, on-demand tool_fetch, on-demand Room.session + Room.marks(kind="name") enrichment, Room.marks reads, and MarkStore writes.,
 # ]
 class V2Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
@@ -479,7 +500,7 @@ class V2Handler(BaseHTTPRequestHandler):
         updater: v2updater.V2Updater | None = srv.v2_updater
         counts = reader.db_counts()
         cstats = reader.cache_stats()
-        fds = inspect_process_fds()
+        fds = inspect_process_fds(getattr(srv, "engine_db_path", None))
         srv_metrics = srv.server_health_metrics() if hasattr(srv, "server_health_metrics") else {}
         self._json(
             200,
@@ -537,8 +558,19 @@ class V2Handler(BaseHTTPRequestHandler):
             return None, (400, "JSON body must be an object")
         return parsed, None
 
+    def _engine_db_arg(self) -> Any:
+        return getattr(self.server, "engine_db_arg", getattr(self.server, "engine_db_path", marks_bridge.USE_DEFAULT_ENGINE_DB))
+
+    def _on_demand_room(self, sid: str, *, include_session: bool = True, include_marks: bool = True) -> dict[str, Any]:
+        return marks_bridge.read_session_room_info(
+            self._engine_db_arg(),
+            sid,
+            include_session=include_session,
+            include_marks=include_marks,
+        )
+
     def _handle_marks(self, query: dict[str, list[str]]) -> None:
-        engine_db = getattr(self.server, "engine_db_path", marks_bridge.DEFAULT_ENGINE_DB)
+        engine_db = self._engine_db_arg()
         if self.command in ("GET", "HEAD"):
             session_vals = query.get("session")
             try:
@@ -597,7 +629,11 @@ class V2Handler(BaseHTTPRequestHandler):
         on_demand = updater.request_ingest if updater is not None else None
 
         if len(parts) == 1:
-            res = reader.get_session(raw_id, on_demand_ingest=on_demand)
+            res = reader.get_session(
+                raw_id,
+                on_demand_ingest=on_demand,
+                on_demand_room=self._on_demand_room,
+            )
             if res is None:
                 self._json(404, {"ok": False, "error": f"session not found: {raw_id}"})
                 return
@@ -616,6 +652,7 @@ class V2Handler(BaseHTTPRequestHandler):
                 limit=limit,
                 wait_s=wait_s,
                 on_demand_ingest=on_demand,
+                on_demand_room=self._on_demand_room,
             )
             if res is None:
                 self._json(404, {"ok": False, "error": f"session not found: {raw_id}"})
@@ -692,8 +729,9 @@ def build_server(
     httpd.v2_reader = rdr
     httpd.v2_updater = upd
     httpd.opencode_db_path = Path(ukw.get("opencode_db_path", tool_fetch.DEFAULT_OPENCODE_DB))
-    raw_engine_db = ukw["engine_db_path"] if "engine_db_path" in ukw else marks_bridge.DEFAULT_ENGINE_DB
-    httpd.engine_db_path = Path(raw_engine_db) if raw_engine_db is not None else None
+    raw_engine_db = ukw["engine_db_path"] if "engine_db_path" in ukw else marks_bridge.USE_DEFAULT_ENGINE_DB
+    httpd.engine_db_arg = raw_engine_db
+    httpd.engine_db_path = marks_bridge.resolve_engine_db_path(raw_engine_db)
     httpd.source_info = detect_source_identity()
     httpd.started_mono = time.monotonic()
     httpd.quiet_logs = quiet_logs

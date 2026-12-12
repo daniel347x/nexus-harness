@@ -856,6 +856,10 @@ def test_v2_static_ui_includes_legend_context_and_new_session_buttons():
     assert 'data-running="true"' not in css
     assert "v2-new-session" in js
     assert "paintConvContext" in js
+    assert "fmtMeasuredAt" in js
+    assert "ctx.measured_at" in js
+    assert "typeof ctx.occupancy_tokens === 'number'" in js
+    assert "used · " in js and "left (" in js
     assert "card.dataset.turnLive" in js
     assert "openProgramDetail" in js
     assert "closeProgramDetail" in js
@@ -1138,8 +1142,257 @@ def test_marks_http_endpoints_program_sessions_and_no_card_sentence_fetch(tmp_pa
         st, sm = req("GET", f"/api/v2/marks?session={sid}")
         assert st == 200 and sm["turns"][turn_subj]["starred"] is True and sm["turns"][turn_subj]["read"] is True
 
-        # Zero idle engine.sqlite3 FDs confirmed via /api/v2/health!
+        # Zero idle engine store FDs confirmed via /api/v2/health!
         st, health = req("GET", "/api/v2/health")
+        assert st == 200 and health["engine_fds"] == 0
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+        httpd.v2_reader.close()
+        thread.join(timeout=2)
+
+
+def test_inspect_process_fds_detects_open_engine_store_via_default_path(tmp_path: Path, monkeypatch):
+    """inspect_process_fds() uses engine.store.default_path() (zero hardcoded filename literals) and detects open engine FDs."""
+    scripts_dir = V2_DIR.parent / "scripts"
+    if str(scripts_dir) not in sys.path:
+        sys.path.insert(0, str(scripts_dir))
+    from engine.room import Room  # type: ignore[import-not-found]
+    from engine.store import Store, default_path  # type: ignore[import-not-found]
+
+    monkeypatch.setenv("OC_ENGINE_DIR", str(tmp_path))
+    engine_db = default_path()
+    assert engine_db.parent == tmp_path
+
+    # Confirm zero hardcoded store filename literals remain in production manager-v2 Python files.
+    forbidden = "engine" + ".sqlite3"
+    for py in V2_DIR.rglob("*.py"):
+        if "/tests/" in "/" + py.relative_to(V2_DIR).as_posix() or py.name.startswith("test_"):
+            continue
+        assert forbidden not in py.read_text(encoding="utf-8"), f"{py} must not hardcode {forbidden}"
+
+    assert v2server.inspect_process_fds()["engine_fds"] == 0
+
+    # Open the store through Store.open() (which creates main DB + WAL/SHM) and verify engine_fds > 0 while open.
+    store = Store.open()
+    try:
+        during_rw = v2server.inspect_process_fds()
+        assert during_rw["engine_fds"] >= 1, f"expected open engine FD count >= 1, got {during_rw}"
+    finally:
+        store.close()
+    assert v2server.inspect_process_fds()["engine_fds"] == 0
+
+    # Also verify read-only Room.open() is detected while open and returns to 0 immediately on close.
+    room = Room.open()
+    try:
+        during_ro = v2server.inspect_process_fds()
+        assert during_ro["engine_fds"] >= 1, f"expected open Room FD count >= 1, got {during_ro}"
+    finally:
+        room.store.close()
+    assert v2server.inspect_process_fds()["engine_fds"] == 0
+
+
+def test_direct_session_open_reads_room_name_and_context_on_demand(tmp_path: Path, monkeypatch):
+    """GET /api/v2/sessions/<id> and /turns return Room.marks(kind='name') and Room.session(sid) context even outside initial 500 snapshot."""
+    scripts_dir = V2_DIR.parent / "scripts"
+    if str(scripts_dir) not in sys.path:
+        sys.path.insert(0, str(scripts_dir))
+    from engine.mark import MarkStore  # type: ignore[import-not-found]
+    from engine.meta import index as meta_index  # type: ignore[import-not-found]
+    from engine.room import Room  # type: ignore[import-not-found]
+    from engine.store import Store, default_path  # type: ignore[import-not-found]
+
+    monkeypatch.setenv("OC_ENGINE_DIR", str(tmp_path))
+    engine_db = default_path()
+    cc_sid = "cc-8b56fd85-5402-426a-a37e-4dfac5fbba17"
+    agy_sid = "agy-ed45fc0e-aaf2-4e34-a587-3134abf2918a"
+    room_only_sid = "cc-99999999-1111-2222-3333-444444444444"
+    now_s = time.time()
+
+    with Store.open(engine_db) as store:
+        meta_index.ensure(store)
+        with store.write("meta") as tx:
+            meta_index.set_cursor(tx, "claude", "1", now=now_s)
+            meta_index.set_cursor(tx, "antigravity", "1", now=now_s)
+            meta_index.put_sessions(
+                tx,
+                [
+                    {
+                        "id": cc_sid,
+                        "backend": "claude",
+                        "kind": "manager",
+                        "role": "Manager",
+                        "title": "Claude Manager conversation",
+                        "state": "open",
+                        "phase": "done",
+                        "created": now_s - 600,
+                        "recency": now_s - 5,
+                        "updated_at": now_s,
+                        "facts": {
+                            "card1": {
+                                "schema_version": 1,
+                                "lifecycle": {"state": "open", "process_state": "alive"},
+                                "work": {"phase": "done", "turn_live": False},
+                                "context": {
+                                    "state": "measured",
+                                    "occupancy_tokens": 579888,
+                                    "window_tokens": 1000000,
+                                    "measured_at": 1797047464.21,
+                                    "model": "claude-opus-5-5",
+                                    "source": "claude_host",
+                                },
+                            }
+                        },
+                    },
+                    {
+                        "id": agy_sid,
+                        "backend": "antigravity",
+                        "kind": "seat",
+                        "role": "worker",
+                        "title": "Neon Worker",
+                        "state": "open",
+                        "phase": "running",
+                        "created": now_s - 300,
+                        "recency": now_s - 2,
+                        "updated_at": now_s,
+                        "facts": {
+                            "card1": {
+                                "schema_version": 1,
+                                "lifecycle": {"state": "open", "process_state": "alive"},
+                                "work": {"phase": "running", "turn_live": True},
+                                "context": {
+                                    "state": "measured",
+                                    "occupancy_tokens": 318080,
+                                    "window_tokens": 1048576,
+                                    "planning_reference": {"tokens": 498303},
+                                    "measured_at": 1797047507.25,
+                                    "model": "gemini-4-neon-xhigh",
+                                    "source": "neon_host",
+                                },
+                            }
+                        },
+                    },
+                    {
+                        "id": room_only_sid,
+                        "backend": "claude",
+                        "kind": "manager",
+                        "role": "Manager",
+                        "title": "Brand New Room Session",
+                        "state": "open",
+                        "phase": "done",
+                        "created": now_s - 10,
+                        "recency": now_s - 1,
+                        "updated_at": now_s,
+                        "facts": {
+                            "card1": {
+                                "schema_version": 1,
+                                "lifecycle": {"state": "open", "process_state": "alive"},
+                                "work": {"phase": "done", "turn_live": False},
+                                "context": {
+                                    "state": "measured",
+                                    "occupancy_tokens": 42000,
+                                    "window_tokens": 1000000,
+                                    "measured_at": 1797047600.5,
+                                    "model": "claude-opus-5-5",
+                                    "source": "claude_host",
+                                },
+                            }
+                        },
+                    },
+                ],
+            )
+
+    ms = MarkStore.open(engine_db)
+    try:
+        ms.mark_migrated_for_test()
+        ms.set_mark(f"session:{cc_sid}", "name", value="Manager-Session-398", meta={"manager_session": "398"})
+        ms.set_mark(f"session:{room_only_sid}", "name", value="Manager-Session-399", meta={"manager_session": "399"})
+    finally:
+        ms.close()
+
+    # Seed v2.sqlite3 with cc_sid and agy_sid (deliberately different raw title & turn tokens — neither may substitute for Room!).
+    db_path = tmp_path / "v2.sqlite3"
+    now_ms = v2db.now_ms()
+    conn = v2db.open_rw(db_path)
+    try:
+        v2db.upsert_session(conn, sid=cc_sid, runtime="claude", native_id=cc_sid[3:], title="Raw DB Title Should Lose", state="open", created_at=now_ms, updated_at=now_ms)
+        v2db.upsert_turn(conn, session_id=cc_sid, role="assistant", ts=now_ms, text="Hello", native_turn_id="m1", input_tokens=999, output_tokens=111)
+        v2db.upsert_session(conn, sid=agy_sid, runtime="antigravity", native_id="93d706b3-3c53-43e0-94ad-f80784b19a50", title="Neon Worker", state="open", created_at=now_ms, updated_at=now_ms)
+        v2db.upsert_turn(conn, session_id=agy_sid, role="assistant", ts=now_ms, text="Neon reply", native_turn_id="step-1")
+        conn.commit()
+    finally:
+        conn.close()
+
+    # Spy on Room.session and Room.marks to prove exact Room calls are issued!
+    room_calls: list[tuple[str, tuple, dict]] = []
+    orig_session = Room.session
+    orig_marks = Room.marks
+
+    def spy_session(self, sid, *args, **kwargs):
+        room_calls.append(("session", (sid, *args), dict(kwargs)))
+        return orig_session(self, sid, *args, **kwargs)
+
+    def spy_marks(self, *args, **kwargs):
+        room_calls.append(("marks", args, dict(kwargs)))
+        return orig_marks(self, *args, **kwargs)
+
+    monkeypatch.setattr(Room, "session", spy_session)
+    monkeypatch.setattr(Room, "marks", spy_marks)
+
+    # Start server with start_updater=False (so _room_sessions and _marks_snapshot are EMPTY, simulating a session outside top-500!).
+    httpd = v2server.build_server(
+        host="127.0.0.1",
+        port=0,
+        db_path=db_path,
+        start_updater=False,
+        history_db_path=None,
+        quiet_logs=True,
+    )
+    port = httpd.server_address[1]
+    thread = threading.Thread(target=httpd.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+    thread.start()
+    try:
+        def get_json(path: str):
+            c = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+            try:
+                c.request("GET", path)
+                r = c.getresponse()
+                return r.status, json.loads(r.read().decode("utf-8"))
+            finally:
+                c.close()
+
+        # 1. Direct GET /api/v2/sessions/<cc_sid> fetches Room name & Room context on demand!
+        st, body = get_json(f"/api/v2/sessions/{cc_sid}")
+        assert st == 200 and body["ok"] is True
+        assert body["session"]["marks"]["name"] == "Manager-Session-398"
+        assert body["session"]["marks"]["manager_session"] == "398"
+        assert body["session"]["display_name"] == "Manager-Session-398"
+        ctx = body["context"]
+        assert ctx["occupancy_tokens"] == 579888
+        assert ctx["window_tokens"] == 1000000
+        assert ctx["measured_at"] == pytest.approx(1797047464.21)
+        assert ctx["model"] == "claude-opus-5-5"
+        assert any(kind == "marks" and kw.get("kind") == "name" and kw.get("subject") == f"session:{cc_sid}" for kind, _, kw in room_calls)
+        assert any(kind == "session" and args == (cc_sid,) for kind, args, _ in room_calls)
+
+        # 2. Direct /turns on a Neon session outside the initial 500 snapshot enriches Room.session context incl. planning_reference!
+        st, t_agy = get_json(f"/api/v2/sessions/{agy_sid}/turns")
+        assert st == 200 and t_agy["ok"] is True
+        assert t_agy["context"]["occupancy_tokens"] == 318080
+        assert t_agy["context"]["window_tokens"] == 1048576
+        assert t_agy["context"]["planning_reference"]["tokens"] == 498303
+        assert t_agy["context"]["measured_at"] == pytest.approx(1797047507.25)
+        assert t_agy["context"]["model"] == "gemini-4-neon-xhigh"
+
+        # 3. Direct GET /api/v2/sessions/<room_only_sid> even when absent from v2.sqlite3 still returns Room name & context!
+        st, r_only = get_json(f"/api/v2/sessions/{room_only_sid}")
+        assert st == 200 and r_only["source"] == "room"
+        assert r_only["session"]["display_name"] == "Manager-Session-399"
+        assert r_only["context"]["occupancy_tokens"] == 42000
+        assert r_only["context"]["window_tokens"] == 1000000
+
+        # 4. Zero idle engine store FDs after all on-demand Room lookups!
+        st, health = get_json("/api/v2/health")
         assert st == 200 and health["engine_fds"] == 0
     finally:
         httpd.shutdown()

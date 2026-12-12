@@ -82,11 +82,41 @@ def _public_turn(turn: dict[str, Any]) -> dict[str, Any]:
     return {k: v for k, v in turn.items() if k != "_raw_tools"}
 
 
+def _compact_room_session(sdata: dict[str, Any]) -> dict[str, Any]:
+    """Project Room.session() data into V2Reader's compact RAM shape (preserving Room context verbatim)."""
+    sid = str(sdata.get("id") or "")
+    ctx = sdata.get("context")
+    rec = sdata.get("recency") or sdata.get("state_at") or sdata.get("created")
+    updated_ms = 0
+    if isinstance(rec, (int, float)) and not isinstance(rec, bool) and rec > 0:
+        updated_ms = int(rec * 1000) if rec < 1e11 else int(rec)
+    rt = sdata.get("backend")
+    if not rt:
+        rt = "opencode" if sid.startswith("ses_") else ("antigravity" if sid.startswith("agy-") else "claude")
+    return {
+        "id": sid,
+        "runtime": rt,
+        "program": sdata.get("program"),
+        "socket": sdata.get("socket"),
+        "parent": sdata.get("parent"),
+        "kind": sdata.get("kind"),
+        "role": sdata.get("role"),
+        "state": sdata.get("state") or "unknown",
+        "phase": sdata.get("phase"),
+        "title": sdata.get("title"),
+        "created": sdata.get("created"),
+        "recency": sdata.get("recency"),
+        "updated_at": updated_ms,
+        "turn_live": bool(sdata.get("turn_live")),
+        "context": dict(ctx) if isinstance(ctx, dict) else None,
+    }
+
+
 # @beacon[
 #   id=opc-v2@V2Reader,
 #   slice_labels=opc-v2,opc-v2-reader,
 #   kind=ast,
-#   comment=Sole serialized reader over v2.sqlite3 (one mode=ro connection guarded by one lock), bounded 20-conversation RAM LRU, and in-memory Room programs/context/marks snapshot (archived/sealed excluded; canonical Room status, turn_live, and program/session marks + tag_defs passed through without V2 derivation; turns stamped with canonical V1 subjects including deterministic Neon UUIDv5) refreshed via updater notify() or immediate mark writeback with zero reader polling threads.,
+#   comment=Sole serialized reader over v2.sqlite3 (one mode=ro connection guarded by one lock), bounded 20-conversation RAM LRU, and in-memory Room programs/context/marks snapshot (archived/sealed excluded; canonical Room status, turn_live, Room.session context, and Room.marks kind=name/program/session marks + tag_defs passed through without V2 derivation, with on-demand Room.session + Room.marks(kind="name") enrichment for direct or older session opens; turns stamped with canonical V1 subjects including deterministic Neon UUIDv5) refreshed via updater notify() or immediate mark writeback with zero reader polling threads.,
 # ]
 class V2Reader:
     def __init__(
@@ -110,6 +140,7 @@ class V2Reader:
         # In-memory Room programs & global marks snapshot (Room owns program/mark state; never stored in v2.sqlite3).
         self._programs_list: list[dict[str, Any]] = []
         self._room_sessions: dict[str, dict[str, Any]] = {}
+        self._room_probed: set[str] = set()
         self._marks_snapshot: dict[str, Any] = {
             "available": False,
             "tag_defs": [],
@@ -154,7 +185,10 @@ class V2Reader:
             if programs_snapshot is not None:
                 self._programs_list = programs_snapshot
             if room_sessions is not None:
-                self._room_sessions = room_sessions
+                # Preserve on-demand enriched Room metadata for currently cached older LRU sessions not in top-500.
+                kept = {k: v for k, v in self._room_sessions.items() if k in self._lru and k not in room_sessions}
+                self._room_sessions = {**kept, **room_sessions}
+                self._room_probed.clear()
             if marks_snapshot is not None:
                 self._marks_snapshot = marks_snapshot
             if programs_snapshot is not None or room_sessions is not None or marks_snapshot is not None or seq_map:
@@ -523,6 +557,65 @@ class V2Reader:
             ctx = rm.get("context") if isinstance(rm, dict) else None
             return dict(ctx) if isinstance(ctx, dict) else None
 
+    def _session_marks(self, sid: str) -> dict[str, Any]:
+        with self._cache_lock:
+            sm = (self._marks_snapshot.get("sessions") or {}).get(sid)
+            return (
+                {
+                    "starred": bool(sm.get("starred")),
+                    "pinned": bool(sm.get("pinned")),
+                    "name": sm.get("name"),
+                    "manager_session": sm.get("manager_session"),
+                    "tags": list(sm.get("tags") or []),
+                }
+                if isinstance(sm, dict)
+                else {"starred": False, "pinned": False, "name": None, "manager_session": None, "tags": []}
+            )
+
+    def _ensure_room_enrichment(
+        self,
+        sid: str,
+        on_demand_room: Callable[..., dict[str, Any]] | None,
+        *,
+        always_refresh: bool = False,
+    ) -> dict[str, Any] | None:
+        """Populate Room.session(sid) context and Room.marks(kind='name', subject='session:<sid>') on demand."""
+        if on_demand_room is None or not sid or sid.startswith("agy-native:"):
+            return None
+        with self._cache_lock:
+            have_room_sess = sid in self._room_sessions
+            marks_ready = bool(self._marks_snapshot.get("available"))
+            already_probed = sid in self._room_probed
+        if not always_refresh:
+            if have_room_sess and marks_ready:
+                return None
+            if already_probed:
+                return None
+            need_session = not have_room_sess
+            need_marks = not marks_ready
+        else:
+            need_session = True
+            need_marks = True
+        try:
+            info = on_demand_room(sid, include_session=need_session, include_marks=need_marks)
+        except Exception:  # noqa: BLE001
+            return None
+        if not isinstance(info, dict) or not info.get("available"):
+            return info if isinstance(info, dict) else None
+        with self._cache_lock:
+            if len(self._room_probed) > 512:
+                self._room_probed.clear()
+            self._room_probed.add(sid)
+            sdata = info.get("session")
+            if isinstance(sdata, dict) and sdata.get("id") == sid:
+                self._room_sessions[sid] = _compact_room_session(sdata)
+            smarks = info.get("marks")
+            if isinstance(smarks, dict):
+                sessions_map = dict(self._marks_snapshot.get("sessions") or {})
+                sessions_map[sid] = dict(smarks)
+                self._marks_snapshot = {**self._marks_snapshot, "sessions": sessions_map}
+        return info
+
     def _overlay_live_meta(self, sid: str, base_meta: dict[str, Any]) -> dict[str, Any]:
         meta = dict(base_meta)
         with self._cache_lock:
@@ -557,12 +650,36 @@ class V2Reader:
         raw_id: str,
         *,
         on_demand_ingest: Callable[[str], bool] | None = None,
+        on_demand_room: Callable[..., dict[str, Any]] | None = None,
     ) -> dict[str, Any] | None:
         sid = v2db.extract_session_id(raw_id)
         if not sid:
             return None
+        info = self._ensure_room_enrichment(sid, on_demand_room, always_refresh=True)
         entry = self._load_or_refresh_entry(sid, on_demand_ingest=on_demand_ingest)
         if entry is None:
+            if isinstance(info, dict) and isinstance(info.get("session"), dict):
+                compact = _compact_room_session(info["session"])
+                base_meta = {
+                    "id": sid,
+                    "runtime": compact["runtime"],
+                    "native_id": sid[3:] if sid.startswith("cc-") else sid,
+                    "source_path": None,
+                    "program": compact.get("program"),
+                    "role": compact.get("role"),
+                    "kind": compact.get("kind"),
+                    "socket": compact.get("socket"),
+                    "parent_id": compact.get("parent"),
+                    "title": compact.get("title"),
+                    "state": compact.get("state"),
+                    "model": (compact.get("context") or {}).get("model") if isinstance(compact.get("context"), dict) else None,
+                    "created_at": 0,
+                    "updated_at": compact.get("updated_at") or 0,
+                    "turn_count": 0,
+                    "rev": 0,
+                }
+                meta = self._overlay_live_meta(sid, base_meta)
+                return {"ok": True, "session": meta, "context": meta.get("context"), "rev": 0, "turn_count": 0, "source": "room"}
             return None
         meta = self._overlay_live_meta(sid, entry["meta"])
         return {"ok": True, "session": meta, "context": meta.get("context"), "rev": entry["rev"], "turn_count": len(entry["turns"]), "source": entry["source"]}
@@ -576,10 +693,12 @@ class V2Reader:
         limit: int = 500,
         wait_s: float = 0.0,
         on_demand_ingest: Callable[[str], bool] | None = None,
+        on_demand_room: Callable[..., dict[str, Any]] | None = None,
     ) -> dict[str, Any] | None:
         sid = v2db.extract_session_id(raw_id)
         if not sid:
             return None
+        self._ensure_room_enrichment(sid, on_demand_room, always_refresh=False)
         entry = self._load_or_refresh_entry(sid, on_demand_ingest=on_demand_ingest)
         if entry is None:
             return None
@@ -603,6 +722,7 @@ class V2Reader:
                     "changed": False,
                     "session_id": sid,
                     "context": self._session_context(sid),
+                    "session_marks": self._session_marks(sid),
                     "rev": entry["rev"],
                     "turn_count": len(entry["turns"]),
                     "turns": [],

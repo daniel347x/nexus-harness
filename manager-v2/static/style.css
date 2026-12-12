@@ -451,13 +451,14 @@ body:not(.embed-conversation) .v2-inline-paste { display: none; }
 }
 .v2-conv-title-row {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 6px;
   min-width: 0;
 }
 .v2-conv-title {
-  flex: 1 1 auto;
-  min-width: 0;
+  flex: 1 1 140px;
+  min-width: 120px;
   font-size: 13.5px;
   white-space: nowrap;
   overflow: hidden;

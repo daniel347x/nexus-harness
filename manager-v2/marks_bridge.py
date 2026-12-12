@@ -26,9 +26,9 @@ from engine.mark import (  # noqa: E402
     addresses,
 )
 from engine.room import Room  # noqa: E402
-from engine.store import StoreError  # noqa: E402
+from engine.store import StoreError, default_path as _engine_default_path  # noqa: E402
 
-DEFAULT_ENGINE_DB = Path.home() / ".local/state/opencode-companion/engine/engine.sqlite3"
+USE_DEFAULT_ENGINE_DB: Any = object()
 NAME_LIMIT = 80
 EXCERPT_LIMIT = 200
 BATCH_READ_LIMIT = 2000
@@ -37,16 +37,37 @@ _TAG_ID_RE = re.compile(r"^[a-z0-9]{4,24}$")
 _CORE_RE = re.compile(r"^(?:\[ap:)?([A-Z0-9]{3,16})\]?$")
 _STEP_RE = re.compile(r"^step-(\d+)$")
 _SYNTHETIC_TURN_PREFIXES = ("hist-", "btrd-", "u-", "a-", "s-")
-_GLOBAL_META_KEYS = (
-    "round_reads_since",
-    "rev:stars",
-    "rev:showcase",
-    "rev:bookmarks",
-    "rev:item-tags",
-    "rev:session-names",
-    "rev:round-reads-since",
+_GLOBAL_REV_KINDS = (
+    "stars",
+    "showcase",
+    "bookmarks",
+    "item-tags",
+    "session-names",
+    "round-reads-since",
 )
 _TAG_ALPHABET = "abcdefghijklmnopqrstuvwxyz0123456789"
+
+
+def default_engine_db_path() -> Path:
+    """Resolve the live engine store path dynamically through engine.store.default_path()."""
+    return _engine_default_path()
+
+
+def resolve_engine_db_path(engine_db_path: Path | str | None | Any = USE_DEFAULT_ENGINE_DB) -> Path | None:
+    """Return None when disabled, an explicit Path override, or engine.store.default_path()."""
+    if engine_db_path is USE_DEFAULT_ENGINE_DB:
+        return _engine_default_path()
+    if engine_db_path is None:
+        return None
+    return Path(engine_db_path)
+
+
+def _open_room_for_path(engine_db_path: Path | str | None | Any) -> Room | None:
+    """Open read-only Room via engine.store.default_path() (or explicit override) when present, else None."""
+    resolved = resolve_engine_db_path(engine_db_path)
+    if resolved is None or not resolved.is_file():
+        return None
+    return Room.open(None if engine_db_path is USE_DEFAULT_ENGINE_DB else resolved)
 
 
 class MarkBridgeError(Exception):
@@ -163,24 +184,24 @@ def _valid_tag_name(value: Any) -> str:
 # --------------------------------------------------------------------------- Read via Room.marks (0 idle FDs)
 
 def read_marks_witness(room: Room) -> tuple[tuple[str, str], ...]:
-    """Cheap (~0.05 ms) revision witness for global non-turn marks on an already-open read-only Room."""
+    """Cheap (~0.05 ms) read-only revision witness for global non-turn marks on an already-open Room."""
     try:
-        ph = ",".join("?" for _ in _GLOBAL_META_KEYS)
-        rows = room.store.read(
-            f"SELECT key, value FROM mark_meta WHERE key IN ({ph}) ORDER BY key",
-            _GLOBAL_META_KEYS,
+        ms = MarkStore(room.store)
+        since = ms.get_meta("round_reads_since") or ""
+        return (
+            ("round_reads_since", str(since)),
+            *tuple((f"rev:{k}", str(ms.revision(k))) for k in _GLOBAL_REV_KINDS),
         )
-        return tuple((str(r["key"]), str(r["value"])) for r in rows)
     except Exception:  # noqa: BLE001
         return ()
 
 
 def _read_round_reads_since(room: Room) -> float | None:
     try:
-        rows = room.store.read("SELECT value FROM mark_meta WHERE key = 'round_reads_since'")
-        if not rows or rows[0]["value"] in (None, ""):
+        val = MarkStore(room.store).get_meta("round_reads_since")
+        if val in (None, ""):
             return None
-        return float(rows[0]["value"])
+        return float(val)
     except (ValueError, TypeError, StoreError, Exception):  # noqa: BLE001
         return None
 
@@ -188,6 +209,7 @@ def _read_round_reads_since(room: Room) -> float | None:
 def _drain_room_marks(
     room: Room,
     *,
+    kind: str | None = None,
     subject_prefix: str | None = None,
     subject: str | None = None,
     include_tag_defs: bool = False,
@@ -199,6 +221,7 @@ def _drain_room_marks(
     first = True
     while True:
         ans = room.marks(
+            kind=kind,
             subject_prefix=subject_prefix,
             subject=subject,
             include_tag_defs=(include_tag_defs and first),
@@ -258,8 +281,8 @@ def _fold_session_rows(rows: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
             entry["pinned"] = True
         elif kind == "name":
             val = row.get("value")
-            if isinstance(val, str) and val:
-                entry["name"] = val
+            if isinstance(val, str) and val.strip():
+                entry["name"] = val.strip()
             meta = row.get("meta")
             if isinstance(meta, dict) and meta.get("manager_session"):
                 entry["manager_session"] = str(meta["manager_session"])
@@ -274,13 +297,14 @@ def _fold_session_rows(rows: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
 #   id=opc-v2@read_global_marks,
 #   slice_labels=opc-v2,opc-v2-reader,opc-marks,
 #   kind=ast,
-#   comment=Reads program and session marks, shared tag definitions, and round_reads_since strictly through Room.marks (always closing Room immediately when opened here for 0 idle engine.sqlite3 FDs).,
+#   comment=Reads program and session marks (including kind=name), shared tag definitions, and round_reads_since strictly through Room.marks via engine.store.default_path() (always closing Room in finally for 0 idle engine store FDs).,
 # ]
-def read_global_marks(engine_db_path: Path | str | None = DEFAULT_ENGINE_DB, *, room: Room | None = None) -> dict[str, Any]:
+def read_global_marks(engine_db_path: Path | str | None | Any = USE_DEFAULT_ENGINE_DB, *, room: Room | None = None) -> dict[str, Any]:
     """Read all active program/session marks + tag definitions + round_reads_since through Room.marks."""
     own_room = room is None
     if own_room:
-        if engine_db_path is None or not Path(engine_db_path).is_file():
+        room = _open_room_for_path(engine_db_path)
+        if room is None:
             return {
                 "available": False,
                 "tag_defs": [],
@@ -289,7 +313,6 @@ def read_global_marks(engine_db_path: Path | str | None = DEFAULT_ENGINE_DB, *, 
                 "sessions": {},
                 "witness": (),
             }
-        room = Room.open(engine_db_path)
     assert room is not None
     try:
         prog_rows, tag_defs = _drain_room_marks(room, subject_prefix="program:", include_tag_defs=True)
@@ -353,10 +376,10 @@ def read_global_marks(engine_db_path: Path | str | None = DEFAULT_ENGINE_DB, *, 
 #   id=opc-v2@read_session_marks,
 #   slice_labels=opc-v2,opc-v2-reader,opc-marks,
 #   kind=ast,
-#   comment=Reads one conversation's turn marks (read/unread, stars, tags), session marks (star, pin, display name, tags), shared tag definitions, and round_reads_since strictly through Room.marks and closes Room promptly (0 idle engine.sqlite3 FDs).,
+#   comment=Reads one conversation's turn marks (read/unread, stars, tags), Room.marks(kind="name", subject="session:<sid>") conversation name, other session marks (star, pin, tags), shared tag definitions, and round_reads_since strictly through Room.marks and closes Room in finally (0 idle engine store FDs).,
 # ]
-def read_session_marks(engine_db_path: Path | str | None, sid: str) -> dict[str, Any]:
-    """Read turn marks + session marks for one canonical session id through Room.marks."""
+def read_session_marks(engine_db_path: Path | str | None | Any, sid: str) -> dict[str, Any]:
+    """Read turn marks + session marks (name strictly via Room.marks(kind='name', subject='session:<sid>')) through Room."""
     try:
         sess_subj = session_subject(sid)
     except MarkBridgeError:
@@ -370,7 +393,8 @@ def read_session_marks(engine_db_path: Path | str | None, sid: str) -> dict[str,
             "turns": {},
         }
     clean_sid = sess_subj[len("session:"):]
-    if engine_db_path is None or not Path(engine_db_path).is_file():
+    room = _open_room_for_path(engine_db_path)
+    if room is None:
         return {
             "ok": True,
             "available": False,
@@ -380,9 +404,9 @@ def read_session_marks(engine_db_path: Path | str | None, sid: str) -> dict[str,
             "session": _empty_session_marks(),
             "turns": {},
         }
-    room = Room.open(engine_db_path)
     try:
         turn_rows, tag_defs = _drain_room_marks(room, subject_prefix=f"turn:{clean_sid}@", include_tag_defs=True)
+        name_rows, _ = _drain_room_marks(room, kind="name", subject=sess_subj)
         sess_rows, _ = _drain_room_marks(room, subject=sess_subj)
         since = _read_round_reads_since(room)
     except MarkMigrationPendingError:
@@ -416,7 +440,7 @@ def read_session_marks(engine_db_path: Path | str | None, sid: str) -> dict[str,
             if tid and (not valid_tag_ids or tid in valid_tag_ids) and tid not in entry["tags"]:
                 entry["tags"].append(tid)
 
-    sess_map = _fold_session_rows(sess_rows)
+    sess_map = _fold_session_rows([r for r in sess_rows if r.get("kind") != "name"] + name_rows)
     sess_entry = sess_map.get(clean_sid) or _empty_session_marks()
     if valid_tag_ids:
         sess_entry["tags"] = [t for t in sess_entry["tags"] if t in valid_tag_ids]
@@ -430,6 +454,59 @@ def read_session_marks(engine_db_path: Path | str | None, sid: str) -> dict[str,
         "session": sess_entry,
         "turns": turns,
     }
+
+
+# @beacon[
+#   id=opc-v2@read_session_room_info,
+#   slice_labels=opc-v2,opc-v2-reader,opc-marks,
+#   kind=ast,
+#   comment=On-demand single-session Room lookup for direct /api/v2/sessions/<id> or cold/older opens: calls Room.session(sid, index_only=True) for canonical context (occupancy_tokens, window_tokens, measured_at, model, planning_reference) and Room.marks(kind="name", subject="session:<sid>") (plus other session marks) strictly through Room and closes Room immediately in finally for 0 idle engine store FDs.,
+# ]
+def read_session_room_info(
+    engine_db_path: Path | str | None | Any,
+    sid: str,
+    *,
+    include_session: bool = True,
+    include_marks: bool = True,
+) -> dict[str, Any]:
+    """Read one session's Room.session(sid, index_only=True) data/context and Room.marks(kind='name', subject='session:<sid>')."""
+    try:
+        sess_subj = session_subject(sid)
+    except MarkBridgeError:
+        return {"available": False, "session": None, "marks": None}
+    clean_sid = sess_subj[len("session:"):]
+    room = _open_room_for_path(engine_db_path)
+    if room is None:
+        return {"available": False, "session": None, "marks": None}
+
+    session_data: dict[str, Any] | None = None
+    sess_marks: dict[str, Any] | None = None
+    try:
+        if include_session:
+            try:
+                ans = room.session(clean_sid, index_only=True)
+                cov = ans.get("coverage") if isinstance(ans, dict) else None
+                indexed = not (isinstance(cov, dict) and cov.get("index") == "not_indexed")
+                data = ans.get("data") if isinstance(ans, dict) else None
+                if indexed and isinstance(data, dict) and data.get("id") == clean_sid:
+                    session_data = data
+            except Exception:  # noqa: BLE001
+                session_data = None
+        if include_marks:
+            try:
+                name_rows, _ = _drain_room_marks(room, kind="name", subject=sess_subj)
+                sess_rows, _ = _drain_room_marks(room, subject=sess_subj)
+                sess_map = _fold_session_rows([r for r in sess_rows if r.get("kind") != "name"] + name_rows)
+                sess_marks = sess_map.get(clean_sid) or _empty_session_marks()
+            except (MarkMigrationPendingError, MarkBridgeError):
+                sess_marks = None
+    finally:
+        try:
+            room.store.close()
+        except Exception:  # noqa: BLE001
+            pass
+
+    return {"available": True, "session": session_data, "marks": sess_marks}
 
 
 # --------------------------------------------------------------------------- Write via MarkStore (0 idle FDs)
@@ -569,10 +646,10 @@ def _star_program_or_session(marks: MarkStore, subject: str, on: bool) -> bool:
 #   id=opc-v2@mutate_mark,
 #   slice_labels=opc-v2,opc-v2-reader,opc-marks,
 #   kind=ast,
-#   comment=Applies one validated V2 mark write strictly through engine.mark.MarkStore (closed immediately for 0 idle engine.sqlite3 FDs) using exact V1 subjects and semantics for read/unread, stars (+ turn captured note & program Keep/retention), showcase pins, bookmarks, shared tags, session names, batch_read, and create_tag.,
+#   comment=Applies one validated V2 mark write strictly through engine.mark.MarkStore (resolved via engine.store.default_path() and closed immediately in finally for 0 idle engine store FDs) using exact V1 subjects and semantics for read/unread, stars (+ turn captured note & program Keep/retention), showcase pins, bookmarks, shared tags, session names, batch_read, and create_tag.,
 # ]
 def mutate_mark(
-    engine_db_path: Path | str | None,
+    engine_db_path: Path | str | None | Any,
     payload: dict[str, Any],
     *,
     reader: Any = None,
@@ -581,11 +658,12 @@ def mutate_mark(
     """Apply one mark write through MarkStore and close the store immediately."""
     if not isinstance(payload, dict):
         raise MarkBridgeError(400, "schema", "mark payload must be a JSON object")
-    if engine_db_path is None or not Path(engine_db_path).is_file():
+    resolved = resolve_engine_db_path(engine_db_path)
+    if resolved is None or not resolved.is_file():
         raise MarkBridgeError(503, "unavailable", "engine mark store unavailable")
 
     action = payload.get("action")
-    marks = MarkStore.open(engine_db_path, clock=clock)
+    marks = MarkStore.open(None if engine_db_path is USE_DEFAULT_ENGINE_DB else resolved, clock=clock)
     try:
         marks.require_migrated()
         now = float(clock())

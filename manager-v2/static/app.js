@@ -30,6 +30,7 @@
     tagDefsById: new Map(),
     roundReadsSince: null,
     sessionMarks: { starred: false, pinned: false, name: null, manager_session: null, tags: [] },
+    marksLoadedFor: null,
     turnMarks: {}, // { [subject]: { read: true|false|null, starred: bool, tags: [tag_id] } }
     popoverTarget: null, // { subject, kindScope, anchorEl }
     marksTick: 0,
@@ -83,6 +84,17 @@
     if (!ms) return '';
     try {
       return new Date(ms).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' });
+    } catch (_) {
+      return '';
+    }
+  }
+
+  function fmtMeasuredAt(val) {
+    if (typeof val !== 'number' || !Number.isFinite(val) || val <= 0) return '';
+    const ms = val < 1e11 ? val * 1000 : val;
+    try {
+      const d = new Date(ms);
+      return `${d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' })} (${d.toISOString()})`;
     } catch (_) {
       return '';
     }
@@ -173,6 +185,11 @@
     if (typeof data.round_reads_since === 'number') state.roundReadsSince = data.round_reads_since;
     else if (data.round_reads_since === null) state.roundReadsSince = null;
     state.sessionMarks = data.session || { starred: false, pinned: false, name: null, manager_session: null, tags: [] };
+    state.marksLoadedFor = state.selectedId;
+    if (state.selectedSession) {
+      state.selectedSession.marks = { ...state.sessionMarks };
+      state.selectedSession.display_name = (state.sessionMarks.name && state.sessionMarks.name.trim()) || state.selectedSession.title || state.selectedSession.id;
+    }
     state.turnMarks = data.turns || {};
     paintSessionMarksHeader();
     paintAllTurnMarks();
@@ -772,10 +789,13 @@
     const canMark = !!(state.selectedId && !state.selectedId.startsWith('agy-native:'));
     wrap.hidden = !canMark;
     const sm = state.sessionMarks || {};
-    if (title && state.selectedSession) {
-      const displayName = sm.name || state.selectedSession.display_name || state.selectedSession.title || state.selectedSession.id;
+    if (title && state.selectedId) {
+      // Strictly prefer Room.marks(kind="name", subject="session:<sid>"); fall back only when no name mark exists.
+      const roomName = (typeof sm.name === 'string' && sm.name.trim()) ? sm.name.trim() : '';
+      const fallbackName = (state.selectedSession && state.selectedSession.title) || state.selectedId;
+      const displayName = roomName || fallbackName;
       title.textContent = displayName;
-      title.title = `${displayName}\n${state.selectedSession.id}`;
+      title.title = `${displayName}\n${state.selectedId}`;
     }
     const renameBtn = $('v2-conv-rename-btn');
     if (renameBtn) {
@@ -1047,35 +1067,46 @@
       el.removeAttribute('data-level');
       return;
     }
-    const used = Number(ctx.occupancy_tokens);
-    const planRef = Number(ctx.planning_reference && ctx.planning_reference.tokens);
-    const winTok = Number(ctx.window_tokens);
-    const cap = (Number.isFinite(planRef) && planRef > 0) ? planRef : (Number.isFinite(winTok) && winTok > 0 ? winTok : 0);
-    if (ctx.state === 'measured' && Number.isFinite(used) && used >= 0) {
+    const used = (typeof ctx.occupancy_tokens === 'number' && Number.isFinite(ctx.occupancy_tokens) && ctx.occupancy_tokens >= 0)
+      ? ctx.occupancy_tokens : NaN;
+    const rawPlanRef = ctx.planning_reference && ctx.planning_reference.tokens;
+    const planRef = (typeof rawPlanRef === 'number' && Number.isFinite(rawPlanRef) && rawPlanRef > 0) ? rawPlanRef : NaN;
+    const winTok = (typeof ctx.window_tokens === 'number' && Number.isFinite(ctx.window_tokens) && ctx.window_tokens > 0)
+      ? ctx.window_tokens : NaN;
+    const cap = Number.isFinite(planRef) ? planRef : (Number.isFinite(winTok) ? winTok : 0);
+    const measuredLabel = fmtMeasuredAt(ctx.measured_at);
+    if (ctx.state === 'measured' && Number.isFinite(used)) {
       el.hidden = false;
       if (cap > 0) {
         const left = Math.max(0, cap - used);
         const leftPct = Math.max(0, Math.round((left / cap) * 100));
         const usedPct = Math.round((used / cap) * 100);
-        el.textContent = `${fmtTok(left)} left (${leftPct}%) · ${fmtTok(used)}/${fmtTok(cap)}`;
+        el.textContent = `${fmtTok(used)} / ${fmtTok(cap)} used · ${fmtTok(left)} left (${leftPct}%)`;
         el.dataset.level = usedPct >= 88 ? 'high' : usedPct >= 70 ? 'warn' : 'ok';
         const tip = [
+          `Context used: ${used.toLocaleString()} / ${cap.toLocaleString()} (${usedPct}%)`,
           `Context left: ${left.toLocaleString()} tokens (${leftPct}%)`,
-          `Used: ${used.toLocaleString()} / ${cap.toLocaleString()} (${usedPct}%)`,
-          Number.isFinite(planRef) && planRef > 0 && Number.isFinite(winTok) && winTok !== planRef
+          Number.isFinite(planRef) && Number.isFinite(winTok) && winTok !== planRef
             ? `Planning ref: ${planRef.toLocaleString()} (reported window: ${winTok.toLocaleString()})`
             : null,
-          ctx.advisory && Number.isFinite(ctx.advisory.target_tokens)
+          ctx.advisory && typeof ctx.advisory.target_tokens === 'number' && Number.isFinite(ctx.advisory.target_tokens)
             ? `Advisory target: ${Number(ctx.advisory.target_tokens).toLocaleString()}`
             : null,
           ctx.model ? `Model: ${ctx.model}` : null,
+          measuredLabel ? `Measured: ${measuredLabel}` : null,
           ctx.source ? `Source: ${ctx.source}` : null,
         ].filter(Boolean);
         el.title = tip.join('\n');
       } else {
         el.textContent = `${fmtTok(used)} used`;
         el.dataset.level = 'ok';
-        el.title = `Context used: ${used.toLocaleString()} tokens (window unknown)`;
+        const tip = [
+          `Context used: ${used.toLocaleString()} tokens (window unknown)`,
+          ctx.model ? `Model: ${ctx.model}` : null,
+          measuredLabel ? `Measured: ${measuredLabel}` : null,
+          ctx.source ? `Source: ${ctx.source}` : null,
+        ].filter(Boolean);
+        el.title = tip.join('\n');
       }
       return;
     }
@@ -1083,7 +1114,12 @@
       el.hidden = false;
       el.textContent = 'ctx ?';
       el.removeAttribute('data-level');
-      el.title = `Context unknown: ${ctx.reason}`;
+      const tip = [
+        `Context unknown: ${ctx.reason}`,
+        ctx.model ? `Model: ${ctx.model}` : null,
+        measuredLabel ? `Measured: ${measuredLabel}` : null,
+      ].filter(Boolean);
+      el.title = tip.join('\n');
       return;
     }
     el.hidden = true;
@@ -1095,7 +1131,11 @@
     if (!sess) return;
     state.selectedSession = sess;
     if (sess.marks) {
-      state.sessionMarks = { ...state.sessionMarks, ...sess.marks };
+      if (state.marksLoadedFor !== state.selectedId) {
+        state.sessionMarks = { ...state.sessionMarks, ...sess.marks };
+      } else if (sess.marks.name && !state.sessionMarks.name) {
+        state.sessionMarks = { ...state.sessionMarks, name: sess.marks.name };
+      }
     }
     const rt = $('v2-conv-runtime');
     if (rt) {
@@ -1123,7 +1163,7 @@
   //   id=opc-v2@pollConversation,
   //   slice_labels=opc-v2,opc-v2-conversation,
   //   kind=ast,
-  //   comment=Incrementally polls /api/v2/sessions/<id>/turns with after_seq and rev, applying only changed/appended turns into the DOM, syncing session/turn marks via Room.marks, refreshing Room context-left numbers on every poll, and keeping scroll pinned when Following.,
+  //   comment=Incrementally polls /api/v2/sessions/<id>/turns with after_seq and rev, applying only changed/appended turns into the DOM, syncing session/turn marks via Room.marks (conversation name strictly from kind=name), refreshing Room.session context used/left (with measured_at and model tooltip) on every poll, and keeping scroll pinned when Following.,
   // ]
   async function pollConversation(force = false) {
     if (embedMode === 'programs' || !state.selectedId) return;
@@ -1151,6 +1191,10 @@
       setConvStatus('');
       if (Object.prototype.hasOwnProperty.call(data, 'context')) {
         paintConvContext(data.context);
+      }
+      if (!data.changed && data.session_marks && state.marksLoadedFor !== state.selectedId) {
+        state.sessionMarks = { ...state.sessionMarks, ...data.session_marks };
+        paintSessionMarksHeader();
       }
       if (data.changed) {
         state.rev = Number(data.rev || 0);
@@ -1217,6 +1261,7 @@
     state.nodesBySeq.clear();
     state.turnMarks = {};
     state.sessionMarks = { starred: false, pinned: false, name: null, manager_session: null, tags: [] };
+    state.marksLoadedFor = null;
     closeInlineRename();
     closeTagPopover();
     const list = $('v2-turns-list');
