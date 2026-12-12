@@ -346,7 +346,8 @@ class Meta:
     @property
     def feeds(self) -> dict:
         if self._feeds is None:
-            self._feeds = _feeds.production()
+            self._feeds = (_feeds.production(store=self.store) if getattr(self.store, "read_only", False)
+                           else _feeds.production())
         return self._feeds
 
     # ================================================================== the step (the keeper's, §6)

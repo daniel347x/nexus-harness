@@ -280,6 +280,8 @@ inside that same WAL snapshot, through `Meta._seals` → `WorkflowyRecords.seals
 cursors, session cohorts read only their programs' Conductor tenures, and a read-only
 `Room.session` shares one table census across schema probes. `oc_meta.open_meta` propagates
 an unavailable engine store instead of substituting an in-memory store.
+Read-only Meta instances also bind `WorkflowyRecords` to their supplied Store:
+single-program shapes, card reads and Boom joins cannot open a nested seal/card reader.
 
 ```mermaid
 flowchart LR

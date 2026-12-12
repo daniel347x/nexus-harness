@@ -509,6 +509,8 @@ def test_normal_http_reader_families_share_the_hub_boundary(real_hub, tmp_path, 
     module.set_hub(real_hub)
     settings = _scratch_settings(tmp_path, monkeypatch)
     facade, host_observer = _claude_follower(settings)
+    from claude_launch import SessionNames
+    facade.names = SessionNames()
     host_observer.request_view("all")
     host_observer.follow()
     sid = next(sid for sid in real_hub.snapshot().sessions_by_id if sid.startswith("ses_"))
@@ -555,3 +557,127 @@ def test_normal_http_reader_families_share_the_hub_boundary(real_hub, tmp_path, 
         native.close()
         real_hub.stop()
     assert not _engine_fds(real_hub.path)
+
+
+def test_boom_protocol_reads_metadata_under_lock_and_blobs_after_close(fake, tmp_path, monkeypatch):
+    import engine.room
+    body = tmp_path / "standing.md"
+    body.write_text("A verified standing account.\n")
+    import hashlib
+    digest = hashlib.sha256(body.read_bytes()).hexdigest()
+    def boom(room, handle, **kwargs):
+        assert fake.hub._in_hub_io.active
+        return answer(data={"program_uuid": "a-program", "account": {
+            "body_path": str(body), "body_sha256": digest}, "runs": []})
+    monkeypatch.setattr(module.Room, "boom", boom, raising=False)
+    monkeypatch.setattr(module.Room, "program", lambda *a, **k: answer(data={"program": "ABC123"}), raising=False)
+    monkeypatch.setattr(module.Room, "boom_run", lambda *a, **k: answer(data={"run_id": "one"}), raising=False)
+    monkeypatch.setattr(module.Room, "resolve_boom_program",
+                        lambda *a, **k: answer(data={"program_uuid": "a-program"}), raising=False)
+    monkeypatch.setattr(module.Boom, "is_migrated", lambda store: True)
+    original = Path.read_bytes
+    def read_bytes(path):
+        assert not fake.hub._in_hub_io.active and fake.opened[-1].closed
+        return original(path)
+    monkeypatch.setattr(Path, "read_bytes", read_bytes)
+    def questions(program):
+        assert not fake.hub._in_hub_io.active and fake.opened[-1].closed
+        return [{"key": "a-question"}]
+    monkeypatch.setattr(engine.room, "_read_permanent_questions", questions)
+    assert fake.hub.boom_migrated() is True
+    res, page = fake.hub.boom_program("ABC123")
+    assert res["data"]["body"] == "A verified standing account.\n" and page["data"]["program"] == "ABC123"
+    assert fake.hub.boom_questions("ABC123")["data"]["questions"] == [{"key": "a-question"}]
+    assert fake.hub.boom_run("one")["data"]["run_id"] == "one"
+    def meta(store, handle, key):
+        assert fake.hub._in_hub_io.active
+        return {"body_path": str(body), "body_sha256": digest}
+    monkeypatch.setattr(module.Boom, "read_account_meta", meta, raising=False)
+    assert fake.hub.boom_answer_meta("ABC123", "standing")["body_path"] == str(body)
+    monkeypatch.delattr(module.Boom, "read_account_meta")
+    assert fake.hub.boom_answer_meta("ABC123", "standing")["data"]["program_uuid"] == "a-program"
+    assert all(store.closed for store in fake.opened)
+
+
+def test_view_context_caps_sessions_and_tenures_at_the_named_boundary(fake, monkeypatch):
+    rows = {f"ses_{n}": {"id": f"ses_{n}", "program": "[ap:ABC123]"} for n in range(700)}
+    fake.hub._publish(HubSnapshot(status="ready", reasons=(), sessions_by_id=rows,
+                                  programs_by_handle={"[ap:ABC123]": {"name": "A program"}}))
+    monkeypatch.setattr(module.Room, "tenures", lambda room, *, scope, limit, **kw: answer(
+        [{"session": f"ses_{n}", "number": n} for n in range(limit)], more=True, cursor="more"), raising=False)
+    result = fake.hub.view_root_context("[ap:ABC123]", max_sessions=900, max_tenures=900)
+    assert len(result["sessions"]) == len(result["tenures"]) == 500
+    assert len(fake.opened) == 1 and fake.opened[0].closed
+
+
+def test_shape_http_statuses_keep_200_404_413_and_unavailable_503(fake, monkeypatch):
+    from engine.meta import NoSuchProgram
+    class Meta:
+        def __init__(self, store):
+            pass
+        def program(self, handle, **kwargs):
+            assert fake.hub._in_hub_io.active
+            if handle == "[ap:MISSED]":
+                raise NoSuchProgram(handle)
+            return SimpleNamespace(shape={"text": "x" * (1024 * 1024 + 1) if handle == "[ap:TOOBIG]" else "A shape"})
+    monkeypatch.setattr(module, "Meta", Meta)
+    with http_hub(fake.hub) as (httpd, request):
+        assert request("/api/program-shape?program=ABC123")[0] == 200
+        assert request("/api/program-shape?program=MISSED")[0] == 404
+        assert request("/api/program-shape?program=TOOBIG")[0] == 413
+        def unreadable(*args, **kwargs):
+            raise OSError("the engine cannot be read")
+        monkeypatch.setattr(module.Store, "reader", unreadable)
+        assert request("/api/program-shape?program=ABC123")[0] == 503
+    assert all(store.closed for store in fake.opened)
+
+
+def test_retained_stars_named_read_preserves_the_undo_entry(real_hub):
+    from engine.mark import MarkStore
+    owner = MarkStore.open(real_hub.path)
+    try:
+        row = owner.set_mark("program:[ap:P00000]", "star")
+        owner.set_mark("program:[ap:P00000]", "keep")
+        owner.clear_mark("program:[ap:P00000]", "star", retain=True)
+    finally:
+        owner.close()
+    assert real_hub.retained_program_stars(["P00000"]) == {
+        "program:P00000": {"pinned_at": row.set_at, "mark": "keep"}}
+    assert not _engine_fds(real_hub.path)
+
+
+def test_real_shape_and_single_program_seals_never_open_a_nested_reader(real_hub, monkeypatch):
+    import inspect
+    assert real_hub._lap().status == "ready"
+    original = module.Store.reader
+    calls, outside = [], []
+    def reader(*args, **kwargs):
+        # An external helper's Store.reader call can occur underneath _io on
+        # the stack too. Its immediate caller, not merely an ancestor, must be
+        # the Hub's sole opener.
+        caller = inspect.stack()[1]
+        calls.append(args)
+        if caller.function != "_io" or not caller.filename.endswith("app_room_hub.py"):
+            outside.append((caller.filename, caller.function))
+        return original(*args, **kwargs)
+    monkeypatch.setattr(module.Store, "reader", reader)
+    shape = real_hub.program_shape("P00000")
+    assert isinstance(shape, dict)
+    assert outside == [] and len(calls) == 1 and not _engine_fds(real_hub.path)
+
+
+def test_nested_reader_trace_detects_the_pre_fix_unbound_records_port(real_hub, monkeypatch):
+    import inspect
+    import engine.meta.feeds
+    original_production = engine.meta.feeds.production
+    monkeypatch.setattr(engine.meta.feeds, "production", lambda **kwargs: original_production())
+    original = module.Store.reader
+    outside = []
+    def reader(*args, **kwargs):
+        caller = inspect.stack()[1]
+        if caller.function != "_io" or not caller.filename.endswith("app_room_hub.py"):
+            outside.append((caller.filename, caller.function))
+        return original(*args, **kwargs)
+    monkeypatch.setattr(module.Store, "reader", reader)
+    assert isinstance(real_hub.program_shape("P00000"), dict)
+    assert outside and any("oc_seal_ledger.py" in path for path, fn in outside)
