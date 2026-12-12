@@ -595,7 +595,7 @@ def test_wo9_corrupt_pid_witness_fails_closed_while_no_pid_keeps_the_override_ro
 
 
 def test_wo9_unreadable_proc_fails_closed(tmp_path, monkeypatch):
-    import engine.alloc.store as store_module
+    import proc_witness
     with database(tmp_path / "engine.sqlite3") as (store, writer):
         # No child pid to compare, but a recorded process group: the only /proc read must not answer "dead".
         _external_row(store, "start-1", slot=0, child_pgid=2)
@@ -607,7 +607,7 @@ def test_wo9_unreadable_proc_fails_closed(tmp_path, monkeypatch):
             def iterdir(self):
                 raise OSError("/proc is unavailable")
 
-        monkeypatch.setattr(store_module, "Path", Unreadable)
+        monkeypatch.setattr(proc_witness, "PROC", Unreadable())
         with pytest.raises(api().CoverageError, match="proc_unreadable"):
             writer.resolve_external_actuation("start-1", outcome="never-started", reason="Proved",
                                               override_uncertainty=True, now=NOW)

@@ -70,7 +70,12 @@ def test_sb_commitments_typed_admission_no_argv_sniff(db, monkeypatch):
     import oc_view_research
     family = next(iter(posture.DEEPSEEK_POOLS))
     closure = H.NS(state="active", lines_cap=1, families=set(), where={})
-    monkeypatch.setattr(admission, "_note", lambda *a: "")
+    if hasattr(admission, "_note"):
+        monkeypatch.setattr(admission, "_note", lambda *a: "")
+    if hasattr(admission, "_queue_and_hold"):
+        monkeypatch.setattr(admission, "_queue_and_hold", lambda *a, **kw: (None, None))
+    if hasattr(admission, "_lines"):
+        monkeypatch.setattr(admission, "_lines", lambda *a, **kw: (1, ["IMPL"]))
     monkeypatch.setattr(posture, "closed_families", lambda *a, **kw: closure)
     monkeypatch.setattr(posture, "seat_model", lambda *a: "fixture/model")
     monkeypatch.setattr(posture, "family_of", lambda *a: family)

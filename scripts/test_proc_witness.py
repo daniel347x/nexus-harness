@@ -127,3 +127,27 @@ def test_c1_f2_witness_rejects_unverified_boot_but_preserves_legacy(monkeypatch)
     assert proc_witness.witness_matches({**live, "boot_id": "previous-boot"}, current_boot_id=None) is False
     assert proc_witness.witness_matches(live) is True
     assert proc_witness.witness_matches({k: v for k, v in live.items() if k != "boot_id"}) is True
+
+
+@pytest.mark.parametrize("state,expected", [("S", True), ("Z", False), ("X", False)])
+def test_process_group_alive_uses_the_shared_proc_reader(tmp_path, monkeypatch, state, expected):
+    proc = tmp_path / "proc"
+    (proc / "4242").mkdir(parents=True)
+    (proc / "not-a-pid").mkdir()
+    # Fields after comm are state, ppid, pgrp; comm may contain parentheses.
+    (proc / "4242" / "stat").write_text(f"4242 (worker (child)) {state} 1 73 0\n")
+    monkeypatch.setattr(proc_witness, "PROC", proc)
+    monkeypatch.setattr(proc_witness, "boot_id", lambda: "this-boot")
+    assert proc_witness.process_group_alive(73, "this-boot") is expected
+    assert proc_witness.process_group_alive(74, "this-boot") is False
+    assert proc_witness.process_group_alive(73, "older-boot") is False
+    assert proc_witness.process_group_alive(None, "this-boot") is False
+
+
+def test_process_group_alive_keeps_unreadable_evidence_unknown(tmp_path, monkeypatch):
+    monkeypatch.setattr(proc_witness, "boot_id", lambda: None)
+    with pytest.raises(OSError, match="proc_boot_id_unreadable"):
+        proc_witness.process_group_alive(73, "this-boot")
+    monkeypatch.setattr(proc_witness, "PROC", tmp_path / "absent-proc")
+    with pytest.raises(OSError, match="proc_unreadable"):
+        proc_witness.process_group_alive(73)

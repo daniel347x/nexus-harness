@@ -146,7 +146,22 @@ OUTBOX_WRITES: frozenset[tuple[str, str]] = frozenset({
 
 PRUNE = {".git", "node_modules", "__pycache__", ".pytest_cache", ".venv", ".venv-wsl", "venv"}
 STORE_FILE = "engine" + ".sqlite3"   # spelled apart, so this guard does not find itself
-STORE_PLACE = ("engine.store", "OC_ENGINE_DIR", "opencode-companion/engine")   # where the store's path is found
+STORE_PLACE = ("default_path", "OC_ENGINE_DIR", "opencode-companion/engine", STORE_FILE)
+# W6-Alloc's typed API consumers name the authority in prose and payload provenance, not as a SQLite opener.
+# Only the names arm is exempt; connecting to a literal engine path or default_path still fails in these files.
+STORE_FILE_MENTIONS = frozenset({
+    "scripts/claude_crunch.py", "scripts/oc_allocator_cockpit.py", "scripts/oc_allocator_compile.py",
+    "scripts/oc_allocator_loop.py", "scripts/oc_allocator_queue.py", "scripts/oc_allocator_statements.py",
+    "scripts/oc_meta.py", "scripts/oc_posture.py", "scripts/oc_seat_posture.py", "scripts/oc_view_research.py",
+})
+# The certified allocator's pre-migration Conductor lookup probes these two legacy tables read-only.
+# These are table-scoped seams, never a whole-file exception or permission to call retired index readers.
+META_LEGACY_READ_SEAMS = {
+    "scripts/engine/alloc/store.py": frozenset({"meta_programs", "meta_tenures"}),
+    "scripts/oc_room.py": frozenset({"meta_programs", "meta_tenures"}),
+    "scripts/oc_allocator_queue.py": frozenset({"meta_programs", "meta_tenures"}),
+    "scripts/oc_allocator_loop.py": frozenset({"meta_programs", "meta_tenures"}),
+}
 
 
 def _f2_retired_closure_readers(scripts):
@@ -359,7 +374,8 @@ def seats_imports_meta_or_switchboard(engine: Path) -> list[str]:
     return found
 
 
-ALLOWED = {"switchboard": ("engine.store", "engine.door", "engine.seats", "engine.meta", "engine.switchboard")}
+ALLOWED = {"switchboard": ("engine.store", "engine.door", "engine.seats", "engine.meta", "engine.switchboard",
+                           "engine.room", "engine.alloc")}
 
 
 def engine_imports_beyond(engine: Path, package: str) -> list[str]:
@@ -407,7 +423,7 @@ def store_file_openers(repo: Path, engine: Path, *, besides: tuple[Path, ...] = 
         if rel in STORE_FILE_READERS or rel.startswith("scripts/backup/"):
             continue
         text = path.read_text(encoding="utf-8", errors="replace")
-        if STORE_FILE in text:
+        if STORE_FILE in text and rel not in STORE_FILE_MENTIONS:
             found.append(f"{rel} names {STORE_FILE}")
         elif "sqlite3.connect" in text and any(place in text for place in STORE_PLACE):
             found.append(f"{rel} opens SQLite where the engine's store lives")
@@ -488,6 +504,12 @@ def test_no_caller_outside_the_engine_opens_the_store_file(planted):
     assert sorted(store_file_openers(planted, engine)) == [
         "scripts/oc_planted.py names " + STORE_FILE,
         "scripts/oc_planted_too.py opens SQLite where the engine's store lives"]
+    (scripts / "claude_crunch.py").write_text(f'SOURCE = "{STORE_FILE}"\n', encoding="utf-8")
+    assert not any("claude_crunch.py" in hit for hit in store_file_openers(planted, engine))
+    (scripts / "claude_crunch.py").write_text(
+        f"import sqlite3\nDB = sqlite3.connect('/x/{STORE_FILE}')\n", encoding="utf-8")
+    assert "scripts/claude_crunch.py opens SQLite where the engine's store lives" in store_file_openers(
+        planted, engine)
     _w2c_assert_no_new_findings(store_file_openers(REPO, ENGINE, besides=(Path(__file__).resolve(),)),
                                 W2C_BASE_PIN_KNOWN_RED["store_file_openers"], "store-file")
 
@@ -629,8 +651,9 @@ def meta_tables_outside(repo: Path, engine: Path, *, besides: tuple[Path, ...] =
         if path == engine / "seats" / "tenures_backfill.py":
             continue   # Tier 3(a): the one-time migration names the programs it reads; it never writes a meta table
         text = path.read_text(encoding="utf-8", errors="replace")
+        allowed = META_LEGACY_READ_SEAMS.get(path.relative_to(repo).as_posix(), frozenset())
         for table in META_TABLES:
-            if table in text:
+            if table in text and table not in allowed:
                 found.append(f"{path.relative_to(repo)} names {table}")
                 break
     return found
@@ -2328,7 +2351,7 @@ def meta_tenures_outside(root: Path) -> list[str]:
         if relative == "scripts/engine/meta/index.py":
             continue   # Tier 3(d): SCHEMA step 1's CREATE and the DROP that retires it
         text = path.read_text(encoding="utf-8", errors="replace")
-        if "meta_tenures" in text:
+        if "meta_tenures" in text and "meta_tenures" not in META_LEGACY_READ_SEAMS.get(relative, frozenset()):
             found.append(f"{relative} names meta_tenures")
         for node in ast.walk(ast.parse(text)):
             if (isinstance(node, ast.Attribute) and node.attr in ("tenures", "put_tenures")
@@ -2341,6 +2364,25 @@ def meta_tenures_outside(root: Path) -> list[str]:
                 found.extend(f"{relative}:{node.lineno} imports retired index.{alias.name}"
                              for alias in node.names if alias.name in ("tenures", "put_tenures"))
     return found
+
+
+def test_allocator_legacy_meta_read_seams_are_table_scoped(tmp_path):
+    for relative in META_LEGACY_READ_SEAMS:
+        path = tmp_path / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("SQL = 'SELECT conductor FROM meta_programs'\n"
+                        "OLD = 'SELECT session FROM meta_tenures'\n", encoding="utf-8")
+    engine = tmp_path / "scripts" / "engine"
+    assert meta_tables_outside(tmp_path, engine) == []
+    assert meta_tenures_outside(tmp_path) == []
+    for relative in META_LEGACY_READ_SEAMS:
+        path = tmp_path / relative
+        path.write_text(path.read_text() + "BAD = 'SELECT id FROM meta_sessions'\n", encoding="utf-8")
+    assert len(meta_tables_outside(tmp_path, engine)) == len(META_LEGACY_READ_SEAMS)
+    # A sanctioned table read must not allow the retired index API back into the same file.
+    path = tmp_path / "scripts" / "oc_room.py"
+    path.write_text(path.read_text() + "index.tenures(store, program)\n", encoding="utf-8")
+    assert any("calls retired index.tenures" in hit for hit in meta_tenures_outside(tmp_path))
 
 
 def manager_session_config_readers(root: Path) -> list[str]:

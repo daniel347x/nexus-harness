@@ -117,6 +117,43 @@ def witness_matches(recorded: dict | None, *, current_boot_id: str | None = None
     return True
 
 
+# @beacon[
+#   id=proc-witness@process_group_alive,
+#   slice_labels=opc-engine,opc-host-callers,
+#   kind=ast,
+#   comment=Read whether any non-zombie process on the recorded boot still belongs to a process group, using the shared proc root and stat reader. A missing group or a different boot is gone; unreadable boot or proc enumeration raises OSError so callers retain unknown rather than declaring a live child dead.,
+# ]
+def process_group_alive(pgid, boot=None) -> bool:
+    """The allocator's process-group witness through the shared process owner; no writes or signals."""
+    if not pgid:
+        return False
+    if boot:
+        current = boot_id()
+        if current is None:
+            raise OSError("proc_boot_id_unreadable")
+        if current != boot:
+            return False
+    try:
+        entries = list(PROC.iterdir())
+    except OSError as error:
+        raise OSError(f"proc_unreadable: {error}") from error
+    for entry in entries:
+        if not entry.name.isdigit():
+            continue
+        text = _read_stat(int(entry.name))
+        if text is None:
+            continue
+        end = text.rfind(")")
+        if end < 0:
+            continue
+        parts = text[end + 2:].split()
+        if len(parts) < 3 or parts[0] in DEAD_STATES:
+            continue
+        if parts[2] == str(pgid):
+            return True
+    return False
+
+
 def _stat_fields(pid: int) -> list[str] | None:
     """Fields 3 onward of one ``/proc/<pid>/stat`` line, or None when the pid is absent or malformed."""
     text = _read_stat(pid)

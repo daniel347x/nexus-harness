@@ -392,40 +392,12 @@ def _witness_alive(record, *, label: str = "process"):
 
 
 def _process_group_alive(pgid, boot):
-    """True while any live process on the recorded boot still belongs to ``pgid``."""
-    if not pgid:
-        return False
-    from proc_witness import boot_id as current_boot_id
-
-    if boot:
-        current = current_boot_id()
-        if current is None:
-            raise CoverageError("proc_boot_id_unreadable")
-        if current != boot:
-            return False
-    proc = Path("/proc")
+    """Delegate process-group liveness to the shared owner, preserving the allocator's coverage errors."""
+    from proc_witness import process_group_alive
     try:
-        entries = list(proc.iterdir())
+        return process_group_alive(pgid, boot)
     except OSError as error:
-        raise CoverageError(f"proc_unreadable: {error}") from error
-    for entry in entries:
-        if not entry.name.isdigit():
-            continue
-        try:
-            text = (entry / "stat").read_text(encoding="utf-8", errors="replace")
-        except OSError:
-            continue
-        end = text.rfind(")")
-        if end < 0:
-            continue
-        parts = text[end + 2:].split()
-        if len(parts) < 3:
-            continue
-        if parts[0] in ("Z", "X"):
-            continue
-        if parts[2] == str(pgid):
-            return True
-    return False
+        raise CoverageError(str(error)) from error
 
 
 def _artifact_root() -> Path:

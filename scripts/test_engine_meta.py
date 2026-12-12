@@ -1362,7 +1362,9 @@ def test_the_inbox_log_has_one_line_for_each_new_kind():
                "hold.admitted", "hold.released", "hold.refused", "hold.orphaned",
                # W4-E's change signals (program.changed, tenure.changed, session.changed) are RECORD_ONLY: meta changes
                # and the App followers read them, the Manager's inbox log shows none.
-               "program.changed", "tenure.changed", "session.changed"}
+               "program.changed", "tenure.changed", "session.changed",
+               # Typed program authority events are records, not extra inbox log lines.
+               "prog.pause_changed", "prog.config_changed"}
     assert set(oc_inbox_agent.RECORD_ONLY) == records
     # The Delivery table's mail kinds, the allocator's policy records, the strand's record and the review retry are
     # records of their own tables, never inbox-log lines (render_journal answers None for each).
