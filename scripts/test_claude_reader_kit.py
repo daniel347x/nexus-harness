@@ -505,7 +505,7 @@ def case_slow_and_abandoned(socket_path, packet, slow=16, abandoned=64):
 
 def populate(base):
     """A store with a real fixture session's events, raw frames, rows and receipts (an in-process host and the
-    fixture CLI, torn down), plus a permission, an incident, a recovery and a quota check written through the Store.
+    fixture CLI, torn down), plus an open escalation, a recovery and a quota check written through the Store.
     Answers the facts the tests ask about."""
     from test_claude_headless_host import send, setup, teardown, until as host_until
     from claude_headless.store import Store
@@ -526,8 +526,11 @@ def populate(base):
     store = Store(root)
     try:
         generation = row['generation']
-        store.permission(sid, generation, 'perm-1', {'request_id': 'perm-1', 'decision': 'allow'})
-        store.put('incidents', sid, {'incident_id': 'inc-1', 'category': 'fixture'}, key='inc-1')
+        store.put('escalations', sid, {'incident_id': 'inc-1', 'execution_id': row['execution_id'],
+                                       'native_uuid': sid, 'generation': generation, 'time': 1.0,
+                                       'category': 'fixture', 'handler': 'retain', 'source_cursor': None,
+                                       'message_uuids': [], 'detail': {}, 'task_acceptance': 'unjudged',
+                                       'escalation': None}, key='inc-1')
         store.event(sid, generation, 'incident', {'incident_id': 'inc-1', 'category': 'fixture'})
         store.put('recoveries', sid, {'recovery_id': 'rec-1', 'status': 'blocked', 'reason': 'fixture'},
                   key='rec-1')

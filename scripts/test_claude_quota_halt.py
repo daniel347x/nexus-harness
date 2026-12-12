@@ -63,7 +63,9 @@ async def halted(host, session, statuses=("closed",)):
 
 
 def incidents(host, category):
-    return [x for x in host.store.incidents(limit=1000)["incidents"] if x["category"] == category]
+    return [json.loads(row[0]) for row in host.store.db.execute(
+        "SELECT detail FROM events WHERE kind='incident' ORDER BY seq")
+        if json.loads(row[0]).get("category") == category]
 
 
 @pytest.mark.parametrize("role,text", [("worker", "lockout"), ("conductor", "lockout-wake"), ("Manager", "lockout")])
@@ -76,8 +78,11 @@ def test_lockout_ends_the_turn_halts_and_closes_without_session_recovery(tmp_pat
             halt = await halted(host, session)
             sid = session.sid
             # The host ended the native retry itself, through its own authorized interrupt, with a recorded authority.
-            controls = [c for c in host.store.records("controls", sid) if c.get("subtype") == "interrupt"]
-            assert len(controls) == 1 and controls[0]["authority"].startswith("usage-limit lockout: seven_day, resets ")
+            authority = [json.loads(row[0]) for row in host.store.db.execute(
+                "SELECT detail FROM events WHERE sid=? AND kind='control_authority' "
+                "AND json_extract(detail, '$.operation')='interrupt' ORDER BY seq", (sid,))]
+            assert len(authority) == 1 and authority[0]["authority"].startswith(
+                "usage-limit lockout: seven_day, resets ")
             assert halt["rate_limit_type"] == "seven_day" and halt["resets_at"] > NOW and halt["attempts"] == 1
             receipt = host.store.get("receipts", sid, mid)
             assert receipt["completed"] and receipt["results"][0]["category"] == "interrupted"
@@ -216,7 +221,7 @@ def test_operator_send_after_resume_is_a_new_generation_and_clears_the_halt(tmp_
             record = host.state(sid)
             assert not record.get("pending_escalations") and not record.get("quota_halt")
             [incident] = incidents(host, "quota_halt")
-            assert host.store.get("incidents", sid, incident["incident_id"])["disposition"].startswith(
+            assert host.store.incident(sid, incident["incident_id"])["disposition"].startswith(
                 "usage-limit halt answered by the next input")
         finally:
             await cleanup(host)

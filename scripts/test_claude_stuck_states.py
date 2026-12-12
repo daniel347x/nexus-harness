@@ -7,6 +7,7 @@ login takes a follow-up, a cancel or a resolve in the morning without a forced r
 directory never stops the host; `list` answers two weeks plus everything live or busy. Inert fixture CLI, private
 state roots and sockets; never the live host."""
 import asyncio
+import json
 import os
 import shutil
 import sqlite3
@@ -38,7 +39,9 @@ async def finished(host, session, text):
 
 
 def incidents(host, category):
-    return [x for x in host.store.incidents(limit=500)['incidents'] if x['category'] == category]
+    return [json.loads(row[0]) for row in host.store.db.execute(
+        "SELECT detail FROM events WHERE kind='incident' ORDER BY seq")
+        if json.loads(row[0]).get('category') == category]
 
 
 # ------------------------------------------------------------------------------------ 1 · scoped supervision

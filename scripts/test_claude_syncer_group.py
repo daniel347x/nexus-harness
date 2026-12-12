@@ -251,9 +251,11 @@ def dump(root):
             return normal(text)
     out = {'events': [(row['sid'], row['generation'], row['kind'], body(row['detail']), row['stream'], row['offset'],
                        row['length']) for row in db.execute('SELECT * FROM events ORDER BY seq')]}
-    for table, key in (('receipts', 'mid'), ('permissions', 'rid'), ('controls', 'rid'), ('incidents', 'rid'),
-                       ('recoveries', 'rid')):
-        out[table] = sorted((normal(row['sid']), normal(row[key]), json.dumps(body(row['body']), sort_keys=True))
+    for table, key, body_column in (('receipts', 'mid', 'body'), ('controls', 'rid', 'body'),
+                                    ('escalations', 'id', 'detail_json'),
+                                    ('workflowy_invocations', 'invocation_id', 'outcomes_json'),
+                                    ('recoveries', 'rid', 'body')):
+        out[table] = sorted((normal(row['sid']), normal(row[key]), json.dumps(body(row[body_column]), sort_keys=True))
                             for row in db.execute(f'SELECT * FROM {table}'))
     out['sessions'] = sorted((row['sid'], json.dumps(body(row['record']), sort_keys=True))
                              for row in db.execute('SELECT * FROM sessions'))
@@ -262,7 +264,7 @@ def dump(root):
                                  ordinal.get(row['seq'], row['seq'])) for row in db.execute('SELECT * FROM task_inputs'))
     out['results'] = sorted((row['sid'], normal(row['identity']), ordinal.get(row['seq']), row['background'],
                              json.dumps(body(row['body']), sort_keys=True)) for row in db.execute('SELECT * FROM results'))
-    for table in ('rows', 'row_parts', 'row_keys', 'row_diagnostics', 'row_incidents', 'row_sets'):
+    for table in ('rows', 'row_parts', 'row_keys', 'row_diagnostics', 'row_incidents'):
         out[table] = sorted(json.dumps(normal({key: (rank(row[key]) if key in SEQ_KEYS and type(row[key]) is int else
                                                      (body(row[key]) if key == 'body' else row[key]))
                                                for key in row.keys()}), sort_keys=True)
@@ -1103,39 +1105,32 @@ def test_receipt_reads_do_not_acknowledge_an_unsynced_send(tmp_path, mode):
     asyncio.run(scenario())
 
 
-def test_permission_and_control_receipts_wait_for_their_sync_on_every_route(tmp_path, mode):
-    """Clarification 143: a callback's stored decision (permission_receipt, the core and the Reader) and a pending
-    control's row (control_receipt, a core verb), committed but not yet synced, are answered only once the round
-    covering them is done; the same rule (syncer.unsynced_acceptance) in the same functions."""
+def test_control_receipts_wait_for_their_sync_on_every_route(tmp_path, mode):
+    """Clarification 143: a pending control's row (control_receipt, a core verb), committed but not yet synced, is
+    answered only once the round covering it is done (syncer.unsynced_acceptance)."""
     mode('group')
 
     async def scenario():
         async with hosted(tmp_path) as host:
             session = await launch(host, tmp_path)
-            sync, loop = host.syncer, asyncio.get_running_loop()
+            sync = host.syncer
             reads = reader._Reads(host.root, {'cursor_scope': host.list_cursor_scope})
             try:
                 with sync.lock:
                     sync.hold.set()
                 await until(lambda: not sync.in_cycle)
-                rid, cid, eid = str(uuid.uuid4()), str(uuid.uuid4()), session.record['execution_id']
+                cid, eid = str(uuid.uuid4()), session.record['execution_id']
                 with host.store.deferred():  # as a read's batch commits them: on disk only with the next round
-                    host.store.permission(session.sid, session.generation, rid, {'request_id': rid, 'behavior': 'allow'})
                     host.store.put('controls', session.sid, {'request_id': cid, 'subtype': 'get_settings',
                                                              'generation': session.generation, 'status': 'pending'}, cid)
                 assert host.store.commit_seq > sync.durable_seq
-                permission = {'method': 'permission_receipt',
-                              'params': {'execution_id': eid, 'generation': session.generation, 'request_id': rid}}
                 control = {'method': 'control_receipt', 'params': {'execution_id': eid, 'request_id': cid}}
-                routes = {'core permission': asyncio.ensure_future(host.dispatch(json.loads(json.dumps(permission)))),
-                          'reader permission': loop.run_in_executor(None, reader_answer, reads, permission),
-                          'core control': asyncio.ensure_future(host.dispatch(control))}
+                routes = {'core control': asyncio.ensure_future(host.dispatch(json.loads(json.dumps(control))))}
                 await asyncio.sleep(.5)
                 early = sorted(name for name, future in routes.items() if future.done())
                 assert not early, f'answered before the covering sync: {early}'
                 sync.hold.clear()
                 got = {name: await asyncio.wait_for(future, 10) for name, future in routes.items()}
-                assert got['core permission']['request_id'] == got['reader permission']['result']['request_id'] == rid
                 assert got['core control']['request_id'] == cid and got['core control']['status'] == 'pending'
             finally:
                 sync.hold.clear()
@@ -1671,20 +1666,21 @@ def test_the_subagent_cursor_from_none_writes_at_once_and_between_cursors_is_hel
         session_cache, depth = {}, 0
     store = Store()
     records = syncer._Records(store)
-    base = {'native_uuid': 's', 'state': 'running', 'last_native_cursor': 'i:1', 'last_activity_at': 1.0,
+    base = {'native_uuid': 's', 'state': 'running', 'last_activity_at': 1.0,
             'settled_since': None, 'last_subagent_cursor': None, 'tasks': {'a': [1, 2]}}
 
     def stored(record):
         store.session_cache = {'s': (json.loads(json.dumps(record)), json.dumps(record))}
     stored(base)
-    assert records('s', {**base, 'last_native_cursor': 'i:2', 'last_activity_at': 2.0}) is False
-    assert 's' in records.held                                          # volatile keys only: held
+    assert records('s', {**base, 'last_activity_at': 2.0}) is False  # a volatile key alone: held
+    assert 's' in records.held
     assert records('s', {**base, 'settled_since': 123.0}) is True       # settled_since is not volatile: written at once
     assert 's' not in records.held
     assert records('s', {**base, 'last_subagent_cursor': 'i:3'}) is True  # None to a cursor: written at once
     assert 's' not in records.held
     stored({**base, 'last_subagent_cursor': 'i:3'})
-    assert records('s', {**base, 'last_subagent_cursor': 'i:4', 'last_native_cursor': 'i:4'}) is False  # held
+    assert records('s', {**base, 'last_subagent_cursor': 'i:4'}) is False  # held between two cursors
+    assert 's' in records.held
     assert records('s', {**base, 'last_subagent_cursor': None}) is True   # back to None: written
     assert records('s', {**base, 'last_subagent_cursor': 'i:3', 'tasks': {'a': [1, 3]}}) is True  # any other key
     assert records('s', {key: value for key, value in base.items() if key != 'state'} | {
@@ -1876,38 +1872,6 @@ def test_the_record_is_written_when_it_changes_and_flushed_within_its_bound(tmp_
     asyncio.run(scenario())
 
 
-def test_rederive_restores_what_an_inline_host_had_stored(tmp_path, mode):
-    """After kill -9 a held record trails memory by volatile keys only; reconstruction re-derives them from the
-    committed events: last_native_cursor exactly, last_activity_at within the accepted 250 ms, last_subagent_cursor
-    by its nullness (clarification 91)."""
-    mode('group')
-
-    async def scenario():
-        async with hosted(tmp_path) as host:
-            session = await launch(host, tmp_path)
-            # Delta frames only, every 7th a subagent's: each read changes volatile keys alone (key 4 after its first
-            # None-to-cursor write), so the record is held at any read size, under any load. A stream with a hook every
-            # 5th frame is never held once a loaded loop's reads each carry one.
-            mid, _ = await send(session, 'deltas 400 200 child', done=False)
-            held = host.store.record_filter.held
-            await until(lambda: indexed(host.store, session.sid) > 60 and session.sid in held  # as a kill finds it
-                        and session.record.get('last_subagent_cursor') is not None)
-            memory = json.loads(json.dumps(session.record))  # what an inline host has stored: every batch's record
-            stored = host.store.get('sessions', session.sid)
-            differ = {key for key in set(stored) | set(memory) if stored.get(key) != memory.get(key)}
-            assert differ and differ <= syncer.VOLATILE | {syncer.SUBAGENT_CURSOR}, differ
-            root = os.path.realpath(host.root)
-            syncer._rederive_roots.add(root)  # as a start finds sync_run after kill -9
-            try:
-                syncer.rederive(host, stored)
-            finally:
-                syncer._rederive_roots.discard(root)
-            assert stored['last_native_cursor'] == memory['last_native_cursor']
-            assert abs(stored['last_activity_at'] - memory['last_activity_at']) <= syncer.FLUSH_SECONDS
-            assert (stored.get('last_subagent_cursor') is None) == (memory.get('last_subagent_cursor') is None)
-            assert host.syncer.rederived >= 1
-            await until(lambda: (session.store.get('receipts', session.sid, mid) or {}).get('completed'))
-    asyncio.run(scenario())
 
 
 # ------------------------------------------------------------------------------------------------- the stand-in

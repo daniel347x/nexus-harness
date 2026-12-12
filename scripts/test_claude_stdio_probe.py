@@ -340,7 +340,9 @@ def test_failed_slow_or_unavailable_proof_launches_on_pipes_and_warns_dan_once(t
             assert not first.on_channels and not second.on_channels
             assert first.record['channels_off_reason'] and second.record['channels_off_reason']
             await turn(first)  # fallback is usable work, not a qualification refusal
-            incidents = [row for row in host.store.records('incidents') if row['category'] == 'stdio_probe_failed']
+            incidents = [json.loads(row[0]) for row in host.store.db.execute(
+                "SELECT detail FROM events WHERE kind='incident' ORDER BY seq")
+                if json.loads(row[0])['category'] == 'stdio_probe_failed']
             assert len(incidents) == 1 and incidents[0]['escalation']['target'] == 'Dan'
             assert incidents[0]['detail']['execution_action'] == 'none; launch continues on pipes'
             health = await host.dispatch({'method': 'health', 'params': {}})
@@ -382,7 +384,9 @@ def test_memory_only_verdict_is_reproved_by_a_new_host_without_another_alert(tmp
             assert successor.stdio_proof is None  # no Store proof or cross-host launch authority
             await launched(successor, tmp_path)
             assert len(calls) == 2
-            assert len([row for row in successor.store.records('incidents') if row['category'] == 'stdio_probe_failed']) == 1
+            assert len([json.loads(row[0]) for row in successor.store.db.execute(
+                "SELECT detail FROM events WHERE kind='incident' ORDER BY seq")
+                if json.loads(row[0])['category'] == 'stdio_probe_failed']) == 1
     asyncio.run(scenario())
 
 

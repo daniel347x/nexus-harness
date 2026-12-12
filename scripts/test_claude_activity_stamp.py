@@ -5,22 +5,18 @@ lists, the Manager App's Recently finished, the boom, ``managers``). Supervision
 ``NativeSession.seen_at``.
 
 Both sync modes (``CLAUDE_HOST_SYNC``, a scratch host's override) on real scratch host processes and the inert
-stand-in CLI of ``test_claude_adoption``; the journal rule on a bare store. No login, model or Workflowy."""
+stand-in CLI of ``test_claude_adoption``; the journal rule exercised directly. No login, model or Workflowy."""
 import asyncio
 import json
-import os
 from pathlib import Path
 import signal
 import time
-from types import SimpleNamespace
-import uuid
 
 import pytest
 
 from claude_headless import syncer
 from claude_headless.catalog import rules
 from claude_headless.collection import collect_session
-from claude_headless.store import Store
 from test_claude_adoption import (IDLE, Scratch, caught_up, emit, host_store_record, incidents, kill_child, line,
                                   result_frame, rows_of, serving, write_record)
 from test_claude_headless_host import until
@@ -115,37 +111,6 @@ def test_new_output_the_cli_wrote_while_no_host_ran_counts_when_the_catch_up_rea
         asyncio.run(scenario())
 
 
-def test_the_fixed_host_start_repairs_stamps_an_older_host_wrote_for_its_own_traffic(tmp_path, sync):
-    """An older host stamped its restart's readback into every adopted record. The next start takes each walked
-    record's stamp from its journal, adopted or not: the one adopted again and the one whose process died while no
-    host ran (reconstructed as exited) alike."""
-    with Scratch(tmp_path) as scratch:
-        scratch.start()
-        adopted, ended = scratch.launch(), scratch.launch()
-        for row in (adopted, ended):
-            turn(scratch, row)
-        scratch.stop_host(signal.SIGTERM)
-        kill_child(scratch, ended)
-        stamp = time.time() + 3600  # the older host's restart stamp: later than any activity of either session
-        for row in (adopted, ended):
-            write_record(scratch, {**host_store_record(scratch, row), 'last_activity_at': stamp})
-
-        async def scenario():
-            async with serving(scratch) as host:
-                session = host.sessions[adopted['native_uuid']]
-                real = own_pushes(host, session.sid, after_adoption=False)[-1]
-                assert session.record['last_activity_at'] == real  # repaired before the adoption built the session
-                await caught_up(host, session)
-                assert session.record['last_activity_at'] == real
-                gone = ended['native_uuid']
-                await until(lambda: (host.store.get('sessions', gone) or {}).get('owner') == 'gone')
-                record = host.store.get('sessions', gone)
-                pushes = [r['time'] for r in rows_of(host, gone) if r['kind'] == 'native_frame'
-                          and json.loads(r['detail']).get('subtype') == 'session_state_changed']
-                assert record['last_activity_at'] == pushes[-1] < stamp
-                await until(lambda: (host.store.get('sessions', session.sid) or {}).get('last_activity_at') == real)
-        asyncio.run(scenario())
-
 
 # --------------------------------------------------------------------------------- supervision, its own clock
 
@@ -232,72 +197,3 @@ ACTIVITY = [
 def test_one_rule_names_the_session_s_own_activity(kind, detail, expected):
     from claude_headless.supervision import activity_event
     assert activity_event(kind, detail) is expected
-
-
-T = 1_800_000_000.0
-
-
-def journal(tmp_path):
-    """A bare store holding one session's journal: its launch, an input, a turn ending at T+3, then an older host's
-    restart over it (adoption, a readback answered by control_response and the task snapshot, stderr, an
-    incident), all of it later."""
-    store = Store(tmp_path / 'state')
-    sid = str(uuid.uuid4())
-    events = [('launch_intent', {'execution_id': 'cc-' + sid}, 0),
-              ('stdin_intent', {'intent_kind': 'user', 'message_uuid': 'm'}, 1),
-              ('native_frame', {'type': 'result', 'subtype': 'success'}, 2),
-              ('native_frame', {'type': 'system', 'subtype': 'session_state_changed'}, 3),
-              ('generation_adopted', {'pid': 1, 'alive': True}, 100),
-              ('stdin_intent', {'intent_kind': 'control', 'request_id': 'r'}, 101),
-              ('gap_readback_requested', {'request_id': 'r'}, 101),
-              ('stdin_written', {'intent_kind': 'control', 'request_id': 'r'}, 102),
-              ('native_frame', {'type': 'control_response'}, 103),
-              ('native_frame', {'type': 'system', 'subtype': 'background_tasks_changed'}, 103),
-              ('stderr_bytes', {}, 104),
-              ('gap_readback_observed', {'request_id': 'r', 'answered': True}, 105),
-              ('adoption_caught_up', {'read_through': 1}, 105),
-              ('incident', {'category': 'fixture'}, 106)]
-    with store.batch():
-        for kind, detail, at in events:
-            store.event(sid, 1, kind, detail, arrival_time=T + at)
-    return SimpleNamespace(store=store, root=store.root, syncer=None), sid
-
-
-def test_rederive_lowers_a_stamp_no_activity_justifies_to_the_newest_activity_event(tmp_path):
-    host, sid = journal(tmp_path)
-    try:
-        record = {'native_uuid': sid, 'generation': 1, 'state': 'ready', 'owner': 'host',
-                  'process_witness': {'pid': 1}, 'last_activity_at': T + 103.002}  # the readback answer's stamp
-        assert syncer.rederive(host, record) is True
-        assert record['last_activity_at'] == T + 3
-        record['last_activity_at'] = T + 3
-        assert syncer.rederive(host, record) is False  # steady state: the live stamp is its event's own time
-    finally:
-        host.store.db.close()
-
-
-def test_rederive_after_an_unclean_group_run_raises_a_trailing_stamp_only_to_activity(tmp_path):
-    host, sid = journal(tmp_path)
-    root = os.path.realpath(host.root)
-    syncer._rederive_roots.add(root)  # as a start finds sync_run after kill -9
-    try:
-        record = {'native_uuid': sid, 'generation': 1, 'state': 'ready', 'owner': 'host',
-                  'process_witness': {'pid': 1}, 'last_activity_at': T + 1}  # a held write the crash lost
-        assert syncer.rederive(host, record) is True
-        assert record['last_activity_at'] == T + 3  # the turn's end, never the restart's events after it
-    finally:
-        syncer._rederive_roots.discard(root)
-        host.store.db.close()
-
-
-def test_rederive_leaves_a_record_whose_journal_holds_no_activity(tmp_path):
-    store = Store(tmp_path / 'state')
-    try:
-        sid = str(uuid.uuid4())
-        with store.batch():
-            store.event(sid, 1, 'generation_adopted', {'pid': 1}, arrival_time=T + 100)
-        record = {'native_uuid': sid, 'generation': 1, 'last_activity_at': T + 50}
-        assert syncer.rederive(SimpleNamespace(store=store, root=store.root, syncer=None), record) is False
-        assert record['last_activity_at'] == T + 50
-    finally:
-        store.db.close()

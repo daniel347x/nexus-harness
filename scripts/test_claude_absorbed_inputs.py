@@ -27,9 +27,13 @@ def events(host, kind):
 def frame(session, value):
     data = (json.dumps(value, ensure_ascii=False) + '\n').encode()
     with session.store.batch():
+        before = session.store.db.execute(
+            'SELECT COALESCE(MAX(seq),0) FROM events WHERE sid=?', (session.sid,)).fetchone()[0]
         offset = session.store.append_bytes(session.sid, session.generation, 'stdout', data)
         session.frame(data, offset, len(data))
-    return session.record['last_native_cursor']
+        seq = session.store.db.execute(
+            'SELECT MIN(seq) FROM events WHERE sid=? AND seq>?', (session.sid, before)).fetchone()[0]
+    return session.store.cursor(seq)
 
 
 def result(mid=None, origin=ORIGIN, **extra):
@@ -285,7 +289,9 @@ def test_u11_background_supervision_and_recovery_classification_are_unchanged(pr
     assert session.record['pending_recovery'] == 'existing-recovery'
     assert session.record['interrupt_authorized'] == {'authority': 'fixture'}
     assert session.record['native_retry_active'] is error  # existing background success/error rule
-    incident = [i for i in host.store.incidents(limit=500)['incidents'] if i['category'] == 'capacity_quota']
+    incident = [json.loads(row[0]) for row in host.store.db.execute(
+        "SELECT detail FROM events WHERE kind='incident' ORDER BY seq")
+        if json.loads(row[0])['category'] == 'capacity_quota']
     assert len(incident) == int(error)
     if error:
         assert incident[0]['handler'] == 'wait_continue_once' and incident[0]['escalation']['status'] == 'pending'

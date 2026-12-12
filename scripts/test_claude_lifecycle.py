@@ -151,8 +151,8 @@ def test_open_escalation_does_not_pin_idle_process(tmp_path, resume):
         try:
             incident = host.supervisor.incident(session.record, 'unknown', 'escalate',
                 detail={'reason': 'an old diagnostic still needs review'}, attention=True)
-            incident_before = copy.deepcopy(incident)
             iid = incident['incident_id']
+            incident_before = host.store.incident(session.sid, iid)  # the Store's whole live shape
             session.update()
             if resume:
                 # Like Manager-Session-208: the incident belongs to an earlier process,
@@ -182,7 +182,7 @@ def test_open_escalation_does_not_pin_idle_process(tmp_path, resume):
             assert stored['pending_escalations'] == [iid]  # collection is not a disposition
             assert stored['collection_proof']['response_cursor']
             assert stored['collection_proof']['snapshot_cursor']
-            assert host.store.get('incidents', session.sid, iid) == incident_before
+            assert host.store.incident(session.sid, iid) == incident_before  # collection mutates no retained alert field
             writes = host.store.path(session.sid, session.generation, 'stdin').read_text().splitlines()
             assert not any(json.loads(line).get('type') == 'user' for line in writes)
         finally:
@@ -277,7 +277,8 @@ def test_native_only_turn_resets_age_and_old_task_run_cannot_remove_new(tmp_path
 def wait_projection(monkeypatch):
     """Real Session projector/update, inert in-memory record sink; no Host, process or live store."""
     writes = []
-    store = SimpleNamespace(put=lambda category, sid, record: writes.append(copy.deepcopy(record)))
+    store = SimpleNamespace(put=lambda category, sid, record: writes.append(copy.deepcopy(record)),
+                            workflowy_invocation_facts=lambda sid, generation: ([], []))
     monkeypatch.setattr('claude_headless.host.SqliteRows', lambda store, sid: None)
     record = {'native_uuid': 'u4-synthetic', 'generation': 1, 'state': 'ready', 'owner': 'owned',
               'primary_turn_open': False, 'background_tasks': {}, 'background_level_known': True}
@@ -485,8 +486,10 @@ def test_native_readback_is_not_a_reinitialize_auth_or_settings_reset(tmp_path):
             await until(lambda: session.record['owner'] == 'gone')
             assert (session.record['initialize_request_id'], session.record['controls_effective']) == prior
             assert not session.record['setting_control_pending']
-            controls = host.store.records('controls', session.sid)
-            assert sum(row['subtype'] == 'get_settings' for row in controls) == 1
+            authority = [json.loads(row[0]) for row in host.store.db.execute(
+                "SELECT detail FROM events WHERE sid=? AND kind='control_authority' ORDER BY seq",
+                (session.sid,))]
+            assert sum(row.get('operation') == 'get_settings' for row in authority) == 1
         finally:
             await teardown(host, serving)
     asyncio.run(run())

@@ -12,7 +12,6 @@ import pytest
 import oc_claude
 from claude_headless.host import Host, NativeSession
 from claude_headless.store import Store, private_dir
-from claude_headless.rows import SqliteRows, RowProjector
 from test_claude_headless_host import auth, builder, until
 from test_claude_headless_supervision import cleanup, setup
 
@@ -93,7 +92,7 @@ def test_one_read_is_one_transaction_after_its_raw_bytes_are_fsynced(tmp_path, m
             assert order == [('raw fsynced', order[0][1])] and order[0][1] < commits[0]  # bytes before the index
             rows = host.store.db.execute("SELECT offset, length FROM events WHERE kind='native_frame' ORDER BY seq")
             assert [tuple(r) for r in rows] == [(sum(map(len, frames[:i])), len(f)) for i, f in enumerate(frames)]
-            assert host.store.get('sessions', session.sid)['last_native_cursor'] == session.record['last_native_cursor']
+            assert host.store.get('sessions', session.sid)['last_activity_at'] == session.record['last_activity_at']
             # A frame split across two reads is indexed by the read that completes it, once.
             trace.clear()
             tail = _stream_frames(1)[0]
@@ -179,7 +178,7 @@ def test_after_a_rolled_back_read_memory_matches_the_store_again(tmp_path, monke
             assert mid in session.pending and session.record['pending_message_uuids'] == [mid]
             assert not session.record.get('financial_route_attention') and not session.record.get('last_result_cursor')
             for key in session.record['pending_escalations']:  # only the failure's own, committed incident
-                assert host.store.get('incidents', session.sid, key)['category'] == 'infrastructure_error'
+                assert host.store.incident(session.sid, key)['category'] == 'infrastructure_error'
             assert not host.store.get('receipts', session.sid, mid)['completed']
         finally:
             process.stdout.feed_eof()
@@ -315,172 +314,6 @@ def _assistant_frames():
         {'type': 'content_block_delta', 'index': 0, 'delta': {'type': 'text_delta', 'text': 'hello'}}]]
 
 
-def _row_tables(store):
-    return {table: [tuple(r) for r in store.db.execute(f'SELECT * FROM {table} ORDER BY 1,2')]
-            for table in ('rows', 'row_parts', 'row_keys', 'row_diagnostics', 'row_incidents', 'row_sets')}
-
-
-def test_rows_and_events_share_the_one_read_commit_after_fsync(tmp_path, monkeypatch):
-    async def scenario():
-        host, session, process, task = await _fed_session(tmp_path)
-        trace, order = [], []
-        host.store.db.set_trace_callback(trace.append)
-        append = host.store.append_bytes
-        def fsynced(*args):
-            result = append(*args)
-            order.append(len(trace))
-            return result
-        monkeypatch.setattr(host.store, 'append_bytes', fsynced)
-        try:
-            await _read(process, b''.join(_assistant_frames()))
-            assert trace.count('COMMIT') == 1
-            writes = [n for n, sql in enumerate(trace) if sql.startswith(('INSERT INTO events',
-                'INSERT OR REPLACE INTO rows ', 'INSERT OR IGNORE INTO row_parts', 'INSERT OR REPLACE INTO row_sets'))]
-            assert len(writes) >= 7 and min(writes) >= order[0] and max(writes) < trace.index('COMMIT')
-            row = SqliteRows.decode(host.store.db.execute('SELECT body FROM rows').fetchone()[0], host.store, session.sid)
-            assert row['seq'] == 0 and row['prose_bytes'] == 5 and len(row['text_parts']) == 1
-            assert session.rows.built_through == session.record['last_native_cursor']
-            assert not session.infrastructure_error
-        finally:
-            process.stdout.feed_eof()
-            await task
-            host.store.db.close()
-    asyncio.run(scenario())
-
-
-def test_row_projection_exception_is_a_diagnostic_not_a_rolled_back_read(tmp_path, monkeypatch):
-    async def scenario():
-        host, session, process, task = await _fed_session(tmp_path)
-        real = RowProjector.project
-        def broken(self, event, frame):
-            if event['kind'] == 'native_frame':
-                raise ValueError('fixture projection')
-            return real(self, event, frame)
-        monkeypatch.setattr(RowProjector, 'project', broken)
-        try:
-            await _read(process, _assistant_frames()[0])
-            assert not session.infrastructure_error
-            assert host.store.db.execute("SELECT COUNT(*) FROM events WHERE kind='native_frame'").fetchone()[0] == 1
-            item = json.loads(host.store.db.execute('SELECT body FROM row_diagnostics').fetchone()[0])
-            assert item['status'] == 'unsupported:fixture projection'
-            assert session.rows.built_through == session.record['last_native_cursor']
-        finally:
-            process.stdout.feed_eof()
-            await task
-            host.store.db.close()
-    asyncio.run(scenario())
-
-
-def test_rollback_restores_all_row_tables_and_dense_positions(tmp_path):
-    async def scenario():
-        host, session, process, task = await _fed_session(tmp_path)
-        try:
-            await _read(process, b''.join(_assistant_frames()))
-            before = _row_tables(host.store)
-            frame = _line({'type': 'assistant', 'uuid': 'next',
-                           'message': {'role': 'assistant', 'content': 'next'}})
-            offset = host.store.append_bytes(session.sid, 1, 'stdout', frame)
-            with pytest.raises(RuntimeError, match='fixture'):
-                with host.store.batch():
-                    session.frame(frame, offset, len(frame))
-                    host.supervisor.incident(session.record, 'fixture')
-                    assert host.store.db.execute('SELECT COUNT(*) FROM rows').fetchone()[0] == 2
-                    raise RuntimeError('fixture')
-            session.restore_committed()
-            assert _row_tables(host.store) == before
-            assert session.rows.cache_tag == SqliteRows.tag(session.rows.state())
-            with host.store.batch():
-                session.frame(frame, offset, len(frame))
-            assert [r[0] for r in host.store.db.execute('SELECT seq FROM rows ORDER BY seq')] == [0, 1]
-        finally:
-            process.stdout.feed_eof()
-            await task
-            host.store.db.close()
-    asyncio.run(scenario())
-
-
-def test_agent_window_cross_scope_paging_exclusive_edges_tail_and_single_scope(tmp_path):
-    from test_claude_rows_backfill import host_at, append, assistant, close
-    host = host_at(tmp_path)
-    sid = str(uuid.uuid4())
-    eid = 'cc-' + sid
-    try:
-        for n in range(605):
-            append(host, sid, assistant(n, scope='A' if n % 2 else 'B'))
-        append(host, sid, assistant('main'))
-        expected = list(range(1, 604))
-        values, low = [], 0
-        while True:
-            page = host.rows(eid, agent_window=[low, 604], limit=500)
-            assert page['next_from_seq'] is None
-            values.extend(page['rows'])
-            assert all({'scope', 'seq', 'ordinal'} <= r.keys() for r in page['rows'])
-            if not page['has_more']:
-                break
-            low = page['next_after_ordinal']
-        assert [r['ordinal'] for r in values] == expected
-        assert len({(r['scope'], r['seq']) for r in values}) == len(expected)
-        tail = host.rows(eid, agent_window=[603, None])
-        assert [r['ordinal'] for r in tail['rows']] == [604]
-        single = host.rows(eid, scope='agent:A', agent_window=[-1, None], limit=500)
-        assert all(r['scope'] == 'agent:A' and r['ordinal'] % 2 for r in single['rows'])
-        with pytest.raises(ValueError, match='never main'):
-            host.rows(eid, scope='main', agent_window=[-1, None])
-        plan = ' '.join(str(tuple(r)) for r in host.store.db.execute(
-            "EXPLAIN QUERY PLAN SELECT body FROM rows WHERE sid=? AND scope LIKE 'agent:%' AND ordinal>? AND ordinal<? ORDER BY ordinal LIMIT 501",
-            (sid, -1, 604)))
-        assert 'rows_by_ordinal' in plan
-    finally:
-        close(host)
-
-
-def test_read_shapes_changes_tie_group_incident_pages_and_stored_session(tmp_path):
-    from test_claude_rows_backfill import host_at, append, assistant, close, view
-    host = host_at(tmp_path)
-    sid = str(uuid.uuid4())
-    eid = 'cc-' + sid
-    try:
-        for n in range(3):
-            append(host, sid, assistant(n, call='shared'))
-        append(host, sid, {'type': 'user', 'uuid': 'result-carrier', 'message': {'role': 'user', 'content': [
-            {'type': 'tool_result', 'tool_use_id': 'shared', 'content': 'result'}]}})
-        changed = host.store.db.execute('SELECT MAX(seq) FROM events').fetchone()[0]
-        rows, point = [], [changed, -1]
-        while True:
-            page = host.rows_changed(eid, since_changed=point[0], after_seq=point[1], limit=2)
-            rows.extend(page['rows'])
-            if not page['has_more']:
-                break
-            point = page['next']
-        assert [r['seq'] for r in rows] == [0, 1, 2, 3]
-        for n in range(105):
-            append(host, sid, kind='incident', detail={'incident_id': str(n), 'category': 'fixture'})
-        for _ in range(3):
-            append(host, sid, kind='protocol_attention', detail={})
-        newest = host.store.db.execute('SELECT MAX(seq) FROM events WHERE sid=?', (sid,)).fetchone()[0]
-        before = view(host.store, sid)
-        trace = []
-        host.store.db.set_trace_callback(trace.append)
-        page = host.rows(eid, from_seq=1, limit=2)
-        assert [r['seq'] for r in page['rows']] == [1, 2] and page['next_from_seq'] == 3
-        assert page['incident_count'] == 105 and len(page['incidents']) == 100
-        assert len(host.rows(eid, incident_offset=100)['incidents']) == 5
-        assert [r['seq'] for r in host.rows(eid, limit=2)['rows']] == [2, 3]
-        assert host.rows(eid, by_origin=page['rows'][0]['origin'])['rows'] == [page['rows'][0]]
-        diag = host.row_diagnostics(eid, limit=2)
-        assert len(diag['diagnostics']) == 2 and diag['has_more'] and diag['next_offset'] == 2
-        assert len(host.row_diagnostics(eid, offset=2)['diagnostics']) == 1
-        for method in ('rows', 'rows_changed', 'row_witnesses', 'row_diagnostics'):
-            response = asyncio.run(host.dispatch({'method': method, 'params': {'execution_id': eid}}))
-            assert response['as_of'] == newest and response['built_through'] == newest
-            assert response['epoch'].startswith('rows-') and response['status'] == 'complete'
-        assert host.row_witnesses(eid)['witnesses']
-        assert not any(sql.startswith(('INSERT', 'UPDATE', 'DELETE', 'COMMIT')) for sql in trace)
-        assert view(host.store, sid) == before
-        assert sid not in host.sessions and host.rows(eid, from_seq=1, limit=2) == page
-    finally:
-        close(host)
-
 
 def test_stream_ends_follow_offsets_in_the_event_transaction_and_after_restart(tmp_path):
     root = tmp_path / 'state'
@@ -521,7 +354,7 @@ def test_stream_ends_follow_offsets_in_the_event_transaction_and_after_restart(t
         store.db.close()
 
 
-def test_stream_ends_invalidate_only_when_an_older_writer_appended_unindexed_events(tmp_path):
+def test_stream_ends_keep_evidence_and_extend_on_append_after_an_older_writer(tmp_path):
     root = tmp_path / 'state'
     store = Store(root)
     store.event('s', 1, 'fixture', stream='stdout', offset=0, length=12)
@@ -535,7 +368,9 @@ def test_stream_ends_invalidate_only_when_an_older_writer_appended_unindexed_eve
                     ('s', 1, 'old_writer', '{}', 'stdout', 12, 8))
     store = Store(root)
     try:
-        assert not store.db.execute('SELECT 1 FROM stream_ends').fetchone()  # next gap check seeds exact ends
+        # The retired stream_ends_through invalidation no longer drops the cache: evidence is kept untouched and the
+        # cached end stays until a later append extends it.
+        assert store.db.execute('SELECT end FROM stream_ends').fetchone()[0] == 12
         assert store.db.execute('SELECT MAX(offset+length) FROM events WHERE sid=?', ('s',)).fetchone()[0] == 20
         assert store.db.execute('SELECT COUNT(*) FROM events').fetchone()[0] == 2  # evidence was not invalidated
         store.event('s', 1, 'fixture', stream='stdout', offset=20, length=3)

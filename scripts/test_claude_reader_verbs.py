@@ -2,7 +2,7 @@
 answered by the Reader byte for byte as the core answers it in-process on the same store (Reader off), error replies
 included, and core verbs never leave the core.
 
-One store populated by a real fixture session (events, raw frames, rows, receipts) plus a permission, an incident, a
+One store populated by a real fixture session (events, raw frames, rows, receipts) plus an open escalation, a
 recovery and a quota check; one scratch host on it, switched off, on and off again by the operator's switch.
 """
 import json
@@ -11,7 +11,7 @@ from test_claude_reader_kit import call, exchange, health, populate, start_host,
 
 
 def _packets(facts):
-    eid, generation, sid = facts['execution_id'], facts['generation'], facts['sid']
+    eid = facts['execution_id']
     first_mid = facts['mids'][0]
     frames = facts['frames']
     foreign = '0' * 32 + ':1'
@@ -20,9 +20,6 @@ def _packets(facts):
         ('receipt', {'execution_id': eid, 'message_uuid': '00000000-0000-4000-8000-000000000000'}),
         ('receipt', {'execution_id': eid}),                                   # KeyError: the core's envelope
         ('receipt', {'execution_id': 'cc-not-a-uuid', 'message_uuid': first_mid}),
-        ('permission_receipt', {'execution_id': eid, 'generation': generation, 'request_id': 'perm-1'}),
-        ('permission_receipt', {'execution_id': eid, 'generation': generation + 5, 'request_id': 'perm-1'}),
-        ('permission_receipt', {'execution_id': eid, 'generation': generation, 'request_id': 'none'}),
         ('replay', {}),
         ('replay', {'limit': 3}),
         ('replay', {'execution_id': eid, 'limit': 500}),
@@ -48,9 +45,6 @@ def _packets(facts):
         ('row_witnesses', {'execution_id': eid}),
         ('row_diagnostics', {'execution_id': eid}),
         ('row_diagnostics', {'execution_id': eid, 'scope': 'main', 'offset': 1, 'limit': 1}),
-        ('incidents', {}),
-        ('incidents', {'execution_id': eid, 'limit': 1}),
-        ('incidents', {'cursor': foreign}),
         ('incident', {'execution_id': eid, 'incident_id': 'inc-1'}),
         ('incident', {'execution_id': eid, 'incident_id': 'missing'}),
         ('recoveries', {}),

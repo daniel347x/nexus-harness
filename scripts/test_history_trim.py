@@ -24,6 +24,55 @@ DAY = 86400
 ROOT = Path(__file__).resolve().parents[1]
 
 
+@pytest.fixture(autouse=True)
+def _seed_prog_migration(_private_engine_store):
+    """Archive reads the seal ledger, which requires the W4-D prog migration seeded in this test's store."""
+    from engine.prog import ProgRecords
+    from engine.store import Store
+    with Store.open() as store:
+        ProgRecords.ensure(store)
+        ProgRecords(store).mark_migrated()
+
+
+@pytest.fixture(autouse=True)
+def _rewind_archive_launch(archive_env):
+    """The shared fixture's Claude record launches before its archived activity and seal."""
+    archive_env.sources.records[0]['first_launched_at'] = MS / 1000.0 - 30 * DAY
+    return archive_env
+
+
+@pytest.fixture(autouse=True)
+def _active_reference_seam(monkeypatch):
+    """These tests exercise the trim gate, not Room's query: an injected answer says nothing is referenced."""
+    real = t._active_session_references
+
+    def helper(active_refs=None):
+        if active_refs is not None:
+            return real(active_refs)
+        return {'ok': True, 'error': None, 'coverage': {'store': 'ok'},
+                'data': {'sessions': [], 'by_source': {}}}
+
+    monkeypatch.setattr(t, '_active_session_references', helper)
+
+
+@pytest.fixture(autouse=True)
+def _host_health_escalation_fields(monkeypatch):
+    """Host doubles' health carries the new escalation fields the gate validates."""
+    from test_oc_history import FakeHost
+    from test_oc_history_neon_s2 import NeonHostFixture
+    for cls in (FakeHost, NeonHostFixture):
+        original = cls.call
+
+        def call(self, method, *args, _original=original, **kwargs):
+            answer = _original(self, method, *args, **kwargs)
+            if method == 'health' and isinstance(answer, dict):
+                answer.setdefault('open_escalations', 0)
+                answer.setdefault('open_escalation_sessions', [])
+            return answer
+
+        monkeypatch.setattr(cls, 'call', call)
+
+
 @pytest.fixture
 def native_vocab(monkeypatch):
     """The host half owns this module; test its specified seam without adding a second vocabulary."""
@@ -716,3 +765,108 @@ def test_write_plan_cleanup_oserror_logs_without_failing(monkeypatch, failure):
     assert 'cleanup denied' in logged[0][0]
     assert receipt.read_bytes().startswith(b'previous receipt\n')
     assert logged[0][0].encode() in receipt.read_bytes()
+
+
+def _ok_refs(sessions=()):
+    return {'ok': True, 'error': None, 'coverage': {'store': 'ok'},
+            'data': {'sessions': list(sessions), 'by_source': {}}}
+
+
+def test_plan_holds_every_row_when_active_references_are_unreadable(trim_env):
+    e = trim_env
+    answer = {'ok': True, 'error': {'code': 'unknown_coverage', 'message': 'missing required tables: meta_legs'},
+              'coverage': {'store': 'silent'}, 'data': {'sessions': []}}
+    plan = e.plan(active_refs=answer)
+    assert plan['eligible'] == []
+    rows = trim_rows(plan)
+    assert rows and all(row['rule'] == 'R3' for row in rows.values())
+    assert any(f['source'] == 'room-active-refs' for f in plan['source_failures'])
+
+
+def test_plan_holds_a_referenced_session(trim_env):
+    e = trim_env
+    eid = CC.removeprefix('claude:')
+    plan = e.plan(active_refs=_ok_refs([eid]))
+    row = trim_rows(plan)[CC]
+    assert row['rule'] == 'R3' and row['blocked_by'] == eid
+    assert OC in plan['eligible']
+
+
+def test_plan_holds_a_session_with_an_open_escalation(trim_env, monkeypatch):
+    e = trim_env
+    eid = CC.removeprefix('claude:')
+    original = e.host.call
+
+    def call(method, *args, **kwargs):
+        answer = original(method, *args, **kwargs)
+        if method == 'health':
+            answer = dict(answer, open_escalations=1, open_escalation_sessions=[eid])
+        return answer
+
+    monkeypatch.setattr(e.host, 'call', call)
+    plan = e.plan()
+    assert CC not in plan['eligible'] and OC in plan['eligible']
+    assert trim_rows(plan)[CC]['reason'] == 'an open escalation'
+
+
+def test_plan_holds_every_row_when_escalation_state_is_unreadable(trim_env, monkeypatch):
+    e = trim_env
+    original = e.host.call
+
+    def call(method, *args, **kwargs):
+        answer = original(method, *args, **kwargs)
+        if method == 'health':
+            answer = dict(answer)
+            answer['open_escalations'] = 'many'
+        return answer
+
+    monkeypatch.setattr(e.host, 'call', call)
+    plan = e.plan()
+    assert plan['eligible'] == []
+    assert all(row['rule'] == 'R3' for row in trim_rows(plan).values())
+    assert any(f['source'] == 'host-escalations' for f in plan['source_failures'])
+
+
+def test_plan_recheck_holds_a_session_referenced_after_planning(trim_env):
+    e = trim_env
+    eid = CC.removeprefix('claude:')
+    plan = e.plan(recheck_key=CC, active_refs=_ok_refs([eid]))
+    assert plan['eligible'] == []
+    assert trim_rows(plan)[CC]['reason'] == 'an active session reference (open item, leg or tenure)'
+
+
+def test_plan_holds_a_recent_first_launch_with_older_activity(trim_env):
+    e = trim_env
+    rec = e.sources.records[0]
+    rec.update(program=None, labels={'title': 'free worker'}, last_activity_at=MS / 1000.0 - 8 * DAY,
+               first_launched_at=MS / 1000.0 - 60)
+    held = e.plan()
+    assert CC not in held['eligible']
+    assert trim_rows(held)[CC]['reason'] == 'active within the last 7 days'
+
+    rec['first_launched_at'] = MS / 1000.0 - 8 * DAY
+    after = e.plan()
+    assert CC in after['eligible']
+
+
+def test_plan_holds_a_recently_launched_sealed_program_member(trim_env):
+    e = trim_env
+    e.sources.records[0]['first_launched_at'] = MS / 1000.0 - 60
+    held = e.plan()
+    assert CC not in held['eligible']
+    assert trim_rows(held)[CC]['reason'] == 'launched within the last 7 days'
+
+
+@pytest.mark.parametrize('health', [
+    {'open_escalations': 1, 'open_escalation_sessions': []},
+    {'open_escalations': 1, 'open_escalation_sessions': ['cc-a', 'cc-b']},
+    {'open_escalations': 2, 'open_escalation_sessions': ['cc-a', 'cc-b', 'cc-c']},
+])
+def test_escalation_state_rejects_inconsistent_health(health):
+    assert t._escalation_state(health)[1]
+
+
+def test_escalation_state_accepts_more_escalations_than_named_sessions():
+    sessions, error = t._escalation_state({'open_escalations': 3,
+                                           'open_escalation_sessions': ['cc-a']})
+    assert error is None and sessions == {'cc-a'}

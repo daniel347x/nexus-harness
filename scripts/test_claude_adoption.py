@@ -160,7 +160,9 @@ def rows_of(host, sid, kind=None):
 
 
 def incidents(host, sid, category):
-    return [row for row in host.store.records('incidents', sid) if row['category'] == category]
+    return [json.loads(row['detail']) for row in host.store.db.execute(
+        "SELECT detail FROM events WHERE sid=? AND kind='incident' ORDER BY seq", (sid,))
+        if json.loads(row['detail']).get('category') == category]
 
 
 def proof_stream(host, sid, generation=1):
@@ -258,29 +260,25 @@ def test_a_graceful_host_exit_during_a_catch_up_leaves_the_generation_adoptable(
 
 # --------------------------------------------------------------------------------- catch-up, §7.4
 
-def test_a_pending_permission_and_hook_are_resent_byte_exact_and_a_gap_request_is_decided(tmp_path):
+def test_a_pending_permission_and_hook_are_answered_and_a_gap_request_is_decided(tmp_path):
     with Scratch(tmp_path, kill_on='killed-hook') as scratch:
         scratch.start()
         row = scratch.launch()
         emit(row, b'{"type":"control_request","request_id":"answered-then-unwritten","request":{"subtype":"can_use_tool",'
                   b'"tool_name":"inert","tool_use_id":"t1","input":{"n":1.50}}}\n')
-        scratch.wait(lambda: scratch.client.call('permission_receipt', execution_id=row['execution_id'], generation=1,
-                                                 request_id='answered-then-unwritten'))
         emit(row, line({'type': 'control_request', 'request_id': 'killed-hook', 'request': {
             'subtype': 'hook_callback', 'callback_id': 'root-search-guard', 'tool_use_id': 't2', 'input': {
                 'cwd': str(tmp_path), 'hook_event_name': 'PreToolUse', 'tool_name': 'Bash',
                 'tool_input': {'command': 'true'}, 'tool_use_id': 't2'}}}))
-        scratch.host.wait(timeout=20)  # the patched write dies between the committed decision and the FIFO
+        scratch.host.wait(timeout=20)  # the patched write kills the host before the frame reaches the FIFO
         emit(row, b'{"type":"control_request","request_id":"in-the-gap","request":{"subtype":"can_use_tool",'
                   b'"tool_name":"inert","tool_use_id":"t3","input":{"n":2.50}}}\n')
         scratch.wait(lambda: b'in-the-gap' in Path(row['run_dir'], 'stdout.bin').read_bytes())
         scratch.kill_on = None
-        client = scratch.start()
+        scratch.start()
         scratch.wait(lambda: not scratch.state(row).get('pending_native_requests'))
-        decided = client.call('permission_receipt', execution_id=row['execution_id'], generation=1, request_id='killed-hook')
         raw = [value for value in Path(row['run_dir'], 'seen.jsonl').read_bytes().splitlines()
                if b'control_response' in value]
-        assert raw.count(decided['response_raw'].encode()) == 1
         answered = [json.loads(value)['response']['request_id'] for value in raw]
         assert sorted(answered) == ['answered-then-unwritten', 'in-the-gap', 'killed-hook']
         assert not [frame for frame in users(row)]
@@ -480,16 +478,16 @@ def test_a_turn_adopted_mid_way_treats_the_folder_as_unknown_until_its_result(tm
                 assert session.adopted_turn
                 await caught_up(host, session)
                 emit(row, hook('during'))
-                await until(lambda: host.store.permission(session.sid, 1, 'during'))
-                during = host.store.permission(session.sid, 1, 'during')
+                await until(lambda: session._permission_decision('during'))
+                during = session._permission_decision('during')
                 assert (during['behavior'], during['cwd_known']) == ('no_opinion', False)
                 mid = row.get('last_input_uuid') or session.record['last_input_uuid']
                 emit(row, line(result_frame(mid)) + line(IDLE))
                 await until(lambda: session.record.get('primary_turn_open') is False)
                 assert not session.adopted_turn
                 emit(row, hook('after'))
-                await until(lambda: host.store.permission(session.sid, 1, 'after'))
-                assert host.store.permission(session.sid, 1, 'after')['behavior'] == 'deny'
+                await until(lambda: session._permission_decision('after'))
+                assert session._permission_decision('after')['behavior'] == 'deny'
                 assert not incidents(host, session.sid, 'root_search_hook')  # a result it never saw raised no flag
         asyncio.run(scenario())
 
@@ -1186,6 +1184,7 @@ def test_an_intentional_close_owes_no_background_recovery(tmp_path):
 
 
 def test_a_second_classification_of_one_lost_generation_makes_no_second_recovery(tmp_path):
+    """Repeated operational notices retain their identity without a dead notice row; recovery remains singular."""
     host = Host(tmp_path / 'state', tmp_path / 'host.sock', builder, auth)
     sid = str(uuid.uuid4())
     record = {'native_uuid': sid, 'execution_id': 'cc-' + sid, 'generation': 1, 'role': 'worker', 'initialized': True,
@@ -1195,7 +1194,8 @@ def test_a_second_classification_of_one_lost_generation_makes_no_second_recovery
     try:
         for cursor in (None, 'store:1'):  # reconstruction, then a later proof with its own cursor
             host.supervisor.proved_loss(record, cursor, [], stale, 'fixture')
-        assert len(incidents(host, sid, 'background_lost')) == 1
+        notices = incidents(host, sid, 'background_lost')
+        assert notices and {notice['incident_id'] for notice in notices} == {'background-lost-1'}
         assert len(host.store.records('recoveries', sid)) == 1
     finally:
         host.store.db.close()

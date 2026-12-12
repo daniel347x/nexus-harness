@@ -30,7 +30,7 @@ import uuid
 
 import pytest
 
-from claude_headless import agy_context, agy_shadow, antigravity
+from claude_headless import agy_context, agy_shadow, antigravity, host_enums
 from claude_headless.client import Client, HostError
 from claude_headless.agy_context import MORE_TO_OBSERVE, Transcript, context_report
 from claude_headless.agy_delivery import Delivery, canonical, sha
@@ -755,23 +755,24 @@ def test_the_record_writers_are_pinned():
         for number, text in enumerate(path.read_text(errors='replace').splitlines(), 1):
             if pattern.search(text):
                 found.append(f'{path.relative_to(scripts)}:{text.strip()}')
-    assert found == ["claude_headless/store.py:self.db.execute('INSERT OR REPLACE INTO agy_records VALUES (?,?,?,?)', "
-                     "(kind, host_uuid, key, text))",
-                     "claude_headless/store.py:deleted += self.db.execute('DELETE FROM agy_records WHERE kind=? AND "
-                     "host_uuid=? AND record_key=?',",
-                     "claude_headless/store.py:self.db.executemany('INSERT INTO agy_records VALUES (?,?,?,?)',"], found
+    assert found == [
+        "claude_headless/store.py:self.db.execute('INSERT OR REPLACE INTO agy_records VALUES (?,?,?,?)',",
+        "claude_headless/store.py:deleted += self.db.execute('DELETE FROM agy_records WHERE kind=? AND "
+        "host_uuid=? AND record_key=?',",
+        "claude_headless/store.py:self.db.executemany('INSERT INTO agy_records VALUES (?,?,?,?)',"], found
 
 
 def test_agy_put_encoded_writes_only_on_change_and_moves_versions(tmp_path):
+    from claude_headless.host_enums import AgyEncodedPut
     fx = Fixture(tmp_path)
     try:
         record = fx.store.agy_get('execution', fx.sid)
         text = json.dumps(record, ensure_ascii=False)
         version, rv = fx.store.agy_version(), fx.store.agy_records_version(fx.sid)
-        fx.store.agy_put_encoded([('execution', fx.sid, '', text, ('[ap:PROG]', 'SOCK', None))])
+        fx.store.agy_put_encoded([AgyEncodedPut('execution', fx.sid, '', text, ('[ap:PROG]', 'SOCK', None))])
         assert (fx.store.agy_version(), fx.store.agy_records_version(fx.sid)) == (version, rv)
         changed = json.dumps({**record, 'x': 1}, ensure_ascii=False)
-        fx.store.agy_put_encoded([('execution', fx.sid, '', changed, ('[ap:PROG]', 'SOCK', None))])
+        fx.store.agy_put_encoded([AgyEncodedPut('execution', fx.sid, '', changed, ('[ap:PROG]', 'SOCK', None))])
         assert fx.store.agy_version() == version + 1 and fx.store.agy_records_version(fx.sid) == rv + 1
         assert fx.store.agy_get('execution', fx.sid)['x'] == 1
     finally:
@@ -1675,11 +1676,12 @@ def without_reconciled_writes():
         frames = plan(store, view, snapshot_record, **limits)
         if len(frames) > 1:
             puts = []
-            for kind, sid, key, text, facts in frames[0]['puts']:
+            for item in frames[0]['puts']:
+                kind, sid, key, text, facts = item.kind, item.host_uuid, item.key, item.text, item.facts
                 source = json.loads(text) if kind == 'source' else {}
                 if source.get('reconciled') is False:
                     text = json.dumps({**source, 'reconciled': True}, ensure_ascii=False)
-                puts.append((kind, sid, key, text, facts))
+                puts.append(host_enums.AgyEncodedPut(kind, sid, key, text, facts))
             frames[0]['puts'] = puts
         return frames
     agy_shadow.plan = planned

@@ -13,14 +13,13 @@ import pytest
 
 from claude_headless.client import Client
 from claude_headless.host import Host
-from claude_headless.rows import SqliteRows
 from claude_headless.store import Store, private_dir
 from test_claude_headless_host import auth, builder, until
 
 
-TABLES = ('events', 'receipts', 'permissions', 'controls', 'incidents', 'recoveries', 'results',
-          'rows', 'row_parts', 'row_keys', 'row_diagnostics', 'row_incidents', 'row_sets', 'stream_ends', 'task_inputs')
-ROW_TABLES = ('row_sets', 'rows', 'row_parts', 'row_keys', 'row_diagnostics', 'row_incidents')
+TABLES = ('events', 'receipts', 'controls', 'escalations', 'workflowy_invocations', 'recoveries', 'results',
+          'rows', 'row_parts', 'row_keys', 'row_diagnostics', 'row_incidents', 'stream_ends', 'task_inputs')
+ROW_TABLES = ('rows', 'row_parts', 'row_keys', 'row_diagnostics', 'row_incidents')
 
 
 @contextmanager
@@ -47,14 +46,26 @@ def ended(host, sid=None, **extra):
 
 
 def seed(store, sid, count=1):
-    """At least one row in each table, including the tables that no current fixture event fills."""
+    """At least one row in each surviving table, including the tables that no current fixture event fills."""
     with store.batch():
         for table in TABLES:
             if table == 'events':
                 store.event(sid, 1, 'fixture', stream='stdout', offset=0, length=7)
                 continue
-            if table in ('row_sets', 'stream_ends'):
+            if table == 'stream_ends':
                 # Store.event already seeded its exact stream end and writer watermark.
+                continue
+            if table == 'escalations':
+                store.db.execute('INSERT INTO escalations VALUES (?,?,?,?,?,?,?)',
+                                 ('fixture-' + (sid or 'empty'), sid, 'fixture', 'open', '{}', 1, None))
+                continue
+            if table == 'receipts':
+                store.db.execute('INSERT INTO receipts VALUES (?,?,?,?,?,?,?)',
+                                 (sid, 'fixture-mid', '{}', hashlib.sha256(b'').hexdigest(), 0, None, 1.0))
+                continue
+            if table == 'workflowy_invocations':
+                store.db.execute('INSERT INTO workflowy_invocations VALUES (?,?,?,?,?,?,?)',
+                                 (sid, 1, 'fixture-' + (sid or 'empty'), None, None, None, '{}'))
                 continue
             columns = [row['name'] for row in store.db.execute(f'PRAGMA table_info({table})')]
             for n in range(count if table == 'row_diagnostics' else 1):
@@ -66,10 +77,6 @@ def seed(store, sid, count=1):
                 store.db.execute(f'INSERT INTO {table} ({",".join(columns)}) VALUES '
                                  f'({",".join("?" for _ in columns)})',
                                  [values.get(column, 'fixture') for column in columns])
-        backend = SqliteRows(store, sid)
-        backend.data.update(status='complete', built_through=store.db.execute(
-            'SELECT COALESCE(MAX(seq),0) FROM events WHERE sid=?', (sid,)).fetchone()[0])
-        backend.save()
 
 
 def counts(store):
@@ -222,8 +229,12 @@ def test_forget_per_sid_tables_files_cache_and_every_list_mode(tmp_path, monkeyp
             assert threads and all(t != threading.get_ident() for t in threads)
             health = await call(host, 'health')
             assert 'forget' in health['implemented']
+            # Generation exit retires its active Workflowy invocations outside the forget counter; every other
+            # seeded row is counted by the deleter.
+            retired = before['workflowy_invocations'].get(sid, 0)
             assert health['forget'] == {'status': 'complete', 'queued': 0, 'current': None,
-                                        'rows_deleted': sum(before[t][sid] for t in TABLES), 'done': 1, 'failed': []}
+                                        'rows_deleted': sum(before[t][sid] for t in TABLES) - retired,
+                                        'done': 1, 'failed': []}
     asyncio.run(scenario())
 
 
@@ -381,18 +392,29 @@ def test_forget_restart_mid_deletion_resumes_after_bind(tmp_path):
             host = Host(tmp_path / 'state', path, builder, auth)
             record = ended(host)
             seed(host.store, record['native_uuid'], 15000)
+            # Keep the deleter mid-flight for the interruption: small committed slices until the restart resumes.
+            real_forget_batch = host.store.forget_batch
+            host.store.forget_batch = lambda table, owner, limit=2000: real_forget_batch(
+                table, owner, min(limit, 32))
             serving = asyncio.create_task(host.serve())
             await until(lambda: path.exists())
             client = Client(path)
             await client.acall('forget', execution_ids=[record['execution_id']])
             serving.cancel()
             await asyncio.gather(serving, return_exceptions=True)
+            if host.forget_task is not None:
+                host.forget_task.cancel()
+                await asyncio.gather(host.forget_task, return_exceptions=True)
+                host.forget_task = None
             pending = host.store.get('sessions', record['native_uuid'])
             assert pending['forget_pending'] and host.forget_rows_deleted < 15012
             host.store.db.close()
             os.close(host.host_lock)
             path.unlink()
             restarted = Host(tmp_path / 'state', path, builder, auth)
+            real_restarted_batch = restarted.store.forget_batch
+            restarted.store.forget_batch = lambda table, owner, limit=2000: real_restarted_batch(
+                table, owner, min(limit, 32))
             assert restarted.forget_task is None
             assert restarted.store.get('sessions', record['native_uuid']) == pending
             serving = asyncio.create_task(restarted.serve())
@@ -408,35 +430,6 @@ def test_forget_restart_mid_deletion_resumes_after_bind(tmp_path):
                 await asyncio.gather(serving, return_exceptions=True)
                 restarted.store.db.close()
                 os.close(restarted.host_lock)
-    asyncio.run(scenario())
-
-
-def test_backfill_rechecks_archive_after_its_yield(tmp_path, monkeypatch):
-    async def scenario():
-        with offline_host(tmp_path) as host:
-            record = ended(host)
-            seed(host.store, record['native_uuid'])
-            backend = SqliteRows(host.store, record['native_uuid'])
-            with host.store.batch():
-                backend.data['status'] = 'queued'
-                backend.save()
-            pages = []
-
-            def page(store, sid, backend, **kwargs):
-                pages.append(sid)
-                return backend or SqliteRows(store, sid)  # queued; a second page would run after the await
-            monkeypatch.setattr('claude_headless.host.backfill_rows_page', page)
-            backfill = asyncio.create_task(host.backfill_rows())
-            await asyncio.sleep(0)
-            assert pages == [record['native_uuid']]
-            await call(host, 'forget', execution_ids=[record['execution_id']])
-            await until(lambda: host.rows_backfill_status == 'complete')
-            assert not backfill.done()  # The projection worker now sleeps until the next queued set.
-            backfill.cancel()
-            await asyncio.gather(backfill, return_exceptions=True)
-            await host.forget_task
-            assert pages == [record['native_uuid']]
-            assert all(counts(host.store)[t].get(record['native_uuid'], 0) == 0 for t in TABLES)
     asyncio.run(scenario())
 
 
@@ -467,13 +460,14 @@ def test_a_pending_recovery_cannot_recreate_forgotten_rows(tmp_path, monkeypatch
     asyncio.run(scenario())
 
 
-def test_empty_sid_deletes_exactly_six_tables_and_no_files_or_other_sids(tmp_path, monkeypatch):
+def test_empty_sid_deletes_exactly_five_tables_and_no_files_or_other_sids(tmp_path, monkeypatch):
     async def scenario():
         with offline_host(tmp_path) as host:
             other = ended(host)
             seed(host.store, '', 4200)
             seed(host.store, other['native_uuid'])
-            for table in ('incidents', 'quota_checks', 'observations', 'observer_recoveries'):
+            host.store.put('escalations', '', {'incident_id': 'global', 'category': 'fixture', 'time': 1}, 'global')
+            for table in ('quota_checks', 'observations', 'observer_recoveries'):
                 host.store.put(table, '', {'fixture': True}, 'global')
             before = counts(host.store)
 
