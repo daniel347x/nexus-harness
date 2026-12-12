@@ -12,10 +12,9 @@ import pytest
 import oc_archive_daily as daily
 import oc_archive_schedule as schedule
 import oc_archive_sealed as sealed
-import oc_common
-import oc_inbox_agent
-import oc_managers
-import oc_steer
+import oc_meta
+from engine.msg import Mail
+from engine.store import Store
 from test_oc_archive_sealed import run as seal_fixture_run, wf as seal_fixture  # noqa: F401
 SIZE_CHILD_LAUNCH = schedule.start_size_check
 
@@ -32,6 +31,21 @@ def clock(day=23, hour=19):
 
 def batch(**fields):
     return {"apply": True, "programs": [], "archives": [], **fields}
+
+
+def mailbox(tmp_path, monkeypatch):
+    """A live Mail owner on this test's own private store (the autouse engine fixture); nothing live is touched."""
+    monkeypatch.setenv("OC_ENGINE_SENDS", "off")
+    with Store.open() as store:
+        Mail.ensure(store)
+        with store.write("msg") as tx:
+            tx.execute("UPDATE msg_counters SET value=1,text_value='live' WHERE key='cutover_state'")
+    return None
+
+
+def mail_rows(_path=None):
+    with Store.reader() as store:
+        return [dict(row) for row in store.read("SELECT * FROM msg_messages ORDER BY id")]
 
 
 def fixture_receipt(folder, **fields):
@@ -156,7 +170,7 @@ def test_missed_and_interrupted_slots_are_reported_without_replaying(tmp_path, m
     schedule.write_json(folder / "slot.json", {"next_due": "2026-11-21", "running": "2026-11-20"})
     runs, notices = [], []
     monkeypatch.setattr(schedule, "run_archive", lambda *, apply: (runs.append(apply) or 0, receipt, ""))
-    monkeypatch.setattr(schedule.subprocess, "run", lambda argv, **kw: notices.append(argv))
+    monkeypatch.setattr(schedule, "commit_notice_to_mail", lambda path: notices.append(path) or 0)
     assert schedule.scheduled_run(folder, clock()) == 0
     assert runs == [True] and len(notices) == 1
     record = schedule.read_json(schedule.notice_path(folder, clock().date()))
@@ -177,14 +191,14 @@ def test_failure_of_exact_archive_child_is_retained_and_shown_at_manager_start(t
     monkeypatch.setenv("ARCHIVE_FIXTURE_CALLS", str(launched))
     monkeypatch.setenv("OC_ARCHIVE_LEDGER", str(tmp_path / "cuts.jsonl"))
     monkeypatch.setattr(schedule, "LAUNCHER", launcher)
+    monkeypatch.setattr(schedule, "commit_notice_to_mail", lambda path: 75)   # Mail is not live in this fixture
     folder = schedule.schedule_dir()
     assert schedule.scheduled_run(folder, clock()) == 23
     assert schedule.scheduled_run(folder, clock(hour=21)) == 0
     recorded = launched.read_text().splitlines()
-    assert len(recorded) == 2
+    assert len(recorded) == 1
     prefix = "archive_daily --apply --sweep-apply --json --receipt-file "
     assert recorded[0].startswith(prefix) and recorded[0][len(prefix):].endswith("/receipt.json")
-    assert recorded[1] == "archive_schedule --deliver 2026-11-23"
     notice = schedule.notice_path(folder, clock().date())
     assert schedule.pending(notice)
     capsys.readouterr()
@@ -227,7 +241,7 @@ def test_partial_batch_alerts_once_with_holds_failures_and_seal_warnings(tmp_pat
     monkeypatch.setenv("FIXTURE_V2_RECEIPT", str(v2_fixture))
     monkeypatch.setenv("FIXTURE_RECEIPT", str(receipt))
     monkeypatch.setattr(schedule, "LAUNCHER", launcher)
-    monkeypatch.setattr(schedule.subprocess, "run", lambda argv, **kw: attempts.append(argv))
+    monkeypatch.setattr(schedule, "commit_notice_to_mail", lambda path: attempts.append(path) or 0)
     folder = tmp_path / "schedule"
     assert schedule.scheduled_run(folder, clock()) == 0
     path, = (folder / "notices").glob("*.json")
@@ -239,7 +253,7 @@ def test_partial_batch_alerts_once_with_holds_failures_and_seal_warnings(tmp_pat
     assert "too young" not in issues and "no development artifacts list" not in issues
     assert len(attempts) == 1
     text = schedule.notice_text(record, path)
-    assert str(receipt) in text and str(path) in text and len(text) < oc_steer.ARCHIVE_CAP  # never cropped below it ([ap:32YZXP])
+    assert str(receipt) in text and str(path) in text and len(text) < schedule.NOTICE_BUDGET  # never cropped ([ap:32YZXP])
 
 
 def test_preview_does_not_claim_a_slot_or_notify(tmp_path, monkeypatch):
@@ -282,54 +296,40 @@ def test_the_scheduled_apply_runs_the_sweep_applying_and_a_preview_never_does(tm
     assert seen == [(True, True), (True, False)]
 
 
-@pytest.mark.parametrize("route", ["online", "inbox", "offline primary", "no Manager"])
-def test_notice_uses_existing_manager_transport_or_stays_pending(tmp_path, monkeypatch, route):
+def test_notice_reaches_the_manager_through_the_one_shared_mail_commit(tmp_path, monkeypatch):
+    database = mailbox(tmp_path, monkeypatch)
     path = schedule.notice_path(tmp_path, clock().date())
     schedule.write_json(path, {"day": "2026-11-23", "receipt": None, "issues": ["Test: daemon unreachable."]})
-    calls, manager = [], "ses_primary"
-    convs = {manager: {"id": manager, "numbers": ["320"], "backend": "opencode",
-                       "title": "Manager-Session-320", "active_at": 1}}
-    inbox = {"status": "covering", "session": "ses_inbox", "title": "Inbox fixture", "page": "[ap:INBOX1]"}
-
-    async def directory(*, who, env):
-        assert who == {"kind": "session", "label": "Daily archive"} and env == {}
-        newest = (320, {"uuid": "primary-dock"}) if route == "online" else None
-        return oc_managers.assemble(newest, [], convs, {"opencode": True}, who,
-                                    notes=["Workflowy UNKNOWN (fixture outage)"] if newest is None else [],
-                                    inbox=inbox if route == "inbox" else None)
-
-    def send(sid, message, *, delivery, metadata):
-        calls.append((sid, message))
-        assert delivery == "steer" and "Daily archive writes:" in message and "Dan writes:" not in message
-        return 200, {"id": "msg_fixture"}
-
-    async def failed_workflowy_record(*a, **kwargs):
-        raise RuntimeError("Workflowy record unavailable after admission")
-
-    monkeypatch.setattr(oc_managers, "manager_state", directory)
-    monkeypatch.setattr(oc_common, "load_config", lambda: {"manager_session": "319" if route == "no Manager" else "320"})
-    monkeypatch.setattr(oc_steer, "oc_sessions", lambda: [{"id": sid, "title": sid} for sid in (manager, "ses_inbox")])
-    monkeypatch.setattr(oc_steer, "oc_status", lambda: (True, {}))
-    monkeypatch.setattr(oc_steer, "oc_prompt", send)
-    monkeypatch.setattr(oc_steer, "confirm_prompt", lambda sid, mid: ("delivered", f"exact {mid}"))
-    monkeypatch.setattr(oc_steer, "record_steer", failed_workflowy_record)
-    monkeypatch.setattr(oc_inbox_agent, "STATE_DIR", tmp_path / "inbox")
-    assert asyncio.run(schedule.deliver_notice(path)) == (1 if route == "no Manager" else 0)
-    if route == "no Manager":
-        assert calls == [] and schedule.pending(path)
-    else:
-        receipt = schedule.read_json(path.with_suffix(".admitted"))
-        assert payload_recipient(calls) == receipt["conversation"] == ("ses_inbox" if route == "inbox" else manager)
-        assert receipt["message_id"] == "msg_fixture"
-        assert asyncio.run(schedule.deliver_notice(path)) == 0  # never send an admitted notice twice
-        assert len(calls) == 1 and not schedule.pending(path)
+    assert require_commit()(path) == 0
+    row, = mail_rows(database)
+    assert (row["sender"], row["sender_actor"], row["sender_class"], row["author_kind"]) == (
+        "archive", "archive", "system", "system_notice")
+    assert (row["kind"], row["recipient"], row["when"]) == ("notice", "manager", "now")
+    assert "Test: daemon unreachable." in row["body"]
+    assert row["key"].startswith(f"archive-notice:{path.name}:")
+    assert json.loads(path.read_text())["delivery"]["mail_id"] == f"M-{row['id']}"
+    assert not schedule.pending(path)
+    assert require_commit()(path) == 0 and len(mail_rows(database)) == 1  # never sent twice
 
 
-def payload_recipient(calls):
-    assert len(calls) == 1
-    sid, message = calls[0]
-    assert "Test: daemon unreachable." in message
-    return sid
+def require_commit():
+    commit = getattr(schedule, "commit_notice_to_mail", None)
+    assert callable(commit), "W7 requires production oc_archive_schedule.commit_notice_to_mail"
+    return commit
+
+
+def test_a_long_notice_naming_every_program_reaches_the_manager_whole(tmp_path, monkeypatch):
+    """Dan's ruling [ap:32YZXP]: every program that is not archiving reaches the Manager by name, never cropped."""
+    database = mailbox(tmp_path, monkeypatch)
+    issues = [f"Program {n} [ap:P{n:05}] · archived 0.0 MiB · remaining {n}.0 MiB · no keep list recorded · "
+              f"Fix: its Conductor records keep_writable (This is a hint. It might not be correct.)" for n in range(60)]
+    path = schedule.notice_path(tmp_path, clock().date())
+    schedule.write_json(path, {"day": "2026-11-23", "receipt": None, "summary": "held 1770.0 MiB in 60 programs",
+                               "issues": issues})
+    assert require_commit()(path) == 0
+    row, = mail_rows(database)
+    assert all(f"[ap:P{n:05}]" in row["body"] for n in range(60)) and "more in the local notice" not in row["body"]
+    assert len(row["body"]) > 10_000 and "[ap:G5MLJR]" in row["body"] and not schedule.pending(path)
 
 
 def test_contending_apply_uses_the_existing_cut_lock(tmp_path, monkeypatch, capsys):
@@ -341,22 +341,33 @@ def test_contending_apply_uses_the_existing_cut_lock(tmp_path, monkeypatch, caps
     assert "another archive run holds the lock; nothing done" in capsys.readouterr().err
 
 
-def test_failed_root_discovery_is_evidence_not_a_silent_skip(seal_fixture, monkeypatch):
-    async def list_roots(wf):
-        return {"programs": [{"root": "[ap:FULL01]", "kind": "full", "archived": False},
-                             {"root": "[ap:DOWN01]", "error": "transient", "detail": "connection lost"},
-                             {"root": "[ap:GONE01]", "error": "unreadable"}]}
+def test_failed_root_discovery_is_evidence_not_a_silent_skip(monkeypatch):
+    """One good Room page names its non-quick programs; an unreadable page is a named error row, never an empty list."""
+    class Discovery:
+        def __enter__(self):
+            return self
 
-    async def read_root(wf, root):
-        return {"error": "transient", "detail": "connection lost", "archived": None}
+        def __exit__(self, *args):
+            return False
 
-    monkeypatch.setattr(sealed.status, "unsealed", list_roots)
-    monkeypatch.setattr(sealed.status, "read_root", read_root)
+        def programs(self, **kwargs):
+            return {"ok": True, "coverage": {"store": "ok", "index": "ok", "workflowy": "ok"},
+                    "items": [{"program": "[ap:FULL01]", "kind": "full", "status": "running"},
+                              {"program": "[ap:FAST01]", "kind": "quick", "status": "done"}],
+                    "has_more": False, "next_cursor": None, "error": None}
+
+    class Unreadable(Discovery):
+        def programs(self, **kwargs):
+            return {"ok": False, "coverage": {"store": "ok", "index": "absent", "workflowy": "unknown"},
+                    "items": [], "has_more": False, "next_cursor": None,
+                    "error": {"code": "unknown_coverage", "message": "The index cannot answer"}}
+
+    monkeypatch.setattr(oc_meta, "open_room", lambda *args, **kwargs: Discovery())
     failures = []
-    assert asyncio.run(daily.discover(seal_fixture, failures)) == ["[ap:FULL01]"]
-    assert [r["program"] for r in failures] == ["[ap:DOWN01]"]
-    report = seal_fixture_run(seal_fixture, apply=False)
-    assert report["quick_seals"][0]["outcome"] == "root_read_failed"
+    assert asyncio.run(daily.discover(None, failures)) == ["[ap:FULL01]"] and failures == []
+    monkeypatch.setattr(oc_meta, "open_room", lambda *args, **kwargs: Unreadable())
+    assert asyncio.run(daily.discover(None, failures)) == []
+    assert failures and failures[0]["outcome"] == "error" and failures[0]["program"] is None
 
 
 def test_only_a_known_young_clock_makes_an_age_hold(seal_fixture):
@@ -368,46 +379,6 @@ def test_only_a_known_young_clock_makes_an_age_hold(seal_fixture):
     unknown, = seal_fixture_run(seal_fixture)["quick_seals"]
     assert "hold_kind" not in unknown and "modification clock" in unknown["why"]
     assert "modification clock" in schedule.report_issues(batch(quick_seals=[unknown]))[0]
-
-
-@pytest.mark.parametrize("route", ["online", "inbox"])
-def test_a_long_notice_naming_every_program_reaches_the_manager_or_the_inbox_whole(tmp_path, monkeypatch, route):
-    """Dan's ruling [ap:32YZXP]: every program that is not archiving reaches the Manager or the inbox by name,
-    never cropped to the first few (the old 1,500-character cap would have refused this notice)."""
-    issues = [f"Program {n} [ap:P{n:05}] · archived 0.0 MiB · remaining {n}.0 MiB · no keep list recorded · "
-              f"Fix: its Conductor records keep_writable (This is a hint. It might not be correct.)" for n in range(60)]
-    path = schedule.notice_path(tmp_path, clock().date())
-    schedule.write_json(path, {"day": "2026-11-23", "receipt": None, "summary": "held 1770.0 MiB in 60 programs",
-                               "issues": issues})
-    calls, manager = [], "ses_primary"
-    convs = {manager: {"id": manager, "numbers": ["320"], "backend": "opencode",
-                       "title": "Manager-Session-320", "active_at": 1}}
-    inbox = {"status": "covering", "session": "ses_inbox", "title": "Inbox fixture", "page": "[ap:INBOX1]"}
-
-    async def directory(*, who, env):
-        return oc_managers.assemble((320, {"uuid": "primary-dock"}), [], convs, {"opencode": True}, who,
-                                    notes=[], inbox=inbox if route == "inbox" else None)
-
-    def send(sid, message, *, delivery, metadata):
-        calls.append((sid, message))
-        return 200, {"id": "msg_fixture"}
-
-    async def no_record(*a, **kwargs):
-        return None
-
-    monkeypatch.setattr(oc_managers, "manager_state", directory)
-    monkeypatch.setattr(oc_common, "load_config", lambda: {"manager_session": "320"})
-    monkeypatch.setattr(oc_steer, "oc_sessions", lambda: [{"id": sid, "title": sid} for sid in (manager, "ses_inbox")])
-    monkeypatch.setattr(oc_steer, "oc_status", lambda: (True, {}))
-    monkeypatch.setattr(oc_steer, "oc_prompt", send)
-    monkeypatch.setattr(oc_steer, "confirm_prompt", lambda sid, mid: ("delivered", f"exact {mid}"))
-    monkeypatch.setattr(oc_steer, "record_steer", no_record)
-    monkeypatch.setattr(oc_inbox_agent, "STATE_DIR", tmp_path / "inbox")
-    assert asyncio.run(schedule.deliver_notice(path)) == 0
-    (sid, message), = calls
-    assert sid == ("ses_inbox" if route == "inbox" else manager)
-    assert all(f"[ap:P{n:05}]" in message for n in range(60)) and "more in the local notice" not in message
-    assert len(message) > oc_steer.MANAGER_CAP and "[ap:G5MLJR]" in message and not schedule.pending(path)
 
 
 @pytest.mark.parametrize("archive_code", [0, 23])
@@ -423,7 +394,7 @@ def test_failing_size_launch_leaves_archive_result_and_slot_unchanged(tmp_path, 
     monkeypatch.setattr(oc_wfsize, "state_dir", lambda: tmp_path / "size-state")
     monkeypatch.setattr(schedule, "run_archive",
                         lambda *, apply: (calls.append("archive") or archive_code, receipt, "fixture"))
-    monkeypatch.setattr(schedule.subprocess, "run", lambda *a, **kw: calls.append("archive delivery"))
+    monkeypatch.setattr(schedule, "commit_notice_to_mail", lambda path: calls.append("archive delivery") or 0)
     folder = tmp_path / "schedule"
     assert schedule.scheduled_run(folder, clock()) == archive_code
     assert calls[:2] == ["size", "archive"]

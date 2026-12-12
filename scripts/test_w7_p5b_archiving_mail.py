@@ -645,7 +645,7 @@ def test_real_recheck_host_hold_becomes_structured_daily_recheck_codes(monkeypat
 def test_owner_probe_uses_holder_session_and_maps_the_eight_reach_states(reach):
     from fixtures.w1_fixtures import make_card1
     import session_card
-    sid = "cc-w7-owner"
+    sid = "cc-11111111-1111-4111-8111-111111111111"
     phase = "running" if reach == "steer" else "starting" if reach == "wait" else "done"
     card = make_card1(sid, phase=phase, owner_gone=reach == "resume", forgotten=reach == "gone")
     if reach == "refuse":
@@ -681,13 +681,13 @@ def test_local_duty_preserves_signature_and_uses_primary_holder(monkeypatch):
     room = ProgramRoom()
     def holder(target, **kwargs):
         room.calls.append(("holder", target))
-        return envelope(data={"number": 412, "session": "cc-primary"})
+        return envelope(data={"number": 412, "session": "cc-22222222-2222-4222-8222-222222222222"})
     room.holder = holder
     install_room(monkeypatch, room)
     import oc_common
     monkeypatch.setattr(oc_common, "load_config", lambda: pytest.fail("local duty read the retired manager stamp"))
     state = {"current": None, "programs_ask": {"id": None}, "notes": ["Workflowy UNKNOWN in fixture"],
-             "conversations": {"cc-primary": {"numbers": ["412"]}}, "reads": {}, "caller": {},
+             "conversations": {"cc-22222222-2222-4222-8222-222222222222": {"numbers": ["412"]}}, "reads": {}, "caller": {},
              "inbox_agent": None}
     assembled = []
     monkeypatch.setattr(oc_managers, "assemble", lambda *args, **kw: assembled.append(args) or {"assembled": True})
@@ -743,11 +743,11 @@ def test_carry_primary_uses_holder_tenures_and_live_blockers_use_freeze_room(mon
     import oc_freeze
     room = ProgramRoom()
     room.holder = lambda target, **kw: room.calls.append(("holder", target)) or envelope(
-        data={"status": "live", "number": 412, "session": "cc-primary"})
+        data={"status": "live", "number": 412, "session": "cc-22222222-2222-4222-8222-222222222222"})
     room.tenures = lambda target, **kw: room.calls.append(("tenures", target)) or envelope(items=[
-        {"number": 412, "session": "cc-primary", "record_dock_uuid": "primary-dock", "sub_ordinal": None, "ended_at": None},
-        {"number": 412, "session": "cc-sub", "record_dock_uuid": "sub-dock", "sub_ordinal": 1, "ended_at": None},
-        {"number": 411, "session": "cc-old", "record_dock_uuid": "old-dock", "sub_ordinal": 2, "ended_at": 900.0},
+        {"number": 412, "session": "cc-22222222-2222-4222-8222-222222222222", "record_dock_uuid": "primary-dock", "sub_ordinal": None, "ended_at": None},
+        {"number": 412, "session": "cc-33333333-3333-4333-8333-333333333333", "record_dock_uuid": "sub-dock", "sub_ordinal": 1, "ended_at": None},
+        {"number": 411, "session": "cc-44444444-4444-4444-8444-444444444444", "record_dock_uuid": "old-dock", "sub_ordinal": 2, "ended_at": 900.0},
     ])
     install_room(monkeypatch, room)
     number, dock, pages = asyncio.run(carry.primary_dock())
