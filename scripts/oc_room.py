@@ -500,7 +500,7 @@ def parser():
     mode = cards.add_mutually_exclusive_group()
     mode.add_argument("--dry-run", action="store_true")
     mode.add_argument("--apply", action="store_true")
-    mode.add_argument("--verify", action="store_true")
+    cards.add_argument("--verify", action="store_true")
     cards.add_argument("--cards-dir")
     cards.add_argument("--map-file")
 
