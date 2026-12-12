@@ -1,5 +1,5 @@
 """Fixtures for the daily sealed heads path: no live runtimes, Workflowy or Library."""
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, contextmanager
 from copy import deepcopy
 import asyncio
 import json
@@ -32,7 +32,7 @@ def sealed_entry(core):
 class Workflowy:
     def __init__(self, folder):
         self.folder = folder
-        self.nodes, self.entries, self.cards, self.stars = {}, {}, {}, {}
+        self.nodes, self.entries, self.cards, self.stars, self.keeps = {}, {}, {}, {}, set()
         self.calls, self.locks, self.quiet_checks, self.archives = [], set(), [], []
         self.after_export = lambda: None
         self.refresh = {"success": True}
@@ -89,7 +89,7 @@ class Workflowy:
             key = self.resolve(params["node_handle"])
             rows = self.tree(key)
             if "output_file" not in params:
-                return json.dumps({"nodes": rows})
+                return json.dumps({"archive": {"name": params.get("archive_name")}, "nodes": rows})
             target = PureWindowsPath(params["output_file"])
             parts = target.parts[target.parts.index("workflowy") + 1:]
             path = self.folder.joinpath(*parts)
@@ -97,7 +97,8 @@ class Workflowy:
                 assert CORE in self.locks
                 if self.short:
                     rows = rows[:1]
-            path.write_text(json.dumps({"nodes": rows}), encoding="utf-8")
+            path.write_text(json.dumps({"archive": {"name": params.get("archive_name")}, "nodes": rows}),
+                            encoding="utf-8")
             return json.dumps({"success": True, "verified": not self.unverified, "node_id": key,
                                "node_count": len(rows), "bytes_written": path.stat().st_size, "nodes_sha256": "hash"})
         if verb == "cache.refresh":
@@ -141,11 +142,21 @@ def room_now(wf):
                                        "records": {}}])
     from engine.mark import MarkStore, schema as mark_schema
     mark_schema.ensure(store)
-    MarkStore(store, clock=lambda: T0).mark_migrated_for_test(ts=T0)
+    marks = MarkStore(store, clock=lambda: T0)
+    marks.mark_migrated_for_test(ts=T0)
+    for subject in sorted(wf.keeps):   # a Keep mark rides on the star it was set from
+        marks.set_mark(subject, "star")
+        marks.set_mark(subject, "keep")
     meta = Meta(store, None, feeds={"records": records, "claude": MemoryClaude(),
                                     "opencode": MemoryOpenCode(), "journal": MemoryJournal()},
                 clock=lambda: T0)
     return Room.over(store, meta=meta, clock=lambda: T0)
+
+
+@contextmanager
+def opened_room(wf):
+    """oc_meta.open_room over this fake daemon, so the batch's Keep marks come from Room."""
+    yield room_now(wf)
 
 
 def room_down(monkeypatch):
@@ -187,7 +198,8 @@ def wf(tmp_path, monkeypatch):
     monkeypatch.setenv("OC_ARCHIVE_CUT_SCRY_DIR", str(tmp_path / "scry"))
     monkeypatch.setenv("OC_ARCHIVE_CUT_KEYSTONE_DIR", str(tmp_path / "keystones"))
     (tmp_path / "keystones").mkdir()
-    monkeypatch.setattr(archive, "SessionPins", lambda: SimpleNamespace(all=wf.stars.copy))
+    import oc_meta
+    monkeypatch.setattr(oc_meta, "open_room", lambda *a, **kw: opened_room(wf))
     monkeypatch.setattr(archive.ProgramCards, "__init__", lambda *a, **k: None)
     monkeypatch.setattr(archive.ProgramCards, "all", lambda self, cores: {k: wf.cards[k] for k in cores if k in wf.cards})
     monkeypatch.setattr(archive.ProgramCards, "load", lambda self, core: wf.cards.get(core))
@@ -421,7 +433,7 @@ def test_one_day_old_and_kept_quick_programs_are_not_sealed(wf):
     wf.nodes["root"]["modifiedAt"] = int(time.time()) - 86400
     row, = run(wf)["quick_seals"]
     assert row["outcome"] == "held" and "two days" in row["why"]
-    wf.stars[f"program:{CORE}"] = {"mark": "keep"}
+    wf.keeps.add(f"program:[ap:{CORE}]")
     row, = run(wf)["quick_seals"]
     assert row["outcome"] == "held" and "Keep" in row["why"]
     assert "point.capture" not in ops(wf) and "cache.refresh" not in ops(wf)

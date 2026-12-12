@@ -12,10 +12,9 @@ import pytest
 import oc_archive
 import oc_archive_schedule as schedule
 import oc_common
-import oc_inbox_agent
-import oc_managers
-import oc_steer
 import oc_wfsize as size
+from engine.msg import Mail
+from engine.store import Store
 
 NOW = datetime(2026, 12, 3, 19, tzinfo=timezone.utc)
 ROOT = "00000001-0000-4000-8000-000000000001"
@@ -62,9 +61,10 @@ def runtime(tmp_path):
     manifest = folder / "cartographer_jobs/.coherence" / ("a" * 32) / "manifest.json"
 
     def publish(nodes, day=0):
-        size.write_json(snapshot, {"epoch_number": day + 1, "snapshot_timestamp": size.stamp(NOW + timedelta(days=day)),
+        size.write_json(snapshot, {"snapshot_schema_version": 1, "epoch_number": day + 1,
+                                   "snapshot_timestamp": size.stamp(NOW + timedelta(days=day)),
                                    "nodes_export": {"nodes": nodes}})
-        size.write_json(manifest, {"base_snapshot_path": str(snapshot), "epoch_number": day + 1,
+        size.write_json(manifest, {"schema_version": 1, "base_snapshot_path": str(snapshot), "epoch_number": day + 1,
                                    "updated_at": size.stamp(NOW + timedelta(days=day))})
         return folder
     return SimpleNamespace(folder=folder, snapshot=snapshot, manifest=manifest, publish=publish)
@@ -75,13 +75,14 @@ def test_manifest_named_snapshot_parsed_once_and_text_not_record_bytes(runtime, 
                     {"id": key(5), "parent_id": PROG, "nm": "é🧪", "no": "é🧪"})
     runtime.publish(nodes)
     size.write_json(runtime.snapshot.with_name("99999999-newest.json"), {"this": "must not be read"})
+    import nexus_adapter
     opened = []
-    original = oc_archive.read_json
+    original = nexus_adapter.read_snapshot_v1
 
-    def read(path):
-        opened.append(path)
-        return original(path)
-    monkeypatch.setattr(oc_archive, "read_json", read)
+    def read(path, **kwargs):
+        opened.append(Path(path))
+        return original(path, **kwargs)
+    monkeypatch.setattr(nexus_adapter, "read_snapshot_v1", read)
     actual = size.measure(runtime.folder)
     assert opened.count(runtime.snapshot) == 1
     assert actual["nodes"][key(5)] == 12  # 2 × (2 bytes + 4 bytes)
@@ -106,8 +107,9 @@ def test_reader_reused_once_more_if_the_manifest_snapshot_disappears(runtime, mo
     monkeypatch.setattr(oc_archive, "measure_cache", read)
     assert size.measure(runtime.folder)["node_count"] == 2
     assert calls == [{"include_nodes": True}] * 2
-    size.write_json(runtime.manifest, {"base_snapshot_path": str(runtime.snapshot), "epoch_number": 999})
-    with pytest.raises(ValueError, match="epoch_number differ"):
+    size.write_json(runtime.manifest, {"schema_version": 1, "base_snapshot_path": str(runtime.snapshot),
+                                       "epoch_number": 999})
+    with pytest.raises(ValueError, match="epoch 999"):
         size.measure(runtime.folder)
 
 
@@ -334,7 +336,7 @@ def test_retention_is_thirty_calendar_nights_and_preserves_an_undelivered_report
     size.prune(folder, notices, NOW.date())
     assert len(list((folder / "nights").glob("*"))) == 31  # 30 current nights and one pending report's measurement
     assert path.exists()
-    path.with_suffix(".seen").touch()
+    schedule.ack_notice(path)
     size.prune(folder, notices, NOW.date())
     assert len(list((folder / "nights").glob("*"))) == 30 and not path.exists()
 
@@ -404,52 +406,48 @@ def test_pending_size_notice_is_consumed_on_display_without_ack(tmp_path, capsys
     assert schedule.show_pending(tmp_path) == 0 and capsys.readouterr().out == ""
 
 
-@pytest.mark.parametrize("route", ["primary", "inbox", "no Manager"])
-def test_size_notice_uses_existing_transport_whole_without_any_workflowy_calls(tmp_path, monkeypatch, route):
-    path = size.retain_notice(tmp_path, NOW.date().isoformat(), "Large size report.\n" + "Full row. " * 300,
-                              tmp_path / "report.json")
-    manager = "ses_primary"
-    conv = {"id": manager, "numbers": ["353"], "backend": "opencode", "title": "Manager-Session-353",
-            "active_at": 1}
-    inbox = {"status": "covering", "session": "ses_inbox", "title": "Inbox fixture", "page": "[ap:INBOX1]"}
-    calls = []
-    monkeypatch.setattr(oc_managers, "read_conversations",
-                        lambda: ({manager: conv}, {"opencode": True}, []))
-    monkeypatch.setattr(oc_managers, "read_inbox_agent", lambda: inbox if route == "inbox" else None)
-    monkeypatch.setattr(oc_managers, "adopt_primary",
-                        lambda **kwargs: None if route == "no Manager" else SimpleNamespace(title="Manager-Session-353"))
-    monkeypatch.setattr(oc_common, "load_config", lambda: {"manager_session": "352"})
-
-    async def forbidden(*a, **kw):
-        pytest.fail("size delivery called Workflowy")
-    monkeypatch.setattr(oc_managers, "read_pages", forbidden)
-    monkeypatch.setattr(oc_steer, "record_steer", forbidden)
-    monkeypatch.setattr(oc_steer, "oc_sessions", lambda: [{"id": manager}, {"id": "ses_inbox"}])
-    monkeypatch.setattr(oc_steer, "oc_status", lambda: (True, {}))
-
-    def send(sid, message, **kwargs):
-        calls.append((sid, message))
-        return 200, {"id": "msg_size_fixture"}
-    monkeypatch.setattr(oc_steer, "oc_prompt", send)
-    monkeypatch.setattr(oc_steer, "confirm_prompt", lambda *a: ("delivered", "exact receipt"))
-    monkeypatch.setattr(oc_inbox_agent, "STATE_DIR", tmp_path / "inbox")
-    assert asyncio.run(schedule.deliver_notice(path)) == (1 if route == "no Manager" else 0)
-    if route == "no Manager":
-        assert calls == [] and schedule.pending(path)
-    else:
-        assert len(calls) == 1 and not schedule.pending(path)
-        sid, message = calls[0]
-        assert sid == ("ses_inbox" if route == "inbox" else manager)
-        assert "Workflowy size writes:" in message and "Sentinel tripwire" not in message
-        assert size.read_json(path)["text"] in message and len(message) > oc_steer.MANAGER_CAP
-        assert asyncio.run(schedule.deliver_notice(path)) == 0 and len(calls) == 1
+def mailbox(tmp_path, monkeypatch):
+    """A live Mail owner on this test's own private store (the autouse engine fixture); nothing live is touched."""
+    monkeypatch.setenv("OC_ENGINE_SENDS", "off")
+    with Store.open() as store:
+        Mail.ensure(store)
+        with store.write("msg") as tx:
+            tx.execute("UPDATE msg_counters SET value=1,text_value='live' WHERE key='cutover_state'")
+    return None
 
 
-def test_uncertain_dispatch_stays_pending_but_is_never_blindly_resent(tmp_path, monkeypatch):
-    path = size.retain_notice(tmp_path, NOW.date().isoformat(), "Size grew.", tmp_path / "report.json")
-    size.write_json(path.with_suffix(".dispatched"), {"conversation": "ses_primary", "message_id": "msg_uncertain"})
-    monkeypatch.setattr(oc_managers, "manager_state", lambda **kw: pytest.fail("possibly sent notice was retried"))
-    assert asyncio.run(schedule.deliver_notice(path)) == 1 and schedule.pending(path)
+def mail_rows(_path=None):
+    with Store.reader() as store:
+        return [dict(row) for row in store.read("SELECT * FROM msg_messages ORDER BY id")]
+
+
+def test_size_notice_reaches_the_manager_through_the_one_shared_mail_commit(tmp_path, monkeypatch, capsys):
+    """A size notice is committed by the shared archive Mail owner, whole, as one system_notice row."""
+    database = mailbox(tmp_path, monkeypatch)
+    text = "Large size report.\n" + "Full row. " * 300
+    path = size.retain_notice(tmp_path / "schedule", NOW.date().isoformat(), text, tmp_path / "report.json")
+    assert size.deliver_notice(path) == 0
+    row, = mail_rows(database)
+    assert (row["sender"], row["sender_actor"], row["sender_class"], row["author_kind"]) == (
+        "archive", "archive", "system", "system_notice")
+    assert (row["kind"], row["recipient"], row["when"]) == ("notice", "manager", "now")
+    assert size.read_json(path)["text"] in row["body"]
+    assert size.read_json(path)["delivery"]["mail_id"] == f"M-{row['id']}"
+    assert schedule.pending(path) is False
+    assert size.deliver_notice(path) == 0 and len(mail_rows(database)) == 1  # never sent twice
+
+
+def test_legacy_dispatched_size_notice_is_never_blindly_resent(tmp_path, monkeypatch):
+    """A pre-W7 notice whose .dispatched sidecar says a send already happened keeps pending and is not re-sent."""
+    database = mailbox(tmp_path, monkeypatch)
+    folder = tmp_path / "schedule"
+    path = folder / f"notices/{NOW.date().isoformat()}-wfsize.json"
+    path.parent.mkdir(parents=True)
+    path.write_text(json.dumps({"kind": "workflowy_size", "day": NOW.date().isoformat(), "report": "/fixture",
+                                "text": "Size grew."}), encoding="utf-8")
+    path.with_suffix(".dispatched").write_text("{}", encoding="utf-8")
+    assert schedule.commit_notice_to_mail(path) == 1 and mail_rows(database) == []
+    assert schedule.pending(path) is True
 
 
 def test_dry_run_writes_only_the_named_report_not_live_state(runtime, tmp_path, capsys):
