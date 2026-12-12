@@ -24,6 +24,7 @@ from .meta import (Meta, NoSuchProgram, NoSuchSession, NoSuchSocket, _SEALS_FAIL
                    program_data, rules, semantic_coverage_fingerprint)
 from .meta import closes as close_state
 from .meta.holds import decider as make_decider, is_decider
+from .meta.references import _canon_ap, read_active_session_references
 from .meta.views import coverage_entry, coverage_state, format_coverage
 from .mark import MarkAddressError, MarkMigrationPendingError, MarkNotFoundError
 from .prog.boom import Boom, BoomNotMigrated
@@ -2818,64 +2819,17 @@ class Room:
     #   id=engine-room@Room.active_session_references,
     #   slice_labels=opc-room-api,opc-history,
     #   kind=ast,
-    #   comment=Read active session references from open Conductor items, active Meta legs and open tenures in one Store snapshot, joining canonical AP sockets to indexed sessions in chunks; static pre-P7 SQL only, with missing or unreadable required tables reported as unknown_coverage.,
+    #   comment=Present Meta's complete active session reference union on one Store snapshot without naming or reading Meta tables here; preserve canonical socket joins and return unknown_coverage for missing or unreadable required tables.,
     # ]
     @_query
     def active_session_references(self) -> dict:
-        """Return the complete indexed active reference union, or unknown coverage rather than a partial answer."""
-        required = ("prog_conductor_items", "meta_legs", "meta_sessions", "seats_tenures")
+        """Present the Meta-owned reference reading in the unchanged fail-closed Room envelope."""
         with self.store.read_snapshot() as snap:
-            present = {r["name"] for r in snap.read(
-                "SELECT name FROM sqlite_master WHERE type='table' AND name IN "
-                "('prog_conductor_items','meta_legs','meta_sessions','seats_tenures')")}
-            missing = sorted(set(required) - present)
+            missing, data = read_active_session_references(snap)
             if missing:
                 detail = ", ".join(missing)
                 return self._answer(
-                    data={"sessions": [], "by_source": {
-                        "conductor_items": [], "open_legs": [], "open_tenures": []}},
+                    data=data,
                     coverage={"store": "silent"}, stale=[f"missing tables: {detail}"],
                     error=("unknown_coverage", f"missing required tables: {detail}"))
-            conductor_items, open_legs, open_tenures = set(), set(), set()
-            ci_sockets, leg_sockets = set(), set()
-            for row in snap.read("SELECT session_id, socket_ap FROM prog_conductor_items WHERE status = 'open'"):
-                if row["session_id"]:
-                    conductor_items.add(row["session_id"])
-                socket = _canon_ap(row["socket_ap"])
-                if socket:
-                    ci_sockets.add(socket)
-            # Train 2 W6-Engine-Typed @c89c6357 join statically adds result_execution_id here.
-            for row in snap.read("SELECT socket, execution_id, worker FROM meta_legs "
-                                 "WHERE status IN ('dispatched', 'running', 'partial')"):
-                open_legs.update(row[k] for k in ("execution_id", "worker") if row[k])
-                socket = _canon_ap(row["socket"])
-                if socket:
-                    leg_sockets.add(socket)
-            all_sockets = sorted(ci_sockets | leg_sockets)
-            for start in range(0, len(all_sockets), 500):
-                chunk = all_sockets[start:start + 500]
-                marks = ",".join("?" for _ in chunk)
-                for row in snap.read("SELECT id, socket FROM meta_sessions WHERE socket IN (" + marks + ")", chunk):
-                    if row["id"] and row["socket"] in ci_sockets:
-                        conductor_items.add(row["id"])
-                    if row["id"] and row["socket"] in leg_sockets:
-                        open_legs.add(row["id"])
-            for row in snap.read("SELECT session FROM seats_tenures WHERE state = 'open' AND session IS NOT NULL"):
-                if row["session"]:
-                    open_tenures.add(row["session"])
-            return self._answer(
-                data={"sessions": sorted(conductor_items | open_legs | open_tenures),
-                      "by_source": {"conductor_items": sorted(conductor_items), "open_legs": sorted(open_legs),
-                                    "open_tenures": sorted(open_tenures)}},
-                coverage={"store": "ok"})
-
-
-def _canon_ap(raw) -> str | None:
-    """Normalize a bare or bracketed AP core to the same handle stored on indexed sessions."""
-    core = str(raw or "").strip()
-    if core[:4].lower() == "[ap:":
-        core = core[4:]
-    if core.endswith("]"):
-        core = core[:-1]
-    core = core.upper()
-    return f"[ap:{core}]" if re.fullmatch(r"[A-Z0-9]{2,}", core) else None
+            return self._answer(data=data, coverage={"store": "ok"})

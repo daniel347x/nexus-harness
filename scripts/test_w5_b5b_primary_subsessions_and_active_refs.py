@@ -571,6 +571,41 @@ def test_active_reference_ap_normalization(raw, expected):
     assert _canon_ap(raw) == expected
 
 
+@pytest.mark.parametrize("omit", [None, *REQUIRED])
+def test_active_references_sql_and_required_table_check_are_meta_owned_on_one_snapshot(omit, monkeypatch):
+    from engine.meta import references
+
+    with reference_store(omit=omit) as store:
+        snapshots, reads = [], []
+        original_snapshot, original_read = store.read_snapshot, ReadSnapshot.read
+
+        @contextmanager
+        def snapshot():
+            with original_snapshot() as snap:
+                snapshots.append(snap)
+                yield snap
+
+        def read(snap, sql, *args, **kwargs):
+            reads.append((snap, inspect.currentframe().f_back.f_globals["__name__"]))
+            return original_read(snap, sql, *args, **kwargs)
+
+        monkeypatch.setattr(store, "read_snapshot", snapshot)
+        monkeypatch.setattr(ReadSnapshot, "read", read)
+        answer = room_over(store).active_session_references()
+        assert len(snapshots) == 1 and reads
+        assert all(snap is snapshots[0] and owner == references.__name__ for snap, owner in reads)
+        assert not any(table in inspect.getsource(Room.active_session_references) for table in REQUIRED)
+        assert answer["data"] == {"sessions": [], "by_source": {
+            "conductor_items": [], "open_legs": [], "open_tenures": []}}
+        if omit is None:
+            assert answer["error"] is None and answer["coverage"] == {"store": "ok"}
+        else:
+            assert answer["error"] == {
+                "code": "unknown_coverage", "message": f"missing required tables: {omit}"}
+            assert answer["coverage"] == {"store": "silent"}
+            assert answer["stale"] == [f"missing tables: {omit}"]
+
+
 def test_active_references_unions_every_source_canonical_sockets_and_excludes_closed_or_null():
     with reference_store() as store:
         with store.write("prog") as tx:
