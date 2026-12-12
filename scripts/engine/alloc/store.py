@@ -34,6 +34,9 @@ JSON_FIELDS = frozenset(("closed_families", "role_seats", "extra_seats", "hard_a
                          "closed_routes", "watch_accounts"))
 LOOK_COLUMNS = ("scope", "hard_accounts", "closed_routes", "watch_accounts", "look_at", "version")
 VERB_POLICY_STATE = {"run": "active", "pause": "paused", "halt": "halted", "stop": "halted"}
+# The inverse of VERB_POLICY_STATE for a policy change made by state: a "paused" program is steered with verb
+# "pause", not with the default "run".
+POLICY_STATE_VERB = {"active": "run", "paused": "pause", "halted": "halt", "stopped": "stop"}
 SPEND_OVERLAP_SECONDS = 7200
 PRUNE_DIRECTIVE_SECONDS = 90 * 86400
 PRUNE_ACTUATION_SECONDS = 90 * 86400
@@ -249,7 +252,38 @@ def _update_row(tx, table, key, data, expected_version=UNSET):
         raise ConflictError(f"{table}: stale version or missing row")
 
 
-def _directive_payload(program, record: DirectiveRecord, seats) -> str:
+def _policy_extras(*, state=UNSET, closed_families=UNSET, add_closed=(), remove_closed=(), role_seats=UNSET,
+                   set_seats=None, extra_seats=UNSET, add_extra=(), lines_cap=UNSET, line_summary=UNSET):
+    """The normalized policy deltas one commit applies, as the idempotency payload's own ``policy`` block.
+
+    An omitted delta keeps its presence flag at 0 so an identical retry hashes identically; a supplied one is
+    normalized through the same codecs the write uses, so two spellings of one change hash the same and a different
+    change under the same message key cannot.
+    """
+    if state is not UNSET and state not in STATES:
+        raise ValueError(f"unknown policy state: {state}")
+    return {
+        "has_state": 0 if state is UNSET else 1,
+        "state": None if state is UNSET else state,
+        "has_closed_families": 0 if closed_families is UNSET else 1,
+        "closed_families": (None if closed_families is UNSET
+                            else _strings(closed_families, "closed_families", allowed=FAMILIES)),
+        "add_closed": _strings(add_closed, "add_closed", allowed=FAMILIES),
+        "remove_closed": _strings(remove_closed, "remove_closed", allowed=FAMILIES),
+        "has_role_seats": 0 if role_seats is UNSET else 1,
+        "role_seats": None if role_seats is UNSET else _seats(role_seats),
+        "set_seats": None if set_seats is None else _seats(set_seats),
+        "has_extra_seats": 0 if extra_seats is UNSET else 1,
+        "extra_seats": None if extra_seats is UNSET else _strings(extra_seats, "extra_seats"),
+        "add_extra": _strings(add_extra, "add_extra"),
+        "has_lines_cap": 0 if lines_cap is UNSET else 1,
+        "lines_cap": None if lines_cap is UNSET else lines_cap,
+        "has_line_summary": 0 if line_summary is UNSET else 1,
+        "line_summary": None if line_summary is UNSET else line_summary,
+    }
+
+
+def _directive_payload(program, record: DirectiveRecord, seats, policy_extras=None) -> str:
     """Canonical semantic payload for the idempotency key: the caller's hash is never trusted."""
     payload = {
         "program": program,
@@ -270,6 +304,9 @@ def _directive_payload(program, record: DirectiveRecord, seats) -> str:
         "wait_account": record.wait_account,
         "why": record.why,
     }
+    if policy_extras is not None:
+        # The policy deltas the same commit applies: a differing delta under the same message key is not a retry.
+        payload["policy"] = dict(policy_extras)
     return hashlib.sha256(_dump(payload).encode("utf-8")).hexdigest()
 
 
@@ -293,10 +330,21 @@ def _owner_witness():
             "owner_boot_id": witness.get("boot_id") or ""}
 
 
-def _witness_alive(record):
+def _witness_alive(record, *, label: str = "process"):
+    """Whether a recorded witness still names the same live process; an unusable non-null one fails closed.
+
+    A witness with no pid is simply not alive (the unwitnessed spawn window routes to its explicit override); a
+    non-null pid whose record cannot be compared at all is the corrupt case and raises ``CoverageError`` instead of
+    being read as dead.
+    """
     from proc_witness import witness_matches
 
-    return witness_matches(record) is True
+    if not isinstance(record, Mapping) or record.get("pid") is None:
+        return False
+    matched = witness_matches(record)
+    if matched is None:
+        raise CoverageError(f"corrupt_{label}_witness")
+    return bool(matched)
 
 
 def _process_group_alive(pgid, boot):
@@ -305,13 +353,17 @@ def _process_group_alive(pgid, boot):
         return False
     from proc_witness import boot_id as current_boot_id
 
-    if boot and current_boot_id() is not None and current_boot_id() != boot:
-        return False
+    if boot:
+        current = current_boot_id()
+        if current is None:
+            raise CoverageError("proc_boot_id_unreadable")
+        if current != boot:
+            return False
     proc = Path("/proc")
     try:
         entries = list(proc.iterdir())
-    except OSError:
-        return False
+    except OSError as error:
+        raise CoverageError(f"proc_unreadable: {error}") from error
     for entry in entries:
         if not entry.name.isdigit():
             continue
@@ -465,7 +517,7 @@ class Allocator:
     #   id=engine-alloc@commit_directive_and_notify,
     #   slice_labels=opc-allocator,opc-mail,opc-engine,
     #   kind=ast,
-    #   comment=Commit one directive revision, its normalized seat rungs, the policy change, the outbox message and the actuation row in ONE literal ("alloc", "msg") transaction: idempotency on (directive_id, actuation_id, recomputed payload_sha256) first, then the complete C15 witnesses and the in-transaction Conductor tenure check before Mail.send, and a re-read four-tuple on both the first commit and an identical retry.,
+    #   comment=Commit one directive revision, its normalized seat rungs, the policy change, the outbox message and the actuation row in ONE literal ("alloc", "msg") transaction: idempotency on (directive_id, actuation_id, recomputed payload_sha256 over the directive and every policy delta) first, then the complete C15 witnesses and the in-transaction Conductor tenure check before Mail.send, and a re-read four-tuple on both the first commit and an identical retry; only an effective directive supersedes the program's current one, the actuation row keeps the change's line/seat/credit/decision evidence, and mail= names the outbox to use.,
     # ]
     def commit_directive_and_notify(self, *, program, directive: DirectiveRecord = DirectiveRecord(),
                                     seats: tuple[DirectiveSeat, ...] = (),
@@ -483,7 +535,7 @@ class Allocator:
                                     expected_queue_version=UNSET, expected_hold_id=UNSET,
                                     expected_hold_version=UNSET, expected_ladders_revision=UNSET,
                                     expected_budget_revision=UNSET, expect_policy_version=UNSET,
-                                    caller_conductor_session=None):
+                                    caller_conductor_session=None, mail=None):
         """Commit one acting steer atomically; → (policy, directive, actuation, message) re-read from the store."""
         _require_admitted(self.store)
         prog = canonical_program(program)
@@ -513,9 +565,13 @@ class Allocator:
         look = record.look_id or act.look_id or f"look:{at}"
         slot = int(act.slot if slot is None else slot)
         seat_records = tuple(seats or ())
-        payload_sha256 = _directive_payload(prog, record, seat_records)
+        policy_extras = _policy_extras(state=state, closed_families=closed_families, add_closed=add_closed,
+                                       remove_closed=remove_closed, role_seats=role_seats, set_seats=set_seats,
+                                       extra_seats=extra_seats, add_extra=add_extra, lines_cap=lines_cap,
+                                       line_summary=line_summary)
+        payload_sha256 = _directive_payload(prog, record, seat_records, policy_extras=policy_extras)
 
-        mail_obj = self.mail
+        mail_obj = mail if mail is not None else self.mail
         if mail_obj is None:
             from ..msg import Mail
 
@@ -530,7 +586,9 @@ class Allocator:
                                     (actuation_id,)).fetchone()
             if existing_d is not None or existing_a is not None:
                 if (existing_d is None or existing_a is None
-                        or existing_d["payload_sha256"] != payload_sha256):
+                        or existing_d["payload_sha256"] != payload_sha256
+                        or existing_a["directive_id"] != existing_d["directive_id"]
+                        or existing_d["program"] != prog):
                     raise ConflictError("idempotency_key_conflict")
                 return _commit_tuple(tx, prog, existing_d["directive_id"], existing_a["actuation_id"],
                                      existing_a["message_id"])
@@ -573,13 +631,15 @@ class Allocator:
             if caller_conductor_session is not None:
                 self._require_live_conductor(tx, prog, caller_conductor_session)
 
-            if current_directive_id is not None:
+            # Only an effective directive supersedes the program's current one; a proposal leaves it standing.
+            new_disposition = "effective" if record.disposition == "effective" else record.disposition
+            if current_directive_id is not None and new_disposition == "effective":
                 tx.execute("UPDATE alloc_directives SET disposition='superseded' WHERE directive_id=?",
                            (current_directive_id,))
             directive_row = {"directive_id": record.directive_id, "payload_sha256": payload_sha256,
                              "look_id": look, "program": prog, "verb": record.verb,
-                             "disposition": "effective" if record.disposition == "effective" else record.disposition,
-                             "supersedes_directive_id": current_directive_id,
+                             "disposition": new_disposition,
+                             "supersedes_directive_id": current_directive_id if new_disposition == "effective" else None,
                              "has_lines": int(bool(record.has_lines)),
                              "lines": record.lines if record.has_lines else None,
                              "lines_held_by_dan": int(bool(record.lines_held_by_dan)),
@@ -617,7 +677,17 @@ class Allocator:
                              "kind": act.kind, "subject": act.subject or prog, "mode": act.mode,
                              "submission_state": "sent", "application_state": "policy_committed",
                              "directive_id": record.directive_id, "message_id": str(message["id"]),
-                             "policy_version": policy["version"], "at": act.at or at}
+                             "policy_version": policy["version"], "at": act.at or at,
+                             # The change's own evidence rides the same row: which line and seat moved, the credit
+                             # snapshots taken at the change, the decision's place in its sequence and its detail.
+                             "line_changed": int(bool(act.line_changed)),
+                             "seat_changed": int(bool(act.seat_changed)),
+                             "credit_at_change_json": dict(act.credit_at_change or {}),
+                             "line_credit_at_change_json": dict(act.line_credit_at_change or {}),
+                             "decision_kind": str(act.decision_kind or ""),
+                             "decision_sequence": int(act.decision_sequence or 0),
+                             "batch_sequence": int(act.batch_sequence or 0),
+                             "detail_json": dict(act.detail or {})}
             _insert_row(tx, "alloc_actuations", actuation_row)
             tx.event("alloc.directive_committed", at=at, program=prog, subject=record.directive_id,
                      module="alloc", verb=record.verb, look_id=look)
@@ -629,7 +699,7 @@ class Allocator:
     #   id=engine-alloc@Allocator.set_policy_and_notify,
     #   slice_labels=opc-allocator,opc-mail,opc-engine,
     #   kind=ast,
-    #   comment=Commit one allocator policy change and its program message through commit_directive_and_notify (never bypassing directive/actuation recording) and keep the live callers' exact (policy, message) two-tuple return.,
+    #   comment=Commit one allocator policy change and its program message through commit_directive_and_notify (never bypassing directive/actuation recording), mapping a state change to its own verb, recording the closed families and normalized seat rungs it sets and forwarding mail=, and keep the live callers' exact (policy, message) two-tuple return.,
     # ]
     def set_policy_and_notify(self, program, *, message_body: str, message_key: str,
                               kind: str = "steer", when: str = "now",
@@ -645,20 +715,40 @@ class Allocator:
         at = _at(now)
         prog = canonical_program(program)
         look = f"policy:{message_key}"
-        verb = VERB_POLICY_STATE.get(state, "run") if state is not UNSET else "run"
+        if state is not UNSET and state not in STATES:
+            raise ValueError(f"unknown policy state: {state}")
+        verb = POLICY_STATE_VERB[state] if state is not UNSET else "run"
         has_lines = 1 if isinstance(lines_cap, int) and not isinstance(lines_cap, bool) else 0
+        # The directive carries the whole change it steers: the closed families set and the normalized seat rungs,
+        # so the message's own record and the idempotency payload agree with the policy row it commits.
+        has_closed = 0 if closed_families is UNSET else 1
+        closed = tuple(_strings(closed_families, "closed_families", allowed=FAMILIES)) if has_closed else ()
+        seat_rows = []
+        chosen = {**(_seats(role_seats) if role_seats is not UNSET else {}),
+                  **(_seats(set_seats) if set_seats else {})}
+        for role, agent in sorted(chosen.items()):
+            seat_rows.append(DirectiveSeat(role_or_ladder=role, rank_order=0, agent=agent, account="",
+                                           slot_count=1))
+        extras = set(_strings(extra_seats, "extra_seats") if extra_seats is not UNSET else ())
+        extras |= set(_strings(add_extra, "add_extra"))
+        # Extra seats share one role_or_ladder and take the rank range, so no two rungs collide on the seat key.
+        for rank, agent in enumerate(sorted(extras)):
+            seat_rows.append(DirectiveSeat(role_or_ladder="extra_seat", rank_order=rank, agent=agent,
+                                           account="", slot_count=1))
+        has_seats = 1 if (role_seats is not UNSET or set_seats or extra_seats is not UNSET or add_extra) else 0
         directive = DirectiveRecord(directive_id=f"policy-directive:{prog}:{message_key}", look_id=look,
                                     program=prog, verb=verb, disposition="effective", has_lines=has_lines,
-                                    lines=lines_cap if has_lines else None,
+                                    lines=lines_cap if has_lines else None, has_closed_families=has_closed,
+                                    closed_families=closed, has_seats=has_seats,
                                     why=line_summary if isinstance(line_summary, str) else "",
                                     created_at=at, created_by=updated_by)
         actuation = ActuationRecord(actuation_id=f"policy-actuation:{prog}:{message_key}", look_id=look, slot=0,
                                     kind=kind, subject=prog, mode="live", at=at)
         policy, _directive, _actuation, message = self.commit_directive_and_notify(
-            program=prog, directive=directive, seats=(), actuation=actuation,
+            program=prog, directive=directive, seats=tuple(seat_rows), actuation=actuation,
             message_body=message_body, message_key=message_key, kind=kind, when=when, sender=sender,
             sender_actor=sender_actor, sender_class=sender_class, author_kind=author_kind, authority=authority,
-            policy_kinds=policy_kinds, source=source, updated_by=updated_by, now=at,
+            policy_kinds=policy_kinds, source=source, updated_by=updated_by, now=at, mail=mail,
             state=state, closed_families=closed_families, add_closed=add_closed, remove_closed=remove_closed,
             role_seats=role_seats, set_seats=set_seats, extra_seats=extra_seats, add_extra=add_extra,
             lines_cap=lines_cap, line_summary=line_summary,
@@ -671,7 +761,7 @@ class Allocator:
     #   id=engine-alloc@commit_look_checkpoint,
     #   slice_labels=opc-allocator,opc-engine,
     #   kind=ast,
-    #   comment=Commit one look's crash-safe checkpoint in ONE alloc transaction with CAS on the look version: advance spend_cursor_at and spend_seen_json (preserving the two-hour late-priced overlap), record last_look_id, look_at and the loop's login stands and ChatGPT edge anchor, trim each program's window ledger, demand exposure and undo pin, and register the look's notices and artifacts; record_look itself never advances spend.,
+    #   comment=Commit one look's crash-safe checkpoint in ONE alloc transaction with CAS on the look version: advance spend_cursor_at and spend_seen_json (preserving the two-hour late-priced overlap), record last_look_id, look_at and the loop's login stands and ChatGPT edge anchor, trim each program's window ledger, demand exposure, undo pin and dwell/credit stamps (stand_since, last_steer_at, line_change_at, line_credit_initialized, each written only when the caller supplies it), and register the look's notices and artifacts; record_look itself never advances spend.,
     # ]
     def commit_look_checkpoint(self, *, expected_look_version, look_id, now=None, spend_cursor_at=None,
                                spend_started_at=UNSET, spend_seen=None, next_spend_seen=None,
@@ -755,6 +845,16 @@ class Allocator:
         if pinned_directive is not UNSET:
             clauses.append("pinned_directive_id=?")
             args.append(pinned_directive)
+        # The program's dwell and credit stamps are part of the same ledger: an omitted key never clears one.
+        for column in ("stand_since", "last_steer_at", "line_change_at"):
+            value = entry.get(column, UNSET)
+            if value is not UNSET:
+                clauses.append(f"{column}=?")
+                args.append(None if value is None else _number(value, column))
+        initialized = entry.get("line_credit_initialized", UNSET)
+        if initialized is not UNSET:
+            clauses.append("line_credit_initialized=?")
+            args.append(1 if initialized else 0)
         if not clauses:
             return
         clauses += ["version=version+1", "updated_at=?", "updated_by=?"]
@@ -765,7 +865,7 @@ class Allocator:
     #   id=engine-alloc@reconcile_step,
     #   slice_labels=opc-allocator,opc-engine,
     #   kind=ast,
-    #   comment=One quiet-system pass over indexed local SQLite only: release due 'at' holds, 'sealed' holds whose blockers are all sealed and 'resume' holds whose card resumed after the hold, advance pending/late spikes to late/expired, settle delivered/failed steer actuations truthfully (mail_failed keeps the policy enforced and raises the steer_mail_failed notice) and clear sealed-program notices; a no-op until imported_w6_at opens write admission.,
+    #   comment=One quiet-system pass over indexed local SQLite only: release due 'at' holds, 'sealed' holds whose non-empty blocker set is all sealed and 'resume' holds whose card resumed after the hold, advance pending/late spikes to late/expired, settle delivered/failed steer actuations truthfully (mail_failed keeps the policy enforced and raises the steer_mail_failed notice) and clear sealed-program notices; a no-op until imported_w6_at opens write admission.,
     # ]
     def reconcile_step(self, now=None, *, sealed_programs=(), card_resumes=None, mail_states=None):
         """Advance every quiet-system state machine once; → a small summary of what changed."""
@@ -785,7 +885,7 @@ class Allocator:
                     blockers = [row["blocker_program"] for row in tx.execute(
                         "SELECT blocker_program FROM alloc_hold_blockers WHERE hold_id=?",
                         (hold["hold_id"],)).fetchall()]
-                    release = all(blocker in sealed for blocker in blockers)
+                    release = bool(blockers) and all(blocker in sealed for blocker in blockers)
                 elif hold["release_kind"] == "resume":
                     resumed = resumes.get(hold["program"]) or resumes.get(hold["queue_key"])
                     release = resumed is not None and math.floor(resumed) > math.floor(hold["held_at"])
@@ -851,7 +951,7 @@ class Allocator:
     #   id=engine-alloc@prune_step,
     #   slice_labels=opc-allocator,opc-engine,
     #   kind=ast,
-    #   comment=One bounded retention pass, at most limit rows per table: delete obsolete proposed/superseded/withdrawn directives oldest-first (ON DELETE SET NULL clears a surviving successor's back-pointer), terminal non-newest actuations, old price runs with their cells cascading, clears and marks old artifacts reclaim_eligible without unlinking anything, and drops old released holds and finished spikes; returns a frozen cursor the next pass accepts back as after. A no-op until imported_w6_at opens write admission.,
+    #   comment=One bounded retention pass, at most limit rows per table: delete obsolete proposed/superseded/withdrawn directives oldest-first (ON DELETE SET NULL clears a surviving successor's back-pointer), terminal non-newest actuations, old price runs with their cells cascading, clears and marks old artifacts reclaim_eligible without unlinking anything (the eligibility batch selects only rows not already eligible, so a second pass reaches past the first limit), and drops old released holds and finished spikes; returns a frozen cursor the next pass accepts back as after. A no-op until imported_w6_at opens write admission.,
     # ]
     def prune_step(self, now=None, *, after=None, limit: int = 50):
         """Delete at most ``limit`` rows of each expired family; → PruneResult(cursor, deleted, examined, exhausted)."""
@@ -910,7 +1010,7 @@ class Allocator:
                                                  (at - PRUNE_PRICE_SECONDS, last_look))
             tx.execute(f"UPDATE alloc_artifacts SET reclaim_eligible=1 WHERE reclaim_eligible=0 AND "
                        f"{artifact_where} AND artifact_id IN (SELECT artifact_id FROM alloc_artifacts WHERE "
-                       f"{artifact_where} ORDER BY created_at ASC LIMIT ?)",
+                       f"reclaim_eligible=0 AND {artifact_where} ORDER BY created_at ASC LIMIT ?)",
                        (*artifact_args, *artifact_args, limit))
             # holds and spikes: finished long ago
             deleted += tx.execute("DELETE FROM alloc_holds WHERE state IN ('released','lifted') "
@@ -960,7 +1060,7 @@ class Allocator:
     #   id=engine-alloc@begin_external_actuation,
     #   slice_labels=opc-allocator,opc-engine,
     #   kind=ast,
-    #   comment=Write-ahead one external start/login_switch BEFORE the spawn, in one alloc transaction: the C15 witnesses, no live start or in-flight switch, start_attempted set, and the calling look's own proc_witness recorded with child_pid NULL so a crash leaves recoverable ownership evidence. A queued start that has no program root yet resolves its row by that unrooted queue:<digest> key, so its witnesses and start_attempted apply to the row that actually exists.,
+    #   comment=Write-ahead one external start/login_switch BEFORE the spawn, in one alloc transaction: the C15 witnesses, no live start or in-flight switch, start_attempted set, and the calling look's own proc_witness recorded with child_pid NULL so a crash leaves recoverable ownership evidence. Only a mode='live' row consumes start_attempted or is seen as an in-flight start/switch, so a dry run or rehearsal never refuses a real one. A queued start that has no program root yet resolves its row by that unrooted queue:<digest> key, so its witnesses and start_attempted apply to the row that actually exists.,
     # ]
     def begin_external_actuation(self, *, kind, subject, look_id, slot, actuation_id=None, program=None,
                                  mode: str = "live", pool: str = "", selected_account: str = "",
@@ -1008,17 +1108,19 @@ class Allocator:
             if kind == "start":
                 if queue_row is None:
                     raise ConflictError("stale_queue_version")
-                if queue_row["start_attempted"]:
+                # Only a real start holds the queue's one attempt: a dry run or rehearsal never consumes it.
+                if mode == "live" and queue_row["start_attempted"]:
                     raise ConflictError("start_already_attempted")
-                live = tx.execute("SELECT 1 FROM alloc_actuations WHERE kind='start' AND subject=? "
+                live = tx.execute("SELECT 1 FROM alloc_actuations WHERE kind='start' AND mode='live' AND subject=? "
                                   "AND submission_state IN ('submitted','sent','uncertain')",
                                   (subject,)).fetchone()
                 if live is not None:
                     raise ConflictError("start_already_attempted")
-                tx.execute("UPDATE alloc_queue SET start_attempted=1, updated_at=?, updated_by=? "
-                           "WHERE queue_key=?", (at, "allocator_loop", queue_key))
+                if mode == "live":
+                    tx.execute("UPDATE alloc_queue SET start_attempted=1, updated_at=?, updated_by=? "
+                               "WHERE queue_key=?", (at, "allocator_loop", queue_key))
             elif kind == "login_switch":
-                live = tx.execute("SELECT 1 FROM alloc_actuations WHERE kind='login_switch' AND pool=? "
+                live = tx.execute("SELECT 1 FROM alloc_actuations WHERE kind='login_switch' AND mode='live' AND pool=? "
                                   "AND selected_account=? AND target_account=? "
                                   "AND submission_state IN ('submitted','sent','uncertain') "
                                   "AND application_state NOT IN "
@@ -1050,6 +1152,7 @@ class Allocator:
     def attach_external_child(self, actuation_id, *, child_pid, child_pgid, child_start_ticks=None,
                               child_boot_id="", now=None):
         """Witness the spawned child's identity before waiting on it; → the updated actuation row."""
+        _require_admitted(self.store)
         at = _at(now)
         with self.store.write("alloc") as tx:
             if not tx.execute("SELECT 1 FROM alloc_actuations WHERE actuation_id=?",
@@ -1065,6 +1168,7 @@ class Allocator:
                                   started_root=None, login_stands=None, notice_actuation_id=None,
                                   error_code: str = "", detail=None, now=None):
         """Record the child's outcome after it exits; → the updated actuation row."""
+        _require_admitted(self.store)
         at = _at(now)
         with self.store.write("alloc") as tx:
             clauses = ["submission_state=?", "application_state=?"]
@@ -1105,11 +1209,12 @@ class Allocator:
     #   id=engine-alloc@resolve_external_actuation,
     #   slice_labels=opc-allocator,opc-engine,
     #   kind=ast,
-    #   comment=Resolve a crashed start/login_switch honestly: refuse fail-closed while the owner look or the spawned child's process group is alive (even under --override-uncertainty), verify a witnessed child group dead before unlocking, and require the explicit operator override when the unwitnessed spawn window left child_pid NULL; effect_confirmed, child_dead_verified and operator_uncertainty_override are recorded distinctly, and an unrooted queue:<digest> start row is matched by its own key.,
+    #   comment=Resolve a crashed start/login_switch honestly: write admission first, then refuse an already-settled row, a kind its outcome cannot describe, or a fail-closed witness (an unreadable or mismatched non-null PID and an unreadable /proc both raise, while a NULL child_pid still routes to the explicit operator override); refuse while the owner look or the spawned child's process group is alive even under --override-uncertainty, verify a witnessed child group dead before unlocking, and on a confirmation require the program root to exist in meta_programs when that table exists; effect_confirmed, child_dead_verified and operator_uncertainty_override are recorded distinctly and the covering start_unconfirmed / login_switch_due notices are cleared in the same transaction, with an unrooted queue:<digest> start row matched by its own key.,
     # ]
     def resolve_external_actuation(self, actuation_id, *, outcome, reason, root=None,
                                    override_uncertainty: bool = False, now=None):
         """Settle an uncertain external actuation; → the updated row; refuses while any effect can still land."""
+        _require_admitted(self.store)
         at = _at(now)
         if outcome not in ("confirmed", "never-started", "not-switched"):
             raise ValueError(f"unknown resolution outcome: {outcome!r}")
@@ -1117,17 +1222,39 @@ class Allocator:
             row = tx.execute("SELECT * FROM alloc_actuations WHERE actuation_id=?", (actuation_id,)).fetchone()
             if row is None:
                 raise ConflictError("unknown_actuation")
+            if row["submission_state"] not in ("submitted", "uncertain"):
+                raise ConflictError(f"actuation_already_settled: {row['submission_state']}")
+            if row["kind"] not in ("start", "login_switch"):
+                raise ValueError(f"unsupported actuation kind for resolve: {row['kind']!r}")
+            if outcome == "never-started" and row["kind"] != "start":
+                raise ValueError("outcome 'never-started' applies only to 'start' actuations")
+            if outcome == "not-switched" and row["kind"] != "login_switch":
+                raise ValueError("outcome 'not-switched' applies only to 'login_switch' actuations")
             owner = {"pid": row["owner_pid"], "start_ticks": row["owner_start_ticks"],
                      "boot_id": row["owner_boot_id"] or None}
             child = {"pid": row["child_pid"], "start_ticks": row["child_start_ticks"],
                      "boot_id": row["child_boot_id"] or None}
-            if _witness_alive(owner):
+            if _witness_alive(owner, label="owner"):
                 raise CoverageError("owner_look_still_alive")
+            # Every outcome, a confirmation included, is refused while the spawned child or any member of its
+            # process group is still alive: a live effect is never settled by hand.
+            if (_witness_alive(child, label="child")
+                    or _process_group_alive(row["child_pgid"], row["child_boot_id"] or None)):
+                raise CoverageError("external_child_still_alive")
             if outcome == "confirmed":
+                started = None
                 if row["kind"] == "start":
                     started = canonical_program(root) if root else row["started_root"]
                     if not started:
                         raise ConflictError("missing_root")
+                    if tx.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND "
+                                  "name='meta_programs'").fetchone():
+                        # A real engine database knows its programs; a confirmed root it has never indexed is a
+                        # guess, not an effect. A bare store without that table keeps the confirmation.
+                        known = tx.execute("SELECT 1 FROM meta_programs WHERE handle=? OR core=? OR core=?",
+                                           (started, started, started[4:-1])).fetchone()
+                        if known is None:
+                            raise CoverageError(f"unverified_confirmed_root: {started} not found in meta_programs")
                     tx.execute("UPDATE alloc_actuations SET submission_state='sent', "
                                "application_state='applied', started_root=?, resolution_basis='effect_confirmed', "
                                "at=? WHERE actuation_id=?", (started, at, actuation_id))
@@ -1145,12 +1272,11 @@ class Allocator:
                         stands[row["pool"]] = {"selected": row["target_account"], "since": at}
                         tx.execute("UPDATE alloc_look_state SET login_stands_json=? WHERE scope='*'",
                                    (_dump(stands),))
+                self._clear_actuation_notices(tx, row, at=at, started=started)
                 tx.event("alloc.actuation_resolved", at=at, subject=actuation_id, module="alloc",
                          outcome="confirmed", basis="effect_confirmed", reason=reason)
                 return _row_dict(tx.execute("SELECT * FROM alloc_actuations WHERE actuation_id=?",
                                             (actuation_id,)).fetchone())
-            if _witness_alive(child) or _process_group_alive(row["child_pgid"], row["child_boot_id"] or None):
-                raise CoverageError("external_child_still_alive")
             if row["child_pid"] is None:
                 if not override_uncertainty:
                     raise CoverageError("unwitnessed_spawn_window_requires_override")
@@ -1164,10 +1290,53 @@ class Allocator:
                 tx.execute("UPDATE alloc_queue SET start_attempted=0, updated_at=?, updated_by=? "
                            "WHERE queue_key=? OR program=?",
                            (at, "manager", row["subject"], row["subject"]))
+            self._clear_actuation_notices(tx, row, at=at)
             tx.event("alloc.actuation_resolved", at=at, subject=actuation_id, module="alloc",
                      outcome=outcome, basis=basis, reason=reason)
             return _row_dict(tx.execute("SELECT * FROM alloc_actuations WHERE actuation_id=?",
                                         (actuation_id,)).fetchone())
+
+    def _clear_actuation_notices(self, tx, row, *, at, started=None):
+        """Clear the notices an actuation of ``row`` kept open, inside the resolving transaction.
+
+        A start's ``start_unconfirmed`` notice and a switch's ``login_switch_due`` notice are the attention rows the
+        resolution answers, so they leave with it; matching is by program/pool, by the notice's look and by the
+        actuation id its notice_id carries, with no JSON selection over the notice detail.
+        """
+        cleared = 0
+        if row["kind"] == "start":
+            handles = []
+            for value in (row["subject"], started):
+                if value and str(value).strip().startswith(("[ap:", "program:")):
+                    handle = canonical_program(value)
+                    if handle not in handles:
+                        handles.append(handle)
+            like = f"%{row['actuation_id']}%"
+            if handles:
+                marks = ",".join("?" for _ in handles)
+                cleared += tx.execute(
+                    "UPDATE alloc_notices SET state='cleared', cleared_at=? WHERE state IN ('active','pending') "
+                    f"AND code='start_unconfirmed' AND (subject_program IN ({marks}) OR look_id=? "
+                    "OR notice_id LIKE ?)", (at, *handles, row["look_id"], like)).rowcount
+            else:
+                cleared += tx.execute(
+                    "UPDATE alloc_notices SET state='cleared', cleared_at=? WHERE state IN ('active','pending') "
+                    "AND code='start_unconfirmed' AND (look_id=? OR notice_id LIKE ? "
+                    "OR (subject_program IS NULL AND instr(headline, ?) > 0))",
+                    (at, row["look_id"], like, str(row["subject"] or ""))).rowcount
+        elif row["kind"] == "login_switch":
+            like = f"%{row['actuation_id']}%"
+            if row["pool"]:
+                cleared += tx.execute(
+                    "UPDATE alloc_notices SET state='cleared', cleared_at=? WHERE state IN ('active','pending') "
+                    "AND code='login_switch_due' AND (subject_pool=? OR look_id=? OR notice_id LIKE ?)",
+                    (at, row["pool"], row["look_id"], like)).rowcount
+            else:
+                cleared += tx.execute(
+                    "UPDATE alloc_notices SET state='cleared', cleared_at=? WHERE state IN ('active','pending') "
+                    "AND code='login_switch_due' AND (look_id=? OR notice_id LIKE ?)",
+                    (at, row["look_id"], like)).rowcount
+        return cleared
 
     # @beacon[
     #   id=engine-alloc@record_actuation,
@@ -1234,25 +1403,71 @@ class Allocator:
                                         (actuation_id,)).fetchone())
 
     def _require_live_conductor(self, tx, program, session):
-        """Re-verify the calling Conductor inside the open transaction; a sealed/handed-over program refuses."""
-        row = tx.execute("SELECT status FROM meta_programs WHERE handle=? OR core=?",
-                         (program, program)).fetchone()
+        """Re-verify the calling Conductor inside the open transaction; a sealed/handed-over program refuses.
+
+        Every authority table is looked up through ``sqlite_master`` first, so a store where a later unit dropped
+        ``meta_tenures`` (or an earlier one never had ``seats_tenures``) answers on what it does have instead of
+        raising ``OperationalError``: the legacy ``meta_tenures`` tenure when it exists, else the ``seats_tenures``
+        contract in either its pre-``W4-A`` (role-keyed) or widened (``scope``/``state``) shape.
+        """
+        prog = canonical_program(program)
+        core_bare = prog[4:-1]
+        if not tx.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND "
+                          "name='meta_programs'").fetchone():
+            raise ConductorRetiredError(f"{prog}: no program authority table")
+        row = tx.execute("SELECT status FROM meta_programs WHERE handle=? OR core=? OR core=?",
+                         (prog, prog, core_bare)).fetchone()
         if row is None:
-            raise ConductorRetiredError(f"{program}: no program authority row")
+            raise ConductorRetiredError(f"{prog}: no program authority row")
         if (row["status"] or "").lower() in ("sealed", "closed"):
-            raise ConductorRetiredError(f"{program}: sealed")
-        tenure = tx.execute("SELECT session, state, until FROM meta_tenures WHERE program=? "
-                            "ORDER BY number DESC LIMIT 1", (program,)).fetchone()
-        if tenure is not None:
-            alive = (tenure["session"] == session and tenure["until"] is None
-                     and (tenure["state"] or "").lower() not in ("handed_over", "ended", "closed"))
-            if not alive:
-                raise ConductorRetiredError(f"{program}: {session} no longer holds the program")
-            return
-        seat = tx.execute("SELECT session FROM seats_tenures WHERE role=? AND session=? AND ended_at IS NULL",
-                          (program, session)).fetchone()
+            raise ConductorRetiredError(f"{prog}: sealed")
+        if tx.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND "
+                      "name='meta_tenures'").fetchone():
+            tenure = tx.execute("SELECT session, state, until FROM meta_tenures WHERE program=? "
+                                "ORDER BY number DESC LIMIT 1", (prog,)).fetchone()
+            if tenure is not None:
+                alive = (tenure["session"] == session and tenure["until"] is None
+                         and (tenure["state"] or "").lower() not in ("handed_over", "ended", "closed"))
+                if not alive:
+                    raise ConductorRetiredError(f"{prog}: {session} no longer holds the program")
+                return
+        if not tx.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND "
+                          "name='seats_tenures'").fetchone():
+            raise ConductorRetiredError(f"{prog}: no tenure table")
+        cols = {r["name"] for r in tx.execute("PRAGMA table_info(seats_tenures)").fetchall()}
+        if "scope" in cols:   # W4-A's widened contract: a program-scoped conductor tenure, open and not ended
+            scope_val = f"program:{prog}"
+            sql = ("SELECT session FROM seats_tenures WHERE scope=? AND role='conductor' AND session=? "
+                   "AND ended_at IS NULL")
+            if "state" in cols:
+                sql += " AND state='open'"
+            seat = tx.execute(sql, (scope_val, session)).fetchone()
+        else:   # the pre-W4-A shape keys the tenure by the program itself
+            seat = tx.execute("SELECT session FROM seats_tenures WHERE role=? AND session=? AND ended_at IS NULL",
+                              (prog, session)).fetchone()
         if seat is None:
-            raise ConductorRetiredError(f"{program}: {session} holds no live tenure")
+            raise ConductorRetiredError(f"{prog}: {session} holds no live tenure")
+
+    def _check_conductor_programs(self, tx, programs, caller_conductor_session):
+        """Re-verify the caller's tenure for every program a write targets, inside its own open transaction.
+
+        A caller that names no Conductor session (Dan, the Manager, an internal writer) is never fenced; a named one
+        is checked against each distinct program handle the write touches before anything is written.
+        """
+        if not caller_conductor_session:
+            return
+        seen = []
+        for value in programs or ():
+            if value is None:
+                continue
+            text = str(value).strip()
+            if not text.startswith(("[ap:", "program:")):
+                continue   # an unrooted queue:<digest> key names no program authority
+            prog = canonical_program(text)
+            if prog not in seen:
+                seen.append(prog)
+        for prog in seen:
+            self._require_live_conductor(tx, prog, caller_conductor_session)
 
     # ------------------------------------------------------------------ per-table CRUD/CAS helpers
 
@@ -1302,7 +1517,8 @@ class Allocator:
             tx.execute(f"UPDATE alloc_look_state SET {','.join(clauses)} WHERE scope=?", tuple(args))
             return _row_dict(tx.execute("SELECT * FROM alloc_look_state WHERE scope='*'").fetchone())
 
-    def create_queue_entry(self, *, row=None, now=None, updated_by: str = "allocator", **fields):
+    def create_queue_entry(self, *, row=None, now=None, updated_by: str = "allocator",
+                           caller_conductor_session=None, **fields):
         """Insert one queue row; → the stored row mapping."""
         _require_admitted(self.store)
         at = _at(fields.get("now", now))
@@ -1312,13 +1528,15 @@ class Allocator:
         data.setdefault("version", 1)
         data.setdefault("source", "allocator")
         with self.store.write("alloc") as tx:
+            self._check_conductor_programs(tx, [data.get("program"), data.get("queue_key")],
+                                           caller_conductor_session)
             _insert_row(tx, "alloc_queue", data)
             tx.event("alloc.queue_changed", at=at, program=data.get("program"), subject=data["queue_key"],
                      module="alloc", state="created")
         return data
 
     def set_queue_entry(self, *, queue_key, row=None, expected_version=UNSET, now=None,
-                        updated_by: str = "allocator", **fields):
+                        updated_by: str = "allocator", caller_conductor_session=None, **fields):
         """Version-CAS update of one queue row; → the row mapping written."""
         _require_admitted(self.store)
         at = _at(fields.get("now", now))
@@ -1330,15 +1548,25 @@ class Allocator:
         data.setdefault("updated_at", at)
         data.setdefault("updated_by", updated_by)
         with self.store.write("alloc") as tx:
+            if caller_conductor_session:
+                existing = tx.execute("SELECT program FROM alloc_queue WHERE queue_key=?", (key,)).fetchone()
+                self._check_conductor_programs(
+                    tx, [existing["program"] if existing else None, data.get("program"), key],
+                    caller_conductor_session)
             _update_row(tx, "alloc_queue", {"queue_key": key}, data, expected_version)
             tx.event("alloc.queue_changed", at=at, subject=key, module="alloc", state="updated")
         return data
 
-    def remove_queue_entry(self, *, queue_key, expected_version=UNSET, now=None):
+    def remove_queue_entry(self, *, queue_key, expected_version=UNSET, now=None,
+                           caller_conductor_session=None):
         """Delete one queue row after its version check; → rows removed."""
         _require_admitted(self.store)
         at = _at(now)
         with self.store.write("alloc") as tx:
+            if caller_conductor_session:
+                existing = tx.execute("SELECT program FROM alloc_queue WHERE queue_key=?", (queue_key,)).fetchone()
+                self._check_conductor_programs(tx, [existing["program"] if existing else None, queue_key],
+                                               caller_conductor_session)
             sql = "DELETE FROM alloc_queue WHERE queue_key=?"
             args = [queue_key]
             if expected_version is not UNSET:
@@ -1350,7 +1578,8 @@ class Allocator:
             tx.event("alloc.queue_changed", at=at, subject=queue_key, module="alloc", state="removed")
         return removed
 
-    def create_hold(self, *, row=None, now=None, updated_by: str = "allocator", **fields):
+    def create_hold(self, *, row=None, now=None, updated_by: str = "allocator",
+                    caller_conductor_session=None, **fields):
         """Insert one hold row; → the stored row mapping."""
         _require_admitted(self.store)
         at = _at(fields.get("now", now))
@@ -1359,6 +1588,14 @@ class Allocator:
         data.setdefault("updated_by", updated_by)
         data.setdefault("version", 1)
         with self.store.write("alloc") as tx:
+            if caller_conductor_session:
+                program, qrow = data.get("program"), None
+                if program is None and data.get("queue_key"):
+                    # A hold on an unrooted queue:<digest> row takes its program from that queue row.
+                    qrow = tx.execute("SELECT program FROM alloc_queue WHERE queue_key=?",
+                                      (data["queue_key"],)).fetchone()
+                self._check_conductor_programs(tx, [program, qrow["program"] if qrow else None,
+                                                    data.get("queue_key")], caller_conductor_session)
             _insert_row(tx, "alloc_holds", data)
             if "blockers" in fields and fields["blockers"] is not UNSET:
                 for blocker in fields["blockers"] or ():
@@ -1369,7 +1606,7 @@ class Allocator:
         return data
 
     def set_hold(self, *, hold_id, row=None, expected_version=UNSET, now=None,
-                 updated_by: str = "allocator", **fields):
+                 updated_by: str = "allocator", caller_conductor_session=None, **fields):
         """Version-CAS update of one hold row."""
         _require_admitted(self.store)
         at = _at(fields.get("now", now))
@@ -1381,12 +1618,17 @@ class Allocator:
         data.setdefault("updated_at", at)
         data.setdefault("updated_by", updated_by)
         with self.store.write("alloc") as tx:
+            if caller_conductor_session:
+                hrow = tx.execute("SELECT program, queue_key FROM alloc_holds WHERE hold_id=?", (key,)).fetchone()
+                self._check_conductor_programs(
+                    tx, [hrow["program"] if hrow else None, data.get("program"),
+                         hrow["queue_key"] if hrow else None], caller_conductor_session)
             _update_row(tx, "alloc_holds", {"hold_id": key}, data, expected_version)
             tx.event("alloc.hold_changed", at=at, subject=key, module="alloc", state=data.get("state", "active"))
         return data
 
     def lift_hold(self, *, hold_id, reason: str = "", now=None, updated_by: str = "manager",
-                  expected_version=UNSET):
+                  expected_version=UNSET, caller_conductor_session=None):
         """Release one hold by hand; → the stored row mapping."""
         at = _at(now)
         _require_admitted(self.store)
@@ -1396,6 +1638,13 @@ class Allocator:
                 raise ConflictError("unknown_hold")
             if expected_version is not UNSET and row["version"] != expected_version:
                 raise ConflictError("stale_hold_version")
+            if caller_conductor_session:
+                programs = [row["program"]]
+                if row["program"] is None:
+                    qrow = tx.execute("SELECT program FROM alloc_queue WHERE queue_key=?",
+                                      (row["queue_key"],)).fetchone()
+                    programs.append(qrow["program"] if qrow else None)
+                self._check_conductor_programs(tx, programs, caller_conductor_session)
             tx.execute("UPDATE alloc_holds SET state='lifted', released_at=?, released_by=?, reason_text=?, "
                        "version=version+1, updated_at=?, updated_by=? WHERE hold_id=?",
                        (at, updated_by, reason or row["reason_text"], at, updated_by, hold_id))
@@ -1404,7 +1653,7 @@ class Allocator:
             return _row_dict(tx.execute("SELECT * FROM alloc_holds WHERE hold_id=?", (hold_id,)).fetchone())
 
     def create_spike(self, *, row=None, now=None, updated_by: str = "allocator", programs=(), families=(),
-                     **fields):
+                     caller_conductor_session=None, **fields):
         """Insert one spike with its explicit programs/families; an empty family set means every family."""
         _require_admitted(self.store)
         at = _at(fields.get("now", now))
@@ -1414,6 +1663,7 @@ class Allocator:
         data.setdefault("version", 1)
         spike_id = data["spike_id"]
         with self.store.write("alloc") as tx:
+            self._check_conductor_programs(tx, list(programs or ()), caller_conductor_session)
             _insert_row(tx, "alloc_spikes", data)
             for program in programs or ():
                 _insert_row(tx, "alloc_spike_programs",
@@ -1424,7 +1674,7 @@ class Allocator:
         return data
 
     def set_spike(self, *, spike_id=None, row=None, expected_version=UNSET, now=None,
-                  updated_by: str = "allocator", **fields):
+                  updated_by: str = "allocator", caller_conductor_session=None, **fields):
         """Version-CAS update of one spike row."""
         _require_admitted(self.store)
         at = _at(fields.get("now", now))
@@ -1435,6 +1685,10 @@ class Allocator:
         data.setdefault("updated_at", at)
         data.setdefault("updated_by", updated_by)
         with self.store.write("alloc") as tx:
+            if caller_conductor_session:
+                covered = [r["program"] for r in tx.execute(
+                    "SELECT program FROM alloc_spike_programs WHERE spike_id=?", (key,)).fetchall()]
+                self._check_conductor_programs(tx, covered, caller_conductor_session)
             _update_row(tx, "alloc_spikes", {"spike_id": key}, data, expected_version)
             tx.event("alloc.spike_changed", at=at, subject=key, module="alloc", state=data.get("state", "pending"))
         return data
@@ -1458,7 +1712,8 @@ class Allocator:
             tx.event("alloc.spike_changed", at=at, subject=spike_id, module="alloc", state="started")
             return _row_dict(tx.execute("SELECT * FROM alloc_spikes WHERE spike_id=?", (spike_id,)).fetchone())
 
-    def create_ladder(self, *, row=None, rungs=(), now=None, updated_by: str = "allocator", **fields):
+    def create_ladder(self, *, row=None, rungs=(), now=None, updated_by: str = "allocator",
+                      caller_conductor_session=None, **fields):
         """Insert one ladder and its ordered rungs, bumping ``ladders_revision`` once."""
         _require_admitted(self.store)
         at = _at(fields.get("now", now))
@@ -1468,6 +1723,8 @@ class Allocator:
         data.setdefault("version", 1)
         data.setdefault("source", "allocator")
         with self.store.write("alloc") as tx:
+            if data.get("scope_kind") == "program" and caller_conductor_session:
+                self._check_conductor_programs(tx, [data.get("scope_key")], caller_conductor_session)
             _insert_row(tx, "alloc_ladders", data)
             for rung in rungs or ():
                 _insert_row(tx, "alloc_ladder_rungs", rung.to_row() if isinstance(rung, LadderRung) else dict(rung))
@@ -1476,7 +1733,7 @@ class Allocator:
         return data
 
     def set_ladder(self, *, ladder_id, row=None, expected_version=UNSET, now=None,
-                   updated_by: str = "allocator", **fields):
+                   updated_by: str = "allocator", caller_conductor_session=None, **fields):
         """Version-CAS update of one ladder header, bumping ``ladders_revision``."""
         _require_admitted(self.store)
         at = _at(fields.get("now", now))
@@ -1488,22 +1745,33 @@ class Allocator:
         data.setdefault("updated_at", at)
         data.setdefault("updated_by", updated_by)
         with self.store.write("alloc") as tx:
+            if caller_conductor_session:
+                existing = tx.execute("SELECT scope_kind, scope_key FROM alloc_ladders WHERE ladder_id=?",
+                                      (key,)).fetchone()
+                if (existing is not None and existing["scope_kind"] == "program") or \
+                        data.get("scope_kind") == "program":
+                    self._check_conductor_programs(
+                        tx, [existing["scope_key"] if existing else None, data.get("scope_key")],
+                        caller_conductor_session)
             _update_row(tx, "alloc_ladders", {"ladder_id": key}, data, expected_version)
             tx.execute("UPDATE alloc_look_state SET ladders_revision=ladders_revision+1 WHERE scope='*'")
             tx.event("alloc.ladder_changed", at=at, subject=key, module="alloc", state="updated")
         return data
 
     def set_ladder_rungs(self, *, ladder_id, rungs, expected_version=UNSET, now=None,
-                         updated_by: str = "allocator"):
+                         updated_by: str = "allocator", caller_conductor_session=None):
         """Replace one ladder's rungs and bump ``ladders_revision`` once."""
         _require_admitted(self.store)
         at = _at(now)
         with self.store.write("alloc") as tx:
-            row = tx.execute("SELECT version FROM alloc_ladders WHERE ladder_id=?", (ladder_id,)).fetchone()
+            row = tx.execute("SELECT version, scope_kind, scope_key FROM alloc_ladders WHERE ladder_id=?",
+                             (ladder_id,)).fetchone()
             if row is None:
                 raise ConflictError("unknown_ladder")
             if expected_version is not UNSET and row["version"] != expected_version:
                 raise ConflictError("stale_ladder_version")
+            if caller_conductor_session and row["scope_kind"] == "program":
+                self._check_conductor_programs(tx, [row["scope_key"]], caller_conductor_session)
             tx.execute("DELETE FROM alloc_ladder_rungs WHERE ladder_id=?", (ladder_id,))
             for rung in rungs or ():
                 _insert_row(tx, "alloc_ladder_rungs", rung.to_row() if isinstance(rung, LadderRung) else dict(rung))
@@ -1513,11 +1781,16 @@ class Allocator:
             tx.event("alloc.ladder_changed", at=at, subject=ladder_id, module="alloc", state="rungs")
         return {"ladder_id": ladder_id, "rungs": len(list(rungs or ()))}
 
-    def remove_ladder(self, *, ladder_id, expected_version=UNSET, now=None):
+    def remove_ladder(self, *, ladder_id, expected_version=UNSET, now=None, caller_conductor_session=None):
         """Delete one ladder and its rungs, bumping ``ladders_revision``."""
         _require_admitted(self.store)
         at = _at(now)
         with self.store.write("alloc") as tx:
+            if caller_conductor_session:
+                row = tx.execute("SELECT scope_kind, scope_key FROM alloc_ladders WHERE ladder_id=?",
+                                 (ladder_id,)).fetchone()
+                if row is not None and row["scope_kind"] == "program":
+                    self._check_conductor_programs(tx, [row["scope_key"]], caller_conductor_session)
             sql = "DELETE FROM alloc_ladders WHERE ladder_id=?"
             args = [ladder_id]
             if expected_version is not UNSET:
