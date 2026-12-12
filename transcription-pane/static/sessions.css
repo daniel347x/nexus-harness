@@ -195,7 +195,7 @@ html.rounds-on body.embedded main > #rounds-pane { display:flex; }
   html.rounds-on.hide-conversation:not(.hide-sidebar) main > #sessions-divider { display:block; }
 }
 aside,section { min-width:0; }
-aside { display:flex; flex-direction:column; overflow:hidden; font-size:var(--side-fs); padding-right:2px; }
+aside { position:relative; display:flex; flex-direction:column; overflow:hidden; font-size:var(--side-fs); padding-right:2px; }
 button,select { font:inherit; background:var(--surface-3); color:inherit; border:1px solid var(--line-strong); border-radius:4px; padding:4px 8px; }
 button { cursor:pointer; } button:disabled { opacity:.5; cursor:default; } :focus-visible { outline:2px solid var(--focus); outline-offset:2px; }
 .controls { display:flex; flex-wrap:wrap; align-items:center; gap:7px; margin:4px 0; }
@@ -740,6 +740,16 @@ button.link { background:none; border:0; padding:0; color:var(--link); font-size
 .pane-switch button { padding:1px 10px; font-size:var(--ribbon-fs); line-height:1.35; border:0; border-radius:4px; background:transparent; color:var(--text-2); }
 .pane-switch button:hover { background:var(--surface-3); }
 .pane-switch button[aria-pressed=true] { background:var(--surface-hi); color:var(--text); font-weight:650; }
+/* Tiny V1/V2 pane version switches sitting at the top-right of Programs and Conversation without altering .pane-title. */
+.v2-pane-toggle { position:absolute; top:1px; right:4px; z-index:5; display:inline-flex; align-items:center; gap:1px; padding:1px; border:1px solid var(--line); border-radius:4px; background:var(--surface); }
+.v2-pane-toggle button { padding:0 5px; height:16px; font-size:10px; line-height:14px; font-weight:700; letter-spacing:.03em; border:0; border-radius:3px; background:transparent; color:var(--text-dim); }
+.v2-pane-toggle button:hover { color:var(--text); background:var(--surface-3); }
+.v2-pane-toggle button[aria-pressed=true] { background:var(--surface-hi); color:var(--pane-title); }
+.v2-pane-frame { flex:1 1 auto; display:block; width:100%; height:100%; min-height:0; border:0; background:var(--bg); }
+.v2-pane-frame[hidden] { display:none !important; }
+body.side-dragging .v2-pane-frame { pointer-events:none; }
+aside.v2-active > :not(.pane-title):not(#v2-programs-toggle):not(#v2-programs-frame) { display:none !important; }
+#history.v2-active > :not(.pane-title):not(#v2-conversation-toggle):not(#v2-conversation-frame) { display:none !important; }
 body.embedded #history-switch { display:none; }
 /* 📄 View's column (sessions.html #desktop-view, shown by html.view-on above): glimpse.html fills it under its title. */
 .desktop-view { flex-direction:column; min-width:0; min-height:0; border:1px solid var(--line); border-radius:6px; background:var(--bg); overflow:hidden; }

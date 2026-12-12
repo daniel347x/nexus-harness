@@ -5866,6 +5866,7 @@
       if(childGeneration!==state.childGeneration){state.childError=null;state.childLoaded=false;message('subagents-status','');}
       reveal(session);disclosure();inventory();renderChildren();
       if(isManagerRow(session) && globalThis.opcManagerOrder?.parse(...managerNames(session)))void loadManagerFamily();
+      syncV2Selection();
       const scopes=doc.createDocumentFragment();for(const item of session.scopes){const opt=element('option',item.label);opt.value=item.scopeRef;scopes.append(opt);}
       $('history-scope').replaceChildren(scopes);$('history-scope').value=state.scope?.scopeRef || '';
       if(!state.scope){message('history-status','No supported scope; inspect inventory diagnostics.',true);return {outcome:'unavailable'};}
@@ -7866,6 +7867,7 @@
         detailFlush();
         sidebarFreshness();
         if(sidebarOnly)return;
+        if(state.v2ConversationOn)return;
         if(state.focus && Date.now()>=state.focusNextPoll)void focusPoll();
         if(!state.childPaged && state.childParent?.capabilities?.subagents===true && Date.now()>=state.childNextPoll)await children();
         if(state.accepted)try{await mailbox();}catch(e){state.accepted=null;mark();message('inspect-status','Mailbox unavailable; accepted highlight withheld: '+e.message,true);}
@@ -8153,7 +8155,117 @@
       // validated again here, GET only) so an empty/new Manager is readable without CodeNomad.
       view?.addEventListener?.('message',event=>{if(event.source===parentEditor && event.origin===origin && event.data?.schemaVersion===1 &&
         event.data?.type==='browse-opencode' && typeof event.data.sessionId==='string' && /^ses_[A-Za-z0-9]{8,64}$/.test(event.data.sessionId)){showPane('conversation');void openOpenCode(event.data.sessionId);}});
-      controls();activity();
+    function v2CanonicalId(session) {
+      if(!session)return null;
+      if(session.backend==='history' && typeof session.key==='string') {
+        const idx=session.key.indexOf(':');
+        return idx>=0?session.key.slice(idx+1):session.key;
+      }
+      if(isOpenCode(session) && typeof session.id==='string')return session.id;
+      if(isAntigravity(session)) {
+        if(typeof session.executionId==='string' && session.executionId.startsWith('agy-'))return session.executionId;
+        if(typeof session.uuid==='string' && session.uuid)return 'agy-'+session.uuid;
+      }
+      if(typeof session.executionId==='string' && /^(cc-|agy-)/.test(session.executionId))return session.executionId;
+      if(typeof session.uuid==='string' && session.uuid)return 'cc-'+session.uuid;
+      return null;
+    }
+    function postToV2Frame(frameId, msg) {
+      const frame=$(frameId);
+      if(!frame?.getAttribute?.('src'))return;
+      try { frame.contentWindow?.postMessage({schemaVersion:1,...msg}, origin); } catch(_) {}
+    }
+    function syncV2Selection(explicitId=null) {
+      const sid=explicitId || v2CanonicalId(state.session);
+      if(!sid)return;
+      state.v2SelectedId=sid;
+      postToV2Frame('v2-conversation-frame',{type:'v2-active-session',sessionId:sid});
+      postToV2Frame('v2-programs-frame',{type:'v2-active-session',sessionId:sid});
+    }
+    async function selectFromV2(rawId) {
+      if(typeof rawId!=='string' || !rawId.trim())return;
+      const sid=rawId.trim();
+      syncV2Selection(sid);
+      if(/^ses_[A-Za-z0-9]{8,64}$/.test(sid)) {
+        showPane('conversation');
+        void openOpenCode(sid);
+        return;
+      }
+      if(sid.startsWith('agy-')) {
+        showPane('conversation');
+        const bare=sid.slice(4);
+        let row=state.inventory.find(r=>r.executionId===sid || (isAntigravity(r) && r.uuid===bare));
+        if(!row) {
+          try { row=await hostListRow({executionId:sid}); } catch(_) { row=null; }
+        }
+        if(row && state.session?.sessionRef!==row.sessionRef)void browse(row);
+        return;
+      }
+      const uuid=sid.startsWith('cc-')?sid.slice(3):sid;
+      if(CLAUDE_UUID.test(uuid)) {
+        showPane('conversation');
+        void browseUuid(uuid);
+      }
+    }
+    // @beacon[
+    //   id=opc-v2@wireV2Toggles,
+    //   slice_labels=opc-pane,opc-v2,opc-v2-toggle,
+    //   kind=ast,
+    //   comment=Wires the tiny V1/V2 toggles on the Programs and Conversation panes, lazily mounts /v2/?embed=programs and /v2/?embed=conversation iframes, pauses V1 conversation event polling while V2 Conversation shows, and keeps V1's single session selection (including raw Claude UUID to cc- mapping) in lockstep with V2 so Dictation always targets the same conversation.,
+    // ]
+    function wireV2Toggles() {
+      const progToggle=$('v2-programs-toggle'), convToggle=$('v2-conversation-toggle');
+      if(!progToggle && !convToggle)return;
+      const applyMode=(kind, ver, save)=>{
+        const on=ver==='v2';
+        const isProg=kind==='programs';
+        const toggle=isProg?progToggle:convToggle;
+        const container=isProg?doc.querySelector('aside'):$('history');
+        const frameId=isProg?'v2-programs-frame':'v2-conversation-frame';
+        const frame=$(frameId);
+        if(!toggle || !container || !frame)return;
+        if(isProg)state.v2ProgramsOn=on; else state.v2ConversationOn=on;
+        container.classList.toggle('v2-active',on);
+        frame.hidden=!on;
+        for(const b of toggle.querySelectorAll('button[data-v2-ver]')) {
+          b.setAttribute('aria-pressed', String(b.dataset.v2Ver===(on?'v2':'v1')));
+        }
+        if(save) {
+          try { doc.defaultView?.localStorage?.setItem(isProg?'opc_v2_programs':'opc_v2_conversation', on?'v2':'v1'); } catch(_) {}
+        }
+        if(on) {
+          if(!frame.getAttribute('src'))frame.setAttribute('src', `/v2/?embed=${kind}`);
+          postToV2Frame(frameId,{type:'v2-visibility',visible:true});
+          syncV2Selection();
+        } else {
+          postToV2Frame(frameId,{type:'v2-visibility',visible:false});
+          if(!isProg && state.session) { state.nextPoll=0; void poll(); }
+        }
+      };
+      for(const [kind, toggle, key] of [['programs',progToggle,'opc_v2_programs'],['conversation',convToggle,'opc_v2_conversation']]) {
+        if(!toggle)continue;
+        for(const b of toggle.querySelectorAll('button[data-v2-ver]')) {
+          b.onclick=()=>applyMode(kind, b.dataset.v2Ver, true);
+        }
+        let stored='v1';
+        try { stored=doc.defaultView?.localStorage?.getItem(key)==='v2'?'v2':'v1'; } catch(_) {}
+        applyMode(kind, stored, false);
+      }
+      view?.addEventListener?.('message', event=>{
+        if(event.origin!==origin || !event.data || event.data.schemaVersion!==1)return;
+        const pWin=$('v2-programs-frame')?.contentWindow, cWin=$('v2-conversation-frame')?.contentWindow;
+        if(event.source!==pWin && event.source!==cWin)return;
+        if(event.data.type==='v2-ready') {
+          const id=event.data.embed==='programs'?'v2-programs-frame':'v2-conversation-frame';
+          const vis=event.data.embed==='programs'?!!state.v2ProgramsOn:!!state.v2ConversationOn;
+          postToV2Frame(id,{type:'v2-visibility',visible:vis});
+          syncV2Selection(state.v2SelectedId || null);
+        } else if(event.data.type==='v2-select-session' && typeof event.data.sessionId==='string') {
+          void selectFromV2(event.data.sessionId);
+        }
+      });
+    }
+      controls();activity();wireV2Toggles();
       // Clock-only; polling remains independently throttled and pauses when hidden. The call timers
       // repaint their own time cell in place once a second, never the row bodies.
       setInterval(()=>{if(!doc.hidden && !doc.defaultView?.frameElement?.closest?.('[hidden]')){activity();enforceFollow();tickCallTimers();}},1000);

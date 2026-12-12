@@ -255,7 +255,8 @@ CODENOMAD_ORIGINS = ("http://127.0.0.1:9899", "http://localhost:9899")
 CLOUDFLARE_EDGE_HEADERS = ("Cf-Access-Jwt-Assertion", "Cf-Connecting-Ip", "Cf-Ray", "Cf-Warp-Tag-Id")
 # Fixed pages a Cloudflare login's cross-site redirect may land on as a top-level document navigation.
 NAVIGATION_PAGES = frozenset(("", "index.html", "m", "m/", "m.html", "m-programs.html", "sessions",
-                              "sessions.html", "glimpse.html", "tokens", "tokens.html"))
+                              "sessions.html", "glimpse.html", "tokens", "tokens.html", "v2", "v2/"))
+V2_BASE = os.environ.get("OC_MANAGER_V2_BASE", "http://127.0.0.1:9912")
 TOOL_SELECTION_LIMIT = 32 * 1024
 TOOL_UPSTREAM_LIMIT = 16 * 1024 * 1024
 TOOL_PART_LIMIT = 8 * 1024 * 1024
@@ -6106,6 +6107,61 @@ class Handler(BaseHTTPRequestHandler):
         except ReaderError as e:
             return self._json(e.code, {"error": str(e)})
 
+    # ---- Manager App v2 thin reverse proxy (stateless pass-through to 127.0.0.1:9912)
+    # @beacon[
+    #   id=opc-v2@Handler._v2_proxy,
+    #   slice_labels=opc-pane,opc-v2,opc-v2-toggle,
+    #   kind=ast,
+    #   comment=Stateless HTTP reverse-proxy pass-through from V1 (:9911) to V2 (:9912) for /v2/* and /api/v2/* behind V1's _claude_origin auth gate (zero V2 logic in V1; clean 503 JSON when V2 is stopped).,
+    # ]
+    def _v2_proxy(self, parsed):
+        import http.client
+        if self.command not in ("GET", "HEAD"):
+            return self._json(405, {"ok": False, "error": "Manager v2 routes are GET/HEAD only"})
+        try:
+            self._claude_origin(page=(parsed.path in ("/v2", "/v2/")))
+        except ReaderError as e:
+            return self._json(e.code, envelope(status=e.status, error=str(e)))
+        if parsed.path == "/v2":
+            loc = "/v2/" + (f"?{parsed.query}" if parsed.query else "")
+            self.send_response(302)
+            self.send_header("Location", loc)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            self._reply_status, self._reply_bytes = 302, 0
+            return
+        base = urlsplit(getattr(self.server, "v2_base", None) or V2_BASE)
+        target_path = parsed.path + (f"?{parsed.query}" if parsed.query else "")
+        fwd_headers = {}
+        for name in ("Accept", "Accept-Encoding"):
+            val = self.headers.get(name)
+            if val:
+                fwd_headers[name] = val
+        conn = None
+        try:
+            conn = http.client.HTTPConnection(base.hostname or "127.0.0.1", base.port or 9912, timeout=10)
+            conn.request(self.command, target_path, headers=fwd_headers)
+            resp = conn.getresponse()
+            body = b"" if self.command == "HEAD" else resp.read()
+            self.send_response(resp.status)
+            for hdr in ("Content-Type", "Cache-Control", "Content-Encoding", "Vary", "Location", "X-Content-Type-Options"):
+                val = resp.getheader(hdr)
+                if val is not None:
+                    self.send_header(hdr, val)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            if self.command != "HEAD":
+                self.wfile.write(body)
+            self._reply_status, self._reply_bytes = resp.status, len(body)
+        except Exception as e:  # noqa: BLE001
+            self._json(503, {"ok": False, "error": "Manager App v2 unavailable", "detail": str(e)})
+        finally:
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:  # noqa: BLE001
+                    pass
+
     # ---- OpenCode proxy
     def _proxy(self):
         path = self.path[len("/oc"):] or "/"
@@ -6917,12 +6973,14 @@ class Handler(BaseHTTPRequestHandler):
 
     # @beacon[
     #   id=opc-pane@Handler._dispatch,
-    #   slice_labels=opc-pane,opc-runtime-code,
+    #   slice_labels=opc-pane,opc-runtime-code,opc-v2,opc-v2-toggle,
     #   kind=ast,
-    #   comment=Desktop HTTP dispatch sends paths under /oc/ and JSON /api/send through the existing _claude_origin policy before upstream access; HTML routes select the newest compatible published snapshot via _page_source_plan (holding paired C0/N0 with restart-required meta when server Python and browser/NEXUS assets both changed, and honoring compatible materialized ?_c=&_n= iframe pins) and stamp /src/companion/<commit>/ and /src/nexus/<commit>/ via asset_document, exposes startup and additive page_source identity on /api/pane-quiet, routes deliberate Neon and Claude session counts to their read-only census funnels, keeps other specialized routes on their own funnels and keeps the CodeNomad watcher local.,
+    #   comment=Desktop HTTP dispatch sends paths under /oc/, /v2/*, /api/v2/* and JSON /api/send through the existing _claude_origin policy before upstream access; forwards /v2/* and /api/v2/* statelessly via _v2_proxy to 127.0.0.1:9912; HTML routes select the newest compatible published snapshot via _page_source_plan (holding paired C0/N0 with restart-required meta when server Python and browser/NEXUS assets both changed, and honoring compatible materialized ?_c=&_n= iframe pins) and stamp /src/companion/<commit>/ and /src/nexus/<commit>/ via asset_document, exposes startup and additive page_source identity on /api/pane-quiet, routes deliberate Neon and Claude session counts to their read-only census funnels, keeps other specialized routes on their own funnels and keeps the CodeNomad watcher local.,
     # ]
     def _dispatch(self):
         parsed = urlsplit(self.path)
+        if parsed.path == "/v2" or parsed.path.startswith(("/v2/", "/api/v2/")):
+            return self._v2_proxy(parsed)
         if parsed.path.startswith("/api/glimpse/"):
             return self._glimpse_route(parsed.path, parsed.query)
         if parsed.path.startswith("/src/nexus/"):
@@ -7086,6 +7144,8 @@ class Handler(BaseHTTPRequestHandler):
         path = urlsplit(self.path).path
         if self._cloudflare_bound():
             return self._json(403, envelope(status="origin", error="the Cloudflare door grants no cross-origin preflight"))
+        if path == "/v2" or path.startswith(("/v2/", "/api/v2/")):
+            return self._json(403, {"ok": False, "error": "Manager v2 routes grant no cross-origin preflight"})
         if path.startswith(("/api/glimpse/", "/src/nexus/")) or path.lstrip("/") in GLIMPSE_PAGES:
             return self._json(403, {"schemaVersion": 1, "status": "origin", "error": "glimpse grants no cross-origin preflight"})
         if path.startswith("/src/companion/"):

@@ -9,6 +9,7 @@
 <aside aria-label="Session inventory">
 <!-- Each desktop pane opens with its title (sessions.css .pane-title; the editor's two in style.css). -->
 <div class="pane-title">Programs</div>
+<div id="v2-programs-toggle" class="v2-pane-toggle" role="group" aria-label="Programs view version"><button type="button" data-v2-ver="v1" aria-pressed="true" title="Show V1 Programs pane">V1</button><button type="button" data-v2-ver="v2" aria-pressed="false" title="Show V2 Programs pane">V2</button></div>
 <div class="side-top">
 <section id="claude-new-manager-row" class="new-manager" aria-label="Start a new Manager" hidden>
 <div class="new-manager-buttons"><button id="claude-new-manager" title="Start a fresh, named Manager conversation and select it for Send; its default first message goes out as soon as it is ready. The current Manager keeps running untouched.">＋ New Manager</button><button id="claude-new-sub" title="New sub-session of the newest Manager-Session (the next letter): its first message, with room for the reason, then Send starts it">↳ Sub-session</button></div>
@@ -76,10 +77,12 @@
 </div>
 <section id="subagents-block" class="session-children" aria-label="Selected parent subagents" hidden><div id="subagents-list" class="child-list"></div>
 <div class="children-foot"><span id="subagents-status" role="status"></span><button id="subagents-refresh" class="link" title="Refresh subagents: return to the first page and resume automatic discovery" hidden>refresh</button><button id="subagents-more" class="link" disabled hidden>more</button></div></section>
+<iframe id="v2-programs-frame" class="v2-pane-frame" title="Manager App v2 Programs" hidden></iframe>
 </aside>
 <div id="sessions-divider" class="side-divider" role="separator" aria-orientation="vertical" tabindex="0" aria-label="Session list width" title="Drag (or focus and use Left/Right, Home/End) to widen or narrow the session list; remembered in this browser"></div>
 <section id="history" aria-label="Stored conversation">
 <div class="pane-title">Conversation</div>
+<div id="v2-conversation-toggle" class="v2-pane-toggle" role="group" aria-label="Conversation view version"><button type="button" data-v2-ver="v1" aria-pressed="true" title="Show V1 Conversation pane">V1</button><button type="button" data-v2-ver="v2" aria-pressed="false" title="Show V2 Conversation pane">V2</button></div>
 <!-- Only on this page on its own (no editor around it, whose header has the ★ Starred and 📄 View pane toggles): show or hide them. -->
 <div id="history-switch" class="pane-switch">
 <button id="pane-stars" type="button" aria-pressed="false" title="Show or hide ★ Starred, right of the conversation: the messages and tool calls you starred or noted">★ Starred</button>
@@ -134,6 +137,7 @@
 <div class="round-note-actions" role="group" aria-label="Round notes" hidden><button type="button" data-note-fold="collapse" aria-label="Collapse all notes">Collapse all</button><button type="button" data-note-fold="expand" aria-label="Expand all notes">Expand all</button></div>
 <div class="rounds-foot"><button id="history-rounds-seen" type="button" hidden title="Mark every unread round of this conversation read (Undo for 10 seconds)">Mark all read</button><button id="history-rounds-latest" type="button" title="The newest turn, Following">↓ Latest</button></div>
 </div>
+<iframe id="v2-conversation-frame" class="v2-pane-frame" title="Manager App v2 Conversation" hidden></iframe>
 </section>
 <!-- The second desktop host of the ONE #history-rounds element; sessions.js roundsHost moves it here only on a toggle. -->
 <div id="rounds-divider" class="side-divider" role="separator" aria-orientation="vertical" tabindex="0" aria-label="Rounds width" title="Drag (or focus and use Left/Right, Home/End) to widen or narrow Rounds; remembered in this browser"></div>

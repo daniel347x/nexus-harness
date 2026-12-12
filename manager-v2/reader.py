@@ -1,0 +1,540 @@
+"""Sole serialized reader for Manager App v2: single RO SQLite connection + 20-conversation RAM LRU + in-memory Room programs."""
+from __future__ import annotations
+
+import json
+import sqlite3
+import threading
+import zlib
+from collections import OrderedDict
+from pathlib import Path
+from typing import Any, Callable
+
+import db as v2db
+
+DEFAULT_HISTORY_DB = Path.home() / ".local/state/opencode-companion/history/archive.sqlite3"
+DEFAULT_CACHE_MAX = 20
+
+
+def _row_to_turn(row: sqlite3.Row) -> dict[str, Any]:
+    tools = json.loads(row["tools_json"]) if row["tools_json"] else []
+    # Strip native lookup refs from list payloads? No: keep compact ref only server-side, send clean UI fields.
+    public_tools = [
+        {
+            "id": t.get("id"),
+            "name": t.get("name"),
+            "status": t.get("status", "unknown"),
+            "in_preview": t.get("in_preview", ""),
+            "in_bytes": int(t.get("in_bytes") or 0),
+            "out_preview": t.get("out_preview", ""),
+            "out_bytes": int(t.get("out_bytes") or 0),
+            "has_ref": bool(t.get("ref")),
+        }
+        for t in tools
+    ]
+    return {
+        "seq": int(row["seq"]),
+        "native_turn_id": row["native_turn_id"],
+        "role": row["role"],
+        "ts": int(row["ts"]),
+        "text": row["text"] or "",
+        "thinking": v2db.decode_thinking(row["thinking"], row["thinking_z"]),
+        "tools": public_tools,
+        "_raw_tools": tools,
+        "model": row["model"],
+        "input_tokens": row["input_tokens"],
+        "output_tokens": row["output_tokens"],
+        "cache_read_tokens": row["cache_read_tokens"],
+    }
+
+
+def _public_turn(turn: dict[str, Any]) -> dict[str, Any]:
+    return {k: v for k, v in turn.items() if k != "_raw_tools"}
+
+
+# @beacon[
+#   id=opc-v2@V2Reader,
+#   slice_labels=opc-v2,opc-v2-reader,
+#   kind=ast,
+#   comment=Sole serialized reader over v2.sqlite3 (one mode=ro connection guarded by one lock), bounded 20-conversation RAM LRU, and in-memory Room programs snapshot refreshed exclusively via updater notify() with zero reader polling threads.,
+# ]
+class V2Reader:
+    def __init__(
+        self,
+        db_path: Path | str = v2db.DEFAULT_DB_PATH,
+        *,
+        cache_max: int = DEFAULT_CACHE_MAX,
+        history_db_path: Path | str | None = DEFAULT_HISTORY_DB,
+    ) -> None:
+        self.db_path = Path(db_path)
+        self.cache_max = max(1, int(cache_max))
+        self.history_db_path = Path(history_db_path) if history_db_path is not None else None
+
+        self._db_lock = threading.Lock()
+        self._conn: sqlite3.Connection | None = None
+
+        self._cache_lock = threading.Lock()
+        self._cond = threading.Condition(self._cache_lock)
+        self._lru: OrderedDict[str, dict[str, Any]] = OrderedDict()
+
+        # In-memory Room programs snapshot (Room owns program state; never stored in v2.sqlite3).
+        self._programs_list: list[dict[str, Any]] = []
+        self._room_sessions: dict[str, dict[str, Any]] = {}
+        self._programs_rev: int = 0
+        self._programs_payload_cache: dict[str, Any] | None = None
+
+    def close(self) -> None:
+        with self._db_lock:
+            if self._conn is not None:
+                try:
+                    self._conn.close()
+                except sqlite3.Error:
+                    pass
+                self._conn = None
+
+    def _ro_conn(self) -> sqlite3.Connection:
+        if self._conn is None:
+            self._conn = v2db.open_ro(self.db_path)
+        return self._conn
+
+    def notify(
+        self,
+        changed_seqs: dict[str, int] | set[str],
+        *,
+        programs_snapshot: list[dict[str, Any]] | None = None,
+        room_sessions: dict[str, dict[str, Any]] | None = None,
+    ) -> None:
+        """Called by V2Updater after a commit to mark cached conversations dirty and refresh RAM programs."""
+        seq_map = changed_seqs if isinstance(changed_seqs, dict) else {sid: 0 for sid in changed_seqs}
+        with self._cond:
+            for sid, min_seq in seq_map.items():
+                entry = self._lru.get(sid)
+                if entry is not None:
+                    prev_dirty = entry.get("dirty_from_seq")
+                    entry["dirty"] = True
+                    entry["dirty_from_seq"] = min_seq if prev_dirty is None else min(prev_dirty, min_seq)
+            if programs_snapshot is not None:
+                self._programs_list = programs_snapshot
+            if room_sessions is not None:
+                self._room_sessions = room_sessions
+            if programs_snapshot is not None or room_sessions is not None or seq_map:
+                self._programs_rev += 1
+                self._programs_payload_cache = None
+            self._cond.notify_all()
+
+    def cache_stats(self) -> dict[str, Any]:
+        with self._cache_lock:
+            return {
+                "cache_sessions": len(self._lru),
+                "cache_max": self.cache_max,
+                "programs_count": len(self._programs_list),
+                "room_sessions_count": len(self._room_sessions),
+                "programs_rev": self._programs_rev,
+            }
+
+    def db_counts(self) -> dict[str, int]:
+        if not self.db_path.is_file():
+            return {"session_count": 0, "turn_count": 0, "db_bytes": 0}
+        with self._db_lock:
+            con = self._ro_conn()
+            s_cnt = int(con.execute("SELECT COUNT(*) FROM sessions").fetchone()[0])
+            t_cnt = int(con.execute("SELECT COUNT(*) FROM turns").fetchone()[0])
+        size = self.db_path.stat().st_size if self.db_path.is_file() else 0
+        wal = Path(str(self.db_path) + "-wal")
+        if wal.is_file():
+            size += wal.stat().st_size
+        return {"session_count": s_cnt, "turn_count": t_cnt, "db_bytes": size}
+
+    def get_programs(self) -> dict[str, Any]:
+        """Return programs accordion + recent/freestanding sessions directly from RAM snapshot."""
+        with self._cache_lock:
+            if self._programs_payload_cache is not None:
+                return self._programs_payload_cache
+            programs_copy = [dict(p) for p in self._programs_list]
+            room_sess_copy = {k: dict(v) for k, v in self._room_sessions.items()}
+            rev = self._programs_rev
+
+        # Merge recent sessions known in v2.sqlite3 so standalone/unmanaged sessions also appear.
+        db_sessions: list[dict[str, Any]] = []
+        if self.db_path.is_file():
+            with self._db_lock:
+                con = self._ro_conn()
+                rows = con.execute(
+                    "SELECT id, runtime, program, role, kind, socket, parent_id, title, state, model, "
+                    "created_at, updated_at, turn_count, rev FROM sessions ORDER BY updated_at DESC LIMIT 300"
+                ).fetchall()
+                db_sessions = [dict(r) for r in rows]
+
+        merged_sessions: dict[str, dict[str, Any]] = {}
+        for sid, rs in room_sess_copy.items():
+            merged_sessions[sid] = {
+                "id": sid,
+                "runtime": rs.get("runtime", "claude"),
+                "program": rs.get("program"),
+                "role": rs.get("role"),
+                "kind": rs.get("kind"),
+                "socket": rs.get("socket"),
+                "parent_id": rs.get("parent"),
+                "title": rs.get("title") or sid,
+                "state": rs.get("state") or "unknown",
+                "model": None,
+                "updated_at": int(rs.get("updated_at") or 0),
+                "turn_count": 0,
+                "turn_live": bool(rs.get("turn_live")),
+                "in_v2": False,
+            }
+        for ds in db_sessions:
+            sid = ds["id"]
+            if sid in merged_sessions:
+                m = merged_sessions[sid]
+                m["turn_count"] = int(ds.get("turn_count") or 0)
+                m["model"] = ds.get("model") or m.get("model")
+                m["updated_at"] = max(int(m["updated_at"] or 0), int(ds.get("updated_at") or 0))
+                if not m.get("title") or m["title"] == sid:
+                    m["title"] = ds.get("title") or sid
+                if not m.get("program"):
+                    m["program"] = ds.get("program")
+                if not m.get("role"):
+                    m["role"] = ds.get("role")
+                if not m.get("state") or m["state"] == "unknown":
+                    m["state"] = ds.get("state") or m["state"]
+                m["in_v2"] = True
+            else:
+                merged_sessions[sid] = {
+                    "id": sid,
+                    "runtime": ds.get("runtime", "claude"),
+                    "program": ds.get("program"),
+                    "role": ds.get("role"),
+                    "kind": ds.get("kind"),
+                    "socket": ds.get("socket"),
+                    "parent_id": ds.get("parent_id"),
+                    "title": ds.get("title") or sid,
+                    "state": ds.get("state") or "unknown",
+                    "model": ds.get("model"),
+                    "updated_at": int(ds.get("updated_at") or 0),
+                    "turn_count": int(ds.get("turn_count") or 0),
+                    "turn_live": False,
+                    "in_v2": True,
+                }
+
+        by_program: dict[str, list[dict[str, Any]]] = {}
+        freestanding: list[dict[str, Any]] = []
+        for sess in merged_sessions.values():
+            prog = sess.get("program")
+            if prog:
+                by_program.setdefault(prog, []).append(sess)
+            else:
+                freestanding.append(sess)
+
+        for slist in by_program.values():
+            slist.sort(key=lambda x: (x.get("state") != "open", -(x.get("updated_at") or 0), x["id"]))
+        freestanding.sort(key=lambda x: (x.get("state") != "open", -(x.get("updated_at") or 0), x["id"]))
+
+        prog_map: dict[str, dict[str, Any]] = {}
+        for p in programs_copy:
+            h = p.get("handle")
+            if not h:
+                continue
+            slist = by_program.get(h, [])
+            max_upd = max([int(p.get("updated_at") or 0)] + [int(s.get("updated_at") or 0) for s in slist])
+            p["sessions"] = slist
+            p["updated_at"] = max_upd
+            p["open_count"] = max(int(p.get("open_count") or 0), sum(1 for s in slist if s.get("state") == "open"))
+            p["session_count"] = max(int(p.get("session_count") or 0), len(slist))
+            prog_map[h] = p
+
+        # Include any programs discovered on sessions even if absent from Room's top-200 list.
+        for h, slist in by_program.items():
+            if h not in prog_map:
+                prog_map[h] = {
+                    "handle": h,
+                    "name": h,
+                    "kind": None,
+                    "status": "running" if any(s.get("state") == "open" for s in slist) else "unknown",
+                    "conductor_id": None,
+                    "conductor_n": None,
+                    "conductor_state": None,
+                    "open_count": sum(1 for s in slist if s.get("state") == "open"),
+                    "session_count": len(slist),
+                    "updated_at": max((int(s.get("updated_at") or 0) for s in slist), default=0),
+                    "sessions": slist,
+                }
+
+        programs_out = sorted(
+            prog_map.values(),
+            key=lambda p: (
+                p.get("status") != "running",
+                -(int(p.get("open_count") or 0) > 0),
+                -(int(p.get("updated_at") or 0)),
+                str(p.get("handle") or ""),
+            ),
+        )
+        payload = {
+            "ok": True,
+            "rev": rev,
+            "programs": programs_out,
+            "recent": freestanding[:150],
+        }
+        with self._cache_lock:
+            if self._programs_rev == rev:
+                self._programs_payload_cache = payload
+        return payload
+
+    def _load_or_refresh_entry(
+        self,
+        sid: str,
+        *,
+        on_demand_ingest: Callable[[str], bool] | None = None,
+    ) -> dict[str, Any] | None:
+        with self._cache_lock:
+            cached = self._lru.get(sid)
+            if cached is not None:
+                self._lru.move_to_end(sid)
+                if not cached.get("dirty"):
+                    return cached
+                dirty_from = int(cached.get("dirty_from_seq") or 0)
+                existing_turns = list(cached["turns"])
+            else:
+                dirty_from = 0
+                existing_turns = []
+
+        # Single serialized DB read.
+        meta_row = None
+        new_turn_rows: list[sqlite3.Row] = []
+        if self.db_path.is_file():
+            with self._db_lock:
+                con = self._ro_conn()
+                meta_row = con.execute("SELECT * FROM sessions WHERE id = ?", (sid,)).fetchone()
+                if meta_row is not None:
+                    new_turn_rows = con.execute(
+                        "SELECT seq, native_turn_id, role, ts, text, thinking, thinking_z, tools_json, "
+                        "model, input_tokens, output_tokens, cache_read_tokens "
+                        "FROM turns WHERE session_id = ? AND seq >= ? ORDER BY seq ASC",
+                        (sid, dirty_from),
+                    ).fetchall()
+
+        if meta_row is None and on_demand_ingest is not None:
+            if on_demand_ingest(sid):
+                with self._db_lock:
+                    con = self._ro_conn()
+                    meta_row = con.execute("SELECT * FROM sessions WHERE id = ?", (sid,)).fetchone()
+                    if meta_row is not None:
+                        dirty_from = 0
+                        existing_turns = []
+                        new_turn_rows = con.execute(
+                            "SELECT seq, native_turn_id, role, ts, text, thinking, thinking_z, tools_json, "
+                            "model, input_tokens, output_tokens, cache_read_tokens "
+                            "FROM turns WHERE session_id = ? ORDER BY seq ASC",
+                            (sid,),
+                        ).fetchall()
+
+        if meta_row is None:
+            # Optional read-only fallback to History archive if live native store is gone.
+            return self._read_history_fallback(sid)
+
+        meta = dict(meta_row)
+        # Overlay freshest Room metadata from RAM if available.
+        with self._cache_lock:
+            rm = self._room_sessions.get(sid)
+            if rm:
+                for key in ("program", "role", "kind", "socket", "state", "title"):
+                    if rm.get(key) and not meta.get(key):
+                        meta[key] = rm[key]
+                if rm.get("state"):
+                    meta["state"] = rm["state"]
+
+        # Merge incrementally fetched turns onto existing RAM turn list.
+        if dirty_from == 0 or not existing_turns:
+            merged_turns = [_row_to_turn(r) for r in new_turn_rows]
+        else:
+            prefix = [t for t in existing_turns if t["seq"] < dirty_from]
+            merged_turns = prefix + [_row_to_turn(r) for r in new_turn_rows]
+
+        entry = {
+            "meta": meta,
+            "rev": int(meta["rev"]),
+            "turns": merged_turns,
+            "dirty": False,
+            "dirty_from_seq": None,
+            "source": "v2",
+        }
+        with self._cache_lock:
+            self._lru[sid] = entry
+            self._lru.move_to_end(sid)
+            while len(self._lru) > self.cache_max:
+                self._lru.popitem(last=False)
+        return entry
+
+    def _read_history_fallback(self, sid: str) -> dict[str, Any] | None:
+        if self.history_db_path is None or not self.history_db_path.is_file():
+            return None
+        con: sqlite3.Connection | None = None
+        try:
+            con = sqlite3.connect(f"file:{self.history_db_path}?mode=ro", uri=True)
+            con.row_factory = sqlite3.Row
+            con.execute("PRAGMA busy_timeout=2000")
+            srow = con.execute(
+                "SELECT key, id, backend, title, program_core, role, socket, created_at, last_at, turns "
+                "FROM sessions WHERE id = ? ORDER BY last_at DESC LIMIT 1",
+                (sid,),
+            ).fetchone()
+            if srow is None:
+                return None
+            brow = con.execute("SELECT body FROM bodies WHERE key = ?", (srow["key"],)).fetchone()
+            turns_out: list[dict[str, Any]] = []
+            if brow is not None and brow["body"]:
+                payload = json.loads(zlib.decompress(brow["body"]).decode("utf-8", errors="replace"))
+                raw_turns = payload.get("turns") if isinstance(payload, dict) else (payload if isinstance(payload, list) else [])
+                for idx, rt in enumerate(raw_turns or []):
+                    if not isinstance(rt, dict):
+                        continue
+                    role = rt.get("role") if rt.get("role") in ("user", "assistant", "system") else "assistant"
+                    tools_raw = rt.get("tools") or []
+                    pub_tools = [
+                        {
+                            "id": str(t.get("id") or f"hist-{idx}-{ti}"),
+                            "name": str(t.get("name") or "tool"),
+                            "status": str(t.get("status") or "ok"),
+                            "in_preview": str(t.get("preview") or ""),
+                            "in_bytes": len(str(t.get("preview") or "")),
+                            "out_preview": "",
+                            "out_bytes": 0,
+                            "has_ref": False,
+                        }
+                        for ti, t in enumerate(tools_raw)
+                        if isinstance(t, dict)
+                    ]
+                    turns_out.append({
+                        "seq": idx,
+                        "native_turn_id": f"hist-{idx}",
+                        "role": role,
+                        "ts": int(rt.get("ts") or rt.get("time") or srow["last_at"] or 0),
+                        "text": str(rt.get("text") or ""),
+                        "thinking": None,
+                        "tools": pub_tools,
+                        "_raw_tools": [],
+                        "model": rt.get("model"),
+                        "input_tokens": None,
+                        "output_tokens": None,
+                        "cache_read_tokens": None,
+                    })
+            meta = {
+                "id": sid,
+                "runtime": srow["backend"],
+                "native_id": sid,
+                "source_path": None,
+                "program": f"[ap:{srow['program_core']}]" if srow["program_core"] else None,
+                "role": srow["role"],
+                "kind": "history",
+                "socket": srow["socket"],
+                "parent_id": None,
+                "title": srow["title"] or sid,
+                "state": "archived",
+                "model": None,
+                "created_at": int(srow["created_at"] or 0),
+                "updated_at": int(srow["last_at"] or 0),
+                "turn_count": len(turns_out),
+                "rev": 1,
+                "from_history_fallback": True,
+            }
+            return {"meta": meta, "rev": 1, "turns": turns_out, "dirty": False, "dirty_from_seq": None, "source": "history"}
+        except (sqlite3.Error, zlib.error, ValueError, OSError):
+            return None
+        finally:
+            if con is not None:
+                con.close()
+
+    def get_session(
+        self,
+        raw_id: str,
+        *,
+        on_demand_ingest: Callable[[str], bool] | None = None,
+    ) -> dict[str, Any] | None:
+        sid = v2db.extract_session_id(raw_id)
+        if not sid:
+            return None
+        entry = self._load_or_refresh_entry(sid, on_demand_ingest=on_demand_ingest)
+        if entry is None:
+            return None
+        return {"ok": True, "session": entry["meta"], "rev": entry["rev"], "turn_count": len(entry["turns"]), "source": entry["source"]}
+
+    def get_turns(
+        self,
+        raw_id: str,
+        *,
+        after_seq: int = -1,
+        rev: int = 0,
+        limit: int = 500,
+        wait_s: float = 0.0,
+        on_demand_ingest: Callable[[str], bool] | None = None,
+    ) -> dict[str, Any] | None:
+        sid = v2db.extract_session_id(raw_id)
+        if not sid:
+            return None
+        entry = self._load_or_refresh_entry(sid, on_demand_ingest=on_demand_ingest)
+        if entry is None:
+            return None
+
+        # Fast-path: client already holds current revision and tail seq; optionally wait briefly for notify().
+        last_seq = entry["turns"][-1]["seq"] if entry["turns"] else -1
+        if rev > 0 and entry["rev"] == rev and after_seq >= last_seq:
+            if wait_s > 0 and entry["source"] == "v2":
+                capped = min(float(wait_s), 15.0)
+                with self._cond:
+                    cached = self._lru.get(sid)
+                    if cached is not None and not cached.get("dirty") and cached["rev"] == rev:
+                        self._cond.wait(timeout=capped)
+                entry = self._load_or_refresh_entry(sid)
+                if entry is None:
+                    return None
+                last_seq = entry["turns"][-1]["seq"] if entry["turns"] else -1
+            if entry["rev"] == rev and after_seq >= last_seq:
+                return {
+                    "ok": True,
+                    "changed": False,
+                    "session_id": sid,
+                    "rev": entry["rev"],
+                    "turn_count": len(entry["turns"]),
+                    "turns": [],
+                    "has_more": False,
+                }
+
+        # When rev advanced while after_seq is already near tail, include the last few turns so in-place settlements
+        # (streaming assistant text or newly attached tool_result previews) update cleanly on the client!
+        effective_after = after_seq
+        if rev > 0 and entry["rev"] != rev and after_seq >= 0:
+            effective_after = max(-1, after_seq - 6)
+
+        limit = max(1, min(int(limit), 2000))
+        sliced = [t for t in entry["turns"] if t["seq"] > effective_after]
+        has_more = len(sliced) > limit
+        page = [_public_turn(t) for t in sliced[:limit]]
+        return {
+            "ok": True,
+            "changed": True,
+            "session_id": sid,
+            "session": entry["meta"],
+            "rev": entry["rev"],
+            "turn_count": len(entry["turns"]),
+            "turns": page,
+            "has_more": has_more,
+            "source": entry["source"],
+        }
+
+    def get_tool_ref(
+        self,
+        raw_id: str,
+        call_id: str,
+        *,
+        on_demand_ingest: Callable[[str], bool] | None = None,
+    ) -> tuple[dict[str, Any], dict[str, Any]] | None:
+        sid = v2db.extract_session_id(raw_id)
+        if not sid or not call_id:
+            return None
+        entry = self._load_or_refresh_entry(sid, on_demand_ingest=on_demand_ingest)
+        if entry is None:
+            return None
+        for turn in reversed(entry["turns"]):
+            for raw_tool in turn.get("_raw_tools") or []:
+                if raw_tool.get("id") == call_id:
+                    return entry["meta"], raw_tool
+        return None
