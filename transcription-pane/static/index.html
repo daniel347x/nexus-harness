@@ -2,6 +2,7 @@
 <html lang="en">
 <head>
   <meta charset="utf-8">
+<script src="app-metadata.js"></script>
     <title>🎙️ Manager App · OpenCode / Claude</title>
   <link rel="stylesheet" href="style.css">
   <link rel="stylesheet" href="model-picker.css">
@@ -45,8 +46,7 @@
       <button type="button" class="mini" data-pane-toggle="tool" aria-pressed="true" title="Show or hide the tool column (the selected call stays held)">⚙ Tool</button>
       <button type="button" class="mini" data-pane-toggle="sidebar" aria-pressed="true" title="Show or hide the Programs pane: programs and Manager sessions">☰ Programs</button>
       <button type="button" class="mini" data-pane-toggle="conversation" aria-pressed="true" title="Show or hide the conversation column">💬 Conversation</button>
-      <button type="button" class="mini" data-pane-toggle="rounds" aria-pressed="false" title="Show or hide Rounds beside the conversation: the pill's same list, kept open while you jump">🔔 Rounds</button>
-      <button type="button" class="mini" data-pane-toggle="stars" aria-pressed="false" title="Show or hide ★ Starred, right of the conversation: the messages and tool calls you starred or noted (This conversation · This program · All). Hidden, it keeps its place">★ Starred</button>
+      <button type="button" class="mini" data-pane-toggle="rounds" aria-pressed="false" title="Show or hide unified Rounds &amp; Starred pane beside the conversation (This conversation · All · tags · notes · Desk decisions)">🔔 Rounds</button>
       <button type="button" class="mini" data-pane-toggle="view" aria-pressed="false" title="Show or hide View, at the right: a NEXUS Dock, slice group or node, rendered as the Workflowy extension's dock renders it, with its history. A handle clicked anywhere in the Manager App opens it">📄 View</button>
       <!-- 📊 Tokens (app.js tokensDock; not one of paneToggles' seven, so it works in either mode): shows or hides the Tokens band
            docked across the bottom under every pane (#tokens-dock below). It changes no pane, draft or target. -->
@@ -352,9 +352,11 @@
     <iframe id="tokens-frame" title="Tokens: where every subscription's tokens go"></iframe>
   </section>
 
+  <link rel="stylesheet" href="/view-frame.css">
+  <template data-opc-defer>
   <script src="titlebar-item.js"></script>
   <script src="page-source.js"></script>
-  <link rel="stylesheet" href="/view-frame.css"><script src="/view-frame.js"></script>
+  <script src="/view-frame.js"></script>
   <script src="refine-defaults.js"></script>
   <script src="refine-core.js"></script>
   <script src="structure-pass.js"></script>
@@ -404,5 +406,6 @@
   <script src="running-gauges.js"></script>
   <script src="program-shape.js"></script>
   <script src="running-strip.js"></script>
+  </template>
 </body>
 </html>

@@ -48,7 +48,7 @@ TAP_DAY = re.compile(r"openai-usage-(\d{4}-\d{2}-\d{2})\.jsonl")
 
 # @beacon[
 #   id=usage-db-sources@tap_files,
-#   slice_labels=opc-basic,opc-stores,
+#   slice_labels=opc-basic,opc-stores,opc-usage-store,
 #   kind=ast,
 #   comment=The shared newest-first inventory of UTC day tap files and the single transition file; an explicit file path remains exact.,
 # ]
@@ -74,7 +74,7 @@ def tap_files(path=TAP):
 
 # @beacon[
 #   id=usage-db-sources@retire_tap_files,
-#   slice_labels=opc-basic,opc-stores,
+#   slice_labels=opc-basic,opc-stores,opc-usage-store,
 #   kind=ast,
 #   comment=After committed ingest, removes day files at least seven UTC days old only when the stored offset is at EOF on the same inode and the file has not changed for 24 hours.,
 # ]
@@ -107,7 +107,7 @@ def retire_tap_files(db, path=TAP, *, now=None):
 
 # @beacon[
 #   id=usage-db-sources@retire_legacy_tap,
-#   slice_labels=opc-basic,opc-stores,
+#   slice_labels=opc-basic,opc-stores,opc-usage-store,
 #   kind=ast,
 #   comment=The explicit activation command after old proxy writers drain: ingests the single tap to its end, commits its offset and deletes only a fully drained file; a partial tail or late append waits for another run.,
 # ]
@@ -335,7 +335,7 @@ def role(session, conductor=False, forked=False, forked_by=0, row=None):
 
 # @beacon[
 #   id=usage-db-sources@classify_sessions,
-#   slice_labels=opc-basic,opc-data-map,
+#   slice_labels=opc-basic,opc-data-map,opc-usage-store,
 #   kind=ast,
 #   comment=Classify OpenCode Claude and additive native telemetry sessions through Meta's one ownership and role ladder; honor birth-stamped accounting_owner (and helper/subagent parent-lane inheritance) for non-program lanes ('lane:<owner>') with display names from config/standing_roles.toml without re-attributing past rows on registry edits. Pre-cutover standing base fork and Manager-job rows stay unchanged. The ledger seat role projects from the sole config/stamp_rows.json registry (launch-stamp rows and legacy seat-role aliases), never a second table.,
 # ]
@@ -520,7 +520,7 @@ def _stamp_columns(stamp):
 
 # @beacon[
 #   id=usage-db-sources@ingest_opencode,
-#   slice_labels=opc-basic,opc-stores,
+#   slice_labels=opc-basic,opc-stores,opc-usage-store,
 #   kind=ast,
 #   comment=Continues the creation-time cursor across gaps and revisits unsettled calls, counting replays skipped before each session's fold mark. Reads inline and split parts, excludes fork copies and projects native failure clocks and unscoped authorization without assigning a saved login.,
 # ]
@@ -629,7 +629,7 @@ def ingest_opencode(db, source, since, until):
 
 # @beacon[
 #   id=usage-db-sources@ingest_tap,
-#   slice_labels=opc-basic,
+#   slice_labels=opc-basic,opc-usage-store,
 #   kind=ast,
 #   comment=Streams every UTC day tap file and the transition file from its own persisted byte offset, preserving session fold marks and counting skipped replays. Rechecks exact native matches across days; committed offsets authorize the build's seven-day deletion and the explicit single-file retirement.,
 # ]
@@ -780,7 +780,7 @@ def _billing_records(root, since, until, sessions):
 
 # @beacon[
 #   id=usage-db-sources@ingest_billing,
-#   slice_labels=opc-basic,
+#   slice_labels=opc-basic,opc-usage-store,opc-provider-billing,
 #   kind=ast,
 #   comment=Keeps legacy last-attempt billing attribution and separately projects qualified GPT success from an unambiguous OAuth sample. Never treats a sample as ownership of a failed request.,
 # ]

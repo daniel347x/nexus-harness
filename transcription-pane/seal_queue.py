@@ -276,8 +276,10 @@ class SealQueue:
             if self._store is not None:
                 data = ProgRecords.seal_queue_status(self._store)
             else:
-                with Store.reader() as reader:
-                    data = ProgRecords.seal_queue_status(reader)
+                import pane_room
+                with pane_room.SQLITE_READ_LOCK:
+                    with Store.reader() as reader:
+                        data = ProgRecords.seal_queue_status(reader)
         return {'paused': data['paused'], 'entries': data['entries'], 'as_of': self.clock()}
 
     def _entry(self, core, action, via, *, outcome=None, clear_star=False, batch=None):

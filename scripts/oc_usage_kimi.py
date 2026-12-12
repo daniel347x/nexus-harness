@@ -199,7 +199,7 @@ def render_kimi(reading: dict) -> list[str]:
 
 # @beacon[
 #   id=oc-usage-kimi@kimi_usage,
-#   slice_labels=opc-basic,
+#   slice_labels=opc-basic,opc-provider-billing,
 #   kind=ast,
 #   comment=Read Kimi Code /coding/v1/usages through an active or credential_id-selected OpenCode key with an honest harness User-Agent; emit locked ratio windows and the separate Extra Usage wallet, retaining identity-matched stale/rate-limited state without exposing keys.,
 # ]
@@ -209,16 +209,10 @@ def kimi_usage(**kwargs: Any) -> dict:
 
 api.register_provider({
     "id": "kimi",
-    "integration_id": "kimi-code-plan-global",
     "url": KIMI_USAGE_URL,
     "headers": lambda key: {"Authorization": f"Bearer {key}", "Accept": "application/json", "User-Agent": USER_AGENT},
     "parse": parse_kimi,
     "render": render_kimi,
     "source": "coding/v1/usages · OpenCode saved credential",
     "cache": "kimi-usage",
-    "capabilities": {
-        "quota_kind": "both", "read_usage": True, "renew": "none", "switch_modes": [],
-        "running_account_semantics": "unknown", "switch_spends_quota": None, "at_limit": "stop",
-        "concurrency_limit": 4, "model_families": ["kimi-code-plan-global/"],
-    },
 })

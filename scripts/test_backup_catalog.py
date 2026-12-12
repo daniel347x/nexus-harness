@@ -154,11 +154,11 @@ def test_real_config_v2_schema_and_groups(tmp_path):
 
 def test_assets_for_tier_selection(tmp_path):
     cat = bc.load_catalog(REAL_CONFIG_PATH, decisions_dir=tmp_path / "empty-decisions")
-    assert [a.group for a in bc.assets_for_tier(cat, "15m")] == ["A", "N", "B", "C", "D"]
+    assert [a.group for a in bc.assets_for_tier(cat, "15m")] == ["A", "N", "B", "C", "D", "V"]
     assert [a.group for a in bc.assets_for_tier(cat, "1h")] == ["G"]
     assert [a.group for a in bc.assets_for_tier(cat, "6h")] == ["E", "F"]
     assert [a.group for a in bc.assets_for_tier(cat, "daily")] == [
-        "A", "N", "B", "C", "D", "H", "I", "J", "K", "L", "M", "S",
+        "A", "N", "B", "C", "D", "H", "I", "J", "K", "L", "M", "S", "V",
     ]
     assert bc.assets_for_tier(cat, "nonexistent") == []
 

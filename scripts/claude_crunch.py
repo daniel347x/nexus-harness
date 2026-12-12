@@ -52,7 +52,7 @@ def policy() -> dict:
 #   id=claude-crunch@ladders,
 #   slice_labels=opc-boom,opc-allocator,
 #   kind=ast,
-#   comment=The seat ladders as the crunch file has them: each role ladder its seat_ladders names loses the page's three tiers and takes the file's, keeping the page ladder's other keys (its company_facing order); every other ladder, and the whole mapping when it names none, is as read.,
+#   comment=The seat ladders as the crunch file has them: each role ladder its seat_ladders names loses the page's three tiers and takes the file's (including Neon boom rungs when listed), keeping the page ladder's other keys (its company_facing order); every other ladder, and the whole mapping when it names none, is as read.,
 # ]
 def ladders(page: dict | None) -> dict:
     """The `seat_ladders` mapping with each ladder the crunch file names replaced: its three tiers are the file's

@@ -167,7 +167,7 @@ def nested_roots(records, root_id, seals_dock):
 
 
 async def quiet(wf, core, note):
-    rows = await seal.registry_history(wf, status.unescape(note))
+    rows = await seal.registry_history(wf, program_handle(core))
     clear, _, blockers = await asyncio.to_thread(seal.quiescence, rows, program_handle(core))
     if not clear:
         raise Hold("; ".join(blockers))

@@ -40,7 +40,7 @@ into a request thread.
 | `dirname(archive_path)/history.log` | Shared child/sweep diagnostics; existing `DiagnosticLog` bounds writes to 4 MiB, keeping about 2 MiB of recent tail on overflow |
 | `dirname(archive_path)/history-operations.log` | Permanent restore/prune/backfill receipts from `history_log`; never rotated or selected by plan retention |
 | `dirname(archive_path)/history-operations-legacy.log.gz` | Original mixed log preserved by `preserve_history_log`; durable evidence, not a cleanup candidate |
-| `dirname(archive_path)/prune-plan-<UTC>.json` | Each real/dry trim run's unchanged plan; its writer keeps newest `trim_plans_keep` only once `retention_rules_enabled` is on, subject to reported errors/overlap; count is not a byte bound |
+| `dirname(archive_path)/prune-plan-<UTC>.json` | Each real/dry trim run's unchanged plan; with `trim_enabled` on and `trim_plans_keep` set, its writer keeps the newest count independently of `retention_rules_enabled`, subject to reported errors/overlap; count is not a byte bound |
 | `lock_dir/history-run.lock` | WSL `flock` compatibility fence: legacy binaries hold it exclusively; new captures, maintenance and session publications hold it shared. Separate admission and publication locks are described below |
 
 The Manager Library (`library_dir`) holds `history/`, `item-favorites/`
@@ -116,6 +116,7 @@ bash scripts/oc.sh history prune --dry-run
 bash scripts/oc.sh history prune
 bash scripts/oc.sh history prune --key antigravity:agy-UUID [--now] [--dry-run]
 bash scripts/oc.sh history prune --key antigravity-native:UUID [--now] [--dry-run]
+bash scripts/oc.sh history host-prune [--dry-run] [--wait] [--limit N]
 bash scripts/oc.sh history restore opencode:ses_ID
 bash scripts/oc.sh history restore claude:cc-UUID
 bash scripts/oc.sh history junk
@@ -131,9 +132,15 @@ when its run has failures. Settings problems are reported by `status`, not
 used to refuse work.
 
 `capture` is `archive` with no idle filter: every conversation changed since its
-last capture, open ones included, and nothing else (no seal backfill, image
-export, trim or `last_sweep_at`). It prints one bounded `history capture {…}`
-line. A half-written last line is a recorded skip (`incomplete`) that the next
+last capture, open ones included, with no seal backfill, image export, full
+`history_trim` pass or `last_sweep_at`. When `trim_enabled` is true, after
+releasing the capture lock `capture` runs the bounded, non-blocking
+`history_host_prune` pass (`scripts/history_host_prune.py`) to forget closed,
+compact-History-verified Neon executions (relaxing R2's whole-life hold past
+usage-ingest grace), missing-raw Claude orphans, plain sealed Claude sessions
+and freestanding closed Claude workers/helpers via `Host.forget` /
+`Host.forget_neon` after writing and verifying each full original (never
+touching open sessions). It prints one bounded `history capture {…}` line. A half-written last line is a recorded skip (`incomplete`) that the next
 run takes; the same transcript still torn and unchanged at the next run, or torn
 for an hour, fails the run. A conversation its owner deleted after the run listed
 it (a fresh OpenCode 404, a vanished transcript) is recorded as `gone`. An
@@ -182,8 +189,9 @@ writes nothing. First used for the 2026-11-23 deletion of the WSL home.
 `history prune --dry-run` prints a grouped account for Dan: the programs and
 conversations that would go, estimated bytes in each store, and the first rule
 that keeps everything else. Every row is in `prune-plan-<UTC stamp>.json` beside
-the archive. The dry run writes that plan and, only with `retention_rules_enabled`
-on, can remove older matching plans through the same sole writer; it is not a
+the archive. The dry run writes that plan and, with `trim_enabled` on and
+`trim_plans_keep` set, can remove older matching plans through the same sole
+writer independently of `retention_rules_enabled`; it is not a
 read-only live probe. It never changes live conversations, archive, export, seal
 or pin. OpenCode bytes are the archive's `raw_bytes` (message JSON,
 not measured database pages); Claude estimates count transcripts, subagent and
@@ -535,10 +543,10 @@ keeps the first-backfill marker pending even when some cores were discovered;
 The sweep CLI prints a small acknowledgement: counts, bounded reason/id failure
 samples and the plan path, never the full plan or growing detail collections.
 Its full return, `meta.last_sweep` and full-result exit decision stay unchanged.
-This projection and existing diagnostic bounding do not wait for the new plan
-switch. Permanent receipts and preserved legacy gzip are never cleanup candidates.
-Only NEW destructive plan-count retention waits for Dan: `retention_rules_enabled`
-ships false, with `trim_plans_keep` 3. Errors or overlapping passes can leave
+This projection and existing diagnostic bounding remain active independently.
+Permanent receipts and preserved legacy gzip are never cleanup candidates.
+Plan-count retention runs with `trim_enabled` on and `trim_plans_keep` set
+(default 3), independently of `retention_rules_enabled`. Errors or overlapping passes can leave
 surplus; the next successful quiescent writer converges, without bounding growing
 plan bytes (later W3-U4/U5 work). No end-of-command rotator or new restart is added.
 
@@ -575,8 +583,8 @@ types use their defaults and are listed once by `history status`.
 | `trim_enabled` | `false` shipped; the repository config sets `true` (Dan's automatic-trim switch) |
 | `measure_dir` | `~/.local/state/opencode-companion/archive/measure`: `archive measure` result files only; override this too in measurement tests |
 | `measure_keep` | 30 measurement results, newest by filename (below 1 keeps 1); no source retention effect |
-| `retention_rules_enabled` | `false`: Dan's switch for NEW plan deletion only; diagnostics and the small sweep acknowledgement remain active independently |
-| `trim_plans_keep` | 3 newest exact-name plans once enabled (below 1 keeps 1); own pass protected, errors/overlap may leave surplus; count does not bound bytes |
+| `retention_rules_enabled` | `false`; does not gate plan-file rotation, diagnostics or the small sweep acknowledgement |
+| `trim_plans_keep` | 3 newest exact-name plans with `trim_enabled` on and this count set (below 1 keeps 1); own pass protected, errors/overlap may leave surplus; count does not bound bytes |
 | `seals_dock` | `28738ef5-…`: the local Dock 🔒 Seals of archived programs (under ARCHIVES in Manager Sessions), where `oc.sh seal` puts the seal note of a Workflowy-archived root |
 | `seal_board` | `[ap:QHUADA]`: the Board whose row a full program loses when it is sealed from the Manager App |
 

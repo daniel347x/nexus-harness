@@ -1,0 +1,143 @@
+{
+  "schema": "transport-routes/1",
+  "proxy_origin": "http://127.0.0.1:4097",
+  "proxy_hosts": ["127.0.0.1", "localhost"],
+  "proxy_port": 4097,
+  "default_timeout_ms": 3600000,
+  "default_upstream": {
+    "route_id": "anthropic",
+    "provider_id": "anthropic",
+    "upstream_base": "https://api.anthropic.com"
+  },
+  "retry_defaults": {
+    "enabled": true,
+    "max_retries": 10,
+    "initial_s": 5.0,
+    "factor": 2.0,
+    "max_wait_s": 300.0,
+    "max_retry_after_s": 900.0,
+    "statuses": [408, 429, 502, 503, 504, 529]
+  },
+  "routes": [
+    {
+      "route_id": "anthropic",
+      "provider_id": "anthropic",
+      "upstream_base": "https://api.anthropic.com",
+      "direct_on_purpose": false,
+      "direct_reason": null,
+      "max_retries": null,
+      "retry_budget_s": null,
+      "proxy_refusal_mode": null
+    },
+    {
+      "route_id": "openrouter",
+      "provider_id": "openrouter",
+      "upstream_base": "https://openrouter.ai",
+      "direct_on_purpose": false,
+      "direct_reason": null,
+      "max_retries": null,
+      "retry_budget_s": null,
+      "proxy_refusal_mode": null
+    },
+    {
+      "route_id": "openai",
+      "provider_id": "openai",
+      "upstream_base": "https://api.openai.com",
+      "direct_on_purpose": false,
+      "direct_reason": null,
+      "max_retries": null,
+      "retry_budget_s": null,
+      "proxy_refusal_mode": null
+    },
+    {
+      "route_id": "google",
+      "provider_id": "google",
+      "upstream_base": "https://generativelanguage.googleapis.com",
+      "direct_on_purpose": false,
+      "direct_reason": null,
+      "max_retries": null,
+      "retry_budget_s": null,
+      "proxy_refusal_mode": null
+    },
+    {
+      "route_id": "xai",
+      "provider_id": "xai",
+      "upstream_base": "https://api.x.ai",
+      "direct_on_purpose": true,
+      "direct_reason": "direct on purpose: a used-up Grok pool must reach the Sol fallback at once",
+      "max_retries": null,
+      "retry_budget_s": null,
+      "proxy_refusal_mode": null
+    },
+    {
+      "route_id": "moonshotai",
+      "provider_id": "moonshotai",
+      "upstream_base": "https://api.moonshot.ai",
+      "direct_on_purpose": false,
+      "direct_reason": null,
+      "max_retries": null,
+      "retry_budget_s": null,
+      "proxy_refusal_mode": null
+    },
+    {
+      "route_id": "kimi",
+      "provider_id": "kimi-code-plan-global",
+      "upstream_base": "https://api.kimi.ai",
+      "direct_on_purpose": false,
+      "direct_reason": null,
+      "max_retries": 5,
+      "retry_budget_s": null,
+      "proxy_refusal_mode": "429_only"
+    },
+    {
+      "route_id": "zai",
+      "provider_id": "zai-coding-plan",
+      "upstream_base": "https://api.z.ai",
+      "direct_on_purpose": false,
+      "direct_reason": null,
+      "max_retries": 5,
+      "retry_budget_s": null,
+      "proxy_refusal_mode": "429_only"
+    },
+    {
+      "route_id": "go",
+      "provider_id": "opencode-go",
+      "upstream_base": "https://opencode.ai",
+      "direct_on_purpose": false,
+      "direct_reason": null,
+      "max_retries": 6,
+      "retry_budget_s": 150.0,
+      "proxy_refusal_mode": "all_errors"
+    },
+    {
+      "route_id": "ollama",
+      "provider_id": "ollama-cloud",
+      "upstream_base": "https://ollama.com",
+      "direct_on_purpose": false,
+      "direct_reason": null,
+      "max_retries": 6,
+      "retry_budget_s": 150.0,
+      "proxy_refusal_mode": "all_errors"
+    },
+    {
+      "route_id": "cmdcode",
+      "provider_id": "commandcode",
+      "upstream_base": "https://api.commandcode.ai",
+      "direct_on_purpose": false,
+      "direct_reason": null,
+      "max_retries": 6,
+      "retry_budget_s": 150.0,
+      "proxy_refusal_mode": "all_errors"
+    },
+    {
+      "route_id": "opendesign",
+      "provider_id": "opendesign",
+      "upstream_base": "https://amr-link.open-design.ai",
+      "direct_on_purpose": false,
+      "direct_reason": null,
+      "max_retries": 6,
+      "retry_budget_s": 150.0,
+      "proxy_refusal_mode": "all_errors"
+    }
+  ]
+}

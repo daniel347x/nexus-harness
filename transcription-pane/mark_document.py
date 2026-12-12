@@ -13,6 +13,7 @@ from pathlib import Path
 import time
 
 import note_saves
+import pane_room
 
 _SCRIPTS = str(Path(__file__).resolve().parent.parent / 'scripts')
 if _SCRIPTS not in sys.path:
@@ -30,22 +31,25 @@ def open_marks(clock=time.time, *, read_only=False):
     """One lazily opened MarkStore for this call: OC_ENGINE_DIR is read here, never at import time.
 
     Read callers pass ``read_only=True`` to open SQLite strictly through ``Store.reader()`` (mode=ro, zero
-    PRAGMA/schema writes, zero WAL_WRITE_LOCK contention). Write callers keep ``MarkStore.open()``."""
+    PRAGMA/schema writes, zero WAL_WRITE_LOCK contention). Write callers keep ``MarkStore.open()``.
+    Returned stores serialize SQLite reads on ``pane_room.SQLITE_READ_LOCK``."""
     from engine.mark import MarkMigrationPendingError, MarkStore
     from engine.store import StoreError
-    if read_only:
-        try:
-            marks = MarkStore.reader(clock=clock)
-        except StoreError as error:
-            if 'no engine store at ' in str(error):
-                raise MarkMigrationPendingError('mark migration pending; run oc.sh room mark import-legacy') from None
-            raise
-    else:
-        marks = MarkStore.open(clock=clock)
+    with pane_room.SQLITE_READ_LOCK:
+        if read_only:
+            try:
+                marks = MarkStore.reader(clock=clock)
+            except StoreError as error:
+                if 'no engine store at ' in str(error):
+                    raise MarkMigrationPendingError('mark migration pending; run oc.sh room mark import-legacy') from None
+                raise
+        else:
+            marks = MarkStore.open(clock=clock)
     try:
-        yield marks
+        yield pane_room.serialize_sqlite(marks)
     finally:
-        marks.close()
+        with pane_room.SQLITE_READ_LOCK:
+            marks.close()
 
 
 # @beacon[

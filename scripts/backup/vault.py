@@ -2,7 +2,7 @@
 
 Implements MasterSpec [ap:K22O85] §5.1, §5.7, §5.8, and §6.5 (C1-C4, C12-C15, C18, C19):
 - Guard 1 (`check_root`) and Guards 2-3 (`guarded_delete`) on marked backup zones, extended cleanly for
-  v2 Groups `N` (engine.sqlite3) and `S` (daily delta companion state).
+  v2 Groups `N` (engine.sqlite3), `S` (daily delta companion state), and `V` (Manager App v2 DB).
 - `sqlite_snapshot`: one-step online SQLite backup into Linux staging with `PRAGMA quick_check`, plus
   strictly read-only private-staged incidental hot-journal recovery (ZERO writes to source).
 - `execute_approved_delete`: pure-stdlib `O_NOFOLLOW` / `dir_fd` / `(st_dev, st_ino)` pinned bottom-up
@@ -77,10 +77,10 @@ TMP_RE = re.compile(r"\.tmp-(\d{8}T\d{4}Z)-(15m|1h|6h|daily|weekly|library|expor
 GIT_PACK_RE = re.compile(r"K-\d+\.tar\.gz")
 GIT_STAGE_RE = re.compile(r"K-\d+-[0-9a-f]{8}\.git-check")
 SNAPSHOT_FILE_RE = re.compile(
-    r"receipt\.json|[A-JLNS](-\d{1,2})?\.tar\.gz|[A-JLMNS]\.sqlite3\.gz"
+    r"receipt\.json|[A-JLNS](-\d{1,2})?\.tar\.gz|[A-JLMNSV]\.sqlite3\.gz"
     rf"|[A-JLNS]-manifest\.json\.gz|[A-JLNS]\.json\.gz|{GIT_PACK_RE.pattern}"
 )
-STAGE_FILE_RE = re.compile(r"[A-JLMNS]-\d+-[0-9a-f]{8}(?:-recover)?\.sqlite3(-journal|-wal|-shm)?")
+STAGE_FILE_RE = re.compile(r"[A-JLMNSV]-\d+-[0-9a-f]{8}(?:-recover)?\.sqlite3(-journal|-wal|-shm)?")
 LIBRARY_DAILY_RE = re.compile(r"(\d{8}T\d{4}Z)-library")
 LIBRARY_WEEKLY_RE = re.compile(r"(\d{8}T\d{4}Z)-weekly-(host|transcripts)")
 LIBRARY_MEMORY_RE = re.compile(r"(\d{8}T\d{4}Z)-daily-memory")

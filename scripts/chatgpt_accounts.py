@@ -34,7 +34,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
 
-from usage_db_login import BUILD_KEY, FAILURE_CATEGORIES, PUBLIC_MODELS, UNSCOPED_AUTH_CATEGORY
+from model_catalog import chatgpt_public_models
+from usage_db_login import BUILD_KEY, FAILURE_CATEGORIES, UNSCOPED_AUTH_CATEGORY
 
 REGISTRY_ENV = "OC_CHATGPT_ACCOUNTS"    # tests (and a private registry elsewhere) point this at another file
 INTEGRATION_ROUTE = "/api/integration"  # public, secret-free: Integration.Info[] with connections
@@ -291,14 +292,14 @@ def _latest_login_observation(db, category, credential_id, through, now):
         UNSCOPED_AUTH_CATEGORY: "opencode_execution",
     }.get(category, "opencode_native")
     return {**_evidence_clock(at, now), "category": category,
-            "source": source, "model": model if model in PUBLIC_MODELS else None}
+            "source": source, "model": model if model in chatgpt_public_models() else None}
 
 
 # @beacon[
 #   id=chatgpt-accounts@login_evidence,
-#   slice_labels=opc-basic,
+#   slice_labels=opc-basic,opc-agents-prompts,
 #   kind=ast,
-#   comment=Reads passive GPT evidence by exact saved OAuth row through indexed read-only ledger lookups. Publishes dates and qualified outcomes without join IDs, credential values, probes or selector changes.,
+#   comment=Reads passive GPT evidence by exact saved OAuth row through indexed read-only ledger lookups, filtering reported models against the live models catalog via model_catalog.chatgpt_public_models(). Publishes dates and qualified outcomes without join IDs, credential values, probes or selector changes.,
 # ]
 def login_evidence(path=None, get: Get | None = None, *, db_path=None, now=None) -> dict[str, Any]:
     """Read the evidence projection and join only currently mapped saved OAuth rows."""

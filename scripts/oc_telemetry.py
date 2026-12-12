@@ -2057,6 +2057,12 @@ class CheckoutPaths:
         return root
 
 
+# @beacon[
+#   id=oc-telemetry@path_kind,
+#   slice_labels=opc-basic,opc-usage-store,
+#   kind=ast,
+#   comment=Classifies a path as repo-src, repo-doc, scratch, or other against checkouts using hardcoded path and doc regexes.,
+# ]
 def path_kind(path: str, checkouts: CheckoutPaths | None = None) -> str:
     """repo-src | repo-doc | scratch | other, including Git checkouts outside the primary repository prefix."""
     p = job_path(path)
@@ -2548,7 +2554,7 @@ REGISTER_TITLE_RX = re.compile(r"\] [^\n]{0,40}(?:SymbolRegister|Ledger-bound)")
 
 # @beacon[
 #   id=oc-telemetry@classify,
-#   slice_labels=opc-basic,
+#   slice_labels=opc-basic,opc-usage-store,
 #   kind=ast,
 #   comment=Classifies file tools and parsed shell commands against the session's checkouts; docs and scratch stay separate. Own-subtree mutations are reports and helper sockets are delegation.,
 # ]
@@ -3593,7 +3599,7 @@ HARNESS_SCRIPT_RX = re.compile(r"(?:^|/)(?:oc|oc_seat|oc_map_refresh|oc_self_res
 
 # @beacon[
 #   id=oc-telemetry@test_side_of,
-#   slice_labels=opc-basic,
+#   slice_labels=opc-basic,opc-usage-store,
 #   kind=ast,
 #   comment=The wall-clock optimizer's blind spot closed: which side of the code one model step worked on, from the paths its tools touched (file tools' paths, shell path tokens except a steer's, ask's or seat start's (whose prose counts only when it negotiates fixtures or assertions) and the harness launchers, a test runner, a Workflowy capture titled as tests/fixtures/receipts) — test, product, mixed, or None. A proxy from tool inputs, not hidden thought; scratch paths are neutral. Summed per session by phase_measure as test_side.,
 # ]

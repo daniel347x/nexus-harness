@@ -256,7 +256,8 @@ def render_ruling(ruling: Mapping[str, Any]) -> str:
 # ]
 def parse_ruling_file(text: str) -> dict:
     """Return YAML fields plus title and structured notes from §2.5."""
-    heading = re.search(r"^# (DR-\d{8}-\d{3,}) · (.*)$", text, re.M)
+    # The heading split is generic; the one Desk/Memory codec validates (and names) the id it carries.
+    heading = re.search(r"^# (\S+) · (.*)$", text, re.M)
     if heading is None:
         raise FormatError("ruling title is missing")
     try:

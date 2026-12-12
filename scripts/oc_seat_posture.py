@@ -374,6 +374,12 @@ def posture_lines(seats: list[tuple[str, str, str | None]], *, flag: str = "--ag
         return [f"🎛️ posture check failed ({str(e)[:160] or type(e).__name__}): seats not checked."]
 
 
+# @beacon[
+#   id=oc-seat-posture@model_of_agent,
+#   slice_labels=opc-agents-prompts,
+#   kind=ast,
+#   comment=Resolves an agent's provider/model#effort reference from oc_backend.native_quick_worker first, else regex-scrapes ^model: from agents/agent/<agent>.md; reused by posture step_down and oc_view_research._registered_quick.,
+# ]
 def model_of_agent(agent: str | None, agents: Path = AGENTS) -> str | None:
     """A quick agent's file or native registry model identity, never an invented installed agent."""
     if not agent:
@@ -442,9 +448,27 @@ def neon_validation_closed() -> str | None:
     return f"Neon quota meter: {label} validation_required"
 
 
+def neon_gate_closed() -> str | None:
+    """Return a short reason when the local host reports the H2 Neon start gate closed, else None.
+
+    A fast non-blocking health read (`connect_wait=False`, 2 s deadline): an unreachable or older host
+    leaves the gate unknown (None), never blocking or refusing non-Neon selection."""
+    try:
+        from claude_headless.client import Client, SOCKET_PATH
+        socket_path = Path(os.environ.get("OC_CLAUDE_HOST_SOCKET") or SOCKET_PATH)
+        health = Client(socket_path).request("health", connect_wait=False, deadline=time.monotonic() + 2.0)
+        gate = ((health.get("lifecycle") or {}).get("neon") or {}).get("gate") if isinstance(health, dict) else None
+        if isinstance(gate, dict) and gate.get("state") == "closed":
+            reason = str(gate.get("reason") or "closed").strip()
+            return f"Neon start gate closed ({reason})"
+    except Exception:  # noqa: BLE001 — unreachable or older host does not block selection
+        return None
+    return None
+
+
 # @beacon[
 #   id=oc-seat-posture@closed_families,
-#   slice_labels=opc-allocator,opc-session-lifecycle,
+#   slice_labels=opc-allocator,opc-session-lifecycle,opc-provider-billing,
 #   kind=ast,
 #   comment=Read the sole Room.allocator closure authority, retaining exact source labels, role seats and line policy. Unread coverage raises before admission; no Workflowy, state-file or last-known closure fallback remains.,
 # ]
@@ -494,7 +518,7 @@ def helper_rungs(ladders: dict, *, company_facing: bool = False, ladder_name: st
 
 # @beacon[
 #   id=oc-seat-posture@step_down,
-#   slice_labels=opc-allocator,
+#   slice_labels=opc-allocator,opc-provider-billing,
 #   kind=ast,
 #   comment=Choose on a named ladder (helpers by default): with bands a DeepSeek subscription request takes the coldest open subscription pool with ladder order breaking ties; wall and program-closed families are skipped. Otherwise walk the named ladder in refusal order, enforcing company-facing RULES['no_chinese'] exclusions (even without a company_facing sub-block), skipping OpenRouter cash unless named in cash_routes, and skipping Neon on standing/background ladders (background_seat_policy) or when forbid_neon is set (e.g. a background parent's helper) even from a cached ladder. Unknown bands never become walls; no usable rung returns None.,
 # ]

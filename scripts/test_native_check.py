@@ -64,7 +64,7 @@ def array(names) -> bytes:
 
 def claude_bytes(*names: str, extra: bytes = b"") -> bytes:
     """A fixture artifact: one anchored session list, the namespace control quoted, and any extra bytes."""
-    names = names or ("CLAUDECODE", "CLAUDE_CODE_SESSION_ID", "SHELL")
+    names = names or ("CLAUDECODE", "CLAUDE_CODE_SESSION_ID", "FIXTURE_UNOWNED_ENV")
     return b"fixture-start " + array(names) + b" fixture-middle \"" + b"\" \"" .join(
         n.encode() for n in names) + b"\" " + extra + b" fixture-end"
 
@@ -192,7 +192,7 @@ def test_first_verdict_for_a_runtime_records_its_names_and_is_ok(tmp_path):
     assert check["state"] == "ok" and check["found"] == []
     assert check["coverage"].startswith("first artifact,")
     names = (state / f"names-claude-{sha12(path)}.txt").read_text().split()
-    assert "CLAUDE_CODE_SESSION_ID" in names and "SHELL" not in names  # SHELL is no runtime's namespace
+    assert "CLAUDE_CODE_SESSION_ID" in names and "FIXTURE_UNOWNED_ENV" not in names  # no runtime's namespace
     assert names == sorted(names)
 
 

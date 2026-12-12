@@ -3,6 +3,7 @@
 const {test} = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs'), path = require('node:path'), vm = require('node:vm');
+const {inject} = require('./_app_metadata_fixture.cjs');
 const readStatic = name => fs.readFileSync(path.join(__dirname, '../static', name), 'utf8');
 const source = readStatic('sessions.js');
 const NOW = 1_800_000_000_000;
@@ -54,6 +55,7 @@ function fixture({hosts = [], opencode = []} = {}) {
     removeAttribute(key) { delete this.attributes[key]; }
     toggleAttribute(key, force) { const on = force === undefined ? this.getAttribute(key) == null : !!force; on ? this.setAttribute(key, '') : this.removeAttribute(key); return on; }
     querySelector(selector) { return selector.startsWith('.') ? find(this, selector.slice(1))[0] || null : null; }
+    querySelectorAll(selector) { return selector.startsWith('.') ? find(this, selector.slice(1)) : []; }
     hidePopover() {}
     matches() { return false; }
     addEventListener() {}
@@ -66,7 +68,7 @@ function fixture({hosts = [], opencode = []} = {}) {
   const el = id => { if (!nodes.has(id)) { const node = new Node(); node.id = id; nodes.set(id, node); } return nodes.get(id); };
   doc = {hidden: false, activeElement: null, body: {dataset: {view: ''}}, getElementById: el,
     createElement: tag => new Node(tag), createDocumentFragment: () => new Node('fragment'),
-    getSelection: () => null, addEventListener() {}};
+    getSelection: () => null, addEventListener() {}, querySelector: () => null, querySelectorAll: () => []};
   const respond = (data, status = 200) => new Response(JSON.stringify(data), {status});
   const context = {
     Date: class extends Date { static now() { return state.now; } },
@@ -117,6 +119,7 @@ function fixture({hosts = [], opencode = []} = {}) {
   // Expose only contract-named predicates, preserving their actual bodies.
   const observed = source.replace('wire();return {list,',
     'wire();return {hostActivityFailure,backgroundCount,sidebarActivity,nodeRole,stripRowLines,positionLine,list,');
+  inject(context);   // the page's one App metadata payload, as app-metadata.js provides it
   vm.createContext(context);
   vm.runInContext(prelude + '\n' + observed, context);
   context.document = doc;
@@ -155,6 +158,22 @@ function openCodeConductor(program = 'TE5SN4') {
     title: 'Fixture OpenCode program', busy: true, projected: true, phase: 'running', turn_live: true,
     createdAt: NOW / 1000 - 90, updatedAt: NOW / 1000 - 1};
 }
+
+test('the outer Rounds host reaches its real V2 bridge and leaves V1 visibility notifications alone', () => {
+  const f = fixture(), messages = [], frame = f.el('v2-rounds-frame');
+  frame.setAttribute('src', '/v2/?embed=rounds');
+  frame.contentWindow = {postMessage: message => messages.push(message)};
+  assert.equal(Object.hasOwn(globalThis, 'postToV2Frame'), false, 'no global bridge shim supplies the missing scope');
+  f.api.state.v2RoundsOn = true;
+  f.api.roundsHost(false);
+  assert.deepEqual(JSON.parse(JSON.stringify(messages)), [{schemaVersion: 1, type: 'v2-visibility', visible: false}]);
+  f.api.state.v2RoundsOn = false;
+  f.api.roundsHost(false);
+  assert.equal(messages.length, 1, 'V1 does not notify the V2 frame');
+  f.api.state.v2RoundsOn = true;
+  f.api.roundsHost(false);
+  assert.equal(messages.length, 2, 'returning to V2 reuses the same bridge');
+});
 
 function renderedRow(f, item) {
   const opens = find(f.el('sessions-list'), 'session-open');

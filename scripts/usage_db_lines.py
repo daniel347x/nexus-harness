@@ -120,7 +120,7 @@ def _is_helper(row) -> bool:
 
 # @beacon[
 #   id=usage-db-lines@label,
-#   slice_labels=opc-basic,
+#   slice_labels=opc-basic,opc-usage-store,
 #   kind=ast,
 #   comment=Pure rules l1: every session's program shape (quick stays quick while small: ≤6 workers or ≤12 h), line (a small quick program, a job, a lane or a conversation = one line; in a full program, a quick one that grew included, the Conductor serves the whole program, a session whose start stamped its line takes Meta's line for it, a helper its parent's, the pre-pass base the whole program, else Meta's line; never guessed from title unit tokens), kind (typed launch stamp row family, else seat role; never title words) and component, each with its basis; unplaced stays NULL.,
 # ]
@@ -221,7 +221,7 @@ SESSIONS_SQL = """
 
 # @beacon[
 #   id=usage-db-lines@label_lines,
-#   slice_labels=opc-basic,
+#   slice_labels=opc-basic,opc-usage-store,
 #   kind=ast,
 #   comment=Relabels every session into session_lines under rules l1 (label), each full program's sessions with Meta's lines (oc_meta.lines: one batch read of Meta's index; Meta unreadable, none, said in the receipt): writes only rows whose labels changed, removes rows of sessions gone from the ledger, stamps labelled_at on a change; dry_run computes without writing. Returns the compact receipt (sessions, changed, removed, rules, Meta's lines, sessions per line basis). Each build runs it, never fatally; usage_db lines runs it by hand.,
 # ]
@@ -273,7 +273,7 @@ COVERAGE_SQL = """
 
 # @beacon[
 #   id=usage-db-lines@coverage,
-#   slice_labels=opc-basic,
+#   slice_labels=opc-basic,opc-usage-store,
 #   kind=ast,
 #   comment=Reads retained line detail and daily historical totals without losing program tokens. Past the 30-day detail horizon line and component attribution is explicitly coarse; current stored labels still describe the retained suffix. Read-only.,
 # ]

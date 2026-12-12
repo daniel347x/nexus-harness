@@ -4,6 +4,7 @@ const {test}=require('node:test');
 const assert=require('node:assert/strict');
 const fs=require('node:fs'),path=require('node:path'),vm=require('node:vm');
 const {makeReader,makeClock}=require('./conversation-harness.cjs');
+const {getMetadata,inject}=require('./_app_metadata_fixture.cjs');
 const marksSource=fs.readFileSync(path.join(__dirname,'../static/marks.js'),'utf8');
 const seenSource=fs.readFileSync(path.join(__dirname,'../static/seen-latest.js'),'utf8');
 const SESSION='claude:cc-11111111-2222-4333-8444-555555555555',OTHER='opencode:ses_abcdefgh';
@@ -42,6 +43,8 @@ function load(fake) {
   const timers=[];
   const ctx={fetch:fake.fetch,URLSearchParams,document:doc,console,setTimeout:(fn)=>{timers.push(fn);return timers.length;},clearTimeout(){},
     setInterval:(fn)=>{timers.push(fn);return 1;},Promise,JSON,Object,Map,Set,Date,Number,String,encodeURIComponent};
+  // The page's boot loader seam: the server's own marks descriptors (app_metadata.build_metadata), never a mirror here.
+  inject(ctx);
   vm.runInNewContext(marksSource,ctx);
   return {marks:ctx.opcMarks,doc,listeners,timers,ctx};
 }
@@ -1095,4 +1098,130 @@ test('P4.29 unavailable marks keep last good values and read controls', async()=
   await reads.refresh();await settle();
   assert.equal(reads.status(),'ok');
   assert.equal(fake.requests.filter(r=>r.method==='POST').length,0);
+});
+
+// ---- T3-P2a: the five retained client hooks, exercised end to end against a stateful server that can hold its
+// acknowledgement. The client keeps its old order: the projection paints at once, and a write's reply owns the document
+// when it lands. (The immutable acceptance mock answers every request with entries: {} and still expects the projection
+// to survive; that mock is wrong, and these tests record the real contract: an authoritative empty document wins.)
+function gate() { let release; const promise = new Promise(done => { release = done; }); return {promise, release}; }
+
+test('the client carries the server\'s marks descriptors: cadence, batch limits and entity patterns, not a mirror',()=>{
+  const payload=getMetadata(),{marks}=load(echoServer());
+  assert.equal(marks.CADENCE_MS,payload.marks.cadence_ms);
+  assert.deepEqual(plain(marks.entityPatterns()),payload.marks.entity_patterns);
+  assert.equal(payload.marks.batch_limit,2000,'the server still declares the page\'s batch limit');
+});
+
+function echoServer(stamp = value => value) {
+  const entries = {}, requests = []; let revision = 0, hold = null, empty = false;
+  const doc = () => ({schemaVersion: 1, revision: String(revision), entries: empty ? {} : JSON.parse(JSON.stringify(entries))});
+  async function fetch(url, init = {}) {
+    const u = new URL(url, 'http://pane.test'), method = init.method || 'GET';
+    const body = init.body ? JSON.parse(init.body) : null;
+    requests.push({method, url: u.pathname, body});
+    if (hold) await hold;
+    const reply = data => ({ok: true, status: 200, text: async () => JSON.stringify(data)});
+    if (method === 'GET') return reply(doc());
+    // item-favorites writes one flat record ({schemaVersion, key, …fields}); every other document kind sends {set}.
+    const changes = body.set || {[body.key]: (() => { const {schemaVersion, key, ...fields} = body; return fields; })()};
+    for (const [key, value] of Object.entries(changes)) {
+      if (value === null) delete entries[key];
+      else entries[key] = stamp(value, entries[key]);
+    }
+    revision++;
+    return reply(doc());
+  }
+  return {fetch, requests, entries, set hold(value) { hold = value; }, set empty(value) { empty = value; },
+    posts: () => requests.filter(request => request.method === 'POST')};
+}
+
+test('view-saved hook: a saved view paints while the POST is held, then the acknowledged view replaces it', async()=>{
+  const fake = echoServer((value) => ({...value, saved: 501})), {marks} = load(fake), saved = marks.kind('view-saved');
+  await settle();
+  const held = gate(); fake.hold = held.promise;
+  const done = saved.set('view:vw_12345678', {name: 'Test View', note: 'Hello'});
+  assert.deepEqual(plain(saved.get('view:vw_12345678')), {name: 'Test View', note: 'Hello'}, 'the projection paints at once');
+  fake.hold = null; held.release();
+  assert.equal(await done, true);
+  assert.deepEqual(plain(saved.get('view:vw_12345678')), {name: 'Test View', note: 'Hello', saved: 501},
+    'the server\'s acknowledged entry is adopted');
+});
+
+test('session-notes hook: a note paints while the POST is held, then the acknowledged note replaces it', async()=>{
+  const key = 'session:claude:cc-11111111-2222-4333-8444-555555555555';
+  const fake = echoServer((value) => ({...value, updated: 601})), {marks} = load(fake), notes = marks.kind('session-notes');
+  await settle();
+  const held = gate(); fake.hold = held.promise;
+  const done = notes.set(key, {note: 'Note text'});
+  assert.deepEqual(plain(notes.get(key)), {note: 'Note text'}, 'the projection paints at once');
+  fake.hold = null; held.release();
+  assert.equal(await done, true);
+  assert.deepEqual(plain(notes.get(key)), {note: 'Note text', updated: 601}, 'the server\'s acknowledged entry is adopted');
+});
+
+test('model-choices hook: saved rides along, pinned/used/variant keep their handling, the acknowledged entry replaces it', async()=>{
+  const fake = echoServer((value, old) => ({...(old || {pinned: false}), ...value, savedAt: 701})),
+    {marks} = load(fake), models = marks.kind('model-choices');
+  await settle();
+  const key = 'model:openai/gpt-6', held = gate(); fake.hold = held.promise;
+  const done = models.set(key, {saved: true});
+  assert.deepEqual(plain(models.get(key)), {pinned: false, saved: true}, 'saved is a plain field and rides along');
+  fake.hold = null; held.release();
+  assert.equal(await done, true);
+  assert.deepEqual(plain(models.get(key)), {pinned: false, saved: true, savedAt: 701}, 'the acknowledged entry is adopted');
+  const second = gate(); fake.hold = second.promise;
+  const later = models.set(key, {used: true, variant: 'high'});
+  const used = models.get(key);
+  assert.equal(typeof used.usedAt, 'number', 'used stamps its own time');
+  assert.equal(used.variant, 'high', 'variant rides with used');
+  fake.hold = null; second.release();
+  await later;
+  const pinned = gate(); fake.hold = pinned.promise;
+  const third = models.set(key, {pinned: true});
+  assert.equal(models.get(key).pinned, true);
+  assert.equal(models.get(key).variant, 'high', 'a later pinned command keeps the variant');
+  fake.hold = null; pinned.release();
+  await third;
+});
+
+test('item-tags hook: an add paints its tag list while the POST is held, then the acknowledged entry replaces it', async()=>{
+  const key = 'item:opencode:ses_abc@m1';
+  const fake = echoServer((value, old) => {
+    if (Array.isArray(value.tags)) return {tags: [...value.tags], updated: 801};
+    const gone = new Set(value.remove || []), tags = (old?.tags || []).filter(id => !gone.has(id));
+    for (const id of value.add || []) if (!tags.includes(id)) tags.push(id);
+    return {tags, updated: 801};
+  }), {marks} = load(fake), tags = marks.kind('item-tags');
+  await settle();
+  const held = gate(); fake.hold = held.promise;
+  const done = tags.set(key, {add: ['tag_a']});
+  assert.deepEqual(plain(tags.get(key)), {tags: ['tag_a']}, 'the projection paints at once');
+  fake.hold = null; held.release();
+  assert.equal(await done, true);
+  assert.deepEqual(plain(tags.get(key)), {tags: ['tag_a'], updated: 801}, 'the server\'s acknowledged entry is adopted');
+});
+
+test('item-favorites hooks: a star paints pending, writeBody sends the flat key, the acknowledged row clears pending', async()=>{
+  const key = 'item:opencode:ses_abc@m1';
+  const fake = echoServer((value) => ({starred: value.starred === true,
+    ...(value.ref ? {ref: value.ref} : {}), ...(value.label ? {label: value.label} : {}), at: 901})),
+    {marks} = load(fake), fav = marks.kind('item-favorites');
+  await settle();
+  const held = gate(); fake.hold = held.promise;
+  const done = fav.set(key, {starred: true, ref: 'ref1', label: {title: 'T'}});
+  assert.deepEqual(plain(fav.get(key)), {starred: true, pending: true}, 'the star paints at once');
+  fake.hold = null; held.release();
+  assert.equal(await done, true);
+  assert.equal(fake.posts().at(-1).body.key, key, 'writeBody flattens the key into the body');
+  assert.deepEqual(plain(fav.get(key)), {starred: true, ref: 'ref1', label: {title: 'T'}, at: 901},
+    'the server\'s acknowledged row replaces the pending paint');
+});
+
+test('an authoritative empty document removes the optimistic entry: the reply owns the document', async()=>{
+  const fake = echoServer(), {marks} = load(fake), saved = marks.kind('view-saved');
+  await settle();
+  fake.empty = true;
+  assert.equal(await saved.set('view:vw_87654321', {name: 'Gone'}), true);
+  assert.equal(saved.get('view:vw_87654321'), null, 'the empty reply is the document; the projection does not survive it');
 });

@@ -4,7 +4,10 @@ const {test}=require('node:test');
 const assert=require('node:assert/strict');
 const fs=require('node:fs'),path=require('node:path'),vm=require('node:vm');
 const source=fs.readFileSync(path.join(__dirname,'../static/view-history.js'),'utf8');
-const ctx={console};ctx.globalThis=ctx;vm.createContext(ctx);vm.runInContext(source,ctx);
+const ctx={console};ctx.globalThis=ctx;vm.createContext(ctx);
+// The page's boot loader seam: the server's own note limit, anchor grammar and skip headings, never a mirror here.
+require('./_app_metadata_fixture.cjs').inject(ctx);
+vm.runInContext(source,ctx);
 const H=ctx.opcViewHistory;
 
 test('one identity per handle: an Anchor Point by its core (any case), a UUID by its first 8 hex',()=>{

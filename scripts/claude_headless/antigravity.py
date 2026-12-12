@@ -619,9 +619,9 @@ OVERRIDES = tuple((name, anchor, _REPLACEMENTS[name]) for name, anchor, _ in QUI
 
 # @beacon[
 #   id=opc@compose_agy_quick_worker_prompt,
-#   slice_labels=opc-claude-seats,
+#   slice_labels=opc-claude-seats,opc-agents-prompts,
 #   kind=ast,
-#   comment=Compose the entire current quick-worker doctrine with only declared native-mechanics substitutions and one Antigravity runtime overlay; return exact source and append hashes, warning on doctrine drift without a new launch lockout.,
+#   comment=Compose the entire current external quick-worker/AGENTS.md doctrine with six declared exact-anchor native-mechanics substitutions (reusing QUICK_OVERRIDES anchors) and one Antigravity runtime overlay; return exact source and append hashes, warning on doctrine drift without a new launch lockout.,
 # ]
 def compose_quick_worker_prompt(agent: str = 'quick-neon-xhigh', *, strict: bool = False,
                                source: Path | None = None) -> dict:
@@ -641,7 +641,7 @@ def compose_quick_worker_prompt(agent: str = 'quick-neon-xhigh', *, strict: bool
 
 # @beacon[
 #   id=opc@compose_agy_conductor_prompt,
-#   slice_labels=opc-claude-seats,
+#   slice_labels=opc-claude-seats,opc-agents-prompts,
 #   kind=ast,
 #   comment=Compose the native Antigravity Conductor systemPrompt.append overlay via seat_prompt.compose_agy_conductor_prompt, sharing the Conductor doctrine family with Claude Code while overriding the built-in coding persona by instruction.,
 # ]

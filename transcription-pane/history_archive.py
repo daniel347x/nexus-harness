@@ -617,8 +617,10 @@ class HistoryArchive:
             return self.connection
         self._close()
         try:
+            import pane_room
             connection = sqlite3.connect('file:' + quote(path) + '?mode=ro', uri=True, timeout=READ_TIMEOUT,
-                                         check_same_thread=False, isolation_level=None)
+                                         check_same_thread=False, isolation_level=None,
+                                         factory=pane_room.SerializedConnection)
             try:
                 names = {row[0] for row in connection.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
             except sqlite3.Error:

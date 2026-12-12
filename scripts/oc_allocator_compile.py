@@ -342,7 +342,7 @@ def ladder_policy(block: dict | None, *, agents_dir: str | Path = AGENTS_DIR) ->
 
 # @beacon[
 #   id=oc-allocator-compile@SeatCatalog,
-#   slice_labels=opc-allocator,
+#   slice_labels=opc-allocator,opc-agents-prompts,
 #   kind=ast,
 #   comment=Resolves agent names, quick twins, model@level routes, and host-only native entries from config/native-quick-workers.json with each native entry's declared launch modes and optional role-specific launch projection.,
 # ]

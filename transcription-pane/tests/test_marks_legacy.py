@@ -36,6 +36,71 @@ OLD = {'stars': ('/api/pins', 'pins'), 'showcase': ('/api/showcase', 'showcase')
        'bookmarks': ('/api/bookmarks', 'bookmarks'), 'session-notes': ('/api/session-notes', 'notes')}
 
 
+def test_metadata_descriptors_are_fresh_and_never_construct_a_mark_store(monkeypatch):
+    def unexpected_store(*args, **kwargs):
+        raise AssertionError('metadata must not construct a mark store')
+
+    for kind in marks.KINDS.values():
+        monkeypatch.setattr(kind, '__init__', unexpected_store)
+    registry = marks.Registry()
+    first = registry.descriptors()
+    assert list(first['kinds']) == list(marks.KINDS)
+    for name, kind in marks.KINDS.items():
+        assert first['kinds'][name] == kind.descriptor()
+        assert tuple(first['kinds'][name]['entity_kinds']) == kind.entity_kinds
+        assert first['kinds'][name]['storage_key'] == kind.storage_key
+    assert first['entity_patterns']['program'] == r'^program:[A-Z0-9]{6}$'
+    assert all(r'\Z' not in value for value in first['entity_patterns'].values())
+    first['kinds']['stars']['prefixes'].clear()
+    first['kinds']['view-roots']['what'] = 'Changed only in this caller'
+    assert registry.descriptors()['kinds']['stars']['prefixes'] == ['program:', 'session:']
+    assert registry.descriptors()['kinds']['view-roots']['what'] == 'Recent roots change'
+    assert registry._made == {}
+
+
+@pytest.mark.parametrize('filename', [
+    'models.json', 'allocator-providers.json', 'stamp_rows.json', 'standing_roles.toml',
+    'workflowy_pointers.toml', 'native_surface.toml',
+])
+@pytest.mark.parametrize('damage', ['missing', 'corrupt', 'invalid'])
+def test_metadata_sources_fail_closed_after_a_warm_read(tmp_path, filename, damage):
+    import app_metadata
+
+    config = tmp_path / 'config'
+    config.mkdir()
+    for name in ('models.json', 'allocator-providers.json', 'stamp_rows.json', 'standing_roles.toml',
+                 'workflowy_pointers.toml', 'native_surface.toml'):
+        (config / name).write_bytes((app_metadata.REPO / 'config' / name).read_bytes())
+    before = app_metadata.build_metadata(config_dir=config, commit='a' * 40)
+    source = config / filename
+    original = source.read_bytes()
+    if damage == 'missing':
+        source.unlink()
+    elif damage == 'corrupt':
+        source.write_text('{not JSON' if source.suffix == '.json' else '[[[not TOML', encoding='utf-8')
+    else:
+        source.write_text('{}' if source.suffix == '.json' else 'schema_version = 999', encoding='utf-8')
+    with pytest.raises(app_metadata.MetadataUnavailableError) as caught:
+        app_metadata.build_metadata(config_dir=config, commit='a' * 40)
+    assert Path(caught.value.source).name == filename
+    assert caught.value.reason
+    source.write_bytes(original)
+    assert app_metadata.build_metadata(config_dir=config, commit='a' * 40) == before
+
+
+def test_metadata_etag_covers_canonical_payload_and_commit():
+    import hashlib
+    import app_metadata
+
+    payload = app_metadata.build_metadata(commit='0123456789abcdef' * 2)
+    encoded = json.dumps(payload, sort_keys=True, separators=(',', ':')).encode('utf-8')
+    expected = '"app-meta-v1-0123456789ab-' + hashlib.sha256(encoded).hexdigest()[:12] + '"'
+    assert app_metadata.etag_for(payload) == expected
+    assert app_metadata.etag_for(dict(reversed(list(payload.items())))) == expected
+    assert app_metadata.etag_for({**payload, 'commit': 'f' * 40}) != expected
+    assert app_metadata.etag_for({**payload, 'semantic_kinds': ['custom']}) != expected
+
+
 class Clock:
     def __init__(self, now=1700000000.0, step=1.0):
         self.now, self.step = float(now), float(step)

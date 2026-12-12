@@ -351,12 +351,12 @@ def next_session_number(config_path=OC_CONFIG, *, stamped=()):
     `.oc_config.json` at ``config_path`` (the parameter stays only for caller compatibility)."""
     numbers = []
     try:
-        from engine.room import Room
-        room = Room.open()
+        import pane_room
+        room = pane_room.open_room()
         try:
-            answer = room.holder("primary", index_only=True)
+            answer = room.holder("primary", index_only=True) if room is not None else None
         finally:
-            room.store.close()
+            pane_room.close_room(room)
         held = answer.get("data") if isinstance(answer, dict) else None
         if isinstance(answer, dict) and answer.get("ok") and isinstance(held, dict) and held.get("session"):
             match = re.search(r"Manager-Session-([0-9]+)", str(held.get("title") or ""), re.I)
@@ -475,9 +475,9 @@ def _reach_host(client, start_host, clock, sleep):
 
 # @beacon[
 #   id=opc-pane@launch_manager,
-#   slice_labels=opc-pane,opc-manager,opc-host-callers,
+#   slice_labels=opc-pane,opc-manager,opc-host-callers,opc-agents-prompts,
 #   kind=ast,
-#   comment=Launch Claude or Neon Managers with the shared Manager registry birth labels and optional typed Manager Session; retain browser UUID names host-owner joining no-effect retries and exact registered-UUID replay. Native role and result_required behavior remain unchanged.,
+#   comment=Launch Claude or Neon Managers with the shared Manager registry birth labels and optional typed Manager Session using module-level hardcoded Claude and Antigravity default models, suggestion lists and efforts; retain browser UUID names host-owner joining no-effect retries and exact registered-UUID replay. Native role and result_required behavior remain unchanged.,
 # ]
 def launch_manager(*, native_uuid, name, model, effort, names, client, start_host=None, run_launch=None,
                    manager_session=None, backend='claude', clock=time.monotonic, sleep=time.sleep):

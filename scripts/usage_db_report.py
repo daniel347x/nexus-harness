@@ -65,6 +65,12 @@ ACCOUNT_PROVIDERS = {"claude": "anthropic", "chatgpt": "openai", "grok": "xai", 
                      "zai": "zai-coding-plan", "openrouter": "openrouter"}
 
 
+# @beacon[
+#   id=usage-db-report@account_terms,
+#   slice_labels=opc-basic,opc-usage-store,opc-provider-billing,
+#   kind=ast,
+#   comment=Parses --account filters into SQL terms via the hardcoded 6-meter ACCOUNT_PROVIDERS map or bare billing_account labels.,
+# ]
 def account_terms(account):
     """--account: a stored billing label (``personal``, ``main``, a credential ID) or a registry account
     (``chatgpt:personal``, ``grok:main``, ``ledger:go``), which also selects its subscription's provider."""
@@ -78,7 +84,7 @@ def account_terms(account):
 
 # @beacon[
 #   id=usage-db-report@program_sessions,
-#   slice_labels=opc-basic,opc-engine,
+#   slice_labels=opc-basic,opc-engine,opc-usage-store,
 #   kind=ast,
 #   comment=The ledger sessions one program owns, by Meta's one rule for a ledger row (engine.meta.rules.program_of_row: the launch stamp's program first, then a real root), so --program counts what posture and the allocator count; the SQL only narrows to the sessions either key could name.,
 # ]
@@ -130,7 +136,7 @@ def where_clause(since, until, program=None, role=None, model=None, level=None, 
 
 # @beacon[
 #   id=usage-db-report@quota_fits,
-#   slice_labels=opc-basic,
+#   slice_labels=opc-basic,opc-usage-store,
 #   kind=ast,
 #   comment=Fits meter deltas to a fixed public-price proxy only where call-account binding and non-reset intervals are present; retains per-class traffic and rejected intervals without claiming independently measured token weights.,
 # ]
@@ -350,7 +356,7 @@ def conductor_loading(db, since, until, **filters):
 
 # @beacon[
 #   id=usage-db-report@make_report,
-#   slice_labels=opc-basic,
+#   slice_labels=opc-basic,opc-usage-store,
 #   kind=ast,
 #   comment=Reports the full program by role by model by level matrix, a forward-only by-phase cut, the refusal events by pool, kind and hour, the Conductor loading breakdown, seat-span drain, recent pool users, context-growth bins and conditional GLM and meter-fit budgets; the per-program totals and the program by role by model matrix are keyed by Meta's one rule for a ledger row (engine.meta.rules.program_of_row: the stamp, then a real root; a row outside any program keeps its own root), as --program, posture and the allocator count.,
 # ]
@@ -684,7 +690,7 @@ def _build_rate_rows(infos, fits):
 
 # @beacon[
 #   id=usage-db-report@make_rates,
-#   slice_labels=opc-basic,
+#   slice_labels=opc-basic,opc-usage-store,
 #   kind=ast,
 #   comment=Builds agent by seat by median-context-band session rate quartiles in pool units, reusing report seat spans and meter fits plus ledger GLM/API/source prices; unions call intervals for busy hours, computes relative stream speed, and separates post-preload Conductors.,
 # ]
@@ -842,7 +848,7 @@ def activity_cut(rows):
 
 # @beacon[
 #   id=usage-db-report@refusals_cut,
-#   slice_labels=opc-basic,
+#   slice_labels=opc-basic,opc-usage-store,
 #   kind=ast,
 #   comment=Cuts the refusals table over the report window by pool (provider and account), kind and UTC hour, with retried and seat-failed counts per pool; honours the report's provider, account, program (its sessions by Meta's rule, program_sessions), role and model filters through the refusal_details view.,
 # ]
@@ -1144,7 +1150,7 @@ def _speed_running(calls, until, references, stamps=None):
 
 # @beacon[
 #   id=usage-db-report@make_speed_report,
-#   slice_labels=opc-basic,
+#   slice_labels=opc-basic,opc-usage-store,
 #   kind=ast,
 #   comment=Computes effective tokens per second — output plus reasoning over stream time after first output, summed over timed calls — by provider, model, thinking level and context band with waits to first output, optionally split by Eastern-time three-hour block and weekday, plus the running-seats view flagged against each model's own window median, each seat labelled with its program by the report's one rule (row_program: Meta's program_of_row).,
 # ]

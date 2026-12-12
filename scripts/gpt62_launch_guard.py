@@ -24,9 +24,9 @@ def gpt61_twin(model: str | dict | None) -> str | None:
 
 # @beacon[
 #   id=oc-gpt62-guard@check_launch,
-#   slice_labels=opc-basic,opc-claude-seats,
+#   slice_labels=opc-basic,opc-claude-seats,opc-agents-prompts,
 #   kind=ast,
-#   comment=Check only a newly resolved GPT-6.2 launch on OpenAI or OpenRouter and name its exact older twin; explicit replay flags or environment override it. Warn while the running A/B cast still names 6.2 seats and otherwise refuse without touching existing sessions.,
+#   comment=Check only a newly resolved GPT-6.2 launch on OpenAI or OpenRouter and name its exact older model twin plus hardcoded four-prefix agent twin (quick-sol62, sol62, quick-astra62, astra62); explicit replay flags or environment override it. Warn while WARNING_ONLY is true and otherwise refuse without touching existing sessions.,
 # ]
 def check_launch(model: str | dict | None, *, agent: str | None = None,
                  allow_gpt62: bool = False, environ=None) -> None:

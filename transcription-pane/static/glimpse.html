@@ -2,6 +2,7 @@
 <html lang="en">
 <head>
   <meta charset="utf-8">
+<script src="/app-metadata.js"></script>
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <meta name="theme-color" content="#151922">
   <title>View · NEXUS documents</title>
@@ -263,6 +264,7 @@
       </div>
     </section>
   </main>
+  <template data-opc-defer>
   <script src="/nexus-md/marked.min.js" onerror="glimpseAssetFailed(this)"></script>
   <script src="/nexus-md/katex/katex.min.js" onerror="glimpseAssetFailed(this)"></script>
   <script src="/nexus-md/marked-katex-init.js" onerror="glimpseAssetFailed(this)"></script>
@@ -299,5 +301,6 @@
   <script src="/boom-question.js"></script>
   <script src="/glimpse.js" onerror="const a=document.getElementById('g-assets');a.hidden=false;a.textContent='The View page script did not load: /glimpse.js (reload the page; the pane serves it from transcription-pane/static)'"></script>
   <script src="/handle-links.js"></script>
+  </template>
 </body>
 </html>

@@ -3993,6 +3993,12 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
     const variant=$('new-oc-variant')?.value || '';
     return {providerID:model.providerID,id:model.id,...(variant ? {variant} : {})};
   }
+  // @beacon[
+  //   id=opc-pane@applyPhoneNativeChoices,
+  //   slice_labels=opc-agents-prompts,
+  //   kind=ast,
+  //   comment=Populates phone New Manager Claude and Antigravity model suggestions and defaults from /api/claude/launch-defaults with inline claude-opus-5-5, gemini-4-neon and five-model fallback lists.,
+  // ]
   function applyPhoneNativeChoices(runtime) {
     const modelEl=$('new-model'), effortEl=$('new-effort'), listEl=$('new-models');
     const d=state.launchDefaults || {}, agy=runtime === 'antigravity';

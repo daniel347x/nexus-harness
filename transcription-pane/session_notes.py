@@ -12,7 +12,7 @@ import mark_document
 import note_saves
 from oc_pins import SessionPins
 
-NOTE_LIMIT = 16000
+NOTE_LIMIT = note_saves.NOTE_LIMIT
 
 
 # @beacon[

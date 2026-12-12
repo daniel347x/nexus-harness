@@ -156,9 +156,10 @@ def require_prog_migrated(store=None):
         ProgRecords.require_migrated(store)
         CardsStore.require_migrated(store)
         return
-    with Store.reader() as reader:
-        ProgRecords.require_migrated(reader)
-        CardsStore.require_migrated(reader)
+    with pane_room.SQLITE_READ_LOCK:
+        with Store.reader() as reader:
+            ProgRecords.require_migrated(reader)
+            CardsStore.require_migrated(reader)
 
 
 def _ledger_mark(evidence):
@@ -232,7 +233,8 @@ def seal_block(owner, *, default_queue=None, default_scan=None):
                     q_copy['as_of'] = queue.clock()
                 return {'sealed': _plain(_seal_cache['sealed']), 'reopened': list(_seal_cache['reopened']),
                         'queue': q_copy, 'scan_as_of': _seal_cache['scan_as_of']}
-    latest = oc_seal_ledger.latest()
+    with pane_room.SQLITE_READ_LOCK:
+        latest = oc_seal_ledger.latest()
     sealed = {core: {key: entry.get(key) for key in ('sealed_at', 'seal', 'via')}
               | {'outcome': oc_seal_ledger.outcome(entry)}
               for core, entry in latest.items() if entry.get('state') != 'reopened'}

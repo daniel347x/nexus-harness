@@ -624,23 +624,259 @@ def test_seat_by_room_sol_on_a_tie(agents):
     assert pick["agent"] == "quick-opus55-xhigh"
 
 
-def test_neon_never_takes_over_short_frontier_families_even_from_a_cached_ladder(agents):
-    from oc_seat_posture import call_families
-    ladders = {"wallclock_optimizers": {"preferred": ["sol61-xhigh", "opus55-xhigh", "neon-xhigh"]}}
-    families = call_families()
-    pick, passed = O.choose_seat(ladders, {"chatgpt": "hot", "claude": "wall", "neon": None}, set(),
+def test_neon_last_resort_runs_when_claude_and_sol_walled_and_skips_when_h2_gate_closed(agents, monkeypatch):
+    import oc_seat_posture as P
+    families = P.call_families()
+    ladders = {
+        "wallclock_optimizers": {
+            "preferred": ["sol61-xhigh", "opus55-xhigh"],
+            "acceptable": ["sol61-max", "opus55-max"],
+            "last_resort": ["neon-xhigh"],
+        }
+    }
+    monkeypatch.setattr(P, "neon_gate_closed", lambda: None)
+    # Claude/Sol stay ahead of Neon whenever either is open (even hot).
+    pick, _ = O.choose_seat(ladders, {"chatgpt": "hot", "claude": "wall", "neon": "cold"}, set(),
+                            families, agents=agents)
+    assert pick["agent"] == "quick-sol61-xhigh" and pick["tier"] == "preferred"
+    # When Claude and Sol are walled (or closed), Neon runs from last_resort.
+    pick, passed = O.choose_seat(ladders, {"chatgpt": "wall", "claude": "wall", "neon": "cold"}, set(),
                                  families, agents=agents)
-    assert pick["agent"] == "quick-sol61-xhigh" and any("Neon forbidden" in reason for reason in passed)
-    pick, _ = O.choose_seat(ladders, {"chatgpt": "wall", "claude": "wall"}, {"neon"}, families, agents=agents)
+    assert pick == {"agent": "quick-neon-xhigh", "seat": "neon-xhigh", "family": "neon",
+                    "band": "cold", "tier": "last_resort"}
+    assert len(passed) == 4
+    # Closed neon or walled neon returns None.
+    pick, _ = O.choose_seat(ladders, {"chatgpt": "wall", "claude": "wall", "neon": "cold"}, {"neon"},
+                            families, agents=agents)
     assert pick is None
+    # While the H2 Neon start gate is closed, Neon is skipped cleanly.
+    monkeypatch.setattr(P, "neon_gate_closed", lambda: "Neon start gate closed (drain)")
+    pick, passed = O.choose_seat(ladders, {"chatgpt": "wall", "claude": "wall", "neon": "cold"}, set(),
+                                 families, agents=agents)
+    assert pick is None and any("Neon start gate closed (drain)" in reason for reason in passed)
+    # Same-tier non-Neon fallback wins when Neon is gate-closed.
+    mixed = {"wallclock_optimizers": {"preferred": ["neon-xhigh", "opus55-xhigh"]}}
+    pick, passed = O.choose_seat(mixed, {"claude": "cold", "neon": "cold"}, set(), families, agents=agents)
+    assert pick["agent"] == "quick-opus55-xhigh"
+    assert any("Neon start gate closed (drain)" in reason for reason in passed)
 
 
-def test_explicit_native_optimizer_refuses_before_any_start(monkeypatch):
-    monkeypatch.setattr(O.subprocess, "run", lambda *_a, **_k: pytest.fail("no subprocess may start"))
-    with pytest.raises(ValueError, match="Neon is forbidden"):
-        O.start_seat("quick-neon-xhigh", "[ap:SOCKET]", None)
-    for mode in ("clock", "tower"):
-        assert O.cmd_start("[ap:PROG01]", agent="quick-neon-xhigh", mode=mode) == 3
+def test_native_launch_id_and_explicit_neon_agent_for_clock_and_tower(start_env, monkeypatch, capsys):
+    from types import SimpleNamespace
+    import oc_receipt
+    import oc_seat_posture as P
+    from oc_posture import CALL_FAMILIES
+
+    monkeypatch.setattr(P, "neon_gate_closed", lambda: None)
+    monkeypatch.setattr(P, "call_families", lambda: dict(CALL_FAMILIES))
+    monkeypatch.setattr(P, "read_ladders", lambda: ({
+        "wallclock_optimizers": {
+            "preferred": ["sol61-xhigh", "opus55-xhigh"],
+            "acceptable": ["sol61-max", "opus55-max"],
+            "last_resort": ["neon-xhigh"],
+        }
+    }, "[ap:UM3CSW]"))
+    monkeypatch.setattr(P, "read_bands", lambda: ({"chatgpt": "wall", "claude": "wall", "neon": "cold"}, "22:00 UTC", None))
+
+    # Auto seat choice picks quick-neon-xhigh for both clock and tower when Claude and Sol are walled.
+    for mode, expected_row in (("clock", O.ROW), ("tower", O.TOWER_ROW)):
+        start_env.clear()
+        assert O.cmd_start("[ap:ROOTAA]", mode=mode, dry_run=True) == 0
+        out = capsys.readouterr().out
+        assert "seat: quick-neon-xhigh (last_resort, neon cold)" in out
+        assert f"--agent quick-neon-xhigh --socket [ap:‹socket›] --program [ap:ROOTAA] --row {expected_row}" in out
+
+    # Explicit --agent quick-neon-xhigh works for both clock and tower when the H2 gate is open.
+    for mode, expected_row in (("clock", O.ROW), ("tower", O.TOWER_ROW)):
+        start_env.clear()
+        assert O.cmd_start("[ap:ROOTAA]", agent="quick-neon-xhigh", mode=mode) == 0
+        assert start_env["agent"] == "quick-neon-xhigh" and start_env["row"] == expected_row
+        capsys.readouterr()
+
+    # While H2 gate is closed, explicit --agent quick-neon-xhigh skips Neon to the next open rung (or exits 3).
+    monkeypatch.setattr(P, "neon_gate_closed", lambda: "Neon start gate closed (drain)")
+    start_env.clear()
+    assert O.cmd_start("[ap:ROOTAA]", agent="quick-neon-xhigh", mode="tower") == 3
+    out = capsys.readouterr().out
+    assert "Neon start gate closed (drain)" in out and "content" not in start_env
+    monkeypatch.setattr(P, "read_bands", lambda: ({"chatgpt": "wall", "claude": "cold", "neon": "cold"}, "22:00 UTC", None))
+    assert O.cmd_start("[ap:ROOTAA]", agent="quick-neon-xhigh", mode="tower") == 0
+    assert start_env["agent"] == "quick-opus55-xhigh" and start_env["row"] == O.TOWER_ROW
+    assert "Neon start gate closed (drain)" in capsys.readouterr().out
+
+    # Native launch receipt retains agy- session id and wait line for both clock and tower rows.
+    monkeypatch.undo()
+    sid = "agy-12345678-1234-4234-8234-123456789abc"
+    rec = oc_receipt.format_receipt(oc_receipt.build_receipt(
+        "ok", session=sid, socket="[ap:SOCKET]", agent="quick-neon-xhigh", allocation="created", ignited=True))
+    seen_cmds = []
+
+    def fake_run(cmd, *_a, **_k):
+        seen_cmds.append(cmd)
+        return SimpleNamespace(returncode=0, stdout=f"⚡ QUICK WORKER {sid} · quick-neon-xhigh\n{rec}\n", stderr="")
+
+    monkeypatch.setattr(O.subprocess, "run", fake_run)
+    for row in (O.ROW, O.TOWER_ROW):
+        got, _, code = O.start_seat("quick-neon-xhigh", "[ap:SOCKET]", "[ap:ROOTAA]", row=row)
+        assert got == sid and code == 0
+        assert f"wait {sid}" in O.wait_line(got)
+    assert seen_cmds[0][2:] == ["quick", "--agent", "quick-neon-xhigh", "--socket", "[ap:SOCKET]",
+                                "--program", "[ap:ROOTAA]", "--row", O.ROW, "--no-wait", "--json"]
+    assert seen_cmds[1][2:] == ["quick", "--agent", "quick-neon-xhigh", "--socket", "[ap:SOCKET]",
+                                "--program", "[ap:ROOTAA]", "--row", O.TOWER_ROW, "--no-wait", "--json"]
+
+
+def test_start_quick_agy_stamps_optimizer_mode_only_for_tower(monkeypatch):
+    import oc_agy
+    import oc_seat
+    seen = []
+    monkeypatch.setattr(oc_seat, "guard_socket", lambda *a, **k: None)
+    monkeypatch.setattr(oc_seat, "SocketRunNumber", lambda socket: None)
+    monkeypatch.setattr(oc_seat, "socket_title", lambda *a, **k: "Tower")
+    monkeypatch.setattr(oc_seat, "conductor_of", lambda program: None)
+    monkeypatch.setattr(oc_seat, "manager_session", lambda: "397")
+    monkeypatch.setattr(oc_seat, "record_first_input", lambda eid, *a, **k: {
+        "text": "go", "message_id": "m1", "stamp": {"v": 1, "kind": "launch"}, "result_boundary": {"socket": "[ap:T]"},
+    })
+    monkeypatch.setattr(oc_agy, "connect", lambda *a, **k: object())
+    monkeypatch.setattr(oc_agy, "call", lambda host, op, **params: (
+        seen.append(params["labels"]) or {"execution_id": "agy-" + params["host_uuid"], "generation": 1}
+    ))
+    monkeypatch.setattr(oc_agy, "wait_ready", lambda host, eid: {"generation": 1})
+    monkeypatch.setattr(oc_agy, "deliver", lambda *a, **k: {"status": "accepted"})
+    monkeypatch.setattr(oc_agy, "receipt_state", lambda receipt: "accepted")
+    oc_seat.start_quick_agy(agent="quick-neon-xhigh", socket="[ap:TWR001]", program="[ap:ROOTAA]", row=O.TOWER_ROW)
+    oc_seat.start_quick_agy(agent="quick-neon-xhigh", socket="[ap:CLK001]", program="[ap:ROOTAA]", row=O.ROW)
+    assert seen[0]["row"] == O.TOWER_ROW and seen[0]["optimizer_mode"] == "tower"
+    assert seen[0]["kind"] == "seat" and seen[0]["lifetime_class"] == "job"
+    assert seen[1]["row"] == O.ROW and "optimizer_mode" not in seen[1]
+    assert seen[1]["kind"] == "seat" and seen[1]["lifetime_class"] == "job"
+
+
+def test_neon_optimizer_and_tower_quiesce_drain_and_closed_gate_on_real_scratch_host(
+        tmp_path, start_env, monkeypatch, capsys):
+    """Real scratch host proof: Neon clock pass (ANALYST.wallclock) and Neon Tower (ANALYST.tower, optimizer_mode=tower)
+    are host `job` sessions counted by `neon_switch quiet` and closed once settled by `neon_switch drain`, and once
+    that real H2 gate is closed, both choose_seat and explicit --agent quick-neon-xhigh skip Neon."""
+    import asyncio
+    import os
+    import shutil
+    import uuid
+    import oc_neon_switch
+    import oc_seat_posture as P
+    import session_card as sc
+    from claude_headless import card_writer
+    from engine.meta import rules as meta_rules
+    from oc_posture import CALL_FAMILIES
+    from test_neon_account import AccountHarness, EMAIL_A, sha_id, until
+    from test_neon_quiet import _write_proc_entry
+
+    async def scenario():
+        rig = AccountHarness(tmp_path, monkeypatch)
+        await rig.start()
+        try:
+            await rig.open_gate("neon:personal")
+            sessions = []
+            for row, extra in ((O.ROW, {}), (O.TOWER_ROW, {"optimizer_mode": "tower"})):
+                _, sess = await rig.launch(
+                    program="[ap:ROOTAA]",
+                    socket=f"[ap:{'CLK001' if row == O.ROW else 'TWR001'}]",
+                    agent="quick-neon-xhigh",
+                    labels={
+                        "kind": "seat",
+                        "lifetime_class": "job",
+                        "accounting_owner": "[ap:ROOTAA]",
+                        "quick": True,
+                        "stamp_v": 1,
+                        "row": row,
+                        "row_by": "override",
+                        "launcher": "oc_seat.quick",
+                        **extra,
+                    },
+                )
+                sessions.append(sess)
+            # Tower birth row + optimizer_mode=tower stay excluded from clock_passes while ANALYST.wallclock stays in.
+            proj = meta_rules.clock_passes([
+                {"id": s.record["execution_id"], "facts": {"metadata": dict(s.record["labels"])},
+                 "phase": "done", "state": "open", "created": 1_700_000_000.0, "socket": s.record["socket"]}
+                for s in sessions
+            ])
+            assert [p["session"] for p in proj["passes"]] == [sessions[0].record["execution_id"]]
+            assert proj["excluded_towers"] == [sessions[1].record["execution_id"]]
+
+            # Settle both turns and mirror their live processes into fake /proc.
+            rig.turn_gate.write_text("go")
+            proc_entries = []
+            for sess in sessions:
+                rec = sess.record
+                eid = rec["execution_id"]
+                mid = str(uuid.uuid4())
+                await rig.client.acall("antigravity", operation="send", execution_id=eid,
+                                       generation=1, message_uuid=mid, original="run pass", submitted="run pass")
+                await until(lambda s=sess, m=mid: rig.host.store.agy_get("receipt", s.sid, m).get("completed"))
+                await until(lambda s=sess: sc.settled(card_writer.neon_card(s.record, source=s.transcript.source())))
+                pw = rec["process_witness"]
+                proc_entries.append(_write_proc_entry(
+                    rig.proc_dir, pw["pid"], comm="agy", ppid=os.getpid(), start_ticks=str(pw["start_ticks"]),
+                    environ={
+                        "AGY_CONTEXT_EXECUTION_ID": eid,
+                        "AGY_CONTEXT_GENERATION": str(rec["generation"]),
+                        "AGY_CONTEXT_BINDING": sess.binding,
+                    },
+                ))
+
+            capsys.readouterr()
+            quiet_rc = await asyncio.to_thread(
+                oc_neon_switch.main, ["quiet", "--json", "--socket", str(rig.host.socket_path)])
+            quiet_before = json.loads(capsys.readouterr().out)
+            seen_sids = {row["session"] for row in quiet_before["processes"] if row.get("owner") == "host"}
+            expected_sids = {s.record["execution_id"] for s in sessions}
+            assert quiet_rc == 1 and quiet_before["verdict"] == "no" and expected_sids <= seen_sids
+
+            # `oc.sh neon_switch drain` closes the H2 gate and closes both settled Neon optimizer/Tower jobs.
+            drain_rc = await asyncio.to_thread(
+                oc_neon_switch.main,
+                ["drain", "--json", "--socket", str(rig.host.socket_path),
+                 "--decider-kind", "dan", "--decider-ref", "optimizer-quiesce-test"])
+            drain_out = json.loads(capsys.readouterr().out)
+            assert drain_rc == 0
+            assert drain_out["gate"]["state"] == "closed" and drain_out["gate"]["reason"] == "drain"
+            assert {row["execution_id"] for row in drain_out["closed"] if row["closed"]} == expected_sids
+            assert rig.saved_quotas == [{"identity": sha_id(EMAIL_A), "label": "neon:personal"}]
+
+            for entry in proc_entries:
+                shutil.rmtree(entry)
+            quiet_after_rc = await asyncio.to_thread(
+                oc_neon_switch.main, ["quiet", "--json", "--socket", str(rig.host.socket_path)])
+            quiet_after = json.loads(capsys.readouterr().out)
+            assert quiet_after_rc == 0 and quiet_after["verdict"] == "yes" and quiet_after["quiet"] is True
+
+            # Against this real closed H2 gate, choose_seat and explicit --agent skip Neon.
+            monkeypatch.setenv("OC_CLAUDE_HOST_SOCKET", str(rig.host.socket_path))
+            ladders = {
+                "wallclock_optimizers": {
+                    "preferred": ["sol61-xhigh", "opus55-xhigh"],
+                    "acceptable": ["sol61-max", "opus55-max"],
+                    "last_resort": ["neon-xhigh"],
+                }
+            }
+            pick, passed = await asyncio.to_thread(
+                O.choose_seat, ladders, {"chatgpt": "wall", "claude": "wall", "neon": "cold"},
+                set(), dict(CALL_FAMILIES), agents=P.AGENTS)
+            assert pick is None and any("Neon start gate closed (drain)" in reason for reason in passed)
+            monkeypatch.setattr(P, "read_ladders", lambda: (ladders, "[ap:UM3CSW]"))
+            monkeypatch.setattr(P, "read_bands",
+                                lambda: ({"chatgpt": "wall", "claude": "wall", "neon": "cold"}, "22:00 UTC", None))
+            monkeypatch.setattr(P, "call_families", lambda: dict(CALL_FAMILIES))
+            for mode in ("clock", "tower"):
+                start_env.clear()
+                rc = await asyncio.to_thread(O.cmd_start, "[ap:ROOTAA]", agent="quick-neon-xhigh", mode=mode)
+                assert rc == 3 and "content" not in start_env
+                assert "Neon start gate closed (drain)" in capsys.readouterr().out
+        finally:
+            await rig.finish()
+
+    asyncio.run(scenario())
 
 
 def test_seat_skips_closed_and_wall_and_refuses_below_frontier(agents):

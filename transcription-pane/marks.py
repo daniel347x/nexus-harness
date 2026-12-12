@@ -20,6 +20,7 @@ from pathlib import Path
 import re
 import sys
 import threading
+from typing import Any
 from uuid import uuid4
 
 _SCRIPTS = str(Path(__file__).resolve().parent.parent / 'scripts')
@@ -58,7 +59,7 @@ ENTITY = {
 #   id=opc-marks@entity,
 #   slice_labels=opc-app-surface,opc-marks,opc-pane,
 #   kind=ast,
-#   comment=Validate and classify a mark entity key against ENTITY (program, session, item, view, model, tag); currently duplicated in browser JS prefixes until GET /api/app/metadata projects descriptors.,
+#   comment=Validate and classify a mark entity key against ENTITY (program, session, item, view, model, tag); Registry.descriptors publishes these grammars and each kind's declared prefixes without serializing behavior.,
 # ]
 def entity(key):
     """The form of an entity key: 'program', 'session', 'item', 'view', 'model' or 'tag'; ValueError for anything else."""
@@ -91,10 +92,32 @@ class Query(dict):
     """A GET's single-valued query fields, so a kind can tell them from a POST body."""
 
 
-class RoundReadsKind:
+class Kind:
+    """Pure class-level descriptors shared by every kind; no store is constructed or read."""
+
+    @classmethod
+    def descriptor(cls) -> dict[str, Any]:
+        """Return fresh JSON data for the kind's immutable declarations and existing request limits."""
+        limits = {'body_bytes': cls.body_limit}
+        if hasattr(cls, 'max_keys'):
+            limits['max_keys'] = cls.max_keys
+        return {
+            'name': cls.name, 'shape': cls.shape, 'prefixes': list(cls.prefixes),
+            'entity_kinds': list(cls.entity_kinds), 'what': cls.what, 'ops': list(cls.ops),
+            'storage_key': cls.storage_key, 'limits': limits,
+        }
+
+
+class RoundReadsKind(Kind):
     """`round-reads`: Dan's explicit read/unread per round, one shard per conversation (round_reads.RoundReads)."""
 
     name = round_reads.KIND
+    shape = 'sharded'
+    prefixes = ('item:',)
+    entity_kinds = ('item',)
+    what = 'Read state'
+    ops = ('set',)
+    storage_key = 'round_reads'
     body_limit = 512 * 1024
     query_fields = frozenset({'of', 'session', 'rev', 'uncached'})
 
@@ -139,10 +162,10 @@ class RoundReadsKind:
 #   id=opc-pane@DocumentKind,
 #   slice_labels=opc-pane,opc-marks,opc-app-surface,
 #   kind=ast,
-#   comment=The single-document kind interface (the marks layer's second shape; LegacyKind answers the same envelope over the marks that predate the layer): shard_of answers None, a GET takes rev= or uncached=1, a POST is {schemaVersion: 1, set: {entity key of the kind's forms: value | null}} (1 to max_keys); read and write go to one mark_document.MarkDocument over the engine store, whose entries the kind's check(key, value, old, now) validates and stamps on write and valid(key, value) keeps on read. uncached=1 re-reads even when the stamp matches. A new single-document kind is a subclass naming its MARK_FILES entry, forms and check, and a KINDS entry.,
+#   comment=Single-document kind interface over MarkDocument: shard_of answers None; GET reads rev or uncached, POST validates the bounded set through check and valid. Subclasses declare their storage key forms and pure descriptor fields; descriptor calls construct no store and existing read-only reads are unchanged.,
 # ]
-class DocumentKind:
-    """A single-document kind: one permanent document in the engine store (mark_document.MarkDocument)."""
+class DocumentKind(Kind):
+    """A single engine document with class-level descriptors and unchanged MarkDocument read/write ownership."""
 
     name = None          # the route's kind name
     mark = None          # its oc_history_settings.MARK_FILES entry
@@ -206,7 +229,7 @@ class DocumentKind:
 #   id=opc-marks@ViewSavedKind,
 #   slice_labels=opc-pane,opc-marks,
 #   kind=ast,
-#   comment=Saved views are typed descriptors in the engine store: a save carries the root identity and render spec (whole:true) with an optional first note, a field-only save is one C8 note, and null unsaves the view without dropping it from recents. Exact versions come from mark_history through this kind's ?versions=1, a GET card may be posted back whole (its read-only viewId/saved/visited/noted fields are accepted and ignored), and no trail or cursor is stored.,
+#   comment=Saved views carry typed roots and render specs in the engine store; class descriptors publish the document shape and set/note/delete operations without constructing it. C8 notes and exact versions retain their existing owner; whole cards accept read-only projection fields and null unsaves without dropping recents. NOTE_MAX aliases note_saves.NOTE_LIMIT.,
 # ]
 class ViewSavedKind(DocumentKind):
     """`view-saved`: View's saved views, keyed view:<view_id>, one per root.
@@ -215,11 +238,17 @@ class ViewSavedKind(DocumentKind):
     device?, whole: true}; a field-only save is the C8 note grammar (text|note with base/operationId/retry/
     parts) for an already saved view; null unsaves it. The store stamps the saved time and keeps the note's
     own noted time. Missing entries still retain whole creation and Undo. Never trimmed or counted with
-    Recent roots.
+    Recent roots. Pure class declarations expose this kind's metadata without opening the document.
     """
 
     name, mark, forms = 'view-saved', 'view_saved', frozenset({'view'})
-    NOTE_MAX = 16000  # the Edit Note window's own limit (note-editor.js LIMIT)
+    shape = 'document'
+    prefixes = ('view:',)
+    entity_kinds = ('view',)
+    what = 'Saved view change'
+    ops = ('set', 'note', 'delete')
+    storage_key = 'view_saved'
+    NOTE_MAX = note_saves.NOTE_LIMIT
     FIELDS = frozenset({'view_id', 'viewId', 'root_kind', 'root_ref', 'rootKind', 'rootRef', 'renderSpec',
                         'rootTitle', 'rootDescription', 'note', 'device', 'whole', 'saved', 'visited', 'noted'})
     ROOT_KINDS = frozenset({'node', 'subtree', 'dock', 'group', 'parcel', 'estate'})
@@ -279,7 +308,7 @@ class ViewSavedKind(DocumentKind):
 #   id=opc-pane@ModelChoicesKind,
 #   slice_labels=opc-pane,opc-marks,
 #   kind=ast,
-#   comment=Shared OpenCode model choices held in the engine store as mark_marks(kind='model') keyed model:<provider>/<model>: partial pin/use commands merge inside MarkDocument's fresh locked check so devices preserve each other's fields; every use stamps server time and keeps its full catalog variant text, Default clears the old variant, pin/unpin keeps the use, nothing expires or is capped, and null removes an entry.,
+#   comment=Model-choice descriptors publish the model prefix and set/delete operations; behavior remains MarkDocument code. Partial pin/use commands merge in the fresh transaction, every use stamps server time and preserves the full variant, Default clears it, pinning keeps use, and null removes the entry without expiry or count caps.,
 # ]
 class ModelChoicesKind(DocumentKind):
     """`model-choices`: Dan's shared saved and recent OpenCode models, keyed `model:<provider>/<model>`.
@@ -290,9 +319,16 @@ class ModelChoicesKind(DocumentKind):
     yields, so a pin from one device and a use from another preserve each other's independent fields. A pin or unpin
     keeps usedAt and variant; a use stamps usedAt every time and keeps the pin; a use without a variant clears it
     (Default). Nothing expires, is pruned or is capped; null removes an entry through DocumentKind.
+    The descriptor reads only these class declarations, never a document.
     """
 
     name, mark, forms = 'model-choices', 'model_choices', frozenset({'model'})
+    shape = 'document'
+    prefixes = ('model:',)
+    entity_kinds = ('model',)
+    what = 'Model choice'
+    ops = ('set', 'delete')
+    storage_key = 'model_choices'
     FIELDS = frozenset({'pinned', 'usedAt', 'variant'})
     COMMANDS = frozenset({'pinned', 'used', 'variant'})
 
@@ -353,7 +389,7 @@ class ModelChoicesKind(DocumentKind):
 #   id=opc-marks@ItemTagsKind,
 #   slice_labels=opc-pane,opc-marks,
 #   kind=ast,
-#   comment=One shared tag vocabulary for permanent item and saved-view entity keys in the engine store through MarkDocument. Definitions keep stable ids and partial name or colour edits; assignment add/remove commands merge under the fresh-read lock without changing stored shapes. No tag-count cap or expiry. Deleting a definition strips its id from known item and view assignments in one transaction; readers ignore undefined ids. Saved views versions item stars notes and bodies are never read or written here.,
+#   comment=One engine-backed tag vocabulary with declarative tag/item/view prefixes and set/delete operations. Stable ids and partial definition or assignment edits merge under MarkDocument; deleting a definition strips all assignments atomically, readers ignore undefined ids, and no count cap expiry or sibling note/body read is introduced by descriptors.,
 # ]
 class ItemTagsKind(DocumentKind):
     """`item-tags`: one colour-tag vocabulary for permanently keyed items and saved views, in the engine store.
@@ -364,6 +400,7 @@ class ItemTagsKind(DocumentKind):
     trimming and archiving. `view:<root key>` uses the marks layer's existing view entity grammar for the same {tags}
     value, independently of the saved trail, note and versions. Unstar, Undo and Save again never change its identity
     or its assignments. Nothing here copies, reads or changes an item or saved view, its star, note or versions.
+    Class-level descriptor fields export only the shared document grammar.
 
     A command is partial and merges into the entry a fresh locked read yields (as model-choices does), so a phone and
     a desktop tagging at once keep each other's changes: a tag takes {name?, color?} (a new tag needs its name; the
@@ -375,6 +412,12 @@ class ItemTagsKind(DocumentKind):
     """
 
     name, mark, forms = 'item-tags', 'item_tags', frozenset({'item', 'view', 'tag'})
+    shape = 'document'
+    prefixes = ('tag:', 'item:', 'view:')
+    entity_kinds = ('tag', 'item', 'view')
+    what = 'Tag'
+    ops = ('set', 'delete')
+    storage_key = 'item_tags'
     COLORS = ('red', 'orange', 'amber', 'green', 'teal', 'cyan', 'blue', 'purple', 'pink', 'gray')
     NAME_MAX = 40   # a tag's name, after its whitespace is folded
     ID = re.compile(r'[a-z0-9]{4,24}\Z')
@@ -491,12 +534,12 @@ def _results_committed(entries, outcomes):
 #   id=opc-marks@LegacyKind,
 #   slice_labels=opc-pane,opc-marks,
 #   kind=ast,
-#   comment=The marks that predate the layer (U2), each a kind over its store, which now commits through MarkStore or SessionPins: GET [?rev=][?uncached=1] answers the single-document envelope {schemaVersion, kind, revision, entries} from the store's own fresh read (its own monotonic revision; an unreadable or unparseable file answers 502 and is never copied aside by a GET). A pins GET that returns entries takes that witness inside the store lock. uncached=1 re-reads even when the stamp matches. POST {schemaVersion: 1, set: {key: value | null}} (a promised-batch kind also takes operationId) checks every key (the kind's forms and the store's own key check) and value first, then ONE store batch callback applies them all inside one transaction, answering the operation receipt (operation id, captured kind, confirmed|uncertain, per-key prior and result values) beside the committed entries and revision captured under the same lock; a failed publication answers 502 unconfirmed with the uncertain receipt (priors, no invented result) so today's client shows the save was not confirmed — no partial commit — and a fresh read that proves every key's result committed answers 200 confirmed instead. A no-effect batch over a damaged document answers 502 read-failure (the store cannot be read, as a GET does) and publishes nothing, with no receipt. A subclass names its store, forms, current() and prepare(key, value), a per-key change for the batch.,
+#   comment=Legacy mark adapters publish class descriptors without stores while retaining the existing engine-backed envelope and read-only polling. Promised-batch writes validate every key then apply one transaction with confirmed or uncertain per-key receipts; failed reads remain unavailable, and per-key C8 note and View-root saves retain their owning protocols.,
 # ]
-class LegacyKind:
+class LegacyKind(Kind):
     """A mark with a legacy file: §16's single-document envelope over its existing store (U2), the file unchanged.
 
-    A kind declares its write promise: ``'batch'`` — one POST set is one promised mutation of the
+    Pure descriptors read class attributes only. A kind declares its write promise: ``'batch'`` — one POST set is one promised mutation of the
     kind's one document, every key validated first and then applied and published by one store batch
     callback under the store's existing locks, the reply carrying the operation receipt. A failed
     publication answers 502 unconfirmed with that receipt, unless a fresh read proves the keys
@@ -656,12 +699,18 @@ class PinsKind(LegacyKind):
 #   id=opc-marks@StarsKind,
 #   slice_labels=opc-pane,opc-marks,opc-history,
 #   kind=ast,
-#   comment=★ on programs and sessions as the stars kind, over oc_pins.SessionPins and its unchanged app-marks/session-pins.json (pins, retained, lineage) and lock, which oc.sh starred, star_new_program, oc_seal --clear-star and trimming's R4 also use. {} stars (a program's retained entry back whole), {mark: 'keep' | null} sets or clears Keep on an active star only (Keep never invents a star), null unstars (a program's entry retained, a session's deleted); the server's own fields in a value (pinned_at, …) are ignored.,
+#   comment=Stars publish program/session descriptor prefixes and set/keep/clear operations over the existing SessionPins engine store. Empty objects star, Keep changes active stars only, and null unstars with retained program lineage; all Store.reader migration and revision fast paths remain verbatim.,
 # ]
 class StarsKind(PinsKind):
-    """`stars`: ★ on programs (`program:<CORE>`, with Keep and retained-on-unstar) and on sessions (`session:<key>`)."""
+    """Program/session stars with pure class descriptors, Keep and retained-on-unstar program lineage."""
 
     name, forms, store_class = 'stars', frozenset({'program', 'session'}), SessionPins
+    shape = 'document'
+    prefixes = ('program:', 'session:')
+    entity_kinds = ('program', 'session')
+    what = 'Star'
+    ops = ('set', 'keep', 'clear')
+    storage_key = 'stars'
 
     @staticmethod
     def _require_migrated():
@@ -701,6 +750,12 @@ class ShowcaseKind(PinsKind):
     its time), null unpins; never a ★."""
 
     name, forms, store_class = 'showcase', frozenset({'program', 'session'}), Showcase
+    shape = 'document'
+    prefixes = ('program:', 'session:')
+    entity_kinds = ('program', 'session')
+    what = 'Pin'
+    ops = ('set', 'clear')
+    storage_key = 'showcase'
 
     def prepare(self, key, value):
         self.checked(key, value)
@@ -712,6 +767,12 @@ class BookmarksKind(PinsKind):
     only: {} bookmarks (a repeated one keeps its time), null removes it."""
 
     name, forms, store_class = 'bookmarks', frozenset({'program'}), Bookmarks
+    shape = 'document'
+    prefixes = ('program:',)
+    entity_kinds = ('program',)
+    what = 'Bookmark'
+    ops = ('set', 'clear')
+    storage_key = 'bookmarks'
 
     def prepare(self, key, value):
         self.checked(key, value)
@@ -724,6 +785,12 @@ class SessionNotesKind(PinsKind):
     Batches still prevalidate then apply per key, not a new multi-key transaction engine."""
 
     name, forms, store_class = 'session-notes', frozenset({'session'}), SessionNotes
+    shape = 'document'
+    prefixes = ('session:',)
+    entity_kinds = ('session',)
+    what = 'Session note'
+    ops = ('set', 'note', 'clear')
+    storage_key = 'session_notes'
     write_promise = 'per-key'  # U04's C8 protocol: per-key saves, no batch receipt folded in
 
     def prepare(self, key, value):
@@ -755,13 +822,19 @@ class SessionNotesKind(PinsKind):
 #   id=opc-marks@ViewRootsKind,
 #   slice_labels=opc-pane,opc-marks,
 #   kind=ast,
-#   comment=Recent roots over the engine store: set and op notes/removals go through its own mark transactions and keep C8 note outcomes with list/revision snapshots. Cards are keyed view:<view_id>, older noted roots stay, and queries keep their exact-version meanings.,
+#   comment=Recent roots publish view-prefix descriptors and touch/note/forget operations; existing engine reads and revision snapshots remain unchanged. Per-op mutations keep C8 note outcomes and list snapshots, older noted roots stay, and exact-version queries retain their meanings.,
 # ]
 class ViewRootsKind(LegacyKind):
     """`view-roots`: View's Recent roots, each root's card keyed `view:<view_id>`, whose root notes are
-    its marks; the store owns list order, notes and coherent revision snapshots."""
+    its marks; the store owns list order, notes and coherent revision snapshots. Descriptors read only class attributes."""
 
     name, forms = 'view-roots', frozenset({'view'})
+    shape = 'document'
+    prefixes = ('view:',)
+    entity_kinds = ('view',)
+    what = 'Recent roots change'
+    ops = ('touch', 'note', 'forget')
+    storage_key = 'view_roots'
     body_limit = view_roots.BODY_LIMIT
     query_fields = frozenset({'rev', 'key', 'uncached'})
     write_promise = 'per-key'  # U03's per-op locked snapshots, kept as they are
@@ -867,12 +940,18 @@ def bind_item_capture(fn):
 #   id=opc-marks@ItemFavoritesKind,
 #   slice_labels=opc-marks,opc-pane,
 #   kind=ast,
-#   comment=item-favorites over the one injected ItemStars store: unchanged reads keep the existing marks envelope; full reads page at most 200 entries with their retained notes on the store's own revision. A read the engine store cannot answer is unavailable rather than empty. POST keeps the existing capture restore unstar and C8 note grammar and whole document reply. No second ItemStars or document cache.,
+#   comment=Item-favorites publish item-prefix descriptors and set/note/clear operations without constructing ItemStars. The one injected store retains read-only revision polling, existing paged reads, capture restore unstar and C8 notes; unavailable stays unavailable, never an empty success or second store.,
 # ]
-class ItemFavoritesKind:
-    """`item-favorites`: ☆ on messages and tool calls, over the pane's one ItemStars instance."""
+class ItemFavoritesKind(Kind):
+    """Message and tool-call stars: pure descriptors over the pane's one injected ItemStars instance."""
 
     name = 'item-favorites'
+    shape = 'document'
+    prefixes = ('item:',)
+    entity_kinds = ('item',)
+    what = 'Star'
+    ops = ('set', 'note', 'clear')
+    storage_key = 'item_favorites'
     forms = frozenset({'item'})
     body_limit = 128 * 1024
     query_fields = frozenset({'rev', 'uncached', 'key', 'versions', 'after', 'limit'})
@@ -990,14 +1069,29 @@ KINDS = {kind.name: kind for kind in (RoundReadsKind, ViewSavedKind, ModelChoice
 #   id=opc-marks@Registry,
 #   slice_labels=opc-pane,opc-marks,opc-app-surface,
 #   kind=ast,
-#   comment=The marks layer's kind registry: one instance of each kind KINDS declares (round-reads, view-saved, model-choices, item-tags, U2's stars, showcase, bookmarks, session-notes and view-roots, and item-favorites over the pane's ItemStars), made on its first request unless the server handed it in with its shared store, so every route and tab of one pane server writes through one store instance per store. item-favorites must be handed in: constructing it with no store is refused, never a second ItemStars. Promised-batch kinds answer their writes with the one operation receipt shape (marks.operation_receipt: operation id, captured kind, confirmed|uncertain, per-key prior and result values).,
+#   comment=The marks layer's kind registry: declarative descriptors read KINDS without constructing stores; kind requests lazily share one instance per kind, with item-favorites supplied by the pane. Existing read-only polling and promised-batch operation receipts stay in their owning adapters.,
 # ]
 class Registry:
-    """One instance of each declared kind, made on its first request, so a kind's store (locks, caches) is shared."""
+    """Publish class descriptors without stores, and lazily share one store instance per requested kind."""
 
     def __init__(self, kinds=None):
         self._made = dict(kinds or {})
         self._lock = threading.Lock()
+
+    # @beacon[
+    #   id=opc-marks@Registry.descriptors,
+    #   slice_labels=opc-app-surface,opc-pane,opc-marks,
+    #   kind=ast,
+    #   comment=Export ordered declarative KINDS metadata and browser-compatible ENTITY patterns with shared polling and batch settings; construct no kind or store and preserve read-only Store.reader polling behavior.,
+    # ]
+    def descriptors(self) -> dict[str, Any]:
+        """Static JSON descriptors only; behavior remains code and this call opens no store."""
+        return {
+            'cadence_ms': 10000, 'batch_limit': 2000, 'document_batch_limit': 100,
+            'entity_patterns': {name: '^' + pattern.pattern.replace(r'\Z', '$')
+                                for name, pattern in ENTITY.items()},
+            'kinds': {name: kind.descriptor() for name, kind in KINDS.items()},
+        }
 
     def kind(self, name):
         if not isinstance(name, str) or not NAME.fullmatch(name):

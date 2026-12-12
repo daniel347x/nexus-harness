@@ -181,6 +181,7 @@ from engine.store import ProgNotMigrated  # noqa: E402  (the fail-closed program
 import published_source  # noqa: E402
 from oc_client import OPENCODE_BASE, auth_header  # noqa: E402  (the one OpenCode client: base URL + password)
 from glimpse_client import GlimpseClient, GlimpseError  # noqa: E402  (oc_view owns daemon URL/token lookup)
+import app_metadata
 from claude_live import ClaudeFacade, HistoryRequestGone, _card_to_record, host_row_fields, normalize_agy_record  # noqa: E402
 import session_card  # noqa: E402
 from claude_glance import ClaudeGlance  # noqa: E402
@@ -255,7 +256,8 @@ CODENOMAD_ORIGINS = ("http://127.0.0.1:9899", "http://localhost:9899")
 CLOUDFLARE_EDGE_HEADERS = ("Cf-Access-Jwt-Assertion", "Cf-Connecting-Ip", "Cf-Ray", "Cf-Warp-Tag-Id")
 # Fixed pages a Cloudflare login's cross-site redirect may land on as a top-level document navigation.
 NAVIGATION_PAGES = frozenset(("", "index.html", "m", "m/", "m.html", "m-programs.html", "sessions",
-                              "sessions.html", "glimpse.html", "tokens", "tokens.html"))
+                              "sessions.html", "glimpse.html", "tokens", "tokens.html", "v2", "v2/"))
+V2_BASE = os.environ.get("OC_MANAGER_V2_BASE", "http://127.0.0.1:9912")
 TOOL_SELECTION_LIMIT = 32 * 1024
 TOOL_UPSTREAM_LIMIT = 16 * 1024 * 1024
 TOOL_PART_LIMIT = 8 * 1024 * 1024
@@ -1340,7 +1342,9 @@ class LaunchRows:
         path = self._path(name)
         if not ids or not path.is_file():
             return []
-        db = sqlite3.connect("file:" + quote(str(path)) + "?mode=ro", uri=True, timeout=self.BUSY_MS / 1000)
+        import pane_room
+        db = sqlite3.connect("file:" + quote(str(path)) + "?mode=ro", uri=True, timeout=self.BUSY_MS / 1000,
+                             factory=pane_room.SerializedConnection)
         try:
             db.execute(f"PRAGMA busy_timeout = {self.BUSY_MS}")
             rows = []
@@ -1439,6 +1443,22 @@ class ToolError(Exception):
     def __init__(self, code, message):
         super().__init__(message)
         self.code = code
+
+
+def structured_http_error(code, payload):
+    """Normalize an HTTP failure without discarding its existing status, receipts or diagnostic fields."""
+    if not isinstance(payload, dict) or "error" not in payload or (not payload["error"] and code < 400):
+        return payload
+    error = payload["error"]
+    if isinstance(error, dict):
+        error = {**error, "code": str(error.get("code") or payload.get("code") or payload.get("status") or f"http_{code}"),
+                 "severity": error.get("severity") if error.get("severity") in ("error", "warning") else "error",
+                 "message": str(error.get("message") or "Request failed"),
+                 "details": error.get("details") if isinstance(error.get("details"), dict) else {}}
+    else:
+        error = {"code": str(payload.get("code") or payload.get("status") or f"http_{code}"),
+                 "severity": "error", "message": str(error or "Request failed"), "details": {}}
+    return {**payload, "ok": False, "message": error["message"], "error": error}
 
 
 def strict_json(raw):
@@ -1589,7 +1609,7 @@ class _ServerCompat(NamedTuple):
 
 
 def _compat_state(httpd):
-    """Lazily initialize per-server compatibility lock and bounded caches (works for test servers too)."""
+    """Lazily initialize per-server compatibility locks and bounded caches (works for test servers too)."""
     lock = getattr(httpd, "_compat_lock", None)
     if lock is None:
         with _COMPAT_INIT_LOCK:
@@ -1597,10 +1617,48 @@ def _compat_state(httpd):
             if lock is None:
                 lock = threading.Lock()
                 httpd._compat_lock = lock
+                httpd._compat_closure_lock = threading.Lock()
+                httpd._compat_compute_lock = threading.Lock()
                 httpd._c0_server_closure_cache = {}
                 httpd._server_compat_cache = {}
                 httpd._nexus_diff_cache = {}
     return lock, httpd._c0_server_closure_cache, httpd._server_compat_cache, httpd._nexus_diff_cache
+
+
+def _get_server_python_closure(httpd, c0_commit: str | None, c0_root: pathlib.Path) -> frozenset[str]:
+    """Singleflight-guarded C0 server Python closure lookup so concurrent requests never stampede ast.parse."""
+    lock, closure_cache, _compat_cache, _nexus_cache = _compat_state(httpd)
+    with lock:
+        cached = closure_cache.get(c0_commit)
+        if cached is not None:
+            return cached
+    closure_lock = getattr(httpd, "_compat_closure_lock", None)
+    if closure_lock is None:
+        _compat_state(httpd)
+        closure_lock = httpd._compat_closure_lock
+    with closure_lock:
+        with lock:
+            cached = closure_cache.get(c0_commit)
+            if cached is not None:
+                return cached
+        computed = _compute_server_python_closure(c0_root)
+        with lock:
+            closure_cache[c0_commit] = computed
+        return computed
+
+
+def _warm_server_python_closure(httpd, companion_source: dict | None) -> None:
+    """Precompute C0's server Python closure off the request path at startup."""
+    if not isinstance(companion_source, dict):
+        return
+    c0_commit = companion_source.get("commit")
+    c0_root = companion_source.get("root")
+    if not c0_commit or not c0_root:
+        return
+    try:
+        _get_server_python_closure(httpd, c0_commit, pathlib.Path(c0_root))
+    except Exception:  # noqa: BLE001
+        pass
 
 
 def _files_equal(a: pathlib.Path, b: pathlib.Path) -> bool:
@@ -1773,41 +1831,47 @@ def _compute_server_python_closure(c0_root: pathlib.Path) -> frozenset[str]:
 
 
 def _server_compat(httpd, c0: dict, c1: dict) -> _ServerCompat:
-    """Compare the server-executing Python closure and browser assets between C0 and C1, cached per (C0, C1)."""
+    """Compare the server-executing Python closure and browser assets between C0 and C1, cached & singleflight per pair."""
     c0_commit = c0.get("commit")
     c1_commit = c1.get("commit")
     if c0_commit == c1_commit:
         return _ServerCompat(True, (), False)
-    lock, closure_cache, compat_cache, _nexus_cache = _compat_state(httpd)
+    lock, _closure_cache, compat_cache, _nexus_cache = _compat_state(httpd)
     pair = (c0_commit, c1_commit)
     with lock:
         cached = compat_cache.get(pair)
         if cached is not None:
             return cached
-        c0_closure = closure_cache.get(c0_commit)
 
-    c0_root = pathlib.Path(c0["root"])
-    c1_root = pathlib.Path(c1["root"])
-    if c0_closure is None:
-        c0_closure = _compute_server_python_closure(c0_root)
+    compute_lock = getattr(httpd, "_compat_compute_lock", None)
+    if compute_lock is None:
+        _compat_state(httpd)
+        compute_lock = httpd._compat_compute_lock
+    with compute_lock:
         with lock:
-            closure_cache[c0_commit] = c0_closure
+            cached = compat_cache.get(pair)
+            if cached is not None:
+                return cached
 
-    c1_pane_dir = c1_root / "transcription-pane"
-    c1_pane_py = (
-        {f"transcription-pane/{entry.name}" for entry in c1_pane_dir.glob("*.py") if entry.is_file()}
-        if c1_pane_dir.is_dir()
-        else set()
-    )
-    check_files = sorted(c0_closure | c1_pane_py)
-    changed = tuple(rel for rel in check_files if not _files_equal(c0_root / rel, c1_root / rel))
-    browser_changed = _companion_browser_changed(c0_root, c1_root) if changed else False
-    result = _ServerCompat(not changed, changed, browser_changed)
-    with lock:
-        if pair not in compat_cache and len(compat_cache) >= _SERVER_COMPAT_CACHE_MAX:
-            compat_cache.pop(next(iter(compat_cache)))
-        compat_cache[pair] = result
-    return result
+        c0_root = pathlib.Path(c0["root"])
+        c1_root = pathlib.Path(c1["root"])
+        c0_closure = _get_server_python_closure(httpd, c0_commit, c0_root)
+
+        c1_pane_dir = c1_root / "transcription-pane"
+        c1_pane_py = (
+            {f"transcription-pane/{entry.name}" for entry in c1_pane_dir.glob("*.py") if entry.is_file()}
+            if c1_pane_dir.is_dir()
+            else set()
+        )
+        check_files = sorted(c0_closure | c1_pane_py)
+        changed = tuple(rel for rel in check_files if not _files_equal(c0_root / rel, c1_root / rel))
+        browser_changed = _companion_browser_changed(c0_root, c1_root) if changed else False
+        result = _ServerCompat(not changed, changed, browser_changed)
+        with lock:
+            if pair not in compat_cache and len(compat_cache) >= _SERVER_COMPAT_CACHE_MAX:
+                compat_cache.pop(next(iter(compat_cache)))
+            compat_cache[pair] = result
+        return result
 
 
 def _nexus_renderer_changed(httpd, n0: dict, n1: dict) -> bool:
@@ -2175,9 +2239,8 @@ def glimpse_catalog_rows(result, key):
 
 
 def glimpse_notices(reply):
-    """The daemon finalizer's status lines on a row envelope, in its order: the archived-node banner, each corrected
-    handle, the archives-left-out footer (a plain Markdown reply carries them in its text already)."""
-    lines = []
+    """Preserve explicit notices plus finalizer status lines beside the exact row-envelope Markdown."""
+    lines = list(reply["notices"]) if isinstance(reply.get("notices"), list) else []
     warning = reply.get("archive_warning")
     if isinstance(warning, str):
         lines += [line for line in warning.split("\n") if line.strip()]
@@ -2192,10 +2255,10 @@ def glimpse_notices(reply):
 
 
 def glimpse_archives_left_out(reply):
-    """How many archived subtrees the daemon left out of a row envelope's render (its footer's count), else None:
+    """How many archived subtrees the daemon left out (a typed count or the row envelope's footer count), else None:
     View offers include_archives in one tap from it."""
     left_out = reply.get("archives_left_out")
-    count = left_out.get("count") if isinstance(left_out, dict) else None
+    count = left_out.get("count") if isinstance(left_out, dict) else left_out
     return count if isinstance(count, int) and not isinstance(count, bool) and count > 0 else None
 
 
@@ -2789,10 +2852,12 @@ def send_prompt(d, request=opencode_json):
 def _default_reaping_queue():
     """Read-only watch queue half of P3 §4.8's reaping line: {items_open, oldest_item_s}, or None."""
     try:
+        import pane_room
         from engine.store import Store
         from engine.seats.watch import reaping as watch_reaping
-        with Store.reader() as eng:
-            return watch_reaping(eng, at=time.time())
+        with pane_room.SQLITE_READ_LOCK:
+            with Store.reader() as eng:
+                return watch_reaping(eng, at=time.time())
     except Exception:  # noqa: BLE001 — unreadable engine store degrades to unavailable, never fails a page
         return None
 
@@ -2811,15 +2876,16 @@ class _RoomHealthReading:
 
     @staticmethod
     def _read():
+        import pane_room
+        room = pane_room.open_room()
+        if room is None:
+            return {}
         try:
-            from engine.room import Room
-            room = Room.open()
-            try:
-                return room.health()
-            finally:
-                room.store.close()
+            return room.health()
         except Exception:  # noqa: BLE001 — unreadable evidence stays visibly unavailable
             return {}
+        finally:
+            pane_room.close_room(room)
 
     def _fill(self):
         try:
@@ -3318,10 +3384,14 @@ class Handler(BaseHTTPRequestHandler):
     #   id=opc-pane@Handler._json,
     #   slice_labels=opc-pane,
     #   kind=ast,
-    #   comment=Serialize JSON and selected OpenCode tool envelopes with separate recorded diff and the final 16 MiB wire bound; escape lone surrogates only for OpenCode selections and forward operational state wire verbatim.,
+    #   comment=Serialize JSON and selected OpenCode tool envelopes with separate recorded diff and the final 16 MiB wire bound; escape lone surrogates only for OpenCode selections and forward operational state wire verbatim. Backup, Boom, Send and View HTTP failures share the typed error envelope while retaining existing status and receipt fields.,
     # ]
     def _json(self, code: int, obj, cors: bool | str = False, headers: dict | None = None):
-        """Preserve selected OpenCode UTF-16 strings/state wire and bound its enlarged envelope."""
+        """Preserve selected OpenCode wire bodies and normalize the App's typed HTTP failures."""
+        path = urlsplit(getattr(self, "path", "")).path
+        if (path.startswith(("/api/glimpse/", "/api/backup/")) or
+                path in ("/api/app/metadata", "/api/boom", "/api/send", "/api/claude/send", "/api/opencode/send")):
+            obj = structured_http_error(code, obj)
         if isinstance(obj, WireRecord):
             # One part, not a duplicate escaped copy of its potentially large body.
             # Only the outer envelope is projected: a tool input key/string named
@@ -4147,9 +4217,9 @@ class Handler(BaseHTTPRequestHandler):
 
     # @beacon[
     #   id=opc-pane@Handler._claude_launch_route,
-    #   slice_labels=opc-pane,opc-manager,opc-app-surface,
+    #   slice_labels=opc-pane,opc-manager,opc-app-surface,opc-agents-prompts,
     #   kind=ast,
-    #   comment=New Manager and naming routes: GET defaults (next Manager-Session name, typed managerSession number, model, thinking from host labels and SessionNames stamps), POST one named launch with a browser-allocated UUID and optional typed managerSession through the operator launcher, POST a sidebar rename into the same name store (preserving any typed manager_session), GET/POST the saved default first messages (FirstMessages) the launch pages send; no paths, prompt or argv from the browser.,
+    #   comment=New Manager and naming routes: GET /api/claude/launch-defaults (next Manager-Session name, typed managerSession number, claude_launch Claude/Antigravity model suggestions and an inline five-level efforts list), POST one named launch with a browser-allocated UUID and optional typed managerSession through the operator launcher, POST a sidebar rename into the same name store (preserving any typed manager_session), GET/POST the saved default first messages (FirstMessages) the launch pages send; no paths, prompt or argv from the browser.,
     # ]
     def _claude_launch_route(self, path, query):
         if path == '/api/claude/first-messages':
@@ -4704,10 +4774,10 @@ class Handler(BaseHTTPRequestHandler):
     #   id=opc-pane@Handler._boom_route,
     #   slice_labels=opc-pane,
     #   kind=ast,
-    #   comment=POST /api/boom behind the shared loopback/Serve origin guard. The bridge owns the cutover gate, the in-process Engine Room reads and the fixed CLI routes: before prog_boom_meta's migrated_v2_at every mode answers HTTP 503 with Retry-After: 5 and code boom_migration_pending; after it, program, operation, questions and answer come from read-only Room with no child, while list and the deliberate rebuild/ask run one fixed-argv child under PaneActivity. Bounded same-origin JSON goes in and the existing final-wire convention goes out, including 202 operation acknowledgements. A gone page stops waiting without cancelling its child.,
+    #   comment=POST /api/boom behind the shared origin guard retains the bridge's migration gate, read-only Room reads, fixed CLI routes and 202 receipts. Failures use structured error objects; migration pending retains HTTP 503 with Retry-After: 5. A gone page stops waiting without cancelling its child.,
     # ]
     def _boom_route(self, query):
-        """💥 Boom: the browser's body only; argv, checkout, Room reads and children belong to boom_bridge."""
+        """💥 Boom keeps its bridge ownership and returns the shared structured HTTP failure envelope."""
         try:
             self._claude_origin()
             if self.command != 'POST':
@@ -4720,19 +4790,9 @@ class Handler(BaseHTTPRequestHandler):
                 return None  # nobody is listening any more; the child keeps its payload for the next ask
             return self._glimpse_json(*reply)
         except boom_bridge.BoomMigrationPending as error:
-            # The one answer with a header, so write it directly: Retry-After tells the page to come back after the
-            # cutover instead of treating the refusal as a lost operation.
-            body = json.dumps({'schemaVersion': 1, 'status': 'error', 'code': error.detail_code,
-                               'error': str(error)}, ensure_ascii=False, separators=(',', ':')).encode('utf-8')
-            self.send_response(503)
-            self.send_header('Content-Type', 'application/json; charset=utf-8')
-            self.send_header('Content-Length', str(len(body)))
-            self.send_header('Cache-Control', 'no-store')
-            self.send_header('Retry-After', '5')
-            self.end_headers()
-            if self.command != 'HEAD':
-                self.wfile.write(body)
-            return None
+            # Retain Retry-After through the shared serializer: the migration refusal is not a lost operation.
+            return self._json(503, {'schemaVersion': 1, 'status': 'error', 'code': error.detail_code,
+                                    'error': str(error)}, headers={'Retry-After': '5'})
         except boom_bridge.BoomError as error:
             return self._json(error.code, {'schemaVersion': 1, 'status': 'error', 'error': str(error)})
         except (ReaderError, ToolError) as error:
@@ -6101,6 +6161,80 @@ class Handler(BaseHTTPRequestHandler):
         except ReaderError as e:
             return self._json(e.code, {"error": str(e)})
 
+    # ---- Manager App v2 thin reverse proxy (stateless pass-through to 127.0.0.1:9912)
+    # @beacon[
+    #   id=opc-v2@Handler._v2_proxy,
+    #   slice_labels=opc-pane,opc-v2,opc-v2-toggle,
+    #   kind=ast,
+    #   comment=Stateless HTTP reverse-proxy pass-through from V1 (:9911) to V2 (:9912) for /v2/* and /api/v2/* behind V1's _claude_origin auth gate: GET/HEAD everywhere and bounded JSON POST/PUT/DELETE for /api/v2/* strictly behind _claude_origin + Content-Type: application/json CSRF checks (zero V2 logic in V1; clean 503 JSON when V2 is stopped).,
+    # ]
+    def _v2_proxy(self, parsed):
+        import http.client
+        is_api = parsed.path.startswith("/api/v2/")
+        is_write = self.command in ("POST", "PUT", "DELETE")
+        if self.command not in ("GET", "HEAD") and not (is_api and is_write):
+            return self._json(405, {"ok": False, "error": "Manager v2 route method not allowed"})
+        try:
+            self._claude_origin(page=(parsed.path in ("/v2", "/v2/")))
+        except ReaderError as e:
+            return self._json(e.code, envelope(status=e.status, error=str(e)))
+        if parsed.path == "/v2":
+            loc = "/v2/" + (f"?{parsed.query}" if parsed.query else "")
+            self.send_response(302)
+            self.send_header("Location", loc)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            self._reply_status, self._reply_bytes = 302, 0
+            return
+        req_body = None
+        fwd_headers = {}
+        if is_write:
+            ctype = self.headers.get("Content-Type", "").split(";", 1)[0].strip().lower()
+            if ctype != "application/json":
+                return self._json(403, envelope(status="origin", error="same-origin JSON v2 write only"))
+            length_str = self.headers.get("Content-Length", "")
+            dup_len = hasattr(self.headers, "get_all") and len(self.headers.get_all("Content-Length", [])) != 1
+            if self.headers.get("Transfer-Encoding") or dup_len or not re.fullmatch(r"[0-9]{1,10}", length_str):
+                return self._json(400, {"ok": False, "status": "schema", "error": "a bounded Content-Length JSON body is required"})
+            n = int(length_str)
+            if n > 512 * 1024:
+                return self._json(413, {"ok": False, "status": "body-limit", "error": "request body exceeds size bound"})
+            req_body = self.rfile.read(n) if n else b""
+            if len(req_body) != n:
+                return self._json(400, {"ok": False, "status": "schema", "error": "incomplete request body"})
+            fwd_headers["Content-Type"] = self.headers.get("Content-Type") or "application/json"
+            fwd_headers["Content-Length"] = str(len(req_body))
+        base = urlsplit(getattr(self.server, "v2_base", None) or V2_BASE)
+        target_path = parsed.path + (f"?{parsed.query}" if parsed.query else "")
+        for name in ("Accept", "Accept-Encoding"):
+            val = self.headers.get(name)
+            if val:
+                fwd_headers[name] = val
+        conn = None
+        try:
+            conn = http.client.HTTPConnection(base.hostname or "127.0.0.1", base.port or 9912, timeout=10)
+            conn.request(self.command, target_path, body=req_body, headers=fwd_headers)
+            resp = conn.getresponse()
+            body = b"" if self.command == "HEAD" else resp.read()
+            self.send_response(resp.status)
+            for hdr in ("Content-Type", "Cache-Control", "Content-Encoding", "Vary", "Location", "X-Content-Type-Options"):
+                val = resp.getheader(hdr)
+                if val is not None:
+                    self.send_header(hdr, val)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            if self.command != "HEAD":
+                self.wfile.write(body)
+            self._reply_status, self._reply_bytes = resp.status, len(body)
+        except Exception as e:  # noqa: BLE001
+            self._json(503, {"ok": False, "error": "Manager App v2 unavailable", "detail": str(e)})
+        finally:
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:  # noqa: BLE001
+                    pass
+
     # ---- OpenCode proxy
     def _proxy(self):
         path = self.path[len("/oc"):] or "/"
@@ -6136,7 +6270,10 @@ class Handler(BaseHTTPRequestHandler):
                     self._claude_origin(page=path.lstrip("/") in NAVIGATION_PAGES)
                 except ReaderError as e:
                     return self._json(e.code, envelope(status=e.status, error=str(e)))
-            counted = self.command == "POST" and (path in MUTATION_PATHS or path.startswith("/oc/"))
+            counted = (
+                (self.command == "POST" and (path in MUTATION_PATHS or path.startswith("/oc/")))
+                or (self.command in ("POST", "PUT", "DELETE") and path.startswith("/api/v2/"))
+            )
             if counted:
                 _activity.begin(path)
             try:
@@ -6314,14 +6451,49 @@ class Handler(BaseHTTPRequestHandler):
             return fail(502, "read-failure", "read aloud failed: " + type(e).__name__)
 
     # @beacon[
+    #   id=opc-pane@Handler._app_metadata_route,
+    #   slice_labels=opc-app-surface,opc-pane,opc-marks,
+    #   kind=ast,
+    #   comment=The one same-origin GET metadata surface builds all twelve registry families fail-closed, preserves the model projection and sends commit-pinned strong ETags with empty conditional 304 replies. Bare test servers resolve HEAD through the builder; no duplicate route or fallback registry exists.,
+    # ]
+    def _app_metadata_route(self, query):
+        """Serve the authoritative metadata representation, or a source-specific structured failure."""
+        try:
+            self._claude_origin()
+            if self.command != "GET":
+                raise ToolError(405, "App metadata is GET only")
+            if query:
+                raise ToolError(400, "App metadata takes no query parameters")
+            source = getattr(self.server, "companion_source", None)
+            commit = source.get("commit") if isinstance(source, dict) else None
+            payload = app_metadata.build_metadata(commit=commit)
+            etag = app_metadata.etag_for(payload)
+            validators = [value.strip().removeprefix("W/").strip()
+                          for value in self.headers.get("If-None-Match", "").split(",")]
+            headers = {"ETag": etag}
+            if etag in validators or "*" in validators:
+                return self._send(304, b"", cache_control="no-cache", headers=headers)
+            body = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+            return self._send(200, body, cache_control="no-cache", headers=headers)
+        except (ReaderError, ToolError) as error:
+            return self._json(error.code, structured_http_error(error.code, {
+                "status": getattr(error, "status", "request"), "error": str(error)}))
+        except Exception as error:
+            return self._json(500, {"ok": False, "error": {
+                "code": "metadata_unavailable", "severity": "error", "message": str(error),
+                "details": {"source": getattr(error, "source", "app_metadata"),
+                            "reason": getattr(error, "reason", str(error))}}})
+
+    # @beacon[
     #   id=opc-pane@Handler._glimpse_route,
     #   slice_labels=opc-pane,opc-view,opc-app-surface,
     #   kind=ast,
-    #   comment=Retains guarded finite render catalog ancestors and writer dispatch; the independent refresh-activity GET reads broker-local observation without MCP initialization and advances only this response age. All origin method and query guards precede client construction; no status cache or rendering gate.,
+    #   comment=The guarded View funnel validates discriminated render requests, returns typed resolutions and notices, and shares structured HTTP failures. Legacy parcel callers retain their exact reads. Catalog supports the injected owner and request-local factory; independent refresh observation still bypasses MCP initialization without a cache or rendering gate.,
     # ]
     def _glimpse_route(self, path, query):
-        """Guarded reads, with independent broker observation and unchanged render ownership."""
-        from glimpse_client import view_timing, advance_refresh_activity, unavailable_refresh_activity
+        """Typed View reads retain the existing render owner and independent broker observation."""
+        from glimpse_client import (view_timing, advance_refresh_activity, unavailable_refresh_activity,
+                                    validate_render_request, normalize_view_resolution)
 
         timing = view_timing(path)
         self._view_timing_trace = timing.__enter__()
@@ -6337,6 +6509,7 @@ class Handler(BaseHTTPRequestHandler):
             if query:
                 raise ToolError(400, "glimpse routes take no query parameters")
             factory = getattr(self.server, "glimpse_client_factory", GlimpseClient)
+            glimpse_override = getattr(self.server, "glimpse", None)
             if path == "/api/glimpse/refresh-activity":
                 try:
                     response, point = factory().read_refresh_activity()
@@ -6346,7 +6519,9 @@ class Handler(BaseHTTPRequestHandler):
                 return self._glimpse_json(200, response)
             now = lambda: datetime.datetime.now(datetime.timezone.utc).isoformat().replace("+00:00", "Z")
             if path.endswith("catalog"):
-                response = {"schemaVersion": 1, "groups": [], "docks": [], "errors": []}
+                if glimpse_override is not None:
+                    return self._glimpse_json(200, glimpse_override.catalog())
+                response = {"schemaVersion": 1, "ok": True, "groups": [], "docks": [], "errors": [], "notices": []}
                 for key, family, verb, params in (("groups", "slice_group", "list", {"detail": "full"}),
                                                  ("docks", "anchor", "dock.list", {"detail": "full", "favorites_only": True})):
                     try:
@@ -6358,11 +6533,33 @@ class Handler(BaseHTTPRequestHandler):
                         if "client" in locals() and hasattr(client, "safe_error"):
                             detail = client.safe_error(detail)
                         response["errors"].append({"source": key, "error": NO_GLIMPSE_TAB + " " + detail})
+                        response["notices"].append({"code": "catalog_unavailable", "severity": "warning",
+                                                    "message": NO_GLIMPSE_TAB + " " + detail})
                 response["readAt"] = now()
                 return self._glimpse_json(200, response)
             if self.headers.get_content_type() != "application/json":
                 raise ToolError(400, "glimpse POST requires application/json")
             data = self._bounded_json(TOOL_PART_LIMIT)
+            render_request = None
+            if path.endswith("/render") and isinstance(data, dict) and "render_request" in data:
+                if set(data) != {"render_request"}:
+                    raise ToolError(400, "render takes one render_request")
+                render_request = validate_render_request(data["render_request"])
+                options = glimpse_options(render_request.get("options", {}))
+                if glimpse_override is not None:
+                    return self._glimpse_json(200, glimpse_override.render(render_request))
+                kind = render_request["kind"]
+                if kind == "estate":
+                    # A single parcel is also an estate. include_rows selects its existing run funnel,
+                    # preserving formal specs and focused row occurrences without a second wire grammar.
+                    data = {"kind": "parcel" if options.get("include_rows") else "estate",
+                            "value": render_request["ref"], "options": options}
+                elif kind in ("tags", "symbols"):
+                    data = {"kind": "parcel", "value": {kind: render_request[kind], "root": render_request["root"]},
+                            "options": options}
+                else:
+                    value = "modal" if kind == "modal" else {kind: render_request["ref"]}
+                    data = {"kind": "parcel", "value": value, "options": options}
             if path.endswith("cache-refresh"):
                 if data != {}:
                     raise ToolError(400, "cache-refresh requires an empty JSON object")
@@ -6428,7 +6625,8 @@ class Handler(BaseHTTPRequestHandler):
             value = data["value"]
             if not isinstance(value, (str, dict)):
                 raise ToolError(400, "value must be a string or object; estate arrays use a JSON string")
-            validate_glimpse_value(value, estate=data["kind"] == "estate")
+            if not (render_request is not None and render_request["kind"] == "modal"):
+                validate_glimpse_value(value, estate=data["kind"] == "estate")
             # Arrays are an estate JSON-string form in the daemon's public handle grammar.
             if data["kind"] == "estate":
                 if "include_rows" in options:
@@ -6498,6 +6696,14 @@ class Handler(BaseHTTPRequestHandler):
                 response["notices"] = notices
             if left_out:
                 response["archivesLeftOut"] = left_out
+            if render_request is not None:
+                response.update(ok=True, view_resolution=normalize_view_resolution(render_request, reply),
+                                rows=rows, root_summary=reply.get("root_summary", rows[0] if rows else None)
+                                if isinstance(reply, dict) else None,
+                                archives_left_out=left_out or 0,
+                                notices=[line if isinstance(line, dict) else {
+                                            "code": "render_notice", "severity": "warning", "message": line}
+                                         for line in notices])
             return self._glimpse_json(200, response)
         except ReaderError as error:
             return self._glimpse_json(error.code, {"schemaVersion": 1, "status": error.status, "error": str(error)})
@@ -6505,17 +6711,21 @@ class Handler(BaseHTTPRequestHandler):
             return self._glimpse_json(error.code, {"schemaVersion": 1, "status": "request", "error": str(error)})
         except GlimpseError as error:
             return self._glimpse_json(502, {"schemaVersion": 1, "status": "daemon", "error": str(error)})
-        except (ValueError, TypeError, UnicodeError, RecursionError):
-            return self._glimpse_json(400, {"schemaVersion": 1, "status": "request", "error": "invalid glimpse request or UTF-8 text"})
+        except (ValueError, TypeError, UnicodeError, RecursionError) as error:
+            return self._glimpse_json(400, {"schemaVersion": 1, "status": "request",
+                                          "error": str(error) or "invalid glimpse request or UTF-8 text"})
         finally:
             timing.__exit__(*sys.exc_info())
             self._view_timing_trace = None
 
     def _glimpse_json(self, code, response):
-        """Apply the existing 16 MiB final-wire convention without altering _json's splice."""
+        """Apply typed failures and the existing 16 MiB final-wire convention without altering _json's splice."""
         from glimpse_client import _view_timing_event
 
         _view_timing_event("App response encoding start", status=code)
+        path = urlsplit(getattr(self, "path", "")).path
+        if path.startswith("/api/glimpse/") or path == "/api/boom":
+            response = structured_http_error(code, response)
         raw = json.dumps(response, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
         _view_timing_event("App response encoding end", status=code, wire_bytes=len(raw))
         if len(raw) > TOOL_UPSTREAM_LIMIT:
@@ -6912,12 +7122,17 @@ class Handler(BaseHTTPRequestHandler):
 
     # @beacon[
     #   id=opc-pane@Handler._dispatch,
-    #   slice_labels=opc-pane,opc-runtime-code,
+    #   slice_labels=opc-pane,opc-runtime-code,opc-v2,opc-v2-toggle,
     #   kind=ast,
-    #   comment=Desktop HTTP dispatch sends paths under /oc/ and JSON /api/send through the existing _claude_origin policy before upstream access; HTML routes select the newest compatible published snapshot via _page_source_plan (holding paired C0/N0 with restart-required meta when server Python and browser/NEXUS assets both changed, and honoring compatible materialized ?_c=&_n= iframe pins) and stamp /src/companion/<commit>/ and /src/nexus/<commit>/ via asset_document, exposes startup and additive page_source identity on /api/pane-quiet, routes deliberate Neon and Claude session counts to their read-only census funnels, keeps other specialized routes on their own funnels and keeps the CodeNomad watcher local.,
+    #   comment=Desktop dispatch adds the one App metadata route beside existing specialized funnels. OpenCode, Send and Manager v2 preserve the same-origin policy and v2 proxy. HTML keeps compatible published snapshot selection, commit-addressed assets and pane-quiet source identity through _page_source_plan; census readers and the local CodeNomad watcher retain their owners.,
     # ]
     def _dispatch(self):
+        """Route the one metadata surface without changing the v2 proxy or published-page selection."""
         parsed = urlsplit(self.path)
+        if parsed.path == "/v2" or parsed.path.startswith(("/v2/", "/api/v2/")):
+            return self._v2_proxy(parsed)
+        if parsed.path == "/api/app/metadata":
+            return self._app_metadata_route(parsed.query)
         if parsed.path.startswith("/api/glimpse/"):
             return self._glimpse_route(parsed.path, parsed.query)
         if parsed.path.startswith("/src/nexus/"):
@@ -7079,8 +7294,13 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_OPTIONS(self):
         path = urlsplit(self.path).path
+        if path == "/api/app/metadata":
+            return self._json(403, structured_http_error(403, {"status": "origin",
+                               "error": "App metadata grants no cross-origin preflight"}))
         if self._cloudflare_bound():
             return self._json(403, envelope(status="origin", error="the Cloudflare door grants no cross-origin preflight"))
+        if path == "/v2" or path.startswith(("/v2/", "/api/v2/")):
+            return self._json(403, {"ok": False, "error": "Manager v2 routes grant no cross-origin preflight"})
         if path.startswith(("/api/glimpse/", "/src/nexus/")) or path.lstrip("/") in GLIMPSE_PAGES:
             return self._json(403, {"schemaVersion": 1, "status": "origin", "error": "glimpse grants no cross-origin preflight"})
         if path.startswith("/src/companion/"):
@@ -7185,16 +7405,91 @@ class Handler(BaseHTTPRequestHandler):
     do_GET = do_POST = do_PATCH = do_PUT = do_DELETE = do_HEAD = _route
 
 
+class _TimestampedDiagnosticStream:
+    """Line-buffered, pipe-safe text stream that timestamps every line and writes via DiagnosticLog.
+
+    Replaces transcription-pane/start.sh's external awk + diagnostic_log.py process substitutions so
+    V1 runs with zero pipe helper subprocesses, zero leaked caller binding env vars or FDs, and
+    identical %Y-%m-%dT%H:%M:%S%z timestamps + 4 MiB / 2 MiB bounded tails.
+    """
+
+    encoding = "utf-8"
+
+    def __init__(self, diag_log, *, lock: threading.Lock | None = None, clock=time.localtime) -> None:
+        self._diag = diag_log
+        self._lock = lock or threading.Lock()
+        self._clock = clock
+        self._pending = ""
+
+    def isatty(self) -> bool:
+        return False
+
+    def _stamp(self) -> str:
+        return time.strftime("%Y-%m-%dT%H:%M:%S%z", self._clock())
+
+    def _emit_lines(self, lines: list[str]) -> None:
+        if not lines:
+            return
+        stamp = self._stamp()
+        payload = "".join(f"{stamp} {line}\n" for line in lines)
+        try:
+            self._diag.write(payload)
+        except OSError:
+            pass
+
+    def write(self, data: str) -> int:
+        if not data:
+            return 0
+        text = str(data)
+        with self._lock:
+            combined = self._pending + text
+            parts = combined.split("\n")
+            self._pending = parts.pop()
+            if parts:
+                self._emit_lines(parts)
+        return len(text)
+
+    def flush(self) -> None:
+        with self._lock:
+            if self._pending:
+                pending = self._pending
+                self._pending = ""
+                self._emit_lines([pending])
+
+
+def _install_diagnostic_log(log_path: str | pathlib.Path) -> _TimestampedDiagnosticStream:
+    """Route stdout, stderr, and stdout/stderr logging StreamHandlers through bounded timestamped DiagnosticLog."""
+    import logging
+    import diagnostic_log  # type: ignore[import-not-found]
+    diag = diagnostic_log.DiagnosticLog(pathlib.Path(log_path))
+    shared_lock = threading.Lock()
+    old_out, old_err = sys.stdout, sys.stderr
+    out_stream = _TimestampedDiagnosticStream(diag, lock=shared_lock)
+    err_stream = _TimestampedDiagnosticStream(diag, lock=shared_lock)
+    sys.stdout = out_stream  # type: ignore[assignment]
+    sys.stderr = err_stream  # type: ignore[assignment]
+    for h in list(logging.getLogger().handlers):
+        if isinstance(h, logging.StreamHandler) and getattr(h, "stream", None) in (old_out, old_err):
+            h.stream = err_stream
+    return err_stream
+
+
 # @beacon[
 #   id=opc-pane@main,
 #   slice_labels=opc-runtime-code,opc-pane,opc-view,
 #   kind=ast,
-#   comment=Starts PaneHTTPServer (whose shutdown wakes parked /api/cards requests with 503), resident readers, the pane-sampler and the one program-cards-builder from the bound companion snapshot; card routes read only that builder publication. Each waiting View owns one request thread. Startup companion_source (C0) and nexus_source (N0, honoring --nexus-commit) remain the running-code identities on /api/pane-quiet while HTML routes follow the newest server-compatible published snapshot via _page_source_plan; activation retains the quiet restart.,
+#   comment=Starts PaneHTTPServer (whose shutdown wakes parked /api/cards requests with 503), optional pipe-free --log-file timestamped DiagnosticLog redirection, resident readers, the pane-sampler, background C0 server-Python-closure precomputation (preventing post-push ast.parse request stampedes) and the one program-cards-builder from the bound companion snapshot; card routes read only that builder publication. Each waiting View owns one request thread. Startup companion_source (C0) and nexus_source (N0, honoring --nexus-commit) remain the running-code identities on /api/pane-quiet while HTML routes follow the newest server-compatible published snapshot via _page_source_plan; activation retains the quiet restart.,
 # ]
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Transcription pane HTTP server")
     parser.add_argument("--nexus-commit", default=None, help="Pinned 40-hex NEXUS commit materialized before restart")
+    parser.add_argument("--log-file", default=None, help="Bounded timestamped diagnostic log path (pipe-free)")
     args = parser.parse_args(argv)
+
+    if args.log_file:
+        _install_diagnostic_log(args.log_file)
+    if hasattr(signal, "SIGHUP"):
+        signal.signal(signal.SIGHUP, signal.SIG_IGN)
 
     store = published_source.SourceStore()
     companion_source = published_source.identity_from_file(__file__)
@@ -7227,6 +7522,13 @@ def main(argv: list[str] | None = None) -> int:
     httpd.source_store = store
     httpd.companion_source = companion_source
     httpd.nexus_source = nexus_source
+    # Warm C0's server Python closure off the request path so post-push HTML requests never stampede ast.parse.
+    threading.Thread(
+        target=_warm_server_python_closure,
+        args=(httpd, companion_source),
+        name="server-closure-warm",
+        daemon=True,
+    ).start()
     # The sidebar tree asks Meta (spec VXED27 §5 M13): one batch read of its index a read, wired here only, so a test
     # that imports this module never opens the live store.
     import oc_meta

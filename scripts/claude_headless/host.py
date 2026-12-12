@@ -68,6 +68,12 @@ STATE_OVERLAY_KEYS = frozenset({'reconnect_policy', 'supervision_attention', 'la
 ROW_SLICE_MS = 20
 ROW_COMMIT_HEADROOM_MS = 10  # FULL-sync commits/checkpoints are part of the measured page, not free work.
 ROW_YIELD_TURNS = 8  # Let socket accept/read/dispatch/write finish before another projection slice.
+RECLAIM_TARGET_MS = 5.0
+RECLAIM_SLOW_MS = 10.0
+RECLAIM_IDLE_SECONDS = 5.0
+RECLAIM_INITIAL_PAGES = 8
+RECLAIM_MAX_PAGES = 64
+RECLAIM_MAX_COOLDOWN_SECONDS = 30.0
 LOOP_LAG_TICK_SECONDS = 1
 LOOP_LAG_WINDOW_SECONDS = 60
 HOST_DRAIN_SECONDS = 30
@@ -2996,6 +3002,10 @@ class Host:
         self._ws_parts_cursor_loaded = False
         self._ws_parts_persisted = None
         self._ws_running = False
+        self._reclaim_pages = RECLAIM_INITIAL_PAGES
+        self._reclaim_seen_commit = None
+        self._reclaim_quiet_since = None
+        self._reclaim_not_before = 0.0
         # Set by the Supervisor only for a tick failure no single session explains; the next clean tick clears it.
         self.supervision_error = self.supervision_error_detail = self.last_supervision_error = None
         # A lost writer is NOT permission to spawn another process. Inherited flock
@@ -3931,7 +3941,7 @@ class Host:
     #   id=opc@Host.maintain_working_store,
     #   slice_labels=opc-rows,opc-host-store,opc-stores,
     #   kind=ast,
-    #   comment=Bounded core working-store maintenance on the event loop (250-entry / 20 ms cooperative slice budget, deferred durability under group sync, yielding to live I/O): retires closed-stream and legacy Claude row sets, honors forget precedence, runs closure_slice (pruning closed-generation Neon hook, hook_sha, delivered batch, and responded control rows with retired coverage), runs maintain_once_slices (duplicate observation_inventoried cleanup, forgotten sessions' observations, and 30-day finished observer_recoveries), and executes deferred incremental page reclamation under Syncer checkpoint ownership.,
+    #   comment=Bounded core working-store maintenance on the event loop (250-entry / 20 ms cooperative slice budget, deferred durability under group sync, yielding to live I/O): retires closed-stream and legacy Claude row sets, honors forget precedence, runs closure_slice (pruning closed-generation Neon hook, hook_sha, delivered batch, and responded control rows with retired coverage), runs maintain_once_slices (duplicate observation_inventoried cleanup, forgotten sessions' observations, and 30-day finished observer_recoveries), and executes write-quiet idle, adaptive time-budgeted incremental page reclamation (<= 5 ms target, slow-seek cooldown) under Syncer checkpoint ownership.,
     # ]
     async def maintain_working_store(self, *, limit=ROW_PAGE_EVENTS):
         """One bounded cooperative maintenance pass on the core event loop; never blocks startup or live I/O."""
@@ -4181,16 +4191,46 @@ class Host:
             if not self.stopping and self.monotonic() < deadline and not self.store.depth:
                 await self.maintain_once_slices(deadline, summary)  # N2's three slices, inside the same budget
             if not self.stopping and self.monotonic() < deadline and not self.store.depth:
-                if self.store.db.execute('PRAGMA freelist_count').fetchone()[0] > 0:
-                    with self.store.deferred():
-                        rec = self.store.reclaim_pages(64)
-                    summary['reclaimed_pages'] = rec.get('reclaimed_pages', 0)
+                summary['reclaimed_pages'] = self._reclaim_working_store_step()
             return {**summary, 'status': 'ok'}
         except Exception as error:
             summary['errors'].append(f'{type(error).__name__}: {str(error)[:200]}')
             return {**summary, 'status': 'error'}
         finally:
             self._ws_running = False
+
+    def _reclaim_working_store_step(self):
+        """Reclaim freelist pages only when write-quiet and no forgets are active, adapting pages to RECLAIM_TARGET_MS."""
+        now = self.monotonic()
+        commit_seq = self.store.commit_seq
+        if self._reclaim_seen_commit is None or commit_seq != self._reclaim_seen_commit:
+            self._reclaim_seen_commit = commit_seq
+            self._reclaim_quiet_since = now
+            return 0
+        if self.forget_queue or self.forget_current is not None or self.forget_admitting:
+            self._reclaim_quiet_since = now
+            return 0
+        if (now - self._reclaim_quiet_since) < RECLAIM_IDLE_SECONDS or now < self._reclaim_not_before:
+            return 0
+        if self.store.db.execute('PRAGMA freelist_count').fetchone()[0] <= 0:
+            return 0
+        pages = max(1, min(RECLAIM_MAX_PAGES, int(self._reclaim_pages)))
+        started = self.monotonic()
+        with self.store.deferred():
+            rec = self.store.reclaim_pages(pages)
+        ended = self.monotonic()
+        self._reclaim_seen_commit = self.store.commit_seq
+        reclaimed = rec.get('reclaimed_pages', 0)
+        elapsed_ms = max(0.0, (ended - started) * 1000.0)
+        if reclaimed > 0:
+            if elapsed_ms > RECLAIM_TARGET_MS:
+                self._reclaim_pages = max(1, int(pages * (RECLAIM_TARGET_MS / elapsed_ms)))
+            elif elapsed_ms < RECLAIM_TARGET_MS / 2.0:
+                self._reclaim_pages = min(RECLAIM_MAX_PAGES, max(pages + 1, pages * 2))
+        if elapsed_ms > RECLAIM_SLOW_MS:
+            cooldown = min(RECLAIM_MAX_COOLDOWN_SECONDS, max(2.0, elapsed_ms / RECLAIM_TARGET_MS))
+            self._reclaim_not_before = ended + cooldown
+        return reclaimed
 
     def n2_health(self):
         """N2's progress for ``health`` (P4 rev 2.7 §12): the duplicate walk's persisted state, the observation pass's

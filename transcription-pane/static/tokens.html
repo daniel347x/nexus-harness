@@ -2,6 +2,7 @@
 <html lang="en">
 <head>
   <meta charset="utf-8">
+<script src="/app-metadata.js"></script>
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <title>📊 Tokens · where they go</title>
   <link rel="stylesheet" href="/tokens.css">
@@ -15,6 +16,7 @@
     <a id="tk-own" href="/tokens" target="_blank" rel="noopener" title="Open this pane in a tab of its own">↗ own tab</a>
   </header>
   <main id="tokens"></main>
+  <template data-opc-defer>
   <script src="/tokens-core.js"></script>
   <script src="/tokens.js"></script>
   <script>
@@ -31,5 +33,6 @@
     try { initial = JSON.parse(new URLSearchParams(location.search).get('view') || 'null'); } catch (_) { /* an unreadable link opens the remembered view */ }
     globalThis.opcTokensView = opcTokens.mount(document.getElementById('tokens'), {initial, live});
   </script>
+  </template>
 </body>
 </html>

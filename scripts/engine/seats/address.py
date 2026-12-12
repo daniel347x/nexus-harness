@@ -22,6 +22,8 @@ from enum import Enum
 import re
 from typing import Any
 
+import anchor_ids
+import session_ids
 from anchor_ids import parse_handle, try_parse_handle
 from session_ids import SessionRef, parse_session_id
 
@@ -243,6 +245,30 @@ def format_address(kind: AddressKind | str, value: str = "", *,
     if parsed.kind is not kind:
         raise ValueError(f"not a {kind.value} address: {raw!r}")
     return parsed.canonical
+
+
+# @beacon[
+#   id=engine-seats@grammar_descriptor,
+#   slice_labels=opc-engine,opc-addressing,
+#   kind=ast,
+#   comment=The fifth codec's JSON descriptor for the App's metadata route: the closed eight address kinds, the role part and view patterns, the closed resolver reason codes, and the referenced handle and session grammars read from their own codecs.,
+# ]
+def grammar_descriptor() -> dict[str, Any]:
+    """The machine-readable logical-address grammar, JSON-serializable for the App's metadata route (H20).
+
+    The fifth codec's descriptor: the closed eight kinds, the role/part/view patterns this module admits, the closed
+    resolver reason codes, and the referenced handle and session grammars taken from their own codecs (never copied).
+    """
+    return {
+        "schema_version": 1,
+        "address_kinds": [kind.value for kind in AddressKind],
+        "role_name_pattern": _ROLE_NAME_RE.pattern,
+        "part_pattern": _PART_RE.pattern,
+        "view_id_pattern": VIEW_ID_RE.pattern,
+        "resolve_reason_codes": list(RESOLVE_REASON_CODES),
+        "handle_grammar": anchor_ids.grammar_descriptor(),
+        "session_grammar": session_ids.grammar_descriptor(),
+    }
 
 
 def manager_role(inbox_state: str | None) -> str:

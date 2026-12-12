@@ -95,6 +95,26 @@ def import_historical_title(text: Any) -> ManagerSessionId | None:
     return None
 
 
+# @beacon[
+#   id=manager-session-ids@find_manager_sessions,
+#   slice_labels=opc-engine,opc-addressing,
+#   kind=ast,
+#   comment=Every valid Manager-Session-NNN[-x] mention anywhere in text, in textual order and canonicalized, so a mention reader never keeps a second Manager-Session grammar.,
+# ]
+def find_manager_sessions(text: Any) -> tuple[str, ...]:
+    """Every valid Manager-Session-NNN[-x] mention anywhere in ``text``, in textual order, canonicalized.
+
+    The scan lives in this codec so a mention reader (memory edges) never keeps a second Manager-Session grammar.
+    """
+    found: list[str] = []
+    for match in _HISTORICAL.finditer("" if text is None else str(text)):
+        try:
+            found.append(format_manager_session(ManagerSessionId(int(match.group(1)), match.group(2) or "")))
+        except ValueError:
+            continue
+    return tuple(found)
+
+
 def grammar_descriptor() -> dict[str, Any]:
     """The machine-readable Manager-Session grammar, JSON-serializable for the App's metadata route."""
     return {

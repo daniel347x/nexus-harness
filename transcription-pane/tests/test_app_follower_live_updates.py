@@ -588,3 +588,153 @@ def test_program_cards_progress_is_one_batched_typed_read(room_app, monkeypatch)
     assert len(reply["progress"]) == 6
     assert all(reply["progress"][core]["text"] == f"line {core}" for core in cores)
     assert len(opens) <= 1, f"progress opened Store.reader() {len(opens)} times for 6 cores"
+
+
+def test_overlay_activity_unknown_batches_multiple_candidates_via_sessions_by_id(room_app, monkeypatch):
+    """_overlay_activity_unknown uses one batched sessions_by_id read for multiple active ids and fails closed."""
+    rig = room_app
+    _migrate_rig(rig)
+    rig.program(PROGRAM)
+    running = [execution("opencode", 800 + i) for i in range(3)]
+    unknown_sid = execution("opencode", 810)
+    unindexed_sid = execution("opencode", 811)
+    for sid in running:
+        rig.session(sid, program=PROGRAM, phase="running")
+    rig.session(unknown_sid, program=PROGRAM, card=False)
+    all_ids = running + [unknown_sid, unindexed_sid]
+    source = NativeSources(
+        [native_row(sid, core="PROG01") for sid in all_ids],
+        active=all_ids,
+        shell_ids=[unindexed_sid],
+    )
+    reader = reader_for(rig, source)
+    raw = {
+        "schemaVersion": 1,
+        "backend": "opencode",
+        "status": "complete",
+        "observedAt": T0,
+        "active": list(all_ids),
+        "sessions": [{"id": sid, "toolStatus": "complete", "runningCalls": []} for sid in all_ids],
+    }
+    batch_calls = []
+    real_batch = pane_room.Room.sessions_by_id
+    monkeypatch.setattr(
+        pane_room.Room,
+        "sessions_by_id",
+        lambda self, ids: (batch_calls.append(list(ids)), real_batch(self, ids))[1],
+    )
+    rig.clear_calls()
+    filtered = reader._overlay_activity_unknown(raw)
+    assert set(filtered["active"]) == set(running)
+    assert {r["id"] for r in filtered["sessions"]} == set(running)
+    assert rig.calls["session"] == [], f"expected zero serial room.session() calls, got {len(rig.calls['session'])}"
+    assert len(batch_calls) == 1 and set(batch_calls[0]) == set(all_ids)
+
+    # Fail closed if the batched Room read raises.
+    monkeypatch.setattr(pane_room.Room, "sessions_by_id", lambda self, ids: (_ for _ in ()).throw(OSError("boom")))
+    failed = reader._overlay_activity_unknown(raw)
+    assert failed["active"] == [] and failed["sessions"] == []
+
+
+def test_pane_room_and_mark_reads_serialize_concurrent_sqlite_access(room_app, monkeypatch, tmp_path):
+    """open_room, open_marks(read_only=True), and SerializedConnection serialize concurrent reads on SQLITE_READ_LOCK."""
+    import sqlite3
+    import threading
+    import time
+    import mark_document
+    from engine.mark import MarkStore
+
+    rig = room_app
+    _migrate_rig(rig)
+    rig.program(PROGRAM)
+    sid = execution("opencode", 820)
+    rig.session(sid, program=PROGRAM, phase="running")
+
+    # Prepare a tiny standalone SQLite file for SerializedConnection alongside engine.sqlite3.
+    aux_db = tmp_path / "aux.sqlite3"
+    with sqlite3.connect(aux_db) as db:
+        db.execute("CREATE TABLE t (k TEXT)")
+        db.execute("INSERT INTO t VALUES ('v')")
+        db.commit()
+
+    active = 0
+    max_active = 0
+    guard = threading.Lock()
+
+    def track(fn):
+        def wrapped(*args, **kwargs):
+            nonlocal active, max_active
+            with guard:
+                active += 1
+                if active > max_active:
+                    max_active = active
+            try:
+                time.sleep(0.015)
+                return fn(*args, **kwargs)
+            finally:
+                with guard:
+                    active -= 1
+        return wrapped
+
+    real_session = pane_room.Room.session
+    real_rev = MarkStore.revision
+    monkeypatch.setattr(pane_room.Room, "session", track(real_session))
+    monkeypatch.setattr(MarkStore, "revision", track(real_rev))
+
+    barrier = threading.Barrier(2)
+    errors = []
+
+    def do_room():
+        try:
+            barrier.wait(5)
+            rm = pane_room.open_room()
+            try:
+                ans = rm.session(sid, index_only=True)
+                assert ans.get("ok") and ans["data"]["id"] == sid
+            finally:
+                pane_room.close_room(rm)
+        except Exception as exc:
+            errors.append(exc)
+
+    def do_marks():
+        try:
+            barrier.wait(5)
+            with mark_document.open_marks(read_only=True) as marks:
+                assert marks.revision("stars") is not None
+        except Exception as exc:
+            errors.append(exc)
+
+    threads = [threading.Thread(target=fn) for fn in (do_room, do_marks)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(10)
+    assert errors == [], f"unexpected thread errors: {errors}"
+    assert max_active == 1, f"expected serialized SQLite reads (max_active=1), observed {max_active}"
+
+    # Also verify SerializedConnection blocks on SQLITE_READ_LOCK while another thread holds it.
+    conn = sqlite3.connect(
+        aux_db.as_uri() + "?mode=ro",
+        uri=True,
+        check_same_thread=False,
+        factory=pane_room.SerializedConnection,
+    )
+    try:
+        conn.row_factory = sqlite3.Row
+        fetched = threading.Event()
+        conn_result = []
+
+        def fetch_worker():
+            rows = conn.execute("SELECT k FROM t").fetchall()
+            conn_result.append([r["k"] for r in rows])
+            fetched.set()
+
+        with pane_room.SQLITE_READ_LOCK:
+            t = threading.Thread(target=fetch_worker)
+            t.start()
+            assert not fetched.wait(0.05), "SerializedConnection fetched while SQLITE_READ_LOCK was held"
+        assert fetched.wait(5.0), "SerializedConnection did not finish after SQLITE_READ_LOCK released"
+        t.join(5)
+        assert conn_result == [["v"]]
+    finally:
+        conn.close()

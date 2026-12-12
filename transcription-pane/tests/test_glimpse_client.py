@@ -1,5 +1,6 @@
 """Offline Streamable HTTP contract; the only HTTP destination is our ephemeral stub."""
 import scratch_settings
+import copy
 import json
 import pathlib
 import queue
@@ -12,7 +13,7 @@ from unittest.mock import patch
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 sys.path[:0] = [str(ROOT / "transcription-pane"), str(ROOT / "scripts")]
-from glimpse_client import GlimpseClient, GlimpseError
+from glimpse_client import GlimpseClient, GlimpseError, normalize_view_resolution, validate_render_request
 import glimpse_client
 
 # The daemon's real include_rows replies (S1's code, in-process MCP) and the pre-S1 daemon's refusal payloads.
@@ -163,6 +164,94 @@ class TimingWriterTests(unittest.TestCase):
             with glimpse_client.view_timing("/api/glimpse/render"):
                 glimpse_client._view_timing_event("the read continues")
         self.assertIsNone(glimpse_client._VIEW_TRACE.get())
+
+
+class RenderContractTests(unittest.TestCase):
+    """The discriminated render_request and the typed view_resolution built for one resolved render."""
+
+    def test_closed_kinds_and_their_exact_fields(self):
+        for kind in ("node", "subtree", "dock", "group", "estate"):
+            with self.subTest(kind=kind):
+                self.assertEqual(validate_render_request({"kind": kind, "ref": " [ap:ABC123] "}),
+                                 {"kind": kind, "ref": "[ap:ABC123]"})
+        for kind in ("tags", "symbols"):
+            with self.subTest(kind=kind):
+                self.assertEqual(validate_render_request({"kind": kind, kind: [" one ", "two"], "root": "25a49a99"}),
+                                 {"kind": kind, kind: ["one", "two"], "root": "25a49a99"})
+                self.assertEqual(validate_render_request({"kind": kind, kind: [], "root": "25a49a99"}),
+                                 {"kind": kind, kind: [], "root": "25a49a99"})
+        self.assertEqual(validate_render_request({"kind": "modal"}), {"kind": "modal"})
+        self.assertEqual(validate_render_request({"kind": "node", "ref": "x", "options": {"include_archives": True}}),
+                         {"kind": "node", "ref": "x", "options": {"include_archives": True}})
+
+    def test_malformed_shapes_raise_value_error(self):
+        for request in (None, [], "node", {}, {"kind": "bogus"}, {"ref": "x"}, {"kind": "node"},
+                        {"kind": "node", "ref": ""}, {"kind": "node", "ref": 3},
+                        {"kind": "tags", "tags": ["t"], "root": ""},
+                        {"kind": "tags", "tags": "t", "root": "r"},
+                        {"kind": "tags", "tags": ["t", 3], "root": "r"},
+                        {"kind": "symbols", "symbols": ["s"], "root": "r", "ref": "x"},
+                        {"kind": "modal", "ref": "x"},
+                        {"kind": "node", "ref": "x", "tags": ["t"]},
+                        {"kind": "node", "ref": "x", "options": []},
+                        {"kind": "node", "ref": "x", "extra": 1}):
+            with self.subTest(request=request):
+                with self.assertRaises(ValueError):
+                    validate_render_request(request)
+
+    def test_client_staticmethod_is_the_same_contract(self):
+        self.assertEqual(GlimpseClient.validate_render_request({"kind": "modal"}), {"kind": "modal"})
+        with self.assertRaises(ValueError):
+            GlimpseClient.validate_render_request({"kind": "bogus"})
+
+    def test_view_resolution_from_the_real_node_envelope(self):
+        reply = ENVELOPES["node_parcel"]["structuredContent"]
+        resolution = normalize_view_resolution(
+            {"kind": "node", "ref": "10000000-0000-4000-8000-000000000003"}, reply)
+        self.assertEqual(resolution["kind"], "node")
+        self.assertEqual(resolution["canonical_handle"], "10000000-0000-4000-8000-000000000003")
+        self.assertEqual(resolution["title"], "Resolver")
+        self.assertEqual(resolution["description"], "Resolver body")
+        self.assertEqual(resolution["render_scope"], reply["render_spec"])
+
+    def test_view_resolution_from_group_render_uses_the_group_identity(self):
+        reply = ENVELOPES["slice_group"]["structuredContent"]
+        resolution = normalize_view_resolution({"kind": "group", "ref": "Architecture"}, reply)
+        self.assertEqual(resolution["canonical_handle"], "grp-arch")
+        self.assertEqual(resolution["title"], "Project Root")
+        self.assertEqual(resolution["description"], "Root body")
+
+    def test_view_resolution_never_rewrites_the_reply(self):
+        reply = copy.deepcopy(ENVELOPES["anchor_dock"]["structuredContent"])
+        before = copy.deepcopy(reply)
+        resolution = normalize_view_resolution({"kind": "dock", "ref": "20000000-0000-4000-8000-000000000001"}, reply)
+        self.assertEqual(reply, before)
+        self.assertEqual((resolution["title"], resolution["description"]), ("Project Dock #wfy-ns", "Dock body"))
+
+    def test_view_resolution_leaves_a_root_with_no_body_line_undescribed(self):
+        reply = ENVELOPES["raw_root_created_asc"]["structuredContent"]
+        resolution = normalize_view_resolution(
+            {"kind": "subtree", "ref": "10000000-0000-4000-8000-000000000001"}, reply)
+        self.assertEqual((resolution["title"], resolution["description"]), ("Project Root", None))
+
+    def test_view_resolution_reads_plain_markdown_and_an_empty_request(self):
+        resolution = normalize_view_resolution({"kind": "estate", "ref": "[ap:EST001]"},
+                                              "# Alias One\n\nAlias body\n\n## Child\n")
+        self.assertEqual(resolution, {"kind": "estate", "canonical_handle": "[ap:EST001]", "title": "Alias One",
+                                      "description": "Alias body",
+                                      "render_scope": {"kind": "estate", "ref": "[ap:EST001]"}})
+        moved = normalize_view_resolution({"kind": "estate", "ref": "e"},
+                                          "# Alias\n\n↩ moved from origin (abc12345) · 2026-12-11\n\nReal line\n")
+        self.assertEqual((moved["title"], moved["description"]), ("Alias", "Real line"))
+        self.assertEqual(normalize_view_resolution({"kind": "modal"}),
+                         {"kind": "modal", "canonical_handle": None, "title": None, "description": None,
+                          "render_scope": {"kind": "modal"}})
+
+    def test_view_resolution_refuses_a_reply_that_is_not_a_render(self):
+        for reply in (42, {"markdown": "# x"}, {"rows": []}, [1]):
+            with self.subTest(reply=reply):
+                with self.assertRaises(ValueError):
+                    normalize_view_resolution({"kind": "modal"}, reply)
 
 
 class ClientTests(unittest.TestCase):

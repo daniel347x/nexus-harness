@@ -15,16 +15,48 @@ import server
 
 class PaneLoggingTests(unittest.TestCase):
     def test_every_line_including_traceback_lines_gets_a_clock(self):
-        start = Path(__file__).resolve().parents[1] / 'start.sh'
-        formatter = re.search(r"awk '([^']+)'", start.read_text()).group(1)
+        import logging
+        import tempfile
+        scripts_dir = Path(__file__).resolve().parents[2] / 'scripts'
+        if str(scripts_dir) not in sys.path:
+            sys.path.insert(0, str(scripts_dir))
+        import diagnostic_log
+
+        # start.sh must not spawn un-scrubbed awk or process-substitution log pipe helpers.
+        start_text = (Path(__file__).resolve().parents[1] / 'start.sh').read_text(encoding='utf-8')
+        self.assertNotIn("awk '", start_text)
+        self.assertNotIn('> >(', start_text)
+        self.assertIn('--log-file "$LOG"', start_text)
+
         source = 'App started\nTraceback:\n  a stack line\nan error\n'
-        result = subprocess.run(['awk', formatter], input=source, text=True,
-                                capture_output=True, check=True, timeout=5)
-        lines = result.stdout.splitlines()
-        self.assertEqual(len(lines), 4)
-        for line in lines:
-            self.assertRegex(line, r'^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d[+-]\d{4} ')
-        self.assertEqual('\n'.join(line.split(' ', 1)[1] for line in lines) + '\n', source)
+        with tempfile.TemporaryDirectory() as td:
+            log_path = Path(td) / 'pane.log'
+            stream = server._TimestampedDiagnosticStream(diagnostic_log.DiagnosticLog(log_path))
+            stream.write(source)
+            stream.flush()
+            lines = log_path.read_text(encoding='utf-8').splitlines()
+            self.assertEqual(len(lines), 4)
+            for line in lines:
+                self.assertRegex(line, r'^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d[+-]\d{4} ')
+            self.assertEqual('\n'.join(line.split(' ', 1)[1] for line in lines) + '\n', source)
+
+            # _install_diagnostic_log wires stdout, stderr, and root StreamHandlers cleanly without pipes.
+            orig_out, orig_err = sys.stdout, sys.stderr
+            root_logger = logging.getLogger()
+            handler = logging.StreamHandler(orig_err)
+            root_logger.addHandler(handler)
+            try:
+                installed = server._install_diagnostic_log(log_path)
+                self.assertIs(sys.stderr, installed)
+                self.assertIs(handler.stream, installed)
+                print('installed stdout line', flush=True)
+                sys.stderr.write('installed stderr line\n')
+            finally:
+                root_logger.removeHandler(handler)
+                sys.stdout, sys.stderr = orig_out, orig_err
+            final_text = log_path.read_text(encoding='utf-8')
+            self.assertIn('installed stdout line', final_text)
+            self.assertIn('installed stderr line', final_text)
 
     def test_departed_list_request_logs_one_line_and_no_store_failure(self):
         handler = object.__new__(server.Handler)

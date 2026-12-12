@@ -29,7 +29,7 @@ SCHEMA = 1
 STATUS_SECONDS = 15.0   # one status reading answers again for this long (the page polls every 20 s while shown)
 LOG_SECONDS = 10.0      # one log window answers again for this long
 CHILD_SECONDS = 60.0    # a status or log child that has not answered by then is stopped
-WORDS = ('covering', 'starting', 'overdue', 'stopped', 'unknown')
+WORDS = ('covering', 'in_wake', 'starting', 'overdue', 'stopped', 'unknown')
 SINCE = {'24h': '24h', '7d': '7d', 'all': '0'}  # the page's window → the CLI's --since (0 = everything)
 
 
@@ -58,16 +58,18 @@ def _utc(value):
 #   id=opc-pane@standing_agents.room_status,
 #   slice_labels=opc-app-surface,opc-pane,opc-room-api,
 #   kind=ast,
-#   comment=Read declared standing roles from config/standing_roles.toml via Room.health and Room.holder; WORDS currently omits in_wake and static/standing-agents.js still hardcodes allocator and inbox.,
+#   comment=Read declared standing roles via Room.health and Room.holder; preserve every shared WORDS state including in_wake, also published by app_metadata for desktop and phone consumers.,
 # ]
 def room_status(roles=None):
     """Every declared role's reading from Room.health and Room.holder — the one standing source.
 
-    The status word, holder identity, page, reason, holder existence/resumability and the wake/batch
+    The status word (including in_wake), holder identity, page, reason, holder existence/resumability and the wake/batch
     times all come from Room (W1-F1); no parallel ``standing health`` CLI result is read for status.
     Raises when Room cannot answer, so the route reports unavailable rather than inventing a role."""
-    from engine.room import Room
-    room = Room.open()
+    import pane_room
+    room = pane_room.open_room()
+    if room is None:
+        raise RuntimeError('Room store unavailable')
     try:
         health = (room.health() or {}).get('data') or {}
         declared = tuple(roles) if roles is not None else tuple(sorted(standing_roles()))
@@ -97,10 +99,7 @@ def room_status(roles=None):
                 'backend': holder.get('backend'), 'phase': holder.get('phase')}
         return out
     finally:
-        try:
-            room.store.close()
-        except Exception:  # noqa: BLE001 — a close that fails changes no answer
-            pass
+        pane_room.close_room(room)
 
 
 class StandingError(Exception):

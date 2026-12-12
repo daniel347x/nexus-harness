@@ -8,6 +8,7 @@ const source=fs.readFileSync(path.join(__dirname,'../static/handle-links.js'),'u
 function api() {
   const ctx={document:{body:null,addEventListener(){}},setTimeout,clearTimeout};
   ctx.globalThis=ctx;
+  require('./_app_metadata_fixture.cjs').inject(ctx);
   vm.runInNewContext(source,ctx);
   return ctx.opcHandleLinks;
 }
@@ -88,8 +89,19 @@ test('Desk ids stay whole anywhere in a conversation, including replies, stamps 
     const found=api().findHandles(text)[0];
     assert.equal(text.slice(found.start,found.end),'DR-20261203-063');
   }
-  for (const id of ['DR-20261203-06','DR-20261203-1000']) assert.deepEqual(handles(id),[id],'the stored record parser accepts the whole numeric suffix');
-  for (const text of ['DR-20261203-','prefixDR-20261203-063','DR-20261203-063-extra'])
+  for (const id of ['DR-20261203-1000','DR-20261203-123456789']) assert.deepEqual(handles(id),[id],'metadata accepts an unbounded sequence of at least three digits');
+  for (const text of ['DR-20261203-06','DR-20261203-','prefixDR-20261203-063','DR-20261203-063-extra'])
     assert.deepEqual(handles(text),[],text);
   assert.deepEqual(handles('DR-20261203-063 [ap:QJ17FX] DR-20261203-060'),['DR-20261203-063','[ap:QJ17FX]','DR-20261203-060']);
+});
+
+test('handle grammars are read dynamically, with capture groups isolated from bare AP normalization',()=>{
+  const ctx={};
+  const metadata={identities:{anchor:{inline_pattern:'\\[custom:([A-Za-z]+)\\]'},memory:{patterns:{DR:'^RULING-([0-9]{4,})$'}}}};
+  ctx.opcAppMetadata={get:()=>metadata};
+  vm.runInNewContext(source,ctx);
+  const found=text=>Array.from(ctx.opcHandleLinks.findHandles(text),f=>f.handle);
+  assert.deepEqual(found('[custom:Example] RULING-1234 ABC123'),['[custom:Example]','RULING-1234','[ap:ABC123]']);
+  metadata.identities.memory.patterns.DR='^DECISION-[0-9]{5,}$';
+  assert.deepEqual(found('RULING-1234 DECISION-12345'),['DECISION-12345']);
 });

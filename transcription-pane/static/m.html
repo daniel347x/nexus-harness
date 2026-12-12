@@ -2,6 +2,7 @@
 <html lang="en">
 <head>
   <meta charset="utf-8">
+<script src="/app-metadata.js"></script>
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <meta name="theme-color" content="#151922">
   <title>Managers</title>
@@ -413,6 +414,8 @@
     <p class="m-caption">This snapshot stays still. Close and reopen for newer events.</p>
     <textarea id="m-strip-log-text" rows="18" readonly spellcheck="false" wrap="off" aria-label="Diagnostic snapshot"></textarea>
   </dialog>
+  <link rel="stylesheet" href="/view-frame.css">
+  <template data-opc-defer>
   <script src="/vendor/marked.umd.js"></script>
   <script src="/vendor/purify.min.js"></script>
   <script src="/message-markdown.js"></script>
@@ -475,6 +478,7 @@
   <script src="/help-content.js"></script>
   <script src="/help.js"></script>
   <script src="/tokens-open.js"></script>
-<link rel="stylesheet" href="/view-frame.css"><script src="/view-frame.js"></script>
+<script src="/view-frame.js"></script>
+  </template>
 </body>
 </html>

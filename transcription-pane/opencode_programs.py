@@ -347,14 +347,12 @@ _ORIG_OPENCODE_EVIDENCE = opencode_evidence
 #   id=opc-pane@opencode_programs.room_live_envelopes,
 #   slice_labels=opc-pane,opc-programs,
 #   kind=ast,
-#   comment=Read Room's paged running membership and the canonical state of each displayed native id; known done attention and gone are not lost just because the running page excludes them. No native field rescues an unknown Room answer.,
+#   comment=Read Room's paged running membership and the canonical state of each displayed native id through pane_room.open_room (serialized on SQLITE_READ_LOCK); known done attention and gone are not lost just because the running page excludes them. No native field rescues an unknown Room answer.,
 # ]
 def room_live_envelopes(ids=()):
     """Read the complete live set and each displayed native row's canonical state, including done and unknown."""
-    try:
-        from engine.room import Room
-        room = Room.open()
-    except Exception:  # noqa: BLE001 — Room unreadable: no row gets a verdict
+    room = pane_room.open_room()
+    if room is None:
         return {}
     out, cursor = {}, None
     try:
@@ -381,10 +379,7 @@ def room_live_envelopes(ids=()):
     except Exception:  # noqa: BLE001 — a page that fails mid-walk leaves the rest unknown, never guessed
         pass
     finally:
-        try:
-            room.store.close()
-        except Exception:  # noqa: BLE001 — a close that fails changes no answer
-            pass
+        pane_room.close_room(room)
     return out
 
 
@@ -935,6 +930,8 @@ class OpenCodePrograms:
             kinds = _session_event_kinds()
             if self._room_cursor is None or (store_id is not None and store_id != self._room_store_id) or force:
                 head = self._room_head(room, kinds)
+                pane_room.close_room(room)
+                room = None
                 snap = self._read_snapshot(LIST_TIMEOUT if self.cached is None else REFRESH_TIMEOUT)
                 self._publish_snapshot(snap)
                 if head is not None and snap.get("result") is not None and \
@@ -989,6 +986,8 @@ class OpenCodePrograms:
             # Anchor the cursor at the pre-drain head on every coalesced refresh: commits landing during the
             # drain stay after the cursor and trigger exactly one more lap instead of being skipped.
             if reset or saw_events:
+                pane_room.close_room(room)
+                room = None
                 snap = self._read_snapshot(REFRESH_TIMEOUT, full=True)
                 self._publish_snapshot(snap)
                 if snap.get("result") is not None and snap["result"].get("status") == "complete":
@@ -1299,7 +1298,7 @@ class OpenCodePrograms:
     #   id=opc-pane@OpenCodePrograms.activity,
     #   slice_labels=opc-pane,opc-room-api,
     #   kind=ast,
-    #   comment=GET /api/opencode/activity: preserve native busy calls shells clocks and stale disclosure beside a fresh index-only Room projection map that updates canonical work without the slow inventory; reads immutable cached evidence only and performs zero Room inventory drains on the request thread. Filter Room-unknown native activity after releasing the raw cache condition; never substitute native busy for unknown truth or boot evicted locations.,
+    #   comment=GET /api/opencode/activity: preserve native busy calls shells clocks and stale disclosure beside a fresh index-only Room projection map that updates canonical work without the slow inventory; reads immutable cached evidence only and performs zero Room inventory drains on the request thread. Filter Room-unknown native activity after releasing the raw cache condition using one batched Room.sessions_by_id read for multiple candidates (single Room.session for one candidate); never substitute native busy for unknown truth or boot evicted locations.,
     # ]
     def activity(self) -> dict:
         """Overlay Room-unknown precedence without changing cached native diagnostics or Send."""
@@ -1308,8 +1307,9 @@ class OpenCodePrograms:
     def _overlay_activity_unknown(self, result: dict) -> dict:
         """Suppress unknown activity after the activity condition is released, never nesting the two locks.
 
-        Candidates not already marked unknown by the follower's Room inventory are verified read-only via
-        Room.session(sid, index_only=True); missing, unreadable or unknown answers are suppressed fail-closed."""
+        Candidates not already marked unknown by the follower's Room inventory are verified read-only in one
+        batched Room.sessions_by_id call when multiple ids are active (or one Room.session call for a single id);
+        missing, unreadable or unknown answers are suppressed fail-closed."""
         if not isinstance(result, dict) or result.get('status') != 'complete':
             return result
         candidate_ids = {sid for sid in (result.get('active') or ()) if isinstance(sid, str)} | {
@@ -1320,20 +1320,34 @@ class OpenCodePrograms:
             return result
         with self.lock:
             unknown_ids = self._room_unknown
-        remaining = candidate_ids - unknown_ids
+        remaining = sorted(candidate_ids - unknown_ids)
         if remaining:
             room, extra = None, set()
             try:
                 room = pane_room.open_room()
                 if room is not None:
-                    for sid in remaining:
+                    if len(remaining) > 1 and callable(getattr(room, 'sessions_by_id', None)):
                         try:
-                            answer = room.session(sid, index_only=True)
-                            data = answer.get('data') if isinstance(answer, dict) else None
-                            if not isinstance(data, dict) or (data.get('state') or 'unknown') == 'unknown':
-                                extra.add(sid)
+                            found = room.sessions_by_id(remaining)
                         except pane_room.ROOM_READ_ERRORS:
-                            extra.add(sid)
+                            extra.update(remaining)
+                        else:
+                            if not isinstance(found, dict):
+                                extra.update(remaining)
+                            else:
+                                for sid in remaining:
+                                    data = found.get(sid)
+                                    if not isinstance(data, dict) or (data.get('state') or 'unknown') == 'unknown':
+                                        extra.add(sid)
+                    else:
+                        for sid in remaining:
+                            try:
+                                answer = room.session(sid, index_only=True)
+                                data = answer.get('data') if isinstance(answer, dict) else None
+                                if not isinstance(data, dict) or (data.get('state') or 'unknown') == 'unknown':
+                                    extra.add(sid)
+                            except pane_room.ROOM_READ_ERRORS:
+                                extra.add(sid)
             finally:
                 pane_room.close_room(room)
             if extra:

@@ -33,7 +33,7 @@ class Workflowy:
     def __init__(self, folder):
         self.folder = folder
         self.nodes, self.entries, self.cards, self.stars = {}, {}, {}, {}
-        self.calls, self.locks, self.quiet_checks, self.archives = [], set(), [], []
+        self.calls, self.locks, self.quiet_checks, self.registry_checks, self.archives = [], set(), [], [], []
         self.after_export = lambda: None
         self.refresh = {"success": True}
         self.short = self.unverified = self.unconfirmed_delete = False
@@ -211,7 +211,8 @@ def wf(tmp_path, monkeypatch):
         finally:
             wf.locks.remove(core)
 
-    async def registry(_wf, _note):
+    async def registry(_wf, program):
+        wf.registry_checks.append(program)
         return [{"number": 1}, {"number": 2, "state": "closed"}]
 
     async def no_work(*args, **kw):
@@ -262,7 +263,16 @@ def test_sealed_and_unsealed_full_roots_with_pending_piece_share_one_refresh(wf)
     assert [p["node_handle"] for _, v, p in wf.calls if v == "delete"] == ["piece", "root"]
     assert "open" in wf.nodes
     assert report["sealed_programs"][0]["outcome"] == report["archives"][0]["outcome"] == "archived"
-    assert wf.quiet_checks == [ROOT] and wf.locks == set()
+    assert wf.quiet_checks == [ROOT] and wf.registry_checks == [ROOT] and wf.locks == set()
+
+
+def test_quiet_reads_the_registry_by_program_handle_never_the_root_note(wf):
+    """W4-B regression: registry_history reads Room.tenures by a program handle, so quiet() must pass
+    program_handle(core) even when the root's note is the multi-line quick-program text it still receives."""
+    note = root_note()
+    assert "\n" in note and note != ROOT          # the note a caller holds, never a handle
+    asyncio.run(archive.quiet(wf, CORE, note))
+    assert wf.registry_checks == [ROOT] and wf.quiet_checks == [ROOT]
 
 
 def test_dry_run_previews_existing_seal_without_archive_file_or_refresh(wf):

@@ -1,4 +1,5 @@
 """carry_forward against a fake Workflowy: no live daemon, Library, seat, timer or Seal all."""
+import asyncio
 from contextlib import asynccontextmanager
 from copy import deepcopy
 from datetime import datetime, timezone
@@ -17,6 +18,7 @@ import program_cards
 
 ARCHIVES, SEALS = cf.ARCHIVES_DOCK, "seals-dock"
 PRIMARY = "primary"
+REAL_LIVE_BLOCKERS = cf.live_blockers          # the env fixture replaces cf.live_blockers; keep the real one
 
 
 def seed_mark_store(when=0.0):
@@ -949,8 +951,28 @@ def test_u03_a_root_with_no_typed_pause_row_judges_as_before_and_a_typed_one_mov
 def test_the_carry_reads_room_programs_and_never_needs_known_cores(env):
     """W1-F2 residual: the deleted oc_seal_status.known_cores() is not revived; carry's known cores are Room's
     inventory unioned with the seal ledger, and a dry run still plans the block."""
-    import asyncio
     assert hasattr(cf.status, 'known_cores') is False
     assert asyncio.run(cf.status.program_cores()) == set(env.known)
     assert run(env) == 0
     assert receipt(env)["plan"]["forward"]
+
+
+def test_live_blockers_reads_the_registry_by_program_handle_never_the_root_note(monkeypatch):
+    """W4-B regression: registry_history reads Room.tenures by a program handle, so live_blockers() must pass
+    ``f"[ap:{core}]"`` even when the caller hands it the multi-line quick-program root note (the Planner's call)."""
+    seen = []
+
+    async def registry(_wf, program):
+        seen.append(program)
+        return [{"number": 1, "state": "closed"}]
+
+    def quiescence(rows, handle):
+        assert seen == [f"[ap:DONE01]"] and handle == f"[ap:DONE01]"
+        return True, [], []
+
+    monkeypatch.setattr(cf.seal, "registry_history", registry)
+    monkeypatch.setattr(cf.seal, "quiescence", quiescence)
+    note = program_note("[ap:QJOB01]")
+    assert asyncio.run(REAL_LIVE_BLOCKERS(SimpleNamespace(), "DONE01", note)) == []
+    assert seen == ["[ap:DONE01]"]                   # never the note text
+

@@ -17,7 +17,7 @@ export function proxyRoute(baseURL) {
 
 // @beacon[
 //   id=opc-proxy@applyAnthropicCacheRole,
-//   slice_labels=opc-basic,
+//   slice_labels=opc-basic,opc-proxy-plugins,
 //   kind=ast,
 //   comment=Stamps the typed OpenCode agent name in x-oc-agent on local-proxy Anthropic model.request events so oc_payload_proxy chooses Manager/Conductor cache TTL without scanning prompt text; never mutates direct upstream requests.,
 // ]
@@ -32,7 +32,7 @@ export function applyAnthropicCacheRole(event) {
 
 // @beacon[
 //   id=opc-proxy@AnthropicCacheRolePlugin,
-//   slice_labels=opc-basic,
+//   slice_labels=opc-basic,opc-proxy-plugins,
 //   kind=ast,
 //   comment=Registers the metadata-only model.request hook for Anthropic so the local payload proxy reads typed agent identity (x-oc-agent) instead of prompt-text markers.,
 // ]

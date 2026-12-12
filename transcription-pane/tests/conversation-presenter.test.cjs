@@ -8,6 +8,8 @@ const fs = require('node:fs');
 const path = require('node:path');
 const vm = require('node:vm');
 const H = require('./conversation-harness.cjs');
+// The page's boot loader seam: the server's own semantic-kind vocabulary, never a mirror in this test.
+const {inject, getMetadata} = require('./_app_metadata_fixture.cjs');
 const root = path.join(__dirname, '../static');
 const source = name => fs.readFileSync(path.join(root, name), 'utf8');
 const viewerSource = source('sessions.js');
@@ -210,6 +212,8 @@ function journalDOM() {
   const win = {location: {origin: 'http://127.0.0.1:18001'}, addEventListener() {},
     getComputedStyle: () => ({lineHeight: '20px', getPropertyValue: () => ''})};
   doc = {hidden: false, defaultView: win, getElementById: el,
+    querySelector: selector => doc.body.querySelector(selector),
+    querySelectorAll: selector => doc.body.querySelectorAll(selector),
     createElement: tag => new Element(tag), createDocumentFragment: () => new Element('fragment'),
     addEventListener: (name, callback) => callbacks.set(name, callback),
     getSelection: () => ({isCollapsed: !selected, rangeCount: selected ? 1 : 0,
@@ -237,6 +241,7 @@ function actualFactory({tracker = 'current', rows = 0, limits = {}} = {}) {
     requestAnimationFrame: fn => (queueMicrotask(() => fn(0)), 0), cancelAnimationFrame() {}};
   const ctx = {TextEncoder, TextDecoder, URL, URLSearchParams, AbortController, Response,
     Date, performance, queueMicrotask, setTimeout: clock.setTimeout, clearTimeout() {}, setInterval() {}};
+  inject(ctx);
   vm.createContext(ctx);
   if (fs.existsSync(path.join(root, 'conversation-presenter.js'))) ctx.document = dom.doc;
   for (const name of ['conversation-row.js', 'conversation.js', 'conversation-reader.js', 'conversation-selection.js', 'seen-latest.js', ...(fs.existsSync(path.join(root, 'conversation-rounds.js')) ? ['conversation-rounds.js'] : []), ...(fs.existsSync(path.join(root, 'conversation-presenter.js')) ? ['conversation-presenter.js'] : [])])
@@ -480,6 +485,23 @@ test('U25 P2.13 release registers only the latest repaint, not held intermediate
   assert.equal(attached.length, 1, 'P2.13 release still needs the explicit attach phase');
 });
 
+test('T3-P2b: all four page modules load on the injected server metadata and accept its declared custom kind', () => {
+  const payload = getMetadata();
+  const meta = {...payload, semantic_kinds: [...payload.semantic_kinds, 'syntheticKind']};
+  const sandbox = {console, setTimeout, clearTimeout, setInterval, clearInterval, URL, URLSearchParams, queueMicrotask};
+  sandbox.globalThis = sandbox; sandbox.window = sandbox;
+  sandbox.opcAppMetadata = {get: () => meta, ready: async () => meta, ...meta};
+  const ctx = vm.createContext(sandbox);
+  // Exactly the page's boot seam: each module loads before any page dependency exists, and reads the payload at call time.
+  for (const file of ['conversation-row.js', 'conversation-presenter.js', 'seen-latest.js', 'note-editor.js'])
+    vm.runInContext(fs.readFileSync(path.join(root, file), 'utf8'), ctx, {filename: file});
+  assert.equal(ctx.opcConversationRow.projectEvent({uuid: 'ev-1', semanticKind: 'syntheticKind', prose: {text: 'hello'}}).semanticKind,
+    'syntheticKind', 'the declared custom kind is accepted verbatim, with no descriptor supplied');
+  assert.equal(typeof ctx.opcSeenLatest.noteSummary, 'function', 'the six-line fold preview survives');
+  assert.ok(ctx.opcNoteEditor.engine.validNoteParts([{kind: 'dan', authorship_source: 'human_typed', text: 'x', source_refs: []}]).length,
+    'typed note parts validate against the server declaration');
+});
+
 test('U25 P5.1 prescribed public UMD surface and frozen rail vocabulary', t => {
   const file = path.join(root, 'conversation-presenter.js');
   assert.ok(fs.existsSync(file), 'P5.1 interface absent: conversation-presenter.js has not been implemented');
@@ -579,7 +601,7 @@ test('U25 P5.65 expanded-reader CSS retains its inherited vertical wheel chain',
 test('U25 P5.67 the inherited family-menu host keeps its scoped styles', () => {
   const css = source('sessions.css');
   const baseline = require('node:child_process').execFileSync('git',
-    ['show', '1b1d2dc3b1a0b973f69fb9189098fea468cbc0cf:transcription-pane/static/sessions.css'],
+    ['show', 'e7bc8c9097344efb7c55dfcb920b11dbf16d945e:transcription-pane/static/sessions.css'],
     {cwd: path.join(__dirname, '../..'), encoding: 'utf8'});
   const rules = text => [...text.matchAll(/([^{}]+)\{([^{}]*)\}/g)]
     .filter(match => /history-manager-family|manager-family-menu/.test(match[1]))
@@ -675,6 +697,7 @@ async function inertPresenterFixture({direct = false} = {}) {
     requestAnimationFrame: fn => (queueMicrotask(() => fn(0)), 0), cancelAnimationFrame() {},
     getComputedStyle: dom.win.getComputedStyle, localStorage: H.makeStorage()};
   ctx.window = ctx; ctx.parent = ctx;
+  inject(ctx);
   vm.createContext(ctx);
   for (const name of ['conversation-row.js', 'conversation.js', 'conversation-reader.js', 'conversation-selection.js', 'marks.js', 'item-stars.js'])
     vm.runInContext(source(name), ctx, {filename: name});
@@ -758,6 +781,32 @@ test("U25 P5.2i an inert host's keyed mount and upsert keep one row and current 
   assert.equal(row.prose.textContent, painted);
   assert.equal(f.log.filter(entry => entry.kind === 'write').length, 0, 'upsert writes no DOM');
   assert.equal(f.presenter.upsertRow(row, changed), false, 'the same signature is not a second change');
+});
+
+test('U25 P5.2t a task flag reads its server-typed task object, never key: value prose', async () => {
+  presenterBoundary('P5.2t');
+  const task = {description: 'Typed description', summary: 'Typed summary', task_id: 'task-7', status: 'running'};
+  const prose = 'description: prose description\nsummary: prose summary\ntask_id: prose-id\nstatus: prose status';
+  const change = {kind: 'task', semanticKind: 'task', isMeta: false, originKind: 'task-notification',
+    prose: {availability: 'stored', hasProse: true}, task, text: prose};
+  const label = row => row.flag?.children?.[0]?.children?.[1]?.textContent || '';
+  const facts = row => row.flag?.children?.[1]?.children?.map(node => node.textContent) || [];
+  const claude = await inertPresenterFixture();
+  const changed = claude.update(change);
+  const flagged = claude.presenter.mountRow(changed, changed.renderedEpoch);
+  assert.ok(flagged.flag, 'a task row has no readable prose and shows its flag');
+  assert.ok(label(flagged).startsWith('task · Typed description · running'), 'the typed task names and states it');
+  assert.doesNotMatch(label(flagged), /prose description|prose summary|prose status/);
+  assert.ok(facts(flagged).includes('task-7') && facts(flagged).includes('running'), 'the typed id and status are its facts');
+  assert.ok(!facts(flagged).includes('prose-id') && !facts(flagged).includes('prose status'), 'its words are never parsed as key: value lines');
+  // The OpenCode shape is a task only because the server still declares that kind, and it is labelled from the task object too.
+  const opencode = await inertPresenterFixture();
+  const context = opencode.host.context;
+  opencode.host.context = () => ({...context.call(opencode.host), backend: 'opencode'});
+  const ocChanged = opencode.update(change);
+  const ocRow = opencode.presenter.mountRow(ocChanged, ocChanged.renderedEpoch);
+  assert.ok(label(ocRow).startsWith('Typed description'), 'the OpenCode task label is the typed description');
+  assert.doesNotMatch(label(ocRow), /prose description|OpenCode · task-notification/);
 });
 
 test('U25 P5.3i paintRow reuses mounted content nodes', async () => {

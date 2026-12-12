@@ -1276,3 +1276,29 @@ def test_k1_pending_message_mirror_dedup_preserves_fail_closed():
         assert sc.may_send(blocked, bg_prompt_supported=True) == {
             'ok': False, 'code': 'pending_input', 'resume': False}
     assert record == before
+
+
+def test_h19_lifecycle_end_reason_survives_diagnostic_deduplication():
+    """WO-1/F1: the dedup loop must not shadow the lifecycle reason with a diagnostic object."""
+    built = sc.card(id=CC, runtime='claude', lifetime_class='job', store={'kind': 'host_claude'},
+                    process={'state': 'absent', 'absence_proved': True},
+                    faults=[{'code': 'turn_interrupted_by_exit', 'detail': 'native process exited'}],
+                    operator_force_closed={'generation': 1, 'mode': 'forced', 'at': 1.0})
+    assert sc.lifecycle_state(built) == ('ended', 'force_closed')
+    lifecycle = sc.assess(built)['lifecycle']
+    assert lifecycle['end_reason'] == 'force_closed', lifecycle
+    assert not isinstance(lifecycle['end_reason'], dict)
+
+
+def test_h19_open_card_diagnostic_leaves_the_end_reason_null():
+    """WO-1/F1: a live card carrying a diagnostic keeps end_reason None and still reports the diagnostic."""
+    built = sc.card(id=CC, runtime='claude', lifetime_class='job', store={'kind': 'host_claude'},
+                    process={'state': 'alive', 'ready': True}, turn={'state': 'idle'},
+                    episode={'state': 'closed', 'outcome': 'succeeded'},
+                    work={'coverage': 'complete', 'running': 0, 'wake': 'none', 'native_idle': True},
+                    schedule={'coverage': 'complete'},
+                    faults=[{'code': 'writer_stalled', 'detail': {'tick_age_ms': 9000}}])
+    assessment = sc.assess(built)
+    assert sc.lifecycle_state(built) == ('open', None)
+    assert assessment['lifecycle']['end_reason'] is None, assessment['lifecycle']
+    assert any(reason['code'] == 'writer_stalled' for reason in assessment['diagnostics']['codes'])

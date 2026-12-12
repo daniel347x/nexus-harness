@@ -359,15 +359,15 @@ def short_id(cid: str) -> str:
 
 
 def _ap(handle) -> str | None:
-    """'[ap:X]' for an AP handle or a bare AP core; None for anything else (a UUID, nothing)."""
+    """'[ap:X]' for an explicit `[ap:X]`/`ap:X` handle through the one AP codec, or for a bare AP core of at least
+    four ASCII alphanumerics with no lowercase letters (a digit-only core such as `123456` is valid); None for
+    anything else (a UUID, nothing)."""
     text = str(handle or "").strip()
-    if text.startswith("["):
-        text = text[1:]
-    if text.endswith("]"):
-        text = text[:-1]
-    if text[:3].lower() == "ap:":
-        text = text[3:].strip()
-    if len(text) >= 4 and text.isascii() and text.isalnum() and text.isupper():
+    lowered = text.lower()
+    if lowered.startswith("[ap:") or lowered.startswith("ap:"):
+        core = anchor_ids.ap_core(text)
+        return anchor_ids.canonical_ap(text) if core is not None and len(core) >= 4 else None
+    if len(text) >= 4 and text.isascii() and text.isalnum() and text == text.upper():
         return anchor_ids.canonical_ap(text)
     return None
 

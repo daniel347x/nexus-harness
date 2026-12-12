@@ -79,8 +79,8 @@ WORKFLOWY_BROKER_DIAL_HOST = "the Workflowy broker's host (an operator's overrid
 CLAUDE_HISTORY_ROOT = "where the App reads the Claude transcripts (an operator's override)"
 CLAUDE_WINDOWS_HISTORY_ROOT = "the Windows-side transcript root the App maps"
 
-# The environment names each runtime sets for one session: dropped from every child (service_env.child_environment),
-# and never passed to a service (P5 §3.3, §4.3).
+# The environment names each runtime sets for one session (dropped from every child by service_env.child_environment
+# and never passed to a service, P5 §3.3, §4.3), plus env names the harness explicitly consumes or ignores.
 [surface.claude.env]
 CLAUDECODE = { status = "session" }
 CLAUDE_CODE_CHILD_SESSION = { status = "session" }
@@ -110,11 +110,11 @@ API_TIMEOUT_MS = { status = "session" }
 API_FORCE_IDLE_TIMEOUT = { status = "session" }
 BASH_DEFAULT_TIMEOUT_MS = { status = "session" }
 BASH_MAX_TIMEOUT_MS = { status = "session" }
-# Claude Code 2.1.337 (binary sha256 e102f5752019…): 98 of the 99 names its native-surface review classed, each one a
-# name the runtime sets for one of its sessions (review [ap:FG2T2V]); SHELL, which it classed the same way, is left
-# open. Eleven carry no CLAUDE prefix, BUN_OPTIONS and ten plain OS names, and as session names they are dropped like
-# the rest: a service's manager environment and every child go without them unless a service's own declaration or start
-# supplies the name.
+# Claude Code 2.1.337 (binary sha256 e102f5752019…): all 99 names its native-surface review surfaced (review
+# [ap:FG2T2V]). 98 are session names — including eleven without a CLAUDE prefix (BUN_OPTIONS and ten plain OS names),
+# dropped from services and children like the rest unless a service's own declaration or start supplies the name.
+# SHELL is `consumed` instead: launch.command_memory_environment reads it to pick bash vs zsh for the memory-cap shim,
+# and all four services keep it from the systemd user manager (and MANAGER_BASE) without listing it in `starter`.
 BUN_OPTIONS = { status = "session" }
 CLAUDE_CHROME_TAB_GROUP_KEY = { status = "session" }
 CLAUDE_CODE_ATTACHMENTS_IN_USER_DATA = { status = "session" }
@@ -206,6 +206,7 @@ CLAUDE_RELAUNCH_SESSION_ADD_DIRS = { status = "session" }
 GIT_CONFIG_PARAMETERS = { status = "session" }
 GIT_CONFIG_SYSTEM = { status = "session" }
 NO_PROXY = { status = "session" }
+SHELL = { status = "consumed", version = "2.1.337", consumer = "claude_headless/launch.py::command_memory_environment", why = "POSIX user-manager shell read by command_memory_environment to choose bash vs zsh for the memory-cap shim; kept from the systemd user manager (and MANAGER_BASE) for all four services and children rather than stripped as a Claude session name" }
 SHLVL = { status = "session" }
 TEMP = { status = "session" }
 TMP = { status = "session" }
@@ -215,6 +216,7 @@ TMUX = { status = "session" }
 TRACEPARENT = { status = "session" }
 
 [surface.antigravity.env]
+AGY_CLI_OSC94 = { status = "ignored", version = "1.5.29", why = "interactive CLI override (on|off) for OSC 9;4 terminal progress-bar indicators; headless agy acp sessions have no interactive terminal and never read or set it (dropped from children by the AGY_ prefix)" }
 ANTIGRAVITY_AGENT = { status = "session" }
 ANTIGRAVITY_AGENTAPI_EXE = { status = "session" }
 ANTIGRAVITY_APP_DATA_DIR = { status = "session" }
@@ -222,6 +224,7 @@ ANTIGRAVITY_CONVERSATION_ID = { status = "session" }
 ANTIGRAVITY_CSRF_TOKEN = { status = "session" }
 ANTIGRAVITY_LS_ADDRESS = { status = "session" }
 ANTIGRAVITY_LS_VERSION = { status = "session" }
+ANTIGRAVITY_PLUGIN_CLI_TOKEN = { status = "session", version = "1.5.28", why = "per-session auth token Antigravity writes into generated plugin CLI shims; dropped from every child and never passed to a service" }
 ANTIGRAVITY_PROJECT_ID = { status = "session" }
 ANTIGRAVITY_SOURCE_METADATA = { status = "session" }
 ANTIGRAVITY_TRAJECTORY_ID = { status = "session" }

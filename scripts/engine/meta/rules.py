@@ -638,17 +638,11 @@ def card_session(card: dict) -> dict:
 # ------------------------------------------------------------------------------ the current-Conductor rule (§4, R9)
 
 def backend_of(session: str | None) -> str:
-    """The backend a session id names: ``cc-…`` is Claude Code, ``agy-…`` Antigravity (the host's native seats, Neon
-    Piece 1), every other id OpenCode. H19 P5: the shared runtime-id codec decides first; only a synthetic prefixed
-    fixture id the codec refuses (it is not a canonical UUID or ``ses_`` token) falls back to its closed prefix."""
-    text = str(session or "")
-    known = session_ids.backend_of_or_none(text)
-    if known is not None:
-        return known
-    for prefix, backend in session_ids.PREFIX_TO_BACKEND.items():
-        if text.startswith(prefix):
-            return backend
-    return "opencode"
+    """The backend a session id names, decided solely by the shared runtime-id codec: ``cc-<uuid>`` is Claude Code,
+    ``agy-<uuid>`` Antigravity (the host's native seats, Neon Piece 1) and ``ses_<token>`` OpenCode, with the short
+    OpenCode tokens the seats fixtures use admitted at ``min_opencode_len=1``. A malformed ``cc-``/``agy-`` string or
+    a bare UUID raises ``ValueError``: there is no prefix or catch-all default."""
+    return session_ids.parse_session_id(session, min_opencode_len=1).backend
 
 
 # @beacon[

@@ -196,6 +196,109 @@ class RouteTests(unittest.TestCase):
             data["options"] = options
         return self.request(data=data)
 
+    def test_app_metadata_conditionals_and_guard_order(self):
+        path = "/api/app/metadata"
+        code, headers, payload = self.request(path, method="GET")
+        self.assertEqual(code, 200)
+        self.assertEqual(payload["commit"], self.COMPANION_COMMIT)
+        self.assertEqual(headers["Cache-Control"], "no-cache")
+        etag = headers["ETag"]
+        for condition in (etag, "W/" + etag, '"other", W/' + etag, "*"):
+            with self.subTest(condition=condition):
+                # request() decodes JSON; a conditional response intentionally has no JSON body.
+                connection = http.client.HTTPConnection("127.0.0.1", self.httpd.server_port, timeout=10)
+                try:
+                    connection.request("GET", path, headers={"If-None-Match": condition})
+                    response = connection.getresponse()
+                    self.assertEqual(response.status, 304)
+                    self.assertEqual(response.getheader("ETag"), etag)
+                    self.assertEqual(response.getheader("Cache-Control"), "no-cache")
+                    self.assertEqual(response.read(), b"")
+                finally:
+                    connection.close()
+        with patch.object(server.app_metadata, "build_metadata", side_effect=AssertionError("guard must run first")):
+            self.assertEqual(self.request(path, method="POST", data={})[0], 405)
+            self.assertEqual(self.request(path + "?x=1", method="GET")[0], 400)
+            code, headers, body = self.request(path, method="GET", headers={"Origin": "https://foreign.invalid"})
+            self.assertEqual(code, 403)
+            self.assertFalse(body["ok"])
+            self.assertNotIn("Access-Control-Allow-Origin", headers)
+            self.assertEqual(self.request(path, method="OPTIONS")[0], 403)
+
+    def test_app_metadata_config_failure_is_structured_and_never_304(self):
+        failure = server.app_metadata.MetadataUnavailableError("config/models.json", "invalid registry")
+        with patch.object(server.app_metadata, "build_metadata", side_effect=failure):
+            code, headers, body = self.request("/api/app/metadata", method="GET", headers={"If-None-Match": "*"})
+        self.assertEqual(code, 500)
+        self.assertNotIn("ETag", headers)
+        self.assertEqual(body, {"ok": False, "message": str(failure), "error": {
+            "code": "metadata_unavailable", "severity": "error", "message": str(failure),
+            "details": {"source": "config/models.json", "reason": "invalid registry"}}})
+
+    def test_discriminated_render_factory_and_catalog_contract(self):
+        requests = [
+            {"kind": "node", "ref": "abcd1234"}, {"kind": "subtree", "ref": "abcd1234"},
+            {"kind": "dock", "ref": "abcd1234"}, {"kind": "group", "ref": "Category | G"},
+            {"kind": "tags", "tags": ["opc-pane"], "root": "abcd1234"},
+            {"kind": "symbols", "symbols": ["Handler"], "root": "abcd1234"},
+            {"kind": "estate", "ref": "[ap:ESTATE1]"}, {"kind": "modal"},
+        ]
+        for request in requests:
+            with self.subTest(request=request):
+                code, _, body = self.request(data={"render_request": request})
+                self.assertEqual(code, 200, body)
+                self.assertTrue(body["ok"])
+                self.assertEqual(body["view_resolution"]["kind"], request["kind"])
+                self.assertEqual(body["markdown"], self.client.markdown)
+                self.assertIsInstance(body["notices"], list)
+                self.assertIn("rows", body)
+                self.assertIn("root_summary", body)
+                self.assertEqual(body["archives_left_out"], 0)
+        code, _, catalog = self.request(CATALOG, method="GET")
+        self.assertEqual(code, 200)
+        self.assertTrue(catalog["ok"])
+        self.assertEqual(catalog["notices"], [])
+        with patch.object(self.httpd, "glimpse", create=True) as owner:
+            owner.catalog.return_value = {"ok": True, "groups": [], "docks": [], "notices": []}
+            self.assertEqual(self.request(CATALOG, method="GET")[2], owner.catalog.return_value)
+
+    def test_discriminated_formal_single_parcel_keeps_focused_rows(self):
+        reply = {"markdown": "# Focus", "rows": [{"uuid": "abcd1234", "name": "Focus"}],
+                 "render_spec": {"kind": "raw_root", "root_uuid": "abcd1234",
+                                 "focus": {"mode": "row", "row_id": "row-one"}}}
+        self.client.script = [reply]
+        spec = {"kind": "raw_root", "root_uuid": "abcd1234", "focus": {"mode": "row", "row_id": "row-one"}}
+        code, _, body = self.request(data={"render_request": {
+            "kind": "estate", "ref": json.dumps(spec), "options": {"include_rows": True}}})
+        self.assertEqual(code, 200, body)
+        self.assertEqual(body["rows"], reply["rows"])
+        self.assertEqual(body["view_resolution"]["render_scope"], reply["render_spec"])
+        self.assertEqual(self.client.calls[-1][0:2], ("glimpse", "run"))
+
+    def test_typed_failure_envelopes_on_backup_boom_and_send(self):
+        for path, expected in (("/api/backup/status?invalid=1", 400), ("/api/boom", 405), ("/api/send", 405)):
+            with self.subTest(path=path):
+                code, _, body = self.request(path, method="GET")
+                self.assertEqual(code, expected)
+                self.assertFalse(body["ok"])
+                self.assertIsInstance(body["error"], dict)
+                self.assertIsInstance(body["error"]["code"], str)
+                self.assertEqual(body["error"]["severity"], "error")
+                self.assertIsInstance(body["error"]["message"], str)
+                self.assertIsInstance(body["error"]["details"], dict)
+                self.assertEqual(body["message"], body["error"]["message"])
+
+    def test_typed_render_preserves_explicit_notices_and_root_summary(self):
+        notice = {"code": "archive_read", "severity": "warning", "message": "Archived source"}
+        self.client.script = [{"markdown": "# Root\nBody", "rows": [], "notices": [notice],
+                               "root_summary": {"title": "Root"}, "archives_left_out": 4}]
+        code, _, body = self.request(data={"render_request": {
+            "kind": "node", "ref": "abcd1234", "options": {"include_rows": True}}})
+        self.assertEqual(code, 200, body)
+        self.assertEqual(body["notices"], [notice])
+        self.assertEqual(body["root_summary"], {"title": "Root"})
+        self.assertEqual(body["archives_left_out"], 4)
+
     def test_real_route_returns_a_generated_trace_without_changing_the_document(self):
         import glimpse_client
 
@@ -269,7 +372,7 @@ class RouteTests(unittest.TestCase):
             self.assertEqual([c[:2] for c in self.client.calls], [("glimpse", "run")])
         code, _, result = self.render({"group": "G"})
         self.assertEqual(code, 502)
-        self.assertIn(server.NO_GLIMPSE_TAB, result["error"])
+        self.assertIn(server.NO_GLIMPSE_TAB, result["error"]["message"])
 
     def test_glimpse_tab_absence_vs_target_mismatch_uses_typed_codes(self):
         for code in ("no_live_workflowy_tab", "no_browser_connected"):
@@ -277,20 +380,20 @@ class RouteTests(unittest.TestCase):
                 self.client.script = [GlimpseError("absent", {"code": code, "message": "absent"})]
                 status, _, body = self.render({"group": "G"})
                 self.assertEqual(status, 502)
-                self.assertIn(server.NO_GLIMPSE_TAB, body["error"])
-                self.assertNotIn(server.UNKNOWN_GLIMPSE_TARGET, body["error"])
+                self.assertIn(server.NO_GLIMPSE_TAB, body["error"]["message"])
+                self.assertNotIn(server.UNKNOWN_GLIMPSE_TARGET, body["error"]["message"])
         # unknown_target_tab is target mismatch, never conflated with tab absence (NO_GLIMPSE_TAB).
         self.client.script = [GlimpseError("target alias missing", {"code": "unknown_target_tab", "message": "target alias missing"})]
         status, _, body = self.render({"group": "G"})
         self.assertEqual(status, 502)
-        self.assertIn(server.UNKNOWN_GLIMPSE_TARGET, body["error"])
-        self.assertNotIn(server.NO_GLIMPSE_TAB, body["error"])
+        self.assertIn(server.UNKNOWN_GLIMPSE_TARGET, body["error"]["message"])
+        self.assertNotIn(server.NO_GLIMPSE_TAB, body["error"]["message"])
         # Prose mentioning "no live workflowy tab" with generic operation_failed gets neither prefix.
         self.client.script = [GlimpseError("No live Workflowy tab connected", {"code": "operation_failed", "message": "No live Workflowy tab connected"})]
         status, _, body = self.render({"group": "G"})
         self.assertEqual(status, 502)
-        self.assertNotIn(server.NO_GLIMPSE_TAB, body["error"])
-        self.assertNotIn(server.UNKNOWN_GLIMPSE_TARGET, body["error"])
+        self.assertNotIn(server.NO_GLIMPSE_TAB, body["error"]["message"])
+        self.assertNotIn(server.UNKNOWN_GLIMPSE_TARGET, body["error"]["message"])
 
     def test_catalog_order_names_partial_failure_and_exact_envelopes(self):
         code, _, result = self.request(CATALOG, method="GET")
@@ -412,7 +515,7 @@ class RouteTests(unittest.TestCase):
         self.assertEqual(self.client.calls, [])
         self.client.script = [GlimpseError("Node not found: abcd1234")]
         code, _, result = self.request(ANCESTORS, data={"handle": "abcd1234"})
-        self.assertEqual((code, result["status"], result["error"]), (502, "daemon", "Node not found: abcd1234"))
+        self.assertEqual((code, result["status"], result["error"]["message"]), (502, "daemon", "Node not found: abcd1234"))
         self.client.script = [{"not": "markdown"}]
         self.assertEqual(self.request(ANCESTORS, data={"handle": "abcd1234"})[0], 502)
 
@@ -431,7 +534,7 @@ class RouteTests(unittest.TestCase):
                     code, _, result = self.request(REFRESH, data={})
                 self.assertEqual(code, 429)
                 self.assertEqual(result["retryAfterSeconds"], 29)
-                self.assertIn("30 seconds", result["error"])
+                self.assertIn("30 seconds", result["error"]["message"])
                 self.assertEqual(len(self.client.calls), 1)
                 with patch("server.time.monotonic", return_value=130):
                     self.request(REFRESH, data={})
@@ -568,7 +671,7 @@ class RouteTests(unittest.TestCase):
             self.assertEqual(self.render({"node": "abcd1234"}, options)[0], 400, options)
         code, _, result = self.render("[ap:ESTATE1]", {"include_rows": True}, kind="estate")
         self.assertEqual(code, 400)
-        self.assertIn("never an estate", result["error"])
+        self.assertIn("never an estate", result["error"]["message"])
         self.assertEqual(self.client.calls, [])
 
     def test_run_and_dock_forward_the_real_envelope_unchanged(self):
@@ -684,7 +787,7 @@ class RouteTests(unittest.TestCase):
         # The stale-focus message stays visible, exactly as the daemon said it.
         self.client.script = [daemon_fault(stale)]
         result = self.render({"node": "abcd1234"}, {"include_rows": True})[2]
-        self.assertIn("could not be resolved occurrence-exactly", result["error"])
+        self.assertIn("could not be resolved occurrence-exactly", result["error"]["message"])
         # Without include_rows a forbidden_parameter is never retried either.
         self.client.calls.clear()
         self.client.script = [daemon_fault(typed_run), "# no"]
@@ -724,7 +827,7 @@ class RouteTests(unittest.TestCase):
         self.client.script = [{"markdown": "# small", "rows": [row] * (17 * 1024)}]
         code, _, result = self.render({"node": "abcd1234"}, {"include_rows": True})
         self.assertEqual(code, 413)
-        self.assertIn("16 MiB", result["error"])
+        self.assertIn("16 MiB", result["error"]["message"])
 
 
 class StartupBindingTests(unittest.TestCase):

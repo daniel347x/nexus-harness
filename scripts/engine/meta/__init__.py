@@ -3759,8 +3759,10 @@ class Meta:
         # its registry as read now; with its records silent, the index's (as its tenures and legs fall back below)
         registry = row.get("registry") or (index.program(self.store, handle) or {}).get("registry") or []
         for sid in (rules.row_session_id(r) for r in registry):
+            if not sid:      # an unbound registry row names no session and therefore no backend
+                continue
             backend = rules.backend_of(sid)
-            if not sid or sid in selected or is_silent(read.get(backend)) or is_not_offered(read.get(backend)):
+            if sid in selected or is_silent(read.get(backend)) or is_not_offered(read.get(backend)):
                 continue
             known = index.session(self.store, sid)
             try:

@@ -5,6 +5,8 @@ const {test} = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs'), path = require('node:path'), vm = require('node:vm');
 const C = require('../static/tokens-core.js'), G = require('../static/running-gauges.js');
+const {inject, getMetadata} = require('./_app_metadata_fixture.cjs');
+inject();   // the real server payload, as app-metadata.js provides it to the page
 const A = require('./fixtures/tokens/gauges.json');
 const F = require('./fixtures/tokens/gauges-finished.json');
 const strip = fs.readFileSync(path.join(__dirname, '../static/running-strip.js'), 'utf8');
@@ -107,24 +109,43 @@ test('one scale for every gauge: a full-height bar is the largest bucket of any 
   assert.deepEqual([G.barPitch(12), G.barPitch(13), G.barPitch(24), G.barPitch(25), G.barPitch(31)], [4, 4, 2, 2, 2]);
 });
 
-test('one colour for every seat role: the Tokens palette pinned per role, the pane\'s own colour for what is unknown, and a colour of its own for a role named later', () => {
-  const colors = Object.values(G.ROLE_COLORS);
-  assert.equal(new Set(colors).size, colors.length, 'no two roles share a colour');
+test('one colour for every seat role: the server\'s own table, the pane\'s own colour for what is unknown, and a colour of its own for a role named later', () => {
+  const MD = getMetadata(), table = MD.stamp_rows.role_colors, colors = [...new Set(Object.values(G.ROLE_COLORS))];
+  assert.deepEqual(G.ROLE_COLORS, table, 'the whole table is the App metadata payload itself, read at call time, never a second copy');
   // A Conductor fork sits right after Conductor in a shade of its own; every other leading role keeps its palette colour.
-  const pinned = Object.entries(G.ROLE_COLORS).filter(([role]) => role !== 'Conductor fork').map(([, color]) => color);
+  const pinned = colors.filter(color => color !== table['Conductor fork']);
   assert.deepEqual(pinned.slice(0, 12), C.PALETTE, 'the twelve leading roles carry the Tokens pane\'s palette, in its order');
-  assert.deepEqual(Object.keys(G.ROLE_COLORS).slice(0, 5), ['Conductor', 'Conductor fork', 'quick worker', 'implementer', 'helper']);
+  assert.deepEqual(Object.keys(G.ROLE_COLORS).slice(0, 5), ['Conductor', 'conductor', 'Conductor fork', 'conductor_fork', 'quick worker'],
+    'both spellings the server keeps for every live colour, in its own order');
   for (const role of ['Conductor', 'implementer', 'helper', 'quick worker', 'fork / forklift', 'allocator', 'inbox agent', 'RECON', 'test analyst', 'prompt author', 'findings auditor'])
-    assert.equal(G.roleColor({key: role, tag: 'value'}), G.ROLE_COLORS[role]);
+    assert.equal(G.roleColor({key: role, tag: 'value'}), table[role]);
+  assert.equal(G.roleColor('implementer'), table.implementer, 'a plain string role (a legacy caller) resolves the same colour');
+  assert.equal(G.roleColor('conductor_fork'), table['Conductor fork'], 'a canonical seat-role id resolves its label\'s colour');
   assert.equal(G.roleColor({key: 'unknown', tag: 'missing'}), C.TAG_COLORS.missing); assert.equal(G.roleName({key: 'unknown', tag: 'missing'}), 'role unknown');
   const later = G.roleColor({key: 'a role named next year', tag: 'value'});
   assert.match(later, /^#[0-9a-f]{6}$/); assert.equal(later, G.roleColor({key: 'a role named next year', tag: 'value'})); assert.ok(!colors.includes(later));
-  for (const answer of Object.values(A)) for (const role of answer.gauges.roles) assert.ok(role.tag === 'missing' || G.ROLE_COLORS[role.key], role.key + ' has a colour of its own');
+  for (const answer of Object.values(A)) for (const role of answer.gauges.roles) assert.ok(role.tag === 'missing' || table[role.key], role.key + ' has a colour of its own');
+});
+
+test('the colour table is the loaded App metadata on every call, never captured at load', () => {
+  const held = globalThis.opcAppMetadata, fake = {Conductor: '#010203', conductor: '#010203'};
+  try {
+    globalThis.opcAppMetadata = {get: () => ({stamp_rows: {role_colors: fake}})};
+    assert.deepEqual(G.ROLE_COLORS, fake);
+    assert.equal(G.roleColor({key: 'Conductor', tag: 'value'}), '#010203');
+    const spare = G.roleColor({key: 'implementer', tag: 'value'});
+    assert.match(spare, /^#[0-9a-f]{6}$/);
+    assert.equal(spare, G.roleColor('implementer'), 'a role the payload does not name keeps its deterministic spare colour');
+    globalThis.opcAppMetadata = undefined;
+    assert.throws(() => G.roleColor({key: 'Conductor', tag: 'value'}), TypeError, 'unavailable metadata fails loudly when used');
+  } finally { globalThis.opcAppMetadata = held; }
+  assert.deepEqual(G.ROLE_COLORS, getMetadata().stamp_rows.role_colors);
 });
 
 test('a Conductor fork\'s tokens sit right beside the Conductor\'s, in the key and in every bar\'s stack', () => {
   const keys = Object.keys(G.ROLE_COLORS);
-  assert.equal(keys.indexOf('Conductor fork'), keys.indexOf('Conductor') + 1);
+  assert.deepEqual(keys.slice(keys.indexOf('Conductor'), keys.indexOf('Conductor fork') + 1), ['Conductor', 'conductor', 'Conductor fork'],
+    'nothing but the Conductor\'s own canonical id sits between it and its fork');
   assert.equal(G.roleColor({key: 'Conductor fork', tag: 'value'}), G.ROLE_COLORS['Conductor fork']);
   // The fixture's day, with its implementer slice taken as Conductor forks: in each bar both are in, the fork's part is
   // stacked directly on the Conductor's, ahead of every other role.
@@ -222,6 +243,7 @@ function fixture({items = ITEMS, recent = [], stored = {}, now = EDGE + 240, wit
   h.gauges = G.mount(box, {list, storage, transport: h.transport, clock: () => h.now});
   const timers = {setTimeout: (f, ms) => { h.timers.set(++h.id, f); return h.id; }, clearTimeout: id => h.timers.delete(id), setInterval: () => 0, clearInterval() {}};
   const ctx = {JSON, Date: class extends Date { static now() { return h.now * 1000; } }, Math, Object, String, Number, Map, Array}; ctx.globalThis = ctx;
+  inject(ctx);            // the strip reads the page's one App metadata payload, as app-metadata.js provides it
   vm.runInNewContext(strip, ctx);
   h.strip = ctx.opcRunningStrip.mount(doc, {frame: () => ({contentWindow: {opcSidebar: {running: () => h.snapshot, recent: () => ({schemaVersion: 1, source: 'live', items: h.recent}), openRunning: k => { h.opens.push(k); return {key: k}; }}}}), storage, timers, revealPane() {}, gauges: h.gauges, clock: () => h.now * 1000});
   h.key = box.querySelector('.rs-key');

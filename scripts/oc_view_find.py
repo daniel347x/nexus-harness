@@ -630,7 +630,12 @@ def find_prompt(question, *, index_path, answer_path, programs, recent, no_chine
 
 def launch_finder(agent, *, socket, title, log_path, allocated=None, no_chinese=False):
     """One finder start; the shared lifecycle owns all waiting, nudging and fallback decisions."""
+    from background_seat_policy import check_launch
     import oc_view_research as research
+    try:
+        check_launch(agent=agent, launcher="oc_view.find", row="MGR_TOOL.finder")
+    except ValueError as error:
+        raise research.ResearchError(str(error)) from None
     launch = research.research_launch(agent)
     if no_chinese and not research.non_chinese_model(launch["model"]):
         raise research.ResearchError(f"{agent} is not allowed under the no-Chinese rule; not started.")

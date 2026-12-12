@@ -145,6 +145,8 @@ def test_t3_helper_row(parent, helper):
     (" [ap:wamfau] ", "[ap:WAMFAU]"), ("WAMFAU", "[ap:WAMFAU]"), ("socket", None), ("", None), (None, None),
     ("[ap:K7M2]", "[ap:K7M2]"), ("[ap:prog]", "[ap:PROG]"), ("[ap:]", None), (12, None), ("3f3754e2", None),
     ("cc-3f3754e2", None),
+    # WO-4/F4: an all-digit core is ASCII upper-case by the one rule (`text == text.upper()`); lowercase still fails.
+    ("123456", "[ap:123456]"), ("[ap:123456]", "[ap:123456]"), ("12345a", None),
 ])
 def test_ap_handle(value, expected):
     assert S.ap_handle(value) == expected

@@ -500,7 +500,7 @@ HISTORY_CAP = 20                      # clock-pass starts kept in `history`, and
 HOT_SCHEMA = "wallclock-hotlist/1"    # the 🏎️ Wall-clock hot list's YAML header schema (backfill's one source)
 LADDER = "wallclock_optimizers"       # the seat ladders page's ladder for this role ([ap:UM3CSW])
 DEFAULT_LADDER = {"preferred": ["sol61-xhigh", "opus55-xhigh"], "acceptable": ["sol61-max", "opus55-max"],
-                  "last_resort": []}  # design §4, used only when the page has no such ladder
+                  "last_resort": ["neon-xhigh"]}  # design §4 + Neon (Dan, 2026-12-11), used only when the page has no such ladder
 TIERS = ("preferred", "acceptable", "last_resort")
 MODES = ("clock", "tower")
 MANUAL = "[ap:3XGMY1]"
@@ -943,16 +943,17 @@ def ladder_rungs(ladders: dict | None) -> tuple[list[tuple[str, str]], bool]:
 #   id=oc-optimizer@choose_seat,
 #   slice_labels=opc-basic,opc-allocator,
 #   kind=ast,
-#   comment=Choose a non-Neon wall-clock optimizer within each ladder tier by room; Neon is always excluded even if an editable or cached ladder names it. Unknown quota is not cold or a wall, closed families stay closed, and page order breaks ties. No launchable rung returns None.,
+#   comment=Choose a wall-clock optimizer (clock pass, Tower or once-over) from registered quick agents or native quick aliases within each ladder tier by room; unknown quota is not cold or a wall, closed families stay closed, Neon rungs skip whenever the H2 Neon start gate is closed, and page order breaks ties. No launchable rung returns None.,
 # ]
 def choose_seat(ladders: dict | None, bands: dict | None, closed, families: dict[str, str], *,
                 agents: Path | None = None) -> tuple[dict | None, list[str]]:
-    """Choose a non-Neon seat; return the choice and every rung passed over."""
+    """Choose a registered file or native quick alias; return the seat and every rung passed over."""
     from background_seat_policy import is_neon
-    from oc_seat_posture import AGENTS, family_of, model_of_agent
+    from oc_seat_posture import AGENTS, family_of, model_of_agent, neon_gate_closed
     agents = agents or AGENTS
     rungs, _ = ladder_rungs(ladders)
     closed, passed = set(closed or ()), []
+    gate_checked, gate_closed = False, None
     for tier in TIERS:
         open_ = []
         for at, (rung_tier, seat) in enumerate(rungs):
@@ -966,9 +967,13 @@ def choose_seat(ladders: dict | None, bands: dict | None, closed, families: dict
             family = family_of(model, families)
             band = (bands or {}).get(family) if family else None
             band = band if band in BAND_RANK or band == "wall" else "unknown"
-            why = ("Neon forbidden for standing or background work" if is_neon(agent=agent, model=model)
-                   else "no quick agent file" if not model else "family unknown" if not family
+            neon = is_neon(agent=agent, model=model)
+            if neon and not gate_checked:
+                gate_closed = neon_gate_closed()
+                gate_checked = True
+            why = ("no quick agent file" if not model else "family unknown" if not family
                    else f"{family} closed by the program's allocator line" if family in closed
+                   else gate_closed if neon and gate_closed
                    else f"{family} at its wall" if band == "wall" else None)
             if why:
                 passed.append(f"{seat} ({why})")
@@ -1173,20 +1178,16 @@ def write_socket(parent: str, name: str, content: str, tags=("prog-recon",)) -> 
     return run_bounded(lambda: _capture(parent, name, content, tags), WORKFLOWY_READ_S)
 
 
-def seat_command(agent: str, socket: str, program: str | None, *, row: str = ROW, role: str | None = None,
+def seat_command(agent: str, socket: str, program: str | None, *, row: str = ROW,
                  script: Path | None = None) -> list[str]:
     """The one start of an optimizer seat: oc_seat.sh quick --row ‹row› --no-wait --json, with --program for a
-    program's clock pass and without it for the once-over, which belongs to no program. A Tower flight is born with the
-    distinct `ANALYST.tower` row and the background role `the tower`, so the clock-pass projection can never mistake it
-    for clock cadence and the Neon exclusion reads it."""
-    from background_seat_policy import check_launch
-    check_launch(agent=agent, row=row, role=role)
+    program's pass or Tower and without it for the once-over, which belongs to no program. A Tower flight is born with
+    the distinct `ANALYST.tower` row so the clock-pass projection can never mistake it for clock cadence."""
     return ["bash", str(script or SEAT_SCRIPT), "quick", "--agent", agent, "--socket", socket,
             *(["--program", program] if program else []), "--row", row, "--no-wait", "--json"]
 
 
-def start_seat(agent: str, socket: str, program: str | None, *, row: str = ROW,
-               role: str | None = None) -> tuple[str | None, str, int]:
+def start_seat(agent: str, socket: str, program: str | None, *, row: str = ROW) -> tuple[str | None, str, int]:
     """oc_seat.sh quick … --row ‹row› --no-wait --json → (its session id, its output, its exit code).
 
     The seat's Contract C receipt arrives through the caller-owned --receipt-file, authoritative even when stdout
@@ -1194,7 +1195,7 @@ def start_seat(agent: str, socket: str, program: str | None, *, row: str = ROW,
     from oc_receipt import read_receipt_file
     with tempfile.TemporaryDirectory() as temporary:
         receipt_path = Path(temporary) / "receipt.json"
-        done = subprocess.run([*seat_command(agent, socket, program, row=row, role=role, script=HERE / "oc_seat.sh"),
+        done = subprocess.run([*seat_command(agent, socket, program, row=row, script=HERE / "oc_seat.sh"),
                                "--receipt-file", str(receipt_path)],
                               capture_output=True, text=True, encoding="utf-8",
                               errors="replace", timeout=SEAT_START_S)
@@ -1235,7 +1236,7 @@ def _require_conductor_hold(program: str) -> None:
 #   id=oc-optimizer@cmd_start,
 #   slice_labels=opc-optimizer-clock,opc-basic,
 #   kind=ast,
-#   comment=Start a clock optimizer or a Tower through the same non-Neon frontier ladder; explicit Neon overrides refuse before record reads or writes. Facts, passes and closure are Room's (work_facts, clock_passes, allocator); unreadable facts or allocator authority refuse. Clock mode snapshots the pass's assessed work IDs and coverage at start, preserves its single-pass digest cadence and clears skip/reminders under mutate_state; Tower mode births with the ANALYST.tower row, records only tower_history and leaves the hot list untouched. Dry runs read only.,
+#   comment=Start a clock optimizer or a Tower through the wallclock_optimizers frontier ladder (including Neon behind the H2 start gate, and explicit --agent overrides). Facts, passes and closure are Room's (work_facts, clock_passes, allocator); unreadable facts or allocator authority refuse. Clock mode snapshots the pass's assessed work IDs and coverage at start, preserves its single-pass digest cadence and clears skip/reminders under mutate_state; Tower mode births with the ANALYST.tower row, records only tower_history and leaves the hot list untouched. Dry runs read only.,
 # ]
 def cmd_start(program: str, *, agent: str | None = None, note: str | None = None, dry_run: bool = False,
               mode: str = "clock") -> int:
@@ -1244,13 +1245,7 @@ def cmd_start(program: str, *, agent: str | None = None, note: str | None = None
         return 2
     _require_conductor_hold(program)
     tower = mode == "tower"
-    row, role = (TOWER_ROW, "the tower") if tower else (ROW, None)
-    from background_seat_policy import check_launch
-    try:
-        check_launch(agent=agent if not agent or agent.startswith("quick-") else f"quick-{agent}", row=row, role=role)
-    except ValueError as error:
-        print(f"❌ {error}")
-        return 3
+    row = TOWER_ROW if tower else ROW
     now = _now()
     st = load_state(program)
     facts = program_facts(program)
@@ -1280,8 +1275,16 @@ def cmd_start(program: str, *, agent: str | None = None, note: str | None = None
     ladders, source = read_ladders()
     bands, at, band_error = read_bands()
     if agent:
-        seat = {"agent": agent if agent.startswith("quick-") else f"quick-{agent}", "seat": agent, "tier": "--agent"}
-        passed = []
+        from background_seat_policy import is_neon
+        from oc_seat_posture import neon_gate_closed
+        explicit = agent if agent.startswith("quick-") else f"quick-{agent}"
+        gate_closed = neon_gate_closed() if is_neon(agent=explicit) else None
+        if gate_closed:
+            print(f"⚠️ Explicit optimizer {explicit} skipped: {gate_closed}; using the next open rung.")
+            seat, passed = choose_seat(ladders, bands, closure.families, call_families())
+        else:
+            seat = {"agent": explicit, "seat": agent, "tier": "--agent"}
+            passed = []
     else:
         seat, passed = choose_seat(ladders, bands, closure.families, call_families())
     if tower:
@@ -1299,8 +1302,8 @@ def cmd_start(program: str, *, agent: str | None = None, note: str | None = None
           f"{_allocator_line(facts.get('allocator'), closure.families)}")
     if not seat:
         print(f"⏳ no rung of {LADDER} is open: {'; '.join(passed) or 'the ladder is empty'}. Nothing below frontier "
-              "runs this pass: retry at the next doorbell (30 min) or once `oc.sh posture` shows ChatGPT or Claude "
-              "below its wall, or name another frontier seat with --agent. Nothing started.")
+              "runs this pass: retry at the next doorbell (30 min) or once `oc.sh posture` shows ChatGPT, Claude or "
+              "Neon open, or name another frontier seat with --agent. Nothing started.")
         return 3
     print(f"   seat: {seat['agent']} ({seat['tier']}" + (f", {seat['family']} {seat['band']}" if seat.get('family') else "")
           + ")" + (f" · passed over: {'; '.join(passed)}" if passed else ""))
@@ -1329,7 +1332,7 @@ def cmd_start(program: str, *, agent: str | None = None, note: str | None = None
     if dry_run:
         print(f"   socket (not written): {title} #prog-recon beneath {parent}")
         print("   its prompt:\n" + "\n".join("     │ " + line for line in prompt.rstrip("\n").splitlines()))
-        print("   would run: " + " ".join(seat_command(seat["agent"], "[ap:‹socket›]", program, row=row, role=role)))
+        print("   would run: " + " ".join(seat_command(seat["agent"], "[ap:‹socket›]", program, row=row)))
         print(f"🧪 dry run: nothing written, nothing started. A real start prints its background wait: "
               f"{wait_line('‹session›')}")
         return 0
@@ -1340,13 +1343,13 @@ def cmd_start(program: str, *, agent: str | None = None, note: str | None = None
         return 1
     print(f"   socket: {socket}")
     try:
-        sid, out, code = start_seat(seat["agent"], socket, program, row=row, role=role)
+        sid, out, code = start_seat(seat["agent"], socket, program, row=row)
     except (OSError, subprocess.SubprocessError) as e:
         sid, out, code = None, f"{type(e).__name__}: {e}", 1
     if not sid:
         tail = "\n".join(out.strip().splitlines()[-6:])
         print(f"❌ the seat did not start (exit {code}); the socket {socket} is written. Start it by hand:\n   "
-              + " ".join(seat_command(seat["agent"], socket, program, row=row, role=role)) + f"\n{tail}")
+              + " ".join(seat_command(seat["agent"], socket, program, row=row)) + f"\n{tail}")
         return 1
     import oc_doorbell
     bg = oc_doorbell.background_how(oc_doorbell.nearest_runtime(os.environ))

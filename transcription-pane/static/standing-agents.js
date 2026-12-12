@@ -9,13 +9,10 @@
 // No store, no second listing: the agents' rows stay where Programs lists them (Quick workers and helpers).
 (() => {
   'use strict';
-  const AGENTS = [
-    {id: 'allocator', icon: '🎛️', name: 'Allocator', dock: '[ap:5HJ140]', dockName: '🎛️ ALLOCATOR',
-      history: 'its Dock in 📄 View: each Allocator-NNN page with its ⏱️ wake records'},
-    {id: 'inbox', icon: '📥', name: 'Inbox', dock: '5d596123', dockName: '📥 INBOX',
-      history: 'what came in, what it settled, batched and relayed'},
-  ];
-  const WORDS = ['covering', 'starting', 'overdue', 'stopped'];
+  // Standing roles are the server's declaration (opcAppMetadata standing_agents: id, icon, name, dock, dockName,
+  // status_words, history), read at call time; this file keeps no copy of them.
+  const meta = () => (typeof globalThis.opcAppMetadata?.get === 'function' ? globalThis.opcAppMetadata.get() : globalThis.opcAppMetadata);
+  const agents = () => meta().standing_agents || [];
   const POLL_MS = 20000, SLOW_MS = 60000, OPEN_KEY = 'pane_standing_agents_open_v1';
   const WINDOWS = [['24h', '24 h'], ['7d', '7 days'], ['all', 'All']];
   // One page-local diagnostics id, never stored, shared with sessions.js and m.js when they load first.
@@ -49,16 +46,17 @@
   }
   const clip = (s, k = 220) => { const t = String(s ?? '').replace(/\s+/g, ' ').trim(); return t.length > k ? t.slice(0, k - 1) + '…' : t; };
   // One agent's lines from its reading: the status word, who, what it is doing, and (when not covering) the CLI's reason.
+  // The accepted words are the agent's own status_words from the App metadata (in_wake included), never a browser list.
   // @beacon[
   //   id=opc-pane@standingAgentsDetail,
   //   slice_labels=opc-app-surface,opc-pane,
   //   kind=ast,
-  //   comment=Format one standing agent status row against hardcoded AGENTS (allocator, inbox) and 4-word WORDS list (omitting in_wake).,
+  //   comment=Format one standing agent status row against the agent's own opcAppMetadata standing_agents entry and its declared status_words (in_wake included), with the allocator's and the inbox's own count lines.,
   // ]
   function detailOf(id, reading, now) {
     if (!reading) return {word: 'unknown', who: '', detail: 'not read yet', reason: '', page: null, session: null};
     if (!reading.ok) return {word: 'unknown', who: '', detail: 'its status could not be read', reason: reading.error || '', page: null, session: null};
-    const s = reading.status || {}, word = WORDS.includes(s.status) ? s.status : 'unknown';
+    const s = reading.status || {}, words = agents().find(agent => agent.id === id)?.status_words || [], word = words.includes(s.status) ? s.status : 'unknown';
     const last = parseUtc(s.last_wake_at), next = parseUtc(s.next_wake_at), due = parseUtc(s.due_at);
     const bits = [];
     if (id === 'inbox') {
@@ -162,7 +160,7 @@
     head.append(caret, title, sum); head.setAttribute('aria-controls', 'sa-body');
     const body = el('div', 'sa-body'); body.id = 'sa-body';
     const rows = {};
-    for (const agent of AGENTS) {
+    for (const agent of agents()) {
       const row = el('div', 'sa-row'); row.dataset.agent = agent.id;
       const line = el('div', 'sa-line1');
       const word = el('span', 'sa-word'), who = el('span', 'sa-who');
@@ -195,7 +193,7 @@
       head.setAttribute('aria-expanded', String(state.open));
       body.hidden = !state.open;
       const parts = [];
-      for (const agent of AGENTS) {
+      for (const agent of agents()) {
         const r = rows[agent.id], d = state.missing ? {word: 'unknown', who: '', detail: '', reason: '', page: null, session: null}
           : detailOf(agent.id, state.readings?.[agent.id], t);
         parts.push(agent.icon + ' ' + (state.missing ? '?' : d.word));
@@ -212,7 +210,7 @@
         r.note.textContent = state.notes[agent.id] || ''; r.note.hidden = !state.notes[agent.id];
       }
       sum.textContent = parts.join(' · ');
-      head.dataset.attention = String(!state.missing && AGENTS.some(a => detailOf(a.id, state.readings?.[a.id], t).word === 'overdue'));
+      head.dataset.attention = String(!state.missing && agents().some(a => detailOf(a.id, state.readings?.[a.id], t).word === 'overdue'));
       checked.textContent = state.missing ? 'Status needs the pane server restarted once' : state.busy && !state.readAt ? 'Reading…'
         : state.readAt ? 'checked ' + et(state.readAt, t) + ' ET (' + rel(state.readAt, t) + ')' + (state.error ? ' · last read failed: ' + state.error : '') : state.error || '';
     }
@@ -379,7 +377,9 @@
         : log ? 'Read ' + et(log.readAt, t) + ' ET' : '';
       s.tally.textContent = log ? counts(log.events) : '';
       const reading = state.readings?.inbox?.status, page = reading?.page;
-      s.where.textContent = 'In Workflowy: ' + (page ? 'its session page ' + page + ' (📜 Inbox log · date, 📨 each batch) · ' : '') + 'the 📥 INBOX Dock ' + AGENTS[1].dock;
+      const inbox = agents().find(agent => agent.id === 'inbox');
+      s.where.textContent = 'In Workflowy: ' + (page ? 'its session page ' + page + ' (📜 Inbox log · date, 📨 each batch) · ' : '') +
+        (inbox ? 'the ' + inbox.dockName + ' Dock ' + inbox.dock : '');
       if (!log) { if (!state.logBusy && !state.logError) s.list.replaceChildren(); return; }
       const keep = s.list.scrollTop, data = threads(log.events), frag = doc.createDocumentFragment();
       if (state.tab === 'items') for (const it of data.items) frag.append(itemCard(it, t));
@@ -452,5 +452,5 @@
     const root = document.getElementById('standing-agents');
     if (root && !root.dataset.saMounted) { root.dataset.saMounted = '1'; instance = mount(root); }
   }
-  globalThis.opcStandingAgents = Object.freeze({mount, instance, AGENTS, pure: Object.freeze({parseUtc, et, rel, detailOf, threads, counts, stepLine})});
+  globalThis.opcStandingAgents = Object.freeze({mount, instance, agents, get AGENTS() { return agents(); }, pure: Object.freeze({parseUtc, et, rel, detailOf, threads, counts, stepLine})});
 })();

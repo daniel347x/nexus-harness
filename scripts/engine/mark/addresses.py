@@ -4,9 +4,9 @@ from __future__ import annotations
 import hashlib
 import re
 
-from session_ids import backend_of as session_backend_of
+from session_ids import backend_of as session_backend_of, parse_session_id
 
-from ..seats.address import AddressKind, VIEW_ID_RE, parse_address
+from ..seats.address import AddressKind, parse_address
 from ..store import StoreError
 
 
@@ -39,17 +39,11 @@ class MarkParityError(MarkError):
     """A legacy source did not verify, or could not be parsed."""
 
 
-UUID_RE = r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
-SID_RE = rf"(?:cc-{UUID_RE}(?:/agent-[A-Za-z0-9_-]{{1,256}})?|agy-{UUID_RE}|ses_[A-Za-z0-9]{{4,64}})"
-PART_RE = r"[A-Za-z0-9_-]{1,256}"
 PROGRAM_CORE_RE = r"[A-Z0-9]{3,16}"
 MODEL_RE = r"[^\s\x00-\x1f\x7f-\x9f/]+/[^\s\x00-\x1f\x7f-\x9f]+"
 
 _PROGRAM = re.compile(rf"^program:\[ap:({PROGRAM_CORE_RE})\]$")
-_SESSION = re.compile(rf"^session:({SID_RE})$")
-_TURN = re.compile(rf"^turn:({SID_RE})@({PART_RE})(?:/({PART_RE}))?$")
 _MODEL = re.compile(rf"^model:({MODEL_RE})$")
-_SID = re.compile(rf"^{SID_RE}$")
 _SUBJECT_KINDS = (AddressKind.PROGRAM, AddressKind.SESSION, AddressKind.TURN, AddressKind.VIEW)
 
 _NOTE_SUBJECT_PREFIX = {"turn": "turn:", "session": "session:", "view_saved": "view:",
@@ -58,11 +52,6 @@ _NOTE_SUBJECT_PREFIX = {"turn": "turn:", "session": "session:", "view_saved": "v
 
 def _refuse(subject) -> MarkAddressError:
     return MarkAddressError(f"not a canonical mark subject (bare UUIDs are ambiguous): {subject!r}")
-
-
-def _is_view_subject(subject: str) -> bool:
-    """A canonical ``view:vw_…`` subject through the one view grammar in ``address.py``."""
-    return subject.startswith("view:") and VIEW_ID_RE.fullmatch(subject[len("view:"):]) is not None
 
 
 def backend_of_sid(sid: str) -> str:
@@ -128,28 +117,41 @@ def to_canonical(wire_key: str) -> str:
 
 
 def to_wire(subject: str) -> str:
-    """The wire key for one canonical subject; the exact inverse of to_canonical."""
-    match = _PROGRAM.fullmatch(subject)
-    if match:
-        return f"program:{match.group(1)}"
-    match = _SESSION.fullmatch(subject)
-    if match:
-        sid = match.group(1)
-        return f"session:{backend_of_sid(sid)}:{sid}"
-    match = _TURN.fullmatch(subject)
-    if match:
-        sid, message, call = match.group(1), match.group(2), match.group(3)
-        return f"item:{backend_of_sid(sid)}:{sid}@{message}" + (f"/{call}" if call else "")
-    if _is_view_subject(subject) or _MODEL.fullmatch(subject):
+    """The wire key for one canonical subject; the exact inverse of to_canonical.
+
+    Canonical parsing is the one logical-address codec's (``address.parse_address``), so a session or turn the
+    admission path accepts (any token the session codec admits) always has a wire spelling; ``model:`` stays this
+    layer's own subject, and the 16-character program-core ceiling is preserved for the wire's bare core form."""
+    if isinstance(subject, str) and _MODEL.fullmatch(subject):
         return subject
+    try:
+        parsed = parse_address(subject, allowed_kinds=_SUBJECT_KINDS, min_opencode_len=4)
+    except ValueError:
+        raise _refuse(subject) from None
+    if parsed.kind is AddressKind.PROGRAM:
+        match = _PROGRAM.fullmatch(parsed.canonical)
+        if match is None:
+            raise _refuse(subject)
+        return f"program:{match.group(1)}"
+    if parsed.kind is AddressKind.SESSION:
+        return f"session:{parsed.session_ref.backend}:{parsed.session_ref.canonical_id}"
+    if parsed.kind is AddressKind.TURN:
+        return f"item:{parsed.session_ref.backend}:{parsed.value}"
+    if parsed.kind is AddressKind.VIEW:
+        return parsed.canonical
     raise _refuse(subject)
 
 
 def round_reads_range(prefixed_sid: str) -> tuple[str, str]:
-    """The half-open turn-subject range one session's round reads scan (ord('@') == 64, ord('A') == 65)."""
-    if not isinstance(prefixed_sid, str) or not _SID.fullmatch(prefixed_sid):
-        raise _refuse(prefixed_sid)
-    return f"turn:{prefixed_sid}@", f"turn:{prefixed_sid}A"
+    """The half-open turn-subject range one session's round reads scan (ord('@') == 64, ord('A') == 65).
+
+    The session id is validated and canonicalized by the one session codec, so an id the mark admission path accepts
+    never has a second, narrower grammar here."""
+    try:
+        sid = parse_session_id(prefixed_sid, min_opencode_len=4).canonical_id
+    except (TypeError, ValueError):
+        raise _refuse(prefixed_sid) from None
+    return f"turn:{sid}@", f"turn:{sid}A"
 
 
 def parse_legacy_view_key(raw_key: str) -> tuple[str, str]:

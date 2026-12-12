@@ -722,6 +722,24 @@ def test_help_shows_the_three_forms():
         assert form in text
 
 
+def test_working_now_reads_the_registry_by_program_handle_never_the_root_note(monkeypatch):
+    """W4-B regression: registry_history reads Room.tenures by a program handle, so working_now() must pass the
+    program handle even when root["note"] is the multi-line quick-program note its caller still hands it."""
+    seen = []
+
+    async def registry(_wf, program):
+        seen.append(program)
+        return [{"number": 1, "state": "closed"}]
+
+    monkeypatch.setattr(oc_seal, "registry_history", registry)
+    monkeypatch.setattr(oc_seal, "quiescence", lambda rows, program: (True, [], []))
+    note = root_note()
+    assert "\n" in note and note != ROOT             # a note, never a handle
+    reply = oc_pause.PauseReply("pause", CORE, "cli", False)
+    asyncio.run(oc_pause.working_now(SimpleNamespace(), reply, ROOT, note))
+    assert seen == [ROOT]                            # never root["note"]
+
+
 def test_mapping_span_reads_yaml_fence_ast_and_ignores_prose():
     prose_only = "Some notes:\nprogram_pause:\n  by: Dan\n"
     assert oc_pause.mapping_span(prose_only) is None

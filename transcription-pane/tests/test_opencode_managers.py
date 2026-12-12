@@ -829,6 +829,8 @@ class LaunchExecutionTests(ManagerTest):
         self.assertEqual(self.proto.creates[0]["model"]["variant"], "max")
 
     def test_one_create_is_posted_and_the_exact_session_is_verified(self):
+        from engine.meta import vocab
+
         self.manager.prepare(self.launch_args(operation="op-launch-one", name="Manager-Session-202",
                                               agent="manager-gpt",
                                               model={"providerID": "openai", "id": "gpt-6.1-sol",
@@ -838,7 +840,8 @@ class LaunchExecutionTests(ManagerTest):
         self.assertEqual(self.proto.creates[0],
                          {"title": "Manager-Session-202", "agent": "manager-gpt",
                           "model": {"providerID": "openai", "id": "gpt-6.1-sol", "variant": "xhigh"},
-                          "directory": WORKSPACE, "id": reply["nativeId"]})
+                           "directory": WORKSPACE, "id": reply["nativeId"],
+                           "metadata": vocab.opencode(vocab.Start("manager"))})
         self.assertEqual((reply["state"], reply["acknowledged"]), ("created", True))
         self.assertEqual(reply["target"], target_of(self.proto.sessions[reply["nativeId"]]))
         self.assertFalse(reply["sent"])
@@ -848,11 +851,13 @@ class LaunchExecutionTests(ManagerTest):
 
     def test_launch_stamps_typed_manager_session_metadata(self):
         import oc_doorbells
+        from engine.meta import vocab
         self.manager.prepare(self.launch_args(operation="op-launch-ms", name="Scratch chat",
                                               agent="manager", managerSession="0364-A"))
         reply = self.manager.execute("op-launch-ms", "launch")
         self.assertEqual((reply["state"], reply["acknowledged"]), ("created", True))
-        self.assertEqual(self.proto.creates[-1]["metadata"], {"manager_session": "364-a"})
+        self.assertEqual(self.proto.creates[-1]["metadata"],
+                         vocab.opencode(vocab.Start("manager", manager_session="364-a")))
         created = {**self.proto.sessions[reply["nativeId"]], "metadata": self.proto.creates[-1]["metadata"]}
         self.assertEqual(oc_doorbells.opencode_managers([created])[reply["nativeId"]]["numbers"], {"364-a"})
         for label, bad in (("invalid text", "not-a-number"), ("wrong type", 364), ("too long", "1" * 33)):
@@ -1750,6 +1755,151 @@ class NativeProtocolCorrections(ManagerTest):
         self.manager._save(older)
         receipt = self.manager.receipt(record["operationId"])
         self.assertEqual((receipt["state"], receipt["completed"]), ("completed", True))
+
+
+# --------------------------------------------------------------------------- journal promoted columns
+class JournalPromotedColumnTests(unittest.TestCase):
+    """The additive operations migration: legacy JSON rows gain indexed typed columns in one transaction."""
+
+    def setUp(self):
+        self.tmpdir = tempfile.mkdtemp(prefix="om-journal-")
+        self.addCleanup(shutil.rmtree, self.tmpdir, ignore_errors=True)
+        self.path = pathlib.Path(self.tmpdir) / "journal.sqlite3"
+        self.proto = Proto()
+        self.proto.sessions[SID] = manager_session()
+
+    def seed(self, records):
+        with sqlite3.connect(self.path) as db:
+            db.execute("CREATE TABLE operations (id TEXT PRIMARY KEY, value TEXT NOT NULL)")
+            db.execute("CREATE TABLE clock (id INTEGER PRIMARY KEY, stamp INTEGER, counter INTEGER)")
+            for operation_id, raw in records:
+                db.execute("INSERT INTO operations VALUES (?,?)", (operation_id, raw))
+
+    def columns(self):
+        with sqlite3.connect(self.path) as db:
+            return {row[1] for row in db.execute("PRAGMA table_info(operations)")}
+
+    def indexes(self):
+        with sqlite3.connect(self.path) as db:
+            return {row[1] for row in db.execute("PRAGMA index_list(operations)")}
+
+    def rows(self):
+        with sqlite3.connect(self.path) as db:
+            return dict(db.execute("SELECT id, value FROM operations").fetchall())
+
+    def promoted(self, operation_id):
+        with sqlite3.connect(self.path) as db:
+            return db.execute("SELECT manager_ordinal, manager_sub_ordinal, intent_kind, target_session_id "
+                              "FROM operations WHERE id=?", (operation_id,)).fetchone()
+
+    def user_version(self):
+        with sqlite3.connect(self.path) as db:
+            return db.execute("PRAGMA user_version").fetchone()[0]
+
+    def manager(self):
+        return om.OpenCodeManagers(path=self.path, client=self.proto, clock=Clock(), workspace=WORKSPACE)
+
+    def legacy_rows(self):
+        target = {"backend": "opencode", "sessionId": SID, "witness": "w" * 64}
+        return [
+            ("op-legacy-launch", json.dumps({
+                "operationId": "op-legacy-launch",
+                "intent": {"schemaVersion": 1, "backend": "opencode", "operationId": "op-legacy-launch",
+                           "kind": "launch", "name": "Manager-Session-221-a", "agent": "manager",
+                           "model": {"providerID": "openai", "id": "gpt-6.1-sol"}, "managerSession": "221-a"},
+                "kind": "launch", "state": "created", "nativeId": "ses_created0001",
+                "target": {"backend": "opencode", "sessionId": "ses_created0001", "witness": "w" * 64}})),
+            ("op-legacy-send", json.dumps({
+                "operationId": "op-legacy-send",
+                "intent": {"schemaVersion": 1, "backend": "opencode", "operationId": "op-legacy-send",
+                           "kind": "send", "target": target, "original": "x", "submitted": "x",
+                           "delivery": "steer"},
+                "kind": "send", "state": "pending", "nativeId": "msg_abc"})),
+            ("op-legacy-control", json.dumps({
+                "operationId": "op-legacy-control",
+                "intent": {"schemaVersion": 1, "backend": "opencode", "operationId": "op-legacy-control",
+                           "kind": "control", "target": target, "operation": "interrupt", "model": None},
+                "kind": "control", "state": "uncertain"})),
+            ("op-legacy-alias", json.dumps({"operationId": "op-legacy-alias", "manager_session": "84b",
+                                            "kind": "fork", "sessionId": "cc-01234567-89ab-cdef-0123-456789abcdef"})),
+            ("op-legacy-empty", json.dumps({"operationId": "op-legacy-empty"})),
+            ("op-legacy-garbage", "{not json"),
+        ]
+
+    def test_legacy_rows_backfill_every_live_shape_and_leave_absent_values_null(self):
+        self.seed(self.legacy_rows())
+        before = self.rows()
+        self.manager()._db().close()
+        self.assertTrue({"manager_ordinal", "manager_sub_ordinal", "intent_kind", "target_session_id"}
+                        <= self.columns())
+        self.assertTrue({"operations_manager_idx", "operations_target_idx"} <= self.indexes())
+        self.assertEqual(self.promoted("op-legacy-launch"), (221, "a", "launch", "ses_created0001"))
+        self.assertEqual(self.promoted("op-legacy-send"), (None, None, "send", SID))
+        # A live control is outside the closed intent vocabulary: its kind stays NULL, its target does not.
+        self.assertEqual(self.promoted("op-legacy-control"), (None, None, None, SID))
+        # Legacy aliases: a bare CLI Manager stamp and a top-level sessionId.
+        self.assertEqual(self.promoted("op-legacy-alias"),
+                         (84, "b", "fork", "cc-01234567-89ab-cdef-0123-456789abcdef"))
+        self.assertEqual(self.promoted("op-legacy-empty"), (None, None, None, None))
+        self.assertEqual(self.promoted("op-legacy-garbage"), (None, None, None, None))
+        # The migration updates promoted columns only; every stored JSON byte is untouched.
+        self.assertEqual(self.rows(), before)
+        self.assertEqual(self.user_version(), om.OPERATIONS_SCHEMA_VERSION)
+
+    def test_a_second_open_is_a_no_op_and_keeps_the_stored_bytes(self):
+        self.seed(self.legacy_rows())
+        self.manager()._db().close()
+        migrated = self.rows()
+        # A later open (a pane restart) neither re-adds nor re-backfills anything.
+        self.manager()._db().close()
+        self.assertEqual(self.rows(), migrated)
+        self.assertEqual(self.promoted("op-legacy-launch"), (221, "a", "launch", "ses_created0001"))
+
+    def test_a_mid_transaction_failure_rolls_back_every_column_and_backfill(self):
+        self.seed(self.legacy_rows())
+        before = self.rows()
+        original = om.OpenCodeManagers._promoted
+        calls = []
+
+        def failing(raw):
+            calls.append(raw)
+            if len(calls) == 2:
+                raise RuntimeError("planted migration failure")
+            return original(raw)
+
+        with patch.object(om.OpenCodeManagers, "_promoted", staticmethod(failing)):
+            with self.assertRaises(RuntimeError):
+                self.manager()._db()
+        self.assertEqual(self.columns(), {"id", "value"}, "a failed migration leaves no column behind")
+        self.assertEqual(self.user_version(), 0)
+        self.assertEqual(self.rows(), before)
+        # The failed journal is not stuck: the next open migrates it cleanly.
+        self.manager()._db().close()
+        self.assertEqual(self.promoted("op-legacy-launch"), (221, "a", "launch", "ses_created0001"))
+
+    def test_every_write_populates_the_promoted_columns(self):
+        self.seed([("op-legacy-empty", json.dumps({"operationId": "op-legacy-empty"}))])
+        manager = self.manager()
+        db = manager._db()
+        try:
+            db.execute("BEGIN IMMEDIATE")
+            manager._write(db, {
+                "operationId": "op-live-launch", "kind": "launch", "state": "prepared",
+                "intent": {"schemaVersion": 1, "backend": "opencode", "operationId": "op-live-launch",
+                           "kind": "launch", "name": "Manager-Session-364-b", "agent": "manager",
+                           "model": {"providerID": "openai", "id": "gpt-6.1-sol", "variant": "high"},
+                           "managerSession": "364-b"}})
+            manager._write(db, {
+                "operationId": "op-live-send", "kind": "send", "state": "accepted",
+                "intent": {"schemaVersion": 1, "backend": "opencode", "operationId": "op-live-send",
+                           "kind": "send", "target": {"backend": "opencode", "sessionId": "ses_live0001",
+                                                      "witness": "w" * 64},
+                           "original": "hi", "submitted": "hi", "delivery": "steer"}})
+            db.commit()
+        finally:
+            db.close()
+        self.assertEqual(self.promoted("op-live-launch"), (364, "b", "launch", None))
+        self.assertEqual(self.promoted("op-live-send"), (None, None, "send", "ses_live0001"))
 
 
 if __name__ == "__main__":

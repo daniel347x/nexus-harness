@@ -467,3 +467,87 @@ def test_wal_size_limit_and_post_vacuum_truncate(tmp_path, monkeypatch):
     assert comp['host']['after']['event_head'] == before_head
     # Without the post-VACUUM TRUNCATE the WAL holds every page VACUUM rewrote (about the database's size).
     assert comp['host']['after']['wal_bytes'] == 0
+
+
+def test_maintain_working_store_reclaim_is_idle_gated_adaptive_and_cooled_down(tmp_path):
+    """[ap:13XBRB] / [ap:K6C5Y5]: incremental page reclamation never stalls the 1s supervision loop during active
+    writes or forgets, adapts page count to RECLAIM_TARGET_MS (5 ms), and backs off after slow seeks."""
+    from claude_headless import host as host_mod, projector, syncer
+
+    clock = [1000.0]
+    prev_sync = syncer.start_override('inline')
+    prev_proj = projector.start_override('inline')
+    try:
+        host = host_mod.Host(tmp_path / 'state', tmp_path / 'host.sock',
+                             lambda *a, **k: None, lambda *a, **k: None,
+                             monotonic=lambda: clock[0])
+    finally:
+        syncer.start_override(prev_sync)
+        projector.start_override(prev_proj)
+
+    try:
+        st = host.store
+        sid = str(uuid.uuid4())
+        with st.batch():
+            for i in range(40):
+                st.event(sid, 1, 'native_frame', {'type': 'stream_event', 'pad': 'X' * 4096})
+        with st.batch():
+            st.db.execute('DELETE FROM events WHERE sid=? AND seq <= 35', (sid,))
+        assert st.db.execute('PRAGMA freelist_count').fetchone()[0] > 0
+
+        calls = []
+        step_ms = [240.0]
+        real_reclaim = st.reclaim_pages
+
+        def timed_reclaim(pages=64, *, defer_sync=True):
+            calls.append(pages)
+            clock[0] += step_ms[0] / 1000.0
+            return real_reclaim(pages, defer_sync=defer_sync)
+
+        st.reclaim_pages = timed_reclaim
+
+        # 1. First tick seeds quiet window -> 0 reclaim.
+        assert host._reclaim_working_store_step() == 0 and calls == []
+
+        # 2. Within RECLAIM_IDLE_SECONDS -> 0 reclaim.
+        clock[0] += host_mod.RECLAIM_IDLE_SECONDS - 1.0
+        assert host._reclaim_working_store_step() == 0 and calls == []
+
+        # 3. Active write resets quiet window -> 0 reclaim even after +4s.
+        with st.batch():
+            st.event(sid, 1, 'native_frame', {'type': 'user', 'pad': 'Y'})
+        assert host._reclaim_working_store_step() == 0 and calls == []
+        clock[0] += host_mod.RECLAIM_IDLE_SECONDS - 1.0
+        assert host._reclaim_working_store_step() == 0 and calls == []
+
+        # 4. Active forget pauses reclaim even past idle window.
+        clock[0] += 10.0
+        host.forget_current = 'cc-test'
+        assert host._reclaim_working_store_step() == 0 and calls == []
+        host.forget_current = None
+
+        # 5. Once write-quiet for RECLAIM_IDLE_SECONDS -> runs with RECLAIM_INITIAL_PAGES (8);
+        #    a 240 ms slow call shrinks _reclaim_pages -> 1 and sets a cooldown.
+        clock[0] += host_mod.RECLAIM_IDLE_SECONDS + 0.1
+        reclaimed = host._reclaim_working_store_step()
+        assert reclaimed > 0
+        assert calls == [host_mod.RECLAIM_INITIAL_PAGES]
+        assert host._reclaim_pages == 1
+        assert host._reclaim_not_before > clock[0]
+
+        # 6. During cooldown -> 0 reclaim (no busy-looping on slow ticks).
+        clock[0] += 5.0
+        assert host._reclaim_working_store_step() == 0 and len(calls) == 1
+
+        # 7. After cooldown expires, fast calls (1 ms) resume at 1 page and adapt upward toward 64 without resetting idle.
+        step_ms[0] = 1.0
+        clock[0] = host._reclaim_not_before + 0.1
+        assert host._reclaim_working_store_step() > 0
+        assert calls[-1] == 1 and host._reclaim_pages == 2
+        clock[0] += 1.0
+        assert host._reclaim_working_store_step() > 0
+        assert calls[-1] == 2 and host._reclaim_pages == 4
+    finally:
+        host.store.db.close()
+        os.close(host.host_lock)
+

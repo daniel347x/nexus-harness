@@ -1,6 +1,8 @@
 """Locked P4 rev 2.9 History half, on isolated files and host doubles only."""
 import ast
 import copy
+from dataclasses import replace
+from datetime import datetime, timezone
 from enum import StrEnum
 import hashlib
 import json
@@ -599,3 +601,118 @@ def test_unrelated_loose_inventory_failure_does_not_hold_selected_program(trim_e
     e.sources.host_list = selected
     result = e.plan()
     assert {CC, OC} <= set(result['eligible'])
+
+
+@pytest.mark.parametrize('retention_rules_enabled', [False, True])
+def test_write_plan_retains_newest_exact_files_independently_of_retention_rules(retention_rules_enabled):
+    settings = replace(h.oc_history_settings.load(), trim_enabled=True, trim_plans_keep=3,
+                       retention_rules_enabled=retention_rules_enabled)
+    folder = Path(settings.archive_path).parent
+    folder.mkdir(parents=True)
+    prior = []
+    for days in range(5, 0, -1):
+        stamp = datetime.fromtimestamp(MS / 1000 - days * DAY, timezone.utc).strftime('%Y%m%dT%H%M%S.%fZ')
+        path = folder / f'prune-plan-{stamp}.json'
+        path.write_bytes(b'older plan\n')
+        # Filename time, not modification time, determines which plans are newest.
+        os.utime(path, (MS / 1000 + days * DAY,) * 2)
+        prior.append(path)
+    evidence = {'archive.sqlite3': b'archive bytes', 'history-operations.log': b'permanent receipt\n',
+                'history-operations-legacy.log.gz': b'preserved archive', 'history.log': b'diagnostics\n',
+                'prune-plan-keep.json': b'not an exact plan',
+                'prune-plan-20000101T000000.000000Z.json.bak': b'backup bytes',
+                '.prune-plan-20000101T000000.000000Z.json.tmp': b'temporary bytes'}
+    for name, data in evidence.items():
+        (folder / name).write_bytes(data)
+    directory = folder / 'prune-plan-20000101T000000.000000Z.json'
+    directory.mkdir()
+    nested = directory / 'prune-plan-20000102T000000.000000Z.json'
+    nested.write_bytes(b'nested plan')
+    link = folder / 'prune-plan-20000103T000000.000000Z.json'
+    link.symlink_to(folder / 'archive.sqlite3')
+    plan = {'created_at': MS, 'note': 'unchanged plan é'}
+
+    written = Path(t._write_plan(plan, settings))
+
+    plans = sorted(p for p in folder.iterdir()
+                   if h.TRIM_PLAN_RE.fullmatch(p.name) and p.is_file() and not p.is_symlink())
+    assert plans == prior[-2:] + [written]
+    assert written.read_bytes() == (h.compact(plan) + '\n').encode()
+    assert all(p.read_bytes() == b'older plan\n' for p in prior[-2:])
+    assert all((folder / name).read_bytes() == data for name, data in evidence.items())
+    assert directory.is_dir() and nested.read_bytes() == b'nested plan'
+    assert link.is_symlink() and link.read_bytes() == evidence['archive.sqlite3']
+
+
+@pytest.mark.parametrize('trim_enabled,keep', [(False, 3), (True, None)])
+def test_write_plan_without_enabled_trim_and_configured_count_does_not_list(monkeypatch, trim_enabled, keep):
+    settings = types.SimpleNamespace(archive_path=h.oc_history_settings.load().archive_path,
+                                     trim_enabled=trim_enabled, retention_rules_enabled=True)
+    if keep is not None:
+        settings.trim_plans_keep = keep
+
+    def forbidden(*args, **kwargs):
+        pytest.fail('plan rotation requires enabled trim and a configured count')
+    monkeypatch.setattr(t.os, 'scandir', forbidden)
+
+    plan = {'created_at': MS}
+    written = Path(t._write_plan(plan, settings))
+    assert written.read_bytes() == (h.compact(plan) + '\n').encode()
+
+
+def test_write_plan_protects_own_plan_when_newer_plans_already_exist():
+    settings = replace(h.oc_history_settings.load(), trim_enabled=True, trim_plans_keep=3,
+                       retention_rules_enabled=False)
+    folder = Path(settings.archive_path).parent
+    folder.mkdir(parents=True)
+    newer = []
+    for days in range(1, 5):
+        stamp = datetime.fromtimestamp(MS / 1000 + days * DAY, timezone.utc).strftime('%Y%m%dT%H%M%S.%fZ')
+        path = folder / f'prune-plan-{stamp}.json'
+        path.write_bytes(b'newer plan\n')
+        newer.append(path)
+
+    written = Path(t._write_plan({'created_at': MS}, settings))
+
+    assert written.exists() and not newer[0].exists()
+    assert sorted(folder.iterdir()) == [written] + newer[-3:]
+
+
+@pytest.mark.parametrize('failure', ['list', 'remove'])
+def test_write_plan_cleanup_oserror_logs_without_failing(monkeypatch, failure):
+    settings = replace(h.oc_history_settings.load(), trim_enabled=True, trim_plans_keep=3,
+                       retention_rules_enabled=False)
+    folder = Path(settings.archive_path).parent
+    folder.mkdir(parents=True)
+    old = folder / 'prune-plan-20000101T000000.000000Z.json'
+    old.write_bytes(b'old plan\n')
+    for day in (2, 3):
+        (folder / f'prune-plan-2000010{day}T000000.000000Z.json').write_bytes(b'other plan\n')
+    receipt = folder / 'history-operations.log'
+    receipt.write_bytes(b'previous receipt\n')
+    logged = []
+    history_log = h.history_log
+
+    def log(message, cfg):
+        logged.append((message, cfg))
+        history_log(message, cfg)
+
+    def denied(*args, **kwargs):
+        raise OSError('cleanup denied')
+
+    monkeypatch.setattr(h, 'history_log', log)
+    if failure == 'list':
+        monkeypatch.setattr(t.os, 'scandir', denied)
+    else:
+        monkeypatch.setattr(Path, 'unlink', denied)
+    plan = {'created_at': MS}
+
+    written = Path(t._write_plan(plan, settings))
+
+    assert written.read_bytes() == (h.compact(plan) + '\n').encode()
+    assert old.read_bytes() == b'old plan\n'
+    assert len(logged) == 1 and logged[0][1] is settings
+    assert f'trim plan retention: could not {failure} ' in logged[0][0]
+    assert 'cleanup denied' in logged[0][0]
+    assert receipt.read_bytes().startswith(b'previous receipt\n')
+    assert logged[0][0].encode() in receipt.read_bytes()

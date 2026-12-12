@@ -195,6 +195,12 @@ UPSTREAM_KEEPALIVE = (60, 10, 6)
 KIMI_429_PEEK = 65536          # an error body is small; the rest, if any, is still relayed
 
 
+# @beacon[
+#   id=opc-proxy@route,
+#   slice_labels=opc-basic,opc-proxy-plugins,
+#   kind=ast,
+#   comment=Maps incoming proxy path prefixes against the 12 hardcoded ROUTES (including moonshotai) and sends any unmatched prefix to DEFAULT_UPSTREAM (Anthropic).,
+# ]
 def route(path: str) -> tuple[str, str, str]:
     """(route name, upstream origin, upstream path) for an incoming request path."""
     seg = path.lstrip("/").split("/", 1)
@@ -204,6 +210,12 @@ def route(path: str) -> tuple[str, str, str]:
     return "anthropic", DEFAULT_UPSTREAM, path
 
 
+# @beacon[
+#   id=opc-proxy@backoff_s,
+#   slice_labels=opc-basic,opc-proxy-plugins,
+#   kind=ast,
+#   comment=Computes exponential pre-byte retry backoff from RETRY_DEFAULTS capped by max_wait_s and server Retry-After up to max_retry_after_s.,
+# ]
 def backoff_s(retry_no: int, cfg: dict, retry_after) -> float:
     """Wait before retry number `retry_no` (1-based): initial × factor^(n-1), capped; a server retry-after wins when
     longer (itself capped at max_retry_after_s)."""
@@ -250,7 +262,7 @@ def upstream_socket(address, timeout=socket._GLOBAL_DEFAULT_TIMEOUT, source_addr
 
 # @beacon[
 #   id=opc@kimi_429_kind,
-#   slice_labels=opc-basic,
+#   slice_labels=opc-basic,opc-proxy-plugins,
 #   kind=ast,
 #   comment=Kimi Code's 429 rule read from config/allocator-providers.json through allocator_providers.proxy_refusal_kind: provider code first, table words only when no decisive code exists; only transient 429s retry on the short budget while risk-control and account/unrecognized 429s pass at once with x-should-retry false.,
 # ]
@@ -261,7 +273,7 @@ def kimi_429_kind(body: bytes, encoding: str | None) -> str:
 
 # @beacon[
 #   id=opc@zai_429_kind,
-#   slice_labels=opc-basic,
+#   slice_labels=opc-basic,opc-proxy-plugins,
 #   kind=ast,
 #   comment=Z.AI GLM Coding Plan's 429 rule read from config/allocator-providers.json through allocator_providers.proxy_refusal_kind: numeric error code first (1302/1305 retry, 1313 fair_use, others account_limit), table words only when no code can be read.,
 # ]
@@ -272,7 +284,7 @@ def zai_429_kind(body: bytes, encoding: str | None) -> str:
 
 # @beacon[
 #   id=opc@go_refusal_kind,
-#   slice_labels=opc-basic,
+#   slice_labels=opc-basic,opc-proxy-plugins,
 #   kind=ast,
 #   comment=OpenCode Go's refusal rule read from config/allocator-providers.json through allocator_providers.proxy_refusal_kind: typed error/bracket code first, table words only when absent; account limits pass at once and capacity retries on the 150-second budget.,
 # ]
@@ -283,7 +295,7 @@ def go_refusal_kind(status: int, body: bytes, encoding: str | None) -> str:
 
 # @beacon[
 #   id=opc@ollama_refusal_kind,
-#   slice_labels=opc-basic,
+#   slice_labels=opc-basic,opc-proxy-plugins,
 #   kind=ast,
 #   comment=Ollama Cloud errors read from config/allocator-providers.json through allocator_providers.proxy_refusal_kind: payment or monthly allowance limits pass at once; queued-slot and capacity refusals retry within 150 seconds; other errors retain status-based handling.,
 # ]
@@ -294,7 +306,7 @@ def ollama_refusal_kind(status: int, body: bytes, encoding: str | None) -> str:
 
 # @beacon[
 #   id=opc@cmdcode_refusal_kind,
-#   slice_labels=opc-basic,
+#   slice_labels=opc-basic,opc-proxy-plugins,
 #   kind=ast,
 #   comment=Command Code errors read from config/allocator-providers.json through allocator_providers.proxy_refusal_kind: provider code first, table words when ambiguous or absent; spent account windows win over upstream throttles.,
 # ]
@@ -305,7 +317,7 @@ def cmdcode_refusal_kind(status: int, body: bytes, encoding: str | None) -> str:
 
 # @beacon[
 #   id=opc@opendesign_refusal_kind,
-#   slice_labels=opc-basic,
+#   slice_labels=opc-basic,opc-proxy-plugins,
 #   kind=ast,
 #   comment=Open Design errors read from config/allocator-providers.json through allocator_providers.proxy_refusal_kind: provider code first, table words when absent; spent model windows pass at once and tier capacity retries within 150 seconds.,
 # ]
@@ -408,7 +420,7 @@ def set_state(witness, **fields) -> None:
 
 # @beacon[
 #   id=opc-proxy@status_payload,
-#   slice_labels=opc-opencode-sessions,
+#   slice_labels=opc-opencode-sessions,opc-proxy-plugins,
 #   kind=ast,
 #   comment=Project published retry relay and observer-coverage facts with this process and listener identity; status neither reads native files nor waits for enrichment, and an empty stream list is not session-deletion evidence.,
 # ]
@@ -459,7 +471,7 @@ def _request_agent(headers) -> str | None:
 # @beacon[
 #   id=auto-beacon@transform_messages_body-zd5o,
 #   role=transform_messages_body,
-#   slice_labels=opc-basic,
+#   slice_labels=opc-basic,opc-proxy-plugins,
 #   kind=ast,
 #   comment=Rewrites Anthropic /v1/messages cache_control TTLs using the typed x-oc-agent request header (manager_agents/conductor_agents) rather than scanning prompt text; records request summary metadata.,
 # ]
@@ -517,7 +529,7 @@ def transform_messages_body(body: bytes, headers=None) -> tuple[bytes, dict]:
 # @beacon[
 #   id=auto-beacon@transform_responses_body-k3e7,
 #   role=transform_responses_body,
-#   slice_labels=opc-basic,
+#   slice_labels=opc-basic,opc-proxy-plugins,
 #   kind=ast,
 #   comment=ChatGPT plan: fold OpenCode V2's configuration_update input items into top-level reasoning.effort,
 # ]
@@ -625,7 +637,7 @@ class Relay(BaseHTTPRequestHandler):
 
     # @beacon[
     #   id=opc-proxy@Relay._forward,
-    #   slice_labels=opc-opencode-sessions,
+    #   slice_labels=opc-opencode-sessions,opc-proxy-plugins,
     #   kind=ast,
     #   comment=Attribute each exchange by x-opencode-session-id while forwarding cache-affinity session-id unchanged; retry eligible failures only before response bytes and relay streams before off-path observation. Physical EOF and flush facts do not close a native step or session.,
     # ]
@@ -826,7 +838,7 @@ class Relay(BaseHTTPRequestHandler):
 
 # @beacon[
 #   id=opc-proxy@HandoffServer,
-#   slice_labels=opc-basic,opc-opencode-sessions,
+#   slice_labels=opc-basic,opc-opencode-sessions,opc-proxy-plugins,
 #   kind=ast,
 #   comment=Count admitted proxy connections before handler dispatch and drain them without a deadline while a successor retains the same listener and accept queue. Streams and backoffs can keep retired generations alive independently of persistent OpenCode sessions.,
 # ]
@@ -988,7 +1000,7 @@ def receive_listener(pid, bind, port):
 # @beacon[
 #   id=auto-beacon@main-8x8g,
 #   role=main,
-#   slice_labels=opc-basic,opc-runtime-code,opc-opencode-sessions,
+#   slice_labels=opc-basic,opc-runtime-code,opc-opencode-sessions,opc-proxy-plugins,
 #   kind=ast,
 #   comment=Start one source-bound proxy generation and its shared or cold listener plus observer; on retirement stop intake then drain admitted relays and the finite observer FIFO without a cutoff. Status reports startup source and code hash; replacement does not reap native conversations.,
 # ]

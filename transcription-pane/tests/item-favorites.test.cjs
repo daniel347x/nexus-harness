@@ -131,6 +131,7 @@ function load(options={}) {
     },
   };
   context.globalThis=context;
+  require('./_app_metadata_fixture.cjs').inject(context);
   context.window=context;
   context.parent=context;
   doc.defaultView=context;

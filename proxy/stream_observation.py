@@ -97,6 +97,12 @@ def responses_route(route, path) -> bool:
     return route == "openai" and path.startswith("/openai/v1/responses")
 
 
+# @beacon[
+#   id=opc-stream@request_metadata,
+#   slice_labels=opc-basic,opc-proxy-plugins,
+#   kind=ast,
+#   comment=Validates private x-oc-observe-* schema-2 request headers against hardcoded OBSERVE_HEADERS, KINDS, and native_state allowlists.,
+# ]
 def request_metadata(headers) -> dict:
     h = {k.lower(): v for k, v in headers.items() if observation_header(k)}
     valid = h.get("x-oc-observe-schema") == "2" and all(uuid_id(h.get("x-oc-observe-" + k)) for k in (
@@ -350,7 +356,7 @@ class ResponseObserver:
 
 # @beacon[
 #   id=opc-stream@RelayWitness,
-#   slice_labels=opc-basic,
+#   slice_labels=opc-basic,opc-proxy-plugins,
 #   kind=ast,
 #   comment=Relay-owned immutable transport cells publish actual ending or error edges independently of parsing; memory-only changed-key and terminal-input hand-offs preserve concurrent admission and queued enrichment lifetime.,
 # ]
@@ -472,7 +478,7 @@ class ObservationQueue:
 
 # @beacon[
 #   id=opc-stream@ObservationStore,
-#   slice_labels=opc-basic,
+#   slice_labels=opc-basic,opc-proxy-plugins,
 #   kind=ast,
     #   comment=Original relay publication stays independent of cooperative metadata parsing; byte witnesses and durable open-step displays use need-scoped closure masks without changing unresolved authority or controlling model work.,
 # ]
@@ -884,7 +890,7 @@ class ObservationStore:
 
     # @beacon[
     #   id=opc-stream@write_usage,
-    #   slice_labels=opc-basic,opc-stores,
+    #   slice_labels=opc-basic,opc-stores,opc-proxy-plugins,opc-usage-store,
     #   kind=ast,
     #   comment=The sole response tap writer appends scalar accounting to the UTC date of the write, preserving the request's original time inside the row; it never controls a model connection.,
     # ]
@@ -1280,7 +1286,7 @@ class ObservationStore:
 
     # @beacon[
     #   id=opc-stream@reduce,
-    #   slice_labels=opc-basic,
+    #   slice_labels=opc-basic,opc-proxy-plugins,
     #   kind=ast,
     #   comment=Rejoins changed local and retained rows through exact typed identities after positive source revalidation; provider-return authority remains separate from passive step visibility and scoped recovery proofs.,
     # ]

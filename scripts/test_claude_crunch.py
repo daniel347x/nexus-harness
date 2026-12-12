@@ -82,3 +82,15 @@ def test_desk_reports_pause_only_on_a_json_false(monkeypatch):
     for value in (True, 0, None, "false", "no"):
         monkeypatch.setattr(claude_crunch, "_read", lambda value=value: {"desk_reports_auto": value})
         assert claude_crunch.desk_reports_auto() is True
+
+
+def test_committed_crunch_file_keeps_sol_first_and_adds_neon_on_both_boom_ladders(monkeypatch):
+    committed = json.loads((Path(__file__).resolve().parents[1] / claude_crunch.FILE).read_text(encoding="utf-8"))
+    monkeypatch.setattr(claude_crunch, "_read", lambda: committed)
+    out = claude_crunch.ladders(PAGE)
+    assert out["boom_answerers"] == {"preferred": ["sol61-xhigh"], "acceptable": ["neon-xhigh"], "last_resort": []}
+    assert out["boom_gatherers"]["preferred"] == ["glm54sub-max"]
+    assert out["boom_gatherers"]["acceptable"] == [
+        "ds41opendesign-flash", "ds41ollama-flash", "ds41cmdcode-flash", "ds41go-flash"]
+    assert out["boom_gatherers"]["last_resort"] == ["neon-xhigh"]
+    assert out["boom_gatherers"]["company_facing"] == PAGE["boom_gatherers"]["company_facing"]

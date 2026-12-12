@@ -165,7 +165,7 @@ def parse_ledger(db: sqlite3.Connection, settings: dict, now: float) -> dict:
 
 # @beacon[
 #   id=oc-usage-ledger@ledger_usage,
-#   slice_labels=opc-basic,
+#   slice_labels=opc-basic,opc-provider-billing,opc-usage-store,
 #   kind=ast,
 #   comment=Read one ledger account read-only with the last database build as its data clock and stale after 45 minutes; failures retain configured provider and unknown window identities so sampled posture never treats a failed read as zero use.,
 # ]
@@ -278,9 +278,4 @@ api.register_provider({
     "cache": "ledger-usage",
     "wake": {"what": "one call load into the usage database now", "due": wake_due, "run": wake_run,
              "ttl": WAKE_TIMEOUT + 30, "cooldown": 900, "scope": "provider"},
-    "capabilities": {
-        "quota_kind": "windows", "read_usage": True, "renew": "background", "switch_modes": [],
-        "running_account_semantics": "unknown", "switch_spends_quota": None, "at_limit": "stop",
-        "concurrency_limit": None, "model_families": [],
-    },
 })

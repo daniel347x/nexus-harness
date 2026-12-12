@@ -9,6 +9,7 @@ const presenterSource=fs.readFileSync(path.join(__dirname,'../static/conversatio
 const core=fs.readFileSync(path.join(__dirname,'../../chrome-extension/codenomad-session-watcher/tool-preview-core.js'),'utf8');
 const shared=fs.readFileSync(path.join(__dirname,'../../chrome-extension/codenomad-session-watcher/tool-record-text.js'),'utf8');
 const {makeBindingReply}=require('./conversation-harness.cjs');
+const {inject}=require('./_app_metadata_fixture.cjs');
 const env=(fields={})=>({schemaVersion:1,backend:'claude',...fields});
 const session={sessionRef:'session',uuid:'native-uuid',title:'Test',cwd:'unknown',source:'windows-history',scopes:[{scopeRef:'scope',label:'main'},{scopeRef:'trace',label:'agent:a'}]};
 const event=(n,text='prose '+n)=>({recordRef:'r'+n,uuid:'uuid-'+n,kind:'assistant',status:'stored',text,calls:[]});
@@ -38,13 +39,14 @@ function fixture(transport,{embedded=true,opencode,family,storage,bindingRead,li
     remove(){if(this.parentNode){const i=this.parentNode.children.indexOf(this);this.parentNode.children.splice(i,1);this.parentNode=null;}}
     setAttribute(k,v){this.attributes[k]=v;}getAttribute(k){return this.attributes[k]??null;}removeAttribute(k){delete this.attributes[k];}toggleAttribute(name,force){const on=force===undefined?this.getAttribute(name)==null:!!force;on?this.setAttribute(name,''):this.removeAttribute(name);return on;}
     hidePopover(){}matches(){return false;}
+    querySelector(){return null;}querySelectorAll(){return [];}
     get scrollHeight(){return this.id==='history-viewport'?(elements.get('history-events')?.children.length||0)*100:100;}
     getBoundingClientRect(){let top=0;if(this.parentNode?.id==='history-events')top=this.parentNode.children.indexOf(this)*100-el('history-viewport').scrollTop;return {top,bottom:top+100,height:100};}
   }
   const el=name=>{if(!elements.has(name)){const n=new Node();n.id=name;elements.set(name,n);}return elements.get(name);};
   let box=env({epoch:'mail',revision:1,selection:null});
   const parent={postMessage:m=>messages.push(m)},origin='http://127.0.0.1:9911';
-  const doc={hidden:false,getElementById:el,createElement:t=>new Node(t),createDocumentFragment:()=>new Node('fragment'),
+  const doc={hidden:false,getElementById:el,createElement:t=>new Node(t),createDocumentFragment:()=>new Node('fragment'),querySelector:()=>null,querySelectorAll:()=>[],
     defaultView:embedded?{frameElement:{id:'claude-sessions-frame'},parent,location:{origin},addEventListener(){},sessionStorage:storage}:null};
   const ctx={TextEncoder,TextDecoder,AbortController,URLSearchParams,Response,Date:class extends Date{static now(){return time;}},
     setTimeout:(f,ms)=>{if(ms===0){queueMicrotask(f);return 0;}timers.set(++timerId,f);return timerId;},clearTimeout:i=>timers.delete(i),setInterval(){},
@@ -68,6 +70,7 @@ function fixture(transport,{embedded=true,opencode,family,storage,bindingRead,li
       requests.push([url,options]);
       let data=await transport?.(url,options);if(data===undefined){if(url==='/api/tool-selection')data=box;else if(url.startsWith('/api/claude/sessions'))data=env({sessions:[session],hasMore:false,status:'complete'});else data=page([event(1)]);}
       return data instanceof Response?data:new Response(JSON.stringify(data));}};
+  inject(ctx);   // the page's one App metadata payload, as app-metadata.js provides it
   // Expose the existing launch-open handler for its exact-row miss check; its body and selection owner are unchanged.
   const exposed=source.replace('wire();return {list,browse,','wire();return {browseUuid,list,browse,');
   vm.runInNewContext(__u13Reader+'\n'+conversation+'\n'+shared+'\n'+core+'\n'+presenterSource+'\n'+__u23Selection+'\n'+exposed,ctx);
@@ -129,10 +132,9 @@ test('T5.7: the one Reload chip is on the ribbon after Subagents and the ★ Sta
   const html=fs.readFileSync(path.join(__dirname,'../static/sessions.html'),'utf8');
   const ribbon=html.match(/<div id="history-ribbon"[^>]*>([\s\S]*?)<\/div>/)?.[1];assert.ok(ribbon);
   assert.equal((html.match(/id="history-reload"/g)||[]).length,1);
-  // The ★ Starred chip (the desktop pop-over's own ribbon control, c8b2551) sits between Subagents and
-  // Reload; Reload is still the next control after them and never moves into more info.
+  // The ★ Starred chip moved into the Rounds panel with the V2 leg: the ribbon is Subagents then Reload.
   assert.deepEqual([...ribbon.matchAll(/id="(ribbon-subagents|ribbon-stars|history-reload)"/g)].map(m=>m[1]),
-    ['ribbon-subagents','ribbon-stars','history-reload']);
+    ['ribbon-subagents','history-reload']);
   assert.match(ribbon,/<button id="history-reload" class="chip" disabled title="Read this conversation again from the server and land on its newest turn, Following">Reload<\/button>/);
   const more=html.slice(html.indexOf('<details id="history-more-info"'),html.indexOf('<div id="history-ribbon"'));
   assert.doesNotMatch(more,/id="history-reload"/);
@@ -146,8 +148,8 @@ test('T5.8: the desktop ribbon names the viewed conversation in its own element 
 test('T2.7: sidebar markup pins above its own scroll container and program heads stick without changing hover',()=>{
   const html=fs.readFileSync(path.join(__dirname,'../static/sessions.html'),'utf8'),css=fs.readFileSync(path.join(__dirname,'../static/sessions.css'),'utf8');
   assert.match(html,/<div class="side-top">[\s\S]*<div id="sessions-pinned" hidden><\/div>\s*<\/div>\s*<div id="sessions-scroll">/);
-  assert.match(html,/<div id="sessions-scroll">\s*<details class="mini-more" id="sessions-info">[^]*?<\/details>\s*<div id="sessions-list"><\/div>\s*<\/div>/);
-  assert.match(css,/aside \{ display:flex; flex-direction:column; overflow:hidden; font-size:var\(--side-fs\); padding-right:2px; \}/);
+  assert.match(html,/<div id="sessions-scroll">\s*<details class="mini-more" id="sessions-info">[^]*?<\/details>[^]*?<div id="sessions-list"><\/div>\s*<\/div>/);
+  assert.match(css,/aside \{ position:relative; display:flex; flex-direction:column; overflow:hidden; font-size:var\(--side-fs\); padding-right:2px; \}/);
   assert.match(css,/#sessions-scroll \{ flex:1 1 auto; min-height:0; overflow:auto; overflow-anchor:none; \}/);
   assert.match(css,/\.program > \.program-head \{ position:sticky; top:0; z-index:1; \}/);
   assert.match(css,/\.program > \.program-head:not\(:hover\) \{ background:var\(--bg\); \}/);
@@ -164,16 +166,18 @@ test('U7.1 CSS/markup: the sidebar alone wheel-scrolls; program boxes, ribbons a
   const scrollers=[...sidebar.matchAll(/([^{}]+)\{([^{}]*)\}/g)].filter(m=>/\boverflow(?:-[xy])?\s*:\s*(?:auto|scroll)\b/.test(m[2]));
   assert.deepEqual(scrollers.map(m=>m[1].trim()),['#sessions-scroll','.sidebar-menu-panel','.program-cards-body'],'only the list and separate menu/card portals scroll');
   const allScrollers=[...css.replace(/\/\*[^]*?\*\//g,'').matchAll(/([^{}]+)\{([^{}]*)\}/g)].filter(m=>/\boverflow(?:-[xy])?\s*:\s*(?:auto|scroll)\b/.test(m[2]));
-   assert.deepEqual(allScrollers.map(m=>m[1].trim()),['#sessions-scroll','.sidebar-menu-panel','.program-cards-body','#history-manager-family','#history-new-slot','#history-more-info[open]','#history-live','#history-viewport','#running-tools','#running-tools .running-tool-preview','#history-rounds-list','.event-prose pre','.event-prose table',':is(#item-stars,#stars-pane) .opc-stars-items',':is(#item-stars,#stars-pane) .opc-stars-reader',':is(#item-stars,#stars-pane) .inspector-md-rendered pre',':is(#item-stars,#stars-pane) .inspector-md-rendered table','#item-stars .opc-stars-expanded .opc-stars-regions','#item-stars .opc-stars-expanded .opc-whole-note'],'no broad rule makes program descendants scrollable; the family menu, ＋/↳ slot, ★ Starred readers and portals (the rounds panel\'s list among them) remain separate');
+   assert.deepEqual(allScrollers.map(m=>m[1].trim()),['#sessions-scroll','.sidebar-menu-panel','.program-cards-body','#history-manager-family','#history-new-slot','#history-more-info[open]','#history-live','#history-viewport','#running-tools','#running-tools .running-tool-preview','#history-rounds-list','.event-prose pre','.event-prose table','#item-stars .opc-stars-items','#item-stars .opc-stars-reader','#item-stars .inspector-md-rendered pre','#item-stars .inspector-md-rendered table','#item-stars .opc-stars-expanded .opc-stars-regions','#item-stars .opc-stars-expanded .opc-whole-note'],'no broad rule makes program descendants scrollable; the family menu, ＋/↳ slot, ★ Starred readers and portals (the rounds panel\'s list among them) remain separate');
   for(const m of sidebar.matchAll(/([^{}]+)\{([^{}]*)\}/g))if(/^(?:\.program|\.tree-children|\.tree-node|\.conductor-fold)$/.test(m[1].trim()))assert.doesNotMatch(m[2],/(?:^|;)\s*(?:max-)?height\s*:/,'program content containers grow with their contents, not an inner viewport');
   assert.match(css,/\.program > \.program-head \{ position:sticky; top:0; z-index:1; \}/,'the requested sticky header is not sacrificed');
   // The one frame is the View pane's, its own column right of the conversation (its document scrolls inside itself), never in the sidebar.
   // Every pane opens with its own title (7fe395c): View's title sits inside its column, above the frame.
-  const viewFrame=/<div id="desktop-view"[^>]*><div class="pane-title">View<\/div><iframe id="desktop-view-frame"[^>]*><\/iframe><\/div>/;
+  const viewFrame=/<div id="desktop-view"[^>]*><div class="pane-title">View[\s\S]*?<\/div><iframe id="desktop-view-frame"[^>]*><\/iframe><\/div>/;
   assert.ok(html.indexOf('<section id="history"')>=0 && html.search(viewFrame)>html.indexOf('<div id="view-divider"') && html.indexOf('<div id="view-divider"')>html.indexOf('</section>',html.indexOf('<section id="history"')),
     'the View frame is its own column after the conversation column and its divider');
-  // New Manager's launch fields (above the list, hidden until opened) are the one exception for text boxes.
-  assert.doesNotMatch(html.replace(viewFrame,'').replace(/<section id="claude-new-manager-row"[\s\S]*?<\/section>/,''),/<(?:iframe|textarea)|style=["'][^"']*overflow/);
+  // New Manager's launch fields (above the list, hidden until opened) are the one exception for text boxes;
+  // the V2 pane frames are the toggle's own lazy mounts, separate from the one View document frame.
+  const v2Frames=/<iframe id="v2-(?:programs|conversation|rounds)-frame"[^>]*><\/iframe>/g;
+  assert.doesNotMatch(html.replace(viewFrame,'').replace(v2Frames,'').replace(/<section id="claude-new-manager-row"[\s\S]*?<\/section>/,''),/<(?:iframe|textarea)|style=["'][^"']*overflow/);
   assert.doesNotMatch(source.slice(source.indexOf('function treeNode('),source.indexOf('const selectedIn=')),/\.style|scrollTop|addEventListener[^\n]*wheel/,'program rendering creates no inline scroller or wheel handler');
 });
 test('U7.3 markup: collapse/refresh remain and desktop expand-everything is gone',()=>{
@@ -244,11 +248,11 @@ test('U10.CSS bar: only the duration fill changes; its 18px track, height and ye
 test('U12.10 CSS: one non-interactive rectangle paints above the opaque sticky head, not behind it',()=>{
   const css=fs.readFileSync(path.join(__dirname,'../static/sessions.css'),'utf8');
   assert.match(css,/\.program\.active-program \{ position:relative; border-radius:5px; \}/);
-  assert.match(css,/\.program\.active-program::after \{ content:""; position:absolute; inset:0; z-index:2; border:1\.5px solid var\(--active-outline\); border-radius:inherit; pointer-events:none; \}/);
+  assert.match(css,/\.program\.active-program::after \{ content:""; position:absolute; inset:0; z-index:2; border:3px solid #ffe34d; border-radius:inherit; pointer-events:none; \}/);
   assert.doesNotMatch(css,/\.program\.active-program \{[^}]*outline:/,'replace the covered outline rather than doubling it');
   assert.ok(css.includes('.program > .program-head { position:sticky; top:0; z-index:1; }'));
   assert.ok(css.includes('.session-item.in-active-program { box-shadow:inset 0 0 0 1px var(--active-outline); }'));
-  const painters=[...css.matchAll(/([^{}]+)\{([^{}]*)\}/g)].filter(m=>m[2].includes('1.5px solid var(--active-outline)'));
+  const painters=[...css.matchAll(/([^{}]+)\{([^{}]*)\}/g)].filter(m=>m[2].includes('3px solid #ffe34d'));
   assert.equal(painters.length,1);assert.equal(painters[0][1].trim().split('\n').at(-1),'.program.active-program::after','no group, open-state or scroll-position condition');
 });
 test('U12.13 CSS: larger blue-purple headers are scoped to top-level sections, never program or session rows',()=>{
@@ -777,7 +781,9 @@ test('Dan: subagent activity groups per subagent between primary turns, colored,
   const post=f.requests.find(([u])=>u==='/api/claude/inspect');assert.ok(post);assert.equal(JSON.parse(post[1].body).callRef,'callref1');
 });
 test('native task observations are one-line flags, never full conversation rows',async()=>{
-  const f=fixture(()=>page([turn(1,'task','Native task observation (not task acceptance or parent context)\ndescription: Run the suites\nstatus: completed',{status:'task_notification'})]));
+  // The flag's words are the server-typed task object, never key: value prose re-read as description.
+  const f=fixture(()=>page([turn(1,'task','Native task observation (not task acceptance or parent context)\ndescription: Run the suites\nstatus: completed',
+    {status:'task_notification',task:{description:'Run the suites',status:'completed'}})]));
   await f.api.browse(session);const row=f.api.state.rows.get('r1');
   assert.equal(row.node.classList.contains('event-flagged'),true);assert.match(row.flag.textContent,/task · Run the suites · completed/);
 });

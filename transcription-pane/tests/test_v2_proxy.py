@@ -1,0 +1,396 @@
+"""Targeted tests for V1's thin /v2 + /api/v2 reverse proxy, auth gate, 503 handling, and V1/V2 toggle markup."""
+from __future__ import annotations
+
+import http.client
+import json
+import sys
+import tempfile
+import threading
+import time
+import unittest
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from unittest.mock import patch
+
+import jwt
+from cryptography.hazmat.primitives.asymmetric import rsa
+from jwt.algorithms import RSAAlgorithm
+
+PANE_DIR = Path(__file__).resolve().parents[1]
+if str(PANE_DIR) not in sys.path:
+    sys.path.insert(0, str(PANE_DIR))
+
+import server  # noqa: E402
+
+CF_ORIGIN, CF_AUTHORITY = "https://mgr.example.test", "mgr.example.test"
+TEAM = "fixture-team.cloudflareaccess.com"
+AUD = "fixture-aud-v2-test"
+EMAIL = "dan@example.test"
+KEY = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+
+
+def _cf_token():
+    now = int(time.time())
+    return jwt.encode(
+        {"aud": [AUD], "iss": "https://" + TEAM, "email": EMAIL, "iat": now, "nbf": now, "exp": now + 600, "type": "app", "sub": "u1"},
+        KEY,
+        algorithm="RS256",
+        headers={"kid": "k1"},
+    )
+
+
+class V2ProxyAndToggleTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.upstream_hits = []
+        test = self
+
+        class FakeV2(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_GET(self):
+                test.upstream_hits.append(("GET", self.path))
+                if self.path == "/api/v2/health":
+                    body = json.dumps({"ok": True, "service": "v2-fake"}).encode()
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json; charset=utf-8")
+                elif self.path.startswith("/v2/"):
+                    body = b"<!doctype html><div id='v2-app'></div>"
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/html; charset=utf-8")
+                else:
+                    body = b'{"ok":false}'
+                    self.send_response(404)
+                    self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def _do_write(self):
+                length = int(self.headers.get("Content-Length") or "0")
+                raw = self.rfile.read(length) if length else b""
+                test.upstream_hits.append((self.command, self.path, raw.decode("utf-8", errors="replace")))
+                if self.path == "/api/v2/marks":
+                    parsed = json.loads(raw.decode("utf-8")) if raw else {}
+                    body = json.dumps({
+                        "ok": True,
+                        "method": self.command,
+                        "body": parsed,
+                        "ct": self.headers.get("Content-Type"),
+                    }).encode()
+                    self.send_response(200)
+                else:
+                    body = json.dumps({"ok": False, "error": "method not allowed"}).encode()
+                    self.send_response(405)
+                self.send_header("Content-Type", "application/json; charset=utf-8")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            do_POST = do_PUT = do_DELETE = _do_write
+
+        class FakeCerts(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_GET(self):
+                jwk = {**json.loads(RSAAlgorithm.to_jwk(KEY.public_key())), "kid": "k1", "alg": "RS256", "use": "sig"}
+                body = json.dumps({"keys": [jwk]}).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        def start(handler):
+            h = ThreadingHTTPServer(("127.0.0.1", 0), handler)
+            t = threading.Thread(target=h.serve_forever, daemon=True)
+            t.start()
+            self.addCleanup(lambda: (h.shutdown(), h.server_close(), t.join(timeout=2)))
+            return h
+
+        self.v2_srv = start(FakeV2)
+        self.certs_srv = start(FakeCerts)
+        mock = patch.object(server, "_tools", server.ToolMailbox())
+        mock.start()
+        self.addCleanup(mock.stop)
+
+        self.httpd = start(server.Handler)
+        self.httpd.v2_base = f"http://127.0.0.1:{self.v2_srv.server_port}"
+        self.port = self.httpd.server_port
+
+    def _req(self, method: str, path: str, headers: dict | None = None, body: bytes | None = None):
+        c = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
+        try:
+            hdrs = dict(headers) if headers is not None else {"Host": f"127.0.0.1:{self.port}"}
+            if "Host" not in hdrs:
+                hdrs["Host"] = f"127.0.0.1:{self.port}"
+            if body is not None and "Content-Length" not in hdrs:
+                hdrs["Content-Length"] = str(len(body))
+            c.request(method, path, body=body, headers=hdrs)
+            r = c.getresponse()
+            return r.status, dict(r.getheaders()), r.read()
+        finally:
+            c.close()
+
+    def test_loopback_forward_redirect_methods_and_503_when_down(self):
+        st, hdrs, _ = self._req("GET", "/v2?embed=conversation")
+        self.assertEqual(st, 302)
+        self.assertEqual(hdrs.get("Location"), "/v2/?embed=conversation")
+
+        st, _h, body = self._req("GET", "/v2/?embed=conversation")
+        self.assertEqual(st, 200)
+        self.assertIn(b"v2-app", body)
+
+        st, _h, body = self._req("GET", "/api/v2/health")
+        self.assertEqual(st, 200)
+        self.assertEqual(json.loads(body), {"ok": True, "service": "v2-fake"})
+
+        # Non-/api/v2 writes refused (405); OPTIONS preflight refused (403).
+        st, _h, _ = self._req("POST", "/v2/", headers={"Content-Type": "application/json"}, body=b"{}")
+        self.assertEqual(st, 405)
+        st, _h, _ = self._req("OPTIONS", "/api/v2/health")
+        self.assertEqual(st, 403)
+        st, _h, _ = self._req("OPTIONS", "/api/v2/marks")
+        self.assertEqual(st, 403)
+
+        # /api/v2/* writes require Content-Type: application/json and same-origin!
+        before = len(self.upstream_hits)
+        st, _h, _ = self._req("POST", "/api/v2/marks", headers={"Content-Type": "text/plain"}, body=b'{"action":"toggle"}')
+        self.assertEqual(st, 403)
+        self.assertEqual(len(self.upstream_hits), before)
+
+        st, _h, _ = self._req(
+            "POST", "/api/v2/marks",
+            headers={"Host": f"127.0.0.1:{self.port}", "Origin": "https://evil.example", "Content-Type": "application/json"},
+            body=b'{"action":"toggle"}',
+        )
+        self.assertEqual(st, 403)
+        self.assertEqual(len(self.upstream_hits), before)
+
+        # Valid loopback JSON POST/PUT/DELETE on /api/v2/marks forward cleanly with body & Content-Type.
+        payload = json.dumps({"action": "set", "subject": "program:[ap:KHCNY3]", "kind": "star"}).encode()
+        for method in ("POST", "PUT", "DELETE"):
+            st, _h, body = self._req(method, "/api/v2/marks", headers={"Content-Type": "application/json"}, body=payload)
+            self.assertEqual(st, 200)
+            ans = json.loads(body)
+            self.assertEqual(ans["method"], method)
+            self.assertEqual(ans["body"]["subject"], "program:[ap:KHCNY3]")
+
+        # V2's own 405 on POST /api/v2/health passes through cleanly.
+        st, _h, _ = self._req("POST", "/api/v2/health", headers={"Content-Type": "application/json"}, body=b"{}")
+        self.assertEqual(st, 405)
+
+        # Cross-origin GET blocked on loopback.
+        st, _h, _ = self._req("GET", "/api/v2/health", headers={"Host": f"127.0.0.1:{self.port}", "Origin": "https://evil.example"})
+        self.assertEqual(st, 403)
+
+        # Clean 503 JSON when V2 is stopped / unreachable.
+        self.httpd.v2_base = "http://127.0.0.1:1"
+        st, _h, body = self._req("GET", "/api/v2/health")
+        self.assertEqual(st, 503)
+        self.assertFalse(json.loads(body)["ok"])
+
+    def test_cloudflare_access_gate_protects_v2_routes(self):
+        cfg_path = Path(self.temp.name) / "pane-remote.json"
+        cfg_path.write_text(json.dumps({
+            "origin": "https://pane.example.ts.net",
+            "login": "dan@example.test",
+            "cloudflare": {
+                "origin": CF_ORIGIN,
+                "team_domain": TEAM,
+                "aud": AUD,
+                "email": EMAIL,
+            },
+        }), encoding="utf-8")
+        policy = server.load_remote_policy(cfg_path)
+        policy.cloudflare.verifier.certs_url = f"http://127.0.0.1:{self.certs_srv.server_port}/cdn-cgi/access/certs"
+        self.httpd.remote_origin_policy = policy
+
+        # Missing Cloudflare JWT on /api/v2/health or POST /api/v2/marks -> 403, never forwarded to V2.
+        before = len(self.upstream_hits)
+        st, _h, _ = self._req("GET", "/api/v2/health", headers={"Host": CF_AUTHORITY})
+        self.assertEqual(st, 403)
+        st, _h, _ = self._req(
+            "POST", "/api/v2/marks",
+            headers={"Host": CF_AUTHORITY, "Content-Type": "application/json"},
+            body=b'{"action":"toggle","subject":"program:[ap:KHCNY3]","kind":"star"}',
+        )
+        self.assertEqual(st, 403)
+        self.assertEqual(len(self.upstream_hits), before)
+
+        # Cloudflare edge header spoofed on loopback Host -> 403.
+        st, _h, _ = self._req("GET", "/api/v2/health", headers={"Host": f"127.0.0.1:{self.port}", "Cf-Ray": "abc"})
+        self.assertEqual(st, 403)
+
+        # Valid signed Cloudflare Access JWT -> GET and JSON POST forwarded cleanly; non-JSON POST still refused!
+        tok = _cf_token()
+        st, _h, body = self._req("GET", "/api/v2/health", headers={"Host": CF_AUTHORITY, "Cf-Access-Jwt-Assertion": tok})
+        self.assertEqual(st, 200)
+        self.assertTrue(json.loads(body)["ok"])
+
+        before_bad = len(self.upstream_hits)
+        st, _h, _ = self._req(
+            "POST", "/api/v2/marks",
+            headers={"Host": CF_AUTHORITY, "Cf-Access-Jwt-Assertion": tok, "Content-Type": "text/plain"},
+            body=b'{"action":"toggle"}',
+        )
+        self.assertEqual(st, 403)
+        self.assertEqual(len(self.upstream_hits), before_bad)
+
+        st, _h, body = self._req(
+            "POST", "/api/v2/marks",
+            headers={
+                "Host": CF_AUTHORITY,
+                "Cf-Access-Jwt-Assertion": tok,
+                "Origin": CF_ORIGIN,
+                "Sec-Fetch-Site": "same-origin",
+                "Content-Type": "application/json",
+            },
+            body=b'{"action":"toggle","subject":"program:[ap:KHCNY3]","kind":"star"}',
+        )
+        self.assertEqual(st, 200)
+        self.assertEqual(json.loads(body)["body"]["kind"], "star")
+
+        st, _h, body = self._req("GET", "/v2/", headers={
+            "Host": CF_AUTHORITY, "Cf-Access-Jwt-Assertion": tok,
+            "Sec-Fetch-Site": "cross-site", "Sec-Fetch-Mode": "navigate", "Sec-Fetch-Dest": "document",
+        })
+        self.assertEqual(st, 200)
+        self.assertIn(b"v2-app", body)
+
+    def test_v1_toggle_markup_preserves_pane_titles_and_phone_programs(self):
+        sessions_html = (PANE_DIR / "static" / "sessions.html").read_text(encoding="utf-8")
+        self.assertIn('<div class="pane-title">Programs</div>', sessions_html)
+        self.assertIn('<div class="pane-title">Conversation</div>', sessions_html)
+        self.assertIn('id="v2-programs-toggle"', sessions_html)
+        self.assertIn('id="v2-conversation-toggle"', sessions_html)
+        self.assertIn('id="v2-programs-frame"', sessions_html)
+        self.assertIn('id="v2-conversation-frame"', sessions_html)
+
+        m_programs_html = (PANE_DIR / "static" / "m-programs.html").read_text(encoding="utf-8")
+        self.assertNotIn("v2-programs-toggle", m_programs_html)
+        self.assertNotIn("v2-conversation-toggle", m_programs_html)
+
+    def test_v1_toggle_resume_and_new_session_bridge_wiring(self):
+        sessions_js = (PANE_DIR / "static" / "sessions.js").read_text(encoding="utf-8")
+        sessions_css = (PANE_DIR / "static" / "sessions.css").read_text(encoding="utf-8")
+
+        # Switching back to V1 must resume polling (bypassing stale card gating), reload empty views, and forward new-session clicks.
+        self.assertIn("function resumeV1Conversation()", sessions_js)
+        self.assertIn("state.cardEventsDue=true;", sessions_js)
+        self.assertIn("state.v2ResumePending=true;", sessions_js)
+        self.assertIn("event.data.type==='v2-new-session'", sessions_js)
+        self.assertIn("'history-new-sub':'history-new-manager'", sessions_js)
+        # Overlay CSS lets V1's existing New Manager / Sub-session dialog render cleanly above V2 Conversation without moving DOM nodes.
+        self.assertIn("#history.v2-active > #history-topbar:has(#history-new-slot", sessions_css)
+
+    def test_stage_a_rounds_toggle_and_desktop_starred_deprecation_keeps_phone_intact(self):
+        """Stage A: V1 Rounds pane exposes V1/V2 toggle defaulting to V2, desktop ★ Starred panel/toggle is removed,
+        and phone /m Starred markup & forwarder remain intact."""
+        index_html = (PANE_DIR / "static" / "index.html").read_text(encoding="utf-8")
+        app_js = (PANE_DIR / "static" / "app.js").read_text(encoding="utf-8")
+        style_css = (PANE_DIR / "static" / "style.css").read_text(encoding="utf-8")
+        sessions_html = (PANE_DIR / "static" / "sessions.html").read_text(encoding="utf-8")
+        sessions_js = (PANE_DIR / "static" / "sessions.js").read_text(encoding="utf-8")
+        sessions_css = (PANE_DIR / "static" / "sessions.css").read_text(encoding="utf-8")
+        m_html = (PANE_DIR / "static" / "m.html").read_text(encoding="utf-8")
+        m_programs_html = (PANE_DIR / "static" / "m-programs.html").read_text(encoding="utf-8")
+
+        # Desktop V2 Rounds toggle & iframe present.
+        self.assertIn('id="v2-rounds-toggle"', sessions_html)
+        self.assertIn('id="v2-rounds-frame"', sessions_html)
+        self.assertIn("#rounds-pane.v2-active > :not(.pane-title):not(#v2-rounds-toggle):not(#v2-rounds-frame)", sessions_css)
+        self.assertIn("['rounds',roundsToggle,'opc_v2_rounds','v2']", sessions_js)
+        self.assertIn("event.data.type==='v2-jump-turn'", sessions_js)
+        self.assertIn("event.data.type==='v2-marks-changed'", sessions_js)
+        self.assertIn("if(state.v2RoundsOn)", sessions_js)
+
+        # Superseded desktop ★ Starred panel & toggle removed cleanly.
+        self.assertNotIn('data-pane-toggle="stars"', index_html)
+        self.assertNotIn("'stars'", app_js)
+        self.assertNotIn("stars-on", app_js)
+        self.assertNotIn("hide-stars", style_css)
+        for dead in ('id="stars-pane"', 'id="stars-divider"', 'id="pane-stars"', 'id="ribbon-stars"'):
+            self.assertNotIn(dead, sessions_html)
+        self.assertNotIn("function starsChanged(", sessions_js)
+        self.assertNotIn("function showStar(", sessions_js)
+        self.assertNotIn("#stars-pane", sessions_css)
+        self.assertNotIn("#ribbon-stars", sessions_css)
+
+        # Shared large overlay (#item-stars) and phone /m Starred view stay intact.
+        self.assertIn('id="item-stars"', sessions_html)
+        self.assertIn("if(sidebarOnly){try{view.parent?.opcStarredList?.('all');}", sessions_js)
+        self.assertIn('id="m-starred"', m_html)
+        self.assertIn("item-stars.js", m_programs_html)
+
+    def test_compute_server_python_closure_singleflight_and_warm_precompute(self):
+        """Concurrent post-push requests must compute _compute_server_python_closure once (zero ast.parse stampede)."""
+        root0 = Path(self.temp.name) / "c0"
+        root1 = Path(self.temp.name) / "c1"
+        for r in (root0, root1):
+            (r / "transcription-pane" / "static").mkdir(parents=True)
+            (r / "transcription-pane" / "server.py").write_text("x = 1\n", encoding="utf-8")
+            (r / "transcription-pane" / "static" / "app.js").write_text("console.log(1);\n", encoding="utf-8")
+
+        c0 = {"commit": "a" * 40, "root": str(root0)}
+        c1 = {"commit": "b" * 40, "root": str(root1)}
+
+        class FakeServer:
+            pass
+
+        srv = FakeServer()
+        call_count = 0
+        count_lock = threading.Lock()
+        barrier = threading.Barrier(8)
+
+        def slow_closure(c0_root):
+            nonlocal call_count
+            with count_lock:
+                call_count += 1
+            time.sleep(0.08)
+            return frozenset({"transcription-pane/server.py"})
+
+        results = []
+        errors = []
+
+        def worker():
+            try:
+                barrier.wait(timeout=5)
+                results.append(server._server_compat(srv, c0, c1))
+            except Exception as exc:  # noqa: BLE001
+                errors.append(exc)
+
+        with patch.object(server, "_compute_server_python_closure", side_effect=slow_closure):
+            threads = [threading.Thread(target=worker) for _ in range(8)]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join(timeout=5)
+
+        self.assertEqual(errors, [])
+        self.assertEqual(len(results), 8)
+        self.assertTrue(all(r.compatible for r in results))
+        self.assertEqual(call_count, 1, f"expected singleflight closure computation, got {call_count}")
+
+        # Startup precomputation warms closure cache before any post-push request arrives.
+        srv2 = FakeServer()
+        warm_calls = 0
+
+        def count_closure(c0_root):
+            nonlocal warm_calls
+            warm_calls += 1
+            return frozenset({"transcription-pane/server.py"})
+
+        with patch.object(server, "_compute_server_python_closure", side_effect=count_closure):
+            server._warm_server_python_closure(srv2, c0)
+            self.assertEqual(warm_calls, 1)
+            res = server._server_compat(srv2, c0, c1)
+            self.assertTrue(res.compatible)
+            self.assertEqual(warm_calls, 1, "post-push _server_compat should reuse startup-warmed closure")
+
+
+if __name__ == "__main__":
+    unittest.main()

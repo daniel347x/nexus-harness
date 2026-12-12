@@ -823,6 +823,31 @@
         "*.pid",
         "*.tmp"
       ]
+    },
+    "V": {
+      "title": "Manager App v2 conversation database (v2.sqlite3)",
+      "kind": "sqlite",
+      "source": ".local/state/opencode-companion/manager-v2/v2.sqlite3",
+      "criticality": "standard",
+      "retention_domain": "ladder",
+      "shrink_policy": "strict",
+      "level": 1,
+      "only_when_changed": true,
+      "required": true,
+      "tiers": [
+        "15m",
+        "daily"
+      ],
+      "library": {
+        "daily": true
+      },
+      "restore": {
+        "ports": [
+          9912
+        ],
+        "stop": "Manager App v2 (bash /mnt/e/__daniel347x/__Dan_Root/__repos/opencode-companion/manager-v2/start.sh stop)",
+        "start": "bash /mnt/e/__daniel347x/__Dan_Root/__repos/opencode-companion/manager-v2/start.sh start"
+      }
     }
   },
   "gzip_workers": 8,

@@ -1,0 +1,134 @@
+{
+  "schema": "models-catalog/1",
+  "efforts": {
+    "canonical": ["low", "medium", "high", "xhigh", "max"],
+    "labels": {"low": "low", "medium": "medium", "high": "high", "xhigh": "extra high", "max": "max"},
+    "costly_reminder": {"xhigh": "extra high", "max": "max"},
+    "manager_quick_variants": ["medium", "high", "xhigh", "max"]
+  },
+  "claude_max": {
+    "families": ["haiku", "sonnet", "opus", "fable"],
+    "id_pattern": "^claude-(?:haiku|sonnet|opus|fable)-[0-9][0-9.-]*$",
+    "launch_default": {"model": "claude-opus-5-5", "effort": "xhigh"},
+    "launch_suggestions": [
+      {"id": "claude-opus-5-5", "label": "Opus 5.5"},
+      {"id": "claude-fable-5-1", "label": "Fable 5.1"},
+      {"id": "claude-fable-5-2", "label": "Fable 5.2"},
+      {"id": "claude-sonnet-5-5", "label": "Sonnet 5.5"},
+      {"id": "claude-haiku-5-5", "label": "Haiku 5.5"}
+    ],
+    "note_writer": {
+      "default": {"model": "claude-opus-5-5", "effort": "medium"},
+      "options": [
+        {"id": "claude-opus-5-5", "label": "Opus 5.5"},
+        {"id": "claude-fable-5-1", "label": "Fable 5.1"},
+        {"id": "claude-fable-5-2", "label": "Fable 5.2"},
+        {"id": "claude-sonnet-5-5", "label": "Sonnet 5.5"},
+        {"id": "claude-haiku-5-5", "label": "Haiku 5.5"}
+      ]
+    }
+  },
+  "antigravity": {
+    "launch_default": {"model": "gemini-4-neon", "effort": "xhigh"},
+    "models": {
+      "gemini-4-neon": {
+        "label": "Gemini 4 Neon",
+        "family": "neon",
+        "efforts": ["low", "medium", "high", "xhigh"],
+        "transcript_model_format": "{model}-{effort}",
+        "include_bare_transcript_model": true,
+        "quota_note": "Unmetered; quota is unknown, not free or unlimited. Dan switches the native accounts by hand.",
+        "context_reference": {
+          "planning_reference": 498303,
+          "first_checkpoint": 544628,
+          "source": "[ap:DDJT7J] section 4",
+          "preparation_fraction": 0.9,
+          "strong_landing_fraction": 0.95
+        }
+      }
+    }
+  },
+  "chatgpt_login": {
+    "public_models": [
+      "gpt-5.5", "gpt-5.5-fast", "gpt-5.6-luna", "gpt-5.6-luna-fast",
+      "gpt-5.6-sol", "gpt-5.6-sol-fast", "gpt-5.6-terra", "gpt-5.6-terra-fast",
+      "gpt-6-astra", "gpt-6-astra-fast", "gpt-6-luna", "gpt-6-luna-fast",
+      "gpt-6-sol", "gpt-6-sol-fast", "gpt-6.1-sol", "gpt-6.1-sol-fast",
+      "gpt-6.1-terra", "gpt-6.1-terra-fast", "gpt-6.2-astra", "gpt-6.2-sol", "gpt-6.2-sol-fast"
+    ]
+  },
+  "gpt_readable_prose": {
+    "provider_id": "openai",
+    "families": ["gpt", "gpt-sol", "gpt-astra", "gpt-luna", "gpt-terra", "gpt-pro", "gpt-mini", "gpt-nano", "gpt-codex"],
+    "model_ids": [
+      "gpt-6.2-sol", "gpt-6.2-sol-fast", "gpt-6.2-astra",
+      "gpt-6.1-sol", "gpt-6.1-sol-fast", "gpt-6-astra", "gpt-6-sol", "gpt-6-luna"
+    ]
+  },
+  "refine": {
+    "default_provider": "anthropic",
+    "providers": {
+      "anthropic": {
+        "label": "Anthropic (Claude)",
+        "default_model": "claude-opus-5-5",
+        "models": ["claude-opus-4-8", "claude-sonnet-5", "claude-opus-4-7", "claude-haiku-4-5", "claude-opus-5-5"]
+      },
+      "openrouter": {
+        "label": "OpenRouter",
+        "default_model": "anthropic/claude-opus-5.5",
+        "models": ["anthropic/claude-opus-4.8", "anthropic/claude-sonnet-5", "anthropic/claude-haiku-4.5", "anthropic/claude-opus-5.5"]
+      },
+      "deepinfra": {
+        "label": "DeepInfra",
+        "default_model": "zai-org/GLM-5.2",
+        "models": ["zai-org/GLM-5.2"]
+      }
+    },
+    "output_policies": {
+      "default": {"default_tokens": 8192, "max_tokens": 65536},
+      "overrides": [
+        {"provider": "anthropic", "model": "claude-opus-5-5", "default_tokens": 128000, "max_tokens": 128000}
+      ]
+    },
+    "think_clamps": [
+      {"match_kind": "substring", "tokens": ["qwen"], "from": "high", "to": "xhigh"},
+      {"match_kind": "family_or_prefix", "tokens": ["kimi-k3", "kimi_k3", "kimi.k3", "glm-5.3", "glm-5.4", "glm-6", "deepseek"], "from": "medium", "to": "low"}
+    ],
+    "anthropic_display_pricing": {
+      "note": "Direct Anthropic API UI display estimates only ($/MTok in/out/cache_read); never used for subscription calibration or launch eligibility.",
+      "tiered": {
+        "claude-haiku-5-5": {"threshold_tokens": 100000, "base": [0.10, 0.50, 0.01], "over": [0.50, 2.50, 0.05]}
+      },
+      "exact": {
+        "claude-opus-5-5": [4.0, 20.0, 0.20],
+        "claude-opus-5": [5.0, 25.0, 0.50], "claude-opus-4-8": [5.0, 25.0, 0.50],
+        "claude-opus-4-7": [5.0, 25.0, 0.50], "claude-opus-4-6": [5.0, 25.0, 0.50], "claude-opus-4-5": [5.0, 25.0, 0.50],
+        "claude-opus-4-1": [15.0, 75.0, 1.50], "claude-opus-4": [15.0, 75.0, 1.50], "claude-3-opus": [15.0, 75.0, 1.50],
+        "claude-sonnet-5-5": [2.0, 10.0, 0.10], "claude-sonnet-5": [2.0, 10.0, 0.20],
+        "claude-sonnet-4-6": [3.0, 15.0, 0.30], "claude-sonnet-4-5": [3.0, 15.0, 0.30], "claude-sonnet-4": [3.0, 15.0, 0.30],
+        "claude-3-7-sonnet": [3.0, 15.0, 0.30], "claude-3-5-sonnet": [3.0, 15.0, 0.30], "claude-3-sonnet": [3.0, 15.0, 0.30],
+        "claude-haiku-4-5": [1.0, 5.0, 0.10], "claude-3-5-haiku": [0.80, 4.0, 0.08]
+      }
+    }
+  },
+  "read_aloud": {
+    "rewrite_providers": ["anthropic", "openrouter", "deepinfra"],
+    "rewrite_thinking": ["low", "medium", "high", "xhigh", "max"],
+    "defaults": {
+      "voice_id": "21m00Tcm4TlvDq8ikWAM", "voice_name": null, "model_id": "eleven_multilingual_v2",
+      "voice_settings": {"stability": 0.5, "similarity_boost": 0.75, "speed": 1.2},
+      "chunk_chars": 1000, "playback_rate": 1.35, "output_format": "mp3_44100_128",
+      "continuity_chars": 500, "cache_max_mb": 2048, "first_chunk_chars": 350
+    },
+    "mp3_bitrate": {
+      "mp3_22050_32": 32000, "mp3_24000_48": 48000, "mp3_44100_32": 32000,
+      "mp3_44100_64": 64000, "mp3_44100_96": 96000, "mp3_44100_128": 128000, "mp3_44100_192": 192000
+    },
+    "fallback_tts_models": [
+      {"id": "eleven_multilingual_v2", "name": "Eleven Multilingual v2"},
+      {"id": "eleven_v3", "name": "Eleven v3"},
+      {"id": "eleven_turbo_v2_5", "name": "Eleven Turbo v2.5"},
+      {"id": "eleven_flash_v2_5", "name": "Eleven Flash v2.5"}
+    ]
+  }
+}

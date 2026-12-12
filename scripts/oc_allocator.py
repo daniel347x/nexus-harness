@@ -160,6 +160,12 @@ _MODEL_LINE = re.compile(r"^model:\s*(\S+)\s*$", re.M)
 _AGENT_NAME = re.compile(r"[a-z0-9][a-z0-9._-]*")
 
 
+# @beacon[
+#   id=oc-allocator@Agents,
+#   slice_labels=opc-agents-prompts,
+#   kind=ast,
+#   comment=Caches agent-to-model lookups for the allocator across oc_backend.native_quick_worker and regex-scraped YAML frontmatter in agents/agent/<name>.md.,
+# ]
 class Agents:
     """Agent name → model from its file or the shared native quick registry, read once per name."""
 
