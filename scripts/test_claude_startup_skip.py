@@ -79,9 +79,9 @@ def test_full_walk_leaves_every_finished_shape_unchanged_and_startup_skips_them(
         assert snapshot(host.store) == before
         assert {sid: text for sid, text in host.store.db.execute('SELECT sid, record FROM sessions')} == texts
         close(host)
-        monkeypatch.setattr(host_module, 'START_BY_INDEX', True)  # by index: settled cards are not even read
+        monkeypatch.setattr(host_module, 'START_BY_INDEX', True)  # cleanup may examine ended records without reconstruction
         host = host_at(tmp_path)
-        assert (host.startup['walk'], host.startup['reconstructed'], host.startup['finished_skipped']) == ('index', 0, 0)
+        assert (host.startup['walk'], host.startup['reconstructed']) == ('index', 0)
         assert snapshot(host.store) == before
         assert {sid: text for sid, text in host.store.db.execute('SELECT sid, record FROM sessions')} == texts
     finally:

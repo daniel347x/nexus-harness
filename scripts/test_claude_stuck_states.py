@@ -410,7 +410,8 @@ def overnight(host, lh, tmp_path, socket, out):
         assert time.time() - t0 < 30
         time.sleep(0.05)
     assert record['pending_message_uuids'] and record['pending_recovery'] == rec['recovery_id']
-    assert oc_claude.wait(eid, max_s=1, host=host, out=out, poll=0.05) == oc_backend.EXIT_ATTENTION
+    observed.clear()
+    assert oc_claude.wait(eid, max_s=1, host=host, out=report, poll=0.05) == oc_backend.EXIT_ATTENTION, observed
     return eid, rec['recovery_id']
 
 

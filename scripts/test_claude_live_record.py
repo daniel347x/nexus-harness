@@ -132,15 +132,16 @@ def test_a_later_host_takes_over_the_first_hosts_live_generation(tmp_path, monke
             assert len(whole) == 1 and json.loads(whole[0])['uuid'] == 'fixture-partial'
             assert not session.record.get('protocol_attention')
 
-            # Exactly the cached bytes, the suffix's own decision and one hook-free readback: nothing else, no user input.
+            # The retired non-Workflowy permission row is not read or migrated. Only the suffix's current request
+            # and one hook-free readback are answered; no user input is replayed.
             sent = written(run)
-            assert sent.count(decided['response_raw'].encode() + b'\n') == 1
+            assert decided['response_raw'].encode() + b'\n' not in sent
             frames = [json.loads(raw) for raw in sent]
             assert sorted(frame['response']['request_id'] for frame in frames if frame['type'] == 'control_response') == [
-                'perm-in-suffix', 'perm-pending-write']
+                'perm-in-suffix']
             readback, = [frame for frame in frames if frame['type'] == 'control_request']
             assert readback['request']['subtype'] == 'initialize' and 'hooks' not in readback['request']
-            assert len(frames) == 3
+            assert len(frames) == 2
 
             # What was committed keeps its meaning: live turn, task, receipt.
             live = session.record

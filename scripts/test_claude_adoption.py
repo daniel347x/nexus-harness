@@ -708,7 +708,7 @@ def test_a_generation_dead_at_reconstruct_is_parsed_then_recovered_once(tmp_path
                             and host.store.records('recoveries', sid)[0]['status'] in ('accepted', 'completed'))
                 recovery, = host.store.records('recoveries', sid)
                 assert recovery['submitted'] == LOSS_RECOVERY_TEXT and recovery['source_message_uuids'] == [mid]
-                assert recovery['reason'] == 'crash' and recovery['generation'] == 1
+                assert recovery['reason'] == 'crash' and recovery['resumed_generation'] == 2
                 session = host.sessions[sid]
                 scratch.children[session.process.pid] = session.record['process_witness']
                 await until(lambda: not session.pending and session.record.get('native_session_state') == 'idle')
