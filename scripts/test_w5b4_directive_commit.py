@@ -438,12 +438,23 @@ def test_a3_in_transaction_conductor_fence_survives_a_passed_preflight(world, mo
 
     path, store, _ = world
     meta_tables(store, programs=((P, "TE5SN4", "active", None),),
-                tenure_rows=((P, 1, "ses_successor_conductor", "open", None),))
+                tenure_rows=((P, 1, "ses_retired_conductor", "ended", None),
+                             (P, 2, "ses_successor_conductor", "open", None)))
     before = fingerprint(store)
+    checked = []
+    real_check = Allocator._require_live_conductor
+    def in_transaction(writer, tx, program, session):
+        assert writer.store.db.in_transaction
+        checked.append((program, session))
+        return real_check(writer, tx, program, session)
+    monkeypatch.setattr(Allocator, "_require_live_conductor", in_transaction)
     monkeypatch.setattr(oc_room, "_conductor_session", lambda room: "ses_retired_conductor")
     monkeypatch.setattr(Room, "open_commands", classmethod(lambda cls: Room.over(Store.open(path))))
     assert oc_room.main(["allocator", "directive", "commit", P, "--verb", "run", "--json"]) == 5
-    assert "no longer holds the program" in capsys.readouterr().out
+    answer = json.loads(capsys.readouterr().out)
+    assert answer["error"]["code"] == "unknown_coverage"
+    assert answer["error"]["message"] == f"{P}: ses_retired_conductor holds no live tenure"
+    assert checked == [(P, "ses_retired_conductor")]
     assert fingerprint(store) == before
 
 

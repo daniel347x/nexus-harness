@@ -213,8 +213,11 @@ def test_f2_program_detail_and_listing_share_lifecycle_and_pause_without_writes(
         assert row["lifecycle"] == (dict(view.lifecycle) if isinstance(view.lifecycle, dict) else {})
         assert row["pause"] == (dict(view.pause) if isinstance(view.pause, dict) else {})
         assert row["paused"] == bool((view.pause or {}).get("in_force"))
-    assert not any(s.lstrip().upper().startswith(("CREATE", "ALTER", "INSERT", "UPDATE", "DELETE", "BEGIN"))
-                   for s in statements)
+    # W5-B.1 includes seals inside the same read snapshot, including writable in-memory fixtures.
+    sql = [statement.strip().upper() for statement in statements]
+    assert sql.count("BEGIN DEFERRED") == 1 and sql.count("COMMIT") == 1
+    assert not any(statement.startswith(("CREATE", "ALTER", "INSERT", "UPDATE", "DELETE", "DROP", "REPLACE",
+                                         "BEGIN IMMEDIATE", "BEGIN EXCLUSIVE")) for statement in sql)
 
 
 def conductor_store(*, phase="done", gone=True, forgotten=False, silent=()):
@@ -358,16 +361,21 @@ def test_room_reader_never_writes_migrates_or_takes_a_writer_lock(tmp_path, monk
     old = tmp_path / "old_room.db"
     with Store.open(old):
         pass
+    old_before = old.read_bytes()
     old_room = Room.open(old)
     assert old_room.session(N, index_only=True)["data"]["state"] == "unknown"
     assert old_room.resolve(f"program:{P}", index_only=True)["data"]["status"] == "unknown"
     new_questions(old_room)
-    assert old_room.programs()["items"] == []
-    assert old_room.programs()["coverage"]["index"] == "absent"
+    old_page = old_room.programs()
+    assert old_page["items"] is None
+    assert old_page["error"]["code"] == "prog_migration_pending"
+    assert old_page["coverage"] == {"store": "ok", "claude": "silent", "opencode": "silent",
+                                    "antigravity": "silent", "workflowy": "silent"}
     assert old_room.holds("role:primary", session=N, index_only=True)["data"]["ok"] is None
     assert old_room.holds("manager", session=N, index_only=True)["data"]["ok"] is None
     assert old_room.health()["data"]["status"] == "unknown"
     old_room.store.close()
+    assert old.read_bytes() == old_before
     # W4-E §6.3 #1: Room.programs() answers its page under one explicit read snapshot (BEGIN DEFERRED); every
     # single-entity read above stays a plain read-only SELECT sequence. Neither may write, migrate or take a writer
     # lock (matching scripts/test_engine_boom.py's read-only trace rule).

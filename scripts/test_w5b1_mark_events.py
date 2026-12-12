@@ -432,3 +432,55 @@ def test_open_meta_fails_closed_without_a_memory_substitution(monkeypatch, write
     monkeypatch.setattr(Store, "memory", forbidden)
     with pytest.raises(StoreError, match="unavailable"):
         oc_meta.open_meta(write=write)
+
+
+def test_join_scoped_cursors_keep_typed_singletons_without_reading_other_feeds():
+    """The W5-B scope predicate must retain Train 2's requested singleton projections."""
+    from engine.meta import index
+    with Store.memory() as store:
+        index.ensure(store)
+        with store.write("meta") as tx:
+            index.set_cursor(tx, "opencode", "first", now=1800000000.0)
+            index.set_cursor(tx, "claude", "second", now=1800000000.0)
+            index.set_cursor(tx, "holds", '{"held": true}', now=1800000000.0)
+            index.set_cursor(tx, "seatbases", '{"base": "one"}', now=1800000000.0)
+        trace = []
+        store.db.set_trace_callback(trace.append)
+        scoped = index.cursors(store, feeds=("opencode", "holds"))
+        store.db.set_trace_callback(None)
+        assert set(scoped) == {"opencode", "holds"}
+        assert scoped["opencode"]["cursor"] == "first"
+        assert scoped["holds"]["cursor"] == '{"held": true}'
+        assert all("WHERE feed IN" in sql for sql in trace if "SELECT * FROM meta_cursors" in sql)
+        assert set(index.cursors(store)) >= {"opencode", "claude", "holds", "seatbases"}
+        assert index.cursors(store, feeds=()) == {}
+
+
+def test_join_pause_snapshot_keeps_all_programs_and_explicit_cohort_calls(monkeypatch):
+    from types import SimpleNamespace
+    import oc_meta
+    import program_cards
+    def forbidden():
+        pytest.fail("A snapshot pause projection opened Meta.")
+    monkeypatch.setattr(oc_meta, "open_meta", forbidden)
+    first = {"in_force": True, "why": "A typed pause."}
+    second = {"in_force": True, "why": "Another typed pause."}
+    shot = SimpleNamespace(pauses_by_program={"[ap:AAA111]": first, "[ap:BBB222]": second})
+    assert program_cards.pauses(snapshot=shot, now=1800000000.0) == {"AAA111": first, "BBB222": second}
+    assert program_cards.pauses(["AAA111"], snapshot=shot) == {"AAA111": first}
+    assert program_cards.pauses([], snapshot=shot) == {}
+
+
+def test_join_session_evidence_reads_identity_from_the_typed_singleton():
+    from engine.meta import index
+    from engine.room import Room
+    with Store.memory() as store:
+        index.ensure(store)
+        with store.write("meta") as tx:
+            index.set_cursor(tx, index.IDENTITY, "joined index identity", now=1800000000.0)
+        expected = index.index_meta(store)["index_identity"]
+        assert expected == "joined index identity"
+        answer = Room(store).session_evidence([])
+        assert answer["ok"] and answer["data"]["identity"] == expected
+        assert answer["data"]["rows"] == {}
+        assert Room(store).keeper()["data"]["store_identity"] == expected

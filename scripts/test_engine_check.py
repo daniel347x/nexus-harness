@@ -427,6 +427,7 @@ def test_a_real_keeper_whose_batch_raises_at_every_pass_is_told_at_the_second_lo
     look can land there every time). That first beat says the last pass's errors, so the second look tells. Restarted
     on code that runs, its first pass's first beat still says the old error; the look after a pass ran clean recovers."""
     from engine.meta import Meta
+    from engine.prog import ProgRecords
     from engine.seats import Seats, batch, load
     from test_engine_keeper import keeper as a_keeper
     from test_engine_seats import FakeBackend
@@ -436,6 +437,8 @@ def test_a_real_keeper_whose_batch_raises_at_every_pass_is_told_at_the_second_lo
     monkeypatch.setattr(Door, "send", REAL_DOOR_SEND)              # the keeper's own sends reach its fake backend
     monkeypatch.setattr(batch, "advance", stale)                    # a lazy import of the stale module, every pass
     store, backend = Store.open(), FakeBackend()
+    ProgRecords.ensure(store)
+    ProgRecords(store).mark_migrated(at=T)
     seats = Seats(store, load(), door=Door(store, {"claude": backend, "opencode": backend}))
     looks, real_step = {}, Meta.step
 
@@ -460,7 +463,7 @@ def test_a_real_keeper_whose_batch_raises_at_every_pass_is_told_at_the_second_lo
     for now in range(int(T + 4 * M), int(T + 5 * M) + 1, 20):
         keeper.run_pass(float(now))
     assert (looks[T + 4 * M]["state"], looks[T + 4 * M]["told"]) == ("step", None)   # its first beat: the old error
-    assert (looks[T + 5 * M]["state"], looks[T + 5 * M]["told"]) == ("passing", "recovery")
+    assert (looks[T + 5 * M]["state"], looks[T + 5 * M]["told"]) == ("passing", "recovery"), looks[T + 5 * M]
     assert len(world.sent) == 2 and world.sent[1][1].startswith(
         f"ENGINE BACK: oc-engine's steps run clean again (pass 14 at {oc_engine._hhmm(T + 5 * M)}); "
         f"its seats step raised at every look for {oc_engine._minutes(4 * M - 1)}")
@@ -981,6 +984,7 @@ def test_answer_reads_the_fact_a_person_checks_and_sends_nothing_on_a_port(tmp_p
                     "tailscale-8505": "tailscale",
                     "claude-host": "claude-host", HEALTH: "claude-host", "nexus-daemon": "workflowy",
                     "workflowy-tab": "workflowy-tab", "native-surface": "native-surface",
+                    "desk-health": "desk-health", "mail-health": "mail-health",
                     "oc-tripwire-e": "file:/mnt/c/ProgramData/oc-tripwire/state.json",
                     "wsl-backup-watchdog": "file:/mnt/e/WSL-Backup/receipts/watchdog-last.json"}
     listener = socket.socket()

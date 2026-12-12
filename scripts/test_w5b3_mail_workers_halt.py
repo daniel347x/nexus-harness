@@ -34,7 +34,8 @@ from test_engine_guards import (
 
 SCRIPTS = Path(__file__).resolve().parent
 T = 1_800_000_000.0
-PRIMARY = {"claude": "cc-primary-mail", "opencode": "ses_primary_mail", "antigravity": "agy-primary-mail"}
+PRIMARY = {"claude": "cc-11111111-1111-4111-8111-111111111111", "opencode": "ses_primary_mail",
+           "antigravity": "agy-22222222-2222-4222-8222-222222222222"}
 
 
 class MailFacts:
@@ -274,7 +275,7 @@ def test_engine_down_send_commits_primary_and_immediately_kicks_its_runtime(mail
 
 def test_no_primary_holder_still_commits_pending_without_native_fallback(mailbox, monkeypatch):
     with mailbox.store.write("seats") as tx:
-        tx.execute("UPDATE seats_tenures SET ended_at=? WHERE role='primary'", (T,))
+        tx.execute("UPDATE seats_tenures SET state='ended', ended_at=? WHERE role='primary'", (T,))
     launch = Mock(side_effect=AssertionError("No holder to kick"))
     monkeypatch.setattr(Mail, "launch_worker", launch)
     result = engine.send("Still owed to the primary.", key="engine-alarm:keeper:1:1")
@@ -556,7 +557,7 @@ def test_room_mail_health_one_snapshot_and_exact_fault_predicates(mailbox, monke
     overdue = notice(mailbox, "overdue")
     legacy = notice(mailbox, "legacy", legacy=True)
     with mailbox.store.write("seats") as tx:
-        tx.execute("UPDATE seats_tenures SET ended_at=? WHERE role='inbox'", (T,))
+        tx.execute("UPDATE seats_tenures SET state='ended', ended_at=? WHERE role='inbox'", (T,))
     unheld = notice(mailbox, "unheld", recipient="role:inbox")
     idle = notice(mailbox, "idle", when="idle")
     with mailbox.store.write("msg") as tx:

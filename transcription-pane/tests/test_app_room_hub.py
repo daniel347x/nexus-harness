@@ -561,6 +561,14 @@ def test_normal_http_reader_families_share_the_hub_boundary(real_hub, tmp_path, 
 
 def test_boom_protocol_reads_metadata_under_lock_and_blobs_after_close(fake, tmp_path, monkeypatch):
     import engine.room
+    @contextmanager
+    def snapshot(store):
+        store.in_snapshot = True
+        try:
+            yield store
+        finally:
+            store.in_snapshot = False
+    monkeypatch.setattr(MemoryReader, "read_snapshot", snapshot)
     body = tmp_path / "standing.md"
     body.write_text("A verified standing account.\n")
     import hashlib
@@ -568,12 +576,14 @@ def test_boom_protocol_reads_metadata_under_lock_and_blobs_after_close(fake, tmp
     def boom(room, handle, **kwargs):
         assert fake.hub._in_hub_io.active
         return answer(data={"program_uuid": "a-program", "account": {
-            "body_path": str(body), "body_sha256": digest}, "runs": []})
+            "body_path": str(body), "body_sha256": digest, "published_run_id": "standing"}, "runs": []})
     monkeypatch.setattr(module.Room, "boom", boom, raising=False)
     monkeypatch.setattr(module.Room, "program", lambda *a, **k: answer(data={"program": "ABC123"}), raising=False)
     monkeypatch.setattr(module.Room, "boom_run", lambda *a, **k: answer(data={"run_id": "one"}), raising=False)
-    monkeypatch.setattr(module.Room, "resolve_boom_program",
-                        lambda *a, **k: answer(data={"program_uuid": "a-program"}), raising=False)
+    def meta(store, handle, key):
+        assert fake.hub._in_hub_io.active and store.in_snapshot
+        return {"is_standing": True, "body_path": str(body), "body_sha256": digest}
+    monkeypatch.setattr(module.Boom, "read_account_meta", meta)
     monkeypatch.setattr(module.Boom, "is_migrated", lambda store: True)
     original = Path.read_bytes
     def read_bytes(path):
@@ -589,14 +599,20 @@ def test_boom_protocol_reads_metadata_under_lock_and_blobs_after_close(fake, tmp
     assert res["data"]["body"] == "A verified standing account.\n" and page["data"]["program"] == "ABC123"
     assert fake.hub.boom_questions("ABC123")["data"]["questions"] == [{"key": "a-question"}]
     assert fake.hub.boom_run("one")["data"]["run_id"] == "one"
-    def meta(store, handle, key):
-        assert fake.hub._in_hub_io.active
-        return {"body_path": str(body), "body_sha256": digest}
-    monkeypatch.setattr(module.Boom, "read_account_meta", meta, raising=False)
     assert fake.hub.boom_answer_meta("ABC123", "standing")["body_path"] == str(body)
-    monkeypatch.delattr(module.Boom, "read_account_meta")
-    assert fake.hub.boom_answer_meta("ABC123", "standing")["data"]["program_uuid"] == "a-program"
     assert all(store.closed for store in fake.opened)
+
+
+@pytest.mark.parametrize("code", ["boom_answer_not_found", "ambiguous_boom_answer_key"])
+def test_boom_metadata_preserves_typed_errors_and_closes_the_reader(fake, monkeypatch, code):
+    from engine.prog.boom import BoomAnswerError
+    def refused(store, handle, key):
+        raise BoomAnswerError(code, "The indexed answer lookup refused.")
+    monkeypatch.setattr(module.Boom, "read_account_meta", refused)
+    with pytest.raises(BoomAnswerError) as caught:
+        fake.hub.boom_answer_meta("ABC123", "missing")
+    assert caught.value.code == code
+    assert fake.opened[-1].closed and not fake.hub._in_hub_io.active
 
 
 def test_view_context_caps_sessions_and_tenures_at_the_named_boundary(fake, monkeypatch):

@@ -389,7 +389,8 @@ def test_w5b2_bridge_verification_is_outside_fake_hub_lock(answer_lab, monkeypat
                     return B.Boom.read_account_meta(snapshot, handle, key)
             finally:
                 held = False
-    monkeypatch.setattr(bridge.pane_room, "open_room", lambda: pytest.fail("injected Hub must own all reads"))
+    monkeypatch.setattr(bridge.pane_room, "open_room", lambda: pytest.fail("injected Hub must own all reads"),
+                        raising=False)
     monkeypatch.setattr(bridge.pane_room, "store_identity", lambda: None)
     original = B.Boom.verify_and_load_answer
     def off_lock(meta):
