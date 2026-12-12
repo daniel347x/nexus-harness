@@ -30,7 +30,8 @@ pace (`buildSeconds`), so the page knows when the next one is due.
 
 Asked with `burn`, a view's answer also carries the subscription burn of its grid (`_burn`): the meter readings the
 5-minute sampler stored in `quota_readings` say how much each subscription's window moved, the ledger's calls say when.
-It reads those two tables and nothing else: no provider, no registry file, no write. Each pill also carries `now`, its
+It reads those two tables and the one provider catalog (`config/allocator-providers.json`: family names, family and
+account display order, never a provider API), and nothing else: no write. Each pill also carries `now`, its
 subscription's meter at the ledger's edge whatever the view's window (`_burn_now`): the line under the pill.
 
 Asked with `gauges` (a window and a bucket, nothing else), the answer is another, smaller one (`_gauges`): the same fold
@@ -50,6 +51,7 @@ import os
 from pathlib import Path
 import sqlite3
 import statistics
+import sys
 import threading
 import time
 import weakref
@@ -240,6 +242,17 @@ class _Lib:
         self.posture, self.usage, self.lines, self.quota = oc_posture, oc_view_usage, usage_db_lines, usage_db_quota
         self.sources = usage_db_sources
         self.rows = dict(oc_stamp.ROWS)
+
+
+def _scripts_modules():
+    """(allocator_providers, usage_db_store) from scripts/: the provider catalog and the ledger's own reader, reached
+    directly so a caller's lib need carry nothing but the posture (the burn layer's minimal contract)."""
+    scripts = str(Path(__file__).resolve().parent.parent / 'scripts')
+    if scripts not in sys.path:
+        sys.path.insert(0, scripts)
+    import allocator_providers
+    import usage_db_store
+    return allocator_providers, usage_db_store
 
 
 def open_ledger(path):
@@ -1055,15 +1068,18 @@ BURN_GONE = 86400            # a window read this much less recently than its ac
 READINGS_OK = ('ok', 'manual')            # a reading that was read; stale, auth_needed, refresh_triggered … were not
 NORMALIZED = 'oc.sh usage --json'         # the source whose stored reading carries a window's whole description
 ENROLLED = 'enrolled'                     # an account origin: the label is a login (Claude, ChatGPT) and never merges
-FAMILY_ORDER = ('claude', 'chatgpt', 'kimi', 'glm', 'grok', 'openrouter', 'ollama', 'go', 'cmdcode', 'opendesign')
-ACCOUNT_ORDER = ('personal', 'work', 'third', 'main', 'default')
-BURN_NAMES = {'go': 'Go'}                 # shorter than the CLI's column name
 
 
 def _burn_meters(conn, lib, lo, hi):
     """Every window and balance with a reading in [lo, hi]: what it is and its readings that were read, oldest first.
-    The description is the newest normalized reading's (a row imported from a meter cache keeps an older shape without
-    seconds, scope or model), else the newest reading's with the length read off the window's name."""
+    What a reading is — its meter kind, window kind, parent window, rollup and budget period — comes from the v6 typed
+    columns; a row written before them (or by an older fixture) is classified once by usage_db_store. No window name is
+    ever sliced. The description is the newest normalized reading's, else the newest reading's."""
+    _allocator_providers, usage_db_store = _scripts_modules()
+    typed = ('meter_kind', 'window_kind', 'parent_window', 'rollup_kind', 'window_scope_model', 'budget_period_kind')
+    columns = {row[1] for row in conn.execute('PRAGMA table_info(quota_readings)')}
+    has_typed = all(name in columns for name in typed)
+    extra = (', ' + ', '.join(typed)) if has_typed else ''
     meters = []
     marks = ', '.join('?' * len(READINGS_OK))
     for provider, account, window, newest in conn.execute(
@@ -1072,18 +1088,25 @@ def _burn_meters(conn, lib, lo, hi):
         if provider is None or account is None or window is None:
             continue
         where, args = 'provider = ? AND account = ? AND window = ? AND observed_at >= ? AND observed_at <= ?', (provider, account, window, lo, hi)
-        row = conn.execute(f'SELECT raw, unit, limit_value FROM quota_readings WHERE {where} AND source = ? '
+        row = conn.execute(f'SELECT raw, unit, limit_value{extra} FROM quota_readings WHERE {where} AND source = ? '
                            'ORDER BY observed_at DESC LIMIT 1', args + (NORMALIZED,)).fetchone()
         normalized = row is not None
         if row is None:
-            row = conn.execute(f'SELECT raw, unit, limit_value FROM quota_readings WHERE {where} '
+            row = conn.execute(f'SELECT raw, unit, limit_value{extra} FROM quota_readings WHERE {where} '
                                'ORDER BY observed_at DESC LIMIT 1', args).fetchone()
         try:
             raw = json.loads(row[0] or '{}')
         except ValueError:
             raw = {}
         raw = raw if isinstance(raw, dict) else {}
-        balance = str(window).startswith('balance:')
+        if has_typed and row[3] is not None:
+            meter_kind, window_kind, parent_window, rollup_kind, window_scope_model, budget_period_kind = row[3:9]
+        else:   # a pre-v6 database, or a row a build wrote before the typed columns: the store classifies it once
+            stored = usage_db_store.classify_quota_window(provider, window, raw)
+            meter_kind, window_kind, parent_window = stored['meter_kind'], stored['window_kind'], stored['parent_window']
+            rollup_kind, window_scope_model = stored['rollup_kind'], stored['window_scope_model']
+            budget_period_kind = stored['budget_period_kind']
+        balance = meter_kind == 'balance'
         what = raw.get('balance' if balance else 'window')
         what, who = what if isinstance(what, dict) else {}, raw.get('account') if isinstance(raw.get('account'), dict) else {}
         data = raw.get('provider_data') if isinstance(raw.get('provider_data'), dict) else {}
@@ -1096,11 +1119,13 @@ def _burn_meters(conn, lib, lo, hi):
                 f'SELECT observed_at, used_percent, resets_at FROM quota_readings WHERE {where} AND used_percent IS NOT NULL '
                 f'AND status IN ({marks}) ORDER BY observed_at', args + READINGS_OK)]
         seconds = what.get('seconds') if type(what.get('seconds')) in (int, float) else None
+        model = what.get('model') if isinstance(what.get('model'), str) and what.get('model') else window_scope_model
         meters.append({
             'provider': str(provider), 'account': str(account), 'window': str(window), 'balance': balance, 'points': points,
             'rank': (normalized, newest), 'label': what.get('label') or str(window), 'kind': what.get('kind'),
-            'model': what.get('model') if isinstance(what.get('model'), str) and what.get('model') else None,
-            'scope': what.get('scope'), 'seconds': seconds or (lib.posture.period_hours(str(window)) or 0) * 3600 or None,
+            'model': model, 'scope': what.get('scope'), 'window_kind': window_kind, 'parent_window': parent_window,
+            'rollup_kind': rollup_kind, 'budget_period_kind': budget_period_kind,
+            'seconds': seconds or (lib.posture.period_hours(str(window)) or 0) * 3600 or None,
             'unit': row[1] or what.get('unit'), 'limit': row[2], 'resolution': what.get('percent_resolution'),
             'estimated': bool(raw.get('estimated')), 'origin': who.get('origin'), 'plan': who.get('plan'),
             'sources': [p for p in (data.get('opencode_providers') or []) if isinstance(p, str)]})
@@ -1140,14 +1165,15 @@ def _burn_accounts(lib, meters):
         else:                                                # two labels of one meter: every reading, the better description
             points = sorted(mine['points'] + m['points'])
             mine.update(m if m['rank'] > mine['rank'] else {}, points=points)
-    posture = lib.posture
+    allocator_providers, _store = _scripts_modules()
+    meter_families, call_families = allocator_providers.meter_families(), allocator_providers.call_families()
     for acct in accounts.values():
         if acct['provider'] == 'ledger':
             acct['providers'] = list(acct['sources'])
-            acct['family'] = next((posture.CALL_FAMILIES[p] for p in acct['providers'] if p in posture.CALL_FAMILIES), acct['account'])
+            acct['family'] = next((call_families[p] for p in acct['providers'] if p in call_families), acct['account'])
         else:
-            acct['family'] = posture.METER_FAMILIES.get(acct['provider']) or acct['provider']
-            acct['providers'] = [p for p, family in posture.CALL_FAMILIES.items() if family == acct['family']]
+            acct['family'] = meter_families.get(acct['provider']) or acct['provider']
+            acct['providers'] = [p for p, family in call_families.items() if family == acct['family']]
     by_family = collections.defaultdict(list)
     for acct in accounts.values():
         by_family[acct['family']].append(acct)
@@ -1171,9 +1197,10 @@ def _burn_accounts(lib, meters):
         for name in [n for n, w in windows.items() if not w['points']]:
             skipped.append({'provider': acct['provider'], 'account': acct['account'], 'window': name, 'why': 'no reading in this span could be read'})
             del windows[name]
-        for name in [n for n, w in windows.items() if w['scope'] == 'product' and ':' in n and n.split(':', 1)[0] in windows]:
+        for name in [n for n, w in windows.items()
+                     if w.get('rollup_kind') == 'product_alias' and w.get('parent_window') and w['parent_window'] in windows]:
             skipped.append({'provider': acct['provider'], 'account': acct['account'], 'window': name,
-                            'why': 'the same meter as ' + name.split(':', 1)[0]})
+                            'why': 'the same meter as ' + windows[name]['parent_window']})
             del windows[name]
         freshest = max((w['points'][-1][0] for w in windows.values()), default=None)
         for name in [n for n, w in windows.items() if freshest - w['points'][-1][0] > BURN_GONE]:
@@ -1195,11 +1222,13 @@ def _burn_accounts(lib, meters):
 
 def _burn_since(conn, lib, families, before):
     """For families with calls and no reading in the span: when a meter of theirs was last read (None: never)."""
+    allocator_providers, _store = _scripts_modules()
+    meter_families, call_families = allocator_providers.meter_families(), allocator_providers.call_families()
     marks, out = ', '.join('?' * len(READINGS_OK)), {}
     for provider, account in conn.execute('SELECT DISTINCT provider, account FROM quota_readings').fetchall():
         if provider is None or account is None:
             continue
-        family = lib.posture.METER_FAMILIES.get(provider) or provider
+        family = meter_families.get(provider) or provider
         if provider == 'ledger':
             row = conn.execute('SELECT raw FROM quota_readings WHERE provider = ? AND account = ? ORDER BY observed_at DESC LIMIT 1',
                                (provider, account)).fetchone()
@@ -1207,7 +1236,7 @@ def _burn_since(conn, lib, families, before):
                 sources = ((json.loads(row[0] or '{}').get('provider_data') or {}).get('opencode_providers') or []) if row else []
             except (ValueError, AttributeError):
                 sources = []
-            family = next((lib.posture.CALL_FAMILIES[p] for p in sources if p in lib.posture.CALL_FAMILIES), account)
+            family = next((call_families[p] for p in sources if p in call_families), account)
         if family not in families:
             continue
         last = conn.execute(f'SELECT max(observed_at) FROM quota_readings WHERE provider = ? AND account = ? AND observed_at < ? '
@@ -1282,10 +1311,10 @@ def _burn_spread(points, steps, values, trips, grid, resolution, segments):
     return periods, {'step': smallest, 'rate': rate, 'pending': pending, 'moves': moves}
 
 
-def _burn_newest(conn, provider, labels, window, edge):
+def _burn_newest(conn, provider, labels, window, edge, *, is_balance=False):
     """One window's (or balance's) newest reading that was read at or before `edge`, under any of its account's labels,
     however old: (moment, percent used or dollars left, reset time) or None. One step back on the window's own index."""
-    marks, column = ', '.join('?' * len(READINGS_OK)), 'remaining' if window.startswith('balance:') else 'used_percent'
+    marks, column = ', '.join('?' * len(READINGS_OK)), 'remaining' if is_balance else 'used_percent'
     best = None
     for label in sorted(labels):
         row = conn.execute(
@@ -1343,8 +1372,9 @@ def _burn_now(conn, lib, cache, tables, pills, sources, hi, asof):
         if twin is not None and read(twin):
             pill['now'] = twin['now']
         elif pill['windows'] or pill.get('balance'):             # not read in the edge's day: when it last was
-            found = {name: _burn_newest(conn, provider, labels, window, asof)
-                     for (key, name), (provider, labels, window) in sources.items() if key == pill['key']} if metered else {}
+            found = {name: _burn_newest(conn, provider, labels, window, asof, is_balance=is_balance)
+                     for (key, name), (provider, labels, window, is_balance) in sources.items()
+                     if key == pill['key']} if metered else {}
             pill['now'] = _now_of(pill, asof, stale_after, found)
         elif twin is not None:                                   # calls and no meter, then and now
             pill['now'] = twin['now']
@@ -1358,7 +1388,7 @@ def _burn_now(conn, lib, cache, tables, pills, sources, hi, asof):
 #   id=opc-pane@_burn,
 #   slice_labels=opc-pane,opc-usage-store,opc-provider-billing,
 #   kind=ast,
-#   comment=The subscription-burn layer of one Tokens view (the answer's burn, asked with burn true): one pill per thing that can be burned through, each account its own and a model-scoped window (Fable's weekly) a pill of its own, with the meter's own movement placed in time by the ledger's calls. Reads the meter readings stored in quota_readings from a day before the view's grid up to min(the window's end, asOf) and one pass over the calls (value per start step by provider, billing account and model), then spreads each window's movement between two differing readings over that subscription's calls by value (_burn_spread; periods by usage_db_quota._segments; a gap with no call of ours is outside the ledger; calls since the newest movement are provisional, capped at one meter step, or pending without a rate). Cells are 15 min up to 8 days, 1 h up to 45, 6 h beyond, on New York's grid, listed per reset period with what was used at its start and its recorded reset time, so the page judges any granularity without asking again (tokens-core.js burnJudge). A cash balance is cells of dollars, a family with calls and no reading a pill with noMeter and list-price dollars only; a provider with one subscription gives it all its calls, a login (an enrolled account) only those carrying its label, and calls no login's label holds are listed unmatched, never given to a pill. Every pill also carries now, its subscription's meter at the ledger's edge (burn.edge) whatever window the view shows, for the line under the pill (_burn_now: its windows or cash balance as read in the day before the edge, else since, when a meter of it was last read; a view that ends at the edge has it in its own newest readings, an earlier view takes it from the pills of a view ending at the edge, or looks its own windows' newest readings up to the edge). Never a reading after asOf or the edge, never a write. Kept in Cache.burns while the build stands.,
+#   comment=The subscription-burn layer of one Tokens view (the answer's burn, asked with burn true): one pill per thing that can be burned through, each account its own and a model-scoped window (Fable's weekly) a pill of its own, with the meter's own movement placed in time by the ledger's calls. Reads the meter readings stored in quota_readings from a day before the view's grid up to min(the window's end, asOf), each one's meter kind, window kind, parent window, rollup and budget period taken from the v6 typed columns (an untyped pre-v6 row classified once by usage_db_store.classify_quota_window, never a sliced window name), and one pass over the calls (value per start step by provider, billing account and model), then spreads each window's movement between two differing readings over that subscription's calls by value (_burn_spread; periods by usage_db_quota._segments; a gap with no call of ours is outside the ledger; calls since the newest movement are provisional, capped at one meter step, or pending without a rate). Cells are 15 min up to 8 days, 1 h up to 45, 6 h beyond, on New York's grid, listed per reset period with what was used at its start and its recorded reset time, so the page judges any granularity without asking again (tokens-core.js burnJudge). A cash balance is cells of dollars, a family with calls and no reading a pill with noMeter and list-price dollars only; a provider with one subscription gives it all its calls, a login (an enrolled account) only those carrying its label, and calls no login's label holds are listed unmatched, never given to a pill. Each pill's name, family and account order come from the one provider catalog (allocator_providers.subscription_family_display / account_display_order), never a hardcoded table. Every pill also carries now, its subscription's meter at the ledger's edge (burn.edge) whatever window the view shows, for the line under the pill (_burn_now: its windows or cash balance as read in the day before the edge, else since, when a meter of it was last read; a view that ends at the edge has it in its own newest readings, an earlier view takes it from the pills of a view ending at the edge, or looks its own windows' newest readings up to the edge). Never a reading after asOf or the edge, never a write. Kept in Cache.burns while the build stands.,
 # ]
 def _burn(conn, lib, cache, tables, grid, t, asof):
     """The view's subscription burn for its grid (t0, bucket seconds, count) ending at t; see the beacon above."""
@@ -1374,6 +1404,10 @@ def _burn(conn, lib, cache, tables, grid, t, asof):
         cache.burns.move_to_end(key)
         return kept
     posture, families = lib.posture, lib.usage.FAMILY_NAMES
+    allocator_providers, _store = _scripts_modules()
+    fam_display = allocator_providers.subscription_family_display()
+    family_order = tuple(fam_display)
+    account_order = allocator_providers.account_display_order()
     count = max(lead + 1, math.ceil((t - origin) / cell))
     meters = _burn_meters(conn, lib, origin, hi) if 'quota_readings' in tables else []
     accounts, merged, skipped = _burn_accounts(lib, meters)
@@ -1442,11 +1476,12 @@ def _burn(conn, lib, cache, tables, grid, t, asof):
         return [[index, round(value, 4)] for index, value in sorted(usd.items())]
 
     def source(acct, w):                                             # where a window's readings are stored: _burn_now's look-up
-        return w['provider'], (acct['labels'] if w['provider'] == acct['provider'] else {w['account']}), w['window']
+        return (w['provider'], (acct['labels'] if w['provider'] == acct['provider'] else {w['account']}),
+                w['window'], bool(w['balance']))
     pills, sources = [], {}
     for acct in accounts:
         family, named = acct['family'], several[acct['family']] > 1 or acct['origin'] == ENROLLED
-        title = BURN_NAMES.get(family) or families.get(family) or family.removeprefix('provider:')
+        title = (fam_display.get(family) or {}).get('short_name') or families.get(family) or family.removeprefix('provider:')
         base = {'key': family + (':' + acct['account'] if named else ''), 'family': family, 'account': acct['account'],
                 'labels': sorted(acct['labels']), 'name': title + (' ' + acct['account'] if named else ''), 'model': None,
                 'plan': acct['plan'], 'trips': acct['trips'], 'unpriced': acct['unpriced'], 'windows': []}
@@ -1471,7 +1506,8 @@ def _burn(conn, lib, cache, tables, grid, t, asof):
             w = acct['balance']
             newest, body = window(acct, w, 2)
             sources[base['key'], w['window']] = source(acct, w)
-            base['balance'] = {'id': w['window'].split(':', 1)[1], 'label': w['label'], 'kind': w['kind'], 'unit': 'usd',
+            base['balance'] = {'id': w.get('window_kind') or w['window'].partition(':')[2] or w['window'],
+                               'label': w['label'], 'kind': w['kind'], 'unit': 'usd',
                                'reading': {'at': newest[0], 'remaining': -newest[1], 'stale': hi - newest[0] > stale_after}, **body}
         for pill in groups.values():
             if pill['windows'] and all(w['reading']['stale'] for w in pill['windows']) and not pill['model']:
@@ -1482,14 +1518,16 @@ def _burn(conn, lib, cache, tables, grid, t, asof):
         since = _burn_since(conn, lib, set(loose), origin) if 'quota_readings' in tables else {}
         for family, slot in loose.items():
             pills.append({'key': family, 'family': family, 'account': None, 'labels': [], 'model': None, 'plan': None,
-                          'name': BURN_NAMES.get(family) or families.get(family) or family.removeprefix('provider:'),
+                          'name': (fam_display.get(family) or {}).get('short_name') or families.get(family)
+                                  or family.removeprefix('provider:'),
                           'trips': slot['trips'], 'unpriced': slot['unpriced'], 'windows': [],
                           'noMeter': {'since': since.get(family)}, 'usd': cells(slot['usd'])})
 
     def place(pill):
         family, account = pill['family'], pill['account'] or ''
-        return (FAMILY_ORDER.index(family) if family in FAMILY_ORDER else len(FAMILY_ORDER), family,
-                ACCOUNT_ORDER.index(account) if account in ACCOUNT_ORDER else len(ACCOUNT_ORDER), account, pill['model'] or '')
+        return (family_order.index(family) if family in family_order else len(family_order), family,
+                account_order.index(account) if account in account_order else len(account_order), account,
+                pill['model'] or '')
     pills.sort(key=place)
     _burn_now(conn, lib, cache, tables, pills, sources, hi, asof)    # each pill's meter at the ledger's edge, whatever the view
     burn = {'asOf': hi, 'edge': hi if asof is None else asof, 'cell': cell, 'step': step, 't0': origin, 'count': count, 'lead': lead, 'offset': off,
@@ -1670,7 +1708,8 @@ def _rates_for(conn, lib, cache, t, families):
     fn = lib.usage.point_rates
     is_default = getattr(fn, '__module__', None) == 'oc_view_usage' and getattr(fn, '__qualname__', None) == 'point_rates'
     prev_asked = entry[0] if entry is not None else frozenset()
-    ask_families = families | prev_asked | (set(FAMILY_ORDER) if is_default else set())
+    allocator_providers, _store = _scripts_modules()
+    ask_families = families | prev_asked | (set(allocator_providers.subscription_family_display()) if is_default else set())
     got = fn(conn, t, ask_families)
     cache.rates[t] = (frozenset(ask_families), got)
     return {f: got[f] for f in families if f in got}

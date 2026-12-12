@@ -1,0 +1,57 @@
+# What `scripts/oc_telemetry.py` calls a path: the two TOML files replace the retired `TEST_PATH_RX`,
+# `SCRATCH_PATH_RX`, `PRODUCT_EXT_RX`, `SHELL_PATH_TOKEN_RX`, `DOC_RX` and `SRC_EXT` regexes. One loader reads this
+# file with the stdlib `tomllib`, validates it fail-closed and compiles the matchers beside it; a missing or
+# malformed file is an error, never a silent fallback.
+schema_version = 1
+
+# A scratch path: the prefixes below, matched at the start or (for the slashed ones) anywhere in the path.
+scratch_prefixes = [
+  "/tmp/",
+  "/mnt/c/tmp/",
+  "~/.cache/",
+  ".cache/",
+  "/oc-scratch/",
+  "/.local/share/opencode/tool-output/",
+  "/quick-worker/",
+]
+
+# The umbrellas under which a checkout's neighboring output is still scratch (the repository's own scratch roots
+# are joined to these by the loader).
+ambient_scratch_roots = ["/tmp", "/mnt/c/tmp"]
+
+# A test-side path: a directory named below anywhere in the path, a file starting with a test prefix and ending
+# `.py`, a file whose name is one of the exact names, or a file ending with one of the suffixes.
+test_dir_names = ["test", "tests", "__tests__", "spec", "specs", "fixture", "fixtures", "receipt", "receipts"]
+test_file_prefixes = ["test_"]
+test_file_suffixes = [
+  "_test.py",
+  "_test.go",
+  ".test.js",
+  ".test.cjs",
+  ".test.mjs",
+  ".test.ts",
+  ".test.tsx",
+  ".test.jsx",
+  ".spec.js",
+  ".spec.cjs",
+  ".spec.mjs",
+  ".spec.ts",
+  ".spec.tsx",
+  ".spec.jsx",
+]
+test_exact_names = ["conftest.py", "run_tests.py", "run_tests.sh"]
+
+# Documentation is not a source read.
+doc_dir_names = ["doc", "docs"]
+doc_extensions = [".md", ".txt", ".rst"]
+
+# Everything a checkout's source can be written in, and the executable/text subset a shell command's path tokens
+# can name.
+source_extensions = [
+  ".py", ".pyi", ".js", ".mjs", ".cjs", ".ts", ".tsx", ".jsx", ".vue", ".sh", ".ps1", ".sql", ".json",
+  ".jsonl", ".toml", ".yaml", ".yml", ".css", ".html", ".ini", ".cfg", ".lock",
+]
+code_extensions = [
+  ".py", ".pyi", ".js", ".mjs", ".cjs", ".ts", ".tsx", ".jsx", ".vue", ".sh", ".ps1", ".sql", ".css", ".html",
+  ".toml", ".yaml", ".yml", ".json",
+]

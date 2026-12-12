@@ -5,15 +5,18 @@ full original), its OpenCode messages (the live database, the API, or a full ori
 ledger writes them as rows, History keeps the same rows in its `facts` side table, and `rows_from_facts` turns that
 copy back into ledger rows with no transcript at all.
 
-- **Kinds** come from the send stamp (`oc_stamp.read_send_stamp`: a Claude host receipt's `stamp`, an OpenCode
-  message's `metadata.stamp`), else a host receipt fact (`recovery_id`), else the runtime (a Claude task notification,
-  an OpenCode synthetic notice), else today's wording (the label grammar of oc_steer and oc_ask, lifted from leg 3's
-  legs_wakes.py). `kind_source` says which.
+- **Kinds** come from the host receipt's promoted mail columns (`mail_kind`, `mail_origin`, `author_kind`, mail_id), else
+  the send stamp (`oc_stamp.read_send_stamp`: a Claude host receipt's `stamp`, an OpenCode message's
+  `metadata.stamp`), else a host receipt fact (`stamp_row`, `recovery_id`), else the runtime (a Claude task
+  notification, an OpenCode synthetic notice), else today's wording (the label grammar of oc_steer and oc_ask, lifted
+  from leg 3's legs_wakes.py). `kind_source` says which. Once the message store has flipped live
+  (`engine.sqlite3:msg_counters`, `cutover_state='live'` with `cutover_flipped_at` in epoch seconds), a live turn at or
+  after the flip takes its kind from structure alone: no wording is read for it.
 - **Legs** are drawn exactly as `calls.segment_id` draws them (oc_telemetry `own_steps` + `segment_bounds` over the
   same steps), united with stamped `launch` / `follow-up` turns; `leg_check` flags a start only one side marks.
 - **Tool calls** keep the whole input (a shell command whole; any other string value over INPUT_STRING_CAP
-  characters keeps its head and tail), start and end, the background run id and its completion notice, the tt0.4
-  class (TOOLTIME_RULES[TT_VERSION], `usage_db_tooltime_tt04.yaml`), what a wait waits on (`waits_of`, WAITS_VERSION),
+  characters keeps its head and tail), start and end, the background run id and its completion notice, the class
+  (`ToolClasses`, `config/tool_taxonomy.toml`, TT_VERSION), what a wait waits on (`waits_of`, WAITS_VERSION),
   edited paths and exit status.
 
 Nothing refuses: an unknown or missing value is stored as given and counted in `warnings`. Times: the ledger stores
@@ -26,10 +29,12 @@ from collections import Counter
 from contextlib import closing
 from datetime import datetime
 import json
+import os
 from pathlib import Path
 import re
 import sqlite3
 import time
+import tomllib
 
 from oc_claude_view import queued_message
 from oc_telemetry import FOLLOWUP_RX, HEREDOC_RX, own_steps, result_text, segment_bounds
@@ -43,10 +48,13 @@ except ImportError:  # pragma: no cover - only before oc_stamp.py lands
     oc_stamp = None
 
 FACTS_VERSION = 1
-# The tool-time class rules, each a vendored file loaded by name; TT_VERSION names the current one (the ONE place
-# to swap rules: add the new file here, point TT_VERSION at it; the next builds re-class stored rows, see reclass).
-TOOLTIME_RULES = {"tt0.4": "usage_db_tooltime_tt04.yaml", "tt0.5": "usage_db_tooltime_tt05.yaml"}
-TT_VERSION = "tt0.5"
+# The tool-time class rules, one TOML file read with the stdlib (no PyYAML, no second path): TT_VERSION names the
+# rules that classed a row; swap `rules_version` here and the next builds re-class stored rows (see reclass).
+TOOL_TAXONOMY_PATH = Path(__file__).resolve().parent.parent / "config" / "tool_taxonomy.toml"
+TT_VERSION = "tt0.6"
+# The keys ToolClasses refuses to run without: a malformed taxonomy is an error, never a silent fallback.
+TOOL_TAXONOMY_KEYS = ("shell_tools", "classes", "prefix_strip", "link_classes")
+_UNSET = object()   # ingest_turns' "read the flip from engine.sqlite3 yourself" marker
 # What a wait waits on (waits_on): its own derivation, versioned like the class; bump it when waits_of changes and
 # the next builds (or `usage_db reclass`) re-derive every stored row from its stored input.
 WAITS_VERSION = "w1"
@@ -91,33 +99,52 @@ def ensure_tables(db):
 
 # ------------------------------------------------------------------------------------------------ tool classes
 
+
+def _load_tool_taxonomy(path: Path | None = None) -> dict:
+    """The tool-time taxonomy (`config/tool_taxonomy.toml` unless `path`), validated fail-closed: schema version 1, a
+    rules version, its classes and strip patterns, and no retired `cli_event_classes`. Never a fallback file."""
+    source = Path(path) if path is not None else TOOL_TAXONOMY_PATH
+    rules = tomllib.loads(source.read_text(encoding="utf-8"))
+    problems = []
+    if rules.get("schema_version") != 1:
+        problems.append(f"{source}: schema_version is not 1")
+    if not str(rules.get("rules_version") or "").strip():
+        problems.append(f"{source}: no rules_version")
+    if "cli_event_classes" in rules:
+        problems.append(f"{source}: cli_event_classes is retired (PB-Q3)")
+    problems += [f"{source}: missing {key}" for key in TOOL_TAXONOMY_KEYS if not rules.get(key)]
+    if problems:
+        raise ValueError("; ".join(problems))
+    return rules
+
+
 # @beacon[
 #   id=usage-db-turns@ToolClasses,
 #   slice_labels=opc-basic,opc-usage-store,
 #   kind=ast,
-#   comment=Loads versioned tool-time YAML rules (usage_db_tooltime_tt04/05.yaml via PyYAML) and classifies stored tool calls including tt0.5 waiting splits.,
+#   comment=Loads the one tool-time taxonomy (config/tool_taxonomy.toml, tt0.6) with the stdlib tomllib and classifies stored tool calls in array order, splitting a wait into waiting_agent and a process wait linked to the work its own text names.,
 # ]
 class ToolClasses:
-    """One rules version by name. tt0.4: tt0.3's classes in priority order (first match wins); a shell command tt0.3
-    leaves in `other` is tried again with its wrappers stripped, then on tt0.4's own additions (leg 5's `v4`).
-    tt0.5 (a file with `tt05_waiting_split`): tt0.4's `waiting` split per row (`_split`, leg 6's `split_wait`)."""
+    """One rules version by name, read from the taxonomy TOML. Classes are tried in array order (first match wins); a
+    shell command the first pass leaves in `other` is tried again with its wrappers stripped, then on the class's own
+    `extra_shell` patterns. `waiting` splits per row into waiting_agent (idle) and a process wait classed by what its
+    own text runs."""
 
-    def __init__(self, version=TT_VERSION):
-        import yaml
-        self.version = version
-        rules = yaml.safe_load(Path(__file__).with_name(TOOLTIME_RULES[version]).read_text(encoding="utf-8"))
+    def __init__(self, version=TT_VERSION, *, path: Path | None = None):
+        rules = _load_tool_taxonomy(path)
+        self.version = version or rules["rules_version"]
         self.shell_tools = set(rules["shell_tools"])
         self.classes = [(c["id"], set(c.get("tools") or ()), [re.compile(p) for p in c.get("tool_patterns") or ()],
                          [re.compile(p, re.I) for p in c.get("shell") or ()]) for c in rules["classes"]]
-        self.added = [(c["id"], [re.compile(p, re.I | re.S) for p in c.get("tt04_shell") or ()]) for c in rules["classes"]]
-        self.strip = [re.compile(p, re.I | re.S) for p in rules.get("tt04_prefix_strip") or ()]
-        # tt0.5: `waiting` splits into waiting_agent (idle) and a process wait classed by what its own text runs.
-        split = rules.get("tt05_waiting_split") or {}
+        self.added = [(c["id"], [re.compile(p, re.I | re.S) for p in c.get("extra_shell") or ()]) for c in rules["classes"]]
+        self.strip = [re.compile(p, re.I | re.S) for p in rules.get("prefix_strip") or ()]
+        # `waiting` splits into waiting_agent (idle) and a process wait classed by what its own text runs.
+        split = rules.get("waiting_split") or {}
         self.process = [re.compile(p, re.I | re.S) for p in (split.get("process") or {}).values()]
         self.watch = re.compile(split["watch_script"], re.I) if split.get("watch_script") else None
         self.names_session = re.compile(split["names_a_session"]) if split.get("names_a_session") else None
         self.agent_tools = set(split.get("agent_tools") or ())
-        self.link = [cid for cid in rules.get("tt05_link_classes") or () if any(c[0] == cid for c in self.classes)]
+        self.link = [cid for cid in rules.get("link_classes") or () if any(c[0] == cid for c in self.classes)]
 
     def _tt03(self, name, cmd):
         shell = name in self.shell_tools
@@ -129,12 +156,13 @@ class ToolClasses:
         return "other"
 
     def classify(self, name, cmd):
-        tt04 = self._tt04(name or "", cmd or "")
-        return self._split(name or "", cmd or "") if tt04 == "waiting" and self.process else tt04
+        found = self._tt04(name or "", cmd or "")
+        return self._split(name or "", cmd or "") if found == "waiting" and self.process else found
 
     def _split(self, name, cmd):
-        """tt0.5's waiting split, per row: an agent wait is `waiting_agent`; a process wait takes the work class its
-        own text names (tt05_link_classes), else `waiting_process` (tt05_link's cross-row links are a reader's join)."""
+        """The waiting split, per row: an agent wait is `waiting_agent`; a process wait takes the work class its own
+        text names (`link_classes`), else `waiting_process` (the cross-row links of a polled task or a shared directory
+        are a reader's join, never a row's class)."""
         if name in self.agent_tools or name not in self.shell_tools:
             return "waiting_agent"
         process = any(p.search(cmd) for p in self.process) or (
@@ -220,7 +248,7 @@ def _ssh_host(rest):
 def waits_of(tool, stored_input):
     """(waits_on_kind, waits_on) for one stored tool call, or (None, None): what the command itself names as the thing
     it waits on (a session id, a pid, a polled marker path, a tmux target, an ssh host), in that order of precedence.
-    A pure function of the stored row: shell commands only, wrappers stripped as tt0.4 strips them, heredoc bodies
+    A pure function of the stored row: shell commands only, wrappers stripped as `prefix_strip` names them, heredoc bodies
     ignored; nothing is inferred beyond the command's own words (a bare sleep names nothing)."""
     if tool not in tool_classes().shell_tools:
         return None, None
@@ -586,9 +614,11 @@ def launch_stamp(source, warnings=None):
     return stamp
 
 
-def build_facts(items, *, session, receipts=None, manager=False, launch=None):
+def build_facts(items, *, session, receipts=None, manager=False, launch=None, source="live", cutover_flipped_at=None):
     """The rows of one session from its parsed items. `session` is the dict oc_telemetry.own_steps reads (sid,
-    record, created, kind, forked_from); `receipts` maps a Claude input id to its host receipt body."""
+    record, created, kind, forked_from); `receipts` maps a Claude input id to its host receipt facts. `source` is the
+    ledger's own name for where they come from ("live", "original", "history"); `cutover_flipped_at` (epoch seconds)
+    is the message store's flip, past which a live turn's kind is structural and no wording is read."""
     steps, turns, calls, notices = items
     warnings, receipts = Counter(), receipts or {}
     owned = own_steps(session, steps) if steps else []
@@ -602,7 +632,18 @@ def build_facts(items, *, session, receipts=None, manager=False, launch=None):
         stamp = _send_stamp(t.get("message") if t.get("message") is not None else receipt, warnings)
         row = {"ordinal": ordinal, "pos": pos, "at": t["at"], "input_id": t["input_id"],
                "absorbed": "first" if ordinal == 0 else t["absorbed"], "stamp_row": None}
-        if stamp:
+        # Past the live flip (production units: msg_counters.value in epoch seconds, a fact's at in milliseconds) the
+        # runtime's own structure says what a turn was; no prose is read for it.
+        post_cutover = (source == "live" and cutover_flipped_at is not None
+                        and isinstance(t["at"], (int, float)) and not isinstance(t["at"], bool)
+                        and t["at"] >= int(cutover_flipped_at) * 1000)
+        if isinstance(receipt, dict) and receipt.get("mail_id") is not None:
+            kind = receipt.get("mail_kind") or "steer"
+            row.update(kind=kind, kind_source="mail", sender=receipt.get("mail_origin"),
+                       sender_kind=receipt.get("author_kind"), stamp_row=receipt.get("stamp_row"))
+            if kind in ("launch", "follow-up"):
+                stamped_starts.add(0 if kind == "launch" else pos)
+        elif stamp:
             session_stamped = True
             kind = stamp["kind"]
             if oc_stamp is not None:
@@ -615,10 +656,23 @@ def build_facts(items, *, session, receipts=None, manager=False, launch=None):
                 row.update(socket=stamp.get("socket"), line=stamp.get("line"))
             if kind in ("launch", "follow-up"):
                 stamped_starts.add(0 if kind == "launch" else pos)
+        elif isinstance(receipt, dict) and receipt.get("stamp_row"):
+            kind = "launch" if ordinal == 0 else ("human" if receipt.get("author_kind") == "human" else "follow-up")
+            row.update(kind=kind, kind_source="host_receipt", sender=receipt.get("mail_origin"),
+                       sender_kind=receipt.get("author_kind"), stamp_row=receipt.get("stamp_row"))
         elif isinstance(receipt, dict) and receipt.get("recovery_id"):
             row.update(kind="recovery", kind_source="receipt", sender="host", sender_kind="host")
         elif t["runtime"]:
             row.update(kind="notice", kind_source="runtime", sender="runtime", sender_kind="runtime")
+        elif post_cutover and ordinal == 0:
+            row.update(kind="launch", kind_source="structural", sender=None, sender_kind=None)
+        elif post_cutover and manager:
+            kind_source = "host_receipt" if isinstance(receipt, dict) and receipt.get("author_kind") == "human" \
+                else "structural"
+            row.update(kind="human", kind_source=kind_source, sender="dan", sender_kind="human")
+        elif post_cutover:
+            row.update(kind="unknown", kind_source="runtime", sender=None, sender_kind=None)
+            warnings["unknown_kind"] += 1
         else:
             kind, sender, sender_kind = wording_kind(t["text"], first=ordinal == 0, manager=manager)
             row.update(kind=kind, kind_source="wording", sender=sender, sender_kind=sender_kind)
@@ -732,28 +786,30 @@ def is_manager(backend, record_or_info):
     return is_manager_session(value)
 
 
-def claude_facts(lines, sid, record=None, receipts=None, *, subagent=False):
+def claude_facts(lines, sid, record=None, receipts=None, *, subagent=False, source="live", cutover_flipped_at=None):
     """Facts of one Claude transcript (an iterable of JSONL lines, live or from a full original)."""
     record = record if isinstance(record, dict) else {}
     items = claude_items(claude_records(lines), subagent=subagent)
     return build_facts(items, session=claude_session(sid, record, subagent=subagent), receipts=receipts,
                        manager=not subagent and is_manager("claude", record),
-                       launch=None if subagent else launch_stamp(record))
+                       launch=None if subagent else launch_stamp(record),
+                       source=source, cutover_flipped_at=cutover_flipped_at)
 
 
-def opencode_facts(sid, info, messages):
+def opencode_facts(sid, info, messages, *, source="live", cutover_flipped_at=None):
     return build_facts(opencode_items(messages), session=opencode_session(sid, info),
-                       manager=is_manager("opencode", info), launch=launch_stamp(info))
+                       manager=is_manager("opencode", info), launch=launch_stamp(info),
+                       source=source, cutover_flipped_at=cutover_flipped_at)
 
 
 # @beacon[
 #   id=usage-db-turns@host_receipts,
 #   slice_labels=opc-basic,opc-usage-store,
 #   kind=ast,
-#   comment=Reads Claude host.sqlite3 receipts read-only (mode=ro, 30s) via json_extract(body, '$.stamp') and '$.recovery_id' for turn classification.,
+#   comment=Reads Claude host.sqlite3 receipts read-only (mode=ro, 30s) through W6-Host-Store's promoted columns — mail_id, mail_kind, mail_origin, author_kind, stamp_row, recovery_id — with no SQL JSON path; a legacy nested send stamp in the body is parsed whole when it is the only place one lives.,
 # ]
 def host_receipts(host_db, natives):
-    """{native uuid: {input id: receipt body}} from the host database, read-only; only the facts the turns read."""
+    """{native uuid: {input id: receipt facts}} from the host database, read-only; only the facts the turns read."""
     found = {}
     natives = sorted({n for n in natives if n})
     if not natives or host_db is None or not Path(host_db).exists():
@@ -762,18 +818,23 @@ def host_receipts(host_db, natives):
         db.execute("PRAGMA query_only=ON")
         for offset in range(0, len(natives), 400):
             chunk = natives[offset:offset + 400]
-            for sid, mid, stamp, recovery in db.execute(
-                    "SELECT sid, mid, json_extract(body,'$.stamp'), json_extract(body,'$.recovery_id') FROM receipts "
-                    "WHERE sid IN (" + ",".join("?" for _ in chunk) + ")", chunk):
-                body = {}
-                if stamp is not None:
+            for sid, mid, mail_id, mail_kind, mail_origin, author_kind, stamp_row, recovery_id, body in db.execute(
+                    "SELECT sid, mid, mail_id, mail_kind, mail_origin, author_kind, stamp_row, recovery_id, body "
+                    "FROM receipts WHERE sid IN (" + ",".join("?" for _ in chunk) + ")", chunk):
+                rec = {}
+                if body:   # a legacy receipt's nested send stamp: read whole, never a SQL JSON path
                     try:
-                        body["stamp"] = json.loads(stamp) if isinstance(stamp, str) else stamp
-                    except ValueError:
-                        body["stamp"] = {"invalid": "unreadable"}
-                if recovery:
-                    body["recovery_id"] = recovery
-                found.setdefault(sid, {})[mid] = body
+                        parsed = json.loads(body)
+                    except (ValueError, TypeError):
+                        parsed = None
+                    if isinstance(parsed, dict) and isinstance(parsed.get("stamp"), dict):
+                        rec["stamp"] = parsed["stamp"]
+                for key, value in (("mail_id", mail_id), ("mail_kind", mail_kind), ("mail_origin", mail_origin),
+                                   ("author_kind", author_kind), ("stamp_row", stamp_row),
+                                   ("recovery_id", recovery_id)):
+                    if value is not None:
+                        rec[key] = value
+                found.setdefault(sid, {})[mid] = rec
     return found
 
 
@@ -852,17 +913,50 @@ def write_rows(db, session_id, facts, source, signature=None):
     return len(turns), len(calls)
 
 
+def _read_cutover_flipped_at():
+    """The live message store's flip, in epoch seconds, from `engine.sqlite3:msg_counters` read strictly read-only;
+    None when the store is missing, not flipped live, or unreadable. `cutover_state`'s `text_value` must be "live" and
+    `cutover_flipped_at`'s `value` an int; the counter's text value is a date, never the unit read here."""
+    folder = os.environ.get("OC_ENGINE_DIR")
+    if folder:
+        path = Path(folder) / "engine.sqlite3"
+    else:
+        try:
+            from engine.store import default_path
+            path = Path(default_path())
+        except Exception:  # noqa: BLE001 - no engine module or no store: the flip is simply unknown
+            return None
+    try:
+        if not path.is_file():
+            return None
+        with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True, timeout=5)) as db:
+            db.execute("PRAGMA query_only=ON")
+            rows = {row[0]: (row[1], row[2]) for row in db.execute(
+                "SELECT key, value, text_value FROM msg_counters "
+                "WHERE key IN ('cutover_state', 'cutover_flipped_at')")}
+    except (sqlite3.Error, OSError):
+        return None
+    if (rows.get("cutover_state") or (None, None))[1] != "live":
+        return None
+    value = (rows.get("cutover_flipped_at") or (None, None))[0]
+    return int(value) if isinstance(value, int) and not isinstance(value, bool) else None
+
+
 # @beacon[
 #   id=usage-db-turns@ingest_turns,
 #   slice_labels=opc-basic,opc-stores,opc-data-map,opc-usage-store,
 #   kind=ast,
-#   comment=Fills turns and tool_calls for changed live sources through write_rows, preserving each session's folded prefix and counting skipped replays. Retains stamp and runtime kinds, leg evidence, split OpenCode parts, tool clocks and classes, wait targets and source signatures; a bad session is counted, never fatal.,
+#   comment=Fills turns and tool_calls for changed live sources through write_rows, preserving each session's folded prefix and counting skipped replays. Reads engine.sqlite3:msg_counters once per pass for the live flip (cutover_state='live', cutover_flipped_at in epoch seconds) and hands it to the live factories, so a post-flip turn is classed structurally; retains stamp and runtime kinds, leg evidence, split OpenCode parts, tool clocks and classes, wait targets and source signatures; a bad session is counted, never fatal.,
 # ]
-def ingest_turns(db, source, records, projects, host_db, since, until, *, everything=False, commit_every=None):
+def ingest_turns(db, source, records, projects, host_db, since, until, *, everything=False, commit_every=None,
+                 cutover_flipped_at=_UNSET):
     """One incremental pass over live sources; `everything` (the backfill) also takes sessions older than the window.
     The caller owns the transaction, unless `commit_every` (the backfill) commits after that many sessions so a
-    long pass never holds the ledger's write lock from the timer's build. Returns counts; warnings summed by name."""
+    long pass never holds the ledger's write lock from the timer's build. Returns counts; warnings summed by name.
+    `cutover_flipped_at` is read once from the live engine store unless the caller supplies it (or None)."""
     ensure_tables(db)
+    if cutover_flipped_at is _UNSET:
+        cutover_flipped_at = _read_cutover_flipped_at()
     started = time.perf_counter()
     skipped_before = fold_skip_counts(db)
     receipt, warnings = Counter(), Counter()
@@ -891,7 +985,8 @@ def ingest_turns(db, source, records, projects, host_db, since, until, *, everyt
     for path, child, native, session_id, signature in todo:
         try:
             with path.open("rb") as stream:
-                facts = claude_facts(stream, session_id, by_native.get(native), receipts.get(native), subagent=child)
+                facts = claude_facts(stream, session_id, by_native.get(native), receipts.get(native), subagent=child,
+                                     source="live", cutover_flipped_at=cutover_flipped_at)
             counted = write_rows(db, session_id, facts, "live", signature)
             receipt["claude_sessions"] += 1
             if commit_every and receipt["claude_sessions"] % commit_every == 0:
@@ -928,7 +1023,7 @@ def ingest_turns(db, source, records, projects, host_db, since, until, *, everyt
                             for mid, typ, tc, data in source.execute(
                                 "SELECT id, type, time_created, data FROM session_message WHERE session_id=? "
                                 "ORDER BY seq, time_created, id", (sid,)))
-                facts = opencode_facts(sid, info, messages)
+                facts = opencode_facts(sid, info, messages, source="live", cutover_flipped_at=cutover_flipped_at)
                 counted = write_rows(db, sid, facts, "live", signature)
                 receipt["opencode_sessions"] += 1
                 if commit_every and receipt["opencode_sessions"] % commit_every == 0:
@@ -978,14 +1073,15 @@ def original_facts(path):
     manifest = data["manifest"]
     if manifest["backend"] == "opencode":
         info = data["info"]
-        return {info["id"]: opencode_facts(info["id"], info, data["messages"])}
+        return {info["id"]: opencode_facts(info["id"], info, data["messages"], source="original", cutover_flipped_at=None)}
     record, out = data["record"], {}
     main = manifest["key"].removeprefix("claude:")
     for name, _witness in data["transcripts"].items():
         parts = name.split("/")
         child = "subagents" in parts
         session_id = main + (f"/agent-{Path(name).stem.removeprefix('agent-')}" if child else "")
-        out[session_id] = claude_facts(data["members"][name].splitlines(), session_id, record, subagent=child)
+        out[session_id] = claude_facts(data["members"][name].splitlines(), session_id, record, subagent=child,
+                                       source="original", cutover_flipped_at=None)
     return out
 
 
@@ -1014,7 +1110,8 @@ def history_facts(con, key, row):
         launch, manager = (None if "/agent-" in sid else launch_stamp(source)), is_manager("claude", source)
     else:
         session, launch, manager = opencode_session(sid, source), launch_stamp(source), is_manager("opencode", source)
-    return build_facts(body_items(backend, body), session=session, manager=manager, launch=launch), "history-body"
+    return build_facts(body_items(backend, body), session=session, manager=manager, launch=launch,
+                       source="history", cutover_flipped_at=None), "history-body"
 
 
 # @beacon[

@@ -64,6 +64,7 @@ from __future__ import annotations
 import argparse
 import ast
 from contextlib import closing, contextmanager
+import functools
 import gzip
 import json
 import os
@@ -75,6 +76,7 @@ import stat
 import statistics
 import sys
 import tempfile
+import tomllib
 import time
 import warnings
 if os.name != "nt":  # Windows CLI entry re-executes in WSL before using the cache.
@@ -358,7 +360,8 @@ def finish_call(c: dict, out: str, ok: bool) -> None:
             # numbered code hits / diff headers, not the output text. Reader/mode checks still happen in shell_kind.
             paths = re.findall(r"(?m)^(?:[^:\n ]+:)?([^:\n]+\.\w+):\d+[:-]", out)
             paths += [b for _a, b in re.findall(r"(?m)^diff --git a/(.+?) b/(.+)$", out)]
-            paths = sorted({p for p in paths if SRC_EXT.search(p) or DOC_RX.search(p)})
+            kinds = _repo_path_kinds()
+            paths = sorted({p for p in paths if kinds["is_source"](p) or kinds["is_doc"](p)})
             if paths:
                 c["shown_paths"] = paths
     if tool == "wf.node" and verb == "read" and out.startswith("[name:"):
@@ -1994,16 +1997,75 @@ def load_steps(inv: Inventory, s: dict, use_cache: bool = True) -> tuple[list[di
 # Checkout-local tmp paths, test receipts, caches and tool-output spills remain scratch. Docs are not source reads.
 
 REPOS = "/mnt/e/__daniel347x/__Dan_Root/__repos/"
-AMBIENT_SCRATCH = ("/tmp", "/mnt/c/tmp", REPOS + "oc-scratch")
+REPO_PATH_KINDS_PATH = Path(__file__).resolve().parent.parent / "config" / "repo_path_kinds.toml"
+REPO_PATH_KIND_KEYS = ("scratch_prefixes", "test_dir_names", "test_file_suffixes", "doc_extensions",
+                       "source_extensions", "code_extensions")
+
+
+def _path_segments(path: str) -> list[str]:
+    return [part.lower() for part in re.split(r"[/\\]", path) if part]
+
+
+@functools.lru_cache(maxsize=4)
+def _repo_path_kinds(path: Path | None = None) -> dict:
+    """The path vocabulary from `config/repo_path_kinds.toml`, validated fail-closed (schema version 1 and every
+    required key), with its matchers compiled once beside it: is_doc, is_source, is_test_path, is_code_path,
+    is_scratch_path, the shell path token regex and the ambient scratch roots. Never a fallback list."""
+    source = Path(path) if path is not None else REPO_PATH_KINDS_PATH
+    rules = tomllib.loads(source.read_text(encoding="utf-8"))
+    problems = [f"{source}: schema_version is not 1"] if rules.get("schema_version") != 1 else []
+    problems += [f"{source}: missing {key}" for key in REPO_PATH_KIND_KEYS if not rules.get(key)]
+    if problems:
+        raise ValueError("; ".join(problems))
+    lowered = lambda values: tuple(str(value).lower() for value in values or ())  # noqa: E731
+    doc_extensions, source_extensions = lowered(rules["doc_extensions"]), lowered(rules["source_extensions"])
+    code_extensions, test_suffixes = lowered(rules["code_extensions"]), lowered(rules["test_file_suffixes"])
+    doc_dirs, test_dirs = lowered(rules.get("doc_dir_names")), lowered(rules["test_dir_names"])
+    test_prefixes = lowered(rules.get("test_file_prefixes"))
+    test_names = set(lowered(rules.get("test_exact_names")))
+    scratch_prefixes = tuple(str(prefix) for prefix in rules["scratch_prefixes"])
+    extensions = "|".join(re.escape(extension.lstrip(".")) for extension in code_extensions)
+    directories = "|".join(re.escape(name) for name in test_dirs)
+    shell_path_token_rx = re.compile(
+        rf"[\w.~/\\-]*[\w-]\.(?:{extensions})\b|[\w.~/\\-]*(?:{directories})/[\w.~/\\-]*", re.I)
+
+    def is_doc(p: str) -> bool:
+        return p.lower().endswith(doc_extensions) or any(part in doc_dirs for part in _path_segments(p))
+
+    def is_source(p: str) -> bool:
+        return p.lower().endswith(source_extensions)
+
+    def is_code_path(p: str) -> bool:
+        return p.lower().endswith(code_extensions)
+
+    def is_test_path(p: str) -> bool:
+        parts = _path_segments(p)
+        if any(part in test_dirs for part in parts):
+            return True
+        name = parts[-1] if parts else ""
+        return (name in test_names
+                or (name.endswith(".py") and any(name.startswith(prefix) for prefix in test_prefixes))
+                or any(name.endswith(suffix) for suffix in test_suffixes))
+
+    def is_scratch_path(p: str) -> bool:
+        # Anchored: a checkout that merely lives under a scratch umbrella (a worktree beside the repositories) is
+        # still a checkout, and its files are that checkout's own.
+        return any(p.startswith(prefix) for prefix in scratch_prefixes)
+
+    ambient = tuple(str(root) for root in rules.get("ambient_scratch_roots") or ())
+    return {"is_doc": is_doc, "is_source": is_source, "is_test_path": is_test_path,
+            "is_code_path": is_code_path, "is_scratch_path": is_scratch_path,
+            "shell_path_token_rx": shell_path_token_rx,
+            "ambient_scratch_roots": ambient + (REPOS + "oc-scratch", REPOS + "quick-worker")}
+
+
+AMBIENT_SCRATCH = _repo_path_kinds()["ambient_scratch_roots"]
 NON_CHECKOUT_RX = re.compile(r"^(/home/[^/]+/(?:\.local/share/opencode/tool-output|\.cache)|/root)(?:/|$)"
                              r"|/tests/\.runs(?:/|$)|\.last_run\.json$|/\.pytest_cache(?:/|$)|/__pycache__(?:/|$)")
 CHECKOUT_TMP_RX = re.compile(r"/tmp(?:/|$)|/tmp_")
 WORKTREE_ROOT_RX = re.compile(
     rf"^(?:(?:/home/[^/]+/|{re.escape(REPOS)})oc-worktrees/[^/]+|/mnt/c/tmp/(?:[^/]+/)*?wt)(?=/|$)"
 )
-DOC_RX = re.compile(r"(\.md|\.txt|\.rst)$|/docs?(?:/|$)", re.I)
-SRC_EXT = re.compile(r"\.(py|pyi|js|mjs|cjs|ts|tsx|jsx|vue|sh|ps1|sql|json|jsonl|toml|ya?ml|css|html|ini|cfg|lock)$",
-                      re.I)
 
 
 def job_path(path: str, cwd: str = "") -> str:
@@ -2061,7 +2123,7 @@ class CheckoutPaths:
 #   id=oc-telemetry@path_kind,
 #   slice_labels=opc-basic,opc-usage-store,
 #   kind=ast,
-#   comment=Classifies a path as repo-src, repo-doc, scratch, or other against checkouts using hardcoded path and doc regexes.,
+#   comment=Classifies a path as repo-src, repo-doc, scratch, or other against checkouts, reading the doc/source vocabulary from config/repo_path_kinds.toml through the one cached loader (a root-level tmp path stays scratch, a checkout's docs are not source reads).,
 # ]
 def path_kind(path: str, checkouts: CheckoutPaths | None = None) -> str:
     """repo-src | repo-doc | scratch | other, including Git checkouts outside the primary repository prefix."""
@@ -2081,7 +2143,7 @@ def path_kind(path: str, checkouts: CheckoutPaths | None = None) -> str:
         relative = p[len(root):]
         if CHECKOUT_TMP_RX.search(relative):
             return "scratch"
-        return "repo-doc" if DOC_RX.search(relative) else "repo-src"
+        return "repo-doc" if _repo_path_kinds()["is_doc"](relative) else "repo-src"
     return "scratch" if ambient_scratch or "/tmp/" in p else "other"
 
 
@@ -2308,7 +2370,8 @@ def python_source_read(script: str, resolve, kind_of=path_kind) -> tuple[str, st
                 return {resolve(".")}, set()
             if name in ("read_text", "read", "readlines"):
                 paths = receiver[0]
-                src = {resolved for p in paths if SRC_EXT.search(p) and kind_of(resolved := resolve(p)) == "repo-src"}
+                src = {resolved for p in paths if _repo_path_kinds()["is_source"](p)
+                       and kind_of(resolved := resolve(p)) == "repo-src"}
                 return set(), src or ({"?"} if not paths else set())
             if name in ("len", "hash", "sum", "any", "all", "index", "rindex", "find", "rfind", "count") or name.startswith(("sha", "md5")) \
                     or name in ("digest", "hexdigest", "stat", "exists", "parse"):
@@ -2401,10 +2464,10 @@ def shell_source_read(commands: list[list[str]], resolve, shown_paths: tuple[str
             if name == "show" and ":" in arg and not re.match(r"^[A-Za-z]:[/\\]", arg):
                 arg = arg.split(":", 1)[1]  # git show REV:path
             p = local_resolve(arg)
-            if kind_of(p) == "repo-src" and SRC_EXT.search(p):
+            if kind_of(p) == "repo-src" and _repo_path_kinds()["is_source"](p):
                 return "src-read?", f"shell read {p[-60:]}"
         if name in ("grep", "rg") and not shown_paths and any(
-                kind_of(local_resolve(p)) == "repo-src" and not SRC_EXT.search(p) for p in candidates):
+                kind_of(local_resolve(p)) == "repo-src" and not _repo_path_kinds()["is_source"](p) for p in candidates):
             uncertain = "src-read-unknown", "shell content search has no observed or explicit source-file path"
     return uncertain
 
@@ -2524,7 +2587,8 @@ def base_category(c: dict, checkouts=None, cwd: str = "") -> tuple[str, str]:
             return "probe", "no source contents (failed/empty read or names only)"
         path = job_path(c.get("path", "") or ("." if tool == "grep" else ""), wd)
         k = path_kind(path, checkouts)
-        if tool in ("read", "view") and k == "repo-src" and c.get("read_result") != "content" and not SRC_EXT.search(path):
+        if tool in ("read", "view") and k == "repo-src" and c.get("read_result") != "content" \
+                and not _repo_path_kinds()["is_source"](path):
             return "probe", "directory or unrecognised file type (no source-content evidence)"
         return {"repo-src": ("src-read", path[-60:]), "repo-doc": ("doc-read", path[-60:]),
                 "scratch": ("scratch", "")}.get(k, ("other", path[-60:]))
@@ -3583,14 +3647,7 @@ def helper_wait_kind(cmd: str) -> str:
 
 
 EXTRA_RUNNERS = {"run_tests.sh", "run_browser_checks.py", "playwright", "jest", "vitest"}
-# Test-side paths: a test/spec/fixture/receipt directory, a test_* or *_test file, *.test.* / *.spec.*, conftest.
-TEST_PATH_RX = re.compile(r"(?:^|[/\\])(?:tests?|__tests__|specs?|fixtures?|receipts?)(?:[/\\]|$)"
-                          r"|(?:^|[/\\])(?:test_[^/\\]*|conftest)\.py$|_test\.(?:py|go)$"
-                          r"|\.(?:test|spec)\.[cm]?[jt]sx?$|(?:^|[/\\])run_tests\.(?:py|sh)$", re.I)
-PRODUCT_EXT_RX = re.compile(r"\.(?:py|pyi|js|mjs|cjs|ts|tsx|jsx|vue|sh|ps1|sql|css|html|toml|ya?ml|json)$", re.I)
-SHELL_PATH_TOKEN_RX = re.compile(r"[\w.~/\\-]*[\w-]\.(?:py|pyi|js|mjs|cjs|ts|tsx|jsx|vue|sh|sql|css|html|toml|ya?ml|json)\b"
-                                 r"|[\w.~/\\-]*(?:tests?|__tests__|fixtures?|receipts?)/[\w.~/\\-]*", re.I)
-SCRATCH_PATH_RX = re.compile(r"^(?:/tmp/|/mnt/c/tmp/|~?/?\.cache/)|/oc-scratch/|/\.local/share/opencode/tool-output/")
+# Test-side paths, product code and scratch umbrellas: config/repo_path_kinds.toml (see _repo_path_kinds).
 TEST_TITLE_RX = re.compile(r"\b(?:tests?|fixtures?|receipts?|assertions?|checks)\b", re.I)
 MESSAGE_SEND_RX = re.compile(r"oc\.sh\s+(?:steer|ask|handoff)\b|oc_seat\.sh\s+(?:quick|resume|dispatch|fork)\b")
 FIXTURE_PROSE_RX = re.compile(r"\b(?:fixtures?|assertions?)\b", re.I)
@@ -3601,11 +3658,11 @@ HARNESS_SCRIPT_RX = re.compile(r"(?:^|/)(?:oc|oc_seat|oc_map_refresh|oc_self_res
 #   id=oc-telemetry@test_side_of,
 #   slice_labels=opc-basic,opc-usage-store,
 #   kind=ast,
-#   comment=The wall-clock optimizer's blind spot closed: which side of the code one model step worked on, from the paths its tools touched (file tools' paths, shell path tokens except a steer's, ask's or seat start's (whose prose counts only when it negotiates fixtures or assertions) and the harness launchers, a test runner, a Workflowy capture titled as tests/fixtures/receipts) — test, product, mixed, or None. A proxy from tool inputs, not hidden thought; scratch paths are neutral. Summed per session by phase_measure as test_side.,
+#   comment=The wall-clock optimizer's blind spot closed: which side of the code one model step worked on, from the paths its tools touched (file tools' paths, shell path tokens except a steer's, ask's or seat start's (whose prose counts only when it negotiates fixtures or assertions) and the harness launchers, a test runner, a Workflowy capture titled as tests/fixtures/receipts; the path vocabulary is config/repo_path_kinds.toml) — test, product, mixed, or None. A proxy from tool inputs, not hidden thought; scratch paths are neutral. Summed per session by phase_measure as test_side.,
 # ]
 def test_side_of(calls: list[dict]) -> str | None:
     """'test' | 'product' | 'mixed' | None for one step's compact calls (the wall-clock study's proxy, generalized)."""
-    test = product = False
+    kinds, test, product = _repo_path_kinds(), False, False
     for c in calls or []:
         paths = [c.get("path") or ""] + list(c.get("files") or [])
         if c.get("cname") and TEST_TITLE_RX.search(c["cname"]):
@@ -3614,15 +3671,15 @@ def test_side_of(calls: list[dict]) -> str | None:
             cmd = c.get("cmd") or ""
             test = test or bool(c.get("test_work"))
             if not MESSAGE_SEND_RX.search(cmd):   # a steer, ask or seat start sends prose; it works on no file
-                paths += SHELL_PATH_TOKEN_RX.findall(cmd)
+                paths += kinds["shell_path_token_rx"].findall(cmd)
             elif FIXTURE_PROSE_RX.search(cmd):   # but negotiating fixtures and assertions is test work
                 test = True
         for p in paths:
             if not p or HARNESS_SCRIPT_RX.search(p):   # the harness's launchers are run, not worked on
                 continue
-            if TEST_PATH_RX.search(p):
+            if kinds["is_test_path"](p):
                 test = True
-            elif PRODUCT_EXT_RX.search(p) and not SCRATCH_PATH_RX.search(p):
+            elif kinds["is_code_path"](p) and not kinds["is_scratch_path"](p):
                 product = True
     return "mixed" if test and product else "test" if test else "product" if product else None
 
