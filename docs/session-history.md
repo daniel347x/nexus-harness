@@ -116,6 +116,7 @@ bash scripts/oc.sh history prune --dry-run
 bash scripts/oc.sh history prune
 bash scripts/oc.sh history prune --key antigravity:agy-UUID [--now] [--dry-run]
 bash scripts/oc.sh history prune --key antigravity-native:UUID [--now] [--dry-run]
+bash scripts/oc.sh history host-prune [--dry-run] [--wait] [--limit N]
 bash scripts/oc.sh history restore opencode:ses_ID
 bash scripts/oc.sh history restore claude:cc-UUID
 bash scripts/oc.sh history junk
@@ -131,9 +132,15 @@ when its run has failures. Settings problems are reported by `status`, not
 used to refuse work.
 
 `capture` is `archive` with no idle filter: every conversation changed since its
-last capture, open ones included, and nothing else (no seal backfill, image
-export, trim or `last_sweep_at`). It prints one bounded `history capture {…}`
-line. A half-written last line is a recorded skip (`incomplete`) that the next
+last capture, open ones included, with no seal backfill, image export, full
+`history_trim` pass or `last_sweep_at`. When `trim_enabled` is true, after
+releasing the capture lock `capture` runs the bounded, non-blocking
+`history_host_prune` pass (`scripts/history_host_prune.py`) to forget closed,
+compact-History-verified Neon executions (relaxing R2's whole-life hold past
+usage-ingest grace), missing-raw Claude orphans, plain sealed Claude sessions
+and freestanding closed Claude workers/helpers via `Host.forget` /
+`Host.forget_neon` after writing and verifying each full original (never
+touching open sessions). It prints one bounded `history capture {…}` line. A half-written last line is a recorded skip (`incomplete`) that the next
 run takes; the same transcript still torn and unchanged at the next run, or torn
 for an hour, fails the run. A conversation its owner deleted after the run listed
 it (a fresh OpenCode 404, a vanished transcript) is recorded as `gone`. An

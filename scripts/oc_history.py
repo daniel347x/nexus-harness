@@ -1758,6 +1758,12 @@ def archive(con, selection, *, sources=None, telemetry=None, settings=None):
             if wanted and key not in wanted or selection.program and core != selection.program:
                 continue
             report['source_counts']['antigravity'] = report['source_counts'].get('antigravity', 0) + 1
+            if _neon_forgotten(record) is not None and (key in old or not wanted):
+                # Forgotten by Host.forget_neon (completed or still pending): stored events/inputs
+                # are gone and raise event_not_retained; History already holds the permanent copy.
+                report['unchanged'] += 1
+                report.setdefault('source_gone', []).append(key)
+                continue
             try:
                 reduced = sources.antigravity_reduce(record)
                 row['created_at'] = reduced.created_at if reduced.created_at is not None else row['created_at']
@@ -2374,6 +2380,8 @@ def capture_summary(result):
     summary['deferred_ids'] = [_sweep_text(value, SWEEP_ID_JSON_BYTES)
                                for value in result.get('deferred', [])[:SWEEP_DISPLAY_IDS]]
     summary['source_counts'] = {key: _sweep_count(value) for key, value in (result.get('source_counts') or {}).items()}
+    if 'host_prune' in result:
+        summary['host_prune'] = result['host_prune']
     for key in ('failures', 'source_failures'):
         summary[key], summary[key + '_count'] = _sweep_failures(result.get(key, []))
     return summary
@@ -2675,7 +2683,7 @@ def conversation_rows(con, *, sid=None, prefix=False):
 #   kind=ast,
 #   comment=The ONE trim gate: stored_turns preserves V1 row/body/version/codec/hash/shape/count checks, then parse completeness, the freshly recomputed WHOLE live witness and current-grain backup witness/hash; fixed reasons and results remain unchanged.,
 # ]
-def verified(key, *, con=None, settings=None, sources=None, exports=None):
+def verified(key, *, con=None, settings=None, sources=None, exports=None, require_export=True):
     """The §3.9 (ok, reason) gate: validate the whole body and recompute the whole live witness."""
     settings = settings or oc_history_settings.load()
     owned = con is None
@@ -2703,9 +2711,10 @@ def verified(key, *, con=None, settings=None, sources=None, exports=None):
             return False, 'witness-changed'
         if witness != row['witness']:
             return False, 'witness-changed'
-        reason, exported = (exports or ExportIndex(settings)).session(row)
-        if exported != (row['witness'], row['body_sha256']):
-            return False, reason
+        if require_export:
+            reason, exported = (exports or ExportIndex(settings)).session(row)
+            if exported != (row['witness'], row['body_sha256']):
+                return False, reason
         return True, 'ok'
     finally:
         if owned and con is not None:
@@ -3421,6 +3430,12 @@ def parser():
     trim.add_argument('--dry-run', action='store_true', help='report only; JSON beside the archive')
     trim.add_argument('--key', type=_restore_key, help='trim one recorded conversation with the shared rule')
     trim.add_argument('--now', action='store_true', help='with --key, set aside age only; every other hold remains')
+    hprune = verbs.add_parser('host-prune', help='prune closed, History-verified host sessions (Neon agy_records and Claude orphan/sealed/free events) via Host.forget')
+    hprune.add_argument('--dry-run', action='store_true', help='report candidates and holds without writing originals or calling Host.forget')
+    hprune.add_argument('--wait', action='store_true', help='wait for the host background deleter to finish and stamp pruned_at')
+    hprune.add_argument('--limit', type=int, default=None, help='maximum sessions to admit in this run')
+    hprune.add_argument('--neon-grace-minutes', type=float, default=30.0, help='minimum minutes past close for Neon workers (usage-ingest buffer)')
+    hprune.add_argument('--claude-free-grace-minutes', type=float, default=60.0, help='minimum minutes past close for freestanding Claude workers/helpers')
     copies = verbs.add_parser('facts', help='one-off: the compact copy for sessions archived without one')
     copies.add_argument('--backfill', action='store_true', required=True)
     copies.add_argument('--limit', type=int, help='at most this many sessions in this run')
@@ -3448,6 +3463,35 @@ def main(argv=None):
     settings = oc_history_settings.load()
     if args.verb == 'junk':
         return junk()
+    if args.verb == 'host-prune':
+        import history_host_prune
+        try:
+            result = history_host_prune.prune_host(
+                settings=settings, dry_run=args.dry_run, automatic=True, wait=args.wait,
+                max_sessions=args.limit, neon_grace_minutes=args.neon_grace_minutes,
+                claude_free_grace_minutes=args.claude_free_grace_minutes,
+            )
+            print('history host-prune ' + compact({
+                'state': result['state'], 'dry_run': result['dry_run'],
+                'eligible': len(result['eligible']), 'admitted': len(result['admitted']),
+                'deleted': len(result['deleted']), 'pending': len(result['pending']),
+                'skipped': len(result['skipped']), 'failures': len(result['failures']),
+                'counts_by_bucket': result['counts_by_bucket'],
+                'held_by_reason': result['held_by_reason'],
+                'originals_files': len(result['originals']),
+                'originals_bytes': sum(o.get('bytes', 0) for o in result['originals']),
+                'duration_seconds': round(result['duration_seconds'], 2),
+                **({'reason': result['reason']} if result.get('reason') else {}),
+                **({'failure_samples': result['failures'][:10]} if result['failures'] else {}),
+                **({'skip_samples': result['skipped'][:10]} if result['skipped'] else {}),
+            }), flush=True)
+            return int(bool(result['failures']))
+        except HistoryBusy as busy:
+            print(f'history host-prune: {busy}; nothing was pruned', flush=True)
+            return 1
+        except Exception as error:
+            print(f'history host-prune: {error}; the command did not complete', flush=True)
+            return 1
     if args.verb == 'prune':
         if args.now and not args.key:
             parser().error('--now requires --key')
@@ -3502,6 +3546,9 @@ def main(argv=None):
             print('history capture ' + compact({'state': 'skipped', 'expected': True, 'reason': str(busy),
                                                 'next': 'the next 15-minute run takes it'}), flush=True)
             return 0
+        if settings.trim_enabled:
+            import history_host_prune
+            result['host_prune'] = history_host_prune.run_after_capture(settings)
         print('history capture ' + compact(capture_summary(result)), flush=True)
         return int(bool(result['failed']))
     if args.verb == 'sweep' and (halted := tripwire_halt()):
