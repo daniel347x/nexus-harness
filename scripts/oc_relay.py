@@ -56,6 +56,7 @@ import relay_file_records as file_records
 from oc_common import prose_flag
 from oc_landing import read_landing
 from published_source import stable_entry
+from engine.relay.store import RelayError, RelayNotFound, RelayStore
 
 
 # @beacon[
@@ -6094,6 +6095,91 @@ def prescreen(args, *, runtime: Runtime | None = None) -> int:
     return 0
 
 
+def _submission_refs(args) -> list[dict]:
+    """The CLI's explicit id=detail arguments as the writer's typed references."""
+    refs = []
+    for flag, kind, key in (("stale_line", "stale_line", "line_id"),
+                            ("departure", "departure", "piece_id")):
+        for value in getattr(args, flag, None) or []:
+            identifier, separator, detail = value.partition("=")
+            require(bool(separator and identifier.strip()), f"--{flag.replace('_', '-')} needs ID=detail")
+            refs.append({"ref_kind": kind, key: identifier.strip(), "detail": detail})
+    return refs
+
+
+def _submission_text(path) -> str | None:
+    """Read an explicitly supplied UTF-8 file, preserving its bytes as text."""
+    if path is None:
+        return None
+    with Path(path).open(encoding="utf-8", newline="") as source:
+        return source.read()
+
+
+def _print_submission(args, data) -> int:
+    answer = {"ok": True, "data": data}
+    print(json.dumps(answer, ensure_ascii=False, separators=(",", ":")) if args.json
+          else json.dumps(data, ensure_ascii=False, indent=2))
+    return 0
+
+
+# @beacon[
+#   id=oc-relay@record_submission,
+#   slice_labels=opc-relay-series,opc-engine,
+#   kind=ast,
+#   comment=Commits structured leg hand-ups, delegated checker submissions and finder or audit verdicts through the existing RelayStore methods before returning compact JSON; migration admission precedes every submission.,
+# ]
+def record_submission(args) -> int:
+    """The structured CLI door into RelayStore, with no Workflowy or legacy-file reads."""
+    from engine.room import Room
+    from engine.store import Store
+
+    with Store.open() as store:
+        writer = RelayStore(store)
+        writer.require_migrated(store)
+        if args.command == "land":
+            with Store.reader(store.path) as reader:
+                answer = Room.over(reader).relay_legs(args.series)
+            rows = (answer.get("data") or {}).get("items") or []
+            leg = next((row for row in rows if row["leg_num"] == args.leg), None)
+            if leg is None:
+                raise RelayNotFound(f"leg {args.leg} of series {args.series} does not exist")
+            data = writer.record_handup(
+                args.series, args.leg, landing=args.landing, confidence=args.confidence,
+                flag=args.flag, head_sha=args.head, base_sha=leg["base_sha"],
+                pieces_done=[piece.strip() for piece in (args.pieces_done or "").split(",") if piece.strip()],
+                piece_open=args.piece_open, next_step=_submission_text(args.next_step_file),
+                refs=_submission_refs(args))
+        elif args.command == "piece-check":
+            data = writer.submit_piece_check(
+                args.series, args.check_id, verdict=args.verdict, note=_submission_text(args.note_file))
+        elif args.audit_command == "finder-complete":
+            data = writer.complete_finder(args.series, args.audit_id)
+        else:
+            items = (json.loads(_submission_text(args.work_order_json))
+                     if args.work_order_json is not None else [])
+            require(isinstance(items, list), "--work-order-json must contain an array of typed Work Order items")
+            data = writer.record_audit_verdict(
+                args.series, args.audit_id, verdict=args.verdict, confidence=args.confidence,
+                work_order_items=items)
+    return _print_submission(args, data)
+
+
+# @beacon[
+#   id=oc-relay@migrate,
+#   slice_labels=opc-relay-series,opc-engine,
+#   kind=ast,
+#   comment=Exposes the quarantined relay importer through the launcher; dry-run and verify use Store.reader while apply delegates the single atomic migration to engine.relay.migrate.,
+# ]
+def migrate(args) -> int:
+    """The explicit cutover command; ordinary relay commands never invoke the importer."""
+    from engine.relay.migrate import migrate as import_relay
+    from engine.store import Store
+
+    with (Store.open() if args.apply else Store.reader()) as store:
+        data = import_relay(store, apply=args.apply, verify=args.verify)
+    return _print_submission(args, data)
+
+
 def parser() -> argparse.ArgumentParser:
     cli = argparse.ArgumentParser(description=__doc__)
     commands = cli.add_subparsers(dest="command", required=True)
@@ -6166,18 +6252,66 @@ def parser() -> argparse.ArgumentParser:
     reader.add_argument("--locator", required=True, help="The complete locator JSON")
     retained = commands.add_parser("artifacts", help="Report retained relay roots and missed seal cleanup; read only")
     retained.add_argument("--json", action="store_true")
+    handup = commands.add_parser("land", help="Commit a structured leg hand-up")
+    handup.add_argument("--series", required=True)
+    handup.add_argument("--leg", required=True, type=int)
+    handup.add_argument("--landing", required=True, choices=["next", "continues", "blocked", "done"])
+    handup.add_argument("--confidence", required=True)
+    handup.add_argument("--head", required=True)
+    handup.add_argument("--pieces-done")
+    handup.add_argument("--piece-open")
+    handup.add_argument("--flag", default="none", choices=["none", "question", "contract", "scope", "failure"])
+    handup.add_argument("--stale-line", action="append", default=[])
+    handup.add_argument("--departure", action="append", default=[])
+    handup.add_argument("--next-step-file")
+    handup.add_argument("--json", action="store_true")
+    checker = commands.add_parser("piece-check", help="Record a delegated piece check")
+    checking = checker.add_subparsers(dest="check_command", required=True)
+    submit = checking.add_parser("submit")
+    submit.add_argument("--series", required=True)
+    submit.add_argument("--check-id", required=True)
+    submit.add_argument("--verdict", required=True)
+    submit.add_argument("--note-file")
+    submit.add_argument("--json", action="store_true")
+    audit = commands.add_parser("audit", help="Record structured finder completion or an audit verdict")
+    auditing = audit.add_subparsers(dest="audit_command", required=True)
+    finder = auditing.add_parser("finder-complete")
+    adjudicator = auditing.add_parser("verdict")
+    for command in (finder, adjudicator):
+        command.add_argument("--series", required=True)
+        command.add_argument("--audit-id", required=True)
+        command.add_argument("--json", action="store_true")
+    adjudicator.add_argument("--verdict", required=True)
+    adjudicator.add_argument("--confidence", required=True)
+    adjudicator.add_argument("--work-order-json")
+    migration = commands.add_parser("migrate", help="Explicitly import quarantined legacy relay records")
+    mode = migration.add_mutually_exclusive_group()
+    mode.add_argument("--dry-run", action="store_true")
+    mode.add_argument("--apply", action="store_true")
+    migration.add_argument("--verify", action="store_true")
+    migration.add_argument("--json", action="store_true")
     return cli
 
 
 def main(argv=None) -> int:
     argv = list(sys.argv[1:] if argv is None else argv)
+    args = None
     try:
         if argv and argv[0] == "--owner":
             return owner(SeriesStore(argv[1]))
         args = parser().parse_args(argv)
         return {"start": start, "wait": wait, "status": status, "resume": resume, "cancel": cancel,
                 "seats": seats, "prescreen": prescreen, "evidence": evidence,
-                "artifacts": retained_artifacts}[args.command](args)
+                "artifacts": retained_artifacts, "land": record_submission, "piece-check": record_submission,
+                "audit": record_submission, "migrate": migrate}[args.command](args)
+    except RelayError as exc:
+        code = getattr(exc, "code", "relay_error")
+        if getattr(args, "json", False):
+            print(json.dumps({"ok": False, "error": {"code": code, "message": str(exc)}},
+                             ensure_ascii=False, separators=(",", ":")))
+        else:
+            print(f"{code}: {exc}", file=sys.stderr)
+        return getattr(exc, "exit_code", 1)
     except FormError as exc:
         print(f"Usage error: {exc}", file=sys.stderr)
         return 1
