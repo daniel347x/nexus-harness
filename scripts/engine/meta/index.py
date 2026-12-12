@@ -947,6 +947,32 @@ def program_session_ids(store, handles) -> dict[str, dict]:
     return out
 
 
+def existing_program_session_ids(store, handles, ids) -> set[str]:
+    """Only the requested History candidate identities already live in the selected program cohort."""
+    programs, candidates = list(dict.fromkeys(handles)), list(dict.fromkeys(ids))
+    found = set()
+    for at in range(0, len(programs), 500):
+        chunk = programs[at:at + 500]
+        for pos in range(0, len(candidates), 500):
+            part = candidates[pos:pos + 500]
+            found.update(row["id"] for row in _read(
+                store, "SELECT id FROM meta_sessions WHERE program IN (" + ",".join("?" * len(chunk))
+                + ") AND id IN (" + ",".join("?" * len(part)) + ")", (*chunk, *part)))
+    return found
+
+
+def program_kinds(store, handles) -> dict[str, str | None]:
+    """Indexed kind facts for a requested program cohort, without materializing full program rows."""
+    wanted = list(dict.fromkeys(handles))
+    out = {}
+    for at in range(0, len(wanted), 500):
+        chunk = wanted[at:at + 500]
+        out.update((row["handle"], row["kind"]) for row in _read(
+            store, "SELECT handle, kind FROM meta_programs WHERE handle IN ("
+            + ",".join("?" * len(chunk)) + ")", chunk))
+    return out
+
+
 def legs_for_sockets(store, sockets) -> list[dict]:
     """Every leg of every named socket in one read: a session page shares sockets, so never one query per row."""
     wanted = [s for s in dict.fromkeys(sockets or ()) if s]

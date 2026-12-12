@@ -964,7 +964,7 @@ def job_kind(lead, launched=frozenset()) -> str:
 #   id=oc-view-now@_launched_by,
 #   slice_labels=opc-basic,opc-addressing,
 #   kind=ast,
-#   comment=Every job lead some Conductor of any age names as its launched_by, from ONE indexed Room.sessions(launched_by=...) read over the few leads (the meta_sessions_launched_by index); a launch relation the index cannot answer leaves jobs quick, never guessed forklift.,
+#   comment=Every job lead some Conductor of any age names as its launched_by, from one indexed Room.sessions launcher read over the few leads. An unread launch relation leaves jobs quick, never a guessed forklift.,
 # ]
 def _launched_by(lead_ids, *, room=None) -> set:
     """The job lead ids at least one Conductor of any age names as ``launched_by``, from one Room read."""

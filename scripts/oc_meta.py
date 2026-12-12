@@ -171,7 +171,10 @@ def _room_typed_coverage(room, envelopes, *, listing=False, fresh=False, include
              "stale": 3, "unnoted": 2}
     seen = {}
     store_problem = None
-    for answer in [observation, *envelopes]:
+    # The historical observation seeds provenance, not an additional fresh page:
+    # a successful explicit fresh read must still be able to clear its old silence.
+    observed = [observation] if observation.get("error") else []
+    for answer in [*observed, *envelopes]:
         cov, err = answer.get("coverage") or {}, answer.get("error") or {}
         if cov.get("store", "ok") != "ok":
             store_problem = err.get("message") or "; ".join(answer.get("stale") or ()) or "Room store is unavailable"

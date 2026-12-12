@@ -2030,7 +2030,8 @@ class Room:
             programs = list(dict.fromkeys(_handle(p) for p in programs))
         if launched_by is not None:
             launched_by = list(dict.fromkeys(_sid(sid) for sid in launched_by))
-        with self.store.read_snapshot():
+        snapshot = (include_history or len(programs or ()) > 500 or len(launched_by or ()) > 500)
+        with (self.store.read_snapshot() if snapshot else nullcontext()):
             coverage = self.meta._listing(self.meta._coverage())
             if programs == [] or launched_by == [] or (running and state not in (None, "starting", "open")):
                 return self._answer(items=[], coverage=coverage)
@@ -2087,16 +2088,8 @@ class Room:
                                 for p, members in pruned.items() for r in members if r.get("id")}
                 # Only History candidates are checked against live identity. A live row wins even
                 # if it is outside this page or does not satisfy the optional display filters.
-                history_ids = list(history_rows)
-                for at in range(0, len(handles), 500):
-                    chunk = handles[at:at + 500]
-                    for pos in range(0, len(history_ids), 500):
-                        ids = history_ids[pos:pos + 500]
-                        found = self.store.read("SELECT id FROM meta_sessions WHERE program IN ("
-                            + ",".join("?" * len(chunk)) + ") AND id IN (" + ",".join("?" * len(ids)) + ")",
-                            (*chunk, *ids))
-                        for row in found:
-                            history_rows.pop(row["id"], None)
+                for sid in index.existing_program_session_ids(self.store, handles, history_rows):
+                    history_rows.pop(sid, None)
                 history = []
                 for row in history_rows.values():
                     if running or (state not in (None, "ended")) or launched_by is not None or release_stuck:
@@ -2134,12 +2127,7 @@ class Room:
         wanted = list(dict.fromkeys(_handle(handle) for handle in handles))
         with self.store.read_snapshot():
             live = index.program_session_ids(self.store, wanted)
-            kinds = {}
-            for at in range(0, len(wanted), 500):
-                chunk = wanted[at:at + 500]
-                kinds.update((row["handle"], row["kind"]) for row in self.store.read(
-                    "SELECT handle, kind FROM meta_programs WHERE handle IN (" + ",".join("?" * len(chunk)) + ")",
-                    chunk))
+            kinds = index.program_kinds(self.store, wanted)
             coverage = {"store": "ok"}
             archive = {}
             if include_history and wanted:
