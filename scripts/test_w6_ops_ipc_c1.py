@@ -11,6 +11,7 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
+import re
 import shlex
 import shutil
 import subprocess
@@ -515,3 +516,77 @@ def test_wo6_wake_does_not_resurrect_rejected_sessions_from_room(tmp_path):
     asked = [json.loads(line) for line in Path(env["TEST_CALLS"]).read_text().splitlines()]
     assert not [args for args in asked if args and args[0] == "peek"], asked
     assert "cc-mgr001" not in done.stdout and "ses_ds001" not in done.stdout, done.stdout
+
+
+@pytest.mark.parametrize("status", ["busy", "retry", "recovering", "starting"])
+def test_wo6_wake_accepts_live_view_statuses_and_peeks_only_the_stalled_gpt_session(tmp_path, status):
+    """The real `view --running --json` schema: OpenCode's session status `type` in `status`, a dict
+    `model`, float-seconds `recency` in `room.json`. An active turn in any live token must reach the
+    detail/stall loop; bg-wait, non-OpenCode backends and DeepSeek stay out while the header counts all."""
+    from oc_receipt import build_receipt
+
+    tree, here, env = _wake_tree(tmp_path)
+    now = time.time()
+    stalled = "ses_gpt_stalled"
+    _write_feed(tmp_path, "view", {
+        "schemaVersion": 1, "mode": "running", "asOf": int(now * 1000), "status": "ok",
+        "notes": [], "error": None, "accounts": {}, "managers_active": 1,
+        "sessions": [
+            {"sid": "cc-mgr001", "backend": "claude", "status": "busy",
+             "model": {"providerID": "anthropic", "id": "claude-opus-4-6", "variant": "max"},
+             "agent": "manager", "title": "manager"},
+            {"sid": "cc-warm001", "backend": "claude", "status": "bg-wait",
+             "model": {"providerID": "anthropic", "id": "claude-opus-4-6"},
+             "agent": "conductor", "title": "warm conductor"},
+            {"sid": "agy-aud001", "backend": "antigravity", "status": "busy",
+             "model": {"providerID": "google", "id": "gemini-3-pro"},
+             "agent": "auditor", "title": "auditor"},
+            {"sid": "ses_ds001", "backend": "opencode", "status": "bg-wait",
+             "model": {"providerID": "opendesign", "id": "deepseek-v4.1-flash"},
+             "agent": "quick-ds41opendesign-flash", "title": "helper"},
+            {"sid": "ses_gpt_bgwait", "backend": "opencode", "status": "bg-wait",
+             "model": {"providerID": "openai", "id": "gpt-6.1-sol", "variant": "xhigh"},
+             "agent": "quick-sol61-xhigh", "title": "waiting worker"},
+            {"sid": stalled, "backend": "opencode", "status": status,
+             "model": {"providerID": "openai", "id": "gpt-6.1-sol", "variant": "xhigh"},
+             "agent": "quick-sol61-xhigh"},
+        ],
+    })
+    _write_feed(tmp_path, "room", {
+        "ok": True, "as_of": now, "items": [
+            {"id": "cc-mgr001", "backend": "claude", "state": "open", "recency": now - 120},
+            {"id": "cc-warm001", "backend": "claude", "state": "open", "recency": now - 180},
+            {"id": "agy-aud001", "backend": "antigravity", "state": "open", "recency": now - 240},
+            {"id": "ses_ds001", "backend": "opencode", "state": "open",
+             "model": {"providerID": "opendesign", "id": "deepseek-v4.1-flash"},
+             "agent": "quick-ds41opendesign-flash", "recency": now - 360},
+            {"id": "ses_gpt_bgwait", "backend": "opencode", "state": "open",
+             "model": {"providerID": "openai", "id": "gpt-6.1-sol", "variant": "xhigh"},
+             "agent": "quick-sol61-xhigh", "recency": now - 480},
+            {"id": stalled, "backend": "opencode", "state": "open",
+             "model": {"providerID": "openai", "id": "gpt-6.1-sol", "variant": "xhigh"},
+             "agent": "quick-sol61-xhigh", "recency": now - 900.0, "created": now - 1800.0,
+             "title": "stalled worker (room)"},
+        ],
+    })
+    _write_feed(tmp_path, "peek", build_receipt(
+        "ok", session=stalled,
+        tools=[{"name": "read", "state": "completed"}, {"name": "bash", "state": "completed"}]))
+    done = _run(["bash", here / "wake.sh"], cwd=tmp_path, env=env, timeout=120)
+    assert done.returncode == 0, (done.stdout, done.stderr)
+    assert not Path(env["TEST_SCRAPERS"]).exists(), "wake still invokes grep or awk"
+    assert "RUNNING 6 sessions · managers active 1" in done.stdout, done.stdout
+    detail_lines = [line for line in done.stdout.splitlines() if " last msg " in line]
+    assert len(detail_lines) == 1, done.stdout
+    detail = detail_lines[0]
+    assert detail.startswith(f"{stalled} {status} last msg "), detail
+    assert detail.endswith("· stalled worker (room)  <<< STALL SIGNATURE"), detail
+    assert "read [completed] bash [completed]" in detail, detail
+    age = int(re.search(r"last msg (\d+)s", detail).group(1))
+    assert 895 <= age <= 910, detail          # float-seconds room.json `recency`, last_call_at absent
+    for absent in ("cc-mgr001", "cc-warm001", "agy-aud001", "ses_ds001", "ses_gpt_bgwait"):
+        assert absent not in done.stdout, (absent, done.stdout)
+    asked = [json.loads(line) for line in Path(env["TEST_CALLS"]).read_text().splitlines()]
+    assert all("--json" in args and "--receipt-file" not in args for args in asked), asked
+    peeked = [args for args in asked if args and args[0] == "peek"]
+    assert len(peeked) == 1 and stalled in peeked[0], asked
