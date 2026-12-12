@@ -70,7 +70,9 @@ worktree copies) are omitted. Git is read without optional locks, clean filters,
 each repository gets one capture attempt, not a retry loop. A single
 day's missed repo emits `git_repo_missed_once` (`degraded`, Last-Good Pin holds its last good
 snapshot); two consecutive daily misses of the same repo turn `state` `red`. `groups.K.second_root`
-defaults to `null` (copies stay on E: unless Dan opts into D:). Separately, `library_repository`
+defaults to `null` (copies stay on E: unless Dan opts into D:). Git commands default to a
+600-second allowance (`command_timeout` overrides it), accommodating the live native object pack
+without changing the daily or Library timers. Separately, `library_repository`
 captures `/mnt/e/__daniel347x/__Dan_Root/__repos/nexus-data` (including `memory/` and all
 program records) as a daily Library recovery capsule in `system-backup\nexus-data\` (newest 3
 good copies, checked with offline `git fsck`, Git bytes intact and not credential-masked).

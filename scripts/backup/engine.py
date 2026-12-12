@@ -1182,6 +1182,7 @@ def pack_rebuild_group(
 
 
 def _git_read(cat: Catalog, gcfg: dict[str, Any], cwd: Path, *args: str, options: tuple[str, ...] = (), allowed: tuple[int, ...] = (0,)) -> bytes:
+    """Run source-read-only Git commands with room for the measured native object pack."""
     env = {
         "HOME": str(cat.home),
         "PATH": "/usr/bin:/bin",
@@ -1206,7 +1207,7 @@ def _git_read(cat: Catalog, gcfg: dict[str, Any], cwd: Path, *args: str, options
         ],
         env,
         cwd,
-        int(gcfg.get("command_timeout", 180)),
+        int(gcfg.get("command_timeout", 600)),
     )
     if code not in allowed:
         detail = err.decode("utf-8", "replace").strip().splitlines()

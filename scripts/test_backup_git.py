@@ -15,6 +15,20 @@ from backup import engine, vault
 from test_backup_engine import _make_engine_fixture, _ports
 
 
+def test_git_command_budget_covers_live_pack_and_keeps_explicit_override(tmp_path, monkeypatch):
+    cat, *_ = _make_engine_fixture(tmp_path, with_git=True)
+    budgets = []
+
+    def capture(argv, env, cwd, timeout):
+        budgets.append(timeout)
+        return 0, b"captured\n", b""
+
+    monkeypatch.setattr(engine, "_run_capture", capture)
+    assert engine._git_read(cat, {}, tmp_path, "pack-objects", "--all", "pack") == b"captured\n"
+    engine._git_read(cat, {"command_timeout": 42}, tmp_path, "status")
+    assert budgets == [600, 42]
+
+
 def _git(repo: Path, *args: str, gitdir: Path | None = None) -> str:
     options = [f"--git-dir={gitdir}"] if gitdir else []
     result = subprocess.run(
