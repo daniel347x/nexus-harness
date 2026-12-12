@@ -3,6 +3,10 @@
 Inert transport only: a recording fake host client, a fake launcher built on the operator
 launcher's exact request builder, temporary name stores. No production socket, process, prompt
 publication or inference.
+
+Names are display-only rows in the engine store's ``mark_marks(kind='name')``, read from the process
+``AppRoomHub`` (``hub_fixture`` binds one over this test's private store): the first-failure tests below
+exercise the real adapter, not a Library JSON file, which no longer exists.
 """
 import scratch_settings
 import argparse
@@ -20,7 +24,11 @@ from http.server import ThreadingHTTPServer
 from pathlib import Path
 from unittest.mock import patch
 
+import pytest
+
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import hub_fixture  # noqa: E402  (one real Hub over this test's private engine store)
 import server
 import claude_launch
 from claude_launch import DEFAULT_FIRST_MESSAGES, FirstMessages, SessionNames, launch_manager, next_session_name
@@ -35,9 +43,22 @@ OLD = '87654321-4321-4321-8321-cba987654321'
 PRIMARY_SID = 'cc-00000000-0000-4000-8000-000000000381'
 
 
+@pytest.fixture(autouse=True)
+def migrated_hub(_private_engine_store):
+    """Every SessionNames read answers from a real Hub over this test's private engine store.
+
+    ``_private_engine_store`` (the pane conftest's autouse fixture) has already pointed ``OC_ENGINE_DIR`` at a
+    fresh folder; ``bind`` admits the program-records and mark gates and runs the one cold lap before the test.
+    """
+    yield hub_fixture.bind()
+
+
 def seed_primary_holder(number):
     """Room's primary standing holder is the one source of the next Manager number (W4-A's seats_tenures
-    authority); the retired ``.oc_config.json`` pointer is never read."""
+    authority); the retired ``.oc_config.json`` pointer is never read.
+
+    A standing role's tenure writes no journal event, so an incremental lap cannot see it: a fresh Hub makes
+    the cold lap that reads the holder."""
     from engine.seats import tenures
     from engine.seats.roles import load
     from engine.store import Store
@@ -47,6 +68,7 @@ def seed_primary_holder(number):
                      title=f'Manager-Session-{number}', number=number, expect=0, source='backfill')
     finally:
         store.close()
+    hub_fixture.bind()
 
 
 class FakeHost:
@@ -146,24 +168,6 @@ class LibraryStores(unittest.TestCase):
         env.start()
         self.addCleanup(env.stop)
 
-    def test_nm1_names_home_and_lock(self):
-        from oc_history_settings import load
-        settings, names = load(), SessionNames()
-        self.assertEqual(names.path, Path(settings.mark_path('names')))
-        self.assertEqual(names.lock_path, Path(settings.mark_lock('names')))
-        self.assertEqual(SessionNames(self.root / 'other.json').lock_path, names.lock_path)
-        names.set(NEW, 'A name')
-        self.assertTrue(names.lock_path.is_file())
-        self.assertEqual(list(Path(settings.library_dir).rglob('*.lock')), [])
-
-    def test_nm2_names_interleaved_instances_keep_both_changes(self):
-        path = self.root / 'names.json'
-        first, second = SessionNames(path), SessionNames(path)
-        interleaved_writes(self, path, lambda: first.set(NEW, 'First'), lambda: second.set(OLD, 'Second'))
-        self.assertEqual(first.all(), {NEW: 'First', OLD: 'Second'})
-        first.forget(NEW)
-        self.assertEqual(second.all(), {OLD: 'Second'})
-
     def test_nm3_first_messages_home_lock_and_unreadable_write(self):
         from oc_history_settings import load
         settings, messages = load(), FirstMessages()
@@ -191,57 +195,12 @@ class LibraryStores(unittest.TestCase):
         self.assertEqual(first.get()['manager'], 'First')
         self.assertEqual(first.get()['subSession'], 'Second')
 
-    def test_names_strict_mutations_and_first_message_preservation(self):
-        for operation in ('set', 'forget'):
-            with self.subTest(operation=operation):
-                path = self.root / f'{operation}.json'
-                names = SessionNames(path)
-                names.set(NEW, 'Saved')
-                before, read_text = path.read_bytes(), Path.read_text
-
-                def denied(target, *args, **kwargs):
-                    if target == path:
-                        raise PermissionError('denied')
-                    return read_text(target, *args, **kwargs)
-
-                change = (lambda: names.set(OLD, 'Changed')) if operation == 'set' else lambda: names.forget(NEW)
-                with patch.object(Path, 'read_text', denied):
-                    with self.assertRaises(PermissionError):
-                        change()
-                self.assertEqual(path.read_bytes(), before)
-                path.write_bytes(b'{broken')
-                change()
-                self.assertEqual(next(path.parent.glob(path.name + '.unreadable-*')).read_bytes(), b'{broken')
+    def test_first_message_mutations_preserve_damaged_bytes(self):
+        """FirstMessages still owns its Library file: a strict mutation keeps the exact damaged bytes aside."""
         messages = FirstMessages(self.root / 'broken-messages.json')
         messages.path.write_bytes(b'{broken')
         messages.set({'manager': 'New'})
         self.assertEqual(next(self.root.glob('broken-messages.json.unreadable-*')).read_bytes(), b'{broken')
-
-    def test_nm5_names_preserve_copy_failure_propagates_and_display_is_fail_soft(self):
-        for copy_error in (PermissionError, FileNotFoundError):
-            with self.subTest(copy_error=copy_error.__name__):
-                path = self.root / f'names-{copy_error.__name__}.json'
-                names = SessionNames(path)
-                before = b'{broken'
-                path.write_bytes(before)
-                self.assertEqual(names.all(), {})  # Display is fail-soft and never copies.
-                self.assertEqual(list(path.parent.glob(path.name + '.unreadable-*')), [])
-                read_bytes = Path.read_bytes
-
-                def refuse(target, *args, **kwargs):
-                    if target == path:
-                        raise copy_error('copy denied')
-                    return read_bytes(target, *args, **kwargs)
-
-                with patch.object(Path, 'read_bytes', refuse):
-                    with self.assertRaises(copy_error):
-                        names.set(NEW, 'Changed')
-                self.assertEqual(read_bytes(path), before)
-                self.assertEqual(list(path.parent.glob(path.name + '.unreadable-*')), [])
-                names.set(NEW, 'Changed')  # The opposite control copies the exact bytes.
-                saved = list(path.parent.glob(path.name + '.unreadable-*'))
-                self.assertEqual((len(saved), saved[0].read_bytes()), (1, before))
-                self.assertEqual(names.get(NEW), 'Changed')
 
     def test_nm6_first_messages_preserve_copy_failure_propagates_and_display_is_fail_soft(self):
         for copy_error in (PermissionError, FileNotFoundError):
@@ -273,17 +232,24 @@ class LibraryStores(unittest.TestCase):
 class NamesAndDefaults(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
-        self.path = Path(self.temp.name) / 'state' / 'session-names.json'
+        # A Library path a caller still passes: `SessionNames` accepts it and never reads or writes it.
+        self.legacy_path = Path(self.temp.name) / 'state' / 'session-names.json'
 
     def tearDown(self):
         self.temp.cleanup()
 
-    def test_names_are_private_durable_and_validated(self):
-        names = SessionNames(self.path)
+    def test_names_are_durable_validated_and_shared_through_the_engine_store(self):
+        names = SessionNames(self.legacy_path)
         self.assertIsNone(names.get(NEW))
         self.assertEqual(names.set(NEW, '  Manager-Session-183  '), 'Manager-Session-183')
-        self.assertEqual(SessionNames(self.path).get(NEW), 'Manager-Session-183')
-        self.assertEqual(stat.S_IMODE(os.stat(self.path).st_mode), 0o600)
+        self.assertEqual(SessionNames(self.legacy_path).get(NEW), 'Manager-Session-183')
+        # Two instances share the one engine store: each sees the other's committed change, and no file is made.
+        other = SessionNames()
+        other.set(OLD, 'Second')
+        self.assertEqual(names.all(), {NEW: 'Manager-Session-183', OLD: 'Second'})
+        other.forget(NEW)
+        self.assertEqual(names.all(), {OLD: 'Second'})
+        self.assertFalse(self.legacy_path.exists())
         for bad in ('', ' ', 'x' * 81, 'tab\tname', 'line\nbreak'):
             with self.assertRaises(ValueError):
                 names.set(OLD, bad)
@@ -291,20 +257,20 @@ class NamesAndDefaults(unittest.TestCase):
             names.set('not-a-uuid', 'Manager-Session-9')
 
     def test_typed_manager_session_is_stored_preserved_across_renames_and_never_parsed_from_names(self):
-        names = SessionNames(self.path)
+        names = SessionNames(self.legacy_path)
         names.set(OLD, 'Manager-Session-999')  # display name only, no typed stamp
         self.assertIsNone(names.manager_session(OLD))
         self.assertEqual(names.manager_sessions(), {})
         names.set(NEW, 'Manager-Session-364', manager_session='0364')
         self.assertEqual(names.manager_session(NEW), '364')
-        self.assertEqual(SessionNames(self.path).manager_sessions(), {NEW: '364'})
+        self.assertEqual(SessionNames(self.legacy_path).manager_sessions(), {NEW: '364'})
         # Sidebar rename preserves the typed manager_session stamp.
         names.set(NEW, 'Custom topic title')
         self.assertEqual((names.get(NEW), names.manager_session(NEW)), ('Custom topic title', '364'))
         # Forgetting the display name preserves the typed manager_session stamp.
         names.forget(NEW)
         self.assertIsNone(names.get(NEW))
-        self.assertEqual(SessionNames(self.path).manager_session(NEW), '364')
+        self.assertEqual(SessionNames(self.legacy_path).manager_session(NEW), '364')
         # Direct set_manager_session updates or clears without disturbing an existing display name.
         names.set(OLD, 'Keep me')
         self.assertEqual(names.set_manager_session(OLD, '364-A'), '364-a')
@@ -797,11 +763,45 @@ class PhoneLaunchRoute(LaunchRoutes):
         self.assertEqual(status, 200, body)
         self.assertEqual((body['executionId'], body['name'], body['sent']), ('cc-' + NEW, 'Manager-Session-183', False))
         self.assertEqual([m for m, _ in self.host.calls].count('launch'), 1)
-        # The phone's own Manager list: the new conversation is there at once, named, with
-        # the identity a phone Send needs, though it has no transcript or message yet.
+        # The keeper indexes the launch before any message. The unified App list
+        # consumes that canonical publication, never a native-only cold fallback.
+        import time
+        from engine.store import Store
+        from engine.meta import Meta
+        from engine.meta.feeds import (HostAntigravity, MemoryAntigravity, MemoryClaude, MemoryHistory,
+                                       MemoryJournal, MemoryOpenCode, MemoryRecords)
+        from app_room_hub import get_hub
+        feed = MemoryClaude()
+        now = time.time()
+        feed.put({"id": "cc-" + NEW, "role": "Manager", "state": "ready", "busy": False,
+                  "labels": {"kind": "manager", "title": "Manager-Session-183",
+                             "manager_session": "183", "lifetime_class": "manager"},
+                  "created": now, "recency": now})
+        with Store.open() as store:
+            meta = Meta(store, feeds={"claude": feed, "opencode": MemoryOpenCode(),
+                                     "antigravity": HostAntigravity(MemoryAntigravity()),
+                                     "history": MemoryHistory(), "journal": MemoryJournal(),
+                                     "records": MemoryRecords()},
+                        watched=lambda: set(), snapshot=lambda: ("fixture", []))
+            assert meta.step(now)["errors"] == []
+            event_id = int(store.read("SELECT MAX(id) AS head FROM engine_events")[0]["head"])
+            from engine.meta import index
+            indexed_row = index.session(store, "cc-" + NEW)
+            event_rows = [dict(row) for row in store.read("SELECT id, kind, session FROM engine_events")]
+            assert indexed_row is not None, (store.path, event_rows)
+        self.reader.claude_list.hub.refresh_domain_sync(event_id)
+        indexed = self.reader.claude_list.hub.snapshot().sessions_by_id.get("cc-" + NEW)
+        assert indexed is not None and indexed["kind"] == "manager", (
+            indexed, indexed_row, event_rows, self.reader.claude_list.hub.path,
+            self.reader.claude_list.hub.snapshot().cursor)
+        self.reader.claude_list.request_view("Manager")
+        self.reader.claude_list.follow()
+        # The phone can select and send to it without a transcript or first message.
         status, listed = self.request('/api/claude/sessions?role=Manager', headers=self.phone())
         self.assertEqual(status, 200, listed)
-        row, = [r for r in listed['sessions'] if r['executionId'] == 'cc-' + NEW]
+        selected = [r for r in listed['sessions'] if r['executionId'] == 'cc-' + NEW]
+        assert selected, (listed, self.reader.claude_list._room_items, self.reader.claude_list.last_error)
+        row, = selected
         self.assertEqual((row['source'], row['role'], row['uuid'], row['generation'], row['title']),
                          ('host', 'Manager', NEW, 1, 'Manager-Session-183'))
         self.assertTrue(row['targetRef'] and row['sessionRef'])

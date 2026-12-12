@@ -24,7 +24,20 @@ from test_oc_view_story import FakeWF, MetadataWF, NOW, node, program, root, scr
 
 PROGRAM = "12345678-1234-1234-1234-123456789abc"
 HANDLE = "[ap:PROGRM]"
+OTHER_PROGRAM = "87654321-1234-1234-1234-123456789abc"
+SAMPLE_SWARM = "8b4e2f91-a3c7-4d62-9e51-3f7a8c2d6b44"  # W6: durable truth, never a NO_CHINESE_PROGRAMS dict
 CONFIG = {"model": "claude-opus-5-5", "effort": "high", "policy": C.POLICY}
+
+
+def _seed_program_truth(store, *rows):
+    """Seed the W6 engine-typed durable ``meta_program_truth`` rows ``company_facing`` reads, never a global list."""
+    from engine.meta import records
+    records.ensure(store)
+    stamp = time.time()
+    with store.write("meta") as tx:
+        for handle, core, root_id, sensitivity in rows:
+            records.put_program_truth(tx, {"handle": handle, "core": core, "root_id": root_id,
+                                           "sensitivity_class": sensitivity, "kind": "full", "updated_at": stamp})
 
 
 @pytest.fixture
@@ -39,7 +52,10 @@ def cache(tmp_path, monkeypatch):
     ensure(store)
     Boom(store).mark_migrated()
     ProgRecords(store).mark_migrated()
+    ProgRecords(store).mark_engine_typed_migrated()
     Boom(store).register_program(PROGRAM, HANDLE)
+    _seed_program_truth(store, (HANDLE, "PROGRM", PROGRAM, "standard"),
+                        ("[ap:OTHER1]", "OTHER1", OTHER_PROGRAM, "standard"))
     store.close()
     return FixtureCache(PROGRAM, root=tmp_path / "v2", scratch=tmp_path / "scratch")
 
@@ -60,7 +76,10 @@ class FixtureCache(C.Cache):
         return R._run_get(self, run_id)
 
     def runs(self):
-        rows = R._store_rows("SELECT * FROM prog_boom_runs WHERE program_uuid=?", (self.program_uuid,))
+        from engine.prog.boom import Boom
+        from engine.store import Store
+        with Store.reader() as store:
+            rows = Boom.list_recent_runs(store, self.program_uuid, limit=10000)
         return [R._run_view(row) for row in rows]
 
     def load_program(self):
@@ -614,7 +633,7 @@ def test_cross_focus_fallback_and_cold_response_are_truthful(cache):
     assert result["status"] == "ready" and "Showing the standing account; the tool answer to this question is not ready yet." in result["text"]
     assert result["cache"]["displayed"] == {"mode": "summary", "hint": None} and not result["cache"]["focusMatched"]
     assert result["at"] == 9000 and result["update"]["kind"] == "focus" and result["update"]["mode"] == "tools"
-    other = C.Cache("87654321-1234-1234-1234-123456789abc", root=cache.root, scratch=cache.scratch)
+    other = C.Cache(OTHER_PROGRAM, root=cache.root, scratch=cache.scratch)
     cold = R.observe(row(), window(), model=CONFIG["model"], effort="high", cache=other, now=10000, json_mode=True,
                      live_reader=lambda *a, **k: live, start=lambda *a: (os.getpid(), R.process_start(os.getpid())))
     wire = S.summary_wire(cold)
@@ -1603,17 +1622,39 @@ def trigger_case(tmp_path, monkeypatch, *, mode="summary", packet=True, uuid_ref
         for field in ("created_at", "modified_at"):
             if source.get(field) is not None:
                 source[field] -= 7200
-    first = asyncio.run(T.gather_program("[ap:PROG01]", wf=TriggerWF(rows, external),
-                                        current={"text": "", "messages": [], "errors": []}))
     from engine.prog import Boom, ProgRecords, ensure
+    from engine.meta import Meta
+    from engine.seats import load, tenures
     from engine.store import FILE_NAME as ENGINE_FILE, Store
+    from test_oc_view_story import _registry_rows
     engine = tmp_path / "engine"
     monkeypatch.setenv("OC_ENGINE_DIR", str(engine))
     store = Store.open(engine / ENGINE_FILE)
     ensure(store)
     Boom(store).mark_migrated()
     ProgRecords(store).mark_migrated()
+    ProgRecords(store).mark_engine_typed_migrated()
+    from oc_view import extract_yaml_block
+    policy = (extract_yaml_block(rows[0].get("note") or "", "policy") or {}).get("policy") or {}
+    kind = "quick" if policy.get("profile") == "quick" else "full"
+    Meta(store, clock=lambda: NOW).set_program_meta("[ap:PROG01]", root_id=uid(1), kind=kind,
+                                                  sensitivity_class="standard", job_ap=policy.get("job"))
+    if kind == "quick":
+        ProgRecords(store).set_program_config("[ap:PROG01]", kind="quick", stage_config_handle=None,
+                                              policy_source="quick_policy", policy=policy)
+    # W4-A: both the successful cut and every later probe read the same authoritative tenure cohort.
+    # The YAML only describes this fixture's input; the production collector reads Room.tenures.
+    for entry in sorted(_registry_rows(rows), key=lambda item: item["number"]):
+        briefs = entry.get("briefs") or []
+        if isinstance(briefs, str):
+            briefs = [briefs]
+        tenures.bind(store, load(), scope="program:[ap:PROG01]", role="conductor",
+                     to=entry["opencode_session_id"], number=entry["number"],
+                     report_ap=entry.get("report"), briefs=briefs, source="launch",
+                     now=NOW - 7200 + entry["number"])
     store.close()
+    first = asyncio.run(T.gather_program("[ap:PROG01]", wf=TriggerWF(rows, external),
+                                        current={"text": "", "messages": [], "errors": []}))
     cache = FixtureCache(uid(1), root=tmp_path / "cache", scratch=tmp_path / "scratch")
     key = C.account_key(uid(1), None)
     before = {"hint": None, "mode": mode, "account": account(NOW - age), "configuration": CONFIG,
@@ -1982,9 +2023,16 @@ def observe_with(cache, **kw):
                      start=lambda *a: (os.getpid(), R.process_start(os.getpid())), **kw)
 
 
+def company_facing_cache(tmp_path):
+    """Sample Swarm's cache, company-facing only through the engine's durable truth (W6, the old dict is gone)."""
+    from engine.store import Store
+    with Store.open() as store:
+        _seed_program_truth(store, ("[ap:SWSMP1]", "SWSMP1", SAMPLE_SWARM, "company_restricted"))
+    return C.Cache(SAMPLE_SWARM, root=tmp_path / "v2", scratch=tmp_path / "scratch")
+
+
 def test_a_company_facing_program_puts_every_build_under_the_rule_whoever_asks(cache, tmp_path, capsys):
-    from oc_view_research import NO_CHINESE_PROGRAMS
-    swarm = C.Cache(NO_CHINESE_PROGRAMS["SWSMP1"], root=tmp_path / "v2", scratch=tmp_path / "scratch")
+    swarm = company_facing_cache(tmp_path)
     update = observe_with(swarm, research_agent="quick-glm53sub-high")["update"]  # no flag, a Chinese investigator
     assert update["noChinese"] is True and update["researchAgent"] == "quick-glm53sub-high"
     assert capsys.readouterr().err == ""  # The owner's start allow-list checks it; a view does not rewrite it.
@@ -2042,10 +2090,9 @@ def test_summarize_rows_passes_raw_seat_requests_and_size_to_the_owner(monkeypat
 
 
 def test_observe_reads_other_modes_as_summary_and_carries_the_rule_and_raw_agent_requests(cache, tmp_path, capsys):
-    from oc_view_research import NO_CHINESE_PROGRAMS
     assert observe_with(cache, mode="research")["update"]["mode"] == "summary"  # --research is gone
     assert observe_with(cache, hint="Q", mode="research")["update"]["mode"] == "tools"  # a question: tool mode
-    swarm = C.Cache(NO_CHINESE_PROGRAMS["SWSMP1"], root=tmp_path / "v2", scratch=tmp_path / "scratch")
+    swarm = company_facing_cache(tmp_path)
     update = observe_with(swarm, hint="Q", tools=C.tool_numbers("small"), answer_agent="quick-glm53sub-max",
                           helper_agent="quick-ds41go-flash", research_agent="quick-glm53sub-high")["update"]
     assert update["noChinese"] is True and update["mode"] == "tools"
@@ -2699,16 +2746,18 @@ def test_members_get_their_liveness_at_build_time(monkeypatch):
     from engine.meta.feeds import MemoryClaude, MemoryOpenCode
     from engine.seats import Seats
     from fixtures.w1_fixtures import T0, make_card1, make_meta_store
+    busy = "cc-11111111-1111-4111-8111-111111111111"
+    idle = "cc-22222222-2222-4222-8222-222222222222"
     monkeypatch.setattr(oc_client, "oc_status", lambda: (True, {"ses_busy": "busy"}))
-    monkeypatch.setattr(oc_claude_view, "inventory", lambda *a, **k: {"ok": True, "status": {"cc-busy": "busy"}})
-    members = [{"id": "ses_busy"}, {"id": "ses_idle"}, {"id": "cc-busy"}, {"id": "cc-idle"}]
+    monkeypatch.setattr(oc_claude_view, "inventory", lambda *a, **k: {"ok": True, "status": {busy: "busy"}})
+    members = [{"id": "ses_busy"}, {"id": "ses_idle"}, {"id": busy}, {"id": idle}]
 
     def open_meta(**kwargs):
-        cc = MemoryClaude([{"id": sid, "owner": "host", "state": "ready"} for sid in ("cc-busy", "cc-idle")])
-        cc.records["cc-busy"] = {"phase": "running"}
+        cc = MemoryClaude([{"id": sid, "owner": "host", "state": "ready"} for sid in (busy, idle)])
+        cc.records[busy] = {"phase": "running"}
         oc = MemoryOpenCode([{"id": sid} for sid in ("ses_busy", "ses_idle")])
         oc.busy.add("ses_busy")
-        store = make_meta_store(sessions=[make_card1(m["id"], phase="running" if "busy" in m["id"] else "done")
+        store = make_meta_store(sessions=[make_card1(m["id"], phase="running" if m["id"] in ("ses_busy", busy) else "done")
                                           for m in members])
         return Meta(store, Seats(store), feeds={"claude": cc, "opencode": oc}, clock=lambda: T0)
 
@@ -2859,9 +2908,11 @@ def test_meta_only_program_auto_registers_offline_and_claims_run(cache, monkeypa
         raise AssertionError("a Meta-only program must resolve locally: zero Workflowy I/O")
 
     monkeypatch.setattr(R, "_resolve", forbidden)
-    assert R._store_rows("SELECT program_uuid FROM prog_boom_programs WHERE program_uuid=?", (meta_uuid,)) == []
+    with Store.reader() as store:
+        assert store.read("SELECT program_uuid FROM prog_boom_programs WHERE program_uuid=?", (meta_uuid,)) == []
     assert R.canonical_program(meta_handle) == meta_uuid
-    assert R._store_rows("SELECT program_uuid FROM prog_boom_programs WHERE program_uuid=?", (meta_uuid,))
+    with Store.reader() as store:
+        assert store.read("SELECT program_uuid FROM prog_boom_programs WHERE program_uuid=?", (meta_uuid,))
     local = FixtureCache(meta_uuid, root=cache.directory.parent, scratch=cache.scratch)
     run = R.request(local, key=C.account_key(meta_uuid, None), configuration=CONFIG,
                     row={"handle": meta_handle, "title": "Meta-only program", "card": row().card, "members": [],

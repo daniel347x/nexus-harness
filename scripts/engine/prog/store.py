@@ -704,9 +704,16 @@ class ProgRecords:
         return _load(rows[0]["body"]) if rows else None
 
     @staticmethod
-    def seals_latest(store: Store) -> dict[str, dict[str, Any]]:
+    def seals_latest(store: Store, handles=None) -> dict[str, dict[str, Any]]:
+        """Latest seals on the supplied connection, optionally by canonical program primary keys."""
         ProgRecords.require_migrated(store)
-        rows = store.read("SELECT program, body FROM prog_records WHERE kind = 'seal' AND id = 'current'")
+        wanted = None if handles is None else tuple(dict.fromkeys(_as_program(h) for h in handles))
+        if wanted == ():
+            return {}
+        sql = "SELECT program, body FROM prog_records WHERE kind = 'seal' AND id = 'current'"
+        if wanted is not None:
+            sql += f" AND program IN ({','.join('?' * len(wanted))})"
+        rows = store.read(sql, wanted or ())
         return {_core_of(row["program"]): _load(row["body"]) for row in rows}
 
     @staticmethod

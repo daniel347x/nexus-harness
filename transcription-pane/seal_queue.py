@@ -46,7 +46,9 @@ if str(_SCRIPTS) not in sys.path:
     sys.path.insert(0, str(_SCRIPTS))
 
 from engine.prog import ProgRecords  # noqa: E402  (the one program-records writer/reader)
-from engine.store import Store  # noqa: E402  (the engine's one SQLite store; never a bare sqlite3 connection)
+from engine.store import ProgNotMigrated, Store  # noqa: E402  (the engine's one SQLite store; never a bare sqlite3 connection)
+
+from app_room_hub import HubUnavailableError, get_hub  # noqa: E402  (the App's one published engine reader)
 
 REPO = Path(__file__).resolve().parents[1]
 OC_SH = REPO / 'scripts' / 'oc.sh'
@@ -68,6 +70,16 @@ class QueueError(Exception):
 
 
 _PYTHON = sys.executable or 'python3'
+
+
+def _plain(value):
+    """A frozen Hub projection as an ordinary mutable copy (mapping proxies and tuples unwrapped)."""
+    if hasattr(value, 'items'):
+        return {key: _plain(item) for key, item in value.items()}
+    if isinstance(value, tuple):
+        return [_plain(item) for item in value]
+    return value
+
 
 # A fixed stdlib bootstrap, started by -c in the child's own PID: mark the process to die with the pane that started
 # it (PR_SET_PDEATHSIG), close the one race left by Popen's ordinary fork/exec — the pane dying before the mark lands
@@ -143,7 +155,7 @@ def _child(argv, deadline):
 #   id=opc-pane@SealQueue,
 #   slice_labels=opc-pane,
 #   kind=ast,
-#   comment=The Manager App's one persisted queue for Seal, Unseal, Release, Revoke release and (U03) ⏸ Pause / ▶ Unpause, now stored in the engine's prog_records(kind='seal_request') and prog_meta('seal_queue_meta') through ProgRecords.queue_mutate (one SQLite transaction, zero queue file, zero flock, fail-closed ProgNotMigrated before records_migrated_at), and its one worker thread: idle recover() and _next() ticks inspect status() strictly through Store.reader() and only open Store.open()/BEGIN IMMEDIATE when a running recovery or due queued entry is present; a startup recovery deferred by pre-cutover ProgNotMigrated retries on the first post-migration run_one() tick before selecting queued work, then runs oc.sh seal, release or pause --via app:… --json one child at a time with a 2 s gap and a 10-minute process-group deadline. Release records Dan's press with its device and fixed reason; finished entries supply its Undo without a second store. Pause and Unpause take one program, never a batch, and run oc.sh pause CORE --by Dan (--undo to unpause), the pause record's one writer, whose reply carries the seal's classes. Account pauses until Resume, two deadlines or two dock refusals pause, uncertain/deadline entries look again after 10 minutes, an entry running at a restart is looked at again, and queued_at stays monotonic so the persisted order is the press order. The child dies with the pane thread that started it (PR_SET_PDEATHSIG), so a killed pane leaves no orphan.,
+#   comment=The Manager App's one persisted queue for Seal, Unseal, Release, Revoke release and (U03) ⏸ Pause / ▶ Unpause, stored in the engine's prog_records(kind='seal_request') and prog_meta('seal_queue_meta') through ProgRecords.queue_mutate (one SQLite transaction, zero queue file, zero flock, fail-closed ProgNotMigrated before records_migrated_at), and its one worker thread: every idle recover()/_next() read comes from the App Room Hub's frozen seal_queue in RAM (zero SQLite poll; a custom injected store keeps its own read in tests), and only a running recovery or a due queued entry opens Store.open()/BEGIN IMMEDIATE. A startup recovery deferred by a pre-cutover gate or an unavailable Hub stays unrecovered and retries, never inferring an empty queue, then runs oc.sh seal, release or pause --via app:… --json one child at a time with a 2 s gap and a 10-minute process-group deadline. The idle wait is the next due not_before from RAM or five seconds, whichever is sooner, and a Hub publication that changes the seal queue wakes it immediately. Release records Dan's press with its device and fixed reason; finished entries supply its Undo without a second store. Pause and Unpause take one program, never a batch, and run oc.sh pause CORE --by Dan (--undo to unpause), the pause record's one writer, whose reply carries the seal's classes. Account pauses until Resume, two deadlines or two dock refusals pause, uncertain/deadline entries look again after 10 minutes, an entry running at a restart is looked at again, and queued_at stays monotonic so the persisted order is the press order. Every write captures this thread's committed event id (last_committed_event_id) before its store closes so the App route can wait on the Hub's own cursor. The child dies with the pane thread that started it (PR_SET_PDEATHSIG), so a killed pane leaves no orphan.,
 # ]
 class SealQueue:
     def __init__(self, *, store=None, runner=None, clock=time.time, gap=GAP, deadline=DEADLINE,
@@ -156,6 +168,14 @@ class SealQueue:
         self._stop = threading.Event()
         self._thread = None
         self._recovered = False
+        self._events = threading.local()      # this calling thread's last committed event id
+        self._queue_doc = None                # the Hub publication the callback last saw (a reference, not an id)
+        self._subscribed = False
+
+    @property
+    def last_committed_event_id(self) -> int | None:
+        """This calling thread's last committed queue event (after submit/unseal/cancel/dismiss/resume), else None."""
+        return getattr(self._events, 'last_event_id', None)
 
     # ------------------------------------------------------------------ the records
 
@@ -165,12 +185,19 @@ class SealQueue:
         The injected store serves the pane and its tests; a production pane opens the engine store for the write and
         closes it again. ``ProgRecords.queue_mutate`` owns the atomic document, pruning past ``KEEP_FINISHED`` and the
         ``prog.seal_request_changed`` events; an unmigrated store refuses before the transaction with zero writes.
+        The committed event id is captured on this thread before the store closes, so a concurrent HTTP writer can
+        never clobber or regress another's receipt.
         """
         with self._mutex:
+            self._events.last_event_id = None
             if self._store is not None:
-                return ProgRecords(self._store, clock=self.clock).queue_mutate(change)
+                result = ProgRecords(self._store, clock=self.clock).queue_mutate(change)
+                self._events.last_event_id = getattr(self._store, 'last_tx_event_id', None)
+                return result
             with Store.open() as store:
-                return ProgRecords(store, clock=self.clock).queue_mutate(change)
+                result = ProgRecords(store, clock=self.clock).queue_mutate(change)
+                self._events.last_event_id = getattr(store, 'last_tx_event_id', None)
+                return result
 
     @staticmethod
     def _append(entries, new, now):
@@ -269,18 +296,25 @@ class SealQueue:
     def status(self):
         """The ten-second answer's block: paused, and every entry (queued, running and recent finished).
 
-        Strictly read-only: the injected store, or a ``Store.reader()``, with ``ProgRecords.seal_queue_status``; an
-        unmigrated store raises ``ProgNotMigrated`` so the route answers 503 instead of "queue idle".
-        """
+        Strictly read-only: the injected store (tests/CLI) reads ``ProgRecords.seal_queue_status`` as before; the
+        production worker reads the App Room Hub's frozen ``seal_queue`` in RAM — zero SQLite and zero idle FDs.
+        An unmigrated store (or a Hub publication before the records migration) raises ``ProgNotMigrated`` and an
+        unavailable Hub raises ``HubUnavailableError`` so the route answers 503 instead of "queue idle", and the
+        worker retries rather than assuming nothing is queued."""
         with self._mutex:
             if self._store is not None:
                 data = ProgRecords.seal_queue_status(self._store)
             else:
-                import pane_room
-                with pane_room.SQLITE_READ_LOCK:
-                    with Store.reader() as reader:
-                        data = ProgRecords.seal_queue_status(reader)
-        return {'paused': data['paused'], 'entries': data['entries'], 'as_of': self.clock()}
+                snapshot = get_hub().snapshot()
+                if getattr(snapshot, 'status', None) != 'ready':
+                    raise HubUnavailableError('the App Room Hub has no ready snapshot')
+                if getattr(snapshot, 'prog_migrated', True) is False:
+                    raise ProgNotMigrated("prog_records migration pending (prog_meta['records_migrated_at'] unset)")
+                data = getattr(snapshot, 'seal_queue', None)
+                data = data if hasattr(data, 'items') else {}
+        return {'paused': _plain(data.get('paused')),
+                'entries': [_plain(entry) for entry in data.get('entries') or ()],
+                'as_of': self.clock()}
 
     def _entry(self, core, action, via, *, outcome=None, clear_star=False, batch=None):
         return {'id': uuid.uuid4().hex[:12], 'core': core, 'action': action, 'via': via, 'outcome': outcome,
@@ -291,10 +325,13 @@ class SealQueue:
     # ------------------------------------------------------------------ the worker
 
     def recover(self):
-        """At start: an entry the pane left running is looked at again, no sooner than RETRY_AFTER."""
+        """At start: an entry the pane left running is looked at again, no sooner than RETRY_AFTER.
+
+        The pre-check reads the Hub's frozen queue in RAM (a custom injected store reads itself); an unavailable
+        Hub raises before anything is written, so ``_recovered`` stays false and the worker retries rather than
+        concluding that nothing was running."""
         if self._store is None:
             # Read-only pre-check: avoid opening Store.open() / BEGIN IMMEDIATE when nothing was left running.
-            # ProgRecords.seal_queue_status still raises ProgNotMigrated on an unmigrated store.
             snap = self.status()
             if not any(e.get('state') == 'running' for e in snap['entries']):
                 self._recovered = True
@@ -329,8 +366,8 @@ class SealQueue:
 
     def _next(self):
         if self._store is None:
-            # Idle poll pre-check strictly on Store.reader(): never open Store.open() or BEGIN IMMEDIATE
-            # every 5 s while the queue is empty or paused.
+            # Idle pre-check on the Hub's frozen queue in RAM: never open Store.open() or BEGIN IMMEDIATE every
+            # five seconds while the queue is empty or paused. An unavailable Hub raises, never "nothing queued".
             snap = self.status()
             if snap['paused']:
                 return None
@@ -416,11 +453,15 @@ class SealQueue:
         return deepcopy(e)
 
     def start(self):
-        """Recover, then the one worker thread (daemon)."""
+        """Recover, subscribe to the Hub's publication, then the one worker thread (daemon)."""
+        if self._store is None and not self._subscribed:
+            # A RAM callback: the Hub's next publication of a changed seal queue wakes the worker (prog.seal_request).
+            get_hub().on_snapshot(self._on_snapshot)
+            self._subscribed = True
         try:
             self.recover()
-        except Exception:  # noqa: BLE001 — a store that is unmigrated or unreadable still starts the worker,
-            pass           # which fails closed on every tick; HTTP status/queue answers fail closed too
+        except Exception:  # noqa: BLE001 — an unmigrated/unreadable store or unavailable Hub still starts the
+            pass           # worker, which fails closed on every tick; HTTP status/queue answers fail closed too
         self._thread = threading.Thread(target=self._loop, name='seal-queue', daemon=True)
         self._thread.start()
         return self
@@ -429,15 +470,48 @@ class SealQueue:
         self._stop.set()
         self._wake.set()
 
+    def _on_snapshot(self, snapshot):
+        """Hub publication callback (hub thread): wake the worker when the seal queue document actually changed."""
+        if getattr(snapshot, 'status', None) != 'ready':
+            return
+        document = getattr(snapshot, 'seal_queue', None)
+        if document is not getattr(self, '_queue_doc', None):
+            self._queue_doc = document
+            self._wake.set()
+
+    def _idle_wait(self):
+        """The idle worker's wait: the next queued retry's RAM not_before, or five seconds, whichever is sooner.
+
+        Never a SQLite poll and never an inferred empty queue: an unavailable Hub or injected-store failure is
+        the ordinary five-second retry, so the worker keeps looking until the Hub answers."""
+        try:
+            if self._store is not None:
+                entries = ProgRecords.seal_queue_status(self._store).get('entries') or ()
+            else:
+                snapshot = get_hub().snapshot()
+                if (getattr(snapshot, 'status', None) != 'ready'
+                        or getattr(snapshot, 'prog_migrated', True) is False):
+                    return self.lock_seconds
+                document = getattr(snapshot, 'seal_queue', None)
+                entries = (document.get('entries') if hasattr(document, 'get') else None) or ()
+            now = self.clock()
+            upcoming = [float(entry.get('not_before') or 0.0) - now for entry in entries
+                        if hasattr(entry, 'get') and entry.get('state') == 'queued'
+                        and float(entry.get('not_before') or 0.0) > now]
+        except Exception:  # noqa: BLE001 — an unreadable queue is retried, never read as empty
+            return self.lock_seconds
+        return max(0.0, min(self.lock_seconds, min(upcoming))) if upcoming else self.lock_seconds
+
     def _loop(self):
         while not self._stop.is_set():
             try:
                 done = self.run_one()
             except Exception:  # noqa: BLE001 — a broken entry never kills the worker; the next tick tries again
-                done = None
-                self._stop.wait(5)
+                self._wake.wait(timeout=self.lock_seconds)
+                self._wake.clear()
+                continue
             if done is None:
-                self._wake.wait(timeout=5)
+                self._wake.wait(timeout=self._idle_wait())
                 self._wake.clear()
             else:
                 self._stop.wait(self.gap)

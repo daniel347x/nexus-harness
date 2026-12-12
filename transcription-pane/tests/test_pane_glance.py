@@ -198,8 +198,9 @@ class ClaudeGlanceTests(unittest.TestCase):
         finally:
             release.set()
             thread.join()
-        missing = self.glance.glance(uid(77))
-        self.assertEqual((missing["status"], missing["uuid"]), ("unavailable", uid(77)))
+        from app_room_hub import HubUnavailableError
+        with self.assertRaises(HubUnavailableError):
+            self.glance.glance(uid(77))
         for bad in ("cc-" + SESSION, "../" + SESSION, None, SESSION.upper()):
             with self.assertRaises(ValueError):
                 self.glance.glance(bad)

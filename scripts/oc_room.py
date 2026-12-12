@@ -5,8 +5,9 @@ from __future__ import annotations
 import argparse
 import asyncio
 from contextlib import contextmanager, nullcontext
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from datetime import datetime, timezone
+import hashlib
 import json
 from pathlib import Path
 import re
@@ -106,8 +107,9 @@ def parser():
             p.add_argument("--seat", action="append", default=[])
             p.add_argument("--extra-seat", action="append", default=[])
             p.add_argument("--lines-cap", type=int)
-            p.add_argument("--summary")
-            p.add_argument("--summary-file")
+            summary = p.add_mutually_exclusive_group()
+            summary.add_argument("--summary")
+            summary.add_argument("--summary-file")
             p.add_argument("--source", default="manager",
                            choices=("allocator_loop", "allocator_seat", "manager", "dan", "seed"))
             p.add_argument("--expect-version", type=int)
@@ -146,7 +148,9 @@ def parser():
             p.add_argument("--pace", type=float)
             p.add_argument("--for", dest="for_programs", action="append", default=[])
             p.add_argument("--on", dest="families", action="append", default=[])
-            p.add_argument("--why")
+            why = p.add_mutually_exclusive_group()
+            why.add_argument("--why")
+            why.add_argument("--why-file")
             p.add_argument("--scope")
             p.add_argument("--ladder")
             p.add_argument("--roles", action="append", default=[])
@@ -157,7 +161,6 @@ def parser():
             p.add_argument("--no-chinese", dest="no_chinese", action="store_true", default=argparse.SUPPRESS)
             p.add_argument("--disable", dest="disable", action="store_true", default=argparse.SUPPRESS)
             p.add_argument("--verb", dest="directive_verb")
-            p.add_argument("--lines", type=int)
             p.add_argument("--look-id", dest="look_id")
             p.add_argument("--directive-id", dest="directive_id")
             p.add_argument("--actuation-id", dest="actuation_id")
@@ -1619,8 +1622,14 @@ def _ladder_rungs(ladder_id, args):
     return rungs
 
 
+# @beacon[
+#   id=oc-room@allocator_sub,
+#   slice_labels=opc-allocator,opc-room-api,opc-mail,
+#   kind=ast,
+#   comment=Route allocator subcommands through Room and Allocator; directive commit hashes pure caller deltas into deterministic IDs, pre-flights the Conductor, previews only on the read-only store before any writable context or Allocator construction, and otherwise commits policy plus the effective directive, seat rungs, Mail and actuation atomically.,
+# ]
 def _allocator_sub(room, args, target):
-    """The §5.4 `oc.sh room allocator …` subcommands: reads through Room, writes through Allocator only."""
+    """Route allocator reads and writes, with a zero-write directive preview outside the writer context."""
     action, entity = args.get("program") or None, args.get("sub")
     limit = args.get("limit")
     if target == "queue":
@@ -1813,61 +1822,114 @@ def _allocator_sub(room, args, target):
             answer = room.allocator_directives(look_id=args.get("look_id"), limit=100)
             found = [row for row in answer.get("items") or () if row.get("directive_id") == entity]
             return room._answer(items=found, data={"count": len(found)}, coverage={"allocator": "ok"})
-        from engine.alloc import Allocator, DirectiveRecord, DirectiveSeat, canonical_program
+        from engine.alloc import (Allocator, DirectiveRecord, DirectiveSeat, UNSET, canonical_program,
+                                  preview_policy)
+        from engine.alloc.store import VERB_POLICY_STATE, _require_admitted
         from engine.alloc import render as alloc_render
         if not entity:
             raise ValueError(f"allocator directive {action} needs a program or a directive id")
-        conductor_sid = _conductor_session(room)
-        with _alloc_store(room) as store:
-            if action == "commit":
-                key = canonical_program(entity)
-                verb = args.get("directive_verb")
-                if verb not in ("run", "pause", "halt", "stop"):
-                    raise ValueError("directive commit needs --verb run|pause|halt|stop")
-                lines = args.get("lines")
-                closed = tuple(str(family).strip() for family in (args.get("close") or [])
-                               if str(family).strip())
-                audit_level = args.get("audit_level")
-                if audit_level is not None and audit_level not in ("thorough", "standard", "light"):
-                    raise ValueError(f"invalid --audit-level: {audit_level!r}")
-                wait_until = _when(args.get("wait_until")) if args.get("wait_until") is not None else None
-                wait_reason = str(args.get("wait_reason") or "")
-                wait_account = str(args.get("wait_account") or "")
-                has_wait = 1 if (wait_until is not None or wait_reason or wait_account) else 0
-                seat_rows, role_seats_map = [], {}
-                for value in args.get("seat") or []:
-                    role, sep, agent = str(value).partition("=")
-                    role, agent = role.strip(), agent.strip()
-                    if not sep or not role or not agent:
-                        raise ValueError("--seat expects ROLE=AGENT")
-                    rank = sum(1 for row in seat_rows if row.role_or_ladder == role)
-                    seat_rows.append(DirectiveSeat(role_or_ladder=role, rank_order=rank, agent=agent,
-                                                   account="", slot_count=1))
-                    role_seats_map.setdefault(role, agent)
-                record = DirectiveRecord(
-                    program=key, verb=verb, why=str(args.get("why") or ""),
-                    has_lines=1 if lines is not None else 0,
-                    lines=lines if lines is not None else None,
-                    has_seats=1 if seat_rows else 0,
-                    has_closed_families=1 if closed else 0, closed_families=closed,
-                    has_audit_level=1 if audit_level is not None else 0, audit_level=audit_level,
-                    has_wait=has_wait, wait_until=wait_until, wait_reason=wait_reason,
-                    wait_account=wait_account,
-                    created_by=calling_session() or "operator", created_at=time.time())
-                body = (_read_text_arg(args["message_file"]) if args.get("message_file")
-                        else alloc_render.compose_steer(record, seats=seat_rows))
+        if action == "commit":
+            key = canonical_program(entity)
+            verb = args.get("directive_verb")
+            if verb not in VERB_POLICY_STATE:
+                raise ValueError("directive commit needs --verb run|pause|halt|stop")
+            lines_cap = UNSET if args.get("lines_cap") is None else args["lines_cap"]
+            expect_ver = UNSET if args.get("expect_version") is None else args["expect_version"]
+            closed = tuple(sorted(set(str(family).strip() for family in (args.get("close") or [])
+                                      if str(family).strip())))
+            opened = tuple(sorted(set(str(family).strip() for family in (args.get("open") or [])
+                                      if str(family).strip())))
+            extras = tuple(sorted(set(str(agent).strip() for agent in (args.get("extra_seat") or []))))
+            audit_level = args.get("audit_level")
+            if audit_level is not None and audit_level not in ("thorough", "standard", "light"):
+                raise ValueError(f"invalid --audit-level: {audit_level!r}")
+            wait_until = _when(args.get("wait_until")) if args.get("wait_until") is not None else None
+            wait_reason = str(args.get("wait_reason") or "")
+            wait_account = str(args.get("wait_account") or "")
+            why = (_read_text_arg(args["why_file"]) if args.get("why_file") is not None
+                   else str(args.get("why") or ""))
+            body = _read_text_arg(args["message_file"]) if args.get("message_file") is not None else None
+            if args.get("summary_file") is not None:
+                line_summary = _read_text_arg(args["summary_file"])
+            elif args.get("summary") is not None:
+                line_summary = args["summary"]
+            elif body is not None:
+                line_summary = next((line.strip()[:240] for line in body.splitlines() if line.strip()), "")
+            else:
+                line_summary = UNSET
+            seat_rows, role_seats_map = [], {}
+            for value in args.get("seat") or []:
+                role, sep, agent = str(value).partition("=")
+                role, agent = " ".join(role.lower().split()), agent.strip()
+                if not sep or not role or not agent:
+                    raise ValueError("--seat expects ROLE=AGENT")
+                rank = sum(1 for row in seat_rows if row.role_or_ladder == role)
+                seat_rows.append(DirectiveSeat(role_or_ladder=role, rank_order=rank, agent=agent,
+                                               account="", slot_count=1))
+                role_seats_map.setdefault(role, agent)
+            for rank, agent in enumerate(extras):
+                seat_rows.append(DirectiveSeat(role_or_ladder="extra_seat", rank_order=rank, agent=agent,
+                                               account="", slot_count=1))
+            seat_rows.sort(key=lambda seat: (seat.role_or_ladder, seat.rank_order))
+            canonical_payload = json.dumps(
+                (key, verb, closed, opened,
+                 [(seat.role_or_ladder, seat.rank_order, seat.agent, seat.account, seat.slot_count)
+                  for seat in seat_rows if seat.role_or_ladder != "extra_seat"],
+                 extras, None if lines_cap is UNSET else lines_cap, audit_level, wait_until,
+                 wait_reason, wait_account, why, None if line_summary is UNSET else line_summary,
+                 body, None if expect_ver is UNSET else expect_ver),
+                ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False)
+            core = key[4:-1]
+            digest = hashlib.sha256(canonical_payload.encode("utf-8")).hexdigest()[:12]
+            directive_id = args.get("directive_id") or f"dir:{core}:{digest}"
+            actuation_id = args.get("actuation_id") or f"act:{directive_id}"
+            message_key = f"alloc-dir:{directive_id}"
+            record = DirectiveRecord(
+                program=key, verb=verb, why=why, has_lines=int(lines_cap is not UNSET),
+                lines=None if lines_cap is UNSET else lines_cap, has_seats=int(bool(seat_rows)),
+                # --close and --open are deltas, never an absolute replacement of existing closures.
+                has_closed_families=0, closed_families=(),
+                has_audit_level=int(audit_level is not None), audit_level=audit_level,
+                has_wait=int(wait_until is not None or bool(wait_reason or wait_account)),
+                wait_until=wait_until, wait_reason=wait_reason, wait_account=wait_account,
+                created_by=calling_session() or "operator", created_at=time.time())
+            _preflight_conductor([key])
+            if args.get("dry_run"):
+                with room.store.read_snapshot():
+                    _require_admitted(room.store)
+                    before, policy = preview_policy(
+                        room.store, key, state=VERB_POLICY_STATE[verb], add_closed=closed,
+                        remove_closed=opened, set_seats=role_seats_map or None, add_extra=extras,
+                        lines_cap=lines_cap, line_summary=line_summary, source=args.get("source") or "manager",
+                        updated_by=calling_session() or "operator",
+                        expect_version=None if expect_ver is UNSET else expect_ver)
+                    Mail(room.store).require_live()
+                    preview_record = replace(
+                        record, has_closed_families=int(bool(closed or opened)),
+                        closed_families=tuple(policy["closed_families"]) if closed or opened else ())
+                    preview_body = (alloc_render.compose_steer(preview_record, seats=seat_rows)
+                                    if body is None else body)
+                return room._answer(data={"dry_run": True, "directive_id": directive_id,
+                                          "actuation_id": actuation_id, "message_key": message_key,
+                                          "policy": policy, "before": before, "message_body": preview_body},
+                                    coverage={"allocator": "ok"})
+            conductor_sid = _conductor_session(room)
+            with _alloc_store(room) as store:
                 policy, directive, actuation, message = Allocator(store).commit_directive_and_notify(
                     program=key, directive=record, seats=tuple(seat_rows), look_id=args.get("look_id"),
                     slot=int(args.get("slot") or 0), message_body=body,
-                    message_key=f"allocator-cli:{key}:{uuid.uuid4()}",
-                    set_seats=role_seats_map or None,
+                    directive_id=directive_id, actuation_id=actuation_id, message_key=message_key,
+                    add_closed=closed, remove_closed=opened, set_seats=role_seats_map or None,
+                    add_extra=extras, lines_cap=lines_cap, line_summary=line_summary,
+                    expected_policy_version=expect_ver, source=args.get("source") or "manager",
                     updated_by=calling_session() or "operator",
                     caller_conductor_session=conductor_sid)
                 return room._answer(data={"policy": policy, "directive": directive,
                                           "actuation": actuation,
                                           "message": _mail_summary(message, now=float(room.clock()))
                                           if message else None}, coverage={"allocator": "ok"})
-            if action == "withdraw":
+        if action == "withdraw":
+            with _alloc_store(room) as store:
                 return room._answer(data=alloc_render.withdraw_directive(
                     store, entity, by=calling_session() or "manager"), coverage={"allocator": "ok"})
         raise ValueError("expected allocator directive list|get|commit|withdraw")
@@ -2865,8 +2927,16 @@ def _failure(code, message, *, data=None, coverage=None):
             "has_more": False, "next_cursor": None, "error": {"code": code, "message": message}}
 
 
+# @beacon[
+#   id=oc-room@allocator_write,
+#   slice_labels=opc-allocator,opc-room-api,
+#   kind=ast,
+#   comment=Select writable Room opens only for explicit allocator mutations; every --dry-run, including directive commit and set, selects the strict read-only Room instead.,
+# ]
 def _allocator_write(args) -> bool:
-    """Whether one allocator invocation writes SQLite; only those open the writable store in main()."""
+    """Whether an allocator invocation needs a writer; dry runs always use the strict reader."""
+    if bool(getattr(args, "dry_run", False)):
+        return False
     target, action = getattr(args, "target", None), getattr(args, "program", None)
     if target == "set":
         return True
@@ -2883,7 +2953,7 @@ def _allocator_write(args) -> bool:
 #   id=oc-room@main,
 #   slice_labels=opc-room-api,opc-basic,opc-mail,
 #   kind=ast,
-#   comment=Route Room questions and explicit tenure, handover, Mail, batch, Docket, program-record, typed migration, Boom, Mark, close and allocator commands under the same envelope. Preserve --db pinning and every typed error code. Only explicit writers open writable stores; allocator mutations retain pre-flight and transactional Conductor checks. import-w6 and export-mirrors preserve dry runs and post-commit one-way mirrors. Mail admission, migration gates and Conductor SystemExit retain their existing exit semantics without YAML authority fallback.,
+#   comment=Route Room questions and explicit tenure, handover, Mail, batch, Docket, program-record, typed migration, Boom, Mark, close and allocator commands with one JSON envelope and typed exits. Preserve --db pinning; directive commit pre-flights before Room open, every allocator dry run selects a strict reader without Allocator construction, and live directives commit policy, effective directive, seats, Mail and actuation atomically. MailNotLive exits 75; Conductor and unknown allocator refusals retain exit 5. Cutovers and mirrors retain explicit apply and post-commit publication without YAML authority fallback.,
 # ]
 def main(argv=None):
     """Select a reader or explicit command store (``--db`` pins every verb to that explicit engine store), dispatch once
@@ -2893,6 +2963,11 @@ def main(argv=None):
     try:
         args = parser().parse_args(argv)
         verb, as_json = args.verb, getattr(args, "json", False)
+        if (verb == "allocator" and args.target == "directive" and args.program == "commit"
+                and args.sub):
+            # Preflight before the pinned Room open; dispatch also fences direct API callers.
+            from engine.alloc import canonical_program
+            _preflight_conductor([canonical_program(args.sub)])
         db_path = getattr(args, "db", None)
         if _command_verb(args):
             room = Room.open_commands(db_path) if db_path else Room.open_commands()

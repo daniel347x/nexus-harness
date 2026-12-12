@@ -162,6 +162,12 @@ def read_look(store, program):
     return found.get("*"), found.get(scopes[1]) if len(scopes) > 1 else None
 
 
+# @beacon[
+#   id=engine-alloc@preview_policy,
+#   slice_labels=opc-allocator,opc-engine,
+#   kind=ast,
+#   comment=Validate and merge one caller-input policy delta on the supplied read-only store with version CAS and no transaction or schema initialization; the writer uses this same rule inside its locked transaction.,
+# ]
 def preview_policy(store, program, *, state=UNSET, closed_families=UNSET, add_closed=(), remove_closed=(),
                    role_seats=UNSET, set_seats=None, extra_seats=UNSET, add_extra=(), lines_cap=UNSET,
                    line_summary=UNSET, source, updated_by, expect_version=None, now=None):
@@ -328,7 +334,7 @@ def _policy_extras(*, state=UNSET, closed_families=UNSET, add_closed=(), remove_
 
 
 def _directive_payload(program, record: DirectiveRecord, seats, policy_extras=None) -> str:
-    """Canonical semantic payload for the idempotency key: the caller's hash is never trusted."""
+    """Hash only caller inputs, never an effective policy read or an automatically rendered body."""
     payload = {
         "program": program,
         "verb": record.verb,
@@ -454,13 +460,13 @@ class Allocator:
                             remove_closed=(), role_seats=UNSET, set_seats=None, extra_seats=UNSET,
                             add_extra=(), lines_cap=UNSET, line_summary=UNSET, source, updated_by,
                             expect_version=None, now=None):
-        """Apply one validated policy change on the caller's open transaction and journal its event."""
+        """Merge via the shared preview rule inside the caller's locked transaction, then write and journal."""
         old, row = preview_policy(
             self.store, program, state=state, closed_families=closed_families, add_closed=add_closed,
             remove_closed=remove_closed, role_seats=role_seats, set_seats=set_seats, extra_seats=extra_seats,
             add_extra=add_extra, lines_cap=lines_cap, line_summary=line_summary, source=source,
             updated_by=updated_by, expect_version=expect_version, now=now)
-        program, at = row["program"], row["updated_at"]
+        program = row["program"]
         keys = tuple(row)
         values = tuple(_dump(row[k]) if k in JSON_FIELDS else row[k] for k in keys)
         if old:
@@ -473,7 +479,7 @@ class Allocator:
         else:
             tx.execute(f"INSERT INTO alloc_program_policy ({','.join(keys)}) "
                        f"VALUES ({','.join('?' for _ in keys)})", values)
-        tx.event("alloc.policy_changed", at=at, program=program, subject=program, before=old, policy=row,
+        tx.event("alloc.policy_changed", at=row["updated_at"], program=program, subject=program, before=old, policy=row,
                  module="alloc")
         return row
 
@@ -508,13 +514,13 @@ class Allocator:
     #   id=engine-alloc@commit_directive_and_notify,
     #   slice_labels=opc-allocator,opc-mail,opc-engine,
     #   kind=ast,
-    #   comment=Commit one directive revision, its normalized seat rungs, the policy change, the outbox message and the actuation row in ONE literal ("alloc", "msg") transaction: idempotency on (directive_id, actuation_id, recomputed payload_sha256 over the directive and every policy delta) first, then the complete C15 witnesses and the in-transaction Conductor tenure check before Mail.send, and a re-read four-tuple on both the first commit and an identical retry; only an effective directive supersedes the program's current one, the actuation row keeps the change's line/seat/credit/decision evidence, and mail= names the outbox to use.,
+    #   comment=Commit policy first then its canonical effective directive and seat rungs, optional in-transaction compose_steer, Mail message and actuation in ONE literal ("alloc", "msg") transaction. Pure caller-input policy_extras hashing makes retries stable after intervening policy edits; idempotency precedes all C15 witnesses and the Conductor tenure fence. Explicit empty bodies still fail inside Mail.send and every failure rolls back the five tables together.,
     # ]
     def commit_directive_and_notify(self, *, program, directive: DirectiveRecord = DirectiveRecord(),
                                     seats: tuple[DirectiveSeat, ...] = (),
                                     actuation: ActuationRecord = ActuationRecord(),
                                     directive_id=None, actuation_id=None, look_id=None, slot=None, verb=None,
-                                    lines=UNSET, has_lines=UNSET, message_body: str = "", message_key: str = "",
+                                    lines=UNSET, has_lines=UNSET, message_body: str | None = None, message_key: str = "",
                                     source: str = "allocator_loop", updated_by: str = "allocator", now=None,
                                     kind: str = "steer", when: str = "now", sender: str = "role:allocator",
                                     sender_actor: str = "allocator", sender_class: str = "standing_role",
@@ -527,7 +533,7 @@ class Allocator:
                                     expected_hold_version=UNSET, expected_ladders_revision=UNSET,
                                     expected_budget_revision=UNSET, expect_policy_version=UNSET,
                                     caller_conductor_session=None, mail=None):
-        """Commit one acting steer atomically; → (policy, directive, actuation, message) re-read from the store."""
+        """Commit a pure-input delta and its effective steer atomically; render an omitted body only after the merge."""
         _require_admitted(self.store)
         prog = canonical_program(program)
         at = _at(now)
@@ -560,6 +566,14 @@ class Allocator:
                                        remove_closed=remove_closed, role_seats=role_seats, set_seats=set_seats,
                                        extra_seats=extra_seats, add_extra=add_extra, lines_cap=lines_cap,
                                        line_summary=line_summary)
+        # These remain caller inputs, including omission. Never hash an effective policy or compose_steer's output.
+        policy_extras.update(message_body=message_body, look_id=record.look_id or act.look_id, slot=slot,
+                             has_expected_policy_version=int(expected_policy_version is not UNSET
+                                                             or expect_policy_version is not UNSET),
+                             expected_policy_version=(expected_policy_version
+                                                      if expected_policy_version is not UNSET
+                                                      else expect_policy_version
+                                                      if expect_policy_version is not UNSET else None))
         payload_sha256 = _directive_payload(prog, record, seat_records, policy_extras=policy_extras)
 
         mail_obj = mail if mail is not None else self.mail
@@ -622,34 +636,7 @@ class Allocator:
             if caller_conductor_session is not None:
                 self._require_live_conductor(tx, prog, caller_conductor_session)
 
-            # Only an effective directive supersedes the program's current one; a proposal leaves it standing.
-            new_disposition = "effective" if record.disposition == "effective" else record.disposition
-            if current_directive_id is not None and new_disposition == "effective":
-                tx.execute("UPDATE alloc_directives SET disposition='superseded' WHERE directive_id=?",
-                           (current_directive_id,))
-            directive_row = {"directive_id": record.directive_id, "payload_sha256": payload_sha256,
-                             "look_id": look, "program": prog, "verb": record.verb,
-                             "disposition": new_disposition,
-                             "supersedes_directive_id": current_directive_id if new_disposition == "effective" else None,
-                             "has_lines": int(bool(record.has_lines)),
-                             "lines": record.lines if record.has_lines else None,
-                             "lines_held_by_dan": int(bool(record.lines_held_by_dan)),
-                             "has_audit_level": int(bool(record.has_audit_level)),
-                             "audit_level": record.audit_level if record.has_audit_level else None,
-                             "has_seats": int(bool(record.has_seats) or bool(seat_records)),
-                             "has_closed_families": int(bool(record.has_closed_families)),
-                             "closed_families_json": list(record.closed_families) if record.has_closed_families else [],
-                             "has_wait": int(bool(record.has_wait)),
-                             "wait_until": record.wait_until if record.has_wait else None,
-                             "wait_reason": record.wait_reason, "wait_account": record.wait_account,
-                             "why": record.why, "rendered_text": message_body,
-                             "created_at": record.created_at or at, "created_by": record.created_by or updated_by}
-            _insert_row(tx, "alloc_directives", directive_row)
-            for seat in seat_records:
-                _insert_row(tx, "alloc_directive_seats",
-                            {"directive_id": record.directive_id, "role_or_ladder": seat.role_or_ladder,
-                             "rank_order": int(seat.rank_order), "agent": seat.agent, "account": seat.account,
-                             "slot_count": int(seat.slot_count)})
+            # The locked policy is the authority for every effective value recorded or rendered below.
             policy_state = VERB_POLICY_STATE[record.verb] if state is UNSET else state
             policy_closed = (list(record.closed_families) if record.has_closed_families
                              else UNSET) if closed_families is UNSET else closed_families
@@ -660,9 +647,53 @@ class Allocator:
                 extra_seats=extra_seats, add_extra=add_extra, lines_cap=policy_lines,
                 line_summary=line_summary, source=(source if source in SOURCES else "allocator_loop"),
                 updated_by=updated_by or "allocator", now=at)
+            has_closed = bool(record.has_closed_families or closed_families is not UNSET
+                              or add_closed or remove_closed)
+            has_effective_lines = bool(record.has_lines or (
+                isinstance(lines_cap, int) and not isinstance(lines_cap, bool)))
+            effective_record = replace(
+                record, program=prog, has_closed_families=int(has_closed),
+                closed_families=tuple(policy["closed_families"]) if has_closed else (),
+                has_lines=int(has_effective_lines), lines=policy["lines_cap"] if has_effective_lines else None,
+                has_seats=int(bool(record.has_seats or seat_records)))
+            if message_body is None:
+                from . import render as alloc_render
+
+                effective_body = alloc_render.compose_steer(effective_record, seats=seat_records)
+            else:
+                effective_body = message_body
+
+            # Only an effective directive supersedes the program's current one; a proposal leaves it standing.
+            new_disposition = "effective" if record.disposition == "effective" else record.disposition
+            if current_directive_id is not None and new_disposition == "effective":
+                tx.execute("UPDATE alloc_directives SET disposition='superseded' WHERE directive_id=?",
+                           (current_directive_id,))
+            directive_row = {"directive_id": record.directive_id, "payload_sha256": payload_sha256,
+                             "look_id": look, "program": prog, "verb": record.verb,
+                             "disposition": new_disposition,
+                             "supersedes_directive_id": current_directive_id if new_disposition == "effective" else None,
+                             "has_lines": effective_record.has_lines,
+                             "lines": effective_record.lines,
+                             "lines_held_by_dan": int(bool(record.lines_held_by_dan)),
+                             "has_audit_level": int(bool(record.has_audit_level)),
+                             "audit_level": record.audit_level if record.has_audit_level else None,
+                             "has_seats": effective_record.has_seats,
+                             "has_closed_families": effective_record.has_closed_families,
+                             "closed_families_json": list(effective_record.closed_families),
+                             "has_wait": int(bool(record.has_wait)),
+                             "wait_until": record.wait_until if record.has_wait else None,
+                             "wait_reason": record.wait_reason, "wait_account": record.wait_account,
+                             "why": record.why, "rendered_text": effective_body,
+                             "created_at": record.created_at or at, "created_by": record.created_by or updated_by}
+            _insert_row(tx, "alloc_directives", directive_row)
+            for seat in seat_records:
+                _insert_row(tx, "alloc_directive_seats",
+                            {"directive_id": record.directive_id, "role_or_ladder": seat.role_or_ladder,
+                             "rank_order": int(seat.rank_order), "agent": seat.agent, "account": seat.account,
+                             "slot_count": int(seat.slot_count)})
             message = mail_obj.send(
                 key=message_key, kind=kind, when=when, sender=sender, recipient=f"program:{prog}", program=prog,
-                body=message_body, authority=authority, sender_actor=sender_actor, sender_class=sender_class,
+                body=effective_body, authority=authority, sender_actor=sender_actor, sender_class=sender_class,
                 author_kind=author_kind, policy_kinds=policy_kinds, wake_landed=False, tx=tx)
             actuation_row = {"actuation_id": actuation_id, "look_id": look, "slot": slot,
                              "kind": act.kind, "subject": act.subject or prog, "mode": act.mode,

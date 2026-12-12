@@ -1,4 +1,4 @@
-"""Shared read-only Room access and complete paged reads for Manager App readers."""
+"""Hub-only paging helpers and serialization for the App's three non-engine stores."""
 from __future__ import annotations
 
 import os
@@ -15,43 +15,11 @@ from engine.room import Room
 from engine.store import StoreError, default_path
 
 ROOM_READ_ERRORS = (StoreError, sqlite3.Error, OSError)
-# One process-wide lock serializing Manager App SQLite reads against CPython's
+# One process-wide lock serializing the three separate App stores against CPython's
 # _sqlite3.Cursor.fetchall() per-row GIL release/reacquire futex convoy (measured:
 # 8 concurrent multi-hundred-row readers = ~40 s wall / ~71 s CPU unlocked vs
 # ~0.29 s wall / ~0.30 s CPU serialized).
 SQLITE_READ_LOCK = threading.RLock()
-
-
-class _SerializedProxy:
-    """Delegate attribute access to ``target`` while serializing callable calls under ``SQLITE_READ_LOCK``.
-
-    Dynamic lookup preserves class-level monkeypatches (such as ``Room.session`` in tests) and passes
-    non-callable attributes (such as ``room.store``) through directly."""
-
-    __slots__ = ('_target',)
-
-    def __init__(self, target):
-        object.__setattr__(self, '_target', target)
-
-    def __getattr__(self, name: str):
-        target = object.__getattribute__(self, '_target')
-        attr = getattr(target, name)
-        if not callable(attr):
-            return attr
-
-        def _locked(*args, **kwargs):
-            with SQLITE_READ_LOCK:
-                return getattr(target, name)(*args, **kwargs)
-
-        return _locked
-
-    def __repr__(self) -> str:
-        return repr(object.__getattribute__(self, '_target'))
-
-
-def serialize_sqlite(target):
-    """Wrap a SQLite-backed reader object so its method calls serialize on ``SQLITE_READ_LOCK``."""
-    return target if isinstance(target, _SerializedProxy) else _SerializedProxy(target)
 
 
 class SerializedCursor(sqlite3.Cursor):
@@ -115,33 +83,6 @@ def store_identity(path: str | os.PathLike | None = None) -> tuple[str, int, int
         return str(resolved), st.st_dev, st.st_ino
     except OSError:
         return None
-
-
-# @beacon[
-#   id=opc-pane@open_room,
-#   slice_labels=opc-pane,opc-programs,opc-host-callers,opc-room-api,
-#   kind=ast,
-#   comment=Read-only Room opener and paged drain helpers for Manager App readers; returns None on missing or unreadable engine store with zero direct SQLite connections and wraps returned Room objects so concurrent App threads serialize SQLite reads on SQLITE_READ_LOCK without triggering CPython's per-row fetchall GIL futex convoy.,
-# ]
-def open_room(db_path: str | os.PathLike | None = None) -> Room | None:
-    """Open only an existing readable Room, without schema admission or writes."""
-    try:
-        with SQLITE_READ_LOCK:
-            room = Room.open() if db_path is None else Room.open(db_path)
-        return serialize_sqlite(room)
-    except ROOM_READ_ERRORS:
-        return None
-
-
-def close_room(room: Room | None) -> None:
-    """Release a cached Room's reader, including after a failed read."""
-    if room is not None:
-        target = getattr(room, '_target', room)
-        try:
-            with SQLITE_READ_LOCK:
-                target.store.close()
-        except Exception:
-            pass
 
 
 # @beacon[

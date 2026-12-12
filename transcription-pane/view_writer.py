@@ -123,8 +123,10 @@ class WriterSources:
     The Claude host is asked narrowly, never for its whole inventory: one session by its exact id,
     and the Managers by role (v1 ``list`` selectors, answered from the host's indexes)."""
 
-    def __init__(self, claude=None, archive=None):
+    def __init__(self, claude=None, archive=None, *, hub=None):
         self.claude, self.archive = claude, archive
+        from app_room_hub import get_hub
+        self.hub = hub or get_hub()
         self._sessions = None
         self._records = {}
         self._managers = None
@@ -143,46 +145,18 @@ class WriterSources:
         return self._sessions
 
     def seats(self, node):
-        if AP.fullmatch(node['handle']):
-            room = pane_room.open_room()
-            try:
-                items, ans = pane_room.drain_socket(room, node['handle']) if room is not None else ([], None)
-            finally:
-                pane_room.close_room(room)
-            if pane_room.drain_ok(ans):
-                if not items:
-                    return []
-                rows = {}
-                for item in items:
-                    sid = item['id']
-                    row = {
-                        'id': sid,
-                        'backend': item.get('backend') or _backend_of(sid),
-                        'created': _seconds(item.get('created')),
-                        'title': item.get('title') or sid,
-                    }
-                    if (item.get('end_reason') in ('trimmed', 'forgotten', 'archived')
-                            or (item.get('state') in ('closed', 'ended')
-                                and self.history_copy(row) is not None)):
-                        row['archived'] = True
-                    rows[sid] = row
-                return sorted(rows.values(), key=lambda r: r['created'], reverse=True)
-        from oc_seat import socket_rows
-        sessions = self.sessions()
-        # AP form is canonical in the seat records. Also ask any UUID spelling
-        # actually present in OpenCode metadata, without enumerating histories.
-        handles = [node['handle']]
-        handles += sorted({(s.get('metadata') or {}).get('socket') for s in sessions
-                           if (s.get('metadata') or {}).get('socket') in _aliases(node)} - set(handles))
-        if not AP.fullmatch(node['handle']):
-            handles = list(dict.fromkeys(handles + [node['uuid'][:8]]))
+        items = self.hub.view_root_context(node['handle'])['sessions']
         rows = {}
-        for handle in handles:
-            for created, sid, status, _, title in socket_rows(handle, sessions, False, {}):
-                rows[sid] = {'id': sid, 'backend': _backend_of(sid),
-                             'created': created / 1000, 'title': title}  # socket_rows' documented milliseconds
-                if status == 'trimmed into 📦 History':
-                    rows[sid]['archived'] = True
+        for item in items:
+            if item.get('socket') != node['handle']:
+                continue
+            sid = item['id']
+            row = {'id': sid, 'backend': item.get('backend') or _backend_of(sid),
+                   'created': _seconds(item.get('created')), 'title': item.get('title') or sid}
+            if (item.get('end_reason') in ('trimmed', 'forgotten', 'archived')
+                    or (item.get('state') in ('closed', 'ended') and self.history_copy(row) is not None)):
+                row['archived'] = True
+            rows[sid] = row
         return sorted(rows.values(), key=lambda r: r['created'], reverse=True)
 
     def host_record(self, sid):
@@ -208,11 +182,8 @@ class WriterSources:
                 **({'archived': True} if record.get('archived') else {})}
 
     def candidate(self, backend, sid):
-        room = pane_room.open_room()
-        try:
-            res = room.session(sid, index_only=True) if room is not None else None
-        finally:
-            pane_room.close_room(room)
+        data = self.hub.session_lookup(sid)
+        res = {'ok': True, 'coverage': {'store': 'ok'}, 'data': data}
         if (isinstance(res, dict) and res.get('ok')
                 and (res.get('coverage') or {}).get('store') != 'silent'
                 and isinstance(res.get('data'), dict)
@@ -287,7 +258,7 @@ class WriterSources:
     #   id=opc-pane@WriterSources.managers,
     #   slice_labels=opc-pane,opc-view,opc-room-api,
     #   kind=ast,
-    #   comment=Find the Manager sessions whose exact Manager-Session number (and optional letter) matches a dock name: one narrow read-only Room.sessions(kind='manager', limit=200) page, more only while has_more, never the whole session inventory and never a Claude-host fallback; an unreadable Room answers no matches.,
+    #   comment=Find the exact Manager-Session number and optional letter in AppRoomHub's immutable session map; inspect at most 500 matching Manager rows, with no request-thread engine reader or host-inventory fallback. An unavailable Hub propagates explicitly.,
     # ]
     def managers(self, name):
         matches = []
@@ -298,32 +269,8 @@ class WriterSources:
             m = MANAGER.search(title or '')
             return m and (int(m[1]), m[2]) == wanted
 
-        items = []
-        ok = False
-        room = pane_room.open_room()
-        try:
-            if room is not None:
-                cursor = None
-                seen_cursors = set()
-                while True:
-                    ans = room.sessions(kind='manager', limit=200, cursor=cursor)
-                    if not isinstance(ans, dict) or not ans.get('ok'):
-                        ok = False
-                        items = []
-                        break
-                    ok = True
-                    items.extend(ans.get('items') or ())
-                    if not ans.get('has_more'):
-                        break
-                    nxt = ans.get('next_cursor')
-                    if not nxt or nxt in seen_cursors:
-                        break
-                    seen_cursors.add(nxt)
-                    cursor = nxt
-        finally:
-            pane_room.close_room(room)
-        if not ok:
-            return []
+        items = [row for row in self.hub.require_ready().sessions_by_id.values()
+                 if row.get('kind') == 'manager' and same(row.get('title'))][:500]
         for item in items:
             if same(item.get('title')):
                 sid = item['id']
@@ -344,28 +291,7 @@ class WriterSources:
             return []  # host associations are not assumed; History only stores tool previews
         from opencode_programs import Unavailable
 
-        def _native_writing():
-            index = self.index(candidate)
-            messages = [dict(m.data, sessionID=candidate['id']) for m in index.messages]
-            writes = writing_call(messages, node, ((index.session.get('time') or {}).get('created') or 0) / 1000)
-            # Use the conversation reader's own byte counts and timestamps, never a second size rule.
-            facts = {c['star']['key']: c for r in index.rows for c in r.get('calls', []) if c.get('star')}
-            for write in writes:
-                call = facts.get(write['key'], {})
-                write.update(time=call.get('time'), inputBytes=call.get('inputBytes'), outputBytes=call.get('outputBytes'))
-                if call.get('time') is not None:
-                    write['writtenAt'] = call['time']
-            return sorted(writes, key=lambda w: w['writtenAt'], reverse=True)
-
-        room = pane_room.open_room()
-        try:
-            if room is None:
-                return _native_writing()
-            items, ans = pane_room.drain_turns(
-                room, candidate['id'], page_size=200, body=True, include_tool_bodies=True,
-            )
-        finally:
-            pane_room.close_room(room)
+        items, ans = self.hub.view_turns(candidate['id'], maximum=500)
 
         err = ans.get('error') if isinstance(ans, dict) and isinstance(ans.get('error'), dict) else None
         if err and err.get('code') == 'copy_unavailable':
@@ -401,11 +327,6 @@ class WriterSources:
         )
         msg = (err.get('message') if err else None) or 'Room turns unavailable'
         self.warnings.append(f'{code}: {msg}')
-        if code in ('not_found', 'unknown_coverage'):
-            try:
-                return _native_writing()
-            except (OSError, Unavailable, ReaderError, ValueError, RuntimeError):
-                raise RuntimeError(f'{code}: {msg}') from None
         raise RuntimeError(f'{code}: {msg}')
 
     def turn(self, candidate, write):
@@ -467,7 +388,7 @@ class WriterSources:
 #   id=opc-pane@resolve_writer,
 #   slice_labels=opc-pane,opc-room-api,
 #   kind=ast,
-#   comment=Read-only View writer lookup over Room ownership (nearest recorded socket, then every cursor page of the program's Room tenures and Conductors, then structural Manager Dock; an unavailable Room is found=False with no root-YAML fallback) and complete Room.turns drains with optional native enrichment, explicit copy_unavailable and non-copy error disclosure, and read-only Antigravity live turn descriptors. A program's tenure chain resolves to its newest Conductor by rule; an ambiguous socket or Manager list waits for a candidate selection; recorded trimmed sessions use History.,
+#   comment=Read-only View writer lookup through AppRoomHub's bounded socket/program tenure context and stored turns, then structural Manager Dock; no request-thread engine opens, root-YAML fallback or native cold fallback. Keeps optional native byte enrichment, explicit copy errors, read-only live descriptors and exact History copies.,
 # ]
 def resolve_writer(handle, client, sources=None, candidate_id=None, call_key=None):
     """List recorded owners and cheap writing evidence; open only one candidate or an explicit selection."""
@@ -489,45 +410,20 @@ def resolve_writer(handle, client, sources=None, candidate_id=None, call_key=Non
         for node in nodes:
             if not re.search(r'(?:^|\s)#prog-root(?:\s|$)', node['name']):
                 continue
-            room = pane_room.open_room()
             tenure_rows, conductor_sids = [], []
-            try:
-                if room is not None:
-                    # Room pages newest-first at its default 20 rows: 24 tenures only reach their older
-                    # rows through the cursor, so the drain keeps page_size at that default.
-                    tenures, t_ans = pane_room.drain_tenures(room, node['handle'], page_size=20, index_only=True)
-                    if pane_room.drain_ok(t_ans):
-                        for t in tenures:
-                            sid = t.get('session')
-                            if (isinstance(sid, str)
-                                    and sid.startswith(('cc-', 'ses_', 'agy-'))
-                                    and sid not in ('cc-', 'ses_', 'agy-')):
-                                tenure_rows.append((sid, t.get('started_at')))
-                    if not tenure_rows:
-                        prog_data, p_items, p_ans = pane_room.drain_program_sessions(
-                            room, node['handle'], index_only=True,
-                        )
-                        if pane_room.drain_ok(p_ans):
-                            seen = set()
-                            for it in p_items:
-                                if isinstance(it, dict) and (it.get('kind') == 'conductor' or it.get('role') == 'conductor'):
-                                    sid = it.get('id')
-                                    if (isinstance(sid, str)
-                                            and sid.startswith(('cc-', 'ses_', 'agy-'))
-                                            and sid not in ('cc-', 'ses_', 'agy-')
-                                            and sid not in seen):
-                                        seen.add(sid)
-                                        conductor_sids.append(sid)
-                            holder = prog_data.get('holder') if isinstance(prog_data, dict) else None
-                            holder_sid = holder.get('session') if isinstance(holder, dict) else None
-                            if (isinstance(holder_sid, str)
-                                    and holder_sid.startswith(('cc-', 'ses_', 'agy-'))
-                                    and holder_sid not in ('cc-', 'ses_', 'agy-')
-                                    and holder_sid not in seen):
-                                seen.add(holder_sid)
-                                conductor_sids.append(holder_sid)
-            finally:
-                pane_room.close_room(room)
+            from app_room_hub import get_hub
+            context = getattr(sources, 'hub', None) or get_hub()
+            context = context.view_root_context(node['handle'], max_sessions=500, max_tenures=500)
+            for tenure in context['tenures']:
+                sid = tenure.get('session')
+                if isinstance(sid, str) and sid.startswith(('cc-', 'ses_', 'agy-')):
+                    tenure_rows.append((sid, tenure.get('started_at')))
+            if not tenure_rows:
+                conductor_sids = [it['id'] for it in context['sessions']
+                                  if it.get('kind') == 'conductor' or it.get('role') == 'conductor']
+                holder = (context.get('program') or {}).get('holder') or {}
+                if holder.get('session') and holder['session'] not in conductor_sids:
+                    conductor_sids.append(holder['session'])
             for sid, since in tenure_rows:
                 cand = dict(sources.candidate(_backend_of(sid), sid))
                 if not cand.get('created') and since:

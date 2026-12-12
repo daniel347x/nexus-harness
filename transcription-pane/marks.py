@@ -27,6 +27,7 @@ if _SCRIPTS not in sys.path:
     sys.path.insert(0, _SCRIPTS)
 
 from bookmarks import Bookmarks
+import hub_mark_projection
 import item_keys
 import mark_document
 import note_saves
@@ -650,7 +651,7 @@ class PinsKind(LegacyKind):
 #   id=opc-marks@StarsKind,
 #   slice_labels=opc-pane,opc-marks,opc-history,
 #   kind=ast,
-#   comment=★ on programs and sessions as the stars kind, over oc_pins.SessionPins and its unchanged app-marks/session-pins.json (pins, retained, lineage) and lock, which oc.sh starred, star_new_program, oc_seal --clear-star and trimming's R4 also use. {} stars (a program's retained entry back whole), {mark: 'keep' | null} sets or clears Keep on an active star only (Keep never invents a star), null unstars (a program's entry retained, a session's deleted); the server's own fields in a value (pinned_at, …) are ignored.,
+#   comment=★ on programs and sessions as the stars kind, over the engine store's mark_marks(kind='star'|'keep') that oc.sh starred, star_new_program, oc_seal --clear-star and trimming's R4 also write. Reads and the revision answer from the AppRoomHub's frozen RAM projection of the stars document (zero SessionPins read); writes keep the store's own promised batch. {} stars (a program's retained entry back whole), {mark: 'keep' | null} sets or clears Keep on an active star only (Keep never invents a star), null unstars (a program's entry retained, a session's deleted); the server's own fields in a value (pinned_at, …) are ignored.,
 # ]
 class StarsKind(PinsKind):
     """`stars`: ★ on programs (`program:<CORE>`, with Keep and retained-on-unstar) and on sessions (`session:<key>`)."""
@@ -658,26 +659,39 @@ class StarsKind(PinsKind):
     name, forms, store_class = 'stars', frozenset({'program', 'session'}), SessionPins
 
     @staticmethod
+    def _default_store(store):
+        """The production star store: a SessionPins with no injected Store, whose reads the Hub projection replaces."""
+        return type(store) is SessionPins and getattr(store, '_store', None) is None
+
+    @staticmethod
     def _require_migrated():
-        """Fail closed before the one-time import: read-only check over Store.reader(), never Store.open()."""
-        with mark_document.open_marks(read_only=True) as store:
-            store.require_migrated()
+        """Fail closed before the one-time import, from the Hub's RAM migration flag (never a store open)."""
+        from engine.mark.addresses import MarkMigrationPendingError
+        if not hub_mark_projection.ready_snapshot().marks_migrated:
+            raise MarkMigrationPendingError('mark migration pending; run oc.sh room mark import-legacy')
+
+    def current(self):
+        if self._default_store(self.store):
+            return hub_mark_projection.mark_snapshot('stars')[1]
+        return super().current()
 
     def read(self, shard, rev, *, uncached=False):
-        if (not uncached and rev is not None and type(self.store) is SessionPins
-                and getattr(self.store, '_store', None) is None
-                and type(self.store).snapshot is SessionPins.snapshot):
-            with mark_document.open_marks(read_only=True) as store:
-                current = store.revision('stars')
-            if rev == current:
-                return {'schemaVersion': 1, 'kind': self.name, 'revision': current, 'unchanged': True}
-            return super().read(shard, rev, uncached=uncached)
         self._require_migrated()
+        if self._default_store(self.store):
+            revision, entries, _data = hub_mark_projection.mark_snapshot('stars')
+            if not uncached and rev is not None and rev == revision:
+                return {'schemaVersion': 1, 'kind': self.name, 'revision': revision, 'unchanged': True}
+            return {'schemaVersion': 1, 'kind': self.name, 'revision': revision, 'entries': entries}
         return super().read(shard, rev, uncached=uncached)
 
     def write(self, shard, body):
         self._require_migrated()
-        return super().write(shard, body)
+        reply = super().write(shard, body)
+        # SessionPins keeps the writer, so the route's own committed event wakes the Hub here (a no-op skips).
+        event_id = getattr(self.store, 'last_event_id', None)
+        if event_id is not None:
+            hub_mark_projection.hub().refresh_domain_sync(event_id)
+        return reply
 
     def prepare(self, key, value):
         self.checked(key, value)

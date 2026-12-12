@@ -85,14 +85,14 @@ def outcome(entry) -> str | None:
 #   id=opc-history@oc_seal_ledger.latest,
 #   slice_labels=opc-history,opc-data-map,
 #   kind=ast,
-#   comment=Every program's current seal record keyed by core in ONE SQLite query, reopened programs kept (with the append-only history a posture replay reads); the batch WorkflowyRecords.seals hands to a listing. An unmigrated or unreadable store raises and is never empty.,
+#   comment=Latest seal records keyed by core in one query, optionally scoped by handles and sharing the caller's Store and WAL snapshot; reopened records and history stay intact, and an unreadable or unmigrated store raises.,
 # ]
-def latest(*, store=None) -> dict[str, dict]:
-    """Read the current seal record of every program; reopen records are kept."""
+def latest(handles=None, *, store=None) -> dict[str, dict]:
+    """Read current seals for the requested programs on the supplied snapshot; reopen records are kept."""
     if store is not None:
-        return ProgRecords.seals_latest(store)
+        return ProgRecords.seals_latest(store, handles=handles)
     with Store.reader() as reader:
-        return ProgRecords.seals_latest(reader)
+        return ProgRecords.seals_latest(reader, handles=handles)
 
 
 

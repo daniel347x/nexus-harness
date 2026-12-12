@@ -10,6 +10,11 @@ from tempfile import TemporaryDirectory
 
 def main():
     """Forward pytest arguments and keep the child home private to this run."""
+    args = list(sys.argv[1:])
+    if "--parallel" in args:
+        at = args.index("--parallel")
+        workers = args[at + 1]
+        args[at:at + 2] = ["-n", workers, "--dist", "worksteal"]
     scratch = Path("/tmp/opencode")
     scratch.mkdir(exist_ok=True)
 
@@ -30,7 +35,7 @@ def main():
             XDG_STATE_HOME=os.path.join(home, ".local", "state"),
         )
         code = subprocess.run(
-            [sys.executable, "-m", "pytest", *sys.argv[1:]], env=env
+            [sys.executable, "-m", "pytest", *args], env=env
         ).returncode
     return 128 - code if code < 0 else code
 

@@ -169,7 +169,22 @@ runbooks; [ap:813C0E] is the fuller operational check after setup.
 
 11. **WSL · system and user timers.** First install the validated
     `91-wsl-backup` sudoers rule from [Backup → Install](backup.md#install-once-per-machine)
-    for the setup user and applicable local paths. Run these as that user:
+    for the setup user and applicable local paths, and the mail workers' rule
+    `scripts/sudoers/92-oc-mail-workers` (only the three literal
+    `systemctl start --no-block oc-mail-<runtime>.service` commands; no wildcards).
+    Install the mail rule once per machine by root bootstrap, from Windows
+    PowerShell with the stock user and checkout path:
+
+    ```powershell
+    wsl.exe -d Ubuntu -u root -- bash -c "sed 's/@USER@/daniel347x/' /mnt/e/__daniel347x/__Dan_Root/__repos/opencode-companion/scripts/sudoers/92-oc-mail-workers > /etc/sudoers.d/92-oc-mail-workers.tmp && visudo -cf /etc/sudoers.d/92-oc-mail-workers.tmp && install -o root -g root -m 0440 /etc/sudoers.d/92-oc-mail-workers.tmp /etc/sudoers.d/92-oc-mail-workers && rm /etc/sudoers.d/92-oc-mail-workers.tmp"
+    ```
+
+    Replace `daniel347x` with the setup user and the checkout path with this
+    machine's. `visudo -cf` must print `parsed OK`; the installed file is
+    `root:root`, mode `0440`. Both rules are installed once per machine; a later
+    `oc.sh engine install` never writes `/etc/sudoers.d`.
+
+    Run these as that user:
 
     ```bash
     oc backup init
@@ -198,7 +213,9 @@ runbooks; [ap:813C0E] is the fuller operational check after setup.
     [Reference](REFERENCE.md#standing-agent-seats-and-recovery)), enabled at boot
     but not started, hence the `systemctl start`; the three on-demand mail worker
     templates `oc-mail-{claude,opencode,antigravity}.service` (written `0644`,
-    deliberately never enabled: `Mail.step` starts them on demand); and it starts
+    deliberately never enabled: a mail send starts them on demand through the
+    `92-oc-mail-workers` rule), each carrying
+    `ConditionPathExists=!/var/lib/oc-tripwire/halt.lock`; and it starts
     three timers:
     `oc-engine-check.timer`, which every minute tells the primary Manager when the
     keeper stops passing or a background job keeps failing,
@@ -208,9 +225,13 @@ runbooks; [ap:813C0E] is the fuller operational check after setup.
     `oc-desk-sweep.timer`, the Desk's recovery sweep: every minute it acts on
     what the Desk store says is due (offer transfers,
     abandoned runs and explain runs), watched by the engine check with the other
-    background jobs. Check the engine's own units with
-    `oc engine status`; `oc engine daily --dry-run` prints what the pass looks at
-    and starts nothing. `oc export run` creates the nexus-data
+    background jobs. Before it writes a unit, `oc engine install` runs the
+    read-only `sudo -n -l` preflight for the three literal worker starts and
+    stops, changing nothing, when the rule is missing or does not cover them,
+    naming the root bootstrap command above; it never writes `/etc/sudoers.d`
+    over `sudo -n`. Check the engine's own units with `oc engine status`;
+    `oc engine daily --dry-run` prints what the pass looks at and starts
+    nothing. `oc export run` creates the nexus-data
     repository (every program in Git, [nexus-data](nexus-data.md)); its timer is
     installed **off** and runs only after `oc export timer --on`, on the owner's
     word. The separate Manager memory pairs, `oc-mem-ingest` (:13, :28, :43,

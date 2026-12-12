@@ -201,10 +201,10 @@ def _dump(value) -> str:
 #   id=opc-marks@MarkStore,
 #   slice_labels=opc-marks,opc-engine,
 #   kind=ast,
-#   comment=The sole owner for the mark_* tables: writer open() plus strict read-only reader() over Store.reader() (zero schema writes or WAL_WRITE_LOCK), fail-closed migrated_at gate, CAS versions, keep/star invariants, atomic note parts and C8 note history, list_notes(..., include_captured=False) for blob-free index scans, and opaque view upserts; every write runs inside one Store.write("mark") transaction with zero filesystem or network I/O.,
+#   comment=The sole mark_* writer and shared-Store reader: atomic MARK_EVENT_KINDS invalidations and last_event_id after commit, CAS versions, keep/star invariants, C8 note history, blob-free note indexes and opaque views; zero schema writes on readers and zero events on no-op mutations.,
 # ]
 class MarkStore:
-    """Marks, notes and views for every Engine Room caller, on the one engine store."""
+    """Marks, notes and views on one supplied Store; sharing it never opens a second connection."""
 
     def __init__(self, store: Store, *, clock=time.time):
         self._store = store
@@ -233,8 +233,13 @@ class MarkStore:
         """Close the underlying engine store."""
         self._store.close()
 
+    @property
+    def last_event_id(self) -> int | None:
+        """The last committed outer transaction's event, or None for a no-op or rollback."""
+        return self._store.last_tx_event_id
+
     def _table_exists(self, name: str) -> bool:
-        return bool(self._store.read("SELECT name FROM sqlite_master WHERE type='table' AND name=?", (name,)))
+        return self._store.table_exists(name)
 
     def _migrated_value(self) -> str:
         rows = self._store.read("SELECT value FROM mark_meta WHERE key='migrated_at'")
@@ -289,12 +294,18 @@ class MarkStore:
         return rows[0]["value"] if rows else default
 
     def set_meta(self, key: str, value: str) -> None:
-        """Upsert one mark_meta value under the gate."""
+        """Upsert one mark_meta value with an atomic invalidation; an identical value is a no-op."""
         self.require_migrated()
         with self._store.write("mark") as tx:
+            value = str(value)
+            existing = tx.execute("SELECT value FROM mark_meta WHERE key=?", (key,)).fetchone()
+            if existing is not None and existing["value"] == value:
+                return
+            now = float(self._clock())
             tx.execute("INSERT INTO mark_meta(key, value, updated_at) VALUES (?,?,?) "
                        "ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at",
-                       (key, str(value), self._clock()))
+                       (key, value, now))
+            tx.event("mark.meta_changed", at=now, subject=f"meta:{key}", entity_id=key, action="set")
 
     def revision(self, kind: str, *, shard: str | None = None) -> str:
         """The monotonic revision counter of one HTTP kind (optionally one session shard), '0' before any bump."""
@@ -344,12 +355,12 @@ class MarkStore:
     #   id=opc-marks@MarkStore.set_mark,
     #   slice_labels=opc-marks,opc-engine,
     #   kind=ast,
-    #   comment=Sets one mark under CAS: keep requires an active star, clearing a star clears and retains its keep, and re-starring restores both in the same transaction; logs mark_history and bumps the kind's revision.,
+    #   comment=Sets one mark under CAS with an atomic mark.changed event and route revision; unchanged active values are no-ops, Keep requires a star, and re-starring restores retained Keep with its own event in the same transaction.,
     # ]
     def set_mark(self, subject: str, kind: str, *, value: str = "", meta: dict | None = None,
                  expected_version: int | None = None, preserve_set_at: bool = True,
                  set_at: float | None = None, operation_id: str | None = None) -> MarkRow:
-        """Insert or reactivate one mark; expected_version makes it a compare-and-set with no writes on refusal."""
+        """Insert or reactivate a mark with its event; identical active values and CAS refusals write nothing."""
         self.require_migrated()
         validate_subject(subject)
         if kind not in MARK_KINDS:
@@ -379,17 +390,23 @@ class MarkStore:
                 new_set_at = float(existing["set_at"])
             else:
                 new_set_at = now
+            if (existing is not None and existing["cleared_at"] is None
+                    and existing["value"] == value and existing_meta == stored_meta
+                    and float(existing["set_at"]) == new_set_at):
+                return self._mark_row(existing)
             if (kind == "star" and existing is not None and existing["cleared_at"] is not None
                     and existing_meta.get("retained_keep") is True):
                 keep = tx.execute("SELECT * FROM mark_marks WHERE subject=? AND kind='keep'",
                                   (subject,)).fetchone()
-                if keep is not None:
+                if keep is not None and keep["cleared_at"] is not None:
                     keep_version = int(keep["version"]) + 1
                     tx.execute("UPDATE mark_marks SET cleared_at=NULL, version=? WHERE id=?",
                                (keep_version, keep["id"]))
                     self._log_mark_history(tx, f"{subject}|keep", "set", keep_version, operation_id,
                                            {"subject": subject, "kind": "keep", "value": "",
                                             "restored_from": "retained_keep"}, now)
+                    tx.event("mark.changed", at=now, subject=f"keep:{subject}",
+                             mark_kind="keep", entity_id=subject, action="set")
                 if not (meta and "retained_keep" in meta):
                     stored_meta.pop("retained_keep", None)
             if existing is None:
@@ -411,6 +428,8 @@ class MarkStore:
                                     "set_at": new_set_at, "meta": stored_meta}, now)
             revision_kind, shard = _mark_revision(kind, subject)
             self._bump_rev(tx, now, revision_kind, shard)
+            tx.event("mark.changed", at=now, subject=f"{kind}:{subject}",
+                     mark_kind=kind, entity_id=subject, action="set")
             return self._mark_row(tx.execute("SELECT * FROM mark_marks WHERE id=?", (row_id,)).fetchone())
 
     def clear_mark(self, subject: str, kind: str, *, value: str = "", expected_version: int | None = None,
@@ -444,6 +463,8 @@ class MarkStore:
                     self._log_mark_history(tx, f"{subject}|keep", "clear", keep_version, operation_id,
                                            {"subject": subject, "kind": "keep", "value": "", "retained": retain},
                                            now)
+                    tx.event("mark.changed", at=now, subject=f"keep:{subject}",
+                             mark_kind="keep", entity_id=subject, action="clear")
                     if retain:
                         stored_meta["retained_keep"] = True
             new_version = int(existing["version"]) + 1
@@ -454,6 +475,8 @@ class MarkStore:
                                    {"subject": subject, "kind": kind, "value": value, "retained": retain}, now)
             revision_kind, shard = _mark_revision(kind, subject)
             self._bump_rev(tx, now, revision_kind, shard)
+            tx.event("mark.changed", at=now, subject=f"{kind}:{subject}",
+                     mark_kind=kind, entity_id=subject, action="clear")
             return self._mark_row(tx.execute("SELECT * FROM mark_marks WHERE id=?", (existing["id"],)).fetchone())
 
     def get_mark(self, subject: str, kind: str, *, value: str = "",
@@ -529,6 +552,9 @@ class MarkStore:
                 raise ValueError(f"a tag name is 1..{TAG_NAME_MAX} characters")
             if color not in TAG_COLORS:
                 raise ValueError(f"a tag colour is one of {', '.join(sorted(TAG_COLORS))}")
+            if (existing is not None and existing["cleared_at"] is None
+                    and existing["name"] == name and existing["color"] == color):
+                return self._tag_row(existing)
             if existing is None:
                 new_version = 1
                 tx.execute("INSERT INTO mark_tag_defs(tag_id, name, color, created_at, updated_at, cleared_at, "
@@ -543,6 +569,8 @@ class MarkStore:
                        "payload_json, recorded_at) VALUES ('tag_def',?,'set',?,NULL,?,?)",
                        (tag_id, new_version, _dump({"tag_id": tag_id, "name": name, "color": color}), now))
             self._bump_rev(tx, now, "item-tags")
+            tx.event("mark.tag_def_changed", at=now, subject=f"tag_def:{tag_id}",
+                     entity_id=tag_id, action="put")
             return self._tag_row(tx.execute("SELECT * FROM mark_tag_defs WHERE tag_id=?", (tag_id,)).fetchone())
 
     def delete_tag_def(self, tag_id: str, *, expected_version: int | None = None) -> int:
@@ -565,10 +593,23 @@ class MarkStore:
                 tx.execute("INSERT INTO mark_history(entity_kind, entity_id, action, version, operation_id, "
                            "payload_json, recorded_at) VALUES ('tag_def',?,'clear',?,NULL,?,?)",
                            (tag_id, new_version, _dump({"tag_id": tag_id}), now))
-            cleared = tx.execute("UPDATE mark_marks SET cleared_at=?, version=version+1 "
-                                 "WHERE kind='tag' AND value=? AND cleared_at IS NULL", (now, tag_id)).rowcount
-            self._bump_rev(tx, now, "item-tags")
-            return int(cleared or 0)
+                tx.event("mark.tag_def_changed", at=now, subject=f"tag_def:{tag_id}",
+                         entity_id=tag_id, action="delete")
+            assignments = tx.execute("SELECT * FROM mark_marks WHERE kind='tag' AND value=? "
+                                     "AND cleared_at IS NULL", (tag_id,)).fetchall()
+            for assignment in assignments:
+                self.clear_mark(assignment["subject"], "tag", value=tag_id)
+            if existing["cleared_at"] is None:
+                self._bump_rev(tx, now, "item-tags")
+            return len(assignments)
+
+    def get_tag_def(self, tag_id: str, *, include_cleared: bool = False) -> TagDefRow | None:
+        """One tag definition by its primary key, without scanning the route's full vocabulary."""
+        self.require_migrated()
+        rows = self._store.read("SELECT * FROM mark_tag_defs WHERE tag_id=?", (tag_id,))
+        if not rows or (rows[0]["cleared_at"] is not None and not include_cleared):
+            return None
+        return self._tag_row(rows[0])
 
     def list_tag_defs(self, *, include_cleared: bool = False) -> list[TagDefRow]:
         """Tag definitions, live ones only unless include_cleared."""
@@ -650,13 +691,13 @@ class MarkStore:
     #   id=opc-marks@MarkStore.put_note,
     #   slice_labels=opc-marks,opc-engine,
     #   kind=ast,
-    #   comment=The C8 note decision (unchanged, saved, merged, displaced, retry): a matching submission or base saves, a retried lost-reply candidate is displaced before any ordinary base-less save so it can never overwrite a later writer, and only a genuinely base-less save applies. Exact mark_history evidence and atomic mark_note_parts replacement run in the caller's one mark transaction; expected_version is checked before any mutation.,
+    #   comment=The C8 note decision and atomic mark.note_changed event: unchanged submissions emit nothing; saves, merges and displaced retries retain exact history and typed parts inside one mark transaction, with CAS checked before mutation.,
     # ]
     def put_note(self, subject_kind: str, subject_id: str, *, text: str | None = None, parts=None,
                  captured: str | None = None, captured_sha256: str | None = None, base: str | None = None,
                  operation_id: str | None = None, retry: bool = False, expected_version: int | None = None,
                  normalize=None) -> tuple[NoteRow, NoteSaveOutcome]:
-        """Save one note under the C8 rules, returning the stored row and the outcome."""
+        """Save one note and its invalidation under the C8 rules, returning the stored row and outcome."""
         self.require_migrated()
         subject = subject_for_note(subject_kind, subject_id)
         checked_parts = self._checked_parts(parts) if parts is not None else None
@@ -733,6 +774,8 @@ class MarkStore:
             if not (existing is not None and outcome == "displaced" and retry is True):
                 self._replace_note_parts(tx, note_id, checked_parts, final_text, submitted)
             revision = self._bump_rev(tx, now, subject_kind)
+            tx.event("mark.note_changed", at=now, subject=entity_id,
+                     subject_kind=subject_kind, entity_id=subject_id, action="put")
             row = tx.execute("SELECT * FROM mark_notes WHERE id=?", (note_id,)).fetchone()
             part_rows = tx.execute("SELECT * FROM mark_note_parts WHERE note_id=? ORDER BY seq",
                                    (note_id,)).fetchall()
@@ -754,12 +797,16 @@ class MarkStore:
                 raise MarkConflictError(f"{entity_id}: expected version {expected_version}, found "
                                         f"{existing['version']}", expected=expected_version,
                                         actual=int(existing["version"]))
+            if existing["state"] == "deleted":
+                return self._note_row(existing)
             self._log_note_history(tx, entity_id, "delete", int(existing["version"]), operation_id,
                                    {"text": existing["text"], "displaced": existing["text"]}, now)
             tx.execute("UPDATE mark_notes SET text='', state='deleted', updated_at=?, version=version+1 "
                        "WHERE id=?", (now, existing["id"]))
             tx.execute("DELETE FROM mark_note_parts WHERE note_id=?", (existing["id"],))
             self._bump_rev(tx, now, subject_kind)
+            tx.event("mark.note_changed", at=now, subject=entity_id,
+                     subject_kind=subject_kind, entity_id=subject_id, action="delete")
             return self._note_row(tx.execute("SELECT * FROM mark_notes WHERE id=?", (existing["id"],)).fetchone())
 
     def note_versions(self, subject_kind: str, subject_id: str) -> dict:
@@ -793,11 +840,14 @@ class MarkStore:
                 "versions": [{"id": vid, "text": txt} for vid, txt in found.items()], "evidence": evidence}
 
     def get_note(self, subject_kind: str, subject_id: str, *, include_parts: bool = False,
-                 include_deleted: bool = False) -> NoteRow | None:
-        """One note row by kind and id."""
+                 include_deleted: bool = False, include_captured: bool = True) -> NoteRow | None:
+        """One note row by kind and id, optionally omitting the captured blob for a Hub PK patch."""
         self.require_migrated()
         subject_for_note(subject_kind, subject_id)
-        rows = self._store.read("SELECT * FROM mark_notes WHERE subject_kind=? AND subject_id=?",
+        cols = ("*" if include_captured else
+                "id, subject, subject_kind, subject_id, text, NULL AS captured, captured_sha256, "
+                "created_at, updated_at, noted_at, state, version")
+        rows = self._store.read(f"SELECT {cols} FROM mark_notes WHERE subject_kind=? AND subject_id=?",
                                 (subject_kind, subject_id))
         if not rows or (not include_deleted and rows[0]["state"] != "live"):
             return None
@@ -852,11 +902,11 @@ class MarkStore:
     #   id=opc-marks@MarkStore.open_view,
     #   slice_labels=opc-marks,opc-engine,
     #   kind=ast,
-    #   comment=Upserts one opaque view:<view_id> row by UNIQUE(root_kind, root_ref), refreshing metadata and last_opened_at and reviving a cleared row, without any Workflowy write.,
+    #   comment=Upserts one opaque view row by its unique root, refreshing metadata and recent-open evidence with an atomic mark.view_changed event carrying its saved state; no Workflowy write.,
     # ]
     def open_view(self, root_kind: str, root_ref: str, *, render_spec: dict, root_title: str | None = None,
                   root_description: str | None = None, device: str | None = None) -> ViewRow:
-        """Record one root as recently opened, minting its opaque view id on first sight."""
+        """Record a recent root and its view invalidation, minting an opaque id on first sight."""
         self.require_migrated()
         if root_kind not in VIEW_ROOT_KINDS:
             raise ValueError(f"not a view root kind: {root_kind!r}")
@@ -884,6 +934,8 @@ class MarkStore:
             self._log_view_history(tx, view_id, "set", version, None,
                                    {"root_kind": root_kind, "root_ref": root_ref}, now)
             self._bump_rev(tx, now, "view-roots")
+            tx.event("mark.view_changed", at=now, subject=f"view:{view_id}", entity_id=view_id,
+                     saved=bool(existing["saved"]) if existing is not None else False, action="open")
             return self._view_row(tx.execute("SELECT * FROM mark_views WHERE view_id=?", (view_id,)).fetchone())
 
     def save_view(self, *, view_id: str | None = None, root_kind: str | None = None, root_ref: str | None = None,
@@ -932,6 +984,8 @@ class MarkStore:
                                    {"root_kind": existing["root_kind"] if existing is not None else root_kind,
                                     "root_ref": existing["root_ref"] if existing is not None else root_ref}, now)
             self._bump_rev(tx, now, "view-saved")
+            tx.event("mark.view_changed", at=now, subject=f"view:{view_id}", entity_id=view_id,
+                     saved=True, action="save")
             return self._view_row(tx.execute("SELECT * FROM mark_views WHERE view_id=?", (view_id,)).fetchone())
 
     def forget_view(self, view_id: str, *, remove_recent: bool = False,
@@ -948,6 +1002,8 @@ class MarkStore:
                                         actual=int(existing["version"]) if existing is not None else None)
             if existing is None:
                 return None
+            if not existing["saved"] and (not remove_recent or existing["cleared_at"] is not None):
+                return self._view_row(existing)
             version = int(existing["version"]) + 1
             if remove_recent:
                 tx.execute("UPDATE mark_views SET saved=0, last_opened_at=NULL, cleared_at=?, updated_at=?, "
@@ -960,6 +1016,9 @@ class MarkStore:
                     tx.execute("UPDATE mark_notes SET text='', state='deleted', updated_at=?, "
                                "version=version+1 WHERE id=?", (now, note["id"]))
                     tx.execute("DELETE FROM mark_note_parts WHERE note_id=?", (note["id"],))
+                    self._bump_rev(tx, now, "view_recent")
+                    tx.event("mark.note_changed", at=now, subject=f"view_recent:{view_id}",
+                             subject_kind="view_recent", entity_id=view_id, action="delete")
             else:
                 tx.execute("UPDATE mark_views SET saved=0, updated_at=?, version=? WHERE view_id=?",
                            (now, version, view_id))
@@ -969,6 +1028,8 @@ class MarkStore:
             self._bump_rev(tx, now, "view-saved")
             if remove_recent:
                 self._bump_rev(tx, now, "view-roots")
+            tx.event("mark.view_changed", at=now, subject=f"view:{view_id}", entity_id=view_id,
+                     saved=False, action="forget")
             return self._view_row(tx.execute("SELECT * FROM mark_views WHERE view_id=?", (view_id,)).fetchone())
 
     def get_view(self, view_id: str) -> ViewRow | None:
@@ -1010,7 +1071,7 @@ class MarkStore:
     # ------------------------------------------------------------------ one transaction for a batch
 
     def batch(self, fn):
-        """Run several mark mutations inside ONE mark transaction; fn receives this store."""
+        """Run mutations and their per-effect events in ONE mark transaction; fn receives this store."""
         self.require_migrated()
         with self._store.write("mark"):
             return fn(self)

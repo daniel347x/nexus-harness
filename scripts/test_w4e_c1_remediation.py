@@ -59,68 +59,52 @@ def _manager_card(**fields):
     """A standalone Claude Manager card: root, agent manager, kind manager, no program/socket stamp."""
     return {"id": STANDALONE_MANAGER, "role": "Manager",
             "labels": {"kind": "manager", "title": "Standalone Manager"},
-            "busy": False, "state": "ready", "created": T0 - 1000, "recency": T0 - 1000, **fields}
+             "busy": False, "state": "ready", "created": T0 - 1000, "recency": T0 - 1000, **fields}
+
+
+def _hub_for(world, tmp_path, monkeypatch):
+    import app_room_hub
+    from program_cards import ProgramCards
+    hub = app_room_hub.AppRoomHub(world.path, clock=world.clock,
+                                 cards=ProgramCards(tmp_path / "hub-cards", tmp_path / "hub-locks"))
+    monkeypatch.setattr(app_room_hub, "_default_hub", hub)
+    shot = hub._lap()
+    assert shot.status == "ready", shot.reasons
+    return hub
 
 
 def test_wo1_idle_http_programs_reads_do_not_force_opencode_drains(tmp_path, monkeypatch):
-    """WO-1: HTTP reads in Room mode are pure cached projections; only real follower events drain."""
-    import opencode_programs
+    """WO-1 survives at its new owner: observer/HTTP reads never open an engine reader."""
     from opencode_programs import OpenCodePrograms
+    from engine.store import Store
 
     settings = _scratch_settings(tmp_path, monkeypatch)
     world = _world(tmp_path, monkeypatch,
                    [_session_row(OC_SESSION, backend="opencode", kind="worker", role="worker")])
     try:
-        drains = _DrainSpy(monkeypatch)
+        hub = _hub_for(world, tmp_path, monkeypatch)
         reader = OpenCodePrograms(
             request=_offline_request([{"id": OC_SESSION, "title": "WO-1 fixture",
                                        "time": {"created": int((T0 - 60) * 1000),
                                                 "updated": int((T0 - 30) * 1000)},
                                        "metadata": {"program": PROGRAM, "kind": "worker"}}]),
-            clock=world.clock, universe_state=_universe(settings))
-        reader.start()
+            clock=world.clock, universe_state=_universe(settings), hub=hub)
         try:
+            reader._follow_once()
             cold = reader.programs("all")
             assert cold.get("status") == "complete", cold
             assert [row["id"] for row in cold.get("sessions") or []] == [OC_SESSION]
-            assert len(drains.of("drain_sessions")) == 1, (
-                "WO-1: a cold Room start is ONE coalesced drain, got "
-                f"{len(drains.of('drain_sessions'))}")
-            assert reader._room_seen is True
-            assert reader._follower_force.is_set() is False
-            _wait_for(lambda: reader.refreshing is False,
-                      message="WO-1: the cold follower lap never settled")
-            assert reader.refreshing is False
-            # Stop the background lap clock so the idle-read assertions are exact: our own laps are the only ones.
-            reader.close()
-
-            watch = len(drains.of("drain_sessions"))
-            for delay in (opencode_programs.CACHE_SECONDS + 1,
-                          settings.universe_idle_scan_minutes * 60 + 5):
-                world.clock.now += delay
-                for _ in range(2):
-                    world.beat()
+            with monkeypatch.context() as no_engine:
+                no_engine.setattr(Store, "reader", lambda *a, **k: pytest.fail("an observer opened SQLite"))
+                for _ in range(20):
                     assert reader.programs("all").get("status") == "complete"
                     assert reader.programs("week").get("status") == "complete"
-                    assert reader.refreshing is False, (
-                        "WO-1: an idle Room-mode HTTP read flipped refreshing")
-                    reader._follow_once()          # one idle follower lap: cursor only, no drain
-            assert len(drains.of("drain_sessions")) == watch, (
-                "WO-1: idle HTTP programs() reads forced OpenCode drains: "
-                f"{len(drains.of('drain_sessions'))} vs {watch}")
-            assert reader._follower_force.is_set() is False, (
-                "WO-1: an idle Room-mode HTTP read must never force the follower")
-            assert reader.refreshing is False, (
-                "WO-1: an idle Room-mode HTTP read must never flip refreshing")
-
-            # ...while a real session event still coalesces exactly ONE drain.
+                    reader._follow_once()
             world.event("leg.changed", program=PROGRAM, session=OC_SESSION)
+            shot = hub._lap()
+            assert shot.status == "ready", shot.reasons
             reader._follow_once()
-            assert len(drains.of("drain_sessions")) == watch + 1, (
-                f"WO-1: one session event drained {len(drains.of('drain_sessions')) - watch} times, not once")
-            reader._follow_once()
-            assert len(drains.of("drain_sessions")) == watch + 1, (
-                "WO-1: an event-free lap drained again after the one coalesced refresh")
+            assert reader._room_cursor == shot.cursor
         finally:
             reader.close()
     finally:
@@ -137,6 +121,7 @@ def test_wo2_standalone_session_turn_start_reaches_claude_list_and_zero_idle_chu
         row = index.sessions(world.store, ids=[STANDALONE_MANAGER])[0]
         assert row["program"] is None and row["tracked"] == 1 and row["place"] == "MANAGER", row
 
+        hub = _hub_for(world, tmp_path, monkeypatch)
         facade, follower = _claude_follower(settings)
         try:
             follower.autostart = False
@@ -153,6 +138,7 @@ def test_wo2_standalone_session_turn_start_reaches_claude_list_and_zero_idle_chu
             kinds = _kinds_since(world, head)
             assert kinds == ["session.changed"], (
                 f"WO-2: an idle -> busy flip must emit exactly one session.changed, got {kinds}")
+            assert hub._lap().status == "ready"
             follower.follow()
             assert follower.last_error is None, follower.last_error
             assert follower._room_items[STANDALONE_MANAGER]["turn_live"] is True
@@ -169,6 +155,7 @@ def test_wo2_standalone_session_turn_start_reaches_claude_list_and_zero_idle_chu
             assert "steer.arrived" in kinds, kinds
             assert "session.changed" not in kinds, (
                 f"WO-2: steer.arrived must coalesce the pass, got {kinds}")
+            assert hub._lap().status == "ready"
             follower.follow()
             assert follower.last_error is None, follower.last_error
             assert follower._room_items[STANDALONE_MANAGER]["turn_live"] is True
@@ -259,67 +246,33 @@ def test_wo3_summary_loss_and_empty_event_truncation_self_heal_with_retained_cur
 
 
 def test_wo4_snapshot_builder_and_pauses_propagate_prog_migration_pending(tmp_path, monkeypatch):
-    """WO-4: Room's encoded prog_migration_pending gate raises ProgNotMigrated; it never becomes an empty cache."""
+    """The migration gate never becomes a ready empty App publication after the reader cutover."""
     import pane_program_cards
-    import pane_room
+    from app_room_hub import HubSnapshot, HubUnavailableError
     from engine.prog.store import MIGRATED_KEY
     from engine.store import ProgNotMigrated
-    from test_w4e_cards_server_view_writer import _Cards, _Evidence, _Pins
 
     world = W4EWorld(tmp_path, monkeypatch, programs=1, members=0)
     try:
-        opened = []
-
-        def open_room(*args, **kwargs):
-            room = world.read_room()
-            opened.append(room)
-            return room
-
-        monkeypatch.setattr(pane_room, "open_room", open_room)
-        cards = _Cards(tmp_path / "cards")
-        pins = _Pins(tmp_path / "pins.json")
-        evidence = _Evidence()
-
-        # The incremental chunk path first: one migrated build, then a changed program while the gate is closed.
-        builder = pane_program_cards.SnapshotBuilder(cards, pins, evidence)
-        built = builder._programs()
-        assert built is not None and world.handles[0][4:-1] in built
-        assert builder._programs_cache is not None
+        hub = _hub_for(world, tmp_path, monkeypatch)
         world.event("prog.record_changed", program=world.handles[0])
         with world.store.write("prog") as tx:
             tx.execute("DELETE FROM prog_meta WHERE key = ?", (MIGRATED_KEY,))
-        with pytest.raises(ProgNotMigrated):
-            builder._programs()
-        assert builder._programs_cache is None, (
-            "WO-4: a pending-migration answer must never leave an empty program cache")
-        assert builder._room is None
-
-        # The cold drain path, Room.programs, room_programs and both _room_pauses paths.
         answer = world.room.programs(include_sealed=True)
         assert answer["ok"] is False and answer["error"]["code"] == "prog_migration_pending", answer
-        fresh = pane_program_cards.SnapshotBuilder(cards, pins, evidence)
+        assert hub._lap().status == "unavailable"
+        with pytest.raises(HubUnavailableError):
+            pane_program_cards.require_prog_migrated()
         with pytest.raises(ProgNotMigrated):
-            fresh._programs()
-        assert fresh._programs_cache is None
-        with pytest.raises(ProgNotMigrated):
-            pane_program_cards.room_programs()
-        owner = SimpleNamespace(meta_db_path=None)
-        core = world.handles[0][4:-1]
-        with pytest.raises(ProgNotMigrated):
-            pane_program_cards._room_pauses(owner, cards, pins, evidence, core, None)
-        with pytest.raises(ProgNotMigrated):
-            pane_program_cards._room_pauses(owner, cards, pins, evidence, None, None)
-        pane_room.close_room(None)
-        for room in opened:
-            pane_room.close_room(room)
+            pane_program_cards.require_prog_migrated(snapshot=HubSnapshot(status="ready", prog_migrated=False))
     finally:
         world.close()
 
 
 def test_wo5_established_room_loss_discloses_room_degraded_without_native_fallback(tmp_path, monkeypatch):
-    """WO-5: an established Room loss is disclosed and recovered; no legacy native refresh is ever spawned."""
-    import opencode_programs
-    import pane_room
+    """Established Hub loss is explicitly unavailable; recovery has no native-only cold fallback."""
+    import app_room_hub
+    from engine.store import StoreError
     from opencode_programs import OpenCodePrograms
 
     settings = _scratch_settings(tmp_path, monkeypatch)
@@ -327,12 +280,13 @@ def test_wo5_established_room_loss_discloses_room_degraded_without_native_fallba
                    [_session_row(OC_SESSION, backend="opencode", kind="worker", role="worker")])
     try:
         spawned = []
+        hub = _hub_for(world, tmp_path, monkeypatch)
         reader = OpenCodePrograms(
             request=_offline_request([{"id": OC_SESSION, "title": "WO-5 fixture",
                                        "time": {"created": int((T0 - 60) * 1000),
                                                 "updated": int((T0 - 30) * 1000)},
                                        "metadata": {"program": PROGRAM, "kind": "worker"}}]),
-            clock=world.clock, spawn=spawned.append, universe_state=_universe(settings))
+            clock=world.clock, spawn=spawned.append, universe_state=_universe(settings), hub=hub)
         try:
             reader._follow_once()
             assert reader._room_seen is True
@@ -340,24 +294,20 @@ def test_wo5_established_room_loss_discloses_room_degraded_without_native_fallba
             assert "roomDegraded" not in reader.programs("all")
             assert spawned == []
 
-            real_open = pane_room.open_room
-            try:
-                pane_room.open_room = lambda *args, **kwargs: None
+            with monkeypatch.context() as outage:
+                def unavailable(*args, **kwargs):
+                    raise StoreError("the private engine fixture is unavailable")
+                outage.setattr(app_room_hub.Store, "reader", unavailable)
+                assert hub._lap().status == "unavailable"
                 reader._follow_once()
-                world.clock.now += opencode_programs.CACHE_SECONDS + 1
                 answer = reader.programs("all")
-                assert answer.get("status") == "complete", answer
-                assert answer.get("roomDegraded") == "established Room store unavailable", answer
-                assert reader._room_seen is True, (
-                    "WO-5: an established Room loss must keep the reader in Room mode")
+                assert answer.get("status") == "unavailable", answer
                 assert spawned == [], (
                     "WO-5: a lost established Room must never fall back to a native HTTP refresh")
-            finally:
-                pane_room.open_room = real_open
 
+            assert hub._lap().status == "ready"
             reader._follow_once()
-            assert "roomDegraded" not in reader.programs("all"), (
-                "WO-5: one clean anchored refill must clear roomDegraded when the Room returns")
+            assert reader.programs("all")["status"] == "complete"
             assert reader._room_seen is True
             assert spawned == []
         finally:

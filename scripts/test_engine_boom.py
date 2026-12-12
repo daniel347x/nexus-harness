@@ -84,7 +84,7 @@ def boot(lab, *, migrated=True, spawner=None):
     module = importlib.import_module("engine.prog.boom")
     package = importlib.import_module("engine.prog")
     versions = package.ensure(lab.store)
-    assert versions["prog.boom"] == 1
+    assert versions["prog.boom"] == 2
     boom = module.Boom(lab.store, clock=lab.clock, root=lab.root, scratch=lab.scratch,
                        spawner=spawner or (lambda *args, **kwargs: SimpleNamespace(pid=os.getpid())))
     if migrated:
