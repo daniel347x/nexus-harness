@@ -106,9 +106,9 @@ def _stamp(at: float) -> str:
 
 
 async def _read(wf, handle: str) -> tuple[str, str]:
-    """(name, note) of a live page; the client hands the note back after a newline, so it is stripped of them."""
+    """A live page without the client's fixed name frame or note-framing newlines; neither carries report state."""
     name, note = await wf.read_note(handle)
-    return name or '', (note or '').strip('\n')
+    return (name or '').removeprefix('[name: not editable] '), (note or '').strip('\n')
 
 
 def _ap(handle: str) -> str:
