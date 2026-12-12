@@ -7,6 +7,7 @@ const {test}=require('node:test');
 const assert=require('node:assert/strict');
 const fs=require('node:fs'),path=require('node:path'),vm=require('node:vm');
 const root=path.join(__dirname,'../static');
+const {getMetadata}=require('./_app_metadata_fixture.cjs');
 const source=fs.readFileSync(path.join(root,'glimpse.js'),'utf8');
 const historySource=fs.readFileSync(path.join(root,'view-history.js'),'utf8');  // loaded before glimpse.js, as on the page
 const viewRootsFake=require('./view-roots-fake.js');  // Recent roots' server store, in memory
@@ -41,9 +42,38 @@ class El {
 
 // One page load: elements by id, a transport whose replies the test controls, and a GlimpseMd stand-in.
 function page({narrow=true,embedded=false,shared=true,rowPainter=true,assetFailures=[],catalog,search,storage,prep,lightbox,around,meta,nexusCommit,list,roots=viewRootsFake(),viewEmbed=null,boom=null,refreshClock=null}={}) {
+  if(!storage){const values=new Map();storage={getItem:key=>values.get(key)??null,setItem:(key,value)=>values.set(key,String(value)),removeItem:key=>values.delete(key)};}
   const els=new Map(),el=id=>{if(!els.has(id))els.set(id,new El(id,/dock|group|sort|direction/.test(id)?'select':'div'));return els.get(id);};
   el('g-sort').value='saved';el('g-direction').value='desc';el('g-direction').hidden=true;el('g-roots-panel').hidden=true;
-  const log={fetches:[],renders:[],clipboard:[],toHtml:[],marked:0,compile:[],rowLists:[],docks:[],ancestors:[],writers:[],meta:[],list:[],lb:[],status:[]},pending=[],statusPending=[];
+  const log={fetches:[],renders:[],wireRenders:[],rootWires:[],clipboard:[],toHtml:[],marked:0,compile:[],rowLists:[],docks:[],ancestors:[],writers:[],meta:[],list:[],lb:[],status:[]},pending=[],statusPending=[];
+  // The older shared in-memory store remains useful for note ordering. Its adapter accepts the current typed
+  // descriptor/opaque-id wire and asserts that browser-local trails never cross that boundary.
+  const keysById=new Map();
+  const viewId=key=>{const id='vw_'+require('node:crypto').createHash('sha256').update(key).digest('hex').slice(0,16);keysById.set(id,key);return id;};
+  function rootReply(data){
+    if(!data || typeof data!=='object')return data;
+    const card=value=>value&&value.key?{...value,view_id:viewId(value.key)}:value;
+    return {...data,...(Array.isArray(data.roots)?{roots:data.roots.map(card)}:{}),
+      ...(data.opened?{opened:card(data.opened)}:{})};
+  }
+  function rootRequest(body){
+    if(!body)return body;
+    log.rootWires.push(JSON.parse(JSON.stringify(body)));
+    assert.ok(!('entries' in body)&&!('cursor' in body),'the typed root wire never uploads a local trail');
+    if(body.op==='visit'){
+      assert.ok(typeof body.root_kind==='string'&&typeof body.root_ref==='string');
+      let entry=win.opcViewHistory.entryFromDescriptor(body);
+      if(body.root_kind==='estate'&&typeof body.render_spec==='string'){
+        entry={kind:'pick',pick:'estate',selection:{kind:'estate',value:body.render_spec,label:body.root_title||body.root_ref},
+          label:body.root_title||body.root_ref,name:body.root_title,description:body.root_description};
+      }
+      if(body.root_title)entry.metadataVersion=1;
+      const key=win.opcViewHistory.rootKey(entry);viewId(key);
+      return {schemaVersion:1,op:'visit',key,root:entry,device:body.device};
+    }
+    const key=typeof body.key==='string'&&body.key.startsWith('view:')?keysById.get(body.key.slice(5)):null;
+    return key?{...body,key}:body;
+  }
   let statusReply=()=>({status:200,body:{schemaVersion:1,brokerInstance:null,availability:'unavailable',source:null,receivedAt:null,ageMsUpperBound:null,freshForMs:5000,facts:null,reason:'read_failed'}});
   let writerReply=()=>({status:200,body:{found:false,message:'No writing conversation found.'}});
   // The Dock list's re-read (the full-screen picker's switches) and the ancestors read: replies the test controls.
@@ -55,7 +85,19 @@ function page({narrow=true,embedded=false,shared=true,rowPainter=true,assetFailu
   const fetch=async(url,options={})=>{
     log.fetches.push([String(url),options.method||'GET']);
     if(url==='/api/glimpse/catalog')return catalog?respond(...catalog):respond(200,{schemaVersion:1,docks:[{handle:'[ap:DOCK01]',name:'⭐ Pane Views Dock'}],groups:[{handle:'grp-1',name:'opc pane'}],errors:[]});
-    if(url==='/api/glimpse/render'){const body=JSON.parse(options.body);log.renders.push(body);
+    if(url==='/api/glimpse/render'){const wire=JSON.parse(options.body);log.wireRenders.push(wire);
+      assert.deepEqual(Object.keys(wire),['render_request']);
+      const request=wire.render_request;
+      assert.ok(['node','subtree','dock','group','tags','symbols','estate','modal'].includes(request.kind));
+      // Existing behavioural fixtures keep their original selections after the typed wire boundary.
+      let body;
+      if(request.kind==='estate') {
+        let value=request.ref;try {value=JSON.parse(value);}catch(_){}
+        body={kind:request.options?.include_rows?'parcel':'estate',value,options:request.options||{}};
+      } else if(request.kind==='tags'||request.kind==='symbols') {
+        body={kind:'parcel',value:{[request.kind]:request[request.kind],root:request.root},options:request.options||{}};
+      } else body={kind:'parcel',value:request.kind==='modal'?'modal':{[request.kind]:request.ref},options:request.options||{}};
+      log.renders.push(body);
       const reply=await renderReply(body);if(reply==='defer')return new Promise(resolve=>pending.push(r=>resolve(respond(r.status,r.body))));return respond(reply.status,reply.body);}
     if(url==='/api/glimpse/refresh-activity'){log.status.push(options);
       const r=await statusReply();if(r==='defer')return new Promise(resolve=>statusPending.push(reply=>resolve(respond(reply.status,reply.body))));return respond(r.status,r.body);}
@@ -66,7 +108,7 @@ function page({narrow=true,embedded=false,shared=true,rowPainter=true,assetFailu
     if(url==='/api/files/meta'){const body=JSON.parse(options.body);log.meta.push(body);const r=meta?meta(body):{status:200,body:{schemaVersion:1,files:body.paths.map(path=>({path,exists:true,width:1500,height:950}))}};return respond(r.status,r.body);}
     if(url==='/api/files/list'){const body=JSON.parse(options.body);log.list.push(body);if(!list)throw new Error('unexpected listing');const r=await list(body);return respond(r.status,r.body);}
     // Recent roots: the in-memory stand-in for view_roots.py (or a reply the test gives, e.g. a pane server from before it).
-    if(url==='/api/view/roots'){const body=options.body?JSON.parse(options.body):null;const r=typeof roots==='function'?await roots(options.method||'GET',body):roots.handle(options.method||'GET',body);return respond(r.status,r.body);}
+    if(url==='/api/view/roots'){const body=rootRequest(options.body?JSON.parse(options.body):null);const r=typeof roots==='function'?await roots(options.method||'GET',body):roots.handle(options.method||'GET',body);return respond(r.status,rootReply(r.body));}
     if(String(url).startsWith('/src/nexus/'))return respond(404,{schemaVersion:1,status:'request',error:'NEXUS commit '+(String(url).split('/')[3]||'?')+' is not materialized'});
     throw new Error('unexpected request '+url);
   };
@@ -93,6 +135,9 @@ function page({narrow=true,embedded=false,shared=true,rowPainter=true,assetFailu
     matchMedia:()=>({matches:narrow}),glimpseAssetFailures:[...assetFailures],
     marked:{parse:()=>{log.marked++;return '<p>pane marked</p>';}},...(shared?{GlimpseMd}:{}),...(search?{location:{search},URLSearchParams}:{}),...(storage?{localStorage:storage}:{}),...(lightbox?{GlimpseLightbox:lightbox(log)}:{}),...(boom?{opcBoom:boom(log)}:{})};
   win.window=win;win.globalThis=win;win.parent=embedded?(around||{}):win;
+  document.defaultView=win;
+  const metadata=getMetadata();
+  win.opcAppMetadata={get:()=>metadata,ready:async()=>metadata,...metadata};
   prep?.(el);
   vm.createContext(win);vm.runInContext(historySource,win);vm.runInContext(pickersSource,win);vm.runInContext(source,win);
   return {api:win.opcGlimpseView,el,log,win,pending,statusPending,setStatus:f=>{statusReply=f;},
@@ -107,6 +152,23 @@ function page({narrow=true,embedded=false,shared=true,rowPainter=true,assetFailu
     rows:id=>{win.opcGlimpseView.openSheet(id);const out=el('g-psheet-list').children[0]?.children||[];win.opcGlimpseView.closeSheet();return out;}};
 }
 const flush=()=>new Promise(r=>setTimeout(r,5));
+
+test('typed View boundary holds server resolution and typed notices and reads structured errors',async()=>{
+  const p=page({narrow:false});await flush();
+  p.setReply(()=>({status:200,body:{ok:true,markdown:'# Wire result\nBody',rows:[],
+    view_resolution:{kind:'node',canonical_handle:'abcd1234',title:'Resolved title',description:'Resolved description',render_scope:{kind:'node'}},
+    root_summary:{title:'Resolved title'},archives_left_out:3,
+    notices:[{code:'render_notice',severity:'warning',message:'Typed notice'},'String notice']}}));
+  assert.equal(await p.api.openHandle('[ap:TYPED1]'),true);
+  assert.equal(p.log.wireRenders.at(-1).render_request.kind,'node');
+  assert.equal(p.api.state.held.resolution.canonical_handle,'abcd1234');
+  assert.equal(p.api.state.held.label,'Resolved title');
+  assert.deepEqual(Array.from(p.api.state.held.notices),['Typed notice','String notice']);
+  assert.equal(p.api.state.held.archivesLeftOut,3);
+  p.setReply(()=>({status:400,body:{ok:false,error:{code:'bad_request',severity:'error',message:'Typed refusal',details:{}}}}));
+  assert.equal(await p.api.openHandle('[ap:TYPED2]'),false);
+  assert.equal(p.api.state.error.message,'Typed refusal');
+});
 function activityClock() {
   const tasks=new Map();let id=0;
   const clock={wall:1800000000000,mono:0,
@@ -440,7 +502,7 @@ test('/m View is the whole page in one lazy, unsandboxed frame; the desktop has 
   assert.doesNotMatch(frame,/sandbox|src=|srcdoc/,'unsandboxed, and loaded only on the first tap');
   assert.match(m,/<button id="m-view-glimpse" type="button" aria-pressed="false"[^>]*>View<\/button>/);
   const js=fs.readFileSync(path.join(root,'m.js'),'utf8');
-  assert.match(js,/if \(!frame\.getAttribute\('src'\)\) frame\.src='\/glimpse\.html';/);
+  assert.match(js,/if \(!frame\.getAttribute\('src'\)\) frame\.src=globalThis\.opcSource\?\.frameUrl\?\.\('\/glimpse\.html'\) \?\? '\/glimpse\.html';/);
   // The phone's ★ Starred and Running tabs joined Programs and View in the pane polls (dce2f10, the later strip),
   // and the away boundary runs with them (51a7085): these views never start a conversation poll.
   assert.match(js,/state\.view === 'programs' \|\| state\.view === 'glimpse' \|\| state\.view === 'starred' \|\| state\.view === 'running'\) \{ pollControls\(\); observeAway\(\); return; \}/);
@@ -1318,63 +1380,50 @@ const sleep=ms=>new Promise(r=>setTimeout(r,ms));
 const plain=v=>JSON.parse(JSON.stringify(v));  // values from the page's realm, compared here
 const ops=roots=>roots.log.slice(1).map(c=>c.op+(c.key?':'+c.key:''));
 
-test('Recent roots: a fresh root is a visit, the inner history is saved there in order, the row counts the list',async()=>{
+test('Recent roots: typed visits share descriptors while inner history stays in this browser',async()=>{
   const roots=viewRootsFake(),p=page({roots,narrow:false});await flush();
   const h=p.api.history();
   assert.deepEqual(roots.log,[{op:'read'}],'one read at the start, nothing written');
   assert.deepEqual([p.el('g-hist').hidden,p.el('g-empty-roots').hidden],[true,true],'nothing listed and nothing shown: no header row, no Recent roots in the empty View');
   await p.api.openHandle('[ap:ROOTA1]','node',{from:'outside',where:'Chat'});await flush();
-  assert.deepEqual(ops(roots),['visit:node:ap:ROOTA1']);
-  assert.equal(roots.log[1].device,'page');assert.equal(roots.log[1].root.where,'Chat');
+  assert.deepEqual(ops(roots),['visit:node:ap:ROOTA1','visit:node:ap:ROOTA1'],'the render persists its resolved title with a descriptor-only visit');
+  assert.equal(roots.log[1].device,'page');
+  assert.deepEqual(Object.keys(p.log.rootWires[0]).sort(),['device','op','render_spec','root_description','root_kind','root_ref','root_title','schemaVersion']);
+  assert.equal(p.log.rootWires[0].root_ref,'[ap:ROOTA1]');
   assert.deepEqual([p.el('g-roots-open').hidden,p.el('g-roots-count').textContent,p.el('g-hist-nav').hidden],[false,'1',false],'the header row shows at a lone root, 🕘 counting the list');
   await p.api.openFromPage('[ap:LINKA1]',{node:null});await flush();
-  assert.deepEqual(ops(roots),['visit:node:ap:ROOTA1'],'a tap is saved after a pause, not at once');
+  assert.deepEqual(ops(roots),['visit:node:ap:ROOTA1','visit:node:ap:ROOTA1'],'a tap never uploads its local trail');
   await sleep(760);await h.settled();
-  assert.deepEqual(ops(roots),['visit:node:ap:ROOTA1','save:node:ap:ROOTA1']);
-  assert.deepEqual([roots.db.roots[0].entries.map(e=>e.handle),roots.db.roots[0].cursor],[['[ap:ROOTA1]','[ap:LINKA1]'],1]);
-  assert.match(roots.db.roots[0].entries[1].name,/^Doc for /,'named from its reply');
-  // Back, then a new root: the pending save goes first, then the visit
+  assert.deepEqual(ops(roots),['visit:node:ap:ROOTA1','visit:node:ap:ROOTA1']);
+  const id=h.state.viewId,trailKey='pane_view_history_v1:page:view:'+id;
+  const trail=JSON.parse(p.win.localStorage.getItem(trailKey));
+  assert.equal(trail.record_kind,'view_trail');
+  assert.deepEqual([trail.payload.entries.map(e=>e.handle),trail.payload.cursor],[['[ap:ROOTA1]','[ap:LINKA1]'],1]);
+  assert.equal(roots.db.roots[0].entries.length,1,'the server stores only its root descriptor');
+  // Back, then a new root: the old trail remains in this browser, and only the new visit reaches the server.
   p.el('g-back').click();await flush();
   await p.api.openHandle('3f3754e2-1111-4222-8333-444455556666','node',{from:'outside'});await flush();await h.settled();
-  assert.deepEqual(ops(roots).slice(2),['save:node:ap:ROOTA1','visit:node:hex:3f3754e2']);
-  assert.equal(roots.db.roots.find(r=>r.key==='node:ap:ROOTA1').cursor,0,'where A was left: back at its root');
+  assert.deepEqual(ops(roots).slice(2),['visit:node:hex:3f3754e2','visit:node:hex:3f3754e2']);
+  assert.equal(JSON.parse(p.win.localStorage.getItem(trailKey)).payload.cursor,0,'where A was left in this browser');
   assert.deepEqual(roots.list().roots.map(r=>r.key),['node:hex:3f3754e2','node:ap:ROOTA1'],'most recently used first');
   assert.equal(p.el('g-roots-count').textContent,'2');assert.equal(p.el('g-roots-open').getAttribute('aria-label'),'Recent roots · 2');
 });
 
-test('Recent roots: a root opened again brings its digging back ahead of it; a card picked from the list goes back to where it stood',async()=>{
+test('Recent roots: a listed card restores this device local trail without a server trail write',async()=>{
   const roots=viewRootsFake(),p=page({roots,narrow:false});await flush();const h=p.api.history();
   await p.api.openHandle('[ap:ROOTA1]','node',{from:'outside'});await flush();
   for(const x of ['[ap:LINKA1]','[ap:LINKB2]','[ap:LINKC3]'])await p.api.openFromPage(x,{node:null});
   p.el('g-back').click();await flush();await h.flushOuter();await h.settled();
-  assert.equal(roots.db.roots[0].cursor,2,'left at 3/4');
+  const id=h.state.viewId;
+  assert.equal(JSON.parse(p.win.localStorage.getItem('pane_view_history_v1:page:view:'+id)).payload.cursor,2,'left at 3/4 locally');
   await p.api.openHandle('[ap:ROOTB2]','node',{from:'outside'});await flush();await h.settled();
-  // A again from outside (another chat link): the root shown, the four entries back, ahead of it
-  await p.api.openHandle('[ap:ROOTA1]','node',{from:'outside',where:'Chat'});await flush();await h.settled();await flush();
-  assert.deepEqual(plain([h.state.entries.map(e=>e.handle),h.state.cursor]),[['[ap:ROOTA1]','[ap:LINKA1]','[ap:LINKB2]','[ap:LINKC3]'],0]);
-  assert.equal(p.el('g-fwd').disabled,false);assert.equal(p.el('g-now-sub').textContent.startsWith('1/4'),true);
-  assert.equal(p.log.renders.at(-1).value.node,'[ap:ROOTA1]');
-  // the cards: the root on screen first, its badge from this page; B with its own
-  const cards=h.cards();
-  assert.deepEqual(plain(cards.map(c=>[c.key,c.count,!!c.here])),[['node:ap:ROOTA1',4,true],['node:ap:ROOTB2',1,false]]);
-  // dug to 3/4 again, then B picked from the list, then A picked back: A lands at 3/4, where it stood, and renders that entry
-  p.el('g-fwd').click();await flush();p.el('g-fwd').click();await flush();
-  await h.selectRoot('node:ap:ROOTB2');await flush();
-  assert.deepEqual(plain([h.state.entries.length,h.root().handle,p.log.renders.at(-1).value.node]),[1,'[ap:ROOTB2]','[ap:ROOTB2]']);
   await h.selectRoot('node:ap:ROOTA1');await flush();
+  assert.deepEqual(plain(h.state.entries.map(e=>e.handle)),['[ap:ROOTA1]','[ap:LINKA1]','[ap:LINKB2]','[ap:LINKC3]']);
   assert.deepEqual(plain([h.state.cursor,h.state.entries.length,p.log.renders.at(-1).value.node]),[2,4,'[ap:LINKB2]']);
   assert.equal(p.el('g-now-sub').textContent.startsWith('3/4 · '),true);
-  // the card of a root left at its root says where its digging went on to
-  await h.selectRoot('node:ap:ROOTB2');await flush();p.api.history().go(0);
-  await h.selectRoot('node:ap:ROOTA1');await flush();p.el('g-back').click();p.el('g-back').click();await flush();
-  await h.selectRoot('node:ap:ROOTB2');await flush();
-  const left=h.cards().find(c=>c.key==='node:ap:ROOTA1');
-  assert.deepEqual(plain([left.cursor,left.count,left.last.handle]),[0,4,'[ap:LINKC3]']);
-  // a tap meanwhile wins over a visit's late answer: nothing is pushed under it
-  const slow=viewRootsFake(),q=page({roots:(method,body)=>new Promise(r=>setTimeout(()=>r(slow.handle(method,body)),body?.op==='visit'?40:0)),narrow:false});await flush();
-  slow.handle('POST',{schemaVersion:1,op:'save',key:'node:ap:ROOTA1',entries:[{id:1,root:true,handle:'[ap:ROOTA1]',how:'node'},{id:2,handle:'[ap:OLD001]',how:'node'}],cursor:1});
-  await q.api.openHandle('[ap:ROOTA1]','node',{from:'outside'});await q.api.openFromPage('[ap:NEW001]',{node:null});await sleep(80);
-  assert.deepEqual(plain(q.api.history().state.entries.map(e=>e.handle)),['[ap:ROOTA1]','[ap:NEW001]']);
+  assert.equal(roots.log.some(body=>body.op==='save'),false);
+  assert.equal(roots.db.roots.find(row=>row.key==='node:ap:ROOTA1').entries.length,1);
+  assert.ok(p.log.rootWires.filter(body=>body.op==='open').every(body=>body.key.startsWith('view:vw_')));
 });
 
 test('Recent roots: a cold start with roots listed and nothing shown offers them; the pick renders it with its whole inner history',async()=>{
@@ -1526,10 +1575,11 @@ for(const differentKey of [false,true])test('Recent roots: F1 older ACK preserve
 });
 
 test('Recent roots: F1 snapshots submitted text before awaiting a missing-root save',async()=>{
-  const roots=viewRootsFake(),held=[],p=page({narrow:false,roots:(m,b)=>b?.op==='save'?new Promise(resolve=>held.push({b,resolve})):roots.handle(m,b)});
+  let holdListing=false;
+  const roots=viewRootsFake(),held=[],p=page({narrow:false,roots:(m,b)=>holdListing&&b?.op==='visit'?new Promise(resolve=>held.push({b,resolve})):roots.handle(m,b)});
   await flush();const h=p.api.history(),key='node:ap:SHOTS1',list=p.el('g-roots-list');
   const area=()=>descendant(list,'g-rnote-text');list.querySelector=sel=>sel==='textarea'?area():null;
-  await p.api.openHandle('[ap:SHOTS1]');await h.settled();h.startNote(key);h.outer.list=[];
+  await p.api.openHandle('[ap:SHOTS1]');await h.settled();h.startNote(key);h.outer.list=[];holdListing=true;
   const box=area();box.value='submitted before listing';box.fire('input');const pending=h.saveNote();await flush();
   box.value='newer while listing';box.fire('input');const listing=held.shift();listing.resolve(roots.handle('POST',listing.b));
   assert.equal(await pending,true);assert.equal(roots.log.filter(c=>c.op==='note').at(-1).text,'submitted before listing');
@@ -1538,7 +1588,7 @@ test('Recent roots: F1 snapshots submitted text before awaiting a missing-root s
 
 test('Recent roots: F1 queued Saves capture full text and reserve request order across a prerequisite await',async()=>{
   let holdListing=false;
-  const roots=viewRootsFake(),held=[],p=page({narrow:false,roots:(m,b)=>holdListing&&b?.op==='save'?new Promise(resolve=>held.push({b,resolve})):roots.handle(m,b)});
+  const roots=viewRootsFake(),held=[],p=page({narrow:false,roots:(m,b)=>holdListing&&b?.op==='visit'?new Promise(resolve=>held.push({b,resolve})):roots.handle(m,b)});
   await flush();const h=p.api.history(),key='node:ap:SHOTS1',otherKey='node:ap:OTHER1',list=p.el('g-roots-list');
   const area=()=>descendant(list,'g-rnote-text');list.querySelector=sel=>sel==='textarea'?area():null;
   await p.api.openHandle('[ap:OTHER1]');await p.api.openHandle('[ap:SHOTS1]');await h.settled();h.startNote(key);h.outer.list=h.outer.list.filter(c=>c.key!==key);holdListing=true;
