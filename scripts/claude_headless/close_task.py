@@ -540,7 +540,7 @@ async def _wait_exit(owner, session, seconds):
 #   id=opc@close_task.start,
 #   slice_labels=opc-session-lifecycle,opc-neon-host,opc-claude-host-sessions,
 #   kind=ast,
-#   comment=Retain one engine close task per exact generation and preserve legacy operator task lookup; duplicates return the existing task and never start a second act or block a successor generation behind old release work.,
+#   comment=Keep one close task per exact generation and existing duplicate lookup; failures propagate through the actuator and only Neon retains its own lifecycle event sink.,
 # ]
 def start(owner, session, *, first_step='rpc'):
     """Admission's task constructor; H2.4 awaits this returned task with shield, never cancels it."""
@@ -561,8 +561,9 @@ def start(owner, session, *, first_step='rpc'):
             effect = getattr(session, '_close_effect', None)
             if effect is not None and not effect.done():
                 effect.set_exception(done.exception())
-            with _deferred(_store_of(session)):
-                session.event('close_task_failed', {'error': type(done.exception()).__name__})
+            if session.record.get('backend') == 'antigravity':
+                with _deferred(_store_of(session)):
+                    session.event('close_task_failed', {'error': type(done.exception()).__name__})
     task.add_done_callback(finished)
     return task
 
@@ -588,7 +589,7 @@ def _process_pid(process):
 #   id=opc@close_task._host_infra_pids,
 #   slice_labels=opc-session-lifecycle,opc-claude-host-sessions,opc-neon-host,
 #   kind=ast,
-#   comment=The pids a close census must never collect: this host process and every live pid of its own service children (Reader fork parent, front, query and bulk workers, door, Projector, Neon observer worker), each read through getattr so a host that has none of them costs nothing.,
+#   comment=Exclude this host and its Reader fork parent, front, workers, door and Neon observer from close census; the retired Claude Projector is no longer an infrastructure child.,
 # ]
 def _host_infra_pids(host):
     """This process plus its own service children; never a session's native process or another user of the binding.
@@ -608,13 +609,6 @@ def _host_infra_pids(host):
         if door is not None:
             pids.add(_pid_of(getattr(door, 'pid', None)))
             pids.add(_process_pid(getattr(door, 'proc', None)))
-    projector = getattr(host, 'projector', None)
-    if projector is not None:
-        try:
-            pids.add(_pid_of(projector.pid))
-        except Exception:
-            pass
-        pids.add(_process_pid(getattr(projector, 'proc', None)))
     antigravity = getattr(host, 'antigravity', None)
     observer = getattr(antigravity, 'observer', None) if antigravity is not None else None
     link = getattr(observer, 'link', None) if observer is not None else None
@@ -641,14 +635,15 @@ def _census_error(step, exc):
 def _infra_host(session, owner):
     """The Host carrying this start's service children, from a Native session, a Runtime or the Host itself."""
     for candidate in (getattr(session, 'host', None), getattr(owner, 'host', None), owner):
-        if candidate is not None and any(hasattr(candidate, name) for name in ('reader', 'projector', 'antigravity')):
+        if candidate is not None and any(hasattr(candidate, name) for name in ('reader', 'antigravity')):
             return candidate
     return None
 
 
 def _record_census_failure(session, detail):
-    with _deferred(_store_of(session)):
-        session.event('census_failed', detail)
+    if session.record.get('backend') == 'antigravity':
+        with _deferred(_store_of(session)):
+            session.event('census_failed', detail)
     try:
         print(
             f"close_task._census failed ({session.record.get('execution_id', session.sid)} "
@@ -705,8 +700,9 @@ async def _census(owner, session):
             _record_census_failure(session, census_error)
     if outcomes:
         with _batch(_store_of(session)):
-            session.event('orphans_ended', {'processes': outcomes,
-                'decider': decider('collector', 'census:orphans', attested=True)})
+            if session.record.get('backend') == 'antigravity':
+                session.event('orphans_ended', {'processes': outcomes,
+                    'decider': decider('collector', 'census:orphans', attested=True)})
             stuck = [row for row in outcomes if row['outcome'] == 'close_stuck']
             if stuck:
                 raise_item(session, 'close_stuck', {'processes': stuck[:20], 'step': 'kill'})

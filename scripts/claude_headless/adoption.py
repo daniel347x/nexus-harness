@@ -114,38 +114,11 @@ def restored_state(record, closing):
 #   id=opc@invocation_facts,
 #   slice_labels=opc-claude-restart,opc-claude-seats,
 #   kind=ast,
-#   comment=Reads this generation's Workflowy decisions and only older exact decisions explicitly redelivered here via decode_permission(view='decision') without raw hydration; keeps scoped committed outcomes so warm adoption preserves cached associations across v1 and compact v2 rows without restoring unrelated old calls.,
+#   comment=Read only active-generation Workflowy associations and committed outcomes from workflowy_invocations for warm adoption; no permissions table, cross-generation import or event-history scan.,
 # ]
 def invocation_facts(store, sid, generation):
-    """Warm adoption includes exact cached decisions named by this generation's duplicate events, not old calls."""
-    from .store import decode_permission
-    rows = [decode_permission(json.loads(row[0]), view='decision') for row in store.db.execute(
-        'SELECT body FROM permissions WHERE sid=? AND generation=?', (sid, generation))]
-    decisions = {(row.get('decision_generation', generation), row['request_id']) for row in rows}
-    for event in store.db.execute("SELECT detail FROM events WHERE sid=? AND generation=? "
-                                 "AND kind='permission_duplicate' ORDER BY seq", (sid, generation)):
-        rid = json.loads(event[0]).get('request_id')
-        body = store.permission(sid, generation, rid, view='decision')
-        if body and body.get('workflowy_invocation'):
-            identity = (body.get('decision_generation', generation), rid)
-            if identity not in decisions:
-                rows.append(body)
-                decisions.add(identity)
-    rows = sorted((row for row in rows if row.get('workflowy_invocation')),
-                  key=lambda row: store.parse_cursor(row['request_cursor']))
-    if not rows:
-        return [], []
-    outcomes = {row[0]: json.loads(row[1]) for row in store.db.execute(
-        "SELECT seq,detail FROM events WHERE sid=? AND generation=? AND kind='workflowy_invocation_outcome' ORDER BY seq",
-        (sid, generation))}
-    imported = {(row.get('decision_generation', generation), row['workflowy_invocation']['invocation_id'])
-                for row in rows if row.get('decision_generation', generation) != generation}
-    for original_generation, key in imported:
-        for row in store.db.execute("SELECT seq,detail FROM events WHERE sid=? AND generation=? "
-                "AND kind='workflowy_invocation_outcome' AND json_extract(detail, '$.invocation_id')=? ORDER BY seq",
-                (sid, original_generation, key)):
-            outcomes[row[0]] = json.loads(row[1])
-    return rows, [outcomes[seq] for seq in sorted(outcomes)]
+    """The generation's control facts, never unrelated historical calls."""
+    return store.workflowy_invocation_facts(sid, generation)
 
 
 def workflowy_bearer(record):
@@ -164,42 +137,23 @@ def workflowy_bearer(record):
 #   id=opc@adoption.resolve_unwritten,
 #   slice_labels=opc-basic,opc-claude-restart,
 #   kind=ast,
-#   comment=Item 108: a generation's user inputs no writer journaled as written are resolved at adoption and never sent, each by its own record, never by their order (fix zeta leg 5): one queued (its stdin_intent journaled, whether or not its receipt kept the cursor: leg 6) may have reached the CLI and becomes uncertain unless its arrival already shows (an echo or lifecycle frame: never demoted); only one never queued (no intent ever journaled) becomes withheld, as the storage guard's own set is at its release. On a dead generation only the inputs its exit will not reach (in no pending set). One SQL read of this generation's unwritten receipts; pending, echoes and results work as before.,
+    #   comment=Resolve unwritten receipts at adoption from their typed generation and durable queued acceptance facts, never their ordering or event history; queued inputs become uncertain and never-queued inputs withheld unless delivery or exit already resolves them.,
 # ]
 def resolve_unwritten(store, sid, generation, *, exiting=()):
-    """The inputs the previous host had queued, or begun to admit, and never journaled as written: a queued write is not
-    restored, and no acknowledged Send is left ``accepted`` (item 108, clarification 108 in [ap:BQKQDF]).
+    """A queued acceptance may have reached stdin; an unqueued admission provably did not.
 
-    Each is resolved by what its own record proves, never by its place among the others (fix zeta leg 5). One whose
-    ``stdin_intent`` is journaled was queued for the writer (``NativeSession.enqueue`` journals the intent and queues the
-    input in one step), so it may have reached the CLI: a host kill, or a storage failure in its own evidence, can fall
-    between its write and its ``stdin_written``, and the writer's order proves nothing about the others once a storage
-    release or a late echo has re-labelled an earlier input (Audit 3 checks 9 and 10). It becomes ``uncertain``. The
-    receipt's ``intent_cursor`` is only its copy of that evidence: an inline admission's last receipt put can fail after
-    the intent was journaled and the input queued, so a receipt without the cursor is looked up in this generation's
-    journal (fix zeta leg 6, Audit 3 check 11). One whose intent was never journaled was never queued (an inline
-    admission killed or failed before its intent), so it provably never reached the CLI and becomes ``withheld``, as
-    ``NativeSession.clear_infrastructure_error`` marks the inputs its writer held back. Those are the only two ways
-    ``withheld`` is ever said.
-
-    One whose arrival already shows (an echo, or a lifecycle frame such as ``queued`` or ``started``) keeps its state:
-    it is never demoted. One completed, released, or already ``uncertain``, ``withheld`` or ``cancelled`` is left as
-    it is. ``exiting`` (a dead generation's pending set) names the inputs its exit path makes ``uncertain``, as it
-    always has; they are left to it, so on a dead generation only an input in no pending set is resolved here.
-
-    Nothing is sent or queued, and pending is unchanged (``release_input``). An echo, lifecycle frame or result still
-    advances any of them as usual."""
+    Delivery evidence and a dead generation's exiting pending set retain their existing treatment.
+    Nothing is sent, requeued or inferred from the order of other receipts.
+    """
     from .host import released_receipt
-    for (body,) in store.db.execute("SELECT body FROM receipts WHERE sid=? AND json_extract(body, '$.generation')=? "
-                                    "AND json_extract(body, '$.written') IS NOT 1", (sid, generation)):
+    for body, queued, accepted_seq in store.db.execute(
+            'SELECT body,queued,accepted_seq FROM receipts WHERE sid=? AND generation=?', (sid, generation)):
         receipt = json.loads(body)
-        if (receipt.get('status') != 'accepted' or released_receipt(receipt) or receipt.get('message_uuid') in exiting
+        if (receipt.get('written') or receipt.get('status') != 'accepted'
+                or released_receipt(receipt) or receipt.get('message_uuid') in exiting
                 or any(receipt.get(key) for key in ('acknowledged', 'delivered', 'queued', 'started', 'completed'))):
             continue  # its arrival, the writer, the storage guard or the exit path already says what is known
-        queued = receipt.get('intent_cursor') is not None or store.db.execute(  # the journal, not the receipt's copy
-            "SELECT 1 FROM events WHERE sid=? AND generation=? AND kind='stdin_intent' "
-            "AND json_extract(detail, '$.message_uuid')=? LIMIT 1", (sid, generation, receipt['message_uuid'])).fetchone()
-        if queued:
+        if queued and accepted_seq is not None:
             receipt['status'] = 'uncertain'  # queued, so it may have reached the CLI: nothing proves it unwritten
         else:
             receipt.update(status='withheld', withheld=True)  # never queued: no intent of it was ever journaled
@@ -210,7 +164,7 @@ def resolve_unwritten(store, sid, generation, *, exiting=()):
 #   id=opc@build,
 #   slice_labels=opc-claude-host-sessions,opc-claude-restart,
 #   kind=ast,
-#   comment=Rebuild the exact channels generation without replay and retain a valid same-boot settled span. Only journaled stdin_closed sets input_ended; admitted engine closes survive before EOF for post-serve continuation, while unwritten legacy authorizations restore readiness.,
+    #   comment=Rebuild the exact channel generation and same-boot settled span from direct stream, closed-input, pending-request and Workflowy control facts; retain engine-close continuation without an event-history lookup or input replay. Claude control facts are retained directly without lifecycle event writes.,
 # ]
 def build(host, record, alive):
     """Rebuild the one NativeSession on channels.attach: what the record holds stays, every other in-memory field
@@ -224,13 +178,15 @@ def build(host, record, alive):
     Only journaled ``stdin_closed`` proves input ended. An admitted engine close survives before that journal and
     resumes once the host serves; an unwritten legacy authorization restores readiness and is never reissued."""
     from .host import NativeSession
-    from .rows import SqliteRows
     store, sid, generation = host.store, record['native_uuid'], record['generation']
     process = channels.attach(record['pid'] if alive else None, run_dir=store.path(sid, generation, 'stdout').parent,
         proof=record['process_witness'], stdout_offset=channels.stream_end(store, sid, generation, 'stdout'),
         stderr_offset=channels.stream_end(store, sid, generation, 'stderr'))
     alive = process.returncode is None
-    pending = dict(record.get('pending_native_requests') or {})
+    control_facts = store.db.execute(
+        'SELECT stdin_closed_generation,pending_native_requests_json FROM sessions WHERE sid=?', (sid,)).fetchone()
+    pending = json.loads(control_facts['pending_native_requests_json'] or '{}') if control_facts else {}
+    record['pending_native_requests'] = pending
     controls = list(record.get('pending_control_requests') or [])
     try:
         with store.batch():
@@ -246,8 +202,7 @@ def build(host, record, alive):
             if record.get('infrastructure_error'):
                 session.infrastructure_error = record['infrastructure_error']
                 process.pause()  # its reader waits for the release; nothing unread is dropped as lost
-            closing = alive and store.db.execute("SELECT 1 FROM events WHERE sid=? AND generation=? "
-                "AND kind='stdin_closed' LIMIT 1", (sid, generation)).fetchone() is not None
+            closing = alive and control_facts is not None and control_facts['stdin_closed_generation'] == generation
             engine_close = ((record.get('close') or {}).get('close_id')
                             and (record.get('close') or {}).get('state') == 'closing')
             values = {'owner': 'host', 'state': restored_state(record, closing or engine_close)}
@@ -264,7 +219,6 @@ def build(host, record, alive):
                             or record.get('state') == 'input_closing'
                             or record.get('state_before_infrastructure_error') == 'input_closing'):
                         values['close'] = {'state': 'none', 'generation': generation}
-                        session.event('close_not_written', {'reason': 'no stdin_closed journal; nothing is reissued'})
                     if record.get('state_before_infrastructure_error') == 'input_closing':
                         # H1: a storage failure's release target is no close that never ended input either (147)
                         values['state_before_infrastructure_error'] = restored_state(
@@ -282,12 +236,8 @@ def build(host, record, alive):
                 if action['status'] == 'claimed':
                     host.settle_recovery(record, action)
             for iid in list(record.get('pending_escalations') or []):
-                if (store.get('incidents', sid, iid) or {}).get('category') in UNADOPTED_INCIDENTS:
+                if (store.incident(sid, iid) or {}).get('category') in UNADOPTED_INCIDENTS:
                     host.supervisor.resolve_incident(sid, iid, 'a later host took this generation over')
-            session.event('generation_adopted', {'pid': record.get('pid'), 'alive': alive,
-                'stdout_offset': process.stdout.offset, 'stderr_offset': process.stderr.offset,
-                'pending_native_requests': sorted(pending), 'pending_control_requests': controls})
-            SqliteRows.requeue(store, sid)
     except BaseException:
         host.sessions.pop(sid, None)
         process.close_readers()
@@ -318,15 +268,17 @@ def start(host):
 
 
 def committed_frame(session, cursor):
-    """The exact control_request frame journaled at this cursor, as (event, text), or None: a request delivered
-    inside a readback answer has no frame of its own, and its readback redelivers it."""
-    row = session.store.db.execute("SELECT offset, length FROM events WHERE seq=? AND sid=? AND generation=? "
-        "AND stream='stdout'", (session.store.parse_cursor(cursor), session.sid, session.generation)).fetchone()
-    if row is None or row['length'] > PARSE_LIMIT:
+    """Read an open request's persisted raw coordinates; readback envelopes redeliver nested requests."""
+    row = session.store.db.execute('SELECT pending_native_requests_json FROM sessions WHERE sid=?',
+                                   (session.sid,)).fetchone()
+    pending = json.loads(row[0] or '{}') if row else {}
+    entry = next((item for item in pending.values() if item.get('cursor') == cursor), None)
+    if (entry is None or entry.get('source_path') or type(entry.get('offset')) is not int
+            or type(entry.get('length')) is not int or entry['length'] > PARSE_LIMIT):
         return None
     with session.store.path(session.sid, session.generation, 'stdout').open('rb') as stream:
-        stream.seek(row['offset'])
-        text = stream.read(row['length']).decode('utf-8')
+        stream.seek(entry['offset'])
+        text = stream.read(entry['length']).decode('utf-8')
     event = json.loads(text)
     return (event, text) if isinstance(event, dict) and event.get('type') == 'control_request' else None
 
@@ -361,7 +313,7 @@ def abandon_controls(session, controls):
 #   id=opc@adoption.catch_up,
 #   slice_labels=opc-basic,opc-claude-restart,opc-claude-host-sessions,
 #   kind=ast,
-#   comment=Holds Send from attach until the suffix read and permission answers are done, then one observation readback (or the launch's initialize for a process never initialized), pending controls uncertain and settings and Workflowy readiness restored. Protocol replies and readbacks only, never user input; adoption does not depend on any answer.,
+#   comment=Holds Send from attach until the suffix read and permission answers are done, then one observation readback (or the launch's initialize for a process never initialized), pending controls uncertain and settings and Workflowy readiness restored. Protocol replies and readbacks only, never user input; adoption does not depend on any answer. Claude control facts are retained directly without lifecycle event writes.,
 # ]
 async def catch_up(session, pending, controls):
     from .host import INITIALIZE_HOOKS
@@ -392,8 +344,7 @@ async def catch_up(session, pending, controls):
                 await session.verify_initial_settings()
             if session.record.get('workflowy_readiness_required') and not session.record.get('workflowy_ready'):
                 await session.wait_workflowy_tools()
-        session.event('adoption_caught_up', {'read_through': target})
     except (OSError, sqlite3.Error) as error:
         session.failed_storage(error)
     except Exception as error:
-        session.event('adoption_catch_up_failed', {'failure': type(error).__name__})
+        pass

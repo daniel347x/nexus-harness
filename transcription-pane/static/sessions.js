@@ -401,7 +401,7 @@
     // Lifecycle and authority are Claude host facts: an OpenCode conversation has none of them, also
     // through the selected-state fallbacks (state.liveState / targetInfo) a Claude view left behind.
     function writable(row) { return !isOpenCode(row) && row?.source==='host' && role(row)==='manager' && !ended(row) && row.capabilities?.nativeInput===true && (isAntigravity(row) || row.capabilities?.controls===true); }
-    function ended(row) { return !isOpenCode(row) && (row?.lifecycle==='ended' || row?.lifecycle==='sleeping' || ['exited','exited_draining','launch_failed','setup failed','stopped','collected'].includes(row?.state) || ['exited','exited_draining','launch_failed','setup failed','stopped','collected'].includes(state.liveState?.state) && row===state.session); }
+    function ended(row) { return !isOpenCode(row) && (row?.lifecycle==='ended' || row?.lifecycle==='sleeping' || ['exited','exited_draining','launch_failed','setup_failed','setup failed','stopped','collected'].includes(row?.state) || ['exited','exited_draining','launch_failed','setup_failed','setup failed','stopped','collected'].includes(state.liveState?.state) && row===state.session); }
     // A collected conversation sleeps, not ended: nothing is lost and the next Send
     // reconnects it. Proved-ended registered Managers keep the same reconnect Send path.
     // A trimmed one (a host tombstone, row.trimmed: History's trim forgot it) neither sleeps nor reconnects: its

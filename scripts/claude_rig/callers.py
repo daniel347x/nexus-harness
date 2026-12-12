@@ -8,8 +8,10 @@ changed. Each row's source:
 
 - ``app_*``: the Manager App (``transcription-pane/claude_live.py``). ``app_live`` (each visible tab's live poll,
   ``_host_list(live=True)``: v1 ``list live`` as summaries, every page), ``app_managers``
-  (``_host_list(role='Manager')``), ``app_conversation`` (``rows_changed``) and ``app_state`` (``state``) keep their
-  v1 calls; each read is the request's own, since line D retired the shared walk (``_InventoryFlight``).
+  (``_host_list(role='Manager')``) and ``app_state`` (``state``) keep their v1 calls; each read is the request's
+  own, since line D retired the shared walk (``_InventoryFlight``). ``app_conversation`` now reads native Claude
+  JSONL outside the host: its eight logical roles make no host IPC here. Native transcript I/O is not a host
+  throughput metric and is not simulated by this host-only workload.
   ``app_programs`` is the Programs list (``_host_list``, week view) on line D's held rows (``HeldRows``, DECISION
   [ap:VHLWIW]): ``health``, then, under the mirror's lock, the live set fresh (v1 ``list live`` as summaries, every
   page) and ``changes`` from the held version to its end (summaries); the 7-day window and its program cores answer
@@ -118,7 +120,7 @@ MIX = (
     ('app_programs', 8, 10.0, "the App's Programs list on held rows: health; the live set as summaries and changes "
                               'since the held version; the 7-day window and its programs read whole only once'),
     ('app_managers', 4, 30.0, 'the App: the Manager list (role Manager, summaries)'),
-    ('app_conversation', 8, 0.6, "the App: the open conversation's new rows (rows_changed)"),
+    ('app_conversation', 8, 0.6, "the App: native JSONL conversation polling, no Claude host IPC"),
     ('app_state', 4, 2.0, "the App: the open session's state"),
     ('wait_loop', 75, 5.0, 'oc_seat wait: health as it connects; a lap is state, recoveries for a pending recovery and '
                            'the last receipt once not busy; a wait ends with the quota question'),
@@ -287,7 +289,7 @@ class HeldMirror:
 #   id=opc@rig.Callers,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=The rig's callers replaying the mix of reads after lines C and D (MIX: the App's live set, Managers, open conversation and state in v1, its Programs list on held rows (HeldMirror: the live set and changes, the window and programs read whole once, warmed before the load); wait loops with their quota question; seat starts asking inventory by socket, seat_facts, quota and the live set; views and tools asking the NOW window, inventory by fault and by role, quota, or every record for view --running; timers; agents' context readings), closed-loop threads with walks of v1 pages or question pages bounded at 60 s, every host call (a walk's pages named by their walk) and walk recorded (in memory, or one JSON line each to a caller process's sink); a line that converts a caller changes its row. Every caller a thread of one process here: the old shape, kept for a before and after (CallerProcesses is the default).,
+#   comment=Replay the surviving host workload through closed-loop callers and the shared App inventory mirror; Claude conversation roles now make no host IPC because their native JSONL work is outside this host-only rig. Preserve per-call and per-walk measurements and the existing process-shaped default.,
 # ]
 class Callers:
     """The mix's threads over one rig: ``warm()``, ``start()``, ``stop()``; ``calls`` holds one entry per host call
@@ -471,13 +473,8 @@ class Callers:
         self.walk(client, 'app_managers', 'managers', summary=True, role='Manager')
 
     def app_conversation(self, client, rng, mine, streamer, state):
-        if streamer is None:
-            return
-        page = self.call(client, 'app_conversation', 'rows_changed', execution_id=streamer[0], scope='main',
-                         since_changed=state['since'], after_seq=state['after'], limit=100)
-        if page.get('rows'):
-            state['since'], state['after'] = page['rows'][-1].get('changed', state['since']), page['rows'][-1].get(
-                'seq', state['after'])
+        """Native JSONL owns Claude conversation reads; this logical role generates no host traffic."""
+        return None
 
     def app_state(self, client, rng, mine, streamer, state):
         if streamer is not None:

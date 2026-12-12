@@ -5,7 +5,7 @@
 authored work state and local database projections, and the lifecycle facts Program
 Core records about a session (its lifetime class, its claims, its close and its
 forgetting). Native execution and reaping remain separate: see
-[seat lifecycle](opc-seat-lifecycle.md) and [durable conversation rows](opc-rows.md).
+[seat lifecycle](opc-seat-lifecycle.md).
 
 Grounded against committed companion `erd/post-flip-train-s1` at `ef083cd7` (2026-12-10): the
 `origin/main` `a0cbe1d4` baseline plus the W3-A, W4-A, W4-B and W4-C train, including the

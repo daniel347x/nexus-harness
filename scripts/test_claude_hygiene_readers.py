@@ -12,7 +12,7 @@ import pytest
 
 from claude_headless.observations import Owners, identity, ownership
 from test_claude_forget import ended
-from test_claude_rows_backfill import close, host_at
+from test_claude_headless_host import close, host_at
 
 
 def no_cache(host, monkeypatch):
@@ -84,7 +84,7 @@ def wake_session(host, task, run, *, frame=True):
                        'status': 'completed'}).encode()
     if frame:
         (host.root / sid / 'g000001' / 'stdout.bin').write_bytes(data)
-    cursor = host.store.event(sid, 1, 'fixture', stream='stdout', offset=0, length=len(data))
+    cursor = host.store.cursor(1)  # a terminal coordinate; conversation event rows are gone
     record['native_wake_cursor'] = cursor
     return types.SimpleNamespace(record=record, generation=1), cursor
 
@@ -98,7 +98,7 @@ def observation(host, session, task, run, cursor, **extra):
     return row
 
 
-def test_a_pending_wake_reads_its_one_observation_by_key(host, monkeypatch):
+def test_a_pending_wake_filters_surviving_observations_when_its_raw_cursor_is_retired(host, monkeypatch):
     session, cursor = wake_session(host, 't1', 'r1')
     mine = observation(host, session, 't1', 'r1', cursor)
     observation(host, session, 't2', 'r2', cursor + 'x')  # another task run of the same session: not the wake's
@@ -110,7 +110,7 @@ def test_a_pending_wake_reads_its_one_observation_by_key(host, monkeypatch):
     ledger = host.observations
     expected = [row for row in host.store.records('observations') if row['owner']['session'] == session.record[
         'execution_id'] and row.get('detachable') and any(t['cursor'] == cursor for t in row['terminal_evidence'])]
-    no_observation_scan(host, monkeypatch)
+    assert ledger.wake_task(cursor) is None  # the retired event index no longer maps this cursor to raw bytes
     assert ledger.pending_wake_observations(session) == expected == [mine]
     session.record['pending_message_uuids'] = ['m']  # an input awaits its result: no observer wake, as before
     assert ledger.pending_wake_observations(session) == []

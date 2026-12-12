@@ -523,7 +523,7 @@ class Load:
 
     def neon_ready(self, idle_blocker):
         record = self.neon_record() or {}
-        if record.get('state') == 'setup failed':
+        if record.get('state') in ('setup_failed', 'setup failed'):
             raise ValueError('native setup failed: ' + str(record.get('terminal_error')))
         return record if record and idle_blocker(record) is None else None
 

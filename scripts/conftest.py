@@ -51,8 +51,6 @@ EXCLUSIVE = {
     "test_claude_reader_failures.py": "event-loop lag (LOOP_LAG_BLOCKED_MS) and sub-1.5 s waits",
     "test_claude_reader_life.py": "a kill noticed within 2 s",
     "test_claude_reader_waits.py": "0.9-3 s waits and sub-second wakes",
-    "test_claude_rows.py::test_requeue_isolates_unusable_row_sets_as_durable_unreadable":
-        "random ids: SqliteRows.empty()'s fresh epoch in its parametrize",
     "test_claude_stdio_probe.py::test_failed_slow_or_unavailable_proof_launches_on_pipes_and_warns_dan_once":
         "a slow proof is cut within 2 s",
     "test_claude_stdio_probe.py::test_timeout_requires_matching_replies_and_exit_kills_only_its_pid":

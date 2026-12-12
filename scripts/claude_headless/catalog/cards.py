@@ -181,7 +181,7 @@ _UPSERT = (f"INSERT INTO cards ({', '.join(schema.COLUMNS)}) VALUES ({', '.join(
 #   id=opc@Cards,
 #   slice_labels=opc-host-core,
 #   kind=ast,
-#   comment=Owns committed indexed Claude cards, record-transaction hooks and live-field touches; repairs and first builds run cooperatively while Reader queries reuse the same answer code on read-only connections.,
+#   comment=Owns committed indexed Claude cards, record-transaction hooks using the actual session row ID and live-field touches; repairs and first builds run cooperatively while Reader queries reuse the same answer code on read-only connections.,
 # ]
 class Cards:
     """The Catalog attached to one core: its hooks, its touch lines' target and its background build."""
@@ -305,14 +305,18 @@ class Cards:
         return resident, settled_at, collecting, (dumps(entries) if entries else None)
 
     def record_hook(self, sid, record, text):
-        """The store's hook, inside the record's own transaction: stage its card in a SAVEPOINT; never raise."""
+        """Stage the actual session row's card inside its transaction, including an UPSERT that inserted no row.
+
+        Another table may own last_insert_rowid(); the session primary key identifies this hook's row.
+        The existing SAVEPOINT and failure publication remain unchanged; never raise.
+        """
         try:
             self.db.execute('SAVEPOINT catalog_card')
         except Exception as error:
             self.failed(sid, error)
             return
         try:
-            rowid = self.db.execute('SELECT last_insert_rowid()').fetchone()[0]
+            rowid = self.db.execute('SELECT rowid FROM sessions WHERE sid=?', (sid,)).fetchone()[0]
             self.stage_record(sid, record, rowid)
         except Exception as error:
             try:

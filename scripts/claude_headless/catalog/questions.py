@@ -184,9 +184,16 @@ def _window_for(context, model, record):
     return best[1] if best is not None else None
 
 
+# @beacon[
+#   id=opc-host-core@catalog.questions.session,
+#   slice_labels=opc-host-core,opc-host-store,
+#   kind=ast,
+#   comment=Read one indexed Catalog session and its requested small includes without writes; last_receipt selects the stored hash and shares Store._receipt_read with exact receipt IPC so compacted submissions rehydrate byte for byte on core and Reader routes.,
+# ]
 def session(db, **params):
     """One session: ``row`` (None for an unknown id), the included items, and ``window`` when ``window_for`` names
-    a model. Primary key; ``(model, recency)`` for the window; at most three small rows for ``include``."""
+    a model. Primary key; ``(model, recency)`` for the window; at most three small rows for ``include``.
+    The last receipt uses the Store's sole exact-text and status rehydration boundary."""
     _only(params, ('id', 'fields', 'include', 'window_for'), ('id',))
     context = _context(db)
     eid, fields = _eid(params['id']), _fields(params.get('fields', 'card'))
@@ -213,10 +220,12 @@ def session(db, **params):
         answer['recovery'] = next((body for body in (json.loads(text) for (text,) in context.db.execute(
             'SELECT body FROM recoveries WHERE sid=?', (sid,))) if body.get('recovery_id') == rid), None) if rid else None
     if 'last_receipt' in include:
+        from ..store import Store
         mid = (record or {}).get('last_input_uuid')
-        receipt = context.db.execute('SELECT body FROM receipts WHERE sid=? AND mid=?',
+        receipt = context.db.execute('SELECT body, body_sha256 FROM receipts WHERE sid=? AND mid=?',
                                      (sid, v1.native_id(mid))).fetchone() if mid else None
-        answer['last_receipt'] = json.loads(receipt[0]) if receipt else None
+        answer['last_receipt'] = Store._receipt_read(
+            {'body': receipt[0], 'body_sha256': receipt[1]}) if receipt else None
     if 'synthetic' in include:
         answer['synthetic'] = (record or {}).get('last_synthetic_result')
     if window_for is not None:

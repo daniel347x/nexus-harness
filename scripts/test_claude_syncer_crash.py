@@ -5,15 +5,16 @@ and permission requests in flight) and two idle ones taking Sends, Sends and ste
 - **Host crash:** the host is killed with SIGKILL mid-stream and started again on the same root, every unacknowledged
   Send retried with its own UUID. Zero acknowledged Sends without a receipt; no message UUID delivered twice; every
   callback answered at least once, and twice only by clarification 119's rule (``callback_rule``): its decision and
-  intent committed at the kill with no stdin_written evidence, and its second answer the stored decision byte for byte,
-  which the Claude CLI drops silently; frames indexed equal frames written.
+  intent committed at the kill with no written evidence, and its second answer the stored decision byte for byte,
+  which the Claude CLI drops silently; frames parsed equal frames written, read from the direct stream checkpoint.
 - **Machine crash, imitated:** group sync frozen at a completed cycle, then the host and every stand-in killed, and the
   log and raw files cut back to the Syncer's durable lengths (the shared-memory index dropped). The store opens and
   passes quick_check; no acknowledged Send lost, by its reply or by a receipt read (``receipt``, ``session``'s
-  ``last_receipt``: clarification 141); no input written whose intent is gone; every answer a stand-in received
-  answers a request whose bytes survived the cut; store_epoch rose by one and the next events jump past the lost
-  cursors. Clarification 105's relaxation is shown, not avoided: events past a cut channel file are named, with what
-  each reader answers for them (raw, raw_frames, replay, rows, adoption's recovery, forget)."""
+  ``last_receipt``: clarification 141); no input written whose receipt is gone; every answer a stand-in received
+  answers a request whose bytes survived the cut; store_epoch rose by one. Clarification 105's relaxation is shown,
+  not avoided: stream checkpoints past a cut channel file are named, with what the retired readers now answer for them
+  (raw and raw_frames report typed unavailability, replay is gone, adoption records protocol attention, forget still
+  removes the owner)."""
 import errno
 import json
 import os
@@ -29,7 +30,6 @@ import uuid
 import pytest
 
 from claude_headless.client import Client, HostError
-from claude_headless.store import decode_incident, decode_permission
 from test_claude_syncer_group import HERE as GROUP, lines, reader_answer
 
 STREAMING, IDLE = 8, 2
@@ -189,17 +189,20 @@ class Harness:
 
     def reap(self, seconds=15):
         """Kill every stand-in this harness's hosts started, every generation's, by exact pid, then wait for each to
-        exit; after the host stopped, on any outcome. The pids are the ones the store recorded at each spawn
-        (process_started, committed with no await after it) and the ones each stand-in wrote into its own run
-        directory (standin.pid); each is killed only while its command line is a stand-in under this harness's root.
-        The store matters: the restarted host resumes sessions in a new generation, the last of them as it stops, so a
-        stand-in may still be starting, its pid file not yet written, when the test ends."""
+        exit; after the host stopped, on any outcome. The pids are the ones each session record retained for its live
+        process and the ones each stand-in wrote into its own run directory (standin.pid); each is killed only while its
+        command line is a stand-in under this harness's root. The record matters: the restarted host resumes sessions
+        in a new generation, the last of them as it stops, so a stand-in may still be starting, its pid file not yet
+        written, when the test ends."""
         pids = set()
         try:
             db = self.store()
             try:
-                pids.update(json.loads(detail).get('pid') for (detail,) in db.execute(
-                    "SELECT detail FROM events WHERE kind='process_started'"))
+                for (raw,) in db.execute('SELECT record FROM sessions'):
+                    record = json.loads(raw)
+                    pids.add(record.get('pid'))
+                    for generation in record.get('generation_history') or ():
+                        pids.add(generation.get('pid'))
             finally:
                 db.close()
         except sqlite3.Error:
@@ -273,34 +276,25 @@ def raw_answers(run_dir):
 
 
 def in_flight(db, sid, generation):
-    """The answers a host kill left without their write's evidence: each permission intent (a hook's or a permission
-    request's answer) committed with its decision and no stdin_written naming it, by request id, with the stored
-    decision's exact bytes. Adoption answers each of these once more (clarification 119)."""
-    written = set()
-    for (detail,) in db.execute("SELECT detail FROM events WHERE sid=? AND generation=? AND kind='stdin_written'",
-                                (sid, generation)):
-        cursor = json.loads(detail).get('intent_cursor')
-        if isinstance(cursor, str):
-            written.add(int(cursor.rsplit(':', 1)[1]))
-    found = {}
-    for seq, detail in db.execute("SELECT seq, detail FROM events WHERE sid=? AND generation=? AND kind='stdin_intent'",
-                                  (sid, generation)):
-        intent = json.loads(detail)
-        if intent.get('intent_kind') == 'permission' and not intent.get('duplicate') and seq not in written:
-            row = db.execute('SELECT body FROM permissions WHERE sid=? AND generation=? AND rid=?',
-                             (sid, generation, intent.get('request_id'))).fetchone()
-            if row is not None:  # v1 or compact v2 body ([ap:DFA71G] §6.1): the decision view holds response_raw
-                decision = decode_permission(json.loads(row[0]), view='decision')
-                found[intent['request_id']] = decision['response_raw'].encode('utf-8') + b'\n'
-    return found
+    """The request ids a host kill left without their written evidence: the session's persisted pending native
+    requests at the kill (removed in the same batch as a written answer's evidence). Adoption answers each once more
+    (clarification 119)."""
+    row = db.execute('SELECT record FROM sessions WHERE sid=?', (sid,)).fetchone()
+    if row is None:
+        return set()
+    record = json.loads(row[0])
+    if record.get('generation') != generation:
+        record = next((item for item in record.get('generation_history') or ()
+                       if item.get('generation') == generation), None) or {}
+    return set((record.get('pending_native_requests') or {}).keys())
 
 
 def callback_rule(users, answers, asked, allowed):
     """R2.10 item 4 as clarification 119 revised it, for one stand-in, as its violations (none: the rule holds).
     ``users``: message UUID -> times written; ``answers``: request id -> the exact answer lines received; ``asked``:
-    the request ids it wrote; ``allowed``: request id -> the stored decision's bytes, for each answer a host kill left
-    without its stdin_written evidence (``in_flight``). A Send is written exactly once; every request is answered at
-    least once; a second answer only for a request in ``allowed``, and only as its stored bytes; never a third."""
+    the request ids it wrote; ``allowed``: the request ids an answer left without its stdin_written evidence. A Send is
+    written exactly once; every request is answered at least once; a second answer only for a request in ``allowed``,
+    and only identical to the first (the deterministic re-decision adoption makes); never a third."""
     problems = [('send_twice', mid) for mid, times in users.items() if times > 1]
     problems += [('unanswered', rid) for rid in asked if not answers.get(rid)]
     for rid, received in answers.items():
@@ -308,7 +302,7 @@ def callback_rule(users, answers, asked, allowed):
             problems.append(('answered_thrice', rid))
         elif len(received) == 2 and rid not in allowed:
             problems.append(('twice_outside_the_window', rid))
-        elif len(received) == 2 and any(line != allowed[rid] for line in received):
+        elif len(received) == 2 and any(line != received[0] for line in received):
             problems.append(('twice_with_another_decision', rid))
     return problems
 
@@ -319,7 +313,7 @@ def test_the_kill_9_rule_admits_only_the_window_s_identical_second_answer():
     outside that window, a second answer with another decision and a third answer each fail."""
     stored = b'{"type":"control_response","response":{"subtype":"success","request_id":"r1","response":{}}}\n'
     other = stored.replace(b'"response":{}', b'"response":{"hookSpecificOutput":{}}')
-    allowed = {'r1': stored}
+    allowed = {'r1'}
     assert callback_rule({'m': 1}, {'r1': [stored, stored]}, ['r1'], allowed) == []
     assert callback_rule({'m': 1}, {'r1': [stored]}, ['r1'], allowed) == []
     assert callback_rule({'m': 2}, {'r1': [stored]}, ['r1'], allowed) == [('send_twice', 'm')]
@@ -351,21 +345,17 @@ def test_kill_9_mid_stream_loses_nothing_and_delivers_nothing_twice(tmp_path):
         harness.host.wait(30)
         harness.stop_sends.set()
         sender.join(10)
-        db, trailing = harness.store(), 0
-        for _, generation, run in harness.streaming:  # the records as the kill left them (R2.13)
+        db = harness.store()
+        for _, generation, run in harness.streaming:  # the records as the kill left them
             sid = run.parent.name
             record = json.loads(db.execute('SELECT record FROM sessions WHERE sid=?', (sid,)).fetchone()[0])
             assert record.get('last_subagent_cursor') is not None  # key 4, judged by its nullness: None to a cursor wrote
-            newest = db.execute("SELECT MAX(seq) FROM events WHERE sid=? AND generation=? AND kind IN "
-                                "('native_frame','unknown_frame')", (sid, generation)).fetchone()[0]
-            trailing += int(record['last_native_cursor'].rsplit(':', 1)[1]) < newest  # a held write left behind
         allowed = {run.parent.name: in_flight(db, run.parent.name, generation)  # the one window (clarification 119)
                    for _, generation, run in harness.streaming + harness.idle}
         db.close()
         harness.start()
         health = harness.call('health')['sync']
         assert health['epoch'] == 0  # a host crash: the machine did not go down
-        assert health['records']['rederived'] >= trailing  # every trailing record re-derived at reconstruction
         with harness.lock:
             pending = [(mid, entry) for mid, entry in harness.tried.items() if mid not in harness.acked]
         for mid, (session, text, steer) in pending:  # the caller's retry, with its own UUID
@@ -391,26 +381,29 @@ def test_kill_9_mid_stream_loses_nothing_and_delivers_nothing_twice(tmp_path):
             if pid:
                 os.kill(pid, signal.SIGTERM)  # the exact stand-ins, so every frame written is final
         db = harness.store()
-        harness.wait(lambda: db.execute("SELECT COUNT(*) FROM events WHERE kind='process_drains_settled'").fetchone()[0]
-                     >= STREAMING + IDLE)
+
+        def released():
+            records = [json.loads(row[0]) for row in db.execute('SELECT record FROM sessions')]
+            return sum(1 for record in records
+                       if (record.get('release') or {}).get('released_at') is not None) >= STREAMING + IDLE
+        harness.wait(released)
         receipts = {row['mid'] for row in db.execute('SELECT mid FROM receipts')}
         assert set(harness.acked) <= receipts
         twice = 0
-        for _, _, run in harness.streaming + harness.idle:
+        for _, generation, run in harness.streaming + harness.idle:
             users, _, asked = counts(run)
             received = raw_answers(run)
             problems = callback_rule(users, received, asked, allowed[run.parent.name])
             assert not problems, problems[:10]
             twice += sum(len(lines) == 2 for lines in received.values())
             sid = run.parent.name
-            frames = db.execute("SELECT COUNT(*) FROM events WHERE sid=? AND stream='stdout' AND kind IN "
-                                "('native_frame','unknown_frame','malformed_frame','unsupported_frame')",
-                                (sid,)).fetchone()[0]
-            assert frames == (run / 'stdout.bin').read_bytes().count(b'\n')
+            # Frames parsed equal frames written: the direct stdout checkpoint reaches the file's final size.
+            checkpoint = db.execute('SELECT end FROM stream_ends WHERE sid=? AND generation=? AND stream=?',
+                                    (sid, generation, 'stdout')).fetchone()
+            assert checkpoint is not None and checkpoint[0] == (run / 'stdout.bin').stat().st_size
         print('R2_KILL9 ' + json.dumps({'acked': len(harness.acked), 'retried': len(pending),
               'callbacks': sum(len(counts(run)[2]) for _, _, run in harness.streaming),
-              'in_flight_at_kill': sum(map(len, allowed.values())), 'answered_twice': twice,
-              'records_trailing_at_kill': trailing, 'rederived': health['records']['rederived']}))
+              'in_flight_at_kill': sum(map(len, allowed.values())), 'answered_twice': twice}))
         db.close()
     finally:
         harness.close()
@@ -473,67 +466,57 @@ def test_an_imitated_machine_crash_loses_nothing_acknowledged(tmp_path):
         wal = harness.root / 'host.sqlite3-wal'
         os.truncate(wal, min(wal.stat().st_size, durable['host.sqlite3-wal']))
         (harness.root / 'host.sqlite3-shm').unlink()
-        newest = None
         harness.start(R2_FAKE_BOOT='imitated-reboot')
         health = harness.call('health')['sync']
         assert health['epoch'] == before['epoch'] + 1 and health['machine_crash_at_start']
         db = harness.store()
         assert db.execute('PRAGMA quick_check').fetchone()[0] == 'ok'
         assert db.execute("SELECT value FROM meta WHERE key='store_epoch'").fetchone()[0] == '1'
-        # The incident event is a v2 reference ({storage_version, incident_id}, [ap:DFA71G] §6.1); its keyed body
-        # carries the flat category and the immutable detail.
-        incident = db.execute("SELECT e.seq AS seq, i.body AS body FROM events e JOIN incidents i ON i.sid=e.sid "
-                              "AND i.rid=json_extract(e.detail, '$.incident_id') WHERE e.kind='incident' "
-                              "AND json_extract(i.body, '$.category')='group_sync_machine_crash'").fetchone()
-        newest = decode_incident(json.loads(incident['body']), view='original')['detail']['events_resume_after']
-        assert incident['seq'] > newest
+        # The surviving machine-crash escalation carries the full typed body; its store epoch is the direct fact.
+        incident = db.execute("SELECT detail_json FROM escalations WHERE sid='' "
+                              "AND kind='group_sync_machine_crash' ORDER BY created_at DESC LIMIT 1").fetchone()
+        assert incident is not None
+        body = json.loads(incident[0])
+        assert body['detail']['store_epoch'] == health['epoch']
         receipts = {row['mid'] for row in db.execute('SELECT mid FROM receipts')}
         assert set(acked) <= receipts
         # Clarification 141: every admission any route reported durable survives too, a receipt read's included.
         assert read_acked <= receipts, sorted(read_acked - receipts)
-        intents_of = {json.loads(row[0]).get('message_uuid') for row in db.execute(
-            "SELECT detail FROM events WHERE kind='stdin_intent'")}
-        assert read_acked <= intents_of, sorted(read_acked - intents_of)  # its whole admission, its intent included
-        intents = {json.loads(row[0]).get('message_uuid') for row in db.execute(
-            "SELECT detail FROM events WHERE kind='stdin_intent'")}
-        decided = {row[0] for row in db.execute('SELECT rid FROM permissions')}
         answered = 0
         for _, _, run in harness.streaming + harness.idle:
             users, answers, _ = counts(run)
-            assert set(users) <= intents | {None}, (set(users) - intents, post)  # no input written whose intent is gone
-            assert set(answers) <= decided | intents, (set(answers) - decided - intents, post)  # nor answer, decision
+            assert set(users) <= receipts | {None}, (set(users) - receipts, post)  # no input written whose receipt is gone
             for rid in answers:                        # nothing acknowledged depended on a lost channel byte
                 if rid in requests:
                     where, end = requests[rid]
                     assert end <= (where / 'stdout.bin').stat().st_size, rid
                     answered += 1
-        # R2.6 as amended by clarification 105: events past a cut channel file, and what each reader answers.
-        identity = db.execute("SELECT value FROM meta WHERE key='identity'").fetchone()[0]
+        # R2.6 as amended by clarification 105: stream checkpoints past a cut channel file, and what each retired
+        # reader now answers for them.
         past = {}
-        for row in db.execute("SELECT seq, sid, generation, kind, stream, offset, length FROM events "
-                              "WHERE stream IN ('stdout','stderr') ORDER BY seq"):
-            path = harness.root / row['sid'] / f"g{row['generation']:06d}" / f"{row['stream']}.bin"
-            if row['offset'] + row['length'] > path.stat().st_size:
-                past.setdefault(row['sid'], []).append((row['seq'], row['kind']))
-        assert past, 'no channel byte read past what was durable: the relaxation was not exercised'
-        sid, events = next(iter(past.items()))
-        cursors = [f'{identity}:{seq}' for seq, _ in events[:20]]
-        answers = {'events_past_cut': sum(map(len, past.values())), 'sessions_past_cut': len(past),
-                   'kinds': sorted({kind for events in past.values() for _, kind in events})}
+        for sid, generation, stream, end in db.execute(
+                'SELECT sid, generation, stream, end FROM stream_ends WHERE stream IN (\'stdout\',\'stderr\')'):
+            path = harness.root / sid / f"g{generation:06d}" / f"{stream}.bin"
+            if end > path.stat().st_size:
+                past.setdefault(sid, []).append((end, stream))
+        assert past, 'no stream checkpoint past what was durable: the relaxation was not exercised'
+        sid, ends = next(iter(past.items()))
+        answers = {'checkpoints_past_cut': sum(map(len, past.values())), 'sessions_past_cut': len(past),
+                   'streams': sorted({stream for ends_by_session in past.values() for _, stream in ends_by_session})}
+        identity = db.execute("SELECT value FROM meta WHERE key='identity'").fetchone()[0]
+        cursor = f'{identity}:12'
         with pytest.raises(HostError) as raw:
-            harness.call('raw', cursor=cursors[0])
+            harness.call('raw', cursor=cursor)
         answers['raw'] = str(raw.value)[:160]
-        frames = harness.call('raw_frames', cursors=cursors)
-        assert not frames['frames'] and {item['reason'] for item in frames['skipped']} == {'short-read'}
+        frames = harness.call('raw_frames', cursors=[cursor])
+        assert not frames['frames'] and {item['reason'] for item in frames['skipped']} == {'raw-unavailable'}
         answers['raw_frames'] = sorted({item['reason'] for item in frames['skipped']})
-        replayed = harness.call('replay', execution_id='cc-' + sid, limit=500)
-        seqs = {int(item['cursor'].rsplit(':', 1)[1]) for item in replayed['events']}
-        answers['replay'] = f"{len(replayed['events'])} events, those past the cut among them: {bool(seqs & {s for s, _ in events})}"
+        with pytest.raises(HostError) as obsolete:
+            harness.call('replay', execution_id='cc-' + sid, limit=500)
+        answers['replay'] = str(obsolete.value)[:160]
         state = harness.call('state', execution_id='cc-' + sid)
         assert state.get('owner') == 'gone' and state.get('protocol_attention')  # adoption: ended, never parsed on
         answers['adoption'] = {key: state.get(key) for key in ('state', 'owner', 'protocol_attention')}
-        rows = harness.call('rows', execution_id='cc-' + sid)
-        answers['rows'] = {key: rows.get(key) for key in ('status', 'reason') if key in rows}
         result = harness.call('forget', execution_ids=['cc-' + sid])
         harness.wait(lambda: not (harness.root / sid).exists(), 60)
         answers['forget'] = {'accepted': len(result.get('accepted', [])), 'files_removed': True}
@@ -541,34 +524,9 @@ def test_an_imitated_machine_crash_loses_nothing_acknowledged(tmp_path):
               'reader_acked': len(harness.reader_acked),
               'read_acked_beyond_replies': len(read_acked - set(acked)), 'answers_checked': answered, 'files_cut': cut,
               'post_freeze': post,
-              'epoch': health['epoch'], 'wal_cut_to': durable['host.sqlite3-wal'], 'events_resume_after': newest,
+              'epoch': health['epoch'], 'wal_cut_to': durable['host.sqlite3-wal'],
               'readers': answers}, default=str))
         db.close()
     finally:
         harness.close()  # the restart resumed its sessions: generation 2's stand-ins are reaped too
     assert not harness.survivors(), 'stand-ins left running after the test'
-
-
-def test_a_frame_cut_from_its_channel_file_is_a_short_read_diagnostic_in_the_rows_rebuild(tmp_path):
-    """Clarification 105's reader rule for R1's rows: a frame a machine crash cut from its channel file is short-read,
-    a diagnostic of its own event, and the rest of the conversation's rows are built (never the whole set unreadable).
-    raw answers today's OSError (ENODATA tells it apart) and raw_frames 'short-read'."""
-    from test_claude_rows_backfill import append, assistant, close, drain, host_at, queue, view
-    host = host_at(tmp_path)
-    sid = str(uuid.uuid4())
-    try:
-        kept = append(host, sid, assistant('kept'))
-        lost = append(host, sid, assistant('lost'))
-        offset = host.store.db.execute('SELECT offset FROM events WHERE seq=?',
-                                       (int(lost.rsplit(':', 1)[1]),)).fetchone()[0]
-        os.truncate(host.store.path(sid, 1, 'stdout'), offset + 5)  # the second frame cut short, as a crash leaves it
-        queue(host.store, sid, empty=True)
-        assert drain(host.store, sid).data['status'] == 'complete'
-        built = view(host.store, sid)
-        assert len(built['rows']) == 1 and [item['status'] for item in built['diagnostics']] == ['short-read']
-        with pytest.raises(OSError, match='short-read') as error:
-            host.store.raw(lost)
-        assert error.value.errno == errno.ENODATA
-        assert host.store.raw_frames([kept, lost])['skipped'] == [{'cursor': lost, 'reason': 'short-read'}]
-    finally:
-        close(host)

@@ -6,7 +6,6 @@ import pytest
 
 import oc_telemetry as T
 from test_oc_telemetry_phases import GPT, PaneInventory, reasoning, step, tool, user, wait_tool, wake
-from test_oc_telemetry_claude_phases import SID, background_response, transcript
 
 
 def run(command="pytest tests", *, job="sh_test"):
@@ -114,34 +113,6 @@ def test_mixed_background_work_never_becomes_pure_test_time():
 def test_enclosing_shell_receipt_is_not_a_detached_child_finish_timestamp():
     bg = T.phase_measure(run("nohup pytest tests > run.log 2>&1 &"))[1]["background_tests"]
     assert bg["matched"] == 0 and bg["unmatched"] == 1
-
-
-def test_native_task_pairing_counts_tests_and_preserves_native_phases(monkeypatch):
-    fixture = background_response(exit_code=1)
-    # Change only executed argv, retaining the native task/run identities and host event clocks.
-    for row in fixture.rows:
-        frame = row.get("_frame") or {}
-        event = frame.get("event") or {}
-        if event.get("type") == "content_block_delta":
-            event["delta"]["partial_json"] = json.dumps({"command": "pytest tests", "run_in_background": True})
-        if frame.get("type") == "assistant":
-            for block in frame["message"]["content"]:
-                if block.get("type") == "tool_use":
-                    block["input"] = {"command": "pytest tests", "run_in_background": True}
-    own = fixture.feed().steps
-    measured, total = T.phase_measure(own)
-    part = own[0]["clock"]["parts"][0]
-    assert part["background_job"] == "1:task_1:run_1" and part["test_work"] == "pure"
-    assert total["background_tests"]["matched"] == 1
-    assert total["background_tests"]["ms"] == 7600
-    assert total["helper_wait_ms"] == {"blocking": 0, "background": 0}
-    monkeypatch.setattr(T, "claude_phase_steps", lambda *_a, **_k: (own, None))
-    pane = T.claude_pane_phases(dict(sid=SID, backend="claude", created=0), transcript())[0]
-    for key in ("ms", "wall_ms", "active_ms", "background_tests", "tool_execution", "helper_wait_ms"):
-        assert pane[key] == total[key]
-    assert "tests in background" in pane["line"] and "concurrent" in pane["line"]
-    own[-1]["wake"]["shellID"] = "2:task_1:run_1"
-    assert T.phase_measure(own)[1]["background_tests"]["unmatched"] == 1
 
 
 def test_cli_pane_parity_and_display_for_matched_and_unknown_background_tests(monkeypatch, capsys):

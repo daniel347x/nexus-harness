@@ -78,56 +78,11 @@ def _recorded_account(account):
             and type(account.get("epoch")) is int and account["epoch"] >= 0)
 
 
-def _retained_auth(folder, sid, generation, request_id):
-    """The old process's launch account, SDK initialize reply and first primary init."""
-    if not request_id:
-        return {}
-    try:
-        launch = _object(json.loads((folder / "launch.json").read_bytes()))
-        if launch.get("session_id") != sid:
-            return {}
-        native_account = None
-        with (folder / "stdout.bin").open("rb") as stream:
-            for line in stream:
-                frame = _object(json.loads(line))
-                kind = frame.get("type")
-                reply = _object(frame.get("response")) if kind == "control_response" else {}
-                if reply.get("request_id") == request_id:
-                    body = _object(reply.get("response"))
-                    if (reply.get("subtype") != "success" or body.get("auth_conflict")
-                            or body.get("apiKeySource") not in (None, "none") or body.get("apiKey")):
-                        return {}
-                    native_account = _object(body.get("account"))
-                if kind == "system" and frame.get("subtype") == "init" and frame.get("session_id") == sid:
-                    if not native_account:
-                        return {}
-                    token_source = native_account.get("tokenSource")
-                    method = ("oauth_token" if token_source == "CLAUDE_CODE_OAUTH_TOKEN"
-                              else "claude.ai" if token_source is None else "other")
-                    if native_account.get("authMethod") not in (None, method) or native_account.get("auth_conflict"):
-                        return {}
-                    plan = native_account.get("subscriptionType")
-                    if isinstance(plan, str):
-                        plan = plan.lower().removeprefix("claude ")
-                    return {"generation": generation, "account": _object(launch.get("account")),
-                            "launch": {"effort": launch.get("effort")}, "_retained_token_source": token_source,
-                            "auth": {"loggedIn": True, "authMethod": method,
-                                     "apiProvider": native_account.get("apiProvider"), "subscriptionType": plan,
-                                     "apiKey": (frame.get("apiKeySource") != "none"
-                                                or native_account.get("apiKeySource") not in (None, "none")
-                                                or bool(native_account.get("apiKey")))}}
-                if kind in ("assistant", "result"):
-                    break  # Do not look in a later turn for an earlier process's admission.
-    except (OSError, ValueError):
-        pass
-    return {}
-
-
 # @beacon[
 #   id=oc-claude-usage@read_host,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Reads native host records without opening its writer. For a window that straddles a resume, joins each retained launch account to that process's own native authentication frames, never to today's selected account.,
+#   comment=Read host records and compact persisted generation billing witnesses through a read-only sessions query; cross-account resume windows never scan events or retained stdout or borrow today's account.,
 # ]
 def read_host(db_path, *, since=None):
     """No Store import: its constructor migrates/writes the live database."""
@@ -135,32 +90,16 @@ def read_host(db_path, *, since=None):
     path = db_path.resolve()
     with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as db:
         db.execute("PRAGMA query_only=ON")
-        has_events = since is not None and db.execute(
-            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='events'").fetchone()
-        for sid, raw in db.execute("SELECT sid, record FROM sessions"):
+        for sid, raw, prior_json in db.execute("SELECT sid, record, prior_generations_json FROM sessions"):
             record = json.loads(raw)
             native = record.get("native_uuid") or sid.removeprefix("cc-")
             records[native] = record
-            current = record.get("context_generation_started_at")
             generation = record.get("generation") or 1
-            if (not has_events or generation <= 1 or current is None or current <= since
-                    or not re.fullmatch(r"[0-9a-f-]{36}", native)):
-                continue
-            starts = db.execute(
-                "SELECT generation, min(time) FROM events WHERE sid=? AND generation<? "
-                "AND kind='launch_intent' GROUP BY generation ORDER BY generation", (sid, generation)).fetchall()
-            starts.append((generation, current))
-            prior = []
-            for (gen, start), (next_gen, end) in zip(starts, starts[1:]):
-                if next_gen != gen + 1 or end <= since or start >= end:
-                    continue
-                # The host sends initialize as the first control of a generation.
-                intent = db.execute("SELECT json_extract(detail,'$.request_id') FROM events "
-                    "WHERE sid=? AND generation=? AND kind='stdin_written' "
-                    "AND json_extract(detail,'$.intent_kind')='control' ORDER BY seq LIMIT 1", (sid, gen)).fetchone()
-                witness = _retained_auth(path.parent / native / f"g{gen:06d}", native, gen, intent and intent[0])
-                prior.append((start, end, witness))
-            record["_usage_prior"] = prior
+            record["_usage_prior"] = [
+                (entry["started_at"], entry["ended_at"], entry["auth_witness"])
+                for entry in json.loads(prior_json) if entry["generation"] < generation
+                and entry.get("auth_witness") and entry.get("started_at") is not None
+                and entry.get("ended_at") is not None]
     return records
 
 

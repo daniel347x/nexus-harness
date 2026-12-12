@@ -150,4 +150,4 @@ def program_activity_v1(db, params, **context):
 
 
 # Line B's holds (§7; ruling 34): pure functions of one read-only connection; only the Reader holds a caller.
-from .waits import hold_ready, hold_terms, set_rows_ready  # noqa: E402,F401
+from .waits import hold_ready, hold_terms  # noqa: E402,F401

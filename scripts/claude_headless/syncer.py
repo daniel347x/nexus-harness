@@ -38,16 +38,16 @@ Two modes, chosen once per start from ``meta.sync_mode`` (absent: ``inline``):
   since its last write (:class:`_Records`); a held record is written once due (held 200 ms) by its session's own next
   batch, else by a flush step (about ``FLUSH_BUDGET_MS`` of writing a step, overdue records first: clarification
   110(2); checked record by record, so a step ends at its budget: clarification 129), so within about 250 ms; also by
-  its next real change, or at a clean stop. :func:`rederive` restores those
-  keys from committed events after a crash or a rolled-back read. A held write never holds the card's live fields: when
+  its next real change, or at a clean stop. Activity and non-null subagent cursor changes remain coalesced;
+  their committed stamps stand after adoption, without an event-history restore. A held write never holds the card's live fields: when
   the session's settled clock or collection check moved, the Catalog's touch writes them in that step (clarification
   137(5)).
 
 A machine crash under group mode is known at the next start: ``meta.sync_run`` names the boot that ran group mode and
-a clean stop removes it; found with another boot id, ``meta.store_epoch`` rises by one, the next event's seq jumps
-1,000,000 past the newest and one incident tells Dan, before anything else attaches. After such a crash an event may
-name a channel byte that never reached the disk, one no acknowledgement depended on (R2.6 as amended by clarification
-105); its readers answer ``short-read``. A clean stop syncs every channel file read past its durable length, so none
+a clean stop removes it; found with another boot id, ``meta.store_epoch`` rises by one and an escalation tells Dan
+before anything else attaches. Claude has no conversation event allocation head. After such a crash a direct
+control reference may name a channel byte that never reached the disk, one no acknowledgement depended on
+(R2.6 as amended by clarification 105); its reader reports unavailable bytes. A clean stop syncs every channel file read past its durable length, so none
 is left after one. A cycle over 5 s reports lag without changing modes; worker death gets bounded recovery,
 then explicit unhealthy durability errors. Watch retirement never depends on that recovery.
 
@@ -60,8 +60,8 @@ snapshot: :func:`reader_fence` inside the snapshot, then the Reader front's non-
 once it ended (part 1 R8: the query worker never waits on the boundary). A file of another run is never
 trusted; inline there is nothing to fence.
 
-Entry points, and nothing else is imported from this module: :func:`attach`, :func:`start_override` and
-:func:`rederive`; :func:`unsynced_acceptance`, :func:`reader_fence` and :func:`fence_covered` (clarification 143,
+Entry points: :func:`attach`, :func:`start_override`,
+:func:`unsynced_acceptance`, :func:`reader_fence` and :func:`fence_covered` (clarification 143,
 part 1 R8); on the
 :class:`Syncer` that :func:`attach` answers, :meth:`Syncer.durable` and :meth:`Syncer.health`
 (``health``'s ``sync``), ``Host.launch``'s :meth:`Syncer.private_dir`, :meth:`Syncer.private_file`,
@@ -88,7 +88,6 @@ import time
 
 from . import channels
 from .store import private_dir as store_private_dir, private_file as store_private_file
-from .supervision import newest_activity  # fix θ: the journal's last_activity_at, by the live stamp's own rule
 
 MODES = ('inline', 'group')
 META_KEY = 'sync_mode'          # the next start's mode: written by sync_switch only
@@ -143,15 +142,13 @@ SPLIT_SLOW_MS = 50.0            # ... a waiter this slow keeps its parts' sums, 
 SLOWEST_KEPT = 12
 SLOW_SECONDS_KEPT = 1200        # clarification 129: the seconds a slow waiter is counted by (a W1 run is 600 s)
 IN_MODIFY, IN_Q_OVERFLOW, IN_ONESHOT = 0x2, 0x4000, 0x80000000
-# R2.13's volatile keys (clarification 91): nothing durable is decided from their stored value after a crash, and
-# rederive restores them. last_subagent_cursor is volatile only between two non-null values: its one reader
+# last_subagent_cursor is volatile only between two non-null values: its one reader
 # (settlement's never_tasked) decides None against not-None, so None to a cursor (or back) always writes.
-VOLATILE = frozenset(('last_native_cursor', 'last_activity_at'))
+VOLATILE = frozenset(('last_activity_at',))  # retain bounded coalescing without event-history re-derivation
 SUBAGENT_CURSOR = 'last_subagent_cursor'
 
 _override = None
 _active = {}                    # str(root) -> the running Syncer of a group-mode host in this process
-_rederive_roots = set()         # realpath(root): this start found a group run that did not stop cleanly
 
 
 def start_override(mode):
@@ -416,13 +413,13 @@ def _boundary_read(root):
 #   id=opc@syncer.unsynced_acceptance,
 #   slice_labels=opc-claude-restart,opc-basic,
 #   kind=ast,
-#   comment=Clarifications 141 and 143, the one rule of every read route (Host.dispatch and the Reader's _Reads alike): does this answer report a Send's or steer's acceptance (a receipt, a duplicate's, session's last_receipt), a callback's decision (permission_receipt) or an admitted control (control_receipt, pending) whose covering sync may not have completed? Part 1 R5's antigravity branch, by operation: a Neon receipt or a duplicate send's stored receipt not yet written; a state, card, changes, select or list answer any of whose rows carries a pending input. A receipt written to its CLI was written only after its barrier: answered at once. True only names the answer to fence; inline has nothing to fence.,
+#   comment=One read-route durability rule for admitted receipts and pending controls, including Neon pending-input reads; a receipt already written passed its native writer barrier, while retired permission_receipt has no route or compatibility fence.,
 # ]
 def unsynced_acceptance(method, result, operation=None):
     """Clarifications 141 and 143: True when ``result``, the answer to ``method``, reports an admission whose covering
     sync may not be complete, so the answer must wait for it: a Send's or steer's receipt not yet written to its CLI
     (``receipt``, a duplicate Send's, ``session``'s ``last_receipt``; a written one was written only after its barrier),
-    a callback's stored decision (``permission_receipt``) or a control still pending (``control_receipt``).
+    or a control still pending (``control_receipt``).
 
     Part 1 R5 ([ap:NQ6Z23] §6 R5), ``method == 'antigravity'`` with its ``operation``: a ``receipt``, or a duplicate
     ``send``'s stored receipt, while ``written`` is false; ``state``, ``card``, ``changes``, ``select`` and ``list``
@@ -436,8 +433,6 @@ def unsynced_acceptance(method, result, operation=None):
     if method == 'session':
         receipt = result.get('last_receipt')
         return isinstance(receipt, dict) and not receipt.get('written')
-    if method == 'permission_receipt':
-        return True
     if method == 'control_receipt':
         return result.get('status') == 'pending'
     return False
@@ -463,16 +458,39 @@ def _antigravity_acceptance(operation, result):
     return False
 
 
+# These read descriptors belong to the process, not to an individual fence or SQLite connection.
+# Closing ANY descriptor for a shm inode releases this process's SQLite POSIX locks on that inode.
+# Keep replaced inodes and rare concurrent first-open duplicates too; only process exit closes them.
+_SHM_POSITION_FDS = {}
+_SHM_POSITION_OWNED = []
+
+
+# @beacon[
+#   id=opc@syncer._shm_position,
+#   slice_labels=opc-host-store,opc-host-core,
+#   kind=ast,
+#   comment=Read one current WAL-index header through a process-owned descriptor cached by PID, device and inode; never close a shm descriptor under a live SQLite connection, since POSIX close would release its locks. Preserve the existing absent/torn/unreadable answer and non-blocking fence semantics; replaced inodes and racing first opens remain owned until process exit.,
+# ]
 def _shm_position(root):
-    """Read the WAL-index header once without waiting: ``(frames, page, salt)``, or None if absent/torn/unreadable."""
+    """Read ``(frames, page, salt)`` once, or None if absent/torn/unreadable, without releasing SQLite's locks.
+
+    A Reader owns its store for its process lifetime. Retaining these read descriptors until process exit also
+    covers core-side fence checks and multiple connections in one process: closing one connection's auxiliary
+    descriptor would otherwise release the locks of every other connection to that inode.
+    """
+    path = Path(root) / 'host.sqlite3-shm'
     try:
-        fd = os.open(Path(root) / 'host.sqlite3-shm', os.O_RDONLY | os.O_CLOEXEC)
+        stat = path.stat()
+        key = os.getpid(), stat.st_dev, stat.st_ino
+        fd = _SHM_POSITION_FDS.get(key)
+        if fd is None:
+            opened = os.open(path, os.O_RDONLY | os.O_CLOEXEC)
+            _SHM_POSITION_OWNED.append(opened)
+            stat = os.fstat(opened)  # The path may have been replaced between stat and open.
+            fd = _SHM_POSITION_FDS.setdefault((key[0], stat.st_dev, stat.st_ino), opened)
     except OSError:
         return None
-    try:
-        frames, _, page, _, salt = _wal_header(fd)
-    finally:
-        os.close(fd)
+    frames, _, page, _, salt = _wal_header(fd)
     return (frames, page, salt) if frames is not None else None
 
 
@@ -563,18 +581,18 @@ def fence_covered(root, fence, *, db=None, boundary=_UNSET, shm=_UNSET, check_ru
 
 
 def _machine_crash(host, run, epoch):
-    """A boot other than the one that ran group mode: commits after its last completed cycle may be gone. Before
-    anything else: the epoch rises, no cursor handed out for a lost commit can name another event, one incident."""
+    """Raise the store epoch and retain one escalation after an unclean boot under group sync.
+
+    There is no Claude event allocation head to advance. Typed source references and the new
+    store epoch remain independent of the retired conversation journal.
+    """
     store = host.store
-    newest = store.event_head()
     epoch += 1
     with store.batch():
         store.db.execute('INSERT OR REPLACE INTO meta VALUES (?,?)', (EPOCH_KEY, str(epoch)))
-    store.seq_floor = max(store.seq_floor, newest + SEQ_FLOOR_GAP)
-    # Its event takes the floor at once and commits it, so a crash before any other write still keeps the jump.
     host.supervisor.incident(None, 'group_sync_machine_crash', 'escalate', attention=True, sid='',
         key=f'store-epoch-{epoch}', detail={
-            'store_epoch': epoch, 'previous_run': run, 'events_resume_after': newest + SEQ_FLOOR_GAP,
+            'store_epoch': epoch, 'previous_run': run,
             'reason': 'the machine went down while the host ran group sync: commits after its last completed cycle '
                       'may be gone, none of them acknowledged',
             'execution_action': 'none; derived positions resync on the new store_epoch'})
@@ -585,7 +603,7 @@ def _machine_crash(host, run, epoch):
 #   id=opc@syncer.attach,
 #   slice_labels=opc-claude-restart,opc-basic,opc-host-store,
 #   kind=ast,
-#   comment=Attach before reconstruction and reconcile prior durability epochs. Group mode requires its Reader boundary and NORMAL WAL hooks; startup failure is explicit, never a silent mode change.,
+#   comment=Attach before reconstruction, reconcile prior durability epochs and preserve Reader/NORMAL-WAL requirements; no event-history rederive registration remains, and group mode owns both raw and created-directory hooks.,
 # ]
 def attach(host):
     """Answer the Syncer in group mode, else None (and the host is exactly today's)."""
@@ -597,11 +615,7 @@ def attach(host):
     except ValueError:
         epoch = 0
     crashed = False
-    root = os.path.realpath(host.root)
-    _rederive_roots.discard(root)
     if text is not None:
-        # The last group run did not stop cleanly: its records may trail memory by volatile keys (R2.13).
-        _rederive_roots.add(root)
         try:
             run = json.loads(text)
         except ValueError:
@@ -626,70 +640,6 @@ def attach(host):
     host.serve_parts.append(syncer)
     host.health_parts.append(lambda: {'sync': syncer.health(), 'syncer': syncer.durability_health()})
     return syncer
-
-
-# @beacon[
-#   id=opc@syncer.rederive,
-#   slice_labels=opc-claude-restart,opc-basic,
-#   kind=ast,
-#   comment=R2.13 and fix θ: a record's volatile keys from what the store committed. last_activity_at is the journal's answer, the session's newest activity-kind event (supervision.newest_activity: its launch, an input, a frame of its own; never host traffic). At every start, either sync mode, every record the start walks (Host.reconstruct: adopted or not) has a stamp later than it lowered to it (an older host's restart, readback, collection or control stamp). A record that may trail (after a group run that did not stop cleanly, records that had a live process; a rolled-back read under group sync, restore_committed) has one before it raised to it, last_native_cursor from the generation's newest native or unknown frame event. last_subagent_cursor keeps its stored nullness, exact by its write rule.,
-# ]
-def rederive(host, record, session=None):
-    """R2.13 (clarification 91) and fix θ (DECISION [ap:NAH43J]): restore the volatile keys of ``record`` (in place)
-    from what the store committed.
-
-    Called by ``Host.reconstruct`` for every record a start walks (``session`` None, either sync mode) and by
-    ``NativeSession.restore_committed`` after a rolled-back read (with its session). ``last_activity_at`` is the
-    journal's answer, the time of the session's newest activity-kind event (``supervision.newest_activity``, by the
-    rule ``NativeSession.frame``'s live stamp follows: a frame dates the record by its own event's time, so in steady
-    state the two agree). At start a stamp later than it is lowered to it: an older host wrote it for its own traffic
-    (a restart's readback, a collection, a control). A journal with no activity event leaves the stamp alone. A
-    record that may trail (at start only when the last group run did not stop cleanly and the record had a live
-    process; in a run only under group sync's record filter) also has a stamp before it raised to it, and its
-    ``last_native_cursor`` restored from the generation's newest native or unknown frame event.
-    ``last_subagent_cursor`` is not touched: its None/not-None, all its one reader decides on, is written at once, so
-    the stored nullness is exact (a crash comparison judges that key by its nullness)."""
-    store = host.store
-    if session is None:
-        trailing = bool(_rederive_roots and record.get('process_witness')
-                        and os.path.realpath(host.root) in _rederive_roots)
-    elif getattr(store, 'record_filter', None) is None:
-        return False
-    else:
-        trailing = True
-    sid, generation = record.get('native_uuid'), record.get('generation')
-    if not sid:
-        return False
-    trailing = trailing and generation is not None
-    db, changed = store.db, False
-    try:
-        newest = newest_activity(db, sid)
-        row = db.execute("SELECT seq FROM events WHERE sid=? AND generation=? AND kind IN ('native_frame','unknown_frame') "
-                         'ORDER BY seq DESC LIMIT 1', (sid, generation)).fetchone() if trailing else None
-    except (sqlite3.Error, OSError):
-        return False                        # the store cannot be read: the committed record stands
-    if trailing:
-        stored = record.get('last_native_cursor')
-        try:
-            identity, seq = stored.rsplit(':', 1) if isinstance(stored, str) else (None, '0')
-            stored_seq = int(seq) if identity == store.identity else 0
-        except ValueError:
-            stored_seq = 0
-        if row is not None and row[0] > stored_seq:
-            record['last_native_cursor'] = store.cursor(row[0])
-            changed = True
-    stamp = record.get('last_activity_at')
-    dated = type(stamp) in (int, float) and math.isfinite(stamp)
-    if newest is not None and (not dated or stamp > newest or (trailing and stamp < newest)):
-        record['last_activity_at'] = newest  # fix θ: lowered at every start, raised only where the record may trail
-        changed = True
-    if session is not None:
-        records = store.record_filter
-        if isinstance(records, _Records):
-            records.hold(sid, record)  # memory now differs from the table in volatile keys only: flushed in 250 ms
-    if changed and isinstance(getattr(host, 'syncer', None), Syncer):
-        host.syncer.rederived += 1
-    return changed
 
 
 def _volatile_only(record, last):
@@ -1127,7 +1077,7 @@ class _Taken:
 #   id=opc@Syncer,
 #   slice_labels=opc-host-store,
 #   kind=ast,
-#   comment=Own group durability with bounded worker recovery and explicit unhealthy barriers; slow cycles stay running and channel watches retire independently. SQLite visibility never substitutes for durable acceptance.,
+#   comment=Own group durability, created-directory obligations and bounded record coalescing with existing worker recovery and unhealthy barriers; slow cycles and watch retirement stay independent, and SQLite visibility never substitutes for durable acceptance.,
 # ]
 class Syncer:
     """Group sync for one host: the log's thread (also the channel files' tail), the checkpoints, the barrier, the
@@ -1179,7 +1129,7 @@ class Syncer:
         self.checkpoint_lock = threading.Lock()  # held across each checkpoint (a crash imitation freezes them)
         self.cycles = self.log_syncs = self.raw_syncs = self.file_syncs = self.inline_count = 0
         self.checkpoints = self.checkpoint_frames = self.log_restarts = self.overflows = self.sweeps = 0
-        self.wakes_by_watch = self.wakes_by_sweep = self.rederived = 0
+        self.wakes_by_watch = self.wakes_by_sweep = 0
         # Clarification 110(5), the read-coalescing window: waiting readers the next cycle looks at again (a write the
         # loop found as its watch was armed, or one after a peek), and how the windows ended.
         self.recheck, self.windowed, self.next_window = [], set(), None
@@ -1252,6 +1202,7 @@ class Syncer:
             self._unhealthy(f'pragma readback {observed}')
             raise OSError(self.last_error)
         self.store.sync_hook, self.store.raw_hook = self._sync_hook, self._raw_hook
+        self.store.created_hook = self._created_hook
         self.store.group_files = self  # part 1 R5: the files Neon retains go through private_dir/private_file
         self.store.record_filter = self.records
         channels.Reader.sync_gate = _gate
@@ -1578,6 +1529,19 @@ class Syncer:
         with self.lock:
             self.created.update(str(path) for path in paths)
             self.created_made += len(paths)
+
+    # @beacon[
+    #   id=opc@Syncer._created_hook,
+    #   slice_labels=opc-host-store,
+    #   kind=ast,
+    #   comment=Offer created capture directories to _made only while state is running; every other state declines so the caller fsyncs inline, preserving raw_lock rollback and directory-before-WAL ordering.,
+    # ]
+    def _created_hook(self, *paths):
+        """Defer directory fsync strictly while group sync is running."""
+        if self.state != 'running':
+            return False
+        self._made(*paths)
+        return True
 
     def laps(self):
         """Clarification 134(2)(iii): ``Host.launch``'s timer for one launch's parts (:class:`_Laps`), begun now."""
@@ -2238,7 +2202,7 @@ class Syncer:
                               'outstanding_frames': (frames - backfill)
                               if frames is not None and backfill is not None else None,
                               'restarts': self.log_restarts},
-                'records': {**self.records.view(), 'rederived': self.rederived},
+                'records': self.records.view(),
                 # Clarification 143: the boundary published for the Reader's acknowledgement fence.
                 'boundary': {'mode': 'inline' if self.boundary_inline else 'group', 'generation': self.boundary[0],
                              'bytes': self.boundary[1], 'publications': self.boundary_seq,
@@ -2543,7 +2507,7 @@ class Syncer:
     #   id=opc@Syncer._log_round,
     #   slice_labels=opc-host-store,
     #   kind=ast,
-    #   comment=On the Syncer thread capture the commit target before taking dirty raw and launch files, sync those and required channels, then WAL once; only successful coverage advances durable_seq and the Reader boundary. Failed rounds return unsynced obligations to their shared owner.,
+    #   comment=Capture the commit target before taking dirty raw files, created capture directories and launch files; sync files and directories before WAL, advance durable_seq only on coverage, and return failed obligations under raw_lock without dropping durability work.,
     # ]
     def _log_round(self, unmet=()):
         """Target first, then the host-appended files dirtied for it, a launch's new files and directories handed over

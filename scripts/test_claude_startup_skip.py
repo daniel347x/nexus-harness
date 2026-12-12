@@ -8,7 +8,7 @@ import pytest
 from claude_headless.host import Host
 from claude_headless import adoption
 from test_claude_forget import ended
-from test_claude_rows_backfill import close, host_at
+from test_claude_headless_host import close, host_at
 
 DEAD = {'pid': 2 ** 30 + 7, 'start_ticks': '1', 'boot_id': 'not-this-boot'}  # no such PID: witness() is None
 
@@ -46,7 +46,7 @@ def finished_shapes(host):
     sids['settled_inputs'] = settled
     streamed = ended(host)['native_uuid']
     (host.root / streamed / 'g000001' / 'stdout.bin').write_bytes(b'12345')
-    host.store.event(streamed, 1, 'fixture', stream='stdout', offset=0, length=5)
+    host.store.advance_stream(streamed, 1, 'stdout', 5)
     sids['streamed'] = streamed
     sids['halt_closed'] = ended(host, quota_halt={'generation': 1, 'status': 'closed'})['native_uuid']
     sids['halt_older_generation'] = ended(host, quota_halt={'generation': 0, 'status': 'halted'})['native_uuid']
@@ -62,8 +62,7 @@ def test_full_walk_leaves_every_finished_shape_unchanged_and_startup_skips_them(
         sids = finished_shapes(host)
         assert host.store.get('sessions', sids['folder_missing'])['session_directory_missing'] is True
         before = snapshot(host.store)
-        assert host.unsettled_at_start() is None  # this store's first open had no watermark: an older-writer start
-        host.store.older_writer = False  # as on any later start
+        assert host.unsettled_at_start() == set()  # no event watermark or open recovery remains to require a walk
         unsettled = host.unsettled_at_start()
         for name, sid in sids.items():
             record = host.store.get('sessions', sid)
@@ -80,9 +79,9 @@ def test_full_walk_leaves_every_finished_shape_unchanged_and_startup_skips_them(
         assert snapshot(host.store) == before
         assert {sid: text for sid, text in host.store.db.execute('SELECT sid, record FROM sessions')} == texts
         close(host)
-        monkeypatch.setattr(host_module, 'START_BY_INDEX', True)  # by index: settled cards are not even read
+        monkeypatch.setattr(host_module, 'START_BY_INDEX', True)  # cleanup may examine ended records without reconstruction
         host = host_at(tmp_path)
-        assert (host.startup['walk'], host.startup['reconstructed'], host.startup['finished_skipped']) == ('index', 0, 0)
+        assert (host.startup['walk'], host.startup['reconstructed']) == ('index', 0)
         assert snapshot(host.store) == before
         assert {sid: text for sid, text in host.store.db.execute('SELECT sid, record FROM sessions')} == texts
     finally:
@@ -124,10 +123,10 @@ def test_startup_walks_every_unsettled_record_and_skips_only_finished_ones(tmp_p
             return original(self, record)
         monkeypatch.setattr(Host, 'reconstruct', spy)
         host = host_at(tmp_path)
-        # By index: the unsettled cards and what the agenda names; a settled card is not even read (finished_skipped 0).
+        # By index: reconstruction still touches only unsettled cards and what the agenda names.
+        # Ended-generation cleanup can also examine finished records without reconstructing them.
         assert sorted(calls) == sorted(walked.values())
-        assert (host.startup['walk'], host.startup['reconstructed'], host.startup['finished_skipped']) == (
-            'index', len(walked), 0)
+        assert (host.startup['walk'], host.startup['reconstructed']) == ('index', len(walked))
         # 90(2): no stat per settled record at start (B7), so a folder removed under a settled record is marked at its
         # next walk or write, not at this start.
         assert 'session_directory_missing' not in host.store.get('sessions', unmarked)

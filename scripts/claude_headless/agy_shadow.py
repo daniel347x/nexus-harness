@@ -18,6 +18,7 @@ from pathlib import Path
 import sqlite3
 
 from .agy_delivery import Delivery
+from . import host_enums
 from .agy_lifecycle import LifecycleTranscript
 from .store import AGY_KINDS, agy_execution_facts, agy_order_facts
 
@@ -258,7 +259,7 @@ def plan(store, view, snapshot_record, *, frame_puts=FRAME_PUTS, frame_bytes=FRA
     """The job's change set as frames ([ap:NQ6Z23] §5.6 step 2): the observation unit, the effect units in the
     sequence's write order, then the closing unit, packed into frames of at most ``frame_puts`` puts and
     ``frame_bytes`` bytes (a larger unit is a frame by itself). Answers a list of frames, each
-    ``{'puts': [(kind, host_uuid, key, text, facts)], 'files': [(path, bytes)], 'raw': (path, offset, bytes) | None,
+    ``{'puts': [AgyEncodedPut(...)], 'files': [(path, bytes)], 'raw': (path, offset, bytes) | None,
     'keys': [(key, old digest, new JSON bytes | None)], 'units': [...], 'oversize': bool}``."""
     sid, generation = view.sid, view.record['generation']
     observation, effects, files = changed_puts(store, sid, generation)
@@ -323,7 +324,7 @@ def plan(store, view, snapshot_record, *, frame_puts=FRAME_PUTS, frame_bytes=FRA
             frame_puts_list.append(_put(source_key, final_source))
         if record_text != stored_record_text:
             frame_puts_list.append(_put(record_key, record_text, record_facts))
-        frame = {'puts': [(*key, text, facts) for key, text, facts in frame_puts_list],
+        frame = {'puts': [host_enums.AgyEncodedPut(*key, text, facts) for key, text, facts in frame_puts_list],
                  'files': [item for unit in units for item in unit.files], 'raw': first.raw,
                  'keys': _key_entries(snapshot_record, final_record), 'units': ['observation', 'closing'],
                  'oversize': False}
@@ -370,12 +371,12 @@ def _fits(units, frame_puts, frame_bytes, extra=(0, 0)):
 
 
 def _frame_size(frame):
-    return (sum(len(text.encode('utf-8')) for *_, text, _ in frame['puts']) + sum(len(d) for _, d in frame['files'])
+    return (sum(len(item.text.encode('utf-8')) for item in frame['puts']) + sum(len(d) for _, d in frame['files'])
             + (len(frame['raw'][2]) if frame['raw'] else 0))
 
 
 def _frame(units, frame_puts, frame_bytes):
-    frame = {'puts': [(*key, text, facts) for unit in units for key, text, facts in unit.puts],
+    frame = {'puts': [host_enums.AgyEncodedPut(*key, text, facts) for unit in units for key, text, facts in unit.puts],
              'files': [item for unit in units for item in unit.files],
              'raw': next((unit.raw for unit in units if unit.raw), None),
              'keys': [entry for unit in units for entry in unit.keys],

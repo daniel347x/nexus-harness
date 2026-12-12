@@ -56,8 +56,6 @@ def start_readback(host, session, event_kind, **detail):
     # Set the ID before control/update so this one observer request is not its own hold.
     session.settlement_probe = probe
     session.control('initialize', request_id=probe['request_id'], settlement_readback=True)
-    session.event(event_kind, {'request_id': probe['request_id'], **detail,
-        'generation': session.generation, 'pid': session.process.pid})
     return probe
 
 
@@ -107,7 +105,7 @@ def snapshot_refusal(probe):
 #   id=opc@collect_settled_process,
 #   slice_labels=opc-basic,opc-claude-host-sessions,
 #   kind=ast,
-#   comment=Under the Send gate checks the class grace through may_close (Collector.check_automatic), reinitializes an owned PID and requires its fresh idle empty-task snapshot plus every shared hold before EOF with its typed collector decider; unknown or late readback never closes. Under group sync (line R2, item 94(c)) its commits are deferred scopes between awaits, the close's own journal inline before the writer ends input.,
+#   comment=Under the Send gate checks the class grace through may_close (Collector.check_automatic), reinitializes an owned PID and requires its fresh idle empty-task snapshot plus every shared hold before EOF with its typed collector decider; unknown or late readback never closes. Under group sync (line R2, item 94(c)) its commits are deferred scopes between awaits, the close's own journal inline before the writer ends input. Claude control facts are retained directly without lifecycle event writes.,
 # ]
 async def collect_session(host, session, *, decider_obj=None):
     """No reference counts: a push-observed class grace via ``may_close`` followed by native state/level readback.
@@ -129,13 +127,7 @@ async def collect_session(host, session, *, decider_obj=None):
             refusal = collection_refusal(session)
             refusal_text = refusal['text'] if isinstance(refusal, dict) else refusal
             if refusal_text != session.record.get('collection_refusal'):
-                # Logged once per change: a missing capability refuses this process, loudly.
-                if refusal_text:
-                    session.event('collection_refused', {
-                        'reason': refusal_text,
-                        'code': refusal['code'] if isinstance(refusal, dict) else None,
-                        'execution_action': 'none; left running',
-                    })
+                # The direct control record retains each changed refusal.
                 session.update(collection_refusal=refusal_text)
         blockers = settlement_blockers(session.record, require_native=True)
         # The first initialize omits the task level on a never-tasked process (2.1.299, 2.1.300).
@@ -170,10 +162,6 @@ async def collect_session(host, session, *, decider_obj=None):
                         probe.get('snapshot_revision') == revision and
                         witness(session.process.pid) == session.record['process_witness']):
                     if seed_only:
-                        with host.store.deferred():
-                            session.event('settlement_baseline_observed', {
-                                'request_id': probe['request_id'], 'snapshot_cursor': probe['snapshot_cursor'],
-                                'execution_action': 'none; start monotonic settled span, do not close'})
                         return False
                     if decider_obj is None:
                         cls = fresh_card['class']
@@ -188,12 +176,8 @@ async def collect_session(host, session, *, decider_obj=None):
                         'snapshot_cursor': probe['snapshot_cursor'], 'pid': session.process.pid,
                         'decider': decider_obj}
                     session.update(collection_proof=proof)
-                    session.event('collection_close_authorized', proof)
                     return True
                 reason = snapshot_refusal(probe)
-            with host.store.deferred():
-                session.event('collection_skipped', {'reason': reason,
-                    'request_id': probe['request_id'], 'execution_action': 'none'})
             return False
         finally:
             session.collection_in_progress = False
@@ -291,7 +275,7 @@ def command_line(argv, limit=400):
 #   id=opc@settle_for_restart,
 #   slice_labels=opc-basic,opc-claude-restart,
 #   kind=ast,
-#   comment=Guarded-restart settle for a session held only by an unknown task level: the collector's native readback first (settled = closable through close_input); only if it cannot answer, and allow_stop, the process-tree proof then one SIGTERM, reported by name. Never a blind kill.,
+#   comment=Guarded-restart settle for a session held only by an unknown task level: the collector's native readback first (settled = closable through close_input); only if it cannot answer, and allow_stop, the process-tree proof then one SIGTERM, reported by name. Never a blind kill. Claude control facts are retained directly without lifecycle event writes.,
 # ]
 async def settle_for_restart(host, session, *, allow_stop=False, descendants_fn=process_descendants):
     """Settle one session whose only operator hold is "native background task level is unknown".
@@ -329,27 +313,17 @@ async def settle_for_restart(host, session, *, allow_stop=False, descendants_fn=
                         witness(session.process.pid) == session.record['process_witness']):
                     proof = {'request_id': probe['request_id'], 'response_cursor': probe['response_cursor'],
                              'snapshot_cursor': probe['snapshot_cursor'], 'pid': session.process.pid}
-                    session.event('restart_level_settled', {**proof,
-                        'execution_action': 'none; the guarded restart closes it through close_input'})
                     return outcome('settled', 'native readback: idle with an empty task level', readback=True,
                                    proof=proof)
                 reason = snapshot_refusal(probe) + (('; held: ' + '; '.join(left)) if left else '')
-                session.event('restart_settle_held', {'request_id': probe['request_id'], 'reason': reason,
-                                                      'execution_action': 'none'})
                 return outcome('held', reason)
             if kind in ('work', 'held'):
-                session.event('restart_settle_held', {'request_id': probe['request_id'], 'reason': reason,
-                                                      'execution_action': 'none'})
                 return outcome('held', reason)
             # late / malformed: the readback cannot settle it. Only the process-tree proof may.
             if not allow_stop:
-                session.event('restart_settle_unanswered', {'request_id': probe['request_id'],
-                    'reason': reason, 'execution_action': 'none; no stop authorized'})
                 return outcome('refused', 'native readback could not settle it: ' + reason)
             refusal, seen = process_tree_refusal(session, revision, descendants_fn=descendants_fn)
             if refusal:
-                session.event('restart_stop_refused', {'request_id': probe['request_id'],
-                    'readback': reason, 'reason': refusal, 'execution_action': 'none; left running'})
                 return outcome('refused', f'native readback could not settle it ({reason}) and the '
                                f'process-tree proof does not hold: {refusal}')
             proof = {'readback': reason, 'request_id': probe['request_id'], 'pid': session.process.pid,
@@ -357,8 +331,6 @@ async def settle_for_restart(host, session, *, allow_stop=False, descendants_fn=
                      'native_session_state': 'idle', 'background_tasks': 0,
                      'descendants': [{'pid': row['pid'], 'argv': row.get('argv')} for row in seen]}
             # Input is gated from here: Send refuses a non-ready state; the drains prove the exit.
-            session.event('restart_process_stop_authorized', {**proof,
-                'execution_action': 'one SIGTERM to the owned native process'})
             session.update(state='input_closing', close_reason='restart_process_stop', restart_stop_proof=proof)
             session.process.terminate()
             return outcome('stopped', 'native readback could not settle it (' + reason + '); '

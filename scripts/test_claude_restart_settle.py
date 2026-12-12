@@ -38,10 +38,6 @@ def child(tmp_path, monkeypatch, name):
     monkeypatch.setenv('FIXTURE_CHILD', json.dumps([sys.executable, str(script)]))
 
 
-def kinds(host, session):
-    return [event['kind'] for event in host.store.replay(sid=session.sid, limit=1000)['events']]
-
-
 async def settle(host, session, clock=None, **params):
     """One settle RPC; with ``clock`` the 30 s readback certificate is made to lapse."""
     work = asyncio.create_task(host.dispatch({'method': 'settle_for_restart', 'params': {
@@ -77,8 +73,6 @@ def test_a_never_settled_finished_worker_is_settled_and_closed_by_the_restart(tm
             assert kills == [os.getpid()]
             assert session.record['owner'] == 'gone' and session.record['close_reason'] == 'manual'
             assert session.process.returncode == 0  # a stdin EOF, never a signal
-            assert 'restart_level_settled' in kinds(host, session)
-            assert 'restart_process_stop_authorized' not in kinds(host, session)
         finally:
             await teardown(host, serving)
     asyncio.run(run())
@@ -151,7 +145,6 @@ def test_an_unanswered_readback_stops_only_on_the_process_tree_proof(tmp_path, m
             await until(lambda: session.record['owner'] == 'gone')
             assert session.process.returncode == -15  # one SIGTERM, never SIGKILL
             assert session.record['close_reason'] == 'restart_process_stop'
-            assert 'restart_process_stop_authorized' in kinds(host, session)
             assert not session.record.get('pending_recovery')
             assert not session.record.get('pending_escalations')  # a proved stop, not a startup failure
         finally:
@@ -209,7 +202,6 @@ def test_a_child_other_than_the_context_helper_refuses_the_stop(tmp_path, monkey
             assert 'other than the context helper' in answer['reason'] and 'stray_command.py' in answer['reason']
             await asyncio.sleep(.3)
             assert session.process.returncode is None and session.record['state'] == 'ready'
-            assert 'restart_stop_refused' in kinds(host, session)
         finally:
             await teardown(host, serving)
     asyncio.run(run())

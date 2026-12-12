@@ -126,7 +126,7 @@ def test_a_finished_record_written_again_moves_its_version_into_changes(tmp_path
     """[ap:BQKQDF] 97(1): a finished record rewritten with equal card bytes still writes its card, so ``version`` moves
     and ``changes`` names it (the App's mirror keeps finished rows exact); a live record's equal rewrite stays skipped."""
     from test_claude_forget import ended
-    from test_claude_rows_backfill import close as close_host, host_at
+    from test_claude_headless_host import close as close_host, host_at
     host = host_at(tmp_path)
     try:
         record = ended(host)

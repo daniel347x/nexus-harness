@@ -528,8 +528,6 @@ def main(argv=None):
     parser.add_argument('--reports', required=True)
     parser.add_argument('--host-scripts', required=True)
     parser.add_argument('--reader', choices=('on', 'off'), default=None)
-    parser.add_argument('--rows', choices=('inline', 'file'), default=None,
-                        help="R1's rows mode for this scratch host (a tree without R1's projector ignores it)")
     parser.add_argument('--sync', choices=('inline', 'group'), default=None,
                         help="R2's sync mode for this scratch host (a tree without R2's syncer ignores it)")
     parser.add_argument('--split', action='store_true', help='time every step and every commit (rig_split)')
@@ -552,16 +550,6 @@ def main(argv=None):
     split = Split() if args.split else None
     if split is not None:
         split.install()  # before the store's connection exists
-    if args.rows:
-        # R1.2: a scratch host's rows mode; the environment form covers a host built with a test launch builder.
-        os.environ['CLAUDE_HOST_ROWS'] = args.rows
-        import importlib.util
-        if importlib.util.find_spec('claude_headless.projector') is not None:
-            from claude_headless import projector
-            projector.start_override(args.rows)
-            print(json.dumps({'rig_host': 'rows', 'mode': args.rows}), flush=True)
-        else:
-            print(json.dumps({'rig_host': 'rows', 'mode': None, 'why': 'this tree has no projector'}), flush=True)
     if args.sync:
         # R2.2: a scratch host's sync mode, through syncer.start_override and the environment form.
         os.environ['CLAUDE_HOST_SYNC'] = args.sync

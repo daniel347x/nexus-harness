@@ -194,7 +194,7 @@ NEON_RESTORE_RESUMABLE = None
 #   id=opc-history@_TrimAdapter,
 #   slice_labels=opc-history,opc-stores,
 #   kind=ast,
-#   comment=Private runtime mechanism interface for one shared policy: normalized inventory, liveness and closure evidence, metadata and size estimates, capability checks, full original members, forget, completion observation and restore. Runtime-specific inventory and removal stay behind the adapter; no members or unused witness method remains.,
+#   comment=Private runtime mechanism interface for one shared policy: normalized inventory, liveness, closure and first-launch evidence, metadata and size estimates, capability checks, full original members, forget, completion observation and restore. Runtime-specific inventory and removal stay behind the adapter; no members or unused witness method remains.,
 # ]
 class _TrimAdapter:
     """Private runtime mechanism; the shared policy sees normalized rows only."""
@@ -220,6 +220,10 @@ class _TrimAdapter:
     def can_trim(self, row):
         return True, None, None, None
 
+    def launched(self, row):
+        """The session's first launch in archive milliseconds, when the runtime records one."""
+        return None
+
     def restore_rows(self, con, key):
         row = con.execute('SELECT * FROM sessions WHERE key=?', (key,)).fetchone()
         if row is None:
@@ -238,7 +242,7 @@ class _TrimAdapter:
 #   id=history-trim@ClaudeTrim,
 #   slice_labels=opc-history,opc-stores,opc-trim,
 #   kind=ast,
-#   comment=Claude mechanism for the shared trim: selected host inventory and subagent geometry, owner-proved closure, transcript and run originals, typed History forget, completion observation and no-replace restore. The adapter holds runtime details; it defines no separate retention rule.,
+#   comment=Claude mechanism for the shared trim: selected host inventory and subagent geometry, owner-proved closure and first-launch evidence, transcript and run originals, typed History forget, completion observation and no-replace restore. The adapter holds runtime details; it defines no separate retention rule.,
 # ]
 class ClaudeTrim(_TrimAdapter):
     backend = 'claude'
@@ -300,6 +304,10 @@ class ClaudeTrim(_TrimAdapter):
     def activity(self, row):
         recency = list_recency(self.records[row['id']]) if row['id'] in self.records else None
         return recency * 1000 if recency is not None else None
+
+    def launched(self, row):
+        record = self.records.get(row['id']) or {}
+        return history.stamp_ms(record.get('first_launched_at') or record.get('created'))
 
     def socket(self, row):
         return (self.records.get(row['id']) or {}).get('socket') or None
@@ -680,7 +688,7 @@ class OpenCodeTrim(_TrimAdapter):
 #   id=history-trim@NeonTrim,
 #   slice_labels=opc-history,opc-stores,opc-trim,
 #   kind=ast,
-#   comment=Neon mechanism for the shared trim: stored indexed inventory, closed-with-proof cards and advertised export/forget capabilities, full originals with annotations and a committed native-index snapshot, effect-time cut and native witnesses once forget_native is advertised, fork-parent holds, host completion observation and restore-id ordering. The unnamed and aside sweep asks the host to remove bytes; History never deletes native files or writes index rows.,
+#   comment=Neon mechanism for the shared trim: stored indexed inventory, closed-with-proof cards and first-launch evidence, advertised export/forget capabilities, full originals with annotations and a committed native-index snapshot, effect-time cut and native witnesses once forget_native is advertised, fork-parent holds, host completion observation and restore-id ordering. The unnamed and aside sweep asks the host to remove bytes; History never deletes native files or writes index rows.,
 # ]
 class NeonTrim(_TrimAdapter):
     backend = 'antigravity'
@@ -991,6 +999,10 @@ class NeonTrim(_TrimAdapter):
         raw = (card.get('recency') or card.get('last_input_at') or card.get('updated_at')
                or card.get('created') or card.get('first_launched_at'))
         return history.stamp_ms(raw)
+
+    def launched(self, row):
+        card = self.agy_cards.get(row['id']) or {}
+        return history.stamp_ms(card.get('first_launched_at') or card.get('created'))
 
     def socket(self, row):
         card = self.agy_cards.get(row['id']) or {}
@@ -1881,19 +1893,73 @@ def _room_pins():
         room.store.close()
 
 
+def _active_session_references(active_refs=None):
+    """Room.active_session_references() with its store closed in finally; a test may inject the answer."""
+    if active_refs is not None:
+        return active_refs() if callable(active_refs) else active_refs
+    from engine.room import Room
+    room = Room.open()
+    try:
+        return room.active_session_references()
+    finally:
+        room.store.close()
+
+
+def _reference_state(active_refs=None):
+    """(referenced session ids, error): any Room failure or non-ok coverage is fatal, never an empty set."""
+    try:
+        answer = _active_session_references(active_refs)
+    except Exception as error:
+        return set(), f'{type(error).__name__}: {error}'[:300]
+    if not isinstance(answer, dict) or answer.get('ok') is not True or answer.get('error') is not None:
+        return set(), 'the answer is not ok'
+    coverage = answer.get('coverage')
+    if not isinstance(coverage, dict) or coverage.get('store') != 'ok':
+        return set(), 'store coverage is not ok'
+    data = answer.get('data')
+    sessions = data.get('sessions') if isinstance(data, dict) else None
+    if not isinstance(sessions, list) or any(not isinstance(item, str) or not item for item in sessions):
+        return set(), 'the session list is missing or malformed'
+    return set(sessions), None
+
+
+def _escalation_state(health):
+    """(open escalation execution ids, error): absent or malformed Host.health escalation state is fatal."""
+    if not isinstance(health, dict):
+        return set(), 'host health is unreadable'
+    count, sessions = health.get('open_escalations'), health.get('open_escalation_sessions')
+    if type(count) is not int or count < 0 or not isinstance(sessions, list):
+        return set(), 'open escalation state is missing or malformed'
+    if any(not isinstance(item, str) or not item.startswith('cc-') for item in sessions):
+        return set(), 'an open escalation session id is malformed'
+    named = set(sessions)
+    if count == 0 and named:
+        return set(), 'the open escalation count disagrees with its session list'
+    if count > 0 and not named:
+        return set(), 'open escalations are reported without a session list'
+    if len(named) > count:
+        return set(), 'more distinct escalation sessions are reported than open escalations'
+    return named, None
+
+
 # @beacon[
 #   id=history-trim@plan,
 #   slice_labels=opc-history,opc-stores,opc-trim,
 #   kind=ast,
-#   comment=The shared R1 to R7 policy consumes normalized adapter inventories and evidence. Keep, program or session stars (read only through Room.marks, never a JSON or MarkStore path), persist, current work, program references, closure and verified backups retain their holds; the seven-day activation grace is unchanged. One-key now bypasses age only. The core contains no runtime branch.,
+#   comment=The shared R1 to R7 policy consumes normalized adapter inventories and evidence. Keep, program or session stars (read only through Room.marks, never a JSON or MarkStore path), persist, current work, program references, closure and verified backups retain their holds; the seven-day activation grace and the first-launch grace floor (freestanding, unsealed and sealed-program members) are unchanged. Room.active_session_references() must answer ok with ok store coverage or every row is held, every referenced session eid is held, and an absent or unreadable Host.health open-escalation state holds every row while named open escalations hold their sessions. One-key now bypasses age only. The core contains no runtime branch.,
 # ]
 def plan(now=None, *, con=None, settings=None, sources=None, host=None, workflowy_factory=None,
          pins=None, older_than_days=None, ledger=None, program_facts=None, recheck_key=None, exports=None,
-         programs=None, automatic=False, keeps=None, program_states=None, relay_cache=None, ignore_age=False):
+         programs=None, automatic=False, keeps=None, program_states=None, relay_cache=None, ignore_age=False,
+         active_refs=None):
     """The shared R1 to R7 policy. Adapters enumerate and judge runtime evidence.
 
     ignore_age belongs only to trim_one's --now door. It changes no structural
     hold, verification, owner proof or original requirement.
+
+    active_refs is the test seam for Room.active_session_references(): a dict
+    answer or a callable returning one. By default Room is opened and closed here.
+    An unreadable reference or host escalation answer holds every row.
     """
     from oc_backend import HostConnection, host_socket
     from oc_socket_wait import canonical
@@ -1912,6 +1978,7 @@ def plan(now=None, *, con=None, settings=None, sources=None, host=None, workflow
         con = history.open_archive(settings.archive_path, readonly=True)
     try:
         sources._history_con, sources._history_writable = con, False
+        references, reference_error = _reference_state(active_refs)
         keep_since = int(history.meta_get(con, 'keep_rule_since') or 0)
         columns = ('key,unit_key,backend,id,native_uuid,program_core,parent_key,kind,role,title,source_json,'
                    'raw_bytes,pruned_at,is_subagent,agent_id')
@@ -1921,6 +1988,8 @@ def plan(now=None, *, con=None, settings=None, sources=None, host=None, workflow
         rows = {key: {**row, 'evidence': 'archive-only'} for key, row in archived.items()}
         adapters = _trim_adapters(sources=sources, host=host, archived=archived)
         failures, errors = [], {}
+        if reference_error:
+            failures.append({'source': 'room-active-refs', 'reason': reference_error})
 
         def inventory(adapter, scope):
             try:
@@ -1971,8 +2040,21 @@ def plan(now=None, *, con=None, settings=None, sources=None, host=None, workflow
                 health = host.call('health', wait=False)
             except Exception as error:
                 failures.append({'source': 'host-health', 'reason': str(error)})
+        if not health and live:
+            # The escalation gate needs the host's own answer; never plan an offered row without it.
+            try:
+                host = host or HostConnection(host_socket())
+                health = host.call('health', wait=False)
+            except Exception as error:
+                failures.append({'source': 'host-health', 'reason': str(error)})
         for adapter in adapters.values():
             adapter.host, adapter.health = host, health
+        if live or viable:
+            escalations, escalation_error = _escalation_state(health)
+            if escalation_error:
+                failures.append({'source': 'host-escalations', 'reason': escalation_error})
+        else:
+            escalations, escalation_error = set(), None
         selected = set(_trim_descendants(live, recheck_key)) if recheck_key else set(rows)
         exports = exports or history.ExportIndex(settings)
         groups, pending = [], {}
@@ -2003,7 +2085,21 @@ def plan(now=None, *, con=None, settings=None, sources=None, host=None, workflow
                 row = rows[row['parent_key']]
             return row
 
+        def host_hold(row):
+            """R3 fail-closed holds for Room's active references and Host.health's open escalations."""
+            if reference_error:
+                return 'R3', 'active session references unreadable: ' + reference_error, 'room-active-refs'
+            if row.get('id') in references:
+                return 'R3', 'an active session reference (open item, leg or tenure)', row['id']
+            if escalation_error:
+                return 'R3', 'host escalation state unreadable: ' + escalation_error, 'host-escalations'
+            if row.get('id') in escalations:
+                return 'R3', 'an open escalation', row['id']
+
         def admit(row):
+            if hold := host_hold(row):
+                exclude(row, *hold)
+                return
             ok, rule, reason, by = adapters[row['backend']].can_trim(row)
             if not ok:
                 exclude(row, rule, reason, by)
@@ -2036,6 +2132,8 @@ def plan(now=None, *, con=None, settings=None, sources=None, host=None, workflow
                     return 'R3', adapter.backend + ' live membership or status is unavailable: ' + error, adapter.backend + ':*'
 
         def member_hold(row, *, core=None, cutoff=None, conductors=()):
+            if hold := host_hold(row):
+                return hold
             parent = root(row)
             adapter = adapters[parent['backend']]
             fields, ident = adapter.labels(parent), parent['id']
@@ -2063,10 +2161,10 @@ def plan(now=None, *, con=None, settings=None, sources=None, host=None, workflow
                     f" ({standing['detail']})" if standing.get('detail') else ''), 'star-store'
             if 'session:' + parent['key'] in pinned:
                 return 'R4', 'conversation is starred', 'session:' + parent['key']
-            last = adapter.activity(parent)
+            last, launched = adapter.activity(parent), adapter.launched(parent)
             if not ignore_age and (last is None or cutoff is None):
                 return 'R2' if core else 'R1', 'no activity time', None
-            if not ignore_age and last > cutoff:
+            if not ignore_age and (last > cutoff or (launched is not None and launched > cutoff)):
                 return ('R2', f"active within {member_days:g} days of its program's newest activity", None) if core else (
                     'R1', f'active within the last {free_days:g} days', None)
             if automatic and row.get('restored_at') is not None:
@@ -2131,9 +2229,15 @@ def plan(now=None, *, con=None, settings=None, sources=None, host=None, workflow
                         hold = ('R7', 'source-gone' if core in viable else 'live membership not enumerated', None)
                     if hold is None and automatic and row.get('restored_at') is not None:
                         hold = ('R7', 'restored by hand; automatic trimming keeps it live', None)
+                    if hold is None and not ignore_age:
+                        launched = adapters[row['backend']].launched(row)
+                        if launched is not None and launched > now - member_days * 86400000:
+                            hold = ('R2', f'launched within the last {member_days:g} days', None)
                 elif hold is None:
                     hold = member_hold(row, core=core, cutoff=newest - member_days * 86400000 if newest is not None else None,
                                        conductors=newest_conductors)
+                if hold is None:
+                    hold = host_hold(row)
                 if hold:
                     exclude(row, *hold)
                 elif not entry:
@@ -2168,6 +2272,8 @@ def plan(now=None, *, con=None, settings=None, sources=None, host=None, workflow
                     hold = ('R2', 'its socket was not read', socket)
                 elif socket and seen[socket]:
                     hold = ('R2', 'its socket holds a ## PARTIAL' if seen[socket] == 'partial' else 'its socket is ' + seen[socket], socket)
+                if hold is None:
+                    hold = host_hold(row)
                 if hold:
                     exclude(row, *hold)
                 elif row['key'] in selected:
@@ -2194,14 +2300,6 @@ def plan(now=None, *, con=None, settings=None, sources=None, host=None, workflow
         offered = [r for group in groups for r in group['sessions']] + freestanding
         totals = dict.fromkeys((name for a in adapters.values() for name in getattr(a, 'byte_stores', ())), 0)
         eligible = [r for r in offered if r.get('eligible')]
-        if not health and eligible:
-            try:
-                host = host or HostConnection(host_socket())
-                health = host.call('health', wait=False)
-                for adapter in adapters.values():
-                    adapter.host, adapter.health = host, health
-            except Exception as error:
-                failures.append({'source': 'host-health', 'reason': str(error)})
         for row in eligible:
             sizes = dict.fromkeys(totals, 0)
             try:
@@ -2473,11 +2571,11 @@ def restore(key, *, con=None, settings=None, sources=None, host=None):
 #   id=history-trim@run,
 #   slice_labels=opc-history,opc-stores,opc-trim,
 #   kind=ast,
-#   comment=The one trim executor for the sweep and both CLI doors: reuse the sweep's held maintenance lock or acquire it for standalone calls, read the active star/Keep document only through Room.marks (fail closed pre-migration), then lock each removal closure, replan, publish and read back originals, verify again, ask the adapter to forget and observe completion before stamping. Capture admission stays independent. Automatic runs include the capability-gated native sweep and pack bookkeeping only after a program is wholly trimmed.,
+#   comment=The one trim executor for the sweep and both CLI doors: reuse the sweep's held maintenance lock or acquire it for standalone calls, read the active star/Keep document only through Room.marks (fail closed pre-migration), then lock each removal closure, replan (re-reading Room.active_session_references and the Host.health escalation state), publish and read back originals, verify again, ask the adapter to forget and observe completion before stamping. Capture admission stays independent. Automatic runs include the capability-gated native sweep and pack bookkeeping only after a program is wholly trimmed.,
 # ]
 def run(con=None, settings=None, *, sources=None, host=None, workflowy_factory=None, pins=None,
         older_than_days=None, dry_run=False, print_report=True, programs=None, automatic=False,
-        key=None, now=False, lock_held=False):
+        key=None, now=False, lock_held=False, active_refs=None):
     """Execute the one plan and pack fully trimmed programs, or write only its dry run. No confirmation or cap.
 
     Claude and Neon completion are observed once after forget (Claude: state shows archived without
@@ -2507,6 +2605,9 @@ def run(con=None, settings=None, *, sources=None, host=None, workflowy_factory=N
     OpenCode's Session.remove takes the id alone and deletes unconditionally,
     so nothing History does can close it (CF-04). A re-read that fails leaves
     the DELETE to report for itself, as before.
+    active_refs is the test seam for Room.active_session_references(); every
+    plan, including each per-action recheck, re-reads it and the host's open
+    escalation state, so a session referenced after planning is kept.
     """
     from oc_backend import HostConnection, host_socket
     requested_key = key
@@ -2530,7 +2631,7 @@ def run(con=None, settings=None, *, sources=None, host=None, workflowy_factory=N
         report = plan(con=con, settings=settings, sources=sources, host=host,
                          workflowy_factory=workflowy_factory, pins=pins, older_than_days=older_than_days,
                          exports=exports, programs=programs, automatic=automatic, relay_cache=relay_cache,
-                         recheck_key=key, ignore_age=now)
+                         recheck_key=key, ignore_age=now, active_refs=active_refs)
         path = _write_plan(report, settings)
         result = {'plan': report, 'plan_path': path, 'deleted': [], 'skipped': [], 'pending': [],
                   'waiting': [], 'failures': [], 'originals': [],
@@ -2605,7 +2706,7 @@ def run(con=None, settings=None, *, sources=None, host=None, workflowy_factory=N
                                       older_than_days=older_than_days, program_facts=report['program_facts'],
                                       recheck_key=key, exports=exports, automatic=automatic,
                                       keeps=report.get('keeps'), program_states=report.get('program_states'),
-                                      relay_cache=relay_cache, ignore_age=now)
+                                      relay_cache=relay_cache, ignore_age=now, active_refs=active_refs)
                     current = _trim_rows(fresh)
                     rows.update(current)
                     decision = current.get(key, {})

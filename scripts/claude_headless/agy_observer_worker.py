@@ -29,6 +29,7 @@ import sys
 import time
 
 import service_env
+from . import host_enums
 
 _PREFIX = struct.Struct('>II')
 SCRIPTS = Path(__file__).resolve().parents[1]
@@ -83,7 +84,7 @@ def _write_all(fd, data):
 
 
 def encode_frame(base, frame):
-    """A frame as one message: its header (byte lengths only) and its payload (raw, files, puts, keys, in order)."""
+    """Encode typed or legacy five-field puts without introducing promoted v2 columns."""
     parts, header = [], dict(base, type='frame')
     raw = frame['raw']
     if raw is not None:
@@ -97,7 +98,11 @@ def encode_frame(base, frame):
         header['files'].append([path, len(data)])
         parts.append(data)
     header['puts'] = []
-    for kind, host_uuid, key, text, facts in frame['puts']:
+    for entry in frame['puts']:
+        if isinstance(entry, host_enums.AgyEncodedPut):
+            kind, host_uuid, key, text, facts = entry.kind, entry.host_uuid, entry.key, entry.text, entry.facts
+        else:
+            kind, host_uuid, key, text, facts = entry
         data = text.encode('utf-8')
         header['puts'].append([kind, host_uuid, key, len(data), list(facts) if facts is not None else None])
         parts.append(data)
@@ -112,7 +117,7 @@ def encode_frame(base, frame):
 
 
 def decode_frame(header, payload):
-    """The loop's view of a frame: byte slices and UTF-8 text, no JSON decode of any body."""
+    """Typed v1 puts with cols=None, decoded as UTF-8 text without body JSON work."""
     view, at = memoryview(payload), 0
 
     def take(size):
@@ -126,7 +131,8 @@ def decode_frame(header, payload):
         path, offset, size = header['raw']
         raw = (path, offset, bytes(take(size)))
     files = [(path, bytes(take(size))) for path, size in header['files']]
-    puts = [(kind, host_uuid, key, str(take(size), 'utf-8'), tuple(facts) if facts is not None else None)
+    puts = [host_enums.AgyEncodedPut(kind, host_uuid, key, str(take(size), 'utf-8'),
+                                   tuple(facts) if facts is not None else None)
             for kind, host_uuid, key, size, facts in header['puts']]
     keys = [(key, old, None if size is None else bytes(take(size))) for key, old, size in header['keys']]
     return {'raw': raw, 'files': files, 'puts': puts, 'keys': keys}

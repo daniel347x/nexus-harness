@@ -44,9 +44,8 @@ def json_file(path, value):
 
 
 def text_tables(a):
-    """The fixture's host tables with a text payload: every FORGET_TABLES table but the two counted by rows only. The
-    fixture builds one table per entry, so its sums follow the owner's list (U01 Host line A added working_store)."""
-    return sum(table not in ('stream_ends', 'task_inputs') for table in a.FORGET_TABLES)
+    """How many payload columns the fixture fills with the same two probe values, across surviving FORGET_TABLES."""
+    return sum(len(a.PAYLOAD_COLUMNS.get(table, ('body',))) for table in a.FORGET_TABLES)
 
 
 def log_line(when, text, *, category='CACHE_SYNC'):
@@ -143,10 +142,14 @@ def env(tmp_path, monkeypatch):
         con.execute('CREATE TABLE sessions(sid TEXT PRIMARY KEY, record TEXT)')
         con.executemany('INSERT INTO sessions VALUES (?,?)', [(sid, json.dumps(r)) for sid, r in records])
         for table in a.FORGET_TABLES:
-            col = 'detail' if table == 'events' else 'body' if table not in ('stream_ends', 'task_inputs') else 'n'
-            con.execute(f'CREATE TABLE {table}(sid TEXT, {col} TEXT)')
+            cols = a.PAYLOAD_COLUMNS.get(table, ('body',))
+            extra = ''.join(f', {col} TEXT' for col in cols)
+            con.execute(f'CREATE TABLE {table}(sid TEXT{extra})')
             con.execute(f'CREATE INDEX {table}_sid ON {table}(sid)')
-            con.executemany(f'INSERT INTO {table} VALUES (?,?)', [('m1', 'é'), ('m2', '🧪'), ('gone', 'z')])
+            names = ''.join(f',{col}' for col in cols)
+            marks = ''.join(',?' for _ in cols)
+            con.executemany(f'INSERT INTO {table}(sid{names}) VALUES (?{marks})',
+                            [('m1', *['é'] * len(cols)), ('m2', *['🧪'] * len(cols)), ('gone', *['z'] * len(cols))])
     history = Path(settings.archive_path)
     history.parent.mkdir(parents=True, exist_ok=True)
     with sqlite3.connect(history) as con:
@@ -328,7 +331,7 @@ def test_whole_fixture_schema_kinds_largest_watch_trimming_publication(env, caps
     assert forget['tables'] == {table: 1 for table in a.FORGET_TABLES}
     managers = trim['managers']
     assert managers['conversations'] == 2 and managers['db_bytes_total'] == 6 * text_tables(a)
-    assert managers['db_bytes']['events'] == {'rows': 2, 'bytes': 6}
+    assert managers['db_bytes']['background_task_inputs'] == {'rows': 2, 'bytes': 6}
     assert managers['db_bytes']['stream_ends'] == {'rows': 2, 'bytes': None}
     # Host.remove_forget_files' native folder also contains m1's tool-results.
     assert (managers['run_dir_bytes'], managers['transcript_bytes'], managers['subagent_bytes']) == (14, 18, 18)
@@ -656,7 +659,7 @@ def test_scale_5000_programs_1000_log_days_3000_managers_and_large_new_roots(env
     put(e.log, text)
     with sqlite3.connect(e.host_db) as con:
         con.executemany('INSERT INTO sessions VALUES (?,?)', [(f'scale{i}', json.dumps({'role': 'manager', 'native_uuid': f'scale{i}'})) for i in range(3000)])
-        con.executemany('INSERT INTO events VALUES (?,?)', [(f'scale{i}', 'é') for i in range(3000)])
+        con.executemany('INSERT INTO receipts VALUES (?,?)', [(f'scale{i}', 'é') for i in range(3000)])
     roots = [e.runtime / 'cartographer_jobs/.invocations', e.runtime / 'cartographer_jobs/.generic-jobs',
              e.home / '.claude/session-env', a.CLAUDE_TASK_OUTPUT_ROOT, e.home / '.claude/projects/cwd/scale/tool-results']
     for root in roots:
@@ -694,7 +697,10 @@ def wal_sources(env):
     host.execute('INSERT INTO padding VALUES (zeroblob(100000))')
     host.execute('INSERT INTO sessions VALUES (?,?)', ('new', json.dumps({'role': 'Manager', 'native_uuid': 'new', 'archived': True})))
     for table in e.a.FORGET_TABLES:
-        host.execute(f'INSERT INTO {table} VALUES (?,?)', ('new', 'é'))
+        cols = e.a.PAYLOAD_COLUMNS.get(table, ('body',))
+        names = ''.join(f',{col}' for col in cols)
+        marks = ''.join(',?' for _ in cols)
+        host.execute(f'INSERT INTO {table}(sid{names}) VALUES (?{marks})', ('new', *['é'] * len(cols)))
     host.commit()
     history.execute('INSERT INTO sessions VALUES (?,?,?,?)', ('claude', 'manager', 123, 1))
     history.commit()

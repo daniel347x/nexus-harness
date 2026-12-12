@@ -22,6 +22,36 @@ def _seed_prog_and_mark_cutovers():
     seed_mark_store()
 
 
+@pytest.fixture(autouse=True)
+def _active_reference_seam(monkeypatch):
+    """These tests exercise the host gate, not Room's query: an injected answer says nothing is referenced."""
+    real = hp.trim._active_session_references
+
+    def helper(active_refs=None):
+        if active_refs is not None:
+            return real(active_refs)
+        return {'ok': True, 'error': None, 'coverage': {'store': 'ok'},
+                'data': {'sessions': [], 'by_source': {
+                    'conductor_items': [], 'open_legs': [], 'open_tenures': []}}}
+
+    monkeypatch.setattr(hp.trim, '_active_session_references', helper)
+
+
+@pytest.fixture(autouse=True)
+def _escalation_health_fields(monkeypatch):
+    """The host double's health carries the new escalation fields the gate validates."""
+    original = NeonHostFixture.call
+
+    def call(self, method, *args, _original=original, **kwargs):
+        answer = _original(self, method, *args, **kwargs)
+        if method == 'health' and isinstance(answer, dict):
+            answer.setdefault('open_escalations', 0)
+            answer.setdefault('open_escalation_sessions', [])
+        return answer
+
+    monkeypatch.setattr(NeonHostFixture, 'call', call)
+
+
 def _no_holds():
     return {
         'pins': type('P', (), {'standing': staticmethod(lambda: {'state': 'ok', 'pins': {}, 'path': '', 'detail': ''})})(),
@@ -42,17 +72,20 @@ def _archive_neon_compact_only(tmp_path, neon_host):
     return con, settings, sources
 
 
-def _make_fake_claude_host(state_root, rec):
+def _make_fake_claude_host(state_root, rec, health=None):
     class FakeHost:
         def __init__(self):
             self.rec = rec
             self.forgotten = []
+            self.health = health if health is not None else {
+                'implemented': ['forget', 'hold'], 'antigravity_operations': [],
+                'state_root': str(state_root),
+                'forget': {'status': 'idle', 'queued': 0, 'current': None},
+                'open_escalations': 0, 'open_escalation_sessions': []}
 
         def call(self, method, **params):
             if method == 'health':
-                return {'implemented': ['forget', 'hold'], 'antigravity_operations': [],
-                        'state_root': str(state_root),
-                        'forget': {'status': 'idle', 'queued': 0, 'current': None}}
+                return dict(self.health)
             if method == 'state':
                 return dict(self.rec)
             if method == 'forget':
@@ -345,4 +378,201 @@ def test_observe_and_mark_batches_mark_pruned_into_single_transaction(archive_en
     assert calls[0] == [CC, 'claude:cc-22222222-2222-4333-8444-555555555555']
     assert result['deleted'] == [CC]
     assert not result['failures'] and not result['pending']
+
+
+_REAL_ACTIVE_REFERENCES = hp.trim._active_session_references
+
+
+def _ok_refs(sessions=()):
+    return {'ok': True, 'error': None, 'coverage': {'store': 'ok'},
+            'data': {'sessions': list(sessions), 'by_source': {}}}
+
+
+def test_prune_reads_room_active_references_by_default(archive_env, tmp_path, monkeypatch):
+    """The production path opens Room itself; an open conductor item holds its session."""
+    e, settings, host, rec, run_dir = _claude_prune_fixture(archive_env, tmp_path)
+    from engine.store import Store
+    with Store.open() as store:
+        for table, owner, columns in (
+                ('prog_conductor_items', 'prog', 'session_id TEXT, socket_ap TEXT, status TEXT'),
+                ('meta_legs', 'meta', 'socket TEXT, execution_id TEXT, worker TEXT, status TEXT'),
+                ('meta_sessions', 'meta', 'id TEXT, socket TEXT'),
+                ('seats_tenures', 'seats', 'session TEXT, state TEXT')):
+            store.schema(owner + '.references' + table.removeprefix('prog_'), (f'CREATE TABLE {table} ({columns})',))
+        with store.write('prog') as tx:
+            tx.execute("INSERT INTO prog_conductor_items VALUES (?, NULL, 'open')", (rec['execution_id'],))
+    monkeypatch.setattr(hp.trim, '_active_session_references', _REAL_ACTIVE_REFERENCES)
+    result = hp.prune_host(con=e.con, settings=settings, sources=e.sources, host=host,
+                           now=MS, dry_run=True, **_no_holds())
+    assert CC not in result['eligible']
+    assert result['held_by_reason'].get('claude:active-session-reference') == 1
+
+
+def _claude_prune_fixture(archive_env, tmp_path):
+    """A sealed-fixture Claude record with a real run folder and a fake host."""
+    e = archive_env
+    settings = replace(h.oc_history_settings.load(), trim_enabled=True)
+    state_root = tmp_path / 'host_state'
+    state_root.mkdir()
+    sid = CC.removeprefix('claude:cc-')
+    h.archive(e.con, h.Selection(), sources=e.sources, telemetry=e.telemetry, settings=settings)
+    run_dir = state_root / sid / 'g000001'
+    run_dir.mkdir(parents=True)
+    (run_dir / 'stdout.bin').write_bytes(b'{}')
+    (run_dir / 'prompt.md').write_text('hi')
+    rec = {
+        'execution_id': 'cc-' + sid, 'native_uuid': sid, 'state': 'exited', 'owner': 'gone',
+        'owner_gone_proved': True, 'process_exit_observed': True,
+        'role': 'worker', 'cwd': str(tmp_path), 'run_dir': str(run_dir),
+        'native_transcript_path_expected': str(e.path),
+        'program': '[ap:PROG01]',
+        'labels': {'program': '[ap:PROG01]', 'program_core': 'PROG01', 'title': 'worker'},
+        'last_activity_at': MS / 1000.0 - 7200,
+    }
+    e.sources.host_list = lambda **kw: [dict(rec)]
+    e.sources.antigravity_list = lambda **kw: []
+    host = _make_fake_claude_host(state_root, rec)
+    return e, settings, host, rec, run_dir
+
+
+def test_prune_refuses_when_active_session_references_are_unreadable(tmp_path):
+    neon = NeonHostFixture(tmp_path, closed=True)
+    con, settings, sources = _archive_neon_compact_only(tmp_path, neon)
+    try:
+        bad = {'ok': True, 'error': {'code': 'unknown_coverage', 'message': 'missing required tables: meta_legs'},
+               'coverage': {'store': 'silent'}, 'data': {'sessions': []}}
+        with pytest.raises(RuntimeError, match='active session references unreadable'):
+            hp.prune_host(con=con, settings=settings, sources=sources, host=neon,
+                          now=MS + 86400000, dry_run=True, active_refs=bad, **_no_holds())
+    finally:
+        con.close()
+        neon.close()
+
+
+def test_prune_refuses_when_host_escalation_state_is_unreadable(tmp_path):
+    neon = NeonHostFixture(tmp_path, closed=True)
+    con, settings, sources = _archive_neon_compact_only(tmp_path, neon)
+    try:
+        class NoEscalation:
+            def call(self, method, **params):
+                answer = neon.call(method, **params)
+                if method == 'health':
+                    answer = dict(answer)
+                    answer.pop('open_escalations', None)
+                    answer.pop('open_escalation_sessions', None)
+                return answer
+
+        with pytest.raises(RuntimeError, match='host escalation state unreadable'):
+            hp.prune_host(con=con, settings=settings, sources=sources, host=NoEscalation(),
+                          now=MS + 86400000, dry_run=True, **_no_holds())
+    finally:
+        con.close()
+        neon.close()
+
+
+def test_prune_holds_a_referenced_or_escalated_claude_session(archive_env, tmp_path):
+    e, settings, host, rec, run_dir = _claude_prune_fixture(archive_env, tmp_path)
+    eid = rec['execution_id']
+    ledger = {'PROG01': {'core': 'PROG01', 'sealed_at': MS - 86400000}}
+    holds = _no_holds()
+    holds['ledger'] = ledger
+
+    referenced = hp.prune_host(con=e.con, settings=settings, sources=e.sources, host=host,
+                               now=MS, dry_run=True, active_refs=_ok_refs([eid]), **holds)
+    assert CC not in referenced['eligible']
+    assert referenced['held_by_reason'].get('claude:active-session-reference') == 1
+
+    host.health.update(open_escalations=1, open_escalation_sessions=[eid])
+    escalated = hp.prune_host(con=e.con, settings=settings, sources=e.sources, host=host,
+                              now=MS, dry_run=True, active_refs=_ok_refs(), **holds)
+    assert CC not in escalated['eligible']
+    assert escalated['held_by_reason'].get('claude:open-escalation') == 1
+
+
+def test_prune_holds_a_recent_first_launch_with_older_activity(archive_env, tmp_path):
+    e, settings, host, rec, run_dir = _claude_prune_fixture(archive_env, tmp_path)
+    rec.update(program=None, labels={'title': 'free worker'}, role='worker',
+               last_activity_at=MS / 1000.0 - 7200, first_launched_at=MS / 1000.0 - 60)
+    held = hp.prune_host(con=e.con, settings=settings, sources=e.sources, host=host,
+                         now=MS, dry_run=True, **_no_holds())
+    assert CC not in held['eligible']
+    assert held['held_by_reason'].get('claude:free-within-grace') == 1
+
+    rec['first_launched_at'] = MS / 1000.0 - 7200
+    eligible = hp.prune_host(con=e.con, settings=settings, sources=e.sources, host=host,
+                             now=MS, dry_run=True, **_no_holds())
+    assert eligible['counts_by_bucket'] == {'claude_free_worker': 1}
+
+
+def test_prune_holds_a_recent_missing_raw_claude_orphan_launch(archive_env, tmp_path):
+    e, settings, host, rec, run_dir = _claude_prune_fixture(archive_env, tmp_path)
+    (run_dir / 'stdout.bin').unlink()
+    (run_dir / 'prompt.md').unlink()
+    rec['first_launched_at'] = MS / 1000.0 - 60
+    held = hp.prune_host(con=e.con, settings=settings, sources=e.sources, host=host,
+                         now=MS, dry_run=True, **_no_holds())
+    assert CC not in held['eligible']
+    assert held['held_by_reason'].get('claude:orphan-within-launch-grace') == 1
+
+    rec['first_launched_at'] = MS / 1000.0 - 7200
+    eligible = hp.prune_host(con=e.con, settings=settings, sources=e.sources, host=host,
+                             now=MS, dry_run=True, **_no_holds())
+    assert eligible['counts_by_bucket'] == {'claude_orphan_missing_raw': 1}
+
+
+def test_prune_holds_a_recently_launched_sealed_program_member(archive_env, tmp_path):
+    e, settings, host, rec, run_dir = _claude_prune_fixture(archive_env, tmp_path)
+    holds = _no_holds()
+    holds['ledger'] = {'PROG01': {'core': 'PROG01', 'sealed_at': MS - 86400000}}
+    rec['first_launched_at'] = MS / 1000.0 - 60
+    held = hp.prune_host(con=e.con, settings=settings, sources=e.sources, host=host,
+                         now=MS, dry_run=True, **holds)
+    assert CC not in held['eligible']
+    assert held['held_by_reason'].get('claude:sealed-within-grace') == 1
+
+    rec['first_launched_at'] = MS / 1000.0 - 7200
+    eligible = hp.prune_host(con=e.con, settings=settings, sources=e.sources, host=host,
+                             now=MS, dry_run=True, **holds)
+    assert eligible['counts_by_bucket'] == {'claude_sealed_plain': 1}
+
+
+def test_prune_executor_rechecks_active_references_before_forget(archive_env, tmp_path):
+    e, settings, host, rec, run_dir = _claude_prune_fixture(archive_env, tmp_path)
+    eid, calls = rec['execution_id'], []
+
+    def refs(active_refs=None):
+        calls.append(1)
+        return _ok_refs([eid] if len(calls) > 1 else [])
+
+    (run_dir / 'stdout.bin').unlink()
+    (run_dir / 'prompt.md').unlink()
+    result = hp.prune_host(con=e.con, settings=settings, sources=e.sources, host=host,
+                           now=MS, dry_run=False, wait=True, active_refs=refs, **_no_holds())
+    assert result['admitted'] == [] and host.forgotten == []
+    assert any(item['reason'] == 'an active session reference' for item in result['skipped'])
+
+
+def test_prune_executor_rechecks_open_escalations_before_forget(archive_env, tmp_path):
+    e, settings, host, rec, run_dir = _claude_prune_fixture(archive_env, tmp_path)
+    eid = rec['execution_id']
+
+    class Sequenced:
+        def __init__(self):
+            self.n = 0
+
+        def call(self, method, **params):
+            if method == 'health':
+                self.n += 1
+                answer = dict(host.health)
+                if self.n > 1:
+                    answer.update(open_escalations=1, open_escalation_sessions=[eid])
+                return answer
+            return host.call(method, **params)
+
+    (run_dir / 'stdout.bin').unlink()
+    (run_dir / 'prompt.md').unlink()
+    result = hp.prune_host(con=e.con, settings=settings, sources=e.sources, host=Sequenced(),
+                           now=MS, dry_run=False, wait=True, **_no_holds())
+    assert result['admitted'] == [] and host.forgotten == []
+    assert any(item['reason'] == 'an open escalation' for item in result['skipped'])
 

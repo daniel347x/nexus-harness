@@ -1,9 +1,9 @@
-"""The live-record rule, as a test: a later host must still take over what the first channels host left.
+"""A later host takes over the live channel generation with the surviving Phase 2 control facts.
 
 fixtures/claude_live_v1 is a generation written once, at the commit its WRITER file names: mid-turn, a permission
 decided and never written, a Workflowy call left unresolved, a background task, and a stdout suffix no host read,
-ending inside a frame. A red here is a protocol question (contract section 1), never a fixture edit: a changed
-meaning of anything a live record promises takes `channels: 2`, and the reader for 1 stays.
+ending inside a frame. The frozen fixture bytes are never regenerated. The staging copy supplies active Workflowy
+associations and outcomes through their Phase 2 table; Phase 3 deliberately drops legacy event and permission rows.
 Run by every piece touching host.py, store.py, supervision.py, controls.py or workflowy.py. Seconds, no model.
 """
 import asyncio
@@ -22,7 +22,7 @@ import uuid
 from claude_headless import channels
 import claude_headless.host as host_module
 from claude_headless.host import Host, owner_lock, witness
-from claude_headless.store import private_dir
+from claude_headless.store import Store, private_dir
 from test_claude_headless_host import auth, builder, until
 
 HERE = Path(__file__).resolve()
@@ -40,9 +40,22 @@ def frozen_digest():
     return digest.hexdigest()
 
 
+def frozen_control_facts():
+    """Read fixed test data before staging the current typed authority, never migrate a runtime legacy table."""
+    db = sqlite3.connect(':memory:')
+    try:
+        db.executescript((FIXTURE / 'rows.sql').read_text(encoding='utf-8'))
+        permissions = [json.loads(row[0]) for row in db.execute('SELECT body FROM permissions ORDER BY rowid')]
+        outcomes = [json.loads(row[0]) for row in db.execute(
+            "SELECT detail FROM events WHERE kind='workflowy_invocation_outcome' ORDER BY seq")]
+        return permissions, outcomes
+    finally:
+        db.close()
+
+
 def stage(tmp_path):
     """The fixture under a fresh root: FIFO created, a stand-in holding the files, pid and witness stamped.
-    Nothing else in the record or its rows is rewritten."""
+    Phase 2 control facts are staged explicitly; the frozen source files remain untouched."""
     record = json.loads((FIXTURE / 'record.json').read_text(encoding='utf-8'))
     root, sid = private_dir(tmp_path / 'state'), record['native_uuid']
     private_dir(root / sid)
@@ -63,6 +76,19 @@ def stage(tmp_path):
     db.execute('INSERT INTO sessions VALUES (?,?)', (sid, json.dumps(record, ensure_ascii=False)))
     db.commit()
     db.close()
+    permissions, outcomes = frozen_control_facts()
+    store = Store(root)
+    try:
+        for decision in permissions:
+            invocation = decision.get('workflowy_invocation')
+            if invocation is None:
+                continue
+            store.workflowy_invocation_put(sid, GENERATION, invocation, decision=decision)
+            for outcome in outcomes:
+                if outcome['invocation_id'] == invocation['invocation_id']:
+                    store.workflowy_invocation_put(sid, GENERATION, invocation, outcome=outcome)
+    finally:
+        store.db.close()
     return root, sid, run, record, child
 
 
@@ -90,11 +116,16 @@ def test_the_fixture_is_the_one_the_writer_commit_wrote():
 
 def test_a_later_host_takes_over_the_first_hosts_live_generation(tmp_path, monkeypatch):
     root, sid, run, record, child = stage(tmp_path)
+    observed, original_frame = [], host_module.NativeSession.frame
+
+    def frame(session, data, offset, length, **options):
+        observed.append((offset, data))
+        return original_frame(session, data, offset, length, **options)
+    monkeypatch.setattr(host_module.NativeSession, 'frame', frame)
     monkeypatch.setattr(host_module, 'probe_workflowy_invocation',
                         lambda url, bearer: {'protocol': 1, 'instance_id': 'next-daemon'})
-    db = sqlite3.connect(root / 'host.sqlite3')
-    decided = json.loads(db.execute("SELECT body FROM permissions WHERE rid='perm-pending-write'").fetchone()[0])
-    db.close()
+    permissions, _ = frozen_control_facts()
+    decided = next(row for row in permissions if row['request_id'] == 'perm-pending-write')
     start = 3702  # the fixture's committed stream end: everything after it was written with no host
 
     async def scenario():
@@ -105,37 +136,37 @@ def test_a_later_host_takes_over_the_first_hosts_live_generation(tmp_path, monke
             assert session.process.pid == child.pid and session.generation == GENERATION and session.lock_fd is None
             assert record['context_binding_sha256'] == session.record['context_binding_sha256']
             assert host.warm == {'adopted': ['cc-' + sid], 'ended': [], 'pipe': [], 'uncertain': []}
-            kinds = lambda kind: [dict(row) for row in host.store.db.execute(
-                'SELECT * FROM events WHERE sid=? AND kind=? ORDER BY seq', (sid, kind))]
             await until(lambda: any(json.loads(raw).get('request', {}).get('subtype') == 'initialize' for raw in written(run)))
 
-            # The suffix projected once; the partial frame stays unindexed, to be read again from its start.
+            # The suffix was parsed once from its start; the partial frame stays unindexed, to be read again.
             size = (run / 'stdout.bin').stat().st_size
-            frames = [json.loads(row['detail']) for row in kinds('native_frame') if row['offset'] >= start]
+            suffix = (run / 'stdout.bin').read_bytes()[start:].rpartition(b'\n')[0]
+            frames = [json.loads(line) for line in suffix.splitlines() if line]
             assert [frame.get('uuid') for frame in frames if frame.get('type') == 'assistant'] == ['fixture-suffix-assistant']
             partial = (run / 'stdout.bin').read_bytes().rindex(b'\n') + 1
             assert channels.stream_end(host.store, sid, GENERATION, 'stdout') == partial < size
-            assert not [row for row in kinds('raw_reconciliation_gap') if row['stream'] in ('stdout', 'stderr')]
             assert channels.stream_end(host.store, sid, GENERATION, 'stderr') == (run / 'stderr.bin').stat().st_size
             assert not session.record.get('protocol_attention')
 
             # A real CLI finishes a frame before it writes another: the readback's answer waits for that.
             (run / 'release').write_bytes(b'')
-            await until(lambda: kinds('adoption_caught_up') and not session.writer_busy
-                        and not session.record.get('pending_native_requests'))
-            whole = [row for row in kinds('native_frame') if row['offset'] == partial]
-            assert len(whole) == 1 and json.loads(whole[0]['detail'])['uuid'] == 'fixture-partial'
-            assert not kinds('malformed_frame') and not session.record.get('protocol_attention')
+            from test_claude_adoption import caught_up
+            await caught_up(host, session)
+            assert not session.record.get('pending_native_requests')
+            whole = [data for offset, data in observed if offset == partial]
+            assert len(whole) == 1 and json.loads(whole[0])['uuid'] == 'fixture-partial'
+            assert not session.record.get('protocol_attention')
 
-            # Exactly the cached bytes, the suffix's own decision and one hook-free readback: nothing else, no user input.
+            # The retired non-Workflowy permission row is not read or migrated. Only the suffix's current request
+            # and one hook-free readback are answered; no user input is replayed.
             sent = written(run)
-            assert sent.count(decided['response_raw'].encode() + b'\n') == 1
+            assert decided['response_raw'].encode() + b'\n' not in sent
             frames = [json.loads(raw) for raw in sent]
             assert sorted(frame['response']['request_id'] for frame in frames if frame['type'] == 'control_response') == [
-                'perm-in-suffix', 'perm-pending-write']
+                'perm-in-suffix']
             readback, = [frame for frame in frames if frame['type'] == 'control_request']
             assert readback['request']['subtype'] == 'initialize' and 'hooks' not in readback['request']
-            assert len(frames) == 3
+            assert len(frames) == 2
 
             # What was committed keeps its meaning: live turn, task, receipt.
             live = session.record
@@ -157,7 +188,7 @@ def test_a_later_host_takes_over_the_first_hosts_live_generation(tmp_path, monke
             nexus = answer['response']['response']['updatedInput']['params']['_nexus']
             assert nexus == {'protocol': 1, 'invocation_id': UNRESOLVED_KEY, 'intent': 'recover'}
             assert witness(child.pid) == session.record['process_witness']  # never signalled
-            await until(lambda: host.rows_health()['remaining_sessions'] == 0)  # new journal kinds project cleanly
+            assert channels.stream_end(host.store, sid, GENERATION, 'stdout') == session.process.stdout.checkpoint
         finally:
             host.supervisor_task.cancel()
             session = host.sessions.get(sid)

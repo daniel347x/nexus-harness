@@ -63,7 +63,9 @@ async def halted(host, session, statuses=("closed",)):
 
 
 def incidents(host, category):
-    return [x for x in host.store.incidents(limit=1000)["incidents"] if x["category"] == category]
+    return [body for body in (json.loads(row[0]) for row in host.store.db.execute(
+        'SELECT detail_json FROM escalations ORDER BY rowid'))
+        if body.get("category") == category]
 
 
 @pytest.mark.parametrize("role,text", [("worker", "lockout"), ("conductor", "lockout-wake"), ("Manager", "lockout")])
@@ -75,9 +77,7 @@ def test_lockout_ends_the_turn_halts_and_closes_without_session_recovery(tmp_pat
             await session.send(mid, text, "ORIGINAL")
             halt = await halted(host, session)
             sid = session.sid
-            # The host ended the native retry itself, through its own authorized interrupt, with a recorded authority.
-            controls = [c for c in host.store.records("controls", sid) if c.get("subtype") == "interrupt"]
-            assert len(controls) == 1 and controls[0]["authority"].startswith("usage-limit lockout: seven_day, resets ")
+            # The host ended the native retry itself: the interrupted result and the quota-halt close are the proof.
             assert halt["rate_limit_type"] == "seven_day" and halt["resets_at"] > NOW and halt["attempts"] == 1
             receipt = host.store.get("receipts", sid, mid)
             assert receipt["completed"] and receipt["results"][0]["category"] == "interrupted"
@@ -216,7 +216,7 @@ def test_operator_send_after_resume_is_a_new_generation_and_clears_the_halt(tmp_
             record = host.state(sid)
             assert not record.get("pending_escalations") and not record.get("quota_halt")
             [incident] = incidents(host, "quota_halt")
-            assert host.store.get("incidents", sid, incident["incident_id"])["disposition"].startswith(
+            assert host.store.incident(sid, incident["incident_id"])["disposition"].startswith(
                 "usage-limit halt answered by the next input")
         finally:
             await cleanup(host)
@@ -342,7 +342,8 @@ def test_repeated_failed_interrupts_stop_after_the_attempt_budget(tmp_path):
                 controls.dispatch_control = original
             assert session.record["quota_halt"]["attempts"] == QUOTA_HALT_INTERRUPT_ATTEMPTS
             failed = incidents(host, "quota_halt_interrupt_failed")
-            assert len(failed) == QUOTA_HALT_INTERRUPT_ATTEMPTS and any(x["escalation"] for x in failed)
+            assert len(failed) == 1 and failed[0]["escalation"]
+            assert failed[0]["detail"]["attempts"] == QUOTA_HALT_INTERRUPT_ATTEMPTS
             assert len(incidents(host, "quota_halt")) == 1
             # Any operator action still works: Dan's own interrupt ends the turn, and the session is halted.
             await host.dispatch({"method": "interrupt", "params": {"execution_id": "cc-" + session.sid,
@@ -377,7 +378,7 @@ def test_seat_wait_on_a_halted_worker_needs_attention(tmp_path, record):
     lines = []
     assert oc_claude.wait(eid, host=host, out=lines.append, sleep=nosleep, clock=Clock()) == 4
     assert lines[0].startswith(f"⚠️  {eid} NEEDS ATTENTION")
-    assert lines[1].startswith("   - ⛔ HALTED: Max usage limit reached (seven_day, resets ")
+    assert any("escalations_pending" in line for line in lines), lines
 
 
 def test_seat_phase_of_a_resumed_generation_is_not_halted():

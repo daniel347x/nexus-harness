@@ -4,8 +4,8 @@
 Related tags: `opc-host-core`, `opc-claude-seats`, `opc-claude-restart`,
 `opc-seat-lifecycle`, `opc-manager`, `opc-runtime-code`.
 See [opc-host-core.md](opc-host-core.md) for process boundaries and routing,
-[opc-host-store.md](opc-host-store.md) and [opc-rows.md](opc-rows.md) for
-persistence, working-store maintenance and retention,
+[opc-host-store.md](opc-host-store.md) for persistence,
+working-store maintenance and retention,
 [opc-seat-lifecycle.md](opc-seat-lifecycle.md) for the cross-runtime caller
 oracle, and [opc-manager.md](opc-manager.md) for Manager composition and App
 ownership. This describes current behavior, not a reaping design.
@@ -248,7 +248,7 @@ by guarded `--compact-store`.
   generation files remain durable until explicit archive/forget (closed-stream
   deltas, obsolete row parts and superseded legacy row copies are collected
   earlier by bounded working-store maintenance; see
-  [opc-host-store.md](opc-host-store.md) and [opc-rows.md](opc-rows.md)).
+  [opc-host-store.md](opc-host-store.md)).
   Catalog cards are indexed derived state, not a retention policy
   (`catalog.Cards`, `catalog/questions.py:inventory`, `changes`).
 - `Host.walk_at_start` skips trusted settled cards by index; a first build,

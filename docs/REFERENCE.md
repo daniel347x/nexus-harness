@@ -2402,11 +2402,13 @@ from authoritative records. `oc.sh telemetry --sweep-cache` runs that collection
 feasibility study [ap:9J9VCU]; doctrine [ap:06CBK0]. Tests: `python3 -m pytest scripts/test_oc_telemetry.py -q`
 (frozen golden sessions under `scripts/fixtures/telemetry/`; refreeze with `--freeze [SID ...]`, see the test's docstring).
 
-**Stream/tool timing, for any role on either backend:** `oc.sh telemetry --sid SID --phases` reports wall-clock minutes and
+**Stream/tool timing, for any role on supported backends:** `oc.sh telemetry --sid SID --phases` reports wall-clock minutes and
 shares for **wait for first output / thinking / writing tool calls / own tool execution / helper waits / idle gaps / other**. A program handle
 instead of `--sid` includes every labelled program session and its descendants on either backend, with per-session and
 by-role totals; `--role "PROMPT AUTHOR"` (or any recorded role) filters without asserting a different role.
-This is a separate view, not the four job-context phases above. **The pane** shows it for GPT and Claude sessions, one
+Claude sessions report `phases unavailable` in this view and optimizer digests; the
+separate Claude JSONL `usage_db_phases` reader is unchanged.
+This is a separate view, not the four job-context phases above. **The pane** shows available timing, one
 line per run under that run's own line, including OpenCode helpers on any model (`oc_telemetry.pane_stream_phases`): each run's window runs from its
 follow-up message to the next one's, through the same selection (`phase_window`), so the pane's numbers equal
 `--phases --since … --until …` over that window (the exact command is in the row's hover/tap view).
@@ -2468,18 +2470,11 @@ writing, and writing is unknown, not guessed. Tools can run while later calls st
 shares are non-exclusive. Program/role totals are **summed session time**, with elapsed duration shown separately;
 parallel sessions are not mistaken for serial elapsed time.
 
-**Claude** reads its own retained host `events` and exact `stdout.bin` frame ranges, read-only and incrementally;
-copied fork transcript history is never timed. Request wait uses the per-attempt `message_start.ttft_ms`, **not**
-the final result's `ttft_ms` (which can include a completed first tool block). Observed retry intervals stay separate.
-Thinking is the native thinking-block window, excluding witnessed `narration_block_indexes`, not pure compute;
-writing is observed `tool_use` start→stop; tools are permission-reply dispatch→model-facing result, or an explicitly
-flagged arguments-complete fallback—not tool-body-only. Buffered input bursts, missing clocks and native-duration
-versus host-arrival disagreements are flagged; native thinking duration is retained rather than stretched to the
-arrival span. Host pipe timestamps include CLI/network batching. Native resume generations have separate pane
-phase lines and exact CLI windows, including when a job-context segment spans several generations. Pure background
-seat waits require matching generation/task/run and successful exit receipts; timeout/unmatched gaps stay idle.
-Transcript-only history explicitly says `phases unavailable · no host stream recording`; no starts are invented.
-Method: [ap:H8JUSO] §2 (OpenCode); the native clocks use the same `phase_measure` accounting funnel.
+**Claude** reports exactly `phases unavailable` for phase telemetry, pane run segments
+and optimizer digests. Its former host-event and raw-stdout phase decoder is removed;
+no native starts or zero-duration measurements are invented. Claude JSONL usage phases
+remain available through the independent `usage_db_phases` reader.
+Method for OpenCode timing: [ap:H8JUSO] §2.
 
 **Neon (Antigravity)** sessions are listed by Program Core like the other two backends (`oc_meta.members`,
 `on_sockets`), and each one's launch facts (program, socket, parent, launch labels with title and stamp row) are its

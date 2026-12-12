@@ -11,7 +11,7 @@ import pytest
 import claude_headless.host as host_module
 from claude_headless.host import Host
 from test_claude_headless_host import auth, builder, until
-from test_claude_rows_backfill import close
+from test_claude_headless_host import close
 
 
 PROOF = {'pid': 123, 'start_ticks': '7', 'boot_id': 'fake-boot'}
@@ -82,6 +82,7 @@ def test_phase_logging_flushes_even_when_the_optional_receipt_cannot_be_written(
     host = Host.__new__(Host)
     host.root, host.socket_path = tmp_path, tmp_path / 'h.sock'
     host.start_operation = host.start_token = host.start_receipt = None
+    host.source = None
     host.startup = {'bound_at': None}
     output = Output()
     monkeypatch.setattr(host_start, 'write_start_receipt', failed_receipt)
@@ -101,6 +102,7 @@ def test_a_broken_log_does_not_fail_startup_or_invalidate_the_bound_receipt(tmp_
     host = Host.__new__(Host)
     host.root, host.socket_path = tmp_path, tmp_path / 'h.sock'
     host.start_operation = host.start_token = host.start_receipt = None
+    host.source = None
     host.startup = {'bound_at': None}
     monkeypatch.setattr(host_start, 'write_start_receipt',
                         lambda *args, **kwargs: {'phase': kwargs['phase'], 'observed_at': 123.5})

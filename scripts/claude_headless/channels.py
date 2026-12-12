@@ -305,13 +305,10 @@ class Process:
 
 
 def stream_end(store, sid, generation, stream):
-    """Existing checkpoint; a missing cache row falls back to its indexed events, without a write."""
+    """Direct committed checkpoint; an absent stream has not advanced."""
     row = store.db.execute('SELECT end FROM stream_ends WHERE sid=? AND generation=? AND stream=?',
                           (sid, generation, stream)).fetchone()
-    if row is not None:
-        return row[0]
-    return store.db.execute('SELECT COALESCE(MAX(offset+length),0) FROM events '
-        'WHERE sid=? AND generation=? AND stream=?', (sid, generation, stream)).fetchone()[0]
+    return row[0] if row is not None else 0
 
 
 # @beacon[

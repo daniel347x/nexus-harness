@@ -252,7 +252,7 @@ def recovery_escalations(store, record, recovery):
     mids = set(recovery.get('source_message_uuids') or [])
     related = []
     for key in record.get('pending_escalations') or []:
-        body = store.get('incidents', sid, key) or {}
+        body = store.incident(sid, key) or {}
         if (body.get('category') == 'execution_model_mismatch'
                 and (body.get('detail') or {}).get('execution_model') == '<synthetic>'):
             continue  # A retained pre-fix CLI diagnostic never witnessed an execution model.
@@ -275,7 +275,7 @@ ACTIVITY_KINDS = ('launch_intent', 'stdin_intent', *ACTIVITY_FRAMES)
 #   id=opc@supervision.activity_event,
 #   slice_labels=opc-basic,opc-claude-restart,
 #   kind=ast,
-#   comment=Fix θ: the one rule for what last_activity_at dates, a journal event that is the session's own activity: its launch, an input, or a frame of its own (every native, unknown, unsupported or malformed frame but a control_response, the answer to the host's own request, and the background-task snapshot a host readback provokes). Host traffic never is: an adoption and its catch-up readback, a collection, any control, an incident, stderr. NativeSession.frame's live stamp and newest_activity's journal reading both ask it.,
+#   comment=The one live rule for last_activity_at: a launch, user input or self-originated stdout frame, excluding control replies and host-provoked background snapshots; host traffic never becomes activity, and no event-history reconstruction runs on adoption.,
 # ]
 def activity_event(kind, detail):
     """Whether one journal event is the session's own activity, what ``last_activity_at`` dates (fix θ, DECISION
@@ -297,25 +297,6 @@ def activity_event(kind, detail):
                 or (detail.get('type') == 'system' and detail.get('subtype') == 'background_tasks_changed'))
 
 
-def newest_activity(db, sid):
-    """The time of the session's newest activity-kind event (:func:`activity_event`), any generation, or None when its
-    journal holds none: its events newest first by the session index, read up to the first one that is activity (so
-    at most the host's own events since then). The journal's answer to ``last_activity_at`` (``syncer.rederive``)."""
-    rows = db.execute('SELECT time, kind, detail FROM events WHERE sid=? ORDER BY seq DESC', (sid,))
-    try:
-        for at, kind, detail in rows:
-            if kind in ACTIVITY_KINDS:
-                try:
-                    value = json.loads(detail) if detail else {}
-                except ValueError:
-                    value = {}
-                if activity_event(kind, value):
-                    return at
-        return None
-    finally:
-        rows.close()
-
-
 def escalation(record, category):
     """Unknown-record and human-owned transport/auth alerts go to Dan; readable tasks keep their owner."""
     unknown = record is None
@@ -334,7 +315,7 @@ def escalation(record, category):
 #   id=opc@ClaudeSupervisor,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=One incident feed and recovery journal. A bound sign-in expiry can hand off only the failed UUID; usage limits halt, silence observes, and Managers never get a generic continuation.,
+#   comment=Own attention escalations and recovery from direct control facts; ordinary notices need no conversation journal, exact login handoff remains scoped and silence never triggers continuation.,
 # ]
 class Supervisor:
     def __init__(self, host, clock=time.time, silence_threshold=600):
@@ -352,36 +333,32 @@ class Supervisor:
 
     # @beacon[
     #   id=opc@Supervisor.incident,
-    #   slice_labels=opc-basic,opc-claude-restart,opc-rows,
+    #   slice_labels=opc-basic,opc-claude-restart,
     #   kind=ast,
-    #   comment=Single incident producer with stable-key dedupe: atomically writes canonical v2 incidents.body (flat current SQL routing fields, immutable _event metadata, one immutable detail with request_ref on permission requests) and a tiny reference event in events.detail inside one Store.batch before the synchronous row hook runs; attention updates a real session only, and an unreadable UUID uses record=None plus sid with unknown generation and never saves a stand-in over damaged bytes.,
+    #   comment=Persist only attention escalations and their pending session IDs atomically, returning ordinary notices without an event append; stable-key dedupe and singular incident resolution stay unchanged.,
     # ]
     def incident(self, record, category, handler='retain', source_cursor=None, mids=None,
                  detail=None, attention=False, key=None, *, sid=None):
-        """record=None names an undecodable row: persist the incident, never a replacement session."""
-        from .store import decode_incident, encode_incident
+        """Only attention persists an escalation; all notices keep their existing event seam."""
         if record is None:
             if sid is None:
                 raise ValueError('an incident without a record requires its UUID')
             gen = None
         else:
             sid, gen = record['native_uuid'], record['generation']
-        key = key or hashlib.sha256(json.dumps([gen, category, source_cursor, mids], sort_keys=True).encode()).hexdigest()
-        existing = self.store.get('incidents', sid, key)
+        key = key or hashlib.sha256(json.dumps([sid, gen, category, source_cursor, mids], sort_keys=True).encode()).hexdigest()
+        existing = self.store.incident(sid, key) if attention else None
         if existing:
             return existing
         body = {'incident_id': key, 'execution_id': 'cc-' + sid, 'native_uuid': sid,
                 'generation': gen, 'time': self.clock(), 'category': category, 'handler': handler,
                 'source_cursor': source_cursor, 'message_uuids': mids or [], 'detail': detail or {},
                 'task_acceptance': 'unjudged', 'escalation': escalation(record, category) if attention else None}
-        # Atomic canonical v2 insertion before the reference event so Store.replay and the synchronous
-        # row hook see original metadata in the same Store.batch without opening raw files.
         with self.store.batch():
-            stored = encode_incident(body, cursor=None)
-            self.store.put('incidents', sid, stored, key)
-            cursor = self.store.event(sid, gen, 'incident', {'storage_version': 2, 'incident_id': key})
-            stored['cursor'] = cursor
-            self.store.put('incidents', sid, stored, key)
+            cursor = None
+            body['cursor'] = cursor
+            if attention:
+                self.store.put('escalations', sid, body, key)
             if attention and record is not None:
                 ids = record.setdefault('pending_escalations', [])
                 if key not in ids:
@@ -391,7 +368,7 @@ class Supervisor:
                 if session is not None and session.record is not record:
                     session.update(pending_escalations=ids)
         self.host.changed.set()
-        return decode_incident(stored, view='current')
+        return body
 
     # @beacon[
     #   id=opc@Supervisor.activity,
@@ -650,7 +627,7 @@ class Supervisor:
     #   id=opc@Supervisor.quota_halt,
     #   slice_labels=opc-basic,
     #   kind=ast,
-    #   comment=Records a usage-limit halt and alert, cancels generic recovery and interrupts the retry. No session continuation or native alarm; operator Send/close/resume/restart remain open.,
+    #   comment=Keep quota halt, alert, recovery cancellation and retry interrupt in typed state and retained escalation facts without an event append; operator Send, close, resume and restart remain open.,
     # ]
     def quota_halt(self, session, lockout, cursor, *, mids=None, interrupt=True):
         """Halt this session for a usage-limit lockout. ``interrupt`` (the native retry is sleeping toward the reset):
@@ -680,7 +657,7 @@ class Supervisor:
         next_action = 'nothing resumes it automatically'
         authority = (f"usage-limit lockout: {lockout['rate_limit_type']}, resets {when} (host quota halt: the turn "
                      f'ends now; {next_action})')
-        incident = (self.store.get('incidents', session.sid, retry_halt['incident_id'])
+        incident = (self.store.incident(session.sid, retry_halt['incident_id'])
                     if retry_halt and retry_halt.get('incident_id') else None)
         if incident is None:
             incident = self.incident(record, 'quota_halt', 'alert_no_retry', cursor, mids, {
@@ -697,8 +674,6 @@ class Supervisor:
             halt.update(halted_at=self.clock(), result_cursor=cursor)
         session.update(quota_halt=halt)
         self.cancel_recovery(session, 'usage-limit lockout halt: no automatic continuation')
-        session.event('quota_halt', {k: halt[k] for k in ('status', 'rate_limit_type', 'resets_at', 'authority',
-                                                           'attempts')})
         if interrupt:
             task = asyncio.create_task(self.quota_interrupt(session, halt))
             session.control_tasks.add(task)
@@ -751,7 +726,6 @@ class Supervisor:
         """The interrupted turn's result arrived: the session is halted (its process closes once provably idle)."""
         session.update(quota_halt={**halt, 'status': 'halted', 'halted_at': self.clock(), 'result_cursor': cursor,
                                    'result_message_uuids': mids or []})
-        session.event('quota_halted', {'result_cursor': cursor, 'message_uuids': mids or []})
 
     def cancel_recovery(self, session, disposition):
         """A still-scheduled automatic continue of this session is cancelled (journaled), never sent."""
@@ -1099,7 +1073,7 @@ class Supervisor:
                 and record.get('silence_onset') is None):
             last = session.seen_at if session.seen_at is not None else now
             if now-last >= self.silence_threshold:
-                incident = self.incident(record, 'long_silence', source_cursor=record.get('last_native_cursor'),
+                incident = self.incident(record, 'long_silence',
                     detail={'onset': last, 'duration_seconds': now-last, 'execution_action': 'none'})
                 session.update(silence_onset=last, silence_cursor=incident['cursor'])
 
@@ -1369,21 +1343,24 @@ class Supervisor:
     def resolve_incident(self, sid, incident_id, disposition):
         if not isinstance(disposition, str) or not disposition.strip():
             raise ValueError('explicit nonempty operator disposition required')
-        body = self.store.get('incidents', sid, incident_id)
+        body = self.store.incident(sid, incident_id)
         if body is None:
             raise ValueError('unknown incident')
-        # Mutate only flat current disposition and escalation status; _event and detail stay immutable.
+        # Preserve the detail while marking the same live escalation resolved.
         body['disposition'] = disposition
+        body['resolved_at'] = self.clock()
         if isinstance(body.get('escalation'), dict):
             body['escalation'] = {**body['escalation'], 'status': 'acknowledged'}
         with self.store.batch():
-            self.store.put('incidents', sid, body, incident_id)
+            self.store.db.execute(
+                "UPDATE escalations SET status='resolved', resolved_at=?, detail_json=? WHERE id=? AND sid=?",
+                (body['resolved_at'], json.dumps(body, ensure_ascii=False), incident_id, sid))
             record = self.host.state(sid)
             record['pending_escalations'] = [i for i in record.get('pending_escalations', []) if i != incident_id]
             self.store.put('sessions', sid, record)
             if sid in self.host.sessions:
                 self.host.sessions[sid].update(pending_escalations=record['pending_escalations'])
-            self.incident(record, 'incident_disposition', source_cursor=body['cursor'],
+            self.incident(record, 'incident_disposition', source_cursor=body.get('cursor'),
                           detail={'incident_id': incident_id, 'disposition': disposition},
                           key=incident_id + ':disposition:' + hashlib.sha256(disposition.encode()).hexdigest())
         return body
@@ -1419,7 +1396,7 @@ class Supervisor:
     #   id=opc@Supervisor.release_input,
     #   slice_labels=opc-basic,opc-claude-seats,
     #   kind=ast,
-    #   comment=The operator's general way out of a pending input no process can answer (owner proved gone, an earlier generation's input, a never-written one, or a live idle process whose result was lost): released with a disposition, never replayed, effects uncertain; the recovery covering it and the escalations only about it are dispositioned too. One a process may still answer is held, with the reason.,
+    #   comment=Keep the existing operator release policy for inputs no process can answer, with uncertain effects and no replay; disposition covering recoveries and related retained escalations through the singular escalation store, and preserve live-work holds unchanged.,
     # ]
     def release_input(self, sid, disposition, message_uuids=None, recovery_id=None):
         """Release unfinished inputs: every unreleased one (default), the named ``message_uuids``, or the source
@@ -1488,7 +1465,7 @@ class Supervisor:
         # Escalations that exist only because these inputs never got a result are answered by this disposition.
         settled = {mid for mid, r in receipts.items() if r.get('completed') or released_receipt(r)} | released
         for iid in list(self.host.state(sid).get('pending_escalations') or []):
-            body = self.store.get('incidents', sid, iid) or {}
+            body = self.store.incident(sid, iid) or {}
             mids = set(body.get('message_uuids') or [])
             if body.get('category') in INPUT_ESCALATIONS and mids & released and mids <= settled:
                 self.resolve_incident(sid, iid, disposition)

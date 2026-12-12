@@ -7,6 +7,7 @@ login takes a follow-up, a cancel or a resolve in the morning without a forced r
 directory never stops the host; `list` answers two weeks plus everything live or busy. Inert fixture CLI, private
 state roots and sockets; never the live host."""
 import asyncio
+import json
 import os
 import shutil
 import sqlite3
@@ -38,7 +39,9 @@ async def finished(host, session, text):
 
 
 def incidents(host, category):
-    return [x for x in host.store.incidents(limit=500)['incidents'] if x['category'] == category]
+    return [body for body in (json.loads(row[0]) for row in host.store.db.execute(
+        'SELECT detail_json FROM escalations ORDER BY rowid'))
+        if body.get('category') == category]
 
 
 # ------------------------------------------------------------------------------------ 1 · scoped supervision
@@ -115,7 +118,6 @@ def test_a_cleared_durability_failure_resumes_retention_with_the_gap_journaled(t
             assert row['cleared'] and row['state'] == 'ready' and not row.get('infrastructure_error')
             assert row['retention_gap']['lost_bytes']['stdout'] > 0 and row['protocol_attention']
             assert not any('durability' in r for r in settlement_blockers(session.record, automatic=False))
-            assert incidents(host, 'infrastructure_error_cleared')
             await finished(host, session, 'after the gap')   # the stdout parser resumed at a frame boundary
         finally:
             await cleanup(host)
@@ -130,8 +132,7 @@ def test_a_resync_mid_frame_retains_the_broken_rest_and_parses_on(tmp_path):
             mid = str(uuid.uuid4())
             await session.send(mid, 'a turn after a mid-frame gap', 'x')
             await until(lambda: host.store.get('receipts', session.sid, mid)['completed'])
-            kinds = [row['kind'] for row in host.store.db.execute('SELECT kind FROM events WHERE sid=?', (session.sid,))]
-            assert 'raw_resync_fragment' in kinds
+            assert not session.stdout_resync  # the fragment was skipped and parsing continued
         finally:
             await cleanup(host)
     asyncio.run(scenario())
@@ -254,7 +255,6 @@ def test_overnight_crash_failed_login_recovery_then_release_and_resume(tmp_path)
             await until(lambda: resumed.record.get('initialized') and not resumed.record.get('setting_control_pending'))
             assert resumed.generation == 2 and not resumed.pending
             await finished(host, resumed, 'morning follow-up')
-            assert incidents(host, 'input_released')
             again = host.supervisor.release_input(sid, 'nothing left')
             assert again['released'] == [] and again['held'] == []
         finally:
@@ -393,7 +393,11 @@ def overnight(host, lh, tmp_path, socket, out):
                           agent='quick-opus55-high', labels={'title': 't', 'kind': 'seat'}, host=host,
                           settings=oc_backend.load_settings(config={}, environ={}), out=out, poll=0.02)
     eid = res['execution_id']
-    assert oc_claude.wait(eid, max_s=30, host=host, out=out, poll=0.05) == 0
+    observed = []
+    def report(line):
+        observed.append(line)
+        out(line)
+    assert oc_claude.wait(eid, max_s=30, host=host, out=report, poll=0.05) == 0, observed
     lh.logged_in = False
     record = host.call('state', execution_id=eid)
     oc_claude.deliver(host, eid, record['generation'], 'crash', out=out, poll=0.02)
@@ -406,14 +410,46 @@ def overnight(host, lh, tmp_path, socket, out):
         assert time.time() - t0 < 30
         time.sleep(0.05)
     assert record['pending_message_uuids'] and record['pending_recovery'] == rec['recovery_id']
-    assert oc_claude.wait(eid, max_s=1, host=host, out=out, poll=0.05) == oc_backend.EXIT_ATTENTION
+    observed.clear()
+    code = oc_claude.wait(eid, max_s=1, host=host, out=report, poll=0.05)
+    page = host.call('session', id=eid, fields='card')
+    card = page['row']
+    from session_card import from_claude_row, phase
+    current_phase = phase(from_claude_row(card, store_identity=page['store']))
+    assert code == oc_backend.EXIT_ATTENTION, {
+        'blocked_recovery_status': rec['status'], 'canonical_card_phase': current_phase,
+        'output': observed, 'currency': {key: card.get(key) for key in
+                                       ('version', 'record_rowid', 'session_rowid', 'resident', 'writer')}}
     return eid, rec['recovery_id']
 
 
-def test_the_morning_after_follow_up_cancel_and_resolve_all_work(tmp_path):
+def test_the_morning_after_follow_up_cancel_and_resolve_all_work(tmp_path, monkeypatch):
     lh = LoginHost(tmp_path)
     try:
         host = oc_backend.connect(lh.host.socket_path)
+        from claude_headless.reader import decorate_writer
+        native_call = host.client.call
+
+        def fixture_reader(method, **params):
+            """The in-process fixture uses the absent Reader front's actual CorePage decoration."""
+            result = native_call(method, **params)
+            return decorate_writer(lh.host.core_page, {'method': method, 'params': params}, result)
+        monkeypatch.setattr(host.client, 'call', fixture_reader)
+        from engine.meta import Meta
+        from engine.meta.feeds import HostClaude, MemoryHistory, MemoryRecords
+        from engine.room import Room
+        from engine.store import Store
+        from engine.meta import index
+
+        def private_room(cls, path=None):
+            """Use real Room projection over only this fixture's host, with no live engine or records."""
+            store = Store.memory()
+            index.ensure(store)
+            source = HostClaude()
+            source._call = host.call
+            meta = Meta(store, feeds={'claude': source, 'records': MemoryRecords(), 'history': MemoryHistory()})
+            return cls.over(store, meta=meta)
+        monkeypatch.setattr(Room, 'open', classmethod(private_room))
         assert oc_claude.host_releases_inputs(host)
         lines = []
         kw = dict(host=host, settings=oc_backend.load_settings(config={}, environ={}), out=lines.append, poll=0.02)

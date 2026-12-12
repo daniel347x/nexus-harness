@@ -30,7 +30,7 @@ import uuid
 
 import pytest
 
-from claude_headless import agy_context, agy_shadow, antigravity
+from claude_headless import agy_context, agy_shadow, antigravity, host_enums
 from claude_headless.client import Client, HostError
 from claude_headless.agy_context import MORE_TO_OBSERVE, Transcript, context_report
 from claude_headless.agy_delivery import Delivery, canonical, sha
@@ -65,9 +65,9 @@ class PagedTranscript(LifecycleTranscript):
 
 def patch_source(*functions):
     """The ``sitecustomize`` of a patched worker process: the source of these functions (each is self-contained over
-    ``json``, ``agy_context`` and ``agy_shadow``, the modules it patches) and a call of each. The worker imports only
+    ``json``, ``agy_context``, ``agy_shadow`` and ``host_enums``) and a call of each. The worker imports only
     those modules, never this file: importing it there would load the worker's own main module twice."""
-    return 'import json\nfrom claude_headless import agy_context, agy_shadow\n\n' + ''.join(
+    return 'import json\nfrom claude_headless import agy_context, agy_shadow, host_enums\n\n' + ''.join(
         f'{inspect.getsource(function)}\n{function.__name__}()\n' for function in functions)
 
 
@@ -90,8 +90,8 @@ def without_record_keys():
             first = frames[0]
             first['keys'] = []
             stored = store.stored_text('execution', view.sid)
-            first['puts'] = [put for put in first['puts'] if put[0] != 'execution'] + (
-                [('execution', view.sid, '', stored, None)] if stored else [])
+            first['puts'] = [put for put in first['puts'] if put.kind != 'execution'] + (
+                [host_enums.AgyEncodedPut('execution', view.sid, '', stored, None)] if stored else [])
         return frames
     agy_shadow.plan = plan
 
@@ -357,7 +357,9 @@ def form_effect(tmp_path, n, scale):
 def form_big_row(tmp_path, n, scale):
     fx = Fixture(tmp_path, scale=scale)
     rows = base_rows(n)
-    tail = line(row(n + 2, content='b' * (2 * 1024 * 1024)))
+    # Schema v2 renders GENERIC/MODEL as an empty-text tool carrier. Use a prose row so the
+    # independent whole-row reader assertion below still measures the full 2 MiB body.
+    tail = line(row(n + 2, kind='PLANNER_RESPONSE', content='b' * (2 * 1024 * 1024)))
     fx.write(rows, tail[:-1])
     fx.boundary()
     fx.write(rows, tail)
@@ -528,7 +530,7 @@ class LoopSpies:
 
         def decode(header, payload):
             frame = original_decode(header, payload)
-            self.puts_seen.extend(text for *_, text, _ in frame['puts'])
+            self.puts_seen.extend(put.text for put in frame['puts'])
             return frame
         antigravity.decode_frame = decode
         original_loads = json.loads
@@ -755,23 +757,24 @@ def test_the_record_writers_are_pinned():
         for number, text in enumerate(path.read_text(errors='replace').splitlines(), 1):
             if pattern.search(text):
                 found.append(f'{path.relative_to(scripts)}:{text.strip()}')
-    assert found == ["claude_headless/store.py:self.db.execute('INSERT OR REPLACE INTO agy_records VALUES (?,?,?,?)', "
-                     "(kind, host_uuid, key, text))",
-                     "claude_headless/store.py:deleted += self.db.execute('DELETE FROM agy_records WHERE kind=? AND "
-                     "host_uuid=? AND record_key=?',",
-                     "claude_headless/store.py:self.db.executemany('INSERT INTO agy_records VALUES (?,?,?,?)',"], found
+    assert found == [
+        "claude_headless/store.py:self.db.execute('INSERT OR REPLACE INTO agy_records VALUES (?,?,?,?)',",
+        "claude_headless/store.py:deleted += self.db.execute('DELETE FROM agy_records WHERE kind=? AND "
+        "host_uuid=? AND record_key=?',",
+        "claude_headless/store.py:self.db.executemany('INSERT INTO agy_records VALUES (?,?,?,?)',"], found
 
 
 def test_agy_put_encoded_writes_only_on_change_and_moves_versions(tmp_path):
+    from claude_headless.host_enums import AgyEncodedPut
     fx = Fixture(tmp_path)
     try:
         record = fx.store.agy_get('execution', fx.sid)
         text = json.dumps(record, ensure_ascii=False)
         version, rv = fx.store.agy_version(), fx.store.agy_records_version(fx.sid)
-        fx.store.agy_put_encoded([('execution', fx.sid, '', text, ('[ap:PROG]', 'SOCK', None))])
+        fx.store.agy_put_encoded([AgyEncodedPut('execution', fx.sid, '', text, ('[ap:PROG]', 'SOCK', None))])
         assert (fx.store.agy_version(), fx.store.agy_records_version(fx.sid)) == (version, rv)
         changed = json.dumps({**record, 'x': 1}, ensure_ascii=False)
-        fx.store.agy_put_encoded([('execution', fx.sid, '', changed, ('[ap:PROG]', 'SOCK', None))])
+        fx.store.agy_put_encoded([AgyEncodedPut('execution', fx.sid, '', changed, ('[ap:PROG]', 'SOCK', None))])
         assert fx.store.agy_version() == version + 1 and fx.store.agy_records_version(fx.sid) == rv + 1
         assert fx.store.agy_get('execution', fx.sid)['x'] == 1
     finally:
@@ -1675,11 +1678,12 @@ def without_reconciled_writes():
         frames = plan(store, view, snapshot_record, **limits)
         if len(frames) > 1:
             puts = []
-            for kind, sid, key, text, facts in frames[0]['puts']:
+            for item in frames[0]['puts']:
+                kind, sid, key, text, facts = item.kind, item.host_uuid, item.key, item.text, item.facts
                 source = json.loads(text) if kind == 'source' else {}
                 if source.get('reconciled') is False:
                     text = json.dumps({**source, 'reconciled': True}, ensure_ascii=False)
-                puts.append((kind, sid, key, text, facts))
+                puts.append(host_enums.AgyEncodedPut(kind, sid, key, text, facts))
             frames[0]['puts'] = puts
         return frames
     agy_shadow.plan = planned
@@ -1691,7 +1695,7 @@ def without_reconciled_reconstruction():
     from claude_headless import antigravity
     reconstruct = antigravity.Runtime.reconstruct
 
-    def unreconstructing(runtime, record):
+    def unreconstructing(runtime, record, **kwargs):
         store, record_put, get = runtime.store, runtime.store.agy_put, runtime.store.agy_get
 
         def unreconciled(kind, sid, body, key=''):
@@ -1703,7 +1707,7 @@ def without_reconciled_reconstruction():
             return record_put(kind, sid, body, key)
         store.agy_put = unreconciled
         try:
-            return reconstruct(runtime, record)
+            return reconstruct(runtime, record, **kwargs)
         finally:
             store.agy_put = record_put
     antigravity.Runtime.reconstruct = unreconstructing
@@ -1785,7 +1789,7 @@ class HostHooks:
         written = self.apply(header, payload)
         if written:
             frame = decode_frame(header, payload)
-            sources = [json.loads(text).get('reconciled') for kind, _, _, text, _ in frame['puts'] if kind == 'source']
+            sources = [json.loads(put.text).get('reconciled') for put in frame['puts'] if put.kind == 'source']
             self.frames.append({'index': header.get('index'), 'units': list(header['units']),
                                 'reconciled': sources[0] if sources else None,
                                 'files': [path for path, _ in frame['files']]})
@@ -2004,6 +2008,10 @@ def twin_of(base, sid):
     twin = over(point, sid, store=store)
     try:
         twin.synchronous()
+        # A restarted live host verifies the complete adopted prefix, beyond the observer's tail window.
+        # Give the twin that same evidence before comparing whole source records, including their hash.
+        twin.session.adopted = True
+        asyncio.run(twin.runtime.verify_adopted_prefixes())
         contents = {key: text for key, text in masked(twin.store.db, sid, copy_run).items() if key[0] != 'execution'}
         keys = {key: copy.deepcopy(twin.record.get(key)) for key in TWIN_RECORD_KEYS}
         context = context_facts(context_report(twin.store, twin.record, twin.session.delivery))
@@ -2043,7 +2051,7 @@ def write_between(client, base, state, binding, planned, writer):
               what='the ACP task update projected')
         return update
     closed = client.call('antigravity', operation='close', execution_id=state['execution_id'], force=True,
-                         authority='the close route of the scratch-host writer test')
+                         decider={'kind': 'dan', 'ref': 'scratch-host writer test'})
     assert closed['closed'] is True, closed
     return None
 

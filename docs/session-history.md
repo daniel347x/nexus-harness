@@ -199,6 +199,13 @@ run folders. Host database and OpenCode legacy-copy sizes are not measured.
 
 The single `history_trim.plan` rule reports the first failing rule, in this order:
 
+Every plan and deletion recheck first requires readable
+`Room.active_session_references()` coverage and the host's open-escalation health
+fields. Referenced sessions and sessions with open escalations stay. An unreadable
+Room or escalation state holds the work rather than treating it as an empty set.
+The 15-minute host pruner shares these gates. Both planners retain the
+`first_launched_at` age floor even when recorded activity is older or absent.
+
 1. **R1:** a conversation of no program (a fork, a Manager-direct quick worker,
    an old standing agent, an old Manager) goes once ended and idle at least
    `trim_freestanding_days` (7), judged by its tree's root. `freestanding_keeps`

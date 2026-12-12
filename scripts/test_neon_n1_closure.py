@@ -251,9 +251,10 @@ async def maintain(host, *uids, passes=PASSES, until=None):
 
 
 def make_host(tmp_path):
-    host = host_in(tmp_path, 'inline')
-    assert host.projector is None  # inline: the core's own maintenance runs every slice
-    return host
+    """A scratch Host for the closure proofs: inline row_sets projection is retired, so the Host runs its file rows
+    mode; closure/retirement is a Neon-record fact and runs in maintain_working_store's shared slice regardless of
+    whether the Projector child is serving."""
+    return host_in(tmp_path, 'file')
 
 
 def closed_execution(host, generation=2):
@@ -517,27 +518,30 @@ def test_coverage_is_written_in_the_same_transaction_as_the_first_delete(tmp_pat
     generation: when that write fails, the delete rolls back with it, so no row is ever gone without its coverage."""
     host = make_host(tmp_path)
     fired = []
-    original = Store._agy_write
+    original = Store._agy_write_batch
 
-    def failing(self, kind, host_uuid, key, text, facts):
-        if kind == 'execution' and host_uuid == UID and '"retired"' in text:
-            fired.append(key)
-            raise OSError('fixture: the coverage write fails')
-        return original(self, kind, host_uuid, key, text, facts)
+    def failing(self, items):
+        from claude_headless import host_enums
+        for item in items:
+            item = item if isinstance(item, host_enums.AgyEncodedPut) else host_enums.AgyEncodedPut(*item)
+            if item.kind == 'execution' and item.host_uuid == UID and '"retired"' in item.text:
+                fired.append(item.key)
+                raise OSError('fixture: the coverage write fails')
+        return original(self, items)
 
     async def scenario():
         neon = closed_execution(host)
         await publish(host, UID)
         rows_before = neon.rows()
-        monkeypatch.setattr(Store, '_agy_write', failing)
+        monkeypatch.setattr(Store, '_agy_write_batch', failing)
         try:
             for _ in range(PASSES):
                 await host.maintain_working_store()  # its own error answer is expected here
                 if fired:
                     break
         finally:
-            monkeypatch.setattr(Store, '_agy_write', original)
-        assert fired, 'the coverage was not written through the record writer (Store._agy_write) in any pass'
+            monkeypatch.setattr(Store, '_agy_write_batch', original)
+        assert fired, 'the coverage was not written through the record writer (Store._agy_write_batch) in any pass'
         assert neon.rows() == rows_before, 'rows of the generation went in a transaction whose coverage failed'
         assert 'retired' not in neon.stored()
 
