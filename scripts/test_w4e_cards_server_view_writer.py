@@ -65,7 +65,7 @@ class _Cards:
         folder.mkdir(parents=True, exist_ok=True)
         self.reads = 0
 
-    def all(self):
+    def all(self, cores=None, *, room=None):
         self.reads += 1
         return {}
 
@@ -283,9 +283,11 @@ def test_snapshot_builder_incremental_changes_zero_heartbeat_churn_and_reset(tmp
         assert len(changed_events(world)) == churn_before, (
             "healthy heartbeats and unrelated desk/mark commits emitted program.changed")
         assert spy.changes, "the builder never polled Room.changes"
+        expected_kinds = tuple(dict.fromkeys((*engine.room.PROGRAM_CARD_EVENT_KINDS,
+                                              "prog.card_changed", "prog.owed_changed", "prog.report_changed")))
         for _, kwargs in spy.changes:
-            assert tuple(kwargs.get("kinds") or ()) == tuple(engine.room.PROGRAM_CARD_EVENT_KINDS), (
-                "SnapshotBuilder must follow exactly engine.room.PROGRAM_CARD_EVENT_KINDS")
+            assert tuple(kwargs.get("kinds") or ()) == expected_kinds, (
+                "SnapshotBuilder must follow the canonical program kinds plus the typed card/owed/report facts")
         assert _titles(builder, cores) == baseline
 
         # (b) One program mutates (Dan's pause record): one program.changed, then ONLY that handle is re-read.

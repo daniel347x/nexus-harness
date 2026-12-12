@@ -282,14 +282,22 @@ def test_wo4_snapshot_builder_and_pauses_propagate_prog_migration_pending(tmp_pa
 
         # The incremental chunk path first: one migrated build, then a changed program while the gate is closed.
         builder = pane_program_cards.SnapshotBuilder(cards, pins, evidence)
-        built = builder._programs()
+
+        def lap_programs(target):
+            room = pane_room.open_room()
+            try:
+                return target._programs(pane_room.store_identity(), room)
+            finally:
+                pane_room.close_room(room)
+
+        built = lap_programs(builder)
         assert built is not None and world.handles[0][4:-1] in built
         assert builder._programs_cache is not None
         world.event("prog.record_changed", program=world.handles[0])
         with world.store.write("prog") as tx:
             tx.execute("DELETE FROM prog_meta WHERE key = ?", (MIGRATED_KEY,))
         with pytest.raises(ProgNotMigrated):
-            builder._programs()
+            lap_programs(builder)
         assert builder._programs_cache is None, (
             "WO-4: a pending-migration answer must never leave an empty program cache")
         assert builder._room is None
@@ -299,7 +307,7 @@ def test_wo4_snapshot_builder_and_pauses_propagate_prog_migration_pending(tmp_pa
         assert answer["ok"] is False and answer["error"]["code"] == "prog_migration_pending", answer
         fresh = pane_program_cards.SnapshotBuilder(cards, pins, evidence)
         with pytest.raises(ProgNotMigrated):
-            fresh._programs()
+            lap_programs(fresh)
         assert fresh._programs_cache is None
         with pytest.raises(ProgNotMigrated):
             pane_program_cards.room_programs()

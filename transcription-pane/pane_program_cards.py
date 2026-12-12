@@ -14,9 +14,10 @@ import uuid
 import oc_seal_ledger
 import pane_room
 from engine.prog import ProgRecords
+from engine.prog.cards import CardsStore
 from engine.room import PROGRAM_CARD_EVENT_KINDS
 from engine.store import ProgNotMigrated, Store
-from program_cards import GROUPS, QUIET_GRACE, core_of, group
+from program_cards import GROUPS, QUIET_GRACE, core_of, group, room_items, typed_card
 
 PAUSE_FIELDS = ('since', 'by', 'via', 'why', 'underlying')   # the cards answer's pauses block (U03 2UPBBM §6.8)
 _CARD_FILE = re.compile(r'[A-Z0-9]{6}\.json')
@@ -24,6 +25,9 @@ _UNMARKED = object()
 # Room.programs rebuilds the canonical program views for every page it answers, so the drain asks for the whole
 # listing in one page (2,000 programs; a store larger than that still pages, and correctness never depends on it).
 _DRAIN_PAGE = 2000
+# One explicit "every row" limit for the typed card/report batch: Room's 20-row default must never
+# silently drop a requested core or its reports, and no arbitrary display ceiling is added here.
+_ALL_ROWS = 2**63 - 1
 _REMOTE_FS = frozenset({'9p', 'drvfs', 'cifs', 'fuse.drvfs'})
 _fs_type_lock = threading.Lock()
 _fs_type_cache: dict[int, str] = {}
@@ -97,12 +101,26 @@ def _cards_mark(cards):
     return (dir_stamp, tuple(files))
 
 
-def _pins_mark(pins):
-    """Cheap change mark for a SessionPins store, or _UNMARKED for an in-memory stub."""
+def _pins_state(pins):
+    """(witness, entries) for the star store: its typed mark revision and one read, or a file stamp.
+
+    W5-A moved stars into the engine mark store, so the old JSON file no longer moves. A default
+    SessionPins exposes snapshot()'s paired revision and entries (one read under its lock); an
+    injected stub keeps the cheap path/stat witness and is read through all(). A star store that
+    cannot be read is _UNMARKED: unknown, never a stale cache."""
+    snapshot = getattr(pins, 'snapshot', None)
+    if (callable(snapshot)
+            and _is_default_fn(getattr(type(pins), 'snapshot', None), 'oc_pins', 'SessionPins.snapshot')):
+        try:
+            shot = snapshot()
+        except Exception:  # noqa: BLE001 — unreadable stars: the mark is unknown
+            return _UNMARKED, None
+        if isinstance(shot, dict) and shot.get('revision') is not None:
+            return (id(pins), shot.get('path'), str(shot['revision'])), shot.get('pins')
     path = getattr(pins, 'path', None)
     if path is None:
-        return _UNMARKED
-    return (id(pins), str(path), _file_stamp(path))
+        return _UNMARKED, None
+    return (id(pins), str(path), _file_stamp(path)), None
 
 
 def _evidence_rows_mark(evidence):
@@ -129,11 +147,18 @@ def _is_default_fn(fn, module, qualname):
 
 
 def require_prog_migrated(store=None):
-    """Fail closed (ProgNotMigrated) until prog_meta['records_migrated_at'] is set; strictly read-only."""
+    """Fail closed (ProgNotMigrated) until both typed gates are stamped: the program records and the cards.
+
+    Strictly read-only. The card routes read authored cards, Owed and reports from the typed tables, so
+    an unstamped ``prog_cards_meta['migrated_at']`` is the same fail-closed answer as an unstamped
+    ``prog_meta['records_migrated_at']`` (HTTP 503 before any card is served)."""
     if store is not None:
-        return ProgRecords.require_migrated(store)
+        ProgRecords.require_migrated(store)
+        CardsStore.require_migrated(store)
+        return
     with Store.reader() as reader:
-        return ProgRecords.require_migrated(reader)
+        ProgRecords.require_migrated(reader)
+        CardsStore.require_migrated(reader)
 
 
 def _ledger_mark(evidence):
@@ -394,19 +419,28 @@ def _normalize_seals(seals):
     return _freeze(seals), _freeze(queue_entries)
 
 
+_CARD_FOLLOWER_EVENT_KINDS = ('prog.card_changed', 'prog.owed_changed', 'prog.report_changed')
+
+
 def _program_card_event_kinds() -> tuple[str, ...]:
-    """The canonical program-card event kinds this store actually journals; never defined here."""
+    """The canonical program-card event kinds this store journals, including the typed card facts.
+
+    ``engine.room.PROGRAM_CARD_EVENT_KINDS`` never defines them here; the App's follower adds the
+    card, Owed and report facts ProgramCards.all reads (a typed card write must refresh the cards
+    projection exactly as a prog_records write does), filtered to the kinds this store knows."""
     from engine import store as engine_store
-    return tuple(kind for kind in PROGRAM_CARD_EVENT_KINDS if kind in engine_store.EVENT_KINDS)
+    return tuple(kind for kind in dict.fromkeys((*PROGRAM_CARD_EVENT_KINDS, *_CARD_FOLLOWER_EVENT_KINDS))
+                 if kind in engine_store.EVENT_KINDS)
 
 
 def _room_program_item(item):
-    """Normalize one Room.programs item into the four facts the cards projection reads."""
+    """Normalize one Room.programs item into the facts the cards projection reads."""
     return {'turn_live': item.get('turn_live') if isinstance(item.get('turn_live'), bool) else None,
             'quiet_since': item.get('quiet_since') if type(item.get('quiet_since')) in (int, float) else None,
             'pause': item.get('pause') if isinstance(item.get('pause'), dict) else None,
             'lifecycle': item.get('lifecycle') if isinstance(item.get('lifecycle'), dict) else None,
-            'name': item.get('name'), 'kind': item.get('kind')}
+            'name': item.get('name'), 'kind': item.get('kind'),
+            'status': item.get('status') if isinstance(item.get('status'), str) else None}
 
 
 def _core_of_handle(handle):
@@ -501,7 +535,7 @@ class Snapshot:
 #   id=opc-pane@pane_program_cards.snapshot,
 #   slice_labels=opc-programs,opc-host-callers,opc-room-api,opc-cards-reports,
 #   kind=ast,
-#   comment=The builder joins canonical Room program work pause and lifecycle with local cards pins seals and queue; Room names and kinds fill only missing authored display fields. Reuse cached inputs unchanged core witnesses and quiet-grace deadlines; resident process presence never proves work and HTTP requests never build snapshots.,
+#   comment=The builder joins canonical Room program work pause and lifecycle with typed room cards pins seals and queue; Room names and kinds fill only missing authored display fields. Reuse cached inputs unchanged core witnesses and quiet-grace deadlines; resident process presence never proves work and HTTP requests never build snapshots.,
 # ]
 def snapshot(cards, pins, evidence, *, pauses=None, seals=None, previous=None, programs=None,
              _stored=None, _stars=None, _ledger=None, _programs=None, _seals_norm=None):
@@ -548,14 +582,27 @@ def snapshot(cards, pins, evidence, *, pauses=None, seals=None, previous=None, p
         quiet_since = answer.get('quiet_since') if type(answer.get('quiet_since')) in (int, float) else None
         room_life = answer.get('lifecycle') if isinstance(answer.get('lifecycle'), (dict, MappingProxyType)) else None
         room_pause = answer.get('pause') if isinstance(answer.get('pause'), (dict, MappingProxyType)) else None
+        card_plain = _plain(card) if card is not None else {}
         if room_life is not None:
             life = _plain(room_life)
+            # The passive request is Card-typed truth. Room.programs' canonical lifecycle may still echo
+            # the old Card mirror's request, so only the typed Card Seal part (with the typed ledger line)
+            # decides `seal_requested`; the canonical sealed outcome, seal and clocks are preserved.
+            # When the typed ledger has no line but Room's canonical pointer already proves the seal, that
+            # outcome is the seal fact rules.lifecycle reads, so its fulfillment rule is reused, never
+            # duplicated here.
+            line = _plain(ledger.get(identity)) if ledger.get(identity) is not None else None
+            if line is None and life.get('sealed'):
+                sealed_at = life.get('sealed_at')
+                line = {'sealed_at': sealed_at * 1000 if isinstance(sealed_at, (int, float)) else None,
+                        'seal': life.get('seal'), 'state': 'sealed',
+                        'outcome': 'stopped' if life.get('sealed') == 'stopped' else None}
+            typed_life = rules.lifecycle(line, request=card_plain.get('seal_request'))
+            life['seal_requested'] = typed_life.get('seal_requested')
         elif wired:
             life = None
         else:
-            seal = ledger.get(identity)
-            seal_plain = _plain(seal) if seal is not None else None
-            card_plain = _plain(card) if card is not None else {}
+            seal_plain = _plain(ledger.get(identity)) if ledger.get(identity) is not None else None
             life = rules.lifecycle(seal_plain, request=card_plain.get('seal_request'))
         sealed = life.get('sealed') if isinstance(life, dict) else life
         crossed = quiet_since is not None and now - quiet_since >= QUIET_GRACE
@@ -566,17 +613,31 @@ def snapshot(cards, pins, evidence, *, pauses=None, seals=None, previous=None, p
         pause_plain = _plain(room_pause) if room_pause is not None else (
             _plain(pauses.get(identity)) if not wired and pauses.get(identity) is not None else None)
         room_fallback = (answer.get('name'), answer.get('kind'))
-        witness = _freeze((card, entry, live, quiet_since, sealed, pause_plain, crossed, room_fallback))
+        room_status = answer.get('status') if isinstance(answer.get('status'), str) else None
+        # The whole lifecycle is an input: a seal followed by a reopen fulfills an unchanged Card
+        # request while `sealed` stays None, so `seal_requested` must move the witness by itself.
+        witness = _freeze((card, entry, live, quiet_since, life, pause_plain, crossed, room_fallback, room_status))
         witnesses[identity] = witness
         if previous is not None and previous.witnesses.get(identity) == witness:
             programs[identity] = previous.programs[identity]
             continue
-        card_plain = _plain(card) if card is not None else {}
         mark = (entry or {}).get('mark')
-        key, reason = group(card_plain or None, live=live, quiet_since=quiet_since, sealed=life, mark=mark,
+        group_card = card_plain
+        if (card_plain and card_plain.get('kind') == 'quick' and card_plain.get('result') is None
+                and not card_plain.get('state_seen') and room_status == 'done'):
+            # A typed quick card no longer carries the mirror's observed quick_state. The canonical Room
+            # program status is the one typed answer that this old grouping rule may read: a program
+            # Program Core already reads done, with no Result, falls to unjudged instead of running/stuck.
+            group_card = {**card_plain, 'state_seen': {'value': 'done', 'question': None, 'at': None}}
+        key, reason = group(group_card or None, live=live, quiet_since=quiet_since, sealed=life, mark=mark,
                             pause=pause_plain)
+        # A typed card's placeholder title is its core; the canonical Room program name is then the
+        # display name, so a card-authored title still wins when one exists.
+        title = card_plain.get('title')
+        if title in (None, '', identity):
+            title = room_fallback[0] or identity
         programs[identity] = _freeze({
-            'core': identity, 'title': card_plain.get('title') or room_fallback[0] or identity,
+            'core': identity, 'title': title,
             'kind': card_plain.get('kind') or room_fallback[1], 'group': key, 'reason': reason, 'live': live,
             'sealed': sealed is not None, 'seal_outcome': sealed,
             'sealed_at': (seal or {}).get('sealed_at') if sealed else None,
@@ -603,7 +664,7 @@ def snapshot(cards, pins, evidence, *, pauses=None, seals=None, previous=None, p
 #   id=opc-pane@SnapshotBuilder,
 #   slice_labels=opc-programs,opc-host-callers,opc-room-api,opc-cards-reports,
 #   kind=ast,
-#   comment=One builder joins change-marked local cards pins seals and canonical Room program projections including missing display names and kinds. The production program reader is one read-only pane_room follower driven by Room.changes(kinds=engine.room.PROGRAM_CARD_EVENT_KINDS) that closes its Room reader at the end of every lap (zero idle FDs so SQLite POSIX pUnused drains and WAL checkpoints advance): a cold start, a store_identity change or a retention reset performs one fast meta_program_summaries drain, while an idle lap makes zero Room.programs and zero seal-ledger/queue SQLite reads (prog.sealed, prog.reopened, prog.seal_request_changed and prog.record_changed/prog.wait_changed advance their Room-event witnesses) and a changed program refreshes only its own handles, skipping full snapshot rebuilds when projected card fields did not move. Publish one immutable revision for every tab; canonical pause and lifecycle never come from private tables and unchanged inputs retain quiet-grace memoization and request-thread separation. Room's prog_migration_pending envelope raises ProgNotMigrated (never an empty program cache).,
+#   comment=Publish immutable Card snapshots from one read-only Room per lap shared with typed Card Owed and report batches; follow program and typed card events with quiet-grace memoization, preserve passive Seal and canonical pause policies, and close every reader. Store loss clears Card and program facts to unknown while retaining only previously published star membership, never JSON truth or an idle SQLite descriptor.,
 # ]
 class SnapshotBuilder:
     """The sole snapshot writer; HTTP readers take a pointer and copy at most 100 cores."""
@@ -686,21 +747,21 @@ class SnapshotBuilder:
             self.thread.join(5)
         self._reset_room()
 
-    def _programs(self):
+    def _programs(self, cid, room):
         """Room.programs' frozen answer for this lap; None when no reader is wired (not empty).
 
         The production reader is an incremental Room.changes follower on this builder thread: one
         anchored full drain on cold start, store_identity change or retention reset, and exactly
         the changed handles refreshed on program events. An empty event lap makes zero
-        Room.programs calls; every failure answers an empty, fail-closed program cache."""
+        Room.programs calls; every failure answers an empty, fail-closed program cache. The lap's
+        one read-only Room is opened and closed by ``_lap``: zero idle descriptors survive a lap."""
         if self.programs is None:
             return None
         if self.programs is not _DEFAULT_ROOM_PROGRAMS:
             raw = self.programs() if callable(self.programs) else self.programs
             return raw if isinstance(raw, MappingProxyType) else MappingProxyType(
                 {core: _freeze(value) for core, value in (raw or {}).items()})
-        cid = pane_room.store_identity()
-        if cid is None:
+        if cid is None or room is None:
             # No store file: never serve a previously cached answer; publish the empty truth.
             lost = self._room_store_id is not None or bool(self._programs_cache)
             self._reset_room()
@@ -708,16 +769,9 @@ class SnapshotBuilder:
                 self._room_generation += 1
             self._programs_cache = {}
             return MappingProxyType(self._programs_cache)
-        room = None
         try:
             if self._room_store_id != cid:
                 self._reset_room()
-            room = pane_room.open_room()
-            if room is None:
-                self._reset_room()
-                self._programs_cache = {}
-                self._room_generation += 1
-                return MappingProxyType(self._programs_cache)
             self._room_store_id = cid
             kinds = _program_card_event_kinds()
             if self._room_cursor is None or self._programs_cache is None:
@@ -767,7 +821,8 @@ class SnapshotBuilder:
                         self._seal_queue_events_seen += 1
                     elif ev_kind in ('prog.sealed', 'prog.reopened'):
                         self._seal_ledger_events_seen += 1
-                    elif ev_kind in ('prog.record_changed', 'prog.wait_changed'):
+                    elif ev_kind in ('prog.record_changed', 'prog.wait_changed',
+                                     'prog.card_changed', 'prog.owed_changed', 'prog.report_changed'):
                         self._card_record_events_seen += 1
                 if ev_ans.get('has_more'):
                     nxt = ev_ans.get('next_cursor')
@@ -802,129 +857,150 @@ class SnapshotBuilder:
             raise
         except pane_room.ROOM_READ_ERRORS:
             return self._fail_room()
-        finally:
-            pane_room.close_room(room)
 
     def _lap(self):
-        """Run one lap: skip full reads and reprojection when every tracked mark and quiet deadline stands."""
+        """Use one read-only Room per lap; store loss clears Card facts without losing cached star membership."""
         previous = self._current
         cards_mark = _cards_mark(self.cards)
-        pins_mark = _pins_mark(self.pins)
+        pins_mark, pins_now = _pins_state(self.pins)
         rows_mark = _evidence_rows_mark(self.evidence)
         ledger_mark = _ledger_mark(self.evidence)
         custom_programs = self.programs is not None and self.programs is not _DEFAULT_ROOM_PROGRAMS
         seal_events_before = (self._seal_queue_events_seen, self._seal_ledger_events_seen)
-        programs_now = self._programs()
-        if custom_programs:
-            programs_dirty = (programs_now is not None
-                              and (not self._built_once or programs_now != self._programs_cache))
-        else:
-            programs_dirty = (programs_now is not None
-                              and (not self._built_once or self._room_generation != self._room_generation_seen))
-        seals_forced = (self._seal_queue_events_seen, self._seal_ledger_events_seen) != seal_events_before
-        if not custom_programs and self._room_events_ready and self._default_ledger:
-            ledger_mark = ('room', self._room_store_id, self._seal_ledger_events_seen)
-
-        cards_dirty = (not self._built_once
-                       or self._card_record_events_seen != self._card_record_events_built
-                       or cards_mark is _UNMARKED or cards_mark != self._cards_mark)
-        pins_dirty = (not self._built_once or pins_mark is _UNMARKED or pins_mark != self._pins_mark)
-        rows_dirty = (not self._built_once or rows_mark is _UNMARKED or not _same_rows_mark(rows_mark, self._rows_mark))
-        ledger_dirty = (not self._built_once or ledger_mark is _UNMARKED or ledger_mark != self._ledger_mark)
-
-        _builder_ctx.active = True
-        _builder_ctx.room_seals_witness = (
-            (self._room_store_id, self._seal_ledger_events_seen, self._seal_queue_events_seen)
-            if (not custom_programs and self._room_events_ready) else None
-        )
+        # One read-only Room per lap, shared by the program follower and ProgramCards.all's typed
+        # card/Owed/report batch, and closed in the outer finally: zero idle descriptors between laps.
+        cid = pane_room.store_identity()
+        room = pane_room.open_room() if cid is not None else None
         try:
-            seals_raw = self.seals() if self.seals else None
-            if isinstance(seals_raw, dict) and seals_raw.get('_cached_seals'):
-                seals_token = seals_raw['token']
-                seals_dirty = seals_forced or (not self._built_once or seals_token != self._seals_token)
-                seals_norm = self._seals_norm_cache if not seals_dirty else _normalize_seals(seals_raw)
+            programs_now = self._programs(cid, room)
+            if custom_programs:
+                programs_dirty = (programs_now is not None
+                                  and (not self._built_once or programs_now != self._programs_cache))
             else:
-                seals_token = None
-                seals_norm = _normalize_seals(seals_raw)
-                seals_dirty = seals_forced or (not self._built_once or seals_norm != self._seals_norm_cache)
+                programs_dirty = (programs_now is not None
+                                  and (not self._built_once or self._room_generation != self._room_generation_seen))
+            seals_forced = (self._seal_queue_events_seen, self._seal_ledger_events_seen) != seal_events_before
+            if not custom_programs and self._room_events_ready and self._default_ledger:
+                ledger_mark = ('room', self._room_store_id, self._seal_ledger_events_seen)
 
-            quiet_crossed = (previous.next_quiet_crossing is not None
-                             and time.time() >= previous.next_quiet_crossing)
+            cards_dirty = (not self._built_once
+                           or (room is None and bool(self._cards_cache))
+                           or self._card_record_events_seen != self._card_record_events_built
+                           or cards_mark is _UNMARKED or cards_mark != self._cards_mark)
+            pins_dirty = (not self._built_once or pins_mark is _UNMARKED or pins_mark != self._pins_mark)
+            rows_dirty = (not self._built_once or rows_mark is _UNMARKED or not _same_rows_mark(rows_mark, self._rows_mark))
+            ledger_dirty = (not self._built_once or ledger_mark is _UNMARKED or ledger_mark != self._ledger_mark)
 
-            # Room.programs is an input of its own: an idle lap that changed nothing returns at once.
-            inputs_moved = (cards_dirty or pins_dirty or rows_dirty or ledger_dirty or seals_dirty
-                            or programs_dirty)
-            if not inputs_moved and not quiet_crossed:
-                if self.programs is not None:
-                    return  # The same canonical program input already carries every pause.
-                if callable(self._pauses_fn):
-                    pauses_val = self._pauses_fn(self._pauses_cores or set()) or {}
+            _builder_ctx.active = True
+            _builder_ctx.room_seals_witness = (
+                (self._room_store_id, self._seal_ledger_events_seen, self._seal_queue_events_seen)
+                if (not custom_programs and self._room_events_ready) else None
+            )
+            try:
+                seals_raw = self.seals() if self.seals else None
+                if isinstance(seals_raw, dict) and seals_raw.get('_cached_seals'):
+                    seals_token = seals_raw['token']
+                    seals_dirty = seals_forced or (not self._built_once or seals_token != self._seals_token)
+                    seals_norm = self._seals_norm_cache if not seals_dirty else _normalize_seals(seals_raw)
                 else:
-                    pauses_val = self._pauses_fn or {}
-                pauses_frozen = pauses_val if isinstance(pauses_val, MappingProxyType) else _freeze(pauses_val)
-                if pauses_frozen == self._pauses_cache:
-                    return
-                # Pauses changed alone; fall through to reproject with cached other inputs.
-                self._pauses_cache = pauses_frozen
-                pauses_arg = pauses_frozen
-            else:
-                pauses_arg = self._pauses_fn
+                    seals_token = None
+                    seals_norm = _normalize_seals(seals_raw)
+                    seals_dirty = seals_forced or (not self._built_once or seals_norm != self._seals_norm_cache)
 
-            if cards_dirty:
-                raw_cards = self.cards.all()
-                self._cards_cache = {k: _freeze(v) for k, v in raw_cards.items()}
-                self._cards_mark = cards_mark
-                self._card_record_events_built = self._card_record_events_seen
-            if pins_dirty:
-                raw_pins = self.pins.all()
-                self._pins_cache = {k: _freeze(v) for k, v in raw_pins.items()}
-                self._pins_mark = pins_mark
-            if rows_dirty:
-                self._cores_cache = evidence_cores(self.evidence.snapshot())
-                self._rows_mark = rows_mark
-            if ledger_dirty:
-                raw_ledger = self.evidence.ledger()
-                self._ledger_cache = {k: _freeze(v) for k, v in raw_ledger.items()}
-                self._ledger_mark = ledger_mark
-            if seals_dirty:
-                self._seals_token = seals_token
-                self._seals_norm_cache = seals_norm
-            if programs_dirty:
-                if custom_programs:
-                    self._programs_cache = programs_now
-                self._room_generation_seen = self._room_generation
+                quiet_crossed = (previous.next_quiet_crossing is not None
+                                 and time.time() >= previous.next_quiet_crossing)
 
-            if inputs_moved or quiet_crossed:
-                cores = (set(self._cards_cache) | set(self._cores_cache) | set(self._ledger_cache)
-                         | set(self._seals_norm_cache[0].get('sealed', ())))
-                cores.update(self._seals_norm_cache[0].get('reopened', ()))
-                cores.update(self._seals_norm_cache[1])
-                cores.update(k[len('program:'):] for k in self._pins_cache if k.startswith('program:'))
+                # Room.programs is an input of its own: an idle lap that changed nothing returns at once.
+                inputs_moved = (cards_dirty or pins_dirty or rows_dirty or ledger_dirty or seals_dirty
+                                or programs_dirty)
+                if not inputs_moved and not quiet_crossed:
+                    if self.programs is not None:
+                        return  # The same canonical program input already carries every pause.
+                    if callable(self._pauses_fn):
+                        pauses_val = self._pauses_fn(self._pauses_cores or set()) or {}
+                    else:
+                        pauses_val = self._pauses_fn or {}
+                    pauses_frozen = pauses_val if isinstance(pauses_val, MappingProxyType) else _freeze(pauses_val)
+                    if pauses_frozen == self._pauses_cache:
+                        return
+                    # Pauses changed alone; fall through to reproject with cached other inputs.
+                    self._pauses_cache = pauses_frozen
+                    pauses_arg = pauses_frozen
+                else:
+                    pauses_arg = self._pauses_fn
 
-                cores.update(self._programs_cache or ())
-                self._pauses_cores = cores
-                pauses_val = ({} if self.programs is not None else
-                              self._pauses_fn(cores) if callable(self._pauses_fn) else (self._pauses_fn or {}))
-                pauses_arg = pauses_val if isinstance(pauses_val, MappingProxyType) else _freeze(pauses_val)
-                self._pauses_cache = pauses_arg
+                if cards_dirty:
+                    # Typed truth only: one ProgramCards.all batch (Room.cards, Room.owed,
+                    # Room.reports and ProgRecords.card_locals_many) on this lap's own Room.
+                    # A store that cannot be read answers an empty card set, never stale JSON.
+                    raw_cards = self.cards.all(room=room) if room is not None else {}
+                    self._cards_cache = {k: _freeze(v) for k, v in raw_cards.items()}
+                    if room is not None:
+                        self._cards_mark = cards_mark
+                        self._card_record_events_built = self._card_record_events_seen
+                if pins_dirty:
+                    if pins_now is not None:
+                        raw_pins = pins_now
+                    elif (room is None and pins_mark is _UNMARKED
+                          and _is_default_fn(getattr(type(self.pins), 'snapshot', None),
+                                             'oc_pins', 'SessionPins.snapshot')):
+                        # A lost engine also makes its mark reader unavailable.
+                        # Keep only the already-published star membership while
+                        # clearing Card/program facts to unknown, never a JSON
+                        # fallback or a fabricated fresh mark answer.
+                        raw_pins = self._pins_cache or {}
+                    else:
+                        raw_pins = self.pins.all()
+                    self._pins_cache = {k: _freeze(v) for k, v in raw_pins.items()}
+                    self._pins_mark = pins_mark
+                if rows_dirty:
+                    self._cores_cache = evidence_cores(self.evidence.snapshot())
+                    self._rows_mark = rows_mark
+                if ledger_dirty:
+                    raw_ledger = self.evidence.ledger()
+                    self._ledger_cache = {k: _freeze(v) for k, v in raw_ledger.items()}
+                    self._ledger_mark = ledger_mark
+                if seals_dirty:
+                    self._seals_token = seals_token
+                    self._seals_norm_cache = seals_norm
+                if programs_dirty:
+                    if custom_programs:
+                        self._programs_cache = programs_now
+                    self._room_generation_seen = self._room_generation
 
-            built = snapshot(self.cards, self.pins, self.evidence, pauses=pauses_arg,
-                             previous=previous, _stored=self._cards_cache, _stars=self._pins_cache,
-                             _ledger=self._ledger_cache,
-                             _programs=self._programs_cache if self.programs is not None else None,
-                             _seals_norm=self._seals_norm_cache)
+                if inputs_moved or quiet_crossed:
+                    cores = (set(self._cards_cache) | set(self._cores_cache) | set(self._ledger_cache)
+                             | set(self._seals_norm_cache[0].get('sealed', ())))
+                    cores.update(self._seals_norm_cache[0].get('reopened', ()))
+                    cores.update(self._seals_norm_cache[1])
+                    cores.update(k[len('program:'):] for k in self._pins_cache if k.startswith('program:'))
+
+                    cores.update(self._programs_cache or ())
+                    self._pauses_cores = cores
+                    pauses_val = ({} if self.programs is not None else
+                                  self._pauses_fn(cores) if callable(self._pauses_fn) else (self._pauses_fn or {}))
+                    pauses_arg = pauses_val if isinstance(pauses_val, MappingProxyType) else _freeze(pauses_val)
+                    self._pauses_cache = pauses_arg
+
+                built = snapshot(self.cards, self.pins, self.evidence, pauses=pauses_arg,
+                                 previous=previous, _stored=self._cards_cache, _stars=self._pins_cache,
+                                 _ledger=self._ledger_cache,
+                                 _programs=self._programs_cache if self.programs is not None else None,
+                                 _seals_norm=self._seals_norm_cache)
+            finally:
+                _builder_ctx.active = False
+                _builder_ctx.room_seals_witness = None
+
+            self._built_once = True
+            changed = previous is None or any(
+                getattr(previous, name) != getattr(built, name)
+                for name in ('cores', 'programs', 'card_cores', 'reports', 'pauses', 'seals', 'queue_entries'))
+            with self._condition:
+                self._current = built if changed else replace(built, as_of=previous.as_of)
+                if changed:
+                    self._seq += 1
         finally:
-            _builder_ctx.active = False
-            _builder_ctx.room_seals_witness = None
-
-        self._built_once = True
-        changed = previous is None or any(
-            getattr(previous, name) != getattr(built, name)
-            for name in ('cores', 'programs', 'card_cores', 'reports', 'pauses', 'seals', 'queue_entries'))
-        with self._condition:
-            self._current = built if changed else replace(built, as_of=previous.as_of)
-            if changed:
-                self._seq += 1
+            pane_room.close_room(room)
 
     def pauses(self, cores=None):
         """Pauses in force from the published Room program answer, for one set of cores or every program.
@@ -1015,34 +1091,44 @@ class SnapshotBuilder:
 #   id=opc-pane@pane_program_cards.progress,
 #   slice_labels=opc-cards-reports,opc-programs,opc-pane,
 #   kind=ast,
-#   comment=Read selected programs' progress and report items from local ProgramCards; real ProgramCards takes a _read_raw fast path after one require_prog_migrated check to skip N+1 Store.reader opens.,
+#   comment=One batched read-only Room.cards question for every listed core plus one batched Room.reports read, projected with typed_card; both progress(cores) and progress(cards, cores) share this typed path with no per-core ProgramCards.load, no N+1 Store.reader open and no JSON or prose fallback.,
 # ]
-def progress(cards, cores):
-    """Read the listed programs' progress and report items together from the stat-keyed local store.
+def progress(cards, cores=None):
+    """Read the listed programs' progress lines and report items in one typed batch.
 
-    ``progress`` and ``reports`` live strictly in the stat-cached Workflowy card JSON (never in prog_records'
-    local-only keys), so a real ProgramCards skips N+1 Store.reader() opens per core after one migration check."""
-    lines, reports = {}, {}
-    use_raw = (cores and _is_default_fn(getattr(type(cards), 'load', None), 'program_cards', 'ProgramCards.load')
-               and callable(getattr(cards, '_read_raw', None)))
-    if use_raw:
-        from program_cards import display_card
-        require_prog_migrated()
-        for core in cores:
-            raw = cards._read_raw(core)
-            card = display_card(raw) if raw is not None else None
-            if card and card.get('progress'):
-                lines[core] = card['progress']
-            if card and card.get('reports'):
-                reports[core] = card['reports']['items']
-        return {'schemaVersion': 1, 'as_of': time.time(), 'progress': lines, 'reports': reports}
-    for core in cores:
-        card = cards.load(core)
-        if card and card.get('progress'):
-            lines[core] = card['progress']
-        if card and card.get('reports'):
-            reports[core] = card['reports']['items']
-    return {'schemaVersion': 1, 'as_of': time.time(), 'progress': lines, 'reports': reports}
+    ``progress(cores)`` (the App acceptance shape) and ``progress(cards, cores)`` (the server's call)
+    are one implementation: Room.cards selects every requested core with an explicit limit sized for
+    the whole set, Room.reports answers the reports in one page, and typed_card projects the flat
+    rows. The ``cards`` argument is only the caller's existing handle; the typed Room is the truth,
+    so no per-core ProgramCards.load and no JSON card cache is read."""
+    if cores is None:
+        cores = cards
+    wanted = list(dict.fromkeys(core_of(core) for core in (cores or ())))
+    answer = {'schemaVersion': 1, 'as_of': time.time(), 'progress': {}, 'reports': {}}
+    if not wanted:
+        return answer
+    room = pane_room.open_room()
+    if room is None:
+        # No readable engine store: fail closed with the store's own error, never an empty cache.
+        from engine.room import Room
+        room = Room.open()
+    try:
+        CardsStore.require_migrated(room.store)
+        handles = [f'[ap:{core}]' for core in wanted]
+        rows = room_items(room.cards(programs=handles, limit=max(1, len(handles))))
+        reports = {}
+        for item in room_items(room.reports(include_briefs=True, limit=_ALL_ROWS)):
+            reports.setdefault(item.get('home_program'), []).append(item)
+        for row in rows:
+            core = core_of(row['program'])
+            card = typed_card(row, owed=[], reports=reports.get(row['program'], []))
+            if card.get('progress'):
+                answer['progress'][core] = card['progress']
+            if card.get('reports'):
+                answer['reports'][core] = card['reports']['items']
+    finally:
+        pane_room.close_room(room)
+    return answer
 
 
 class FreshWorkflowy:
