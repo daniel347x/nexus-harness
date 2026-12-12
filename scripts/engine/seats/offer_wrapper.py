@@ -22,6 +22,11 @@ import tempfile
 import time
 
 SCRIPTS = Path(__file__).resolve().parents[2]
+# Run by path, Python puts this file's own directory (engine/seats) first on sys.path, where seats/queue.py
+# shadows the stdlib `queue` that concurrent.futures.thread imports: import the package from scripts/, never
+# from beside its own modules.
+_HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path[:] = [entry for entry in sys.path if os.path.abspath(entry or os.getcwd()) != _HERE]
 if str(SCRIPTS) not in sys.path:
     sys.path.insert(0, str(SCRIPTS))
 
