@@ -193,7 +193,7 @@ def test_at_t3_08_prog_cards_reports_rows_schemas_cas_and_disjointness():
 
     # ReportsStore: open/link/brief + CAS version
     rep = reports_store.open_report(
-        R1, title="Tail Pkt 3 Summary", home_program=P1, trigger_kind="program",
+        R1, title="Tail Pkt 3 Summary", home_program=P1, trigger_kind="stop",
         brief_text="Write the HTML summary", opened_by="conductor", now=T0,
     )
     assert rep["version"] == 1
