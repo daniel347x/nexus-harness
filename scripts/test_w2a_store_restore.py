@@ -754,7 +754,8 @@ def test_engine_restore_receipt_schema_appends_step_five_and_migrates_additively
     path = tmp_path / "schema" / FILE_NAME
     with Store.open(path) as store:
         assert store_module.ENGINE_SCHEMA[:4] == D1_ENGINE_SCHEMA
-        assert len(store_module.ENGINE_SCHEMA) == 5
+        # W2-A pinned Step 5 here; W4-E's Step 6 and W6-Engine-Typed's Steps 7-8 are appended after it, never edited.
+        assert len(store_module.ENGINE_SCHEMA) >= 5
         _require_receipt_table(store)
         info = {row["name"]: dict(row) for row in store.read("PRAGMA table_info(engine_restore_receipts)")}
         assert set(info) == {
@@ -797,15 +798,28 @@ def test_engine_restore_receipt_schema_appends_step_five_and_migrates_additively
         # path. This changes only a disposable DB, never the implementation.
         with store._own():
             store._run("DROP TABLE engine_restore_receipts")
+            # An old file's engine_once predates W6's Steps 7-8 (the typed columns and their trigger), so the fixture
+            # rebuilds it in its shipped Step-1 shape and keeps the row: the reopened store then appends Steps 5-8
+            # exactly as it does on a real old file, instead of re-adding columns that are already there.
+            store._run("ALTER TABLE engine_once RENAME TO engine_once_pre_w6")
+            store._run("CREATE TABLE engine_once(key TEXT PRIMARY KEY, intent TEXT NOT NULL, intent_at REAL NOT NULL, "
+                       "outcome TEXT, outcome_at REAL, evidence TEXT)")
+            store._run("INSERT INTO engine_once SELECT key, intent, intent_at, outcome, outcome_at, evidence "
+                       "FROM engine_once_pre_w6")
+            store._run("DROP TABLE engine_once_pre_w6")       # it still owns the old index names
+            store._run("CREATE INDEX engine_once_pending ON engine_once(intent_at) WHERE outcome IS NULL")
+            store._run("CREATE INDEX engine_once_outcome_at ON engine_once(outcome_at)")
             store._run("UPDATE engine_schema SET version=4 WHERE name='engine'")
     with Store.open(path) as upgraded:
         _require_receipt_table(upgraded)
-        assert upgraded.read("SELECT version FROM engine_schema WHERE name='engine'")[0][0] == 5
+        assert upgraded.read("SELECT version FROM engine_schema WHERE name='engine'")[0][0] == \
+            len(store_module.ENGINE_SCHEMA)
         assert upgraded.read("SELECT value FROM desk_p1_existing")[0][0] == "Retain this Desk row"
         assert [pending.key for pending in upgraded.intents_pending()] == ["fixture:old-intent"]
         assert _rows(upgraded, "engine_restore_receipts", "receipt_id") == []
     with Store.open(path) as again:
-        assert again.read("SELECT version FROM engine_schema WHERE name='engine'")[0][0] == 5
+        assert again.read("SELECT version FROM engine_schema WHERE name='engine'")[0][0] == \
+            len(store_module.ENGINE_SCHEMA)
         assert again.read("PRAGMA quick_check")[0][0] == "ok"
 
 

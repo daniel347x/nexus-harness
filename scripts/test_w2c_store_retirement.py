@@ -209,8 +209,9 @@ def test_drop_retired_tables_allowlist_and_authorizer_intact(tmp_path, monkeypat
         with store.write("msg") as tx:
             tx.execute("INSERT INTO msg_retirement_child VALUES (1,1)")
         before = snapshot(store)
-        with pytest.raises(StoreError, match="foreign.key|foreign_key"):
+        with pytest.raises((StoreError, sqlite3.IntegrityError)) as refused:   # the DROP itself may raise the FK
             drop(sorted(RETIRED), schema_names=["seats.deliveries", "sb.digest"])
+        assert "foreign" in str(refused.value).lower()
         assert snapshot(store) == before
         with store.write("msg") as tx:
             tx.execute("DELETE FROM msg_retirement_child")
