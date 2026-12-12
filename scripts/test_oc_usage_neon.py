@@ -1002,8 +1002,9 @@ def test_every_level_a_neon_seat_can_be_started_at_is_a_known_model():
     startable = {(entry["model"], entry["effort"]) for entry in registry.values()
                  if entry.get("backend") == "antigravity"}
     sys.path.append(str(repo / "transcription-pane"))
-    import claude_launch
-    startable |= {(model, effort) for model in claude_launch.AGY_MODELS for effort in claude_launch.AGY_EFFORTS}
+    import model_catalog
+    descriptor = model_catalog.antigravity_launch_descriptor()
+    startable |= {(model, effort) for model, spec in descriptor["models"].items() for effort in spec["efforts"]}
     unknown = {f"{model}-{effort}" for model, effort in startable} - neon.MODELS
     assert not unknown, f"Neon can be started at a level the usage accounting does not know: {sorted(unknown)}"
     assert startable  # the guard reads real definitions, never an empty set

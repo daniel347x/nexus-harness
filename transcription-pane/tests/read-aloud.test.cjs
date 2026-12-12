@@ -11,7 +11,10 @@ const { createHash } = require('node:crypto');
 const staticDir = path.join(__dirname, '..', 'static');
 const defaults = fs.readFileSync(path.join(staticDir, 'refine-defaults.js'), 'utf8');
 const core = fs.readFileSync(path.join(staticDir, 'refine-core.js'), 'utf8');
-const settings = fs.readFileSync(path.join(staticDir, 'refine-settings.js'), 'utf8');
+const catalog = JSON.parse(fs.readFileSync(path.join(__dirname, '../../config/models.json'), 'utf8'));
+const settings = '\nglobalThis.parent = { opcModelDescriptors: { state: { status: "ready", models: ' + JSON.stringify(catalog) + ' } } };\n'
+  + fs.readFileSync(path.join(staticDir, 'refine-settings.js'), 'utf8')
+  + '\nopcModelDescriptors.hydrate(' + JSON.stringify({ schema_version: 1, models: catalog }) + ');\n';
 const contextService = fs.readFileSync(path.join(staticDir, 'context-service.js'), 'utf8');
 const readAloud = fs.readFileSync(path.join(staticDir, 'read-aloud.js'), 'utf8');
 const SEPARATOR = '\n\n---\n\n';
@@ -547,7 +550,7 @@ test('a Read Aloud model override switches provider, model and that provider\'s 
     refine_think_level: 'high', refine_openrouter_models_list: '["anthropic/claude-opus-5.5","x-ai/grok-5"]' });
   const s = f.api.withChoice(f.api.ownSettings(), { provider: 'openrouter', model: 'x-ai/grok-5' });
   assert.deepEqual([s.provider, s.model, s.apiKey, s.thinking, s.outputTokens, s.readAloudModel],
-    ['openrouter', 'x-ai/grok-5', 'k-or', 'high', null, true]);
+    ['openrouter', 'x-ai/grok-5', 'k-or', 'high', catalog.refine.output_policies.default.default_tokens, true]);
   const first = f.api.withChoice(f.api.ownSettings(), { provider: 'openrouter', model: null });
   assert.equal(first.model, 'anthropic/claude-opus-5.5');           // provider only: the resolver's model
   assert.deepEqual(plain(f.api.refineModels('deepinfra')), ['zai-org/GLM-5.2']);
