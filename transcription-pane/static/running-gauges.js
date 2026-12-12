@@ -25,37 +25,36 @@ const opcRunningGauges = (() => {
   const finishedRequest = (id, end) => ({schemaVersion: C.SCHEMA, from: end - rangeOf(id)[2], to: end, bucket: gaugeBucket(rangeOf(id)[2]), gauges: true});
 
   // ---- one colour for every seat role
-  // The Tokens pane colours a seat-role split by rank in the view, so it has no colour of a role's own. These are its
-  // twelve palette colours pinned to the twelve roles that lead a thirty-day view (so the key never reshuffles), a shade of
-  // its own for every other role the ledger names, and the pane's own colour for what is missing (role unknown). A
-  // Conductor fork (the Conductor at work for one return) sits right after Conductor, in the key and in every stack, in a
-  // deeper shade of its blue: the two together are what "Conductor" meant before Conductors forked themselves.
-  const P = C.PALETTE;
-  const ROLE_COLORS = {Conductor: P[0], 'Conductor fork': '#2f6fc6', 'quick worker': P[1], implementer: P[2], helper: P[3], Manager: P[4], 'prompt author': P[5],
-    'fork / forklift': P[6], RECON: P[7], consolidator: P[8], 'findings auditor': P[9], 'spec author': P[10], adjudicator: P[11],
-    allocator: '#f08a5d', 'inbox agent': '#9be3de', 'test author': '#4fbf8b', 'step down implementer': '#b5ecc0', 'focused auditor': '#d2f28f',
-    'adjudicator / verdict': '#a6def2', 'piece checker': '#7fb8cc', 'consolidation auditor': '#bcc8ff', 'pre-pass / base': '#2fa99b',
-    'pre-pass fork': '#8fe3d8', 'test analyst': '#ffc59e', navigator: '#e07a3f', planner: '#c9a27e', 'prose worker': '#e6c3f7',
-    'readiness reader': '#f7b3e6', 'strictness pass': '#c76fb0', 'series author': '#f5d0ee'};
+  // The Tokens pane colours a seat-role split by rank in the view, so it has no colour of a role's own. The server's one
+  // table is stamp_rows.role_colors from the App metadata authority: its twelve palette colours pinned to the roles that lead a
+  // thirty-day view, so the key never reshuffles, a shade of its own for every other role the ledger names, and both the
+  // display label and the canonical seat-role id for every live colour. Read at call time; this file keeps no copy.
+  // A Conductor fork (the Conductor at work for one return) sits right after Conductor, in the key and in every stack, in
+  // a deeper shade of its blue: the two together are what "Conductor" meant before Conductors forked themselves.
+  const meta = () => (typeof globalThis.opcAppMetadata?.get === 'function' ? globalThis.opcAppMetadata.get() : globalThis.opcAppMetadata);
+  const roleColors = () => meta().stamp_rows.role_colors;
   const SPARE = ['#d98880', '#85c1e9', '#f7dc6f', '#82e0aa', '#bb8fce', '#f0b27a', '#76d7c4', '#f1948a'];   // a role named later: by its name, so it keeps its colour
-  const ROLE_ORDER = Object.keys(ROLE_COLORS);
   // @beacon[
   //   id=opc-pane@runningGauges.roleColor,
   //   slice_labels=opc-app-surface,opc-pane,
   //   kind=ast,
-  //   comment=Map a ledger seat role to its stack color using the hardcoded 30-entry ROLE_COLORS table and SPARE hash fallback; matchEntry reads server g.standing lanes directly.,
+  //   comment=Map a ledger seat role, or a plain string role, to its stack color from the App metadata's own stamp_rows.role_colors (label and canonical seat-role id spellings) read at call time, with the deterministic SPARE hash fallback for a role the payload does not name; matchEntry reads server g.standing lanes directly.,
   // ]
   function roleColor(role) {
-    if (!role || role.tag === 'missing') return C.TAG_COLORS.missing;
-    if (ROLE_COLORS[role.key]) return ROLE_COLORS[role.key];
-    let hash = 0; for (const ch of String(role.key)) hash = (hash * 31 + ch.codePointAt(0)) >>> 0;
+    if (!role) return C.TAG_COLORS.missing;
+    if (typeof role !== 'string' && role.tag === 'missing') return C.TAG_COLORS.missing;
+    const key = typeof role === 'string' ? role : role.key, colors = roleColors();
+    if (colors[key]) return colors[key];
+    let hash = 0; for (const ch of String(key)) hash = (hash * 31 + ch.codePointAt(0)) >>> 0;
     return SPARE[hash % SPARE.length];
   }
   const roleName = role => (!role ? 'role unknown' : role.tag === 'missing' ? 'role unknown' : role.label || role.key);
-  // The order of the key and of a bar's stack, bottom first: the table's, then other names, what is unknown last.
+  // The order of the key and of a bar's stack, bottom first: the table's own key order, then other names, what is unknown
+  // last. Read from the current payload's table, so a role the server adds is ranked without a browser edit.
+  const roleKeys = () => Object.keys(roleColors());
   function roleRank(role) {
     if (!role || role.tag === 'missing') return [2, 0, ''];
-    const at = ROLE_ORDER.indexOf(role.key);
+    const at = roleKeys().indexOf(role.key);
     return at < 0 ? [1, 0, String(role.key)] : [0, at, ''];
   }
   const byRank = (a, b) => { const x = roleRank(a), y = roleRank(b); return x[0] - y[0] || x[1] - y[1] || (x[2] < y[2] ? -1 : x[2] > y[2] ? 1 : 0); };
@@ -455,7 +454,7 @@ const opcRunningGauges = (() => {
     return {state, slot, drop, sync, repaint, card, keyCard, read, check, setRange, key, select, roles: swatches, model: entry => state.models.get(entry) || null};
   }
 
-  return {RANGES, RANGE_KEY, HEIGHT, ROLE_COLORS, rangeOf, gaugeBucket, gaugeRequest, finishedRequest, roleColor, roleName, matchEntry, gaugeBars, sharedScale, barPixels, barPitch,
+  return {RANGES, RANGE_KEY, HEIGHT, get ROLE_COLORS() { return roleColors(); }, rangeOf, gaugeBucket, gaugeRequest, finishedRequest, roleColor, roleName, matchEntry, gaugeBars, sharedScale, barPixels, barPitch,
     rangeWords, scaleWords, gaugeWords, summaryWords, MODEL_PALETTE, modelColor, modelName, mount};
 })();
 globalThis.opcRunningGauges = opcRunningGauges;

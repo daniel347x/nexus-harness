@@ -3,6 +3,9 @@
    and rounds adapters; the module reads no geometry and moves no focus. */
 (function (root) {
   'use strict';
+  // The server's semantic-kind vocabulary (app_metadata.semantic_kinds), read at call time; this file keeps no copy of it.
+  const meta = () => (typeof globalThis.opcAppMetadata?.get === 'function' ? globalThis.opcAppMetadata.get() : globalThis.opcAppMetadata);
+  const semanticKinds = () => meta().semantic_kinds;
   const RAIL_SLOTS = Object.freeze(['reply','speak','read','note','star','more']);
   function emptySlots(){return Object.freeze(Object.fromEntries(RAIL_SLOTS.map(name=>{const slot=element('span',undefined,'opc-rail-slot opc-rail-empty');slot.setAttribute('aria-hidden','true');return [name,slot];})));}
   function railOf(controls,empty){const rail=element('span',undefined,'opc-rail');RAIL_SLOTS.forEach((name,i)=>{const control=controls[i];if(control)control.classList.add('opc-rail-slot');rail.append(control || empty[name]);});return rail;}
@@ -101,16 +104,19 @@
     }
     function flag(row,event,ctx) {
       if(!row.flag){const summary=element('summary');summary.append(element('span','⚑','flag-mark'),element('span'));row.flag=element('details',undefined,'event-flag');row.flag.append(summary,element('dl'));row.node.append(row.flag);}
-      const oc=ctx.backend==='opencode',taskLine=key=>String(event.text || '').split('\n').find(l=>l.startsWith(key+': '))?.slice(key.length+2);
-      const kind=oc && event.kind==='task'?(taskLine('description') || 'OpenCode · '+(event.originKind || 'task')):
-        oc && event.kind==='user'?'user message · no text recorded':
-        event.kind==='task'?'task · '+(taskLine('description') || taskLine('summary') || taskLine('task_id') || 'native task')+(taskLine('status')?' · '+taskLine('status'):''):
-        event.kind==='user'?(event.isMeta===true?'meta message':typeof event.originKind==='string'&&event.originKind?event.originKind.replace(/[-_]/g,' '):
+      // A server-typed task object (description, summary, task_id, status) says what a task row is; its words are never
+      // re-read as key: value prose. The OpenCode shape is a task only while the server still declares that kind.
+      const oc=ctx.backend==='opencode',task=event.kind==='task'&&event.task&&typeof event.task==='object'?event.task:null,
+        ocTask=oc && event.kind==='task' && semanticKinds().includes('task');
+      const kind=ocTask?(task?.description || task?.summary || task?.task_id || 'OpenCode · '+(event.originKind || 'task'))+(task?.status?' · '+task.status:'')
+        : oc && event.kind==='user'?'user message · no text recorded'
+        : event.kind==='task'?'task · '+(task?.description || task?.summary || task?.task_id || 'native task')+(task?.status?' · '+task.status:'')
+        : event.kind==='user'?(event.isMeta===true?'meta message':typeof event.originKind==='string'&&event.originKind?event.originKind.replace(/[-_]/g,' '):
         event.toolResults>0?'tool result record':'user record without prose'):String(event.kind)+(event.status&&!['metadata','stored'].includes(event.status)?' · '+event.status:'');
       text(row.flag.children[0].children[1],(event.kind==='task'?'':'event · ')+kind+(fullTime(event.time)?' · '+fullTime(event.time):''));
       const list=document.createDocumentFragment();
       for(const [name,value] of [['kind',event.kind],['status',event.status],['time',fullTime(event.time)],['uuid',event.uuid],['scope',event.scope],['tool results',oc?null:event.toolResults],
-        ['detail',event.kind==='task'?event.text:null],['model',oc?event.model:null],['agent',oc?event.agent:null],
+        ['detail',event.kind==='task'?event.text:null],['task id',task?.task_id],['task status',task?.status],['model',oc?event.model:null],['agent',oc?event.agent:null],
         ['meta',event.isMeta],['origin',event.originKind],['text bytes',event.textBytes],['replays',event.replays],['provenance',event.provenance]]) {
         if(value===undefined || value===null || value==='' || value===false || (name==='replays'&&value===0))continue;
         list.append(element('dt',name),element('dd',String(value)));

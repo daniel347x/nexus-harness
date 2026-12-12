@@ -11,6 +11,7 @@
 // out. Every ruling is level 5 (a proxy ruling, not Dan's); its rests_on and its quoted grill notes carry the level of
 // each piece of evidence (1 Dan's own words … 6 Dan's Anchor Docks), shown as badges; a ruling without such data shows none.
 const opcDeskHistory = (() => {
+  const meta = () => (typeof globalThis.opcAppMetadata?.get === 'function' ? globalThis.opcAppMetadata.get() : globalThis.opcAppMetadata);
   const SCHEMA = 1, TICK_MS = 15000, STORE_KEY = 'pane_desk_history_v1';
   const WINDOWS = [['1h', 'Hour', 3600e3], ['6h', '6 h', 6 * 3600e3], ['24h', 'Day', 86400e3], ['7d', 'Week', 7 * 86400e3], ['all', 'All', Infinity], ['one', 'One', Infinity]];
   const OUTCOMES = [
@@ -53,11 +54,11 @@ const opcDeskHistory = (() => {
   const written = r => millis(r?.written?.at);
   const programOf = r => (typeof r?.item?.program === 'string' && r.item.program) || 'none';
   const usable = data => !!data && data.schemaVersion === SCHEMA && data.ok === true && Array.isArray(data.rulings);
-  // The Desk's own ruling id, exactly as the record parser writes it (DR-YYYYMMDD-NNN, the suffix one or more digits —
-  // the allocator's :03d, so past 999 it is four), in any case: the deep link's handle. Anything else is no ruling.
+  // The metadata authority supplies the Desk's ID grammar, including its unbounded sequence width.
   const rulingId = value => {
     const id = String(value || '').trim().toUpperCase();
-    return /^DR-\d{8}-\d+$/.test(id) ? id : '';
+    const memory = meta().identities.memory;
+    return new RegExp(memory.patterns?.DR || ('^' + memory.pattern + '$')).test(id) ? id : '';
   };
 
   // @beacon[

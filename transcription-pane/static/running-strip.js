@@ -28,6 +28,19 @@
   const KIND = Object.freeze({full: 'full program', quick: 'quick program', 'quick-worker': 'quick worker', fork: 'fork worker', forklift: 'forklift'});
   const PLURAL = Object.freeze({full: 'full programs', quick: 'quick programs', 'quick-worker': 'quick workers', fork: 'fork workers', forklift: 'forklifts'});
   const SOURCE = Object.freeze({unavailable: 'Programs list not loaded', loading: 'reading the Programs list…', history: 'paused while Programs shows 📦 History', stale: 'stale'});
+  // The one App metadata payload (app-metadata.js, GET /api/app/metadata): the Anchor Point grammar, read at call time;
+  // this file keeps no copy of it.
+  const meta = () => (typeof globalThis.opcAppMetadata?.get === 'function' ? globalThis.opcAppMetadata.get() : globalThis.opcAppMetadata);
+  // The server's own Anchor Point grammar (identities.anchor.pattern, else its ap_pattern), anchored to the whole handle as
+  // the strip always matched it, compiled once per payload. A payload with no grammar cannot name a core: it fails loudly.
+  let anchorCache = {source: null, regex: null};
+  function anchorRegex() {
+    const anchor = meta().identities?.anchor, pattern = anchor?.pattern || anchor?.ap_pattern;
+    if (typeof pattern !== 'string' || !pattern) throw new Error('running-strip.js: app metadata identities.anchor carries no pattern');
+    const source = '^(?:' + pattern + ')$';
+    if (anchorCache.source !== source) anchorCache = {source, regex: new RegExp(source)};
+    return anchorCache.regex;
+  }
   function element(doc, tag, text, cls) { const node = doc.createElement(tag); if (text !== undefined) node.textContent = text; if (cls) node.className = cls; return node; }
   // "busy", "2 busy", "waiting", "1 busy · 1 waiting": what its Programs row's badges count.
   function stateText(item) {
@@ -482,7 +495,7 @@
       const facts = JSON.stringify({...item, entry: undefined});
       if (again && facts === shapeFor.facts) return false;
       if (!again) {
-        const core = (item?.kind === 'full' || item?.kind === 'quick') ? /^\[ap:([A-Z0-9]{6})\]$/.exec(item.handle || '')?.[1] : null;
+        const core = (item?.kind === 'full' || item?.kind === 'quick') ? anchorRegex().exec(item.handle || '')?.[1] : null;
         if (!core) return false;
         shapeFor = {key: item.key, core, node: element(doc, 'div', 'Shape · loading…', 'rs-card-shape'), drawn: false};
       }

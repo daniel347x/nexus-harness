@@ -16,6 +16,7 @@
 // under the head, each tagged row's chips and a 🏷 Tags action in every entry menu; without it the list is as it was.
 (function () {
   'use strict';
+  const meta = () => (typeof globalThis.opcAppMetadata?.get === 'function' ? globalThis.opcAppMetadata.get() : globalThis.opcAppMetadata);
   const ROUTE = '/api/item-stars', NOTE_LINE = 'opc-item-note';
   const tagging = () => globalThis.opcItemTags || null;
   // The saved excerpt keeps the message's start verbatim, including its Desk stamp. Reuse the conversation parser.
@@ -534,8 +535,10 @@
   function managerIndex(entry) {
     const label = entry.label || {};
     if (String(label.role || '').toLowerCase() !== 'manager') return '';
-    const index = /^(?:Manager-Session-)?(\d+(?:-[a-z]+)?)$/i.exec(String(label.managerSession || '').trim()) ||
-      /^Manager-Session-(\d+(?:-[a-z]+)?)$/i.exec(String(label.title || '').trim());
+    const identity = meta().identities.manager_session, pattern = new RegExp(identity.pattern, 'i');
+    const title = String(label.title || '').trim();
+    const index = pattern.exec(String(label.managerSession || '').trim()) ||
+      (title.toLowerCase().startsWith(identity.prefix.toLowerCase()) ? pattern.exec(title) : null);
     return index ? index[1] : '';
   }
   function what(entry) {

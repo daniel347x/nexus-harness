@@ -1,7 +1,9 @@
-/* The one browser semantic row projection (C2 → C5). Pure: no DOM, storage, network, clock or globals. */
+/* The one browser semantic row projection (C2 → C5). App metadata supplies its vocabulary; no DOM, storage, network or clock. */
 (function (root) {
   'use strict';
-  const SEMANTIC_KINDS = Object.freeze(['user','assistant','toolCarrier','receipt','task','meta','system','shell','unknown']);
+  // The server's semantic-kind vocabulary (app_metadata.semantic_kinds), read at call time; this file keeps no copy of it.
+  const meta = () => (typeof globalThis.opcAppMetadata?.get === 'function' ? globalThis.opcAppMetadata.get() : globalThis.opcAppMetadata);
+  const semanticKinds = () => meta().semantic_kinds;
 
   // A line-for-line mirror of conversation_rows.semantic_kind, for rows from before U12 (lean, History, old envelopes).
   function legacySemanticKind(r) {
@@ -51,9 +53,9 @@
   //   id=opc-conversation@projectEvent,
   //   slice_labels=opc-conversation,opc-pane,opc-app-surface,
   //   kind=ast,
-  //   comment=The one pure browser row projection: server C2 semanticKind/prose verbatim when present, a line-for-line mirror of conversation_rows otherwise; today's desktop facts plus prose/thinking/call availability, live item and call stars, display policy (folding empty tool-result user and metadata frames silently) and round facts; no DOM, storage or network.,
+  //   comment=The one pure browser row projection: a server-declared semanticKind (opcAppMetadata.semantic_kinds) and typed prose verbatim when present, a line-for-line mirror of conversation_rows otherwise; today's desktop facts plus prose/thinking/call availability, live item and call stars, display policy (folding empty tool-result user and metadata frames silently) and round facts; no DOM, storage or network.,
   // ]
-  function projectEvent(record, descriptor) {
+  function projectEvent(record, descriptor = {}) {
     const result = record.kind === 'result';
     const calls = Array.isArray(record.calls) ? record.calls.length : 0;
     const orphans = Array.isArray(record.orphanResults) ? record.orphanResults.length : 0;
@@ -73,9 +75,12 @@
       ...(record.isMeta === true ? {isMeta:true} : {}), ...(typeof record.originKind === 'string' ? {originKind:record.originKind} : {}),
       keys:[record.star?.key, ...(Array.isArray(record.calls) ? record.calls.map(call => call?.star?.key) : [])].filter(key => typeof key === 'string'),
     };
-    const server = SEMANTIC_KINDS.includes(record.semanticKind) && record.prose && typeof record.prose === 'object'
+    // The declared vocabulary is the server's: a record's semanticKind is accepted only when the page was told that
+    // kind exists, and its typed prose only when the kind, availability and hasProse fact are all present.
+    const declared = typeof record.semanticKind === 'string' && semanticKinds().includes(record.semanticKind);
+    const server = declared && record.prose && typeof record.prose === 'object'
       && (record.prose.availability === 'stored' || record.prose.availability === 'unavailable') && typeof record.prose.hasProse === 'boolean';
-    const semanticKind = server ? record.semanticKind : legacySemanticKind(record);
+    const semanticKind = declared ? record.semanticKind : legacySemanticKind(record);
     const availability = server ? record.prose.availability : typeof record.text === 'string' ? 'stored' : 'unavailable';
     const hasProse = server ? record.prose.hasProse : legacyHasProse(record);
     const prosaic = (semanticKind === 'user' || semanticKind === 'assistant') && hasProse && availability === 'stored';
@@ -124,7 +129,8 @@
     };
   }
 
-  const api = Object.freeze({projectEvent, SEMANTIC_KINDS});
+  // SEMANTIC_KINDS stays only as a dynamic view of the server's declaration for legacy callers; nothing here keeps a list.
+  const api = Object.freeze({projectEvent, get SEMANTIC_KINDS() { return semanticKinds(); }});
   if (typeof module === 'object' && module.exports) module.exports = api;
   root.opcConversationRow = api;
 })(typeof globalThis !== 'undefined' ? globalThis : this);

@@ -1,6 +1,12 @@
 /* Read-only live/history viewer. One editor/target receiver and one server mailbox remain authoritative. */
 (() => {
   'use strict';
+  const meta = () => (typeof globalThis.opcAppMetadata?.get === 'function' ? globalThis.opcAppMetadata.get() : globalThis.opcAppMetadata);
+  const managerName = value => meta().identities.manager_session.prefix + value;
+  const anchorPattern = () => {
+    const anchor = meta().identities.anchor;
+    return new RegExp('^(?:' + (anchor.ap_pattern || anchor.inline_pattern || anchor.pattern).replace(/^\^|\$$/g, '') + ')$', 'i');
+  };
   const {createConversation,DEFAULT_LIMITS}=globalThis.opcConversation;
   const {projectEvent}=globalThis.opcConversationRow;
   // Sidebar: host summaries are paged independently of on-demand native history. Each group lists
@@ -620,42 +626,24 @@
     // conversation is gone (the page opens empty) and it is kept in 📦 History.
     function sessionStatus(row,inProgram=false) {
       if(isOpenCode(row))return 'opencode · '+(row.busy===true?'busy':row.busy===false?'idle':'activity unknown')+' · view only';
+      const wake=wakeDescription(row);
       return (row.source==='host' && goneRow(row) ? 'host · gone' :
         row.source==='host' && row.trimmed===true ? 'host · trimmed into 📦 History' :
         row.source==='host' && closedResumableRow(row) ? 'host · closed · resumable'+(reconnectable(row)?' · Send reconnects it':' · history / context only') :
         `${row.source} · ${row.source==='host' ? ended(row)?(sleeping(row)?'sleeping (reconnects on Send)':'ended'):writable(row)?'live':evidence(row.state ?? row.status) : evidence(row.status)}${writable(row)?' · Send ready':reconnectable(row)?' · Send reconnects it':' · history / context only'}`)+
-        (typeof row.managerSession==='string' && realRole(row)!=='manager' && !inProgram?' · for Manager-Session-'+row.managerSession:'')+
+        (typeof row.managerSession==='string' && realRole(row)!=='manager' && !inProgram?' · for '+managerName(row.managerSession):'')+
+        (wake?' · wake: '+wake:'')+
         (hostActivityFailure(row)?' · activity unknown ('+hostActivityFailure(row)+')':'');
-    }
-    // A row's name without the title prefixes the oc_* scripts write ("[ap:CORE]-001 ▸ ⚡ quick worker ·", a
-    // programless quick fork's "Manager-Session-NNN ▸ ⚡ quick fork worker ·"): the tree, the breadcrumb or
-    // the row's own line already says all of that. A fork keeps one mark: it holds the Manager's conversation, which
-    // nothing else on its row says. The mark is what it did, never its title: 🚜 once it launched a program
-    // (`launched`: a listed Conductor names it launched_by), else 🍴, the hint's `▸ 🚜 forklift ·` title included.
-    // A sub-session's prefix (Manager-Session-084-b) goes too.
-    // A Conductor's fork of itself ("[ap:CORE]-NNN ▸ 🍴 Conductor fork · ‹returns›") keeps only what returned: its badge says the rest.
-    // @beacon[
-    //   id=opc-pane@sessionsShortTitle,
-    //   slice_labels=opc-app-surface,opc-pane,opc-programs,
-    //   kind=ast,
-    //   comment=Strip script-written [ap:CORE]-NNN, Manager-Session-NNN, forklift, quick fork worker, Conductor fork, and worker/helper/seat title prefixes by client-side regexes.,
-    // ]
-    function shortTitle(text,launched=false) {
-      const tail=String(text || '').replace(/^\s*\[ap:[A-Z0-9]+\](?:-\d{3})?\s*(?:·|▸)?\s*/,'').replace(/^\s*Manager-Session-\d{1,6}(?:-[A-Za-z])?\s*(?=▸)/,'').replace(/^\s*▸\s*/,'');
-      const fork=/^(?:🚜\s*forklift|(?:⚡\s*)?(?:quick\s+)?fork worker)\s*·\s*([\s\S]*)$/i.exec(tail);
-      if(fork)return fork[1].trim()?(launched?'🚜 ':'🍴 ')+fork[1].trim():'';
-      return tail.replace(/^(?:🍴\s*Conductor fork|(?:⚡\s*)?(?:quick\s+)?(?:worker|helper|seat))\s*·\s*/i,'').trim();
     }
     // Whether the sidebar tree marks this session as one that launched a program (lineageTree).
     function launchedSession(row) { return state.tree?.byId.get(row?.executionId || row?.id)?.launched===true; }
-    // A name chosen with ✎ rename wins exactly as typed; a host seat's script title loses its prefixes.
+    // A chosen name stays verbatim. Only the server projects script titles; older rows keep their recorded title.
     function displayName(row,launched=launchedSession(row)) {
       const name=sessionName(row);
-      if(isOpenCode(row))return shortTitle(name,launched) || name;
-      return row?.nameSource==='chosen' || row?.source!=='host' ? name : shortTitle(name,launched) || name;
+      return row?.nameSource==='chosen' || typeof row?.display?.shortTitle!=='string' ? name : row.display.shortTitle;
     }
-    function conductorName(n,title,programTitle,entry) {
-      const own=shortTitle(title).replace(/^⚡\s*/,'');
+    function conductorName(n,row,programTitle,entry) {
+      const own=displayName(row);
       return (Number.isSafeInteger(n)?'-'+String(n).padStart(3,'0'):'number unknown')+(own && own!==programTitle?' · '+own:'')+(entry==='resume'?' · resumed':'');
     }
     // Role then name (desktop ellipsis, phone inline wrapping), with its count immediately after the name, before activity flags.
@@ -886,70 +874,23 @@
       return live.projected===true && live.turn_live===true && live.phase==='waiting';
     }
 
+    // Server wait projections are runtime-neutral: cc-, ses_ and agy- targets stay verbatim.
+    // Raw background tasks remain readable, but a command string never invents a wait target.
     // @beacon[
-    //   id=opc-pane@WAIT_RECOGNISERS,
+    //   id=opc-pane@sessionsWaits,
     //   slice_labels=opc-pane,opc-app-surface,
-    //   kind=span,
-    //   comment=Owned-script wait recognisers shared by Claude background tasks and OpenCode owned shells/foreground calls; literal executable argv and shell/env/timeout wrappers distinguish actual waits from echoed examples. Background seat waits are doorbells; foreground waits stay busy.,
-    // ]
-    const WAIT_RECOGNISERS=Object.freeze([
-      {kind:'doorbell', flag:'🔔 Doorbell', pattern:/\boc(?:_seat\.(?:sh|py)["']?\s+wait|\.sh["']?\s+seat\s+wait)\s+["']?((?:cc-|ses_)[A-Za-z0-9_-]+)/, note:'not blocking: wakes when that session stops'},
-      {kind:'map-refresh', flag:'🗺️ Map refresh', pattern:/\boc_map_refresh\.sh["']?\s+["']?([0-9A-Fa-f-]{8,36})/, note:'the governed source-map refresh'},
-    ]);
-    // Identify our executable argv, not an echoed command or a test fixture string. This is a
-    // display recogniser, not a shell evaluator: dynamic variables simply have no named target.
-    function commandWaits(command) {
-      const found=[],segments=[];let words=[],word='',quote=null,started=false;
-      const token=()=>{if(started)words.push(word);word='';started=false;};
-      const segment=()=>{token();if(words.length)segments.push(words);words=[];};
-      for(let i=0;i<command.length;i++) {
-        const c=command[i];
-        if(c==='\\' && quote!=="'" && i+1<command.length){word+=command[++i];started=true;continue;}
-        if(quote){if(c===quote)quote=null;else word+=c;continue;}
-        if(c==='"' || c==="'"){quote=c;started=true;continue;}
-        if(c==='#' && !started){while(i<command.length && command[i]!=='\n')i++;segment();continue;}
-        if(';|&()\n'.includes(c)){segment();continue;}
-        if(/\s/.test(c)){token();continue;}
-        word+=c;started=true;
-      }
-      segment();
-      const base=s=>String(s || '').split(/[\\/]/).at(-1),assignment=s=>/^[A-Za-z_]\w*=/.test(s || '');
-      for(let args of segments) {
-        args=[...args];while(assignment(args[0]) || ['do','then','exec','command'].includes(args[0]))args.shift();
-        if(base(args[0])==='env') {
-          args.shift();while(args.length && (args[0].startsWith('-') || assignment(args[0]))) {
-            const flag=args.shift();if(['-u','--unset','-C','--chdir'].includes(flag))args.shift();
-          }
-        }
-        if(base(args[0])==='timeout') {
-          args.shift();while(args[0]?.startsWith('-')){const flag=args.shift();if(['-s','--signal','-k','--kill-after'].includes(flag))args.shift();}
-          args.shift();
-        }
-        if(['bash','sh','python','python3'].includes(base(args[0]))) {
-          args.shift();let nested=false;
-          while(args[0]?.startsWith('-')){const flag=args.shift();if(/^-[a-z]*c[a-z]*$/.test(flag)){nested=true;break;}}
-          if(nested){if(args[0] && args[0]!==command)found.push(...commandWaits(args[0]));continue;}
-        }
-        const executable=base(args[0]);if(!['oc.sh','oc_seat.sh','oc_seat.py','oc_map_refresh.sh'].includes(executable))continue;
-        const invocation=[executable,...args.slice(1)].join(' ');
-        for(const recogniser of WAIT_RECOGNISERS){const match=invocation.match(recogniser.pattern);if(match)found.push({recogniser,match});}
-      }
-      return found;
-    }
-    // @beacon-close[
-    //   id=opc-pane@WAIT_RECOGNISERS,
+    //   kind=ast,
+    //   comment=Read typed row.wait and row.wake from the newest server projection for every runtime. Preserve blocking versus background ownership and show raw task details only when no typed wait is supplied; never parse executable argv in the browser.,
     // ]
     function waitsOf(row) {
+      const live=liveOf(row),wait=live.wait;
+      if(wait && typeof wait==='object')return (Array.isArray(wait)?wait:[wait]).map(w=>({...w,wake:w.wake ?? live.wake}));
       const oc=typeof row?.id==='string' && row.id.startsWith('ses_');
       const tasks=oc ?
         ocEvidence(row).shells.map(shell=>({started_at:shell.time,tool_input:{command:shell.command,name:'shell'}})) :
-        row?.source==='host'?liveOf(row).background_tasks:null;
+        row?.source==='host'?live.background_tasks:null;
       if(!tasks || typeof tasks!=='object' || (!oc && Array.isArray(tasks)) || tasks.status)return [];
-      return Object.values(tasks).map(task=>{
-        const command=typeof task?.tool_input?.command==='string'?task.tool_input.command:'';
-        const recognised=commandWaits(command)[0];
-        return {task,recogniser:recognised?.recogniser || null,match:recognised?.match || null};
-      });
+      return Object.values(tasks).map(task=>({task}));
     }
     // Newer evidence wins, never the completion time of the slow inventory request. Unknown is
     // not idle: keep the last observation available on hover, but don't spin it forever.
@@ -976,26 +917,36 @@
     function blockingWaits(row) {
       const fact=ocEvidence(row);
       if(fact.busy!==true)return [];
-      return (Array.isArray(fact.calls)?fact.calls:[]).flatMap(call=>typeof call.command==='string'?commandWaits(call.command).map(wait=>({...wait,call,blocking:true})):[]);
+      return waitsOf(row).filter(wait=>wait.blocking===true);
     }
     function waitTarget(sid) {
       const oc=state.oc.rows.find(r=>r.id===sid),row=state.inventory.find(r=>r.executionId===sid) || oc;
-      return {row,oc,name:row?(oc?shortTitle(row.title) || row.title || sid:displayName(row)):sid};
+      return {row,oc,name:row?displayName(row):sid};
+    }
+    // Wake facts are display-only: they never turn a completed wake into an active wait.
+    function wakeDescription(row) {
+      const wake=liveOf(row).wake;
+      if(typeof wake==='string')return wake;
+      if(!wake || typeof wake!=='object')return '';
+      return [wake.description || wake.summary || wake.name || wake.command || wake.kind,wake.status].filter(Boolean).join(' · ');
     }
     function waitDescription(wait) {
-      const {recogniser,match}=wait;
-      if(recogniser.kind==='map-refresh')return '🗺️ map refresh of folder '+match[1].slice(0,8)+(wait.blocking?' · blocking foreground call':'')+' · since '+(clock(wait.call?.time ?? wait.task?.started_at) || 'not recorded');
-      const sid=match[1],{row,oc,name}=waitTarget(sid),word=row?(oc?ROLE_BADGE[nodeRole({backend:'opencode',row})]:roleLabel(row)):'not listed';
+      if(wait.description || wait.summary)return wait.description || wait.summary;
+      const target=wait.target_session_id ?? wait.session_id ?? wait.target;
+      if(wait.kind==='map-refresh')return '🗺️ map refresh of folder '+String(wait.folder ?? target ?? '').slice(0,8)+(wait.blocking?' · blocking foreground call':'')+' · since '+(clock(wait.started_at) || 'not recorded');
+      if(wait.kind!=='doorbell')return wait.wake?.description || wait.wake?.summary || wait.wake?.command || wait.kind || 'waiting';
+      const sid=target,{row,oc,name}=waitTarget(sid),word=row?(oc?ROLE_BADGE[nodeRole({backend:'opencode',row})]:roleLabel(row)):'not listed';
       const core=row?.lineage?.program || row?.program,free=!!state.tree?.byId.get(sid)?.home.forest;
       return '🔔 waits on '+(row || wait.blocking?name:'not listed')+' · '+word+(wait.blocking?' · '+sid:'')+' · '+(core?'[ap:'+core+']':free?'no program':'program not recorded')+' · '+
-        (row?.socket?'socket '+row.socket:'socket not recorded')+' — '+(wait.blocking?'blocking foreground wait: this session stays busy until the command returns':recogniser.note);
+        (row?.socket?'socket '+row.socket:'socket not recorded')+' — '+(wait.blocking?'blocking foreground wait: this session stays busy until the command returns':wait.note || 'not blocking: wakes when that session stops');
     }
     // Separate links below the row, not interactive controls nested inside its open button.
     function waitLinks(waits) {
       const seen=new Set(),box=element('div',undefined,'session-waits');
       for(const wait of waits) {
-        if(wait.recogniser?.kind!=='doorbell' || seen.has(wait.match[1]))continue;
-        const sid=wait.match[1];seen.add(sid);const {row,oc,name}=waitTarget(sid);
+        const sid=wait.target_session_id ?? wait.session_id ?? wait.target;
+        if(wait.kind!=='doorbell' || !sid || seen.has(sid))continue;
+        seen.add(sid);const {row,oc,name}=waitTarget(sid);
         const link=element('span','↳ '+name,'wait-target');link.title=waitDescription(wait);
         const open=sid.startsWith('ses_')?{backend:'opencode',id:sid,title:row?.title || sid,label:'OpenCode'}:row?claudeOpen(row,displayName(row)):null;
         if(sidebarOnly && open) {
@@ -2451,14 +2402,14 @@
     // One hover line per active session: its role and name, what it is doing, and the waits the Programs row names.
     function stripSession(it) {
       const a=activityOf(it.key),doing=a.own==='busy'?'busy':a.own==='waiting'?(a.inferred?'waiting (best guess)':'waiting'):a.agents+' subagent'+(a.agents===1?'':'s')+' running';
-      const waits=[...(it.backend==='opencode'?blockingWaits(it.row):[]),...(a.own==='waiting'?waitsOf(it.row):[])].filter(w=>w.recogniser).map(waitDescription);
+      const waits=waitsOf(it.row).filter(w=>w.kind && (w.blocking || a.own==='waiting')).map(waitDescription);
       return {key:it.key,text:(ROLE_BADGE[nodeRole(it)] || 'Session')+': '+handleName(nodeName(it),treeHandle(it))+' · '+doing,waits};
     }
     // A session's own hover lines, as its Programs row's line 2 and hover say them.
     function stripRowLines(it) {
       const row=it.row,claude=it.backend==='claude',facts=claude?factsParts(row.turnFacts):null;
-      return [(ROLE_BADGE[nodeRole(it)] || 'Session')+' · '+backendName(rowBackend(it))+(treeHandle(it)?' · '+treeHandle(it):'')+(typeof row.managerSession==='string'?' · for Manager-Session-'+row.managerSession:''),
-        claude?sessionStatus(row,false):[shortModel(row.model),dollars(row.cost)].filter(Boolean).join(' · ') || null,
+      return [(ROLE_BADGE[nodeRole(it)] || 'Session')+' · '+backendName(rowBackend(it))+(treeHandle(it)?' · '+treeHandle(it):'')+(typeof row.managerSession==='string'?' · for '+managerName(row.managerSession):''),
+        claude?sessionStatus(row,false):[shortModel(row.model),dollars(row.cost),wakeDescription(row)].filter(Boolean).join(' · ') || null,
         facts?facts.models+(facts.levels.length?' · '+facts.levels.join(', '):''):null,
         ...(claude?claudeTurnTimes(row):ocTurnLine(row)).split('\n')].filter(Boolean);
     }
@@ -2466,7 +2417,7 @@
     //   id=opc-pane@runningItems,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=The shared Running strip's plain-data projection of active full and quick programs then freestanding workers forks and forklifts; Managers stay out. Existing activity counts facts hover lines activity spans and ledger identities stay intact. Programs carry card progress and structured Reports items from the existing card requests. A strip read keeps the hidden Programs activity lane alive; no new read store or timer. The snapshot's source/error/observation carry the merged feed status: live while no feed is stale or unknown; stale while rows are held under a degraded feed or the App's own 15 s local evidence has expired (host inventory age, a host row's unknown/stale activity, or a stale OpenCode observation); unavailable when nothing is cached and both feeds are unknown. An absent server observation with fresh local evidence stays live.,
+    //   comment=Project active programs and freestanding workers forks and forklifts for the shared Running strip using typed lineage and server display names, never title glyphs. Preserve activity counts, hover details, ledger identities, card progress and Reports from existing reads. Managers stay out. A hidden Programs lane stays observed without a new store or timer; merged feed status and existing evidence ages distinguish live stale and unavailable snapshots.,
     // ]
     function runningItems() {
       state.stripReadAt=Date.now();
@@ -2518,7 +2469,7 @@
         return {key:p.key,kind:p.kind==='quick'?'quick':'full',name:p.title,handle:'[ap:'+p.core+']',...counts(activityOf(p.key)),
           progress:state.cards.progress.get(p.core) || null,reports:state.cards.reports?.get(p.core) || null,
           ledger:{program:'[ap:'+p.core+']'},started,firstAt:facts.firstAt ?? started,lastAt:facts.activityAt,
-          title:p.title,lines:['[ap:'+p.core+'] · '+(p.kind==='quick'?'quick program':'full program')+(p.managerSession?' · from Manager-Session-'+p.managerSession:'')+' · '+p.count+' session'+(p.count===1?'':'s')+(p.conductorListed?'':' · Conductor not listed'),
+          title:p.title,lines:['[ap:'+p.core+'] · '+(p.kind==='quick'?'quick program':'full program')+(p.managerSession?' · from '+managerName(p.managerSession):'')+' · '+p.count+' session'+(p.count===1?'':'s')+(p.conductorListed?'':' · Conductor not listed'),
             ...turnTimes(facts.firstAt,facts.lastAt,facts.why).split('\n'),'Duration '+facts.durationLabel+' · started '+facts.ageLabel],
           sessions:active.map(stripSession),opens:active.length===1?'its one active session':'its Conductor'};
       });
@@ -2528,7 +2479,7 @@
         const section=forestSection(it);if(section===MANAGER_SECTION)continue;
         const members=subtree(it),active=members.filter(ownActive),title=it.backend==='claude'?it.lin.title || it.row.title:it.row.title;
         const facts=programFacts(members.map(n=>({backend:n.backend,row:n.row})),now,state.listWindowDays);
-        const kind=section===FORKLIFT_SECTION?'forklift':shortTitle(title).startsWith('🍴')?'fork':'quick-worker';
+        const kind=section===FORKLIFT_SECTION?'forklift':it.lin.forkedFrom || it.row.forkedFrom?'fork':'quick-worker';
         freestanding.push({key:it.key,kind,name:nodeName(it),handle:treeHandle(it),created:it.created,...counts(activityOf(it.key)),
           ledger:{sessions:members.map(node=>node.id)},started:it.created || null,firstAt:facts.firstAt ?? (it.created || null),lastAt:facts.activityAt,
           title:nodeName(it),lines:stripRowLines(it),sessions:active.map(stripSession),opens:active.length===1?'its one active session':'it'});
@@ -2543,7 +2494,7 @@
         freestanding.push({key,kind:'quick-worker',name:displayName(row),handle:typeof row.socket==='string' && row.socket.trim()?row.socket.trim():null,created:inventoryCreated(row),...counts(a),
           ledger:{sessions:typeof ledgerId==='string' && ledgerId?[ledgerId]:[]},started,firstAt:facts.firstAt ?? started,lastAt:facts.activityAt,
           title:displayName(row),lines:[roleLabel(row),sessionStatus(row,false),...claudeTurnTimes(row).split('\n')],
-          sessions:[{key,text:roleLabel(row)+': '+displayName(row)+' · '+doing,waits:a.own==='waiting'?waitsOf(row).filter(w=>w.recogniser).map(waitDescription):[]}],opens:'it'});
+          sessions:[{key,text:roleLabel(row)+': '+displayName(row)+' · '+doing,waits:a.own==='waiting'?waitsOf(row).filter(w=>w.kind).map(waitDescription):[]}],opens:'it'});
       }
       freestanding.sort((a,b)=>rank[a.kind]-rank[b.kind] || b.created-a.created);
       const items=[...programs,...freestanding.map(({created,...item})=>item)];
@@ -2627,7 +2578,7 @@
     //   id=opc-pane@recentItems,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=Recently finished programs and freestanding workers forks and forklifts from the loaded tree, merged newest known activity first. Whole-tree spans ledger identities hover lines and card progress remain; programs also carry structured Reports items from the same card requests. The strip owns its window and count; History pauses it. No new read store poll or server source.,
+    //   comment=Project recently finished programs and freestanding workers forks and forklifts from typed lineage and server display names, newest known activity first. Preserve whole-tree spans, ledger identities, hover lines, card progress and Reports from existing reads. The strip owns its window and count; History pauses it without a new store poll or source.,
     // ]
     function recentItems() {
       const tree=state.tree;
@@ -2639,7 +2590,7 @@
         return {key:p.key,kind:p.kind==='quick'?'quick':'full',name:p.title,handle:'[ap:'+p.core+']',endedAt:facts.activityAt,
           ledger:{program:'[ap:'+p.core+']'},started,firstAt:facts.firstAt ?? started,lastAt:facts.activityAt,
           progress:state.cards.progress.get(p.core) || null,reports:state.cards.reports?.get(p.core) || null,title:p.title,
-          lines:['[ap:'+p.core+'] · '+(p.kind==='quick'?'quick program':'full program')+(p.managerSession?' · from Manager-Session-'+p.managerSession:'')+' · '+p.count+' session'+(p.count===1?'':'s')+(p.conductorListed?'':' · Conductor not listed'),
+          lines:['[ap:'+p.core+'] · '+(p.kind==='quick'?'quick program':'full program')+(p.managerSession?' · from '+managerName(p.managerSession):'')+' · '+p.count+' session'+(p.count===1?'':'s')+(p.conductorListed?'':' · Conductor not listed'),
             ...turnTimes(facts.firstAt,facts.activityAt,facts.why).split('\n'),'Duration '+facts.durationLabel+' · started '+facts.ageLabel],
           opens:'its Conductor'};
       });
@@ -2650,7 +2601,7 @@
         const members=subtree(it),title=it.backend==='claude'?it.lin.title || it.row.title:it.row.title;
         const facts=programFacts(members.map(n=>({backend:n.backend,row:n.row})),now,state.listWindowDays);
         if(facts.activityAt===null)continue;
-        const kind=section===FORKLIFT_SECTION?'forklift':shortTitle(title).startsWith('🍴')?'fork':'quick-worker';
+        const kind=section===FORKLIFT_SECTION?'forklift':it.lin.forkedFrom || it.row.forkedFrom?'fork':'quick-worker';
         items.push({key:it.key,kind,name:nodeName(it),handle:treeHandle(it),busy:0,waiting:0,
           ledger:{sessions:members.map(node=>node.id)},started:it.created || null,firstAt:facts.firstAt ?? (it.created || null),lastAt:facts.activityAt,endedAt:facts.activityAt,
           title:nodeName(it),lines:stripRowLines(it),sessions:[],opens:'it'});
@@ -2919,7 +2870,7 @@
     //   id=opc-pane@lineageTree,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=Both backends' launch-edge trees: program Conductors → seats → helpers plus freestanding roots, nested by three facts the server's adapters take from Meta (spec VXED27 §5 M13; without Meta, the stamp by Meta's rules): program, conductorN (a Conductor's slot) and parent (who started it: lead, native parent, else its Conductor); with no listed parent and no number a row sits at its program's level, said, never placed by a guess. A Conductor fork (lin.conductorFork) sits beneath its base by its parent or number, never in a slot and never naming the program. A host row carrying a direct typed Room marker (lineage.isConductor or tenure.role='conductor') with no nested kind is read as a Conductor through a non-mutating per-item copy, its number from lineage.conductorN then tenure.number; a Conductor fork is never promoted. Program names use the newest Conductor's stored label directly, with the existing orphan label/core fallback and no title enrichment; actual OpenCode Managers keep their own home. Each node is marked launched when a listed Conductor's launchedBy names it (forestSection, shortTitle). Unlisted parents never hide a row; facts/activity keep their source basis. p.count counts listed sessions; p.trimmed is History's trimmed count for the core (loadTrimmed), 0 in 📦 History.,
+    //   comment=Build both runtimes' launch-edge trees from typed program conductor number and parent facts. Preserve direct Room Conductor markers, Conductor fork placement, freestanding Managers, orphan rows, activity facts and History trimmed counts. Program labels use server display.shortTitle when present and recorded labels otherwise; quick/full classification uses typed lineage only. A listed Conductor's launchedBy marks its launcher without parsing a title or glyph.,
     // ]
     function lineageTree(claudeRows,ocRows=[],listWindowDays=null) {
       const programs=new Map(),byId=new Map(),items=[],coreOf=value=>/^[A-Z0-9]{6}$/.test(value || '')?value:null,slotNumber=v=>Number.isSafeInteger(v) && v>=1 && v<=999?v:null;
@@ -2968,15 +2919,15 @@
       for(const it of nodes){let at=it.parent,steps=0;while(at && at!==it && steps<12){at=at.parent;steps++;}if(at){it.parent=null;it.note='lineage loop: shown at program level';}}
       for(const it of nodes)(it.parent?it.parent.children:it.home.top).push(it);
       for(const it of nodes)it.children.sort(byCreated);
-      const titleOf=it=>it.backend==='claude'?(it.lin.title || it.row.title):it.row.title,now=Date.now()/1000;
+      const titleOf=it=>it.row.display?.shortTitle || (it.backend==='claude'?(it.lin.title || it.row.title):it.row.title),now=Date.now()/1000;
       for(const p of programs.values()) {
         p.top.sort((a,b)=>(a.slot?0:1)-(b.slot?0:1) || (a.slot||0)-(b.slot||0) || byCreated(a,b));
         const newest=[...p.slots.values()].sort((a,b)=>b.slot-a.slot)[0] || p.members.filter(m=>m.lin.kind==='conductor').sort(byCreated).at(-1);
         const first=[...p.members].sort(byCreated).find(m=>m.lin.kind!=='conductor' && m.lin.conductorFork!==true);
         p.conductorListed=!!newest;
-        p.title=shortTitle(newest?titleOf(newest):first?titleOf(first):'').replace(/^⚡\s*/,'') || '[ap:'+p.core+']';
+        p.title=(newest?titleOf(newest):first?titleOf(first):'') || '[ap:'+p.core+']';
         const flag=p.members.map(m=>m.lin.quickProgram).find(v=>typeof v==='boolean');
-        p.kind=flag!==undefined?(flag?'quick':'full'):newest?(/^⚡/.test(shortTitle(titleOf(newest)))?'quick':'full'):p.members.some(m=>m.lin.quick===true)?'quick':'full';
+        p.kind=flag!==undefined?(flag?'quick':'full'):p.members.some(m=>m.lin.quick===true)?'quick':'full';
         p.managerSession=newest?.lin.managerSession || p.members.map(m=>m.lin.managerSession).find(v=>typeof v==='string') || null;
         p.newest=Math.max(0,...p.members.map(m=>m.created));p.count=p.members.length;
         p.trimmed=state.archive?0:state.trimmed?.byCore.get(p.core) || 0; // History's count (loadTrimmed); never in 📦 History
@@ -3000,8 +2951,8 @@
     }
     function nodeName(it) {
       if(it.lin.kind==='conductor' && !(it.backend==='claude' && it.row.nameSource==='chosen'))
-        return conductorName(it.lin.conductorN,it.backend==='claude'?(it.lin.title || it.row.title):it.row.title,it.home.title,it.lin.entryAction);
-      return it.backend==='claude'?displayName(it.row,it.launched):shortTitle(it.row.title,it.launched) || it.row.title || it.row.id;
+        return conductorName(it.lin.conductorN,it.row,it.home.title,it.lin.entryAction);
+      return displayName(it.row,it.launched);
     }
     // One line under a filtered (flattened) row: where it sits in its program, or in the freestanding forest.
     function breadcrumb(it) {
@@ -3019,14 +2970,15 @@
     // Line 1's name with that handle at its left, where the name does not already carry it: Dan's flow starts from a tap on it.
     function handleName(name,handle) {
       if(!handle || String(name).includes(handle))return name;
-      const number=/^\[ap:[A-Z0-9]+\](-\d{3})$/.exec(handle)?.[1];
+      const split=String(handle).lastIndexOf(']'),suffix=String(handle).slice(split+1);
+      const number=split>=0 && anchorPattern().test(String(handle).slice(0,split+1)) && /^-\d{3}$/.test(suffix)?suffix:null;
       if(number && String(name).startsWith(number))return handle+String(name).slice(number.length);
       return handle+' · '+name;
     }
     // ---- where a socket sits (View's root widget asks; the tree is the sidebar's own, nothing is read for it)
     // One identity for a handle: an Anchor Point by its core, a UUID by its first 8 hex (a socket is stored either way).
     function handleKey(handle) {
-      const text=String(handle || '').trim(),ap=/^\[ap:([A-Za-z0-9]{3,16})\]$/.exec(text);if(ap)return 'ap:'+ap[1].toUpperCase();
+      const text=String(handle || '').trim(),ap=anchorPattern().exec(text);if(ap)return 'ap:'+(ap[1] || text.slice(4,-1)).toUpperCase();
       const hex=/^([0-9a-f]{8})(?:-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})?$/i.exec(text);return hex?'hex:'+hex[1].toLowerCase():null;
     }
     function positionLine(it) {
@@ -4465,21 +4417,21 @@
     //   id=opc-pane@ocItem,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=Shared desktop/phone OpenCode rows show owned-shell waiting and background doorbells separately from busy foreground waits and inferred ancestor waits; source failures stay unknown. A root Manager's row shows its unread rounds after its name (unreadOf); a worker's launch row is the line under its name (launchLine). A session note sits under the row. On desktop a row click folds its children and ▤ opens the conversation, reversed on a Manager entry alone (History's read-only copy included): its click takes ▤'s path and ▸ on the rail folds. Existing inline counts stars menus conversation icons History and detail lanes remain intact.,
+    //   comment=Paint desktop and phone OpenCode rows from server display names and typed waits, distinguishing blocking calls, background tasks and inferred ancestor waits without command parsing. Preserve source uncertainty, unread rounds, launch rows, notes, stars, menus, detail lanes and History. Desktop row clicks fold children and the conversation chip opens them; Manager rows retain their reversed click behavior.,
     // ]
     function ocItem(it,crumb=null,treeHidden=false,tap=null,under=null) {
-      const r=it.row,roleName=nodeRole(it),open=state.glances.has(r.id),entry=activityOf(it.key),fact=ocEvidence(r),blocking=blockingWaits(r),background=waitsOf(r),waits=[...blocking,...background];
+      const r=it.row,roleName=nodeRole(it),open=state.glances.has(r.id),entry=activityOf(it.key),fact=ocEvidence(r),blocking=blockingWaits(r),background=waitsOf(r).filter(wait=>!wait.blocking),waits=[...blocking,...background];
       const item=element('div',undefined,'session-item oc-item');item.classList.toggle('active',entry.own==='busy');item.classList.toggle('glancing',open);
       const button=element('button',undefined,'session-open');button.type='button';button.dataset.anchor=it.key;
-      const shellLines=background.map(wait=>wait.recogniser?waitDescription(wait):
+      const shellLines=background.map(wait=>wait.kind?waitDescription(wait):
         (globalThis.opcToolPreview?.preview(wait.task.tool_input,'shell') || 'running shell (command not recorded)')+
         ' · since '+(clock(wait.task.started_at) || 'not recorded'));
       const waitText=[blocking.length?blocking.map(waitDescription).join('\n'):null,
         background.length?'Waiting on '+background.length+' running shell'+(background.length===1?'':'s')+' (waiting, not blocked). Shell completion notifies its owner; a remote job is observed only through that shell.\n'+shellLines.join('\n'):null,
         entry.inferred?'Waiting (best effort): '+OC_WAITING_NOTE:null].filter(Boolean).join('\n') || null;
-      const recognised=background[0]?.recogniser,backgroundFlag=recognised && background.every(w=>w.recogniser===recognised)?recognised.flag:'waiting';
+      const recognised=background[0],backgroundFlag=recognised?.kind && background.every(w=>w.kind===recognised.kind)?recognised.flag || (recognised.kind==='doorbell'?'🔔 Doorbell':recognised.kind==='map-refresh'?'🗺️ Map refresh':'waiting'):'waiting';
       item.classList.toggle('reveal-flash',flashing(it.key));
-      const line=nameLine(roleName,handleName(nodeName(it),treeHandle(it)),waitText,blocking.length?(blocking.some(w=>w.recogniser.kind==='doorbell')?'🔔 Waiting on helper':'🗺️ Map refresh'):backgroundFlag,under);
+      const line=nameLine(roleName,handleName(nodeName(it),treeHandle(it)),waitText,blocking.length?(blocking.some(w=>w.kind==='doorbell')?'🔔 Waiting on helper':'🗺️ Map refresh'):backgroundFlag,under);
       // A root OpenCode Manager's unread rounds right after its name (unreadOf; hidden at 0).
       const unread=unreadBadge(unreadOf(r,unreadKey(r,true),true,button,entry.any));if(unread)line.querySelector('.name-text')?.after(unread);
       const badge=rollupBadge(entry,{treeHidden,agentsHidden:false});if(badge)line.append(badge);button.append(line);
@@ -4487,10 +4439,11 @@
       item.classList.toggle('in-active-program',!!crumb && it.home.active===true);
       const meta=element('span',undefined,'session-meta');
       // A freestanding row has no program row above it to name its Manager Session, so it names it itself.
-      const forManager=it.home.forest && typeof r.managerSession==='string'?'for Manager-Session-'+r.managerSession:null;
+      const forManager=it.home.forest && typeof r.managerSession==='string'?'for '+managerName(r.managerSession):null;
       const status=fact.busy===null?(state.oc.stale?'OpenCode unavailable (last known) · ':'')+'activity unknown (last observation stale/unavailable)':
         entry.own==='busy'?'busy':entry.own==='waiting'?'waiting':fact.shellError?'activity unknown (shell activity unavailable)':'idle';
-      const statusNode=element('span',' '+[status,fact.toolStatus==='unavailable'?'running tool details unavailable':null,r.outcome,shortModel(r.model),dollars(r.cost),forManager,roleName==='manager'?'Manager · select to Send':null].filter(Boolean).join(' · '),'meta-status');
+      const wake=wakeDescription(r);
+      const statusNode=element('span',' '+[status,fact.toolStatus==='unavailable'?'running tool details unavailable':null,r.outcome,shortModel(r.model),dollars(r.cost),forManager,wake?'wake: '+wake:null,roleName==='manager'?'Manager · select to Send':null].filter(Boolean).join(' · '),'meta-status');
       statusNode.title=[fact.at?'Busy/idle observed '+clock(fact.at/1000):'Busy/idle from the session inventory',fact.error,
         fact.shellAt?'Owned shells observed '+clock(fact.shellAt/1000):null,fact.shellError,
         state.oc.stale?'Session names/metadata are last known; inventory unavailable':null].filter(Boolean).join('\n');
@@ -4551,12 +4504,12 @@
       actions.append(glanceChip());if(tap)sessionFoldControls(actions,tap.open,tap.fold,tap.expand);
       const pin=!crumb && it.home.forest && !it.parent?showcaseButton('session:opencode:'+r.id):null;if(pin)actions.append(pin);
       const star=sessionStar(line,'session:opencode:'+r.id,item);if(star)actions.append(star);
-      const noteTitle=shortTitle(r.title) || r.title || r.id,noteEdit=/^ses_[A-Za-z0-9]+$/.test(r.id || '')?noteButton('session:opencode:'+r.id,noteTitle):null;if(noteEdit)actions.append(noteEdit);
+      const noteTitle=displayName(r),noteEdit=/^ses_[A-Za-z0-9]+$/.test(r.id || '')?noteButton('session:opencode:'+r.id,noteTitle):null;if(noteEdit)actions.append(noteEdit);
       sessionActions(actions);if(managerClick && tap)actions.append(managerFoldChip(tap.open,tap.toggle));item.append(actions);
       const note=noteBlock('session:opencode:'+r.id,it.key,noteTitle);if(note)item.append(note);
       const links=waitLinks(waits);if(links)item.append(links);
       const detail=teleDetail(r.id,entry.own!=='quiet');if(detail){detail.dataset.anchor=it.key+':tele';item.append(detail);}
-      if(open){const glance=glanceBox(r.id,{title:shortTitle(r.title) || r.title || r.id,label:ROLE_BADGE[roleName] || 'OpenCode',program:sessionProgram(r),
+      if(open){const glance=glanceBox(r.id,{title:displayName(r),label:ROLE_BADGE[roleName] || 'OpenCode',program:sessionProgram(r),
         kind:r.kind || null,role:typeof r.role==='string'?r.role:null,ocRole:roleName || null});glance.dataset.anchor=it.key+':glance';item.append(glance);}
       return item;
     }
@@ -4651,7 +4604,7 @@
     //   id=opc-pane@renderClaudeInventory,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=Rebuild shared sidebar trees with collapsed fresh-view defaults and shared family order, filters, marks, anchors and detail lanes. Favorite programs order by latest activity, full and quick together, unknown below; other sections keep their placement. The live Running filter shows only the existing Running now group, with the same placements and folds. While selecting (selectMode), each program section's heading gets Select all N shown over the program rows it draws, and the selection bar is repainted after the swap. An open actions menu holds background replacements even during its opening click: a viewport-fitted body portal can cause pointerleave before the click's list hint clears. Explicit actions and History authority stay unchanged.,
+    //   comment=Rebuild shared sidebar trees using typed display names and runtime-neutral wait projections with metadata-backed identity formatting. Preserve collapsed defaults, family order, filters, marks, anchors, detail lanes and latest-activity favorites. Running and selection views retain their existing rows and folds; open action menus hold background replacement. Explicit actions and History authority stay unchanged.,
     // ]
     function inventory(now=false) {
       state.fallbackManager=null; // one fallback choice per render, shared by every family's membership test
@@ -4803,11 +4756,11 @@
         const managerClick=!sidebarOnly && realRole(row)==='manager' && role(row)!=='subagent' && !node?.parent,openConversation=()=>{showPane('conversation');void browse(row);};
         item.classList.toggle('reveal-flash',flashing(activityKey));
         const name=handleName(node?nodeName(node):displayName(row),node?treeHandle(node):typeof row.socket==='string'?row.socket.trim():null),background=backgroundCount(row);
-        const waits=entry.own==='waiting'?waitsOf(row):[],recogniser=waits[0]?.recogniser;
-        const waitingText=recogniser && waits.every(w=>w.recogniser===recogniser)?recogniser.flag:'waiting';
+        const waits=entry.own==='waiting'?waitsOf(row):[],firstWait=waits[0];
+        const waitingText=firstWait?.kind && waits.every(w=>w.kind===firstWait.kind)?firstWait.flag || (firstWait.kind==='doorbell'?'🔔 Doorbell':firstWait.kind==='map-refresh'?'🗺️ Map refresh':'waiting'):'waiting';
         const waitLines=waits.map(wait=>{
-          const {task,recogniser}=wait;
-          if(recogniser)return waitDescription(wait);
+          const {task}=wait;
+          if(wait.kind)return waitDescription(wait);
           if(task?.tool_input && typeof task.tool_input==='object') {
             const {command,description,name}=task.tool_input;
             return globalThis.opcToolPreview.preview({command,description},name);
@@ -5054,14 +5007,14 @@
         // facts (no read), so it fills in on the refresh that completes them and is absent while neither is known.
         const meta=element('span',undefined,'program-meta'),hover=turnTimes(facts.firstAt,facts.activityAt,facts.why);
         const trimmed=p.trimmed?' ('+p.trimmed+' trimmed into 📦 History)':'';
-        const status=element('span',['[ap:'+p.core+']',p.managerSession?'from Manager-Session-'+p.managerSession:null,p.count+' session'+(p.count===1?'':'s')+trimmed,p.conductorListed?null:'Conductor not listed'].filter(Boolean).join(' · '),'meta-status');
+        const status=element('span',['[ap:'+p.core+']',p.managerSession?'from '+managerName(p.managerSession):null,p.count+' session'+(p.count===1?'':'s')+trimmed,p.conductorListed?null:'Conductor not listed'].filter(Boolean).join(' · '),'meta-status');
         if(trimmed)status.title=p.trimmed+' of this program’s conversations were trimmed from the live stores; each is kept in 📦 History (Show → 📦 History). A trimmed session still listed here says so on its own row.';
         meta.append(status);
         const liveMark=alsoLive('program:'+p.core);if(liveMark)meta.append(liveMark);
         const times=rowTimes(facts.firstAt,facts.activityAt,hover,'The earliest first turn and the latest activity across its listed sessions, Eastern time\n'+basis);
         if(times){meta.classList.add('meta-times');meta.append(element('span',' '),times);}
         head.append(toggle,title,meta);
-        head.title=hover+'\n'+p.title+'\n[ap:'+p.core+'] · '+(p.kind==='quick'?'quick program':'full program')+(p.active?' · active now (a session in it has its turn open or is waiting)':p.live?' · running':' · ended')+(p.managerSession?' · launched from Manager-Session-'+p.managerSession:'')+'\nClick to '+(open?'close':'open')+' it';
+        head.title=hover+'\n'+p.title+'\n[ap:'+p.core+'] · '+(p.kind==='quick'?'quick program':'full program')+(p.active?' · active now (a session in it has its turn open or is waiting)':p.live?' · running':' · ended')+(p.managerSession?' · launched from '+managerName(p.managerSession):'')+'\nClick to '+(open?'close':'open')+' it';
         head.setAttribute('aria-expanded',String(open));head.dataset.anchor=p.key;head.classList.toggle('reveal-flash',flashing(p.key));pressable(head,()=>{setViewOpen(p.key,!open,entry);inventory();});
         box.append(head);
         const sealLine=sealControl(p.core,'line',undefined,true);if(sealLine)box.append(sealLine); // outside the head's tap target
@@ -5196,7 +5149,7 @@
       if(state.archive || archived(row) || state.renaming || !open.parentNode)return;
       const current=sessionName(row),automatic=current===row.uuid || /^Session [0-9a-f]{8}$/.test(current);
       const input=element('input',undefined,'session-rename-input');input.type='text';input.maxLength=80;input.spellcheck=false;
-      input.value=automatic?'':current;input.placeholder='Manager-Session-NNN';input.setAttribute('aria-label','New name for '+current);
+      input.value=automatic?'':current;input.placeholder=managerName('NNN');input.setAttribute('aria-label','New name for '+current);
       state.renaming={uuid:row.uuid};open.parentNode.insertBefore(input,open);open.hidden=true; // an input inside a button would not type
       let done=false;
       const finish=async save=>{
@@ -7852,11 +7805,40 @@
         'Expand the list area: hide header extras and keep the Show row; list sections, filters and folds stay unchanged';
       if(save)try{doc.defaultView?.localStorage?.setItem(COMPACT_HEADER,String(compact));}catch(_){/* display preference only */}
     }
+    // Shared by the viewer and wire's V2 controls. These helpers capture only createClaudeHistory state.
+    function v2CanonicalId(session) {
+      if(!session)return null;
+      if(session.backend==='history' && typeof session.key==='string') {
+        const idx=session.key.indexOf(':');
+        return idx>=0?session.key.slice(idx+1):session.key;
+      }
+      if(isOpenCode(session) && typeof session.id==='string')return session.id;
+      if(isAntigravity(session)) {
+        if(typeof session.executionId==='string' && session.executionId.startsWith('agy-'))return session.executionId;
+        if(typeof session.uuid==='string' && session.uuid)return 'agy-'+session.uuid;
+      }
+      if(typeof session.executionId==='string' && /^(cc-|agy-)/.test(session.executionId))return session.executionId;
+      if(typeof session.uuid==='string' && session.uuid)return 'cc-'+session.uuid;
+      return null;
+    }
+    function postToV2Frame(frameId, msg) {
+      const frame=$(frameId);
+      if(!frame?.getAttribute?.('src'))return;
+      try { frame.contentWindow?.postMessage({schemaVersion:1,...msg}, origin); } catch(_) {}
+    }
+    function syncV2Selection(explicitId=null) {
+      const sid=explicitId || v2CanonicalId(state.session);
+      if(!sid)return;
+      state.v2SelectedId=sid;
+      postToV2Frame('v2-conversation-frame',{type:'v2-active-session',sessionId:sid});
+      postToV2Frame('v2-programs-frame',{type:'v2-active-session',sessionId:sid});
+      postToV2Frame('v2-rounds-frame',{type:'v2-active-session',sessionId:sid});
+    }
     // @beacon[
     //   id=opc-pane@wireHistory,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=Connects the existing desktop Programs and Conversation controls to the viewer, including the independent Desk/star/note Rounds display toggles on the existing filter seam. Reload reopens through the selection owner. Deliberate scroll input retires the pending owned write before native delivery; shared Rounds pills, badge updates and edge policy keep their existing handlers.,
+    //   comment=Connect the existing desktop Programs and Conversation controls to the viewer, including Desk star and note Rounds toggles. Shared V2 bridge helpers live in createClaudeHistory scope so viewer selection and rounds visibility use the same existing behavior. Reload uses the selection owner; scroll input, Rounds pills, badges and edge policy retain their handlers.,
     // ]
     function wire() {
       programsShown();
@@ -8061,34 +8043,6 @@
       // validated again here, GET only) so an empty/new Manager is readable without CodeNomad.
       view?.addEventListener?.('message',event=>{if(event.source===parentEditor && event.origin===origin && event.data?.schemaVersion===1 &&
         event.data?.type==='browse-opencode' && typeof event.data.sessionId==='string' && /^ses_[A-Za-z0-9]{8,64}$/.test(event.data.sessionId)){showPane('conversation');void openOpenCode(event.data.sessionId);}});
-    function v2CanonicalId(session) {
-      if(!session)return null;
-      if(session.backend==='history' && typeof session.key==='string') {
-        const idx=session.key.indexOf(':');
-        return idx>=0?session.key.slice(idx+1):session.key;
-      }
-      if(isOpenCode(session) && typeof session.id==='string')return session.id;
-      if(isAntigravity(session)) {
-        if(typeof session.executionId==='string' && session.executionId.startsWith('agy-'))return session.executionId;
-        if(typeof session.uuid==='string' && session.uuid)return 'agy-'+session.uuid;
-      }
-      if(typeof session.executionId==='string' && /^(cc-|agy-)/.test(session.executionId))return session.executionId;
-      if(typeof session.uuid==='string' && session.uuid)return 'cc-'+session.uuid;
-      return null;
-    }
-    function postToV2Frame(frameId, msg) {
-      const frame=$(frameId);
-      if(!frame?.getAttribute?.('src'))return;
-      try { frame.contentWindow?.postMessage({schemaVersion:1,...msg}, origin); } catch(_) {}
-    }
-    function syncV2Selection(explicitId=null) {
-      const sid=explicitId || v2CanonicalId(state.session);
-      if(!sid)return;
-      state.v2SelectedId=sid;
-      postToV2Frame('v2-conversation-frame',{type:'v2-active-session',sessionId:sid});
-      postToV2Frame('v2-programs-frame',{type:'v2-active-session',sessionId:sid});
-      postToV2Frame('v2-rounds-frame',{type:'v2-active-session',sessionId:sid});
-    }
     async function selectFromV2(rawId, {forceReload=false}={}) {
       if(typeof rawId!=='string' || !rawId.trim())return;
       const sid=rawId.trim();
@@ -8267,7 +8221,7 @@
     // and otherwise the line being read stays put (the module anchors on the innermost block at the viewport's top).
     globalThis.opcItemStars?.holdReading?.({scroller:()=>$('history-viewport'),following:()=>state.follow && !!state.session,pin:stickToLatest});
     wire();return {list,browse,page,latest,inspect,poll,pollDelay,useTarget,targetMessage,state,conversationSnapshot:snapshot,controls,reconcile,flushRepaints,activity,children,setFollow,enforceFollow,selectionChanged,leftConversation,classify,jump,renderActivity,setActivityHidden,clock,fullTime,tickCallTimers,
-      inventory,selectManagerFamily,loadManagerFamily,detailFlush,sidebarFreshness,startRename,setView,historyPage,starKey,starButton,loadStars,toggleStar,loadShowcase,toggleShowcase,loadBookmarks,toggleBookmark,bookmarkButton,loadSessionNotes,saveSessionNote,openSessionNote,atStart,loadOlder,loadNewer,navigate,jumpLoading,toFirst,lineageTree,ocList,pollOpenCodeActivity,ocEvidence,blockingWaits,waitDescription,toggleGlance,pollGlances,openInCodeNomad,focusPoll,shortTitle,setSideWidth,
+      inventory,selectManagerFamily,loadManagerFamily,detailFlush,sidebarFreshness,startRename,setView,historyPage,starKey,starButton,loadStars,toggleStar,loadShowcase,toggleShowcase,loadBookmarks,toggleBookmark,bookmarkButton,loadSessionNotes,saveSessionNote,openSessionNote,atStart,loadOlder,loadNewer,navigate,jumpLoading,toFirst,lineageTree,ocList,pollOpenCodeActivity,ocEvidence,blockingWaits,waitsOf,waitDescription,displayName,toggleGlance,pollGlances,openInCodeNomad,focusPoll,setSideWidth,
       reconnect,resync,edge,identityOf,isSelected,waitingNow,setAllPrograms,cyclePhoneTree,setSidebarHover,foldFavorites,favoritePaths,openOpenCode,openCodeSession,address,mailbox,header,
       programPosition,positionWhenReady,revealInList,originOf,openInView,handleKey,haltOf,haltBanner,turnAt,callTurn,callStar,showPane,openView,showTurn,viewChanged,roundsHost,runningItems,openRunning,recentItems,runningEntry,runningAction,runningControls,runningSelection,
       compactHeader,programsShown,loadProgramCards,openProgramCards,closeProgramCards,paintProgramCards,changeProgramCards,openStars,conversationKey,currentManager,openCurrentManager,managerConversation,
