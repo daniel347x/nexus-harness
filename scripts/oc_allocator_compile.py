@@ -19,6 +19,7 @@ import re
 import sys
 
 from oc_allocator import Agents, AGENTS_DIR, RULES, model_family, provider_families, _group_of, _ledger_settings
+import seat_roles   # config/launch_modes.toml's launch-mode authority, read by the one stdlib registry loader
 
 
 # @beacon[
@@ -226,25 +227,15 @@ def _role(value) -> str:
 #   id=oc-allocator-compile@_launch_modes,
 #   slice_labels=opc-allocator,opc-fork-lane,
 #   kind=ast,
-#   comment=Normalize native route launch-mode declarations with inline quick and conductor strings beside _ladder_launch_mode and _cast_launch_mode.,
+#   comment=Normalize native route launch-mode declarations through config/launch_modes.toml (seat_roles.normalize_launch_modes), rejecting an empty declaration, beside the _ladder_launch_mode and _cast_launch_mode delegates to the same registry.,
 # ]
 def _launch_modes(value) -> tuple[str, ...]:
-    """Normalize a native entry's launch declaration to an ordered tuple of non-empty mode names."""
-    if value is None:
-        return ("quick",)
-    raw = [value] if isinstance(value, str) else value
-    if not isinstance(raw, (list, tuple)):
-        raise ValueError(f"native launch must be a string or list of strings, got {value!r}")
-    modes = []
-    for item in raw:
-        if not isinstance(item, str) or not item.strip():
-            raise ValueError(f"native launch mode must be a non-empty string, got {item!r}")
-        mode = item.strip()
-        if mode not in modes:
-            modes.append(mode)
-    if not modes:
+    """Normalize a native entry's launch declaration through config/launch_modes.toml (the registry authority):
+    None takes its default native mode, a bare string is one mode, only declared modes pass (duplicates dropped in
+    first-seen order), and an empty list or tuple names none."""
+    if isinstance(value, (list, tuple)) and not value:
         raise ValueError("native launch must name at least one launch mode")
-    return tuple(modes)
+    return seat_roles.normalize_launch_modes(value)
 
 
 def _route_launch(value, mode: str | None = None):
@@ -261,18 +252,15 @@ def _route_launch(value, mode: str | None = None):
 
 
 def _ladder_launch_mode(ladder_name: str, mapped_roles: list[str]) -> str:
-    if _role(ladder_name) == "conductor" or any(_role(role) == "conductor" for role in mapped_roles):
-        return "conductor"
-    return "quick"
+    """A ladder's launch mode by config/launch_modes.toml (seat_roles.ladder_launch_mode): its Conductor mode when
+    the ladder or a mapped role is a Conductor one, else the default native mode."""
+    return seat_roles.ladder_launch_mode(ladder_name, mapped_roles)
 
 
 def _cast_launch_mode(row: dict, roles: dict | None = None) -> str:
-    role = _role(row.get("role"))
-    if role == "conductor":
-        return "conductor"
-    if roles and any(role == _role(r) and _role(ladder) == "conductor" for r, ladder in roles.items()):
-        return "conductor"
-    return "quick"
+    """A cast row's launch mode by config/launch_modes.toml (seat_roles.cast_launch_mode): its Conductor mode for a
+    Conductor role or Conductor-ladder mapping, else the default native mode."""
+    return seat_roles.cast_launch_mode(row, roles)
 
 
 def role_ladder(role: str | None, roles: dict[str, str], ladders: dict | None = None) -> str | None:

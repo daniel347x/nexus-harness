@@ -23,6 +23,28 @@ from urllib.parse import urlencode
 from oc_client import (OpenCodeError, oc_get, oc_inbox, oc_messages, oc_recent_messages, oc_request,
                        oc_sessions, oc_status, model_ref_str)
 import oc_fork_packet
+import seat_roles
+
+
+# @beacon[
+#   id=oc-manager-fork@fork_report,
+#   slice_labels=opc-fork-lane,opc-claude-seats,opc-room-api,
+#   kind=ast,
+#   comment=Read a Manager fork's committed report and program dispositions through Room.fork_report on Store.reader; an absent store or report returns None and never falls back to prose.,
+# ]
+def fork_report(fork_session: str) -> dict | None:
+    """The shared read-only report lookup for Manager forks and their doorbell; no schema writes or prose reads."""
+    from engine.room import Room
+    from engine.store import Store, default_path
+
+    if not default_path().exists():
+        return None
+    store = Store.reader()
+    try:
+        answer = Room(store).fork_report(fork_session)
+        return answer["data"] if answer.get("ok") and isinstance(answer.get("data"), dict) else None
+    finally:
+        store.close()
 
 
 def state_dir():
@@ -284,7 +306,7 @@ def settle_start(sid, call, mid, metadata, claims, save, **extra):
 #   id=oc-manager-fork@start,
 #   slice_labels=opc-basic,opc-fork-lane,
 #   kind=ast,
-#   comment=OpenCode Manager self-fork stamps manager_fork with registry job class and Manager accounting owner; retain authority shell context model and Kimi admission in-lock cap claims transaction receipts packet and exact result behavior without a Claude-host dependency.,
+#   comment=OpenCode Manager self-fork uses seat_roles doorbell defaults and stamps manager_fork with registry job class and Manager accounting owner; retain shell context model Kimi admission in-lock cap claims transaction receipts and packet without a Claude-host dependency.,
 # ]
 def start(*, title, forklift=False, doorbell=None, variant=None, environ=None, seat=None, allow_high_context=False,
           row=None, allow_gpt62=False):
@@ -347,7 +369,7 @@ def start(*, title, forklift=False, doorbell=None, variant=None, environ=None, s
             if variant:
                 set_model(sid, model)
             bell = ("none" if doorbell == "none" else "foreground" if not background else
-                    doorbell or oc_seat.DEFAULT_FORK_DOORBELL)
+                    doorbell or seat_roles.default_fork_doorbell())
             saver = oc_fork_packet.save_when_ready(pending, sid, {oc_fork_packet.LAUNCH_DOCTRINE: oc_seat.launch_doctrine(
                 sid=sid, session=number, title=title, forklift=forklift, bell=bell, runtime="opencode")})
             pkt = oc_fork_packet.gather("always")

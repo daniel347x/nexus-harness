@@ -179,14 +179,32 @@ def test_next_create_forwards_the_authors_kind_without_guessing(tmp_path, kind):
 
 def test_handoff_names_report_human_log_and_working_note_at_the_daemon(tmp_path, monkeypatch):
     from test_oc_handoff import HandoffRuntime, execute, request_for
+    from engine.prog.bookkeeping import Bookkeeping
+    from engine.store import Store
+    with Store.open() as store:
+        Bookkeeping.ensure(store)
+        Bookkeeping(store).mark_migrated()
     runtime = HandoffRuntime(tmp_path)
+    existing = set(runtime.notes)
     read_note = runtime.read_note
 
-    async def framed_read(handle):
+    async def artifact_readback(handle):
         name, note = await read_note(handle)
-        return name, "\n" + note
+        # Capture verification removes the reader's presentation newline. The existing state export,
+        # unlike a new capture, must retain the same raw bytes supplied by this fixture's inventory.
+        return name, "\n" + note if handle not in existing else note
 
-    monkeypatch.setattr(runtime, "read_note", framed_read)
+    monkeypatch.setattr(runtime, "read_note", artifact_readback)
+    call = runtime.call
+
+    async def fixture_call(family, verb, params, **kwargs):
+        if (family, verb) == ("node", "scry"):
+            from test_oc_step import earlier_reply
+            assert params["root_handle"] == "[ap:PROG]"
+            return earlier_reply((await runtime.inventory("[ap:PROG]"))["nodes"])
+        return await call(family, verb, params, **kwargs)
+
+    monkeypatch.setattr(runtime, "call", fixture_call)
     del runtime.notes["[ap:ARTIFACTS]"]
     del runtime.parents["[ap:ARTIFACTS]"]
     request = request_for(runtime)
@@ -195,7 +213,7 @@ def test_handoff_names_report_human_log_and_working_note_at_the_daemon(tmp_path,
     request["development_artifacts"] = [{"root": "/tmp/opencode/record-kind-fixture",
                                          "needs": "The next worker.", "release": "At integration."}]
     result = execute(runtime, request)
-    assert result["outcome"] == "completed", result
+    assert result["outcome"] == "completed", result.get("pending") or result
     captures = [p for f, v, p, _ in runtime.calls if (f, v) == ("anchor", "point.capture")]
     kinds = {p["name"]: p["record_kind"] for p in captures}
     assert any(name.startswith("Working note") and kind == "note" for name, kind in kinds.items())
@@ -217,10 +235,10 @@ def test_fork_receipt_and_human_child_name_their_kinds(monkeypatch, tmp_path, fo
         return "[ap:PARENT]"
 
     monkeypatch.setattr(oc_seat, "receipt_dock", dock)
+    monkeypatch.setattr(oc_seat, "launched_conductors", lambda fork: ([], None))
     assert oc_seat.fork_receipt(title="The job", sid="ses_fork", forklift=forklift, session="999") == "[ap:BORN01]"
     assert daemon.calls[0][2]["record_kind"] == "socket" and daemon.calls[0][2]["ap_id"] == "auto"
-    report = "ROUTE: answer\n\nFor the human →\n\nPrograms:\n- none · No program was needed.\n"
-    assert oc_seat.cmd_report(report_args(tmp_path, report)) == 0
+    assert oc_seat.cmd_report(report_args(tmp_path, "Answer only.")) == 0
     captures = [p for f, v, p in daemon.calls if (f, v) == ("anchor", "point.capture")]
     assert [p["record_kind"] for p in captures] == ["socket", "human"]
     assert all(p["ap_id"] == "auto" for p in captures)

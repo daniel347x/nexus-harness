@@ -57,6 +57,9 @@ from typing import Any, Callable
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
+# The role registries are config/seat_roles.toml read by seat_roles (one authority, no copy here): SEAT_ROLES is what
+# the concurrency cap counts, LAUNCH_ROLES what a script may start (Managers are the pane's, never a script's).
+from seat_roles import LAUNCH_ROLES, SEAT_ROLES, excluded_from_cap_fork_sources  # noqa: E402
 
 REPO = HERE.parent
 AGENT_DIR = REPO / "agents" / "agent"
@@ -66,8 +69,6 @@ DEFAULT_SOCKET = Path(f"/tmp/opencode/cc-{os.getuid()}/host.sock")   # = claude_
 SOCKET_ENV = "OC_CLAUDE_HOST_SOCKET"
 BACKEND_ENV = "OC_CLAUDE_BACKEND"
 SEAT_INTERFACE = 1                               # the host health field `seat_interface` this code needs
-SEAT_ROLES = ("worker", "helper", "base")        # the roles the concurrency cap counts
-LAUNCH_ROLES = ("conductor", "worker", "helper", "base")   # Managers are the pane's, never a script's
 HOST_START = "bash /mnt/e/__daniel347x/__Dan_Root/__repos/opencode-companion/scripts/claude_host.sh start"
 
 EXIT_DONE, EXIT_ERROR, EXIT_RUNNING, EXIT_CONTEXT = 0, 1, 2, 3
@@ -1170,13 +1171,14 @@ def busy_sessions(host: Any, *, wait: bool | None = None) -> list[dict]:
 #   id=oc-backend@conductor_fork,
 #   slice_labels=opc-claude-seats,opc-fork-lane,
 #   kind=ast,
-#   comment=Identify Conductor forks (fork_source == conductor) excluded from SEAT_ROLES concurrency caps alongside the duplicate SEAT_ROLES tuple in claude_headless/catalog/launch.py.,
+#   comment=Identify Conductor forks (fork_source naming a role in config/seat_roles.toml [fork_exclusions].excluded_from_cap_fork_sources) excluded from the TOML-derived SEAT_ROLES concurrency caps.,
 # ]
 def conductor_fork(labels) -> bool:
-    """Whether a session's launch labels make it a Conductor fork (`fork_source: conductor`, oc_seat fork --self;
-    contract [ap:CCKOJZ] §9.4): left out of the Claude seat cap, never counted toward it and never refused by it
-    (§9.7, rulings R2 and R11). The host's check_launch makes the same test on its cards."""
-    return isinstance(labels, dict) and labels.get("fork_source") == "conductor"
+    """Whether a session's launch labels make it a Conductor fork (``fork_source`` names a role excluded by
+    config/seat_roles.toml's [fork_exclusions].excluded_from_cap_fork_sources, today ``conductor``; oc_seat fork
+    --self, contract [ap:CCKOJZ] §9.4): left out of the Claude seat cap, never counted toward it and never refused
+    by it (§9.7, rulings R2 and R11). The host's check_launch makes the same test on its cards."""
+    return isinstance(labels, dict) and labels.get("fork_source") in excluded_from_cap_fork_sources()
 
 
 def counted_seat(row: dict) -> bool:

@@ -9,10 +9,11 @@ Docs: docs/REFERENCE.md · docs/claude-headless-host.md · docs/conductor-forks.
 from __future__ import annotations
 
 import argparse, asyncio, hashlib, json, math, os, re, shlex, sys, threading, time, unicodedata, uuid
+from collections.abc import Mapping
 from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
-from typing import Callable, NamedTuple
+from typing import Any, Callable, NamedTuple
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from oc_common import (PRIMARY_WORKER_CLAUSE, Workflowy, ap_core, cap_line, cap_list, catalog_window, context_profile,  # noqa: E402
@@ -37,6 +38,8 @@ import oc_socket_wait  # noqa: E402  — the socket doorbell (wait --socket): a 
 import oc_stamp  # noqa: E402  — the launch stamp (row · leg · socket · launcher · program) and the send stamp
 import oc_receipt  # noqa: E402  — Contract C (§3) command receipts under --json
 import session_kinds  # noqa: E402 — the sole kind, birth class and accounting-owner catalog
+import seat_roles  # noqa: E402 — Python-only role, launch-mode and fork-receipt registries
+from oc_manager_fork import fork_report as _load_fork_report  # noqa: E402 — one read-only Room adapter
 from engine.meta import vocab  # noqa: E402  — every relationship key a start writes, in each backend's spelling
 from conductor_fence import ConductorHoldUnknown, require_conductor_hold  # noqa: E402 — the one retired-Conductor CLI fence
 
@@ -3192,28 +3195,18 @@ FORK_WAIT_MAX = 3000
 FORK_RESULT_TAIL = 20000
 """A fork's result is its final message: both bells print it whole up to this many characters."""
 
-FORK_DOORBELLS = ("auto", "launch", "program")
+FORK_DOORBELLS = seat_roles.FORK_DOORBELLS
 """Every fork's bells (`quick --fork-self --doorbell …`, `wait --fork … --doorbell …`; none is the call's own): auto,
-the default, rings when the fork ends, or, for the one quick program it launched, as its RING line says
-(launch_doctrine); launch never waits for a program's stop; program waits for one quick program's stop."""
-DEFAULT_FORK_DOORBELL = "auto"
+the default, reads the committed ring mode for one quick program; launch never waits for a program's stop;
+program waits for one quick program's stop."""
+DEFAULT_FORK_DOORBELL = seat_roles.DEFAULT_FORK_DOORBELL
 FORKLIFT_DOORBELLS, DEFAULT_FORKLIFT_DOORBELL = FORK_DOORBELLS, DEFAULT_FORK_DOORBELL   # the older names
 
-RING_LINE = re.compile(r"(?im)^[\s>*`_-]*RING[*`_]*\s*:[*`_\s]*(NOW|AT END)\b(.*)$")
-"""A fork's own choice for the one quick program it launched, one line of its final message: `RING: NOW · why` or
-`RING: AT END · why`."""
-
-PROGRAMS_BLOCK = re.compile(r"(?m)^Programs:[ \t]*\n(?:[ \t]*\n)*- \S")
-"""seat report's check: a line `Programs:` followed by at least one `- ` line (contract [ap:NO3P6I] §2.5)."""
-
-FORK_REPORT = re.compile(r"\A\[ap:[A-Za-z0-9]+\][ \t]*\n")
-"""A fork report's leading receipt; PROGRAMS_BLOCK checks its disposition after any narrative or metadata."""
-
-RESULT_TAG = "sift-programs--expand"
+RESULT_TAG = seat_roles.SHARED_RESULT_TAG
 """Every fork's result page carries it, so it joins the program-sifting lens the finder digs in."""
-FORK_RESULT_TAG = "prog-fork-result"
+FORK_RESULT_TAG = seat_roles.fork_receipt_tag("quick_fork")
 """Typed kind tag on a quick fork worker's receipt page before it launches a Conductor."""
-FORKLIFT_TAG = "prog-forklift"
+FORKLIFT_TAG = seat_roles.fork_receipt_tag("forklift")
 """Typed kind tag on a forklift receipt page (at launch or once retitle_launched promotes it)."""
 
 CLAIM_POLL_S = 5.0
@@ -3313,83 +3306,176 @@ def drop_fork_receipt(receipt: str) -> None:
               "it stays empty", flush=True)
 
 
+def _wf_ack(raw: Any) -> dict:
+    """Accept decoded client acknowledgements and confirmed live JSON-string envelopes."""
+    if isinstance(raw, dict):
+        if raw.get("success") is False:
+            raise RuntimeError(f"Workflowy write was not confirmed: {raw}")
+        return raw
+    ack = note_json(raw)
+    if not isinstance(ack, dict) or ack.get("success") is not True:
+        raise RuntimeError(f"Workflowy write was not confirmed: {raw}")
+    return ack
+
+
+def _report_json_value(value: str) -> Any:
+    """Read a JSON value or a UTF-8 JSON file, with '-' as the command's one stdin source."""
+    text = str(value)
+    if not text.lstrip().startswith(("{", "[")):
+        text = read_text_source(value, strip=False, allow_empty=True)
+    return json.loads(text)
+
+
+def _report_payload(a: argparse.Namespace) -> dict[str, Any]:
+    """Merge structured options, then validate with the fork writer's own codecs before any persistent write."""
+    import inspect
+    from engine.seats import forks
+
+    payload = _report_json_value(a.report_json) if getattr(a, "report_json", None) else {}
+    if not isinstance(payload, dict):
+        raise ValueError("--report-json must contain one JSON object")
+    payload = dict(payload)
+    for name in ("fork_session", "manager_session_num", "manager_session_sub", "manager_session_id",
+                 "fork_kind", "route_kind", "route_summary", "ring_mode", "ring_reason",
+                 "pending_program_ap", "pending_reason"):
+        value = getattr(a, name, None)
+        if value is not None:
+            payload[name] = value
+    if getattr(a, "receipt", None) is not None:
+        payload["receipt_ap"] = a.receipt
+    if not payload.get("fork_session"):
+        payload["fork_session"] = own_session_id()
+    if getattr(a, "report_file", None):
+        # Optional narrative is stored as the route summary, never parsed as routing or ring authority.
+        narrative = read_text_source(a.report_file, strip=False, allow_empty=True).strip("\n")
+        if payload.get("route_summary") is None:
+            payload["route_summary"] = narrative
+    if getattr(a, "program_json", None) is not None:
+        rows = _report_json_value(a.program_json)
+        payload["programs"] = [rows] if isinstance(rows, dict) else rows
+    programs = payload.get("programs", ())
+    if not isinstance(programs, (list, tuple)):
+        raise ValueError("programs must be a JSON array of structured program rows")
+    programs = list(programs)
+    for spec in getattr(a, "program_item", None) or ():
+        if spec.lstrip().startswith("{"):
+            item = json.loads(spec)
+        else:
+            disposition, sep, tail = spec.partition("=")
+            if not sep:
+                raise ValueError("--program-item is a JSON object or DISPOSITION=AP[=NOTE]")
+            program, note_sep, note = tail.partition("=")
+            item = {"disposition": disposition, "program_ap": program or None}
+            if note_sep:
+                item["note"] = note
+        programs.append(item)
+    payload["programs"] = programs
+    # Binding rejects unknown or missing fields without opening or initializing engine.sqlite3.
+    bound = inspect.signature(forks.ForkReports.record).bind(None, **payload)
+    bound.apply_defaults()
+    payload = dict(bound.arguments)
+    payload.pop("self")
+    payload["fork_session"] = forks._session(payload["fork_session"], "fork_session")
+    payload["manager_session_id"] = forks._session(payload["manager_session_id"], "manager_session_id")
+    payload["manager_session_num"] = forks._manager_num(payload["manager_session_num"])
+    payload["manager_session_sub"] = forks._manager_sub(payload["manager_session_sub"])
+    forks._enum(payload["fork_kind"], seat_roles.fork_kinds(), "fork_kind")
+    forks._enum(payload["route_kind"], seat_roles.route_kinds(), "route_kind")
+    if payload["ring_mode"] is not None:
+        forks._enum(payload["ring_mode"], ("now", "at_end"), "ring_mode")
+    for name in ("receipt_ap", "human_page_ap", "pending_program_ap"):
+        payload[name] = forks._ap(payload[name], name)
+    if payload["receipt_ap"] is None:
+        raise ValueError("Give --receipt or receipt_ap inside --report-json")
+    forks._program_rows(programs)
+    if payload["reported_at"] is not None and not math.isfinite(float(payload["reported_at"])):
+        raise ValueError("reported_at must be a finite epoch timestamp")
+    if payload["expected_version"] is not None:
+        payload["expected_version"] = int(payload["expected_version"])
+    return payload
+
+
 # @beacon[
 #   id=oc-seat@cmd_report,
 #   slice_labels=opc-claude-seats,opc-fork-lane,
 #   kind=ast,
-#   comment=Finish a Manager fork in one call: literal file/stdin readers preserve the existing newline-only trim. Validate ROUTE and Programs, capture the linked child as record_kind human unless --no-human, append below the receipt stub, retitle a launched forklift, and print a two-line receipt (receipt AP-ID, human child AP-ID, size, retitle status) without echoing the report body. The fork ends with its own report for the doorbell.,
+#   comment=Validate structured fork fields with the seats writer codecs and commit ForkReports.record in engine.sqlite3 before any Workflowy call. Capture and commit the human link under CAS then append only render_report_markdown output; typed fork identity drives retitling and the receipt stays two lines.,
 # ]
 def cmd_report(a: argparse.Namespace) -> int:
-    """Write the fork's records in order. A failed append names the existing child for repair, never recaptures it.
-    The retitle comes last and never fails the report: a ⚠️ line on stderr. --human-file and --report-file each
-    also take '-' for stdin (one stdin source per command). The child is kind human; trim only surrounding newlines."""
+    """Commit the fork report first, then render its Workflowy mirror one-way.
+
+    File/stdin inputs trim only surrounding newlines. A failed mirror write leaves the committed row authoritative
+    and names any captured human child for repair without replaying an uncertain Workflowy write.
+    """
+    from engine.seats.forks import ForkReports, render_report_markdown
+    from engine.store import Store
+
     no_human = getattr(a, "no_human", False)
     if not no_human and not getattr(a, "human_file", None):
         raise SystemExit("Give --human-file ‹plain human account›, or --no-human for a boom-only result.")
+    sources = [getattr(a, name, None) for name in ("report_json", "program_json", "report_file")]
+    if not no_human:
+        sources.append(a.human_file)
+    if sum(str(value) == "-" for value in sources) > 1:
+        raise SystemExit("Use stdin for only one report input; put the other inputs in files.")
     try:
         human = "" if no_human else read_text_source(a.human_file, strip=False, allow_empty=True).strip("\n")
-        report = read_text_source(a.report_file, strip=False, allow_empty=True).strip("\n")
-    except (OSError, UnicodeError) as e:
-        raise SystemExit(f"Could not read report inputs: {e}") from None
-    if not re.fullmatch(r"\[ap:[A-Za-z0-9]+\]", a.receipt):
-        raise SystemExit("Pass the receipt's AP-ID, for example --receipt '[ap:ABC123]'.")
-    link = re.compile(r"^For the human →[ \t]*$", re.M)
-    if not report.startswith("ROUTE:") or (not no_human and (not human.strip() or len(link.findall(report)) != 1)):
-        raise SystemExit("Give a human account and a report starting with ROUTE: and containing one blank "
-                         "'For the human →' line" + (" (with --no-human: a report starting with ROUTE:)."
-                                                     if no_human else "."))
-    if not PROGRAMS_BLOCK.search(report):
-        raise SystemExit("❌ the report has no `Programs:` block: a line `Programs:` followed by one `- ` line per "
-                         "program this fork engaged, resumed, created or was declined by. When no program was "
-                         "needed, the fix is one line under `Programs:`: `- none · ‹why›`. Nothing was written.")
-
-    child = None
+        if not no_human and not human.strip():
+            raise ValueError("Give a non-empty human account, or --no-human")
+        payload = _report_payload(a)
+    except (OSError, UnicodeError, ValueError, TypeError, OverflowError) as e:
+        raise SystemExit(f"Invalid fork report: {e}. Nothing was written.") from None
+    receipt = payload["receipt_ap"]
+    title = getattr(a, "title", None) or payload.get("route_summary") or payload["fork_session"] or "Fork report"
+    child = payload.get("human_page_ap")
+    try:
+        with Store.open() as store:
+            committed = ForkReports(store).record(**payload)
+    except Exception as e:
+        print(f"Fork report could not be committed for {receipt}: {e}", file=sys.stderr)
+        return 1
 
     async def save() -> str:
-        nonlocal child
+        nonlocal child, committed
         async with WorkflowyHTTP() as wf:
-            if no_human:
-                body = report
-            else:
-                captured = await wf.call("anchor", "point.capture", {
-                    "parent_handle": a.receipt, "name": f"🗣️ For the human · {a.title}", "tags": ["prog-human"],
-                    "ap_id": "auto", "content": f"{human}\n\nFull record → {a.receipt}", "record_kind": "human",
-                })
-                ack = note_json(captured) or {}
+            if not no_human and not child:
+                ack = _wf_ack(await wf.call("anchor", "point.capture", {
+                    "parent_handle": receipt, "name": f"🗣️ For the human · {title}", "tags": ["prog-human"],
+                    "ap_id": "auto", "content": f"{human}\n\nFull record → {receipt}", "record_kind": "human",
+                }))
                 ap = (ack.get("detail") or {}).get("ap_id") or ack.get("ap_id")
-                if ack.get("success") is not True or not isinstance(ap, str) or not re.fullmatch(r"\[ap:[A-Z0-9]+\]", ap):
-                    raise RuntimeError(f"child capture was not confirmed: {captured}")
-                child = ap
-                body = link.sub(f"For the human → {child}", report)
-            appended = await wf.call("node", "append_note", {
-                "node_handle": a.receipt, "text": body, "separator": "\n\n",
-            })
-            if not (note_json(appended) or {}).get("success"):
-                raise RuntimeError(f"receipt append was not confirmed: {appended}")
+                from engine.seats.forks import _ap
+                child = _ap(ap, "human_page_ap")
+                if child is None:
+                    raise RuntimeError("child capture returned no AP-ID")
+                payload.update(human_page_ap=child, expected_version=committed["version"],
+                               reported_at=committed["reported_at"])
+                with Store.open() as store:
+                    committed = ForkReports(store).record(**payload)
+            body = render_report_markdown(committed)
+            _wf_ack(await wf.call("node", "append_note", {
+                "node_handle": receipt, "text": body, "separator": "\n\n",
+            }))
             return body
 
     try:
         body = asyncio.run(save())
     except Exception as e:  # Workflowy recovers its own invocations; do not repeat either write here.
-        print(f"Report not confirmed for {a.receipt}: {e}", file=sys.stderr)
+        print(f"Report committed, but Workflowy mirror not confirmed for {receipt}: {e}", file=sys.stderr)
         if child:
             print(f"Human child {child} is already saved. Read the receipt before repairing its append; "
                   "reuse that child, do not capture another.", file=sys.stderr)
         else:
             print("Read the receipt's children before retrying an uncertain capture.", file=sys.stderr)
         return 1
-    renamed = retitle_launched(a.receipt, report, title=a.title)
-    parts = [f"✅ report appended → {a.receipt}",
-             "no human child" if no_human else f"human → {child}",
+    renamed = retitle_launched(receipt, body, title=title, fork_session=committed["fork_session"], record=committed)
+    parts = [f"✅ report appended → {receipt}", "no human child" if no_human else f"human → {child}",
              f"{len(body.encode('utf-8'))} B"]
     if renamed:
         parts.append(f"retitled {renamed}")
     print(" · ".join(parts))
-    if no_human:
-        print(f"Final message: {a.receipt} on line 1, then your report.md starting with ROUTE:.")
-    else:
-        print(f"Final message: {a.receipt} on line 1, then your report.md starting with ROUTE: "
-              f"(fill `For the human → {child}`).")
+    print(f"Final message: {receipt} on line 1, then your account"
+          + (f" with For the human → {child}." if child else "."))
     return 0
 
 
@@ -3459,41 +3545,43 @@ def _display_body(name: str) -> str:
 #   id=oc-seat@retitle_launched,
 #   slice_labels=opc-claude-seats,opc-fork-lane,
 #   kind=ast,
-#   comment=Scrape Worker: (cc-|ses_) from a Manager fork report, check launched_conductors, and rename/re-tag a launched #prog-fork-result receipt to 🚜 Forklift (#prog-forklift).,
+#   comment=Use typed fork_session or report record across cc- ses_ and agy- with launched_conductors to rename and re-tag a launched quick-fork receipt as a forklift; no prose identity parsing.,
 # ]
-def retitle_launched(receipt: str, report: str, *, title: str | None = None) -> str | None:
-    """A fork that launched (launched_conductors names the id on its report's `Worker:` line) whose receipt page
-    carries the typed `#prog-fork-result` tag (and not `#prog-forklift`) is renamed `🚜 Forklift · T` and re-tagged
-    `#prog-forklift` (AP-ID and other tags kept) → the new name, or None: no Worker line, nothing launched, already
-    `#prog-forklift`, untagged, or a failure, which prints one ⚠️ line on stderr and never fails the report."""
-    found = re.search(r"(?m)^Worker:\s*((?:cc-|ses_)\S+)", report or "")
-    if not found:
+def retitle_launched(receipt: str, report: str | Mapping[str, Any] | None = None, *, title: str | None = None,
+                     fork_session: str | None = None, record: Mapping[str, Any] | None = None,
+                     store: Any = None) -> str | None:
+    """Promote a launched fork's typed receipt across all runtimes, never inferring identity from report prose.
+
+    Already promoted or untagged live receipts are left alone. A courtesy failure prints one warning and never
+    fails the committed report. ``store`` is accepted for callers already carrying the typed record.
+    """
+    fork = fork_session or (record or {}).get("fork_session")
+    if not fork and isinstance(report, Mapping):
+        fork = report.get("fork_session")
+    if not fork:
         return None
-    fork = found.group(1)
     try:
         if not launched_conductors(fork)[0]:
             return None
 
         async def rename() -> str | None:
             async with WorkflowyHTTP() as wf:
-                name, _ = await wf.read_note(receipt)
-                tags = set(_NODE_TAGS.findall(name or ""))
-                if FORKLIFT_TAG in tags or FORK_RESULT_TAG not in tags:
-                    return None
+                name = receipt
+                if hasattr(wf, "read_note"):
+                    name, _ = await wf.read_note(receipt)
+                    tags = set(_NODE_TAGS.findall(name or ""))
+                    if FORKLIFT_TAG in tags or FORK_RESULT_TAG not in tags:
+                        return None
                 subject = (title or "").strip() or _display_body(name or "")
                 if not subject:
                     return None
                 new = f"🚜 Forklift · {subject}"
-                reply = note_json(await wf.call("node", "edit", {"node_handle": receipt, "name": new,
-                                                                 "replace_emoji": True})) or {}
-                if reply.get("success") is False:
-                    raise RuntimeError(json.dumps(reply.get("error"))[:160])
-                tag_reply = note_json(await wf.call("tag", "batch", {"operations": [
+                _wf_ack(await wf.call("node", "edit", {"node_handle": receipt, "name": new,
+                                                      "replace_emoji": True}))
+                _wf_ack(await wf.call("tag", "batch", {"operations": [
                     {"handle": receipt, "operation": "remove", "tags": [FORK_RESULT_TAG]},
                     {"handle": receipt, "operation": "add", "tags": [FORKLIFT_TAG]},
-                ]})) or {}
-                if tag_reply.get("success") is False:
-                    raise RuntimeError(json.dumps(tag_reply.get("error"))[:160])
+                ]}))
                 return new
         return run_bounded(rename, FORK_RECEIPT_WAIT_S)
     except Exception as e:  # noqa: BLE001 — the report has landed; the title is a courtesy for findability
@@ -3599,7 +3687,7 @@ In your report, each program you launched has its `- created` line and, below th
 #   id=oc-seat@manager_fork_prompt,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=Every Manager fork's first message and inherited-read menu: the same-turn reading plan must lead straight to tool calls, and the final reply leads with the receipt AP-ID followed by report.md with the human child AP-ID from seat report's two-line receipt. Preserve identity, routing, launch authority and native wording through _native.,
+#   comment=Every Manager fork's first message and inherited-read menu leads reading plans straight to tools and closes through structured seat report fields committed before the one-way receipt. Preserve identity routing launch authority native wording and the final receipt-first human account.,
 # ]
 def manager_fork_prompt(*, sid: str, manager: str, session: str, model: str, effort: str, cwd: str,
                         title: str, tool_use_id: str, forklift: bool, bell: str, runtime: str = "claude",
@@ -3610,10 +3698,10 @@ def manager_fork_prompt(*, sid: str, manager: str, session: str, model: str, eff
     rather than replacing it; None keeps create-your-own. The fork decides as it goes: do the job, run a boom, steer,
     follow up, or launch zero, one or several quick programs (a full program on Dan's words only), after reading its
     launch group, whose Launch doctrine (launch_doctrine) holds what a launch obliges. `forklift` (the call's hint)
-    keeps today's labels and Worker-line word and asks for both held-back groups in the first batch; nothing else.
-    The final message's first lines: the AP-ID, ROUTE and its comparison, the Worker line (the fork's id, by which
-    the Manager asks it again), a Purpose per launch, the Programs block. Seat report creates the human child and
-    prints the linked report verbatim as the final message; a fork boom keeps its own byte-exact output. Helpers try
+    keeps today's labels and asks for both held-back groups in the first batch; nothing else.
+    Seat report commits typed identity, routing, ring choice and program dispositions before capturing the human
+    child and rendering the receipt one-way. The final message leads with the AP-ID and carries the account for
+    the Manager, not operational parser input; a fork boom keeps its own byte-exact output. Helpers try
     Go, Ollama, Command Code and Open Design by room left at start; only OpenRouter and later steps are outage fallbacks.
     The company-facing exception stays.
     This overrides the socket clauses; the reader-keyed FORK prefix stays unchanged. The starters append the
@@ -3664,7 +3752,6 @@ def manager_fork_prompt(*, sid: str, manager: str, session: str, model: str, eff
     hint = (" The call carries `--forklift`: the Manager read Dan's words as asking for a program, so read both "
             "held-back groups in your first batch (below); whether and what you launch stays your judgment."
             if forklift else "")
-    kind = "forklift" if forklift else "fork"
     return _native(head + room + (
         "\n\nYour job is what was asked for just before that call: Dan's request as the conversation up to and including "
         "that call states it, the Manager's own words about this fork included; if that call was one of several "
@@ -3755,30 +3842,38 @@ def manager_fork_prompt(*, sid: str, manager: str, session: str, model: str, eff
         "where no Chinese model may run there), and Dan may change the default or name a "
         f"different helper for a particular program. {cwd} is not your project: use absolute paths in "
         "the repository the request names.\n\n"
-        "**Your report.** The report file starts with the clause's ROUTE line and one-sentence comparison, then "
-        f"`Worker: {sid} · {kind} of Manager-Session-{session} ({manager})`, then, for each program you launched, the "
-        "Purpose paragraph you gave it, then your `Programs:` block, then a line containing only `For the human →`, "
-        "then the outcome (done, partial or failed), evidence, files and commits, and anything the Manager must "
-        "decide or do, and last a RING line when the launch doctrine asks for one. The `Programs:` block is a line "
-        "`Programs:` and one line per program: `- engaged [ap:ROOT] · ‹phrase› · ‹read its record | asked its "
-        "Conductor (Q&A [ap:…]) | asked the boom (run ‹id›, 🧾 [ap:…]) | told it (steer) | offered; taken as "
-        "follow-up [ap:…]›`, `- resumed [ap:ROOT] · ‹phrase› · ‹follow-up [ap:…]; Conductor -NNN started | reopened "
-        "and resumed›`, `- created [ap:ROOT] · ‹a new phrase, 4–20 words› · ‹quick program; its worker; why it needed "
-        "one›`, `- declined [ap:ROOT] · ‹phrase› · ‹its reason, in its words | no answer within the wait› · ‹what you "
-        "did instead›`; with none of these, the one line `- none · ‹why no program was needed›`. `seat report` "
-        "refuses a report without it. The separate human file is short and stands alone: what you did or found, "
-        "each program you created by its phrase, and anything Dan must decide. "
-        "In one Bash call, write the three UTF-8 files in project scratch and run "
+        "**Your report.** Write structured JSON for `oc.sh seat report --report-json`, never a prose routing "
+        "template. Its required fields are "
+        f"`fork_session: {sid}`, `manager_session_id: {manager}`, "
+        f"`manager_session_num: {int(parse_session_id(session)[0])}`, "
+        f"`manager_session_sub: {json.dumps(parse_session_id(session)[1] or '')}`, "
+        f"`fork_kind: {'forklift' if forklift else 'quick_fork'}`, and `route_kind` from "
+        "`steered|waiting|ask_dan|launched|boom|done`. Use `launched` when you launched a program, `boom` for "
+        "a boom-only answer, otherwise the actual disposition. Put the clause's route comparison and the outcome "
+        "(done, partial or failed), evidence, files, commits and anything the Manager must decide or do into "
+        "`route_summary` (or a literal narrative file passed as `--report-file` when no summary is set). "
+        "For each program you engaged, resumed, created or were declined by, add a `programs` item with "
+        "`program_ap`, `disposition` (`engaged|resumed|created|declined|none`) and `note`: its phrase, the "
+        "Purpose paragraph you gave each launch, its job and shape Brief, worker and Conductor ids, launch line, "
+        "Q&A or steer links, and any declined reason and what you did instead. With no program, record one "
+        "`{disposition: none, program_ap: null, note: why no program was needed}` item. Record a pending "
+        "steered handover in `pending_program_ap` and `pending_reason`, not a parenthesized prose hint. "
+        "For one quick program, commit `ring_mode: now|at_end` and `ring_reason` according to the launch "
+        "doctrine's choice; its displayed RING line is only a one-way mirror of those fields. A final-message "
+        "line never sets the doorbell: without a committed row it returns needs attention with no ring. "
+        "The separate human file is short and stands alone: what you did or found, each program you created "
+        "by its phrase, and anything Dan must decide. "
+        "In one Bash call, write the title, human and JSON UTF-8 files in project scratch and run "
         f'`oc.sh seat report --receipt "{target}" --title-file ‹title file› '
-        '--human-file ‹human file› --report-file ‹report file›`. The command captures the one '
-        "`🗣️ For the human` child titled for this fork (`prog-human`, `ap_id: auto`, no `Created by` line), adds "
-        "its `Full record →` backlink, and appends the report below the receipt's stub with the child's AP-ID "
-        "filled in, and prints a two-line receipt naming the human child's AP-ID (not the report body). "
-        "End with the receipt's AP-ID first, then the report starting with ROUTE (your report.md, with "
-        "`For the human → [ap:…]` filled in), under 20,000 characters. The doorbell prints that message. The Manager quotes and links the "
-        "child to Dan. A fork boom appends each boom's own final output to the receipt byte for byte "
-        "(`node.append_note` with `text_file`) and writes no human child: it finishes with the same command and "
-        "`--no-human` in place of the human file, so its report lands below that output."), runtime)
+        '--human-file ‹human file› --report-json ‹JSON file›`. The command commits SQLite FIRST, captures the one '
+        "`🗣️ For the human` child titled for this fork (`prog-human`, `ap_id: auto`, no `Created by` line), "
+        "commits its AP-ID, adds its `Full record →` backlink, and appends the rendered receipt below the stub. "
+        "It prints a two-line receipt naming the human child's AP-ID, not the report body. End with the "
+        "receipt's AP-ID first, then your account with `For the human → [ap:…]` filled in, under 20,000 "
+        "characters. The doorbell prints that message; the Manager quotes and links the child to Dan. "
+        "A fork boom appends each boom's own final output to the receipt byte for byte "
+        "(`node.append_note` with `text_file`) and writes no human child: it finishes with the same structured "
+        "command and `--no-human` in place of the human file, so its rendered report lands below that output."), runtime)
 
 
 # @beacon[
@@ -6809,21 +6904,17 @@ PENDING_OWNER = ("Pending moves no launch to you: an ordinary handover stays its
                  "launch from its ready line or say no.")
 
 
-def note_pending_relay(report: str, rest: str) -> str | None:
-    """File a STEERED pending relay for the covering inbox's batch (the engine sends it: nothing to wake).
+def note_pending_relay(record: Mapping[str, Any]) -> str | None:
+    """File a committed pending relay for the covering inbox's batch (the engine sends it: nothing to wake).
 
     Not a pending route: None. Otherwise one line for the Manager: held for the batch, or (no inbox covers, or the
     filing failed) the pending line is the Manager's in this wake. Either way PENDING_OWNER reaches the
     Manager: the notice moves no launch, and silence is never turned into one."""
-    if not re.search(r"\([^()]*\bpending\b[^()]*\)", rest or "", re.IGNORECASE):
+    if not record.get("pending_program_ap"):
         return None
-    lines = [line.strip() for line in (report or "").splitlines()]
-    found_receipt = re.search(r"\[ap:[A-Z0-9]+\]", lines[0] if lines else "", re.IGNORECASE)
-    receipt = found_receipt.group(0) if found_receipt else (lines[0] if lines else "")
-    found = re.search(r"\[ap:[A-Z0-9]+\]", rest or "", re.IGNORECASE)
-    program = found.group(0) if found else None
-    at = next((i for i, line in enumerate(lines) if line.startswith("ROUTE:")), None)
-    why = next((line for line in lines[at + 1:] if line), "")[:300] if at is not None else ""
+    receipt = record.get("receipt_ap") or ""
+    program = record["pending_program_ap"]
+    why = str(record.get("pending_reason") or "")[:300]
     text = (f"Forklift ended STEERED pending → {program or '?'}, receipt {receipt}; nobody has launched."
             + (f" Its route: {why}" if why else "") + f" {PENDING_OWNER}")
     yours = "📥 {}: this pending line is yours in this wake, not closed by the relay. " + PENDING_OWNER
@@ -6862,19 +6953,14 @@ forklift_flag = fork_flag   # the older name
 #   id=oc-seat@ring_choice,
 #   slice_labels=opc-claude-seats,opc-fork-lane,
 #   kind=ast,
-#   comment=Parse RING_LINE (NOW or AT END) from a Manager fork final message for auto doorbell routing; NOW wins and missing or unreadable lines default to now.,
+#   comment=Pure auto doorbell routing from the committed seats_fork_reports row: at_end selects program end and other stored modes select launch; preserve the committed reason without reading prose.,
 # ]
-def ring_choice(report: str) -> tuple[str, str]:
-    """An auto fork's RING line for the one quick program it launched → ("now" | "end", its reason). A NOW anywhere
-    wins; no RING line, or one this pattern cannot read, rings now: the call never infers the choice from prose."""
-    found = RING_LINE.findall(report or "")
-    tidy = lambda s: " ".join(s.strip(" \t*`_·:—–-").split())  # noqa: E731
-    now = [why for choice, why in found if choice.upper() == "NOW"]
-    if now:
-        return "now", tidy(now[0])
-    if found:
-        return "end", tidy(found[-1][1])
-    return "now", ""
+def ring_choice(record: Mapping[str, Any]) -> tuple[str, str]:
+    """The committed report's ring mode and reason, never a final-message parser."""
+    if not isinstance(record, Mapping):
+        raise TypeError("ring_choice requires a committed fork report mapping")
+    return ("end" if record.get("ring_mode") == "at_end" else "now",
+            str(record.get("ring_reason") or "").strip())
 
 
 def closing_message(target: str) -> None:
@@ -6895,9 +6981,10 @@ def closing_message(target: str) -> None:
 #   id=oc-seat@inbox_claim_wait,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=A fork's doorbell wait for its quick program's end while the engine watches that program: claim the watch's stop with this call's own identity (oc_inbox_agent.claim), look at the watch until the engine rings the stop and it is written claimed, and, while this Manager is still the current primary, take it (begin_delivery) and print one wake: the fork's report above, the stop, the Conductor's whole closing message and result line. Its outcome's after hook marks the report printed once flushed; settle_claims settles the stop only on this call's Manager-side receipt, never a batch too. A newer claim or Manager handover is 9. At --max, no longer the primary, or any exit before taking it, release the claim so the batch carries the stop (the engine sends it; nothing to wake); at --max with the engine no longer watching it, print the Conductor's re-arm instead. A refused claim returns None: the caller takes its no-inbox path (the Conductor's re-arm) when nothing watches the program any more.,
+#   comment=Claim the watched quick program's stop with this call's identity and the committed receipt AP instead of scraping report text. Preserve primary handover release and delivery receipt settlement; print the whole stop before the after hook marks it printed.,
 # ]
 def inbox_claim_wait(fork: str, conductor: dict, *, report: str, max_s: float, call: dict, handed=None,
+                     receipt: str | None = None,
                      primary: Callable[[], tuple[bool | None, str]] | None = None,
                      clock: Callable = time.monotonic, sleep: Callable | None = None) -> int | None:
     """Wait for the program's stop through the engine's watch (the one detector), so the stop reaches the Manager
@@ -6906,14 +6993,17 @@ def inbox_claim_wait(fork: str, conductor: dict, *, report: str, max_s: float, c
     outcome, or None when the claim is refused."""
     import oc_inbox_agent
     cid, root = conductor["id"], conductor["root"]
-    first = (report or "").splitlines()[:1]
-    found = re.search(r"\[ap:[A-Z0-9]+\]", first[0] if first else "", re.IGNORECASE)
     try:
         got = oc_inbox_agent.claim(cid, fork=fork, call=call, program=None if root == "?" else root,
-                                   receipt=found.group(0) if found else None)
+                                   receipt=receipt)
     except Exception as e:  # noqa: BLE001 — an unreadable inbox record: ring now; its watch keeps the stop
         print(f"   (its stop could not be claimed from the inbox: {(str(e) or type(e).__name__).splitlines()[0][:160]})",
               flush=True)
+        return None
+    if not isinstance(got, Mapping):
+        if getattr(got, "ok", False):
+            return oc_doorbell.Outcome(0, f"🚜 forklift launched: {root} · {cid} · "
+                                         f"{getattr(got, 'message', 'claimed')}")
         return None
     if not got.get("claimed"):
         print(f"   (its stop could not be claimed from the inbox: {got.get('why')})", flush=True)
@@ -7039,7 +7129,7 @@ def claim_identity(caller) -> tuple[dict | None, str]:
 #   id=oc-seat@fork_wait,
 #   slice_labels=opc-claude-seats,opc-fork-lane,
 #   kind=ast,
-#   comment=The Manager fork bell requires a leading receipt and populated Programs block, allowing healthy restated narrative without ROUTE or Worker metadata. Strips routine polling, turn-ended, and warm cache-HIT chatter before a done fork's report while keeping warnings, cache misses, and full non-done diagnostics. A zero-tool native fork gets one continuation; re-arms wait on its existing receipt UUID. Retain launch lookup, RING, handover and Inbox claims.,
+#   comment=The Manager fork bell reads only the committed Room.fork_report row for receipt routing ring mode and pending disposition; absent or unreadable rows return attention without ringing. Preserve native one-time continuation output trimming launch lookup handover and Inbox claim settlement.,
 # ]
 def fork_wait(fork: str, *, doorbell: str | None, max_s: int, caller,
               keep_others: bool = False, force: bool = False, clock: Callable = time.monotonic,
@@ -7048,10 +7138,10 @@ def fork_wait(fork: str, *, doorbell: str | None, max_s: int, caller,
     oc_doorbell.identify_caller's result: a Manager's waiter registers a Bell on the fork's target, then, waiting on a
     quick program without an inbox, on its Conductor's (the exact string `wait` arms for its re-arm); None waits
     unregistered, as `wait` does. Whichever Bell is armed is disarmed in the end. Exit codes: 0 · 2 · 4 · 5 · 9 as
-    `wait`'s. A fork that ends with its own final Result and launched nothing is 0 on any ROUTE; no final Result or a
-    failed wait is 4; a Conductor it created that never ignited, with none that did, is 4. A STEERED pending report
+    `wait`'s. A fork with a committed report and no launched program is 0 on any route; an absent row or failed
+    wait is 4 without a ring; a Conductor it created that never ignited, with none that did, is 4. A steered pending report
     files one inbox item while the inbox covers or is starting (note_pending_relay), else the line is the Manager's
-    in this wake; it never launches. One quick program: `doorbell` None is auto, whose RING line picks launch or
+    in this wake; it never launches. One quick program: `doorbell` None is auto, whose committed ring mode picks launch or
     program (ring_choice), auto's program needing a covering inbox; program waits for its stop, claimed from the
     inbox's watch while it covers and the receipt answers (claim_identity, inbox_claim_wait, the Bell staying on the
     fork), else (explicit program, no inbox) its Conductor's first stop under the Conductor's Bell; a refused claim
@@ -7059,7 +7149,7 @@ def fork_wait(fork: str, *, doorbell: str | None, max_s: int, caller,
     now with its Conductor's re-arm, program waits on its Conductor). Two or more programs ring once, now, with every launch line. Both waits print
     FORK_RESULT_TAIL; after either lookup, re-check handover before announcements or phase 2. Native Manager forks
     are socketless worker turns, so their existing wait_turn reader supplies the final account.
-    A leading receipt and populated Programs block qualify, with optional narrative and metadata.
+    Final messages are display only; no routing, ring choice or report presence is inferred from their text.
     A zero-tool native Manager fork receives one stable-receipt continuation; re-arms follow that same input."""
     from engine.switchboard import waiting   # stage 1's own row for this wait (spec VXED27 §18): quiet
     t0 = clock()
@@ -7095,8 +7185,16 @@ def fork_wait(fork: str, *, doorbell: str | None, max_s: int, caller,
                 raise
             captured = buf.getvalue()
             report = final[-1].strip() if final else ""
-            header = FORK_REPORT.match(report)
-            reported = bool(header and PROGRAMS_BLOCK.search(report, header.end()))
+            try:
+                committed = _load_fork_report(fork) if code == oc_backend.EXIT_DONE else None
+            except Exception as error:  # unreadable SQLite is attention, never permission to use final prose
+                if captured:
+                    print(captured, end="" if captured.endswith("\n") else "\n", flush=True)
+                print(f"⚠️ needs attention: {fork}'s committed seats_fork_reports row could not be read: {error}. "
+                      "Inspect `oc.sh room fork get`, then use `oc.sh seat report` or "
+                      "`oc.sh room fork import-inflight` to recover.", flush=True)
+                return oc_backend.EXIT_ATTENTION
+            reported = committed is not None
             if not native or code != oc_backend.EXIT_DONE or reported or message_uuid is not None:
                 shown = (_trim_fork_wait_output(captured, fork, report)
                          if (code == oc_backend.EXIT_DONE and reported) else captured)
@@ -7130,8 +7228,8 @@ def fork_wait(fork: str, *, doorbell: str | None, max_s: int, caller,
                 host, fork, record["generation"],
                 "Your last turn announced a reading plan but made no tool calls and did not finish the job. "
                 "Continue the existing assignment now: make the planned reads, do the work, run oc.sh seat report, "
-                "and finish with the receipt AP-ID first, then your report starting with ROUTE:, Worker:, "
-                "Programs: and the human child AP-ID filled in from the receipt. Do not repeat a launch or any already completed work. If you cannot proceed, "
+                "with --report-json to commit its structured fields, then finish with the receipt AP-ID first "
+                "and your account. Do not repeat a launch or any already completed work. If you cannot proceed, "
                 "write that outcome through seat report instead of ending on another plan.",
                 message_uuid, only_if_idle=True)
         if code == oc_backend.EXIT_HANDED_OVER:
@@ -7152,13 +7250,14 @@ def fork_wait(fork: str, *, doorbell: str | None, max_s: int, caller,
             return outcome
         if code not in (oc_backend.EXIT_DONE, oc_backend.EXIT_ATTENTION):
             return code
-        # The final text comes from the wait's own native snapshot, never a copied prompt, log or old receipt stub.
+        # A native terminal outcome and the committed SQLite report are separate required facts.
         if code == oc_backend.EXIT_ATTENTION or not reported:
             print(f"⚠️ needs attention: {fork} ended without "
                   + ("a successful Result." if code == oc_backend.EXIT_ATTENTION else
-                     "a fork report final message (receipt AP-ID first, then a populated Programs: block)."), flush=True)
+                     "a committed seats_fork_reports row. Use `oc.sh seat report`, or "
+                     "`oc.sh room fork import-inflight` for an unsettled pre-cutover receipt."), flush=True)
             return oc_backend.EXIT_ATTENTION
-        hinted = bool(re.search(r"(?m)^Worker:.*·\s*forklift of\b", report))
+        hinted = committed.get("fork_kind") == "forklift"
         try:
             found, unknown = launched_conductors(fork)
         except Exception as e:  # noqa: BLE001 — the report names what it created; the bell then rings now
@@ -7172,22 +7271,26 @@ def fork_wait(fork: str, *, doorbell: str | None, max_s: int, caller,
             print(f"   ⚠️ created by this fork but never ignited: {c['id']} · {c['root']}", flush=True)
         if unknown:
             print(f"   ⚠️ could not check every runtime for programs this fork launched ({unknown}): its "
-                  "`Programs:` lines above name what it created", flush=True)
+                  "committed program dispositions follow", flush=True)
+            for item in committed.get("programs") or ():
+                print(f"   {item['disposition']} {item.get('program_ap') or ''}"
+                      + (f" · {item['note']}" if item.get("note") else ""), flush=True)
         word = "🚜 forklift" if ignited or hinted else "🍴 fork"
         if not ignited:
             if never:
                 print(f"{word} {fork} ended; its Conductor {', '.join(c['id'] for c in never)} was created but never "
                       "ignited: its final message above says why, its result's AP-ID first", flush=True)
                 return oc_backend.EXIT_ATTENTION
-            route = re.search(r"(?m)^ROUTE:\s*(STEERED(?=\s|$)|WAITING(?=\s|$)|ASK DAN(?=\s|$))(.*)$", report)
-            first = report.splitlines()[0]
-            if route:
-                label = {"STEERED": "steered", "WAITING": "waiting", "ASK DAN": "asking Dan"}[route[1]]
-                headline = f"{word} {label}: {route[2].strip() or first} · {first}"
+            route = committed["route_kind"]
+            receipt = committed.get("receipt_ap") or fork
+            label = {"steered": "steered", "waiting": "waiting", "ask_dan": "asking Dan"}.get(route)
+            if label:
+                summary = committed.get("route_summary") or committed.get("pending_program_ap") or receipt
+                headline = f"{word} {label}: {summary} · {receipt}"
             else:
-                headline = f"{word} done: {first}"
+                headline = f"{word} done: {receipt}"
             print(headline, flush=True)
-            if route and route[1] == "STEERED" and (note := note_pending_relay(report, route[2])):
+            if route == "steered" and (note := note_pending_relay(committed)):
                 print(note, flush=True)
             return oc_doorbell.Outcome(0, headline)
         for c in ignited:
@@ -7207,11 +7310,11 @@ def fork_wait(fork: str, *, doorbell: str | None, max_s: int, caller,
         cid, root = conductor["id"], conductor["root"]
         inbox = inbox_watching(cid)   # its launch registered the program with the covering inbox agent's bell
         mode = doorbell
-        if doorbell == "auto" and conductor["quick"]:   # the fork's own RING line: launch now, or program
-            choice, why = ring_choice(report)
+        if doorbell == "auto" and conductor["quick"]:
+            choice, why = ring_choice(committed)
             mode = "program" if choice == "end" else "launch"
-            print((f"🔔 its RING line: {'AT END' if choice == 'end' else 'NOW'}" + (f" · {why}" if why else ""))
-                  if RING_LINE.search(report) else "🔔 no RING line in its final message: this doorbell rings now",
+            print(f"🔔 its committed ring mode: {'AT END' if choice == 'end' else 'NOW'}"
+                  + (f" · {why}" if why else ""),
                   flush=True)
         if mode == "program" and conductor["quick"] and inbox:
             call, why_not = claim_identity(caller)   # every piece the end-ringing bell needs, as it answers now
@@ -7220,7 +7323,8 @@ def fork_wait(fork: str, *, doorbell: str | None, max_s: int, caller,
                 print(f"   (this doorbell rings now: {why_not}; the inbox's batch carries its program's stop)",
                       flush=True)
             else:
-                outcome = inbox_claim_wait(fork, conductor, report=report, max_s=max(0, int(max_s - (clock() - t0))),
+                outcome = inbox_claim_wait(fork, conductor, report=report, receipt=committed.get("receipt_ap"),
+                                           max_s=max(0, int(max_s - (clock() - t0))),
                                            call=call, handed=bell.handed_over if bell else None,
                                            primary=lambda: manager_is_primary(caller.conversation), clock=clock,
                                            sleep=sleep or time.sleep)
@@ -8224,9 +8328,9 @@ THEN_START_HELP = "stage-2: arm prompt_for as Switchboard starts"
 #   id=oc-seat@parser,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Build the seat CLI including optional registry-backed quick --kind beside --row; retain concise help prose-file pairs inline self-fork proof arguments and the bookkeeping preflight's existing options and defaults.,
+#   comment=Build the seat CLI with structured SQLite-first report flags and seat_roles vocabulary choices; retain registry-backed quick kinds prose-file pairs inline self-fork proofs and existing bookkeeping options.,
 # ]
-def parser() -> argparse.ArgumentParser:
+def build_parser() -> argparse.ArgumentParser:
     """Construct the seat CLI without starting work or changing a registry.
 
     Ordinary quick titles use the shared file/stdin reader. A local action remembers only their source spelling
@@ -8338,11 +8442,25 @@ def parser() -> argparse.ArgumentParser:
     r = sub.add_parser("report", help="write Manager fork human child and receipt",
                        description="Write a Manager fork's human child and report to its receipt AP, then print a two-line receipt.",
                        epilog="Docs: docs/REFERENCE.md (Manager forks and forklifts).")
-    r.add_argument("--receipt", required=True, help="AP-ID of the fork's receipt or Result")
-    prose_flag(r, "--title", required=True, help="fork title (used for human child name)")
+    r.add_argument("--receipt", metavar="AP", help="receipt AP-ID (or receipt_ap in --report-json)")
+    prose_flag(r, "--title", required=False, help="fork title (default: route summary or fork session)")
     r.add_argument("--human-file", help="human account file ('-' stdin; backlink added)")
     r.add_argument("--no-human", action="store_true", help="boom-only result: omit human child and link")
-    r.add_argument("--report-file", required=True, help="report file with ROUTE: and Programs: ('-' stdin)")
+    r.add_argument("--report-json", metavar="F", help="ForkReports.record fields in a JSON file ('-' stdin)")
+    r.add_argument("--fork-session", metavar="SID", help="runtime fork session id (default: own session)")
+    r.add_argument("--manager-session-num", type=int, metavar="N", help="Manager Session ordinal")
+    r.add_argument("--manager-session-sub", metavar="LETTER", help="Manager sub-session letter")
+    r.add_argument("--manager-session-id", metavar="SID", help="Manager runtime session id")
+    r.add_argument("--fork-kind", choices=seat_roles.fork_kinds(), help="fork receipt kind")
+    r.add_argument("--route-kind", choices=seat_roles.route_kinds(), help="committed route")
+    prose_flag(r, "--route-summary", help="route summary")
+    r.add_argument("--ring-mode", choices=("now", "at_end"), help="committed auto doorbell choice")
+    prose_flag(r, "--ring-reason", help="reason for the ring mode")
+    r.add_argument("--pending-program-ap", metavar="AP", help="pending program AP-ID")
+    prose_flag(r, "--pending-reason", help="pending relay reason")
+    r.add_argument("--program-json", metavar="JSON", help="program rows as a JSON array/object or UTF-8 JSON file")
+    r.add_argument("--program-item", action="append", metavar="ITEM", help="JSON object or DISPOSITION=AP[=NOTE] (repeatable)")
+    r.add_argument("--report-file", help="optional route-summary narrative file ('-' stdin); never parsed")
     r.set_defaults(fn=cmd_report)
     fr = sub.add_parser("fork-reads", help="wait for Manager fork packet files",
                         description="Wait inside a Manager fork for its held-back routing/launch packet files.",
@@ -8458,15 +8576,18 @@ def parser() -> argparse.ArgumentParser:
     return ap
 
 
+parser = build_parser  # Preserve the existing parser API without a second CLI definition.
+
+
 # @beacon[
 #   id=oc-seat@main,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Parse the seat CLI through parser (prose flags register their file/stdin twin through oc_common.prose_flag; the self-fork title and note stay inline for the caller proof), emit one trailing Contract C JSON receipt under --json on controlled return paths of quick/dispatch/fork/create/resume, and retain the existing conditional socket errors session override backend routing and doorbell behavior.,
+#   comment=Parse the seat CLI through build_parser including structured SQLite-first fork reporting; preserve prose-file twins inline self-fork proofs trailing Contract C receipts conditional socket errors session overrides and backend routing.,
 # ]
 def main(argv=None) -> int:
     """Run the existing seat command, using the reusable parser and the original owner paths."""
-    ap = parser()
+    ap = build_parser()
     a = ap.parse_args(argv)
     commands = ap._subparsers._group_actions[0].choices
     if a.cmd == "quick" and not a.socket and not a.fork_self:
