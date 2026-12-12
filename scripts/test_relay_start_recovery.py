@@ -20,8 +20,9 @@ import oc_seat
 from oc_backend import SeatError
 from test_oc_claude import FakeHost
 from test_oc_relay import (AuditRuntime, FakeRuntime, OwnerDied, TITLE, addendum, audit_args, fenced,
-                           process_fixture, resume_args, start_args)
+                           process_fixture, relay, resume_args, start_args)
 from test_oc_seat_first_input import OpenCodeWire, offline_starter, record_of
+from test_relay_sqlite_fixtures import RelayFixture
 
 SOCKET, PROGRAM = "[ap:FIRSTL]", "[ap:PROG]"
 OPENCODE_AGENT, CLAUDE_AGENT = "quick-ds41-flash", "quick-opus55-high"
@@ -124,7 +125,8 @@ class FirstInputListings:
                      "journal": meta_feeds.MemoryJournal(), "records": meta_feeds.MemoryRecords()}
             feeds["records"].sockets.update(sockets)
             meta = Meta(Store.memory(), None, feeds=feeds, clock=time.time)
-            assert meta.step(time.time())["errors"] == []
+            stepped = meta.step(time.time())
+            assert stepped["errors"] == [], stepped["errors"]
             with meta.store.write("meta") as tx:
                 for backend in ("claude", "opencode", "workflowy", "antigravity", "opencode.history"):
                     meta_index.set_cursor(tx, backend, "0", now=time.time())
@@ -178,7 +180,9 @@ class RelayRuntime(FakeRuntime):
         except (OSError, ValueError):
             socket = SOCKET                                   # no record: this test's leg socket
         self.names[socket] = TITLE
-        self.notes[socket] += "\n## Result\n" + fenced({"addendum": self.landings[len(self.waited) - 1]})
+        value = self.landings[len(self.waited) - 1]
+        self.submit(sid, value)
+        self.notes[socket] += "\n## Result\n" + fenced({"addendum": value})
         return 0, "Done"
 
 
@@ -235,6 +239,7 @@ class AuditRelayRuntime(AuditRuntime):
             self.child_rows["[ap:VERDICT]"] = ([{"uuid": "[ap:ORDER]", "name": "WorkOrder"}]
                                                if self.verdict == "AMEND" else [])
             self.notes["[ap:ORDER]"] = "1. First concrete repair\n2. Second concrete repair\n"
+        self.commit_audit(role)
         return 0, "Audit done"
 
 
@@ -260,14 +265,13 @@ def leg_state(runtime, agents):
     """Arm the series and leave its one leg starting on `agents` (a comma list), as a death mid-start leaves it."""
     state = R.validate_start(start_args("--agent", agents, "--legs", "1"), runtime)
     state["legs"][0].update(phase="starting", agent=agents.split(",")[0])
-    store = R.SeriesStore("[ap:SERIES]")
-    with store.locked() as lock:
-        store._save(lock, state)
+    store = RelayFixture("[ap:SERIES]")
+    store.seed(state)
     return store
 
 
 def resume_and_own(store, runtime, monkeypatch):
-    monkeypatch.setattr(R, "spawn_owner", lambda store: (None, None))
+    monkeypatch.setattr(R, "spawn_owner", lambda store: (None, None, None))
     assert R.resume(resume_args(), runtime=runtime) == 0
     return R.owner(store, runtime=runtime)
 
@@ -284,7 +288,7 @@ def interrupt_first_send(monkeypatch, backend, error):
 
 
 def dead_owner(store):
-    store.update(lambda state: state.update(ownerPid=None, ownerStart=None))
+    store.release_owner()
 
 
 def hand_job(native, sid, backend):
@@ -465,7 +469,7 @@ def test_a_finder_cut_off_after_the_create_finishes_its_message_and_starts_no_se
     restore = interrupt_first_send(monkeypatch, backend, OwnerDied())
     with pytest.raises(OwnerDied):
         R.start(audit_args("--finder-agent", agent, "--adjudicator-agent", agent), runtime=runtime)
-    store = R.SeriesStore("[ap:SERIES]")
+    store = RelayFixture("[ap:SERIES]")
     assert store.read()["audit_progress"]["finder"]["phase"] == "starting"
     dead_owner(store)
     restore()
@@ -786,7 +790,7 @@ def test_a_retained_finder_survives_resume_on_the_same_session(process_fixture, 
     with pytest.raises(OwnerDied):
         R.start(audit_args("--finder-agent", OPENCODE_AGENT, "--adjudicator-agent", OPENCODE_AGENT),
                 runtime=runtime)
-    store = R.SeriesStore("[ap:SERIES]")
+    store = RelayFixture("[ap:SERIES]")
     dead_owner(store)
     restore()
     (sid,) = wire.sessions                                 # the finder start died before its bookkeeping
@@ -820,9 +824,8 @@ def test_a_session_this_leg_already_had_is_not_adopted_and_the_entry_is_not_call
                                        "start": "fixture", "status": "provider_error",
                                        "detail": "provider.quota"}],
                             own_sessions=["ses_oldfailed000000000"])
-    store = R.SeriesStore("[ap:SERIES]")
-    with store.locked() as lock:
-        store._save(lock, state)
+    store = RelayFixture("[ap:SERIES]")
+    store.seed(state)
     assert R.owner(store, runtime=runtime) == 3            # the new start runs; the cap ends the one-leg series
     leg = store.read()["legs"][0]
     assert runtime.finish_calls == []                      # the entry was never called on the failed session
@@ -837,8 +840,7 @@ def test_a_session_this_leg_already_had_is_not_adopted_and_the_entry_is_not_call
                             own_sessions=["ses_oldfailed000000000", leg["session"]],
                             attempts=[{"agent": OPENCODE_AGENT, "session": None, "start": "fixture",
                                        "status": "provider_error", "detail": "provider.quota"}])
-    with store.locked() as lock:
-        store._save(lock, state)
+    store.seed(state)
     runtime.finish_calls.clear()
     assert R.owner(store, runtime=runtime) == 3
     leg = store.read()["legs"][0]
@@ -881,9 +883,8 @@ def test_an_unknown_start_with_a_prior_session_observes_then_adopts_its_own_sess
                             "status": "provider_error", "detail": "provider.quota"}]}
              if representation == "attempts" else {"own_sessions": [prior]})
     state["legs"][0].update(phase="prepared", agent=CLAUDE_AGENT, **extra)
-    store = R.SeriesStore("[ap:SERIES]")
-    with store.locked() as lock:
-        store._save(lock, state)
+    store = RelayFixture("[ap:SERIES]")
+    store.seed(state)
     calls = {"n": 0}
     real_send = host.m_send
 
@@ -928,12 +929,12 @@ def test_an_unknown_start_with_a_prior_session_past_the_bound_stops_crashed_not_
     FirstInputListings(host=host).patch(monkeypatch)
     runtime = RelayRuntime(host)
     prior = seed_prior_claude(host)
-    state = R.validate_start(start_args("--agent", f"{CLAUDE_AGENT},{CLAUDE_AGENT}", "--unknown-minutes", "0"),
+    state = R.validate_start(start_args("--agent", f"{CLAUDE_AGENT},{CLAUDE_AGENT}", "--unknown-minutes", "1"),
                              runtime)
-    state["legs"][0].update(phase="prepared", agent=CLAUDE_AGENT, own_sessions=[prior])
-    store = R.SeriesStore("[ap:SERIES]")
-    with store.locked() as lock:
-        store._save(lock, state)
+    state["legs"][0].update(phase="prepared", agent=CLAUDE_AGENT, own_sessions=[prior],
+                            unknown_since=time.time() - 120)
+    store = RelayFixture("[ap:SERIES]")
+    store.seed(state)
 
     def never_arrives(**p):
         raise SeatError("❌ Claude host send: the Send's outcome is unknown (IPC reply lost). It was NOT "
@@ -965,9 +966,8 @@ def test_a_definite_refusal_with_a_prior_session_keeps_todays_refused_path(proce
     state["legs"][0].update(phase="prepared", agent=OPENCODE_AGENT,
                             attempts=[{"agent": OPENCODE_AGENT, "session": prior, "start": "fixture",
                                        "status": "provider_error", "detail": "provider.quota"}])
-    store = R.SeriesStore("[ap:SERIES]")
-    with store.locked() as lock:
-        store._save(lock, state)
+    store = RelayFixture("[ap:SERIES]")
+    store.seed(state)
     wire.refuse_create = True
     assert R.owner(store, runtime=runtime) == 3
     leg = store.read()["legs"][0]
@@ -999,9 +999,8 @@ def test_an_unknown_start_outcome_observes_in_place_and_starts_no_next_agent(pro
         return real_send(**p)
     host.m_send = unknown_once
     state = R.validate_start(start_args("--agent", CLAUDE_AGENT, "--legs", "1"), runtime)
-    store = R.SeriesStore("[ap:SERIES]")
-    with store.locked() as lock:
-        store._save(lock, state)                   # phase prepared: the start (and its unknown outcome) is this pass's
+    store = RelayFixture("[ap:SERIES]")
+    store.seed(state)
     monkeypatch.setattr(R.time, "sleep", lambda s: None)
     laps = ["unknown"]
 
@@ -1033,10 +1032,10 @@ def test_an_unknown_start_outcome_past_the_bound_stops_crashed_with_no_second_st
                         "repeated.", 5, lost=True)
     host.m_send = never_arrives
     state = R.validate_start(start_args("--agent", f"{CLAUDE_AGENT},{CLAUDE_AGENT}", "--legs", "1",
-                                        "--unknown-minutes", "0"), runtime)
-    store = R.SeriesStore("[ap:SERIES]")
-    with store.locked() as lock:
-        store._save(lock, state)                   # phase prepared: the start fails inside this pass's own try
+                                        "--unknown-minutes", "1"), runtime)
+    state["legs"][0]["unknown_since"] = time.time() - 120
+    store = RelayFixture("[ap:SERIES]")
+    store.seed(state)
     monkeypatch.setattr(R.time, "sleep", lambda s: None)
     runtime.find_session = lambda socket: R.Evidence("unknown", detail="the Claude host could not be listed")
     assert R.owner(store, runtime=runtime) == 3            # the existing unknown bound, at the first lap

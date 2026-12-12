@@ -1,9 +1,13 @@
-// Offline promise-API hook tests. No server, model launch, process signal or destructive command.
+// Offline promise-API hook tests. No server, model launch, process signal, Room launcher or destructive command.
 import assert from "node:assert/strict"
 import test from "node:test"
-import { mkdtempSync, mkdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs"
+import { mkdtempSync, mkdirSync, rmSync, symlinkSync } from "node:fs"
+import { tmpdir } from "node:os"
 import { join } from "node:path"
-import Plugin, { commandRefusal, relayRoots, relayScope, resolvePath, serviceRefusal, ShellOwners, setupRelayLegGuard } from "../plugins/relay-leg-guard.ts"
+import Plugin, {
+  commandRefusal, relayRoots, relayScope, resolvePath, ROOTS_DEADLINE_MS, roomRoots, roomRootsCommand,
+  serviceRefusal, ShellOwners, setupRelayLegGuard,
+} from "../plugins/relay-leg-guard.ts"
 
 const leg = (row = "IMPL.primary") => ({ id: "ses_leg", metadata: { launcher: "oc_relay", row, kind: "seat", stamp_v: 1 } })
 const helper = (id = "ses_helper", parent = "ses_leg") => ({ id, metadata: { kind: "helper", parent_seat: parent } })
@@ -54,6 +58,18 @@ function context(sessions, wrapped = true, directory = "/work/tree") {
       } }
     } },
   } }
+}
+
+/** A Room launcher stand-in: every call is recorded and the same answer is returned, or thrown. */
+function mockedRunner(answer) {
+  const calls = []
+  const run = async (command, args, timeout) => {
+    calls.push({ command, args, timeout })
+    const value = typeof answer === "function" ? answer(command, args, timeout) : answer
+    if (value instanceof Error) throw value
+    return value
+  }
+  return { calls, run }
 }
 
 test("one plain optional plugin export with the promise-API setup entry point", () => {
@@ -199,6 +215,7 @@ test("a refusal belongs only to its own session and call and is forgotten after 
 })
 
 const ROOTS = { worktree: "/work/tree", scratch: "/scratch/program" }
+const NO_SCRATCH = { worktree: "/work/tree", scratch: null }
 const tick = () => new Promise((resolve) => setImmediate(resolve))
 const nativeShell = (pid, sessionID, id = "sh_" + pid, started = 1) => ({
   type: "shell.created", data: { info: { id, status: "running", pid, metadata: { sessionID }, time: { started } } },
@@ -219,12 +236,89 @@ const ROOT_CASES = [
   ["rm -rf 'unfinished", false],
 ]
 
+test("room roots ask the house launcher once and admit only ok, found and a resolvable worktree", async () => {
+  const scope = await relayScope(context({ ses_leg: leg() }).ctx, "ses_leg")
+  assert.equal(scope.status, "inside")
+  const cases = [
+    [{ found: true, worktree: "/work/tree", scratch: "/scratch/program" }, { worktree: "/work/tree", scratch: "/scratch/program" }],
+    [{ found: true, worktree: "/work/tree", scratch: null }, { worktree: "/work/tree", scratch: null }],
+    [{ found: true, worktree: "E:\\work\\tree", scratch: "relative-scratch" },
+      { worktree: "/mnt/e/work/tree", scratch: "/mnt/e/work/tree/relative-scratch" }],
+  ]
+  for (const [data, roots] of cases) {
+    const mocked = mockedRunner({ ok: true, data })
+    assert.deepEqual(await relayRoots(scope, { ocSh: "/repo/scripts/oc.sh", run: mocked.run }), roots)
+    assert.deepEqual(mocked.calls, [{
+      command: "bash",
+      args: ["/repo/scripts/oc.sh", "room", "relay", "roots", "--session", "ses_leg", "--json"],
+      timeout: ROOTS_DEADLINE_MS,
+    }])
+  }
+  assert.deepEqual(roomRootsCommand("ses_x"), ["room", "relay", "roots", "--session", "ses_x", "--json"])
+})
+
+test("a helper and a prior attempt still ask Room for their stamped leg session", async () => {
+  const f = context({ ses_leg: leg(), ses_helper: helper(), ses_attempt: { id: "ses_attempt", metadata: { ...leg().metadata } } })
+  const mocked = mockedRunner({ ok: true, data: { found: true, worktree: "/work/tree", scratch: null } })
+  for (const sid of ["ses_leg", "ses_helper", "ses_attempt"]) {
+    const scope = await relayScope(f.ctx, sid)
+    assert.deepEqual(await relayRoots(scope, { ocSh: "/repo/scripts/oc.sh", run: mocked.run }), NO_SCRATCH)
+  }
+  assert.equal(mocked.calls.length, 3)
+  assert.deepEqual(mocked.calls.map((item) => item.args[5]), ["ses_leg", "ses_leg", "ses_attempt"])
+  assert.equal(mocked.calls.every((item) => item.args[4] === "--session" && item.args[6] === "--json"), true)
+})
+
+test("missing, ambiguous, malformed, failed and over-deadline answers yield no roots", async () => {
+  const scope = await relayScope(context({ ses_leg: leg() }).ctx, "ses_leg")
+  const answers = [
+    { ok: true, data: { found: false, reason: "not_found" } },
+    { ok: true, data: { found: false, reason: "ambiguous" } },
+    { ok: true, data: { found: false } },
+    { ok: false, data: { found: true, worktree: "/work/tree", scratch: null } },
+    { ok: true, data: null },
+    { ok: true, data: { found: "true", worktree: "/work/tree", scratch: null } },
+    { ok: true, data: { found: true } },
+    { ok: true, data: { found: true, worktree: "", scratch: null } },
+    { ok: true, data: { found: true, worktree: 7, scratch: null } },
+    { ok: true, data: { found: true, worktree: "/work/tree", scratch: 7 } },
+    { ok: true, data: { found: true, worktree: "/work/tree" } },
+    { error: { code: "unknown_coverage", message: "the engine store is unavailable" } },
+  ]
+  for (const answer of answers) {
+    assert.equal(await relayRoots(scope, { ocSh: "/repo/scripts/oc.sh", run: mockedRunner(answer).run }), null)
+  }
+  for (const failure of [new Error("the relay roots check exceeded its 5 s deadline"),
+    new SyntaxError("Unexpected token < in JSON")]) {
+    assert.equal(await relayRoots(scope, { ocSh: "/repo/scripts/oc.sh", run: mockedRunner(failure).run }), null)
+  }
+  assert.deepEqual(roomRoots({ ok: true, data: { found: true, worktree: "/work/tree", scratch: null } }), NO_SCRATCH)
+})
+
+test("outside and unknown scopes never spawn the Room launcher", async () => {
+  for (const scope of [{ status: "outside" }, { status: "unknown" }]) {
+    const mocked = mockedRunner({ ok: true, data: { found: true, worktree: "/work/tree", scratch: null } })
+    assert.equal(await relayRoots(scope, { ocSh: "/repo/scripts/oc.sh", run: mocked.run }), null)
+    assert.deepEqual(mocked.calls, [])
+  }
+})
+
 test("root and git predicates match the named C2 operations, never a broader command vocabulary", async () => {
   for (const [command, denied] of ROOT_CASES) {
     const result = await commandRefusal({ command }, "/work/tree", { roots: async () => ROOTS, owner: async () => "unknown" })
     assert.equal(Boolean(result), denied, command)
     if (result) assert.equal(result.split("\n").length, 1)
   }
+})
+
+test("nullable scratch keeps the worktree deletable and everything else refused", async () => {
+  const facts = { roots: async () => NO_SCRATCH, owner: async () => "unknown" }
+  for (const [command, denied] of [
+    ["rm -rf ./temporary", false], ["rm -rf /work/tree/build", false], ["rm -rf /scratch/program/cache", true],
+    ["rm -rf /outside", true], ["git branch -D old", false], ["git -C /work/tree branch -D old", false],
+    ["git -C /outside branch -D old", true], ["git -C /scratch/program push origin --delete old", true],
+    ["git push origin --delete old", false],
+  ]) assert.equal(Boolean(await commandRefusal({ command }, "/work/tree", facts)), denied, command)
 })
 
 test("the live starting directory and explicit relative workdir or cwd are actual native facts", async () => {
@@ -239,50 +333,55 @@ test("the live starting directory and explicit relative workdir or cwd are actua
   assert.ok(await commandRefusal({ command: "rm -rf /outside" }, undefined, facts))
 })
 
-test("root facts come only from a positively scoped leg's state or its own attempts", async () => {
-  const scope = await relayScope(context({ ses_leg: leg() }).ctx, "ses_leg")
-  for (const legs of [[{ session: "ses_leg" }], [{ own_sessions: ["ses_leg"] }], [{ attempts: [{ session: "ses_leg" }] }]]) {
-    const io = { readdir: async () => ["ONE.json"], readFile: async () => JSON.stringify({ legs, options: ROOTS }) }
-    assert.deepEqual(await relayRoots(scope, "/state", io), ROOTS)
-  }
-  const cases = [
-    { readdir: async () => { throw new Error("No state directory") } },
-    { readdir: async () => ["ONE.json"], readFile: async () => "{unreadable" },
-    { readdir: async () => ["ONE.json"], readFile: async () => JSON.stringify({ legs: [{ session: "other" }], options: ROOTS }) },
-    { readdir: async () => ["ONE.json"], readFile: async () => JSON.stringify({ legs: [{ session: "ses_leg" }], options: {} }) },
-    { readdir: async () => ["ONE.json", "TWO.json"], readFile: async () => JSON.stringify({ legs: [{ session: "ses_leg" }], options: ROOTS }) },
-  ]
-  for (const io of cases) assert.equal(await relayRoots(scope, "/state", io), null)
-  assert.equal(await relayRoots({ status: "outside" }, "/state", { readdir: async () => assert.fail("Scope must not come from state") }), null)
-})
-
-test("missing roots allow dependent rules but never disable a known service, reset or forced-push rule", async () => {
-  const facts = { roots: async () => { throw new Error("State is unavailable") }, owner: async () => "unknown" }
-  for (const command of ["rm -rf /outside", "git -C /outside branch -D old"]) {
-    assert.equal(await commandRefusal({ command }, "/work/tree", facts), null)
-  }
-  for (const command of ["git reset --hard", "git push --force", "opencode service restart"]) {
-    assert.ok(await commandRefusal({ command }, "/work/tree", facts))
+test("unverified roots refuse only the two root-scoped rules with the locked texts", async () => {
+  for (const facts of [
+    { roots: async () => null, owner: async () => "unknown" },
+    { roots: async () => { throw new Error("The Room launcher failed") }, owner: async () => "unknown" },
+  ]) {
+    assert.equal(await commandRefusal({ command: "rm -rf ./anything" }, "/work/tree", facts),
+      "relay leg guard (C2): cannot verify worktree/scratch roots from Room; recursive rm refused")
+    assert.equal(await commandRefusal({ command: "git branch -D topic" }, "/work/tree", facts),
+      "relay leg guard (C2): cannot verify worktree root from Room; branch deletion refused")
+    assert.equal(await commandRefusal({ command: "git push origin --delete topic" }, "/work/tree", facts),
+      "relay leg guard (C2): cannot verify worktree root from Room; branch deletion refused")
+    for (const [command, denied] of [["ls -la", false], ["rm -f /outside", false], ["git reset --hard", true],
+      ["git push --force", true], ["opencode service restart", true], ["kill -9 42", false]]) {
+      assert.equal(Boolean(await commandRefusal({ command }, "/work/tree", facts)), denied, command)
+    }
   }
 })
 
-test("path resolution and the real state reader handle Windows paths, symlinks before .. and uncertain links", async (t) => {
-  const scratch = "/mnt/e/__daniel347x/__Dan_Root/__repos/oc-scratch/opencode-companion/relay-series"
-  const root = mkdtempSync(join(scratch, "r4-test-"))
+test("only root-scoped destructive commands consult the roots authority", async () => {
+  let reads = 0
+  const facts = { roots: async () => { reads++; return ROOTS }, owner: async () => "unknown" }
+  for (const command of ["ls -la", "git reset --hard", "git push --force", "git push origin topic", "git branch old",
+    "opencode service restart", "bash scripts/claude_restart.sh", "kill -9 42", "kill -0 42", "rm -f /outside", "pwd"]) {
+    await commandRefusal({ command }, "/work/tree", facts)
+    assert.equal(reads, 0, command)
+  }
+  for (const command of ["rm -rf /outside", "rm -r ./temporary", "git branch -D old", "git push origin --delete old"]) {
+    await commandRefusal({ command }, "/work/tree", facts)
+    assert.equal(reads, 1, command)
+    reads = 0
+  }
+})
+
+test("path resolution handles Windows paths, symlinks before .. and uncertain links", async (t) => {
+  const root = mkdtempSync(join(tmpdir(), "relay-leg-guard-"))
   t.after(() => rmSync(root, { recursive: true, force: true }))
-  for (const folder of ["work", "external/nested", "scratch", "state"]) mkdirSync(join(root, folder), { recursive: true })
+  for (const folder of ["work", "external/nested", "scratch"]) mkdirSync(join(root, folder), { recursive: true })
   symlinkSync(join(root, "external/nested"), join(root, "work/link"))
   symlinkSync("loop", join(root, "work/loop"))
   assert.equal(resolvePath("E:\\folder\\..\\target", null), "/mnt/e/target")
   assert.equal(resolvePath("link/../victim", join(root, "work")), join(root, "external/victim"))
   assert.equal(resolvePath("loop/file", join(root, "work")), null)
   const options = { worktree: join(root, "work"), scratch: join(root, "scratch") }
-  writeFileSync(join(root, "state/ONE.json"), JSON.stringify({ legs: [{ session: "ses_leg" }], options }))
-  const scope = await relayScope(context({ ses_leg: leg() }).ctx, "ses_leg")
-  assert.deepEqual(await relayRoots(scope, join(root, "state")), options)
   assert.ok(await commandRefusal({ command: "rm -rf link/../victim" }, options.worktree, {
     roots: async () => options, owner: async () => "unknown",
   }))
+  assert.equal(await commandRefusal({ command: "rm -rf nested/temporary" }, options.worktree, {
+    roots: async () => options, owner: async () => "unknown",
+  }), null)
 })
 
 test("every path rule is refused in a leg and helper only, with no root lookup for ordinary or audit sessions", async () => {
@@ -296,6 +395,54 @@ test("every path rule is refused in a leg and helper only, with no root lookup f
     const before = rootsFor.length
     for (const sid of ["ses_worker", "ses_auditor", "ses_audit_helper", "ses_unknown"]) assert.equal((await call(f, sid, command)).effect, "allow")
     assert.equal(rootsFor.length, before, "a state read never scopes an outside session in")
+  }
+})
+
+test("the live hook asks Room once per root-scoped command and never for other rules or outside sessions", async () => {
+  const f = context({ ses_leg: leg(), ses_helper: helper(), ses_worker: worker(),
+    ses_auditor: { id: "ses_auditor", metadata: { launcher: "oc_relay", row: "AUDIT_IMPL.adjudicator" } },
+    ses_audit_helper: helper("ses_audit_helper", "ses_auditor"), ses_unknown: new Error("No metadata") })
+  const mocked = mockedRunner({ ok: true, data: { found: true, worktree: "/work/tree", scratch: null } })
+  await Plugin.setup(f.ctx, { roots: (scope) => relayRoots(scope, { ocSh: "/repo/scripts/oc.sh", run: mocked.run }) })
+  for (const command of ["ls -la", "git reset --hard", "git push --force", "git push origin topic",
+    "opencode service restart", "kill -9 42", "rm -f /outside"]) {
+    for (const sid of ["ses_leg", "ses_helper", "ses_worker", "ses_auditor", "ses_audit_helper", "ses_unknown"]) {
+      await call(f, sid, command)
+    }
+  }
+  assert.deepEqual(mocked.calls, [], "only root-scoped commands may read Room")
+  for (const sid of ["ses_worker", "ses_auditor", "ses_audit_helper", "ses_unknown"]) {
+    assert.equal((await call(f, sid, "rm -rf /outside")).effect, "allow", sid)
+  }
+  assert.deepEqual(mocked.calls, [], "outside sessions never read Room")
+  for (const sid of ["ses_leg", "ses_helper"]) assert.equal((await call(f, sid, "rm -rf /outside")).effect, "deny")
+  assert.equal(mocked.calls.length, 2)
+  assert.deepEqual(mocked.calls.map((item) => item.args[5]), ["ses_leg", "ses_leg"])
+})
+
+test("unverified roots deny only root-scoped commands through the live hooks and keep the refusal", async () => {
+  for (const answer of [new Error("The Room launcher failed"),
+    { ok: true, data: { found: false, reason: "ambiguous" } },
+    { ok: true, data: { found: false, reason: "not_found" } },
+    { ok: false, data: null }]) {
+    const f = context({ ses_leg: leg(), ses_helper: helper() })
+    const mocked = mockedRunner(answer)
+    await Plugin.setup(f.ctx, { roots: (scope) => relayRoots(scope, { ocSh: "/repo/scripts/oc.sh", run: mocked.run }) })
+    for (const sid of ["ses_leg", "ses_helper"]) {
+      const rm = await call(f, sid, "rm -rf ./temporary")
+      assert.equal(rm.effect, "deny", sid)
+      assert.equal(rm.message, "relay leg guard (C2): cannot verify worktree/scratch roots from Room; recursive rm refused")
+      const branch = await call(f, sid, "git branch -D topic")
+      assert.equal(branch.effect, "deny", sid)
+      assert.equal(branch.message, "relay leg guard (C2): cannot verify worktree root from Room; branch deletion refused")
+      const push = await call(f, sid, "git push origin --delete topic")
+      assert.equal(push.effect, "deny", sid)
+      assert.equal(push.message, "relay leg guard (C2): cannot verify worktree root from Room; branch deletion refused")
+      for (const [command, effect] of [["ls -la", "allow"], ["rm -f /outside", "allow"], ["git reset --hard", "deny"],
+        ["git push --force", "deny"], ["opencode service restart", "deny"], ["kill -9 42", "allow"]]) {
+        assert.equal((await call(f, sid, command)).effect, effect, sid + ": " + command)
+      }
+    }
   }
 })
 

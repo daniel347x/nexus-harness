@@ -544,9 +544,16 @@ def parser():
 
     relay = verbs.add_parser("relay", parents=[common])
     relay_sub = relay.add_subparsers(dest="relay_verb", required=True, parser_class=_Parser)
-    for name in ("status", "legs", "audit"):
+    for name in ("status", "legs", "audit", "pieces", "standing-lines", "handups", "evaluations",
+                 "piece-checks", "test-runs"):
         read = relay_sub.add_parser(name, parents=[common])
         read.add_argument("series_ap")
+        if name in ("handups", "evaluations", "piece-checks", "test-runs"):
+            read.add_argument("--leg", type=int)
+        if name == "piece-checks":
+            read.add_argument("--piece")
+        if name == "test-runs":
+            read.add_argument("--scope-kind", choices=("landing", "piece_check", "prescreen", "resume"))
     roots = relay_sub.add_parser("roots", parents=[common])
     roots.add_argument("--session", required=True)
     series = relay_sub.add_parser("series", parents=[common])
@@ -1135,7 +1142,17 @@ def dispatch(room, args):
             return room.relay_roots(a["session"])
         if sub == "series":
             return room.relay_series(program_ap=a.get("program"), state=a.get("state"), limit=page["limit"])
-        return {"status": room.relay_status, "legs": room.relay_legs, "audit": room.relay_audit}[sub](a["series_ap"])
+        if sub == "handups":
+            return room.relay_handups(a["series_ap"], leg_num=a.get("leg"))
+        if sub == "evaluations":
+            return room.relay_evaluations(a["series_ap"], leg_num=a.get("leg"))
+        if sub == "piece-checks":
+            return room.relay_piece_checks(a["series_ap"], piece_id=a.get("piece"), leg_num=a.get("leg"))
+        if sub == "test-runs":
+            return room.relay_test_runs(a["series_ap"], leg_num=a.get("leg"), scope_kind=a.get("scope_kind"),
+                                        limit=page["limit"])
+        return {"status": room.relay_status, "legs": room.relay_legs, "audit": room.relay_audit,
+                "pieces": room.relay_pieces, "standing-lines": room.relay_standing_lines}[sub](a["series_ap"])
 
     return room.changes(since=int(page["cursor"]) if page["cursor"] is not None else a["since"],
                         limit=page["limit"], kinds=tuple(a["kinds"]) if a["kinds"] is not None else None)
@@ -2019,10 +2036,12 @@ def _t3_lines(answer, verb, at):
         lines = [f"{verb} · {len(items)} listed · as of {at}"]
         for row in items:
             identity = next((row[key] for key in (
-                "fork_session", "owed_id", "report_ap", "ap", "item_id", "audit_id", "leg_num", "series_ap", "program")
+                "fork_session", "owed_id", "report_ap", "ap", "item_id", "audit_id", "check_id", "run_id",
+                "evaluation_num", "piece_id", "line_id", "leg_num", "series_ap", "program")
                              if row.get(key) is not None), "—")
             detail = " · ".join(str(row[key]) for key in (
-                "kind", "route_kind", "state", "status", "row_kind", "action_kind", "title", "text")
+                "kind", "route_kind", "state", "status", "row_kind", "action_kind", "title", "text",
+                "risk", "route", "phase", "verdict", "landing", "confidence", "scope_kind", "test_selector", "exit_code")
                                  if row.get(key) is not None)
             owners = f" · owners {', '.join(row['owners'])}" if "owners" in row else ""
             lines.append(f"{identity}" + (f" · {detail}" if detail else "") + owners)
@@ -2050,6 +2069,12 @@ def _t3_lines(answer, verb, at):
     if verb == "relay":
         lines = [f"{data.get('series')} · {data.get('state')} · owner {'live' if data.get('owner_alive') else 'not live'}"
                  f" · stop generation {data.get('stop_generation')} · as of {at}"]
+        if data.get("cancel_requested"):
+            lines.append("cancel requested")
+        for key, label in (("ruling_ap", "ruling"), ("audit_status", "audit"),
+                           ("credited_head_sha", "credited head")):
+            if data.get(key) is not None:
+                lines.append(f"{label}: {data[key]}")
         if data.get("outcome"):
             outcome = data["outcome"]
             lines.append(f"outcome {outcome['code']} · {outcome['reason']} · {outcome['detail']}")

@@ -1,8 +1,9 @@
 """A relay landing's delegated checks resolve together, and each is projected as one
-return (U2 [ap:YTGG90] §§6.4, 6.12; WorkOrder [ap:6JAY76] W7 and W8). Everything runs
-through the real series owner and SeriesStore with the relay's fixture runtime: F10's
-probe (two held pieces, an earlier cheap repair, a later escalation) and F12's probe
-(no in_series_piece_check record was ever emitted), rebuilt from their findings."""
+return (U2 [ap:YTGG90] §§6.4, 6.12; WorkOrder [ap:JAY76] W7 and W8). Everything runs
+through the real series owner and RelayRun on a migrated engine Store with the relay's
+fixture runtime: F10's probe (two held pieces, an earlier cheap repair, a later
+escalation) and F12's probe (no in_series_piece_check record was ever emitted), rebuilt
+from their findings. A checker's verdict is its committed `piece-check submit` row."""
 import json
 from pathlib import Path
 
@@ -10,13 +11,13 @@ import pytest
 
 import conductor_bookkeeping as B
 import oc_relay as R
-from test_relay_piece_checks import (ACCEPT, CHEAP, CheckRuntime, OwnerDied, addendum,
-                                     application_block, check_args, piece, process_fixture,
-                                     standing_text)
+from test_relay_piece_checks import (ACCEPT_RESULT, CHEAP_RESULT, CheckRuntime, OwnerDied, SERIES,
+                                     Submission, addendum, application_block, check_args, piece,
+                                     process_fixture, standing_text, view)
 
-P2_FRONTIER = ("F2: a seam the cheap seat cannot judge.\n\n"
-               "PIECE CHECK · P2 · repair: frontier · a seam needs a design judgment")
-P2_ACCEPT = "no finding\n\nPIECE CHECK · P2 · accept · nothing reproduced that later pieces build on"
+P2_FRONTIER = Submission("repair: frontier", "a seam needs a design judgment",
+                         findings="F2: a seam the cheap seat cannot judge.")
+P2_ACCEPT = Submission("accept", "nothing reproduced that later pieces build on")
 SCRIPT_ONLY = ("base_session", "fork_session", "input_id", "base_call_ids", "fork_call_ids")
 
 
@@ -27,8 +28,9 @@ def two_held():
             piece("P3", after=["P1", "P2"])]
 
 
-def landing_runtime(heads, notes, *later_landings):
-    runtime = CheckRuntime(heads=heads, pieces=two_held(), delegation=("P1", "P2"), check_notes=notes)
+def landing_runtime(heads, results, *later_landings):
+    runtime = CheckRuntime(heads=heads, pieces=two_held(), delegation=("P1", "P2"),
+                           check_results=results)
     runtime.landings = [addendum(pieces_done=["P1", "P2"], confidence="low", next_step="Land both pieces"),
                         *later_landings]
     return runtime
@@ -54,13 +56,13 @@ def test_cheap_then_frontier_in_one_landing_resolve_together(process_fixture, mo
     """F10's probe, inverted: P1's cheap repair is applied through the same transition
     before P2's escalation stops the series, and the stop names both checks."""
     runtime = landing_runtime(
-        process_fixture, [CHEAP, P2_FRONTIER, ACCEPT, P2_ACCEPT],
+        process_fixture, [CHEAP_RESULT, P2_FRONTIER, ACCEPT_RESULT, P2_ACCEPT],
         addendum(pieces_done=["P1"], next_step="Repair P1"),
         addendum(pieces_done=["P2"], next_step="Repair P2"),
         addendum(landing="done", pieces_done=["P3"], next_step="Finish the series"))
     assert R.start(check_args(), runtime=runtime) == 3
-    store = R.SeriesStore("[ap:SERIES]")
-    state = store.read()
+    run = R.RelayRun(SERIES)
+    state = run.read()
     p1, p2 = state["piece_checks"]
     assert (p1["piece"], p1["verdict"]["verdict"], p1["action"], p1["phase"]) == (
         "P1", "repair: cheap", "reopen", "applied")
@@ -84,19 +86,19 @@ def test_cheap_then_frontier_in_one_landing_resolve_together(process_fixture, mo
 
     # The Conductor's ruled resume names only P2: P1 stays re-opened, never silently done.
     monkeypatch.setattr(R, "spawn_owner", lambda store: (None, None))
-    assert R.resume(R.parser().parse_args(["resume", "--series", "[ap:SERIES]", "--ruling", "[ap:RULING2]",
+    assert R.resume(R.parser().parse_args(["resume", "--series", SERIES, "--ruling", "[ap:RULING2]",
                                            "--reopen", "P2", "--check", p2["socket"]]), runtime=runtime) == 0
-    state = store.read()
+    state = run.read()
     assert state["reopened"]["P1"]["check"] == p1["socket"] and "P1" not in state["done"]
     assert state["reopened"]["P2"] == {"piece": "P2", "ruling": "[ap:RULING2]", "check": p2["socket"]}
 
     # The same owner runs P1's repair alone under its Re-opened line, checks it once
     # more, then P2's repair, then the dependant.
-    assert R.owner(store, runtime=runtime) == 0
+    assert R.owner(run, runtime=runtime) == 0
     repair = runtime.started[1]
     assert R.parse_leg_header(runtime.notes[repair["socket"]])["series_leg"]["pieces"] == ["P1"]
     assert "Re-opened: P1 by [ap:DECISION] after" in runtime.notes[repair["socket"]]
-    state = store.read()
+    state = run.read()
     assert state["outcome"]["reason"] == "series_done"
     assert sorted(state["done"]) == ["P1", "P2", "P3"] and state["reopened"] == {}
     assert [(r["piece"], r["number"], r.get("action")) for r in state["piece_checks"]] == [
@@ -107,11 +109,11 @@ def test_cheap_then_frontier_in_one_landing_resolve_together(process_fixture, mo
 def test_a_refused_reopen_is_recorded_not_applied(process_fixture, second):
     """When the transition refuses, P1 stays in done, the series state records the
     reopen as not applied, its application node says so and the stop names it."""
-    runtime = landing_runtime(process_fixture, [CHEAP, second])
+    runtime = landing_runtime(process_fixture, [CHEAP_RESULT, second])
     dropped, _ = standing_text([piece("P1", risk="high", route="tests-first"), piece("P3", after=["P1"])])
     second_check_hook(runtime, lambda: runtime.notes.update({"[ap:SPROMP]": dropped}))
     assert R.start(check_args(), runtime=runtime) == 3
-    state = R.SeriesStore("[ap:SERIES]").read()
+    state = view()
     p1 = state["piece_checks"][0]
     assert p1["action"] == "reopen" and p1["phase"] == "escalated"
     assert "the mechanical reopen was refused" in p1["not_applied"]
@@ -133,10 +135,10 @@ def test_a_refused_reopen_is_recorded_not_applied(process_fixture, second):
 def test_a_cancelled_landing_records_its_cheap_reopen_not_applied(process_fixture):
     """A cancel collected after the landing's checks takes no transition past the
     landing: the earlier cheap reopen is recorded not applied, and its application says so."""
-    runtime = landing_runtime(process_fixture, [CHEAP, P2_ACCEPT])
-    second_check_hook(runtime, lambda: R.cancel(R.parser().parse_args(["cancel", "--series", "[ap:SERIES]"])))
+    runtime = landing_runtime(process_fixture, [CHEAP_RESULT, P2_ACCEPT])
+    second_check_hook(runtime, lambda: R.cancel(R.parser().parse_args(["cancel", "--series", SERIES])))
     assert R.start(check_args(), runtime=runtime) == 3
-    state = R.SeriesStore("[ap:SERIES]").read()
+    state = view()
     p1, p2 = state["piece_checks"]
     assert state["outcome"]["reason"] == "cancelled" and "landing_stop" not in state["outcome"]
     assert "cancelled" in p1["not_applied"] and p2["action"] == "release"
@@ -152,15 +154,16 @@ def test_each_delegated_check_is_one_script_return(process_fixture, tmp_path):
     """F12's probe, inverted: the owner's check phase projects one in_series_piece_check
     record per check into the program's returns.jsonl, handled by script."""
     from test_relay_piece_checks import repair_landings
-    runtime = CheckRuntime(heads=process_fixture, landings=repair_landings(), check_notes=[CHEAP, ACCEPT])
+    runtime = CheckRuntime(heads=process_fixture, landings=repair_landings(),
+                           check_results=[CHEAP_RESULT, ACCEPT_RESULT])
     assert R.start(check_args(), runtime=runtime) == 0
-    state = R.SeriesStore("[ap:SERIES]").read()
+    state = view()
     rows = returns_rows(tmp_path)
     records = state["piece_checks"]
     assert len(rows) == len(records) == 2
     assert len({row["return_id"] for row in rows}) == 2
     for row, record in zip(rows, records):
-        assert row["kind"] == "in_series_piece_check" and row["series"] == "[ap:SERIES]"
+        assert row["kind"] == "in_series_piece_check" and row["series"] == SERIES
         assert row["program"] == "[ap:PROG]" and row["handler"] == "script" and row["handled_at"]
         assert row["target_session"] == record["session"] and row["target_session"].startswith("check_")
         assert row["check"] == record["id"] and row["application"] == record["application"]
@@ -173,9 +176,9 @@ def test_each_delegated_check_is_one_script_return(process_fixture, tmp_path):
 def test_escalated_checks_are_returns_too(process_fixture, tmp_path):
     """The landing of two held pieces: the cheap check and the escalated one are each
     one return, by script; the stop itself is the relay's own return."""
-    runtime = landing_runtime(process_fixture, [CHEAP, P2_FRONTIER])
+    runtime = landing_runtime(process_fixture, [CHEAP_RESULT, P2_FRONTIER])
     assert R.start(check_args(), runtime=runtime) == 3
-    records = R.SeriesStore("[ap:SERIES]").read()["piece_checks"]
+    records = view()["piece_checks"]
     rows = returns_rows(tmp_path)
     assert [row["check"] for row in rows] == [r["id"] for r in records]
     assert [row["verdict"] for row in rows] == ["repair: cheap", "repair: frontier"]
@@ -198,15 +201,15 @@ def test_piece_check_return_id_is_stable_across_retries(process_fixture, tmp_pat
         return merged
     monkeypatch.setattr(B, "observe_return", flaky)
     # The first checker lands no report and restarts once on the same agent.
-    runtime = CheckRuntime(heads=process_fixture, check_notes=[None, ACCEPT])
+    runtime = CheckRuntime(heads=process_fixture, check_results=[None, ACCEPT_RESULT])
     with pytest.raises(OwnerDied):
         R.start(check_args(), runtime=runtime)
-    store = R.SeriesStore("[ap:SERIES]")
-    record = store.read()["piece_checks"][0]
+    run = R.RelayRun(SERIES)
+    record = run.read()["piece_checks"][0]
     assert record["observation"]["published"] is False
     # The same owner re-enters and repairs the projection under the same id.
-    assert R.owner(store, runtime=runtime) == 0
-    state = store.read()
+    assert R.owner(run, runtime=runtime) == 0
+    state = run.read()
     record = state["piece_checks"][0]
     assert state["outcome"]["reason"] == "series_done"
     assert [a["status"] for a in record["attempts"]][0] == "no_report"

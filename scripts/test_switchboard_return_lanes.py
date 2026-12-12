@@ -114,6 +114,39 @@ def claim_action(store, *, rule, program=P, returns=None, state="intended"):
     return row["id"]
 
 
+def indexed_board(**world):
+    """``test_engine_switchboard.board`` with the meta index admitted through its own owner: a program row carrying
+    the typed schema's NOT NULL ``version`` and ``updated_at`` (a partial row would be a hand-made stale admission)."""
+    from engine.meta import index
+    store, meta = Store.memory(), base.Meta()
+    index.ensure(store)
+    with store.write("meta") as tx:
+        index.put_program(tx, {"handle": P, "conductor": COND, "version": 0, "updated_at": T0})
+    seats = base.Seats(Door(store, {"claude": base.Adapter()}))
+    quiet = {"look": lambda target: {"phase": "running"}, "settle": lambda now: {},
+             "ring": lambda w, ring, now: pytest.fail(f"no Manager-on-duty ring here: {ring}"),
+             "alert": lambda text, **kw: pytest.fail(f"no alert to the Manager on duty here: {text}")}
+    sb = Switchboard(store, seats, meta, world={"note": lambda h: base.NOTES.get(h, ""), "restarts": lambda: [],
+                                                **quiet, **world})
+    sb.step(T0 - 10)
+    return sb, store, meta, seats
+
+
+def opted(**world):
+    """``test_engine_switchboard.opted`` on ``indexed_board``: the fixture program opted into stage 2."""
+    notes = {base.A: base.AUTHOR_NOTE, base.S: ""}
+    runs: list = []
+    sb, store, meta, seats = indexed_board(**{"note": lambda h: notes.get(h, ""),
+                                              "admission": lambda c: (True, "1 of 3"),
+                                              "sessions_on": lambda s: [],
+                                              "runner": lambda argv, env: runs.append((argv, env)) or (0, "ses_worker"),
+                                              **world})
+    sb.on(by="test", why="a fixture program (S1)", program=P)
+    meta.sockets[base.A] = {"status": "done", "heading": "## Result"}
+    meta.sessions[base.AUTHOR] = {"socket": base.A, "program": P, "place": "PROGRAM"}
+    return sb, store, meta, seats, seats.door._adapters["claude"], notes, runs
+
+
 @pytest.fixture()
 def lanes_board():
     spawns: list = []
@@ -122,7 +155,7 @@ def lanes_board():
         spawns.append({"id": row["id"], "kind": row["kind"], "rule": row.get("rule"), "key": row["key"]})
         return return_actions.annotate(store, row["id"], spawn={"pid": 700000, "start": 1, "at": now or T0}) or row
 
-    sb, store, meta, seats, adapter, notes, runs = base.opted(spawn_action=spy, door=_QuietDoor())
+    sb, store, meta, seats, adapter, notes, runs = opted(spawn_action=spy, door=_QuietDoor())
     return sb, store, meta, seats, adapter, notes, runs, spawns
 
 

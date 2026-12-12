@@ -17,6 +17,7 @@ import oc_relay as R
 from test_relay_prescreen_records import fence_value
 from test_relay_records import (RecordingRuntime, addendum, arm, evaluation_payload, fenced,
                                 git_repo, header, landed_leg, piece, plan, summary_fences)
+from test_relay_sqlite_fixtures import RelayFixture, engine_root, open_store, stamp_migrated
 
 LONG = "CLAIM-RAW-" + "z" * 200000
 
@@ -56,26 +57,26 @@ def test_decision_first_report_has_one_compact_row_per_leg(tmp_path, monkeypatch
     store, runtime, marker = closed_series
     state = store.read()
     # Held causes under another exit, a pre-evaluation stop, and histories to preserve.
-    state["legs"][0]["evaluations"][0]["result"].update(
-        action="stop", reason="check_due", complete=True,
+    store.set_evaluation_result(
+        1, 1, action="stop", reason="check_due", detail="", complete=True,
         causes=[{"id": "C14a", "status": "stop", "reason": "check_due", "detail": "P1 · doubt",
                  "data": [{"piece": "P1", "detail": "P1 · doubt: departure"}]}])
-    state["legs"].append({"leg": 3, "socket": "[ap:LEG3]", "header": header(), "session": "ses_leg3",
-                          "phase": "landed", "agent": "cheap-one", "start": R.utc_now(), "end": R.utc_now(),
-                          "checks": [{"id": "W2", "status": "stop", "reason": "stalled", "detail": "stalled 40m",
-                                      "data": {"stalled": True, "minutes": 40}}],
-                          "attempts": [{"agent": "cheap-one", "session": "ses_leg3", "start": 1,
-                                        "status": "provider_error", "detail": "first turn failed"}],
-                          "switches": [{"from": "cheap-one", "to": "cheap-two"}], "credited": False})
-    state.update(reopen_orders=[{"piece": "P2", "ruling": "[ap:DECISION]", "check": "[ap:CHECK]"}],
-                 ordered_hand_ups=[{"piece": "P3", "reason": "beyond the seat", "ruling": "[ap:DECISION]"}],
-                 acceptance_recordings=[{"kind": "rerecorded", "head": state["head"], "ruling": "[ap:D]",
-                                         "paths": [{"path": "scripts/x.py", "old_sha256": "a", "new_sha256": "b"}]}],
-                 pending={"P3": "handed up"}, unstarted_step_ups=[{"piece": "P3", "reason": "wait"}])
-    store.update(lambda current: current.update(
-        legs=state["legs"], reopen_orders=state["reopen_orders"], ordered_hand_ups=state["ordered_hand_ups"],
-        acceptance_recordings=state["acceptance_recordings"], pending=state["pending"],
-        unstarted_step_ups=state["unstarted_step_ups"]))
+    synthetic = {"leg": 3, "socket": "[ap:LEG3]", "header": header(), "session": "ses_leg3",
+                 "phase": "landed", "agent": "cheap-one", "start": R.utc_now(), "end": R.utc_now(),
+                 "checks": [{"id": "W2", "status": "stop", "reason": "stalled", "detail": "stalled 40m",
+                             "data": {"stalled": True, "minutes": 40}}],
+                 "attempts": [{"agent": "cheap-one", "session": "ses_leg3", "start": 1,
+                               "status": "provider_error", "detail": "first turn failed"}],
+                 "switches": [{"from": "cheap-one", "to": "cheap-two"}], "credited": False}
+    view = store.read()
+    view["legs"].append(synthetic)
+    store.seed_view(view)
+    store.append_order("reopen", piece="P2", ruling="[ap:DECISION]", check="[ap:CHECK]")
+    store.append_order("hand_up", piece="P3", reason="beyond the seat", ruling="[ap:DECISION]")
+    store.record_acceptance(kind="rerecorded", head=state["head"], ruling_ap="[ap:DECISION]",
+                            paths=["scripts/x.py"], before={"scripts/x.py": "a"}, after={"scripts/x.py": "b"})
+    store.hand_up("P3", "handed up")
+    store.seed_unstarted_step_up(leg_num=3, socket="[ap:LEG3]", header=header(), reason="wait")
     handle = R.write_report(store, runtime, {"reason": "cap_reached",
                                              "detail": "C17 · cap_reached · pieces remain", "code": 3})
     summary = report_summary(runtime, handle)
@@ -127,15 +128,14 @@ def test_interim_deferred_final_and_lumped_publications_recover(tmp_path, monkey
     final = state["report"]
     started_before = len(runtime.started)
     # An interim audit_running report is a distinct immutable publication.
-    state.update(audit={"verdict": "running"}, interim_return={
-        "outcome": {"code": 0, "reason": "audit_running", "detail": "The clean series audit is running"},
-        "report": None, "consumed": False})
-    store.update(lambda current: current.update(audit=state["audit"], interim_return=state["interim_return"]))
+    store.set_audit(verdict="running")
+    store.set_interim_return("audit_running", report=None, consumed=False)
+    interim_outcome = store.read()["interim_return"]["outcome"]
     runtime.lose_capture_ack = True
     runtime.lose_capture_match = "📊 Series report"
     with pytest.raises(RuntimeError):
-        R.write_report(store, runtime, state["interim_return"]["outcome"])
-    interim = R.write_report(store, runtime, state["interim_return"]["outcome"])
+        R.write_report(store, runtime, interim_outcome)
+    interim = R.write_report(store, runtime, interim_outcome)
     interim_summary = report_summary(runtime, interim)
     assert interim_summary["audit"]["verdict"] == "running"
     assert interim_summary["report"]["key"] != report_summary(runtime, final)["report"]["key"]
@@ -146,7 +146,8 @@ def test_interim_deferred_final_and_lumped_publications_recover(tmp_path, monkey
     report_keys = [key for key in keys if key.startswith("report/")]
     assert len(report_keys) == 2  # the close's final report and the interim, distinct immutable payloads
     # An identical final payload recovers the identical capture, never a duplicate.
-    store.update(lambda current: current.update(audit={"verdict": "none"}, interim_return=None))
+    store.set_audit(verdict="none")
+    store.clear_interim_return()
     again = R.write_report(store, runtime, {"reason": "series_done",
                                             "detail": "The series reached its end", "code": 0})
     assert again == final
@@ -154,8 +155,8 @@ def test_interim_deferred_final_and_lumped_publications_recover(tmp_path, monkey
             for child in runtime.child_rows[home]]
     assert [key for key in keys if key.startswith("report/")] == report_keys
     # The deferred supersession pointer is the one completion write.
-    store.update(lambda current: current.update(
-        deferred_audit={"report": final}, audit={"verdict": "GO"}))
+    store.set_deferred_audit(final)
+    store.set_audit(verdict="GO")
     later = R.write_report(store, runtime, {"reason": "amended", "detail": "after remediation", "code": 3})
     R.complete_report_links(store, runtime, later)
     assert any(f"Superseded by {later}" in line for line in runtime.notes[final].splitlines())
@@ -166,7 +167,12 @@ def test_interim_deferred_final_and_lumped_publications_recover(tmp_path, monkey
 
 def test_format_is_pinned_at_arming_and_legacy_pages_are_untouched(tmp_path, monkeypatch):
     work = git_repo(tmp_path)
+    engine = engine_root(tmp_path, monkeypatch)
+    handle = open_store(engine)
+    stamp_migrated(handle)
+    handle.close()
     runtime = RecordingRuntime(worktree=work, tmp=tmp_path)
+    monkeypatch.setattr(R, "spawn_owner", lambda store: (None, None, None))
     # New compact and omitted arming pin 3; explicit legacy remains 1.
     def start_args(*flags):
         return R.parser().parse_args(["start", "--series", "[ap:SERIES]", "--program", "[ap:PROG]",
@@ -176,20 +182,20 @@ def test_format_is_pinned_at_arming_and_legacy_pages_are_untouched(tmp_path, mon
     assert R.validate_start(start_args(), runtime)["record_format"] == 3
     omitted = R.validate_start(start_args("--records", "legacy"), runtime)
     assert R.validate_start(start_args("--records", "legacy"), runtime)["record_format"] == 1
-    # A state without the field is legacy, and resume never upgrades it.
-    monkeypatch.setattr(R, "state_root", lambda: tmp_path / "relay-state")
-    store = R.SeriesStore("[ap:SERIES]")
+    # A record without the field is format 1, and resume never upgrades it.
+    store = RelayFixture("[ap:SERIES]", root=engine)
     armed = copy.deepcopy(omitted)
     armed.pop("record_format")
-    with store.locked() as lock:
-        store._save(lock, armed)
+    armed["state"] = "running"
+    store.seed(armed)
     R.resume(R.parser().parse_args(["resume", "--series", "[ap:SERIES]"]), runtime=runtime)
-    assert "record_format" not in store.read()
+    assert store.read()["record_format"] == 1
     # Old pages are not rewritten by a compact close that lumps them in.
     old_note = "## Result\n" + fenced({"addendum": addendum(pieces_done=["P1"])})
     legacy_record = {"series": "[ap:OLD]", "program": "[ap:PROG]", "unit": "Unit", "n": 1,
                      "base": armed["base"], "head": armed["base"], "credited_head": armed["base"],
                      "standing_prompt": armed["standing_prompt"], "clause": "[ap:CLAUSE]",
+                     "first_header": header(), "state": "stopped",
                      "plan": plan(), "options": armed["options"], "cast": armed["cast"],
                      "done": ["P1", "P2", "P3"], "reopened": {}, "spills": {}, "pending": {},
                      "addenda": [], "flags": [], "reopen_orders": [], "ordered_hand_ups": [],
@@ -208,9 +214,9 @@ def test_format_is_pinned_at_arming_and_legacy_pages_are_untouched(tmp_path, mon
                                                 "facts": {"claims": []}, "result": {"checks": []}}]}]}
     runtime.notes["[ap:OLDLEG]"] = old_note
     compact = R.validate_start(start_args("--records", "compact"), runtime)
-    compact.update(lumped_records=[legacy_record], record_format=2)
-    with store.locked() as lock:
-        store._save(lock, compact)
+    compact.update(record_format=2, state="series_done")
+    compact["options"]["lump_with"] = "[ap:OLD]"
+    store.seed(legacy_record, compact)
     handle = R.write_report(store, runtime, {"reason": "series_done", "detail": "lumped close", "code": 0})
     summary = report_summary(runtime, handle)
     # One logical row per source leg, with the source series kept on combined rows.
@@ -281,8 +287,7 @@ def test_packet_projection_keeps_check_lines_not_full_evidence(tmp_path, monkeyp
                "detail": "P11.1 failed its expected result: printf red", "data": None}]
     payload, result = evaluation_payload(claims, items, checks)
     R.append_evaluation_facts(store, runtime, leg, payload, result)
-    store.update(lambda current: current["legs"][0].setdefault(
-        "evaluations", []).append(current["legs"][0]["evaluation_pending"]))
+    store.complete_evaluation(1, 1)
 
     selection = R.evaluation_check_selection(runtime, store.read(), store.read()["legs"][0], 1)
     assert selection["leg"] == 1 and selection["socket"] == "[ap:FIRSTL]"
@@ -352,8 +357,8 @@ def test_piece_check_records_survive_compact_publication(tmp_path, monkeypatch, 
               "verdict": {"verdict": "repair: cheap", "reason": "A reproduced mismatch"},
               "attempts": [{"agent": "quick-sol61-max", "session": "ses_check", "status": "done",
                             "start": 1, "end": 2}]}
-    store.update(lambda current: current.update(
-        piece_check={"ruling": "[ap:DELEGATION]"}, piece_checks=[record]))
+    store.arm_piece_check("[ap:DELEGATION]")
+    store.seed_piece_check(record)
     state = store.read()
     expected = relay_piece_checks.piece_check_rows(state)
     assert expected["applications"][0]["socket"] == "[ap:APPLICATION]"
@@ -470,7 +475,10 @@ def test_owner_records_credit_on_the_evaluation_pointer(tmp_path, monkeypatch, c
     death_runtime.fail_append = True  # the owner dies after the evidence capture, before the summary
     assert R.owner(death_store, runtime=death_runtime) == 1  # the internal error finish
     assert not death_store.read()["legs"][0].get("evaluations")  # the history entry never landed
-    assert R.owner(death_store, runtime=death_runtime) == 0   # the same owner re-enters
+    # The finish is terminal to a bare owner; the documented re-entry is resume, which clears it and abandons
+    # the unwritten evaluation before the same owner continues.
+    assert R.resume(R.parser().parse_args(["resume", "--series", "[ap:SERIES]"]), runtime=death_runtime) == 0
+    assert R.owner(death_store, runtime=death_runtime) == 0
     recovered = death_store.read()
     assert recovered["legs"][0]["credited"] is True
     assert recovered["legs"][0]["evaluations"][-1]["credited"] is True

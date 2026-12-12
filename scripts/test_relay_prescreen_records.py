@@ -18,6 +18,7 @@ import yaml
 
 import oc_relay as R
 from test_relay_records import (RecordingRuntime, addendum, arm, fenced, git_repo, header, piece, plan)
+from test_relay_sqlite_fixtures import RelayFixture, engine_root, open_store, stamp_migrated
 
 
 def relay_repo(tmp_path):
@@ -43,17 +44,22 @@ def records_state(root, base, head, value=None, series="[ap:SERIES]", **changes)
              "options": {"worktree": str(root), "scratch": str(root / "evidence")},
              "plan": value or plan(), "legs": [], "flags": [],
              "acceptance_baselines": {"status": "available", "value": {}, "detail": ""},
-             "record_format": 2}
+             "record_format": 2,
+             "standing_prompt": {"ap": "[ap:SPROMP]", "sha256": "a" * 64}, "first_header": header(),
+             "cast": {"step_down": ["cheap-one"], "step_up": [], "piece_check": [], "implementer": None,
+                      "finder": None, "adjudicator": None}}
     state.update(changes)
     return state
 
 
 def stage_state(tmp_path, monkeypatch, state):
-    """Write a fixture state into its own explicit store root, arming nothing else."""
-    monkeypatch.setattr(R, "state_root", lambda: tmp_path / "relay-state")
-    store = R.SeriesStore(state["series"])
-    with store.locked() as lock:
-        store._save(lock, state)
+    """Seed a fixture state into its own explicit migrated engine store, arming nothing else."""
+    engine = engine_root(tmp_path, monkeypatch)
+    handle = open_store(engine)
+    stamp_migrated(handle)
+    handle.close()
+    store = RelayFixture(state["series"], root=engine)
+    store.seed(state)
     return store
 
 
@@ -68,6 +74,11 @@ def fence_value(note, key):
 
 def blind_and_open(runtime, result):
     return runtime.notes[result["handle"]], runtime.notes[result["open_handle"]]
+
+
+def without_test_runs(snapshot):
+    """The typed graph without the append-only test-run journal a pre-screen legitimately records."""
+    return {key: value for key, value in snapshot.items() if key != "test_runs"}
 
 
 def evaluation_record(ledger, facts, addendum_value, evidence_handle, number=1):
@@ -339,22 +350,16 @@ def test_final_departures_are_bounded_and_once_per_leg(tmp_path, monkeypatch):
     assert len(rows) == 1  # one final published row per leg, never one per evaluation
     row = rows[0]
     assert row["evaluation"] == 2
-    assert "S2: FINAL-ENTRY the final reason" in row["departures"]
-    assert "    the indented continuation" in row["departures"]
-    assert "S3: SECOND-FINAL-ENTRY kept though undeclared" in row["departures"]  # retained, not discarded
-    assert row["missing_lines"] == ["P9.1 declared but absent"]
-    assert "1 declared entries unmatched" in row["extraction"]
+    # The final committed hand-up is the authority. The note's prose is never re-extracted, so an
+    # undeclared line, a continuation or trailing report prose can not enter the published row.
+    assert row["departures"] == ["S2: FINAL-ENTRY the final reason", "P9.1 declared but absent"]
+    assert row["missing_lines"] == []
+    assert row["extraction"] == "Final committed hand-up references; no live prose extraction"
     assert row["done_when_unsure"] == []
-    assert "OLDER-DECLARED-ONLY" not in row["lines"]["text"]      # no other Result's departures
-    assert "fix this, rewrite your addendum" not in row["lines"]["text"]  # no BACK text
-    assert "record_format" not in row["lines"]["text"]            # the facts fence bounds the section
-    # The published lines carry exactly the kept entries with their continuations:
-    # no fenced fake heading, no trailing prose — and neither appears anywhere
-    # on the open note or the open evidence.
-    assert row["lines"]["text"] == ("S2: FINAL-ENTRY the final reason\n"
-                                    "    the indented continuation\n"
-                                    "S3: SECOND-FINAL-ENTRY kept though undeclared")
-    for run_on in ("Trailing unrelated prose", "## Fenced fake heading"):
+    assert row["lines"]["text"] == "S2: FINAL-ENTRY the final reason\nP9.1 declared but absent"
+    for run_on in ("OLDER-DECLARED-ONLY", "fix this, rewrite your addendum",
+                   "    the indented continuation", "S3: SECOND-FINAL-ENTRY", "Trailing unrelated prose",
+                   "## Fenced fake heading"):
         assert run_on not in row["departures"] and run_on not in row["lines"]["text"]
         assert run_on not in open_note and run_on not in open_evidence
     # The internal projection still carries every addendum, and clean is unchanged.
@@ -379,7 +384,7 @@ def test_final_departures_are_bounded_and_once_per_leg(tmp_path, monkeypatch):
     result2 = R.build_prescreen(state, runtime2)
     absent = fence_value(runtime2.notes[result2["open_handle"]], "departures")["items"][0]
     assert absent["status"] == "n/a"
-    assert absent["detail"] == "The final addendum declares no departures and no Departures lines are present"
+    assert absent["detail"] == "The final committed hand-up declares no departures"
 
 
 def test_final_departures_come_only_from_the_final_own_result(tmp_path, monkeypatch):
@@ -423,24 +428,26 @@ def test_final_departures_come_only_from_the_final_own_result(tmp_path, monkeypa
 
     rows = fence_value(open_note, "departures")["items"]
     assert [row["leg"] for row in rows] == [1, 2]  # one final row per leg
-    reused, missing = rows
-    # A Departures heading that sits only in an earlier Result is not used for
-    # the final row; the older entry appears nowhere on the open pages.
+    reused, declared_only = rows
+    # The final committed hand-up of leg 1 declares none: an older Result's prose is not used, and the
+    # older entry appears nowhere on the open pages.
     assert reused["evaluation"] == 2
     assert reused["departures"] == [] and reused["missing_lines"] == []
     assert reused["status"] == "n/a"
-    assert reused["lines"] == {"status": "n/a", "detail": "No Departures section is present", "text": None}
+    assert reused["detail"] == "The final committed hand-up declares no departures"
+    assert reused["lines"] == {"status": "n/a", "detail": "Committed hand-up references", "text": None}
     for note in (open_note, open_evidence):
         assert "S1: An older departure" not in note
-    # A declared entry with no matching id-bearing line is listed in
-    # missing_lines, with the count in the extraction, never "all matched".
-    assert missing["departures"] == []
-    assert missing["missing_lines"] == [declaration]
-    assert missing["status"] == "available"
-    assert missing["lines"]["status"] == "n/a"
-    assert "1 declared entries unmatched" in missing["extraction"]
+    # A declared entry is the committed reference even when the note has no prose line for it: no live
+    # prose is required, so nothing is reported missing.
+    assert declared_only["departures"] == [declaration]
+    assert declared_only["missing_lines"] == []
+    assert declared_only["status"] == "available"
+    assert declared_only["lines"] == {"status": "available", "detail": "Committed hand-up references",
+                                      "text": declaration}
+    assert "no live prose extraction" in declared_only["extraction"]
     evidence_rows = fence_value(open_evidence, "departures")["items"]
-    assert evidence_rows[1]["missing_lines"] == [declaration]
+    assert evidence_rows[1]["departures"] == [declaration]
     # The internal projection still carries every addendum, and clean is unchanged.
     internal = result["sections"]["departures"]["items"]
     assert [entry["departures"] for entry in internal[0]["addenda"]] == [["S1: An older departure"], []]
@@ -529,11 +536,14 @@ def test_standalone_explicit_head_does_not_mutate_state_or_start(tmp_path, monke
     state.update(outcome={"code": 3, "reason": "blocked", "detail": "Close short"},
                  ownerPid=123, ownerStart="fixture")
     store = stage_state(tmp_path, monkeypatch, state)
-    before = (store.path.read_bytes(), store.lock_path.read_bytes(), store.read()["revision"])
+    before = without_test_runs(store.snapshot())
     runtime = RecordingRuntime(worktree=root, tmp=tmp_path)
     args = R.parser().parse_args(["prescreen", "--series", "[ap:SERIES]", "--base", base, "--head", newer])
     assert R.prescreen(args, runtime=runtime) == 0
-    assert (store.path.read_bytes(), store.lock_path.read_bytes(), store.read()["revision"]) == before
+    after = store.snapshot()
+    assert without_test_runs(after) == before
+    # The only journal rows a standalone pre-screen writes are its structured pre-screen test runs.
+    assert after["test_runs"] and {row["scope_kind"] for row in after["test_runs"]} == {"prescreen"}
     assert not runtime.started
     out = capsys.readouterr().out
     blind_line = next(line for line in out.splitlines() if line.startswith("Pre-screen (blind):"))
@@ -588,6 +598,8 @@ def test_close_publication_recovers_staged_run_without_reexecution(tmp_path, mon
     assert counter2.read_text() == "xxx"  # the trace ran once, then was staged
     state = store2.read()
     assert state["prescreen_pending_run"]["run_id"] and not state.get("prescreen_run")
+    # The internal-error finish is terminal to a bare owner; resume clears it and the same owner re-enters.
+    assert R.resume(R.parser().parse_args(["resume", "--series", "[ap:SERIES]"]), runtime=runtime2) == 0
     # Recovery reuses the pending run's staged data without running that command again.
     assert R.owner(store2, runtime=runtime2) == 0
     assert counter2.read_text() == "xxx"
@@ -716,7 +728,7 @@ def test_replay_publication_reproduces_the_first_bodies(tmp_path, monkeypatch, l
     for body in bodies:
         assert not ALIAS.search(body), "A record body must not carry a YAML anchor or alias"
     what_ran = fence_value(retained[f"prescreen/SERIES/{run}/open"], "what_ran")["items"][0]
-    assert what_ran["receipts"]["detail"] == "The companion runner writes no tree receipt"
+    assert what_ran["receipts"]["detail"] == "The companion runner writes no worker tree receipt"
     assert what_ran["tests"][0]["receipt_tree_hashes"] == what_ran["receipts"]
     # The pending run is settled with the same run id, and the close completes
     # as on an uninterrupted one.
@@ -724,7 +736,8 @@ def test_replay_publication_reproduces_the_first_bodies(tmp_path, monkeypatch, l
     assert not recovered.get("prescreen_pending_run")
     assert recovered["outcome"]["reason"] == reference_state["outcome"]["reason"] == "series_done"
     assert recovered["clean"] == reference_state["clean"] is True
-    assert recovered["audit_progress"] == reference_state["audit_progress"] == {}
+    assert recovered["audit_progress"] == reference_state["audit_progress"]
+    assert recovered["audit_progress"]["complete"] is False
 
 
 class PartsRuntime(RecordingRuntime):
@@ -754,18 +767,20 @@ class PartsRuntime(RecordingRuntime):
             raise RuntimeError("Fixture: the second part append reply was lost")
 
 
-def staged_publication(tmp_path, monkeypatch, output, *, bulky=False):
+def staged_publication(tmp_path, monkeypatch, output, *, bulky=False, test_run=None):
     """A complete owner manifest, with raw channels in both blind and open evidence."""
     state = records_state(tmp_path, "base", "head")
     stage_state(tmp_path, monkeypatch, state)
     run_id = "publication-fixture"
     command = "fixture runner" + (" x" * 240_000 if bulky else "")
+    value = {"exit": 1, "stdout": output, "stderr": output}
+    if test_run is not None:
+        value["test_run"] = test_run
     trace = [{"series": state["series"], "piece": "P1", "id": "P1.1", "kind": "test",
               "run": command, "expect": {"exit": 0}, "status": "available", "result": "red",
-              "value": {"exit": 1, "stdout": output, "stderr": output}, "detail": ""}]
+              "value": dict(value), "detail": ""}]
     base_runs = [{"series": state["series"], "piece": "P1", "test": "tests/test_old.py",
-                  "status": "available", "value": {"exit": 1, "stdout": output, "stderr": output},
-                  "detail": ""}]
+                  "status": "available", "value": dict(value), "detail": ""}]
     sections = {"done_when_trace": {"status": "available", "items": trace},
                 "base_tests": {"status": "available", "items": base_runs},
                 "test_integrity": {"status": "available", "changes": [], "acceptance": [],
@@ -817,8 +832,7 @@ def test_oversized_prescreen_outputs_keep_exact_head_tail_and_manifest_locator(t
             assert raw == {"excerpted": True,
                            "head": "".join(lines[:1])[:160],
                            "tail": "".join(lines[-2:])[-160:],
-                           "totals": "", "failure_names": "", "failures": "",
-                           "totals_excerpted": False, "failure_names_excerpted": False, "failures_excerpted": False,
+                           "test_run": None,
                            "lines": len(output.splitlines()), "characters": len(output),
                            "bytes": len(output.encode("utf-8")),
                            "sha256": hashlib.sha256(output.encode("utf-8")).hexdigest(),
@@ -933,14 +947,16 @@ def test_standalone_stages_full_outputs_without_changing_relay_state(tmp_path, m
                           check=True, text=True, capture_output=True).stdout.strip()
     state = records_state(work, head, head)
     store = stage_state(tmp_path, monkeypatch, state)
-    before = (store.path.read_bytes(), store.lock_path.read_bytes())
+    before = without_test_runs(store.snapshot())
     output = "standalone output " + "x" * 1_100_000
     runtime = PartsRuntime(worktree=work, tmp=tmp_path)
     monkeypatch.setattr(runtime, "run_prescreen", lambda *args: R.known(
         {"exit": 0, "stdout": output, "stderr": ""}))
     args = R.parser().parse_args(["prescreen", "--series", state["series"]])
     assert R.prescreen(args, runtime=runtime) == 0
-    assert (store.path.read_bytes(), store.lock_path.read_bytes()) == before
+    after = store.snapshot()
+    assert without_test_runs(after) == before
+    assert len(after["test_runs"]) == 1
     assert not runtime.started
     evidence = next(runtime.notes[handle] for handle, name in runtime.names.items()
                     if name.startswith("🧾 Pre-screen evidence") and "blind" in name)
@@ -970,36 +986,31 @@ def test_summary_recovery_decides_by_run_key_before_body_comparison(tmp_path):
     assert written != orphan and runtime.notes[orphan] == prefix
 
 
-@pytest.mark.parametrize("signals, totals, names, failures", [
-    ("✖ named Node failure (2ms)\n  AssertionError [ERR_ASSERTION]: wrong value\n"
-     "  expected: 2\n  actual: 1\nℹ tests 80\nℹ pass 79\nℹ fail 1\nℹ skipped 0\n",
-     "ℹ tests 80\nℹ pass 79\nℹ fail 1\nℹ skipped 0\n",
-     "✖ named Node failure (2ms)\n",
-     "  AssertionError [ERR_ASSERTION]: wrong value\n  expected: 2\n  actual: 1\n"),
-    ("not ok 1 - named TAP failure\n  error: wrong value\n  expected: 2\n  actual: 1\n"
-     "# tests 80\n# pass 79\n# fail 1\n# skipped 0\n",
-     "# tests 80\n# pass 79\n# fail 1\n# skipped 0\n", "not ok 1 - named TAP failure\n",
-     "  error: wrong value\n  expected: 2\n  actual: 1\n"),
-    ("FAILED tests/test_example.py::test_name - AssertionError: mismatch\n"
-     "E       AssertionError: mismatch\n================ 1 failed, 2 passed in 0.2s ================\n",
-     "================ 1 failed, 2 passed in 0.2s ================\n",
-     "FAILED tests/test_example.py::test_name - AssertionError: mismatch\n", "E       AssertionError: mismatch\n"),
-    ("FAIL: browser selection keeps the wrong target\nBrowser checks: 10 passed, 1 failed\n",
-     "Browser checks: 10 passed, 1 failed\n", "FAIL: browser selection keeps the wrong target\n", ""),
+@pytest.mark.parametrize("signals", [
+    "✖ named Node failure (2ms)\n  AssertionError [ERR_ASSERTION]: wrong value\n"
+    "  expected: 2\n  actual: 1\nℹ tests 80\nℹ pass 79\nℹ fail 1\nℹ skipped 0\n",
+    "not ok 1 - named TAP failure\n  error: wrong value\n  expected: 2\n  actual: 1\n"
+    "# tests 80\n# pass 79\n# fail 1\n# skipped 0\n",
+    "FAILED tests/test_example.py::test_name - AssertionError: mismatch\n"
+    "E       AssertionError: mismatch\n================ 1 failed, 2 passed in 0.2s ================\n",
+    "FAIL: browser selection keeps the wrong target\nBrowser checks: 10 passed, 1 failed\n",
 ], ids=["node", "tap", "pytest", "browser"])
-def test_oversized_runner_output_keeps_totals_failure_names_and_diagnostics(
-        tmp_path, monkeypatch, signals, totals, names, failures):
+def test_oversized_runner_output_keeps_the_typed_test_summary_and_never_scrapes_prose(
+        tmp_path, monkeypatch, signals):
+    """The bounded excerpt carries a typed test run; runner prose is never parsed into totals or failure rows."""
     output = "runner invocation\n" + ('ℹ {"streamed telemetry": "' + "x" * 200 + '"}\n') * 200 + signals
-    state, run_id, _ = staged_publication(tmp_path, monkeypatch, output)
+    test_run = {"run_id": "SERIES-landing-1-fixture", "scope_kind": "landing", "test_selector": "bash runner.sh",
+                "exit_code": 1, "passed": 79, "failed": 1, "errors": 0, "duration_s": 0.2}
+    state, run_id, _ = staged_publication(tmp_path, monkeypatch, output, test_run=test_run)
     runtime = PartsRuntime(worktree=tmp_path, tmp=tmp_path)
     result = R.build_prescreen(state, runtime, run_id=run_id)
     raw = fence_value(runtime.notes[result["blind_evidence"]["handle"]],
                       "base_tests")["items"][0]["value"]["stdout"]
-    assert raw["totals"] == totals
-    assert raw["failure_names"] == names
-    assert raw["failures"] == failures
+    # The typed record rides through the excerpt; no regex-scraped totals, failure names or diagnostics exist.
+    assert raw["test_run"] == test_run
+    assert set(raw) == {"excerpted", "head", "tail", "test_run", "lines", "characters", "bytes", "sha256",
+                        "manifest"}
     assert raw["head"] == "runner invocation\n"
     assert raw["tail"] == "".join(output.splitlines(keepends=True)[-2:])[-160:]
-    assert not raw["totals_excerpted"] and not raw["failure_names_excerpted"] and not raw["failures_excerpted"]
-    assert "streamed telemetry" not in raw["totals"] + raw["failure_names"] + raw["failures"] + raw["head"] + raw["tail"]
+    assert "streamed telemetry" not in raw["head"] + raw["tail"]
     assert manifest_string(raw["manifest"]) == output
