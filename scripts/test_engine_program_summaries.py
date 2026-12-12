@@ -107,6 +107,10 @@ class W4EWorld:
         index.ensure(self.store)
         tenures.ensure(self.store)
         close_state.ensure(self.store)
+        # The mark gate fails closed until a store records its migrated_at; this fixture store is seeded, never
+        # imported from a legacy mark file (the App's own follower reads marks on every cold lap).
+        from engine.mark.store import MarkStore
+        MarkStore(self.store).admit_fresh(ts=self.clock())
         self.seats = Seats(self.store)
         self.prog = None
         prog_type = None
@@ -126,9 +130,6 @@ class W4EWorld:
         self.ids = []
         self.sockets = [f"[ap:S{n:05d}]" for n in range(programs)]
         session_rows, tenure_rows = [], []
-        tenure_ddl = self.store.read(
-            "SELECT sql FROM sqlite_master WHERE type='table' AND name='seats_tenures'")
-        wide = bool(tenure_ddl) and "scope" in tenure_ddl[0]["sql"].lower()
         prefix = {"opencode": "ses_", "claude": "cc-", "antigravity": "agy-"}[backend]
         with self.store.write("meta") as tx:
             for number, handle in enumerate(self.handles):
@@ -167,19 +168,11 @@ class W4EWorld:
                     program.update(conductor=current, conductor_n=2)
                     index.put_program(tx, program)
                     for num, sid, ended in ((1, f"{prefix}pruned{number:05d}", True), (2, current, False)):
-                        if wide:
-                            tenure_rows.append((f"program:{handle}", "conductor", num, "",
-                                                f"Conductor {num}", sid, backend,
-                                                "ended" if ended else "open", T0 - 1200,
-                                                T0 - 1100 if ended else None,
-                                                "ended" if ended else None, "backfill"))
-                        else:
-                            # The old producer exists only on the intentionally red baseline.
-                            index.put_tenures(tx, handle, [
-                                {"program": handle, "number": 1, "session": f"{prefix}pruned{number:05d}",
-                                 "state": "ended", "since": T0 - 1200, "until": T0 - 1100},
-                                {"program": handle, "number": 2, "session": current,
-                                 "state": "open", "since": T0 - 1000, "until": None}])
+                        tenure_rows.append((f"program:{handle}", "conductor", num, "",
+                                            f"Conductor {num}", sid, backend,
+                                            "ended" if ended else "open", T0 - 1200,
+                                            T0 - 1100 if ended else None,
+                                            "ended" if ended else None, "backfill"))
                 index.put_leg(tx, {"socket": self.sockets[number], "program": handle, "line": "Build", "leg": 1,
                                    "title": "Fixture socket", "status": "running" if state == "running" else "landed",
                                    "dispatched_at": T0 - 1000, "started_at": T0 - 1000,

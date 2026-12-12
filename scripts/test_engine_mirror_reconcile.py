@@ -452,3 +452,46 @@ def test_c1_c3_reconcile_batch_stops_on_unreachable_and_ignores_untouched_backfi
         assert len(_LiveShapedWorkflowyHTTP.instances) == 1
         assert _LiveShapedWorkflowyHTTP.instances[0].reads == [p1]
 
+
+
+def test_reconcile_mirror_prunes_sealed_and_archived_conflicts_and_keeps_active(tmp_path, monkeypatch):
+    """A3: a sealed or archived program's root keeps its last mirror as history, so a conflict recorded there can
+    never clear; the Keeper prunes exactly those scopes and leaves a live program's conflict intact. When the seal
+    index cannot be read the sealed half fails CLOSED: the archived row (a ⚠️ node name, readable without seals)
+    still goes and no live row is ever touched."""
+    from engine.meta import Meta, _SEALS_FAILED, index
+    active, sealed, archived = "[ap:ACTIVE]", "[ap:SEALED]", "[ap:ARCHIV]"
+    with world(tmp_path, monkeypatch) as w:
+        with w.store.write("meta") as tx:
+            for handle, name, status in ((active, f"{active} a live program", "running"),
+                                         (sealed, f"{sealed} a sealed program", "sealed"),
+                                         (archived, "⚠️⚠️⚠️ ARCHIVED NODE: NOT IN WORKFLOWY " + archived, "done")):
+                index.put_program(tx, {"handle": handle, "core": handle[4:-1], "name": name, "kind": "full",
+                                       "status": status, "registry": [], "records": {}, "read_at": NOW,
+                                       "updated_at": NOW, "version": 1})
+        mirror_module.ensure(w.store)
+        scopes = {handle: f"program:{handle}" for handle in (active, sealed, archived)}
+
+        def seed_conflicts():
+            with w.store.write("seats") as tx:
+                for handle, scope in scopes.items():
+                    tx.execute("INSERT OR REPLACE INTO seats_mirror_conflicts(scope, program, detail, observed_at) "
+                               "VALUES (?,?,?,?)", (scope, handle, f"row -001 disagrees on {handle}", NOW))
+
+        def left():
+            return {row["scope"] for row in w.store.read("SELECT scope FROM seats_mirror_conflicts")}
+
+        seed_conflicts()
+        result = mirror_module.reconcile_mirror(w.store, w.roles, w.meta, wf=None, observations={}, now=NOW)
+        assert left() == {scopes[active]} and result.errors == []
+        # An unread seal index must not call a live program sealed: the sealed row stays, the archived one still goes.
+        seed_conflicts()
+
+        class _UnreadableSeals(MemoryRecords):
+            def seals(self):
+                raise ConnectionError("the seal index is unreachable")
+
+        dark = Meta(w.store, None, feeds={"records": _UnreadableSeals()}, clock=lambda: NOW)
+        assert dark._seals() is _SEALS_FAILED
+        mirror_module.reconcile_mirror(w.store, w.roles, dark, wf=None, observations={}, now=NOW)
+        assert left() == {scopes[active], scopes[sealed]}

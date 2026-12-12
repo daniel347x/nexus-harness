@@ -29,8 +29,9 @@ from engine.meta import Meta, index
 from engine.msg import Mail, MailError, MailNotLive
 from engine.room import Room
 from engine.seats import Seats, load
+from engine.seats import tenures as seated
 from engine.strand import Strand
-from fixtures.w1_fixtures import make_card1, plant_heartbeat
+from fixtures.w1_fixtures import make_card1, plant_heartbeat, put_tenures
 import published_source
 from test_w2c_store_retirement import (
     PROGRAM, RETIRED, SESSIONS, T0, legacy_schema, private_store, rows, snapshot, tables,
@@ -241,8 +242,11 @@ def seed_callers(world, *, dormant_neon=True):
                    "read_at,updated_at,records,registry) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
                    (PROGRAM, "W2C001", "A census acceptance program", "full", "running",
                     SESSIONS["claude"], 1, T0, T0, "{}", "[]"))
-        index.put_tenures(tx, PROGRAM, [{"number": 1, "session": SESSIONS["claude"],
-                                       "state": "running", "since": T0 - 1000, "until": None}])
+    # W4-A: the one tenure authority is seats_tenures (the retired meta copy is never written).
+    seated.ensure(world.store)
+    with world.store.write("seats") as tx:
+        put_tenures(tx, PROGRAM, [{"number": 1, "session": SESSIONS["claude"], "state": "running",
+                                   "started_at": T0 - 1000, "ended_at": None}], now=T0 - 1000)
     world.seats.hand_over("primary", to=SESSIONS["claude"], title="Manager-Session-101",
                           tell=False, now=T0 - 100)
 

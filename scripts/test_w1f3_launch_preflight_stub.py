@@ -151,7 +151,11 @@ def test_stub_cleanup_preserves_interface_seed_pause_and_root_note_fixtures(
         with writer.write("meta") as tx:
             index.put_sessions(tx, [{"id": CC, "backend": "claude", "program": P, "tracked": 1,
                                      "facts": {"card1": card}}])
-            index.put_tenures(tx, P, [{"number": 1, "session": CC}])
+        from engine.seats import tenures as seated
+        from fixtures.w1_fixtures import put_tenures
+        seated.ensure(writer)
+        with writer.write("seats") as tx:
+            put_tenures(tx, P, [{"number": 1, "session": CC}])
         wf.note = before
         result(authority.adopt_stage_configuration(writer, wf, P, SC, caller=CC))
         assert oc_common.extract_yaml_block(wf.note, "policy") is None

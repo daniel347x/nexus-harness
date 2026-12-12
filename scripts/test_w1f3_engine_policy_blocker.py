@@ -289,7 +289,8 @@ def test_active_conductor_blocker_36_cell_matrix(state, turn_live, occupied):
         assert unknown["data"]["blocked"] is None and unknown["data"]["code"] == "unknown_coverage"
         with store.write("meta") as tx:
             index.set_cursor(tx, "claude", "0", now=T0)
-            index.put_tenures(tx, P, [])
+        with store.write("seats") as tx:
+            tx.execute("DELETE FROM seats_tenures WHERE scope=?", (f"program:{P}",))
         absent = method(P, fresh=False, index_only=True)
         assert absent["data"]["blocked"] is False and absent["data"]["code"] == "no_open_holder"
         records = MemoryRecords()
