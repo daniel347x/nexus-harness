@@ -1090,7 +1090,7 @@ def _decide(room, args):
 
 
 def _allocator_set(room, args):
-    from engine.alloc import Allocator
+    from engine.alloc import Allocator, preview_policy
     from engine.meta import calling_session
     from engine.store import Store
     from conductor_fence import require_conductor_hold
@@ -1110,6 +1110,20 @@ def _allocator_set(room, args):
         fields["line_summary"] = Path(args["summary_file"]).read_text(encoding="utf-8")
     elif args.get("summary") is not None:
         fields["line_summary"] = args["summary"]
+    if args.get("dry_run"):
+        # A dry run answers from the caller's own store (the CLI's strict reader included): no Store.open, no
+        # Allocator (whose __init__ runs the DDL's ensure) and no SQLite write of any kind.
+        old, next_row = preview_policy(room.store, program, **fields, add_closed=args["close"],
+                                       remove_closed=args["open"], set_seats=seats,
+                                       add_extra=args["extra_seat"], source=args["source"],
+                                       updated_by=calling_session() or "operator",
+                                       expect_version=args.get("expect_version"))
+        return room._answer(data={"dry_run": True, "action": "set", "program": next_row["program"], "before": old,
+                                  "policy": next_row, "state": next_row["state"],
+                                  "closed_families": next_row["closed_families"],
+                                  "role_seats": next_row["role_seats"], "extra_seats": next_row["extra_seats"],
+                                  "lines_cap": next_row["lines_cap"], "line_summary": next_row["line_summary"],
+                                  "policy_version": next_row["version"]})
     with (Store.open(room.store.path) if room.store.path is not None else nullcontext(room.store)) as store:
         Allocator(store).set_policy(program, **fields, add_closed=args["close"], remove_closed=args["open"],
                                    set_seats=seats, add_extra=args["extra_seat"], source=args["source"],
@@ -1675,10 +1689,14 @@ def present(answer, verb):
                      f"{', '.join(data.get('retired_tables_present') or []) or 'none'} · non-sb pending intents "
                      f"{data.get('engine_once_non_sb_pending', 0)}")
     elif verb == "allocator" and data:
-        if "dry_run" in data:
+        if "dry_run" in data and "policies" in data:
             lines.append(f"allocator import · {'dry run' if data['dry_run'] else 'applied'}"
                          f" · {len(data['policies'])} policies · {len(data['looks'])} looks"
                          f" · {len(data['errors'])} errors")
+        elif data.get("dry_run"):
+            lines.append(f"allocator set · dry run · {data.get('program') or 'global'} · {data['state']}"
+                         f" · closed: {', '.join(data['closed_families']) or 'none'}"
+                         f" · would write policy version {data.get('policy_version')} · as of {at}")
         else:
             lines.append(f"{data.get('program') or 'global'} · {data['state']}"
                          f" · closed: {', '.join(data['closed_families']) or 'none'}"

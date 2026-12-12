@@ -67,9 +67,9 @@ BOOM_ROWS = frozenset(("MGR_TOOL.boom", "MGR_TOOL.finder"))
 BOOM_LAUNCHERS = ("oc_view.", "oc_view_find.")
 
 
-def is_manager_agent(agent, kind=None) -> bool:
+def is_manager_agent(agent, kind=None, *, catalog=None) -> bool:
     """The shared Manager identity predicate: the primary agents or a registered Manager kind."""
-    return agent in MANAGER_AGENTS or has_trait(kind, "is_manager")
+    return agent in MANAGER_AGENTS or has_trait(kind, "is_manager", catalog=catalog)
 
 
 def brief(value, width=90):
@@ -132,10 +132,10 @@ def session_socket(session, first_prompt=None) -> tuple[str | None, bool]:
 #   kind=ast,
 #   comment=The shared typed Conductor check uses registry traits and excludes all fork traits or Conductor fork sources; preserve explicit registry binding and Neon's standing_role or role branch while rejecting registered non-Conductor kinds on Claude and OpenCode. Never parses titles.,
 # ]
-def is_conductor_session(session: dict, numbers=None) -> bool:
+def is_conductor_session(session: dict, numbers=None, *, catalog=None) -> bool:
     """Whether ``session`` (OpenCode session, Claude host record or Antigravity card) is a Conductor, from typed facts
     alone. Antigravity Conductors keep ``role: worker`` and carry ``standing_role: conductor`` (never keyed on
-    ``kind``)."""
+    ``kind``). ``catalog``: a caller's hoisted session-kind catalog (a per-member loop then pays no stat)."""
     if not isinstance(session, dict):
         return False
     sid = session.get("id") or session.get("execution_id")
@@ -143,7 +143,7 @@ def is_conductor_session(session: dict, numbers=None) -> bool:
     labels = session.get("labels") if isinstance(session.get("labels"), dict) else {}
     kind = md.get("kind") or labels.get("kind")
     fork_source = md.get("fork_source") or labels.get("fork_source")
-    if fork_source == "conductor" or has_trait(kind, "is_fork"):
+    if fork_source == "conductor" or has_trait(kind, "is_fork", catalog=catalog):
         return False
     if numbers and sid in numbers:
         return True
@@ -151,9 +151,9 @@ def is_conductor_session(session: dict, numbers=None) -> bool:
     if backend == "antigravity":
         standing_role = md.get("standing_role") or labels.get("standing_role")
         return standing_role == "conductor" or session.get("role") == "conductor"
-    if kind and not has_trait(kind, "is_conductor"):
+    if kind and not has_trait(kind, "is_conductor", catalog=catalog):
         return False
-    if has_trait(kind, "is_conductor") or session.get("role") == "conductor":
+    if has_trait(kind, "is_conductor", catalog=catalog) or session.get("role") == "conductor":
         return True
     return not session.get("parentID") and session.get("agent") == "conductor"
 
@@ -219,7 +219,7 @@ def _parse_iso_epoch(value) -> float | None:
 #   kind=ast,
 #   comment=Read a fork's own birth boundary from typed lineage registered is_fork traits or historical fork flags; warm bases remain excluded and missing timestamps stay unknown. No title or live source history is consulted.,
 # ]
-def fork_boundary_epoch(source) -> float | None:
+def fork_boundary_epoch(source, *, catalog=None) -> float | None:
     """Epoch seconds at which a forked session's own history begins, from typed fork metadata alone; else None."""
     if not isinstance(source, dict):
         return None
@@ -229,7 +229,7 @@ def fork_boundary_epoch(source) -> float | None:
         return None
     is_fork = (bool(fork_origin(source)) or md.get("kind") == "fork" or labels.get("kind") == "fork"
                or source.get("kind") == "fork" or md.get("fork") is True or labels.get("fork") is True
-               or any(has_trait(holder.get("kind"), "is_fork") for holder in (md, labels, source)))
+               or any(has_trait(holder.get("kind"), "is_fork", catalog=catalog) for holder in (md, labels, source)))
     if not is_fork:
         return None
     launched = source.get("first_launched_at")
@@ -281,13 +281,14 @@ class Owner:
 #   comment=Resolve ownership from registry bindings typed launch and parent facts including registered Manager kinds and historical unstamped Manager agents; preserve fork-source attribution and explicit disagreement problems. Titles supply display labels only and never ownership.,
 # ]
 class RunningOwners:
-    def __init__(self, sessions, roots=None):
+    def __init__(self, sessions, roots=None, *, catalog=None):
+        self.catalog = session_kinds.catalog() if catalog is None else catalog
         self.by_id = {s["id"]: s for s in sessions if isinstance(s, dict) and s.get("id")}
         self.aliases = {handle: facts.get("canonical", handle) for handle, facts in (roots or {}).items()}
         self.roots = {self.aliases[handle]: facts for handle, facts in (roots or {}).items()}
         self.program_names = {}
         for s in self.by_id.values():
-            if not is_conductor_session(s):
+            if not is_conductor_session(s, catalog=self.catalog):
                 continue
             handle = program_handle(metadata(s).get("program"))
             if handle:
@@ -355,8 +356,10 @@ class RunningOwners:
             elif not identities:
                 # Native Manager sessions are keyed by their SID via agent/role alone (never title words).
                 # Not a second Manager test: this keys display ownership; place reads is_manager (the one test).
-                if not md.get("quick") and (not md.get("kind") or has_trait(md.get("kind"), "is_manager")) and (
-                        is_manager_agent(s.get("agent"), md.get("kind")) or s.get("role") == "Manager"):
+                if not md.get("quick") and (not md.get("kind") or has_trait(md.get("kind"), "is_manager",
+                                                                            catalog=self.catalog)) and (
+                        is_manager_agent(s.get("agent"), md.get("kind"), catalog=self.catalog)
+                        or s.get("role") == "Manager"):
                     result = Owner("manager", sid, "parent")
                 elif md.get("quick") and isinstance(md.get("forked_from"), str):
                     source = self.owner(md["forked_from"], (*path, sid))
@@ -2419,7 +2422,7 @@ PLACES = ("PROGRAM", "MANAGER", "SUB_SESSION", "FORK", "FORKLIFT", "QUICK_JOB", 
           "UNPLACED")
 
 
-def place(session: dict, owner: Owner, holds: str | None = None) -> str:
+def place(session: dict, owner: Owner, holds: str | None = None, *, catalog=None) -> str:
     """Where a session sits (§3 ``place``): a standing tenure first (INBOX · ALLOCATOR, from ``seats.holder()``), a
     genuine Manager, a warm base, a program's member, a Manager's fork, forklift or sub-session, its quick job, else
     UNPLACED. Pure over the session, its owner (the ladder's) and the role it holds."""
@@ -2433,7 +2436,8 @@ def place(session: dict, owner: Owner, holds: str | None = None) -> str:
     if owner.kind == "program":
         return "PROGRAM"
     if owner.kind in ("manager", "manager-label"):
-        if md.get("kind") == "fork" or has_trait(md.get("kind"), "is_fork") or md.get("fork") or md.get("forked_from"):
+        if (md.get("kind") == "fork" or has_trait(md.get("kind"), "is_fork", catalog=catalog)
+                or md.get("fork") or md.get("forked_from")):
             return "FORKLIFT" if md.get("quick") else "FORK"
         if session.get("parentID"):
             return "SUB_SESSION"

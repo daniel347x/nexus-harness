@@ -50,9 +50,13 @@ def seed_session(rig, sid, *, number=72, kind=None, role="worker", parent=None,
 
 
 def bind_conductors(rig, *pairs):
-    with rig.writer.write("meta") as tx:
-        index.put_tenures(tx, PROGRAM, [
-            {"number": number, "session": sid, "state": "running", "since": None, "until": None}
+    """W4-A: the one tenure authority is ``seats_tenures``, never the retired meta copy."""
+    from engine.seats import tenures as seated
+    from fixtures.w1_fixtures import put_tenures
+    seated.ensure(rig.writer)
+    with rig.writer.write("seats") as tx:
+        put_tenures(tx, PROGRAM, [
+            {"number": number, "session": sid, "state": "running"}
             for number, sid in pairs
         ])
 

@@ -22,6 +22,8 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path[:0] = [str(ROOT / "scripts"), str(ROOT / "transcription-pane")]
 
 from engine.meta import Meta, index
+from engine.mark.store import MarkStore
+from engine.prog.store import ProgRecords
 from engine.room import Room
 from engine.store import FILE_NAME, Store
 from fixtures.w1_fixtures import T0, make_card1, make_meta_store
@@ -71,6 +73,7 @@ class RoomRig:
         finally:
             seed.close()
         self.writer = Store.open(self.path)
+        self._admit_fresh()
         self.calls = defaultdict(list)
         self.meta_reads = []
         self.readers, self.builders, self.facades, self.servers = [], [], [], []
@@ -170,6 +173,16 @@ class RoomRig:
         with self.writer.write("meta") as tx:
             tx.execute("DELETE FROM meta_sessions WHERE id=?", (sid,))
 
+    def _admit_fresh(self):
+        """A fresh isolated store has nothing to import: open its two one-time gates.
+
+        The mark and program-record gates fail closed until a store records its migrated_at; this store is seeded by
+        the fixture, never imported from a legacy file (the same pair test_app_follower_live_updates._migrate_rig opens).
+        """
+        MarkStore(self.writer).admit_fresh(ts=self.now)
+        ProgRecords.ensure(self.writer)
+        ProgRecords(self.writer).mark_migrated(at=self.now)
+
     def replace_store(self, sid):
         """Replace the complete isolated SQLite cohort, leaving old readers to detect its new identity."""
         self.writer.close()
@@ -187,6 +200,7 @@ class RoomRig:
         self.engine_dir.rename(self.root / "retired-engine")
         incoming.rename(self.engine_dir)
         self.writer = Store.open(self.path)
+        self._admit_fresh()
 
     def facade(self, claude_rows=(), neon_rows=()):
         from claude_live import ClaudeFacade
@@ -355,8 +369,13 @@ def test_C05_unchanged_tenure_work_keeps_the_publication_but_refreshes_the_progr
     builder = rig.builder()
     first = builder.read()["revision"]
     rig.clear_calls()
-    with rig.writer.write("meta") as tx:
-        index.put_tenures(tx, PROGRAM, [{"number": 1, "session": None, "state": "closed", "since": T0}])
+    from engine.seats import tenures as seated
+    from fixtures.w1_fixtures import put_tenures
+    seated.ensure(rig.writer)
+    with rig.writer.write("seats") as tx:
+        # W4-A: seats_tenures.session is NOT NULL, so an ended tenure still names the session it held.
+        put_tenures(tx, PROGRAM, [{"number": 1, "session": "cc-00000000-0000-4000-8000-000000000099",
+                                   "state": "ended", "started_at": T0}], now=T0)
     rig.changed(builder)
     assert rig.calls["programs"], "a program event must re-read the program from Room"
     assert builder.read()["revision"] == first
