@@ -86,6 +86,7 @@ class RoleCode:
 
 @dataclass(frozen=True)
 class _Alias:
+    row_code: str
     ledger_seat_role: str | None = None
     work_kind: str | None = None
     allocator_seat_kind: str | None = None
@@ -99,6 +100,8 @@ class _Registry:
     role_words: Mapping[str, str]
     audit_roles: Mapping[str, tuple[str | None, str]]
     aliases: Mapping[str, _Alias]
+    audit_position_rows: tuple[str, ...]
+    declared_role_labels: Mapping[str, str]
     t3_row_order: tuple[str, ...]
     t3_names: Mapping[str, str]
 
@@ -307,6 +310,21 @@ def _parse_and_validate(path: Path) -> _Registry:
             raise InvalidRoleCodesConfig(f"{path}: audit role {name!r} names an unknown family")
         audit_roles[name] = (audit_family, position)
 
+    audit_position_rows = data.get("audit_position_rows")
+    if (not isinstance(audit_position_rows, list)
+            or any(not isinstance(code, str) or not code.startswith("AUDIT.") for code in audit_position_rows)
+            or len(set(audit_position_rows)) != len(audit_position_rows)):
+        raise InvalidRoleCodesConfig(f"{path}: audit_position_rows must be distinct AUDIT position codes")
+    allowed_alias_rows = set(ordered) | set(audit_position_rows)
+    declared_role_labels = data.get("declared_role_labels")
+    if not isinstance(declared_role_labels, dict):
+        raise InvalidRoleCodesConfig(f"{path}: declared_role_labels must be an object")
+    for label, canonical in declared_role_labels.items():
+        if (not isinstance(label, str) or not label or label != " ".join(label.upper().split())
+                or not isinstance(canonical, str) or canonical not in declared_role_labels
+                or declared_role_labels[canonical] != canonical):
+            raise InvalidRoleCodesConfig(f"{path}: declared role label {label!r} is invalid")
+
     raw_aliases = data.get("seat_role_aliases")
     if not isinstance(raw_aliases, dict):
         raise InvalidRoleCodesConfig(f"{path}: seat_role_aliases must be an object")
@@ -317,6 +335,7 @@ def _parse_and_validate(path: Path) -> _Registry:
         if not isinstance(body, dict):
             raise InvalidRoleCodesConfig(f"{path}: alias {key!r} must be an object")
         aliases[key] = _Alias(
+            row_code=_enum(body.get("row_code"), allowed_alias_rows, f"{path}: alias {key} row_code"),
             ledger_seat_role=_projection(body.get("ledger_seat_role", ""),
                                          f"{path}: alias {key} ledger_seat_role"),
             work_kind=_enum(body["work_kind"], WORK_KINDS, f"{path}: alias {key} work_kind")
@@ -334,6 +353,8 @@ def _parse_and_validate(path: Path) -> _Registry:
         role_words=MappingProxyType(dict(role_words)),
         audit_roles=MappingProxyType(dict(audit_roles)),
         aliases=MappingProxyType(dict(aliases)),
+        audit_position_rows=tuple(audit_position_rows),
+        declared_role_labels=MappingProxyType(dict(declared_role_labels)),
         t3_row_order=tuple(t3_order),
         t3_names=MappingProxyType(dict(t3_names)),
     )
@@ -480,6 +501,49 @@ def resolve_seat_role_alias(raw: str | None, *, path: Path | None = None) -> str
         return None
     record = _load(path).aliases.get(_normalize_seat_role(raw))
     return record.ledger_seat_role if record is not None else None
+
+
+# @beacon[
+#   id=oc-stamp@resolve_word_row,
+#   slice_labels=opc-basic,opc-program-core,
+#   kind=ast,
+#   comment=Resolve one structured role word from a single live stamp_rows snapshot: explicit alias row_code first then role words fixed audit roles or a generic audit position and a direct row. Meta delegates here without a private role table; historical ledger aliases retain their exact row choices.,
+# ]
+def resolve_word_row(word: str) -> str | None:
+    """The sole registry's row for a structured role word, including historical ledger aliases."""
+    key = _normalize_seat_role(word or "")
+    if not key or key == "unknown":
+        return None
+    registry = _load()
+    alias = registry.aliases.get(key)
+    if alias is not None:
+        return alias.row_code
+    audit = registry.audit_roles.get(key)
+    if audit is not None:
+        family, position = audit
+        return f"{family or 'AUDIT'}.{position}"
+    row = registry.role_words.get(key)
+    if row is not None:
+        return row
+    direct, why = _check_row(word, registry.rows)
+    return direct if direct and not why and not registry.rows[direct].reader_only else None
+
+
+# @beacon[
+#   id=oc-stamp@canonical_label_role,
+#   slice_labels=opc-basic,opc-program-core,
+#   kind=ast,
+#   comment=Canonicalize a typed session_role or seat_role label through the live declared_role_labels registry: longest leading word run wins with underscore whitespace and case normalization; strictness and whole-unit auditor aliases are data rather than special cases in Meta.,
+# ]
+def canonical_label_role(value: str) -> str | None:
+    """The longest registered leading role label, or None; never a title heuristic."""
+    words = str(value or "").replace("_", " ").upper().split()
+    labels = _load().declared_role_labels
+    for n in range(len(words), 0, -1):
+        found = labels.get(" ".join(words[:n]))
+        if found is not None:
+            return found
+    return None
 
 
 def seat_role_id(row: str | None, *, path: Path | None = None) -> str | None:

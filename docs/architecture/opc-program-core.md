@@ -39,7 +39,7 @@ flowchart TD
     FLIGHT -. "not a runtime phase feed" .-> SESSION
     SOCKET["Assigned socket note"] --> LAND["read_landing: Result / PARTIAL / Continuation"]
     LAND --> ATTR["_judge_landing: the landing's episode, named or observed, and the note revision"]
-    ATTR --> LEG["Meta leg status: durable meta_leg_landings over the index projection;<br/>socket landing marks"]
+    ATTR --> LEG["Meta leg status: durable meta_leg_landings over the index projection;<br/>episode_settled fences historical NULL inputs until later session/input or Continuation"]
     TITLE["Socket title: DISPATCHED / RESULT words"] -. "not used for Meta landing status" .-> LEG
     KIND["Stored AP record kind: socket"] -->|"finds the leg; never completion"| LEG
 
@@ -69,7 +69,7 @@ flowchart TD
     ALLOC["alloc_program_policy + alloc_look_state<br/>Allocator sole writer"] --> ROOM
     PROG["engine.sqlite3 prog_records (15 closed kinds)<br/>program_config = sole policy authority · pause until→due_at · seal queue"] --> ROOM
     PROG -->|"rules.pause_now"| PAUSE["oc.sh pause --status: typed prog_records(kind='pause') through rules.pause_now<br/>SQLite-first; Workflowy is a one-way program_pause island"]
-    TRUTH["engine.sqlite3 meta_program_truth + meta_leg_landings<br/>(durable, outside meta.index.TABLES: survives oc.sh meta rebuild)"] --> ROOM
+    TRUTH["engine.sqlite3 meta_program_truth + meta_leg_landings<br/>(durable, outside meta.index.TABLES: survives oc.sh meta rebuild)<br/>meta.records Step 3: episode_settled only on meta_leg_landings"] --> ROOM
     ROOM --> CLIROOM["oc.sh room: compact questions plus explicit allocator writes<br/>program.work_facts / clock_passes / allocator"]
 ```
 
@@ -332,6 +332,13 @@ not list `hold`, re-checking once a minute).
 `meta_program_truth` and `meta_leg_landings` live in `meta.records`, outside `meta.index.TABLES`: `oc.sh meta
 rebuild` drops only the rebuildable index, and the next pass projects the durable row back onto the `meta_programs`,
 `meta_legs` and `Room.leg` answers.
+`meta.records` Step 3 adds `episode_settled` only to `meta_leg_landings`, default 0. Cutover settles a running
+marked historical leg only with complete session coverage, at least one matched session and every session closed
+or ended; open and empty cohorts stay running. `room leg land --settle-historical` uses that same positive gate,
+or `--confirm-frozen` with live frozen ancestry and idle, non-open episodes for every open session.
+Historical `legacy_heading` landings may retain a SQL NULL input id; live `typed_api` still requires both ids.
+`records.is_episode_settled` fences judgment, socket reads, reattribution and boundary promotion against clock-aware
+later sessions/inputs. Explicit reopen, newer Continuation and new assignment reopen all clear the flag to 0.
 
 W1-F3 adds the card-fact fingerprint, and W6-Engine-Typed moves the policy authority to SQLite. `Room.policy(P)`
 reads `prog_records(kind='program_config')` alone — zero live Workflowy HTTP in every mode — and fails closed
@@ -361,6 +368,10 @@ carry current item and hold evidence.
 The intake also raises Program Core's `socket_unresolved`, OpenCode's bounded
 `work_unknown` and `never_started`, and the hold step's `hold_orphaned`; every raised item carries its structured
 `{'code', 'subtype', 'detail'}` reason and the 3-slot key, never a colon-packed string.
+`collection_blocked` is a stuck reason, never a forced-close reason: its `work_unknown` subtype shares the
+observation-only owner card and NULL deadline with direct `work_unknown`; an advisory closes only a finished job
+without force, otherwise routes to the owner (a Manager's advisory goes to Dan). Other collection-blocked subtypes
+go to the owner. Historical `stalled` labels remain readable but are no longer live forced intake.
 
 `engine.seats.watch` owns the queue's dispositions and their terms. A `stay` ends at
 its expiry or when current hold evidence proves its hold no longer stands; a

@@ -302,8 +302,10 @@ def parser():
     land.add_argument("target")
     land.add_argument("--status", required=True, choices=("done", "partial", "continues", "abandoned"))
     land.add_argument("--outcome", required=True, choices=("done", "partial", "continues", "failed"))
-    land.add_argument("--execution", required=True)
-    land.add_argument("--input", required=True)
+    land.add_argument("--execution")
+    land.add_argument("--input")
+    land.add_argument("--settle-historical", action="store_true")
+    land.add_argument("--confirm-frozen", action="store_true")
     land.add_argument("--human-ap", dest="human_ap")
     land.add_argument("--heading-line", dest="heading_line", type=int)
     land.add_argument("--heading-text", dest="heading_text")
@@ -858,8 +860,14 @@ def _program_meta_set(room, a):
         a["target"], expected_version=a.get("expected_version"), **fields))
 
 
+# @beacon[
+#   id=oc-room@_room_leg,
+#   slice_labels=opc-room-api,opc-program-core,
+#   kind=ast,
+#   comment=Route explicit leg land/reopen to Meta with CAS and episode fences; optional CLI ids enable settle-historical and confirm-frozen while Meta retains strict live typed_api validation and invalid_argument exit 2 for missing ids.,
+# ]
 def _room_leg(room, a):
-    """One explicit typed landing or reopen through Meta's CAS/episode-fenced writers."""
+    """Route live or historical landings and explicit reopen to their existing Meta writers."""
     from engine.meta import MetaLegConflict, MetaLegStaleEpisode
     try:
         if a.get("leg_verb") == "reopen":
@@ -867,12 +875,14 @@ def _room_leg(room, a):
                                          status=a.get("status") or "running", reason=a.get("reason"))
         else:
             saved = room.meta.land_leg(a["target"], status=a["status"], outcome=a["outcome"],
-                                       result_execution_id=a["execution"], result_input_uuid=a["input"],
+                                       result_execution_id=a.get("execution"), result_input_uuid=a.get("input"),
                                        human_ap=a.get("human_ap"),
                                        landing_heading_line=a.get("heading_line"),
                                        landing_heading_text=a.get("heading_text"),
                                        expected_seq=a.get("expected_seq"),
-                                       allow_same_episode=bool(a.get("allow_same_episode")))
+                                       allow_same_episode=bool(a.get("allow_same_episode")),
+                                       settle_historical=bool(a.get("settle_historical")),
+                                       confirm_frozen=bool(a.get("confirm_frozen")))
     except (MetaLegConflict, MetaLegStaleEpisode) as error:
         return _failure("conflict", str(error))
     return room._answer(data=saved)

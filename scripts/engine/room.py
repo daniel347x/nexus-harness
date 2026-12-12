@@ -1926,7 +1926,7 @@ class Room:
     #   id=engine-room@Room.session,
     #   slice_labels=opc-room-api,opc-engine,
     #   kind=ast,
-    #   comment=Read one prefixed session (cc-, ses_, agy-) from Meta (indexed, cold, or fresh=True) with canonical lifecycle, phase, assessment, and unknown_coverage error when lifecycle or card is unknown; a readable card whose live process outlives an unknown work phase presents its orthogonal lifecycle (open) rather than unknown.,
+    #   comment=Read one prefixed session from Meta with canonical lifecycle phase and assessment; session_card alone decides lifecycle and unknown remains unknown_coverage. No pre-W1-F3 orthogonal-lifecycle bridge or private fallback rewrites the state.,
     # ]
     @_query
     def session(self, sid: str, *, fresh: bool = False, index_only: bool = False) -> dict:
@@ -1934,17 +1934,6 @@ class Room:
         view = self.meta.session(_sid(sid), fresh=fresh, index_only=index_only)
         data = _session_data(view)
         unknown = data["state"] == "unknown"
-        if unknown:
-            assessment = data.get("assessment") or {}
-            observation = assessment.get("observation") or {}
-            lifecycle = assessment.get("lifecycle") or {}
-            if (observation.get("status") == "current" and lifecycle.get("state") is None
-                    and lifecycle.get("process_state") in ("alive", "draining")):
-                # Orthogonal lifecycle: a readable live process is open even while its work coverage is unknown.
-                # session_card.lifecycle_state (W1-F3 P1) owns this rule at the source; this keeps the Room answer
-                # honest on a base where that fix has not landed.
-                data["state"] = "open"
-                unknown = False
         return self._answer(data=data, coverage=view.coverage,
                             stale=["session lifecycle or card is unknown"] if unknown else (),
                             error=("unknown_coverage", "session lifecycle is unknown") if unknown else None)

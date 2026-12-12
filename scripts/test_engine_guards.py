@@ -101,6 +101,9 @@ W6-Engine-Typed P8 (LOCKED [ap:L7WER9] rev 6 §9) adds its ten C23 guards, each 
 ``parse_grill_note``, a ``^SUPPORT`` title regex, a ``seats_findings`` ``LIKE`` scan or ``startswith('workflowy')``,
 a ``CONDUCTOR PAGE`` line or CLI argv sniff, a ``quick_policy``/``pause_record`` reader outside its closed allowlist,
 and a shadow ``profile``/``leg_status``/``cursor_state`` column.
+
+P7b adds guards 11–13: no private Meta role tables, no Room lifecycle bridge, and no host override of
+Room generation or invented generation on a pre-card birth stub. Each is proved against temporary planted code.
 """
 from __future__ import annotations
 
@@ -5926,3 +5929,123 @@ def test_w6_g10_no_shadow_meta_columns(tmp_path):
     assert w6_no_shadow_meta_columns(tmp_path) == ["scripts/engine/meta/index.py:1 names leg_status in SQL"]
     path.write_text("SQL = 'SELECT cursor_state FROM meta_cursors'\n", encoding="utf-8")
     assert w6_no_shadow_meta_columns(tmp_path) == ["scripts/engine/meta/index.py:1 names cursor_state"]
+
+
+def w6_p7b_private_role_tables(scripts: Path) -> list[str]:
+    """G11 / LG-233: Meta delegates all structured role words and labels to the sole stamp registry."""
+    path = scripts / "engine" / "meta" / "rules.py"
+    return [f"scripts/engine/meta/rules.py:{n} names {word}"
+            for n, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1)
+            for word in ("LEDGER_ROWS", "ROLE_NAMES") if re.search(r"\b" + word + r"\b", line)]
+
+
+def w6_p7b_room_lifecycle_bridge(scripts: Path) -> list[str]:
+    """G12 / LG-113: Room.session never overrides the canonical state using its own process-state bridge."""
+    path = scripts / "engine" / "room.py"
+    tree = ast.parse(path.read_text(encoding="utf-8"))
+    room = next(node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == "Room")
+    method = next(node for node in room.body if isinstance(node, ast.FunctionDef) and node.name == "session")
+    found = []
+    for node in ast.walk(method):
+        if isinstance(node, ast.Constant) and node.value == "process_state":
+            found.append(f"room.py:{node.lineno} reads a private lifecycle witness")
+        if (isinstance(node, ast.Subscript) and isinstance(node.ctx, ast.Store)
+                and isinstance(node.slice, ast.Constant) and node.slice.value == "state"):
+            found.append(f"room.py:{node.lineno} overrides canonical lifecycle")
+        if (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "update"
+                and any(key.arg == "state" for key in node.keywords)):
+            found.append(f"room.py:{node.lineno} overrides canonical lifecycle")
+    return found
+
+
+def w6_p7b_generation_authority(repo: Path) -> list[str]:
+    """G13 / LG-149: typed Room generation wins, and pre-card double/birth stubs keep generation unknown."""
+    found = []
+    live_path = repo / "transcription-pane" / "claude_live.py"
+    tree = ast.parse(live_path.read_text(encoding="utf-8"))
+    method = next(node for node in ast.walk(tree)
+                  if isinstance(node, ast.FunctionDef) and node.name == "_merge_room_host")
+    parents = _w4e_parents(method)
+    assignments = [node for node in ast.walk(method) if isinstance(node, ast.Assign)]
+    raw = [node for node in assignments if any(isinstance(target, ast.Name) and target.id == "raw_gen"
+                                               for target in node.targets)]
+    expected_read = ast.dump(ast.parse("room_item.get('generation')", mode="eval").body)
+    if len(raw) != 1 or ast.dump(raw[0].value) != expected_read:
+        found.append("claude_live.py: Room generation is not the authoritative read")
+    writes = sorted((node for node in assignments if any(
+        isinstance(target, ast.Subscript) and isinstance(target.value, ast.Name) and target.value.id == "out"
+        and isinstance(target.slice, ast.Constant) and target.slice.value == "generation"
+        for target in node.targets)), key=lambda node: node.lineno)
+    if not writes or not isinstance(writes[-1].value, ast.Name) or writes[-1].value.id != "raw_gen":
+        found.append("claude_live.py: host overrides Room generation")
+    else:
+        parent = parents.get(id(writes[-1]))
+        expected_gate = ast.dump(ast.parse("type(raw_gen) is int and not isinstance(raw_gen, bool)", mode="eval").body)
+        if not isinstance(parent, ast.If) or ast.dump(parent.test) != expected_gate:
+            found.append("claude_live.py: host conditions override typed Room generation")
+    feed_path = repo / "scripts" / "engine" / "meta" / "feeds.py"
+    tree = ast.parse(feed_path.read_text(encoding="utf-8"))
+    stub = next(node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == "double_card")
+    defaults = dict(zip([arg.arg for arg in stub.args.kwonlyargs], stub.args.kw_defaults))
+    if not isinstance(defaults.get("generation"), ast.Constant) or defaults["generation"].value is not None:
+        found.append("feeds.py: pre-card birth stub invents a generation")
+    generations = [key.value for node in ast.walk(stub) if isinstance(node, ast.Call)
+                   for key in node.keywords if key.arg == "generation"]
+    expected_value = ast.dump(ast.parse("generation if type(generation) is int else None", mode="eval").body)
+    if len(generations) != 1 or ast.dump(generations[0]) != expected_value:
+        found.append("feeds.py: pre-card birth stub does not preserve unknown generation")
+    return found
+
+
+def test_w6_p7b_g11_private_role_tables_deleted_and_planted_violation_bites(tmp_path):
+    assert w6_p7b_private_role_tables(SCRIPTS) == []
+    meta = tmp_path / "engine" / "meta"
+    meta.mkdir(parents=True)
+    (meta / "rules.py").write_text("LEDGER_ROWS = {}\nROLE_NAMES = frozenset()\n", encoding="utf-8")
+    assert w6_p7b_private_role_tables(tmp_path) == [
+        "scripts/engine/meta/rules.py:1 names LEDGER_ROWS", "scripts/engine/meta/rules.py:2 names ROLE_NAMES"]
+
+
+def test_w6_p7b_g12_lifecycle_bridge_deleted_and_planted_violation_bites(tmp_path):
+    assert w6_p7b_room_lifecycle_bridge(SCRIPTS) == []
+    engine = tmp_path / "engine"
+    engine.mkdir()
+    (engine / "room.py").write_text(
+        "class Room:\n    def session(self, data):\n"
+        "        if data.get('process_state') in ('alive', 'draining'):\n"
+        "            data['state'] = 'open'\n", encoding="utf-8")
+    assert len(w6_p7b_room_lifecycle_bridge(tmp_path)) == 2
+    (engine / "room.py").write_text(
+        "class Room:\n    def session(self, data):\n        data.update(state='open')\n", encoding="utf-8")
+    assert w6_p7b_room_lifecycle_bridge(tmp_path) == ["room.py:3 overrides canonical lifecycle"]
+
+
+def test_w6_p7b_g13_generation_authority_and_birth_stub_planted_violations_bite(tmp_path):
+    assert w6_p7b_generation_authority(REPO) == []
+    live = tmp_path / "transcription-pane" / "claude_live.py"
+    feed = tmp_path / "scripts" / "engine" / "meta" / "feeds.py"
+    live.parent.mkdir(parents=True)
+    feed.parent.mkdir(parents=True)
+    live_source = (REPO / "transcription-pane" / "claude_live.py").read_text(encoding="utf-8")
+    feed_source = (ENGINE / "meta" / "feeds.py").read_text(encoding="utf-8")
+    live.write_text(live_source, encoding="utf-8")
+    feed.write_text(feed_source, encoding="utf-8")
+    assert w6_p7b_generation_authority(tmp_path) == []
+    live.write_text(live_source.replace("out['generation'] = raw_gen",
+                                       "out['generation'] = host_rec.get('generation')"), encoding="utf-8")
+    assert "claude_live.py: host overrides Room generation" in w6_p7b_generation_authority(tmp_path)
+    live.write_text(live_source.replace("type(raw_gen) is int and not isinstance(raw_gen, bool)",
+                                       "type(raw_gen) is int and raw_gen > out.get('generation', 0)"),
+                    encoding="utf-8")
+    assert "claude_live.py: host conditions override typed Room generation" in w6_p7b_generation_authority(tmp_path)
+    live.write_text(live_source, encoding="utf-8")
+    feed.write_text(feed_source.replace("generation=None, native_id=None", "generation=0, native_id=None"),
+                    encoding="utf-8")
+    assert "feeds.py: pre-card birth stub invents a generation" in w6_p7b_generation_authority(tmp_path)
+    feed.write_text(feed_source.replace("generation=generation if type(generation) is int else None",
+                                       "generation=generation if type(generation) is int else 0"), encoding="utf-8")
+    assert "feeds.py: pre-card birth stub does not preserve unknown generation" in w6_p7b_generation_authority(tmp_path)
+    from engine.meta.feeds import double_card
+    sid = "cc-00000000-0000-4000-8000-000000000001"
+    assert double_card(sid, "claude", "starting")["generation"] is None
+    assert double_card(sid, "claude", "starting", generation=0)["generation"] == 0

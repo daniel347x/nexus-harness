@@ -352,7 +352,7 @@ def test_room_reader_never_writes_migrates_or_takes_a_writer_lock(tmp_path, monk
     # single-entity read above stays a plain read-only SELECT sequence. Neither may write, migrate or take a writer
     # lock (matching scripts/test_engine_boom.py's read-only trace rule).
     assert not any(s.lstrip().upper().startswith(
-        ("BEGIN IMMEDIATE", "BEGIN EXCLUSIVE", "CREATE", "ALTER", "INSERT", "UPDATE", "DELETE", "DROP"))
+        ("BEGIN IMMEDIATE", "BEGIN EXCLUSIVE", "CREATE", "ALTER", "INSERT", "UPDATE", "DELETE", "DROP", "REPLACE"))
         for s in statements)
     # Even a store predating both module schemas remains unmodified; read coverage is unknown.
     old = tmp_path / "old_room.db"
@@ -372,7 +372,7 @@ def test_room_reader_never_writes_migrates_or_takes_a_writer_lock(tmp_path, monk
     # single-entity read above stays a plain read-only SELECT sequence. Neither may write, migrate or take a writer
     # lock (matching scripts/test_engine_boom.py's read-only trace rule).
     assert not any(s.lstrip().upper().startswith(
-        ("BEGIN IMMEDIATE", "BEGIN EXCLUSIVE", "CREATE", "ALTER", "INSERT", "UPDATE", "DELETE", "DROP"))
+        ("BEGIN IMMEDIATE", "BEGIN EXCLUSIVE", "CREATE", "ALTER", "INSERT", "UPDATE", "DELETE", "DROP", "REPLACE"))
         for s in statements)
 
 
@@ -898,7 +898,7 @@ def test_w1_f1_room_programs_filters_execution_bundle_and_keyset_pages():
     assert rows == sorted(rows, key=lambda r: (r["status"] != "running", r["program"]))
     for row in rows:
         assert set(row) == {"program", "name", "kind", "status", "paused", "holder", "turn_live", "quiet_since",
-                            "active_sessions", "open_legs", "counts", "lifecycle", "pause", "version", "problems"}
+                            "active_sessions", "open_legs", "counts", "lifecycle", "pause", "version"}
         assert row["counts"]["active_sessions"] == len(row["active_sessions"])
         assert "turn_live" in row["holder"]
     assert all(r["status"] == "running" for r in room.programs(running=True)["items"])

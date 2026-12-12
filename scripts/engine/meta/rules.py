@@ -968,67 +968,31 @@ def role_block(row) -> str:
 
 # ------------------------------------------------------------------------------ a session's role (§4 "its role")
 
-# Canonical structured role names accepted in typed `session_role:` / `seat_role` labels (never matched in titles).
-ROLE_NAMES: frozenset[str] = frozenset((
-    "CONDUCTOR", "HELPER", "PROMPT AUTHOR", "CONSOLIDATOR", "CONSOLIDATION AUDITOR", "RECON", "SERIES AUTHOR",
-    "TEST AUTHOR", "READINESS READER", "PIECE CHECKER", "STEP DOWN IMPLEMENTER", "STEP UP IMPLEMENTER",
-    "IMPLEMENTER", "SPEC AUTHOR", "STRICTNESS PASS", "STRICTNESS", "TEST ANALYST", "NAVIGATOR", "PLANNER",
-    "FOCUSED AUDITOR", "WHOLE-UNIT AUDITOR", "WHOLE UNIT AUDITOR", "FINDINGS AUDITOR", "ADJUDICATOR",
-))
-
-
+# @beacon[
+#   id=engine-meta@label_role,
+#   slice_labels=opc-program-core,
+#   kind=ast,
+#   comment=Delegate structured role-label normalization wholly to oc_stamp.canonical_label_role and the live stamp_rows registry; never infer a role from a title or keep a private vocabulary.,
+# ]
 def label_role(value) -> str | None:
-    """A socket's ``session_role:`` or typed ``seat_role`` value → canonical role name: the longest leading run
-    of words that names a known structured role exactly, else None."""
-    words = str(value or "").replace("_", " ").upper().split()
-    for n in range(len(words), 0, -1):
-        v = " ".join(words[:n])
-        if v in ROLE_NAMES:
-            if v == "STRICTNESS":
-                return "STRICTNESS PASS"
-            if v == "WHOLE UNIT AUDITOR":
-                return "WHOLE-UNIT AUDITOR"
-            return v
-    return None
+    """A structured role label's canonical spelling from the sole registry."""
+    import oc_stamp
+    return oc_stamp.canonical_label_role(value)
 
 
-# The ledger's own words for a seat (usage_db_sources.role's readings, and the allocator's ladder words) that the
-# codebook's word tables (oc_stamp.ROLE_ROWS, AUDIT_ROLES) do not hold, each → the row it reads as. "quick worker" is
-# a quick seat whose launch named no role; every reader before Meta read it as doing the work (posture's W1 groups,
-# the allocator's Stage 1 blocks), so it reads as the IMPL family. An auditor whose family no container names reads
-# as "AUDIT.‹position›" (oc_stamp.role_row's None: the family is unknown, the position is not).
-LEDGER_ROWS: dict[str, str] = {
-    "conductor": "CONDUCTOR", "conductor fork": "CONDUCTOR.fork", "manager": "MANAGER",
-    "helper": "HELPER", "quick helper": "HELPER", "subagent": "HELPER",
-    "allocator": "MGR_TOOL.allocator", "allocator agent": "MGR_TOOL.allocator", "inbox agent": "MGR_TOOL.inbox",
-    "fork / forklift": "FORKLIFT", "pre-pass / base": "PREPASS.base", "pre-pass fork": "PREPASS",
-    "quick worker": "IMPL", "spike": "IMPL", "repair": "IMPL.repair", "repair leg": "IMPL.repair_chain",
-    "spine planner": "READER.planner", "support planner": "READER.planner",
-    "sidecar": "SURVEY.support", "parallelization sidecar": "SURVEY.support",
-    "strictness pass": "AUDIT_SPEC.strictness", "audit shard": "AUDIT_WAVE.fill_shard",
-    "whole-wave finder": "AUDIT_WAVE", "finder": "AUDIT.findings", "reviewer": "AUDIT.findings",
-    "adjudicator / verdict": "AUDIT.adjudicator", "verdict": "AUDIT.adjudicator", "verdict author": "AUDIT.adjudicator",
-}
 AGENT_ROWS: dict[str, str] = {"conductor": "CONDUCTOR", **{agent: "MANAGER" for agent in MANAGER_AGENTS}}
 
 
+# @beacon[
+#   id=engine-meta@word_row,
+#   slice_labels=opc-program-core,
+#   kind=ast,
+#   comment=Delegate structured role words wholly to oc_stamp.resolve_word_row and the live stamp_rows aliases role words and audit positions; no private role-to-row authority remains in Meta.,
+# ]
 def word_row(word) -> str | None:
-    """The row one structured role word reads as, or None: the ledger's own words (``LEDGER_ROWS``), then the
-    codebook's (``oc_stamp.role_row``: ``ROLE_ROWS``, and ``AUDIT_ROLES`` where the role fixes its family), then
-    an exact ``AUDIT_ROLES`` auditor of no known family by its position (``AUDIT.findings``)."""
+    """The sole registry's row for one structured role word, or None."""
     import oc_stamp
-    key = " ".join(str(word or "").replace("_", " ").casefold().split())
-    if not key or key == "unknown":
-        return None
-    if key in LEDGER_ROWS:
-        return LEDGER_ROWS[key]
-    found = oc_stamp.role_row(key)
-    if found:
-        return found
-    spaced = re.sub(r"[\s-]+", " ", key)
-    if spaced in oc_stamp.AUDIT_ROLES:
-        return "AUDIT." + oc_stamp.AUDIT_ROLES[spaced][1]
-    return None
+    return oc_stamp.resolve_word_row(word)
 
 
 # @beacon[

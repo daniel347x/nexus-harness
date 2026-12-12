@@ -1956,15 +1956,16 @@ class Meta:
     #   id=engine-meta@land_leg,
     #   slice_labels=opc-program-core,opc-engine,opc-room-api,
     #   kind=ast,
-    #   comment=W6-Engine-Typed typed landing writer: validates the closed landing vocabulary and the exact (result_execution_id, result_input_uuid) episode; an existing leg needs a matching expected_seq (MetaLegConflict with zero writes) and a landing for the episode a reopen recorded is refused unless the caller both matched the sequence and allowed the same episode (MetaLegStaleEpisode); the live socket episode is fenced by rules.landing_counts, and the durable row and its meta_legs projection plus leg.changed commit in ONE meta transaction.,
+    #   comment=Land through the existing CAS and reopened-episode fences in one meta transaction. Live typed_api requires validated non-empty execution and input ids before writes; explicit historical settlement instead proves a non-empty all-closed complete cohort or live frozen ancestry plus idle open sessions and records legacy_heading with episode_settled 1 (a missing legacy input remains SQL NULL).,
     # ]
     def land_leg(self, socket: str, *, status: str, outcome: str,
-                 result_execution_id: str, result_input_uuid: str,
+                 result_execution_id: str | None = None, result_input_uuid: str | None = None,
                  human_ap: str | None = None, landing_heading_line: int | None = None,
                  landing_heading_text: str | None = None, expected_seq: int | None = None,
                  allow_same_episode: bool = False, note_revision: str | None = None,
-                 landing_source: str = "typed_api") -> dict:
-        """Record one typed landing under the mandatory CAS and episode fences; → the saved durable row."""
+                 landing_source: str = "typed_api", settle_historical: bool = False,
+                 confirm_frozen: bool = False) -> dict:
+        """Land a live attributed episode or positively verified historical one, retaining CAS and reopen fences."""
         from ..prog import ProgRecords  # noqa: F401 — the cutover gate lives on prog_meta; imported by the readers
         canonical = index.socket_handle(socket)
         if not canonical:
@@ -1976,8 +1977,28 @@ class Meta:
         if landing_source not in record_kinds.LANDING_SOURCES:
             raise ValueError(f"landing_source is one of {', '.join(record_kinds.LANDING_SOURCES)}, "
                              f"not {landing_source!r}")
+        on = self._on_socket(canonical) if settle_historical else None
+        frozen_verified = False
+        frozen_cohort = None
+        if settle_historical:
+            if not self._historical_closed(on):
+                frozen_verified = bool(confirm_frozen and self._historical_frozen(canonical, on))
+                if not frozen_verified:
+                    raise MetaLegConflict(
+                        f"{canonical}: historical settlement needs a non-empty complete all-closed cohort, or "
+                        "confirmed live frozen ancestry with idle open sessions (nothing written)")
+                frozen_cohort = on
+            current = rules.current_episode(on)
+            result_execution_id = result_execution_id or (current[0] if current else None)
+            result_input_uuid = result_input_uuid or (current[1] if current else None)
+            landing_source = "legacy_heading"
+        if not isinstance(result_execution_id, str) or not result_execution_id.strip():
+            raise ValueError("result_execution_id is a non-empty session id")
         parse_session_id(result_execution_id)
-        if not isinstance(result_input_uuid, str) or not result_input_uuid.strip():
+        if result_input_uuid is not None and (
+                not isinstance(result_input_uuid, str) or not result_input_uuid.strip()):
+            raise ValueError("result_input_uuid is a non-empty input id")
+        if not settle_historical and not result_input_uuid:
             raise ValueError("result_input_uuid is a non-empty input id")
         if expected_seq is not None and (isinstance(expected_seq, bool) or not isinstance(expected_seq, int)):
             raise ValueError("expected_seq is the integer landing sequence")
@@ -1999,8 +2020,13 @@ class Meta:
                     raise MetaLegStaleEpisode(
                         f"{canonical} was reopened from {result_execution_id} · {result_input_uuid}: that episode "
                         f"cannot land again without the typed allowance (nothing written)")
-            current = rules.current_episode(self._on_socket(canonical))
-            if current is not None and not rules.landing_counts(
+            # Recheck the indexed cohort under the same writer transaction as the landing.
+            on = self._on_socket(canonical)
+            if settle_historical and not self._historical_closed(on) and not (
+                    frozen_verified and on == frozen_cohort):
+                raise MetaLegConflict(f"{canonical}: the historical cohort changed (nothing written)")
+            current = rules.current_episode(on)
+            if not settle_historical and current is not None and not rules.landing_counts(
                     {"execution_id": result_execution_id, "message_uuid": result_input_uuid}, current):
                 raise MetaLegStaleEpisode(
                     f"{canonical}'s current episode is {current[0]} · {current[1]}: an earlier landing is stale "
@@ -2015,22 +2041,61 @@ class Meta:
                    "human_ap": human_ap, "result_execution_id": result_execution_id,
                    "result_input_uuid": result_input_uuid, "reopened_from_execution_id": None,
                    "reopened_from_input_uuid": None, "reopened_at": None, "note_revision": note_revision,
-                   "landed_at": applied, "updated_at": now}
+                   "landed_at": applied, "updated_at": now, "episode_settled": int(settle_historical)}
             saved = record_kinds.put_leg_landing(tx, row)
             self._project_landing(tx, saved, now)
             tx.event("leg.changed", at=now, program=saved.get("program"), subject=canonical,
                      status=saved["status"], heading=landing_heading_text, landing_source=landing_source)
             return dict(saved)
 
+    def _historical_closed(self, on_sessions) -> bool:
+        """The shared automated/operator historical gate: non-empty, complete session coverage, all closed."""
+        coverage = self._listing(self._coverage())
+        return bool(on_sessions) and all(
+            is_not_offered(coverage.get(backend))
+            or (coverage_state(coverage.get(backend)) == "ok" and not is_incomplete(coverage.get(backend)))
+            for backend in BACKENDS) and all(row.get("state") in ("closed", "ended") for row in on_sessions)
+
+    # @beacon[
+    #   id=engine-meta@_historical_frozen,
+    #   slice_labels=opc-program-core,
+    #   kind=ast,
+    #   comment=Verify the explicit historical frozen gate with live Workflowy ancestry and fresh cards for every open indexed session; exact frozen tags plus idle turns and non-open episodes are positive evidence while unreadable sources supply none. Never reads closure_state as a substitute or writes Workflowy.,
+    # ]
+    def _historical_frozen(self, socket: str, on_sessions) -> bool:
+        """Live readback of frozen ancestry and every open session's idle, non-open episode; no writes."""
+        async def read(wf):
+            reply = json.loads(await wf.call("node", "ancestors", {
+                "node_handle": socket, "detail": "full", "metrics": False, "markers": False}))
+            rows = reply.get("rows") if isinstance(reply, dict) and reply.get("success") else None
+            return bool(rows) and any(str(tag).lstrip("#") == "frozen"
+                                      for row in rows for tag in row.get("tags") or ())
+
+        try:
+            frozen = self.feeds["records"]._run(read)
+            if not frozen:
+                return False
+            for row in on_sessions:
+                if row.get("state") in ("closed", "ended"):
+                    continue
+                card = _card(self._fresh_session(row["id"])) or {}
+                episode = card.get("episode") or {}
+                if ((card.get("turn") or {}).get("state") != "idle"
+                        or episode.get("state") is None or episode["state"] == "open"):
+                    return False
+            return True
+        except Exception:  # An unreadable source is not positive frozen/idle evidence.
+            return False
+
     # @beacon[
     #   id=engine-meta@reopen_leg,
     #   slice_labels=opc-program-core,opc-engine,opc-room-api,
     #   kind=ast,
-    #   comment=W6-Engine-Typed explicit reopen: requires the exact expected_seq (MetaLegConflict otherwise, zero writes), records the episode it reopens from (reopened_from_execution_id/input_uuid + reopened_at), clears the landing, bumps landing_seq and projects onto meta_legs with leg.changed in ONE meta transaction.,
+    #   comment=Explicit CAS reopen records the prior episode and reopen time clears landed_at outcome and episode_settled to 0 then bumps the sequence and projects onto meta_legs with leg.changed in one meta transaction.,
     # ]
     def reopen_leg(self, socket: str, *, expected_seq: int, status: str = "running",
                    reason: str | None = None) -> dict:
-        """Reopen one landed leg at its exact sequence; → the saved durable row."""
+        """Reopen at the exact sequence, explicitly clearing historical episode settlement."""
         canonical = index.socket_handle(socket)
         if not canonical:
             raise ValueError(f"a socket handle is a bracketed [ap:CORE], not {socket!r}")
@@ -2047,7 +2112,7 @@ class Meta:
                 raise MetaLegConflict(
                     f"{canonical} is not at landing sequence {expected_seq}; nothing written")
             row = {**{column: existing.get(column) for column in record_kinds.LANDING_COLUMNS},
-                   "status": status, "outcome": None, "landed_at": None,
+                   "status": status, "outcome": None, "landed_at": None, "episode_settled": 0,
                    "reopened_from_execution_id": existing.get("result_execution_id"),
                    "reopened_from_input_uuid": existing.get("result_input_uuid"),
                    "reopened_at": now, "landing_seq": int(expected_seq) + 1, "updated_at": now}
@@ -2162,7 +2227,7 @@ class Meta:
     #   id=engine-meta@_read_socket,
     #   slice_labels=opc-program-core,
     #   kind=ast,
-    #   comment=Read a socket note and project its latest marker, human pointer, identity, clocks and attributed landing into a leg row. During Meta.step retain the definitive found/no-node result for the once-per-cause socket_unresolved producer; a read exception proves no absence. Earlier episodes cannot land the current one; history reads invent no times.,
+    #   comment=Read socket marks and attributed landing through the shared durable historical fence; a settled episode keeps its durable status and landed_at until a later episode or explicit Continuation reopens it. Retain definitive found/no-node evidence for socket_unresolved without inventing history clocks.,
     # ]
     def _read_socket(self, socket: str, out: "_Plan", now: float, *, announce: bool = True) -> bool:
         """One socket re-read (over the row this pass already holds, else the index's): its status, heading and landing
@@ -2171,7 +2236,7 @@ class Meta:
         row moves when any of them changed, or when its status was never taken from its note (``noted``);
         ``leg.changed`` only when its status moved (one meaning) and ``announce`` (``_rehydrate``'s reads are history:
         never announced, and no start or landing time is invented for them). → whether the records returned the socket
-        (False: nothing learned)."""
+        (False: nothing learned). Historical settlement preserves durable status and landed_at until reopened."""
         leg = out.legs.get(socket) or index.leg(self.store, socket) or {}
         found = self.feeds["records"].socket(socket)
         if getattr(self, "_watch_socket_reads", None) is not None:
@@ -2179,7 +2244,10 @@ class Meta:
         if found is None:
             return False
         on = self._on_socket(socket)
-        judged = self._judge_landing(found, on, leg)
+        judged = self._judge_landing(found, on, {**leg, "socket": socket})
+        durable = record_kinds.leg_landing(self.store, socket)
+        settled = (record_kinds.is_episode_settled(durable, rules.current_episode(on), on)
+                   and not self._newer_continuation(found, durable))
         if announce:      # a live journal read: the durable landing truth may change with the note
             planned = self._plan_landing_change(socket, found, judged, leg, now)
             if planned is not None:
@@ -2198,7 +2266,8 @@ class Meta:
                "heading": heading, "marker": judged["marker"], "human": judged["human"], "node": node, "read_at": now,
                "noted": now, **{k: judged[k] for k in ATTRIBUTION},
                "started_at": leg.get("started_at") or (now if status != "dispatched" and announce else None),
-               "landed_at": None if status in OPEN_LEGS else now if landed and announce else leg.get("landed_at"),
+               "landed_at": durable.get("landed_at") if settled else
+               None if status in OPEN_LEGS else now if landed and announce else leg.get("landed_at"),
                "worker": leg.get("worker") or (on[-1]["id"] if on else None)}
         out.legs[socket] = row
         if moved and announce:
@@ -2224,7 +2293,7 @@ class Meta:
     #   id=engine-meta@_judge_landing,
     #   slice_labels=opc-program-core,
     #   kind=ast,
-    #   comment=Judge one socket note's attributed landing (shared by Meta.step, cold socket reads, and fresh program reads): computes status and heading from marker headings, landing marks, and note revision, and attributes the newest landing to its named header episode, else the recorded episode for that marker, else the socket's current episode (observed). An earlier episode's landing reads running once a new session started.,
+    #   comment=Judge note markers and episode attribution for live and cold reads; consult the NULL-safe durable historical fence before comparing input ids so settled legacy NULL inputs retain their status. A genuinely later episode or newer Continuation reopens settlement rather than landing an old Result.,
     # ]
     def _judge_landing(self, found: dict, on, leg: dict | None = None) -> dict:
         """A socket read's leg fields: ``status`` and ``heading`` (``rules.leg_status`` over its marker headings), its
@@ -2232,15 +2301,36 @@ class Meta:
         (``execution_id``, ``message_uuid``, ``attributed``: ``named`` when its own header names it; the episode the leg
         row recorded for this same marker; else ``observed``, the socket's current episode now). A landing that is not
         the current episode's (``rules.landing_counts`` against ``rules.current_episode(on)``) leaves the leg open:
-        ``running`` once a session started, else ``dispatched``. With no landing the episode fields are None."""
+        ``running`` once a session started, else ``dispatched``. A settled historical episode instead retains durable
+        status and NULL-safe attribution until later work or an explicit newer Continuation. With no landing the
+        episode fields are None."""
         leg = leg or {}
         note = found.get("note")
         status, heading = rules.leg_status(note, found.get("name"), started=bool(on))
         marks = rules.socket_marks(note)
+        socket = leg.get("socket") or own_ap(found.get("name") or "")
+        durable = record_kinds.leg_landing(self.store, socket) if socket else None
+        episode = rules.current_episode(on)
+        settled = record_kinds.is_episode_settled(durable, episode, on)
+        if settled and not self._newer_continuation(found, durable):
+            return {"status": durable["status"],
+                    "heading": durable.get("landing_heading_text") or heading,
+                    "marker": marks["marker"], "human": durable.get("human_ap") or marks["human"],
+                    "note_revision": rules.note_revision(note),
+                    "execution_id": durable.get("result_execution_id"),
+                    "message_uuid": durable.get("result_input_uuid"), "attributed": "historical"}
+        named = rules.landing_attribution(note)
+        current_landing = bool(named and episode and (
+            named.get("execution_id"), named.get("message_uuid")) == episode and status not in OPEN_LEGS)
+        if durable and durable.get("episode_settled") and not settled and not current_landing:
+            return {"status": "running" if on else "dispatched", "heading": None,
+                    "marker": marks["marker"], "human": marks["human"],
+                    "note_revision": rules.note_revision(note),
+                    "execution_id": durable.get("result_execution_id"),
+                    "message_uuid": durable.get("result_input_uuid"), "attributed": "historical"}
         attribution = None
         if status not in OPEN_LEGS:
             episode = rules.current_episode(on)
-            named = rules.landing_attribution(note)
             if named:
                 attribution = {**named, "attributed": "named"}
             elif marks["marker"] == leg.get("marker") and leg.get("attributed"):
@@ -2257,12 +2347,11 @@ class Meta:
     #   id=engine-meta@_plan_landing_change,
     #   slice_labels=opc-program-core,
     #   kind=ast,
-    #   comment=W6-Engine-Typed durable landing plan for one LIVE socket read: a landed durable leg whose note now carries an explicit ## Continuation heading after its landing (or a newer revision with one) is planned as a reopen (reopened_from_* + landing_seq + 1); an ordinary note without a Continuation never rewrites durable truth; a fresh valid landing attributed to an episode the durable row was not reopened from is planned as a socket_boundary promotion. Part B re-reads the live row and only applies it when the observed sequence still holds.,
+    #   comment=Plan durable socket changes under the observed sequence: newer Continuation or a later historical episode reopens with episode_settled 0; otherwise the shared NULL-safe settlement fence prevents socket_boundary overwrite of settled legacy inputs. Valid new live landings promote through the existing boundary and CAS path.,
     # ]
     def _plan_landing_change(self, socket: str, found: dict, judged: dict, leg: dict, now: float) -> dict | None:
-        """The durable ``meta_leg_landings`` change one live socket read implies, or None (see the beacon)."""
+        """Plan a fenced reopen or boundary landing; settled historical rows are never boundary replacements."""
         durable = record_kinds.leg_landing(self.store, socket)
-        note = found.get("note") or ""
         marker = judged.get("marker")
         heading_line = None
         if marker and ":" in str(marker):
@@ -2270,29 +2359,23 @@ class Meta:
                 heading_line = int(str(marker).split(":", 1)[0]) + 1
             except ValueError:
                 heading_line = None
-        continuation = _re.search(r"(?m)^##\s+Continuation\b", note)
-        continuation_line = note[:continuation.start()].count("\n") + 1 if continuation else None
         revision = judged.get("note_revision")
         observed_seq = int(durable["landing_seq"]) if durable is not None else None
+        on = self._on_socket(socket)
+        settled = record_kinds.is_episode_settled(durable, rules.current_episode(on), on)
         if durable is not None and durable.get("status") in ("done", "partial"):
-            landed_at = float(durable.get("landed_at") or 0)
-            # The Continuation must be the newest marker (read_landing sees no Result/PARTIAL after it), exactly as
-            # oc_landing.read_landing cancels: a Continuation followed by a later Result is that new landing, not a
-            # reopen (R7's second landing on one socket moves the marker and changes no status).
-            cancelled = judged.get("status") in OPEN_LEGS
-            newer = cancelled and continuation_line is not None and (
-                continuation_line > int(durable.get("landing_heading_line") or 0)
-                or (float(found.get("modified_at") or 0) > landed_at
-                    and revision != durable.get("note_revision")))
-            if newer:
+            if self._newer_continuation(found, durable) or (
+                    durable.get("episode_settled") and not settled and judged.get("status") in OPEN_LEGS):
                 return self._landing_plan(socket, observed_seq, "reopen", {
                     **{column: durable.get(column) for column in record_kinds.LANDING_COLUMNS},
-                    "status": "running", "outcome": None, "landed_at": None,
+                    "status": "running", "outcome": None, "landed_at": None, "episode_settled": 0,
                     "reopened_from_execution_id": durable.get("result_execution_id"),
                     "reopened_from_input_uuid": durable.get("result_input_uuid"),
                     "reopened_at": float(now), "landing_seq": observed_seq + 1,
                     "note_revision": revision, "updated_at": float(now)})
-            if cancelled:
+            if settled:
+                return None      # preserve even legacy NULL input ids; no socket_boundary replacement
+            if judged.get("status") in OPEN_LEGS:
                 return None      # an ordinary note without a newer Continuation never rewrites durable truth
         if judged.get("status") in OPEN_LEGS or not judged.get("execution_id"):
             return None
@@ -2315,7 +2398,22 @@ class Meta:
             "result_input_uuid": judged.get("message_uuid"), "reopened_from_execution_id": None,
             "reopened_from_input_uuid": None, "reopened_at": None, "note_revision": revision,
             "landed_at": float(now) if judged.get("status") in ("done", "partial") else None,
-            "updated_at": float(now)})
+            "updated_at": float(now), "episode_settled": 0})
+
+    @staticmethod
+    def _newer_continuation(found: dict, durable: dict | None) -> bool:
+        """The existing Continuation reopen rule, shared by judgment and durable planning; fences are ignored."""
+        if not durable or durable.get("status") not in ("done", "partial"):
+            return False
+        from oc_landing import read_landing
+        note = found.get("note") or ""
+        marker = read_landing(note)
+        if marker.state != "none" or marker.line is None:
+            return False
+        return (marker.line + 1 > int(durable.get("landing_heading_line") or 0)
+                or (float(found.get("modified_at") or 0) >
+                    float(durable.get("landed_at") or durable.get("updated_at") or 0)
+                    and rules.note_revision(note) != durable.get("note_revision")))
 
     @staticmethod
     def _landing_plan(socket: str, observed_seq: int | None, event: str, row: dict) -> dict:
@@ -2327,22 +2425,32 @@ class Meta:
     #   id=engine-meta@_reattribute,
     #   slice_labels=opc-program-core,
     #   kind=ast,
-    #   comment=Rejudge an attributed landing against the current episode without a note read. Accept canonical bracketed sockets without wrapping them again; a newer assignment reopens an older landing, while already-read or unattributed legs remain unchanged.,
+    #   comment=Skip sockets without an indexed leg before further reads then rejudge through the NULL-safe historical settlement fence. Preserve settled legacy NULL inputs; a genuinely later session/input reopens durable truth with episode_settled 0 under the existing sequence-fenced plan without a note read.,
     # ]
     def _reattribute(self, plan: "_Plan", now: float) -> None:
         """A reused socket never reads done on an older Result: each socket a session changed on this pass has its
-        landed, attributed leg judged again against its current episode, from the leg row alone (no note read)."""
+        landed, attributed leg judged again against its current episode, from the leg row alone (no note read).
+        Only indexed legs need further reads. Historical settlement compares input clocks before reopening, so an
+        old NULL input never reopens by itself."""
         for core in sorted({row["socket"] for row in plan.sessions.values() if row.get("socket")}):
             socket = index.socket_handle(core)
             if socket in plan.legs:
                 continue
             leg = index.leg(self.store, socket)
-            landed, heading = rules.marker_status((leg or {}).get("marker"))
-            if not leg or landed is None or not leg.get("attributed"):
+            if not leg:
                 continue
+            durable = record_kinds.leg_landing(self.store, socket)
             on = self._on_socket(socket)
-            if not rules.landing_counts({k: leg.get(k) for k in ("execution_id", "message_uuid")},
-                                        rules.current_episode(on)):
+            episode = rules.current_episode(on)
+            if record_kinds.is_episode_settled(durable, episode, on):
+                continue
+            expired_settlement = bool(durable and durable.get("episode_settled")
+                                      and durable.get("status") in ("done", "partial"))
+            landed, heading = rules.marker_status((leg or {}).get("marker"))
+            if not expired_settlement and (landed is None or not leg.get("attributed")):
+                continue
+            if expired_settlement or not rules.landing_counts(
+                    {k: leg.get(k) for k in ("execution_id", "message_uuid")}, episode):
                 landed, heading = ("running" if on else "dispatched"), None
             if landed == leg.get("status"):
                 continue
@@ -2351,11 +2459,10 @@ class Meta:
             plan.legs[socket] = row
             # W6-Engine-Typed: a newer assignment reopens the durable landing too, so the truth the rebuild overlays
             # from follows the same episode the projection just moved to.
-            durable = record_kinds.leg_landing(self.store, socket)
             if durable is not None and durable.get("status") in ("done", "partial"):
                 plan.landings[socket] = self._landing_plan(socket, int(durable["landing_seq"]), "reopen", {
                     **{column: durable.get(column) for column in record_kinds.LANDING_COLUMNS},
-                    "status": landed, "outcome": None, "landed_at": None,
+                    "status": landed, "outcome": None, "landed_at": None, "episode_settled": 0,
                     "reopened_from_execution_id": durable.get("result_execution_id"),
                     "reopened_from_input_uuid": durable.get("result_input_uuid"),
                     "reopened_at": float(now), "landing_seq": int(durable["landing_seq"]) + 1,
