@@ -1240,9 +1240,9 @@
 
   // @beacon[
   //   id=opc-pane@readAloudSettingsPanel,
-  //   slice_labels=opc-pane,
+  //   slice_labels=opc-pane,opc-agents-prompts,
   //   kind=ast,
-  //   comment=One phone/desktop/player settings section with a named account-backed voice dropdown and shared successful settings updates. Opening loads persisted choices and automatically reads an uncached account catalogue; refresh failure keeps the chosen voice and last-good list. Serialized voice saves affect future generation and cues without interrupting current speech. Rewrite settings local listening preferences prompt reset and warnings keep their existing owners; no speech generation or credential read is introduced.,
+  //   comment=One phone/desktop/player settings section with a named account-backed voice dropdown, rewrite provider/model/thinking selectors populated from hardcoded PROVIDER_LABEL, opcRefineResolver.DEFAULT_MODELS and opcRefineCore.THINK_LEVELS, and shared successful settings updates. Opening loads persisted choices and automatically reads an uncached account catalogue; refresh failure keeps the chosen voice and last-good list. Serialized voice saves affect future generation and cues without interrupting current speech; no speech generation or credential read is introduced.,
   // ]
   function settingsPanel(host, { doc = host.ownerDocument || document, open: startOpen = false } = {}) {
     voicePreferenceUpdates();

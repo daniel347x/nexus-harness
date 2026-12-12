@@ -132,9 +132,9 @@ def _usage_rows(provider: str, db: Path) -> tuple[int, int] | None:
 
 # @beacon[
 #   id=oc-provider-check@check_provider,
-#   slice_labels=opc-basic,
+#   slice_labels=opc-basic,opc-agents-prompts,
 #   kind=ast,
-#   comment=One row per OpenCode provider recipe piece including distinct Conductor primary and worker profile targets; reads the OpenCode 2.3 v2 model catalog, says so when only a legacy or live-integration fallback answered, and otherwise stays a file-only check.,
+#   comment=One row per OpenCode provider recipe piece including distinct Conductor primary and worker profile targets and agents/agent Markdown frontmatter globs (_agents); reads the OpenCode 2.3 v2 model catalog, says so when only a legacy or live-integration fallback answered, and otherwise stays a file-only check.,
 # ]
 def check_provider(provider: str, *, config: dict | None = None, catalog: dict | None = None,
                    routes: dict | None = None, agents: list | None = None, profiles: list | None = None,

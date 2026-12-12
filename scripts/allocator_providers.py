@@ -824,6 +824,12 @@ def model_family(model: str) -> str:
     return parts[-2] if len(parts) > 1 else parts[-1]
 
 
+# @beacon[
+#   id=allocator-providers@agent_model,
+#   slice_labels=opc-agents-prompts,
+#   kind=ast,
+#   comment=LRU-cached regex scraper reading the declared model: line from agents/agent/<agent>.md to feed allocator agent_model_family lookups.,
+# ]
 @lru_cache(maxsize=256)
 def agent_model(agent: str, agents_dir: str | Path | None = None) -> str | None:
     """Read an agent file's declared model: line (or None when absent or no file exists)."""

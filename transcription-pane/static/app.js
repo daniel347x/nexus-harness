@@ -2422,6 +2422,12 @@ async function openNewManager(here = false) {
   if ((nm('manager-new-runtime')?.value || 'claude') !== 'claude') await newManagerRuntime();
   if (!windowOverBox() && document.activeElement === focused && focusDocument.activeElement === formFocused) nm('claude-new-name').focus?.();
 }
+// @beacon[
+//   id=opc-pane@applyNativeRuntimeChoices,
+//   slice_labels=opc-agents-prompts,
+//   kind=ast,
+//   comment=Populates desktop New Manager Claude and Antigravity model suggestions and defaults from /api/claude/launch-defaults with inline claude-opus-5-5, gemini-4-neon and five-model fallback lists.,
+// ]
 function applyNativeRuntimeChoices(runtime) {
   const modelEl = nm('claude-new-model'), effortEl = nm('claude-new-effort'), listEl = nm('claude-new-models');
   const d = state.launchDefaults || {}, agy = runtime === 'antigravity';

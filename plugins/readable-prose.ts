@@ -9,6 +9,12 @@ export const GPT_MODEL_IDS = new Set([
 ])
 const catalogFamilies = new Map()
 
+// @beacon[
+//   id=opc-prose@isGptModel,
+//   slice_labels=opc-agents-prompts,
+//   kind=ast,
+//   comment=Decides OpenAI GPT model membership from hardcoded GPT_FAMILIES, live OpenCode catalog families populated at setup, and exact hardcoded GPT_MODEL_IDS fallback when the catalog is absent.,
+// ]
 /** Decide GPT membership from providerID plus typed model/catalog family (exact configured ids only when catalog is absent). @param {any} model */
 export function isGptModel(model) {
   if (model?.providerID !== "openai") return false
@@ -67,9 +73,9 @@ export function applyGptVerbosity(event) {
 
 // @beacon[
 //   id=opc-prose@ReadableProsePlugin,
-//   slice_labels=opc-basic,
+//   slice_labels=opc-basic,opc-agents-prompts,
 //   kind=ast,
-//   comment=Loads OpenAI catalog model families at setup and adds the tested strong GPT spacing instruction, late user reminder, and medium verbosity on primary context requests; preserves original history and tool bytes response ownership and authority over other records.,
+//   comment=Loads OpenAI catalog model families at setup and adds the tested strong GPT spacing instruction, late user reminder, and medium verbosity on primary context requests matched by isGptModel; preserves original history and tool bytes response ownership and authority over other records.,
 // ]
 const ReadableProsePlugin = {
   id: "opencode-companion.readable-prose",

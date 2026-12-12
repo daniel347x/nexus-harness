@@ -59,9 +59,9 @@ EFFORT_VARIANTS = ('medium', 'high', 'xhigh', 'max')
 
 # @beacon[
 #   id=claude-headless@manager_quick_definition,
-#   slice_labels=opc-basic,opc-manager,opc-claude-host-sessions,
+#   slice_labels=opc-basic,opc-manager,opc-claude-host-sessions,opc-agents-prompts,
 #   kind=ast,
-#   comment=Generates launch-local native manager-quick plus its -medium/-high/-xhigh/-max effort variants from the one quick-worker doctrine; inherited model and MCP tools, no native grandchildren.,
+#   comment=Generates launch-local native manager-quick plus its hardcoded four EFFORT_VARIANTS (-medium/-high/-xhigh/-max) by prepending PREAMBLE onto raw external quick-worker/AGENTS.md (without QUICK_OVERRIDES); inherited model and MCP tools, no native grandchildren.,
 # ]
 def manager_quick_definition() -> tuple[dict, dict]:
     raw = SOURCE.read_bytes()

@@ -155,6 +155,12 @@ def http_post(base: str, path: str, password: str, payload: dict | None = None, 
     return data['data'] if isinstance(data, dict) and 'data' in data else data
 
 
+# @beacon[
+#   id=oc-server@rendered_agent_bytes,
+#   slice_labels=opc-agents-prompts,
+#   kind=ast,
+#   comment=Loads all non-Claude agents/agent Markdown files and renders manager-quick.md and manager-gpt.md purely in memory through build_manager_quick_agent and build_manager_gpt_agent without mutating tracked checkout files.,
+# ]
 def rendered_agent_bytes() -> dict[str, bytes]:
     """Render OpenCode agent files purely in memory without mutating any tracked checkout file."""
     import build_manager_gpt_agent
@@ -310,7 +316,7 @@ def workflowy_gate(cfg: dict) -> tuple[str, int, str, bool] | None:
 
 # @beacon[
 #   id=oc-server@claude_code_only,
-#   slice_labels=opc-basic,opc-claude-seats,
+#   slice_labels=opc-basic,opc-claude-seats,opc-agents-prompts,
 #   kind=ast,
 #   comment=D6: an agent file whose front matter says backend: claude-code runs only in Claude Code on Max; the installer and the config check skip it (and remove an installed copy), so OpenCode can never bill the Anthropic API for it.,
 # ]
@@ -448,9 +454,9 @@ def move_aside_foreign_plugins(problem: str) -> list[Path]:
 
 # @beacon[
 #   id=oc-server@probe_candidate_config,
-#   slice_labels=opc-basic,opc-runtime-code,opc-runtime-compat,
+#   slice_labels=opc-basic,opc-runtime-code,opc-runtime-compat,opc-agents-prompts,
 #   kind=ast,
-#   comment=Probes staged config and agents on the throwaway server, verifying agent inventory diagnostics and plugin source RPC identity. With snapshots disabled, a private Git location and two native capture attempts around a file edit must write no snapshot and leave their session readable. No live service or tracked file is changed. After an upgrade this is the first run of the new binary: a config or plugin it rejects refuses the restart, and the old service keeps running.,
+#   comment=Probes staged config and in-memory rendered OpenCode agents on the throwaway server, verifying every non-Claude agent loads, diagnostics stay clean, and plugin source RPC identity matches. With snapshots disabled, a private Git location and two native capture attempts around a file edit must write no snapshot and leave their session readable. No live service or tracked file is changed. After an upgrade this is the first run of the new binary: a config or plugin it rejects refuses the restart, and the old service keeps running.,
 # ]
 def probe_candidate_config() -> str | None:
     """Check candidate loading and the disabled snapshot capture path on the existing private server."""
@@ -816,9 +822,9 @@ def write_if_changed(data: bytes, dst: Path) -> bool:
 
 # @beacon[
 #   id=oc-server@install_files,
-#   slice_labels=opc-basic,opc-runtime-code,
+#   slice_labels=opc-basic,opc-runtime-code,opc-agents-prompts,
 #   kind=ast,
-#   comment=Installs rendered opencode.json (referencing the bound commit's plugins/ directory), in-memory rendered manager agents and ~/AGENTS.md; deletes the eleven legacy copied companion plugins while leaving foreign plugins untouched and writing no sidecar manifest.,
+#   comment=Installs rendered opencode.json (referencing the bound commit's plugins/ directory), in-memory rendered OpenCode agents to ~/.config/opencode/agents/ while removing any stale backend: claude-code copies, and copies agents/AGENTS.md to ~/AGENTS.md; deletes the eleven legacy copied companion plugins while leaving foreign plugins untouched and writing no sidecar manifest.,
 # ]
 def install_files() -> bool:
     """Install rendered opencode.json (pointing at REPO/plugins), in-memory rendered agents, and ~/AGENTS.md.

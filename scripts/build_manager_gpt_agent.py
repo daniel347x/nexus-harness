@@ -65,6 +65,12 @@ def _frontmatter(source_front: str) -> str:
     return "\n".join(out)
 
 
+# @beacon[
+#   id=build-manager-gpt@render,
+#   slice_labels=opc-agents-prompts,
+#   kind=ast,
+#   comment=Renders manager-gpt.md from agents/agent/manager.md plus agents/manager-gpt/{opening,bridge,closing}.md, splicing bridge.md before literal heading BRIDGE_ANCHOR and rewriting YAML frontmatter with GPT model and description.,
+# ]
 def render() -> str:
     """The full text of manager-gpt.md, from manager.md and the overlay files."""
     front, body = split_frontmatter(_read(SOURCE))
