@@ -94,6 +94,8 @@ with contextlib.ExitStack() as stack:
     stack.enter_context(patch.object(oc_doorbells.oc_backend, "connect", return_value=Host(claude)))
     stack.enter_context(patch.object(oc_agy, "connect", return_value=SimpleNamespace()))
     stack.enter_context(patch.object(oc_agy, "select", side_effect=lambda host, by, value: native if by == "role" else []))
+    stack.enter_context(patch.object(oc_agy, "state", side_effect=lambda host, eid: {
+        **next(r for r in native if r["execution_id"] == eid), "tasks": {"coverage": "complete", "items": []}}))
     stack.enter_context(patch.object(oc_doorbells, "oc_list", return_value=[]))
     stack.enter_context(patch.object(oc_client, "oc_list", return_value=[]))
     stack.enter_context(patch.object(oc_inbox_agent, "watch_report", return_value={}))

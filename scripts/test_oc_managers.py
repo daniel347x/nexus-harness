@@ -902,7 +902,7 @@ def test_app_launched_manager_without_host_label_resolves_via_room_name_marks(tm
     # Without the typed manager_session field, a Manager-Session-363 display title alone stays unnumbered.
     marks = MarkStore.open()
     try:
-        marks.set_mark("session:" + eid, "name", value="Manager-Session-363", meta={})
+        marks.set_mark("session:" + eid, "name", value="Manager-Session-363", meta={"manager_session": None})
     finally:
         marks.close()
     convs_unstamped, _, _ = oc_managers.read_conversations(records=[host_row])
