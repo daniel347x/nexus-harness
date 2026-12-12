@@ -1127,7 +1127,7 @@ class V2Updater:
             items = ch.get("items") or []
             head = int(data.get("head") or self._room_cursor)
             reset = bool(data.get("reset"))
-            periodic = (now_mono - self._room_last_full_refresh) >= 60.0
+            periodic = (now_mono - self._room_last_full_refresh) >= 300.0
             marks_witness = marks_bridge.read_marks_witness(room)
             marks_changed = marks_witness != self._room_marks_witness
 
@@ -1138,8 +1138,8 @@ class V2Updater:
             if items or reset:
                 self._room_cursor = int(ch.get("next_cursor") or head)
 
-            if reset or periodic or any(ev.get("program") for ev in items):
-                # Refresh marks STRICTLY when reset or witness changed (never on periodic or program events!).
+            if reset or periodic:
+                # Refresh marks STRICTLY when reset or witness changed (never on periodic!).
                 if reset or marks_changed:
                     self._load_room_marks(room)
                 self._load_room_full(room, meta_sids=meta_sids)
@@ -1152,7 +1152,21 @@ class V2Updater:
                 self._load_room_marks(room)
                 changed_any = True
 
-            affected_sids = list({ev["session"] for ev in items if ev.get("session")})
+            missing_prog_sids: set[str] = set()
+            if any(ev.get("program") for ev in items):
+                # Program events refresh ONLY room.programs (~30 ms) + any newly referenced session IDs,
+                # NEVER re-draining all Room sessions or marks on every swarm tick.
+                self._load_room_programs(room)
+                for p in self._room_programs:
+                    cid = p.get("conductor_id")
+                    if cid and cid not in self._room_sessions:
+                        missing_prog_sids.add(cid)
+                    for asid in p.get("active_sessions") or ():
+                        if asid and asid not in self._room_sessions:
+                            missing_prog_sids.add(asid)
+                changed_any = True
+
+            affected_sids = list({ev["session"] for ev in items if ev.get("session")} | missing_prog_sids)
             if affected_sids:
                 refreshed = room.sessions_by_id(affected_sids)
                 mgr_touched = False
@@ -1183,7 +1197,7 @@ class V2Updater:
                 except Exception:  # noqa: BLE001
                     pass
 
-    def _load_room_full(self, room: Any, *, meta_sids: set[str] | None = None) -> None:
+    def _load_room_programs(self, room: Any) -> None:
         prog_items: list[dict[str, Any]] = []
         cursor: str | None = None
         for _ in range(10):
@@ -1223,34 +1237,72 @@ class V2Updater:
             })
         self._room_programs = programs
 
-        # Rebuild _room_sessions cleanly on full load and drain paged room.sessions() via next_cursor.
+    def _load_room_full(self, room: Any, *, meta_sids: set[str] | None = None) -> None:
+        self._load_room_programs(room)
+
+        # Rebuild _room_sessions cleanly on full load without scanning tens of thousands of historical ended rows:
+        # 1) Drain all running sessions across backends (paged via next_cursor so >500 active sessions never truncate).
+        # 2) Drain all non-ended Claude sessions (starting/open/closed) so _claude_open_paths tracks quiet resumed chats.
+        # 3) Batch-resolve any remaining active program sessions and existing v2.sqlite3 sessions via sessions_by_id.
         fresh_sessions: dict[str, dict[str, Any]] = {}
-        sess_cursor: str | None = None
-        for _ in range(20):
-            try:
-                sess_ans = room.sessions(limit=500, cursor=sess_cursor) if sess_cursor else room.sessions(limit=500)
-            except TypeError:
-                sess_ans = room.sessions(limit=500)
+
+        def _ingest_session(sdata: dict[str, Any]) -> None:
+            sid = sdata.get("id")
+            if not sid:
+                return
+            compact = compact_room_session(sdata)
+            fresh_sessions[sid] = compact
+            self._track_claude_from_room(sid, compact)
+            self._apply_room_meta_to_db(sid, compact, meta_sids=meta_sids)
+
+        def _drain_sessions(**query_kwargs: Any) -> bool:
+            sess_cursor: str | None = None
+            for _ in range(20):
+                call_kw = dict(query_kwargs)
+                call_kw["limit"] = 500
+                if sess_cursor:
+                    call_kw["cursor"] = sess_cursor
+                try:
+                    sess_ans = room.sessions(**call_kw)
+                except TypeError:
+                    return False
                 for sdata in sess_ans.get("items") or []:
-                    sid = sdata.get("id")
-                    if not sid:
-                        continue
-                    compact = compact_room_session(sdata)
-                    fresh_sessions[sid] = compact
-                    self._track_claude_from_room(sid, compact)
-                    self._apply_room_meta_to_db(sid, compact, meta_sids=meta_sids)
-                break
-            for sdata in sess_ans.get("items") or []:
-                sid = sdata.get("id")
-                if not sid:
-                    continue
-                compact = compact_room_session(sdata)
-                fresh_sessions[sid] = compact
-                self._track_claude_from_room(sid, compact)
-                self._apply_room_meta_to_db(sid, compact, meta_sids=meta_sids)
-            if not sess_ans.get("has_more") or not sess_ans.get("next_cursor"):
-                break
-            sess_cursor = sess_ans.get("next_cursor")
+                    _ingest_session(sdata)
+                if not sess_ans.get("has_more") or not sess_ans.get("next_cursor"):
+                    break
+                sess_cursor = sess_ans.get("next_cursor")
+            return True
+
+        used_filtered = _drain_sessions(running=True)
+        if used_filtered:
+            for claude_state in ("starting", "open", "closed"):
+                _drain_sessions(backend="claude", state=claude_state)
+        else:
+            # Minimal fallback for callers/mocks whose sessions() only accepts limit/cursor.
+            _drain_sessions()
+
+        # Ensure every session referenced by active programs or already cached in v2.sqlite3 is present in _room_sessions.
+        extra_sids: set[str] = set()
+        for p in self._room_programs:
+            cid = p.get("conductor_id")
+            if cid and cid not in fresh_sessions:
+                extra_sids.add(cid)
+            for asid in p.get("active_sessions") or ():
+                if asid and asid not in fresh_sessions:
+                    extra_sids.add(asid)
+        try:
+            for (v2_sid,) in self._conn.execute("SELECT id FROM sessions").fetchall():
+                if v2_sid and v2_sid not in fresh_sessions:
+                    extra_sids.add(v2_sid)
+        except Exception:  # noqa: BLE001
+            pass
+        if extra_sids and hasattr(room, "sessions_by_id"):
+            extra_list = sorted(extra_sids)
+            for i in range(0, len(extra_list), 500):
+                batch = room.sessions_by_id(extra_list[i : i + 500]) or {}
+                for _sid, sdata in batch.items():
+                    _ingest_session(sdata)
+
         self._room_sessions = fresh_sessions
         self._load_room_managers(room)
 

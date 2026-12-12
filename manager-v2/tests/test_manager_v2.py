@@ -2754,10 +2754,12 @@ def test_leg11_item4b_witness_only_marks_refresh(tmp_path: Path, monkeypatch):
     try:
         assert upd._sync_room({}) is True  # init
         assert len(marks_calls) == 1
+        sessions_after_init = fake.sessions_calls
 
-        # 2. Program event with unchanged witness: full refresh but NO marks reload.
+        # 2. Program event with unchanged witness: refreshes ONLY room.programs, NO full sessions dump and NO marks reload.
         assert upd._sync_room({}) is True
         assert len(marks_calls) == 1, "program event must not reload marks when witness is unchanged"
+        assert fake.sessions_calls == sessions_after_init, "program event must not trigger full room.sessions dump"
 
         # 3. reset=True always reloads marks (even with an unchanged witness).
         assert upd._sync_room({}) is True
@@ -2769,7 +2771,7 @@ def test_leg11_item4b_witness_only_marks_refresh(tmp_path: Path, monkeypatch):
         assert len(marks_calls) == 3, "witness change must reload marks"
 
         # 5. Periodic full refresh with unchanged witness must NOT reload marks.
-        upd._room_last_full_refresh = time.monotonic() - 61.0
+        upd._room_last_full_refresh = time.monotonic() - 301.0
         assert upd._sync_room({}) is True
         assert len(marks_calls) == 3, "periodic refresh must not reload marks when witness is unchanged"
         assert fake.programs_calls >= 4
@@ -2778,7 +2780,8 @@ def test_leg11_item4b_witness_only_marks_refresh(tmp_path: Path, monkeypatch):
 
 
 def test_leg11_item4c_paged_room_sessions_drain_and_drop_stale(tmp_path: Path, monkeypatch):
-    """Item 4c: >500 Room sessions drain across pages via next_cursor and a full load drops stale _room_sessions keys."""
+    """Item 4c: >500 running Room sessions drain across pages via next_cursor, non-ended Claude sessions are
+    captured for watchlist pinning, and a full load drops stale _room_sessions keys without scanning ended history."""
     db_path = tmp_path / "v2.sqlite3"
     upd = v2updater.V2Updater(
         db_path,
@@ -2794,30 +2797,43 @@ def test_leg11_item4c_paged_room_sessions_drain_and_drop_stale(tmp_path: Path, m
     def make_sess(i: int) -> dict:
         return {"id": f"ses_{i:04d}paged", "backend": "opencode", "state": "open", "title": f"T{i}", "recency": 100.0 + i}
 
-    pages = [
+    running_pages = [
         {"items": [make_sess(i) for i in range(500)], "has_more": True, "next_cursor": "page-2"},
         {"items": [make_sess(i) for i in range(500, 503)], "has_more": False},
     ]
 
     class FakeRoom:
         def __init__(self):
-            self.session_cursors: list[str | None] = []
+            self.running_cursors: list[str | None] = []
+            self.claude_states: list[str] = []
             self.store = type("S", (), {"close": lambda self: None})()
 
         def programs(self, **kwargs):
             return {"items": [], "has_more": False}
 
-        def sessions(self, *, limit=20, cursor=None):
-            self.session_cursors.append(cursor)
-            return pages.pop(0) if pages else {"items": [], "has_more": False}
+        def sessions(self, *, limit=20, cursor=None, running=False, backend=None, state=None):
+            if running:
+                self.running_cursors.append(cursor)
+                return running_pages.pop(0) if running_pages else {"items": [], "has_more": False}
+            if backend == "claude" and state:
+                self.claude_states.append(state)
+                if state == "closed":
+                    return {"items": [{"id": "cc-quiet-closed", "backend": "claude", "state": "closed", "title": "Quiet"}], "has_more": False}
+                return {"items": [], "has_more": False}
+            raise AssertionError(f"unexpected unfiltered sessions() scan: {limit=}, {cursor=}")
+
+        def sessions_by_id(self, sids):
+            return {}
 
     fake = FakeRoom()
     upd._load_room_full(fake)
-    assert fake.session_cursors == [None, "page-2"], fake.session_cursors
-    assert len(upd._room_sessions) == 503, len(upd._room_sessions)
+    assert fake.running_cursors == [None, "page-2"], fake.running_cursors
+    assert fake.claude_states == ["starting", "open", "closed"], fake.claude_states
+    assert len(upd._room_sessions) == 504, len(upd._room_sessions)
     assert "stale-sid" not in upd._room_sessions
     assert upd._room_sessions["ses_0499paged"]["title"] == "T499"
     assert upd._room_sessions["ses_0502paged"]["state"] == "open"
+    assert upd._room_sessions["cc-quiet-closed"]["state"] == "closed"
 
 
 def test_leg11_item4d_lost_invalidation_race_keeps_dirty_and_loads_new_turn(tmp_path: Path):
