@@ -192,8 +192,10 @@ def test_database_mode_normalization_is_only_at_the_card_boundary(mode, expected
 
 
 def test_schema_identity_cas_and_automatic_cancelled_readmission():
-    from engine.meta.closes import _cas
+    from engine.meta.closes import _cas, CLOSES_SCHEMA, SCHEMA_NAME
     store, meta, close, door = closer([close_card("cc-11111111-1111-4111-8111-111111111111")])
+    index_version = store.read("SELECT version FROM engine_schema WHERE name='meta.index'")[0][0]
+    assert index_version == len(index.SCHEMA)
     original = admit(close, "cc-11111111-1111-4111-8111-111111111111")
     assert original["close_id"] == "close:cc-11111111-1111-4111-8111-111111111111:1" and original["state"] == "admitted"
     assert admit(close, "cc-11111111-1111-4111-8111-111111111111") == original
@@ -205,7 +207,8 @@ def test_schema_identity_cas_and_automatic_cancelled_readmission():
     assert admit(close, "cc-11111111-1111-4111-8111-111111111111", mode="handover")["version"] == retried["version"]
     assert admit(close, "cc-11111111-1111-4111-8111-111111111111", generation=2)["close_id"] == "close:cc-11111111-1111-4111-8111-111111111111:2"
     assert len(for_session(store, "cc-11111111-1111-4111-8111-111111111111")) == 2
-    assert store.read("SELECT version FROM engine_schema WHERE name='meta.index'")[0][0] == 8
+    assert store.read("SELECT version FROM engine_schema WHERE name='meta.index'")[0][0] == index_version
+    assert store.read("SELECT version FROM engine_schema WHERE name=?", (SCHEMA_NAME,))[0][0] == len(CLOSES_SCHEMA)
 
 
 @pytest.mark.parametrize("runtime", ["cc", "agy"])
@@ -1833,6 +1836,7 @@ def test_joined_seed_readback_crosses_real_socket_with_four_terminating_rows(tmp
 
 @pytest.mark.parametrize("fault", ["unreachable", "behind"])
 def test_joined_missing_host_witness_never_guesses_release(tmp_path, monkeypatch, mode, fault):
+    """A per-session unread card leaves release unknown, not a host-wide close refusal."""
     mode("group")
     async def scenario():
         async with hosted(tmp_path) as host:
@@ -1852,12 +1856,29 @@ def test_joined_missing_host_witness_never_guesses_release(tmp_path, monkeypatch
                 else:
                     card.setdefault("writer", {})["behind"] = True
                     replace_card(store, card)
+                    # The stale indexed card cannot speak for the fresh host gate.
+                    # An already admitted request may reach that gate, but a hold
+                    # added after the index read must preempt before any native effect.
+                    session.record["holds"] = [sc.hold("stays", "fresh host hold", admitted_at=T0,
+                                                     decider=decider("dan", "fixture"))]
+                    session.update()
                     await joined_pass(host, close)
                 [row] = for_session(store, card["id"])
                 assert row["state"] == "admitted" and row["absence_proved"] == 0
                 assert row["last_error"] == ("host_unreachable" if fault == "unreachable" else "witness_missing")
-                assert not close._pending and session.process.returncode is None
-                assert_joined_health(host, room, monkeypatch, unhealthy=True)
+                assert row["released_at"] is None and session.process.returncode is None
+                if fault == "unreachable":
+                    assert not close._pending
+                    assert_joined_health(host, room, monkeypatch, unhealthy=True)
+                else:
+                    assert (card["id"], card["generation"]) in close._pending
+                    assert_joined_health(host, room, monkeypatch, unhealthy=False)
+                    await settle_transport(host, close)
+                    [preempted] = for_session(store, card["id"])
+                    assert preempted["state"] == "cancelled" and preempted["finished_by"] == "preempted"
+                    assert preempted["last_error"] == "held" and preempted["absence_proved"] == 0
+                    assert preempted["released_at"] is None and not close._pending
+                    assert session.process.returncode is None
     asyncio.run(scenario())
 
 
