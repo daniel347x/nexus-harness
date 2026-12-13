@@ -385,13 +385,15 @@ def lapse_claims(store: Store, alive) -> list[str]:
 
 def snapshot(facts: dict) -> dict:
     """The facts a ring is decided on (§15.3): the socket's newest heading, the Result handle, a HALT, a PARTIAL, a
-    question, the card's state and Owed (and whether any of them could not be read); and (U04 §6.7) the program's open
-    waits: ``waits`` the ids with a typed identity (None: its coverage is not ok, or one has none) and ``open`` every
-    open id (what a stop records), each sorted or None."""
+    question, the card's state and Owed (each typed row's ``owed_id``, the prog_owed key its one writer stores, sorted)
+    (and whether any of them could not be read); and (U04 §6.7) the program's open waits: ``waits`` the ids with a typed
+    identity (None: its coverage is not ok, or one has none) and ``open`` every open id (what a stop records), each
+    sorted or None."""
     card = facts.get("card") or {}
     return {"kind": facts.get("kind"), "state": facts.get("state"), "result": facts.get("result"),
             "landed": facts.get("landed"), "heading": facts.get("heading"), "question": facts.get("question"),
-            "card_state": card.get("state"), "card_at": card.get("at"), "owed": sorted(card.get("owed") or []),
+            "card_state": card.get("state"), "card_at": card.get("at"),
+            "owed": sorted(item["owed_id"] for item in card.get("owed") or []),
             "unreadable": bool(facts.get("why")), "waits": _ids(facts.get("waits")), "open": _ids(facts.get("open"))}
 
 
@@ -487,7 +489,7 @@ def held(base: dict | None, now: dict) -> dict | None:
 #   id=engine-sb@facts_changed,
 #   slice_labels=opc-engine,opc-desk-delivery,
 #   kind=ast,
-#   comment=What changed between the facts a watch last held and now (§15.3; renamed from changes, spec VXED27 §19, so the engine has one changes, Meta's question): halt (U04 06TT8A §6.7: in identity mode, both readings carrying typed open waits, a new open wait joining, never a removal or a reorder; else today's rule: a first HALT, a changed question, or a HALT naming no question after a stop that was not one; never the card's time), partial, result (a finish the watch does not hold: a new Result handle, a new card Result part, or a second landing that moved the socket's marker line; the same finish read again, however its socket's landing reads now, is no news: finish), question (a question not held before; in identity mode a halted reading's question is its open wait, Program Core's canonical key, so it is told only as a halt and its raw text, a whitespace rewrite included, never rings: S3ICPQ A2), owed (an Owed entry not there before; an Owed that only shrank, as a relay's answer leaves it, is no news; on a stop on the same open waits or question, _same_stop, rows only reworded or removed restate it and are no news, while a net-new row, more rows than before, still rings, [ap:SXD4S0]), unreadable (doubt rings). A watch migrated from the bell holds only its old ring's kind: the same state now is no change.,
+#   comment=What changed between the facts a watch last held and now (§15.3; renamed from changes, spec VXED27 §19, so the engine has one changes, Meta's question): halt (U04 06TT8A §6.7: in identity mode, both readings carrying typed open waits, a new open wait joining, never a removal or a reorder; else today's rule: a first HALT, a changed question, or a HALT naming no question after a stop that was not one; never the card's time), partial, result (a finish the watch does not hold: a new Result handle, a new card Result part, or a second landing that moved the socket's marker line; the same finish read again, however its socket's landing reads now, is no news: finish), question (a question not held before; in identity mode a halted reading's question is its open wait, Program Core's canonical key, so it is told only as a halt and its raw text, a whitespace rewrite included, never rings: S3ICPQ A2), owed (an Owed row, by its owed_id, not there before; an Owed that only shrank, as a relay's answer leaves it, is no news; on a stop on the same open waits or question, _same_stop, rows only reworded or removed restate it and are no news, while a net-new row, more rows than before, still rings, [ap:SXD4S0]), unreadable (doubt rings). A watch migrated from the bell holds only its old ring's kind: the same state now is no change.,
 # ]
 def facts_changed(base: dict | None, now: dict) -> list[str]:
     """→ the changes that ring, in order (empty: nothing the facts hold changed)."""

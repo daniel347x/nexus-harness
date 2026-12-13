@@ -250,7 +250,7 @@ class World:
             f"  question: \"{f['question']}\"\n" if f["question"] else "")
         records.roots[self.program]["note"] = "" if self.full else QUICK.format(state=f["state"], more=more)
         card_ = {"result": {"state": f["card"]["state"], "at": f["card"]["at"], "text": ""},
-                 "owed": {"items": list(f["card"]["owed"])}}
+                 "owed": {"items": typed_owed(f["card"]["owed"])}}
         records.cards[self.program] = OSError(f["why"][0]) if f["why"] else self._publish(card_)
         if f["result"]:
             line, _, text = (f["heading"] or (f"0:## {f['landed']}" if f["landed"] in ("Result", "PARTIAL") else
@@ -262,7 +262,7 @@ class World:
 
     def _card(self, at, state, written, text, late, owed=()):
         node = f"card-{self.program}"
-        record = {"result": {"state": state, "at": written, "text": text}, "owed": {"items": list(owed)}}
+        record = {"result": {"state": state, "at": written, "text": text}, "owed": {"items": typed_owed(owed)}}
         self.feeds["journal"].append({"kind": "edit", "outcome": "accepted", "target": node, "parent": None,
                                       "ancestors": ["dock", self.root, node], "tags": ["prog-card"]})
         if late:
@@ -316,6 +316,13 @@ def session(sid, program, created, updated):
 
 def user(mid, at, stamp):
     return {"id": mid, "type": "user", "time": {"created": at * 1000}, "metadata": {"stamp": stamp} if stamp else {}}
+
+
+def typed_owed(rows) -> list[dict]:
+    """A card's Owed items as the store hands them over (``prog_owed`` rows, ``rules.card_records``): typed records.
+    A World names each row by its words, so its ``owed_id`` is that line and a reworded row is a new row."""
+    return [{"owed_id": line, "text": line, "owners": ["dan"], "action_kind": "action", "state": "open",
+             "urgency": "batch", "version": 1} for line in rows]
 
 
 def facts(*, state="working", result=None, landed=None, heading=None, owed=None, question=None, why=(),
@@ -1200,6 +1207,18 @@ def test_owed_reworded_or_shrunk_rests_on_the_same_open_waits(owed, back):
         run(sb, world.turn("waiting", state="running", card_state="running", card_at=T0 + 650), T0 + 650)
     run(sb, world.turn("done", state="halted", card_state="halted", owed=owed, card_at=T0 + 701), T0 + 700)
     assert [r["kind"] for r in world.rings] == ["halt"]
+
+
+def test_typed_owed_items_are_held_and_compared_by_owed_id():
+    """Ticket [ap:P27F2O]: a card's Owed items are typed records, and sorting or hashing the records themselves raised
+    on every pass, so the watch decided nothing. The snapshot keeps each row's ``owed_id`` (the prog_owed key its one
+    writer stores), sorted; a net-new id rings, the same rows reworded do not."""
+    choose = {"owed_id": "b2", "text": "Dan: choose", "owners": ["dan"], "action_kind": "decision", "state": "open"}
+    review = {"owed_id": "a1", "text": "Dan: review", "owners": ["dan"], "action_kind": "review", "state": "open"}
+    two = W.snapshot(facts(owed=[choose, review]))
+    assert two["owed"] == ["a1", "b2"]
+    assert W.facts_changed(W.snapshot(facts(owed=[choose])), two) == ["owed"]
+    assert W.facts_changed(two, W.snapshot(facts(owed=[{**choose, "text": "Dan: choose one"}, review]))) == []
 
 
 @pytest.mark.parametrize("phase, changes, rings", [
