@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Prove the GPT writing rule and reminder on the wire, without a real model call."""
+"""Prove the GPT writing rule, reminder and medium verbosity on the wire, without a real model call."""
 
 import argparse
 import base64
@@ -27,6 +27,9 @@ PLUGIN_CONFIG = (PROMPT_RULES, REPO / "config/models.json")
 HOST = "127.0.0.1"
 MODEL = "gpt-6.1-sol"
 PROMPT = "Reply with the single word ok."
+# readable-prose's applyGptVerbosity sets this on GPT primary requests; without the plugin OpenCode's own verbosity
+# plugin sends "low" (core/src/plugin/verbosity.ts), so "low" on the wire means the plugin's setting was lost.
+VERBOSITY = "medium"
 
 
 class ProbeError(RuntimeError):
@@ -74,7 +77,7 @@ def message_texts(item):
 
 
 def check_body(body, rule, reminder):
-    """Return the rule's wire location; fail if either exact text is missing."""
+    """Return the rule's wire location; fail if either exact text or the plugin's medium verbosity is missing."""
     items = body.get("input") if isinstance(body, dict) else None
     if not isinstance(items, list):
         raise ProbeError("the Responses body did not contain an input list")
@@ -96,6 +99,10 @@ def check_body(body, rule, reminder):
         raise ProbeError("the probe prompt was missing from the last user message")
     if len(users) < 2 or users[-2] != users[-1] - 1 or message_texts(items[users[-2]]) != [reminder]:
         raise ProbeError("the exact reminder was missing as a separate user message immediately before the prompt")
+    text = body.get("text")
+    verbosity = text.get("verbosity") if isinstance(text, dict) else None
+    if verbosity != VERBOSITY:
+        raise ProbeError(f"the request's text.verbosity was {verbosity!r}, not readable-prose's {VERBOSITY!r}")
     return location
 
 
@@ -234,7 +241,7 @@ def capture_turn(root, args, capture):
 #   id=oc-prose-probe@main,
 #   slice_labels=opc-basic,opc-proxy-plugins,
 #   kind=ast,
-#   comment=Runs a throwaway OpenCode GPT turn into a loopback recorder, reading the rule and reminder from config/prompt_rules.json, and checks both supported wire locations for that rule and the late user reminder without using the live service or any login.,
+#   comment=Runs a throwaway OpenCode GPT turn into a loopback recorder, reading the rule and reminder from config/prompt_rules.json, and checks both supported wire locations for that rule, the late user reminder and readable-prose's medium text.verbosity without using the live service or any login.,
 # ]
 def main():
     """Report one pass or failure line and clean up unless captures were requested."""
@@ -265,7 +272,8 @@ def main():
                 location = check_body(body, rule, reminder)
             finally:
                 capture.shutdown()
-        result = f"PASS: OpenCode {version} sent the full rule in {location} and the separate reminder immediately before the prompt."
+        result = (f"PASS: OpenCode {version} sent the full rule in {location}, the separate reminder immediately before "
+                  f"the prompt, and text.verbosity {VERBOSITY}.")
         code = 0
     except (ProbeError, OSError, HTTPException, ValueError, KeyError, KeyboardInterrupt) as exc:
         reason = " ".join(str(exc).splitlines()) or "interrupted"
