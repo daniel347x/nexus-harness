@@ -1843,10 +1843,10 @@ def _ladder_rungs(ladder_id, args):
 #   id=oc-room@allocator_sub,
 #   slice_labels=opc-allocator,opc-room-api,opc-mail,
 #   kind=ast,
-#   comment=Route allocator subcommands through Room and Allocator without discarding error envelopes; queue, holds, directive, actuation and replay projections preserve stale refusals. Directive and mirror previews check Store reader floors before domain SQL; directive commit hashes pure caller deltas into deterministic IDs, pre-flights the Conductor, previews only on the read-only store before any writable context or Allocator construction, and otherwise commits policy plus the effective directive, seat rungs, Mail and actuation atomically.,
+#   comment=Route allocator subcommands through Room and Allocator without discarding error envelopes; queue, holds, directive, actuation and replay projections preserve stale refusals. Holds check always reads active holds and refuses --all. Directive and mirror previews check Store reader floors before domain SQL; directive commit hashes pure caller deltas into deterministic IDs, pre-flights the Conductor, previews only on the read-only store before any writable context or Allocator construction, and otherwise commits policy plus the effective directive, seat rungs, Mail and actuation atomically.,
 # ]
 def _allocator_sub(room, args, target):
-    """Preserve reader errors and fence direct previews/mirrors; directive previews stay outside the writer context."""
+    """Preserve reader errors, check only active holds, and keep directive previews outside the writer context."""
     action, entity = args.get("program") or None, args.get("sub")
     limit = args.get("limit")
     if target == "queue":
@@ -1886,7 +1886,10 @@ def _allocator_sub(room, args, target):
         raise ValueError("expected allocator queue list|get|set|remove")
     if target == "holds":
         if action in (None, "list", "get", "check"):
-            answer = room.allocator_holds(program=entity, active_only=not bool(args.get("all")))
+            if action == "check" and args.get("all"):
+                raise ValueError("--all is not valid with allocator holds check")
+            answer = room.allocator_holds(
+                program=entity, active_only=True if action == "check" else not bool(args.get("all")))
             if answer.get("error") or not answer.get("ok"):
                 return answer
             if action == "check":
