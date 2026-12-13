@@ -824,9 +824,9 @@ def check_up07(rep: Report, spec: Spec, src: SourceTree) -> None:
 
 def check_up08(rep: Report, src: SourceTree) -> None:
     c = rep.check(
-        "UP-08", "SOURCE", "newest instruction state inherited; current request/tool/agent assembly retained",
-        "U core/src/session.ts fork inheritance, projector instruction initialization, instruction-state.ts initial, "
-        "model-request.ts baseTranscript/current assembly",
+        "UP-08", "SOURCE", "the parent's instruction state inherited; current request/tool/agent assembly retained",
+        "U core/src/session.ts fork inheritance, projector instruction initialization, instruction-state.ts initial "
+        "(2.5.1: at/initialize), model-request.ts baseTranscript/current assembly",
         "core/src/session.ts fork; core/src/session/projector.ts projectFork; "
         "core/src/session/instruction-state.ts initial; core/src/session/model-request.ts baseTranscript",
         "the inherited instruction snapshot or the current request assembly changed — review rather than "
@@ -839,11 +839,37 @@ def check_up08(rep: Report, src: SourceTree) -> None:
         "instructionEntries: InstructionEntry.snapshot(db, parent.id)",
         "...inherited",
     ))
-    src.need_block(c, "core/src/session/projector.ts",
-                   'const projectFork = Effect.fn("SessionProjector.projectFork")', (
+    # Through 2.4.5 the fork's baseline is the parent's current state. 2.5.1 starts it from the parent's state as of the
+    # copied history (its baseline plus the update notices through the last copied message), so the fork's prompt is
+    # the parent's and reuses its cache; where that state is gone (before the parent's last compaction) the newest
+    # values are the baseline, as before. Either way it is the parent's state, never a rebuilt prompt, and the fork's
+    # first step admits whatever changed on disk since (InstructionState.prepare, runner/llm.ts).
+    fork = src.need_block(c, "core/src/session/projector.ts",
+                          'const projectFork = Effect.fn("SessionProjector.projectFork")', (
         "InstructionEntry.initialize(db, event.data.sessionID",
-        "InstructionState.initialize(db, event.data.sessionID, event.durable.seq, event.data.instructions)",
+        ("InstructionState.initialize(db, event.data.sessionID, event.durable.seq, event.data.instructions)",
+         "InstructionState.at(db, event.data.parentID, copiedSeq)"),
     ))
+    if fork is not None and "InstructionState.at(db, event.data.parentID, copiedSeq)" in fork:
+        need_match(c, fork, "core/src/session/projector.ts projectFork instruction state",
+                   r"const epoch = copiedSeq === undefined \? undefined : "
+                   r"yield\* InstructionState\.at\(db, event\.data\.parentID, copiedSeq\)\s*"
+                   r"yield\* epoch\s*\?\s*InstructionState\.initialize\(db, event\.data\.sessionID, epoch\.epochStart, "
+                   r"epoch\.initial, epoch\)\s*"
+                   r":\s*InstructionState\.initialize\(\s*db,\s*event\.data\.sessionID,\s*[^\n]*\bevent\.durable\.seq\b"
+                   r"[^\n]*\n\s*event\.data\.instructions,?\s*\)",
+                   "the fork must start from the parent's instruction state at its copied history, else the newest values")
+        src.need_block(c, "core/src/session/instruction-state.ts", 'export const at = Effect.fn("InstructionState.at")', (
+            "const epoch = { epochStart: state.epoch_start, initial: state.initial_values }",
+            "if (seq >= state.through_seq) return { ...epoch, throughSeq: state.through_seq, current: state.current_values }",
+            "sql`json_extract(${SessionMessageTable.data}, '$.metadata.notice') = 'instructions'`",
+            "Instructions.applyHashDelta(values, delta.value), state.initial_values",
+        ))
+        src.need_block(c, "core/src/session/instruction-state.ts",
+                       'export const initialize = Effect.fn("InstructionState.initialize")', (
+            "through_seq: folded?.throughSeq ?? seq,", "initial_values: values,",
+            "current_values: folded?.current ?? values,",
+        ), body_marker=") {")
     src.need_block(c, "core/src/session/instruction-state.ts",
                    'export const initial = Effect.fn("InstructionState.initial")', (
         "Instructions.renderInitial(instructions, dereference(state.initial_values, blobs))",
@@ -855,10 +881,11 @@ def check_up08(rep: Report, src: SourceTree) -> None:
         "SessionSystemPrompt.make(input.tools.definitions.map((tool) => tool.name))",
         "Instructions.join(input.initial)",
     ), body_marker="}) => {")
-    # 2.3 converts each stored message on its own so hooks can read its metadata; the conversion is the same.
+    # 2.3 converts each stored message on its own so hooks can read its metadata; the conversion is the same. 2.5.1
+    # renames the native-id key providerMetadataKey → metadataKey.
     need_match(c, transcript, request + ": baseTranscript messages",
                r"messages: (?:toLLMMessages\(input\.messages, |input\.messages\.flatMap\(\(message\) =>\s*"
-               r"toLLMMessages\(\[message\], )input\.model\.ref, providerMetadataKey\)",
+               r"toLLMMessages\(\[message\], )input\.model\.ref, (?:providerMetadataKey|metadataKey)\)",
                "the transcript's messages are no longer the stored messages through toLLMMessages")
     assembly = src.need_window(c, request, "const affinity = SessionAffinity.get(session)", "const request = {", (
         'hooks.trigger("session", "model.request"',
@@ -872,9 +899,11 @@ def check_up08(rep: Report, src: SourceTree) -> None:
 # ───────────────────────────── UP-09: cache affinity in the request path ─────────────────────────────
 
 # Where SessionModelRequest.prepare reads the model's base URL for the model.request hook: the route's endpoint through
-# 2.4.2; from 2.4.5 ProviderShared.baseURL, the API record's base URL when it is a string (a configured one is).
+# 2.4.2; from 2.4.5 ProviderShared.baseURL, the API record's base URL when it is a string (a configured one is); from
+# 2.5.1 the model's API view, whose baseURL is that same string, read when the model is made (ai/src/api-internal.ts).
 BASE_URL_READS = ("const baseURL = base.model.route.endpoint.baseURL",
-                  "const baseURL = ProviderShared.baseURL(base.model)")
+                  "const baseURL = ProviderShared.baseURL(base.model)",
+                  "const baseURL = base.model.api.baseURL")
 
 
 def check_up09(rep: Report, src: SourceTree) -> None:
@@ -895,7 +924,8 @@ def check_up09(rep: Report, src: SourceTree) -> None:
     src.need_order(c, request, 'Effect.fn("SessionModelRequest.prepare")',
                    "const affinity = SessionAffinity.get(session)",
                    "the request affinity/headers must be built inside SessionModelRequest.prepare")
-    # 2.4.5 moves the headers under `http` and reads the base URL through ProviderShared; the region is the same.
+    # 2.4.5 moves the headers under `http` and reads the base URL through ProviderShared (2.5.1: the model's API view);
+    # the region is the same.
     region = src.need_window(c, request, "const affinity = SessionAffinity.get(session)", BASE_URL_READS, (
         "const affinity = SessionAffinity.get(session)",
         '"x-opencode-session-id": session.id',
@@ -989,7 +1019,7 @@ def check_up10(rep: Report, spec: Spec, src: SourceTree) -> None:
 #   id=opc-stream@check_up16,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Observation SOURCE guard follows typed native step/tool/execution identities and clocks through the step's stream publisher (publish-llm-event, renamed publish-stream-event in 2.4.5) and public scoped subscription, the parser and publisher sharing one native-id key, plus the metadata-only no-HTTP-bridge predicate; review only, never a runtime gate.,
+#   comment=Observation SOURCE guard follows typed native step/tool/execution identities and clocks through the step's stream publisher (publish-llm-event, renamed publish-stream-event in 2.4.5) and public scoped subscription, the parser and publisher sharing one native-id key (the provider events' providerMetadata field, named native from 2.5.1), plus the metadata-only no-HTTP-bridge predicate; review only, never a runtime gate.,
 # ]
 def check_up16(rep: Report, src: SourceTree) -> None:
     """Check the actual observation consumer chain, including execution-end resolution (OS-05)."""
@@ -1059,12 +1089,16 @@ def check_up16(rep: Report, src: SourceTree) -> None:
     src.need_window(c, publisher, "const streamed =", "const native =", ("bus.publish(SessionEvent.Step.Streamed, {", "assistantMessageID: yield* startAssistant(),", "sessionID: input.sessionID,"))
     src.need_window(c, publisher, "const publishStepFailure =", "const failUnsettledTools =", ("bus.publish(SessionEvent.Step.Failed, {", "assistantMessageID,", "sessionID: input.sessionID,", "native: stepSettlement?.native,"))
     src.need_window(c, publisher, "const startToolInput =", "const endToolInput =", ("bus.publish(SessionEvent.Tool.Input.Started, {", "assistantMessageID,", "id: event.id,"))
-    src.need_window(c, publisher, 'case "tool-call": {', 'case "tool-result": {', ("bus.publish(SessionEvent.Tool.Called, {", "id: event.id,", "native: native(event.providerMetadata),"))
-    src.need_window(c, publisher, 'case "reasoning-start":', 'case "reasoning-delta":', ("bus.publish(SessionEvent.Reasoning.Started, {", "native: native(event.providerMetadata),"))
+    # 2.5.1 renames the provider events' `providerMetadata` field `native` (and the key `metadataKey`); the published
+    # SessionEvent fields are unchanged. One shape per file: the field the events carry is the one read.
+    renamed = "const native = (metadata: NativeMetadata | undefined) => metadata?.[input.metadataKey]"
+    carried = "native(event.native)" if renamed in (src.read(publisher) or "") else "native(event.providerMetadata)"
+    src.need_window(c, publisher, 'case "tool-call": {', 'case "tool-result": {', ("bus.publish(SessionEvent.Tool.Called, {", "id: event.id,", f"native: {carried},"))
+    src.need_window(c, publisher, 'case "reasoning-start":', 'case "reasoning-delta":', ("bus.publish(SessionEvent.Reasoning.Started, {", f"native: {carried},"))
     # Text.Ended and Reasoning.Ended share one fragment publisher.
     src.need_window(c, publisher, "const contentFragments = (", "const text = contentFragments(", ("bus.publish(events.Ended, {", "assistantMessageID: yield* currentAssistantMessageID(),", "native,"))
     src.need_in(c, publisher, (
-        "const native = (metadata: ProviderMetadata | undefined) => metadata?.[input.providerMetadataKey]",
+        ("const native = (metadata: ProviderMetadata | undefined) => metadata?.[input.providerMetadataKey]", renamed),
         # 2.4.5 passes a third argument, a callback that mirrors each published text delta into its live view.
         ('const text = contentFragments("text", SessionEvent.Text)',
          'const text = contentFragments("text", SessionEvent.Text, '),
@@ -1082,24 +1116,34 @@ def check_up16(rep: Report, src: SourceTree) -> None:
     src.need_block(c, "schema/src/session-message.ts", "export const Assistant = Schema.Struct({", ("streamed: DateTimeUtcFromMillis.pipe(optional),", "native: Native.pipe(optional),"))
     responses = "ai/src/protocols/open-responses.ts"
     src.need_window(c, responses, "const reasoningMetadata =", "// Responses APIs normally", ("itemId: item.id",))
+    keyed = src.need_window(c, responses, "export const metadataKey = (", "export type StepResult =", (
+        ('model.route.providerMetadataKey ?? "openresponses"', 'Api.record(model.api).metadataKey ?? "openresponses"',
+         'model.api.metadataKey ?? "openresponses"'),
+        ("[state.providerMetadataKey]: metadata,", "[state.metadataKey]: metadata,")))
+    # 2.5.1 builds the tool call's native ids with nativeMetadata (that keyed record) and carries them as `native`.
+    native_field = "native: metadata," if keyed is not None and "[state.metadataKey]: metadata," in keyed \
+        else "providerMetadata: metadata,"
     src.need_window(c, responses, 'if ((item.type !== "function_call" && item.type !== "custom_tool_call") || !item.call_id)',
                     "const onReasoningSummaryPartAdded", (
-        "OpenAIFreeform.metadata(item.id, custom)", "id: item.call_id,", "providerMetadata: metadata,"))
+        "OpenAIFreeform.metadata(item.id, custom)", "id: item.call_id,", native_field))
     src.need_in(c, "ai/src/protocols/openai-freeform.ts", (
         "export const metadata = (itemId: string, custom: boolean) => (custom ? { itemId, custom: true } : { itemId })",))
     src.need_window(c, responses, ("LLMEvent.toolInputStart({", "StreamEvent.toolInputStart({"), "}),",
                     ("id: item.call_id,",))
-    keyed = src.need_window(c, responses, "export const metadataKey = (", "export type StepResult =", (
-        ('model.route.providerMetadataKey ?? "openresponses"', 'Api.record(model.api).metadataKey ?? "openresponses"'),
-        "[state.providerMetadataKey]: metadata,"))
-    if keyed is not None and "Api.record(model.api).metadataKey" in keyed:
+    if keyed is not None and re.search(r"(?:Api\.record\(model\.api\)|\bmodel\.api)\.metadataKey", keyed):
         # 2.4.5 keys native ids by the model API's metadataKey (the OpenAI route no longer names "openai" itself): a
-        # provider binding defaults it to the provider id, and the step's publisher reads them under that same key.
+        # provider binding defaults it to the provider id, and the step's publisher reads them under that same key
+        # (2.5.1 reads it from the model's API view and names the key metadataKey).
         src.need_in(c, "ai/src/provider.ts", ("metadataKey: api.metadataKey ?? input.metadataKey ?? input.id",))
-        src.need_in(c, step, (
-            "const providerMetadataKey = Api.record(input.model.model.api).metadataKey ?? input.model.model.provider",))
-        src.need_window(c, step, ("const publisher = createStreamEventPublisher(bus, {",
-                                  "const publisher = createLLMEventPublisher(bus, {"), "})", ("providerMetadataKey,",))
+        src.need_in(c, step, ((
+            "const providerMetadataKey = Api.record(input.model.model.api).metadataKey ?? input.model.model.provider",
+            "const metadataKey = input.model.model.api.metadataKey ?? input.model.model.provider"),))
+        key = "metadataKey" if "const metadataKey = input.model.model.api.metadataKey" in (src.read(step) or "") \
+            else "providerMetadataKey"
+        options = src.need_window(c, step, ("const publisher = createStreamEventPublisher(bus, {",
+                                            "const publisher = createLLMEventPublisher(bus, {"), "})", ())
+        need_match(c, options, step + ": stream publisher options", rf"\n[ \t]*{key},",
+                   f"the step's publisher must read native ids under the key the parser writes (`{key},`)")
     src.need_window(c, responses, "const onResponseFinish =", "/** Error code and message", ("responseId: event.response.id,",))
 
     src.need_in(c, "plugin/src/promise/event.ts", (
@@ -1114,8 +1158,9 @@ def check_up16(rep: Report, src: SourceTree) -> None:
         "options,"))
     src.need_in(c, "plugin/src/promise/adapter.ts", ("const encodeOpenCodeEvent = Schema.encodeUnknownEffect(OpenCodeEvent)",))
     src.need_in(c, "schema/src/event-manifest.ts", ("const coreDefinitions = Event.inventory(...SessionEvent.Definitions)", "Server.has(event.type)"))
-    # An unfiltered subscription (the usage tap passes no types) is every server-manifest and rpc event.
-    src.need_window(c, "core/src/plugin/host.ts", "    event: {", "    experimental: {", (
+    # An unfiltered subscription (the usage tap passes no types) is every server-manifest and rpc event. 2.5.1 builds
+    # `event` (and `storage`) per plugin, after the shared context, so its region ends at `storage`.
+    src.need_window(c, "core/src/plugin/host.ts", "    event: {", ("    experimental: {", "    storage: storage(kv, pluginID),"), (
         "if (!input?.types?.length) return bus.subscribe().pipe(Stream.filter(isPublicEvent))",))
     src.need_in(c, "core/src/plugin/host.ts", (
         "const isPublicEvent = (event: Event.Payload): event is EventManifest.ServerEvent | RpcEvent =>\n"
@@ -1210,11 +1255,13 @@ def check_up12(rep: Report, src: SourceTree) -> None:
     src.need_block(c, "ai/src/effort-updates.ts", "export const stripEffortUpdates = (", (
         "effortUpdate(message) === undefined",
     ))
-    # The model's support decides whether markers survive: its route's through 2.4.2, its API protocol's from 2.4.5.
+    # The model's support decides whether markers survive: its route's through 2.4.2, its API protocol's from 2.4.5
+    # (2.5.1 reaches the API record behind the model's view through `internal`).
     src.need_window(c, "ai/src/effort-updates.ts", "export const applyEffortUpdates = (",
                     "export const resolveEffortUpdates", ((
         "request.model.route.supportsEffortUpdates?.(request) ? request : stripEffortUpdates(request)",
         "Api.record(request.model.api).protocol.supportsEffortUpdates?.(request) ? request : stripEffortUpdates(request)",
+        "internal(request.model.api).protocol.supportsEffortUpdates?.(request) ? request : stripEffortUpdates(request)",
     ),))
     src.need_block(c, "ai/src/effort-updates.ts", "export const resolveEffortUpdates = (", (
         "if (updates.at(-1)?.effort !== current) return { request: stripEffortUpdates(request), effort: current }",
@@ -1225,14 +1272,22 @@ def check_up12(rep: Report, src: SourceTree) -> None:
         "applyEffortUpdates(",
     ))
     # The body is compiled from the prepared request: the route's body through 2.4.2; from 2.4.5 the model API's
-    # protocol body, after resolveModel has read the base URL.
+    # protocol body, after resolveModel has read the base URL (2.5.1 reads it when the model is made, so compile only
+    # requires one, and reaches the API record through `internal`).
     compiled = src.need_block(c, "ai/src/route/client.ts", 'const compile = Effect.fn("LLM.compile")', ((
-        "const resolved = prepareRequest(request)", "const resolved = prepareRequest(yield* resolveModel(request))"),
+        "const resolved = prepareRequest(request)", "const resolved = prepareRequest(yield* resolveModel(request))",
+        "const resolved = prepareRequest(yield* requireBaseURL(request))"),
     ))
     need_match(c, compiled, "ai/src/route/client.ts: compile body",
                r"(?:route\.body\.from\(resolved\)"
-               r"|const api = Api\.record\(resolved\.model\.api\)\s*const body = yield\* api\.protocol\.body\.from\(resolved\))",
+               r"|const api = (?:Api\.record|internal)\(resolved\.model\.api\)\s*"
+               r"const body = yield\* api\.protocol\.body\.from\(resolved\))",
                "the request body must be compiled from the prepared (effort-filtered) request")
+    if compiled is not None and "requireBaseURL(request)" in compiled:
+        # The request reaches prepareRequest unchanged: requireBaseURL passes it through or fails, nothing else.
+        src.need_window(c, "ai/src/route/client.ts", "const requireBaseURL = (request: LLMRequest)",
+                        "/** Where a model whose base URL is read sends its requests. */", (
+            "request.model.api.baseURL !== undefined", "? Effect.succeed(request)",))
     # Context management turns updates off. Request options travel as `providerOptions` through 2.4.2 and as `native`
     # from 2.4.5: the protocol must read the carrier the session request fills, or the option would go unseen.
     session_request = src.read("core/src/session/model-request.ts") or ""
@@ -1263,10 +1318,18 @@ def check_up12(rep: Report, src: SourceTree) -> None:
         "from: fromRequest",
         "supportsEffortUpdates,",
     ))
-    src.need_block(c, "ai/src/protocols/open-responses.ts", "export const ConfigurationUpdate = Schema.Struct({", (
-        'type: Schema.Literal("configuration_update")',
-        "reasoning: Schema.Struct({ effort: OpenResponsesOptions.ReasoningEffort })",
-    ))
+    # The configuration_update item's wire shape: a schema through 2.4.5, a plain input type from 2.5.1 (the item
+    # lowerMessages pushes is checked below either way).
+    if "export type ConfigurationUpdate = {" in (src.read("ai/src/protocols/open-responses.ts") or ""):
+        src.need_block(c, "ai/src/protocols/open-responses.ts", "export type ConfigurationUpdate = {", (
+            'readonly type: "configuration_update"',
+            "readonly reasoning: { readonly effort: OpenResponsesOptions.ReasoningEffort }",
+        ))
+    else:
+        src.need_block(c, "ai/src/protocols/open-responses.ts", "export const ConfigurationUpdate = Schema.Struct({", (
+            'type: Schema.Literal("configuration_update")',
+            "reasoning: Schema.Struct({ effort: OpenResponsesOptions.ReasoningEffort })",
+        ))
     src.need_in(c, "ai/src/protocols/open-responses.ts", ('const DEFAULT_EFFORT = "medium"',))
     src.need_block(c, "ai/src/protocols/open-responses.ts", "const lowerMessages = Effect.fnUntraced", (
         'input.push({ type: "configuration_update", reasoning: { effort: update.effort ?? DEFAULT_EFFORT } })',
@@ -1372,7 +1435,7 @@ def check_up13(rep: Report, spec: Spec, src: SourceTree) -> None:
 #   id=oc-upgrade@check_up14,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Checks hooked input in direct execution and in Code Mode with or without its job callback, the after hook's error and result reaching the caller, plus MCP fetch and the one same-call replay after a session expiry. H4 binds the registered location-scoped bodyless connect route to its service handler.,
+#   comment=Checks the before hook's call ids and mutable input (inline, or 2.5.1's shared hookEvent), hooked input in direct execution and in Code Mode with or without its job callback, the after hook's error and result reaching the caller, plus MCP fetch and the one same-call replay after a session expiry. H4 binds the registered location-scoped bodyless connect route to its service handler.,
 # ]
 def check_up14(rep: Report, src: SourceTree) -> None:
     """Guard Workflowy key carriage and H4's actual registered connect route on current OpenCode.
@@ -1402,13 +1465,28 @@ def check_up14(rep: Report, src: SourceTree) -> None:
         "readonly sessionID: Session.ID", "readonly messageID: SessionMessage.ID", "readonly id: Tool.CallID",
         'readonly status: "completed"', 'readonly status: "error"', "error: Tool.Error",
     ))
-    src.need_window(c, "core/src/tool.ts", "const beforeExecute =", "const executeTool =", (
-        'hooks.trigger("tool", "execute.before", {', "messageID: context.messageID", "id: context.id", "input,",
-    ))
-    code_mode = src.need_window(c, "core/src/tool.ts", "const event = yield* beforeExecute(input.call.name",
-                                "const tool = direct.get(name)", (
-        "input.call.input, context)", "event.tool",
-    ))
+    tool_text = src.read("core/src/tool.ts") or ""
+    shared_event = 'hooks.trigger("tool", "execute.before", hookEvent(name, info, input, context))'
+    if shared_event in tool_text:
+        # 2.5.1 builds the before and after hooks' common fields in one hookEvent; the before hook still gets the
+        # call's message and call ids and the input it may rewrite.
+        src.need_window(c, "core/src/tool.ts", "const hookEvent = (", "const beforeExecute =", (
+            "sessionID: context.sessionID", "messageID: context.messageID", "id: context.id", "input,",
+        ))
+        src.need_window(c, "core/src/tool.ts", "const beforeExecute =", "const executeTool =", (shared_event,))
+    else:
+        src.need_window(c, "core/src/tool.ts", "const beforeExecute =", "const executeTool =", (
+            'hooks.trigger("tool", "execute.before", {', "messageID: context.messageID", "id: context.id", "input,",
+        ))
+    # The model's call reaches the hook with the call's input and context (2.5.1 writes the call over several lines and
+    # marks a call to a tool offered only inside Code Mode as a Code Mode call; its ids are the same).
+    code_mode = src.need_window(c, "core/src/tool.ts", (
+        "const event = yield* beforeExecute(input.call.name", "const initialCodemode ="),
+        "const tool = direct.get(name)", ("event.tool",))
+    need_match(c, code_mode, "core/src/tool.ts: the model's call to the before hook",
+               r"const event = yield\* beforeExecute\(\s*input\.call\.name,\s*(?:initial,\s*)?input\.call\.input,\s*"
+               r"(?:context|initialCodemode \? \{ \.\.\.context, codemode: true \} : context),?\s*\)",
+               "the before hook must receive the model's call input with the call's own context")
     need_match(c, code_mode, "core/src/tool.ts: Code Mode input consumer",
                r'(?m)(?:^[ \t]*if \(name === "execute" && codeModeTool\)\s*(?:'
                r"return yield\* executeTool\(codeModeTool, name, event\.input, context\)"
@@ -1424,7 +1502,10 @@ def check_up14(rep: Report, src: SourceTree) -> None:
                r"return yield\* background\s*\?\s*background\(context, run[,)][^\n]*\n\s*:\s*run\(context\)"
                # 2.4.5: every path (no job, a found tool's job, an execute program's job) still runs `run`, which
                # executes the hook's event.input; the execute program's options are decoded from that same input.
+               # 2.4.6/2.5.1 first refuse the call while a planned handoff is saving scripts (an error, nothing run).
                r'|^[ \t]*if \(codemode && \(name === "execute" \|\| found\)\) \{[^\n]*\n(?:[ \t]*//[^\n]*\n)*'
+               r"(?:[ \t]*if \(mode\.full && handoff\.active\(\)\)\s*return yield\* new Tool\.Error\(\{[^{}]*\}\)\n"
+               r"(?:[ \t]*//[^\n]*\n)*)?"
                r"[ \t]*const run = \(ctx: Tool\.Context\) =>\s*\(found\s*"
                r"\? executeTool\(found\.registration, found\.id, event\.input, [^\n]*\n\s*"
                r": executeTool\(codemode\.tool, name, event\.input, ctx, reachable\)\s*"
@@ -1731,9 +1812,16 @@ def check_chatgpt_readiness(rep: Report, src: SourceTree) -> None:
         'const current = yield* providers.snapshot()', 'if (input !== current)',
         'state.invalidate()', 'all.filter((model) => model.enabled)',
     ))
-    src.need_block(c, 'core/src/integration.ts', 'list: Effect.fn("Integration.list")', (
-        'yield* credentials.all()', 'resolveConnections(entry, saved.get(entry.ref.id) ?? [])',
+    listed = src.need_block(c, 'core/src/integration.ts', 'list: Effect.fn("Integration.list")', (
+        'yield* credentials.all()',
     ))
+    # Each integration's connections are its own saved credentials, read fresh. 2.5.1 adds a third argument: the
+    # credentials of a shared sign-in (a configured OIDC identity, ConfigIdentityPlugin) its methods offer, listed first.
+    need_match(c, listed, 'core/src/integration.ts Integration.list',
+               r'resolveConnections\(\s*entry,\s*saved\.get\(entry\.ref\.id\) \?\? \[\]\s*'
+               r'(?:,\s*sharedSignIns\(entry\)\.map\(\(identity\) => \(\{ identity, saved: '
+               r'saved\.get\(identity\.integrationID\) \?\? \[\] \}\)\),?\s*)?\)',
+               "the catalog's connections must be each integration's freshly read saved credentials")
 
 
 # ───────────────────────────── UP-19: the shell env names, advisory ─────────────────────────────
@@ -1860,7 +1948,7 @@ def check_restart_continuity(rep: Report, src: SourceTree) -> None:
 #   id=opc@upgrade-strand-sources,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=WR-02 SOURCE guard for the strand sweep: a cancelled job's settle still never persists its row (the live list says cancelled while the row stays running), restart recovery still holds the shell notice with resume false in the inbox, and the notice text and inbox table keep the shape oc_strands parses (the 2.3 shell tag or the 2.4 background-result wrapper). OpenCode 2.3 delivers a reload's shell notices itself; a restart without a PTY handoff still holds them.,
+#   comment=WR-02 SOURCE guard for the strand sweep: a cancelled job's settle still never persists its row (the live list says cancelled while the row stays running), restart recovery still holds the shell notice with resume false in the inbox (2.5.1 lets only a Code Mode notice pass its own resume; the shell path passes none), and the notice text and inbox table keep the shape oc_strands parses (the 2.3 shell tag or the 2.4 background-result wrapper). OpenCode 2.3 delivers a reload's shell notices itself; a restart without a PTY handoff still holds them.,
 # ]
 def check_strand_sources(rep: Report, src: SourceTree) -> None:
     """Qualify the two records oc_strands reads and the gap it covers; static evidence, not a binary proof."""
@@ -1891,9 +1979,16 @@ def check_strand_sources(rep: Report, src: SourceTree) -> None:
             r'return `<background-result ${attributes}>\n${body}\n</background-result>`',))
     src.need_in(c, 'core/src/session/execution/restart.ts', ('"Command cancelled because the server restarted"',))
     held, locus = src.window('core/src/session/execution/restart.ts', 'const recoverToolJob', 'const recoverSubagent')
+    # 2.5.1 lets a Code Mode job's interruption notice pass its own inbox and resume flag; every other tool job's notice
+    # still defaults to held, and the shell recovery passes no override.
     need_match(c, held, locus or 'core/src/session/execution/restart.ts',
-               r'sessions\s*\.synthetic\(\{.*?resume: false.*?jobs\.completeBackground\(background\.notificationID\)',
+               r'(?:\(notice\?\.notices \?\? sessions\)|sessions)\s*\.synthetic\(\{.*?'
+               r'resume: (?:false|notice\?\.resume \?\? false),.*?jobs\.completeBackground\(background\.notificationID\)',
                'a restart notice for a tool job must still be held (resume: false) and its row consumed')
+    if held is not None and 'notice?.resume ?? false' in held:
+        src.need_window(c, 'core/src/session/execution/restart.ts', 'const recoverShellJob = Effect.fnUntraced(function* (',
+                        'yield* ShellTool.reattach({', (
+            'return yield* recoverToolJob(background, recovery)\n',))
     src.need_in(c, 'core/src/session/sql.ts', ('"session_inbox"', 'payload: text({ mode: "json" })'))
 
 

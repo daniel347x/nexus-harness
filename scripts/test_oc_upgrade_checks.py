@@ -20,6 +20,10 @@ Evidence classes:
     there (regen_upgrade_fixture.py --out, its manifest removed): 2.4.5 renamed the stream publisher, moved the
     request's headers and options under `http`/`native`, and rewrote Code Mode, the after hook, MCP recovery, the
     location list, resume and the shell handoff. Laid over the candidate fixture it passes; each mutation fails its group.
+  · scripts/fixtures/upgrade_source/overlay-v2.5.1/ is the same for v2.5.1: a fork starts from the parent's instruction
+    state at its copied history, the model's API is a view (`api.baseURL`, `internal(...)`), provider events carry
+    `native`, the before hook's fields come from one hookEvent, Code Mode refuses a call during a planned handoff, a
+    shared sign-in's credentials join the catalog, and a Code Mode notice may pass its own resume.
   · No test fetches, installs, upgrades, restarts or launches anything. The bash tests use a throwaway HOME with a
     fake candidate clone and a git stub that logs and FAILS if it is called at all: a complete clone must need no
     acquisition, and a clone missing packages/ai/src must fail honestly instead of being checked partially.
@@ -47,11 +51,12 @@ REPO = Path(__file__).resolve().parents[1]
 FIXTURE = REPO / "scripts" / "fixtures" / "upgrade_source" / "candidate"
 OVERLAY_2_3 = REPO / "scripts" / "fixtures" / "upgrade_source" / "overlay-v2.3.0"
 OVERLAY_2_4_5 = REPO / "scripts" / "fixtures" / "upgrade_source" / "overlay-v2.4.5"
+OVERLAY_2_5_1 = REPO / "scripts" / "fixtures" / "upgrade_source" / "overlay-v2.5.1"
 CHECKER = REPO / "scripts" / "oc_upgrade_checks.py"
 UPGRADE = REPO / "scripts" / "oc_upgrade.sh"
 SHELL_FILES = ("core/src/shell.ts", "core/src/pty.ts", "core/src/tool/plugin/shell.ts")
 REAL_UPSTREAMS = [Path(f"/home/daniel347x/diagnostics/opencode-src/opencode-v{v}/packages")
-                  for v in ("2.2.6", "2.2.7", "2.3.0", "2.3.2", "2.4.2", "2.4.5")]
+                  for v in ("2.2.6", "2.2.7", "2.3.0", "2.3.2", "2.4.2", "2.4.5", "2.4.6", "2.5.1")]
 LOCAL_FILES = ("proxy/oc_payload_proxy.py", "config/opencode.json", "plugins/mcp-fetch-timeout.ts",
                "config/transport_routes.json")
 
@@ -1244,6 +1249,92 @@ def test_overlay_v2_4_5_publisher_rename_is_the_one_read(tmp_path):
 ])
 def test_overlay_v2_4_5_shape_change_fails_its_group(tmp_path, rel, old, new, uid):
     packages = overlaid_v2_4_5(tmp_path / "candidate")
+    path = packages / rel
+    text = path.read_text()
+    assert text.count(old) == 1, f"overlay drift: `{old}` in {rel}"
+    path.write_text(text.replace(old, new, 1))
+    output = run_checker(packages).stdout
+    assert row_marks(output)[uid] == "❌", output
+    assert rel in output
+
+
+# ───────────────────────────── the v2.5.1 shapes (overlay): instruction epochs, API views, `native` events ─────────────────────────────
+
+def overlaid_v2_5_1(dest: Path) -> Path:
+    """The candidate fixture with the v2.5.1 overlay laid over it; returns its packages/ directory."""
+    packages = copy_fixture(dest)
+    shutil.copytree(OVERLAY_2_5_1, packages, dirs_exist_ok=True)
+    return packages
+
+
+def test_overlay_v2_5_1_contract_is_green(tmp_path):
+    """2.5.1 moved the loci of eight groups with the guarded behaviour unchanged: its shapes pass."""
+    packages = overlaid_v2_5_1(tmp_path / "candidate")
+    result = run_checker(packages)
+    assert result.returncode == 0, result.stderr
+    assert failure_count(result.stdout) == 0, result.stdout
+    assert set(row_marks(result.stdout)) == set(ALL_GROUPS)
+
+
+@pytest.mark.parametrize(("rel", "old", "new", "uid"), [
+    # UP-08: the fork starts from the parent's state at its copied history (baseline and folded notices), else the
+    # newest values; the transcript is still the stored messages through toLLMMessages.
+    ("core/src/session/projector.ts",
+     "InstructionState.initialize(db, event.data.sessionID, epoch.epochStart, epoch.initial, epoch)",
+     "InstructionState.initialize(db, event.data.sessionID, epoch.epochStart, {}, epoch)", "UP-08"),
+    ("core/src/session/instruction-state.ts", "current_values: folded?.current ?? values,", "current_values: values,",
+     "UP-08"),
+    ("core/src/session/instruction-state.ts",
+     "if (seq >= state.through_seq) return { ...epoch, throughSeq: state.through_seq, current: state.current_values }",
+     "if (seq >= state.through_seq) return { ...epoch, throughSeq: state.through_seq, current: state.initial_values }",
+     "UP-08"),
+    ("core/src/session/model-request.ts", "toLLMMessages([message], input.model.ref, metadataKey)",
+     "toLLMMessages([], input.model.ref, metadataKey)", "UP-08"),
+    # UP-09/UP-10: the hook's base URL is the model's API view; the hook still gets a copy of the request headers.
+    ("core/src/session/model-request.ts", "const baseURL = base.model.api.baseURL", "const baseURL = base.model.id",
+     "UP-09"),
+    ("core/src/session/model-request.ts", "headers: { ...base.http?.headers },", "headers: {},", "UP-10"),
+    # UP-12: protocol support through the API record, the compiled body, the unchanged request, the item's shape.
+    ("ai/src/effort-updates.ts",
+     "internal(request.model.api).protocol.supportsEffortUpdates?.(request) ? request : stripEffortUpdates(request)",
+     "stripEffortUpdates(request)", "UP-12"),
+    ("ai/src/route/client.ts", "const body = yield* api.protocol.body.from(resolved)",
+     "const body = yield* api.protocol.body.from(request)", "UP-12"),
+    ("ai/src/route/client.ts", "? Effect.succeed(request)", "? Effect.succeed(stripEffortUpdates(request))", "UP-12"),
+    ("ai/src/protocols/open-responses.ts", 'readonly type: "configuration_update"', 'readonly type: "configuration"',
+     "UP-12"),
+    # UP-14: the shared hook fields keep the call ids; the model's input reaches the hook; Code Mode runs its result.
+    ("core/src/tool.ts", "messageID: context.messageID,\n      id: context.id,",
+     "messageID: context.messageID,\n      id: undefined,", "UP-14"),
+    ("core/src/tool.ts", "input.call.input,\n                initialCodemode", "{},\n                initialCodemode",
+     "UP-14"),
+    ("core/src/tool.ts", "return yield* new Tool.Error({ message: ServerHandoff.REFUSED })",
+     "return yield* executeTool(codemode.tool, name, input.call.input, context, reachable)", "UP-14"),
+    ("core/src/tool.ts", ": executeTool(codemode.tool, name, event.input, ctx, reachable)",
+     ": executeTool(codemode.tool, name, input.call.input, ctx, reachable)", "UP-14"),
+    # UP-15: the catalog's connections are still each integration's own saved credentials.
+    ("core/src/integration.ts", "saved.get(entry.ref.id) ?? [],", "[],", "UP-15"),
+    # UP-16: the events' `native` field and key, the step's key, the parser's keyed record, the public subscription.
+    ("core/src/session/runner/publish-stream-event.ts",
+     "executed: tool.providerExecuted,\n          native: native(event.native),",
+     "executed: tool.providerExecuted,\n          native: undefined,", "UP-16"),
+    ("core/src/session/runner/publish-stream-event.ts", "metadata?.[input.metadataKey]",
+     "metadata?.[input.model.providerID]", "UP-16"),
+    ("core/src/session/runner/step.ts", "      metadataKey,\n", '      metadataKey: "openai",\n', "UP-16"),
+    ("ai/src/protocols/open-responses.ts", "[state.metadataKey]: metadata,", "openresponses: metadata,", "UP-16"),
+    ("core/src/plugin/host.ts",
+     "if (!input?.types?.length) return bus.subscribe().pipe(Stream.filter(isPublicEvent))",
+     "if (!input?.types?.length) return Stream.never", "UP-16"),
+    # WR-02: a tool job's restart notice is still held by default, and the shell recovery passes no override.
+    ("core/src/session/execution/restart.ts", "resume: notice?.resume ?? false,", "resume: notice?.resume ?? true,",
+     "WR-02"),
+    ("core/src/session/execution/restart.ts",
+     "if (!shell || Option.isNone(info)) return yield* recoverToolJob(background, recovery)\n",
+     "if (!shell || Option.isNone(info)) return yield* recoverToolJob(background, recovery, { notices, resume: true })\n",
+     "WR-02"),
+])
+def test_overlay_v2_5_1_shape_change_fails_its_group(tmp_path, rel, old, new, uid):
+    packages = overlaid_v2_5_1(tmp_path / "candidate")
     path = packages / rel
     text = path.read_text()
     assert text.count(old) == 1, f"overlay drift: `{old}` in {rel}"
