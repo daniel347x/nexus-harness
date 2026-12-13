@@ -22,6 +22,8 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parents[1]
 PLUGIN = REPO / "plugins/readable-prose.ts"
 PROMPT_RULES = REPO / "config/prompt_rules.json"
+# Every config file the plugin reads through companion-schema: the rule and reminder, and GPT membership.
+PLUGIN_CONFIG = (PROMPT_RULES, REPO / "config/models.json")
 HOST = "127.0.0.1"
 MODEL = "gpt-6.1-sol"
 PROMPT = "Reply with the single word ok."
@@ -166,7 +168,8 @@ def capture_turn(root, args, capture):
     for name in (PLUGIN.name, "companion-schema.ts", "source-context.ts"):
         shutil.copyfile(REPO / "plugins" / name, cfg / "plugins" / name)
     (cfg / "config").mkdir(parents=True)
-    shutil.copyfile(PROMPT_RULES, cfg / "config" / "prompt_rules.json")
+    for source in PLUGIN_CONFIG:
+        shutil.copyfile(source, cfg / "config" / source.name)
     repo_config = json.loads((REPO / "config/opencode.json").read_text(encoding="utf-8"))
     model = repo_config["providers"]["openai"]["models"][MODEL]
     base_url = f"http://{HOST}:{capture.server_port}/openai/v1"

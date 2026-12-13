@@ -21,7 +21,7 @@ process lives through the restart or reload, its file is written, and the fake m
 shell's completed notice (the idle owner was woken); with --fallback, the shell must end with the old server. Every
 restart mode also checks the built environment: the throwaway is first started (by hand) carrying a fake value for one
 name of every runtime prefix and every session name in config/native_surface.toml, and the new server, read from
-/proc/‹pid›/environ, must carry none of them (nor any undeclared marker), must keep the built PATH, HOME and XDG homes,
+/proc/‹pid›/environ, must carry none of those values (nor any undeclared marker), must keep the built PATH, HOME and XDG homes,
 and must carry the registered UV_PROJECT_ENVIRONMENT over the caller's. Prints PASS or FAIL and exits 0 or 1; --keep
 leaves the throwaway home for inspection.
 """
@@ -149,10 +149,11 @@ def environ_of(pid: int) -> dict[str, str]:
 
 def clean_environment(new_pid: int, planted: dict[str, str], keep: dict[str, str],
                       registered: tuple[str, str]) -> bool:
-    """The new server carries none of the names planted in the caller (nor the undeclared marker), keeps the built
-    values, and has the service's registered env entry over the caller's value."""
+    """The new server carries none of the values planted in the caller (nor the undeclared marker), keeps the built
+    values, and has the service's registered env entry over the caller's value. A planted name the service sets
+    itself (its own names, such as NO_PROXY or a restart's OPENCODE_PTY_HANDOFF) may be present with its own value."""
     new = environ_of(new_pid)
-    leaked = sorted(name for name in [*planted, 'OC_ENV_CHECK_KEPT'] if name in new)
+    leaked = sorted(name for name, value in [*planted.items(), ('OC_ENV_CHECK_KEPT', 'kept')] if new.get(name) == value)
     missing = sorted(name for name, value in keep.items() if new.get(name) != value)
     name, value = registered
     log(f'environment: the new server pid {new_pid} carries {", ".join(leaked) or "none"} of the '
