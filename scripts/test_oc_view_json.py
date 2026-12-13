@@ -142,6 +142,11 @@ def world(monkeypatch, tmp_path):
     monkeypatch.setattr(S, "quota_check", lambda: (None, "Fixture Max quota"))
     monkeypatch.setattr(S, "_writer", lambda: SimpleNamespace(write=write))
     monkeypatch.setattr(R, "observe", observe)
+    # Fake observations and wait completion never register a durable Boom run.
+    # Keep their lookup on the same test boundary; explicit receipt tests replace
+    # this with their own terminal or historical run, and real Boom tests seed SQLite.
+    monkeypatch.setattr(R, "find_run", lambda run_id, program=None, **kw: {
+        "runId": run_id, "program": program or "program-uuid", "state": "gathering", "mode": "tools"})
     monkeypatch.setattr(V, "boom_seat_caller", lambda *a, **kw: None)  # no live identity read: not a boom seat
 
     def claude_card_of(session):
