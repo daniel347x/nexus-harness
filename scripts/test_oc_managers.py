@@ -840,28 +840,24 @@ def test_antigravity_conductor_never_satisfies_manager_tests_or_gains_manager_ri
     assert sender is None and "never acts as a Manager" in line
 
 
-def test_app_launched_manager_without_host_label_resolves_via_typed_session_names(tmp_path, monkeypatch):
+def test_app_launched_manager_without_host_label_resolves_via_room_name_marks(tmp_path, monkeypatch):
     import oc_agy
     from types import SimpleNamespace
     monkeypatch.setattr(oc_agy, "connect", lambda *a, **k: SimpleNamespace(health={"antigravity_operations": ["select"]}))
     monkeypatch.setattr(oc_agy, "call", lambda *a, **k: {"rows": []})
-    import sys
-    sys.path.append(str(oc_managers.REPO / "transcription-pane"))
-    from claude_launch import SessionNames
     from engine.mark import MarkStore
+    from engine.store import default_path
 
-    # SessionNames uses the private engine store supplied by conftest, not the legacy JSON path.
+    # The real CLI reader sees a private name mark, without a SessionNames mock or a warmed Hub.
+    assert default_path().resolve().is_relative_to(tmp_path.resolve())
     marks = MarkStore.open()
     try:
         marks.mark_migrated_for_test(100.0)
+        uid = "3f550099-d7c8-4117-bd31-bbfa42d54b45"
+        eid = "cc-" + uid
+        marks.set_mark("session:" + eid, "name", value="Custom display title", meta={"manager_session": "363"})
     finally:
         marks.close()
-    store = SessionNames(tmp_path / "session-names.json", tmp_path / "session-names.lock")
-    uid = "3f550099-d7c8-4117-bd31-bbfa42d54b45"
-    eid = "cc-" + uid
-    store.set(uid, "Custom display title", manager_session="363")
-    monkeypatch.setattr(oc_managers, "_pane_readers",
-                        lambda notes: (store.all(), lambda path: None, store.manager_sessions()))
     import oc_client
     monkeypatch.setattr(oc_client, "oc_list", lambda *a, **k: [])
     monkeypatch.setattr(oc_client, "oc_get", lambda *a, **k: {})
@@ -883,10 +879,15 @@ def test_app_launched_manager_without_host_label_resolves_via_typed_session_name
 
     monkeypatch.setattr(oc_meta, "open_meta", _open_manager_meta)
     from engine.room import Room
-    def _opened(cls, path=None):
+    from contextlib import contextmanager
+    @contextmanager
+    def _opened():
         meta = _open_manager_meta()
-        return Room.over(meta.store, meta=meta, seats=meta.seats, clock=meta.clock)
-    monkeypatch.setattr(Room, "open", classmethod(_opened))
+        try:
+            yield Room.over(meta.store, meta=meta, seats=meta.seats, clock=meta.clock)
+        finally:
+            meta.store.close()
+    monkeypatch.setattr(oc_managers, "_opened_room", _opened)
     convs, ok, notes = oc_managers.read_conversations(records=[host_row])
     assert ok["claude"] is True and not notes
     assert convs[eid]["numbers"] == ["363"]
@@ -899,8 +900,11 @@ def test_app_launched_manager_without_host_label_resolves_via_typed_session_name
     assert (tid, conv_hit["id"], why) == ("363", eid, "")
     assert f"Current Manager: Manager-Session-363 · Dock c2ec67d2 · {eid} (Claude Code) · idle" in oc_managers.render(assembled)
     # Without the typed manager_session field, a Manager-Session-363 display title alone stays unnumbered.
-    store.set_manager_session(uid, None)
-    store.set(uid, "Manager-Session-363")
+    marks = MarkStore.open()
+    try:
+        marks.set_mark("session:" + eid, "name", value="Manager-Session-363", meta={"manager_session": None})
+    finally:
+        marks.close()
     convs_unstamped, _, _ = oc_managers.read_conversations(records=[host_row])
     assert convs_unstamped[eid]["numbers"] == []
 

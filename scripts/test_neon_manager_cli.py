@@ -81,6 +81,13 @@ def room_of(monkeypatch, *records):
         return Meta(store, meta.seats, feeds=meta.feeds, clock=meta.clock)
 
     monkeypatch.setattr(oc_meta, "open_meta", open_meta)
+    # Manager and running-inventory readers now own separate Room openers; give both the same canonical fixture.
+    import oc_view_now
+    from engine.room import Room
+    inventory = oc_view_now.room_inventory
+    monkeypatch.setattr(oc_managers, "_opened_room", oc_meta.open_room)
+    monkeypatch.setattr(oc_view_now, "room_inventory",
+                        lambda cut_ms=None: inventory(cut_ms, room=Room.over(meta.store, meta=meta)))
     return meta
 
 
@@ -226,12 +233,17 @@ def test_native_manager_doorbell_identity_and_selection_do_not_promote_its_worke
     assert oc_doorbells.command_calls(f"bash oc.sh seat wait --fork {EID2} --max 3000")[0]["target"] == EID2
 
 
-def test_doorbell_main_selects_native_manager_without_claiming_unexposed_task_targets(monkeypatch, capsys):
+def test_doorbell_main_selects_native_manager_without_claiming_unexposed_task_targets(tmp_path, monkeypatch, capsys):
     from test_oc_doorbells import Host
     import oc_backend
-    import sys
-    sys.path.append(str(oc_doorbells.REPO / "transcription-pane"))
-    from claude_launch import SessionNames
+    from engine.mark import MarkStore
+    from engine.store import default_path
+    assert default_path().resolve().is_relative_to(tmp_path.resolve())
+    marks = MarkStore.open()
+    try:
+        marks.mark_migrated_for_test(100.0)
+    finally:
+        marks.close()
     host = ManagerHost()
     host.records[EID]["tasks"] = {"coverage": "complete", "items": [{"id": "task-1", "state": "running"}]}
     room_of(monkeypatch, *host.records.values())
@@ -239,8 +251,6 @@ def test_doorbell_main_selects_native_manager_without_claiming_unexposed_task_ta
     monkeypatch.setattr(oc_agy, "connect", lambda *a, **k: host)
     monkeypatch.setattr(oc_doorbells, "oc_list", lambda *a, **k: [])
     monkeypatch.setattr(oc_doorbells, "oc_get", lambda *a, **k: {})
-    monkeypatch.setattr(SessionNames, "all", lambda _: {})
-    monkeypatch.setattr(SessionNames, "manager_sessions", lambda _: {})
     monkeypatch.setattr(oc_inbox_agent, "watch_report", lambda: {})
     code = oc_doorbells.main(["--manager", EID[:12]], environ={"AGY_CONTEXT_EXECUTION_ID": EID})
     output = capsys.readouterr().out

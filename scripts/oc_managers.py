@@ -98,21 +98,16 @@ async def read_pages() -> tuple[tuple[int, dict] | None, list[dict]]:
 
 
 def _pane_readers(notes: list[str]):
-    """The Manager App's display names, label reader, and typed manager_session stamps (read-only imports)."""
+    """Room name marks and typed stamps; unavailable coverage keeps the existing host-label-only degradation."""
     try:
-        sys.path.append(str(REPO / "transcription-pane"))
-        from claude_launch import SessionNames
-        from claude_reader import ClaudeReader
-        store = SessionNames()
-        names = store.all()
-        session_numbers = store.manager_sessions()
+        from oc_doorbells import _room_names
+        names, session_numbers = _room_names()
     except Exception as e:  # noqa: BLE001
-        notes.append(f"Manager App session names unreadable ({str(e)[:100]}): Claude numbers come from host labels only")
+        notes.append(f"Room session names unreadable ({str(e)[:100]}): Claude numbers come from host labels only")
         return {}, lambda path: None, {}
 
-    def read_label(path):
-        return ClaudeReader([{"id": "host", "root": str(path.parent)}]).session_label("host", path)
-    return names, read_label, session_numbers
+    # manager_scopes retains this argument for callers, but never reads transcript labels.
+    return names, lambda path: None, session_numbers
 
 
 def claude_status(record: dict) -> tuple[str, bool | None]:
@@ -142,7 +137,7 @@ def conversation(cid: str, backend: str, scope: dict, status: str, busy: bool | 
 #   id=opc-manager@read_conversations,
 #   slice_labels=opc-manager,opc-room-api,
 #   kind=ast,
-#   comment=Acquire canonical 3-backend session identity and state through paged Room.sessions (plus Room.session for cold exact IDs), carrying Room._session_data prompt_drift and context onto each conversation, joining native host records, typed SessionNames and OpenCode metadata by exact SID while keeping per-backend coverage honest; worker forks never enter the directory and unavailable Room coverage never restores native lifecycle.,
+#   comment=Acquire canonical 3-backend session identity and state through paged Room.sessions (plus Room.session for cold exact IDs), carrying Room._session_data prompt_drift and context onto each conversation, joining native host records, typed Room name marks and OpenCode metadata by exact SID while keeping per-backend coverage honest; worker forks never enter the directory and unavailable Room coverage never restores native lifecycle.,
 # ]
 def _opened_room():
     """A read-only Room over the existing store, closed after the caller's block.
