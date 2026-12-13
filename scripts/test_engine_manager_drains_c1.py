@@ -3,14 +3,13 @@ fail-closed Room.tenures drains (WO-3). Real Store, real modules; no W4-A accept
 from __future__ import annotations
 
 import asyncio
-from types import SimpleNamespace
 
 import pytest
 
 from engine.room import Room
 from engine.seats import tenures
 from engine.store import StoreError
-from test_w4a_seats_tenures_schema import ADMIN, P, run, world
+from test_w4a_seats_tenures_schema import ADMIN, NOW, P, run, world
 from test_w4a_view_archive_callers import pane_module
 
 
@@ -38,6 +37,27 @@ def opened(monkeypatch, room):
     return room
 
 
+def hub_for(world, monkeypatch, cards_root):
+    """Bind the process AppRoomHub owner to one ready lap over the world's real store."""
+    from engine import prog
+    from engine.store import Store
+    from program_cards import ProgramCards
+
+    module = pane_module("app_room_hub", monkeypatch)
+    store = Store.open(world.path)
+    try:
+        prog.ensure(store)
+        prog.ProgRecords(store, clock=lambda: NOW).mark_migrated()
+    finally:
+        store.close()
+    hub = module.AppRoomHub(world.path, clock=lambda: NOW,
+                            cards=ProgramCards(cards_root / "cards", cards_root / "locks"))
+    monkeypatch.setattr(module, "_default_hub", hub)
+    shot = hub._lap()
+    assert shot.status == "ready", shot.reasons
+    return hub
+
+
 def test_wo2_adopted_primary_title_wins_over_counter_across_all_readers(tmp_path, monkeypatch):
     """WO-2 / F1: an adopted primary (number=1, title 'Manager-Session-381-a') answers 381-a everywhere."""
     import oc_archive_schedule
@@ -58,6 +78,7 @@ def test_wo2_adopted_primary_title_wins_over_counter_across_all_readers(tmp_path
         assert (stored["number"], stored["sub_ordinal"]) == (1, ""), "the counter must stay the sequential tenure number"
         assert stored["title"] == "Manager-Session-381-a"
         w.install_room(monkeypatch)
+        hub = hub_for(w, monkeypatch, tmp_path)
 
         assert oc_common.primary_manager_session(room=w.room) == "381-a"
         assert oc_common.primary_manager_session() == "381-a"
@@ -78,6 +99,8 @@ def test_wo2_adopted_primary_title_wins_over_counter_across_all_readers(tmp_path
                      title="Manager-Session-009", expect=0)
         assert oc_common.primary_manager_session(room=w.room) == "9"
         assert oc_common.normalize_session_id("9") == "009"
+        shot = hub._lap()
+        assert shot.status == "ready", shot.reasons
         assert launch.next_session_number() == 10
 
         # A title without a Manager-Session stamp falls back to (number, sub_ordinal), incl. the letter.
@@ -150,6 +173,7 @@ def test_wo3_store_error_fails_closed_in_bookkeeping_freeze_cut_and_engage_no_ya
     """WO-3 / F5: an unreadable store never becomes empty history, a quiet [], or the root's mirror YAML."""
     import conductor_bookkeeping as bookkeeping
     import oc_archive_cut
+    import oc_common
     import oc_engage
     import oc_freeze_sweep
     import oc_seal_status
@@ -158,11 +182,28 @@ def test_wo3_store_error_fails_closed_in_bookkeeping_freeze_cut_and_engage_no_ya
     def failing(cls, path=None):
         raise StoreError("no engine store at the fixture path")
 
+    class UnreadableRoom:
+        """A Room double whose own tenure read fails exactly as an unreadable store does."""
+
+        def tenures(self, *args, **kwargs):
+            raise StoreError("no engine store at the fixture path")
+
     monkeypatch.setattr(Room, "open", classmethod(failing))
-    for caller in (oc_freeze_sweep._all_room_tenures, oc_archive_cut._all_room_tenures,
-                   oc_steer._all_room_tenures):
+    for caller in (oc_freeze_sweep._all_room_tenures, oc_archive_cut._all_room_tenures):
         with pytest.raises(StoreError):
             caller("program:W4AP01")
+
+    # The one shared owner of the drain (oc_common.all_tenures) propagates a failing Room read unchanged;
+    # a test-only wrapper that opens its own Room would raise before the shared owner ever ran.
+    with pytest.raises(StoreError):
+        oc_common.all_tenures(UnreadableRoom(), "program:W4AP01", index_only=True)
+
+    # The surviving steer entry reads the same Room authority and fails closed with None, never a mirror row.
+    assert oc_steer._primary_manager_stamp() is None
+
+    # Exercise the module's own tenure reader as well as its context-level contract below.
+    with pytest.raises(StoreError):
+        bookkeeping._room_tenures("program:W4AP01")
 
     note = "```yaml\nprogram_interface:\n  schema_version: 1\n  seed: {kind: job}\n```\n"
     tree = {"root": "root-id",

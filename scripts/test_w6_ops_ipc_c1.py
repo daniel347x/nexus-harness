@@ -12,7 +12,6 @@ import json
 import os
 from pathlib import Path
 import re
-import shlex
 import shutil
 import subprocess
 import sys
@@ -26,6 +25,7 @@ from test_published_source_fixture import (
     build_published_source_harness,
     write_bound_snapshot_manifest,
 )
+from test_w5_b8_callers import page, turn, wake_row, wake_tree
 from test_w6_ops_ipc_p1_prelude import SCRIPTS, private_env
 
 
@@ -407,186 +407,142 @@ def test_wo4_process_cpu_rejects_mismatched_expected_pid_even_when_old_pid_is_al
 
 # ---------------------------------------------------------------- WO-6: stall watch wake
 
-def _wake_tree(tmp_path: Path) -> tuple[Path, Path, dict]:
-    tree = tmp_path / "tree"
-    here = tree / "scripts" / "stallwatch"
-    here.mkdir(parents=True)
-    shutil.copyfile(SCRIPTS / "stallwatch" / "wake.sh", here / "wake.sh")
-    shutil.copyfile(SCRIPTS / "oc_receipt.py", tree / "scripts" / "oc_receipt.py")
-
-    feed = tmp_path / "feed.py"
-    feed.write_text(
-        "import json, os, pathlib, sys\n"
-        "args = sys.argv[1:]\n"
-        'with open(os.environ["TEST_CALLS"], "a") as log: log.write(json.dumps(args) + "\\n")\n'
-        'assert "--json" in args and "--receipt-file" not in args, args\n'
-        'key = "room" if args[:2] == ["room", "sessions"] else args[0]\n'
-        'print((pathlib.Path(os.environ["TEST_DATA"]) / (key + ".json")).read_text())\n',
-        encoding="utf-8",
-    )
-    _executable(tree / "scripts" / "oc.sh",
-                f"#!/bin/bash\nexec {shlex.quote(sys.executable)} {shlex.quote(str(feed))} \"$@\"\n")
-    bin_dir = tmp_path / "bin"
-    bin_dir.mkdir()
-    _executable(bin_dir / "curl", '#!/bin/bash\nprintf \'%s\\n\' '
-                '\'{"observation":{"worker_state":"running","coverage":"ok","proxy_pid":42}}\'\n')
-    for name in ("grep", "awk"):
-        _executable(bin_dir / name, '#!/bin/bash\nprintf "%s\\n" "$0" >> "$TEST_SCRAPERS"\nexit 91\n')
-
-    env = private_env(tmp_path)
-    env.update(PATH=f"{bin_dir}:/usr/bin:/bin",
-               TEST_CALLS=str(tmp_path / "calls.jsonl"),
-               TEST_SCRAPERS=str(tmp_path / "scrapers"),
-               TEST_DATA=str(tmp_path),
-               STALLWATCH_DIR=str(tmp_path / "load"))
-    return tree, here, env
+# The one wake harness is the W5-B.8 contract's own: the real `wake.sh` beside a fake `oc.sh` that serves
+# paged Room sessions and body-free turns, with the real models catalog staged exactly as production stages
+# it (scripts/model_catalog.py beside config/models.json). The retired `view --running` and per-session
+# `peek` feeds are gone: every session read is Room alone.
 
 
-def _write_feed(tmp_path: Path, name: str, payload) -> None:
-    (tmp_path / f"{name}.json").write_text(json.dumps(payload), encoding="utf-8")
-
-
-def test_wo6_wake_filters_non_gpt_sessions_and_merges_room_timestamps_for_stall(tmp_path):
-    from oc_receipt import build_receipt
-
-    tree, here, env = _wake_tree(tmp_path)
-    now = int(time.time())
-    stalled = "ses_gpt_stalled"
-    _write_feed(tmp_path, "view", {
-        "schemaVersion": 1, "mode": "running", "asOf": now * 1000, "status": "ok",
-        "notes": [], "error": None, "accounts": {}, "managers_active": 0,
-        "sessions": [
-            {"sid": "cc-mgr001", "backend": "claude", "status": "running",
-             "model": "anthropic/claude-opus-4", "title": "manager"},
-            {"sid": "agy-aud001", "backend": "antigravity", "status": "running",
-             "model": "google/gemini-3", "title": "auditor"},
-            {"sid": "ses_ds001", "backend": "opencode", "status": "running",
-             "model": "deepseek/deepseek-v4.1", "title": "helper"},
-            {"sid": stalled, "backend": "opencode", "status": "running",
-             "model": "openai/gpt-6.1-sol", "title": "stalled worker"},
-        ],
-    })
-    _write_feed(tmp_path, "room", {
-        "ok": True, "as_of": now, "items": [
-            {"id": "cc-mgr001", "backend": "claude", "state": "open", "recency": now - 120},
-            {"id": "agy-aud001", "backend": "antigravity", "state": "open", "recency": now - 240},
-            {"id": "ses_ds001", "backend": "opencode", "state": "open", "recency": now - 360},
-            {"id": stalled, "backend": "opencode", "state": "open",
-             "recency": now - 900, "created": now - 1800, "title": "stalled worker"},
-        ],
-    })
-    _write_feed(tmp_path, "peek", build_receipt(
-        "ok", session=stalled, tools=[{"name": "read", "state": "completed"}]))
-    done = _run(["bash", here / "wake.sh"], cwd=tmp_path, env=env, timeout=120)
+def test_wo6_wake_drains_paged_room_sessions_and_selects_typed_gpt_running_stalls(tmp_path):
+    """Two Room pages: only phase == running rows whose typed provider+model match the one catalog GPT rule
+    reach the detail loop. The stall verdict comes from Room.turns(last=1): a Claude manager, an Antigravity
+    auditor, a DeepSeek helper and an OpenAI model outside the catalog's rule stay out, while both typed and
+    string model forms of a catalog GPT session are selected."""
+    now = time.time()
+    old = now - 1500
+    stalled, healthy = "ses_gpt_stalled", "ses_gpt_string"
+    pages = {
+        "1": page([wake_row(stalled, title="stalled worker")], has_more=True, cursor="2", as_of=now),
+        "2": page([
+            wake_row("cc-mgr001", backend="claude", provider="anthropic",
+                     model={"id": "claude-opus-4-6", "provider": "anthropic"}, title="manager"),
+            wake_row("agy-aud001", backend="antigravity", provider="google",
+                     model={"id": "gemini-3-pro", "provider": "google"}, title="auditor"),
+            wake_row("ses_ds001", provider="opendesign",
+                     model="opendesign/deepseek-v4.1-flash#max", title="helper"),
+            wake_row("ses_gpt_o3", model={"id": "o3-pro", "provider": "openai"}, title="not the GPT rule"),
+            wake_row(healthy, model="openai/gpt-6.2-sol#xhigh", title="string model"),
+        ], as_of=now),
+    }
+    turns = {
+        stalled: turn(old, [("read", "completed"), ("bash", "completed")]),
+        healthy: turn(now - 60, [("bash", "running")]),
+    }
+    done, calls, scrapers = wake_tree(tmp_path, pages, turns)
     assert done.returncode == 0, (done.stdout, done.stderr)
-    assert not Path(env["TEST_SCRAPERS"]).exists(), "wake still invokes grep or awk"
-    assert "RUNNING 4 sessions" in done.stdout, done.stdout
-    assert stalled in done.stdout and "<<< STALL SIGNATURE" in done.stdout, done.stdout
-    for absent in ("cc-mgr001", "agy-aud001", "ses_ds001"):
+    assert not scrapers.exists(), "wake still invokes grep or awk"
+    assert "RUNNING 2 OpenCode GPT sessions" in done.stdout, done.stdout
+    detail = {line.split(" ", 1)[0]: line for line in done.stdout.splitlines() if " last msg " in line}
+    assert set(detail) == {stalled, healthy}, done.stdout
+    assert detail[stalled].startswith(f"{stalled} running last msg "), detail[stalled]
+    assert "read [completed] bash [completed]" in detail[stalled], detail[stalled]
+    assert detail[stalled].endswith("stalled worker  <<< STALL SIGNATURE"), detail[stalled]
+    assert "bash [running]" in detail[healthy], detail[healthy]
+    assert "<<< STALL SIGNATURE" not in detail[healthy], detail[healthy]
+    for absent in ("cc-mgr001", "agy-aud001", "ses_ds001", "ses_gpt_o3"):
         assert absent not in done.stdout, (absent, done.stdout)
-    asked = [json.loads(line) for line in Path(env["TEST_CALLS"]).read_text().splitlines()]
-    assert all("--json" in args and "--receipt-file" not in args for args in asked), asked
-    peeked = [args for args in asked if args and args[0] == "peek"]
-    assert len(peeked) == 1 and stalled in peeked[0], asked
+
+    asked = [json.loads(line) for line in calls.read_text().splitlines()]
+    sessions = [args for args in asked if args[:2] == ["room", "sessions"]]
+    assert len(sessions) == 2, asked
+    assert "--cursor" in sessions[1] and sessions[1][sessions[1].index("--cursor") + 1] == "2", asked
+    for args in sessions:
+        assert "--running" in args and "--backend" in args and "--provider" in args, args
+        assert args[args.index("--backend") + 1] == "opencode", args
+        assert args[args.index("--provider") + 1] == "openai", args
+        assert "--limit" in args and args[args.index("--limit") + 1] == "200", args
+    turn_calls = [args for args in asked if args[:2] == ["room", "turns"]]
+    assert len(turn_calls) == 2, asked
+    for args in turn_calls:
+        assert "--last" in args and args[args.index("--last") + 1] == "1", args
+        assert "--body" not in args and "--include-tool-bodies" not in args, args
+    assert not any(args and args[0] in ("view", "peek") for args in asked), asked
+    assert all("--receipt-file" not in args for args in asked), asked
 
 
-def test_wo6_wake_does_not_resurrect_rejected_sessions_from_room(tmp_path):
-    tree, here, env = _wake_tree(tmp_path)
-    now = int(time.time())
-    _write_feed(tmp_path, "view", {
-        "schemaVersion": 1, "mode": "running", "asOf": now * 1000, "status": "ok",
-        "notes": [], "error": None, "accounts": {}, "managers_active": 0,
-        "sessions": [
-            {"sid": "cc-mgr001", "backend": "claude", "status": "running",
-             "model": "anthropic/claude-opus-4", "title": "manager"},
-            {"sid": "ses_ds001", "backend": "opencode", "status": "running",
-             "model": "deepseek/deepseek-v4.1", "title": "helper"},
-        ],
-    })
-    _write_feed(tmp_path, "room", {
-        "ok": True, "as_of": now, "items": [
-            {"id": "cc-mgr001", "backend": "claude", "state": "open"},
-            {"id": "ses_ds001", "backend": "opencode", "state": "open"},
-        ],
-    })
-    _write_feed(tmp_path, "peek", {"receipt": 1, "outcome": "ok", "tools": []})
-    done = _run(["bash", here / "wake.sh"], cwd=tmp_path, env=env, timeout=120)
+@pytest.mark.parametrize("feed", ["rejected phases", "failed page"])
+def test_wo6_wake_does_not_resurrect_rejected_sessions_from_room(tmp_path, feed):
+    """A Room row the running filter rejected (any phase other than running) is never resurrected into a
+    stall line, and a failed Room page stays explicit UNKNOWN: never zero running, a stall, or a turns read."""
+    now = time.time()
+    if feed == "failed page":
+        pages = {"1": page([], as_of=now, code=5,
+                           error={"code": "unknown_coverage",
+                                  "message": "the fixture store is unreadable"})}
+    else:
+        pages = {"1": page([
+            wake_row("ses_rejected_done", phase="done", title="rejected done"),
+            wake_row("ses_rejected_gone", phase="gone", title="rejected gone"),
+            wake_row("ses_rejected_attention", phase="attention", title="rejected attention"),
+            wake_row("ses_rejected_unknown", phase="unknown", title="rejected unknown"),
+            wake_row("ses_rejected_no_phase", phase="", title="rejected no phase"),
+        ], as_of=now)}
+    done, calls, scrapers = wake_tree(tmp_path, pages, {})
     assert done.returncode == 0, (done.stdout, done.stderr)
-    assert "RUNNING 2 sessions" in done.stdout, done.stdout
-    asked = [json.loads(line) for line in Path(env["TEST_CALLS"]).read_text().splitlines()]
-    assert not [args for args in asked if args and args[0] == "peek"], asked
-    assert "cc-mgr001" not in done.stdout and "ses_ds001" not in done.stdout, done.stdout
+    assert not scrapers.exists(), "wake still invokes grep or awk"
+    asked = [json.loads(line) for line in calls.read_text().splitlines()]
+    assert not any(args[:2] == ["room", "turns"] for args in asked), asked
+    assert not any(args and args[0] in ("view", "peek") for args in asked), asked
+    if feed == "failed page":
+        assert ("RUNNING unknown · Room coverage unknown: the fixture store is unreadable"
+                in done.stdout), done.stdout
+    else:
+        assert "RUNNING 0 OpenCode GPT sessions" in done.stdout, done.stdout
+    assert "ses_rejected_" not in done.stdout, done.stdout
+    assert "<<< STALL SIGNATURE" not in done.stdout, done.stdout
 
 
-@pytest.mark.parametrize("status", ["busy", "retry", "recovering", "starting"])
-def test_wo6_wake_accepts_live_view_statuses_and_peeks_only_the_stalled_gpt_session(tmp_path, status):
-    """The real `view --running --json` schema: OpenCode's session status `type` in `status`, a dict
-    `model`, float-seconds `recency` in `room.json`. An active turn in any live token must reach the
-    detail/stall loop; bg-wait, non-OpenCode backends and DeepSeek stay out while the header counts all."""
-    from oc_receipt import build_receipt
-
-    tree, here, env = _wake_tree(tmp_path)
+@pytest.mark.parametrize("phase", ["starting", "running", "waiting", "recovering"])
+def test_wo6_wake_selects_only_the_canonical_running_phase_and_reads_one_body_free_turn(tmp_path, phase):
+    """Room's live phases are starting, running, waiting and recovering; only the canonical running phase
+    enters the detail/stall loop. Its one turns read is body-free: normalized tool_states are printed and
+    the message's text/tool bodies never reach stdout."""
     now = time.time()
     stalled = "ses_gpt_stalled"
-    _write_feed(tmp_path, "view", {
-        "schemaVersion": 1, "mode": "running", "asOf": int(now * 1000), "status": "ok",
-        "notes": [], "error": None, "accounts": {}, "managers_active": 1,
-        "sessions": [
-            {"sid": "cc-mgr001", "backend": "claude", "status": "busy",
-             "model": {"providerID": "anthropic", "id": "claude-opus-4-6", "variant": "max"},
-             "agent": "manager", "title": "manager"},
-            {"sid": "cc-warm001", "backend": "claude", "status": "bg-wait",
-             "model": {"providerID": "anthropic", "id": "claude-opus-4-6"},
-             "agent": "conductor", "title": "warm conductor"},
-            {"sid": "agy-aud001", "backend": "antigravity", "status": "busy",
-             "model": {"providerID": "google", "id": "gemini-3-pro"},
-             "agent": "auditor", "title": "auditor"},
-            {"sid": "ses_ds001", "backend": "opencode", "status": "bg-wait",
-             "model": {"providerID": "opendesign", "id": "deepseek-v4.1-flash"},
-             "agent": "quick-ds41opendesign-flash", "title": "helper"},
-            {"sid": "ses_gpt_bgwait", "backend": "opencode", "status": "bg-wait",
-             "model": {"providerID": "openai", "id": "gpt-6.1-sol", "variant": "xhigh"},
-             "agent": "quick-sol61-xhigh", "title": "waiting worker"},
-            {"sid": stalled, "backend": "opencode", "status": status,
-             "model": {"providerID": "openai", "id": "gpt-6.1-sol", "variant": "xhigh"},
-             "agent": "quick-sol61-xhigh"},
-        ],
-    })
-    _write_feed(tmp_path, "room", {
-        "ok": True, "as_of": now, "items": [
-            {"id": "cc-mgr001", "backend": "claude", "state": "open", "recency": now - 120},
-            {"id": "cc-warm001", "backend": "claude", "state": "open", "recency": now - 180},
-            {"id": "agy-aud001", "backend": "antigravity", "state": "open", "recency": now - 240},
-            {"id": "ses_ds001", "backend": "opencode", "state": "open",
-             "model": {"providerID": "opendesign", "id": "deepseek-v4.1-flash"},
-             "agent": "quick-ds41opendesign-flash", "recency": now - 360},
-            {"id": "ses_gpt_bgwait", "backend": "opencode", "state": "open",
-             "model": {"providerID": "openai", "id": "gpt-6.1-sol", "variant": "xhigh"},
-             "agent": "quick-sol61-xhigh", "recency": now - 480},
-            {"id": stalled, "backend": "opencode", "state": "open",
-             "model": {"providerID": "openai", "id": "gpt-6.1-sol", "variant": "xhigh"},
-             "agent": "quick-sol61-xhigh", "recency": now - 900.0, "created": now - 1800.0,
-             "title": "stalled worker (room)"},
-        ],
-    })
-    _write_feed(tmp_path, "peek", build_receipt(
-        "ok", session=stalled,
-        tools=[{"name": "read", "state": "completed"}, {"name": "bash", "state": "completed"}]))
-    done = _run(["bash", here / "wake.sh"], cwd=tmp_path, env=env, timeout=120)
+    pages = {"1": page([wake_row(stalled, phase=phase, title="stalled worker (room)")], as_of=now)}
+    turns = {stalled: {
+        "ok": True, "as_of": now,
+        "coverage": {"store": "ok", "opencode": "ok"}, "stale": [],
+        "data": {"session": stalled, "copy": "live"},
+        "items": [{"address": f"turn:{stalled}@msg_1", "message_id": "msg_1", "role": "assistant",
+                   "ts": now - 900, "preview": "fixture", "tool_count": 2,
+                   "text": "SECRET BODY TEXT", "body": "SECRET BODY",
+                   "tools": [{"name": "read", "state": {"status": "completed"}}],
+                   "tool_states": [{"name": "read", "state": "completed"},
+                                   {"name": "bash", "state": "completed"}]}],
+        "has_more": False, "next_cursor": None, "error": None}}
+    done, calls, scrapers = wake_tree(tmp_path, pages, turns)
     assert done.returncode == 0, (done.stdout, done.stderr)
-    assert not Path(env["TEST_SCRAPERS"]).exists(), "wake still invokes grep or awk"
-    assert "RUNNING 6 sessions · managers active 1" in done.stdout, done.stdout
+    assert not scrapers.exists(), "wake still invokes grep or awk"
+    asked = [json.loads(line) for line in calls.read_text().splitlines()]
     detail_lines = [line for line in done.stdout.splitlines() if " last msg " in line]
-    assert len(detail_lines) == 1, done.stdout
-    detail = detail_lines[0]
-    assert detail.startswith(f"{stalled} {status} last msg "), detail
-    assert detail.endswith("· stalled worker (room)  <<< STALL SIGNATURE"), detail
-    assert "read [completed] bash [completed]" in detail, detail
-    age = int(re.search(r"last msg (\d+)s", detail).group(1))
-    assert 895 <= age <= 910, detail          # float-seconds room.json `recency`, last_call_at absent
-    for absent in ("cc-mgr001", "cc-warm001", "agy-aud001", "ses_ds001", "ses_gpt_bgwait"):
-        assert absent not in done.stdout, (absent, done.stdout)
-    asked = [json.loads(line) for line in Path(env["TEST_CALLS"]).read_text().splitlines()]
-    assert all("--json" in args and "--receipt-file" not in args for args in asked), asked
-    peeked = [args for args in asked if args and args[0] == "peek"]
-    assert len(peeked) == 1 and stalled in peeked[0], asked
+    turn_calls = [args for args in asked if args[:2] == ["room", "turns"]]
+    if phase == "running":
+        assert "RUNNING 1 OpenCode GPT sessions" in done.stdout, done.stdout
+        assert len(detail_lines) == 1, done.stdout
+        detail = detail_lines[0]
+        assert detail.startswith(f"{stalled} running last msg "), detail
+        assert "read [completed] bash [completed]" in detail, detail
+        assert detail.endswith("stalled worker (room)  <<< STALL SIGNATURE"), detail
+        age = int(re.search(r"last msg (\d+)s", detail).group(1))
+        assert 895 <= age <= 910, detail          # the turn's `ts`, never a retired view status
+        assert len(turn_calls) == 1 and stalled in turn_calls[0], asked
+        assert "--last" in turn_calls[0], turn_calls[0]
+        assert turn_calls[0][turn_calls[0].index("--last") + 1] == "1", turn_calls[0]
+        assert "--body" not in turn_calls[0] and "--include-tool-bodies" not in turn_calls[0], turn_calls[0]
+        assert "SECRET BODY" not in done.stdout, done.stdout
+    else:
+        assert "RUNNING 0 OpenCode GPT sessions" in done.stdout, done.stdout
+        assert detail_lines == [], done.stdout
+        assert turn_calls == [], asked
+    assert not any(args and args[0] in ("view", "peek") for args in asked), asked
