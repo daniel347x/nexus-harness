@@ -17,7 +17,7 @@
   //   id=opc-pane@createComposer,
   //   slice_labels=opc-pane,opc-composer,
   //   kind=ast,
-   //   comment=One page's composer shell: nonblocking snapshot writes precede effects; one tab token recorder and surface adapter set own work. Storage events read the current claim; explicit take-back loads current words even before a foreign event and retains only the still-known open views. Reload itself still opens only main. A failed view callback reports through the existing notice without stopping other views or admitted effects. Reply metadata writer destination and desktop admission keep their owners. Failure never gates words. Trace records whitelisted identities and, for each finished chunk Refine structure pass, its outcome (changed, unchanged, dropped or failed) with character counts, never words. Cancel and lost ownership invalidate callbacks. Only explicit adapter acknowledgement removes Send words.,
+   //   comment=One page's composer shell: nonblocking snapshot writes precede effects; one tab token recorder and surface adapter set own work. Storage events read the current claim; explicit take-back loads current words even before a foreign event and retains only the still-known open views. Reload itself still opens only main. A failed view callback reports through the existing notice without stopping other views or admitted effects. Reply metadata writer destination and desktop admission keep their owners. Failure never gates words. Trace records whitelisted identities and, for each finished chunk Refine structure pass, its outcome (changed, unchanged, dropped or failed) with character counts, never words. A box's registered adapter declaring backgroundStructure: true opts that box into the core's background structure pass. Cancel and lost ownership invalidate callbacks. Only explicit adapter acknowledgement removes Send words.,
   // ]
   function create(options = {}) {
     const core = options.core || root.ComposerCore, win = options.window || root;
@@ -75,7 +75,7 @@
       if (!job || !['chunk', 'refine', 'structure'].includes(job.kind)) return null;
       const outcome = event.type === 'jobFailed' ? 'failed' : was.text !== job.base ? 'dropped'
         : (state.pills[event.pill]?.version || 0) !== (was.version || 0) ? 'changed' : 'unchanged';
-      return [job.kind, outcome, typeof job.passage === 'string' ? job.passage.length : null,
+      return [job.background ? 'background-structure' : job.kind, outcome, typeof job.passage === 'string' ? job.passage.length : null,
         typeof event.result === 'string' ? event.result.length : Array.isArray(event.result) ? event.result.length : null];
     }
     function trace(event, out, before) {
@@ -209,7 +209,9 @@
         state = freeze(core.reduce(state, { type: 'say', audio: true }).state);
       }
       const priorSend = admission?.();
-      const before = state, out = core.reduce(state, event, { sendId: uuid, sendBlocked: !!priorSend });
+      // The surface that owns a box's structure adapter decides whether that box structures between chunks.
+      const before = state, out = core.reduce(state, event, { sendId: uuid, sendBlocked: !!priorSend,
+        backgroundStructure: box => adapterFor(box).backgroundStructure === true });
       if (!out.refused) state = freeze(out.state);
       trace(event, out, before);
       if (!out.refused && state.owner) persist(); // the saved send id precedes its first adapter call

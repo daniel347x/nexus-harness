@@ -116,12 +116,30 @@
 
   // R4: exactly one ordered work list per pill. Transcription can return out of order;
   // only the head of this list may append words or start a provider/writer/Send.
+  // @beacon[
+  //   id=opc-pane@composerPump,
+  //   slice_labels=opc-pane,opc-composer,
+  //   kind=ast,
+  //   comment=Advances one pill's ordered work list: lands a ready chunk at the end and starts its Refine, joins and starts a Send, or starts a Refine/structure/writer job, taking each job's base as it starts. When the list drains in a box whose surface opts in (ctx.backgroundStructure, the /m main box), a pill with chunk words landed since its last structure pass queues one background structure pass; chunks cut meanwhile wait behind it. No timer.,
+  // ]
   function pump(ctx, id) {
     const s = ctx.s;
     for (;;) {
       const p = s.pills[id]; if (!p) return;
       const job = p.work[0];
-      if (!job) { if (p.phase === 'waiting' && !joinedBy(s, id)) p.phase = 'writing'; return; }
+      if (!job) {
+        if (p.phase === 'waiting' && !joinedBy(s, id)) p.phase = 'writing';
+        // The background pass: a box whose surface opts in structures its pill once every chunk that
+        // landed since the last pass has drained (an empty work list holds no cut, transcribing or
+        // cleaning chunk). Chunks cut meanwhile queue behind it, so its base never goes stale under them.
+        if (p.chunkedSinceStructure && p.phase === 'writing' && s.owner && s.order[p.box]?.includes(id) &&
+            !joinedBy(s, id) && ctx.backgroundStructure?.(s.boxes[p.box])) {
+          enqueue(ctx, p, { kind: 'structure', stage: 'queued', background: true });
+          ctx.notes.push('Every chunk in the ' + name(s, id) + ' is in; its background structure pass starts.');
+          continue;
+        }
+        return;
+      }
       if (job.kind === 'chunk') {
         if (job.stage === 'cleaning') return;
         const c = s.chunks[job.n];
@@ -133,6 +151,7 @@
         }
         const before = p.text.replace(/\s+$/, ''), prefix = before ? before + '\n\n' : '';
         setText(p, prefix + c.text);
+        p.chunkedSinceStructure = true; // in-memory only (never in the snapshot): a reload starts nothing
         job.stage = 'cleaning'; job.base = p.text;
         job.region = root.opcRefineCore.passage(p.text, prefix.length, p.text.length);
         job.passage = job.region.transcription;
@@ -184,6 +203,7 @@
       if (job.kind === 'refine' && job.reuseClean && !p.text.trim()) { p.work.shift(); continue; }
       if (job.stage === 'running') return;
       job.stage = 'running'; job.base = p.text;
+      if (job.kind === 'structure') delete p.chunkedSinceStructure; // any pass covers every chunk landed so far
       if (job.kind === 'refine') {
         job.region = root.opcRefineCore.passage(p.text, job.selectionStart, job.selectionEnd, job.afterBreak);
         job.passage = job.region.transcription;
@@ -282,10 +302,10 @@
   //   id=opc-pane@composerReduce,
   //   slice_labels=opc-pane,opc-composer,
   //   kind=ast,
-  //   comment=The one pure composer reducer for every box pill recorder chunk and work list. Reply Plus preserves older source; writers advance to separate meanwhile words, and a stopped RA&B -> Send gap focuses the first empty block pill with stopped/did-not-send wording. Cancelling a joined Reply Refine releases sibling parts and aborts their continuation Refines. Take-back fills still-open known boxes from current words without restoring deleted pills. Note writing queues cuts and through closes at admission. One Undo empty Save recoverable Delete captured choices retained ids acknowledgement isolation and desktop admission keep their owners. No automatic reload work or alternate words store.,
+  //   comment=The one pure composer reducer for every box pill recorder chunk and work list. Reply Plus preserves older source; writers advance to separate meanwhile words, and a stopped RA&B -> Send gap focuses the first empty block pill with stopped/did-not-send wording. Cancelling a joined Reply Refine releases sibling parts and aborts their continuation Refines. Take-back fills still-open known boxes from current words without restoring deleted pills. Note writing queues cuts and through closes at admission. One Undo empty Save recoverable Delete captured choices retained ids acknowledgement isolation and desktop admission keep their owners. backgroundStructure(box) names the boxes whose drained chunks start one background structure pass (the /m main box). No automatic reload work or alternate words store.,
   // ]
-  function reduce(state, e, { sendId, sendBlocked = false } = {}) {
-    const s = clone(state), ctx = { s, notes: [], effects: [], sendId, sendBlocked }, r = s.recorder;
+  function reduce(state, e, { sendId, sendBlocked = false, backgroundStructure = null } = {}) {
+    const s = clone(state), ctx = { s, notes: [], effects: [], sendId, sendBlocked, backgroundStructure }, r = s.recorder;
     const no = (refused, ask = null) => ({ state, effects: [], notes: [], refused, ask });
     const pillOf = id => s.pills[id] || null;
     if (!s.owner && !WORLD.has(e.type)) return no('The pills are open in another tab. Take them back to write here.');
@@ -686,7 +706,7 @@
       return '🎙 chunk ' + j.n + ' transcribing';
     }
     if (j.kind === 'refine') return j.stage === 'running' ? '✨ Refine running' : 'Refine';
-    if (j.kind === 'structure') return j.stage === 'running' ? '🧱 structure pass running' : 'structure pass';
+    if (j.kind === 'structure') return (j.stage === 'running' ? '🧱 structure pass running' : 'structure pass') + (j.background ? ' (between chunks)' : '');
     if (j.kind === 'write') {
       const writer = s.boxes[p.box].kind === 'note' ? 'note writer' : 'block writer';
       return j.stage === 'running' ? '✍️ ' + writer + ' running' : writer;

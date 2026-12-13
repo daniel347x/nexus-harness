@@ -211,6 +211,31 @@ test('server trace contains state and ownership facts, never words, credentials 
   assert.doesNotMatch(JSON.stringify(r.c.diagnostics()), /private dictated|Private Manager|credential/);
 });
 
+test('only a box whose registered adapter declares backgroundStructure structures between chunks', async () => {
+  const heard = ['first spoken words for the main box', 'second words', 'words for the reply instruction'];
+  let n = 0, audio = true;
+  const structures = [];
+  const r = shell({ recorder: { start() {}, stop() {}, pause() {}, resume() {}, hasAudio: () => audio,
+    cut: () => ({ pcm: true }), transcribe: async () => ({ text: heard[n++] }) } });
+  const ports = kind => ({ refine: async context => context.job.passage,
+    structure: async context => { structures.push([kind, !!context.job.background]);
+      return structures.length > 1 ? [] : [{ op: 'heading', find: 'first spoken words for', replace: '## Main\n\nfirst spoken words for' }]; } });
+  r.c.register('main', { ...ports('main'), backgroundStructure: true });
+  r.c.register('reply', ports('reply'));
+  r.c.record();
+  r.c.chunk(); await r.c.settled();
+  assert.deepEqual(structures, [['main', true]], 'the main box drained and structured once');
+  assert.ok(r.c.state().pills.p1.text.startsWith('## Main\n\nfirst spoken words for the main box'));
+  r.c.chunk(); await r.c.settled();
+  assert.deepEqual(structures, [['main', true], ['main', true]], 'the next drained chunk earns one more pass');
+  assert.equal(r.c.state().pills.p1.text, '## Main\n\nfirst spoken words for the main box\n\nsecond words');
+  audio = false; r.c.openBox('reply-1', 'reply', 'Manager A', 'Reply'); audio = true;
+  r.c.chunk(); await r.c.settled();
+  assert.equal(structures.length, 2, 'a Reply box without the declaration gets no pass');
+  const outcomes = r.c.diagnostics().filter(row => row.outcome).map(row => row.outcome.slice(0, 2));
+  assert.deepEqual(outcomes.filter(([kind]) => kind !== 'chunk'), [['background-structure', 'changed'], ['background-structure', 'unchanged']]);
+});
+
 test('the server trace says what each chunk Refine did to the pill, by counts and states, never words', async () => {
   const heard = ['private first words', 'private second words', 'private third words', 'private fourth words'];
   const answers = [

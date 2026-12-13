@@ -6,11 +6,11 @@ require('../static/refine-core.js');
 require('../static/structure-pass.js');
 const C = require('../static/composer-core.js');
 
-function rig(selected = 'Manager A') {
+function rig(selected = 'Manager A', { backgroundStructure = null } = {}) {
   let state = C.initial({ selected }), effects = [], serial = 0;
   const event = e => {
     const before = JSON.stringify(state);
-    const out = C.reduce(state, e, { sendId: () => 'saved-send-' + ++serial });
+    const out = C.reduce(state, e, { sendId: () => 'saved-send-' + ++serial, backgroundStructure });
     assert.equal(JSON.stringify(state), before, 'the reducer never changes its input');
     if (!out.refused) state = out.state;
     effects = out.effects;
@@ -180,6 +180,65 @@ test('real structure plan/apply runs at Finish, with one Undo and no background 
   assert.equal(r.s.pills.p1.text, expected);
   assert.equal(r.s.pills.p1.undo, text);
   assert.deepEqual(r.s.pills.p1.work, []);
+});
+
+// Dan, 2026-12-13: structure while no chunk is en route; later chunks follow the pass's completion.
+const mainOnly = box => box.kind === 'main';
+const heading = find => [{ op: 'heading', find, replace: '## Heading\n\n' + find }];
+test('background pass: drained chunks start one pass, a chunk cut during it waits behind it, one pass per drained state', () => {
+  const r = rig('Manager A', { backgroundStructure: mainOnly });
+  r.act({ type: 'record' });
+  r.cut('a'); r.act({ type: 'heard', chunk: 1, text: 'first words of the draft' });
+  r.cut('b');                                                   // chunk 2 en route: chunk 1 draining is not enough
+  clean(r, 'p1');
+  assert.deepEqual(r.s.pills.p1.work.map(j => j.kind), ['chunk'], 'no pass while a chunk is en route');
+  r.act({ type: 'heard', chunk: 2, text: 'second words here' }); clean(r, 'p1');
+  assert.deepEqual(r.s.pills.p1.work.map(j => [j.kind, j.stage, !!j.background]), [['structure', 'running', true]]);
+  assert.equal(r.effects.filter(e => e.do === 'run' && e.job === 'structure').length, 1);
+  const base = r.s.pills.p1.text;
+  r.cut('c'); r.act({ type: 'heard', chunk: 3, text: 'third words arrive meanwhile' });
+  assert.equal(r.s.pills.p1.text, base, 'a chunk heard during the pass waits; its words are not appended yet');
+  assert.deepEqual(r.s.pills.p1.work.map(j => [j.kind, j.stage]), [['structure', 'running'], ['chunk', 'waiting']]);
+  const ops = heading('FIRST WORDS OF THE DRAFT'), S = globalThis.opcStructure;
+  const structured = S.apply(base, S.plan(base, ops).edits).text;
+  assert.ok(structured.startsWith('## Heading\n\nFIRST WORDS OF THE DRAFT'));
+  r.done('p1', ops);
+  assert.equal(r.s.pills.p1.work[0].kind, 'chunk');
+  assert.equal(r.s.pills.p1.work[0].base, structured + '\n\nthird words arrive meanwhile',
+    'the pass applied over its untouched base, then the waiting chunk landed and took its base');
+  clean(r, 'p1');
+  assert.equal(r.s.pills.p1.text, structured + '\n\nTHIRD WORDS ARRIVE MEANWHILE', 'the chunk Refine applied, nothing dropped');
+  assert.deepEqual(r.s.pills.p1.work.map(j => [j.kind, !!j.background]), [['structure', true]], 'a new drained chunk earns one new pass');
+  r.done('p1', []);
+  assert.deepEqual(r.s.pills.p1.work, [], 'no further pass until another chunk lands and drains');
+  assert.equal(r.s.pills.p1.note, '');
+});
+
+test('background pass: Send waits for it to apply, a typed edit wins, and no opt-in or a Reply box means no pass', () => {
+  const r = rig('Manager A', { backgroundStructure: mainOnly });
+  r.act({ type: 'record' }); r.cut('a'); r.act({ type: 'heard', chunk: 1, text: 'words to send now' }); clean(r, 'p1');
+  r.act({ type: 'send', pill: 'p1', to: 'Manager A' });
+  assert.deepEqual(r.s.pills.p1.work.map(j => j.kind), ['structure', 'send']);
+  assert.equal(r.s.pills.p1.phase, 'waiting');
+  r.done('p1', heading('WORDS TO SEND NOW'));
+  assert.equal(r.s.pills.p1.work[0].stage, 'sending', 'the Send starts only after the pass applied');
+  assert.ok(r.s.pills.p1.text.startsWith('## Heading'));
+
+  const typed = rig('Manager A', { backgroundStructure: mainOnly });
+  typed.act({ type: 'record' }); typed.cut('a'); typed.act({ type: 'heard', chunk: 1, text: 'words he edits' }); clean(typed, 'p1');
+  typed.type('p1', 'WORDS HE EDITS by hand');
+  typed.done('p1', heading('WORDS HE EDITS'));
+  assert.equal(typed.s.pills.p1.text, 'WORDS HE EDITS by hand', 'the existing equality rule keeps his edit');
+  assert.deepEqual(typed.s.pills.p1.work, [], 'a dropped pass does not run again by itself');
+
+  for (const option of [null, mainOnly]) {
+    const plain = rig('Manager A', { backgroundStructure: option }), box = option ? 'reply-1' : 'main';
+    if (option) write(plain, box);
+    plain.act({ type: 'record' });
+    const id = plain.s.shown[box];
+    plain.cut('a'); plain.act({ type: 'heard', chunk: 1, text: 'no pass here' }); clean(plain, id);
+    assert.deepEqual(plain.s.pills[id].work, [], (option ? 'a Reply box' : 'the main box without opt-in') + ' keeps today\'s behaviour');
+  }
 });
 
 test('real structure rejects a word-changing format but accepts the engine fix operation', () => {

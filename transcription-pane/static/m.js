@@ -238,7 +238,7 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
   //   id=opc-pane@phoneComposerPorts,
   //   slice_labels=opc-pane,opc-composer,
   //   kind=ast,
-   //   comment=Bind shared composer jobs to the existing phone settings context pin provider and structure engines. Each job keeps its captured context and signal; completion records provider counters and the thinking reminder without hiding a snapshot failure. A successful zero-edit structure response keeps the existing nothing-to-change feedback only while its captured words and job still match. No words work list recorder or Send slot lives here.,
+   //   comment=Bind shared composer jobs to the existing phone settings context pin provider and structure engines. Each job keeps its captured context and signal; completion records provider counters and the thinking reminder without hiding a snapshot failure. A successful zero-edit explicit structure response keeps the existing nothing-to-change feedback only while its captured words and job still match; a background pass between chunks stays quiet. No words work list recorder or Send slot lives here.,
   // ]
   function phoneComposerPorts() {
     const ports=opcPhoneComposer.create({
@@ -260,7 +260,8 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
     });
     return {...ports,async structure(context) {
       const ops=await ports.structure(context), p=composer.state().pills[context.pill];
-      if (p?.text===context.text && p.work[0]?.id===context.job.id && !composer.storageError()) {
+      // A background pass between chunks stays quiet when it finds nothing; an explicit pass says so.
+      if (!context.job.background && p?.text===context.text && p.work[0]?.id===context.job.id && !composer.storageError()) {
         const {edits,skipped}=opcStructure.plan(context.text,ops);
         if (!edits.length) notice('🧱 Structure pass: nothing to change'+(skipped.length ? ' ('+skipped.length+' skipped)' : '')+'.');
       }
@@ -271,11 +272,12 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
   //   id=opc-pane@registerPhoneComposers,
   //   slice_labels=opc-pane,opc-composer,
   //   kind=ast,
-  //   comment=Bind the real phone context provider delivery and launch adapters once independently of DOM mounts. Main and opening Sends share retained-id transport; reason and New Manager use captured launch choices and acknowledge only a held opening. Views never own an adapter queue or another word store.,
+  //   comment=Bind the real phone context provider delivery and launch adapters once independently of DOM mounts. Main and opening Sends share retained-id transport; reason and New Manager use captured launch choices and acknowledge only a held opening. Only the main box opts into the core's background structure pass between chunks (backgroundStructure). Views never own an adapter queue or another word store.,
   // ]
   function registerPhoneComposers() {
     const ports=phoneComposerPorts();
-    composer.register('main',{...ports,capture:capturedManager,
+    // Dan, 2026-12-13: structure while no chunk is en route; later chunks follow its completion.
+    composer.register('main',{...ports,capture:capturedManager,backgroundStructure:true,
       refine:paneActivity('refine',ports.refine),structure:paneActivity('refine',ports.structure),
       send:paneActivity('send',delivery.send)});
     for (const which of Object.keys(ADDED)) composer.register(which,{...ports,capture:()=>captureLaunch(which),

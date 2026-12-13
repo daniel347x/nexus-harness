@@ -3222,7 +3222,8 @@ start; the second button then appears: **⏎** submits a chunk while recording c
 **▶** resumes. While paused, the second button finishes. Each chunk is appended and kept by that box's existing text owner, then
 its ordinary Refine cleans only that chunk with the earlier words as context. Scribe's doubted words use one shared
 block in `refine-core.js`, from `refine-defaults.js`; manual typed and Wispr requests carry no such block.
-The phone core structures only at Finish or an explicit Structure action. The legacy
+The phone core structures at Finish, at an explicit Structure action and, in the `/m` main box only, between chunks
+(below: *the background pass on the phone core*). The legacy
 `opcStructure` lane still supplies Finish and idle work for the unmigrated surfaces.
 
 | Box | Refine context | Paused finish action |
@@ -6385,8 +6386,16 @@ normal Refine's system prompt (a saved override too), the conversation, then the
 the main box gets the same pass about 9 s after a region Refine (a selection or After ---) that applied, never after a
 whole-box Refine; Send, its keys and RA&S's Send wait for a running pass in the bar under the box (Send now, ✕ Cancel
 send), which then shows what changed with ↶ (`app.js` `desktopStructure`, `tests/desktop-structure.test.cjs`; a desktop
-reload). Core-backed phone, Reply, shared note and Boom
-boxes instead run structure at explicit Finish on that pill's work list, with no idle pass. Notes use their own
+reload). Core-backed Reply, shared note and Boom boxes instead run structure at explicit Finish on that pill's work
+list, with no idle pass. **The background pass on the phone core** (2026-12-13, Dan's ruling): the `/m` main box, whose
+adapter registers `backgroundStructure: true` (`m.js` `registerPhoneComposers`), queues one structure pass on its
+pill's own work list the moment every chunk that landed since the last pass has drained (no chunk cut, transcribing or
+cleaning; words still being spoken are not a chunk), with no timer and no delay (`composer-core.js` `pump`). A chunk
+cut or heard meanwhile waits behind it and lands, taking its Refine base, only after the pass has applied; a Send,
+RA&S or Finish waits for the pass the same way, and Finish still runs its own final pass after it. A pass runs again
+only after a new chunk lands and drains; a typed edit during it keeps the words and drops the pass, as for every
+structure result. A pass that finds nothing stays quiet (no notice), and its trace row reads `background-structure`.
+Notes use their own
 Refine context (the item, conversation after it and NOTE MODE; a View note's text alone).
 Save waits behind already queued work in that same list; Close only cuts and cleans, never starts an idle pass. The button is
 the recording's only sign: red with the time since the last chunk and a small count of chunks on their way, amber (…)
