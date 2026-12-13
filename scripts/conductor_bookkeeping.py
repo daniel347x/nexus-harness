@@ -2689,9 +2689,10 @@ def _state_edits(state, changes, removals=()):
     return edits, note
 
 
-def _program_is_quick(root, *, room=None) -> bool:
-    """Room's program kind decides quick or full; an unreadable or unknown Room fails closed, never the historical
-    authored record (which could misclassify a promoted full program). Tests inject ``runtime.room``."""
+def _program_is_quick(program, *, room=None) -> bool:
+    """Read Room's kind using the caller's bracketed program handle, never a scried row or authored record.
+
+    Room's refusals retain their own code and message. Tests inject ``runtime.room``."""
     opened = None
     if room is None:
         from engine.room import Room
@@ -2702,16 +2703,26 @@ def _program_is_quick(root, *, room=None) -> bool:
                                    code="state_invalid") from error
         room = opened
     try:
-        answer = room.program(root.get("ap_id") or root.get("id"))
+        answer = room.program(program)
     except Exception as error:  # noqa: BLE001
         raise BookkeepingError(f"Room could not read the program kind: {error}", code="state_invalid") from error
     finally:
         if opened is not None:
             opened.store.close()
-    data = (answer.get("data") or {}) if isinstance(answer, dict) else {}
-    kind = data.get("kind") if isinstance(data, dict) else None
-    if kind not in ("quick", "full"):
+    _require(isinstance(answer, dict), "Room returned an unreadable program kind answer.", code="state_invalid")
+    if not answer.get("ok"):
+        error = answer.get("error")
+        detail = ": ".join(str(error[key]) for key in ("code", "message") if error.get(key) is not None) if (
+            isinstance(error, dict)) else str(error or "no error detail was returned")
+        raise BookkeepingError(f"Room refused the program kind read for {program}: {detail}", code="state_invalid")
+    data = answer.get("data")
+    _require(data is None or isinstance(data, dict), "Room returned unreadable program kind data.",
+             code="state_invalid")
+    kind = data.get("kind") if data else None
+    if kind is None:
         raise BookkeepingError("Room has no authoritative program kind.", code="state_invalid")
+    _require(kind in ("quick", "full"), f"Room returned an unrecognized program kind: {kind!r}.",
+             code="state_invalid")
     return kind == "quick"
 
 
@@ -2719,12 +2730,12 @@ def _program_is_quick(root, *, room=None) -> bool:
 #   id=conductor-bookkeeping@state_adapter,
 #   slice_labels=opc-basic,opc-program-core,
 #   kind=ast,
-#   comment=Select canonical ConductorState or the quick root state through Room's authoritative program kind (an unreadable or unknown Room fails closed; the offline harness injects its Room seam) and retain its exact authored note and owned YAML window; this is assignment bookkeeping rather than a native session inventory.,
+#   comment=Select canonical ConductorState or the quick root state through Room's kind for the explicit caller program handle, never the scried row identity; preserve Room's refusals and retain the exact authored note and owned YAML window. The offline harness injects its Room seam; this is assignment bookkeeping rather than a native session inventory.,
 # ]
-def state_adapter(root, nodes, *, room=None):
-    """Select the existing state owner and retain its exact note/window for later edits."""
+def state_adapter(root, nodes, *, program, room=None):
+    """Select the existing state owner by the caller's program handle and retain its exact note/window."""
     from oc_registry import state_record
-    is_quick = _program_is_quick(root, room=room)
+    is_quick = _program_is_quick(program, room=room)
     if is_quick:
         key, node, kind = "quick_state", root, "quick"
         _record(root["note"], key, required=True)
@@ -3139,11 +3150,27 @@ def _quick_root(note: str) -> tuple[dict, dict] | None:
 #   id=conductor-bookkeeping@_light_context,
 #   slice_labels=opc-basic,opc-program-core,
 #   kind=ast,
-#   comment=O(1) startup context from SQLite prog_conductor_state plus open items and one shallow root depth=1 read: the planner value is the unabridged baton (never the <=8 KiB display mirror), the state note is the bounded renderer's output, and Room.policy (index-only over the runtime's own store) is the one policy authority with a shallow pre-index fallback and a fail-closed migrated program; zero history-Dock children read and no Unit recursion. Bare test doubles keep the legacy inventory seam.,
+#   comment=O(1) startup context from SQLite prog_conductor_state plus open items and one shallow root depth=1 read: carry the caller's bracketed program handle for kind reads, resolving UUID-only input through node.resolve's AP-ID field. The planner value is the unabridged baton (never the <=8 KiB display mirror), the state note is the bounded renderer's output, and Room.policy (index-only over the runtime's own store) is the policy authority with a shallow pre-index fallback and a fail-closed migrated program; zero history-Dock children read and no Unit recursion. Bare test doubles keep the legacy inventory seam.,
 # ]
 async def _light_context(program, runtime):
-    """O(1) startup context: SQLite authority plus one shallow root read, zero history children."""
+    """O(1) startup context with the caller's AP-ID, resolved through node identity when given a UUID."""
     wf = runtime.wf
+    if not isinstance(program, str) or not AP_ID.fullmatch(program):
+        try:
+            resolved = _reply(await wf.call("node", "resolve", {"node_handle": program}))
+        except Exception as error:  # noqa: BLE001 — identity failure is not a title or note lookup
+            raise BookkeepingError(f"Workflowy could not resolve the program {program}: {error}",
+                                   code="state_invalid") from error
+        error = resolved.get("error")
+        if resolved.get("success") is False or error:
+            detail = ": ".join(str(error[key]) for key in ("code", "message") if error.get(key) is not None) if (
+                isinstance(error, dict)) else str(error or "no error detail was returned")
+            raise BookkeepingError(f"Workflowy refused the program identity read for {program}: {detail}",
+                                   code="state_invalid")
+        ap = resolved.get("ap_id") or (resolved.get("detail") or {}).get("ap_id")
+        _require(isinstance(ap, str) and AP_ID.fullmatch(ap),
+                 f"The program {program} resolved without a bracketed AP-ID.", code="state_invalid")
+        program = ap
     root_name, root_note = await wf.read_note(program)
     if not _engine_backed(runtime):
         inventory = getattr(runtime, "inventory", None)
@@ -3161,7 +3188,7 @@ async def _light_context(program, runtime):
         root = {**root, "name": root_name, "note": root_note}
         children = [row for row in nodes if (row.get("parent_id") or row.get("parent")) == root_id]
         quick = _quick_root(root_note)
-        state = state_adapter(root, nodes, room=getattr(runtime, "room", None))
+        state = state_adapter(root, nodes, program=program, room=getattr(runtime, "room", None))
         policy = quick[0] if quick else _record(root_note, "policy")
         if not policy:
             handle = state["value"].get("stage_configuration")
@@ -3207,7 +3234,7 @@ async def _light_context(program, runtime):
                  "window": rendered[window_start:window_end], "window_start": window_start, "window_end": window_end,
                  "bytes": len(rendered.encode("utf-8")), "basis": "SQLite prog_conductor_state mirror UTF-8"}
     else:
-        state = state_adapter(root, children, room=getattr(runtime, "room", None))
+        state = state_adapter(root, children, program=program, room=getattr(runtime, "room", None))
     # W1-F3 §6.1.4: Room is the one live policy authority. An authoritative answer is used exactly; an unreadable
     # one keeps the shallow quick/StageConfiguration fallback this O(1) startup read needs, and a migrated program
     # with no policy anywhere fails closed rather than running on a guessed policy.
@@ -3791,10 +3818,10 @@ async def plan_step(page: str, *, runtime, max_s: int | None = None) -> dict:
 #   id=conductor-bookkeeping@plan_handoff,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Plan the facts-only hand-over against live full or quick state and the sole registry with complete tidy inventory exact candidate edits Report human HTML link startup facts and measuring-only state and accepted PREFIX sizes; continue only the numbered session's own Report page titled and placed per the recipe never a same-numbered dry-run capture; use the existing self-resume dry run without writes or starts and pass it a requested successor model/variant that the preview also records.,
+#   comment=Plan the facts-only hand-over against live full or quick state and the sole registry with complete tidy inventory exact candidate edits Report human HTML link startup facts and measuring-only state and accepted PREFIX sizes; repeated kind measurements carry the context's caller program handle, never the scried root identity. Continue only the numbered session's own Report page titled and placed per the recipe never a same-numbered dry-run capture; use the existing self-resume dry run without writes or starts and pass it a requested successor model/variant that the preview also records.,
 # ]
 async def plan_handoff(program: str, request: dict, *, runtime) -> dict:
-    """Print the complete proposed stop while the existing launch owner supplies its own dry run."""
+    """Print the proposed stop and measure state using the caller identity carried by the context."""
     submitted_text = getattr(request, "submitted_text", None) or yaml.safe_dump(
         {"handoff_request": dict(request)}, sort_keys=False)
     request = parse_handoff_file(submitted_text, program)
@@ -3828,7 +3855,7 @@ async def plan_handoff(program: str, request: dict, *, runtime) -> dict:
     removals = set(state["value"]) - state_plan["after"].keys()
     state_plan["edits"], state_plan["note_after"] = _state_edits(state, changes, removals)
     after_state = state_adapter({**context["root"], "note": state_plan["note_after"]},
-                                context["tree"]["nodes"],
+                                context["tree"]["nodes"], program=context["program"],
                                 room=getattr(runtime, "room", None)) if state["kind"] == "quick" else {
         "bytes": len(state_plan["note_after"].encode("utf-8"))}
     card = ({"progress": request["card"]["progress"]} if "progress" in request["card"] else {}) if (
@@ -7051,7 +7078,7 @@ async def _execute_step_saga(plan, page, *, runtime, max_s):
 
 
 async def _execute_step_legacy(page: str, *, runtime, max_s: int | None = None) -> dict:
-    """Replay a finished receipt, or resume the full plan and cut it after final publication."""
+    """Replay or resume the plan, carrying its context's program handle through quick-state measurement."""
     plan = await _saved_step(page, runtime=runtime)
     if plan and _operation_finished(plan):
         return await _flush_finished_observations(copy.deepcopy(plan))
@@ -7140,7 +7167,7 @@ async def _execute_step_legacy(page: str, *, runtime, max_s: int | None = None) 
                              code="records_invalid", step="card and parse")
                     _, note = await runtime.wf.read_note(plan["state"]["handle"])
                     state = state_adapter({**plan["context"]["root"], "note": note},
-                                          plan["context"]["tree"]["nodes"],
+                                          plan["context"]["tree"]["nodes"], program=plan["context"]["program"],
                                           room=getattr(runtime, "room", None)) if (
                         plan["state"]["kind"] == "quick") else {"bytes": len(note.encode("utf-8"))}
                     journal.data.update(state_handle=plan["state"]["handle"], state_bytes_after=state["bytes"],
@@ -7488,9 +7515,10 @@ async def _link_handoff_report_legacy(journal, *, runtime, report):
 #   id=conductor-bookkeeping@_handoff_baton,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Capture chat-only Working notes, and under SQLite authority record sizes without any direct state edit; the legacy YAML baton body remains only for bare test doubles.,
+#   comment=Capture chat-only Working notes, and under SQLite authority record sizes without any direct state edit; the legacy YAML baton body measures quick state with the context's caller program handle and injected Room.,
 # ]
 async def _handoff_baton(journal, *, runtime):
+    """Write the existing baton and measure quick state with the carried caller identity and Room."""
     plan, captures = journal.plan, []
     for index, item in enumerate(plan["input"].get("chat_only_notes", [])):
         target = await capture_artifact(
@@ -7510,7 +7538,8 @@ async def _handoff_baton(journal, *, runtime):
     desired["handoff"]["unhandled_returns"] = copy.deepcopy(plan["input"].get("unhandled_returns", []))
     await _state_phase(journal, "write the baton", desired, runtime=runtime, baseline=journal.data["tidied_state"])
     _, note = await runtime.wf.read_note(plan["state"]["handle"])
-    measured = state_adapter({**plan["context"]["root"], "note": note}, plan["context"]["tree"]["nodes"]) if (
+    measured = state_adapter({**plan["context"]["root"], "note": note}, plan["context"]["tree"]["nodes"],
+                             program=plan["context"]["program"], room=getattr(runtime, "room", None)) if (
         plan["state"]["kind"] == "quick") else {"bytes": len(note.encode("utf-8"))}
     journal.data["sizes"] = copy.deepcopy(plan["sizes"])
     journal.data["sizes"]["state"].update(bytes_after_tidy=measured["bytes"], after_basis="actual")

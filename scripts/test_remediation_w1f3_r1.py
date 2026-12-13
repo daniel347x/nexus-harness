@@ -268,12 +268,11 @@ def test_wo3_context_fails_closed_on_an_unknown_room_policy(tmp_path):
 
 
 def test_wo3_program_kind_fails_closed_and_never_reads_the_note(tmp_path):
-    root = {"ap_id": P, "id": "root-uuid", "note": QUICK_ROOT}
     with pytest.raises(B.BookkeepingError) as error:
-        B._program_is_quick(root, room=_Room(kind=None, program_ok=False))
+        B._program_is_quick(P, room=_Room(kind=None, program_ok=False))
     assert error.value.code == "state_invalid"
-    assert B._program_is_quick(root, room=_Room(kind="full")) is False      # the note's quick_state is not authority
-    assert B._program_is_quick(root, room=_Room(kind="quick")) is True
+    assert B._program_is_quick(P, room=_Room(kind="full")) is False      # the note's quick_state is not authority
+    assert B._program_is_quick(P, room=_Room(kind="quick")) is True
 
 
 def test_wo3_named_card_state_ignores_the_quick_note_fallback(monkeypatch):

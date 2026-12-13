@@ -128,10 +128,10 @@ def _legacy_room_seam(monkeypatch):
     HandoffRuntime.current = None
     HandoffRuntime.instances = []
 
-    def quick(root, *, room=None):
+    def quick(program, *, room=None):
         if room is None and HandoffRuntime.current is not None:
             room = HandoffRuntime.current.room
-        return program_is_quick(root, room=room)
+        return program_is_quick(program, room=room)
 
     monkeypatch.setattr(B, "_program_is_quick", quick)
     monkeypatch.setattr(B, "_engine_backed", lambda runtime: (
