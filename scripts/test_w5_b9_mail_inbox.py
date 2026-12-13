@@ -56,7 +56,7 @@ def test_atomic_admission_reservation_idempotence_and_rollback(tmp_path, monkeyp
         assert not w.store.read("SELECT n FROM seats_items WHERE n=?", (reserved,))
         old_count = w.store.read("SELECT COUNT(*) FROM msg_messages")[0][0]
         again = queue.commit_inbox_enqueue(w.store, w.mail, n=reserved, item_fields={},
-                    mail_kwargs={"key": msg["key"]}, now=T0)
+                    mail_kwargs={"key": msg["key"], "recipient": "role:inbox"}, now=T0)
         assert again == (n, msg, True)
         assert w.store.read("SELECT COUNT(*) FROM msg_messages")[0][0] == old_count
         with monkeypatch.context() as scoped:
@@ -70,7 +70,7 @@ def test_atomic_admission_reservation_idempotence_and_rollback(tmp_path, monkeyp
              author_kind="system_notice")
         with pytest.raises(StoreError):
             queue.commit_inbox_enqueue(w.store, w.mail, n=reserved, item_fields={},
-                                       mail_kwargs={"key": unrelated["key"]})
+                                       mail_kwargs={"key": unrelated["key"], "recipient": "role:inbox"})
 
 
 @pytest.mark.parametrize("path", ["deliver", "look", "retake"])
@@ -371,3 +371,131 @@ def test_additive_schema_and_watch_tuple_caller_remain_compatible(tmp_path):
         n = watch.raise_item(store, raised, source="census")
         assert watch.raise_item(store, raised, source="census") == n
         assert store.read("SELECT mail_id FROM seats_items WHERE n=?", (n,))[0][0] is None
+
+
+@pytest.mark.parametrize("recipient", ["manager", "role:primary", f"session:{MANAGER}", f"program:{PROGRAM}", None, "missing"])
+def test_chain1_direct_admission_rejects_missing_or_wrong_role_recipient_before_any_write(
+        tmp_path, monkeypatch, recipient):
+    with Store.open(tmp_path / FILE_NAME) as store:
+        Mail.ensure(store)
+        queue.ensure(store)
+        mail = Mail(store)
+        write = Mock(side_effect=AssertionError("invalid admission must not open a write transaction"))
+        send = Mock(side_effect=AssertionError("invalid admission must not call Mail.send"))
+        monkeypatch.setattr(store, "write", write)
+        monkeypatch.setattr(mail, "send", send)
+        kwargs = {"key": "wrong-recipient"}
+        if recipient != "missing":
+            kwargs["recipient"] = recipient
+        with pytest.raises(StoreError, match="recipient"):
+            queue.commit_inbox_enqueue(store, mail, n=1, item_fields={}, mail_kwargs=kwargs)
+        write.assert_not_called()
+        send.assert_not_called()
+        for table in ("msg_messages", "seats_items", "engine_events"):
+            assert store.read(f"SELECT COUNT(*) FROM {table}")[0][0] == 0
+
+
+@pytest.mark.parametrize("settled", ["delivered", "withdrawn", "returned"])
+def test_chain1_resend_manager_prior_via_inbox_refuses_before_reservation_capture_or_write(
+        tmp_path, monkeypatch, capsys, settled):
+    import oc_steer
+    from test_w2b_steer_ask_dr015 import cli_world
+    with cli_world(tmp_path, monkeypatch) as w:
+        queue.ensure(w.store)
+        prior = w.mail.send(key="manager-prior", kind="steer", sender="manager", recipient="manager",
+            body="A prior Manager message", authority="manager", sender_actor="manager",
+            sender_class="standing_role", author_kind="agent_steer")
+        w.mail.settle(prior["id"], attempt_id=None, state=settled)
+        before = {table: [tuple(r) for r in w.store.read(f"SELECT * FROM {table}")]
+                  for table in ("seats_counters", "seats_items", "msg_messages", "engine_events")}
+        captured = []
+        async def capture(*args, **kwargs):
+            captured.append(args)
+            return ()
+        monkeypatch.setattr(oc_steer, "_capture_steer", capture)
+        writes = Mock(side_effect=AssertionError("cross-recipient resend must not open a write transaction"))
+        monkeypatch.setattr(Store, "write", writes)
+        args = oc_steer.build_parser().parse_args(
+            ["--manager", "--asks", "--record", "--resend", f"M-{prior['id']}", "--file", "-"])
+        duty = {"inbox": {"session": INBOX, "title": "Inbox fixture", "status": "covering", "page": "[ap:HOME99]"},
+                "how": "a local fixture"}
+        assert asyncio.run(oc_steer.run_inbox(args, "Retry through the covering inbox", {}, duty,
+            who=w.identity, allocator=False, sender="110", note=None)) == 2
+        error = capsys.readouterr().err
+        assert "'manager'" in error and "'role:inbox'" in error
+        assert captured == []
+        writes.assert_not_called()
+        for table, old in before.items():
+            assert [tuple(r) for r in w.store.read(f"SELECT * FROM {table}")] == old
+
+
+@pytest.mark.parametrize("settled", ["delivered", "withdrawn", "returned"])
+def test_chain1_resend_inbox_prior_via_primary_refuses_without_untagged_mail_capture_or_write(
+        tmp_path, monkeypatch, capsys, settled):
+    import oc_steer
+    from test_w2b_steer_ask_dr015 import cli_world
+    with cli_world(tmp_path, monkeypatch) as w:
+        n, prior, _ = admit(w)
+        w.mail.settle(prior["id"], attempt_id=None, state=settled, extra_modules=("seats",))
+        before = {table: [tuple(r) for r in w.store.read(f"SELECT * FROM {table}")]
+                  for table in ("seats_counters", "seats_items", "msg_messages", "engine_events")}
+        captured = []
+        async def capture(*args, **kwargs):
+            captured.append(args)
+            return ()
+        monkeypatch.setattr(oc_steer, "_capture_steer", capture)
+        writes = Mock(side_effect=AssertionError("cross-recipient resend must not open a write transaction"))
+        monkeypatch.setattr(Store, "write", writes)
+        args = oc_steer.build_parser().parse_args(
+            ["--manager", "primary", "--asks", "--record", "--resend", prior["key"], "--file", "-"])
+        assert asyncio.run(oc_steer._enqueue_mail(
+            args, recipient="role:primary", text="An untagged retry", who=w.identity)) == 2
+        error = capsys.readouterr().err
+        assert "'role:inbox'" in error and "'role:primary'" in error
+        assert captured == []
+        writes.assert_not_called()
+        for table, old in before.items():
+            assert [tuple(r) for r in w.store.read(f"SELECT * FROM {table}")] == old
+
+
+@pytest.mark.parametrize("prior_state", ["delivered", "withdrawn", "returned", "pending", "delivering", "uncertain", "held"])
+def test_chain1_same_inbox_recipient_resend_preserves_repeat_reuse_and_resolve(
+        tmp_path, monkeypatch, prior_state):
+    import oc_steer
+    from test_w2b_steer_ask_dr015 import cli_world
+    with cli_world(tmp_path, monkeypatch) as w:
+        n, prior, _ = admit(w)
+        if prior_state == "delivering":
+            with w.store.write("msg") as tx:
+                tx.execute("UPDATE msg_messages SET state='delivering' WHERE id=?", (prior["id"],))
+        elif prior_state != "pending":
+            w.mail.settle(prior["id"], attempt_id=None, state=prior_state, extra_modules=("seats",))
+        captured = []
+        async def capture(*args, **kwargs):
+            assert not w.store.db.in_transaction
+            captured.append(args[2])
+            return ({"role": "steer_record", "parent_uuid": "parent", "node_uuid": "repeat-node"},)
+        monkeypatch.setattr(oc_steer, "_capture_steer", capture)
+        before_counter = w.store.read("SELECT value FROM seats_counters WHERE role='inbox' AND name='item'")[0][0]
+        args = oc_steer.build_parser().parse_args(
+            ["--manager", "--asks", "--record", "--resend", f"M-{prior['id']}", "--file", "-"])
+        duty = {"inbox": {"session": INBOX, "title": "Inbox fixture", "status": "covering", "page": "[ap:HOME99]"},
+                "how": "a local fixture"}
+        assert asyncio.run(oc_steer.run_inbox(args, "A same-recipient retry", {}, duty,
+            who=w.identity, allocator=False, sender="110", note=None)) == 0
+        fresh = prior_state in ("delivered", "withdrawn", "returned")
+        assert w.store.read("SELECT COUNT(*) FROM msg_messages")[0][0] == (2 if fresh else 1)
+        assert w.store.read("SELECT COUNT(*) FROM seats_items")[0][0] == (2 if fresh else 1)
+        assert w.store.read("SELECT value FROM seats_counters WHERE role='inbox' AND name='item'")[0][0] == \
+            before_counter + int(fresh)
+        assert len(captured) == int(fresh)
+        if fresh:
+            latest = dict(w.store.read("SELECT * FROM msg_messages ORDER BY id DESC LIMIT 1")[0])
+            entry = item(w, n + 1)
+            assert latest["recipient"] == "role:inbox" and latest["repeats"] == prior["id"]
+            assert entry["mail_id"] == latest["id"] and entry["state"] == "sending"
+            assert f"📥{n + 1} · A same-recipient retry" in latest["body"] == captured[0]
+        else:
+            expected = "delivering" if prior_state == "delivering" else "pending"
+            assert row(w.store, prior["id"])["state"] == expected
+            assert item(w, n)["mail_id"] == prior["id"]

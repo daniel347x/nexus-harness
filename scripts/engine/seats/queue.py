@@ -398,11 +398,14 @@ def reserve_item_number(store: Store, role: str = "inbox") -> int:
 #   id=engine-seats@queue_commit_inbox_enqueue,
 #   slice_labels=opc-engine,opc-desk-delivery,opc-mail,
 #   kind=ast,
-#   comment=Commit a reserved inbox item and its injected Mail message atomically in seats+msg. Reuse an already bound key without another item and reject unrelated key collisions; admission stays sending and never claims delivery.,
+#   comment=Verify the Mail recipient equals the item's canonical role before any write, then commit the reserved item and injected Mail message atomically in seats+msg. Reuse an already bound key without another item and reject unrelated key collisions; admission stays sending and never claims delivery.,
 # ]
 def commit_inbox_enqueue(store: Store, mail, *, role: str = "inbox", n: int, item_fields: dict,
                          mail_kwargs: dict, now: float | None = None) -> tuple[int, dict, bool]:
-    """Bind one reserved item to its integer Mail id; external record capture has already finished."""
+    """Require the role's exact recipient before any write, then bind the reserved item to its integer Mail id."""
+    recipient = f"role:{role}"
+    if mail_kwargs.get("recipient") != recipient:
+        raise StoreError(f"inbox admission recipient {mail_kwargs.get('recipient')!r} must equal {recipient!r}")
     ensure(store)
     mail.require_live()
     ts = time.time() if now is None else float(now)

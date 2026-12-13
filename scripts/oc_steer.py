@@ -1699,7 +1699,7 @@ async def _enqueue_mail(args, *, recipient: str, text: str, who: dict | None, nn
                         identity: dict | None = None, wake_landed: bool | None = None, capture=None,
                         on_dispatch=None, inbox_item: int | None = None, inbox_admission: dict | None = None,
                         record_parent: str | None = None, record_name: str | None = None) -> int:
-    """The one enqueue seam: preflight and dedup, reserve, external capture, atomic commit, then question identity."""
+    """Preflight and dedup, reserve, capture and commit; refuse settled resends crossing the inbox admission boundary."""
     if getattr(args, "dry_run", False):
         print(f"DRY RUN → {recipient}")
         print(text)
@@ -1784,6 +1784,14 @@ async def _enqueue_mail(args, *, recipient: str, text: str, who: dict | None, nn
                 print(f"REFUSED: --resend {resend} names no prior message. Nothing sent.", file=sys.stderr)
                 return 2
             prior = dict(found[0])
+            if prior["state"] in ("delivered", "withdrawn", "returned"):
+                route = f"role:{inbox_admission.get('role', 'inbox')}" if inbox_admission is not None else canonical
+                if ((inbox_admission is not None and prior["recipient"] != route)
+                        or (inbox_admission is None and prior["recipient"] == "role:inbox")):
+                    print(f"REFUSED: --resend {resend} has prior recipient {prior['recipient']!r}, "
+                          f"but the resolved route is {route!r}; cannot cross the inbox admission boundary. "
+                          "Nothing sent.", file=sys.stderr)
+                    return 2
             about = about or prior["about"]
             canonical = prior["recipient"]
         elif about:
