@@ -22,10 +22,15 @@ def violations(sources):
     if not all(word in opener for word in ("_canonical_live_path()", "_is_unadmitted_git_checkout()",
                                           "OC_TEST_ISOLATION", "PYTEST_CURRENT_TEST", '"pytest" in sys.modules')):
         errors.append("live store isolation missing")
-    if "deepcopy" in body(sources["session_card.py"], "_from_stored"):
+    def recursive_copy(text):
+        return any(isinstance(node, ast.Call) and (
+            isinstance(node.func, ast.Attribute) and node.func.attr == "deepcopy"
+            or isinstance(node.func, ast.Name) and node.func.id == "deepcopy")
+                   for node in ast.walk(ast.parse(text)))
+    if recursive_copy(body(sources["session_card.py"], "_from_stored")):
         errors.append("stored card recursive copying")
     close = sources["engine/meta/closes.py"]
-    if "deepcopy" in body(close, "project_assessment"):
+    if recursive_copy(body(close, "project_assessment")):
         errors.append("close projection recursive copying")
     health = ast.parse(body(close, "health_summary"))
     for node in ast.walk(health):

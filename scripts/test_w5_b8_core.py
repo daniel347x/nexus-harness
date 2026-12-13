@@ -241,7 +241,7 @@ def test_historical_frozen_requires_positive_episode_evidence(monkeypatch, episo
     class Frozen:
         async def call(self, *a):
             return json.dumps({"success": True, "rows": [{"tags": ["frozen"]}]})
-    meta.feeds = {"records": SimpleNamespace(_run=lambda fn: asyncio.run(fn(Frozen())))}
+    meta._feeds = {"records": SimpleNamespace(_run=lambda fn: asyncio.run(fn(Frozen())))}
     monkeypatch.setattr(meta, "_fresh_session", lambda sid: {
         "facts": {"card1": {"turn": {"state": "idle"}, "episode": {"state": episode}}}})
     assert meta._historical_frozen("[ap:W5B8]", [{"id": "ses_test", "state": "open"}]) is expected

@@ -1038,7 +1038,8 @@ def dispatch(room, args):
         return room.session(a["target"], **modes)
     if verb == "sessions":
         return room.sessions(**{k: a[k] for k in (
-            "running", "program", "kind", "state", "lifetime_class", "backend", "release_stuck", "provider", "prefix")},
+            "running", "program", "kind", "state", "lifetime_class", "backend", "release_stuck")},
+            **{k: a[k] for k in ("provider", "prefix") if a[k] is not None},
                              **page)
     if verb == "socket":
         return room.socket(a["target"], **page, **modes)

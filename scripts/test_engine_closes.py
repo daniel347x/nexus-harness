@@ -631,6 +631,8 @@ def test_close_queries_never_ensure_or_write_even_before_the_schema(tmp_path):
 
 def test_absence_never_guesses_empty_release_or_release_timestamp():
     card = close_card("agy-ffffffff-ffff-4fff-8fff-ffffffffffff", owner_gone=True)
+    # Deliberately outside the strict pre-W1-G empty-resource proof.
+    card["process"]["unreleased_generations"] = 1
     store, meta, close, door = closer([card])
     admit(close, card["id"])
     step(close, T0 + 400)
