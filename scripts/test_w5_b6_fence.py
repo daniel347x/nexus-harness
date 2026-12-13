@@ -216,8 +216,17 @@ def _domain_audit(monkeypatch, *, deny):
     class AuditedConnection(sqlite3.Connection):
         def __init__(self, *args, **kwargs):
             super().__init__(*args, **kwargs)
-            self.set_authorizer(authorize)
+            self.set_authorizer(None)
             self.set_trace_callback(statements.append)
+
+        def set_authorizer(self, callback):
+            # Store installs its own ownership authorizer after connect. Keep both checks alive, not an audit
+            # that silently disappears at Store initialization; healthy reads below prove this observer is active.
+            def combined(*args):
+                verdict = authorize(*args)
+                return verdict if verdict != sqlite3.SQLITE_OK else (
+                    callback(*args) if callback is not None else sqlite3.SQLITE_OK)
+            super().set_authorizer(combined)
 
     def audited_connect(*args, **kwargs):
         kwargs["factory"] = AuditedConnection
@@ -267,6 +276,7 @@ def wrapper_boom(tmp_path, monkeypatch):
         with writer.write("meta") as tx:
             records.put_program_truth(tx, {"handle": handle, "root_id": program, "kind": "full",
                                           "sensitivity_class": "standard", "updated_at": clock()})
+        Boom.ensure(writer)
         boom = Boom(writer, clock=clock)
         boom.mark_migrated(at=clock())
         boom.register_program(program, handle)
