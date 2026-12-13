@@ -42,9 +42,9 @@ def test_u7_claude_tombstone_and_journals_neon_entire_store_retained(tmp_path):
                 "state": "exited", "owner": "gone", "run_dir": str(run)})
 
             expected_forget = {
-                "events", "receipts", "permissions", "controls", "incidents", "recoveries",
+                "events", "receipts", "controls", "escalations", "workflowy_invocations", "recoveries",
                 "results", "rows", "row_parts", "row_keys", "row_diagnostics", "row_incidents",
-                "row_sets", "stream_ends", "task_inputs", "working_store"}
+                "stream_ends", "task_inputs", "working_store"}
             assert set(FORGET_TABLES) == expected_forget
             # Every deletion table has a real row, so an omitted table cannot
             # pass vacuously. The shapes are local storage fixtures, not frames.
@@ -52,6 +52,8 @@ def test_u7_claude_tombstone_and_journals_neon_entire_store_retained(tmp_path):
                 for table in sorted(expected_forget):
                     columns = [row["name"] for row in store.db.execute(f"PRAGMA table_info({table})")]
                     values = {"sid": claude_uuid, "body": "{}", "detail": "{}", "generation": 1,
+                              "status": "open", "detail_json": "{}", "outcomes_json": "{}", "created_at": 1,
+                              "queued": 0, "accepted_seq": 1,
                               "n": 1, "seq": 1, "part": 1, "ordinal": 1, "time": 1,
                               "changed": 1, "body_changed": 1, "background": 0, "end": 1,
                               "offset": 0, "length": 0}
@@ -67,14 +69,17 @@ def test_u7_claude_tombstone_and_journals_neon_entire_store_retained(tmp_path):
 
             neon = {"execution_id": neon_id, "host_uuid": neon_uuid, "generation": 2,
                     "state": "exited", "owner": "gone", "own_turn": "idle"}
-            for kind in ("execution", "receipt", "control", "hook", "call", "result",
-                         "batch", "source", "native"):
-                # A native row has its stored shape: the kept order takes its facts (part 1 R3).
+            for kind in ("execution", "receipt", "control", "hook", "call", "result", "batch", "source"):
                 body = (neon if kind == "execution" else
-                        {"kind": kind, "generation": 2, "native_session_id": "fixture native",
-                         "normalized": {"step_index": 0, "cursor": "fixture"}} if kind == "native" else {"kind": kind})
-                store.agy_put(kind, neon_uuid, body, "" if kind == "execution" else "fixture")
+                        {"generation": 2, "native_session_id": "fixture native"} if kind == "source"
+                        else {"kind": kind})
+                store.agy_put(kind, neon_uuid, body, "" if kind == "execution"
+                              else "2" if kind == "source" else "fixture")
             store.agy_event(neon_uuid, 2, "process_exit", {"exit_code": 0}, at=1)
+            store.agy_index_entries(neon_uuid, [{
+                "generation": 2, "native_session_id": "fixture native", "offset": 0, "end": 1,
+                "status": "DONE", "normalized": {"step_index": 0, "cursor": "2:0:1:fixture",
+                    "type": "USER_INPUT", "source": "USER_EXPLICIT"}}])
             neon_folder = private_dir(store.root / "antigravity" / neon_uuid)
             (neon_folder / "capture.jsonl").write_text('{"fixture": true}\n')
 
@@ -82,7 +87,8 @@ def test_u7_claude_tombstone_and_journals_neon_entire_store_retained(tmp_path):
                 "SELECT name FROM sqlite_master WHERE type='table' AND name GLOB 'agy_*'")}
             # Part 1 R2 adds the stored card and its persistent marks, R3 the kept order ([ap:NQ6Z23] §5.4): derived,
             # still retained.
-            assert agy_tables == {"agy_records", "agy_events", "agy_versions", "agy_meta", "agy_cards", "agy_backfill",
+            assert agy_tables == {"agy_sessions", "agy_sends", "agy_sources", "agy_delivery", "agy_live",
+                                  "agy_events", "agy_versions", "agy_meta", "agy_cards", "agy_backfill",
                                   "agy_event_order"}
 
             def snapshot(tables):
@@ -91,7 +97,7 @@ def test_u7_claude_tombstone_and_journals_neon_entire_store_retained(tmp_path):
 
             before_neon = snapshot(agy_tables)
             # agy_cards is derived and published by the Runtime, which this store-only fixture does not run.
-            assert all(rows for table, rows in before_neon.items() if table != 'agy_cards')
+            assert all(rows for table, rows in before_neon.items() if table not in ('agy_cards', 'agy_live'))
             journals = {"quota_checks", "observations", "observer_recoveries"}
             before_journals = snapshot(journals)
             admitted = await host.forget({"execution_ids": [claude_id]})
@@ -118,7 +124,8 @@ def test_u7_claude_tombstone_and_journals_neon_entire_store_retained(tmp_path):
             with pytest.raises(ValueError, match="unknown Antigravity operation"):
                 await runtime.dispatch("forget", execution_id=neon_id)
             # Only the forget's own two tables are deletable by owner; derived and global Neon tables never are.
-            for table in agy_tables - {"agy_records", "agy_events"}:
+            for table in agy_tables - {"agy_sends", "agy_sources", "agy_delivery", "agy_live",
+                                       "agy_events", "agy_event_order"}:
                 with pytest.raises(ValueError, match="unsupported forget table"):
                     store.forget_batch(table, neon_uuid)
             await host.forget({"empty_sid": True})
@@ -148,8 +155,11 @@ def test_u7_claude_tombstone_and_journals_neon_entire_store_retained(tmp_path):
             assert admitted["accepted"] == [neon_id]
             await host.forget_task
             assert host.forget_status == "complete" and host.forget_failed == []
-            assert [tuple(r) for r in store.db.execute(
-                "SELECT kind, record_key FROM agy_records WHERE host_uuid=?", (neon_uuid,))] == [("execution", "")]
+            assert [store.db.execute(f'SELECT COUNT(*) FROM {table} WHERE host_uuid=?',
+                                     (neon_uuid,)).fetchone()[0]
+                    for table in ('agy_sends', 'agy_sources', 'agy_delivery', 'agy_live',
+                                  'agy_events', 'agy_event_order')] == [0, 0, 0, 0, 0, 0]
+            assert store.agy_get('execution', neon_uuid) is not None
             assert store.db.execute("SELECT COUNT(*) FROM agy_events WHERE host_uuid=?", (neon_uuid,)).fetchone()[0] == 0
             assert store.db.execute("SELECT COUNT(*) FROM agy_event_order WHERE host_uuid=?",
                                     (neon_uuid,)).fetchone()[0] == 0

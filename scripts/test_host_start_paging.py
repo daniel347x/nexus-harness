@@ -11,6 +11,8 @@ import threading
 import time
 import uuid
 
+import pytest
+
 from claude_headless import agy_context
 from claude_headless.agy_context import TAIL_WINDOW
 from claude_headless.antigravity import Native, Runtime
@@ -102,6 +104,7 @@ def _measure_start_to_serve(root: Path) -> tuple[float, float | None]:
     return elapsed_ms, reconstruct_ms
 
 
+@pytest.mark.exclusive
 def test_host_start_to_serve_200_vs_2000_ended_executions_within_20_percent(tmp_path):
     """P2 §6 H3.3: start-to-serve with 200 vs 2,000 stored ended executions differs by < 20%."""
     r200 = tmp_path / 'n200'
@@ -109,9 +112,12 @@ def test_host_start_to_serve_200_vs_2000_ended_executions_within_20_percent(tmp_
     _seed_ended_store(r200, 200)
     _seed_ended_store(r2000, 2000)
 
-    # Record version before start to prove gone executions are left unmodified on disk
+    # Native controls and records_version must not change. The feed version may advance when
+    # a derived card is published; publication is not a rewrite of a gone execution.
     st_check = Store(r2000)
-    version_before = st_check.agy_version()
+    controls_before = [tuple(row) for row in st_check.db.execute('SELECT * FROM agy_sessions ORDER BY host_uuid')]
+    versions_before = [tuple(row) for row in st_check.db.execute(
+        'SELECT host_uuid,records_version FROM agy_versions ORDER BY host_uuid')]
     st_check.db.close()
 
     # One warmup pass so Python bytecode/OS page cache is uniform across both sizes
@@ -134,9 +140,12 @@ def test_host_start_to_serve_200_vs_2000_ended_executions_within_20_percent(tmp_
         }
 
     st_after = Store(r2000)
-    version_after = st_after.agy_version()
+    controls_after = [tuple(row) for row in st_after.db.execute('SELECT * FROM agy_sessions ORDER BY host_uuid')]
+    versions_after = [tuple(row) for row in st_after.db.execute(
+        'SELECT host_uuid,records_version FROM agy_versions ORDER BY host_uuid')]
     st_after.db.close()
-    assert version_after == version_before, 'start-up must leave already-gone records untouched'
+    assert controls_after == controls_before, 'start-up must leave already-gone controls untouched'
+    assert versions_after == versions_before, 'start-up must not advance native control versions'
 
     t200 = results[200]['median_ms']
     t2000 = results[2000]['median_ms']
@@ -192,17 +201,11 @@ def test_startup_reconstructs_live_unknown_closing_and_setup_failed_only(tmp_pat
             gone_ids.append(sid_forgotten)
 
         plan = [row[3] for row in store.db.execute(
-            "EXPLAIN QUERY PLAN SELECT body FROM agy_records INDEXED BY agy_records_by_startup "
-            "WHERE kind='execution' AND record_key='' AND json_extract(body,'$.forgotten') IS NULL "
-            "AND (COALESCE(json_extract(body,'$.owner'),'') != 'gone' "
-            "OR COALESCE(json_extract(body,'$.state'),'') IN ('closing','setup failed') "
-            "OR COALESCE(json_extract(body,'$.close.state'),'') = 'closing' "
-            "OR COALESCE(json_extract(body,'$.close_pending'),'') != '' "
-            "OR (json_type(body,'$.start_failure') = 'object' "
-            "AND COALESCE(json_extract(body,'$.start_failure.closed'),0) = 0)) "
-            "ORDER BY host_uuid"
+            "EXPLAIN QUERY PLAN SELECT host_uuid FROM agy_sessions "
+            "INDEXED BY agy_sessions_by_startup WHERE forgotten=0 "
+            "AND (COALESCE(owner,'')!='gone' OR state IN ('closing','setup_failed')) ORDER BY host_uuid"
         ).fetchall()]
-        assert any('agy_records_by_startup' in line for line in plan), plan
+        assert any('agy_sessions_by_startup' in line for line in plan), plan
 
         gone_before = {
             sid: (store.agy_get('execution', sid),
@@ -329,7 +332,7 @@ def test_adopted_live_session_full_prefix_check_runs_off_loop_and_catches_corrup
 
             src = store.agy_get('source', session.sid, 1)
             assert src['offset'] > TAIL_WINDOW
-            assert src['prefix_sha256'] is None
+            assert isinstance(src['prefix_sha256'], str) and len(src['prefix_sha256']) == 64
 
             if tamper:
                 tpath = Path(payload['transcriptPath'])

@@ -4,6 +4,7 @@ its stored card through Program Core's own Antigravity reader (Meta.feeds['antig
 HostAntigravity here), and its step timeline is each generation's hooks.bin, indexed by native-hook event pointers
 in a synthetic host database, read by agy_steps and measured by phase_run, phase_report and the wall-clock
 optimizer's digest."""
+import hashlib
 import json
 from pathlib import Path
 import sqlite3
@@ -14,6 +15,13 @@ import pytest
 import oc_optimizer as O
 import oc_telemetry as T
 from engine.meta.feeds import HostAntigravity, MemoryAntigravity
+
+
+@pytest.fixture(autouse=True)
+def _no_live_brain(monkeypatch, tmp_path):
+    """agy_steps reads transcripts only from scratch roots here, never Dan's real Antigravity brain."""
+    monkeypatch.setenv("OC_AGY_BRAIN_ROOT", str(tmp_path / "no-brain"))
+    monkeypatch.setenv("OC_CLAUDE_STATE_ROOT", str(tmp_path / "no-state"))
 
 HOST = "6c50ccaa-ed05-4d9c-a81c-c4bb22493693"
 SID = "agy-" + HOST
@@ -82,6 +90,60 @@ HOOKS = [
 ]
 
 
+CONTROL_SCHEMA = """
+        CREATE TABLE agy_sessions(
+          host_uuid TEXT PRIMARY KEY, execution_id TEXT NOT NULL, native_session_id TEXT,
+          native_tier_name TEXT, role TEXT, state TEXT NOT NULL, owner TEXT, model TEXT, effort TEXT,
+          agent TEXT, program TEXT, socket TEXT, parent TEXT, run_dir TEXT,
+          forgotten INTEGER NOT NULL DEFAULT 0, first_launched_at REAL,
+          labels_json TEXT NOT NULL DEFAULT '{}', body_json TEXT NOT NULL);
+        CREATE TABLE agy_sends(
+          host_uuid TEXT NOT NULL, message_uuid TEXT NOT NULL, generation INTEGER NOT NULL,
+          accepted_at REAL NOT NULL, status TEXT NOT NULL, write_intent INTEGER NOT NULL DEFAULT 0,
+          original TEXT NOT NULL, submitted TEXT NULL, body_sha256 TEXT NOT NULL,
+          stamp_sender_kind TEXT, consumption_step INTEGER,
+          consumed INTEGER NOT NULL DEFAULT 0, completed INTEGER NOT NULL DEFAULT 0,
+          body_json TEXT NOT NULL, PRIMARY KEY(host_uuid,message_uuid));
+        CREATE TABLE agy_sources(
+          host_uuid TEXT NOT NULL, generation INTEGER NOT NULL, native_session_id TEXT,
+          path TEXT, artifact_root TEXT, offset INTEGER NOT NULL DEFAULT 0,
+          prefix_sha256 TEXT, tail_sha256 TEXT, last_step INTEGER, file_identity TEXT,
+          pending INTEGER NOT NULL DEFAULT 0, prefix_ok INTEGER NOT NULL DEFAULT 1,
+          reconciled INTEGER NOT NULL DEFAULT 0, continuity_lost INTEGER NOT NULL DEFAULT 0,
+          reason TEXT, attached_prior_offset INTEGER, attached_prior_last_step INTEGER,
+          last_model_invocation_json TEXT, body_json TEXT NOT NULL,
+          PRIMARY KEY(host_uuid,generation));
+        CREATE TABLE agy_delivery(
+          host_uuid TEXT NOT NULL, result_id TEXT NOT NULL, generation INTEGER NOT NULL,
+          native_session_id TEXT, step_index INTEGER, tool_call_id TEXT, route TEXT, state TEXT,
+          completion_cursor TEXT, artifact_path TEXT, source_bytes INTEGER, source_sha256 TEXT,
+          observation_pending INTEGER NOT NULL DEFAULT 0, body_json TEXT NOT NULL,
+          PRIMARY KEY(host_uuid,result_id));
+        CREATE TABLE agy_live(
+          host_uuid TEXT NOT NULL, generation INTEGER NOT NULL, kind TEXT NOT NULL,
+          record_key TEXT NOT NULL, body_json TEXT NOT NULL,
+          PRIMARY KEY(host_uuid,generation,kind,record_key));
+        CREATE TABLE agy_events(seq INTEGER PRIMARY KEY AUTOINCREMENT, host_uuid TEXT NOT NULL,
+          generation INTEGER NOT NULL, time REAL NOT NULL, kind TEXT NOT NULL, body TEXT NOT NULL);
+"""
+
+
+def add_execution(con, host, record):
+    """One typed execution row written through the production codec (real column packing)."""
+    from claude_headless import agy_control
+    item = agy_control.encode('execution', host, '', record)
+    columns = agy_control.COLUMNS['execution']
+    con.execute(f"INSERT OR REPLACE INTO agy_sessions ({','.join(columns)}) "
+                f"VALUES ({','.join('?' for _ in columns)})", [item.cols[column] for column in columns])
+
+
+def read_execution(con, host):
+    """The one execution's public dictionary, rehydrated through its codec."""
+    from claude_headless import agy_control
+    row = con.execute("SELECT * FROM agy_sessions WHERE host_uuid=?", (host,)).fetchone()
+    return agy_control.decode('execution', row) if row else {}
+
+
 def append_hook(con, root, host, generation, at, event, payload, callback):
     """The real write order: raw payload bytes, event pointer, then a redundant working hook row."""
     folder = root / host / f'generation-{generation}'
@@ -97,24 +159,23 @@ def append_hook(con, root, host, generation, at, event, payload, callback):
                     {"event": event, "callback_id": callback, "offset": offset, "bytes": len(raw)})))
     body = {"callback_id": callback, "generation": generation, "event": event, "emitted_at": T0 + at + .25,
             "payload": raw_payload}
-    con.execute("INSERT INTO agy_records VALUES ('hook', ?, ?, ?)", (host, callback, json.dumps(body)))
+    from claude_headless import agy_control
+    item = agy_control.encode('hook', host, callback, body, generation=generation)
+    con.execute("INSERT INTO agy_live(host_uuid, generation, kind, record_key, body_json) VALUES (?, ?, 'hook', ?, ?)",
+                (host, item.cols['generation'], callback, item.cols['body_json']))
 
 
 def write_host_db(path, executions=()):
     """A host database with only the store's Antigravity tables (claude_headless.store's schema), as a host that ran
     only Neon workers would have: these execution records, and HOOKS on HOST; read-only from here on."""
     con = sqlite3.connect(path)
-    con.executescript("""
-        CREATE TABLE agy_records(kind TEXT NOT NULL, host_uuid TEXT NOT NULL, record_key TEXT NOT NULL,
-          body TEXT NOT NULL, PRIMARY KEY(kind,host_uuid,record_key));
-        CREATE TABLE agy_events(seq INTEGER PRIMARY KEY AUTOINCREMENT, host_uuid TEXT NOT NULL,
-          generation INTEGER NOT NULL, time REAL NOT NULL, kind TEXT NOT NULL, body TEXT NOT NULL);""")
+    con.executescript(CONTROL_SCHEMA)
     root = path.parent / 'antigravity'
     records = {r["host_uuid"]: r for r in executions}
     records.setdefault(HOST, execution(HOST))
     for record in records.values():
         record = {**record, 'run_dir': str(root / record['host_uuid'] / 'generation-1')}
-        con.execute("INSERT INTO agy_records VALUES ('execution', ?, '', ?)", (record["host_uuid"], json.dumps(record)))
+        add_execution(con, record["host_uuid"], record)
     for n, (at, event, payload) in enumerate(HOOKS):
         callback = f"cb{n:03d}"
         append_hook(con, root, HOST, 1, at, event, payload, callback)
@@ -310,14 +371,10 @@ def test_background_run_command_tests_are_counted_in_telemetry_and_digest(tmp_pa
     ]
     path = tmp_path / "bg.sqlite3"
     con = sqlite3.connect(path)
-    con.executescript("""
-        CREATE TABLE agy_records(kind TEXT NOT NULL, host_uuid TEXT NOT NULL, record_key TEXT NOT NULL,
-          body TEXT NOT NULL, PRIMARY KEY(kind,host_uuid,record_key));
-        CREATE TABLE agy_events(seq INTEGER PRIMARY KEY AUTOINCREMENT, host_uuid TEXT NOT NULL,
-          generation INTEGER NOT NULL, time REAL NOT NULL, kind TEXT NOT NULL, body TEXT NOT NULL);""")
+    con.executescript(CONTROL_SCHEMA)
     root = path.parent / 'antigravity'
     rec = {**execution(HOST), 'run_dir': str(root / HOST / 'generation-1')}
-    con.execute("INSERT INTO agy_records VALUES ('execution', ?, '', ?)", (HOST, json.dumps(rec)))
+    add_execution(con, HOST, rec)
     for n, (at, event, payload) in enumerate(bg_hooks):
         cb = f"bgcb{n:03d}"
         append_hook(con, root, HOST, 1, at, event, payload, cb)
@@ -352,10 +409,9 @@ def two_generations(inv):
     path = Path(inv.get(SID)['host_db'])
     root = path.parent / 'antigravity'
     with sqlite3.connect(path) as con:
-        record = json.loads(con.execute(
-            "SELECT body FROM agy_records WHERE kind='execution' AND host_uuid=?", (HOST,)).fetchone()[0])
+        record = read_execution(con, HOST)
         record.update(generation=2, run_dir=str(root / HOST / 'generation-2'))
-        con.execute("UPDATE agy_records SET body=? WHERE kind='execution' AND host_uuid=?", (json.dumps(record), HOST))
+        add_execution(con, HOST, record)
         append_hook(con, root, HOST, 2, 300, 'PreInvocation',
                     {'invocationNum': 0, 'lastUserInput': 'A later generation'}, 'gen2-pre')
         append_hook(con, root, HOST, 2, 310, 'PostInvocation', {'invocationNum': 0}, 'gen2-post')
@@ -368,7 +424,7 @@ def test_every_generation_reads_its_own_file_after_hook_rows_are_retired(inv):
     before, reason = T.agy_steps(s, use_cache=False)
     assert reason is None
     with sqlite3.connect(path) as con:
-        con.execute("DELETE FROM agy_records WHERE kind='hook' AND host_uuid=?", (HOST,))
+        con.execute("DELETE FROM agy_live WHERE kind='hook' AND host_uuid=?", (HOST,))
     after, reason = T.agy_steps(s, use_cache=False)
     assert reason is None and after == before
     assert [st['clock']['generation'] for st in after if st['k'] == 'assistant'] == [1, 1, 1, 2]
@@ -433,15 +489,14 @@ def test_telemetry_reports_a_trimmed_tombstone_and_reads_again_after_reinstate(i
     before, reason = T.agy_steps(s)
     assert reason is None
     with sqlite3.connect(path) as con:
-        record = json.loads(con.execute(
-            "SELECT body FROM agy_records WHERE kind='execution' AND host_uuid=?", (HOST,)).fetchone()[0])
+        record = read_execution(con, HOST)
         record['forgotten'] = {'at': T0 + 400, 'pending': False}
-        con.execute("UPDATE agy_records SET body=? WHERE kind='execution' AND host_uuid=?", (json.dumps(record), HOST))
+        add_execution(con, HOST, record)
     steps, reason = T.agy_steps(s)
     assert steps == [] and reason and 'conversation was trimmed' in reason
     with sqlite3.connect(path) as con:
         record.pop('forgotten')
-        con.execute("UPDATE agy_records SET body=? WHERE kind='execution' AND host_uuid=?", (json.dumps(record), HOST))
+        add_execution(con, HOST, record)
     assert T.agy_steps(s) == (before, None)
 
 
@@ -452,19 +507,16 @@ def test_u06_l5_a1_exact_pairing_and_retained_output_bytes(tmp_path, monkeypatch
     nat = "nat-a1-conv"
     path = tmp_path / "a1.sqlite3"
     con = sqlite3.connect(path)
-    con.executescript("""
-        CREATE TABLE agy_records(kind TEXT NOT NULL, host_uuid TEXT NOT NULL, record_key TEXT NOT NULL,
-          body TEXT NOT NULL, PRIMARY KEY(kind,host_uuid,record_key));
-        CREATE TABLE agy_events(seq INTEGER PRIMARY KEY AUTOINCREMENT, host_uuid TEXT NOT NULL,
-          generation INTEGER NOT NULL, time REAL NOT NULL, kind TEXT NOT NULL, body TEXT NOT NULL);
+    con.executescript(CONTROL_SCHEMA + """
         CREATE TABLE agy_backfill(host_uuid TEXT PRIMARY KEY, order_epoch INTEGER NOT NULL);
-        CREATE TABLE agy_versions(host_uuid TEXT PRIMARY KEY, version INTEGER NOT NULL);
+        CREATE TABLE agy_versions(host_uuid TEXT PRIMARY KEY, version INTEGER NOT NULL,
+          records_version INTEGER NOT NULL DEFAULT 0);
     """)
     root = tmp_path / "antigravity"
     rec = {**execution(HOST), "run_dir": str(root / HOST / "generation-1")}
-    con.execute("INSERT INTO agy_records VALUES ('execution', ?, '', ?)", (HOST, json.dumps(rec)))
+    add_execution(con, HOST, rec)
     con.execute("INSERT INTO agy_backfill VALUES (?, 1)", (HOST,))
-    con.execute("INSERT INTO agy_versions VALUES (?, 10)", (HOST,))
+    con.execute("INSERT INTO agy_versions(host_uuid, version) VALUES (?, 10)", (HOST,))
 
     # 4 invocations:
     #   inv0 (initialNumSteps=1): 2 parallel tools at stepIdx 3 & 4 (call_1 = 276_500 retained-original; call_2 mismatched id)
@@ -546,6 +598,223 @@ def test_u06_l5_a1_exact_pairing_and_retained_output_bytes(tmp_path, monkeypatch
     assert sum(seg["growth"].values()) > 0
 
 
+def test_u06_l5_phase4a_steps_enrich_from_the_shared_transcript_adapter(tmp_path, monkeypatch):
+    """Phase 4a: agy_steps takes retained output sizes and planner occupancy from the shared pure on-disk
+    transcript adapter, with no host events IPC and no stored body copies."""
+    nat = execution(HOST)["native_session_id"]
+    path = tmp_path / "adapter.sqlite3"
+    con = sqlite3.connect(path)
+    con.executescript(CONTROL_SCHEMA)
+    root = tmp_path / "antigravity"
+    rec = {**execution(HOST), "run_dir": str(root / HOST / "generation-1")}
+    add_execution(con, HOST, rec)
+    generic = "[result-r1] retained (20000 B); auto-injecting next step."
+    hooks = [
+        (0.0, "SessionStart", {"conversationId": nat, "lastUserInput": LAUNCH}),
+        (1.0, "PreInvocation", {"conversationId": nat, "invocationNum": 0, "initialNumSteps": 1,
+                                "lastUserInput": LAUNCH}),
+        (2.0, "PreToolUse", {"conversationId": nat, "stepIdx": 2,
+                             "toolCall": tool("mcp_workflowy_node", {"verb": "read"}, "c1")}),
+        (3.0, "PostToolUse", {"conversationId": nat, "stepIdx": 2,
+                              "toolCall": tool("mcp_workflowy_node", {"verb": "read"}, "c1"),
+                              "result": "ok", "error": ""}),
+        (4.0, "PostInvocation", {"conversationId": nat, "invocationNum": 0}),
+    ]
+    for n, (at, event, payload) in enumerate(hooks):
+        append_hook(con, root, HOST, 1, at, event, payload, f"p4cb{n:02d}")
+    con.commit()
+    con.close()
+
+    brain = tmp_path / "brain"
+    tpath = brain / nat / ".system_generated" / "logs" / "transcript_full.jsonl"
+    tpath.parent.mkdir(parents=True)
+    rows = [
+        {"step_index": 0, "type": "USER_INPUT", "source": "USER_EXPLICIT", "status": "DONE",
+         "content": "<USER_REQUEST>\n" + LAUNCH + "\n</USER_REQUEST>", "created_at": "2026-12-12T00:00:00Z"},
+        {"step_index": 1, "type": "PLANNER_RESPONSE", "source": "MODEL", "status": "DONE",
+         "content": "", "input_tokens": 300, "cache_read_tokens": 700, "output_tokens": 20,
+         "created_at": "2026-12-12T00:00:01Z", "model": "gemini-4-neon"},
+        {"step_index": 2, "type": "GENERIC", "source": "MODEL", "status": "DONE", "content": generic,
+         "created_at": "2026-12-12T00:00:02Z"},
+    ]
+    tpath.write_text("".join(json.dumps(row) + "\n" for row in rows))
+    monkeypatch.setenv("OC_AGY_BRAIN_ROOT", str(brain))
+    monkeypatch.setattr(T, "CACHE_DIR", tmp_path / "cache")
+    s = {"sid": SID, "backend": "antigravity", "host_db": str(path), "socket": "[ap:SOCKAA]", "cwd": "/repo",
+         "record": {}}
+    steps, reason = T.agy_steps(s, use_cache=False)
+    assert reason is None
+    assistant = [st for st in steps if st["k"] == "assistant"]
+    assert [st.get("occ") for st in assistant] == [1_000]          # 300 input + 700 cache read, from the transcript
+    assert assistant[0]["calls"][0]["out_len"] == len(generic.encode("utf-8"))
+    assert not assistant[0]["clock"].get("flags")
+
+
+def test_phase4a_a_native_append_invalidates_the_cached_timeline_without_a_host_write(tmp_path, monkeypatch):
+    """A transcript append alone (no control-table/agy_events/card write) must invalidate both the agy_steps disk
+    cache and the pane probe signature: both key on the native transcript's own file identity and prefix frontier."""
+    from claude_headless.agy_result_codec import partition_utf8, render_chunks
+    nat = execution(HOST)["native_session_id"]
+    path = tmp_path / "append.sqlite3"
+    con = sqlite3.connect(path)
+    con.executescript(CONTROL_SCHEMA)
+    root = tmp_path / "antigravity"
+    rec = {**execution(HOST), "run_dir": str(root / HOST / "generation-1")}
+    add_execution(con, HOST, rec)
+    generic = "[result-r1] retained (20000 B); auto-injecting next step."
+    hooks = [
+        (0.0, "SessionStart", {"conversationId": nat, "lastUserInput": LAUNCH}),
+        (1.0, "PreInvocation", {"conversationId": nat, "invocationNum": 0, "initialNumSteps": 1,
+                                "lastUserInput": LAUNCH}),
+        (2.0, "PreToolUse", {"conversationId": nat, "stepIdx": 2,
+                             "toolCall": tool("mcp_workflowy_node", {"verb": "read"}, "c1")}),
+        (3.0, "PostToolUse", {"conversationId": nat, "stepIdx": 2,
+                              "toolCall": tool("mcp_workflowy_node", {"verb": "read"}, "c1"),
+                              "result": "ok", "error": ""}),
+        (4.0, "PostInvocation", {"conversationId": nat, "invocationNum": 0}),
+    ]
+    for n, (at, event, payload) in enumerate(hooks):
+        append_hook(con, root, HOST, 1, at, event, payload, f"p4ap{n:02d}")
+    con.commit()
+    host_rows = (list(con.execute("SELECT * FROM agy_sessions")),
+                 list(con.execute("SELECT * FROM agy_sends")),
+                 list(con.execute("SELECT * FROM agy_sources")),
+                 list(con.execute("SELECT * FROM agy_delivery")),
+                 list(con.execute("SELECT * FROM agy_live")),
+                 list(con.execute("SELECT seq, host_uuid, generation, time, kind, body FROM agy_events")))
+    con.close()
+
+    brain = tmp_path / "brain"
+    tpath = brain / nat / ".system_generated" / "logs" / "transcript_full.jsonl"
+    tpath.parent.mkdir(parents=True)
+
+    def append(*rows):
+        with tpath.open("a", encoding="utf-8") as out:
+            for row in rows:
+                out.write(json.dumps(row) + "\n")
+
+    append({"step_index": 0, "type": "USER_INPUT", "source": "USER_EXPLICIT", "status": "DONE",
+            "content": "<USER_REQUEST>\n" + LAUNCH + "\n</USER_REQUEST>", "created_at": "2026-12-12T00:00:00Z"},
+           {"step_index": 2, "type": "GENERIC", "source": "MODEL", "status": "DONE", "content": generic,
+            "created_at": "2026-12-12T00:00:02Z"})
+    monkeypatch.setenv("OC_AGY_BRAIN_ROOT", str(brain))
+    monkeypatch.setattr(T, "CACHE_DIR", tmp_path / "cache")
+    s = {"sid": SID, "backend": "antigravity", "host_db": str(path), "socket": "[ap:SOCKAA]", "cwd": "/repo",
+         "record": {}}
+    inventory = T.Inventory(tmp_path / "no-opencode.db", path)
+
+    before, reason = T.agy_steps(s, use_cache=True)
+    assert reason is None
+    first = [st for st in before if st["k"] == "assistant"][0]
+    assert first.get("occ") is None and "agy_usage_unmatched" in first["clock"]["flags"]
+    assert T.cache_get(SID + "-agy-steps") is not None
+    probe_before = T.probe(inventory, s)
+    assert probe_before is not None
+
+    raw = "reconstructed rows\n".encode()
+    chunk = render_chunks({"native_session_id": nat, "tool_call_id": "c1", "result_id": "result-r1",
+                           "tool_name": "mcp_workflowy_node",
+                           "original_error": {"state": "not_error", "native_error": None},
+                           "source_bytes": len(raw), "source_sha256": hashlib.sha256(raw).hexdigest(),
+                           "context_epoch": 0},
+                          partition_utf8(raw, budget=len(raw)), version=2)[0]
+    append({"step_index": 1, "type": "PLANNER_RESPONSE", "source": "MODEL", "status": "DONE", "content": "",
+            "input_tokens": 300, "cache_read_tokens": 700, "output_tokens": 20,
+            "created_at": "2026-12-12T00:00:01Z"},
+           {"step_index": 3, "type": "USER_INPUT", "source": "SYSTEM_SDK", "status": "DONE",
+            "content": "<USER_REQUEST>\n" + chunk + "\n</USER_REQUEST>", "created_at": "2026-12-12T00:00:03Z"})
+
+    after, reason = T.agy_steps(s, use_cache=True)
+    assert reason is None
+    second = [st for st in after if st["k"] == "assistant"][0]
+    assert second["occ"] == 1_000
+    assert second["calls"][0]["out_len"] == len(raw)      # the size-only transcript-chunk summary, no body materialized
+    assert second != first
+    assert T.probe(inventory, s) != probe_before
+    with sqlite3.connect(path) as db:
+        assert (list(db.execute("SELECT * FROM agy_sessions")),
+                list(db.execute("SELECT * FROM agy_sends")),
+                list(db.execute("SELECT * FROM agy_sources")),
+                list(db.execute("SELECT * FROM agy_delivery")),
+                list(db.execute("SELECT * FROM agy_live")),
+                list(db.execute("SELECT seq, host_uuid, generation, time, kind, body FROM agy_events"))) == host_rows
+
+
+def test_phase4a_enrich_accepts_transcript_chunk_output_sizes():
+    """A complete transcript-chunk reconstruction is authoritative for a tool's output size, exactly like a retained
+    original: _enrich_agy_steps upgrades the hook-derived size on the exact 4-tuple."""
+    call = {"tool": "bash", "out_len": 2}
+    steps = [{"k": "assistant", "calls": [call],
+              "clock": {"backend": "antigravity", "flags": [], "parts": []},
+              "_agy_hook": {"generation": 1, "native_session_id": "n1", "initial_num_steps": 1,
+                            "calls": [{"call": call, "step_idx": 2, "call_id": "c1", "native_session_id": "n1"}]}}]
+    rows = [{"generation": 1, "native_session_id": "n1", "step_index": 2, "native_type": "GENERIC",
+             "native_source": "MODEL", "native_status": "DONE",
+             "calls": [{"nativeCallId": "c1", "outputBytes": 19, "outputSource": "transcript-chunks"}]}]
+    T._enrich_agy_steps(steps, rows, usage_offered=True)
+    assert steps[0]["calls"][0]["out_len"] == 19
+
+
+def test_phase4a_a_hook_only_append_invalidates_the_cached_timeline(tmp_path, monkeypatch):
+    """A hooks.bin append with an unchanged native transcript must rebuild the timeline: the torn-tail reuse path may
+    not serve a cache whose hook head or hook-file identity changed."""
+    nat = execution(HOST)["native_session_id"]
+    path = tmp_path / "hooks.sqlite3"
+    con = sqlite3.connect(path)
+    con.executescript(CONTROL_SCHEMA)
+    root = tmp_path / "antigravity"
+    rec = {**execution(HOST), "run_dir": str(root / HOST / "generation-1")}
+    add_execution(con, HOST, rec)
+    hooks = [
+        (0.0, "SessionStart", {"conversationId": nat, "lastUserInput": LAUNCH}),
+        (1.0, "PreInvocation", {"conversationId": nat, "invocationNum": 0, "initialNumSteps": 1,
+                                "lastUserInput": LAUNCH}),
+        (2.0, "PreToolUse", {"conversationId": nat, "stepIdx": 2,
+                             "toolCall": tool("mcp_workflowy_node", {"verb": "read"}, "c1")}),
+        (3.0, "PostToolUse", {"conversationId": nat, "stepIdx": 2,
+                              "toolCall": tool("mcp_workflowy_node", {"verb": "read"}, "c1"),
+                              "result": "ok", "error": ""}),
+        (4.0, "PostInvocation", {"conversationId": nat, "invocationNum": 0}),
+    ]
+    for n, (at, event, payload) in enumerate(hooks):
+        append_hook(con, root, HOST, 1, at, event, payload, f"p4hk{n:02d}")
+    con.commit()
+    con.close()
+
+    brain = tmp_path / "brain"
+    tpath = brain / nat / ".system_generated" / "logs" / "transcript_full.jsonl"
+    tpath.parent.mkdir(parents=True)
+    tpath.write_text("".join(json.dumps(row) + "\n" for row in (
+        {"step_index": 0, "type": "USER_INPUT", "source": "USER_EXPLICIT", "status": "DONE",
+         "content": "<USER_REQUEST>\n" + LAUNCH + "\n</USER_REQUEST>", "created_at": "2026-12-12T00:00:00Z"},
+        {"step_index": 2, "type": "GENERIC", "source": "MODEL", "status": "DONE",
+         "content": "[result-r1] retained (20000 B); auto-injecting next step.",
+         "created_at": "2026-12-12T00:00:02Z"},
+    )))
+    monkeypatch.setenv("OC_AGY_BRAIN_ROOT", str(brain))
+    monkeypatch.setattr(T, "CACHE_DIR", tmp_path / "cache")
+    s = {"sid": SID, "backend": "antigravity", "host_db": str(path), "socket": "[ap:SOCKAA]", "cwd": "/repo",
+         "record": {}}
+
+    before, reason = T.agy_steps(s, use_cache=True)
+    assert reason is None
+    assert len([st for st in before if st["k"] == "assistant"]) == 1
+    assert T.cache_get(SID + "-agy-steps") is not None
+
+    # The host appends one hook (and its pointer); the native transcript is untouched.
+    with sqlite3.connect(path) as db:
+        append_hook(db, root, HOST, 1, 10.0, "PreToolUse",
+                    {"conversationId": nat, "stepIdx": 5,
+                     "toolCall": tool("mcp_workflowy_node", {"verb": "read"}, "c2")}, "p4hk_new")
+        db.commit()
+
+    after, reason = T.agy_steps(s, use_cache=True)
+    assert reason is None
+    assistants = [st for st in after if st["k"] == "assistant"]
+    assert len(assistants) == 2
+    assert assistants[1]["clock"]["created"] == ms(10)
+
+
 def test_u06_l5_a5_dual_cache_invalidation_and_transient_no_poison(inv, monkeypatch):
     """U06-L5 A5: probe() / pane_batch signature flips on no_usage -> usage with unchanged hooks.bin & agy_events;
     disk cache invalidates on capability flip and never persists transiently degraded (offline / order_pending) reads."""
@@ -560,7 +829,8 @@ def test_u06_l5_a5_dual_cache_invalidation_and_transient_no_poison(inv, monkeypa
     sig_after = T.probe(inv, s)
     assert sig_before is not None and sig_after is not None and sig_before != sig_after
 
-    # 2. Disk cache caches under no_usage, then refreshes cleanly when capability flips to usage
+    # 2. Disk cache caches under no_usage; native usage now comes from the shared transcript adapter itself,
+    #    so a host capability flip no longer invalidates it.
     calls = []
     def reader(sid):
         calls.append(sid)
@@ -571,9 +841,9 @@ def test_u06_l5_a5_dual_cache_invalidation_and_transient_no_poison(inv, monkeypa
     # Same usage_state hits cache
     T.agy_steps(s, use_cache=True, events_reader=reader, usage_state="no_usage")
     assert len(calls) == 1
-    # Capability flip to usage invalidates disk cache immediately
+    # A capability flip is not a cache identity term: the adapter's own rows carry usage
     T.agy_steps(s, use_cache=True, events_reader=reader, usage_state="usage")
-    assert len(calls) == 2
+    assert len(calls) == 1
 
     # 3. Transiently degraded reads (offline or order_pending) NEVER overwrite disk cache
     before_cache = T.cache_get(SID + "-agy-steps")

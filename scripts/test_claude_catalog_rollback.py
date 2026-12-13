@@ -79,7 +79,7 @@ def owed(kind, root, monkeypatch):
     assert host.catalog.run_pending(budget=60)
     if kind == 'repair':  # another writer (yesterday's host: no hooks) rewrote every record: new rowids
         close(host)
-        other_writer(root, 'INSERT OR REPLACE INTO sessions VALUES (?,?)',
+        other_writer(root, 'INSERT OR REPLACE INTO sessions(sid,record) VALUES (?,?)',
                      [(sid, json.dumps(record(i, 'rewritten'))) for i, sid in enumerate(sids)])
         host = open_host(root)
     elif kind == 'restage':  # rewritten in place, as Store.migrate does (rowids kept): only a restage restages them

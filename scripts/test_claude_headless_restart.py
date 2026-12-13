@@ -466,7 +466,7 @@ def test_a_fresh_host_that_never_health_confirms_is_an_error():
 def test_a_fresh_host_that_reports_a_different_pid_is_an_error():
     h = Harness([rec(9001)])
     h.new_health_pid = HOST_PID                         # something else answers the endpoint
-    with pytest.raises(restart.RestartError, match="unconfirmed/wrong"):
+    with pytest.raises(restart.RestartError, match="start binding is unconfirmed"):
         h.restart(timeout=3)
 
 

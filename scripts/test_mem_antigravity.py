@@ -86,6 +86,11 @@ class FakeSources:
         self.calls.append(("reduce", record["id"]))
         return SimpleNamespace(turns=list(self.turns[record["id"]]))
 
+    def sessions(self, **params):
+        self.calls.append(("sessions", params))
+        assert params == {"backend": "antigravity", "kind": "manager", "limit": 200, "cursor": None}
+        return {"items": [{"id": row["id"], "role": row["role"]} for row in self.rows], "more": False}
+
 
 def archive(tmp_path, sessions):
     path = tmp_path / "archive.sqlite3"
@@ -109,9 +114,9 @@ def test_antigravity_live_uses_the_agreed_history_interface_and_typed_managers_o
             session_row(sid="agy-worker", role="worker"),
             session_row(sid="agy-desk", labels={"kind": "desk"})]
     sources = FakeSources(rows, {SID: neon_turns()})
-    live = mt.AntigravityLive(sources)
+    live = mt.AntigravityLive(sources, room=sources)
     found = live.conversations()
-    assert [("list", "Manager")] == sources.calls[:1]         # the existing Manager selector, not a local filter
+    assert sources.calls[0][0] == "sessions"  # Room owns discovery; no host role selector remains.
     assert len(found) == 1 and found[0].key == KEY and found[0].id == SID
     assert found[0].source == "live" and found[0].backend == "antigravity"
     assert found[0].name == NAME and found[0].last_at == NOW

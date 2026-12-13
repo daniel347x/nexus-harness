@@ -86,9 +86,9 @@ def build(tmp_path, seed, n=80, enrich=None):
     if enrich is not None:
         enrich(records, rng)
     for value in records:
-        db.execute('INSERT INTO sessions VALUES (?,?)', (value['native_uuid'], json.dumps(value)))
-    db.execute('INSERT INTO sessions VALUES (?,?)', (str(uuid.UUID(int=rng.getrandbits(128))), b'\xff\xfe'))
-    db.execute('INSERT INTO sessions VALUES (?,?)', (str(uuid.UUID(int=rng.getrandbits(128))), '[1, 2]'))
+        db.execute('INSERT INTO sessions(sid,record) VALUES (?,?)', (value['native_uuid'], json.dumps(value)))
+    db.execute('INSERT INTO sessions(sid,record) VALUES (?,?)', (str(uuid.UUID(int=rng.getrandbits(128))), b'\xff\xfe'))
+    db.execute('INSERT INTO sessions(sid,record) VALUES (?,?)', (str(uuid.UUID(int=rng.getrandbits(128))), '[1, 2]'))
     db.commit()
     db.close()
     host = Host(root, tmp_path / 'h.sock', launch_builder=builder, auth_check=auth, clock=Clock(NOW),
@@ -235,7 +235,9 @@ def test_a_rolled_back_batch_leaves_the_cards_as_they_were(tmp_path):
                 raise RuntimeError('rolled back')
         assert ask(host, 'list', {'all': True}) == before == ask(host, 'list', {'all': True}, old=True)
         host.store.put('sessions', records[0]['native_uuid'], dict(records[0], state='ready', owner='host'))
-        assert json.dumps(ask(host, 'list', {'all': True})) == json.dumps(ask(host, 'list', {'all': True}, old=True))
+        from test_claude_catalog_old_host import differences
+        current, comparison = ask(host, 'list', {'all': True}), ask(host, 'list', {'all': True}, old=True)
+        assert json.dumps(current) == json.dumps(comparison), differences(current, comparison)
     finally:
         host.store.db.close()
         os.close(host.host_lock)

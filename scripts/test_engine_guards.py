@@ -92,8 +92,8 @@ C23 (W6-Archive-Export, [ap:J9RX59] §6 AT-B10..AT-B12) adds three: no `is_quick
 in `scripts/oc_export*.py`, no `git grep "node: "` in `oc_export.py` / `git ls-files ... CARD.md` in `oc_desk.py` /
 `parse_header` outside `oc_export_manifest.py:backfill_from_git` & `oc_export_layout.py`, and no `--AP--` path regex
 in `memory/l3_nexus.py` or uppercase `'Manager'` archive `sessions.role` writes/queries in `oc_history.py` &
-`memory/l1_history.py` (never banning live host-catalog `sources.antigravity_list(role="Manager")` at
-`memory/manager_turns.py:120`).
+`memory/l1_history.py`. Upstream host-enum exceptions remain distinct from archive roles; W6-Host-Store moves
+the live Neon Manager memory inventory to typed `Room.sessions(backend="antigravity", kind="manager")`.
 
 W6-Engine-Typed P8 (LOCKED [ap:L7WER9] rev 6 §9) adds its ten C23 guards, each planted and shown to bite: a SQL
 ``json_extract`` under ``scripts/engine/`` outside the two one-time schema backfills, a returned
@@ -121,6 +121,9 @@ retired repo-wide; `scripts/oc_view_now.py` imports no `engine.meta.index`, and 
 Tail Packet 3 (LOCKED [ap:MBG56M] rev 7, AT-T3-16) registers the relay owner, forbids SQL
 ``json_extract`` in its normalized packages, and traces every new Room lookup and bulk reader at
 N=5 versus N=50, including report briefs, hand-up refs and the lumped relay snapshot.
+
+W6-Host-Store adds planted retirement guards for the removed body tables, Projector and row files,
+settled capability trims, scripts importing the pane, and automated Manager input attribution.
 """
 from __future__ import annotations
 
@@ -6163,8 +6166,7 @@ def test_w6_archive_at_b11_no_git_grep_ls_files_card_or_live_parse_header(tmp_pa
 
 
 def test_w6_archive_at_b12_no_l3_path_regex_or_uppercase_archive_manager_role(tmp_path):
-    """AT-B12: no ``--AP--`` path regex in L3 and no uppercase archive role in History; planted uses bite, and the
-    live host catalog's ``antigravity_list(role="Manager")`` stays exactly as it is."""
+    """AT-B12: planted archive violations bite; live Neon Manager inventory uses Room after the W6 cutover."""
     planted_l3 = tmp_path / "planted-l3"
     (planted_l3 / "memory").mkdir(parents=True)
     (planted_l3 / "memory" / "l3_nexus.py").write_text(
@@ -6204,10 +6206,27 @@ def test_w6_archive_at_b12_no_l3_path_regex_or_uppercase_archive_manager_role(tm
     assert all("manager_turns.py" not in finding
                for finding in _w6_archive_b12_uppercase_manager_role_findings(planted_turns))
 
-    # The repository: the retired L3 regex and uppercase archive roles are gone; the live host select is kept.
+    # The archive rule still distinguishes an upstream host enum, but memory no longer calls that retired reader.
     assert _w6_archive_b12_l3_path_regex_findings(SCRIPTS) == []
     assert _w6_archive_b12_uppercase_manager_role_findings(SCRIPTS) == []
-    assert _w6_archive_live_manager_role_select(SCRIPTS) != []
+    assert _w6_archive_live_manager_role_select(SCRIPTS) == []
+    manager_source = (SCRIPTS / "memory" / "manager_turns.py").read_text(encoding="utf-8")
+
+    def room_manager_inventory(source):
+        tree = ast.parse(source)
+        owner = next(node for node in tree.body if isinstance(node, ast.ClassDef)
+                     and node.name == "AntigravityLive")
+        method = next(node for node in owner.body if isinstance(node, ast.FunctionDef)
+                      and node.name == "conversations")
+        return any(isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+                   and node.func.attr == "sessions"
+                   and {keyword.arg: keyword.value.value for keyword in node.keywords
+                        if isinstance(keyword.value, ast.Constant)}.items()
+                   >= {"backend": "antigravity", "kind": "manager"}.items()
+                   for node in ast.walk(method))
+
+    assert room_manager_inventory(manager_source)
+    assert not room_manager_inventory(manager_source.replace('kind="manager"', 'kind="worker"'))
 
 
 # ------------------------------------------------------------------ W6-Engine-Typed P8 ([ap:L7WER9] rev 6 §9): C23
@@ -7716,3 +7735,109 @@ def test_w5b6_batched_now_health_and_reach_are_o1_sql(tmp_path, monkeypatch):
     finally:
         small.close()
         large.close()
+
+
+# W6-Host-Store C23: removed body stores never become a parallel runtime authority again.
+W6_HOST_DEAD_TABLES = frozenset((
+    "events", "agy_records", "permissions", "incidents", "task_inputs", "working_store",
+    "watch_coverage", "watch_notices", "row_sets", "rows", "row_parts", "row_keys",
+    "row_diagnostics", "row_incidents", "inventory_duplicates_seen",
+))
+W6_HOST_RETIRED_FILES = (
+    "scripts/claude_headless/projector.py", "scripts/claude_headless/rows.py",
+    "scripts/claude_rows_compare.py", "docs/architecture/opc-rows.md",
+)
+W6_HOST_RETIRED_SYMBOLS = frozenset((
+    "PaneReplaySource", "claude_phase_steps", "export_original", "reinstate_neon",
+    "tool_step_read", "events_page",
+))
+
+
+def w6_host_retired_paths(root: Path) -> list[str]:
+    """Find deleted owners or live references, ignoring tests, comments and archive-format strings."""
+    found = [relative for relative in W6_HOST_RETIRED_FILES if (root / relative).exists()]
+    for path in _w4e_production_files(root, roots=("scripts", "transcription-pane", "manager-v2")):
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        for node in ast.walk(tree):
+            name = (node.name if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))
+                    else node.id if isinstance(node, ast.Name)
+                    else node.attr if isinstance(node, ast.Attribute) else None)
+            if name in W6_HOST_RETIRED_SYMBOLS:
+                found.append(f"{path.relative_to(root)}:{node.lineno}: {name}")
+    return found
+
+
+def w6_scripts_claude_live_imports(root: Path) -> list[str]:
+    found = []
+    for path in _w4e_production_files(root, roots=("scripts",)):
+        for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
+            names = ([node.module] if isinstance(node, ast.ImportFrom)
+                     else [alias.name for alias in node.names] if isinstance(node, ast.Import) else [])
+            if any(name and name.split(".")[-1] == "claude_live" for name in names):
+                found.append(f"{path.relative_to(root)}:{node.lineno}")
+    return found
+
+
+def test_host_dead_tables_absent(tmp_path):
+    from claude_headless.store import Store as HostStore
+
+    store = HostStore(tmp_path / "host")
+    try:
+        def retained_dead_tables():
+            tables = {row[0] for row in store.db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+            return W6_HOST_DEAD_TABLES & tables
+        assert not retained_dead_tables()
+        for name in sorted(W6_HOST_DEAD_TABLES):
+            store.db.execute(f'CREATE TABLE "{name}"(body TEXT)')
+            assert retained_dead_tables() == {name}
+            store.db.execute(f'DROP TABLE "{name}"')
+    finally:
+        store.db.close()
+
+
+def test_rows_projector_deleted(tmp_path):
+    assert not any((REPO / name).exists() for name in W6_HOST_RETIRED_FILES)
+    for name in W6_HOST_RETIRED_FILES:
+        target = tmp_path / name
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text("", encoding="utf-8")
+        assert name in w6_host_retired_paths(tmp_path)
+        target.unlink()
+
+
+def test_settled_trims_and_dead_host_paths_gone(tmp_path):
+    assert w6_host_retired_paths(REPO) == []
+    path = tmp_path / "scripts" / "returned_owner.py"
+    path.parent.mkdir(parents=True)
+    for name in sorted(W6_HOST_RETIRED_SYMBOLS):
+        for code in (f"def {name}(): pass\n", f"owner.{name}()\n"):
+            path.write_text(code, encoding="utf-8")
+            assert any(name in hit for hit in w6_host_retired_paths(tmp_path))
+
+
+def test_scripts_no_claude_live_import(tmp_path):
+    assert w6_scripts_claude_live_imports(REPO) == []
+    path = tmp_path / "scripts" / "returned_import.py"
+    path.parent.mkdir(parents=True)
+    for source in ("import claude_live\n", "from claude_live import host_row_fields\n"):
+        path.write_text(source, encoding="utf-8")
+        assert w6_scripts_claude_live_imports(tmp_path)
+
+
+def test_w6_host_non_dan_manager_inputs_remain_synthetic(tmp_path):
+    """The shared native parser must not turn automated Manager inputs into Dan's words."""
+    from adapters import agy_transcript
+    from test_w6_host_p4 import HOST, NATIVE, receipt_db
+
+    assert "dan" not in agy_transcript.AUTOMATED_SENDERS
+    senders = sorted(agy_transcript.AUTOMATED_SENDERS) + ["dan"]
+    path = tmp_path / "host" / "host.sqlite3"
+    receipt_db(path, [{"generation": 1, "native_session_id": NATIVE, "consumed": True,
+                       "consumption_step": step, "stamp_sender_kind": sender, "original": f"Input {step}"}
+                      for step, sender in enumerate(senders)])
+    before = path.read_bytes()
+    attribution = agy_transcript.read_synthetic_steps(path, HOST)
+    assert path.read_bytes() == before
+    for step, sender in enumerate(senders):
+        row = {"native_type": "USER_INPUT", "native_session_id": NATIVE, "step_index": step, "text": f"Input {step}"}
+        assert agy_transcript.synthetic(row, attribution) is (sender != "dan")

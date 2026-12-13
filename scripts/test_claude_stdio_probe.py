@@ -340,7 +340,9 @@ def test_failed_slow_or_unavailable_proof_launches_on_pipes_and_warns_dan_once(t
             assert not first.on_channels and not second.on_channels
             assert first.record['channels_off_reason'] and second.record['channels_off_reason']
             await turn(first)  # fallback is usable work, not a qualification refusal
-            incidents = [row for row in host.store.records('incidents') if row['category'] == 'stdio_probe_failed']
+            incidents = [body for body in (json.loads(row[0]) for row in host.store.db.execute(
+                'SELECT detail_json FROM escalations ORDER BY rowid'))
+                if body['category'] == 'stdio_probe_failed']
             assert len(incidents) == 1 and incidents[0]['escalation']['target'] == 'Dan'
             assert incidents[0]['detail']['execution_action'] == 'none; launch continues on pipes'
             health = await host.dispatch({'method': 'health', 'params': {}})
@@ -382,7 +384,9 @@ def test_memory_only_verdict_is_reproved_by_a_new_host_without_another_alert(tmp
             assert successor.stdio_proof is None  # no Store proof or cross-host launch authority
             await launched(successor, tmp_path)
             assert len(calls) == 2
-            assert len([row for row in successor.store.records('incidents') if row['category'] == 'stdio_probe_failed']) == 1
+            assert len([body for body in (json.loads(row[0]) for row in successor.store.db.execute(
+                'SELECT detail_json FROM escalations ORDER BY rowid'))
+                if body['category'] == 'stdio_probe_failed']) == 1
     asyncio.run(scenario())
 
 
@@ -402,6 +406,22 @@ def test_one_warning_owner_reaches_claude_and_seat_info_and_wait(tmp_path, monke
     record = live(channels_off_reason='fixture failure\nnot a second line')
     host = FakeHost(tmp_path, record)
     monkeypatch.setattr(oc_claude, 'connect', lambda **kwargs: host)
+    import seat_turn
+    from engine.meta import Meta, index
+    from engine.meta.feeds import HostClaude, MemoryHistory, MemoryRecords
+    from engine.room import Room
+    from engine.store import Store
+
+    def private_room(cls, path=None):
+        """Canonical info and seat readers see only this fixture's native host and private in-memory index."""
+        store = Store.memory()
+        index.ensure(store)
+        source = HostClaude()
+        source._call = host.call
+        meta = Meta(store, feeds={'claude': source, 'records': MemoryRecords(), 'history': MemoryHistory()})
+        return cls.over(store, meta=meta)
+    monkeypatch.setattr(Room, 'open', classmethod(private_room))
+    monkeypatch.setattr(seat_turn, '_host_client', lambda: host)
     eid = record['execution_id']
     for call in (lambda: oc_claude.info(eid, host=host),
                  lambda: oc_claude.wait(eid, host=host, max_s=0),

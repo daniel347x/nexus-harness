@@ -154,13 +154,11 @@ def users(row):
     return [frame for frame in seen(row) if frame.get('type') == 'user']
 
 
-def rows_of(host, sid, kind=None):
-    return [dict(row) for row in host.store.db.execute('SELECT * FROM events WHERE sid=? ORDER BY seq', (sid,))
-            if kind is None or row['kind'] == kind]
-
-
 def incidents(host, sid, category):
-    return [row for row in host.store.records('incidents', sid) if row['category'] == category]
+    """Attention incidents are the surviving escalations; ordinary notices are no longer journaled."""
+    return [body for body in (json.loads(row[0]) for row in host.store.db.execute(
+        'SELECT detail_json FROM escalations WHERE sid=? ORDER BY rowid', (sid,)))
+        if body.get('category') == category]
 
 
 def proof_stream(host, sid, generation=1):
@@ -168,9 +166,8 @@ def proof_stream(host, sid, generation=1):
 
 
 def touches(host, sid):
-    """Everything a failed adoption must leave alone."""
-    return ([row for row in rows_of(host, sid) if row['kind'] != 'incident'], host.store.receipts(sid),
-            host.store.records('recoveries', sid))
+    """Everything a failed adoption must leave alone: the surviving typed facts."""
+    return host.store.receipts(sid), host.store.records('recoveries', sid)
 
 
 @asynccontextmanager
@@ -200,7 +197,9 @@ async def serving(scratch, **kwargs):
 
 
 async def caught_up(host, session):
-    await until(lambda: rows_of(host, session.sid, 'adoption_caught_up') and not session.writer_busy)
+    await until(lambda: not session.writer_busy and not session.infrastructure_error and not any(
+        not task.done() and getattr(task.get_coro(), '__name__', '') == 'catch_up'
+        for task in session.control_tasks))
 
 
 # ------------------------------------------------------------------------------- the two-process proof
@@ -227,14 +226,11 @@ def test_two_processes_same_pid_uuid_generation_missed_output_once_then_it_carri
         assert now['process_witness'] == row['process_witness'] and now['owner'] == 'host'
         assert now['context_binding_sha256'] == binding and now['account'] == row['account']
         scratch.wait(lambda: client.call('receipt', execution_id=row['execution_id'], message_uuid=mid).get('completed'))
-        replay = client.call('replay', execution_id=row['execution_id'], limit=500)['events']
-        assert len([e for e in replay if e['detail'].get('uuid') == 'missed-assistant']) == 1
-        assert len([e for e in replay if e['kind'] == 'native_frame' and e['detail'].get('type') == 'result']) == 1
-        assert not [e for e in replay if e['kind'] == 'raw_reconciliation_gap' and e['stream'] != 'stdin']
+        receipt = client.call('receipt', execution_id=row['execution_id'], message_uuid=mid)
+        assert receipt['acknowledged'] and len(receipt['results']) == 1
+        assert client.call('inputs', execution_id=row['execution_id'])['complete']
         assert client.call('health')['warm'] == {'adopted': [row['execution_id']], 'ended': [], 'pipe': [], 'uncertain': []}
         scratch.wait(lambda: scratch.state(row)['native_session_state'] == 'idle')
-        scratch.wait(lambda: any(e['kind'] == 'adoption_caught_up' for e in client.call(
-            'replay', execution_id=row['execution_id'], limit=500)['events']))
         again = scratch.send(row, 'and it carries on')
         scratch.wait(lambda: client.call('receipt', execution_id=row['execution_id'], message_uuid=again).get('completed'))
         assert [frame['message']['content'] for frame in users(row)] == ['hold the turn open', 'and it carries on']
@@ -258,29 +254,25 @@ def test_a_graceful_host_exit_during_a_catch_up_leaves_the_generation_adoptable(
 
 # --------------------------------------------------------------------------------- catch-up, §7.4
 
-def test_a_pending_permission_and_hook_are_resent_byte_exact_and_a_gap_request_is_decided(tmp_path):
+def test_a_pending_permission_and_hook_are_answered_and_a_gap_request_is_decided(tmp_path):
     with Scratch(tmp_path, kill_on='killed-hook') as scratch:
         scratch.start()
         row = scratch.launch()
         emit(row, b'{"type":"control_request","request_id":"answered-then-unwritten","request":{"subtype":"can_use_tool",'
                   b'"tool_name":"inert","tool_use_id":"t1","input":{"n":1.50}}}\n')
-        scratch.wait(lambda: scratch.client.call('permission_receipt', execution_id=row['execution_id'], generation=1,
-                                                 request_id='answered-then-unwritten'))
         emit(row, line({'type': 'control_request', 'request_id': 'killed-hook', 'request': {
             'subtype': 'hook_callback', 'callback_id': 'root-search-guard', 'tool_use_id': 't2', 'input': {
                 'cwd': str(tmp_path), 'hook_event_name': 'PreToolUse', 'tool_name': 'Bash',
                 'tool_input': {'command': 'true'}, 'tool_use_id': 't2'}}}))
-        scratch.host.wait(timeout=20)  # the patched write dies between the committed decision and the FIFO
+        scratch.host.wait(timeout=20)  # the patched write kills the host before the frame reaches the FIFO
         emit(row, b'{"type":"control_request","request_id":"in-the-gap","request":{"subtype":"can_use_tool",'
                   b'"tool_name":"inert","tool_use_id":"t3","input":{"n":2.50}}}\n')
         scratch.wait(lambda: b'in-the-gap' in Path(row['run_dir'], 'stdout.bin').read_bytes())
         scratch.kill_on = None
-        client = scratch.start()
+        scratch.start()
         scratch.wait(lambda: not scratch.state(row).get('pending_native_requests'))
-        decided = client.call('permission_receipt', execution_id=row['execution_id'], generation=1, request_id='killed-hook')
         raw = [value for value in Path(row['run_dir'], 'seen.jsonl').read_bytes().splitlines()
                if b'control_response' in value]
-        assert raw.count(decided['response_raw'].encode()) == 1
         answered = [json.loads(value)['response']['request_id'] for value in raw]
         assert sorted(answered) == ['answered-then-unwritten', 'in-the-gap', 'killed-hook']
         assert not [frame for frame in users(row)]
@@ -322,7 +314,7 @@ def test_a_pending_setter_or_interrupt_becomes_uncertain_and_is_never_reissued(t
                 assert session.record['setting_control_pending']  # a setter nobody saw land stays gated, by readback
             emit(row, line({'type': 'control_response', 'response': {'subtype': 'success', 'request_id': rid, 'response': {}}}))
             await until(lambda: host.store.get('controls', session.sid, rid)['status'] == 'success')
-            assert not rows_of(host, session.sid, 'protocol_attention')
+            assert not session.record.get('protocol_attention')
     try:
         asyncio.run(scenario())
     finally:
@@ -346,7 +338,6 @@ def test_a_process_never_initialized_gets_the_launch_initialize_never_a_user_tur
                 await caught_up(host, session)
                 sent = [frame for frame in host_frames(row) if frame.get('request', {}).get('subtype') == 'initialize']
                 assert sent[-1]['request']['hooks'] == INITIALIZE_HOOKS  # first initialize of this process, with hooks
-                assert not rows_of(host, session.sid, 'gap_readback_requested')  # a readback would register none
                 assert not users(row)
         asyncio.run(scenario())
 
@@ -363,16 +354,21 @@ def test_send_waits_behind_the_catch_up_gate_from_before_the_bind(tmp_path):
             host = Host(scratch.root, scratch.sock, builder, auth, stdio_proof={'ok': True})
             session = host.sessions[row['native_uuid']]
             task = asyncio.create_task(host.serve())
-            await asyncio.sleep(0)
-            await asyncio.sleep(0)
             try:
-                assert session.command_lock.locked()  # before any client can connect
+                for _ in range(64):  # serve's own awaits vary; the invariant is the order, never a tick count
+                    if session.command_lock.locked():
+                        break
+                    await asyncio.sleep(0)
+                # Held while the socket has not bound yet: the supervisor starts only after start_unix_server.
+                assert session.command_lock.locked() and host.supervisor_task is None
                 await until(lambda: host.supervisor_task is not None)
             finally:
-                host.supervisor_task.cancel()
+                if host.supervisor_task is not None:
+                    host.supervisor_task.cancel()
                 for work in (*session.tasks, *session.control_tasks):
                     work.cancel()
-                await asyncio.gather(host.supervisor_task, *session.tasks, *session.control_tasks, return_exceptions=True)
+                await asyncio.gather(*([host.supervisor_task] if host.supervisor_task is not None else []),
+                                     *session.tasks, *session.control_tasks, return_exceptions=True)
                 session.process.close_readers()
                 session.process.stdin.close()
                 task.cancel()
@@ -402,16 +398,13 @@ def test_an_infrastructure_error_owner_is_restored_paused_and_released_without_l
                 if failure == 'OperationalError':  # stays until its release; a typed disk-full releases by itself
                     assert session.infrastructure_error == failure and session.process.paused
                     await asyncio.sleep(.1)
-                    assert not rows_of(host, session.sid, 'adoption_caught_up') and session.process.stdout.offset < path.stat().st_size
+                    assert session.process.stdout.offset < path.stat().st_size
                     with pytest.raises(RuntimeError, match='not initialized'):
                         await asyncio.wait_for(session.send(str(uuid.uuid4()), 'refused', 'refused'), 5)  # refused, not parked
                     host.clear_infrastructure_error(row['execution_id'], 'fixture storage works again')
-                await until(lambda: not session.infrastructure_error and rows_of(host, session.sid, 'adoption_caught_up'))
+                await until(lambda: not session.infrastructure_error)
                 assert session.record['state'] == 'ready' and not session.process.paused
-                assert len([r for r in rows_of(host, session.sid, 'native_frame')
-                            if json.loads(r['detail']).get('uuid') == 'kept-through-the-failure']) == 1
                 assert session.lost_bytes == {'stdout': 0, 'stderr': 0}
-                assert not [r for r in rows_of(host, session.sid, 'raw_reconciliation_gap') if r['stream'] != 'stdin']
         asyncio.run(scenario())
 
 
@@ -427,7 +420,10 @@ def test_input_closing_stays_only_if_journaled_and_the_close_is_never_reissued(t
         if journaled:
             from claude_headless.store import Store
             store = Store(scratch.root)
-            store.event(record['native_uuid'], 1, 'stdin_closed')
+            # The writer journals the close as its typed column in the same batch as the event.
+            store.db.execute('UPDATE sessions SET stdin_closed_generation=? WHERE sid=?',
+                             (record['generation'], record['native_uuid']))
+            store.db.commit()
             store.db.close()
         async def scenario():
             async with serving(scratch) as host:
@@ -480,16 +476,16 @@ def test_a_turn_adopted_mid_way_treats_the_folder_as_unknown_until_its_result(tm
                 assert session.adopted_turn
                 await caught_up(host, session)
                 emit(row, hook('during'))
-                await until(lambda: host.store.permission(session.sid, 1, 'during'))
-                during = host.store.permission(session.sid, 1, 'during')
+                await until(lambda: session._permission_decision('during'))
+                during = session._permission_decision('during')
                 assert (during['behavior'], during['cwd_known']) == ('no_opinion', False)
                 mid = row.get('last_input_uuid') or session.record['last_input_uuid']
                 emit(row, line(result_frame(mid)) + line(IDLE))
                 await until(lambda: session.record.get('primary_turn_open') is False)
                 assert not session.adopted_turn
                 emit(row, hook('after'))
-                await until(lambda: host.store.permission(session.sid, 1, 'after'))
-                assert host.store.permission(session.sid, 1, 'after')['behavior'] == 'deny'
+                await until(lambda: session._permission_decision('after'))
+                assert session._permission_decision('after')['behavior'] == 'deny'
                 assert not incidents(host, session.sid, 'root_search_hook')  # a result it never saw raised no flag
         asyncio.run(scenario())
 
@@ -567,8 +563,7 @@ def test_an_intent_journaled_only_in_raw_stays_a_visible_intent_never_a_replay(t
         async def scenario():
             async with serving(scratch) as host:
                 session = host.sessions[row['native_uuid']]
-                gap, = rows_of(host, session.sid, 'raw_reconciliation_gap')
-                assert gap['stream'] == 'stdin'
+                assert session.record.get('raw_reconciliation_gap')
                 await caught_up(host, session)
                 assert not users(row) and not session.record.get('protocol_attention')
         asyncio.run(scenario())
@@ -713,13 +708,7 @@ def test_a_generation_dead_at_reconstruct_is_parsed_then_recovered_once(tmp_path
                             and host.store.records('recoveries', sid)[0]['status'] in ('accepted', 'completed'))
                 recovery, = host.store.records('recoveries', sid)
                 assert recovery['submitted'] == LOSS_RECOVERY_TEXT and recovery['source_message_uuids'] == [mid]
-                assert len([r for r in rows_of(host, sid, 'native_frame')
-                            if json.loads(r['detail']).get('uuid') == 'its-last-words']) == 1
-                exit_row, = [r for r in rows_of(host, sid, 'process_exit') if r['generation'] == 1]
-                detail = json.loads(exit_row['detail'])
-                assert detail['exit_code'] is None and detail['exit_code_unknown'] is True
-                crash, = incidents(host, sid, 'crash_missing_result')
-                assert crash['detail']['exit_code'] is None and crash['detail']['exit_code_unknown'] is True
+                assert recovery['reason'] == 'crash' and recovery['resumed_generation'] == 2
                 session = host.sessions[sid]
                 scratch.children[session.process.pid] = session.record['process_witness']
                 await until(lambda: not session.pending and session.record.get('native_session_state') == 'idle')
@@ -763,8 +752,6 @@ def test_a_generation_already_ended_is_not_taken_over_again(tmp_path):
         async def scenario():
             async with serving(scratch) as host:
                 assert sid not in host.sessions and not any(host.warm.values())
-                assert len(rows_of(host, sid, 'process_exit')) == 1
-                assert not rows_of(host, sid, 'generation_adopted')
         asyncio.run(scenario())
 
 
@@ -782,7 +769,6 @@ def test_a_reused_pid_is_gone_and_is_never_touched(tmp_path):
             async with serving(scratch) as host:
                 await until(lambda: host.store.get('sessions', sid)['owner'] == 'gone')
                 assert host.warm['ended'] == [row['execution_id']]
-                assert rows_of(host, sid, 'generation_adopted') and rows_of(host, sid, 'process_drains_settled')
                 assert not host.store.get('sessions', sid).get('protocol_attention')  # gone, not unreadable
         asyncio.run(scenario())
 
@@ -809,7 +795,6 @@ def test_raw_missing_or_short_at_a_dead_generation_is_attention_never_replay(tmp
                 assert incidents(host, sid, 'reconciliation_uncertain')[0]['message_uuids'] == [mid]
                 assert not host.store.records('recoveries', sid)
                 assert not host.empty_conversation_proved(sid, record)
-                assert not [r for r in rows_of(host, sid, 'raw_reconciliation_gap') if r['stream'] != 'stdin']
         asyncio.run(scenario())
 
 
@@ -830,8 +815,6 @@ def test_a_dead_generation_this_host_cannot_read_stays_unparsed_and_unreplayed(t
             async with serving(scratch) as host:
                 record = host.store.get('sessions', sid)
                 assert record['protocol_attention'] and record['owner'] == 'gone'
-                assert not [r for r in rows_of(host, sid) if json.loads(r['detail']).get('uuid') == 'unread']
-                assert not [r for r in rows_of(host, sid, 'raw_reconciliation_gap') if r['stream'] != 'stdin']
                 assert incidents(host, sid, 'reconciliation_uncertain')[0]['message_uuids'] == [mid]
                 assert not host.store.records('recoveries', sid)
         asyncio.run(scenario())
@@ -863,13 +846,10 @@ def test_a_lost_wake_recovers_once_with_no_inputs(tmp_path, evidence):
         sid = row['native_uuid']
         async def scenario():
             async with serving(scratch) as host:
-                lost, = incidents(host, sid, 'background_lost') or [None]
-                await until(lambda: incidents(host, sid, 'background_lost'))
-                lost, = incidents(host, sid, 'background_lost')
-                assert lost['detail']['native_wake_pending'] == (evidence == 'queued-wake')
                 await until(lambda: (host.store.records('recoveries', sid) or [{}])[0].get('status') in ('accepted', 'completed'))
                 recovery, = host.store.records('recoveries', sid)
-                assert recovery['source_message_uuids'] == []
+                assert recovery['source_message_uuids'] == [] and recovery['recovery_id'] == 'background-lost-1'
+                assert recovery['reason'] == 'crash'
                 session = host.sessions[sid]
                 scratch.children[session.process.pid] = session.record['process_witness']
         asyncio.run(scenario())
@@ -916,8 +896,7 @@ def test_a_bad_record_is_isolated_written_nothing_and_the_next_good_host_adopts_
         async def first():
             from claude_headless.store import Store
             store = Store(scratch.root)
-            before = ([dict(r) for r in store.db.execute('SELECT * FROM events WHERE sid=? ORDER BY seq', (sid,))],
-                      store.receipts(sid), store.records('recoveries', sid))
+            before = (store.receipts(sid), store.records('recoveries', sid))
             stored = store.get('sessions', sid)
             store.db.close()
             async with serving(scratch) as host:
@@ -927,9 +906,8 @@ def test_a_bad_record_is_isolated_written_nothing_and_the_next_good_host_adopts_
                 assert host.warm['adopted'] == [good['execution_id']]
                 failed, = incidents(host, sid, 'adoption_failed')
                 assert failed['detail']['reason'] == why and failed['detail']['pid'] == bad['pid']
-                events, receipts, recoveries = touches(host, sid)
-                assert events == [row for row in before[0] if row['kind'] != 'incident']
-                assert (receipts, recoveries) == before[1:]
+                receipts, recoveries = touches(host, sid)
+                assert (receipts, recoveries) == before
                 assert record['background_tasks'] == stored['background_tasks'] and record['background_unsettled']
                 assert witness(bad['pid']) == bad['process_witness']
                 host.recheck_orphans()  # alive: nothing, however often it looks
@@ -971,13 +949,11 @@ def test_witness_gone_with_the_lock_held_stays_unknown_until_the_lock_frees(tmp_
                 assert sid not in host.sessions and record['state'] == 'ownership_unknown'
                 assert host.warm['uncertain'] == [row['execution_id']]
                 host.recheck_orphans()
-                assert not rows_of(host, sid, 'orphan_owner_proved_gone')  # the lock is the proof, not the PID
                 os.close(holder)
                 host.recheck_orphans()
                 await until(lambda: host.store.records('recoveries', sid))
                 assert host.warm == {'adopted': [], 'ended': [row['execution_id']], 'pipe': [], 'uncertain': []}
                 assert host.store.records('recoveries', sid)[0]['source_message_uuids'] == [mid]
-                assert rows_of(host, sid, 'orphan_owner_proved_gone')
         asyncio.run(scenario())
 
 
@@ -1003,8 +979,7 @@ def test_a_failed_adoption_is_killed_by_hand_and_the_orphan_recheck_runs_the_end
                 host.recheck_orphans()
                 await until(lambda: host.store.get('sessions', sid)['generation'] == 2
                             or host.store.get('sessions', sid)['owner'] == 'gone')
-                assert len([r for r in rows_of(host, sid, 'native_frame')
-                            if json.loads(r['detail']).get('uuid') == 'read-at-last']) == 1
+                assert b'read-at-last' in Path(row['run_dir'], 'stdout.bin').read_bytes()
                 await until(lambda: host.store.records('recoveries', sid))
                 assert not host.store.get('sessions', sid).get('pending_escalations')  # answered by the takeover
                 await until(lambda: host.store.records('recoveries', sid)[0]['status'] in ('accepted', 'completed'))
@@ -1096,8 +1071,8 @@ def test_closed_turn_background_recovers_once_through_reconstruct_on_pipes(tmp_p
         asyncio.run(scenario())
         async def again():
             async with serving(scratch) as host:
-                assert len(host.store.records('recoveries', sid)) == 1
-                assert len(incidents(host, sid, 'background_lost')) == 1
+                recovery, = host.store.records('recoveries', sid)
+                assert recovery['recovery_id'] == 'background-lost-1'
         asyncio.run(again())
 
 
@@ -1181,11 +1156,14 @@ def test_an_intentional_close_owes_no_background_recovery(tmp_path):
                 await until(lambda: host.store.get('sessions', sid)['owner'] == 'gone')
                 await asyncio.sleep(.05)
                 assert not host.store.records('recoveries', sid) and not incidents(host, sid, 'background_lost')
-                assert incidents(host, sid, 'background_exit_unknown')
+                stored = host.store.get('sessions', sid)
+                assert stored['close_reason'] == 'manual' and not stored.get('background_unsettled')
+                assert not stored.get('background_tasks')
         asyncio.run(scenario())
 
 
 def test_a_second_classification_of_one_lost_generation_makes_no_second_recovery(tmp_path):
+    """Repeated operational notices retain their identity without a dead notice row; recovery remains singular."""
     host = Host(tmp_path / 'state', tmp_path / 'host.sock', builder, auth)
     sid = str(uuid.uuid4())
     record = {'native_uuid': sid, 'execution_id': 'cc-' + sid, 'generation': 1, 'role': 'worker', 'initialized': True,
@@ -1195,8 +1173,9 @@ def test_a_second_classification_of_one_lost_generation_makes_no_second_recovery
     try:
         for cursor in (None, 'store:1'):  # reconstruction, then a later proof with its own cursor
             host.supervisor.proved_loss(record, cursor, [], stale, 'fixture')
-        assert len(incidents(host, sid, 'background_lost')) == 1
-        assert len(host.store.records('recoveries', sid)) == 1
+        recovery, = host.store.records('recoveries', sid)
+        assert recovery['recovery_id'] == 'background-lost-1'
+        assert not incidents(host, sid, 'background_lost')  # ordinary notices have no durable event row
     finally:
         host.store.db.close()
         os.close(host.host_lock)
@@ -1308,6 +1287,10 @@ def test_adopted_idle_session_keeps_settled_since_and_collects_after_remaining_t
         async def scenario():
             async with serving(scratch, monotonic=lambda: clock[0]) as host:
                 session = host.sessions[sid]
+                # This case models an already activated automatic-close epoch on the same boot.
+                # The read-only legacy Collector no longer creates one on host startup.
+                from claude_headless.collector import BOOT_ID, EPOCH_META_KEY
+                host.store.meta_set(EPOCH_META_KEY, {'boot_id': BOOT_ID, 'mono': saved})
                 assert session.settled_since == saved
                 assert session.record['settled_since'] == saved
                 assert 'settled_age_seconds' not in host.store.get('sessions', sid)

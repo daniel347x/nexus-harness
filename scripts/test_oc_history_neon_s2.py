@@ -1,9 +1,10 @@
-"""P4 rev 2.7 §6.2 S2: Neon trim adapter, 3-part full original from export_original, eligibility, forget and paged reinstate."""
-import asyncio
+"""P4 rev 2.7 §6.2 S2: Neon trim adapter, format-2 agy-meta.json originals, eligibility, forget and file-only restore."""
 import copy
 import hashlib
 import io
 import json
+import os
+from datetime import datetime, timezone
 from pathlib import Path
 import tarfile
 import time
@@ -18,14 +19,12 @@ from claude_headless import agy_reads
 from claude_headless.antigravity import Runtime
 from claude_headless.store import Store
 from test_agy_feed import execution
-from test_agy_manager import _native
 from test_agy_runtime import publish_cards
 from test_oc_history import FakeSources, FakeTelemetry, isolated_settings, root_note, trim_rows  # noqa: F401
 
 MS = int(time.time() * 1000)
 OLD_SEC = (MS - 10 * 86400000) / 1000.0
 RECENT_SEC = (MS - 1 * 86400000) / 1000.0
-MIB2 = 2 * 1024 * 1024
 
 
 def seed_mark_store(when=0.0):
@@ -37,6 +36,43 @@ def seed_mark_store(when=0.0):
     with Store.open() as store:
         schema.ensure(store)
         return MarkStore(store, clock=lambda: when).mark_migrated_for_test(ts=when)
+
+
+@pytest.fixture(autouse=True)
+def _seed_prog_migration(_private_engine_store):
+    """Archive reads the seal ledger, which requires the W4-D prog migration seeded in this test's store."""
+    from engine.prog import ProgRecords
+    from engine.store import Store
+    with Store.open() as store:
+        ProgRecords.ensure(store)
+        ProgRecords(store).mark_migrated()
+
+
+@pytest.fixture(autouse=True)
+def _active_reference_seam(monkeypatch):
+    """These tests exercise the trim gate, not Room's query: an injected answer says nothing is referenced."""
+    real = t._active_session_references
+
+    def helper(active_refs=None):
+        if active_refs is not None:
+            return real(active_refs)
+        return {'ok': True, 'error': None, 'coverage': {'store': 'ok'},
+                'data': {'sessions': [], 'by_source': {}}}
+    monkeypatch.setattr(t, '_active_session_references', helper)
+
+
+@pytest.fixture(autouse=True)
+def _host_health_escalation_fields(monkeypatch):
+    """The host double's health carries the new escalation fields the gate validates."""
+    original = NeonHostFixture.call
+
+    def call(self, method, *args, _original=original, **kwargs):
+        answer = _original(self, method, *args, **kwargs)
+        if method == 'health' and isinstance(answer, dict):
+            answer.setdefault('open_escalations', 0)
+            answer.setdefault('open_escalation_sessions', [])
+        return answer
+    monkeypatch.setattr(NeonHostFixture, 'call', call)
 
 
 def closed_proof(record):
@@ -65,15 +101,39 @@ def closed_proof(record):
 
 
 class NeonHostFixture:
-    """Fixture host double backed by a real Store + agy_reads, with N1.2/N1.3 forget and paged reinstate doubles."""
+    """Fixture host double backed by a real Store + agy_reads, with N1.2 forget and file restore doubles."""
+
+    _open = []
+    _saved = None
+
+    @classmethod
+    def _apply_roots(cls):
+        if cls._open:
+            os.environ['OC_CLAUDE_STATE_ROOT'], os.environ['OC_AGY_BRAIN_ROOT'] = cls._open[-1]
+        elif cls._saved is not None:
+            for key, value in zip(('OC_CLAUDE_STATE_ROOT', 'OC_AGY_BRAIN_ROOT'), cls._saved):
+                if value is None:
+                    os.environ.pop(key, None)
+                else:
+                    os.environ[key] = value
+            cls._saved = None
+
+    def _bind_adapter_roots(self):
+        """Point the pure transcript adapter at this fixture alone, and put back whatever was there before."""
+        if not NeonHostFixture._open:
+            NeonHostFixture._saved = (os.environ.get('OC_CLAUDE_STATE_ROOT'),
+                                      os.environ.get('OC_AGY_BRAIN_ROOT'))
+        NeonHostFixture._open.append((str(self.state_root), str(self.native_root / 'brain')))
+        NeonHostFixture._apply_roots()
 
     def __init__(self, tmp_path, *, program='[ap:ABC123]', role='worker', with_native_id=True,
                  closed=True, close_state='closed', with_card1=True,
-                 implemented=('forget', 'reinstate', 'forget_neon'),
-                 antigravity_operations=('select', 'changes', 'card', 'events', 'inputs', 'receipt', 'export_original')):
+                 implemented=('forget', 'forget_neon'),
+                 antigravity_operations=('select', 'changes', 'card', 'events', 'inputs', 'receipt')):
         self.tmp = tmp_path
         self.state_root = tmp_path / 'host-state'
         self.native_root = tmp_path / 'antigravity-cli'
+        self._bind_adapter_roots()
         self.store = Store(self.state_root)
         self.runtime = Runtime(SimpleNamespace(store=self.store))
         self.implemented = list(implemented)
@@ -99,7 +159,17 @@ class NeonHostFixture:
             (conv / f'{self.native_id}.db').write_bytes(b'SQLite-fixture-main-bytes')
             (conv / f'{self.native_id}.db-wal').write_bytes(b'wal-bytes')
             (conv / f'{self.native_id}.db-shm').write_bytes(b'shm-bytes')
-            (brain / 'transcript_full.jsonl').write_text('{"step":0}\n', encoding='utf-8')
+            transcript = [
+                {'type': 'USER_INPUT', 'source': 'USER_EXPLICIT', 'step_index': 0, 'status': 'DONE',
+                 'created_at': datetime.fromtimestamp(OLD_SEC - 120, timezone.utc).isoformat(),
+                 'content': [{'text': '<USER_REQUEST>\nKeep these exact neon words.\n</USER_REQUEST>'}]},
+                {'type': 'PLANNER_RESPONSE', 'source': 'MODEL', 'step_index': 1, 'status': 'DONE',
+                 'model': 'fixture-model',
+                 'created_at': datetime.fromtimestamp(OLD_SEC - 60, timezone.utc).isoformat(),
+                 'content': [{'text': 'A Neon answer.'}]},
+            ]
+            (brain / 'transcript_full.jsonl').write_text(
+                ''.join(json.dumps(row) + '\n' for row in transcript), encoding='utf-8')
             (self.native_root / 'brain' / self.native_id / 'meta.json').write_text('{"ok":true}\n', encoding='utf-8')
 
         self.record = execution(
@@ -132,25 +202,13 @@ class NeonHostFixture:
         self.store.agy_put('hook', self.host_uuid, {'callback_id': 'cb-1', 'generation': 1, 'state': 'emitted'}, 'cb-1')
         self.store.agy_put('result', self.host_uuid, {'result_id': 'res-1', 'state': 'delivered'}, 'res-1')
         self.store.agy_put('batch', self.host_uuid, {'batch_id': 'b-1', 'results': ['res-1']}, 'b-1')
-        _native(self.store, self.record, 0, '<USER_REQUEST>\nKeep these exact neon words.\n</USER_REQUEST>',
-                generation=1, kind='USER_INPUT', source='USER_EXPLICIT')
-        _native(self.store, self.record, 1, 'A Neon answer.', generation=1)
         self.store.agy_event(self.host_uuid, 1, 'native_hook', {'event': 'SessionStart', 'offset': 0, 'bytes': 33})
         self.store.agy_event(self.host_uuid, 2, 'acp_frame', {'kind': 'done', 'generation': 2})
         self.publish()
 
         self.calls = []
         self.forget_calls = []
-        self.reinstate_calls = []
         self.forgotten_map = {}   # eid -> {'at': int, 'decider': ..., 'pending': bool}
-        self.reinstated_records = []
-        self.reinstated_events = []
-        self.reinstated_commit = None
-        self.export_cut_bumps = 0
-        self.reinstate_resumable = None
-        self.restart_before_page = None
-        self.page_reply_override = None
-        self._reinstate_part_pages = {'records': 0, 'events': 0}
 
     def publish(self, updated_at=None):
         publish_cards(self.runtime)
@@ -195,72 +253,9 @@ class NeonHostFixture:
                     accepted.append(eid)
             return {'accepted': accepted, 'skipped': [], 'job': 'job-neon-1'}
         if method == 'reinstate':
-            self.reinstate_calls.append(copy.deepcopy(params))
-            eid = params['execution_id']
-            tomb = self.forgotten_map.get(eid)
-            if tomb is None:
-                return {'reinstated': False, 'from': 'live'}
-            if tomb.get('pending'):
-                raise ValueError('forget is still pending')
-            if 'part' in params:
-                part = params['part']
-                if part not in ('records', 'events'):
-                    raise ValueError('bad reinstate part')
-                self._reinstate_part_pages[part] += 1
-                if self.restart_before_page == (part, self._reinstate_part_pages[part]):
-                    # Simulate a host restart + startup deleter clearing earlier staged pages and reinstating mark.
-                    self.restart_before_page = None
-                    self.reinstated_records.clear()
-                    self.reinstated_events.clear()
-                    tomb.pop('reinstating', None)
-                if part == 'records':
-                    self.reinstated_records.extend(copy.deepcopy(params['rows']))
-                else:
-                    self.reinstated_events.extend(copy.deepcopy(params['rows']))
-                tomb['reinstating'] = True
-                if self.page_reply_override is not None:
-                    return copy.deepcopy(self.page_reply_override)
-                return {
-                    'reinstated': False,
-                    'reinstating': True,
-                    'from': 'tombstone',
-                    'part': part,
-                    'rows': len(params['rows']),
-                    'restored': {
-                        'records': len(self.reinstated_records),
-                        'events': len(self.reinstated_events),
-                    },
-                }
-            if 'commit' in params:
-                self.reinstated_commit = copy.deepcopy(params['commit']['record'])
-                self.forgotten_map.pop(eid, None)
-                ans = {
-                    'reinstated': True,
-                    'from': 'tombstone',
-                    'run_dir': self.reinstated_commit.get('run_dir'),
-                    'native_session_id': self.reinstated_commit.get('native_session_id'),
-                }
-                if self.reinstate_resumable is not None:
-                    ans['resumable'] = self.reinstate_resumable
-                return ans
-            raise ValueError('bad reinstate payload')
+            raise ValueError('the host no longer supports reinstate')
         assert method == 'antigravity', method
         op = params.pop('operation')
-        if op == 'export_original':
-            if 'export_original' not in self.antigravity_operations:
-                raise ValueError('unsupported operation export_original')
-            eid = params['execution_id']
-            if eid in self.forgotten_map:
-                tomb_rec = copy.deepcopy(self.record)
-                tomb_rec['forgotten'] = copy.deepcopy(self.forgotten_map[eid])
-                return {'execution_id': eid, 'part': params['part'], 'rows': [], 'has_more': False,
-                        'next_after': None, 'cut': {'records_version': 999, 'events_through': 0},
-                        **({'record': tomb_rec} if params.get('after') is None and params['part'] == 'records' else {})}
-            if self.export_cut_bumps > 0 and params.get('after') is not None:
-                self.export_cut_bumps -= 1
-                self.store.agy_put('hook', self.host_uuid,
-                                   {'callback_id': 'cb-bump', 'generation': 2, 'bump': self.export_cut_bumps}, 'cb-bump')
-            return agy_reads.answer(self.store.db, 'export_original', **params)
         if op == 'card':
             ans = agy_reads.answer(self.store.db, 'card', **params)
             if ans is None:
@@ -277,6 +272,9 @@ class NeonHostFixture:
         return agy_reads.answer(self.store.db, op, **params)
 
     def close(self):
+        NeonHostFixture._open = [entry for entry in NeonHostFixture._open
+                                 if entry[0] != (str(self.state_root), str(self.native_root / 'brain'))]
+        NeonHostFixture._apply_roots()
         self.store.db.close()
 
 
@@ -328,7 +326,7 @@ def archive_neon(tmp_path, neon_host, *, sealed=True):
     return con, settings, sources, pins, lambda: FakeWF(wf_notes)
 
 
-def test_neon_original_holds_three_parts_from_export_original_and_reads_back(tmp_path):
+def test_neon_original_holds_run_folder_native_files_meta_and_reads_back(tmp_path):
     neon = NeonHostFixture(tmp_path)
     con, settings, sources, pins, wf = archive_neon(tmp_path, neon)
     try:
@@ -341,19 +339,17 @@ def test_neon_original_holds_three_parts_from_export_original_and_reads_back(tmp
 
         parsed = h.read_original(path)
         assert parsed['manifest']['backend'] == 'antigravity'
+        assert parsed['manifest']['format_version'] == 2
         assert parsed['manifest']['key'] == key
         assert parsed['run_folder'] is True
-
-        # Part 3: exact agy_records and agy_events from export_original, zero derived rows
-        expected_records = [{'kind': k, 'record_key': rk, 'body': json.loads(b)} for k, rk, b in neon.store.db.execute(
-            'SELECT kind, record_key, body FROM agy_records WHERE host_uuid=? ORDER BY kind, record_key', (neon.host_uuid,))]
-        expected_events = [{'seq': s, 'generation': g, 'time': t, 'kind': k, 'body': json.loads(b)}
-                           for s, g, t, k, b in neon.store.db.execute(
-                               'SELECT seq, generation, time, kind, body FROM agy_events WHERE host_uuid=? ORDER BY seq',
-                               (neon.host_uuid,))]
-        assert parsed['records'] == expected_records
-        assert parsed['events'] == expected_events
-        assert parsed['record']['system_prompt'] == 'the whole prompt for neon'
+        # Format 2: one lightweight identity record, never stored host rows or a cut.
+        assert parsed['record'] == {'execution_id': neon.eid, 'host_uuid': neon.host_uuid,
+                                    'native_session_id': neon.native_id, 'run_dir': None,
+                                    'cwd': None, 'labels': {'title': 'Neon fixture seat'}}
+        assert parsed['records'] == [] and parsed['events'] == []
+        assert not {'agy-records.json', 'agy-events.json', 'agy-cut.json'} & set(parsed['members'])
+        assert parsed['members']['agy-meta.json'] == json.dumps(
+            parsed['record'], ensure_ascii=True, separators=(',', ':')).encode('ascii')
 
         # Part 1: execution root with every generation + workspace
         members = parsed['members']
@@ -366,53 +362,50 @@ def test_neon_original_holds_three_parts_from_export_original_and_reads_back(tmp
         assert members[f'native/conversations/{cid}.db'] == b'SQLite-fixture-main-bytes'
         assert members[f'native/conversations/{cid}.db-wal'] == b'wal-bytes'
         assert members[f'native/conversations/{cid}.db-shm'] == b'shm-bytes'
-        assert members[f'native/brain/{cid}/.system_generated/logs/transcript_full.jsonl'] == b'{"step":0}\n'
+        assert members[f'native/brain/{cid}/.system_generated/logs/transcript_full.jsonl'] == (
+            neon.native_root / 'brain' / cid / '.system_generated' / 'logs' / 'transcript_full.jsonl').read_bytes()
         assert members[f'native/brain/{cid}/meta.json'] == b'{"ok":true}\n'
+        # Part 3: the committed native index snapshot
+        assert 'native-index.json' in members
+    finally:
+        con.close()
+        neon.close()
+
+
+def test_neon_meta_reads_the_stored_state_when_the_host_advertises_it(tmp_path):
+    neon = NeonHostFixture(tmp_path)
+    neon.antigravity_operations.append('state')
+    con, settings, sources, pins, wf = archive_neon(tmp_path, neon)
+    try:
+        key = 'antigravity:' + neon.eid
+        row = dict(con.execute('SELECT * FROM sessions WHERE key=?', (key,)).fetchone())
+        written = t._write_originals(con, settings, row, [key], sources=sources, host=neon, state_root=str(neon.state_root))
+        parsed = h.read_original(Path(written[0]['path']))
+        assert parsed['record']['execution_id'] == neon.eid
+        assert parsed['record']['run_dir'] == str(neon.gen2)
+        assert parsed['record']['cwd'] == str(neon.workspace)
+        assert any(method == 'antigravity' and params.get('operation') == 'state'
+                   for method, params, _ in neon.calls)
     finally:
         con.close()
         neon.close()
 
 
 def test_neon_original_without_native_session_id_still_writes_and_reads_back(tmp_path):
-    neon = NeonHostFixture(tmp_path, with_native_id=False)
+    neon = NeonHostFixture(tmp_path)
     con, settings, sources, pins, wf = archive_neon(tmp_path, neon)
     try:
         key = 'antigravity:' + neon.eid
         row = dict(con.execute('SELECT * FROM sessions WHERE key=?', (key,)).fetchone())
+        # The host no longer reports a native conversation for this execution.
+        neon.store.agy_put('execution', neon.host_uuid, {**neon.record, 'native_session_id': None})
+        neon.publish()
         written = t._write_originals(con, settings, row, [key], sources=sources, host=neon, state_root=str(neon.state_root))
         parsed = h.read_original(Path(written[0]['path']))
         assert parsed['native_files'] == []
         assert parsed['record']['native_session_id'] is None
+        assert 'native-index.json' not in parsed['members']
         assert parsed['run_folder'] is True
-    finally:
-        con.close()
-        neon.close()
-
-
-def test_neon_original_restarts_on_cut_change_and_refuses_without_export_original(tmp_path):
-    neon = NeonHostFixture(tmp_path)
-    # Add enough rows so export_original needs >1 page at limit=200? Or test single cut bump by lowering page limit or adding 205 rows
-    for i in range(205):
-        neon.store.agy_put('hook', neon.host_uuid, {'i': i}, f'cb-pad-{i:04d}')
-    neon.publish()
-    con, settings, sources, pins, wf = archive_neon(tmp_path, neon)
-    try:
-        key = 'antigravity:' + neon.eid
-        row = dict(con.execute('SELECT * FROM sessions WHERE key=?', (key,)).fetchone())
-        neon.export_cut_bumps = 1
-        written = t._write_originals(con, settings, row, [key], sources=sources, host=neon, state_root=str(neon.state_root))
-        parsed = h.read_original(Path(written[0]['path']))
-        assert any(r['record_key'] == 'cb-bump' for r in parsed['records'])
-
-        # Persistent cut churn fails safely with OriginalChanged
-        neon.export_cut_bumps = 10
-        with pytest.raises(t.OriginalChanged, match='changed'):
-            t._write_originals(con, settings, row, [key], sources=sources, host=neon, state_root=str(neon.state_root))
-
-        # Missing export_original capability keeps live copy
-        neon.antigravity_operations = [op for op in neon.antigravity_operations if op != 'export_original']
-        with pytest.raises(t.OriginalChanged, match='live copy kept'):
-            t._write_originals(con, settings, row, [key], sources=sources, host=neon, state_root=str(neon.state_root))
     finally:
         con.close()
         neon.close()
@@ -421,7 +414,6 @@ def test_neon_original_restarts_on_cut_change_and_refuses_without_export_origina
 @pytest.mark.parametrize('mode,expected_eligible,expected_rule', [
     ('ready', True, None),
     ('no_forget_neon', False, 'R3'),
-    ('no_export_original', False, 'R3'),
     ('not_closed', False, 'R3'),
     ('closing', False, 'R3'),
     ('no_card1', False, 'R3'),
@@ -434,10 +426,7 @@ def test_neon_eligibility_sealed_program(tmp_path, mode, expected_eligible, expe
         closed=(mode != 'not_closed'),
         close_state='closing' if mode == 'closing' else 'closed',
         with_card1=(mode != 'no_card1'),
-        implemented=['forget', 'reinstate'] if mode == 'no_forget_neon' else ['forget', 'reinstate', 'forget_neon'],
-        antigravity_operations=(['select', 'changes', 'card', 'events', 'inputs', 'receipt']
-                                if mode == 'no_export_original'
-                                else ['select', 'changes', 'card', 'events', 'inputs', 'receipt', 'export_original']),
+        implemented=['forget'] if mode == 'no_forget_neon' else ['forget', 'forget_neon'],
     )
     con, settings, sources, pins, wf = archive_neon(tmp_path, neon, sealed=True)
     try:
@@ -469,7 +458,7 @@ def test_neon_eligibility_freestanding_follows_same_rules_as_claude(tmp_path):
     con, settings, sources, pins, wf = archive_neon(tmp_path, neon, sealed=False)
     try:
         key = 'antigravity:' + neon.eid
-        # Eligible when closed-with-proof, idle > 7 days, forget_neon + export_original advertised
+        # Eligible when closed-with-proof, idle > 7 days, forget_neon advertised
         plan = t.plan(MS, con=con, settings=settings, sources=sources, host=neon, workflowy_factory=wf, pins=pins)
         assert key in plan['eligible']
 
@@ -510,20 +499,15 @@ def test_neon_prune_writes_original_forgets_observes_pending_then_complete(tmp_p
         neon.close()
 
 
-def test_neon_restore_round_trip_files_and_paged_reinstate(tmp_path, capsys):
+def test_neon_restore_round_trip_restores_files_only(tmp_path):
     neon = NeonHostFixture(tmp_path, closed=True)
-    # Include an oversize 2 MiB record row and 205 event rows to prove N1.3 paging (<=200 rows and <1 MiB or 1 oversize row)
-    neon.store.agy_put('receipt', neon.host_uuid, {'message_uuid': 'rcpt-big', 'accepted_at': OLD_SEC, 'big': 'r' * MIB2}, 'rcpt-big')
-    for n in range(205):
-        neon.store.agy_event(neon.host_uuid, 2, 'acp_frame', {'seq_tag': n})
-    neon.publish()
     con, settings, sources, pins, wf = archive_neon(tmp_path, neon, sealed=True)
     try:
         key = 'antigravity:' + neon.eid
         assert h._restore_key(neon.eid) == key
         assert h._restore_key(key) == key
 
-        # Run prune to write original + forget + complete tombstone
+        # Run prune to write the original + forget + complete tombstone
         t.run(con=con, settings=settings, sources=sources, host=neon, workflowy_factory=wf, pins=pins, print_report=False)
         neon.forgotten_map[neon.eid]['pending'] = False
         t.run(con=con, settings=settings, sources=sources, host=neon, workflowy_factory=wf, pins=pins, print_report=False)
@@ -559,245 +543,29 @@ def test_neon_restore_round_trip_files_and_paged_reinstate(tmp_path, capsys):
         assert pending_res['conversations'][0]['outcome'] == 'forget-pending'
         assert not neon.exec_root.exists()
 
-        # Clear pending and restore!
+        # Clear pending and restore the files only; the host rows are never reinstated.
         neon.forgotten_map[neon.eid]['pending'] = False
-        neon.reinstate_resumable = True
         res = t.restore(key, con=con, settings=settings, sources=sources, host=neon)
         item = res['conversations'][0]
         assert item['outcome'] == 'restored'
-        assert 'resumable' in item['detail']
-        assert res['history_cleared'] == [key]
+        assert item['resumability'] == 'readable, not resumable'
+        assert 'host rows are not reinstated' in item['detail']
+        assert res['history_cleared'] == []
         row = con.execute('SELECT pruned_at, restored_at FROM sessions WHERE key=?', (key,)).fetchone()
-        assert row['pruned_at'] is None and row['restored_at'] is not None
+        assert row['pruned_at'] is not None and row['restored_at'] is None
 
         # Every file came back byte-identical
         for path, expected in orig_files.items():
             assert path.read_bytes() == expected
 
-        # Verify N1.3 paged reinstate protocol
-        record_pages = [c for c in neon.reinstate_calls if c.get('part') == 'records']
-        event_pages = [c for c in neon.reinstate_calls if c.get('part') == 'events']
-        commit_calls = [c for c in neon.reinstate_calls if 'commit' in c]
-        assert len(record_pages) >= 2  # split around the 2 MiB receipt row
-        assert len(event_pages) >= 2   # 207 events -> at least 2 pages of <= 200
-        assert len(commit_calls) == 1
-        assert neon.reinstate_calls[-1] == commit_calls[0]  # commit is strictly last
-        for page in record_pages + event_pages:
-            assert len(page['rows']) <= 200
-            encoded = len(json.dumps(page['rows'], ensure_ascii=False, separators=(',', ':')).encode('utf-8'))
-            assert encoded < 1024 * 1024 or len(page['rows']) == 1
-        assert not any(r['kind'] == 'execution' and r['record_key'] == '' for r in neon.reinstated_records)
-        assert neon.reinstated_commit['execution_id'] == neon.eid
-        assert neon.reinstated_commit['system_prompt'] == 'the whole prompt for neon'
-
-        # Re-run is idempotent (already-restored, no extra reinstate calls)
-        before_calls = len(neon.reinstate_calls)
+        # Re-run is idempotent
         again = t.restore(key, con=con, settings=settings, sources=sources, host=neon)
         assert again['conversations'][0]['outcome'] == 'already-restored'
-        assert len(neon.reinstate_calls) == before_calls
 
         # Conflict on existing differing file writes nothing
         (neon.workspace / 'note.txt').write_text('differing bytes', encoding='utf-8')
         conflict = t.restore(key, con=con, settings=settings, sources=sources, host=neon)
         assert conflict['conversations'][0]['outcome'] == 'conflict'
-    finally:
-        con.close()
-        neon.close()
-
-
-def test_neon_restore_waits_for_host_restart_without_forget_neon(tmp_path):
-    neon = NeonHostFixture(tmp_path, closed=True)
-    con, settings, sources, pins, wf = archive_neon(tmp_path, neon, sealed=True)
-    try:
-        key = 'antigravity:' + neon.eid
-        row = dict(con.execute('SELECT * FROM sessions WHERE key=?', (key,)).fetchone())
-        t._write_originals(con, settings, row, [key], sources=sources, host=neon, state_root=str(neon.state_root))
-        neon.forgotten_map[neon.eid] = {'at': MS, 'decider': {'kind': 'history', 'ref': 'trim', 'attested': False}, 'pending': False}
-        neon.implemented = ['forget', 'reinstate']  # pre-N1: no forget_neon
-        res = t.restore(key, con=con, settings=settings, sources=sources, host=neon)
-        assert res['conversations'][0]['outcome'] == 'waiting-for-host-restart'
-        assert neon.reinstate_calls == []
-    finally:
-        con.close()
-        neon.close()
-
-
-@pytest.mark.parametrize('restart_at', [('records', 2), ('events', 1), ('events', 2)])
-def test_neon_restore_refuses_commit_on_mid_restore_restart_totals_mismatch(tmp_path, restart_at):
-    """Desk-414 item 1: if the host restarts between reinstate pages and drops earlier staged rows, its returned
-    cumulative ``restored`` totals drop below what History sent; History must refuse to send ``commit`` and leave the
-    tombstone and original recoverable for retry."""
-    import shutil
-
-    neon = NeonHostFixture(tmp_path, closed=True)
-    neon.store.agy_put('receipt', neon.host_uuid, {'message_uuid': 'rcpt-big', 'accepted_at': OLD_SEC, 'big': 'r' * MIB2}, 'rcpt-big')
-    for n in range(205):
-        neon.store.agy_event(neon.host_uuid, 2, 'acp_frame', {'seq_tag': n})
-    neon.publish()
-    con, settings, sources, pins, wf = archive_neon(tmp_path, neon, sealed=True)
-    try:
-        key = 'antigravity:' + neon.eid
-        t.run(con=con, settings=settings, sources=sources, host=neon, workflowy_factory=wf, pins=pins, print_report=False)
-        neon.forgotten_map[neon.eid]['pending'] = False
-        t.run(con=con, settings=settings, sources=sources, host=neon, workflowy_factory=wf, pins=pins, print_report=False)
-        assert con.execute('SELECT pruned_at FROM sessions WHERE key=?', (key,)).fetchone()['pruned_at'] is not None
-
-        orig_path = h.original_path(settings, dict(con.execute('SELECT * FROM sessions WHERE key=?', (key,)).fetchone()))
-        orig = h.read_original(orig_path)
-        expected_records = sum(1 for r in orig['records'] if not (r['kind'] == 'execution' and r['record_key'] == ''))
-        expected_events = len(orig['events'])
-
-        shutil.rmtree(neon.exec_root)
-        neon.restart_before_page = restart_at
-
-        res = t.restore(key, con=con, settings=settings, sources=sources, host=neon)
-        item = res['conversations'][0]
-        assert item['outcome'] == 'failed', item
-        assert 'running totals mismatch' in item['detail'] and 'commit not sent' in item['detail']
-        assert not any('commit' in c for c in neon.reinstate_calls), 'commit must never be sent after a totals mismatch'
-        assert neon.reinstated_commit is None
-        assert neon.eid in neon.forgotten_map  # tombstone still in place
-        assert res['history_cleared'] == []
-        assert con.execute('SELECT pruned_at FROM sessions WHERE key=?', (key,)).fetchone()['pruned_at'] is not None
-
-        # Retry after the host's deleter clears the half-restored rows commits the full original cleanly.
-        neon.reinstated_records.clear()
-        neon.reinstated_events.clear()
-        neon.forgotten_map[neon.eid].pop('reinstating', None)
-        neon._reinstate_part_pages = {'records': 0, 'events': 0}
-        retry = t.restore(key, con=con, settings=settings, sources=sources, host=neon)
-        assert retry['conversations'][0]['outcome'] == 'restored', retry
-        assert retry['history_cleared'] == [key]
-        assert neon.reinstated_commit['execution_id'] == neon.eid
-        assert len(neon.reinstated_records) == expected_records
-        assert len(neon.reinstated_events) == expected_events
-        row = con.execute('SELECT pruned_at, restored_at FROM sessions WHERE key=?', (key,)).fetchone()
-        assert row['pruned_at'] is None and row['restored_at'] is not None
-    finally:
-        con.close()
-        neon.close()
-
-
-def test_neon_restore_refuses_commit_against_real_host_restart_between_pages(tmp_path, monkeypatch):
-    """End-to-end against real ``Host.reinstate`` (N1.3): a host restart + startup deleter completing between the
-    records page and the events page clears ``forgotten.reinstating``, so the restarted host accepts the events page as a
-    fresh restore with ``restored.records == 0``. History must catch the mismatch, refuse ``commit``, keep the tombstone,
-    and succeed on retry after cleanup."""
-    from test_neon_forget import EID, UID, closed_record, host_for, native_store
-    from test_neon_reinstate import original as export_orig, restored_rows, seed as seed_real
-
-    home = tmp_path / 'home'
-    home.mkdir()
-    monkeypatch.setattr(Path, 'home', classmethod(lambda cls: home))
-
-    store = Store(tmp_path / 'state')
-    native = native_store(tmp_path)
-    record = closed_record(store)
-    seed_real(store, record)
-    run_file = Path(record['run_dir']) / 'capture.jsonl'
-    member = 'run/' + run_file.relative_to(store.root / 'antigravity').as_posix()
-    data = run_file.read_bytes()
-    exported, records, events = export_orig(store)
-    host = host_for(store, native)
-
-    async def forget_first():
-        assert (await host.forget({'execution_ids': [EID]}))['accepted'] == [EID]
-        await host.forget_task
-        assert not run_file.exists()
-
-    asyncio.run(forget_first())
-
-    state_holder = {'store': store, 'host': host, 'restarted': False}
-    reinstate_calls = []
-
-    async def restart_and_clean():
-        state_holder['store'].db.close()
-        reopened = Store(tmp_path / 'state')
-        restarted = host_for(reopened, native)
-        restarted.cards_where = lambda condition: []
-        restarted.resume_forgets()
-        await restarted.forget_task
-        assert restored_rows(reopened) == ([], [])
-        assert 'reinstating' not in reopened.agy_get('execution', UID)['forgotten']
-        state_holder['store'] = reopened
-        state_holder['host'] = restarted
-        state_holder['restarted'] = True
-
-    class Door:
-        def call(self, method, wait=False, **params):
-            if method == 'health':
-                return {'implemented': ['forget', 'forget_neon', 'reinstate'],
-                        'state_root': str(state_holder['store'].root),
-                        'antigravity_operations': ['card', 'state']}
-            if method == 'antigravity':
-                return agy_reads.answer(state_holder['store'].db, **params)
-            assert method == 'reinstate'
-            if params.get('part') == 'events' and not state_holder['restarted']:
-                asyncio.run(restart_and_clean())
-            reinstate_calls.append(copy.deepcopy(params))
-            return state_holder['host'].reinstate(params)
-
-    the_original = {
-        'manifest': {'id': EID, 'witnesses': ['antigravity:' + EID]},
-        'members': {member: data},
-        'mtimes': {member: time.time()},
-        'record': exported,
-        'records': [{'kind': 'execution', 'record_key': '', 'body': exported}, *records],
-        'events': events,
-        'run_folder': True,
-        'native_files': [],
-    }
-    try:
-        item = {}
-        verified = t.NeonTrim._restore_antigravity(the_original, SimpleNamespace(antigravity_root=native), Door(), item)
-        assert verified == []
-        assert item['outcome'] == 'failed', item
-        assert 'running totals mismatch' in item['detail'] and 'commit not sent' in item['detail']
-        assert not any('commit' in c for c in reinstate_calls), 'real host must never receive commit after restart drop'
-        assert 'forgotten' in state_holder['store'].agy_get('execution', UID)
-
-        # Retry 1 meets the half-restored events page: host queues deleter and refuses; after deleter finishes, retry 2 succeeds.
-        async def recover_via_retries():
-            with pytest.raises(ValueError, match='stopped before its commit'):
-                t.NeonTrim._restore_antigravity(the_original, SimpleNamespace(antigravity_root=native), Door(), {})
-            await state_holder['host'].forget_task
-            assert restored_rows(state_holder['store']) == ([], [])
-
-            final_item = {}
-            ok = t.NeonTrim._restore_antigravity(the_original, SimpleNamespace(antigravity_root=native), Door(), final_item)
-            assert ok == ['antigravity:' + EID]
-            assert final_item['outcome'] == 'restored', final_item
-            got_records, got_events = restored_rows(state_holder['store'])
-            assert len(got_records) == len(records) and len(got_events) == len(events)
-            assert state_holder['store'].agy_get('execution', UID) == exported
-
-        asyncio.run(recover_via_retries())
-    finally:
-        state_holder['store'].db.close()
-
-
-@pytest.mark.parametrize('bad_reply', [
-    {'staged': 1, 'part': 'records'},
-    {'reinstated': False, 'reinstating': True, 'restored': None},
-    {'reinstated': False, 'reinstating': True, 'restored': {'records': True, 'events': 0}},
-    {'reinstated': False, 'reinstating': True, 'restored': {'records': 999, 'events': 0}},
-])
-def test_neon_restore_refuses_commit_when_page_reply_lacks_valid_restored_totals(tmp_path, bad_reply):
-    neon = NeonHostFixture(tmp_path, closed=True)
-    con, settings, sources, pins, wf = archive_neon(tmp_path, neon, sealed=True)
-    try:
-        key = 'antigravity:' + neon.eid
-        row = dict(con.execute('SELECT * FROM sessions WHERE key=?', (key,)).fetchone())
-        t._write_originals(con, settings, row, [key], sources=sources, host=neon, state_root=str(neon.state_root))
-        neon.forgotten_map[neon.eid] = {'at': MS, 'decider': {'kind': 'history', 'ref': 'trim', 'attested': False}, 'pending': False}
-        neon.page_reply_override = bad_reply
-        res = t.restore(key, con=con, settings=settings, sources=sources, host=neon)
-        item = res['conversations'][0]
-        assert item['outcome'] == 'failed', item
-        assert 'commit not sent' in item['detail']
-        assert not any('commit' in c for c in neon.reinstate_calls)
-        assert neon.reinstated_commit is None
-        assert neon.eid in neon.forgotten_map
     finally:
         con.close()
         neon.close()
@@ -869,24 +637,41 @@ def test_read_original_rejects_damaged_neon_original(tmp_path):
                     dst.addfile(info, io.BytesIO(data))
 
         bad_hash = tmp_path / orig_path.name
-        repack(bad_hash, lambda m: m.__setitem__('agy-events.json', b'[]'))
+        repack(bad_hash, lambda m: m.__setitem__('agy-meta.json', b'{}'))
         with pytest.raises(h.OriginalUnusable) as err:
             h.read_original(bad_hash)
         assert err.value.kind == 'damaged'
 
-        no_events = tmp_path / 'sub1' / orig_path.name
-        no_events.parent.mkdir()
-        def drop_events(m):
+        no_meta = tmp_path / 'sub1' / orig_path.name
+        no_meta.parent.mkdir()
+        def drop_meta(m):
             manifest = json.loads(m['manifest.json'])
-            manifest['files'] = [f for f in manifest['files'] if f['name'] != 'agy-events.json']
+            manifest['files'] = [f for f in manifest['files'] if f['name'] != 'agy-meta.json']
             m['manifest.json'] = json.dumps(manifest).encode()
-            del m['agy-events.json']
-        repack(no_events, drop_events)
+            del m['agy-meta.json']
+        repack(no_meta, drop_meta)
         with pytest.raises(h.OriginalUnusable) as err:
-            h.read_original(no_events)
+            h.read_original(no_meta)
         assert err.value.kind == 'missing'
 
-        bad_member = tmp_path / 'sub2' / orig_path.name
+        mismatched = tmp_path / 'sub2' / orig_path.name
+        mismatched.parent.mkdir()
+        def change_identity(m):
+            meta = json.loads(m['agy-meta.json'])
+            meta['host_uuid'] = str(uuid.uuid4())
+            data = json.dumps(meta, ensure_ascii=True, separators=(',', ':')).encode('ascii')
+            manifest = json.loads(m['manifest.json'])
+            for entry in manifest['files']:
+                if entry['name'] == 'agy-meta.json':
+                    entry.update(bytes=len(data), sha256=hashlib.sha256(data).hexdigest())
+            m['agy-meta.json'] = data
+            m['manifest.json'] = json.dumps(manifest).encode()
+        repack(mismatched, change_identity)
+        with pytest.raises(h.OriginalUnusable) as err:
+            h.read_original(mismatched)
+        assert err.value.kind == 'missing'
+
+        bad_member = tmp_path / 'sub3' / orig_path.name
         bad_member.parent.mkdir()
         def add_stray(m):
             manifest = json.loads(m['manifest.json'])
@@ -899,6 +684,83 @@ def test_read_original_rejects_damaged_neon_original(tmp_path):
         with pytest.raises(h.OriginalUnusable) as err:
             h.read_original(bad_member)
         assert err.value.kind == 'damaged'
+
+        legacy = tmp_path / 'sub4' / orig_path.name
+        legacy.parent.mkdir()
+        def add_legacy(m):
+            manifest = json.loads(m['manifest.json'])
+            stray = b'[]'
+            manifest['files'].append({'name': 'agy-records.json', 'source': 'x',
+                                      'bytes': len(stray), 'sha256': hashlib.sha256(stray).hexdigest()})
+            m['manifest.json'] = json.dumps(manifest).encode()
+            m['agy-records.json'] = stray
+        repack(legacy, add_legacy)
+        with pytest.raises(h.OriginalUnusable) as err:
+            h.read_original(legacy)
+        assert err.value.kind == 'damaged'
     finally:
         con.close()
         neon.close()
+
+
+def test_read_original_still_reads_a_pre_phase4a_format1_neon_archive(tmp_path):
+    """A frozen format-1 original stays readable and file-restorable; nothing writes that layout again."""
+    uid = str(uuid.uuid4())
+    eid = 'agy-' + uid
+    record = {'execution_id': eid, 'host_uuid': uid, 'native_session_id': None, 'run_dir': None,
+              'cwd': '/fixture', 'labels': {'title': 'old'}}
+    members = {
+        f'run/{uid}/generation-1/note.txt': b'run bytes',
+        'agy-records.json': json.dumps([{'kind': 'execution', 'record_key': '', 'body': record}]).encode(),
+        'agy-events.json': b'[]',
+        'agy-cut.json': b'{"records_version": 1, "events_through": 0}',
+    }
+    key = 'antigravity:' + eid
+    manifest = {'format': 'session-history-original', 'format_version': 1, 'key': key,
+                'backend': 'antigravity', 'id': eid, 'program_core': None, 'title': 'old',
+                'created_at': 0, 'written_at': 0, 'witnesses': {key: {'kind': 'antigravity-native'}},
+                'files': [{'name': name, 'source': 'x', 'bytes': len(data),
+                           'sha256': hashlib.sha256(data).hexdigest()} for name, data in members.items()]}
+    path = tmp_path / ('antigravity-' + eid + '.tar.gz')
+    with tarfile.open(path, 'w:gz') as tar:
+        for name, data in {'manifest.json': json.dumps(manifest).encode(), **members}.items():
+            info = tarfile.TarInfo(name)
+            info.size = len(data)
+            tar.addfile(info, io.BytesIO(data))
+
+    parsed = h.read_original(path)
+    assert parsed['record'] == record
+    assert parsed['records'][0]['kind'] == 'execution'
+    assert parsed['events'] == []
+    assert parsed['run_folder'] is True
+
+    class Door:
+        def call(self, method, **params):
+            if method == 'health':
+                return {'state_root': str(tmp_path / 'state'), 'antigravity_operations': ['card']}
+            if method == 'antigravity' and params.get('operation') == 'card':
+                return None
+            raise AssertionError((method, params))
+
+    item = {}
+    assert t.NeonTrim._restore_antigravity(parsed, SimpleNamespace(antigravity_root=tmp_path / 'native'), Door(), item) == []
+    assert item['outcome'] == 'restored'
+    assert item['resumability'] == 'readable, not resumable'
+    assert (tmp_path / 'state' / 'antigravity' / uid / 'generation-1' / 'note.txt').read_bytes() == b'run bytes'
+    assert not (tmp_path / 'native').exists(), 'no native members: nothing is written under the native root'
+
+
+def test_read_original_admits_format_2_only_for_antigravity(tmp_path):
+    """A version-2 manifest under another backend is refused before its members are read."""
+    uid = str(uuid.uuid4())
+    manifest = {'format': 'session-history-original', 'format_version': 2, 'key': 'claude:cc-' + uid,
+                'backend': 'claude', 'id': 'cc-' + uid, 'files': []}
+    path = tmp_path / ('claude-cc-' + uid + '.tar.gz')
+    with tarfile.open(path, 'w:gz') as tar:
+        data = json.dumps(manifest).encode()
+        info = tarfile.TarInfo('manifest.json')
+        info.size = len(data)
+        tar.addfile(info, io.BytesIO(data))
+    with pytest.raises(h.OriginalUnusable) as err:
+        h.read_original(path)
+    assert err.value.kind == 'damaged' and 'format_version' in err.value.reason

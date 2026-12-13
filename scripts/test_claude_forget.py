@@ -13,14 +13,12 @@ import pytest
 
 from claude_headless.client import Client
 from claude_headless.host import Host
-from claude_headless.rows import SqliteRows
 from claude_headless.store import Store, private_dir
 from test_claude_headless_host import auth, builder, until
 
 
-TABLES = ('events', 'receipts', 'permissions', 'controls', 'incidents', 'recoveries', 'results',
-          'rows', 'row_parts', 'row_keys', 'row_diagnostics', 'row_incidents', 'row_sets', 'stream_ends', 'task_inputs')
-ROW_TABLES = ('row_sets', 'rows', 'row_parts', 'row_keys', 'row_diagnostics', 'row_incidents')
+TABLES = ('receipts', 'controls', 'escalations', 'workflowy_invocations', 'recoveries', 'results',
+          'stream_ends', 'background_task_inputs')
 
 
 @contextmanager
@@ -47,29 +45,38 @@ def ended(host, sid=None, **extra):
 
 
 def seed(store, sid, count=1):
-    """At least one row in each table, including the tables that no current fixture event fills."""
+    """At least one row in each surviving FORGET_TABLES table; ``count`` rows in every table that holds a repeated
+    owner, so a large forget exercises several adaptive slices."""
     with store.batch():
         for table in TABLES:
-            if table == 'events':
-                store.event(sid, 1, 'fixture', stream='stdout', offset=0, length=7)
-                continue
-            if table in ('row_sets', 'stream_ends'):
-                # Store.event already seeded its exact stream end and writer watermark.
-                continue
-            columns = [row['name'] for row in store.db.execute(f'PRAGMA table_info({table})')]
-            for n in range(count if table == 'row_diagnostics' else 1):
-                body = {'execution_id': 'cc-' + sid, 'recovery_id': 'fixture', 'status': 'completed',
-                        'message_uuid': 'fixture', 'completed': True, 'fixture': n}
-                values = {'sid': sid, 'body': json.dumps(body), 'detail': '{}', 'generation': 1,
-                          'scope': 'main', 'n': n, 'seq': n, 'part': n, 'ordinal': n, 'time': 1,
-                          'changed': n, 'body_changed': n, 'background': 0}
-                store.db.execute(f'INSERT INTO {table} ({",".join(columns)}) VALUES '
-                                 f'({",".join("?" for _ in columns)})',
-                                 [values.get(column, 'fixture') for column in columns])
-        backend = SqliteRows(store, sid)
-        backend.data.update(status='complete', built_through=store.db.execute(
-            'SELECT COALESCE(MAX(seq),0) FROM events WHERE sid=?', (sid,)).fetchone()[0])
-        backend.save()
+            if table == 'escalations':
+                store.db.executemany('INSERT INTO escalations VALUES (?,?,?,?,?,?,?)',
+                                     [(f'fixture-{sid or "empty"}-{n}', sid, 'fixture', 'open', '{}', 1, None)
+                                      for n in range(count)])
+            elif table == 'receipts':
+                store.db.executemany('INSERT INTO receipts(sid,mid,body,body_sha256,queued,accepted_seq,created_at) '
+                                     'VALUES (?,?,?,?,?,?,?)',
+                                     [(sid, f'fixture-mid-{n}', '{}', hashlib.sha256(b'').hexdigest(), 0, None, 1.0)
+                                      for n in range(count)])
+            elif table in ('controls', 'recoveries'):
+                store.db.executemany(f'INSERT INTO {table}(sid,rid,body) VALUES (?,?,?)',
+                                     [(sid, f'fixture-rid-{n}', '{}') for n in range(count)])
+            elif table == 'results':
+                store.db.executemany('INSERT INTO results(sid,identity,seq,background,body,parent_tool_use_id,generation) '
+                                     'VALUES (?,?,?,?,?,?,?)',
+                                     [(sid, f'fixture-id-{n}', n, 0, '{}', None, 1) for n in range(count)])
+            elif table == 'stream_ends':
+                store.db.executemany('INSERT INTO stream_ends(sid,generation,stream,end) VALUES (?,?,?,?)',
+                                     [(sid, n + 1, 'stdout', 0) for n in range(count)])
+            elif table == 'workflowy_invocations':
+                store.db.executemany('INSERT INTO workflowy_invocations VALUES (?,?,?,?,?,?,?)',
+                                     [(sid, n + 1, f'fixture-{n}', None, None, None, '{}')
+                                      for n in range(count)])
+            elif table == 'background_task_inputs':
+                store.db.executemany('INSERT INTO background_task_inputs(sid,generation,tool_use_id,task_id,run_id,'
+                                     'tool_name,input_raw,oversize,created_at) VALUES (?,?,?,?,?,?,?,?,?)',
+                                     [(sid, n + 1, f'fixture-{n}', None, None, 'Bash', '{}', 0, 1.0)
+                                      for n in range(count)])
 
 
 def counts(store):
@@ -106,12 +113,13 @@ def test_reinstate_lifts_real_forget_and_seeds_streams_before_reconstruction(tmp
             assert state['state'] == 'exited' and state['owner'] == 'gone'
             assert state['program'] == record['program'] and state['labels'] == record['labels'] and state['socket'] == record['socket']
             ends = {r['stream']: r['end'] for r in host.store.db.execute('SELECT * FROM stream_ends WHERE sid=?', (sid,))}
-            assert not host.store.db.execute('SELECT 1 FROM events WHERE sid=?', (sid,)).fetchone()
+            tables = {row[0] for row in host.store.db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+            assert not tables & {'events', 'working_store', 'rows', 'row_parts', 'row_keys', 'row_diagnostics',
+                                 'row_incidents', 'inventory_duplicates_seen'}
         # A new Host reconstructs the same on-disk record, not just this object's cache.
         with offline_host(tmp_path) as rebuilt:
             state = rebuilt.state(eid)
             assert not state.get('protocol_attention') and not state.get('session_directory_missing')
-            assert not rebuilt.store.db.execute("SELECT 1 FROM events WHERE sid=? AND kind='raw_reconciliation_gap'", (sid,)).fetchone()
             assert ends == {'stdout': len(b'restored stdout\n'), 'stdin': len(b'restored stdin\n'), 'stderr': 0}
     asyncio.run(scenario())
 
@@ -222,8 +230,12 @@ def test_forget_per_sid_tables_files_cache_and_every_list_mode(tmp_path, monkeyp
             assert threads and all(t != threading.get_ident() for t in threads)
             health = await call(host, 'health')
             assert 'forget' in health['implemented']
+            # Generation exit retires one active invocation and one task-input row outside the forget counter.
+            retired = sum(before[table].get(sid, 0) and 1 for table in
+                          ('workflowy_invocations', 'background_task_inputs'))
             assert health['forget'] == {'status': 'complete', 'queued': 0, 'current': None,
-                                        'rows_deleted': sum(before[t][sid] for t in TABLES), 'done': 1, 'failed': []}
+                                        'rows_deleted': sum(before[t][sid] for t in TABLES) - retired,
+                                        'done': 1, 'failed': []}
     asyncio.run(scenario())
 
 
@@ -310,7 +322,7 @@ def test_store_forget_batches_are_bounded_indexed_equalities_and_committed(tmp_p
         trace, sizes, total = [], [], 0
         store.db.set_trace_callback(trace.append)
         while True:
-            deleted, elapsed = store.forget_batch('row_diagnostics', 'target', 999999)
+            deleted, elapsed = store.forget_batch('receipts', 'target', 999999)
             assert 0 <= deleted <= 2000 and elapsed >= 0
             assert not store.db.in_transaction and store.depth == 0
             sizes.append(deleted)
@@ -318,14 +330,14 @@ def test_store_forget_batches_are_bounded_indexed_equalities_and_committed(tmp_p
             if not deleted:
                 break
         assert total == 4503 and len(sizes) >= 4
-        assert store.db.execute("SELECT count(*) FROM row_diagnostics WHERE sid='other'").fetchone()[0] == 2
+        assert store.db.execute("SELECT count(*) FROM receipts WHERE sid='other'").fetchone()[0] == 2
         deletes = [sql for sql in trace if sql.startswith('DELETE')]
         assert deletes and all("WHERE sid='target' LIMIT" in sql for sql in deletes)
         # A redundant outer sid equality picks a full sid-index walk on composite
         # keys: 0.73 s even for ONE row on the real 13.48 M-row diagnostics range.
         # The bounded rowid subquery must feed PRIMARY KEY lookups, not that walk.
         plan = [row[3] for row in store.db.execute('EXPLAIN QUERY PLAN ' + deletes[0])]
-        assert 'USING INTEGER PRIMARY KEY (rowid=?)' in plan[0], plan
+        assert any('USING INTEGER PRIMARY KEY (rowid=?)' in step for step in plan), plan
         assert trace.count('BEGIN ') == trace.count('COMMIT') >= 3
         assert not any('VACUUM' in sql for sql in trace)
     finally:
@@ -369,7 +381,7 @@ def test_forget_delete_plans_use_rowid_not_a_whole_composite_sid_range(tmp_path)
         for sql in deletes:
             assert "WHERE sid='' LIMIT" in sql  # every statement names even the empty sid by equality
             plan = [row[3] for row in store.db.execute('EXPLAIN QUERY PLAN ' + sql)]
-            assert 'USING INTEGER PRIMARY KEY (rowid=?)' in plan[0], (sql, plan)
+            assert any('USING INTEGER PRIMARY KEY (rowid=?)' in step for step in plan), (sql, plan)
     finally:
         store.db.close()
 
@@ -381,18 +393,36 @@ def test_forget_restart_mid_deletion_resumes_after_bind(tmp_path):
             host = Host(tmp_path / 'state', path, builder, auth)
             record = ended(host)
             seed(host.store, record['native_uuid'], 15000)
+            seeded = sum(counts(host.store)[t][record['native_uuid']] for t in TABLES)
+            # Interrupt after a committed slice, rather than race the IPC reply against a fast deleter.
+            real_forget_batch = host.store.forget_batch
+
+            def interrupt_after_slice(table, owner, limit=2000):
+                result = real_forget_batch(table, owner, min(limit, 32))
+                if result[0]:
+                    asyncio.current_task().cancel()
+                return result
+
+            host.store.forget_batch = interrupt_after_slice
             serving = asyncio.create_task(host.serve())
             await until(lambda: path.exists())
             client = Client(path)
             await client.acall('forget', execution_ids=[record['execution_id']])
             serving.cancel()
             await asyncio.gather(serving, return_exceptions=True)
+            if host.forget_task is not None:
+                host.forget_task.cancel()
+                await asyncio.gather(host.forget_task, return_exceptions=True)
+                host.forget_task = None
             pending = host.store.get('sessions', record['native_uuid'])
-            assert pending['forget_pending'] and host.forget_rows_deleted < 15012
+            assert pending['forget_pending'] and host.forget_rows_deleted < seeded
             host.store.db.close()
             os.close(host.host_lock)
             path.unlink()
             restarted = Host(tmp_path / 'state', path, builder, auth)
+            real_restarted_batch = restarted.store.forget_batch
+            restarted.store.forget_batch = lambda table, owner, limit=2000: real_restarted_batch(
+                table, owner, min(limit, 32))
             assert restarted.forget_task is None
             assert restarted.store.get('sessions', record['native_uuid']) == pending
             serving = asyncio.create_task(restarted.serve())
@@ -408,35 +438,6 @@ def test_forget_restart_mid_deletion_resumes_after_bind(tmp_path):
                 await asyncio.gather(serving, return_exceptions=True)
                 restarted.store.db.close()
                 os.close(restarted.host_lock)
-    asyncio.run(scenario())
-
-
-def test_backfill_rechecks_archive_after_its_yield(tmp_path, monkeypatch):
-    async def scenario():
-        with offline_host(tmp_path) as host:
-            record = ended(host)
-            seed(host.store, record['native_uuid'])
-            backend = SqliteRows(host.store, record['native_uuid'])
-            with host.store.batch():
-                backend.data['status'] = 'queued'
-                backend.save()
-            pages = []
-
-            def page(store, sid, backend, **kwargs):
-                pages.append(sid)
-                return backend or SqliteRows(store, sid)  # queued; a second page would run after the await
-            monkeypatch.setattr('claude_headless.host.backfill_rows_page', page)
-            backfill = asyncio.create_task(host.backfill_rows())
-            await asyncio.sleep(0)
-            assert pages == [record['native_uuid']]
-            await call(host, 'forget', execution_ids=[record['execution_id']])
-            await until(lambda: host.rows_backfill_status == 'complete')
-            assert not backfill.done()  # The projection worker now sleeps until the next queued set.
-            backfill.cancel()
-            await asyncio.gather(backfill, return_exceptions=True)
-            await host.forget_task
-            assert pages == [record['native_uuid']]
-            assert all(counts(host.store)[t].get(record['native_uuid'], 0) == 0 for t in TABLES)
     asyncio.run(scenario())
 
 
@@ -467,66 +468,6 @@ def test_a_pending_recovery_cannot_recreate_forgotten_rows(tmp_path, monkeypatch
     asyncio.run(scenario())
 
 
-def test_empty_sid_deletes_exactly_six_tables_and_no_files_or_other_sids(tmp_path, monkeypatch):
-    async def scenario():
-        with offline_host(tmp_path) as host:
-            other = ended(host)
-            seed(host.store, '', 4200)
-            seed(host.store, other['native_uuid'])
-            for table in ('incidents', 'quota_checks', 'observations', 'observer_recoveries'):
-                host.store.put(table, '', {'fixture': True}, 'global')
-            before = counts(host.store)
-
-            def forbidden(*args, **kwargs):
-                pytest.fail('junk may not replay, delete files or replace a session')
-            monkeypatch.setattr(host.store, 'replay', forbidden)
-            monkeypatch.setattr(host, 'remove_forget_files', forbidden)
-            result = await call(host, 'forget', empty_sid=True)
-            assert result['accepted'] == [''] and result['skipped'] == [] and result['job']
-            await host.forget_task
-            after = counts(host.store)
-            for table, sids in before.items():
-                expected = {**sids}
-                if table in ROW_TABLES:
-                    expected.pop('', None)
-                assert after[table] == expected, table
-            assert host.forget_health() == {'status': 'complete', 'queued': 0, 'current': None,
-                'rows_deleted': sum(before[t][''] for t in ROW_TABLES), 'done': 1, 'failed': []}
-            assert json.loads(host.store.db.execute("SELECT value FROM meta WHERE key='forget_empty_sid'").fetchone()[0])['status'] == 'complete'
-    asyncio.run(scenario())
-
-
-def test_junk_restart_marker_resumes_without_a_tombstone(tmp_path):
-    async def scenario():
-        with tempfile.TemporaryDirectory(prefix='u32-junk-') as sockets:
-            path = Path(sockets) / 'h.sock'
-            host = Host(tmp_path / 'state', path, builder, auth)
-            seed(host.store, '', 15000)
-            before = counts(host.store)
-            await call(host, 'forget', empty_sid=True)
-            host.forget_task.cancel()
-            await asyncio.gather(host.forget_task, return_exceptions=True)
-            assert json.loads(host.store.db.execute("SELECT value FROM meta WHERE key='forget_empty_sid'").fetchone()[0])['status'] == 'started'
-            host.store.db.close()
-            os.close(host.host_lock)
-            restarted = Host(tmp_path / 'state', path, builder, auth)
-            assert restarted.forget_task is None
-            serving = asyncio.create_task(restarted.serve())
-            try:
-                await until(lambda: restarted.forget_task is not None)
-                await restarted.forget_task
-                after = counts(restarted.store)
-                assert all(after[t].get('', 0) == 0 for t in ROW_TABLES)
-                assert all(after[t] == before[t] for t in before if t not in ROW_TABLES)
-                assert after['sessions'] == {}
-            finally:
-                serving.cancel()
-                await asyncio.gather(serving, return_exceptions=True)
-                restarted.store.db.close()
-                os.close(restarted.host_lock)
-    asyncio.run(scenario())
-
-
 def test_forget_failure_keeps_pending_and_continues_other_jobs(tmp_path, monkeypatch):
     async def scenario():
         with offline_host(tmp_path) as host:
@@ -545,21 +486,6 @@ def test_forget_failure_keeps_pending_and_continues_other_jobs(tmp_path, monkeyp
             assert host.forget_health()['done'] == 1 and host.forget_health()['status'] == 'failed'
             assert host.store.get('sessions', a['native_uuid'])['forget_pending']
             assert 'forget_pending' not in host.store.get('sessions', b['native_uuid'])
-    asyncio.run(scenario())
-
-
-def test_completed_junk_stays_empty_after_store_reopen(tmp_path):
-    async def scenario():
-        with offline_host(tmp_path) as host:
-            seed(host.store, '')
-            await call(host, 'forget', empty_sid=True)
-            await host.forget_task
-        store = Store(tmp_path / 'state')
-        try:
-            assert all(counts(store)[t].get('', 0) == 0 for t in ROW_TABLES)
-            assert counts(store)['events'] == {'': 1}  # the genuine host-wide event remains
-        finally:
-            store.db.close()
     asyncio.run(scenario())
 
 
@@ -593,7 +519,7 @@ def test_native_fixture_send_does_not_wait_for_forget(tmp_path):
         host, serving, client, row, session = await setup(tmp_path)
         try:
             record = ended(host)
-            seed(host.store, record['native_uuid'], 50000)
+            seed(host.store, record['native_uuid'], 5000)
             await client.acall('forget', execution_ids=[record['execution_id']])
             mid, receipt = await send(client, row, 'control lane remains open')
             assert receipt['status'] == 'accepted'
@@ -632,7 +558,7 @@ def test_exit_bookkeeping_failure_still_releases_owner_so_forget_answers_archive
     asyncio.run(scenario())
 
 
-def test_forget_removes_task_input_pointers_and_coverage_but_keeps_other_sessions(tmp_path):
+def test_forget_removes_background_inputs_but_keeps_other_sessions(tmp_path):
     async def scenario():
         with offline_host(tmp_path) as host:
             record, other = ended(host), ended(host)
@@ -640,12 +566,14 @@ def test_forget_removes_task_input_pointers_and_coverage_but_keeps_other_session
             seed(host.store, sid)
             seed(host.store, other_sid)
             with host.store.batch():
-                host.store.mark_task_inputs_complete(sid, 1)
-                host.store.mark_task_inputs_complete(other_sid, 1)
-            assert host.store.db.execute('SELECT count(*) FROM task_inputs WHERE sid=?', (sid,)).fetchone()[0] == 2
+                event = {'type': 'assistant', 'message': {'content': [{'type': 'tool_use', 'id': 'tool',
+                         'name': 'Bash', 'input': {'command': 'sleep 60'}}]}}
+                for owner in (sid, other_sid):
+                    host.store.capture_background_inputs(owner, 1, event, json.dumps(event), {})
+            assert host.store.get_background_task_input(sid, 1, 'tool') is not None
             await call(host, 'forget', execution_ids=[record['execution_id']])
             await host.forget_task
-            assert not host.store.db.execute('SELECT 1 FROM task_inputs WHERE sid=?', (sid,)).fetchone()
-            assert host.store.db.execute('SELECT count(*) FROM task_inputs WHERE sid=?', (other_sid,)).fetchone()[0] == 2
+            assert host.store.get_background_task_input(sid, 1, 'tool') is None
+            assert host.store.get_background_task_input(other_sid, 1, 'tool') is not None
             assert host.state(record['execution_id'])['archived']['key'] == 'claude:' + record['execution_id']
     asyncio.run(scenario())

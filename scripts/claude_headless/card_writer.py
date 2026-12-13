@@ -176,7 +176,7 @@ def _neon_context(ctx, record):
 #   id=opc@card_writer.claude_card,
 #   slice_labels=opc-session-lifecycle,opc-claude-host-sessions,
 #   kind=ast,
-#   comment=Publish Claude card/1 from stored settlement and consumed-input facts, preserving background waits, failed-launch provenance, the force-close latch and the public account/display/context facts. Carry exact generation release and previous checklists through Meta so Close reconciles without another host RPC. An incident the host could not persist is an additive incident_unpersisted fault, so its durability cut-hold reaches assessment diagnostics with no new host call.,
+#   comment=Publish Claude card/1 from stored settlement and consumed-input facts, preserving active recovery, background waits, launch provenance and public metadata. A failed recovery keeps its attention fault rather than masking it as recovering; preserve release checklists, the force-close latch and incident_unpersisted durability evidence without another reader or host call.,
 # ]
 def claude_card(record, *, live):
     """``card/1`` for one Claude session record. ``live`` is the Catalog's live fields, ``(resident, settled_at,
@@ -186,9 +186,9 @@ def claude_card(record, *, live):
     to its card fact by one fixed table (§3.5). ``work.advisories`` is what §3.2 says it is, the codes that hold the
     collector and not an operator: the holds today's operator close (``automatic=False``, the record's own
     ``native_state_required``) does not hold, except a due wake and protocol attention, whose facts the card states
-    itself. An advisory is mapped nowhere else, so for every record ``settled(card)`` equals
-    ``settlement_blockers(record, require_native=True) == []`` and the operator close admits what today's admits but
-    for those two. A process that is gone keeps only what outlives it: its pending inputs, a pending recovery and a
+    itself. An advisory is mapped nowhere else. Native settlement holds remain unchanged; a retained failed recovery
+    is projected as attention rather than active recovery, without clearing its pending-recovery close hold.
+    A process that is gone keeps only what outlives it: its pending inputs, an active recovery and a
     durability fault. A closed episode reads the matching ``last_outcome`` stored with receipt completion; older
     records or another input's outcome read ``unknown``. Record-only attention is a fault, never a new work hold.
     ``turn.boundary_at`` carries the record's ``last_activity_at``; its monotonic
@@ -199,7 +199,8 @@ def claude_card(record, *, live):
     The optional stored force-close latch passes to the constructor so canonical lifecycle state reflects force closure.
     The account is projected publicly (identity, label, optional int epoch, never ``config_dir`` or credentials); the
     session's own display facts (a matching-generation quota halt included) and its measured-or-unknown prompt-input
-    context are additive fields only."""
+    context are additive fields only. A pending recovery whose existing failure marker is set is not active work;
+    its recovery_failed fault remains visible, while scheduled, claimed and accepted recoveries remain recovering."""
     resident, settled_at = live[0], live[1]
     holds = _settlement_holds(record, require_native=True, automatic=True)
     codes = [code for code, _text, _advisory in holds]
@@ -220,7 +221,8 @@ def claude_card(record, *, live):
             'boundary_at': {'mono': None, 'boot_id': None, 'at': record.get('last_activity_at')}}
     work = {'coverage': 'complete', 'tasks': [], 'running': 0, 'wake': 'none', 'pending_inputs': 0,
             'unconsumed_inputs': 0, 'retry': False,
-            'recovery': 'pending_recovery' in codes, 'native_idle': None, 'advisories': []}
+            'recovery': 'pending_recovery' in codes and not bool(record.get('recovery_attempt_failed')),
+            'native_idle': None, 'advisories': []}
     faults = ([{'code': 'infrastructure_error', 'detail': str(record['infrastructure_error'])}]
               if 'infrastructure_error' in codes else [])
     if record.get('incident_unpersisted'):

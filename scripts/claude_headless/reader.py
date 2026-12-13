@@ -85,19 +85,18 @@ from .errors import OPERATION_FAILED, failure_envelope
 from .wire import write_packet
 
 # The verb table, fixed by §6. Everything else (every verb that changes anything, health, context_status and
-# get_context_usage, control_receipt, tool_snapshot, the observation family, account_status) stays on
+# get_context_usage, control_receipt, the observation family, account_status) stays on
 # the core.
 QUESTIONS = frozenset(('session', 'live', 'inventory', 'changes', 'quota', 'seat_facts'))
 READER_VERBS = QUESTIONS | frozenset((
-    'list', 'state', 'program_activity', 'receipt', 'permission_receipt', 'replay', 'subscribe', 'raw', 'raw_frames',
-    'rows', 'rows_changed', 'row_witnesses', 'row_diagnostics', 'incidents', 'incident', 'recoveries', 'quota_checks',
-    'working_store_status'))
+    'list', 'state', 'program_activity', 'receipt', 'inputs', 'background_task_input', 'raw', 'raw_frames',
+    'incident', 'recoveries', 'quota_checks'))
 # Answered from the Catalog's cards (§2: the live fields ride on them): handed off only once a Catalog is attached.
 CATALOG_VERBS = QUESTIONS | frozenset(('list', 'state', 'program_activity'))
 # Part 1 R4 ([ap:NQ6Z23] §6 R4): the stored Neon reads, answered by agy_reads.answer on a worker's read-only connection.
 NEON_READER_OPERATIONS = frozenset((
-    'state', 'card', 'list', 'changes', 'select', 'inputs', 'events', 'tool_step', 'turn_reply', 'receipt', 'resolve',
-    'delivery', 'export_original'))
+    'state', 'card', 'list', 'changes', 'select', 'inputs', 'turn_reply', 'receipt', 'resolve',
+    'delivery'))
 
 
 # @beacon[
@@ -128,7 +127,7 @@ QUERY_PROCESSES = 4        # line F's reader sweep (leg 3): per-answer CPU flat 
 QUERY_WORKERS, BULK_WORKERS = 1, 1   # per query process, and the one bulk process: never two in one interpreter
 QUERIES_ENV = 'CLAUDE_HOST_READER_QUERIES'   # a scratch host's (the rig's) N, read once when the fork parent forks
 QUERIES_MAX = 64
-HELD_MAX = 1024            # callers held at once (subscribe beyond it: busy; wait beyond it: answered at once)
+HELD_MAX = 1024            # callers held at once; an excess since/wait is answered immediately
 FENCED_MAX = 128           # P1 R8: fenced answers held in the front (outside HELD_MAX); beyond it answers busy
 # §6's cut, on every worker: 200 ms of one statement's own SQLite work: measured here at about 34,000 VM steps per ms on the unindexed sort the
 # questions refuse to run (row_diagnostics over 300,000 rows), so the cut is 7 million steps; an indexed page of 500
@@ -166,7 +165,7 @@ READ_BUSY_TIMEOUT = 0.05   # SQLite busy wait inside a statement: never longer t
 #   answer      take() until the reply's last byte was written: the host's own time for the request, door to send
 #   total       take() until the caller hung up (answer, then drain)
 # What no host stamp sees: the caller's connect until take() (the core's accept and its first packet on its loop),
-# and the caller's own work after its close; a caller's probe measures those. A held request (subscribe, since and
+# and the caller's own work after its close; a caller's probe measures those. A held request (since and
 # wait) is counted in ``held``, never timed: it waits on purpose.
 STAGE_BOUNDS_MS = (0.25, 0.5, 1, 2, 3, 5, 7, 10, 15, 20, 30, 50, 70, 100, 150, 200, 300, 500, 1000, 2000, 5000, 10000)
 STAGES = ('door', 'flush', 'transit', 'queue', 'to_worker', 'run', 'from_worker', 'send', 'drain', 'answer', 'total')
@@ -610,7 +609,7 @@ def _preload():
 #   id=opc@reader.fork_parent,
 #   slice_labels=opc-claude-restart,opc-runtime-code,opc-host-core,
 #   kind=ast,
-#   comment=Preloads bound published-snapshot host modules and forks one single-threaded parent before Host opens its store. Later Reader, door and projector children inherit that fixed commit snapshot; descriptor cleanup and no-Reader fallback stay here.,
+#   comment=Preload bound published host modules and fork the single-threaded Reader parent before Store ownership; Reader and door children inherit this code snapshot without a Claude Projector child.,
 # ]
 def fork_parent(*, host_lock_fd=None, mode=None, queries=None):
     """Fork the fork parent now, before ``Host(...)`` opens the store, adopts locks or starts any thread.
@@ -1598,7 +1597,7 @@ class DoorLink(ChildLink):
 #   id=opc@reader.child,
 #   slice_labels=opc-claude-restart,
 #   kind=ast,
-#   comment=Item 69, 1: a second kind of child of the fork parent for another line (R1's projector.main), with the Reader's life: the entry must already be in memory (every host module is preloaded before the fork); answers its ChildLink, registered in serve_parts, or None on a core with no fork parent.,
+#   comment=Register an additional preloaded service child with the existing fork parent and serve lifecycle; no retired Claude Projector entry point is selected.,
 # ]
 def child(host, name, entry, *, comm, config=None, on_message=None, wanted=None):
     """Keep one more child of the fork parent alive for this core (item 69, 1). ``entry`` is ``'module:function'`` of
@@ -1714,15 +1713,14 @@ def read_store(root, db):
     store = Store.__new__(Store)
     store.root, store.db = Path(root), db
     store.identity = db.execute("SELECT value FROM meta WHERE key='identity'").fetchone()[0]
-    store.depth, store.dirty, store.batch_high, store.seq_floor = 0, {}, 0, 0
-    store.synced, store.rows_writer, store.record_hook, store.commit_hook = set(), None, None, None
-    store._rows_counters, store.rows_changed, store.rows_deleted = None, set(), {}
+    store.depth, store.dirty = 0, {}
+    store.synced, store.record_hook, store.commit_hook = set(), None, None
     store.session_cache, store.unreadable_sessions, store.older_writer = None, {}, False
     return store
 
 
 class _NoWake:
-    """``Host.changed`` for the Reader: ``replay`` clears it; the Reader holds a subscriber itself."""
+    """Inert Host.changed stand-in; held since/wait requests are owned by the Reader front."""
     @staticmethod
     def clear():
         return None
@@ -1752,7 +1750,7 @@ class _ReadCatalog:
 
 
 def read_host(store, config):
-    """The core's own read methods over the read-only store: ``Host.dispatch``, the row pages and the Catalog's
+    """The core's own read methods over the read-only store: ``Host.dispatch``, typed control reads and the Catalog's
     ``answer``, unbound, so every Reader verb runs exactly the core's code (its parameter handling and its errors
     included)."""
     Host = _host.Host
@@ -1760,11 +1758,8 @@ def read_host(store, config):
     class ReadHost:
         stopping = False
         dispatch = Host.dispatch
-        row_state = Host.row_state
-        rows = Host.rows
-        rows_changed = Host.rows_changed
-        row_witnesses = Host.row_witnesses
-        row_diagnostics = Host.row_diagnostics
+        inputs = Host.inputs
+        background_task_input = Host.background_task_input
 
     shim = ReadHost()
     shim.store, shim.changed = store, _NoWake()
@@ -1787,14 +1782,14 @@ def complete(work):
 #   id=opc@StatementBudget,
 #   slice_labels=opc-host-core,
 #   kind=ast,
-#   comment=Interrupts each read-only SQLite statement after the calibrated VM-step budget; this is not a request wall-clock timeout and does not preempt Python, encoding or durability waits.,
+#   comment=Interrupts each read-only SQLite statement after the calibrated VM-step budget; this is not a request wall-clock timeout and does not preempt Python, encoding or durability waits. Retired Claude conversation queries are not routed here.,
 # ]
 class StatementBudget:
-    """§6's cut on one read connection (item 69, 4: R1 applies it to the connection ``projector.open_read`` returns):
-    200 ms of one statement's own SQLite work, ``STATEMENT_STEPS`` counted from each statement's start, never a clock
-    (under a storm the workers trade the interpreter lock on every row: a 4 ms replay measured 408 ms of CPU and 3.5 s
-    of wall time here, while the scan the cut is for costs the same steps either way). ``arm()`` before a read;
-    ``check(error)`` raises StatementCut for a statement it interrupted."""
+    """Apply the existing per-statement SQLite work budget on a read-only query connection.
+
+    The limit is SQL work, not a request wall-clock timeout; Python encoding and durability
+    fences retain their own existing behavior.
+    """
 
     def __init__(self, db):
         self.steps, self.cut = 0, False
@@ -2008,7 +2003,7 @@ class _Conn:
     process's ``began`` and ``ended``)."""
     __slots__ = ('sock', 'fd', 'text', 'method', 'out', 'progress', 'phase', 'hold', 'arrived', 'deadline', 'key',
                  'expired', 'timer', 'given', 'at', 'looked', 'kind', 'took', 'flushed', 'received', 'gave', 'began',
-                 'ended', 'answered', 'written', 'was_held', 'size', 'peer', 'via', 'subscribe_rev', 'operation',
+                 'ended', 'answered', 'written', 'was_held', 'size', 'peer', 'via', 'operation',
                  'caller', 'ok')
 
     def __init__(self, sock, text, method, given=None, at=None):
@@ -2023,7 +2018,6 @@ class _Conn:
         self.took = self.flushed = self.received = self.gave = self.began = self.ended = None
         self.answered = self.written = self.size = self.peer = None
         self.was_held, self.via = False, 'core'
-        self.subscribe_rev = None
         self.operation = self.caller = self.ok = None  # its §5.2 keys, and whether its answer was ok
 
     def packet(self):
@@ -2043,11 +2037,11 @@ class _Conn:
                             if type(given.get(key)) in (int, float)}}
 
 
-HOLD_METHODS = frozenset(('session', 'changes', 'rows_changed'))
+HOLD_METHODS = frozenset(('session', 'changes'))
 
 
 class _Job:
-    """A connection's request for a worker: answer it, or hold it while nothing is there yet (subscribe; §7's since
+    """A connection's request for a worker: answer it, or hold it while nothing is there yet (§7's since
     and wait). In the front ``conn`` is the caller's :class:`_Conn`; in a query process it is the :class:`_Request`
     the front sent (the packet, the context for this look, whether its wait ran out)."""
     __slots__ = ('conn', 'id', 'given', 'abandoned')
@@ -2059,8 +2053,6 @@ class _Job:
     def run(self, reads):
         packet = self.conn.packet()
         method = packet.get('method')
-        if method == 'subscribe':
-            return _subscribe(reads, packet, initial_rev=getattr(self.conn, 'subscribe_rev', None))
         if method == 'antigravity':
             return _neon(reads, packet, self.conn)
         if method in HOLD_METHODS and catalog_waits() is not None:
@@ -2109,28 +2101,11 @@ def _since(reads, packet, conn):
 
 def _unchanged(method, result, since):
     """The deadline answer ``{changed: false, version}``: for a question, the version its ordinary answer (taken in
-    the same look) is complete through, the caller's next ``since``; for ``rows_changed``, the rows' stamp it waited
-    past."""
-    version = since if method == 'rows_changed' else result.get('version') if isinstance(result, dict) else None
+    the same look) is complete through, the caller's next ``since``."""
+    version = result.get('version') if isinstance(result, dict) else None
     return {'ok': True, 'result': {'changed': False, 'version': version,
                                   **({'writer': result['writer']} if method == 'changes' and
                                      isinstance(result, dict) and 'writer' in result else {})}}
-
-
-def _subscribe(reads, packet, initial_rev=None):
-    """``subscribe`` is ``replay`` that waits for an event or own-sid revision/forget change."""
-    params = packet.get('params', {})
-    sid = params.get('execution_id') if isinstance(params, dict) else None
-    replay_packet = {**packet, 'method': 'replay'}
-    response, fence = reads.answer(replay_packet, with_fence=True)
-    if not response['ok']:
-        return _reply(replay_packet, response, fence)
-    result = response['result']
-    rev = int(((result.get('retention') or {}).get('revision')) or 0)
-    if result['events'] or result.get('gap') or (initial_rev is not None and rev != initial_rev):
-        return _reply(replay_packet, response, fence)
-    after = int(str(result['cursor']).rpartition(':')[2])
-    return 'hold', ('subscribe', _host.native_id(sid) if sid is not None else None, after, rev)
 
 
 class _Wake:
@@ -2146,22 +2121,9 @@ class _Wake:
         waits = catalog_waits()
 
         def ready():
-            heads, revs, tombs, asked, found = {}, {}, {}, {}, []
+            asked, found = {}, []
             for key, hold in self.entries:
-                if hold[0] == 'subscribe':
-                    _, sid, after, rev = hold
-                    if sid not in heads:
-                        sql, args = 'SELECT COALESCE(MAX(seq),0) FROM events', ()
-                        if sid is not None:
-                            sql, args = sql + ' WHERE sid=?', (sid,)
-                        heads[sid] = reads.db.execute(sql, args).fetchone()[0]
-                    if sid not in revs:
-                        revs[sid] = reads.store.source_revision(sid)
-                    if sid not in tombs:
-                        tombs[sid] = sid is not None and reads.store._tombstone_working_store(sid) is not None
-                    if heads[sid] > after or revs[sid] != rev or tombs[sid]:
-                        found.append(key)
-                elif hold[1] == 'antigravity':  # a held Neon changes (part 1 R4): any version above since
+                if hold[1] == 'antigravity':  # a held Neon changes (part 1 R4): any version above since
                     _, _, params, since, _ = hold
                     if agy_reads.changed_since(reads.db, since, params.get('ids')):
                         found.append(key)
@@ -2198,7 +2160,7 @@ class _Fenced:
 #   id=opc@reader._Reader,
 #   slice_labels=opc-basic,opc-host-core,
 #   kind=ast,
-#   comment=The Reader front loop (one thread): maps handed core_page_fd via CorePage, accepts hand-offs from core and door that reader_bound admits (overflow past 256 answers ReaderUnavailable busy), dispatches to idle query workers (inventory by all and Neon changes from 0 to bulk), streams replies non-blockingly (30 s slow-caller drop), holds subscribe/since/wait and held Neon changes on one data_version watcher, and holds fenced replies in its own bounded fenced set (FENCED_MAX=128; busy on overflow; no timer release) re-checked via non-blocking syncer.fence_covered on each wake and every 1 ms, stamping CorePage writer age via decorate_writer on fenced card/changes answers only after release (part 1 R8). Tracks stage histograms, per-operation/per-caller maps and health.reader.fenced, and exits cleanly on core EOF.,
+#   comment=Keep the Reader front's admission, query/bulk workers, nonblocking replies, since/wait and Neon changes watcher, bounded durability fences and CorePage age stamping; the retired subscribe hold path and MAX(event seq) wake branch are gone, while timing and caller/operation health remain.,
 # ]
 class _Reader:
     """The Reader's front: one loop for hand-offs, the queue, the workers' channels, senders, holds, fenced answers
@@ -2381,7 +2343,7 @@ class _Reader:
             else:
                 looked = job.conn.looked
                 data, fds = _pack({'op': 'job', 'id': job.id, 'context': job.conn.context(),
-                                   'expired': job.conn.expired, 'subscribe_rev': job.conn.subscribe_rev},
+                                   'expired': job.conn.expired},
                                   job.conn.text)
             if fds:
                 socket.send_fds(worker.sock, [data], fds, socket.MSG_DONTWAIT)
@@ -2778,16 +2740,10 @@ class _Reader:
             self._close(conn)
             return
         if len(self.held) >= HELD_MAX:
-            if hold[0] == 'subscribe':
-                self.counts['busy'] += 1
-                self._send(conn, reply_bytes(unavailable('busy')))  # ruling 32: never an empty page
-            else:
-                conn.expired = True  # §6: beyond 1,024 held, wait answers at once
-                self._put(self.query_jobs, _Job(conn))
+            conn.expired = True  # §6: beyond 1,024 held, wait answers at once
+            self._put(self.query_jobs, _Job(conn))
             return
         conn.hold, conn.phase = hold, 'held'
-        if hold[0] == 'subscribe' and conn.subscribe_rev is None:
-            conn.subscribe_rev = hold[3]
         if hold[0] == 'since':
             if conn.deadline is None:
                 conn.deadline = conn.arrived + hold[4]
@@ -3144,11 +3100,10 @@ class _Request:
     """A request as a worker process gets it from the front: the hand-off's text, the context for this look (the
     core's Catalog context, its clocks advanced for a held request's later looks: the front computes it), and whether
     its wait has run out. :class:`_Job` runs it exactly as it would the front's own connection."""
-    __slots__ = ('text', 'given', 'expired', 'subscribe_rev')
+    __slots__ = ('text', 'given', 'expired')
 
-    def __init__(self, text, given, expired, subscribe_rev=None):
+    def __init__(self, text, given, expired):
         self.text, self.given, self.expired = text, given if isinstance(given, dict) else None, bool(expired)
-        self.subscribe_rev = subscribe_rev
 
     def packet(self):
         return json.loads(self.text)['packet']
@@ -3266,8 +3221,8 @@ class _WorkerProcess:
             if header.get('op') == 'wake':
                 kind, value = _Wake(header.get('entries') or []).run(self.reads)
             elif header.get('op') == 'job':
-                kind, value = _Job(_Request(bytes(payload), header.get('context'), header.get('expired'),
-                                            header.get('subscribe_rev'))).run(self.reads)
+                kind, value = _Job(_Request(
+                    bytes(payload), header.get('context'), header.get('expired'))).run(self.reads)
             else:
                 kind, value = 'close', None
         except BaseException:

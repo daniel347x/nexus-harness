@@ -278,6 +278,8 @@ class SessionView:
     model: str | None = None
     archived: bool = False
     forgotten: bool = False
+    # Native conversation identity is an indexed source fact, independent of the display card.
+    native_session_id: str | None = None
 
 
 @dataclass(frozen=True)

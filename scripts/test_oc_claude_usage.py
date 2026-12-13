@@ -153,8 +153,8 @@ def test_read_host_is_read_only_and_does_not_create_missing_db(tmp_path):
         usage.read_host(p)
     assert not p.exists()
     db = sqlite3.connect(p)
-    db.execute("CREATE TABLE sessions(sid TEXT, record TEXT)")
-    db.execute("INSERT INTO sessions VALUES (?, ?)", ("cc-manager", json.dumps(host())))
+    db.execute("CREATE TABLE sessions(sid TEXT, record TEXT, prior_generations_json TEXT NOT NULL DEFAULT '[]')")
+    db.execute("INSERT INTO sessions(sid, record) VALUES (?, ?)", ("cc-manager", json.dumps(host())))
     db.commit()
     db.close()
     before = p.read_bytes()
@@ -166,6 +166,7 @@ def test_read_host_is_read_only_and_does_not_create_missing_db(tmp_path):
 def test_replay_recovers_the_prior_account_without_using_the_new_route(tmp_path, monkeypatch, token_source, plan):
     import usage_db_claude
     from usage_db_store import connect
+    from claude_headless.auth_witness import generation_auth_witness
 
     sid = "47388919-7751-40b9-81aa-97720ce9e97d"
     resume = usage.timestamp("2026-10-16T13:00:00Z").timestamp()
@@ -173,25 +174,26 @@ def test_replay_recovers_the_prior_account_without_using_the_new_route(tmp_path,
                           launch={"effort": "max"})
     host_db = tmp_path / "host.sqlite3"
     with sqlite3.connect(host_db) as db:
-        db.execute("CREATE TABLE sessions(sid TEXT, record TEXT)")
-        db.execute("CREATE TABLE events(seq INTEGER PRIMARY KEY, sid TEXT, generation INTEGER, time REAL, "
-                   "kind TEXT, detail TEXT)")
-        db.execute("INSERT INTO sessions VALUES (?, ?)", (sid, json.dumps(current)))
-        db.execute("INSERT INTO events VALUES (1, ?, 1, ?, 'launch_intent', '{}')", (sid, START.timestamp()))
-        db.execute("INSERT INTO events VALUES (2, ?, 1, ?, 'stdin_written', ?)",
-                   (sid, START.timestamp(), json.dumps({"intent_kind": "control", "request_id": "init-1"})))
+        db.execute("CREATE TABLE sessions(sid TEXT, record TEXT, "
+                   "prior_generations_json TEXT NOT NULL DEFAULT '[]')")
+        db.execute("INSERT INTO sessions VALUES (?, ?, '[]')", (sid, json.dumps(current)))
     old = annual_host("personal", 20)
-    write(tmp_path, f"{sid}/g000001/launch.json", [{
-        "session_id": sid, "account": old["account"], "effort": "max"}])
     native_account = {"apiProvider": "firstParty"}
     if token_source:
         native_account["tokenSource"] = token_source
     if plan:
         native_account["subscriptionType"] = plan
-    frames = [{"type": "control_response", "response": {
-        "subtype": "success", "request_id": "init-1", "response": {"account": native_account}}},
-        {"type": "system", "subtype": "init", "session_id": sid, "apiKeySource": "none"}]
-    write(tmp_path, f"{sid}/g000001/stdout.bin", frames)
+    # The host persists generation one's compact billing witness from its own correlated initialize reply and
+    # first primary init; usage reads that typed evidence, never the retained raw stream.
+    launch = {"session_id": sid, "account": old["account"], "effort": "max"}
+    reply = {"type": "control_response", "response": {
+        "subtype": "success", "request_id": "init-1", "response": {"account": native_account}}}
+    init = {"type": "system", "subtype": "init", "session_id": sid, "apiKeySource": "none"}
+    witness = generation_auth_witness(launch, sid, 1, "init-1", reply, init)
+    prior = [{"generation": 1, "started_at": START.timestamp(), "ended_at": resume,
+              "initialize_request_id": "init-1", "auth_witness": witness}]
+    with sqlite3.connect(host_db) as db:
+        db.execute("UPDATE sessions SET prior_generations_json=?", (json.dumps(prior),))
     projects = tmp_path / "projects"
     transcript = write(projects, f"slug/{sid}.jsonl", [
         row(mid="old", sid=sid), row(mid="new", sid=sid, at="2026-10-16T14:00:00Z")])
@@ -218,9 +220,12 @@ def test_replay_recovers_the_prior_account_without_using_the_new_route(tmp_path,
         assert rebuild(records).get("calls_upserted", 0) == 0
         assert ledger.execute("SELECT program_root FROM sessions WHERE id=?", (f"cc-{sid}",)).fetchone()[0] == "[ap:ABC123]"
 
-        # Without the exact initialize reply, never lend generation 2's login to generation 1.
-        frames[0]["response"]["request_id"] = "a-later-initialize"
-        write(tmp_path, f"{sid}/g000001/stdout.bin", frames)
+        # Without the exact initialize reply, never lend generation 2's login to generation 1: a witness that the
+        # generation's own correlated reply cannot prove is not persisted, and an unproved entry lends nothing.
+        prior[0]["auth_witness"] = generation_auth_witness(
+            launch, sid, 1, "a-later-initialize", reply, init)
+        with sqlite3.connect(host_db) as db:
+            db.execute("UPDATE sessions SET prior_generations_json=?", (json.dumps(prior),))
         records = usage.read_host(host_db, since=START.timestamp())
         assert "account" not in usage.usage_generation(records[sid], START.timestamp())
         report = usage.analyze(projects, records, START, END)
@@ -246,8 +251,8 @@ def test_cli_rejects_invalid_window(args):
 def test_cli_json_offline(tmp_path, capsys):
     p = tmp_path / "host.sqlite3"
     with sqlite3.connect(p) as db:
-        db.execute("CREATE TABLE sessions(sid TEXT, record TEXT)")
-        db.execute("INSERT INTO sessions VALUES (?, ?)", ("cc-manager", json.dumps(host())))
+        db.execute("CREATE TABLE sessions(sid TEXT, record TEXT, prior_generations_json TEXT NOT NULL DEFAULT '[]')")
+        db.execute("INSERT INTO sessions(sid, record) VALUES (?, ?)", ("cc-manager", json.dumps(host())))
     root = tmp_path / "projects"
     write(root, "p/manager.jsonl", [row()])
     assert usage.main(["--projects-root", str(root), "--host-db", str(p),

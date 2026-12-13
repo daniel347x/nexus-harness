@@ -9,8 +9,8 @@ stand-ins, the quiet probes, a five-minute storm, a warm restart). The ordinary 
 ``CLAUDE_RIG_RECORDS``, ``CLAUDE_RIG_SMALL``, ``CLAUDE_RIG_LIVE``, ``CLAUDE_RIG_CALLERS``. Which host:
 ``CLAUDE_RIG_HOST_REF`` (the git ref whose host is measured, default ``HEAD``: e.g. ``origin/host-architecture-r1``
 after a ``git fetch``), ``CLAUDE_RIG_HOST_SCRIPTS`` (a checkout's ``scripts`` folder as it is on disk, instead of a
-ref), ``CLAUDE_RIG_READER`` (``on``/``off``: line B's Reader switch for the scratch host) and ``CLAUDE_RIG_ROWS``
-(``inline``/``file``: R1's rows mode for it), ``CLAUDE_RIG_SYNC`` (``inline``/``group``: R2's sync mode, which
+ref), ``CLAUDE_RIG_READER`` (``on``/``off``: line B's Reader switch for the scratch host) and ``CLAUDE_RIG_SYNC``
+(``inline``/``group``: R2's sync mode, which
 sets ``CLAUDE_HOST_SYNC`` for the rig's host). ``CLAUDE_RIG_SPLIT=1`` times every core step and commit in wall and CPU
 time (the commit/sync split in ``split``). ``CLAUDE_RIG=b10`` is B10 on the full rig with the Reader on (about twenty
 minutes); its phases take ``CLAUDE_RIG_HOLD`` (30), ``CLAUDE_RIG_FREEZE`` (60), ``CLAUDE_RIG_FLOOD`` (600),
@@ -49,7 +49,7 @@ def options():
     for env, flag in (('CLAUDE_RIG_HOST_REF', '--host-ref'), ('CLAUDE_RIG_HOST_SCRIPTS', '--host-scripts'),
                       ('CLAUDE_RIG_READER', '--reader'), ('CLAUDE_RIG_RECORDS', '--records'),
                       ('CLAUDE_RIG_SMALL', '--small'), ('CLAUDE_RIG_LIVE', '--live'),
-                      ('CLAUDE_RIG_CALLERS', '--callers'), ('CLAUDE_RIG_ROWS', '--rows'),
+                      ('CLAUDE_RIG_CALLERS', '--callers'),
                       ('CLAUDE_RIG_SYNC', '--sync'), ('CLAUDE_RIG_KILL_AFTER', '--kill-after'),
                       ('CLAUDE_RIG_SENDERS', '--senders'),
                       ('CLAUDE_RIG_HOLD', '--hold'), ('CLAUDE_RIG_FREEZE', '--freeze'), ('CLAUDE_RIG_FLOOD', '--flood'),

@@ -247,26 +247,69 @@ def tree_sizes(path: Path) -> dict:
     return answer
 
 
+def _agy_control():
+    """The typed control-table codec, imported once from the companion scripts."""
+    if str(SCRIPTS) not in sys.path:
+        sys.path.insert(0, str(SCRIPTS))
+    from claude_headless import agy_control
+    return agy_control
+
+
+def typed_row(kind: str, row) -> dict:
+    """One typed Neon control row rehydrated through its codec; no legacy body-table fallback."""
+    return _agy_control().decode(kind, row) if row is not None else {}
+
+
+class TypedStore:
+    """The one Store read the verified native conversation projection needs, on a read-only connection."""
+
+    def __init__(self, path):
+        self.path = Path(path)
+
+    def agy_get(self, kind, host_uuid, key=''):
+        table, where, args = _agy_control().location(kind, host_uuid, key)
+        with sqlite3.connect(f"file:{self.path}?mode=ro", uri=True, timeout=2) as db:
+            return typed_row(kind, db.execute(f"SELECT * FROM {table} WHERE {where}", args).fetchone())
+
+
+def native_entries(execution_id: str, record: dict | None) -> list[dict]:
+    """Committed native conversation entries from the verified on-disk transcript reader.
+
+    The dead stored ``native`` rows no longer exist; the shared adapter projects the same
+    per-generation entries (task text, settlements and completions) from the source row's
+    verified prefix, and answers nothing when that evidence is unreadable.
+    """
+    if not record:
+        return []
+    if str(SCRIPTS) not in sys.path:
+        sys.path.insert(0, str(SCRIPTS))
+    from claude_headless.agy_context import native_entries_range
+    try:
+        return native_entries_range(TypedStore(STATE / "host.sqlite3"), record)
+    except (OSError, ValueError, sqlite3.Error, KeyError):
+        return []
+
+
 def execution_rows(session: str) -> tuple[dict, dict]:
     host_uuid = session[4:]
     with sqlite3.connect(f"file:{STATE / 'host.sqlite3'}?mode=ro", uri=True,
                          timeout=2) as db:
         row = db.execute(
-            "SELECT body FROM agy_records WHERE kind=? AND host_uuid=? AND record_key=?",
-            ("execution", host_uuid, ""),
+            "SELECT * FROM agy_sessions WHERE host_uuid=?", (host_uuid,)
         ).fetchone()
-        record = json.loads(row[0]) if row else {}
+        record = typed_row("execution", row)
         counts = {}
-        # These predicates use the existing (kind, host_uuid, record_key) key.
-        for kind in ("execution", "receipt", "source", "native", "call", "result", "delivery"):
+        # These predicates use the typed control tables' own identities.
+        codec = _agy_control()
+        for kind in ("execution", "receipt", "source", "call", "result"):
+            where, args = (" WHERE host_uuid=? AND kind=?", (host_uuid, kind)) if kind == "call" else (
+                " WHERE host_uuid=?", (host_uuid,))
             count, size = db.execute(
-                "SELECT count(*), coalesce(sum(length(body)), 0) FROM agy_records "
-                "WHERE kind=? AND host_uuid=?", (kind, host_uuid),
+                f"SELECT count(*), coalesce(sum(length(body_json)), 0) FROM {codec.TABLES[kind]}{where}", args,
             ).fetchone()
             counts[kind] = {"rows": count, "body_characters": size}
-        receipts = [json.loads(row[0]) for row in db.execute(
-            "SELECT body FROM agy_records WHERE kind=? AND host_uuid=? ORDER BY record_key",
-            ("receipt", host_uuid),
+        receipts = [typed_row("receipt", row) for row in db.execute(
+            "SELECT * FROM agy_sends WHERE host_uuid=? ORDER BY accepted_at, message_uuid", (host_uuid,),
         )]
     receipt_fields = ("message_uuid", "generation", "status", "accepted_at", "written",
                       "consumed", "completed", "result_boundary", "result")
@@ -464,12 +507,12 @@ class AssertionRun:
     def stop_task_evidence(self):
         """Pair each Stop with the retained native task text in its hook interval."""
         with sqlite3.connect(f"file:{STATE / 'host.sqlite3'}?mode=ro", uri=True) as db:
-            hooks = [json.loads(row[0]) for row in db.execute(
-                "SELECT body FROM agy_records WHERE kind='hook' AND host_uuid=? ORDER BY rowid", (self.eid[4:],))]
-            native = [json.loads(row[0]) for row in db.execute(
-                "SELECT body FROM agy_records WHERE kind='native' AND host_uuid=? ORDER BY rowid", (self.eid[4:],))]
+            hooks = [typed_row("hook", row) for row in db.execute(
+                "SELECT * FROM agy_live WHERE host_uuid=? AND kind='hook'", (self.eid[4:],))]
             times = dict(db.execute(
                 "SELECT seq,time FROM agy_events WHERE host_uuid=? AND kind='native hook'", (self.eid[4:],)))
+        record, _ = execution_rows(self.eid)
+        native = native_entries(self.eid, record)
         hooks.sort(key=lambda hook: hook["cursor"])
         answer = []
         for index, hook in enumerate(hooks):
@@ -508,10 +551,10 @@ class AssertionRun:
     def turn_witness_timing(self):
         """Retain correlated response and Stop clocks without a state observation."""
         with sqlite3.connect(f"file:{STATE / 'host.sqlite3'}?mode=ro", uri=True) as db:
-            receipts = [json.loads(row[0]) for row in db.execute(
-                "SELECT body FROM agy_records WHERE kind='receipt' AND host_uuid=?", (self.eid[4:],))]
-            hooks = [json.loads(row[0]) for row in db.execute(
-                "SELECT body FROM agy_records WHERE kind='hook' AND host_uuid=?", (self.eid[4:],))]
+            receipts = [typed_row("receipt", row) for row in db.execute(
+                "SELECT * FROM agy_sends WHERE host_uuid=?", (self.eid[4:],))]
+            hooks = [typed_row("hook", row) for row in db.execute(
+                "SELECT * FROM agy_live WHERE host_uuid=? AND kind='hook'", (self.eid[4:],))]
             times = dict(db.execute(
                 "SELECT seq,time FROM agy_events WHERE host_uuid=? AND kind='native hook'", (self.eid[4:],)))
         receipts.sort(key=lambda receipt: (receipt.get("accepted_at", 0), receipt["message_uuid"]))

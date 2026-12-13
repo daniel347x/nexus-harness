@@ -73,7 +73,7 @@ def test_real_background_completion_advances_frontier(tmp_path):
         assert completed['ok'] and not completed['pending'] and completed['last_step'] == 21
         assert observer.rows()[17]['status'] == 'RUNNING'  # Native facts are never rewritten.
         assert observer.rows()[17]['content_texts'] == [rows[17]['content']]
-        entry = next(entry for entry in store.agy_records('native', record['host_uuid'])
+        entry = next(entry for entry in observer._last_observed_entries
                      if entry['normalized']['step_index'] == 17)
         completion = entry['background_settlement']
         assert completion['task_id'] == record['native_session_id'] + '/task-17'
@@ -200,7 +200,7 @@ def test_background_admission_keeps_strict_prefix_continuity(tmp_path, outcome):
         lost = observer.observe(payload)
         assert lost['continuity_lost'] and not lost['ok']
         assert 'prefix continuity' in lost['reason']
-        assert observer.rows()[17]['status'] == 'RUNNING'
+        assert observer.rows() == []  # An invalid live prefix never falls back to copied native bodies.
         source_at(tmp_path, record, background_rows())
         assert observer.observe(payload)['continuity_lost']  # No silent new parse origin.
     finally:
@@ -218,7 +218,7 @@ def test_background_completion_does_not_bridge_an_ordinary_mutable_gap(tmp_path)
         pending = observer.observe(payload)
         assert pending['pending'] and pending['last_step'] == 17
         assert [row['step_index'] for row in observer.rows()] == list(range(18))
-        entry = next(entry for entry in store.agy_records('native', record['host_uuid'])
+        entry = next(entry for entry in observer._last_observed_entries
                      if entry['normalized']['step_index'] == 17)
         assert entry['background_settlement']['kind'] == 'matching task completion'
         assert entry['background_settlement']['step_index'] == 20
@@ -242,7 +242,7 @@ def test_contiguous_async_starts_can_share_later_complete_progress(tmp_path):
         observer = Transcript(store, record)
         assert observer.observe(payload)['ok']
         assert [row['status'] for row in observer.rows()[17:19]] == ['RUNNING', 'RUNNING']
-        entries = [entry for entry in store.agy_records('native', record['host_uuid'])
+        entries = [entry for entry in observer._last_observed_entries
                    if entry.get('background_settlement')]
         assert len(entries) == 2
         assert all(entry['background_settlement']['step_index'] == 19 for entry in entries)
@@ -530,7 +530,7 @@ def test_background_task_and_settlement_typed_fields_beat_text_fallback(tmp_path
         payload = source_at(tmp_path, record, rows)
         pending = observer.observe(payload)
         assert pending['pending'] and pending['last_step'] == 17
-        entry = next(e for e in store.agy_records('native', record['host_uuid'])
+        entry = next(e for e in observer._last_observed_entries
                      if e['normalized']['step_index'] == 17)
         assert entry['background_settlement']['kind'] == 'matching task completion'
         assert entry['background_settlement']['outcome'] == 'was canceled'
@@ -566,7 +566,7 @@ def test_p22_system_message_task_completion_persisted_on_native_entries(tmp_path
         rows = background_rows()
         payload = source_at(tmp_path, record, rows)
         assert observer.observe(payload)['ok']
-        comp_entry = next(e for e in store.agy_records('native', record['host_uuid'])
+        comp_entry = next(e for e in observer._last_observed_entries
                           if e['normalized']['step_index'] == 20)
         assert comp_entry['task_completion'] == {
             'task_id': native + '/task-17',
@@ -575,7 +575,7 @@ def test_p22_system_message_task_completion_persisted_on_native_entries(tmp_path
             'cursor': comp_entry['normalized']['cursor'],
         }
         # Non-completion rows have no task_completion field
-        start_entry = next(e for e in store.agy_records('native', record['host_uuid'])
+        start_entry = next(e for e in observer._last_observed_entries
                            if e['normalized']['step_index'] == 17)
         assert 'task_completion' not in start_entry
     finally:

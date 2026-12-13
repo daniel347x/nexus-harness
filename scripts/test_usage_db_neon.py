@@ -17,9 +17,8 @@ NOW = 1_800_000_000
 PROG = "[ap:AAAAAA]"
 
 
-def put(db, kind, host, key, body):
-    db.execute("INSERT OR REPLACE INTO agy_records VALUES (?,?,?,?)", (kind, host, key, json.dumps(body)))
-    db.commit()
+def put(store, kind, host, key, body):
+    store.agy_put(kind, host, body, key)
 
 
 def model_call(step=1, stamp=NOW - 100, **changes):
@@ -31,9 +30,8 @@ def model_call(step=1, stamp=NOW - 100, **changes):
 @pytest.fixture
 def sources(tmp_path):
     host_path = tmp_path / "host.sqlite3"
-    host = sqlite3.connect(host_path)
-    host.execute("CREATE TABLE agy_records (kind TEXT, host_uuid TEXT, record_key TEXT, body TEXT,"
-                 " PRIMARY KEY(kind,host_uuid,record_key))")
+    from claude_headless.store import Store
+    host = Store(tmp_path)
     native_path = tmp_path / "transcript_full.jsonl"
     native_path.write_text(json.dumps(model_call()) + "\n" + json.dumps(model_call(2, NOW - 10)) + "\n")
     record = {"execution_id": "agy-host", "native_session_id": "native", "model": "gemini-4-neon",
@@ -45,11 +43,9 @@ def sources(tmp_path):
                          "socket": "[ap:BBBBBB]"}}
     put(host, "execution", "host", "", record)
     put(host, "receipt", "host", "input", {"write_intent": True, "status": "responded"})
-    put(host, "source", "host", "1", {"native_session_id": "native", "path": str(native_path)})
-    first = model_call()
-    put(host, "native", "host", "1:0:100:hash", {
-        "native_session_id": "native", "normalized": {k: first[k] for k in ("type", "source", "step_index", "model")},
-        **{k: first[k] for k in ("status", "created_at", "input_tokens", "cache_read_tokens", "output_tokens")}})
+    from test_oc_usage_neon import source_body
+    put(host, "source", "host", "1", source_body(native_path, native="native"))
+    # The verified transcript file above is the only native evidence; read_calls scans it through the source row.
     ledger = connect(tmp_path / "usage.sqlite")
     opencode = sqlite3.connect(":memory:")
     opencode.row_factory = sqlite3.Row
@@ -58,7 +54,7 @@ def sources(tmp_path):
     yield host_path, host, native_path, record, ledger, opencode, tmp_path / "cache"
     opencode.close()
     ledger.close()
-    host.close()
+    host.db.close()
 
 
 def load(sources, since=NOW - 20, until=NOW):
@@ -105,23 +101,27 @@ def test_exclusive_cutoff_does_not_publish_later_calls(sources):
     assert sources[4].execute("SELECT count(*) FROM calls").fetchone()[0] == 2
 
 
-def test_missing_transcript_recovers_known_host_rows_and_reports_partial_coverage(sources):
+def test_missing_transcript_is_partial_without_a_host_invocation_copy(sources):
     sources[2].unlink()
     receipt = load(sources)
-    assert receipt["status"] == "partial" and receipt["host_only_invocations"] == 1
-    assert receipt["source_errors"] and sources[4].execute("SELECT count(*) FROM calls").fetchone()[0] == 1
+    assert receipt["status"] == "partial" and receipt["host_only_invocations"] == 0
+    assert receipt["source_errors"] and sources[4].execute("SELECT count(*) FROM calls").fetchone()[0] == 0
     # The strict quota reader still refuses this incomplete history.
     with pytest.raises((OSError, neon.api.ProviderError)):
         neon.read_history(path=sources[0], cache_dir=sources[6])
 
 
-def test_a_source_count_conflict_skips_only_the_ambiguous_call_and_is_visible(sources):
+def test_transcript_is_the_sole_invocation_authority_after_native_rows_are_gone(sources):
     data = model_call(input_tokens=101)
     sources[2].write_text(json.dumps(data) + "\n" + json.dumps(model_call(2, NOW - 10)) + "\n")
     receipt = load(sources)
-    assert receipt["status"] == "partial" and receipt["conflicting_invocations"] == 1
-    assert sources[4].execute("SELECT id FROM calls").fetchall()[0][0] == "antigravity:native:2"
-    assert sources[4].execute("SELECT count(*) FROM calls").fetchone()[0] == 1
+    # Partial external ledger recovery reports the stale host witness, not a conflict between body copies.
+    # Strict quota reads still refuse that witness; no host-internal source check is bypassed.
+    assert receipt["status"] == "partial" and receipt["source_errors"]
+    assert receipt["conflicting_invocations"] == 0
+    assert sources[4].execute("SELECT count(*) FROM calls").fetchone()[0] == 2
+    with pytest.raises(neon.api.ProviderError):
+        neon.read_history(path=sources[0], cache_dir=sources[6])
 
 
 def test_native_content_is_not_copied_to_the_ledger(sources):
@@ -227,9 +227,8 @@ def test_high_effort_manager_calls_backfill_into_the_ledger_at_the_neon_price(so
     put(host, "execution", "host", "", record)
     first = model_call(model="gemini-4-neon-high")
     native_path.write_text(json.dumps(first) + "\n" + json.dumps(model_call(2, NOW - 10, model="gemini-4-neon-high")) + "\n")
-    put(host, "native", "host", "1:0:100:hash", {
-        "native_session_id": "native", "normalized": {k: first[k] for k in ("type", "source", "step_index", "model")},
-        **{k: first[k] for k in ("status", "created_at", "input_tokens", "cache_read_tokens", "output_tokens")}})
+    from test_oc_usage_neon import source_body
+    put(host, "source", "host", "1", source_body(native_path, native="native"))
     receipt = load(sources)
     assert receipt["status"] == "ok" and receipt["calls"] == 2 and receipt["source_errors"] == []
     rows = [dict(row) for row in ledger.execute("SELECT * FROM calls ORDER BY timestamp")]

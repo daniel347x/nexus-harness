@@ -582,9 +582,7 @@ def _issue_control(session, *, operation, operation_class, native_subtype, nativ
             session.update(setting_control_pending=True, setting_control_state='pending',
                            setting_control_block_reason='awaiting_native_reply',
                            setting_control_disclosure=None, setting_control_request_id=None)
-        cursor = session.event('control_authority', {
-            'operation': operation, 'authority': authority, 'generation': session.generation,
-            'requested': requested, 'supersedes': supersedes, 'pending_gate': bool(pending_gate)})
+        cursor = None
         try:
             body = (session.control(native_subtype, native_request,
                                     request_id=caller_request['request_id']) if caller_request
@@ -661,7 +659,6 @@ def _block_setting(session, request_id, state, *, disclosure, settings_mismatch=
     session.update(**updates)
     record = _record_update(session, request_id, state=state, applied=False, blocks_send=True,
                             disclosure=disclosure, **fields)
-    session.event('control_blocked', {'request_id': request_id, 'state': state, 'disclosure': disclosure})
     if state in ESCALATING_SETTING_STATES:
         escalate_control_incident(session, category=f'control_{state}', request_id=request_id,
                                   state=state, disclosure=disclosure,
@@ -710,7 +707,7 @@ def _warn_incident(session, *, category, key, detail):
 #   id=opc@open_unverified,
 #   slice_labels=opc-basic,opc-claude-seats,
 #   kind=ast,
-#   comment=Unverifiable is not different: a settings readback that names no usable model/effort (a reshaped reply, a failed get_settings) opens Send with a loud durable warning (settings_unverified, an event, a non-escalating incident); a positive difference still blocks.,
+#   comment=Keep unusable settings readback distinct from a positive mismatch: persist the existing loud settings warning and leave Send open, without appending a redundant conversation event.,
 # ]
 def open_unverified(session, request_id, readback, unknown, *, source, disclosure=None):
     """Open the Send gate on a choice that cannot be verified but that nothing names differently.
@@ -738,8 +735,6 @@ def open_unverified(session, request_id, readback, unknown, *, source, disclosur
                    setting_control_block_reason=None, setting_control_disclosure=None,
                    setting_control_request_id=request_id, settings_unverified=True,
                    settings_unverified_disclosure=warning)
-    session.event('control_unverified_open', {'request_id': request_id, 'source': source,
-                                              'unverified': sorted(unknown), **values})
     _warn_incident(session, category='settings_unverified',
                    key=f'settings-unverified-{session.record.get("generation")}-{request_id or source}',
                    detail={'request_id': request_id, 'source': source, 'unverified': sorted(unknown),
@@ -770,8 +765,6 @@ def _settle_applied(session, request_id, readback, *, source):
     session.update(setting_control_pending=False, setting_control_state=state,
                    setting_control_block_reason=None, setting_control_disclosure=None,
                    setting_control_request_id=request_id, controls_effective=effective, **fields)
-    session.event('control_applied', {'request_id': request_id, 'state': state,
-                                      **_readback_values(readback)})
     return _record(session, request_id)
 
 
@@ -800,16 +793,12 @@ def _settle_baseline(session, readback, baseline, effective, source):
                        setting_control_block_reason=None, setting_control_disclosure=None,
                        setting_control_request_id=None, controls_effective=effective,
                        **_verified_fields(readback))
-        session.event('control_baseline_verified', {'requested': baseline, 'source': source,
-                                                    **_readback_values(readback)})
         return {'disposition': 'applied_baseline', 'requested': baseline, 'effective': effective}
     session.update(setting_control_pending=True, setting_control_state='mismatch',
                    setting_control_block_reason='effective_choice_differs',
                    setting_control_disclosure=(f'native effective {_readback_values(readback)} does not match '
                                                f'launch choices {differing}; Send stays blocked'),
                    settings_mismatch=True)
-    session.event('control_baseline_mismatch', {'requested': baseline, 'differing': sorted(differing),
-                                                **_readback_values(readback)})
     escalate_control_incident(session, category='control_mismatch', request_id=None, state='mismatch',
                               disclosure=f'native effective {_readback_values(readback)} does not match '
                                          f'launch choices {differing}',
@@ -892,7 +881,6 @@ async def _readback_record(session, *, authority):
         with _deferred(session):
             _mark_uncertain(session, request_id,
                             disclosure='caller cancelled or disconnected before the readback reply')
-            session.event('control_caller_lost', {'request_id': request_id, 'operation': 'get_settings'})
         raise
     with _deferred(session):  # the reply's record update and event (line R2, clarification 134(2)(i))
         if record is None:
@@ -920,8 +908,6 @@ async def _readback_record(session, *, authority):
                        **({} if readback['complete'] else {'disclosure': (
                            'native get_settings reply does not name both applied.model and applied.effort; '
                            'the missing value is unverifiable (effective-only is never applied)')}))
-        session.event('control_readback', {'request_id': request_id, 'complete': readback['complete'],
-                                           **_readback_values(readback)})
         return readback, None
 
 
@@ -943,9 +929,6 @@ def _verify_setting(session, request_id, readback, failure):
                 readback=readback)
         return _record(session, request_id)
     if differing:
-        session.event('control_mismatch', {'request_id': request_id, 'requested': requested,
-                                           'differing': differing,
-                                           'effective': _readback_values(readback)})
         return _block_setting(session, request_id, 'mismatch', disclosure=(
             f'native effective {_readback_values(readback)} does not match requested {requested} '
             f'plus unchanged baseline {differing}; Send stays blocked'),
@@ -965,7 +948,7 @@ def setting_allowed(role, authority):
 #   id=opc@_setting_operation,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=One model/effort setter: Manager, or a conductor/worker/helper with a seat-switch: authority (oc_seat resume / oc_steer --model/--variant); idle-only, gate persisted first, native reply then get_settings readback decides applied/mismatch/unverified.,
+#   comment=One model/effort setter: Manager, or a conductor/worker/helper with a seat-switch: authority (oc_seat resume / oc_steer --model/--variant); idle-only, gate persisted first, native reply then get_settings readback decides applied/mismatch/unverified. Claude control facts are retained directly without lifecycle event writes.,
 # ]
 async def _setting_operation(session, method, requested, *, generation, authority, caller_request=None):
     role = session.record.get('role')
@@ -1027,7 +1010,6 @@ async def _setting_operation(session, method, requested, *, generation, authorit
             _block_setting(session, request_id, 'uncertain', disclosure=(
                 'caller cancelled or disconnected before a verified readback; the native operation may '
                 'still apply'), caller_lost=True)
-            session.event('control_caller_lost', {'request_id': request_id, 'operation': method})
         raise
 
 
@@ -1063,7 +1045,6 @@ async def _interrupt(session, params, *, generation, authority, caller_request=N
             _mark_uncertain(session, request_id, disclosure=(
                 'caller cancelled or disconnected before the native interrupt receipt; the interrupt may '
                 'still have been applied and is not settlement'))
-            session.event('control_caller_lost', {'request_id': request_id, 'operation': 'interrupt'})
         raise
     with _deferred(session):
         if record is None:
@@ -1085,8 +1066,6 @@ def _finalize_interrupt(session, request_id, state, *, payload=None, disclosure=
     settlement = interrupt_settlement(session, request_id, payload=payload)
     _record_update(session, request_id, state=state, blocks_send=False, disclosure=disclosure,
                    receipt_payload=payload or {}, settlement=settlement)
-    session.event('control_replied', {'request_id': request_id, 'operation': 'interrupt',
-                                      'state': state, 'settled': settlement['settled']})
     return _record(session, request_id)
 
 
@@ -1210,7 +1189,7 @@ def initialize_route_ready(record):
 #   id=opc@ensure_workflowy_ready,
 #   slice_labels=opc-claude-seats,opc-claude-host-sessions,
 #   kind=ast,
-#   comment=Keeps a fresh generation initializing until its own route and actual Workflowy catalog are ready. Reconnect failed tools on the same process without a health-probe model turn.,
+#   comment=Keeps a fresh generation initializing until its own route and actual Workflowy catalog are ready. Reconnect failed tools on the same process without a health-probe model turn. Claude control facts are retained directly without lifecycle event writes.,
 # ]
 async def ensure_workflowy_ready(session):
     """Same process, no deadline/refusal/reseat; callers may stop observing without stopping it."""
@@ -1229,8 +1208,6 @@ async def ensure_workflowy_ready(session):
                     if (session.record.get('state') == 'initializing' and session.record.get('initialized')
                             and initialize_route_ready(session.record)):
                         session.update(state='ready')
-                    session.event('workflowy_tools_ready', {'request_id': status['request_id'],
-                                                           'tools': len(server['tools'])})
                     return
             if server is None or server.get('status') in ('failed', 'disconnected', 'needs-auth', 'disabled'):
                 reconnect = await mcp_control(session, 'mcp_reconnect', server='workflowy')

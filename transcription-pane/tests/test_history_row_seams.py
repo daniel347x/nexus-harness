@@ -3,6 +3,7 @@ import scratch_settings
 import copy
 import sys
 import tempfile
+import time
 from pathlib import Path
 import unittest
 
@@ -10,9 +11,22 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from opencode_programs import opencode_row, program_rows
 from claude_live import ClaudeFacade, host_row_fields
 from claude_reader import ClaudeReader
+from universe import UniverseEvidence
 
 
 NOW = 1_792_090_000.0
+
+
+class _NoMarks:
+    """Empty star and visual-pin readers for a fixture with no engine mark store."""
+
+    def all(self):
+        return {}
+
+
+def inert_universe():
+    """Membership reads stay in the test: the fixture opens no engine mark store."""
+    return UniverseEvidence(pins=_NoMarks(), showcase=_NoMarks(), ledger=lambda: {})
 
 
 def session(sid, **fields):
@@ -40,11 +54,13 @@ class OpenCodeRowSeam(unittest.TestCase):
         old = session('ses_old0000001', title='[ap:5CKYAT]-001 · old', time={'created': (NOW - 90 * 86400) * 1000})
         by_id = {s['id']: s for s in (stray, old)}
         self.assertIsNone(opencode_row(stray, by_id).get('program'))
-        self.assertEqual(opencode_row(old, by_id)['program'], '5CKYAT')
+        # Titles are display only: a stamped-looking title never assigns a program.
+        self.assertIsNone(opencode_row(old, by_id).get('program'))
         self.assertEqual({r['id'] for r in program_rows([stray, old], set(), NOW)}, set(by_id))
 
     def test_plain_children_follow_the_chain_and_missing_or_cyclic_chains_are_unattributed(self):
-        root = session('ses_program001', title='[ap:5CKYAT]-002 · program')
+        root = session('ses_program001', title='[ap:5CKYAT]-002 · program',
+                       metadata={'kind': 'conductor', 'program': '[ap:5CKYAT]'})
         child = session('ses_child00001', parentID=root['id'])
         grandchild = session('ses_grand00001', parentID=child['id'])
         by_id = {s['id']: s for s in (grandchild, child, root)}
@@ -55,13 +71,17 @@ class OpenCodeRowSeam(unittest.TestCase):
         self.assertIsNone(opencode_row(grandchild, cycle).get('program'))
 
     def test_parked_warm_forks_only_return_none_and_plain_child_titles_keep_join_semantics(self):
-        root = session('ses_program001', title='[ap:5CKYAT]-001 · program')
-        warm = session('ses_warm000001', title='[ap:5CKYAT]-001 ▸ warm · parked')
+        root = session('ses_program001', title='[ap:5CKYAT]-001 · program',
+                       metadata={'kind': 'conductor', 'program': '[ap:5CKYAT]'})
+        # Warm is typed metadata alone: a warm-looking title is ordinary display text.
+        warm = session('ses_warm000001', metadata={'kind': 'warm'})
         stamped = session('ses_warm000002', metadata={'kind': 'warm'}, parentID=root['id'])
-        child = {**warm, 'parentID': root['id']}
-        by_id = {s['id']: s for s in (root, child, stamped)}
+        titled = session('ses_warm000003', title='[ap:5CKYAT]-001 ▸ warm · parked')
+        child = {**titled, 'parentID': root['id']}
+        by_id = {s['id']: s for s in (root, child, stamped, warm, titled)}
         self.assertIsNone(opencode_row(warm, by_id))
         self.assertIsNone(opencode_row(stamped, by_id))
+        self.assertEqual(opencode_row(titled, by_id)['kind'], 'seat')  # a title is never a warm stamp
         self.assertEqual(opencode_row(child, by_id)['kind'], 'subagent')
 
     def test_seed_then_join_order_stays_stable_for_equal_or_missing_creation_stamps(self):
@@ -77,7 +97,8 @@ class HostRowSeam(unittest.TestCase):
     def record(self, **fields):
         return {'execution_id': 'cc-01234567-89ab-cdef-0123-456789abcdef',
                 'native_uuid': '01234567-89ab-cdef-0123-456789abcdef', 'generation': 1,
-                'role': 'worker', 'cwd': '/fixture', 'state': 'ready', 'owner': 'owned', **fields}
+                'role': 'worker', 'cwd': '/fixture', 'state': 'ready', 'owner': 'owned',
+                'first_launched_at': time.time(), 'last_activity_at': time.time(), **fields}
 
     def test_host_summary_fields_and_existing_label_fallback_are_pure(self):
         record = self.record(program='[ap:5CKYAT]', socket='[ap:SOCKET]',
@@ -113,7 +134,8 @@ class HostRowSeam(unittest.TestCase):
                 raise AssertionError(method)
 
         with tempfile.TemporaryDirectory() as root:
-            facade = ClaudeFacade(ClaudeReader([{'id': 'fixture', 'root': root}]), Host())
+            facade = ClaudeFacade(ClaudeReader([{'id': 'fixture', 'root': root}]), Host(),
+                                  universe_state=inert_universe())
             row = facade.sessions(storeRef=facade.store_ref)['sessions'][0]
             pure = host_row_fields(record)
             for key, value in pure.items():

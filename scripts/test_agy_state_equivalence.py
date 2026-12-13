@@ -139,8 +139,7 @@ class Fixture:
         return json.loads(answer['response_text'])
 
     def keys(self, kind):
-        return {row[0] for row in self.store.db.execute(
-            'SELECT record_key FROM agy_records WHERE kind=? AND host_uuid=?', (kind, self.native.sid))}
+        return {key for _, _, key, _ in agy_reads.record_rows(self.store.db, kind, self.native.sid)}
 
     def handled_by(self, boundary):
         """Run one hook; answer the result ids its own handling created, or batched in a batch it created."""
@@ -181,7 +180,12 @@ class Fixture:
             store.db.close()
         mine, pin = normalized(stored), normalized(legacy)
         compared = {result['result_id'] for result in mine['context']['delivery']['results']}
-        assert self.owed <= compared, (boundary, self.owed - compared)  # the owed facts are in the comparison
+        # Delivered facts were compared directly above; the compact view keeps only required incomplete facts.
+        pending = mine['context']['delivery'].get('observation_pending')
+        incomplete = {rid for rid in self.owed
+                      if (self.store.agy_get('result', self.native.sid, rid) or {}).get('state') != 'delivered'
+                      or pending}
+        assert incomplete <= compared, (boundary, incomplete - compared)
         for answer in (mine, pin):
             for result in answer['context']['delivery']['results']:
                 if result['result_id'] in handled:

@@ -319,14 +319,6 @@ class Client:
             except OSError:
                 pass  # Closing this observer must not replace its receipt/refusal with another error.
 
-    async def subscribe(self, *, cursor=None, execution_id=None, limit=100):
-        """Yield bounded durable pages. A cancelled/disconnected viewer has no execution effect."""
-        while True:
-            page = await self.acall('subscribe', cursor=cursor, execution_id=execution_id, limit=limit)
-            cursor = page['cursor']
-            yield page
-
-
 def required_call(client, method, **params):
     """Opt a raw operator Client into waiting; existing pane/injected call adapters own their policy.
 

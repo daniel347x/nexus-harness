@@ -44,7 +44,7 @@ def count_store_writes(store, monkeypatch):
     return writes, syncs, statements
 
 
-@pytest.mark.parametrize('read', ['state', 'changes', 'select', 'inputs', 'events', 'turn_reply'])
+@pytest.mark.parametrize('read', ['state', 'changes', 'select', 'inputs', 'turn_reply'])
 def test_u2_stored_neon_reads_write_and_commit_nothing(observation_owner, monkeypatch, read):
     owner = observation_owner
     settle(owner)
@@ -55,7 +55,6 @@ def test_u2_stored_neon_reads_write_and_commit_nothing(observation_owner, monkey
         'changes': lambda: agy_reads.answer(store.db, 'changes'),
         'select': lambda: agy_reads.answer(store.db, 'select', by='execution_id', value=eid),
         'inputs': lambda: agy_reads.answer(store.db, 'inputs', execution_id=eid),  # part 1 R3: range reads
-        'events': lambda: agy_reads.answer(store.db, 'events', execution_id=eid),
         'turn_reply': lambda: agy_reads.answer(store.db, 'turn_reply', execution_id=eid, message_uuid=owner.mid),
     }
     before = (store.agy_version(), store.commit_seq, store.db.total_changes,
@@ -68,7 +67,7 @@ def test_u2_stored_neon_reads_write_and_commit_nothing(observation_owner, monkey
     # Each read reaches populated evidence, not merely a missing-id early return.
     if read == 'state':
         assert answer['phase'] == 'done' and answer['card_version'] == answer['version']
-    elif read in ('changes', 'select', 'events'):
+    elif read in ('changes', 'select'):
         assert answer['rows']
     elif read == 'inputs':
         assert answer['inputs'][0]['id'] == owner.mid and answer['inputs'][0]['completed']
@@ -90,7 +89,8 @@ def test_u2_settled_state_rewrites_without_native_progress(observation_owner, mo
     settle(owner)
     runtime, store = owner.runtime, owner.runtime.store
     transcript_bytes = owner.path.read_bytes()
-    native_rows = store.agy_records('native', owner.record['host_uuid'])
+    native_rows = store.db.execute('SELECT COUNT(*) FROM agy_event_order WHERE host_uuid=?',
+                                   (owner.record['host_uuid'],)).fetchone()[0]
     opened, original_open = [], Path.open
     monkeypatch.setattr(Path, 'open', lambda path, *args, **kwargs: (
         opened.append(path) if path == owner.path else None) or original_open(path, *args, **kwargs))
@@ -116,6 +116,7 @@ def test_u2_settled_state_rewrites_without_native_progress(observation_owner, mo
             }, observed
             assert state['phase'] == 'done' and state['delivery']['complete']
             assert owner.path.read_bytes() == transcript_bytes
-            assert store.agy_records('native', owner.record['host_uuid']) == native_rows
+            assert store.db.execute('SELECT COUNT(*) FROM agy_event_order WHERE host_uuid=?',
+                                    (owner.record['host_uuid'],)).fetchone()[0] == native_rows
     finally:
         store.db.set_trace_callback(None)

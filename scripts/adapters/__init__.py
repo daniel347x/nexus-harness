@@ -1,4 +1,4 @@
-"""Offline OS probe adapters (pure stdlib) shared by backup decisions, backup vault and the daily census.
+"""Pure source adapters shared by OS probes, conversation, History and usage readers.
 
 `os_probes` owns the multi-caller `/proc` and Chromium `SingletonLock` probes and delegates every PID liveness
 question to `scripts/proc_witness.py`, so no second `/proc/<pid>/stat` parser and no `os.kill(pid, 0)` exists.

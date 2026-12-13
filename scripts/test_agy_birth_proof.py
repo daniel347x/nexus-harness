@@ -203,7 +203,7 @@ def test_never_turned_record_predicate_and_turned_generation_stamps(tmp_path):
             session.save()
             seen_during_rpc = []
 
-            async def fake_rpc(method, params, rpc_id=None):
+            async def fake_rpc(method, params, rpc_id=None, message_uuid=None):
                 seen_during_rpc.append((
                     method,
                     session.record.get('turned_generation'),
@@ -285,15 +285,7 @@ def test_reconcile_background_tasks_uses_never_turned_record_excludes_receipts_a
         runtime = Runtime(SimpleNamespace(store=store, changed=asyncio.Event(), syncer=None, warm={}))
         session = Native(runtime, store.agy_get('execution', record['host_uuid']), None, None)
 
-        # 1. Resumed gen 2 carrying C's replayed_history native row from gen 1 still proves complete + no wake.
-        store.agy_put('native', session.sid, {
-            'generation': 2,
-            'origin_generation': 1,
-            'native_session_id': record['native_session_id'],
-            'replayed_history': True,
-            'status': 'DONE',
-            'normalized': {'step_index': 0, 'cursor': '1:0:10:aa', 'type': 'USER_INPUT', 'source': 'USER_EXPLICIT'},
-        }, '2:0:10:aa')
+        # 1. A resumed generation's inherited history is not new current-generation progress.
         assert never_turned_record(session.record) is True
         session.reconcile_background_tasks()
         assert session.record['tasks'] == {'coverage': 'complete', 'items': []}
@@ -311,14 +303,13 @@ def test_reconcile_background_tasks_uses_never_turned_record_excludes_receipts_a
         assert session.record['wake_pending'] is None
 
         # 3. Genuine current-generation transcript progress blocks never_turned completion even without receipts.
-        store.db.execute("DELETE FROM agy_records WHERE kind='receipt' AND host_uuid=?", (session.sid,))
+        store.db.execute('DELETE FROM agy_sends WHERE host_uuid=?', (session.sid,))
         store.db.commit()
-        store.agy_put('native', session.sid, {
-            'generation': 2,
-            'native_session_id': record['native_session_id'],
-            'status': 'DONE',
-            'normalized': {'step_index': 1, 'cursor': '2:10:20:bb', 'type': 'USER_INPUT', 'source': 'USER_EXPLICIT'},
-        }, '2:10:20:bb')
+        from test_agy_context import source_at
+        payload = source_at(tmp_path, session.record, [
+            {'step_index': step, 'type': 'USER_INPUT', 'source': 'USER_EXPLICIT', 'status': 'DONE',
+             'content': f'Current generation input {step}'} for step in range(2)])
+        session.transcript.observe(payload)
         session.reconcile_background_tasks()
         assert session.record['tasks']['coverage'] == 'unknown'
         assert session.record['wake_pending'] is None
@@ -353,7 +344,9 @@ def test_reconcile_background_tasks_uses_never_turned_record_excludes_receipts_a
     ('close_pending', {'close_pending': True}, None),
     ('observation_unavailable_current_gen', {'observation_unavailable': {'generation': 1, 'reason': 'gone'}}, None),
     ('last_hook_reference_set', {'last_hook_reference': {'conversationId': 'c', 'transcriptPath': '/tmp/t'}}, None),
-    ('committed_native_row', {}, 'native'),
+    ('source_last_step', {}, 'source_last_step'),
+    ('source_attached_prior_offset', {}, 'source_attached_prior_offset'),
+    ('source_attached_prior_last_step', {}, 'source_attached_prior_last_step'),
     ('current_gen_receipt', {}, 'receipt'),
     ('source_offset_gt_zero', {}, 'source_offset'),
     ('source_pending_true', {}, 'source_pending'),
@@ -367,11 +360,23 @@ def test_birth_proof_strictly_excludes_every_first_input_turn_readiness_and_stor
     try:
         record = _birth_record(tmp_path, **overrides)
         store.agy_put('execution', record['host_uuid'], record)
-        if extra_kind == 'native':
-            store.agy_put('native', record['host_uuid'], {
-                'generation': record['generation'], 'status': 'DONE',
-                'normalized': {'step_index': 0, 'cursor': '1:0:10:aa', 'type': 'USER_INPUT', 'source': 'USER_EXPLICIT'},
-            }, '1:0:10:aa')
+        if extra_kind == 'source_last_step':
+            store.agy_put('source', record['host_uuid'], {
+                'generation': record['generation'], 'offset': 0, 'last_step': 0,
+                'prefix_ok': True, 'pending': False, 'reconciled': True,
+            }, record['generation'])
+        elif extra_kind == 'source_attached_prior_offset':
+            store.agy_put('source', record['host_uuid'], {
+                'generation': record['generation'], 'offset': 0, 'last_step': -1,
+                'attached_prior_offset': 12, 'attached_prior_last_step': 0,
+                'prefix_ok': True, 'pending': False, 'reconciled': True,
+            }, record['generation'])
+        elif extra_kind == 'source_attached_prior_last_step':
+            store.agy_put('source', record['host_uuid'], {
+                'generation': record['generation'], 'offset': 0, 'last_step': -1,
+                'attached_prior_offset': 0, 'attached_prior_last_step': 0,
+                'prefix_ok': True, 'pending': False, 'reconciled': True,
+            }, record['generation'])
         elif extra_kind == 'receipt':
             mid = '00000000-0000-4000-8000-000000000299'
             store.agy_put('receipt', record['host_uuid'], {
@@ -402,6 +407,73 @@ def test_birth_proof_strictly_excludes_every_first_input_turn_readiness_and_stor
         stored = store.agy_get('execution', record['host_uuid'])
         assert stored['tasks']['coverage'] == 'unknown'
         assert stored['wake_pending'] is None
+    finally:
+        store.db.close()
+
+
+def test_birth_proved_never_turned_uses_source_evidence_without_native_body_rows(tmp_path, monkeypatch):
+    """Phase 4c: the birth proof is decided from source offset/last_step plus attached prior offset/step evidence
+    and current-generation receipts; it never scans receipts for a clean never-turned source and the native body
+    kind no longer exists, so no stored body can stand in for evidence."""
+    from claude_headless import agy_observer_worker
+
+    store = Store(tmp_path / 'host')
+    try:
+        record = _birth_record(tmp_path)
+        store.agy_put('execution', record['host_uuid'], record)
+        scanned = []
+        original = store.agy_records
+
+        def read(kind, host_uuid=None):
+            scanned.append(kind)
+            return original(kind, host_uuid)
+
+        monkeypatch.setattr(store, 'agy_records', read)
+        assert agy_observer_worker._birth_proved_never_turned(store, record) is True
+        assert 'native' not in scanned
+    finally:
+        store.db.close()
+
+
+def test_birth_proved_never_turned_source_last_step_blocks_without_reading_receipts(tmp_path, monkeypatch):
+    """A source's committed ``last_step`` is turn evidence: the proof fails before any receipt scan."""
+    from claude_headless import agy_observer_worker
+
+    store = Store(tmp_path / 'host')
+    try:
+        record = _birth_record(tmp_path)
+        store.agy_put('execution', record['host_uuid'], record)
+        store.agy_put('source', record['host_uuid'], {
+            'generation': 1, 'offset': 0, 'last_step': 0,
+            'prefix_ok': True, 'pending': False, 'reconciled': True,
+        }, 1)
+        scanned = []
+        original = store.agy_records
+
+        def read(kind, host_uuid=None):
+            scanned.append(kind)
+            return original(kind, host_uuid)
+
+        monkeypatch.setattr(store, 'agy_records', read)
+        assert agy_observer_worker._birth_proved_never_turned(store, record) is False
+        assert scanned == []
+    finally:
+        store.db.close()
+
+
+def test_birth_proved_never_turned_allows_clean_pathless_source_with_no_step(tmp_path):
+    """The source sentinel ``last_step=-1`` with offset 0 is a clean never-turned source, not turn evidence."""
+    from claude_headless import agy_observer_worker
+
+    store = Store(tmp_path / 'host')
+    try:
+        record = _birth_record(tmp_path)
+        store.agy_put('execution', record['host_uuid'], record)
+        store.agy_put('source', record['host_uuid'], {
+            'generation': 1, 'offset': 0, 'last_step': -1,
+            'prefix_ok': True, 'pending': False, 'reconciled': True,
+        }, 1)
+        assert agy_observer_worker._birth_proved_never_turned(store, record) is True
     finally:
         store.db.close()
 

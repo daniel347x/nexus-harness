@@ -14,7 +14,7 @@ import uuid
 from claude_headless import agenda as agenda_module
 from claude_headless.catalog import rules
 from test_claude_forget import ended
-from test_claude_rows_backfill import close, host_at
+from test_claude_headless_host import close, host_at
 
 
 def entries(host):
@@ -138,7 +138,7 @@ def test_a_start_by_index_walks_only_unsettled_cards_and_what_the_agenda_names(t
         # by the Catalog's pending repair range (95 (i)), judges it finished, and reads no other record.
         other = sqlite3.connect(tmp_path / 'state' / 'host.sqlite3')
         text = other.execute('SELECT record FROM sessions WHERE sid=?', (settled[0],)).fetchone()[0]
-        other.execute('INSERT OR REPLACE INTO sessions VALUES (?,?)', (settled[0], text))
+        other.execute('INSERT OR REPLACE INTO sessions(sid,record) VALUES (?,?)', (settled[0], text))
         other.commit()
         other.close()
         host = host_at(tmp_path)

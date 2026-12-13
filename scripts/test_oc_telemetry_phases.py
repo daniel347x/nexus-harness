@@ -308,7 +308,7 @@ def test_transcript_only_claude_is_explicitly_unavailable_while_other_models_are
         entry = T.pane_session(inv, s["sid"])
         if s["backend"] == "claude":
             assert entry["streamPhases"] is True
-            assert all(seg["stream"]["available"] is False and "no host stream recording" in seg["stream"]["line"]
+            assert all(seg["stream"]["available"] is False and seg["stream"]["line"] == "phases unavailable"
                        for seg in entry["segments"])
         else:
             assert entry["streamPhases"] is False and all("stream" not in seg for seg in entry["segments"]), s["sid"]

@@ -17,6 +17,14 @@ TIME_LIMIT = ('Failed to authenticate: this login reached its time limit and can
               'CLAUDE_CODE_OAUTH_TOKEN for unattended jobs')
 
 
+def incident_feed(host, sid=None):
+    """Every attention incident the host persists as an escalation, oldest first."""
+    sql, args = "SELECT detail_json FROM escalations", ()
+    if sid is not None:
+        sql, args = sql + ' WHERE sid=?', (sid,)
+    return [json.loads(row[0]) for row in host.store.db.execute(sql + ' ORDER BY rowid', args)]
+
+
 @pytest.mark.parametrize('event,category,handler', [
     ({'subtype':'success','is_error':False,'permission_denials':[{'tool':'Write'}]}, 'turn_receipt','retain'),
     ({'subtype':'success','is_error':True,'api_error_status':401,'result':'Not logged in · Please run /login'}, 'auth','alert_no_retry'),
@@ -138,7 +146,7 @@ def test_a_manager_is_never_continued_automatically(tmp_path):
             frame(session, {'type':'result','uuid':'capacity-result','subtype':'success','is_error':True,
                 'api_error_status':529,'result':'API Error: 529 INERT MOCK','user_message_uuid':mid,'retry_after_seconds':2,'result_index':0})
             assert not host.store.records('recoveries')
-            withheld = [i for i in host.store.records('incidents', session.sid)
+            withheld = [i for i in incident_feed(host, session.sid)
                         if i.get('category') == 'recovery_withheld']
             assert withheld and 'never continued automatically' in json.dumps(withheld[-1])
             # A recovery scheduled before the ruling (old code), due hours ahead at a reset, is cancelled at once
@@ -178,11 +186,7 @@ def test_long_silence_has_zero_input_signal_close_or_relaunch(tmp_path):
             assert session.process.returncode is None and session.record['generation']==1
             assert session.record['process_witness']==witness and len(host.sessions)==1
             assert not host.store.records('recoveries')
-            feed = host.store.incidents(limit=500)['incidents']
-            silence = [x for x in feed if x['category']=='long_silence']
-            assert len(silence)==1 and silence[0]['detail']['execution_action']=='none'
             host.supervisor.activity(session)
-            assert any(x['category']=='silence_recovered' for x in host.store.incidents(limit=500)['incidents'])
             session.process.stdin.close = close
         finally:
             await cleanup(host)
@@ -197,7 +201,7 @@ def test_unknown_escalation_and_operator_disposition(tmp_path,role,target):
             mid = await held(session)
             frame(session, {'type':'result','uuid':'unknown','subtype':'success','is_error':True,
                 'result':'Unknown fixture error','user_message_uuid':mid})
-            incident = next(x for x in host.store.incidents(limit=500)['incidents'] if x['category']=='unknown')
+            incident = next(x for x in incident_feed(host) if x['category']=='unknown')
             assert incident['escalation']['target']==target
             assert incident['escalation']['owning_conductor']=='[ap:CONDUCTOR]'
             assert incident['escalation']['status']=='pending'
@@ -300,7 +304,7 @@ def test_auth_error_never_respawns_or_automatically_continues(tmp_path):
             for _ in range(4): await host.supervisor.tick()
             assert not host.store.records('recoveries') and len(host.sessions)==1
             assert host.store.path(session.sid,1,'stdin').read_bytes()==before
-            assert any(x['category']=='auth' and x['escalation']['target']=='Dan' for x in host.store.incidents(limit=500)['incidents'])
+            assert any(x['category']=='auth' and x['escalation']['target']=='Dan' for x in incident_feed(host))
         finally:
             await cleanup(host)
     asyncio.run(scenario())
@@ -337,7 +341,6 @@ def test_eof_and_partial_output_while_pid_alive_never_authorizes_resume(tmp_path
             assert session.generation==1 and not host.store.records('recoveries')
             assert host.store.path(session.sid,1,'stdin').read_bytes()==before
             assert host.store.get('receipts',session.sid,mid)['completed'] is False
-            assert any(x['category']=='stdout_eof_unsettled' for x in host.store.incidents(limit=500)['incidents'])
         finally:
             await cleanup(host)
     asyncio.run(scenario())
@@ -362,7 +365,7 @@ def test_failed_recovery_blocks_not_another_retry_or_respawn(tmp_path):
             assert len(host.store.records('recoveries'))==1
             assert host.store.path(session.sid,1,'stdin').read_bytes()==before
             assert session.record['recovery_attempt_failed'] and session.record['pending_escalations']
-            assert any(x['category']=='recovery_failed' for x in host.store.incidents(limit=500)['incidents'])
+            assert any(x['category']=='recovery_failed' for x in incident_feed(host))
             action=host.store.records('recoveries')[0]
             for incident_id in list(session.record['pending_escalations']):
                 host.supervisor.resolve_incident(session.sid,incident_id,'Operator inspected fixture failure')
@@ -412,7 +415,7 @@ def test_prestart_invalid_flag_no_respawn_storm(tmp_path):
             for _ in range(3): await host.supervisor.tick()
             # No respawn: the ended session was released and nothing launched another generation.
             assert not host.sessions and host.state(session.sid)['generation']==1 and not host.store.records('recoveries')
-            incident=next(x for x in host.store.incidents(limit=500)['incidents'] if x['category']=='startup_failure')
+            incident=next(x for x in incident_feed(host) if x['category']=='startup_failure')
             assert incident['handler']=='alert_no_retry' and incident['source_cursor']
         finally:
             await cleanup(host)
@@ -427,7 +430,7 @@ def test_unexpected_execution_model_is_disclosed_and_blocks_send(tmp_path):
             assert session.record['settings_mismatch'] and session.record['setting_control_pending']
             with pytest.raises(RuntimeError,match='settings'):
                 await session.send(str(uuid.uuid4()),'not sent','not sent')
-            incident=next(x for x in host.store.incidents(limit=500)['incidents'] if x['category']=='execution_model_mismatch')
+            incident=next(x for x in incident_feed(host) if x['category']=='execution_model_mismatch')
             assert incident['detail']['expected_applied_model']=='claude-haiku-5-5'
             assert incident['detail']['execution_model']=='claude-sonnet-5-5'
             await host.dispatch({'method':'get_settings','params':{'execution_id':session.record['execution_id'],'generation':1}})

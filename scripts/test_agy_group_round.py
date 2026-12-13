@@ -206,6 +206,12 @@ def test_launch_and_close_wait_for_their_round(tmp_path):
             owner.hold.clear()
             _, native = await launching
             assert native.record.get('setup_complete'), native.record.get('terminal_error')
+            # This proof is about the durability boundary, not an unresolved pre-first-turn close gate.
+            mid = str(uuid.uuid4())
+            await rig.client.acall('antigravity', operation='send', execution_id=native.record['execution_id'],
+                                   generation=1, message_uuid=mid, original='fixture input', submitted='fixture input',
+                                   only_if_idle=True)
+            await until(lambda: rig.host.store.agy_get('receipt', native.sid, mid).get('completed'))
 
             def closes():
                 path = Path(native.record['run_dir']) / 'stdin.bin'
@@ -292,7 +298,7 @@ def test_the_acceptance_fence_names_every_neon_answer_that_reports_an_admission(
     assert rule('antigravity', [{'pending_message_uuids': []}, {'pending_message_uuids': ['m']}], 'list')
     assert rule('antigravity', {'rows': [{'pending_message_uuids': ['m']}], 'has_more': False}, 'list')
     assert not rule('antigravity', [{'pending_message_uuids': []}], 'list')
-    for operation in ('events', 'inputs', 'turn_reply', 'context', 'resolve', None):
+    for operation in ('inputs', 'turn_reply', 'context', 'resolve', None):
         assert not rule('antigravity', {'pending_message_uuids': ['m'], 'written': False}, operation)
     # Claude's rules are unchanged by the operation argument.
     assert rule('receipt', {'written': False}) and not rule('receipt', {'written': True})
@@ -307,6 +313,6 @@ def test_the_acceptance_fence_names_every_neon_answer_that_reports_an_admission(
         assert syncer.reader_fence(store, 'antigravity', unwritten, 'receipt') is not None
         assert syncer.reader_fence(store, 'antigravity', {**unwritten, 'written': True}, 'receipt') is None
         assert syncer.reader_fence(store, 'antigravity', {'pending_message_uuids': ['m']}, 'state') is not None
-        assert syncer.reader_fence(store, 'antigravity', unwritten, 'events') is None
+        assert syncer.reader_fence(store, 'antigravity', unwritten, 'inputs') is None
     finally:
         store.db.close()

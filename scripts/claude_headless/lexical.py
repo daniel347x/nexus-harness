@@ -116,7 +116,7 @@ class Span:
 
 # @beacon[
 #   id=opc-pane@parse_record,
-#   slice_labels=opc-pane,opc-rows,
+#   slice_labels=opc-pane,
 #   kind=ast,
 #   comment=Validate native JSON with lexical spans; only structural objects reject duplicate keys, opaque payloads keep their original tokens.,
 # ]
@@ -211,7 +211,7 @@ def projection(text, node):
 
 # @beacon[
 #   id=opc-pane@preview_data,
-#   slice_labels=opc-pane,opc-rows,opc-codenomad-tools,
+#   slice_labels=opc-pane,opc-codenomad-tools,
 #   kind=ast,
 #   comment=Bounded structural input transport facts and original string lengths/Unicode edges; only shared JS renders/sorts/crops, raw selected snapshots stay unchanged.,
 # ]
@@ -289,7 +289,7 @@ def result_projection(text, node):
 
 # @beacon[
 #   id=opc-pane@thinking_projection,
-#   slice_labels=opc-pane,opc-rows,
+#   slice_labels=opc-pane,
 #   kind=ast,
 #   comment=Display-only indexed thinking summaries with whole-body budgets; signatures and redacted data never enter text or context.,
 # ]

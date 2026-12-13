@@ -13,12 +13,13 @@ from unittest.mock import patch
 import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from claude_live import ClaudeFacade, LiveIndex, _ListRows
+from claude_live import ClaudeFacade, _ListRows
 from claude_reader import ClaudeReader, ReaderError
 from claude_headless import card_writer
 from claude_headless.catalog.rules import in_window, program_of
 from oc_history_settings import load
 from universe import UniverseEvidence
+from types import SimpleNamespace
 
 
 NOW = 1_800_000_000.0
@@ -108,7 +109,8 @@ def setup(tmp_path):
         host = Host(rows or [row(1, manager=True), row(2)])
         clock = [NOW]
         settings = replace(load(), library_dir=str(tmp_path / 'library'), lock_dir=str(tmp_path / 'locks'))
-        universe = UniverseEvidence(settings=settings, ledger=lambda: {})
+        universe = UniverseEvidence(settings=settings, pins=SimpleNamespace(all=lambda: {}),
+                                    showcase=SimpleNamespace(all=lambda: {}), ledger=lambda: {})
         facade = ClaudeFacade(ClaudeReader([]), host, universe_state=universe, clock=lambda: clock[0])
         store = facade.claude_list
         store.autostart = False
@@ -259,28 +261,6 @@ def test_elapsed_fields_do_not_change_rows_or_versions(setup):
     answer = facade.sessions(storeRef=facade.store_ref, since=first['version'])
     assert answer['version'] == first['version']
     assert answer['sessions'] == []
-
-
-def test_app_memory_activity_and_evicted_epoch_mark_rows_dirty(setup):
-    facade, host, clock = setup()
-    rows, first = full(facade)
-    execution = rows[0]['executionId']
-    idx = facade._index_live(execution)
-    idx.status = 'complete'
-    idx.activity[1] = {'state': 'thinking', 'thinkingTokens': 12}
-    facade.claude_list.follow()
-    answer = facade.sessions(storeRef=facade.store_ref, since=first['version'])
-    changed = next(r for r in answer['sessions'] if r['executionId'] == execution)
-    assert changed['fileEpoch'] == idx.epoch
-    assert changed['liveState']['activity']['thinkingTokens'] == 12
-    version = answer['version']
-    with patch('claude_live.INDEX_FILES', 1):
-        facade._index_live('cc-' + str(uuid.UUID(int=999)))
-    facade.claude_list.follow()
-    answer = facade.sessions(storeRef=facade.store_ref, since=version)
-    changed = next(r for r in answer['sessions'] if r['executionId'] == execution)
-    assert changed['fileEpoch'] is None
-    assert changed['liveState']['activity']['thinkingTokens'] is None
 
 
 def test_blocked_row_build_is_stalled_and_requests_stay_instant_for_30_seconds(setup):

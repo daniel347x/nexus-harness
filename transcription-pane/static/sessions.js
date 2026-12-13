@@ -237,7 +237,7 @@
     }
     function ended(row) {
       return !isOpenCode(row) && (row?.lifecycle === 'ended' || row?.lifecycle === 'sleeping' ||
-        ['exited', 'exited_draining', 'launch_failed', 'setup failed', 'stopped', 'collected'].includes(row?.state));
+        ['exited', 'exited_draining', 'launch_failed', 'setup_failed', 'setup failed', 'stopped', 'collected'].includes(row?.state));
     }
     function goneRow(row) { return !isOpenCode(row) && (row?.gone === true || row?.cardPhase === 'gone' || row?.phase === 'gone'); }
     function reconnectable(row) {

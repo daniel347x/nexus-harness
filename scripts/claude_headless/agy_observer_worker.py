@@ -29,6 +29,7 @@ import sys
 import time
 
 import service_env
+from . import agy_control, host_enums
 
 _PREFIX = struct.Struct('>II')
 SCRIPTS = Path(__file__).resolve().parents[1]
@@ -83,8 +84,9 @@ def _write_all(fd, data):
 
 
 def encode_frame(base, frame):
-    """A frame as one message: its header (byte lengths only) and its payload (raw, files, puts, keys, in order)."""
+    """Carry worker-prepared typed columns and native byte facts without decoding bodies on apply."""
     parts, header = [], dict(base, type='frame')
+    header['order'] = frame.get('order', [])
     raw = frame['raw']
     if raw is not None:
         path, offset, data = raw
@@ -97,9 +99,16 @@ def encode_frame(base, frame):
         header['files'].append([path, len(data)])
         parts.append(data)
     header['puts'] = []
-    for kind, host_uuid, key, text, facts in frame['puts']:
+    for entry in frame['puts']:
+        if isinstance(entry, host_enums.AgyEncodedPut):
+            kind, host_uuid, key, text, facts = entry.kind, entry.host_uuid, entry.key, entry.text, entry.facts
+            cols = entry.cols
+        else:
+            kind, host_uuid, key, text, facts = entry
+            item = agy_control.encode(kind, host_uuid, key, json.loads(text))
+            text, facts, cols = item.text, item.facts, item.cols
         data = text.encode('utf-8')
-        header['puts'].append([kind, host_uuid, key, len(data), list(facts) if facts is not None else None])
+        header['puts'].append([kind, host_uuid, key, len(data), list(facts) if facts is not None else None, cols])
         parts.append(data)
     header['keys'] = []
     for key, old, value in frame['keys']:
@@ -112,7 +121,7 @@ def encode_frame(base, frame):
 
 
 def decode_frame(header, payload):
-    """The loop's view of a frame: byte slices and UTF-8 text, no JSON decode of any body."""
+    """Decode UTF-8 text and already prepared typed columns, without body JSON work."""
     view, at = memoryview(payload), 0
 
     def take(size):
@@ -126,10 +135,11 @@ def decode_frame(header, payload):
         path, offset, size = header['raw']
         raw = (path, offset, bytes(take(size)))
     files = [(path, bytes(take(size))) for path, size in header['files']]
-    puts = [(kind, host_uuid, key, str(take(size), 'utf-8'), tuple(facts) if facts is not None else None)
-            for kind, host_uuid, key, size, facts in header['puts']]
+    puts = [host_enums.AgyEncodedPut(kind, host_uuid, key, str(take(size), 'utf-8'),
+                                   tuple(facts) if facts is not None else None, cols)
+            for kind, host_uuid, key, size, facts, cols in header['puts']]
     keys = [(key, old, None if size is None else bytes(take(size))) for key, old, size in header['keys']]
-    return {'raw': raw, 'files': files, 'puts': puts, 'keys': keys}
+    return {'raw': raw, 'files': files, 'puts': puts, 'keys': keys, 'order': header.get('order', [])}
 
 
 def take_stat(path):
@@ -189,7 +199,8 @@ def _closing_only(record, reason, transcript=None):
 
 def _birth_proved_never_turned(store, record):
     """Birth-proof rule B (P1 rev 13.2 §5.6): proved ready, never-turned generation with no transcript reference,
-    clean/absent source, no current-generation receipts, and no committed native rows in this snapshot."""
+    clean/absent source, no current-generation receipts, and no source evidence of a committed step (its offset,
+    last_step, or the offset/step attached from a prior generation); no native body copy is read."""
     from .antigravity import birth_proof_record
     if not birth_proof_record(record):
         return False
@@ -203,11 +214,10 @@ def _birth_proved_never_turned(store, record):
             return False
         if (source.get('offset') or 0) > 0 or (source.get('attached_prior_offset') or 0) > 0:
             return False
-        prior_step = source.get('attached_prior_last_step')
-        if type(prior_step) is int and prior_step >= 0:
-            return False
-    if any(entry.get('generation') == generation for entry in store.agy_records('native', sid)):
-        return False
+        for key in ('last_step', 'attached_prior_last_step'):
+            step = source.get(key)
+            if type(step) is int and step >= 0:
+                return False
     if any(receipt.get('generation') == generation for receipt in store.agy_records('receipt', sid)):
         return False
     return True
@@ -254,7 +264,7 @@ def _unfinished_for_good(store, facts, record):
 #   id=opc-neon-host@agy_observer_worker.run_job,
 #   slice_labels=opc-neon-host,opc-host-core,
 #   kind=ast,
-#   comment=One observer job in the worker: the owner's proof first (an ended generation only), the stat and the due decision, then a read-only snapshot, reconcile_owned on a shadow view, and the change set as frames (or idle, checked nothing carrying records_version, error); writes nothing. A live owner with no reference proves birth only via shared never_turned_record plus birth-only live readiness, clean/absent source, and zero current-generation native/receipt rows, running reconcile_background_tasks on its shadow into a checked birth_proof frame or nothing. A gone owner's obligation ends with observation_unavailable for its generation.,
+#   comment=One observer job in the worker: the owner's proof first (an ended generation only), the stat and the due decision, then a read-only snapshot, reconcile_owned on a shadow view, and the change set as frames (or idle, checked nothing carrying records_version, error); writes nothing. A live owner with no reference proves birth only via shared never_turned_record plus birth-only live readiness, clean/absent source, source offset/last_step plus attached prior offset/step evidence, and zero current-generation receipts, running reconcile_background_tasks on its shadow into a checked birth_proof frame or nothing. A gone owner's obligation ends with observation_unavailable for its generation.,
 # ]
 def run_job(request, send, stopped=lambda: False):
     """Answer one request through ``send(header, payload)``. Answers ``idle``, ``nothing``, ``error`` or frames.
@@ -312,8 +322,9 @@ def run_job(request, send, stopped=lambda: False):
         snapshot = json.loads(json.dumps(record))
         view = shadow_view(store, record, reference)
         if birth_proof:
-            # Birth-proof rule B (P1 rev 13.2 §5.6): proved ready, never-turned generation with no reference and no
-            # committed native/receipt rows runs only reconcile_background_tasks on its read-only shadow.
+            # Birth-proof rule B (P1 rev 13.2 §5.6): proved ready, never-turned generation with no reference, no
+            # committed source step and no current-generation receipts runs only reconcile_background_tasks on its
+            # read-only shadow.
             store.phase = 'effects'
             Native.reconcile_background_tasks(view)
             facts = _facts(store, sid, generation)

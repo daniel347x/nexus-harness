@@ -24,7 +24,6 @@ import time
 import pytest
 
 from claude_headless import reader
-from test_claude_projector_seams import inline_store
 from test_claude_reader_kit import (call, comm, descriptors, framed, health, parent, reader_pids, serving, start_host,
                                     stop_host, until)
 
@@ -172,7 +171,7 @@ def test_a_reader_frozen_in_its_snapshot_ends_with_the_core(tmp_path, stop):
         (root / 'freeze_armed').write_text('The next read stops inside its read transaction.\n')
         caller = socket.socket(socket.AF_UNIX)  # one Reader verb, left waiting on the query that freezes
         caller.connect(str(sock))
-        caller.sendall(framed({'method': 'replay', 'params': {'limit': 1}}))
+        caller.sendall(framed({'method': 'list', 'params': {'limit': 1, 'paged': True}}))
         frozen = until(lambda: json.loads((root / 'frozen.json').read_text()), timeout=20)
         pid = frozen['pid']
         until(lambda: _state(pid) == 'T', timeout=10)
@@ -250,33 +249,3 @@ def test_a_frozen_door_replaced_across_off_and_on_ends_with_the_core(tmp_path, s
         _release(held)
         if third is not None:
             stop_host(sock)
-
-
-def test_a_frozen_projector_is_owned_and_ended_the_same_way(tmp_path):
-    """R1's Projector is a ``reader.child``: the same fork parent forks and owns it. Its own exit is unchanged (it ends
-    on its link's end-of-file); frozen at an abrupt core exit, it cannot, and is ended by its pidfd once END_GRACE has
-    passed, like any Reader process, and named in service.log."""
-    root, sock = inline_store(tmp_path), tmp_path / 'h.sock'
-    first = start_host(root, sock, reader='on')
-    core = first['host_pid']
-    held = _hold([core, *_readers_children(first['reader'])])  # from the start: a failure below still ends them
-    try:
-        part = until(lambda: (lambda p: p if p['state'] == 'serving' and p['pid'] else None)(
-            health(sock)['rows_projection']['projector']), timeout=30)
-        pid, link = part['pid'], health(sock)['reader']
-        _hold([pid, *_readers_children(link)], held)
-        assert parent(pid) == link['fork_parent_pid']
-        _forked(link)
-        os.kill(pid, signal.SIGSTOP)
-        until(lambda: _state(pid) == 'T', timeout=10)
-        os.kill(core, signal.SIGKILL)
-        until(lambda: _ended(held[core]), timeout=30)
-        ended = time.monotonic()
-        until(lambda: not _survivors(held), timeout=END_GRACE + SLACK + 10,
-              why=lambda: f'still there: {_survivors(held)}')
-        took = time.monotonic() - ended
-        assert END_GRACE / 2 <= took <= END_GRACE + SLACK, took
-        logged = (root / 'service.log').read_text(errors='replace')
-        assert f'(pid {pid}) had not ended' in logged and logged.count('was ended by its pidfd') == 1, logged[-2000:]
-    finally:
-        _release(held)

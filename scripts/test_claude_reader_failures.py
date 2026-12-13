@@ -12,20 +12,14 @@ import json
 import os
 from pathlib import Path
 import signal
-import sqlite3
-import socket
 import time
 
 import pytest
 
 from test_claude_reader_kit import (_STARTED, Background, call, case_door_frozen, case_door_stopped, case_flooded,
-                                    case_frozen, case_slow_and_abandoned, case_stopped, exchange, framed, health,
-                                    loop_lag, read_reply, seed_events, start_host, stop_host, until, wal_state)
+                                    case_frozen, case_slow_and_abandoned, case_stopped, exchange, health,
+                                    loop_lag, seed_events, start_host, stop_host, until, wal_state)
 
-SLOW_SID = '22222222-2222-4222-8222-222222222222'
-CUT = {'ok': False, 'error': 'StatementCut',
-       'message': 'a read statement ran past its 200 ms cut; ask a narrower question',
-       'code': 'operation_failed'}
 # The B6 stand-in's bound: the core's loop must stay free while the Reader/door is killed, frozen,
 # flooded and fed slow callers. A loop the Reader actually blocks shows the 60 s freeze itself (tens
 # of thousands of ms); machine load alone measured 62 ms at load average 20, so a 50 ms bound tripped
@@ -55,49 +49,9 @@ def _no_host_outlives_its_test():
                 signal.signal(number, handler)
 
 
-def _seed_slow_statement(root, rows=600_000):
-    """One conversation with a complete row set and many diagnostics: row_diagnostics' sort over them is one statement
-    far past 200 ms. The row set is needed: a conversation without one answers at once and reads no diagnostics."""
-    from claude_headless.rows import SqliteRows
-    seed_events(root, 10)
-    db = sqlite3.connect(Path(root) / 'host.sqlite3')
-    db.execute('INSERT INTO row_sets(sid,body) VALUES (?,?)', (SLOW_SID, json.dumps(SqliteRows.empty('complete'))))
-    db.executemany('INSERT INTO row_diagnostics(sid,scope,n,body) VALUES (?,?,?,?)',
-                   ((SLOW_SID, 'main', n, json.dumps({'revision': rows - n, 'pad': 'x' * 40})) for n in range(rows)))
-    db.commit()
-    db.close()
-
 
 def _probe(sock, seconds):
     return Background('probe_core', sock, seconds)
-
-
-def test_the_cut_stops_a_long_statement_and_a_flood_past_the_queue_is_told_busy(tmp_path):
-    root, sock = tmp_path / 'state', tmp_path / 'h.sock'
-    _seed_slow_statement(root)
-    slow = {'method': 'row_diagnostics', 'params': {'execution_id': 'cc-' + SLOW_SID, 'limit': 1}}
-    start_host(root, sock, reader='off')
-    try:
-        started = time.monotonic()
-        by_core = json.loads(exchange(sock, slow, timeout=120))
-        core_ms = (time.monotonic() - started) * 1000
-        assert by_core['ok'] and core_ms > 250  # the core answers it, on its own thread, however long it takes
-        call(sock, 'reader_switch', to='on')
-        until(lambda: health(sock)['reader']['state'] == 'serving', timeout=10)
-        started = time.monotonic()
-        assert json.loads(exchange(sock, slow, timeout=60)) == CUT
-        assert (time.monotonic() - started) * 1000 < 1500
-        probe = _probe(sock, 6)
-        flood = case_flooded(sock, slow, callers=600)
-        during = probe.result()
-        busy = sum(n for k, n in flood.items() if k.startswith('ReaderUnavailable'))
-        assert sum(flood.values()) == 600 and flood.get('lost', 0) == 0, flood
-        assert busy >= 200 and flood.get(f"StatementCut: {CUT['message']}", 0) >= 16, flood
-        link = health(sock)['reader']
-        assert link['busy'] >= 1 and link['state'] == 'serving'
-        assert during['p99_ms'] <= 50, during  # the core answers its own verbs while the Reader drowns
-    finally:
-        stop_host(sock)
 
 
 def test_slow_abandoned_and_held_callers(tmp_path):
@@ -108,31 +62,6 @@ def test_slow_abandoned_and_held_callers(tmp_path):
     try:
         slow = case_slow_and_abandoned(sock, big, slow=8, abandoned=32)
         until(lambda: health(sock)['reader']['sending'] == 8, timeout=30, why=lambda: health(sock)['reader'])
-        # A held subscriber that hangs up is dropped at once; a held one is woken by a new event.
-        head = call(sock, 'replay', limit=500)
-        while head['has_more']:
-            head = call(sock, 'replay', cursor=head['cursor'], limit=500)
-        with socket.socket(socket.AF_UNIX) as gone:
-            gone.connect(str(sock))
-            gone.sendall(framed({'method': 'subscribe', 'params': {'cursor': head['cursor']}}))
-            until(lambda: health(sock)['reader']['held'] == 1, timeout=10)
-        hung_up = time.monotonic()
-        until(lambda: health(sock)['reader']['held'] == 0, timeout=5)
-        assert time.monotonic() - hung_up < 1.5
-        with socket.socket(socket.AF_UNIX) as waiting:
-            waiting.connect(str(sock))
-            waiting.settimeout(30)
-            waiting.sendall(framed({'method': 'subscribe', 'params': {'cursor': head['cursor'], 'limit': 5}}))
-            until(lambda: health(sock)['reader']['held'] == 1, timeout=10)
-            db = sqlite3.connect(root / 'host.sqlite3')
-            db.execute("INSERT INTO events(sid,generation,time,kind,detail) VALUES ('',1,?,'fixture_write','{}')",
-                       (time.time(),))
-            db.commit()
-            db.close()
-            written = time.monotonic()
-            page = json.loads(read_reply(waiting))
-            assert page['ok'] and [e['kind'] for e in page['result']['events']] == ['fixture_write']
-            assert time.monotonic() - written < 1.0
         # The slow callers never read: dropped after 30 s, and the abandoned ones are gone already.
         until(lambda: health(sock)['reader']['dropped']['slow'] == 8, timeout=45, why=lambda: health(sock)['reader'])
         link = health(sock)['reader']

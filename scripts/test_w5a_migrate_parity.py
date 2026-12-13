@@ -126,9 +126,9 @@ def legacy(tmp_path, monkeypatch):
     host_db = host_root / "host.sqlite3"
     with sqlite3.connect(host_db) as db:
         db.executescript("CREATE TABLE sessions(sid TEXT PRIMARY KEY);"
-                         "CREATE TABLE agy_records(host_uuid TEXT PRIMARY KEY);")
+                         "CREATE TABLE agy_sessions(host_uuid TEXT PRIMARY KEY);")
         db.execute("INSERT INTO sessions VALUES (?)", (CC,))
-        db.execute("INSERT INTO agy_records VALUES (?)", (AGY[4:],))
+        db.execute("INSERT INTO agy_sessions VALUES (?)", (AGY[4:],))
     from claude_headless import host
     monkeypatch.setattr(host, "STATE_ROOT", host_root)
     archive = Path(settings.archive_path)
@@ -293,14 +293,14 @@ def test_session_names_bare_uuid_prefix_resolution_claude_and_neon(tmp_path, mon
         db.execute("INSERT INTO sessions VALUES (?,?)", ("cc-" + archive_uuid, "claude"))
     # A real dual-backend collision, then a repair and successful rerun.
     with sqlite3.connect(data["host_db"]) as db:
-        db.execute("INSERT INTO agy_records VALUES (?)", (UUID,))
+        db.execute("INSERT INTO agy_sessions VALUES (?)", (UUID,))
     before = bytes_under(Path(settings.library_dir))
     code, reply, err = imported(settings)
     assert code != 0 and UUID in json.dumps(reply) + err
     assert all(not sql_rows(path, f"SELECT * FROM {t}") for t in TABLES)
     assert bytes_under(Path(settings.library_dir)) == before
     with sqlite3.connect(data["host_db"]) as db:
-        db.execute("DELETE FROM agy_records WHERE host_uuid=?", (UUID,))
+        db.execute("DELETE FROM agy_sessions WHERE host_uuid=?", (UUID,))
     assert imported(settings)[0] == 0
     rows = sql_rows(path, "SELECT subject,value,meta_json FROM mark_marks WHERE kind='name'")
     by_subject = {r["subject"]: r for r in rows}

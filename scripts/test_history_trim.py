@@ -24,6 +24,56 @@ DAY = 86400
 ROOT = Path(__file__).resolve().parents[1]
 
 
+@pytest.fixture(autouse=True)
+def _seed_prog_migration(_private_engine_store):
+    """Archive reads the seal ledger, which requires the W4-D prog migration seeded in this test's store."""
+    from engine.prog import ProgRecords
+    from engine.store import Store
+    with Store.open() as store:
+        ProgRecords.ensure(store)
+        ProgRecords(store).mark_migrated()
+
+
+@pytest.fixture(autouse=True)
+def _rewind_archive_launch(request):
+    """Rewind the shared Claude fixture only for tests that use it; Neon archives stay isolated."""
+    if 'archive_env' in request.fixturenames:
+        archive_env = request.getfixturevalue('archive_env')
+        archive_env.sources.records[0]['first_launched_at'] = MS / 1000.0 - 30 * DAY
+
+
+@pytest.fixture(autouse=True)
+def _active_reference_seam(monkeypatch):
+    """These tests exercise the trim gate, not Room's query: an injected answer says nothing is referenced."""
+    real = t._active_session_references
+
+    def helper(active_refs=None):
+        if active_refs is not None:
+            return real(active_refs)
+        return {'ok': True, 'error': None, 'coverage': {'store': 'ok'},
+                'data': {'sessions': [], 'by_source': {}}}
+
+    monkeypatch.setattr(t, '_active_session_references', helper)
+
+
+@pytest.fixture(autouse=True)
+def _host_health_escalation_fields(monkeypatch):
+    """Host doubles' health carries the new escalation fields the gate validates."""
+    from test_oc_history import FakeHost
+    from test_oc_history_neon_s2 import NeonHostFixture
+    for cls in (FakeHost, NeonHostFixture):
+        original = cls.call
+
+        def call(self, method, *args, _original=original, **kwargs):
+            answer = _original(self, method, *args, **kwargs)
+            if method == 'health' and isinstance(answer, dict):
+                answer.setdefault('open_escalations', 0)
+                answer.setdefault('open_escalation_sessions', [])
+            return answer
+
+        monkeypatch.setattr(cls, 'call', call)
+
+
 @pytest.fixture
 def native_vocab(monkeypatch):
     """The host half owns this module; test its specified seam without adding a second vocabulary."""
@@ -360,7 +410,7 @@ def test_incremental_inventory_cursor_page_commits_identity_reset_and_ceiling(tm
         con.close()
 
 
-def test_neon_forget_witness_is_advertised_only_and_contains_cut_and_annotation(tmp_path, native_vocab):
+def test_neon_forget_witness_is_advertised_only_and_contains_native_witness_and_annotation(tmp_path, native_vocab):
     host = NeonHostFixture(tmp_path)
     annotation = host.native_root / 'annotations' / (host.native_id + '.pbtxt')
     annotation.parent.mkdir()
@@ -379,7 +429,7 @@ def test_neon_forget_witness_is_advertised_only_and_contains_cut_and_annotation(
         adapter.health['antigravity_operations'].append('forget_native')
         adapter.forget(row, original)
         params = next(p for m, p, _ in host.calls if m == 'forget')
-        assert params['witness']['cut'] == json.loads(h.read_original(original['path'])['members']['agy-cut.json'])
+        assert set(params['witness']) == {'native'}
         assert {'path': 'annotations/' + annotation.name, 'size': len(annotation.read_bytes()),
                 'sha256': hashlib.sha256(annotation.read_bytes()).hexdigest()} in params['witness']['native']['files']
     finally:
@@ -441,104 +491,73 @@ def test_native_admission_refusal_keeps_its_meaning(tmp_path, native_vocab, answ
         con.close()
 
 
-@pytest.mark.parametrize('prior', ['removed', 'released', 'none'])
-def test_managed_restore_first_page_before_files_id_on_pages_and_commit(tmp_path, native_vocab, prior, monkeypatch):
+def test_execution_restore_writes_files_only_and_reports_readable_not_resumable(tmp_path, native_vocab):
     import shutil
     base = NeonHostFixture(tmp_path)
-    for n in range(205):
-        base.store.agy_event(base.host_uuid, 2, 'test', {'n': n})
-    base.publish()
     con, settings, sources, pins, wf = archive_neon(tmp_path, base)
     key = 'antigravity:' + base.eid
-    row = dict(con.execute('SELECT * FROM sessions WHERE key=?', (key,)).fetchone())
-    original = t._write_originals(con, settings, row, [key], sources=sources, host=base)[0]
-    parsed = h.read_original(original['path'])
-    expected = {sources.antigravity_root.joinpath(*name.split('/')[1:]): data
-                for name, data in parsed['members'].items() if name.startswith('native/')}
-    shutil.rmtree(base.exec_root)
-    if prior == 'removed':
-        for path in expected:
-            path.unlink()
-    base.forgotten_map[base.eid] = {'at': MS, 'pending': False, 'decider': {'kind': 'history'}}
-    rid, calls, totals = str(uuid.uuid4()), [], {'records': 0, 'events': 0}
-
-    class Door:
-        def call(self, method, **params):
-            if method == 'health':
-                health = base.call(method, **params)
-                health['antigravity_operations'].append('forget_native')
-                return health
-            if method != 'reinstate':
-                return base.call(method, **params)
-            calls.append(copy.deepcopy(params))
-            if 'native' in params:
-                assert not base.exec_root.exists(), 'first page must precede the run folder'
-                assert 'restore' not in params
-                assert params['native']['conversation'] == base.native_id
-                if prior == 'removed':
-                    assert all(not p.exists() for p in expected)
-            else:
-                assert params['restore'] == rid
-            if 'part' in params:
-                totals[params['part']] += len(params['rows'])
-                if 'native' in params:
-                    return {'restore': rid, 'prior': prior}
-                return {'restored': {**totals, 'extra_detail': 'not a counter'}}
-            assert 'commit' in params and params['restore'] == rid
-            assert all(p.read_bytes() == data for p, data in expected.items())
-            base.forgotten_map.clear()
-            return {'reinstated': True, 'resumable': True}
-
-    links, real_link = [], os.link
-
-    def linked(source, target):
-        target = Path(target)
-        if target.is_relative_to(base.native_root):
-            assert Path(source).is_relative_to(base.state_root / 'antigravity-restoring' / rid)
-            links.append(target)
-        return real_link(source, target)
-    monkeypatch.setattr(t.os, 'link', linked)
     try:
+        row = dict(con.execute('SELECT * FROM sessions WHERE key=?', (key,)).fetchone())
+        original = t._write_originals(con, settings, row, [key], sources=sources, host=base)[0]
+        parsed = h.read_original(original['path'])
+        expected = {sources.antigravity_root.joinpath(*name.split('/')[1:]): data
+                    for name, data in parsed['members'].items() if name.startswith('native/')}
+        expected.update({base.state_root.joinpath('antigravity', *name.split('/')[1:]): data
+                         for name, data in parsed['members'].items() if name.startswith('run/')})
+        shutil.rmtree(base.exec_root)
+        for path in expected:
+            path.unlink(missing_ok=True)
+        base.forgotten_map[base.eid] = {'at': MS, 'pending': False, 'decider': {'kind': 'history'}}
+        calls = []
+
+        class Door:
+            def call(self, method, **params):
+                calls.append((method, params))
+                return base.call(method, **params)
+
         result = t.restore(key, con=con, settings=settings, sources=sources, host=Door())
-        assert result['conversations'][0]['outcome'] == 'restored', result
-        assert result['conversations'][0]['resumability'] == 'resumable'
-        assert calls[0]['native'] and calls[-1]['commit']
-        assert len(links) == (len(expected) if prior == 'removed' else 0)
-        assert all(p.read_bytes() == data for p, data in expected.items())
-        assert t.restore(key, con=con, settings=settings, sources=sources, host=Door())['conversations'][0]['outcome'] == 'already-restored'
+        item = result['conversations'][0]
+        assert item['outcome'] == 'restored', result
+        assert item['resumability'] == 'readable, not resumable'
+        assert 'host rows are not reinstated' in item['detail']
+        assert all(method != 'reinstate' and params.get('operation') != 'restore_native'
+                   for method, params in calls), 'an execution restore never reinstates host rows'
+        assert result['history_cleared'] == []
+        assert all(path.read_bytes() == data for path, data in expected.items())
+        calls.clear()
+        again = t.restore(key, con=con, settings=settings, sources=sources, host=Door())
+        assert again['conversations'][0]['outcome'] == 'already-restored'
+        assert all(method != 'reinstate' and params.get('operation') != 'restore_native'
+                   for method, params in calls)
     finally:
         con.close()
         base.close()
 
 
-def test_managed_restore_conflict_after_begin_writes_no_native_or_run_file(tmp_path, native_vocab):
+def test_execution_restore_conflict_writes_no_native_or_run_file(tmp_path, native_vocab):
     import shutil
     base = NeonHostFixture(tmp_path)
     con, settings, sources, pins, wf = archive_neon(tmp_path, base)
-    key = 'antigravity:' + base.eid
-    row = dict(con.execute('SELECT * FROM sessions WHERE key=?', (key,)).fetchone())
-    t._write_originals(con, settings, row, [key], sources=sources, host=base)
-    shutil.rmtree(base.exec_root)
-    changed = base.native_root / 'conversations' / (base.native_id + '.db')
-    changed.write_bytes(b'new use after the original')
-    base.forgotten_map[base.eid] = {'at': MS, 'pending': False, 'decider': {'kind': 'history'}}
-    calls = []
-
-    class Door:
-        def call(self, method, **params):
-            if method == 'health':
-                health = base.call(method, **params)
-                health['antigravity_operations'].append('forget_native')
-                return health
-            if method == 'reinstate':
-                calls.append(params)
-                return {'restore': str(uuid.uuid4()), 'prior': 'released'}
-            return base.call(method, **params)
     try:
+        key = 'antigravity:' + base.eid
+        row = dict(con.execute('SELECT * FROM sessions WHERE key=?', (key,)).fetchone())
+        t._write_originals(con, settings, row, [key], sources=sources, host=base)
+        shutil.rmtree(base.exec_root)
+        changed = base.native_root / 'conversations' / (base.native_id + '.db')
+        changed.write_bytes(b'new use after the original')
+        base.forgotten_map[base.eid] = {'at': MS, 'pending': False, 'decider': {'kind': 'history'}}
+        calls = []
+
+        class Door:
+            def call(self, method, **params):
+                calls.append((method, params))
+                return base.call(method, **params)
         result = t.restore(key, con=con, settings=settings, sources=sources, host=Door())
         assert result['conversations'][0]['outcome'] == 'conflict'
-        assert len(calls) == 1 and not base.exec_root.exists()
+        assert not base.exec_root.exists()
         assert changed.read_bytes() == b'new use after the original'
+        assert all(method != 'reinstate' and params.get('operation') != 'restore_native'
+                   for method, params in calls)
     finally:
         con.close()
         base.close()
@@ -716,3 +735,108 @@ def test_write_plan_cleanup_oserror_logs_without_failing(monkeypatch, failure):
     assert 'cleanup denied' in logged[0][0]
     assert receipt.read_bytes().startswith(b'previous receipt\n')
     assert logged[0][0].encode() in receipt.read_bytes()
+
+
+def _ok_refs(sessions=()):
+    return {'ok': True, 'error': None, 'coverage': {'store': 'ok'},
+            'data': {'sessions': list(sessions), 'by_source': {}}}
+
+
+def test_plan_holds_every_row_when_active_references_are_unreadable(trim_env):
+    e = trim_env
+    answer = {'ok': True, 'error': {'code': 'unknown_coverage', 'message': 'missing required tables: meta_legs'},
+              'coverage': {'store': 'silent'}, 'data': {'sessions': []}}
+    plan = e.plan(active_refs=answer)
+    assert plan['eligible'] == []
+    rows = trim_rows(plan)
+    assert rows and all(row['rule'] == 'R3' for row in rows.values())
+    assert any(f['source'] == 'room-active-refs' for f in plan['source_failures'])
+
+
+def test_plan_holds_a_referenced_session(trim_env):
+    e = trim_env
+    eid = CC.removeprefix('claude:')
+    plan = e.plan(active_refs=_ok_refs([eid]))
+    row = trim_rows(plan)[CC]
+    assert row['rule'] == 'R3' and row['blocked_by'] == eid
+    assert OC in plan['eligible']
+
+
+def test_plan_holds_a_session_with_an_open_escalation(trim_env, monkeypatch):
+    e = trim_env
+    eid = CC.removeprefix('claude:')
+    original = e.host.call
+
+    def call(method, *args, **kwargs):
+        answer = original(method, *args, **kwargs)
+        if method == 'health':
+            answer = dict(answer, open_escalations=1, open_escalation_sessions=[eid])
+        return answer
+
+    monkeypatch.setattr(e.host, 'call', call)
+    plan = e.plan()
+    assert CC not in plan['eligible'] and OC in plan['eligible']
+    assert trim_rows(plan)[CC]['reason'] == 'an open escalation'
+
+
+def test_plan_holds_every_row_when_escalation_state_is_unreadable(trim_env, monkeypatch):
+    e = trim_env
+    original = e.host.call
+
+    def call(method, *args, **kwargs):
+        answer = original(method, *args, **kwargs)
+        if method == 'health':
+            answer = dict(answer)
+            answer['open_escalations'] = 'many'
+        return answer
+
+    monkeypatch.setattr(e.host, 'call', call)
+    plan = e.plan()
+    assert plan['eligible'] == []
+    assert all(row['rule'] == 'R3' for row in trim_rows(plan).values())
+    assert any(f['source'] == 'host-escalations' for f in plan['source_failures'])
+
+
+def test_plan_recheck_holds_a_session_referenced_after_planning(trim_env):
+    e = trim_env
+    eid = CC.removeprefix('claude:')
+    plan = e.plan(recheck_key=CC, active_refs=_ok_refs([eid]))
+    assert plan['eligible'] == []
+    assert trim_rows(plan)[CC]['reason'] == 'an active session reference (open item, leg or tenure)'
+
+
+def test_plan_holds_a_recent_first_launch_with_older_activity(trim_env):
+    e = trim_env
+    rec = e.sources.records[0]
+    rec.update(program=None, labels={'title': 'free worker'}, last_activity_at=MS / 1000.0 - 8 * DAY,
+               first_launched_at=MS / 1000.0 - 60)
+    held = e.plan()
+    assert CC not in held['eligible']
+    assert trim_rows(held)[CC]['reason'] == 'active within the last 7 days'
+
+    rec['first_launched_at'] = MS / 1000.0 - 8 * DAY
+    after = e.plan()
+    assert CC in after['eligible']
+
+
+def test_plan_holds_a_recently_launched_sealed_program_member(trim_env):
+    e = trim_env
+    e.sources.records[0]['first_launched_at'] = MS / 1000.0 - 60
+    held = e.plan()
+    assert CC not in held['eligible']
+    assert trim_rows(held)[CC]['reason'] == 'launched within the last 7 days'
+
+
+@pytest.mark.parametrize('health', [
+    {'open_escalations': 1, 'open_escalation_sessions': []},
+    {'open_escalations': 1, 'open_escalation_sessions': ['cc-a', 'cc-b']},
+    {'open_escalations': 2, 'open_escalation_sessions': ['cc-a', 'cc-b', 'cc-c']},
+])
+def test_escalation_state_rejects_inconsistent_health(health):
+    assert t._escalation_state(health)[1]
+
+
+def test_escalation_state_accepts_more_escalations_than_named_sessions():
+    sessions, error = t._escalation_state({'open_escalations': 3,
+                                           'open_escalation_sessions': ['cc-a']})
+    assert error is None and sessions == {'cc-a'}

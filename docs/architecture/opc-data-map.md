@@ -80,8 +80,7 @@ flowchart LR
 
     subgraph SES["Sessions and conversation turns"]
         NAT[("native truth: ~/.claude/projects/*.jsonl ·<br/>opencode.db session_v2 / session_message / session_part ·<br/>~/.gemini/antigravity-cli brain/ + conversations/*.db")]
-        HOSTDB[("host.sqlite3: sessions, cards, receipts, events ·<br/>agy_records, agy_cards, agy_versions, agy_event_order<br/>(truth for Claude/Neon host state)")]
-        ROWS[("rows.sqlite3 (Claude display rows; derived)")]
+        HOSTDB[("host.sqlite3 (control-only): sessions, cards, receipts, controls, escalations ·<br/>agy_sessions, agy_sends, agy_sources, agy_delivery, agy_live + typed satellites<br/>(truth for Claude/Neon host control state)")]
         HISTDB[("history/archive.sqlite3 (v3/v4): sessions (lowercase role, H19 ids/ordinals,<br/>is_subagent/agent_id), bodies, session_turns (author_kind, segments_json), facts, units<br/>(truth after a trim)")]
         USE[("usage.sqlite v6: sessions, calls, turns, tool_calls<br/>(turns/tool_calls: Claude + OpenCode only; additive typed columns,<br/>tap_observations.match_kind, tap_state; config/{tool_taxonomy,repo_path_kinds}.toml)")]
         META[("engine.sqlite3 meta_sessions (+7 typed cols, has_card1)<br/>assignment_at + accepted qualifying_assignments<br/>(rebuildable index, all three runtimes)")]
@@ -122,7 +121,7 @@ flowchart LR
         SB[("engine.sqlite3 sb_watches (owner/target kind+ref) · sb_switch (after_kind/return_source)<br/>sb_actions (return_page_*) · sb_commitments (seat_kind/parent_seat/model_pinned/pinned_model)")]
         FILES[("RETIRED at W2-C: asks/*.json · doorbells/*.json ·<br/>desk-wakes/*.sh + user timers (no live writer)")]
         STR[("engine.sqlite3 strand_losses + strands/last.json:<br/>OpenCode shell losses, one notice through Mail<br/>(ledger.json/ledger.lock retired)")]
-        RCPT[("host.sqlite3 receipts / agy_records kind=receipt ·<br/>opencode.db session_message")]
+        RCPT[("host.sqlite3 receipts / agy_sends ·<br/>opencode.db session_message")]
     end
 
     subgraph BOOM["Boom standing accounts and build runs (W4-C)"]
@@ -158,7 +157,7 @@ flowchart LR
         BDEC[("backup/decisions/ + shrink-credits.json ·<br/>E:\\WSL-Backup\\receipts\\{health,alarms}.json")]
     end
 
-    CCH --> HOSTDB --> ROWS
+    CCH --> HOSTDB
     CCH --> NAT
     AGY --> NAT
     OCS --> NAT
@@ -310,7 +309,7 @@ with `capture_meta_json` (≤ 1024 B, allowlisted keys), `Room.note_versions`, `
 composite cursor, `sent.receiptChars`), and the 5-key session `display` (`cwd`, `actual_model`,
 `actual_effort`, `workflowy_ready`, `quota_halt`). `manager-v2/v2.sqlite3` is Companion Store #10, a derived UI
 read model (`sessions`, `turns`, `cursors`; Group `V`, 30-day rolling export) that never backs `Room.turns`; V2
-never reads `host.sqlite3` or `rows.sqlite3`.
+never reads `host.sqlite3`.
 
 Status and card summaries are forwarded, never re-derived: `Room.programs` serves the 11-row
 `rules.program_status` (`turn_live` Row 4 before `done`/`halted` Row 5, unfulfilled `seal_requested` Row 6a and
@@ -370,7 +369,7 @@ flowchart TD
         REG["Workflowy root: program_interface.sessions MIRROR<br/>(written one way by tenures.bind + oc_registry.sync_root_mirror; repaired by the Keeper)"]
         OCMD["opencode.db session_v2.metadata<br/>(program, socket, parent_seat, conductor_n)"]
         CCREC["host.sqlite3 sessions.record + cards<br/>(program, socket, parent, role)"]
-        AGYREC["host.sqlite3 agy_records kind=execution + agy_versions<br/>(program, socket, parent; a Conductor is role=worker)"]
+        AGYREC["host.sqlite3 agy_sessions + agy_versions<br/>(program, socket, parent; a Conductor is role=worker)"]
     end
     subgraph COPIES["Copies made later"]
         MS["engine.sqlite3 meta_sessions / meta_programs<br/>(Meta.step; rebuildable index, read-only toward seats_tenures)"]
@@ -572,10 +571,9 @@ flowchart LR
 | Sessions | `~/.claude/projects/<slug>/<uuid>.jsonl` | one Claude conversation | truth (prose) | Claude Code |
 | Sessions | `~/.local/share/opencode/opencode.db` `session_v2`, `session_message`, `session_part` | one OpenCode session / message / part | truth | OpenCode service |
 | Sessions | `~/.gemini/antigravity-cli/{brain,conversations}/<native-uuid>` | one Neon native conversation | truth (prose) | Antigravity CLI |
-| Sessions | `claude-headless/host.sqlite3` `sessions`, `cards`, `receipts`, `events`, … | one Claude conversation record / card / send receipt / event | truth for host state | Claude host `Store` |
-| Sessions | `host.sqlite3` `agy_records`, `agy_cards`, `agy_versions`, `agy_event_order`, `agy_events` | one Neon execution record (by kind) / card / ordered step | truth for Neon host state | Claude host `Store.agy_put` |
+| Sessions | `claude-headless/host.sqlite3` `sessions`, `cards`, `receipts`, `controls`, `escalations`, … | one Claude conversation record / card / send receipt / control or attention alert | truth for host control state | Claude host `Store` |
+| Sessions | `host.sqlite3` `agy_sessions`, `agy_sends`, `agy_sources`, `agy_delivery`, `agy_live`, `agy_events`, `agy_event_order`, `agy_cards`, `agy_versions` | one Neon execution / Send / native source / retained delivery pointer / active-generation binding; native-hook offsets, byte-ordered steps, card and version | truth for Neon host control state | Claude host `Store.agy_put` |
 | Session closes | `engine.sqlite3` `meta_session_closes` (`meta.closes`) | one generation's admission, teardown, absence and release receipt; old generations remain visible | truth | `Close.admit` / `Close.step`; host `close_task` and natural exit write the `card/1` release evidence; read by `Room` through Meta only. By-hand `oc.sh seat close` / `oc_agy.close` ask the host directly and write no row |
-| Turns | `claude-headless/rows.sqlite3` `rows`, `row_keys`, … | one Claude display row | derived (rebuilt) | host projector |
 | Turns | `usage.sqlite` `turns`, `tool_calls`, `calls` (v6 additive typed columns: `calls.billing_provider`/`billing_account_label`/`billing_account_kind`, `sessions.is_subagent`/`seat_role_id`/`work_kind`/`attribution_kind`/`attribution_source`/`launched_by`; `config/{tool_taxonomy,repo_path_kinds}.toml`; readers on `connect(..., readonly=True)`) | one input turn / tool call / model call | derived; truth for calls once natives are trimmed | `oc_usage_db.build` |
 | Turns | `history/archive.sqlite3` `sessions`, `bodies`, `session_turns`, `facts`, `units` | one archived conversation, and one persisted turn authorship (`author_kind`, offset-addressed `segments_json` with no prose duplicated) | truth after a trim (v3/v4: closed lowercase `role`, H19 `native_uuid` + manager ordinals, subagent flags; `oc.sh history migrate` metadata-only v2→v3 and `oc.sh history backfill-turns`; an unmigrated v2 fails closed with `ArchiveMigrationRequired`) | `oc_history.write_session` |
 | Programs | Workflowy program root (`program_interface.sessions` ≤2-row human mirror, `sessions_archive` parts, the `program_interface`/`policy`/`quick_state`/`program_pause` islands, ConductorState, card, seal note; 📇 cards, 🖼️ HTML reports, bookkeeping/ledger rows and relay pages are one-way mirrors) | one program's authored human notes plus the one-way human mirror of the tenure, policy, pause, card, report, bookkeeping and relay authorities | mirror / projection only (the typed authorities are SQLite; islands via `engine.meta.islands`; never read back as authority after the typed cutover) | `oc_launch`, `oc_registry`, Conductors, `oc_seal`; `tenures.bind` + `oc_registry.sync_root_mirror` (tenure rows); `oc_pause` / `oc_policy` / `oc_records_check --sync-mirrors` (islands); `oc_card`, `oc_html`, `conductor_bookkeeping`, relay renderers |

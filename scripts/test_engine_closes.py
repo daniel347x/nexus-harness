@@ -30,6 +30,12 @@ HEALTH = {"syncer": {"mode": "group", "state": "running", "syncer_lag": False,
 P = "[ap:CLOSE1]"
 
 
+def stdin_closed_generation(store, sid):
+    """The surviving EOF proof: the generation whose stdin the writer closed, never a retired event row."""
+    row = store.db.execute('SELECT stdin_closed_generation FROM sessions WHERE sid=?', (sid,)).fetchone()
+    return row[0] if row is not None else None
+
+
 def close_card(sid, *, generation=1, lifetime_class="job", **kwargs):
     card = make_card1(sid, generation=0 if sid.startswith("ses_") else generation,
                       lifetime_class=lifetime_class, **kwargs)
@@ -205,7 +211,7 @@ def test_schema_identity_cas_and_automatic_cancelled_readmission():
     assert admit(close, "cc-11111111-1111-4111-8111-111111111111", mode="handover")["version"] == retried["version"]
     assert admit(close, "cc-11111111-1111-4111-8111-111111111111", generation=2)["close_id"] == "close:cc-11111111-1111-4111-8111-111111111111:2"
     assert len(for_session(store, "cc-11111111-1111-4111-8111-111111111111")) == 2
-    assert store.read("SELECT version FROM engine_schema WHERE name='meta.index'")[0][0] == 8
+    assert store.read("SELECT version FROM engine_schema WHERE name='meta.index'")[0][0] == 11
 
 
 @pytest.mark.parametrize("runtime", ["cc", "agy"])
@@ -991,8 +997,7 @@ def test_joined_live_claude_terminating_restart_preserves_exact_eof(tmp_path, mo
                 asked = asyncio.create_task(host.close_session(**request(session.record)))
                 await asyncio.wait_for(entered.wait(), 3)
                 assert session.input_ended.is_set() is eof_written
-                assert bool(host.store.db.execute(
-                    "SELECT 1 FROM events WHERE sid=? AND kind='stdin_closed'", (session.sid,)).fetchone()) is eof_written
+                assert (stdin_closed_generation(host.store, session.sid) == session.generation) is eof_written
                 assert set(host.close_tasks) == {(session.sid, session.generation)}
                 replace_card(store, host_card(host, session))
                 await joined_pass(host, close)
@@ -1026,10 +1031,7 @@ def test_joined_live_claude_terminating_restart_preserves_exact_eof(tmp_path, mo
                 assert not close._pending
             ends = [frame for frame in seen(active) if (frame.get("request") or {}).get("subtype") == "end_session"]
             assert len(ends) == 1
-            assert len(list(restarted.store.db.execute(
-                "SELECT 1 FROM events WHERE sid=? AND kind='stdin_closed'", (active.sid,)))) == 1
-            assert not restarted.store.db.execute(
-                "SELECT 1 FROM events WHERE sid=? AND kind='close_task_failed'", (active.sid,)).fetchone()
+            assert stdin_closed_generation(restarted.store, active.sid) == active.generation
             assert not restarted.close_tasks and not restarted.releasing
         session.process.popen.returncode = -signal.SIGKILL
     asyncio.run(scenario())

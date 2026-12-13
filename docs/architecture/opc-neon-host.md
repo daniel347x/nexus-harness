@@ -2,8 +2,9 @@
 
 Beacon topic: `opc-neon-host`. Related topics reviewed: `opc-seat-lifecycle`
 ([lifecycle diagram](opc-seat-lifecycle.md)) and `opc-neon-usage`
-([usage diagram](opc-neon-usage.md)). This describes existing behavior, not a target design.
-H1 contract: [ap:NQ6Z23]. R2 supplies stored cards and the observer, R3 the kept
+([usage diagram](opc-neon-usage.md)). This describes the W6 join's as-built
+candidate behavior, not a target design; publication and activation remain
+Manager-owned. H1 contract: [ap:NQ6Z23]. R2 supplies stored cards and the observer, R3 the kept
 order, R4 Reader routing and indexed resolution, and R5 deferred durability.
 Published source is not proof that the running host has loaded it.
 
@@ -25,7 +26,7 @@ flowchart TD
     end
     DOOR["Front door: reader_bound(packet)"]
     READER["Reader query workers; changes from zero uses the bulk worker"]
-    AR["agy_reads.answer: state, card, filtered list, changes, select, inputs, events, tool_step, turn_reply, receipt, resolve, delivery, export_original, unbound context; stored rows and ranges only"]
+    AR["agy_reads.answer: state, card, filtered list, changes, select, inputs, turn_reply, receipt, resolve, delivery, unbound context; stored rows and ranges only"]
     subgraph CORE["Host core loop"]
         RT["Runtime.dispatch: launch, send, close, fork, resume, load, bound context, _hook, _hook_emitted"]
         RO["Runtime.reconcile_owned(view): the one observe-and-reconcile sequence: the live session at a native boundary; a shadow view for the observer"]
@@ -36,7 +37,7 @@ flowchart TD
     PUB["Runtime.card_publisher: card_body and its context report in a worker thread, own read-only connection"]
     SH["agy_observer_worker process: the stat, then reconcile_owned on a shadow view (read-only snapshot, buffered puts); frames of at most 200 puts and 1 MiB; one job at a time; killed and restarted when a job stalls"]
     subgraph DB["host.sqlite3: one writer, the core"]
-        T1["agy_records, agy_versions: written only on change; a changed write marks agy_backfill.card = 0; triggers move records_version"]
+        T1["agy_sessions, agy_sends, agy_sources, agy_delivery, agy_live: written only on change; a changed write marks agy_backfill.card = 0; direct records_version accounting"]
         T2["agy_cards: one stored card per execution, at its version"]
         T3["agy_backfill: persistent card and order marks (ordered, order_epoch, building_epoch, schedule); agy_meta.derived_version"]
         T4["agy_event_order: each execution's conversation in the pin's order, under order epochs; agy_receipts_by_acceptance index"]
@@ -368,7 +369,7 @@ of `owner`. `card_body` keeps the fat `agy_cards.body['context']` strictly host-
 flowchart LR
     subgraph HOSTS["Runtime Host Core (Warm Restart Restages)"]
         CL_STORE["host.sqlite3:sessions<br/>last_completed_model_call + context_windows<br/>CARD_FORMAT 4→5 background restage"]
-        NE_STORE["host.sqlite3:agy_records + agy_cards<br/>agy_context.context_report (fat host-internal)<br/>Runtime._warm_backfill_slice card1.context restage"]
+        NE_STORE["host.sqlite3:agy_sessions + agy_sources + agy_delivery + agy_cards<br/>agy_context.context_report (fat host-internal)<br/>Runtime._warm_backfill_slice card1.context restage"]
         DIAG["Host RPC ONLY: agy_reads.answer<br/>mcp_context_context_status · oc_agy --diagnostics · oc_ask"]
         NE_STORE -->|"fat sibling (host-internal)"| DIAG
     end
@@ -443,7 +444,7 @@ flowchart LR
     Shadow["ShadowStore: snapshot overlaid with the job's puts; agy_put, agy_raw_append, agy_file_put only buffer"]
     Frames["frames: observation unit, effect units, closing unit; ≤ 200 puts and 1 MiB, or one indivisible unit"]
     Apply["Runtime.apply_frame, one loop step: attempt, generation, records_version and record-key digests checked; files (exclusive create), capture append, agy_put_encoded"]
-    Store["agy_records; triggers move agy_versions.records_version"]
+    Store["agy_sessions, agy_sends, agy_sources, agy_delivery, agy_live; direct records_version accounting"]
     Tick -->|"(sid, generation, attempt), reference, baseline, dues; an ended generation's owner facts"| Worker
     Worker --> Shadow --> Frames
     Frames -->|"non-blocking pipe reads"| Apply --> Store
@@ -491,8 +492,8 @@ flowchart LR
 
 ## Every Antigravity operation and its cost
 
-The stored reads (`state`, `card`, `list`, `changes`, `select`, `inputs`, `events`, `tool_step`, `turn_reply`, `receipt`,
-`resolve`, `delivery`, `export_original`, unbound `context`) run on a Reader worker while the Reader is on, else on the core
+The stored reads (`state`, `card`, `list`, `changes`, `select`, `inputs`, `turn_reply`, `receipt`,
+`resolve`, `delivery`, unbound `context`) run on a Reader worker while the Reader is on, else on the core
 by the same `agy_reads.answer`; every other row enters `Runtime.dispatch` on the core loop. `limit` and the id
 lists are at most 200 (`limit_too_large`); multi-row pages stay under 1 MiB with at least one row; a single
 record is answered whole. Cost classes describe
@@ -507,14 +508,12 @@ retained native history, R its result history, B its batches and U its input rec
 | `changes` | Indexed changed execution page and each execution's stored card | None | No | Indexed page of stored cards, at most 200 and under 1 MiB, optionally restricted to `ids`; with `hold_ms` (at most 30 s) the Reader holds it until a newer version or the deadline (§5.8). App, Program Core and History; prefix resolution no longer uses this feed. |
 | `select` | Indexed stored role/program/socket/parent/execution selection and stored cards | None | No | Paged `{store, rows, has_more, next_after, version}` by host_uuid, at most 200 rows and under 1 MiB a page (part 1 R4). App inventory, Program Core feed, and `oc_agy.select` for launches, Conductor forks and `seat forks`. |
 | `inputs` | `agy_reads.inputs_page`: the `agy_receipts_by_acceptance` index range after `seen` through `newest` | None | No | O(page), at most `limit` (default 200) receipts; `{complete, inputs, has_more, next_after, version}`, the caller continues with `after`. Answers before the kept order is built (Conductor's ruling [ap:YBGCZ7]). Program Core input observation, History. |
-| `events` | `agy_reads.events_page`: `agy_event_order` rows `offset` to `offset+limit` of the current order epoch, each native row by its key; when a page carries `GENERIC`/`MODEL` tool steps, same-execution retained hooks and results supply call enrichment | None | No | O(page) + O(H+R) when a page has tool steps; `answer` applies the 1 MiB page rule with at least one whole row and advances `next_offset`; `schema_version: 2`, `epoch: agy-rows/2:…:<order_epoch>` (a pager restarts across a rebuild's flip); `order_pending` (retry 1 s) until the first build. App conversation, Refine and History adapter. |
-| `tool_step` | `agy_reads.tool_step_read`: one `agy_event_order` identity lookup `(native_session_id, step_index)`, same-execution retained hooks/results, and the selected step's verified `original.bin` when linked | None | No | O(1) native lookup + O(H+R) evidence + one optional verified artifact read (8 MiB combined `bodyLimit`, never cropped); `order_pending` until the first build. App Inspect, `/m` tool bars, call stars and note context. |
+| `events` | — | — | — | **Retired:** the host serves no conversation-row verb. Native conversation reads go through the shared `scripts/adapters/agy_transcript.py` parser over `transcript_full.jsonl`, not a stored page (below). |
 | `turn_reply` | `agy_reads.turn_reply_page`: the receipt, next same-generation receipt and kept-order range, bounded also by CF-32 `own_turn_stop_step + 1` when present | None | No | O(the turn's rows); serves wire-completed or positively consumed `own_turn_stopped` turns without claiming a wire response. `order_pending` until the first build. `oc_agy.turn_reply` and socketless `wait_turn` / forks. |
-| `receipt` | Exact execution/message receipt | None | No | Point read plus body size. Send reconciliation and App retained Send. |
+| `receipt` | Exact execution/message receipt from `agy_sends` | None | No | Point read plus body size. Send reconciliation and App retained Send. |
 | `card` | One `agy_cards` row and its `agy_versions` row | None | No | O(1): the stored body as published, with `version`, `card_version` (equal means current) and `updated_at`; `card: null, card_pending: true` before its first publication; `None` for an unknown id. Seam 2's `card(session)` (P3), read by `session_card.from_neon_body`. |
 | `resolve` | `agy_versions` primary-key range of the prefix re-dashed to UUID form, `LIMIT 2` | None | No | One host request for an explicit 8–32 hex prefix, else `prefix_ambiguous` or `prefix_not_found`; exact `agy-` IDs need no lookup. `seat_turn.read_state` keeps ambiguous-handle and gone outcomes for those two codes. |
-| `export_original` | One execution's `agy_records` by `(kind, record_key)` and `agy_events` by `seq`, and its `cut` (`records_version`, largest event `seq`) | None | No | O(page): at most 200 rows and under 1 MiB, at least one row, by `next_after`; nothing derived; the pages are one original only when every `cut` is equal; `None` for an unknown id. History's full original (P4 S2), where advertised. |
-| `delivery` | `agy_reads.delivery_page`: one execution's stored result records by primary-key range in result ID order | None | No | Implemented in `agy_reads.answer` and advertised in `agy_reads.OPERATIONS` / `Runtime.health`. O(page): `{results, has_more, next_after, version}` with stored `{result_id, required, state, proof}` rows, at most 100 rows and 1 MiB with at least one whole row; `None` for an unknown execution. Never observes or computes `Delivery.report`. C1 reads it when advertised. |
+| `delivery` | `agy_reads.delivery_page`: one execution's `agy_delivery` rows in result ID order | None | No | Implemented in `agy_reads.answer` and advertised in `agy_reads.OPERATIONS` / `Runtime.health`. O(page): `{results, has_more, next_after, version}` with stored `{result_id, required, state, proof}` rows, at most 100 rows and 1 MiB with at least one whole row; `None` for an unknown execution. Never observes or computes `Delivery.report`. C1 reads it when advertised. |
 | `context` | Bound: incremental `reconcile_owned`, then a fresh `context_report` (newest completed current-generation invocation via kept order, plus `Delivery.report(compact=True)` over all execution results). Unbound: the stored card's report | Bound: the boundary sequence's writes. Unbound: none | Bound: yes, conditional. Unbound: no | Host compact delivery includes required incomplete and delivered pending slim rows (no proof objects), whole-history counts and `latest_batch_count`; the MCP adapter alone removes delivered pending rows without errors and internal source paths/digests from both model payloads. Full host/operator reports, Store and cards are unchanged. Bound combines O(increment) reconciliation with history-sized result read/decode on the core loop; compact output does not make report computation O(increment). Unbound is O(1) (`oc_agy.context_of` / info). |
 | `fork_call` | Private generation binding, exact call/control evidence | None | No | Binding validation and stored call evidence. Native Manager self-fork proof. |
 | `launch` | Immutable launch facts, source and executable files | Workspace, generation snapshots, registered execution; scheduled ACP setup | Yes | File creation/hashing plus asynchronously awaited native startup; answers the stored `state` once its card is published (off the loop, awaited). Seat quick and native Manager/Conductor adapters. |
@@ -535,7 +534,21 @@ its Reader workers (§7 T3); no read computes one, so it reads 0.
 `health.antigravity.order_fallbacks` counts kept-order range-read fallbacks to full decode while an
 execution has `ordered == 0`.
 
-**The kept order** (§6 R3). `Store.agy_put` writes a native row's `agy_event_order` row in the same transaction
+**Native conversation reads are not host operations.** `scripts/adapters/agy_transcript.py` is the
+sole shared external parser of `transcript_full.jsonl`: it resolves native identity through
+`native-acp.log` plus the Room `native_session_id` scalar, falling back to line 0, uses uuid5 turn
+IDs and a complete-prefix SHA witness. `include_tool_bodies` supports `hooks.bin`, SHA-verified
+`original.bin` results and ordered BTRD chunks under an 8 MiB cap with an explicit `outputFailure`;
+synthetic input attribution reads `agy_sends` by native ID, consumption step and hash (read-only,
+no host body IPC). Its consumers are `manager-v2/parsers.py`, `oc_history.reduce_antigravity`,
+memory's `AntigravityLive`/`l1_history` (Room sessions plus the parser), `oc_claude_view.agy_messages`,
+`oc_telemetry.agy_steps` and `oc_usage_neon.read_calls`. Internal host native checks verify
+`agy_sources`; the host never reads `engine.sqlite3` or the V2 database. `export_original`,
+`reinstate_neon` and `claude_phase_steps` are removed (Claude phases are explicitly unavailable),
+and `history_trim` archives native files in `agy-meta` format 2 while still reading format 1.
+
+**The kept order** (§6 R3). `Store.agy_index_entries` writes body-free `agy_event_order` facts beside
+the observation's typed control puts in the same transaction
 (`INSERT OR IGNORE` one past the epoch's last `ord`; the first source generation keeps an identity). A new execution
 starts with an empty, complete epoch 1. A row that does not provably sort after the last row marks
 `agy_backfill.ordered = 0`; it is appended all the same and reads keep that epoch. The backfill orders marked
@@ -643,7 +656,7 @@ measurements, not a measurement performed for this diagram.
   process reaper. Its newer landing decision [ap:5KH3SI] records Piece 1 live on
   `91b01d95`; the worktree names in earlier briefs are historical, not proof it is
   still unmerged.
-- **Tool-call projection and injected-frame folding (from [ap:JAH8L8], landed on `agy_reads`):** `events` v2 (`agy-rows/2`) and `tool_step` live in `agy_reads.answer` and `reader.NEON_READER_OPERATIONS` so Reader workers serve them beside `events`. `GENERIC`/`MODEL` rows emit one call each; `BEGIN TOOL RESULT DATA` chunks keep their text on the Host and fold cleanly in the App (`result_frame` + `toolResults: 1` + `conversation-row.js`).
+- **Tool-call projection and injected-frame folding (from [ap:JAH8L8], now external):** `GENERIC`/`MODEL` rows and `BEGIN TOOL RESULT DATA` folding moved out of `agy_reads` with the retired `events`/`tool_step` verbs; the shared `scripts/adapters/agy_transcript.py` parser reconstructs calls and ordered BTRD chunks, and the App folds them through `result_frame` + `toolResults: 1` + `conversation-row.js`.
 - **Halted read-path fix, [ap:JT3L2U]:** its incomplete static caller census
   [ap:6X1ZM9] and final reconnaissance Result [ap:LI1A3Q] identify App, CLI,
   hooks, context MCP and engine paths above. The final Result corrects the

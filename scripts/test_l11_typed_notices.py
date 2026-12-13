@@ -336,11 +336,11 @@ def test_workflowy_invocation_prefers_typed_sdk_codes():
 
 
 def test_claude_shared_lexical_prose_and_origin():
-    from claude_headless import lexical, rows
+    from claude_headless import lexical
 
-    assert not rows.permitted("<system-reminder>x")
-    assert rows.permitted("/mnt/e/file.py", user=True)
-    assert not rows.permitted("/compact", user=True)
+    assert not lexical.permitted_prose("<system-reminder>x")
+    assert lexical.permitted_prose("/mnt/e/file.py", user=True)
+    assert not lexical.permitted_prose("/compact", user=True)
     assert lexical.is_system_reminder("  <system-reminder>hi")
     assert lexical.claude_user_origin({"turnOrigin": "interrupt"}, "reworded") == "interrupt"
     assert lexical.claude_user_origin({"origin": {"kind": "interrupt"}}, "reworded") == "interrupt"

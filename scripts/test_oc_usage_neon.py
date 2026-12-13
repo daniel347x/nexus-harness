@@ -1,4 +1,5 @@
 """Offline Neon reader checks: exact local sources, disjoint counts, cache and honest unknowns."""
+import hashlib
 import json
 from pathlib import Path
 import sqlite3
@@ -12,6 +13,7 @@ import oc_usage_neon as neon
 NOW = 1_800_000_000.0
 NATIVE = "native-conversation"
 HOST = "host-execution"
+TAIL_WINDOW = 65536
 
 
 def row(step=1, at=NOW - 3600, fresh=1_000_000, cached=2_000_000, output=100_000):
@@ -21,27 +23,41 @@ def row(step=1, at=NOW - 3600, fresh=1_000_000, cached=2_000_000, output=100_000
 
 
 def put(db, kind, key, body, host=HOST):
-    db.execute("INSERT OR REPLACE INTO agy_records VALUES (?,?,?,?)", (kind, host, key, json.dumps(body)))
+    from claude_headless import agy_control
+    item = agy_control.encode(kind, host, key, body)
+    if kind == "source" and "generation" in body:
+        # Explicit corrupt-source cases exercise the typed cell, not an obsolete JSON shadow of that cell.
+        item.cols["generation"] = body["generation"]
+    columns = agy_control.COLUMNS[kind]
+    db.execute(f"INSERT OR REPLACE INTO {agy_control.TABLES[kind]} ({','.join(columns)}) "
+               f"VALUES ({','.join('?' for _ in columns)})", [item.cols[column] for column in columns])
     db.commit()
+
+
+def source_body(path, *, generation=1, native=NATIVE, frontier=None, **extra):
+    """One host source row carrying the exact complete-line prefix witnesses its observer records."""
+    raw = Path(path).read_bytes()
+    frontier = len(raw) if frontier is None else frontier
+    prefix = raw[:frontier]
+    stat = Path(path).stat()
+    return {"generation": generation, "native_session_id": native, "path": str(path),
+            "offset": frontier, "prefix_sha256": hashlib.sha256(prefix).hexdigest(),
+            "tail_sha256": hashlib.sha256(prefix[-TAIL_WINDOW:]).hexdigest(),
+            "file_identity": [stat.st_dev, stat.st_ino], **extra}
 
 
 @pytest.fixture
 def source(tmp_path, monkeypatch):
     path = tmp_path / "host.sqlite3"
+    from claude_headless.store import Store
+    store = Store(tmp_path)
+    store.db.close()
     db = sqlite3.connect(path)
-    db.execute("CREATE TABLE agy_records (kind TEXT, host_uuid TEXT, record_key TEXT, body TEXT,"
-               " PRIMARY KEY(kind,host_uuid,record_key))")
     transcript = tmp_path / "transcript_full.jsonl"
     transcript.write_text(json.dumps(row()) + "\n")
     put(db, "execution", "", {"native_session_id": NATIVE, "native_tier": {"name": "Google AI Ultra"}})
     put(db, "receipt", "input", {"write_intent": True, "status": "responded"})
-    put(db, "source", "1", {"generation": 1, "native_session_id": NATIVE, "path": str(transcript)})
-    native = row()
-    put(db, "native", "1:0:100:hash", {
-        "native_session_id": NATIVE, "normalized": {key: native[key] for key in
-                                                  ("type", "source", "step_index", "model")},
-        **{key: native[key] for key in ("status", "created_at", "input_tokens",
-                                      "cache_read_tokens", "output_tokens")}})
+    put(db, "source", "1", source_body(transcript))
     monkeypatch.setattr(neon, "HOST_DB", path)
     yield db, transcript, tmp_path / "cache"
     db.close()
@@ -65,26 +81,24 @@ def test_native_counts_are_priced_once_and_every_assumption_is_named(source):
     assert "1,139" in text and "330" in text
 
 
-def test_duplicate_generations_and_host_corroboration_never_add_spend(source):
+def test_overlapping_typed_source_generations_never_add_spend(source):
     db, transcript, _ = source
-    body = json.loads(db.execute("SELECT body FROM agy_records WHERE kind='native'").fetchone()[0])
-    body["generation"] = 2
-    put(db, "source", "2", {"generation": 2, "native_session_id": NATIVE, "path": str(transcript)})
-    put(db, "native", "2:0:100:another-hash", body)
+    put(db, "source", "2", source_body(transcript, generation=2))
     assert read(source)["provider_data"]["totals"]["weekly"]["calls"] == 1
 
 
 def test_later_native_calls_survive_a_stalled_host_prefix(source):
     db, transcript, _ = source
-    put(db, "source", "1", {"generation": 1, "native_session_id": NATIVE, "path": str(transcript),
-                            "ok": False, "reason": "native record is not complete"})
+    committed = len(transcript.read_bytes())
+    put(db, "source", "1", source_body(transcript, frontier=committed, ok=False,
+                                       reason="native record is not complete"))
     with transcript.open("a") as stream:
         stream.write(json.dumps({"type": "GENERIC", "source": "MODEL", "status": "RUNNING"}) + "\n")
         stream.write(json.dumps(row(step=3)) + "\n")
     reading = read(source)
     assert reading["ok"]
     assert reading["provider_data"]["native_invocations"] == 2
-    assert reading["provider_data"]["host_invocations"] == 1
+    assert reading["provider_data"]["host_invocations"] == 0
 
 
 def test_native_system_messages_and_compaction_are_not_added_as_planner_spend(source):
@@ -98,10 +112,11 @@ def test_native_system_messages_and_compaction_are_not_added_as_planner_spend(so
 
 
 def test_unchanged_files_use_the_scalar_cache_but_no_transcript_content_is_saved(source, monkeypatch):
-    _, transcript, cache = source
+    db, transcript, cache = source
     data = row()
     data["content"] = "PRIVATE TRANSCRIPT CONTENT MUST NOT LEAVE THIS FILE"
     transcript.write_text(json.dumps(data) + "\n")
+    put(db, "source", "1", source_body(transcript))
     assert read(source)["ok"]
     original = Path.open
 
@@ -173,69 +188,136 @@ def test_transcript_truncation_and_replacement_do_not_reuse_old_counts(source):
     assert [call["step"] for call in third["calls"]] == [3, 4]
 
 
-def _records_revision_clock(db):
-    """The production record-set triggers, without any host/session state."""
-    db.executescript("""
-        CREATE TABLE agy_versions(host_uuid TEXT PRIMARY KEY, records_version INTEGER);
-        INSERT INTO agy_versions SELECT DISTINCT host_uuid, 1 FROM agy_records;
-        CREATE TRIGGER agy_records_version_insert AFTER INSERT ON agy_records BEGIN
-          UPDATE agy_versions SET records_version=records_version+1 WHERE host_uuid=NEW.host_uuid; END;
-        CREATE TRIGGER agy_records_version_update AFTER UPDATE ON agy_records BEGIN
-          UPDATE agy_versions SET records_version=records_version+1 WHERE host_uuid IN (NEW.host_uuid,OLD.host_uuid); END;
-        CREATE TRIGGER agy_records_version_delete AFTER DELETE ON agy_records BEGIN
-          UPDATE agy_versions SET records_version=records_version+1 WHERE host_uuid=OLD.host_uuid; END;
-    """)
+def test_native_rows_project_source_metadata_and_memoize_the_committed_prefix(source, monkeypatch):
+    db, transcript, _ = source
+    reads = []
+    real = neon.agy_transcript.read_transcript
 
+    def counted(*args, **kwargs):
+        reads.append(kwargs)
+        return real(*args, **kwargs)
 
-def test_native_scalar_memo_skips_unchanged_sources_and_rechecks_updates_and_deletes(source):
-    db, _, _ = source
-    _records_revision_clock(db)
+    monkeypatch.setattr(neon.agy_transcript, "read_transcript", counted)
+    put(db, "source", "1", source_body(transcript))
     trace = []
     db.set_trace_callback(trace.append)
     first = neon._native_rows(db, neon.HOST_DB, False)
-    trace.clear()
+    assert first and first[0][4]["tokens"][0] == 1_000_000
+    assert reads and not any("kind='native'" in sql for sql in trace)
     assert neon._native_rows(db, neon.HOST_DB, False) == first
-    assert not any("json_extract(body, '$.native_session_id'" in sql for sql in trace)
-    db.execute("UPDATE agy_records SET body=json_set(body,'$.input_tokens',17) WHERE kind='native'")
-    db.commit()
+    assert len(reads) == 1  # unchanged file identity and committed frontier: no second decode
+    with transcript.open("a") as stream:
+        stream.write(json.dumps(row(step=2, fresh=17)) + "\n")
+    assert neon._native_rows(db, neon.HOST_DB, False) == first  # a new frontier is not yet committed
+    assert len(reads) == 2  # actual size/mtime changed, so the adapter re-reads the committed prefix
+    put(db, "source", "1", source_body(transcript))
     updated = neon._native_rows(db, neon.HOST_DB, False)
-    assert updated[0][4]["tokens"][0] == 17
-    db.execute("DELETE FROM agy_records WHERE kind='native'")
-    db.commit()
-    assert neon._native_rows(db, neon.HOST_DB, False) == []
+    assert [call["tokens"][0] for _, _, _, _, call, _ in updated] == [1_000_000, 17]
+    assert len(reads) == 3
 
 
-def test_native_scalar_memo_rechecks_only_changed_record_sets(source):
-    db, _, _ = source
-    put(db, "native", "second", json.loads(db.execute(
-        "SELECT body FROM agy_records WHERE kind='native'").fetchone()[0]), host="other")
-    _records_revision_clock(db)
-    neon._native_rows(db, neon.HOST_DB, False)
-    put(db, "receipt", "changed", {"write_intent": False})
-    trace = []
-    db.set_trace_callback(trace.append)
-    neon._native_rows(db, neon.HOST_DB, False)
-    projections = [sql for sql in trace if "json_extract(body, '$.native_session_id'" in sql]
-    assert len(projections) == 1 and "host_uuid='host-execution'" in projections[0]
-
-
-def test_native_scalar_memo_preserves_checkpoint_modes_and_execution_identity_checks(source):
+def test_native_rows_recheck_only_the_source_whose_frontier_changed(source, monkeypatch):
     db, transcript, _ = source
-    _records_revision_clock(db)
+    put(db, "execution", "", {"native_session_id": "other-native", "native_tier": {"name": "Google AI Ultra"}},
+        host="other")
+    second = transcript.with_name("other.jsonl")
+    second.write_text(json.dumps(row(step=3)) + "\n")
+    put(db, "source", "1", source_body(second, native="other-native"), host="other")
+    reads = []
+    real = neon.agy_transcript.read_transcript
+
+    def counted(*args, **kwargs):
+        reads.append(args[0])
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(neon.agy_transcript, "read_transcript", counted)
+    assert len(neon._native_rows(db, neon.HOST_DB, False)) == 2
+    with second.open("a") as stream:
+        stream.write(json.dumps(row(step=4)) + "\n")
+    put(db, "source", "1", source_body(second, native="other-native"), host="other")
+    assert len(neon._native_rows(db, neon.HOST_DB, False)) == 3
+    assert reads.count(transcript) == 1 and reads.count(second) == 2
+
+
+def test_native_rows_preserve_checkpoint_modes_and_execution_identity_checks(source):
+    db, transcript, _ = source
     checkpoint = row(step=2) | {"type": "CHECKPOINT", "source": "SYSTEM", "model": None}
     with transcript.open("a") as stream:
         stream.write(json.dumps(checkpoint) + "\n")
-    put(db, "native", "checkpoint", {
-        "native_session_id": NATIVE, "normalized": {key: checkpoint[key] for key in
-                                                  ("type", "source", "step_index", "model")},
-        **{key: checkpoint[key] for key in ("status", "created_at", "input_tokens",
-                                          "cache_read_tokens", "output_tokens")}})
     assert len(neon.read_calls(neon.HOST_DB, {})[0]) == 1
     assert len(neon.read_calls(neon.HOST_DB, {}, include_checkpoints=True)[0]) == 2
     assert len(neon.read_calls(neon.HOST_DB, {})[0]) == 1
-    put(db, "execution", "", {"native_session_id": "different", "native_tier": {"name": "Google AI Ultra"}})
+    put(db, "source", "1", source_body(transcript, native="different"))
     with pytest.raises(neon.api.ProviderError):
         neon.read_calls(neon.HOST_DB, {})
+
+
+def test_native_rows_fail_closed_on_a_same_length_prefix_rewrite(source, monkeypatch):
+    db, transcript, _ = source
+    first = neon._native_rows(db, neon.HOST_DB, False)
+    assert first[0][4]["tokens"][0] == 1_000_000
+    reads = []
+    real = neon.agy_transcript.read_transcript
+
+    def counted(*args, **kwargs):
+        reads.append(args[0])
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(neon.agy_transcript, "read_transcript", counted)
+    changed = row(fresh=2_000_000)
+    assert len(json.dumps(changed)) == len(json.dumps(row()))
+    transcript.write_text(json.dumps(changed) + "\n")
+    rows = neon._native_rows(db, neon.HOST_DB, False)
+    assert reads and rows and rows[0][5] and "prefix checksum changed" in rows[0][5]
+    assert rows[0][4] is None
+
+
+def test_native_rows_fail_closed_on_a_prefix_tamper_outside_the_tail_window(source):
+    db, transcript, _ = source
+    big = row(step=5, fresh=17) | {"content": "x" * (neon.agy_transcript.TAIL_WINDOW + 4096)}
+    transcript.write_text(json.dumps(big) + "\n")
+    put(db, "source", "1", source_body(transcript))
+    raw = transcript.read_bytes()
+    assert len(raw) > neon.agy_transcript.TAIL_WINDOW
+    transcript.write_bytes(raw.replace(b'"DONE"', b'"DONX"', 1))  # valid JSON; outside the tail window
+    rows = neon._native_rows(db, neon.HOST_DB, False)
+    assert rows and rows[0][4] is None and "prefix checksum changed" in rows[0][5]
+
+
+def test_native_rows_fail_closed_on_a_legacy_tail_tamper(source):
+    db, transcript, _ = source
+    big = row(step=5, fresh=17) | {"content": "x" * (neon.agy_transcript.TAIL_WINDOW + 4096)}
+    transcript.write_text(json.dumps(big) + "\n")
+    legacy = source_body(transcript)
+    legacy["prefix_sha256"] = None  # a legacy >64 KiB source keeps only its committed tail witness
+    put(db, "source", "1", legacy)
+    raw = bytearray(transcript.read_bytes())
+    at = raw.rfind(b"x")  # last byte of the padded content string, inside the 64 KiB tail window
+    raw[at] = ord("y")
+    transcript.write_bytes(bytes(raw))
+    rows = neon._native_rows(db, neon.HOST_DB, False)
+    assert rows and rows[0][4] is None and "tail checksum changed" in rows[0][5]
+
+
+def test_native_rows_qualify_a_hashless_legacy_prefix_as_unknown(source):
+    db, transcript, _ = source
+    row_body = source_body(transcript)
+    row_body["prefix_sha256"] = None
+    row_body["tail_sha256"] = None
+    put(db, "source", "1", row_body)
+    rows = neon._native_rows(db, neon.HOST_DB, False)
+    assert rows and rows[0][4] is None and "no verification witness" in rows[0][5]
+    with pytest.raises(neon.api.ProviderError, match="no verification witness"):
+        neon.read_calls(neon.HOST_DB, {})
+
+
+def test_native_rows_surface_a_truncated_frontier_in_strict_and_partial_reads(source):
+    db, transcript, _ = source
+    put(db, "source", "1", source_body(transcript, frontier=transcript.stat().st_size + 1))
+    with pytest.raises(neon.api.ProviderError, match="prefix is unavailable"):
+        neon.read_calls(neon.HOST_DB, {})
+    calls, evidence = neon.read_calls(neon.HOST_DB, {}, partial=True)
+    assert len(calls) == 1 and evidence["source_errors"]
 
 
 def test_unchanged_history_does_not_rewrite_the_existing_scalar_cache(source, monkeypatch):
@@ -286,7 +368,7 @@ def test_failed_read_after_success_never_reuses_the_old_number_as_fresh(source):
 
 def test_unknown_source_shape_and_missing_database_do_not_create_a_database(source, tmp_path, monkeypatch):
     db, _, _ = source
-    db.execute("DELETE FROM agy_records WHERE kind='source'")
+    db.execute("DELETE FROM agy_sources")
     db.commit()
     assert not read(source)["ok"]
     absent = tmp_path / "absent.sqlite3"
@@ -299,11 +381,9 @@ def test_unsubmitted_launches_need_no_transcript_and_do_not_add_spend(source):
     assert read(source)["ok"]
 
 
-def test_conflicting_host_counts_are_unknown(source):
-    db, _, _ = source
-    body = json.loads(db.execute("SELECT body FROM agy_records WHERE kind='native'").fetchone()[0])
-    body["input_tokens"] += 1
-    put(db, "native", "changed", body)
+def test_conflicting_source_identities_are_unknown(source):
+    db, transcript, _ = source
+    put(db, "source", "2", source_body(transcript, generation=2, native="other-native"))
     assert not read(source)["ok"]
 
 
@@ -313,8 +393,6 @@ def test_no_completed_calls_in_the_current_window_never_means_cold(source):
 
 def test_empty_history_never_means_cold(source):
     db, transcript, _ = source
-    db.execute("DELETE FROM agy_records WHERE kind='native'")
-    db.commit()
     transcript.write_text("")
     assert not read(source)["ok"]
 
@@ -548,26 +626,17 @@ def test_error_message_with_non_system_source_and_errored_checkpoint_stay_unknow
         neon._call(checkpoint_err, NATIVE, include_checkpoints=True)
 
 
-def test_errored_planner_host_corroboration_and_status_conflict(source):
+def test_errored_planner_host_corroboration_and_source_identity_conflict(source):
     db, transcript, _ = source
     errored = row(step=76, at=NOW - 600, fresh=3198, cached=163359, output=18684) | {"status": "ERROR"}
     with transcript.open("a") as stream:
         stream.write(json.dumps(errored) + "\n")
-    put(db, "native", "1:100:200:err", {
-        "native_session_id": NATIVE,
-        "normalized": {k: errored[k] for k in ("type", "source", "step_index", "model")},
-        **{k: errored[k] for k in ("status", "created_at", "input_tokens", "cache_read_tokens", "output_tokens")},
-    })
+    put(db, "source", "1", source_body(transcript))
     reading = read(source)
     assert reading["ok"] and reading["provider_data"]["errored_calls"] == 1
     assert reading["provider_data"]["host_invocations"] == reading["provider_data"]["native_invocations"] == 2
-    # Status mismatch between host record (DONE) and transcript (ERROR) for the same step stays unknown.
-    put(db, "native", "1:100:200:err", {
-        "native_session_id": NATIVE,
-        "normalized": {k: errored[k] for k in ("type", "source", "step_index", "model")},
-        **{k: errored[k] for k in ("created_at", "input_tokens", "cache_read_tokens", "output_tokens")},
-        "status": "DONE",
-    })
+    # A source row that names a different native conversation than its execution stays unknown.
+    put(db, "source", "1", source_body(transcript, native="other-native"))
     assert not read(source)["ok"]
 
 
@@ -575,21 +644,35 @@ def test_errored_planner_host_corroboration_and_status_conflict(source):
 
 
 def _legal_observed_complete(path="/abs/transcript_full.jsonl", *, generation=1, native=NATIVE):
-    return {
+    row = {
         "ok": True, "prefix_ok": True, "pending": False,
         "generation": generation, "offset": 4096, "last_step": 12,
         "native_session_id": native, "path": str(path),
         "reason": "continuous complete native prefix",
     }
+    return _with_real_witnesses(row)
 
 
 def _legal_observed_pending(path="/abs/transcript_full.jsonl", *, generation=1, native=NATIVE):
-    return {
+    row = {
         "ok": False, "prefix_ok": True, "pending": True,
         "generation": generation, "offset": 2048, "last_step": 7,
         "native_session_id": native, "path": str(path),
         "reason": "native record is pending: RUNNING at step 8",
     }
+    return _with_real_witnesses(row)
+
+
+def _with_real_witnesses(row):
+    """Replace synthetic offsets/hashes with exact witnesses whenever the fixture file exists."""
+    path = Path(row["path"])
+    if path.is_file():
+        raw = path.read_bytes()
+        stat = path.stat()
+        row.update(offset=len(raw), prefix_sha256=hashlib.sha256(raw).hexdigest(),
+                   tail_sha256=hashlib.sha256(raw[-TAIL_WINDOW:]).hexdigest(),
+                   file_identity=[stat.st_dev, stat.st_ino])
+    return row
 
 
 def _legal_awaiting_attach(*, generation=2, native=NATIVE, prior_gen=1):
@@ -615,7 +698,7 @@ def _legal_default_source(*, generation=1, native=NATIVE):
     }
 
 
-def _seed_host(db, host, native, transcript, *, gen=1, receipt_gen=1, native_gen=1):
+def _seed_host(db, host, native, transcript, *, gen=1, receipt_gen=1):
     put(db, "execution", "", {"native_session_id": native, "native_tier": {"name": "Google AI Ultra"}}, host=host)
     if receipt_gen is not False:
         rcpt = {"write_intent": True, "status": "responded"}
@@ -624,16 +707,6 @@ def _seed_host(db, host, native, transcript, *, gen=1, receipt_gen=1, native_gen
         put(db, "receipt", f"r-{gen}", rcpt, host=host)
     if gen is not None:
         put(db, "source", str(gen), _legal_observed_complete(transcript, generation=gen, native=native), host=host)
-    if native_gen is not False:
-        item = row()
-        body = {
-            "native_session_id": native,
-            "normalized": {k: item[k] for k in ("type", "source", "step_index", "model")},
-            **{k: item[k] for k in ("status", "created_at", "input_tokens", "cache_read_tokens", "output_tokens")},
-        }
-        if native_gen is not None:
-            body["generation"] = native_gen
-        put(db, "native", f"{native_gen or 1}:0:100:{host}", body, host=host)
 
 
 # (a) Total classifier unit tests over all concrete holes and legal shapes.
@@ -771,13 +844,13 @@ def test_h4_2_b_desk_429_zero_work_pathless_attaches_pass_strict(source, tmp_pat
     # 8c6228dc shape: gen 1 observed + zero-work pathless gen 2 awaiting_hook (no gen 2 receipt/native).
     t1 = tmp_path / "t_8c6228dc.jsonl"
     t1.write_text(json.dumps(row(step=1)) + "\n")
-    _seed_host(db, "8c6228dc", "nat-8c6228dc", t1, gen=1, receipt_gen=1, native_gen=1)
+    _seed_host(db, "8c6228dc", "nat-8c6228dc", t1, gen=1, receipt_gen=1)
     put(db, "source", "2", _legal_awaiting_attach(generation=2, native="nat-8c6228dc", prior_gen=1), host="8c6228dc")
 
     # d9b7c8d3 shape: gen 1 observed + zero-work pathless gen 2 awaiting_hook + gen 3 pathless unavailable.
     t2 = tmp_path / "t_d9b7c8d3.jsonl"
     t2.write_text(json.dumps(row(step=1)) + "\n")
-    _seed_host(db, "d9b7c8d3", "nat-d9b7c8d3", t2, gen=1, receipt_gen=1, native_gen=1)
+    _seed_host(db, "d9b7c8d3", "nat-d9b7c8d3", t2, gen=1, receipt_gen=1)
     put(db, "source", "2", _legal_awaiting_attach(generation=2, native="nat-d9b7c8d3", prior_gen=1), host="d9b7c8d3")
     put(db, "source", "3", {
         "ok": False, "prefix_ok": False, "pending": False,
@@ -788,7 +861,7 @@ def test_h4_2_b_desk_429_zero_work_pathless_attaches_pass_strict(source, tmp_pat
     # Live Desk-429 exact multi-gen shape: gen 1 pathful prefix_ok=False + gen 2 pathless prefix_ok=False + gen 3 observed.
     t3 = tmp_path / "t_live_desk429.jsonl"
     t3.write_text(json.dumps(row(step=1)) + "\n")
-    _seed_host(db, "live-429", "nat-live-429", t3, gen=None, receipt_gen=1, native_gen=1)
+    _seed_host(db, "live-429", "nat-live-429", t3, gen=None, receipt_gen=1)
     put(db, "receipt", "r-2", {"generation": 2, "write_intent": True, "status": "uncertain"}, host="live-429")
     put(db, "source", "1", {
         "ok": False, "prefix_ok": False, "pending": False, "generation": 1,
@@ -815,7 +888,7 @@ def test_h4_2_c_superseded_continuity_lost_on_submitted_generation_raises(source
     t = tmp_path / "t_q4.jsonl"
     t.write_text(json.dumps(row(step=1)) + "\n")
     # Gen 1 observed -> gen 2 submitted input + continuity_lost=True (zero missing native rows) -> gen 3 resumed & observed.
-    _seed_host(db, "q4-host", "nat-q4", t, gen=1, receipt_gen=1, native_gen=1)
+    _seed_host(db, "q4-host", "nat-q4", t, gen=1, receipt_gen=1)
     put(db, "execution", "", {
         "native_session_id": "nat-q4", "generation": 3, "native_tier": {"name": "Google AI Ultra"},
     }, host="q4-host")
@@ -838,7 +911,7 @@ def test_h4_2_c_intermediate_continuity_lost_breaks_later_observed_witness(sourc
     t = tmp_path / "t_q4_mid.jsonl"
     t.write_text(json.dumps(row(step=1)) + "\n")
     # Gen 2 submitted input (awaiting_hook) -> gen 3 continuity_lost=True -> gen 4 observed: gen 4 cannot witness gen 2.
-    _seed_host(db, "q4-mid", "nat-q4-mid", t, gen=1, receipt_gen=1, native_gen=1)
+    _seed_host(db, "q4-mid", "nat-q4-mid", t, gen=1, receipt_gen=1)
     put(db, "receipt", "r-2", {"generation": 2, "write_intent": True, "status": "uncertain"}, host="q4-mid")
     put(db, "source", "2", _legal_awaiting_attach(generation=2, native="nat-q4-mid", prior_gen=1), host="q4-mid")
     put(db, "source", "3", {
@@ -852,24 +925,12 @@ def test_h4_2_c_intermediate_continuity_lost_breaks_later_observed_witness(sourc
         neon.read_calls(neon.HOST_DB, {})
 
 
-def test_h4_2_c_legacy_gen_none_receipt_fails_when_any_generation_lost_continuity(source):
-    db, transcript, _ = source
-    # Fixture receipt has no generation (gen is None); adding continuity_lost on gen 2 must fail closed.
-    put(db, "source", "2", {
-        "ok": False, "prefix_ok": False, "pending": False, "continuity_lost": True,
-        "generation": 2, "offset": 0, "last_step": -1, "native_session_id": NATIVE,
-        "reason": "native transcript file was replaced before attach",
-    })
-    with pytest.raises(neon.api.ProviderError, match="continuity was lost"):
-        neon.read_calls(neon.HOST_DB, {})
-
-
 # (d) Submitted generation with awaiting_hook and no later g' >= 2 observed raises ProviderError.
 def test_h4_2_d_submitted_awaiting_hook_without_later_observed_raises(source, tmp_path):
     db, _, _ = source
     t = tmp_path / "t_d.jsonl"
     t.write_text(json.dumps(row(step=1)) + "\n")
-    _seed_host(db, "host-d", "nat-d", t, gen=1, receipt_gen=1, native_gen=1)
+    _seed_host(db, "host-d", "nat-d", t, gen=1, receipt_gen=1)
     put(db, "receipt", "r-2", {"generation": 2, "write_intent": True, "status": "accepted"}, host="host-d")
     put(db, "source", "2", _legal_awaiting_attach(generation=2, native="nat-d", prior_gen=1), host="host-d")
 
@@ -882,7 +943,7 @@ def test_h4_2_d_not_admitted_receipt_with_awaiting_hook_is_not_submitted(source,
     db, _, _ = source
     t = tmp_path / "t_d_not_adm.jsonl"
     t.write_text(json.dumps(row(step=1)) + "\n")
-    _seed_host(db, "host-d-na", "nat-d-na", t, gen=1, receipt_gen=1, native_gen=1)
+    _seed_host(db, "host-d-na", "nat-d-na", t, gen=1, receipt_gen=1)
     put(db, "receipt", "r-2", {"generation": 2, "write_intent": True, "status": "not admitted"}, host="host-d-na")
     put(db, "source", "2", _legal_awaiting_attach(generation=2, native="nat-d-na", prior_gen=1), host="host-d-na")
 
@@ -896,7 +957,7 @@ def test_h4_2_e_submitted_transient_unavailable_covered_by_later_observed_passes
     db, _, _ = source
     t = tmp_path / f"t_e_{pathful}.jsonl"
     t.write_text(json.dumps(row(step=1)) + "\n")
-    _seed_host(db, "host-e", "nat-e", t, gen=1, receipt_gen=1, native_gen=1)
+    _seed_host(db, "host-e", "nat-e", t, gen=1, receipt_gen=1)
     put(db, "receipt", "r-2", {"generation": 2, "write_intent": True, "status": "responded"}, host="host-e")
     unav = {
         "ok": False, "prefix_ok": False, "pending": False, "continuity_lost": False,
@@ -963,15 +1024,6 @@ def at_level(level, **changes):
     return row(**changes) | {"model": f"gemini-4-neon-{level}"}
 
 
-def _retain(db, invocation, key):
-    """One retained host invocation row that corroborates a transcript row."""
-    put(db, "native", key, {
-        "native_session_id": NATIVE, "normalized": {k: invocation[k] for k in
-                                                    ("type", "source", "step_index", "model")},
-        **{k: invocation[k] for k in ("status", "created_at", "input_tokens",
-                                      "cache_read_tokens", "output_tokens")}})
-
-
 @pytest.mark.parametrize("status", ["DONE", "ERROR"])
 @pytest.mark.parametrize("level", ACTIVE_EFFORTS)
 def test_every_active_neon_effort_level_is_a_known_model_priced_like_the_rest(level, status):
@@ -1015,9 +1067,7 @@ def test_high_effort_manager_invocations_are_priced_by_the_strict_pooled_meter(s
     invocations = [at_level("high", at=NOW - 600),
                    at_level("high", step=2, at=NOW - 300, fresh=2_000, cached=30_000, output=1_500)]
     transcript.write_text("".join(json.dumps(invocation) + "\n" for invocation in invocations))
-    db.execute("DELETE FROM agy_records WHERE kind='native'")
-    for index, invocation in enumerate(invocations):
-        _retain(db, invocation, f"1:{index}:100:hash")
+    put(db, "source", "1", source_body(transcript))
     reading = read(source)
     assert reading["ok"] and reading["estimated"], reading.get("error")
     data = reading["provider_data"]
@@ -1035,8 +1085,7 @@ def test_one_pooled_history_prices_a_high_effort_manager_beside_an_xhigh_worker(
     put(db, "execution", "", {"native_session_id": "native-manager", "native_tier": {"name": "Google AI Ultra"},
                               "model": "gemini-4-neon", "effort": "high", "agent": "manager"}, host="manager-high")
     put(db, "receipt", "input", {"write_intent": True, "status": "responded"}, host="manager-high")
-    put(db, "source", "1", {"generation": 1, "native_session_id": "native-manager", "path": str(transcript)},
-        host="manager-high")
+    put(db, "source", "1", source_body(transcript, native="native-manager"), host="manager-high")
     reading = read(source)
     assert reading["ok"], reading.get("error")
     assert reading["provider_data"]["totals"]["weekly"]["calls"] == 2

@@ -78,8 +78,8 @@ class CountingDb:
 
 @pytest.mark.parametrize('kind, key', [('execution', ''), ('receipt', 'message one'), ('result', 'result one')])
 def test_unchanged_put_writes_nothing(tmp_path, kind, key):
-    """N6: an equal JSON text commits nothing, advances no version and syncs nothing; a changed one still writes once
-    and advances both versions, as today. Equality is the stored JSON text, not a normalized form."""
+    """N6: an equal typed control body commits nothing, advances no version and syncs nothing; a changed one still
+    writes once and advances both versions. Equality is the canonical public text of the typed row."""
     store = Store(tmp_path / 'store')
     real = store.db
     try:
@@ -95,13 +95,14 @@ def test_unchanged_put_writes_nothing(tmp_path, kind, key):
             row = real.execute('SELECT version, updated_at, program, socket, parent FROM agy_versions '
                                'WHERE host_uuid=?', (sid,)).fetchone()
             head = real.execute("SELECT value FROM agy_meta WHERE key='version'").fetchone()[0]
-            stored = real.execute('SELECT rowid, body FROM agy_records WHERE kind=? AND host_uuid=? AND record_key=?',
-                                  (kind, sid, key)).fetchone()
+            stored = store.agy_get(kind, sid, key)
             return int(head), row, stored, store.commit_seq
 
         before = facts()
+        double.statements.clear()
         store.agy_put(kind, sid, json.loads(json.dumps(body)), key)  # an equal body, as a fresh object
-        assert double.statements == ['SELECT body FROM agy_records WHERE kind=? AND host_uuid=? AND record_key=?']
+        assert double.statements and all(sql.lstrip().split()[0] in ('SELECT', 'PRAGMA')
+                                         for sql in double.statements)
         assert double.commits == 0 and syncs == [] and not real.in_transaction
         assert facts() == before
 
@@ -109,7 +110,8 @@ def test_unchanged_put_writes_nothing(tmp_path, kind, key):
         double.statements.clear()
         with store.batch():
             store.agy_put(kind, sid, json.loads(json.dumps(body)), key)
-        assert [sql.split()[0] for sql in double.statements] == ['SELECT']
+        # Non-execution puts also read the typed execution's generation; neither lookup writes.
+        assert [sql.split()[0] for sql in double.statements] == ['SELECT'] * (1 if kind == 'execution' else 2)
         commits = double.commits
         assert facts()[:3] == before[:3]
 
@@ -118,13 +120,13 @@ def test_unchanged_put_writes_nothing(tmp_path, kind, key):
         double.statements.clear()
         store.agy_put(kind, sid, changed, key)
         assert double.commits == commits + 1 and syncs[-1] is True  # part 1 R5: deferred, the group round's
-        assert sum(sql.startswith('INSERT OR REPLACE INTO agy_records') for sql in double.statements) == 1
+        assert sum(sql.startswith('INSERT OR REPLACE INTO agy_') for sql in double.statements) == 1
         head, row, stored, _ = facts()
-        assert head == before[0] + 1 and row[0] == head and json.loads(stored[1]) == changed
+        assert head == before[0] + 1 and row[0] == head and stored.get('changed') is True
 
-        # JSON text, not a normalized comparison: the same content in another key order is a write.
+        # The canonical public text is order-independent: the same content in another key order is a no-op.
         store.agy_put(kind, sid, dict(reversed(list(changed.items()))), key)
-        assert double.commits == commits + 2 and facts()[0] == before[0] + 2
+        assert double.commits == commits + 1 and facts()[0] == before[0] + 1
     finally:
         store.db = real
         real.close()
