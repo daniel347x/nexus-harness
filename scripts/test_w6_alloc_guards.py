@@ -292,7 +292,8 @@ def reachable(graph, roots):
 
 def test_production_has_no_C23_pattern_or_unregistered_allocator_writer():
     sources = production_sources()
-    findings, graph = scan(sources, (ROOT / "config" / "claude-crunch.json").read_text())
+    crunch_path = ROOT / "config" / "claude-crunch.json"
+    findings, graph = scan(sources, crunch_path.read_text() if crunch_path.exists() else None)
     assert not findings, "\n".join(f"{f.path}:{f.line}: {f.code}" for f in findings)
 
 

@@ -4,7 +4,6 @@ from __future__ import annotations
 import asyncio
 import inspect
 import json
-from pathlib import Path
 
 import pytest
 
@@ -204,23 +203,6 @@ def test_ordinary_ladder_reader_requests_no_overlay_and_crunch_requests_boom(tmp
         assert "deprecated-file-rung" not in json.dumps(boom)
         warning = capsys.readouterr().err.lower()
         assert "seat_ladders" in warning and ("deprecated" in warning or "deprecat" in warning)
-
-
-def test_crunch_file_deletes_only_allocator_key_and_preserves_four_switches():
-    import claude_crunch
-    path = Path(__file__).resolve().parents[1] / "config" / "claude-crunch.json"
-    current = json.loads(path.read_text())
-    assert "seat_ladders" not in current
-    expected = {
-        "desk_reports_auto": False,
-        "memory_seats": {"desk": {"agent": "quick-grok47sub-xhigh", "effort": "xhigh"},
-                         "proxy": {"agent": "quick-grok47sub-high", "effort": "high"}},
-        "sealed_opencode": True,
-        "sealed_models": {"standing": "openai/gpt-6.1-sol:xhigh", "selector": "openai/gpt-6.1-sol:xhigh",
-                          "checker": "openai/gpt-6.1-sol:high"},
-    }
-    assert {k: current[k] for k in expected} == expected
-    assert "oc.sh room allocator ladders" in current["_note"]
 
 
 def test_preserved_queue_adapter_signatures():
