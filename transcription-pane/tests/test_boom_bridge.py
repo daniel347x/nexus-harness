@@ -282,6 +282,34 @@ def test_route_answers_503_with_retry_after_before_the_cutover(pane, engine):
     assert pane.boom.runner.calls == [] and engine.store.db.total_changes == before
 
 
+@pytest.mark.parametrize("scope", ["all", "prog.boom"])
+@pytest.mark.parametrize("mode", ["program", "questions", "answer", "operation", "rebuild", "ask"])
+def test_real_http_route_preserves_healthy_boom_and_refuses_stale_floors(pane, engine, monkeypatch, scope, mode):
+    """Use the production Hub, Bridge and HTTP handler, with populated state before and after a breaking floor."""
+    from test_w5_b6_fence import _domain_audit, _reader_floor
+    standing, question = '1' * 32, '2' * 32
+    claim(engine, standing, operation_id='wrapper-rebuild')
+    publish(engine, standing)
+    hint = 'Which evidence remains available?'
+    claim(engine, question, operation_id='wrapper-ask', is_standing=False, mode='tools',
+          hint=hint, record_id=question)
+    store_question(engine, run=question, question=hint)
+    publish(engine, question, 'The complete stored question answer.', record_id=question)
+    fields = ({'run': question} if mode == 'answer' else
+              {'operationId': 'wrapper-ask', 'question': hint} if mode == 'ask' else
+              {'operationId': 'wrapper-rebuild'} if mode in ('operation', 'rebuild') else {})
+    with monkeypatch.context() as healthy:
+        reads, _ = _domain_audit(healthy, deny=False)
+        code, _, payload = request(pane, body(mode, **fields))
+        assert code == (202 if mode in ('rebuild', 'ask') else 200), payload
+        assert payload['status'] == 'ok' and reads
+    _reader_floor(engine.store, scope)
+    reads, _ = _domain_audit(monkeypatch, deny=True)
+    code, _, payload = request(pane, body(mode, **fields))
+    assert code == 503 and payload['code'] == 'store_unavailable', payload
+    assert payload['status'] == 'error' and reads == [] and pane.boom.runner.calls == []
+
+
 # ---------------------------------------------------------------------------------------------- the in-process reads
 
 def test_program_reads_the_standing_account_without_a_child(engine):

@@ -259,6 +259,7 @@ def wrapper_boom(tmp_path, monkeypatch):
     handle, program = "[ap:ROOMB6]", "12345678-1234-4234-8234-123456789abc"
     clock = lambda: 1800000000.0
     with Store.open(path) as writer:
+        ProgRecords.ensure(writer)
         prog = ProgRecords(writer)
         prog.mark_migrated(at=clock())
         prog.mark_engine_typed_migrated(at=clock())
@@ -435,8 +436,8 @@ def wrapper_allocator(tmp_path, monkeypatch):
         allocator = Allocator(writer)
         Mail(writer)
         with writer.write("msg") as tx:
-            tx.execute("INSERT OR REPLACE INTO msg_counters(key,value,text_value) "
-                       "VALUES ('cutover_state',1,'live')")
+            tx.execute("INSERT OR REPLACE INTO msg_counters(key,value,text_value,updated_at) "
+                       "VALUES ('cutover_state',1,'live',?)", (now,))
         allocator.create_queue_entry(queue_key=handle, program=handle, words="The real queue row", now=now)
         allocator.create_hold(hold_id="hold-fixture", queue_key=handle, program=handle, owner_kind="dan",
                               held_at=now, release_kind="manual", reason_text="The real active hold", now=now)
