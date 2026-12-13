@@ -540,11 +540,14 @@ def agy_inventory(*, cut_ms: float | None = None, programs=(), live_only: bool =
 def session_status(window: Window, sid: str) -> str | None:
     """One session's current token from Room's own window data (room_inventory's paged read), or None (UNKNOWN) when
     Room does not hold it. Room's running page alone is never a not-running proof — it omits unknown, closed and gone
-    sessions alike — so nothing here infers idle from absence, and no backend's busy list is read."""
+    sessions alike — so nothing here infers idle from absence, and no backend's busy list is read.
+    Room's explicit unknown token is the nullable presenter field; optional native metadata failures never erase
+    a known canonical token."""
     room = getattr(window, "room", None) or {}
     if not room.get("ok"):
         return None
-    return (room.get("tokens") or {}).get(sid)
+    token = (room.get("tokens") or {}).get(sid)
+    return None if token == "unknown" else token
 
 
 def display_status(window: Window) -> dict:
