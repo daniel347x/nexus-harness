@@ -7,7 +7,8 @@ import pytest
 SCRIPTS = Path(__file__).resolve().parent
 FILES = ("engine/store.py", "engine/meta/closes.py", "session_card.py", "oc_receipt.py", "oc_preflight.py",
          "oc_allocator_demand.py", "oc_allocator_plan.py", "allocator_stability/oracle.py",
-          "oc_allocator_loop.py", "oc_allocator_price.py", "oc.sh", "oc_seat.sh", "restart_oc_server.sh")
+         "oc_allocator_loop.py", "oc_allocator_price.py", "oc.sh", "oc_seat.sh", "restart_oc_server.sh",
+         "prompt_composer.py", "agent_catalog.py", "run_tests.sh")
 CALLERS = ("oc_running.py", "oc_running_accounts.py", "oc_peek.py", "engine/switchboard/admission.py",
            "stallwatch/wake.sh")
 
@@ -117,12 +118,23 @@ def violations(sources):
             errors.append(f"packed allocator shim in {path}")
     if "VARIANTS =" in sources["oc_preflight.py"]:
         errors.append("local effort registry")
+    if "model_catalog.canonical_efforts()" not in body(sources["oc_preflight.py"], "thinking_level_check"):
+        errors.append("preflight bypasses the model effort registry")
+    render = body(sources["agent_catalog.py"], "render_opencode_agent_md")
+    profiles = body(sources["prompt_composer.py"], "check_all_profiles")
+    if "prompt_composer.LEAK_RE.search(body)" not in render or "LEAK_RE.search(" not in profiles:
+        errors.append("prompt marker checks do not share one owner")
     receipt = body(sources["oc_receipt.py"], "_env_receipt_file")
     if not all(token in receipt for token in ("OC_RECEIPT_PID", "str(os.getpid())", "return None")):
         errors.append("receipt process ownership missing")
     for path in ("oc.sh", "oc_seat.sh", "restart_oc_server.sh"):
         if 'OC_RECEIPT_PID="$$"' not in sources[path] or "unset OC_RECEIPT_FILE OC_RECEIPT_PID" not in sources[path]:
             errors.append(f"launcher receipt custody missing in {path}")
+    if 'export OC_RECEIPT_PID="$BASHPID"' not in sources["oc.sh"]:
+        errors.append("non-exec launcher receipt owner missing")
+    if not all(token in sources["run_tests.sh"] for token in (
+            "export OC_TEST_ISOLATION=1", 'export OC_ENGINE_DIR="$run/engine-isolated"')):
+        errors.append("test runner private store isolation missing")
     return errors
 
 
@@ -182,9 +194,21 @@ def test_all_five_allocator_guards_reject_the_actual_packed_get(path):
     ("oc_allocator_price.py", 'multipliers.get(key)', 'multipliers.get(str(key).rpartition("|")[0])',
      "packed allocator shim in oc_allocator_price.py"),
     ("oc_preflight.py", "import model_catalog", 'import model_catalog\nVARIANTS = ("high",)', "local effort registry"),
+    ("oc_preflight.py", "model_catalog.canonical_efforts()", '("high",)',
+     "preflight bypasses the model effort registry"),
+    ("agent_catalog.py", "prompt_composer.LEAK_RE.search(body)", "local_marker_search(body)",
+     "prompt marker checks do not share one owner"),
+    ("prompt_composer.py", 'LEAK_RE.search(result["text"])', 'local_marker_search(result["text"])',
+     "prompt marker checks do not share one owner"),
     ("oc_receipt.py", "str(os.getpid())", '"inherited"', "receipt process ownership missing"),
     ("oc.sh", "unset OC_RECEIPT_FILE OC_RECEIPT_PID", "unset OC_RECEIPT_FILE",
      "launcher receipt custody missing in oc.sh"),
+    ("oc.sh", 'export OC_RECEIPT_PID="$BASHPID"', 'export OC_RECEIPT_PID="$$"',
+     "non-exec launcher receipt owner missing"),
+    ("run_tests.sh", "export OC_TEST_ISOLATION=1", "unset OC_TEST_ISOLATION",
+     "test runner private store isolation missing"),
+    ("run_tests.sh", 'export OC_ENGINE_DIR="$run/engine-isolated"', "unset OC_ENGINE_DIR",
+     "test runner private store isolation missing"),
 ])
 def test_core_guard_detects_planted_violations(path, old, new, expected):
     sources = {p: (SCRIPTS / p).read_text() for p in FILES}

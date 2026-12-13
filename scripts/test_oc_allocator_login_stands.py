@@ -15,7 +15,7 @@ from test_oc_allocator_loop import (
 
 def stand_problem(f, *, debt=0, paused=False):
     state, _ = login_fixture(f, "claude")
-    saved = state["programs"]["[ap:EXAMPLE]"]
+    saved = state["programs"]["[ap:EXAMPL]"]
     saved.update(logins={"claude": "personal"}, running_accounts=["claude:personal"],
                  credit_hours={"claude:personal/weekly": debt})
     if paused:
@@ -65,7 +65,7 @@ def test_stand_compares_actual_lines_and_names_each_loss(fixture, monkeypatch, h
     assert stand["forced"] == (held_lines < 2)
     assert stand["held"] == (held_lines == 2)
     assert answer["programs"][0]["logins"]["claude"] == ("third" if held_lines < 2 else "personal")
-    assert fresh["[ap:EXAMPLE]"] == answer["programs"][0]["logins"]
+    assert fresh["[ap:EXAMPL]"] == answer["programs"][0]["logins"]
     if held_lines < 2:
         assert pr["programs"][0]["words"] in stand["why"]
         assert f"{held_lines} instead of 2 lines" in stand["why"]
@@ -114,7 +114,7 @@ def test_stand_checks_native_account_cells_beyond_the_summary_login(fixture, mon
         held = "claude:third" in candidate["programs"][0]["rule"]["hard"]
         calls.append(held)
         answer = solved(candidate, "personal")
-        cells = answer["solver"]["forecasts"]["[ap:EXAMPLE]"][0]["seat_hours"]["implementers"]
+        cells = answer["solver"]["forecasts"]["[ap:EXAMPL]"][0]["seat_hours"]["implementers"]
         if not held:
             cells[("seat", "claude:third")] = 1
         return answer
@@ -196,12 +196,12 @@ def test_stand_compares_each_program_not_the_total(fixture):
     pr, _ = stand_problem(fixture)
     second = {**pr["programs"][0], "key": "second", "words": "Second program"}
     pr["programs"].append(second)
-    unheld = {"programs": [{"key": "[ap:EXAMPLE]", "state": "running", "lines": 2},
+    unheld = {"programs": [{"key": "[ap:EXAMPL]", "state": "running", "lines": 2},
                             {"key": "second", "state": "running", "lines": 1}]}
-    held = {"programs": [{"key": "[ap:EXAMPLE]", "state": "running", "lines": 1},
+    held = {"programs": [{"key": "[ap:EXAMPL]", "state": "running", "lines": 1},
                           {"key": "second", "state": "running", "lines": 2}]}
     losses = loop._login_stand_losses(pr, held, unheld)
-    assert [r["key"] for r in losses] == ["[ap:EXAMPLE]"]
+    assert [r["key"] for r in losses] == ["[ap:EXAMPL]"]
     assert losses[0]["lines_lost"] == 1
 
 
@@ -214,11 +214,11 @@ def test_stand_preview_never_forces_a_real_login(fixture):
 def test_stand_native_partial_period_counterexample_does_not_force(fixture, monkeypatch):
     data = json.loads((Path(__file__).parent / "fixtures/allocator/loop/stand-partial-period.json").read_text())
     state, _ = login_fixture(fixture, "claude")
-    saved = state["programs"]["[ap:EXAMPLE]"]
+    saved = state["programs"]["[ap:EXAMPL]"]
     saved.update(logins={"claude": "personal"}, running_accounts=["claude:personal"])
     state["login_stands"] = {"claude": {
         "selected": "personal", "since": fixture["now"] - data["stand_age_seconds"]}}
-    cells = fixture["prices"]["programs"]["[ap:EXAMPLE]"]["prices"][("claude-opus-5-5@xhigh", "implementers")]
+    cells = fixture["prices"]["programs"]["[ap:EXAMPL]"]["prices"][("claude-opus-5-5@xhigh", "implementers")]
     for label in ("personal", "third"):
         rate = data[f"{label}_points_per_seat_hour"]
         cells[f"claude:{label}/weekly"].update(mean=rate, p90=rate)
@@ -246,17 +246,17 @@ def test_stand_native_partial_period_counterexample_does_not_force(fixture, monk
         row = result["programs"][0]
         assert row["state"] == "running" and row["lines"] == data["line_cap"] and not row["wait"]
         assert row["logins"]["claude"] == label
-    assert held["solver"]["forecasts"]["[ap:EXAMPLE]"][0]["primary_hours"] == pytest.approx(
+    assert held["solver"]["forecasts"]["[ap:EXAMPL]"][0]["primary_hours"] == pytest.approx(
         data["held_primary_hours"])
-    assert unheld["solver"]["forecasts"]["[ap:EXAMPLE]"][0]["primary_hours"] == pytest.approx(
+    assert unheld["solver"]["forecasts"]["[ap:EXAMPL]"][0]["primary_hours"] == pytest.approx(
         data["unheld_primary_hours"])
     assert answer["programs"][0]["logins"]["claude"] == "personal"
-    assert fresh["[ap:EXAMPLE]"]["claude"] == "personal"
+    assert fresh["[ap:EXAMPL]"]["claude"] == "personal"
     assert stand["comparison"]["losses"] == []
 
 
 @pytest.mark.parametrize("cause", ["bucket", "hard cap", "paced line"])
-def test_stand_real_move_names_lost_lines_and_rearms(fixture, monkeypatch, tmp_path, cause):
+def test_stand_real_move_names_lost_lines_and_rearms(fixture, monkeypatch, tmp_path, cause, isolated):
     pr, state = stand_problem(fixture, debt=-24 if cause == "bucket" else 0, paused=True)
     if cause != "bucket":
         # Rebuild native rules, just as a look does, with the captured limit.
@@ -290,9 +290,14 @@ def test_stand_real_move_names_lost_lines_and_rearms(fixture, monkeypatch, tmp_p
     monkeypatch.setattr(loop, "_launch", switched)
     record = {"look": pr["now"], "actions": [], "allocation": answer}
     answer["mode"] = "acting"
-    loop.perform_login_switches(record, tmp_path / "look.json", pr,
-                                {"claude_default_for_new_work": "personal"},
-                                state, [], {}, fresh, set())
+    from engine.alloc import Allocator
+    from engine.store import Store
+    with Store.open() as store:
+        loop.perform_login_switches(
+            record, tmp_path / "look.json", pr,
+            {"claude_default_for_new_work": "personal"},
+            state, [], {}, fresh, set(), write=Allocator(store), look_id="look:fixture",
+            next_slot=lambda: 0, now=pr["now"])
     assert len(calls) == 1
     assert state["login_stands"]["claude"] == {"selected": "third", "since": pr["now"]}
     assert stand["why"] in record["actions"][0]["why"]

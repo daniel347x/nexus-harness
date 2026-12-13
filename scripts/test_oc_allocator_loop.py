@@ -84,14 +84,19 @@ def new_state(**extra):
 
 
 def seeded(f, *, running=False):
-    """A saved program state; a running one is observed by this look, never only declared by its state."""
+    """A saved program state; a running one is observed by this look, never only declared by its state.
+
+    The key comes from the fixture's own first program, so a caller that loads the raw
+    ``[ap:EXAMPLE]`` fixture and one that uses the renamed ``[ap:EXAMPL]`` fixture share this seed.
+    """
+    key = f["programs"]["programs"][0]["key"]
     state = new_state()
-    state["programs"]["[ap:EXAMPL]"] = {
+    state["programs"][key] = {
         "state": "running" if running else "queued", "lines": 1 if running else 0,
         "seats": {}, "audit_level": "standard", "since": f["now"] - 86400}
     state["pools"] = {w["account"]: {"unfilled_looks": 1} for w in f["windows"]}
     if running:
-        observing(f, "[ap:EXAMPL]")
+        observing(f, key)
     return state
 
 
@@ -301,11 +306,12 @@ def test_fix21_unqueued_records_stay_outside_actions_and_problem(fixture, tmp_pa
 
 
 def duplicate_program(f, key="[ap:SECOND]", place=2):
-    p = copy.deepcopy(f["programs"]["programs"][0])
+    source = f["programs"]["programs"][0]
+    p = copy.deepcopy(source)
     p.update(key=key, program=key, words="second queue entry", queue_place=place)
     p["start"][1] = key
     f["programs"]["programs"].append(p)
-    f["prices"]["programs"][key] = copy.deepcopy(f["prices"]["programs"]["[ap:EXAMPL]"])
+    f["prices"]["programs"][key] = copy.deepcopy(f["prices"]["programs"][source["key"]])
     return p
 
 
@@ -2314,8 +2320,10 @@ def command_result(data=None, *, code=0, stdout=None, timed_out=False):
 
 
 def manager_result():
+    """One Manager steer reply; the sid is a canonical Claude session id, as the shared codec requires."""
     return command_result(stdout=(
-        "sid: cc-manager\n----------\nSeat allocator writes: notice\n----------\n"
+        "sid: cc-11111111-1111-4111-8111-111111111111\n----------\n"
+        "Seat allocator writes: notice\n----------\n"
         "✅ delivered: Claude received message msg_login_notice\n"), code=0)
 
 
@@ -4761,8 +4769,7 @@ def test_crash_recovers_quick_root_from_receipt_without_another_birth(fixture, t
     key = "queue:" + loop.digest({"words": p["words"], "start": p["start"]})
     p["key"] = key
     fixture["prices"]["programs"][key] = fixture["prices"]["programs"].pop("[ap:EXAMPL]")
-    state = seeded(fixture)
-    state["programs"] = {key: state["programs"].pop("[ap:EXAMPL]")}
+    state = seeded(fixture)   # seeded reads the fixture's own (now queue-keyed) program
     state.update(mode="acting", acting_on=["*"])
     calls = []
     import oc_receipt
@@ -5012,7 +5019,9 @@ def test_read_live_refuses_when_the_engine_cannot_observe(fixture, monkeypatch):
     monkeypatch.setattr(loop, "read_json", lambda path: copy.deepcopy(fixture[str(path)]))
     args = types.SimpleNamespace(now=fixture["now"], statements=None, programs="programs", prices="prices",
                                  usage=None, windows="windows", running=None)
-    with pytest.raises(ValueError, match="refuses to act on an unknown fleet"):
+    # This store has no Meta migration, so the refusal names the unreadable programs;
+    # an absent index is refused by the same clause with its own sentence.
+    with pytest.raises(ValueError, match="the engine cannot"):
         loop.read_live(args, {})
 
 

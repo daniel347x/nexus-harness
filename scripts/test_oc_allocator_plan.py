@@ -17,7 +17,7 @@ import oc_allocator_compile as compiler
 import oc_allocator_loop as loop
 import oc_allocator_plan as plan
 import oc_allocator_price as price
-from allocator_stability.frozen import dump, load as load_json
+from allocator_stability.frozen import load as load_json
 
 
 HAS_HIGHS = importlib.util.find_spec("highspy") is not None
@@ -270,7 +270,7 @@ def test_same_problem_same_bytes_and_input_unchanged():
 @solver
 def test_shared_pool_both_queue_orders():
     import test_oc_allocator_loop as loop_tests
-    fixture = json.loads(loop_tests.FIXTURE.read_text())
+    fixture = loop_tests.typed_prices(json.loads(loop_tests.FIXTURE.read_text()))
     for deepseek_first in (False, True):
         p = loop_tests.shared_pool_fixture(copy.deepcopy(fixture), deepseek_first)
         # G1's hand-written pool fixture predates G2's mandatory rating field.
@@ -1164,7 +1164,7 @@ def test_ruling1_six_hour_line_owns_solver_extras_start_and_pool_state(projectio
 def solver_ruling2_problem(*, used=91, scope="model:Fable", current_fable=False, replacement=True):
     """Reuse the loop's own canonical/display model and product-scope facts."""
     import test_oc_allocator_loop as loop_tests
-    fixture = json.loads(loop_tests.FIXTURE.read_text())
+    fixture = loop_tests.typed_prices(json.loads(loop_tests.FIXTURE.read_text()))
     compiled, state, seats = loop_tests.ruling2_fixture(fixture, used=used, scope=scope)
     saved = state["programs"][compiled["key"]]
     if current_fable:
@@ -1281,7 +1281,7 @@ def test_ruling4_stale_forecast_never_closes_current_extras_or_earns_expiry():
 def solver_ruling5_problem(*, queued=False, mixed=True):
     """The loop's own mixed-look fixture, already marked as perform_look does."""
     import test_oc_allocator_loop as loop_tests
-    fixture = json.loads(loop_tests.FIXTURE.read_text())
+    fixture = loop_tests.typed_prices(json.loads(loop_tests.FIXTURE.read_text()))
     state = loop_tests.ruling5_fixture(fixture, queued=queued)
     pr, _ = loop_tests.problem(fixture, state)
     for p in pr["programs"]:
@@ -1405,9 +1405,10 @@ def test_integration4_solver_wait_records_its_reading_and_sentence_target(withdr
         assert "old GLM seat is not admitted" in row["why"]
         assert row["wait"]["reason"] == "seat_not_admitted"
     import oc_allocator_cockpit as cockpit
+    import test_oc_allocator_loop as loop_tests
     monkeypatch.setenv("OC_ALLOCATOR_STATE", str(tmp_path))
-    (tmp_path / "state.json").write_text(json.dumps({"last_allocation": "look.json"}))
-    dump(tmp_path / "look.json", {"allocation": answer, "problem": pr})
+    # The cockpit reads the committed look through Room alone.
+    loop_tests.save_look(tmp_path, {"allocation": answer, "problem": pr})
     screen = cockpit.render(answer, loop.initial_state(), {"programs": pr["programs"]})
     assert "weekly room to reset" in screen and "has room" not in screen
     assert cockpit.main(["why", p["key"]]) == 0

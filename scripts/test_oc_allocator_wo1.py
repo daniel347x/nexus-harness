@@ -242,6 +242,8 @@ def test_wo1_funded_stand_does_not_redecide_a_dormant_role_choice():
 
 
 def test_wo1_indexed_audit_transition_starts_stand_at_the_change(tmp_path):
+    from engine.alloc import Allocator
+    from engine.store import Store
     pr = running_choice(work=3)
     before = copy.deepcopy(pr["programs"][0]["current"])
     standard = loop.allocation_fields(before)
@@ -250,13 +252,33 @@ def test_wo1_indexed_audit_transition_starts_stand_at_the_change(tmp_path):
         "kind": "steer", "id": f"action-{i}", "key": "example", "at": NOW + i,
         "attempted": True, "after": copy.deepcopy(after), "wait": None}
         for i, after in enumerate((standard, thorough, thorough))]
-    for i, action in enumerate(actions):
-        loop.atomic_json(tmp_path / "looks" / f"look-{i}.json", {"actions": [action]})
+    # Recovery now reads the engine store: one steer actuation per action, each joined
+    # to the directive whose after-allocation its replay carries.
+    with Store.open() as store:
+        writer = Allocator(store)
+        for i, after in enumerate((standard, thorough, thorough)):
+            directive = f"directive-{i}"
+            with store.write("alloc") as tx:
+                tx.execute(
+                    "INSERT INTO alloc_directives (directive_id,payload_sha256,look_id,program,verb,"
+                    "disposition,has_lines,lines,has_audit_level,audit_level,why,created_at,created_by) "
+                    "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                    (directive, "a" * 64, f"look-{i}", "[ap:EXAMPL]", "run", "superseded",
+                     1, int(after["lines"]), 1, after["audit_level"], "fixture", NOW + i, "fixture"))
+            writer.record_actuation(
+                actuation_id=f"action-{i}", look_id=f"look-{i}", slot=i, kind="steer",
+                subject="example", mode="live", submission_state="failed",
+                application_state="policy_committed", line_changed=0,
+                seat_changed=1 if i == 1 else 0, now=NOW + i)
+            with store.write("alloc") as tx:
+                tx.execute("UPDATE alloc_actuations SET directive_id=? WHERE actuation_id=?",
+                           (directive, f"action-{i}"))
+        history = loop.attempted_actions(tmp_path, allocator=writer)
     state = loop.initial_state()
     state["programs"] = {"example": copy.deepcopy(before)}
     expected = copy.deepcopy(state)
     loop.reconcile_actions(expected, actions)
-    loop.reconcile_actions(state, loop.attempted_actions(tmp_path))
+    loop.reconcile_actions(state, history)
     assert state == expected
     assert state["programs"]["example"]["since"] == NOW + 1
     assert state["programs"]["example"]["last_steer_at"] == NOW + 2

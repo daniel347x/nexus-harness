@@ -24,7 +24,10 @@ from test_oc_allocator_loop import fixture, isolated, seeded, typed_prices
 
 
 DATA = Path(__file__).parent / "fixtures/allocator/demand/a2"
-KEY = "[ap:EXAMPLE]"
+KEY = "[ap:EXAMPL]"
+# Captured before the loop's autouse fixture replaces loop.subprocess.Popen with its
+# fake launcher: this one read of a pinned Git tree is fixture input, not allocator actuation.
+_REAL_POPEN = subprocess.Popen
 
 
 def block():
@@ -113,9 +116,10 @@ def test_f4_no_section_keeps_clean_base_bytes_and_input_hash(fixture):
     state["programs"][KEY] = {"state": "queued", "lines": 0, "seats": {},
                                "audit_level": "standard", "since": fixture["now"] - 86400}
     pr = build(fixture, state)
-    # Recaptured for the one typed-key codec; the figures are unchanged, only the
-    # typed price-key serialization differs from the pre-codec packed text.
-    assert loop.digest(pr) == "054b1586e04e2a3c8c59ead13f4f8191537407445995cf41904cd13b0f280595"
+    # Recaptured for the one typed-key codec and the fixture's own [ap:EXAMPL] key:
+    # the figures are unchanged, only the typed price-key serialization differs from
+    # the pre-codec packed text and the saved state now applies to this program.
+    assert loop.digest(pr) == "64e177d05f42ec135662a3f1962cfd487922a3afe0adbd99e8679575bba562bb"
     assert loop.greedy_fill(pr)["inputs_sha256"] == loop.digest(pr)
     assert "demand" not in pr["programs"][0]
 
@@ -750,8 +754,8 @@ def test_f4_fresh_live_compile_and_both_geometries_keep_base_bytes(tmp_path, mon
     # as those added in 995bc532 are not demand-planning changes.
     # The allocator's subprocess.run stays blocked for this entire test. This
     # one read of a pinned Git tree is fixture input, not allocator actuation.
-    with subprocess.Popen(["git", "archive", "19c1bacc", "agents/agent"],
-                          cwd=Path(__file__).resolve().parents[1], stdout=subprocess.PIPE) as git:
+    with _REAL_POPEN(["git", "archive", "19c1bacc", "agents/agent"],
+                     cwd=Path(__file__).resolve().parents[1], stdout=subprocess.PIPE) as git:
         try:
             archive, _ = git.communicate(timeout=15)
         except subprocess.TimeoutExpired:
@@ -768,6 +772,9 @@ def test_f4_fresh_live_compile_and_both_geometries_keep_base_bytes(tmp_path, mon
         f = row["input"]
         assert loop.canonical(compiled) == loop.canonical(f["programs"])
         f["programs"] = copy.deepcopy(compiled)
+        # The captured input predates the typed (seat, ladder) keys; convert its
+        # packed cells so the one codec's build reads the same prices it recorded.
+        f["prices"] = typed_prices(copy.deepcopy(f["prices"]))
         before = loop.canonical(f)
         p = build(f, f["state"])
         assert loop.canonical(p) == row["canonical"]

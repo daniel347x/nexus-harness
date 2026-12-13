@@ -335,13 +335,14 @@ def render_running(active, sessions, roots=None, proxy=None, notes=(), pools=Non
 #   id=oc-running@collect_running,
 #   slice_labels=opc-basic,opc-addressing,opc-room-api,opc-data-questions,
 #   kind=ast,
-#   comment=Drain Room.sessions(running=True) as the sole three-backend running inventory and project its typed model account and agent facts for text JSON and records. Read only exact Room parent IDs for ownership ancestry, never native inventories or usage SQL; retain every page's coverage and the separate proxy footer.,
+#   comment=Drain Room.sessions(running=True) as the sole three-backend running inventory and project its typed model account and agent facts for text JSON and records. Require complete page envelopes and non-repeating cursors; read only exact Room parent IDs for ownership ancestry, never native inventories or usage SQL. Retain every page's coverage and the separate proxy footer.,
 # ]
 async def collect_running(no_workflowy=False, verify_programs=False):
     """One Room-only observation shared by both presenters; no session facts are read around Room.
 
     Only running pages are enumerated. Exact parent IDs keep idle Manager/job ancestry available for the existing
-    ownership presenter without scanning unrelated historical rows. Unknown coverage stays visible on every page.
+    ownership presenter without scanning unrelated historical rows. Unknown coverage stays visible on every page;
+    an incomplete page or any repeated continuation is unknown rather than a complete running inventory.
     """
     from engine.room import Room
     from engine.meta.rules import ViewEntries
@@ -352,7 +353,7 @@ async def collect_running(no_workflowy=False, verify_programs=False):
     try:
         room = Room.open()
         try:
-            cursor = None
+            cursor, seen_cursors = None, set()
             while True:
                 page = room.sessions(running=True, limit=500, cursor=cursor)
                 if not page.get("ok") or page.get("error"):
@@ -366,14 +367,17 @@ async def collect_running(no_workflowy=False, verify_programs=False):
                         notes.append(f"{source}: {state}")
                 notes.extend(page.get("stale") or ())
                 as_of = page.get("as_of")
-                for item in page.get("items") or ():
+                if not isinstance(page.get("items"), list) or not isinstance(page.get("has_more"), bool):
+                    raise RuntimeError("running inventory page is incomplete")
+                for item in page["items"]:
                     items[item["id"]] = item
                     active[item["id"]] = {"type": phase_token(item.get("phase")) or "unknown"}
                 if not page.get("has_more"):
                     break
                 after = page.get("next_cursor")
-                if not after or after == cursor:
-                    raise RuntimeError("running inventory continuation missing or unchanged")
+                if not isinstance(after, str) or not after or after == cursor or after in seen_cursors:
+                    raise RuntimeError("running inventory continuation missing, unchanged or repeated")
+                seen_cursors.add(after)
                 cursor = after
             # These are exact ownership witnesses, never additional running candidates.
             asked = set(items)

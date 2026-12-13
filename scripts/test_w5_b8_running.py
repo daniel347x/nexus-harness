@@ -1,6 +1,8 @@
 """Integrated W5-B.8 running projections over real private Room evidence, with native readers forbidden."""
 import asyncio
 
+import pytest
+
 import oc_running
 import oc_running_accounts
 from engine.room import Room
@@ -11,6 +13,33 @@ CC = "cc-aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
 AGY = "agy-bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"
 OC = "ses_w5b8_active"
 PARENT = "ses_w5b8_parent"
+
+
+@pytest.mark.parametrize("fault", ["missing items", "missing continuation flag", "cyclic continuation"])
+def test_running_inventory_never_promotes_an_incomplete_or_cyclic_drain(monkeypatch, fault):
+    calls, closed = [], []
+    class PagedRoom:
+        store = type("StoreWitness", (), {"close": lambda self: closed.append(True)})()
+
+        def sessions(self, **kwargs):
+            calls.append(kwargs["cursor"])
+            assert len(calls) <= 4, "a repeated Room cursor must end the drain as unknown"
+            page = {"ok": True, "items": [], "coverage": {"store": "ok", "index": "ok"},
+                    "has_more": False, "next_cursor": None}
+            if fault == "missing items":
+                del page["items"]
+            elif fault == "missing continuation flag":
+                del page["has_more"]
+            else:
+                page.update(has_more=True, next_cursor=("page a" if len(calls) % 2 else "page b"))
+            return page
+
+    monkeypatch.setattr(Room, "open", lambda: PagedRoom())
+    answer = asyncio.run(oc_running.collect_running())
+    assert "running sessions UNKNOWN" in answer["error"]
+    assert "active" not in answer and "sessions" not in answer
+    assert closed == [True]
+    assert len(calls) == (3 if fault == "cyclic continuation" else 1)
 
 
 def test_room_running_inventory_keeps_typed_facts_and_only_exact_ancestry(monkeypatch):

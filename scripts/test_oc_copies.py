@@ -38,6 +38,13 @@ def copies(archive_env, monkeypatch):
     monkeypatch.setattr(search, '_HISTORY_BATCH_SIZE', 1, raising=False)
     monkeypatch.setattr(search, '_HISTORY_PIPELINE_MIN', 0, raising=False)
     e = archive_env
+    # This test's private engine store (conftest's OC_ENGINE_DIR) is a post-cutover deployment with no seals: the
+    # shared archive writer reads active seals through ProgRecords, which fails closed on an unmigrated store.
+    from engine.prog import ProgRecords
+    from engine.store import Store
+    with Store.open() as engine:
+        ProgRecords.ensure(engine)
+        ProgRecords(engine).mark_migrated()
     jsonl(e.path, queued_transcript())
     e.sources.records[0].update(agent='conductor', native_transcript_path_expected=str(e.path))
     e.sources.records[0]['labels'].update(title='[ap:ABC123]-001 Claude fixture', kind='conductor')
@@ -430,6 +437,9 @@ def test_history_prefilter_preserves_escaped_unicode_case_regex_and_indexes(copi
 def test_history_literal_prefilter_does_not_hide_json_unicode_escapes_or_encodings(copies, monkeypatch, capsys, encoding):
     row, turns = h.stored_turns(copies.con, OC)
     turns[0]['text'] = 'İSTANBUL and Kelvin and ſpecial'
+    # A V4 body's segments are offsets into this turn's own text: rewrite them through the one classifier, so the
+    # synthetic body keeps exactly the shape the archive writer produces (a shorter text must not leave stale offsets).
+    turns[0]['author_kind'], turns[0]['segments'] = h.classify_turn_metadata(turns[0])
     raw = json.dumps(turns, ensure_ascii=True).encode(encoding)
     copies.con.execute('UPDATE bodies SET body=? WHERE key=?', (zlib.compress(raw), OC))
     copies.con.execute('UPDATE sessions SET body_sha256=? WHERE key=?', (hashlib.sha256(raw).hexdigest(), OC))
@@ -689,12 +699,23 @@ def test_history_worker_initialization_carries_no_bytecode_writes_into_spawn(mon
 
 
 def test_history_pipeline_real_cli_spawn_preserves_labels_errors_and_worker_cleanup(copies):
+    # The spawned CLI lazily imports these modules; loading them here puts their files (and their module-level
+    # dependencies) into the published-source tree the harness builds from this process's imports.
+    import oc_agy  # noqa: F401
     import oc_backend  # noqa: F401
+    import oc_meta  # noqa: F401
+    import oc_view_now  # noqa: F401
+    from claude_headless import agy_reads as _agy_reads  # noqa: F401
     from claude_headless import client as _ch_client, errors as _ch_errors  # noqa: F401
     from test_published_source_fixture import WORKTREE_REPO, build_published_source_harness
 
     resolved_repo = WORKTREE_REPO.resolve()
+    # A published checkout carries the tracked ``config/`` tree: these import-time readers (standing roles, native
+    # surface, …) resolve it beside ``scripts/``, so the isolated runtime gets the same files the checkout has.
+    config_files = {path.relative_to(resolved_repo).as_posix(): path.read_bytes()
+                    for path in sorted((resolved_repo / 'config').rglob('*')) if path.is_file()}
     extra_files: dict[str, str | bytes] = {
+        **config_files,
         'scripts/oc.sh': (resolved_repo / 'scripts' / 'oc.sh').read_bytes(),
         'scripts/_oc_wsl_env.sh': (resolved_repo / 'scripts' / '_oc_wsl_env.sh').read_bytes(),
     }

@@ -186,7 +186,7 @@ re-scans `[watermark − SPEND_OVERLAP_SECONDS, now]` and charges a late-priced 
 `oc_allocator_cockpit` renders `allocator_report/1` from `Room.allocator_report`, and reads its
 attention, notes and recommendations from typed `alloc_notices` rows (`scope`, `code`, `severity`,
 `headline`, `detail`) — never by reparsing prose. `why` and `what-if` read the same report plus the
-look's own registered `look_record` and `problem_input` artifacts, verifying each SHA-256. A missing
+look's own registered `look_snapshot` and `problem_input` artifacts, verifying each SHA-256. A missing
 artifact is reported; a stale sibling file is never consulted.
 
 ### Typed keys across saved files

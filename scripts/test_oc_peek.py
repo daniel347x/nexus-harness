@@ -35,7 +35,7 @@ def decision(text, ap=DECISION):
 class World:
     now = 0
 
-    def __init__(self, monkeypatch, claude=False, relay=RELAY):
+    def __init__(self, monkeypatch, claude=False, relay=RELAY, kind="full"):
         self.sid, self.mid = (CC_SID, CC_MID) if claude else (OC_SID, OC_MID)
         self.sent = ("queued, not yet delivered: it lands when the current command finishes "
                      f"(receipt {self.mid}; never resent)" if claude else
@@ -83,6 +83,18 @@ class World:
         monkeypatch.setattr(oc_claude_view, "messages", messages)
         monkeypatch.setattr(oc_ask, "oc_recent_messages", lambda sid, **kw: messages(sid)[::-1])
         monkeypatch.setattr(oc_ask, "prompt_evidence", lambda sid, mid: ("pending", None))
+
+        # The program's quick/full kind is Room's alone: `inspect` opens one Room per pass for that typed row only.
+        # A fresh in-memory Room over its own store replaces the run's isolated engine store, which holds no index.
+        from engine.meta import Meta
+        from engine.room import Room
+        from fixtures.w1_fixtures import make_meta_store
+
+        def open_room(*_args, **_kwargs):
+            store = make_meta_store(programs=[{"handle": ROOT, "core": "PROG", "name": "Program", "kind": kind}])
+            return Room.over(store, meta=Meta(store, feeds={}, clock=lambda: 0.0))
+
+        monkeypatch.setattr(Room, "open", open_room)
 
     def sleep(self, seconds):
         self.sleeps.append(seconds)
@@ -140,7 +152,7 @@ def test_legacy_relay_uses_its_own_decision_capture_but_not_an_old_cited_decisio
 
 
 def test_quick_state_record_from_the_live_root_is_whole_and_must_name_this_relay(monkeypatch):
-    w = World(monkeypatch, claude=True)
+    w = World(monkeypatch, claude=True, kind="quick")
     def root_note():
         who = RELAY if w.now else "ses_other_fork"
         return (f"{ROOT} Quick\n```yaml\npolicy:\n  profile: quick\nquick_state:\n  record: |-\n"

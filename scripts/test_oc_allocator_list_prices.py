@@ -252,6 +252,6 @@ def test_prime27_unmeasured_inflight_count_is_one_fleet_fact():
     notes = [f"{p['words']}: {note}" for p in problem["programs"] for note in p.get("notes", [])]
     flight = [n for n in notes if "unmeasured in-flight commitment" in n]
     assert len(flight) == 1 and "2 running seats" in flight[0]
-    rendered = cockpit._note_lines(notes, loop.greedy_fill(problem))
+    rendered = cockpit._project_notes(notes, loop.greedy_fill(problem))
     assert [n for n in rendered if "unmeasured in-flight commitment" in n] == [
         "Fleet: 2 running seats have an unmeasured in-flight commitment; nothing pauses for that"]
