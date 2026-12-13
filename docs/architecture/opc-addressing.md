@@ -136,8 +136,8 @@ flowchart TD
 
     subgraph READERS["Room-Backed CLI & Host Readers (P1–P4; Native Supplements by Exact SID)"]
         HOST["P1 Host & Fork Currency:<br/>observer_recovery.resolve_current_conductor (cold stdlib off-loop) · ConductorNotices.prepare<br/>oc_seat (conductor_of, start_conductor_fork, return forks) · oc_manager_fork · oc_meta.compare"]
-        VN["P2 Engagement, NOW, Running & Preflight:<br/>oc_engage (conductor_card, build_card) · oc_view_now (window_inventory, program_sessions, agy_inventory)<br/>oc_running.collect_running + verify_running_roots (Room + qualified watch/shell overlay)<br/>oc_preflight (Room.active_conductor_blocker) · oc_doorbells.render"]
-        P3["P3 Boom, Peek, Search & Telemetry Selection:<br/>oc_meta (members, on_sockets) · oc_peek.select_sessions · oc_search.of_program<br/>oc_telemetry.Inventory · oc_view_run._members_now · oc_view_sources._liveness<br/>(lossless copies stay on oc_claude_view.conversation — never recursive into Room)"]
+        VN["P2 Engagement, NOW, Running & Preflight:<br/>oc_engage · oc_view_now · oc_preflight · oc_doorbells<br/>oc_running.collect_running: fully paged Room.sessions(running=True)<br/>typed model/provider/agent/account; exact Room parents for ownership only<br/>switchboard admission._running shares the Room-only running envelope"]
+        P3["P3 Boom, Peek, Search & Telemetry Selection:<br/>oc_meta · oc_peek --sid (Room.session + literal-prefix Room.sessions)<br/>oc_search · oc_telemetry · oc_view_run · oc_view_sources<br/>stallwatch/wake.sh: Room.sessions(provider=openai) + Room.turns(tool_states)<br/>(rich peek copies stay on oc_claude_view.conversation — never recursive into Room)"]
         P4["P4 Seal, Freeze, Launch, Turn, Standing, Managers, Sessions, Optimizer & Relay:<br/>oc_seal.quiescence · oc_freeze.live_sessions (Room + assessment only; zero private 3-runtime calls) · oc_launch.self_resume_predecessor (5c6a11a8 intact)<br/>seat_turn._room_turn/read_state (TurnEnd untouched) · oc_standing.read_session · oc_strands.busy_sessions<br/>oc_managers (read_conversations, caller_identity; read_standing stays on W1-C Seats.health)<br/>oc_sessions · oc_optimizer.program_facts/_records (Room.policy) · oc_relay (find_session + Neon multi-candidate receipts)"]
     end
 
@@ -185,7 +185,7 @@ never recursive); unreadable copies produce `copy_unavailable`, not an empty
 transcript, and full bodies require `--body`. Lossless complete-copy readers
 (`oc_view.history`, `oc_view_reports.report_messages`, `oc_view_story._native_messages`,
 `oc_view_answer.read_conversation`, `oc_view_now.newest_messages`, `oc_peek.run`,
-`oc_search.messages`/`claude_rows`), `Rooms.reading`, `oc_running_accounts.build_running_json`,
+`oc_search.messages`/`claude_rows`), `Rooms.reading`,
 `oc_managers.read_standing` (W1-C single `Seats.health` evaluator), `oc_posture`'s
 H2.6 Neon quota meter, `oc_launch.earlier_conductor`'s `5c6a11a8` no-input-death
 predicates, and specialized maintenance owners (`oc_seal_status.sealed_now`,

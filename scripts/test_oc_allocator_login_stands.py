@@ -36,7 +36,7 @@ def solved(pr, label, lines=1):
     return {"schema": "seat-allocation/2", "decider": "solver", "programs": [row],
             "notes": [], "waiting": [], "solver": {"forecasts": {
                 p["key"]: [{"primary_hours": 1, "seat_hours": {
-                    "implementers": {f"seat|claude:{label}": lines}}}]}}}
+                    "implementers": {("seat", f"claude:{label}"): lines}}}]}}}
 
 
 def install_solver(monkeypatch, solve):
@@ -116,7 +116,7 @@ def test_stand_checks_native_account_cells_beyond_the_summary_login(fixture, mon
         answer = solved(candidate, "personal")
         cells = answer["solver"]["forecasts"]["[ap:EXAMPLE]"][0]["seat_hours"]["implementers"]
         if not held:
-            cells["seat|claude:third"] = 1
+            cells[("seat", "claude:third")] = 1
         return answer
     install_solver(monkeypatch, solve)
     answer = loop.decide(pr, None)
@@ -218,7 +218,7 @@ def test_stand_native_partial_period_counterexample_does_not_force(fixture, monk
     saved.update(logins={"claude": "personal"}, running_accounts=["claude:personal"])
     state["login_stands"] = {"claude": {
         "selected": "personal", "since": fixture["now"] - data["stand_age_seconds"]}}
-    cells = fixture["prices"]["programs"]["[ap:EXAMPLE]"]["prices"]["claude-opus-5-5@xhigh|implementers"]
+    cells = fixture["prices"]["programs"]["[ap:EXAMPLE]"]["prices"][("claude-opus-5-5@xhigh", "implementers")]
     for label in ("personal", "third"):
         rate = data[f"{label}_points_per_seat_hour"]
         cells[f"claude:{label}/weekly"].update(mean=rate, p90=rate)

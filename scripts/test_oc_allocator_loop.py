@@ -258,7 +258,7 @@ def test_fix21_look_preserves_observed_counts_through_record_view(fixture, tmp_p
         return answer
     monkeypatch.setattr(loop, "decide", proposed)
     record, saved, direct = run_fixture(f, tmp_path, state=state, counts=counts)
-    reloaded = json.loads((tmp_path / saved["last_allocation"]).read_text())
+    reloaded = loop.read_json(tmp_path / saved["last_allocation"])
     assert [p["current"].get("observed_lines") for p in reloaded["problem"]["programs"]] == [0, 0, 1]
     assert [p["current"]["lines"] for p in reloaded["problem"]["programs"]] == [3, 2, 3]
     before_record, before_notice = copy.deepcopy(reloaded), {
@@ -1002,7 +1002,7 @@ def test_claude_live_sidecar_overflow_keeps_first_login(fixture):
         p["ladders"][name] = {"roles": [role["role"]], "seats": [{
             "agent": role["agent"], "seat": seat, "q": 1, "tier": "preferred",
             "routes": [{"agent": role["agent"], "pool": "claude"}]}]}
-        p["prices"][f"{seat}|{name}"] = {
+        p["prices"][(seat, name)] = {
             f"claude:{label}/weekly": {"mean": mu, "p90": high, "label": "prior"}
             for label, (mu, high) in role["costs"].items()}
         eta[name] = role["eta"]
@@ -2120,7 +2120,7 @@ def test_restored_extras_credit_belongs_only_to_the_granted_account(fixture, tmp
     fixture["windows"][1]["pace"]["projected_percent_at_reset"] = {"h1": 95, "h6": 95}
     prices = fixture["prices"]["programs"][p["key"]]["prices"]
     prices[("gpt-6.1-sol@xhigh", "implementers")][used].update(mean=2, p90=2)
-    prices["glm-5.3@max|conductor"] = {other: {"mean": 3, "p90": 3, "label": "measured"}}
+    prices[("glm-5.3@max", "conductor")] = {other: {"mean": 3, "p90": 3, "label": "measured"}}
     state = seeded(fixture, running=True)
     state.update(mode="acting", acting_on=[p["key"]])
     state["programs"][p["key"]].update(
@@ -2344,7 +2344,7 @@ def planned_login_allocation(fresh, mode):
             "programs": [{"key": key, "state": "running", "lines": 1, "logins": logins}
                          for key, logins in fresh.items()],
             "solver": {"forecasts": {key: [{"seat_hours": {
-                "implementers": {f"seat|{pool}:{label}": .1 for pool, label in logins.items()}}}]
+                "implementers": {(f"seat", f"{pool}:{label}"): .1 for pool, label in logins.items()}}}]
                 for key, logins in fresh.items()}}}
 
 
@@ -3433,7 +3433,7 @@ def test_login_summary_preserves_other_pool_advisory_fields(fixture):
         "routes": [{"agent": "ds41go-flash", "pool": "ledger"}]}]}
     fixture["windows"].append({**fixture["windows"][0], "id": "ledger:go/weekly",
                                "account": "ledger:go", "pool": "ledger"})
-    fixture["prices"]["programs"][p["key"]]["prices"]["deepseek-v4.1-flash@max|helpers"] = {
+    fixture["prices"]["programs"][p["key"]]["prices"][("deepseek-v4.1-flash@max", "helpers")] = {
         "ledger:go/weekly": {"mean": 0, "p90": 0, "label": "measured"}}
     pr, _ = problem(fixture, state)
     fresh = {}
@@ -4489,7 +4489,7 @@ def test_saved_context_and_registered_problem_are_the_exact_inputs(fixture, tmp_
     finally:
         room.store.close()
     assert items
-    assert loop.read_json(Path(items[0]["path"])) == loop._jsonable(record["problem"])
+    assert loop.read_json(Path(items[0]["path"])) == record["problem"]
     assert record["context"]["now"] == fixture["now"]
     assert record["context"]["windows"] == record["problem"]["windows"]
 

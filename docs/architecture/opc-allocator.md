@@ -33,7 +33,8 @@ flowchart TD
     Posture["oc_posture (build_posture · hold_release · spike_state)"]
     EngineCallers["seats/policy (SQLite only) · switchboard/admission<br/>(SQLite queue+ladders; read_bands subprocess retained)"]
     Start["seat starts: oc_seat_posture (overlay_scope=None)<br/>boom/Desk: oc_view_research (overlay_scope='boom')"]
-    Loop["deterministic look engine (oc_allocator_loop + undo)<br/>compile · demand · price · plan (Cap/Lookback/Enum refs)"]
+    Loop["deterministic look engine (oc_allocator_loop + undo)<br/>compile · demand · price · plan (Cap/Lookback/Enum refs)<br/>typed tuple price and forecast keys only; all 5 LG-281 shims deleted"]
+    Codec["allocator_stability/frozen.py canonical/dump/load<br/>one tagged tuple-key JSON boundary with typed restore<br/>ordinary tag-leading string keys escaped; no packed-key fallback"]
     Cockpit["oc_allocator_cockpit → Room.allocator_report (allocator_report/1)<br/>typed alloc_notices & alloc_artifacts; zero regex reparsing"]
     Migrate["oc.sh room allocator import-w6 (ONE-TIME anti-clobber)<br/>isolated legacy YAML / crunch / actions.sqlite3 / state.json import"]
 
@@ -51,6 +52,7 @@ flowchart TD
     Room --> EngineCallers
     Room --> Start
     Room --> Loop
+    Loop <-->|"saved look / problem / replay JSON"| Codec
     Ledger --> Loop
     Loop -->|"commit_directive_and_notify · commit_look_checkpoint"| Writer
     Writer --> Mail
@@ -186,6 +188,13 @@ attention, notes and recommendations from typed `alloc_notices` rows (`scope`, `
 `headline`, `detail`) — never by reparsing prose. `why` and `what-if` read the same report plus the
 look's own registered `look_record` and `problem_input` artifacts, verifying each SHA-256. A missing
 artifact is reported; a stale sibling file is never consulted.
+
+### Typed keys across saved files
+
+Prices use `(seat, ladder)` keys and forecast seat hours use `(seat, account)` keys in memory.
+The existing `allocator_stability/frozen.py` codec owns their canonical JSON encoding and typed restoration;
+solver, price and look readers delegate to it, rather than normalizing packed strings inside `build_problem`.
+Tagged tuple keys and tag-leading ordinary strings remain distinct across a save/load round trip.
 
 ### Retired
 

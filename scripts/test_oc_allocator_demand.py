@@ -20,7 +20,7 @@ import pytest
 import oc_allocator_demand as demand
 import oc_allocator_loop as loop
 import oc_allocator_plan as plan
-from test_oc_allocator_loop import fixture, isolated, seeded
+from test_oc_allocator_loop import fixture, isolated, seeded, typed_prices
 
 
 DATA = Path(__file__).parent / "fixtures/allocator/demand/a2"
@@ -62,7 +62,7 @@ def quiet(f):
     cells.update(backlog_line_hours=None, overhead_seat_hours_per_hour={"conductor": 1},
                  options=[{"audit_level": "standard", "q": 1, "accepted_per_line_hour": 1,
                            "label": "prior", "eta": {"implementers": 1, "audit": .05}}],
-                 prices={f"{seat}|{ladder}": {
+                 prices={(seat, ladder): {
                      w["id"]: {"mean": rate, "p90": rate, "label": "measured"}
                      for w in f["windows"]} for seat, ladder, rate in (
                          (primary["seat"], "implementers", 10),
@@ -113,7 +113,9 @@ def test_f4_no_section_keeps_clean_base_bytes_and_input_hash(fixture):
     state["programs"][KEY] = {"state": "queued", "lines": 0, "seats": {},
                                "audit_level": "standard", "since": fixture["now"] - 86400}
     pr = build(fixture, state)
-    assert loop.digest(pr) == "87298ffdedf77e2ab959ddbfc489d03e8660a420713e0af7254ba474286945fc"
+    # Recaptured for the one typed-key codec; the figures are unchanged, only the
+    # typed price-key serialization differs from the pre-codec packed text.
+    assert loop.digest(pr) == "054b1586e04e2a3c8c59ead13f4f8191537407445995cf41904cd13b0f280595"
     assert loop.greedy_fill(pr)["inputs_sha256"] == loop.digest(pr)
     assert "demand" not in pr["programs"][0]
 
@@ -161,9 +163,9 @@ def test_f8_flights_use_raw_cells_and_existing_exclusions(fixture):
     f["prices"].update(running={"sessions": [session]}, remaining_hours=2)
     pr = build(f, state)
     assert [w["in_flight_p90"] for w in pr["windows"]] == pytest.approx([20, 20])
-    assert pr["programs"][0]["prices"]["gpt-6.1-sol@xhigh|implementers"][
+    assert pr["programs"][0]["prices"][("gpt-6.1-sol@xhigh", "implementers")][
         "claude:personal/weekly"]["mean"] == pytest.approx(10 / 24)
-    f["prices"]["programs"][KEY]["prices"]["gpt-6.1-sol@xhigh|implementers"][
+    f["prices"]["programs"][KEY]["prices"][("gpt-6.1-sol@xhigh", "implementers")][
         "claude:personal/weekly"]["label"] = "unmeasured"
     assert next(w for w in build(f, state)["windows"] if w["kind"] == "weekly")[
         "in_flight_p90"] == 0
@@ -215,17 +217,17 @@ def test_support_floor_one_factor_nulls_and_mixed_channels(fixture):
     cells = f["prices"]["programs"][KEY]
     cells["options"].append({**copy.deepcopy(cells["options"][0]), "audit_level": "thorough",
                              "eta": {"audit": .01}})
-    raw_cell = cells["prices"]["audit@high|audit"]["claude:personal/weekly"]
+    raw_cell = cells["prices"][("audit@high", "audit")]["claude:personal/weekly"]
     raw_cell["p90"] = None
     pr = build(f, state)
     p = pr["programs"][0]
     assert p["demand"]["ladder_duty"]["audit"] == 1
     assert p["options"][1]["eta"]["audit"] == .01
-    assert p["prices"]["audit@high|audit"]["claude:personal/weekly"]["p90"] is None
+    assert p["prices"][("audit@high", "audit")]["claude:personal/weekly"]["p90"] is None
     cells["overhead_seat_hours_per_hour"]["audit"] = .2
     p = build(f, state)["programs"][0]
     assert p["options"] == cells["options"] or p["options"][0]["eta"] == cells["options"][0]["eta"]
-    assert p["prices"]["audit@high|audit"] == cells["prices"]["audit@high|audit"]
+    assert p["prices"][("audit@high", "audit")] == cells["prices"][("audit@high", "audit")]
     assert any("both" in note and "audit" in note for note in p["demand"]["notes"])
 
 
@@ -244,17 +246,17 @@ def test_paced_predicate_includes_scoped_dated_not_first_use(fixture):
     f, state = quiet(fixture)
     f["windows"][0].update(scope="model", model="gpt-6.1-sol")
     pr = build(f, state)
-    cell = pr["programs"][0]["prices"]["gpt-6.1-sol@xhigh|implementers"][
+    cell = pr["programs"][0]["prices"][("gpt-6.1-sol@xhigh", "implementers")][
         "claude:personal/weekly"]
     assert cell["mean"] == pytest.approx(10 / 24)
     f["windows"][0]["opens_at_first_use"] = True
-    assert build(f, state)["programs"][0]["prices"]["gpt-6.1-sol@xhigh|implementers"][
+    assert build(f, state)["programs"][0]["prices"][("gpt-6.1-sol@xhigh", "implementers")][
         "claude:personal/weekly"]["mean"] == 10
 
 
 def test_f1_real_1200_no_hard_cap_sum_rises():
     from allocator_windows import has_paced_line
-    raw = json.loads((DATA / "frozen-1200.problem.json").read_text())
+    raw = typed_prices(json.loads((DATA / "frozen-1200.problem.json").read_text()))
     adapted = copy.deepcopy(raw)
     hours = (raw["periods"][0]["end"] - raw["now"]) / 3600
     for p in adapted["programs"]:
@@ -332,7 +334,7 @@ def test_recorded_care_variant_new_audit_and_seat_equal_one_fresh_adapt(fixture,
         p.update(copy.deepcopy(settings))
         p["options"].append({"audit_level": "thorough", "q": 1,
                               "accepted_per_line_hour": .9, "eta": {"audit": .02}})
-        p["prices"]["new-seat@high|audit"] = {
+        p["prices"][("new-seat@high", "audit")] = {
             w["id"]: {"mean": 17, "p90": 23, "label": "prior"} for w in f["windows"]}
     demand.adapt(expected, figures, now=f["now"], first_period_hours=6, windows=f["windows"])
     demand.reapply_recorded(recorded, variant, now=f["now"], first_period_hours=6,
@@ -388,11 +390,11 @@ def test_f19_primary_hours_only_in_all_three_branches(fixture, kind, adapted, tr
         p["role_overrides"] = {"quick worker": {"ladder": "implementers"},
                                 "auditor": {"ladder": "audit"}}
         allocation["solver"] = {"forecasts": {KEY: [{"seat_hours": {
-            "implementers": {"seat|claude:personal": 3},
-            "role:quick worker": {"seat|claude:personal": 3},
-            "audit": {"seat|claude:personal": 3},
-            "role:auditor": {"seat|claude:personal": 2},
-            "conductor": {"seat|claude:personal": 4}}}]}}
+            "implementers": {("seat", "claude:personal"): 3},
+            "role:quick worker": {("seat", "claude:personal"): 3},
+            "audit": {("seat", "claude:personal"): 3},
+            "role:auditor": {("seat", "claude:personal"): 2},
+            "conductor": {("seat", "claude:personal"): 4}}}]}}
         expected = 6 * d + 9
     else:
         expected = 6 * d + 6 * p["options"][0]["eta"]["audit"] + \

@@ -99,7 +99,7 @@ def test_wo2_adopted_primary_title_wins_over_counter_across_all_readers(tmp_path
     assert oc_common.primary_manager_session(room=Holder(None)) is None
 
 
-def test_wo3_unknown_coverage_and_mid_page_failure_fail_closed_across_all_9_callers(monkeypatch):
+def test_wo3_unknown_coverage_and_mid_page_failure_fail_closed_across_surviving_callers(monkeypatch):
     """WO-3 / F5: an unknown-coverage answer, a failing second page, or a repeated cursor raises in every caller."""
     import conductor_bookkeeping
     import oc_allocator_statements
@@ -107,10 +107,8 @@ def test_wo3_unknown_coverage_and_mid_page_failure_fail_closed_across_all_9_call
     import oc_common
     import oc_engage
     import oc_freeze_sweep
-    import oc_running
     import oc_seal
     import oc_sessions
-    import oc_steer
 
     row = {"number": 1, "session": "ses_probe"}
     unknown = {"ok": True, "items": None, "error": {"code": "unknown_coverage", "message": "store unreadable"},
@@ -120,13 +118,11 @@ def test_wo3_unknown_coverage_and_mid_page_failure_fail_closed_across_all_9_call
     callers = (
         oc_seal._room_tenures,
         oc_engage._room_tenures,
-        oc_running._room_tenures,
         conductor_bookkeeping._room_tenures,
         oc_sessions._room_tenures,
         oc_allocator_statements._room_tenures,
         oc_freeze_sweep._all_room_tenures,
         oc_archive_cut._all_room_tenures,
-        oc_steer._all_room_tenures,
     )
     for caller in callers:
         with pytest.raises(RuntimeError):

@@ -1030,20 +1030,23 @@ positively identified Manager conversations, grouped by
 program/Manager ownership with task, agent and model/thinking (deduplicating redundant `conductor/conductor`,
 parent program/job title, duplicate socket and routine busy phase prose, with no `Peek a session:` or pure-read
 doorbell footer). Each running row carries the session's pool
-beside its model: `claude:‹login›` (the login the host record for that process carries), `chatgpt:‹active›`
+beside its model: `claude:‹login›` and `neon:‹login›` (the public account Room projects for that session), `chatgpt:‹active›`
 (a running ChatGPT session follows the active account at its next credential resolution), `kimi:main`,
 `zai:main`, `grok:main`, `go`, `openrouter`; an unknown pool shows `pool ?`. It reads no conversation histories
-or reports and pushes no modal. By default it makes no Workflowy calls; `--verify-programs` opts into bounded
-small-root registry/name verification (not with `--no-workflowy`; with `--records`, `--verify-programs` is not entered
+or reports and pushes no modal. Every session read uses fully paged Room questions, never native inventories or the
+usage ledger. By default it makes no Workflowy calls; `--verify-programs` opts into bounded
+Room program-name verification (not with `--no-workflowy`; with `--records`, `--verify-programs` is not entered
 because the cache-only records read replaces its live enrichment, printing `records: unknown` for an unreadable root).
 Unverified/unknown ownership stays visible; unavailable live status is an error, never “zero running”.
 `oc.sh view --running --json` projects the same observation as one JSON envelope for the seat allocator: every
-active session with its `pool` (and `follows_active` on ChatGPT rows), `seat_role`/`agent`/`started_at`/
-`last_call_at`/`context_tokens` where the usage database has them, and a top-level `accounts` block holding the
+active session with its `pool` (and `follows_active` on ChatGPT rows), typed `model`/`provider`/`agent`,
+`seat_role`, `started_at` (epoch milliseconds) and `recency` (epoch seconds) where Room has them, and a
+top-level `accounts` block holding the
 sessions in flight by pool and seat role; Manager conversations are included in the JSON (the text view keeps
 omitting them with its one count line) and counted in `managers_active`, beside `claude_default_for_new_work`
-and `chatgpt_active`. Unknown stays null with the reason in `notes`; `status` is `partial` when a source was
-down (an absent usage-ledger row is normal enrichment, not degradation); an unreadable active list is the
+and `chatgpt_active`. OpenCode `context_tokens` and unavailable call timestamps are omitted, never filled
+from a stale usage row. Unknown stays null; `status` is `partial` with named `notes` when a source was
+down; an unreadable active list is the
 explicit error envelope with exit 2. No model call.
 `oc.sh view --recent [N]` (or `--r [N]`, default 15, ending with `+M more older entries · --recent N` when more exist)
 selects **N logical entries by latest observed update/activity,

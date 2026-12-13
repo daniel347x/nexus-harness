@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import asyncio
 import time
+from pathlib import Path
 
 import pytest
 
@@ -1128,7 +1129,8 @@ def test_the_records_a_ring_reads_and_a_sockets_landing_marks_fill_where_the_ste
     records = meta.program(P).records
     assert records["quick"] == {"state": "running", "result": "[ap:SOCK01]", "question": None, "updated": None}
     assert records["card"] == {"state": "running", "at": T0 - 60, "text": "Leg 1 is building.",
-                               "owed": ["the Manager's call on the backup"], "resumed_at": None, "seal_request": None}
+                               "owed": ["the Manager's call on the backup"], "resumed_at": None, "seal_request": None,
+                               "purpose": None, "progress": None}
     assert records["why"] == [] and meta.socket("[ap:SOCK01]").marker is None
     start = meta.changes().cursor
     f["records"].sockets["[ap:SOCK01]"] = {"name": socket_name("SOCK01", "build", 1), "id": "sock-uuid", "note":
@@ -1154,7 +1156,8 @@ def test_the_records_a_ring_reads_and_a_sockets_landing_marks_fill_where_the_ste
     f["journal"].append({"kind": "edit", "outcome": "accepted", "target": "card-uuid", "parent": "root-uuid"})
     meta.step(T0 + 15)
     assert meta.program(P).records["card"] == {"state": "done", "at": T0 + 12, "text": "Done. For the human → "
-                                               "[ap:HUMAN1]", "owed": [], "resumed_at": T0 - 600, "seal_request": None}
+                                               "[ap:HUMAN1]", "owed": [], "resumed_at": T0 - 600, "seal_request": None,
+                                               "purpose": None, "progress": None}
     # W4-A P3/P8.5: the step re-reads the root to observe the keeper's mirror; the card itself is the local file only.
     assert f["records"].reads - reads == 1 and f["records"].card_reads == card_reads + 1
     f["records"].roots[P]["note"] = QUICK_RESULT.replace("state: running", "state: halted\n  question: May I deploy?")
@@ -2011,7 +2014,9 @@ def test_claude_and_neon_quick_starts_keep_roles_unchanged(tmp_path, monkeypatch
     monkeypatch.setattr(oc_backend, "connect", lambda *a, **k: fake_agy)
     monkeypatch.setattr(agy_mod, "compose_quick_worker_prompt", lambda agent, **kw: {
         "text": "Complete doctrine fixture\n", "kind": "antigravity-quick-worker", "prompt_sha256": "1" * 64,
-        "sources": [{"path": str(kw["source"]), "sha256": "2" * 64}], "warnings": [], "drift": []})
+        "doctrine_source": str(Path(oc_seat.__file__).parent.parent / "quick-worker/AGENTS.md"),
+        "sources": [{"path": str(Path(oc_seat.__file__).parent.parent / "quick-worker/AGENTS.md"),
+                     "sha256": "2" * 64}], "warnings": [], "drift": []})
     agy_row = oc_seat.start_quick(agent="quick-neon-xhigh", socket="[ap:SOCK07]", program=P, row="IMPL.primary")
     agy_none = oc_seat.start_quick(agent="quick-neon-xhigh", socket="[ap:SOCK08]", program=P)
 

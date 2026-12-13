@@ -13,9 +13,8 @@ P = "[ap:PROG01]"
 def reading(monkeypatch):
     import oc_seat_posture as posture
     import oc_view_research
-    monkeypatch.setattr(admission, "_note", lambda handle: "allocator_status:\n  programs: []")
-    import oc_posture
-    monkeypatch.setattr(oc_posture, "parse_queue", lambda note: {"entries": []})
+    # The allocator's typed queue/holds are a separate Room authority; this file's subject is the closure policy.
+    monkeypatch.setattr(admission, "_queue_and_hold", lambda program: (None, None))
     monkeypatch.setattr(posture, "seat_model", lambda agent: "openai/gpt-6.1-sol#xhigh")
     monkeypatch.setattr(posture, "call_families", lambda: {"openai": "chatgpt"})
     monkeypatch.setattr(posture, "read_bands", lambda: ({"chatgpt": "cold"}, "now", None))
@@ -48,3 +47,50 @@ def test_admission_typed_closed_or_held_policy_refuses(reading, monkeypatch, clo
     monkeypatch.setattr(reading, "closed_families", lambda program: closure)
     ok, why = admission.read({"program": P, "agent": "quick-sol61-xhigh"})
     assert not ok and ("closed" in why or "holds" in why)
+
+
+def test_running_counts_the_shared_room_only_execution_envelope(monkeypatch):
+    """`_running` consumes `oc_running.running_envelope` and the allocator's existing observe/room_execution."""
+    import oc_allocator_loop
+    import oc_running
+
+    attribution = {"schemaVersion": 1, "mode": "running", "status": "ok",
+                   "sessions": [], "accounts": {}}
+    calls = {}
+
+    async def envelope():
+        return attribution
+
+    def room_execution(*, attribution=None):
+        calls["attribution"] = attribution
+        return {"status": "ok", "programs": {}}
+
+    def observe(programs, observed, counting):
+        calls["observed"] = observed
+        counting["programs"][P] = {"observed_lines": 3}
+
+    monkeypatch.setattr(oc_running, "running_envelope", envelope)
+    monkeypatch.setattr(oc_allocator_loop, "room_execution", room_execution)
+    monkeypatch.setattr(oc_allocator_loop, "observe", observe)
+    assert admission._running(P, ["implementer"]) == 3
+    assert calls["attribution"] is attribution and calls["observed"] == {"status": "ok", "programs": {}}
+
+
+def test_running_never_counts_an_error_or_degraded_envelope(monkeypatch):
+    import oc_allocator_loop
+    import oc_running
+
+    async def error():
+        return {"status": "error", "error": "running sessions UNKNOWN: store unreadable"}
+
+    monkeypatch.setattr(oc_running, "running_envelope", error)
+    with pytest.raises(RuntimeError, match="UNKNOWN"):
+        admission._running(P, ["implementer"])
+
+    async def partial():
+        return {"status": "partial", "notes": ["opencode: silent"]}
+
+    monkeypatch.setattr(oc_running, "running_envelope", partial)
+    monkeypatch.setattr(oc_allocator_loop, "room_execution", lambda *, attribution=None: {"status": "partial"})
+    with pytest.raises(RuntimeError, match="partial"):
+        admission._running(P, ["implementer"])

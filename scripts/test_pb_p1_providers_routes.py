@@ -219,7 +219,6 @@ def test_at_pb01_single_edit_python_registries_and_running_accounts(tmp_path, mo
         ap.load_provider_data.cache_clear()
         pool, follows_active = run_acc.session_pool(
             {"id": "ses_synth001", "model": "synth-pool/deepseek-v4.1-flash"},
-            records_lookup=lambda _sid: None,
             plan_labels={"synth-pool": "main"},
         )
         assert pool is not None and ("synth" in pool), (
@@ -528,7 +527,6 @@ def test_at_pb02_subscriptions_adapters_schema_parity_and_live_retry_defaults():
     for call_prov in ("ollama-cloud", "commandcode", "opendesign", "kimi-code-plan-global", "zai-coding-plan", "xai", "opencode-go", "openrouter"):
         pool, follows = run_acc.session_pool(
             {"id": f"ses_{call_prov}", "model": f"{call_prov}/some-model"},
-            records_lookup=lambda _sid: None,
             plan_labels=labels,
         )
         assert pool is not None, f"oc_running_accounts failed to map {call_prov!r}"

@@ -180,29 +180,43 @@ def test_room_inventory_is_explicit_unknown_without_the_index(stores):
 
 
 def test_collect_running_takes_room_membership_not_the_native_active_list(stores, monkeypatch):
-    """view --running: Room's page names the live sessions; the native active list is inventory evidence only."""
-    monkeypatch.setattr(N, "room_inventory", lambda room=None: {
-        "ok": True, "active": {LIVE: {"id": LIVE, "phase": "running", "program": P}}, "tokens": {LIVE: "busy"},
-        "coverage": {"opencode": "ok", "claude": "ok", "antigravity": "ok"}, "room": None, "notes": []})
-    monkeypatch.setattr(oc_running, "oc_get", lambda *a, **k: {"ses_nativeonly": {"type": "busy"}})
+    """view --running: Room's running page names the live sessions; no native active list or inventory is read."""
+    from engine.room import Room
+    live = make_card1(LIVE, runtime="opencode", phase="running", program=P)
+    room = room_with(cards=[live])
+    monkeypatch.setattr(Room, "open", classmethod(lambda cls, path=None: room))
     monkeypatch.setattr(oc_running, "proxy_states", lambda: {})
-    monkeypatch.setattr("oc_client.oc_running_shells", lambda: {})
-    monkeypatch.setattr("oc_claude_view.inventory",
-                        lambda **k: {"ok": True, "sessions": [], "status": {}, "note": ""})
-    monkeypatch.setattr(N, "agy_inventory", lambda **k: {"status": "ok", "sessions": [], "status_map": {}, "note": ""})
-    monkeypatch.setattr(N, "db_sessions", lambda *a, **k: [session(DONE)])
+    for module, name in (("oc_client", "oc_get"), ("oc_client", "oc_list"), ("oc_client", "oc_running_shells"),
+                         ("oc_claude_view", "inventory"), ("oc_view_now", "db_sessions"),
+                         ("oc_view_now", "agy_inventory"), ("oc_view_now", "room_inventory")):
+        monkeypatch.setattr(f"{module}.{name}",
+                            lambda *a, **k: (_ for _ in ()).throw(AssertionError("a native reader was called")))
     data = asyncio.run(oc_running.collect_running(no_workflowy=True))
     assert set(data["active"]) == {LIVE}
-    assert LIVE in {s["id"] for s in data["sessions"]}        # Room's live row is inventoried even when native missed it
+    assert LIVE in {s["id"] for s in data["sessions"]}        # the canonical live row is the inventory row
     assert data["exit"] == 0
 
 
 def test_collect_running_reports_unknown_instead_of_zero_running(stores, monkeypatch):
-    monkeypatch.setattr(N, "room_inventory", lambda room=None: {
-        "ok": False, "active": {}, "tokens": {}, "coverage": {}, "room": None, "notes": ["index absent"]})
-    monkeypatch.setattr(oc_running, "oc_get", lambda *a, **k: {})
+    from engine.room import Room
+    from engine.store import StoreError
+
+    def unavailable(cls, path=None):
+        raise StoreError("no engine store at fixture")
+
+    monkeypatch.setattr(Room, "open", classmethod(unavailable))
+    monkeypatch.setattr(oc_running, "proxy_states", lambda: {})
     data = asyncio.run(oc_running.collect_running(no_workflowy=True))
     assert "error" in data and "UNKNOWN" in data["error"]
+    assert data.get("empty") is not True
+    # A Room answer that refuses its own coverage is the same explicit UNKNOWN, never zero running.
+    live = make_card1(LIVE, runtime="opencode", phase="running", program=P)
+    room = room_with(cards=[live])
+    monkeypatch.setattr(room, "sessions", lambda **kwargs: {
+        "ok": False, "error": {"code": "unknown_coverage", "message": "index absent"}, "items": []})
+    monkeypatch.setattr(Room, "open", classmethod(lambda cls, path=None: room))
+    data = asyncio.run(oc_running.collect_running(no_workflowy=True))
+    assert "error" in data and "UNKNOWN" in data["error"] and "index absent" in data["error"]
     assert data.get("empty") is not True
 
 

@@ -114,7 +114,7 @@ def test_wo1_a_zero_hour_role_block_keeps_its_current_choice():
     p["role_overrides"]["navigator"] = copy.deepcopy(block)
     p["current"]["role_seats"]["navigator"] = [{"agent": OTHER, "seat": OTHER}]
     for key in (SOL, OTHER):
-        p["prices"][f"{key}|support"] = copy.deepcopy(p["prices"][f"{key}|implementers"])
+        p["prices"][(key, "support")] = copy.deepcopy(p["prices"][(key, "implementers")])
     row = solved(pr)["programs"][0]
     assert row["role_seats"] == p["current"]["role_seats"]
 
@@ -205,7 +205,7 @@ def test_wo1_a_closed_agent_route_does_not_survive_an_open_alias(quick):
     p["current"]["since"] = NOW - 1
     p["rule"]["hard"] = ["chatgpt:personal"]
     pr["windows"].append(window("grok:main", reset=6, limit=1000, used=500))
-    p["prices"][f"{SOL}|implementers"]["grok:main/weekly"] = {"mean": .01, "p90": .01}
+    p["prices"][(SOL, "implementers")]["grok:main/weekly"] = {"mean": .01, "p90": .01}
     answer = solved(pr)
     row = answer["programs"][0]
     period0 = answer["solver"]["forecasts"][p["key"]][0]
@@ -234,7 +234,7 @@ def test_wo1_funded_stand_does_not_redecide_a_dormant_role_choice():
     row.update(lines=1, state="running", audit_level="thorough",
                seats={"implementers": [{"agent": SOL, "seat": SOL, "lines": 1}]},
                role_seats={"navigator": [{"agent": "open-route", "seat": SOL}]})
-    period0 = {"primary_hours": 3, "seat_hours": {"implementers": {f"{SOL}|chatgpt:personal": 3}}}
+    period0 = {"primary_hours": 3, "seat_hours": {"implementers": {(SOL, "chatgpt:personal"): 3}}}
     loop.keep_stable(row, p, pr["language"]["defaults"], NOW, period0=period0)
     assert row["seats"] == p["current"]["seats"]
     assert row["role_seats"]["navigator"][0]["agent"] == "open-route"

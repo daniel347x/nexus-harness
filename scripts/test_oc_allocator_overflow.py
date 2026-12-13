@@ -27,7 +27,7 @@ def overflow_fixture(f, *, reason="turn", alternative="login"):
         other = {**w, "id": "chatgpt:work/weekly", "account": "chatgpt:work",
                  "used": 0, "committed_p90": 0, "resets_at": f["now"] + 96 * 3600}
         f["windows"].append(other)
-        native["prices"]["gpt-6.1-sol@xhigh|implementers"][other["id"]] = {
+        native["prices"][("gpt-6.1-sol@xhigh", "implementers")][other["id"]] = {
             "mean": .1, "p90": .1, "label": "measured"}
         p["ladders"]["implementers"]["seats"] = p["ladders"]["implementers"]["seats"][:1]
     elif alternative is None:
@@ -134,7 +134,7 @@ def test_overflow_one_line_fits_before_any_pause(fixture, monkeypatch, decider):
     saved["lines"] = 3
     saved["seats"]["implementers"][0]["lines"] = 3
     native = fixture["prices"]["programs"]["[ap:EXAMPLE]"]
-    native["prices"]["gpt-6.1-sol@xhigh|implementers"]["chatgpt:work/weekly"].update(mean=.25, p90=.25)
+    native["prices"][("gpt-6.1-sol@xhigh", "implementers")]["chatgpt:work/weekly"].update(mean=.25, p90=.25)
     pr, _ = problem(fixture, state)
     if decider == "solver":
         actual = loop.importlib.import_module
@@ -177,7 +177,7 @@ def plan_login_record(fixture, pool, choices):
                "seats": copy.deepcopy(p["current"]["seats"]), "logins": {pool: label}}
         rows.append(row)
         fresh[key] = {pool: label}
-        forecasts[key] = [{"seat_hours": {"implementers": {f"seat|{pool}:{label}": hours}}}]
+        forecasts[key] = [{"seat_hours": {"implementers": {(f"seat", f"{pool}:{label}"): hours}}}]
     record = {"look": pr["now"], "actions": [], "allocation": {
         "mode": "dry_run", "decider": "solver", "programs": rows, "notes": [], "needs_you": [],
         "solver": {"forecasts": forecasts}}}
@@ -238,12 +238,12 @@ def test_overflow_reserve_line_names_current_login_and_next_look_move(fixture, t
 @pytest.mark.parametrize("source_label", ["measured", "prior", "unmeasured"])
 def test_overflow_work_has_nonzero_same_plan_prior_not_a_free_null(fixture, source_label):
     state = overflow_fixture(fixture)
-    cells = fixture["prices"]["programs"]["[ap:EXAMPLE]"]["prices"]["gpt-6.1-sol@xhigh|implementers"]
+    cells = fixture["prices"]["programs"]["[ap:EXAMPLE]"]["prices"][("gpt-6.1-sol@xhigh", "implementers")]
     cells["chatgpt:personal/weekly"].update(mean=.3, p90=.6, label=source_label)
     cells["chatgpt:work/weekly"] = {"mean": None, "p90": None, "label": "unmeasured"}
     before = copy.deepcopy(fixture["prices"])
     pr, _ = problem(fixture, state)
-    cell = pr["programs"][0]["prices"]["gpt-6.1-sol@xhigh|implementers"]["chatgpt:work/weekly"]
+    cell = pr["programs"][0]["prices"][("gpt-6.1-sol@xhigh", "implementers")]["chatgpt:work/weekly"]
     assert (cell["mean"], cell["p90"]) == (.3, .6)
     assert cell["label"] == ("unmeasured" if source_label == "unmeasured" else "prior")
     assert cell["prior_from"] == "chatgpt:personal/weekly"
@@ -263,10 +263,10 @@ def test_overflow_work_has_nonzero_same_plan_prior_not_a_free_null(fixture, sour
 
 def test_overflow_own_work_measurement_wins_over_a_prior(fixture):
     state = overflow_fixture(fixture)
-    cells = fixture["prices"]["programs"]["[ap:EXAMPLE]"]["prices"]["gpt-6.1-sol@xhigh|implementers"]
+    cells = fixture["prices"]["programs"]["[ap:EXAMPLE]"]["prices"][("gpt-6.1-sol@xhigh", "implementers")]
     cells["chatgpt:work/weekly"] = {"mean": .7, "p90": .9, "label": "measured"}
     pr, _ = problem(fixture, state)
-    assert pr["programs"][0]["prices"]["gpt-6.1-sol@xhigh|implementers"][
+    assert pr["programs"][0]["prices"][("gpt-6.1-sol@xhigh", "implementers")][
         "chatgpt:work/weekly"] == cells["chatgpt:work/weekly"]
 
 
@@ -292,14 +292,14 @@ def test_overflow_rate_context_prior_keeps_the_source_account_honest(fixture):
 def test_overflow_missing_level_uses_nearest_above_then_below_unmeasured(fixture, available, expected):
     state = overflow_fixture(fixture)
     native = fixture["prices"]["programs"]["[ap:EXAMPLE]"]["prices"]
-    native.pop("gpt-6.1-sol@xhigh|implementers")
-    native["gpt-6.1-sol@high|implementers"] = {
+    native.pop(("gpt-6.1-sol@xhigh", "implementers"))
+    native[("gpt-6.1-sol@high", "implementers")] = {
         "chatgpt:work/weekly": {"mean": None, "p90": None, "label": "unmeasured"}}
     for level in available:
-        native[f"gpt-6.1-sol@{level}|implementers"] = {
+        native[(f"gpt-6.1-sol@{level}", "implementers")] = {
             "chatgpt:personal/weekly": {"mean": .2, "p90": .4, "label": "measured"}}
     pr, _ = problem(fixture, state)
-    cell = pr["programs"][0]["prices"]["gpt-6.1-sol@high|implementers"]["chatgpt:work/weekly"]
+    cell = pr["programs"][0]["prices"][("gpt-6.1-sol@high", "implementers")]["chatgpt:work/weekly"]
     assert cell["mean"] == .2 and cell["label"] == "unmeasured"
     assert cell["prior_source_seat"] == f"gpt-6.1-sol@{expected}"
 
@@ -307,10 +307,10 @@ def test_overflow_missing_level_uses_nearest_above_then_below_unmeasured(fixture
 def test_overflow_no_same_model_source_stays_null_not_measured_zero(fixture):
     state = overflow_fixture(fixture)
     target = {"mean": None, "p90": None, "label": "unmeasured"}
-    fixture["prices"]["programs"]["[ap:EXAMPLE]"]["prices"]["gpt-6-astra@xhigh|findings"] = {
+    fixture["prices"]["programs"]["[ap:EXAMPLE]"]["prices"][("gpt-6-astra@xhigh", "findings")] = {
         "chatgpt:work/weekly": copy.deepcopy(target)}
     pr, _ = problem(fixture, state)
-    assert pr["programs"][0]["prices"]["gpt-6-astra@xhigh|findings"]["chatgpt:work/weekly"] == target
+    assert pr["programs"][0]["prices"][("gpt-6-astra@xhigh", "findings")]["chatgpt:work/weekly"] == target
     assert "no same-model rate" in " ".join(pr["programs"][0]["notes"])
 
 
@@ -428,10 +428,10 @@ def test_overflow_an_open_route_keeps_the_positive_standing_floor(fixture, monke
     p = fixture["programs"]["programs"][0]
     for name in ("findings", "support"):
         p["ladders"][name] = {**copy.deepcopy(p["ladders"]["implementers"]), "roles": [name], "exposure": 0}
-        fixture["prices"]["programs"]["[ap:EXAMPLE]"]["prices"][f"gpt-6.1-sol@xhigh|{name}"] = {
+        fixture["prices"]["programs"]["[ap:EXAMPLE]"]["prices"][(f"gpt-6.1-sol@xhigh", name)] = {
             w["id"]: {"mean": 0, "p90": 0, "label": "measured"} for w in fixture["windows"]}
     fixture["prices"]["programs"]["[ap:EXAMPLE]"]["prices"][
-        "gpt-6.1-sol@xhigh|implementers"]["chatgpt:work/weekly"].update(mean=10, p90=10)
+        ("gpt-6.1-sol@xhigh", "implementers")]["chatgpt:work/weekly"].update(mean=10, p90=10)
     pr, _ = problem(fixture, state)
     actual = loop.importlib.import_module
     monkeypatch.setattr(loop.importlib, "import_module",
@@ -446,16 +446,16 @@ def test_overflow_an_open_route_keeps_the_positive_standing_floor(fixture, monke
 def test_overflow_prior_adapter_leaves_other_accounts_for_native_join(fixture):
     state = overflow_fixture(fixture, alternative="model")
     cell = {"mean": None, "p90": None, "label": "unmeasured"}
-    fixture["prices"]["programs"]["[ap:EXAMPLE]"]["prices"]["glm-5.3@max|implementers"][
+    fixture["prices"]["programs"]["[ap:EXAMPLE]"]["prices"][("glm-5.3@max", "implementers")][
         "zai:main/weekly"] = copy.deepcopy(cell)
     fixture["prices"]["rates"] = {"rows": [{
         "seat": "glm-5.3@max", "role": "implementer", "pool": "zai:main", "unit": "credits",
         "weighted_seat_hours": 1, "pool_units": {"pooled_mean": {"value": .1, "label": "measured"}}}]}
     adapted = loop.chatgpt_same_plan_priors(fixture["prices"], fixture["windows"], fixture["programs"])
-    assert adapted["programs"]["[ap:EXAMPLE]"]["prices"]["glm-5.3@max|implementers"]["zai:main/weekly"] == cell
+    assert adapted["programs"]["[ap:EXAMPLE]"]["prices"][("glm-5.3@max", "implementers")]["zai:main/weekly"] == cell
     # Leg 27's general native join may fill this cell, but only from Z.ai's own
     # measured credits, never from another pool's same-plan prior.
     pr, _ = problem(fixture, state)
-    native = pr["programs"][0]["prices"]["glm-5.3@max|implementers"]["zai:main/weekly"]
+    native = pr["programs"][0]["prices"][("glm-5.3@max", "implementers")]["zai:main/weekly"]
     assert native["mean"] == .1 and native["p90"] > native["mean"]
     assert native["label"] == "prior" and "prior_from" not in native

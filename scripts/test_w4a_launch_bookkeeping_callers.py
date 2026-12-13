@@ -442,9 +442,8 @@ def test_engage_seal_seal_status_running_on_room_tenures(tmp_path, monkeypatch):
         assert look["error"] is None and len(look["rows"]) == 6 and not look.get("rows_error")
         parsed = oc_seal_status.parse_root(w.wf.notes[P])
         assert parsed["program"] is True and parsed["pointer"] is None
-        facts, notes = run(oc_running.read_running_roots([P]))
-        assert P in facts and facts[P]["validated"], (facts, notes)
-        assert O in facts[P]["registry"]
+        # Running no longer reads a root's registry or mirror; its Room-only collector is covered separately.
+        assert not hasattr(oc_running, "read_running_roots")
         reply = oc_seal.Reply("seal", P[4:-1], "test", True, out=io.StringIO())
         reply.data.update(root_archived=False, seal="[ap:SEAL01]")
         run(oc_seal.archive_registry(w.wf, SimpleNamespace(dry_run=False), reply, P[4:-1]))

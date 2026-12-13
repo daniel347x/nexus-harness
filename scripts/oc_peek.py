@@ -16,15 +16,19 @@ oc_peek answers *what exactly happened here?*
 The message index is the 0-based position in GET /api/session/{id}/message, oldest first — append-only, so it is a
 stable pin: grep to find, window to read (the node.search → node.read(offset, limit) pattern). Every message type shows:
 an assistant's thinking, text and tool calls; a user, synthetic or system message's text; a shell command and its
-output; a compaction's summary; the idle marker closing each run, with its outcome. --sid accepts a unique prefix
-(the boom's `--workers` prints sid8 = ses_ + 8 hex). Plain UTF-8 text, never a modal push, never a send. Default mode: --index.
+output; a compaction's summary; the idle marker closing each run, with its outcome. --sid accepts an exact id or a
+literal id prefix (the boom's `--workers` prints sid8 = ses_ + 8 hex); Room alone resolves it — Room.session for the
+exact id (a cold session included, a bare Claude UUID prefixed through the shared codec), then every Room.sessions page
+for a prefix, whose ambiguity is judged only after the last page; an unread Room is UNKNOWN, never an empty answer.
+Plain UTF-8 text, never a modal push, never a send. Default mode: --index.
 
 Claude Code sessions (`cc-…`, a Conductor, seat, quick worker or helper on the Claude host) read the same way: --sid
-takes the exact id, a bare UUID or cc- plus at least 8 hex characters (never corrected), and a program whose current
-Conductor runs on Claude peeks it (its workers: the sessions it dispatched). The history is the session's native Claude
+takes the exact id, a bare UUID or cc- plus a literal hex prefix, and a program whose current Conductor runs on
+Claude peeks it (its workers: the sessions it dispatched). The history is the session's native Claude
 Code transcript, in the same shapes (oc_claude_view): one assistant message per model response with its tool calls and
 their results, prompts and steers as user, background-task notifications (a worker's return) as synthetic; the index is
-the position in that list, append-only like OpenCode's. Status is the host's: busy · bg-wait · starting · recovering.
+the position in that list, append-only like OpenCode's. Status is the canonical phase Room holds: busy · waiting ·
+idle · ended · unknown.
 
 When the live copy is gone or unreadable, the same command reads History's reduced copy, without restoring it.
 --original tries the verified full original before History (live still wins). Every session block names its copy;
@@ -42,16 +46,8 @@ from datetime import datetime, timedelta
 
 from oc_backend import EXIT_RUNNING, is_agy_handle, is_claude_handle
 from oc_claude_view import inventory as claude_inventory
-from oc_claude_view import (
-    AgySessionNotFound,
-    ClaudeSessionNotFound,
-    is_agy_id,
-    is_claude_id,
-    phase_note,
-    resolve_agy_session,
-    resolve_claude_session,
-)
-from oc_claude_view import archived_sessions, conversation, CopyUnavailable
+from oc_claude_view import archived_sessions, claude_handle, conversation, CopyUnavailable
+from oc_claude_view import is_agy_id, is_claude_id, phase_note
 from oc_client import msg_tools, tool_output_text
 import oc_receipt
 from workflowy_read import split_node_read
@@ -63,7 +59,6 @@ from oc_common import (
     extract_yaml_block,
     hms,
     model_ref_str,
-    match_session_id,
     msg_cost,
     msg_created,
     msg_text,
@@ -74,7 +69,6 @@ from oc_common import (
     oc_sessions,
     oc_status,
     pick_workers,
-    resolve_sid_prefix,
     run_bounded,
     sessions_by_id,
     who,
@@ -355,45 +349,22 @@ def _pick_workers_for_conductor(parent_sid: str, sessions: list[dict], which: st
 #   id=oc-peek@select_sessions,
 #   slice_labels=opc-room-api,opc-addressing,
 #   kind=ast,
-#   comment=Select a program's fresh canonical Room holder and all paged linked members off-loop, preserving exact-SID and History resolution. Unknown never selects an older holder; only proved non-live permits tenure History fallback, and complete native copies retain their existing router.,
+#   comment=Select a program's fresh canonical Room holder and all paged linked members off-loop; one --sid is answered by Room alone through _room_targets. Unknown never selects an older holder, only proved non-live permits tenure History fallback, and complete native copies retain their existing router.,
 # ]
 async def select_sessions(args: argparse.Namespace, sessions: list[dict], status: dict[str, str]) -> list[dict]:
-    """Keep exact-ID copy resolution; program selection uses fresh Room evidence and proved-non-live History fallback."""
+    """Program selection uses fresh Room evidence and proved-non-live History fallback; --sid delegates to Room."""
+    if args.sid:
+        return _room_targets(args.sid)[0]
     agy_error = getattr(args, "_agy_error", "")
+
     def history_only():
         try:
             live_ids = {s['id'] for s in sessions}
-            if args.sid:
-                exact = archived_sessions(live_ids, _sid=args.sid)
-                if exact:
-                    return exact
             return archived_sessions(live_ids)
         except Exception as error:
             print(f"  (note: History is unavailable ({error}))")
             return []
 
-    if args.sid:
-        if args.sid.startswith(('claude:', 'opencode:', 'antigravity:')):
-            args.sid = args.sid.split(':', 1)[1]
-        if is_agy_handle(args.sid):
-            try:
-                return [resolve_agy_session(args.sid, sessions)]
-            except AgySessionNotFound:
-                try:
-                    return [resolve_agy_session(args.sid, history_only())]
-                except AgySessionNotFound as err:
-                    if agy_error:
-                        raise SystemExit(f"{err}\n  (live Antigravity host error: {agy_error})") from None
-                    raise
-        if is_claude_handle(args.sid):
-            try:
-                return [resolve_claude_session(args.sid, sessions)]
-            except ClaudeSessionNotFound:
-                return [resolve_claude_session(args.sid, history_only())]
-        found, how, _ = match_session_id(args.sid, [s['id'] for s in sessions])
-        if found or how == 'ambiguous':
-            return [resolve_sid_prefix(args.sid, sessions)]
-        return [resolve_sid_prefix(args.sid, history_only())]
     if not args.program:
         raise SystemExit("give a program handle (with optional --worker) or --sid")
     import oc_meta
@@ -444,6 +415,165 @@ async def select_sessions(args: argparse.Namespace, sessions: list[dict], status
     if not workers:
         raise SystemExit(f"{conductor.get('title')}: no worker (child) sessions")
     return workers
+
+
+# ----------------------------------------------------------------------------- one --sid, Room alone
+
+SID_ALIASES = ('claude:', 'opencode:', 'antigravity:')
+
+
+def _sid_name(handle: str) -> str:
+    """One --sid as typed: its History-key alias (`claude:`/`opencode:`/`antigravity:`) stripped, never corrected."""
+    text = str(handle or "").strip().strip("`'\"")
+    return text.split(':', 1)[1] if text.startswith(SID_ALIASES) else text
+
+
+def _sid_lookup(text: str) -> tuple[str | None, str | None]:
+    """An exact canonical id through the shared identity codecs (a bare Claude UUID becomes its cc- id), else the
+    literal id prefix as typed. Never a native listing, never a guess."""
+    from session_ids import parse_session_id
+    if is_claude_handle(text):                       # cc-… or a bare canonical UUID
+        exact, _prefix = claude_handle(text)
+        return (exact, None) if exact else (None, text)
+    try:
+        return parse_session_id(text, min_opencode_len=1).canonical_id, None
+    except ValueError:
+        return (None, text) if ":" not in text else (None, None)
+
+
+def _room_target(row: dict, coverage: dict | None) -> tuple[dict, str, bool]:
+    """One Room session item in the session shape peek renders, with its canonical phase reading and coverage."""
+    from engine.meta.rules import PHASE_READINGS
+    entry = (coverage or {}).get(row.get("backend"))
+    state = entry.get("state") if isinstance(entry, dict) else entry
+    backend_ok = state in (None, "ok")
+    reading = PHASE_READINGS.get(str(row.get("phase") or "unknown").lower(), ("UNKNOWN", None))[0]
+    metadata = {"parent_seat": row["parent"]} if row.get("parent") else None
+    target = {"id": row["id"], "title": row.get("title") or "", "agent": row.get("agent"),
+              "model": row.get("model"), "parentID": row.get("parent"), "metadata": metadata}
+    return target, (reading.lower() if backend_ok else "unknown"), backend_ok
+
+
+def _open_room():
+    """A read-only Room over the one engine store; the caller closes it. Tests inject their own Room here."""
+    from engine.room import Room
+    return Room.open()
+
+
+def _prefix_backend(prefix: str) -> str | None:
+    """The one backend a literal id prefix can name (every runtime session id starts with its own backend's prefix)."""
+    for start, backend in (("ses_", "opencode"), ("cc-", "claude"), ("agy-", "antigravity")):
+        if prefix.startswith(start):
+            return backend
+    return None
+
+
+def _room_prefix_rows(room, prefix: str) -> tuple[list[dict], dict]:
+    """Every Room page of one literal id prefix, drained before any ambiguity is judged. An unread index or backend
+    coverage makes any candidate count UNKNOWN — never a no-match and never a unique proof."""
+    backend = _prefix_backend(prefix)
+    if backend is None:
+        raise SystemExit(f"❌ no session matches {prefix!r} (no runtime session id starts with it)")
+    rows, cursor, coverage, used = [], None, {}, set()
+    while True:
+        if cursor is not None:
+            if cursor in used:
+                raise SystemExit(f"❌ {prefix!r} cannot be resolved: Room repeated its cursor")
+            used.add(cursor)
+        page = room.sessions(prefix=prefix, limit=500, cursor=cursor)
+        coverage = page.get("coverage") or coverage
+        error = page.get("error") or {}
+        reason = str(error.get("message") or error.get("code")) if error else (
+            "Room answered not ok" if page.get("ok") is False else "")
+        if reason:
+            raise SystemExit(f"❌ {prefix!r} cannot be resolved: session coverage is unknown ({reason})")
+        if not isinstance(page.get("items"), list):
+            raise SystemExit(f"❌ {prefix!r} cannot be resolved: Room returned no items list")
+        for source in ("store", backend):
+            entry = (page.get("coverage") or {}).get(source)
+            state = entry.get("state") if isinstance(entry, dict) else entry
+            if state != "ok":
+                raise SystemExit(f"❌ {prefix!r} cannot be resolved: Room coverage for {source} is "
+                                 f"{state or 'missing'}")
+        rows.extend(item for item in page["items"] if isinstance(item, dict) and item.get("id"))
+        more = page.get("has_more")
+        if not isinstance(more, bool):
+            raise SystemExit(f"❌ {prefix!r} cannot be resolved: Room returned no has_more flag")
+        if not more:
+            return rows, coverage
+        nxt = page.get("next_cursor")
+        if not isinstance(nxt, str) or not nxt:
+            raise SystemExit(f"❌ {prefix!r} cannot be resolved: Room returned no next cursor")
+        if nxt == cursor or nxt in used:
+            raise SystemExit(f"❌ {prefix!r} cannot be resolved: Room repeated its cursor")
+        cursor = nxt
+
+
+def _resolve_in_room(room, text: str) -> tuple[list[dict], dict[str, str], dict[str, bool]]:
+    """An exact id through Room.session (a cold session included), its literal prefix only after every Room page."""
+    exact, prefix = _sid_lookup(text)
+    if exact:
+        answer = room.session(exact)
+        error = answer.get("error") or {}
+        if not error:
+            data = answer.get("data") or {}
+            if not data.get("id"):
+                raise SystemExit(f"❌ {text!r} cannot be resolved: Room returned no session data")
+            target, status, backend_ok = _room_target(data, answer.get("coverage"))
+            return [target], {target["id"]: status}, {target["id"]: backend_ok}
+        if error.get("code") != "not_found":
+            raise SystemExit(f"❌ {text!r} cannot be resolved: session coverage is unknown "
+                             f"({error.get('message') or error.get('code')})")
+        prefix = prefix or exact
+    if not prefix:
+        raise SystemExit(f"❌ {text!r} is not a session id (a ses_… id, a cc-… or bare Claude UUID, an agy-… id, "
+                         "or a literal id prefix)")
+    rows, coverage = _room_prefix_rows(room, prefix)
+    unique = {row["id"]: row for row in rows}
+    if not unique:
+        raise SystemExit(f"❌ no session matches {text!r} (an exact id, a bare Claude UUID, or a literal id prefix)")
+    if len(unique) > 1:
+        listing = "\n".join(f"  {sid}  {(row.get('title') or '')[:70]}" for sid, row in list(unique.items())[:8])
+        raise SystemExit(f"❌ {text!r} is ambiguous ({len(unique)} sessions start with it); give more characters:\n"
+                         f"{listing}")
+    row = next(iter(unique.values()))
+    target, status, backend_ok = _room_target(row, coverage)
+    return [target], {target["id"]: status}, {target["id"]: backend_ok}
+
+
+# @beacon[
+#   id=oc-peek@room_targets,
+#   slice_labels=opc-room-api,opc-addressing,
+#   kind=ast,
+#   comment=Resolve one --sid through Room alone: exact ids through Room.session (a bare Claude UUID prefixed by the shared codec, a cold session included), literal runtime-id prefixes through every Room.sessions page with ambiguity judged only after the last page. An unread or missing Room, store or backend coverage is UNKNOWN, never an empty, unique or no-match answer.,
+# ]
+def _room_targets(handle: str) -> tuple[list[dict], dict[str, str], dict[str, bool]]:
+    """Resolve one --sid through Room alone; an unread or missing Room is UNKNOWN, never an empty success."""
+    text = _sid_name(handle)
+    if not text:
+        raise SystemExit("give a session id or a literal id prefix after --sid")
+    exact, prefix = _sid_lookup(text)
+    if exact is None and _prefix_backend(prefix or "") is None:
+        raise SystemExit(f"❌ no session matches {text!r} (no runtime session id starts with it)")
+    try:
+        room = _open_room()
+    except Exception as error:  # noqa: BLE001 — no Room means no identity proof
+        raise SystemExit(f"❌ {text!r} cannot be resolved: Room is unavailable "
+                         f"({str(error).splitlines()[0] if str(error) else type(error).__name__})") from None
+    try:
+        return _resolve_in_room(room, text)
+    except SystemExit:
+        raise
+    except Exception as error:  # noqa: BLE001 — an unread Room is UNKNOWN, never a not-found or an empty list
+        raise SystemExit(f"❌ {text!r} cannot be resolved: session coverage is unknown "
+                         f"({str(error).splitlines()[0] if str(error) else type(error).__name__})") from None
+    finally:
+        close = getattr(getattr(room, "store", None), "close", None)
+        if callable(close):
+            try:
+                close()
+            except Exception:  # noqa: BLE001 — its owner already closed it
+                pass
 
 
 # ----------------------------------------------------------------------------- rendering helpers
@@ -788,7 +918,7 @@ def window_tools(msgs: list[dict], indices: list[int]) -> list[dict]:
 #   id=auto-beacon@run-8u1a,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Peek selected live or archived conversations across OpenCode, Claude and Antigravity/Neon through conversation with every copy and limit named; --index caps to newest DEFAULT_INDEX_LIMIT messages, --grep caps to DEFAULT_GREP_LIMIT hits, and windows guard huge parts head+tail unless --all/--full or explicit --crop is passed; Neon tool_step bodies hydrate only for --grep or --tools io windows. Exact History ids avoid full metadata hydration while live-first, prefix ambiguity and program/worker resolution remain unchanged. An agy- id skips OpenCode and Claude walks via oc_agy.resolve_id + select('execution_id'); a ses_ id skips Claude/Neon walks and a cc- id skips OpenCode/Neon walks; program peeks include bounded Neon sessions via oc_view_now.agy_inventory. Unavailable backends and unreadable selections do not hide readable copies; under --json emit one trailing Contract C receipt with tools[].state for window modes.,
+#   comment=Peek selected live or archived conversations across OpenCode, Claude and Antigravity/Neon through conversation with every copy and limit named; one --sid is resolved by Room alone (exact Room.session, literal prefixes over every Room page, no native listing or status read), while a program keeps the existing membership owner with bounded Neon sessions via oc_view_now.agy_inventory. --index caps to newest DEFAULT_INDEX_LIMIT messages, --grep caps to DEFAULT_GREP_LIMIT hits, and windows guard huge parts head+tail unless --all/--full or explicit --crop is passed; Neon tool_step bodies hydrate only for --grep or --tools io windows. Unreadable selections do not hide readable copies; under --json emit one trailing Contract C receipt with tools[].state for window modes.,
 # ]
 async def run(args: argparse.Namespace) -> int:
     modes = [bool(args.index), args.grep is not None, args.at is not None, args.turns is not None, args.since is not None]
@@ -805,73 +935,41 @@ async def run(args: argparse.Namespace) -> int:
     need_tool_bodies = args.grep is not None or (is_window_mode and tools == "io")
     observed_tools: list[dict] | None = None
 
-    if args.sid and args.sid.startswith(('claude:', 'opencode:', 'antigravity:')):
-        args.sid = args.sid.split(':', 1)[1]
-    agy_only = bool(args.sid) and is_agy_handle(args.sid)
-    claude_only = bool(args.sid) and is_claude_handle(args.sid)
-    # A ses_ id can only name an OpenCode session: never walk the Claude or Antigravity host for it.
-    opencode_only = bool(args.sid) and args.sid.startswith('ses_')
-    try:
-        sessions = [] if (claude_only or agy_only) else oc_sessions()
-    except Exception as e:  # noqa: BLE001
-        print(f"  (note: OpenCode unavailable: {e})")
-        sessions = []
-    status_ok, status = (True, {}) if (claude_only or agy_only) else oc_status()
-    # Asked, never every record: an exact id (cc-<uuid> or a bare UUID) that one session; a cc- prefix its candidates
-    # (the resolver then applies the whole prefix and names an ambiguity); a program its sessions at any age with every
-    # helper beneath them (its registry's Conductors and the workers pick_workers reads). Another handle keeps the
-    # whole read (the resolver's fallback over every listed session).
-    from oc_claude_view import claude_handle
-    exact, prefix = claude_handle(args.sid) if args.sid else (None, None)
-    claude = ({"ok": True, "sessions": [], "status": {}, "note": ""} if (opencode_only or agy_only)
-              else claude_inventory(ids=[exact]) if exact
-              else claude_inventory(prefixes=[prefix]) if prefix
-              else claude_inventory(programs=[args.program], families=True) if args.program and not args.sid
-              else claude_inventory())
-    if claude["note"]:
-        print(f"  (note: {claude['note']})")
-    agy_sessions: list[dict] = []
-    agy_status: dict[str, str] = {}
-    agy_status_ok = True
-    agy_error = ""
-    if agy_only:
-        import oc_agy
-        from claude_headless.agy_reads import PREFIX_AMBIGUOUS, PREFIX_NOT_FOUND
-        from oc_backend import SeatError
-        from oc_view_now import _agy_card_status, _agy_session_from_card
+    args.sid = _sid_name(args.sid) if args.sid else args.sid
+    if args.sid:
+        # One --sid is Room's alone: exact through Room.session (cold included), prefixes through every Room page.
+        # No native session list, active-status read, host inventory or resolver scan runs on this branch.
+        targets, status, room_ok = await asyncio.to_thread(_room_targets, args.sid)
+        claude = {"ok": True, "sessions": [], "status": {}, "note": ""}
+    else:
+        room_ok = {}
         try:
-            conn = oc_agy.connect(wait=False)
-            eid = oc_agy.resolve_id(args.sid, conn)
-            for card in oc_agy.select(conn, "execution_id", eid):
-                s = _agy_session_from_card(card)
-                agy_sessions.append(s)
-                tok = _agy_card_status(card)
-                if tok:
-                    agy_status[s["id"]] = tok
-        except SeatError as e:
-            if e.code in (PREFIX_AMBIGUOUS, "invalid_handle"):
-                raise SystemExit(str(e)) from None
-            if e.code != PREFIX_NOT_FOUND:
-                agy_error = str(e).splitlines()[0][:180]
+            sessions = oc_sessions()
+        except Exception as e:  # noqa: BLE001
+            print(f"  (note: OpenCode unavailable: {e})")
+            sessions = []
+        status_ok, status = oc_status()
+        claude = (claude_inventory(programs=[args.program], families=True) if args.program
+                  else claude_inventory())
+        if claude["note"]:
+            print(f"  (note: {claude['note']})")
+        agy_sessions: list[dict] = []
+        agy_status: dict[str, str] = {}
+        agy_status_ok = True
+        agy_error = ""
+        if args.program:
+            from oc_view_now import agy_inventory
+            agy = agy_inventory(programs=[args.program])
+            if agy.get("note"):
+                print(f"  (note: {agy['note']})")
+            agy_sessions = agy["sessions"]
+            agy_status = agy["status_map"]
+            if agy.get("status") == "unavailable":
                 agy_status_ok = False
-                print(f"  (note: Antigravity host unavailable: {agy_error})")
-        except OSError as e:
-            agy_error = str(e).splitlines()[0][:180]
-            agy_status_ok = False
-            print(f"  (note: Antigravity host unavailable: {agy_error})")
-    elif args.program and not args.sid:
-        from oc_view_now import agy_inventory
-        agy = agy_inventory(programs=[args.program])
-        if agy.get("note"):
-            print(f"  (note: {agy['note']})")
-        agy_sessions = agy["sessions"]
-        agy_status = agy["status_map"]
-        if agy.get("status") == "unavailable":
-            agy_status_ok = False
-    sessions = sessions + claude["sessions"] + agy_sessions
-    status = {**status, **claude["status"], **agy_status}
-    args._agy_error = agy_error
-    targets = await select_sessions(args, sessions, status)
+        sessions = sessions + claude["sessions"] + agy_sessions
+        status = {**status, **claude["status"], **agy_status}
+        args._agy_error = agy_error
+        targets = await select_sessions(args, sessions, status)
 
     failed = False
     for target_i, s in enumerate(targets):
@@ -889,10 +987,11 @@ async def run(args: argparse.Namespace) -> int:
             failed = True
             continue
         msgs = read['messages']
-        backend_ok = (agy_status_ok if is_agy_id(sid)
-                      else claude.get("ok", True) if is_claude_id(sid)
-                      else status_ok)
-        st = status.get(sid, "idle") if backend_ok else "unknown"
+        backend_ok = (room_ok.get(sid, False) if args.sid else
+                      (agy_status_ok if is_agy_id(sid)
+                       else claude.get("ok", True) if is_claude_id(sid)
+                       else status_ok))
+        st = status.get(sid, "unknown" if args.sid else "idle") if backend_ok else "unknown"
         if read['copy'] != 'live':
             st = 'trimmed' if read['row']['pruned_at'] else 'not live'
         parent = f"  parent={s['parentID'][:12]}…" if s.get("parentID") else ""
@@ -973,7 +1072,8 @@ def main(argv: list[str] | None = None) -> None:
     ap = argparse.ArgumentParser(description="grep → pin → window over a session's history (OpenCode ses_…, Claude Code cc-…, or Neon agy-…)")
     ap.add_argument("program", nargs="?", help="program root handle, e.g. [ap:Y3DWY2] — its live Conductor by default")
     ap.add_argument("--worker", help="instead of the Conductor: current | all | N of its worker (child) sessions")
-    ap.add_argument("--sid", help="session id or unique prefix (ses_…, cc-…, or agy-…), or History key opencode:… / claude:… / antigravity:…")
+    ap.add_argument("--sid", help="one session: an exact id (ses_…, cc-…, agy-…, a bare Claude UUID) or a literal id "
+                                  "prefix resolved through Room, or a History key opencode:… / claude:… / antigravity:…")
     ap.add_argument("--original", action="store_true", help="when no live copy is readable, try its verified full original before History")
     ap.add_argument("--index", action="store_true",
                     help=f"one line per message, newest {DEFAULT_INDEX_LIMIT} by default (--all for whole history; default mode)")

@@ -1,4 +1,4 @@
-"""W5-B.8 landed core fences; caller-cutover fences join this file when that range lands."""
+"""W5-B.8 deletion fences and planted violations, independent of the Train 4A engine guard owner."""
 import ast
 from pathlib import Path
 
@@ -7,7 +7,76 @@ import pytest
 SCRIPTS = Path(__file__).resolve().parent
 FILES = ("engine/store.py", "engine/meta/closes.py", "session_card.py", "oc_receipt.py", "oc_preflight.py",
          "oc_allocator_demand.py", "oc_allocator_plan.py", "allocator_stability/oracle.py",
-         "oc_allocator_loop.py", "oc_allocator_price.py", "oc.sh", "oc_seat.sh", "restart_oc_server.sh")
+          "oc_allocator_loop.py", "oc_allocator_price.py", "oc.sh", "oc_seat.sh", "restart_oc_server.sh")
+CALLERS = ("oc_running.py", "oc_running_accounts.py", "oc_peek.py", "engine/switchboard/admission.py",
+           "stallwatch/wake.sh")
+
+
+def packed_lookup(text):
+    """A lookup may use a typed key, never an inline pipe-packed string or f-string."""
+    for node in ast.walk(ast.parse(text)):
+        key = (node.args[0] if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+               and node.func.attr == "get" and node.args else node.slice if isinstance(node, ast.Subscript) else None)
+        if isinstance(key, ast.JoinedStr) and any(isinstance(part, ast.Constant) and isinstance(part.value, str)
+                                                  and "|" in part.value for part in key.values):
+            return True
+        if isinstance(key, ast.Constant) and isinstance(key.value, str) and "|" in key.value:
+            return True
+    return False
+
+
+def named_nodes(text):
+    """Imported and referenced symbols, including aliases; comments and display prose do not count."""
+    names = set()
+    for node in ast.walk(ast.parse(text)):
+        if isinstance(node, ast.Name):
+            names.add(node.id)
+        elif isinstance(node, ast.Attribute):
+            names.add(node.attr)
+        elif isinstance(node, ast.Import):
+            names.update(alias.name for alias in node.names)
+        elif isinstance(node, ast.ImportFrom):
+            names.add(node.module or "")
+            names.update(alias.name for alias in node.names)
+    return names
+
+
+def caller_violations(sources):
+    errors = []
+    banned = {"oc_get", "oc_list", "oc_sessions", "oc_status", "claude_inventory", "db_sessions", "agy_inventory",
+              "oc_running_shells", "host_record", "usage_facts", "sqlite3", "usage_db_store", "room_inventory"}
+    for path in ("oc_running.py", "oc_running_accounts.py"):
+        if named_nodes(sources[path]) & banned:
+            errors.append(f"non-Room running reader in {path}")
+    collect = body(sources["oc_running.py"], "collect_running")
+    if not all(token in collect for token in ("Room.open()", "room.sessions(running=True", "cursor=cursor",
+                                               'page.get("has_more")', 'page.get("next_cursor")',
+                                               "room.store.close()")):
+        errors.append("running pagination or store cleanup missing")
+    admission = body(sources["engine/switchboard/admission.py"], "_running")
+    if ("from oc_running import running_envelope" not in admission
+            or named_nodes(admission) & (banned | {"collect_running", "build_running_json"})):
+        errors.append("admission bypasses shared running envelope")
+    peek = sources["oc_peek.py"]
+    helpers = ("_room_targets", "_resolve_in_room", "_room_prefix_rows", "_sid_lookup", "_room_target", "_open_room")
+    if any(named_nodes(body(peek, name)) & (banned | {"connect", "resolve_id", "archived_sessions"})
+           for name in helpers):
+        errors.append("peek SID resolver reads around Room")
+    run = ast.parse(body(peek, "run")).body[0]
+    branch = next(node for node in run.body if isinstance(node, ast.If)
+                  and isinstance(node.test, ast.Attribute) and node.test.attr == "sid")
+    prefix = run.body[:run.body.index(branch)]
+    sid_only = ast.unparse(ast.Module(body=[*prefix, *branch.body], type_ignores=[]))
+    if "_room_targets" not in named_nodes(sid_only) or named_nodes(sid_only) & banned:
+        errors.append("peek SID path enters a native inventory")
+    wake = "\n".join(line for line in sources["stallwatch/wake.sh"].splitlines()
+                     if not line.lstrip().startswith("#"))
+    if any(token in wake for token in ('view --running', ' peek ', 'anthropic/|deepseek|openrouter', 'if not sids:')):
+        errors.append("stall watcher uses a retired reader or fallback")
+    if not all(token in wake for token in ('"room", "sessions"', "--running", "--provider", '"room", "turns"',
+                                           "has_more", "next_cursor", "tool_states")):
+        errors.append("stall watcher Room pagination or tool-state contract missing")
+    return errors
 
 
 def body(source, name):
@@ -42,8 +111,9 @@ def violations(sources):
     for path in ("oc_allocator_demand.py", "oc_allocator_plan.py", "allocator_stability/oracle.py",
                  "oc_allocator_loop.py", "oc_allocator_price.py"):
         text = sources[path]
-        if any(token in text for token in ('rpartition("|")', 'partition("|")', "_price_entry(", "_price_parts(",
-                                           "_split_pair(", "_seat_account(", "_typed_prices(", "_price_cells(")):
+        if packed_lookup(text) or any(token in text for token in (
+                'rpartition("|")', 'partition("|")', "_price_entry(", "_price_parts(",
+                "_split_pair(", "_seat_account(", "_typed_prices(", "_price_cells(")):
             errors.append(f"packed allocator shim in {path}")
     if "VARIANTS =" in sources["oc_preflight.py"]:
         errors.append("local effort registry")
@@ -58,6 +128,46 @@ def violations(sources):
 
 def test_landed_core_has_no_retired_paths():
     assert violations({path: (SCRIPTS / path).read_text() for path in FILES}) == []
+
+
+def test_running_callers_have_no_retired_paths():
+    assert caller_violations({path: (SCRIPTS / path).read_text() for path in CALLERS}) == []
+
+
+@pytest.mark.parametrize(("path", "old", "new", "expected"), [
+    ("oc_running.py", "from oc_client import model_ref_str",
+     "from oc_client import model_ref_str, oc_list as other_reader",
+     "non-Room running reader in oc_running.py"),
+    ("oc_running_accounts.py", "from __future__ import annotations",
+     "from __future__ import annotations\nfrom oc_claude_view import host_record as hidden_reader",
+     "non-Room running reader in oc_running_accounts.py"),
+    ("oc_running_accounts.py", "from __future__ import annotations",
+     "from __future__ import annotations\nimport sqlite3 as hidden_reader",
+     "non-Room running reader in oc_running_accounts.py"),
+    ("oc_running.py", 'page.get("has_more")', 'page.get("truncated")',
+     "running pagination or store cleanup missing"),
+    ("engine/switchboard/admission.py", "from oc_running import running_envelope",
+     "from oc_running import collect_running", "admission bypasses shared running envelope"),
+    ("oc_peek.py", "return Room.open()", "return oc_sessions()", "peek SID resolver reads around Room"),
+    ("oc_peek.py", "targets, status, room_ok = await asyncio.to_thread(_room_targets, args.sid)",
+     "targets, status, room_ok = oc_sessions(), {}, {}", "peek SID path enters a native inventory"),
+    ("stallwatch/wake.sh", '"room", "sessions"', '"view --running"', "stall watcher uses a retired reader or fallback"),
+    ("stallwatch/wake.sh", '"room", "turns"', '"peek --sid"', "stall watcher Room pagination or tool-state contract missing"),
+])
+def test_running_guards_reject_planted_side_paths(path, old, new, expected):
+    sources = {p: (SCRIPTS / p).read_text() for p in CALLERS}
+    assert old in sources[path]
+    sources[path] = sources[path].replace(old, new)
+    assert expected in caller_violations(sources)
+
+
+@pytest.mark.parametrize("path", ["oc_allocator_demand.py", "oc_allocator_plan.py", "allocator_stability/oracle.py",
+                                 "oc_allocator_loop.py", "oc_allocator_price.py"])
+def test_all_five_allocator_guards_reject_the_actual_packed_get(path):
+    sources = {p: (SCRIPTS / p).read_text() for p in FILES}
+    # The fifth price site was an f-string .get fallback, not a partition call.
+    sources[path] += '\ndef planted_multiplier(multipliers, key):\n    return multipliers.get(f"{key[0]}|{key[1]}")\n'
+    assert f"packed allocator shim in {path}" in violations(sources)
 
 
 @pytest.mark.parametrize(("path", "old", "new", "expected"), [

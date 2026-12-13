@@ -147,6 +147,18 @@ def wire_sources(state, monkeypatch):
     return host
 
 
+def open_scene_rooms(monkeypatch, state):
+    """Direct ``Room.open()`` callers read this scene's real store through a fresh closable reader each time."""
+    from engine.room import Room
+    from engine.seats import Seats
+
+    def opening(cls, path=None):
+        meta = state.open_meta_snapshot()
+        return Room.over(meta.store, meta=meta, seats=Seats(meta.store, roles=state.seats.roles), clock=meta.clock)
+
+    monkeypatch.setattr(Room, "open", classmethod(opening))
+
+
 def display_window(state):
     """Existing Window shape over source metadata, with no substituted canonical answer."""
     from oc_view_now import Window
@@ -300,11 +312,12 @@ def test_d2_05_running_acquires_positive_room_state_on_each_backend(scene, monke
     import oc_running
     state = scene(backend=backend, phase="running", workers=False)
     wire_sources(state, monkeypatch)
+    open_scene_rooms(monkeypatch, state)
     result = asyncio.run(oc_running.collect_running(no_workflowy=True))
     assert "error" not in result and result["empty"] is False
     assert state.sid in result["active"]
     assert state.sid in {s["id"] for s in result["sessions"]}
-    state.require("sessions", "session", "program", scenario="D2.05")
+    state.require("sessions", scenario="D2.05")
 
 
 def test_d2_05_unread_running_source_is_not_an_empty_idle_proof(scene, monkeypatch):
@@ -312,10 +325,12 @@ def test_d2_05_unread_running_source_is_not_an_empty_idle_proof(scene, monkeypat
     import oc_running
     state = scene(backend="opencode", phase="running", silent=("antigravity",), workers=True)
     wire_sources(state, monkeypatch)
+    open_scene_rooms(monkeypatch, state)
     result = asyncio.run(oc_running.collect_running(no_workflowy=True))
     assert "error" not in result and state.sid in result["active"]
     assert result["exit"] != 0 and result["notes"], "D2.05: Silent Room coverage was presented as complete."
-    state.require("sessions", "session", scenario="D2.05")
+    assert any("antigravity" in note and "silent" in note for note in result["notes"])
+    state.require("sessions", scenario="D2.05")
 
 
 def test_d2_07_older_neon_preflight_uses_room_without_the_leftover_rpc(scene, monkeypatch):

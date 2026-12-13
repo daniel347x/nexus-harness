@@ -34,7 +34,9 @@ flowchart LR
     end
 
     subgraph Billing["Unified Consumers (Zero Hardcoded Provider/Family Tables)"]
-        RUNACC["scripts/oc_running_accounts.py<br/>(PROVIDER_POOLS deleted; covers all 11 non-ledger plans)<br/>session_pool · usage_facts · build_running_json"]
+        RUNACC["scripts/oc_running_accounts.py<br/>(PROVIDER_POOLS and usage_facts deleted)<br/>session_pool · build_running_json over active Room rows only<br/>public account · typed provider/model/agent · created/recency"]
+        ROOM["Room.sessions(running=True) · fully cursor-paged<br/>oc_running.collect_running (zero native inventory or usage SQL)<br/>exact Room parent IDs for ownership; missing facts stay null"]
+        GLOBAL["Only three global account/config reads:<br/>plan_labels · claude_default_label · chatgpt_active_label"]
         BILLPLUG["plugins/billing-identity.ts via companion-schema.ts<br/>(billedProviders() from allocator-providers/2)<br/>-> billing-identity/YYYY-MM-DD.jsonl"]
         POS["scripts/oc_posture.py & oc_seat_posture.py<br/>(METER_FAMILIES, CALL_FAMILIES, PRIMARY_WINDOW, PEAK_FAMILIES,<br/>DEEPSEEK_POOLS, FAMILY_WORDS deleted)"]
         VIEWU["scripts/oc_view_usage.py & allocator_status.py<br/>(FAMILY_NAMES deleted; parse_account_filter)"]
@@ -50,10 +52,17 @@ flowchart LR
     TRY --> PCHK & USGREP
     SUBPY --> API --> ADAP
     SUBPY --> NAT
-    SUBPY --> RUNACC & POS & PCHK
+    SUBPY --> GLOBAL & POS & PCHK
+    GLOBAL --> RUNACC
+    ROOM --> RUNACC
     BILLPLUG -.->|"joined by billing_account"| SUBPY
     BILLPLUG -.->|"day files"| USGREP
 ```
+
+Running-session identity and custody come only from `Room`: Claude and Neon keep the session's projected account,
+never the default for new work. OpenCode ChatGPT retains its declared follow-active semantics. Missing model,
+provider or agent stays null; OpenCode context tokens and unavailable call timestamps are not filled from
+`usage.sqlite`. The proxy status footer is separate operational telemetry, not another session inventory.
 
 ## 2. Subscription providers and account semantics
 

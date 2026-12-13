@@ -36,9 +36,9 @@ def capped_look():
     prices = f["prices"]["programs"]["[ap:EXAMPLE]"]
     prices.update(backlog_line_hours=100, overhead_seat_hours_per_hour={"conductor": 1})
     prices["prices"] = {
-        "gpt-6.1-sol@xhigh|implementers": {"chatgpt:personal/weekly": {
+        ("gpt-6.1-sol@xhigh", "implementers"): {"chatgpt:personal/weekly": {
             "mean": .001, "p90": .001, "label": "measured"}},
-        **{f"{seat}|conductor": {f"{pool}:main/weekly": {
+        **{(seat, "conductor"): {f"{pool}:main/weekly": {
             "mean": .001, "p90": .001, "label": "measured"}}
            for seat, pool in ((SPEC["kimi"], "kimi"), (SPEC["opus"], "claude"))}}
     f["programs"]["programs"], f["prices"]["programs"] = [], {}

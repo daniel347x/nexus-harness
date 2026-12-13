@@ -29,6 +29,7 @@ import sqlite3
 
 
 from published_source import stable_entry
+from allocator_stability.frozen import canonical, canonical_key, digest, jsonable, load
 
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -59,30 +60,13 @@ def _timed(timings, name, reader, *args, **kwargs):
 
 
 def _json_key(key):
-    """One mapping key as JSON text: a typed price pair becomes its own two-part text at this disk boundary."""
-    if isinstance(key, str):
-        return key
-    if isinstance(key, (tuple, list)):
-        return "|".join(str(part) for part in key)
-    return str(key)
+    """One mapping key as canonical JSON text; a typed pair carries the replay codec's tag."""
+    return canonical_key(key)
 
 
 def _jsonable(value):
-    """Data with every typed mapping key spelled as JSON text, so a look audit file round-trips."""
-    if isinstance(value, dict):
-        return {_json_key(key): _jsonable(item) for key, item in value.items()}
-    if isinstance(value, (list, tuple)):
-        return [_jsonable(item) for item in value]
-    return value
-
-
-def canonical(value):
-    return json.dumps(_jsonable(value), sort_keys=True, ensure_ascii=False, allow_nan=False,
-                      separators=(",", ":"))
-
-
-def digest(value):
-    return hashlib.sha256(canonical(value).encode("utf-8")).hexdigest()
+    """Data with every typed mapping key tagged as the replay codec writes it to disk."""
+    return jsonable(value)
 
 
 def state_dir():
@@ -92,7 +76,7 @@ def state_dir():
 
 def read_json(path, default=None):
     try:
-        return json.loads(Path(path).read_text(encoding="utf-8"))
+        return load(path)
     except FileNotFoundError:
         return copy.deepcopy(default)
 
@@ -160,30 +144,6 @@ def defaults(programs):
 
 def number(value):
     return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
-
-
-def _price_parts(key):
-    """One native-price key as (seat, ladder): a typed pair, or the pre-P5 text form for old fixtures."""
-    if isinstance(key, (tuple, list)):
-        parts = tuple(str(part) for part in key)
-        return parts[0], (parts[1] if len(parts) > 1 else "")
-    head, sep, rest = str(key).partition("|")
-    return head, rest
-
-
-def _price_entry(prices, seat, ladder):
-    """One seat's window cells for one ladder; the typed pair first, a stored text key only for old fixtures."""
-    entry = (prices or {}).get((seat, ladder))
-    if not entry:
-        entry = (prices or {}).get(f"{seat}|{ladder}")
-    return entry or {}
-
-
-def _split_pair(key):
-    """One 'seat|account' identity as its two parts; partition keeps a multi-part account intact."""
-    text = str(key)
-    head, sep, tail = text.partition("|")
-    return (head, tail) if sep else (text, "")
 
 
 def epoch(value):
@@ -302,7 +262,7 @@ def paced_room(window, end, now, aim):
 #   id=oc-allocator-loop@chatgpt_same_plan_priors,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Prices unused ChatGPT work cells from personal on the same plan and model; exact-seat transfers are priors and nearest-level fallbacks stay unmeasured with source identities while ledger history is untouched.,
+#   comment=Prices unused ChatGPT work cells from personal on the same plan and model; exact-seat transfers are priors and nearest-level fallbacks stay unmeasured with source identities while ledger history is untouched, and every native price key is the typed (seat, ladder) pair with no packed text key read.,
 # ]
 def chatgpt_same_plan_priors(prices, windows, programs=None):
     """Supply labelled work-account prices, never measured work-account history.
@@ -310,6 +270,7 @@ def chatgpt_same_plan_priors(prices, windows, programs=None):
     Prefer the identical seat. Missing thinking levels borrow the nearest level
     at or above them, then the nearest below, and remain unmeasured. No source
     anywhere stays null and explicit; this function does not invent a zero.
+    Every native price key is the typed ``(seat, ladder)`` pair, never packed text.
     """
     result = copy.deepcopy(prices)
     work_windows = {w["id"]: w["id"].replace("chatgpt:work/", "chatgpt:personal/", 1)
@@ -330,7 +291,7 @@ def chatgpt_same_plan_priors(prices, windows, programs=None):
             abs(levels.index(s.partition("@")[2]) - rank), s), default=None)
     def prior_label(label, same_seat):
         return "prior" if same_seat and label in {"measured", "prior"} else "unmeasured"
-    requested = {_price_parts(key)[0] for p in result.get("programs", {}).values()
+    requested = {key[0] for p in result.get("programs", {}).values()
                  for key in p.get("prices", {})}
     for p in (programs or {}).get("programs", []):
         requested.update(s["seat"] for b in list(p["ladders"].values()) +
@@ -368,20 +329,18 @@ def chatgpt_same_plan_priors(prices, windows, programs=None):
         source_m, target_m = multipliers.get("chatgpt:personal", 1), multipliers.get("chatgpt:work", 1)
         scale = target_m / source_m if source_m else 1
         transfers, missing = [], []
-        for target_key, target in cells.items():
-            seat, ladder = _price_parts(target_key)
+        for (seat, ladder), target in cells.items():
             for wid, source_wid in work_windows.items():
                 if number(target.get(wid, {}).get("mean")):
                     continue
                 candidates = {}
-                for name, value in cells.items():
-                    cand_seat, cand_ladder = _price_parts(name)
+                for (cand_seat, cand_ladder), value in cells.items():
                     if cand_ladder == ladder and number(value.get(source_wid, {}).get("mean")):
                         candidates[cand_seat] = value[source_wid]
                 source_seat = nearest(seat, candidates)
                 if not source_seat:
                     if wid in target:
-                        missing.append(target_key)
+                        missing.append(f"{seat}|{ladder}")
                     continue
                 source = candidates[source_seat]
                 target[wid] = {**copy.deepcopy(source), "mean": source["mean"] * scale,
@@ -405,13 +364,15 @@ def chatgpt_same_plan_priors(prices, windows, programs=None):
 #   id=oc-allocator-loop@build_problem,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Joins native prices and raw flights then applies demand once per adapted copy before standing costs; absent sections preserve bytes and capped standing bookings remain intact.,
+#   comment=Joins native prices and raw flights then applies demand once per adapted copy before standing costs; absent sections preserve bytes and capped standing bookings remain intact, and native price cells are keyed by the typed (seat, ladder) pair.,
 # ]
 def build_problem(windows, programs, prices, state, now):
     """The cross-gate join of §6.6; inputs are never mutated.
 
     prices.programs[key] carries the §6.6 pricing fields. spend, commitments and
     in-flight totals are native-unit maps, not sums of unlike windows.
+    Native price cells are keyed by the typed ``(seat, ladder)`` pair; no packed
+    text key is read.
     Parent-point rates multiply by the declared child-points-per-parent-point
     ratio; target-native rates are not converted again. Unknown conversions
     leave child point prices unmeasured, not copied from the parent allowance.
@@ -682,7 +643,7 @@ def build_problem(windows, programs, prices, state, now):
             if (session.get("pool") not in {w["account"], w["pool"]} or
                     not window_scope_matches(w, seat["seat"])):
                 continue
-            cell = _price_entry(p.get("prices"), seat["seat"], ladder).get(w["id"])
+            cell = (p.get("prices") or {}).get((seat["seat"], ladder), {}).get(w["id"])
             if cell is None or cell.get("label") == "unmeasured" or not number(cell.get("mean")):
                 unknown_flights.add(session.get("sid"))
                 continue
@@ -1232,7 +1193,7 @@ def apply_rules(problem, state, *, hard_accounts=None, watch_accounts=None):
 
 
 def price_cell(p, seat, ladder):
-    return _price_entry(p.get("prices"), seat["seat"], ladder)
+    return (p.get("prices") or {}).get((seat["seat"], ladder), {})
 
 
 def login_expiry(windows, account):
@@ -1939,7 +1900,7 @@ def cost_profile(p, row, windows, hours=1, *, trusted=False):
             for w in windows:
                 if not choice_uses_window(p, row, ladder, seat, block, w, windows):
                     continue
-                cell = _price_entry(p.get("prices"), seat["seat"], ladder).get(w["id"])
+                cell = (p.get("prices") or {}).get((seat["seat"], ladder), {}).get(w["id"])
                 if (cell is not None and number(cell.get("mean")) and
                         not (trusted and cell.get("label") == "unmeasured")):
                     high = cell.get("p90") if number(cell.get("p90")) else cell["mean"]
@@ -2001,7 +1962,7 @@ def choice_uses_window(p, row, ladder, seat, block, window, windows):
         return False
     routes = [r for r in routes_for(p, ladder, windows, block) if r["seat"] == seat.get("seat")]
     return any(r["account"] == window["account"] for r in routes) if routes else (
-        window["id"] in _price_entry(p.get("prices"), seat.get("seat"), ladder))
+        window["id"] in (p.get("prices") or {}).get((seat.get("seat"), ladder), {}))
 
 
 def uses_scoped_window(p, window, windows, row=None):
@@ -3975,10 +3936,13 @@ def perform_overhead_notices(record, path, problem, history, last, *, running, s
 #   id=oc-allocator-loop@planned_login_work,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Reads expected busy period-zero seat-hours for the selector and stand comparison; only primary hours carry applied duty including role overrides and preview fleet work.,
+#   comment=Reads expected busy period-zero seat-hours for the selector and stand comparison; only primary hours carry applied duty including role overrides and preview fleet work, and every forecast seat-hours key is the typed (seat, account) pair.,
 # ]
 def planned_login_work(problem, allocation, fresh_logins):
-    """Use expected busy primary hours beside unchanged support and Conductor hours."""
+    """Use expected busy primary hours beside unchanged support and Conductor hours.
+
+    Every forecast seat-hours key is the typed ``(seat, account)`` pair.
+    """
     work = {"claude": {}, "chatgpt": {}}
     programs = {p["key"]: p for p in problem["programs"]}
     forecasts = allocation.get("solver", {}).get("forecasts", {})
@@ -4000,7 +3964,7 @@ def planned_login_work(problem, allocation, fresh_logins):
                     if block.get("ladder") == "implementers"}
                 hours = sum(value * (duty if name in primary else 1)
                             for name, cells in first.get("seat_hours", {}).items()
-                            for route, value in cells.items() if _split_pair(route)[1] == account)
+                            for (_route_seat, route_account), value in cells.items() if route_account == account)
             else:
                 p = programs.get(row["key"])
                 hours = 0
@@ -4376,14 +4340,13 @@ def _fleet_plan_room(problem, allocation, account):
             for name, cells in first.get("seat_hours", {}).items():
                 ladder = p.get("role_overrides", {}).get(name.removeprefix("role:"), {}).get(
                     "ladder", name) if name.startswith("role:") else name
-                for identity, hours in cells.items():
-                    key, source = _split_pair(identity)
+                for (key, source), hours in cells.items():
                     if not source.startswith("chatgpt:") or hours <= 0:
                         continue
                     for w in fleet.windows:
                         if w["account"] != account or not window_scope_matches(w, key):
                             continue
-                        cell = _price_entry(p.get("prices"), key, ladder).get(w["id"], {})
+                        cell = (p.get("prices") or {}).get((key, ladder), {}).get(w["id"], {})
                         if number(cell.get("mean")):
                             mean, high = cell["mean"], cell.get("p90")
                             proposed.setdefault(w["id"], []).append((mean * hours,
@@ -4475,10 +4438,12 @@ def _fleet_decision(problem, allocation, fresh, last, deadline, *, timings=None)
 #   id=oc-allocator-loop@decide,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Preserves the fleet and Claude stand comparison under one deadline and reports unheld held and fleet solve wall timings only through the caller diagnostic sink.,
+#   comment=Preserves the fleet and Claude stand comparison under one deadline and reports unheld held and fleet solve wall timings only through the caller diagnostic sink; the stand comparison reads each forecast seat-hours key as the typed (seat, account) pair.,
 # ]
 def decide(problem, last, *, fresh_logins=None, timings=None):
     """Resolve the Claude stand through the actual solver/fill, under one budget.
+
+    Every forecast seat-hours key is the typed ``(seat, account)`` pair.
 
     Solve unheld first. Only a fresh different Claude route inside the stand
     needs a held pass. Its route restrictions apply before that pass, so the
@@ -4511,11 +4476,12 @@ def decide(problem, last, *, fresh_logins=None, timings=None):
     if not different:
         forecasts = unheld.get("solver", {}).get("forecasts", {})
         different = any(
-            hours > 0 and _split_pair(route)[1] in accounts
+            hours > 0 and route_account in accounts
             for row in unheld["programs"] if unheld_fresh.get(row["key"], {}).get("claude") and
             not row.get("preview_only") and row["state"] in {"running", "starting"} and row.get("lines", 0) > 0
             for first in forecasts.get(row["key"], [])[:1]
-            for cells in first.get("seat_hours", {}).values() for route, hours in cells.items())
+            for cells in first.get("seat_hours", {}).values()
+            for (_route_seat, route_account), hours in cells.items())
     held_fresh = {}
     if different:
         held = _decide_once(held_problem, last, fresh_logins=held_fresh,

@@ -32,9 +32,9 @@ def test_inputs24_scoped_dated_line_agrees_without_another_bucket(scope, kind, m
     f["windows"].append(scoped)
     measured = f["prices"]["programs"]["[ap:EXAMPLE]"]
     key = "claude-fable-5-2@max" if model else "gpt-6.1-sol@xhigh"
-    measured["prices"][key + "|implementers"] = {account["id"]: {
+    measured["prices"][(key, "implementers")] = {account["id"]: {
         "mean": .001, "p90": .001, "label": "measured"}}
-    measured["prices"][key + "|implementers"][scoped["id"]] = {
+    measured["prices"][(key, "implementers")][scoped["id"]] = {
         "mean": .6, "p90": .6, "label": "measured"}
     state = loop.initial_state()
     state["programs"]["[ap:EXAMPLE]"] = {"state": "queued", "lines": 0,
@@ -105,8 +105,8 @@ def test_inputs24_no_scoped_windows_keep_identical_answers(monkeypatch):
                 window.get("scope", "account") == "account" and not window.get("rolling") and
                 not window.get("opens_at_first_use") and window.get("resets_at") is not None)
     monkeypatch.setattr(windows, "has_paced_line", prior)
-    assert json.dumps(plan.solve(pr, time_limit=15), sort_keys=True) == json.dumps(actual_solver, sort_keys=True)
-    assert json.dumps(loop.greedy_fill(pr), sort_keys=True) == json.dumps(actual_fill, sort_keys=True)
+    assert plan._json(plan.solve(pr, time_limit=15)) == plan._json(actual_solver)
+    assert plan._json(loop.greedy_fill(pr)) == plan._json(actual_fill)
 
 
 @pytest.mark.parametrize("reading,expected", [
@@ -193,8 +193,8 @@ def test_inputs24_available_models_keep_identical_answers(monkeypatch):
     pr["windows"][0]["models"] = {"gpt-6-astra": {"available": True}}
     actual_solver, actual_fill = plan.solve(pr, time_limit=15), loop.greedy_fill(pr)
     monkeypatch.setattr(windows, "model_available", lambda *args, **kwargs: True)
-    assert json.dumps(plan.solve(pr, time_limit=15), sort_keys=True) == json.dumps(actual_solver, sort_keys=True)
-    assert json.dumps(loop.greedy_fill(pr), sort_keys=True) == json.dumps(actual_fill, sort_keys=True)
+    assert plan._json(plan.solve(pr, time_limit=15)) == plan._json(actual_solver)
+    assert plan._json(loop.greedy_fill(pr)) == plan._json(actual_fill)
 
 
 @pytest.mark.parametrize("used", [False, True])

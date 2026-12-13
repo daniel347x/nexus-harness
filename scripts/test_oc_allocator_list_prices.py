@@ -26,8 +26,8 @@ def inputs():
     compiled = {"programs": [p], "horizon_hours": 6}
     prices = {"rates": {"rows": [], "bootstrap": data["bootstrap"]},
               "programs": {p["key"]: {
-                  "prices": {f"{PRIME}|implementers": {CASH: {"mean": None, "p90": None, "label": "unmeasured"}},
-                             "alternative@max|implementers": {
+                  "prices": {(PRIME, "implementers"): {CASH: {"mean": None, "p90": None, "label": "unmeasured"}},
+                             ("alternative@max", "implementers"): {
                                  windows[1]["id"]: {"mean": .01, "p90": .01, "label": "measured"}}},
                   "options": copy.deepcopy(p["options"]), "backlog_line_hours": 6}}}
     state = loop.initial_state()
@@ -48,7 +48,7 @@ def test_prime27_cash_native_cell_and_all_windows_use_existing_prior_spread():
     before = copy.deepcopy((w, c, r, s))
     p = loop.build_problem(w, c, r, s, NOW)["programs"][0]
     for wid in (CASH, "openrouter:main/wallet"):
-        cell = p["prices"][f"{PRIME}|implementers"][wid]
+        cell = p["prices"][(PRIME, "implementers")][wid]
         assert cell["mean"] == pytest.approx(10)
         assert cell["p90"] == pytest.approx(evaluator._prior_p90(10))
         assert cell["label"] == "unmeasured"
@@ -61,18 +61,18 @@ def test_prime27_option_bootstrap_and_native_join_agree_without_measured_calls(r
     p = c["programs"][0]
     p["ladders"]["implementers"]["seats"][0]["routes"][0]["pool"] = route
     result = evaluator.option_ratios(p, {"now": NOW, "windows": w, "rates": r["rates"], "runs": 2})
-    native = result["prices"][f"{PRIME}|implementers"][CASH]
+    native = result["prices"][(PRIME, "implementers")][CASH]
     assert native == {"mean": 10, "p90": 21.81, "label": "unmeasured"}
-    assert joined()["programs"][0]["prices"][f"{PRIME}|implementers"][CASH]["mean"] == native["mean"]
+    assert joined()["programs"][0]["prices"][(PRIME, "implementers")][CASH]["mean"] == native["mean"]
 
 
 @pytest.mark.parametrize("label", ["measured", "prior", "unmeasured"])
 def test_prime27_existing_numeric_cells_are_byte_identical(label):
     w, c, r, s = inputs()
     cell = {"mean": 1.234567891, "p90": 3.1415926535, "label": label, "basis": "Retain this source."}
-    r["programs"][c["programs"][0]["key"]]["prices"][f"{PRIME}|implementers"][CASH] = cell
+    r["programs"][c["programs"][0]["key"]]["prices"][(PRIME, "implementers")][CASH] = cell
     before = evaluator._canonical(cell)
-    actual = loop.build_problem(w, c, r, s, NOW)["programs"][0]["prices"][f"{PRIME}|implementers"][CASH]
+    actual = loop.build_problem(w, c, r, s, NOW)["programs"][0]["prices"][(PRIME, "implementers")][CASH]
     assert evaluator._canonical(actual) == before
 
 
@@ -155,7 +155,7 @@ def test_prime27_unpublished_cache_class_uses_input_price_visibly(token_class):
     assert rate["label"] == "unmeasured"
     noun = "cache writes" if token_class == "cache_write" else "cache reads"
     assert f"{noun} priced at the input rate" in rate["fallback"]
-    cell = loop.build_problem(w, c, r, s, NOW)["programs"][0]["prices"][f"{PRIME}|implementers"][CASH]
+    cell = loop.build_problem(w, c, r, s, NOW)["programs"][0]["prices"][(PRIME, "implementers")][CASH]
     assert cell["mean"] == pytest.approx(10)
     assert f"{noun} priced at the input rate" in cell["basis"]
     # A published price wins, even if zero: this is not a new minimum price.
@@ -189,7 +189,7 @@ def test_prime27_twenty_dollar_line_binds_in_every_engine(engine):
         profile = answer["solver"]["profiles"][p["key"]].get(CASH, [])
         assert sum(part["mean"] for part in profile) <= 20
     elif engine == "fits_now":
-        rate = p["prices"][f"{PRIME}|implementers"][CASH]
+        rate = p["prices"][(PRIME, "implementers")][CASH]
         # A null input must remain a null profile, not a fixture TypeError.
         profile = {CASH: [{"start": NOW, "end": NOW + 6 * 3600,
                           "mean": rate["mean"] * 6 if rate["mean"] is not None else None,

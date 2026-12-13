@@ -5,25 +5,15 @@ remain visible; root enrichment is optional, size/count/time bounded, and never 
 """
 from __future__ import annotations
 
-import asyncio
 import json
-import os
 import re
-import sys
 import time
 import urllib.request
-from pathlib import Path
 
-from oc_client import OPENCODE_BASE, model_ref_str, oc_get, oc_list
+from oc_client import model_ref_str
 from session_kinds import has_trait
 
 ROOT_LIMIT = 4
-ROOT_BYTES = 16 * 1024
-ROOT_TOTAL_BYTES = 48 * 1024
-WORKFLOWY_SECONDS = 2.5
-VERIFY_PROCESS_SECONDS = 3.5
-ACTIVE_SECONDS = 30         # the active list: a loaded OpenCode answers slowly (6-7 s seen), not never; UNKNOWN past this
-INVENTORY_SECONDS = 30      # the API session listing's deadline when OpenCode's database cannot be read
 # The ownership ladder lives in Meta's rules (spec [ap:VXED27] §5 M1) and its callers import it from there (M1a); its
 # helpers are re-exported here until their callers move.
 from engine.meta.rules import MANAGER_AGENTS, Owner, brief, metadata, program_handle  # noqa: E402,F401
@@ -59,94 +49,6 @@ def is_manager_session(session) -> bool:
     return not any(md.get(key) for key in (
         "quick", "program", "socket", "parent_seat", "seat_base", "warm_sid", "fork", "forked_from",
         "conductor_sid", "conductor", "conductor_n", "seat_role"))
-
-
-def _tenure_row(item: dict) -> dict:
-    """One tenure in the shape the registry-shaped readers consume: Room's projection plus report, execution and
-    the legacy opencode_session_id an older reader matches an OpenCode base session by."""
-    row = dict(item)
-    row["report"] = item.get("report_ap")
-    session = item.get("session")
-    row["execution"] = {"backend": item.get("backend"), "id": session,
-                        "model": item.get("model"), "variant": item.get("variant")}
-    row["opencode_session_id"] = session if str(session or "").lower().startswith("ses_") else None
-    return row
-
-
-def _room_tenures(program: str) -> list[dict]:
-    """Every tenure of one program, newest first, drained fail-closed through oc_common.all_tenures."""
-    from engine.room import Room
-    from oc_common import all_tenures
-    room = Room.open()
-    try:
-        return [_tenure_row(item) for item in all_tenures(room, program, index_only=True)]
-    finally:
-        room.store.close()
-
-
-# @beacon[
-#   id=oc-running@read_running_roots,
-#   slice_labels=opc-basic,
-#   kind=ast,
-#   comment=Optional bounded root identity enrichment for active ownership candidates only: the root's own program_interface mapping is the identity gate (an empty sessions mirror still passes) and every tenure of the program is drained from Room.tenures into registry_rows/registry; no reports, socket reads or renders.,
-# ]
-async def read_running_roots(handles):
-    from oc_view import Workflowy, extract_yaml_block
-
-    facts = {}
-    notes = []
-    degraded = set()
-
-    async def read():
-        total = 0
-        async with Workflowy() as wf:
-            for handle in handles[:ROOT_LIMIT]:
-                try:
-                    header = await wf.call("node", "read", {"node_handle": handle, "size_only": True})
-                    size = re.search(r"(\d+) bytes", header)
-                    if not size or int(size[1]) > ROOT_BYTES or total + int(size[1]) > ROOT_TOTAL_BYTES:
-                        notes.append("some program roots exceed the lightweight read budget")
-                        continue
-                    total += int(size[1])
-                    text = await wf.call("node", "read", {"node_handle": handle, "max_lines": 120})
-                    # Never parse a clamped/changed/oversized note as a complete registry.
-                    if len(text.encode("utf-8")) > ROOT_BYTES + 1024 or "[note:" in text or text.startswith("⚠"):
-                        continue
-                    block = extract_yaml_block(text, "program_interface")
-                    iface = (block if isinstance(block, dict) else {}).get("program_interface")
-                    if not isinstance(iface, dict):
-                        continue
-                    policy = (extract_yaml_block(text, "policy") or {}).get("policy")
-                    name = header.splitlines()[0]
-                    name = re.sub(r"^\[name:[^\]]*\]\s*", "", name)
-                    name = re.sub(r"^\[ap:[^\]]*\]\s*", "", name)
-                    name = re.sub(r"(?:\s+#[^\s#]+)+\s*$", "", name)
-                    ap = re.search(r"\[ap:[A-Z0-9]+\]", header.splitlines()[0], re.I)
-                    canonical = program_handle(ap[0]) if ap else handle
-                    try:
-                        rows = _room_tenures(canonical)
-                    except Exception:  # noqa: BLE001 — unreadable tenure rows are said, never a guessed registry
-                        rows = []
-                        degraded.add("the tenure rows of some program roots could not be read")
-                    facts[handle] = {"validated": True, "name": name,
-                                     "canonical": canonical,
-                                     "quick": isinstance(policy, dict) and policy.get("profile") == "quick",
-                                     "registry_rows": rows,
-                                     "registry": [row["session"] for row in rows if row.get("session")]}
-                except Exception:
-                    notes.append("some program roots could not be verified")
-
-    if degraded:
-        notes.extend(sorted(degraded))
-    if len(handles) > ROOT_LIMIT:
-        notes.append(f"program verification capped at {ROOT_LIMIT} roots")
-    if handles:
-        try:
-            await asyncio.wait_for(read(), timeout=WORKFLOWY_SECONDS)
-        except Exception:
-            notes.append("program verification unavailable/timed out; unverified labels retained")
-    return facts, list(dict.fromkeys(notes))
-
 
 
 async def verify_running_roots(handles):
@@ -433,80 +335,68 @@ def render_running(active, sessions, roots=None, proxy=None, notes=(), pools=Non
 #   id=oc-running@collect_running,
 #   slice_labels=opc-basic,opc-addressing,opc-room-api,opc-data-questions,
 #   kind=ast,
-#   comment=One three-backend running observation shared by text JSON and records: Room's running page alone proves work while exact-ID native metadata enriches Room-owned identity and placement. Preserve independent source coverage partial results and retained live IDs; unreadable canonical inventory is UNKNOWN rather than zero running.,
+#   comment=Drain Room.sessions(running=True) as the sole three-backend running inventory and project its typed model account and agent facts for text JSON and records. Read only exact Room parent IDs for ownership ancestry, never native inventories or usage SQL; retain every page's coverage and the separate proxy footer.,
 # ]
 async def collect_running(no_workflowy=False, verify_programs=False):
-    """The 3-backend running observation both projections share; nothing prints here.
+    """One Room-only observation shared by both presenters; no session facts are read around Room.
 
-    Room's running page decides which sessions are live; the native readers supply the inventory rows, the notes and
-    per-backend coverage (an unreadable backend is said, never an empty list). Returns
-    {'active', 'sessions', 'inventory', 'roots', 'proxy', 'notes', 'empty', 'exit'}, or {'error': …} when Room cannot
-    answer."""
-    from engine.meta.rules import ViewEntries  # Meta's grouping (spec VXED27 §5 M1)
-    from oc_claude_view import inventory as claude_inventory
-    from oc_client import oc_running_shells
-    from oc_view_now import agy_inventory, db_sessions, room_inventory, _session_from_room
+    Only running pages are enumerated. Exact parent IDs keep idle Manager/job ancestry available for the existing
+    ownership presenter without scanning unrelated historical rows. Unknown coverage stays visible on every page.
+    """
+    from engine.room import Room
+    from engine.meta.rules import ViewEntries
+    from oc_meta import _room_native
+    from oc_view_now import phase_token
 
-    notes: list[str] = []
-    result = 0
-    room = room_inventory()
-    for note in room["notes"]:
-        if note not in notes:
-            notes.append(note)
-    if not room["ok"]:
-        return {"error": "running sessions UNKNOWN: Room's running inventory could not be read"
-                         + (f" ({'; '.join(room['notes'])})" if room["notes"] else "")}
-    active = {sid: {"type": token} for sid, token in room["tokens"].items()}
-    opencode_ok = True
+    notes, items, active, coverage, as_of = [], {}, {}, {}, None
     try:
-        oc_active = oc_get("/api/session/active", timeout=ACTIVE_SECONDS)
-        if not isinstance(oc_active, dict):
-            raise ValueError("invalid active-session response")
-    except Exception as error:  # noqa: BLE001 — keep reading Claude and Antigravity independently
-        opencode_ok = False
-        notes.append(f"status UNKNOWN at {OPENCODE_BASE}: {brief(error, 180)}; OpenCode inventory UNKNOWN")
-        result = 2
-
-    if opencode_ok:
+        room = Room.open()
         try:
-            oc_running_shells()
-        except Exception as error:  # noqa: BLE001 — keep observed turns, without claiming full shell coverage
-            notes.append(f"OpenCode shell registry unreadable ({brief(error, 120)}); background waits UNKNOWN")
-            result = 2
-
-    claude = claude_inventory()
-    if not claude["ok"]:
-        if claude["note"]:
-            notes.append(claude["note"])
-        result = 2
-
-    agy = agy_inventory(live_only=True)
-    if agy["status"] == "unavailable":
-        if agy["note"]:
-            notes.append(agy["note"])
-        result = 2
-
-    if not active:
-        return {"active": {}, "sessions": [], "inventory": ViewEntries([], {}), "roots": {},
-                "proxy": None, "notes": notes, "empty": True, "exit": result}
-
-    oc_sessions_list: list = []
-    if opencode_ok:
-        oc_sessions_list = db_sessions("1 = 1", ())  # OpenCode's own database, read-only: milliseconds under any load
-        if oc_sessions_list is None:
-            try:
-                oc_sessions_list = oc_list("/api/session", timeout=INVENTORY_SECONDS,
-                                           deadline=time.monotonic() + INVENTORY_SECONDS)
-            except Exception as error:
-                oc_sessions_list = []
-                notes.append(f"session inventory unavailable: {brief(error, 120)}; active SIDs retained")
-                result = 2
-    sessions = oc_sessions_list + claude["sessions"] + agy["sessions"]
-    import oc_meta
-    sessions = [oc_meta._room_native(room["active"][s["id"]], s) if s.get("id") in room["active"] else s
-                for s in sessions]
-    known = {s.get("id") for s in sessions if isinstance(s, dict)}
-    sessions += [_session_from_room(item) for sid, item in room["active"].items() if sid not in known]
+            cursor = None
+            while True:
+                page = room.sessions(running=True, limit=500, cursor=cursor)
+                if not page.get("ok") or page.get("error"):
+                    raise RuntimeError((page.get("error") or {}).get("message") or "running inventory unreadable")
+                for source, state in (page.get("coverage") or {}).items():
+                    if coverage.get(source) in (None, "ok", "fresh") or state not in ("ok", "fresh"):
+                        coverage[source] = state
+                    if source in ("store", "index") and state not in ("ok", "fresh"):
+                        raise RuntimeError(f"{source}: {state}")
+                    if state in ("silent", "stale", "unknown", "unavailable"):
+                        notes.append(f"{source}: {state}")
+                notes.extend(page.get("stale") or ())
+                as_of = page.get("as_of")
+                for item in page.get("items") or ():
+                    items[item["id"]] = item
+                    active[item["id"]] = {"type": phase_token(item.get("phase")) or "unknown"}
+                if not page.get("has_more"):
+                    break
+                after = page.get("next_cursor")
+                if not after or after == cursor:
+                    raise RuntimeError("running inventory continuation missing or unchanged")
+                cursor = after
+            # These are exact ownership witnesses, never additional running candidates.
+            asked = set(items)
+            parents = {item["parent"] for item in items.values() if item.get("parent")} - asked
+            while parents:
+                asked.update(parents)
+                found = room.sessions_by_id(sorted(parents))
+                items.update(found)
+                parents = {item["parent"] for item in found.values() if item.get("parent")} - asked
+        finally:
+            room.store.close()
+    except Exception as error:  # noqa: BLE001 — an unreadable canonical inventory is never zero running
+        return {"error": f"running sessions UNKNOWN: {brief(error, 180)}"}
+    sessions = []
+    for item in items.values():
+        model = item.get("model")
+        native_model = ({"id": model["id"], "providerID": model.get("provider"),
+                         "variant": model.get("variant")} if isinstance(model, dict) else None)
+        row = _room_native(item, {"agent": item.get("agent"), "model": native_model})
+        for key in ("manager_session", "conductor_n", "fork_source", "lifetime_class"):
+            if item.get(key) is not None:
+                row["metadata"][key] = item[key]
+        sessions.append(row)
     roots = {}
     if verify_programs and not no_workflowy and sessions:
         from engine.meta.rules import RunningOwners  # Meta's ownership ladder (spec VXED27 §5 M1)
@@ -516,7 +406,8 @@ async def collect_running(no_workflowy=False, verify_programs=False):
     # Built after verification, exactly as the text renderer builds it: ownership evidence includes verified roots.
     inventory = ViewEntries(sessions, roots)
     return {"active": active, "sessions": sessions, "inventory": inventory, "roots": roots,
-            "proxy": proxy_states(), "notes": notes, "empty": False, "exit": result}
+            "proxy": proxy_states() if active else None, "notes": list(dict.fromkeys(notes)),
+            "empty": not active, "exit": 2 if notes else 0, "coverage": coverage, "as_of": as_of}
 
 
 def running_pool_labels(sessions):
@@ -524,11 +415,10 @@ def running_pool_labels(sessions):
 
     One ChatGPT active-account read and one subscriptions-registry read back the whole map; any
     unreadable source leaves its pools as `pool ?` (the JSON envelope carries the reason instead)."""
-    from oc_claude_view import host_record
     from oc_running_accounts import pool_map, resolve_pool_context
     try:
         context = resolve_pool_context()
-        mapped = pool_map(sessions, host_record, context.get("chatgpt_active"), context.get("plan_labels"))
+        mapped = pool_map(sessions, chatgpt_active=context.get("chatgpt_active"), plan_labels=context.get("plan_labels"))
     except Exception:  # noqa: BLE001 — a failed derivation blanks the column, never the rows
         return {}
     return {sid: (pool or "pool ?") for sid, (pool, _) in mapped.items()}
@@ -550,7 +440,7 @@ async def run_running(no_workflowy=False, verify_programs=False):
         print(render_running({}, [], notes=data["notes"]))
         return data["exit"]
     print(render_running(data["active"], data["sessions"], data["roots"], data["proxy"], data["notes"],
-                         running_pool_labels(data["sessions"])))
+                         running_pool_labels([s for s in data["sessions"] if s["id"] in data["active"]])))
     return data["exit"]
 
 
@@ -568,7 +458,7 @@ async def running_envelope(no_workflowy=False, verify_programs=False) -> dict:
 #   id=oc-running@run_running_json,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=view --running --json: the same collect_running observation projected as the seat allocator's envelope via running_envelope — every active session with its pool (Claude login from the host record; ChatGPT follows the active account), usage-ledger fields where the database has them, the accounts block by pool and seat role, Manager conversations included and counted; exit 2 on an unreadable active list with the explicit error envelope, no model call.,
+#   comment=view --running --json projects the shared Room-only running observation with typed model agent account and role facts; unknown fields remain absent or null and no usage-ledger or native-host enrichment occurs. Preserve account grouping Manager counts and explicit partial or error envelopes.,
 # ]
 async def run_running_json(no_workflowy=False, verify_programs=False):
     envelope = await running_envelope(no_workflowy=no_workflowy, verify_programs=verify_programs)

@@ -906,7 +906,9 @@ def test_w1_f1_room_programs_filters_execution_bundle_and_keyset_pages():
     assert rows == sorted(rows, key=lambda r: (r["status"] != "running", r["program"]))
     for row in rows:
         assert set(row) == {"program", "name", "kind", "status", "paused", "holder", "turn_live", "quiet_since",
-                            "active_sessions", "open_legs", "counts", "lifecycle", "pause", "version", "problems"}
+                            "active_sessions", "open_legs", "counts", "lifecycle", "pause", "version", "problems",
+                            "card_summary"}
+        assert row["card_summary"] is None
         assert row["counts"]["active_sessions"] == len(row["active_sessions"])
         assert "turn_live" in row["holder"]
     assert all(r["status"] == "running" for r in room.programs(running=True)["items"])
@@ -921,7 +923,7 @@ def test_w1_f1_room_programs_filters_execution_bundle_and_keyset_pages():
 
 def test_w4e_program_problems_survive_the_materialized_summary_round_trip(tmp_path, monkeypatch):
     """WO-1 (audit F1): a non-empty ProgramView.problems list reads identically from Room.program(P) and from the
-    materialized meta_program_summaries row Room.programs() serves, in the same 15-key canonical shape."""
+    materialized meta_program_summaries row Room.programs() serves, including the additive card summary."""
     from test_engine_program_summaries import W4EWorld, require_core
     require_core()
     world = W4EWorld(tmp_path, monkeypatch, programs=2, members=1)
@@ -939,7 +941,9 @@ def test_w4e_program_problems_survive_the_materialized_summary_round_trip(tmp_pa
                       if row["program"] == handle)
         assert listed["problems"] == wanted
         assert set(listed) == {"program", "name", "kind", "status", "paused", "holder", "turn_live", "quiet_since",
-                               "active_sessions", "open_legs", "counts", "lifecycle", "pause", "version", "problems"}
+                               "active_sessions", "open_legs", "counts", "lifecycle", "pause", "version", "problems",
+                               "card_summary"}
+        assert listed["card_summary"] == detail["data"]["card_summary"]
         stored = world.store.read("SELECT summary_json FROM meta_program_summaries WHERE handle=?", (handle,))
         assert stored and json.loads(stored[0]["summary_json"])["problems"] == wanted
     finally:

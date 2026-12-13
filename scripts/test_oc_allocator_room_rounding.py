@@ -10,7 +10,7 @@ import oc_allocator_plan as plan
 from test_oc_allocator_plan import GLM, kernel_check, problem, program, seat, solver, window
 
 
-FEASIBLE_BASE_SHA256 = "f43af2fb38460263ba37b42112c223809fe6d16b610be677db275a5f3546c7a3"
+FEASIBLE_BASE_SHA256 = "083bb8ed0f45806c529009721d8d31ffa32c54e2aafa3b228e0f42e0503836a1"
 FEASIBLE_WO1_METADATA = {
     "authorization": "[ap:9MKQ98]",
     "original_sha256": "7812b7491b5a172755cc8cf7ff6a3308bc8c0e5da5622087625569853ddfa3ee",
@@ -46,7 +46,7 @@ def rounding_problem(personal=.6, work=1.4):
                           window("zai:main", reset=1, limit=100)], horizon=1)
     for key, account in [("claude-opus-5-5@xhigh", "claude:personal"),
                          ("claude-fable-5-2@max", "claude:work")]:
-        result["programs"][0]["prices"][key + "|conductor"] = {
+        result["programs"][0]["prices"][(key, "conductor")] = {
             account + "/weekly": {"mean": 1, "p90": 1, "label": "measured"}}
     return result
 
@@ -196,7 +196,7 @@ def test_shared_physical_room_keeps_the_earlier_rank_running():
     for p in pr["programs"]:
         p["ladders"]["conductor"] = copy.deepcopy(conductor)
         p["overhead_seat_hours_per_hour"]["conductor"] = 1
-        p["prices"]["claude-opus-5-5@xhigh|conductor"] = {
+        p["prices"][("claude-opus-5-5@xhigh", "conductor")] = {
             "claude:personal/weekly": {"mean": 1, "p90": 1, "label": "measured"}}
     answer = native_answer(pr)
     first, other = answer["programs"]

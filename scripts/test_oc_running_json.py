@@ -3,7 +3,6 @@ import asyncio
 import contextlib
 import io
 import json
-import sqlite3
 import sys
 import unittest
 from pathlib import Path
@@ -12,24 +11,29 @@ from unittest.mock import AsyncMock, patch
 import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-import oc_claude_view
-import oc_client
 import oc_running as R
 import oc_running_accounts as A
 import oc_view as V
-import usage_db_store as Store
 from engine.meta.rules import ViewEntries
 
-
-def session(sid, title="task", parent=None, md=None, agent="sol", model="default"):
-    return {"id": sid, "title": title, "parentID": parent, "metadata": md, "agent": agent,
-            "model": {"providerID": "openai", "id": "sol", "variant": "high"} if model == "default" else model,
-            "location": {"directory": "/somewhere"}}
+CC = "cc-11111111-1111-4111-8111-111111111111"
+AGY = "agy-11111111-1111-4111-8111-111111111111"
 
 
-def pool(sid, model_provider, lookup=None, chatgpt=None, labels=None):
-    return A.session_pool(session(sid, model={"providerID": model_provider, "id": "m"}),
-                          lookup or (lambda _sid: None), chatgpt, labels)
+def S(name: str) -> str:
+    """The canonical OpenCode session id for one logical test name (a bare id is not a session id)."""
+    return name if name.startswith(("ses_", "cc-", "agy-")) else f"ses_{name}"
+
+
+def session(sid, title="task", parent=None, md=None, **room):
+    """One presenter row: Room's typed facts under `_room`, with the display identity beside it."""
+    facts = {"id": sid, **{key: value for key, value in room.items() if value is not None}}
+    return {"id": sid, "title": title, "parentID": parent, "metadata": md, "_room": facts,
+            "agent": facts.get("agent"), "model": facts.get("model")}
+
+
+def pool(sid, model_provider, chatgpt=None, labels=None):
+    return A.session_pool(session(S(sid), provider=model_provider, model={"id": "m"}), chatgpt, labels)
 
 
 class Pools(unittest.TestCase):
@@ -49,24 +53,35 @@ class Pools(unittest.TestCase):
         self.assertEqual(pool("s9", "openai", chatgpt="work"), ("chatgpt:work", True))
         self.assertEqual(pool("s10", "openai", chatgpt=None), (None, True))
 
-    def test_claude_login_is_the_host_records_word_only(self):
-        lookup = {"cc-a": {"account": {"label": "personal"}}, "cc-b": {"account": {}}, "cc-c": None}
-        self.assertEqual(A.session_pool({"id": "cc-a", "model": {"providerID": "anthropic", "id": "m"}},
-                                        lookup.get), ("claude:personal", False))
-        for sid in ("cc-b", "cc-d"):
-            self.assertEqual(A.session_pool({"id": sid, "model": {"providerID": "anthropic", "id": "m"}},
-                                            lookup.get), (None, False))
+    def test_claude_and_neon_logins_are_the_supplied_room_account_only(self):
+        """No host record, no selector fallback: the Room-projected account label is the whole custody."""
+        import oc_claude_view
+        with patch.object(oc_claude_view, "host_record",
+                          side_effect=AssertionError("a host record lookup is forbidden")), \
+             patch.object(oc_claude_view, "inventory",
+                          side_effect=AssertionError("a host inventory read is forbidden")):
+            self.assertEqual(A.session_pool(session(CC, backend="claude", account={"label": "personal"},
+                                                    model={"providerID": "anthropic"})),
+                             ("claude:personal", False))
+            self.assertEqual(A.session_pool(session(CC, backend="claude", model={"providerID": "anthropic"})),
+                             (None, False))
+            self.assertEqual(A.session_pool(session(AGY, backend="antigravity", account={"label": "ultra"})),
+                             ("neon:ultra", False))
+            self.assertEqual(A.session_pool(session(AGY, backend="antigravity")), (None, False))
+            # The `_room` block alone carries the same custody when no display field repeats it.
+            nested = {"id": CC, "_room": {"account": {"label": "work"}, "provider": "anthropic"}}
+            self.assertEqual(A.session_pool(nested), ("claude:work", False))
 
     def test_opencode_anthropic_session_is_never_a_guessed_max_login(self):
         self.assertEqual(pool("ses_x", "anthropic"), (None, False))
 
     def test_string_model_prefix_counts_as_provider(self):
-        self.assertEqual(A.session_pool({"id": "s", "model": "openrouter/deepseek/v4"},
-                                        lambda _s: None), ("openrouter", False))
+        row = session(S("s"), model="openrouter/deepseek/v4")
+        self.assertEqual(A.session_pool(row), ("openrouter", False))
 
     def test_metadata_model_is_the_fallback(self):
-        s = {"id": "s", "metadata": {"model": {"providerID": "zai-coding-plan", "id": "glm"}}}
-        self.assertEqual(A.session_pool(s, lambda _s: None, None, {"zai": "main"}), ("zai:main", False))
+        row = session(S("s"), md={"model": {"providerID": "zai-coding-plan", "id": "glm"}})
+        self.assertEqual(A.session_pool(row, None, {"zai": "main"}), ("zai:main", False))
 
 
 class Context(unittest.TestCase):
@@ -106,140 +121,109 @@ class Context(unittest.TestCase):
             self.assertEqual(context["plan_labels"], {})
 
 
-class UsageFacts(unittest.TestCase):
-    def build(self, tmp_path):
-        db = Store.connect(tmp_path / "usage.sqlite")
-        Store.upsert_session(db, {"id": "ses_w", "seat_role": "implementer", "agent": "quick-glm", "provider": "zai-coding-plan",
-                                  "first_call": 1000.0, "last_call": 2000.0})
-        Store.upsert_session(db, {"id": "ses_c", "agent": "conductor-agent", "first_call": 100.0, "last_call": 150.0})
-        Store.upsert_call(db, {"id": "r1", "session_id": "ses_w", "timestamp": 1500.0, "context_tokens": 9000})
-        Store.upsert_call(db, {"id": "r2", "session_id": "ses_w", "timestamp": 1800.0, "context_tokens": 42000})
-        db.commit()
-        db.close()
-        return str(tmp_path / "usage.sqlite")
-
-    def test_fields_come_only_where_the_database_has_them(self):
-        import tempfile
-        with tempfile.TemporaryDirectory() as tmp:
-            db = self.build(Path(tmp))
-            facts, note, degraded = A.usage_facts({"ses_w", "ses_c"}, db=db)
-            self.assertIsNone(note)
-            self.assertFalse(degraded)
-            self.assertEqual(facts["ses_w"], {"seat_role": "implementer", "agent": "quick-glm",
-                                              "started_at": 1000.0, "last_call_at": 2000.0, "context_tokens": 42000})
-            self.assertEqual(facts["ses_c"], {"agent": "conductor-agent", "started_at": 100.0, "last_call_at": 150.0})
-            self.assertNotIn("seat_role", facts["ses_c"])
-            facts, note, degraded = A.usage_facts({"ses_absent"}, db=db)
-            self.assertEqual(facts, {})
-            self.assertFalse(degraded)
-            self.assertIn("no rows for the running sessions", note)
-
-    def test_missing_database_is_a_note_never_manufactured_fields(self):
-        facts, note, degraded = A.usage_facts({"ses_w"}, db="/nonexistent/usage.sqlite")
-        self.assertEqual(facts, {})
-        self.assertTrue(degraded)
-        self.assertIn("usage database unavailable", note)
-        self.assertEqual(A.usage_facts(set())[:2], ({}, None))
-
-    def test_query_failure_is_a_note(self):
-        with patch.object(A.sqlite3, "connect", side_effect=sqlite3.OperationalError("locked")):
-            facts, note, degraded = A.usage_facts({"ses_w"})
-            self.assertEqual(facts, {})
-            self.assertTrue(degraded)
-            self.assertIn("unavailable", note)
-
-
 class Envelope(unittest.TestCase):
-    def envelope(self, active, sessions, *, notes=(), labels=None, chatgpt="work", db=None, records=None):
-        oc_claude_view._records.clear()
-        oc_claude_view._records.update(records or {})
+    def envelope(self, active, sessions, *, notes=(), labels=None, chatgpt="work", default_label="personal"):
         inventory = ViewEntries(sessions)
         context = {"chatgpt_active": chatgpt, "chatgpt_error": None, "plan_labels": labels or {}, "labels_error": None}
-        return A.build_running_json(inventory, active, notes=notes, context=context, db=db, now_ms=1_700_000_000_000)
+        with patch.object(A, "claude_default_label", lambda: default_label):
+            return A.build_running_json(inventory, active, notes=notes, context=context,
+                                        now_ms=1_700_000_000_000)
 
     def test_managers_are_included_counted_and_flagged(self):
-        manager = session("m", "Manager-Session-169", agent="manager")
-        manager["backend"] = "claude"                     # session_of always marks the host's sessions
-        sessions = [manager, session("job", parent="m", model=None),
-                    session("w", md={"program": "PROG01"}, model={"providerID": "zai-coding-plan", "id": "glm"})]
-        wire = self.envelope({"m": {}, "job": {}, "w": {"type": "running"}}, sessions,
-                             labels={"zai": "main"},
-                             records={"m": {"account": {"label": "personal"}}})
+        manager = session(CC, "Manager-Session-169", agent="manager", backend="claude",
+                          account={"label": "personal"}, model={"id": "claude", "providerID": "anthropic"})
+        sessions = [manager, session(S("job"), parent=CC),
+                    session(S("w"), md={"program": "PROG01"}, provider="zai-coding-plan",
+                            model={"id": "glm", "provider": "zai-coding-plan"})]
+        wire = self.envelope({CC: {}, S("job"): {}, S("w"): {"type": "running"}}, sessions, labels={"zai": "main"})
         rows = {r["sid"]: r for r in wire["sessions"]}
         self.assertEqual(wire["managers_active"], 1)
-        self.assertTrue(rows["m"]["manager"] and rows["m"]["role"] == "manager")
-        self.assertEqual(rows["m"]["pool"], "claude:personal")
-        self.assertEqual(rows["w"]["pool"], "zai:main")
-        self.assertIsNone(rows["job"]["pool"])
+        self.assertTrue(rows[CC]["manager"] and rows[CC]["role"] == "manager")
+        self.assertEqual(rows[CC]["pool"], "claude:personal")
+        self.assertEqual(rows[S("w")]["pool"], "zai:main")
+        self.assertIsNone(rows[S("job")]["pool"])
         self.assertIn("claude:personal", wire["accounts"])
-        self.assertEqual(wire["accounts"]["zai:main"], {"session": ["w"]})
-        self.assertEqual(wire["accounts"]["claude:personal"], {"manager": ["m"]})
+        self.assertEqual(wire["accounts"]["zai:main"], {"session": [S("w")]})
+        self.assertEqual(wire["accounts"]["claude:personal"], {"manager": [CC]})
 
     def test_accounts_block_groups_by_seat_role_and_stays_sorted(self):
-        sessions = [session(f"z{i}", md={"program": "PROG01"}, model={"providerID": "zai-coding-plan", "id": "glm"})
-                    for i in range(3)]
+        sessions = [session(S(f"z{i}"), md={"program": "PROG01"}, provider="zai-coding-plan",
+                            model={"id": "glm", "provider": "zai-coding-plan"}) for i in range(3)]
         wire = self.envelope({s["id"]: {} for s in sessions}, sessions, labels={"zai": "main"})
-        self.assertEqual(wire["accounts"], {"zai:main": {"session": ["z0", "z1", "z2"]}})
+        self.assertEqual(wire["accounts"], {"zai:main": {"session": [S("z0"), S("z1"), S("z2")]}})
 
-    def test_usage_fields_and_seat_role_preference(self):
-        import tempfile
-        with tempfile.TemporaryDirectory() as tmp:
-            store = Store.connect(Path(tmp) / "u.sqlite")
-            Store.upsert_session(store, {"id": "w", "seat_role": "helper", "agent": "db-agent",
-                                         "first_call": 10.0, "last_call": 20.0})
-            Store.upsert_call(store, {"id": "r", "session_id": "w", "timestamp": 15.0, "context_tokens": 7000})
-            store.commit()
-            store.close()
-            sessions = [session("w", md={"seat_role": "quick-helper"},
-                                model={"providerID": "openai", "id": "gpt"})]
-            wire = self.envelope({"w": {}}, sessions, db=str(Path(tmp) / "u.sqlite"))
-            row = wire["sessions"][0]
-            self.assertEqual(row["pool"], "chatgpt:work")
-            self.assertTrue(row["follows_active"])
-            self.assertEqual(row["seat_role"], "quick-helper")   # the session's own word wins over the database's
-            self.assertEqual(row["agent"], "sol")                # the live session's agent, not the database's
-            self.assertEqual(row["started_at"], 10_000)          # epoch ms on the wire
-            self.assertEqual(row["last_call_at"], 20_000)
-            self.assertEqual(row["context_tokens"], 7000)
-            self.assertFalse(any("usage database" in note for note in wire["notes"]))
+    def test_room_seat_role_timestamps_and_measured_context_without_a_usage_ledger(self):
+        opencode = session(S("w"), provider="openai", model={"id": "gpt"}, seat_role_id="helper",
+                           agent="quick-helper", created=10.0, recency=20.0,
+                           context={"state": "measured", "occupancy_tokens": 7000})
+        claude = session(CC, backend="claude", account={"label": "work"},
+                         model={"id": "claude", "providerID": "anthropic"},
+                         context={"state": "measured", "occupancy_tokens": 8000})
+        wire = self.envelope({S("w"): {}, CC: {}}, [opencode, claude])
+        rows = {r["sid"]: r for r in wire["sessions"]}
+        row = rows[S("w")]
+        self.assertEqual(row["pool"], "chatgpt:work")
+        self.assertTrue(row["follows_active"])
+        self.assertEqual(row["seat_role"], "helper")          # Room's typed seat role
+        self.assertEqual(row["agent"], "quick-helper")        # Room's typed agent, never a ledger value
+        self.assertEqual(row["started_at"], 10_000)            # Room's created epoch ms on the wire
+        self.assertEqual(row["recency"], 20.0)                 # Room's recency seconds, never a fictitious last call
+        self.assertNotIn("last_call_at", row)
+        self.assertNotIn("context_tokens", row)                # OpenCode has no Room context witness
+        self.assertEqual(rows[CC]["context_tokens"], 8000)     # a measured non-OpenCode reading is retained
+        self.assertFalse(any("usage database" in note for note in wire["notes"]))
+        self.assertEqual(wire["status"], "ok")
 
     def test_unknown_sources_are_notes_and_partial_never_guesses(self):
-        sessions = [session("g", model={"providerID": "google", "id": "x"})]
-        wire = self.envelope({"g": {}}, sessions, notes=("claude host unavailable; Claude sessions UNKNOWN",))
+        sessions = [session(S("g"), provider="google", model={"id": "x"})]
+        wire = self.envelope({S("g"): {}}, sessions, notes=("claude host unavailable; Claude sessions UNKNOWN",))
         self.assertEqual(wire["status"], "partial")
         self.assertIn("claude host unavailable", " ".join(wire["notes"]))
         self.assertIsNone(wire["sessions"][0]["pool"])
         self.assertEqual(wire["accounts"], {})
-        clean = self.envelope({"g": {}}, sessions)
+        clean = self.envelope({S("g"): {}}, sessions)
         self.assertEqual(clean["status"], "ok")
-        self.assertTrue(any("no rows for the running sessions" in note for note in clean["notes"]))
+        self.assertEqual(clean["notes"], [])
 
-    def test_unreadable_usage_database_degrades_the_envelope(self):
-        sessions = [session("g", model={"providerID": "google", "id": "x"})]
-        wire = self.envelope({"g": {}}, sessions, db="/nonexistent/usage.sqlite")
-        self.assertEqual(wire["status"], "partial")
-        self.assertTrue(any("usage database unavailable" in note for note in wire["notes"]))
+    def test_missing_model_provider_and_agent_stay_absent_not_enriched(self):
+        bare = {"id": S("bare"), "title": "bare", "parentID": None, "metadata": None}
+        wire = self.envelope({S("bare"): {}}, [bare])
+        row = wire["sessions"][0]
+        self.assertIsNone(row["model"])
+        self.assertIsNone(row["provider"])
+        self.assertIsNone(row["agent"])
+        self.assertIsNone(row["pool"])
+        for absent in ("started_at", "recency", "seat_role", "last_call_at", "context_tokens"):
+            self.assertNotIn(absent, row)
+
+    def test_only_active_sessions_are_projected(self):
+        live = session(S("live"), provider="zai-coding-plan", model={"id": "glm"})
+        idle = session(S("idle"), provider="zai-coding-plan", model={"id": "glm"})
+        wire = self.envelope({S("live"): {}}, [live, idle], labels={"zai": "main"})
+        self.assertEqual([row["sid"] for row in wire["sessions"]], [S("live")])
+        self.assertEqual(wire["accounts"], {"zai:main": {"session": [S("live")]}})
 
     def test_program_owner_parent_and_minimal_unknown_rows(self):
-        sessions = [session("c", "[ap:PROG01]-001 · Work", agent="conductor",
+        sessions = [session(S("c"), "[ap:PROG01]-001 · Work", agent="conductor",
                             md={"program": "[ap:PROG01]", "kind": "conductor", "conductor_n": 1}),
-                    session("k", parent="c")]
-        wire = self.envelope({"c": {"type": "busy"}, "k": {}, "ghost": {}}, sessions)
+                    session(S("k"), parent=S("c"))]
+        wire = self.envelope({S("c"): {"type": "busy"}, S("k"): {}, S("ghost"): {}}, sessions)
         rows = {r["sid"]: r for r in wire["sessions"]}
-        self.assertEqual(rows["c"]["owner_kind"], "program")
-        self.assertEqual(rows["c"]["owner_evidence"], "metadata")
-        self.assertEqual(rows["c"]["role"], "conductor")
-        self.assertEqual(rows["k"]["parent"], "c")
-        self.assertEqual(rows["k"]["role"], "worker")
-        minimal = rows["ghost"]
+        self.assertEqual(rows[S("c")]["owner_kind"], "program")
+        self.assertEqual(rows[S("c")]["owner_evidence"], "metadata")
+        self.assertEqual(rows[S("c")]["role"], "conductor")
+        self.assertEqual(rows[S("k")]["parent"], S("c"))
+        self.assertEqual(rows[S("k")]["role"], "worker")
+        minimal = rows[S("ghost")]
         self.assertEqual(minimal["status"], "active")
         self.assertIsNone(minimal["model"])
+        self.assertIsNone(minimal["provider"])
+        self.assertIsNone(minimal["agent"])
         self.assertIsNone(minimal["pool"])
 
     def test_envelope_carries_selection_scalars(self):
-        sessions = [session("w", model={"providerID": "opencode-go", "id": "dsk"})]
-        with patch.object(A, "claude_default_label", lambda: "work"):
-            wire = self.envelope({"w": {}}, sessions)
+        sessions = [session(S("w"), provider="opencode-go", model={"id": "dsk", "provider": "opencode-go"})]
+        wire = self.envelope({S("w"): {}}, sessions, default_label="work")
         self.assertEqual(wire["claude_default_for_new_work"], "work")
         self.assertEqual(wire["chatgpt_active"], "work")
         self.assertEqual(wire["schemaVersion"], 1)
@@ -262,12 +246,11 @@ class Wiring(unittest.TestCase):
                 "empty": not sessions, "exit": 0}
 
     def test_run_running_json_prints_one_envelope_and_exits_zero(self):
-        sessions = [session("w", model={"providerID": "zai-coding-plan", "id": "glm"})]
+        sessions = [session(S("w"), provider="zai-coding-plan", model={"id": "glm", "provider": "zai-coding-plan"})]
         with patch.object(R, "collect_running", new_callable=AsyncMock, return_value=self.data(sessions)), \
              patch.object(A, "resolve_pool_context",
                           lambda get=None: {"chatgpt_active": "work", "chatgpt_error": None,
                                             "plan_labels": {"zai": "main"}, "labels_error": None}), \
-             patch.object(A, "usage_facts", lambda sids, db=None: ({}, None, False)), \
              patch.object(A, "claude_default_label", lambda: "personal"), \
              contextlib.redirect_stdout(io.StringIO()) as buf:
             code = asyncio.run(R.run_running_json())
@@ -275,7 +258,7 @@ class Wiring(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertEqual(wire["status"], "ok")
         self.assertEqual(wire["sessions"][0]["pool"], "zai:main")
-        self.assertEqual(wire["accounts"], {"zai:main": {"session": ["w"]}})
+        self.assertEqual(wire["accounts"], {"zai:main": {"session": [S("w")]}})
 
     def test_unreadable_active_list_is_an_error_envelope_and_exit_two(self):
         with patch.object(R, "collect_running", new_callable=AsyncMock,
@@ -289,11 +272,12 @@ class Wiring(unittest.TestCase):
         self.assertEqual(wire["sessions"], [])
 
     def test_text_rows_carry_the_pool_beside_the_model_and_recent_stays_without(self):
-        sessions = [session("c", "[ap:PROG01]-001", agent="conductor",
-                            md={"program": "[ap:PROG01]", "kind": "conductor", "conductor_n": 1}),
-                    session("w", parent="c", model={"providerID": "google", "id": "x"})]
+        sessions = [session(S("c"), "[ap:PROG01]-001", agent="conductor",
+                            md={"program": "[ap:PROG01]", "kind": "conductor", "conductor_n": 1},
+                            model={"providerID": "openai", "id": "sol", "variant": "high"}),
+                    session(S("w"), parent=S("c"), provider="google", model={"providerID": "google", "id": "x"})]
         out = R.render_running({s["id"]: {"type": "running"} for s in sessions}, sessions,
-                               pools={"c": "claude:personal", "w": "pool ?"})
+                               pools={S("c"): "claude:personal", S("w"): "pool ?"})
         self.assertIn("openai/sol#high · claude:personal", out)
         self.assertIn("pool ?", out)
         plain = R.render_running({s["id"]: {"type": "running"} for s in sessions}, sessions)
@@ -303,18 +287,18 @@ class Wiring(unittest.TestCase):
                                                                          True, {})))
 
     def test_running_pool_labels_compose_the_display_column(self):
-        sessions = [session("z", model={"providerID": "zai-coding-plan", "id": "glm"}),
-                    session("g", model={"providerID": "google", "id": "x"}),
-                    session("o", model={"providerID": "openai", "id": "gpt"})]
+        sessions = [session(S("z"), provider="zai-coding-plan", model={"providerID": "zai-coding-plan", "id": "glm"}),
+                    session(S("g"), provider="google", model={"providerID": "google", "id": "x"}),
+                    session(S("o"), provider="openai", model={"providerID": "openai", "id": "gpt"})]
         with patch.object(A, "chatgpt_active_label", lambda get=None: ("work", None)), \
              patch.object(A, "plan_labels", lambda path=None: {"zai": "main"}):
             labels = R.running_pool_labels(sessions)
-        self.assertEqual(labels, {"z": "zai:main", "g": "pool ?", "o": "chatgpt:work"})
+        self.assertEqual(labels, {S("z"): "zai:main", S("g"): "pool ?", S("o"): "chatgpt:work"})
 
     def test_running_pool_labels_survive_a_failed_derivation(self):
         with patch.object(A, "chatgpt_active_label", side_effect=RuntimeError("down")), \
              patch.object(A, "plan_labels", side_effect=RuntimeError("down")):
-            self.assertEqual(R.running_pool_labels([session("z")]), {})
+            self.assertEqual(R.running_pool_labels([session(S("z"))]), {})
 
 
 def test_running_json_arguments_reach_the_json_entry_point(monkeypatch):
@@ -336,70 +320,3 @@ def test_running_json_arguments_reach_the_json_entry_point(monkeypatch):
     with pytest.raises(SystemExit) as rejected:
         V.main(["--json", "--running", "--records"])
     assert rejected.value.code == 2
-
-
-@pytest.fixture
-def shell_running_world(monkeypatch):
-    """Keep the real collector and both projections, with only their external sources replaced."""
-    import oc_meta
-    import oc_view_now
-    from test_oc_running import running_meta_opener
-    sessions = [session("ses_wait", "[ap:PROG01]-189 · Work", agent="conductor")]
-    monkeypatch.setattr(oc_meta, "open_meta", running_meta_opener({}, sessions))
-    monkeypatch.setattr(R, "oc_get", lambda path, timeout: {})
-    monkeypatch.setattr(oc_client, "oc_running_shells", lambda: {"ses_wait": [{"id": "sh_wait"}]})
-    monkeypatch.setattr(oc_view_now, "db_sessions", lambda *a: list(sessions))
-    monkeypatch.setattr(oc_claude_view, "inventory", lambda: {"ok": True, "sessions": [], "status": {}, "note": ""})
-    monkeypatch.setattr(oc_view_now, "agy_inventory",
-                        lambda **k: {"status": "ok", "sessions": [], "status_map": {}, "note": ""})
-    monkeypatch.setattr(R, "proxy_states", lambda: {})
-    monkeypatch.setattr(R, "running_pool_labels", lambda sessions: {})
-    monkeypatch.setattr(A, "resolve_pool_context", lambda: {"chatgpt_active": "work", "plan_labels": {}})
-    monkeypatch.setattr(A, "usage_facts", lambda sids, db=None: ({}, None, False))
-    monkeypatch.setattr(A, "claude_default_label", lambda: "personal")
-    return sessions
-
-
-@pytest.mark.parametrize("machine", [False, True])
-def test_idle_opencode_shell_owner_is_listed_as_running_bg_wait(shell_running_world, monkeypatch, capsys, machine):
-    calls = []
-    monkeypatch.setattr(oc_client, "oc_running_shells",
-                        lambda: calls.append("shells") or {"ses_wait": [{"id": "sh_wait"}]})
-    run = R.run_running_json if machine else R.run_running
-    assert asyncio.run(run()) == 0
-    out = capsys.readouterr().out
-    if machine:
-        wire = json.loads(out)
-        assert wire["status"] == "ok" and wire["sessions"][0]["sid"] == "ses_wait"
-        assert wire["sessions"][0]["status"] == "bg-wait"
-    else:
-        assert "1 active sessions" in out and "ses_wait ·" in out and "bg-wait" in out
-    assert calls == ["shells"]
-
-
-def test_running_own_shell_does_not_overwrite_an_active_turn(shell_running_world, monkeypatch):
-    import oc_meta
-    from test_oc_running import running_meta_opener
-    monkeypatch.setattr(R, "oc_get", lambda path, timeout: {"ses_wait": {"type": "retry"}})
-    monkeypatch.setattr(oc_meta, "open_meta", running_meta_opener(
-        {"ses_wait": {"type": "retry"}}, shell_running_world))
-    data = asyncio.run(R.collect_running())
-    assert data["active"] == {"ses_wait": {"type": "recovering"}}
-
-
-@pytest.mark.parametrize("machine", [False, True])
-def test_running_unreadable_shell_registry_is_a_note_not_an_empty_success(shell_running_world, monkeypatch, capsys, machine):
-    def unavailable():
-        raise TimeoutError("fixture shell registry timeout")
-    monkeypatch.setattr(oc_client, "oc_running_shells", unavailable)
-    run = R.run_running_json if machine else R.run_running
-    assert asyncio.run(run()) == 2
-    out = capsys.readouterr().out
-    if machine:
-        wire = json.loads(out)
-        assert wire["status"] == "partial" and wire["sessions"] == []
-        assert any("shell registry unreadable" in note and "UNKNOWN" in note for note in wire["notes"])
-    else:
-        assert "shell registry unreadable" in out and "UNKNOWN" in out
-        assert "No sessions running." not in out and "No running sessions observed" in out
-    assert "bg-wait" not in out

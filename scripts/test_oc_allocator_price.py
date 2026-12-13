@@ -9,6 +9,7 @@ import pytest
 
 import oc_allocator_compile as compiler
 import oc_allocator_price as price
+from allocator_stability.frozen import dump, load as load_json
 
 
 def selected(seat, pool, **extra):
@@ -18,7 +19,7 @@ def selected(seat, pool, **extra):
 @pytest.fixture
 def context():
     path = Path(__file__).parent / "fixtures/allocator/price/context.json"
-    return json.loads(path.read_text(encoding="utf-8"))
+    return load_json(path)
 
 
 @pytest.fixture
@@ -767,7 +768,7 @@ def test_native_room_not_a_hidden_line_or_session_cap(lines_and_native_room):
 
 def test_main_and_text_mark_priors_and_unknowns(plan, context, tmp_path, capsys):
     context_file, plan_file = tmp_path / "context.json", tmp_path / "plan.json"
-    context_file.write_text(json.dumps(context))
+    dump(context_file, context)
     plan_file.write_text(json.dumps(plan))
     assert price.main(["--program", "[ap:P]", "--context", str(context_file), "--plan", str(plan_file), "--json"]) == 0
     assert json.loads(capsys.readouterr().out)["schema"] == "allocator-price-tag/1"
@@ -837,7 +838,7 @@ def saved_look(tmp_path, look, *, problem_artifact=False, problem=None):
     engine = tmp_path / "engine"
     engine.mkdir(exist_ok=True)
     path = tmp_path / "look.json"
-    path.write_text(json.dumps(look))
+    dump(path, look)
     with Store.open(engine / "engine.sqlite3") as store:
         writer = Allocator(store)
         writer.ensure_schema()
@@ -847,7 +848,7 @@ def saved_look(tmp_path, look, *, problem_artifact=False, problem=None):
                                  size_bytes=path.stat().st_size)
         if problem_artifact:
             side = tmp_path / "look-problem.json"
-            side.write_text(json.dumps(problem if problem is not None else (look.get("problem") or {})))
+            dump(side, problem if problem is not None else (look.get("problem") or {}))
             writer.register_artifact(artifact_id="problem_input:look-1", look_id="look-1",
                                      artifact_kind="problem_input", path=str(side),
                                      sha256=hashlib.sha256(side.read_bytes()).hexdigest(),
@@ -893,12 +894,12 @@ def test_display18_price_uses_the_shared_recorded_plan_not_first_seats(context, 
     text = capsys.readouterr().out
     assert "plan: as running at " + cockpit._when(context["now"]) in text
     assert "dry-run proposal" in text
-    assert json.loads(written.read_text()) == before
+    assert load_json(written) == before
 
 
 def test_display18_price_labels_the_default_without_recorded_seats(context, tmp_path, monkeypatch, capsys):
     monkeypatch.setenv("OC_ALLOCATOR_STATE", str(tmp_path))
-    (tmp_path / "context.json").write_text(json.dumps(context))
+    dump(tmp_path / "context.json", context)
     assert price.main(["--program", "[ap:P]", "--context", str(tmp_path / "context.json")]) == 0
     text = capsys.readouterr().out
     assert "default plan: each ladder's first seat" in text
