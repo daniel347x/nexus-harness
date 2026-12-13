@@ -1436,6 +1436,7 @@ def test_a_tower_start_uses_the_analyst_tower_row_and_leaves_clock_state_alone(s
                  "Your primary purpose is correct architecture: your absolute first priority, with no exceptions",
                  "Never rule `cleared` on a weak or brittle architecture unless the human has specifically approved it",
                  "Program: [ap:ROOTAA] · quick · The composer", "Plan: the job [ap:JOBJOB]", "[ap:K8FSEV]",
+                 "SkyView: none recorded; this quick program's job [ap:JOBJOB] stands in",
                  "From the Conductor: Takeoff grill for Unit 2 spec [ap:SPEC02]; author session cc-author1",
                  "never call `oc.sh optimizer done`"):
         assert line in prompt, line
@@ -1448,6 +1449,21 @@ def test_a_tower_start_uses_the_analyst_tower_row_and_leaves_clock_state_alone(s
     assert st["tower_history"] == ["cc-12345678-1234-1234-1234-123456789abc"]      # bounded session IDs, /2
     assert "oc_seat.sh wait cc-12345678-1234-1234-1234-123456789abc --max 3000" in out
     assert "Tower started:" in out and "it leaves the clock-mode hot list and `oc.sh optimizer done` untouched." in out
+
+
+def test_the_tower_prompt_names_the_skyview_from_the_engine_record_and_never_guesses_one():
+    full = {**RECORDS, "name": "[ap:ROOTAA] PROGRAM · The composer", "quick": False, "plan": "[ap:STATES]"}
+
+    def tower(records):
+        return O.compose_prompt(program="[ap:ROOTAA]", records=records, closed=set(), note=None, mode="tower")
+    recorded = tower({**full, "skyview": "[ap:SKYVW1]", "skyview_known": True})
+    assert "SkyView: [ap:SKYVW1] (the program's engine record): read it in full before your first round" in recorded
+    assert "SkyView: none recorded in the engine: ask the Conductor" in tower({**full, "skyview": None,
+                                                                           "skyview_known": True})
+    unread = tower({**full, "skyview": None, "skyview_known": False})
+    assert "SkyView: unknown: the engine's program record could not be read; ask the Conductor" in unread
+    assert "[ap:STATES] stands in" not in unread       # a full program's plan never stands in for its SkyView
+    assert "SkyView: unknown" in tower({**RECORDS, "skyview": None, "skyview_known": False})
 
 
 def test_a_tower_start_never_needs_a_free_clock_slot_and_still_refuses_a_wall(start_env, monkeypatch, capsys):

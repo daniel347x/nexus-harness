@@ -995,7 +995,7 @@ def choose_seat(ladders: dict | None, bands: dict | None, closed, families: dict
 #   id=oc-optimizer@_records,
 #   slice_labels=opc-optimizer-clock,opc-room-api,
 #   kind=ast,
-#   comment=One Workflowy pass over a program's own records for its name, plan state, Working notes and hot list, with authoritative kind, policy, stage handle, tests and maps from Room.policy(P); no root policy block, no seed StageConfiguration and no quick_policy fallback.,
+#   comment=One Workflowy pass over a program's own records for its name, plan state, Working notes and hot list, with authoritative kind, policy, stage handle, tests and maps from Room.policy(P) and the SkyView handle from Room.program(P)'s typed skyview_ap (an unreadable answer leaves it unknown, never guessed); no root policy block, no seed StageConfiguration and no quick_policy fallback.,
 # ]
 async def _records(program: str) -> dict:
     import asyncio
@@ -1003,13 +1003,20 @@ async def _records(program: str) -> dict:
     from engine.room import Room
     from oc_common import WorkflowyHTTP, cached_children, extract_yaml_block
 
-    def read_policy():
+    def read_room():
         room = Room.open()
         try:
-            return room.policy(program)
+            policy_answer = room.policy(program)
+            try:
+                program_answer = room.program(program, index_only=True)
+            except Exception as error:  # noqa: BLE001 — an unreadable program answer leaves the SkyView unknown
+                program_answer = {"ok": False, "error": str(error)}
+            return policy_answer, program_answer
         finally:
             room.store.close()
-    pol_ans = await asyncio.to_thread(read_policy)
+    pol_ans, prog_ans = await asyncio.to_thread(read_room)
+    prog_data = (prog_ans.get("data") or {}) if (isinstance(prog_ans, dict) and prog_ans.get("ok")
+                                                 and not prog_ans.get("error")) else None
     pdata = (pol_ans.get("data") or {}) if isinstance(pol_ans, dict) else {}
     is_quick = pdata.get("kind") == "quick"
     policy = pdata.get("policy") if isinstance(pdata.get("policy"), dict) else {}
@@ -1042,7 +1049,9 @@ async def _records(program: str) -> dict:
             "hot_list": hot and {"handle": _node_handle(hot), "name": hot.get("name"),
                                  "older": "Test hot list" in (hot.get("name") or "")},
             "maps": [str(m) for m in maps] if isinstance(maps, list) else [str(maps)],
-            "stage": stage_handle, "tests": tests if isinstance(tests, dict) else {"protocol": str(tests)}}
+            "stage": stage_handle, "tests": tests if isinstance(tests, dict) else {"protocol": str(tests)},
+            "skyview": prog_data.get("skyview_ap") if prog_data is not None else None,
+            "skyview_known": prog_data is not None}
 
 
 def _node_handle(row: dict) -> str:
@@ -1091,7 +1100,7 @@ def socket_title(since: float, agent: str, *, mode: str = "clock") -> str:
 #   id=oc-optimizer@compose_prompt,
 #   slice_labels=opc-optimizer-clock,opc-basic,opc-addressing,
 #   kind=ast,
-#   comment=Composes the Tower-mode or clock-mode optimizer prompt from Room's allocator projection and the program's records, emitting canonical scripts/oc.sh commands via published_source.stable_entry; the Tower prompt states correct architecture as the Tower's absolute first priority (never cleared on a weak or brittle architecture without the human's approval), asks for a clearance ruling and never for optimizer done.,
+#   comment=Composes the Tower-mode or clock-mode optimizer prompt from Room's allocator projection and the program's records, emitting canonical scripts/oc.sh commands via published_source.stable_entry; the Tower prompt states correct architecture as the Tower's absolute first priority (never cleared on a weak or brittle architecture without the human's approval), names the program's SkyView from its engine record (a quick program's job when none; otherwise none recorded or unknown, ask the Conductor), asks for a clearance ruling and never for optimizer done.,
 # ]
 def compose_prompt(*, program: str, records: dict, since: float | None = None, until: float | None = None,
                    digest_path: str | None = None, previous: dict | None = None,
@@ -1105,6 +1114,15 @@ def compose_prompt(*, program: str, records: dict, since: float | None = None, u
     title = _title(records.get("name") or "")
     note_text = note.strip() if note and note.strip() else "nothing"
     if mode == "tower":
+        skyview = records.get("skyview")
+        if skyview:
+            skyview_line = f"{skyview} (the program's engine record): read it in full before your first round, reread it before you rule"
+        elif records.get("skyview_known") is False:
+            skyview_line = "unknown: the engine's program record could not be read; ask the Conductor for it before your first round"
+        elif records.get("quick") and plan:
+            skyview_line = f"none recorded; this quick program's job {plan} stands in: read it in full before your first round"
+        else:
+            skyview_line = "none recorded in the engine: ask the Conductor for it before your first round"
         return "\n".join([
             "session_role: WALLCLOCK_OPTIMIZER",
             (f"You are this program's wall-clock optimizer in **Tower mode** (one combined flight by default, or optional takeoff and landing when chosen by the caller — never your choice to split). Read your manual first: {MANUAL} (§6). "
@@ -1115,9 +1133,10 @@ def compose_prompt(*, program: str, records: dict, since: float | None = None, u
             ("**🏛️ Your primary purpose is correct architecture: your absolute first priority, with no exceptions** (every flight, and both halves of a dual Tower). "
              "Never rule `cleared` on a weak or brittle architecture unless the human has specifically approved it (a recorded ruling, cited by handle): "
              "no side channel or second path to a fact, no inferred, guessed or pieced-together state, no brittle heuristics (timeouts, scans, leftovers, events that must arrive), "
-             "no unnecessary non-first-class rows or data types. The program's SkyView, read in full first, says what correct architecture means for this program."),
+             "no unnecessary non-first-class rows or data types. The program's SkyView (the `SkyView:` line below), read in full first, says what correct architecture means for this program."),
             "",
             f"Program: {program} · {'quick' if records.get('quick') else 'full'} · {title}",
+            f"SkyView: {skyview_line}",
             f"Plan: {plan_line}",
             f"Project Maps: {maps}",
             f"Allocator line: {alloc}",
