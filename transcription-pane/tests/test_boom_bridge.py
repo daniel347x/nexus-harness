@@ -1194,6 +1194,27 @@ def test_exit_2_partial_is_data_and_a_cli_status_error_is_a_502_with_its_envelop
     assert code == 502 and payload['error'] == 'no usable view: both sources unavailable'
 
 
+@pytest.mark.parametrize('source_status,message', [
+    ({'opencode': 'ok', 'claude': 'unavailable'}, 'Core observation incomplete: claude unavailable'),
+    ({'opencode': 'ok', 'claude': 'ok'}, 'Some Conductor history or handoff evidence is unavailable'),
+], ids=['missing-source', 'history-errors'])
+def test_route_exit_2_partial_keeps_entries_and_the_certified_structured_warning(pane, engine, source_status, message):
+    """A real HTTP 200 partial reply keeps its data while the existing serializer wraps the child's warning."""
+    partial = env('listPartial', sourceStatus=source_status, error=message)
+    before = copy.deepcopy(partial)
+    runner = Runner([(2, json.dumps(partial), 'partial observation')])
+    pane.boom = bridge(runner, engine.clock)
+    code, headers, payload = request(pane, body('list'))
+    assert code == 200 and headers['Cache-Control'] == 'no-store'
+    assert payload['status'] == 'partial' and payload['entries'] == partial['entries']
+    assert payload == {
+        **partial, 'servedAt': 1800000000000, 'cacheHit': False, 'ok': False, 'message': message,
+        'error': {'code': 'partial', 'severity': 'error', 'message': message, 'details': {}},
+    }
+    assert partial == before
+    assert runner.calls == [(['bash', OC_SH, 'view', '--json'], str(REPO))]
+
+
 def test_identical_requests_share_one_child_and_unrelated_lists_never_wait():
     release = {'48h': threading.Event(), '6h': threading.Event()}
     started = []

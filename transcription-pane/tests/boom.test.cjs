@@ -171,6 +171,62 @@ test('partial and exit-2 data is shown; the All switch keeps its own list and a 
   assert.equal(m.list().key,'list:all');assert.equal(m.list().payload.all,true);assert.equal(m.slot('list:48h').payload.asOf,1800000200000);
 });
 
+// The HTTP serializer wraps non-empty partial errors too, even though the reply is usable HTTP 200 data.
+for (const [reason, sourceStatus, message] of [
+  ['missing-source', {opencode: 'ok', claude: 'unavailable'}, 'Core observation incomplete: claude unavailable'],
+  ['history-errors', {opencode: 'ok', claude: 'ok'}, 'Some Conductor history or handoff evidence is unavailable'],
+]) {
+  for (const mode of ['list', 'program']) {
+    test('mounted partial qualification shows the structured ' + reason + ' warning in the ' + mode + ' pane', async () => {
+      const data = env(mode === 'list' ? 'listPartial' : reason === 'history-errors' ? 'programUnavailable' : 'programReady',
+        {mode, status: 'partial', sourceStatus, ok: false, message,
+          error: {code: 'partial', severity: 'error', message, details: {}}});
+      const before = JSON.stringify(data), boom = load(), {host} = domHost();
+      const ui = boom.mount(host, {transport: async body => body.mode === 'questions'
+        ? {status: 200, data: {schemaVersion: 1, status: 'ok', questions: []}} : {status: 200, data},
+        clock: () => 1800000060000});
+      if (mode === 'list') assert.equal(await ui.model.loadList(), true);
+      else await ui.select('[ap:ABC123]');
+      const pane = ui.element.querySelectorAll(mode === 'list' ? '.boom-list' : '.boom-detail')[0];
+      const warnings = pane.querySelectorAll('.boom-warn').map(n => n.textContent);
+      assert.ok(warnings.includes('⚠ ' + message), 'the real warning must survive qualification: ' + JSON.stringify(warnings));
+      assert.equal(warnings.includes('⚠ [object Object]'), false);
+      assert.ok(warnings.some(text => text.startsWith('⚠ Partial view')), 'the coverage qualification stays visible');
+      assert.equal(pane.querySelectorAll('.boom-error').length, 0, 'HTTP 200 partial data is not a failed read');
+      const slot = mode === 'list' ? ui.model.list() : ui.model.program('[ap:ABC123]');
+      assert.equal(slot.payload, data);
+      assert.equal(slot.error, null);
+      assert.equal(JSON.stringify(data), before, 'qualification leaves every payload field untouched');
+    });
+  }
+}
+
+test('mounted partial qualification trims legacy strings, prefers message then code, and omits only empty error text', async () => {
+  const cases = [
+    [{code: '  partial_code  ', severity: 'error', details: {}}, 'partial_code'],
+    [{code: 'partial_code', message: '  Real partial warning. \n'}, 'Real partial warning.'],
+    [{code: ' partial_code ', message: ' \n '}, 'partial_code'],
+    [{code: ' partial_code ', message: {bad: 'message'}}, 'partial_code'],
+    ['  Legacy partial warning. \n', 'Legacy partial warning.'],
+    [{code: ' \n ', message: ' \t '}, ''],
+    [{code: {bad: 'code'}, message: {bad: 'message'}}, ''],
+    [{}, ''], [null, ''], [' \n ', ''],
+  ];
+  for (const mode of ['list', 'program']) for (const [error, expected] of cases) {
+    const data = env('minimal', {mode, status: 'partial', error});
+    const before = JSON.stringify(data), boom = load(), {host} = domHost();
+    const ui = boom.mount(host, {transport: async body => body.mode === 'questions'
+      ? {status: 200, data: {schemaVersion: 1, status: 'ok', questions: []}} : {status: 200, data},
+      clock: () => 1800000000000});
+    if (mode === 'list') assert.equal(await ui.model.loadList(), true);
+    else await ui.select('[ap:ABC123]');
+    const pane = ui.element.querySelectorAll(mode === 'list' ? '.boom-list' : '.boom-detail')[0];
+    assert.deepEqual(pane.querySelectorAll('.boom-warn').map(n => n.textContent),
+      ['⚠ Partial view.', ...(expected ? ['⚠ ' + expected] : [])], mode + ': ' + JSON.stringify(error));
+    assert.equal(JSON.stringify(data), before, 'neither extraction nor qualification changes the payload');
+  }
+});
+
 test('ages: the server clock through servedAt, snapshot and summary told apart, unknown never zero',()=>{
   const boom=load(),now=1800000000000;
   assert.equal(boom.ago(now-20000,now),'just now');assert.equal(boom.ago(now-5*60000,now),'5 min ago');
