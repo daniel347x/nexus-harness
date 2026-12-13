@@ -360,7 +360,7 @@ def test_boom_bridge_maps_a_real_room_stale_answer_to_http_503(wrapper_boom, mon
     elif mode == "questions":
         assert payload["questions"][0]["answer"] == "The real question answer."
     elif mode == "answer":
-        assert payload["text"] == "The real question answer."
+        assert payload["record"]["answer"] == "The real question answer."
     elif mode == "operation":
         assert payload["state"] == "done" and payload["result"]["code"] == 200
     else:
