@@ -514,7 +514,7 @@ def test_w5b9_queue_events_are_separate_and_outbox_manifest_stays_closed():
     from engine.store import SEATS_KINDS, SEATS_QUEUE_KINDS, EVENT_KINDS, WRITERS
     assert SEATS_KINDS == ("tenure.changed", "fork.reported")
     assert SEATS_QUEUE_KINDS == ("seats.item_admitted", "seats.item_arrived",
-                                "seats.item_undelivered", "seats.reconcile_applied")
+                                "seats.item_undelivered")
     assert not set(SEATS_KINDS) & set(SEATS_QUEUE_KINDS)
     assert set(SEATS_QUEUE_KINDS) <= set(EVENT_KINDS)
     assert all(WRITERS[kind] == ("seats",) for kind in SEATS_QUEUE_KINDS)

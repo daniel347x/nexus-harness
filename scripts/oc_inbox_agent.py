@@ -1911,9 +1911,6 @@ def render_journal(e: dict) -> str | None:
     if ev == "seats.item_undelivered":
         return (f"{t} ⚠️ {TOKEN}{e.get('n')} undelivered ({e.get('mail_state')}) "
                 f"· M-{e.get('mail_id')} · {clip(e.get('reason'))}")
-    if ev == "seats.reconcile_applied":
-        return (f"{t} inbox reconcile · {e.get('by')} · {e.get('counts')} "
-                f"· plan {str(e.get('plan_sha256') or '')[:12]}")
     cause = CAUSE_WORDS.get(e.get("cause") or "", e.get("cause") or "?")
     if ev == "steer.arrived":
         sender = " ".join(str(x) for x in (e.get("stamp_kind"), e.get("sender_kind")) if x)

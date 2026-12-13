@@ -263,7 +263,7 @@ PROG_KINDS: tuple[str, ...] = ("prog.record_changed", "prog.wait_changed", "prog
 # fork report's own record, likewise seats' alone.
 SEATS_KINDS: tuple[str, ...] = ("tenure.changed", "fork.reported")
 SEATS_QUEUE_KINDS: tuple[str, ...] = (
-    "seats.item_admitted", "seats.item_arrived", "seats.item_undelivered", "seats.reconcile_applied",
+    "seats.item_admitted", "seats.item_arrived", "seats.item_undelivered",
 )
 MARK_EVENT_KINDS: tuple[str, ...] = (
     "mark.changed", "mark.note_changed", "mark.view_changed", "mark.tag_def_changed", "mark.meta_changed",

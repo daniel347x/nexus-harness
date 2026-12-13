@@ -540,9 +540,6 @@ flowchart TD
     OUTCOME -->|"pending / delivering / held / uncertain"| WAIT["No ingress change"]
     OUTCOME --> MIRRORS["Desk -> outgoing batch return -> ingress<br/>non-shadowing, declared upfront"]
     SIBLINGS["meter check / memory cap / History Keep plan"] -->|"Room.mail_get by id or deterministic key"| DB
-    RECON["room inbox reconcile --dry-run<br/>all sending + optional inspected range"] --> PLAN["reconcile-plan/1 + digest<br/>existing durable mail_id only"]
-    RECON -->|"no mail_id"| UNKNOWN["Unbound; Mail identity not known<br/>no identity or handling inference"]
-    PLAN -->|"reviewed --apply; Seats-only CAS"| DB
 ```
 
 `seats.queue` Step 5 is additive with zero reader/writer floor bump. Its partial unique `seats_items_mail` index
@@ -551,14 +548,6 @@ are distinct. Every item write uses `_upsert_item_row` to keep JSON and SQL sync
 Real outcome settlement is atomic, leaves unattempted admitted resolution's `delivered_to` honestly `None`,
 and never reopens non-`sending` work or closes a question. Queue events use dedicated `SEATS_QUEUE_KINDS`,
 not the tenure / fork `SEATS_KINDS` subscriber family.
-
-The one-time `engine/seats/inbox_reconcile.py` is lazy-loaded only by the explicit CLI. Its read-only plan
-tolerates pre-Step-5 stores and reads Mail only through an existing durable `mail_id`. Missing bindings remain
-unbound and not known; there is no time window, label/text matcher or handling-record scan. Already handled
-items stay unchanged. Apply checks the plan digest, attested actor, current item state, existing binding, Mail
-state and link conflicts inside one Seats transaction; it never binds an item, infers dismissal, resends or
-creates/closes `D-n`. Live execution is a separate
-`W5-B.9-OP` act after publication, service restart and loaded-source readback, not part of a private build.
 
 ### W3-A Decisions layer (`dk_decisions`, authority fence, `Docket.applied` & `Docket.step`)
 

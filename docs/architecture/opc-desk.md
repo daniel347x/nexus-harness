@@ -30,7 +30,7 @@ flowchart LR
     SENDING -->|"Mail withdrawn / returned"| FAIL["undelivered + seats.item_undelivered"]
     ARRIVE --> DISPOSE["inbox disposition -> batch -> Desk offer"]
     MIRROR["Mail outcome writers<br/>Desk -> outgoing batch return -> ingress"] --> ARRIVE & FAIL
-    QUESTION["post-commit question identity<br/>message=mail_id + key=inbox:n"] --> DOSSIER["one D-n, preserved across retry and reconciliation"]
+    QUESTION["post-commit question identity<br/>message=mail_id + key=inbox:n"] --> DOSSIER["one D-n, preserved across retry"]
 ```
 
 The three mirrors are independent and declared upfront, not an `if/elif` choice. Outgoing
@@ -39,12 +39,6 @@ The three mirrors are independent and declared upfront, not an `if/elif` choice.
 `SEATS_QUEUE_KINDS` family, with arrival and non-delivery visible in the inbox journal and digest.
 Local synchronous check-in / relay / alert / ring items retain guarded `oc_inbox_agent.arrived`; Mail never calls it.
 Desk and Docket closure only match a DR `about` on ruling-kind or Desk-sent Mail, never a user's inbox reference.
-
-Historical `sending` rows use the explicit, lazy-loaded `room inbox reconcile` read-only plan and reviewed CAS
-apply only through an existing durable `mail_id`. A missing binding stays unbound and not known. There is no
-time/text matcher or scan of handling records, and no inferred dismissal. It preserves handled work and `D-n`
-identities, never resends and never creates a binding.
-The operational `W5-B.9-OP` pass remains separately gated after publication and verified live activation.
 
 ## The engine's Desk start: detached child, reconciled across passes (P3 E3.1)
 

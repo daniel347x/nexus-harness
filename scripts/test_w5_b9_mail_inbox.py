@@ -236,7 +236,7 @@ def test_inbox_terminal_verbs_decision_identity_and_journal(tmp_path, monkeypatc
             {"event": "seats.item_undelivered", "at": T0, "n": n, "mail_id": msg["id"], "reason": "No delivery"})
         assert inbox.render_journal({"event": "seats.item_admitted", "at": T0}) is None
         assert SEATS_KINDS == ("tenure.changed", "fork.reported")
-        assert len(SEATS_QUEUE_KINDS) == 4
+        assert len(SEATS_QUEUE_KINDS) == 3
 
 
 def test_steer_single_seam_record_lock_preflight_and_key_retry(tmp_path, monkeypatch):
