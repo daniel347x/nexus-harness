@@ -229,13 +229,45 @@ def batch_programs(batch):
             if not target_of(item).get("role")]
 
 
+DESK_PAGE_READ_S = 30
+
+
+def desk_page_text(cfg):
+    """The Desk page's note, verbatim, for the first message; None when it cannot be read within DESK_PAGE_READ_S."""
+    handle = cfg.get("workflowy", {}).get("desk_page")
+    if not handle:
+        return None
+    import oc_common
+
+    async def work():
+        async with oc_common.WorkflowyHTTP() as wf:
+            return await wf.call("node", "read", {"node_handle": handle, "max_lines": 0})
+    try:
+        text = oc_common.run_bounded(work, DESK_PAGE_READ_S)
+    except Exception:  # noqa: BLE001 — the message then carries the loud not-carried notice instead
+        return None
+    envelope = oc_common.note_json(text) or {}
+    if not isinstance(text, str) or envelope.get("error") or envelope.get("success") is False:
+        return None
+    return text.partition("\n")[2].strip() or None
+
+
 # @beacon[
 #   id=opc-memory@desk_first_message,
 #   slice_labels=opc-memory,opc-desk-delivery,
 #   kind=ast,
-#   comment=Composes every Desk run's first message: identity and run commands; the permission page and the Desk page (workflowy.desk_page: Dan's standing instructions that every run reads before it decides anything; their content lives only on that page); each accepted item with its program's bar and Grill Me mode; the horizon path; then the conversation feed.,
+#   comment=Composes every Desk run's first message: identity and run commands; the permission page and the Desk page (workflowy.desk_page: Dan's standing instructions; their content lives only on that page, and its note is carried verbatim into this message so no run decides without it, or a loud notice when it could not be read); each accepted item with its program's bar and Grill Me mode; the horizon path; then the conversation feed.,
 # ]
-def first_message(batch, run, label, path, cfg, modes, session, feed=None):
+def first_message(batch, run, label, path, cfg, modes, session, feed=None, desk_page=None):
+    page_handle = cfg.get("workflowy", {}).get("desk_page")
+    if desk_page:
+        page_block = [f"## THE DESK PAGE {page_handle}, verbatim: Dan's standing instructions. Read all of it before you"
+                      " decide anything; its first section binds every item on the Engine Room Destination and"
+                      " Destination 2.", "", desk_page, "", "## End of the Desk page", ""]
+    else:
+        page_block = [f"⚠️ THE DESK PAGE {page_handle} COULD NOT BE CARRIED INTO THIS MESSAGE. node.read it yourself"
+                      " before anything else; until you have read it, rule nothing on the Engine Room Destination or"
+                      " Destination 2.", ""]
     lines = [f"You are the Desk (session {session}), working one batch.",
              f"Run: {run} · label: {label} · folder: {path}",
              f"Your own id for helper --parent-seat: {session}",
@@ -247,7 +279,7 @@ def first_message(batch, run, label, path, cfg, modes, session, feed=None):
              "Open cards first: oc.sh desk cards --open --json",
              f"Rule: oc.sh desk rule --run {run} --file drafts/1.yaml",
              f"Grill Me: oc.sh desk ask-proxy --run {run} --round-file rounds/round-1.yaml",
-             f"Finish: oc.sh desk finish --run {run}", ""]
+             f"Finish: oc.sh desk finish --run {run}", ""] + page_block
     for item in batch["items"]:
         address = target_of(item)
         if address.get("role") and not _desk_accepts_role(item, address):
@@ -389,7 +421,8 @@ def cmd_run(args, cfg, *, start_seat=None, caller_details=None, conversation=Non
         if args.dry_run:
             run = "DK-… (dry run)"
             label = "Desk-NNN (dry run)"
-            print(first_message(batch, run, label, run_dir(cfg, run), cfg, modes, "cc-… (dry run)", feed))
+            print(first_message(batch, run, label, run_dir(cfg, run), cfg, modes, "cc-… (dry run)", feed,
+                                desk_page=desk_page_text(cfg)))
             return 0
         if offer_in is not None and not any(item["accepted"] for item in run_items):
             emit({"format": "desk-run/1", "run": None, "desk": None, "session": None,
@@ -443,9 +476,11 @@ def cmd_run(args, cfg, *, start_seat=None, caller_details=None, conversation=Non
                     print("WITHDRAWN: " + why, file=sys.stderr)
                 return 1 if claimed is False else 0
 
+        desk_page = desk_page_text(cfg)
+
         def with_id(seat_eid):
             d.update_run_state(run_id, "starting", desk_session=seat_eid, only_from=("starting",))
-            return first_message(batch, run_id, label, path, cfg, modes, seat_eid, feed)
+            return first_message(batch, run_id, label, path, cfg, modes, seat_eid, feed, desk_page=desk_page)
 
         launch_kwargs = {**cfg["seats"]["desk"], "extra_labels": {"run": run_id, "desk": label}}
         if offer is not None:

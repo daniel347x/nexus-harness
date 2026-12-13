@@ -553,6 +553,19 @@ def test_every_run_names_the_desk_page_right_after_the_permission_page(cfg):
     assert lines[lines.index("Permission page: [ap:9CZAZP]") + 1].startswith(f"Desk page: {desk_page} ")
 
 
+def test_first_message_carries_the_desk_page_verbatim_or_a_loud_notice(cfg):
+    """Every run gets Dan's standing instructions inside its first message; a page that could not be read says so."""
+    cfg["workflowy"]["desk_page"] = "[ap:DGIFE2]"
+    page = "## FIRST, ABOVE EVERYTHING\nveto side channels and brittle algorithms"
+    carried = oc_desk.first_message({"batch": "B1", "items": []}, "DK-1", "Desk-001", "DK-1", cfg, {},
+                                    "cc-fake", desk_page=page)
+    assert page in carried
+    assert carried.index(page) < carried.index("Horizon")
+    missing = oc_desk.first_message({"batch": "B1", "items": []}, "DK-1", "Desk-001", "DK-1", cfg, {}, "cc-fake")
+    assert "THE DESK PAGE [ap:DGIFE2] COULD NOT BE CARRIED" in missing
+    assert page not in missing
+
+
 def test_conversation_command_is_read_only_and_takes_its_budgets(tmp_path, cfg, capsys):
     calls = []
     def select(programs, **kwargs):
