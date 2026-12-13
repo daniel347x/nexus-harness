@@ -57,6 +57,24 @@ class _Cards:
         return self.items.get(core)
 
 
+def _room(monkeypatch):
+    """One canonical Room for build_now and program_rows (W5-B.6): a real empty indexed Meta whose every liveness
+    answer is honestly absent, as these window-level fixtures expect; the shared fixture store is never closed."""
+    import oc_meta
+    from engine.meta import Meta
+    from engine.store import Store
+    from test_engine_meta import meta_indexed
+
+    meta = meta_indexed(history={})
+
+    def open_meta(**_):
+        store = Store.memory()
+        meta.store.db.backup(store.db)
+        return Meta(store, meta.seats, feeds=meta.feeds, clock=meta.clock)
+
+    monkeypatch.setattr(oc_meta, "open_meta", open_meta)
+
+
 def test_all_program_verbose_caps_running_keeps_all_needs_you_and_uses_compact_blocks(monkeypatch):
     import oc_pins
     import oc_seal_ledger
@@ -66,6 +84,7 @@ def test_all_program_verbose_caps_running_keeps_all_needs_you_and_uses_compact_b
     monkeypatch.setattr(oc_seal_ledger, "read", lambda: {})
     monkeypatch.setattr(N, "VERBOSE_SHOWN", 5)
     monkeypatch.setattr(N, "VERBOSE_MIN_RUNNING", 2)
+    _room(monkeypatch)
 
     sessions = []
     status = {}
@@ -91,7 +110,7 @@ def test_all_program_verbose_caps_running_keeps_all_needs_you_and_uses_compact_b
                                 resumed_at=10)
 
     win = N.Window(sessions, status, True, [], "database")
-    monkeypatch.setattr(N, "window_inventory", lambda cut_ms, programs=(): win)
+    monkeypatch.setattr(N, "window_inventory", lambda cut_ms, programs=(), room=None: win)
     monkeypatch.setattr(program_cards, "ProgramCards", lambda: _Cards(cards_map))
     monkeypatch.setattr(N, "complete_rows", lambda rows, *a, **k: rows)
     monkeypatch.setattr(N, "mark_relays", lambda rows: None)
@@ -208,6 +227,7 @@ def test_compact_now_drops_more_uses_cap_line_and_keeps_json_agent_count(monkeyp
     monkeypatch.setattr(oc_pins.SessionPins, "all", lambda self: {})
     monkeypatch.setattr(oc_seal_ledger, "read", lambda: {})
     monkeypatch.setattr(N, "FINISHED_SHOWN", 1)
+    _room(monkeypatch)
 
     sessions = [
         _session("ses_r1", "[ap:RUN001]-002 · PROGRAM · Running one", NOW - 300_000,

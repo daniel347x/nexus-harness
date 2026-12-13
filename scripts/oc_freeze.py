@@ -613,7 +613,6 @@ def live_sessions(program, registry=()):
     known = [sid for backend, sid in (b for b in bound if b) if backend in ("claude", "opencode", "antigravity")]
     room_items: dict[str, dict] = {}
     not_found_sids: list[str] = []
-    watch_wait_ids: set[str] = set()
     envelopes: list[dict] = []
     try:
         with oc_meta.open_room() as room:
@@ -647,9 +646,6 @@ def live_sessions(program, registry=()):
                 else:
                     room_items[sid] = {"id": sid, "backend": backend_of(sid),
                                        "state": "unknown", "phase": "unknown"}
-            for sid, data in room_items.items():
-                if oc_meta._room_watch_wait(room, data):
-                    watch_wait_ids.add(sid)
             typed_cov = oc_meta._room_typed_coverage(room, envelopes, listing=True, include_linked=True)
     except Exception as error:  # noqa: BLE001 — unreadable Room holds cuts conservatively
         notes.append(f"Room unreadable ({' '.join(str(error).split())[:160]}): sessions are unclear")
@@ -751,7 +747,7 @@ def live_sessions(program, registry=()):
                 live, why = True, "input unanswered"
             elif data.get("phase") == "recovering" or "recovery" in blocker_codes:
                 live, why = True, "recovery pending"
-            elif (data.get("phase") == "waiting" or sid in watch_wait_ids
+            elif (data.get("phase") == "waiting"
                   or bool(blocker_codes & {"work_running", "wake_pending", "retry", "not_native_idle",
                                            "episode_open", "watched"})):
                 live, why = True, "background work pending"

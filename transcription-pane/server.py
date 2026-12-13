@@ -178,7 +178,7 @@ STATIC = HERE / "static"
 sys.path.insert(0, str(HERE))
 from claude_reader import ClaudeReader, ReaderError, envelope  # noqa: E402
 sys.path.insert(0, str(HERE.parent / "scripts"))
-from engine.store import ProgNotMigrated  # noqa: E402  (the fail-closed program-records cutover gate)
+from engine.store import ProgNotMigrated, StaleBuildError  # noqa: E402  (the fail-closed cutover and breaking-epoch gates)
 import published_source  # noqa: E402
 from oc_client import OPENCODE_BASE, auth_header  # noqa: E402  (the one OpenCode client: base URL + password)
 from glimpse_client import GlimpseClient, GlimpseError  # noqa: E402  (oc_view owns daemon URL/token lookup)
@@ -6163,7 +6163,7 @@ class Handler(BaseHTTPRequestHandler):
     #   id=opc-pane@Handler._route,
     #   slice_labels=opc-pane,opc-host-callers,
     #   kind=ast,
-    #   comment=Every request's entry records route timing and quiet-restart activity; Hub failures become honest no-store HTTP 503 replies, with committed event receipts when a write succeeded but its snapshot did not catch up.,
+    #   comment=Every request's entry records route timing and quiet-restart activity; Hub failures become honest no-store HTTP 503 replies, with committed event receipts when a write succeeded but its snapshot did not catch up, and a breaking-epoch StaleBuildError becomes a 503 stale_build reply, never an empty page.,
     # ]
     def _route(self):
         started, cpu = time.monotonic(), time.thread_time()
@@ -6198,6 +6198,12 @@ class Handler(BaseHTTPRequestHandler):
                 logging.getLogger(__name__).warning("committed App write has no fresh Hub snapshot",
                     extra={"committed_event_id": event_id, "hub_error": error.code, "route": path})
             return self._json(503, payload, headers={"Cache-Control": "no-store"})
+        except StaleBuildError as error:
+            # W5-B.6: this App build is older than a breaking epoch the store records. Say so honestly (503, the
+            # cutover order restarts V1 first), never an empty or half-read page.
+            return self._json(503, {"schemaVersion": 1, "ok": False, "status": "stale_build",
+                                    "error": "stale_build", "detail": str(error)},
+                              headers={"Cache-Control": "no-store"})
         finally:
             sampler = getattr(getattr(self, "server", None), "pane_sampler", None)
             if sampler is not None:  # the reply is written: the witness costs the request nothing it waits for

@@ -22,7 +22,7 @@ from engine.meta import Meta
 from engine.prog import ProgRecords
 from engine.prog.boom import Boom, BoomAnswerError, BoomNotMigrated
 from engine.room import PROGRAM_CARD_EVENT_KINDS, SESSION_EVENT_KINDS, Room
-from engine.store import MARK_EVENT_KINDS, Store, default_path
+from engine.store import MARK_EVENT_KINDS, StaleBuildError, Store, default_path
 
 HUB_EVENT_KINDS = SESSION_EVENT_KINDS + PROGRAM_CARD_EVENT_KINDS + MARK_EVENT_KINDS
 _LOG = logging.getLogger(__name__)
@@ -120,6 +120,10 @@ class HubReentrancyError(RuntimeError):
 
 
 def _answer(ans, *, listing=False, allow_missing=False):
+    """Reject unusable Room envelopes, including stale coverage carried with ok=True."""
+    if (isinstance(ans, dict) and (ans.get("error") or {}).get("code") == "unknown_coverage"
+            and (ans.get("coverage") or {}).get("store") == "stale_build"):
+        raise HubUnavailableError(f"Room could not answer: {ans['error']}")
     if not isinstance(ans, dict) or not ans.get("ok") or (listing and not pane_room.drain_ok(ans)):
         error = ans.get("error") if isinstance(ans, dict) else None
         if allow_missing and isinstance(error, dict) and error.get("code") == "not_found":
@@ -136,7 +140,7 @@ def _core(handle):
 #   id=opc-pane@AppRoomHub,
 #   slice_labels=opc-pane,opc-programs,opc-room-api,opc-marks,
 #   kind=ast,
-#   comment=The sole Manager App engine reader: one daemon and non-reentrant I/O lock; one short shared Store per lap, fail-closed paged cold reads, per-entity event patches and immutable RAM publications that reuse unchanged owned subtrees instead of recursively copying the inventory each lap. Demand-driven health, closed named reads, read-your-own-write receipts and zero idle engine FDs remain; Boom blob verification runs after the reader and I/O lock close.,
+#   comment=The sole Manager App engine reader: one daemon and non-reentrant I/O lock; one short shared Store per lap with breaking reader floors enforced before domain SQL, fail-closed Room envelopes and paged cold reads, per-entity event patches and immutable RAM publications that reuse unchanged owned subtrees instead of recursively copying the inventory each lap. Demand-driven health, closed named reads, read-your-own-write receipts and zero idle engine FDs remain; Boom metadata uses one shared snapshot and the indexed reader while body/cut/question verification runs after the reader and I/O lock close.,
 # ]
 class AppRoomHub:
     """Own the App's SQLite read boundary, never its mutators or host IPC."""
@@ -199,17 +203,18 @@ class AppRoomHub:
 
     @contextmanager
     def _io(self):
+        """Yield one strict reader; preserve stale-build refusals before any domain read."""
         if getattr(self._in_hub_io, "active", False):
             raise HubReentrancyError("a Hub read reentered the same thread's I/O lock")
         with self._io_lock:
             self._in_hub_io.active = True
             store = None
             try:
-                store = Store.reader(self.path)
+                store = Store.reader(self.path, raise_on_stale=True)
                 with store.table_census():
                     yield store
-            except (BoomAnswerError, BoomNotMigrated):
-                # Preserve the closed Boom error vocabulary for the Bridge's HTTP mapping.
+            except (StaleBuildError, BoomAnswerError, BoomNotMigrated):
+                # Preserve typed failures for the server and Bridge's HTTP mappings.
                 raise
             except pane_room.ROOM_READ_ERRORS as error:
                 raise HubUnavailableError(f"engine room unavailable: {error}") from error

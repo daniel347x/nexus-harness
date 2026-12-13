@@ -38,6 +38,11 @@ def wire_sources(state, monkeypatch):
     import oc_seat
     import oc_view_now as now
     import seat_turn
+    from engine.meta.feeds import MemoryHistory
+
+    # W5-B.6: program members of any age are Room's include_history page, so the scene's fixture sources must offer
+    # History's batched ports; its empty archive answers exactly (never a missing source).
+    state.feeds.setdefault("history", MemoryHistory())
 
     def rows(backend):
         return [deepcopy(s) for s in state.native if rules.backend_of(s["id"]) == backend]
@@ -267,7 +272,7 @@ def test_d2_03_now_inventory_uses_room_and_does_not_truncate_members(scene, monk
     elif boundary == "program-members":
         result = now.program_sessions([P], display_window(state).claude, display_window(state).agy)
         assert set(state.cards) <= {s["id"] for s in result}
-        state.require("program", "sessions", scenario="D2.03")
+        state.require("sessions", scenario="D2.03")
     else:
         result = now.agy_inventory(programs=(P,), meta=state.meta)
         assert result["status"] == "ok"

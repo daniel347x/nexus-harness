@@ -132,6 +132,39 @@ flowchart LR
 | `E:\WSL-Backup\` and the Library set | `backup.engine.run_tier`, `run_library` (via `oc_backup.py`) | `oc.sh backup status`, verify, restore | `backup.engine.plan_thinning` and `plan_library_thinning` (unconditional per-domain keep-ladders with Last-Good Pin; a latched alarm in `receipts/alarms.json` pauses only its own domain) | `wsl-backup-*` timers (six independent system timers) | — |
 | Workflowy itself | every agent and Dan | everyone | the daily archive and `carry_forward` only | `oc-archive-daily.timer` | G (nodes cache, hourly) |
 
+## The engine store's breaking-epoch fence (W5-B.6)
+
+Additive steps stay the default: `store.schema(name, steps)` applies new steps to every build. A *breaking* release
+raises a floor instead. `engine_schema` Step 9 adds `min_writer_version` and `min_reader_version`, both
+`DEFAULT 0`, so every pre-Step-9 store and backup hydrates (through `PRAGMA table_info`) with no row rewritten and no
+old build locked out by an ordinary release. `CODE_SCHEMA_MODULES` maps each production schema name to its
+`(module, steps attribute)`; `Store.schema` records the running code's version before its WO-2 fast path, the
+outermost `Store.write` refuses a stale build with `StaleBuildError` before a byte is written, and `Act.intend` checks
+the engine floor alone — `Act.done` and `Act.release` always succeed, so an intent committed before an upgrade is
+never orphaned. A reader below `min_reader_version` answers `coverage: {"store": "stale_build"}` instead of silently
+degrading. The CLI exits `75` through the CLI-only `scripts/_oc_cli_run.py` (never a `sys.excepthook` in
+`oc_common`), the Apps answer HTTP `503`, and `Keeper` closes its store and exits `75`, which
+`oc-engine.service`'s `RestartPreventExitStatus=75` treats as a clean stop rather than a restart loop.
+
+```mermaid
+flowchart LR
+    subgraph WRITERS["Every writer (engine · modules · CLIs · Apps · Host)"]
+        S["Store.schema(name, steps, min_writer_version=0, min_reader_version=0)"]
+        W["Store.write(...) — outermost BEGIN IMMEDIATE"]
+        A["Act.intend (engine floor)"]
+        D["Act.done / Act.release — ALWAYS allowed"]
+    end
+    C["CODE_SCHEMA_MODULES[name] → (module, steps attr)<br/>lazy len(steps) once per process"]
+    S --> C
+    W --> C
+    A --> C
+    C -->|"code_version &lt; disk min_writer_version"| E["StaleBuildError<br/>(nothing written)"]
+    C -->|"additive or current"| OK[("engine.sqlite3 WAL")]
+    D --> OK
+    R["Store.reader / Room"] -->|"code_version &lt; min_reader_version"| COV["coverage: store = stale_build"]
+    R -->|"else"| OK
+```
+
 ## The gaps, read off this table
 
 - No age or size limit at all: Antigravity's native store (every conversation's `.db` and

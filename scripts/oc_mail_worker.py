@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import sys
 
 from engine import desk as engine_desk
 from engine import meta as engine_meta
@@ -26,9 +27,22 @@ from engine.store import Store
 #   id=oc-mail-worker@main,
 #   slice_labels=opc-mail,opc-engine,
 #   kind=ast,
-#   comment=The one-shot runtime worker entry point: Store.open() with the mailbox and docket schemas ensured, the real Door/Seats/Meta/Docket/Mail wired with the Desk delivery-validity predicate, both companion mirrors through runtime getattr (A1, None when absent) and Docket.instruction_valid as the mailbox fence, one bounded MailWorker.run_once pass and a JSON or one-line summary; used by oc-mail-<runtime>.service and oc.sh mail_worker.,
+#   comment=One-shot runtime Mail worker with the real Door, Seats, Meta, Docket and Desk mirrors, one bounded run_once pass and a JSON or one-line summary. The CLI boundary reports stale breaking-epoch builds with structured stale_build and exit 75; it never changes imported hosts' exception hooks.,
 # ]
 def main(argv=None) -> int:
+    """Run one worker command behind the CLI-only stale-build boundary."""
+    from engine.store import StaleBuildError
+    try:
+        return _main(argv)
+    except StaleBuildError as error:
+        if "--json" in (sys.argv[1:] if argv is None else argv):
+            print(json.dumps({"ok": False, "error": {"code": "stale_build", "message": str(error)}}))
+        else:
+            print(str(error), file=sys.stderr)
+        return 75
+
+
+def _main(argv=None) -> int:
     """Run one mail worker pass for ``--runtime``; print its summary and exit 0."""
     parser = argparse.ArgumentParser(prog="oc_mail_worker", description="Run one Engine Room mail worker pass.")
     parser.add_argument("--runtime", choices=("claude", "opencode", "antigravity"), required=True)

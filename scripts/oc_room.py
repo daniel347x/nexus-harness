@@ -28,7 +28,7 @@ from engine.prog.bookkeeping import (Bookkeeping, BookkeepingConflict, Bookkeepi
 from engine.room import Room, _handle, _mail_summary, _parse_mail_id
 from engine.seats import Seats
 from engine.seats.tenures import TenureConflict, TenureNotFound
-from engine.store import ProgNotMigrated, Store, StoreError
+from engine.store import ProgNotMigrated, StaleBuildError, Store, StoreError
 
 
 class _Parser(argparse.ArgumentParser):
@@ -195,6 +195,10 @@ def parser():
         if name == "sessions":
             p.add_argument("--running", action="store_true")
             p.add_argument("--release-stuck", action="store_true")
+            p.add_argument("--since", type=float)
+            p.add_argument("--programs", nargs="*")
+            p.add_argument("--launched-by", nargs="*")
+            p.add_argument("--include-history", action="store_true")
             for flag in ("program", "kind", "lifetime-class", "backend"):
                 p.add_argument(f"--{flag}")
         if name == "turns":
@@ -562,24 +566,49 @@ def _refs(values):
     return refs
 
 
+# @beacon[
+#   id=oc-room@_caller_identity,
+#   slice_labels=opc-room-api,opc-decisions,opc-mail,
+#   kind=ast,
+#   comment=Attest settlement authority only from Room.me: open root primary or inbox is Manager, standing Desk is Desk, and a Manager birth is bootstrap authority only before any primary tenure exists. Primary sub-sessions and retired Managers remain session actors; no private tenure or Meta query.,
+# ]
 def _caller_identity(room):
-    """The calling session and the standing role it holds now (primary and inbox read as ``manager``)."""
+    """Attest Room.me's root or bootstrap Manager, standing Desk, or session actor without private tenure reads."""
     sid = calling_session()
+    if not sid:
+        return None, None
+    answer = room.me(index_only=True)
+    if answer.get("error"):
+        raise UnauthorizedAction("cannot attest this agent through Room.me")
+    data = answer.get("data") or {}
+    root_manager = data.get("address") in ("role:primary", "role:inbox")
+    manager_kind = data.get("kind") == "manager" or data.get("lifetime_class") == "manager"
+    if root_manager:
+        return sid, "manager"
+    if data.get("address") == "role:desk":
+        return sid, "desk"
+    if manager_kind and not data["has_primary_tenure"]:
+        return sid, "manager"
+    return sid, f"session:{sid}"
+
+
+def _settlement_actor(room, args):
+    """An agent cannot spoof --by; Dan's direct terminal remains an unrestricted attested terminal."""
+    sid, actor = _caller_identity(room)
     if sid:
-        held = next((row for row in room._standing(session=sid) if row["ended_at"] is None), None)
-        if held is not None:
-            if held["role"] in ("primary", "inbox"):
-                return sid, "manager"
-            return sid, held["role"]
-    return sid, None
+        if args.get("by") is not None and args["by"] != actor:
+            raise UnauthorizedAction(f"--by must match this agent's attested actor ({actor})")
+        return actor
+    return args.get("by") or "dan"
 
 
 @contextmanager
 def _mailbox(room):
     """The writable store this Room was read through, with one Mail bound to the same Meta and clock."""
     with (Store.open(room.store.path) if room.store.path is not None else nullcontext(room.store)) as store:
+        from engine.desk.store import mirror_mail
         Mail.ensure(store)
-        yield Mail(store, Seats(store), meta=room.meta, clock=room.clock)
+        yield Mail(store, Seats(store), meta=room.meta, clock=room.clock, desk_mirror=mirror_mail)
 
 
 def _mail_line(row):
@@ -1039,6 +1068,8 @@ def dispatch(room, args):
     if verb == "sessions":
         return room.sessions(**{k: a[k] for k in (
             "running", "program", "kind", "state", "lifetime_class", "backend", "release_stuck")},
+                             **{k: a[k] for k in ("since", "programs", "launched_by", "include_history")
+                                if a.get(k) is not None and a[k] is not False},
                              **page)
     if verb == "socket":
         return room.socket(a["target"], **page, **modes)
@@ -1046,9 +1077,13 @@ def dispatch(room, args):
         return room.turns(a["target"], **{k: a[k] for k in (
             "last", "around", "grep", "body", "include_tool_bodies", "tool_name_filter", "original")}, **page)
     if verb == "mail":
+        sub = a.get("sub")
+        if sub != "resolve-handover" and (a.get("as_resolution") or a.get("evidence_file")):
+            raise ValueError("--as and --evidence-file are only valid with mail resolve-handover. "
+                "Use 'oc.sh room withdraw M-<n> --why-file F' or "
+                "'oc.sh room decide close <D-n|DR-...> --closing moot --why-file F'.")
         if a.get("record_ap"):
             return room.mail_by_record(a["record_ap"], **page)
-        sub = a.get("sub")
         if sub == "pending":
             return room.mail_pending(to=a.get("to"), program=a.get("program"), sender=a.get("sender"), **page)
         if sub == "asks":
@@ -1120,8 +1155,9 @@ def _prog_records(store, clock):
     """
     import engine.prog as prog
     from engine.dk import Docket
+    from engine.desk.store import mirror_mail
     from engine.seats import load as load_roles, tenures
-    mail = Mail(store)
+    mail = Mail(store, desk_mirror=mirror_mail)
     prog.ensure(store)
     Mail.ensure(store)
     tenures.ensure(store)
@@ -1130,7 +1166,7 @@ def _prog_records(store, clock):
 
 
 def _seal_program(room, args):
-    """Seal one program through the atomic four-module transaction, after the cutover gate and the hold guard."""
+    """Seal one program through the atomic program, seats, Mail, Docket and Desk transaction."""
     p = _program_handle(args["target"])
     ProgRecords.require_migrated(room.store)   # exit 75 before any write or the W3-A import below
     sid = calling_session()
@@ -1218,8 +1254,7 @@ def _mail_withdraw(room, args):
     """Withdraw one message, by the caller's role when --by is not given."""
     mid = _parse_mail_id(args["target"])
     why = _read_text_arg(args["why_file"]).strip()
-    caller_sid, caller_role = _caller_identity(room)
-    by = args.get("by") or caller_role or caller_sid or "manager"
+    by = _settlement_actor(room, args)
     with _mailbox(room) as mail:
         row = mail.withdraw(mid, by=by, why=why)
     return room._answer(data=_mail_summary(row, now=float(room.clock())))
@@ -1367,6 +1402,7 @@ def _mail_resolve_handover(room, args):
 def _decide(room, args):
     """One docket command on this Room's writable store: open, answer, applied, close or the activation backfill."""
     from engine.desk import Desk
+    from engine.desk.store import mirror_mail
     from engine.dk import (DecisionConflict, DecisionNotFound, Docket, StaleHolderOrRevError,
                            UnknownAuthorityError)
     action = args["action"]
@@ -1374,7 +1410,7 @@ def _decide(room, args):
     store = room.store
     Mail.ensure(store)
     Docket.ensure(store)
-    mail = Mail(store, room.seats, meta=room.meta, door=room.door, clock=room.clock)
+    mail = Mail(store, room.seats, meta=room.meta, door=room.door, clock=room.clock, desk_mirror=mirror_mail)
     docket = Docket(store, mail=mail, desk=Desk(store), meta=room.meta, seats=room.seats, clock=room.clock,
                     holds_fn=lambda scope, **kw: room.holds(scope, **kw)["data"])
     try:
@@ -1396,8 +1432,9 @@ def _decide(room, args):
             return room._answer(data=docket.applied(args["target"], rev=rev, caller_session=caller))
         if action == "close":
             why = _read_text_arg(args["why_file"]).strip() if args.get("why_file") else ""
-            caller, role = _caller_identity(room)
-            by = args.get("by") or role or caller or "manager"
+            by = _settlement_actor(room, args)
+            if by not in ("dan", "manager", "desk"):
+                raise UnauthorizedAction("closing a decision requires an attested Manager, Desk or Dan")
             return room._answer(data=docket.close(args["target"], closing=args["closing"], by=by, why=why))
         applied_mode = bool(args.get("apply"))
         return room._answer(data=docket.backfill_cohort(dry_run=not applied_mode))
@@ -1518,7 +1555,7 @@ def _spike_programs(store, spike_id):
 
 
 def _push_mirrors(store, kinds):
-    """Publish one or both one-way mirrors from a fresh reader; a failure is said, never a rollback."""
+    """Publish mirrors from a floor-checked fresh reader; stale builds refuse before SQL or Workflowy I/O."""
     import asyncio
     from engine.alloc import render as alloc_render
     from engine.store import Store
@@ -1546,6 +1583,7 @@ def _push_mirrors(store, kinds):
 
     with (Store.reader(store.path) if getattr(store, "path", None) is not None
           else nullcontext(store)) as mirror_store:
+        mirror_store.check_reader_floors()
         return asyncio.run(push(mirror_store))
 
 
@@ -1638,10 +1676,10 @@ def _ladder_rungs(ladder_id, args):
 #   id=oc-room@allocator_sub,
 #   slice_labels=opc-allocator,opc-room-api,opc-mail,
 #   kind=ast,
-#   comment=Route allocator subcommands through Room and Allocator; directive commit hashes pure caller deltas into deterministic IDs, pre-flights the Conductor, previews only on the read-only store before any writable context or Allocator construction, and otherwise commits policy plus the effective directive, seat rungs, Mail and actuation atomically.,
+#   comment=Route allocator subcommands through Room and Allocator without discarding error envelopes; queue, holds, directive, actuation and replay projections preserve stale refusals. Directive and mirror previews check Store reader floors before domain SQL; directive commit hashes pure caller deltas into deterministic IDs, pre-flights the Conductor, previews only on the read-only store before any writable context or Allocator construction, and otherwise commits policy plus the effective directive, seat rungs, Mail and actuation atomically.,
 # ]
 def _allocator_sub(room, args, target):
-    """Route allocator reads and writes, with a zero-write directive preview outside the writer context."""
+    """Preserve reader errors and fence direct previews/mirrors; directive previews stay outside the writer context."""
     action, entity = args.get("program") or None, args.get("sub")
     limit = args.get("limit")
     if target == "queue":
@@ -1649,6 +1687,8 @@ def _allocator_sub(room, args, target):
             answer = room.allocator_queue(program=entity if action == "get" else None,
                                           class_name=args.get("class_name"),
                                           include_removed=bool(args.get("all")))
+            if answer.get("error") or not answer.get("ok"):
+                return answer
             if action == "get" and not answer.get("items"):
                 raise ValueError(f"no queue entry for {entity}")
             return answer
@@ -1680,6 +1720,8 @@ def _allocator_sub(room, args, target):
     if target == "holds":
         if action in (None, "list", "get", "check"):
             answer = room.allocator_holds(program=entity, active_only=not bool(args.get("all")))
+            if answer.get("error") or not answer.get("ok"):
+                return answer
             if action == "check":
                 held = bool(answer.get("items"))
                 return room._answer(data={"program": entity, "held": held,
@@ -1832,6 +1874,8 @@ def _allocator_sub(room, args, target):
                                              limit=int(limit or 20))
         if action == "get":
             answer = room.allocator_directives(look_id=args.get("look_id"), limit=100)
+            if answer.get("error") or not answer.get("ok"):
+                return answer
             found = [row for row in answer.get("items") or () if row.get("directive_id") == entity]
             return room._answer(items=found, data={"count": len(found)}, coverage={"allocator": "ok"})
         from engine.alloc import (Allocator, DirectiveRecord, DirectiveSeat, UNSET, canonical_program,
@@ -1907,6 +1951,7 @@ def _allocator_sub(room, args, target):
                 created_by=calling_session() or "operator", created_at=time.time())
             _preflight_conductor([key])
             if args.get("dry_run"):
+                room.store.check_reader_floors()
                 with room.store.read_snapshot():
                     _require_admitted(room.store)
                     before, policy = preview_policy(
@@ -1951,6 +1996,8 @@ def _allocator_sub(room, args, target):
                                              kind=args.get("kind"), limit=int(limit or 20))
         if action == "get":
             answer = room.allocator_actuations(limit=100)
+            if answer.get("error") or not answer.get("ok"):
+                return answer
             found = [row for row in answer.get("items") or () if row.get("actuation_id") == entity]
             return room._answer(items=found, data={"count": len(found)}, coverage={"allocator": "ok"})
         from engine.alloc import Allocator
@@ -1982,8 +2029,14 @@ def _allocator_sub(room, args, target):
     if target == "replay":
         look = args.get("look_id")
         runs = room.allocator_price_runs(run_id=args.get("run_id"), include_cells=True, limit=int(limit or 20))
+        if runs.get("error") or not runs.get("ok"):
+            return runs
         directives = room.allocator_directives(look_id=look, limit=int(limit or 20))
+        if directives.get("error") or not directives.get("ok"):
+            return directives
         artifacts = room.allocator_artifacts(limit=int(limit or 100))
+        if artifacts.get("error") or not artifacts.get("ok"):
+            return artifacts
         return room._answer(data={"look_id": look, "price_runs": runs.get("items") or [],
                                   "directives": directives.get("items") or [],
                                   "artifacts": artifacts.get("items") or []},
@@ -2012,6 +2065,7 @@ def _allocator_sub(room, args, target):
             report["mirrors"] = _push_mirrors(room.store, ("queue", "ladders"))
         return room._answer(data=report, coverage={"allocator": "ok"})
     if target == "export-mirrors":
+        room.store.check_reader_floors()
         from engine.alloc import render as alloc_render
         pages = args.get("page") or "both"
         wanted = ["queue", "ladders"] if pages == "both" else [pages]
@@ -2040,6 +2094,7 @@ def _allocator_sub(room, args, target):
 
 
 def _allocator_set(room, args):
+    """Set policy or preview it through the existing Store reader-floor boundary without writes."""
     from engine.alloc import Allocator, preview_policy
     from engine.meta import calling_session
     from engine.store import Store
@@ -2061,6 +2116,7 @@ def _allocator_set(room, args):
     elif args.get("summary") is not None:
         fields["line_summary"] = args["summary"]
     if args.get("dry_run"):
+        room.store.check_reader_floors()
         # A dry run answers from the caller's own store (the CLI's strict reader included): no Store.open, no
         # Allocator (whose __init__ runs the DDL's ensure) and no SQLite write of any kind.
         old, next_row = preview_policy(room.store, program, **fields, add_closed=args["close"],
@@ -2506,7 +2562,9 @@ def exit_code(answer, verb=None):
 
 
     code = (answer.get("error") or {}).get("code")
-    if code in ("mail_not_live", "mark_migration_pending", "prog_migration_pending",
+    if (answer.get("coverage") or {}).get("store") == "stale_build":
+        return 75
+    if code in ("stale_build", "mail_not_live", "mark_migration_pending", "prog_migration_pending",
                 "boom_migration_pending", "bookkeeping_migration_pending"):
         return 75
     if code == "cutover_blocked":
@@ -2586,7 +2644,7 @@ def _typed_migrate_lines(data, at):
 
 
 def present(answer, verb):
-    """One compact line per entity or turn; neither a closed holder nor stale evidence is called running."""
+    """Present entities and allocator payloads without treating errors or stale unknown data as policy rows."""
     at, data = _at(answer["as_of"]), answer.get("data") or {}
     lines = []
     if verb == "typed-migrate":
@@ -2605,7 +2663,8 @@ def present(answer, verb):
     if verb == "record" and data and answer.get("items") is None:
         lines.append(f"{data.get('kind') or '?'} {data.get('id') or '?'} · {data.get('program') or '?'}"
                      f" · v{data.get('version')} · as of {at}")
-    holder = data.get("holder") if verb == "program" else data if verb == "holder" else None
+    holder = data.get("holder") if verb == "program" else (
+        data if verb == "holder" or (verb == "resolve" and data.get("kind") == "program") else None)
     if verb == "boom" and data:
         lines.append(f"{data.get('program') or '?'} · {data.get('program_uuid') or '?'}"
                      f" · via {data.get('source') or '?'} · as of {at}")
@@ -2686,19 +2745,27 @@ def present(answer, verb):
         lines.append(f"retired tables present: "
                      f"{', '.join(data.get('retired_tables_present') or []) or 'none'} · non-sb pending intents "
                      f"{data.get('engine_once_non_sb_pending', 0)}")
-    elif verb == "allocator" and data:
+    elif verb == "allocator":
+        if answer.get("error") or not answer.get("ok"):
+            error = answer.get("error") or {}
+            return (f"allocator · {(answer.get('coverage') or {}).get('store') or 'unknown'} · "
+                    f"{error.get('code') or 'error'}: {error.get('message') or 'The allocator could not be read.'}")
         if "dry_run" in data and "policies" in data:
             lines.append(f"allocator import · {'dry run' if data['dry_run'] else 'applied'}"
                          f" · {len(data['policies'])} policies · {len(data['looks'])} looks"
                          f" · {len(data['errors'])} errors")
-        elif data.get("dry_run"):
+        elif data.get("dry_run") and "closed_families" in data:
             lines.append(f"allocator set · dry run · {data.get('program') or 'global'} · {data['state']}"
                          f" · closed: {', '.join(data['closed_families']) or 'none'}"
                          f" · would write policy version {data.get('policy_version')} · as of {at}")
-        else:
+        elif "closed_families" in data:
             lines.append(f"{data.get('program') or 'global'} · {data['state']}"
                          f" · closed: {', '.join(data['closed_families']) or 'none'}"
-                         f" · policy version {data.get('policy_version')} · as of {at}")
+                          f" · policy version {data.get('policy_version')} · as of {at}")
+        else:
+            # Subcommand payloads are not policy rows (holds, lists, replay, directive previews and mirror texts).
+            lines.append(json.dumps({"data": data, "items": answer.get("items")}, ensure_ascii=False, indent=2))
+            return "\n".join(lines)
     elif verb == "policy" and data:
         obs = data.get("observation") or {}
         lines.append(f"{data.get('program')} · {data.get('kind')} · {data.get('policy_source') or 'no source'}"
@@ -2815,10 +2882,17 @@ def present(answer, verb):
                          f" · waits {data.get('waits_created')}/{data.get('waits_found')}")
     elif holder is not None:
         number = holder.get("number")
+        status = holder.get("status")
+        why = holder.get("why") or holder.get("reason") or ""
         name = f"Conductor -{number:03d}" if number is not None and (
             verb == "program" or str(data.get("canonical") or "").startswith("program:")) else (
                 data.get("canonical") or data.get("target") or "holder")
-        lines.append(f"holder session:{holder.get('session') or 'none'} · {name} · {_state(holder)} · as of {at}")
+        if status in ("no_row", "sealed"):
+            lines.append(f"holder none · {status} ({why}) · as of {at}")
+        elif status == "not_live" and number is not None:
+            lines.append(f"holder session:none · Conductor -{number:03d} · not_live ({holder.get('state')}) · as of {at}")
+        else:
+            lines.append(f"holder session:{holder.get('session') or 'none'} · {name} · {_state(holder)} · as of {at}")
         if holder.get("unknown_reason"):
             lines.append(f"unknown_reason={holder['unknown_reason']}")
     elif data and verb in _MAIL_RENDER_VERBS and _is_mail_data(data):
@@ -3002,6 +3076,8 @@ def main(argv=None):
         answer = dispatch(room, args)
     except SystemExit as exc:   # conductor_fence's require_conductor_hold refuses with SystemExit(5)
         return int(exc.code) if isinstance(exc.code, int) else 1
+    except StaleBuildError as error:
+        answer = _failure("stale_build", str(error), coverage={"store": "stale_build"})
     except ProgNotMigrated as error:
         answer = _failure("prog_migration_pending", str(error), coverage={"prog": "migration_pending"})
     except ProgNotFound as error:

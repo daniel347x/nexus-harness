@@ -335,6 +335,26 @@ History retains conversations without a retention cap. Neon live copies are
 trim-exempt because full native originals and a verified restore round trip
 are not implemented; neither capture nor a completed waiter reaps them.
 
+### The view's exact-ID joins are Room reads, not host polls (W5-B.6)
+
+`oc.sh view` builds one read-only `Room` per run and answers its five cohorts from indexed reads — never a
+per-session Meta probe or a new host observation: `sessions(running=True)`, one `since=cut` window,
+`sessions_by_id([*native_ids, *shells])`, the lead sessions behind `launched_by`, `programs(handles=[…])`, a batched
+`sessions(programs=[…], include_history=True)` and `program_reach([…])`. The host still supplies native metadata over
+its own IPC, but its answer is joined by exact id to stored rows; nothing here asks a host for engine state, and the
+deleted `_room_watch_wait` asked Meta nothing six thousand times a view.
+
+```mermaid
+flowchart LR
+    V["oc.sh view (one Room per run)"] --> A["sessions(running=True ∪ since=cut ∪ sessions_by_id(shells))"]
+    V --> B["sessions(launched_by=lead_ids)"]
+    V --> C["programs(handles=[…])"]
+    V --> D["sessions(programs=[…], include_history=True)"]
+    V --> E["program_reach([…])"]
+    A & B & C --> DB[("engine.sqlite3<br/>meta_sessions_age · meta_sessions_program<br/>partial meta_sessions_launched_by")]
+    D & E --> H[("history/archive.sqlite3<br/>one read-only open · live ∪ pruned")]
+```
+
 ## What the existing measurements can attribute
 
 Every packet writer sends `method`, `params` and a `caller` label (P1

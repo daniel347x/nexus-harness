@@ -157,22 +157,24 @@ def _room_pages(fetch) -> tuple[list[dict], list[dict]]:
 #   id=oc-meta@_room_typed_coverage,
 #   slice_labels=opc-addressing,
 #   kind=ast,
-#   comment=Bridge every Room page's current coverage back to typed Meta metadata without re-reading membership or lifecycle. Preserve incomplete floors and original reasons while cold successful reads clear never-read source metadata; any degraded page wins and store failures never become complete listings.,
+#   comment=Merge each Room page with the public Room.coverage observation, preserving typed reasons, clocks, listing floors and linked-index evidence without private Meta reads or session reconstruction. Any degraded page wins; store failures never become complete listings.,
 # ]
 def _room_typed_coverage(room, envelopes, *, listing=False, fresh=False, include_linked=False) -> dict[str, dict]:
     """Supplement Room coverage with the original typed reasons, backfill floor and linked-index metadata."""
     from engine.meta.views import coverage_entry, coverage_state
-    rich = room.meta._coverage()
-    listed = room.meta._listing(dict(rich)) if listing else dict(rich)
+    observation = room.coverage(listing=listing, linked=include_linked)
+    rich = ((observation.get("data") or {}).get("sources") or {}) if not observation.get("error") else {}
+    listed = dict(rich)
     base = {source: dict(entry) for source, entry in listed.items()}
-    if include_linked:
-        base["linked"] = room.meta._linked(rich)
     degraded = {"silent", "stale", "not_indexed", "not_offered", "unknown", "unnoted", "unavailable"}
     ranks = {"silent": 7, "unavailable": 7, "unknown": 6, "not_indexed": 5, "not_offered": 4,
              "stale": 3, "unnoted": 2}
     seen = {}
     store_problem = None
-    for answer in envelopes:
+    # The historical observation seeds provenance, not an additional fresh page:
+    # a successful explicit fresh read must still be able to clear its old silence.
+    observed = [observation] if observation.get("error") else []
+    for answer in [*observed, *envelopes]:
         cov, err = answer.get("coverage") or {}, answer.get("error") or {}
         if cov.get("store", "ok") != "ok":
             store_problem = err.get("message") or "; ".join(answer.get("stale") or ()) or "Room store is unavailable"
@@ -221,23 +223,13 @@ def _room_status_token(answer) -> str | None:
             "recovering": "recovering", "attention": "attention"}.get(data.get("phase"))
 
 
-def _room_watch_wait(room, data) -> bool:
-    """Retain the existing recorded-watch display overlay only after Room proves a known done phase."""
-    if data.get("state") not in ("starting", "open", "closed") or data.get("phase") != "done":
-        return False
-    try:
-        return room.meta.session(data["id"], index_only=True).state.value == "waiting"
-    except Exception:  # noqa: BLE001 — unavailable watch metadata never manufactures a wait
-        return False
-
-
 def _room_native(data, native=None) -> dict:
     """Join canonical identity to exact-ID native display metadata without guessing agent, model or account."""
     out = dict(native or {})
     out.update(id=data["id"], backend=data.get("backend"), _room=dict(data))
     md = dict(out.get("metadata") or {})
     for source, target in (("program", "program"), ("socket", "socket"), ("parent", "parent_seat"),
-                           ("kind", "kind"), ("role", "seat_role")):
+                            ("kind", "kind"), ("role", "seat_role"), ("launched_by", "launched_by")):
         if source in data:
             md[target] = data[source]
     if "parent" in data:
@@ -245,6 +237,12 @@ def _room_native(data, native=None) -> dict:
     out["metadata"] = md
     if not out.get("title"):
         out["title"] = data.get("title") or ""
+    for field in ("agent", "model"):
+        if not out.get(field):
+            out[field] = data.get(field)
+    for field in ("archived", "forgotten"):
+        if data.get(field):
+            out[field] = True
     times = dict(out.get("time") or {})
     for source, target in (("created", "created"), ("recency", "updated")):
         if not times.get(target) and isinstance(data.get(source), (float, int)):

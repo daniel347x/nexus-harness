@@ -203,7 +203,7 @@ def test_first_step_v2_refreshes_running_and_finished_cards_once_under_100_ms(tm
         assert report["errors"] == []
         assert elapsed < 0.100, f"The first v2 pass took {elapsed * 1000:.2f} ms"
         assert world.records.card_reads - calls == 2
-        assert index.program_summary_cursor(world.store)["schema_version"] == 2
+        assert index.program_summary_cursor(world.store)["schema_version"] == 3
         answer = world.room.programs(include_sealed=True)
         assert answer["ok"]
         summaries = {row["program"]: row["card_summary"] for row in answer["items"]}

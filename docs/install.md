@@ -229,7 +229,20 @@ runbooks; [ap:813C0E] is the fuller operational check after setup.
     read-only `sudo -n -l` preflight for the three literal worker starts and
     stops, changing nothing, when the rule is missing or does not cover them,
     naming the root bootstrap command above; it never writes `/etc/sudoers.d`
-    over `sudo -n`. Check the engine's own units with `oc engine status`;
+    over `sudo -n`. On a release that changes the engine's schema floors
+    (`min_writer_version`/`min_reader_version`, both `DEFAULT 0`), activate in
+    exactly this order: Manager App V1
+    (`bash transcription-pane/start.sh restart --max 1800`, then wait for
+    `GET :9911/api/pane-quiet`) → Manager App V2
+    (`bash manager-v2/start.sh restart`, then `GET :9912/api/v2/health` with
+    `engine_fds == 0`) → `oc engine install` (writes every unit, including
+    `RestartPreventExitStatus=75` on `oc-engine.service`) →
+    `oc engine restart --json` then `oc engine status --json` → Claude/Neon
+    host warm restart. Each older process keeps working until its turn:
+    additive steps never lock it out, while a breaking floor fails closed
+    (CLI exit `75`, App HTTP `503`, keeper exit `75` and no restart loop)
+    instead of writing through a stale build.
+    Check the engine's own units with `oc engine status`;
     `oc engine daily --dry-run` prints what the pass looks at and starts
     nothing. `oc export run` creates the nexus-data
     repository (every program in Git, [nexus-data](nexus-data.md)); its timer is

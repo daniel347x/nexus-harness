@@ -6,12 +6,19 @@ What a caller learns:
   disk (``OC_ENGINE_DIR`` names another folder, for tests and tools). Never under ``/mnt/``: working SQLite files and
   their locks stay on the WSL disk (``docs/session-history.md``); backups reach the Manager Library.
 - ``Store.memory()``: the same store in memory, for tests.
+- ``Store.reader(path, raise_on_stale=False)`` / ``store.check_reader_floors()``: a read-only view that survives a
+  breaking epoch it is too old for (``reader_stale_error`` records it, the open reader stays usable for a typed answer)
+  while a live check — before every ``Room`` query, and once before the reader returns, or strictly with
+  ``raise_on_stale=True`` — refuses it with ``StaleBuildError``. Additive releases leave both floors at 0 and never raise.
 - ``store.close()`` (or ``with Store.open() as store:``) closes the file; a store dropped without it closes as its last
   reference goes, so a one-line ``Seats.open().holder(…)`` leaves nothing open.
-- ``store.schema(name, steps)``: bring one module's tables up to date, additively. ``name`` is the module
-  (``seats``) or one part of it (``seats.tenures``); each name keeps its own version, so parts built side by side never
-  share a counter. A step is one SQL statement or a sequence of them, applied once, in order, and never edited after
-  it ships (append a step instead).
+- ``store.schema(name, steps, min_writer_version=0, min_reader_version=0)``: bring one module's tables up to date,
+  additively. ``name`` is the module (``seats``) or one part of it (``seats.tenures``); each name keeps its own
+  version, so parts built side by side never share a counter. A step is one SQL statement or a sequence of them,
+  applied once, in order, and never edited after it ships (append a step instead). A *breaking* release raises one of
+  the two floors instead of refusing old builds outright: a writer whose code carries fewer steps than the store's
+  writer floor is refused with ``StaleBuildError``, a reader below the reader floor likewise. Both default ``0``, so an
+  additive release never locks an un-restarted old process out of a compatible store.
 - ``with store.write(module) as tx:`` one transaction (``BEGIN IMMEDIATE``, so writers across processes queue
   behind the busy timeout). ``module`` is one module name or a declared set of them (``("strand", "msg")``, the
   one outbox pair a module writes with another); ``tx.execute(sql, args)`` may write only tables named with the
@@ -52,6 +59,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
 import hashlib
+from importlib import import_module
 import json
 import os
 from pathlib import Path
@@ -71,8 +79,50 @@ OUTBOX_WRITES: frozenset[tuple[str, str]] = frozenset({
     ("strand", "msg"), ("dk", "msg"), ("dk", "desk"), ("desk", "dk"), ("desk", "msg"),
     ("msg", "desk"), ("seats", "msg"), ("msg", "seats"), ("sb", "msg"), ("alloc", "msg"),
     ("prog", "msg"), ("prog", "seats"), ("prog", "dk"),
+    ("prog", "desk"),   # W5-B.6: ProgRecords.seal's atomic Desk convergence (desk_rulings delivery_state)
     ("meta", "prog"),   # W6-Engine-Typed typed_migrate.py atomic cutover commit only
 })
+# The breaking-epoch manifest ([ap:RNQJZT] §3.4): every production ``store.schema`` name → the module holding its
+# steps and the attribute naming them. ``_code_version_for`` resolves a name this process never applied lazily from
+# here (a cross-module OUTBOX_WRITES pair must never fence itself), and an unknown name answers 0 — an old build that
+# does not know a brand-new breaking sub-schema is fenced by it (0 < 1), never trusted with it.
+# @beacon[
+#   id=engine-store@CODE_SCHEMA_MODULES,
+#   slice_labels=opc-engine,opc-data-map,
+#   kind=ast,
+#   comment=The one manifest mapping every production engine_schema name to (module, steps attribute) so a cross-module write resolves another module's code version lazily instead of fencing itself; an unknown name answers 0, which is how a brand-new breaking sub-schema fences an old build.,
+# ]
+CODE_SCHEMA_MODULES: dict[str, tuple[str, str]] = {
+    "engine": ("engine.store", "ENGINE_SCHEMA"),
+    "seats.tenures": ("engine.seats.tenures", "SCHEMA"),
+    "seats.duties": ("engine.seats.clock", "SCHEMA"),
+    "seats.coverage": ("engine.seats.health", "COVERAGE_SCHEMA"),
+    "seats.recoveries": ("engine.seats.recover", "SCHEMA"),
+    "seats.mirror": ("engine.seats.mirror", "SCHEMA"),
+    "seats.waits": ("engine.seats.policy", "SCHEMA"),
+    "seats.queue": ("engine.seats.queue", "SCHEMA"),
+    "meta.index": ("engine.meta.index", "SCHEMA"),
+    "meta.closes": ("engine.meta.closes", "CLOSES_SCHEMA"),
+    "meta.records": ("engine.meta.records", "SCHEMA"),
+    "sb.cursor": ("engine.switchboard", "CURSOR_SCHEMA"),
+    "sb.switch": ("engine.switchboard", "SWITCH_SCHEMA"),
+    "sb.actions": ("engine.switchboard.actions", "SCHEMA"),
+    "sb.commitments": ("engine.switchboard.commitments", "SCHEMA"),
+    "sb.mirror": ("engine.switchboard.mirror", "SCHEMA"),
+    "sb.watches": ("engine.switchboard.watches", "SCHEMA"),
+    "desk": ("engine.desk.schema", "DESK_SCHEMA"),
+    "alloc": ("engine.alloc.schema", "SCHEMA"),
+    "mark": ("engine.mark.schema", "SCHEMA"),
+    "msg": ("engine.msg.schema", "MSG_SCHEMA"),
+    "strand": ("engine.strand.schema", "STRAND_SCHEMA"),
+    "prog.records": ("engine.prog.schema", "PROG_SCHEMA"),
+    "prog.boom": ("engine.prog.boom", "BOOM_SCHEMA"),
+    "prog.bookkeeping": ("engine.prog.bookkeeping", "BOOKKEEPING_SCHEMA"),
+    "dk": ("engine.dk.schema", "DK_SCHEMA"),
+}
+# The lazy resolution cache: one import and one ``len()`` per schema name per process, only ever filled when a live
+# writer floor is above zero.
+_RESOLVED_CODE_VERSIONS: dict[str, int] = {}
 RESTORE_MARKER_NAME = "restore-marker.json"   # the Group N restore's one marker, beside the store file (W2-A §6.2)
 STORE_DIR_ENV = "OC_ENGINE_DIR"
 FILE_NAME = "engine.sqlite3"
@@ -86,6 +136,12 @@ RETIRED_SCHEMA_NAMES: frozenset[str] = frozenset({"seats.deliveries", "sb.digest
 FK_CLEANUP_TABLES: frozenset[str] = frozenset({"desk_runs", "desk_rulings"})
 
 # The engine's own tables (module "engine"). The keeper (S-B) and the journal (S-C) append their steps here.
+# Step 9's two additive floor columns are named once: a database that already carries them (a hand-built fixture, or a
+# file whose version row was reset) replays Step 9 as a no-op instead of failing on a duplicate column.
+FLOOR_STEPS: tuple[str, ...] = (
+    "ALTER TABLE engine_schema ADD COLUMN min_writer_version INTEGER NOT NULL DEFAULT 0",
+    "ALTER TABLE engine_schema ADD COLUMN min_reader_version INTEGER NOT NULL DEFAULT 0",
+)
 ENGINE_SCHEMA: tuple = (
     # 1 · the once-only acts: the intent is committed before the act, the outcome after it (§3, P11)
     ("CREATE TABLE engine_once(key TEXT PRIMARY KEY, intent TEXT NOT NULL, intent_at REAL NOT NULL, "
@@ -145,6 +201,9 @@ ENGINE_SCHEMA: tuple = (
      "BEGIN "
      "SELECT RAISE(ABORT, 'engine_once requires typed owner_module, intent_kind, target_key'); "
      "END",),
+    # 9 · W5-B.6: the explicit breaking-epoch floors ([ap:RNQJZT]). Strictly additive and DEFAULT 0: an old build reads
+    # and writes a migrated store untouched unless a breaking release deliberately raised a floor.
+    FLOOR_STEPS,
 )
 RETENTION_DELETE_LIMIT = 500      # P3 E3.2: maximum rows deleted in one retention transaction
 RETENTION_EXAMINE_LIMIT = 2000    # P3 E3.2: maximum index entries examined in one retention transaction
@@ -236,6 +295,30 @@ class StoreError(Exception):
 
 class WriteRefused(StoreError):
     """A write outside the writing module's own tables, or any write through ``read``: nothing was written."""
+
+
+# @beacon[
+#   id=engine-store@StaleBuildError,
+#   slice_labels=opc-engine,opc-data-map,
+#   kind=ast,
+#   comment=One breaking-epoch refusal at the Store authority: names the schema, the store's floor and this build's code version, says nothing was written and names the cure (restart on published origin/main). Raised by Store.schema, the outermost Store.write and Act.intend alone; Act.done and Act.release never raise it.,
+# ]
+class StaleBuildError(WriteRefused):
+    """This process's build is older than a breaking epoch the store records: nothing was written.
+
+    The schema's ``min_writer_version`` (or ``min_reader_version`` for a reader) is the code version a breaking release
+    requires; a process whose code carries fewer steps is refused here at the one ``Store`` authority, so an
+    un-restarted old writer can never write an incompatible shape (a CLI exits 75, a resident App answers 503, the
+    keeper stops and waits for a restart). Additive releases leave both floors at 0 and never raise this."""
+
+    def __init__(self, schema_name: str, disk_floor: int, code_version: int, *, floor_kind: str = "writer"):
+        self.schema_name = schema_name
+        self.disk_floor = int(disk_floor)
+        self.code_version = int(code_version)
+        self.floor_kind = floor_kind
+        super().__init__(
+            f"stale build: {schema_name} needs {floor_kind} version >= {self.disk_floor}, this build carries "
+            f"{self.code_version}: restart this process on published origin/main (nothing was written)")
 
 
 class ProgError(StoreError):
@@ -428,6 +511,31 @@ def _normalize_modules(module: str | Iterable[str]) -> tuple[str, ...]:
     return tuple(sorted(set(items)))
 
 
+def _code_version_for(name: str, instance_versions: dict[str, int]) -> int:
+    """This build's code version for schema ``name``: what this process already applied, else the lazy manifest.
+
+    The instance's own record comes first, so a test's synthetic schema (and every module this process has opened) is
+    never fenced by a guess. Otherwise ``CODE_SCHEMA_MODULES[name]`` resolves the steps once per process; a name this
+    build does not know answers ``0`` — which is how a brand-new breaking sub-schema refuses an old build rather than
+    being entrusted to it."""
+    if name in instance_versions:
+        return int(instance_versions[name])
+    cached = _RESOLVED_CODE_VERSIONS.get(name)
+    if cached is not None:
+        return cached
+    target = CODE_SCHEMA_MODULES.get(name)
+    if target is None:
+        _RESOLVED_CODE_VERSIONS[name] = 0
+        return 0
+    module_path, attr = target
+    try:
+        version = len(getattr(import_module(module_path), attr))
+    except Exception:  # noqa: BLE001 — an unimportable manifest entry is not trustworthy: fail closed as unknown
+        version = 0
+    _RESOLVED_CODE_VERSIONS[name] = version
+    return version
+
+
 def _fsync_dir(directory: Path) -> None:
     """Make a directory entry (a rename, a consumed marker) durable across a crash."""
     dir_fd = os.open(directory, os.O_RDONLY)
@@ -502,7 +610,7 @@ def _classify_restore_marker(marker_path: Path) -> dict[str, Any] | None:
 #   id=engine@Store,
 #   slice_labels=opc-engine,opc-data-map,
 #   kind=ast,
-#   comment=One prefix-authorized SQLite store with hydrated additive schemas (schema-only quick_check(table) permits SQLite's internal ADD COLUMN CHECK validation on an owned table only), subset-only nested BEGIN IMMEDIATE writes, read-only WAL snapshots and one writer per journal kind including MARK_EVENT_KINDS. last_tx_event_id comes from the root Tx only after COMMIT and stays None on rollback or event-free writes. Typed guarded once intents retain the Step 8 old-writer trigger; closed-allowlist retirement verifies copied rows and foreign keys. Group N restore receipts commit holds before acknowledgment or quarantine and readers report restore state without writing. One re-entrant lock protects the connection across threads.,
+#   comment=One prefix-authorized SQLite store with hydrated additive schemas (schema-only quick_check(table) permits SQLite's internal ADD COLUMN CHECK validation on an owned table only), subset-only nested BEGIN IMMEDIATE writes, read-only WAL snapshots and one writer per journal kind including MARK_EVENT_KINDS. last_tx_event_id comes from the root Tx only after COMMIT and stays None on rollback or event-free writes. Explicit min_writer_version/min_reader_version breaking floors (Step 9, DEFAULT 0) fence stale builds at Store.schema, the outermost Store.write and Act.intend alone, while Store.check_reader_floors refuses a stale reader live without closing it; additive releases never lock an old build out. Typed guarded once intents retain the Step 8 old-writer trigger; closed-allowlist retirement verifies copied rows and foreign keys. Group N restore receipts commit holds before acknowledgment or quarantine and readers report restore state without writing. One re-entrant lock protects the connection across threads.,
 # ]
 class Store:
     """One engine store: one SQLite connection with the prefix rule, the schema versions and the once-only acts,
@@ -521,16 +629,25 @@ class Store:
         self.last_tx_event_id: int | None = None
         self._read_tx: ReadSnapshot | None = None
         self._versions: dict[str, int] = {}
+        self._min_writers: dict[str, int] = {}   # the store's breaking-epoch floors, by schema name (W5-B.6)
+        self._min_readers: dict[str, int] = {}
+        self._code_versions: dict[str, int] = {}   # what THIS build applied, by schema name (never a guess)
+        self._has_floor_columns: bool = False
+        self.reader_stale_error: StaleBuildError | None = None   # the last live reader-floor refusal (check_reader_floors)
         self._in_schema: bool = False   # only Store.schema() may drop a module's own tables (_SCHEMA_WRITES)
         self.db.set_authorizer(_authorizer(weakref.ref(self)))   # weakly: a dropped store closes at once
         self._run("CREATE TABLE IF NOT EXISTS engine_schema(name TEXT PRIMARY KEY, version INTEGER NOT NULL, "
                   "updated_at REAL NOT NULL)")
         # Hydrate every applied schema's version, as Store.reader() does: a fresh Store.open() must recognize the
         # schemas already on disk, so a lazy schema() check made inside an open "msg" transaction is an O(1)
-        # no-op instead of a widening "seats" write that would be refused (W2-A Chain 1 r2, WO-2).
-        self._versions = {row["name"]: row["version"] for row in self._run("SELECT name, version FROM engine_schema")}
+        # no-op instead of a widening "seats" write that would be refused (W2-A Chain 1 r2, WO-2). A store written
+        # before ENGINE_SCHEMA Step 9 has no floor columns and hydrates with both floors empty, zero OperationalError.
+        self._hydrate_schema_table()
         self._mode = _READ_ONLY
         self.schema("engine", ENGINE_SCHEMA)
+        # Step 9 has now added the floor columns on a store that predated them; hydrate once more so the floors are
+        # live in this process without a second open.
+        self._hydrate_schema_table()
 
     # ------------------------------------------------------------------ opening
 
@@ -560,11 +677,17 @@ class Store:
             raise
 
     @classmethod
-    def reader(cls, path: str | os.PathLike | None = None) -> "Store":
+    def reader(cls, path: str | os.PathLike | None = None, *, raise_on_stale: bool = False) -> "Store":
         """A read-only view of a store file (``oc.sh meta``, ``meta compare``): SQLite's ``mode=ro``, every statement
         under the read rule, no schema step. ``read_snapshot()`` opens a read-only BEGIN DEFERRED WAL snapshot too.
         A module's ``schema()`` is a no-op when the file already holds that version, and refused otherwise;
-        any write is refused. A missing file raises."""
+        any write is refused. A missing file raises.
+
+        ``check_reader_floors()`` runs before this returns: a non-additive breaking epoch this build is too old for
+        sets ``reader_stale_error`` and leaves the reader open, so a caller such as ``Room`` can answer its typed
+        unavailable coverage instead of losing the connection (its per-query check raises ``StaleBuildError``).
+        ``raise_on_stale=True`` is the strict boundary for a bare CLI/App reader: it closes the connection and raises
+        ``StaleBuildError`` instead of returning a store it cannot safely read."""
         path = Path(path) if path else default_path()
         resolved = path.expanduser().resolve()
         if not resolved.exists():
@@ -579,10 +702,21 @@ class Store:
         store.last_tx_event_id = None
         store._read_tx = None
         store._in_schema = False   # only Store.schema() sets it; a reader's writes are refused anyway
-        store._versions = {r["name"]: r["version"] for r in db.execute("SELECT name, version FROM engine_schema")}
+        store._versions = {}
+        store._min_writers, store._min_readers = {}, {}
+        store._code_versions = {}
+        store._has_floor_columns = False
+        store.reader_stale_error = None
+        store._hydrate_schema_table()   # a pre-Step-9 backup hydrates with empty floors, never OperationalError
         store._in_schema = False
         db.set_authorizer(_authorizer(weakref.ref(store)))
         store.read_only = True
+        try:
+            store.check_reader_floors()
+        except StaleBuildError:
+            if raise_on_stale:
+                db.close()
+                raise
         return store
 
     @classmethod
@@ -638,31 +772,109 @@ class Store:
 
     # ------------------------------------------------------------------ schema
 
-    def schema(self, name: str, steps: Sequence) -> int:
+    # @beacon[
+    #   id=engine-store@Store.schema,
+    #   slice_labels=opc-engine,opc-data-map,
+    #   kind=ast,
+    #   comment=Bring one schema's tables to len(steps) under the module prefix rule, recording this build's version FIRST so a cross-module OUTBOX write never self-fences. A live writer floor above this build refuses before any DDL; a reader's min_reader floor refuses likewise. The W2-A WO-2 fast path returns without entering a write when both the disk version and the declared floors are already satisfied, and a breaking release may raise a floor inside the same transaction as its steps.,
+    # ]
+    def schema(self, name: str, steps: Sequence, *, min_writer_version: int = 0,
+               min_reader_version: int = 0) -> int:
         """Bring ``name``'s tables to version ``len(steps)``: apply the steps not yet applied, in order, in one
         transaction, under the module's prefix rule. → the version. Additive: a store a newer build migrated further
-        is left as it is (its extra tables and columns do not disturb older code)."""
+        is left as it is (its extra tables and columns do not disturb older code), and both floors default 0 so an
+        additive release never locks an un-restarted old build out.
+
+        A *breaking* release raises a floor instead: ``min_writer_version`` refuses every write from a build whose code
+        carries fewer steps (``StaleBuildError``), ``min_reader_version`` every reader below it. A breaking release
+        with no DDL appends one no-op step (``("SELECT 1",)``) so its version is the floor it declares."""
         module = _module_of(name)
         wanted = len(steps)
         with self._held():
-            if self._versions.get(name, -1) >= wanted:
+            # FIRST, before any early return or check: this process carries ``wanted`` steps for ``name`` now, so its
+            # own cross-module write must never fence itself on a floor it is about to satisfy (W5-B.6).
+            self._code_versions[name] = max(self._code_versions.get(name, 0), wanted)
+            if not getattr(self, "read_only", False) and self._min_writers.get(name, 0) > wanted:
+                raise StaleBuildError(name, self._min_writers[name], wanted)
+            if getattr(self, "read_only", False) and self._min_readers.get(name, 0) > wanted:
+                raise StaleBuildError(name, self._min_readers[name], wanted, floor_kind="reader")
+            # W2-A WO-2's no-op: a version and declared floors already satisfied return without entering a write, so
+            # a lazy schema() check inside an open "msg" transaction never widens it to another module.
+            if (self._versions.get(name, -1) >= wanted
+                    and self._min_writers.get(name, 0) >= min_writer_version
+                    and self._min_readers.get(name, 0) >= min_reader_version):
                 return self._versions[name]
             with self.write(module) as tx:
                 row = self._run("SELECT version FROM engine_schema WHERE name=?", (name,)).fetchone()
                 version = row[0] if row else 0
+                disk_writer, disk_reader = self._disk_floors(name)
+                if disk_writer > wanted:   # a floor another process raised since this store opened
+                    raise StaleBuildError(name, disk_writer, wanted)
                 self._in_schema = True
+                # A file that already carries the floor columns (its version row was reset, or a fixture built it):
+                # re-running Step 9's ALTERs would be a duplicate column, so they replay as the no-op they are.
+                already_floored = set(FLOOR_STEPS) if name == "engine" and self._has_floor_columns else set()
                 try:
                     for step in steps[version:]:
                         for statement in ([step] if isinstance(step, str) else step):
+                            if statement in already_floored:
+                                continue
                             tx.execute(statement)
                 finally:
                     self._in_schema = False
-                if version < wanted:
-                    self._run("INSERT INTO engine_schema(name, version, updated_at) VALUES (?,?,?) ON CONFLICT(name) "
-                              "DO UPDATE SET version=excluded.version, updated_at=excluded.updated_at",
-                              (name, wanted, time.time()))
+                new_version = max(version, wanted)
+                new_writer = max(disk_writer, int(min_writer_version))
+                new_reader = max(disk_reader, int(min_reader_version))
+                if version < wanted or new_writer != disk_writer or new_reader != disk_reader:
+                    if self._has_floor_columns:
+                        self._run("INSERT INTO engine_schema(name, version, updated_at, min_writer_version, "
+                                  "min_reader_version) VALUES (?,?,?,?,?) ON CONFLICT(name) DO UPDATE SET "
+                                  "version=excluded.version, updated_at=excluded.updated_at, "
+                                  "min_writer_version=excluded.min_writer_version, "
+                                  "min_reader_version=excluded.min_reader_version",
+                                  (name, new_version, time.time(), new_writer, new_reader))
+                    else:
+                        # The step that adds the floor columns is itself the first one to run here (Step 9), so the
+                        # row is written before this store has re-read the columns; defaults keep both floors at 0.
+                        self._run("INSERT INTO engine_schema(name, version, updated_at) VALUES (?,?,?) "
+                                  "ON CONFLICT(name) DO UPDATE SET version=excluded.version, "
+                                  "updated_at=excluded.updated_at",
+                                  (name, new_version, time.time()))
             self._versions[name] = max(version, wanted)
+            self._min_writers[name] = max(self._min_writers.get(name, 0), disk_writer, int(min_writer_version))
+            self._min_readers[name] = max(self._min_readers.get(name, 0), disk_reader, int(min_reader_version))
             return self._versions[name]
+
+    # @beacon[
+    #   id=engine-store@Store.check_reader_floors,
+    #   slice_labels=opc-engine,opc-data-map,
+    #   kind=ast,
+    #   comment=The live read-only breaking-epoch check for readers: one indexed read of positive min_reader_version rows, each compared with this build's code version (instance record first, manifest second, unknown 0). A floor above the code records reader_stale_error and raises StaleBuildError; nothing is written and the reader stays open, so Room can answer coverage store stale_build on every query, including after another process raised the floor.,
+    # ]
+    def check_reader_floors(self) -> None:
+        """Refuse a non-additive breaking epoch live, from any open store (reader or writer), writing nothing.
+
+        Called by ``Store.reader()`` before it returns and by ``Room`` before each query (a resident reader notices a
+        floor another writer raised after it opened). A passing check clears ``reader_stale_error``; a refusal records
+        the error there and raises it, and the store stays open and usable for the caller's typed answer."""
+        self.reader_stale_error = None
+        if not getattr(self, "_has_floor_columns", False):
+            # A resident reader may have opened a pre-Step-9 backup before another
+            # process installed the additive columns and then raised a breaking floor.
+            with self._held():
+                self._hydrate_schema_table()
+            if not self._has_floor_columns:
+                return
+        with self._held():
+            rows = self._run("SELECT name, min_reader_version FROM engine_schema "
+                             "WHERE min_reader_version > 0").fetchall()
+        for row in rows:
+            name, floor = row["name"], int(row["min_reader_version"])
+            code_version = _code_version_for(name, self._code_versions)
+            if floor > code_version:
+                error = StaleBuildError(name, floor, code_version, floor_kind="reader")
+                self.reader_stale_error = error
+                raise error
 
     # ------------------------------------------------------------------ retirement
 
@@ -768,6 +980,12 @@ class Store:
 
     # ------------------------------------------------------------------ write and read
 
+    # @beacon[
+    #   id=engine-store@Store.write,
+    #   slice_labels=opc-engine,opc-data-map,
+    #   kind=ast,
+    #   comment=One writer transaction (BEGIN IMMEDIATE) for one module or a declared OUTBOX_WRITES set, nesting into a compatible open transaction and refusing a widening one. The outermost BEGIN first enforces the live breaking-epoch floors (engine always, and every positive floor whose module this write declares) with one empty indexed read in the steady state, rolling the whole transaction back with StaleBuildError before a byte is written.,
+    # ]
     @contextmanager
     def write(self, module: str | Iterable[str]) -> Iterator["Tx"]:
         """One transaction for one module or a declared set of them; it commits when the block ends and rolls back on
@@ -775,7 +993,9 @@ class Store:
         this transaction, and another thread's write waits for it (as another process's does) instead of nesting into
         it or being refused. A write whose modules are all inside the open transaction's set nests into it as a child
         ``Tx`` scoped to those prefixes (no nested ``BEGIN``/``COMMIT``/savepoint); a widening write is refused.
-        ``last_tx_event_id`` is the root transaction's last event only after COMMIT succeeds, otherwise None."""
+        ``last_tx_event_id`` is the root transaction's last event only after COMMIT succeeds, otherwise None. The one
+        transaction's outermost ``BEGIN`` also enforces the live breaking-epoch floors (``StaleBuildError``, nothing
+        written): ``engine``'s floor always, and any other raised floor whose module this write declares."""
         if getattr(self, "read_only", False):
             raise WriteRefused(f"a {module!r} write on a read-only store (Store.reader): nothing was written")
         wanted = _normalize_modules(module)
@@ -799,6 +1019,12 @@ class Store:
                 return
             self.last_tx_event_id = None
             self._run("BEGIN IMMEDIATE")
+            if self._has_floor_columns:
+                try:
+                    self._enforce_writer_floors(wanted_set)
+                except BaseException:
+                    self._rollback()
+                    raise
             tx = self._tx = Tx(self, wanted)
             try:
                 yield tx
@@ -1013,6 +1239,65 @@ class Store:
             return dest
 
     # ------------------------------------------------------------------ hidden machinery
+
+    def _hydrate_schema_table(self) -> None:
+        """Read ``engine_schema`` into this store's in-memory schema state, with or without the Step 9 floor columns.
+
+        A store written by this build carries ``min_writer_version`` and ``min_reader_version``; a fresh database whose
+        Step 9 has not run yet, a backup taken before it, and a ``Store.reader()`` opened on either hydrate from
+        ``name, version`` alone with both floors empty — never an ``OperationalError`` for a column that does not exist."""
+        columns = {row["name"] for row in self._run("PRAGMA table_info(engine_schema)")}
+        if "min_writer_version" in columns and "min_reader_version" in columns:
+            rows = self._run("SELECT name, version, min_writer_version, min_reader_version FROM engine_schema").fetchall()
+            self._versions = {row["name"]: row["version"] for row in rows}
+            self._min_writers = {row["name"]: row["min_writer_version"] for row in rows}
+            self._min_readers = {row["name"]: row["min_reader_version"] for row in rows}
+            self._has_floor_columns = True
+        else:
+            self._versions = {row["name"]: row["version"]
+                              for row in self._run("SELECT name, version FROM engine_schema").fetchall()}
+            self._min_writers, self._min_readers = {}, {}
+            self._has_floor_columns = False
+
+    def _disk_floors(self, name: str) -> tuple[int, int]:
+        """A schema row's live ``(min_writer_version, min_reader_version)``; ``(0, 0)`` before Step 9 or with no row."""
+        if not self._has_floor_columns:
+            return 0, 0
+        row = self._run("SELECT min_writer_version, min_reader_version FROM engine_schema WHERE name=?",
+                        (name,)).fetchone()
+        return (int(row[0]), int(row[1])) if row is not None else (0, 0)
+
+    def _enforce_writer_floors(self, wanted: frozenset[str]) -> None:
+        """The breaking-epoch fence at the outermost write, inside its ``BEGIN IMMEDIATE``.
+
+        One indexed read of the positive writer floors (no rows in the steady state: an additive release leaves every
+        floor at 0, so an un-restarted old build is never locked out). A floor whose module this transaction declares,
+        or ``engine``'s own floor, above this build's code version refuses the whole transaction with
+        ``StaleBuildError``: the caller rolls back, so not a byte is written."""
+        rows = self._run("SELECT name, min_writer_version FROM engine_schema WHERE min_writer_version > 0").fetchall()
+        for row in rows:
+            name, floor = row["name"], int(row["min_writer_version"])
+            if name.split(".", 1)[0] not in wanted and name != "engine":
+                continue
+            code_version = _code_version_for(name, self._code_versions)
+            if floor > code_version:
+                raise StaleBuildError(name, floor, code_version)
+
+    def _enforce_intend_floor(self) -> None:
+        """The breaking-epoch fence for a new external act, inside ``Act.intend``'s own transaction.
+
+        Only ``Act.intend``: ``Act.done``, ``Act.release`` and retirement drops never raise ``StaleBuildError`` (C12),
+        so an external side effect already executed always records its receipt. ``engine``'s floor alone is read; a
+        store without the Step 9 columns has no floor and never refuses."""
+        if not getattr(self, "_has_floor_columns", False):
+            return
+        row = self._run("SELECT min_writer_version FROM engine_schema WHERE name='engine'").fetchone()
+        if row is None:
+            return
+        floor = int(row[0])
+        code_version = _code_version_for("engine", self._code_versions)
+        if floor > code_version:
+            raise StaleBuildError("engine", floor, code_version)
 
     @contextmanager
     def _held(self) -> Iterator[None]:
@@ -1360,11 +1645,20 @@ class Act:
         self.intent_kind: str | None = row["intent_kind"] if "intent_kind" in columns else None
         self.target_key: str | None = row["target_key"] if "target_key" in columns else None
 
+    # @beacon[
+    #   id=engine-store@Act.intend,
+    #   slice_labels=opc-engine,opc-data-map,
+    #   kind=ast,
+    #   comment=Commit one typed intent before any external effect, inside its own BEGIN IMMEDIATE, with the caller's read-only guard first. The engine's breaking writer floor is checked here and only here in the once-only act: a stale build never starts a new external act, while Act.done and Act.release always record or free an act that already happened (C12).,
+    # ]
     def intend(self, intent: dict, *, owner_module: str | None = None, intent_kind: str | None = None,
                target_key: str | None = None,
                guard: Callable[[ReadSnapshot], bool] | None = None) -> dict:
         """Commit intent before effect. A caller's ``guard`` runs read-only inside the same ``BEGIN IMMEDIATE`` before
         the row is written, so a falsy answer raises ``OnceCancelled`` with zero rows.
+
+        The store's ``engine`` breaking floor also fences here, before the row: a build older than the store's breaking
+        epoch never starts a new external act (``StaleBuildError``). ``done`` and ``release`` never check it (C12).
 
         A typed act names its owner and kind: ``owner_module`` (one of ``MODULES``), ``intent_kind`` and ``target_key``
         must all be non-empty strings, or the intent is refused with ``ValueError`` before ``BEGIN IMMEDIATE`` opens —
@@ -1384,6 +1678,7 @@ class Act:
         text, at = _dump(intent), time.time()
         try:
             with self.store._own():
+                self.store._enforce_intend_floor()   # W5-B.6: engine's breaking floor fences a NEW external act only
                 if guard is not None:
                     snap = self.store._read_tx = ReadSnapshot(self.store)
                     try:

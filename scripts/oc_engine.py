@@ -893,7 +893,7 @@ def answer(job: Job) -> dict:
 #   id=oc-engine@desk_health_reading,
 #   slice_labels=opc-engine,opc-desk-rulings,
 #   kind=ast,
-#   comment=Read-only Desk health for the desk-health row: off ONLY while the store file is missing, its engine_schema lacks desk, or the protocol is not exactly live; any other unreadable store (StoreError/SQLite/OSError) fails closed as ok false instead of off. One read snapshot counts non-legacy active, stalled and troubled Desk messages from the mailbox (kind ruling/notice; a pre-cutover store without msg_messages reads the Desk rulings' delivery_state instead) and abandoned runs and reads the sweep heartbeat; Git's own record under nexus_data flags the retired memory/rulings and memory/desk-modes.yaml paths via ls-tree with a 5 s timeout, and missing nexus_data or a nonzero/OSError/timed-out Git check is a named problem, never 'retired paths absent'. Opens its own reader only when none is handed in, closes it, and never writes or opens a fallback store.,
+#   comment=Read-only Desk health delegates live delivery judgments to the sole Room.mail_health oracle scoped to Desk ruling and notice mail. No-holder program waits, sealed returns and durable uncertainty are informational; overdue live or dead holders, unheld roles, sending attempts and non-sealed returns alarm. Retain sweep, abandoned-run and retired Git checks; pre-Mail stores alone use Desk delivery rows.,
 # ]
 def desk_health_reading(*, cfg=None, desk=None, now_ms=None) -> dict:
     """The Desk's post-cutover health, read-only: ``off`` only when the store is genuinely absent, pre-D-1 (its
@@ -955,19 +955,16 @@ def desk_health_reading(*, cfg=None, desk=None, now_ms=None) -> dict:
             heartbeat_row = counters.get("sweep_heartbeat")
             heartbeat = heartbeat_row["value"] if heartbeat_row is not None else None
             archive_commit = (counters.get("archive_commit") or {}).get("text_value") or ""
-            has_msg = bool(snap.read("SELECT 1 FROM sqlite_master WHERE type='table' AND name='msg_messages'"))
-            if has_msg:
-                active_work = snap.read(
-                    "SELECT COUNT(*) FROM msg_messages WHERE sender='desk' AND legacy=0"
-                    " AND kind IN ('ruling','notice') AND state IN ('pending','delivering','uncertain')")[0][0]
-                stalled = snap.read(
-                    "SELECT COUNT(*) FROM msg_messages WHERE sender='desk' AND legacy=0"
-                    " AND kind IN ('ruling','notice') AND state IN ('pending','delivering')"
-                    " AND COALESCE(not_before, created_at) <= ?", ((at - 600_000) / 1000.0,))[0][0]
-                troubled = snap.read(
-                    "SELECT COUNT(*) FROM msg_messages WHERE sender='desk' AND legacy=0"
-                    " AND kind IN ('ruling','notice') AND state IN ('uncertain','returned')")[0][0]
-            else:
+            from engine.room import Room
+            mail_answer = Room(desk.store).mail_health(
+                now=at / 1000.0, sender="desk", kinds=("ruling", "notice"),
+                overdue_pending_s=600.0, stuck_sending_s=600.0, unresolved_uncertain_s=600.0)
+            mail = mail_answer.get("data") or {}
+            mail_problem = ((mail_answer.get("error") or {}).get("message")
+                            if mail_answer.get("error") else None)
+            if mail_problem:
+                active_work, stalled, troubled = 0, 0, 0
+            elif mail.get("available") is False:
                 active_work = snap.read(
                     "SELECT COUNT(*) FROM desk_rulings WHERE legacy_imported=0"
                     " AND delivery_state IN ('pending','claimed','dispatched','uncertain')")[0][0]
@@ -977,8 +974,14 @@ def desk_health_reading(*, cfg=None, desk=None, now_ms=None) -> dict:
                 troubled = snap.read(
                     "SELECT COUNT(*) FROM desk_rulings WHERE legacy_imported=0"
                     " AND delivery_state IN ('uncertain','failed','returned')")[0][0]
+            else:
+                active_work = mail["active_work_count"]
+                stalled = len(mail["overdue_pending"]) + len(mail["stuck_sending"])
+                troubled = len(mail["actionable_uncertain"]) + len(mail["returned"])
             abandoned_runs = snap.read("SELECT COUNT(*) FROM desk_runs WHERE state='abandoned'")[0][0]
         problems, git_paths_present = [], []
+        if mail_problem:
+            problems.append(f"mail health is unknown: {mail_problem}")
         if heartbeat is None:
             problems.append("no sweep heartbeat has been stamped")
         elif active_work > 0 and at - heartbeat > 300_000:
@@ -1017,6 +1020,9 @@ def desk_health_reading(*, cfg=None, desk=None, now_ms=None) -> dict:
                 "said": "; ".join(problems) if problems else "Desk live, sweep healthy, retired Git paths absent",
                 "problems": problems, "sweep_heartbeat_ms": heartbeat, "active_work": active_work,
                 "stalled": stalled, "troubled": troubled, "abandoned_runs": abandoned_runs,
+                "waiting_no_holder_count": mail.get("waiting_no_holder_count", 0),
+                "sealed_returned_count": mail.get("sealed_returned_count", 0),
+                "durable_uncertain_count": mail.get("durable_uncertain_count", 0),
                 "git_paths_present": git_paths_present}
     finally:
         if owned:
@@ -2704,9 +2710,22 @@ def status(as_json: bool) -> int:
 #   id=oc-engine@main,
 #   slice_labels=opc-engine,opc-runtime-code,opc-engine-check,
 #   kind=ast,
-#   comment=Engine entry from the bound published snapshot: keeper startup source and restart readback stay explicit, install first verifies root-bootstrapped mail sudoers through read-only preflights before writing canonical units, and check prints every independent job Mail outcome. Daily retains canonical wait and doctrine paths.,
+#   comment=Engine CLI entry from the published snapshot, reporting stale breaking-epoch builds as structured JSON or concise text with exit 75. Keeper source and restart readback remain explicit; install verifies mail sudoers before canonical units, and each job retains its independent Mail outcome.,
 # ]
 def main(argv=None) -> int:
+    """The CLI-only stale-build boundary; ordinary imports never alter process exception handling."""
+    from engine.store import StaleBuildError
+    try:
+        return _main(argv)
+    except StaleBuildError as error:
+        if "--json" in (sys.argv[1:] if argv is None else argv):
+            print(json.dumps({"ok": False, "error": {"code": "stale_build", "message": str(error)}}))
+        else:
+            print(str(error), file=sys.stderr)
+        return 75
+
+
+def _main(argv=None) -> int:
     for stream in (sys.stdout, sys.stderr):
         try:
             stream.reconfigure(encoding="utf-8", errors="replace")

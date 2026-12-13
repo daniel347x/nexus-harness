@@ -17,7 +17,7 @@ inventory paths retain their recorded baseline; joined publication and resident 
 sizes and growth live in the program's inventory ([ap:8J9OSE]), not here. The W2-A mailbox consumer (`msg_*`,
 `strand_losses`, `engine_restore_receipts`, `MailWorker`, `oc-mail-*`, `Room.mail_*`) is the live authority after the
 W2-C flip: `msg_counters.cutover_state` reads `(1,'live')`, every producer commits one `msg_messages` row under the
-closed fourteen-pair `OUTBOX_WRITES`, and `desk_deliveries`, `seats_deliveries` and `sb_digest` are dropped. The
+closed fifteen-pair `OUTBOX_WRITES`, and `desk_deliveries`, `seats_deliveries` and `sb_digest` are dropped. The
 retired file stores (`asks/*.json`, `doorbells/*.json`, `desk-wakes/*.sh`, `strands/ledger.json`,
 `inbox-agent/log.jsonl`) have no live writer; a pre-cutover `log.jsonl` stays readable as history only. The W4-B
 program-records delta is woven below: `engine.sqlite3` `prog_records` + `prog_meta` behind `ProgRecords` are the truth
@@ -31,6 +31,14 @@ The W5-B.5 delta moves V2's mark reads wholly onto `Room` (`mark_revisions`, `no
 capture_meta)`, `note_versions`, `rulings`), gives each program a `card_summary` in
 `meta_program_summaries` v2, puts the 11-row `rules.program_status` back under one owner, and records
 `manager-v2/v2.sqlite3` as Companion Store #10 (Group `V`, derived UI read model, never an authority).
+The W5-B.6 delta reads NOW through one shared `Room` per run: exact indexed session windows
+(`Room.sessions(since=…, programs=…, launched_by=…, include_history=…)` over `meta_sessions_age`,
+`meta_sessions_program` and the partial `meta_sessions_launched_by`), `Room.program_reach(handles)` over one
+`history/archive.sqlite3` read (`COALESCE(kind, '') != 'warm'`, exact live ∪ archive ids), and the retired
+`oc_meta._room_watch_wait` probe deleted from all six callers. The program records' seal converges the Desk's ruling
+state inside one `("prog", "desk")` outbox transaction, and `Store` gains an explicit breaking-epoch fence
+(`min_writer_version` / `min_reader_version` in `engine_schema` Step 9, `DEFAULT 0`, enforced at `Store.schema`, the
+outermost `Store.write` and `Act.intend` only) drawn beside the stores below.
 
 **Single-source identity codecs and structured codes (H19).** Five zero-dependency stdlib codecs are the only
 parsers and formatters for every identity stored here — `anchor_ids.py` (AP handles), `session_ids.py` (runtime
@@ -558,11 +566,9 @@ flowchart LR
 | Turns | `claude-headless/rows.sqlite3` `rows`, `row_keys`, … | one Claude display row | derived (rebuilt) | host projector |
 | Turns | `usage.sqlite` `turns`, `tool_calls`, `calls` (v6 additive typed columns: `calls.billing_provider`/`billing_account_label`/`billing_account_kind`, `sessions.is_subagent`/`seat_role_id`/`work_kind`/`attribution_kind`/`attribution_source`/`launched_by`; `config/{tool_taxonomy,repo_path_kinds}.toml`; readers on `connect(..., readonly=True)`) | one input turn / tool call / model call | derived; truth for calls once natives are trimmed | `oc_usage_db.build` |
 | Turns | `history/archive.sqlite3` `sessions`, `bodies`, `session_turns`, `facts`, `units` | one archived conversation, and one persisted turn authorship (`author_kind`, offset-addressed `segments_json` with no prose duplicated) | truth after a trim (v3/v4: closed lowercase `role`, H19 `native_uuid` + manager ordinals, subagent flags; `oc.sh history migrate` metadata-only v2→v3 and `oc.sh history backfill-turns`; an unmigrated v2 fails closed with `ArchiveMigrationRequired`) | `oc_history.write_session` |
-| Programs | Workflowy program root (`program_interface.sessions` ≤2-row human mirror, `sessions_archive` parts, the `program_interface`/`policy`/`quick_state`/`program_pause` islands, ConductorState, card, seal note) | one program's one-way human mirror of the tenure, policy and pause authorities | mirror (islands via `engine.meta.islands`; never read back as authority after the typed cutover) | `tenures.bind` + `oc_registry.sync_root_mirror` (tenure rows), `oc_pause` / `oc_policy` / `oc_records_check --sync-mirrors` (islands), `oc_seal` |
-| Programs | `engine/engine.sqlite3` `meta_programs`, `meta_legs`, `meta_sessions`, `meta_cursors`, and `seats_tenures` as the one tenure authority | one program / socket leg / session / Conductor tenure | rebuildable projection (`seats_tenures` projects Conductor `tenure`/`conductor_n`/`is_conductor`/`kind='conductor'` via `Meta._session_view` → `Room._session_data` in registry order; `meta_programs` carries the eight W1-F3 policy columns (five pinned by the cutover triggers) and its `session.context` fingerprint, while the policy authority is `prog_records(program_config)`; read via read-only `Room` / `Store.reader` / `Room.policy` in `oc_meta.py`, `pane_room.py` and the Groups 1–7 consumers, zero direct `meta_*` SQL in App readers) | `Meta.step` (read-only toward `seats_tenures`); `ProgRecords.set_program_config` through `oc_policy` for the policy row |
-| Programs | Workflowy program root (`program_interface`, `sessions_archive` parts, ConductorState, card, seal note) | one program's authored human notes plus the one-way islands | mirror (the typed authorities are SQLite) | `oc_launch`, `oc_registry`, Conductors, `oc_seal`; islands through `engine.meta.islands` |
-| Programs | `engine/engine.sqlite3` `meta_programs` (+8 typed columns; legacy policy columns frozen after cutover), `meta_legs` (rebuilt: reuses `status`), `meta_sessions` (+7 typed columns, `has_card1`), `meta_cursors` (typed bookmark columns), `meta_index_meta` (singleton; `meta_tenures` dropped at W4-A) | one program / socket leg / session / typed cursor / index singleton | rebuildable projection (read via read-only `Room` / `Store.reader` in `oc_meta.py` and `pane_room.py`, zero direct `meta_*` SQL in App readers) | `Meta.step` |
-| Listing summaries | `engine.sqlite3` `meta_program_summaries` (`meta.index`, schema v2) | one program's listing summary, its semantic `coverage_fingerprint`, its dual-boundary `next_transition_at` and its `card_summary` (≤ 200 chars, display prose only; `None` while the program's records are unread) | rebuildable (rebuilt by `Meta.step`; never migrated) | `Meta.step` / `engine/meta/index.py` (Part B one-time v2 card refresh and the pre-commit `prog.card_changed`/`prog.owed_changed` refresh); read by `Room.programs` only |
+| Programs | Workflowy program root (`program_interface.sessions` ≤2-row human mirror, `sessions_archive` parts, the `program_interface`/`policy`/`quick_state`/`program_pause` islands, ConductorState, card, seal note) | one program's authored human notes plus the one-way human mirror of the tenure, policy and pause authorities | mirror / projection only (the typed authorities are SQLite; islands via `engine.meta.islands`; never read back as authority after the typed cutover) | `oc_launch`, `oc_registry`, Conductors, `oc_seal`; `tenures.bind` + `oc_registry.sync_root_mirror` (tenure rows); `oc_pause` / `oc_policy` / `oc_records_check --sync-mirrors` (islands) |
+| Programs | `engine/engine.sqlite3` `meta_programs` (+8 typed columns; the eight W1-F3 policy columns frozen after cutover), `meta_legs` (rebuilt: reuses `status`), `meta_sessions` (+7 typed columns, `has_card1`, `launched_by`), `meta_cursors` (typed bookmark columns), `meta_index_meta` (singleton; `meta_tenures` dropped at W4-A), and `seats_tenures` as the one tenure authority | one program / socket leg / session / typed cursor / index singleton / Conductor tenure | rebuildable projection (`seats_tenures` projects Conductor `tenure`/`conductor_n`/`is_conductor`/`kind='conductor'` via `Meta._session_view` → `Room._session_data` in registry order; the policy authority is `prog_records(program_config)`; read via read-only `Room` / `Store.reader` / `Room.policy` in `oc_meta.py`, `pane_room.py` and the Groups 1–7 consumers, zero direct `meta_*` SQL in App readers) | `Meta.step` (read-only toward `seats_tenures`); `ProgRecords.set_program_config` through `oc_policy` for the policy row |
+| Listing summaries | `engine.sqlite3` `meta_program_summaries` (`meta.index`, schema v3) | one program's listing summary, its semantic `coverage_fingerprint`, its dual-boundary `next_transition_at` and its `card_summary` (≤ 200 chars, display prose only; `None` while the program's records are unread) | rebuildable (rebuilt by `Meta.step`; never migrated) | `Meta.step` / `engine/meta/index.py` (Part B one-time v3 card refresh and the pre-commit `prog.card_changed`/`prog.owed_changed` refresh); read by `Room.programs` only |
 | Events | `engine.sqlite3` `engine_events` (+ `engine_events_kind_id`) | one change-feed row (`program.changed`, `tenure.changed`, `prog.*`, `seat.*`, `MARK_EVENT_KINDS`) | durable change feed (RECORD_ONLY) | `Store.Tx.event`; read by `Room.changes` |
 | Policy | `engine.sqlite3` `alloc_program_policy`, `alloc_look_state` and the 15 extended `alloc_*` tables (`alloc_queue`, `alloc_holds`, `alloc_hold_blockers`, `alloc_spikes`, `alloc_spike_programs`, `alloc_spike_families`, `alloc_ladders`, `alloc_ladder_rungs`, `alloc_directives`, `alloc_directive_seats`, `alloc_actuations`, `alloc_price_runs`, `alloc_price_cells`, `alloc_artifacts`, `alloc_notices`) | one program policy / global or program look / one queue entry, hold, spike, ladder, directive, actuation, price run and cell, artifact or notice | truth after explicit legacy cutover; `actions.sqlite3`, `state.json`, `statements.json` and `settings.json` carry no allocator authority | `Allocator` only (`commit_directive_and_notify`, `commit_look_checkpoint`, `begin/attach/finish/resolve_external_actuation`, `reconcile_step`, `prune_step`, `reclaim_artifacts`); `Room.allocator*` reads one WAL snapshot without migrating, and `[ap:153CP4]`/`[ap:UM3CSW]` are strictly one-way post-commit mirrors |
 | Optimizer | `optimizer/programs/<CORE>.json` `wallclock-state/2` | clock start/done, assessed work snapshot, skip, releases and bounded Tower history | local cadence state, never work identity | `oc_optimizer.mutate_state`, per-program flock and pass-session CAS |
@@ -709,3 +715,31 @@ flowchart LR
     end
 ```
 
+## The W5-B.6 one-Room NOW read and the breaking-epoch fence
+
+`oc.sh view` builds ONE read-only `Room` per run and answers every cohort from indexed, batched reads: the running
+set, an exact `since` window, `sessions_by_id` for known shells, `programs(handles)`, and
+`sessions(programs=…, include_history=True)` whose >500-handle path is a 500-chunked k-way merge on the same
+`(COALESCE(recency, created, 0), id)` cursor, plus `program_reach(handles)` over one `history/archive.sqlite3`
+open. `meta_sessions_age`, `meta_sessions_program` and the partial `meta_sessions_launched_by` index bound every
+page, and `oc_meta._room_watch_wait` is gone: the row's own `Meta._canonical_phase` already carries `waiting`.
+
+The store's breaking-epoch fence is explicit and additive by default. `engine_schema` Step 9 stores
+`min_writer_version` / `min_reader_version` (`DEFAULT 0`); `Store.schema`, the outermost `Store.write` and
+`Act.intend` alone enforce the writer floor through `CODE_SCHEMA_MODULES`' lazy code version, while `Act.done` and
+`Act.release` always succeed so no intent is orphaned. A stale build is refused, never half-written: the CLI runner
+`scripts/_oc_cli_run.py` exits `75`, the Apps answer HTTP `503`, `Keeper` closes its store and exits `75` (stopped by
+`RestartPreventExitStatus=75` in `oc-engine.service`), and `Store.reader()` reports
+`coverage: {"store": "stale_build"}` instead of silently degrading. Every public Room read checks
+`Store.check_reader_floors()` before domain SQL, including all allocator reads, `leg`,
+`program_sensitivity` and `boom_answer`. Their stale envelope is `unknown_coverage` with
+`data: {"state": "unknown"}`; the CLI returns exit `75` and the Boom hub bridge maps it to HTTP `503`.
+
+```mermaid
+flowchart LR
+    VN["oc_view_now (1 Room/run)"] -->|"sessions(running/since/programs/launched_by)<br/>sessions_by_id · programs(handles) · program_reach"| RM["Room (Store.reader)"]
+    WR["Writer Process<br/>(V1 · V2 · oc-engine · Host · oc.sh CLI)"] -->|"Store.schema / Store.write / Act.intend<br/>CODE_SCHEMA_MODULES lazy check"| FENCE{"disk min_writer_version<br/>&gt; code_version?"}
+    FENCE -->|"yes (breaking epoch)"| ERR["StaleBuildError<br/>(CLI exit 75 · App 503 · Keeper exit 75)"]
+    FENCE -->|"no (additive or current)"| DB[("engine.sqlite3 WAL")]
+    RM -->|"every public read checks min_reader_version before domain SQL<br/>else stale_build · CLI 75 · Boom HTTP 503"| DB
+```

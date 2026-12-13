@@ -163,7 +163,8 @@ def world(monkeypatch, tmp_path):
         shells, and the typed source coverage (meta_of's cursors, its world). NOW then reads the canonical answer a
         display reader on the live store reads, and the fixture host still answers the native questions."""
         from engine.meta import Meta
-        from engine.meta.feeds import HostAntigravity, MemoryAntigravity, MemoryClaude, MemoryJournal, MemoryOpenCode, MemoryRecords
+        from engine.meta.feeds import (HostAntigravity, MemoryAntigravity, MemoryClaude, MemoryHistory, MemoryJournal,
+                                       MemoryOpenCode, MemoryRecords)
         from engine.seats import Seats
         from fixtures.w1_fixtures import make_card1, make_meta_store
         sessions, programs, tenures = [], {}, []
@@ -228,9 +229,25 @@ def world(monkeypatch, tmp_path):
                      owner="owned", phase="running" if data.agy_status.get(s["id"]) == "busy" else (
                          "waiting" if data.agy_status.get(s["id"]) == "bg-wait" else "done"))
         seats = Seats(store)
+        # W5-B.6: History's batched archive answers include_history reads, so the fixture's pruned sessions follow the
+        # same world the window's history source describes (no stale side count; one canonical read).
+        pruned = {}
+        for core, unit in (data.history or {}).items():
+            if not isinstance(unit, dict):
+                continue
+            count = int(unit.get("trimmed") or unit.get("conversations") or 0)
+            first = unit.get("first")
+            if not count or not isinstance(first, (int, float)):
+                continue
+            pruned[f"[ap:{core}]"] = [
+                {"id": f"ses_hist_{str(core).lower()}_{i:02d}", "backend": "opencode",
+                 "kind": "quick" if unit.get("title") else None, "title": unit.get("title") or "",
+                 "created": first / 1000.0, "pruned_at": unit.get("last") or first}
+                for i in range(count)]
         meta = Meta(store, seats, clock=lambda: NOW / 1000,
                     feeds={"claude": MemoryClaude(cards), "opencode": MemoryOpenCode(copy.deepcopy(data.sessions)),
                            "journal": MemoryJournal(), "records": MemoryRecords(),
+                           "history": MemoryHistory(pruned),
                            "antigravity": HostAntigravity(host)})
         meta.feeds["opencode"].busy = {sid for sid, token in data.status.items() if token == "busy"}
         meta.feeds["opencode"].running_shells = copy.deepcopy(data.shells)
@@ -446,8 +463,13 @@ def test_missing_sources_return_useful_qualified_partial_json(world, monkeypatch
     assert any("UNKNOWN" in note for note in wire["notes"])
     source = "claude" if missing == "claude" else "opencode"
     assert wire["sourceStatus"][source] == "unavailable"
-    assert all(e["lead"]["status"] is None for e in wire["entries"] if e["lead"] and
-               ("claude" if e["lead"]["sid"].startswith("cc-") else "opencode") == source)
+    if missing == "all age":
+        # W5-B.6: only the all-age member metadata failed here; the live canonical tokens stay known and the note
+        # names the older sessions UNKNOWN. A wholly unread source is the blanked-lead case below.
+        assert any("older sessions UNKNOWN" in note for note in wire["notes"])
+    else:
+        assert all(e["lead"]["status"] in (None, "unknown") for e in wire["entries"] if e["lead"] and
+                   ("claude" if e["lead"]["sid"].startswith("cc-") else "opencode") == source)
 
 
 def test_no_usable_observation_is_error_not_successful_empty_list(world, monkeypatch):
@@ -472,7 +494,7 @@ def test_unavailable_liveness_is_not_evidence_of_stuck_or_idle(world):
     world.cards = {"AAAAAA": card()}
     world.status_ok = False
     wire = N.snapshot_wire(build())
-    assert wire["status"] == "partial" and wire["entries"][0]["lead"]["status"] is None
+    assert wire["status"] == "partial" and wire["entries"][0]["lead"]["status"] == "unknown"
     assert wire["entries"][0]["reason"] == "no result yet", "Unknown liveness must not assert a stuck program"
 
 
@@ -1387,7 +1409,7 @@ def trimmed_history(world):
                      "EEEEEE": unit(NOW - 40 * DAY, 4, 4, "Epsilon"),
                      "HHHHHH": unit(NOW - 5 * DAY, 2, 0, "Eta, live but quiet")}
     world.roots = {"DDDDDD": {"title": "Delta: the whole root title", "kind": "quick", "archived": True, "ms": "250"}}
-    world.claude = [session("cc-gamma-seat", "worker seat", NOW - 20 * DAY + 5 * HOUR, program="[ap:GGGGGG]", kind="seat")]
+    world.claude = [session("cc-11111111-2222-4333-8444-55555555a001", "worker seat", NOW - 20 * DAY + 5 * HOUR, program="[ap:GGGGGG]", kind="seat")]
     world.claude[0]["time"]["created"] = NOW - 20 * DAY - HOUR
     return world
 
@@ -1418,11 +1440,11 @@ def test_trimmed_programs_keep_their_rows_and_real_names_in_any_window(world):
 
 def test_a_busy_or_resumed_program_is_never_marked_trimmed(world):
     trimmed_history(populated(world))
-    world.claude.append(session("cc-gamma-new", "worker seat", NOW - HOUR, program="[ap:GGGGGG]", kind="seat"))
+    world.claude.append(session("cc-11111111-2222-4333-8444-55555555a002", "worker seat", NOW - HOUR, program="[ap:GGGGGG]", kind="seat"))
     gamma = next(e for e in N.snapshot_wire(build(since="30d", all=True))["entries"] if e["handle"] == "[ap:GGGGGG]")
     assert gamma["markers"] == [] and gamma["title"] == "Gamma, the Conductor's title"
     world.claude.pop()
-    world.claude_status = {"cc-gamma-seat": "busy"}
+    world.claude_status = {"cc-11111111-2222-4333-8444-55555555a001": "busy"}
     gamma = next(e for e in N.snapshot_wire(build(since="30d", all=True))["entries"] if e["handle"] == "[ap:GGGGGG]")
     assert gamma["group"] == "running" and gamma["markers"] == []
 

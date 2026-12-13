@@ -21,7 +21,7 @@ strictly one-way displays written after a commit.
 ```mermaid
 flowchart TD
     Keeper["engine keeper (oc-engine.service, 5 s)<br/>standing Allocator-NNN 50 m wake · Allocator.reconcile_step<br/>_RetentionSlot alloc:retention (SQLite only) · detached reclaim-artifacts"]
-    Agent["standing Allocator-NNN & Dan CLI<br/>oc.sh room allocator queue|holds|spikes|ladders|directive commit|actuation|set<br/>one path: optional --message-file · deterministic ids · zero-DDL dry run"]
+    Agent["standing Allocator-NNN & Dan CLI<br/>oc.sh room allocator queue|holds|spikes|ladders|directive commit|actuation|set<br/>one path: optional --message-file · deterministic ids · zero-DDL dry run<br/>Preserve Room errors; stale JSON/text → exit 75<br/>Dry-run and mirror readers check floors BEFORE domain SQL"]
     QueueCLI["oc_allocator_queue (thin CLI/lifecycle adapter)<br/>checks Room.holds pre-flight + inside BEGIN IMMEDIATE"]
     Writer["scripts/engine/alloc/ (SOLE WRITER: Allocator)<br/>writer-only DDL · idempotency-first commit_directive_and_notify<br/>(atomic (alloc,msg) · policy-first in-tx · in-tx compose_steer)<br/>3-phase external actuation + resolve · SPEND_OVERLAP checkpoint"]
     DB[("engine.sqlite3 (17 alloc_* tables)<br/>policy · look_state (+loop/spend_seen/ladders_rev/budget_rev)<br/>queue (+ledgers) · holds+blockers · spikes+programs+families<br/>ladders+rungs (tier+company_facing) · directives (ON DELETE SET NULL)<br/>actuations (policy_committed|mail_delivered|mail_failed|applied)<br/>price_runs+cells · artifacts · notices")]
@@ -99,7 +99,8 @@ Mail message, applying the policy change first inside it (`_apply_policy_in_tx` 
 
 `--dry-run` is strictly read-only and zero-DDL: it executes before and outside `with _alloc_store(room)`,
 never constructs `Allocator` (whose `__init__` creates schema), and previews policy, admission and
-Mail liveness on read-only `Room.open()`. `oc.sh steer [ap:PROG] --allocator` is refused with exit 2,
+Mail liveness on read-only `Room.open()` after `Store.check_reader_floors()`. Policy set previews use the
+same floor boundary. `oc.sh steer [ap:PROG] --allocator` is refused with exit 2,
 closing the program-target route into the allocator, while `oc.sh steer --manager --allocator` remains
 allowed for its inbox notices.
 
@@ -136,7 +137,10 @@ registry rather than a code edit.
 `allocator_actuations`, `allocator_price_runs`, `allocator_artifacts`, `allocator_notices`,
 `allocator_loop_state` and `allocator_report`. `present_core` keeps `Room.allocator(P)` green across a
 cutover window; `present_extended` fails closed with `CoverageError` (exit 5) rather than inventing an
-empty answer. `allocator_artifacts` re-hashes every file it returns and refuses a mismatch.
+empty answer. CLI queue/hold/directive/actuation projections and replay preserve the first error envelope
+unchanged; text presentation formats errors without indexing policy-only fields. Breaking reader floors return
+exit `75` in both JSON and text, never a fabricated empty list or `held: false`.
+`allocator_artifacts` re-hashes every file it returns and refuses a mismatch.
 
 ### Keeper: quiet-system care
 
@@ -154,7 +158,9 @@ The queue page `[ap:153CP4]` and the seat-ladders page `[ap:UM3CSW]` are rendere
 generation and pushed strictly after the transaction: a per-page `flock` outside SQLite re-reads the
 latest WAL generation, stamps `mirror_generation`, releases the snapshot, and only then awaits the
 Workflowy edit. A failed push returns `mirror_synced: false` and never rolls back SQLite; nothing
-reads a mirror back except the one explicit `import-w6`.
+reads a mirror back except the one explicit `import-w6`. Export previews and pushes check reader floors before
+domain SQL; `_push_mirrors` independently checks its fresh reader (or provided memory store) before opening
+Workflowy, so a breaking floor is a stale refusal, not a mirror publication failure.
 
 ### External actuations in three witnessed phases
 

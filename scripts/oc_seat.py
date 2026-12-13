@@ -8457,10 +8457,11 @@ def parser() -> argparse.ArgumentParser:
 #   id=oc-seat@main,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Parse the seat CLI through parser (prose flags register their file/stdin twin through oc_common.prose_flag; the self-fork title and note stay inline for the caller proof), emit one trailing Contract C JSON receipt under --json on controlled return paths of quick/dispatch/fork/create/resume, and retain the existing conditional socket errors session override backend routing and doorbell behavior.,
+#   comment=Parse the seat CLI, preserve Contract C launch receipts and caller proofs, and report stale breaking-epoch stores with structured stale_build JSON and exit 75 without changing host or pytest exception handling. Existing backend routing and doorbell behavior remain owned by their command handlers.,
 # ]
 def main(argv=None) -> int:
     """Run the existing seat command, using the reusable parser and the original owner paths."""
+    from engine.store import StaleBuildError
     ap = parser()
     a = ap.parse_args(argv)
     commands = ap._subparsers._group_actions[0].choices
@@ -8498,6 +8499,12 @@ def main(argv=None) -> int:
             err = None if rc == 0 else oc_receipt.make_error("operation_failed", f"exit {rc}")
             oc_receipt.emit_receipt(outcome, error=err, **rec)
         return rc
+    except StaleBuildError as error:
+        if bool(getattr(a, "json", False)):
+            print(json.dumps({"ok": False, "error": {"code": "stale_build", "message": str(error)}}))
+        else:
+            print(str(error), file=sys.stderr)
+        return 75
     except oc_backend.SeatError as e:
         rc = oc_backend.report(e)
         if want_json:

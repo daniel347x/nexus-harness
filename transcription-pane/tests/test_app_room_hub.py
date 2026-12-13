@@ -44,7 +44,8 @@ def fake(tmp_path, monkeypatch):
     opened, events, changed = [], [], {}
     state = SimpleNamespace(head=1, fail=None, repeated=False, calls=[], holder="ses_primary", migrated=False)
 
-    def reader(path):
+    def reader(path, *, raise_on_stale=False):
+        assert raise_on_stale, "Hub reads must enforce breaking reader floors"
         store = MemoryReader()
         opened.append(store)
         return store
@@ -336,10 +337,11 @@ def test_real_store_one_reader_per_lap_and_zero_idle_fds(real_hub, monkeypatch):
     original = module.Store.reader
     calls = []
 
-    def reader(path=None):
+    def reader(path=None, *, raise_on_stale=False):
+        assert raise_on_stale, "Hub reads must enforce breaking reader floors"
         assert any(frame.function == "_io" and frame.filename.endswith("app_room_hub.py") for frame in inspect.stack())
         calls.append(path)
-        return original(path)
+        return original(path, raise_on_stale=raise_on_stale)
 
     monkeypatch.setattr(module.Store, "reader", reader)
     first = real_hub._lap()
@@ -482,11 +484,12 @@ def test_http_mark_and_pin_lists_have_zero_reader_opens_outside_hub(real_hub, mo
     original = module.Store.reader
     calls = []
 
-    def reader(path=None):
+    def reader(path=None, *, raise_on_stale=False):
+        assert raise_on_stale, "Hub reads must enforce breaking reader floors"
         callers = inspect.stack()
         assert any(frame.filename.endswith("app_room_hub.py") and frame.function == "_io" for frame in callers)
         calls.append(path)
-        return original(path)
+        return original(path, raise_on_stale=raise_on_stale)
 
     monkeypatch.setattr(module.Store, "reader", reader)
     with http_hub(real_hub) as (httpd, request):

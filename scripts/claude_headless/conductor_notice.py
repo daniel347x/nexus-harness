@@ -15,14 +15,19 @@ host's supervision tick) then delivers each entry once:
   (the host's Claude receipt, OpenCode's prompt evidence) and never sends a second message;
 - every resolved Conductor (Claude, OpenCode and Antigravity/Neon) gets ONE durable Mail notice with a
   deterministic ``conductor-notice:‹operation›:‹program›`` key; the mailbox's worker owns the native delivery,
-  so a retry can never send a second message.
+  so a retry can never send a second message;
+- a host build older than the store's breaking epoch (``StaleBuildError``) logs one warning and skips every
+  further notice until the cutover's host restart: a live host is never crashed over it.
 
 Watched work is never touched and no worker or Manager is continued; the Manager's index notice and
 reports are unchanged.
 """
 import asyncio
 import inspect
+import logging
 import time
+
+from engine.store import StaleBuildError   # W5-B.6: the engine's breaking-epoch gate (scripts/ is on sys.path)
 
 from .manager_notice import bounded_notice, notice_value
 
@@ -132,6 +137,7 @@ class ConductorNotices:
         self.resolve, self.opencode = resolve, opencode
         self.tasks = {}
         self.next_scan = 0
+        self._stale_build = False   # W5-B.6: set once a breaking epoch fences this host; the restart clears it
 
     def entry(self, operation_id, program):
         record = self.store.get('observer_recoveries', '', operation_id)
@@ -150,12 +156,16 @@ class ConductorNotices:
             return dict(entry)
 
     def tick(self, now):
-        if now < self.next_scan:
+        if self._stale_build or now < self.next_scan:
             return
         self.next_scan = now + SCAN
         agenda = getattr(self.host, 'agenda', None)
         if agenda is None:
-            records = self.store.records('observer_recoveries', where=OPEN_NOTICE_ROWS)
+            try:
+                records = self.store.records('observer_recoveries', where=OPEN_NOTICE_ROWS)
+            except StaleBuildError as error:
+                self._stale_build_skip(error)
+                return
         else:
             # Only the operations the agenda names with a notice due now: each row is read by its key.
             records = []
@@ -177,6 +187,8 @@ class ConductorNotices:
 
     async def advance(self, operation_id, program):
         """Enqueue this program's one staged notice on Mail, whatever its Conductor's backend (P4)."""
+        if self._stale_build:
+            return
         record, entry = self.entry(operation_id, program)
         if entry is None or entry.get('status') not in OPEN:
             return
@@ -193,8 +205,19 @@ class ConductorNotices:
                       problem=None)
         except Retry as wait:
             self.expire_or_retry(operation_id, program, str(wait), wait.delay)
+        except StaleBuildError as error:
+            # W5-B.6: this host's build predates the store's breaking epoch. Never crash a live worker host: say it
+            # once, leave the entry as it is, and skip every further notice until the cutover's host restart.
+            self._stale_build_skip(error)
         except Exception as error:
             self.expire_or_retry(operation_id, program, type(error).__name__ + ': ' + str(error)[:300], RETRY)
+
+    def _stale_build_skip(self, error):
+        """One warning per process for a breaking epoch this build cannot satisfy; every later tick is a no-op."""
+        if not self._stale_build:
+            self._stale_build = True
+            logging.getLogger(__name__).warning(
+                'conductor notices skipped (stale build): %s', error)
 
     def _mail_send(self, operation_id, program, text):
         """One Mail.send, on the host's injected mailbox or (an outside tick) the engine store's own."""

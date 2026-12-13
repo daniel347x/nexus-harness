@@ -148,6 +148,7 @@ def _meta_with_agy(
         "antigravity": meta_feeds.HostAntigravity(mem_agy),
         "journal": meta_feeds.MemoryJournal(),
         "records": meta_feeds.MemoryRecords(),
+        "history": meta_feeds.MemoryHistory(),
     }
     for handle, root in (roots or {}).items():
         feeds["records"].roots[rules.program_handle(handle) or handle] = {
@@ -506,6 +507,7 @@ def test_view_now_agy_program_on_not_offered_host_is_unknown_never_stuck(monkeyp
     import oc_seal_ledger
     monkeypatch.setattr(oc_pins.SessionPins, "all", lambda self: {})
     monkeypatch.setattr(oc_seal_ledger, "read", lambda: {})
+    _room_of(monkeypatch)   # program_rows now acquires its liveness through one canonical Room; this one holds no answer
     now_s = time.time()
     old_s = now_s - 3600
     card_data = {"title": "Neon prog", "kind": "full", "purpose": {"at": 1, "by": "M", "text": "P"}, "owed": {"at": 1, "by": "M", "items": []}}

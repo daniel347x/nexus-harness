@@ -110,6 +110,13 @@ C23 (W5-B.2, [ap:TE5SN4]) adds the one Boom SQL owner and the fail-closed answer
 `boom_migrate.py` keeps its exemption only while it still writes the three tables), and `scripts/oc_view_run.py`
 defines and calls no `_store_rows`, swallows no `StoreError` with `pass`, and `_account_entry` never turns a failed
 verified body read into an empty body.
+
+C23 (W5-B.6, [ap:TE5SN4]) adds the Batch 9 seams, each planted and shown to bite: `_room_watch_wait` is
+retired repo-wide; `scripts/oc_view_now.py` imports no `engine.meta.index`, and neither NOW caller binds a
+`meta_index` alias or reaches `room.meta`; `scripts/oc_engine.py` holds no raw `msg_messages` SQL;
+`scripts/oc_common.py` names no `excepthook`; every production `store.schema` literal is registered in
+`CODE_SCHEMA_MODULES`; and the constant-SQL rule extends to `Room.sessions(since/programs/launched_by)`,
+`Room.program_reach` and `Room.mail_health`.
 """
 from __future__ import annotations
 
@@ -133,9 +140,10 @@ OWNERS = {"seats": "seats", "meta": "meta", "switchboard": "sb", "desk": "desk",
 # The closed cross-module outbox allowlist: W2-A P1's Strand loss pair, completed by W2-B P1 with the
 # mailbox's four sender pairs (Seats, Desk, Switchboard and alloc write with "msg") and the Desk mirror
 # pair ("msg", "desk"), by W3-A P1 with the docket's three (the docket with the mailbox, and the docket
-# and the Desk both ways), by W4-A P8 with the tenure authority's own handover notice pair, and by W4-B P1
-# with the program records' three (its wait+wake transaction and its atomic four-module seal). No other pair
-# is declared; a unit adds its own pair only by landing it here.
+# and the Desk both ways), by W4-A P8 with the tenure authority's own handover notice pair, by W4-B P1
+# with the program records' three (its wait+wake transaction and its atomic four-module seal), and by
+# W5-B.6 with the program records' seal convergence on the Desk's ruling state ("prog", "desk"). No other
+# pair is declared; a unit adds its own pair only by landing it here.
 OUTBOX_WRITES: frozenset[tuple[str, str]] = frozenset({
     ("strand", "msg"),
     ("dk", "msg"),
@@ -150,6 +158,7 @@ OUTBOX_WRITES: frozenset[tuple[str, str]] = frozenset({
     ("prog", "msg"),
     ("prog", "seats"),
     ("prog", "dk"),
+    ("prog", "desk"),
     ("meta", "prog"),   # W6-Engine-Typed typed_migrate.py's one atomic cutover commit only
 })
 
@@ -1436,14 +1445,14 @@ def test_w2a_msg_and_strand_never_use_json_extract(tmp_path):
 
 
 def test_w2a_closed_outbox_owners_and_allowlist():
-    """§6.1 with W2-B P1, W3-A P1, W4-A P8, W4-B P1 and W6-P1: each package owns its code, and the outbox is
-    exactly the fourteen declared pairs."""
+    """§6.1 with W2-B P1, W3-A P1, W4-A P8, W4-B P1, W6-P1 and W5-B.6: each package owns its code, and the outbox is
+    exactly the fifteen declared pairs."""
     assert (OWNERS["msg"] == "msg" and OWNERS["strand"] == "strand" and OWNERS["dk"] == "dk"
             and OWNERS["prog"] == "prog")
     assert OUTBOX_WRITES == frozenset({
         ("strand", "msg"), ("dk", "msg"), ("dk", "desk"), ("desk", "dk"), ("desk", "msg"),
         ("msg", "desk"), ("seats", "msg"), ("msg", "seats"), ("sb", "msg"), ("alloc", "msg"),
-        ("prog", "msg"), ("prog", "seats"), ("prog", "dk"), ("meta", "prog"),
+        ("prog", "msg"), ("prog", "seats"), ("prog", "dk"), ("prog", "desk"), ("meta", "prog"),
     })
 
 
@@ -7020,3 +7029,440 @@ def test_primary_subsession_tenures_and_cursor(tmp_path):
     references.unlink()
     hits = primary_subsession_contract_violations(sample)
     assert "meta/references.py: active-reference file missing" in hits, hits
+
+
+# ------------------------------------------------------------------ W5-B.6 C23: the Batch 9 one-Room, one-mail-health and fence seams
+
+W5B6_NOW_FILES = ("scripts/oc_view_now.py", "scripts/oc_meta.py")
+W5B6_ENGINE = "scripts/oc_engine.py"
+W5B6_COMMON = "scripts/oc_common.py"
+W5B6_MSG_TABLE = re.compile(r"\bmsg_messages\b", re.IGNORECASE)
+
+
+def w5b6_room_reader_floor_findings(path: Path) -> list[str]:
+    """Every public Room instance method has the common query boundary or its own direct Store floor check.
+
+    Constructors are classmethods. Nested helpers, another receiver's method and a bare attribute reference cannot
+    stand in for the public method's own ``self.store.check_reader_floors()`` call.
+    """
+    tree = ast.parse(path.read_text(encoding="utf-8"))
+    room = next(node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == "Room")
+    found = []
+    for method in room.body:
+        if not isinstance(method, (ast.FunctionDef, ast.AsyncFunctionDef)) or method.name.startswith("_"):
+            continue
+        decorators = {ast.unparse(node) for node in method.decorator_list}
+        if "classmethod" in decorators or "_query" in decorators:
+            continue
+        pending, checked = list(method.body), False
+        while pending:
+            node = pending.pop()
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)):
+                continue
+            if isinstance(node, ast.Call) and ast.unparse(node.func) == "self.store.check_reader_floors":
+                checked = True
+                break
+            pending.extend(ast.iter_child_nodes(node))
+        if not checked:
+            found.append(f"Room.{method.name} has no reader floor check")
+    return sorted(found)
+
+
+def test_w5b6_every_public_room_reader_checks_floors_and_planted_violations_bite(tmp_path):
+    """WO-2: enumerate the actual Room API and prove both removed checks and new unchecked readers are caught."""
+    from engine.room import Room
+    import inspect
+
+    path = SCRIPTS / "engine" / "room.py"
+    assert w5b6_room_reader_floor_findings(path) == []
+    source = path.read_text(encoding="utf-8")
+    tree = ast.parse(source)
+    room = next(node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == "Room")
+    parsed = {method.name for method in room.body if isinstance(method, (ast.FunctionDef, ast.AsyncFunctionDef))
+              and not method.name.startswith("_")
+              and not any(isinstance(d, ast.Name) and d.id == "classmethod" for d in method.decorator_list)}
+    actual = {name for name, value in Room.__dict__.items() if not name.startswith("_") and inspect.isfunction(value)}
+    assert parsed == actual
+    planted = tmp_path / "room.py"
+    # Mutate a copy of every direct check and every @_query decoration, without touching the checkout.
+    for method in room.body:
+        if not isinstance(method, (ast.FunctionDef, ast.AsyncFunctionDef)) or method.name not in parsed:
+            continue
+        mutation = ast.parse(source)
+        candidate = next(node for node in mutation.body if isinstance(node, ast.ClassDef) and node.name == "Room")
+        target = next(node for node in candidate.body if isinstance(node, ast.FunctionDef) and node.name == method.name)
+        target.decorator_list = [d for d in target.decorator_list if not (isinstance(d, ast.Name) and d.id == "_query")]
+        for node in ast.walk(target):
+            if isinstance(node, ast.Call) and ast.unparse(node.func) == "self.store.check_reader_floors":
+                node.func.attr = "reader_floor_check_removed"
+        planted.write_text(ast.unparse(mutation), encoding="utf-8")
+        assert f"Room.{method.name} has no reader floor check" in w5b6_room_reader_floor_findings(planted)
+    planted.write_text(
+        "class Room:\n"
+        "    @classmethod\n"
+        "    def open(cls): pass\n"
+        "    @_query\n"
+        "    def decorated(self): pass\n"
+        "    def direct(self): self.store.check_reader_floors()\n"
+        "    def new_reader(self): return self.store.read('SELECT 1')\n"
+        "    def wrong_receiver(self): other.check_reader_floors()\n"
+        "    def nested(self):\n"
+        "        def unused(): self.store.check_reader_floors()\n"
+        "    def reference_only(self): return self.store.check_reader_floors\n", encoding="utf-8")
+    assert w5b6_room_reader_floor_findings(planted) == [
+        "Room.nested has no reader floor check", "Room.new_reader has no reader floor check",
+        "Room.reference_only has no reader floor check", "Room.wrong_receiver has no reader floor check"]
+
+
+def _w5b6_production_python(root: Path):
+    """Every non-test, non-fixture ``.py`` file under ``root``: the production surface a C23 guard scans."""
+    for path in python_files(root):
+        rel = path.relative_to(root).as_posix()
+        if _is_test(rel) or "fixtures" in path.parts:
+            continue
+        yield path, rel
+
+
+def w5b6_room_watch_wait_findings(root: Path) -> list[str]:
+    """C23: ``_room_watch_wait`` is retired repo-wide. ``Meta._canonical_phase`` is the one waiting-phase authority,
+    so every view caller reads the phase from the row it already holds instead of asking Meta again per session."""
+    found: set[str] = set()
+    for path, rel in _w5b6_production_python(root):
+        try:
+            tree = ast.parse(path.read_text(encoding="utf-8", errors="replace"))
+        except SyntaxError:
+            continue
+        for node in ast.walk(tree):
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name == "_room_watch_wait":
+                found.add(f"{rel}:{node.lineno} defines _room_watch_wait")
+            elif isinstance(node, ast.ImportFrom) and any(a.name == "_room_watch_wait" for a in node.names):
+                found.add(f"{rel}:{node.lineno} imports _room_watch_wait")
+            elif isinstance(node, ast.Name) and node.id == "_room_watch_wait":
+                found.add(f"{rel}:{node.lineno} names _room_watch_wait")
+            elif isinstance(node, ast.Attribute) and node.attr == "_room_watch_wait":
+                found.add(f"{rel}:{node.lineno} calls _room_watch_wait")
+    return sorted(found)
+
+
+def w5b6_meta_reach_findings(root: Path) -> list[str]:
+    """C23: the NOW callers read through ONE ``Room``: no ``meta_index`` alias or private ``room.meta`` attribute
+    reach, and ``oc_view_now.py`` imports ``engine.meta.index`` at no site (its CLI verbs stay in ``oc_meta.py``)."""
+    found: list[str] = []
+    for rel in W5B6_NOW_FILES:
+        path = root / rel
+        if not path.is_file():
+            found.append(f"{rel} is missing: the one-Room caller is the contract")
+            continue
+        tree = ast.parse(path.read_text(encoding="utf-8", errors="replace"))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                names = {a.asname or a.name: a.name for a in node.names}
+                if rel == W5B6_NOW_FILES[0] and any(name == "engine.meta.index" for name in names.values()):
+                    found.append(f"{rel}:{node.lineno} imports engine.meta.index")
+                if any(alias == "meta_index" for alias in names):
+                    found.append(f"{rel}:{node.lineno} binds meta_index")
+            elif isinstance(node, ast.ImportFrom):
+                module = node.module or ""
+                names = {a.asname or a.name: a.name for a in node.names}
+                if rel == W5B6_NOW_FILES[0] and (
+                        module == "engine.meta.index" or (module == "engine.meta" and "index" in names.values())):
+                    found.append(f"{rel}:{node.lineno} imports engine.meta.index")
+                if any(alias == "meta_index" or name == "meta_index" for alias, name in names.items()):
+                    found.append(f"{rel}:{node.lineno} binds meta_index")
+            elif isinstance(node, ast.Name) and node.id == "meta_index":
+                found.append(f"{rel}:{node.lineno} names meta_index")
+            elif isinstance(node, ast.Attribute) and node.attr == "meta":
+                receiver = _w4e_dotted(node.value) or ast.unparse(node.value).strip()
+                if receiver in ("room", "self.room") or receiver.endswith(".room"):
+                    found.append(f"{rel}:{node.lineno} reaches {receiver}.meta")
+    return found
+
+
+def _w5b6_sql_statements(tree, table: re.Pattern) -> list[tuple[int, str]]:
+    """Every non-docstring string that is one SQL statement naming ``table``: adjacent literals and ``+`` joins read
+    as the one statement Python builds, while prose and dynamic fragments never bite."""
+    docstrings = _w2c_docstrings(tree)
+    parents = _w4e_parents(tree)
+    found: dict[tuple[int, str], None] = {}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Constant) and isinstance(node.value, str):
+            if id(node) in docstrings:
+                continue
+            if isinstance(parents.get(id(node)), (ast.BinOp, ast.JoinedStr)):
+                continue      # read at its outermost literal, join or f-string
+            text = node.value
+        elif isinstance(node, ast.JoinedStr):
+            if isinstance(parents.get(id(node)), ast.BinOp):
+                continue
+            text = " ".join(value.value for value in node.values
+                            if isinstance(value, ast.Constant) and isinstance(value.value, str))
+            if not text:
+                continue
+        elif isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+            text = _w5b2_string_text(node)
+            if text is None:
+                continue
+            parent = parents.get(id(node))
+            if isinstance(parent, ast.BinOp) and isinstance(parent.op, ast.Add) \
+                    and _w5b2_string_text(parent) is not None:
+                continue
+        else:
+            continue
+        if not table.search(text):
+            continue
+        statement = _w5b2_sql_text(text)
+        if _W5B2_SQL_START.match(statement) and _W5B2_SQL_STRUCTURE.search(statement):
+            found[(getattr(node, "lineno", 0), text)] = None
+    return sorted(found)
+
+
+def w5b6_engine_mail_sql_findings(root: Path) -> list[str]:
+    """C23: ``oc_engine.py`` holds no raw ``msg_messages`` SQL: both ``mail-health`` and ``desk-health`` read
+    delivery health through ``Room.mail_health``."""
+    path = root / W5B6_ENGINE
+    if not path.is_file():
+        return [f"{W5B6_ENGINE} is missing: the engine's mail-health row lives there"]
+    tree = ast.parse(path.read_text(encoding="utf-8", errors="replace"))
+    return [f"{W5B6_ENGINE}:{line} raw msg_messages SQL {text.strip()!r}"
+            for line, text in _w5b6_sql_statements(tree, W5B6_MSG_TABLE)]
+
+
+def w5b6_excepthook_findings(root: Path) -> list[str]:
+    """C23: ``oc_common.py`` names no ``excepthook``. Exit 75 belongs to the CLI-only ``scripts/_oc_cli_run.py``
+    runner; an import-time ``sys.excepthook`` would leak it into pytest and every App process."""
+    path = root / W5B6_COMMON
+    if not path.is_file():
+        return [f"{W5B6_COMMON} is missing: the shared common module lives there"]
+    found: list[str] = []
+    for node in ast.walk(ast.parse(path.read_text(encoding="utf-8", errors="replace"))):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name == "excepthook":
+            found.append(f"{W5B6_COMMON}:{node.lineno} defines excepthook")
+        elif isinstance(node, ast.Name) and node.id == "excepthook":
+            found.append(f"{W5B6_COMMON}:{node.lineno} names excepthook")
+        elif isinstance(node, ast.Attribute) and node.attr == "excepthook":
+            found.append(f"{W5B6_COMMON}:{node.lineno} reaches {ast.unparse(node).strip()}")
+    return found
+
+
+def _w5b6_registered_schemas(modules) -> set[str]:
+    """The schema names ``CODE_SCHEMA_MODULES`` registers, for a mapping or a sequence of ``(name, module)``."""
+    if hasattr(modules, "keys"):
+        return {str(name) for name in modules.keys()}
+    names: set[str] = set()
+    for item in modules:
+        if isinstance(item, str):
+            names.add(item)
+        elif isinstance(item, (tuple, list)) and item and isinstance(item[0], str):
+            names.add(item[0])
+    return names
+
+
+def w5b6_schema_literal_gaps(root: Path, registered) -> list[str]:
+    """C23: every production ``store.schema("<name>", …)`` literal is registered in ``CODE_SCHEMA_MODULES``, so the
+    breaking-epoch fence can compute that schema's code version without importing a caller's module by name."""
+    known = set(registered)
+    found: list[str] = []
+    for path, rel in _w5b6_production_python(root):
+        try:
+            tree = ast.parse(path.read_text(encoding="utf-8", errors="replace"))
+        except SyntaxError:
+            continue
+        for node in ast.walk(tree):
+            if not (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+                    and node.func.attr == "schema" and node.args):
+                continue
+            first = node.args[0]
+            if not (isinstance(first, ast.Constant) and isinstance(first.value, str)):
+                continue
+            if first.value not in known:
+                found.append(f"{rel}:{node.lineno} store.schema({first.value!r}) is not in CODE_SCHEMA_MODULES")
+    return sorted(found)
+
+
+def test_w5b6_room_watch_wait_is_retired_repo_wide(tmp_path):
+    """C23: the retired per-session wait probe is gone, and each planted form of it bites while tests stay exempt."""
+    assert w5b6_room_watch_wait_findings(REPO) == []
+    planted = tmp_path / "planted"
+    (planted / "scripts").mkdir(parents=True)
+    (planted / "scripts" / "oc_meta.py").write_text(
+        "def _room_watch_wait(room, data):\n    return bool(data)\n", encoding="utf-8")
+    (planted / "scripts" / "oc_view_now.py").write_text(
+        "from oc_meta import _room_watch_wait\n\ndef f(room, data):\n    return _room_watch_wait(room, data)\n",
+        encoding="utf-8")
+    (planted / "scripts" / "test_planted.py").write_text("REF = _room_watch_wait\n", encoding="utf-8")
+    hits = w5b6_room_watch_wait_findings(planted)
+    assert any("defines _room_watch_wait" in hit for hit in hits)
+    assert any("imports _room_watch_wait" in hit for hit in hits)
+    assert any("names _room_watch_wait" in hit for hit in hits)
+    assert not any("test_planted" in hit for hit in hits)
+
+
+def test_w5b6_one_room_and_no_private_meta_reach_in_the_now_callers(tmp_path):
+    """C23: both NOW callers read through the Room; a planted ``meta_index`` alias, a ``room.meta`` reach or an
+    ``engine.meta.index`` import in ``oc_view_now`` bites, while ``oc_meta``'s own CLI use of the index module is
+    not the private reach."""
+    assert w5b6_meta_reach_findings(REPO) == []
+    planted = tmp_path / "planted"
+    for rel in W5B6_NOW_FILES:
+        target = planted / rel
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text("def f(room):\n    return room.sessions(limit=1)\n", encoding="utf-8")
+    assert w5b6_meta_reach_findings(planted) == []
+    (planted / W5B6_NOW_FILES[0]).write_text(
+        "from engine.meta import index as meta_index\n\ndef f(room, sid):\n"
+        "    return meta_index.session(room.store, sid)\n", encoding="utf-8")
+    hits = w5b6_meta_reach_findings(planted)
+    assert any("imports engine.meta.index" in hit for hit in hits)
+    assert any("binds meta_index" in hit for hit in hits)
+    assert any("names meta_index" in hit for hit in hits)
+    (planted / W5B6_NOW_FILES[0]).write_text("def f(room):\n    return room.sessions(limit=1)\n", encoding="utf-8")
+    (planted / W5B6_NOW_FILES[1]).write_text(
+        "from engine.meta import index, records\n\ndef f(meta, room):\n"
+        "    return index.present(meta.store), room.sessions(limit=1)\n", encoding="utf-8")
+    assert w5b6_meta_reach_findings(planted) == []
+    (planted / W5B6_NOW_FILES[1]).write_text(
+        "def f(room):\n    return room.meta._coverage()\n", encoding="utf-8")
+    assert any("reaches room.meta" in hit for hit in w5b6_meta_reach_findings(planted))
+
+
+def test_w5b6_oc_engine_holds_no_raw_mail_sql(tmp_path):
+    """C23: the mail-health and desk-health rows both read ``Room.mail_health``; a planted raw query bites and the
+    docstring/prose that names the table never does."""
+    assert w5b6_engine_mail_sql_findings(REPO) == []
+    planted = tmp_path / "planted"
+    (planted / "scripts").mkdir(parents=True)
+    clean = (
+        '"""SELECT COUNT(*) FROM msg_messages is never executed here: Room.mail_health owns that read."""\n'
+        "NOTE = 'raw msg_messages SQL belongs to Room.mail_health'\n"
+        "def reading(room):\n    return room.mail_health(sender='desk', kinds=('ruling', 'notice'))\n")
+    (planted / W5B6_ENGINE).write_text(clean, encoding="utf-8")
+    assert w5b6_engine_mail_sql_findings(planted) == []
+    (planted / W5B6_ENGINE).write_text(
+        'SQL = "SELECT COUNT(*) FROM msg_messages WHERE sender=\'desk\' AND legacy=0"\n'
+        "def f(store):\n    return store.read(SQL)\n", encoding="utf-8")
+    hits = w5b6_engine_mail_sql_findings(planted)
+    assert hits and "raw msg_messages SQL" in hits[0]
+
+
+def test_w5b6_oc_common_keeps_no_excepthook(tmp_path):
+    """C23: ``oc_common`` installs no hook (prose may name it); a planted ``sys.excepthook`` assignment bites."""
+    assert w5b6_excepthook_findings(REPO) == []
+    planted = tmp_path / "planted"
+    (planted / "scripts").mkdir(parents=True)
+    (planted / W5B6_COMMON).write_text(
+        '"""No sys.excepthook here: the CLI-only runner owns exit 75."""\nimport sys\n', encoding="utf-8")
+    assert w5b6_excepthook_findings(planted) == []
+    (planted / W5B6_COMMON).write_text(
+        "import sys\n\ndef install(hook):\n    sys.excepthook = hook\n", encoding="utf-8")
+    assert w5b6_excepthook_findings(planted) == ["scripts/oc_common.py:4 reaches sys.excepthook"]
+
+
+def test_w5b6_every_schema_literal_is_registered(tmp_path):
+    """C23: each production ``store.schema("<literal>", …)`` is a ``CODE_SCHEMA_MODULES`` key; a planted rogue name
+    is a gap while a test-only literal and a variable-named schema are not."""
+    from engine.store import CODE_SCHEMA_MODULES
+
+    registered = _w5b6_registered_schemas(CODE_SCHEMA_MODULES)
+    assert registered, "CODE_SCHEMA_MODULES registers no schema name"
+    assert w5b6_schema_literal_gaps(SCRIPTS, registered) == []
+    planted = tmp_path / "planted"
+    (planted / "scripts").mkdir(parents=True)
+    (planted / "scripts" / "oc_planted.py").write_text(
+        "def admit(store):\n    return store.schema('planted.rogue', ())\n", encoding="utf-8")
+    (planted / "scripts" / "test_planted.py").write_text(
+        "def admit(store):\n    return store.schema('test.only', ())\n", encoding="utf-8")
+    gaps = w5b6_schema_literal_gaps(planted, registered)
+    assert any("planted.rogue" in gap for gap in gaps)
+    assert not any("test.only" in gap for gap in gaps)
+    assert w5b6_schema_literal_gaps(REPO, registered) == []
+
+
+def _w5b6_attach_history_port(world):
+    """The fixture's in-memory History answers the two batched Archive ports without a real ``archive.sqlite3``, so the
+    SQL trace measures the Room's query shape rather than the test double's API."""
+    port = world.feeds["history"]
+
+    def pruned_for_programs(handles):
+        return {handle: port.pruned(handle) for handle in handles}
+
+    def program_members_summary(handles):
+        return {handle: {"ids": set(), "first_created_at": None} for handle in handles}
+
+    port.pruned_for_programs = pruned_for_programs
+    port.program_members_summary = program_members_summary
+
+
+def _w5b6_seed_pending_desk_ruling(world):
+    """One overdue Desk ruling to the first program, the same single recipient in every world: the trace measures the
+    query shape, never the number of programs."""
+    from engine.msg import Mail
+
+    Mail.ensure(world.store)
+    handle = world.handles[0]
+    now = world.clock()
+    with world.store.write("msg") as tx:
+        tx.execute(
+            'INSERT INTO msg_messages(key,kind,sender,authority,sender_actor,sender_class,author_kind,recipient,'
+            'program,"when",body_sha,state,created_at,due_at,about,legacy) '
+            'VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,0)',
+            ("w5b6:trace", "ruling", "desk", "desk", "desk", "desk", "desk", "program:" + handle, handle,
+             "now", "sha256:w5b6", "pending", now - 3600.0, now - 3600.0, "D-1"))
+
+
+def test_w5b6_batched_now_health_and_reach_are_o1_sql(tmp_path, monkeypatch):
+    """C23 (W5-B.6): the batched NOW read, program reach and unified mail health issue a constant number of SQL
+    statements: N=100 programs adds zero statements over N=5 on the same fixture with one seeded overdue ruling, and
+    a planted per-program query loop on ``Room.sessions`` breaks the same assertion."""
+    from test_engine_program_summaries import assert_read_only
+    from test_w4e_sql_trace_and_static_guards import _assert_constant, _bulk_world
+
+    from engine.room import Room
+
+    small = _bulk_world(tmp_path / "small", monkeypatch, 5)
+    large = _bulk_world(tmp_path / "large", monkeypatch, 100)
+    try:
+        _w5b6_attach_history_port(small)
+        _w5b6_attach_history_port(large)
+        _w5b6_seed_pending_desk_ruling(small)
+        _w5b6_seed_pending_desk_ruling(large)
+
+        def calls(world):
+            handles = list(world.handles)
+            return {
+                "sessions since": lambda: world.room.sessions(since=world.clock() - 5000, limit=200),
+                "sessions by programs": lambda: world.room.sessions(
+                    programs=handles, include_history=True, limit=200),
+                "sessions by launcher": lambda: world.room.sessions(
+                    launched_by=world.ids[:len(handles)], limit=200),
+                "program reach": lambda: world.room.program_reach(handles, include_history=True),
+                "mail health": lambda: world.room.mail_health(
+                    sender="desk", kinds=("ruling", "notice"), overdue_pending_s=600.0),
+            }
+
+        small_calls, large_calls = calls(small), calls(large)
+        for label in small_calls:
+            result_small, sql_small = trace_sql_count(small.room, small_calls[label])
+            result_large, sql_large = trace_sql_count(large.room, large_calls[label])
+            assert_read_only(sql_small)
+            assert_read_only(sql_large)
+            assert (result_small["ok"] and result_large["ok"]
+                    and result_small["error"] is None and result_large["error"] is None), (
+                        label, result_small, result_large)
+            _assert_constant(sql_small, sql_large, label)
+        original = Room.sessions
+
+        def per_program_sessions(self, **kwargs):
+            answer = original(self, **kwargs)
+            for handle in kwargs.get("programs") or ():
+                self.store.read("SELECT COUNT(*) FROM meta_sessions WHERE program=?", (handle,))
+            return answer
+
+        with monkeypatch.context() as patch:
+            patch.setattr(Room, "sessions", per_program_sessions)
+            _, planted_small = trace_sql_count(small.room, small_calls["sessions by programs"])
+            _, planted_large = trace_sql_count(large.room, large_calls["sessions by programs"])
+        with pytest.raises(AssertionError):
+            _assert_constant(planted_small, planted_large, "planted per-program sessions")
+    finally:
+        small.close()
+        large.close()

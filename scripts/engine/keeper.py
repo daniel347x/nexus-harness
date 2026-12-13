@@ -80,6 +80,7 @@ import math
 import os
 from pathlib import Path
 import subprocess
+import sys
 import time
 
 from workflowy_invocation import PassDeadline, current_pass_deadline, pass_deadline
@@ -96,7 +97,7 @@ from .prog import Boom
 from .room import Room
 from .seats import KEEP_DAYS, Seats, health, policy, tenures
 from .seats import mirror as _seats_mirror
-from .store import (FILE_NAME, RETENTION_DELETE_LIMIT, RETENTION_EXAMINE_LIMIT, STORE_DIR_ENV,
+from .store import (FILE_NAME, RETENTION_DELETE_LIMIT, RETENTION_EXAMINE_LIMIT, STORE_DIR_ENV, StaleBuildError,
                     RetentionStep, Store, step_retention_delete)
 from .switchboard import Switchboard, commitments, return_actions, watches, owned_watch_counts
 
@@ -262,7 +263,7 @@ class _PieceSlot:
 #   id=engine@Keeper,
 #   slice_labels=opc-engine,opc-host-callers,opc-desk-delivery,opc-mail,
 #   kind=ast,
-#   comment=Run serial keeper passes with typed Switchboard intent settlement and bounded orphan recovery, four Meta feeds, durable closes, duties, Mail, allocator reconciliation, Docket and Boom recovery. Native I/O and seat starts stay detached. Round-robin housekeeping includes bounded allocator, Boom and bookkeeping retention and separate Workflowy/host deadline legs. After Meta, repair needed two-row mirrors through one WorkflowyHTTP session, then admit missed handover closes. Preserve capture-context legs and heartbeat errors.,
+#   comment=Run serial keeper passes with typed Switchboard intent settlement and bounded orphan recovery, four Meta feeds, durable closes, duties, Mail, allocator reconciliation, Docket and Boom recovery. Native I/O and seat starts stay detached. Round-robin housekeeping includes bounded allocator, Boom and bookkeeping retention and separate Workflowy/host deadline legs. After Meta, repair needed two-row mirrors through one WorkflowyHTTP session, then admit missed handover closes. Preserve capture-context legs and heartbeat errors. A StaleBuildError leaves the step and the pass untouched by retry, closes the store and exits 75 for RestartPreventExitStatus=75.,
 # ]
 class Keeper:
     """One keeper over one store. ``world`` (tests) passes each step its doubles: ``ready() → None | why``,
@@ -495,15 +496,27 @@ class Keeper:
         return said
 
     def run(self, *, passes: int | None = None, sleep=time.sleep, out=None) -> None:
-        """Pass after pass, every five seconds (``passes``: stop after that many, for tests and ``--passes``)."""
-        done = 0
-        while passes is None or done < passes:
-            began = time.monotonic()
-            report = self.run_pass()
-            done += 1
-            if out is not None and (any(report["steps"].values()) or report["errors"]):
-                out(line(report))
-            sleep(max(0.0, PASS_SECONDS - (time.monotonic() - began)))
+        """Pass after pass, every five seconds (``passes``: stop after that many, for tests and ``--passes``).
+
+        A ``StaleBuildError`` (a breaking floor raised by a newer build while this one runs) is never a step failure to
+        retry: the store is closed (releasing WAL), one line says why, and the process exits 75, which
+        ``RestartPreventExitStatus=75`` keeps systemd from auto-restarting ahead of the cutover order."""
+        try:
+            done = 0
+            while passes is None or done < passes:
+                began = time.monotonic()
+                report = self.run_pass()
+                done += 1
+                if out is not None and (any(report["steps"].values()) or report["errors"]):
+                    out(line(report))
+                sleep(max(0.0, PASS_SECONDS - (time.monotonic() - began)))
+        except StaleBuildError as error:
+            try:
+                self.store.close()
+            except Exception:  # noqa: BLE001 — closing is a courtesy before exit; exit 75 is the contract
+                pass
+            print(f"oc-engine keeper stops: {error}", file=sys.stderr, flush=True)
+            raise SystemExit(75) from None
 
     def capture_context(self) -> dict:
         """What a capture of this keeper reads of it (``engine.capture``'s Python view, run by a signal on the main
@@ -965,6 +978,10 @@ class Keeper:
         self.step_now = name   # a capture taken while this step runs names it
         try:
             said = work()
+        except StaleBuildError:
+            # W5-B.6: a breaking floor is not a step failure to retry. It leaves _step() and _beat() for Keeper.run,
+            # which closes the store and exits 75 (no systemd restart ahead of the cutover order).
+            raise
         except Exception as error:  # noqa: BLE001 — a step that fails is reported and runs again next pass
             report["errors"].setdefault(name, []).append(f"{type(error).__name__}: {' '.join(str(error).split())[:300]}")
             return

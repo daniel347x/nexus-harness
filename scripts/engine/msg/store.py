@@ -46,6 +46,7 @@ import uuid
 
 import proc_witness
 
+from ..desk.store import _ruling_id_from_mail
 from ..meta.views import source_silent
 from ..seats import address, clock, queue, tenures
 from ..store import (
@@ -141,7 +142,7 @@ def ensure_seats_read_schemas(store: Store, seats) -> None:
 #   id=msg@adapt_desk_valid,
 #   slice_labels=opc-mail,opc-engine,
 #   kind=ast,
-#   comment=Adapt the Desk's transaction-first delivery_valid(tx, about) into Mail's one-argument predicate(msg) over a read-only tx shim on the same Store, or None when the Desk companion is absent (A1): Store.read re-enters the store's lock and never writes, so the check is legal outside a transaction and inside the BEGIN IMMEDIATE that stamps or withdraws a row.,
+#   comment=Adapt the Desk's transaction-first delivery_valid(tx, about) into Mail's one-argument predicate(msg) over a read-only tx shim on the same Store, resolving a W3-A D-n carrier through its desk:ruling:<DR-…> key so the Desk half checks the ruling and not the decision id; Store.read re-enters the store's lock and never writes, so the check is legal outside a transaction and inside the BEGIN IMMEDIATE that stamps or withdraws a row.,
 # ]
 def adapt_desk_valid(store: Store, raw_fn):
     """Wrap engine.desk.delivery_valid(tx, about) into Mail's 1-arg predicate(msg), returning None when absent (A1)."""
@@ -155,9 +156,29 @@ def adapt_desk_valid(store: Store, raw_fn):
 
     def _check(msg: Mapping[str, Any]) -> bool:
         about = msg.get("about") or ""
-        return bool(raw_fn(_ReadTx(), about)) if about else True
+        ruling_id = _ruling_id_from_mail(about, msg.get("key"))
+        target = ruling_id if ruling_id is not None else about
+        return bool(raw_fn(_ReadTx(), target)) if target else True
 
     return _check
+
+
+def _validity_checkers(mail, message: Mapping[str, Any]) -> list:
+    """The source-validity predicates one message must pass, in order.
+
+    A W3-A Desk ruling carrier (``about='D-n'`` with a ``desk:ruling:<DR-…>`` key) is fenced by BOTH the docket's
+    instruction revision and the Desk ruling's delivery validity; a legacy DR-/run:/desk: message uses the Desk
+    predicate alone, and a plain docket message the instruction predicate alone.
+    """
+    row = dict(message)
+    about = str(row.get("about") or "")
+    if about.startswith("D-") and _ruling_id_from_mail(about, row.get("key")) is not None:
+        return [checker for checker in (mail.instruction_valid, mail.desk_valid) if checker is not None]
+    if about.startswith(("DR-", "desk:", "run:")):
+        return [mail.desk_valid] if mail.desk_valid is not None else []
+    if about.startswith(("D-", "dk:")):
+        return [mail.instruction_valid] if mail.instruction_valid is not None else []
+    return []
 
 
 def _checker_takes_tx(checker) -> bool:
@@ -409,13 +430,14 @@ class Mail:
     #   id=msg@Mail.withdraw,
     #   slice_labels=opc-mail,opc-engine,
     #   kind=ast,
-    #   comment=Withdraw one pending or uncertain message after verifying caller authority; never deletes history and rejects already-settled rows cleanly.,
+    #   comment=Withdraw one pending, held or uncertain message after verifying caller authority; never deletes history and rejects already-settled rows cleanly. A caller-supplied Desk mirror opens (msg, desk) up front, a manual withdraw of a Desk ruling whose ruling is active/confirmed or whose decision is still open refuses with the actionable moot-settlement command (C13), and a permitted withdraw mirrors its POST-UPDATE row (state withdrawn, attempt None) once inside the same transaction unless the caller passes mirror_desk=False.,
     # ]
-    def withdraw(self, message_id: int, *, by: str, why: str, auto: bool = False, tx: Tx | None = None) -> dict:
+    def withdraw(self, message_id: int, *, by: str, why: str, auto: bool = False, tx: Tx | None = None,
+                 mirror_desk: bool = True) -> dict:
         """Withdraw a non-terminal message, fence its unmarked sending attempt and clear any pending look.
 
         Terminal rows are refused."""
-        with self._tx_ctx(tx) as cur_tx:
+        with self._withdraw_ctx(tx) as cur_tx:
             row = cur_tx.execute("SELECT * FROM msg_messages WHERE id = ?", (message_id,)).fetchone()
             if row is None:
                 raise InvalidTransition(f"M-{message_id} does not exist")
@@ -423,6 +445,8 @@ class Mail:
                 raise InvalidTransition(f"M-{message_id} is already {row['state']}")
             if not auto and by not in {row["sender"], "manager", "desk", "dan", "engine"}:
                 raise UnauthorizedAction(f"{by!r} may not withdraw M-{message_id}")
+            if not auto and row["sender"] == "desk" and row["kind"] == "ruling":
+                self._refuse_direct_desk_withdraw(cur_tx, row, message_id)
             now = float(self.clock())
             cur_tx.execute(
                 "UPDATE msg_messages SET state='withdrawn', why=?, settled_at=?, waiting_for=NULL, "
@@ -438,13 +462,51 @@ class Mail:
             )
             cur_tx.event("mail.withdrawn", at=now, program=row["program"], subject=f"M-{message_id}", module="msg",
                          by=by, why=why, auto=bool(auto))
-            return dict(cur_tx.execute("SELECT * FROM msg_messages WHERE id = ?", (message_id,)).fetchone())
+            updated = dict(cur_tx.execute("SELECT * FROM msg_messages WHERE id = ?", (message_id,)).fetchone())
+            if self.desk_mirror is not None and mirror_desk and "desk" in cur_tx.modules:
+                self.desk_mirror(cur_tx, updated, None)
+            return updated
+
+    @contextmanager
+    def _withdraw_ctx(self, tx: Tx | None) -> Iterator[Tx]:
+        """Run inside the caller's open transaction, else open (msg, desk) when a Desk mirror is wired."""
+        if tx is not None:
+            yield tx
+            return
+        scope = self.store.write(("msg", "desk")) if self.desk_mirror is not None else self.store.write("msg")
+        with scope as inner:
+            yield inner
+
+    def _refuse_direct_desk_withdraw(self, tx: Tx, row: Mapping[str, Any], message_id: int) -> None:
+        """C13: a manual withdraw of a Desk ruling still live in its ruling or decision refuses with the settle command."""
+        about = str(row["about"] or "")
+        ruling_id = _ruling_id_from_mail(about, row["key"])
+        decision_id: str | None = None
+        active = False
+        if ruling_id is not None and self.store.table_exists("desk_rulings"):
+            linked = tx.execute("SELECT state, decision_id FROM desk_rulings WHERE ruling_id=?",
+                                (ruling_id,)).fetchone()
+            if linked is not None:
+                active = linked["state"] in ("active", "confirmed")
+                decision_id = linked["decision_id"]
+        if decision_id is None and about.startswith("D-"):
+            decision_id = about
+        open_decision = False
+        if decision_id is not None and self.store.table_exists("dk_decisions"):
+            open_decision = tx.execute("SELECT 1 FROM dk_decisions WHERE id=? AND state='open'",
+                                       (decision_id,)).fetchone() is not None
+        if active or open_decision:
+            target = decision_id or ruling_id or about
+            raise WriteRefused(
+                f"M-{message_id} is a Desk ruling delivery for {target}; withdrawing only the mail would leave the "
+                f"decision/ruling open. Run 'oc.sh room decide close {target} --closing moot --why-file F' "
+                "(or 'oc.sh desk overrule DR-...').")
 
     # @beacon[
-    #   id=msg@Mail.return_for_seal,
+    #   id=msg@return_for_seal,
     #   slice_labels=opc-mail,opc-engine,
     #   kind=ast,
-    #   comment=Return every pending message addressed to a sealing program (its program queue and its redirectable sockets) inside the caller's four-module seal transaction: withdraw pending wakes through Mail.withdraw, flip the rest to returned/program_sealed with unmarked sending attempts abandoned, call return_mirror, report delivering/uncertain untouched, and send ONE keyed notice per distinct real sender (dan reaching manager; engine and the program itself skipped) so nothing stays pending for the sealed program.,
+    #   comment=Return every pending message addressed to a sealing program (its program queue and its redirectable sockets) inside the caller's seal transaction, opening (msg, desk) up front when no transaction is given and a Desk mirror is wired: withdraw pending wakes through Mail.withdraw, flip the rest to returned/program_sealed with unmarked sending attempts abandoned, call return_mirror and the Desk mirror (only when the transaction declares desk) so desk_rulings converge to returned, report delivering/uncertain untouched, and send ONE keyed notice per distinct real sender — engine, system and the program itself skipped, dan and desk routed to manager, any non-canonical sender routed to manager, each naming the original sender — so nothing stays pending for the sealed program.,
     # ]
     def return_for_seal(self, program: str, *, by: str, now: float | None = None, tx: Tx | None = None) -> dict:
         """Return the sealing program's pending mail, withdraw its internal wakes, and tell every real sender.
@@ -455,7 +517,7 @@ class Mail:
             raise InvalidRecipient(f"a program handle is a bracketed [ap:CORE] core, not {program!r}")
         handle = f"[ap:{program.strip()[4:-1].upper()}]"
         ts = float(self.clock()) if now is None else float(now)
-        with self._tx_ctx(tx) as cur_tx:
+        with self._seal_ctx(tx) as cur_tx:
             pending = cur_tx.execute(
                 "SELECT * FROM msg_messages WHERE state = 'pending' AND "
                 "(recipient = ? OR (program = ? AND recipient LIKE 'socket:%' AND no_redirect = 0)) "
@@ -491,22 +553,41 @@ class Mail:
                 updated = dict(cur_tx.execute("SELECT * FROM msg_messages WHERE id = ?", (message_id,)).fetchone())
                 if self.return_mirror is not None:
                     self.return_mirror(cur_tx, updated, None)
+                if self.desk_mirror is not None and "desk" in cur_tx.modules:
+                    self.desk_mirror(cur_tx, updated, None)
                 returned.append(message_id)
                 by_sender.setdefault(str(row["sender"]), []).append(message_id)
             for sender, mids in by_sender.items():
-                if sender in ("engine", f"program:{handle}"):
+                if sender in ("engine", "system", f"program:{handle}"):
                     continue
+                recipient, from_sender = "manager", " (from dan)" if sender == "dan" else (
+                    " (from desk)" if sender == "desk" else "")
+                if not from_sender:
+                    try:
+                        recipient = parse_recipient(sender)
+                    except InvalidRecipient:
+                        recipient, from_sender = "manager", f" (from {sender})"
                 notice = self.send(
                     key=f"seal-return:{handle}:{int(ts * 1000)}:{sender}", kind="notice", when="now",
-                    sender="engine", recipient=("manager" if sender == "dan" else sender), program=None,
+                    sender="engine", recipient=recipient, program=None,
                     body=(f"Program {handle} was sealed ({by}); returned pending message(s): "
-                          f"{', '.join(f'M-{mid}' for mid in mids)}."),
+                          f"{', '.join(f'M-{mid}' for mid in mids)}" + from_sender + "."),
                     authority="system", sender_actor="engine", sender_class="system",
                     author_kind="system_notice", about=f"seal:{handle}", policy_kinds=("notice",),
                     wake_landed=False, tx=cur_tx)
                 notices.append(int(notice["id"]))
             return {"returned_ids": returned, "withdrawn_wake_ids": withdrawn, "notice_ids": notices,
                     "in_flight_ids": in_flight}
+
+    @contextmanager
+    def _seal_ctx(self, tx: Tx | None) -> Iterator[Tx]:
+        """Run inside the caller's open transaction, else open (msg, desk) when a Desk mirror is wired."""
+        if tx is not None:
+            yield tx
+            return
+        scope = self.store.write(("msg", "desk")) if self.desk_mirror is not None else self.store.write("msg")
+        with scope as inner:
+            yield inner
 
     # @beacon[
     #   id=msg@Mail.answer,
@@ -1013,15 +1094,14 @@ class Mail:
                 except Exception:  # noqa: BLE001 — an unreadable predecessor is not positive proof of non-open
                     can_carry = False
             if can_carry:
-                about = message["about"] or ""
-                checker = self.desk_valid if about.startswith(("DR-", "desk:", "run:")) else (
-                    self.instruction_valid if about.startswith(("D-", "dk:")) else None)
                 allowed = True
-                if checker is not None:
+                for checker in _validity_checkers(self, message):
                     try:
                         allowed, _reason = _call_validity_checker(checker, tx, dict(message))
                     except Exception:  # noqa: BLE001 — a failed validity check fails closed, zero carry
                         allowed = False
+                    if not allowed:
+                        break
                 if not allowed:
                     return
                 self.send(

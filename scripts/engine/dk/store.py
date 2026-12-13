@@ -21,7 +21,7 @@ instruction is always computed, never stored.
 """
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 import asyncio
 import inspect
 import json
@@ -280,8 +280,11 @@ class Docket:
         parameters = inspect.signature(self.desk.record_fate).parameters
         kwargs = dict(note=body[:500], by_turn=by_turn, actor_kind=authority, actor_ref=actor_ref,
                       now_ms=round(ts * 1000))
-        if "tx" in parameters or any(p.kind is inspect.Parameter.VAR_KEYWORD for p in parameters.values()):
+        extra = any(p.kind is inspect.Parameter.VAR_KEYWORD for p in parameters.values())
+        if "tx" in parameters or extra:
             kwargs["tx"] = tx
+        if "mail" in parameters or extra:
+            kwargs["mail"] = self.mail
         return self.desk.record_fate(ruling_id, "close", **kwargs)
 
     # ------------------------------------------------------------------ facts
@@ -422,7 +425,7 @@ class Docket:
     #   id=dk@Docket.instruction_valid,
     #   slice_labels=opc-decisions,opc-engine,
     #   kind=ast,
-    #   comment=The MailWorker validity gate inside its accepting tx: a ruling instruction is valid only for an open decision and the effective revision; notices and non-ruling rows are never fenced.,
+    #   comment=The MailWorker validity gate inside its accepting tx: a ruling instruction is valid only for an open, non-moot decision and the effective revision — a withdrawn or closed decision, or one closed as withdrawn, wiped, program_sealed or moot, refuses — while notices and non-ruling rows are never fenced.,
     # ]
     def instruction_valid(self, tx: Tx, msg: Mapping) -> tuple[bool, str | None]:
         about = msg.get("about")
@@ -432,7 +435,8 @@ class Docket:
             return True, None
         did = _normal(about)
         row = tx.execute("SELECT id, state, closing FROM dk_decisions WHERE id = ?", (did,)).fetchone()
-        if row is None or row["state"] == "withdrawn" or row["closing"] in ("withdrawn", "wiped", "program_sealed"):
+        if (row is None or row["state"] in ("withdrawn", "closed")
+                or row["closing"] in ("withdrawn", "wiped", "program_sealed", "moot")):
             return False, f"decision {did} is closed/withdrawn"
         effective = compute_effective(tx, did)
         if effective is None or int(effective["about_rev"]) != int(msg["about_rev"]):
@@ -823,75 +827,244 @@ class Docket:
     #   id=dk@Docket.close,
     #   slice_labels=opc-decisions,opc-engine,
     #   kind=ast,
-    #   comment=Close or withdraw one decision in the caller's transaction or one of its own, withdraw its pending ruling messages when the msg module is declared, and emit decision.closed.,
+    #   comment=Close or withdraw one decision — D-n or a DR-… ruling (a legacy ruling with no decision settles its desk row alone) — in the caller's transaction or ONE ("dk","desk","msg") write: the decision takes its closed/withdrawn shape; every linked Desk ruling still active or confirmed takes ONE CHECK-legal fate (moot/withdrawn → overrule/overruled, wiped → wipe/wiped, applied/delivered/answered → close/answered) under Dan > Manager > Desk rank (the Desk cannot touch manager, dan or legacy_fate; the Manager cannot touch dan), while a program_sealed closing preserves every ruling state and fate; every pending or held Mail row carrying the ruling (its decision id, its desk:ruling key, or a DR-… about) is withdrawn with mirror_desk=False; delivery states pending/claimed/failed/held become superseded; a retry is idempotent — no second fate row, no authority_rev bump, and when the decision already carries the same closing no dk_decisions.version bump and no second decision.closed event; 'engine' is accepted only for an automated program_sealed or card-free closing and is never written into authority_actor/actor_kind, and any other noncanonical actor (a session id included) is UnauthorizedAction; and one decision.closed event is emitted for a real change.,
     # ]
-    def close(self, decision_id, *, closing, by, why="", now=None, tx=None) -> dict:
-        did = _normal(decision_id)
+    def close(self, decision_id, *, closing, by, why="", now=None, tx=None, desk=None, auto=False) -> dict:
+        raw_id = _normal(decision_id)
         if closing not in CLOSINGS:
             raise ValueError(f"closing {closing!r} is not one of {', '.join(CLOSINGS)}")
         ts = float(self.clock()) if now is None else float(now)
+        at_ms = round(ts * 1000)
+        active_desk = desk if desk is not None else self.desk
+
+        def _advance(cur_tx: Tx, ruling_id: str) -> None:
+            if active_desk is not None:
+                active_desk._advance_ruling(cur_tx, ruling_id, at_ms)
+            else:
+                from ..desk.store import _advance_ruling_tx
+                _advance_ruling_tx(cur_tx, ruling_id, at_ms)
+
+        def _rank_allows(actor_kind: str, current: str | None) -> str | None:
+            if actor_kind == "dan":
+                return None
+            if actor_kind == "manager":
+                return "the Manager cannot override a Dan ruling" if current == "dan" else None
+            if actor_kind == "desk" and current in ("manager", "dan", "legacy_fate"):
+                return "the Desk cannot override a Manager, Dan or legacy fate"
+            return None
+
+        def _withdraw_bound_mail(cur_tx: Tx, decision: str | None, rids: Sequence[str]) -> None:
+            if self.mail is None or "msg" not in cur_tx.modules:
+                return
+            clauses: list[str] = []
+            args: list[str] = []
+            if decision is not None:
+                clauses.append("(about = ? AND kind = 'ruling')")
+                args.append(decision)
+            for rid in dict.fromkeys(rids):
+                clauses.append("key = ?")
+                args.append(f"desk:ruling:{rid}")
+                clauses.append("about = ?")
+                args.append(rid)
+            if not clauses:
+                return
+            for item in cur_tx.execute(
+                    "SELECT id FROM msg_messages WHERE state IN ('pending','held') AND ("
+                    + " OR ".join(clauses) + ") ORDER BY id", tuple(args)).fetchall():
+                self.mail.withdraw(int(item["id"]), by=by,
+                                   why=why or f"decision {decision or raw_id} closed ({closing})",
+                                   auto=True, tx=cur_tx, mirror_desk=False)
+
+        def _supersede(cur_tx: Tx, ruling_id: str) -> bool:
+            changed = cur_tx.execute(
+                "UPDATE desk_rulings SET delivery_state='superseded' WHERE ruling_id=? AND "
+                "delivery_state IN ('pending','claimed','failed','held')", (ruling_id,)).rowcount
+            if changed:
+                _advance(cur_tx, ruling_id)
+            return bool(changed)
 
         def _close(cur_tx: Tx) -> dict:
-            row = cur_tx.execute("SELECT * FROM dk_decisions WHERE id = ?", (did,)).fetchone()
-            if row is None:
-                raise DecisionNotFound(did)
-            state = "withdrawn" if closing == "withdrawn" else "closed"
-            cur_tx.execute(
-                "UPDATE dk_decisions SET state = ?, closing = ?, closed_at = ?, version = version + 1 WHERE id = ?",
-                (state, closing, ts, did),
-            )
-            if self.mail is not None and "msg" in cur_tx.modules:
-                for item in cur_tx.execute(
-                        "SELECT id FROM msg_messages WHERE about = ? AND kind = 'ruling' AND state = 'pending'",
-                        (did,)).fetchall():
-                    self.mail.withdraw(int(item["id"]), by=by,
-                                       why=why or f"decision {did} closed ({closing})", auto=True, tx=cur_tx)
-            cur_tx.event("decision.closed", at=ts, program=row["program"], subject=did, module="dk", closing=closing)
-            return dict(cur_tx.execute("SELECT * FROM dk_decisions WHERE id = ?", (did,)).fetchone())
+            from ..msg.vocab import UnauthorizedAction
+            ruling_row = None
+            if raw_id.startswith("DR-"):
+                if not _has_table(cur_tx, "desk_rulings"):
+                    raise DecisionNotFound(raw_id)
+                ruling_row = cur_tx.execute("SELECT * FROM desk_rulings WHERE ruling_id = ?",
+                                            (raw_id,)).fetchone()
+                if ruling_row is None:
+                    raise DecisionNotFound(raw_id)
+                did = ruling_row["decision_id"]
+            else:
+                did = raw_id
+            decision_row = None
+            if did is not None:
+                if not _has_table(cur_tx, "dk_decisions"):
+                    raise DecisionNotFound(did)
+                decision_row = cur_tx.execute("SELECT * FROM dk_decisions WHERE id = ?", (did,)).fetchone()
+                if decision_row is None:
+                    raise DecisionNotFound(did)
+            linked: list = []
+            if _has_table(cur_tx, "desk_rulings"):
+                if did is not None:
+                    linked = cur_tx.execute(
+                        "SELECT * FROM desk_rulings WHERE decision_id = ? ORDER BY ruling_id", (did,)).fetchall()
+                    if raw_id.startswith("DR-") and not any(row["ruling_id"] == raw_id for row in linked):
+                        linked = [ruling_row]
+                elif ruling_row is not None:
+                    linked = [ruling_row]
+            if by == "engine":
+                if not auto:
+                    raise UnauthorizedAction("an engine closing requires auto=True")
+                if closing != "program_sealed" and any(row["state"] in ("active", "confirmed") for row in linked):
+                    raise UnauthorizedAction("an engine closing may not settle an active or confirmed ruling")
+            elif by not in ("dan", "manager", "desk"):
+                raise UnauthorizedAction(f"a close is by dan, manager, desk or an automated engine, not {by!r}")
+            decision_changed = False
+            if decision_row is not None:
+                state = "withdrawn" if closing == "withdrawn" else "closed"
+                if decision_row["state"] != state or decision_row["closing"] != closing:
+                    cur_tx.execute(
+                        "UPDATE dk_decisions SET state = ?, closing = ?, closed_at = ?, version = version + 1 "
+                        "WHERE id = ?", (state, closing, ts, did))
+                    decision_changed = True
+            ruling_changed = False
+            for row in linked:
+                rid = row["ruling_id"]
+                if closing == "program_sealed":
+                    if row["outcome"] in ("settled", "going-ahead", "decided", "returned"):
+                        ruling_changed = _supersede(cur_tx, rid) or ruling_changed
+                    continue
+                if row["state"] in ("active", "confirmed"):
+                    refusal = _rank_allows(by, row["authority_actor"])
+                    if refusal is not None:
+                        raise UnauthorizedAction(f"{refusal} ({rid})")
+                    command, new_state = {
+                        "moot": ("overrule", "overruled"), "withdrawn": ("overrule", "overruled"),
+                        "wiped": ("wipe", "wiped"), "applied": ("close", "answered"),
+                        "delivered": ("close", "answered"), "answered": ("close", "answered"),
+                    }[closing]
+                    fate_seq = cur_tx.execute(
+                        "SELECT COALESCE(MAX(fate_seq),0)+1 FROM desk_ruling_fates WHERE ruling_id=?",
+                        (rid,)).fetchone()[0]
+                    cur_tx.execute(
+                        "INSERT INTO desk_ruling_fates(ruling_id, fate_seq, command, new_state, actor_kind, "
+                        "actor_ref, by_turn, note, at_ms) VALUES (?,?,?,?,?,?,?,?,?)",
+                        (rid, fate_seq, command, new_state, by, None, None, f"{closing}: {why}", at_ms))
+                    cur_tx.execute(
+                        "UPDATE desk_rulings SET state = ?, authority_rev = authority_rev + 1, authority_actor = ?, "
+                        "delivery_state = CASE WHEN delivery_state IN ('pending','claimed','failed','held') "
+                        "THEN 'superseded' ELSE delivery_state END WHERE ruling_id = ?",
+                        (new_state, by, rid))
+                    _advance(cur_tx, rid)
+                    ruling_changed = True
+                else:
+                    ruling_changed = _supersede(cur_tx, rid) or ruling_changed
+            _withdraw_bound_mail(cur_tx, did, [row["ruling_id"] for row in linked])
+            if decision_changed or ruling_changed:
+                cur_tx.event("decision.closed", at=ts,
+                             program=(decision_row["program"] if decision_row is not None
+                                      else (ruling_row["program_ap"] if ruling_row is not None else None)),
+                             subject=did or raw_id, module="dk", closing=closing)
+            if decision_row is not None:
+                return dict(cur_tx.execute("SELECT * FROM dk_decisions WHERE id = ?", (did,)).fetchone())
+            return {"id": raw_id, "decision": None, "ruling_id": raw_id, "state": "closed",
+                    "closing": closing, "closed_at": ts}
 
         if tx is not None:
             return _close(tx)
-        if self.mail is not None:
-            with self.store.write(("dk", "msg")) as cur_tx:
-                return _close(cur_tx)
-        with self.store.write("dk") as cur_tx:
+        with self.store.write(("dk", "desk", "msg")) as cur_tx:
             return _close(cur_tx)
 
     # @beacon[
     #   id=dk@Docket.close_for_seal,
     #   slice_labels=opc-decisions,opc-engine,
     #   kind=ast,
-    #   comment=Close every open or applied decision of a program as program_sealed inside the caller's transaction or one of its own, withdrawing pending ruling messages and returning the closed ids.,
+    #   comment=Close every open or applied decision of a program as program_sealed inside the caller's transaction or ONE of its own — ("dk","desk","msg") when a Mail and desk_rulings exist, ("dk","msg") with a Mail alone, ("dk","desk") when only desk_rulings exist, else "dk" — withdrawing EVERY pending or held ruling Mail row by decision id, desk:ruling key or DR-… about and superseding, in strict 1:1 pairing with that withdrawal (or when msg_messages is absent), only the linked program-bound settled/going-ahead/decided/returned desk_rulings whose delivery_state is pending/claimed/failed/held, once each; open to-dan/to-manager cards and already-returned rows are preserved, and no desk state is flipped when a Mail is absent while msg_messages exists.,
     # ]
     def close_for_seal(self, program, *, by, now=None, tx=None) -> list[str]:
         ts = float(self.clock()) if now is None else float(now)
+        has_rulings = _has_table(self.store, "desk_rulings")
+        has_msg = _has_table(self.store, "msg_messages")
 
         def _seal(cur_tx: Tx) -> list[str]:
+            withdrawing = self.mail is not None and "msg" in cur_tx.modules
+            superseding = has_rulings and "desk" in cur_tx.modules and (withdrawing or not has_msg)
+
+            def _bound_rows(where: str, args: tuple) -> list:
+                if not has_rulings:
+                    return []
+                return cur_tx.execute(
+                    "SELECT ruling_id, outcome, delivery_state FROM desk_rulings WHERE " + where
+                    + " AND outcome IN ('settled','going-ahead','decided','returned') ORDER BY ruling_id",
+                    args).fetchall()
+
+            def _withdraw(did: str | None, rows: Sequence) -> None:
+                if not withdrawing:
+                    return
+                clauses: list[str] = []
+                args: list[str] = []
+                if did is not None:
+                    clauses.append("(about = ? AND kind = 'ruling')")
+                    args.append(did)
+                for row in rows:
+                    clauses.append("key = ?")
+                    args.append(f"desk:ruling:{row['ruling_id']}")
+                    clauses.append("about = ?")
+                    args.append(row["ruling_id"])
+                if not clauses:
+                    return
+                for item in cur_tx.execute(
+                        "SELECT id FROM msg_messages WHERE state IN ('pending','held') AND ("
+                        + " OR ".join(clauses) + ") ORDER BY id", tuple(args)).fetchall():
+                    self.mail.withdraw(int(item["id"]), by=by,
+                                       why=f"decision {did or rows[0]['ruling_id']} closed (program_sealed)",
+                                       auto=True, tx=cur_tx, mirror_desk=False)
+
+            def _supersede(rows: Sequence) -> None:
+                if not superseding:
+                    return
+                for row in rows:
+                    if row["delivery_state"] not in ("pending", "claimed", "failed", "held"):
+                        continue
+                    changed = cur_tx.execute(
+                        "UPDATE desk_rulings SET delivery_state = 'superseded' WHERE ruling_id = ? AND "
+                        "delivery_state IN ('pending','claimed','failed','held')",
+                        (row["ruling_id"],)).rowcount
+                    if changed:
+                        from ..desk.store import _advance_ruling_tx
+                        _advance_ruling_tx(cur_tx, row["ruling_id"], round(ts * 1000))
+
             rows = cur_tx.execute(
                 "SELECT id, program FROM dk_decisions WHERE program = ? AND state IN ('open', 'applied') "
                 "ORDER BY seq", (program,)).fetchall()
             closed: list[str] = []
             for row in rows:
+                did = row["id"]
                 cur_tx.execute(
                     "UPDATE dk_decisions SET state = 'closed', closing = 'program_sealed', closed_at = ?, "
-                    "version = version + 1 WHERE id = ?", (ts, row["id"]))
-                if self.mail is not None and "msg" in cur_tx.modules:
-                    for item in cur_tx.execute(
-                            "SELECT id FROM msg_messages WHERE about = ? AND kind = 'ruling' AND state = 'pending'",
-                            (row["id"],)).fetchall():
-                        self.mail.withdraw(int(item["id"]), by=by,
-                                           why=f"decision {row['id']} closed (program_sealed)", auto=True, tx=cur_tx)
-                cur_tx.event("decision.closed", at=ts, program=program, subject=row["id"], module="dk",
+                    "version = version + 1 WHERE id = ?", (ts, did))
+                bound = _bound_rows("decision_id = ?", (did,))
+                _withdraw(did, bound)
+                _supersede(bound)
+                cur_tx.event("decision.closed", at=ts, program=program, subject=did, module="dk",
                              closing="program_sealed")
-                closed.append(row["id"])
+                closed.append(did)
+            legacy = _bound_rows("decision_id IS NULL AND program_ap = ?", (program,))
+            _withdraw(None, legacy)
+            _supersede(legacy)
             return closed
 
         if tx is not None:
             return _seal(tx)
-        if self.mail is not None:
-            with self.store.write(("dk", "msg")) as cur_tx:
-                return _seal(cur_tx)
-        with self.store.write("dk") as cur_tx:
+        if self.mail is not None and has_rulings:
+            scope = self.store.write(("dk", "desk", "msg"))
+        elif self.mail is not None:
+            scope = self.store.write(("dk", "msg"))
+        elif has_rulings and not has_msg:
+            scope = self.store.write(("dk", "desk"))
+        else:
+            scope = self.store.write("dk")
+        with scope as cur_tx:
             return _seal(cur_tx)
 
     # ------------------------------------------------------------------ desk hooks

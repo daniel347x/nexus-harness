@@ -255,10 +255,25 @@ def message_key(delivery_key: str) -> str:
 
 
 # @beacon[
+#   id=engine-desk@_ruling_id_from_mail,
+#   slice_labels=opc-desk-delivery,opc-desk-rulings,opc-engine,
+#   kind=ast,
+#   comment=The one Mail-to-Desk ruling identity: a DR-… about is the ruling id; a W3-A D-n carrier is resolved through its desk:ruling:<DR-…> key; any other message names no ruling.,
+# ]
+def _ruling_id_from_mail(about: str | None, key: str | None) -> str | None:
+    """The Desk ruling a Mail row settles, for both a legacy ``DR-…`` about and a W3-A ``D-n`` carrier key."""
+    if isinstance(about, str) and about.startswith("DR-"):
+        return about
+    if isinstance(key, str) and key.startswith("desk:ruling:"):
+        return key.removeprefix("desk:ruling:")
+    return None
+
+
+# @beacon[
 #   id=engine-desk@delivery_valid,
 #   slice_labels=opc-desk-delivery,opc-desk-rulings,opc-engine,
 #   kind=ast,
-#   comment=The closed three-kind Desk identity partition, read inside a caller's transaction: a run:<id> needs a finished run and a card or shown ruling still live; a DR-… needs an active Manager pass-up, or an active-or-confirmed settled, going-ahead, decided or returned ruling; every other string, and every missing row, is False.,
+#   comment=The closed three-kind Desk delivery-validity check, read inside a caller's transaction through the one Mail-to-Desk ruling identifier: a run:<id> needs a finished run and a card or shown ruling still live; a DR-… needs an active Manager pass-up, or an active-or-confirmed settled, going-ahead, decided or returned ruling; every other string, and every missing row, is False.,
 # ]
 def delivery_valid(tx, about: str) -> bool:
     """Whether a Desk ``about`` identity still admits delivery, in exactly three kinds."""
@@ -267,8 +282,9 @@ def delivery_valid(tx, about: str) -> bool:
         if not tx.execute("SELECT 1 FROM desk_runs WHERE run_id=? AND state='finished'", (run_id,)).fetchone():
             return False
         return tx.execute(CARDS_OR_SHOWN_SQL, (run_id,)).fetchone() is not None
-    if isinstance(about, str) and about.startswith("DR-"):
-        row = tx.execute("SELECT outcome, state FROM desk_rulings WHERE ruling_id=?", (about,)).fetchone()
+    ruling_id = _ruling_id_from_mail(about, None)
+    if ruling_id is not None:
+        row = tx.execute("SELECT outcome, state FROM desk_rulings WHERE ruling_id=?", (ruling_id,)).fetchone()
         if row is None:
             return False
         if row["outcome"] == "to-manager":
@@ -333,21 +349,23 @@ def _advance_ruling_tx(tx, ruling_id: str, at: int) -> None:
 #   id=engine-desk@mirror_mail,
 #   slice_labels=opc-desk-delivery,opc-desk-rulings,opc-engine,
 #   kind=ast,
-#   comment=The Desk's half of one Mail settlement, run inside Mail's own (msg, desk) transaction: a ruling row takes the projected Mail state, its witness advances in milliseconds converted from the settlement's seconds (settled_at, else delivered_at, else updated_at), and a card notice or any non-Desk message is a clean no-op.,
+#   comment=The Desk's half of one Mail settlement, run inside Mail's own declared transaction: the message's ruling — a DR-… about or a W3-A D-n carrier's desk:ruling:<DR-…> key — takes the projected Mail state, its witness advances in milliseconds converted from the settlement's seconds (settled_at, else delivered_at, else updated_at), and a card notice or any non-Desk message is a clean no-op.,
 # ]
 def mirror_mail(tx, message: Mapping[str, Any], attempt: Mapping[str, Any] | None = None) -> None:
     """Mirror one settled ruling message onto desk_rulings inside the settlement's own transaction."""
-    about = message.get("about")
-    if not (isinstance(about, str) and about.startswith("DR-")):
+    ruling_id = _ruling_id_from_mail(message.get("about"), message.get("key"))
+    if ruling_id is None:
         return
-    if tx.execute("SELECT 1 FROM desk_rulings WHERE ruling_id=?", (about,)).fetchone() is None:
+    if tx.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='desk_rulings'").fetchone() is None:
+        return
+    if tx.execute("SELECT 1 FROM desk_rulings WHERE ruling_id=?", (ruling_id,)).fetchone() is None:
         return
     projected = project_delivery_state(message, attempt)
     stamp = (message.get("settled_at") or message.get("delivered_at") or message.get("updated_at")
              or time.time())
     at_ms = round(float(stamp) * 1000)
-    tx.execute("UPDATE desk_rulings SET delivery_state=? WHERE ruling_id=?", (projected, about))
-    _advance_ruling_tx(tx, about, at_ms)
+    tx.execute("UPDATE desk_rulings SET delivery_state=? WHERE ruling_id=?", (projected, ruling_id))
+    _advance_ruling_tx(tx, ruling_id, at_ms)
 
 
 def _attempt_receipt(attempt: Mapping[str, Any] | None) -> str | None:
@@ -447,7 +465,7 @@ def ruling_to_dict(row, bodies, notes, evidence, fates, delivery) -> dict:
 #   id=engine-desk@Desk,
 #   slice_labels=opc-desk-rulings,opc-engine,opc-memory,opc-data-map,
 #   kind=ast,
-#   comment=One Desk facade over module desk in the shared store: indexed parent reads and batched hydration inside one read_snapshot that also projects each ruling's Mail delivery — its one msg_messages row and that message's latest msg_attempts receipt — into sent.to/label/at/state/receipt, with zero SQL against any retired delivery table; durable offer transfer before atomic issuance or finish; existing-item retries before gates; caller-attested fate precedence and three-kind delivery supersession linearized against Door intent. A delivering ruling or a card notice requires a live Mail authority before any write and then commits its Desk rows and its one outbox message in a single (desk, msg) transaction, composed with the allocated ruling id inside that transaction when a caller supplies a builder, so no ruling exists without its message and no message without its ruling, and a caller voice label the run did not name is kept in the ruling's own sent metadata; run-state updates can be held monotonic to their current state; all-card reads exclude wiped cards. Finish is idempotent for an already-finished run (no offer check, gate or run rewrite) and its notice is idempotent by Mail key, never a second row; explicit legacy resolution can clear standing alerts through an injected hook after commit. Appends nonce-chained sequence witnesses for source changes, never for passive reconciliation and never prunes them. W3-A P3 binds accepted run items and new rulings to their Docket decisions inside the same literal write set (desk+dk, plus msg when a Mail is wired): an instructing ruling's Mail body carries the docket revision header, a fenced revision and superseded pending instructions are withdrawn and the docket's supersedes notice sent in that transaction, a card's decider is updated, and record_fate runs on a caller's outer dk+desk+msg transaction without narrowing it while mirroring direct fates through docket.on_desk_fate. Since the D-4 cutover the live Desk commands run on this module (`oc_desk.cmd_run`/`cmd_rule`/`cmd_finish`/`cmd_fate`/`cmd_mode`/`cmd_explain`, the card and history readers), and `cmd_sweep` reconciles offers without touching a delivery.,
+#   comment=One Desk facade over module desk in the shared store: indexed parent reads and batched hydration inside one read_snapshot that also projects each ruling's Mail delivery — its one msg_messages row and that message's latest msg_attempts receipt — into sent.to/label/at/state/receipt, with zero SQL against any retired delivery table; durable offer transfer before atomic issuance or finish; existing-item retries before gates; caller-attested fate precedence and three-kind delivery supersession linearized against Door intent, where any delivery-invalidating fate (overrule, close, wipe) supersedes the ruling's own projection and withdraws EVERY pending or held Mail row carrying the ruling — its desk:ruling key, a DR-… about, or a Desk-sent W3-A carrier addressed to its decision — inside a (desk,msg) write even when no docket or decision is attached, while a pending Manager/Dan instruction for that decision is never withdrawn by a card's fate. A delivering ruling or a card notice requires a live Mail authority before any write and then commits its Desk rows and its one outbox message in a single (desk, msg) transaction, composed with the allocated ruling id inside that transaction when a caller supplies a builder, so no ruling exists without its message and no message without its ruling, and a caller voice label the run did not name is kept in the ruling's own sent metadata; the Desk-built Mail carries mirror_mail, so a withdraw, settlement or seal converges desk_rulings.delivery_state in the same transaction; run-state updates can be held monotonic to their current state; all-card reads exclude wiped cards. Finish is idempotent for an already-finished run (no offer check, gate or run rewrite) and its notice is idempotent by Mail key, never a second row; explicit legacy resolution can clear standing alerts through an injected hook after commit. Appends nonce-chained sequence witnesses for source changes, never for passive reconciliation and never prunes them. W3-A P3 binds accepted run items and new rulings to their Docket decisions inside the same literal write set (desk+dk, plus msg when a Mail is wired): an instructing ruling's Mail body carries the docket revision header, a fenced revision and superseded pending instructions are withdrawn and the docket's supersedes notice sent in that transaction, a card's decider is updated, and record_fate runs on a caller's outer dk+desk+msg transaction without narrowing it while mirroring direct fates through docket.on_desk_fate. Since the D-4 cutover the live Desk commands run on this module (`oc_desk.cmd_run`/`cmd_rule`/`cmd_finish`/`cmd_fate`/`cmd_mode`/`cmd_explain`, the card and history readers), and `cmd_sweep` reconciles offers without touching a delivery.,
 # ]
 class Desk:
     """Normalized Desk state. Reads return legacy ruling dictionaries; raw delivery rows retain SQL column names."""
@@ -458,11 +476,11 @@ class Desk:
         ensure(store)
 
     def _mail(self):
-        """The Mail this Desk writes through: the injected one, else the store's own, built on first use."""
+        """The Mail this Desk writes through: the injected one, else the store's own Desk-mirrored Mail on first use."""
         if self.mail is None:
             from ..msg import Mail
             from ..seats import Seats
-            self.mail = Mail(self.store, Seats(self.store))
+            self.mail = Mail(self.store, Seats(self.store), desk_mirror=mirror_mail)
         return self.mail
 
     @classmethod
@@ -981,6 +999,10 @@ class Desk:
                 with self.store.write(("desk", "dk", "msg")) as inner:
                     yield inner
                 return
+            if active_mail is not None:
+                with self.store.write(("desk", "msg")) as inner:
+                    yield inner
+                return
             if docket is not None:
                 with self.store.write(("desk", "dk")) as inner:
                     yield inner
@@ -994,6 +1016,8 @@ class Desk:
                 raise ValueError(f"ruling not found: {ruling_id}")
             if actor_kind == "desk" and row["authority_actor"] in ("manager", "dan", "legacy_fate"):
                 raise PermissionError("the Desk cannot override a Manager, Dan or legacy fate")
+            if actor_kind == "manager" and row["authority_actor"] == "dan":
+                raise PermissionError("the Manager cannot override a Dan ruling")
             fate_seq = cur_tx.execute("SELECT COALESCE(MAX(fate_seq),0)+1 FROM desk_ruling_fates WHERE ruling_id=?",
                                       (ruling_id,)).fetchone()[0]
             _insert(cur_tx, "desk_ruling_fates", dict(ruling_id=ruling_id, fate_seq=fate_seq, command=command,
@@ -1001,20 +1025,24 @@ class Desk:
             cur_tx.execute("UPDATE desk_rulings SET state=?, authority_rev=authority_rev+1, authority_actor=? WHERE ruling_id=?",
                        (new_state, actor_kind, ruling_id))
             if not delivery_valid(cur_tx, ruling_id):
-                # The fate invalidated this ruling's delivery; Mail.step's own desk_valid gate withdraws its pending
-                # Mail row, so the Desk writes only its own delivery_state here.
+                # The fate invalidated this ruling's delivery: supersede its own projection and withdraw EVERY pending or
+                # held Mail row that still carries the ruling, whether or not a docket or decision is attached.
                 cur_tx.execute("UPDATE desk_rulings SET delivery_state='superseded' WHERE ruling_id=?"
                            " AND delivery_state IN ('pending','claimed','failed','held')", (ruling_id,))
+                if active_mail is not None and "msg" in cur_tx.modules:
+                    # Clause 3 catches only a Desk-sent W3-A carrier addressed to the decision; a Manager/Dan
+                    # instruction pending for that decision is another authority's delivery and is never withdrawn here.
+                    for pending in cur_tx.execute(
+                            "SELECT id FROM msg_messages WHERE state IN ('pending','held') AND ("
+                            " key = 'desk:' || ? OR about = ?"
+                            " OR (? IS NOT NULL AND about = ? AND kind = 'ruling' AND sender = 'desk'))",
+                            (row["delivery_key"], ruling_id, row["decision_id"], row["decision_id"])).fetchall():
+                        active_mail.withdraw(int(pending["id"]), by=actor_kind,
+                                             why=f"ruling {ruling_id} {command}", auto=True, tx=cur_tx,
+                                             mirror_desk=False)
             if docket is not None and row["decision_id"] is not None:
                 docket.on_desk_fate(cur_tx, row["decision_id"], ruling_id=ruling_id, command=command,
                                     new_state=new_state, actor_kind=actor_kind, now=at / 1000.0)
-                if (command == "overrule" and active_mail is not None and "msg" in cur_tx.modules
-                        and row["delivery_key"]):
-                    for pending in cur_tx.execute(
-                            "SELECT id FROM msg_messages WHERE key=? AND state='pending'",
-                            ("desk:" + row["delivery_key"],)).fetchall():
-                        active_mail.withdraw(int(pending["id"]), by=actor_kind or "desk",
-                                             why=f"ruling {ruling_id} overruled", auto=True, tx=cur_tx)
             self._advance_ruling(cur_tx, ruling_id, at)
             with self.store.read_snapshot() as snap:
                 return self._hydrate(snap, snap.read(BY_ID_SQL, (ruling_id,)))[0]

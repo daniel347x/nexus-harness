@@ -184,12 +184,12 @@ def session_number(args: argparse.Namespace) -> str:
 #   role=quiescence,
 #   slice_labels=opc-basic,opc-engine,opc-room-api,
 #   kind=ast,
-#   comment=Seal quiescence through canonical fresh Room acquisition (room.program + room.session for every member and explicit registry row on a worker thread, preserving typed coverage, linked-index staleness, History unread notes and known-done recorded-watch waiting): busy members block with Claude host reasons; unknown session state, silent sources, or an uncurrent linked index block as "cannot verify / not sealing blind".,
+#   comment=Seal quiescence through canonical fresh Room program and session reads on a worker thread, preserving typed coverage, linked-index staleness and History unread notes. Meta already projects watched work as a live phase, so no private watch overlay is read. Busy members block with host reasons; unknown evidence stays an explicit refusal to infer quiet.,
 # ]
 def quiescence(rows: list[dict], program: str, *, meta=None) -> tuple[bool, list[str], list[str]]:
     """→ (clear, notes, blockers). Acquire fresh canonical program members and session state through Room on a worker
     thread (safe inside a running caller event loop), preserving ``quiet_verdict``'s public view/said shape, typed
-    coverage, linked-index check, History lower-bound note and known-done recorded-watch waiting."""
+    coverage, linked-index check and History lower-bound note without a private watch overlay."""
     from concurrent.futures import ThreadPoolExecutor
     from types import SimpleNamespace
     import oc_meta
@@ -238,8 +238,6 @@ def quiescence(rows: list[dict], program: str, *, meta=None) -> tuple[bool, list
                     phase = data.get("phase")
                     if phase in LIVE_PHASES:
                         state_val = "busy"
-                    elif phase == "done" and oc_meta._room_watch_wait(room, data):
-                        state_val = "waiting"
                     else:
                         state_val = "idle"
                 said[sid] = SimpleNamespace(id=sid, backend=backend, role=role, state=SimpleNamespace(value=state_val))
@@ -1198,15 +1196,17 @@ async def finish_existing(wf, args, reply, core, root, parsed, seal, line, in_fo
 
 
 def _open_prog_records(store):
-    """The program records one seal writes through: schemas ensured, the live Mail, the W3-A Docket and the roles.
+    """The program records one seal writes through: schemas ensured, the live Desk-mirrored Mail, the W3-A Docket and
+    the roles.
 
     ``engine.dk`` is W3-A's package; when it is not joined this raises and the caller turns that into its existing
     transient refusal, never a seal that silently leaves an open Docket decision behind."""
     import engine.prog as prog
+    from engine.desk import mirror_mail
     from engine.dk import Docket
     from engine.msg import Mail
     from engine.seats import load as load_roles, tenures
-    mail = Mail(store)
+    mail = Mail(store, desk_mirror=mirror_mail)
     prog.ensure(store)
     Mail.ensure(store)
     tenures.ensure(store)
