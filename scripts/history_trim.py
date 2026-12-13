@@ -1478,10 +1478,10 @@ def _state_handles(texts):
 #   id=opc-history@_relay_named,
 #   slice_labels=opc-history,
 #   kind=ast,
-#   comment=Read every migrated relay series and its legs through Room; retain each current session_id and every decoded own_sessions entry because a BACK resumes its leg. Recheck fresh without a JSON scan or cache and propagate unreadable or unmigrated state so trimming stays held; always close the Room store.,
+#   comment=Read every migrated relay series through Room, unioning leg sessions and own_sessions, piece-check sessions and attempts, audit sessions, and retained first-input sessions so resumable actors stay protected. Recheck fresh without a JSON scan or cache; refused or unmigrated reads propagate instead of returning a partial set, and the Room store always closes.,
 # ]
 def _relay_named(cache=None):
-    """Read migrated relay leg references afresh; the former cache argument is unused."""
+    """Read migrated leg, piece-check, audit and first-input sessions afresh; the cache argument is unused."""
     from engine.room import Room
     room = Room.open()
     try:
@@ -1496,9 +1496,20 @@ def _relay_named(cache=None):
             if _page_refused(legs):
                 raise RuntimeError(f"Relay legs could not be read: {legs['error']}")
             for leg in legs['data']['items']:
-                if leg.get('session_id'):
-                    names.add(leg['session_id'])
-                names.update(leg['own_sessions'])
+                names.update(sid for sid in (leg.get('session_id'), leg.get('first_input_session')) if sid)
+                names.update(sid for sid in leg['own_sessions'] if sid)
+            checks = room.relay_piece_checks(row['series_ap'])
+            if _page_refused(checks):
+                raise RuntimeError(f"Relay piece checks could not be read: {checks['error']}")
+            for check in checks['data']['items']:
+                names.update(sid for sid in (check.get('session_id'), check.get('landed_session_id')) if sid)
+                names.update(attempt['session'] for attempt in check.get('attempts') or ()
+                             if attempt.get('session'))
+            audits = room.relay_audit(row['series_ap'])
+            if _page_refused(audits):
+                raise RuntimeError(f"Relay audits could not be read: {audits['error']}")
+            for audit in audits['data']['items']:
+                names.update(sid for sid in (audit.get('session_id'), audit.get('first_input_session')) if sid)
         return names
     finally:
         room.store.close()

@@ -505,12 +505,51 @@ def test_relay_named_requires_migration_even_for_an_empty_store(relay_room):
         REAL_RELAY_NAMED({'obsolete': 'ses_not_authoritative'})
 
 
-@pytest.mark.parametrize('method', ['relay_series', 'relay_legs'])
+@pytest.mark.parametrize('source', [
+    'leg first input', 'piece-check session', 'piece-check landed session',
+    'piece-check attempts', 'audit session', 'audit first input',
+])
+def test_relay_named_protects_retained_and_non_leg_sessions(relay_room, source):
+    """Each migrated field protects its session without relying on a leg's adopted-session list."""
+    from engine.room import Room
+    store, writer, _opened = relay_room
+    series = '[ap:SER001]'
+    writer.create_series(series, program_ap='[ap:PROG01]', standing_prompt_ap='[ap:PROMPT]',
+                         standing_prompt_sha256='a' * 64, worktree_path='/fixture/worktree',
+                         pieces=[{'id': 'P1', 'risk': 'low', 'route': None}])
+    writer.open_leg(series, leg_num=1, role='implementer', socket_ap='[ap:SOCK01]', status='prepared')
+    sid = 'agy-11111111-2222-4333-8444-555555555555'
+    expected = {sid}
+    if source == 'leg first input':
+        writer.update_leg(series, 1, first_input_session=sid, first_input_retained=True)
+    elif source.startswith('piece-check'):
+        writer.open_piece_check(series, check_id='check-1', piece_id='P1', leg_num=1)
+        if source == 'piece-check attempts':
+            previous = 'cc-22222222-2222-4333-8444-555555555555'
+            writer.update_piece_check(series, 'check-1', attempts=[
+                {}, {'session': None}, {'session': ''}, {'session': sid}, {'session': previous}])
+            expected.add(previous)
+        else:
+            field = 'landed_session_id' if source == 'piece-check landed session' else 'session_id'
+            writer.update_piece_check(series, 'check-1', **{field: sid})
+    else:
+        writer.open_audit(series, audit_id='audit-1', role='finder', socket_ap='[ap:AUD001]')
+        field = 'first_input_session' if source == 'audit first input' else 'session_id'
+        writer.update_audit_slot(series, 'audit-1', **{field: sid})
+    # A crash-retained first input, checker or auditor may have no adopted leg session.
+    leg = Room.over(store).relay_legs(series)['data']['items'][0]
+    assert leg['session_id'] is None and leg['own_sessions'] == []
+    assert REAL_RELAY_NAMED() == expected
+
+
+@pytest.mark.parametrize('method', ['relay_series', 'relay_legs', 'relay_piece_checks', 'relay_audit'])
 def test_relay_named_unreadable_room_answers_are_not_empty_sets(relay_room, monkeypatch, method):
     from engine.room import Room
     _store, writer, _opened = relay_room
     writer.create_series('[ap:SER001]', program_ap='[ap:PROG01]', standing_prompt_ap='[ap:PROMPT]',
                          standing_prompt_sha256='a' * 64, worktree_path='/fixture/worktree')
+    writer.open_leg('[ap:SER001]', leg_num=1, role='implementer', socket_ap='[ap:SOCK01]',
+                    session_id='ses_partial', agent='fixture')
     monkeypatch.setattr(Room, method, lambda *a, **kw: {
         'ok': True, 'error': {'code': 'unknown_coverage', 'message': 'unreadable fixture store'}})
     with pytest.raises(RuntimeError, match='unreadable fixture store'):
