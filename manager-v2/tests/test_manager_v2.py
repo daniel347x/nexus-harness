@@ -2471,13 +2471,95 @@ def test_reply_click_uses_core_wire_key_in_both_shells(tmp_path: Path, monkeypat
         const reply = ctx.opcReply.reply(turn.item_key);
         eq(reply.key, turn.item_key, 'exact core key reaches composer');
         eq(reply.turn.session, turn.item_key.slice(5, turn.item_key.lastIndexOf('@')), 'source conversation is preserved');
-        eq(reply.ref.backend, ctx.v2SessionBackend(turn.session_id), 'source backend is preserved');
-        eq(reply.ref.id || reply.ref.uuid, turn.session_id.replace(/^(cc-|agy-)/, ''), 'source reference is preserved');
+        eq(reply.ref, null, 'no browser-made object is passed as an opaque reader reference');
+        const contextRequests = [], fetchContext = ctx.fetch;
+        ctx.fetch = (...args) => { contextRequests.push(String(args[0])); return fetchContext(...args); };
+        const context = await ctx.opcNoteEditor.engine.noteConversation(
+          {context:{item:turn.item_key, ref:reply.ref, whole:true}},
+          {historyMode:'whole', budgetKb:50}, new AbortController().signal);
+        ok(context.history, 'the existing context client reads surrounding history');
+        const query = new URL(contextRequests.find(url => url.includes('/api/item-stars/note-context')), 'http://fixture').searchParams;
+        eq(query.get('key'), turn.item_key, 'the context request preserves the exact core item key');
+        eq(query.has('ref'), false, 'the context request omits a missing hint instead of encoding an object');
         ctx.opcReply.close();
       }
     }
     """
     _run_node_js(body)
+
+
+def test_reply_unstarred_context_uses_existing_reader_without_ref_hint():
+    """The real context methods and item reader resolve canonical unstarred keys without a new ref codec."""
+    import ast
+    from types import SimpleNamespace
+    from urllib.parse import urlencode
+
+    pane = V2_DIR.parent / "transcription-pane"
+    if str(pane) not in sys.path:
+        sys.path.insert(0, str(pane))
+    import item_keys
+    import item_stars
+    import note_context
+    from claude_reader import ReaderError
+
+    # Compile only the two actual route methods: no server boot, live stores, credentials, or providers.
+    source = ast.parse((pane / "server.py").read_text(encoding="utf-8"))
+    handler = next(n for n in source.body if isinstance(n, ast.ClassDef) and n.name == "Handler")
+    methods = [n for n in handler.body if isinstance(n, ast.FunctionDef)
+               and n.name in ("_item_capture", "_item_note_context")]
+    assert len(methods) == 2
+    for method in methods:
+        method.decorator_list = []
+    route_class = ast.ClassDef(name="ReplyContextRoute", bases=[], keywords=[], body=methods, decorator_list=[])
+    module = ast.fix_missing_locations(ast.Module(body=[route_class], type_ignores=[]))
+    namespace = {
+        "parse_qs": __import__("urllib.parse", fromlist=["parse_qs"]).parse_qs,
+        "re": re, "item_keys": item_keys, "note_context": note_context,
+        "capture_item": item_stars.capture_item, "live_snapshot": item_stars.live_snapshot,
+        "CaptureError": item_stars.CaptureError, "ReaderError": ReaderError,
+        "HistoryRequestGone": type("HistoryRequestGone", (Exception,), {}),
+        "_claude_reader": None, "_opencode_conversation": None,
+    }
+    exec(compile(module, str(pane / "server.py"), "exec"), namespace)
+    route_type = namespace["ReplyContextRoute"]
+
+    for backend, sid, address in (
+        ("claude", "cc-11111111-1111-4111-8111-111111111111", ["opaque-session", "opaque-scope"]),
+        ("antigravity", "agy-22222222-2222-4222-8222-222222222222", ["opaque-session", "opaque-scope"]),
+        ("opencode", "ses_replyregression", ["ses_replyregression"]),
+    ):
+        key = v2reader.marks_bridge.addresses.to_wire(f"turn:{sid}@msg_reply")
+        rows = [
+            {"seq": 0, "kind": "user", "text": "Before the clicked message.", "calls": []},
+            {"seq": 1, "kind": "assistant", "text": "The clicked message.", "calls": [], "star": {"key": key}},
+            {"seq": 2, "kind": "user", "text": "After the clicked message.", "calls": []},
+        ]
+        reads = []
+
+        def read_page(got_backend, got_address, start=None, **kwargs):
+            reads.append((got_backend, got_address))
+            assert got_backend == backend and got_address == address
+            return {"events": rows, "fileEpoch": "fixture", "hasMore": False, "rowsAhead": False}
+
+        route = route_type()
+        route.server = SimpleNamespace()
+        route._item_live_reader = lambda got_key: (backend, address) if got_key == key else None
+        route._item_read_page = read_page
+        route._note_context_reply = lambda got_key, result: {"key": got_key, **result}
+        store = SimpleNamespace(get=lambda got_key: (None, None))
+        for whole_surroundings in (False, True):
+            query = {"key": key, "subject": "whole", "historyMode": "whole", "budgetBytes": 51200}
+            if whole_surroundings:
+                query["surroundings"] = "whole"
+            answer = route._item_note_context(store, urlencode(query))
+            assert "The clicked message." in answer["item"]
+            assert "Before the clicked message." in answer["history"]
+            assert "After the clicked message." in answer["after"]
+            assert not answer.get("unavailable")
+        assert reads and all(b == backend and a == address for b, a in reads)
+        with pytest.raises(ReaderError) as invalid:
+            route._item_note_context(store, urlencode({"key": key, "ref": "[object Object]"}))
+        assert invalid.value.code == 400
 
 
 def test_leg11_item2_c8_note_http_merge_displaced_retry_and_base_clear(tmp_path: Path):

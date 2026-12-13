@@ -258,8 +258,10 @@ class Route(unittest.TestCase):
 
     def test_a_turn_never_starred_is_read_through_its_ref_and_nothing_is_stored(self):
         import item_keys
+        import hub_fixture
+        hub_fixture.bind()
         key = self.conversation(40, 20)
-        self.assertEqual(self.request({'key': key})[0], 404)  # no star and no ref: as before
+        self.assertEqual((reply := self.request({'key': key}))[0], 200, reply)  # canonical keys need no ref hint
         ref = item_keys.make_ref('opencode', [SID], 20)
         code, data = self.request({'key': key, 'ref': ref, 'historyMode': 'whole', 'budgetBytes': 51200})
         self.assertEqual(code, 200, data)

@@ -1192,7 +1192,7 @@
     //   id=opc-pane@desktopV2Reply,
     //   slice_labels=opc-pane,opc-v2,opc-v2-conversation,
     //   kind=ast,
-    //   comment=Opens the existing desktop Reply composer with the API-supplied core item_key and the shared conversation callback's session identity; never rebuilds the core's wire mapping in the browser.,
+    //   comment=Opens the existing desktop Reply composer with the API-supplied core item_key and no browser-made reader reference. The context endpoint resolves that exact key through its existing item reader; shell-derived title and archived metadata are unchanged.,
     // ]
     function desktopV2Reply(turn, { sessionId } = {}) {
       const rv = replyView();
@@ -1200,10 +1200,8 @@
       const itemKey = turn.item_key;
       if (!itemKey) return false;
       const sid = sessionId;
-      const backend = v2SessionBackend(sid);
-      const refObj = backend === 'opencode' ? { backend, id: sid } : { backend, uuid: sid.replace(/^(?:cc-|agy-)/, '') };
       return rv.open({
-        star: { key: itemKey, ref: refObj },
+        star: { key: itemKey },
         archived: archived(state.session),
         who: turn.role === 'user' ? 'user' : 'assistant',
         speaker: turn.role === 'user' ? 'You' : 'Assistant',

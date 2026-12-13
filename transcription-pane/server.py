@@ -5040,10 +5040,10 @@ class Handler(BaseHTTPRequestHandler):
     #   id=opc-pane@Handler._item_capture,
     #   slice_labels=opc-pane,
     #   kind=ast,
-    #   comment=Reads one newly starred item through item_reader (capture_item adapts the Library body). The ref is a hint: an expired handle is relocated through the live reader, then History, before any failure. A call starred from a History row still takes the live snapshot while one exists, else the labelled preview. Its pages and a live Claude call's snapshot are command reads (_command_read), so a star that reached the server survives its page leaving.,
+    #   comment=Reads an item for star capture or unstarred Reply context through the existing item_reader. An optional ref is only a hint; without it the same live and History candidates are used. Optional ref decoding shares the existing ValueError conversion. Call snapshots and command-read ownership are unchanged.,
     # ]
     def _item_capture(self, key, ref, label):
-        """Read one starred item by its key. The ref only says where to look first."""
+        """Read one item by its key; an optional ref only says which existing reader to try first."""
         claude = getattr(self.server, 'claude_reader', _claude_reader)
         opencode = getattr(self.server, 'opencode_conversation', _opencode_conversation)
 
@@ -5065,16 +5065,19 @@ class Handler(BaseHTTPRequestHandler):
                     raise CaptureError(413, 'body-limit', str(error)) from error
                 raise
 
-        backend, address, _seq = item_keys.read_ref(ref)
-        session = item_keys.parse(key)[0]
-        candidates = []
-        live = self._item_live_reader(key)
-        if live and (live[0], tuple(live[1])) != (backend, tuple(address)):
-            candidates.append(live)
-        history = ('history', [session])
-        if (history[0], tuple(history[1])) != (backend, tuple(address)):
-            candidates.append(history)
         try:
+            hinted_reader = None
+            if ref is not None:
+                backend, address, _seq = item_keys.read_ref(ref)
+                hinted_reader = (backend, tuple(address))
+            session = item_keys.parse(key)[0]
+            candidates = []
+            live = self._item_live_reader(key)
+            if live and (live[0], tuple(live[1])) != hinted_reader:
+                candidates.append(live)
+            history = ('history', [session])
+            if (history[0], tuple(history[1])) != hinted_reader:
+                candidates.append(history)
             return capture_item(key, ref, self._item_read_page, read_snapshot, label=label, candidates=candidates)
         except ValueError as error:
             raise CaptureError(400, 'schema', str(error)) from error
@@ -5088,7 +5091,7 @@ class Handler(BaseHTTPRequestHandler):
     #   id=opc-pane@Handler._item_note_context,
     #   slice_labels=opc-pane,
     #   kind=ast,
-    #   comment=GET /api/item-stars/note-context: one read-only source for notes and Replies. A starred key uses its saved first copy; an unstarred ref uses _item_capture with relocation and no store write. Live first, else History. subject=whole keeps the message whole; surroundings=whole also reads the complete later prose for a Reply sent to the current Manager. The source is still the replied-in conversation. Session notes and ordinary item context keep their existing read modes.,
+    #   comment=GET /api/item-stars/note-context: one read-only source for notes and Replies. A starred key uses its saved first copy; an unstarred canonical key uses _item_capture with an optional ref hint and no store write. The existing live and History candidates, whole subject and surroundings modes, and replied-in conversation ownership are unchanged.,
     # ]
     def _item_note_context(self, store, query):
         """The noted item and its own conversation around it, or a noted session's whole conversation, cut for a note's
@@ -5111,7 +5114,7 @@ class Handler(BaseHTTPRequestHandler):
             if mode not in ('whole', 'budgeted') or not re.fullmatch(r'[0-9]{4,6}', budget) or not 5 * 1024 <= int(budget) <= 400 * 1024:
                 raise ValueError()
         except (ValueError, TypeError):
-            raise ReaderError(400, 'schema', 'note-context takes key (item:… or session:…), ref (an unstarred item), subject whole (a message uncut), historyMode whole|budgeted and budgetBytes 5–400 KiB; surroundings whole requires a whole item and whole history') from None
+            raise ReaderError(400, 'schema', 'note-context takes key (item:… or session:…), optional ref hint, subject whole (a message uncut), historyMode whole|budgeted and budgetBytes 5–400 KiB; surroundings whole requires a whole item and whole history') from None
         if session is not None:
             live = self._session_live_reader(session)
             candidates = ([live] if live else []) + [('history', [session])]
@@ -5123,10 +5126,8 @@ class Handler(BaseHTTPRequestHandler):
         entry, _ = store.get(key)
         if entry is not None:
             body = store.body(key)
-        elif ref is None:
-            raise ReaderError(404, 'missing', 'no saved item for that key')
         else:
-            # A turn that was never starred (a reply): read it fresh through its row's ref, as a star would, and store nothing.
+            # A never-starred Reply uses the same exact-key item reader, with no ref hint required and no store write.
             try:
                 entry, body = self._item_capture(key, ref, None)
             except CaptureError as error:
