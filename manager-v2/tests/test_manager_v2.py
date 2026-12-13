@@ -2395,6 +2395,91 @@ def test_leg11_item1_jump_to_turn_e2e_same_and_cross_session():
     _run_node_js(body)
 
 
+def test_reply_click_uses_core_wire_key_in_both_shells(tmp_path: Path, monkeypatch):
+    """Conversation and both rounds scopes pass the one core wire key into the real Reply composer."""
+    import marks_bridge
+
+    path = tmp_path / "reply.sqlite3"
+    conn = v2db.open_rw(path)
+    turns = []
+    for runtime, sid in (
+        ("claude", "cc-11111111-1111-4111-8111-111111111111"),
+        ("antigravity", "agy-22222222-2222-4222-8222-222222222222"),
+        ("opencode", "ses_replyregression"),
+    ):
+        v2db.upsert_session(conn, sid=sid, runtime=runtime, native_id=sid, title="Reply regression")
+        v2db.upsert_turn(conn, session_id=sid, role="assistant", ts=1793566300000,
+                         native_turn_id="msg_reply", text="This exact assistant message.")
+    conn.commit()
+    conn.close()
+    public_turn = v2reader._public_turn
+    serialized = []
+
+    def observed(turn):
+        serialized.append(turn.get("subject"))
+        return public_turn(turn)
+
+    monkeypatch.setattr(v2reader, "_public_turn", observed)
+    rdr = v2reader.V2Reader(path, engine_db_path=None)
+    try:
+        for sid in ("cc-11111111-1111-4111-8111-111111111111",
+                    "agy-22222222-2222-4222-8222-222222222222", "ses_replyregression"):
+            turn = rdr.get_turns(sid, after_seq=-1, rev=0)["turns"][0]
+            assert turn["item_key"] == marks_bridge.addresses.to_wire(turn["subject"])
+            turns.append({**turn, "session_id": sid})
+            before = len(serialized)
+            conv_round = rdr.get_rounds(session_id=sid)["items"][0]
+            assert len(serialized) > before
+            assert conv_round["item_key"] == turn["item_key"]
+        rdr.notify(set(), turn_items_snapshot={"available": True, "items": {
+            t["subject"]: {"session_id": t["session_id"], "starred": True} for t in turns
+        }})
+        before = len(serialized)
+        all_rounds = rdr.get_rounds(scope="all")["items"]
+        assert len(serialized) == before + len(turns)
+        assert {r["item_key"] for r in all_rounds} == {t["item_key"] for t in turns}
+        assert public_turn({"subject": None, "_raw_tools": ["private"]}) == {"subject": None, "item_key": None}
+    finally:
+        rdr.close()
+
+    body = "const replyTurns = " + json.dumps(turns) + r""";
+    const {page} = require(process.argv[2] + '/transcription-pane/tests/dictation-scopes-fixture.cjs');
+    const vm2 = require('node:vm'), fs2 = require('node:fs');
+    for (const [file, name, indent, sheet] of [
+      ['sessions.js', 'desktopV2Reply', '    ', false],
+      ['m.js', 'phoneV2Reply', '  ', true],
+    ]) {
+      const source = fs2.readFileSync(process.argv[2] + '/transcription-pane/static/' + file, 'utf8');
+      ok(!source.includes('v2SubjectToItemKey'), 'no browser copy of the core codec in ' + file);
+      const get = fn => {
+        const hit = source.match(new RegExp('function ' + fn + '\\([\\s\\S]*?\\n' + indent + '\\}'));
+        ok(hit, 'actual callback found: ' + fn); return hit[0];
+      };
+      for (const turn of replyTurns) {
+        const f = page(), ctx = f.ctx;
+        ctx.opcReply.configure({sheet});
+        ctx.state = {session:null, viewing:null, target:null};
+        ctx.replyView = () => ctx.opcReply;
+        ctx.archived = () => false;
+        ctx.v2SessionBackend = sid => sid.startsWith('ses_') ? 'opencode' : sid.startsWith('agy-') ? 'antigravity' : 'claude';
+        ctx.OC_SID = /^ses_/;
+        vm2.runInContext(get(name), ctx);
+        // Callback identity, not a potentially newer shell selection, belongs to this clicked message.
+        const clicked = {...turn}; delete clicked.session_id;
+        ok(ctx[name](clicked, {sessionId:turn.session_id}), name + ' opens the real composer');
+        ok(ctx.opcReply.isOpen(), name + ' opens a visible Reply view');
+        const reply = ctx.opcReply.reply(turn.item_key);
+        eq(reply.key, turn.item_key, 'exact core key reaches composer');
+        eq(reply.turn.session, turn.item_key.slice(5, turn.item_key.lastIndexOf('@')), 'source conversation is preserved');
+        eq(reply.ref.backend, ctx.v2SessionBackend(turn.session_id), 'source backend is preserved');
+        eq(reply.ref.id || reply.ref.uuid, turn.session_id.replace(/^(cc-|agy-)/, ''), 'source reference is preserved');
+        ctx.opcReply.close();
+      }
+    }
+    """
+    _run_node_js(body)
+
+
 def test_leg11_item2_c8_note_http_merge_displaced_retry_and_base_clear(tmp_path: Path):
     """Item 2 Python: C8 3-way merge, displaced keep-both, repeat saves never 409, empty clear with base preserves history."""
     scripts_dir = str(V2_DIR.parent / "scripts")

@@ -845,14 +845,6 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
     if (UUID.test(uid || '')) return (backendOf(rowOrId) === 'antigravity' ? 'agy-' : 'cc-')+uid.toLowerCase();
     return v2CanonicalId(rowOrId.sessionRef || rowOrId.id || null);
   }
-  function v2SubjectToItemKey(subject) {
-    if (typeof subject !== 'string' || !subject.startsWith('turn:')) return null;
-    const rest=subject.slice('turn:'.length);
-    if (rest.startsWith('ses_')) return 'opencode:'+rest;
-    if (rest.startsWith('agy-')) return 'antigravity:'+rest;
-    if (rest.startsWith('cc-')) return 'claude:'+rest;
-    return null;
-  }
   function activeV2SessionId() {
     if (state.viewing) return v2CanonicalId(state.viewing);
     if (state.target) return v2CanonicalId(state.target);
@@ -1495,12 +1487,12 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
   //   id=opc-pane@phoneV2EditNote,
   //   slice_labels=opc-pane,opc-v2,opc-v2-rounds,
   //   kind=ast,
-  //   comment=Bridges V2 Conversation and Rounds 📝/✎ clicks onto the phone's shared opcNoteEditor (preserving dictation, Refine, Refine-and-Save, and C8 base/merge/displaced semantics — omitting expected_version when base is supplied, sending action set on base clear, and surfacing merged/displaced via afterSave) persisting through v2MarksClient.postMark.,
+  //   comment=Bridges V2 Conversation and Rounds 📝/✎ clicks onto the phone's shared opcNoteEditor with the API-supplied core item_key (preserving dictation, Refine, Refine-and-Save, and C8 base/merge/displaced semantics — omitting expected_version when base is supplied, sending action set on base clear, and surfacing merged/displaced via afterSave) persisting through v2MarksClient.postMark.,
   // ]
   function phoneV2EditNote(item) {
     const editor=globalThis.opcNoteEditor;
     if (!editor || !item?.subject || !v2MarksClient) return false;
-    const itemKey=v2SubjectToItemKey(item.subject);
+    const itemKey=item.item_key;
     const existingNote=typeof item.note === 'string' ? item.note : '';
     const title='📝 Note · '+(item.role === 'user' ? 'You' : 'Assistant')+(item.session_name ? ' · '+item.session_name : '');
     const subtitle=item.session_name || item.session_id || item.subject;
@@ -1540,14 +1532,14 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
   //   id=opc-pane@phoneV2Reply,
   //   slice_labels=opc-pane,opc-v2,opc-v2-conversation,
   //   kind=ast,
-  //   comment=Bridges V2 Conversation ↩ turn reply clicks directly onto the phone's shared opcReply composer sheet.,
+  //   comment=Opens the existing phone Reply composer sheet with the API-supplied core item_key and the shared conversation callback's session identity; never rebuilds the core's wire mapping in the browser.,
   // ]
-  function phoneV2Reply(turn) {
+  function phoneV2Reply(turn, { sessionId } = {}) {
     const rv=globalThis.opcReply;
     if (!rv || !turn?.subject) return false;
-    const itemKey=v2SubjectToItemKey(turn.subject);
+    const itemKey=turn.item_key;
     if (!itemKey) return false;
-    const sid=turn.session_id || activeV2SessionId() || '';
+    const sid=sessionId;
     const backend=OC_SID.test(sid) ? 'opencode' : sid.startsWith('agy-') ? 'antigravity' : 'claude';
     const refObj=backend === 'opencode' ? {backend,id:sid} : {backend,uuid:sid.replace(/^(?:cc-|agy-)/,'')};
     return rv.open({
@@ -5123,7 +5115,7 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
     starred:phoneStarred,showItem:phoneShowItem,conversationKey,pillUnread,
     v2Direct:()=>({marks:v2MarksClient,conv:v2ConvCtrl,rounds:v2RoundsCtrl,programs:v2ProgramsCtrl}),
     // Pure rules for the targeted Node checks: backend identity, V2 manager mapping, and control evidence.
-    rules:{backendOf,mid,ocTarget,ocControlNote,ocControlSettled,ocPendingControl,ocTuneChange,noContext,createdMs,managerOrder,managerNames,viewerSession,recordedManager,managerChat,v2ManagerRow,v2CanonicalId,v2SubjectToItemKey,phoneDiagnosticReport}};
+    rules:{backendOf,mid,ocTarget,ocControlNote,ocControlSettled,ocPendingControl,ocTuneChange,noContext,createdMs,managerOrder,managerNames,viewerSession,recordedManager,managerChat,v2ManagerRow,v2CanonicalId,phoneDiagnosticReport}};
 })(document.currentScript?.conversationDependencies);
 document.currentScript?.conversationDependencies?.observe?.(phoneManager);
 // handle-links.js: a handle tapped here (Chat) opens in the View tab, its conversation turn the root.

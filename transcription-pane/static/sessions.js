@@ -1060,16 +1060,6 @@
       if (v2ConvCtrl) v2ConvCtrl.setSession(sid);
       if (v2RoundsCtrl) v2RoundsCtrl.setSession(sid);
     }
-    function v2SubjectToItemKey(subject) {
-      if (typeof subject !== 'string' || !subject.startsWith('turn:')) return null;
-      const rest = subject.slice(5), at = rest.indexOf('@');
-      if (at <= 0) return null;
-      const sid = rest.slice(0, at), msg = rest.slice(at + 1);
-      if (sid.startsWith('cc-')) return 'item:claude:' + sid + '@' + msg;
-      if (sid.startsWith('agy-')) return 'item:antigravity:' + sid + '@' + msg;
-      if (sid.startsWith('ses_')) return 'item:opencode:' + sid + '@' + msg;
-      return null;
-    }
     function v2SessionBackend(sid) {
       if (typeof sid !== 'string') return 'claude';
       if (sid.startsWith('ses_')) return 'opencode';
@@ -1154,7 +1144,7 @@
     function desktopV2EditNote(item) {
       const editor = noteEditor();
       if (!editor || !item?.subject || !v2MarksClient) return false;
-      const itemKey = v2SubjectToItemKey(item.subject);
+      const itemKey = item.item_key;
       const existingNote = typeof item.note === 'string' ? item.note : '';
       const title = '📝 Note · ' + (item.role === 'user' ? 'You' : 'Assistant') + (item.session_name ? ' · ' + item.session_name : '');
       const subtitle = item.session_name || item.session_id || item.subject;
@@ -1198,12 +1188,18 @@
     }
     function readAloudSettings() { try { return parentEditor?.opcRefineSettings?.() || null; } catch (_) { return null; } }
     function replyView() { try { return globalThis.parent !== globalThis && globalThis.parent?.opcReply?.open ? globalThis.parent.opcReply : null; } catch (_) { return null; } }
-    function desktopV2Reply(turn) {
+    // @beacon[
+    //   id=opc-pane@desktopV2Reply,
+    //   slice_labels=opc-pane,opc-v2,opc-v2-conversation,
+    //   kind=ast,
+    //   comment=Opens the existing desktop Reply composer with the API-supplied core item_key and the shared conversation callback's session identity; never rebuilds the core's wire mapping in the browser.,
+    // ]
+    function desktopV2Reply(turn, { sessionId } = {}) {
       const rv = replyView();
       if (!rv || !turn?.subject) return false;
-      const itemKey = v2SubjectToItemKey(turn.subject);
+      const itemKey = turn.item_key;
       if (!itemKey) return false;
-      const sid = turn.session_id || state.v2SelectedId || '';
+      const sid = sessionId;
       const backend = v2SessionBackend(sid);
       const refObj = backend === 'opencode' ? { backend, id: sid } : { backend, uuid: sid.replace(/^(?:cc-|agy-)/, '') };
       return rv.open({

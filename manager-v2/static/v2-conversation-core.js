@@ -435,7 +435,7 @@
   //   id=opc-v2@mountV2Conversation,
   //   slice_labels=opc-v2,opc-v2-conversation,
   //   kind=ast,
-  //   comment=Direct-mount shared V2 conversation controller: mounts scoped .v2-conv-mount into any host element, incrementally polls /api/v2/sessions/<id>/turns with keyed in-place DOM patching (patchTurnNode, reset_epoch convergence, programmaticScroll-guarded follow, beforePatch/afterPatch hooks, idempotent setSession + pollSeq), D1 Manager-only read dots and Mark all read with 10 s Undo, Room-backed Recent Managers dropdown, inline turn notes, shell callbacks, opc-glare scroll re-pinning, and calm HTTP 503 resilience.,
+  //   comment=Direct-mount shared V2 conversation controller: mounts scoped .v2-conv-mount into any host element, incrementally polls /api/v2/sessions/<id>/turns with keyed in-place DOM patching (patchTurnNode, reset_epoch convergence, programmaticScroll-guarded follow, beforePatch/afterPatch hooks, idempotent setSession + pollSeq), D1 Manager-only read dots and Mark all read with 10 s Undo, Room-backed Recent Managers dropdown, inline turn notes forwarding the API-supplied core item_key, shell callbacks, opc-glare scroll re-pinning, and calm HTTP 503 resilience.,
   // ]
   function mountV2Conversation(hostEl, options = {}) {
     if (!hostEl) throw new Error('mountV2Conversation requires a host element');
@@ -924,6 +924,7 @@
       if (typeof callbacks.onEditNote === 'function') {
         callbacks.onEditNote({
           subject: turn.subject,
+          item_key: turn.item_key,
           session_id: state.selectedId,
           session_name: state.selectedSession?.display_name || state.selectedSession?.title || state.selectedId,
           role: turn.role,

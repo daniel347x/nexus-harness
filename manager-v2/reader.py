@@ -166,8 +166,19 @@ def _row_to_turn(
     }
 
 
+# @beacon[
+#   id=opc-v2@_public_turn,
+#   slice_labels=opc-v2,opc-v2-reader,opc-v2-conversation,opc-v2-rounds,
+#   kind=ast,
+#   comment=Serializes conversation and rounds turns with item_key from the existing core addresses.to_wire codec, the one canonical subject-to-wire mapping; strips private native tool references without another lookup or browser-side codec.,
+# ]
 def _public_turn(turn: dict[str, Any]) -> dict[str, Any]:
-    return {k: v for k, v in turn.items() if k != "_raw_tools"}
+    """Expose the core's wire spelling of this turn for the shared Reply and note composer."""
+    subject = turn.get("subject")
+    return {
+        **{k: v for k, v in turn.items() if k != "_raw_tools"},
+        "item_key": marks_bridge.addresses.to_wire(subject) if subject else None,
+    }
 
 
 # @beacon[
@@ -1109,7 +1120,7 @@ class V2Reader:
     #   id=opc-v2@V2Reader.get_rounds,
     #   slice_labels=opc-v2,opc-v2-reader,opc-v2-rounds,
     #   kind=ast,
-    #   comment=Unified V2 Rounds and Starred projection: scope='all' lists Room starred, noted, and tagged turns with cleared-star metadata retention and Desk source stamps; scope='conversation' joins LRU turns with fresh Room session marks (no stale RAM resurrection), enforces D1 Manager-only read/unread eligibility, and annotates Desk-stamped turns.,
+    #   comment=Unified V2 Rounds and Starred projection: both scopes serialize through _public_turn for the core-owned item_key; scope='all' lists Room starred, noted, and tagged turns with cleared-star metadata retention and Desk source stamps; scope='conversation' joins LRU turns with fresh Room session marks (no stale RAM resurrection), enforces D1 Manager-only read/unread eligibility, and annotates Desk-stamped turns.,
     # ]
     def get_rounds(
         self,
@@ -1121,7 +1132,7 @@ class V2Reader:
         on_demand_session_marks: Callable[[str], dict[str, Any]] | None = None,
         on_demand_turn_items: Callable[[], dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
-        """Unified V2 Rounds + Starred view: scope='conversation' (all prose rounds + marks/notes) or scope='all' (Room starred/noted/tagged items)."""
+        """Unified conversation/all rounds, both serialized through _public_turn with the core's item_key."""
         turn_items_snap = self._ensure_turn_items_loaded(on_demand_turn_items)
         with self._cache_lock:
             ti_items: dict[str, dict[str, Any]] = dict(turn_items_snap.get("items") or {})
@@ -1215,7 +1226,7 @@ class V2Reader:
                 }
                 if desk_source is not None:
                     row_out["desk_source"] = desk_source
-                rows.append(row_out)
+                rows.append(_public_turn(row_out))
             rows.sort(key=lambda r: (-r["_sort_ts"], r["subject"]))
             for r in rows:
                 r.pop("_sort_ts", None)
@@ -1335,7 +1346,7 @@ class V2Reader:
             }
             if "[desk:DR-" in text or "From Desk-" in text:
                 item_out["desk_source"] = text[:8000]
-            items_out.append(item_out)
+            items_out.append(_public_turn(item_out))
 
         return {
             "ok": True,
