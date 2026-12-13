@@ -210,28 +210,41 @@ def transition(config: cap.Profile, key: str, state: str, receipt: dict) -> None
 
 
 def reconcile_dispatch(config: cap.Profile, key: str, dispatch: dict) -> int:
-    """Look for the pinned native receipt after a lost reply, without sending a second input."""
-    session, mid = dispatch["conversation"], dispatch["message_id"]
-    if dispatch["backend"] == "claude":
-        import oc_backend
-        host = oc_backend.connect(require_seats=False, wait=False)
-        receipt = host.call("receipt", execution_id=session, message_uuid=mid, wait=False)
-        if not receipt or receipt.get("status") in ("uncertain", "cancelled"):
-            return 1
-        detail = "Claude host retained the exact message receipt"
-    else:
-        from oc_common import confirm_prompt
-        state, detail = confirm_prompt(session, mid)
-        if state == "missing":
-            return 1
-    if number := dispatch.get("inbox_item"):
-        import oc_inbox_agent
-        item = (oc_inbox_agent.load().get("items") or {}).get(str(number))
-        if item and item.get("state") == "sending":
-            oc_inbox_agent.arrived(number, message_id=mid, conversation=session)
-    transition(config, key, "admitted", {**dispatch, "detail": detail})
-    print(f"Reconciled memory alert {key} by exact receipt {mid}.")
-    return 0
+    """Reconcile the exact Mail obligation; unknown/missing receipts remain sending without a native fallback."""
+    try:
+        if dispatch.get("backend") != "mail" or type(dispatch.get("mail_id")) is not int:
+            raise ValueError("memory alert requires a Mail dispatch with an integer mail_id")
+        msg = _mail_get(dispatch["mail_id"])
+        mid = int(dispatch["mail_id"])
+        if msg["state"] == "delivered":
+            transition(config, key, "admitted", {**dispatch, "mail_id": mid,
+                       "message_id": msg.get("native_message_id") or f"M-{mid}",
+                       "delivered_to": msg.get("delivered_to")})
+            return 0
+        if msg["state"] in ("withdrawn", "returned"):
+            transition(config, key, "pending", {"attempt_seq": int(dispatch.get("attempt_seq") or 1) + 1,
+                                               "why": msg.get("why") or msg["state"]})
+        elif msg["state"] not in ("pending", "delivering", "held", "uncertain"):
+            raise ValueError(f"unknown Mail state {msg['state']!r}")
+    except Exception as error:  # a retained obligation is re-read by the existing watcher, never resent on doubt
+        watch_log(f"Mail receipt unavailable for incident {key} ({type(error).__name__}: {error})")
+    return 1
+
+
+def _mail_get(message_id=None, *, key=None):
+    """Read Room by retained key before sending, or fail visibly on a missing committed id."""
+    from engine.room import Room
+    room = Room.open()
+    try:
+        answer = room.mail_get(message_id, key=key)
+    finally:
+        room.store.close()
+    error = answer.get("error") or {}
+    if key is not None and error.get("code") == "not_found":
+        return None
+    if error or not answer.get("ok"):
+        raise RuntimeError(f"Mail read failed: {error.get('code') or 'unreadable'}")
+    return answer["data"]
 
 def notice_text(key: str, at: float, record: dict, attribution: dict) -> str:
     stamp = datetime.fromtimestamp(at, timezone.utc).isoformat(timespec="seconds")
@@ -262,10 +275,10 @@ def notice_text(key: str, at: float, record: dict, attribution: dict) -> str:
 #   id=oc-memory-cap@deliver,
 #   slice_labels=opc-basic,opc-allocator-agent,
 #   kind=ast,
-#   comment=Deliver one retained OOM alert through the normal Manager on duty steer, inbox when covering. Durable dispatch and admission witnesses distinguish waiting, uncertain and accepted messages without blindly resending.,
+#   comment=Commit a retained OOM alert through the Manager or covering inbox with a persisted deterministic Mail key. Recover a lost dispatch by Room key lookup, return in-flight without admission and acknowledge only delivered; terminal failure rearms the existing watcher under the next attempt key, with no native receipt probe.,
 # ]
 async def deliver(config: cap.Profile, key: str) -> int:
-    """Use the same --manager --asks routing and admission hook as the daily archive."""
+    """Persist identity before Mail commit and let Room delivery evidence, not a sender hook, admit the alert."""
     import oc_managers
     import oc_steer
     from oc_archive_schedule import local_duty
@@ -278,6 +291,20 @@ async def deliver(config: cap.Profile, key: str) -> int:
         return 0
     if phase == "sending":
         return reconcile_dispatch(config, key, json.loads(dispatch))
+    retained = json.loads(dispatch) if dispatch else {}
+    seq = int(retained.get("attempt_seq") or 1)
+    mail_key = retained.get("mail_key") or f"memory-cap:{key}:{seq}"
+    retained.update(attempt_seq=seq, mail_key=mail_key)
+    transition(config, key, "pending", retained)
+    try:
+        prior = _mail_get(key=mail_key)
+    except Exception as error:
+        watch_log(f"Mail key unavailable for incident {key} ({type(error).__name__}: {error})")
+        return 1
+    if prior is not None:
+        info = {**retained, "backend": "mail", "mail_id": int(prior["id"]), "message_id": f"M-{prior['id']}"}
+        transition(config, key, "sending", info)
+        return reconcile_dispatch(config, key, info)
     record = json.loads(body)
     source = oc_managers.read_own(record["backend"], record["session"]) or {}
     metadata = source.get("metadata") or source.get("labels") or {}
@@ -288,9 +315,25 @@ async def deliver(config: cap.Profile, key: str) -> int:
     args.live_recipient_only = True
     args.automated_notice = True  # this outbox is already the record; do not capture into a program's socket
     args.deliver_wait = 2  # this is observation only; native queued input is retained
-    args.on_dispatch = lambda info: transition(config, key, "sending", info)
-    args.on_delivered = lambda info: transition(config, key, "admitted", info)
-    return await oc_steer.run_manager(args, notice_text(key, at, record, attribution), args.manager, who=who, state=state)
+    args.mail_key = mail_key
+
+    def committed(info):
+        if info.get("backend") != "mail" or type(info.get("mail_id")) is not int:
+            raise ValueError("memory alert requires a Mail dispatch")
+        transition(config, key, "sending", {**retained, **info})
+
+    args.on_dispatch = committed
+    code = await oc_steer.run_manager(args, notice_text(key, at, record, attribution), args.manager, who=who, state=state)
+    try:
+        prior = _mail_get(key=mail_key)
+        if prior is None:
+            raise RuntimeError(f"Mail commit missing (exit {code})")
+        info = {**retained, "backend": "mail", "mail_id": int(prior["id"]), "message_id": f"M-{prior['id']}"}
+        transition(config, key, "sending", info)
+    except Exception as error:
+        watch_log(f"Mail commit unavailable for incident {key} ({type(error).__name__}: {error})")
+        return 1
+    return reconcile_dispatch(config, key, info)
 
 
 def prune(config: cap.Profile) -> None:
@@ -575,7 +618,7 @@ def lab(root: Path):
 #   id=oc-memory-cap@test_notice,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Operator end-to-end probe in a separate disposable 1 GiB namespace. One bounded allocator triggers the same watcher and sends one clearly labelled test notice through the real Manager on duty route.,
+#   comment=Operator probe in a disposable namespace: trigger the existing OOM watcher and one labelled Mail notice, then observe Room admission for at most 30 seconds without resending. The watcher's once-mode child exit semantics remain unchanged.,
 # ]
 def test_notice(scratch: Path) -> int:
     """Use only when the Manager expects the live test item."""
@@ -588,14 +631,22 @@ def test_notice(scratch: Path) -> int:
             try:
                 route = ["/bin/bash", str(launcher()), "memory_cap", "--lab", str(spec), "--deliver"]
                 result = watch(config, route, once=True, test_worker=worker)
-                if result:
+                if result not in (0, 1):
                     return result
-                with closing(cap.connection(config)) as db:
-                    receipt = db.execute("SELECT receipt FROM notices WHERE state = 'admitted'").fetchone()
-                if receipt is None:
-                    raise RuntimeError("No exact native admission was recorded for the test notice")
-                print(f"Disposable test notice accepted: {receipt[0]}")
-                return 0
+                deadline = time.monotonic() + 30
+                while True:
+                    with closing(cap.connection(config)) as db:
+                        notice = db.execute("SELECT id, state, receipt FROM notices ORDER BY at DESC LIMIT 1").fetchone()
+                    if notice is None:
+                        raise RuntimeError("No Mail notice was recorded for the test")
+                    key, phase, raw = notice
+                    if phase == "admitted":
+                        print(f"Disposable test notice accepted: {raw}")
+                        return 0
+                    if phase != "sending" or time.monotonic() >= deadline:
+                        raise RuntimeError("The test notice has no delivered Mail receipt")
+                    reconcile_dispatch(config, key, json.loads(raw))
+                    time.sleep(0.25)
             finally:
                 worker.wait()
 

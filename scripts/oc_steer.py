@@ -946,24 +946,9 @@ def claude_send(host, eid: str, verdict: str, record: dict, message: str, *, cha
                              **({"budget": budget} if budget is not None else {}))
 
 
-def delivered_hook(manager: dict | None, conversation: str, message_id: str | None, detail: str) -> None:
-    """Tell the caller's on_delivered (a Manager-target context's, from code only: the inbox agent's log and its batch
-    reader) which conversation and message the send became; a hook failure is one printed line, never a resend."""
-    hook = (manager or {}).get("on_delivered")
-    if not hook:
-        return
-    try:
-        hook({"conversation": conversation, "message_id": message_id, "target": (manager or {}).get("target"),
-              "detail": detail})
-    except Exception as e:  # noqa: BLE001
-        print(f"⚠️  delivered, but its delivery hook failed ({type(e).__name__}: {str(e)[:160]}); not resent")
-
-
 def program_hooks(args: argparse.Namespace) -> dict | None:
-    """A program steer's own exact-receipt hooks, from code only (the inbox's relay of a primary's answer line:
-    oc_inbox_agent.relay_send sets ``on_dispatch`` and ``on_delivered``), in the shape dispatch_hook and delivered_hook
-    read a Manager target's context; None when neither is set, so a steer from the command line is unchanged."""
-    hooks = {k: getattr(args, k, None) for k in ("on_dispatch", "on_delivered")}
+    """The code-only pending Mail dispatch witness; delivery is read from Room, never a sender callback."""
+    hooks = {k: getattr(args, k, None) for k in ("on_dispatch",)}
     return hooks if any(hooks.values()) else None
 
 
@@ -1131,7 +1116,7 @@ async def _enqueue_target(args, sid, text, *, who, nnn, manager=None) -> int:
     return await _enqueue_mail(args, recipient=f"session:{sid}", text=message, who=who, nnn=nnn,
                                program=_program_handle(getattr(args, "program", None)),
                                on_dispatch=(manager or {}).get("on_dispatch"),
-                               on_delivered=(manager or {}).get("on_delivered"))
+                               )
 
 
 def _agy_describe(record: dict) -> str:
@@ -1558,15 +1543,19 @@ def _mail_identity(args, who: dict | None, nnn: str | None, *, allocator: bool =
 
 
 def _mail_open():
-    """Open the one engine store and its mailbox, ensuring the msg schema first."""
+    """Open the one store with Mail and Seats schemas and all three independent outcome mirrors."""
     from engine.store import Store
     from engine.msg import Mail
     from engine.seats import Seats
+    from engine.seats import queue as seats_queue, batch as seats_batch
+    from engine.desk import mirror_mail
     store = Store.open()
     try:
         Mail.ensure(store)
+        seats_queue.ensure(store)
         seats = Seats(store)
-        return store, Mail(store, seats)
+        return store, Mail(store, seats, desk_mirror=mirror_mail, return_mirror=seats_batch.on_mail_returned,
+                           seats_mirror=seats_queue.on_mail_settled)
     except BaseException:
         store.close()
         raise
@@ -1576,15 +1565,23 @@ def _mail_commit(store, mail, *, recipient: str, text: str, kind: str, when: str
                  about: str | None, repeats: int | None, key: str, identity: dict,
                  delegation_ap: str | None = None, resume_grant: str = "none", follow_up_ap: str | None = None,
                  wake_landed: bool = False, no_redirect: bool = False, records=(), on_dispatch=None,
-                 on_delivered=None, inbox_item: int | None = None, sender_session: str | None = None) -> dict:
-    """One Mail.send admission with its receipt and pending-only dispatch hook; admission never proves delivery."""
-    row = mail.send(key=key, kind=kind, sender=identity["sender"], recipient=recipient, body=text,
+                  on_delivered=None, inbox_item: int | None = None, sender_session: str | None = None,
+                  inbox_admission: dict | None = None) -> dict:
+    """One Mail admission, atomically binding an inbox item when requested; dispatch is pending-only, never delivery."""
+    kwargs = dict(key=key, kind=kind, sender=identity["sender"], recipient=recipient, body=text,
                     authority=identity["authority"], sender_actor=identity["sender_actor"],
                     sender_class=identity["sender_class"], author_kind=identity["author_kind"],
                     when=when, program=program, about=about, repeats=repeats, sender_session=sender_session,
                     delegation_ap=delegation_ap, resume_grant=resume_grant, follow_up_ap=follow_up_ap,
-                    wake_landed=wake_landed, no_redirect=no_redirect, records=records)
-    print(f"✅ pending: M-{row['id']} → {row['recipient']} · {row['kind']} · {row['when']} "
+                  wake_landed=wake_landed, no_redirect=no_redirect, records=records)
+    if inbox_admission is not None:
+        from engine.seats import queue
+        inbox_item, row, _reused = queue.commit_inbox_enqueue(
+            store, mail, role=inbox_admission.get("role", "inbox"), n=inbox_item,
+            item_fields=inbox_admission["item_fields"], mail_kwargs=kwargs)
+    else:
+        row = mail.send(**kwargs)
+    print(f"✅ {row['state']}: M-{row['id']} → {row['recipient']} · {row['kind']} · {row['when']} "
           f"· committed to Mail (no native send here)")
     payload = {"conversation": row["recipient"], "message_id": f"M-{row['id']}", "mail_id": row["id"],
                "state": row["state"], "backend": "mail"}
@@ -1596,6 +1593,20 @@ def _mail_commit(store, mail, *, recipient: str, text: str, kind: str, when: str
         except Exception as error:  # noqa: BLE001 — a hook failure never resends or reopens a committed row
             print(f"⚠️  committed, but its hook failed ({type(error).__name__}: {str(error)[:160]}); not resent")
     return row
+
+
+def _inbox_decision(store, n: int) -> None:
+    """Finish the post-commit question identity, idempotently across an interrupted admission."""
+    import oc_inbox_agent
+    from engine.seats import queue
+    item = queue.read(store, "inbox")["items"][str(n)]
+    kinds = {str(k).lower() for k in item.get("kinds") or ()}
+    if "question" not in kinds:
+        return
+    did = oc_inbox_agent._ensure_decision_for_item(
+        item, decider="dan" if kinds & {"for-dan", "rtm-halt"} else "desk", now=time.time())
+    with queue.edit(store, "inbox") as doc:
+        doc["items"][str(n)]["decision_id"] = did
 
 
 def _watch_mail(store, message_id: int, budget: float) -> None:
@@ -1686,9 +1697,9 @@ def _hex12() -> str:
 async def _enqueue_mail(args, *, recipient: str, text: str, who: dict | None, nnn: str | None = None,
                         program: str | None = None, kind: str | None = None, when: str | None = None,
                         identity: dict | None = None, wake_landed: bool | None = None, capture=None,
-                        on_dispatch=None, on_delivered=None, inbox_item: int | None = None,
+                        on_dispatch=None, inbox_item: int | None = None, inbox_admission: dict | None = None,
                         record_parent: str | None = None, record_name: str | None = None) -> int:
-    """Commit one CLI message to Mail behind require_live; validate first, never scrape prose, never send natively."""
+    """Preflight and dedup, reserve, capture and commit; refuse settled resends crossing the inbox admission boundary."""
     if getattr(args, "dry_run", False):
         print(f"DRY RUN → {recipient}")
         print(text)
@@ -1729,6 +1740,26 @@ async def _enqueue_mail(args, *, recipient: str, text: str, who: dict | None, nn
                            bool(getattr(args, "wake_landed", False) or getattr(args, "force", False)))
         no_redirect = bool(getattr(args, "no_redirect", False))
         identity = dict(identity or _mail_identity(args, who, nnn))
+        mail_key = getattr(args, "mail_key", None)
+        if mail_key:
+            found = store.read("SELECT * FROM msg_messages WHERE key=?", (mail_key,))
+            if found:
+                prior = dict(found[0])
+                if inbox_admission is not None:
+                    bound = store.read("SELECT n FROM seats_items WHERE role=? AND mail_id=?",
+                                       (inbox_admission.get("role", "inbox"), prior["id"]))
+                    if not bound:
+                        raise ValueError("Mail key already belongs to a message without this inbox binding")
+                    inbox_item = int(bound[0]["n"])
+                row = _mail_commit(
+                    store, mail, recipient=canonical, text=text, kind=kind, when=when, program=program,
+                    about=prior["about"], repeats=prior["repeats"], key=mail_key, identity=identity,
+                    on_dispatch=on_dispatch, inbox_item=inbox_item, inbox_admission=inbox_admission)
+                if inbox_admission is not None:
+                    _inbox_decision(store, inbox_item)
+                if getattr(args, "wait", False):
+                    _watch_mail(store, row["id"], getattr(args, "max", 0.0) or 0.0)
+                return 0
         under = getattr(args, "under", None)
         resume_grant, follow_up_ap = "none", None
         if getattr(args, "follow_up", None):
@@ -1753,6 +1784,14 @@ async def _enqueue_mail(args, *, recipient: str, text: str, who: dict | None, nn
                 print(f"REFUSED: --resend {resend} names no prior message. Nothing sent.", file=sys.stderr)
                 return 2
             prior = dict(found[0])
+            if prior["state"] in ("delivered", "withdrawn", "returned"):
+                route = f"role:{inbox_admission.get('role', 'inbox')}" if inbox_admission is not None else canonical
+                if ((inbox_admission is not None and prior["recipient"] != route)
+                        or (inbox_admission is None and prior["recipient"] == "role:inbox")):
+                    print(f"REFUSED: --resend {resend} has prior recipient {prior['recipient']!r}, "
+                          f"but the resolved route is {route!r}; cannot cross the inbox admission boundary. "
+                          "Nothing sent.", file=sys.stderr)
+                    return 2
             about = about or prior["about"]
             canonical = prior["recipient"]
         elif about:
@@ -1791,6 +1830,12 @@ async def _enqueue_mail(args, *, recipient: str, text: str, who: dict | None, nn
                 repeats = prior["id"]
                 key = f"steer:resend:{prior['id']}:{_hex12()}" if resend else f"steer:{_hex12()}"
         program_ap = _program_handle(program) if program else None
+        key = mail_key or key
+        if inbox_admission is not None:
+            from engine.seats import queue
+            inbox_item = queue.reserve_item_number(store, inbox_admission.get("role", "inbox"))
+            text = inbox_admission["compose_message"](inbox_item)
+            about = about or f"📥{inbox_item}"
         records = ()
         if capture is not None:
             overrides = await capture(store, mail) or {}
@@ -1805,8 +1850,11 @@ async def _enqueue_mail(args, *, recipient: str, text: str, who: dict | None, nn
                            program=program_ap, about=about, repeats=repeats, key=key, identity=identity,
                            delegation_ap=under, resume_grant=resume_grant, follow_up_ap=follow_up_ap,
                            wake_landed=wake_landed, no_redirect=no_redirect, records=records,
-                           on_dispatch=on_dispatch, on_delivered=on_delivered, inbox_item=inbox_item,
-                           sender_session=(who or {}).get("conversation"))
+                            on_dispatch=on_dispatch, inbox_item=inbox_item, inbox_admission=inbox_admission,
+                            sender_session=(who or {}).get("conversation"))
+        if inbox_admission is not None:
+            bound = store.read("SELECT n FROM seats_items WHERE role='inbox' AND mail_id=?", (row["id"],))
+            _inbox_decision(store, int(bound[0]["n"]))
         if getattr(args, "wait", False):
             _watch_mail(store, row["id"], getattr(args, "max", 0.0) or 0.0)
         return 0
@@ -2306,8 +2354,7 @@ async def run_manager(args: argparse.Namespace, text: str, handle: str, *, who: 
     ctx = {"message": message, "header": header, "kind": kind, "record_parent": record_parent,
            "record_where": record_where, "record_preview": record_preview, "record_name": record_name, "target": tid,
            "warnings": [f"⚠️  {w}" for w in warnings],
-           "on_dispatch": getattr(args, "on_dispatch", None),
-           "on_delivered": getattr(args, "on_delivered", None)}
+           "on_dispatch": getattr(args, "on_dispatch", None)}
     short = f"Manager-Session-{tid}"
     if getattr(args, "model", None) or getattr(args, "variant", None):
         print(f"❌ --model/--variant do not switch a Manager during a Mail steer ({conv['id']}); nothing sent.")
@@ -2331,7 +2378,7 @@ async def run_manager(args: argparse.Namespace, text: str, handle: str, *, who: 
     return await _enqueue_mail(args, recipient=recipient, text=message, who=who, nnn=sender,
                                program=_program_handle(getattr(args, "program", None)),
                                identity=identity, wake_landed=False,
-                               on_dispatch=ctx["on_dispatch"], on_delivered=ctx["on_delivered"],
+                               on_dispatch=ctx["on_dispatch"],
                                record_parent=ctx["record_parent"], record_name=ctx["record_name"])
 
 
@@ -2364,11 +2411,11 @@ def logged_only(label: str, kinds, verdict, text: str) -> int:
 #   id=oc_steer@run_inbox,
 #   slice_labels=opc-basic,opc-allocator-agent,opc-desk-delivery,opc-addressing,
 #   kind=ast,
-#   comment=Admit one message to the inbox with its true sender label and 📥N, then commit it once to Mail as role:inbox behind require_live; stores reply_route as role:allocator for allocator notices, canonical who['reply'] (program:[ap:P], socket:[ap:S], session:<id>) for non-Managers (rendered via _reply_hint in prose tails), and --manager NNN for Managers. An automated notice can retain its own record; a structured message records delivery_class for hold. MailWorker performs the native send; the admitted item is marked with the committed Mail id; --dry-run previews the item and message without admitting or committing.,
+#   comment=Present one inbox steer through the single enqueue seam: preflight and key dedup precede counter-only reservation, external record capture and atomic seats+msg admission. Preserve sender/reply routes and delivery class; commit leaves sending with mail_id, real Mail outcomes alone settle arrival, and typed questions recover one post-commit D-n. Dry runs reserve and commit nothing.,
 # ]
 async def run_inbox(args: argparse.Namespace, text: str, state: dict, duty: dict, *, who: dict, allocator: bool,
                     sender: str | None, note: str | None, delivery: tuple | None = None) -> int:
-    """Deliver one message to the covering inbox agent (current_target / inbox_target), or preview without admission.
+    """Atomically enqueue one message for the covering inbox, or preview without admission.
     `delivery`: (its kinds, the delivery table's verdict) for a structured message, recorded on its item so the
     inbox's `hold` applies the table's class (delivery_class)."""
     import oc_inbox_agent
@@ -2403,34 +2450,8 @@ async def run_inbox(args: argparse.Namespace, text: str, state: dict, duty: dict
     else:
         sender_kind, program, reply_route = "manager", None, f"oc.sh steer --manager {sender}"
     verb = "rules" if args.rules else WRITES
-    if args.dry_run:
-        n = int(oc_inbox_agent.load().get("next_item") or 1)
-    else:
-        n = oc_inbox_agent.admit(session=agent["session"], sender=label, sender_kind=sender_kind, program=program,
-                                 reply=reply_route, sid=None, verb=verb, under=under, text=text,
-                                 kinds=delivery[0] if delivery else None, verdict=delivery[1] if delivery else None)
-    body = oc_inbox_agent.tagged(n, text)
-    if allocator:
-        message = compose(body, False, None, sender=ALLOCATOR_SENDER, reply=reply_line)
-        door_label = {"sender": ALLOCATOR_SENDER, "reply": reply_line, "who": who}
-        kind_line = f"{ALLOCATOR_SENDER} {WRITES}"
-    elif non:
-        hint = _reply_hint(reply_route)
-        message = compose_manager(body, False, None, label=label, reply=hint)
-        door_label = {"sender": label, "reply": hint, "who": who}
-        kind_line = f"{label} {WRITES} · its own, not Dan's"
-    else:
-        message = compose_manager(body, args.rules, sender, None, under=under, adds=getattr(args, "adds", None))
-        route = f"oc.sh steer --manager {sender}"
-        if args.rules and not under:
-            door_label = {"rules": True, "nnn": sender, "reply": route, "adds": getattr(args, "adds", None), "who": who}
-        else:
-            door_label = {"rules": bool(args.rules), "nnn": sender, "sender": f"Manager-Session-{sender}",
-                          "under": under, "reply": route, "adds": getattr(args, "adds", None), "who": who}
-        kind_line = (f"{'Dan rules, relayed' if args.rules and not under else 'rules, under ' + under if under else WRITES}"
-                     f" · from Manager-Session-{sender}")
     header = [f"Inbox: {agent['title']} ({agent['session']}, {agent['status']}) ← {label}",
-              f"conversation: {duty['how']}", f"item: {oc_inbox_agent.TOKEN}{n}"] + [f"⚠️  {w}" for w in
+              f"conversation: {duty['how']}"] + [f"⚠️  {w}" for w in
                                                                                     duty.get("warnings") or []]
     if non and not getattr(args, "automated_notice", False):
         args.record = True   # a program's message to the Manager on duty is always recorded
@@ -2447,33 +2468,36 @@ async def run_inbox(args: argparse.Namespace, text: str, state: dict, duty: dict
             record_parent, record_where = agent.get("page"), f"the inbox's page {agent.get('page')}"
         record_preview = f"in {record_where}" + (" (always, from a non-Manager sender)" if non else "")
         header.append(f"record: {record_preview}")
-    chained = getattr(args, "on_delivered", None)
+    def compose_message(n):
+        body = oc_inbox_agent.tagged(n, text)
+        print(f"   item: 📥{n}")
+        if allocator:
+            return compose(body, False, None, sender=ALLOCATOR_SENDER, reply=reply_line)
+        if non:
+            return compose_manager(body, False, None, label=label, reply=_reply_hint(reply_route))
+        return compose_manager(body, args.rules, sender, None, under=under, adds=getattr(args, "adds", None))
 
-    def delivered(info: dict) -> None:
-        oc_inbox_agent.arrived(n, message_id=info.get("message_id"), conversation=info.get("conversation"))
-        if chained:
-            chained(info)
-
-    ctx = {"message": message, "header": header, "kind": kind_line, "record_parent": record_parent,
-           "record_where": record_where, "record_preview": record_preview, "target": agent["title"],
-           "warnings": [f"⚠️  {w}" for w in duty.get("warnings") or ()],
-           "on_delivered": delivered, "on_dispatch": getattr(args, "on_dispatch", None), "inbox_item": n,
-           "record_name": f"📨 Steer · for the inbox agent ({agent['title']}) · from {label} · {today()}"}
-    short = agent["title"]
-    print(f"STEER → {short} 📥{n} ({agent['session']}) · {kind_line}")
+    fields = dict(session=agent["session"], sender=label, sender_kind=sender_kind, program=program,
+                  reply=reply_route, sid=None, verb=verb, under=under, text=text)
+    if delivery:
+        fields.update(kinds=list(delivery[0] or ()), delivery_class=delivery[1].cls, delivery_why=delivery[1].why)
+    print(f"STEER → {agent['title']} ({agent['session']}) · from {label}")
     for line in header:
         print(f"  {line}")
     if getattr(args, "dry_run", False):
-        print(message)
+        print(compose_message(int(oc_inbox_agent.load().get("next_item") or 1)))
         print("DRY RUN: nothing admitted or sent.")
         return 0
-    return await _enqueue_mail(args, recipient="role:inbox", text=message, who=who, nnn=sender,
+    return await _enqueue_mail(args, recipient="role:inbox", text=text, who=who, nnn=sender,
                                program=_program_handle(program) if program else None,
                                identity=_mail_identity(args, who, sender, allocator=allocator,
                                                        inbox_sender=(kind == "inbox")),
                                kind="ruling" if args.rules else None, when="now", wake_landed=False,
-                               on_dispatch=ctx["on_dispatch"], on_delivered=delivered, inbox_item=n,
-                               record_parent=record_parent, record_name=ctx["record_name"])
+                               on_dispatch=getattr(args, "on_dispatch", None),
+                               inbox_admission={"role": "inbox", "item_fields": fields,
+                                                "compose_message": compose_message},
+                               record_parent=record_parent,
+                               record_name=f"📨 Steer · for the inbox agent ({agent['title']}) · from {label} · {today()}")
 
 
 async def manager_record_home(state: dict, target: dict) -> tuple[str | None, str]:

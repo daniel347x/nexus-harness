@@ -203,6 +203,8 @@ def test_no_recipient_is_retried_and_exact_dispatch_is_not_repeated(receipt, mon
     config, _, path, _ = receipt
     watcher.record_event(config, kernel_event(path, config.parent))
     attempts = []
+    messages = {}
+    monkeypatch.setattr(watcher, "_mail_get", lambda message_id=None, key=None: messages.get("row"))
     monkeypatch.setattr(oc_managers, "read_own", lambda *_: {"metadata": {"program": "[ap:PROOF]"}})
 
     async def duty(**_):
@@ -212,8 +214,9 @@ def test_no_recipient_is_retried_and_exact_dispatch_is_not_repeated(receipt, mon
         attempts.append((handle, args.asks, text))
         if len(attempts) == 1:
             return 1
-        args.on_dispatch({"backend": "opencode", "conversation": "ses_manager", "message_id": "msg_known"})
-        return 1
+        messages["row"] = {"id": 42, "state": "pending"}
+        args.on_dispatch({"backend": "mail", "conversation": "manager", "message_id": "M-42", "mail_id": 42})
+        return 0
 
     monkeypatch.setattr(oc_managers, "manager_state", duty)
     monkeypatch.setattr(oc_steer, "run_manager", route)
@@ -221,8 +224,7 @@ def test_no_recipient_is_retried_and_exact_dispatch_is_not_repeated(receipt, mon
     assert cap.read_notice(config, CALL) == "pending"
     assert asyncio.run(watcher.deliver(config, CALL)) == 1
     assert cap.read_notice(config, CALL) == "sending"
-    import oc_common
-    monkeypatch.setattr(oc_common, "confirm_prompt", lambda sid, mid: ("accepted", f"{sid} retained {mid}"))
+    messages["row"]["state"] = "delivered"
     assert asyncio.run(watcher.deliver(config, CALL)) == 0
     assert cap.read_notice(config, CALL) == "admitted"
     assert len(attempts) == 2 and all(row[0] == "current" and "[ap:PROOF]" in row[2] for row in attempts)

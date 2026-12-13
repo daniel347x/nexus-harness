@@ -976,7 +976,7 @@ class Desk:
                     caller_details: Callable | None = None, actor_kind: str | None = None,
                     actor_ref: str | None = None, now_ms: int | None = None, tx=None, docket=None,
                     mail=None) -> dict:
-        """Apply a caller-attested fate (primary verb; no prose-derived identity) and its delivery partition atomically."""
+        """Apply an attested fate and ruling-only Mail partition atomically; a user's inbox about reference is not it."""
         new_state, at = FATE_STATES[command], _now(now_ms)
         if actor_kind is None:
             if caller_details is None:
@@ -1034,7 +1034,7 @@ class Desk:
                     # instruction pending for that decision is another authority's delivery and is never withdrawn here.
                     for pending in cur_tx.execute(
                             "SELECT id FROM msg_messages WHERE state IN ('pending','held') AND ("
-                            " key = 'desk:' || ? OR about = ?"
+                            " key = 'desk:' || ? OR (about = ? AND (kind = 'ruling' OR sender = 'desk'))"
                             " OR (? IS NOT NULL AND about = ? AND kind = 'ruling' AND sender = 'desk'))",
                             (row["delivery_key"], ruling_id, row["decision_id"], row["decision_id"])).fetchall():
                         active_mail.withdraw(int(pending["id"]), by=actor_kind,

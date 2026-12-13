@@ -15,6 +15,35 @@ and read (`desk rule`, `desk close` and the other fates, `desk finish`, `desk ca
 `desk history`, `desk wake`, `desk explain`), where their writes queue, and the engine's retention, which runs in the
 same keeper pass. How the Desk rules: `docs/memory.md`, *The Desk acts as the Manager*.
 
+## What makes a Mail-bound inbox item visible
+
+Inbox steers reserve only their display number before external record capture, then commit the item and its Mail
+row together through `queue.commit_inbox_enqueue`. The item remains `sending`, bound by integer
+`seats_items.mail_id`, until real Mail outcome settlement calls `queue.on_mail_settled` inside the same transaction.
+Delivery makes it `new`; withdrawal or return makes it terminal `undelivered`, outside `OPEN` and `KEEP`.
+Neither admission nor uncertainty makes an item eligible for a batch or Desk offer. Handled items never reopen.
+
+```mermaid
+flowchart LR
+    ADMIT["preflight -> reserve n -> external record<br/>atomic seats + msg commit"] --> SENDING["sending + mail_id"]
+    SENDING -->|"Mail delivered"| ARRIVE["new + seats.item_arrived"]
+    SENDING -->|"Mail withdrawn / returned"| FAIL["undelivered + seats.item_undelivered"]
+    ARRIVE --> DISPOSE["inbox disposition -> batch -> Desk offer"]
+    MIRROR["Mail outcome writers<br/>Desk -> outgoing batch return -> ingress"] --> ARRIVE & FAIL
+    QUESTION["post-commit question identity<br/>message=mail_id + key=inbox:n"] --> DOSSIER["one D-n, preserved across retry and reconciliation"]
+```
+
+The three mirrors are independent and declared upfront, not an `if/elif` choice. Outgoing
+`batch.on_mail_returned` still owns `seats_batch_replies.message_id`; it is not ingress arrival.
+`_upsert_item_row` synchronizes every item's JSON and SQL columns. Queue events have a separate
+`SEATS_QUEUE_KINDS` family, with arrival and non-delivery visible in the inbox journal and digest.
+Local synchronous check-in / relay / alert / ring items retain guarded `oc_inbox_agent.arrived`; Mail never calls it.
+Desk and Docket closure only match a DR `about` on ruling-kind or Desk-sent Mail, never a user's inbox reference.
+
+Historical `sending` rows use the explicit, lazy-loaded `room inbox reconcile` read-only plan and reviewed CAS
+apply, never a resend or an arrive-then-dismiss loop. It preserves handled work and `D-n` identities.
+The operational `W5-B.9-OP` pass remains separately gated after publication and verified live activation.
+
 ## The engine's Desk start: detached child, reconciled across passes (P3 E3.1)
 
 The keeper (`engine.keeper.Keeper`) runs one serial pass every 5 s for every program: intents, Meta, holds, the

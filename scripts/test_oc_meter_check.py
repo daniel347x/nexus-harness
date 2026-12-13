@@ -330,10 +330,10 @@ def test_sending_is_reconciled_without_resending_or_dropping_after_resolution(le
 
     check.notify(report(db), path, path=state_path, deliver=lost_reply)
     seen = []
-    monkeypatch.setattr(check, "_reconcile", lambda d: seen.append(d) or None)
+    monkeypatch.setattr(check, "_reconcile", lambda d: (seen.append(d) or "in_flight", None))
     check.notify(report(db), path, path=state_path)
     assert len(seen) == 1 and check.read_state(state_path)["unconfirmed"][0]["phase"] == "sending"
-    monkeypatch.setattr(check, "_reconcile", lambda d: {"message_id": d["message_id"]})
+    monkeypatch.setattr(check, "_reconcile", lambda d: ("delivered", {"message_id": d["message_id"]}))
     check.notify(report(db, [account(limits={"new": 60})], until=101), path, path=state_path)
     assert check.read_state(state_path)["last_delivery"]["message_id"] == "pinned"
     assert check.read_state(state_path)["pending"] is None
@@ -350,7 +350,7 @@ def test_uncertain_dispatch_does_not_block_a_later_new_model(ledger, tmp_path, m
         check.write_state(p, s)
 
     check.notify(report(db), path, path=state_path, deliver=lost_reply)
-    monkeypatch.setattr(check, "_reconcile", lambda d: None)
+    monkeypatch.setattr(check, "_reconcile", lambda d: ("in_flight", None))
     call(db, model="another", at=101)
     result = check.notify(report(db, until=102), path, path=state_path, deliver=accept)
     saved = check.read_state(state_path)
@@ -376,6 +376,8 @@ def test_real_delivery_uses_existing_duty_route_and_durable_callbacks(ledger, tm
     db, path = ledger
     call(db)
     state_path = tmp_path / "state.json"
+    committed = {}
+    monkeypatch.setattr(check, "_mail_get", lambda message_id=None, key=None: committed.get("message"))
 
     async def directory(**kwargs):
         assert kwargs["env"] == {}
@@ -386,10 +388,10 @@ def test_real_delivery_uses_existing_duty_route_and_durable_callbacks(ledger, tm
         assert args.automated_notice and not args.rules
         assert len(text) <= oc_steer.MANAGER_CAP
         assert kwargs["state"]["test"] == "covering inbox or primary"
-        args.on_dispatch({"conversation": "cc-manager", "message_id": "id", "backend": "claude"})
+        assert args.mail_key
+        committed["message"] = {"id": 42, "state": "delivered"}
+        args.on_dispatch({"conversation": "role:inbox", "message_id": "M-42", "mail_id": 42, "backend": "mail"})
         assert check.read_state(state_path)["pending"]["phase"] == "sending"
-        args.on_delivered({"conversation": "cc-manager", "message_id": "id"})
-        assert check.read_state(state_path)["pending"] is None
         return 0
 
     monkeypatch.setattr(oc_managers, "manager_state", directory)
@@ -398,44 +400,16 @@ def test_real_delivery_uses_existing_duty_route_and_durable_callbacks(ledger, tm
     assert check.notify(report(db), path, path=state_path)["delivery"] == "settled"
 
 
-@pytest.mark.parametrize("status,confirmed", [("accepted", True), ("acknowledged", True),
-                                             ("uncertain", False), ("cancelled", False)])
-def test_claude_reconciliation_reads_only_the_pinned_native_receipt(monkeypatch, status, confirmed):
-    import oc_backend
-    seen = []
-
-    def native(method, **kwargs):
-        seen.append((method, kwargs))
-        return {"status": status, "durable": True}
-
-    monkeypatch.setattr(oc_backend, "connect", lambda **kwargs: SimpleNamespace(call=native))
-    dispatch = {"conversation": "cc-manager", "message_id": "exact-id", "backend": "claude"}
-    assert bool(check._reconcile(dispatch)) == confirmed
-    assert seen == [("receipt", {"execution_id": "cc-manager", "message_uuid": "exact-id", "wait": False})]
-
-
-@pytest.mark.parametrize("native_status", ["delivered", "pending", "missing"])
-def test_opencode_reconciliation_uses_exact_prompt_evidence(monkeypatch, native_status):
-    import oc_client
-    seen = []
-    monkeypatch.setattr(oc_client, "confirm_prompt",
-                        lambda sid, mid: seen.append((sid, mid)) or (native_status, "exact receipt"))
-    result = check._reconcile({"conversation": "ses_manager", "message_id": "msg_exact", "backend": "opencode"})
-    assert bool(result) == (native_status != "missing")
-    assert seen == [("ses_manager", "msg_exact")]
-
-
-@pytest.mark.parametrize("item_state,arrivals", [("sending", 1), ("new", 0), ("done", 0)])
-def test_reconciliation_never_reopens_an_inbox_item_already_handled(monkeypatch, item_state, arrivals):
-    import oc_client
+@pytest.mark.parametrize("state,expected", [("delivered", "delivered"), ("pending", "in_flight"),
+    ("delivering", "in_flight"), ("uncertain", "in_flight"), ("held", "in_flight"),
+    ("withdrawn", "failed"), ("returned", "failed")])
+def test_reconciliation_uses_only_mail_outcomes_and_never_local_arrival(monkeypatch, state, expected):
     import oc_inbox_agent
-    monkeypatch.setattr(oc_client, "confirm_prompt", lambda *args: ("delivered", "exact receipt"))
-    monkeypatch.setattr(oc_inbox_agent, "load", lambda: {"items": {"7": {"state": item_state}}})
-    seen = []
-    monkeypatch.setattr(oc_inbox_agent, "arrived", lambda n, **kwargs: seen.append(n))
-    assert check._reconcile({"conversation": "ses_inbox", "message_id": "msg_exact",
-                             "backend": "opencode", "inbox_item": 7})
-    assert seen == [7] * arrivals
+    monkeypatch.setattr(check, "_mail_get", lambda message_id: {"id": message_id, "state": state})
+    monkeypatch.setattr(oc_inbox_agent, "arrived", lambda *a, **k: pytest.fail("a sibling cannot arrive an inbox item"))
+    assert check._reconcile({"backend": "mail", "mail_id": 42, "inbox_item": 7})[0] == expected
+    with pytest.raises(ValueError, match="Mail dispatch"):
+        check._reconcile({"backend": "claude", "message_id": "old"})
 
 
 def test_notice_keeps_every_finding_locally_but_fits_normal_manager_cap(ledger, tmp_path):

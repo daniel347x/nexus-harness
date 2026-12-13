@@ -151,23 +151,23 @@ def test_outbound_question_from_typed_native_manager_uses_the_existing_relay_ide
 
 
 @pytest.mark.parametrize("handle", ["primary", EID, EID[:12]])
-def test_manager_steer_routes_through_native_sender_and_keeps_dispatch_identity(monkeypatch, handle):
+def test_manager_steer_commits_mail_and_keeps_pending_dispatch_identity(tmp_path, monkeypatch, handle):
     host = ManagerHost()
     directory = state(convs={EID: conv(EID, "260", backend="antigravity")}, ok={"antigravity": True})
     directory["caller"] = {"kind": "session", "conversation": "ses_worker", "manager": False,
                            "label": "session ses_worker", "reply": None, "program": None, "socket": None}
     monkeypatch.setattr(oc_agy, "connect", lambda *a, **k: host)
     monkeypatch.setattr(oc_steer, "manager_record_home", lambda *a: asyncio.sleep(0, result=("[ap:HOME99]", "fixture")))
-    recorded = []
-    monkeypatch.setattr(oc_steer, "record_delivered", lambda *a, **k: asyncio.sleep(0, result=recorded.append(k) or 0))
-    dispatch, delivered = [], []
-    a = args(on_dispatch=dispatch.append, on_delivered=delivered.append)
-    code = asyncio.run(oc_steer.run_manager(a, "A fixture notice", handle, state=directory))
-    assert code == 0 and len(host.sent) == 1
-    assert host.sent[0]["only_if_idle"] is True
-    assert host.sent[0]["submitted"].startswith("session ses_worker writes:")
-    assert dispatch[0]["message_id"] == host.sent[0]["message_uuid"] == delivered[0]["message_id"]
-    assert recorded[0]["manager"]["target"] == "260"
+    from test_w2b_steer_ask_dr015 import cli_world
+    with cli_world(tmp_path, monkeypatch) as w:
+        dispatch = []
+        a = args(on_dispatch=dispatch.append, automated_notice=True)
+        code = asyncio.run(oc_steer.run_manager(a, "A fixture notice", handle, state=directory))
+        assert code == 0 and not host.sent and not w.native.calls
+        message = dict(w.store.read("SELECT * FROM msg_messages")[0])
+        assert message["body"].startswith("session ses_worker writes:")
+        assert message["state"] == "pending" and dispatch[0]["backend"] == "mail"
+        assert dispatch[0]["mail_id"] == message["id"] and dispatch[0]["message_id"] == f"M-{message['id']}"
 
 
 def test_native_manager_resume_uses_new_generation_but_old_receipt_is_query_only():
@@ -259,19 +259,22 @@ def test_doorbell_main_selects_native_manager_without_claiming_unexposed_task_ta
     assert not host.sent
 
 
-def test_desk_notice_reaches_native_manager_with_the_existing_fixed_sender_and_receipt_hooks(monkeypatch):
+def test_desk_notice_commits_mail_with_fixed_sender_and_no_delivery_hook(tmp_path, monkeypatch):
     host = ManagerHost()
     directory = state(convs={EID: conv(EID, "260", backend="antigravity")}, ok={"antigravity": True})
     directory["caller"] = {"kind": "session", "conversation": "ses_desk_worker", "manager": False,
                            "label": "session ses_desk_worker", "reply": None}
     monkeypatch.setattr(oc_agy, "connect", lambda *a, **k: host)
     monkeypatch.setattr(oc_steer, "manager_record_home", lambda *a: asyncio.sleep(0, result=("[ap:HOME99]", "fixture")))
-    monkeypatch.setattr(oc_steer, "record_delivered", lambda *a, **k: asyncio.sleep(0, result=0))
-    delivered = []
-    result = asyncio.run(oc_steer.run_manager(args(desk=241, on_delivered=delivered.append),
-                                             "A Desk finding.", "primary", state=directory))
-    assert result == 0 and host.sent[0]["submitted"].startswith("Desk-241 writes:")
-    assert delivered[0]["message_id"] == host.sent[0]["message_uuid"]
+    from test_w2b_steer_ask_dr015 import cli_world
+    with cli_world(tmp_path, monkeypatch) as w:
+        dispatch = []
+        result = asyncio.run(oc_steer.run_manager(args(desk=241, on_dispatch=dispatch.append),
+                                                 "A Desk finding.", "primary", state=directory))
+        assert result == 0 and not host.sent
+        message = dict(w.store.read("SELECT * FROM msg_messages")[0])
+        assert message["body"].startswith("Desk-241 writes:")
+        assert message["state"] == "pending" and dispatch[0]["mail_id"] == message["id"]
 
 
 @pytest.mark.parametrize("sender,at_once", [({}, False), ({"desk": 241}, False),

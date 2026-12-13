@@ -20,6 +20,7 @@ from engine.msg import Mail, MailWorker
 from engine.msg.store import adapt_desk_valid
 from engine.seats import Seats
 from engine.seats import batch as seats_batch
+from engine.seats import queue as seats_queue
 from engine.store import Store
 
 
@@ -43,7 +44,7 @@ def main(argv=None) -> int:
 
 
 def _main(argv=None) -> int:
-    """Run one mail worker pass for ``--runtime``; print its summary and exit 0."""
+    """Wire Desk, outgoing return and ingress mirrors, then run one bounded runtime worker pass."""
     parser = argparse.ArgumentParser(prog="oc_mail_worker", description="Run one Engine Room mail worker pass.")
     parser.add_argument("--runtime", choices=("claude", "opencode", "antigravity"), required=True)
     parser.add_argument("--json", action="store_true", help="print the pass summary as JSON")
@@ -59,7 +60,8 @@ def _main(argv=None) -> int:
                     desk_valid=adapt_desk_valid(store, getattr(engine_desk, "delivery_valid", None)),
                     instruction_valid=docket.instruction_valid,
                     desk_mirror=getattr(engine_desk, "mirror_mail", None),
-                    return_mirror=getattr(seats_batch, "on_mail_returned", None))
+                    return_mirror=getattr(seats_batch, "on_mail_returned", None),
+                    seats_mirror=seats_queue.on_mail_settled)
         docket.mail = mail
         worker = MailWorker(store, args.runtime, door=door, mail=mail, clock=mail.clock)
         summary = worker.run_once()
