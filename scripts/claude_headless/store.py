@@ -257,7 +257,7 @@ def private_file(path, data):
 #   id=opc@ClaudeEventStore,
 #   slice_labels=opc-basic,opc-host-store,
 #   kind=ast,
-#   comment=Own the shared control-only WAL store and group-sync funnel: Claude typed facts, compact billing witnesses and active task inputs, plus five typed Neon control tables with exact Send rehydration, direct write-on-change versions and a body-free byte index. Drop dead v1 payloads directly after the verified surviving Neon control transfer.,
+#   comment=Own the shared control-only WAL store and group-sync funnel: Claude typed facts, session-scoped escalations with an atomic legacy-key upgrade, compact billing witnesses and active task inputs, plus five typed Neon control tables with exact Send rehydration and a body-free byte index. Drop dead v1 payloads only after the surviving control transfers.,
 # ]
 class Store:
     # Stand-in read stores share the same control durability defaults; __init__ sets the same values.
@@ -277,6 +277,7 @@ class Store:
     observations_index_error = None
 
     def __init__(self, root):
+        """Open control storage and atomically upgrade legacy escalation identity to (sid, id)."""
         opened_at = time.monotonic()
         self.root = private_dir(root)
         self.db = sqlite3.connect(self.root / 'host.sqlite3')
@@ -301,10 +302,10 @@ class Store:
         CREATE TABLE IF NOT EXISTS controls(sid TEXT, rid TEXT, body TEXT NOT NULL,
           PRIMARY KEY(sid,rid));
         CREATE TABLE IF NOT EXISTS escalations(
-          id TEXT PRIMARY KEY, sid TEXT NOT NULL, kind TEXT NOT NULL,
+          id TEXT, sid TEXT NOT NULL, kind TEXT NOT NULL,
           status TEXT NOT NULL CHECK(status IN ('open','resolved')),
           detail_json TEXT NOT NULL CHECK(json_valid(detail_json)),
-          created_at REAL NOT NULL, resolved_at REAL);
+          created_at REAL NOT NULL, resolved_at REAL, PRIMARY KEY(sid,id));
         CREATE INDEX IF NOT EXISTS escalations_by_session ON escalations(sid,status);
         CREATE TABLE IF NOT EXISTS workflowy_invocations(
           sid TEXT NOT NULL, generation INTEGER NOT NULL, invocation_id TEXT NOT NULL,
@@ -417,6 +418,20 @@ class Store:
         # (the host's, once the Catalog serves), and then nothing in production fills it again.
         self.inventory = None
         self.unreadable_sessions = {}  # in-memory inventory only; exact lookups never substitute a record
+        if any(row['name'] == 'sid' and row['pk'] == 0
+               for row in self.db.execute('PRAGMA table_info(escalations)')):
+            with self.batch():
+                self.db.execute('BEGIN')
+                self.db.execute('''CREATE TABLE escalations_new(
+                    id TEXT, sid TEXT NOT NULL, kind TEXT NOT NULL,
+                    status TEXT NOT NULL CHECK(status IN ('open','resolved')),
+                    detail_json TEXT NOT NULL CHECK(json_valid(detail_json)),
+                    created_at REAL NOT NULL, resolved_at REAL, PRIMARY KEY(sid,id))''')
+                self.db.execute('INSERT INTO escalations_new '
+                                'SELECT id,sid,kind,status,detail_json,created_at,resolved_at FROM escalations')
+                self.db.execute('DROP TABLE escalations')
+                self.db.execute('ALTER TABLE escalations_new RENAME TO escalations')
+                self.db.execute('CREATE INDEX escalations_by_session ON escalations(sid,status)')
         self.agy_control_schema()
         self.agy_forgotten_schema()
         self.seed_agy_versions()
@@ -450,29 +465,33 @@ class Store:
     #   id=opc@Store.phase1_control_schema,
     #   slice_labels=opc-host-store,
     #   kind=ast,
-    #   comment=Preserve compact receipts and active control associations while dropping the retired Phase 1 tables; no conversation event is read, migrated or rewritten.,
+    #   comment=Atomically preserve compact receipts, active control associations and pending attention escalations before dropping Phase 1 tables; keep session-listed alerts plus orphan and undecodable-session alerts, skip unreadable incident bodies and leave damaged session bytes untouched.,
     # ]
     def phase1_control_schema(self):
-        """Keep surviving active control facts atomically, then drop dead tables in that same transaction."""
+        """Transfer surviving controls, including orphan attention evidence, before atomic dead-table removal."""
         tables = {r[0] for r in self.db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
         receipt_columns = {r[1] for r in self.db.execute('PRAGMA table_info(receipts)')}
         with self.batch():
             # DDL is transactional only after an explicit BEGIN (batch otherwise begins on first DML).
             self.db.execute('BEGIN')
             if 'incidents' in tables:
-                for sid, raw in self.db.execute(
-                        "SELECT sid, record FROM sessions WHERE json_valid(record) "
-                        "AND json_array_length(record,'$.pending_escalations')>0"):
-                    record = json.loads(raw)
-                    for rid in record.get('pending_escalations') or ():
-                        row = self.db.execute('SELECT body FROM incidents WHERE sid=? AND rid=?',
-                                              (sid, rid)).fetchone()
-                        if row is not None:
-                            body = decode_incident(json.loads(row[0]), view='current')
-                            self.db.execute(
-                                'INSERT INTO escalations VALUES (?,?,?,?,?,?,?)',
-                                (rid, sid, body['category'], 'open', json.dumps(body, ensure_ascii=False),
-                                 float(body['time']), None))
+                pending = {sid: record.get('pending_escalations') or ()
+                           for sid, record, _ in self.session_records()}
+                for sid, rid, raw in self.db.execute('SELECT sid,rid,CAST(body AS BLOB) FROM incidents'):
+                    if sid in pending and rid not in pending[sid]:
+                        continue
+                    try:
+                        body = decode_incident(json.loads(raw), view='current')
+                        escalation = body.get('escalation')
+                        if (not isinstance(escalation, dict) or escalation.get('status') != 'pending'
+                                or body.get('disposition')):
+                            continue
+                        values = (rid, sid, body['category'], 'open', json.dumps(body, ensure_ascii=False),
+                                  float(body['time']), None)
+                    except (ValueError, TypeError, KeyError, RecursionError):
+                        continue  # Only this unreadable incident is skipped; valid siblings still transfer.
+                    self.db.execute('INSERT INTO escalations VALUES (?,?,?,?,?,?,?) '
+                                    'ON CONFLICT(sid,id) DO NOTHING', values)
             # [ap:OTSWQ1]: preserve only active invocation identity, not permissions or historical generations.
             if 'permissions' in tables:
                 columns = {row[1] for row in self.db.execute('PRAGMA table_info(permissions)')}
@@ -997,10 +1016,10 @@ class Store:
     #   id=opc-neon-host@Store.agy_control_schema,
     #   slice_labels=opc-host-store,opc-neon-host,
     #   kind=ast,
-    #   comment=In one explicit Store.batch transaction create five typed Neon control tables, transfer only surviving control rows with canonical states and exact Send packing, verify each kind count, remove legacy version triggers and directly drop agy_records; dead native bodies are never decoded or migrated.,
+    #   comment=In one explicit Store.batch transaction create five typed Neon control tables, transfer surviving controls with exact Send packing, verify counts and drop agy_records before creating the receipt acceptance index on agy_sends; both indexed readers work at the first commit, and dead native bodies never migrate.,
     # ]
     def agy_control_schema(self):
-        """The direct v1 cutover is all-or-nothing, including DDL and count verification."""
+        """Atomically transfer v1 controls and replace their index only after the legacy table releases its name."""
         legacy = self.db.execute(
             "SELECT 1 FROM sqlite_master WHERE type='table' AND name='agy_records'").fetchone() is not None
         with self.batch(defer_sync=True):
@@ -1047,8 +1066,6 @@ class Store:
                 'CREATE INDEX IF NOT EXISTS agy_sessions_by_role ON agy_sessions(role,host_uuid)',
                 "CREATE INDEX IF NOT EXISTS agy_sessions_by_startup ON agy_sessions(host_uuid) "
                 "WHERE forgotten=0 AND (COALESCE(owner,'')!='gone' OR state IN ('closing','setup_failed'))",
-                'CREATE INDEX IF NOT EXISTS agy_receipts_by_acceptance '
-                'ON agy_sends(host_uuid,accepted_at,message_uuid)',
             ):
                 self.db.execute(sql)
             columns = {row[1] for row in self.db.execute('PRAGMA table_info(agy_versions)')}
@@ -1082,6 +1099,8 @@ class Store:
                 for suffix in ('insert', 'update', 'delete'):
                     self.db.execute(f'DROP TRIGGER IF EXISTS agy_records_version_{suffix}')
                 self.db.execute('DROP TABLE agy_records')
+            self.db.execute('CREATE INDEX IF NOT EXISTS agy_receipts_by_acceptance '
+                            'ON agy_sends(host_uuid,accepted_at,message_uuid)')
 
     def _agy_verify_transfer(self, expected):
         """Verify each surviving source kind against its destination in the same transfer transaction."""
