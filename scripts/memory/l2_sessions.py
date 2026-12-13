@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 from collections import defaultdict
 from datetime import datetime, timezone
+import hashlib
 import html
 import json
 from pathlib import Path
@@ -146,10 +147,10 @@ def quotation_spans(text):
 #   id=opc-memory@verified_page,
 #   slice_labels=opc-memory,
 #   kind=ast,
-#   comment=Cuts Desk stamps before chunking and verifies whole quoted spans against level one; edges originate at the source chunk and the content fingerprint includes the verification outcome.,
+#   comment=Cuts Desk stamps before chunking and verifies whole quoted spans against level one; releases source and quotation staging before streaming fingerprints. Edges originate at the source chunk and the content fingerprint includes the verification outcome.,
 # ]
 def verified_page(db, doc, text, context, *, default_class="program", classify=None):
-    """Build labelled chunks and evidence edges without ever writing level one."""
+    """Build labelled chunks and evidence, then release verification staging before fingerprinting."""
     doc = dict(doc)
     key, level = doc["key"], doc["level"]
     clean, linked = edges.cut_stamps(text, key, level)
@@ -191,15 +192,24 @@ def verified_page(db, doc, text, context, *, default_class="program", classify=N
     meta = dict(doc.get("meta_json") or {})
     meta["quotes"] = {"spans": len(spans), "verified": verified}
     doc["meta_json"] = meta
+    del text, clean, paragraphs, ranges, spans
     return finish_doc(doc, chunks, linked)
 
 
 def finish_doc(doc, chunks, linked):
-    """Fingerprint content, labels and evidence, separately from embedding text."""
+    """Stream byte-identical JSON and joined-page fingerprints without whole-document copies."""
     doc = dict(doc)
-    doc["content_sha"] = store.digest(json.dumps(
-        {"doc": doc, "chunks": chunks, "edges": linked}, ensure_ascii=False, sort_keys=True))
-    doc["page_sha"] = store.digest("\n\n".join(chunk["text"] for chunk in chunks))
+    content = hashlib.sha256()
+    encoder = json.JSONEncoder(ensure_ascii=False, sort_keys=True)
+    for part in encoder.iterencode({"doc": doc, "chunks": chunks, "edges": linked}):
+        content.update(part.encode("utf-8"))
+    doc["content_sha"] = content.hexdigest()
+    page = hashlib.sha256()
+    for index, chunk in enumerate(chunks):
+        if index:
+            page.update(b"\n\n")
+        page.update(chunk["text"].encode("utf-8"))
+    doc["page_sha"] = page.hexdigest()
     return doc, chunks, linked
 
 

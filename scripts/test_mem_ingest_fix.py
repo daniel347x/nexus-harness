@@ -41,6 +41,7 @@ class ObservedGit(l3.GitRead):
     def __init__(self, path):
         self.payload_batches = []
         self.commands = []
+        self.revision_batches = []
         super().__init__(path)
 
     def git(self, *arguments, **kwargs):
@@ -51,6 +52,10 @@ class ObservedGit(l3.GitRead):
         if any(not path.endswith("manifest.json") for path in paths):
             self.payload_batches.append(list(paths))
         return super().read(paths)
+
+    def read_at(self, revision, paths):
+        self.revision_batches.append((revision, list(paths)))
+        return super().read_at(revision, paths)
 
 
 def test_manifest_diff_selects_one_of_fifty_and_ignores_timestamp_noise(tmp_path):
@@ -72,9 +77,8 @@ def test_manifest_diff_selects_one_of_fifty_and_ignores_timestamp_noise(tmp_path
         assert reader.payload_batches == [[selected]]
         assert db.execute("SELECT export_state FROM docs WHERE path=?", (selected,)).fetchone()[0] == "frozen"
         # Exactly one historical cat-file batch obtains the previous manifest, not a per-path git show.
-        historical = [data for command, data in reader.commands
-                      if command[:2] == ("cat-file", "--batch") and data.startswith(previous.encode() + b":")]
-        assert len(historical) == 1
+        historical = [paths for revision, paths in reader.revision_batches if revision == previous]
+        assert historical == [[f"{updated['folder']}/manifest.json"]]
         updated["updated_at"] = "2026-12-12T13:00:00Z"
         commit(repo, {f"{updated['folder']}/manifest.json": json.dumps(updated)})
         reader = ObservedGit(repo.path)

@@ -26,6 +26,21 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
+
+def trim_heap():
+    """Best-effort release of freed glibc arenas; no required behavior on other platforms."""
+    if sys.platform != "linux":
+        return
+    try:
+        import ctypes
+        trim = ctypes.CDLL("libc.so.6").malloc_trim
+        trim.argtypes = [ctypes.c_size_t]
+        trim.restype = ctypes.c_int
+        trim(0)
+    except (OSError, AttributeError):
+        pass
+
+
 SCHEMA = """
 CREATE TABLE index_manifest(
   id INTEGER PRIMARY KEY CHECK(id = 1),
@@ -649,10 +664,10 @@ def delete_doc(db, key: str, *, all_edges: bool = False):
 #   id=opc-memory@upsert_doc,
 #   slice_labels=opc-memory,opc-memory-time,
 #   kind=ast,
-#   comment=Replaces current documents and their external full-text entries without another text copy; derives and validates the document key's source kind and id, refuses the retired state and canonical_ref fields, writes integer canonical pairs that still resolve, and bumps the manifest vector generation instead of a meta row. Unchanged L3-L6 meaning vectors survive in either storage encoding while L1-L2 refresh immediately.,
+#   comment=Replaces current documents and their external full-text entries; retains L3-L6 vectors by text digest class and retrievability without holding old chunk text, preserving either storage encoding while L1-L2 refresh immediately. Derives and validates source identity, refuses retired state and canonical_ref fields, writes resolving integer canonical pairs and bumps the manifest vector generation.,
 # ]
 def upsert_doc(db, doc: dict, chunks: list[dict], edges=()) -> bool:
-    """Replace current text and its postings; retain unchanged hourly-level vectors."""
+    """Replace current text and postings; retain hourly-level vectors without keeping old text copies."""
     from memory import vocab
     from memory.quote import normalize
     d = dict(doc)
@@ -691,10 +706,10 @@ def upsert_doc(db, doc: dict, chunks: list[dict], edges=()) -> bool:
             for row in db.execute("""SELECT c.text,c.class,c.retrievable,v.*
                     FROM chunks c JOIN vec v USING(chunk_id) WHERE c.doc_id=? ORDER BY c.seq""",
                     (old["doc_id"],)):
-                vector = dict(row)
-                vector["page_sha"] = vector["page_sha"] or old["page_sha"]
                 if d["level"] == old["level"] and d["level"] not in (1, 2):
-                    retained[(row["text"], row["class"], row["retrievable"])].append(vector)
+                    retained[(digest(row["text"]), row["class"], row["retrievable"])].append(
+                        {"space": row["space"], "model": row["model"], "v": row["v"],
+                         "page_sha": row["page_sha"] or old["page_sha"]})
                 space = SPACES.get(row["space"])
                 if (space and row["space"] not in seeded and row["model"] == space.model
                         and len(row["v"]) in index_sizes(db, space.dimensions)):
@@ -725,7 +740,7 @@ def upsert_doc(db, doc: dict, chunks: list[dict], edges=()) -> bool:
             if retrieve:
                 db.execute(f"INSERT INTO fts_l{d['level']}(rowid,text,heading,title) VALUES(?,?,?,?)",
                             (cur_chunk.lastrowid, chunk["text"], chunk.get("heading"), d.get("title")))
-                previous = retained[(chunk["text"], cls, retrieve)]
+                previous = retained[(digest(chunk["text"]), cls, retrieve)]
                 if previous:
                     vector = previous.popleft()
                     db.execute("INSERT INTO vec(chunk_id,space,model,v,page_sha) VALUES(?,?,?,?,?)",

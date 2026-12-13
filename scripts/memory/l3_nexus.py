@@ -4,11 +4,11 @@ from __future__ import annotations
 import asyncio
 from datetime import datetime, timezone
 from html.parser import HTMLParser
-import io
 import json
 from pathlib import Path
 import re
 import subprocess
+import tempfile
 import time
 
 from memory import edges, labels, retention, store
@@ -31,10 +31,10 @@ FENCE = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
 #   id=opc-memory@GitRead,
 #   slice_labels=opc-memory,
 #   kind=ast,
-#   comment=Pins one nexus-data commit for changed paths and exact blob reads; reads prior manifests in one revision-addressed cat-file batch and obtains blob sizes before bounded payload batches. Reuses scoped Git logs for dates without reading the working tree.,
+#   comment=Pins one nexus-data commit for changed paths and exact blob reads; streams revision-addressed cat-file replies without a whole-batch byte copy and obtains blob sizes before bounded payload batches. Reuses scoped Git logs for dates without reading the working tree.,
 # ]
 class GitRead:
-    """Pinned current and explicit prior Git blobs, with size-aware batches and no working-tree reads."""
+    """Pinned Git blobs streamed in size-aware batches, without working-tree or whole-batch copies."""
 
     def __init__(self, path):
         self.path = Path(path)
@@ -79,23 +79,50 @@ class GitRead:
         return self.read_at(self.sha, paths)
 
     def read_at(self, rev, paths):
-        """Read exactly these paths at one revision in a single cat-file batch."""
+        """Read one blob at a time from one cat-file process, releasing its bytes after decoding."""
         if not paths:
             return {}
-        raw = self.git("cat-file", "--batch", binary=True,
-                       input_bytes="".join(f"{rev}:{path}\n" for path in paths).encode("utf-8"))
-        stream, files = io.BytesIO(raw), {}
-        for path in paths:
-            header = stream.readline().decode("utf-8", "replace").rstrip("\n")
-            if header.endswith(" missing"):
-                files[path] = None
-                continue
-            _, kind, size = header.split()
-            size = int(size)
-            blob = stream.read(size)
-            if stream.read(1) != b"\n":
-                raise RuntimeError("git cat-file returned an incomplete object")
-            files[path] = blob.decode("utf-8", "replace") if kind == "blob" else None
+        started = time.monotonic()
+        files = {}
+        try:
+            # A file for stderr cannot fill a second pipe while stdout is being drained.
+            with tempfile.TemporaryFile() as errors, subprocess.Popen(
+                    ["git", "-C", str(self.path), "-c", "core.quotepath=false", "cat-file", "--batch"],
+                    stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=errors) as process:
+                try:
+                    for path in paths:
+                        # Request/reply pacing also avoids filling stdin behind a giant stdout reply.
+                        process.stdin.write(f"{rev}:{path}\n".encode("utf-8"))
+                        process.stdin.flush()
+                        header = process.stdout.readline()
+                        self.bytes_read += len(header)
+                        if not header:
+                            errors.seek(0)
+                            raise RuntimeError("git cat-file: " + errors.read().decode("utf-8", "replace").strip())
+                        header = header.decode("utf-8", "replace").rstrip("\n")
+                        if header.endswith(" missing"):
+                            files[path] = None
+                            continue
+                        _, kind, size = header.split()
+                        size = int(size)
+                        blob = process.stdout.read(size)
+                        self.bytes_read += len(blob)
+                        separator = process.stdout.read(1)
+                        self.bytes_read += len(separator)
+                        if len(blob) != size or separator != b"\n":
+                            raise RuntimeError("git cat-file returned an incomplete object")
+                        files[path] = blob.decode("utf-8", "replace") if kind == "blob" else None
+                        del blob
+                    process.stdin.close()
+                    returncode = process.wait(timeout=600)
+                except BaseException:
+                    process.kill()
+                    raise
+                if returncode:
+                    errors.seek(0)
+                    raise RuntimeError("git cat-file: " + errors.read().decode("utf-8", "replace").strip())
+        finally:
+            self.seconds += time.monotonic() - started
         return files
 
     def sizes(self, paths):
@@ -137,7 +164,7 @@ def first_since(args, cfg):
 
 def frontmatter(text):
     """Read the export's flat identity fields, including unescaped card titles."""
-    match = re.match(r"\A\ufeff?---[ \t]*\r?\n(.*?)\r?\n---[ \t]*(?:\r?\n|$)", text, re.S)
+    match = re.match(r"\A\ufeff?---[ \t]*\r?\n(.*?)\r?\n---[ \t]*(?:\r?\n|$)[\r\n]*", text, re.S)
     if not match:
         return {}, text
     # oc_export_layout.card_text writes titles literally, including ": " and "#".
@@ -147,7 +174,7 @@ def frontmatter(text):
         key, separator, value = line.partition(":")
         if separator:
             meta[key.strip()] = value.strip()
-    return meta, text[match.end():].lstrip("\r\n")
+    return meta, text[match.end():]
 
 
 def ap_core(value):
@@ -157,9 +184,9 @@ def ap_core(value):
 
 
 def _strip_frontmatter_body(text: str) -> str:
-    """A file's body without a leading `--- … ---` block, read without `frontmatter()` (a manifested file)."""
-    match = re.match(r"\A\ufeff?---[ \t]*\r?\n(.*?)\r?\n---[ \t]*(?:\r?\n|$)", text, re.S)
-    return text[match.end():].lstrip("\r\n") if match else text
+    """Strip a manifested file's header and blank lines in one slice, without parsing header fields."""
+    match = re.match(r"\A\ufeff?---[ \t]*\r?\n(.*?)\r?\n---[ \t]*(?:\r?\n|$)[\r\n]*", text, re.S)
+    return text[match.end():] if match else text
 
 
 def record(raw_title, text, meta, *, suffix=None, depth=1, parent=None):
@@ -536,10 +563,10 @@ def _manifest_added(reader, previous):
 #   id=opc-memory@l3_ingest,
 #   slice_labels=opc-memory,
 #   kind=ast,
-#   comment=Reads manifest-authoritative L3 records at one pinned commit and fails closed without root or advertised unit manifests. Diffs prior manifests to expand only changed records unless unit-wide metadata changed or the manifest is new; ignores updated_at noise. Prefetches indexed paths and dates once, then reads and reconciles unit-grouped 64-file / 16 MiB batches with explicit transactions and per-batch commits; oversized individual blobs travel alone. Publishes the Git watermark only after every batch and Manager stream succeeds, so interrupted backfills retain completed batches without claiming full coverage.,
+#   comment=Reads manifest-authoritative L3 records at one pinned commit and fails closed without root or advertised unit manifests. Diffs prior manifests to expand only changed records unless unit-wide metadata changed or the manifest is new; ignores updated_at noise. Prefetches indexed paths and dates once, then reconciles unit-grouped 64-file / 16 MiB batches with explicit commits; oversized blobs travel alone, source text is released before writing chunks and large commits best-effort trim the glibc heap. Publishes the Git watermark only after every batch and Manager stream succeeds, so interrupted backfills retain completed batches without claiming full coverage.,
 # ]
 def ingest(args, cfg, *, wf=None, repo=None):
-    """Diff manifest metadata and stream resumable L3 batches; publish coverage only on complete success."""
+    """Stream resumable L3 batches with early text release and heap trim; publish only complete coverage."""
     db = args.store
     now = int(getattr(args, "now_ms", None) or time.time() * 1000)
     reader = repo or GitRead(cfg["nexus_data"])
@@ -619,7 +646,8 @@ def ingest(args, cfg, *, wf=None, repo=None):
     titles = {row["program"]: row["title"] for row in db.execute(
         "SELECT program,title FROM docs WHERE level=3 AND kind='root' AND program IS NOT NULL")}
     titles.update({unit["unit_id"]: unit.get("title") for unit in units_by_core.values() if unit.get("unit_id")})
-    for batch in _path_batches(paths, reader.sizes(paths), groups):
+    sizes = reader.sizes(paths)
+    for batch in _path_batches(paths, sizes, groups):
         files = reader.read(batch)
         # Enclose the first upsert's savepoint as well as edges.copy_of in this batch transaction.
         if not db.in_transaction:
@@ -649,6 +677,7 @@ def ingest(args, cfg, *, wf=None, repo=None):
                 for item in items:
                     built = document(db, path, item, modified.get(path, 0), titles.get(program),
                                      unit_manifest=unit_manifest, record_manifest=record_manifest)
+                    del item["text"]
                     if retention.is_expired(3, built[0]["event_ts"], built[0].get("modified_ts"),
                                             now, cfg, admission=True):
                         counts["expired_skipped"] = counts.get("expired_skipped", 0) + 1
@@ -664,6 +693,8 @@ def ingest(args, cfg, *, wf=None, repo=None):
                 item = built = None
             del files
             db.commit()
+            if sum(sizes.get(path, 0) for path in batch) >= 4 * 1024 * 1024:
+                store.trim_heap()
         except BaseException:
             db.rollback()
             raise
