@@ -665,10 +665,10 @@ def test_native_launch_id_and_explicit_neon_agent_for_clock_and_tower(start_env,
     from types import SimpleNamespace
     import oc_receipt
     import oc_seat_posture as P
-    from oc_posture import CALL_FAMILIES
+    from allocator_providers import call_families as provider_call_families
 
     monkeypatch.setattr(P, "neon_gate_closed", lambda: None)
-    monkeypatch.setattr(P, "call_families", lambda: dict(CALL_FAMILIES))
+    monkeypatch.setattr(P, "call_families", lambda: provider_call_families())
     monkeypatch.setattr(P, "read_ladders", lambda: ({
         "wallclock_optimizers": {
             "preferred": ["sol61-xhigh", "opus55-xhigh"],
@@ -707,23 +707,25 @@ def test_native_launch_id_and_explicit_neon_agent_for_clock_and_tower(start_env,
     # Native launch receipt retains agy- session id and wait line for both clock and tower rows.
     monkeypatch.undo()
     sid = "agy-12345678-1234-4234-8234-123456789abc"
-    rec = oc_receipt.format_receipt(oc_receipt.build_receipt(
-        "ok", session=sid, socket="[ap:SOCKET]", agent="quick-neon-xhigh", allocation="created", ignited=True))
+    rec = oc_receipt.build_receipt(
+        "ok", session=sid, socket="[ap:SOCKET]", agent="quick-neon-xhigh", allocation="created", ignited=True)
     seen_cmds = []
 
-    def fake_run(cmd, *_a, **_k):
+    def fake_run(cmd, *_a, **_k):              # the seat writes its receipt into the caller-owned --receipt-file
         seen_cmds.append(cmd)
-        return SimpleNamespace(returncode=0, stdout=f"⚡ QUICK WORKER {sid} · quick-neon-xhigh\n{rec}\n", stderr="")
+        oc_receipt.write_receipt_file(cmd[cmd.index("--receipt-file") + 1], rec)
+        return SimpleNamespace(returncode=0, stdout=f"⚡ QUICK WORKER {sid} · quick-neon-xhigh\n", stderr="")
 
     monkeypatch.setattr(O.subprocess, "run", fake_run)
-    for row in (O.ROW, O.TOWER_ROW):
+    rows = (O.ROW, O.TOWER_ROW, O.VETO_ROW)
+    for row in rows:
         got, _, code = O.start_seat("quick-neon-xhigh", "[ap:SOCKET]", "[ap:ROOTAA]", row=row)
         assert got == sid and code == 0
         assert f"wait {sid}" in O.wait_line(got)
-    assert seen_cmds[0][2:] == ["quick", "--agent", "quick-neon-xhigh", "--socket", "[ap:SOCKET]",
-                                "--program", "[ap:ROOTAA]", "--row", O.ROW, "--no-wait", "--json"]
-    assert seen_cmds[1][2:] == ["quick", "--agent", "quick-neon-xhigh", "--socket", "[ap:SOCKET]",
-                                "--program", "[ap:ROOTAA]", "--row", O.TOWER_ROW, "--no-wait", "--json"]
+    for cmd, row in zip(seen_cmds, rows):
+        assert cmd[2:-2] == ["quick", "--agent", "quick-neon-xhigh", "--socket", "[ap:SOCKET]",
+                             "--program", "[ap:ROOTAA]", "--row", row, "--no-wait", "--json"]
+        assert cmd[-2] == "--receipt-file"
 
 
 def test_start_quick_agy_stamps_optimizer_mode_only_for_tower(monkeypatch):
@@ -767,7 +769,7 @@ def test_neon_optimizer_and_tower_quiesce_drain_and_closed_gate_on_real_scratch_
     import session_card as sc
     from claude_headless import card_writer
     from engine.meta import rules as meta_rules
-    from oc_posture import CALL_FAMILIES
+    from allocator_providers import call_families as provider_call_families
     from test_neon_account import AccountHarness, EMAIL_A, sha_id, until
     from test_neon_quiet import _write_proc_entry
 
@@ -862,12 +864,12 @@ def test_neon_optimizer_and_tower_quiesce_drain_and_closed_gate_on_real_scratch_
             }
             pick, passed = await asyncio.to_thread(
                 O.choose_seat, ladders, {"chatgpt": "wall", "claude": "wall", "neon": "cold"},
-                set(), dict(CALL_FAMILIES), agents=P.AGENTS)
+                set(), provider_call_families(), agents=P.AGENTS)
             assert pick is None and any("Neon start gate closed (drain)" in reason for reason in passed)
             monkeypatch.setattr(P, "read_ladders", lambda: (ladders, "[ap:UM3CSW]"))
             monkeypatch.setattr(P, "read_bands",
                                 lambda: ({"chatgpt": "wall", "claude": "wall", "neon": "cold"}, "22:00 UTC", None))
-            monkeypatch.setattr(P, "call_families", lambda: dict(CALL_FAMILIES))
+            monkeypatch.setattr(P, "call_families", lambda: provider_call_families())
             for mode in ("clock", "tower"):
                 start_env.clear()
                 rc = await asyncio.to_thread(O.cmd_start, "[ap:ROOTAA]", agent="quick-neon-xhigh", mode=mode)
@@ -1494,6 +1496,118 @@ def test_clock_mode_prompt_wording(start_env, state):
     assert "specific doubts" in prompt and "L1/L2" in prompt
     assert "program-shape cuts viciously" in prompt and "reward-to-risk" in prompt
     assert "oc.sh steer --manager --asks --file F" in prompt and "encouraged, never required" in prompt
+
+
+# ------------------------------------------------------------------------------ the side-channel veto seat
+
+@pytest.fixture
+def veto_env(start_env, monkeypatch):
+    """start_env with Neon known to the posture: its start gate open and its family cold."""
+    import oc_seat_posture as P
+    from allocator_providers import call_families as provider_call_families
+    monkeypatch.setattr(P, "neon_gate_closed", lambda: None)
+    monkeypatch.setattr(P, "call_families", lambda: provider_call_families())
+    monkeypatch.setattr(P, "read_bands", lambda: ({"chatgpt": "hot", "claude": "cold", "neon": "cold"},
+                                                  "22:00 UTC", None))
+    return start_env
+
+
+def test_a_veto_start_runs_neon_on_its_own_row_with_a_short_prompt_and_leaves_optimizer_state_alone(
+        veto_env, state, capsys):
+    existing = {"last_start": {"at": NOW - 2 * HOUR, "session": "cc-clock1", "socket": "[ap:CLK001]"},
+                "history": [{"at": NOW - 2 * HOUR, "session": "cc-clock1", "socket": "[ap:CLK001]"}],
+                "tower_history": ["ses_tower1"]}
+    O.save_state("[ap:ROOTAA]", dict(existing))
+    before = O.load_state("[ap:ROOTAA]")
+    note = state / "veto-note.txt"
+    note.write_text("Database Design [ap:SPEC02] rev 6; author session cc-author1\n")
+    assert O.main(["start", "ROOTAA", "--mode", "veto", "--note-file", str(note)]) == 0
+    out = capsys.readouterr().out
+    assert "digest_since" not in veto_env
+    assert veto_env["agent"] == "quick-neon-xhigh" and veto_env["row"] == O.VETO_ROW == "ANALYST.veto"
+    assert veto_env["parent"] == "[ap:ROOTAA]"
+    assert veto_env["name"] == "⚡ QUICK · SIDE-CHANNEL VETO · 08:00 UTC · quick-neon-xhigh"
+    prompt = veto_env["content"]
+    assert prompt.startswith("session_role: SIDE_CHANNEL_VETO\n")
+    for line in (O.VETO_PAGE, "side channels", "inferred or guessed state", "brittle", "never on correctness or fit",
+                 "`pass` or `fail`", "names the mechanism and where it sits",
+                 "SkyView: none recorded; this quick program's job [ap:JOBJOB] stands in",
+                 "Program: [ap:ROOTAA] · quick · The composer",
+                 "From the Conductor: Database Design [ap:SPEC02] rev 6; author session cc-author1"):
+        assert line in prompt, line
+    for absent in ("Digest:", "Hot list:", "cleared", "oc.sh optimizer done", "grill"):
+        assert absent not in prompt, absent
+    assert len(prompt.splitlines()) <= 12                                   # a few lines; the page carries the rest
+    assert O.load_state("[ap:ROOTAA]") == before                            # no clock or Tower state touched
+    assert "Veto seat started:" in out
+    assert "oc_seat.sh wait cc-12345678-1234-1234-1234-123456789abc --max 3000" in out
+
+
+def test_a_veto_start_falls_back_to_opus_xhigh_when_neons_gate_is_closed_and_never_lower(veto_env, monkeypatch, capsys):
+    import oc_seat_posture as P
+    monkeypatch.setattr(P, "neon_gate_closed", lambda: "Neon start gate closed (drain)")
+    assert O.cmd_start("[ap:ROOTAA]", mode="veto", note="[ap:SPEC02] rev 6") == 0
+    out = capsys.readouterr().out
+    assert veto_env["agent"] == "quick-opus55-xhigh" and veto_env["row"] == O.VETO_ROW
+    assert "neon-xhigh (Neon start gate closed (drain))" in out and "side_channel_veto" in out
+    veto_env.clear()
+    monkeypatch.setattr(P, "read_bands", lambda: ({"chatgpt": "cold", "claude": "wall", "neon": "cold"},
+                                                  "22:00 UTC", None))
+    assert O.cmd_start("[ap:ROOTAA]", mode="veto", note="[ap:SPEC02] rev 6") == 3      # never Sol, never cheaper
+    assert "content" not in veto_env and "agent" not in veto_env
+
+
+def test_a_veto_start_honours_its_own_seat_ladder_page_and_an_explicit_agent(veto_env, monkeypatch, capsys):
+    import oc_seat_posture as P
+    monkeypatch.setattr(P, "read_ladders", lambda: ({**LADDERS, "side_channel_veto": {"preferred": ["opus55-xhigh"]}},
+                                                    "[ap:UM3CSW]"))
+    assert O.cmd_start("[ap:ROOTAA]", mode="veto", note="[ap:SPEC02] rev 6") == 0
+    assert veto_env["agent"] == "quick-opus55-xhigh"
+    veto_env.clear()
+    assert O.cmd_start("[ap:ROOTAA]", mode="veto", note="[ap:SPEC02] rev 6", agent="opus55-max") == 0
+    assert veto_env["agent"] == "quick-opus55-max" and veto_env["row"] == O.VETO_ROW
+    capsys.readouterr()
+
+
+def test_a_veto_start_needs_the_draft_named_in_its_note_and_its_dry_run_writes_nothing(veto_env, state, capsys):
+    assert O.main(["start", "ROOTAA", "--mode", "veto"]) == 2
+    assert "--note-file" in capsys.readouterr().out and "content" not in veto_env
+    assert O.cmd_start("[ap:ROOTAA]", mode="veto", note="  \n") == 2 and "content" not in veto_env
+    capsys.readouterr()
+    assert O.cmd_start("[ap:ROOTAA]", mode="veto", note="[ap:SPEC02] rev 6", dry_run=True) == 0
+    out = capsys.readouterr().out
+    assert "socket (not written): ⚡ QUICK · SIDE-CHANNEL VETO · 08:00 UTC · quick-neon-xhigh" in out
+    assert "│ session_role: SIDE_CHANNEL_VETO" in out
+    assert f"--agent quick-neon-xhigh --socket [ap:‹socket›] --program [ap:ROOTAA] --row {O.VETO_ROW}" in out
+    assert "content" not in veto_env and "agent" not in veto_env
+    assert not (state / "programs" / "ROOTAA.json").exists()
+
+
+def test_the_veto_prompt_names_the_skyview_from_the_engine_record_and_never_guesses_one():
+    full = {**RECORDS, "name": "[ap:ROOTAA] PROGRAM · The composer", "quick": False, "plan": "[ap:STATES]"}
+
+    def veto(records):
+        return O.compose_prompt(program="[ap:ROOTAA]", records=records, closed=set(), note="[ap:SPEC02]", mode="veto")
+    assert "SkyView: [ap:SKYVW1] (the program's engine record): read it in full before you rule" in veto(
+        {**full, "skyview": "[ap:SKYVW1]", "skyview_known": True})
+    assert "SkyView: none recorded in the engine: ask the Conductor" in veto({**full, "skyview": None,
+                                                                          "skyview_known": True})
+    unread = veto({**full, "skyview": None, "skyview_known": False})
+    assert "SkyView: unknown: the engine's program record could not be read; ask the Conductor" in unread
+    assert "[ap:STATES] stands in" not in unread
+
+
+def test_the_veto_row_is_its_own_registered_identity_never_a_clock_pass_or_a_tower():
+    import oc_stamp
+    from engine.meta import rules
+    assert oc_stamp.ROWS["ANALYST.veto"] == "side-channel veto"
+    assert oc_stamp.role_row("SIDE_CHANNEL_VETO") == "ANALYST.veto"
+    assert oc_stamp.telemetry_role("ANALYST.veto") == "SIDE-CHANNEL VETO"
+    assert oc_stamp.reply_to_program("ANALYST.veto") is False
+    member = {"id": "ses_veto", "created": NOW, "phase": "running", "state": "open",
+              "facts": {"metadata": {"row": "ANALYST.veto"}}, "role": "ANALYST.veto"}
+    projected = rules.clock_passes([member], coverage="complete")
+    assert projected["passes"] == [] and projected["excluded_towers"] == []
 
 
 # ------------------------------------------------------------------------------ C01JB2 & backfill-state

@@ -160,10 +160,11 @@ def _rate(role, mid=2.0):
 
 
 @pytest.mark.parametrize("code", list(FROZEN_ROWS))
-def test_every_frozen_code_keeps_telemetry_parity_except_the_named_tower_addition(code):
+def test_every_frozen_code_keeps_telemetry_parity_except_the_named_tower_and_veto_additions(code):
     stamp = registry()
     telemetry = importlib.import_module("oc_telemetry")
-    expected = "TOWER ANALYST" if code == "ANALYST.tower" else _frozen_telemetry_role(code)
+    named = {"ANALYST.tower": "TOWER ANALYST", "ANALYST.veto": "SIDE-CHANNEL VETO"}
+    expected = named[code] if code in named else _frozen_telemetry_role(code)
     assert stamp.telemetry_role(code) == expected
     assert telemetry._row_to_role(code) == expected
 

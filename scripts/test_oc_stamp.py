@@ -441,13 +441,15 @@ def test_relay_stamp_entries_are_additive_and_keep_the_family_order():
     assert "oc_relay" in S.LAUNCHERS
     # H04's JSON registry baseline preserves family order and the published labels. Later additive rows (the
     # allocator agent's MGR_TOOL.allocator, after MGR_TOOL.watch; the return door's launcher; the wall-clock
-    # optimizer's ANALYST.wallclock and its role word) are left out of the frozen hash the same way.
-    later = {"MGR_TOOL.allocator", "MGR_TOOL.inbox", "CONDUCTOR.fork", "ANALYST.wallclock"}
+    # optimizer's ANALYST.wallclock and its role word; the side-channel veto seat's ANALYST.veto and its role word)
+    # are left out of the frozen hash the same way.
+    later = {"MGR_TOOL.allocator", "MGR_TOOL.inbox", "CONDUCTOR.fork", "ANALYST.wallclock", "ANALYST.veto"}
     old = {
         "ROWS": ({k: v for k, v in S.ROWS.items() if k not in additions and k not in later},
                  "1a5256318562432a0edccd401ba1dd98379559ad61eaeec44e562451edd5f49e"),
         "ROLE_ROWS": ({k: v for k, v in S.ROLE_ROWS.items() if k not in roles
-                       and k not in ("wall-clock optimizer", "wall clock optimizer", "wallclock optimizer")},
+                       and k not in ("wall-clock optimizer", "wall clock optimizer", "wallclock optimizer",
+                                     "side channel veto")},
                       "ee09b8d8b32d1f3b8a5fa81b19992ed8f906445e4e0e0457d497b0667cc587b4"),
         "LAUNCHERS": (tuple(x for x in S.LAUNCHERS if x not in
                             ("oc_relay", "oc_seat.fork_self_conductor", "oc_seat.fork_return_conductor")),
@@ -601,7 +603,7 @@ def test_h04_registered_empty_telemetry_role_never_falls_through(tmp_path, monke
 def test_h04_catalog_telemetry_and_allocator_parity_across_all_rows():
     catalog = S.catalog()
     descriptor = S.descriptor_dict()
-    assert len(catalog) == 127
+    assert len(catalog) == 128
     telemetry_mismatch = [(code, role.telemetry_role, S.telemetry_role(code))
                           for code, role in catalog.items() if role.telemetry_role != S.telemetry_role(code)]
     block_mismatch = [(code, role.allocator_block, S.allocator_block(code))

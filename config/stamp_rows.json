@@ -657,6 +657,14 @@
       "allocator_seat_kind": "",
       "reply_to_program": false
     },
+    "ANALYST.veto": {
+      "label": "side-channel veto",
+      "seat_role_id": "side_channel_veto",
+      "ledger_seat_role": "side-channel veto",
+      "telemetry_role": "SIDE-CHANNEL VETO",
+      "allocator_seat_kind": "",
+      "reply_to_program": false
+    },
     "ANALYST.test_runner": {
       "label": "test runner and evidence collector",
       "seat_role_id": "test_runner"
@@ -778,6 +786,7 @@
     "wall-clock optimizer": "ANALYST.wallclock",
     "wall clock optimizer": "ANALYST.wallclock",
     "wallclock optimizer": "ANALYST.wallclock",
+    "side channel veto": "ANALYST.veto",
     "navigator": "READER.navigator",
     "planner": "READER.planner",
     "prose worker": "PROSE.prose",

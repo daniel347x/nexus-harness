@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """oc_optimizer.py — the wall-clock optimizer's scripts: the digest, and the pass's start, end, skip and status.
 
-    bash /mnt/e/__daniel347x/__Dan_Root/__repos/opencode-companion/scripts/oc.sh optimizer start "[ap:ROOT]" [--mode clock|tower] [--note-file F] [--agent A] [--dry-run]
+    bash /mnt/e/__daniel347x/__Dan_Root/__repos/opencode-companion/scripts/oc.sh optimizer start "[ap:ROOT]" [--mode clock|tower|veto] [--note-file F] [--agent A] [--dry-run]
     bash …/oc.sh optimizer done "[ap:ROOT]" --hot-list "[ap:H]" --next 3h|none [--why-file F]
     bash …/oc.sh optimizer skip "[ap:ROOT]" --until 2026-12-05T03:00Z|4h|done --why-file F   ·   --clear
     bash …/oc.sh optimizer release "[ap:ROOT]" --session ID --why-file F
@@ -19,7 +19,11 @@ ladder (exit 3 when no rung is open), writes the socket and its prompt, starts t
 background wait. With `--mode tower` it uses the same frontier ladder and the distinct `ANALYST.tower` birth row,
 builds no digest, writes a Tower clearance prompt, leaves clock-mode pass state (`last_start`, `last_done`, `skip`,
 `reminders`) and the hot list untouched, and never asks the Tower to call `done` (its session is recorded under
-`tower_history` so the single clock-pass projection keeps clock cadence isolated). Clock passes end with `done`, which
+`tower_history` so the single clock-pass projection keeps clock cadence isolated). The same command starts the
+side-channel veto seat (`--mode veto`, its page [ap:QBVKQP]): one frontier seat that rules `pass` or `fail` on one
+specification draft or remediation revision, named in its note, on side channels, inferred state and brittle made-up
+algorithms alone; its seat is the `side_channel_veto` ladder (built in: Neon xhigh, then Opus 5.5 xhigh, never cheaper),
+its birth row `ANALYST.veto`, and it writes no optimizer state. Clock passes end with `done`, which
 records what the pass assessed; `skip` is the Conductor's recorded exception; `release` is the operator's word that a
 pass which cannot settle holds its slot no longer; `status` says what is due where. `sweep` is the
 oc-optimizer.timer's doorbell (every 30 minutes, installed by `install` on the Manager's or the Desk's word): it reminds
@@ -502,8 +506,13 @@ LADDER = "wallclock_optimizers"       # the seat ladders page's ladder for this 
 DEFAULT_LADDER = {"preferred": ["sol61-xhigh", "opus55-xhigh"], "acceptable": ["sol61-max", "opus55-max"],
                   "last_resort": ["neon-xhigh"]}  # design §4 + Neon (Dan, 2026-12-11), used only when the page has no such ladder
 TIERS = ("preferred", "acceptable", "last_resort")
-MODES = ("clock", "tower")
+MODES = ("clock", "tower", "veto")
 MANUAL = "[ap:3XGMY1]"
+VETO_ROW = "ANALYST.veto"             # the side-channel veto seat's own birth row: never a clock pass, never a Tower
+VETO_LADDER = "side_channel_veto"     # its seat ladder on the ladders page, when the page names one
+DEFAULT_VETO_LADDER = {"preferred": ["neon-xhigh"], "acceptable": ["opus55-xhigh"],
+                       "last_resort": []}  # Neon at xhigh (Dan, 2026-12-13), else Opus at xhigh, never cheaper
+VETO_PAGE = "[ap:QBVKQP]"             # 🛑 SIDE-CHANNEL VETO: the seat's page, which its short prompt points at
 FIRST_PASS_AFTER_S = 2 * 3600         # a program's first pass is due once it has run this long
 NO_DONE_NEXT_S = 2 * 3600             # a pass that ended without `done` (its seat died): the next is due this long after
 NEXT_RANGE_S = (3600, 12 * 3600)      # `done --next` takes 1h–12h, or none
@@ -927,14 +936,15 @@ def pass_timing(st: dict, facts: dict, now: float) -> dict:
 
 # --------------------------------------------------------------------------------------------- the pass's seat
 
-def ladder_rungs(ladders: dict | None) -> tuple[list[tuple[str, str]], bool]:
-    """[(tier, seat)] of the wallclock_optimizers ladder in tier order, and whether it came from the page (else the
-    built-in DEFAULT_LADDER). A tier may be a single seat."""
-    ladder = (ladders or {}).get(LADDER)
+def ladder_rungs(ladders: dict | None, *, name: str = LADDER,
+                 default: dict | None = None) -> tuple[list[tuple[str, str]], bool]:
+    """[(tier, seat)] of the named ladder (wallclock_optimizers unless told otherwise) in tier order, and whether it
+    came from the page (else the built-in default: DEFAULT_LADDER unless told otherwise). A tier may be one seat."""
+    ladder = (ladders or {}).get(name)
     from_page = isinstance(ladder, dict)
     rungs = []
     for tier in TIERS:
-        listed = (ladder if from_page else DEFAULT_LADDER).get(tier) or []
+        listed = (ladder if from_page else (default or DEFAULT_LADDER)).get(tier) or []
         listed = [listed] if isinstance(listed, str) else listed if isinstance(listed, (list, tuple)) else []
         rungs += [(tier, s.strip()) for s in listed if isinstance(s, str) and s.strip()]
     return rungs, from_page
@@ -944,15 +954,16 @@ def ladder_rungs(ladders: dict | None) -> tuple[list[tuple[str, str]], bool]:
 #   id=oc-optimizer@choose_seat,
 #   slice_labels=opc-basic,opc-allocator,
 #   kind=ast,
-#   comment=Choose a wall-clock optimizer (clock pass, Tower or once-over) from registered quick agents or native quick aliases within each ladder tier by room; unknown quota is not cold or a wall, closed families stay closed, Neon rungs skip whenever the H2 Neon start gate is closed, and page order breaks ties. No launchable rung returns None.,
+#   comment=Choose a wall-clock optimizer (clock pass, Tower or once-over) or a side-channel veto seat from registered quick agents or native quick aliases within each tier of its ladder (wallclock_optimizers, or side_channel_veto with its built-in Neon-then-Opus default) by room; unknown quota is not cold or a wall, closed families stay closed, Neon rungs skip whenever the H2 Neon start gate is closed, and page order breaks ties. No launchable rung returns None.,
 # ]
 def choose_seat(ladders: dict | None, bands: dict | None, closed, families: dict[str, str], *,
-                agents: Path | None = None) -> tuple[dict | None, list[str]]:
+                agents: Path | None = None, ladder: str = LADDER,
+                default: dict | None = None) -> tuple[dict | None, list[str]]:
     """Choose a registered file or native quick alias; return the seat and every rung passed over."""
     from background_seat_policy import is_neon
     from oc_seat_posture import AGENTS, family_of, model_of_agent, neon_gate_closed
     agents = agents or AGENTS
-    rungs, _ = ladder_rungs(ladders)
+    rungs, _ = ladder_rungs(ladders, name=ladder, default=default)
     closed, passed = set(closed or ()), []
     gate_checked, gate_closed = False, None
     for tier in TIERS:
@@ -1089,23 +1100,41 @@ def _title(name: str) -> str:
 
 
 def socket_title(since: float, agent: str, *, mode: str = "clock") -> str:
-    """The pass's socket title: clock mode (design §9) or Tower mode (design [ap:MYMMK5] §4)."""
+    """The seat's socket title: clock mode (design §9), Tower mode (design [ap:MYMMK5] §4) or the side-channel veto
+    seat (its page VETO_PAGE)."""
     stamp = time.strftime("%H:%M", time.gmtime(since))
     if mode == "tower":
         return f"⚡ QUICK · THE TOWER · WALL-CLOCK OPTIMIZER · {stamp} UTC · {agent}"
+    if mode == "veto":
+        return f"⚡ QUICK · SIDE-CHANNEL VETO · {stamp} UTC · {agent}"
     return f"⚡ QUICK · WALL-CLOCK OPTIMIZER · since {stamp} UTC · {agent}"
+
+
+def _skyview_line(records: dict, plan: str | None, *, read: str, ask: str) -> str:
+    """The `SkyView:` line from the program's engine record, never guessed: recorded; unknown when the record could
+    not be read; a quick program's job standing in; or none recorded. `read` and `ask` say when the seat reads it in
+    full or asks the Conductor for it."""
+    skyview = records.get("skyview")
+    if skyview:
+        return f"{skyview} (the program's engine record): {read}"
+    if records.get("skyview_known") is False:
+        return f"unknown: the engine's program record could not be read; ask the Conductor for it {ask}"
+    if records.get("quick") and plan:
+        return f"none recorded; this quick program's job {plan} stands in: read it in full {ask}"
+    return f"none recorded in the engine: ask the Conductor for it {ask}"
 
 
 # @beacon[
 #   id=oc-optimizer@compose_prompt,
 #   slice_labels=opc-optimizer-clock,opc-basic,opc-addressing,
 #   kind=ast,
-#   comment=Composes the Tower-mode or clock-mode optimizer prompt from Room's allocator projection and the program's records, emitting canonical scripts/oc.sh commands via published_source.stable_entry; the Tower prompt states correct architecture as the Tower's absolute first priority (never cleared on a weak or brittle architecture without the human's approval), names the program's SkyView from its engine record (a quick program's job when none; otherwise none recorded or unknown, ask the Conductor), asks for a clearance ruling and never for optimizer done.,
+#   comment=Composes the clock-mode, Tower-mode or side-channel veto prompt from Room's allocator projection and the program's records, emitting canonical scripts/oc.sh commands via published_source.stable_entry; the Tower prompt states correct architecture as the Tower's absolute first priority (never cleared on a weak or brittle architecture without the human's approval) and asks for a clearance ruling, never for optimizer done; the veto prompt is a few lines pointing at its page VETO_PAGE and asks only for pass or fail on side channels, inferred or guessed state and brittle made-up algorithms, never correctness or fit. Both name the program's SkyView from its engine record (a quick program's job when none; otherwise none recorded or unknown, ask the Conductor).,
 # ]
 def compose_prompt(*, program: str, records: dict, since: float | None = None, until: float | None = None,
                    digest_path: str | None = None, previous: dict | None = None,
                    allocator: dict | None = None, closed, note: str | None, mode: str = "clock") -> str:
-    """The pass's socket note: clock mode ([ap:65EZ1F] §7 + specific doubts) or Tower mode ([ap:MYMMK5] §4)."""
+    """The seat's socket note: clock mode ([ap:65EZ1F] §7 + specific doubts), Tower mode ([ap:MYMMK5] §4) or the
+    side-channel veto seat (a few lines; its page VETO_PAGE carries the rest)."""
     plan = records.get("plan")
     plan_line = (f"the job {plan}" if records.get("quick") else f"ConductorState {plan}") if plan else "none recorded"
     maps = ", ".join(records.get("maps") or []) or (f"see the StageConfiguration {records['stage']}"
@@ -1113,16 +1142,27 @@ def compose_prompt(*, program: str, records: dict, since: float | None = None, u
     alloc = _allocator_line(allocator, closed)
     title = _title(records.get("name") or "")
     note_text = note.strip() if note and note.strip() else "nothing"
+    if mode == "veto":
+        skyview_line = _skyview_line(records, plan, read="read it in full before you rule", ask="before you rule")
+        return "\n".join([
+            "session_role: SIDE_CHANNEL_VETO",
+            (f"You are this program's side-channel veto seat. Read your page first, in full: {VETO_PAGE}. "
+             "Your one job is to rule `pass` or `fail` on the draft named below, on one thing only: side channels, "
+             "inferred or guessed state, and brittle, made-up algorithms that do not use the ground truth at the core "
+             "of the data model; never on correctness or fit. You edit nothing but this socket."),
+            "",
+            f"Program: {program} · {'quick' if records.get('quick') else 'full'} · {title}",
+            f"SkyView: {skyview_line}",
+            f"From the Conductor: {note_text}",
+            "",
+            f"Run every oc_* command as bash {stable_entry('scripts/oc.sh', origin=__file__)} ‹name›.",
+            "End with `pass` or `fail` in `## Result` of this socket; each `fail` names the mechanism and where it "
+            "sits, nothing else.",
+        ]) + "\n"
     if mode == "tower":
-        skyview = records.get("skyview")
-        if skyview:
-            skyview_line = f"{skyview} (the program's engine record): read it in full before your first round, reread it before you rule"
-        elif records.get("skyview_known") is False:
-            skyview_line = "unknown: the engine's program record could not be read; ask the Conductor for it before your first round"
-        elif records.get("quick") and plan:
-            skyview_line = f"none recorded; this quick program's job {plan} stands in: read it in full before your first round"
-        else:
-            skyview_line = "none recorded in the engine: ask the Conductor for it before your first round"
+        skyview_line = _skyview_line(records, plan,
+                                     read="read it in full before your first round, reread it before you rule",
+                                     ask="before your first round")
         return "\n".join([
             "session_role: WALLCLOCK_OPTIMIZER",
             (f"You are this program's wall-clock optimizer in **Tower mode** (one combined flight by default, or optional takeoff and landing when chosen by the caller — never your choice to split). Read your manual first: {MANUAL} (§6). "
@@ -1261,16 +1301,22 @@ def _require_conductor_hold(program: str) -> None:
 #   id=oc-optimizer@cmd_start,
 #   slice_labels=opc-optimizer-clock,opc-basic,
 #   kind=ast,
-#   comment=Start a clock optimizer or a Tower through the wallclock_optimizers frontier ladder (including Neon behind the H2 start gate, and explicit --agent overrides). Facts, passes and closure are Room's (work_facts, clock_passes, allocator); unreadable facts or allocator authority refuse. Clock mode snapshots the pass's assessed work IDs and coverage at start, preserves its single-pass digest cadence and clears skip/reminders under mutate_state; Tower mode births with the ANALYST.tower row, records only tower_history and leaves the hot list untouched. Dry runs read only.,
+#   comment=Start a clock optimizer or a Tower through the wallclock_optimizers frontier ladder, or the side-channel veto seat through its side_channel_veto ladder (built-in default Neon xhigh, then Opus 5.5 xhigh, never cheaper), each with Neon behind the H2 start gate and explicit --agent overrides. Facts, passes and closure are Room's (work_facts, clock_passes, allocator); unreadable facts or allocator authority refuse. Clock mode snapshots the pass's assessed work IDs and coverage at start, preserves its single-pass digest cadence and clears skip/reminders under mutate_state; Tower mode births with the ANALYST.tower row, records only tower_history and leaves the hot list untouched; veto mode needs the draft named in its note, births with the ANALYST.veto row and writes no optimizer state. Dry runs read only.,
 # ]
 def cmd_start(program: str, *, agent: str | None = None, note: str | None = None, dry_run: bool = False,
               mode: str = "clock") -> int:
     if mode not in MODES:
-        print(f"❌ --mode {mode!r}: choose clock or tower")
+        print(f"❌ --mode {mode!r}: choose clock, tower or veto")
+        return 2
+    tower, veto = mode == "tower", mode == "veto"
+    if veto and not (note and note.strip()):
+        print("❌ --mode veto rules on one specification draft or remediation revision: name it in --note-file "
+              "(its handle and rev, its author's session id, and on a remediation round the `fail` it answers). "
+              "Nothing started.")
         return 2
     _require_conductor_hold(program)
-    tower = mode == "tower"
-    row = TOWER_ROW if tower else ROW
+    row = TOWER_ROW if tower else VETO_ROW if veto else ROW
+    ladder_name, ladder_default = (VETO_LADDER, DEFAULT_VETO_LADDER) if veto else (LADDER, DEFAULT_LADDER)
     now = _now()
     st = load_state(program)
     facts = program_facts(program)
@@ -1278,7 +1324,7 @@ def cmd_start(program: str, *, agent: str | None = None, note: str | None = None
         print(f"❌ {program}'s program facts could not be read ({facts['error']}); nothing started")
         return 1
     timing = None
-    if not tower:
+    if mode == "clock":
         timing = pass_timing(st, facts, now)
         if timing["state"] == "running":
             print(f"⛔ a wall-clock optimizer pass already runs in {program}: {timing['running']} "
@@ -1305,40 +1351,47 @@ def cmd_start(program: str, *, agent: str | None = None, note: str | None = None
         explicit = agent if agent.startswith("quick-") else f"quick-{agent}"
         gate_closed = neon_gate_closed() if is_neon(agent=explicit) else None
         if gate_closed:
-            print(f"⚠️ Explicit optimizer {explicit} skipped: {gate_closed}; using the next open rung.")
-            seat, passed = choose_seat(ladders, bands, closure.families, call_families())
+            print(f"⚠️ Explicit {'veto seat' if veto else 'optimizer'} {explicit} skipped: {gate_closed}; "
+                  "using the next open rung.")
+            seat, passed = choose_seat(ladders, bands, closure.families, call_families(), ladder=ladder_name,
+                                       default=ladder_default)
         else:
             seat = {"agent": explicit, "seat": agent, "tier": "--agent"}
             passed = []
     else:
-        seat, passed = choose_seat(ladders, bands, closure.families, call_families())
+        seat, passed = choose_seat(ladders, bands, closure.families, call_families(), ladder=ladder_name,
+                                   default=ladder_default)
+    kind = 'quick' if records['quick'] else 'full'
     if tower:
-        print(f"🗼 The Tower · wall-clock optimizer · {program} · {'quick' if records['quick'] else 'full'} · "
-              f"{_title(records['name'])[:90]}")
+        print(f"🗼 The Tower · wall-clock optimizer · {program} · {kind} · {_title(records['name'])[:90]}")
+    elif veto:
+        print(f"🛑 The side-channel veto seat · {program} · {kind} · {_title(records['name'])[:90]}")
     else:
-        print(f"🏎️ Wall-clock optimizer · {program} · {'quick' if records['quick'] else 'full'} · "
-              f"{_title(records['name'])[:90]}")
+        print(f"🏎️ Wall-clock optimizer · {program} · {kind} · {_title(records['name'])[:90]}")
         print(f"   last pass: {timing['last'] and timing['last'].get('session') or 'none'} · {timing['why']}")
     posture = at or "unreadable"
     if band_error:
         posture += f" ({band_error})"
+    from_page = ladder_rungs(ladders, name=ladder_name, default=ladder_default)[1]
     print(f"   posture {posture} · ladder "
-          f"{LADDER} from {source if ladder_rungs(ladders)[1] else 'the built-in default'} · allocator "
+          f"{ladder_name} from {source if from_page else 'the built-in default'} · allocator "
           f"{_allocator_line(facts.get('allocator'), closure.families)}")
     if not seat:
-        print(f"⏳ no rung of {LADDER} is open: {'; '.join(passed) or 'the ladder is empty'}. Nothing below frontier "
-              "runs this pass: retry at the next doorbell (30 min) or once `oc.sh posture` shows ChatGPT, Claude or "
-              "Neon open, or name another frontier seat with --agent. Nothing started.")
+        retry = ("retry once `oc.sh posture` shows Neon's start gate or Claude open" if veto else
+                 "retry at the next doorbell (30 min) or once `oc.sh posture` shows ChatGPT, Claude or Neon open")
+        print(f"⏳ no rung of {ladder_name} is open: {'; '.join(passed) or 'the ladder is empty'}. Nothing below "
+              f"frontier runs{'' if veto else ' this pass'}: {retry}, or name another frontier seat with --agent. "
+              "Nothing started.")
         return 3
     print(f"   seat: {seat['agent']} ({seat['tier']}" + (f", {seat['family']} {seat['band']}" if seat.get('family') else "")
           + ")" + (f" · passed over: {'; '.join(passed)}" if passed else ""))
     parent = records["working"]["uuid"] if records.get("working") else program
     work = facts.get("work_facts") if isinstance(facts.get("work_facts"), dict) else {}
     digest_path, window_since = None, None
-    if tower:
-        title = socket_title(now, seat["agent"], mode="tower")
+    if tower or veto:
+        title = socket_title(now, seat["agent"], mode=mode)
         prompt = compose_prompt(program=program, records=records, allocator=facts.get("allocator"),
-                                closed=closure.families, note=note, mode="tower")
+                                closed=closure.families, note=note, mode=mode)
     else:
         previous = timing["last"]
         since = (previous or {}).get("started")
@@ -1378,6 +1431,13 @@ def cmd_start(program: str, *, agent: str | None = None, note: str | None = None
         return 1
     import oc_doorbell
     bg = oc_doorbell.background_how(oc_doorbell.nearest_runtime(os.environ))
+    if veto:
+        print(f"🚀 Veto seat started: {sid} · {seat['agent']} · socket {socket}")
+        print(f"🛎️ Collect it beside your wait, {bg}; exit 2 = still running, start the same wait again:\n   {wait_line(sid)}")
+        print(f"   Record it as support (quick_state.support, or ConductorState in_flight): the side-channel veto seat · "
+              f"{socket} · {sid}. Its Result is `pass` or `fail`; a `fail` sends the draft to a remediation revision "
+              "that removes what failed, and the veto seat runs again on that revision.")
+        return 0
     if tower:
         def remember(state):
             state["tower_history"] = [sid, *(t for t in state.get("tower_history") or () if t != sid)][:HISTORY_CAP]
@@ -2416,10 +2476,12 @@ def main(argv: list[str] | None = None) -> int:
     sub = ap.add_subparsers(dest="verb", required=True)
     s = sub.add_parser("start", help="start a wall-clock optimizer pass (clock mode, default: digest, seat, socket, "
                                      "--no-wait start; exit 2 a pass runs, 3 no rung open) or a Tower clearance seat "
-                                     "(--mode tower: one combined flight by default, or optional takeoff/landing; no digest, leaves clock state untouched)")
+                                     "(--mode tower: one combined flight by default, or optional takeoff/landing; no digest, leaves clock state untouched) "
+                                     "or the side-channel veto seat (--mode veto: pass or fail on one draft; writes no optimizer state)")
     s.add_argument("program", help='program root handle, e.g. "[ap:BJZ5G4]"')
     s.add_argument("--mode", choices=MODES, default="clock",
-                   help="clock (default: wall-clock pass with digest and hot list) or tower (specification clearance — one combined flight by default, or optional takeoff/landing; no digest or hot list)")
+                   help="clock (default: wall-clock pass with digest and hot list), tower (specification clearance — one combined flight by default, or optional takeoff/landing; no digest or hot list) "
+                        "or veto (the side-channel veto seat on one specification draft or remediation revision, named in --note-file)")
     s.add_argument("--note-file", help="what only the Conductor knows (what comes next, a suspicion), passed verbatim "
                                        "into the prompt; - reads stdin")
     s.add_argument("--agent", help="another frontier seat (a quick-* agent), as a StageConfiguration "
