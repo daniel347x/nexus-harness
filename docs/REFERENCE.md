@@ -2540,6 +2540,11 @@ Universal Brief Template [ap:CDRDBM] §7). Its seat is the `side_channel_veto` l
 start gate, then Opus 5.5 xhigh, never cheaper; exit 3 when neither is open), its birth row `ANALYST.veto`, and it writes
 no optimizer state.
 
+`oc.sh optimizer resume "[ap:ROOT]" --session ID --mode tower|veto [--note-file F]` continues a Tower flight or a veto
+seat warm (renewed clearance of a revised draft): it writes the new socket with the same `compose_prompt` a start uses, so
+the architecture paragraph and the `SkyView:` line come from code, then runs `oc_seat.sh resume --no-wait` with the mode's
+send-stamp row; exit 3 when the seat's context is full (start a fresh one).
+
 `background_seat_policy` enforces Dan's standing/background Neon exclusion independently of posture and editable or
 cached ladders for the inbox, allocator, watch, memory/Desk seats, automatic Desk report writers, engine daily pass,
 boom finder, sealed writers and background/tool-mode helpers; other model families remain subject only to their existing rules.
