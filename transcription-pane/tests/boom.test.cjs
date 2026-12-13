@@ -91,7 +91,9 @@ test('a failed refresh keeps the last good payload and its clocks, with its erro
   const boom=load(),t=deferred(),m=boom.createModel({transport:t.transport,clock:()=>1800000000000});
   m.select('[ap:ABC123]');t.answer(0,200,{...env('programReady'),servedAt:1800000000000,cacheHit:false});await flush();
   const s=m.program('[ap:ABC123]'),held=s.payload;
-  m.select('[ap:ABC123]',{refresh:true});t.answer(1,502,{schemaVersion:1,mode:'program',status:'error',error:'oc.sh view --json gave no output (exit 2): boom',servedAt:1,cacheHit:false});await flush();
+  const message='oc.sh view --json gave no output (exit 2): boom';
+  m.select('[ap:ABC123]',{refresh:true});t.answer(1,502,{schemaVersion:1,mode:'program',status:'error',ok:false,message,
+    error:{code:'error',severity:'error',message,details:{}},servedAt:1,cacheHit:false});await flush();
   assert.equal(s.payload,held);assert.equal(s.payload.asOf,1800000000000);assert.equal(s.payload.entries[0].detail.summary.at,1799999700000);
   assert.equal(s.error,'oc.sh view --json gave no output (exit 2): boom');
   m.select('[ap:ABC123]',{refresh:true});t.answer(2,0,null);await flush();
@@ -103,6 +105,54 @@ test('a failed refresh keeps the last good payload and its clocks, with its erro
   // Only the newest request decides the error: an older failure after a newer success says nothing.
   m.select('[ap:ABC123]');m.select('[ap:ABC123]');t.answer(6,200,{...env('programReady',{asOf:1800000100000}),servedAt:1,cacheHit:true});await flush();
   t.answer(5,502,{error:'late failure'});await flush();assert.equal(s.error,null);
+});
+
+test('structured HTTP failures show the message in every read slot and the mounted error, without changing the reply',async()=>{
+  const cases=[
+    [400,'error','a Boom program handle is [ap:CORE]'],
+    [409,'error','Two accounts match.'],
+    [502,'error','oc.sh view --json gave no output (exit 2): view: error: unrecognized arguments: --json'],
+    [503,'boom_not_migrated','The cutover stamp is gone.'],
+  ];
+  for(const [status,code,message] of cases){
+    const data={schemaVersion:1,status:'error',ok:false,message,error:{code,severity:'error',message,details:{source:'fixture'}}};
+    const before=JSON.stringify(data),boom=load(),{host}=domHost(),ui=boom.mount(host,{transport:async()=>({status,data})}),m=ui.model;
+    assert.equal(await m.loadList(),false);
+    assert.equal(m.list().error,message);
+    assert.equal(ui.element.querySelectorAll('.boom-error')[0].textContent,'⚠ '+message);
+    assert.equal(await m.select('[ap:ABC123]'),false);assert.equal(m.program('[ap:ABC123]').error,message);
+    assert.equal(await m.loadQuestions('[ap:ABC123]'),false);assert.equal(m.questions('[ap:ABC123]').error,message);
+    assert.equal(await m.chooseAnswer('[ap:ABC123]','run-1'),false);assert.equal(m.answer('[ap:ABC123]','run-1').error,message);
+    assert.equal(await m.loadCast('[ap:ABC123]'),false);assert.equal(m.cast('[ap:ABC123]').error,message);
+    assert.equal(JSON.stringify(data),before,'presentation leaves the message, code and details untouched');
+  }
+});
+
+test('structured HTTP error text uses a nonblank message before its code and never stringifies an object',async()=>{
+  const cases=[
+    [{code:'boom_not_migrated',message:'  The cutover stamp is gone.  '},'The cutover stamp is gone.'],
+    [{code:'boom_not_migrated',message:' \n '},'boom_not_migrated'],
+    [{code:'store_unavailable'},'store_unavailable'],
+    [{code:{bad:'code'},message:{bad:'message'}},'HTTP 503'],
+    [{code:' ',message:''},'HTTP 503'],
+  ];
+  for(const [error,expected] of cases){
+    const m=load().createModel({transport:async()=>({status:503,data:{ok:false,error}})});
+    await m.loadList();assert.equal(m.list().error,expected);
+  }
+});
+
+test('structured HTTP failures retain their message when a command is unconfirmed or an operation poll fails',async()=>{
+  const message='The cutover stamp is gone.',data={schemaVersion:1,status:'error',ok:false,message,
+    error:{code:'boom_not_migrated',severity:'error',message,details:{}}};
+  const m=load().createModel({transport:async()=>({status:503,data})});
+  await assert.rejects(m.command('[ap:ABC123]','ask',{question:'Why?',operationId:'op-refused'}),{message});
+  assert.equal(m.state.operations.get('op-refused').state,'unconfirmed');
+  assert.equal(m.state.operations.get('op-refused').error,message);
+  const polling=load().createModel({transport:async body=>body.mode==='ask'
+    ? {status:202,data:{operationId:body.operationId,state:'running'}} : {status:503,data}});
+  const op=await polling.command('[ap:ABC123]','ask',{question:'Why?',operationId:'op-poll'});
+  await polling.pollOperation(op);assert.equal(op.state,'running');assert.equal(op.error,message);
 });
 
 test('unusable 200s are failures: a status error, a wrong schema, a missing entries list',async()=>{
@@ -119,6 +169,62 @@ test('partial and exit-2 data is shown; the All switch keeps its own list and a 
   m.loadList();m.setAll(true);
   t.answer(2,200,env('listAll'));await flush();t.answer(1,200,env('list',{asOf:1800000200000}));await flush();
   assert.equal(m.list().key,'list:all');assert.equal(m.list().payload.all,true);assert.equal(m.slot('list:48h').payload.asOf,1800000200000);
+});
+
+// The HTTP serializer wraps non-empty partial errors too, even though the reply is usable HTTP 200 data.
+for (const [reason, sourceStatus, message] of [
+  ['missing-source', {opencode: 'ok', claude: 'unavailable'}, 'Core observation incomplete: claude unavailable'],
+  ['history-errors', {opencode: 'ok', claude: 'ok'}, 'Some Conductor history or handoff evidence is unavailable'],
+]) {
+  for (const mode of ['list', 'program']) {
+    test('mounted partial qualification shows the structured ' + reason + ' warning in the ' + mode + ' pane', async () => {
+      const data = env(mode === 'list' ? 'listPartial' : reason === 'history-errors' ? 'programUnavailable' : 'programReady',
+        {mode, status: 'partial', sourceStatus, ok: false, message,
+          error: {code: 'partial', severity: 'error', message, details: {}}});
+      const before = JSON.stringify(data), boom = load(), {host} = domHost();
+      const ui = boom.mount(host, {transport: async body => body.mode === 'questions'
+        ? {status: 200, data: {schemaVersion: 1, status: 'ok', questions: []}} : {status: 200, data},
+        clock: () => 1800000060000});
+      if (mode === 'list') assert.equal(await ui.model.loadList(), true);
+      else await ui.select('[ap:ABC123]');
+      const pane = ui.element.querySelectorAll(mode === 'list' ? '.boom-list' : '.boom-detail')[0];
+      const warnings = pane.querySelectorAll('.boom-warn').map(n => n.textContent);
+      assert.ok(warnings.includes('⚠ ' + message), 'the real warning must survive qualification: ' + JSON.stringify(warnings));
+      assert.equal(warnings.includes('⚠ [object Object]'), false);
+      assert.ok(warnings.some(text => text.startsWith('⚠ Partial view')), 'the coverage qualification stays visible');
+      assert.equal(pane.querySelectorAll('.boom-error').length, 0, 'HTTP 200 partial data is not a failed read');
+      const slot = mode === 'list' ? ui.model.list() : ui.model.program('[ap:ABC123]');
+      assert.equal(slot.payload, data);
+      assert.equal(slot.error, null);
+      assert.equal(JSON.stringify(data), before, 'qualification leaves every payload field untouched');
+    });
+  }
+}
+
+test('mounted partial qualification trims legacy strings, prefers message then code, and omits only empty error text', async () => {
+  const cases = [
+    [{code: '  partial_code  ', severity: 'error', details: {}}, 'partial_code'],
+    [{code: 'partial_code', message: '  Real partial warning. \n'}, 'Real partial warning.'],
+    [{code: ' partial_code ', message: ' \n '}, 'partial_code'],
+    [{code: ' partial_code ', message: {bad: 'message'}}, 'partial_code'],
+    ['  Legacy partial warning. \n', 'Legacy partial warning.'],
+    [{code: ' \n ', message: ' \t '}, ''],
+    [{code: {bad: 'code'}, message: {bad: 'message'}}, ''],
+    [{}, ''], [null, ''], [' \n ', ''],
+  ];
+  for (const mode of ['list', 'program']) for (const [error, expected] of cases) {
+    const data = env('minimal', {mode, status: 'partial', error});
+    const before = JSON.stringify(data), boom = load(), {host} = domHost();
+    const ui = boom.mount(host, {transport: async body => body.mode === 'questions'
+      ? {status: 200, data: {schemaVersion: 1, status: 'ok', questions: []}} : {status: 200, data},
+      clock: () => 1800000000000});
+    if (mode === 'list') assert.equal(await ui.model.loadList(), true);
+    else await ui.select('[ap:ABC123]');
+    const pane = ui.element.querySelectorAll(mode === 'list' ? '.boom-list' : '.boom-detail')[0];
+    assert.deepEqual(pane.querySelectorAll('.boom-warn').map(n => n.textContent),
+      ['⚠ Partial view.', ...(expected ? ['⚠ ' + expected] : [])], mode + ': ' + JSON.stringify(error));
+    assert.equal(JSON.stringify(data), before, 'neither extraction nor qualification changes the payload');
+  }
 });
 
 test('ages: the server clock through servedAt, snapshot and summary told apart, unknown never zero',()=>{

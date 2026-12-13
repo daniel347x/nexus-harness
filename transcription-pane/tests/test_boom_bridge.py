@@ -765,7 +765,11 @@ def test_the_route_answers_the_typed_answer_failures(pane, engine):
     pane.boom = boom_bridge.BoomBridge(runner=lambda *a, **k: pytest.fail('A read spawned a child.'),
                                        clock=engine.clock, hub=Ambiguous())
     code, _, payload = request(pane, body('answer', run='2' * 32))
-    assert code == 409 and payload['status'] == 'error' and 'Two accounts match.' in payload['error']
+    assert code == 409
+    assert payload == {
+        'schemaVersion': 1, 'status': 'error', 'ok': False, 'message': 'Two accounts match.',
+        'error': {'code': 'error', 'severity': 'error', 'message': 'Two accounts match.', 'details': {}},
+    }
 
     class Unmigrated:
         def boom_migrated(self):
@@ -777,6 +781,12 @@ def test_the_route_answers_the_typed_answer_failures(pane, engine):
                                        clock=engine.clock, hub=Unmigrated())
     code, headers, payload = request(pane, body('answer', run='2' * 32))
     assert code == 503 and headers['Retry-After'] == '5' and payload['code'] == 'boom_not_migrated'
+    assert payload == {
+        'schemaVersion': 1, 'status': 'error', 'code': 'boom_not_migrated', 'ok': False,
+        'message': 'The cutover stamp is gone.',
+        'error': {'code': 'boom_not_migrated', 'severity': 'error',
+                  'message': 'The cutover stamp is gone.', 'details': {}},
+    }
 
 
 def store_silent(message='database is locked'):
@@ -1184,6 +1194,27 @@ def test_exit_2_partial_is_data_and_a_cli_status_error_is_a_502_with_its_envelop
     assert code == 502 and payload['error'] == 'no usable view: both sources unavailable'
 
 
+@pytest.mark.parametrize('source_status,message', [
+    ({'opencode': 'ok', 'claude': 'unavailable'}, 'Core observation incomplete: claude unavailable'),
+    ({'opencode': 'ok', 'claude': 'ok'}, 'Some Conductor history or handoff evidence is unavailable'),
+], ids=['missing-source', 'history-errors'])
+def test_route_exit_2_partial_keeps_entries_and_the_certified_structured_warning(pane, engine, source_status, message):
+    """A real HTTP 200 partial reply keeps its data while the existing serializer wraps the child's warning."""
+    partial = env('listPartial', sourceStatus=source_status, error=message)
+    before = copy.deepcopy(partial)
+    runner = Runner([(2, json.dumps(partial), 'partial observation')])
+    pane.boom = bridge(runner, engine.clock)
+    code, headers, payload = request(pane, body('list'))
+    assert code == 200 and headers['Cache-Control'] == 'no-store'
+    assert payload['status'] == 'partial' and payload['entries'] == partial['entries']
+    assert payload == {
+        **partial, 'servedAt': 1800000000000, 'cacheHit': False, 'ok': False, 'message': message,
+        'error': {'code': 'partial', 'severity': 'error', 'message': message, 'details': {}},
+    }
+    assert partial == before
+    assert runner.calls == [(['bash', OC_SH, 'view', '--json'], str(REPO))]
+
+
 def test_identical_requests_share_one_child_and_unrelated_lists_never_wait():
     release = {'48h': threading.Event(), '6h': threading.Event()}
     started = []
@@ -1319,7 +1350,12 @@ def test_route_refuses_bad_methods_types_queries_bodies_and_preflight(pane, monk
     assert request(pane, raw=b'{"schemaVersion":1,"mode":')[0] == 400
     assert request(pane, raw=b'{"schemaVersion":1,"mode":"list","pad":"' + b'x' * 5000 + b'"}')[0] == 413
     code, _, payload = request(pane, {'schemaVersion': 1, 'mode': 'program', 'handle': 'rm -rf /'})
-    assert code == 400 and payload == {'schemaVersion': 1, 'status': 'error', 'error': 'a Boom program handle is [ap:CORE]'}
+    assert code == 400
+    assert payload == {
+        'schemaVersion': 1, 'status': 'error', 'ok': False, 'message': 'a Boom program handle is [ap:CORE]',
+        'error': {'code': 'error', 'severity': 'error', 'message': 'a Boom program handle is [ap:CORE]',
+                  'details': {}},
+    }
     assert request(pane, method='OPTIONS', data=None)[0] == 403
     assert pane.boom.runner.calls == []
 
@@ -1346,9 +1382,16 @@ def test_route_keeps_the_loopback_and_configured_serve_origin_policy(pane, tmp_p
 
 
 def test_route_502_carries_a_plain_error_envelope(pane, engine):
+    """The HTTP error is structured; its plain message and bridge timing fields survive unchanged."""
     pane.boom = bridge(Runner([(2, '', 'view: error: unrecognized arguments: --json')]), engine.clock)
     code, _, payload = request(pane, body('list'))
-    assert code == 502 and payload['status'] == 'error' and 'unrecognized arguments' in payload['error'] and payload['cacheHit'] is False
+    message = 'oc.sh view --json gave no output (exit 2): view: error: unrecognized arguments: --json'
+    assert code == 502
+    assert payload == {
+        'schemaVersion': 1, 'mode': 'list', 'status': 'error', 'ok': False, 'message': message,
+        'error': {'code': 'error', 'severity': 'error', 'message': message, 'details': {}},
+        'servedAt': 1800000000000, 'cacheHit': False,
+    }
 
 
 def test_the_production_bridge_reaches_the_dispatch_and_is_counted_in_the_one_activity():

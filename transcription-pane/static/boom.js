@@ -44,10 +44,15 @@ const opcBoom = (() => {
   // Sources that were not observed: their sessions' states are unknown, never idle.
   const missingSources = data => Object.entries(data?.sourceStatus || {}).filter(([, v]) => v !== 'ok').map(([k]) => SOURCES[k] || k);
 
+  // The HTTP boundary owns the error envelope, including partial data: read it without stringifying or changing it.
+  function errorMessage(error) {
+    return (typeof error === 'string' ? [error] : [error?.message, error?.code])
+      .find(value => typeof value === 'string' && value.trim())?.trim() || '';
+  }
   function errorText(reply) {
     if (!reply || !reply.status) return 'the pane server did not answer' + (reply?.error ? ' (' + reply.error + ')' : '');
     if (reply.status === 404) return 'Boom needs the pane server restarted once (it does not serve /api/boom yet)';
-    const said = typeof reply.data?.error === 'string' ? reply.data.error.trim() : '';
+    const said = errorMessage(reply.data?.error);
     return said || 'HTTP ' + reply.status + (reply.data ? '' : ' with no readable reply');
   }
 
@@ -179,7 +184,7 @@ const opcBoom = (() => {
   //   id=opc-pane@boomMount,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Mount Boom in a host element with independent list and program panes. A program has a two-choice Refresh menu, live standing-account age, every stored question newest first and an exact-answer view. A failed account build names the stage and typed error code from the payload, and the standing account spells out the failed-build cooldown: automatic Fetch the latest waits until its retry time while Run a new standing account is available immediately, also in the menu tooltips. Ask opens the shared program-only question composer in the outer editor when available, with this program's fresh cast list for its model and thinking-level pickers; bridge operations are observed asynchronously while shown. Existing list, host opener, View history and Manager targeting remain separate; narrow and wide hosts use the same controls.,
+  //   comment=Mount Boom in a host element with independent list and program panes. Partial warnings use the shared message/code reader without changing their payload. A program has a two-choice Refresh menu, live standing-account age, every stored question newest first and an exact-answer view. A failed account build names the stage and typed error code from the payload, and the standing account spells out the failed-build cooldown: automatic Fetch the latest waits until its retry time while Run a new standing account is available immediately, also in the menu tooltips. Ask opens the shared program-only question composer in the outer editor when available, with this program's fresh cast list for its model and thinking-level pickers; bridge operations are observed asynchronously while shown. Existing list, host opener, View history and Manager targeting remain separate; narrow and wide hosts use the same controls.,
   // ]
   function mount(host, options = {}) {
     const doc = host.ownerDocument || document, win = doc.defaultView || globalThis;
@@ -236,12 +241,13 @@ const opcBoom = (() => {
       else if (s.pending) line.append(el('span', 'boom-busy', s.payload ? ' · updating…' : 'Reading…'));
       return line;
     }
-    // Incomplete coverage stays visibly unknown: never "0 running" or "idle" for what was not observed.
+    // Incomplete coverage stays visibly unknown; its warning shares the HTTP error reader, never object coercion.
     function qualification(payload) {
       const out = [], missing = missingSources(payload);
       if (payload.status === 'partial' || missing.length)
         out.push(el('div', 'boom-warn', '⚠ Partial view' + (missing.length ? ': ' + missing.join(' and ') + ' not observed, so its sessions\' state is unknown (not idle) and counts may be low' : '') + '.'));
-      if (payload.error) out.push(el('div', 'boom-warn', '⚠ ' + payload.error));
+      const said = errorMessage(payload.error);
+      if (said) out.push(el('div', 'boom-warn', '⚠ ' + said));
       for (const note of payload.notes || []) if (typeof note === 'string' && note.trim()) out.push(el('div', 'boom-note', note));
       return out;
     }
