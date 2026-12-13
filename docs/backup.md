@@ -266,10 +266,12 @@ and hard-links the checked copy in without old sidecars.
   files are not touched.
 - **Group `N` (`engine.sqlite3`) L1 restore marker & W2-A gate:** `restore_in_place` atomically
   writes `~/.local/state/opencode-companion/engine/restore-marker.json` (`0600`) so `Store.open()`
-  freezes non-terminal messages and rearmable reviews to `held (why='restore')`. Group `N` ships
-  with `restore.in_place_enabled: false` (`w2a_reader_not_landed`) until Engine Room Destination
-  `[ap:TE5SN4]` `W2-A` lands `Store.open()`'s marker reader and flips `in_place_enabled` to `true`
-  atomically in that same commit. `restore N --to <side_dir>` works immediately.
+  freezes non-terminal messages and rearmable reviews to `held (why='restore')`. Group `N`'s
+  `restore.in_place_enabled` is `true` since Engine Room Destination `[ap:TE5SN4]` `W2-A` landed
+  `Store.open()`'s marker reader (`95e4ab71`, 2026-12-10). A live `restore N --in-place` still
+  waits until the running `oc-engine.service` is proved on a commit that contains it
+  (`git merge-base --is-ancestor`; `docs/architecture/opc-backup.md`). `restore N --to <side_dir>`
+  works at any time.
 
 ## Install (once per machine)
 
