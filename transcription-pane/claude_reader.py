@@ -775,6 +775,9 @@ class FileIndex:
     store: str
     epoch: str = field(default_factory=lambda: secrets.token_urlsafe(24))
     signature: tuple | None = None
+    # The file signature as of which the whole indexed prefix is known good: taken before the
+    # first read of an empty index, or before the first step of the last passed prefix round.
+    verified: tuple | None = None
     offset: int = 0
     records: list = field(default_factory=list)
     by_uuid: dict = field(default_factory=dict)
@@ -979,19 +982,32 @@ class ClaudeReader:
         if current != index.signature:
             raise ReaderError(409, "changed-index", "source changed during read; refresh with original epoch")
 
-    def _refresh(self, index):
+    # @beacon[
+    #   id=opc-pane@ClaudeReader._refresh,
+    #   slice_labels=opc-pane,
+    #   kind=ast,
+    #   comment=One bounded index step. A changed file first re-hashes the whole indexed prefix one scan_bytes chunk per step (status validating); growth continues that round, only a new file, a shrink or another offset restarts it, and a passed round certifies the prefix as of its first step, so a change during it begins another round.,
+    # ]
+    def _refresh(self, index, verify=True):
+        """Advance one index by one bounded step; verify=False indexes without beginning a prefix round (_settle)."""
         with open_contained(index.root, index.path) as source:
             st = os.fstat(source.fileno())
             signature = (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
             if index.signature and (signature[:2] != index.signature[:2] or st.st_size < index.offset):
                 self._reset(index)
-            elif index.signature and signature != index.signature and index.offset:
+            elif verify and index.offset and signature != index.verified:
                 # A detected change can combine rewrite + append. Verify the indexed prefix,
                 # never assume growth means append-only. Work is bounded per index operation:
-                # large-prefix validation reports indexing and continues on the next request.
+                # large-prefix validation reports validating and continues on the next request.
+                # The round hashes [0, offset), which growth leaves in place, so growth continues
+                # it; a new file or a shrink resets above, and another offset starts it over. It
+                # proves each chunk as it was read, so it certifies the prefix only as of its
+                # first step: a change during the round leaves `verified` behind the file and
+                # the next verifying step begins another round.
+                key = (signature[:2], index.offset)
                 witness = getattr(index, "validation", None)
-                if witness is None or witness[0] != signature:
-                    witness = [signature, 0, hashlib.sha256()]
+                if witness is None or witness[0] != key:
+                    witness = [key, 0, hashlib.sha256(), signature]
                     index.validation = witness
                 source.seek(witness[1])
                 chunk = source.read(min(self.scan_bytes, index.offset - witness[1]))
@@ -1003,6 +1019,10 @@ class ClaudeReader:
                 del index.validation
                 if witness[2].digest() != index.prefix_hash.digest():
                     self._reset(index)
+                else:
+                    index.verified = witness[3]
+            if not index.offset:
+                index.verified = signature  # nothing indexed yet: no prefix to verify
             source.seek(index.offset)
             work = lines = 0
             if getattr(index, "skip", None):
@@ -1071,6 +1091,29 @@ class ClaudeReader:
         self.inventory.move_to_end(key)
         while len(self.inventory) > INVENTORY_FILES:
             self.inventory.popitem(last=False)
+
+    # @beacon[
+    #   id=opc-pane@ClaudeReader._settle,
+    #   slice_labels=opc-pane,
+    #   kind=ast,
+    #   comment=Finish an index's bounded steps inside one target or pinned read (Refine's context and its frozen-pin check), whose answer an unsettled index could only refuse; viewer pages keep one step per read. Growth cannot restart the prefix round, later steps index the tail without starting another, and a step that cannot advance ends the loop.,
+    # ]
+    def _settle(self, index):
+        """Drive this index's steps to a settled status for a read that names a target or a pinned leaf.
+
+        The request already took one ordinary step (_index), so this request's prefix check is
+        either done (any status but validating) or in progress. A round in progress ends within
+        ceil(offset / scan_bytes) steps, since growth no longer restarts it. Later steps index
+        the tail with verify=False: what grows meanwhile is verified by the next read's round,
+        exactly as for a change after any round. Each of those steps advances the offset or
+        leaves the loop (an oversize record still being written cannot advance: the read then
+        reports its status honestly). No timer: the bound is the file's own bytes.
+        """
+        while index.status in ("validating", "indexing", "source-limit"):
+            verifying, offset = index.status == "validating", index.offset
+            self._refresh(index, verify=verifying)
+            if not verifying and index.offset == offset:
+                break
 
     def _summarize(self, index, raw, offset):
         record = Record(offset, len(raw), digest(raw))
@@ -1901,6 +1944,7 @@ class ClaudeReader:
         if self._agent(sid, path) or scope != "main":
             raise ReaderError(409, "ambiguous", "subagents never authorize a main target")
         index = self._index(sid, path)
+        self._settle(index)
         if index.epoch != epoch:
             raise ReaderError(409, "stale-epoch", "target epoch changed; reselect")
         leaf = self._ref("leaf", (sid, path, scope, uid, epoch))
@@ -1913,10 +1957,12 @@ class ClaudeReader:
     #   id=opc-pane@events,
     #   slice_labels=opc-pane,
     #   kind=ast,
-    #   comment=Whole-event chronological snapshot/delta paging; saturated indexes retain the indexed prefix and truthful later-history limit metadata without enabling incomplete targets.,
+    #   comment=Whole-event chronological snapshot/delta paging; saturated indexes retain the indexed prefix and truthful later-history limit metadata without enabling incomplete targets. A target read (targetRef, or settle=True from a host target's read) finishes the index's steps first (_settle); viewer pages take one step.,
     # ]
     def events(self, *, sessionRef=None, scopeRef=None, leafRef=None, fileEpoch=None, targetRef=None, cursor=None,
-               fromSeq=None):
+               fromSeq=None, settle=False):
+        """settle=True: the caller addresses a target (a host Manager's Refine context or frozen pin), so the
+        index finishes its bounded steps in this read (_settle) instead of answering mid-verification."""
         check_from_seq(fromSeq, targetRef, leafRef, cursor)
         with self.lock:
             if targetRef:
@@ -1930,6 +1976,8 @@ class ClaudeReader:
                 sid, path, scope = self._get(scopeRef, "scope")
                 if (sid, path) != (index.store, index.path):
                     raise ReaderError(409, "ambiguous", "scope/session mismatch")
+                if settle:
+                    self._settle(index)
                 if fileEpoch and fileEpoch != index.epoch:
                     raise ReaderError(409, "stale-epoch", "epoch changed; reselect")
                 if cursor and not leafRef:
@@ -1940,7 +1988,7 @@ class ClaudeReader:
                 selected, choices = self._path(index, scope, leafRef) if index.status in ("complete", "incomplete-tail", "index-limit") else (None, [])
                 if cursor and selected is None and index.status in ("indexing", "validating"):
                     # A growing transcript re-verifies its indexed prefix in bounded steps
-                    # (a large running subagent takes a few requests per append). That is
+                    # (a large running subagent takes a few requests per round). That is
                     # not an identity change: answer "nothing new yet" with the same cursor
                     # so the viewer simply asks again, instead of a hard reselect refusal.
                     expected = self._get(cursor, "event-cursor")[0]

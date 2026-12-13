@@ -167,10 +167,6 @@ RECONNECT_OBSERVER_BUDGET = 60.0
 # drops a preflight read is not yet back, and this keeps that lap from spinning.
 HOST_GAP_PAUSE_SECONDS = 0.25
 
-# A Refine context read finishes the native index's bounded steps (one MiB each, restarted
-# whenever the transcript grows) within this budget, inside the reader lane's 12 s deadline.
-NATIVE_CONTEXT_SETTLE_SECONDS = 6.0
-
 # Host rows per App snapshot page; encoded rows also close a page at 4 MiB.
 HOST_INVENTORY_PAGE = 200
 LIST_PAGE_BYTES = 4 * 1024 * 1024
@@ -3827,7 +3823,7 @@ class ClaudeFacade:
     #   id=opc-pane@ClaudeFacade.events,
     #   slice_labels=opc-pane,opc-host-callers,
     #   kind=ast,
-    #   comment=Read Claude conversation pages only from native JSONL through ClaudeReader while retaining exact-generation host authority and native frozen cursors; the existing Neon stored-events path is unchanged.,
+    #   comment=Read Claude conversation pages only from native JSONL through ClaudeReader while retaining exact-generation host authority and native frozen cursors; a read addressed by targetRef (Refine's context and frozen pin) settles the native index first, viewer pages take one step; the existing Neon stored-events path is unchanged.,
     # ]
     @shared_history_read
     @reader_operation
@@ -3839,6 +3835,7 @@ class ClaudeFacade:
             return self.reader.events(sessionRef=sessionRef, scopeRef=scopeRef, leafRef=leafRef,
                                       fileEpoch=fileEpoch, targetRef=targetRef, cursor=cursor, fromSeq=fromSeq)
         check_from_seq(fromSeq, targetRef, leafRef, cursor)
+        addressed_to_target = bool(targetRef)
         if targetRef:
             if sessionRef or scopeRef:
                 raise ReaderError(400, 'schema', 'mixed addressing forms')
@@ -3866,8 +3863,11 @@ class ClaudeFacade:
                 'leafRef': None, 'fileEpoch': None, 'indexRevision': 0,
                 'contextReadout': self._host_context_readout(state, generation),
                 'rowSource': 'native-transcript', 'sourceComplete': False})
+        # A read addressed to the target (Refine's context, its frozen pin) settles the native
+        # index first; the conversation viewer's session/scope pages keep one step per read.
         page = self.reader.events(sessionRef=address[0], scopeRef=address[1], leafRef=leafRef,
-                                  fileEpoch=fileEpoch, cursor=cursor, fromSeq=fromSeq)
+                                  fileEpoch=fileEpoch, cursor=cursor, fromSeq=fromSeq,
+                                  settle=addressed_to_target)
         native_target = page.get('targetRef')
         self.native_contexts[execution] = (page.get('fileEpoch'), page.get('indexRevision', 0))
         fields = self._target_fields(targetRef, execution, generation, state, archived)
@@ -4680,15 +4680,14 @@ class ClaudeFacade:
     #   id=opc-pane@ClaudeFacade.context,
     #   slice_labels=opc-pane,
     #   kind=ast,
-    #   comment=Build Claude Refine context strictly through native JSONL with its frozen main path and exclusions; finishes the native index's bounded steps (restarted by every append to a busy transcript) within NATIVE_CONTEXT_SETTLE_SECONDS before refusing; preserve the existing exact-generation authority check before and after prose reading and the independent Neon stored-context branch.,
+    #   comment=Build Claude Refine context strictly through native JSONL with its frozen main path and exclusions; its target read and the native context read each settle the native index in-request (ClaudeReader._settle), so no timer or retry; preserve the existing exact-generation authority check before and after prose reading and the independent Neon stored-context branch.,
     # ]
     @reader_operation
     def context(self, targetRef, targetRevision, budgetBytes=50 * 1024, historyMode='budgeted', before=None):
         """Read native Refine prose and recheck its existing generation authority before publishing.
 
-        The native index advances one bounded step per read and restarts its prefix check whenever
-        the transcript grows, so one read of a large, busy conversation lands mid-index almost every
-        time. Each further read here is that same bounded step; within a short budget they finish it.
+        Both native reads here settle the index first (ClaudeReader._settle): a busy transcript's
+        prefix round finishes in bounded steps that its growth cannot restart.
         """
         mode = check_history_mode(historyMode)
         if not self._has_live(targetRef):
@@ -4699,21 +4698,11 @@ class ClaudeFacade:
             return self._agy_context(targetRef, targetRevision, execution, generation, archived,
                                      mode, budgetBytes, before)
         state = self._authority_state(execution, generation, archived)
-        settle_by = time.monotonic() + NATIVE_CONTEXT_SETTLE_SECONDS
-        while True:
-            page = self.events(targetRef=targetRef)
-            native_target = page.get('nativeTargetRef')
-            settling = time.monotonic() < settle_by
-            if native_target is None:
-                if settling and page.get('status') in ('indexing', 'validating'):
-                    continue
-                raise ReaderError(409, 'indexing', 'native transcript context is not yet available')
-            try:
-                result = self.reader.context(native_target, targetRevision, budgetBytes, mode, before=before)
-                break
-            except ReaderError as error:
-                if not (settling and error.status == 'indexing'):
-                    raise
+        page = self.events(targetRef=targetRef)
+        native_target = page.get('nativeTargetRef')
+        if native_target is None:
+            raise ReaderError(409, 'indexing', 'native transcript context is not yet available')
+        result = self.reader.context(native_target, targetRevision, budgetBytes, mode, before=before)
         self._authority_state(execution, generation, archived)
         return envelope(**{**result, **self._target_fields(targetRef, execution, generation, state, archived),
                            'rowSource': 'native-transcript', 'contextIdentity': native_target})

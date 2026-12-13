@@ -378,6 +378,25 @@ for (const key of ['source','executionId','generation','uuid','role','scope','le
       {message:'Claude frozen context changed; text kept',stale:true});
   });
 }
+for (const status of ['validating','indexing','source-limit']) {
+  test(`host pin read of an index still verifying is an honest unknown, not a change / ${status}`,async()=>{
+    // What the server answers mid-verification: no pin (leafRef minted for no leaf, no contextIdentity).
+    const f=pinFixture(), {api}=service({claude:async()=>({targetInfo:{...f.info,status,leafRef:ref('Z'),contextIdentity:null}})});
+    await assert.rejects(api.validateSnapshot({sourceWitness:f.witness},f.selected),e=>{
+      assert.equal(e.message,'Claude transcript still being verified; text kept');assert.notEqual(e.stale,true);return true;
+    });
+  });
+  test(`host identity change still wins over an unsettled index / ${status}`,async()=>{
+    const f=pinFixture(), {api}=service({claude:async()=>({targetInfo:{...f.info,status,generation:'changed'}})});
+    await assert.rejects(api.validateSnapshot({sourceWitness:f.witness},f.selected),
+      {message:'Claude frozen context changed; text kept',stale:true});
+  });
+}
+test('host settled pin with a different contextIdentity is still a change',async()=>{
+  const f=pinFixture(), {api}=service({claude:async()=>({targetInfo:{...f.info,status:'complete',contextIdentity:ref('D')}})});
+  await assert.rejects(api.validateSnapshot({sourceWitness:f.witness},f.selected),
+    {message:'Claude frozen context changed; text kept',stale:true});
+});
 test('U31-P5 host default scope is main',async()=>{
   const f=pinFixture(); delete f.selected.scope;
   const {api}=service({claude:async()=>({targetInfo:f.info})});

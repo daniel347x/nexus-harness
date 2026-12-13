@@ -567,8 +567,8 @@ prose or context, and completion is not task acceptance. Native 2.1.299 writes p
 as one record per call with each result parented on its own call, so a transcript has dead-end
 "plumbing" side chains: they join the conversation path (they are not branches), so long
 subagents no longer open empty. A growing transcript larger than one scan step re-verifies its
-prefix over a few reads; meanwhile the viewer gets "nothing new yet" with the same cursor instead
-of an identity refusal.
+prefix over a few reads (further growth continues that check, never restarts it); meanwhile the
+viewer gets "nothing new yet" with the same cursor instead of an identity refusal.
 
 Claude Code's native serializer (read on 2.1.299; unchanged on 2.1.300) places children at
 `<projects>/<project>/<parentUUID>/subagents/agent-<agentID>.jsonl`, carrying the
@@ -1933,7 +1933,12 @@ Refine waits within its existing observer budget for a complete fallback index, 
 `indexing` if it is still catching up. Native transcripts retain their own per-file limits and
 visible later-history warning. Activation and rollback: `docs/claude-headless-host.md` §Verification and activation.
 Detected rewrite/append validates old-prefix witnesses (including same-length
-rewrites) and each referenced record hash at open; index eviction invalidates
+rewrites) and each referenced record hash at open: one full re-hash of the indexed prefix,
+one scan step per read, which growth continues (only a new file, a shrink or a new offset
+restarts it); a passed check counts only as of its start, so a change during it is checked
+again. A read addressed to a target (Refine's context and its frozen pin) finishes the check
+in that read (`ClaudeReader._settle`, bounded by the file's bytes, no timer); viewer pages take
+one step per read. Index eviction invalidates
 epoch refs; oversize lines drain to their newline in bounded continuations; an
 incomplete final UTF-8/JSONL record waits for newline. Bodies are released after
 indexing and reread only for returned prose or deliberately selected bodies.
@@ -2147,7 +2152,8 @@ row) through `GET /api/claude/target`, one host `state` read, independent of com
 history or its lock: target authority uses the independent control lane. Refine's frozen pin stays each source's own
 witness, judged by `validateSnapshot` on both devices: a host target's context read mints
 `leafRef`/`fileEpoch`/`contextIdentity`, and its pinned re-checks read the history with them
-(`_frozen_changes` still refuses a rewritten message, while append growth answers); a desktop native target keeps its
+(the reader's prefix check still refuses a rewritten message, while append growth answers; an index still
+verifying answers *still being verified*, never *changed*); a desktop native target keeps its
 exact twelve-field match; OpenCode keeps its target witness, and its whole-text hash is never a gate. After pane reconstruction, handle expiry, transient
 validation errors or a generation change, the same registered execution is automatically
 rediscovered and validated; frozen work is cancelled and drafts/old receipts are retained.

@@ -363,7 +363,7 @@
     //   id=opc-conversation@validateSnapshot,
     //   slice_labels=opc-conversation,opc-pane,
     //   kind=ast,
-    //   comment=Validate each context slice by its existing source witness: Claude host reads the append-tolerant frozen pin with U11's fields and stale errors, native Claude keeps its exact twelve-field match, and OpenCode and note identities compare without a read. No whole-text hash, completeness or availability gate, timer or stored context.,
+    //   comment=Validate each context slice by its existing source witness: Claude host reads the append-tolerant frozen pin with U11's fields and stale errors (an index still verifying the transcript is an honest, non-stale unknown, never a changed context), native Claude keeps its exact twelve-field match, and OpenCode and note identities compare without a read. No whole-text hash, completeness or availability gate, timer or stored context.,
     // ]
     async function validateSnapshot(slice, selected, { signal } = {}) {
       const witness = { ...slice?.sourceWitness }, target = captured(selected);
@@ -386,12 +386,18 @@
         }
         const info = data?.targetInfo;
         if (!info || typeof info !== 'object') throw new Error('Claude frozen context witness missing; text kept');
+        const changed = () => Object.assign(new Error('Claude frozen context changed; text kept'), { stale: true });
         if (!['source', 'executionId', 'generation', 'uuid', 'role'].every(key => info[key] === target[key]) ||
             (typeof target.backend === 'string' && typeof info.backend === 'string' && info.backend !== target.backend) ||
-            info.scope !== (target.scope || 'main') ||
-            !['leafRef', 'fileEpoch', 'contextIdentity'].every(key => info[key] === witness[key])) {
-          throw Object.assign(new Error('Claude frozen context changed; text kept'), { stale: true });
+            info.scope !== (target.scope || 'main')) {
+          throw changed();
         }
+        // The server's index status: still verifying or indexing the transcript, its read names no pin. That is
+        // an honest unknown, never a changed context, so it is not stale and nothing is retried here.
+        if (['validating', 'indexing', 'source-limit'].includes(info.status)) {
+          throw new Error('Claude transcript still being verified; text kept');
+        }
+        if (!['leafRef', 'fileEpoch', 'contextIdentity'].every(key => info[key] === witness[key])) throw changed();
         return true;
       }
       if (witness.kind === 'claude-native') {
