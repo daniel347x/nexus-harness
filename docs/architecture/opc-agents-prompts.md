@@ -31,6 +31,7 @@ flowchart LR
         CGA["scripts/chatgpt_accounts.py<br/>login_evidence reads model_catalog"]
         UNN["scripts/oc_usage_neon.py<br/>_call & calibrate_reading read<br/>model_catalog.neon_transcript_models() (MODELS deleted)"]
         CH_L["scripts/claude_headless/launch.py<br/>model_catalog.{claude_max_families, canonical_efforts,<br/>is_valid_claude_max_model} (ultracode intentionally dropped)"]
+        PF["oc_preflight.thinking_level_check<br/>model_catalog.canonical_efforts() · no local VARIANTS"]
         AG_C["scripts/claude_headless/agy_context.py<br/>context_report missing-label fallback wired to<br/>model_catalog.neon_context_reference() (literals deleted)"]
     end
 
@@ -54,7 +55,7 @@ flowchart LR
     end
 
     MOD --> ML & TS
-    ML --> UDL & CGA & UNN & CH_L & AG_C & CL & SRV & NW & RA
+    ML --> UDL & CGA & UNN & CH_L & AG_C & CL & SRV & NW & RA & PF
     TS --> RP
     PR --> RP
     CL --> SRV
@@ -72,7 +73,7 @@ flowchart LR
         AGT["config/agents.toml (schema_version=1 · 146 agents)<br/>117 OpenCode · 27 claude-code · 2 antigravity<br/>143 subagent · 3 primary · typed status/twin_agent<br/>(144 agents/agent/*.md & native-quick-workers.json DELETED)"]
         PRM["agents/prompts/** (100% frontmatter-free)<br/>cast_worker · quick_worker · conductor · manager<br/>manager_gpt/{opening,bridge,closing}.md"]
         MOD2["config/models.json<br/>antigravity quota_note & context_reference (once)"]
-        AL["scripts/agent_catalog.py<br/>stat-cached tomllib · fail-closed D6 invariants<br/>render_opencode_agent_md() · native_quick_workers_projection()"]
+        AL["scripts/agent_catalog.py<br/>stat-cached tomllib · fail-closed D6 invariants<br/>render_opencode_agent_md() · native_quick_workers_projection()<br/>shared prompt_composer.LEAK_RE (worker-only with or without colon)"]
     end
 
     subgraph STAGE["OpenCode In-Memory Staging & Install (D6 Enforced)"]

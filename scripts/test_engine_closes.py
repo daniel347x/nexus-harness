@@ -337,7 +337,7 @@ def test_generation_isolation_restart_and_previous_release_witness(tmp_path):
 
 
 @pytest.mark.parametrize("fault", ["silent", "behind", "missing", "wrong_generation"])
-def test_missing_witness_is_nonterminal_honest_and_breaks_only_its_runtime(fault):
+def test_missing_session_witness_does_not_poison_its_runtime(fault):
     cards = [close_card("cc-77777777-7777-4777-8777-777777777777"), close_card("cc-88888888-8888-4888-8888-888888888888"), close_card("agy-99999999-9999-4999-8999-999999999999")]
     store, meta, close, door = closer(cards)
     admit(close, "cc-77777777-7777-4777-8777-777777777777")
@@ -361,10 +361,17 @@ def test_missing_witness_is_nonterminal_honest_and_breaks_only_its_runtime(fault
             replace_card(store, card)
     step(close)
     row = next(r for r in for_session(store, "cc-77777777-7777-4777-8777-777777777777") if r["generation"] == 1)
-    assert row["state"] == "admitted" and row["last_error"] in ("witness_missing", "host_unreachable")
-    assert {sid for sid, params in door.calls} == {"agy-99999999-9999-4999-8999-999999999999"}
-    assert health_summary(store)["host_durability"]["status"] == "unknown"
-    assert Room.over(store, meta=meta, clock=lambda: T0).health()["data"]["status"] != "ok"
+    called = {sid for sid, params in door.calls}
+    if fault == "silent":
+        assert row["state"] == "admitted" and row["last_error"] == "host_unreachable"
+        assert called == {"agy-99999999-9999-4999-8999-999999999999"}
+        assert health_summary(store)["host_durability"]["status"] == "unknown"
+    else:
+        # The host still owns the fresh pre-effect gate; a missing session witness
+        # does not prevent this admitted row or its healthy sibling reaching it.
+        assert row["state"] == "terminating"
+        assert called == {card["id"] for card in cards}
+        assert health_summary(store, host_health=HEALTH)["host_durability"]["status"] == "ok"
 
 
 def test_slow_and_unhealthy_syncer_witnesses_project_without_a_private_reaper():

@@ -131,7 +131,7 @@ flowchart TD
         M_PROG["Meta.program / Meta.socket / Meta.session (*, fresh=False, index_only=False)<br/>H02 dynamic TOML roles (stdlib tomllib, zero Seats import);<br/>fresh=True overlays native reads on indexed rows; index_only=True is strict SQLite-only;<br/>durable meta_program_truth overlays the program row, meta_leg_landings the leg"]
         M_ACT["rules.acting_conductor -> rules.conductor_now<br/>LIVE / NOT_LIVE / SEALED / NO_ROW / UNKNOWN<br/>(deferred P6 current_conductor shims have zero production callers)"]
         M_ST["card/1 session_card.phase -> rules.session_state<br/>closed is resumable (never running), ended is not, silent or missing card is UNKNOWN"]
-        M_ROOM["Room (scripts/engine/room.py) via oc_meta.open_room / room_holder<br/>paged sessions / program / socket / tenures / holder / session<br/>+ policy(P) over prog_records(program_config), program_sensitivity over meta_program_truth,<br/>leg over meta_leg_landings, and active_conductor_blocker(P, caller);<br/>uniform typed coverage, as_of, stale reasons & one-way Room.turns -> oc_claude_view.conversation"]
+        M_ROOM["Room (scripts/engine/room.py) via oc_meta.open_room / room_holder<br/>paged sessions(provider=, prefix=) with typed model/provider/agent<br/>program / socket / tenures / holder / session<br/>+ policy(P) over prog_records(program_config), program_sensitivity over meta_program_truth,<br/>leg over meta_leg_landings, and active_conductor_blocker(P, caller);<br/>uniform typed coverage, as_of, stale reasons & one-way Room.turns (+tool_states) -> conversation"]
     end
 
     subgraph READERS["Room-Backed CLI & Host Readers (P1–P4; Native Supplements by Exact SID)"]

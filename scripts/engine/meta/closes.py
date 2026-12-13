@@ -7,7 +7,6 @@ from __future__ import annotations
 
 import base64
 import builtins
-import copy
 import json
 import math
 import time
@@ -138,6 +137,14 @@ def _remember(store, name, value, now):
         index.set_cursor(tx, "closes." + name, _dump(value), now=now)
 
 
+def _forget(store, name):
+    """Remove cleared close intake memory rather than preserving an empty cursor."""
+    if _memo(store, name) is None:
+        return
+    with store.write("meta") as tx:
+        tx.execute("DELETE FROM meta_cursors WHERE feed=?", ("closes." + name,))
+
+
 def _outstanding(release):
     value = release.get("outstanding")
     if not isinstance(value, builtins.list) or not all(isinstance(v, str) for v in value):
@@ -242,7 +249,7 @@ def _counts(store):
 
 
 def health_summary(store, *, host_health=None):
-    """The exact Room list/dict projection; neither missing schemas nor health reads write."""
+    """Read close faults and host-wide durability; a missing session witness never poisons the host."""
     host_health = _memo(store, "health") if host_health is None else host_health
     summary = {"populated_by": "w1-g", "closes_in_flight": _counts(store),
                "close_stuck": [], "release_stuck": [],
@@ -276,7 +283,7 @@ def health_summary(store, *, host_health=None):
             _row(v) for v in store.read("SELECT * FROM meta_session_closes WHERE state=? ORDER BY admitted_at", (state,)))]
     for r in store.read("SELECT session_id,generation,last_error FROM meta_session_closes WHERE "
                         "state IN ('admitted','terminating','process_absent','close_stuck','release_stuck') "
-                        "AND last_error IN ('witness_missing','host_unreachable')"):
+                        "AND last_error = 'host_unreachable'"):
         durable["unhealthy"].append(dict(r))
         if durable["status"] not in ("unhealthy", "degraded"):
             durable["status"] = "unknown"
@@ -368,12 +375,13 @@ def project_assessment(assessment, rows):
         result["collection"] = collection
         result["diagnostics"] = {**(assessment.get("diagnostics") or {}), "stuck": False}
         return result
-    result = copy.deepcopy(assessment)
+    result = dict(assessment)
     generation = (result.get("identity") or {}).get("generation")
     if generation is None and (result.get("identity") or {}).get("runtime") == "opencode":
         generation = 0
     current = next((r for r in rows if r["generation"] == generation), None)
-    collection = result.setdefault("collection", {})
+    collection = {**(assessment.get("collection") or {})}
+    result["collection"] = collection
     if current:
         collection["close_admission"] = {k: current.get(k) for k in ("state", "close_id", "generation", "mode", "decider")}
         collection["release"] = {
@@ -382,10 +390,10 @@ def project_assessment(assessment, rows):
                       current["state"] == "release_stuck" else "releasing" if current["absence_proved"] else "none"),
             "outstanding": current["release_outstanding"], "released_at": current["released_at"],
             "stuck_since": current["stuck_since"]}
-    collection.setdefault("release", {})["previous"] = [
-        copy.deepcopy(r) for r in rows if r["generation"] != generation and r["state"] not in TERMINAL_STATES]
-    result.setdefault("diagnostics", {})["stuck"] = any(
-        r["state"] in ("close_stuck", "release_stuck") for r in rows)
+    collection["release"] = {**(collection.get("release") or {}), "previous": [
+        dict(r) for r in rows if r["generation"] != generation and r["state"] not in TERMINAL_STATES]}
+    result["diagnostics"] = {**(assessment.get("diagnostics") or {}), "stuck": any(
+        r["state"] in ("close_stuck", "release_stuck") for r in rows)}
     return result
 
 
@@ -493,10 +501,10 @@ class Close:
     #   id=engine-meta-closes@Close._reconcile,
     #   slice_labels=opc-session-lifecycle,opc-engine,
     #   kind=ast,
-    #   comment=Reconcile exact-generation absence and release while qualifying closing-card promotion and preemption by the current admission timestamp. Stale cards cannot manufacture termination slots or cancel retries; pending transport receipts retain custody.,
+    #   comment=Reconcile exact-generation absence and release with current-attempt promotion and preemption. Strict pre-W1-G absence settles legacy release; current and older missing witnesses become idempotent release_stuck at 300 seconds without blocking sibling sessions. Stale evidence never proves release.,
     # ]
     def _reconcile(self, row, coverage, now):
-        """Reconcile exact-generation evidence; only this admission's host attempt may promote or preempt it."""
+        """Reconcile exact-generation evidence, bounded missing releases and strict pre-W1-G legacy absence."""
         sid, generation = row["session_id"], row["generation"]
         source = index.session(self.store, sid)
         card = ((source or {}).get("facts") or {}).get("card1")
@@ -553,7 +561,17 @@ class Close:
                                        last_error=None)
                 if row["absence_proved"] or changes.get("absence_proved"):
                     outstanding = _outstanding(release) if release is not None else None
-                    if outstanding is None:
+                    legacy_absent = (release is None and same and process.get("state") == "absent"
+                                     and process.get("absence_proved") is True
+                                     and type(process.get("unreleased_generations")) is int
+                                     and process["unreleased_generations"] == 0
+                                     and closing.get("state") in (None, "none")
+                                     and row["terminate_started_at"] is None
+                                     and row["finished_by"] in (None, "already_absent"))
+                    if legacy_absent:
+                        changes.update(state="released", release_outstanding=[], last_error=None,
+                                       finished_by="already_absent", released_at=now, stuck_since=None)
+                    elif outstanding is None:
                         changes["last_error"] = "witness_missing"
                         changes.pop("state", None) if row["absence_proved"] else None
                     else:
@@ -566,6 +584,12 @@ class Close:
                                            last_error="release_stuck:" + ",".join(outstanding))
                         elif row["state"] == "release_stuck":
                             changes["state"] = "release_stuck"
+            if (changes.get("last_error") == "witness_missing"
+                    and (not same or row["absence_proved"] or changes.get("absence_proved"))
+                    and now - (changes.get("exited_at") or row["exited_at"] or
+                               row["process_absent_at"] or row["admitted_at"]) >= RELEASE_STUCK_S):
+                changes.update(state="release_stuck", stuck_since=row["stuck_since"] or now,
+                               last_error="release_stuck:witness_missing")
         # The teardown bound frees a slot even while a witness is missing.
         if (row["state"] == "terminating" and not row["absence_proved"] and not changes.get("absence_proved")
                 and row["terminate_started_at"] is not None and now - row["terminate_started_at"] >= CLOSE_STUCK_S):
@@ -573,6 +597,8 @@ class Close:
             if good:
                 changes["last_error"] = "close_stuck:timeout_60s"
         changed = {k: v for k, v in changes.items() if row.get(k) != v}
+        if row["state"] == "release_stuck" and set(changed) == {"last_witness_at"}:
+            changed.clear()   # An unchanged stuck reading is not a new durable version on every keeper pass.
         return (_cas(self.store, row, **changed) or row) if changed else row
 
     def _poll_health(self, now, supplied):
@@ -708,13 +734,17 @@ class Close:
     #   id=engine-meta-closes@Close.step,
     #   slice_labels=opc-session-lifecycle,opc-engine,
     #   kind=ast,
-    #   comment=Advance bounded close and candidate pages including cancelled generations eligible for automatic readmission diagnostics or zero-slot seed readback. Only current-attempt cards may promote queued rows or prove pre-effect cancellation; pending receipts retain custody and exact absence or timeout evidence never rolls backward.,
+    #   comment=Advance bounded close and candidate pages with host_unreachable-only runtime blocking. Delete cleared blocked and released retirement cursors, drain at most 128 legacy empty blocked cursors per pass, and retain cancelled drain clocks. Current-attempt gates and per-runtime termination caps remain authoritative.,
     # ]
     def step(self, *, now=None, host_health=None, read_watches=None):
-        """Level-triggered A–E pass; stale cards never promote queued work or cancel its pending receipts."""
+        """Advance bounded close work without session-witness host poison or cleared-cursor resurrection."""
         now = float(self.clock() if now is None else now)
         ensure(self.store)
         index.ensure(self.store)
+        with self.store.write("meta") as tx:
+            tx.execute("DELETE FROM meta_cursors WHERE feed IN "
+                       "(SELECT feed FROM meta_cursors WHERE feed GLOB 'closes.blocked:*' "
+                       "AND cursor='{}' LIMIT 128)")
         report = dict.fromkeys(("admitted", "handover_admitted", "dispatched", "reconciled", "seed_readbacks",
                                 "close_stuck", "release_stuck"), 0)
         report["errors"] = []
@@ -726,7 +756,11 @@ class Close:
             row = self._reconcile(old, coverage, now)
             report["reconciled"] += row["version"] != old["version"]
             projected.add(row["session_id"])
-            if row["last_error"] in ("host_unreachable", "witness_missing"):
+            if row["state"] == "released":
+                _forget(self.store, "retired:" + row["session_id"])
+                _forget(self.store, "blocked:" + row["session_id"])
+                continue
+            if row["last_error"] == "host_unreachable":
                 broken.add(_runtime(row["session_id"]))
         _remember(self.store, "active_cursor", [active[-1][k] for k in
                   ("admitted_at", "session_id", "generation")] if len(active) == PAGE else None, now)
@@ -776,6 +810,10 @@ class Close:
             if not isinstance(gen, int):
                 continue
             current = _one(self.store, sid, gen)
+            if current is not None and current["state"] == "released":
+                _forget(self.store, "retired:" + sid)
+                _forget(self.store, "blocked:" + sid)
+                continue
             retired = False
             if card.get("class") == "conductor" and row.get("program") and self.read_holds is not None:
                 answer = self.read_holds(f"program:{row['program']}", session=sid, index_only=True)
@@ -810,8 +848,7 @@ class Close:
                     report["handover_admitted"] += 1
                 continue
             if current is not None and current["state"] != "cancelled":
-                if _memo(self.store, "blocked:" + sid, {}):
-                    _remember(self.store, "blocked:" + sid, {}, now)
+                _forget(self.store, "blocked:" + sid)
                 continue
             gate = assessment["collection"]["close_eligibility"]
             if gate["eligible"] is True and assessment["work"]["settled"] is True:
@@ -829,7 +866,7 @@ class Close:
                           "raised_at": since + bound if now - since >= bound else None,
                           "advisory_detail": gate.get("advisory_detail") or []}, now)
             elif before:
-                _remember(self.store, name, {}, now)
+                _forget(self.store, name)
         _remember(self.store, "candidate_cursor", index.session_cursor(candidates[-1]) if
                   len(candidates) == PAGE else None, now)
         counts = _counts(self.store)

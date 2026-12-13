@@ -329,10 +329,10 @@ def _live(row, *, meta=None):
 #   id=engine-meta-items@sockets,
 #   slice_labels=opc-program-core,opc-watch-items,
 #   kind=ast,
-#   comment=Program Core projects socket_unresolved after two definitive no-node reads for a stamped socket whose shared lifecycle is live; unknown coverage ends neither cause nor disposition. Reuse existing socket reads and the watch-owner reconciliation seam; no new whole-vault polling.,
+#   comment=Project socket_unresolved after two definitive no-node reads using one hoisted lifecycle answer and one watch-owner findings batch transaction. Unknown coverage ends neither cause nor disposition; reuse socket reads without new whole-vault polling.,
 # ]
 def sockets(meta, plan, now: float, report: dict) -> None:
-    """Project the two-pass record through its watch owner; never add a whole-vault socket poll."""
+    """Project two-pass socket findings through one watch-owner batch, without whole-vault polling."""
     prepare_intake(meta.store)
     pending = {key[len(SOCKET):]: value for key, value in findings(meta.store, SOCKET).items()}
     rows = dict(plan.sessions)
@@ -340,16 +340,19 @@ def sockets(meta, plan, now: float, report: dict) -> None:
         if sid not in rows and (row := index.session(meta.store, sid)):
             rows[sid] = row
     observed = getattr(meta, "_watch_socket_reads", {})
+    live_of = meta._live(rows, rows=rows, rows_complete=True) if rows else None
+    finding_updates: dict[str, dict | None] = {}
     for sid, row in rows.items():
         core = row.get("socket")
         previous = pending.get(sid) or {}
         if not core and not previous:
             continue
         socket = (core if core.startswith("[ap:") else f"[ap:{core}]") if core else previous.get("socket")
-        live = _live(row, meta=meta)
+        live = live_of(row["id"])
         if live is False or not core:
             reconcile(meta.store, sid, [], source="program_core", at=now, reasons=("socket_unresolved",))
-            record_finding(meta.store, SOCKET + sid, None, at=now)
+            if sid in pending:
+                finding_updates[SOCKET + sid] = None
             continue
         if live is None:
             continue  # Unknown lifecycle ends neither a socket cause nor a disposition.
@@ -363,23 +366,26 @@ def sockets(meta, plan, now: float, report: dict) -> None:
                 meta._read_socket(socket, plan, now, announce=False)
             found = observed[socket]
         except Exception as error:
-            record_finding(meta.store, SOCKET + sid, {"socket": socket, "generation": generation(row), "misses": 0}, at=now)
+            finding_updates[SOCKET + sid] = {"socket": socket, "generation": generation(row), "misses": 0}
             report["errors"].append(f"watch socket {socket}: {type(error).__name__}: "
                                     f"{' '.join(str(error).split())[:120]}")
             continue
         if found:
             reconcile(meta.store, sid, [], source="program_core", at=now, reasons=("socket_unresolved",))
-            record_finding(meta.store, SOCKET + sid, None, at=now)
+            if sid in pending:
+                finding_updates[SOCKET + sid] = None
         else:
             same = previous.get("socket") == socket and previous.get("generation") == generation(row)
             misses = int(previous.get("misses") or 0) + 1 if same else 1
             state = {"socket": socket, "generation": generation(row), "misses": misses,
                      "since": previous.get("since", now) if same else now}
-            record_finding(meta.store, SOCKET + sid, state, at=now)
+            finding_updates[SOCKET + sid] = state
             if misses >= 2:
                 cause = item(sid, generation(row), "socket_unresolved", raised_at=state["since"],
                              detail={**detail_of(meta, row), "socket": socket, "since": state["since"]})
                 reconcile(meta.store, sid, [cause], source="program_core", at=now, reasons=("socket_unresolved",))
+    if finding_updates:
+        record_finding(meta.store, finding_updates, at=now)
 
 
 def orphans(meta, held: dict, seen: dict, rows: dict, now: float) -> None:

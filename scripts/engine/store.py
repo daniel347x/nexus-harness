@@ -6,6 +6,8 @@ What a caller learns:
   disk (``OC_ENGINE_DIR`` names another folder, for tests and tools). Never under ``/mnt/``: working SQLite files and
   their locks stay on the WSL disk (``docs/session-history.md``); backups reach the Manager Library.
 - ``Store.memory()``: the same store in memory, for tests.
+- Tests and unadmitted Git checkouts cannot open the OS account's canonical live path for writing;
+  explicit private paths and read-only ``Store.reader()`` keep their existing behavior.
 - ``store.close()`` (or ``with Store.open() as store:``) closes the file; a store dropped without it closes as its last
   reference goes, so a one-line ``Seats.open().holder(…)`` leaves nothing open.
 - ``store.schema(name, steps)``: bring one module's tables up to date, additively. ``name`` is the module
@@ -19,7 +21,7 @@ What a caller learns:
   ``msg_``, ``strand_``. Anything else is refused with ``WriteRefused`` and the transaction rolls back. A write
   whose modules all lie inside the open transaction's declared set nests into it as a child ``Tx`` scoped to
   those prefixes (no nested ``BEGIN``/``COMMIT``/savepoint); a write outside the open set is refused. A migration's
-  own steps, and only inside ``store.schema()``, may also drop its module's own prefixed tables and indexes.
+   own steps, and only inside ``store.schema()``, may also drop its module's own tables, indexes and columns.
 - ``store.read(sql, args)``: rows; a read never writes.
 - ``with store.read_snapshot() as snap:`` one read-only WAL snapshot across statements; nested snapshots join it,
   and one inside a write reads that transaction without ending it. Writes and once-only acts cannot enter a snapshot.
@@ -55,9 +57,11 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import pwd
 import re
 import sqlite3
 import stat
+import sys
 import threading
 import time
 from typing import Any, Callable, Iterator, Sequence
@@ -498,11 +502,40 @@ def _classify_restore_marker(marker_path: Path) -> dict[str, Any] | None:
             "quarantined_path": None, "payload": payload, "consumed": False, "reason": None}
 
 
+def _canonical_live_path() -> Path:
+    """The operating-system account's live store, independent of HOME and XDG overrides."""
+    return (Path(pwd.getpwuid(os.getuid()).pw_dir) / ".local" / "state" /
+            "opencode-companion" / "engine" / FILE_NAME).resolve()
+
+
+# @beacon[
+#   id=engine-store@_is_unadmitted_git_checkout,
+#   slice_labels=opc-engine,opc-stores,
+#   kind=ast,
+#   comment=Admit non-checkout runtime trees and verified checkout_local primary roots only; a git-file worktree never gains live-store write authority from a copied manifest.,
+# ]
+def _is_unadmitted_git_checkout() -> bool:
+    """Check the executing source tree's existing published-source admission, without Git or live-store I/O."""
+    repo_root = Path(__file__).resolve().parents[2]
+    git = repo_root / ".git"
+    if git.is_file():
+        return True
+    if not git.exists():
+        return False
+    from published_source import MODE_CHECKOUT_LOCAL, SourceError, _read_manifest
+    try:
+        manifest = _read_manifest(repo_root, expected_repo="opencode-companion", strict=True)
+        return not (manifest and manifest["mode"] == MODE_CHECKOUT_LOCAL
+                    and Path(manifest["checkout"]).resolve() == repo_root)
+    except (OSError, ValueError, SourceError):
+        return True
+
+
 # @beacon[
 #   id=engine@Store,
-#   slice_labels=opc-engine,opc-data-map,
+#   slice_labels=opc-engine,opc-data-map,opc-stores,
 #   kind=ast,
-#   comment=One prefix-authorized SQLite store with hydrated additive schemas (schema-only quick_check(table) permits SQLite's internal ADD COLUMN CHECK validation on an owned table only), subset-only nested BEGIN IMMEDIATE writes, read-only WAL snapshots and one writer per journal kind including MARK_EVENT_KINDS. last_tx_event_id comes from the root Tx only after COMMIT and stays None on rollback or event-free writes. Typed guarded once intents retain the Step 8 old-writer trigger; closed-allowlist retirement verifies copied rows and foreign keys. Group N restore receipts commit holds before acknowledgment or quarantine and readers report restore state without writing. One re-entrant lock protects the connection across threads.,
+#   comment=One prefix-authorized SQLite store with test and unadmitted-checkout isolation at live writer open, schema-scoped owned-table DROP COLUMN admission, subset-only BEGIN IMMEDIATE writes and read-only WAL snapshots. last_tx_event_id advances only after COMMIT. Group N receipts commit holds before acknowledgment or quarantine; readers report restore state without writing. Existing schema ownership and once-intent protections remain unchanged.,
 # ]
 class Store:
     """One engine store: one SQLite connection with the prefix rule, the schema versions and the once-only acts,
@@ -536,12 +569,18 @@ class Store:
 
     @classmethod
     def open(cls, path: str | os.PathLike | None = None) -> "Store":
-        """The file store: WAL, ``synchronous=FULL`` and a busy timeout, in a private folder on the WSL disk."""
+        """Open a private WSL writer; tests and unadmitted Git sources cannot write the canonical live store."""
         path = Path(path) if path else default_path()
         resolved = path.expanduser().resolve()
         if resolved.as_posix().startswith("/mnt/"):
             raise StoreError(f"the engine's store stays on the WSL disk, never under /mnt/ ({resolved}): SQLite's "
                              "locks are unreliable on the Windows drive; its backups reach the Manager Library")
+        if resolved == _canonical_live_path():
+            if (os.environ.get("OC_TEST_ISOLATION") == "1" or os.environ.get("PYTEST_CURRENT_TEST")
+                    or "pytest" in sys.modules):
+                raise StoreError(f"live_store_refused_in_test: pass an explicit private engine path ({resolved})")
+            if _is_unadmitted_git_checkout():
+                raise StoreError(f"live_store_refused_from_checkout: use a private engine path ({resolved})")
         resolved.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
         os.chmod(resolved.parent, 0o700)
         db = sqlite3.connect(resolved, isolation_level=None, timeout=BUSY_SECONDS, cached_statements=0,
@@ -1054,7 +1093,9 @@ class Store:
                 and isinstance(arg1, str) and arg1.startswith("sqlite_")):
             # SQLite's own temp-schema bookkeeping while a migration's ALTER TABLE renames a module table.
             return sqlite3.SQLITE_OK
-        if db_name not in (None, "main"):
+        schema_column_drop = (action == sqlite3.SQLITE_ALTER_TABLE and getattr(self, "_in_schema", False)
+                              and arg1 == "main" and isinstance(db_name, str) and bool(db_name))
+        if db_name not in (None, "main") and not schema_column_drop:
             return self._deny(f"the store has one database (not {db_name})")
         args = (arg1, arg2)
         prefixes = (mode,) if isinstance(mode, str) else mode

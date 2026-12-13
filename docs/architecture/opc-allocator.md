@@ -21,7 +21,7 @@ strictly one-way displays written after a commit.
 ```mermaid
 flowchart TD
     Keeper["engine keeper (oc-engine.service, 5 s)<br/>standing Allocator-NNN 50 m wake · Allocator.reconcile_step<br/>_RetentionSlot alloc:retention (SQLite only) · detached reclaim-artifacts"]
-    Agent["standing Allocator-NNN & Dan CLI<br/>oc.sh room allocator queue|holds|spikes|ladders|directive commit|actuation|set<br/>one path: optional --message-file · deterministic ids · zero-DDL dry run"]
+    Agent["standing Allocator-NNN & Dan CLI<br/>oc.sh room allocator queue|holds|spikes|ladders|directive commit|actuation|set<br/>typed subtype text rows (no policy-only state assumption)<br/>one path: optional --message-file · deterministic ids · zero-DDL dry run"]
     QueueCLI["oc_allocator_queue (thin CLI/lifecycle adapter)<br/>checks Room.holds pre-flight + inside BEGIN IMMEDIATE"]
     Writer["scripts/engine/alloc/ (SOLE WRITER: Allocator)<br/>writer-only DDL · idempotency-first commit_directive_and_notify<br/>(atomic (alloc,msg) · policy-first in-tx · in-tx compose_steer)<br/>3-phase external actuation + resolve · SPEND_OVERLAP checkpoint"]
     DB[("engine.sqlite3 (17 alloc_* tables)<br/>policy · look_state (+loop/spend_seen/ladders_rev/budget_rev)<br/>queue (+ledgers) · holds+blockers · spikes+programs+families<br/>ladders+rungs (tier+company_facing) · directives (ON DELETE SET NULL)<br/>actuations (policy_committed|mail_delivered|mail_failed|applied)<br/>price_runs+cells · artifacts · notices")]

@@ -260,6 +260,7 @@ def _attempt_summary(row, *, include_body: bool = False) -> dict:
 
 
 def _session_data(view):
+    """The shared Room session projection, including typed stored model, provider and agent facts."""
     assessment = view.assessment or {}
     work, lifecycle = assessment.get("work") or {}, assessment.get("lifecycle") or {}
     tenure = getattr(view, "tenure", None)
@@ -294,7 +295,9 @@ def _session_data(view):
             "repo_root": getattr(view, "repo_root", None),
             "seat_role_id": getattr(view, "seat_role_id", None),
             "record_dock_uuid": getattr(view, "record_dock_uuid", None),
-            "assignment_purpose": getattr(view, "assignment_purpose", None)}
+             "assignment_purpose": getattr(view, "assignment_purpose", None),
+             "model": dict(view.model) if isinstance(getattr(view, "model", None), dict) else None,
+             "provider": getattr(view, "provider", None), "agent": getattr(view, "agent", None)}
 
 
 def _program_data(view):
@@ -1951,15 +1954,21 @@ class Room:
     #   id=engine-room@Room.sessions,
     #   slice_labels=opc-room-api,opc-engine,
     #   kind=ast,
-    #   comment=Page indexed sessions through live lifecycle projections with optional any-generation release-stuck filtering; each page projects its own already-read rows in one batched view read (legs and close rows read grouped, never per session), so a large limit drains a whole inventory in one call. Ended scans stored closed and ended rows for A1 reclassification; archived and fresh socket loss stay concrete and filtered keyset pages retain exact order.,
+    #   comment=Page canonical sessions with literal SQL ID-prefix and case-insensitive typed-provider filters, retaining exact recency keysets through filtered pages. Lifecycle and any-generation release facts use grouped legs, closes and tenures; model/provider/agent project from stored facts without another reader.,
     # ]
     @_query
     @_listing
     def sessions(self, *, running: bool = False, program: str | None = None, kind: str | None = None,
                  state: str | None = None, lifetime_class: str | None = None, backend: str | None = None,
-                 release_stuck: bool = False, limit: int = 20, cursor: str | None = None) -> dict:
-        """Page projected lifecycle and optional durable release facts without writing the index."""
+                 release_stuck: bool = False, limit: int = 20, cursor: str | None = None,
+                 provider: str | None = None, prefix: str | None = None) -> dict:
+        """Page projected sessions with typed provider and literal ID-prefix filters, without index writes."""
+        from .meta.views import session_model
         _limit(limit)
+        if provider is not None and not isinstance(provider, str):
+            raise ValueError("provider must be a string")
+        if prefix is not None and not isinstance(prefix, str):
+            raise ValueError("prefix must be a string")
         if state is not None and state not in (*rules.SESSION_STATES, "unknown"):
             raise ValueError("state must be starting, open, closed, ended or unknown")
         if backend is not None and backend not in ("claude", "opencode", "antigravity"):
@@ -1979,10 +1988,15 @@ class Room:
                                    if running else (
                 None if state == "unknown" else ("closed", "ended") if state == "ended" else state),
                 kind=kind, lifetime_class=(
-                None if lifetime_class == "unknown" else lifetime_class), backend=backend, limit=limit + 1, cursor=after)
+                None if lifetime_class == "unknown" else lifetime_class), backend=backend, limit=limit + 1,
+                cursor=after, prefix=prefix)
             if not batch:
                 break
             for row in batch:
+                if provider is not None:
+                    model = session_model((row.get("facts") or {}).get("model"))
+                    if not model or not model["provider"] or model["provider"].casefold() != provider.casefold():
+                        continue
                 if stuck_ids is not None and row["id"] not in stuck_ids:
                     continue
                 entry = coverage.get(row["backend"])
@@ -2369,12 +2383,13 @@ class Room:
     #   id=engine-room@Room.turns,
     #   slice_labels=opc-room-api,opc-engine,
     #   kind=ast,
-    #   comment=Page one session's conversation turns through the sole oc_claude_view.conversation reader (supporting last, around, grep, cursor, original, and opt-in body/tool_bodies); returns copy_unavailable on missing copies.,
+    #   comment=Page one conversation through the sole complete-copy reader with last/around/grep/cursor/original and optional bodies. Always project normalized tool_states without body payloads; missing copies remain copy_unavailable.,
     # ]
     @_query
     def turns(self, sid: str, *, last: int = 20, around: str | None = None, grep: str | None = None,
               body: bool = False, include_tool_bodies: bool = False, tool_name_filter: str | None = None,
               original: bool = False, limit: int = 20, cursor: str | None = None) -> dict:
+        """Read one copy's turns with compact tool states independently of opt-in tool bodies."""
         from oc_claude_view import CopyUnavailable, conversation
         from oc_client import msg_text, msg_created, msg_type
         sid = _sid(sid)
@@ -2412,7 +2427,10 @@ class Room:
             tools = [p for p in message.get("content") or () if p.get("type") == "tool"]
             item = {"address": f"turn:{sid}@{mid}", "message_id": mid, "role": msg_type(message),
                     "ts": msg_created(message) / 1000, "preview": " ".join(text.split())[:160],
-                    "tool_count": len(tools), "usage": message.get("usage") or message.get("tokens")}
+                    "tool_count": len(tools),
+                    "tool_states": [{"name": str(p.get("name") or "?"),
+                                     "state": str((p.get("state") or {}).get("status", "?"))} for p in tools],
+                    "usage": message.get("usage") or message.get("tokens")}
             if body:
                 item.update(text=text, tools=tools)
             items.append(item)

@@ -1483,7 +1483,8 @@ def _answer_writer(built, writer):
 
 
 def _from_stored(stored, *, version, store, overlay=None, writer=None):
-    built = copy.deepcopy(stored)
+    # The adapters replace nested groups copy-on-write; batch projection needs no recursive copy.
+    built = dict(stored)
     built.setdefault('account', None)
     built['version'] = version
     built['store'] = store
@@ -1497,7 +1498,7 @@ def _from_stored(stored, *, version, store, overlay=None, writer=None):
 #   id=opc@session_card.from_claude_row,
 #   slice_labels=opc-session-lifecycle,
 #   kind=ast,
-#   comment=Adapt a stored cards row or the Catalog's flat body with its five currency keys into card/1; keep answer-time writer age, and read a missing or behind card as unknown.,
+#   comment=Adapt stored cards or the Catalog flat body with copy-on-write currency overlays; preserve the input, answer-time writer age and unknown missing or behind cards without recursive hot-path copying.,
 # ]
 def from_claude_row(row, *, store_identity):
     """A Claude Catalog stored ``cards`` row, or its flat answered body with currency keys, as ``card/1``.
@@ -1507,7 +1508,8 @@ def from_claude_row(row, *, store_identity):
     whose ``record_rowid`` is not the session record's current rowid (``session_rowid``, joined in by the read path;
     absent counts as not proved current) answers the identity with unknown state groups, ``writer.behind``, and the
     stored holds and items as of that card. A body without ``card1`` answers unknown with no holds or items.
-    The read path's writer age survives either form; currency still comes only from this adapter's rowid check."""
+    The read path's writer age survives either form; nested overlays are copy-on-write and currency comes
+    only from this adapter's rowid check."""
     row = row if isinstance(row, dict) else {}
     body = _loads(row['card']) if 'card' in row else row
     writer = row.get('writer') or body.get('writer') or _loads(body.get('card1')).get('writer')
@@ -1532,7 +1534,7 @@ def from_claude_row(row, *, store_identity):
             at = _number(row.get('settled_at'))
             built['settled_since'] = None if at is None else {**since, 'at': at}
         if not row.get('resident') and _get(built, 'process', 'state') == 'alive':
-            built['process']['state'] = 'unknown'
+            built['process'] = {**built['process'], 'state': 'unknown'}
             built['unknown'] = list(dict.fromkeys([*built.get('unknown', []), 'owner']))
     return _from_stored(body['card1'], version=version, store=store, overlay=overlay, writer=writer)
 

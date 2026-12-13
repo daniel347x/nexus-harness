@@ -559,9 +559,15 @@ def session_cursor(row) -> str:
 
 def sessions(store, *, ids=None, program=None, socket=None, tracked=None, busy=None, phase=None,
              parents=None, state=None, lifetime_class=None, kind=None, backend=None, limit=None,
-             cursor=None) -> list[dict]:
-    """Read indexed sessions; state accepts a scalar or a sequence, with unchanged keyset paging."""
+             cursor=None, prefix=None) -> list[dict]:
+    """Read indexed sessions with keyset paging and a literal, wildcard-escaped ID prefix."""
     where, args = [], []
+    if prefix is not None:
+        if not isinstance(prefix, str):
+            raise ValueError("prefix must be a string")
+        escaped = prefix.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+        where.append("id LIKE ? ESCAPE '\\'")
+        args.append(escaped + "%")
     if phase is not None:
         where.append("phase=?")
         args.append(phase)

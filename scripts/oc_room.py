@@ -195,7 +195,7 @@ def parser():
         if name == "sessions":
             p.add_argument("--running", action="store_true")
             p.add_argument("--release-stuck", action="store_true")
-            for flag in ("program", "kind", "lifetime-class", "backend"):
+            for flag in ("program", "kind", "lifetime-class", "backend", "provider", "prefix"):
                 p.add_argument(f"--{flag}")
         if name == "turns":
             p.add_argument("--last", type=int, default=20)
@@ -1038,7 +1038,7 @@ def dispatch(room, args):
         return room.session(a["target"], **modes)
     if verb == "sessions":
         return room.sessions(**{k: a[k] for k in (
-            "running", "program", "kind", "state", "lifetime_class", "backend", "release_stuck")},
+            "running", "program", "kind", "state", "lifetime_class", "backend", "release_stuck", "provider", "prefix")},
                              **page)
     if verb == "socket":
         return room.socket(a["target"], **page, **modes)
@@ -2586,7 +2586,7 @@ def _typed_migrate_lines(data, at):
 
 
 def present(answer, verb):
-    """One compact line per entity or turn; neither a closed holder nor stale evidence is called running."""
+    """Render typed entities, allocator rows and turns without treating subtype rows as core policy objects."""
     at, data = _at(answer["as_of"]), answer.get("data") or {}
     lines = []
     if verb == "typed-migrate":
@@ -2686,19 +2686,28 @@ def present(answer, verb):
         lines.append(f"retired tables present: "
                      f"{', '.join(data.get('retired_tables_present') or []) or 'none'} · non-sb pending intents "
                      f"{data.get('engine_once_non_sb_pending', 0)}")
-    elif verb == "allocator" and data:
+    elif verb == "allocator":
         if "dry_run" in data and "policies" in data:
             lines.append(f"allocator import · {'dry run' if data['dry_run'] else 'applied'}"
-                         f" · {len(data['policies'])} policies · {len(data['looks'])} looks"
-                         f" · {len(data['errors'])} errors")
-        elif data.get("dry_run"):
-            lines.append(f"allocator set · dry run · {data.get('program') or 'global'} · {data['state']}"
-                         f" · closed: {', '.join(data['closed_families']) or 'none'}"
-                         f" · would write policy version {data.get('policy_version')} · as of {at}")
-        else:
-            lines.append(f"{data.get('program') or 'global'} · {data['state']}"
+                         f" · {len(data.get('policies') or [])} policies · {len(data.get('looks') or [])} looks"
+                         f" · {len(data.get('errors') or [])} errors")
+        elif "state" in data and "closed_families" in data:
+            prefix = "allocator set · dry run · " if data.get("dry_run") else ""
+            lines.append(f"{prefix}{data.get('program') or 'global'} · {data['state']}"
                          f" · closed: {', '.join(data['closed_families']) or 'none'}"
                          f" · policy version {data.get('policy_version')} · as of {at}")
+        elif data:
+            lines.append(f"allocator · {json.dumps(data, ensure_ascii=False, sort_keys=True)} · as of {at}")
+        for row in answer.get("items") or ():
+            lines.append(f"allocator · {json.dumps(row, ensure_ascii=False, sort_keys=True)} · as of {at}")
+        if not lines and answer.get("items") == []:
+            lines.append(f"no matching rows · as of {at}")
+        if answer.get("error"):
+            lines.append(f"{answer['error']['code']}: {answer['error']['message']}")
+        lines.extend(f"stale: {reason}" for reason in answer.get("stale") or ())
+        if answer.get("next_cursor") is not None:
+            lines.append(f"next cursor: {answer['next_cursor']}")
+        return "\n".join(lines)
     elif verb == "policy" and data:
         obs = data.get("observation") or {}
         lines.append(f"{data.get('program')} · {data.get('kind')} · {data.get('policy_source') or 'no source'}"

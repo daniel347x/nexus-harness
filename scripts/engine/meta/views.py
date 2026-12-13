@@ -273,6 +273,29 @@ class SessionView:
     seat_role_id: str | None = None
     record_dock_uuid: str | None = None
     assignment_purpose: str | None = None
+    model: dict | None = None
+    provider: str | None = None
+    agent: str | None = None
+
+
+def session_model(value) -> dict | None:
+    """Project the stored model fact into Room's typed reference; absent fields stay unknown."""
+    if isinstance(value, dict):
+        name = value.get("id") or value.get("modelID")
+        provider = value.get("provider") or value.get("providerID")
+        variant = value.get("variant")
+    elif isinstance(value, str) and value:
+        reference, mark, variant = value.partition("#")
+        provider, sep, name = reference.partition("/")
+        if not sep:
+            name, provider = provider, None
+        variant = variant if mark else None
+    else:
+        return None
+    if not isinstance(name, str) or not name:
+        return None
+    return {"id": name, "provider": provider if isinstance(provider, str) and provider else None,
+            "variant": variant if isinstance(variant, str) and variant else None}
 
 
 @dataclass(frozen=True)

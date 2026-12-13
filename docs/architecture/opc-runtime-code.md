@@ -139,14 +139,18 @@ Contract C v2 receipts written to a caller-owned file.
   `boot_id`, `commit`, `mode`, per-process `port`, `started_at` — so PID reuse, a zombie, or a
   `/proc/<pid>/stat` `comm` carrying spaces or parentheses can no longer read as alive. The
   App keeps its `.pid` file for compatibility; the register is the liveness authority.
-- **Contract C v2 receipts:** the four production launchers (`oc.sh`, `oc_seat.sh`,
-  `restart_oc_server.sh`, `oc_upgrade.sh`) extract `--receipt-file PATH` (or
-  `--receipt-file=PATH`) after the shared prelude, `export OC_RECEIPT_FILE`, and pass the
-  remaining arguments unchanged, so a producer that only knows `emit_receipt` participates
-  without new producer flags. `emit_receipt` writes one compact schema-2 receipt — the same
+- **Contract C v2 receipts:** `oc.sh`, `oc_seat.sh` and `restart_oc_server.sh` extract
+  `--receipt-file PATH` (or `--receipt-file=PATH`) after the shared prelude and pair
+  `OC_RECEIPT_FILE` with `OC_RECEIPT_PID=$$` before `exec`, unsetting both when omitted.
+  The missing-venv child branch in `oc.sh` re-pairs with `$BASHPID` in its exec subshell.
+  `emit_receipt` resolves that pair per call, ignoring a foreign PID without mutating the
+  environment; a direct Python child such as `oc_quick → oc_launch` therefore retains its
+  stdout receipt instead of overwriting the parent's file. Explicit `receipt_file` wins.
+  The separate `oc_upgrade.sh` path passes its destination explicitly.
+  `emit_receipt` writes one compact schema-2 receipt — the same
   15 `FIELDS`, `"schema_version": 2` — atomically beside the caller's path (one complete temp
   file in that folder, one `os.replace`; the destination is wholly old or wholly new) and
-  prints nothing to stdout. Without a file the v1 stdout channel is unchanged (`"receipt": 1`,
+  prints nothing to stdout. Without an owned file the v1 stdout channel is unchanged (`"receipt": 1`,
   no `schema_version`) for callers that have not migrated. `read_receipt_file` is authoritative:
   an absent file is `None` and corrupt or non-v2 JSON raises `ValueError`; never a prose or
   last-line fallback. The Ops callers `oc_archive_schedule`, `oc_optimizer` (seat start),
@@ -154,10 +158,10 @@ Contract C v2 receipts written to a caller-owned file.
 
 ```mermaid
 flowchart LR
-    L["oc.sh · oc_seat.sh · restart_oc_server.sh · oc_upgrade.sh<br/>extract --receipt-file PATH after the shared prelude"] --> E["export OC_RECEIPT_FILE<br/>forward every other argument unchanged"]
-    E --> P["oc_*.py emit_receipt(...)"]
-    P -->|"file requested"| F[("caller-owned receipt file<br/>schema_version 2 · one atomic os.replace<br/>zero stdout pollution")]
-    P -->|"no file"| S["v1 stdout line<br/>receipt: 1 · no schema_version"]
+    L["oc.sh · oc_seat.sh · restart_oc_server.sh<br/>extract --receipt-file PATH after the shared prelude"] --> E["export OC_RECEIPT_FILE + OC_RECEIPT_PID=$$<br/>unset both when omitted · child exec uses BASHPID"]
+    E --> P["oc_*.py emit_receipt(...)<br/>stateless process-local custody"]
+    P -->|"owned or explicit file"| F[("caller-owned receipt file<br/>schema_version 2 · one atomic os.replace<br/>zero stdout pollution")]
+    P -->|"no file or foreign PID"| S["v1 stdout line<br/>receipt: 1 · no schema_version"]
     F --> R["oc_archive_schedule · oc_optimizer · oc_restart · oc_upgrade_watch<br/>read_receipt_file: absent None · corrupt ValueError"]
 ```
 
