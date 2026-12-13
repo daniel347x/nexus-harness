@@ -1845,7 +1845,7 @@ def test_joined_missing_host_witness_never_guesses_release(tmp_path, monkeypatch
             mature(session)
             card = host_card(host, session)
             async with joined(host, monkeypatch, [card]) as (store, meta, close, door, room):
-                admit(close, card["id"])
+                admit(close, card["id"], mode="automatic" if fault == "behind" else "operator")
                 if fault == "unreachable":
                     monkeypatch.setenv("OC_CLAUDE_HOST_SOCKET", str(tmp_path / "absent host.sock"))
                     actual = await asyncio.to_thread(door.lifecycle_health)
@@ -1876,7 +1876,7 @@ def test_joined_missing_host_witness_never_guesses_release(tmp_path, monkeypatch
                     await settle_transport(host, close)
                     [preempted] = for_session(store, card["id"])
                     assert preempted["state"] == "cancelled" and preempted["finished_by"] == "preempted"
-                    assert preempted["last_error"] == "held" and preempted["absence_proved"] == 0
+                    assert preempted["last_error"] == "close_preempted:held" and preempted["absence_proved"] == 0
                     assert preempted["released_at"] is None and not close._pending
                     assert session.process.returncode is None
     asyncio.run(scenario())
