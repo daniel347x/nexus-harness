@@ -71,7 +71,8 @@
       "workflowy-size",
       "*.lock",
       "*.pid",
-      "*.log"
+      "*.log",
+      "pane.registration.json"
     ],
     ".claude": [
       "backups",
@@ -263,7 +264,9 @@
         ".local/state/opencode-companion/transcription-pane/chatgpt-switch.sqlite3",
         ".local/state/opencode-companion/transcription-pane/opencode-managers.sqlite3",
         ".local/state/opencode-companion/delete-guard/mode.json",
-        ".local/state/opencode-payload-proxy"
+        ".local/state/opencode-payload-proxy",
+        ".config/lazygit",
+        ".config/zed"
       ],
       "required": [
         ".config/opencode-companion",
@@ -667,14 +670,15 @@
       }
     },
     "J": {
-      "title": "Claude Code binaries (copied when the version changes)",
+      "title": "Claude Code versions and known-good runtime binaries",
       "kind": "tree",
       "criticality": "standard",
       "retention_domain": "claude",
       "shrink_policy": "off",
       "sources": [
         ".local/share/claude/versions",
-        ".local/state/opencode-companion/claude-code-known-good"
+        ".local/state/opencode-companion/claude-code-known-good",
+        ".local/state/opencode-companion/antigravity-known-good"
       ],
       "exclude": [],
       "tiers": [

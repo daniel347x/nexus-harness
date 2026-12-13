@@ -292,6 +292,95 @@ def test_allowlist_decision_merges_into_catalog_updates_fingerprint_and_dedupes(
 
 # ---------------------------------------------------------------- classify_watched_entry
 
+@pytest.mark.parametrize(
+    ("source", "group"),
+    [
+        (".config/lazygit", "A"),
+        (".config/zed", "A"),
+        (".local/state/opencode-companion/antigravity-known-good", "J"),
+    ],
+)
+def test_census_catalog_sources_are_backed_and_optional(tmp_path, source, group):
+    """The adopted config and rollback sources are backed without becoming required."""
+    cfg_path, _raw, home, dec_dir = _sandbox_cfg(tmp_path)
+    cat = bc.load_catalog(cfg_path, decisions_dir=dec_dir)
+    active = bd.load_active(dec_dir)
+    asset = cat.groups[group]
+    assert source in asset.sources
+    assert source not in asset.required
+    assert not (home / source).exists()
+
+    # Empty Zed config is still a declared source; later settings or binaries are covered too.
+    target = home / source
+    target.mkdir(parents=True)
+    assert bc.classify_watched_entry(cat, str(target), active) == "backed"
+    payload = target / "saved-content"
+    payload.write_bytes(b"retained user data")
+    assert bc.classify_watched_entry(cat, str(payload), active) == "backed"
+    sibling = target.with_name(target.name + "-other")
+    sibling.mkdir()
+    assert bc.classify_watched_entry(cat, str(sibling), active) == "unaccounted"
+
+
+def test_census_catalog_known_good_binaries_preserve_j_policy(tmp_path):
+    """Antigravity joins the existing daily, changed-only, newest-two binary group."""
+    cfg_path, _raw, _home, dec_dir = _sandbox_cfg(tmp_path)
+    cat = bc.load_catalog(cfg_path, decisions_dir=dec_dir)
+    asset = cat.groups["J"]
+    assert asset.title == "Claude Code versions and known-good runtime binaries"
+    assert asset.sources == (
+        ".local/share/claude/versions",
+        ".local/state/opencode-companion/claude-code-known-good",
+        ".local/state/opencode-companion/antigravity-known-good",
+    )
+    assert asset.tiers == ("daily",)
+    assert asset.only_when_changed is True
+    assert asset.folder == "claude"
+    assert asset.retention_domain == "claude"
+    assert asset.raw["retention"] == {"newest": 2}
+    assert cat.retention_domains["claude"].keep == {"newest": 2}
+
+
+@pytest.mark.parametrize(
+    ("name", "expected"),
+    [
+        ("pane.registration.json", "known_ephemeral"),
+        ("pane.registration.json.bak", "unaccounted"),
+        ("pane.registration-other.json", "unaccounted"),
+        ("other.registration.json", "unaccounted"),
+    ],
+)
+def test_census_catalog_registration_is_exactly_ephemeral(tmp_path, name, expected):
+    """Only the regenerable App registration is ephemeral, not neighboring durable files."""
+    cfg_path, _raw, home, dec_dir = _sandbox_cfg(tmp_path)
+    cat = bc.load_catalog(cfg_path, decisions_dir=dec_dir)
+    state = ".local/state/opencode-companion"
+    assert "pane.registration.json" in cat.known_ephemeral[state]
+    for group in ("A", "S"):
+        assert f"{state}/pane.registration.json" not in cat.groups[group].sources
+    target = home / state / name
+    target.parent.mkdir(parents=True)
+    target.write_text("{}", encoding="utf-8")
+    assert bc.classify_watched_entry(cat, str(target), bd.load_active(dec_dir)) == expected
+
+
+@pytest.mark.parametrize("suffix", ["", "-wal", "-shm", "-journal"])
+def test_census_catalog_real_engine_is_backed_but_extra_file_is_unaccounted(tmp_path, suffix):
+    """Group N and its sidecars never cover the distinct extra engine filename."""
+    cfg_path, _raw, home, dec_dir = _sandbox_cfg(tmp_path)
+    cat = bc.load_catalog(cfg_path, decisions_dir=dec_dir)
+    active = bd.load_active(dec_dir)
+    real_source = ".local/state/opencode-companion/engine/engine.sqlite3"
+    extra_source = ".local/state/opencode-companion/engine.sqlite3"
+    assert cat.groups["N"].sources == (real_source,)
+    assert cat.groups["N"].required == (real_source,)
+    for source, expected in ((real_source, "backed"), (extra_source, "unaccounted")):
+        target = home / (source + suffix)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(b"")
+        assert bc.classify_watched_entry(cat, str(target), active) == expected
+
+
 def test_classify_watched_entry_covers_all_categories(tmp_path):
     cfg_path, _raw, home, dec_dir = _sandbox_cfg(tmp_path)
     # Create representative real ext4 entries inside all 3 watched roots.
