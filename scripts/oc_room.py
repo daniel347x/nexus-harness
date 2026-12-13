@@ -205,7 +205,7 @@ def parser():
             p.add_argument("--programs", nargs="*")
             p.add_argument("--launched-by", nargs="*")
             p.add_argument("--include-history", action="store_true")
-            for flag in ("program", "kind", "lifetime-class", "backend"):
+            for flag in ("program", "kind", "lifetime-class", "backend", "provider", "prefix"):
                 p.add_argument(f"--{flag}")
         if name == "turns":
             p.add_argument("--last", type=int, default=20)
@@ -1198,6 +1198,7 @@ def dispatch(room, args):
             "running", "program", "kind", "state", "lifetime_class", "backend", "release_stuck")},
                              **{k: a[k] for k in ("since", "programs", "launched_by", "include_history")
                                 if a.get(k) is not None and a[k] is not False},
+                             **{k: a[k] for k in ("provider", "prefix") if a[k] is not None},
                              **page)
     if verb == "socket":
         return room.socket(a["target"], **page, **modes)
@@ -2996,7 +2997,7 @@ def _typed_migrate_lines(data, at):
 
 
 def present(answer, verb):
-    """Present entities and allocator payloads without treating errors or stale unknown data as policy rows."""
+    """Present typed entities, allocator payloads and turns without treating errors, stale unknown data or subtype rows as core policy objects."""
     at, data = _at(answer["as_of"]), answer.get("data") or {}
     lines = []
     if verb == "typed-migrate":
@@ -3102,24 +3103,34 @@ def present(answer, verb):
     elif verb == "allocator":
         if answer.get("error") or not answer.get("ok"):
             error = answer.get("error") or {}
-            return (f"allocator · {(answer.get('coverage') or {}).get('store') or 'unknown'} · "
-                    f"{error.get('code') or 'error'}: {error.get('message') or 'The allocator could not be read.'}")
+            lines.append(
+                f"allocator · {(answer.get('coverage') or {}).get('store') or 'unknown'} · "
+                f"{error.get('code') or 'error'}: {error.get('message') or 'The allocator could not be read.'}")
+            lines.extend(f"stale: {reason}" for reason in answer.get("stale") or ())
+            return "\n".join(lines)
         if "dry_run" in data and "policies" in data:
             lines.append(f"allocator import · {'dry run' if data['dry_run'] else 'applied'}"
-                         f" · {len(data['policies'])} policies · {len(data['looks'])} looks"
-                         f" · {len(data['errors'])} errors")
-        elif data.get("dry_run") and "closed_families" in data:
-            lines.append(f"allocator set · dry run · {data.get('program') or 'global'} · {data['state']}"
-                         f" · closed: {', '.join(data['closed_families']) or 'none'}"
-                         f" · would write policy version {data.get('policy_version')} · as of {at}")
-        elif "closed_families" in data:
-            lines.append(f"{data.get('program') or 'global'} · {data['state']}"
-                         f" · closed: {', '.join(data['closed_families']) or 'none'}"
-                          f" · policy version {data.get('policy_version')} · as of {at}")
-        else:
-            # Subcommand payloads are not policy rows (holds, lists, replay, directive previews and mirror texts).
-            lines.append(json.dumps({"data": data, "items": answer.get("items")}, ensure_ascii=False, indent=2))
-            return "\n".join(lines)
+                         f" · {len(data.get('policies') or [])} policies · {len(data.get('looks') or [])} looks"
+                         f" · {len(data.get('errors') or [])} errors")
+        elif "state" in data and "closed_families" in data:
+            if data.get("dry_run"):
+                lines.append(f"allocator set · dry run · {data.get('program') or 'global'} · {data['state']}"
+                             f" · closed: {', '.join(data['closed_families']) or 'none'}"
+                             f" · would write policy version {data.get('policy_version')} · as of {at}")
+            else:
+                lines.append(f"{data.get('program') or 'global'} · {data['state']}"
+                             f" · closed: {', '.join(data['closed_families']) or 'none'}"
+                             f" · policy version {data.get('policy_version')} · as of {at}")
+        elif data:
+            lines.append(f"allocator · {json.dumps(data, ensure_ascii=False, sort_keys=True)} · as of {at}")
+        for row in answer.get("items") or ():
+            lines.append(f"allocator · {json.dumps(row, ensure_ascii=False, sort_keys=True)} · as of {at}")
+        if not lines and answer.get("items") == []:
+            lines.append(f"no matching rows · as of {at}")
+        lines.extend(f"stale: {reason}" for reason in answer.get("stale") or ())
+        if answer.get("next_cursor") is not None:
+            lines.append(f"next cursor: {answer['next_cursor']}")
+        return "\n".join(lines)
     elif verb == "policy" and data:
         obs = data.get("observation") or {}
         lines.append(f"{data.get('program')} · {data.get('kind')} · {data.get('policy_source') or 'no source'}"

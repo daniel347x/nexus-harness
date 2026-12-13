@@ -198,8 +198,10 @@ def test_database_mode_normalization_is_only_at_the_card_boundary(mode, expected
 
 
 def test_schema_identity_cas_and_automatic_cancelled_readmission():
-    from engine.meta.closes import _cas
+    from engine.meta.closes import _cas, CLOSES_SCHEMA, SCHEMA_NAME
     store, meta, close, door = closer([close_card("cc-11111111-1111-4111-8111-111111111111")])
+    index_version = store.read("SELECT version FROM engine_schema WHERE name='meta.index'")[0][0]
+    assert index_version == len(index.SCHEMA)
     original = admit(close, "cc-11111111-1111-4111-8111-111111111111")
     assert original["close_id"] == "close:cc-11111111-1111-4111-8111-111111111111:1" and original["state"] == "admitted"
     assert admit(close, "cc-11111111-1111-4111-8111-111111111111") == original
@@ -211,7 +213,8 @@ def test_schema_identity_cas_and_automatic_cancelled_readmission():
     assert admit(close, "cc-11111111-1111-4111-8111-111111111111", mode="handover")["version"] == retried["version"]
     assert admit(close, "cc-11111111-1111-4111-8111-111111111111", generation=2)["close_id"] == "close:cc-11111111-1111-4111-8111-111111111111:2"
     assert len(for_session(store, "cc-11111111-1111-4111-8111-111111111111")) == 2
-    assert store.read("SELECT version FROM engine_schema WHERE name='meta.index'")[0][0] == 11
+    assert store.read("SELECT version FROM engine_schema WHERE name='meta.index'")[0][0] == index_version
+    assert store.read("SELECT version FROM engine_schema WHERE name=?", (SCHEMA_NAME,))[0][0] == len(CLOSES_SCHEMA)
 
 
 @pytest.mark.parametrize("runtime", ["cc", "agy"])
@@ -343,7 +346,7 @@ def test_generation_isolation_restart_and_previous_release_witness(tmp_path):
 
 
 @pytest.mark.parametrize("fault", ["silent", "behind", "missing", "wrong_generation"])
-def test_missing_witness_is_nonterminal_honest_and_breaks_only_its_runtime(fault):
+def test_missing_session_witness_does_not_poison_its_runtime(fault):
     cards = [close_card("cc-77777777-7777-4777-8777-777777777777"), close_card("cc-88888888-8888-4888-8888-888888888888"), close_card("agy-99999999-9999-4999-8999-999999999999")]
     store, meta, close, door = closer(cards)
     admit(close, "cc-77777777-7777-4777-8777-777777777777")
@@ -367,10 +370,17 @@ def test_missing_witness_is_nonterminal_honest_and_breaks_only_its_runtime(fault
             replace_card(store, card)
     step(close)
     row = next(r for r in for_session(store, "cc-77777777-7777-4777-8777-777777777777") if r["generation"] == 1)
-    assert row["state"] == "admitted" and row["last_error"] in ("witness_missing", "host_unreachable")
-    assert {sid for sid, params in door.calls} == {"agy-99999999-9999-4999-8999-999999999999"}
-    assert health_summary(store)["host_durability"]["status"] == "unknown"
-    assert Room.over(store, meta=meta, clock=lambda: T0).health()["data"]["status"] != "ok"
+    called = {sid for sid, params in door.calls}
+    if fault == "silent":
+        assert row["state"] == "admitted" and row["last_error"] == "host_unreachable"
+        assert called == {"agy-99999999-9999-4999-8999-999999999999"}
+        assert health_summary(store)["host_durability"]["status"] == "unknown"
+    else:
+        # The host still owns the fresh pre-effect gate; a missing session witness
+        # does not prevent this admitted row or its healthy sibling reaching it.
+        assert row["state"] == "terminating"
+        assert called == {card["id"] for card in cards}
+        assert health_summary(store, host_health=HEALTH)["host_durability"]["status"] == "ok"
 
 
 def test_slow_and_unhealthy_syncer_witnesses_project_without_a_private_reaper():
@@ -630,6 +640,8 @@ def test_close_queries_never_ensure_or_write_even_before_the_schema(tmp_path):
 
 def test_absence_never_guesses_empty_release_or_release_timestamp():
     card = close_card("agy-ffffffff-ffff-4fff-8fff-ffffffffffff", owner_gone=True)
+    # Deliberately outside the strict pre-W1-G empty-resource proof.
+    card["process"]["unreleased_generations"] = 1
     store, meta, close, door = closer([card])
     admit(close, card["id"])
     step(close, T0 + 400)
@@ -1826,6 +1838,7 @@ def test_joined_seed_readback_crosses_real_socket_with_four_terminating_rows(tmp
 
 @pytest.mark.parametrize("fault", ["unreachable", "behind"])
 def test_joined_missing_host_witness_never_guesses_release(tmp_path, monkeypatch, mode, fault):
+    """A per-session unread card leaves release unknown, not a host-wide close refusal."""
     mode("group")
     async def scenario():
         async with hosted(tmp_path) as host:
@@ -1834,7 +1847,7 @@ def test_joined_missing_host_witness_never_guesses_release(tmp_path, monkeypatch
             mature(session)
             card = host_card(host, session)
             async with joined(host, monkeypatch, [card]) as (store, meta, close, door, room):
-                admit(close, card["id"])
+                admit(close, card["id"], mode="automatic" if fault == "behind" else "operator")
                 if fault == "unreachable":
                     monkeypatch.setenv("OC_CLAUDE_HOST_SOCKET", str(tmp_path / "absent host.sock"))
                     actual = await asyncio.to_thread(door.lifecycle_health)
@@ -1845,12 +1858,29 @@ def test_joined_missing_host_witness_never_guesses_release(tmp_path, monkeypatch
                 else:
                     card.setdefault("writer", {})["behind"] = True
                     replace_card(store, card)
+                    # The stale indexed card cannot speak for the fresh host gate.
+                    # An already admitted request may reach that gate, but a hold
+                    # added after the index read must preempt before any native effect.
+                    session.record["holds"] = [sc.hold("stays", "fresh host hold", admitted_at=T0,
+                                                     admitted_by=decider("dan", "fixture"))]
+                    session.update()
                     await joined_pass(host, close)
                 [row] = for_session(store, card["id"])
                 assert row["state"] == "admitted" and row["absence_proved"] == 0
                 assert row["last_error"] == ("host_unreachable" if fault == "unreachable" else "witness_missing")
-                assert not close._pending and session.process.returncode is None
-                assert_joined_health(host, room, monkeypatch, unhealthy=True)
+                assert row["released_at"] is None and session.process.returncode is None
+                if fault == "unreachable":
+                    assert not close._pending
+                    assert_joined_health(host, room, monkeypatch, unhealthy=True)
+                else:
+                    assert (card["id"], card["generation"]) in close._pending
+                    assert_joined_health(host, room, monkeypatch, unhealthy=False)
+                    await settle_transport(host, close)
+                    [preempted] = for_session(store, card["id"])
+                    assert preempted["state"] == "cancelled" and preempted["finished_by"] == "preempted"
+                    assert preempted["last_error"] == "close_preempted:held" and preempted["absence_proved"] == 0
+                    assert preempted["released_at"] is None and not close._pending
+                    assert session.process.returncode is None
     asyncio.run(scenario())
 
 

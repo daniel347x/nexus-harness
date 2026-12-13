@@ -8,6 +8,7 @@ import pytest
 import oc_ask
 import oc_claude_view
 import oc_peek
+from fixtures.w1_fixtures import make_card1
 
 
 ROOT, STEER, DECISION, OLD = "[ap:PROG]", "[ap:STEER]", "[ap:DECISION]", "[ap:OTHER]"
@@ -34,7 +35,7 @@ def decision(text, ap=DECISION):
 class World:
     now = 0
 
-    def __init__(self, monkeypatch, claude=False, relay=RELAY):
+    def __init__(self, monkeypatch, claude=False, relay=RELAY, kind="full"):
         self.sid, self.mid = (CC_SID, CC_MID) if claude else (OC_SID, OC_MID)
         self.sent = ("queued, not yet delivered: it lands when the current command finishes "
                      f"(receipt {self.mid}; never resent)" if claude else
@@ -82,6 +83,18 @@ class World:
         monkeypatch.setattr(oc_claude_view, "messages", messages)
         monkeypatch.setattr(oc_ask, "oc_recent_messages", lambda sid, **kw: messages(sid)[::-1])
         monkeypatch.setattr(oc_ask, "prompt_evidence", lambda sid, mid: ("pending", None))
+
+        # The program's quick/full kind is Room's alone: `inspect` opens one Room per pass for that typed row only.
+        # A fresh in-memory Room over its own store replaces the run's isolated engine store, which holds no index.
+        from engine.meta import Meta
+        from engine.room import Room
+        from fixtures.w1_fixtures import make_meta_store
+
+        def open_room(*_args, **_kwargs):
+            store = make_meta_store(programs=[{"handle": ROOT, "core": "PROG", "name": "Program", "kind": kind}])
+            return Room.over(store, meta=Meta(store, feeds={}, clock=lambda: 0.0))
+
+        monkeypatch.setattr(Room, "open", open_room)
 
     def sleep(self, seconds):
         self.sleeps.append(seconds)
@@ -139,7 +152,7 @@ def test_legacy_relay_uses_its_own_decision_capture_but_not_an_old_cited_decisio
 
 
 def test_quick_state_record_from_the_live_root_is_whole_and_must_name_this_relay(monkeypatch):
-    w = World(monkeypatch, claude=True)
+    w = World(monkeypatch, claude=True, kind="quick")
     def root_note():
         who = RELAY if w.now else "ses_other_fork"
         return (f"{ROOT} Quick\n```yaml\npolicy:\n  profile: quick\nquick_state:\n  record: |-\n"
@@ -281,12 +294,32 @@ def test_render_index_caps_to_newest_with_shared_cap_line_and_shortens_tools(cap
     assert "--all" not in full and full.splitlines()[0].startswith("#0 ") and len(full.splitlines()) == 50
 
 
+def room_row(sid, title=None, phase="done", agent=None, model=None, **card):
+    """One in-memory Room session row: a constructor-valid card/1 plus the typed facts Room projects."""
+    from engine.meta import rules
+    facts = {"card1": make_card1(sid, phase=phase, **card)}
+    if agent:
+        facts["agent"] = agent
+    if model:
+        facts["model"] = model
+    return {"id": sid, "backend": rules.backend_of(sid), "title": title or sid, "facts": facts}
+
+
+def room_factory(*rows):
+    """A fresh Room over an in-memory store for each open; each `rows` entry is a zero-argument row builder."""
+    from engine.room import Room
+    from fixtures.w1_fixtures import make_meta_store
+
+    def open_room():
+        return Room.over(make_meta_store(sessions=[make() for make in rows]))
+    return open_room
+
+
 def test_peek_index_cli_defaults_to_40_and_all_shows_every_message(monkeypatch, capsys):
     import asyncio
     msgs = [{"id": f"m{i}", "type": "user", "time": {"created": 1_700_000_000_000 + i * 1000}, "text": f"turn {i}"}
             for i in range(45)]
-    monkeypatch.setattr(oc_peek, "oc_sessions", lambda: [{"id": OC_SID, "title": "demo", "agent": "build"}])
-    monkeypatch.setattr(oc_peek, "oc_status", lambda: (True, {OC_SID: "idle"}))
+    monkeypatch.setattr(oc_peek, "_open_room", room_factory(lambda: room_row(OC_SID, "demo", phase="running", agent="build")))
     monkeypatch.setattr(oc_peek, "conversation", lambda sid, original=False: {
         "messages": msgs, "copy": "live", "label": "live", "row": None})
 
@@ -353,6 +386,7 @@ def test_peek_agy_sid_skips_opencode_claude_hydrates_lazily_and_supports_wait_st
     monkeypatch.setattr(oc_peek, "oc_sessions", lambda: pytest.fail("agy- peek must skip oc_sessions"))
     monkeypatch.setattr(oc_peek, "oc_status", lambda: pytest.fail("agy- peek must skip oc_status"))
     monkeypatch.setattr(oc_peek, "claude_inventory", lambda **kw: pytest.fail("agy- peek must skip claude_inventory"))
+    monkeypatch.setattr(oc_peek, "_open_room", room_factory(lambda: room_row(AGY_SID, "Neon Peek Target")))
     monkeypatch.setattr(oc_agy, "connect", lambda **kw: FakeAgyHost())
 
     # --index with antigravity: prefix -> zero tool_step RPCs
@@ -387,12 +421,14 @@ def test_peek_agy_sid_skips_opencode_claude_hydrates_lazily_and_supports_wait_st
     after = oc_peek._after_steer(AGY_SID, mid)
     assert after is not None and [m["id"] for m in after] == ["u1", "u2"]
 
-    # Host offline + unarchived -> non-zero exit naming live host error
+    # Host offline and no History copy -> the block names the unreadable copy (exit 1), never an empty answer
     monkeypatch.setattr(oc_agy, "connect", lambda **kw: (_ for _ in ()).throw(SeatError("host offline")))
     monkeypatch.setattr(oc_peek, "archived_sessions", lambda *a, **kw: [])
     with pytest.raises(SystemExit) as err:
         oc_peek.main(["--sid", AGY_SID, "--index"])
-    assert "host offline" in str(err.value)
+    assert err.value.code == 1
+    offline = capsys.readouterr().out
+    assert "copy: none readable" in offline and "not live" in offline
 
 
 # -------------------------------------------------------------------- peek --at / --turns / --grep guard (WIOHDG W3)
@@ -428,8 +464,7 @@ def test_peek_window_guards_huge_part_by_default_and_all_or_full_prints_whole(mo
              {"type": "text", "text": "Short answer."},
          ]},
     ]
-    monkeypatch.setattr(oc_peek, "oc_sessions", lambda: [{"id": OC_SID, "title": "demo", "agent": "build"}])
-    monkeypatch.setattr(oc_peek, "oc_status", lambda: (True, {OC_SID: "idle"}))
+    monkeypatch.setattr(oc_peek, "_open_room", room_factory(lambda: room_row(OC_SID, "demo", phase="running", agent="build")))
     monkeypatch.setattr(oc_peek, "conversation", lambda sid, original=False: {
         "messages": msgs, "copy": "live", "label": "live", "row": None})
 
@@ -466,8 +501,7 @@ def test_peek_grep_caps_hits_with_shared_cap_line_and_shortens_tools(monkeypatch
                                 "content": [{"type": "text", "text": f"needle hit number {i}"}]}}]}
         for i in range(55)
     ]
-    monkeypatch.setattr(oc_peek, "oc_sessions", lambda: [{"id": OC_SID, "title": "demo", "agent": "build"}])
-    monkeypatch.setattr(oc_peek, "oc_status", lambda: (True, {OC_SID: "idle"}))
+    monkeypatch.setattr(oc_peek, "_open_room", room_factory(lambda: room_row(OC_SID, "demo", phase="running", agent="build")))
     monkeypatch.setattr(oc_peek, "conversation", lambda sid, original=False: {
         "messages": msgs, "copy": "live", "label": "live", "row": None})
 

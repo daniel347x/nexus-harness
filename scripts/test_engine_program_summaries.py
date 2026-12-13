@@ -12,6 +12,7 @@ import hashlib
 import importlib.util
 import inspect
 import json
+import os
 from statistics import median
 import time
 
@@ -103,8 +104,10 @@ class W4EWorld:
     """Private ext4 store plus real writer Meta and read-only Room, with deterministic source ports."""
     def __init__(self, tmp_path, monkeypatch, *, programs=1, members=2, backend="opencode", phase="running"):
         self.clock = Clock()
-        monkeypatch.setenv("OC_ENGINE_DIR", str(tmp_path / "engine"))
-        self.store = Store.open()
+        engine_dir = tmp_path / "engine"
+        monkeypatch.setenv("OC_ENGINE_DIR", str(engine_dir))
+        assert os.environ.get("OC_ENGINE_DIR") == str(engine_dir)
+        self.store = Store.open(engine_dir / "engine.sqlite3")
         self.path = self.store.path
         self.reader = None
         self.room = None

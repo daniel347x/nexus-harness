@@ -99,6 +99,8 @@ fi
 mkdir -p /tmp/opencode
 run="$(mktemp -d /tmp/opencode/oc-tests.XXXXXX)"
 trap 'rm -rf -- "$run"' EXIT
+export OC_TEST_ISOLATION=1
+export OC_ENGINE_DIR="$run/engine-isolated"
 mkdir "$run/tmp"
 export TMPDIR="$run/tmp"
 # The runner already passes -q; a caller's extra -q would give pytest -qq, which drops the

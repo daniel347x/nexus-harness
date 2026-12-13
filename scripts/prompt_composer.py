@@ -34,7 +34,10 @@ BLOCK_CLOSE_RE = re.compile(r'^[ \t]*<!--[ \t]*@end:(?P<id>[a-z][a-z0-9_]*)[ \t]
 MALFORMED_HEAD_RE = re.compile(r'<!--[ \t]*@(?:slot|end):')
 _LINES_RE = re.compile(r'([^\r\n]*)(\r\n|\n|$)')
 _ID_RE = re.compile(r'[a-z][a-z0-9_]*')
-_LEAK_RE = re.compile(r'<!--\s*(?:@(?:slot|end):|/?opencode-only|worker-only:)', re.I)
+# The one leak test for a rendered prompt or agent body: slot/end tokens, the legacy opencode-only
+# override, and worker-only (the colon is optional, so the old trailing-colon form and a bare word
+# both match). agent_catalog imports this owner rather than keeping a second copy.
+LEAK_RE = re.compile(r'<!--\s*(?:@(?:slot|end):|/?opencode-only|worker-only):?', re.I)
 
 # These inspect adapted doctrine, not intentional native runtime descriptions of
 # absent tools. No legacy composer or native host module is imported.
@@ -536,15 +539,18 @@ def compose(profile_id: str, *, agent: str | None = None, strict: bool = False,
 #   id=prompt-composer@check_all_profiles,
 #   slice_labels=opc-agents-prompts,
 #   kind=ast,
-#   comment=Strictly composes every declared profile, raising typed slot faults and reporting leaked slot or legacy markers and residual OpenCode mechanics in adapted doctrine; manager-quick deliberately keeps its default slots.,
+#   comment=Strictly composes every declared profile, raising typed slot faults and reporting leaked slot or legacy markers through the one LEAK_RE and residual OpenCode mechanics in adapted doctrine; manager-quick deliberately keeps its default slots.,
 # ]
 def check_all_profiles(*, manifest_path: Path | None = None) -> list[str]:
-    """Validate every profile strictly; return non-slot diagnostics, or an empty list."""
+    """Validate every profile strictly; return non-slot diagnostics, or an empty list.
+
+    The marker test is LEAK_RE, the one owner agent_catalog also uses.
+    """
     manifest = load_manifest(path=manifest_path)
     warnings = []
     for profile_id in manifest.profiles:
         result = _compose(profile_id, agent=None, strict=True, source_overrides=None, manifest=manifest)
         warnings.extend(result["warnings"])
-        if _LEAK_RE.search(result["text"]):
+        if LEAK_RE.search(result["text"]):
             warnings.append(f"{profile_id}: leaked slot or legacy prompt marker")
     return warnings

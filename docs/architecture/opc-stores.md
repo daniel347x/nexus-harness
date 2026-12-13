@@ -27,7 +27,8 @@ flowchart LR
         AgyCLI["Antigravity CLI (Neon native)"]
         Usage["oc_usage_db.build (15 min)<br/>usage_db_quota.sample (5 min)<br/>user timers"]
         Hist["oc_history.capture<br/>oc-history-capture.timer (15 min)"]
-        Eng["oc-engine.service keeper (5 s pass)"]
+        Eng["oc-engine.service keeper (5 s pass)<br/>Close.step deletes cleared cursors; legacy empty blocked cursors drain 128/pass"]
+        Open["Store.open live-path admission<br/>OS-account canonical path; tests and unadmitted Git checkouts refused<br/>private paths and Store.reader unaffected"]
         Mem["oc.sh mem ingest / embed timers"]
         Cap["oc-memory-cap-watch.service"]
         Daemon["NEXUS daemon node.export<br/>(archive_daily, carry_forward)"]
@@ -76,7 +77,7 @@ flowchart LR
     Host -- "agy_put" --> HDB
     Usage --> LED
     Hist --> HIS
-    Eng --> ENG
+    Eng --> Open --> ENG
     Prog --> PRG
     Mem --> IDX
     Mem --> CLMDB

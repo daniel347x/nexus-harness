@@ -27,7 +27,7 @@ def fleet_problem(*, used=43, second=True):
         programs.append(p)
     result = problem(programs, windows, horizon=12)
     for p in result["programs"]:
-        p["prices"][f"{SOL}|implementers"] = {
+        p["prices"][(SOL, "implementers")] = {
             w["id"]: {"mean": .24, "p90": .24, "label": "measured"}
             for w in result["windows"] if w["pool"] == "chatgpt"}
     return result
@@ -279,7 +279,7 @@ def test_fleet_any_number_of_accounts_keeps_one_physical_route():
              "account": "chatgpt:third", "resets_at": NOW + 124 * 3600}
     pr["windows"].append(third)
     for p in pr["programs"]:
-        p["prices"][f"{SOL}|implementers"][third["id"]] = {"mean": .24, "p90": .24, "label": "measured"}
+        p["prices"][(SOL, "implementers")][third["id"]] = {"mean": .24, "p90": .24, "label": "measured"}
     prepare(pr)
     answer = loop.decide(pr, None)
     assert {r["logins"]["chatgpt"] for r in answer["programs"]} == {"personal"}

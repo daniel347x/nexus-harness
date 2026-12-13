@@ -2,8 +2,8 @@
 
 The queue, the active hold and the ladder roles come from read-only ``Room.allocator_*`` snapshots; closures and the
 program's typed line cap keep coming from the shared posture reader. Unknown authority fails; helper rung selection
-remains with step_down and actual execution with observe. ``read_bands`` and ``_running`` stay exactly as they were:
-they are this unit's honest external observations, not allocator storage.
+remains with step_down and actual execution with observe. ``read_bands`` retains the global posture seam;
+``_running`` consumes the same Room-only execution envelope as the running presenter.
 """
 from __future__ import annotations
 
@@ -26,14 +26,13 @@ def _lines(program: str, closure) -> tuple[int, list]:
 
 
 def _running(program: str, roles: list) -> int:
-    """The allocator's own Room-backed observed execution count, never a second running inventory."""
+    """Count through the allocator's existing observer over the shared Room-only running envelope."""
     import asyncio
     from oc_allocator_loop import observe, room_execution
-    from oc_running import collect_running
-    from oc_running_accounts import build_running_json, resolve_pool_context
-    data = asyncio.run(collect_running())
-    attribution = build_running_json(data["inventory"], data["active"], notes=data["notes"],
-                                    context=resolve_pool_context())
+    from oc_running import running_envelope
+    attribution = asyncio.run(running_envelope())
+    if attribution.get("error"):
+        raise RuntimeError(attribution["error"])
     envelope = room_execution(attribution=attribution)
     if envelope.get("status") != "ok":
         raise RuntimeError(f"the observed execution is {envelope.get('status')}")
@@ -67,7 +66,7 @@ def _queue_and_hold(program: str) -> tuple[dict | None, dict | None]:
 #   id=engine-sb@admission,
 #   slice_labels=opc-engine,opc-allocator,
 #   kind=ast,
-#   comment=Read admission through SQLite closure, line policy, typed allocator queue, active holds and resolved ladders. Helper identity and model pins come from typed commitment columns, never argv. Unknown authority fails without keeper Workflowy reads; helper selection uses the shared step_down and retains external band and running observations.,
+#   comment=Read admission through SQLite closure line policy typed queue active holds and resolved ladders. Helper identity and model pins come from typed commitment columns, running counts use the shared Room-only execution envelope and observe, and global band readings retain their owner. Unknown authority stays explicit without native session scans.,
 # ]
 def read(commitment: dict) -> tuple[bool, str]:
     """(ok, what it read) for one commitment (its ``program`` and ``agent``); any unreadable fact fails, named, the

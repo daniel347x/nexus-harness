@@ -38,6 +38,13 @@ def copies(archive_env, monkeypatch):
     monkeypatch.setattr(search, '_HISTORY_BATCH_SIZE', 1, raising=False)
     monkeypatch.setattr(search, '_HISTORY_PIPELINE_MIN', 0, raising=False)
     e = archive_env
+    # This test's private engine store (conftest's OC_ENGINE_DIR) is a post-cutover deployment with no seals: the
+    # shared archive writer reads active seals through ProgRecords, which fails closed on an unmigrated store.
+    from engine.prog import ProgRecords
+    from engine.store import Store
+    with Store.open() as engine:
+        ProgRecords.ensure(engine)
+        ProgRecords(engine).mark_migrated()
     jsonl(e.path, queued_transcript())
     e.sources.records[0].update(agent='conductor', native_transcript_path_expected=str(e.path))
     e.sources.records[0]['labels'].update(title='[ap:ABC123]-001 Claude fixture', kind='conductor')
@@ -64,6 +71,16 @@ def copies(archive_env, monkeypatch):
     monkeypatch.setattr(peek, 'claude_inventory', e.inventory)
     monkeypatch.setattr(peek, 'oc_sessions', lambda: [])
     monkeypatch.setattr(peek, 'oc_status', lambda: (True, {}))
+    # One --sid is Room's alone: a fresh in-memory Room holding both fixture sessions as indexed rows.
+    from engine.meta import rules
+    from engine.room import Room
+    from fixtures.w1_fixtures import make_card1, make_meta_store
+
+    def open_room():
+        return Room.over(make_meta_store(sessions=[
+            {'id': sid, 'backend': rules.backend_of(sid), 'title': sid,
+             'facts': {'card1': make_card1(sid, phase='done')}} for sid in (EID, SID)]))
+    monkeypatch.setattr(peek, '_open_room', open_room)
     monkeypatch.setattr(oc_client, 'oc_messages', lambda sid: (_ for _ in ()).throw(oc_error(404)))
     monkeypatch.setattr(history_trim, 'restore', lambda *a, **k: pytest.fail('reading must never restore'))
     db = e.tmp / 'opencode.db'
@@ -254,38 +271,19 @@ def test_f10_live_wins_over_both_archived_copies_once(copies, monkeypatch, capsy
     assert '1 live, 0 History' in out and out.count('▶ ' + EID) == 1
 
 
-def test_f11_live_prefix_wins_over_history_prefix(copies, monkeypatch):
-    # OpenCode session IDs match strictly by exact ID (L9b-A): live exact ID wins over History; short prefix refuses.
-    live = {'id': SID, 'title': 'live'}
-    assert asyncio.run(peek.select_sessions(peek_args(SID), [live], {})) == [live]
-    with pytest.raises(SystemExit) as error:
-        asyncio.run(peek.select_sessions(peek_args('ses_test1234'), [{'id': 'ses_test1234_live', 'title': 'live'}], {}))
-    assert 'no session on the server matches' in str(error.value) and SID in str(error.value)
-
-
-def test_f12_history_only_prefix_ambiguity_lists_candidates(copies):
-    info = {**copies.sources.infos[0], 'id': 'ses_test1234_other'}
-    copies.sources.infos.append(info)
-    copies.sources.messages[info['id']] = copies.sources.messages[SID]
-    h.archive(copies.con, h.Selection(all=True), sources=copies.sources, telemetry=copies.telemetry)
-    with pytest.raises(SystemExit) as error:
-        asyncio.run(peek.select_sessions(peek_args('ses_test1234'), [], {}))
-    assert SID in str(error.value) and info['id'] in str(error.value)
-
-
 def test_f13_server_unavailable_still_reads_history(copies, monkeypatch, capsys):
+    # --sid never lists every OpenCode session: Room's index answers the identity, History the copy.
     monkeypatch.setattr(peek, 'oc_sessions', lambda: (_ for _ in ()).throw(OSError('server unavailable')))
     assert asyncio.run(peek.run(peek_args(SID))) == 0
-    out = capsys.readouterr().out
-    assert 'OpenCode unavailable' in out and "copy: History's reduced copy" in out
+    assert "copy: History's reduced copy" in capsys.readouterr().out
 
 
-def test_f14_host_unavailable_resolves_history_and_finds_live_transcript(copies, monkeypatch, capsys):
+def test_f14_host_unavailable_does_not_block_a_room_resolved_peek(copies, monkeypatch, capsys):
     missing = lambda *a, **k: {'sessions': [], 'status': {}, 'ok': False, 'note': 'Claude host unavailable'}
     monkeypatch.setattr(C, 'inventory', missing)
     monkeypatch.setattr(peek, 'claude_inventory', missing)
     assert asyncio.run(peek.run(peek_args())) == 0
-    assert 'Claude host unavailable' in capsys.readouterr().out
+    assert "copy: History's reduced copy" in capsys.readouterr().out
     jsonl(copies.path, queued_transcript())
     assert run_search(monkeypatch, '--grep', 'uniquely findable', '--claude-only') == 0
     out = capsys.readouterr().out
@@ -439,6 +437,9 @@ def test_history_prefilter_preserves_escaped_unicode_case_regex_and_indexes(copi
 def test_history_literal_prefilter_does_not_hide_json_unicode_escapes_or_encodings(copies, monkeypatch, capsys, encoding):
     row, turns = h.stored_turns(copies.con, OC)
     turns[0]['text'] = 'İSTANBUL and Kelvin and ſpecial'
+    # A V4 body's segments are offsets into this turn's own text: rewrite them through the one classifier, so the
+    # synthetic body keeps exactly the shape the archive writer produces (a shorter text must not leave stale offsets).
+    turns[0]['author_kind'], turns[0]['segments'] = h.classify_turn_metadata(turns[0])
     raw = json.dumps(turns, ensure_ascii=True).encode(encoding)
     copies.con.execute('UPDATE bodies SET body=? WHERE key=?', (zlib.compress(raw), OC))
     copies.con.execute('UPDATE sessions SET body_sha256=? WHERE key=?', (hashlib.sha256(raw).hexdigest(), OC))
@@ -698,12 +699,23 @@ def test_history_worker_initialization_carries_no_bytecode_writes_into_spawn(mon
 
 
 def test_history_pipeline_real_cli_spawn_preserves_labels_errors_and_worker_cleanup(copies):
+    # The spawned CLI lazily imports these modules; loading them here puts their files (and their module-level
+    # dependencies) into the published-source tree the harness builds from this process's imports.
+    import oc_agy  # noqa: F401
     import oc_backend  # noqa: F401
+    import oc_meta  # noqa: F401
+    import oc_view_now  # noqa: F401
+    from claude_headless import agy_reads as _agy_reads  # noqa: F401
     from claude_headless import client as _ch_client, errors as _ch_errors  # noqa: F401
     from test_published_source_fixture import WORKTREE_REPO, build_published_source_harness
 
     resolved_repo = WORKTREE_REPO.resolve()
+    # A published checkout carries the tracked ``config/`` tree: these import-time readers (standing roles, native
+    # surface, …) resolve it beside ``scripts/``, so the isolated runtime gets the same files the checkout has.
+    config_files = {path.relative_to(resolved_repo).as_posix(): path.read_bytes()
+                    for path in sorted((resolved_repo / 'config').rglob('*')) if path.is_file()}
     extra_files: dict[str, str | bytes] = {
+        **config_files,
         'scripts/oc.sh': (resolved_repo / 'scripts' / 'oc.sh').read_bytes(),
         'scripts/_oc_wsl_env.sh': (resolved_repo / 'scripts' / '_oc_wsl_env.sh').read_bytes(),
     }
@@ -817,14 +829,6 @@ def test_history_pipeline_real_cli_spawn_preserves_labels_errors_and_worker_clea
         assert witness['pythonpath'] is None and not poison_marker.exists(), witness
 
 
-def test_exact_history_peek_hydrates_only_its_selected_metadata(copies, monkeypatch):
-    parsed, old = [], C._object_json
-    monkeypatch.setattr(C, '_object_json', lambda raw: parsed.append(raw) or old(raw))
-    selected = asyncio.run(peek.select_sessions(peek_args(SID), [], {}))
-    assert [s['id'] for s in selected] == [SID]
-    assert len(parsed) == 1 and selected[0]['agent'] == 'conductor'
-
-
 @pytest.mark.parametrize('prefix,expected', [('ses_test', [SID]), ('SES_', []), ('ses_%', []), ('ses_[t]', [])])
 def test_history_metadata_prefix_is_literal_case_sensitive_and_live_excluding(copies, prefix, expected):
     assert [s['id'] for s in C.archived_sessions(set(), _sid=prefix, _prefix=True)] == expected
@@ -906,8 +910,9 @@ def test_reader_launcher_fast_path_preserves_args_cwd_exit_and_program_setup(tmp
 
 
 def test_peek_continues_after_one_unreadable_selected_conversation(copies, monkeypatch, capsys):
-    async def selected(*args): return [{'id': 'ses_missing'}, {'id': EID}]
-    monkeypatch.setattr(peek, 'select_sessions', selected)
+    monkeypatch.setattr(peek, '_room_targets', lambda sid: ([{'id': 'ses_missing'}, {'id': EID}],
+                                                           {'ses_missing': 'unknown', EID: 'idle'},
+                                                           {'ses_missing': False, EID: True}))
     assert asyncio.run(peek.run(peek_args())) == 1
     out = capsys.readouterr().out
     assert 'not-archived' in out and "copy: History's reduced copy" in out

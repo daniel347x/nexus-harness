@@ -84,14 +84,19 @@ def new_state(**extra):
 
 
 def seeded(f, *, running=False):
-    """A saved program state; a running one is observed by this look, never only declared by its state."""
+    """A saved program state; a running one is observed by this look, never only declared by its state.
+
+    The key comes from the fixture's own first program, so a caller that loads the raw
+    ``[ap:EXAMPLE]`` fixture and one that uses the renamed ``[ap:EXAMPL]`` fixture share this seed.
+    """
+    key = f["programs"]["programs"][0]["key"]
     state = new_state()
-    state["programs"]["[ap:EXAMPL]"] = {
+    state["programs"][key] = {
         "state": "running" if running else "queued", "lines": 1 if running else 0,
         "seats": {}, "audit_level": "standard", "since": f["now"] - 86400}
     state["pools"] = {w["account"]: {"unfilled_looks": 1} for w in f["windows"]}
     if running:
-        observing(f, "[ap:EXAMPL]")
+        observing(f, key)
     return state
 
 
@@ -258,7 +263,7 @@ def test_fix21_look_preserves_observed_counts_through_record_view(fixture, tmp_p
         return answer
     monkeypatch.setattr(loop, "decide", proposed)
     record, saved, direct = run_fixture(f, tmp_path, state=state, counts=counts)
-    reloaded = json.loads((tmp_path / saved["last_allocation"]).read_text())
+    reloaded = loop.read_json(tmp_path / saved["last_allocation"])
     assert [p["current"].get("observed_lines") for p in reloaded["problem"]["programs"]] == [0, 0, 1]
     assert [p["current"]["lines"] for p in reloaded["problem"]["programs"]] == [3, 2, 3]
     before_record, before_notice = copy.deepcopy(reloaded), {
@@ -301,11 +306,12 @@ def test_fix21_unqueued_records_stay_outside_actions_and_problem(fixture, tmp_pa
 
 
 def duplicate_program(f, key="[ap:SECOND]", place=2):
-    p = copy.deepcopy(f["programs"]["programs"][0])
+    source = f["programs"]["programs"][0]
+    p = copy.deepcopy(source)
     p.update(key=key, program=key, words="second queue entry", queue_place=place)
     p["start"][1] = key
     f["programs"]["programs"].append(p)
-    f["prices"]["programs"][key] = copy.deepcopy(f["prices"]["programs"]["[ap:EXAMPL]"])
+    f["prices"]["programs"][key] = copy.deepcopy(f["prices"]["programs"][source["key"]])
     return p
 
 
@@ -1002,7 +1008,7 @@ def test_claude_live_sidecar_overflow_keeps_first_login(fixture):
         p["ladders"][name] = {"roles": [role["role"]], "seats": [{
             "agent": role["agent"], "seat": seat, "q": 1, "tier": "preferred",
             "routes": [{"agent": role["agent"], "pool": "claude"}]}]}
-        p["prices"][f"{seat}|{name}"] = {
+        p["prices"][(seat, name)] = {
             f"claude:{label}/weekly": {"mean": mu, "p90": high, "label": "prior"}
             for label, (mu, high) in role["costs"].items()}
         eta[name] = role["eta"]
@@ -2120,7 +2126,7 @@ def test_restored_extras_credit_belongs_only_to_the_granted_account(fixture, tmp
     fixture["windows"][1]["pace"]["projected_percent_at_reset"] = {"h1": 95, "h6": 95}
     prices = fixture["prices"]["programs"][p["key"]]["prices"]
     prices[("gpt-6.1-sol@xhigh", "implementers")][used].update(mean=2, p90=2)
-    prices["glm-5.3@max|conductor"] = {other: {"mean": 3, "p90": 3, "label": "measured"}}
+    prices[("glm-5.3@max", "conductor")] = {other: {"mean": 3, "p90": 3, "label": "measured"}}
     state = seeded(fixture, running=True)
     state.update(mode="acting", acting_on=[p["key"]])
     state["programs"][p["key"]].update(
@@ -2314,8 +2320,10 @@ def command_result(data=None, *, code=0, stdout=None, timed_out=False):
 
 
 def manager_result():
+    """One Manager steer reply; the sid is a canonical Claude session id, as the shared codec requires."""
     return command_result(stdout=(
-        "sid: cc-manager\n----------\nSeat allocator writes: notice\n----------\n"
+        "sid: cc-11111111-1111-4111-8111-111111111111\n----------\n"
+        "Seat allocator writes: notice\n----------\n"
         "✅ delivered: Claude received message msg_login_notice\n"), code=0)
 
 
@@ -2344,7 +2352,7 @@ def planned_login_allocation(fresh, mode):
             "programs": [{"key": key, "state": "running", "lines": 1, "logins": logins}
                          for key, logins in fresh.items()],
             "solver": {"forecasts": {key: [{"seat_hours": {
-                "implementers": {f"seat|{pool}:{label}": .1 for pool, label in logins.items()}}}]
+                "implementers": {(f"seat", f"{pool}:{label}"): .1 for pool, label in logins.items()}}}]
                 for key, logins in fresh.items()}}}
 
 
@@ -3433,7 +3441,7 @@ def test_login_summary_preserves_other_pool_advisory_fields(fixture):
         "routes": [{"agent": "ds41go-flash", "pool": "ledger"}]}]}
     fixture["windows"].append({**fixture["windows"][0], "id": "ledger:go/weekly",
                                "account": "ledger:go", "pool": "ledger"})
-    fixture["prices"]["programs"][p["key"]]["prices"]["deepseek-v4.1-flash@max|helpers"] = {
+    fixture["prices"]["programs"][p["key"]]["prices"][("deepseek-v4.1-flash@max", "helpers")] = {
         "ledger:go/weekly": {"mean": 0, "p90": 0, "label": "measured"}}
     pr, _ = problem(fixture, state)
     fresh = {}
@@ -4489,7 +4497,7 @@ def test_saved_context_and_registered_problem_are_the_exact_inputs(fixture, tmp_
     finally:
         room.store.close()
     assert items
-    assert loop.read_json(Path(items[0]["path"])) == loop._jsonable(record["problem"])
+    assert loop.read_json(Path(items[0]["path"])) == record["problem"]
     assert record["context"]["now"] == fixture["now"]
     assert record["context"]["windows"] == record["problem"]["windows"]
 
@@ -4761,8 +4769,7 @@ def test_crash_recovers_quick_root_from_receipt_without_another_birth(fixture, t
     key = "queue:" + loop.digest({"words": p["words"], "start": p["start"]})
     p["key"] = key
     fixture["prices"]["programs"][key] = fixture["prices"]["programs"].pop("[ap:EXAMPL]")
-    state = seeded(fixture)
-    state["programs"] = {key: state["programs"].pop("[ap:EXAMPL]")}
+    state = seeded(fixture)   # seeded reads the fixture's own (now queue-keyed) program
     state.update(mode="acting", acting_on=["*"])
     calls = []
     import oc_receipt
@@ -5012,7 +5019,9 @@ def test_read_live_refuses_when_the_engine_cannot_observe(fixture, monkeypatch):
     monkeypatch.setattr(loop, "read_json", lambda path: copy.deepcopy(fixture[str(path)]))
     args = types.SimpleNamespace(now=fixture["now"], statements=None, programs="programs", prices="prices",
                                  usage=None, windows="windows", running=None)
-    with pytest.raises(ValueError, match="refuses to act on an unknown fleet"):
+    # This store has no Meta migration, so the refusal names the unreadable programs;
+    # an absent index is refused by the same clause with its own sentence.
+    with pytest.raises(ValueError, match="the engine cannot"):
         loop.read_live(args, {})
 
 

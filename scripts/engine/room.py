@@ -286,10 +286,10 @@ def _attempt_summary(row, *, include_body: bool = False) -> dict:
 #   id=engine-room@_session_data,
 #   slice_labels=opc-room-api,opc-engine,
 #   kind=ast,
-#   comment=Serialize the same SessionView for detail and listings, projecting the source-owned native_session_id scalar without new storage or private caller SQL; preserve lifecycle, context and attribution fields.,
+#   comment=Serialize the same SessionView for detail and listings, projecting source-owned native_session_id, W5-B.6 launched_by/archived/forgotten display facts, and W5-B.8 typed model/provider/agent without new storage or private caller SQL; preserve lifecycle, context and attribution fields.,
 # ]
 def _session_data(view):
-    """The common read-only session projection, including native conversation identity."""
+    """The common read-only session projection, including native conversation identity and typed stored model, provider and agent facts."""
     assessment = view.assessment or {}
     work, lifecycle = assessment.get("work") or {}, assessment.get("lifecycle") or {}
     tenure = getattr(view, "tenure", None)
@@ -298,8 +298,7 @@ def _session_data(view):
             "state": view.lifecycle_state or "unknown", "phase": view.phase,
             "state_at": view.state_at, "state_source": view.state_source,
             "closed_at": view.closed_at, "ended_at": view.ended_at, "end_reason": view.end_reason,
-             "decider": view.decider, "created": view.started, "recency": view.recency, "title": view.title,
-            "agent": getattr(view, "agent", None), "model": getattr(view, "model", None),
+            "decider": view.decider, "created": view.started, "recency": view.recency, "title": view.title,
             "launched_by": view.launcher, "archived": bool(getattr(view, "archived", False)),
             "forgotten": bool(getattr(view, "forgotten", False)),
             "problems": list(view.problems), "accounting_owner": view.accounting_owner,
@@ -328,7 +327,9 @@ def _session_data(view):
             "repo_root": getattr(view, "repo_root", None),
             "seat_role_id": getattr(view, "seat_role_id", None),
             "record_dock_uuid": getattr(view, "record_dock_uuid", None),
-            "assignment_purpose": getattr(view, "assignment_purpose", None)}
+            "assignment_purpose": getattr(view, "assignment_purpose", None),
+            "model": dict(view.model) if isinstance(getattr(view, "model", None), dict) else None,
+            "provider": getattr(view, "provider", None), "agent": getattr(view, "agent", None)}
 
 
 def _program_data(view):
@@ -2107,7 +2108,7 @@ class Room:
     #   id=engine-room@Room.sessions,
     #   slice_labels=opc-room-api,opc-engine,
     #   kind=ast,
-    #   comment=Page indexed session cohorts by since, programs and launcher IDs through batched canonical lifecycle projection. All 500-value partitions share one global recency and ID cursor; optional History-pruned members are deduplicated against live IDs and merged exactly in one read snapshot. No stored phase filter or per-session reconstruction.,
+    #   comment=Page indexed session cohorts by since, programs, launcher IDs, literal SQL ID-prefix and case-insensitive typed-provider filters through batched canonical lifecycle projection. All 500-value partitions share one global recency and ID cursor; optional History-pruned members are deduplicated against live IDs and merged exactly in one read snapshot. No stored phase filter or per-session reconstruction.,
     # ]
     @_query
     @_listing
@@ -2115,8 +2116,10 @@ class Room:
                  state: str | None = None, lifetime_class: str | None = None, backend: str | None = None,
                  release_stuck: bool = False, limit: int = 20, cursor: str | None = None,
                  since: float | None = None, programs: Sequence[str] | None = None,
-                 launched_by: Sequence[str] | None = None, include_history: bool = False) -> dict:
-        """One exact live plus optional History page, with indexed cohort filters and no source writes."""
+                 launched_by: Sequence[str] | None = None, include_history: bool = False,
+                 provider: str | None = None, prefix: str | None = None) -> dict:
+        """One exact live plus optional History page, with indexed cohort, typed provider and literal ID-prefix filters and no source writes."""
+        from .meta.views import session_model
         _limit(limit)
         if program is not None and programs is not None:
             raise ValueError("program and programs are mutually exclusive")
@@ -2126,6 +2129,10 @@ class Room:
             since = float(since)
             if not math.isfinite(since):
                 raise ValueError("since must be a finite epoch timestamp")
+        if provider is not None and not isinstance(provider, str):
+            raise ValueError("provider must be a string")
+        if prefix is not None and not isinstance(prefix, str):
+            raise ValueError("prefix must be a string")
         after_key = index.session_after(cursor)
         if state is not None and state not in (*rules.SESSION_STATES, "unknown"):
             raise ValueError("state must be starting, open, closed, ended or unknown")
@@ -2153,10 +2160,19 @@ class Room:
                     state=(("starting", "open") if state is None else state) if running else (
                         None if state == "unknown" else ("closed", "ended") if state == "ended" else state),
                     kind=kind, lifetime_class=None if lifetime_class == "unknown" else lifetime_class,
-                    backend=backend, limit=limit + 1, cursor=after)
+                    backend=backend, limit=limit + 1, cursor=after, prefix=prefix)
                 if not batch:
                     break
                 for row in batch:
+                    if provider is not None:
+                        facts = row.get("facts") or {}
+                        card = facts.get("card1") if isinstance(facts.get("card1"), dict) else {}
+                        display = card.get("display") if isinstance(card.get("display"), dict) else {}
+                        labels = card.get("labels") if isinstance(card.get("labels"), dict) else {}
+                        model = session_model(
+                            facts.get("model") or display.get("actual_model") or labels.get("model"))
+                        if not model or not model["provider"] or model["provider"].casefold() != provider.casefold():
+                            continue
                     if stuck_ids is not None and row["id"] not in stuck_ids:
                         continue
                     entry = coverage.get(row["backend"])
@@ -2209,6 +2225,12 @@ class Room:
                         continue
                     if lifetime_class not in (None, "unknown"):
                         continue
+                    if prefix is not None and not str(row.get("id") or "").startswith(prefix):
+                        continue
+                    if provider is not None:
+                        model = session_model((row.get("facts") or {}).get("model"))
+                        if not model or not model["provider"] or model["provider"].casefold() != provider.casefold():
+                            continue
                     key = index.session_sort_key(row)
                     if (after_key is not None and key >= after_key) or (since is not None and key[0] < since):
                         continue
@@ -2620,12 +2642,13 @@ class Room:
     #   id=engine-room@Room.turns,
     #   slice_labels=opc-room-api,opc-engine,
     #   kind=ast,
-    #   comment=Page one session's conversation turns through the sole oc_claude_view.conversation reader (supporting last, around, grep, cursor, original, and opt-in body/tool_bodies); returns copy_unavailable on missing copies.,
+    #   comment=Page one conversation through the sole complete-copy reader with last/around/grep/cursor/original and optional bodies. Always project normalized tool_states without body payloads; missing copies remain copy_unavailable.,
     # ]
     @_query
     def turns(self, sid: str, *, last: int = 20, around: str | None = None, grep: str | None = None,
               body: bool = False, include_tool_bodies: bool = False, tool_name_filter: str | None = None,
               original: bool = False, limit: int = 20, cursor: str | None = None) -> dict:
+        """Read one copy's turns with compact tool states independently of opt-in tool bodies."""
         from oc_claude_view import CopyUnavailable, conversation
         from oc_client import msg_text, msg_created, msg_type
         sid = _sid(sid)
@@ -2663,7 +2686,10 @@ class Room:
             tools = [p for p in message.get("content") or () if p.get("type") == "tool"]
             item = {"address": f"turn:{sid}@{mid}", "message_id": mid, "role": msg_type(message),
                     "ts": msg_created(message) / 1000, "preview": " ".join(text.split())[:160],
-                    "tool_count": len(tools), "usage": message.get("usage") or message.get("tokens")}
+                    "tool_count": len(tools),
+                    "tool_states": [{"name": str(p.get("name") or "?"),
+                                     "state": str((p.get("state") or {}).get("status", "?"))} for p in tools],
+                    "usage": message.get("usage") or message.get("tokens")}
             if body:
                 item.update(text=text, tools=tools)
             items.append(item)

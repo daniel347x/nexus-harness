@@ -219,7 +219,7 @@ def test_trial_clone_call_sites_keep_every_trial_and_answer(entrypoint, monkeypa
     p["ladders"]["support"] = {
         "roles": ["navigator"], "seats": copy.deepcopy(p["ladders"]["implementers"]["seats"])}
     key = next(iter(p["prices"]))
-    p["prices"][key.replace("|implementers", "|support")] = copy.deepcopy(p["prices"][key])
+    p["prices"][(key[0], "support")] = copy.deepcopy(p["prices"][key])
     queued = copy.deepcopy(pr["programs"][1])
     queued.update(key="queued", state="queued", queue_place=3, hard=False)
     queued["current"].update(lines=0, seats={}, logins={})

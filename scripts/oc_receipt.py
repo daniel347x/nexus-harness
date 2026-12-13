@@ -274,16 +274,33 @@ def read_receipt_file(path: str | Path) -> dict[str, Any] | None:
 
 
 # @beacon[
-#   id=oc-receipt@emit_receipt,
-#   slice_labels=opc-basic,
+#   id=oc-receipt@_env_receipt_file,
+#   slice_labels=opc-basic,opc-runtime-code,
 #   kind=ast,
-#   comment=Emit one validated Contract C receipt: atomically to a caller-owned --receipt-file or OC_RECEIPT_FILE as schema 2 with zero stdout pollution, or as the v1 compact last stdout line when no file is requested.,
+#   comment=Return the ambient OC_RECEIPT_FILE only for the process a launcher paired it with, resolved per call from the live environment: a foreign OC_RECEIPT_PID leaves the destination to its owner, and an unpaired destination still applies.,
+# ]
+def _env_receipt_file() -> str | None:
+    """Ambient receipt destination for this process alone; a differing OC_RECEIPT_PID defers it to its owner."""
+    destination = os.environ.get("OC_RECEIPT_FILE") or None
+    if destination is None:
+        return None
+    owner = os.environ.get("OC_RECEIPT_PID")
+    if owner is not None and owner != str(os.getpid()):
+        return None
+    return destination
+
+
+# @beacon[
+#   id=oc-receipt@emit_receipt,
+#   slice_labels=opc-basic,opc-runtime-code,
+#   kind=ast,
+#   comment=Emit one validated Contract C receipt: atomically to an explicit or process-paired OC_RECEIPT_FILE as schema 2 with zero stdout pollution, or as the v1 compact last stdout line when no file is requested or the ambient destination belongs to another process.,
 # ]
 def emit_receipt(outcome: str, *, stream: TextIO | None = None, flush_stderr: bool = True,
                  receipt_file: str | Path | None = None, **fields: Any) -> dict[str, Any]:
-    """Deliver one validated receipt: the v2 file channel when requested, else the v1 stdout line."""
+    """Deliver one validated receipt: the v2 file channel when requested for this process, else the v1 stdout line."""
     receipt = build_receipt(outcome, **fields)
-    dest = receipt_file or os.environ.get("OC_RECEIPT_FILE") or None
+    dest = receipt_file or _env_receipt_file()
     if dest is not None:
         write_receipt_file(dest, receipt)
         return {**receipt, "schema_version": SCHEMA_VERSION_V2}

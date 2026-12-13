@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import copy
-import json
 from pathlib import Path
 import subprocess
 import sys
@@ -11,7 +10,7 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from allocator_stability.chain import journal_stub
-from allocator_stability.frozen import (canonical, compiled_programs, perturb,
+from allocator_stability.frozen import (canonical, compiled_programs, dump, perturb,
                                         reconstruct_state, refresh_observations)
 from allocator_stability.metrics import compare_decisions, input_drift, pause_counts
 from allocator_stability.oracle import check_answer, nested_p90
@@ -166,7 +165,7 @@ def answer_fixture(problem, *, hours=1):
                       "role_seats": {}, "logins": {"chatgpt": account.split(":")[1]}}],
         "solver": {"forecasts": {p["key"]: [{
             "start": start, "end": end, "primary_hours": hours, "accepted_work": hours,
-            "seat_hours": {"implementers": {f"{chosen['seat']}|{account}": hours}},
+            "seat_hours": {"implementers": {(chosen["seat"], account): hours}},
         }]}},
     }
 
@@ -178,7 +177,7 @@ def test_independent_oracle_detects_a_physical_negative_control():
     assert good["status"] == "checked"
     assert not good["violations"]
     seat = p["programs"][0]["ladders"]["implementers"]["seats"][0]["seat"]
-    p["programs"][0]["prices"][seat + "|implementers"][p["windows"][0]["id"]].update(mean=120, p90=140)
+    p["programs"][0]["prices"][(seat, "implementers")][p["windows"][0]["id"]].update(mean=120, p90=140)
     bad = check_answer(p, answer)
     assert {"paced mean", "hard p90"} <= {r["check"] for r in bad["violations"]}
 
@@ -192,12 +191,12 @@ def test_multi_account_fleet_checks_physical_aim_not_each_accounts_pace():
     w.update(used=94, resets_at=p["now"] + 168 * 3600)
     answer = answer_fixture(p)
     seat = p["programs"][0]["ladders"]["implementers"]["seats"][0]["seat"]
-    p["programs"][0]["prices"][seat + "|implementers"][w["id"]].update(mean=.5, p90=.9)
+    p["programs"][0]["prices"][(seat, "implementers")][w["id"]].update(mean=.5, p90=.9)
     result = check_answer(p, answer)
     assert not any(r["check"] == "paced mean" and r["window"] == w["id"]
                    for r in result["checks"])
     assert not result["violations"]
-    p["programs"][0]["prices"][seat + "|implementers"][w["id"]]["p90"] = 1.1
+    p["programs"][0]["prices"][(seat, "implementers")][w["id"]]["p90"] = 1.1
     assert any(r["check"] == "ChatGPT physical p90"
                for r in check_answer(p, answer)["violations"])
 
@@ -282,7 +281,7 @@ def test_freeze_exports_only_tracked_source_folders_and_accounts_for_controls(tm
                        capture_output=True, timeout=15)
     record = example()
     for name in ("one", "two", "three"):
-        (looks / f"{name}.json").write_text(json.dumps(record))
+        dump(looks / f"{name}.json", record)
     args = SimpleNamespace(out=str(output), looks=str(looks), repo=str(repo), commit="HEAD",
                            only=None, meter=None, program=None, demand="off",
                            variants=variants, workers=8, demand_bundle=None,

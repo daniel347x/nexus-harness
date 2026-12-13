@@ -587,12 +587,12 @@ def session_after(cursor) -> tuple[float, str] | None:
 #   id=engine-meta-index@sessions,
 #   slice_labels=opc-room-api,opc-engine,
 #   kind=ast,
-#   comment=Read indexed session cohorts with since and program or launcher scopes; each 500-value chunk uses the same global keyset cursor and limit before an exact descending k-way merge. No stored phase filter is introduced for lifecycle projections.,
+#   comment=Read indexed session cohorts with since, program/launcher scopes and literal wildcard-escaped ID prefixes; each 500-value chunk uses the same global keyset cursor and limit before an exact descending k-way merge. No stored phase filter is introduced for lifecycle projections.,
 # ]
 def sessions(store, *, ids=None, program=None, socket=None, tracked=None, busy=None, phase=None,
              parents=None, state=None, lifetime_class=None, kind=None, backend=None, limit=None,
-             cursor=None, since=None, programs=None, launched_by=None) -> list[dict]:
-    """Read an exact globally ordered page, chunking every potentially large IN cohort at 500."""
+             cursor=None, since=None, programs=None, launched_by=None, prefix=None) -> list[dict]:
+    """Read an exact globally ordered page, chunking every potentially large IN cohort at 500, with literal wildcard-escaped ID prefixes."""
     if program is not None and programs is not None:
         raise ValueError("program and programs are mutually exclusive")
     scopes = [(column, list(dict.fromkeys(values))) for column, values in (
@@ -612,10 +612,16 @@ def sessions(store, *, ids=None, program=None, socket=None, tracked=None, busy=N
             pages.append(sessions(
                 store, program=program, socket=socket, tracked=tracked, busy=busy, phase=phase,
                 state=state, lifetime_class=lifetime_class, kind=kind, backend=backend, limit=limit,
-                cursor=cursor, since=since, **selections))
+                cursor=cursor, since=since, prefix=prefix, **selections))
         merged = heapq.merge(*pages, key=session_sort_key, reverse=True)
         return list(merged) if limit is None else list(islice(merged, int(limit)))
     where, args = [], []
+    if prefix is not None:
+        if not isinstance(prefix, str):
+            raise ValueError("prefix must be a string")
+        escaped = prefix.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+        where.append("id LIKE ? ESCAPE '\\'")
+        args.append(escaped + "%")
     if phase is not None:
         where.append("phase=?")
         args.append(phase)

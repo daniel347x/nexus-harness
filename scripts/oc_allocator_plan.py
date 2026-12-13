@@ -22,7 +22,6 @@ from __future__ import annotations
 import argparse
 import copy
 import itertools
-import json
 import math
 import os
 import shlex
@@ -34,9 +33,10 @@ from datetime import datetime
 from pathlib import Path
 
 from engine.alloc.models import (
-    Cap, ConstraintRef, ConstraintRefKind, Lookback, VariableRef, VariableRefKind,
+    ConstraintRef, ConstraintRefKind, VariableRef, VariableRefKind,
     cap_limit_amount, parse_cap,
 )
+from allocator_stability.frozen import canonical, digest, loads
 
 
 INF = float("inf")
@@ -103,50 +103,16 @@ def _row_scale(terms):
 def _json(value):
     """Canonical JSON text for signatures, output and the problem's deterministic key order.
 
-    A typed ``Cap``/``Lookback`` renders as its plain mapping form (``parse_cap`` accepts that
-    form back), and a typed tuple dictionary key is tagged so the round-trip restores it.
+    The replay codec owns typed tuple keys and the typed ``Cap``/``Lookback``
+    projection, so a typed ``(seat, ladder)`` key round-trips through
+    :func:`_loads` and ``parse_cap`` accepts the projected mapping back.
     """
-    return json.dumps(_jsonable(value), sort_keys=True, separators=(",", ":"), ensure_ascii=False,
-                      allow_nan=False)
-
-
-_TUPLE_KEY = "\u0000tuple\u0000"
-
-
-def _json_key(key):
-    if isinstance(key, str):
-        return key
-    if isinstance(key, tuple):
-        return _TUPLE_KEY + json.dumps(list(key), ensure_ascii=False, separators=(",", ":"))
-    return str(key)
-
-
-def _jsonable(value):
-    if isinstance(value, dict):
-        return {_json_key(key): _jsonable(item) for key, item in value.items()}
-    if isinstance(value, (list, tuple)):
-        return [_jsonable(item) for item in value]
-    if isinstance(value, Cap):
-        return {"kind": value.kind, "value": value.value, "unit": value.unit}
-    if isinstance(value, Lookback):
-        return {"duration_seconds": value.duration_seconds}
-    return value
-
-
-def _restore_keys(value):
-    if isinstance(value, dict):
-        restored = {}
-        for key, item in value.items():
-            if isinstance(key, str) and key.startswith(_TUPLE_KEY):
-                key = tuple(json.loads(key[len(_TUPLE_KEY):]))
-            restored[key] = _restore_keys(item)
-        return restored
-    return [_restore_keys(item) for item in value] if isinstance(value, list) else value
+    return canonical(value)
 
 
 def _loads(text):
-    """Parse canonical text, restoring a tagged tuple key to its typed ``(seat, ladder)`` form."""
-    return _restore_keys(json.loads(text))
+    """Parse canonical text through the replay codec, restoring every typed tuple key."""
+    return loads(text)
 
 
 def _clean(value):
@@ -290,19 +256,6 @@ def _blocks(program):
     return result
 
 
-def _seat_account(key):
-    """One published seat-hours key: a typed ``(seat, account)`` pair, or the legacy ``seat|account`` text."""
-    if isinstance(key, tuple):
-        return str(key[0]), str(key[1]) if len(key) > 1 else ""
-    seat, _, account = str(key).rpartition("|")
-    return seat, account
-
-
-def _typed_prices(prices, seat, ladder):
-    """One seat's priced windows: the typed ``(seat, ladder)`` key first, then the pre-P5 text key."""
-    return prices.get((seat, ladder)) or prices.get(f"{seat}|{ladder}") or {}
-
-
 def _routes(problem, program, block):
     """Expand route accounts while keeping prices native to each real window."""
     from oc_allocator import RULES
@@ -312,7 +265,7 @@ def _routes(problem, program, block):
         family = _family(seat["seat"])
         if program.get("company_facing") and family in RULES["no_chinese"]:
             continue
-        cells = _typed_prices(program.get("prices", {}), seat["seat"], block["ladder"])
+        cells = program.get("prices", {}).get((seat["seat"], block["ladder"]), {})
         routes = []
         for route in seat.get("routes") or [{"agent": seat.get("agent"), "pool": None}]:
             windows = [w for w in problem["windows"] if
@@ -2491,7 +2444,7 @@ def _period_output(model, values, i, t):
         if pi == i and pt == t:
             amount = max(0.0, _dot(terms, values))
             if amount > 0:
-                seats.setdefault(block, {})[f"{seat}|{account}"] = _clean(amount)
+                seats.setdefault(block, {})[(seat, account)] = _clean(amount)
     return {**period, "primary_hours": _clean(hours), "accepted_work": _clean(accepted),
             "lesser_choice_work": _clean(lesser), "value": _clean(value),
             "work_by_seat": {key: _clean(value) for key, value in sorted(work_by_seat.items()) if value > 0},
@@ -3114,7 +3067,7 @@ def _allocation(problem, plan, plan_run, look, look_run, *, method="two-stage", 
         period["value"] for forecast in forecasts.values() for period in forecast)
     answer = PlanAnswer({
         "schema": "seat-allocation/2", "look": now, "mode": "dry_run", "decider": "solver",
-        "inputs_sha256": digest(_jsonable(problem)), "headline": summary_headline(rows, needs),
+        "inputs_sha256": digest(problem), "headline": summary_headline(rows, needs),
         "next_change": {"at": event[0], "what": event[1], "why": event[2]} if event else None,
         "pools": pools, "programs": rows, "waiting": waiting, "due_next": [], "needs_you": needs,
         "options": [], "actions": [],
@@ -3223,8 +3176,7 @@ def solve(problem: dict, *, time_limit: float = 10.0, method=None, extras_order=
             return _status("infeasible", f"Unknown solver method: {method}")
         if extras_order not in ("queue", "value"):
             return _status("infeasible", f"Unknown extras order: {extras_order}")
-        from oc_allocator_loop import digest
-        input_hash = digest(_jsonable(problem))
+        input_hash = digest(problem)
         deadline = started + time_limit
         problem = _loads(_json(problem))  # canonical dictionary/column order, preserving ladder lists
         problem["programs"].sort(key=lambda p: (p.get("queue_place", 0), p["key"]))
@@ -3392,13 +3344,12 @@ def _room_left(problem, allocation):
                 fraction = overlap / (period["end"] - period["start"])
                 for name, hours_by_seat in period["seat_hours"].items():
                     ladder = blocks[name]["ladder"]
-                    for seat_account, hours in hours_by_seat.items():
-                        key, account = _seat_account(seat_account)
+                    for (seat, account), hours in hours_by_seat.items():
                         if account != window["account"] or hours <= 0:
                             continue
-                        if not window_scope_matches(window, key):
+                        if not window_scope_matches(window, seat):
                             continue
-                        cell = _typed_prices(program.get("prices", {}), key, ladder).get(window["id"])
+                        cell = program.get("prices", {}).get((seat, ladder), {}).get(window["id"])
                         if cell is None or not _number(cell.get("mean")):
                             unknown = True
                         else:
@@ -3450,7 +3401,7 @@ def main(argv=None):
     parser.add_argument("--out")
     args = parser.parse_args(argv)
     try:
-        problem = json.loads(Path(args.file).read_text(encoding="utf-8"))
+        problem = loads(Path(args.file).read_text(encoding="utf-8"))
         answer = solve(problem, time_limit=args.time_limit, method=args.method, extras_order=args.extras_order)
     except (OSError, ValueError) as error:
         answer = _status("infeasible", str(error))

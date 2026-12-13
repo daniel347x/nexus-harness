@@ -17,6 +17,7 @@ import oc_allocator_compile as compiler
 import oc_allocator_loop as loop
 import oc_allocator_plan as plan
 import oc_allocator_price as price
+from allocator_stability.frozen import load as load_json
 
 
 HAS_HIGHS = importlib.util.find_spec("highspy") is not None
@@ -91,7 +92,7 @@ def problem(programs=None, windows=None, *, horizon=168):
         p["rule"]["start_pools"] = sorted({w["account"] for w in windows})
         for name, block in p["ladders"].items():
             for s in block["seats"]:
-                p["prices"].setdefault(f"{s['seat']}|{name}", {
+                p["prices"].setdefault((s["seat"], name), {
                     w["id"]: {"mean": .01, "p90": .01, "label": "measured"}
                     for w in windows if any(r["pool"] == w["pool"] for r in s["routes"]) and
                     (not w.get("model") or w["model"] == s["seat"].partition("@")[0])})
@@ -108,8 +109,8 @@ def dans_example(program_class="ordinary", work=12, reset=18):
         window("chatgpt:personal", reset=reset, limit=170 / .95, used=170),
         window("zai:main", limit=3 * 4500 * 168 / .95, unit="credits")])
     p = result["programs"][0]
-    p["prices"][f"{SOL}|implementers"]["chatgpt:personal/weekly"].update(mean=.4, p90=.4)
-    p["prices"][f"{GLM}|implementers"]["zai:main/weekly"].update(mean=4500, p90=4500)
+    p["prices"][(SOL, "implementers")]["chatgpt:personal/weekly"].update(mean=.4, p90=.4)
+    p["prices"][(GLM, "implementers")]["zai:main/weekly"].update(mean=4500, p90=4500)
     return result
 
 
@@ -269,7 +270,7 @@ def test_same_problem_same_bytes_and_input_unchanged():
 @solver
 def test_shared_pool_both_queue_orders():
     import test_oc_allocator_loop as loop_tests
-    fixture = json.loads(loop_tests.FIXTURE.read_text())
+    fixture = loop_tests.typed_prices(json.loads(loop_tests.FIXTURE.read_text()))
     for deepseek_first in (False, True):
         p = loop_tests.shared_pool_fixture(copy.deepcopy(fixture), deepseek_first)
         # G1's hand-written pool fixture predates G2's mandatory rating field.
@@ -330,9 +331,9 @@ def benchmark_problem(count=12, seed=0):
         programs.append(p)
     result = problem(programs, windows)
     for p in result["programs"]:
-        p["prices"][f"{SOL}|implementers"]["chatgpt:personal/weekly"].update(mean=.4, p90=.42)
-        p["prices"][f"{GLM}|implementers"]["zai:main/weekly"].update(mean=4500, p90=4600)
-        p["prices"]["claude-opus-5-5@max|deciding"]["claude:personal/weekly"].update(mean=.15, p90=.16)
+        p["prices"][(SOL, "implementers")]["chatgpt:personal/weekly"].update(mean=.4, p90=.42)
+        p["prices"][(GLM, "implementers")]["zai:main/weekly"].update(mean=4500, p90=4600)
+        p["prices"][("claude-opus-5-5@max", "deciding")]["claude:personal/weekly"].update(mean=.15, p90=.16)
     return result
 
 
@@ -381,11 +382,11 @@ def test_95_percent_aim_and_100_percent_p90_wall():
     p = program(work=None, choices=[seat(SOL, "chatgpt")])
     p["share"] = 1
     pr = problem([p], [window("chatgpt:personal", reset=6, limit=18 / .95)], horizon=6)
-    pr["programs"][0]["prices"][f"{SOL}|implementers"]["chatgpt:personal/weekly"].update(mean=1, p90=1)
+    pr["programs"][0]["prices"][(SOL, "implementers")]["chatgpt:personal/weekly"].update(mean=1, p90=1)
     answer = solved(pr)
     profile = answer["solver"]["fleet_profiles"]["chatgpt:personal/weekly"][0]
     assert profile["mean"] == pytest.approx(.95 * pr["windows"][0]["limit"], rel=3e-6)
-    pr["programs"][0]["prices"][f"{SOL}|implementers"]["chatgpt:personal/weekly"]["p90"] = 2
+    pr["programs"][0]["prices"][(SOL, "implementers")]["chatgpt:personal/weekly"]["p90"] = 2
     answer = plan.solve(pr)
     assert answer.get("schema") == "seat-allocation/2", answer
     profile = answer["solver"]["fleet_profiles"]["chatgpt:personal/weekly"][0]
@@ -401,7 +402,7 @@ def test_eighteen_hour_burst_midweek_and_before_reset(reset, used, expected):
     p = program(work=18, choices=[seat(SOL, "chatgpt")])
     p["share"] = 1
     pr = problem([p], [window("chatgpt:personal", reset=reset, limit=100, used=used)], horizon=6)
-    pr["programs"][0]["prices"][f"{SOL}|implementers"]["chatgpt:personal/weekly"].update(mean=.1, p90=.1)
+    pr["programs"][0]["prices"][(SOL, "implementers")]["chatgpt:personal/weekly"].update(mean=.1, p90=.1)
     answer = solved(pr)
     work = answer["solver"]["forecasts"][p["key"]][0]["accepted_work"]
     assert (work >= 18 * (1 - 3e-6)) is expected
@@ -422,7 +423,7 @@ def test_half_full_five_hour_window_and_exact_breakpoints(first_use):
                    seconds=18000, suffix="5h")
     short["opens_at_first_use"] = first_use
     pr = problem([p], [window("chatgpt:personal", limit=10000), short], horizon=6)
-    pr["programs"][0]["prices"][f"{SOL}|implementers"][short["id"]].update(mean=20, p90=20)
+    pr["programs"][0]["prices"][(SOL, "implementers")][short["id"]].update(mean=20, p90=20)
     answer = solved(pr)
     profile = answer["solver"]["fleet_profiles"][short["id"]][0]
     assert profile["mean"] <= (50 if first_use else 120) + 1e-5
@@ -437,7 +438,7 @@ def test_fable_allowance_uses_model_id_not_display_name():
     allowance = window("claude:personal", reset=168, limit=100, used=94, scope="model",
                        model="claude-fable-5-2", suffix="weekly:fable")
     pr = problem([p], [window("claude:personal", limit=10000), allowance], horizon=6)
-    pr["programs"][0]["prices"][f"{key}|implementers"][allowance["id"]].update(mean=1, p90=1)
+    pr["programs"][0]["prices"][(key, "implementers")][allowance["id"]].update(mean=1, p90=1)
     # A dated model window at 94 percent is paced, not watched and not a
     # second funding share. Only work inside its remaining line may start.
     answer = solved(pr)
@@ -469,7 +470,7 @@ def test_family_rule_single_support_seat_and_role_override():
         "seats": [seat("claude-opus-5-5@xhigh", "claude")]}
     pr = problem([p], [window("chatgpt:personal", limit=10000), window("zai:main", limit=10000),
                        window("claude:personal", limit=10000)])
-    pr["programs"][0]["prices"]["claude-opus-5-5@xhigh|deciding"] = {
+    pr["programs"][0]["prices"][("claude-opus-5-5@xhigh", "deciding")] = {
         "claude:personal/weekly": {"mean": .01, "p90": .01, "label": "measured"}}
     answer = solved(pr)
     row = answer["programs"][0]
@@ -489,7 +490,7 @@ def test_buckets_precede_queue_order_extras():
         programs.append(p)
     pr = problem(programs, [window("chatgpt:personal", reset=6, limit=18 / .95)], horizon=6)
     for p in pr["programs"]:
-        p["prices"][f"{SOL}|implementers"]["chatgpt:personal/weekly"].update(mean=1, p90=1)
+        p["prices"][(SOL, "implementers")]["chatgpt:personal/weekly"].update(mean=1, p90=1)
     answer = solved(pr, extras_order="queue")
     work = [answer["solver"]["forecasts"][p["key"]][0]["accepted_work"] for p in pr["programs"]]
     assert work == pytest.approx([12, 6], rel=3e-6)
@@ -574,7 +575,7 @@ def test_holds_halt_and_start_permissions_are_fixed_inputs():
 @solver
 def test_unmeasured_native_price_is_not_zero_and_never_a_refusal():
     p = problem()
-    cell = p["programs"][0]["prices"][f"{SOL}|implementers"]["chatgpt:personal/weekly"]
+    cell = p["programs"][0]["prices"][(SOL, "implementers")]["chatgpt:personal/weekly"]
     cell.update(mean=None, p90=None, label="unmeasured")
     answer = solved(p)
     assert answer["programs"][0]["lines"] > 0
@@ -919,7 +920,7 @@ def test_overlapping_dollar_limits_are_not_two_purchases():
 @solver
 def test_real_shape_pruned_and_unpruned_required_optima_match(record_property):
     """Use the labelled real-look comparison, not a universal R2 exactness claim."""
-    pr = json.loads((FIXTURES / "real-look-2026-11-16.problem.json").read_text())
+    pr = load_json(FIXTURES / "real-look-2026-11-16.problem.json")
     answers = [plan.solve(pr, time_limit=300, prune_seats=enabled) for enabled in (False, True)]
     for enabled, answer in zip((False, True), answers):
         assert answer.get("schema") == "seat-allocation/2", answer
@@ -1031,7 +1032,7 @@ def test_period_zero_native_dust_is_normalized_for_the_strict_kernel():
     p = program(work=None, choices=[seat(SOL, "chatgpt")])
     p["share"] = 1
     pr = problem([p], [window("chatgpt:personal", reset=6, limit=20)], horizon=6)
-    pr["programs"][0]["prices"][f"{SOL}|implementers"]["chatgpt:personal/weekly"].update(mean=1, p90=2)
+    pr["programs"][0]["prices"][(SOL, "implementers")]["chatgpt:personal/weekly"].update(mean=1, p90=2)
     model, run, _ = plan._stage(pr, time.perf_counter() + 10, relaxed=False)
     assert run.required_proved
     original = list(run.values)
@@ -1163,7 +1164,7 @@ def test_ruling1_six_hour_line_owns_solver_extras_start_and_pool_state(projectio
 def solver_ruling2_problem(*, used=91, scope="model:Fable", current_fable=False, replacement=True):
     """Reuse the loop's own canonical/display model and product-scope facts."""
     import test_oc_allocator_loop as loop_tests
-    fixture = json.loads(loop_tests.FIXTURE.read_text())
+    fixture = loop_tests.typed_prices(json.loads(loop_tests.FIXTURE.read_text()))
     compiled, state, seats = loop_tests.ruling2_fixture(fixture, used=used, scope=scope)
     saved = state["programs"][compiled["key"]]
     if current_fable:
@@ -1269,7 +1270,7 @@ def test_ruling4_stale_forecast_never_closes_current_extras_or_earns_expiry():
     old["lands"] = [200, 200]
     pr["windows"].append(old)
     p = pr["programs"][0]
-    p["prices"][f"{SOL}|implementers"][old["id"]] = {"mean": .01, "p90": .01, "label": "measured"}
+    p["prices"][(SOL, "implementers")][old["id"]] = {"mean": .01, "p90": .01, "label": "measured"}
     answer = solved(pr)
     assert answer["programs"][0]["lines"] == loop.greedy_fill(pr)["programs"][0]["lines"] == 2
     route = plan._routes(pr, p, plan._blocks(p)["implementers"])[0]["routes"][0]
@@ -1280,7 +1281,7 @@ def test_ruling4_stale_forecast_never_closes_current_extras_or_earns_expiry():
 def solver_ruling5_problem(*, queued=False, mixed=True):
     """The loop's own mixed-look fixture, already marked as perform_look does."""
     import test_oc_allocator_loop as loop_tests
-    fixture = json.loads(loop_tests.FIXTURE.read_text())
+    fixture = loop_tests.typed_prices(json.loads(loop_tests.FIXTURE.read_text()))
     state = loop_tests.ruling5_fixture(fixture, queued=queued)
     pr, _ = loop_tests.problem(fixture, state)
     for p in pr["programs"]:
@@ -1330,7 +1331,7 @@ def test_ruling5_running_preview_keeps_actual_native_costs_and_slots(slots):
     pr = problem([preview, actual], [window("chatgpt:personal", reset=6, limit=1000)], horizon=6)
     pr["seat_caps"]["chatgpt"] = slots
     for p in pr["programs"]:
-        p["prices"][f"{SOL}|implementers"]["chatgpt:personal/weekly"].update(mean=1, p90=1)
+        p["prices"][(SOL, "implementers")]["chatgpt:personal/weekly"].update(mean=1, p90=1)
     answer = solved(pr)
     rows = {r["key"]: r for r in answer["programs"]}
     assert rows[actual["key"]]["lines"] == (1 if slots == 2 else 0)
@@ -1367,7 +1368,7 @@ def test_integration4_binding_row_and_pool_use_shared_display_fields():
     w["lands"] = [100, 120]
     unused = window("zai:main", reset=1, limit=10000)
     pr = problem([p], [w, unused], horizon=6)
-    pr["programs"][0]["prices"][f"{SOL}|implementers"][w["id"]].update(mean=1, p90=1)
+    pr["programs"][0]["prices"][(SOL, "implementers")][w["id"]].update(mean=1, p90=1)
     answer = solved(pr)
     row = answer["programs"][0]
     assert 0 < row["lines"] < p["max_lines"]
@@ -1404,9 +1405,10 @@ def test_integration4_solver_wait_records_its_reading_and_sentence_target(withdr
         assert "old GLM seat is not admitted" in row["why"]
         assert row["wait"]["reason"] == "seat_not_admitted"
     import oc_allocator_cockpit as cockpit
+    import test_oc_allocator_loop as loop_tests
     monkeypatch.setenv("OC_ALLOCATOR_STATE", str(tmp_path))
-    (tmp_path / "state.json").write_text(json.dumps({"last_allocation": "look.json"}))
-    (tmp_path / "look.json").write_text(json.dumps({"allocation": answer, "problem": pr}))
+    # The cockpit reads the committed look through Room alone.
+    loop_tests.save_look(tmp_path, {"allocation": answer, "problem": pr})
     screen = cockpit.render(answer, loop.initial_state(), {"programs": pr["programs"]})
     assert "weekly room to reset" in screen and "has room" not in screen
     assert cockpit.main(["why", p["key"]]) == 0
@@ -1572,7 +1574,7 @@ def test_extras_kernel_grant_separates_old_debt_from_actual_pool_spend():
     p["current"].update(lines=3, seats={"implementers": [{"seat": SOL, "agent": SOL, "lines": 3}]},
                         logins={"chatgpt": "personal"})
     pr = problem([p], [w], horizon=6)
-    pr["programs"][0]["prices"][f"{SOL}|implementers"][w["id"]].update(mean=1, p90=1)
+    pr["programs"][0]["prices"][(SOL, "implementers")][w["id"]].update(mean=1, p90=1)
     original_credit = copy.deepcopy(pr["programs"][0]["credit_hours"])
     answer = solved(pr)
     evidence = kernel_check(pr, answer)
@@ -1587,7 +1589,7 @@ def test_extras_kernel_grant_separates_old_debt_from_actual_pool_spend():
 
 @solver
 def test_real_look_certifies_after_short_future_periods_are_merged():
-    pr = json.loads((FIXTURES / "real-look-2026-11-16.problem.json").read_text())
+    pr = load_json(FIXTURES / "real-look-2026-11-16.problem.json")
     answer = solved(pr, seconds=60)
     assert answer["solver"]["stage_proofs"]["plan"]["required_proved"]
     assert answer["solver"]["shape"]["plan"]["periods"] == 26
@@ -1645,8 +1647,8 @@ def test_network_shares_implementer_classes_and_splits_same_tier_seats(monkeypat
     assert sum(name.startswith("arc|") for name in first.names) == 2
     pr["programs"][0]["ladders"]["support"]["seats"].append(
         seat("claude-opus-5-5@xhigh", "claude", tier="acceptable"))
-    pr["programs"][0]["prices"]["claude-opus-5-5@xhigh|support"] = copy.deepcopy(
-        pr["programs"][0]["prices"]["claude-haiku-5-5@high|support"])
+    pr["programs"][0]["prices"][("claude-opus-5-5@xhigh", "support")] = copy.deepcopy(
+        pr["programs"][0]["prices"][("claude-haiku-5-5@high", "support")])
     second = plan._build_model(pr, relaxed=True, prune_seats=False)
     assert sum(name.startswith("arc|") for name in second.names) == 2
     assert sum(name.startswith("seat flow|") for name in second.names) == 2
@@ -1672,7 +1674,7 @@ def test_network_polish_preserves_future_arc_and_seat_split_dust():
 def network_real_problem(priced=None):
     """Frozen real look with the study's explicitly guessed scaling loads."""
     recipe = json.loads((FIXTURES / "network-acceptance.json").read_text())
-    pr = json.loads((FIXTURES / recipe["source"]).read_text())
+    pr = load_json(FIXTURES / recipe["source"])
     for p in pr["programs"]:
         names = (recipe["priced_subset"] if priced == "subset" else
                  [name for name in p["ladders"] if name != "implementers"] if priced == "all" else ())
@@ -1682,7 +1684,7 @@ def network_real_problem(priced=None):
                         not p.get("overhead_seat_hours_per_hour", {}).get(name)):
                     option["eta"][name] = recipe["support_eta_guess"].get(
                         name, recipe["otherwise_unpriced_eta_guess"])
-    return json.loads(plan._json(pr))
+    return plan._loads(plan._json(pr))
 
 
 def network_reference_stage(pr, monkeypatch, deadline, *, whole_teams=False, **kwargs):
@@ -1817,7 +1819,7 @@ def network_three_tier_problem():
         for cell in cells.values():
             cell.update(mean=1, p90=1)
     # The override has its own seat-hour fraction but shares the parent prices.
-    return json.loads(plan._json(pr))
+    return plan._loads(plan._json(pr))
 
 
 @solver
@@ -1882,7 +1884,7 @@ def quality_cap_problem(*, zero_exposure_override=False):
                        window("go:main", limit=10000)], horizon=6)
     if zero_exposure_override:
         for name in ("support", "helpers"):
-            pr["programs"][0]["prices"][f"claude-opus-5-5@max|{name}"]["claude:personal/weekly"].update(
+            pr["programs"][0]["prices"][("claude-opus-5-5@max", name)]["claude:personal/weekly"].update(
                 mean=0, p90=0)
     return pr
 
@@ -1940,7 +1942,7 @@ def quality_open_problem(count=None, claude_used=None):
                 w["used"] = claude_used
                 w["paced_room"] = [loop.paced_room(w, p["end"], pr["now"], pr["language"]["defaults"]["aim"])
                                    for p in pr["periods"]]
-    return json.loads(plan._json(pr))
+    return plan._loads(plan._json(pr))
 
 
 @pytest.mark.parametrize("claude_used", [None, 45])

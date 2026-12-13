@@ -28,7 +28,7 @@ def _figure(value, fallback):
 #   id=oc-allocator-demand@adapt,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Applies duty burst support floors and the Conductor figure to one per-look copy; a tripped guard keeps its display figures and a mixed ladder stays as today with one note even in a recorded variant, and the ladder is read from the typed price key without a packed split.,
+#   comment=Applies duty burst support floors and the Conductor figure to one per-look copy; a tripped guard keeps its display figures and a mixed ladder stays as today with one note even in a recorded variant, and each price key is the typed (seat, ladder) join.,
 # ]
 def adapt(p, report, *, now, first_period_hours, windows) -> None:
     """Apply A0's rows 1 and 3–6 once; no section and row 2 stay untouched.
@@ -38,6 +38,7 @@ def adapt(p, report, *, now, first_period_hours, windows) -> None:
     take precedence over lines possible. The raw input snapshot is recorded
     data for recompiled variants, not an additional reader or a cached report.
     Mixed ladder notes remain single facts when a recorded variant is adapted.
+    Every price key is the typed ``(seat, ladder)`` join.
     """
     if "demand" not in p:
         return
@@ -103,10 +104,8 @@ def adapt(p, report, *, now, first_period_hours, windows) -> None:
     paced = {w["id"]: has_paced_line(w) for w in windows}
     mixed = {ladder for ladder in ladders if overhead.get(ladder, 0) > 0 and
              any(option.get("eta", {}).get(ladder, 0) > 0 for option in raw["options"])}
-    for key, cells in p.get("prices", {}).items():
-        # Typed ``(seat, ladder)`` joins come first; a pre-P5 compiled block may
-        # still carry the old ``seat|ladder`` text, read without a packed split.
-        ladder = key[1] if isinstance(key, tuple) else key.rpartition("|")[2]
+    for (_seat, ladder), cells in p.get("prices", {}).items():
+        # Every compiled price key is the typed ``(seat, ladder)`` join.
         for wid, cell in cells.items():
             mean_factor = high_factor = 1
             if ladder in mixed:

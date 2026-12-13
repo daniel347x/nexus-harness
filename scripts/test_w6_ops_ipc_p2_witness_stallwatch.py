@@ -17,6 +17,7 @@ import shlex
 import shutil
 import subprocess
 import sys
+import time
 
 import pytest
 
@@ -260,44 +261,45 @@ def test_wake_consumes_real_json_shapes_without_text_scrapers_or_receipt_files(t
     root = tmp_path / "tree"
     here = root / "scripts/stallwatch"
     here.mkdir(parents=True)
-    # The old implementation has a fixed /tmp/sw scratch path. Relocate only
-    # that filesystem seam so the red-first run cannot touch another watcher.
-    wake = (SCRIPTS / "stallwatch/wake.sh").read_text(encoding="utf-8")
-    wake = wake.replace("/tmp/sw", str(tmp_path / "wake-results"))
-    (here / "wake.sh").write_text(wake, encoding="utf-8")
-    shutil.copyfile(SCRIPTS / "oc_receipt.py", root / "scripts/oc_receipt.py")
+    (here / "wake.sh").write_bytes((SCRIPTS / "stallwatch/wake.sh").read_bytes())
     sid = "ses_w6structured123"
-    now = 1_800_000_000
-    from oc_receipt import build_receipt
-    responses = {
-        "room": {"ok": True, "as_of": now, "coverage": {"store": "ok", "opencode": "ok"},
-                 "stale": [], "data": None, "items": [
-                     {"id": sid, "backend": "opencode", "state": "open", "phase": "working",
-                      "kind": "worker", "created": now - 2000, "recency": now - 1200,
-                      "title": "Structured session", "turn_live": True, "settled": False}],
-                 "has_more": False, "next_cursor": None, "error": None},
-        "view": {"schemaVersion": 1, "mode": "running", "asOf": now * 1000, "status": "ok",
-                 "notes": [], "error": None, "sessions": [
-                     {"sid": sid, "backend": "opencode", "status": "running", "manager": False,
-                      "owner_kind": "program", "owner": "[ap:TEST01]", "role": "worker",
-                      "agent": "quick-sol61-max", "model": "openai/gpt-6.1-sol",
-                      "title": "Structured session", "pool": "chatgpt", "last_call_at": (now - 1200) * 1000}],
-                 "accounts": {}, "managers_active": 0},
-        # peek --json is an existing Contract C v1 structured trailing object,
-        # not an invented pure-JSON peek API and not a v2 receipt-file dependency.
-        "peek": build_receipt("ok", session=sid, tools=[{"name": "structured_tool", "state": "running"}]),
-    }
-    for key, payload in responses.items():
-        (tmp_path / f"{key}.json").write_text(json.dumps(payload), encoding="utf-8")
+    now = int(time.time())
+    calls = tmp_path / "calls.jsonl"
+    data = tmp_path / "data"
+    data.mkdir()
+    # The models catalog is the one GPT identity rule wake reads: a positive selection needs it.
+    (root / "scripts/model_catalog.py").write_bytes((SCRIPTS / "model_catalog.py").read_bytes())
+    (root / "config").mkdir()
+    (root / "config/models.json").write_bytes((SCRIPTS.parent / "config/models.json").read_bytes())
+    page = {"ok": True, "as_of": now, "coverage": {"store": "ok", "opencode": "ok"}, "stale": [],
+            "data": None, "items": [
+                {"id": sid, "backend": "opencode", "state": "open", "phase": "running", "kind": "worker",
+                 "created": now - 2000, "recency": now - 1200, "title": "Structured session", "turn_live": True,
+                 "settled": False, "provider": "openai", "model": {"id": "gpt-6.1-sol", "provider": "openai",
+                                                                   "variant": "high"}, "agent": "build"}],
+            "has_more": False, "next_cursor": None, "error": None}
+    (data / "page-1.json").write_text(json.dumps(page), encoding="utf-8")
+    turns = {"ok": True, "as_of": now, "coverage": {"store": "ok", "opencode": "ok"}, "stale": [],
+             "data": {"session": sid, "copy": "live"}, "items": [
+                 {"address": f"turn:{sid}@msg_1", "message_id": "msg_1", "role": "assistant", "ts": now - 1200,
+                  "preview": "done", "tool_count": 1,
+                  "tool_states": [{"name": "structured_tool", "state": "completed"}]}],
+             "has_more": False, "next_cursor": None, "error": None}
+    (data / "turns.json").write_text(json.dumps(turns), encoding="utf-8")
     feed = tmp_path / "feed.py"
     feed.write_text(
         "import json, os, pathlib, sys\n"
         "args = sys.argv[1:]\n"
-        'with open(os.environ["TEST_CALLS"], "a") as log: log.write(json.dumps(args) + "\\n")\n'
-        'assert "--json" in args and "--receipt-file" not in args, args\n'
-        'key = "room" if args[:2] == ["room", "sessions"] else args[0]\n'
-        'if key == "peek": print("▶ Misleading prose: status=idle tools all completed")\n'
-        'print((pathlib.Path(os.environ["TEST_DATA"]) / (key + ".json")).read_text())\n',
+        "with open(os.environ['TEST_CALLS'], 'a') as log: log.write(json.dumps(args) + '\\n')\n"
+        "assert '--json' in args and '--receipt-file' not in args, args\n"
+        "data = pathlib.Path(os.environ['TEST_DATA'])\n"
+        "assert args[:2] in (['room', 'sessions'], ['room', 'turns']), args\n"
+        "if args[:2] == ['room', 'sessions']:\n"
+        "    name = 'page-1.json'\n"
+        "    if '--cursor' in args: name = 'page-' + args[args.index('--cursor') + 1] + '.json'\n"
+        "else:\n"
+        "    name = 'turns.json'\n"
+        "print((data / name).read_text())\n",
         encoding="utf-8",
     )
     executable(root / "scripts/oc.sh",
@@ -308,19 +310,22 @@ def test_wake_consumes_real_json_shapes_without_text_scrapers_or_receipt_files(t
     for name in ("grep", "awk"):
         executable(bin_dir / name, '#!/bin/bash\nprintf "%s\\n" "$0" >> "$TEST_SCRAPERS"\nexit 91\n')
     env = private_env(tmp_path)
-    calls, scrapers = tmp_path / "calls.jsonl", tmp_path / "scrapers"
+    scrapers = tmp_path / "scrapers"
     env.update(PATH=f"{bin_dir}:/usr/bin:/bin", TEST_CALLS=str(calls), TEST_SCRAPERS=str(scrapers),
-               TEST_DATA=str(tmp_path), STALLWATCH_DIR=str(tmp_path / "load"))
+               TEST_DATA=str(data), STALLWATCH_DIR=str(tmp_path / "load"))
     done = subprocess.run(["bash", str(here / "wake.sh")], env=env, cwd=tmp_path,
                           capture_output=True, text=True, timeout=30)
     assert done.returncode == 0, (done.stdout, done.stderr)
     asked = [json.loads(line) for line in calls.read_text().splitlines()]
     assert all("--json" in args and "--receipt-file" not in args for args in asked), asked
-    assert any(args[:2] == ["room", "sessions"] and "--running" in args for args in asked), asked
-    assert any(args[0] == "view" and "--running" in args for args in asked), asked
-    assert any(args[0] == "peek" and sid in args for args in asked), asked
+    sessions = [args for args in asked if args[:2] == ["room", "sessions"]]
+    assert sessions and all("--running" in args and "--backend" in args and "--provider" in args
+                            and "opencode" in args and "openai" in args for args in sessions), asked
+    assert any(args[:2] == ["room", "turns"] and sid in args for args in asked), asked
+    assert not any(args and args[0] in ("view", "peek") for args in asked), asked
     assert not scrapers.exists(), "wake still invokes grep or awk on CLI output"
-    assert sid in done.stdout and "structured_tool" in done.stdout, done.stdout
+    assert sid in done.stdout and "structured_tool [completed]" in done.stdout, done.stdout
+    assert "<<< STALL SIGNATURE" in done.stdout and "RUNNING 1 OpenCode GPT sessions" in done.stdout, done.stdout
 
 
 def test_load_recorder_routes_mainpid_to_pid_cpu_instead_of_pgrep_or_raw_stat_awk(tmp_path):

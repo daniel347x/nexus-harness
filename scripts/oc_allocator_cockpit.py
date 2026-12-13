@@ -711,9 +711,10 @@ def render(allocation: dict, state: dict, programs: dict, *, pools=None) -> str:
 
 
 def _read_json(path, notes):
+    """Read the saved value through the shared codec, restoring typed tuple keys."""
+    from allocator_stability.frozen import load
     try:
-        with Path(path).open(encoding="utf-8") as stream:
-            return json.load(stream)
+        return load(path)
     except (OSError, ValueError) as error:
         notes.append(f"{Path(path).name} unavailable: {error}")
         return {}
@@ -1009,7 +1010,8 @@ def _gate(module, verb, gate):
 
 
 def _problem(record, path):
-    """The look's own problem input: its registered artifact when present, else the recorded copy."""
+    """The look's own problem input, restoring typed keys through the shared codec at the artifact boundary."""
+    from allocator_stability.frozen import load
     from engine.alloc import CoverageError
     look_id = record.get("look_id") or (record.get("allocation") or {}).get("look_id")
     if look_id:
@@ -1030,7 +1032,7 @@ def _problem(record, path):
                 room.store.close()
             if rows:
                 try:
-                    return json.loads(Path(rows[0]["path"]).read_text(encoding="utf-8"))
+                    return load(rows[0]["path"])
                 except (OSError, ValueError):
                     pass
     return copy.deepcopy(record.get("problem") or {})

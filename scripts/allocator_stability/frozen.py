@@ -5,6 +5,11 @@ reconstruct_state, reconstruct_prices, reconstruct_running and seed_memory.
 The original scratch tool remains untouched. Changes here support older records
 without a compiled-program envelope, preserve recorded debit and overhead data,
 and carry the *whole* dry-run state rather than just login memory.
+
+This module is also the one JSON codec for typed tuple dictionary keys: a typed
+``(seat, ladder)`` or ``(seat, account)`` key becomes one tagged text key on
+disk and is restored to its tuple by :func:`load`, while an ordinary string key
+keeps its bytes unless it starts with the tag, which is escaped.
 """
 from __future__ import annotations
 
@@ -14,18 +19,88 @@ import json
 import math
 from pathlib import Path
 
+from engine.alloc.models import Cap, Lookback
 
-def load(path):
-    return json.loads(Path(path).read_text(encoding="utf-8"))
+# A typed mapping key crosses JSON as one tagged text key: the tag plus the
+# key's compact element list. An ordinary string key that begins with the tag
+# gains one "s" after it, so the mapping is injective and a tuple key never
+# collides with an ordinary string or with a tagged-looking dictionary value.
+_TUPLE_KEY = "\u0000tuple\u0000"
+_TUPLE_ESCAPE = _TUPLE_KEY + "s"
 
 
+def _element(value):
+    return [_element(item) for item in value] if isinstance(value, tuple) else value
+
+
+def canonical_key(key):
+    """One mapping key as canonical JSON text: a tuple is tagged, a tag-leading string is escaped."""
+    if isinstance(key, tuple):
+        return _TUPLE_KEY + json.dumps([_element(item) for item in key], ensure_ascii=False,
+                                       allow_nan=False, separators=(",", ":"))
+    if isinstance(key, str) and key.startswith(_TUPLE_KEY):
+        return _TUPLE_ESCAPE + key
+    return key if isinstance(key, str) else str(key)
+
+
+def jsonable(value):
+    if isinstance(value, dict):
+        return {canonical_key(key): jsonable(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [jsonable(item) for item in value]
+    if isinstance(value, Cap):
+        return {"kind": value.kind, "value": value.value, "unit": value.unit}
+    if isinstance(value, Lookback):
+        return {"duration_seconds": value.duration_seconds}
+    return value
+
+
+def _restore_key(key):
+    if not (isinstance(key, str) and key.startswith(_TUPLE_KEY)):
+        return key
+    rest = key[len(_TUPLE_KEY):]
+    if rest.startswith("s"):
+        return rest[1:]
+    if rest.startswith("["):
+        return tuple(_restore_item(item) for item in json.loads(rest))
+    raise ValueError(f"Unrecognized tagged mapping key: {key!r}")
+
+
+def _restore_item(value):
+    return tuple(_restore_item(item) for item in value) if isinstance(value, list) else value
+
+
+def _restore(value):
+    if isinstance(value, dict):
+        return {_restore_key(key): _restore(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_restore(item) for item in value]
+    return value
+
+
+# @beacon[
+#   id=allocator-stability@canonical,
+#   slice_labels=opc-allocator,
+#   kind=ast,
+#   comment=Canonical JSON for the one replay and disk codec: typed tuple dictionary keys are tagged and a tag-leading ordinary string key is escaped, so a typed (seat, ladder) or (seat, account) key round-trips through dump and load with no collision, while a dictionary without a typed key keeps its exact JSON bytes.,
+# ]
 def canonical(value):
-    return json.dumps(value, sort_keys=True, ensure_ascii=False, allow_nan=False,
+    return json.dumps(jsonable(value), sort_keys=True, ensure_ascii=False, allow_nan=False,
                       separators=(",", ":"))
 
 
 def digest(value):
     return hashlib.sha256(canonical(value).encode("utf-8")).hexdigest()
+
+
+def loads(text):
+    """Parse canonical text, restoring every tagged mapping key to its typed tuple."""
+    return _restore(json.loads(text))
+
+
+def load(path):
+    """Read one canonical file and restore its typed tuple mapping keys."""
+    return loads(Path(path).read_text(encoding="utf-8"))
 
 
 def file_hash(path):
@@ -134,8 +209,8 @@ def reconstruct_running(problem, record):
 def reconstruct_prices(problem, record, running):
     context = record.get("context") or {}
     multipliers = []
-    for key, value in (context.get("multipliers") or {}).items():
-        program, _, pool = key.partition("|")
+    # The recorded context carries the typed ``(program, account)`` key.
+    for (program, pool), value in (context.get("multipliers") or {}).items():
         multipliers.append({
             "program": program, "pool": pool,
             "m": value.get("value", 1) if isinstance(value, dict) else value,

@@ -20,10 +20,20 @@ import oc_view_cache as C
 import oc_view_now as N
 import oc_view_summary as S
 import oc_view_run as R
-from test_oc_view_now import Cards, assistant, card, session
+from test_oc_view_now import Cards, assistant, card, live, session
 
 NOW = 1_800_000_000_000
 HOUR = 3_600_000
+# Claude sessions are canonical runtime ids (session_ids.parse_session_id): a fixture's own ids are UUIDs.
+CC_FIXTURE = "cc-00000000-0000-4000-8000-0000000000f1"
+CC_WAIT = "cc-00000000-0000-4000-8000-0000000000f2"
+CC_GAMMA_SEAT = "cc-00000000-0000-4000-8000-0000000000f3"
+CC_GAMMA_NEW = "cc-00000000-0000-4000-8000-0000000000f4"
+CC_FORK = "cc-00000000-0000-4000-8000-0000000000f5"
+CC_LIFT = "cc-00000000-0000-4000-8000-0000000000f6"
+CC_LAUNCHED = "cc-00000000-0000-4000-8000-0000000000f7"
+# The tool-build test's canonical program UUID, also the durable root_id its truth row is seeded under.
+PROGRAM_UUID = "12345678-1234-1234-1234-123456789abc"
 REAL_INVENTORY = N.window_inventory
 REAL_OBSERVE = R.observe
 TWINS = ("OC_VIEW_ANSWER_AGENT", "OC_VIEW_RESEARCH_AGENT", "OC_VIEW_HELPER_AGENT", "OC_VIEW_COMBINER_MODEL",
@@ -132,6 +142,11 @@ def world(monkeypatch, tmp_path):
     monkeypatch.setattr(S, "quota_check", lambda: (None, "Fixture Max quota"))
     monkeypatch.setattr(S, "_writer", lambda: SimpleNamespace(write=write))
     monkeypatch.setattr(R, "observe", observe)
+    # Fake observations and wait completion never register a durable Boom run.
+    # Keep their lookup on the same test boundary; explicit receipt tests replace
+    # this with their own terminal or historical run, and real Boom tests seed SQLite.
+    monkeypatch.setattr(R, "find_run", lambda run_id, program=None, **kw: {
+        "runId": run_id, "program": program or "program-uuid", "state": "gathering", "mode": "tools"})
     monkeypatch.setattr(V, "boom_seat_caller", lambda *a, **kw: None)  # no live identity read: not a boom seat
 
     def claude_card_of(session):
@@ -170,8 +185,11 @@ def world(monkeypatch, tmp_path):
         sessions, programs, tenures = [], {}, []
         opencode_ids = {s["id"] for s in data.sessions}
         # The server's busy list is OpenCode's status: unreadable, or naming a session the inventory cannot show,
-        # leaves OpenCode's states UNKNOWN (never an idle claim).
+        # leaves OpenCode's states UNKNOWN (never an idle claim). A source the host cannot inventory is a canonical
+        # liveness outage for that backend, so its Room feed is unread; optional native metadata failures (the session
+        # DB, the shell registry, all-age rows) never silence a readable Room feed.
         opencode_unread = not data.status_ok or any(sid not in opencode_ids for sid in data.status)
+        silent = (["opencode"] if opencode_unread else []) + ([] if data.claude_ok else ["claude"])
 
         def index_session(s, backend):
             md, times = s.get("metadata") or {}, s.get("time") or {}
@@ -217,7 +235,22 @@ def world(monkeypatch, tmp_path):
             for s in data.agy:
                 index_session(s, "antigravity")
         store = make_meta_store(sessions=sessions, programs=list(programs.values()), tenures=tenures,
-                                silent_feeds=("opencode",) if opencode_unread else (), now=NOW / 1000, heartbeat_at=None)
+                                silent_feeds=tuple(silent), now=NOW / 1000, heartbeat_at=None)
+        # The keeper's typed durable truth and cutover gate every strict reader checks (company-facing): each fixture
+        # program is standard, and the tool-build test's program UUID resolves to Alpha's truth row.
+        from engine.meta import records as meta_records
+        from engine.prog import ProgRecords, ensure as prog_ensure
+        prog_ensure(store)
+        ProgRecords(store).mark_migrated(at=NOW / 1000)
+        ProgRecords(store).mark_engine_typed_migrated(at=NOW / 1000)
+        meta_records.ensure(store)
+        with store.write("meta") as tx:
+            for program in programs:
+                if program.startswith("[ap:") and program.endswith("]"):
+                    meta_records.put_program_truth(tx, {
+                        "handle": program, "core": program[4:-1],
+                        "root_id": PROGRAM_UUID if program == "[ap:AAAAAA]" else program,
+                        "kind": "full", "sensitivity_class": "standard", "updated_at": NOW / 1000})
         cards = [claude_card_of(s) for s in data.claude] if data.claude_ok else []
         host = MemoryAntigravity()
         for s in data.agy if data.agy_ok else ():
@@ -263,7 +296,17 @@ def world(monkeypatch, tmp_path):
         meta.store.db.backup(store.db)
         return Meta(store, meta.seats, feeds=meta.feeds, clock=meta.clock)
 
+    def room_open(cls, path=None):
+        """``Room.open`` as the NOW readers call it (``room_inventory`` and ``_program_execution``): one canonical
+        Room over this world's fixture store, so the live authority answers from its typed session cards, never a
+        second status reader. The fixture store is in memory; ``oc_meta.open_meta`` above reads the same facts."""
+        from engine.room import Room
+        meta = build_meta()
+        return Room.over(meta.store, meta=meta, seats=meta.seats, clock=meta.clock)
+
     import oc_meta
+    from engine.room import Room as EngineRoom
+    monkeypatch.setattr(EngineRoom, "open", classmethod(room_open))
     monkeypatch.setattr(oc_meta, "open_meta", open_meta)
     for twin in TWINS:
         monkeypatch.delenv(twin, raising=False)
@@ -424,8 +467,9 @@ def test_compact_records_use_owner_lines_without_expanding_detail(world):
 
 def test_backend_status_failure_preserves_observed_claude_busy(world):
     """Behavioral old-byte cut: OpenCode failure must not erase an observed busy Claude program."""
-    s = session("cc-fixture", "[ap:AAAAAA]-001 · PROGRAM · Alpha", NOW - HOUR)
-    window = N.Window([s], {s["id"]: "busy"}, False, ["OpenCode states UNKNOWN"], "database", [s])
+    s = session(CC_FIXTURE, "[ap:AAAAAA]-001 · PROGRAM · Alpha", NOW - HOUR, program="[ap:AAAAAA]")
+    window = N.Window([s], {s["id"]: "busy"}, False, ["OpenCode states UNKNOWN"], "database", [s],
+                      room=live(CC_FIXTURE))
     rows = N.program_rows(window, cards=Cards({"AAAAAA": card("done")}), now_ms=NOW)
     assert rows[0].group == "running", "Observed Claude busy activity was incorrectly classified as finished"
     assert len(rows[0].busy) == 1
@@ -451,7 +495,7 @@ def test_missing_sources_return_useful_qualified_partial_json(world, monkeypatch
     if missing in ("claude", "both"):
         world.claude_ok = False
     if missing == "inventory":
-        world.claude = [session("cc-fixture", "[ap:BBBBBB]-001 · PROGRAM · Beta", NOW - HOUR)]
+        world.claude = [session(CC_FIXTURE, "[ap:BBBBBB]-001 · PROGRAM · Beta", NOW - HOUR)]
         monkeypatch.setattr(N, "db_sessions", lambda *a: None)
     if missing == "busy row":
         world.status["ses_unreadable"] = "busy"
@@ -463,12 +507,16 @@ def test_missing_sources_return_useful_qualified_partial_json(world, monkeypatch
     assert any("UNKNOWN" in note for note in wire["notes"])
     source = "claude" if missing == "claude" else "opencode"
     assert wire["sourceStatus"][source] == "unavailable"
-    if missing == "all age":
-        # W5-B.6: only the all-age member metadata failed here; the live canonical tokens stay known and the note
-        # names the older sessions UNKNOWN. A wholly unread source is the blanked-lead case below.
-        assert any("older sessions UNKNOWN" in note for note in wire["notes"])
+    if missing in ("inventory", "all age"):
+        # Optional native metadata is unread, but the canonical Room feed is still readable: its known liveness
+        # survives, and the failure remains a sourceStatus/partial-metadata qualification, never an idle rewrite.
+        if missing == "all age":
+            assert any("older sessions UNKNOWN" in note for note in wire["notes"])
+        leads = {e["lead"]["sid"]: e["lead"]["status"] for e in wire["entries"] if e["lead"]}
+        assert leads["ses_current"] == "idle" and leads["ses_job"] == "busy"
     else:
-        assert all(e["lead"]["status"] in (None, "unknown") for e in wire["entries"] if e["lead"] and
+        # A canonical liveness outage (the fixture Room feed is unread for that source): its leads are UNKNOWN (None).
+        assert all(e["lead"]["status"] is None for e in wire["entries"] if e["lead"] and
                    ("claude" if e["lead"]["sid"].startswith("cc-") else "opencode") == source)
 
 
@@ -494,7 +542,7 @@ def test_unavailable_liveness_is_not_evidence_of_stuck_or_idle(world):
     world.cards = {"AAAAAA": card()}
     world.status_ok = False
     wire = N.snapshot_wire(build())
-    assert wire["status"] == "partial" and wire["entries"][0]["lead"]["status"] == "unknown"
+    assert wire["status"] == "partial" and wire["entries"][0]["lead"]["status"] is None
     assert wire["entries"][0]["reason"] == "no result yet", "Unknown liveness must not assert a stuck program"
 
 
@@ -524,18 +572,18 @@ def test_opencode_own_shell_never_overwrites_busy_or_changes_claude_background_w
     world.sessions = [session("ses_busy", "[ap:AAAAAA]-001 · PROGRAM · Alpha", NOW - HOUR, program="[ap:AAAAAA]", conductor_n=1, kind="conductor")]
     world.status = {"ses_busy": "busy"}
     world.shells = {"ses_busy": [{"id": "sh_busy"}]}
-    world.claude = [session("cc-wait", "[ap:BBBBBB]-001 · PROGRAM · Beta", NOW - HOUR, program="[ap:BBBBBB]", conductor_n=1, kind="conductor")]
-    world.claude_status = {"cc-wait": "bg-wait"}
+    world.claude = [session(CC_WAIT, "[ap:BBBBBB]-001 · PROGRAM · Beta", NOW - HOUR, program="[ap:BBBBBB]", conductor_n=1, kind="conductor")]
+    world.claude_status = {CC_WAIT: "bg-wait"}
     world.cards = {"AAAAAA": card(), "BBBBBB": card()}
     wire = N.snapshot_wire(build())
     assert {row["lead"]["sid"]: row["lead"]["status"] for row in wire["entries"]} == {
-        "ses_busy": "busy", "cc-wait": "bg-wait"}
+        "ses_busy": "busy", CC_WAIT: "bg-wait"}
     assert wire["counts"]["running"] == 2
 
 
-def test_unreadable_shell_registry_is_unknown_coverage_not_idle_live_or_stuck(world, monkeypatch):
+def test_unreadable_shell_registry_is_unknown_coverage_and_keeps_known_room_status(world, monkeypatch):
     import oc_client
-    world.sessions = [session("ses_wait", "[ap:AAAAAA]-189 · PROGRAM · Alpha", NOW - HOUR, program="[ap:AAAAAA]", conductor_n=189, kind="conductor")]
+    world.sessions = [session("ses_wait", "[ap:AAAAAA]-189 · PROGRAM · Alpha", NOW, program="[ap:AAAAAA]", conductor_n=189, kind="conductor")]
     world.cards = {"AAAAAA": card("running")}
 
     def unavailable():
@@ -545,11 +593,14 @@ def test_unreadable_shell_registry_is_unknown_coverage_not_idle_live_or_stuck(wo
     wire = N.snapshot_wire(snapshot)
     row = wire["entries"][0]
     assert wire["status"] == "partial" and wire["sourceStatus"]["opencode"] == "unavailable"
-    assert row["lead"]["status"] is None and row["busyCount"] == 0 and row["reason"] != "stuck"
-    assert row["detail"]["conductors"][-1]["status"] is None
+    # The shell registry is optional native metadata: the canonical Room card's idle status stays known and must
+    # survive, while the missing waits remain a coverage note (never bg-wait, idle-by-default or stuck).
+    assert row["lead"]["status"] == "idle" and row["group"] == "running"
+    assert row["busyCount"] == 0 and row["reason"] != "stuck"
+    assert row["detail"]["conductors"][-1]["status"] == "idle"
     text = "\n".join(N.render_now(snapshot))
     assert "shell registry unreadable" in text and "background waits UNKNOWN" in text
-    assert "C-189 UNKNOWN" in text and "C-189 idle" not in text and "bg-wait" not in text
+    assert "C-189 idle" in text and "bg-wait" not in text and "stuck" not in text
 
 
 def test_missing_history_is_per_conductor_data_and_retains_card(world):
@@ -1409,7 +1460,7 @@ def trimmed_history(world):
                      "EEEEEE": unit(NOW - 40 * DAY, 4, 4, "Epsilon"),
                      "HHHHHH": unit(NOW - 5 * DAY, 2, 0, "Eta, live but quiet")}
     world.roots = {"DDDDDD": {"title": "Delta: the whole root title", "kind": "quick", "archived": True, "ms": "250"}}
-    world.claude = [session("cc-11111111-2222-4333-8444-55555555a001", "worker seat", NOW - 20 * DAY + 5 * HOUR, program="[ap:GGGGGG]", kind="seat")]
+    world.claude = [session(CC_GAMMA_SEAT, "worker seat", NOW - 20 * DAY + 5 * HOUR, program="[ap:GGGGGG]", kind="seat")]
     world.claude[0]["time"]["created"] = NOW - 20 * DAY - HOUR
     return world
 
@@ -1440,11 +1491,11 @@ def test_trimmed_programs_keep_their_rows_and_real_names_in_any_window(world):
 
 def test_a_busy_or_resumed_program_is_never_marked_trimmed(world):
     trimmed_history(populated(world))
-    world.claude.append(session("cc-11111111-2222-4333-8444-55555555a002", "worker seat", NOW - HOUR, program="[ap:GGGGGG]", kind="seat"))
+    world.claude.append(session(CC_GAMMA_NEW, "worker seat", NOW - HOUR, program="[ap:GGGGGG]", kind="seat"))
     gamma = next(e for e in N.snapshot_wire(build(since="30d", all=True))["entries"] if e["handle"] == "[ap:GGGGGG]")
     assert gamma["markers"] == [] and gamma["title"] == "Gamma, the Conductor's title"
     world.claude.pop()
-    world.claude_status = {"cc-11111111-2222-4333-8444-55555555a001": "busy"}
+    world.claude_status = {CC_GAMMA_SEAT: "busy"}
     gamma = next(e for e in N.snapshot_wire(build(since="30d", all=True))["entries"] if e["handle"] == "[ap:GGGGGG]")
     assert gamma["group"] == "running" and gamma["markers"] == []
 
@@ -1673,7 +1724,7 @@ def test_a_tool_question_claims_one_tool_build_and_json_reports_it_beside_the_fa
     here), its receipt carrying the size and every choice, the JSON naming mode tools with the labelled fallback."""
     import oc_view_story as T
     populated(world)
-    program = "12345678-1234-1234-1234-123456789abc"
+    program = PROGRAM_UUID
     monkeypatch.setattr(R, "observe", REAL_OBSERVE)
     monkeypatch.setattr(C, "ROOT", tmp_path / "cache")
     monkeypatch.setattr(C, "SCRATCH", tmp_path / "scratch")
@@ -1682,12 +1733,33 @@ def test_a_tool_question_claims_one_tool_build_and_json_reports_it_beside_the_fa
     spawned = []
     monkeypatch.setattr(R, "spawn_owner", lambda cache, run, **kw: spawned.append(run["runId"]) or (
         os.getpid(), R.process_start(os.getpid())))
+    # The standing account lives in Boom's SQLite authority (the one owner), not a retired JSON cache entry.
+    from engine.prog import Boom, ProgRecords, ensure
+    from engine.store import Store
+    account = {"status": "ready", "text": "THE STANDING ACCOUNT.", "at": NOW / 1000 - 600,
+               "model": "claude-opus-5-5", "effort": "high", "seconds": 1, "usage": {}}
+    seeded_run = "f" * 32
+    with Store.open() as authority:
+        ensure(authority)
+        boom = Boom(authority)
+        boom.mark_migrated()
+        ProgRecords(authority).mark_migrated()
+        ProgRecords(authority).mark_engine_typed_migrated()
+        boom.register_program(program, "[ap:AAAAAA]")
+        boom.claim_run(program_uuid=program, program="[ap:AAAAAA]", account_key=C.account_key(program, None),
+                       is_standing=True, mode="summary", kind="full", config_model="claude-opus-5-5",
+                       config_effort="high", config_policy=C.POLICY, hint=None, run_id=seeded_run,
+                       detail={"mode": "summary", "hint": None, "fixture": True}, now=account["at"] - 1)
     store = C.Cache(program)
-    store.save_entry(C.account_key(program, None), {
-        "program": program, "mode": "summary", "hint": None,
-        "configuration": {"model": "claude-opus-5-5", "effort": "high", "policy": C.POLICY},
-        "account": {"status": "ready", "text": "THE STANDING ACCOUNT.", "at": NOW / 1000 - 600, "model": "claude-opus-5-5",
-                    "effort": "high", "seconds": 1, "usage": {}}})
+    body_path, body_sha = store.write_body_blob(seeded_run, account["text"])
+    with Store.open() as authority:
+        Boom(authority).publish_account(
+            seeded_run, body_path=body_path, body_sha256=body_sha, last_full_at=account["at"], delta_count=0,
+            published_model=account["model"], published_effort=account["effort"], published_policy=C.POLICY,
+            published_seconds=account["seconds"], coverage_status="complete",
+            account_detail_patch={"mode": "summary", "hint": None, "fixture": True,
+                                  "account_meta": {k: v for k, v in account.items() if k != "text"}},
+            now=account["at"] + 1)
     monkeypatch.setattr(sys, "stdin", io.StringIO(TOOL_Q + "\n"))
     code, _err, _seen, wire = tool_view(world, capsys, "AAAAAA", "--tools", "small", "--hint-file", "-")
     summary = wire["entries"][0]["detail"]["summary"]
@@ -1695,7 +1767,7 @@ def test_a_tool_question_claims_one_tool_build_and_json_reports_it_beside_the_fa
     assert summary["text"].startswith("Showing the standing account; the tool answer to this question is not ready yet.")
     assert "THE STANDING ACCOUNT." in summary["text"] and summary["cache"]["action"] == "fallback"
     assert summary["update"]["state"] == "launching" and summary["update"]["result"] is None
-    run = store.load_run(summary["update"]["runId"])
+    run = R._run_get(store, summary["update"]["runId"])
     assert spawned == [run["runId"]] and run["key"] == C.account_key(program, TOOL_Q, tools=True)
     assert (run["mode"], run["configuration"], run["tools"], run["hint"]) == (
         "tools", {"mode": "tools", "policy": C.POLICY}, C.tool_numbers("small"), TOOL_Q)
@@ -1733,19 +1805,19 @@ def test_kinds_are_the_cards_else_metas_never_a_title_stamp_or_root_heading_with
     # A fork is a forklift when it launched (a Conductor's launched_by names it, [ap:NO3P6I] §2.2), never by its title:
     # the plain-titled fork launched a quick program; the hinted one launched nothing.
     world.claude = [
-        session("cc-fork", "Manager-Session-300-b ▸ ⚡ quick fork worker · A job",
+        session(CC_FORK, "Manager-Session-300-b ▸ ⚡ quick fork worker · A job",
                 NOW - 2 * HOUR, quick=True, manager_session="300", kind="fork"),
-        session("cc-lift", "Manager-Session-300-b ▸ 🚜 forklift · A launch",
+        session(CC_LIFT, "Manager-Session-300-b ▸ 🚜 forklift · A launch",
                 NOW - 3 * HOUR, quick=True, manager_session="300", kind="fork"),
-        session("cc-launched", "[ap:LAUNCH]-001 · ⚡ Launched by the fork", NOW - HOUR, kind="conductor",
-                program="[ap:LAUNCH]", quick_program=True, launched_by="cc-fork"),
+        session(CC_LAUNCHED, "[ap:LAUNCH]-001 · ⚡ Launched by the fork", NOW - HOUR, kind="conductor",
+                program="[ap:LAUNCH]", quick_program=True, launched_by=CC_FORK),
     ]
     snapshot = build(all=True)
     entries = {e["handle"]: e for e in N.snapshot_wire(snapshot)["entries"]}
     assert {h: e["programKind"] for h, e in entries.items()} == {
         "[ap:STAMPS]": None, "[ap:LEGACY]": None, "[ap:CACHED]": None, "[ap:POLICY]": "full",
-        "[ap:LAUNCH]": None, "cc-fork": "forklift", "cc-lift": "quick worker",
+        "[ap:LAUNCH]": None, CC_FORK: "forklift", CC_LIFT: "quick worker",
     }
-    assert entries["cc-fork"]["kind"] == "job" and entries["cc-fork"]["agentCount"] is None
-    assert entries["cc-lift"]["firstAtEt"] == "2027-01-14 23:00 ET"
+    assert entries[CC_FORK]["kind"] == "job" and entries[CC_FORK]["agentCount"] is None
+    assert entries[CC_LIFT]["firstAtEt"] == "2027-01-14 23:00 ET"
     assert not world.records

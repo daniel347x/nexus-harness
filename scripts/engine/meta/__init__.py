@@ -2020,7 +2020,7 @@ class Meta:
     #   id=engine-meta@land_leg,
     #   slice_labels=opc-program-core,opc-engine,opc-room-api,
     #   kind=ast,
-    #   comment=Land through the existing CAS and reopened-episode fences in one meta transaction. Live typed_api requires validated non-empty execution and input ids before writes; explicit historical settlement instead proves a non-empty all-closed complete cohort or live frozen ancestry plus idle open sessions and records legacy_heading with episode_settled 1 (a missing legacy input remains SQL NULL).,
+    #   comment=Land through existing CAS and reopened-episode fences in one meta transaction. Live typed_api requires execution and input ids; historical settlement rejects statuses outside done or partial before I/O and proves an all-closed complete cohort or frozen ancestry with idle none/closed episodes, recording legacy_heading with episode_settled 1.,
     # ]
     def land_leg(self, socket: str, *, status: str, outcome: str,
                  result_execution_id: str | None = None, result_input_uuid: str | None = None,
@@ -2029,7 +2029,7 @@ class Meta:
                  allow_same_episode: bool = False, note_revision: str | None = None,
                  landing_source: str = "typed_api", settle_historical: bool = False,
                  confirm_frozen: bool = False) -> dict:
-        """Land a live attributed episode or positively verified historical one, retaining CAS and reopen fences."""
+        """Land an attributed episode or a done/partial historical settlement, retaining CAS and reopen fences."""
         from ..prog import ProgRecords  # noqa: F401 — the cutover gate lives on prog_meta; imported by the readers
         canonical = index.socket_handle(socket)
         if not canonical:
@@ -2041,6 +2041,8 @@ class Meta:
         if landing_source not in record_kinds.LANDING_SOURCES:
             raise ValueError(f"landing_source is one of {', '.join(record_kinds.LANDING_SOURCES)}, "
                              f"not {landing_source!r}")
+        if settle_historical and status not in ("done", "partial"):
+            raise ValueError(f"historical settlement requires status done or partial, not {status!r}")
         on = self._on_socket(canonical) if settle_historical else None
         frozen_verified = False
         frozen_cohort = None
@@ -2124,10 +2126,10 @@ class Meta:
     #   id=engine-meta@_historical_frozen,
     #   slice_labels=opc-program-core,
     #   kind=ast,
-    #   comment=Verify the explicit historical frozen gate with live Workflowy ancestry and fresh cards for every open indexed session; exact frozen tags plus idle turns and non-open episodes are positive evidence while unreadable sources supply none. Never reads closure_state as a substitute or writes Workflowy.,
+    #   comment=Verify historical frozen ancestry and fresh cards for every open indexed session; only idle turns with none or closed episodes are positive evidence. Unknown or unreadable episodes fail closed; never reads closure_state or writes Workflowy.,
     # ]
     def _historical_frozen(self, socket: str, on_sessions) -> bool:
-        """Live readback of frozen ancestry and every open session's idle, non-open episode; no writes."""
+        """Read frozen ancestry and every open session's idle none/closed episode; no writes."""
         async def read(wf):
             reply = json.loads(await wf.call("node", "ancestors", {
                 "node_handle": socket, "detail": "full", "metrics": False, "markers": False}))
@@ -2145,7 +2147,7 @@ class Meta:
                 card = _card(self._fresh_session(row["id"])) or {}
                 episode = card.get("episode") or {}
                 if ((card.get("turn") or {}).get("state") != "idle"
-                        or episode.get("state") is None or episode["state"] == "open"):
+                        or episode.get("state") not in ("none", "closed")):
                     return False
             return True
         except Exception:  # An unreadable source is not positive frozen/idle evidence.
@@ -2637,12 +2639,19 @@ class Meta:
         the card-derived lifecycle (including live A1 reclassification): starting/open/closed are resumable,
         ended is not; a missing row or card is unknown, and a row whose stored classification was never written
         derives it from its card exactly as ``Meta._program_view`` reads it, never a second authority.
-        No source I/O occurs here."""
+        No source I/O occurs here; pending and supplied rows are looked up in O(len(ids))."""
         ids = [s for s in dict.fromkeys(sessions) if s]
         covered = rows_complete or (rows is not None and all(s in rows for s in ids))
         known = {} if covered else ({r["id"]: r for r in index.sessions(self.store, ids=ids)} if ids else {})
-        known.update({k: v for k, v in (getattr(self, "_pending", None) or {}).items() if k in ids})
-        known.update({k: v for k, v in (rows or {}).items() if k in ids})
+        pending = getattr(self, "_pending", None)
+        if pending:
+            for k in ids:
+                if k in pending:
+                    known[k] = pending[k]
+        if rows:
+            for k in ids:
+                if k in rows:
+                    known[k] = rows[k]
         if silent is None:
             silent = getattr(self, "_silent_now", None)
         if silent is None:
@@ -3471,12 +3480,12 @@ class Meta:
     #   id=engine-meta@_session_view,
     #   slice_labels=opc-program-core,opc-engine,opc-room-api,
     #   kind=ast,
-    #   comment=Project indexed and cold-read rows into canonical SessionView with birth class, accounting owner, assessment, card phase, primary-role tenure identity, all seven typed meta_sessions columns, source-owned native_session_id (independent of display card), and W5-B.6 lightweight agent, model, archived and forgotten display facts; reuse grouped legs, closes and tenures so a listing never reconstructs each session separately.,
+    #   comment=Project indexed and cold-read rows into canonical SessionView with birth class, accounting owner, assessment, card phase, primary-role tenure identity, all seven typed meta_sessions columns, source-owned native_session_id (independent of display card), typed stored model/provider/agent, and W5-B.6 archived and forgotten display facts; reuse grouped legs, closes and tenures so a listing never reconstructs each session separately.,
     # ]
     def _session_view(self, row: dict, holds: str | None, coverage: dict, tenures: dict | None = None, *,
                       legs: dict | None = None, closes: dict | None = None,
                       primary_tenures: Mapping[str, dict] | None = None, catalog=None) -> SessionView:
-        """One indexed (or cold-read) row with birth attribution and its orthogonal assessment.
+        """One indexed or cold-read row with typed model/provider/agent, birth attribution and assessment.
         ``tenures`` ({program: its tenures}): a batch's cache,
         so its Conductor number reads each program's tenures once (``sessions``). ``legs`` ({socket: its leg}) and
         ``closes`` ({session id: its close rows}): the same batch's one grouped read of each, so a listing never asks
@@ -3485,6 +3494,7 @@ class Meta:
         is terminal evidence from History itself, independent of the live backend's current availability. P3b projects
         the card's generation, account, manager_session, display, prompt_drift and (deep-copied) context beside it.
         Native conversation identity comes from this indexed or fresh row's source-owned facts."""
+        from .views import session_model
         catalog = session_kinds.catalog() if catalog is None else catalog
         facts = row.get("facts") or {}
         evidence = {"history": coverage.get("history")} if row.get("history") == "pruned" else coverage
@@ -3552,6 +3562,9 @@ class Meta:
             observed_at=row.get("updated_at"), now=self.clock())
         assessment = close_state.project_assessment(
             assessment, closes.get(row["id"], []) if closes is not None else self.close_rows(row["id"]))
+        model = session_model(facts.get("model") or (display or {}).get("actual_model") or labels.get("model"))
+        raw_agent = facts.get("agent") or labels.get("agent")
+        agent = raw_agent if isinstance(raw_agent, str) and raw_agent else None
         return SessionView(row["id"], row.get("backend") or "?", row.get("place") or "UNPLACED", row.get("role"),
                            program, row.get("conductor"), rules.started_by(facts, row.get("launched_by")),
                            socket,
@@ -3578,11 +3591,10 @@ class Meta:
                            job_root_ap=row.get("job_root_ap"), worktree_path=row.get("worktree_path"),
                            repo_root=row.get("repo_root"), seat_role_id=row.get("seat_role_id"),
                            record_dock_uuid=row.get("record_dock_uuid"),
-                            assignment_purpose=row.get("assignment_purpose"),
-                            agent=facts.get("agent") or labels.get("agent"),
-                            model=facts.get("model") or (display or {}).get("actual_model") or labels.get("model"),
-                            archived=bool(row.get("archived") or facts.get("archived")),
-                            forgotten=bool(facts.get("forgotten") or shown.get("forgotten")))
+                           assignment_purpose=row.get("assignment_purpose"),
+                           model=model, provider=model["provider"] if model else None, agent=agent,
+                           archived=bool(row.get("archived") or facts.get("archived")),
+                           forgotten=bool(facts.get("forgotten") or shown.get("forgotten")))
 
     # @beacon[
     #   id=engine-meta@_typed_program_authority,

@@ -31,8 +31,11 @@ elif _opc_mode="$(/bin/bash "$_BOUND_SCRIPTS/source_entry.sh" --read-mode 2>/dev
   [ "$_opc_mode" = "published" ] || exec /bin/bash "$_BOUND_SCRIPTS/source_entry.sh" "$OPC_PRELUDE_SCRIPT" -- "$@"
 fi
 # Contract C v2: --receipt-file PATH is a launcher-level transport flag, never a producer argument.
-# Extract it here (after the shared prelude, so a source_entry.sh re-exec still sees it), export
-# OC_RECEIPT_FILE for ordinary emit_receipt callers, and forward the rest of the line unchanged.
+# Extract it here (after the shared prelude, so a source_entry.sh re-exec still sees it), pair
+# OC_RECEIPT_FILE with this process as OC_RECEIPT_PID=$$ for ordinary emit_receipt callers, and forward
+# the rest of the line unchanged. Without the flag both variables are unset: an inherited launcher
+# destination never leaks into a child command, and emit_receipt ignores a destination paired with
+# another process's PID.
 _oc_receipt_file=""
 _oc_kept=()
 while [ "$#" -gt 0 ]; do
@@ -49,6 +52,10 @@ while [ "$#" -gt 0 ]; do
   esac
 done
 set -- ${_oc_kept[@]+"${_oc_kept[@]}"}
-if [ -n "$_oc_receipt_file" ]; then export OC_RECEIPT_FILE="$_oc_receipt_file"; fi
+if [ -n "$_oc_receipt_file" ]; then
+  export OC_RECEIPT_FILE="$_oc_receipt_file" OC_RECEIPT_PID="$$"
+else
+  unset OC_RECEIPT_FILE OC_RECEIPT_PID
+fi
 source "$_BOUND_SCRIPTS/_oc_wsl_env.sh"
 exec "$PY" -X utf8 "$_BOUND_SCRIPTS/oc_seat.py" "$@"

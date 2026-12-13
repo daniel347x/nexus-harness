@@ -23,7 +23,8 @@ import sys
 from oc_allocator import MIN_SEAT_HOURS, RULES, model_family, AGENTS_DIR, _is_num
 from oc_allocator_compile import LANGUAGE, SeatCatalog, care_value, state_dir, compile_programs, compile_from_room
 from allocator_windows import has_paced_line
-from engine.alloc.models import Cap, Lookback, PriceCell, cap_limit_amount, parse_cap
+from engine.alloc.models import PriceCell, cap_limit_amount, parse_cap
+from allocator_stability.frozen import canonical, load as load_json
 
 
 PRIORS = {
@@ -75,31 +76,9 @@ def _figure(value, label):
 
 
 def _canonical(value):
-    """Canonical text for hashes and ordering; typed codecs and tuple keys render deterministically."""
-    return json.dumps(_jsonable(value), ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False)
+    """Canonical text for hashes and ordering through the replay codec, which owns typed keys and values."""
+    return canonical(value)
 
-
-_TUPLE_KEY = "\u0000tuple\u0000"
-
-
-def _json_key(key):
-    if isinstance(key, str):
-        return key
-    if isinstance(key, tuple):
-        return _TUPLE_KEY + json.dumps(list(key), ensure_ascii=False, separators=(",", ":"))
-    return str(key)
-
-
-def _jsonable(value):
-    if isinstance(value, dict):
-        return {_json_key(key): _jsonable(item) for key, item in value.items()}
-    if isinstance(value, (list, tuple)):
-        return [_jsonable(item) for item in value]
-    if isinstance(value, Cap):
-        return {"kind": value.kind, "value": value.value, "unit": value.unit}
-    if isinstance(value, Lookback):
-        return {"duration_seconds": value.duration_seconds}
-    return value
 
 
 def _role(value):
@@ -263,12 +242,10 @@ def _profile_basis(window, now=None):
 
 
 def _multiplier(program, window, context):
-    # Typed ``(program, account)`` joins first; a pre-P5 caller may still carry the text form.
+    # Context multipliers are keyed by the typed ``(program, account)`` join.
     key = (program.get('key', program.get('program')), window['account'])
     multipliers = context.get("multipliers") or {}
     value = multipliers.get(key)
-    if value is None:
-        value = multipliers.get(f"{key[0]}|{key[1]}")
     if value is None:
         value = (program.get("multiplier") or {}).get(window["account"])
     if value is None:
@@ -1488,7 +1465,7 @@ def _saved_look():
         raise ValueError(missing)
     path = Path(rows[0]["path"])
     try:
-        look = json.loads(path.read_text(encoding="utf-8"))
+        look = load_json(path)
         context = look["evaluator_context"]
     except (OSError, ValueError, KeyError) as error:
         raise ValueError(missing) from error
@@ -1528,7 +1505,7 @@ def main(argv=None):
     try:
         look, path = None, None
         if args.context:
-            context = json.loads(Path(args.context).read_text(encoding="utf-8"))
+            context = load_json(args.context)
         else:
             context, look, path = _saved_look()
         context.update(runs=args.runs, seed=args.seed)
@@ -1539,7 +1516,7 @@ def main(argv=None):
             context["program"] = program
         plan, plan_label = None, None
         if args.plan:
-            plan = json.loads(Path(args.plan).read_text(encoding="utf-8"))
+            plan = load_json(args.plan)
         elif look:
             from oc_allocator_cockpit import _find_program, _plan, _problem, _program_index, _when
             allocation = look.get("allocation") or {}

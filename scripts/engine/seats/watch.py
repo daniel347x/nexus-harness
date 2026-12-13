@@ -229,24 +229,28 @@ def findings(store, prefix: str) -> dict[str, dict]:
 #   id=engine-watch@record_finding,
 #   slice_labels=opc-engine,opc-watch-items,
 #   kind=ast,
-#   comment=The watch owner records or removes its intake memory in a seats transaction, filling the typed seats_findings mirror (finding_kind, subject_kind, subject_ref, detail_key, updated_at) through the shared 5-branch injective key split on every write. Meta supplies observations but never writes the role's table; the existing timestamps, keys and housekeeping behavior stay unchanged.,
+#   comment=Record or remove one finding or a batch dict in one seats transaction, filling the typed mirror through the shared injective key split. Meta supplies observations but never writes the role table; timestamps and housekeeping semantics stay unchanged.,
 # ]
-def record_finding(store, key: str, body: dict | None, *, at: float) -> None:
-    """Keep the producer's existing intake record under the watch owner, with its original timestamp semantics."""
+def record_finding(store, key: str | dict[str, dict | None], body: dict | None = None, *, at: float) -> None:
+    """Keep one or a batch of intake records under the watch owner with the original timestamp semantics."""
+    updates = list(key.items()) if isinstance(key, dict) else [(key, body)]
+    if not updates:
+        return
     queue.ensure(store)
     with store.write("seats") as tx:
-        if body:
-            body = {**body, "at": at}
-            finding_kind, subject_kind, subject_ref, detail_key = queue._split_finding_key(key)
-            tx.execute("INSERT INTO seats_findings(role, key, finding_kind, subject_kind, subject_ref, detail_key, "
-                       "body, updated_at) VALUES (?,?,?,?,?,?,?,?) ON CONFLICT(role, key) DO UPDATE SET "
-                       "finding_kind=excluded.finding_kind, subject_kind=excluded.subject_kind, "
-                       "subject_ref=excluded.subject_ref, detail_key=excluded.detail_key, body=excluded.body, "
-                       "updated_at=excluded.updated_at",
-                       (ROLE, key, finding_kind, subject_kind, subject_ref, detail_key,
-                        json.dumps(body, sort_keys=True), float(at)))
-        else:
-            tx.execute("DELETE FROM seats_findings WHERE role=? AND key=?", (ROLE, key))
+        for item_key, item_body in updates:
+            if item_body:
+                payload = {**item_body, "at": at}
+                finding_kind, subject_kind, subject_ref, detail_key = queue._split_finding_key(item_key)
+                tx.execute("INSERT INTO seats_findings(role, key, finding_kind, subject_kind, subject_ref, detail_key, "
+                           "body, updated_at) VALUES (?,?,?,?,?,?,?,?) ON CONFLICT(role, key) DO UPDATE SET "
+                           "finding_kind=excluded.finding_kind, subject_kind=excluded.subject_kind, "
+                           "subject_ref=excluded.subject_ref, detail_key=excluded.detail_key, body=excluded.body, "
+                           "updated_at=excluded.updated_at",
+                           (ROLE, item_key, finding_kind, subject_kind, subject_ref, detail_key,
+                            json.dumps(payload, sort_keys=True), float(at)))
+            else:
+                tx.execute("DELETE FROM seats_findings WHERE role=? AND key=?", (ROLE, item_key))
 
 
 def intake_cursor(store) -> dict:

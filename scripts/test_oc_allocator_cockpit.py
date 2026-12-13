@@ -724,6 +724,7 @@ def test_a4_every_word_neighbor_equals_one_fresh_adapt(monkeypatch, tripped):
 
 
 def test_a4_lines_what_if_keeps_recorded_block(home, monkeypatch, look, capsys):
+    from allocator_stability.frozen import canonical, loads
     f, problem, _ = a4_recorded_problem()
     key = problem["programs"][0]["key"]
     record = saved_record(home, look)
@@ -744,13 +745,28 @@ def test_a4_lines_what_if_keeps_recorded_block(home, monkeypatch, look, capsys):
     forbid_commands(monkeypatch)
     before = snapshot(home)
     assert module().main(["what-if", key, "lines=1"]) == 0
-    expected = json.loads(json.dumps(__import__("oc_allocator_loop")._jsonable(problem)))
+    expected = loads(canonical(problem))
     expected["programs"][0]["hold_lines"] = 1
     expected["programs"][0].setdefault("rule", {})["lines"] = 1
     assert seen["problem"] == expected
-    assert seen["problem"]["programs"][0]["demand"] == json.loads(json.dumps(
-        __import__("oc_allocator_loop")._jsonable(problem["programs"][0]["demand"])))
+    assert seen["problem"]["programs"][0]["demand"] == loads(canonical(problem["programs"][0]["demand"]))
     assert snapshot(home) == before
+
+
+def test_registered_problem_and_look_restore_typed_keys(home):
+    from allocator_stability.frozen import dump
+    problem = {"programs": [{"key": "[ap:VIEW]", "prices": {
+        ("gpt-6.1-sol@xhigh", "implementers"): {"chatgpt:personal/week": {"mean": 2}}}}]}
+    record = {"look_id": "look:typed", "problem": problem,
+              "evaluator_context": {"multipliers": {("[ap:VIEW]", "chatgpt:personal"): 1.25}}}
+    path = home / "looks" / "typed.json"
+    dump(path, record)
+    notes = []
+    assert module()._read_json(path, notes) == record and notes == []
+    artifact = home / "typed-problem.json"
+    dump(artifact, problem)
+    register_artifact(artifact, "look:typed", kind="problem_input")
+    assert module()._problem(record, path) == problem
 
 
 @pytest.mark.parametrize("have_statements", [True, False])

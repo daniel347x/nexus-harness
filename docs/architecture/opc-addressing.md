@@ -131,13 +131,13 @@ flowchart TD
         M_PROG["Meta.program / Meta.socket / Meta.session (*, fresh=False, index_only=False)<br/>H02 dynamic TOML roles (stdlib tomllib, zero Seats import);<br/>fresh=True overlays native reads on indexed rows; index_only=True is strict SQLite-only;<br/>durable meta_program_truth overlays the program row, meta_leg_landings the leg"]
         M_ACT["rules.acting_conductor -> rules.conductor_now<br/>LIVE / NOT_LIVE / SEALED / NO_ROW / UNKNOWN<br/>(deferred P6 current_conductor shims have zero production callers)"]
         M_ST["card/1 session_card.phase -> rules.session_state<br/>closed is resumable (never running), ended is not, silent or missing card is UNKNOWN"]
-        M_ROOM["Room (scripts/engine/room.py) via oc_meta.open_room / room_holder<br/>paged sessions / program / socket / tenures / holder / session<br/>+ policy(P) over prog_records(program_config), program_sensitivity over meta_program_truth,<br/>leg over meta_leg_landings, and active_conductor_blocker(P, caller);<br/>uniform typed coverage, as_of, stale reasons & one-way Room.turns -> oc_claude_view.conversation"]
+        M_ROOM["Room (scripts/engine/room.py) via oc_meta.open_room / room_holder<br/>paged sessions(provider=, prefix=) with typed model/provider/agent<br/>program / socket / tenures / holder / session<br/>+ policy(P) over prog_records(program_config), program_sensitivity over meta_program_truth,<br/>leg over meta_leg_landings, and active_conductor_blocker(P, caller);<br/>uniform typed coverage, as_of, stale reasons & one-way Room.turns (+tool_states) -> conversation"]
     end
 
     subgraph READERS["Room-Backed CLI & Host Readers (P1–P4; Native Supplements by Exact SID)"]
         HOST["P1 Host & Fork Currency:<br/>observer_recovery.resolve_current_conductor (cold stdlib off-loop) · ConductorNotices.prepare<br/>oc_seat (conductor_of, start_conductor_fork, return forks) · oc_manager_fork · oc_meta.compare"]
-        VN["P2 Engagement, NOW, Running & Preflight:<br/>oc_engage (conductor_card, build_card) · oc_view_now (window_inventory, program_sessions, agy_inventory)<br/>oc_running.collect_running + verify_running_roots (Room + qualified watch/shell overlay)<br/>oc_preflight (Room.active_conductor_blocker) · oc_doorbells.render"]
-        P3["P3 Boom, Peek, Search & Telemetry Selection:<br/>oc_meta (members, on_sockets) · oc_peek.select_sessions · oc_search.of_program<br/>oc_telemetry.Inventory · oc_view_run._members_now · oc_view_sources._liveness<br/>(lossless copies stay on oc_claude_view.conversation — never recursive into Room)"]
+        VN["P2 Engagement, NOW, Running & Preflight:<br/>oc_engage · oc_view_now · oc_preflight · oc_doorbells<br/>NOW preserves known Room status across optional metadata failures; Room unknown projects as null<br/>oc_running.collect_running: fully paged Room.sessions(running=True)<br/>incomplete pages or cyclic cursors remain UNKNOWN<br/>typed model/provider/agent/account; exact Room parents for ownership only<br/>switchboard admission._running shares the Room-only running envelope"]
+        P3["P3 Boom, Peek, Search & Telemetry Selection:<br/>oc_meta · oc_peek --sid (Room.session + literal-prefix Room.sessions)<br/>oc_search · oc_telemetry · oc_view_run · oc_view_sources<br/>stallwatch/wake.sh: Room.sessions(provider=openai) + Room.turns(tool_states)<br/>(rich peek copies stay on oc_claude_view.conversation — never recursive into Room)"]
         P4["P4 Seal, Freeze, Launch, Turn, Standing, Managers, Sessions, Optimizer & Relay:<br/>oc_seal.quiescence · oc_freeze.live_sessions (Room + assessment only; zero private 3-runtime calls) · oc_launch.self_resume_predecessor (5c6a11a8 intact)<br/>seat_turn._room_turn/read_state (TurnEnd untouched) · oc_standing.read_session · oc_strands.busy_sessions<br/>oc_managers (read_conversations, caller_identity; read_standing stays on W1-C Seats.health)<br/>oc_sessions · oc_optimizer.program_facts/_records (Room.policy) · oc_relay (find_session + Neon multi-candidate receipts)"]
     end
 
@@ -185,7 +185,7 @@ never recursive); unreadable copies produce `copy_unavailable`, not an empty
 transcript, and full bodies require `--body`. Lossless complete-copy readers
 (`oc_view.history`, `oc_view_reports.report_messages`, `oc_view_story._native_messages`,
 `oc_view_answer.read_conversation`, `oc_view_now.newest_messages`, `oc_peek.run`,
-`oc_search.messages`/`claude_rows`), `Rooms.reading`, `oc_running_accounts.build_running_json`,
+`oc_search.messages`/`claude_rows`), `Rooms.reading`,
 `oc_managers.read_standing` (W1-C single `Seats.health` evaluator), `oc_posture`'s
 H2.6 Neon quota meter, `oc_launch.earlier_conductor`'s `5c6a11a8` no-input-death
 predicates, and specialized maintenance owners (`oc_seal_status.sealed_now`,

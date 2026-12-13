@@ -192,7 +192,7 @@ flowchart LR
   L -->|"admit handover"| A
   A --> DB[("meta_session_closes · PK session_id,generation")]
   A -->|"Door injected: within per-runtime cap"| D["Door.close_session / retire_session"]
-  C --> DB
+   C -->|"host_unreachable alone blocks its runtime<br/>per-session witness_missing never poisons siblings"| DB
   C --> P["session_card.assess / may_close · pure policy"]
   C --> I["Meta close intake → seats/watch.reconcile"]
   C -->|"queued admitted; injected futures"| D
@@ -200,7 +200,7 @@ flowchart LR
   H --> T["close_task.start / terminal / release_tick<br/>fresh gate at each signal"]
   T --> W["Syncer.release_session_watches · direct 50 ms retirement"]
   T --> N["natural exit: census, drain, lock cleanup, release"]
-  T -.->|"card/1 release and release.previous"| C
+   T -.->|"card/1 release and release.previous<br/>missing exact-generation witness becomes release_stuck at 300 s"| C
   D -->|"handover only"| O["OpenCode shell DELETE + busy wake interrupt"]
   DB -.-> Q["Room.closes / session / health · read-only"]
   Q -.-> RA["oc_managers.reaping_health → server._reaping_status → paintReaping<br/>numeric/boolean projection; non-green on any fault"]
@@ -230,13 +230,20 @@ Claude session whose only blocker is the one structured `ReasonObj`
 per pass), taking no termination slot, and never through a colon-string equality. At 60
 seconds a wedged teardown becomes `close_stuck` and
 frees its slot; outstanding release after 300 seconds becomes `release_stuck`.
-Release completes only after witnessed absence, an empty checklist and a
-witnessed `released_at`. Witness `watches` is normalized to stored `syncer_watch`.
+Release completes after witnessed absence, an empty checklist and a witnessed
+`released_at`. The pre-W1-G exception requires a current exact-generation card,
+`process.state == 'absent'`, explicit `absence_proved is True`, integer zero
+`unreleased_generations`, no close state beyond `none`, no termination start and
+`finished_by` absent or `already_absent`; only that legacy cohort settles without
+a release object. Missing current or older-generation witnesses become
+`release_stuck:witness_missing` at 300 seconds; unchanged stuck readings do not
+bump their version. Only `host_unreachable` blocks sibling dispatch or degrades
+host-wide durability. Witness `watches` is normalized to stored `syncer_watch`.
 The Claude and Neon card writers publish the optional generation release
 checklist, including `previous` generations, through the existing Catalog and
 Meta card adapters. Close identity and preemption evidence survive card
 construction too. Historical cards without that evidence remain readable;
-absence alone never fabricates an empty checklist or a release time.
+absence alone, without the complete legacy proof above, never fabricates release.
 The Catalog's internal derivation stamp is 4 (the public format is still
 `card/1`), so pre-activation Claude cards restage through the existing bounded
 background runner. Neon's existing 64-row warm-list slices mark only gone

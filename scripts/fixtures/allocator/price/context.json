@@ -43,5 +43,5 @@
     {"id": "chatgpt:main/weekly", "account": "chatgpt:main", "pool": "chatgpt", "kind": "weekly", "scope": "account", "unit": "points", "limit": 10000, "used": 10, "resets_at": 1795022800, "seconds": 604800, "basis": "measured"},
     {"id": "claude:main/weekly", "account": "claude:main", "pool": "claude", "kind": "weekly", "scope": "account", "unit": "points", "limit": 10000, "used": 10, "resets_at": 1795022800, "seconds": 604800, "basis": "measured"}
   ],
-  "multipliers": {"[ap:P]|chatgpt:main": 1.0, "[ap:P]|claude:main": 1.0}
+  "multipliers": {"\u0000tuple\u0000[\"[ap:P]\",\"chatgpt:main\"]": 1.0, "\u0000tuple\u0000[\"[ap:P]\",\"claude:main\"]": 1.0}
 }

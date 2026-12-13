@@ -17,7 +17,6 @@ from dataclasses import dataclass
 import hashlib
 import os
 from pathlib import Path
-import re
 import tomllib
 from types import MappingProxyType
 from typing import Any
@@ -474,11 +473,14 @@ def agent_body_text(name: str, *, runtime: str = "opencode", source_override: Pa
 #   id=agent-catalog@render_opencode_agent_md,
 #   slice_labels=opc-agents-prompts,opc-basic,opc-claude-seats,
 #   kind=ast,
-#   comment=Render one OpenCode agent's Markdown in memory under the managed header with strict declarative prompt composition and zero leaked slot or legacy markers; preserve D6 exclusion and catalog-owned description, mode, model and permissions without a file scraper.,
+#   comment=Render one OpenCode agent's Markdown in memory under the managed header with strict declarative prompt composition and zero leaked slot or legacy markers through the one prompt_composer.LEAK_RE; preserve D6 exclusion and catalog-owned description, mode, model and permissions without a file scraper.,
 # ]
 def render_opencode_agent_md(name: str, *, source_override: Path | None = None, path: Path | None = None,
                              models_path: Path | None = None) -> bytes:
-    """Render one OpenCode agent file in memory; D6-excluded agents raise instead of being staged."""
+    """Render one OpenCode agent file in memory; D6-excluded agents raise instead of being staged.
+
+    The marker test is prompt_composer.LEAK_RE, the one owner shared with the composer.
+    """
     state = _load_state(path, models_path)
     spec = state.agents.get(name)
     if spec is None:
@@ -499,7 +501,7 @@ def render_opencode_agent_md(name: str, *, source_override: Path | None = None, 
     lines.append("---\n")
     body, _, _ = agent_body_text(name, runtime="opencode", source_override=source_override, path=path,
                                  models_path=models_path)
-    if re.search(r"<!--\s*(?:@(?:slot|end):|/?opencode-only|worker-only)", body, re.IGNORECASE):
+    if prompt_composer.LEAK_RE.search(body):
         raise InvalidAgentCatalogError(f"{name}: rendered body contains a slot or legacy prompt marker")
     return "".join(lines + [body]).encode("utf-8")
 

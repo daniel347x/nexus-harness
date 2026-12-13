@@ -120,6 +120,7 @@ from oc_common import (
 )
 from engine.room import Room
 import agent_catalog
+import model_catalog
 import oc_backend
 import oc_claude
 import oc_managers
@@ -405,9 +406,6 @@ _VIEW_SETTINGS = {"roles", "read", "view", "entries", "note", "load", "how"}
 _PARCEL_KEYS = {"handle", "group", "dock", "node", "subtree", "tags", "symbols", "root", "ref", "kind", "descend"}
 
 
-VARIANTS = ("low", "medium", "high", "xhigh", "max")   # OpenCode thinking levels (Manager-Session-089-a)
-
-
 def agent_file_variant(agent: str) -> tuple[bool, str | None]:
     """(registered in config/agents.toml?, its thinking level or None). The catalog entry is the registered identity
     (CAST [ap:DDXU5A])."""
@@ -511,7 +509,7 @@ def claude_route(agent: str) -> tuple[str, str]:
 #   id=oc-preflight@thinking_level_check,
 #   slice_labels=opc-claude-seats,opc-agents-prompts,
 #   kind=ast,
-#   comment=Validate each cast or seat level on its existing backend against its config/agents.toml entry (agent_file_variant, local five-item VARIANTS) or the catalog's host-only native quick projection; native aliases inherit their registered effort when no level is supplied and explicit model or variant levels must still match that alias.,
+#   comment=Validate each cast or seat level on its existing backend against its config/agents.toml entry (agent_file_variant, the model catalog's canonical efforts) or the catalog's host-only native quick projection; native aliases inherit their registered effort when no level is supplied and explicit model or variant levels must still match that alias.,
 # ]
 def thinking_level_check(r, label: str, agent: str, variant: str, *, seat: bool, model: str = "") -> None:
     """One cast/seat row's thinking level against its config/agents.toml entry or a registered host-only native quick
@@ -522,7 +520,8 @@ def thinking_level_check(r, label: str, agent: str, variant: str, *, seat: bool,
     Claude launch. A registered host-only native quick alias (e.g. quick-neon-xhigh) requires no separate agent entry:
     it is recorded in r.antigravity (so the Antigravity host capability is checked) and its model and level are
     validated through oc_backend.agy_launch_choice against the alias's registered pair, inheriting its effort when no
-    level is named."""
+    level is named. Accepted levels are model_catalog.canonical_efforts(), never a local tuple."""
+    levels = model_catalog.canonical_efforts()
     try:
         native = oc_backend.native_quick_worker(agent)
     except (OSError, ValueError, TypeError, AttributeError) as e:
@@ -542,8 +541,8 @@ def thinking_level_check(r, label: str, agent: str, variant: str, *, seat: bool,
             r.bad(f"{label} native quick backend", f"{agent} declares unsupported native backend {backend!r}")
             return
         r.antigravity.append(label)
-        if variant and variant not in VARIANTS:
-            r.bad(f"{label} thinking level", f"'{variant}' is not one of {'|'.join(VARIANTS)}")
+        if variant and variant not in levels:
+            r.bad(f"{label} thinking level", f"'{variant}' is not one of {'|'.join(levels)}")
             return
         target_model = (model or "").strip() or f"{backend}/{reg_model}"
         try:
@@ -562,8 +561,8 @@ def thinking_level_check(r, label: str, agent: str, variant: str, *, seat: bool,
     if not exists:
         r.bad(f"{label} agent", f"{agent} is not a registered agent in config/agents.toml (CAST [ap:DDXU5A])")
         return
-    if variant and variant not in VARIANTS:
-        r.bad(f"{label} thinking level", f"'{variant}' is not one of {'|'.join(VARIANTS)}")
+    if variant and variant not in levels:
+        r.bad(f"{label} thinking level", f"'{variant}' is not one of {'|'.join(levels)}")
         return
     route, why = claude_route(agent)
     if route == "error":

@@ -36,13 +36,14 @@ def capped_look():
     prices = f["prices"]["programs"]["[ap:EXAMPLE]"]
     prices.update(backlog_line_hours=100, overhead_seat_hours_per_hour={"conductor": 1})
     prices["prices"] = {
-        "gpt-6.1-sol@xhigh|implementers": {"chatgpt:personal/weekly": {
+        ("gpt-6.1-sol@xhigh", "implementers"): {"chatgpt:personal/weekly": {
             "mean": .001, "p90": .001, "label": "measured"}},
-        **{f"{seat}|conductor": {f"{pool}:main/weekly": {
+        **{(seat, "conductor"): {f"{pool}:main/weekly": {
             "mean": .001, "p90": .001, "label": "measured"}}
            for seat, pool in ((SPEC["kimi"], "kimi"), (SPEC["opus"], "claude"))}}
     f["programs"]["programs"], f["prices"]["programs"] = [], {}
     state = loop.initial_state()
+    state["spend_cursor"] = {"at": None, "started_at": None, "seen": {}}
     for i in range(SPEC["programs"]):
         key = f"[ap:CAP{i}]"
         p = copy.deepcopy(template)
@@ -57,6 +58,10 @@ def capped_look():
                       "conductor": loop.clean_seat(conductor)},
             "role_seats": {}, "logins": {"chatgpt": "personal", "claude": "main"},
             "audit_level": "standard", "since": now - (60 if i < 4 else 86400)}
+    # A saved "running" is not evidence: this look observes one session per program. The
+    # sessions carry no pool, so they make the programs live without booking a cap seat.
+    f["running"]["sessions"] = [{"sid": f"ses_{key.strip('[]').lower()}", "program": key}
+                                for key in (row["key"] for row in f["programs"]["programs"])]
     return f, state
 
 
@@ -103,19 +108,22 @@ def test_capped24_swap_waits_for_departure(tmp_path, monkeypatch, solver):
     assert seats(first)[0] == SPEC["opus"]
     assert seats(first).count(SPEC["kimi"]) == 3
     assert seats(first)[4:] == [SPEC["opus"]] * 2
+    f["now"] += 900   # one committed look per instant; the next observation is a later look
     # A delivered allocation is not evidence that the old session has ended.
     state["programs"]["[ap:CAP0]"]["seats"]["conductor"] = {
         "agent": "opus55-xhigh", "seat": SPEC["opus"]}
-    f["running"]["sessions"] = [{
-        "sid": "departing conductor", "program": "[ap:CAP0]", "pool": "kimi:main",
-        "seat_role": "conductor", "agent": "kimi31-max",
-        "model": {"id": "kimi-k3.1-pro", "variant": "max"}}]
+    f["running"]["sessions"] = [
+        s for s in f["running"]["sessions"] if s["program"] != "[ap:CAP0]"] + [{
+            "sid": "departing conductor", "program": "[ap:CAP0]", "pool": "kimi:main",
+            "seat_role": "conductor", "agent": "kimi31-max",
+            "model": {"id": "kimi-k3.1-pro", "variant": "max"}}]
     overlap, _, _ = run(f, state, tmp_path / "handoff pending", monkeypatch, solver)
     assert seats(overlap).count(SPEC["kimi"]) == 3
     # The next observation confirms that the departing program finished.
     f["programs"]["programs"].pop(0)
     state["programs"].pop("[ap:CAP0]")
-    f["running"]["sessions"] = []
+    f["running"]["sessions"] = [s for s in f["running"]["sessions"]
+                                if s["program"] != "[ap:CAP0]"]
     f["now"] += 900
     after, _, _ = run(f, state, tmp_path / "after handoff", monkeypatch, solver)
     assert seats(after).count(SPEC["kimi"]) == 4
@@ -126,8 +134,9 @@ def test_capped24_swap_waits_for_departure(tmp_path, monkeypatch, solver):
 def test_capped24_overfull_standing_kept_no_new_seats(tmp_path, monkeypatch, solver):
     f, state = capped_look()
     f["prices"]["running"] = {"sessions": [
-        {"sid": f"outside-{i}", "program": "[ap:OUTSIDE]", "pool": "kimi:main"}
-        for i in range(SPEC["outside_sessions"])]}
+        *f["running"]["sessions"],
+        *({"sid": f"outside-{i}", "program": "[ap:OUTSIDE]", "pool": "kimi:main"}
+          for i in range(SPEC["outside_sessions"]))]}
     f["running"] = copy.deepcopy(f["prices"]["running"])
     record, _, text = run(f, state, tmp_path, monkeypatch, solver)
     assert seats(record).count(SPEC["kimi"]) == 4
@@ -187,13 +196,15 @@ def test_capped24_immediate_undo_uses_the_same_cap_owner(tmp_path, monkeypatch):
         f["programs"]["programs"][4]["ladders"]["conductor"]["seats"][0])
     target["previous_allocation"] = previous
     saved.update(mode="acting", acting_on=["*"])
-    loop.atomic_json(tmp_path / "state.json", saved)
     monkeypatch.setenv("OC_ALLOCATOR_STATE", str(tmp_path))
+    # The undo command loads the loop state from Room; this fixture's state is the
+    # in-memory saved state the look just produced, not a legacy state.json sidecar.
+    monkeypatch.setattr(loop, "_load_loop_state", lambda: saved)
     monkeypatch.setattr(loop.time, "time", lambda: f["now"] + 60)
     # The denied fifth Kimi promise is replaced by the already serving Opus,
     # so undo needs neither an external command nor a new refusal.
     assert loop.main(["undo", "[ap:CAP4]"]) == 0
-    after = loop.read_json(tmp_path / "state.json")["programs"]["[ap:CAP4]"]
+    after = saved["programs"]["[ap:CAP4]"]
     assert after["pinned_allocation"]["seats"]["conductor"]["seat"] == SPEC["opus"]
     assert after["seats"]["conductor"]["seat"] == SPEC["opus"]
 

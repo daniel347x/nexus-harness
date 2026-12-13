@@ -614,20 +614,33 @@ def test_view_now_launchers_includes_neon_conductors():
 
 
 def test_view_running_all_three_routes_with_live_neon_opencode_ok_and_opencode_down(monkeypatch, capsys):
-    """Case 4b: oc_view.run --running / --json / --records show live Neon with OpenCode ok AND OpenCode down."""
-    neon_s = rules.agy_session(_agy_card(AGY_COND, phase="running", busy=True, title=f"{PROG}-001 · Neon"))
-    agy_ok = {"status": "ok", "sessions": [neon_s], "status_map": {AGY_COND: "busy"}, "note": ""}
-    agy_empty = {"status": "ok", "sessions": [], "status_map": {}, "note": ""}
-    claude_ok = {"ok": True, "sessions": [], "status": {}, "note": ""}
+    """Case 4b: oc_view.run --running / --json / --records show live Neon from Room with OpenCode ok AND down."""
+    from engine.room import Room
 
-    monkeypatch.setattr(oc_claude_view, "inventory", lambda *a, **k: claude_ok)
-    monkeypatch.setattr(oc_client, "oc_running_shells", lambda: {})
-    monkeypatch.setattr(oc_view_now, "db_sessions", lambda *a, **k: [])
+    neon_card = _agy_card(AGY_COND, phase="running", busy=True, title=f"{PROG}-001 · Neon")
+    neon_card["account"] = {"label": "ultra"}
+
+    def open_room_from(meta):
+        """A fresh closable Room reader over one scene snapshot, exactly as oc_meta.open_room builds it."""
+        store = Store.memory()
+        meta.store.db.backup(store.db)
+        reader = Meta(store, meta.seats, feeds=meta.feeds, clock=meta.clock)
+        return Room.over(store, meta=reader, seats=reader.seats, clock=reader.clock)
+
+    def install_room(meta):
+        monkeypatch.setattr(Room, "open", classmethod(lambda cls, path=None: open_room_from(meta)))
+
+    def forbidden(*args, **kwargs):
+        raise AssertionError("a native running/account reader was called")
+
+    for module, name in ((oc_client, "oc_get"), (oc_client, "oc_list"), (oc_client, "oc_running_shells"),
+                         (oc_claude_view, "inventory"), (oc_view_now, "db_sessions"),
+                         (oc_view_now, "agy_inventory")):
+        monkeypatch.setattr(module, name, forbidden)
     monkeypatch.setattr(oc_running, "proxy_states", lambda: {})
     monkeypatch.setattr(oc_running_accounts, "resolve_pool_context",
                         lambda get=None: {"chatgpt_active": "work", "chatgpt_error": None,
                                           "plan_labels": {"neon": "ultra"}, "labels_error": None})
-    monkeypatch.setattr(oc_running_accounts, "usage_facts", lambda sids, db=None: ({}, None, False))
     monkeypatch.setattr(oc_running_accounts, "claude_default_label", lambda: "personal")
     monkeypatch.setattr(oc_view, "read_program_records_bounded",
                         AsyncMock(return_value=({PROG: "records: root [ap:U3R37B]"}, [])))
@@ -638,16 +651,16 @@ def test_view_running_all_three_routes_with_live_neon_opencode_ok_and_opencode_d
                     roots={PROG: {"name": f"{PROG} Neon", "note": "",
                                   "registry": [{"number": 1, "state": "running",
                                                 "execution": {"backend": "antigravity", "id": AGY_COND}}]}},
-                    agy_cards=[_agy_card(AGY_COND, phase="running", busy=True, title=f"{PROG}-001 · Neon")])
+                    agy_cards=[neon_card])
+    install_room(meta)
 
     # 1. OpenCode ok + busy Neon across all 3 production entry routes
-    monkeypatch.setattr(oc_running, "oc_get", lambda path, timeout: {})
-    monkeypatch.setattr(oc_view_now, "agy_inventory", lambda **k: agy_ok)
-
     code_txt = asyncio.run(oc_view.run(argparse.Namespace(running=True, json=False, records=False,
                                                           no_workflowy=True, verify_programs=False)))
     out_txt = capsys.readouterr().out
-    assert code_txt == 0 and AGY_COND[:12] in out_txt and "busy" in out_txt and "neon:ultra" in out_txt
+    assert code_txt == 0 and AGY_COND[:12] in out_txt and "busy" in out_txt
+    # A plan-selected Neon label is no longer a login witness: no Room account means pool ?, never neon:ultra.
+    assert "pool ?" in out_txt and "neon:ultra" not in out_txt
 
     code_json = asyncio.run(oc_view.run(argparse.Namespace(running=True, json=True, records=False,
                                                            no_workflowy=True, verify_programs=False)))
@@ -656,7 +669,7 @@ def test_view_running_all_three_routes_with_live_neon_opencode_ok_and_opencode_d
     assert len(wire["sessions"]) == 1
     assert wire["sessions"][0]["sid"] == AGY_COND
     assert wire["sessions"][0]["backend"] == "antigravity"
-    assert wire["sessions"][0]["pool"] == "neon:ultra"
+    assert wire["sessions"][0]["pool"] is None          # no Room account; a plan label never guesses a login
     assert "follows_active" not in wire["sessions"][0]
 
     code_rec = asyncio.run(oc_view.run(argparse.Namespace(running=True, json=False, records=True,
@@ -664,11 +677,7 @@ def test_view_running_all_three_routes_with_live_neon_opencode_ok_and_opencode_d
     out_rec = capsys.readouterr().out
     assert code_rec == 0 and PROG in out_rec and "records: root [ap:U3R37B]" in out_rec
 
-    # 2. OpenCode down (TimeoutError) + busy Neon -> survives outage across all 3 routes with exit 2 / partial
-    def oc_down(path, timeout):
-        raise TimeoutError("OpenCode timed out")
-
-    monkeypatch.setattr(oc_running, "oc_get", oc_down)
+    # 2. OpenCode down (silent Room coverage) + busy Neon -> survives across all 3 routes with exit 2 / partial
     from engine.meta import index as meta_index
     with meta.store.write("meta") as tx:   # Room's OpenCode feed unreadable: its coverage is silent, never idle
         meta_index.set_silent(tx, "opencode", "fixture: OpenCode is down", now=T0)
@@ -676,21 +685,21 @@ def test_view_running_all_three_routes_with_live_neon_opencode_ok_and_opencode_d
     code_txt2 = asyncio.run(oc_view.run(argparse.Namespace(running=True, json=False, records=False,
                                                            no_workflowy=True, verify_programs=False)))
     out_txt2 = capsys.readouterr().out
-    assert code_txt2 == 2 and AGY_COND[:12] in out_txt2 and "opencode status UNKNOWN" in out_txt2
+    assert code_txt2 == 2 and AGY_COND[:12] in out_txt2 and "opencode: silent" in out_txt2
 
     code_json2 = asyncio.run(oc_view.run(argparse.Namespace(running=True, json=True, records=False,
                                                             no_workflowy=True, verify_programs=False)))
     wire2 = json.loads(capsys.readouterr().out)
     assert code_json2 == 2 and wire2["status"] == "partial"
     assert wire2["sessions"][0]["sid"] == AGY_COND and wire2["sessions"][0]["backend"] == "antigravity"
-    assert any("opencode" in n.lower() and "UNKNOWN" in n for n in wire2["notes"])
+    assert any("opencode" in n.lower() and "silent" in n for n in wire2["notes"])
 
     code_rec2 = asyncio.run(oc_view.run(argparse.Namespace(running=True, json=False, records=True,
                                                            no_workflowy=False, verify_programs=False)))
     out_rec2 = capsys.readouterr().out
     assert code_rec2 == 2 and PROG in out_rec2 and "records: root [ap:U3R37B]" in out_rec2
 
-    # 3. OpenCode down + ZERO active Claude/Neon -> explicit UNKNOWN error envelope (never "No sessions running")
+    # 3. Silent OpenCode + ZERO active Claude/Neon -> a partial answer that says coverage is unknown, never "empty".
     done_meta = _room_of(monkeypatch,
                          roots={PROG: {"name": f"{PROG} Neon", "note": "",
                                        "registry": [{"number": 1, "state": "stopped",
@@ -699,16 +708,17 @@ def test_view_running_all_three_routes_with_live_neon_opencode_ok_and_opencode_d
                                               title=f"{PROG}-001 · Neon")])
     with done_meta.store.write("meta") as tx:
         meta_index.set_silent(tx, "opencode", "fixture: OpenCode is down", now=T0)
-    monkeypatch.setattr(oc_view_now, "agy_inventory", lambda **k: agy_empty)
+    install_room(done_meta)
     code_err = asyncio.run(oc_view.run(argparse.Namespace(running=True, json=False, records=False,
                                                           no_workflowy=True, verify_programs=False)))
     out_err = capsys.readouterr().out
-    assert code_err == 2 and "status UNKNOWN" in out_err and "No sessions running" not in out_err
+    assert code_err == 2 and "No running sessions observed" in out_err and "No sessions running" not in out_err
 
     code_err_json = asyncio.run(oc_view.run(argparse.Namespace(running=True, json=True, records=False,
                                                                no_workflowy=True, verify_programs=False)))
     wire_err = json.loads(capsys.readouterr().out)
-    assert code_err_json == 2 and wire_err["status"] == "error" and wire_err["sessions"] == []
+    assert code_err_json == 2 and wire_err["status"] == "partial" and wire_err["sessions"] == []
+    assert any("opencode" in n.lower() and "silent" in n for n in wire_err["notes"])
 
 
 def test_running_lean_row_never_queries_opencode_proxy_for_agy(monkeypatch):

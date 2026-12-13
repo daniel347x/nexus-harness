@@ -99,8 +99,11 @@ case "$_OC_NAME" in
   freeze|unfreeze|frozen|pin|unpin|release) set -- "$_OC_NAME" "$@"; _OC_NAME=freeze ;;
 esac
 # Contract C v2: --receipt-file PATH is a launcher-level transport flag, never a producer argument.
-# Extract it here (after the shared prelude, so a source_entry.sh re-exec still sees it), export
-# OC_RECEIPT_FILE for ordinary emit_receipt callers, and forward the rest of the line unchanged.
+# Extract it here (after the shared prelude, so a source_entry.sh re-exec still sees it), pair
+# OC_RECEIPT_FILE with this process as OC_RECEIPT_PID=$$ for ordinary emit_receipt callers, and forward
+# the rest of the line unchanged. Without the flag both variables are unset: an inherited launcher
+# destination never leaks into a child command, and emit_receipt ignores a destination paired with
+# another process's PID.
 _oc_receipt_file=""
 _oc_kept=()
 while [ "$#" -gt 0 ]; do
@@ -117,7 +120,11 @@ while [ "$#" -gt 0 ]; do
   esac
 done
 set -- ${_oc_kept[@]+"${_oc_kept[@]}"}
-if [ -n "$_oc_receipt_file" ]; then export OC_RECEIPT_FILE="$_oc_receipt_file"; fi
+if [ -n "$_oc_receipt_file" ]; then
+  export OC_RECEIPT_FILE="$_oc_receipt_file" OC_RECEIPT_PID="$$"
+else
+  unset OC_RECEIPT_FILE OC_RECEIPT_PID
+fi
 _OC_SCRIPT="$_OC_HERE/oc_${_OC_NAME}.py"
 if [ "$_OC_NAME" = "source" ]; then
   _OC_SCRIPT="$_OC_HERE/published_source.py"
@@ -228,7 +235,12 @@ cd "$_OC_CALLER_PWD"
 if [ "$_OC_MISSING" = "1" ]; then
   unset _OC_MISSING
   set +e
-  "$PY" -X utf8 "$_OC_HERE/_oc_cli_run.py" "$_OC_SCRIPT" "$@"
+  (
+    # This branch runs Python as a child instead of exec'ing it, so the paired receipt owner is the
+    # subshell's PID, which the exec below turns into the Python process itself (via the exit-75 CLI wrapper).
+    if [ -n "${OC_RECEIPT_FILE:-}" ]; then export OC_RECEIPT_PID="$BASHPID"; fi
+    exec "$PY" -X utf8 "$_OC_HERE/_oc_cli_run.py" "$_OC_SCRIPT" "$@"
+  )
   _oc_rc=$?
   set -e
   if [ "$_oc_rc" -ne 0 ] && [ "$_oc_rc" -ne 75 ]; then
