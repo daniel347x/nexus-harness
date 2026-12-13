@@ -82,6 +82,23 @@ def pane():
     room = {}
     seals = {'sealed': {}, 'reopened': [], 'queue': None, 'scan_as_of': None}
     room_programs = {}
+    import app_room_hub
+    class _FixtureHub:
+        def __init__(self):
+            self._snap = app_room_hub.HubSnapshot(
+                status='ready', prog_migrated=True, cards_migrated=True,
+                cards_by_program=dict(cards.values),
+                marks={'stars': app_room_hub.MarkKindSnapshot(entries=dict(pins.values))},
+            )
+        def snapshot(self):
+            if threading.current_thread().name == 'program-cards-builder':
+                self._snap = app_room_hub.HubSnapshot(
+                    status='ready', prog_migrated=True, cards_migrated=True,
+                    cards_by_program=cards.all(),
+                    marks={'stars': app_room_hub.MarkKindSnapshot(entries=pins.all())},
+                )
+            return self._snap
+    app_room_hub.set_hub(_FixtureHub())
     httpd = ThreadingHTTPServer(('127.0.0.1', 0), server.Handler)
     httpd.program_cards, httpd.session_pins, httpd.session_universe = cards, pins, evidence
     # Base compatibility is test-only: the acceptance query itself must fail before the implementation.
@@ -237,17 +254,22 @@ def test_invalid_page_parameters_keep_the_existing_schema_failure(pane):
 
 
 def test_progress_batches_typed_room_cards_without_local_prog_records(tmp_path, monkeypatch):
-    """The two-argument progress caller reads one typed Room.cards batch: only the CardsStore gate is seeded.
-
-    This is the server's call shape (``progress(cards, cores)``) against a migrated cards store that has
-    no prog_records tables, proving progress needs the typed card facts alone (no ProgRecords gate, no
-    per-core Store.reader and no JSON card cache)."""
+    """The two-argument progress caller answers from the AppRoomHub's typed cards snapshot in RAM."""
+    import app_room_hub
+    from engine.mark import MarkStore, schema as mark_schema
+    from engine.meta import index as meta_index
     from engine.prog import cards as cards_mod
     from engine.prog import reports as reports_mod
+    from program_cards import ProgramCards
     monkeypatch.setenv('OC_ENGINE_DIR', str(tmp_path))
     db_path = tmp_path / 'engine.sqlite3'
     store = Store.open(db_path)
     try:
+        ensure_prog(store)
+        ProgRecords(store).mark_migrated()
+        meta_index.ensure(store)
+        mark_schema.ensure(store)
+        MarkStore(store).mark_migrated_for_test(ts=0)
         cards_mod.CardsStore(store)
         reports_mod.ReportsStore(store)
         with store.write('prog') as tx:
@@ -260,6 +282,9 @@ def test_progress_batches_typed_room_cards_without_local_prog_records(tmp_path, 
         cs.upsert_card('[ap:PG0003]', kind='full', progress_text='~20% · leg 2', updated_at=9.0)
     finally:
         store.close()
+    hub = app_room_hub.AppRoomHub(db_path, cards=ProgramCards(tmp_path / 'cards', tmp_path / 'locks'), interval=3600)
+    app_room_hub.set_hub(hub)
+    assert hub._lap().status == 'ready', hub.snapshot().reasons
     reply = pane_program_cards.progress(None, ['PG0001', '[ap:PG0002]', 'PG0003', 'GONE01'])
     assert reply['schemaVersion'] == 1
     assert reply['progress'] == {'PG0001': {'text': '~0% · leg 0', 'at': 1.0, 'by': 'Conductor -001'},
@@ -269,10 +294,12 @@ def test_progress_batches_typed_room_cards_without_local_prog_records(tmp_path, 
 
 
 def test_card_follower_kinds_include_the_typed_card_facts():
-    """The App's local follower adds card, Owed and report writes to the canonical program kinds."""
+    """AppRoomHub follows card, Owed, report and row writes alongside canonical program kinds."""
+    import app_room_hub
+    from engine.room import PROGRAM_CARD_EVENT_KINDS
     from engine.store import EVENT_KINDS
-    kinds = pane_program_cards._program_card_event_kinds()
-    for kind in ('prog.card_changed', 'prog.owed_changed', 'prog.report_changed'):
+    kinds = app_room_hub.HUB_EVENT_KINDS
+    for kind in ('prog.card_changed', 'prog.owed_changed', 'prog.report_changed', 'prog.row_changed'):
         assert kind in kinds, f'{kind} must refresh the cards projection'
     assert all(kind in EVENT_KINDS for kind in kinds)
-    assert set(pane_program_cards.PROGRAM_CARD_EVENT_KINDS) <= set(kinds)
+    assert set(PROGRAM_CARD_EVENT_KINDS) <= set(kinds)

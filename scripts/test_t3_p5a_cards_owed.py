@@ -153,8 +153,13 @@ def test_at_t3_10_oc_engage_waiting_on_dan_from_room_owed(tmp_path, monkeypatch)
 
 def test_at_t3_10_pane_program_cards_room_reads_close_per_lap_and_o1_progress(tmp_path, monkeypatch):
     _ensure_pane_path()
+    import app_room_hub
+    from engine.meta import index as meta_index
+    from engine.prog import ProgRecords, ensure as ensure_prog
+    from engine.mark import MarkStore, schema as mark_schema
     import pane_program_cards
     from engine.prog import cards as cards_mod
+    from program_cards import ProgramCards
 
     db_path = tmp_path / "engine.sqlite3"
     monkeypatch.setenv("OC_ENGINE_DIR", str(tmp_path))
@@ -163,6 +168,11 @@ def test_at_t3_10_pane_program_cards_room_reads_close_per_lap_and_o1_progress(tm
     def seed_n(n: int) -> list[str]:
         cores = []
         with _setup_migrated_cards_store(db_path) as store:
+            ensure_prog(store)
+            ProgRecords(store).mark_migrated()
+            meta_index.ensure(store)
+            mark_schema.ensure(store)
+            MarkStore(store).mark_migrated_for_test(ts=0)
             cs = cards_mod.CardsStore(store)
             for i in range(n):
                 core = f"PRG{i:03d}"
@@ -185,21 +195,30 @@ def test_at_t3_10_pane_program_cards_room_reads_close_per_lap_and_o1_progress(tm
 
     monkeypatch.setattr(Store, "reader", staticmethod(spy_reader) if isinstance(Store.__dict__["reader"], staticmethod) else classmethod(lambda cls, *a, **k: spy_reader(*a, **k)))
 
-    cores_5 = seed_n(5)
-    reader_opens.clear()
-    open_stores.clear()
-    prog_5 = pane_program_cards.progress(cores_5)
-    opens_5 = len(reader_opens)
-    assert isinstance(prog_5, dict)
-    assert all(st.db is None or getattr(st, "_closed", False) for st in open_stores) or opens_5 <= 2
+    hub = app_room_hub.AppRoomHub(db_path, cards=ProgramCards(tmp_path / "cards", tmp_path / "locks"), interval=3600)
+    prev_hub = app_room_hub._default_hub
+    app_room_hub.set_hub(hub)
+    try:
+        cores_5 = seed_n(5)
+        reader_opens.clear()
+        open_stores.clear()
+        assert hub._lap().status == "ready"
+        prog_5 = pane_program_cards.progress(cores_5)
+        opens_5 = len(reader_opens)
+        assert isinstance(prog_5, dict) and len(prog_5["progress"]) == 5
+        assert all(st.db is None or getattr(st, "_closed", False) for st in open_stores) or opens_5 <= 2
 
-    cores_25 = seed_n(25)
-    reader_opens.clear()
-    open_stores.clear()
-    prog_25 = pane_program_cards.progress(cores_25)
-    opens_25 = len(reader_opens)
-    assert isinstance(prog_25, dict)
-    # [ap:R8N6LO] invariant: O(1) batched read-only Room.cards() query — zero N+1 Store.reader() opens!
-    assert opens_25 == opens_5 and opens_25 <= 2, (
-        f"pane_program_cards.progress() must use O(1) batched Store.reader() opens (N=5: {opens_5}, N=25: {opens_25})"
-    )
+        cores_25 = seed_n(25)
+        reader_opens.clear()
+        open_stores.clear()
+        assert hub._lap().status == "ready"
+        prog_25 = pane_program_cards.progress(cores_25)
+        opens_25 = len(reader_opens)
+        assert isinstance(prog_25, dict) and len(prog_25["progress"]) == 25
+        # [ap:R8N6LO] + W5-B.1 Hub invariant: O(1) batched Store.reader() opens per Hub lap, zero on progress()!
+        assert opens_25 == opens_5 and opens_25 <= 2, (
+            f"Hub + pane_program_cards.progress() must use O(1) batched Store.reader() opens (N=5: {opens_5}, N=25: {opens_25})"
+        )
+    finally:
+        hub.stop()
+        app_room_hub.set_hub(prev_hub)

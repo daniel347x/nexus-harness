@@ -89,10 +89,6 @@ ROOM_ERROR_CODES: tuple[str, ...] = (
     "invalid_argument", "not_found", "unknown_coverage", "copy_unavailable", "operation_failed",
     "mark_migration_pending", "mail_not_live", "conflict", "unauthorized", "invalid_transition",
 )
-_INTERNAL_ERROR_CODES = frozenset({
-    "prog_migration_pending", "boom_migration_pending",
-    "cards_migration_pending", "relay_migration_pending",
-})
 HOLD_REFUSAL_CODES: tuple[str, ...] = (
     "unknown_coverage", "sealed", "retired", "not_live", "unheld", "not_holder",
 )
@@ -103,6 +99,7 @@ POLICY_ERROR_CODES: tuple[str, ...] = (
 # Internal migration and verified-answer failures extend the envelope without changing H19's public vocabulary.
 _INTERNAL_ERROR_CODES = frozenset({
     "prog_migration_pending", "boom_migration_pending",
+    "cards_migration_pending", "relay_migration_pending",
     "boom_not_migrated", "boom_answer_not_found", "ambiguous_boom_answer_key",
     "blob_missing", "blob_corrupt", "question_sha_mismatch", "store_unavailable",
 })

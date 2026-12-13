@@ -344,7 +344,7 @@ class AppRoomHub:
         evidence = evidence_ans["data"]
         programs = {row["program"]: row for row in self._drain(room, "programs", include_sealed=True)}
         migrated, prog_migrated = marks.is_migrated(), ProgRecords.is_migrated(store)
-        cards_migrated = CardsStore.is_migrated(store)
+        cards_migrated = CardsStore.is_migrated(store) if (prog_migrated and hasattr(store, "read")) else False
         self._force_cards_reload = False
         raw = ({}, {}, {}, {}, {}, {})
         if migrated:
@@ -446,7 +446,9 @@ class AppRoomHub:
         prog_migrated = old.prog_migrated or ProgRecords.is_migrated(store)
         if prog_migrated and not old.prog_migrated:
             return self._cold(store, room, marks, old.witness, cursor)
-        cards_migrated = old.cards_migrated or CardsStore.is_migrated(store)
+        cards_migrated = old.cards_migrated or (
+            CardsStore.is_migrated(store) if (prog_migrated and hasattr(store, "read")) else False
+        )
         if cards_migrated and not old.cards_migrated:
             return self._cold(store, room, marks, old.witness, cursor)
         force_cards = self._force_cards_reload

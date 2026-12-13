@@ -139,17 +139,6 @@ def run(coro):
     return asyncio.run(coro)
 
 
-@pytest.fixture(autouse=True)
-def migrated_prog_records(_private_engine_store):
-    """The HTML door's real card reader needs the existing cutover gate in this test's private engine store."""
-    from engine.prog import ProgRecords, ensure
-    from engine.store import Store
-    with Store.open() as store:
-        ensure(store)
-        ProgRecords(store).mark_migrated(at=T0 - 1000)
-    yield
-
-
 @pytest.fixture
 def world(tmp_path, monkeypatch):
     repo = Repo(tmp_path / 'nexus-data')
@@ -164,6 +153,22 @@ def world(tmp_path, monkeypatch):
     async def sealed_now(core, note, read_note):
         return seal['state'], 'the seal index says so'
     monkeypatch.setattr(oc_seal_status, 'sealed_now', sealed_now)
+    from engine.meta import records as meta_records
+    from engine.prog import cards as cards_mod
+    from engine.prog import reports as reports_mod
+    from engine.prog.store import ProgRecords
+    from engine.store import Store
+    from fixtures.w1_fixtures import mark_cutovers
+    with Store.open() as store:                  # the door's committed state, migrated as the live engine is
+        cards_mod.CardsStore(store)
+        reports_mod.ReportsStore(store)
+        mark_cutovers(store)
+        ProgRecords(store).mark_engine_typed_migrated(at=T0)
+        meta_records.ensure(store)
+        with store.write('meta') as tx:          # company-facing reads durable program truth, never a dict
+            meta_records.put_program_truth(tx, {
+                'handle': '[ap:PROGAA]', 'core': 'PROGAA', 'root_id': '00000000-0000-4000-8000-00000000aaaa',
+                'kind': 'quick', 'sensitivity_class': 'standard', 'updated_at': T0})
     tree = Tree()
     tree.add('session', 'Manager-Session-999 #wfy-ns--local')
     root = tree.add('root', '[ap:PROGAA] ⚡ QUICK PROGRAM · A scratch program #wfy-ns--local #prog-root', 'session', QUICK)
@@ -173,7 +178,7 @@ def world(tmp_path, monkeypatch):
     tree.add('elsewhere', '[ap:ELSEAA] my own result page', 'session')
     run(ProgramCards().write(tree, '[ap:PROGAA]', by='launcher', purpose='A scratch program.'))
     clock = {'now': T0 + 100}
-    return {'tree': tree, 'repo': repo, 'seal': seal, 'clock': clock}
+    return {'tree': tree, 'repo': repo, 'seal': seal, 'clock': clock, 'created_at': T0 + 100}
 
 
 def opened(world, *, about='[ap:SUBJ01]', name='The design', trigger='stop', brief='What the page is about.',
@@ -192,6 +197,14 @@ def folder(world, ident='RPT001'):
 
 def note(world, handle):
     return world['tree'].nodes[world['tree'].resolve(handle)]['note']
+
+
+def report_row(ident='RPT001'):
+    """The report row the door committed, read back through the engine's own store."""
+    from engine.prog import reports as reports_mod
+    from engine.store import Store
+    with Store.open() as store:
+        return reports_mod.ReportsStore.get_report(store, f'[ap:{ident}]')
 
 
 # ----------------------------------------------------------------------------- open
@@ -235,9 +248,9 @@ def test_open_on_a_live_home_makes_the_page_its_folder_and_the_card_line(world):
     lines = opened(world, human=['[ap:HUMAN1]'])
     quick = 'programs/2026/11/quick/28--PROGAA--a-scratch-program/artifacts/RPT001'
     assert lines == ['🖼️ report [ap:RPT001] · The design · being written',
-                      f"folder   {world['repo'].path / quick}", f"address  {ADDRESS.format('RPT001')}",
-                      f'start    bash {H.stable_entry("scripts/oc_seat.sh", origin=H.__file__)} quick --agent quick-opus55-xhigh --socket "[ap:RPT001]" '
-                      '--kind seat --program "[ap:PROGAA]" --no-map --row RESEARCH.explain --no-wait',
+                     f"folder   {world['repo'].path / quick}", f"address  {ADDRESS.format('RPT001')}",
+                     f'start    bash {H.stable_entry("scripts/oc_seat.sh", origin=H.__file__)} quick --agent quick-opus55-xhigh --socket "[ap:RPT001]" '
+                     '--kind seat --program "[ap:PROGAA]" --no-map --row RESEARCH.explain --no-wait',
                      f'land     bash {H.stable_entry("scripts/oc.sh", origin=H.__file__)} html land "[ap:RPT001]"']
     tree = world['tree']
     page = tree.nodes[tree.resolve('[ap:RPT001]')]
@@ -269,7 +282,10 @@ def test_open_on_a_live_home_makes_the_page_its_folder_and_the_card_line(world):
     assert rest.endswith('## Result: what you read, whom you asked, what you checked yourself, what you inferred.')
     assert (world['repo'].path / quick).is_dir()
     card = ProgramCards().load('PROGAA')
-    assert card['reports']['items'] == [{'id': 'RPT001', 'name': 'The design', 'since': '17:29', 'created_at': page['createdAt']}]
+    assert [{key: item[key] for key in ('id', 'name', 'since', 'created_at')}
+            for item in card['reports']['items']] == [
+                {'id': 'RPT001', 'name': 'The design', 'since': '17:29', 'created_at': world['created_at']}]
+    assert report_row()['created_at'] == world['created_at']
     assert page['createdAt'] == T0 != world['clock']['now'], 'creation is not the opener clock'
 
 
@@ -521,7 +537,14 @@ def test_a_landing_end_to_end(world):
     assert page.endswith(f'## Result\n\n{line}')
     assert note(world, '[ap:HUMAN1]') == f'What changed, in plain words.\n\n{line}\n\nFull record → [ap:SUBJ01]'
     card = ProgramCards().load('PROGAA')
-    assert card['reports']['items'] == [{'id': 'RPT001', 'name': 'The design', 'address': ADDRESS.format('RPT001'), 'created_at': T0}]
+    assert [{key: item[key] for key in ('id', 'name', 'address', 'created_at')}
+            for item in card['reports']['items']] == [
+                {'id': 'RPT001', 'name': 'The design', 'address': ADDRESS.format('RPT001'),
+                 'created_at': world['created_at']}]
+    row = report_row()
+    assert row['state'] == 'landed' and row['landed_at'] == world['clock']['now']
+    assert row['artifact_path'].endswith('/RPT001/index.html')
+    assert row['html_sha256'] == hashlib.sha256((folder(world) / 'index.html').read_bytes()).hexdigest()
 
 
 def test_a_second_landing_changes_nothing(world):
@@ -529,25 +552,200 @@ def test_a_second_landing_changes_nothing(world):
     write_page(world)
     landed(world)
     tree, count = world['tree'], int(world['repo'].git('rev-list', '--count', 'HEAD'))
-    snapshot = deepcopy(tree.nodes)
+    snapshot, version = deepcopy(tree.nodes), report_row()['version']
     tree.calls.clear()
     lines = landed(world)
     assert not tree.writes() and tree.nodes == snapshot
+    assert report_row()['version'] == version          # a no-op repeated landing writes no committed row
     assert int(world['repo'].git('rev-list', '--count', 'HEAD')) == count
     assert 'commit   none: nothing changed since the last one' in lines
     assert 'card     [ap:PROGAA] already lists it' in lines and 'linked   For the human [ap:HUMAN1] (already)' in lines
 
 
-def test_creation_metadata_is_the_report_node_not_reuse_or_publication(world):
+def test_sqlite_commit_precedes_every_semantic_workflowy_projection(world, monkeypatch):
+    tree = world['tree']
+    states = []
+    answer = tree.answer
+
+    def watched(family, verb, params):
+        if (family, verb) == ('node', 'edit'):
+            row = report_row()
+            states.append(row['state'] if row else None)
+        return answer(family, verb, params)
+
+    monkeypatch.setattr(tree, 'answer', watched)
+    opened(world, human=['[ap:HUMAN1]'])
+    assert states and set(states) == {'open'}
+    write_page(world)
+    states.clear()
+    landed(world)
+    assert states and set(states) == {'landed'}
+
+
+def test_an_unmigrated_engine_refuses_before_any_page_folder_or_mirror(world):
+    from engine.prog import cards as cards_mod
+    from engine.store import Store
+    with Store.open() as store:
+        with store.write('prog') as tx:
+            tx.execute("DELETE FROM prog_cards_meta WHERE key = 'migrated_at'")
+    tree = world['tree']
+    tree.calls.clear()
+    with pytest.raises(cards_mod.CardsNotMigrated):
+        opened(world)
+    assert not tree.writes()
+    assert folder(world) is None                     # no report folder was made before the gate refused
+    with Store.open() as store:
+        assert store.read("SELECT COUNT(*) FROM prog_reports")[0][0] == 0
+
+
+def test_the_cli_exits_75_before_minting_when_the_engine_is_not_migrated(world, monkeypatch, capsys):
+    from engine.store import Store
+    with Store.open() as store:
+        with store.write('prog') as tx:
+            tx.execute("DELETE FROM prog_cards_meta WHERE key = 'migrated_at'")
+
+    class Context:
+        async def __aenter__(self):
+            return world['tree']
+
+        async def __aexit__(self, *args):
+            pass
+
+    import oc_common
+    monkeypatch.setattr(oc_common, 'WorkflowyHTTP', Context)
+    tree = world['tree']
+    tree.calls.clear()
+    assert H.main(['open', '--about', '[ap:SUBJ01]', '--name', 'The design', '--trigger', 'stop']) == 75
+    assert 'cards_migration_pending' in capsys.readouterr().err
+    assert not tree.writes()
+
+
+def test_a_stale_typed_version_rejects_the_landing_before_any_projection(world, monkeypatch):
+    opened(world, human=['[ap:HUMAN1]'])
+    write_page(world)
+    stale = report_row()
+    world['clock']['now'] += 60
+    opened(world, reuse='[ap:RPT001]', brief='A concurrent taker.', by='cc-parallel')
+    assert report_row()['version'] == stale['version'] + 1
+    monkeypatch.setattr(H, '_typed_report', lambda ident: stale)
+    tree = world['tree']
+    tree.calls.clear()
+    with pytest.raises(H.Refused) as refused:
+        landed(world)
+    message = str(refused.value)
+    assert 'artifact step finished' in message and 'report metadata did not commit' in message
+    assert world['repo'].head()[:12] in message          # the published artifact is reported, not lost
+    assert not tree.writes()
+    assert report_row()['state'] == 'writing' and report_row()['version'] == stale['version'] + 1
+
+
+def test_a_stale_typed_version_refuses_a_reuse_before_projecting(world, monkeypatch):
+    from engine.prog import ProgConflict
     opened(world)
+    stale = report_row()
+    world['clock']['now'] += 60
+    opened(world, reuse='[ap:RPT001]', brief='A second taker.', by='cc-second')
+    monkeypatch.setattr(H, '_typed_report', lambda ident: stale)
+    tree = world['tree']
+    tree.calls.clear()
+    with pytest.raises(ProgConflict):
+        opened(world, reuse='[ap:RPT001]', brief='A stale taker.', by='cc-third')
+    assert not tree.writes()
+    assert report_row()['briefs'][-1]['opened_by'] == 'cc-second'
+
+
+def test_the_report_row_and_brief_history_are_typed_before_the_page_renders_them(world):
+    opened(world, brief='What the page is about.', by='cc-taker')
+    row = report_row()
+    assert row['state'] == 'open' and row['title'] == 'The design' and row['home_program'] == '[ap:PROGAA]'
+    assert row['about_ref'] == '[ap:SUBJ01]' and row['trigger_kind'] == 'stop'
+    assert [(b['seq'], b['opened_by'], b['brief_text']) for b in row['briefs']] == [
+        (1, 'cc-taker', 'What the page is about.')]
+    world['clock']['now'] += 600
+    opened(world, brief='The writer died.', reuse='[ap:RPT001]', by='cc-second')
+    row = report_row()
+    assert row['state'] == 'writing' and row['version'] == 2
+    assert [(b['seq'], b['opened_by'], b['brief_text']) for b in row['briefs']] == [
+        (1, 'cc-taker', 'What the page is about.'), (2, 'cc-second', 'The writer died.')]
+    page = note(world, '[ap:RPT001]')
+    assert page.index('## Brief\n\nWhat the page is about.') < page.index(
+        '## Brief · 2026-11-28 17:39 · opened by cc-second\n\nThe writer died.') < page.index(H.BRIEFING)
+
+
+def test_writer_result_provenance_and_artifact_digest_are_committed_on_landing(world):
+    opened(world)
+    write_page(world)
     page = world['tree'].nodes[world['tree'].resolve('[ap:RPT001]')]
-    created = page['createdAt']
+    page['note'] += '\n\n## Result\n\nThe writer checked the numbers.'
+    landed(world)
+    row = report_row()
+    assert row['briefs'][-1]['writer_result_text'] == 'The writer checked the numbers.'
+    assert row['html_sha256'] == hashlib.sha256((folder(world) / 'index.html').read_bytes()).hexdigest()
+    assert row['artifact_path'].endswith('/RPT001/index.html')
+
+
+def test_a_failed_page_projection_is_repaired_on_the_next_landing(world, monkeypatch):
+    opened(world)
+    write_page(world)
+    page = world['tree'].nodes[world['tree'].resolve('[ap:RPT001]')]
+    page['note'] += '\n\n## Result\n\nThe writer checked the numbers.'
+    call = H._call
+    failed = {'done': False}
+
+    async def lost(wf, family, verb, params):
+        if ((family, verb) == ('node', 'edit') and params.get('node_handle') == '[ap:RPT001]'
+                and not failed['done']):
+            failed['done'] = True
+            raise RuntimeError('the page write was lost')
+        return await call(wf, family, verb, params)
+
+    monkeypatch.setattr(H, '_call', lost)
+    with pytest.raises(RuntimeError, match='the page write was lost'):
+        landed(world)
+    row = report_row()
+    assert row['state'] == 'landed' and row['briefs'][-1]['writer_result_text'] == 'The writer checked the numbers.'
+    assert note(world, '[ap:RPT001]').startswith('**HTML report** · being written since ')   # the head stayed stale
+    assert note(world, '[ap:RPT001]').count('\n## Result\n') == 1
+    version = row['version']
+    page['name'] = '[ap:RPT001] ' + H.page_name(row['title']) + ' stale suffix #prog-html'
+    lines = landed(world)                                  # the retry repairs the head, keeping the writer's Result
+    assert 'page     [ap:RPT001] · updated' in lines
+    assert note(world, '[ap:RPT001]').startswith('**HTML report** · landed ')
+    assert note(world, '[ap:RPT001]').count('\n## Result\n') == 1
+    assert 'The writer checked the numbers.' in note(world, '[ap:RPT001]')
+    assert L.plain_title(page['name']) == H.page_name(row['title'])
+    assert report_row()['version'] == version              # nothing new to commit, only the projection repaired
+
+
+def test_a_relanding_without_a_new_writer_result_keeps_the_typed_provenance(world):
+    opened(world)
+    write_page(world)
+    page = world['tree'].nodes[world['tree'].resolve('[ap:RPT001]')]
+    page['note'] += '\n\n## Result\n\nThe writer checked the numbers.'
+    landed(world)
+    stored = report_row()['briefs'][-1]['writer_result_text']
+    assert stored == 'The writer checked the numbers.'
+    page['note'] = page['note'].split('\n\n## Result\n\n', 1)[0] + '\n\n## Result\n\n'   # no newly authored body
+    world['clock']['now'] += 60
+    tree = world['tree']
+    version = report_row()['version']
+    tree.calls.clear()
+    landed(world)
+    assert report_row()['version'] == version and report_row()['briefs'][-1]['writer_result_text'] == stored
+    assert not tree.writes() and note(world, '[ap:RPT001]').count('\n## Result\n') == 1
+
+
+def test_creation_metadata_is_the_typed_creation_not_reuse_or_publication(world):
+    opened(world)
+    created = report_row()['created_at']
+    assert created == world['created_at']
     world['clock']['now'] += 86400
     opened(world, reuse='[ap:RPT001]')
-    assert ProgramCards().load('PROGAA')['reports']['items'][0]['created_at'] == created
+    assert report_row()['created_at'] == created
     write_page(world)
     world['clock']['now'] += 86400
     landed(world)
+    assert report_row()['created_at'] == created
     assert ProgramCards().load('PROGAA')['reports']['items'][0]['created_at'] == created
 
 
@@ -556,9 +754,10 @@ def test_under_report_creation_metadata_survives_a_card_sync(world):
     page = world['tree'].nodes[world['tree'].resolve('[ap:RPT001]')]
     assert page['parent_id'] == 'result'
     cards = ProgramCards()
-    assert cards.load('PROGAA')['reports']['items'][0]['created_at'] == page['createdAt']
+    typed = report_row()['created_at']
+    assert cards.load('PROGAA')['reports']['items'][0]['created_at'] == typed
     healed = run(cards.sync(world['tree'], '[ap:PROGAA]'))
-    assert healed['reports']['items'][0]['created_at'] == page['createdAt']
+    assert healed['reports']['items'][0]['created_at'] == typed   # a typeless card read never invents a clock
 
 
 def test_a_frozen_for_the_human_page_is_skipped_with_no_write_attempted(world):
@@ -610,6 +809,7 @@ def test_a_busy_repository_queues_request_and_git_none_is_not_committed(world):
         with pytest.raises(gitwriter.Queued) as queued:
             landed(world, lock_wait=0)
         assert queued.value.identity == 'RPT001'
+    assert report_row()['state'] == 'open' and report_row()['landed_at'] is None
     assert not repo.ls_files('programs')
     active_reqs = gitwriter.list_requests(mem_state)['active']
     assert len(active_reqs) == 1
@@ -885,6 +1085,8 @@ def test_ordinary_triggers_warn_and_remove_stale_leads(world, trigger, body, rea
     lines = landed(world)
     assert lines.count(warning(reason)) == 1 and not sidecar.exists()
     assert 'page     [ap:RPT001] · landed' in lines
+    row = report_row()                       # an optional lead never blocks the typed landing
+    assert row['state'] == 'landed' and row['html_sha256']
 
 
 def test_a_converter_exception_is_a_warning_and_removes_a_stale_lead(world, monkeypatch):
@@ -907,10 +1109,8 @@ def test_a_converter_exception_is_a_warning_and_removes_a_stale_lead(world, monk
     ('unreadable', 'it could not be read (The entire parser error.)'),
 ])
 def test_desk_without_a_usable_lead_refuses_before_every_write(world, monkeypatch, case, reason):
-    opened(world, human=['[ap:HUMAN1]'])
+    opened(world, trigger='desk', brief='Explain the question on this Desk card.', human=['[ap:HUMAN1]'])
     tree, repo = world['tree'], world['repo']
-    page = tree.nodes[tree.resolve('[ap:RPT001]')]
-    page['note'] = page['note'].replace('trigger: stop', 'trigger: desk')
     write_page(world, text=PAGE.format('RPT001') + (
         '<section id="lead"><b></b><script>Not usable</script></section>' if case == 'empty' else ''))
     sidecar = folder(world) / 'lead.json'
@@ -932,17 +1132,16 @@ def test_desk_without_a_usable_lead_refuses_before_every_write(world, monkeypatc
     assert str(refused.value) == expected
     assert folder_bytes(sidecar.parent) == snapshot and repo.head() == head and not repo.staged()
     assert not tree.writes() and tree.nodes == nodes and ProgramCards().load('PROGAA') == card
+    assert report_row()['state'] == 'open' and report_row()['landed_at'] is None
 
 
 def test_a_desk_lead_lands_with_the_desk_next_line(world):
-    opened(world)
-    tree = world['tree']
-    page = tree.nodes[tree.resolve('[ap:RPT001]')]
-    page['note'] = page['note'].replace('trigger: stop', 'trigger: desk')
+    opened(world, trigger='desk', brief='Explain the question on this Desk card.')
     write_page(world, text=PAGE.format('RPT001') + '<section id="lead">!</section>')
     lines = landed(world)
     assert lines[-1] == 'next     nothing more: the Desk card shows it'
     assert json.loads((folder(world) / 'lead.json').read_text(encoding='utf-8'))['markdown'] == '!'
+    assert report_row()['state'] == 'landed'
 
 
 def test_busy_landing_queues_lead_only_written_under_writer_lock(world):
@@ -955,7 +1154,8 @@ def test_busy_landing_queues_lead_only_written_under_writer_lock(world):
         with pytest.raises(gitwriter.Queued) as queued:
             landed(world, lock_wait=0)
         assert queued.value.identity == 'RPT001'
-    # S10.2: lead.json is written ONLY under writer.lock, never before the lock.
+    # S10.2: lead.json is written ONLY under writer.lock, never before the lock; the report is not landed.
+    assert report_row()['state'] == 'open'
     assert not sidecar.exists()
     assert repo.head() == head
     gitwriter.MemoryWriter(repo.path, mem_state).drain_now()
@@ -1028,6 +1228,7 @@ def test_sidecar_file_errors_propagate_before_publication(world, monkeypatch, op
     with pytest.raises(OSError, match='The sidecar cannot be'):
         landed(world)
     assert repo.head() == head and not repo.staged() and not tree.writes()
+    assert report_row()['state'] == 'open' and report_row()['landed_at'] is None
 
 
 @pytest.mark.parametrize('old', ['not JSON', '[]', 'null', '{}', '{"sha256": "old", "markdown": "old"}', b'\xff'],
@@ -1070,7 +1271,8 @@ def test_desk_open_requires_a_brief_and_accepts_one(world):
         opened(world, trigger='desk', brief='')
     assert not world['tree'].writes()
     opened(world, trigger='desk', brief='Explain the question on this Desk card.')
-    assert H.read_head(note(world, '[ap:RPT001]'))['trigger'] == 'desk'
+    assert report_row()['trigger_kind'] == 'desk'
+    assert note(world, '[ap:RPT001]').startswith('**HTML report** · being written since ')
     assert H._next('desk', {}, 'RPT001', '') == 'nothing more: the Desk card shows it'
 
 

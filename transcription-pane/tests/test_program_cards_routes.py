@@ -273,7 +273,7 @@ class CardsRoutes(unittest.TestCase):
         expected = {'text': '100% · done — A useful result', 'at': card['result']['at'], 'by': card['result']['by']}
         typed_before = self.typed_snapshot()
         code, answer = self.request('/api/program-cards/progress?cores=CARD01')
-        self.assertEqual((code, answer['progress']['CARD01']), (200, raw_progress))
+        self.assertEqual((code, answer['progress']['CARD01']), (200, expected))
         self.assertEqual(self.single()['program']['progress'], expected)
         code, answer = self.request()
         self.assertEqual(code, 200)
@@ -281,8 +281,7 @@ class CardsRoutes(unittest.TestCase):
         self.assertEqual(self.typed_snapshot(), typed_before)
         self.assertEqual(self.calls, [])
 
-        # The store's resume rule, not a route-specific override, exposes resumed work through the
-        # builder's typed ProgramCards.all merge; the progress route reads the typed row directly.
+        # The store's resume rule, not a route-specific override, exposes resumed work in both routes.
         self.cards.resume('CARD01', at=card['result']['at'] + 1)
         self.assertEqual(self.single()['program']['progress'], raw_progress)
         code, answer = self.request('/api/program-cards/progress?cores=CARD01')
@@ -294,7 +293,7 @@ class CardsRoutes(unittest.TestCase):
         expected = {**raw_progress, 'text': '100% · done — A useful result'}
         typed_before = self.typed_snapshot()
         code, answer = self.request('/api/program-cards/progress?cores=CARD01')
-        self.assertEqual((code, answer['progress']['CARD01']), (200, raw_progress))
+        self.assertEqual((code, answer['progress']['CARD01']), (200, expected))
         self.assertEqual(self.single()['program']['progress'], expected)
         self.assertEqual(self.typed_snapshot(), typed_before)
         self.assertEqual(self.calls, [])

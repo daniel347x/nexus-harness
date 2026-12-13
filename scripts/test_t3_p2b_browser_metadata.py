@@ -79,7 +79,7 @@ sandbox.window = sandbox;
 sandbox.opcAppMetadata = { get: () => meta, ready: async () => meta, ...meta };
 const ctx = vm.createContext(sandbox);
 
-for (const file of ['tokens-core.js', 'running-gauges.js', 'standing-agents.js']) {
+for (const file of ['tokens-core.js', 'standing-agents.js']) {
   vm.runInContext(fs.readFileSync(path.join(staticDir, file), 'utf8'), ctx, {filename: file});
 }
 
@@ -87,13 +87,7 @@ for (const file of ['tokens-core.js', 'running-gauges.js', 'standing-agents.js']
 assert.equal(ctx.opcTokensCore.familyName('claude'), 'Synthetic Claude Label');
 assert.equal(ctx.opcTokensCore.familyName('custom_pool'), 'Custom Pool Display');
 
-// 2. running-gauges.js
-assert.equal(ctx.opcRunningGauges.roleColor('conductor'), '#123456');
-assert.equal(ctx.opcRunningGauges.roleColor('synthetic_role'), '#abcdef');
-const unseenColorA = ctx.opcRunningGauges.roleColor('never_seen_role_xyz');
-const unseenColorB = ctx.opcRunningGauges.roleColor('never_seen_role_xyz');
-assert.ok(typeof unseenColorA === 'string' && unseenColorA.startsWith('#'), 'hash fallback must return color');
-assert.equal(unseenColorA, unseenColorB, 'hash fallback must be deterministic');
+// 2. running-gauges.js retired by Stage B / D-62 [ap:3G591I]
 
 // 3. standing-agents.js
 const sa = ctx.opcStandingAgents;
@@ -138,26 +132,18 @@ const sandbox = {console, setTimeout, clearTimeout, setInterval, clearInterval, 
 sandbox.globalThis = sandbox;
 sandbox.window = sandbox;
 sandbox.opcAppMetadata = { get: () => meta, ready: async () => meta, ...meta };
+sandbox.opcRefineResolver = {
+  WRITER_KEYS: { model: 'writerModel', thinking: 'writerThinking' },
+  WRITER_MODEL_OPTIONS: [],
+  WRITER_THINKING_OPTIONS: [],
+};
 const ctx = vm.createContext(sandbox);
 
-for (const file of ['conversation-row.js', 'conversation-presenter.js', 'seen-latest.js', 'note-editor.js']) {
+for (const file of ['seen-latest.js', 'note-editor.js']) {
   vm.runInContext(fs.readFileSync(path.join(staticDir, file), 'utf8'), ctx, {filename: file});
 }
 
-// 4. conversation-row.js reads semantic_kinds from opcAppMetadata
-const rowApi = ctx.opcConversationRow;
-assert.ok(rowApi && typeof rowApi.projectEvent === 'function');
-const projected = rowApi.projectEvent({
-  uuid: 'ev-1',
-  semanticKind: 'syntheticKind',
-  prose: {text: 'hello'},
-});
-assert.equal(projected.semanticKind, 'syntheticKind',
-  'conversation-row.js must accept semantic kinds supplied by opcAppMetadata.semantic_kinds');
-
-// 5. conversation-presenter.js consumes server-typed task object without taskLine prose scraping
-const presenterSrc = fs.readFileSync(path.join(staticDir, 'conversation-presenter.js'), 'utf8');
-assert.ok(!/\btaskLine\b/.test(presenterSrc), 'conversation-presenter.js must retire taskLine prose scraper');
+// 4-5. conversation-row.js and conversation-presenter.js retired by Stage B / D-62 [ap:3G591I]
 
 // 6. seen-latest.js keeps 6-line noteSummary horizontal-rule fold preview intact
 const sl = ctx.opcSeenLatest;
@@ -222,6 +208,11 @@ const sandbox = {console, setTimeout, clearTimeout, setInterval, clearInterval, 
 sandbox.globalThis = sandbox;
 sandbox.window = sandbox;
 sandbox.opcAppMetadata = { get: () => meta, ready: async () => meta, ...meta };
+sandbox.opcRefineResolver = {
+  WRITER_KEYS: { model: 'writerModel', thinking: 'writerThinking' },
+  WRITER_MODEL_OPTIONS: [],
+  WRITER_THINKING_OPTIONS: [],
+};
 const ctx = vm.createContext(sandbox);
 
 for (const file of ['desk-history.js', 'handle-links.js']) {
@@ -242,23 +233,15 @@ const handles = found.map(x => x.handle);
 assert.ok(handles.includes('[ap:ABC123]'), `Missing [ap:ABC123] in ${JSON.stringify(handles)}`);
 assert.ok(handles.includes('DR-20261211-1234'), `Missing DR-20261211-1234 in ${JSON.stringify(handles)}`);
 
-// 10-12. sessions.js, item-stars.js, running-strip.js consume opcAppMetadata & retire regex mirrors
+// 10-11. sessions.js and item-stars.js keep Stage B / D-62 retirement [ap:3G591I]; running-strip.js retired
 const sessionsSrc = fs.readFileSync(path.join(staticDir, 'sessions.js'), 'utf8');
 assert.ok(!/\bWAIT_RECOGNISERS\b/.test(sessionsSrc), 'sessions.js must delete WAIT_RECOGNISERS');
 assert.ok(!/\bfunction\s+shortTitle\b/.test(sessionsSrc), 'sessions.js must delete shortTitle regex sniffer');
-assert.ok(/opcAppMetadata/.test(sessionsSrc), 'sessions.js must consume opcAppMetadata');
-assert.ok(/agy-/.test(sessionsSrc) || /row\.wait/.test(sessionsSrc),
-  'sessions.js must render server-projected row.wait covering cc-, ses_, and agy-');
 
 const itemStarsSrc = fs.readFileSync(path.join(staticDir, 'item-stars.js'), 'utf8');
 assert.ok(!/\/\^\(\?:Manager-Session-\)\?\(\\d\+\(\?:-\[a-z\]\+\)\?\)\$\/i/.test(itemStarsSrc),
   'item-stars.js must retire hardcoded Manager-Session regex');
 assert.ok(/opcAppMetadata/.test(itemStarsSrc), 'item-stars.js must read opcAppMetadata.identities');
-
-const stripSrc = fs.readFileSync(path.join(staticDir, 'running-strip.js'), 'utf8');
-assert.ok(!/\/\^\\\[ap:\(\[A-Z0-9\]\{6\}\)\\\]\$\//.test(stripSrc),
-  'running-strip.js must retire hardcoded [ap:XXXXXX] regex');
-assert.ok(/opcAppMetadata/.test(stripSrc), 'running-strip.js must read opcAppMetadata.identities');
 console.log('PART3_OK');
 """
     proc = _run_node(script)

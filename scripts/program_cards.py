@@ -1412,7 +1412,7 @@ class ProgramCards:
         core = await _root_core(wf, root)
         if room_evidence is not None and hasattr(room_evidence, 'cards_by_program'):
             prior = room_evidence.cards_by_program.get(core)
-            return display_card(prior) if prior is not None else None
+            return None if prior is None else json.loads(json.dumps(prior, default=lambda x: dict(x)))
         return self.load(core)
 
     # @beacon[

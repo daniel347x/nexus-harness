@@ -86,7 +86,17 @@ def test_all_four_card_surfaces_project_secondary_reports_and_deduplicate(env):
     assert ids(cards.load(B)) == ["RPT001"]
     all_cards = cards.all()
     assert ids(all_cards["ABC123"]) == ids(all_cards["DEF456"]) == ["RPT001"]
-    progress = pane().progress(["ABC123", "DEF456"])
+    pane_cards = pane()
+    import app_room_hub
+    hub = app_room_hub.AppRoomHub(store.path, cards=cards, interval=3600)
+    prev_hub = app_room_hub._default_hub
+    app_room_hub.set_hub(hub)
+    try:
+        assert hub._lap().status == "ready", hub.snapshot().reasons
+        progress = pane_cards.progress(["ABC123", "DEF456"])
+    finally:
+        hub.stop()
+        app_room_hub.set_hub(prev_hub)
     assert [item["id"] for item in progress["reports"]["ABC123"]] == ["RPT001"]
     assert [item["id"] for item in progress["reports"]["DEF456"]] == ["RPT001"]
     with Store.reader(store.path) as reader:
@@ -138,17 +148,21 @@ def test_html_open_also_land_and_secondary_done_card_mirror(world):
 def test_sql_trace_is_read_only_zero_json_extract_and_exact_o1(env, monkeypatch, surface, record_property):
     store, writer, reports, cards = env
     pane_cards = pane()
+    import app_room_hub
     observed, readers = [], []
+    orig_reader = Store.reader
 
-    def open_traced():
-        reader = Store.reader(store.path)
+    def traced_reader(path=None, *, raise_on_stale=False):
+        reader = orig_reader(store.path if path is None else path, raise_on_stale=raise_on_stale)
         reader.db.set_trace_callback(observed.append)
         readers.append(reader)
-        return Room.over(reader)
+        return reader
+
+    def open_traced():
+        return Room.over(traced_reader(store.path))
 
     monkeypatch.setattr(Room, "open", staticmethod(open_traced))
-    monkeypatch.setattr(pane_cards.pane_room, "open_room", open_traced)
-    monkeypatch.setattr(pane_cards.pane_room, "close_room", lambda room: room.store.close())
+    monkeypatch.setattr(Store, "reader", staticmethod(traced_reader))
     counts = []
     for n in (5, 50):
         cores = []
@@ -163,6 +177,7 @@ def test_sql_trace_is_read_only_zero_json_extract_and_exact_o1(env, monkeypatch,
             reports.add_link(report, program, link_kind="also_program")
             reports.add_link(report, P, link_kind="also_program")
         observed.clear()
+        readers.clear()
         if surface == "room":
             room = open_traced()
             try:
@@ -172,7 +187,15 @@ def test_sql_trace_is_read_only_zero_json_extract_and_exact_o1(env, monkeypatch,
         elif surface == "all":
             assert len(cards.all(cores)) == n
         else:
-            assert len(pane_cards.progress(cores)["reports"]) == n
+            hub = app_room_hub.AppRoomHub(store.path, cards=cards, interval=3600)
+            prev_hub = app_room_hub._default_hub
+            app_room_hub.set_hub(hub)
+            try:
+                assert hub._lap().status == "ready", hub.snapshot().reasons
+                assert len(pane_cards.progress(cores)["reports"]) == n
+            finally:
+                hub.stop()
+                app_room_hub.set_hub(prev_hub)
         assert not [sql for sql in observed if sql.lstrip().upper().startswith(WRITE_PREFIXES)]
         assert not any("json_extract" in sql.lower() for sql in observed)
         counts.append(len(observed))

@@ -322,9 +322,15 @@ def test_claude_turn_facts_enforces_2000_bound_and_projects_off_lock(fake, monke
 @pytest.fixture
 def real_hub(tmp_path, monkeypatch):
     from test_engine_program_summaries import W4EWorld
+    from engine.prog.cards import CardsStore
+    from engine.prog.reports import ReportsStore
     from program_cards import ProgramCards
     world = W4EWorld(tmp_path, monkeypatch, programs=2, members=2)
     world.step()
+    CardsStore(world.store)
+    ReportsStore(world.store)
+    with world.store.write("prog") as tx:
+        tx.execute("INSERT OR REPLACE INTO prog_cards_meta(key, value) VALUES ('migrated_at', '1.0')")
     path = world.path
     world.close()
     hub = AppRoomHub(path, cards=ProgramCards(tmp_path / "cards", tmp_path / "locks"))

@@ -176,6 +176,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 HERE = pathlib.Path(__file__).resolve().parent
 STATIC = HERE / "static"
 sys.path.insert(0, str(HERE))
+import claude_reader  # noqa: E402
 from claude_reader import ClaudeReader, ReaderError, envelope  # noqa: E402
 sys.path.insert(0, str(HERE.parent / "scripts"))
 from engine.store import ProgNotMigrated, StaleBuildError  # noqa: E402  (the fail-closed cutover and breaking-epoch gates)
@@ -6271,42 +6272,6 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(e.code, {"error": str(e)})
 
     # @beacon[
-    #   id=opc-pane@Handler._app_metadata_route,
-    #   slice_labels=opc-pane,opc-agents-prompts,
-    #   kind=ast,
-    #   comment=GET /api/app/metadata: the browser's whole model catalog (efforts, claude_max, antigravity, refine, read_aloud) projected by model_catalog.app_metadata_projection() as {schema_version 1, models}, with an ETag hashed from those exact serialized bytes plus the companion commit so a live models.json edit changes it, If-None-Match answered 304, and an absent, unreadable or invalid catalog answered 503 models_catalog_unavailable with Cache-Control no-store and no models key at all (never an empty fake catalog).,
-    # ]
-    def _app_metadata_route(self, query):
-        """The one browser model catalog: content-pinned 200/304, fail-closed 503, never a second route."""
-        try:
-            if self.command not in ("GET", "HEAD"):
-                raise ReaderError(405, "method", "GET /api/app/metadata is read-only")
-        except ReaderError as error:
-            return self._json(error.code, {"schema_version": 1, "status": error.status, "error": str(error)})
-        try:
-            models = model_catalog.app_metadata_projection()
-        except model_catalog.InvalidModelsConfig as error:
-            failure = json.dumps({"schema_version": 1,
-                                  "error": {"code": "models_catalog_unavailable", "message": str(error)}},
-                                 ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-            return self._send(503, failure, cache_control="no-store")
-        body = json.dumps({"schema_version": 1, "models": models},
-                          ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-        source = getattr(self.server, "companion_source", None)
-        commit = source.get("commit") if isinstance(source, dict) else None
-        etag = '"' + hashlib.sha256(str(commit or "").encode("utf-8") + b"\n" + body).hexdigest() + '"'
-        match = self.headers.get("If-None-Match")
-        if match is not None:
-            tags = {tag.strip() for tag in match.split(",")}
-            if "*" in tags or etag in tags or "W/" + etag in tags:
-                self.send_response(304)
-                self.send_header("ETag", etag)
-                self.send_header("Cache-Control", "no-cache")
-                self.end_headers()
-                return
-        return self._send(200, body, cache_control="no-cache", headers={"ETag": etag})
-
-    # @beacon[
     #   id=opc-pane@Handler._read_aloud_route,
     #   slice_labels=opc-pane,
     #   kind=ast,
@@ -6431,15 +6396,15 @@ class Handler(BaseHTTPRequestHandler):
 
     # @beacon[
     #   id=opc-pane@Handler._app_metadata_route,
-    #   slice_labels=opc-app-surface,opc-pane,opc-marks,
+    #   slice_labels=opc-app-surface,opc-pane,opc-marks,opc-agents-prompts,
     #   kind=ast,
-    #   comment=The one same-origin GET metadata surface builds all twelve registry families fail-closed, preserves the model projection and sends commit-pinned strong ETags with empty conditional 304 replies. Bare test servers resolve HEAD through the builder; no duplicate route or fallback registry exists.,
+    #   comment=The one same-origin GET/HEAD metadata surface builds all twelve registry families fail-closed (preserving the AP-P4 models projection and HTTP 503 models_catalog_unavailable with Cache-Control no-store on invalid models.json, and HTTP 500 metadata_unavailable on other registry failures) and sends commit-pinned strong ETags with empty conditional 304 replies. No duplicate route or fallback registry exists.,
     # ]
     def _app_metadata_route(self, query):
         """Serve the authoritative metadata representation, or a source-specific structured failure."""
         try:
             self._claude_origin()
-            if self.command != "GET":
+            if self.command not in ("GET", "HEAD"):
                 raise ToolError(405, "App metadata is GET only")
             if query:
                 raise ToolError(400, "App metadata takes no query parameters")
@@ -6458,6 +6423,13 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(error.code, structured_http_error(error.code, {
                 "status": getattr(error, "status", "request"), "error": str(error)}))
         except Exception as error:
+            if isinstance(error, model_catalog.InvalidModelsConfig) or isinstance(
+                    getattr(error, "__cause__", None), model_catalog.InvalidModelsConfig):
+                cause = error if isinstance(error, model_catalog.InvalidModelsConfig) else error.__cause__
+                failure = json.dumps({"schema_version": 1,
+                                      "error": {"code": "models_catalog_unavailable", "message": str(cause)}},
+                                     ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+                return self._send(503, failure, cache_control="no-store")
             return self._json(500, {"ok": False, "error": {
                 "code": "metadata_unavailable", "severity": "error", "message": str(error),
                 "details": {"source": getattr(error, "source", "app_metadata"),
@@ -7130,8 +7102,6 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(405, {"schemaVersion": 1, "status": "request", "error": "glimpse pages are GET only"})
         if parsed.path in ("/api/pane-quiet", "/api/pane-activity"):
             return self._activity_route(parsed.path, parsed.query)
-        if parsed.path == "/api/app/metadata":
-            return self._app_metadata_route(parsed.query)
         if parsed.path.startswith("/api/read-aloud/"):
             return self._read_aloud_route(parsed.path, parsed.query)
         if parsed.path == "/api/pins":

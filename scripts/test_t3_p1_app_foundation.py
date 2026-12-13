@@ -272,23 +272,32 @@ def test_at_t3_01_marks_registry_descriptors_and_readonly_polling(tmp_path, monk
         assert hasattr(kind_cls, "ops")
         assert descs["kinds"][kind_name]["name"] == kind_name
 
-    # [ap:R8N6LO] zero-write read-only Store.reader() polling preserved
+    # [ap:R8N6LO] zero-write read-only Store.reader() polling preserved (via W5-B.1 AppRoomHub)
+    import app_room_hub
+    import hub_fixture
+
     db_path, _settings = scenario(tmp_path, monkeypatch)
     sql_rows(db_path, "INSERT INTO mark_meta VALUES ('round_reads_since', ?, ?)", ("1234.5", T0))
-    rr = RoundReads(clock=lambda: 1234.5)
-    reg_live = marks.Registry({"round-reads": marks.RoundReadsKind(rr)})
+    prev_hub = app_room_hub._default_hub
+    hub = hub_fixture.bind(db_path)
+    try:
+        rr = RoundReads(clock=lambda: 1234.5)
+        reg_live = marks.Registry({"round-reads": marks.RoundReadsKind(rr)})
 
-    writes: list[str] = []
-    orig_write = Store.write
+        writes: list[str] = []
+        orig_write = Store.write
 
-    def spy_write(self, *args, **kwargs):
-        writes.append(repr((args, kwargs)))
-        return orig_write(self, *args, **kwargs)
+        def spy_write(self, *args, **kwargs):
+            writes.append(repr((args, kwargs)))
+            return orig_write(self, *args, **kwargs)
 
-    monkeypatch.setattr(Store, "write", spy_write)
-    reply = reg_live.kind("round-reads").read("claude:cc-11111111-2222-4333-8444-555555555555", rev=None)
-    assert reply["kind"] == "round-reads"
-    assert writes == [], f"Read-only mark poll unexpectedly invoked Store.write: {writes}"
+        monkeypatch.setattr(Store, "write", spy_write)
+        reply = reg_live.kind("round-reads").read("claude:cc-11111111-2222-4333-8444-555555555555", rev=None)
+        assert reply["kind"] == "round-reads"
+        assert writes == [], f"Read-only mark poll unexpectedly invoked Store.write: {writes}"
+    finally:
+        hub.stop()
+        app_room_hub.set_hub(prev_hub)
 
 
 def test_at_t3_01_oc_history_settings_mark_storage_aligned_and_stdlib_safe():

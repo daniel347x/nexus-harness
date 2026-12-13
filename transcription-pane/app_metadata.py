@@ -171,7 +171,11 @@ def build_metadata(*, config_dir: Path | None = None, commit: str | None = None)
     provider_path = config / "allocator-providers.json"
     stamp_path = config / "stamp_rows.json"
     native_path = config / "native_surface.toml"
-    models = _source(model_path, lambda: model_catalog.app_metadata_projection(path=model_path))
+    models = _source(
+        model_path,
+        lambda: (model_catalog.app_metadata_projection() if config_dir is None
+                 else model_catalog.app_metadata_projection(path=model_path)),
+    )
     providers = _source(provider_path, lambda: _providers(provider_path))
     stamps = _source(stamp_path, lambda: oc_stamp.descriptor_dict(path=stamp_path))
     agents = _standing(config)
