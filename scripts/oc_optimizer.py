@@ -2,6 +2,7 @@
 """oc_optimizer.py — the wall-clock optimizer's scripts: the digest, and the pass's start, end, skip and status.
 
     bash /mnt/e/__daniel347x/__Dan_Root/__repos/opencode-companion/scripts/oc.sh optimizer start "[ap:ROOT]" [--mode clock|tower|veto] [--note-file F] [--agent A] [--dry-run]
+    bash …/oc.sh optimizer resume "[ap:ROOT]" --session ID --mode tower|veto [--note-file F] [--dry-run]
     bash …/oc.sh optimizer done "[ap:ROOT]" --hot-list "[ap:H]" --next 3h|none [--why-file F]
     bash …/oc.sh optimizer skip "[ap:ROOT]" --until 2026-12-05T03:00Z|4h|done --why-file F   ·   --clear
     bash …/oc.sh optimizer release "[ap:ROOT]" --session ID --why-file F
@@ -23,7 +24,9 @@ builds no digest, writes a Tower clearance prompt, leaves clock-mode pass state 
 side-channel veto seat (`--mode veto`, its page [ap:QBVKQP]): one frontier seat that rules `pass` or `fail` on one
 specification draft or remediation revision, named in its note, on side channels, inferred state and brittle made-up
 algorithms alone; its seat is the `side_channel_veto` ladder (built in: Neon xhigh, then Opus 5.5 xhigh, never cheaper),
-its birth row `ANALYST.veto`, and it writes no optimizer state. Clock passes end with `done`, which
+its birth row `ANALYST.veto`, and it writes no optimizer state. `resume` continues a Tower flight or a veto seat warm
+on a new socket composed exactly as a start's (so the architecture paragraph and the `SkyView:` line come from this
+module, never from a Conductor's copy), through `oc_seat.sh resume`. Clock passes end with `done`, which
 records what the pass assessed; `skip` is the Conductor's recorded exception; `release` is the operator's word that a
 pass which cannot settle holds its slot no longer; `status` says what is due where. `sweep` is the
 oc-optimizer.timer's doorbell (every 30 minutes, installed by `install` on the Manager's or the Desk's word): it reminds
@@ -1183,7 +1186,7 @@ def compose_prompt(*, program: str, records: dict, since: float | None = None, u
             f"From the Conductor: {note_text}",
             "",
             f"Run every oc_* command as bash {stable_entry('scripts/oc.sh', origin=__file__)} ‹name›.",
-            "End with your clearance ruling (`cleared` or `not cleared`) in `## Result` of this socket; never overwrite the clock-mode `🏎️ Wall-clock hot list` and never call `oc.sh optimizer done`.",
+            "End with your clearance ruling (`cleared` or `not cleared`) in `## Result` of this socket, opening with one line confirming in writing that you read the SkyView in full and held architecturally correct design above every other decision; never overwrite the clock-mode `🏎️ Wall-clock hot list` and never call `oc.sh optimizer done`.",
         ]) + "\n"
     hot = records.get("hot_list")
     home = (f"📁 Working notes {records['working']['uuid'][:8]}" if records.get("working") else "the root " + program)
@@ -1271,6 +1274,19 @@ def start_seat(agent: str, socket: str, program: str | None, *, row: str = ROW) 
             receipt = None
     session = receipt.get("session") if isinstance(receipt, dict) else None
     return (session if isinstance(session, str) and session else None), out, done.returncode
+
+
+def resume_command(session: str, socket: str, *, row: str, script: Path | None = None) -> list[str]:
+    """The one warm resume of a Tower or veto seat: oc_seat.sh resume ‹session› --socket … --row ‹row› --no-wait
+    (any backend: ses_, cc- or agy-), the row a send stamp."""
+    return ["bash", str(script or SEAT_SCRIPT), "resume", session, "--socket", socket, "--row", row, "--no-wait"]
+
+
+def resume_seat(session: str, socket: str, *, row: str) -> tuple[int, str]:
+    """oc_seat.sh resume … --no-wait → (its exit code, its output); exit 3 means the seat's context is full."""
+    done = subprocess.run(resume_command(session, socket, row=row, script=HERE / "oc_seat.sh"),
+                          capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=SEAT_START_S)
+    return done.returncode, (done.stdout or "") + (done.stderr or "")
 
 
 def wait_line(sid: str) -> str:
@@ -1467,6 +1483,89 @@ def cmd_start(program: str, *, agent: str | None = None, note: str | None = None
     print(f"🛎️ Collect it beside your wait, {bg}; exit 2 = still running, start the same wait again:\n   {wait_line(sid)}")
     print(f"   Record it as support (quick_state.support, or ConductorState in_flight): wall-clock optimizer · "
           f"{socket} · {sid}. Its Result's Act-now items are yours to adopt, adapt or decline, one line each.")
+    return 0
+
+
+# @beacon[
+#   id=oc-optimizer@cmd_resume,
+#   slice_labels=opc-optimizer-clock,opc-basic,
+#   kind=ast,
+#   comment=Resume a Tower flight or a side-channel veto seat warm on a new socket whose prompt compose_prompt writes exactly as a start does (the Tower's architecture paragraph and the SkyView line from the engine record included, never a Conductor's copy), then oc_seat.sh resume --no-wait on any backend with the mode's send-stamp row (resume_seat). Conductor hold first; a clock pass is never resumed; veto mode needs the draft in its note; exit 3 when the seat's context is full (start a fresh one). A Tower's session moves to the front of tower_history; nothing else of optimizer state changes. Dry runs read only.,
+# ]
+def cmd_resume(program: str, session: str, *, mode: str, note: str | None = None, dry_run: bool = False) -> int:
+    if mode not in ("tower", "veto"):
+        print(f"❌ --mode {mode!r}: resume takes tower or veto; a clock pass is started fresh. Nothing resumed.")
+        return 2
+    veto = mode == "veto"
+    if veto and not (note and note.strip()):
+        print("❌ --mode veto rules on one specification draft or remediation revision: name it in --note-file "
+              "(its handle and rev, its author's session id, and the `fail` it answers). Nothing resumed.")
+        return 2
+    if not SID.fullmatch(session or ""):
+        print(f"❌ {session!r} is not a session id (ses_…, cc-… or agy-…). Nothing resumed.")
+        return 2
+    _require_conductor_hold(program)
+    row = VETO_ROW if veto else TOWER_ROW
+    facts = program_facts(program)
+    if facts.get("error"):
+        print(f"❌ {program}'s program facts could not be read ({facts['error']}); nothing resumed")
+        return 1
+    try:
+        records = program_records(program)
+    except Exception as e:  # noqa: BLE001
+        print(f"❌ {program}'s records could not be read ({' '.join(str(e).split())[:200] or type(e).__name__}); "
+              "nothing resumed")
+        return 1
+    try:
+        from oc_seat_posture import closed_families
+        closure = closed_families(program)
+    except Exception as e:  # noqa: BLE001 — unreadable closure authority refuses, as a start does
+        print(f"❌ {program}'s allocator authority could not be read ({' '.join(str(e).split())[:200] or
+                                                                       type(e).__name__}); nothing resumed")
+        return 1
+    who = "the side-channel veto seat" if veto else "the Tower"
+    print(f"{'🛑' if veto else '🗼'} Warm resume of {who} · {session} · {program} · "
+          f"{'quick' if records['quick'] else 'full'} · {_title(records['name'])[:90]}")
+    parent = records["working"]["uuid"] if records.get("working") else program
+    title = socket_title(_now(), f"warm {session}", mode=mode)
+    prompt = compose_prompt(program=program, records=records, allocator=facts.get("allocator"),
+                            closed=closure.families, note=note, mode=mode)
+    if dry_run:
+        print(f"   socket (not written): {title} #prog-recon beneath {parent}")
+        print("   its prompt:\n" + "\n".join("     │ " + line for line in prompt.rstrip("\n").splitlines()))
+        print("   would run: " + " ".join(resume_command(session, "[ap:‹socket›]", row=row)))
+        print("🧪 dry run: nothing written, nothing sent.")
+        return 0
+    try:
+        socket = write_socket(parent, title, prompt)
+    except Exception as e:  # noqa: BLE001
+        print(f"❌ the socket could not be written beneath {parent} ({' '.join(str(e).split())[:200]}); nothing resumed")
+        return 1
+    print(f"   socket: {socket}")
+    try:
+        code, out = resume_seat(session, socket, row=row)
+    except (OSError, subprocess.SubprocessError) as e:
+        code, out = 1, f"{type(e).__name__}: {e}"
+    tail = "\n".join(out.strip().splitlines()[-6:])
+    if code == 3:
+        print(f"⏳ {session}'s context is full: start a fresh seat with `oc.sh optimizer start \"{program}\" --mode "
+              f"{mode} --note-file F` (it writes its own socket; complete the unused socket {socket}).\n{tail}")
+        return 3
+    if code != 0:
+        print(f"❌ the resume did not send (exit {code}); the socket {socket} is written. Resume it by hand:\n   "
+              + " ".join(resume_command(session, socket, row=row)) + f"\n{tail}")
+        return 1
+    if not veto:
+        def remember(state):
+            state["tower_history"] = [session, *(t for t in state.get("tower_history") or () if t != session)][
+                :HISTORY_CAP]
+            return state
+        mutate_state(program, remember)
+    import oc_doorbell
+    bg = oc_doorbell.background_how(oc_doorbell.nearest_runtime(os.environ))
+    print(f"🚀 {who[0].upper() + who[1:]} resumed warm: {session} · socket {socket}")
+    print(f"🛎️ Collect it beside your wait, {bg}; exit 2 = still running, start the same wait again:\n   "
+          f"{wait_line(session)}")
     return 0
 
 
@@ -2487,6 +2586,15 @@ def main(argv: list[str] | None = None) -> int:
     s.add_argument("--agent", help="another frontier seat (a quick-* agent), as a StageConfiguration "
                                    "wallclock_optimizer row or a Brief line names it")
     s.add_argument("--dry-run", action="store_true", help="read and choose only: print the seat, socket and prompt")
+    rs = sub.add_parser("resume", help="resume a Tower flight or a side-channel veto seat warm on a new socket whose "
+                                       "prompt is composed as a start's (architecture paragraph and SkyView line "
+                                       "included); exit 3 when its context is full")
+    rs.add_argument("program", help='program root handle, e.g. "[ap:BJZ5G4]"')
+    rs.add_argument("--session", required=True, help="the Tower's or veto seat's session id (ses_…, cc-… or agy-…)")
+    rs.add_argument("--mode", choices=("tower", "veto"), required=True, help="tower or veto")
+    rs.add_argument("--note-file", help="the revised draft by handle and rev, what changed, its author's session id "
+                                        "(veto: required, with the `fail` it answers); - reads stdin")
+    rs.add_argument("--dry-run", action="store_true", help="print the socket and prompt; write and send nothing")
     dn = sub.add_parser("done", help="the pass's last act: when it ended and when the next is due")
     dn.add_argument("program")
     dn.add_argument("--hot-list", required=True, help='the program\'s 🏎️ Wall-clock hot list, "[ap:H]"')
@@ -2536,6 +2644,9 @@ def main(argv: list[str] | None = None) -> int:
     if args.verb == "start":
         return cmd_start(_handle(args.program), agent=args.agent, note=_read_text(args.note_file),
                          dry_run=args.dry_run, mode=args.mode)
+    if args.verb == "resume":
+        return cmd_resume(_handle(args.program), args.session, mode=args.mode, note=_read_text(args.note_file),
+                          dry_run=args.dry_run)
     if args.verb == "done":
         return cmd_done(_handle(args.program), args.hot_list, args.next, _read_text(args.why_file))
     if args.verb == "skip":

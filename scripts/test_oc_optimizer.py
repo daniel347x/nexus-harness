@@ -1610,6 +1610,92 @@ def test_the_veto_row_is_its_own_registered_identity_never_a_clock_pass_or_a_tow
     assert projected["passes"] == [] and projected["excluded_towers"] == []
 
 
+# ------------------------------------------------------------------------------ warm resume: Tower and veto seat
+
+TOWER_SID = "ses_d904956b2ffemG8mZQeJ7HmwOh"
+
+
+@pytest.fixture
+def resume_env(start_env, monkeypatch):
+    """start_env plus a recorded oc_seat.sh resume call (its exit code set per test)."""
+    seen = start_env
+    seen["resume_code"] = 0
+
+    def fake_resume(session, socket, *, row):
+        seen.update(resumed=session, resume_socket=socket, resume_row=row)
+        return seen["resume_code"], "✉️ follow-up sent"
+    monkeypatch.setattr(O, "resume_seat", fake_resume)
+    return seen
+
+
+def test_a_warm_tower_resume_carries_the_architecture_paragraph_and_the_skyview_line_from_code(
+        resume_env, state, monkeypatch, capsys):
+    full = {**RECORDS, "name": "[ap:ROOTAA] PROGRAM · The composer", "quick": False, "plan": "[ap:STATES]",
+            "skyview": "[ap:SKYVW1]", "skyview_known": True}
+    monkeypatch.setattr(O, "program_records", lambda p: dict(full))
+    O.save_state("[ap:ROOTAA]", {"tower_history": ["ses_other", TOWER_SID]})
+    note = state / "rev.txt"
+    note.write_text("Revalidate rev 6 of [ap:SPEC02]: §3.2 changed; author session cc-author1\n")
+    assert O.main(["resume", "ROOTAA", "--session", TOWER_SID, "--mode", "tower", "--note-file", str(note)]) == 0
+    out = capsys.readouterr().out
+    prompt = resume_env["content"]
+    assert prompt == O.compose_prompt(program="[ap:ROOTAA]", records=full, allocator=facts(units=[])["allocator"],
+                                      closed={"chatgpt"}, note=note.read_text(), mode="tower")   # the one composer
+    for line in ("**🏛️ Your primary purpose is correct architecture: your absolute first priority, with no exceptions**",
+                 "SkyView: [ap:SKYVW1] (the program's engine record): read it in full before your first round",
+                 "From the Conductor: Revalidate rev 6 of [ap:SPEC02]"):
+        assert line in prompt, line
+    assert resume_env["name"].startswith("⚡ QUICK · THE TOWER · WALL-CLOCK OPTIMIZER · ")
+    assert resume_env["resumed"] == TOWER_SID and resume_env["resume_socket"] == "[ap:SOCKET]"
+    assert resume_env["resume_row"] == O.TOWER_ROW and "agent" not in resume_env       # no fresh seat started
+    assert O.load_state("[ap:ROOTAA]")["tower_history"][:2] == [TOWER_SID, "ses_other"]
+    assert f"oc_seat.sh wait {TOWER_SID} --max 3000" in out and "resumed" in out
+
+
+def test_a_warm_veto_resume_uses_its_own_prompt_and_row_and_needs_the_draft(resume_env, state, capsys):
+    before = O.load_state("[ap:ROOTAA]")
+    assert O.cmd_resume("[ap:ROOTAA]", TOWER_SID, mode="veto") == 2
+    assert "content" not in resume_env and "resumed" not in resume_env
+    assert O.cmd_resume("[ap:ROOTAA]", TOWER_SID, mode="veto", note="[ap:SPEC02] rev 7, answering fail 1") == 0
+    assert resume_env["content"].startswith("session_role: SIDE_CHANNEL_VETO\n")
+    assert "SkyView: none recorded; this quick program's job [ap:JOBJOB] stands in" in resume_env["content"]
+    assert resume_env["name"].startswith("⚡ QUICK · SIDE-CHANNEL VETO · ")
+    assert resume_env["resume_row"] == O.VETO_ROW
+    assert O.load_state("[ap:ROOTAA]") == before                                    # no optimizer state written
+    capsys.readouterr()
+
+
+def test_resume_refuses_a_clock_pass_and_a_malformed_session_and_reports_a_full_context(resume_env, capsys):
+    assert O.cmd_resume("[ap:ROOTAA]", TOWER_SID, mode="clock") == 2
+    assert O.cmd_resume("[ap:ROOTAA]", "not-a-session", mode="tower") == 2
+    assert "content" not in resume_env and "resumed" not in resume_env
+    capsys.readouterr()
+    resume_env["resume_code"] = 3
+    assert O.cmd_resume("[ap:ROOTAA]", TOWER_SID, mode="tower", note="rev 7") == 3
+    out = capsys.readouterr().out
+    assert "context is full" in out and "optimizer start" in out
+    resume_env["resume_code"] = 1
+    assert O.cmd_resume("[ap:ROOTAA]", TOWER_SID, mode="tower", note="rev 7") == 1
+
+
+def test_a_resume_dry_run_writes_and_sends_nothing(resume_env, state, capsys):
+    assert O.cmd_resume("[ap:ROOTAA]", TOWER_SID, mode="tower", note="rev 7", dry_run=True) == 0
+    out = capsys.readouterr().out
+    assert "│ session_role: WALLCLOCK_OPTIMIZER" in out
+    assert f"resume {TOWER_SID} --socket [ap:‹socket›] --row {O.TOWER_ROW} --no-wait" in out
+    assert "content" not in resume_env and "resumed" not in resume_env
+    assert not (state / "programs" / "ROOTAA.json").exists()
+
+
+def test_resume_seat_runs_oc_seat_resume_with_the_send_stamp_row(monkeypatch):
+    from types import SimpleNamespace
+    seen = []
+    monkeypatch.setattr(O.subprocess, "run", lambda cmd, **_k: seen.append(cmd) or SimpleNamespace(
+        returncode=0, stdout="sent\n", stderr=""))
+    assert O.resume_seat(TOWER_SID, "[ap:SOCKET]", row=O.TOWER_ROW) == (0, "sent\n")
+    assert seen[0][2:] == ["resume", TOWER_SID, "--socket", "[ap:SOCKET]", "--row", O.TOWER_ROW, "--no-wait"]
+
+
 # ------------------------------------------------------------------------------ C01JB2 & backfill-state
 
 def test_no_optimizer_scheduling_hook_in_seat_and_no_runtime_dispatch_import():
