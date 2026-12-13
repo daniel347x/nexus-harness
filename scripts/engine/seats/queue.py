@@ -37,7 +37,7 @@ import sys
 import time
 from typing import Iterator
 
-from ..store import Store
+from ..store import Store, StoreError
 from . import clock
 
 SCHEMA_NAME = "seats.queue"
@@ -147,6 +147,11 @@ SCHEMA = (
         "DROP TABLE seats_findings_v4",
         "CREATE INDEX IF NOT EXISTS seats_findings_kind ON seats_findings(role, finding_kind, subject_kind, subject_ref)",
     ),
+    # W5-B.9: the ingress Mail identity, not the native receipt or the outgoing batch reply's message_id.
+    (
+        "ALTER TABLE seats_items ADD COLUMN mail_id INTEGER NULL",
+        "CREATE UNIQUE INDEX IF NOT EXISTS seats_items_mail ON seats_items(mail_id) WHERE mail_id IS NOT NULL",
+    ),
 )
 OPEN = ("new", "held", "urgent")   # an item still owed something: a disposition, or an answer from the primary
 OUT = ("composed", "sent", "replied")   # a batch out with the primary: its items ride no other batch until it settles
@@ -159,7 +164,7 @@ _COUNTERS = {"next_item": "item", "next_batch": "batch"}
 
 def ensure(store: Store) -> None:
     clock.ensure(store)
-    store.schema(SCHEMA_NAME, SCHEMA)
+    store.schema(SCHEMA_NAME, SCHEMA, min_writer_version=0, min_reader_version=0)
 
 
 def _dump(value) -> str:
@@ -210,9 +215,9 @@ def _extract_reason(mapping: dict) -> tuple[str | None, str | None]:
     return None, None
 
 
-def _extract_item_typed(value: dict) -> tuple[str | None, str | None, str | None, str | None, str | None, int]:
+def _extract_item_typed(value: dict) -> tuple:
     """One queue item's typed mirror: (subject_kind, subject_ref, reason_kind, reason_detail, program_ap,
-    unanswered_asked). Accepts both a plain item and the watch envelope that wraps it under ``item``."""
+    unanswered_asked, mail_id). Accepts a plain item or watch envelope; only an integer is a Mail identity."""
     entry = value.get("item") if isinstance(value.get("item"), dict) else value
     detail = entry.get("detail") if isinstance(entry.get("detail"), dict) else {}
     raw_kind = value.get("subject_kind") or entry.get("subject_kind") or detail.get("subject_kind")
@@ -231,8 +236,25 @@ def _extract_item_typed(value: dict) -> tuple[str | None, str | None, str | None
     program_ap = (value.get("program_ap") or value.get("program") or entry.get("program_ap")
                   or entry.get("program") or detail.get("program"))
     unanswered_asked = int(value.get("unanswered_asked") or 0)
+    mid = value.get("mail_id")
     return (subject_kind, subject_ref, reason_kind, reason_detail,
-            str(program_ap) if program_ap else None, unanswered_asked)
+            str(program_ap) if program_ap else None, unanswered_asked, mid if type(mid) is int else None)
+
+
+def _upsert_item_row(tx, role: str, n: int, item_dict: dict) -> None:
+    """The single item writer: persist the JSON document and every indexed SQL mirror together."""
+    value = {**item_dict, "n": int(n), "state": item_dict.get("state") or "new",
+             "at": float(item_dict.get("at") or 0)}
+    typed = _extract_item_typed(value)
+    value["mail_id"] = typed[-1]
+    tx.execute(
+        "INSERT INTO seats_items(role, n, state, at, body, subject_kind, subject_ref, reason_kind, "
+        "reason_detail, program_ap, unanswered_asked, mail_id) VALUES (?,?,?,?,?,?,?,?,?,?,?,?) "
+        "ON CONFLICT(role, n) DO UPDATE SET state=excluded.state, at=excluded.at, body=excluded.body, "
+        "subject_kind=excluded.subject_kind, subject_ref=excluded.subject_ref, "
+        "reason_kind=excluded.reason_kind, reason_detail=excluded.reason_detail, "
+        "program_ap=excluded.program_ap, unanswered_asked=excluded.unanswered_asked, mail_id=excluded.mail_id",
+        (role, int(n), value["state"], value["at"], _dump(value), *typed))
 
 
 def _extract_batch_typed(value: dict) -> tuple[int, float | None, float | None, str | None, str | None,
@@ -302,17 +324,7 @@ def _save(tx, role: str, before: dict, after: dict) -> None:
                 continue
             body = _dump(value)
             if name == "items":
-                subject_kind, subject_ref, reason_kind, reason_detail, program_ap, unanswered_asked = \
-                    _extract_item_typed(value)
-                tx.execute(
-                    "INSERT INTO seats_items(role, n, state, at, body, subject_kind, subject_ref, reason_kind, "
-                    "reason_detail, program_ap, unanswered_asked) VALUES (?,?,?,?,?,?,?,?,?,?,?) "
-                    "ON CONFLICT(role, n) DO UPDATE SET state=excluded.state, at=excluded.at, body=excluded.body, "
-                    "subject_kind=excluded.subject_kind, subject_ref=excluded.subject_ref, "
-                    "reason_kind=excluded.reason_kind, reason_detail=excluded.reason_detail, "
-                    "program_ap=excluded.program_ap, unanswered_asked=excluded.unanswered_asked",
-                    (role, int(k), value.get("state") or "new", float(value.get("at") or 0), body,
-                     subject_kind, subject_ref, reason_kind, reason_detail, program_ap, unanswered_asked))
+                _upsert_item_row(tx, role, int(k), value)
             elif name == "batches":
                 (urgent, sent_at, settled_at, desk_state, desk_run_id, offer_token, offer_accepted_at_ms,
                  item_count, message_id) = _extract_batch_typed(value)
@@ -359,7 +371,7 @@ def _save(tx, role: str, before: dict, after: dict) -> None:
 #   id=engine-seats@queue_admit,
 #   slice_labels=opc-engine,opc-data-map,
 #   kind=ast,
-#   comment=Allocate a standing role's next item number and write the new queue entry into engine.sqlite3 seats_items (default state sending), with its typed subject/reason/program mirror columns filled from the item on every write.,
+#   comment=Allocate a local synchronous item's number and write its queue entry with synchronized JSON and SQL mirrors. Mail-bound inbox items instead reserve their number before external capture and commit through commit_inbox_enqueue.,
 # ]
 def admit(store: Store, role: str, fields: dict, *, now: float | None = None) -> int:
     """Allocate the role's next item number and write the item (``state`` default ``sending``) → its number."""
@@ -369,6 +381,97 @@ def admit(store: Store, role: str, fields: dict, *, now: float | None = None) ->
         doc["next_item"] = n + 1
         doc["items"][str(n)] = {"state": "sending", **fields, "n": n, "at": at}
     return n
+
+
+def reserve_item_number(store: Store, role: str = "inbox") -> int:
+    """Reserve only a role counter, holding no lock during the caller's later external record capture."""
+    ensure(store)
+    with store.write("seats") as tx:
+        row = tx.execute("SELECT value FROM seats_counters WHERE role=? AND name='item'", (role,)).fetchone()
+        n = int(row["value"]) if row is not None else 1
+        tx.execute("INSERT INTO seats_counters(role, name, value) VALUES (?, 'item', ?) "
+                   "ON CONFLICT(role, name) DO UPDATE SET value=excluded.value", (role, n + 1))
+    return n
+
+
+# @beacon[
+#   id=engine-seats@queue_commit_inbox_enqueue,
+#   slice_labels=opc-engine,opc-desk-delivery,opc-mail,
+#   kind=ast,
+#   comment=Commit a reserved inbox item and its injected Mail message atomically in seats+msg. Reuse an already bound key without another item and reject unrelated key collisions; admission stays sending and never claims delivery.,
+# ]
+def commit_inbox_enqueue(store: Store, mail, *, role: str = "inbox", n: int, item_fields: dict,
+                         mail_kwargs: dict, now: float | None = None) -> tuple[int, dict, bool]:
+    """Bind one reserved item to its integer Mail id; external record capture has already finished."""
+    ensure(store)
+    mail.require_live()
+    ts = time.time() if now is None else float(now)
+    with store.write(("seats", "msg")) as tx:
+        existing = mail.find_by_key_tx(tx, mail_kwargs["key"])
+        if existing is not None:
+            bound = tx.execute("SELECT n FROM seats_items WHERE role=? AND mail_id=?",
+                               (role, existing["id"])).fetchone()
+            if bound is None:
+                raise StoreError("Mail key already belongs to a message without this inbox binding")
+            return int(bound["n"]), existing, True
+        row = mail.send(**mail_kwargs, tx=tx)
+        item = {**item_fields, "n": int(n), "at": ts, "state": "sending", "mail_id": int(row["id"])}
+        _upsert_item_row(tx, role, n, item)
+        tx.event("seats.item_admitted", at=ts, program=item.get("program"), subject=f"📥{n}",
+                 module="seats", role=role, n=n, mail_id=int(row["id"]))
+        return n, row, False
+
+
+# @beacon[
+#   id=engine-seats@queue_on_mail_settled,
+#   slice_labels=opc-engine,opc-desk-delivery,opc-mail,
+#   kind=ast,
+#   comment=Mirror real Mail outcomes through the indexed seats_items.mail_id in the caller's transaction: sending becomes new on delivery or terminal undelivered on withdrawal/return. Never reopen handled items, invent a recipient or close a decision; absent isolated schemas are a no-op and pre-Step-5 inbox settlement fails loudly.,
+# ]
+def on_mail_settled(tx, msg: dict, attempt: dict | None = None, *, now: float | None = None) -> dict | None:
+    """Settle ingress from Mail's committed facts, not its enqueue receipt or a parsed body marker."""
+    if not tx.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='seats_items'").fetchone():
+        return None
+    if "mail_id" not in {r["name"] for r in tx.execute("PRAGMA table_info(seats_items)").fetchall()}:
+        if msg.get("recipient") == "role:inbox":
+            raise StoreError("seats_items.mail_id schema Step 5 required to settle role:inbox mail")
+        return None
+    row = tx.execute("SELECT role, n, state, at, body FROM seats_items WHERE mail_id=?", (msg["id"],)).fetchone()
+    if row is None or msg["state"] not in ("delivered", "withdrawn", "returned"):
+        return None
+    role, n = row["role"], int(row["n"])
+    item = json.loads(row["body"])
+    ts = float(now if now is not None else
+               (msg.get("settled_at") or msg.get("delivered_at") or msg.get("updated_at") or time.time()))
+    if msg["state"] == "delivered":
+        if row["state"] != "sending":
+            changed = False
+            for field in ("mail_id", "native_message_id", "delivered_to"):
+                value = int(msg["id"]) if field == "mail_id" else msg.get(field)
+                if item.get(field) is None and value is not None:
+                    item[field], changed = value, True
+            if changed:
+                _upsert_item_row(tx, role, n, item)
+            return item
+        item.update(state="new", at=ts, delivered_at=ts, mail_id=int(msg["id"]),
+                    delivered_to=msg.get("delivered_to"), native_message_id=msg.get("native_message_id"),
+                    message_id=msg.get("native_message_id") or f"M-{msg['id']}",
+                    delivery_evidence={"source": "mail_resolve" if attempt is None and msg.get("delivered_to") is None
+                                       else "mail_worker", "mail_id": int(msg["id"]),
+                                       "attempt_id": attempt.get("id") if isinstance(attempt, dict) else None,
+                                       "settled_at": ts})
+        _upsert_item_row(tx, role, n, item)
+        tx.event("seats.item_arrived", at=ts, program=item.get("program"), session=msg.get("delivered_to"),
+                 subject=f"📥{n}", module="seats", role=role, n=n, mail_id=int(msg["id"]),
+                 sender=item.get("sender"), sender_kind=item.get("sender_kind"), text=str(item.get("text") or "")[:300],
+                 delivered_to=msg.get("delivered_to"), native_message_id=msg.get("native_message_id"))
+    elif row["state"] == "sending":
+        item.update(state="undelivered", settled_at=ts, undelivered_state=msg["state"],
+                    undelivered_reason=msg.get("why") or msg["state"])
+        _upsert_item_row(tx, role, n, item)
+        tx.event("seats.item_undelivered", at=ts, program=item.get("program"), subject=f"📥{n}", module="seats",
+                 role=role, n=n, mail_id=int(msg["id"]), mail_state=msg["state"], reason=item["undelivered_reason"])
+    return item
 
 
 # ---------------------------------------------------------------------------------------------- the shared readings
@@ -399,7 +502,7 @@ def unseen(doc: dict, *, older_than: float, now: float) -> list[dict]:
 #   id=engine-seats@queue_prune,
 #   slice_labels=opc-engine,opc-desk-delivery,
 #   kind=ast,
-#   comment=Age out one role's settled items, finished batches and old findings, retaining a row still owed something, a stalled unanswered question nobody has cleared (RETAIN_UNTIL_CLEARED, W2-B P5), held for a fork's doorbell or answering a watch cause. Given a Store, a batch's Desk record is read from the typed seats_batches columns (desk_state, desk_run_id, offer_token, offer_accepted_at_ms) through seats_batches_desk_held, never from the display body: an offering row stays until reconcile_offers makes it terminal, and a claimed/accepted row stays without a run id or with a starting/running run that never stamped offer_accepted_at_ms, the reason logged; only a batch not yet persisted falls back to its body record, and a persisted row whose typed desk_state is outside offering/claimed/accepted is pruned. The intake cursor finding (finding_kind='meta_cursor') is never pruned. The desk_runs read is plain Store.read and engine.desk is never imported, so the check runs inside the caller's own seats transaction; no Store prunes by age alone.,
+#   comment=Age out settled items, including terminal undelivered by settled_at, finished batches and old findings. Keep OPEN/KEEP items, uncleared stalled questions and watch causes, and active typed Desk offers until acceptance is proved. The intake cursor is never pruned; Desk checks are plain reads without control-owner imports.,
 # ]
 def prune(doc: dict, old: float, *, store: Store | None = None) -> int:
     """Settled items, finished batches and findings last touched before ``old`` leave the queue document (the log keeps

@@ -2785,14 +2785,19 @@ class Room:
                             items=items, more=more, cursor=next_cursor)
 
     @_query
-    def mail_get(self, message_id: int | str, *, body: bool = False) -> dict:
-        """One message's envelope, its record anchors and attempts, and its body only when asked for it."""
-        mid = _parse_mail_id(message_id)
+    def mail_get(self, message_id: int | str | None = None, *, key: str | None = None, body: bool = False) -> dict:
+        """Read one envelope, records and attempts by id OR retained unique key, never migrating or sending."""
+        if (message_id is None) == (key is None):
+            raise ValueError("mail_get requires exactly one message id or key")
+        mid = _parse_mail_id(message_id) if message_id is not None else None
+        label = f"M-{mid}" if mid is not None else f"with key {key!r}"
         if not self._has_table("msg_messages"):
-            return self._answer(error=("not_found", f"no message M-{mid}"))
-        rows = self.store.read("SELECT * FROM msg_messages WHERE id = ?", (mid,))
+            return self._answer(error=("not_found", f"no message {label}"))
+        rows = (self.store.read("SELECT * FROM msg_messages WHERE key = ?", (key,)) if key is not None else
+                self.store.read("SELECT * FROM msg_messages WHERE id = ?", (mid,)))
         if not rows:
-            return self._answer(error=("not_found", f"no message M-{mid}"))
+            return self._answer(error=("not_found", f"no message {label}"))
+        mid = int(rows[0]["id"])
         data = _mail_summary(rows[0], now=float(self.clock()), include_body=bool(body))
         data["records"] = ([dict(r) for r in self.store.read(
             "SELECT * FROM msg_records WHERE message_id = ? ORDER BY role, parent_uuid", (mid,))]

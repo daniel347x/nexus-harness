@@ -262,6 +262,9 @@ PROG_KINDS: tuple[str, ...] = ("prog.record_changed", "prog.wait_changed", "prog
 # alone beside its own rows in the same transaction; standing roles emit none. "fork.reported" (Tail Packet 3) is a
 # fork report's own record, likewise seats' alone.
 SEATS_KINDS: tuple[str, ...] = ("tenure.changed", "fork.reported")
+SEATS_QUEUE_KINDS: tuple[str, ...] = (
+    "seats.item_admitted", "seats.item_arrived", "seats.item_undelivered", "seats.reconcile_applied",
+)
 MARK_EVENT_KINDS: tuple[str, ...] = (
     "mark.changed", "mark.note_changed", "mark.view_changed", "mark.tag_def_changed", "mark.meta_changed",
 )
@@ -270,13 +273,14 @@ MARK_EVENT_KINDS: tuple[str, ...] = (
 RELAY_KINDS: tuple[str, ...] = ("relay.series_changed", "relay.leg_changed", "relay.piece_check_changed",
                                 "relay.audit_changed")
 EVENT_KINDS: tuple = (META_KINDS + SB_KINDS + ALLOC_KINDS + MSG_KINDS + STRAND_KINDS + DK_KINDS
-                      + SEATS_KINDS + PROG_KINDS + MARK_EVENT_KINDS + RELAY_KINDS)
+                      + SEATS_KINDS + SEATS_QUEUE_KINDS + PROG_KINDS + MARK_EVENT_KINDS + RELAY_KINDS)
 # kind → the module that may record it: one writer per kind (§7). steer.arrived is Meta's alone: the watches read it
 # (§19), and never write it.
 WRITERS: dict = {**{k: ("meta",) for k in META_KINDS}, **{k: ("sb",) for k in SB_KINDS},
                  **{k: ("alloc",) for k in ALLOC_KINDS}, **{k: ("msg",) for k in MSG_KINDS},
                  **{k: ("strand",) for k in STRAND_KINDS}, **{k: ("dk",) for k in DK_KINDS},
                  **{k: ("seats",) for k in SEATS_KINDS},
+                 **{k: ("seats",) for k in SEATS_QUEUE_KINDS},
                  **{k: ("prog",) for k in PROG_KINDS}, **{k: ("mark",) for k in MARK_EVENT_KINDS},
                  **{k: ("relay",) for k in RELAY_KINDS}}
 

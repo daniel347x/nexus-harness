@@ -447,6 +447,17 @@ def parser():
     _reason_arguments(abandon)
     reclaim = bk.add_parser("reclaim", parents=[common])
     reclaim.add_argument("--budget-s", type=float, dest="budget_s", default=10.0)
+    inbox = verbs.add_parser("inbox", parents=[common])
+    inbox_verbs = inbox.add_subparsers(dest="inbox_verb", required=True, parser_class=_Parser)
+    reconcile = inbox_verbs.add_parser("reconcile", parents=[common])
+    mode = reconcile.add_mutually_exclusive_group()
+    mode.add_argument("--dry-run", action="store_true")
+    mode.add_argument("--apply", action="store_true")
+    reconcile.add_argument("--role", choices=("inbox",), default="inbox")
+    reconcile.add_argument("--inspect-range", metavar="MIN:MAX")
+    reconcile.add_argument("--output-plan")
+    reconcile.add_argument("--plan-file")
+    reconcile.add_argument("--by")
     mail = verbs.add_parser("mail", parents=[common])
     mail.add_argument("sub", nargs="?")
     mail.add_argument("target", nargs="?")
@@ -727,8 +738,11 @@ def _mailbox(room):
     """The writable store this Room was read through, with one Mail bound to the same Meta and clock."""
     with (Store.open(room.store.path) if room.store.path is not None else nullcontext(room.store)) as store:
         from engine.desk.store import mirror_mail
+        from engine.seats import queue as seats_queue, batch as seats_batch
         Mail.ensure(store)
-        yield Mail(store, Seats(store), meta=room.meta, clock=room.clock, desk_mirror=mirror_mail)
+        seats_queue.ensure(store)
+        yield Mail(store, Seats(store), meta=room.meta, clock=room.clock, desk_mirror=mirror_mail,
+                   return_mirror=seats_batch.on_mail_returned, seats_mirror=seats_queue.on_mail_settled)
 
 
 def _mail_line(row):
@@ -752,6 +766,8 @@ _MIGRATION_INVALID_CODES = frozenset({"corrupt_conductor_state", "corrupt_journa
 
 def _command_verb(args):
     """Only an explicit command selects a writable store; every question stays on Room's reader."""
+    if args.verb == "inbox":
+        return args.inbox_verb == "reconcile" and bool(getattr(args, "apply", False))
     if args.verb == "allocator":
         return _allocator_write(args)
     if args.verb == "fork":
@@ -1077,9 +1093,35 @@ def _room_record(room, a):
     return room._answer(data=record.to_dict())
 
 
+def _inbox_reconcile(room, args):
+    """Load the scoped recovery primitive only for this explicit offline owner command."""
+    from engine.seats.inbox_reconcile import plan_reconcile, apply_reconcile_plan
+    if args.get("apply"):
+        if not args.get("plan_file") or args.get("output_plan") or args.get("inspect_range"):
+            raise ValueError("inbox reconcile --apply requires --plan-file and no planning options")
+        actor = _settlement_actor(room, args)
+        plan = json.loads(Path(args["plan_file"]).read_text(encoding="utf-8"))
+        return room._answer(data=apply_reconcile_plan(room.store, plan, actor=actor, now=room.clock()))
+    if args.get("plan_file") or args.get("by"):
+        raise ValueError("--plan-file and --by are apply options")
+    inspect_range = None
+    if args.get("inspect_range"):
+        parts = str(args["inspect_range"]).split(":")
+        if len(parts) != 2 or not all(p.isdigit() for p in parts):
+            raise ValueError("--inspect-range requires MIN:MAX")
+        inspect_range = tuple(map(int, parts))
+    plan = plan_reconcile(room.store, role=args.get("role") or "inbox", inspect_range=inspect_range, now=room.clock())
+    if args.get("output_plan"):
+        Path(args["output_plan"]).write_text(json.dumps(plan, ensure_ascii=False, sort_keys=True, indent=2) + "\n",
+                                             encoding="utf-8")
+    return room._answer(data=plan)
+
+
 def dispatch(room, args):
     a = vars(args)
     verb = a["verb"]
+    if verb == "inbox":
+        return _inbox_reconcile(room, a)
     if verb == "typed-migrate":
         return _typed_migrate(room, a)
     if verb in ("pause", "unpause"):
@@ -3000,6 +3042,14 @@ def present(answer, verb):
     """Present typed entities, allocator payloads and turns without treating errors, stale unknown data or subtype rows as core policy objects."""
     at, data = _at(answer["as_of"]), answer.get("data") or {}
     lines = []
+    if verb == "inbox" and data:
+        lines.append(f"inbox reconcile · plan {data.get('plan_sha256')} · as of {at}")
+        if "counts" in data:
+            lines.append(f"counts · {data['counts']}")
+        else:
+            lines.extend(f"📥{row['n']} · {row['disposition']}"
+                         + (f" · {row['unresolved_reason']}" if row.get("unresolved_reason") else "")
+                         for row in data.get("items", []))
     if verb == "typed-migrate":
         lines.extend(_typed_migrate_lines(data, at))
     if verb in ("pause", "unpause"):

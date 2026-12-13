@@ -161,10 +161,13 @@ def seats():
             from engine import desk as engine_desk
             from engine.msg import Mail
             from engine.seats import batch as seats_batch
+            from engine.seats import queue as seats_queue
             Mail.ensure(s.store)
+            seats_queue.ensure(s.store)
             s.mail = Mail(s.store, s, door=s.door,
                           desk_mirror=getattr(engine_desk, "mirror_mail", None),
-                          return_mirror=getattr(seats_batch, "on_mail_returned", None))
+                          return_mirror=getattr(seats_batch, "on_mail_returned", None),
+                          seats_mirror=seats_queue.on_mail_settled)
             _SEATS[key] = s
         return _SEATS[key]
 
@@ -604,8 +607,8 @@ def _canonical_asker(reply: str | None, program: str | None, sid: str | None = N
 
 def _ensure_decision_for_item(item: dict, *, decider: str, now: float) -> str:
     """One inbox item's decision, idempotently (engine.dk.Docket.open): D-N is opened OUTSIDE the seats transaction —
-    the store refuses widening one module's transaction into another — keyed ``inbox:<n>`` (or by an integer message
-    id), referenced by its 📥 token, and an item already carrying a decision keeps it unchanged. Docket.ensure runs
+    the store refuses widening one module's transaction into another — keyed BOTH by ``inbox:<n>`` and its integer
+    Mail id when present, referenced by its 📥 token. An item already carrying a decision keeps it. Docket.ensure runs
     first: admit/hold may run before anyone else opened the docket on a cold store. → the decision's id."""
     existing = item.get("decision_id")
     if isinstance(existing, str) and existing.startswith("D-"):
@@ -614,14 +617,16 @@ def _ensure_decision_for_item(item: dict, *, decider: str, now: float) -> str:
     s = seats()
     Docket.ensure(s.store)   # its schema step is a write of its own: never inside the queue's transaction
     n = int(item["n"])
-    message_id = item.get("message_id") if isinstance(item.get("message_id"), int) else None
+    message_id = item.get("mail_id")
+    if type(message_id) is not int:
+        message_id = item.get("message_id") if type(item.get("message_id")) is int else None
     program = str(item.get("program") or "").strip()
     row = Docket(s.store).open(
         asker=_canonical_asker(item.get("reply"), item.get("program"), item.get("sid")),
         decider=decider,
         program=program if _AP_HANDLE.fullmatch(program) else None,
         message=message_id,
-        key=None if message_id is not None else f"inbox:{n}",
+        key=f"inbox:{n}",
         refs=[{"kind": "inbox", "ref": f"{TOKEN}{n}"}],
         now=now,
     )
@@ -632,7 +637,7 @@ def _ensure_decision_for_item(item: dict, *, decider: str, now: float) -> str:
 #   id=oc-inbox-agent@admit,
 #   slice_labels=opc-allocator-agent,
 #   kind=ast,
-#   comment=oc_steer's half of every message to the inbox: admit allocates item N before the send (the message carries 📥N), recording a structured message's kinds and its delivery-table class (hold applies that class), and arrived marks it delivered and logs it (sender, program, how to reply, the text) once the send is confirmed; an item never confirmed stays out of the inbox's queue and its overdue check. A typed question ("question" in kinds) also opens its one D-N decision before the send (Docket.open, outside the seats transaction, keyed inbox:<n>, referenced by 📥<n>) and stamps decision_id on the item, so later holds and Desk offers reuse it.,
+#   comment=Admit a local synchronous inbox item for check-in, pending relay, alert or ring, retaining its sender, reply route and delivery class. Local arrived alone makes it visible; Mail steers instead use queue reservation, atomic seats+msg binding and on_mail_settled. A typed local question opens its one D-n outside the Seats transaction, keyed inbox:n, for later holds and Desk offers to reuse.,
 # ]
 def admit(*, session: str, sender: str, sender_kind: str, program: str | None, reply: str | None, sid: str | None,
           verb: str, under: str | None, text: str, now: float | None = None, state_dir=None, kinds=None,
@@ -660,11 +665,12 @@ def admit(*, session: str, sender: str, sender_kind: str, program: str | None, r
 
 
 def arrived(n: int, *, message_id: str | None = None, conversation: str | None = None, record: str | None = None,
-            now: float | None = None, state_dir=None, pending_retry: dict | None = None) -> None:
+             now: float | None = None, state_dir=None, pending_retry: dict | None = None) -> None:
+    """Arrive a synchronous local item once; Mail-bound ingress settles inside Mail's own transaction."""
     now = time.time() if now is None else now
     with transaction(state_dir) as state:
         item = (state.get("items") or {}).get(str(n))
-        if item is None:
+        if item is None or item.get("state") != "sending":
             return
         item.update(state="new", at=now, message_id=message_id)
         if pending_retry is not None:
@@ -681,10 +687,12 @@ def tagged(n: int, text: str) -> str:
     return f"{TOKEN}{n} · {text}"
 
 
-def _item(state: dict, n) -> dict:
+def _item(state: dict, n, *, allow_undelivered: bool = False) -> dict:
     item = (state.get("items") or {}).get(str(int(n)))
     if item is None or item.get("state") == "sending":
         raise ValueError(f"no inbox item {n} (`oc.sh inbox_agent queue` lists the open ones)")
+    if item.get("state") == "undelivered" and not allow_undelivered:
+        raise ValueError(f"inbox item {n} is undelivered and cannot be disposed of or requeued")
     if item.get("state") in FOR_CALL:
         who = (item.get("claim") or item.get("delivery") or {}).get("fork") or "a fork"
         raise ValueError(f"item {n} is {item['state']} for {who}'s doorbell, which brings it to the Manager; if that "
@@ -946,7 +954,7 @@ def requeue(n: int, *, session: str | None = None, now: float | None = None, sta
 
 def show(n: int, *, state_dir=None) -> dict:
     """Item N whole, whatever its state: the read-only view ``dismiss`` and ``requeue`` act on."""
-    return _item(load(state_dir), n)
+    return _item(load(state_dir), n, allow_undelivered=True)
 
 
 # @beacon[
@@ -986,12 +994,11 @@ def reply(n: int, text: str, *, rules: bool = False, session: str | None = None,
 
 # ----------------------------------------------------------------------------- one steer, in this process
 
-def steer(argv: list[str], *, relay: dict | None = None, on_delivered=None, on_dispatch=None,
+def steer(argv: list[str], *, relay: dict | None = None, on_dispatch=None,
           quiet: bool = True, engine: str | None = None) -> tuple[int, str]:
     """One `oc.sh steer` in this process, so the label and route come from oc_steer itself and the caller's identity
     is this session's own → (exit code, its printed output). `relay` (the primary's number, authority and this inbox's
-    title), `on_dispatch` (the exact native message bound before the first possible write: conversation, backend,
-    message id), `on_delivered` (the delivered conversation and message id) and `engine` (the engine's own label, for
+    title), `on_dispatch` (the pending Mail receipt, never delivery) and `engine` (the engine's own label, for
     the watch's owner card: P3 §4.6) are reachable from code only."""
     import oc_steer
     buf = io.StringIO()
@@ -999,7 +1006,7 @@ def steer(argv: list[str], *, relay: dict | None = None, on_delivered=None, on_d
     with contextlib.redirect_stdout(stream), contextlib.redirect_stderr(stream):
         try:
             ns = oc_steer.build_parser().parse_args(argv)
-            ns.relay, ns.on_delivered, ns.on_dispatch, ns.engine = relay, on_delivered, on_dispatch, engine
+            ns.relay, ns.on_dispatch, ns.engine = relay, on_dispatch, engine
             rc = asyncio.run(oc_steer.run(ns))
         except SystemExit as e:
             rc = e.code if isinstance(e.code, int) else 1
@@ -1860,7 +1867,7 @@ RECORD_ONLY = ("pause.changed", "session.closed", "session.captured", "session.f
                "mark.changed", "mark.note_changed", "mark.view_changed", "mark.tag_def_changed", "mark.meta_changed",
                "relay.series_changed", "relay.leg_changed", "relay.piece_check_changed", "relay.audit_changed",
                "prog.card_changed", "prog.owed_changed", "prog.report_changed", "prog.row_changed",
-               "fork.reported")
+               "fork.reported", "seats.item_admitted")
 DEFAULT_LOG_SINCE = "6h"
 DEFAULT_LOG_LIMIT = 50
 # High-volume Program Core / Switchboard journal kinds omitted from default `inbox_agent log` so recent inbox activity
@@ -1895,9 +1902,18 @@ def render_journal(e: dict) -> str | None:
     """One journal event (engine_events) as a log line, or None for a kind this log does not show (``RECORD_ONLY``
     among them)."""
     t = hhmm(e.get("at") or 0)
+    clip = lambda s, k=140: " ".join(str(s or "").split())[:k]
     ev, who = e.get("event"), e.get("program") or e.get("target") or e.get("key")
     if ev in RECORD_ONLY:
         return None
+    if ev == "seats.item_arrived":
+        return f"{t} {TOKEN}{e.get('n')} in · {e.get('sender')} · {clip(e.get('text'))}"
+    if ev == "seats.item_undelivered":
+        return (f"{t} ⚠️ {TOKEN}{e.get('n')} undelivered ({e.get('mail_state')}) "
+                f"· M-{e.get('mail_id')} · {clip(e.get('reason'))}")
+    if ev == "seats.reconcile_applied":
+        return (f"{t} inbox reconcile · {e.get('by')} · {e.get('counts')} "
+                f"· plan {str(e.get('plan_sha256') or '')[:12]}")
     cause = CAUSE_WORDS.get(e.get("cause") or "", e.get("cause") or "?")
     if ev == "steer.arrived":
         sender = " ".join(str(x) for x in (e.get("stamp_kind"), e.get("sender_kind")) if x)

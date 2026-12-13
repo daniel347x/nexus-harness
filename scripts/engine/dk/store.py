@@ -827,7 +827,7 @@ class Docket:
     #   id=dk@Docket.close,
     #   slice_labels=opc-decisions,opc-engine,
     #   kind=ast,
-    #   comment=Close or withdraw one decision — D-n or a DR-… ruling (a legacy ruling with no decision settles its desk row alone) — in the caller's transaction or ONE ("dk","desk","msg") write: the decision takes its closed/withdrawn shape; every linked Desk ruling still active or confirmed takes ONE CHECK-legal fate (moot/withdrawn → overrule/overruled, wiped → wipe/wiped, applied/delivered/answered → close/answered) under Dan > Manager > Desk rank (the Desk cannot touch manager, dan or legacy_fate; the Manager cannot touch dan), while a program_sealed closing preserves every ruling state and fate; every pending or held Mail row carrying the ruling (its decision id, its desk:ruling key, or a DR-… about) is withdrawn with mirror_desk=False; delivery states pending/claimed/failed/held become superseded; a retry is idempotent — no second fate row, no authority_rev bump, and when the decision already carries the same closing no dk_decisions.version bump and no second decision.closed event; 'engine' is accepted only for an automated program_sealed or card-free closing and is never written into authority_actor/actor_kind, and any other noncanonical actor (a session id included) is UnauthorizedAction; and one decision.closed event is emitted for a real change.,
+    #   comment=Close a D-n or DR ruling atomically with rank-checked CHECK-safe Desk fates and pending/held ruling-Mail withdrawal. A DR about match is restricted to ruling kind or Desk sender so an unrelated inbox steer is untouched. Preserve mirror_desk=False, seal pairing, canonical actor checks and idempotent versions, fates and decision.closed events.,
     # ]
     def close(self, decision_id, *, closing, by, why="", now=None, tx=None, desk=None, auto=False) -> dict:
         raw_id = _normal(decision_id)
@@ -864,7 +864,7 @@ class Docket:
             for rid in dict.fromkeys(rids):
                 clauses.append("key = ?")
                 args.append(f"desk:ruling:{rid}")
-                clauses.append("about = ?")
+                clauses.append("(about = ? AND (kind = 'ruling' OR sender = 'desk'))")
                 args.append(rid)
             if not clauses:
                 return
@@ -979,7 +979,7 @@ class Docket:
     #   id=dk@Docket.close_for_seal,
     #   slice_labels=opc-decisions,opc-engine,
     #   kind=ast,
-    #   comment=Close every open or applied decision of a program as program_sealed inside the caller's transaction or ONE of its own — ("dk","desk","msg") when a Mail and desk_rulings exist, ("dk","msg") with a Mail alone, ("dk","desk") when only desk_rulings exist, else "dk" — withdrawing EVERY pending or held ruling Mail row by decision id, desk:ruling key or DR-… about and superseding, in strict 1:1 pairing with that withdrawal (or when msg_messages is absent), only the linked program-bound settled/going-ahead/decided/returned desk_rulings whose delivery_state is pending/claimed/failed/held, once each; open to-dan/to-manager cards and already-returned rows are preserved, and no desk state is flipped when a Mail is absent while msg_messages exists.,
+    #   comment=Close a program's open/applied dossiers as program_sealed with upfront dk/desk/msg declarations. Pair each ruling-Mail withdrawal with its program-bound settled/going-ahead/decided/returned Desk supersession, restricting DR about matches to ruling kind or Desk sender. Preserve open Dan/Manager cards, already-returned rows and idempotent pairing when a companion is absent.,
     # ]
     def close_for_seal(self, program, *, by, now=None, tx=None) -> list[str]:
         ts = float(self.clock()) if now is None else float(now)
@@ -1009,7 +1009,7 @@ class Docket:
                 for row in rows:
                     clauses.append("key = ?")
                     args.append(f"desk:ruling:{row['ruling_id']}")
-                    clauses.append("about = ?")
+                    clauses.append("(about = ? AND (kind = 'ruling' OR sender = 'desk'))")
                     args.append(row["ruling_id"])
                 if not clauses:
                     return

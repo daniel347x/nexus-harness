@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import shlex
 import sys
+from types import SimpleNamespace
 
 import pytest
 
@@ -24,7 +25,7 @@ REAL_SEND_KEEP_PLAN = getattr(h, '_send_keep_plan', None)
 def no_manager_notice(monkeypatch):
     # A normal sweep fixture never steers a real Manager. The delivery test below
     # replaces the real sender's public dependencies instead.
-    monkeypatch.setattr(h, '_send_keep_plan', lambda plan: True, raising=False)
+    monkeypatch.setattr(h, '_send_keep_plan', lambda plan, **kw: 'delivered', raising=False)
     monkeypatch.setattr(h, 'tripwire_halt', lambda: None)
 
 
@@ -120,9 +121,9 @@ def test_first_keep_plan_is_sent_once_and_a_failed_delivery_is_not_marked(trim_e
     h.meta_set(e.con, 'seals_backfilled_at', MS)
     cfg = replace(h.oc_history_settings.load(), trim_enabled=True)
 
-    def send(plan):
+    def send(plan, **kwargs):
         notices.append(plan)
-        return len(notices) > 1
+        return 'delivered' if len(notices) > 1 else 'failed'
 
     monkeypatch.setattr(h, '_send_keep_plan', send, raising=False)
     for day in range(3):
@@ -140,6 +141,12 @@ def test_the_real_notice_uses_only_the_existing_manager_delivery(trim_env, monke
     import oc_steer
 
     seen = []
+    messages = {}
+    from engine.room import Room
+    monkeypatch.setattr(Room, 'open', classmethod(lambda cls: SimpleNamespace(
+        store=SimpleNamespace(close=lambda: None),
+        mail_get=lambda *a, **k: ({'ok': True, 'data': messages['row']} if messages else
+                                {'ok': False, 'error': {'code': 'not_found'}}))))
     state = {'current': {'number': '999'}, 'programs_ask': {'id': None}}
 
     async def manager_state(*, who, env):
@@ -150,13 +157,15 @@ def test_the_real_notice_uses_only_the_existing_manager_delivery(trim_env, monke
         assert args.archive_notice is True and args.live_recipient_only is True
         assert args.file == '-' and handle == args.manager
         seen.append(text)
-        args.on_delivered({'delivered': True})
+        assert args.mail_key == 'history:keep-plan:1'
+        messages['row'] = {'id': 42, 'state': 'delivered'}
+        args.on_dispatch({'backend': 'mail', 'mail_id': 42})
         return 0
 
     monkeypatch.setattr(oc_managers, 'manager_state', manager_state)
     monkeypatch.setattr(oc_steer, 'run_manager', send)
     assert callable(REAL_SEND_KEEP_PLAN)
-    assert REAL_SEND_KEEP_PLAN(trim_env.plan()) is True
+    assert REAL_SEND_KEEP_PLAN(trim_env.plan(), delivery={'attempt_seq': 1, 'mail_id': None}) == 'delivered'
     assert len(seen) == 1 and 'Please put this first dated plan to Dan' in seen[0]
     assert 'Eligibility date' in seen[0] and '[ap:ABC123]' in seen[0] and 'bytes' in seen[0]
     assert capsys.readouterr().out == ''

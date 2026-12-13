@@ -224,13 +224,13 @@ def _should_return_unlive(resolved: address.Resolved) -> bool:
 #   id=msg@Mail,
 #   slice_labels=opc-mail,opc-engine,
 #   kind=ast,
-#   comment=The durable mailbox core over one Store: canonical envelopes and keyed admission, atomic settlement with declared mirrors, schema healing and the live cutover gate, bounded keeper maintenance and retention that keeps key tombstones. Mail.step launches through Mail.launch_worker: the live default always uses the system oc-mail units, with no user-unit or process fallback; only explicit isolated stores may launch detached test workers. Address-resolving transactions apply Seats schemas before opening their msg transaction.,
+#   comment=The durable mailbox core over one Store: canonical keyed admission, schema healing and cutover gates, bounded maintenance and retained tombstones. Outcomes declare msg plus optional Desk and Seats writers upfront and run Desk, outgoing return and ingress mirrors without shadowing; commit never proves arrival. Apply Seats schemas before resolution transactions and launch live workers only through system units, never a fallback.,
 # ]
 class Mail:
     """The mailbox over one engine store: every message, attempt, record and handover review lives in it."""
 
     def __init__(self, store: Store, seats=None, *, meta=None, door=None, clock=time.time, desk_valid=None,
-                 instruction_valid=None, desk_mirror=None, return_mirror=None, spawn=None):
+                 instruction_valid=None, desk_mirror=None, return_mirror=None, seats_mirror=None, spawn=None):
         self.store = store
         self.seats = seats
         self.meta = meta
@@ -240,6 +240,7 @@ class Mail:
         self.instruction_valid = instruction_valid
         self.desk_mirror = desk_mirror
         self.return_mirror = return_mirror
+        self.seats_mirror = seats_mirror
         self.spawn = spawn
         # finite handover scan hint: (cursor, H] on ascending numeric message ids, reset on wrap/restart
         self._handover_cursor: int = 0
@@ -345,6 +346,43 @@ class Mail:
 
     # ------------------------------------------------------------------ admission
 
+    def find_by_key_tx(self, tx: Tx, key: str) -> dict | None:
+        """Read a retained key inside an injected caller's atomic outbox transaction."""
+        row = tx.execute("SELECT * FROM msg_messages WHERE key=?", (key,)).fetchone()
+        return dict(row) if row is not None else None
+
+    def _mirror_outcome(self, tx: Tx, message: dict, attempt=None, *, mirror_fn=None, mirror_desk=True) -> None:
+        """Run declared mirrors once, in Desk, outgoing return, ingress order; no mirror owns another's facts."""
+        if mirror_fn is not None:
+            mirror_fn(tx, message, attempt)
+        if "desk" in tx.modules and mirror_desk and self.desk_mirror is not None and self.desk_mirror != mirror_fn:
+            self.desk_mirror(tx, message, attempt)
+        if "seats" in tx.modules:
+            if message["state"] == "returned" and self.return_mirror is not None and self.return_mirror != mirror_fn:
+                self.return_mirror(tx, message, attempt)
+            if (message["state"] in ("delivered", "withdrawn", "returned") and self.seats_mirror is not None
+                    and self.seats_mirror != mirror_fn):
+                self.seats_mirror(tx, message, attempt)
+
+    @contextmanager
+    def _resolve_ctx(self, tx: Tx | None, *, include_return: bool = False) -> Iterator[Tx]:
+        """Declare every configured outcome writer before BEGIN; never widen a caller's transaction."""
+        if tx is not None:
+            yield tx
+            return
+        need_desk = self.desk_mirror is not None
+        need_seats = self.seats_mirror is not None or (include_return and self.return_mirror is not None)
+        if need_desk and need_seats:
+            scope = self.store.write(("msg", "desk", "seats"))
+        elif need_desk:
+            scope = self.store.write(("msg", "desk"))
+        elif need_seats:
+            scope = self.store.write(("msg", "seats"))
+        else:
+            scope = self.store.write("msg")
+        with scope as inner:
+            yield inner
+
     # @beacon[
     #   id=msg@Mail.send,
     #   slice_labels=opc-mail,opc-engine,
@@ -430,7 +468,7 @@ class Mail:
     #   id=msg@Mail.withdraw,
     #   slice_labels=opc-mail,opc-engine,
     #   kind=ast,
-    #   comment=Withdraw one pending, held or uncertain message after verifying caller authority; never deletes history and rejects already-settled rows cleanly. A caller-supplied Desk mirror opens (msg, desk) up front, a manual withdraw of a Desk ruling whose ruling is active/confirmed or whose decision is still open refuses with the actionable moot-settlement command (C13), and a permitted withdraw mirrors its POST-UPDATE row (state withdrawn, attempt None) once inside the same transaction unless the caller passes mirror_desk=False.,
+    #   comment=Withdraw non-terminal Mail with authority and C13 Desk checks, declaring Desk and Seats mirrors upfront. Caller transactions without seats cannot withdraw inbox-bound rows; schema-presence checks protect isolated stores. Mirror the post-update row atomically without reopening handled ingress, preserving mirror_desk=False for owner-driven fates.,
     # ]
     def withdraw(self, message_id: int, *, by: str, why: str, auto: bool = False, tx: Tx | None = None,
                  mirror_desk: bool = True) -> dict:
@@ -441,6 +479,16 @@ class Mail:
             row = cur_tx.execute("SELECT * FROM msg_messages WHERE id = ?", (message_id,)).fetchone()
             if row is None:
                 raise InvalidTransition(f"M-{message_id} does not exist")
+            if tx is not None and "seats" not in cur_tx.modules:
+                bound = row["recipient"] == "role:inbox"
+                if not bound and cur_tx.execute(
+                        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='seats_items'").fetchone():
+                    columns = {r["name"] for r in cur_tx.execute("PRAGMA table_info(seats_items)").fetchall()}
+                    if "mail_id" in columns:
+                        bound = cur_tx.execute("SELECT 1 FROM seats_items WHERE mail_id=?",
+                                               (message_id,)).fetchone() is not None
+                if bound:
+                    raise WriteRefused("withdrawing inbox-bound mail requires a transaction declaring seats")
             if row["state"] in ("delivered", "withdrawn", "returned"):
                 raise InvalidTransition(f"M-{message_id} is already {row['state']}")
             if not auto and by not in {row["sender"], "manager", "desk", "dan", "engine"}:
@@ -463,18 +511,13 @@ class Mail:
             cur_tx.event("mail.withdrawn", at=now, program=row["program"], subject=f"M-{message_id}", module="msg",
                          by=by, why=why, auto=bool(auto))
             updated = dict(cur_tx.execute("SELECT * FROM msg_messages WHERE id = ?", (message_id,)).fetchone())
-            if self.desk_mirror is not None and mirror_desk and "desk" in cur_tx.modules:
-                self.desk_mirror(cur_tx, updated, None)
+            self._mirror_outcome(cur_tx, updated, None, mirror_desk=mirror_desk)
             return updated
 
     @contextmanager
     def _withdraw_ctx(self, tx: Tx | None) -> Iterator[Tx]:
-        """Run inside the caller's open transaction, else open (msg, desk) when a Desk mirror is wired."""
-        if tx is not None:
-            yield tx
-            return
-        scope = self.store.write(("msg", "desk")) if self.desk_mirror is not None else self.store.write("msg")
-        with scope as inner:
+        """Declare the configured Desk and ingress writers before a standalone withdrawal."""
+        with self._resolve_ctx(tx) as inner:
             yield inner
 
     def _refuse_direct_desk_withdraw(self, tx: Tx, row: Mapping[str, Any], message_id: int) -> None:
@@ -506,7 +549,7 @@ class Mail:
     #   id=msg@return_for_seal,
     #   slice_labels=opc-mail,opc-engine,
     #   kind=ast,
-    #   comment=Return every pending message addressed to a sealing program (its program queue and its redirectable sockets) inside the caller's seal transaction, opening (msg, desk) up front when no transaction is given and a Desk mirror is wired: withdraw pending wakes through Mail.withdraw, flip the rest to returned/program_sealed with unmarked sending attempts abandoned, call return_mirror and the Desk mirror (only when the transaction declares desk) so desk_rulings converge to returned, report delivering/uncertain untouched, and send ONE keyed notice per distinct real sender — engine, system and the program itself skipped, dan and desk routed to manager, any non-canonical sender routed to manager, each naming the original sender — so nothing stays pending for the sealed program.,
+    #   comment=Return a sealing program's pending program/socket Mail and withdraw its wakes, preserving in-flight rows and safe sender notices. Declare configured Desk and Seats writers upfront when no caller transaction exists, then run Desk, outgoing return and ingress mirrors without shadowing; no role:inbox recipient is selected by this seal query.,
     # ]
     def return_for_seal(self, program: str, *, by: str, now: float | None = None, tx: Tx | None = None) -> dict:
         """Return the sealing program's pending mail, withdraw its internal wakes, and tell every real sender.
@@ -551,10 +594,7 @@ class Mail:
                 cur_tx.event("mail.returned", at=ts, program=handle, subject=f"M-{message_id}", module="msg",
                              why="program_sealed", by=by)
                 updated = dict(cur_tx.execute("SELECT * FROM msg_messages WHERE id = ?", (message_id,)).fetchone())
-                if self.return_mirror is not None:
-                    self.return_mirror(cur_tx, updated, None)
-                if self.desk_mirror is not None and "desk" in cur_tx.modules:
-                    self.desk_mirror(cur_tx, updated, None)
+                self._mirror_outcome(cur_tx, updated, None)
                 returned.append(message_id)
                 by_sender.setdefault(str(row["sender"]), []).append(message_id)
             for sender, mids in by_sender.items():
@@ -581,12 +621,8 @@ class Mail:
 
     @contextmanager
     def _seal_ctx(self, tx: Tx | None) -> Iterator[Tx]:
-        """Run inside the caller's open transaction, else open (msg, desk) when a Desk mirror is wired."""
-        if tx is not None:
-            yield tx
-            return
-        scope = self.store.write(("msg", "desk")) if self.desk_mirror is not None else self.store.write("msg")
-        with scope as inner:
+        """Include outgoing return and ingress mirrors in the standalone seal transaction."""
+        with self._resolve_ctx(tx, include_return=True) as inner:
             yield inner
 
     # @beacon[
@@ -637,14 +673,14 @@ class Mail:
     #   id=msg@Mail.resolve,
     #   slice_labels=opc-mail,opc-engine,
     #   kind=ast,
-    #   comment=Resolve a held or uncertain message as admitted, not_admitted, withdrawn, or send after caller authorization, recording audit evidence without altering delivery facts.,
+    #   comment=Resolve held or uncertain Mail under caller authority and audit evidence, declaring configured Desk and Seats mirrors upfront. Admitted resolution preserves an unknown original delivered_to as None; withdrawal settles bound ingress as undelivered, while resend remains pending and never claims arrival.,
     # ]
     def resolve(self, message_id: int, *, as_state: str, by: str, why: str,
                 evidence: Mapping[str, Any] | None = None, tx: Tx | None = None) -> dict:
         """Resolve a held/uncertain message as admitted, not admitted (or resend), or withdrawn."""
         if as_state not in ("admitted", "not_admitted", "withdrawn", "send"):
             raise InvalidEnvelope(f"as_state {as_state!r} is not one of admitted, not_admitted, withdrawn, send")
-        with self._tx_ctx(tx) as cur_tx:
+        with self._resolve_ctx(tx) as cur_tx:
             row = cur_tx.execute("SELECT * FROM msg_messages WHERE id = ?", (message_id,)).fetchone()
             if row is None:
                 raise InvalidTransition(f"M-{message_id} does not exist")
@@ -681,7 +717,10 @@ class Mail:
             )
             cur_tx.event("mail.resolved", at=now, program=row["program"], subject=f"M-{message_id}", module="msg",
                          as_state=as_state, by=by, why=why, duplicate_risk=as_state in ("not_admitted", "send"))
-            return dict(cur_tx.execute("SELECT * FROM msg_messages WHERE id = ?", (message_id,)).fetchone())
+            updated = dict(cur_tx.execute("SELECT * FROM msg_messages WHERE id = ?", (message_id,)).fetchone())
+            if str(updated["key"]).startswith("desk:") or updated["state"] in ("delivered", "withdrawn"):
+                self._mirror_outcome(cur_tx, updated, None)
+            return updated
 
     # @beacon[
     #   id=msg@Mail.resolve_handover,
@@ -738,7 +777,7 @@ class Mail:
     #   id=msg@Mail.settle,
     #   slice_labels=opc-mail,opc-engine,
     #   kind=ast,
-    #   comment=Atomically record one delivery outcome and its attempt in one literal outbox declaration: "msg", ("msg","seats") or ("msg","desk") is opened by an AST-literal three-way dispatch, every other extra_modules is refused with WriteRefused before any transaction, the row's why is recorded when given, and the declared mirror runs inside the same transaction so its failure rolls the whole settlement back.,
+    #   comment=Record one outcome and attempt with normalized closed extras in four literal msg/desk/seats transaction sets. Run an explicit mirror once, then configured Desk, outgoing return and ingress mirrors without shadowing; any failure rolls every domain write back together.,
     # ]
     def settle(self, message_id: int, *, attempt_id: int | None, state: str, delivered_to: str | None = None,
                delivered_scope: str | None = None, delivered_tenure: int | None = None,
@@ -748,8 +787,8 @@ class Mail:
         """Record one delivery outcome and its attempt atomically; an attached mirror runs inside this transaction."""
         if state not in ("delivered", "withdrawn", "returned", "held", "uncertain", "pending"):
             raise InvalidEnvelope(f"settle state {state!r} is not a mailbox state")
-        extras = tuple(extra_modules)
-        if extras not in ((), ("seats",), ("desk",)):
+        extras = tuple(sorted(set(extra_modules)))
+        if extras not in ((), ("seats",), ("desk",), ("desk", "seats")):
             raise WriteRefused(f"Mail.settle undeclared extra_modules {extra_modules!r}")
 
         @contextmanager
@@ -763,6 +802,9 @@ class Mail:
                     yield tx
             elif extras == ("desk",):
                 with self.store.write(("msg", "desk")) as tx:
+                    yield tx
+            elif extras == ("desk", "seats"):
+                with self.store.write(("msg", "desk", "seats")) as tx:
                     yield tx
             else:   # refused above; kept so the declaration list stays closed
                 raise WriteRefused(f"Mail.settle undeclared extra_modules {extra_modules!r}")
@@ -814,9 +856,7 @@ class Mail:
                 )
                 found = cur_tx.execute("SELECT * FROM msg_attempts WHERE id = ?", (attempt_id,)).fetchone()
                 attempt_row = dict(found) if found is not None else None
-            mirror = mirror_fn if mirror_fn is not None else (self.desk_mirror if extras == ("desk",) else None)
-            if mirror is not None:
-                mirror(cur_tx, {**updated_msg, "updated_at": ts}, attempt_row)
+            self._mirror_outcome(cur_tx, {**updated_msg, "updated_at": ts}, attempt_row, mirror_fn=mirror_fn)
             cur_tx.event("mail.delivered" if state == "delivered" else "mail.resolved", at=ts,
                          program=updated_msg["program"], session=delivered_to or updated_msg["delivered_to"],
                          subject=f"M-{message_id}", module="msg", state=state, attempt_id=attempt_id,
@@ -846,7 +886,7 @@ class Mail:
     #   id=msg@Mail.step,
     #   slice_labels=opc-mail,opc-engine,
     #   kind=ast,
-    #   comment=Bounded keeper mailbox maintenance with zero native I/O: fence interrupted cutovers, classify dead custody, scan due pending rows through finite cursor/high-water wraps, maintain waiting_for and settle return-bound recipients with declared mirrors, surface overdue now rows and reconcile handover reviews. Apply Seats read schemas before transactions. Phase 5 kicks each due runtime independently through Mail.launch_worker, preserving the legacy injected argv seam while live default stores always use system mail units with no launch fallback.,
+    #   comment=Bounded keeper Mail maintenance with zero native I/O and interrupted-cutover fencing. Ensure Seats schemas before Phase 2, then settle unlive returns with additive Desk and Seats declarations and non-shadowing mirrors. Preserve dead-custody classification, finite cursor wraps, overdue and handover scans, and independent system worker launches without fallback.,
     # ]
     def step(self, now: float | None = None, *, world: dict | None = None) -> dict:
         """One bounded keeper pass with zero native I/O; Phase 5 requests system workers through launch_worker."""
@@ -854,6 +894,7 @@ class Mail:
         if self.cutover_in_progress():
             return {"dead_classified": 0, "overdue_notices": 0, "handover_scanned": 0,
                     "launched": [], "fenced": "cutover_in_progress"}
+        ensure_seats_read_schemas(self.store, self.seats)
         dead_classified = 0
         overdue_notices = 0
         handover_scanned = 0
@@ -911,14 +952,12 @@ class Mail:
                 if not current or current[0]["state"] != "pending":
                     continue
                 why = resolved.reason or resolved.status.value
-                if str(row["key"]).startswith("desk:") and self.desk_mirror is not None:
-                    extra, mirror = ("desk",), self.desk_mirror
-                elif self.return_mirror is not None:
-                    extra, mirror = ("seats",), self.return_mirror
-                else:
-                    extra, mirror = (), None
+                need_desk = str(row["key"]).startswith("desk:") and self.desk_mirror is not None
+                need_seats = self.return_mirror is not None or self.seats_mirror is not None
+                extra = (("desk", "seats") if need_desk and need_seats else
+                         ("desk",) if need_desk else ("seats",) if need_seats else ())
                 self.settle(row["id"], attempt_id=None, state="returned",
-                            extra_modules=extra, mirror_fn=mirror, why=why)
+                            extra_modules=extra, why=why)
                 continue
             if status == address.ResolveStatus.LIVE and resolved.session:
                 runtime = _runtime_of(resolved.session)
@@ -975,7 +1014,6 @@ class Mail:
         # Phase 4 — finite (cursor, H] wrap scan for handover reviews, carry and notice-only rearm. Each row's scan
         # re-resolves the holder inside its own "msg" transaction, so the Seats read-path schemas are applied here,
         # outside every transaction, before the first one opens.
-        ensure_seats_read_schemas(self.store, self.seats)
         if self._handover_high == 0 or self._handover_cursor >= self._handover_high:
             self._handover_high = int(self.store.read("SELECT COALESCE(MAX(id), 0) FROM msg_messages")[0][0])
             self._handover_cursor = 0

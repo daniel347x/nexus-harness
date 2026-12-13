@@ -2594,7 +2594,7 @@ def tripwire_halt() -> str | None:
 #   id=opc-history@sweep,
 #   slice_labels=opc-history,
 #   kind=ast,
-#   comment=The daily timer holds one maintenance lock through archive, export and history_trim.run, passing its lock ownership to the shared automatic trim and capability-gated native sweep. The first Keep run starts its activation clock and sends one dated plan. Capture admission stays independent; persist sweep and trim counts and publish trim-status.json atomically, then clean only day-old original temporary files.,
+#   comment=Hold the maintenance lock through archive, export and shared trimming. The first Keep plan is a deterministic Mail obligation reconciled through Room; in-flight delivery is healthy pending, never a false trim failure. Persist its id/attempt and delivery-only timestamp inside the existing final history transaction with the sweep counts and atomic status.,
 # ]
 def sweep(con, settings=None, *, sources=None, telemetry=None, workflowy_factory=None, host=None, pins=None):
     """Archive/publish, then trim by Keep on the daily timer, independently of the App.
@@ -2616,6 +2616,7 @@ def sweep(con, settings=None, *, sources=None, telemetry=None, workflowy_factory
             result = archive(con, Selection(idle=settings.sweep_idle_hours), sources=sources, telemetry=telemetry, settings=settings)
             finish_archive_run(con, settings, result, sources=sources, backfill=True, workflowy_factory=workflowy_factory)
             halted = tripwire_halt() if settings.trim_enabled else None
+            keep_delivery = None
             if halted:
                 result['trim_skipped'] = halted
             elif settings.trim_enabled:
@@ -2623,12 +2624,14 @@ def sweep(con, settings=None, *, sources=None, telemetry=None, workflowy_factory
                                        workflowy_factory=workflowy_factory, print_report=False, automatic=True,
                                        lock_held=True)
                 if meta_get(con, 'keep_rule_card_at') is None:
+                    saved_id = meta_get(con, 'keep_rule_card_mail_id')
+                    keep_delivery = {'mail_id': int(saved_id) if saved_id else None,
+                                     'attempt_seq': int(meta_get(con, 'keep_rule_card_attempt_seq') or 1)}
                     try:
-                        delivered = _send_keep_plan(result['trim']['plan'])
-                        if delivered:
-                            meta_set(con, 'keep_rule_card_at', now_ms())
-                        else:
-                            raise RuntimeError('the first Keep plan has not reached the Manager on duty')
+                        outcome = _send_keep_plan(result['trim']['plan'], delivery=keep_delivery)
+                        result['keep_plan'] = outcome
+                        if outcome == 'failed':
+                            raise RuntimeError(keep_delivery.get('error') or 'the first Keep plan Mail commit failed')
                     except Exception as error:
                         result.setdefault('failures', []).append({'source': 'keep plan', 'reason': str(error)})
                         result['failed'] += 1
@@ -2637,6 +2640,15 @@ def sweep(con, settings=None, *, sources=None, telemetry=None, workflowy_factory
             con.execute('BEGIN IMMEDIATE')
             try:
                 at = now_ms()
+                if keep_delivery is not None:
+                    meta_set(con, 'keep_rule_card_attempt_seq', keep_delivery['attempt_seq'])
+                    if result.get('keep_plan') == 'delivered':
+                        meta_set(con, 'keep_rule_card_at', at)
+                        con.execute("DELETE FROM meta WHERE key='keep_rule_card_mail_id'")
+                    elif keep_delivery.get('mail_id') is not None:
+                        meta_set(con, 'keep_rule_card_mail_id', keep_delivery['mail_id'])
+                    else:
+                        con.execute("DELETE FROM meta WHERE key='keep_rule_card_mail_id'")
                 meta_set(con, 'last_sweep_at', at)
                 meta_set(con, 'last_sweep', compact({k: result[k] for k in ('archived', 'unchanged', 'failed', 'duration_seconds')}))
                 if 'trim' in result:
@@ -2708,8 +2720,12 @@ def _write_trim_status(con, settings, result=None, *, error=None):
             os.unlink(temp)
 
 
-def _send_keep_plan(plan):
-    """One notice through the archive notice's existing Manager delivery path, never an item."""
+def _send_keep_plan(plan, *, delivery: dict) -> str:
+    """Reconcile one deterministic Keep-plan Mail obligation as delivered, pending or failed, without native probes.
+
+    ``delivery`` carries the id and attempt back to sweep's existing final transaction. A crash before that
+    transaction retries the same deterministic key (including the next key after a terminal prior attempt).
+    """
     import oc_archive_schedule
     import oc_managers
     import oc_steer
@@ -2719,26 +2735,71 @@ def _send_keep_plan(plan):
         print('History keeps a sealed program live while it has Keep or a program ★; new programs are no longer starred automatically.')
         print('Please put this first dated plan to Dan. No conversation leaves before its eligibility date.')
         print_trim_plan(plan)
-    delivered = False
+    from engine.room import Room
+
+    def lookup(*, mid=None, key=None):
+        room = Room.open()
+        try:
+            answer = room.mail_get(mid, key=key)
+        finally:
+            room.store.close()
+        error = answer.get('error') or {}
+        if key is not None and error.get('code') == 'not_found':
+            return None
+        if error or not answer.get('ok'):
+            raise RuntimeError(f"Keep plan Mail read failed: {error.get('code') or 'unreadable'}")
+        return answer['data']
+
+    seq = int(delivery.get('attempt_seq') or 1)
+    mail_key = f"history:keep-plan:{seq}"
+    prior = (lookup(mid=delivery['mail_id']) if delivery.get('mail_id') is not None else lookup(key=mail_key))
+    while prior is not None and prior['state'] in ('withdrawn', 'returned'):
+        seq += 1
+        mail_key = f"history:keep-plan:{seq}"
+        delivery.update(attempt_seq=seq, mail_id=None)
+        prior = lookup(key=mail_key)
+    if prior is not None:
+        delivery.update(attempt_seq=seq, mail_id=int(prior['id']))
+        if prior['state'] == 'delivered':
+            return 'delivered'
+        if prior['state'] in ('pending', 'delivering', 'held', 'uncertain'):
+            return 'pending'
+        raise RuntimeError(f"Keep plan Mail has unexpected state {prior['state']!r}")
 
     async def send():
-        nonlocal delivered
         who = {'kind': 'session', 'label': 'History Keep plan'}
         state = oc_archive_schedule.local_duty(await oc_managers.manager_state(who=who, env={}))
         args = oc_steer.build_parser().parse_args(['--manager', '--asks', '--file', '-'])
         args.live_recipient_only = True
         args.archive_notice = True
+        args.mail_key = mail_key
 
-        def admitted(receipt):
-            nonlocal delivered
-            delivered = True
+        def committed(receipt):
+            if receipt.get('backend') != 'mail' or type(receipt.get('mail_id')) is not int:
+                raise ValueError('Keep plan requires a Mail dispatch with an integer mail_id')
+            delivery['mail_id'] = receipt['mail_id']
 
-        args.on_delivered = admitted
+        args.on_dispatch = committed
         with redirect_stdout(sys.stderr):
-            await oc_steer.run_manager(args, text.getvalue(), args.manager, who=who, state=state)
+            return await oc_steer.run_manager(args, text.getvalue(), args.manager, who=who, state=state)
 
-    asyncio.run(send())
-    return delivered
+    code = asyncio.run(send())
+    delivery['attempt_seq'] = seq
+    if code:
+        delivery['error'] = f"Keep plan Mail commit failed with exit {code}"
+        return 'failed'
+    prior = lookup(key=mail_key)
+    if prior is None:
+        raise RuntimeError('Keep plan committed Mail was not found')
+    delivery['mail_id'] = int(prior['id'])
+    if prior['state'] == 'delivered':
+        return 'delivered'
+    if prior['state'] in ('pending', 'delivering', 'held', 'uncertain'):
+        return 'pending'
+    if prior['state'] in ('withdrawn', 'returned'):
+        delivery.update(attempt_seq=seq + 1, mail_id=None)
+        return 'pending'
+    raise RuntimeError(f"Keep plan Mail has unexpected state {prior['state']!r}")
 
 
 # Projection limits govern diagnostic stdout, never the full result. JSON byte

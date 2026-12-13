@@ -263,7 +263,7 @@ class _PieceSlot:
 #   id=engine@Keeper,
 #   slice_labels=opc-engine,opc-host-callers,opc-desk-delivery,opc-mail,
 #   kind=ast,
-#   comment=Run serial keeper passes with typed Switchboard intent settlement and bounded orphan recovery, four Meta feeds, durable closes, duties, Mail, allocator reconciliation, Docket and Boom recovery. Native I/O and seat starts stay detached. Round-robin housekeeping includes bounded allocator, Boom and bookkeeping retention and separate Workflowy/host deadline legs. After Meta, repair needed two-row mirrors through one WorkflowyHTTP session, then admit missed handover closes. Preserve capture-context legs and heartbeat errors. A StaleBuildError leaves the step and the pass untouched by retry, closes the store and exits 75 for RestartPreventExitStatus=75.,
+#   comment=Run serial typed keeper passes and bounded recovery, Meta feeds, closes, duties, Mail, allocator, Docket and Boom. Inject independent Desk, outgoing return and ingress Mail mirrors; native sends and starts remain detached. Preserve round-robin retention, two-row mirror repair, capture-context legs and heartbeat errors. A stale build closes the store and exits 75 without retry.,
 # ]
 class Keeper:
     """One keeper over one store. ``world`` (tests) passes each step its doubles: ``ready() → None | why``,
@@ -303,10 +303,12 @@ class Keeper:
         # `oc.sh engine status` builds one over whatever store it was handed.
         from . import desk as engine_desk
         from .seats import batch as seats_batch
+        from .seats import queue as seats_queue
         self.mail = Mail(store, self.seats, meta=self.meta, door=self.seats.door, clock=self.clock,
                          desk_valid=adapt_desk_valid(store, getattr(engine_desk, "delivery_valid", None)),
                          desk_mirror=getattr(engine_desk, "mirror_mail", None),
-                         return_mirror=getattr(seats_batch, "on_mail_returned", None))
+                         return_mirror=getattr(seats_batch, "on_mail_returned", None),
+                         seats_mirror=seats_queue.on_mail_settled)
         self.seats.mail = self.mail
         self.switchboard.mail = self.mail
         self.switchboard.watches.mail = self.mail

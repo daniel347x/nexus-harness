@@ -327,6 +327,35 @@ def python_files(root: Path):
 
 # ------------------------------------------------------------------ the three guards, each over a tree
 
+def _w5b9_delivery_hooks(scripts: Path) -> list[str]:
+    """No production callback wiring may turn Mail admission into delivery."""
+    found = []
+    for path in python_files(scripts):
+        if path.name.startswith("test_") or "fixtures" in path.parts:
+            continue
+        for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
+            if ((isinstance(node, ast.Attribute) and node.attr == "on_delivered")
+                    or (isinstance(node, ast.keyword) and node.arg == "on_delivered")):
+                found.append(f"{path.relative_to(scripts)}:{node.lineno} retired delivery hook wiring")
+    return found
+
+
+def test_w5b9_no_delivery_hook_wiring_and_planted_violation(tmp_path):
+    (tmp_path / "oc_caller.py").write_text("args.on_delivered = callback\nsend(on_delivered=callback)\n")
+    assert len(_w5b9_delivery_hooks(tmp_path)) == 2
+    assert _w5b9_delivery_hooks(SCRIPTS) == []
+
+
+def test_w5b9_queue_events_are_separate_and_outbox_manifest_stays_closed():
+    from engine.store import SEATS_KINDS, SEATS_QUEUE_KINDS, EVENT_KINDS, WRITERS
+    assert SEATS_KINDS == ("tenure.changed", "fork.reported")
+    assert SEATS_QUEUE_KINDS == ("seats.item_admitted", "seats.item_arrived",
+                                "seats.item_undelivered", "seats.reconcile_applied")
+    assert not set(SEATS_KINDS) & set(SEATS_QUEUE_KINDS)
+    assert set(SEATS_QUEUE_KINDS) <= set(EVENT_KINDS)
+    assert all(WRITERS[kind] == ("seats",) for kind in SEATS_QUEUE_KINDS)
+    assert foreign_writes(ENGINE) == [] and seats_imports_meta_or_switchboard(ENGINE) == []
+
 def _is_store_receiver(expr: ast.AST) -> bool:
     """``store``, ``the_store``, ``self.store``, ``seats.store`` …: a receiver whose ``write`` is the Store's own."""
     return ((isinstance(expr, ast.Name) and (expr.id == "store" or expr.id.endswith("_store")))

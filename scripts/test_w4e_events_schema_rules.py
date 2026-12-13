@@ -69,7 +69,7 @@ def test_store_event_kinds_record_only_and_kind_id_index(tmp_path, monkeypatch):
     assert "session.changed" in store_module.EVENT_KINDS
     assert store_module.WRITERS["session.changed"] == ("meta",)
     assert "session.changed" in oc_inbox_agent.RECORD_ONLY
-    assert getattr(store_module, "SEATS_KINDS", None) == ("tenure.changed",)
+    assert getattr(store_module, "SEATS_KINDS", None) == ("tenure.changed", "fork.reported")
     for kind, owner in (("program.changed", "meta"), ("tenure.changed", "seats")):
         assert kind in store_module.EVENT_KINDS
         assert store_module.WRITERS[kind] == (owner,)
@@ -103,7 +103,7 @@ def test_store_event_kinds_record_only_and_kind_id_index(tmp_path, monkeypatch):
 
 def test_tenures_bind_and_end_emit_tenure_changed_for_programs_only(tmp_path, monkeypatch):
     """Rev 2 A4: program conductors notify; the standing inbox never does."""
-    assert getattr(store_module, "SEATS_KINDS", None) == ("tenure.changed",)
+    assert getattr(store_module, "SEATS_KINDS", None) == ("tenure.changed", "fork.reported")
     assert callable(getattr(tenures, "bind", None)), "The locked W4-A bind interface is required"
     assert callable(getattr(tenures, "end", None)), "The locked W4-A end interface is required"
     monkeypatch.setenv("OC_ENGINE_DIR", str(tmp_path / "engine"))
