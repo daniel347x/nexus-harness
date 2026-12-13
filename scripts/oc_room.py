@@ -1555,7 +1555,7 @@ def _spike_programs(store, spike_id):
 
 
 def _push_mirrors(store, kinds):
-    """Publish one or both one-way mirrors from a fresh reader; a failure is said, never a rollback."""
+    """Publish mirrors from a floor-checked fresh reader; stale builds refuse before SQL or Workflowy I/O."""
     import asyncio
     from engine.alloc import render as alloc_render
     from engine.store import Store
@@ -1583,6 +1583,7 @@ def _push_mirrors(store, kinds):
 
     with (Store.reader(store.path) if getattr(store, "path", None) is not None
           else nullcontext(store)) as mirror_store:
+        mirror_store.check_reader_floors()
         return asyncio.run(push(mirror_store))
 
 
@@ -1675,10 +1676,10 @@ def _ladder_rungs(ladder_id, args):
 #   id=oc-room@allocator_sub,
 #   slice_labels=opc-allocator,opc-room-api,opc-mail,
 #   kind=ast,
-#   comment=Route allocator subcommands through Room and Allocator; directive commit hashes pure caller deltas into deterministic IDs, pre-flights the Conductor, previews only on the read-only store before any writable context or Allocator construction, and otherwise commits policy plus the effective directive, seat rungs, Mail and actuation atomically.,
+#   comment=Route allocator subcommands through Room and Allocator without discarding error envelopes; queue, holds, directive, actuation and replay projections preserve stale refusals. Directive and mirror previews check Store reader floors before domain SQL; directive commit hashes pure caller deltas into deterministic IDs, pre-flights the Conductor, previews only on the read-only store before any writable context or Allocator construction, and otherwise commits policy plus the effective directive, seat rungs, Mail and actuation atomically.,
 # ]
 def _allocator_sub(room, args, target):
-    """Route allocator reads and writes, with a zero-write directive preview outside the writer context."""
+    """Preserve reader errors and fence direct previews/mirrors; directive previews stay outside the writer context."""
     action, entity = args.get("program") or None, args.get("sub")
     limit = args.get("limit")
     if target == "queue":
@@ -1686,6 +1687,8 @@ def _allocator_sub(room, args, target):
             answer = room.allocator_queue(program=entity if action == "get" else None,
                                           class_name=args.get("class_name"),
                                           include_removed=bool(args.get("all")))
+            if answer.get("error") or not answer.get("ok"):
+                return answer
             if action == "get" and not answer.get("items"):
                 raise ValueError(f"no queue entry for {entity}")
             return answer
@@ -1717,6 +1720,8 @@ def _allocator_sub(room, args, target):
     if target == "holds":
         if action in (None, "list", "get", "check"):
             answer = room.allocator_holds(program=entity, active_only=not bool(args.get("all")))
+            if answer.get("error") or not answer.get("ok"):
+                return answer
             if action == "check":
                 held = bool(answer.get("items"))
                 return room._answer(data={"program": entity, "held": held,
@@ -1869,6 +1874,8 @@ def _allocator_sub(room, args, target):
                                              limit=int(limit or 20))
         if action == "get":
             answer = room.allocator_directives(look_id=args.get("look_id"), limit=100)
+            if answer.get("error") or not answer.get("ok"):
+                return answer
             found = [row for row in answer.get("items") or () if row.get("directive_id") == entity]
             return room._answer(items=found, data={"count": len(found)}, coverage={"allocator": "ok"})
         from engine.alloc import (Allocator, DirectiveRecord, DirectiveSeat, UNSET, canonical_program,
@@ -1944,6 +1951,7 @@ def _allocator_sub(room, args, target):
                 created_by=calling_session() or "operator", created_at=time.time())
             _preflight_conductor([key])
             if args.get("dry_run"):
+                room.store.check_reader_floors()
                 with room.store.read_snapshot():
                     _require_admitted(room.store)
                     before, policy = preview_policy(
@@ -1988,6 +1996,8 @@ def _allocator_sub(room, args, target):
                                              kind=args.get("kind"), limit=int(limit or 20))
         if action == "get":
             answer = room.allocator_actuations(limit=100)
+            if answer.get("error") or not answer.get("ok"):
+                return answer
             found = [row for row in answer.get("items") or () if row.get("actuation_id") == entity]
             return room._answer(items=found, data={"count": len(found)}, coverage={"allocator": "ok"})
         from engine.alloc import Allocator
@@ -2019,8 +2029,14 @@ def _allocator_sub(room, args, target):
     if target == "replay":
         look = args.get("look_id")
         runs = room.allocator_price_runs(run_id=args.get("run_id"), include_cells=True, limit=int(limit or 20))
+        if runs.get("error") or not runs.get("ok"):
+            return runs
         directives = room.allocator_directives(look_id=look, limit=int(limit or 20))
+        if directives.get("error") or not directives.get("ok"):
+            return directives
         artifacts = room.allocator_artifacts(limit=int(limit or 100))
+        if artifacts.get("error") or not artifacts.get("ok"):
+            return artifacts
         return room._answer(data={"look_id": look, "price_runs": runs.get("items") or [],
                                   "directives": directives.get("items") or [],
                                   "artifacts": artifacts.get("items") or []},
@@ -2049,6 +2065,7 @@ def _allocator_sub(room, args, target):
             report["mirrors"] = _push_mirrors(room.store, ("queue", "ladders"))
         return room._answer(data=report, coverage={"allocator": "ok"})
     if target == "export-mirrors":
+        room.store.check_reader_floors()
         from engine.alloc import render as alloc_render
         pages = args.get("page") or "both"
         wanted = ["queue", "ladders"] if pages == "both" else [pages]
@@ -2077,6 +2094,7 @@ def _allocator_sub(room, args, target):
 
 
 def _allocator_set(room, args):
+    """Set policy or preview it through the existing Store reader-floor boundary without writes."""
     from engine.alloc import Allocator, preview_policy
     from engine.meta import calling_session
     from engine.store import Store
@@ -2098,6 +2116,7 @@ def _allocator_set(room, args):
     elif args.get("summary") is not None:
         fields["line_summary"] = args["summary"]
     if args.get("dry_run"):
+        room.store.check_reader_floors()
         # A dry run answers from the caller's own store (the CLI's strict reader included): no Store.open, no
         # Allocator (whose __init__ runs the DDL's ensure) and no SQLite write of any kind.
         old, next_row = preview_policy(room.store, program, **fields, add_closed=args["close"],
@@ -2625,7 +2644,7 @@ def _typed_migrate_lines(data, at):
 
 
 def present(answer, verb):
-    """One compact line per entity or turn; neither a closed holder nor stale evidence is called running."""
+    """Present entities and allocator payloads without treating errors or stale unknown data as policy rows."""
     at, data = _at(answer["as_of"]), answer.get("data") or {}
     lines = []
     if verb == "typed-migrate":
@@ -2726,19 +2745,27 @@ def present(answer, verb):
         lines.append(f"retired tables present: "
                      f"{', '.join(data.get('retired_tables_present') or []) or 'none'} · non-sb pending intents "
                      f"{data.get('engine_once_non_sb_pending', 0)}")
-    elif verb == "allocator" and data:
+    elif verb == "allocator":
+        if answer.get("error") or not answer.get("ok"):
+            error = answer.get("error") or {}
+            return (f"allocator · {(answer.get('coverage') or {}).get('store') or 'unknown'} · "
+                    f"{error.get('code') or 'error'}: {error.get('message') or 'The allocator could not be read.'}")
         if "dry_run" in data and "policies" in data:
             lines.append(f"allocator import · {'dry run' if data['dry_run'] else 'applied'}"
                          f" · {len(data['policies'])} policies · {len(data['looks'])} looks"
                          f" · {len(data['errors'])} errors")
-        elif data.get("dry_run"):
+        elif data.get("dry_run") and "closed_families" in data:
             lines.append(f"allocator set · dry run · {data.get('program') or 'global'} · {data['state']}"
                          f" · closed: {', '.join(data['closed_families']) or 'none'}"
                          f" · would write policy version {data.get('policy_version')} · as of {at}")
-        else:
+        elif "closed_families" in data:
             lines.append(f"{data.get('program') or 'global'} · {data['state']}"
                          f" · closed: {', '.join(data['closed_families']) or 'none'}"
-                         f" · policy version {data.get('policy_version')} · as of {at}")
+                          f" · policy version {data.get('policy_version')} · as of {at}")
+        else:
+            # Subcommand payloads are not policy rows (holds, lists, replay, directive previews and mirror texts).
+            lines.append(json.dumps({"data": data, "items": answer.get("items")}, ensure_ascii=False, indent=2))
+            return "\n".join(lines)
     elif verb == "policy" and data:
         obs = data.get("observation") or {}
         lines.append(f"{data.get('program')} · {data.get('kind')} · {data.get('policy_source') or 'no source'}"

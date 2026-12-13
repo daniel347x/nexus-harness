@@ -2946,13 +2946,16 @@ async def _execute(cache, run, wf, gather, researcher, writer, quota, current_re
 
 
 def find_run(run_id, *, root=None, program=None):
-    """Read-only run lookup for the existing typed socket wait, strictly through Room.boom_run; an unmigrated store
-    raises BoomNotMigrated instead of answering "not found"."""
+    """Read a run through Room; migration and stale-build refusals propagate, never become an unknown run to poll."""
     from engine.prog.boom import BoomNotMigrated
+    from engine.store import StaleBuildError
     try:
         with _room() as room:
             answer = room.boom_run(run_id)
-    except BoomNotMigrated:
+            if ((answer.get("error") or {}).get("code") == "unknown_coverage"
+                    and (answer.get("coverage") or {}).get("store") == "stale_build"):
+                raise room.store.reader_stale_error
+    except (StaleBuildError, BoomNotMigrated):
         raise
     except Exception:  # noqa: BLE001 - no run, or an unreadable store: not found for this caller
         return None
@@ -3013,22 +3016,26 @@ def show_asked(handle, *, since=None, limit=None, json_mode=False, root=None) ->
 #   id=oc-view-run@show_answer,
 #   slice_labels=opc-boom,
 #   kind=ast,
-#   comment=oc.sh view --answer RUN resolves only through indexed Room.boom_answer with optional program scope and off-snapshot SHA-256 verification. Store.reader open failures, including corrupt SQLite files, become typed store_unavailable errors. No disk search, canonical-program fallback or StoreError swallow remains; migration/content failures propagate, a missing answer exits 1 and may name its in-flight Room run, and verified questions keep their exact text, display guard and keep-under presentation.,
+#   comment=oc.sh view --answer RUN resolves only through indexed Room.boom_answer with optional program scope and off-snapshot SHA-256 verification. Stale Room envelopes re-raise the Store reader refusal for CLI exit 75 before presentation; other Store.reader open failures, including corrupt SQLite files, become typed store_unavailable errors. No disk search, canonical-program fallback or StoreError swallow remains; migration/content failures propagate, a missing answer exits 1 and may name its in-flight Room run, and verified questions keep their exact text, display guard and keep-under presentation.,
 # ]
 def show_answer(run_id, *, program=None, keep_under=None, json_mode=False, root=None, keeper=None) -> int:
-    """One indexed, verified answer; exit 1 on a miss, typed failure on unreadable or unverified state."""
+    """One verified answer; exit 1 on a miss, stale-build exit 75 or typed failure before JSON/text presentation."""
     import sqlite3
     import sys
     from oc_view_cache import Cache, ROOT, answer_header, answer_size
     from engine.prog.boom import BoomAnswerError, BoomNotMigrated
-    from engine.store import StoreError
+    from engine.store import StaleBuildError, StoreError
     root = Path(root or ROOT)
     try:
         with _room() as room:
             result = room.boom_answer(program, run_id, root=root)
             receipt = (room.boom_run(run_id) if (result.get("error") or {}).get("code") == "boom_answer_not_found"
                        else None)
-    except BoomNotMigrated:
+            for answer in (result, receipt or {}):
+                if ((answer.get("error") or {}).get("code") == "unknown_coverage"
+                        and (answer.get("coverage") or {}).get("store") == "stale_build"):
+                    raise room.store.reader_stale_error
+    except (StaleBuildError, BoomNotMigrated):
         raise
     except (StoreError, sqlite3.Error, OSError) as error:
         raise BoomAnswerError("store_unavailable", str(error)) from error

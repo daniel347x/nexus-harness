@@ -201,24 +201,409 @@ def test_reader_floor_checks_preserve_non_stale_error_contracts(tmp_path):
         opened.store.close()
 
 
-def test_boom_bridge_maps_a_real_room_stale_answer_to_http_503(tmp_path):
-    """The existing hub seam maps Room.boom_answer's returned stale envelope, not only raised Store errors."""
-    from engine.room import Room
-    sys.path.insert(0, str(PANE))
+def _domain_audit(monkeypatch, *, deny):
+    """Observe every newly opened real SQLite connection, including strict reader construction."""
+    reads, statements = [], []
+    connect = sqlite3.connect
+
+    def authorize(action, table, column, database, source):
+        if action == sqlite3.SQLITE_READ and table not in ("engine_schema", "sqlite_master", "sqlite_schema"):
+            reads.append((table, column))
+            if deny:
+                return sqlite3.SQLITE_DENY
+        return sqlite3.SQLITE_OK
+
+    class AuditedConnection(sqlite3.Connection):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            self.set_authorizer(authorize)
+            self.set_trace_callback(statements.append)
+
+    def audited_connect(*args, **kwargs):
+        kwargs["factory"] = AuditedConnection
+        return connect(*args, **kwargs)
+
+    monkeypatch.setattr(sqlite3, "connect", audited_connect)
+    return reads, statements
+
+
+def _reader_floor(writer, scope):
+    """Raise only the requested private store's reader floor; preserve writer floors and schema versions."""
+    if scope != "valid":
+        with writer.write("engine") as tx:
+            tx.execute("UPDATE engine_schema SET min_reader_version=999" +
+                       ("" if scope == "all" else " WHERE name=?"),
+                       () if scope == "all" else (scope,))
+        assert writer.read("SELECT name FROM engine_schema WHERE min_reader_version=999")
+
+
+@pytest.fixture
+def wrapper_boom(tmp_path, monkeypatch):
+    """Real migrated Boom rows, standing body and permanent question, behind the production Hub and Room."""
+    import hashlib
+    import os
+    from engine.meta import records
+    from engine.prog import ProgRecords
+    from engine.prog.boom import Boom
+    import oc_view_cache
+
+    monkeypatch.setenv("OC_ENGINE_DIR", str(tmp_path / "engine"))
+    assert Path(os.environ["OC_ENGINE_DIR"]).is_relative_to(tmp_path)
+    monkeypatch.syspath_prepend(str(PANE))
+    from app_room_hub import AppRoomHub
     import boom_bridge
 
-    path = tmp_path / "boom.sqlite3"
+    root = tmp_path / "bodies"
+    monkeypatch.setattr(oc_view_cache, "ROOT", root)
+    path = Path(os.environ["OC_ENGINE_DIR"]) / "engine.sqlite3"
+    handle, program = "[ap:ROOMB6]", "12345678-1234-4234-8234-123456789abc"
+    clock = lambda: 1800000000.0
     with Store.open(path) as writer:
-        with writer.write("engine") as tx:
-            tx.execute("UPDATE engine_schema SET min_reader_version=999")
-    opened = Room.open(path)
-    try:
-        bridge = boom_bridge.BoomBridge(hub=SimpleNamespace(boom_answer_meta=opened.boom_answer))
+        prog = ProgRecords(writer)
+        prog.mark_migrated(at=clock())
+        prog.mark_engine_typed_migrated(at=clock())
+        records.ensure(writer)
+        with writer.write("meta") as tx:
+            records.put_program_truth(tx, {"handle": handle, "root_id": program, "kind": "full",
+                                          "sensitivity_class": "standard", "updated_at": clock()})
+        boom = Boom(writer, clock=clock)
+        boom.mark_migrated(at=clock())
+        boom.register_program(program, handle)
+        for run, hint in (("1" * 32, None), ("2" * 32, "Which evidence remains?")):
+            key = oc_view_cache.account_key(program, hint, tools=hint is not None)
+            boom.claim_run(program_uuid=program, program=handle, account_key=key, is_standing=hint is None,
+                           mode="tools" if hint else "summary", kind="full", config_model="fixture",
+                           config_effort="high", config_policy=oc_view_cache.POLICY, hint=hint,
+                           record_id=run if hint else None, operation_id="op-" + run,
+                           run_id=run, now=clock())
+            text = "The real question answer." if hint else "The real standing account."
+            body = root / program / "blobs" / (run + ".md")
+            body.parent.mkdir(parents=True, exist_ok=True)
+            body.write_text(text, encoding="utf-8")
+            sha = hashlib.sha256(text.encode()).hexdigest()
+            if hint:
+                oc_view_cache.Cache(program, root=root).save_question({
+                    "v": 1, "runId": run, "program": program, "key": key, "question": hint, "answer": text,
+                    "askedAt": clock() - 1, "answeredAt": clock(), "asker": {"kind": "manager"},
+                    "nodes": [], "size": len(text), "partial": False, "answerSha256": sha})
+            boom.record_stage(run, state="generated", writer_state="completed", writer_kind="sealed_opencode",
+                              generation_path=str(body), generation_sha256=sha, now=clock())
+            boom.publish_account(run, body_path=str(body), body_sha256=sha, record_id=run if hint else None,
+                                 published_model="fixture", published_effort="high",
+                                 published_policy=oc_view_cache.POLICY, now=clock())
+        hub = AppRoomHub(path, clock=clock)
+
+        def no_child(*args, **kwargs):
+            pytest.fail("A fenced or stored Boom request must not start a child or touch live state")
+
+        bridge = boom_bridge.BoomBridge(hub=hub, clock=clock, runner=no_child, start=no_child)
+        yield SimpleNamespace(writer=writer, hub=hub, bridge=bridge, path=path, root=root, handle=handle,
+                              program=program, standing="1" * 32, question="2" * 32)
+        hub.stop()
+
+
+@pytest.mark.parametrize("scope", ["valid", "all", "prog.boom"])
+@pytest.mark.parametrize("method", ["boom_migrated", "boom_program", "boom_questions", "boom_run", "boom_answer_meta"])
+def test_real_app_hub_fences_every_boom_read_before_domain_sql(wrapper_boom, monkeypatch, scope, method):
+    case = wrapper_boom
+    _reader_floor(case.writer, scope)
+    reads, _ = _domain_audit(monkeypatch, deny=scope != "valid")
+    args = {"boom_migrated": (), "boom_program": (case.handle,), "boom_questions": (case.handle,),
+            "boom_run": (case.standing,), "boom_answer_meta": (case.handle, "standing")}[method]
+    if scope == "valid":
+        result = getattr(case.hub, method)(*args)
+        assert result and reads
+    else:
+        with pytest.raises(StaleBuildError):
+            getattr(case.hub, method)(*args)
+        assert reads == []
+
+
+@pytest.mark.parametrize("scope", ["valid", "all", "prog.boom"])
+@pytest.mark.parametrize("mode", ["program", "questions", "answer", "operation", "rebuild", "ask"])
+def test_boom_bridge_maps_a_real_room_stale_answer_to_http_503(wrapper_boom, monkeypatch, scope, mode):
+    """The production AppRoomHub + BoomBridge wiring proves healthy rows and fails closed in every mode."""
+    import boom_bridge
+    case = wrapper_boom
+    _reader_floor(case.writer, scope)
+    reads, _ = _domain_audit(monkeypatch, deny=scope != "valid")
+    run = case.question if mode == "ask" else case.standing
+    body = {"schemaVersion": 1, "mode": mode, "handle": case.handle}
+    if mode == "answer":
+        body["run"] = case.question
+    elif mode in ("operation", "rebuild", "ask"):
+        body["operationId"] = "op-" + run
+        if mode == "ask":
+            body["question"] = "Which evidence remains?"
+    if scope != "valid":
         with pytest.raises(boom_bridge.BoomError) as refused:
-            bridge._hub_call("boom_answer_meta", "[ap:ROOMB6]", "standing")
-        assert refused.value.code == 503 and refused.value.detail_code == "store_unavailable"
+            case.bridge.answer(body)
+        assert (refused.value.code, refused.value.detail_code) == (503, "store_unavailable")
+        assert reads == [] and case.bridge.jobs == {}
+        return
+    code, payload = case.bridge.answer(body)
+    assert code == (202 if mode in ("rebuild", "ask") else 200) and reads
+    if mode == "program":
+        assert payload["entries"][0]["detail"]["summary"]["text"] == "The real standing account."
+    elif mode == "questions":
+        assert payload["questions"][0]["answer"] == "The real question answer."
+    elif mode == "answer":
+        assert payload["text"] == "The real question answer."
+    elif mode == "operation":
+        assert payload["state"] == "done" and payload["result"]["code"] == 200
+    else:
+        assert payload["runId"] == run
+
+
+@pytest.mark.parametrize("shape", ["dict", "tuple_first", "tuple_second"])
+def test_hub_and_bridge_reject_real_returned_stale_envelopes(wrapper_boom, monkeypatch, shape):
+    """Defend the returned-envelope seam too, including a floor raised after the initial Hub gate."""
+    from app_room_hub import HubUnavailableError, _answer
+    import boom_bridge
+    from engine.room import Room
+    case = wrapper_boom
+    _reader_floor(case.writer, "prog.boom")
+    with Store.reader(case.path) as reader:
+        stale = Room.over(reader).boom(case.handle)
+    assert stale["ok"] and stale["coverage"]["store"] == "stale_build"
+    with pytest.raises(HubUnavailableError):
+        _answer(stale, allow_missing=True)
+    with pytest.raises(boom_bridge.BoomError) as refused:
+        case.bridge._pending(stale)
+    assert refused.value.code == 503
+    reply = stale if shape == "dict" else ((stale, {}) if shape == "tuple_first" else ({}, stale))
+    monkeypatch.setattr(case.hub, "boom_program", lambda handle: reply)
+    with pytest.raises(boom_bridge.BoomError) as refused:
+        case.bridge._hub_call("boom_program", case.handle)
+    assert (refused.value.code, refused.value.detail_code) == (503, "store_unavailable")
+
+
+@pytest.mark.parametrize("scope", ["valid", "all", "prog.boom"])
+@pytest.mark.parametrize("mode", ["json", "text", "find"])
+def test_real_view_answer_and_find_run_preserve_stale_exit_75(wrapper_boom, monkeypatch, capsys, scope, mode):
+    import _oc_cli_run
+    import oc_view_run
+    case = wrapper_boom
+    _reader_floor(case.writer, scope)
+    reads, _ = _domain_audit(monkeypatch, deny=scope != "valid")
+    def read():
+        if mode == "find":
+            return oc_view_run.find_run(case.standing)
+        return oc_view_run.show_answer(case.question, json_mode=mode == "json", root=case.root)
+    if scope == "valid":
+        answer = read()
+        if mode == "find":
+            assert answer["runId"] == case.standing and answer["state"] == "ready"
+        else:
+            assert answer == 0 and "The real question answer." in capsys.readouterr().out
+        assert reads
+        return
+    with pytest.raises(StaleBuildError):
+        read()
+    assert capsys.readouterr().out == "" and reads == []
+    probe = case.path.parent / "view_probe.py"
+    probe.write_text("from oc_view_run import find_run, show_answer\n" + (
+        f"find_run({case.standing!r})\n" if mode == "find" else
+        f"show_answer({case.question!r}, json_mode={mode == 'json'!r})\n"), encoding="utf-8")
+    with monkeypatch.context() as launch:
+        launch.setattr(sys, "argv", list(sys.argv))
+        launch.setattr(sys, "path", list(sys.path))
+        with pytest.raises(SystemExit) as refused:
+            _oc_cli_run._oc_cli_run(str(probe), [])
+    output = capsys.readouterr()
+    assert refused.value.code == 75 and "stale build" in output.err and output.out == "" and reads == []
+
+
+@pytest.fixture
+def wrapper_allocator(tmp_path, monkeypatch):
+    """Populate the real allocator authority and Mail admission, with no live identity, host or mirror transport."""
+    import hashlib
+    import os
+    from engine.alloc import Allocator
+    from engine.msg import Mail
+    import oc_seat_posture
+
+    monkeypatch.setenv("OC_ENGINE_DIR", str(tmp_path / "engine"))
+    assert Path(os.environ["OC_ENGINE_DIR"]).is_relative_to(tmp_path)
+    for key in ("OPENCODE_SESSION_ID", "CC_CONTEXT_EXECUTION_ID", "AGY_CONTEXT_EXECUTION_ID",
+                "OC_SESSION_ID", "CLAUDE_SESSION_ID"):
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.setattr(oc_seat_posture, "neon_validation_closed", lambda: None)
+    handle, now = "[ap:ROOMB6]", 1800000000.0
+    path = Path(os.environ["OC_ENGINE_DIR"]) / "engine.sqlite3"
+    with Store.open(path) as writer:
+        allocator = Allocator(writer)
+        Mail(writer)
+        with writer.write("msg") as tx:
+            tx.execute("INSERT OR REPLACE INTO msg_counters(key,value,text_value) "
+                       "VALUES ('cutover_state',1,'live')")
+        allocator.create_queue_entry(queue_key=handle, program=handle, words="The real queue row", now=now)
+        allocator.create_hold(hold_id="hold-fixture", queue_key=handle, program=handle, owner_kind="dan",
+                              held_at=now, release_kind="manual", reason_text="The real active hold", now=now)
+        allocator.commit_directive_and_notify(
+            program=handle, directive_id="dir-fixture", actuation_id="act-fixture", look_id="look-fixture",
+            verb="run", message_key="alloc-wrapper-fixture", now=now)
+        allocator.record_price_run(run_id="price-fixture", look_id="look-fixture", program=handle, now=now)
+        artifact = tmp_path / "look.json"
+        artifact.write_text('{"evidence": "The real allocator artifact"}', encoding="utf-8")
+        allocator.register_artifact(
+            artifact_id="artifact-fixture", look_id="look-fixture", artifact_kind="problem_input",
+            path=artifact, sha256=hashlib.sha256(artifact.read_bytes()).hexdigest(),
+            size_bytes=artifact.stat().st_size, now=now)
+        assert writer.read("SELECT imported_w6_at FROM alloc_look_state WHERE scope='*'")[0][0] is not None
+        yield SimpleNamespace(writer=writer, path=path, handle=handle)
+
+
+ALLOCATOR_WRAPPER_COMMANDS = (
+    ("policy", ("[ap:ROOMB6]",), '"state": "active"'),
+    ("queue_list", ("queue", "list"), "The real queue row"),
+    ("queue_get", ("queue", "get", "[ap:ROOMB6]"), "The real queue row"),
+    ("holds_list", ("holds", "list"), "hold-fixture"),
+    ("holds_check", ("holds", "check", "[ap:ROOMB6]"), '"held": true'),
+    ("directive_list", ("directive", "list"), "dir-fixture"),
+    ("directive_get", ("directive", "get", "dir-fixture"), "dir-fixture"),
+    ("directive_preview", ("directive", "commit", "[ap:ROOMB6]", "--verb", "pause", "--dry-run"), '"dry_run": true'),
+    ("actuation_list", ("actuation", "list"), "act-fixture"),
+    ("actuation_get", ("actuation", "get", "act-fixture"), "act-fixture"),
+    ("replay", ("replay",), "price-fixture"),
+    ("report", ("report",), "hold-fixture"),
+    ("set_preview", ("set", "[ap:ROOMB6]", "--state", "paused", "--dry-run"), '"dry_run": true'),
+    ("mirror_preview", ("export-mirrors", "--dry-run"), "The real queue row"),
+    ("mirror_push", ("export-mirrors",), '"mirror_synced": true'),
+)
+
+
+@pytest.mark.parametrize("scope", ["valid", "all", "alloc"])
+@pytest.mark.parametrize("json_mode", [False, True], ids=["text", "json"])
+@pytest.mark.parametrize("name,command,expected", ALLOCATOR_WRAPPER_COMMANDS,
+                         ids=[row[0] for row in ALLOCATOR_WRAPPER_COMMANDS])
+def test_real_allocator_main_keeps_rows_or_stale_exit_75(
+        wrapper_allocator, monkeypatch, capsys, scope, json_mode, name, command, expected):
+    """Real main, real Room, populated rows: no false held=False, healthy empties, dry-run SQL or mirror pushes."""
+    import oc_common
+    import oc_room
+    case = wrapper_allocator
+    pushes = []
+
+    class PrivateWorkflowy:
+        async def __aenter__(self):
+            assert scope == "valid", "A stale mirror must refuse before opening Workflowy"
+            return self
+
+        async def __aexit__(self, *args):
+            pass
+
+        async def call(self, family, verb, params):
+            pushes.append(params)
+            return {"success": True}
+
+    monkeypatch.setattr(oc_common, "WorkflowyHTTP", PrivateWorkflowy)
+    _reader_floor(case.writer, scope)
+    reads, statements = _domain_audit(monkeypatch, deny=scope != "valid")
+    rc = oc_room.main(["allocator", *command, "--db", str(case.path), *(["--json"] if json_mode else [])])
+    output = capsys.readouterr()
+    assert output.err == ""
+    if scope != "valid":
+        assert rc == 75 and "stale_build" in output.out
+        assert reads == [] and pushes == []
+        if json_mode:
+            answer = json.loads(output.out)
+            assert answer["coverage"]["store"] == "stale_build" and answer["error"]
+            assert answer["data"] in (None, {"state": "unknown"})
+            assert answer["items"] is None
+    else:
+        assert rc == 0 and reads, output.out
+        answer = json.loads(output.out) if json_mode else None
+        if name == "policy" and not json_mode:
+            assert "active" in output.out and "closed:" in output.out
+        elif name == "set_preview" and not json_mode:
+            assert "dry run" in output.out and "paused" in output.out
+        else:
+            assert expected in output.out
+        if answer is not None:
+            assert answer["ok"] and answer["error"] is None
+            if name == "holds_check":
+                assert answer["data"]["held"] is True and answer["data"]["hold"]["hold_id"] == "hold-fixture"
+        assert len(pushes) == (2 if name == "mirror_push" else 0)
+    # The command selection is entirely read-only, including the mirror read and policy/directive previews.
+    assert not any(sql.lstrip().upper().startswith(("INSERT ", "UPDATE ", "DELETE ", "CREATE ", "ALTER "))
+                   for sql in statements)
+
+
+@pytest.mark.parametrize("scope", ["valid", "all", "alloc"])
+@pytest.mark.parametrize("memory", [False, True], ids=["fresh_reader", "provided_memory_store"])
+def test_push_mirrors_checks_its_own_reader_before_sql_or_http(
+        wrapper_allocator, monkeypatch, scope, memory):
+    """The mirror helper fences its fresh connection and its no-path memory branch independently of CLI dispatch."""
+    import oc_common
+    import oc_room
+    from engine.alloc import Allocator
+    case = wrapper_allocator
+    pushed = []
+
+    class PrivateWorkflowy:
+        async def __aenter__(self):
+            assert scope == "valid"
+            return self
+
+        async def __aexit__(self, *args):
+            pass
+
+        async def call(self, family, verb, params):
+            pushed.append(params)
+            return {"success": True}
+
+    monkeypatch.setattr(oc_common, "WorkflowyHTTP", PrivateWorkflowy)
+    store = Store.memory() if memory else case.writer
+    if memory:
+        Allocator(store)
+    try:
+        _reader_floor(store, scope)
+        reads, _ = _domain_audit(monkeypatch, deny=scope != "valid")
+        if memory:
+            def authorize(action, table, column, database, source):
+                if action == sqlite3.SQLITE_READ and table not in ("engine_schema", "sqlite_master"):
+                    reads.append((table, column))
+                    if scope != "valid":
+                        return sqlite3.SQLITE_DENY
+                return sqlite3.SQLITE_OK
+            store.db.set_authorizer(authorize)
+        if scope == "valid":
+            result = oc_room._push_mirrors(store, ("queue", "ladders"))
+            assert all(row["mirror_synced"] for row in result.values()) and len(pushed) == 2 and reads
+        else:
+            with pytest.raises(StaleBuildError):
+                oc_room._push_mirrors(store, ("queue", "ladders"))
+            assert reads == [] and pushed == []
     finally:
-        opened.store.close()
+        if memory:
+            store.db.set_authorizer(None)
+            store.close()
+
+
+@pytest.mark.parametrize("target,action,method", [
+    ("queue", "get", "allocator_queue"), ("holds", "check", "allocator_holds"),
+    ("directive", "get", "allocator_directives"), ("actuation", "get", "allocator_actuations"),
+    ("replay", None, "allocator_price_runs"), ("replay", None, "allocator_directives"),
+    ("replay", None, "allocator_artifacts"),
+])
+def test_allocator_projections_preserve_the_first_error_object(wrapper_allocator, monkeypatch, target, action, method):
+    """Any error, not only a stale one, is returned verbatim; replay stops at its first failed input."""
+    import oc_room
+    from engine.room import Room
+    with Store.reader(wrapper_allocator.path) as reader:
+        room = Room.over(reader)
+        error = room._answer(data={"state": "unknown"}, error=("unknown_coverage", "The input is unavailable."),
+                             coverage={"store": "stale_build"})
+        calls = []
+        for name in ("allocator_queue", "allocator_holds", "allocator_directives", "allocator_actuations",
+                     "allocator_price_runs", "allocator_artifacts"):
+            def read(*args, _name=name, **kwargs):
+                calls.append(_name)
+                return error if _name == method else room._answer(items=[])
+            monkeypatch.setattr(room, name, read)
+        result = oc_room._allocator_sub(room, {"program": action, "sub": wrapper_allocator.handle}, target)
+        assert result is error and calls[-1] == method and oc_room.exit_code(result, "allocator") == 75
 
 
 def test_an_additive_release_never_raises_for_an_older_writer_or_reader(tmp_path):

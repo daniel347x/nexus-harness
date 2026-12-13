@@ -294,7 +294,7 @@ class _Job:
 #   id=opc-pane@BoomBridge,
 #   slice_labels=opc-pane,
 #   kind=ast,
-#   comment=POST /api/boom's owner: every read uses the five-method AppRoomHub with zero standalone Room paths or raw Boom SQL. Migration gates and stale-build Room envelopes return HTTP 503; answer verification follows the metadata return after the Hub reader and I/O lock close, preserving typed 404/409/502/503 errors. Only genuine not_found continues a poll or dispatch. Rebuild and ask deduplicate durable operation IDs and launch one fixed-argv child under PaneActivity; polls consult SQLite, in-flight work and bounded pre-claim faults. Verified question opens retain the off-thread hourly touch. List and cast retain their existing contracts without a RAM answer cache.,
+#   comment=POST /api/boom's owner: every read uses the five-method AppRoomHub with zero standalone Room paths or raw Boom SQL. Migration gates, raised stale-build errors and returned stale envelopes including tuple replies return HTTP 503 before any mode dispatch; answer verification follows the metadata return after the Hub reader and I/O lock close, preserving typed 404/409/502/503 errors. Only genuine not_found continues a poll or dispatch. Rebuild and ask deduplicate durable operation IDs and launch one fixed-argv child under PaneActivity; polls consult SQLite, in-flight work and bounded pre-claim faults. Verified question opens retain the off-thread hourly touch. List and cast retain their existing contracts without a RAM answer cache.,
 # ]
 class BoomBridge:
     def __init__(self, *, runner=None, clock=time.time, activity=None, start=None, oc_sh=OC_SH, cwd=REPO, hub=None):
@@ -340,7 +340,7 @@ class BoomBridge:
     # ------------------------------------------------------------------ the cutover gate
 
     def _hub_call(self, method, *args):
-        """One AppRoomHub read: an unavailable hub or stale-build Room envelope is HTTP 503, never a fallback.
+        """One AppRoomHub read: raised errors and stale envelopes, including tuple members, map to HTTP 503.
 
         The engine's other typed Boom failures keep their codes through the same closed mapping.
         """
@@ -349,9 +349,11 @@ class BoomBridge:
             raise BoomMigrationPending(f'The Manager App Room hub is unavailable (no {method}()); retry shortly.')
         try:
             result = call(*args)
-            if (isinstance(result, dict) and (result.get('error') or {}).get('code') == 'unknown_coverage'
-                    and (result.get('coverage') or {}).get('store') == 'stale_build'):
-                raise _answer_error('store_unavailable', result['error'].get('message'))
+            for envelope in result if isinstance(result, tuple) else (result,):
+                if (isinstance(envelope, dict)
+                        and (envelope.get('error') or {}).get('code') == 'unknown_coverage'
+                        and (envelope.get('coverage') or {}).get('store') == 'stale_build'):
+                    self._pending(envelope)
             return result
         except BoomNotMigrated as error:
             raise _answer_error('boom_not_migrated', str(error)) from None
@@ -379,7 +381,7 @@ class BoomBridge:
     def _pending(res):
         """Raise the typed refusal for a Room/Hub envelope that reports an error instead of usable data: either
         cutover gate, one of the closed answer-read codes, or an untrustworthy store (unknown_coverage while the
-        store coverage is silent). A plain not_found is left to the caller's own contract."""
+        store coverage is silent or stale_build). A plain not_found is left to the caller's own contract."""
         error = res.get('error') or {}
         code = error.get('code')
         if code is None:
@@ -387,7 +389,7 @@ class BoomBridge:
         if code in ('boom_migration_pending', 'boom_not_migrated'):
             raise BoomMigrationPending(
                 error.get('message') or 'Boom SQLite migration is pending; retry shortly.', detail_code=code)
-        if code == 'unknown_coverage' and (res.get('coverage') or {}).get('store') == 'silent':
+        if code == 'unknown_coverage' and (res.get('coverage') or {}).get('store') in ('silent', 'stale_build'):
             raise _answer_error('store_unavailable',
                                 error.get('message') or 'The Engine Room store is unavailable.')
         if code in ANSWER_STATUS:
