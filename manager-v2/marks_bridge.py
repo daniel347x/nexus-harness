@@ -715,7 +715,7 @@ def read_session_room_info(
 #   id=opc-v2@read_room_turns,
 #   slice_labels=opc-v2,opc-v2-reader,opc-marks,
 #   kind=ast,
-#   comment=Fallback turn reader strictly through Room.turns (and Room.session for metadata) via engine.store.default_path(), closing Room in finally for 0 idle FDs — replaces any direct archive.sqlite3 SQL.,
+#   comment=Reads turns strictly through Room.turns and Room.session, preserving Room's selected copy provenance beside its session metadata for Reply serialization; no archive inference from lifecycle or browser state. Opens via engine.store.default_path and closes Room in finally for 0 idle FDs.,
 # ]
 def read_room_turns(
     engine_db_path: Path | str | None | Any,
@@ -724,7 +724,7 @@ def read_room_turns(
     page_size: int = 500,
     max_pages: int = 10,
 ) -> dict[str, Any] | None:
-    """Read archived/unindexed session turns strictly through Room.turns (closing Room in finally)."""
+    """Read Room turns and retain its explicit selected-copy provenance, closing Room in finally."""
     if not sid or sid.startswith("agy-native:"):
         return None
     room = _open_room_for_path(engine_db_path)
@@ -844,6 +844,7 @@ def read_room_turns(
         "turn_count": len(turns_out),
         "rev": 1,
         "from_room_turns": True,
+        "copy": turns_data.get("copy"),
     }
     return {"meta": meta, "rev": 1, "turns": turns_out, "dirty": False, "dirty_from_seq": None, "source": "room_turns"}
 

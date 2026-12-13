@@ -1192,21 +1192,20 @@
     //   id=opc-pane@desktopV2Reply,
     //   slice_labels=opc-pane,opc-v2,opc-v2-conversation,
     //   kind=ast,
-    //   comment=Opens the existing desktop Reply composer with the API-supplied core item_key and no browser-made reader reference. The context endpoint resolves that exact key through its existing item reader; shell-derived title and archived metadata are unchanged.,
+    //   comment=Opens the existing desktop Reply composer with the core item_key and clicked-conversation title and archive facts projected by the same API response; no shell selection, prefix parsing, or browser-made reader reference.,
     // ]
-    function desktopV2Reply(turn, { sessionId } = {}) {
+    function desktopV2Reply(turn) {
       const rv = replyView();
       if (!rv || !turn?.subject) return false;
       const itemKey = turn.item_key;
       if (!itemKey) return false;
-      const sid = sessionId;
       return rv.open({
         star: { key: itemKey },
-        archived: archived(state.session),
+        archived: turn.reply_source.archived,
         who: turn.role === 'user' ? 'user' : 'assistant',
         speaker: turn.role === 'user' ? 'You' : 'Assistant',
         time: turn.ts ? new Date(turn.ts).toISOString() : null,
-        title: state.session ? sessionName(state.session) : (turn.session_name || sid),
+        title: turn.reply_source.title,
         text: turn.text || turn.excerpt || '',
       });
     }

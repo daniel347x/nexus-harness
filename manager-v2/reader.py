@@ -170,14 +170,21 @@ def _row_to_turn(
 #   id=opc-v2@_public_turn,
 #   slice_labels=opc-v2,opc-v2-reader,opc-v2-conversation,opc-v2-rounds,
 #   kind=ast,
-#   comment=Serializes conversation and rounds turns with item_key from the existing core addresses.to_wire codec, the one canonical subject-to-wire mapping; strips private native tool references without another lookup or browser-side codec.,
+#   comment=Serializes turns and rounds with the existing core wire-key codec. Conversation replies also carry their own canonical session identity, existing projected display title, and selected-copy archive fact; never shell selection, lifecycle inference, another lookup, or a browser-side codec.,
 # ]
-def _public_turn(turn: dict[str, Any]) -> dict[str, Any]:
-    """Expose the core's wire spelling of this turn for the shared Reply and note composer."""
+def _public_turn(
+    turn: dict[str, Any], *, session: dict[str, Any] | None = None, copy_kind: str | None = None
+) -> dict[str, Any]:
+    """Expose the core wire key and the clicked conversation's existing metadata, when supplied."""
     subject = turn.get("subject")
     return {
         **{k: v for k, v in turn.items() if k != "_raw_tools"},
         "item_key": marks_bridge.addresses.to_wire(subject) if subject else None,
+        **({"reply_source": {
+            "session_id": session["id"],
+            "title": session["display_name"],
+            "archived": copy_kind == "archive",
+        }} if session is not None else {}),
     }
 
 
@@ -974,8 +981,10 @@ class V2Reader:
         limit = max(1, min(int(limit), 2000))
         sliced = [t for t in entry["turns"] if t["seq"] > effective_after]
         has_more = len(sliced) > limit
-        page = [_public_turn(t) for t in sliced[:limit]]
         meta = self._overlay_live_meta(sid, entry["meta"])
+        # Native V2 rows are live copies. Room supplies its selected copy explicitly, independently of lifecycle.
+        copy_kind = meta.get("copy") if entry["source"] == "room_turns" else "live"
+        page = [_public_turn(t, session=meta, copy_kind=copy_kind) for t in sliced[:limit]]
         return {
             "ok": True,
             "changed": True,
@@ -1017,7 +1026,7 @@ class V2Reader:
         *,
         on_demand_ingest: Callable[[str], bool] | None = None,
     ) -> tuple[dict[str, Any], dict[str, Any]] | None:
-        """Locate one turn and its live session metadata by canonical V1 turn subject."""
+        """Locate one exact turn and serialize its own session and selected-copy metadata."""
         sid = v2db.extract_session_id(raw_id)
         if not sid or not subject:
             return None
@@ -1027,7 +1036,8 @@ class V2Reader:
         meta = self._overlay_live_meta(sid, entry["meta"])
         for turn in reversed(entry["turns"]):
             if turn.get("subject") == subject:
-                return meta, _public_turn(turn)
+                copy_kind = meta.get("copy") if entry["source"] == "room_turns" else "live"
+                return meta, _public_turn(turn, session=meta, copy_kind=copy_kind)
         return None
 
     def get_managers(

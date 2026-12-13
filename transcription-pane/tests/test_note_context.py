@@ -268,6 +268,8 @@ class Route(unittest.TestCase):
         self.assertTrue(data['item'].startswith('A message from the user:\n20:'), data['item'][:60])
         self.assertTrue(data['history'].startswith('[USER]\n0:'))
         self.assertTrue(data['after'].startswith('[ASSISTANT]\n21:'))
+        self.assertEqual((reply[1]['item'], reply[1]['history'], reply[1]['after']),
+                         (data['item'], data['history'], data['after']))
         self.assertEqual(self.store.all(), {})  # a reply needs no star and leaves none
         far = self.conversation(200, 20)  # the ref names a neighbour 170 rows away; the key decides, never that neighbour
         code, data = self.request({'key': far, 'ref': item_keys.make_ref('opencode', [SID], 190),
@@ -370,6 +372,9 @@ class Route(unittest.TestCase):
         self.assertIn('not archived', data['unavailable'])
 
     def test_refusals(self):
+        import hub_fixture
+        import item_keys
+        hub_fixture.bind()
         key = self.conversation(5, 2)
         self.star(key, {'kind': 'message', 'role': 'user', 'text': 'x'}, seq=2)
         for query, expected in ((urlencode({'key': 'item:' + OC + '@msg_never'}), 404), ('', 400), ('key=nope', 400),
@@ -380,6 +385,31 @@ class Route(unittest.TestCase):
                 self.assertEqual(self.request(query)[0], expected)
         self.assertEqual(self.request(urlencode({'key': key}), 'POST')[0], 405)
         self.assertEqual(self.request(urlencode({'key': key}), 'OPTIONS')[0], 403)
+        missing = 'item:' + OC + '@msg_never'
+        status, data = self.request({'key': missing})
+        self.assertEqual((status, data['status']), (404, 'missing'))
+        status, data = self.request({'key': missing, 'ref': item_keys.make_ref('opencode', [SID], 0)})
+        self.assertEqual((status, data['status']), (409, 'changed'))  # A valid changed hint keeps its contract.
+        for ref in ('[object Object]', 'r1.not-an-owned-reference'):
+            status, data = self.request({'key': missing, 'ref': ref})
+            self.assertEqual((status, data['status']), (400, 'schema'))
+        status, data = self.request({'key': key, 'ref': '[object Object]'})
+        self.assertEqual(status, 200, data)  # A saved first copy is independent of a caller's hint.
+        self.assertEqual(data['item'], 'A message from the user:\nx')
+        original_events = self.httpd.opencode_conversation.events
+
+        def unavailable(**kwargs):
+            raise ReaderError(503, 'unavailable', 'fixture reader is unavailable')
+
+        self.httpd.opencode_conversation.events = unavailable
+        status, data = self.request({'key': missing})
+        self.assertEqual((status, data['status']), (503, 'unavailable'))
+        self.httpd.opencode_conversation.events = lambda **kwargs: {
+            'events': [], 'hasMore': False, 'status': 'complete', 'indexLimit': True,
+        }
+        status, data = self.request({'key': missing})
+        self.assertEqual((status, data['status']), (409, 'index-limit'))
+        self.httpd.opencode_conversation.events = original_events
 
     # A session's note (key=session:…): the session's whole conversation, as the main Refine sends its own.
     def session_rows(self, total, turn_bytes=100):
@@ -601,23 +631,27 @@ class Route(unittest.TestCase):
     def test_u31_p1_whole_surroundings_keeps_the_whole_tail(self):
         """P1-F: a whole-surroundings Reply reads both ends of its own conversation, past the 10 KiB cut."""
         import item_keys
+        import hub_fixture
+        hub_fixture.bind()
 
         key = self.conversation(660, 130, turn_bytes=1000)
         self.rows[0]['text'] = 'First decision in this conversation.'
         self.rows[659]['text'] = 'Last decision, pages after the subject.'
         self.rows[300].update(kind='thinking', text='Hidden thinking is not prose.')
-        query = {'key': key, 'ref': item_keys.make_ref('opencode', [SID], 130), 'subject': 'whole',
-                 'historyMode': 'whole', 'budgetBytes': 5 * KB}
-        code, ordinary = self.request(query)
-        self.assertEqual(code, 200, ordinary)
-        self.assertNotIn('Last decision', ordinary['after'])
-        code, full = self.request({**query, 'surroundings': 'whole'})
-        self.assertEqual(code, 200, full)
-        self.assertEqual((full['item'], full['history']), (ordinary['item'], ordinary['history']))
-        self.assertTrue(full['history'].startswith('[USER]\nFirst decision in this conversation.'))
-        self.assertTrue(full['after'].endswith('[ASSISTANT]\nLast decision, pages after the subject.'))
-        self.assertGreater(full['afterBytes'], 10 * KB)  # the whole tail, not the ordinary cap
-        self.assertNotIn('Hidden thinking', full['after'])
+        for ref in (None, item_keys.make_ref('opencode', [SID], 130)):
+            query = {'key': key, 'subject': 'whole', 'historyMode': 'whole', 'budgetBytes': 5 * KB,
+                     **({'ref': ref} if ref is not None else {})}
+            code, ordinary = self.request(query)
+            self.assertEqual(code, 200, ordinary)
+            self.assertNotIn('Last decision', ordinary['after'])
+            code, full = self.request({**query, 'surroundings': 'whole'})
+            self.assertEqual(code, 200, full)
+            self.assertEqual((full['item'], full['history']), (ordinary['item'], ordinary['history']))
+            self.assertTrue(full['history'].startswith('[USER]\nFirst decision in this conversation.'))
+            self.assertTrue(full['after'].endswith('[ASSISTANT]\nLast decision, pages after the subject.'))
+            self.assertGreater(full['afterBytes'], 10 * KB)  # the whole tail, not the ordinary cap
+            self.assertNotIn('Hidden thinking', full['after'])
+        self.assertEqual(self.store.all(), {})
 
     def test_a_session_note_falls_back_to_history_then_to_unavailable(self):
         key = self.session_rows(12)

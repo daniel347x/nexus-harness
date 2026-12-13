@@ -2396,7 +2396,7 @@ def test_leg11_item1_jump_to_turn_e2e_same_and_cross_session():
 
 
 def test_reply_click_uses_core_wire_key_in_both_shells(tmp_path: Path, monkeypatch):
-    """Conversation and both rounds scopes pass the one core wire key into the real Reply composer."""
+    """Keep the core key and clicked title/copy metadata through both shells, despite divergent selection."""
     import marks_bridge
 
     path = tmp_path / "reply.sqlite3"
@@ -2415,17 +2415,27 @@ def test_reply_click_uses_core_wire_key_in_both_shells(tmp_path: Path, monkeypat
     public_turn = v2reader._public_turn
     serialized = []
 
-    def observed(turn):
+    def observed(turn, **kwargs):
         serialized.append(turn.get("subject"))
-        return public_turn(turn)
+        return public_turn(turn, **kwargs)
 
     monkeypatch.setattr(v2reader, "_public_turn", observed)
     rdr = v2reader.V2Reader(path, engine_db_path=None)
     try:
+        native_ids = ("cc-11111111-1111-4111-8111-111111111111",
+                      "agy-22222222-2222-4222-8222-222222222222", "ses_replyregression")
+        rdr.notify(set(), room_sessions={sid: {"id": sid, "state": "closed"} for sid in native_ids},
+                   marks_snapshot={"available": True, "sessions": {
+                       sid: {"name": "Clicked source " + sid} for sid in native_ids
+                   }})
         for sid in ("cc-11111111-1111-4111-8111-111111111111",
                     "agy-22222222-2222-4222-8222-222222222222", "ses_replyregression"):
             turn = rdr.get_turns(sid, after_seq=-1, rev=0)["turns"][0]
             assert turn["item_key"] == marks_bridge.addresses.to_wire(turn["subject"])
+            assert turn["reply_source"] == {
+                "session_id": sid, "title": "Clicked source " + sid, "archived": False,
+            }  # A closed native session is not an archive copy.
+            assert rdr.get_turn_by_subject(sid, turn["subject"])[1]["reply_source"] == turn["reply_source"]
             turns.append({**turn, "session_id": sid})
             before = len(serialized)
             conv_round = rdr.get_rounds(session_id=sid)["items"][0]
@@ -2439,6 +2449,31 @@ def test_reply_click_uses_core_wire_key_in_both_shells(tmp_path: Path, monkeypat
         assert len(serialized) == before + len(turns)
         assert {r["item_key"] for r in all_rounds} == {t["item_key"] for t in turns}
         assert public_turn({"subject": None, "_raw_tools": ["private"]}) == {"subject": None, "item_key": None}
+
+        from types import SimpleNamespace
+        archived_sid = "cc-44444444-4444-4444-8444-444444444444"
+
+        class RoomCopy:
+            store = SimpleNamespace(close=lambda: None)
+
+            def turns(self, sid, **kwargs):
+                assert sid == archived_sid
+                return {"ok": True, "data": {"session": sid, "copy": "archive", "label": "History copy"},
+                        "items": [{"address": f"turn:{sid}@msg_archived", "message_id": "msg_archived",
+                                   "role": "assistant", "text": "Archived source message.", "ts": 1793566300}],
+                        "has_more": False}
+
+            def session(self, sid, **kwargs):
+                return {"ok": True, "data": {"id": sid, "backend": "claude", "state": "closed",
+                                             "title": "Clicked archived source"}}
+
+        monkeypatch.setattr(marks_bridge, "_open_room_for_path", lambda path: RoomCopy())
+        archived_turn = rdr.get_turns(archived_sid)["turns"][0]
+        assert archived_turn["reply_source"] == {
+            "session_id": archived_sid, "title": "Clicked archived source", "archived": True,
+        }  # Room's archive copy, not the closed lifecycle state, supplies this fact.
+        assert rdr.get_turn_by_subject(archived_sid, archived_turn["subject"])[1]["reply_source"] == archived_turn["reply_source"]
+        turns.append({**archived_turn, "session_id": archived_sid})
     finally:
         rdr.close()
 
@@ -2458,19 +2493,22 @@ def test_reply_click_uses_core_wire_key_in_both_shells(tmp_path: Path, monkeypat
       for (const turn of replyTurns) {
         const f = page(), ctx = f.ctx;
         ctx.opcReply.configure({sheet});
-        ctx.state = {session:null, viewing:null, target:null};
+        ctx.state = {session:{title:'Wrong shell source'}, target:{title:'Wrong shell target'},
+          viewing:{title:'Wrong shell view', backend:turn.reply_source.archived ? 'claude' : 'history'}};
         ctx.replyView = () => ctx.opcReply;
-        ctx.archived = () => false;
-        ctx.v2SessionBackend = sid => sid.startsWith('ses_') ? 'opencode' : sid.startsWith('agy-') ? 'antigravity' : 'claude';
-        ctx.OC_SID = /^ses_/;
+        ctx.archived = () => !turn.reply_source.archived;
+        ctx.sessionName = () => 'Wrong shell source';
         vm2.runInContext(get(name), ctx);
         // Callback identity, not a potentially newer shell selection, belongs to this clicked message.
         const clicked = {...turn}; delete clicked.session_id;
-        ok(ctx[name](clicked, {sessionId:turn.session_id}), name + ' opens the real composer');
+        ok(ctx[name](clicked, {sessionId:'ses_differentshell'}), name + ' opens the real composer');
         ok(ctx.opcReply.isOpen(), name + ' opens a visible Reply view');
         const reply = ctx.opcReply.reply(turn.item_key);
         eq(reply.key, turn.item_key, 'exact core key reaches composer');
         eq(reply.turn.session, turn.item_key.slice(5, turn.item_key.lastIndexOf('@')), 'source conversation is preserved');
+        eq(turn.reply_source.session_id, turn.session_id, 'source metadata uses the canonical clicked session');
+        eq(reply.turn.title, turn.reply_source.title, 'title belongs to the clicked response, not shell selection');
+        eq(!!reply.turn.archived, turn.reply_source.archived, 'archive status belongs to the selected copy');
         eq(reply.ref, null, 'no browser-made object is passed as an opaque reader reference');
         const contextRequests = [], fetchContext = ctx.fetch;
         ctx.fetch = (...args) => { contextRequests.push(String(args[0])); return fetchContext(...args); };
@@ -2516,6 +2554,7 @@ def test_reply_unstarred_context_uses_existing_reader_without_ref_hint():
         "parse_qs": __import__("urllib.parse", fromlist=["parse_qs"]).parse_qs,
         "re": re, "item_keys": item_keys, "note_context": note_context,
         "capture_item": item_stars.capture_item, "live_snapshot": item_stars.live_snapshot,
+        "locate_item": item_stars.locate_item,
         "CaptureError": item_stars.CaptureError, "ReaderError": ReaderError,
         "HistoryRequestGone": type("HistoryRequestGone", (Exception,), {}),
         "_claude_reader": None, "_opencode_conversation": None,

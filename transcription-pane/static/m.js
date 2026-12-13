@@ -1532,21 +1532,20 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
   //   id=opc-pane@phoneV2Reply,
   //   slice_labels=opc-pane,opc-v2,opc-v2-conversation,
   //   kind=ast,
-  //   comment=Opens the existing phone Reply composer sheet with the API-supplied core item_key and no browser-made reader reference. The context endpoint resolves that exact key through its existing item reader; shell-derived title and archived metadata are unchanged.,
+  //   comment=Opens the existing phone Reply composer sheet with the core item_key and clicked-conversation title and archive facts projected by the same API response; no shell selection, prefix parsing, or browser-made reader reference.,
   // ]
-  function phoneV2Reply(turn, { sessionId } = {}) {
+  function phoneV2Reply(turn) {
     const rv=globalThis.opcReply;
     if (!rv || !turn?.subject) return false;
     const itemKey=turn.item_key;
     if (!itemKey) return false;
-    const sid=sessionId;
     return rv.open({
       star:{key:itemKey},
-      archived:state.viewing?.backend === 'history',
+      archived:turn.reply_source.archived,
       who:turn.role === 'user' ? 'user' : 'assistant',
       speaker:turn.role === 'user' ? 'You' : 'Assistant',
       time:turn.ts ? new Date(turn.ts).toISOString() : null,
-      title:state.viewing ? state.viewing.title : (state.target?.title || turn.session_name || sid),
+      title:turn.reply_source.title,
       text:turn.text || turn.excerpt || '',
     });
   }

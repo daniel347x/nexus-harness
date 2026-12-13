@@ -5040,10 +5040,10 @@ class Handler(BaseHTTPRequestHandler):
     #   id=opc-pane@Handler._item_capture,
     #   slice_labels=opc-pane,
     #   kind=ast,
-    #   comment=Reads an item for star capture or unstarred Reply context through the existing item_reader. An optional ref is only a hint; without it the same live and History candidates are used. Optional ref decoding shares the existing ValueError conversion. Call snapshots and command-read ownership are unchanged.,
+    #   comment=Reads star and Reply items through the existing exact-key reader and candidates. A ref remains a hint with changed-item semantics; a no-hint changed result is missing only when the existing locator proves complete absence. Incomplete reads and reader failures are never converted to missing. Optional ref decoding shares the existing schema-error conversion.,
     # ]
     def _item_capture(self, key, ref, label):
-        """Read one item by its key; an optional ref only says which existing reader to try first."""
+        """Read by exact key; distinguish proven no-hint absence from changed hints and reader failures."""
         claude = getattr(self.server, 'claude_reader', _claude_reader)
         opencode = getattr(self.server, 'opencode_conversation', _opencode_conversation)
 
@@ -5078,7 +5078,23 @@ class Handler(BaseHTTPRequestHandler):
             history = ('history', [session])
             if (history[0], tuple(history[1])) != hinted_reader:
                 candidates.append(history)
-            return capture_item(key, ref, self._item_read_page, read_snapshot, label=label, candidates=candidates)
+            try:
+                return capture_item(key, ref, self._item_read_page, read_snapshot, label=label, candidates=candidates)
+            except CaptureError as error:
+                if ref is not None or error.code != 409 or error.status != 'changed':
+                    raise
+                # read_item's changed result also covers an exhausted no-hint search. Ask its existing
+                # exact-key locator for the absence witness; do not translate a stale/incomplete/erroring read.
+                for backend, address in candidates:
+                    try:
+                        found = locate_item(key, backend, address, self._item_read_page)
+                    except ReaderError as lookup_error:
+                        if lookup_error.code == 404:  # This candidate copy does not exist.
+                            continue
+                        raise
+                    if found['seq'] is not None or not found['complete']:
+                        raise error
+                raise CaptureError(404, 'missing', 'no item for that key') from error
         except ValueError as error:
             raise CaptureError(400, 'schema', str(error)) from error
         except HistoryRequestGone:
@@ -5091,7 +5107,7 @@ class Handler(BaseHTTPRequestHandler):
     #   id=opc-pane@Handler._item_note_context,
     #   slice_labels=opc-pane,
     #   kind=ast,
-    #   comment=GET /api/item-stars/note-context: one read-only source for notes and Replies. A starred key uses its saved first copy; an unstarred canonical key uses _item_capture with an optional ref hint and no store write. The existing live and History candidates, whole subject and surroundings modes, and replied-in conversation ownership are unchanged.,
+    #   comment=GET /api/item-stars/note-context: saved items keep their first copy; unstarred canonical keys use the existing exact-key reader without a required hint or store write. Proven no-hint absence is 404 missing, valid changed hints remain 409, and reader failures stay failures. Whole-subject and whole-surroundings modes keep their source conversation.,
     # ]
     def _item_note_context(self, store, query):
         """The noted item and its own conversation around it, or a noted session's whole conversation, cut for a note's
