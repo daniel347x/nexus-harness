@@ -1860,7 +1860,7 @@ def test_joined_missing_host_witness_never_guesses_release(tmp_path, monkeypatch
                     # An already admitted request may reach that gate, but a hold
                     # added after the index read must preempt before any native effect.
                     session.record["holds"] = [sc.hold("stays", "fresh host hold", admitted_at=T0,
-                                                     decider=decider("dan", "fixture"))]
+                                                     admitted_by=decider("dan", "fixture"))]
                     session.update()
                     await joined_pass(host, close)
                 [row] = for_session(store, card["id"])
