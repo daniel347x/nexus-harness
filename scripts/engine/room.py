@@ -1474,10 +1474,10 @@ class Room:
     #   id=engine-room@allocator_holds,
     #   slice_labels=opc-room-api,opc-allocator,opc-engine,
     #   kind=ast,
-    #   comment=Check the reader floor before reading program holds from one read-only WAL snapshot, enriched in the same snapshot with each hold's normalized [ap:CORE] blockers; active holds only unless asked. Absent extended storage fails closed, an empty hold set is a successful empty answer.,
+    #   comment=Check the reader floor before reading program holds from one read-only WAL snapshot with their normalized [ap:CORE] blockers. Active-only reads omit lifted and released holds; all-hold reads include them. Absent extended storage fails closed, an empty hold set is a successful empty answer.,
     # ]
     def allocator_holds(self, *, program: str | None = None, active_only: bool = True) -> dict:
-        """Check the reader floor, then list holds with their normalized blockers inside one snapshot."""
+        """Check the reader floor, then list active holds (or all history) with blockers inside one snapshot."""
         try:
             self.store.check_reader_floors()
         except StaleBuildError as error:
@@ -1488,7 +1488,7 @@ class Room:
             self._allocator_extended()
             where, args = self._where((
                 ("program=?", canonical_program(program) if program is not None else None),
-                ("state='active'", False if not active_only else None),
+                ("state='active'", False if active_only else None),
             ))
             rows = [self._alloc_json(r) for r in self.store.read(
                 "SELECT * FROM alloc_holds" + where + " ORDER BY held_at DESC, hold_id", args)]
