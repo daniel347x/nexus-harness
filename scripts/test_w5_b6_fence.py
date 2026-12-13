@@ -307,9 +307,10 @@ def wrapper_boom(tmp_path, monkeypatch):
         def no_child(*args, **kwargs):
             pytest.fail("A fenced or stored Boom request must not start a child or touch live state")
 
-        bridge = boom_bridge.BoomBridge(hub=hub, clock=clock, runner=no_child, start=no_child)
+        touches = []
+        bridge = boom_bridge.BoomBridge(hub=hub, clock=clock, runner=no_child, start=touches.append)
         yield SimpleNamespace(writer=writer, hub=hub, bridge=bridge, path=path, root=root, handle=handle,
-                              program=program, standing="1" * 32, question="2" * 32)
+                              program=program, standing="1" * 32, question="2" * 32, touches=touches)
         hub.stop()
 
 
@@ -320,7 +321,7 @@ def test_real_app_hub_fences_every_boom_read_before_domain_sql(wrapper_boom, mon
     _reader_floor(case.writer, scope)
     reads, _ = _domain_audit(monkeypatch, deny=scope != "valid")
     args = {"boom_migrated": (), "boom_program": (case.handle,), "boom_questions": (case.handle,),
-            "boom_run": (case.standing,), "boom_answer_meta": (case.handle, "standing")}[method]
+            "boom_run": (case.standing,), "boom_answer_meta": (case.handle, case.standing)}[method]
     if scope == "valid":
         result = getattr(case.hub, method)(*args)
         assert result and reads
@@ -350,7 +351,7 @@ def test_boom_bridge_maps_a_real_room_stale_answer_to_http_503(wrapper_boom, mon
         with pytest.raises(boom_bridge.BoomError) as refused:
             case.bridge.answer(body)
         assert (refused.value.code, refused.value.detail_code) == (503, "store_unavailable")
-        assert reads == [] and case.bridge.jobs == {}
+        assert reads == [] and case.bridge.jobs == {} and case.touches == []
         return
     code, payload = case.bridge.answer(body)
     assert code == (202 if mode in ("rebuild", "ask") else 200) and reads

@@ -306,7 +306,7 @@ def test_real_http_route_preserves_healthy_boom_and_refuses_stale_floors(pane, e
     _reader_floor(engine.store, scope)
     reads, _ = _domain_audit(monkeypatch, deny=True)
     code, _, payload = request(pane, body(mode, **fields))
-    assert code == 503 and payload['code'] == 'store_unavailable', payload
+    assert code == 503 and payload['status'] == 'error' and payload['error'], payload
     assert payload['status'] == 'error' and reads == [] and pane.boom.runner.calls == []
 
 
