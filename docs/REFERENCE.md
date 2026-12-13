@@ -2533,6 +2533,13 @@ clearing non-trivial specifications on mapped source in one combined flight by d
 reports in its socket without touching the hot list or clock cadence). Design [ap:G6ZET3], [ap:MYMMK5]; manual
 [ap:3XGMY1]; the Conductor's rule ⚖️ Authority [ap:P7G3HA] §🏎️. Code: `scripts/oc_optimizer.py`.
 
+The same `start` command also starts the **side-channel veto seat** (`--mode veto --note-file F`, F naming one
+specification draft or remediation revision; refused without it): a frontier seat that rules only `pass` or `fail` on
+side channels, inferred or guessed state and brittle made-up algorithms (its page [ap:QBVKQP]; when a program uses it:
+Universal Brief Template [ap:CDRDBM] §7). Its seat is the `side_channel_veto` ladder (built in: Neon xhigh behind the H2
+start gate, then Opus 5.5 xhigh, never cheaper; exit 3 when neither is open), its birth row `ANALYST.veto`, and it writes
+no optimizer state.
+
 `background_seat_policy` enforces Dan's standing/background Neon exclusion independently of posture and editable or
 cached ladders for the inbox, allocator, watch, memory/Desk seats, automatic Desk report writers, engine daily pass,
 boom finder, sealed writers and background/tool-mode helpers; other model families remain subject only to their existing rules.
