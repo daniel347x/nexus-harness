@@ -1709,7 +1709,7 @@ def _entry_after(run, previous, account, bundle, base=None):
     attached = {row.get("key") for row in (run.get("threadRecord") or {}).get("attached") or [] if isinstance(row, dict)}
     related = run.get("base") if isinstance(run.get("base"), dict) and run["base"].get("sameWords") and not delta \
         and numbers and run["base"].get("key") in attached else None
-    build = {"route": run.get("route") or "direct",
+    build = {"route": run.get("route"),
              "kind": run["kind"], "request": run.get("mode"), "reason": run.get("reason"),
              "estimatedTokens": plan.get("estimatedTokens"), "changesEstimatedTokens": plan.get("changesEstimatedTokens"),
              "promptEstimatedTokens": run.get("estimatedTokens"), "actualTokens": _actual_tokens(account),
@@ -2308,7 +2308,7 @@ async def _generation_marker(cache, run, wf):
 #   id=oc-view-run@delta_generation,
 #   slice_labels=opc-boom,
 #   kind=ast,
-#   comment=Update an earlier answer through the existing six-trigger change-finder and ceiling path, without a gatherer. Unchanged records mark the stored answer checked; otherwise prepare the delta material and its answering seat. On a Claude quota refusal with a chosen non-Claude backup rung, record the refused rung and step down cleanly. A frozen input with a claimed answerer row is adopted even before allocation, with no new quota admission or rewritten inputs on restart.,
+#   comment=Update an earlier answer through the existing six-trigger change-finder and ceiling path, without a gatherer, so its run records no route (kind delta says what it is). Unchanged records mark the stored answer checked; otherwise prepare the delta material and its answering seat. On a Claude quota refusal with a chosen non-Claude backup rung, record the refused rung and step down cleanly. A frozen input with a claimed answerer row is adopted even before allocation, with no new quota admission or rewritten inputs on restart.,
 # ]
 async def _delta_generation(cache, run, wf, *, gather, answerer, quota, current, clock, agent):
     """One update run's work → None (it ended here: nothing changed, or the Max quota refused), (account, bundle,
@@ -2407,14 +2407,14 @@ async def _delta_generation(cache, run, wf, *, gather, answerer, quota, current,
                          "selectedBy": thread.get("selectedBy"), "selected": list(thread.get("selected") or []),
                          "bypass": bool(thread.get("bypass")), "base": info["key"]}
                         if thread.get("selected") or thread.get("offered") else None)
-        plan = {"kind": "delta", "route": "delta", "job": None, "estimatedTokens": opus_tokens(packet_text),
+        plan = {"kind": "delta", "route": None, "job": None, "estimatedTokens": opus_tokens(packet_text),
                 "changesEstimatedTokens": tokens, "reason": f"A delta on the answer of {_asked(delta['baseAt'])}: "
                 f"{delta['changesBlocks']} record(s) new or revised since it, about {tokens:,} tokens"
                 + (", inline" if delta["inline"] else ", as a file with its table of contents inline")
                 + "; one answering seat, no gatherer."}
         prompt_path.write_text(prompt, encoding="utf-8", newline="\n")
         write_json(scratch / "delta-input.json", {"packet": packet, "base": base})
-        _save_run(cache, run, kind="delta", route="delta", job=None, plan=plan, reason=plan["reason"],
+        _save_run(cache, run, kind="delta", route=None, job=None, plan=plan, reason=plan["reason"],
                   baseKey=info["key"], delta=delta, threadRecord=threadRecord, ceiling=fit,
                   promptCharacters=len(prompt), promptBytes=len(prompt.encode("utf-8")),
                   estimatedTokens=opus_tokens(prompt), handoffTokens=None)

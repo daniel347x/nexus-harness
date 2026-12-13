@@ -993,7 +993,7 @@ structured detail for that program, whatever its age. Several named programs ret
 in the existing `detail.summary.text` field; the v1 envelope and nine original summary fields keep their types.
 Optional `mode`, `cache`, `coverage`, `live`, common `update`, `notes` and `build` (route, kind, estimates and
 actual tokens of the account shown) describe origin, coverage and pending/terminal replacement. A tool answer has
-`mode` and `build.request` `tools`, `build.route` `direct` or `gathered`, `build.tools` (`size`, `budget`, `selection`,
+`mode` and `build.request` `tools`, `build.route` `direct` or `gathered` (none on a delta, which runs no gatherer), `build.tools` (`size`, `budget`, `selection`,
 `ceiling`, `handoff`, in tokens), the gatherer's `investigator` with `job`, `asks` and `handoffTokens`, an `answerer`
 (`agent`, `model`, `effort`, `sessionId`, `socket`, `toolCalls`, `asks`, `messages`, `completionTurn`, `seconds`,
 `usage`, `noChinese`) and `thread.offered` / `thread.selectedBy`; `update.state` `gathering` covers the gatherer,

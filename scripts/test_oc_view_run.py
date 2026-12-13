@@ -2112,7 +2112,7 @@ def test_an_old_research_receipt_and_entry_stay_readable(cache):
     assert shown["status"] == "ready" and shown["text"].startswith(account()["text"])
     assert shown["cache"]["displayed"] == {"mode": "research", "hint": None} and shown["cache"]["focusMatched"]
     assert R._entry_after({"runId": "x", "program": PROGRAM, "mode": "summary", "kind": "full", "configuration": CONFIG},
-                          {}, account(), {})["build"]["route"] == "direct"
+                          {}, account(), {})["build"]["route"] is None  # a run without a route records none: no guess
 
 
 # ------------------------------------------------------------------------- tool mode: the owner (piece 9)
@@ -2539,6 +2539,28 @@ def test_a_stored_tool_answer_is_shown_in_its_hour_brought_up_to_date_past_it_an
     rebuilt = tool_observe(cache, now=100_002, refresh=True, start=starter)
     assert len(started) == 2 and rebuilt["update"]["kind"] == "full" and rebuilt["update"]["refresh"] is True
     assert rebuilt["text"].startswith("This answer (") and "THE STORED TOOL ANSWER." in rebuilt["text"]  # meanwhile
+
+
+def test_a_tool_answer_s_delta_runs_no_gatherer_and_records_no_route(tools_env):
+    """A question's delta (one answering seat, no gatherer) records no route: its kind 'delta' says what it is, and the
+    store's route CHECK admits only NULL, 'direct' or 'gathered' (W4-C). Writing route 'delta' failed every delta."""
+    cache = tools_env.cache
+    base_cut = {"nodes": {record(1, 1, 1001)["id"]: {"fingerprint": "f", "incorporated": True}}}
+    key, _ = seed_tool(cache, at=1000, cut=base_cut)
+    updated = tool_observe(cache, now=100_000)
+    assert updated["update"]["kind"] == "delta"
+    run = cache.load_run(updated["update"]["runId"])
+    changed = [record(9, 400, 50_000)]
+    changes = {"changed": True, "text": "\n\n".join(T._render(item) for item in changed), "items": changed,
+               "cut": {"nodes": {changed[0]["id"]: {"fingerprint": "new", "incorporated": True}}},
+               "coverage": {"status": "complete", "missing": [], "omissions": [], "gaps": []}}
+    build = ToolBuild({**tool_packet(500), "changes": changes})
+    result = build.owner(cache, run)
+    assert result["state"] == "ready", result.get("error")
+    stored = cache.load_run(run["runId"])
+    assert (stored["kind"], stored["route"]) == ("delta", None) and not build.gatherers
+    entry = cache.load_entry(key)
+    assert (entry["build"]["kind"], entry["build"]["route"], entry["deltaCount"]) == ("delta", None, 1)
 
 
 def test_a_failed_tool_key_waits_its_hour_then_builds(cache):
