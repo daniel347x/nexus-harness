@@ -2051,10 +2051,10 @@ def _room_names():
 #   id=opc-history@archive,
 #   slice_labels=opc-history,opc-host-callers,
 #   kind=ast,
-#   comment=Capture sweep seal and explicit archive runs census all runtimes through the source readers, with one 50-page Neon feed budget shared with the run's trim phase. Session display names come only from Room.marks(kind="name"), keyed by native UUID and failing closed pre-migration. Each feed page commits with its cursor; selected conversations use the existing reducer and idle cutoff. Publish sessions and units without replacing newer captures and defer publication-locked keys without waiting. Pure display fields come from session_display without importing the pane.,
+#   comment=Capture sweep seal and explicit archive runs census all runtimes through the source readers, with one 50-page Neon feed budget shared with the run's trim phase. Session display names come only from Room.marks(kind="name"), keyed by native UUID and failing closed pre-migration. Each feed page commits with its cursor; selected conversations use the existing reducer and idle cutoff. Publish sessions and units without replacing newer captures and defer publication-locked keys without waiting. A missing Neon transcript is source_gone only for an already archived execution closed with proof; live or unproven absence fails. Pure display fields come from session_display without importing the pane.,
 # ]
 def archive(con, selection, *, sources=None, telemetry=None, settings=None):
-    """Archive selected Claude, OpenCode and committed Neon sources; defer only publication-locked keys."""
+    """Archive selected sources; missing Neon transcripts require a prior copy and ended proof to count as gone."""
     settings = settings or oc_history_settings.load()
     sources = sources or Sources()
     sources._history_con, sources._history_writable = con, not selection.dry_run
@@ -2280,7 +2280,14 @@ def archive(con, selection, *, sources=None, telemetry=None, settings=None):
                 report.setdefault('source_gone', []).append(key)
                 continue
             try:
-                reduced = sources.antigravity_reduce(record)
+                try:
+                    reduced = sources.antigravity_reduce(record)
+                except FileNotFoundError:
+                    if key in old and _neon_ended(record):
+                        report['unchanged'] += 1
+                        report.setdefault('source_gone', []).append(key)
+                        continue
+                    raise
                 row['created_at'] = reduced.created_at if reduced.created_at is not None else row['created_at']
                 row['last_at'] = reduced.last_at if reduced.last_at is not None else row['last_at']
                 row['unit_key'] = unit_key(key, core, parents, cores)

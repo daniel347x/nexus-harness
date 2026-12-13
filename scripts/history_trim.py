@@ -1478,38 +1478,30 @@ def _state_handles(texts):
 #   id=opc-history@_relay_named,
 #   slice_labels=opc-history,
 #   kind=ast,
-#   comment=Session ids named anywhere in relay state files; a BACK resumes its leg. Each call lists and reads files afresh; a run-local SHA-256 cache reuses expensive decoding and regex extraction only for identical bytes, even if timestamps did not change. New or changed bytes are extracted, removed files leave the answer, and read failures still hold trimming. No cached eligibility or verification.,
+#   comment=Read every migrated relay series and its legs through Room; retain each current session_id and every decoded own_sessions entry because a BACK resumes its leg. Recheck fresh without a JSON scan or cache and propagate unreadable or unmigrated state so trimming stays held; always close the Room store.,
 # ]
 def _relay_named(cache=None):
-    """Read relay references, reusing extraction only for identical bytes.
-
-    A BACK resumes a leg's own seat. Scan the same whole texts, not a second
-    interpretation of relay JSON. Every recheck rereads and hashes the bytes:
-    size/mtime/ctime can all stay equal across rapid same-size writes. No error,
-    directory observation, or verification result is cached.
-    """
-    from oc_relay import state_root
-    folder = state_root()
-    cache = {} if cache is None else cache
+    """Read migrated relay leg references afresh; the former cache argument is unused."""
+    from engine.room import Room
+    room = Room.open()
     try:
-        paths = sorted(path for path in folder.iterdir() if path.suffix == '.json')
-    except FileNotFoundError:
-        cache.clear()
-        return set()
-    names, present = set(), set(paths)
-    for path in paths:
-        data = path.read_bytes()
-        digest = hashlib.sha256(data).digest()
-        hit = cache.get(path)
-        if hit is None or hit[0] != digest:
-            found = _state_names([data.decode('utf-8')])
-            cache[path] = digest, found
-        else:
-            found = hit[1]
-        names.update(found)
-    for path in set(cache) - present:
-        del cache[path]
-    return names
+        # Room enforces the migration gate. This API has no cursor; use the same
+        # complete-inventory limit as the relay's own retained-artifact reader.
+        series = room.relay_series(limit=2**63 - 1)
+        if _page_refused(series):
+            raise RuntimeError(f"Relay series could not be read: {series['error']}")
+        names = set()
+        for row in series['data']['items']:
+            legs = room.relay_legs(row['series_ap'])
+            if _page_refused(legs):
+                raise RuntimeError(f"Relay legs could not be read: {legs['error']}")
+            for leg in legs['data']['items']:
+                if leg.get('session_id'):
+                    names.add(leg['session_id'])
+                names.update(leg['own_sessions'])
+        return names
+    finally:
+        room.store.close()
 
 
 def _program_newest(points, days, now):

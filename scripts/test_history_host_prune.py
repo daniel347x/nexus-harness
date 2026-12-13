@@ -143,6 +143,65 @@ def test_archive_handles_concurrent_neon_forget_mid_capture(tmp_path):
         neon.close()
 
 
+@pytest.mark.parametrize('state', ['proved ended', 'live', 'unproven', 'stale card'])
+def test_capture_missing_neon_transcript_requires_prior_copy_and_ended_proof(tmp_path, state):
+    """An absent native file never supplies closure proof or replaces the existing archive."""
+    neon = NeonHostFixture(tmp_path, closed=state != 'live', with_card1=state != 'unproven')
+    con, settings, sources, _pins, _wf = archive_neon(tmp_path, neon, sealed=False)
+    sources.projects.mkdir(parents=True, exist_ok=True)
+    try:
+        key = 'antigravity:' + neon.eid
+        if state == 'stale card':
+            neon.record['labels']['title'] = 'Changed after card publication'
+            neon.store.agy_put('execution', neon.host_uuid, neon.record)
+        current = next(iter(sources.antigravity_list()))
+        assert h._neon_ended(current) is (state == 'proved ended')
+        before = con.execute('SELECT * FROM sessions WHERE key=?', (key,)).fetchone()
+        before_body = con.execute('SELECT * FROM bodies WHERE key=?', (key,)).fetchone()
+        transcript = (neon.native_root / 'brain' / neon.native_id /
+                      '.system_generated/logs/transcript_full.jsonl')
+        transcript.unlink()
+        # Exercise Sources.antigravity_reduce and the real shared disk parser, not a missing-file double.
+        with pytest.raises(FileNotFoundError):
+            sources.antigravity_reduce(current)
+        report = h.capture(con, settings, sources=sources, telemetry=FakeTelemetry())
+        assert report['written'] == []
+        if state == 'proved ended':
+            assert report['unchanged'] == 1 and report['source_gone'] == [key]
+            assert report['failed'] == 0 and report['failures'] == []
+        else:
+            assert report['unchanged'] == 0 and not report.get('source_gone')
+            assert report['failed'] == 1 and report['failures'][0]['key'] == key
+            assert 'transcript_full.jsonl' in report['failures'][0]['reason']
+        assert con.execute('SELECT * FROM sessions WHERE key=?', (key,)).fetchone() == before
+        assert con.execute('SELECT * FROM bodies WHERE key=?', (key,)).fetchone() == before_body
+    finally:
+        con.close()
+        neon.close()
+
+
+def test_capture_missing_neon_transcript_without_prior_copy_still_fails(tmp_path):
+    neon = NeonHostFixture(tmp_path, closed=True)
+    seed_mark_store()
+    settings = h.oc_history_settings.load()
+    sources = NeonSources(tmp_path, neon)
+    sources.projects.mkdir(parents=True, exist_ok=True)
+    con = h.open_archive(settings.archive_path)
+    try:
+        current = next(iter(sources.antigravity_list()))
+        assert h._neon_ended(current)
+        (neon.native_root / 'brain' / neon.native_id /
+         '.system_generated/logs/transcript_full.jsonl').unlink()
+        report = h.capture(con, settings, sources=sources, telemetry=FakeTelemetry())
+        assert report['failed'] == 1 and report['unchanged'] == 0
+        assert report['failures'][0]['key'] == 'antigravity:' + neon.eid
+        assert not report.get('source_gone') and report['written'] == []
+        assert con.execute('SELECT count(*) FROM sessions').fetchone()[0] == 0
+    finally:
+        con.close()
+        neon.close()
+
+
 def test_verified_require_export_false_validates_compact_history_without_monthly_image(tmp_path):
     neon = NeonHostFixture(tmp_path, closed=True)
     con, settings, sources = _archive_neon_compact_only(tmp_path, neon)

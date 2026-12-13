@@ -1,4 +1,4 @@
-"""Synthetic History interleavings; no live sources, relay files, or stores."""
+"""Synthetic History interleavings and migrated relay references; no live sources or stores."""
 import copy
 from dataclasses import replace
 import fcntl
@@ -6,6 +6,7 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import sqlite3
 import sys
 import tarfile
 import threading
@@ -419,86 +420,93 @@ def test_busy_publication_lock_has_a_bounded_prune_wait(trim_env, monkeypatch):
     assert 'blocked publisher' in result['skipped'][0]['reason']
 
 
-def test_relay_extraction_reuses_only_identical_bytes_and_observes_every_change(tmp_path, monkeypatch):
+@pytest.fixture
+def relay_room(monkeypatch):
+    """Real migrated Room reads over this test's private engine; every opened reader must close."""
+    from engine.relay import RelayStore
+    from engine.room import Room
+    from test_relay_sqlite_fixtures import open_store, stamp_migrated
+    with open_store() as store:
+        stamp_migrated(store)
+        opened = []
+        real_open = Room.open
+
+        def tracked_open(*args, **kwargs):
+            room = real_open(*args, **kwargs)
+            opened.append(room)
+            return room
+
+        monkeypatch.setattr(Room, 'open', tracked_open)
+        yield store, RelayStore(store), opened
+        assert opened
+        for room in opened:
+            assert room.store.read_only
+            with pytest.raises(sqlite3.ProgrammingError, match='closed'):
+                room.store.db.execute('SELECT 1')
+
+
+def test_relay_named_reads_every_migrated_series_and_owned_session(relay_room, monkeypatch):
     import oc_relay
-    folder = tmp_path / 'relay'
-    folder.mkdir()
-    monkeypatch.setattr(oc_relay, 'state_root', lambda: folder)
-    one, two = folder / 'one.json', folder / 'two.json'
-    one.write_text('{"leg":"ses_11111111","notes":"cc-12345678"}')
-    two.write_text('{"leg":"ses_22222222"}')
-    extract, extractions = t._state_names, []
+    from engine.room import Room
+    _store, writer, _opened = relay_room
+    assert not hasattr(oc_relay, 'state_root')
+    expected = set()
+    for index in range(23):  # More than Room.relay_series' default limit of 20.
+        series = f'[ap:SR{index:04d}]'
+        writer.create_series(series, program_ap='[ap:PROG01]', standing_prompt_ap='[ap:PROMPT]',
+                             standing_prompt_sha256='a' * 64, worktree_path='/fixture/worktree',
+                             state='stopped' if index % 2 else 'running')
+        sid = f'ses_relay{index:08d}'
+        prior = f'cc-{index:08d}-2222-4333-8444-555555555555'
+        writer.open_leg(series, leg_num=1, role='implementer', socket_ap='[ap:SOCK01]',
+                        session_id=sid, own_sessions=[prior], agent='fixture')
+        expected.update((sid, prior))
+    writer.open_leg('[ap:SR0000]', leg_num=2, role='implementer', socket_ap='[ap:SOCK02]',
+                    own_sessions=['agy-11111111-2222-4333-8444-555555555555'], agent='fixture')
+    expected.add('agy-11111111-2222-4333-8444-555555555555')
+    calls = []
+    read = Room.relay_legs
 
-    def observed(texts):
-        extractions.extend(texts)
-        return extract(texts)
-    monkeypatch.setattr(t, '_state_names', observed)
-    cache = {}
-    expected = {'ses_11111111', 'ses_22222222', 'cc-12345678'}
-    for _ in range(100):
-        assert REAL_RELAY_NAMED(cache) == expected
-    assert len(extractions) == 2  # not 200 expensive whole-file regex scans
-    # Replacement with equal size and mtime still invalidates by inode/ctime.
-    before = one.stat()
-    replacement = folder / 'replacement.tmp'
-    replacement.write_text('{"leg":"ses_33333333","notes":"cc-12345678"}')
-    os.utime(replacement, ns=(before.st_atime_ns, before.st_mtime_ns))
-    os.replace(replacement, one)
-    two.unlink()
-    assert REAL_RELAY_NAMED(cache) == {'ses_33333333', 'cc-12345678'}
-    assert two not in cache and len(extractions) == 3
-    two.write_text('{"leg":"ses_44444444"}')
-    assert REAL_RELAY_NAMED(cache) == {'ses_33333333', 'ses_44444444', 'cc-12345678'}
-    one.write_text('{"leg":"ses_55555555"}')
+    def observed(room, series):
+        calls.append(series)
+        return read(room, series)
 
-    read_bytes = Path.read_bytes
-
-    def unreadable(path, *args, **kwargs):
-        if path == one:
-            raise PermissionError('changed relay file cannot be read')
-        return read_bytes(path, *args, **kwargs)
-    monkeypatch.setattr(Path, 'read_bytes', unreadable)
-    with pytest.raises(PermissionError):
-        REAL_RELAY_NAMED(cache)
-    monkeypatch.setattr(Path, 'read_bytes', read_bytes)
-    assert REAL_RELAY_NAMED(cache) == {'ses_55555555', 'ses_44444444'}
+    monkeypatch.setattr(Room, 'relay_legs', observed)
+    assert REAL_RELAY_NAMED() == expected
+    assert len(calls) == 23 and len(set(calls)) == 23
 
 
-def test_relay_file_changed_during_read_is_rehashed_on_the_next_recheck(tmp_path, monkeypatch):
-    import oc_relay
-    folder = tmp_path / 'relay'
-    folder.mkdir()
-    path = folder / 'one.json'
-    path.write_text('ses_11111111')
-    monkeypatch.setattr(oc_relay, 'state_root', lambda: folder)
-    read = Path.read_bytes
-    changed = False
-
-    def changing(current, *args, **kw):
-        nonlocal changed
-        data = read(current, *args, **kw)
-        if not changed:
-            changed = True
-            current.write_text('ses_22222222')
-        return data
-    monkeypatch.setattr(Path, 'read_bytes', changing)
-    cache = {}
-    assert REAL_RELAY_NAMED(cache) == {'ses_11111111'}
-    assert REAL_RELAY_NAMED(cache) == {'ses_22222222'} and path in cache
+def test_relay_named_rechecks_changes_and_removals_without_a_cache(relay_room):
+    from test_relay_sqlite_fixtures import delete_series
+    store, writer, _opened = relay_room
+    writer.create_series('[ap:SER001]', program_ap='[ap:PROG01]', standing_prompt_ap='[ap:PROMPT]',
+                         standing_prompt_sha256='a' * 64, worktree_path='/fixture/worktree')
+    writer.open_leg('[ap:SER001]', leg_num=1, role='implementer', socket_ap='[ap:SOCK01]',
+                    session_id='ses_original', own_sessions=['ses_previous'], agent='fixture')
+    cache = {'obsolete': 'ses_not_authoritative'}
+    assert REAL_RELAY_NAMED(cache) == {'ses_original', 'ses_previous'}
+    writer.update_leg('[ap:SER001]', 1, session_id='ses_replacement', own_sessions=['ses_helper'])
+    assert REAL_RELAY_NAMED(cache) == {'ses_original', 'ses_previous', 'ses_replacement', 'ses_helper'}
+    delete_series(store, '[ap:SER001]')
+    assert REAL_RELAY_NAMED(cache) == set()
 
 
-def test_relay_bytes_are_not_trusted_from_an_unchanged_stat_signature(tmp_path, monkeypatch):
-    import oc_relay
-    folder = tmp_path / 'relay'
-    folder.mkdir()
-    path = folder / 'one.json'
-    path.write_text('ses_11111111')
-    monkeypatch.setattr(oc_relay, 'state_root', lambda: folder)
-    cache = {}
-    assert REAL_RELAY_NAMED(cache) == {'ses_11111111'}
-    before = path.stat()
-    path.write_text('ses_22222222')
-    os.utime(path, ns=(before.st_atime_ns, before.st_mtime_ns))
-    stat = Path.stat
-    monkeypatch.setattr(Path, 'stat', lambda current, *a, **kw: before if current == path else stat(current, *a, **kw))
-    assert REAL_RELAY_NAMED(cache) == {'ses_22222222'}
+def test_relay_named_requires_migration_even_for_an_empty_store(relay_room):
+    from engine.relay import RelayNotMigrated
+    store, _writer, _opened = relay_room
+    with store.write('relay') as tx:
+        tx.execute("DELETE FROM relay_meta WHERE key='migrated_at'")
+    with pytest.raises(RelayNotMigrated):
+        REAL_RELAY_NAMED({'obsolete': 'ses_not_authoritative'})
+
+
+@pytest.mark.parametrize('method', ['relay_series', 'relay_legs'])
+def test_relay_named_unreadable_room_answers_are_not_empty_sets(relay_room, monkeypatch, method):
+    from engine.room import Room
+    _store, writer, _opened = relay_room
+    writer.create_series('[ap:SER001]', program_ap='[ap:PROG01]', standing_prompt_ap='[ap:PROMPT]',
+                         standing_prompt_sha256='a' * 64, worktree_path='/fixture/worktree')
+    monkeypatch.setattr(Room, method, lambda *a, **kw: {
+        'ok': True, 'error': {'code': 'unknown_coverage', 'message': 'unreadable fixture store'}})
+    with pytest.raises(RuntimeError, match='unreadable fixture store'):
+        REAL_RELAY_NAMED()
