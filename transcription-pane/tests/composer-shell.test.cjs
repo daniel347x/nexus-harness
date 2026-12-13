@@ -211,6 +211,32 @@ test('server trace contains state and ownership facts, never words, credentials 
   assert.doesNotMatch(JSON.stringify(r.c.diagnostics()), /private dictated|Private Manager|credential/);
 });
 
+test('the server trace says what each chunk Refine did to the pill, by counts and states, never words', async () => {
+  const heard = ['private first words', 'private second words', 'private third words', 'private fourth words'];
+  const answers = [
+    async context => '**Private** ' + context.job.passage + '.',          // changed
+    async context => context.job.passage,                                   // the same words came back
+    async context => { r.c.type(r.c.state().shown.main, r.c.state().pills.p1.text + ' typed'); return 'Private result'; },
+    async () => { throw new Error('provider refused'); },
+  ];
+  let n = 0, refines = 0;
+  const r = shell({ recorder: { start() {}, stop() {}, pause() {}, resume() {}, hasAudio: () => true,
+    cut: () => ({ pcm: true }), transcribe: async () => ({ text: heard[n++] }) } });
+  r.c.register('main', { refine: context => answers[refines++](context) });
+  r.c.record();
+  for (let i = 0; i < 4; i++) { r.c.chunk(); await r.c.settled(); }
+  const outcomes = r.c.diagnostics().filter(row => row.outcome).map(row => row.outcome);
+  assert.deepEqual(outcomes, [
+    ['chunk', 'changed', heard[0].length, heard[0].length + 13],
+    ['chunk', 'unchanged', heard[1].length, heard[1].length],
+    ['chunk', 'dropped', heard[2].length, 'Private result'.length],
+    ['chunk', 'failed', heard[3].length, null],
+  ]);
+  const header = decodeURIComponent(r.c.traceHeader(1)), rows = JSON.parse(header).rows;
+  assert.deepEqual(rows.filter(row => row[5].outcome).map(row => row[5].outcome[1]), ['changed', 'unchanged', 'dropped', 'failed']);
+  assert.doesNotMatch(header + JSON.stringify(r.c.diagnostics()), /private|Private|typed|provider refused/);
+});
+
 test('the core diagnostic trace stays bounded without reading or changing retired phone journals', () => {
   const env = environment(), retired = new Map([
     ['pane_m_v1:send:old', '{"apiKey":"sk-private-fixture","original":"Private old words"},'],

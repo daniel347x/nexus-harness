@@ -17,7 +17,7 @@
   //   id=opc-pane@createComposer,
   //   slice_labels=opc-pane,opc-composer,
   //   kind=ast,
-   //   comment=One page's composer shell: nonblocking snapshot writes precede effects; one tab token recorder and surface adapter set own work. Storage events read the current claim; explicit take-back loads current words even before a foreign event and retains only the still-known open views. Reload itself still opens only main. A failed view callback reports through the existing notice without stopping other views or admitted effects. Reply metadata writer destination and desktop admission keep their owners. Failure never gates words. Trace records whitelisted identities. Cancel and lost ownership invalidate callbacks. Only explicit adapter acknowledgement removes Send words.,
+   //   comment=One page's composer shell: nonblocking snapshot writes precede effects; one tab token recorder and surface adapter set own work. Storage events read the current claim; explicit take-back loads current words even before a foreign event and retains only the still-known open views. Reload itself still opens only main. A failed view callback reports through the existing notice without stopping other views or admitted effects. Reply metadata writer destination and desktop admission keep their owners. Failure never gates words. Trace records whitelisted identities and, for each finished chunk Refine structure pass, its outcome (changed, unchanged, dropped or failed) with character counts, never words. Cancel and lost ownership invalidate callbacks. Only explicit adapter acknowledgement removes Send words.,
   // ]
   function create(options = {}) {
     const core = options.core || root.ComposerCore, win = options.window || root;
@@ -66,6 +66,18 @@
       catch (error) { notice('Composer view could not update: ' + (error?.message || error), true); }
     }
     function publish() { for (const fn of subscribers) updateView(fn); }
+    // What a finished text job did to its pill, by the reducer's own rule (it applies only while the pill
+    // still holds job.base): changed, unchanged (applied, the same words came back), dropped or failed,
+    // with the passage and answer lengths. Counts and states only, never words.
+    function jobOutcome(event, out, before) {
+      if (out.refused || !['jobDone', 'jobFailed'].includes(event.type)) return null;
+      const was = before.pills[event.pill], job = was?.work[0];
+      if (!job || !['chunk', 'refine', 'structure'].includes(job.kind)) return null;
+      const outcome = event.type === 'jobFailed' ? 'failed' : was.text !== job.base ? 'dropped'
+        : (state.pills[event.pill]?.version || 0) !== (was.version || 0) ? 'changed' : 'unchanged';
+      return [job.kind, outcome, typeof job.passage === 'string' ? job.passage.length : null,
+        typeof event.result === 'string' ? event.result.length : Array.isArray(event.result) ? event.result.length : null];
+    }
     function trace(event, out, before) {
       const pill = event.pill || before.shown[core.front(before)], p = state.pills[pill] || before.pills[pill];
       // Never copy a destination object: it can also carry opening words or
@@ -74,9 +86,10 @@
       const destination = target && typeof target === 'object' ? Object.fromEntries(
         ['backend', 'source', 'executionId', 'sessionId', 'uuid', 'session', 'role', 'scope']
           .filter(key => typeof target[key] === 'string').map(key => [key, target[key]])) : null;
+      const outcome = jobOutcome(event, out, before);
       log.push({ n: ++eventNumber, at: now(), event: event.type, pill: pill || null, box: p?.box || core.front(state),
         mode: state.recorder.mode, phase: p?.phase || null, work: p?.work.map(j => [j.kind, j.stage]) || [],
-        destination, refused: !!out.refused });
+        destination, refused: !!out.refused, ...(outcome ? { outcome } : {}) });
       if (log.length > 200) log.shift();
     }
     function observe(promise) {
@@ -216,7 +229,8 @@
         box: state.shown[core.front(state)], rec: null, manager: null,
         queue: Object.values(state.chunks).slice(0, 12).map(c => [c.n, c.pill, c.status]), records: [],
         rows: log.slice(-24).map(row => [row.at.slice(11, 23), null, row.pill, row.pill, row.event,
-          { mode: row.mode, phase: row.phase, work: row.work, destination: row.destination, refused: row.refused }]) };
+          { mode: row.mode, phase: row.phase, work: row.work, destination: row.destination, refused: row.refused,
+            ...(row.outcome ? { outcome: row.outcome } : {}) }]) };
       let text = encodeURIComponent(JSON.stringify(snapshot));
       while (text.length > 15000 && snapshot.rows.length) { snapshot.rows.shift(); text = encodeURIComponent(JSON.stringify(snapshot)); }
       return text;

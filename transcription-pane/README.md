@@ -6426,7 +6426,9 @@ WAV per chunk) and
 browser, a reply or a log); every recording is kept first under `~/.local/state/opencode-companion/dictation/` with
 its outcome (the newest 40), so a failed transcription loses nothing. Each chunk also carries the recorder's own trace
 (`X-Dictation-Trace`: the draft it goes to, the box's draft, the state, the queue and the trace rows since the last
-chunk; ids and phases, no words), kept in that outcome file as `pageTrace`, so where a chunk went and why is read on
+chunk; ids and phases, no words; on the shared composer each finished chunk Refine, Refine or structure pass also
+records `outcome` `[kind, changed | unchanged | dropped | failed, passage length, answer length]`), kept in that outcome
+file as `pageTrace`, so where a chunk went, why, and what its Refine did is read on
 the server, never asked of Dan (Leg 3, 2026-12-03). What it lacks against Wispr: Wispr's own
 corrections, dictionary and styles (Refine does the cleanup), and the words arrive after the stop, not as you talk
 (about a second for a minute of speech). Activation: the guarded pane restart (the route), then a `/m` reload. Wispr's
