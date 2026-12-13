@@ -143,7 +143,7 @@ def test_archive_verify_export_rebuild_and_overlap_use_one_native_witness(native
         key = 'antigravity:' + native.record['execution_id']
         assert first['written'] == [key] and not first['failures']
         row = dict(con.execute('SELECT * FROM sessions WHERE key=?', (key,)).fetchone())
-        assert row['backend'] == 'antigravity' and row['role'] == 'Manager'
+        assert row['backend'] == 'antigravity' and row['role'] == 'manager'
         assert row['unit_key'] == 'session:' + key and row['manager_session'] == '365'
         old = sources.antigravity_reduce(native.record)
         assert body(con, key) == old.turns

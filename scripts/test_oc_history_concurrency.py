@@ -448,7 +448,7 @@ def relay_room(monkeypatch):
 def test_relay_named_reads_every_migrated_series_and_owned_session(relay_room, monkeypatch):
     import oc_relay
     from engine.room import Room
-    _store, writer, _opened = relay_room
+    store, writer, _opened = relay_room
     assert not hasattr(oc_relay, 'state_root')
     expected = set()
     for index in range(23):  # More than Room.relay_series' default limit of 20.
@@ -461,6 +461,11 @@ def test_relay_named_reads_every_migrated_series_and_owned_session(relay_room, m
         writer.open_leg(series, leg_num=1, role='implementer', socket_ap='[ap:SOCK01]',
                         session_id=sid, own_sessions=[prior], agent='fixture')
         expected.update((sid, prior))
+    # Imported rows can carry a current session separately from their owned-session list.
+    # Prove that neither field is silently treated as a substitute for the other.
+    with store.write('relay') as tx:
+        tx.execute("UPDATE relay_legs SET own_sessions_json=? WHERE series_ap=? AND leg_num=1",
+                   (json.dumps(['cc-00000000-2222-4333-8444-555555555555']), '[ap:SR0000]'))
     writer.open_leg('[ap:SR0000]', leg_num=2, role='implementer', socket_ap='[ap:SOCK02]',
                     own_sessions=['agy-11111111-2222-4333-8444-555555555555'], agent='fixture')
     expected.add('agy-11111111-2222-4333-8444-555555555555')

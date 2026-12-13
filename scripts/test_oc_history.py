@@ -113,7 +113,7 @@ MS = 1790858096789
 
 
 @pytest.fixture(autouse=True)
-def isolated_settings(tmp_path, monkeypatch):
+def isolated_settings(tmp_path, monkeypatch, _private_engine_store):
     config = tmp_path / 'config.json'
     config.write_text(json.dumps({key: str(tmp_path / name) for key, name in (
         ('archive_path', 'archive/archive.sqlite3'), ('export_dir', 'exports'),
@@ -125,9 +125,15 @@ def isolated_settings(tmp_path, monkeypatch):
     monkeypatch.setenv('OC_CLAUDE_HOST_SOCKET', str(tmp_path / 'host.sock'))
     # The trim's keep directory reads the live Managers, standing agents and doorbells: never from a test.
     monkeypatch.setattr(t, '_freestanding_keeps', lambda: {'conversations': {}, 'targets': [], 'error': None})
-    # Nor the live relay series' state files (their legs are kept inside programs not sealed).
+    # Nor the live relay store (its legs are kept inside programs not sealed).
     monkeypatch.setattr(t, '_relay_named', lambda cache=None: set())
     monkeypatch.setattr(h, '_send_keep_plan', lambda plan: True, raising=False)
+    # History reads the migrated program seal ledger, just as the deployed capture does.
+    from engine.prog import ProgRecords
+    from engine.store import Store
+    with Store.open() as store:
+        ProgRecords.ensure(store)
+        ProgRecords(store).mark_migrated()
 
 
 def record(kind, content=None, **extra):
