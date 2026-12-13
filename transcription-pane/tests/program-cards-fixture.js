@@ -23,7 +23,7 @@
         purpose:i===25?null:{text:'Keep the work easy to scan on Dan’s desktop and phone. This is the purpose of program '+i+'.',at:now-900,by:'Manager',rev:1},
         progress:i===25?null:{text:'~40% · Leg 3 of 5: the App rows',at:now-600,by:'Conductor -001'},
         result:i===4 || i===25?null:{text:'The change is landed and checked. Dan can read this result without leaving his conversation.',at:now-400,by:'Conductor -001',state:'done'},
-        owed:i===25?null:{items:i<=3?['Dan: try the result and choose the next step.']:[],at:now-400,by:'Conductor -001'}});
+        owed:i===25?null:{items:i<=3?[{id:'owed-'+i,text:'try the result and choose the next step.',owners:['dan'],state:'open',action_kind:'action',urgency:'normal'}]:[],at:now-400,by:'Conductor -001'}});
       fx.rows.push({uuid:U(i),executionId:'cc-'+U(i),sessionRef:'ref'+i,generation:1,source:'host',role:'conductor',displayRole:'conductor',roleSource:'host',
         title:'[ap:'+core+']-001 · ⚡ '+fx.programs.at(-1).title,cwd:'/fixture',createdAt:now-2000+i,lifecycle:i===4?'live':'ended',state:i===4?'ready':'exited',
         capabilities:{nativeInput:false},scopes:[{label:'main',scopeRef:'main'}],liveState:{primary_turn_open:i===4,background_tasks:{}},
@@ -41,6 +41,8 @@
     const core=await (await fetch(new URL('../../chrome-extension/codenomad-session-watcher/tool-preview-core.js',base))).text();
     const mock=`
       const fixture=parent.cardsFixture;addEventListener('error',e=>fixture.errors.push(e.message));addEventListener('unhandledrejection',e=>fixture.errors.push(String(e.reason)));
+      const fixtureMeta={schema_version:1,commit:'fixture',note_parts:{labels:{dan:'Dan',summary:'Summary'}},standing_agents:[{id:'allocator',name:'Allocator'},{id:'inbox',name:'Inbox'}],stamp_rows:{roles:[{seat_role_id:'manager',display_label:'Manager'},{seat_role_id:'conductor',display_label:'Conductor'}],role_colors:{}},identities:{anchor:{pattern:'^\\\\[ap:([A-Z0-9]{6})\\\\]$',inline_pattern:'\\\\[ap:[A-Z0-9]{6}\\\\]'},manager_session:{prefix:'Manager-Session-',pattern:'^(?:Manager-Session-)?(\\\\d+(?:-[a-z])?)$'},memory:{patterns:{DR:'^DR-\\\\d{8}-\\\\d{3,}$'}}},semantic_kinds:['user','assistant','toolCarrier','receipt','task','meta','system','shell','unknown']};
+      window.opcAppMetadata={get:()=>fixtureMeta,ready:async()=>fixtureMeta,...fixtureMeta};
       window.setInterval=()=>0;window.BroadcastChannel=class{postMessage(){}};
       window.confirm=()=>{fixture.confirms++;return true;};
       Object.defineProperty(window,'localStorage',{value:{getItem:k=>fixture.store.get(k)||null,setItem:(k,v)=>fixture.store.set(k,v),removeItem:k=>fixture.store.delete(k)}});
@@ -51,7 +53,7 @@
         if(u.pathname==='/api/program-cards'){
           if(u.searchParams.has('fresh')){
             if(fixture.holdFresh)await new Promise(resolve=>fixture.releaseFresh=resolve);
-            const p=fixture.programs.find(p=>p.core===u.searchParams.get('core'));p.purpose.text='Hand-edited purpose, healed locally';p.from_workflowy_at=Date.now()/1000;
+            const p=fixture.programs.find(p=>p.core===u.searchParams.get('core'));p.purpose.text='Hand-edited purpose, healed locally';p.purpose.at=Date.now()/1000;p.updated_at=p.purpose.at;
           }
           data=fixture.snapshot(u.searchParams.get('core'));
           if(!u.searchParams.has('core')&&fixture.holdList){fixture.holdList=false;await new Promise(resolve=>fixture.releaseList=resolve);}
@@ -122,7 +124,7 @@
       card('CARD01').textContent.includes('~40% · Leg 3 of 5: the App rows')&&card('CARD01').textContent.includes('Conductor -001'));
     check('Keep and Clear stay usable during the fresh read',!action('CARD01','keep').disabled&&!action('CARD01','clear').disabled);
     await until(()=>fx.releaseFresh,'fresh read starts');fx.holdFresh=false;fx.releaseFresh();await until(()=>body().textContent.includes('Hand-edited purpose'),'fresh heal');
-    check('fresh text updates in place with its Workflowy stamp',body().textContent.includes('from Workflowy,')&&fx.calls.slice(before).filter(([u])=>u.includes('fresh=1')).length===1);
+    check('fresh text updates in place with its engine updated stamp (no Workflowy caption)',body().textContent.includes('updated ')&&!body().textContent.includes('from Workflowy')&&fx.calls.slice(before).filter(([u])=>u.includes('fresh=1')).length===1);
     check('opening does not select, open View or write View history',api.state.session===selected&&JSON.stringify([...fx.store])===stored&&!fx.calls.slice(before).some(([u])=>/glimpse|view\/roots|events/.test(u)));
     if(phone){const r=overlay().getBoundingClientRect();check('phone sheet covers the frame, parent asked for the full screen',r.top===0&&r.left===0&&Math.abs(r.width-390)<1&&Math.abs(r.height-844)<1&&fx.max.at(-1)===true);
       check('Keep and Clear are thumb-sized',action('CARD01','keep').getBoundingClientRect().height>=44&&action('CARD01','clear').getBoundingClientRect().width>=48);

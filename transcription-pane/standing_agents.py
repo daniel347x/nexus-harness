@@ -31,7 +31,7 @@ SCHEMA = 1
 STATUS_SECONDS = 15.0   # one status reading answers again for this long (the page polls every 20 s while shown)
 LOG_SECONDS = 10.0      # one log window answers again for this long
 CHILD_SECONDS = 60.0    # a status or log child that has not answered by then is stopped
-WORDS = ('covering', 'starting', 'overdue', 'stopped', 'unknown')
+WORDS = ('covering', 'in_wake', 'starting', 'overdue', 'stopped', 'unknown')
 SINCE = {'24h': '24h', '7d': '7d', 'all': '0'}  # the page's window → the CLI's --since (0 = everything)
 
 
@@ -65,15 +65,15 @@ def _holder_data(value):
 
 # @beacon[
 #   id=opc-pane@standing_agents.room_status,
-#   slice_labels=opc-pane,opc-allocator-agent,
+#   slice_labels=opc-app-surface,opc-pane,opc-allocator-agent,opc-room-api,
 #   kind=ast,
-#   comment=Every declared role's reading from the App Room Hub's health_snapshot in RAM: the cached Room.health role reading and the per-role holder tenure (number, session, page, backend, phase) with zero request-thread Store.reader()/Room.holder opens and zero idle SQLite polls; an unavailable Hub raises, so the route reports unavailable rather than inventing a role.,
+#   comment=Every declared role's reading from the App Room Hub's health_snapshot in RAM: the cached Room.health role reading (preserving every shared WORDS state including in_wake, also published by app_metadata) and the per-role holder tenure (number, session, page, backend, phase) with zero request-thread Store.reader()/Room.holder opens and zero idle SQLite polls; an unavailable Hub raises, so the route reports unavailable rather than inventing a role.,
 # ]
 def room_status(roles=None, *, snapshot=None):
     """Every declared role's reading from the App Room Hub's health snapshot — the one standing source.
 
-    The status word, holder identity, page, reason, holder existence/resumability and the wake/batch times all
-    come from the Hub's cached Room.health + Room.holder projection (W1-F1); no parallel ``standing health`` CLI
+    The status word (including in_wake), holder identity, page, reason, holder existence/resumability and the wake/batch
+    times all come from the Hub's cached Room.health + Room.holder projection (W1-F1); no parallel ``standing health`` CLI
     result is read for status. Raises when the Hub cannot answer, so the route reports unavailable rather than
     inventing a role. A test may hand a focused snapshot in."""
     from app_room_hub import get_hub
@@ -151,7 +151,7 @@ class _Job:
 
 # @beacon[
 #   id=opc-pane@StandingAgents,
-#   slice_labels=opc-pane,opc-allocator-agent,
+#   slice_labels=opc-pane,opc-allocator-agent,opc-app-surface,
 #   kind=ast,
 #   comment=GET /api/standing-agents and /api/standing-agents/inbox-log's owner: every held role (config/standing_roles.toml via usage_db_sources.standing_roles, never a hardcoded pair) read from the App Room Hub's health_snapshot in RAM — Room.health's role reading and Room.holder's tenure, the one standing source and its page/wake/batch facts, no parallel standing-health CLI result and no request-thread reader — and the inbox's `oc.sh inbox_agent log --json --since 24h|7d|0`, an own-process-group child on a worker thread, stopped after 60 s. Status is reused 15 s and a usable log window 10 s (refresh skips it), identical reads in flight share it, an unavailable Hub answers 502 unavailable rather than a guessed role, and nothing is stored.,
 # ]

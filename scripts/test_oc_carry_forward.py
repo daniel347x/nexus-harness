@@ -173,6 +173,11 @@ def card(owed=(), state="done"):
             "owed": {"items": list(owed), "at": 1}}
 
 
+def owed(text, *, kind="action", owners=("dan",), state="open"):
+    return {"owed_id": "test-owed", "action_kind": kind, "text": text,
+            "owners": list(owners), "state": state, "urgency": "batch"}
+
+
 def room_now(state):
     """A real Room over this fake daemon as it is NOW: Room's inventory carries the fixture's known programs, its
     records read the current nodes and seal index, and a fresh program read answers for every AP-cored node."""
@@ -193,6 +198,18 @@ def room_now(state):
     store = make_meta_store(programs=[
         {"handle": f"[ap:{core}]", "kind": "quick", "status": "running", "records": {}}
         for core in sorted(state.known)])
+    from engine.prog.cards import CardsStore
+    from engine.prog.reports import ReportsStore
+    cs = CardsStore(store)
+    ReportsStore(store)
+    with store.write("prog") as tx:
+        tx.execute("INSERT OR REPLACE INTO prog_cards_meta VALUES ('migrated_at', ?)", (str(T0),))
+    for core, stored_card in state.cards.items():
+        program = f"[ap:{core}]"
+        cs.upsert_card(program, kind="full", purpose_text="Fixture", updated_at=T0)
+        for item in (stored_card.get("owed") or {}).get("items") or []:
+            cs.put_owed(program, item["owed_id"], action_kind=item["action_kind"], text=item["text"],
+                        owners=item["owners"], state=item["state"], urgency=item["urgency"], now=T0)
     from engine.mark import MarkStore, schema as mark_schema
     mark_schema.ensure(store)
     MarkStore(store, clock=lambda: T0).mark_migrated_for_test(ts=T0)
@@ -218,6 +235,9 @@ def room_now(state):
 
         def marks(self, *args, **kwargs):
             return marks_room.marks(*args, **kwargs)
+
+        def owed(self, *args, **kwargs):
+            return room.owed(*args, **kwargs)
 
         def seal_queue(self, *args, **kwargs):
             """The Seal Queue over this fixture's entries: the JSON these tests write (the file the retired
@@ -304,7 +324,8 @@ def env(tmp_path, monkeypatch):
     add("record", "[ap:RECORD] START HERE 300", "s300", "records")
     add("tether", "[ap:TETHER] 📨 Tether page", "s301", "receipts land here")
     add("curated", "🔖 curated · 2026-11-20 · residue → [ap:3J7T4A] #curated", "s301", "checkpoint")
-    state.cards.update(DONE01=card(["Dan: seal, in the App"]), OWES01=card(["Dan: try it."]))
+    state.cards.update(DONE01=card([owed("seal, in the App", kind="seal_only")]),
+                       OWES01=card([owed("try it.")]))
     state.known.update({"LIVE01", "DONE01", "NEST01", "OWES01", "QUICK1"})
     seed_mark_store()   # the plan's stars and Keeps come only from the migrated mark store
     return state
@@ -346,7 +367,7 @@ def test_dry_run_plans_both_lists_with_reasons_and_writes_nothing(env, capsys):
     forward, archived = sides(receipt(env))
     assert forward == {"LIVE01", "OWES01", "NEST01", "UNTAG1", "RESPGE", "TETHER"}
     assert archived == {"DONE01", "QUICK1"}
-    assert "⚠️ ON THE BOARD" in text and "owes Dan: Dan: try it." in text
+    assert "⚠️ ON THE BOARD" in text and "owes Dan: try it." in text
     assert "Residue line 4 points at [ap:RESPGE]" in text and "the keep list of" in text
     assert "not Finished: No result recorded" in text
     assert not {"move", "delete", "cache.refresh", "point.capture", "dock.promote"} & set(env.wf.ops())
@@ -372,14 +393,28 @@ def test_residue_pointing_into_a_finished_root_moves_it(env):
 
 
 def test_seal_only_owed_archives_but_other_owed_live_session_or_keep_moves(env):
-    env.cards["QUICK1"] = card(["Dan: seal"])
+    env.cards["QUICK1"] = card([owed("seal", kind="seal_only")])
     env.live["DONE01"] = ["registry -001 cc-x (Claude Code) is busy"]
     assert run(env) == 0
     forward, archived = sides(receipt(env))
     assert "DONE01" in forward and "QUICK1" in archived
-    assert cf.seal_only("Dan: the seal, in the App.") and not cf.seal_only("Dan: seal after the parallelism check")
-    assert cf.seal_only("Dan: seal (closed in 305; its Ledger curated at 305's curation)")
-    assert not cf.seal_only("Dan: seal (closed in 305); then decide the spike")
+    assert not hasattr(cf, "seal_only") and not hasattr(cf, "SEAL_ONLY")
+
+
+@pytest.mark.parametrize("owners,state,kind,blocked", [
+    (("manager",), "open", "action", False),
+    (("dan", "manager"), "open", "review", True),
+    (("dan",), "done", "action", False),
+    (("dan",), "withdrawn", "action", False),
+    (("dan",), "open", "seal_only", False),
+    (("dan",), "open", "action", True),
+])
+def test_typed_owed_blockers_use_owners_state_and_kind_not_wording(env, owners, state, kind, blocked):
+    env.cards["DONE01"] = card([owed("seal", kind=kind, owners=owners, state=state)])
+    assert run(env) == 0
+    forward, archived = sides(receipt(env))
+    assert ("DONE01" in forward) == blocked
+    assert ("DONE01" in archived) != blocked
 
 
 def test_board_named_tether_moves_forward(env):
@@ -708,7 +743,7 @@ def test_a_seal_holding_its_lock_stops_before_the_export(env):
 
 def test_plan_drift_since_the_dry_run_refuses_apply(env):
     assert run(env) == 0
-    env.cards["OWES01"] = card(["Dan: seal"])       # would now be archived instead of moved forward
+    env.cards["OWES01"] = card([owed("seal", kind="seal_only")])  # now archives instead of moving forward
     assert run(env, apply=True) == 1
     assert "plan changed" in receipt(env, dry=False)["stop"] and "move" not in env.wf.ops()
 
@@ -841,6 +876,7 @@ def core_over(env, monkeypatch, *, handles=("done",), claude=(), store=None):
         program=lambda handle, **kw: Room.over(meta.store, meta=meta).program(handle, **kw),
         programs=lambda **kw: room_now(env).programs(**kw),
         marks=lambda **kw: room_now(env).marks(**kw),
+        owed=lambda **kw: room_now(env).owed(**kw),
         seal_queue=lambda **kw: {"ok": True, "items": [], "has_more": False, "next_cursor": None},
         store=SimpleNamespace(close=lambda: None))))
 
@@ -898,7 +934,7 @@ def test_u03_a_pause_that_ended_judges_the_program_as_before(env, monkeypatch, e
     forward, archived = sides(receipt(env))
     assert "DONE01" in archived and "DONE01" not in forward
     entry = next(e for e in receipt(env)["plan"]["archive"] if e["core"] == "DONE01")
-    assert entry["reasons"] == ["Finished: done, only its seal is owed; its sessions are quiet"]
+    assert entry["reasons"] == ["Finished: done, no open Dan obligations beyond sealing; its sessions are quiet"]
 
 
 def test_u03_a_root_with_no_typed_pause_row_judges_as_before_and_a_typed_one_moves_it_forward(env, monkeypatch, engine):

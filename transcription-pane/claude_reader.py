@@ -34,6 +34,9 @@ from claude_headless.lexical import (  # noqa: E402,F401 -- compatibility re-exp
     parse_record, scalar, projection, preview_data, result_projection, thinking_projection,
     unwrap_paste, call_facts, permitted_prose,
 )
+import anchor_ids  # noqa: E402
+import manager_session_ids  # noqa: E402
+import session_ids  # noqa: E402
 
 PAGE_LIMIT = 8 * 1024 * 1024
 PAGE_EVENTS = 100
@@ -59,6 +62,302 @@ VERSION_SHAPE = re.compile(r"\d+\.\d+\.\d+(?:[-+.][0-9A-Za-z.-]{1,64})?\Z")
 def well_formed_version(value):
     """A transcript `version` of the recorded shape: any release number, or synthetic-v1."""
     return isinstance(value, str) and (value == SYNTHETIC_VERSION or VERSION_SHAPE.fullmatch(value) is not None)
+
+
+_SHORT_AP_PREFIX = re.compile(r"^\s*(\[ap:[A-Za-z0-9]+\])(?:-\d{3})?\s*(?:·|▸)?\s*")
+_SHORT_MGR_PREFIX = re.compile(r"^\s*(Manager-Session-\d{1,6}(?:-[A-Za-z])?)\s*(?=▸)")
+_SHORT_FORK_PREFIX = re.compile(r"^(?:🚜\s*forklift|(?:⚡\s*)?(?:quick\s+)?fork worker)\s*·\s*([\s\S]*)$", re.IGNORECASE)
+_SHORT_ROLE_PREFIX = re.compile(r"^(?:🍴\s*Conductor fork|(?:⚡\s*)?(?:quick\s+)?(?:worker|helper|seat))\s*·\s*", re.IGNORECASE)
+_SHELL_ASSIGNMENT = re.compile(r"^[A-Za-z_]\w*=")
+_SHELL_SHORT_C = re.compile(r"^-[a-z]*c[a-z]*$")
+_WAIT_TOKEN_BODY = re.compile(r"^[A-Za-z0-9_-]{2,}$")
+_MAP_FOLDER_TOKEN = re.compile(r"^[0-9A-Fa-f-]{8,36}$")
+_WAIT_EXECUTABLES = frozenset({"oc.sh", "oc_seat.sh", "oc_seat.py", "oc_map_refresh.sh"})
+_TERMINAL_TASK_STATES = frozenset({"completed", "done", "failed", "stopped", "cancelled", "canceled", "error"})
+
+
+def _shell_segments(command: str) -> list[list[str]]:
+    """Split a shell command string into simple command argv segments without evaluating shell syntax."""
+    segments: list[list[str]] = []
+    words: list[str] = []
+    buf: list[str] = []
+    quote: str | None = None
+    started = False
+    i, n = 0, len(command)
+    while i < n:
+        ch = command[i]
+        if ch == "\\" and quote != "'" and i + 1 < n:
+            buf.append(command[i + 1])
+            started = True
+            i += 2
+            continue
+        if quote is not None:
+            if ch == quote:
+                quote = None
+            else:
+                buf.append(ch)
+            i += 1
+            continue
+        if ch in ("'", '"'):
+            quote = ch
+            started = True
+            i += 1
+            continue
+        if ch == "#" and not started:
+            while i < n and command[i] != "\n":
+                i += 1
+            if started:
+                words.append("".join(buf))
+                buf.clear()
+                started = False
+            if words:
+                segments.append(words)
+                words = []
+            continue
+        if ch in ";|&()\n":
+            if started:
+                words.append("".join(buf))
+                buf.clear()
+                started = False
+            if words:
+                segments.append(words)
+                words = []
+            i += 1
+            continue
+        if ch.isspace():
+            if started:
+                words.append("".join(buf))
+                buf.clear()
+                started = False
+            i += 1
+            continue
+        buf.append(ch)
+        started = True
+        i += 1
+    if started:
+        words.append("".join(buf))
+    if words:
+        segments.append(words)
+    return segments
+
+
+def _wait_session_target(token: str) -> str | None:
+    """Validate one cc-, ses_, or agy- wait target verbatim through session_ids (admitting short fixture IDs)."""
+    if not isinstance(token, str):
+        return None
+    cleaned = token.strip().strip("'\"")
+    if not cleaned:
+        return None
+    try:
+        return session_ids.parse_session_id(cleaned).canonical_id
+    except ValueError:
+        pass
+    for prefix in session_ids.PREFIXES.values():
+        if cleaned.startswith(prefix) and _WAIT_TOKEN_BODY.fullmatch(cleaned[len(prefix):]):
+            return cleaned
+    return None
+
+
+# @beacon[
+#   id=opc-pane@project_short_title,
+#   slice_labels=opc-app-surface,opc-pane,opc-programs,
+#   kind=ast,
+#   comment=Server-side display.shortTitle projection replacing deleted browser shortTitle regexes: strips script-written AP, Manager-Session, forklift and worker/helper/seat prefixes while leaving chosen names untouched.,
+# ]
+def project_short_title(title, *, launched: bool = False, name_source=None) -> str | None:
+    """Project a clean short display title for script-titled session summaries; chosen names return None."""
+    if name_source == "chosen" or not isinstance(title, str):
+        return None
+    raw = title.strip()
+    if not raw:
+        return None
+    tail = raw
+    m_ap = _SHORT_AP_PREFIX.match(tail)
+    if m_ap and anchor_ids.canonical_ap(m_ap.group(1)):
+        tail = tail[m_ap.end():]
+    m_mgr = _SHORT_MGR_PREFIX.match(tail)
+    if m_mgr:
+        try:
+            manager_session_ids.parse_manager_session(m_mgr.group(1))
+            tail = tail[m_mgr.end():]
+        except ValueError:
+            pass
+    tail = re.sub(r"^\s*▸\s*", "", tail)
+    m_fork = _SHORT_FORK_PREFIX.match(tail)
+    if m_fork:
+        rest = m_fork.group(1).strip()
+        if rest:
+            return ("🚜 " if launched else "🍴 ") + rest
+        return raw
+    short = _SHORT_ROLE_PREFIX.sub("", tail).strip()
+    return short or raw
+
+
+def attach_display_projection(row, *, launched: bool = False):
+    """Attach server-projected display.shortTitle onto a session summary row; chosen names stay verbatim."""
+    if not isinstance(row, dict):
+        return row
+    if row.get("nameSource") == "chosen":
+        disp = row.get("display")
+        if isinstance(disp, dict) and "shortTitle" in disp:
+            next_disp = {k: v for k, v in disp.items() if k != "shortTitle"}
+            if next_disp:
+                row["display"] = next_disp
+            else:
+                row.pop("display", None)
+        return row
+    short = project_short_title(row.get("title"), launched=launched, name_source=row.get("nameSource"))
+    if short is not None:
+        disp = dict(row.get("display")) if isinstance(row.get("display"), dict) else {}
+        disp["shortTitle"] = short
+        row["display"] = disp
+    return row
+
+
+# @beacon[
+#   id=opc-pane@project_command_waits,
+#   slice_labels=opc-app-surface,opc-pane,opc-programs,
+#   kind=ast,
+#   comment=Server-side typed row.wait projection replacing deleted browser WAIT_RECOGNISERS: parses shell argv segments (unwrapping env, timeout and bash/sh -c) to emit typed doorbell (cc-/ses_/agy- via session_ids) and map-refresh waits with blocking, folder, started_at and wake.,
+# ]
+def project_command_waits(command, *, blocking: bool = False, started_at=None, wake=None, _depth: int = 0) -> list[dict]:
+    """Recognize owned seat-wait (cc-, ses_, agy-) and map-refresh invocations as typed row.wait entries."""
+    if not isinstance(command, str) or not command.strip() or _depth > 3:
+        return []
+    found: list[dict] = []
+    seen: set[tuple] = set()
+
+    def _base(token: str) -> str:
+        return re.split(r"[\\/]", token)[-1]
+
+    for seg in _shell_segments(command):
+        args = list(seg)
+        while args and (_SHELL_ASSIGNMENT.match(args[0]) or args[0] in ("do", "then", "exec", "command")):
+            args.pop(0)
+        if not args:
+            continue
+        if _base(args[0]) == "env":
+            args.pop(0)
+            while args and (args[0].startswith("-") or _SHELL_ASSIGNMENT.match(args[0])):
+                flag = args.pop(0)
+                if flag in ("-u", "--unset", "-C", "--chdir") and args:
+                    args.pop(0)
+        if args and _base(args[0]) == "timeout":
+            args.pop(0)
+            while args and args[0].startswith("-"):
+                flag = args.pop(0)
+                if flag in ("-s", "--signal", "-k", "--kill-after") and args:
+                    args.pop(0)
+            if args and re.fullmatch(r"\d+(?:\.\d+)?[smhd]?", args[0]):
+                args.pop(0)
+        if args and _base(args[0]) in ("bash", "sh", "zsh", "python", "python3"):
+            shell_name = _base(args[0])
+            args.pop(0)
+            nested = False
+            while args and args[0].startswith("-"):
+                flag = args.pop(0)
+                if shell_name in ("bash", "sh", "zsh") and _SHELL_SHORT_C.fullmatch(flag):
+                    nested = True
+                    break
+            if nested:
+                if args and args[0] != command:
+                    for item in project_command_waits(args[0], blocking=blocking, started_at=started_at,
+                                                      wake=wake, _depth=_depth + 1):
+                        key = (item.get("kind"), item.get("target_session_id"), item.get("folder"), item.get("blocking"))
+                        if key not in seen:
+                            seen.add(key)
+                            found.append(item)
+                continue
+        if not args:
+            continue
+        exe = _base(args[0])
+        if exe not in _WAIT_EXECUTABLES:
+            continue
+        wait_obj: dict | None = None
+        if exe in ("oc_seat.sh", "oc_seat.py") and len(args) >= 3 and args[1] == "wait":
+            target = _wait_session_target(args[2])
+            if target:
+                wait_obj = {"kind": "doorbell", "target_session_id": target, "blocking": bool(blocking),
+                            "folder": None, "started_at": started_at}
+        elif exe == "oc.sh" and len(args) >= 4 and args[1] == "seat" and args[2] == "wait":
+            target = _wait_session_target(args[3])
+            if target:
+                wait_obj = {"kind": "doorbell", "target_session_id": target, "blocking": bool(blocking),
+                            "folder": None, "started_at": started_at}
+        elif exe == "oc_map_refresh.sh" and len(args) >= 2:
+            folder_raw = args[1].strip().strip("'\"")
+            if _MAP_FOLDER_TOKEN.fullmatch(folder_raw):
+                wait_obj = {"kind": "map-refresh", "target_session_id": None, "blocking": bool(blocking),
+                            "folder": folder_raw, "started_at": started_at}
+        if wait_obj is not None:
+            if wake is not None:
+                wait_obj["wake"] = wake
+            key = (wait_obj["kind"], wait_obj["target_session_id"], wait_obj["folder"], wait_obj["blocking"])
+            if key not in seen:
+                seen.add(key)
+                found.append(wait_obj)
+    return found
+
+
+def project_row_wake(source):
+    """Extract an explicit display wake fact (dict or non-enum text) without turning completed wakes into waits."""
+    if not isinstance(source, dict):
+        return None
+    wake = source.get("wake")
+    if isinstance(wake, dict) and wake:
+        return dict(wake)
+    if isinstance(wake, str) and wake.strip() and wake.strip().lower() not in ("none", "pending", "unknown"):
+        return wake.strip()
+    return None
+
+
+def project_host_waits(live_state, *, wake=None) -> list[dict]:
+    """Project typed non-blocking row.wait entries from host background_tasks (Claude and Antigravity)."""
+    if not isinstance(live_state, dict):
+        return []
+    tasks = live_state.get("background_tasks")
+    if not isinstance(tasks, dict) or tasks.get("status"):
+        return []
+    waits: list[dict] = []
+    seen: set[tuple] = set()
+    for task in tasks.values():
+        if not isinstance(task, dict):
+            continue
+        status = str(task.get("status") or "").strip().lower()
+        if status in _TERMINAL_TASK_STATES:
+            continue
+        tool_input = task.get("tool_input")
+        command = tool_input.get("command") if isinstance(tool_input, dict) else None
+        started = task.get("started_at")
+        for item in project_command_waits(command, blocking=False, started_at=started, wake=wake):
+            key = (item.get("kind"), item.get("target_session_id"), item.get("folder"), item.get("blocking"))
+            if key not in seen:
+                seen.add(key)
+                waits.append(item)
+    return waits
+
+
+def project_opencode_waits(shells=(), calls=(), *, wake=None) -> list[dict]:
+    """Project typed row.wait entries from OpenCode runningShells (background) and runningCalls (blocking)."""
+    waits: list[dict] = []
+    seen: set[tuple] = set()
+    for shell in shells or ():
+        if not isinstance(shell, dict):
+            continue
+        for item in project_command_waits(shell.get("command"), blocking=False, started_at=shell.get("time"), wake=wake):
+            key = (item.get("kind"), item.get("target_session_id"), item.get("folder"), item.get("blocking"))
+            if key not in seen:
+                seen.add(key)
+                waits.append(item)
+    for call in calls or ():
+        if not isinstance(call, dict):
+            continue
+        for item in project_command_waits(call.get("command"), blocking=True, started_at=call.get("time"), wake=wake):
+            key = (item.get("kind"), item.get("target_session_id"), item.get("folder"), item.get("blocking"))
+            if key not in seen:
+                seen.add(key)
+                waits.append(item)
+    return waits
 
 
 # Record kinds that copy conversation without carrying its identity (no uuid, no parentUuid):
@@ -1420,13 +1719,13 @@ class ClaudeReader:
                 if workspace is not None and summary["cwd"] != workspace:
                     continue
                 config = self.stores[sid]
-                rows.append({"storeRef": config["ref"], "sessionRef": self._ref("session", (sid, path)),
+                rows.append(attach_display_projection({"storeRef": config["ref"], "sessionRef": self._ref("session", (sid, path)),
                              "uuid": summary["session"], "title": summary["title"], "cwd": summary["cwd"],
                              "status": summary["status"], "fileEpoch": epoch,
                              "scopes": [{"label": s, "scopeRef": self._scope_ref(index, s)} for s in scopes],
                               "capabilities": {"history": True, "nativeInput": False, "subagents": True},
                              "source": "native" if config.get("native") else "windows-history",
-                             **self._agent_labels(sid, path)})
+                             **self._agent_labels(sid, path)}))
             more = any(sequence > end for sequence, _ in scan.found.values()) or not discovery_done
             if not more:
                 self.scans.pop(token, None)

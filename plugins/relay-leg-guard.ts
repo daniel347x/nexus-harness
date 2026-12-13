@@ -1,9 +1,19 @@
-/** The opt-in C2 guard for relay implementation legs, never the relay's auditors. */
+/**
+ * The opt-in C2 guard for relay implementation legs, never the relay's auditors.
+ *
+ * Root facts come from the one Room authority through the house launcher: `bash <root>/scripts/oc.sh
+ * room relay roots --session <leg> --json`, bounded by ROOTS_DEADLINE_MS. Only `ok === true`,
+ * `data.found === true` and a resolvable worktree are admitted; a null scratch is a valid absence.
+ * When a positively scoped leg's roots cannot be verified, only the root-scoped destructive commands
+ * (recursive rm, branch deletion) are refused with the locked cannot-verify texts. Non-relay,
+ * auditor and unknown scopes spawn nothing, and no other rule triggers a roots lookup.
+ */
+import { spawn } from "node:child_process"
 import { lstatSync, readlinkSync } from "node:fs"
-import { readdir, readFile } from "node:fs/promises"
 import { homedir } from "node:os"
 import { join, posix } from "node:path"
 import { CompanionSchemaError, loadLifecycleCommands, loadStampRows } from "./companion-schema.ts"
+import { stableEntry } from "./source-context.ts"
 
 type RecordValue = Record<string, any>
 export type RelayScope =
@@ -192,30 +202,63 @@ export function serviceRefusal(command: unknown): string | null {
   return null
 }
 
-export type Roots = { worktree: string; scratch: string }
+export type Roots = { worktree: string; scratch: string | null }
 
-/** Read-only root facts, never a fallback source of session scope. */
-export async function relayRoots(scope: RelayScope, directory = join(homedir(), ".local/state/opencode-companion/relay"),
-  io: any = { readdir, readFile }): Promise<Roots | null> {
+export const ROOTS_DEADLINE_MS = 5_000
+
+/** The exact launcher argument tail: the one Room.relay_roots question, session-scoped and JSON. */
+export function roomRootsCommand(legID: string): string[] {
+  return ["room", "relay", "roots", "--session", legID, "--json"]
+}
+
+/** Run one command to completion within `timeout`, resolving with its parsed JSON stdout. */
+export function processJSON(command: string, args: string[], timeout: number): Promise<any> {
+  return new Promise((resolve, reject) => {
+    const child = spawn(command, args, { stdio: ["ignore", "pipe", "pipe"] })
+    let output = ""
+    let error = ""
+    const timer = setTimeout(() => {
+      child.kill()
+      reject(new Error(`the relay roots check exceeded its ${Math.round(timeout / 1000)} s deadline`))
+    }, timeout)
+    child.stdout.setEncoding("utf8").on("data", (text: string) => { output += text })
+    child.stderr.setEncoding("utf8").on("data", (text: string) => { error += text })
+    child.on("error", (failure: Error) => { clearTimeout(timer); reject(failure) })
+    child.on("close", (code: number | null) => {
+      clearTimeout(timer)
+      if (code !== 0) { reject(new Error(error.trim() || `the relay roots launcher exited ${code}`)); return }
+      try { resolve(JSON.parse(output)) } catch (failure) { reject(failure as Error) }
+    })
+  })
+}
+
+/** One Room.relay_roots answer as roots: a true envelope, a found series and a resolvable worktree only. */
+export function roomRoots(answer: any): Roots | null {
+  if (!record(answer) || answer.ok !== true || !record(answer.data) || answer.data.found !== true) return null
+  const worktree = resolvePath(answer.data.worktree, null)
+  if (!worktree) return null
+  if (answer.data.scratch === null) return { worktree, scratch: null }
+  const scratch = resolvePath(answer.data.scratch, worktree)
+  return scratch ? { worktree, scratch } : null
+}
+
+// @beacon[
+//   id=relay-leg-guard@relayRoots,
+//   slice_labels=opc-relay-series,opc-proxy-plugins,
+//   kind=ast,
+//   comment=Resolves one positively scoped relay leg's worktree and nullable scratch through a single bounded Room.relay_roots launcher call, admitting only ok, found and a resolvable worktree with no SQL, cache or legacy state-file fallback.,
+// ]
+/** Read-only root facts for one positively scoped leg, never a fallback source of session scope. */
+export async function relayRoots(scope: RelayScope, options: any = {}): Promise<Roots | null> {
   if (scope.status !== "inside") return null
-  const matches: Array<Roots | null> = []
+  const ocSh = options.ocSh ?? stableEntry("scripts/oc.sh")
+  const run = options.run ?? processJSON
   try {
-    for (const name of await io.readdir(directory)) {
-      if (typeof name !== "string" || !name.endsWith(".json")) continue
-      try {
-        const state = JSON.parse(await io.readFile(join(directory, name), "utf8"))
-        if (!Array.isArray(state?.legs)) continue
-        const found = state.legs.some((leg: any) => leg?.session === scope.legID
-          || Array.isArray(leg?.own_sessions) && leg.own_sessions.includes(scope.legID)
-          || Array.isArray(leg?.attempts) && leg.attempts.some((attempt: any) => attempt?.session === scope.legID))
-        if (!found) continue
-        const worktree = resolvePath(state.options?.worktree, null)
-        const scratch = worktree && resolvePath(state.options?.scratch, worktree)
-        matches.push(worktree && scratch ? { worktree, scratch } : null)
-      } catch { /* An unreadable matching record supplies no root facts. */ }
-    }
-  } catch { return null }
-  return matches.length === 1 ? matches[0] : null
+    const answer = await run("bash", [ocSh, ...roomRootsCommand(scope.legID)], options.deadlineMs ?? ROOTS_DEADLINE_MS)
+    return roomRoots(answer)
+  } catch {
+    return null
+  }
 }
 
 type ShellOwner = { id: string; pid: number; sessionID: string; started: number }
@@ -343,10 +386,12 @@ export async function commandRefusal(input: unknown, nativeDirectory: unknown,
         const has = (flag: string) => args.some((word) => !word.dynamic && word.value === flag)
         // Recursive, with or without -f: with no terminal, rm -r never prompts and deletes as rm -rf does.
         if (flags.toLowerCase().includes("r") || has("--recursive")) {
-          const roots = await getRoots()
-          if (roots) for (const target of args.filter((word) => !word.dynamic && !word.glob && !word.value.startsWith("-"))) {
+          const knownRoots = await getRoots()
+          if (!knownRoots) return "relay leg guard (C2): cannot verify worktree/scratch roots from Room; recursive rm refused"
+          const allowed = knownRoots.scratch ? [knownRoots.worktree, knownRoots.scratch] : [knownRoots.worktree]
+          for (const target of args.filter((word) => !word.dynamic && !word.glob && !word.value.startsWith("-"))) {
             const path = resolvePath(target.value, segment.cwd)
-            if (path && !under(path, [roots.worktree, roots.scratch])) return "relay leg guard (C2): recursive rm outside the worktree and scratch roots refused"
+            if (path && !under(path, allowed)) return "relay leg guard (C2): recursive rm outside the worktree and scratch roots refused"
           }
         }
       }
@@ -358,8 +403,9 @@ export async function commandRefusal(input: unknown, nativeDirectory: unknown,
           return "relay leg guard (C2): forced push refused in a relay leg"
         }
         if (["branch", "push"].includes(git.verb) && known.some((arg) => ["-d", "-D", "--delete"].includes(arg))) {
-          const roots = await getRoots()
-          if (roots && git.repo && !under(git.repo, [roots.worktree])) return "relay leg guard (C2): branch deletion outside the worktree refused"
+          const knownRoots = await getRoots()
+          if (!knownRoots) return "relay leg guard (C2): cannot verify worktree root from Room; branch deletion refused"
+          if (git.repo && !under(git.repo, [knownRoots.worktree])) return "relay leg guard (C2): branch deletion outside the worktree refused"
         }
       }
       if (name === "kill") {
@@ -369,7 +415,7 @@ export async function commandRefusal(input: unknown, nativeDirectory: unknown,
         }
       }
     }
-  } catch { /* Unknown words, roots or ownership never justify a refusal. */ }
+  } catch { /* Unparsable input or an owner read failure decides nothing; root-scoped refusals already returned. */ }
   return null
 }
 
@@ -405,7 +451,7 @@ export async function relayScope(ctx: any, sessionID: unknown): Promise<RelaySco
 //   id=relay-leg-guard@setupRelayLegGuard,
 //   slice_labels=opc-relay-series,opc-proxy-plugins,
 //   kind=ast,
-//   comment=Refuses the named C2 commands only in metadata-identified relay legs and helpers, reading each relay row group from config/stamp_rows.json and every service or restart command predicate from config/lifecycle_commands.json with read-only root facts and positive native shell ownership; auditors missing data and read-only commands are untouched.,
+//   comment=Refuses the named C2 commands only in metadata-identified relay legs and helpers, reading each relay row group from config/stamp_rows.json and every service or restart command predicate from config/lifecycle_commands.json, resolving root facts from one bounded Room.relay_roots launcher call whose absence fails only the recursive-rm and branch-deletion rules closed, and keeping positive native shell ownership; auditors, unknown scope and read-only commands are untouched.,
 // ]
 export async function setupRelayLegGuard(ctx: any, options: any = {}): Promise<() => void> {
   const refused = new Map<string, string>()

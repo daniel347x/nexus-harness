@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""oc.sh room: read-only questions and mark/note/view reads, explicit allocator set/import and close/hold commands, and explicit mark writes with one complete JSON envelope."""
+"""oc.sh room: read-only Engine Room questions and explicit typed commands with one complete JSON envelope."""
 from __future__ import annotations
 
 import argparse
@@ -23,12 +23,18 @@ from engine.meta import calling_session
 from engine.msg import (CutoverBlocked, InvalidEnvelope, InvalidRecipient, InvalidTransition, Mail, MailNotLive,
                         UnauthorizedAction)
 from engine.prog import ProgConflict, ProgNotFound, ProgRecords
+from engine.prog.cards import CardsNotMigrated, CardsStore
+from engine.prog.cards_migrate import UnparseableOwedItem
 from engine.prog.bookkeeping import (Bookkeeping, BookkeepingConflict, BookkeepingInvalid,
                                      BookkeepingNotFound)
 from engine.room import Room, _handle, _mail_summary, _parse_mail_id
 from engine.seats import Seats
+from engine.seats.forks import ForkReports, SeatsConflict, SeatsInvalidForkReport
+from engine.seats.forks_migrate import ForkSourceUnavailable, ForkStillRunning, UnparseableForkReceipt
 from engine.seats.tenures import TenureConflict, TenureNotFound
+from engine.relay.store import (RelayConflict, RelayInvalidRecord, RelayNotFound, RelayNotMigrated, RelayOwnerAlive)
 from engine.store import ProgNotMigrated, StaleBuildError, Store, StoreError
+from actors_vocab import InvalidActorsConfig
 
 
 class _Parser(argparse.ArgumentParser):
@@ -530,6 +536,120 @@ def parser():
     cutover_import.add_argument("--out")
     verbs.add_parser("mail-cutover-status", parents=[common])
     verbs.add_parser("active-refs", parents=[common])
+
+    # Tail Packet 3: the shared read facade and explicit writers over the established domain stores.
+    fork = verbs.add_parser("fork", parents=[common])
+    fork_sub = fork.add_subparsers(dest="fork_verb", required=True, parser_class=_Parser)
+    fork_get = fork_sub.add_parser("get", parents=[common])
+    fork_get.add_argument("fork_session")
+    fork_list = fork_sub.add_parser("list", parents=[common])
+    fork_list.add_argument("--manager-session", type=int)
+    fork_list.add_argument("--program")
+    fork_report = fork_sub.add_parser("report", parents=[common])
+    fork_report.add_argument("--fork-session", required=True)
+    fork_report.add_argument("--manager-session", type=int, required=True)
+    fork_report.add_argument("--manager-session-sub", default="")
+    fork_report.add_argument("--manager-session-id", required=True)
+    fork_report.add_argument("--fork-kind", required=True)
+    fork_report.add_argument("--route-kind", required=True)
+    fork_report.add_argument("--ring-mode", choices=("now", "at_end"))
+    for name in ("route-summary", "ring-reason", "pending-reason"):
+        _t3_text_arguments(fork_report, name)
+    for name in ("receipt-ap", "human-page-ap", "pending-program-ap"):
+        fork_report.add_argument("--" + name)
+    fork_report.add_argument("--program-item", action="append", default=[],
+                             help="JSON object or DISPOSITION=AP[=NOTE]; repeat for each program")
+    fork_report.add_argument("--program-json", help="path to a JSON array of reported programs; - reads stdin")
+    fork_report.add_argument("--expected-version", type=int)
+    fork_import = fork_sub.add_parser("import-inflight", parents=[common])
+    mode = fork_import.add_mutually_exclusive_group()
+    mode.add_argument("--dry-run", action="store_true")
+    mode.add_argument("--apply", action="store_true")
+    fork_import.add_argument("--fork-session", action="append")
+    fork_import.add_argument("--since-hours", type=float, default=24)
+
+    card = verbs.add_parser("card", parents=[common])
+    card_sub = card.add_subparsers(dest="card_verb", required=True, parser_class=_Parser)
+    card_get = card_sub.add_parser("get", parents=[common])
+    card_get.add_argument("program")
+    card_list = card_sub.add_parser("list", parents=[common])
+    card_list.add_argument("--kind", choices=("full", "quick"))
+    card_set = card_sub.add_parser("set", parents=[common])
+    card_set.add_argument("program")
+    card_set.add_argument("--kind", required=True, choices=("full", "quick"))
+    for name in ("card-ap", "purpose-why", "result-state", "result-report-ap"):
+        card_set.add_argument("--" + name, default=argparse.SUPPRESS)
+    card_set.add_argument("--purpose-rev", type=int, default=argparse.SUPPRESS)
+    card_set.add_argument("--expected-version", type=int, default=argparse.SUPPRESS)
+    for name in ("purpose-text", "purpose-by", "progress-text", "progress-by", "result-text",
+                 "result-no-report-reason", "result-by"):
+        _t3_text_arguments(card_set, name)
+
+    # Keep the existing Desk cards parser and its options; only the optional migration subcommand is additive.
+    cards = verbs.choices["cards"]
+    cards.add_argument("sub", nargs="?", choices=("migrate",))
+    mode = cards.add_mutually_exclusive_group()
+    mode.add_argument("--dry-run", action="store_true")
+    mode.add_argument("--apply", action="store_true")
+    cards.add_argument("--verify", action="store_true")
+    cards.add_argument("--cards-dir")
+    cards.add_argument("--map-file")
+    cards.add_argument("--reports-json")
+
+    owed = verbs.add_parser("owed", parents=[common])
+    owed_sub = owed.add_subparsers(dest="owed_verb", required=True, parser_class=_Parser)
+    owed_list = owed_sub.add_parser("list", parents=[common])
+    for name in ("program", "state", "actor"):
+        owed_list.add_argument("--" + name)
+    owed_list.add_argument("--exclude-action-kind", action="append", default=[])
+    owed_put = owed_sub.add_parser("put", parents=[common])
+    owed_put.add_argument("program")
+    owed_put.add_argument("owed_id")
+    owed_put.add_argument("--action-kind", required=True)
+    _t3_text_arguments(owed_put, "text", required=True)
+    owed_put.add_argument("--owners", required=True)
+    owed_put.add_argument("--state", default="open")
+    owed_put.add_argument("--urgency", default="batch")
+    owed_put.add_argument("--source-ref")
+    owed_put.add_argument("--expected-version", type=int)
+    owed_close = owed_sub.add_parser("close", parents=[common])
+    owed_close.add_argument("program")
+    owed_close.add_argument("owed_id")
+    owed_close.add_argument("--state", choices=("done", "withdrawn"), default="done")
+    owed_close.add_argument("--expected-version", type=int)
+
+    reports = verbs.add_parser("reports", parents=[common])
+    reports_sub = reports.add_subparsers(dest="reports_verb", required=True, parser_class=_Parser)
+    reports_list = reports_sub.add_parser("list", parents=[common])
+    for name in ("program", "home-program", "state"):
+        reports_list.add_argument("--" + name)
+    reports_list.add_argument("--include-also", action="store_true")
+    reports_list.add_argument("--include-briefs", action="store_true")
+    reports_get = reports_sub.add_parser("get", parents=[common])
+    reports_get.add_argument("report_ap")
+    for name in ("bookkeeping-rows", "ledger"):
+        rows = verbs.add_parser(name, parents=[common])
+        rows.add_argument("program")
+        rows.add_argument("--status")
+        rows.add_argument("--row-kind" if name == "bookkeeping-rows" else "--item-kind")
+
+    relay = verbs.add_parser("relay", parents=[common])
+    relay_sub = relay.add_subparsers(dest="relay_verb", required=True, parser_class=_Parser)
+    for name in ("status", "legs", "audit", "pieces", "standing-lines", "handups", "evaluations",
+                 "piece-checks", "test-runs"):
+        read = relay_sub.add_parser(name, parents=[common])
+        read.add_argument("series_ap")
+        if name in ("handups", "evaluations", "piece-checks", "test-runs"):
+            read.add_argument("--leg", type=int)
+        if name == "piece-checks":
+            read.add_argument("--piece")
+        if name == "test-runs":
+            read.add_argument("--scope-kind", choices=("landing", "piece_check", "prescreen", "resume"))
+    roots = relay_sub.add_parser("roots", parents=[common])
+    roots.add_argument("--session", required=True)
+    series = relay_sub.add_parser("series", parents=[common])
+    series.add_argument("--program")
+    series.add_argument("--state")
     return root
 
 
@@ -634,6 +754,14 @@ def _command_verb(args):
     """Only an explicit command selects a writable store; every question stays on Room's reader."""
     if args.verb == "allocator":
         return _allocator_write(args)
+    if args.verb == "fork":
+        return args.fork_verb == "report" or (args.fork_verb == "import-inflight" and args.apply)
+    if args.verb == "card":
+        return args.card_verb == "set"
+    if args.verb == "cards":
+        return args.sub == "migrate" and args.apply
+    if args.verb == "owed":
+        return args.owed_verb in ("put", "close")
     if args.verb in ("close", "hold", "release-hold", "reopen", "decide", "hand-over"):
         return True
     if args.verb == "seal":
@@ -1109,8 +1237,6 @@ def dispatch(room, args):
                               decider=a.get("decider"), **page)
     if verb == "decision":
         return room.decision(a["target"])
-    if verb == "cards":
-        return room.cards(program=a.get("program"), **page)
     if verb == "rulings":
         return room.rulings(since=a.get("since"), program=a.get("program"), outcome=a.get("outcome"),
                             state=a.get("state"), **page)
@@ -1134,6 +1260,46 @@ def dispatch(room, args):
         return room.boom_run(a["target"])
     if verb == "active-refs":
         return room.active_session_references()
+
+    if verb == "fork":
+        return _fork_cli(room, a)
+    if verb == "card":
+        return _card_cli(room, a)
+    if verb == "cards":
+        if a.get("sub") == "migrate":
+            return _cards_migrate_cli(room, a)
+        return room.desk_cards(program=a.get("program"), **page)
+    if verb == "owed":
+        return _owed_cli(room, a)
+    if verb == "reports":
+        if a["reports_verb"] == "get":
+            return room.report(a["report_ap"])
+        return room.reports(home_program=a.get("home_program"), program=a.get("program"),
+                            include_also=a.get("include_also", False), include_briefs=a.get("include_briefs", False),
+                            state=a.get("state"), limit=page["limit"])
+    if verb == "bookkeeping-rows":
+        return room.bookkeeping_rows(a["program"], row_kind=a.get("row_kind"),
+                                     status=a.get("status"), limit=page["limit"])
+    if verb == "ledger":
+        return room.ledger_items(a["program"], status=a.get("status"), item_kind=a.get("item_kind"),
+                                 limit=page["limit"])
+    if verb == "relay":
+        sub = a["relay_verb"]
+        if sub == "roots":
+            return room.relay_roots(a["session"])
+        if sub == "series":
+            return room.relay_series(program_ap=a.get("program"), state=a.get("state"), limit=page["limit"])
+        if sub == "handups":
+            return room.relay_handups(a["series_ap"], leg_num=a.get("leg"))
+        if sub == "evaluations":
+            return room.relay_evaluations(a["series_ap"], leg_num=a.get("leg"))
+        if sub == "piece-checks":
+            return room.relay_piece_checks(a["series_ap"], piece_id=a.get("piece"), leg_num=a.get("leg"))
+        if sub == "test-runs":
+            return room.relay_test_runs(a["series_ap"], leg_num=a.get("leg"), scope_kind=a.get("scope_kind"),
+                                        limit=page["limit"])
+        return {"status": room.relay_status, "legs": room.relay_legs, "audit": room.relay_audit,
+                "pieces": room.relay_pieces, "standing-lines": room.relay_standing_lines}[sub](a["series_ap"])
 
     return room.changes(since=int(page["cursor"]) if page["cursor"] is not None else a["since"],
                         limit=page["limit"], kinds=tuple(a["kinds"]) if a["kinds"] is not None else None)
@@ -2556,6 +2722,189 @@ def _hand_over(room, args):
     return room._answer(data=handed.to_dict())
 
 
+# ------------------------------------------------------------------ Tail Packet 3 CLI adapters
+
+_T3_VERBS = ("fork", "card", "owed", "reports", "bookkeeping-rows", "ledger", "relay")
+
+
+def _t3_text_arguments(parser, name, *, required=False):
+    """A prose option and its file twin; omitted options stay absent so store fields retain their values."""
+    group = parser.add_mutually_exclusive_group(required=required)
+    group.add_argument("--" + name, default=argparse.SUPPRESS)
+    group.add_argument("--" + name + "-file", default=argparse.SUPPRESS)
+
+
+def _t3_text_values(args, names):
+    """Only supplied prose fields, resolving file twins without losing explicit empty strings."""
+    values = {}
+    for name in names:
+        if name + "_file" in args:
+            values[name] = _read_text_arg(args[name + "_file"])
+        elif name in args:
+            values[name] = args[name]
+    return values
+
+
+def _fork_program_items(args):
+    """Structured program rows from a JSON file, JSON objects or DISPOSITION=AP[=NOTE] options."""
+    items = []
+    if args.get("program_json") is not None:
+        items = json.loads(_read_text_arg(args["program_json"]))
+        if not isinstance(items, list):
+            raise ValueError("--program-json must contain a JSON array")
+    for spec in args.get("program_item") or ():
+        if spec.lstrip().startswith("{"):
+            item = json.loads(spec)
+        else:
+            disposition, sep, tail = spec.partition("=")
+            if not sep:
+                raise ValueError("--program-item is a JSON object or DISPOSITION=AP[=NOTE]")
+            program, note_sep, note = tail.partition("=")
+            item = {"disposition": disposition, "program_ap": program or None}
+            if note_sep:
+                item["note"] = note
+        if not isinstance(item, dict):
+            raise ValueError("--program-item must describe one JSON object")
+        items.append(item)
+    return items
+
+
+def _fork_cli(room, args):
+    """Read committed fork reports, record a structured report, or run the quarantined cohort importer."""
+    sub = args["fork_verb"]
+    if sub == "get":
+        return room.fork_report(args["fork_session"])
+    if sub == "list":
+        return room.fork_reports(manager_session_num=args.get("manager_session"), program_ap=args.get("program"),
+                                 limit=args.get("limit", 20))
+    if sub == "import-inflight":
+        from engine.seats import forks_migrate
+        return room._answer(data=forks_migrate.import_inflight(
+            room.store, fork_sessions=args.get("fork_session"), since_hours=args["since_hours"],
+            apply=bool(args.get("apply"))))
+    values = {key: args.get(key) for key in (
+        "manager_session_sub", "manager_session_id", "fork_kind", "route_kind", "ring_mode",
+        "receipt_ap", "human_page_ap", "pending_program_ap", "expected_version")}
+    values.update(_t3_text_values(args, ("route_summary", "ring_reason", "pending_reason")))
+    report = ForkReports(room.store, clock=room.clock).record(
+        args["fork_session"], manager_session_num=args["manager_session"], programs=_fork_program_items(args),
+        **values)
+    return room._answer(data=report)
+
+
+def _card_cli(room, args):
+    """A typed card read or explicit partial upsert; absent optional fields never overwrite stored values."""
+    sub = args["card_verb"]
+    if sub == "get":
+        return room.card(args["program"])
+    if sub == "list":
+        return room.program_cards(kind=args.get("kind"), limit=args.get("limit", 20))
+    names = ("card_ap", "purpose_rev", "purpose_why", "result_state", "result_report_ap", "expected_version")
+    values = {key: args[key] for key in names if key in args}
+    values.update(_t3_text_values(args, ("purpose_text", "purpose_by", "progress_text", "progress_by",
+                                       "result_text", "result_no_report_reason", "result_by")))
+    return room._answer(data=CardsStore(room.store, clock=room.clock).upsert_card(
+        args["program"], kind=args["kind"], **values))
+
+
+def _cards_migrate_cli(room, args):
+    """Forward the offline report fixture; only --apply leaves the strict reader."""
+    from engine.prog import cards_migrate
+    if args.get("dry_run") and args.get("apply"):
+        raise ValueError("--dry-run and --apply are mutually exclusive")
+    summary = cards_migrate.migrate(
+        room.store, cards_dir=args.get("cards_dir"), reports_source=args.get("reports_json"),
+        map_file=args.get("map_file"),
+        apply=bool(args.get("apply")), verify=bool(args.get("verify")), now=room.clock())
+    return room._answer(data=summary)
+
+
+def _owed_cli(room, args):
+    """Query typed owners or explicitly put/close an Owed item through CardsStore."""
+    sub = args["owed_verb"]
+    if sub == "list":
+        return room.owed(program=args.get("program"), state=args.get("state"), actor=args.get("actor"),
+                         exclude_action_kinds=args["exclude_action_kind"], limit=args.get("limit", 20))
+    cards = CardsStore(room.store, clock=room.clock)
+    values = {"state": args["state"], "expected_version": args.get("expected_version")}
+    if sub == "close":
+        item = cards.close_owed(args["program"], args["owed_id"], **values)
+    else:
+        values.update(_t3_text_values(args, ("text",)))
+        item = cards.put_owed(
+            args["program"], args["owed_id"], action_kind=args["action_kind"],
+            owners=args["owners"].split(","), urgency=args["urgency"], source_ref=args.get("source_ref"), **values)
+    return room._answer(data=item)
+
+
+def _t3_lines(answer, verb, at):
+    """Compact typed summaries for the new facade verbs; existing Desk text is not routed here."""
+    data = answer.get("data") or {}
+    items = answer.get("items")
+    if items is not None:
+        lines = [f"{verb} · {len(items)} listed · as of {at}"]
+        for row in items:
+            identity = next((row[key] for key in (
+                "fork_session", "owed_id", "report_ap", "ap", "item_id", "audit_id", "check_id", "run_id",
+                "evaluation_num", "piece_id", "line_id", "leg_num", "series_ap", "program")
+                             if row.get(key) is not None), "—")
+            detail = " · ".join(str(row[key]) for key in (
+                "kind", "route_kind", "state", "status", "row_kind", "action_kind", "title", "text",
+                "risk", "route", "phase", "verdict", "landing", "confidence", "scope_kind", "test_selector", "exit_code")
+                                 if row.get(key) is not None)
+            owners = f" · owners {', '.join(row['owners'])}" if "owners" in row else ""
+            lines.append(f"{identity}" + (f" · {detail}" if detail else "") + owners)
+        return lines
+    if not data:
+        return []
+    if verb == "reports":
+        return [f"{data.get('report_ap')} · {data.get('title')} · {data.get('state')}"
+                f" · briefs {len(data.get('briefs') or [])} · as of {at}"]
+    if verb == "cards":
+        mode = ("verified" if data.get("verified") else "verification failed" if data.get("verified") is False
+                else "applied" if data.get("applied") else "dry run")
+        return [f"cards migrate · {mode} · cards {data.get('cards', 0)} · owed {data.get('owed', 0)}"
+                f" · reports {data.get('reports', 0)} · as of {at}"]
+    if verb == "fork" and "applied" in data:
+        return [f"fork import · {'applied' if data['applied'] else 'dry run'}"
+                f" · imported {len(data.get('imported') or [])} · pending {len(data.get('would_import') or [])}"
+                f" · already imported {len(data.get('already_imported') or [])}"
+                f" · settled {len(data.get('settled') or [])}"
+                f" · crashed without report {len(data.get('crashed_unreported') or [])} · as of {at}"]
+    if verb == "relay" and "found" in data:
+        if not data["found"]:
+            return [f"relay roots · {data.get('reason')} · as of {at}"]
+        return [f"{data['series_ap']} · worktree {data['worktree']} · scratch {data['scratch'] or 'none'} · as of {at}"]
+    if verb == "relay":
+        lines = [f"{data.get('series')} · {data.get('state')} · owner {'live' if data.get('owner_alive') else 'not live'}"
+                 f" · stop generation {data.get('stop_generation')} · as of {at}"]
+        if data.get("cancel_requested"):
+            lines.append("cancel requested")
+        for key, label in (("ruling_ap", "ruling"), ("audit_status", "audit"),
+                           ("credited_head_sha", "credited head")):
+            if data.get(key) is not None:
+                lines.append(f"{label}: {data[key]}")
+        if data.get("outcome"):
+            outcome = data["outcome"]
+            lines.append(f"outcome {outcome['code']} · {outcome['reason']} · {outcome['detail']}")
+        if data.get("interim_return"):
+            interim = data["interim_return"]
+            lines.append(f"interim report {interim['report'] or 'none'} · consumed {interim['consumed']}")
+        if data.get("report_error"):
+            lines.append(f"report error: {data['report_error']}")
+        return lines
+    identity = data.get("fork_session") or data.get("program") or verb
+    detail = data.get("route_kind") or data.get("state") or data.get("kind") or "recorded"
+    lines = [f"{identity} · {detail} · version {data.get('version')} · as of {at}"]
+    for key, label in (("purpose_text", "Purpose"), ("progress_text", "Progress"), ("result_text", "Result"),
+                       ("text", "Owed"), ("route_summary", "Route")):
+        if data.get(key):
+            lines.append(f"{label}: {data[key]}")
+    if "owners" in data:
+        lines.append(f"Owners: {', '.join(data['owners'])}")
+    return lines
+
+
 def exit_code(answer, verb=None):
     """One exit code: 2 invalid argument, 4 a missing tenure/program row, 5 conflict/unread/unauthorized, else 0/1;
     the bookkeeping surface adds 75/4/5 without changing any existing verb's codes."""
@@ -2565,8 +2914,11 @@ def exit_code(answer, verb=None):
     if (answer.get("coverage") or {}).get("store") == "stale_build":
         return 75
     if code in ("stale_build", "mail_not_live", "mark_migration_pending", "prog_migration_pending",
-                "boom_migration_pending", "bookkeeping_migration_pending"):
+                "boom_migration_pending", "bookkeeping_migration_pending",
+                "cards_migration_pending", "relay_migration_pending"):
         return 75
+    if verb in (*_T3_VERBS, "cards") and code in ("not_found", "conflict"):
+        return 4 if code == "not_found" else 5
     if code == "cutover_blocked":
         return 4
     if code == "typed_migration_refused":
@@ -2665,7 +3017,9 @@ def present(answer, verb):
                      f" · v{data.get('version')} · as of {at}")
     holder = data.get("holder") if verb == "program" else (
         data if verb == "holder" or (verb == "resolve" and data.get("kind") == "program") else None)
-    if verb == "boom" and data:
+    if verb in _T3_VERBS or (verb == "cards" and "applied" in data):
+        lines.extend(_t3_lines(answer, verb, at))
+    elif verb == "boom" and data:
         lines.append(f"{data.get('program') or '?'} · {data.get('program_uuid') or '?'}"
                      f" · via {data.get('source') or '?'} · as of {at}")
         account = data.get("account") or {}
@@ -2973,6 +3327,8 @@ def present(answer, verb):
     if verb == "changes" and data:
         lines.append(f"changes · head {data.get('head')} · reset {str(data.get('reset')).lower()} · as of {at}")
     for row in answer.get("items") or ():
+        if verb in _T3_VERBS:
+            continue
         if verb in ("programs", "marks", "notes", "views", "decisions", "cards", "rulings"):
             # their rows are presented whole above, never as session rows
             continue
@@ -3053,11 +3409,11 @@ def _allocator_write(args) -> bool:
 #   id=oc-room@main,
 #   slice_labels=opc-room-api,opc-basic,opc-mail,
 #   kind=ast,
-#   comment=Route Room questions and explicit tenure, handover, Mail, batch, Docket, program-record, typed migration, Boom, Mark, close and allocator commands with one JSON envelope and typed exits. Preserve --db pinning; directive commit pre-flights before Room open, every allocator dry run selects a strict reader without Allocator construction, and live directives commit policy, effective directive, seats, Mail and actuation atomically. MailNotLive exits 75; Conductor and unknown allocator refusals retain exit 5. Cutovers and mirrors retain explicit apply and post-commit publication without YAML authority fallback.,
+#   comment=Route read-only Room questions and explicit tenure, handover, Mail, batch, Docket, program-record, typed migration, Boom, Mark, close, allocator and Tail Packet 3 (fork, card, cards migrate, owed, reports, bookkeeping-rows, ledger, relay) commands under one JSON envelope with --db pinning and typed exits. Strict readers serve every query and dry run; directive commit pre-flights before Room open and commits atomically; stale-build and migration failures exit 75, missing rows exit 4 and conflicts/refusals exit 5 without YAML/JSON/prose authority fallback.,
 # ]
 def main(argv=None):
     """Select a reader or explicit command store (``--db`` pins every verb to that explicit engine store), dispatch once
-    and retain the uniform envelope."""
+    and retain the uniform envelope, including Tail Packet 3's typed fork, card, Owed, report, row and relay verbs."""
     argv = list(sys.argv[1:] if argv is None else argv)
     room, verb, as_json = None, "room", "--json" in argv
     try:
@@ -3078,6 +3434,19 @@ def main(argv=None):
         return int(exc.code) if isinstance(exc.code, int) else 1
     except StaleBuildError as error:
         answer = _failure("stale_build", str(error), coverage={"store": "stale_build"})
+    except CardsNotMigrated as error:
+        answer = _failure("cards_migration_pending", str(error), coverage={"prog": "migration_pending"})
+    except RelayNotMigrated as error:
+        answer = _failure("relay_migration_pending", str(error), coverage={"relay": "migration_pending"})
+    except RelayNotFound as error:
+        answer = _failure("not_found", str(error))
+    except (RelayConflict, RelayOwnerAlive, SeatsConflict, ForkStillRunning) as error:
+        answer = _failure("conflict", str(error))
+    except (RelayInvalidRecord, SeatsInvalidForkReport, UnparseableOwedItem,
+            UnparseableForkReceipt, InvalidActorsConfig) as error:
+        answer = _failure("invalid_argument", str(error))
+    except ForkSourceUnavailable as error:
+        answer = _failure("unknown_coverage", str(error))
     except ProgNotMigrated as error:
         answer = _failure("prog_migration_pending", str(error), coverage={"prog": "migration_pending"})
     except ProgNotFound as error:

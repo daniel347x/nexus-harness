@@ -8,8 +8,10 @@ const vm = require('node:vm');
 // conversation-selection.js: not executed here (source-text assertions only)
 
 const STATIC = path.join(__dirname, '..', 'static');
+const {inject, getMetadata} = require('./_app_metadata_fixture.cjs');
 const ctx = {console, Intl, Date, Math, JSON, URLSearchParams, Number, String, Array, Map, Set, Object};
 ctx.globalThis = ctx;
+inject(ctx);   // the real server payload, as app-metadata.js provides it to the page
 vm.runInNewContext(fs.readFileSync(path.join(STATIC, 'standing-agents.js'), 'utf8'), ctx, {filename: 'standing-agents.js'});
 const SA = ctx.opcStandingAgents, P = SA.pure;
 const NOW = Date.UTC(2026, 10, 19, 7, 40);  // 02:40 ET (EST)
@@ -19,6 +21,23 @@ test('nothing mounts without a document, and the API is frozen', () => {
   assert.equal(SA.instance, null);
   assert.ok(Object.isFrozen(SA) && Object.isFrozen(SA.pure));
   assert.deepEqual(plain(SA.AGENTS.map(a => [a.id, a.dock])), [['allocator', '[ap:5HJ140]'], ['inbox', '5d596123']]);
+  assert.deepEqual(plain(SA.agents()), plain(SA.AGENTS), 'agents() is the same live list the AGENTS getter reads');
+});
+
+test('the agents and their status words are the loaded App metadata\'s, read at call time', () => {
+  const MD = getMetadata(), held = ctx.opcAppMetadata;
+  try {
+    assert.deepEqual(plain(SA.AGENTS.map(a => [a.id, a.icon, a.name, a.dock, a.dockName, a.status_words])),
+      MD.standing_agents.map(a => [a.id, a.icon, a.name, a.dock, a.dockName, a.status_words]));
+    ctx.opcAppMetadata = {get: () => ({standing_agents: [{id: 'allocator', icon: '🎛️', name: 'Allocator', dock: '[ap:5HJ140]',
+      dockName: '🎛️ ALLOCATOR', history: 'the fixture', status_words: ['covering', 'stopped']}]})};
+    assert.deepEqual(plain(SA.AGENTS.map(a => a.id)), ['allocator']);
+    const waking = {ok: true, exit: 3, status: {...allocator.status, status: 'in_wake', reason: 'its wake is running'}};
+    assert.equal(P.detailOf('allocator', waking, NOW).word, 'unknown', 'the words are the payload\'s own, never a browser list');
+    ctx.opcAppMetadata = undefined;
+    assert.throws(() => SA.agents(), {name: 'TypeError', message: /standing_agents/}, 'unavailable metadata fails loudly when used');
+  } finally { ctx.opcAppMetadata = held; }
+  assert.equal(P.detailOf('allocator', {ok: true, exit: 3, status: {...allocator.status, status: 'in_wake'}}, NOW).word, 'in_wake');
 });
 
 test('the CLI minute stamps parse as UTC; anything else is null', () => {
@@ -57,6 +76,8 @@ test('each agent reads as its word, who, what it is doing and (not covering) the
   assert.deepEqual([stopped.word, stopped.detail, stopped.reason, stopped.session], ['stopped', 'not running', 'no inbox agent has registered', null]);
   const overdue = P.detailOf('allocator', {ok: true, exit: 4, status: {...allocator.status, status: 'overdue', reason: 'its next wake (2026-11-19 06:06 UTC) was missed by 94 minutes'}}, NOW);
   assert.equal(overdue.reason, 'its next wake (2026-11-19 06:06 UTC) was missed by 94 minutes');
+  const waking = P.detailOf('allocator', {ok: true, exit: 3, status: {...allocator.status, status: 'in_wake', reason: 'its wake is running'}}, NOW);
+  assert.deepEqual([waking.word, waking.reason], ['in_wake', 'its wake is running'], 'in_wake is the server\'s own word list, so it is shown as it is');
   const broken = P.detailOf('allocator', {ok: false, error: 'oc.sh allocator_agent status --json gave no output (exit 2)'}, NOW);
   assert.deepEqual([broken.word, broken.reason, broken.session], ['unknown', 'oc.sh allocator_agent status --json gave no output (exit 2)', null]);
   assert.equal(P.detailOf('inbox', null, NOW).word, 'unknown');

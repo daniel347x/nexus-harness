@@ -19,9 +19,16 @@ from oc_history_settings import load
 
 CORE = 'ABC123'
 ROOT = '[ap:ABC123]'
+OTHER = '[ap:DEF456]'
 UUID = '01234567-89ab-cdef-0123-456789abcdef'
 CARD = '11111111-89ab-cdef-0123-456789abcdef'
 AT = pc._at('2026-10-28 19:30')
+
+
+def owed_item(owed_id, text, *, owners=('dan',), action_kind='action', state='open', urgency='batch', **extra):
+    """One literal structured Owed record: the typed door parses no Dan:/Manager: prose into owners or actions."""
+    return {'owed_id': owed_id, 'action_kind': action_kind, 'text': text, 'state': state,
+            'owners': list(owners), 'urgency': urgency, **extra}
 
 
 def parts(*, result=None, state='done', owed=None):
@@ -43,7 +50,8 @@ class _FixtureRoom:
     def __init__(self, kind):
         self.kind = kind
 
-    def program(self, handle):
+    def program(self, handle, *, index_only=False):
+        assert index_only
         return {'ok': True, 'data': {'kind': self.kind}}
 
 
@@ -83,7 +91,7 @@ class Workflowy:
             assert not any('#prog-card' in c['name'] for c in self.children), 'duplicate create'
             self.children.append({'id': CARD, 'name': '[ap:CARD01] ' + params['name'] + ' #prog-card', 'note': params['content'],
                                   'modifiedAt': self.now, 'parent_id': UUID})
-            return json.dumps({'success': True, 'detail': {'root_node_ids': [CARD]}})
+            return json.dumps({'success': True, 'detail': {'root_node_ids': [CARD], 'ap_id': '[ap:CARD01]'}})
         if (family, verb) == ('node', 'edit'):
             record = next(c for c in self.children if c['id'] == params['node_handle'])
             record.update(note=params['note'], modifiedAt=self.now)
@@ -113,6 +121,70 @@ def run(coro):
     return asyncio.run(coro)
 
 
+def seed_card(*, program=ROOT, kind='quick', owed=(), **fields):
+    """Seed one typed Card row (and its typed Owed rows) as this test's explicit prior card.
+
+    The compatibility JSON mirror and ``_save`` never seed typed truth; a fixture that needs a prior card writes it
+    here, through CardsStore's own writers."""
+    from engine.prog.cards import CardsStore
+    from engine.store import Store
+    with Store.open() as engine:
+        cards = CardsStore(engine, clock=lambda: AT + 60)
+        cards.upsert_card(program, kind=kind, updated_at=AT + 60, **fields)
+        for item in owed:
+            cards.put_owed(program, item['owed_id'], action_kind=item['action_kind'], text=item['text'],
+                           state=item['state'], owners=item['owners'], urgency=item['urgency'],
+                           source_ref=item.get('source_ref'), now=AT + 60)
+
+
+def typed_row(core=CORE):
+    """One typed Card row read back from CardsStore, the witness that a display or mirror changed no truth."""
+    from engine.prog.cards import CardsStore
+    from engine.store import Store
+    with Store.open() as engine:
+        return CardsStore.get_card(engine, core)
+
+
+def seed_report(ident='[ap:RPT001]', *, title='The design', state='writing', created_at=AT + 300, landed=False):
+    """Seed one typed report (and its landing) as this test's explicit committed fact; report_add only notifies."""
+    from engine.prog.reports import ReportsStore
+    from engine.store import Store
+    handle = f'[ap:{pc.core_of(ident)}]'
+    with Store.open() as engine:
+        reports = ReportsStore(engine, clock=lambda: created_at)
+        reports.open_report(handle, title=title, home_program=ROOT, trigger_kind='stop', state=state,
+                            now=created_at)
+        if landed:
+            reports.land_report(handle, artifact_path=f'/reports/{pc.core_of(ident)}.html', html_sha256='a' * 64,
+                                now=created_at + 60)
+
+
+def land_report(ident='[ap:RPT001]', *, title=None, now=AT + 900):
+    """Commit one typed landing as the HTML door does before it notifies the card mirror."""
+    from engine.prog.reports import ReportsStore
+    from engine.store import Store
+    handle = f'[ap:{pc.core_of(ident)}]'
+    with Store.open() as engine:
+        ReportsStore(engine).land_report(handle, artifact_path=f'/reports/{pc.core_of(ident)}.html',
+                                         html_sha256='b' * 64, title=title, now=now)
+
+
+def typed_reports(program=ROOT):
+    """The typed report rows as the test's witness that the card door never writes a second report authority."""
+    from engine.prog.reports import ReportsStore
+    from engine.store import Store
+    with Store.open() as engine:
+        return ReportsStore.list_reports(engine, home_program=program, limit=100)
+
+
+def typed_owed(program=ROOT):
+    """The typed Owed rows (with owners and state) as the test's witness for close/clear semantics."""
+    from engine.prog.cards import CardsStore
+    from engine.store import Store
+    with Store.open() as engine:
+        return CardsStore.list_owed(engine, program=program, limit=100)
+
+
 @pytest.mark.parametrize("root_note,problem", [
     ("", "missing program_interface"),
     (quick_note(), "missing program_interface"),
@@ -138,14 +210,22 @@ def done_rule_off(monkeypatch):
 
 @pytest.fixture(autouse=True)
 def migrated_prog_records(_private_engine_store):
-    """Every card read or write here needs W4-B's cutover gate: this test's own engine store, schema applied, marked
-    migrated. conftest's _private_engine_store already points OC_ENGINE_DIR at the test's folder and clears the live
-    store; depending on it makes that certain before this fixture opens anything."""
+    """Every card read or write here needs the typed cutover gates: this test's own engine store, all three schemas
+    applied (prog, prog_cards, prog_reports), and ``prog_cards_meta.migrated_at`` plus ProgRecords' migration stamped.
+    conftest's _private_engine_store already points OC_ENGINE_DIR at the test's folder and clears the live store;
+    depending on it makes that certain before this fixture opens anything."""
     from engine.prog import ProgRecords, ensure
+    from engine.prog.cards import CardsStore
+    from engine.prog.reports import ReportsStore
     from engine.store import Store
     with Store.open() as store:
         ensure(store)
+        CardsStore(store)
+        ReportsStore(store)
         ProgRecords(store).mark_migrated(at=AT - 1000)
+        with store.write("prog") as tx:
+            tx.execute("INSERT OR REPLACE INTO prog_cards_meta(key, value) VALUES ('migrated_at', ?)",
+                       (str(AT - 1000),))
     yield
 
 
@@ -187,22 +267,31 @@ def test_grammar_exact_and_round_trip():
     initial = parts()
     assert pc.render_note(initial) == ('**Purpose** · 2026-10-28 19:30 · forklift of Manager-Session-232\n\n'
                                        'A clear purpose.\n\n' + pc.FOOTER)
-    complete = parts(result='What landed.\n\nWhat it means.', owed=['Dan: try it.', 'Manager: bring it back.'])
+    complete = parts(result='What landed.\n\nWhat it means.',
+                     owed=[owed_item('O-TRY', 'try it.'),
+                           owed_item('O-BACK', 'bring it back.', owners=('manager',))])
     note = pc.render_note(complete)
     assert note.index('**Purpose**') < note.index('**Result**') < note.index('**Owed**')
     assert 'Conductor -001 · done' in note and '- Dan: try it.\n- Manager: bring it back.' in note
-    assert pc.parse_note(note) == complete
+    # Today's parser is the historical prose grammar: owner labels render one way and are never typed truth again.
+    parsed = pc.parse_note(note)
+    assert parsed['owed']['items'] == ['Dan: try it.', 'Manager: bring it back.']
+    assert {key: parsed[key] for key in ('purpose', 'progress', 'result', 'seal_request', 'reports')} == {
+        key: complete[key] for key in ('purpose', 'progress', 'result', 'seal_request', 'reports')}
     assert pc.parse_note('') == dict.fromkeys(pc.PARTS)
 
 
 def test_progress_round_trip_order_and_old_reader_safety(monkeypatch):
-    original = parts(result='What landed.', owed='Dan: try it.')
+    original = parts(result='What landed.', owed=[owed_item('O-TRY', 'try it.')])
     complete = pc.replace_parts(original, by='Conductor -001', at=AT + 180, progress='~40% · Leg 3 of 5')
     note = pc.render_note(complete)
     present = [key for key in pc.PARTS if complete.get(key)]
     assert [note.index(f'**{key.title()}**') for key in present] == sorted(
         note.index(f'**{key.title()}**') for key in present)
-    assert pc.parse_note(note) == complete
+    parsed = pc.parse_note(note)
+    assert parsed['owed']['items'] == ['Dan: try it.']  # the historical parser's one-way string form
+    assert {key: parsed[key] for key in ('purpose', 'progress', 'result', 'seal_request', 'reports')} == {
+        key: complete[key] for key in ('purpose', 'progress', 'result', 'seal_request', 'reports')}
     with monkeypatch.context() as old:
         old.setattr(pc, 'PARTS', ('purpose', 'result', 'owed'))
         old.setattr(pc, '_HEADER', re.compile(
@@ -211,16 +300,17 @@ def test_progress_round_trip_order_and_old_reader_safety(monkeypatch):
             r'^\*\*(Purpose|Result|Owed)\*\*(?:[ \t]*·[^\n]*)?$', re.M))
         folded = pc.parse_note(note)
     assert '**Progress**' in folded['purpose']['text'] and '~40%' in folded['purpose']['text']
-    assert folded['result'] == original['result'] and folded['owed'] == original['owed']
+    assert folded['result'] == original['result']
+    assert pc.render_note(folded).endswith('- Dan: try it.\n\n' + pc.FOOTER)
     facts = dict(live=True, quiet_since=None, sealed=False, mark=None)
-    assert pc.group(folded, **facts) == pc.group(original, **facts) == pc.group(complete, **facts)
+    assert pc.group(complete, **facts) == pc.group(original, **facts)
     running = parts()
     progressed = pc.replace_parts(running, by='C', at=AT, progress='two lines, both underway')
     assert pc.group(progressed, **facts) == pc.group(running, **facts)
 
 
 def test_progress_collapses_whitespace_and_preserves_other_parts():
-    original = parts(result='Landed', owed='Dan: inspect')
+    original = parts(result='Landed', owed=[owed_item('O-INSPECT', 'inspect')])
     updated = pc.replace_parts(original, by='C', at=AT + 120.25, progress='  ~40%\n \t·  Leg 3   of 5  ')
     assert updated['progress'] == {'text': '~40% · Leg 3 of 5', 'at': AT + 120.25, 'by': 'C'}
     for key in ('purpose', 'result', 'owed'):
@@ -353,31 +443,38 @@ def test_display_done_uses_the_existing_resume_boundary_without_mutating_parts(
 
 
 @pytest.mark.parametrize('legacy', [None, '~98%', '100% · done'])
-def test_old_done_display_load_and_all_never_rewrite_the_local_record(tmp_path, legacy):
+def test_old_done_display_load_and_all_never_rewrite_the_typed_record(tmp_path, legacy):
     cards = store(tmp_path)
-    raw = {**parts(result='Delivered.'), 'core': CORE,
-           'progress': None if legacy is None else {
-               'text': legacy, 'at': AT + 60 if legacy == '100% · done' else AT, 'by': 'Earlier Conductor'}}
-    cards._save(raw)
-    path = cards._path(CORE)
-    before, stamp = path.read_bytes(), path.stat().st_mtime_ns
-    expected = {'text': '100% · done — Delivered.', 'at': raw['result']['at'],
-                'by': raw['progress']['by'] if legacy == '100% · done' else raw['result']['by']}
+    seed_card(purpose_text='A clear purpose.', purpose_at=AT, purpose_by='forklift', purpose_rev=1,
+              purpose_why='initial', result_state='done', result_text='Delivered.', result_at=AT + 60,
+              result_by='Earlier Conductor',
+              progress_text=legacy, progress_at=None if legacy is None else AT + 60 if legacy == '100% · done' else AT,
+              progress_by='Earlier Conductor' if legacy is not None else None)
+    before = typed_row(CORE)
+    expected = {'text': '100% · done — Delivered.', 'at': before['result_at'],
+                'by': before['progress_by'] if legacy == '100% · done' else before['result_by']}
     assert cards.load(ROOT)['progress'] == expected
     assert cards.all([CORE])[CORE]['progress'] == expected
-    assert cards.load(ROOT, strict=True) == raw
-    assert path.read_bytes() == before and path.stat().st_mtime_ns == stamp
+    raw_progress = cards.load(ROOT, strict=True)['progress']
+    assert raw_progress == (None if legacy is None else {
+        'text': legacy, 'at': before['progress_at'], 'by': 'Earlier Conductor'})
+    assert typed_row(CORE) == before          # a derived display never writes typed truth
+    assert not cards._path(CORE).exists()     # ... nor publishes a mirror
 
 
 @pytest.mark.parametrize('legacy', ['~98%', '100% · done'])
 def test_derived_done_progress_does_not_leak_into_unrelated_writes_or_resume(tmp_path, legacy):
     raw = parts(result='Delivered.')
     raw['progress'] = {'text': legacy, 'at': AT + 60 if legacy == '100% · done' else AT, 'by': 'Earlier Conductor'}
-    wf, cards = Workflowy(existing=[record(note=pc.render_note(raw), modifiedAt=AT + 60)]), store(tmp_path)
+    seed_card(purpose_text='A clear purpose.', purpose_at=AT, purpose_by='forklift of Manager-Session-232',
+              purpose_rev=1, purpose_why='initial', result_state='done', result_text='Delivered.',
+              result_at=raw['result']['at'], result_by=raw['result']['by'],
+              progress_text=legacy, progress_at=raw['progress']['at'], progress_by=raw['progress']['by'])
+    wf, cards = Workflowy(), store(tmp_path)
     synced = run(cards.sync(wf, ROOT))
     assert synced['progress']['text'] == '100% · done — Delivered.'
     assert cards.load(ROOT, strict=True)['progress'] == raw['progress']
-    changed = run(cards.write(wf, ROOT, by='M', owed='Dan: inspect'))
+    changed = run(cards.write(wf, ROOT, by='M', owed=[owed_item('O-INSPECT', 'inspect')]))
     assert changed['progress']['text'] == '100% · done — Delivered.'
     assert pc.parse_note(wf.children[0]['note'])['progress'] == raw['progress']
     assert cards.load(ROOT, strict=True)['progress'] == raw['progress']
@@ -404,7 +501,8 @@ def test_progress_write_keeps_precision_and_unchanged_line_writes_nothing(tmp_pa
     wf = Workflowy()
     clock = [AT + 121.25]
     cards = store(tmp_path, clock=lambda: clock[0])
-    first = run(cards.write(wf, ROOT, by='M', purpose='First', owed='Dan: inspect'))
+    first = run(cards.write(wf, ROOT, by='M', purpose='First', owed=[owed_item('O-INSPECT', 'inspect')]))
+
     wf.root['note'] = quick_note('done')
     done = run(cards.write(wf, ROOT, by='C', result='Done'))
     clock[0] = wf.now = AT + 140.75
@@ -423,32 +521,32 @@ def test_progress_write_keeps_precision_and_unchanged_line_writes_nothing(tmp_pa
     assert not any(call[:2] in (('node', 'edit'), ('node', 'move'), ('node', 'export')) for call in wf.calls)
 
 
-def test_unchanged_progress_heals_an_old_projection_without_workflowy_writes(tmp_path):
+def test_unchanged_progress_writes_nothing_and_publishes_no_mirror(tmp_path):
     wf, cards = Workflowy(), store(tmp_path)
     run(cards.write(wf, ROOT, by='M', purpose='First'))
     current = run(cards.write(wf, ROOT, by='C', progress='~40%'))
-    old = deepcopy(current)
-    old.pop('progress')
-    old['purpose']['text'] += '\n\n**Progress** · 2026-10-28 19:32 · C\n\n~40%'
-    cards._save(old)
+    before = typed_row(CORE)
+    path = cards._path(CORE)
+    before_bytes, stamp = path.read_bytes(), path.stat().st_mtime_ns
     wf.calls.clear()
-    healed = run(cards.write(wf, ROOT, by='C', progress='~40%'))
-    assert healed['source'] == 'sync' and healed['progress']['text'] == '~40%'
-    assert healed['purpose']['text'] == 'First' and cards.load(ROOT) == healed
+    again = run(cards.write(wf, ROOT, by='C', progress='~40%'))
+    assert again == current
+    assert typed_row(CORE) == before
+    assert path.read_bytes() == before_bytes and path.stat().st_mtime_ns == stamp
     assert not any(call[:2] in (('node', 'edit'), ('node', 'move'), ('node', 'export')) for call in wf.calls)
 
 
-def test_progress_door_repairs_its_stamp_but_another_door_names_the_repair(tmp_path):
-    original = pc.replace_parts(parts(result='Landed'), by='C', at=AT, progress='~40%')
-    note = pc.render_note(original).replace('**Progress** · 2026-10-28 19:30 · C', '**Progress** · broken stamp')
-    wf, cards = Workflowy(existing=[record(note=note)]), store(tmp_path)
-    with pytest.raises(ValueError, match='replace it with oc.sh card --progress'):
-        run(cards.write(wf, ROOT, by='C', result='Still going', state='running'))
-    assert not any(call[:2] == ('node', 'edit') for call in wf.calls)
-    repaired = run(cards.write(wf, ROOT, by='C', progress='~40%'))
-    assert repaired['progress']['text'] == '~40%'
-    assert repaired['purpose']['text'] == original['purpose']['text']
-    assert repaired['result']['text'] == 'Landed'
+def test_a_damaged_mirror_stamp_is_repaired_from_typed_truth(tmp_path):
+    wf, cards = Workflowy(), store(tmp_path)
+    run(cards.write(wf, ROOT, by='M', purpose='First'))
+    run(cards.write(wf, ROOT, by='C', progress='~40%'))
+    wf.children[0]['note'] = wf.children[0]['note'].replace(
+        '**Progress** · 2026-10-28 19:32 · C', '**Progress** · broken stamp')
+    wf.calls.clear()
+    repaired = run(cards.write(wf, ROOT, by='C', result='Still going', state='running'))
+    assert repaired['progress']['text'] == '~40%' and repaired['result']['text'] == 'Still going'
+    assert pc.parse_note(wf.children[0]['note'])['progress']['text'] == '~40%'
+    assert any(call[:2] == ('node', 'edit') for call in wf.calls)
 
 
 @pytest.mark.parametrize('prefix', ['PROGRAM · ', '🔱 PROGRAM · ', '🐝 PROGRAM: ', '⚡ QUICK PROGRAM · '])
@@ -457,12 +555,14 @@ def test_card_title_strips_decorated_prefix_without_cropping(prefix):
 
 
 def test_existing_card_write_repairs_its_title_in_the_same_edit(tmp_path):
+    seed_card(purpose_text='A clear purpose.', purpose_at=AT, purpose_by='forklift', purpose_rev=1,
+              purpose_why='initial')
     wf = Workflowy(existing=[record()])
     wf.root['name'] = ROOT + ' 🔱 PROGRAM · Entire title — keep this tail #prog-root'
     card = run(store(tmp_path).write(wf, ROOT, by='Manager', owed='none'))
     edit = next(params for family, verb, params in wf.calls if (family, verb) == ('node', 'edit'))
     assert edit['name'] == '📇 Card · Entire title — keep this tail'
-    assert card['title'] == 'Entire title — keep this tail'
+    assert card['title'] is None          # no JSON title authority; the canonical Room display supplies one
 
 
 def test_halted_only_resume_uses_the_locked_current_result(tmp_path):
@@ -477,26 +577,29 @@ def test_halted_only_resume_uses_the_locked_current_result(tmp_path):
 
 
 def test_purpose_revision_preserves_other_parts_and_reason():
-    original = parts(result='Landed', owed='Dan: inspect')
+    original = parts(result='Landed', owed=[owed_item('O-INSPECT', 'inspect')])
     revised = pc.replace_parts(original, purpose='New direction.', by='Conductor -002', at=AT + 120, why='discovery')
     assert original['purpose']['rev'] == 1
     assert revised['purpose']['rev'] == 2
     assert revised['result'] == original['result'] and revised['owed'] == original['owed']
     assert 'rev 2 · discovery' in pc.render_note(revised)
     parsed = pc.parse_note(pc.render_note(revised))
-    replaced = pc.replace_parts(parsed, result='Second result', state='done', by='Conductor -002', at=AT + 180)
+    replaced = pc.replace_parts(parsed, result='Second result', state='done', by='Conductor -002', at=AT + 180,
+                                owed=revised['owed']['items'])
     assert replaced['purpose'] == revised['purpose']
     assert 'rev 2 · discovery' in pc.render_note(replaced)
 
 
 def test_halt_prefills_owed_and_done_retains_seeded_owed():
+    prefill = owed_item('halt-question', 'answer — Which route?', action_kind='decision')
     halted = pc.replace_parts(parts(), result='Decision needed.', by='Conductor -001', at=AT,
                              state_seen={'value': 'halted', 'question': 'Which route?'})
     assert halted['result']['state'] == 'halted'
-    assert halted['owed']['items'] == ['Dan: answer — Which route?']
-    explicit = pc.replace_parts(parts(), result='Waiting', owed='Manager: obtain the file', by='C', at=AT,
-                               state_seen={'value': 'halted', 'question': 'Which route?'})
-    assert explicit['owed']['items'] == ['Manager: obtain the file']
+    assert halted['owed']['items'] == [prefill]
+    explicit = pc.replace_parts(parts(), result='Waiting', owed=[owed_item('O-FILE', 'obtain the file',
+                                                                          owners=('manager',))],
+                                by='C', at=AT, state_seen={'value': 'halted', 'question': 'Which route?'})
+    assert explicit['owed']['items'] == [owed_item('O-FILE', 'obtain the file', owners=('manager',))]
     done = pc.replace_parts(halted, result='Done', state='done', by='C', at=AT)
     assert done['owed'] == halted['owed']
     cleared = pc.replace_parts(done, owed='none', by='Manager', at=AT)
@@ -516,9 +619,11 @@ def test_explicit_running_is_progress_and_inferred_running_still_refuses():
     assert progress['owed']['items'] == []
     note = pc.render_note(progress).replace(' · running', ' · Running')
     assert '· Running' in note and pc.parse_note(note)['result']['state'] == 'running'
-    kept = pc.replace_parts(parts(result='Ask', state='halted', owed='Dan: answer — Which?'),
+    kept = pc.replace_parts(parts(result='Ask', state='halted',
+                                  owed=[owed_item('O-ANSWER', 'answer — Which?', action_kind='decision')]),
                             result='Quota recovered.', state='running', by='C', at=AT + 180)
-    assert kept['result']['state'] == 'running' and kept['owed']['items'] == ['Dan: answer — Which?']
+    assert kept['result']['state'] == 'running'
+    assert kept['owed']['items'] == [owed_item('O-ANSWER', 'answer — Which?', action_kind='decision')]
     cleared = pc.replace_parts(kept, result='Quota recovered.', state='running', owed='none', by='C', at=AT + 181)
     assert cleared['owed']['items'] == []
     overridden = pc.replace_parts(parts(), result='Still going.', state='running', by='C', at=AT,
@@ -531,7 +636,7 @@ def test_explicit_running_is_progress_and_inferred_running_still_refuses():
 @pytest.mark.parametrize('key', ['purpose', 'progress', 'result', 'owed'])
 def test_limits_per_part(key, capsys):
     def change(n):
-        value = 'Dan: ' + 'x' * (n - 5) if key == 'owed' else 'x' * n
+        value = ([owed_item('O-LONG', 'x' * (n - 5))] if key == 'owed' else 'x' * n)
         return pc.replace_parts(parts(), by='C', at=AT, state='done', **{key: value})
     change(700)
     assert capsys.readouterr().err == ''
@@ -602,8 +707,10 @@ def test_current_running_result_is_progress_not_a_stop(live):
     assert pc.group(card, **{**kwargs, 'quiet_since': None}) == ('running', 'running')
     assert pc.group(card_for_group(), **kwargs)[0] == 'forgettable'
     assert pc.group(card_for_group(**parts(result='Ask', state='halted')), **kwargs) == ('needs_you', 'halted')
-    owed = card_for_group(**parts(result='Still going.', state='running', owed='Dan: review'))
+    owed = card_for_group(**parts(result='Still going.', state='running',
+                                  owed=[owed_item('O-REVIEW', 'review', action_kind='review')]))
     assert pc.group(owed, **kwargs) == ('needs_you', 'owed')
+
     assert pc.group(card, **{**kwargs, 'mark': 'keep'}) == ('needs_you', 'kept')
     assert pc.group(card, **{**kwargs, 'sealed': True}) == ('forgettable', 'sealed completed')
     superseded = card_for_group(**parts(result='Still going.', state='running'), resumed_at=AT + 61)
@@ -616,7 +723,10 @@ def test_group_precedence_seal_owed_keep_question_and_no_card():
     assert pc.group(None, **{**kwargs, 'sealed': False, 'mark': None}) == ('unjudged', 'no card')
     assert pc.group(None, **kwargs) == ('needs_you', 'kept')
     assert pc.group(None, **{**kwargs, 'mark': None}) == ('forgettable', 'sealed completed')
-    assert pc.group(card_for_group(**parts(result='Done', owed='Dan: review')), **kwargs) == ('needs_you', 'owed')
+    assert pc.group(card_for_group(**parts(result='Done',
+                                           owed=[owed_item('O-REVIEW', 'review', action_kind='review')])),
+                    **kwargs) == ('needs_you', 'owed')
+
     assert pc.group(card_for_group(), **kwargs) == ('needs_you', 'kept')
     halt = card_for_group(**parts(result='Ask', state='halted'),
                           state_seen={'value': 'halted', 'question': 'Which?', 'at': AT})
@@ -624,6 +734,17 @@ def test_group_precedence_seal_owed_keep_question_and_no_card():
     # A completed seal cannot beat halt/Owed/Keep; it can finish a card lacking
     # the older legacy Owed part once those explicit claims have been checked.
     assert pc.group(card_for_group(owed=None), **{**kwargs, 'mark': None}) == ('forgettable', 'sealed completed')
+
+
+def test_manager_only_owed_never_reaches_needs_you_but_joint_ownership_does():
+    running = card_for_group(**parts(result='Still going.', state='running'))
+    facts = {'live': True, 'quiet_since': None, 'sealed': False, 'mark': None}
+    manager = {**running, 'owed': {'items': [owed_item('O-M', 'mgr', owners=('manager',))],
+                                   'at': AT, 'by': 'M'}}
+    joint = {**running, 'owed': {'items': [owed_item('O-J', 'joint', owners=('dan', 'manager'))],
+                                 'at': AT, 'by': 'M'}}
+    assert pc.group(manager, **facts) == ('running', 'running')
+    assert pc.group(joint, **facts) == ('needs_you', 'owed')
 
 
 @pytest.mark.parametrize('age,expected', [(0, 'running'), (599, 'running'), (600, 'needs_you'), (601, 'needs_you')])
@@ -650,9 +771,14 @@ def test_a_completed_seal_ends_the_liveness_questions_but_never_hides_an_obligat
         assert pc.group(superseded, **quiet, sealed='completed') == ('forgettable', 'sealed completed')
         assert pc.group(card_for_group(result=None), live=True, quiet_since=None, mark=None,
                         sealed='completed') == ('forgettable', 'sealed completed')
-        for owed in ('Manager: seal the program', 'Dan: review'):
+        # Only open typed Owed rows naming Dan are Dan's obligation: joint ownership counts, Manager-only does not.
+        for owed, expected in (([owed_item('O-DAN', 'review', action_kind='review')], ('needs_you', 'owed')),
+                               ([owed_item('O-JOINT', 'review', owners=('dan', 'manager'),
+                                           action_kind='review')], ('needs_you', 'owed')),
+                               ([owed_item('O-MGR', 'seal the program', owners=('manager',))],
+                                ('forgettable', 'sealed completed'))):
             card = card_for_group(**parts(result='Done', owed=owed), resumed_at=AT + 61)
-            assert pc.group(card, **quiet, sealed='completed') == ('needs_you', 'owed')
+            assert pc.group(card, **quiet, sealed='completed') == expected
         halt = card_for_group(**parts(result='Ask', state='halted'),
                               state_seen={'value': 'halted', 'question': 'Which?', 'at': AT})
         assert pc.group(halt, **quiet, sealed='completed') == ('needs_you', 'halted · Which?')
@@ -674,7 +800,10 @@ def test_the_seal_part_is_the_cards_typed_seal_request_never_an_owed_line():
     assert back['owed']['items'] == [] and back['result']['text'] == 'Done'
     withdrawn = pc.replace_parts(back, by='Manager', at=AT + 180, seal_request='none')
     assert withdrawn['seal_request'] is None and '**Seal**' not in pc.render_note(withdrawn)
-    assert pc.render_note(pc.replace_parts(back, by='M', at=AT + 180, owed='Dan: review')).count('**Seal**') == 1
+    assert pc.render_note(pc.replace_parts(back, by='M', at=AT + 180,
+                                           owed=[owed_item('O-REVIEW', 'review', action_kind='review')])).count(
+        '**Seal**') == 1
+
     damaged = note.replace(' · requested', '')
     with pytest.raises(ValueError, match='--seal-request'):
         pc.parse_note(damaged)
@@ -702,7 +831,9 @@ def test_a_typed_seal_request_reads_done_seal_requested_until_a_seal_fulfils_it(
     assert reopened['sealed'] is None and pc.group(card, **kwargs, sealed=reopened)[1] == 'done; nothing owed'
     assert pc.group(card, **kwargs, sealed=None) == ('forgettable', 'done; nothing owed')       # a bare outcome
     pending = rules.lifecycle(None, request=request)
-    assert pc.group(asking(result='Done', owed='Dan: review'), **kwargs, sealed=pending) == ('needs_you', 'owed')
+    assert pc.group(asking(result='Done', owed=[owed_item('O-REVIEW', 'review', action_kind='review')]),
+                    **kwargs, sealed=pending) == ('needs_you', 'owed')
+
     assert pc.group(card, **{**kwargs, 'mark': 'keep'}, sealed=pending) == ('needs_you', 'kept')
     assert pc.group(asking(result='Ask', state='halted'), **kwargs, sealed=pending) == ('needs_you', 'halted')
     resumed = {**card, 'resumed_at': AT + 200}
@@ -718,25 +849,30 @@ def test_quick_done_without_result_and_full_promotion():
     assert pc.group(card_for_group(resumed_at=AT + 60), **kwargs)[0] == 'forgettable'  # equal isn't older
     assert pc.group(done, **{**kwargs, 'mark': 'keep'}) == ('needs_you', 'kept')
     assert pc.group(done, **{**kwargs, 'sealed': True}) == ('forgettable', 'sealed completed')
-    assert pc.group({**done, 'owed': {'items': ['Dan: review'], 'at': AT, 'by': 'M'}}, **kwargs) == ('needs_you', 'owed')
+    assert pc.group({**done, 'owed': {'items': [owed_item('O-REVIEW', 'review', action_kind='review')],
+                                      'at': AT, 'by': 'M'}}, **kwargs) == ('needs_you', 'owed')
 
 
-def test_birth_creates_plain_tagged_top_card_and_exact_local_schema(tmp_path):
+def test_birth_creates_plain_tagged_top_card_and_exact_typed_schema(tmp_path):
     wf = Workflowy(existing=[{'id': 'job', 'name': 'Job', 'note': 'unchanged'}])
     cards = store(tmp_path)
     result = run(cards.write(wf, ROOT, by='forklift', purpose='For Dan.'))
     assert wf.children[0]['id'] == CARD and wf.children[1]['note'] == 'unchanged'
     assert wf.children[0]['name'] == '[ap:CARD01] 📇 Card · Title: long — not cropped #prog-card'
     assert result == cards.load(ROOT)
-    assert result['root'] == ROOT and result['kind'] == 'quick'
-    assert result['progress'] is result['result'] is result['reports'] is result['owed'] is None
+    assert result['root'] == ROOT and result['kind'] == 'quick' and result['card'] == '[ap:CARD01]'
+    assert result['title'] is None and result['source'] == 'room'
+    assert result['progress'] is result['result'] is result['reports'] is None
+    assert result['owed'] == {'items': [], 'at': AT + 120, 'by': None}
     assert result['seal_request'] is None
-    assert result['state_seen'] == {'value': 'running', 'question': None, 'at': AT + 60}
-    assert result['workflowy_modified'] == wf.now and result['source'] == 'write'
-    assert set(result) == {'schemaVersion', 'core', 'root', 'card', 'title', 'kind', 'purpose', 'progress', 'result',
-                           'seal_request', 'reports', 'owed', 'state_seen', 'workflowy_modified',
-                           'written_at', 'source'}
-    assert set(result['purpose']) == {'text', 'at', 'by', 'rev'}
+    assert result['state_seen'] is None and result['workflowy_modified'] is None
+    assert result['written_at'] == result['updated_at'] == AT + 120 and result['version'] >= 1
+    assert {'program', 'card_ap', 'kind', 'purpose_text', 'purpose_rev', 'purpose_why', 'purpose_at', 'purpose_by',
+            'progress_text', 'progress_at', 'progress_by', 'result_state', 'result_text', 'result_report_ap',
+            'result_no_report_reason', 'result_at', 'result_by', 'seal_request_why', 'seal_request_at',
+            'seal_request_by', 'last_rendered_sha256', 'updated_at', 'version'} <= set(result)
+    assert set(result['purpose']) == {'text', 'at', 'by', 'rev', 'why'}
+    assert result['purpose']['why'] == 'initial' and result['purpose']['rev'] == 1
     assert stat.S_IMODE(cards.lock_dir.stat().st_mode) == 0o700
     for path in cards.folder.iterdir():
         assert stat.S_IMODE(path.stat().st_mode) == 0o600
@@ -751,17 +887,18 @@ def test_birth_before_root_note_written_can_supply_quick_kind(tmp_path):
     assert result['kind'] == 'quick' and result['state_seen'] is None
 
 
-def test_repeat_writes_reuse_card_and_live_read_preserves_hand_edit(tmp_path):
+def test_repeat_writes_reuse_card_and_never_hydrate_a_hand_edited_mirror(tmp_path):
     wf, cards = Workflowy(), store(tmp_path)
     run(cards.write(wf, ROOT, by='forklift', purpose='First'))
     wf.root['note'] = quick_note('done')
     wf.before_read = lambda wf: wf.children[0].update(note=wf.children[0]['note'].replace('First', 'Dan changed this'))
     final = run(cards.write(wf, UUID, by='Conductor', result='Done'))
-    assert final['purpose']['text'] == 'Dan changed this'
+    assert final['purpose']['text'] == 'First'          # a mirror edit is display only, never typed truth
+    assert 'Dan changed this' not in wf.children[0]['note']
     assert final['result']['state'] == 'done' and final['owed']['items'] == []
     assert len(wf.children) == 1
     assert sum((c[0], c[1]) == ('anchor', 'point.capture') for c in wf.calls) == 1
-    assert any((c[0], c[1]) == ('live', 'read') for c in wf.calls)
+    assert any((c[0], c[1]) == ('live', 'read') for c in wf.calls)  # the live edit basis, never card truth
 
 
 @pytest.mark.parametrize('damaged', [
@@ -769,32 +906,36 @@ def test_repeat_writes_reuse_card_and_live_read_preserves_hand_edit(tmp_path):
     '**Result** · 2026-10-28 19:31 · Conductor · pending',
     '**Result** · 28 Oct 19:31 · Conductor · done',
 ])
-def test_door_repairs_a_damaged_result_stamp_without_losing_other_parts(tmp_path, damaged):
-    original = parts(result='Old', owed='Dan: try it')
+def test_door_rewrites_a_damaged_result_stamp_from_typed_truth(tmp_path, damaged):
+    owed = [owed_item('O-TRY', 'try it.')]
+    seed_card(purpose_text='A clear purpose.', purpose_at=AT, purpose_by='forklift of Manager-Session-232',
+              purpose_rev=1, purpose_why='initial', owed=owed)
+    original = parts(result='Old', owed=owed)
     note = pc.render_note(original).replace('**Result** · 2026-10-28 19:31 · Conductor -001 · done', damaged)
     wf, cards = Workflowy(existing=[record(note=note)]), store(tmp_path)
     wf.root['note'] = quick_note('done')
     fixed = run(cards.write(wf, ROOT, by='C', result='Repaired'))
     assert fixed['purpose']['text'] == original['purpose']['text']
-    assert fixed['owed']['items'] == original['owed']['items']
+    assert [(i['owed_id'], i['text'], i['owners']) for i in fixed['owed']['items']] == [('O-TRY', 'try it.', ['dan'])]
     assert fixed['result']['text'] == 'Repaired' and fixed['result']['state'] == 'done'
     assert pc.parse_note(wf.children[0]['note'])['result']['text'] == 'Repaired'
 
 
-def test_door_repairs_a_damaged_purpose_stamp_with_last_local_revision(tmp_path):
+def test_door_rewrites_a_damaged_purpose_stamp_from_typed_revision(tmp_path):
     wf, cards = Workflowy(), store(tmp_path)
     run(cards.write(wf, ROOT, by='M', purpose='First'))
     run(cards.write(wf, ROOT, by='M', purpose='Second'))
     wf.children[0]['note'] = wf.children[0]['note'].replace('2026-10-28 19:32', '28 Oct 19:32')
     fixed = run(cards.write(wf, ROOT, by='C', purpose='Repaired', why='discovery'))
     assert fixed['purpose']['rev'] == 3 and fixed['purpose']['text'] == 'Repaired'
+    assert fixed['purpose']['why'] == 'discovery'
 
 
-def test_purpose_revision_then_result_keeps_reason_out_of_json(tmp_path):
+def test_purpose_revision_then_result_keeps_reason_in_typed_truth(tmp_path):
     wf, cards = Workflowy(), store(tmp_path)
     run(cards.write(wf, ROOT, by='forklift', purpose='First'))
     revised = run(cards.write(wf, ROOT, by='Conductor', purpose='Steered', why='steered'))
-    assert revised['purpose']['rev'] == 2 and 'why' not in revised['purpose']
+    assert revised['purpose']['rev'] == 2 and revised['purpose']['why'] == 'steered'
     wf.root['note'] = quick_note('done')
     run(cards.write(wf, ROOT, by='Conductor', result='Done'))
     assert 'rev 2 · steered' in wf.children[0]['note']
@@ -804,7 +945,8 @@ def test_replacing_one_part_retains_other_parts_precise_times(tmp_path):
     wf = Workflowy()
     clock = [AT + 121.25]
     cards = store(tmp_path, clock=lambda: clock[0])
-    first = run(cards.write(wf, ROOT, by='M', purpose='First', owed='Dan: review'))
+    first = run(cards.write(wf, ROOT, by='M', purpose='First',
+                            owed=[owed_item('O-REVIEW', 'review', action_kind='review')]))
     wf.root['note'] = quick_note('done')
     cards.resume(ROOT, at=AT + 120.5)
     done = run(cards.write(wf, ROOT, by='C', result='Done'))
@@ -814,6 +956,23 @@ def test_replacing_one_part_retains_other_parts_precise_times(tmp_path):
     assert revised['result'] == done['result']  # not rounded to 19:32:00, before resume
     assert revised['purpose']['at'] == AT + 140
     assert pc.group(revised, live=True, quiet_since=None, sealed=False, mark=None)[0] == 'forgettable'
+
+
+def test_write_explicitly_closes_named_owed_rows_and_omission_preserves_them(tmp_path):
+    wf, cards = Workflowy(), store(tmp_path)
+    run(cards.write(wf, ROOT, by='M', purpose='Why', owed=[
+        owed_item('O-A', 'answer A', action_kind='decision'),
+        owed_item('O-B', 'review B', action_kind='review')]))
+    assert {i['owed_id']: i['state'] for i in typed_owed()} == {'O-A': 'open', 'O-B': 'open'}
+    run(cards.write(wf, ROOT, by='M', progress='~10%'))          # omission: no obligation closes
+    assert {i['owed_id']: i['state'] for i in typed_owed()} == {'O-A': 'open', 'O-B': 'open'}
+    closed = run(cards.write(wf, ROOT, by='M', owed_close=['O-A']))
+    assert {i['owed_id']: i['state'] for i in typed_owed()} == {'O-A': 'done', 'O-B': 'open'}
+    assert [(i['owed_id'], i['state']) for i in closed['owed']['items']] == [('O-A', 'done'), ('O-B', 'open')]
+    assert 'answer A' not in pc.render_note(closed) and '- Dan: review B' in pc.render_note(closed)
+    cleared = run(cards.write(wf, ROOT, by='M', owed='none'))    # explicit clear withdraws what is still open
+    assert {i['owed_id']: i['state'] for i in typed_owed()} == {'O-A': 'done', 'O-B': 'withdrawn'}
+    assert '\n\nnone\n\n' + pc.FOOTER in pc.render_note(cleared)
 
 
 def test_parallel_async_writers_serialize_create_and_merge_parts(tmp_path):
@@ -834,13 +993,18 @@ def test_parallel_async_writers_serialize_create_and_merge_parts(tmp_path):
 
 
 @pytest.mark.parametrize('failure', [('anchor', 'point.capture'), ('node', 'move'), ('node', 'edit'), ('node', 'export')])
-def test_workflowy_failure_never_publishes_new_local_text(tmp_path, failure):
+def test_a_mirror_failure_leaves_committed_typed_truth_intact(tmp_path, failure):
     wf, cards = Workflowy(), store(tmp_path)
     if failure == ('anchor', 'point.capture'):
         wf.fail = failure
         with pytest.raises(RuntimeError):
-            run(cards.write(wf, ROOT, by='M', purpose='Never cached'))
-        assert cards.load(ROOT) is None
+            run(cards.write(wf, ROOT, by='M', purpose='Committed, never captured'))
+        assert cards.load(ROOT)['purpose']['text'] == 'Committed, never captured'   # typed truth, before any mirror
+        assert not cards._path(CORE).exists()
+        wf.fail = None
+        retried = run(cards.write(wf, ROOT, by='M', purpose='Committed, never captured'))
+        assert retried['purpose']['text'] == 'Committed, never captured'
+        assert sum('#prog-card' in c['name'] for c in wf.children) == 1
     else:
         run(cards.write(wf, ROOT, by='M', purpose='Original'))
         if failure == ('node', 'move'):
@@ -848,19 +1012,27 @@ def test_workflowy_failure_never_publishes_new_local_text(tmp_path, failure):
         before = cards._path(CORE).read_bytes()
         wf.fail = failure
         with pytest.raises(RuntimeError):
-            run(cards.write(wf, ROOT, by='M', purpose='Not cached'))
-        assert cards._path(CORE).read_bytes() == before
+            run(cards.write(wf, ROOT, by='M', purpose='Not mirrored'))
+        assert cards.load(ROOT)['purpose']['text'] == 'Not mirrored'   # the committed mutation survives
+        assert cards._path(CORE).read_bytes() == before                # the one-way mirror was not republished
+        wf.fail = None
+        retried = run(cards.write(wf, ROOT, by='M', purpose='Not mirrored'))
+        assert retried['purpose']['text'] == 'Not mirrored'
+        assert sum('#prog-card' in c['name'] for c in wf.children) == 1
 
 
-def test_crash_after_workflowy_before_local_is_healed_without_duplicate(tmp_path):
+def test_crash_publishing_the_mirror_leaves_committed_truth_and_retries_without_duplicate(tmp_path):
     wf, cards = Workflowy(), store(tmp_path)
     with patch.object(cards, '_save', side_effect=OSError('disk')):
         with pytest.raises(OSError):
-            run(cards.write(wf, ROOT, by='M', purpose='Committed to Workflowy'))
-    assert cards.load(ROOT) is None and len(wf.children) == 1
+            run(cards.write(wf, ROOT, by='M', purpose='Committed to typed truth'))
+    assert cards.load(ROOT)['purpose']['text'] == 'Committed to typed truth'
+    assert sum('#prog-card' in c['name'] for c in wf.children) == 1 and not cards._path(CORE).exists()
     healed = run(cards.sync(wf, ROOT))
-    assert healed['purpose']['text'] == 'Committed to Workflowy'
-    assert healed['source'] == 'sync' and len(wf.children) == 1
+    assert healed['purpose']['text'] == 'Committed to typed truth'
+    retried = run(cards.write(wf, ROOT, by='M', purpose='Committed to typed truth'))
+    assert retried['purpose']['text'] == 'Committed to typed truth'
+    assert sum('#prog-card' in c['name'] for c in wf.children) == 1
 
 
 def test_length_refusal_before_any_write_and_one_warning(tmp_path, capsys):
@@ -876,7 +1048,7 @@ def test_length_refusal_before_any_write_and_one_warning(tmp_path, capsys):
     assert 'UserWarning' not in err and 'program_cards.py' not in err
 
 
-def test_sync_newer_equal_and_older_and_precision_resume(tmp_path):
+def test_sync_returns_typed_truth_and_never_hydrates_a_hand_edited_mirror(tmp_path):
     wf = Workflowy()
     cards = store(tmp_path, clock=lambda: AT + 121.25)
     run(cards.write(wf, ROOT, by='M', purpose='Original'))
@@ -885,41 +1057,42 @@ def test_sync_newer_equal_and_older_and_precision_resume(tmp_path):
     resumed = cards.resume(ROOT, at=AT + 120.5)
     assert pc.group(resumed, live=True, quiet_since=None, sealed=False, mark=None)[0] == 'forgettable'
     wf.children[0]['note'] = wf.children[0]['note'].replace('Original', 'Hand edit')
+    wf.calls.clear()
     fresh = run(cards.sync(wf, ROOT, source='fresh'))
-    assert fresh['purpose']['text'] == 'Hand edit' and fresh['source'] == 'fresh'
+    assert fresh == cards.load(ROOT) and fresh['source'] == 'room'
+    assert fresh['purpose']['text'] == 'Original'
+    assert 'Hand edit' in wf.children[0]['note']           # read-only sync leaves the hand-edited mirror untouched
     assert fresh['result']['at'] == AT + 121.25 and fresh['resumed_at'] == AT + 120.5
-    assert cards.load(ROOT) == fresh
-    wf.children[0].update(note=wf.children[0]['note'].replace('Hand edit', 'Old data'), modifiedAt=AT - 1)
+    assert wf.calls == []                                   # sync reads typed truth: no Workflowy call at all
+    wf.children[0].update(note=wf.children[0]['note'].replace('Original', 'Newer data'), modifiedAt=AT + 500)
     assert run(cards.sync(wf, ROOT)) == fresh
-    wf.children[0].update(note=wf.children[0]['note'].replace('Old data', 'Newer data'), modifiedAt=AT + 500)
-    assert run(cards.sync(wf, ROOT))['purpose']['text'] == 'Newer data'
+    run(cards.write(wf, ROOT, by='M', purpose='Original'))  # the next door rewrites the mirror from typed truth
+    assert 'Hand edit' not in wf.children[0]['note']
 
 
-def test_sync_state_seen_and_promotion_even_if_card_not_modified(tmp_path):
+def test_room_kind_promotion_is_typed_truth_not_a_note_fence(tmp_path):
     wf, cards = Workflowy(), store(tmp_path)
     run(cards.write(wf, ROOT, by='M', purpose='Original'))
-    wf.root['note'] = quick_note('done')
-    seen = run(cards.sync(wf, ROOT))
-    assert pc.group(seen, live=True, quiet_since=None, sealed=False, mark=None)[0] == 'unjudged'
+    assert run(cards.sync(wf, ROOT))['state_seen'] is None
     wf.root['note'] = 'Full procedure, root note replaced'
     wf._state_room.kind = 'full'                  # the promotion is Room's fact now, never the note's
-    promoted = run(cards.sync(wf, ROOT))
+    promoted = run(cards.write(wf, ROOT, by='M'))
     assert promoted['kind'] == 'full' and promoted['state_seen'] is None
-    assert promoted['card'] == CARD and len(wf.children) == 1
+    assert promoted['card'] == '[ap:CARD01]' and sum('#prog-card' in c['name'] for c in wf.children) == 1
+    assert run(cards.sync(wf, ROOT))['kind'] == 'full'
 
 
 @pytest.mark.parametrize('updated', ['"2026-10-28 19:30:50.125"', '2026-10-28T23:30:50.125Z'])
-def test_synced_quick_done_accepts_seconds_iso_and_yaml_datetime(tmp_path, updated):
-    wf, cards = Workflowy(), store(tmp_path)
-    run(cards.write(wf, ROOT, by='M', purpose='First'))
-    cards.resume(ROOT, at=AT + 30.5)
+def test_quick_state_accepts_seconds_iso_and_yaml_datetime(updated):
+    wf = Workflowy()
     wf.root['note'] = quick_note('done').replace('"2026-10-28 19:31"', updated)
-    seen = run(cards.sync(wf, ROOT))
-    assert seen['state_seen']['at'] == AT + 50.125
-    assert pc.group(seen, live=True, quiet_since=None, sealed=False, mark=None) == ('unjudged', 'done without a Result')
+    kind, state = pc._state(wf.root, room=wf._state_room)
+    assert kind == 'quick' and state['at'] == AT + 50.125
+    card = {**parts(), 'kind': 'quick', 'result': None, 'state_seen': state}
+    assert pc.group(card, live=True, quiet_since=None, sealed=False, mark=None) == ('unjudged', 'done without a Result')
 
 
-def test_same_minute_resume_then_crashed_result_write_heals_current_verdict(tmp_path):
+def test_same_minute_resume_then_a_mirror_crash_leaves_the_current_verdict(tmp_path):
     wf = Workflowy()
     clock = [AT + 121.25]
     cards = store(tmp_path, clock=lambda: clock[0])
@@ -931,7 +1104,7 @@ def test_same_minute_resume_then_crashed_result_write_heals_current_verdict(tmp_
     with patch.object(cards, '_save', side_effect=OSError('crashed before projection')):
         with pytest.raises(OSError):
             run(cards.write(wf, ROOT, by='C', result='New result'))
-    healed = run(cards.sync(wf, ROOT, source='fresh'))
+    healed = cards.load(ROOT, strict=True)
     assert healed['result']['at'] == AT + 140
     assert healed['result']['text'] == 'New result'
     assert pc.group(healed, live=True, quiet_since=None, sealed=False, mark=None)[0] == 'forgettable'
@@ -950,25 +1123,26 @@ def test_resume_no_workflowy_calls_retains_provenance_and_no_card_is_noop(tmp_pa
     assert cards.resume(ROOT, at=AT + 500)['resumed_at'] == AT + 1000
 
 
-def test_completed_card_found_and_missing_card_never_created_by_sync(tmp_path):
+def test_completed_card_is_edited_and_no_typed_card_is_never_recovered_from_the_mirror(tmp_path):
     wf = Workflowy(existing=[record(completedAt=AT)])
     cards = store(tmp_path)
+    assert cards.load(ROOT) is None and cards.all() == {}       # a Workflowy card is a mirror, not truth
     run(cards.write(wf, ROOT, by='M', purpose='Revision'))
-    assert len(wf.children) == 1
+    assert sum('#prog-card' in c['name'] for c in wf.children) == 1
     assert not any(c[:2] == ('anchor', 'point.capture') for c in wf.calls)
     empty = Workflowy()
-    assert run(cards.sync(empty, ROOT)) is not None  # last local card stays available
+    assert run(cards.sync(empty, ROOT)) is not None  # the typed card stays available without a Workflowy read
     assert empty.children == []
-    assert run(store(tmp_path / 'empty').sync(empty, ROOT)) is None
+    assert run(store(tmp_path / 'empty').sync(empty, OTHER)) is None
 
 
-def test_file_cache_is_copying_atomic_and_observes_other_instances(tmp_path):
+def test_typed_reads_are_copying_and_other_instances_observe_them(tmp_path):
     cards, wf = store(tmp_path), Workflowy()
-    run(cards.write(wf, ROOT, by='M', purpose='Original'))
+    run(cards.write(wf, ROOT, by='M', purpose='Original', owed=[owed_item('O-INSPECT', 'inspect')]))
     copied = cards.load(ROOT)
     copied['purpose']['text'] = 'Not persisted'
-    with patch.object(Path, 'read_text', side_effect=AssertionError('reread unchanged')):
-        assert cards.load(CORE)['purpose']['text'] == 'Original'
+    copied['owed']['items'][0]['text'] = 'Not persisted'
+    assert cards.load(CORE)['purpose']['text'] == 'Original'
     other = store(tmp_path)
     other.resume(CORE, at=AT + 1000)
     assert cards.load(ROOT)['resumed_at'] == AT + 1000
@@ -976,10 +1150,11 @@ def test_file_cache_is_copying_atomic_and_observes_other_instances(tmp_path):
     assert cards.all([ROOT, 'DEF456']) == {CORE: cards.load(ROOT)}
     path = cards._path(CORE)
     original = path.read_bytes()
-    with patch('program_cards.os.replace', side_effect=OSError('injected')):
+    with patch('program_cards.mark_files.publish', side_effect=OSError('injected')):
         with pytest.raises(OSError):
             run(cards.write(wf, ROOT, by='M', progress='~50%'))
-    assert path.read_bytes() == original and not [p for p in cards.folder.iterdir() if p.name.startswith('.')]
+    assert typed_row(CORE)['progress_text'] == '~50%'   # committed before the failed one-way mirror
+    assert path.read_bytes() == original                # the disposable mirror stays as it was
     # a local write needs no cache publish at all: the record lives in prog_records
     resumed = cards.resume(CORE, at=AT + 2000)
     assert resumed['resumed_at'] == AT + 2000 and path.read_bytes() == original
@@ -991,8 +1166,7 @@ def test_program_lock_shared_with_another_process_and_survives_replace(tmp_path)
     run(cards.write(wf, ROOT, by='M', purpose='Original'))
     fd = cards._lock_fd(CORE)
     fcntl.flock(fd, fcntl.LOCK_EX)
-    # Replacing JSON cannot replace/release its independent lock inode.
-    cards._save(cards.load(CORE))
+    # The typed record and its lock inode are independent of the disposable JSON mirror.
     child = '''
 import fcntl, sys
 sys.path.insert(0, sys.argv[1])
@@ -1029,9 +1203,6 @@ def test_settings_path_and_bad_files(tmp_path, monkeypatch):
     cards = pc.ProgramCards()
     assert cards.folder == tmp_path / 'custom' / 'app-marks' / 'program-cards'
     assert cards.load(ROOT) is None and cards.all() == {}
-    cards.folder.mkdir(parents=True)
-    cards._path(CORE).write_text('not JSON')
-    assert cards.load(ROOT) is None
     for bad in ('../../escape', 'program:ABC123', 'abc123'):
         with pytest.raises(ValueError):
             cards.load(bad)
@@ -1061,96 +1232,61 @@ def test_c2_fchmod_failure_on_data_save_is_tolerated(tmp_path, monkeypatch):
     assert run(cards.write(Workflowy(), ROOT, by='M', purpose='Saved'))['purpose']['text'] == 'Saved'
 
 
-def test_c3_only_exact_library_card_names_are_enumerated(tmp_path):
-    cards = pc.ProgramCards()
-    assert cards.folder == tmp_path / 'library' / 'app-marks' / 'program-cards'
-    cards.folder.mkdir(parents=True)
-    for filename in ('ABC123.json', 'ABC123.sync-conflict-x.json', '.ABC123-x.tmp', '[ap:XYZ789].json', 'abc123.json'):
-        (cards.folder / filename).write_text('{"core":"ABC123"}')
-    assert cards.all() == {'ABC123': {'core': 'ABC123'}}
+def test_c3_mirror_files_are_never_enumerated_as_typed_truth(tmp_path):
+    cards, wf = store(tmp_path), Workflowy()
+    run(cards.write(wf, ROOT, by='M', purpose='Saved'))
+    for filename in ('DEF456.json', 'ABC123.sync-conflict-x.json', '.ABC123-x.tmp', 'abc123.json'):
+        (cards.folder / filename).write_text('{"core":"DEF456"}')
+    assert list(cards.all()) == [CORE]
+    assert cards.all()[CORE]['purpose']['text'] == 'Saved'
 
 
-@pytest.mark.parametrize('operation', ['write', 'sync', 'resume'])
-@pytest.mark.parametrize('problem', ['unreadable', 'unparseable'])
-def test_c4_previous_card_is_read_strictly(tmp_path, monkeypatch, operation, problem):
-    cards, wf = pc.ProgramCards(), Workflowy()
-    cards.folder = tmp_path / 'cards'
-    run(cards.write(wf, ROOT, by='M', purpose='Original'))
-    path = cards.folder / f'{CORE}.json'
-    if problem == 'unparseable':
-        path.write_bytes(b'{broken')
-    before = path.read_bytes()
-    read_text = Path.read_text
-    if problem == 'unreadable':
-        monkeypatch.setattr(Path, 'read_text', lambda self, *a, **k: (_ for _ in ()).throw(PermissionError('denied'))
-                            if self == path else read_text(self, *a, **k))
-    change = {'write': lambda: run(cards.write(wf, ROOT, by='M', purpose='Changed')),
-              'sync': lambda: run(cards.sync(wf, ROOT)), 'resume': lambda: cards.resume(ROOT)}[operation]
-    if problem == 'unreadable':
-        with pytest.raises(PermissionError, match='denied'):
-            change()
-        assert path.read_bytes() == before
-    else:
-        change()
-        saved = list(cards.folder.glob(f'{CORE}.json.unreadable-*'))
-        assert len(saved) == 1 and saved[0].read_bytes() == before
+def test_c4_an_absent_typed_row_is_never_recovered_from_a_mirror_file(tmp_path):
+    cards = store(tmp_path)
+    cards.folder.mkdir(parents=True, exist_ok=True)
+    cards._path(CORE).write_text(json.dumps({'core': CORE, 'schemaVersion': 1,
+                                             'purpose': {'text': 'A mirror is not truth'}}))
+    assert cards.load(ROOT) is None and cards.load(ROOT, strict=True) is None
+    assert cards.all() == {} and cards.all([CORE]) == {}
 
 
-@pytest.mark.parametrize('copy_error', [PermissionError, FileNotFoundError])
-def test_c5_strict_load_preserve_copy_failure_propagates_and_display_stays_fail_soft(tmp_path, copy_error):
+def test_c5_an_unmigrated_cards_store_refuses_with_cards_migration_pending(tmp_path):
+    from engine.prog.cards import CardsNotMigrated
+    from engine.store import Store
+    cards, wf = store(tmp_path), Workflowy()
+    with Store.open() as engine, engine.write('prog') as tx:
+        tx.execute("DELETE FROM prog_cards_meta WHERE key = 'migrated_at'")
+    with pytest.raises(CardsNotMigrated):
+        cards.load(ROOT)
+    with pytest.raises(CardsNotMigrated):
+        cards.all()
+    with pytest.raises(CardsNotMigrated):
+        run(cards.write(wf, ROOT, by='M', purpose='Never written'))
+    assert wf.calls == []
+    with Store.open() as engine:
+        assert engine.read("SELECT program FROM prog_cards") == []
+
+
+def test_c6_a_stale_expected_version_is_a_cas_conflict_that_changes_nothing(tmp_path):
+    from engine.store import ProgConflict
     cards, wf = store(tmp_path), Workflowy()
     run(cards.write(wf, ROOT, by='M', purpose='Original'))
-    path = cards.folder / f'{CORE}.json'
-    path.write_bytes(b'{broken')
-    before = path.read_bytes()
-    assert cards.load(CORE) is None  # Display fails soft and never copies.
-    assert not list(cards.folder.glob(f'{CORE}.json.unreadable-*'))
-    read_bytes = Path.read_bytes
-
-    def refuse(self, *args, **kwargs):
-        if self == path:
-            raise copy_error('copy denied')
-        return read_bytes(self, *args, **kwargs)
-
-    with patch.object(Path, 'read_bytes', refuse):
-        with pytest.raises(copy_error, match='copy denied'):
-            cards.load(CORE, strict=True)
-    assert read_bytes(path) == before
-    assert not list(cards.folder.glob(f'{CORE}.json.unreadable-*'))
-    assert cards.load(CORE, strict=True) is None  # The opposite control copies the exact bytes.
-    saved = list(cards.folder.glob(f'{CORE}.json.unreadable-*'))
-    assert len(saved) == 1 and saved[0].read_bytes() == before
-
-
-@pytest.mark.parametrize('operation', ['write', 'sync', 'resume'])
-@pytest.mark.parametrize('copy_error', [PermissionError, FileNotFoundError])
-def test_c6_preserve_copy_failure_propagates_through_mutations(tmp_path, monkeypatch, operation, copy_error):
-    cards, wf = store(tmp_path), Workflowy()
-    run(cards.write(wf, ROOT, by='M', purpose='Original'))
-    path = cards.folder / f'{CORE}.json'
-    path.write_bytes(b'{broken')
-    before = path.read_bytes()
-    change = {'write': lambda: run(cards.write(wf, ROOT, by='M', purpose='Changed')),
-              'sync': lambda: run(cards.sync(wf, ROOT)), 'resume': lambda: cards.resume(ROOT)}[operation]
-    read_bytes = Path.read_bytes
-
-    def refuse(self, *args, **kwargs):
-        if self == path:
-            raise copy_error('copy denied')
-        return read_bytes(self, *args, **kwargs)
-
-    monkeypatch.setattr(Path, 'read_bytes', refuse)
-    with pytest.raises(copy_error, match='copy denied'):
-        change()
-    assert read_bytes(path) == before
-    assert not list(cards.folder.glob(f'{CORE}.json.unreadable-*'))
+    before = typed_row(CORE)
+    path = cards._path(CORE)
+    original = path.read_bytes()
+    wf.calls.clear()
+    with pytest.raises(ProgConflict):
+        run(cards.write(wf, ROOT, by='M', purpose='Changed', expected_version=before['version'] + 1))
+    assert typed_row(CORE) == before and path.read_bytes() == original
+    assert not any(call[:2] in (('node', 'edit'), ('node', 'move'), ('node', 'export')) for call in wf.calls)
 
 
 def test_stopped_seal_is_dans_answer_and_completed_string_equals_true():
     kwargs = {'live': False, 'quiet_since': AT, 'mark': None}
     halt = card_for_group(**parts(result='Ask', state='halted'),
                           state_seen={'value': 'halted', 'question': 'Which?', 'at': AT})
-    owed = card_for_group(**parts(result='Done', owed='Dan: review'))
+    owed = card_for_group(**parts(result='Done',
+                                  owed=[owed_item('O-REVIEW', 'review', action_kind='review')]))
     for card in (None, halt, owed, card_for_group(result=None)):
         assert pc.group(card, sealed='stopped', **kwargs) == ('forgettable', 'sealed · stopped')
         assert pc.group(card, sealed='stopped', **{**kwargs, 'mark': 'keep'}) == ('needs_you', 'kept')
@@ -1189,18 +1325,21 @@ def repository_origin(monkeypatch, tmp_path):
 
 
 def test_a_card_with_no_reports_part_renders_byte_for_byte_as_before():
-    card = pc.replace_parts(parts(result='What landed.\n\nWhat it means.', owed=['Dan: try it.']),
+    card = pc.replace_parts(parts(result='What landed.\n\nWhat it means.', owed=[owed_item('O-TRY', 'try it.')]),
                             by='C', at=AT + 120, progress='~40% · Leg 3 of 5')
     note = ('**Purpose** · 2026-10-28 19:30 · forklift of Manager-Session-232\n\nA clear purpose.\n\n'
             '**Progress** · 2026-10-28 19:32 · C\n\n~40% · Leg 3 of 5\n\n'
             '**Result** · 2026-10-28 19:31 · Conductor -001 · done\n\nWhat landed.\n\nWhat it means.\n\n'
             '**Owed** · 2026-10-28 19:31 · Conductor -001\n\n- Dan: try it.\n\n' + pc.FOOTER)
     assert card['reports'] is None and pc.render_note(card) == note
-    assert pc.parse_note(note) == card
+    parsed = pc.parse_note(note)
+    assert parsed['owed']['items'] == ['Dan: try it.']   # the historical parser's one-way text
+    assert {key: parsed[key] for key in ('purpose', 'progress', 'result', 'seal_request', 'reports')} == {
+        key: card[key] for key in ('purpose', 'progress', 'result', 'seal_request', 'reports')}
 
 
 def test_reports_round_trip_between_result_and_owed():
-    card = with_reports(parts(result='What landed.', owed='Dan: try it.'),
+    card = with_reports(parts(result='What landed.', owed=[owed_item('O-TRY', 'try it.')]),
                         {'id': 'RPT001', 'name': 'Who writes reports today', 'since': '18:02'},
                         landed('RPT002', 'Automatic HTML reports: the design · edge cases'))
     note = pc.render_note(card)
@@ -1211,11 +1350,12 @@ def test_reports_round_trip_between_result_and_owed():
     assert card['reports'] == {'items': [landed('RPT002', 'Automatic HTML reports: the design · edge cases'),
                                          {'id': 'RPT001', 'name': 'Who writes reports today', 'since': '18:02'}],
                                'at': AT + 360, 'by': 'oc.sh html'}
-    assert pc.parse_note(note) == card
-    assert card['result'] == parts(result='What landed.', owed='Dan: try it.')['result']  # a report edits no Result
+    parsed = pc.parse_note(note)
+    assert parsed['reports'] == card['reports'] and parsed['owed']['items'] == ['Dan: try it.']
+    assert card['result'] == parts(result='What landed.', owed=[owed_item('O-TRY', 'try it.')])['result']
 
 
-@pytest.mark.parametrize('owed', ['Dan: try it.', 'none'])
+@pytest.mark.parametrize('owed', [[owed_item('O-TRY', 'try it.')], 'none'])
 def test_an_older_reader_folds_reports_into_the_result_and_files_the_program_the_same(monkeypatch, owed):
     original = parts(result='What landed.', owed=owed)
     complete = with_reports(original, landed('RPT001'))
@@ -1230,10 +1370,11 @@ def test_an_older_reader_folds_reports_into_the_result_and_files_the_program_the
         rewritten = pc.render_note(folded)
     assert folded['result']['text'].startswith('What landed.\n\n**Reports** · ')
     assert folded['result']['text'].endswith(f'- Report RPT001 · [ap:RPT001] · {ORIGIN}/r/RPT001/')
-    assert folded['owed'] == original['owed'] and folded['purpose'] == original['purpose']
+    assert folded['purpose'] == original['purpose']
+    assert folded['owed']['items'] == ([] if owed == 'none' else ['Dan: try it.'])
     assert rewritten == note          # an older writer keeps the block, byte for byte, as Result text
     facts = dict(live=True, quiet_since=None, sealed=False, mark=None)
-    assert pc.group(folded, **facts) == pc.group(original, **facts) == pc.group(complete, **facts)
+    assert pc.group(complete, **facts) == pc.group(original, **facts)
 
 
 def test_reports_keep_ten_lines_newest_first_and_count_the_rest():
@@ -1377,19 +1518,32 @@ def test_report_add_on_a_program_with_no_card_writes_nothing(tmp_path):
         run(cards.write(wf, ROOT, by='oc.sh html', report_add={'id': 'RPT001', 'name': 'x', 'since': '18:02'}))
     assert not any(call[:2] in (('anchor', 'point.capture'), ('node', 'edit')) for call in wf.calls)
     assert cards.load(ROOT) is None
+    seed_report('RPT001', title='x', state='writing')
+    with pytest.raises(ValueError, match='a new card needs Purpose'):
+        run(cards.write(wf, ROOT, by='oc.sh html', report_add={'id': 'RPT001', 'name': 'x', 'since': '18:02'}))
+    assert cards.load(ROOT) is None
+    run(cards.write(wf, ROOT, by='M', purpose='Why'))
+    # report_add is a notification: an uncommitted report is never created by the card door
+    run(cards.write(wf, ROOT, by='oc.sh html', report_add={'id': 'RPT009', 'name': 'x', 'since': '18:02'}))
+    assert [r['report_ap'] for r in typed_reports()] == ['[ap:RPT001]']   # no second report authority
+    assert 'RPT009' not in wf.children[0]['note']
     with pytest.raises(ValueError, match="report_add needs the report's id"):
         run(cards.write(wf, ROOT, by='oc.sh html', report_add={'name': 'x', 'since': '18:02'}))
 
 
-def test_the_door_writes_reports_and_the_done_call_names_one_with_the_rule_on(tmp_path, monkeypatch, repository_origin):
+def test_report_add_notifies_committed_typed_reports_and_the_done_call_names_one(
+        tmp_path, monkeypatch, repository_origin):
     monkeypatch.setattr(pc, 'DONE_NEEDS_REPORT', True)
     wf = Workflowy()
     clock = [AT + 120.25]
     cards = store(tmp_path, clock=lambda: clock[0])
     run(cards.write(wf, ROOT, by='forklift', purpose='Why'))
-    opened = run(cards.write(wf, ROOT, by='oc.sh html', report_add={'id': 'RPT001', 'name': 'The design',
-                                                                     'since': '18:02'}))
-    assert opened['reports']['items'] == [{'id': 'RPT001', 'name': 'The design', 'since': '18:02'}]
+    seed_report('RPT001', title='The design', state='writing', created_at=AT + 60)
+    wf.calls.clear()
+    opened = run(cards.write(wf, ROOT, by='oc.sh html',
+                             report_add={'id': 'RPT001', 'name': 'The design', 'since': '18:02'}))
+    assert [(i['id'], i['name']) for i in opened['reports']['items']] == [('RPT001', 'The design')]
+    assert [(r['report_ap'], r['state']) for r in typed_reports()] == [('[ap:RPT001]', 'writing')]  # the door wrote none
     wf.root['note'] = quick_note('done')
     wf.calls.clear()
     with pytest.raises(ValueError) as refused:
@@ -1400,25 +1554,36 @@ def test_the_door_writes_reports_and_the_done_call_names_one_with_the_rule_on(tm
     clock[0] = wf.now = AT + 180.5
     done = run(cards.write(wf, ROOT, by='Conductor -001', result='Delivered.', report='[ap:RPT001]'))
     assert done['result']['text'].endswith('/r/RPT001/ (being written)') and done['result']['at'] == AT + 180.5
+    assert done['result']['report_ap'] == '[ap:RPT001]'
     clock[0] = wf.now = AT + 900.75
+    land_report('RPT001', title='The design')
     landed_card = run(cards.write(wf, ROOT, by='oc.sh html', report_add=landed('RPT001', 'The design')))
-    assert landed_card['result'] == {**done['result'], 'text': done['result']['text'][:-len(' (being written)')]}
-    assert landed_card['reports'] == {'items': [landed('RPT001', 'The design')], 'at': AT + 900.75, 'by': 'oc.sh html'}
+    assert landed_card['result']['text'] == done['result']['text'][:-len(' (being written)')]
+    assert [(i['id'], i.get('address')) for i in landed_card['reports']['items']] == [
+        ('RPT001', f'{ORIGIN}/r/RPT001/')]
     assert pc.parse_note(wf.children[0]['note'])['reports']['items'] == [landed('RPT001', 'The design')]
-    assert run(cards.sync(wf, ROOT)) == {**landed_card, 'source': 'sync', 'written_at': AT + 900.75}
+    assert run(cards.sync(wf, ROOT)) == cards.load(ROOT)
     assert pc.group(landed_card, live=True, quiet_since=None, sealed=False, mark=None) == ('forgettable',
                                                                                             'done; nothing owed')
 
 
-def test_report_add_repairs_a_damaged_reports_stamp_and_other_doors_name_the_repair(tmp_path):
-    card = with_reports(parts(result='Landed'), landed('RPT001'))
-    note = pc.render_note(card).replace('**Reports** · 2026-10-28 19:35 · oc.sh html', '**Reports** · broken')
-    wf, cards = Workflowy(existing=[record(note=note)]), store(tmp_path)
-    with pytest.raises(ValueError, match='Reports stamp is not recognized; the next oc.sh html land rewrites the part'):
-        run(cards.write(wf, ROOT, by='C', owed='Dan: look'))
-    repaired = run(cards.write(wf, ROOT, by='oc.sh html', report_add=landed('RPT002')))
-    assert [i['id'] for i in repaired['reports']['items']] == ['RPT002']   # nothing local to recover the old line from
-    assert repaired['result']['text'] == 'Landed' and repaired['purpose']['text'] == 'A clear purpose.'
+def test_a_damaged_reports_mirror_is_rewritten_from_typed_truth(tmp_path):
+    wf, cards = Workflowy(), store(tmp_path)
+    run(cards.write(wf, ROOT, by='forklift', purpose='First'))
+    seed_report('RPT001', title='The design', state='writing', created_at=AT + 60)
+    run(cards.write(wf, ROOT, by='oc.sh html',
+                    report_add={'id': 'RPT001', 'name': 'The design', 'since': '18:02'}))
+    lines = wf.children[0]['note'].splitlines()
+    for n, line in enumerate(lines):
+        if line.startswith('**Reports**'):
+            lines[n] = '**Reports** · broken'
+    wf.children[0]['note'] = '\n'.join(lines)
+    seed_report('RPT002', title='The next design', state='writing', created_at=AT + 120)
+    repaired = run(cards.write(wf, ROOT, by='oc.sh html',
+                               report_add={'id': 'RPT002', 'name': 'The next design', 'since': '18:02'}))
+    assert {i['id'] for i in repaired['reports']['items']} == {'RPT001', 'RPT002'}
+    assert repaired['purpose']['text'] == 'First'
+    assert '**Reports** · broken' not in wf.children[0]['note']
 
 
 # ---------------------------------------------------------------------------- U03: Dan's pause ([ap:2UPBBM] §6.8)
@@ -1447,7 +1612,10 @@ def test_u03_a_pause_in_force_groups_done_halted_owed_and_kept_cards_paused(live
                           state_seen={'value': 'halted', 'question': 'Which?', 'at': AT})
     assert pc.group(halt, **kwargs) == ('paused', f'paused since {day} · halted · Which?')                 # parked
     assert pc.group(card_for_group(**parts(result='Ask', state='halted')), **kwargs)[1].endswith(' · halted')
-    assert pc.group(card_for_group(**parts(result='Done', owed='Dan: review')), **kwargs)[0] == 'paused'   # owed
+    assert pc.group(card_for_group(**parts(result='Done',
+                                           owed=[owed_item('O-REVIEW', 'review', action_kind='review')])),
+                    **kwargs)[0] == 'paused'   # owed
+
     assert pc.group(card_for_group(), **{**kwargs, 'mark': 'keep'})[0] == 'paused'                           # kept
     assert pc.group(card_for_group(**parts(result='Go on.', state='running')), **kwargs)[0] == 'paused'
     assert pc.group(card_for_group(result=None), **kwargs)[0] == 'paused'                                    # no Result
@@ -1478,7 +1646,9 @@ def test_u03_without_a_pause_in_force_every_group_is_exactly_as_before():
     ended.update(in_force=False, ended={'by': 'unpause', 'at': PAUSED_AT + 60})
     cards = [None, card_for_group(), card_for_group(**parts(result='Ask', state='halted')),
              card_for_group(**parts(result='Go on.', state='running')),
-             card_for_group(**parts(result='Done', owed='Dan: review')), card_for_group(result=None),
+             card_for_group(**parts(result='Done',
+                                    owed=[owed_item('O-REVIEW', 'review', action_kind='review')])),
+             card_for_group(result=None),
              card_for_group(resumed_at=AT + 61)]
     for card, live, quiet, sealed, mark in itertools.product(cards, (True, False, None), (None, 0),
                                                              (None, 'completed', 'stopped'), (None, 'keep')):
@@ -1491,16 +1661,20 @@ def test_u03_pauses_asks_program_cores_index_once_and_only_the_paused_programs_v
     """§5.4 through the real Program Core on in-memory adapters (test_engine_meta.meta_indexed): one overview() for
     the statuses, then program(p) for the paused only; the answer is Program Core's pause (since, by, via, underlying);
     no cores, no read; Program Core unreadable (the live opener, refused in tests) → {}."""
-    from test_engine_meta import C1, C2, PAUSED, QUICK_NOTE, card as host_card, meta_indexed, pause_block
+    from test_engine_meta import (C1, C2, PAUSED, QUICK_NOTE, card as host_card, meta_indexed, typed_pause)
     one, two = '[ap:PROG01]', '[ap:PROG02]'
     registry = lambda sid: [{'number': 1, 'execution': {'backend': 'claude', 'id': sid}}]   # noqa: E731
-    meta = meta_indexed(roots={one: {'name': f'{one} Paused one #prog', 'note': QUICK_NOTE + pause_block(),
+    meta = meta_indexed(roots={one: {'name': f'{one} Paused one #prog', 'note': QUICK_NOTE,
                                      'registry': registry(C1)},
                                two: {'name': f'{two} Running one #prog', 'note': QUICK_NOTE, 'registry': registry(C2)}},
                         claude=[host_card(C1, program=one, title=f'{one}-001 · Demo', created=PAUSED - 3600),
                                 host_card(C2, program=two, title=f'{two}-001 · Demo', created=PAUSED - 3600)])
+    typed_pause(meta)                                         # SQLite's prog_records is the one pause authority
+    assert meta.step(PAUSED + 200)['errors'] == []
     asked = []
     real = meta.program
+    overview = meta.overview()
+    assert sorted((c.handle, c.status) for c in overview.programs) == sorted([(one, 'paused'), (two, 'running')])
     meta.program = lambda handle, **kw: asked.append(handle) or real(handle, **kw)
     found = pc.pauses(['PROG01', two, 'NOPE99', 'not a core'], meta=meta)
     assert list(found) == ['PROG01'] and asked == [one]
@@ -1527,17 +1701,21 @@ def card_key(anchor):
 
 
 def fresh_local_record():
-    """A test fixture: drop this program's local rows, so the next card instance starts with an empty local record."""
+    """A test fixture: drop this program's typed card, Owed and local rows, so the next instance starts empty."""
     from engine.store import Store
     with Store.open() as engine, engine.write("prog") as tx:
+        tx.execute("DELETE FROM prog_owed_owners")
+        tx.execute("DELETE FROM prog_owed")
         tx.execute("DELETE FROM prog_records")
+        tx.execute("DELETE FROM prog_cards")
 
 
 def halted_card(tmp_path, *, clock=None):
     """A full program's card, born through the real door and halted on its card: no typed section yet."""
     wf, cards = Workflowy(quick=False), store(tmp_path, clock=clock)
     run(cards.write(wf, ROOT, by='forklift', purpose='Why this program exists.'))
-    run(cards.write(wf, ROOT, by='Conductor -001', result='Waiting on Dan.', state='halted', owed='Dan: choose'))
+    run(cards.write(wf, ROOT, by='Conductor -001', result='Waiting on Dan.', state='halted',
+                    owed=[owed_item('O-CHOOSE', 'choose', action_kind='decision')]))
     return wf, cards
 
 
@@ -1686,14 +1864,20 @@ def test_write_sync_and_resume_carry_the_typed_sections_and_resumed_how(tmp_path
     assert kept['resumed_how'] == 'delivery' and all(kept.values())
     # every door keeps all four exactly: a Result, a Progress line (twice: the unchanged-text path), Owed alone, Purpose
     for change in (dict(result='Waiting on Dan, again.', state='halted'), dict(progress='~60% · Leg 4 of 5'),
-                   dict(progress='~60% · Leg 4 of 5'), dict(owed='Dan: choose between A and B'),
+                   dict(progress='~60% · Leg 4 of 5'),
+                   dict(owed=[owed_item('O-CHOOSE', 'choose between A and B', action_kind='decision')]),
                    dict(purpose='A new direction.', why='discovery')):
         written = run(cards.write(wf, ROOT, by='Conductor -001', **change))
         assert sections(written) == kept == sections(cards.load(ROOT, strict=True)), change
-    # sync heals the projection from a hand edit and keeps them
+    # sync is a read-only typed refresh: a hand-edited mirror neither hydrates truth nor disturbs the local sections
     wf.children[0].update(note=wf.children[0]['note'].replace('A new direction.', 'A hand edit.'), modifiedAt=AT + 2000)
     synced = run(cards.sync(wf, ROOT, source='fresh'))
-    assert synced['purpose']['text'] == 'A hand edit.' and sections(synced) == kept
+    assert synced['purpose']['text'] == 'A new direction.' and sections(synced) == kept
+    assert 'A hand edit.' in wf.children[0]['note']      # read-only sync leaves the hand-edited mirror untouched
+    # a typed write carries them just the same and rewrites the mirror from typed truth
+    written = run(cards.write(wf, ROOT, by='Conductor -001', purpose='A newer direction.', why='steered'))
+    assert sections(written) == kept == sections(cards.load(ROOT, strict=True))
+    assert 'A hand edit.' not in wf.children[0]['note']
     # resume restamps only its own two fields
     resumed = cards.resume(ROOT, at=T2)
     assert (resumed['resumed_at'], resumed['resumed_how']) == (T2, 'accepted')
@@ -1713,28 +1897,37 @@ U04_TYPED = {   # the four local sections as P2 writes them (a fixture: no new m
 
 def test_render_note_is_byte_identical_with_typed_sections_present(tmp_path):
     """*Preserved* (§10.3): the note grammar renders only PARTS, so the typed sections never reach the card's note."""
-    fixtures = [parts(), parts(result='Landed', owed='Dan: inspect'), parts(result='Choose?', state='halted',
-                                                                            owed=['Dan: choose A or B']),
+    fixtures = [parts(),
+                parts(result='Landed', owed=[owed_item('O-INSPECT', 'inspect')]),
+                parts(result='Choose?', state='halted',
+                      owed=[owed_item('O-CHOOSE', 'choose A or B', action_kind='decision')]),
                 pc.replace_parts(parts(result='Going on.', state='running'), by='C', at=AT + 120,
                                  progress='~40% · Leg 3 of 5'),
                 pc.replace_parts(parts(result='Done', owed='none'), by='C', at=AT + 180,
                                  seal_request='done and nothing owed: please seal'),
-                with_reports(parts(result='What landed.', owed='Dan: try it.'),
+                with_reports(parts(result='What landed.', owed=[owed_item('O-TRY', 'try it.')]),
                              {'id': 'RPT001', 'name': 'Being written', 'since': '18:02'}, landed('RPT002'))]
     for card in fixtures:
         typed = {**card, **deepcopy(U04_TYPED)}
         assert pc.render_note(typed) == pc.render_note(card)
         assert pc.parse_note(pc.render_note(typed)) == pc.parse_note(pc.render_note(card))
-    # through the door: the same write on a record carrying the four sections publishes the same note, byte for byte
+    # through the door: the same write on a record carrying the four local sections publishes the same note, byte for byte
     notes = []
-    for n, typed in enumerate(({}, U04_TYPED)):
+    for n, typed in enumerate((False, True)):
+        fresh_local_record()
         wf, cards = Workflowy(quick=False), store(tmp_path / str(n))
         run(cards.write(wf, ROOT, by='forklift', purpose='Why this program exists.'))
-        path = cards._path(CORE)
-        path.write_text(json.dumps({**json.loads(path.read_text()), **deepcopy(typed)}))
-        run(cards.write(wf, ROOT, by='Conductor -001', result='Waiting on Dan.', state='halted', owed='Dan: choose'))
+        if typed:
+            cards.typed_wait(ROOT, decision='D-0413', ref='[ap:FDRTH6]', since=T1 - 100, by='Docket')
+            cards.stop(ROOT, at=T1, identity=['D-0413', card_key(int(T1))], since=T1, by='engine watch')
+            cards.milestone(ROOT, name='production-pass', on=SHA, at=T1 + 30, record='[ap:4NWM0T]',
+                            by='Conductor -003', revision=1)
+            cards.resume(ROOT, at=T1 + 40, halted_only=True)
+        run(cards.write(wf, ROOT, by='Conductor -001', result='Waiting on Dan.', state='halted',
+                        owed=[owed_item('O-CHOOSE', 'choose', action_kind='decision')]))
         notes.append(wf.children[0]['note'])
     assert notes[0] == notes[1]
+    assert '**Stop**' not in notes[1] and '**Waits**' not in notes[1] and '**Milestones**' not in notes[1]
 
 
 def test_delivery_resume_stamps_delivery_and_leaves_stop_alone(tmp_path):
@@ -1751,10 +1944,55 @@ def test_delivery_resume_stamps_delivery_and_leaves_stop_alone(tmp_path):
     assert cards.resume(ROOT, at=T1 + 90, halted_only=True) is None       # unchanged occasions: no current halt, no stamp
 
 
+def test_committed_card_ap_reuses_capture_when_root_inventory_is_late(tmp_path, monkeypatch):
+    wf, cards = Workflowy(), store(tmp_path)
+    run(cards.write(wf, ROOT, by='Manager', purpose='First purpose'))
+    assert cards.load(ROOT)['card_ap'] == '[ap:CARD01]'
+    wf.calls.clear()
+    original_call, original_read = wf.call, wf.read_note
+    addressed = []
+
+    async def late_inventory(_wf, _root):
+        return wf.root, []
+
+    async def read(handle):
+        addressed.append(handle)
+        return await original_read(CARD if handle == '[ap:CARD01]' else handle)
+
+    async def call(family, verb, params):
+        params = deepcopy(params)
+        if params.get('node_handle') == '[ap:CARD01]':
+            addressed.append(params['node_handle'])
+            params['node_handle'] = CARD
+        return await original_call(family, verb, params)
+
+    monkeypatch.setattr(pc, '_terrain', late_inventory)
+    wf.read_note, wf.call = read, call
+    updated = run(cards.write(wf, ROOT, by='Manager', purpose='Second purpose'))
+    assert updated['purpose']['text'] == 'Second purpose'
+    assert addressed and all(handle == '[ap:CARD01]' for handle in addressed)
+    assert len(wf.children) == 1
+    assert not any(verb == 'point.capture' for _, verb, _ in wf.calls)
+
+
+def test_typed_report_reuse_keeps_creation_order_and_latest_opening_clock():
+    report = {'report_ap': '[ap:RPT001]', 'title': 'Reused report', 'state': 'writing',
+              'created_at': AT, 'landed_at': AT + 60, 'updated_at': None,
+              'briefs': [{'seq': 1, 'opened_at': AT, 'opened_by': 'First writer'},
+                         {'seq': 2, 'opened_at': AT + 900, 'opened_by': 'Next writer'}]}
+    shown = pc.typed_card({'program': ROOT, 'kind': 'full', 'updated_at': AT},
+                          reports=[report], owed=[])
+    item = shown['reports']['items'][0]
+    assert item['created_at'] == AT
+    assert item['since'] == pc._stamp(AT + 900)[-5:]
+    assert item['briefs'][1]['opened_by'] == 'Next writer'
+    assert shown['reports']['at'] == AT + 900
+
+
 def test_accepted_resume_stamps_accepted(tmp_path):
     clock = [AT + 120]
     wf, cards = halted_card(tmp_path, clock=lambda: clock[0])
-    assert store(tmp_path / 'none').resume(ROOT) is None                  # unchanged occasions: no card, no stamp
+    assert store(tmp_path / 'none').resume(OTHER) is None                 # unchanged occasions: no card, no stamp
     card = cards.resume(ROOT, at=T1)                                      # oc_launch --resume, or a follow-up line
     assert (card['resumed_at'], card['resumed_how']) == (T1, 'accepted')
     assert cards.resume(ROOT, at=T1 + 60)['resumed_how'] == 'accepted'    # it needs no current halt, as before
@@ -1793,7 +2031,7 @@ def test_typed_wait_upserts_by_decision_and_never_reopens(tmp_path):
     assert stored(cards) == before                                        # never reopened
     assert len(wf.calls) == calls                                         # local only
     with pytest.raises(ValueError, match='card'):
-        store(tmp_path / 'none').typed_wait(ROOT, decision='D-0412', ref='[ap:FDRTH6]', since=T1, by='Docket')
+        store(tmp_path / 'none').typed_wait(OTHER, decision='D-0412', ref='[ap:FDRTH6]', since=T1, by='Docket')
 
 
 def test_typed_wait_refuses_a_legacy_key_or_an_unknown_reason(tmp_path):
@@ -1822,7 +2060,7 @@ def test_milestone_requires_name_record_at_and_by_and_is_idempotent(tmp_path):
     calls = len(wf.calls)
     good = dict(name='production-pass', on=SHA, at=T1, record='[ap:4NWM0T]', by='Conductor -003', revision=1)
     with pytest.raises(ValueError, match='card'):
-        store(tmp_path / 'none').milestone(ROOT, **good)
+        store(tmp_path / 'none').milestone(OTHER, **good)
     before = stored(cards)
     for bad in (dict(name=''), dict(name='   '), dict(by=''), dict(by=None), dict(record='4NWM0T'),
                 dict(record='[ap:4nwm0t]'), dict(record='https://example.test/r/1'), dict(record=None),

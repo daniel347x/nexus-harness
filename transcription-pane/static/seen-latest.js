@@ -7,17 +7,21 @@
 // Following never change a round's state; the row-level tracker only tells which rows of the round under way are new
 // (the amber pill and the arrival pulse). See createSeenTracker.
 (() => {
+  // The server's semantic-kind vocabulary (app_metadata.semantic_kinds), read at call time; this file keeps no copy of it.
+  const meta = () => (typeof globalThis.opcAppMetadata?.get === 'function' ? globalThis.opcAppMetadata.get() : globalThis.opcAppMetadata);
+  const semanticKinds = () => meta().semantic_kinds;
   const PULSE_MS = 5000, SLACK = 4, LEDGERS = 8, PEEK = 28, UNDO_MS = 10000, pulses = new WeakMap(), ledgers = new Map();
   const none = Object.freeze({above: 0, below: 0, total: 0, streaming: false, working: false, fresh: false, first: null, rounds: [], live: null});
   const inert = Object.freeze({enabled: false, attach() {}, track: () => false, quiet() {}, isSeen: () => true, below: () => 0,
     tally: () => ({count: 0, final: 0}), rounds: () => none, noted: () => null});
   const said = text => typeof text === 'string' && !!text.trim();
-  // Genuine prose of one role. An item carrying C2 facts (a boolean hasProse: desktop and outline items) is judged by
-  // semanticKind, hasProse and isMeta, never by its preview text. One without them (the phone's own items, until U30)
-  // keeps the old rules exactly: a reply needs text and no isMeta; Dan's message needs text.
+  // Genuine prose of one role. A row carrying C2 facts (a boolean hasProse: desktop and outline items) is judged by
+  // semanticKind, hasProse and isMeta — and only for a kind the server declares in opcAppMetadata.semantic_kinds — never
+  // by its preview text. One without them (the phone's own items, until U30) keeps the old rules exactly: a reply needs
+  // text and no isMeta; Dan's message needs text.
   const typed = row => typeof row?.hasProse === 'boolean';
   const proseOf = (row, role) => !!row && (typed(row)
-    ? row.isMeta !== true && row.semanticKind === role && row.hasProse === true
+    ? semanticKinds().includes(row.semanticKind) && row.isMeta !== true && row.semanticKind === role && row.hasProse === true
     : row.kind === role && said(row.text) && (role === 'user' || row.isMeta !== true));
   const assistantText = row => proseOf(row, 'assistant'), userText = row => proseOf(row, 'user');
   const decode = text => text.replace(/&quot;/g, '"').replace(/&#39;/g, "'").replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&amp;/g, '&');
@@ -1162,6 +1166,12 @@
   // is all summary, cut only at a blank line past SUMMARY_MAX, a length the six-line clamp never shows.
   const BREAK = /^ {0,3}([-*_])(?:[ \t]*\1){2,}[ \t]*$/, UNDERLINE = /^ {0,3}-+[ \t]*$/, FENCE = /^ {0,3}(`{3,}|~{3,})(.*)$/;
   const BLOCK_START = /^ {0,3}(?:[-*+][ \t]|\d{1,9}[.)][ \t]|#{1,6}(?:[ \t]|$)|>)/, SUMMARY_MAX = 2000;
+  // @beacon[
+  //   id=opc-pane@noteSummary,
+  //   slice_labels=opc-app-surface,opc-pane,opc-rounds,
+  //   kind=ast,
+  //   comment=Extract a note opening summary up to the first unfenced Markdown horizontal rule (BREAK) or SUMMARY_MAX for the Rounds and Starred 6-line fold preview.,
+  // ]
   function noteSummary(text) {
     const source = String(text || '').replace(/\r\n?/g, '\n'), lines = source.split('\n');
     let fence = '', words = false, size = 0;

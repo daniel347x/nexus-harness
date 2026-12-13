@@ -1,14 +1,18 @@
 """Diff v1: pure normalization of evidence already held by snapshot readers.
 
 No current-file reconstruction: starts, context and prefixes belong to the record.
-Optional malformed evidence labels only the diff, never the raw snapshot.
+Optional malformed evidence labels only the diff, never the raw snapshot. The same module
+projects the native surface inventory's per-runtime tool capabilities for App metadata.
 """
 import json
+from pathlib import Path
 import re
+from typing import Any
 
 SHELL_REASON = "Shell command; no structured edit diff recorded (it may have edited files)."
 HEADER = re.compile(r"@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@(?:.*)\Z")
 COORDS = ("oldStart", "oldLines", "newStart", "newLines")
+NATIVE_SURFACE_PATH = Path(__file__).resolve().parent.parent / "config" / "native_surface.toml"
 
 
 def recorded_value(text, span):
@@ -78,7 +82,7 @@ def _new_content(path, content, status):
 
 # @beacon[
 #   id=opc-pane@claude_diff,
-#   slice_labels=opc-pane,
+#   slice_labels=opc-pane,opc-app-surface,
 #   kind=ast,
 #   comment=Normalize recorded Claude structuredPatch or creation content without reconstructing history; unavailable evidence never alters raw snapshots.,
 # ]
@@ -160,7 +164,7 @@ def _unified(patch):
 
 # @beacon[
 #   id=opc-pane@opencode_diff,
-#   slice_labels=opc-pane,
+#   slice_labels=opc-pane,opc-app-surface,
 #   kind=ast,
 #   comment=Normalize all recorded OpenCode files patches for direct and mailbox snapshots; write content is explicitly not a recorded before/after.,
 # ]
@@ -216,3 +220,48 @@ def opencode_diff(tool_name, state):
         if hunks or not errors:
             files.append(value)
     return _result(files, "opencode-unified-patch", reasons)
+
+
+def _native_surface():
+    """This process's native surface module; importing it validates the committed inventory file."""
+    try:
+        import native_surface
+    except Exception as error:  # the module loads and validates config/native_surface.toml at import
+        raise ValueError("native surface inventory unavailable: " + str(error)) from None
+    return native_surface
+
+
+# @beacon[
+#   id=opc-pane@capabilities_descriptor,
+#   slice_labels=opc-pane,opc-app-surface,
+#   kind=ast,
+#   comment=Projects the native surface inventory's per-runtime tools into App metadata's tool_diff capabilities, reading config/native_surface.toml (this repository's by default, or app_metadata's own config dir). A missing, unparsable or invalid inventory raises instead of serving any fallback table.,
+# ]
+def capabilities_descriptor(*, path: Path | None = None) -> dict[str, Any]:
+    """Per-runtime tool capabilities, projected live from ``config/native_surface.toml``.
+
+    ``path`` names another inventory file (the App metadata builder passes its own config
+    directory's copy); the default is this repository's. ``scripts/native_surface.py`` is the one
+    inventory authority: it validates the schema, every top-level key and every surface entry, and
+    its InventoryError becomes a ValueError here, so a bad file fails the metadata build closed
+    instead of projecting a hardcoded table. Each declared runtime's ``tool`` surface is copied as
+    declared, with the names the harness consumes beside it.
+    """
+    native_surface = _native_surface()
+    source = NATIVE_SURFACE_PATH if path is None else Path(path)
+    try:
+        inventory = native_surface._load(source)
+    except native_surface.InventoryError as error:
+        raise ValueError("native surface inventory " + str(source) + ": " + str(error)) from None
+    runtimes = {}
+    for runtime, surfaces in inventory["surfaces"].items():
+        tools = surfaces.get("tool")
+        if not tools:
+            continue
+        runtimes[runtime] = {
+            "tools": {name: dict(entry) for name, entry in tools.items()},
+            "consumed": [name for name, entry in tools.items() if entry.get("status") == "consumed"],
+        }
+    if not runtimes:
+        raise ValueError("native surface inventory " + str(source) + ": no runtime declares a tool surface")
+    return {"schema_version": 1, "revision": inventory["revision"], "runtimes": runtimes}

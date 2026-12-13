@@ -211,6 +211,7 @@ const glimpseView = (() => {
   // include_archives=true includes them …"): from the reply's count, its notices, or the end of a plain Markdown reply.
   const ARCHIVES_LINE = /📦\s*(\d+)\s+archived subtree\(s\)[^\n]*left out/;
   function archivesLeftOut(data, notices) {
+    if (Number.isInteger(data.archives_left_out)) return data.archives_left_out;
     if (Number.isSafeInteger(data.archivesLeftOut) && data.archivesLeftOut > 0) return data.archivesLeftOut;
     const line = notices.find(n => ARCHIVES_LINE.test(n)) || ARCHIVES_LINE.exec(String(data.markdown).slice(-2000))?.[0];
     const count = line ? Number(ARCHIVES_LINE.exec(line)[1]) : 0;
@@ -229,7 +230,7 @@ const glimpseView = (() => {
       const response = await fetch('/api/view/roots' + (key ? '?' + new URLSearchParams({key}) : ''), method === 'GET' ? {} :
         {method, headers: {'Content-Type': 'application/json'}, body: JSON.stringify(body), ...(keepalive ? {keepalive: true} : {})});
       const data = await response.json().catch(() => null);
-      return {ok: response.ok, status: response.status, data: data?.schemaVersion === 1 ? data : null, error: data?.error || ''};
+      return {ok: response.ok, status: response.status, data: data?.schemaVersion === 1 ? data : null, error: data?.error?.message || data?.error || ''};
     } catch (e) { return {ok: false, status: 0, data: null, error: e.message}; }
   }
   const legacyRoots = {read: () => rootsCall('GET'), write: (body, options) => rootsCall('POST', body, options),
@@ -276,11 +277,30 @@ const glimpseView = (() => {
     paintPickers();  // the chosen Dock or group is marked in its picker (a handle marks neither)
     return done;
   }
+  // The controller keeps its existing history selections; only this boundary constructs the typed wire request.
+  // Complex single-parcel specs use the estate ref grammar, with include_rows preserving their run projection.
+  function typedRenderRequest(request) {
+    const options = request.options || {}, value = request.value;
+    if (request.kind === 'estate') return {kind: 'estate', ref: typeof value === 'string' ? value : JSON.stringify(value), options};
+    if (value && typeof value === 'object' && !Array.isArray(value)) {
+      const keys = Object.keys(value);
+      for (const kind of ['node', 'subtree', 'dock', 'group']) {
+        if (keys.length === 1 && typeof value[kind] === 'string') return {kind, ref: value[kind], options};
+      }
+      for (const kind of ['tags', 'symbols']) {
+        if (keys.length === 2 && Array.isArray(value[kind]) && typeof value.root === 'string') {
+          return {kind, [kind]: value[kind], root: value.root, options};
+        }
+      }
+    }
+    return {kind: 'estate', ref: typeof value === 'string' ? value : JSON.stringify(value), options};
+  }
+
   // @beacon[
   //   id=opc-pane@glimpseRender,
-  //   slice_labels=opc-pane,opc-view,
+  //   slice_labels=opc-pane,opc-view,opc-app-surface,
   //   kind=ast,
-  //   comment=Desktop and phone share the same render sequence and held document; start independent refresh observation alongside the POST and stop it on settlement or obsolescence without awaiting it. Latest success or failure alone settles rendering; named estates and Refresh retain their existing route and never refresh the cache.,
+  //   comment=Desktop and phone send one discriminated render_request and hold its typed resolution and notices beside exact Markdown and rows. Existing history, latest-request fences, named estates and Refresh retain their owners; independent refresh observation starts alongside the POST and cannot settle or abort it.,
   // ]
   async function render(selection, request = {kind: selection.kind, value: selection.value, options: requestOptions(selection.kind)}) {
     closeWriter();
@@ -290,11 +310,12 @@ const glimpseView = (() => {
     $('doc').dataset.busy = 'true'; $('rows').dataset.busy = 'true'; note('Rendering ' + selection.label + '…'); showStatus();
     let data;
     try {
-      const responsePromise = fetch('/api/glimpse/render', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(request)});
+      const responsePromise = fetch('/api/glimpse/render', {method: 'POST', headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({render_request: typedRenderRequest(request)})});
       watchPendingRefresh(seq);
       const response = await responsePromise;
       data = await response.json().catch(() => ({error: 'HTTP ' + response.status + ' with no readable reply'}));
-      if (!response.ok) throw new Error(data.error || 'HTTP ' + response.status);
+      if (!response.ok) throw new Error(data.error?.message || data.error || 'HTTP ' + response.status);
       if (typeof data.markdown !== 'string') throw new Error('the reply carried no Markdown');
     } catch (e) {
       if (seq !== state.seq) return false;  // a newer choice is in flight or already shown
@@ -307,9 +328,11 @@ const glimpseView = (() => {
     pendingRefresh?.stop();
     // One reply, held whole: its Markdown, its rows (absent from an old daemon: no list; [] is an empty list), its spec
     // and the daemon's own status lines for it (shown beside the document, never spliced into the Markdown).
-    const held = {markdown: data.markdown, bytes: data.bytes, renderedAt: data.renderedAt, request: data.request || request, label: selection.label, selection,
+    const held = {markdown: data.markdown, bytes: data.bytes, renderedAt: data.renderedAt, request, label: data.view_resolution?.title || selection.label, selection,
+      resolution: data.view_resolution || null, rootSummary: data.root_summary || null,
       rows: Array.isArray(data.rows) ? data.rows : null, spec: data.render_spec && typeof data.render_spec === 'object' ? data.render_spec : null,
-      notices: Array.isArray(data.notices) ? data.notices.filter(line => typeof line === 'string' && line.trim()) : []};
+      notices: Array.isArray(data.notices) ? data.notices.map(line => typeof line === 'string' ? line : line?.message)
+        .filter(line => typeof line === 'string' && line.trim()) : []};
     held.dates = documentDates(held);  // held with this reply; Source/Find/image paints never walk the outline again
     held.view = selection.view || held.request.options || {};
     held.archives = held.request.options?.include_archives === true;
@@ -1070,9 +1093,11 @@ const glimpseView = (() => {
     try {
       const response = await fetch('/api/glimpse/catalog');
       const data = await response.json().catch(() => ({error: 'HTTP ' + response.status + ' with no readable reply'}));
-      if (!response.ok) throw new Error(data.error || 'HTTP ' + response.status);
+      if (!response.ok) throw new Error(data.error?.message || data.error || 'HTTP ' + response.status);
       state.catalog = {docks: data.docks || [], groups: data.groups || []};
-      errors.textContent = (data.errors || []).map(e => (e.source === 'groups' ? 'Slice groups' : 'Docks') + ' unavailable: ' + e.error).join('\n');
+      errors.textContent = Array.isArray(data.notices) && data.notices.length
+        ? data.notices.map(e => typeof e === 'string' ? e : e.message).filter(Boolean).join('\n')
+        : (data.errors || []).map(e => (e.source === 'groups' ? 'Slice groups' : 'Docks') + ' unavailable: ' + (e.error?.message || e.error)).join('\n');
     } catch (e) {
       state.catalog = {docks: [], groups: []};
       errors.textContent = 'Docks and slice groups unavailable (a pasted handle still works) · ' + e.message;
@@ -1093,7 +1118,7 @@ const glimpseView = (() => {
     try {
       const response = await fetch('/api/glimpse/docks', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(asked)});
       const data = await response.json().catch(() => ({error: 'HTTP ' + response.status + ' with no readable reply'}));
-      if (!response.ok) throw new Error((data.error || 'HTTP ' + response.status) + (response.status === 404 ? ' (this list needs the pane server restarted once)' : ''));
+      if (!response.ok) throw new Error((data.error?.message || data.error || 'HTTP ' + response.status) + (response.status === 404 ? ' (this list needs the pane server restarted once)' : ''));
       if (seq !== sheet.reads) return false;
       if (data.errors?.length) error = data.errors.map(e => e.error).join('\n');
       else { state.catalog = {...(state.catalog || {groups: []}), docks: Array.isArray(data.docks) ? data.docks : []}; state.docksShown = asked; }
@@ -1424,6 +1449,9 @@ const glimpseView = (() => {
     const selection = held?.selection;
     if (!selection) return null;
     if (typeof selection.focus?.uuid === 'string' && selection.focus.uuid) return selection.focus.uuid;
+    if (['node', 'subtree', 'dock'].includes(held.resolution?.kind) && held.resolution.canonical_handle) {
+      return held.resolution.canonical_handle;
+    }
     if (selection.estateOf) return selection.estateOf.handle || null;  // a named estate shown: where its node lives
     const value = (selection.base || selection).value;
     if (!value || typeof value !== 'object' || Array.isArray(value) || selection.kind === 'estate') return null;
@@ -1453,7 +1481,7 @@ const glimpseView = (() => {
     try {
       const response = await fetch('/api/glimpse/ancestors', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({handle, uuids: anc.uuids})});
       const data = await response.json().catch(() => ({error: 'HTTP ' + response.status + ' with no readable reply'}));
-      if (!response.ok) throw new Error((data.error || 'HTTP ' + response.status) + (response.status === 404 ? ' (this needs the pane server restarted once)' : ''));
+      if (!response.ok) throw new Error((data.error?.message || data.error || 'HTTP ' + response.status) + (response.status === 404 ? ' (this needs the pane server restarted once)' : ''));
       if (typeof data.markdown !== 'string') throw new Error('the reply carried no Markdown');
       if (seq !== anc.seq) return false;
       anc.markdown = data.markdown;
@@ -1544,7 +1572,7 @@ const glimpseView = (() => {
         body: JSON.stringify({handle, ...(choice.candidate ? {candidate: choice.candidate} : {}), ...(choice.call ? {call: choice.call} : {})})});
       const data = await response.json().catch(() => ({error: 'HTTP ' + response.status + ' with no readable reply'}));
       if (!current()) return false;
-      if (!response.ok) throw new Error((data.error || 'HTTP ' + response.status) + (response.status === 404 ? ' (this needs the pane server restarted once)' : ''));
+      if (!response.ok) throw new Error((data.error?.message || data.error || 'HTTP ' + response.status) + (response.status === 404 ? ' (this needs the pane server restarted once)' : ''));
       if (!choice.candidate) { writer.data = data; paintWriters(data); }
       if (data.found && data.ambiguous && !choice.candidate) {
         say(data.message || 'Several candidate conversations; choose one from the list.'); return true;

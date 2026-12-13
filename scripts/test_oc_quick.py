@@ -370,14 +370,26 @@ def test_full_launch_writes_records_in_order_and_starts_only_the_init_conductor(
 
 
 @pytest.fixture
-def birth_launch(tmp_path, monkeypatch):
-    """Exercise the real launch and card writers with an in-memory Workflowy transport and private card files."""
+def birth_launch(tmp_path, monkeypatch, _private_engine_store):
+    """Exercise the real launch and card writers with an in-memory Workflowy transport and migrated CardsStore."""
     from types import SimpleNamespace
     import oc_card
     import oc_managers
     import oc_receipt
     import oc_seat_posture
     import program_cards
+    from engine.prog import ProgRecords, ensure as ensure_prog
+    from engine.prog import cards as cards_mod, reports as reports_mod
+    from engine.store import Store
+
+    with Store.open() as store:
+        ensure_prog(store)
+        cards_mod.ensure(store)
+        reports_mod.ReportsStore(store)
+        ProgRecords(store).mark_migrated(at=1_796_000_000.0)
+        with store.write("prog") as tx:
+            tx.execute("INSERT OR REPLACE INTO prog_cards_meta(key, value) VALUES ('migrated_at', ?)",
+                       ("1796000000.0",))
 
     root_id = "01234567-89ab-cdef-0123-456789abcdef"
     root, children, events, warnings = {}, [], [], []
@@ -1592,7 +1604,10 @@ if __name__ == "__main__":
 
 
 @pytest.mark.parametrize('flags', [[], ['--purpose', ''], ['--purpose', 'x' * 1401],
-                                  ['--purpose', 'ok', '--owed', 'Dan: ' + 'x' * 1400]])
+                                  ['--purpose', 'ok', '--owed', 'Dan: prose rejected'],
+                                  ['--purpose', 'ok', '--owed-item', 'x' * 1400],
+                                  ['--purpose', 'ok', '--owed-item', 'ok', '--owed-owners', 'not_an_actor'],
+                                  ['--purpose', 'ok', '--owed-json', '{"text": 123}']])
 def test_bad_purpose_or_owed_refused_before_any_launch_write(tmp_path, monkeypatch, flags):
     job = tmp_path / 'job.md'
     job.write_text('Do it')
@@ -1640,6 +1655,79 @@ def test_write_root_never_reads_or_edits_the_board(monkeypatch):
     assert calls == [('node', 'edit', {'node_handle': '[ap:ROOT01]', 'note': 'root note', 'return_diff': False}),
                      ('card', '[ap:ROOT01]', {'purpose': 'Why Dan wants it.', 'owed': None,
                                              'by': 'launcher', 'kind': 'quick'})]
+
+
+def test_structured_owed_flags_pass_typed_records_to_birth_card(tmp_path, monkeypatch):
+    job = tmp_path / 'job.md'
+    job.write_text('Do it')
+    captured = {}
+    real_validate = oc_quick.validate_birth
+
+    def record_validate(purpose, owed=None, **kw):
+        captured['validated'] = owed
+        return real_validate(purpose, owed, **kw)
+
+    async def fake_check(*a, **kw):
+        return {'parent': {'uuid': 'u-parent'}, 'maps': [], 'skyview': None}
+
+    monkeypatch.setattr(oc_quick, 'validate_birth', record_validate)
+    monkeypatch.setattr(oc_quick, 'check', fake_check)
+    monkeypatch.setattr(oc_quick, 'check_runtimes', lambda *a, **kw: None)
+    monkeypatch.setattr(oc_quick, 'primary_manager_session', lambda: '401')
+    monkeypatch.setattr(sys, 'argv', [
+        'oc_quick.py', '--parent', '[ap:DOCK01]', '--title', 'test', '--job', str(job),
+        '--route', 'scouted', '--authority', AUTH, '--purpose', 'Why Dan wants it.',
+        '--row', 'IMPL.primary',
+        '--owed-item', 'Confirm rollout order', '--owed-owners', 'manager,dan',
+        '--owed-kind', 'decision', '--owed-urgency', 'immediate', '--dry-run',
+    ])
+    assert oc_quick.main() == 0
+    items = captured['validated']
+    assert isinstance(items, list) and len(items) == 1
+    assert items[0]['text'] == 'Confirm rollout order'
+    assert items[0]['owners'] == ['dan', 'manager']
+    assert items[0]['action_kind'] == 'decision'
+    assert items[0]['urgency'] == 'immediate'
+    assert items[0]['state'] == 'open'
+    assert isinstance(items[0]['owed_id'], str) and items[0]['owed_id']
+
+
+def test_owed_json_and_owed_none_at_birth(tmp_path, monkeypatch):
+    job = tmp_path / 'job.md'
+    job.write_text('Do it')
+    captured = []
+    real_validate = oc_quick.validate_birth
+
+    def record_validate(purpose, owed=None, **kw):
+        captured.append(owed)
+        return real_validate(purpose, owed, **kw)
+
+    async def fake_check(*a, **kw):
+        return {'parent': {'uuid': 'u-parent'}, 'maps': [], 'skyview': None}
+
+    monkeypatch.setattr(oc_quick, 'validate_birth', record_validate)
+    monkeypatch.setattr(oc_quick, 'check', fake_check)
+    monkeypatch.setattr(oc_quick, 'check_runtimes', lambda *a, **kw: None)
+    monkeypatch.setattr(oc_quick, 'primary_manager_session', lambda: '401')
+
+    payload = json.dumps([{'owed_id': 'ow-1', 'text': 'Review delta', 'owners': ['manager'], 'action_kind': 'review'}])
+    monkeypatch.setattr(sys, 'argv', [
+        'oc_quick.py', '--parent', '[ap:DOCK01]', '--title', 'test', '--job', str(job),
+        '--route', 'scouted', '--authority', AUTH, '--purpose', 'Why Dan wants it.',
+        '--row', 'IMPL.primary', '--owed-json', payload, '--dry-run',
+    ])
+    assert oc_quick.main() == 0
+    assert captured[-1][0]['owed_id'] == 'ow-1'
+    assert captured[-1][0]['owners'] == ['manager']
+    assert captured[-1][0]['action_kind'] == 'review'
+
+    monkeypatch.setattr(sys, 'argv', [
+        'oc_quick.py', '--parent', '[ap:DOCK01]', '--title', 'test', '--job', str(job),
+        '--route', 'scouted', '--authority', AUTH, '--purpose', 'Why Dan wants it.',
+        '--row', 'IMPL.primary', '--owed', 'none', '--dry-run',
+    ])
+    assert oc_quick.main() == 0
+    assert captured[-1] == []
 
 
 def test_the_launch_output_keeps_todays_bytes_and_moves_the_inbox_agents_watch_line_last():

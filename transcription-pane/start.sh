@@ -107,8 +107,8 @@ with open(pid_path, "w", encoding="utf-8") as fh:
     fh.write(f"{proc.pid}\n")
 EOF
   local new_pid
-  new_pid="$(cat "$PID")"
-  if [ -f "$WITNESS" ]; then
+  new_pid=$(cat "$PID" 2>/dev/null || true)
+  if [ -n "$new_pid" ] && [ -f "$WITNESS" ]; then
     "$PY" "$WITNESS" write --file "$REG" --service manager-app --pid "$new_pid" --port 9911 \
       --commit "${COMPANION_COMMIT:-}" --mode published ||
       echo "[pane] registration not written; status will fall back to the pid file" >&2

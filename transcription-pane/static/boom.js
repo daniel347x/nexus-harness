@@ -269,6 +269,36 @@ const opcBoom = (() => {
       if (!lead.status) return who + ' · state unknown';
       return who + ' ' + lead.status + (lead.status === 'idle' && known(lead.updatedAt) ? ' ' + ago(lead.updatedAt, model.now()).replace(' ago', '') : '');
     }
+    function owedActorLabel(actor) {
+      const key = String(actor || '').trim().toLowerCase();
+      if (!key) return '';
+      const rawMeta = typeof globalThis.opcAppMetadata?.get === 'function'
+        ? globalThis.opcAppMetadata.get() : globalThis.opcAppMetadata;
+      const noteLabel = rawMeta?.note_parts?.labels?.[key];
+      if (typeof noteLabel === 'string' && noteLabel.trim()) return noteLabel.trim();
+      const standing = Array.isArray(rawMeta?.standing_agents)
+        ? rawMeta.standing_agents.find(a => a && a.id === key) : null;
+      if (typeof standing?.name === 'string' && standing.name.trim()) return standing.name.trim();
+      const role = Array.isArray(rawMeta?.stamp_rows?.roles)
+        ? rawMeta.stamp_rows.roles.find(r => r && r.seat_role_id === key && typeof r.display_label === 'string' && r.display_label.trim())
+        : null;
+      if (role) return role.display_label.trim();
+      return key;
+    }
+    function openOwedItems(items) {
+      if (!Array.isArray(items)) return [];
+      return items.filter(item => {
+        if (typeof item === 'string') return Boolean(item.trim());
+        return Boolean(item && typeof item === 'object' && item.state === 'open');
+      });
+    }
+    function formatOwedItem(item) {
+      if (typeof item === 'string') return item;
+      const textValue = typeof item?.text === 'string' ? item.text.trim() : '';
+      const owners = Array.isArray(item?.owners) ? item.owners.map(owedActorLabel).filter(Boolean) : [];
+      const prefix = owners.join(' + ');
+      return prefix && textValue ? prefix + ': ' + textValue : (textValue || prefix);
+    }
     function row(entry) {
       const program = entry.kind === 'program', box = el('div', 'boom-row');
       box.dataset.kind = entry.kind; box.dataset.group = entry.group; box.dataset.handle = entry.handle || '';
@@ -284,7 +314,7 @@ const opcBoom = (() => {
       if (entry.sealed) bits.push('sealed ' + entry.sealed);
       meta.textContent = bits.filter(Boolean).join(' · ');
       box.append(top, meta);
-      const owed = Array.isArray(entry.owed) ? entry.owed.filter(Boolean) : [];
+      const owed = openOwedItems(entry.owed).map(formatOwedItem).filter(Boolean);
       if (owed.length) box.append(el('div', 'boom-row-owed', 'Owed: ' + owed[0] + (owed.length > 1 ? ' (+' + (owed.length - 1) + ')' : '')));
       for (const marker of entry.markers || []) box.append(el('div', 'boom-row-marker', marker));
       if (!program && ui.expanded.has(entry.handle)) {
@@ -387,10 +417,11 @@ const opcBoom = (() => {
       if (!card) return block('card', 'Card', null, [el('div', 'boom-dim', '📇 No card yet.')]);
       const parts = [];
       const stamp = part => [part.state, known(part.at) ? when(part.at) : null, part.by ? 'by ' + part.by : null].filter(Boolean).join(' · ');
-      if (card.owed?.items?.length) {
+      const openCardOwed = openOwedItems(card.owed?.items);
+      if (openCardOwed.length) {
         const owed = el('div', 'boom-card-part boom-owed');
         owed.append(el('div', 'boom-card-head', 'Owed · ' + stamp(card.owed)));
-        const list = el('ul', 'boom-owed-list'); for (const item of card.owed.items) list.append(el('li', null, item)); owed.append(list);
+        const list = el('ul', 'boom-owed-list'); for (const item of openCardOwed) list.append(el('li', null, formatOwedItem(item))); owed.append(list);
         parts.push(owed);
       }
       if (card.result) {
@@ -519,10 +550,10 @@ const opcBoom = (() => {
       const detail = entryOf(payload, handle)?.detail;
       if (payload && !detail) parts.push(el('div', 'boom-dim', 'This snapshot carries no expanded detail for ' + handle + '.'));
       if (detail) {
-        const owed = (entry.owed || []).filter(Boolean);
-        if (owed.length && !entry.card?.owed?.items?.length) {
+        const owed = openOwedItems(entry.owed);
+        if (owed.length && !openOwedItems(entry.card?.owed?.items).length) {
           const box = el('div', 'boom-owed'); box.append(el('div', 'boom-card-head', 'Owed'));
-          const list = el('ul', 'boom-owed-list'); for (const item of owed) list.append(el('li', null, item)); box.append(list); parts.push(box);
+          const list = el('ul', 'boom-owed-list'); for (const item of owed) list.append(el('li', null, formatOwedItem(item))); box.append(list); parts.push(box);
         }
         parts.push(summaryBlock(detail.summary, payload.asOf), cardBlock(entry.card));
         const conductors = Array.isArray(detail.conductors) ? detail.conductors : [];

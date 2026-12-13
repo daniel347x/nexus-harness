@@ -135,6 +135,10 @@ def test_home_expands_at_load_not_import(tmp_path, monkeypatch):
 
 def test_mark_paths_and_locks(tmp_path):
     loaded = settings.load()
+    assert settings.MARK_FILES == {key: entry['file'] for key, entry in settings.MARK_STORAGE.items()}
+    assert settings.FOLDER_MARKS == frozenset(
+        key for key, entry in settings.MARK_STORAGE.items() if entry['is_folder'])
+    assert all(type(entry['is_folder']) is bool for entry in settings.MARK_STORAGE.values())
     assert settings.MARK_FILES == {
         'stars': 'session-pins.json', 'showcase': 'sidebar-showcase.json',
         'bookmarks': 'program-bookmarks.json', 'session_notes': 'session-notes.json', 'names': 'session-names.json',

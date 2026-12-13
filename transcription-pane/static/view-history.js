@@ -16,20 +16,58 @@
 // Saved views: a ★ on a Recent-roots card (or ⋯ → ★ Save this view) saves that root's typed descriptor and note,
 // permanently, on the marks layer (marks.js kind view-saved, keyed view:<view_id>), so a later dig never changes it and
 // the other device paints the same root; the list's All ⇄ ★ Saved switch shows them.
+// The note bound, the Anchor Point grammar and the generic headings a card's description skips all come from the page's
+// one App metadata payload (app-metadata.js, GET /api/app/metadata), read at call time; this file keeps no copy of them.
 const opcViewHistory = (() => {
   const VERSION = 1, MAX_ENTRIES = 50, NAME_MAX = 2048, TITLE_MAX = 256, DESC_MAX = 256, LINE_MAX = 300, CARDS_MAX = 12, STORE_MAX = 96 * 1024;
   const VIEW_TRAILS_MAX = 30;  // per-view local trails kept on this device, most recently written first
   // Presentation is shorter than stored metadata: filtering still sees the whole available name/description.
   const METADATA_DESC_MAX = 320;
-  const OUTER_BYTES = 120 * 1024, NOTE_MAX = 16000, SAVE_MS = 700, SAVED_NOTE_MAX = NOTE_MAX, UNDO_MS = 10000;
-  const AP = /^\[ap:([A-Za-z0-9]{3,16})\]$/, HEX = /^([0-9a-f]{8})(?:-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})?$/i;
+  const OUTER_BYTES = 120 * 1024, SAVE_MS = 700, UNDO_MS = 10000;
+  const HEX = /^([0-9a-f]{8})(?:-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})?$/i;
+  // The one App metadata payload (app-metadata.js, GET /api/app/metadata): the note bound, the Anchor Point grammar and
+  // the generic headings a View summary skips. Read at call time, never at load, and this file keeps no copy of them.
+  function appMetadata() {
+    const holder = globalThis.opcAppMetadata;
+    if (!holder || typeof holder !== 'object') throw new Error('view-history.js: app metadata is not loaded; app-metadata.js must run before any View consumer');
+    const payload = typeof holder.get === 'function' ? holder.get() : holder;
+    if (!payload || typeof payload !== 'object') throw new Error('view-history.js: app metadata is empty');
+    return payload;
+  }
+  function noteLimit() {
+    const limit = appMetadata().note_parts?.note_limit;
+    if (!Number.isFinite(limit)) throw new Error('view-history.js: app metadata carries no note_parts.note_limit');
+    return limit;
+  }
+  // An Anchor Point's one identity grammar: the server's inline pattern, else its handle pattern, else its bare pattern,
+  // anchored to the whole handle. The core is the text between '[ap:' and ']', in the case it was written.
+  let anchorCache = {source: null, regex: null};
+  function anchorRegex() {
+    const anchor = appMetadata().identities?.anchor;
+    if (!anchor || typeof anchor !== 'object') throw new Error('view-history.js: app metadata carries no identities.anchor grammar');
+    const pattern = anchor.inline_pattern || anchor.pattern || anchor.ap_pattern;
+    if (typeof pattern !== 'string' || !pattern) throw new Error('view-history.js: app metadata identities.anchor carries no pattern');
+    const source = '^(?:' + pattern + ')$';
+    if (anchorCache.source !== source) anchorCache = {source, regex: new RegExp(source)};
+    return anchorCache.regex;
+  }
+  // The generic note headings a card's first useful line skips (view_summary.skip_headings), compiled once per list.
+  let headingCache = {source: null, regex: null};
+  function headingRegex() {
+    const headings = appMetadata().view_summary?.skip_headings;
+    if (!Array.isArray(headings)) throw new Error('view-history.js: app metadata carries no view_summary.skip_headings');
+    const words = headings.filter(word => typeof word === 'string' && word).map(word => word.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'));
+    const source = words.length ? words.join('|') : null;
+    if (headingCache.source !== source) headingCache = {source, regex: source ? new RegExp('^#{1,6}\\s+(?:' + source + ')\\s*$', 'i') : null};
+    return headingCache.regex;
+  }
   const PICK = Object.freeze({dock: 'Dock', group: 'Slice group', parcel: 'Parcel', estate: 'Estate'});
   const HOW = Object.freeze({node: 'Node', subtree: 'Subtree', dock: 'Dock'});
   const DEVICE = Object.freeze({phone: 'phone', desktop: 'desktop', page: 'View page', framed: 'View frame'});
   // One identity for a handle: an Anchor Point by its core, a UUID by its first 8 hex (a socket is stored either way).
   function handleKey(handle) {
-    const s = String(handle || '').trim(), ap = AP.exec(s);
-    if (ap) return 'ap:' + ap[1].toUpperCase();
+    const s = String(handle || '').trim(), ap = anchorRegex().exec(s);
+    if (ap) return 'ap:' + ap[0].slice(4, -1).toUpperCase();
     const hex = HEX.exec(s);
     return hex ? 'hex:' + hex[1].toLowerCase() : null;
   }
@@ -124,15 +162,17 @@ const opcViewHistory = (() => {
     return chars.slice(0, left).join('').trimEnd() + '…' + chars.slice(start).join('').trimStart();
   }
   // Metadata keeps the existing 320-character preview for Filter; only rootText/innerText shorten the displayed copy.
-  // A note's first useful line, not a blank, provenance trail, divider, fence or hidden comment. A heading is useful.
+  // A note's first useful line, not a blank, provenance trail, divider, fence or a generic heading the server names
+  // (view_summary.skip_headings). Any other heading is useful.
   function descriptionLine(note, max = METADATA_DESC_MAX) {
     let comment = false;
+    const headings = headingRegex();
     for (let line of String(note || '').split(/\r?\n/)) {
       line = line.trim();
       if (comment) { if (line.includes('-->')) comment = false; continue; }
       if (line.startsWith('<!--')) { comment = !line.includes('-->'); continue; }
       if (!line || /^(?:↩|```|~~~|[-*_]{3,}\s*$)/.test(line)) continue;
-      if (/^#{1,6}\s+(?:Task|Purpose|Result|Overview|Description|Contents|Summary|Context|Background|Introduction)\s*$/i.test(line)) continue;
+      if (headings && headings.test(line)) continue;
       return middle(line.replace(/^#{1,6}\s+/, '').replace(/^>\s?/, ''), max);
     }
     return '';
@@ -203,7 +243,7 @@ const opcViewHistory = (() => {
 
   // @beacon[
   //   id=opc-pane@viewHistory,
-  //   slice_labels=opc-pane,
+  //   slice_labels=opc-pane,opc-app-surface,
   //   kind=ast,
     //   comment=Owns View's inner history, shared Recent roots, saved views and the name-first header. Recent and saved roots are the server's opaque view:<view_id>; the back/forward trail lives only in this device's typed localStorage view_trail wrapper (no entries/cursor ever reaches the server) and each root also keeps its own copy under <storageKey>:view:<vid> in a 30-entry LRU, so switching roots restores that root's digging. A bare old record upgrades in place on read. Saved views and typed Recent cards paint from descriptors with no server trail (group/parcel/estate rebuild their pick selection from renderSpec) and their note ops ride the opaque key. Snapshot and restore carry the local trail through a report's frame navigation; saved doors keep their opening-only mode and cards keep whole Markdown notes with 256-character name/description cuts. A render that resolves the active handle root's own name or description persists them with one typed descriptor-only visit, and posts nothing once the listed card already carries the same words.,
   // ]
@@ -857,14 +897,14 @@ const opcViewHistory = (() => {
       if ((Number(data.versionCount) || data.versions.length) > 1) {
         const join = el('button', 'opc-note-button opc-note-versions-join', 'Keep both joined');
         join.type = 'button'; join.dataset.act = 'join-versions';
-        join.title = 'Save the exact versions joined, as an ordinary note. A join over 16,000 characters stays here and is not the current note.';
+        join.title = 'Save the exact versions joined, as an ordinary note. A join over ' + noteLimit().toLocaleString() + ' characters stays here and is not the current note.';
         join.addEventListener('click', event => {
           event.preventDefault(); event.stopPropagation();
-          const joined = joinInline(data.versions, currentText);
-          if (joined.length > NOTE_MAX) {
+          const joined = joinInline(data.versions, currentText), limit = noteLimit();
+          if (joined.length > limit) {
             const words = el('pre', 'opc-note-version-text'); words.textContent = joined;
             list.append(el('p', 'opc-note-versions-status', 'Joined note is ' + joined.length.toLocaleString() +
-              ' characters, over the 16,000 current-note limit, so it is not the current note. The full words stay here; nothing was cut.'), words);
+              ' characters, over the ' + limit.toLocaleString() + ' current-note limit, so it is not the current note. The full words stay here; nothing was cut.'), words);
             return;
           }
           void applyInlineVersion(joined);
@@ -1195,7 +1235,7 @@ const opcViewHistory = (() => {
     }
     function noteEditor() {
       const box = el('div', 'g-rnote'), area = el('textarea', 'g-rnote-text'), row = el('div', 'g-rnote-row');
-      area.rows = 3; area.maxLength = NOTE_MAX; area.value = outer.editing.text;
+      area.rows = 3; area.maxLength = noteLimit(); area.value = outer.editing.text;
       area.setAttribute('aria-label', outer.editing.saved ? 'Your note on this saved view' : 'Your note on this root');
       area.placeholder = 'Why this root matters (the grouped screenshots, the bake-off, …)';
       area.addEventListener('input', () => { if (outer.editing) { outer.editing.text = area.value; paintPanel(); } });

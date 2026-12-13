@@ -53,9 +53,10 @@ from claude_headless.catalog.rules import has_fault
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from oc_common import prose_flag  # noqa: E402  — the one prose flag funnel
+from seat_roles import LAUNCH_ROLES, SEAT_ROLES  # noqa: E402  — the TOML role registries (config/seat_roles.toml)
 import oc_backend  # noqa: E402
 from oc_backend import (_CANONICAL, EXIT_ATTENTION, EXIT_CONTEXT, EXIT_DONE, EXIT_ERROR, EXIT_NO_HOST,  # noqa: E402
-                        EXIT_HANDED_OVER, EXIT_RUNNING, EXIT_UNKNOWN, LAUNCH_ROLES, HostConnection, SeatBusy, SeatError, backend_for,
+                        EXIT_HANDED_OVER, EXIT_RUNNING, EXIT_UNKNOWN, HostConnection, SeatBusy, SeatError, backend_for,
                         claude_launch_choice, account_text, selected_account, asks_questions, busy_sessions,
                         conductor_fork,
                         cursor_seq, host_socket, hhmm, is_claude_handle, load_settings, quota_guard, quota_line,
@@ -1029,7 +1030,7 @@ def launch_preconditions(host, *, role: str, settings: dict | None, socket: str 
     under the host's launch lock: the seat cap (``seats_below``) wherever quota_guard applies it (never for a Conductor
     fork, oc_backend.conductor_fork of ``labels``), and ``socket_idle`` where the caller's socket guard ran
     (``socket``). None on a host that does not announce them."""
-    from oc_backend import SEAT_ROLES, conductor_fork
+    from oc_backend import conductor_fork
     if not (getattr(host, "health", None) or {}).get("launch_preconditions"):
         return None
     preconditions = {}

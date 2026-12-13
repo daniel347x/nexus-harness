@@ -1,15 +1,21 @@
 """P3's append-only consumer projection never authorizes or gates native work."""
 import asyncio
 import json
+import os
 from pathlib import Path
+import sqlite3
 
 import pytest
 
 import conductor_bookkeeping as B
+from engine.relay.store import RelayNotMigrated, RelayStore
+from engine.room import Room
+from engine.store import Store
 import usage_db_phases
 from test_conductor_bookkeeping_forms import run_block
 from test_oc_step import StepRuntime, episode, execute, full_job, install, start_for
 from test_oc_handoff import (
+    _legacy_room_seam,
     test_handoff_carries_without_recounting,
     test_handoff_state_and_open_prefix_size_tracking,
 )
@@ -116,11 +122,12 @@ def test_interrupted_final_line_is_repaired_from_the_durable_pending_record(tmp_
 def test_native_episode_adapters_use_owner_clocks_and_ignore_copied_calls(monkeypatch):
     import oc_client
     import oc_claude
-    import oc_seat
+    import seat_turn
     born = 1800000000000
     messages = [{"id": "msg_own", "type": "assistant", "time": {"created": born + 10, "completed": born + 20}},
                 {"id": "msg_idle", "type": "idle", "time": {"created": born + 30}}]
-    monkeypatch.setattr(oc_seat, "wait_phase", lambda target: ("done", messages, ""))
+    monkeypatch.setattr(seat_turn, "turn_end", lambda target: seat_turn.TurnEnd(
+        phase="done", reasons=("The newest turn is complete.",), evidence={"messages": messages}))
     monkeypatch.setattr(oc_client, "oc_get", lambda *args, **kwargs: {"time": {"created": born}})
     first = B.seat_return_evidence("ses_worker", program="[ap:PROG]")
     assert first["returned_at"] == B._utc(born + 30, milliseconds=True)
@@ -140,28 +147,60 @@ def test_native_episode_adapters_use_owner_clocks_and_ignore_copied_calls(monkey
     assert B.seat_return_evidence("cc-worker", program="[ap:PROG]") is None
 
 
-def test_relay_episode_adapter_uses_terminal_owner_generation(monkeypatch):
-    import oc_relay
-    state = {"series": "[ap:SERIES]", "outcome": {"code": 3, "reason": "check_due"},
-             "ended": "2026-12-01T07:00:00+00:00"}
-    monkeypatch.setattr(oc_relay.SeriesStore, "read", lambda self: state)
+@pytest.fixture
+def relay_db(tmp_path, monkeypatch):
+    """A migrated SQLite relay, with no legacy relay state in either isolated home."""
+    monkeypatch.setenv("OC_ENGINE_DIR", str(tmp_path))
+    monkeypatch.setenv("HOME", str(tmp_path / "empty_home"))
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "empty_state"))
+    path = tmp_path / "engine.sqlite3"
+    with Store.open(path) as store:
+        relays = RelayStore(store)
+        with store.write("relay") as tx:
+            tx.execute("INSERT INTO relay_meta(key, value) VALUES ('migrated_at', ?)", ("1796108400",))
+        relays.create_series(
+            "[ap:SERIES]", program_ap="[ap:PROG]", standing_prompt_ap="[ap:PROMPT]",
+            standing_prompt_sha256="c" * 64, worktree_path=str(tmp_path / "wt"),
+            branch="test/relay-evidence", base_sha="1" * 40, head_sha="1" * 40,
+            started_at=1796108300,
+        )
+    return path
+
+
+def test_relay_episode_adapter_uses_terminal_owner_generation(relay_db):
+    with Store.open(relay_db) as store:
+        RelayStore(store).finish_series(
+            "[ap:SERIES]", outcome_code=3, outcome_reason="check_due", finished_at=1796108400)
     first = B.relay_return_evidence("[ap:SERIES]", program="[ap:PROG]")
     assert first["kind"] == "relay" and first["returned_at"] == "2026-12-01T07:00:00Z"
+    with Store.reader(relay_db) as store:
+        state = Room(store).relay_status("[ap:SERIES]")["data"]
+    assert first["return_id"] == B._digest(["[ap:PROG]", "[ap:SERIES]", state["ended"], state["outcome"]])
     assert first == B.relay_return_evidence("[ap:SERIES]", program="[ap:PROG]")
-    state["ended"] = "2026-12-01T07:01:00+00:00"
+    with Store.open(relay_db) as store:
+        RelayStore(store).finish_series(
+            "[ap:SERIES]", outcome_code=3, outcome_reason="check_due", finished_at=1796108460)
     assert first["return_id"] != B.relay_return_evidence("[ap:SERIES]", program="[ap:PROG]")["return_id"]
-    state["outcome"] = None
+    with Store.open(relay_db) as store:
+        RelayStore(store).resume_series("[ap:SERIES]")
     assert B.relay_return_evidence("[ap:SERIES]", program="[ap:PROG]") is None
+    assert B.relay_return_evidence("[ap:ABSENT]", program="[ap:PROG]") is None
 
 
-def test_interim_relay_clock_requires_the_actual_wait_and_piece_kind_is_explicit(monkeypatch, tmp_path):
-    import oc_relay
-    state = {"interim_return": {"report": "[ap:REPORT]", "consumed": True}}
-    monkeypatch.setattr(oc_relay.SeriesStore, "read", lambda self: state)
+def test_interim_relay_clock_requires_the_actual_wait_and_piece_kind_is_explicit(relay_db, tmp_path):
+    with Store.open(relay_db) as store:
+        RelayStore(store).set_interim_return("[ap:SERIES]", report_ap="[ap:REPORT]", consumed=False)
+    assert B.relay_return_evidence(
+        "[ap:SERIES]", program="[ap:PROG]", observed_at="2026-12-01T07:05:00Z") is None
+    with Store.open(relay_db) as store:
+        RelayStore(store).consume_interim_return("[ap:SERIES]")
     assert B.relay_return_evidence("[ap:SERIES]", program="[ap:PROG]") is None
     first = B.relay_return_evidence("[ap:SERIES]", program="[ap:PROG]", observed_at="2026-12-01T07:05:00Z")
     later = B.relay_return_evidence("[ap:SERIES]", program="[ap:PROG]", observed_at="2026-12-01T07:06:00Z")
     assert first["return_id"] == later["return_id"]
+    assert first["return_id"] == B._digest(["[ap:PROG]", "[ap:SERIES]", "[ap:REPORT]", "interim"])
+    assert first["returned_at"] == "2026-12-01T07:05:00Z"
+    assert later["returned_at"] == "2026-12-01T07:06:00Z"
     path = str(tmp_path / "returns.jsonl")
     B.observe_return(first, observation_file=path)
     assert B.observe_return(later, observation_file=path)["returned_at"] == first["returned_at"]
@@ -169,6 +208,87 @@ def test_interim_relay_clock_requires_the_actual_wait_and_piece_kind_is_explicit
     assert B.observe_return(author, observation_file=path)["kind"] == "seat"
     check = {**episode("cc-piece-check"), "kind": "in_series_piece_check", "series": "[ap:SERIES]"}
     assert B.observe_return(check, observation_file=path)["kind"] == "in_series_piece_check"
+
+
+def test_relay_reconcile_start_uses_room_owner_or_terminal_evidence(relay_db):
+    import proc_witness
+    compiled, job = {"owner": "relay", "verb": "start"}, {"key": "main", "kind": "relay"}
+    with Store.reader(relay_db) as store:
+        room = Room(store)
+        runtime = B.BookkeepingRuntime(room=room)
+
+        def reconcile(target="[ap:SERIES]"):
+            return asyncio.run(runtime.reconcile_start(compiled, journal={}, job=job, receipt={"target": target}))
+
+        assert reconcile()["status"] == "unknown"
+        assert reconcile("[ap:ABSENT]")["status"] == "unknown"
+        witness = proc_witness.proc_witness(os.getpid())
+        assert witness is not None
+        with Store.open(relay_db) as writer:
+            RelayStore(writer).resume_series(
+                "[ap:SERIES]", owner_pid=witness["pid"], owner_start=str(witness["start_ticks"]),
+                owner_boot_id=witness["boot_id"])
+        assert reconcile()["status"] == "running"
+        with Store.open(relay_db) as writer:
+            RelayStore(writer).resume_series(
+                "[ap:SERIES]", owner_pid=99999999, owner_start="0", owner_boot_id="dead-boot")
+        assert reconcile()["status"] == "unknown"
+        with Store.open(relay_db) as writer:
+            RelayStore(writer).finish_series(
+                "[ap:SERIES]", outcome_code=0, outcome_reason="completed", finished_at=1796108400)
+        completed = reconcile()
+        assert completed["status"] == "running" and completed["evidence"]["owner_alive"] is False
+        assert store.read("SELECT 1")[0][0] == 1  # The supplied Room is borrowed, not closed.
+
+
+def test_relay_readers_propagate_migration_pending_and_close_owned_readers(relay_db, monkeypatch):
+    with Store.open(relay_db) as store:
+        with store.write("relay") as tx:
+            tx.execute("DELETE FROM relay_meta WHERE key = 'migrated_at'")
+    opened = []
+    reader = Store.reader
+
+    def traced_reader(*args, **kwargs):
+        store = reader(*args, **kwargs)
+        opened.append(store)
+        return store
+
+    monkeypatch.setattr(Store, "reader", traced_reader)
+    with pytest.raises(RelayNotMigrated):
+        B.relay_return_evidence("[ap:SERIES]", program="[ap:PROG]")
+    with pytest.raises(RelayNotMigrated):
+        asyncio.run(B.BookkeepingRuntime().reconcile_start(
+            {"owner": "relay", "verb": "start"}, journal={}, job={},
+            receipt={"target": "[ap:SERIES]"}))
+    assert len(opened) == 2 and all(store.read_only for store in opened)
+    for store in opened:
+        with pytest.raises(sqlite3.ProgrammingError, match="closed"):
+            store.read("SELECT 1")
+
+
+def test_relay_evidence_borrows_room_and_closes_owned_reader_on_success(relay_db, monkeypatch):
+    with Store.open(relay_db) as store:
+        RelayStore(store).finish_series(
+            "[ap:SERIES]", outcome_code=0, outcome_reason="completed", finished_at=1796108400)
+    owned = Store.reader(relay_db)
+    monkeypatch.setattr(Store, "reader", lambda: owned)
+    first = B.relay_return_evidence("[ap:SERIES]", program="[ap:PROG]")
+    with pytest.raises(sqlite3.ProgrammingError, match="closed"):
+        owned.read("SELECT 1")
+    with Store.open(relay_db) as store:
+        room = Room(store)
+        assert B.relay_return_evidence("[ap:SERIES]", program="[ap:PROG]", room=room) == first
+        assert store.read("SELECT 1")[0][0] == 1
+
+
+def test_relay_reader_errors_are_not_absent_state(relay_db, monkeypatch):
+    with Store.reader(relay_db) as store:
+        room = Room(store)
+        monkeypatch.setattr(room, "relay_status", lambda _: {
+            "ok": False, "error": {"code": "unknown_coverage", "message": "The store is unavailable."}})
+        with pytest.raises(B.BookkeepingError, match="store is unavailable") as error:
+            B.relay_return_evidence("[ap:SERIES]", program="[ap:PROG]", room=room)
+        assert error.value.code == "unknown_coverage"
 
 
 LEDGER_PROGRAM = "[ap:PROG]"

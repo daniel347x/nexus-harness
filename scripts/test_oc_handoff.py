@@ -15,8 +15,22 @@ from test_oc_step import episode
 
 
 class HandoffRuntime(EffectRuntime):
+    """The offline hand-over owner: a legacy, non-engine double.
+
+    A seeded store may supply tenure facts, but does not give this double the
+    SQLite saga's authority. The explicit fixture boundary below keeps these
+    authored-state tests legacy; test_engine_bookkeeping.py and the caller tests
+    exercise the real SQLite saga without that override.
+    """
+    engine_authority = False
+    # The fixture whose injected Room answers a legacy path that opens none itself.
+    current = None
+    instances = []
+
     def __init__(self, directory, *, quick=False):
         super().__init__(quick=quick)
+        HandoffRuntime.current = self
+        HandoffRuntime.instances.append(self)
         self.journal_directory = directory
         self.events, self.launched, self.cards = [], [], []
         self.launch_result = {"status": "bound", "phase": "bound", "target": "cc-successor",
@@ -102,6 +116,33 @@ class HandoffRuntime(EffectRuntime):
         self.events.append(("card", copy.deepcopy(card)))
         self.cards.append(copy.deepcopy(card))
         return {"written": True}
+
+
+@pytest.fixture(autouse=True)
+def _legacy_room_seam(monkeypatch):
+    """Keep this named legacy double out of the SQLite saga and use its injected
+    Room for quick-state measurement. Retain and close any real tenure reader;
+    production parsing, measurement and the unrelated real-saga fixtures stay intact."""
+    program_is_quick = B._program_is_quick
+    engine_backed = B._engine_backed
+    HandoffRuntime.current = None
+    HandoffRuntime.instances = []
+
+    def quick(root, *, room=None):
+        if room is None and HandoffRuntime.current is not None:
+            room = HandoffRuntime.current.room
+        return program_is_quick(root, room=room)
+
+    monkeypatch.setattr(B, "_program_is_quick", quick)
+    monkeypatch.setattr(B, "_engine_backed", lambda runtime: (
+        False if isinstance(runtime, HandoffRuntime) else engine_backed(runtime)))
+    yield
+    stores = {id(store): store for runtime in HandoffRuntime.instances
+              if (store := getattr(runtime, "store", None)) is not None}
+    for store in stores.values():
+        store.close()
+    HandoffRuntime.current = None
+    HandoffRuntime.instances = []
 
 
 def request_for(runtime, **changes):

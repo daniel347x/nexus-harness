@@ -265,7 +265,9 @@ def test_room_holds_emits_the_closed_refusal_code_independently_of_display_prose
     reading = NS(status=statuses[refusal], tenure=holder, why="当前权限无法确认")
     tenures = [{"session": SID, "number": 1}, current] if refusal == "retired" else [current] if holder else []
     view = NS(coverage={}, tenures=tenures)
-    meta = NS(_coverage=lambda: {}, program=lambda *args, **kwargs: view)
+    # The typed tenure reader, not ProgramView.tenures, now owns the retired-holder lookup.
+    meta = NS(_coverage=lambda: {}, program=lambda *args, **kwargs: view,
+              _read_seats_tenures=lambda **kwargs: [row for row in tenures if row["session"] == kwargs["session"]])
     monkeypatch.setattr(rules, "acting_conductor", lambda program: reading)
     with Store.memory() as store:
         answer = Room.over(store, meta=meta, clock=lambda: 100.0).holds(PROGRAM, session=SID, index_only=True)
@@ -275,8 +277,7 @@ def test_room_holds_emits_the_closed_refusal_code_independently_of_display_prose
 
 
 @pytest.mark.parametrize("code", POLICY_ERRORS)
-def test_room_policy_exposes_the_closed_policy_error_code_not_a_parsed_sentence(monkeypatch, code):
-    from engine.meta import index
+def test_room_policy_exposes_the_closed_policy_error_code_not_a_parsed_sentence(code):
     from engine.room import Room
     from engine.store import Store
 
@@ -287,13 +288,59 @@ def test_room_policy_exposes_the_closed_policy_error_code_not_a_parsed_sentence(
     }
     if code == "stale_workflowy_unreadable":
         record.update(policy={"model": "fixture"}, policy_json={"model": "fixture"})
-    monkeypatch.setattr(index, "program", lambda *args: None if code == "not_indexed" else record)
-    meta = NS(_coverage=lambda: {}, _fresh_policy=lambda program: record)
+    # W6-Engine-Typed keeps the closed presentation vocabulary but retires the live Workflowy policy read.
+    # Exercise every code at that presentation seam, and exercise the reachable typed reads separately below.
+    status = "stale" if code == "stale_workflowy_unreadable" else "unknown"
     with Store.memory() as store:
-        answer = Room.over(store, meta=meta, clock=lambda: 100.0).policy(
-            PROGRAM, index_only=code == "not_indexed", fresh=code not in ("not_indexed", "stale_workflowy_unreadable"))
+        answer = Room.over(store, meta=NS(_coverage=lambda: {}), clock=lambda: 100.0)._typed_policy_answer(
+            record, status=status, coverage={"index": code}, reason=record["policy_last_error"])
         assert answer["data"].get("policy_error_code") == code
-        assert answer["data"]["policy_last_error"] is not None
+        assert answer["data"]["observation"]["status"] == status
+        if status == "unknown":
+            assert answer["error"] == {"code": "unknown_coverage", "message": record["policy_last_error"]}
+        else:
+            assert answer["ok"] is True
+
+
+@pytest.mark.parametrize("code", ("not_indexed", "workflowy_unreadable", "stage_config_missing", None))
+def test_room_policy_reads_typed_authority_without_legacy_fallback(monkeypatch, code):
+    from engine.meta import index
+    from engine.prog import ProgRecords
+    from engine.room import Room
+    from engine.store import Store, StoreError
+
+    calls = []
+
+    def legacy(*args, **kwargs):
+        raise AssertionError("Room.policy must not read a retired Workflowy or Meta policy source")
+
+    def program_config(store, program):
+        calls.append(program)
+        if code == "workflowy_unreadable":
+            raise StoreError("策略读取不可用")
+        if code == "stage_config_missing":
+            return None
+        return NS(body={"kind": "full", "policy": {"model": "fixture"}, "policy_source": "stage_config",
+                        "stage_config_handle": "[ap:STAGE1]", "policy_revision": "fixture revision"},
+                  updated_at=99.0, version=1)
+
+    monkeypatch.setattr(index, "program", legacy)
+    monkeypatch.setattr(ProgRecords, "engine_typed_migrated_at",
+                        staticmethod(lambda store: None if code == "not_indexed" else 99.0))
+    monkeypatch.setattr(ProgRecords, "program_config", staticmethod(program_config))
+    with Store.memory() as store:
+        room = Room.over(store, meta=NS(_coverage=lambda: {}, _fresh_policy=legacy), clock=lambda: 100.0)
+        answer = room.policy(PROGRAM, fresh=code != "not_indexed", index_only=code == "not_indexed")
+        assert answer["data"]["policy_error_code"] == code
+        assert calls == ([] if code == "not_indexed" else [PROGRAM])
+        if code is None:
+            assert answer["ok"] is True
+            assert answer["data"]["policy"] == {"model": "fixture"}
+            assert answer["data"]["observation"]["source"] == "prog_records"
+        else:
+            assert answer["ok"] is False
+            assert answer["error"]["code"] == "unknown_coverage"
+            assert answer["error"]["message"]
 
 
 def test_room_resolve_carries_a_machine_reason_for_an_unheld_role():

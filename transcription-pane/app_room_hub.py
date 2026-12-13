@@ -12,6 +12,7 @@ import hashlib
 import json
 import logging
 from pathlib import Path
+import re
 import threading
 import time
 from types import MappingProxyType
@@ -21,10 +22,14 @@ from engine.mark import MarkStore
 from engine.meta import Meta
 from engine.prog import ProgRecords
 from engine.prog.boom import Boom, BoomAnswerError, BoomNotMigrated
+from engine.prog.cards import CardsStore
 from engine.room import PROGRAM_CARD_EVENT_KINDS, SESSION_EVENT_KINDS, Room
 from engine.store import MARK_EVENT_KINDS, StaleBuildError, Store, default_path
 
-HUB_EVENT_KINDS = SESSION_EVENT_KINDS + PROGRAM_CARD_EVENT_KINDS + MARK_EVENT_KINDS
+CARD_DETAIL_EVENT_KINDS = ("prog.card_changed", "prog.owed_changed", "prog.report_changed", "prog.row_changed")
+HUB_EVENT_KINDS = tuple(dict.fromkeys((
+    *SESSION_EVENT_KINDS, *PROGRAM_CARD_EVENT_KINDS, *CARD_DETAIL_EVENT_KINDS, *MARK_EVENT_KINDS
+)))
 _LOG = logging.getLogger(__name__)
 
 
@@ -92,6 +97,7 @@ class HubSnapshot:
     primary_holder: Mapping | None = None
     marks_migrated: bool = False
     prog_migrated: bool = False
+    cards_migrated: bool = False
     seal_queue: Mapping = field(default_factory=dict)
     placements: Mapping = field(default_factory=dict)
     program_names: Mapping = field(default_factory=dict)
@@ -159,7 +165,7 @@ class AppRoomHub:
         self._callbacks = ()
         self._raw_marks = None
         self._health = None
-        self._cards_witness = object()
+        self._force_cards_reload = False
 
     def snapshot(self):
         """An atomic pointer read; HTTP readers never acquire the I/O lock."""
@@ -301,27 +307,20 @@ class AppRoomHub:
         self._publish(shot)
         return shot
 
-    def _cards(self, store, old=None, dirty=()):
+    def _cards(self, store, old=None, dirty=(), *, full=False):
         if self.cards is None:
             from program_cards import ProgramCards
             self.cards = ProgramCards()
-        from pane_program_cards import _cards_mark
-        witness = _cards_mark(self.cards)
-        if old is not None and witness == self._cards_witness:
+        if old is not None and not full:
             if not dirty:
                 return old
-            # Only existing authored card files have local sections to refresh.
-            # The Room vocabulary also admits historical handles which the card
-            # file codec cannot name; their program facts still publish normally.
-            cores = {_core(p) for p in dirty} & set(old)
+            cores = sorted({_core(p) for p in dirty if isinstance(p, str) and re.fullmatch(r"[A-Z0-9]{6}", _core(p))})
             if not cores:
                 return old
             result = {core: value for core, value in old.items() if core not in cores}
-            result.update(self.cards.all(cores=sorted(cores), store=store))
-        else:
-            result = self.cards.all(store=store)
-        self._cards_witness = witness
-        return result
+            result.update(self.cards.all(cores=cores, store=store))
+            return result
+        return self.cards.all(store=store)
 
     @staticmethod
     def _derived(programs, sessions):
@@ -345,6 +344,8 @@ class AppRoomHub:
         evidence = evidence_ans["data"]
         programs = {row["program"]: row for row in self._drain(room, "programs", include_sealed=True)}
         migrated, prog_migrated = marks.is_migrated(), ProgRecords.is_migrated(store)
+        cards_migrated = CardsStore.is_migrated(store)
+        self._force_cards_reload = False
         raw = ({}, {}, {}, {}, {}, {})
         if migrated:
             raw = (
@@ -361,8 +362,9 @@ class AppRoomHub:
             sessions_by_id=sessions, programs_by_handle=programs,
             engine_rows_by_id=evidence["rows"], engine_writer=evidence["writer"],
             coverage=evidence_ans.get("coverage") or {},
-            cards_by_program=self._cards(store) if prog_migrated else {},
+            cards_by_program=self._cards(store, full=True) if (prog_migrated and cards_migrated) else {},
             marks=self._project(raw), marks_migrated=migrated, prog_migrated=prog_migrated,
+            cards_migrated=cards_migrated,
             primary_holder=_answer(room.holder("primary", index_only=True), allow_missing=True).get("data"),
             seals_latest=ProgRecords.seals_latest(store) if prog_migrated else {},
             seal_queue=ProgRecords.seal_queue_status(store) if prog_migrated else {},
@@ -375,6 +377,7 @@ class AppRoomHub:
         engine_rows = old.engine_rows_by_id
         raw = tuple(dict(part) for part in self._raw_marks)
         dirty, changed, forgotten = set(), set(), set()
+        cards_full = False
         # Existing standing-role binds do not all emit tenure.changed. Keep the
         # one primary holder lookup in this same lap/Store so numbering remains
         # reactive without a request-thread reader or an extra standing loop.
@@ -386,8 +389,10 @@ class AppRoomHub:
                 changed.add(sid)
             if sid and kind == "session.forgotten":
                 forgotten.add(sid)
-            if program and (kind in PROGRAM_CARD_EVENT_KINDS or kind == "leg.changed"):
+            if program and (kind in PROGRAM_CARD_EVENT_KINDS or kind in CARD_DETAIL_EVENT_KINDS or kind == "leg.changed"):
                 dirty.add(program)
+            if kind == "prog.report_changed" or (kind in CARD_DETAIL_EVENT_KINDS and not program):
+                cards_full = True
             if kind in MARK_EVENT_KINDS:
                 self._patch_mark(marks, raw, ev)
         for handle, row in programs.items():
@@ -441,6 +446,11 @@ class AppRoomHub:
         prog_migrated = old.prog_migrated or ProgRecords.is_migrated(store)
         if prog_migrated and not old.prog_migrated:
             return self._cold(store, room, marks, old.witness, cursor)
+        cards_migrated = old.cards_migrated or CardsStore.is_migrated(store)
+        if cards_migrated and not old.cards_migrated:
+            return self._cold(store, room, marks, old.witness, cursor)
+        force_cards = self._force_cards_reload
+        self._force_cards_reload = False
         if dirty or changed:
             pauses, names, places = self._derived(programs, sessions)
         else:
@@ -451,9 +461,12 @@ class AppRoomHub:
             sessions_by_id=sessions, programs_by_handle=programs,
             engine_rows_by_id=engine_rows, engine_writer=evidence["writer"],
             coverage=coverage,
-            cards_by_program=self._cards(store, old.cards_by_program, dirty) if prog_migrated else {},
+            cards_by_program=(
+                self._cards(store, old.cards_by_program, dirty, full=force_cards or cards_full)
+                if (prog_migrated and cards_migrated) else {}
+            ),
             marks=self._project(raw) if any(ev["kind"] in MARK_EVENT_KINDS for ev in events) else old.marks,
-            marks_migrated=migrated, prog_migrated=prog_migrated,
+            marks_migrated=migrated, prog_migrated=prog_migrated, cards_migrated=cards_migrated,
             primary_holder=holder, seals_latest=seals, seal_queue=queue,
             pauses_by_program=pauses, program_names=names, placements=places)
         return shot, raw
@@ -551,12 +564,11 @@ class AppRoomHub:
                 "entries": thaw(item.entries), **thaw(item.data)}
 
     def refresh_cards_sync(self, timeout=2.0):
-        """Publish a deliberate card-file heal before the cards builder answers it."""
-        from pane_program_cards import _cards_mark
-        target = _cards_mark(self.cards)
+        """Force one Hub lap so the latest typed SQLite cards are published before the cards builder reads them."""
         deadline = time.monotonic() + timeout
         with self._condition:
             publication = self._publication
+            self._force_cards_reload = True
             self.start()
             self._wake.set()
             while True:
@@ -564,11 +576,10 @@ class AppRoomHub:
                 if self._publication > publication:
                     if shot.status != "ready":
                         raise HubUnavailableError("; ".join(shot.reasons))
-                    if self._cards_witness == target:
-                        return shot
+                    return shot
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
-                    raise HubRefreshTimeout("the healed card is not visible in the Hub yet")
+                    raise HubRefreshTimeout("the typed cards refresh is not visible in the Hub yet")
                 self._condition.wait(remaining)
 
     def conductor_hold_refusal(self, program, session):

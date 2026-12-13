@@ -2,7 +2,7 @@
 
 **The decider** is one typed field recorded beside the proof of every close and every forget: an actor kind, a
 reference and whether the host proved the caller, never prose (§2.6; P3 [ap:Y1I5DT] §4.4). ``decider(kind, ref,
-attested)`` builds it and refuses anything else; ``DECIDER_KINDS`` is the design's list with the Ledger's CF-08
+attested)`` builds it and refuses anything else; ``DECIDER_KINDS`` comes from session_card, with the Ledger's CF-08
 addition (``session``: a Conductor or a worker that asks for a close itself) and ``keeper`` (the engine's own rule: it
 releases a hold whose claim ended with a record and sends the 24-hour card; it never closes a session).
 
@@ -25,7 +25,10 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 
-DECIDER_KINDS = ("collector", "keeper", "watch_seat", "manager", "dan", "history", "session", "unknown")
+from session_card import DECIDER_KINDS
+
+__all__ = ("DECIDER_KINDS", "CLAIM_CLASSES", "ADMITTED", "BASE_REF",
+           "decider", "is_decider", "claims_of", "HoldPlan", "plan")
 CLAIM_CLASSES = ("tenure", "base", "watch")
 ADMITTED = ("tenure", "base")    # the classes the hold step admits, in this order (FA Q6): a watch claim never is
 BASE_REF = "retained base"       # a base claim's reference (one per session; the release names its map handle)
@@ -33,7 +36,7 @@ BASE_REF = "retained base"       # a base claim's reference (one per session; th
 
 # @beacon[
 #   id=engine-meta-holds@decider,
-#   slice_labels=opc-program-core,
+#   slice_labels=opc-program-core,opc-app-surface,
 #   kind=ast,
 #   comment=Build and validate the typed decider recorded beside a close, forget, or hold-release proof: {kind, ref, attested} with kind in DECIDER_KINDS, ref one short scalar reference or None, and attested bool (true only where the host proved the caller); raises ValueError on invalid shapes so deciders are never prose.,
 # ]

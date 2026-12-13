@@ -14,6 +14,7 @@ const core=fs.readFileSync(path.join(__dirname,'../../chrome-extension/codenomad
 const marksSource=fs.readFileSync(path.join(__dirname,'../static/marks.js'),'utf8');
 const shimSource=fs.readFileSync(path.join(__dirname,'marks-legacy-shim.js'),'utf8');
 const {makeBindingReply}=require('./conversation-harness.cjs');
+const {inject}=require('./_app_metadata_fixture.cjs');
 const env=x=>({schemaVersion:1,backend:'claude',...x});
 // Canonical server fields are explicit fixture inputs, independent of the raw native evidence beside them.
 const runningProjection={projected:true,phase:'running',turn_live:true};
@@ -50,12 +51,13 @@ function fixture(transport,{opencode,telemetry,storage,pins,showcase,bookmarks,n
     remove(){if(this.parentNode){const p=this.parentNode;p.children.splice(p.children.indexOf(this),1);this.parentNode=null;}}
     setAttribute(k,v){this.attributes[k]=v;}getAttribute(k){return this.attributes[k];}removeAttribute(k){delete this.attributes[k];}toggleAttribute(name,force){const on=force===undefined?this.getAttribute(name)==null:!!force;on?this.setAttribute(name,''):this.removeAttribute(name);return on;}
     hidePopover(){}matches(){return false;}
+    querySelector(){return null;}querySelectorAll(){return [];}
     addEventListener(){}removeEventListener(){}focus(){}scrollIntoView(){}
     get scrollHeight(){return this.id==='history-viewport' ? el('history-events').children.length*100 : 100;}
     getBoundingClientRect(){const top=this.parentNode?.id==='history-events'?this.parentNode.children.indexOf(this)*100-el('history-viewport').scrollTop:0;return {top,bottom:top+100};}
   }
   const el=id=>{if(!nodes.has(id)){const node=new Node();node.id=id;nodes.set(id,node);}return nodes.get(id);};
-  const doc={hidden:false,activeElement:null,body:{dataset:{view:sidebarOnly?'programs':''}},getElementById:el,createElement:t=>new Node(t),createDocumentFragment:()=>new Node('fragment'),getSelection:()=>selection,addEventListener:(n,f)=>listeners.set(n,f)};
+  const doc={hidden:false,activeElement:null,body:{dataset:{view:sidebarOnly?'programs':''}},getElementById:el,createElement:t=>new Node(t),createDocumentFragment:()=>new Node('fragment'),getSelection:()=>selection,addEventListener:(n,f)=>listeners.set(n,f),querySelector:()=>null,querySelectorAll:()=>[]};
   if(storage)doc.defaultView={localStorage:storage};
   let mail=env({epoch:'mail',revision:1,selection:null});
   const context={Date:class extends Date{static now(){return clock ?? Date.now();}},TextEncoder,TextDecoder,AbortController,URL,URLSearchParams,Response,setTimeout:(f,ms)=>ms===0?queueMicrotask(f):0,clearTimeout(){},setInterval(){},BroadcastChannel:class{postMessage(m){messages.push(m);}},fetch:async(url,opts)=>{
@@ -96,6 +98,7 @@ function fixture(transport,{opencode,telemetry,storage,pins,showcase,bookmarks,n
     if(data===undefined){if(url.startsWith('/api/claude/sessions'))data=env({sessions:[host],status:'complete',hasMore:false});else if(url.startsWith('/api/claude/turns'))data=env({uuid:new URLSearchParams(url.split('?')[1]).get('uuid'),turnFacts:null});else if(url.startsWith('/api/claude/events'))data=page([tool(1)]);else if(url==='/api/claude/inspect'){mail=env({epoch:'mail',revision:mail.revision+1,selection:JSON.parse(opts.body)});data=mail;}else if(url==='/api/tool-selection')data=mail;else throw new Error('No live network: '+url);}
     return data instanceof Response?data:new Response(JSON.stringify(data));
   }};
+  inject(context);   // the page's one App metadata payload, as app-metadata.js provides it
   // Expose the actual private predicates for executing contract witnesses, without replacing their bodies.
   const observedSource=source.replace('wire();return {list,','wire();return {activeNow,sidebarActivity,list,');
   vm.runInNewContext(__u13Reader+'\n'+conversation+'\n'+shared+'\n'+core+'\n'+shimSource+'\nglobalThis.fetch=legacyMarks(globalThis.fetch);\n'+marksSource+'\n'+(selectionSource?selectionSource+'\n':'')+presenterSource+'\n'+observedSource,context);
@@ -890,7 +893,7 @@ test('a pane-server restart (every handle re-issued) never lists the watched par
 const U=n=>String(n).padStart(8,'0')+'-0000-4000-8000-000000000000';
 test('real roles: a worker or Conductor named after a Manager Session never joins the Manager group; a host twin transcript sits under its host row',async()=>{
   const manager={...host,sessionRef:'m',uuid:U(1),role:'Manager',displayRole:'manager',roleSource:'host',sessionLabel:'Manager-Session-184',cwd:'/r/manager-sessions',createdAt:50};
-  const quick={...host,sessionRef:'q',uuid:U(2),role:'worker',displayRole:'quick-worker',roleSource:'host',managerSession:'183',title:'[ap:X] ▸ ⚡ quick worker · task',cwd:'/r/quick-worker',createdAt:40};
+  const quick={...host,sessionRef:'q',uuid:U(2),role:'worker',displayRole:'quick-worker',roleSource:'host',managerSession:'183',title:'[ap:X] ▸ ⚡ quick worker · task',display:{shortTitle:'task'},cwd:'/r/quick-worker',createdAt:40};
   const conductor={...host,sessionRef:'c',uuid:U(3),role:'conductor',displayRole:'conductor',roleSource:'host',title:'[ap:X]-001 · program',cwd:'/home/dan',createdAt:30};
   const twin={...host,sessionRef:'t',uuid:U(1),source:'native',role:'history',displayRole:'manager',roleSource:'host-twin',hostTwin:true,title:'Native history boundary · x',cwd:'/r/manager-sessions',createdAt:50};
   const older={...host,sessionRef:'o',uuid:U(4),source:'native',role:'history',displayRole:'manager',roleSource:'folder',sessionLabel:'Manager-Session-170',cwd:'/r/manager-sessions',createdAt:10};
@@ -941,8 +944,13 @@ const cc=n=>'cc-'+String(n).padStart(8,'0')+'-0000-4000-8000-000000000000';
 const edged=lin=>{if(!lin || 'parent' in lin)return lin;const p=lin.kind==='conductor'?lin.launchedBy:lin.parentSeat || lin.parentId || lin.conductorId;return p?{...lin,parent:p}:lin;};
 const seat=(n,lineage,over={})=>({...host,sessionRef:'h'+n,uuid:U(100+n),executionId:cc(n),role:'worker',displayRole:'quick-worker',roleSource:'host',
   state:'exited',lifecycle:'ended',cwd:'/r/quick-worker',createdAt:1000+n,title:lineage.title || 'seat '+n,lineage:edged(lineage),...over});
-const cond=(n,core,number,{lineage:extra={},...over}={})=>seat(n,{program:core,kind:'conductor',conductorN:number,quickProgram:true,managerSession:'184',
-  title:`[ap:${core}]-${String(number).padStart(3,'0')} · ⚡ Pane round 7: programs`,...extra},{role:'conductor',displayRole:'conductor',cwd:'/home/dan',...over});
+// The server's own typed title projection: fixtures state the value a test asserts, never a browser-side derivation.
+const cond=(n,core,number,{lineage:extra={},...over}={})=>{
+  const row=seat(n,{program:core,kind:'conductor',conductorN:number,quickProgram:true,managerSession:'184',
+    title:`[ap:${core}]-${String(number).padStart(3,'0')} · ⚡ Pane round 7: programs`,...extra},
+    {role:'conductor',displayRole:'conductor',cwd:'/home/dan',...over});
+  return extra.title ? row : {...row,display:{shortTitle:'Pane round 7: programs',...row.display}};
+};
 const ocRow=(id,over)=>edged({id:'ses_'+id.padEnd(10,'x'),program:'UHZREM',kind:'helper',title:'[ap:UHZREM]-001 ▸ ⚡ quick helper · [ap:WB93JF]',busy:false,outcome:'succeeded',
   model:'openrouter/deepseek/deepseek-v4.1-flash#max',cost:0.0012,createdAt:1500,
   ...(over?.busy?runningProjection:over?.waiting?waitingProjection:doneProjection),...over});
@@ -1618,7 +1626,8 @@ test('lineageTree: program → Conductors by number (handoff -001/-002) → each
 });
 test('full stored Conductor titles name either backend immediately, retain custom names and never enrich clipped labels',async()=>{
   const full='PROGRAM · Millions of events: keep the Claude host and the Manager App fast as the stores grow — every program readable 雪';
-  const c=cond(1,'UF5GX3',1,{title:'[ap:UF5GX3]-001 · '+full,lineage:{title:'[ap:UF5GX3]-001 · '+full}});
+  // The stored label keeps the script-written prefix; the server's typed shortTitle is what names the program.
+  const c=cond(1,'UF5GX3',1,{title:'[ap:UF5GX3]-001 · '+full,lineage:{title:'[ap:UF5GX3]-001 · '+full},display:{shortTitle:full}});
   const f=fixture(sessionsOf(c));
   await f.api.list();
   assert.equal(f.api.state.tree.programs[0].title,full);
@@ -1627,22 +1636,22 @@ test('full stored Conductor titles name either backend immediately, retain custo
   const program=find(f.el('sessions-list'),'program')[0];
   assert.deepEqual(find(program,'name-text').map(n=>n.textContent),[full,'[ap:UF5GX3]-001'],'the same Conductor label is not repeated below its program');
   const reads=f.requests.length;f.api.inventory();f.api.inventory();assert.equal(f.requests.length,reads,'a full-name render reads nothing');
-  const custom=cond(2,'UF5GX3',2,{title:'[ap:UF5GX3]-002 · Deliberately chosen name',lineage:{title:'[ap:UF5GX3]-002 · Deliberately chosen name'}});
-  assert.equal(f.api.lineageTree([c,custom]).programs[0].title,'Deliberately chosen name','the newest Conductor label wins exactly as stored');
-  const short=full.slice(0,60);c.title=c.lineage.title='[ap:UF5GX3]-001 · '+short;
+  const custom=cond(2,'UF5GX3',2,{title:'[ap:UF5GX3]-002 · Deliberately chosen name',lineage:{title:'[ap:UF5GX3]-002 · Deliberately chosen name'},display:{shortTitle:'Deliberately chosen name'}});
+  assert.equal(f.api.lineageTree([c,custom]).programs[0].title,'Deliberately chosen name','the newest Conductor projection wins exactly as given');
+  const short=full.slice(0,60);c.display={shortTitle:short};c.title=c.lineage.title='[ap:UF5GX3]-001 · '+short;
   await f.api.list();assert.equal(f.api.state.tree.programs[0].title,short,'a stored clipped title stays clipped, never extended by a name cache');
-  const older=cond(3,'UF5GX3',1,{title:'[ap:UF5GX3]-001 · '+short,lineage:{title:'[ap:UF5GX3]-001 · '+short}}),newer=cond(4,'UF5GX3',2,{title:'[ap:UF5GX3]-002 · '+full,lineage:{title:'[ap:UF5GX3]-002 · '+full}});
+  const older=cond(3,'UF5GX3',1,{title:'[ap:UF5GX3]-001 · '+short,lineage:{title:'[ap:UF5GX3]-001 · '+short},display:{shortTitle:short}}),newer=cond(4,'UF5GX3',2,{title:'[ap:UF5GX3]-002 · '+full,lineage:{title:'[ap:UF5GX3]-002 · '+full},display:{shortTitle:full}});
   f.api.state.inventory=[older,newer];f.api.inventory();f.api.setAllPrograms(true); // expose the automatic quiet-Conductor fold
   assert.deepEqual(find(find(f.el('sessions-list'),'program')[0],'name-text').map(n=>n.textContent),[full,'[ap:UF5GX3]-001 · '+short,'[ap:UF5GX3]-002'],'a different prefix-only older label is not mistaken for the full stored label');
-  const oc=ocRow('fulltitle',{program:'AAAAAA',kind:'conductor',title:'[ap:AAAAAA]-001 · '+full,conductorN:1});
+  const oc=ocRow('fulltitle',{program:'AAAAAA',kind:'conductor',title:'[ap:AAAAAA]-001 · '+full,conductorN:1,display:{shortTitle:full}});
   const g=fixture(undefined,{opencode:()=>ocEnv([oc])});await g.api.ocList();
-  assert.equal(g.api.state.tree.programs.find(p=>p.core==='AAAAAA').title,full,'OpenCode-only programs use the stored Conductor title without enrichment');
+  assert.equal(g.api.state.tree.programs.find(p=>p.core==='AAAAAA').title,full,'OpenCode-only programs use the typed Conductor title without enrichment');
 });
 test('a mixed program reads as one tree: a Claude Conductor and lead seat with OpenCode helpers under the lead, an OpenCode worker under the Conductor; non-program rows keep their groups',async()=>{
-  const c=cond(1,'UHZREM',1),lead=seat(2,{program:'UHZREM',kind:'seat',fresh:true,seatRole:'lead',conductorN:1,conductorId:cc(1),title:'[ap:UHZREM]-001 ▸ seat · [ap:VRF26N]'},{displayRole:'lead-seat',cwd:'/home/dan'});
+  const c=cond(1,'UHZREM',1),lead=seat(2,{program:'UHZREM',kind:'seat',fresh:true,seatRole:'lead',conductorN:1,conductorId:cc(1),title:'[ap:UHZREM]-001 ▸ seat · [ap:VRF26N]'},{displayRole:'lead-seat',cwd:'/home/dan',display:{shortTitle:'[ap:VRF26N]'}});
   const manager={...host,sessionRef:'m',uuid:U(1),role:'Manager',displayRole:'manager',sessionLabel:'Manager-Session-184',cwd:'/r/manager-sessions',createdAt:50};
-  const lone={...seat(9,{}),lineage:undefined,title:'▸ ⚡ quick worker · Throwaway'};
-  const helperOc=ocRow('help1',{parentSeat:lead.executionId,conductorN:1,conductorId:c.executionId}),workerOc=ocRow('work1',{kind:'seat',seatRole:'worker',fresh:true,quick:undefined,conductorN:1,title:'[ap:UHZREM]-001 ▸ worker · recheck (d)',busy:true});
+  const lone={...seat(9,{}),lineage:undefined,title:'▸ ⚡ quick worker · Throwaway',display:{shortTitle:'Throwaway'}};
+  const helperOc=ocRow('help1',{parentSeat:lead.executionId,conductorN:1,conductorId:c.executionId,display:{shortTitle:'[ap:WB93JF]'}}),workerOc=ocRow('work1',{kind:'seat',seatRole:'worker',fresh:true,quick:undefined,conductorN:1,title:'[ap:UHZREM]-001 ▸ worker · recheck (d)',display:{shortTitle:'recheck (d)'},busy:true});
   const f=fixture(sessionsOf(manager,c,lead,lone),{opencode:url=>url==='/api/opencode/programs'?ocEnv([helperOc,workerOc]):undefined});
   await f.api.list();await f.api.ocList();
   const groups=f.el('sessions-list').children.map(g=>headingText(g.children[0]));
@@ -1665,15 +1674,15 @@ test('a mixed program reads as one tree: a Claude Conductor and lead seat with O
 test('a Conductor fork sits beneath its base Conductor on either backend: its own badge, never a slot, and the base stays the program\'s newest Conductor and its name',async()=>{
   const f=fixture();
   // Claude rows as the server gives them: _lineage marks a fork conductorFork (kind seat), with its stamped number and its base's id.
-  const c=cond(1,'CFORKA',4,{title:'[ap:CFORKA]-004 · The program',lineage:{title:'[ap:CFORKA]-004 · The program'}});
+  const c=cond(1,'CFORKA',4,{title:'[ap:CFORKA]-004 · The program',lineage:{title:'[ap:CFORKA]-004 · The program'},display:{shortTitle:'The program'}});
   const fork=seat(2,{program:'CFORKA',kind:'seat',conductorFork:true,conductorN:4,conductorId:c.executionId,
-    title:'[ap:CFORKA]-004 ▸ 🍴 Conductor fork · [ap:AAAAAA] [ap:BBBBBB]'},{displayRole:'conductor-fork',cwd:'/home/dan',createdAt:2000});
+    title:'[ap:CFORKA]-004 ▸ 🍴 Conductor fork · [ap:AAAAAA] [ap:BBBBBB]'},{displayRole:'conductor-fork',cwd:'/home/dan',createdAt:2000,display:{shortTitle:'[ap:AAAAAA] [ap:BBBBBB]'}});
   const note=seat(3,{program:'CFORKA',kind:'seat',conductorFork:true,conductorN:4,conductorId:c.executionId,
-    title:'[ap:CFORKA]-004 ▸ 🍴 Conductor fork · note'},{displayRole:'conductor-fork',cwd:'/home/dan',createdAt:2001});
+    title:'[ap:CFORKA]-004 ▸ 🍴 Conductor fork · note'},{displayRole:'conductor-fork',cwd:'/home/dan',createdAt:2001,display:{shortTitle:'note'}});
   // OpenCode rows as opencode_row gives them: a seat row marked conductorFork, its base by conductor_sid.
-  const ocBase=ocRow('cbase',{program:'CFORKB',kind:'conductor',conductorN:2,title:'[ap:CFORKB]-002 · Other program',createdAt:1000});
+  const ocBase=ocRow('cbase',{program:'CFORKB',kind:'conductor',conductorN:2,title:'[ap:CFORKB]-002 · Other program',display:{shortTitle:'Other program'},createdAt:1000});
   const ocFork=ocRow('cfork',{program:'CFORKB',kind:'seat',conductorFork:true,conductorN:2,conductorId:'ses_cbasexxxxx',
-    title:'[ap:CFORKB]-002 ▸ 🍴 Conductor fork · [ap:CCCCCC]',createdAt:2000});
+    title:'[ap:CFORKB]-002 ▸ 🍴 Conductor fork · [ap:CCCCCC]',display:{shortTitle:'[ap:CCCCCC]'},createdAt:2000});
   const tree=f.api.lineageTree([fork,c,note],[ocFork,ocBase]),byId=tree.byId;
   for(const [core,base,forks] of [['CFORKA',c.executionId,[fork.executionId,note.executionId]],['CFORKB',ocBase.id,[ocFork.id]]]) {
     const p=tree.programs.find(x=>x.core===core);
@@ -1742,8 +1751,8 @@ test('expanders: a program closes once it has ended, a click persists the choice
   assert.equal(sidebarItems(f).filter(n=>n.classList.contains('selected')).length,1,'the selected seat is on screen');
 });
 test('the role filter flattens programs into one list with a breadcrumb under each match',async()=>{
-  const c=cond(1,'BBBBBB',1),lead=seat(2,{program:'BBBBBB',kind:'seat',fresh:true,seatRole:'lead',conductorN:1,title:'[ap:BBBBBB]-001 ▸ seat · [ap:LEAD01]'},{displayRole:'lead-seat'});
-  const f=fixture(sessionsOf(c,lead),{opencode:()=>ocEnv([ocRow('hh',{program:'BBBBBB',parentSeat:lead.executionId,conductorN:1,title:'[ap:BBBBBB]-001 ▸ ⚡ quick helper · [ap:HELP01]'})])});
+  const c=cond(1,'BBBBBB',1),lead=seat(2,{program:'BBBBBB',kind:'seat',fresh:true,seatRole:'lead',conductorN:1,title:'[ap:BBBBBB]-001 ▸ seat · [ap:LEAD01]'},{displayRole:'lead-seat',display:{shortTitle:'[ap:LEAD01]'}});
+  const f=fixture(sessionsOf(c,lead),{opencode:()=>ocEnv([ocRow('hh',{program:'BBBBBB',parentSeat:lead.executionId,conductorN:1,title:'[ap:BBBBBB]-001 ▸ ⚡ quick helper · [ap:HELP01]',display:{shortTitle:'[ap:HELP01]'}})])});
   await f.api.list();await f.api.ocList();
   f.el('sessions-role').value='helper';f.el('sessions-role').onchange();
   const crumbs=find(f.el('sessions-list'),'session-crumb').map(n=>n.textContent);
@@ -1785,71 +1794,52 @@ test('Claude rows never wait on OpenCode: a hung OpenCode read leaves the list c
   assert.match(find(g.el('sessions-list'),'oc-item')[0].textContent,/OpenCode unavailable \(last known\)/);
   assert.equal(find(g.el('sessions-list'),'oc-item')[0].classList.contains('active'),false,'no busy spinner from a stale row');
 });
-test('role word first on line 1 and the script prefixes stripped; a name chosen with rename wins as typed',async()=>{
+test('role word first on line 1 from the server\'s typed title; a chosen name wins as typed; an unprojected title stays verbatim',async()=>{
   const f=fixture();
-  assert.equal(f.api.shortTitle('[ap:O220H4]-001 ▸ ⚡ quick helper · [ap:4VW7V3]'),'[ap:4VW7V3]');
-  assert.equal(f.api.shortTitle('[ap:O220H4] ▸ ⚡ quick worker · Pane round 7'),'Pane round 7');
-  assert.equal(f.api.shortTitle('[ap:UHZREM]-001 ▸ seat · [ap:VRF26N]'),'[ap:VRF26N]');
-  assert.equal(f.api.shortTitle('[ap:UF5GX3]-002 · QUICK PROGRAM · TEST'),'QUICK PROGRAM · TEST');
-  assert.equal(f.api.shortTitle('▸ ⚡ quick worker · Throwaway'),'Throwaway');
-  // A Manager's fork (Claude --fork-self or the OpenCode fork route) keeps a 🍴 mark; nothing else gains one.
-  assert.equal(f.api.shortTitle('Manager-Session-219 ▸ ⚡ quick fork worker · [ap:JOB123] · fix X'),'🍴 [ap:JOB123] · fix X');
-  assert.equal(f.api.shortTitle('[ap:O220H4]-001 ▸ ⚡ quick fork worker · [ap:4VW7V3] · leg 1'),'🍴 [ap:4VW7V3] · leg 1');
-  assert.equal(f.api.shortTitle('[ap:O220H4]-001 ▸ fork · [ap:4VW7V3]'),'fork · [ap:4VW7V3]');
-  // A Conductor's fork of itself keeps only what returned: its 🍴 Conductor fork badge says the rest.
-  assert.equal(f.api.shortTitle('[ap:O220H4]-004 ▸ 🍴 Conductor fork · [ap:AAAAAA] [ap:BBBBBB]'),'[ap:AAAAAA] [ap:BBBBBB]');
-  assert.equal(f.api.shortTitle('[ap:O220H4]-004 ▸ 🍴 Conductor fork · note'),'note');
-  assert.equal(f.api.shortTitle(''),'');
+  const projected=(title,shortTitle)=>({...host,executionId:'cc-typed',uuid:'typed',title,display:{shortTitle}});
+  assert.equal(f.api.displayName(projected('[ap:O220H4]-001 ▸ ⚡ quick helper · [ap:4VW7V3]','[ap:4VW7V3]')),'[ap:4VW7V3]');
+  assert.equal(f.api.displayName(projected('[ap:UF5GX3]-002 · QUICK PROGRAM · TEST','QUICK PROGRAM · TEST')),'QUICK PROGRAM · TEST');
+  // The fork mark is the server's projection too, never a browser regex on the title.
+  assert.equal(f.api.displayName(projected('Manager-Session-219 ▸ ⚡ quick fork worker · [ap:JOB123] · fix X','🍴 [ap:JOB123] · fix X')),'🍴 [ap:JOB123] · fix X');
+  assert.equal(f.api.displayName(projected('[ap:O220H4]-004 ▸ 🍴 Conductor fork · note','note')),'note');
+  assert.equal(f.api.displayName(projected('[ap:O220H4]-001 ▸ ⚡ quick worker · Pane round 7')),'[ap:O220H4]-001 ▸ ⚡ quick worker · Pane round 7',
+    'no server projection: the recorded title verbatim — the browser never strips script prefixes');
+  const chosen={...projected('[ap:EEEEEE]-001 ▸ ⚡ quick worker · job','job'),sessionLabel:'My chosen name',nameSource:'chosen'};
+  assert.equal(f.api.displayName(chosen),'My chosen name','a chosen name wins over the server projection');
   const s=seat(1,{program:'EEEEEE',kind:'seat',quick:true,conductorN:1,title:'[ap:EEEEEE]-001 ▸ ⚡ quick worker · job'},{sessionLabel:'My chosen name',nameSource:'chosen',lifecycle:'live',state:'ready'});
   const g=fixture(sessionsOf(s));await g.api.list();
   assert.match(find(g.el('sessions-list'),'session-item')[0].textContent,/^Quick worker:My chosen name/);
 });
-test('socket-derived titles from Python survive shortTitle and name both Claude and OpenCode sidebar rows',async()=>{
-  // Exercise the actual one-time derivation, not hand-written title tails; no Workflowy or backend calls.
-  const cases=[
-    ['⚡ QUICK · IMPLEMENTER · U8 · seat session names · quick-sol61-fast-xhigh #prog-result','quick-sol61-fast-xhigh','implementer · U8 · seat session names'],
-    ['⚡ QUICK · IMPLEMENTER · U7 · sidebar add-ons · quick-sol61-fast-xhigh','quick-sol61-fast-xhigh','implementer · U7 · sidebar add-ons'],
-    ['✍️ Prompt · for the U8 implementer (seat session names) · recon C · Pane Usability Round #prog-recon','sol61-xhigh','implementer · U8 seat session names · recon C · Pane Usability Round'],
-    ['✍️ Prompt · for findings auditor + adjudicator · general audit 1 · resident B · Pane Usability Round #prog-recon','sol61-xhigh','findings auditor + adjudicator · general audit 1 · resident B · Pane Usability Round'],
-    ['🔧 Helper · U4 pre-fix evidence · for ses_eb7a5ff80ffeUV1n3NH9LANpDm','quick-ds41-flash','helper · U4 pre-fix evidence'],
-    ['🔧 Helper · title consumers sweep (boom/CLI/pane) · for cc-ca4dc56e-6e73-48d1-b521-268593ed642b','quick-ds41-flash','helper · title consumers sweep boom/CLI/pane'],
-    ['📁 Audit 1 · general · wave @62a475b · split #wfy-ns--local','quick-sol61-fast-xhigh','Audit 1 · general · wave 62a475b · split'],
-    ['⚡ QUICK · FINDINGS_AUDITOR · 🔎 Findings · wave @62a475b · quick-sol61-fast-xhigh','quick-sol61-fast-xhigh','findings auditor · Findings · wave 62a475b'],
-    ['⚖️ DISPATCHED · RESULT · stage 0 · contract [ap:W8HN1F] · opus55','opus55','stage 0'],
-  ];
-  const code=`import json,sys
-sys.path.insert(0,sys.argv[1])
-import oc_seat
-titles=[]
-for name,agent,_ in json.load(sys.stdin):
-    oc_seat.socket_name=lambda socket: "[ap:SOCKET] "+name
-    titles.append("[ap:PROG01]-008 ▸ ⚡ quick worker · "+oc_seat.socket_title("[ap:SOCKET]",None,agent=agent))
-print(json.dumps(titles,ensure_ascii=False))`;
-  const titles=JSON.parse(require('node:child_process').execFileSync('python3',['-c',code,path.resolve(__dirname,'../../scripts')],
-    {input:JSON.stringify(cases),encoding:'utf8',env:{...process.env,PYTHONDONTWRITEBYTECODE:'1'}}));
-  const f=fixture();
-  titles.forEach((title,i)=>assert.equal(f.api.shortTitle(title),'[ap:SOCKET] · '+cases[i][2]));
-  const c=cond(1,'PROG01',8),s=seat(2,{program:'PROG01',kind:'seat',quick:true,conductorN:8,title:titles[0]},
-    {lifecycle:'live',state:'ready'});
-  const g=fixture(sessionsOf(c,s),{opencode:()=>ocEnv([ocRow('u8title',{program:'PROG01',kind:'seat',quick:true,
-    conductorN:8,busy:true,title:titles[7]})])});
-  await g.api.list();await g.api.ocList();
-  assert.ok(find(g.el('sessions-list'),'session-item').some(n=>n.textContent.startsWith('Quick worker:[ap:SOCKET] · implementer · U8 · seat session names')));
+test('the server\'s typed shortTitle names both Claude and OpenCode sidebar rows; an unprojected title is shown as recorded',async()=>{
+  const socketTail='[ap:SOCKET] · implementer · U8 · seat session names';
+  const c=cond(1,'PROG01',8),s=seat(2,{program:'PROG01',kind:'seat',quick:true,conductorN:8,title:'[ap:PROG01]-008 ▸ ⚡ quick worker · '+socketTail},
+    {lifecycle:'live',state:'ready',display:{shortTitle:socketTail}});
+  const plain=seat(3,{program:'PROG01',kind:'seat',quick:true,conductorN:8,title:'[ap:PROG01]-008 ▸ ⚡ quick worker · recorded only'},{lifecycle:'live',state:'ready'});
+  const ocTail='[ap:SOCKET] · findings auditor · Findings · wave 62a475b';
+  const g=fixture(sessionsOf(c,s,plain),{opencode:()=>ocEnv([ocRow('u8title',{program:'PROG01',kind:'seat',quick:true,
+    conductorN:8,busy:true,title:'[ap:PROG01]-008 ▸ ⚡ quick helper · findings auditor · Findings · wave 62a475b',
+    display:{shortTitle:ocTail}})])});
+  await g.api.list();await g.api.ocList();g.api.setAllPrograms(true);
+  g.api.state.lineageOpen.set('s:'+c.executionId,true);g.api.inventory();   // the Conductor's quiet seats are folded by default
+  find(g.el('sessions-list'),'quiet-fold')[0]?.onclick();                 // one bar opens the quiet seats
+  const names=()=>find(g.el('sessions-list'),'name-text').map(n=>n.textContent);
+  assert.ok(names().includes(socketTail),'the Claude row shows the server projection');
+  assert.ok(names().includes('[ap:PROG01]-008 ▸ ⚡ quick worker · recorded only'),'no projection: the recorded title, never a browser-stripped one');
   assert.match(find(g.el('sessions-list'),'oc-item')[0].textContent,/Quick worker:\[ap:SOCKET\] · findings auditor · Findings · wave 62a475b/);
 });
 
-for(const sidebarOnly of [false,true])test(`stored socket-run suffixes survive both backends in the ${sidebarOnly?'phone Programs':'desktop'} sidebar`,async()=>{
-  const tail='[ap:SOCKET] · IMPLEMENTER · task · #8',title='[ap:PROG01]-008 ▸ ⚡ quick worker · '+tail;
+for(const sidebarOnly of [false,true])test(`the typed socket-run title names both backends in the ${sidebarOnly?'phone Programs':'desktop'} sidebar`,async()=>{
+  const tail='[ap:SOCKET] · IMPLEMENTER · task · #8',title='[ap:PROG01]-008 ▸ ⚡ quick worker · '+tail,ocTail=tail.replace('#8','#9');
   const c=cond(1,'PROG01',8),s=seat(2,{program:'PROG01',kind:'seat',quick:true,conductorN:8,title},
-    {lifecycle:'live',state:'ready'});
+    {lifecycle:'live',state:'ready',display:{shortTitle:tail}});
   const f=fixture(sessionsOf(c,s),{sidebarOnly,opencode:()=>ocEnv([ocRow('numbered',{
-    program:'PROG01',kind:'seat',quick:true,conductorN:8,busy:true,title:title.replace('#8','#9')})])});
-  assert.equal(f.api.shortTitle(title),tail);
+    program:'PROG01',kind:'seat',quick:true,conductorN:8,busy:true,title:'[ap:PROG01]-008 ▸ ⚡ quick helper · '+ocTail,
+    display:{shortTitle:ocTail}})])});
   await f.api.list();await f.api.ocList();
   const names=()=>find(f.el('sessions-list'),'name-text').map(n=>n.textContent);
-  assert.ok(names().includes(tail));assert.ok(names().includes(tail.replace('#8','#9')));
+  assert.ok(names().includes(tail));assert.ok(names().includes(ocTail));
   await f.api.list();await f.api.ocList();
-  assert.ok(names().includes(tail));assert.ok(names().includes(tail.replace('#8','#9')));
+  assert.ok(names().includes(tail));assert.ok(names().includes(ocTail));
 });
 
 // ---------------------------------------------------------------- round 8: Open in CodeNomad, live programs first
@@ -1949,15 +1939,16 @@ test('OpenCode waiting is best effort: an idle parent with a busy session under 
   const flag=find(f.el('sessions-list'),'waiting-flag');assert.equal(flag.length,1);
   assert.match(flag[0].title,/^Waiting \(best effort\): .*best guess from busy or waiting work in its launch descendants, not proof of an explicit join\.$/);
 });
-// ---------------------------------------------------------------- U4: recorded-command waits, native title only
+// ---------------------------------------------------------------- U4: typed server wait projections, runtime-neutral
+// The server's row.wait/row.wake are the only wait authority: no browser parses a command string.
 const u4Task=(command,over={})=>({task_type:'local_bash',description:'native task description',
   tool_input:{name:'Bash',command,description:'tool input description'},...over});
-const u4Waiting=(tasks,over={})=>cond(401,'CORE04',1,{lifecycle:'live',state:'ready',
-  liveState:{...waitingProjection,primary_turn_open:false,background_tasks:tasks},...over});
-test('T4.6: a recorded doorbell names the listed target, role, program and socket without a hover read',async()=>{
+const u4Waiting=(waits,{background={wait:u4Task('a recorded command that names nothing')},...over}={})=>cond(401,'CORE04',1,{lifecycle:'live',state:'ready',
+  liveState:{...waitingProjection,primary_turn_open:false,wait:waits,background_tasks:background},...over});
+test('T4.6: a typed doorbell wait names the listed target, role, program and socket without a hover read',async()=>{
   const target=seat(402,{program:'CORE04',kind:'seat',seatRole:'lead',conductorN:1,title:'Build the interface'},
     {executionId:'cc-abc',sessionLabel:'Build the interface',displayRole:'lead-seat',socket:'[ap:SOCK04]'});
-  const c=u4Waiting({wait:u4Task('bash /x/scripts/oc_seat.sh wait cc-abc --max 540 2>&1 | tail -30')});
+  const c=u4Waiting({kind:'doorbell',target_session_id:'cc-abc',blocking:false});
   const f=fixture(sessionsOf(c,target));await f.api.list();
   const flag=()=>find(f.el('sessions-list'),'waiting-flag')[0];
   assert.equal(flag().textContent,'🔔 Doorbell');
@@ -1965,40 +1956,43 @@ test('T4.6: a recorded doorbell names the listed target, role, program and socke
   assert.match(sidebarItems(f).find(r=>find(r,'waiting-flag').length).textContent,/◌ 1 in background/);
   const before=f.requests.length;
   f.api.state.inventory.find(r=>r.executionId===c.executionId).liveState.background_tasks.second=u4Task('bash /x/scripts/oc.sh seat wait cc-abc --max 540');f.api.inventory();
-  assert.equal(flag().textContent,'🔔 Doorbell','all waits share the same recogniser');
-  assert.equal(flag().title.split('\n').length,3);assert.match(flag().title,/2 background tasks completes/);
+  assert.equal(flag().textContent,'🔔 Doorbell','the same typed wait still governs after a second raw task');
+  assert.equal(flag().title.split('\n').length,2);assert.match(flag().title,/2 background tasks completes/);
   assert.equal(f.requests.length,before,'rendering/hover needs no extra fetch');
 });
-test('T4.7: a recorded map refresh names only the folder prefix and its observed start time',async()=>{
-  const started=1700000000.5,task=u4Task('bash /x/oc_map_refresh.sh "25a49a99-1dbc-4f66-9cd3-d8a9f60ec976" --mode folder',{started_at:started});
-  const c=u4Waiting({map:task}),f=fixture(sessionsOf(c));f.setNow(started*1000);await f.api.list();
+test('T4.7: a typed map-refresh wait names only the folder prefix and its observed start time',async()=>{
+  const started=1700000000.5,c=u4Waiting({kind:'map-refresh',folder:'25a49a99-1dbc-4f66-9cd3-d8a9f60ec976',started_at:started,blocking:false},
+    {background:{map:u4Task('a recorded command that names nothing',{started_at:started})}});
+  const f=fixture(sessionsOf(c));f.setNow(started*1000);await f.api.list();
   const flag=()=>find(f.el('sessions-list'),'waiting-flag')[0];
   assert.equal(flag().textContent,'🗺️ Map refresh');
   assert.equal(flag().title.split('\n')[1],'🗺️ map refresh of folder 25a49a99 · since '+new Date(started*1000).toTimeString().slice(0,8));
-  delete f.api.state.inventory[0].liveState.background_tasks.map.started_at;f.api.inventory();assert.match(flag().title,/since not recorded$/);
+  delete f.api.state.inventory[0].liveState.wait.started_at;f.api.inventory();assert.match(flag().title,/since not recorded$/);
 });
-test('T4.8: mixed recorded doorbell and map refresh tasks keep waiting and list both lines',async()=>{
-  const c=u4Waiting({bell:u4Task('oc_seat.sh wait cc-absent'),map:u4Task("oc_map_refresh.sh '25a49a99' --mode folder")});
+test('T4.8: mixed typed doorbell and map-refresh waits keep waiting and list both lines',async()=>{
+  const c=u4Waiting([{kind:'doorbell',target_session_id:'cc-absent',blocking:false},
+    {kind:'map-refresh',folder:'25a49a99',blocking:false}],{background:{bell:u4Task('oc_seat.sh wait cc-absent'),map:u4Task("oc_map_refresh.sh '25a49a99'")}});
   const f=fixture(sessionsOf(c));await f.api.list();const flag=find(f.el('sessions-list'),'waiting-flag')[0];
   assert.equal(flag.textContent,'waiting');assert.equal(flag.title.split('\n').length,3);
   assert.match(flag.title,/2 background tasks completes/);
   assert.equal(flag.title.split('\n')[1],'🔔 waits on not listed · not listed · program not recorded · socket not recorded — not blocking: wakes when that session stops');
   assert.equal(flag.title.split('\n')[2],'🗺️ map refresh of folder 25a49a99 · since not recorded');
 });
-test('T4.9: unrecorded commands stay generic even when the description names a script; other inputs use the shared preview',async()=>{
-  const task={task_type:'local_bash',description:'oc_seat.sh wait cc-abc: legacy waiter'},c=u4Waiting({legacy:task});
+test('T4.9: raw background commands stay generic, even inside a description or a script name; other inputs use the shared preview',async()=>{
+  const task={task_type:'local_bash',description:'oc_seat.sh wait cc-abc: legacy waiter'},c=u4Waiting(undefined,{background:{legacy:task}});
   const f=fixture(sessionsOf(c));await f.api.list();const flag=()=>find(f.el('sessions-list'),'waiting-flag')[0];
   assert.equal(flag().textContent,'waiting');
   assert.equal(flag().title.split('\n')[1],'local_bash: oc_seat.sh wait cc-abc: legacy waiter (command not recorded)');
   f.api.state.inventory[0].liveState.background_tasks={other:u4Task('printf "hello"',{tool_input:{name:'Bash',command:'printf "hello"',description:'oc_map_refresh.sh 25a49a99'}}),
     agent:{task_type:'local_agent',subagent_type:'manager-quick',description:'check the interface'}};
-  f.api.inventory();assert.equal(flag().textContent,'waiting','description never feeds a recogniser');
+  f.api.inventory();assert.equal(flag().textContent,'waiting','no typed wait, no badge and no named target');
   assert.equal(flag().title.split('\n')[1],JSON.stringify({command:'printf "hello"',description:'oc_map_refresh.sh 25a49a99'}));
   assert.equal(flag().title.split('\n')[2],'manager-quick: check the interface');
+  assert.doesNotMatch(flag().title,/waits on|Doorbell|map refresh of folder/);
 });
-test('T4.10: the same mixed tree gives Claude its recorded Doorbell while OpenCode keeps only best-effort waiting',async()=>{
-  const c=u4Waiting({bell:u4Task('oc_seat.sh wait ses_target123')}),lead=ocRow('target123',{id:'ses_target123',program:'CORE04',kind:'seat',seatRole:'lead',conductorN:1,
-    title:'[ap:CORE04]-001 ▸ seat · OC target',busy:false,background_tasks:{fake:u4Task('oc_map_refresh.sh 25a49a99')}});
+test('T4.10: a typed doorbell may target an OpenCode session; that row\'s own raw command still names nothing',async()=>{
+  const c=u4Waiting({kind:'doorbell',target_session_id:'ses_target123',blocking:false}),lead=ocRow('target123',{id:'ses_target123',program:'CORE04',kind:'seat',seatRole:'lead',conductorN:1,
+    title:'[ap:CORE04]-001 ▸ seat · OC target',display:{shortTitle:'OC target'},busy:false,background_tasks:{fake:u4Task('oc_map_refresh.sh 25a49a99')}});
   const child=ocRow('u4child',{program:'CORE04',kind:'subagent',parentId:lead.id,busy:true});
   const f=fixture(sessionsOf(c),{opencode:()=>ocEnv([lead,child])});await f.api.list();await f.api.ocList();
   const claude=find(sidebarItems(f)[0],'waiting-flag')[0];
@@ -2008,11 +2002,49 @@ test('T4.10: the same mixed tree gives Claude its recorded Doorbell while OpenCo
   assert.equal(oc[0].title,OC_WAITING_TIP);
   assert.doesNotMatch(oc[0].title,/Doorbell|Map refresh|oc_map_refresh\.sh|25a49a99/);
 });
+test('T4.11: typed waits are runtime-neutral: cc-, ses_ and agy- targets show as listed, with no command string anywhere',async()=>{
+  const claude=seat(403,{program:'CORE04',kind:'seat',seatRole:'lead',conductorN:1,title:'Claude target'},{executionId:'cc-claude1',displayRole:'lead-seat',socket:'[ap:SOCKCC]'});
+  const oc=ocRow('sesrow1234',{id:'ses_sesrow1234',program:'CORE04',kind:'seat',seatRole:'lead',conductorN:1,title:'[ap:CORE04]-001 ▸ ⚡ quick worker · OpenCode target',display:{shortTitle:'OpenCode target'},socket:'[ap:SOCKOC]'});
+  const neon=seat(404,{program:'CORE04',kind:'seat',conductorN:1,title:'Neon target'},{backend:'antigravity',executionId:'agy-neon1',socket:'[ap:SOCKAG]'});
+  for(const [sid,name,word] of [['cc-claude1','Claude target','Lead seat'],[oc.id,'OpenCode target','Lead seat'],['agy-neon1','Neon target','Quick worker']]){
+    const c=u4Waiting({kind:'doorbell',target_session_id:sid,blocking:false},{background:{}});
+    const f=fixture(sessionsOf(c,claude,neon),{opencode:()=>ocEnv([oc])});await f.api.list();await f.api.ocList();
+    const flag=find(f.el('sessions-list'),'waiting-flag')[0];
+    assert.equal(flag.textContent,'🔔 Doorbell',sid);
+    assert.match(flag.title,new RegExp('🔔 waits on '+name+' · '+word+' · \\[ap:CORE04\\] · socket \\[ap:SOCK'),sid);
+    assert.doesNotMatch(flag.title,/oc_seat|oc\.sh|command/,sid);
+  }
+});
+
+test('T4.12: only a typed blocking:true wait marks a foreground wait; blocking:false stays a background doorbell',async()=>{
+  const row=blocking=>ocRow(blocking?'blockwait':'quietwait',{program:undefined,kind:'seat',conductorN:1,busy:true,
+    wait:{kind:'doorbell',target_session_id:'cc-abc',blocking}});
+  const f=fixture(undefined,{opencode:()=>ocEnv([row(true)])});
+  f.setNow(Date.now());await f.api.ocList();
+  const flag=find(f.el('sessions-list'),'oc-item').flatMap(r=>find(r,'waiting-flag'))[0];
+  assert.equal(flag.textContent,'🔔 Waiting on helper');
+  assert.match(flag.title,/blocking foreground wait: this session stays busy until the command returns/);
+  const g=fixture(undefined,{opencode:()=>ocEnv([row(false)])});
+  g.setNow(Date.now());await g.api.ocList();
+  const quiet=find(g.el('sessions-list'),'oc-item').flatMap(r=>find(r,'waiting-flag'))[0];
+  assert.equal(quiet.textContent,'🔔 Doorbell');
+  assert.doesNotMatch(quiet.title,/blocking foreground/);
+  assert.match(quiet.title,/not blocking: wakes when that session stops/);
+});
+test('T4.13: a typed wait may carry its description verbatim; row.wake is the same projection',async()=>{
+  const c=u4Waiting({kind:'agent',target_session_id:'cc-review',blocking:false,description:'waiting on the review helper'});
+  let f=fixture(sessionsOf(c));await f.api.list();
+  assert.equal(find(f.el('sessions-list'),'waiting-flag')[0].title.split('\n')[1],'waiting on the review helper');
+  const d=u4Waiting({kind:'agent',blocking:false});
+  d.liveState={...d.liveState,wake:{description:'wakes when the helper files its report'}};
+  f=fixture(sessionsOf(d));await f.api.list();
+  assert.equal(find(f.el('sessions-list'),'waiting-flag')[0].title.split('\n')[1],'wakes when the helper files its report');
+});
 
 test('U4 waiting details use liveOf on every render, while the shared activity entry alone decides whether to flag',async()=>{
-  const c=u4Waiting({bell:u4Task('oc_seat.sh wait cc-absent')}),f=fixture(sessionsOf(c));await f.api.list();
+  const c=u4Waiting({kind:'doorbell',target_session_id:'cc-absent',blocking:false}),f=fixture(sessionsOf(c));await f.api.list();
   const row=f.api.state.inventory[0];f.api.state.session=row;
-  f.api.state.liveState={...waitingProjection,primary_turn_open:false,background_tasks:{map:u4Task('oc_map_refresh.sh 25a49a99')}};
+  f.api.state.liveState={...waitingProjection,primary_turn_open:false,wait:{kind:'map-refresh',folder:'25a49a99'},background_tasks:{map:u4Task('a recorded command that names nothing')}};
   f.api.state.liveStateAt=f.api.state.inventoryAt+1;const before=f.requests.length;f.api.inventory();
   const flag=()=>find(f.el('sessions-pinned'),'waiting-flag')[0];
   // This is a Conductor, not a pinnable Manager: it remains in its program's Running now tree.
@@ -2021,7 +2053,7 @@ test('U4 waiting details use liveOf on every render, while the shared activity e
   Object.assign(f.api.state.liveState,runningProjection,{primary_turn_open:true});f.api.inventory();
   assert.equal(find(f.el('sessions-list'),'waiting-flag').length,0);assert.ok(sidebarItems(f)[0].classList.contains('active'));
   f.api.state.liveStateAt=f.api.state.inventoryAt-1;f.api.inventory();
-  assert.equal(find(f.el('sessions-list'),'waiting-flag')[0].textContent,'🔔 Doorbell','a stale poll never leaves a cached command label');
+  assert.equal(find(f.el('sessions-list'),'waiting-flag')[0].textContent,'🔔 Doorbell','a stale poll never leaves a cached wait label');
   assert.equal(f.requests.length,before);
 });
 
@@ -3308,13 +3340,13 @@ test('U7.4: header text and empty header space toggle once; active-only stays in
 // A Manager's quick workers and helpers outside any program: a Claude row's lineage has no program, an OpenCode row none.
 const fsOc=(id,over)=>ocRow(id,{program:undefined,quick:true,managerSession:'193',directory:'/r/quick-worker',...over});
 const forestRows=()=>{
-  const lead=seat(901,{kind:'seat',quick:true,managerSession:'193',title:'▸ ⚡ quick worker · Claude lead'},{managerSession:'193',socket:'[ap:SOCKCC]',createdAt:5000});
+  const lead=seat(901,{kind:'seat',quick:true,managerSession:'193',title:'▸ ⚡ quick worker · Claude lead'},{managerSession:'193',socket:'[ap:SOCKCC]',createdAt:5000,display:{shortTitle:'Claude lead'}});
   const helper=seat(902,{kind:'helper',quick:true,parentSeat:lead.executionId,managerSession:'193',title:'▸ ⚡ quick helper · Claude sweep'},
-    {role:'helper',displayRole:'helper',managerSession:'193',createdAt:5100});
-  const ocHelper=fsOc('fshelp1',{kind:'helper',parentSeat:lead.executionId,title:'▸ ⚡ quick helper · OpenCode sweep',createdAt:5200});
-  const ocWorker=fsOc('fswork1',{kind:'seat',title:'▸ ⚡ quick worker · Research: Sol vs Astra',socket:'[ap:SOCKOC]',createdAt:6000});
-  const ocHelper2=fsOc('fshelp2',{kind:'helper',parentSeat:ocWorker.id,title:'▸ ⚡ quick helper · OpenCode check',createdAt:6100});
-  const orphan=fsOc('fsorph1',{kind:'helper',parentSeat:'ses_gonegonegone1',title:'▸ ⚡ quick helper · legacy',createdAt:4000});
+    {role:'helper',displayRole:'helper',managerSession:'193',createdAt:5100,display:{shortTitle:'Claude sweep'}});
+  const ocHelper=fsOc('fshelp1',{kind:'helper',parentSeat:lead.executionId,title:'▸ ⚡ quick helper · OpenCode sweep',createdAt:5200,display:{shortTitle:'OpenCode sweep'}});
+  const ocWorker=fsOc('fswork1',{kind:'seat',title:'▸ ⚡ quick worker · Research: Sol vs Astra',socket:'[ap:SOCKOC]',createdAt:6000,display:{shortTitle:'Research: Sol vs Astra'}});
+  const ocHelper2=fsOc('fshelp2',{kind:'helper',parentSeat:ocWorker.id,title:'▸ ⚡ quick helper · OpenCode check',createdAt:6100,display:{shortTitle:'OpenCode check'}});
+  const orphan=fsOc('fsorph1',{kind:'helper',parentSeat:'ses_gonegonegone1',title:'▸ ⚡ quick helper · legacy',createdAt:4000,display:{shortTitle:'legacy'}});
   const history={...host,sessionRef:'fs-history',uuid:U(903),source:'native',role:'history',displayRole:'quick-worker',roleSource:'folder',
     title:'old quick transcript',cwd:'/r/quick-worker',createdAt:5500};
   return {lead,helper,ocHelper,ocWorker,ocHelper2,orphan,history,claude:[lead,helper,history],oc:[ocHelper,ocWorker,ocHelper2,orphan]};
@@ -3388,14 +3420,15 @@ test('a freestanding OpenCode quick worker\'s 💬 chip opens its glance with Op
   assert.deepEqual({...posts[0],nonce:undefined},{sessionId:r.ocWorker.id,directory:'/r/quick-worker',title:r.ocWorker.title,parentId:null,nonce:undefined});
   assert.equal(f.api.state.session,before.session);assert.equal(f.api.state.generation,before.generation);assert.equal(f.messages.length,0);
 });
-test('a Manager\'s doorbell on a freestanding quick worker names it, its role, "no program" and its socket, on either backend',async()=>{
+test('a Manager\'s typed doorbell on a freestanding quick worker names it, its role, "no program" and its socket, on either backend',async()=>{
   const r=forestRows(),manager={...host,sessionRef:'fs-bell',uuid:U(904),executionId:cc(904),role:'Manager',displayRole:'manager',sessionLabel:'Manager-Session-193',
-    cwd:'/r/manager-sessions',lifecycle:'live',state:'ready',liveState:{...waitingProjection,primary_turn_open:false,background_tasks:{bell:u4Task('bash /x/scripts/oc_seat.sh wait '+r.ocWorker.id+' --max 540')}}};
+    cwd:'/r/manager-sessions',lifecycle:'live',state:'ready',liveState:{...waitingProjection,primary_turn_open:false,
+      wait:{kind:'doorbell',target_session_id:r.ocWorker.id,blocking:false},background_tasks:{bell:u4Task('a recorded command that names nothing')}}};
   const f=forestFixture(r,{rows:[manager,...r.claude]});await f.api.list();await f.api.ocList();
   const bell=()=>[...find(f.el('sessions-pinned'),'waiting-flag'),...find(f.el('sessions-list'),'waiting-flag')].find(n=>n.textContent==='🔔 Doorbell');
   assert.equal(f.el('sessions-pinned').hidden,false,'the only numbered Manager is the remembered fallback pin');
   assert.equal(bell().title.split('\n')[1],'🔔 waits on Research: Sol vs Astra · Quick worker · no program · socket [ap:SOCKOC] — not blocking: wakes when that session stops');
-  f.api.state.inventory.find(x=>x.executionId===manager.executionId).liveState.background_tasks={bell:u4Task('oc.sh seat wait '+r.lead.executionId)};f.api.inventory();
+  f.api.state.inventory.find(x=>x.executionId===manager.executionId).liveState.wait={kind:'doorbell',target_session_id:r.lead.executionId,blocking:false};f.api.inventory();
   assert.equal(bell().title.split('\n')[1],'🔔 waits on Claude lead · Quick worker · no program · socket [ap:SOCKCC] — not blocking: wakes when that session stops');
 });
 test('selecting a freestanding Claude helper opens its lead; collapse-all closes the quick-worker section, setAllPrograms opens its tree nodes only',async()=>{
@@ -3434,11 +3467,11 @@ test('desktop sidebar: row clicks fold immediate children on both backends, rest
   assert.equal(f.api.state.session,null);
 });
 test('home sections follow the role, the working folder only without one: a quick fork in the Manager\'s folder and a Claude quick worker elsewhere sit in Quick workers, a plain worker in Other; OpenCode down says so there',async()=>{
-  const fork=fsOc('fsfork1',{kind:'seat',directory:'/r/manager-sessions',title:'Manager-Session-193 ▸ ⚡ quick fork worker · fork job',createdAt:7000});
-  const away=seat(905,{kind:'seat',quick:true,title:'▸ ⚡ quick worker · elsewhere'},{cwd:'/home/dan',createdAt:7100});
+  const fork=fsOc('fsfork1',{kind:'seat',directory:'/r/manager-sessions',forkedFrom:'cc-manager193',title:'Manager-Session-193 ▸ ⚡ quick fork worker · fork job',display:{shortTitle:'🍴 fork job'},createdAt:7000});
+  const away=seat(905,{kind:'seat',quick:true,title:'▸ ⚡ quick worker · elsewhere'},{cwd:'/home/dan',createdAt:7100,display:{shortTitle:'elsewhere'}});
   const plain=seat(906,{}, {lineage:undefined,displayRole:'worker',cwd:'/home/dan',title:'plain worker',createdAt:7200});
   let answer=ocEnv([fork]);const f=fixture(sessionsOf(away,plain),{opencode:()=>answer});await f.api.list();await f.api.ocList();
-  assert.equal(f.api.shortTitle(fork.title),'🍴 fork job');
+  assert.equal(f.api.displayName(fork),'🍴 fork job');
   assert.deepEqual(f.el('sessions-list').children.map(g=>headingText(g.children[0])),['Favorite programs · 0',QUICK_LABEL+' · 2','Other · 1']);
   assert.deepEqual(find(sidebarGroup(f,QUICK_LABEL),'name-text').map(n=>n.textContent),['elsewhere','🍴 fork job']);
   answer={schemaVersion:1,backend:'opencode',status:'unavailable',error:'OpenCode unreachable: refused',sessions:[]};await f.api.ocList();
@@ -3447,16 +3480,15 @@ test('home sections follow the role, the working folder only without one: a quic
   assert.match(find(quick,'oc-item')[0].textContent,/OpenCode unavailable \(last known\)/);
   assert.doesNotMatch(sidebarGroup(f,'Other').textContent,/OpenCode unavailable/);
 });
-test('a fork that launched sits in its own Forklifts section right after Quick workers, whatever its title or hint, its program placed exactly as without it; one that launched nothing keeps 🍴; sub-session prefixes go',async()=>{
+test('a fork that launched sits in its own Forklifts section right after Quick workers, classified by lineage, not its title; one that launched nothing keeps 🍴',async()=>{
   const f0=fixture();
-  // The mark is what the fork did ([ap:NO3P6I] §2.2), never its title: the hint's title alone is a plain fork.
-  assert.equal(f0.api.shortTitle('Manager-Session-1 ▸ 🚜 forklift · X'),'🍴 X');
-  assert.equal(f0.api.shortTitle('Manager-Session-084-b ▸ 🚜 forklift · X',true),'🚜 X');
-  assert.equal(f0.api.shortTitle('Manager-Session-084-b ▸ ⚡ quick fork worker · Y'),'🍴 Y');
-  assert.equal(f0.api.shortTitle('Manager-Session-084-b ▸ ⚡ quick fork worker · Y',true),'🚜 Y');
-  assert.equal(f0.api.shortTitle('Manager-Session-1 ▸ 🚜 forklift · ',true),'');
-  const hinted=seat(910,{kind:'seat',quick:true,title:'Manager-Session-084-b ▸ 🚜 forklift · launch X'},{createdAt:8000});
-  const fork=seat(911,{kind:'seat',quick:true,title:'Manager-Session-219 ▸ ⚡ quick fork worker · fix Y'},{createdAt:8100});
+  // The browser never derives a fork mark from a title: without a projection the recorded title is shown verbatim.
+  assert.equal(f0.api.displayName({...host,title:'Manager-Session-1 ▸ 🚜 forklift · X'}),'Manager-Session-1 ▸ 🚜 forklift · X');
+  assert.equal(f0.api.displayName({...host,title:'Manager-Session-084-b ▸ ⚡ quick fork worker · Y',display:{shortTitle:'🍴 Y'}}),'🍴 Y');
+  const hinted=seat(910,{kind:'seat',quick:true,forkedFrom:'cc-manager084',title:'Manager-Session-084-b ▸ 🚜 forklift · launch X'},
+    {createdAt:8000,display:{shortTitle:'🍴 launch X'}});
+  const fork=seat(911,{kind:'seat',quick:true,forkedFrom:'cc-manager219',title:'Manager-Session-219 ▸ ⚡ quick fork worker · fix Y'},
+    {createdAt:8100,display:{shortTitle:'🚜 fix Y'}});
   const conductor=cond(912,'PROGFK',1,{lineage:{launchedBy:fork.executionId}});   // claude_live's launched_by: the plain fork launched it
   const f=fixture(sessionsOf(hinted,fork,conductor));await f.api.list();
   const headings=f.el('sessions-list').children.map(g=>headingLabel(g.children[0]));
@@ -3818,14 +3850,16 @@ for(const sidebarOnly of [false,true])test('section filters: shared paging, sect
 // ---------------------------------------------------------------- the editor's Running strip reads this list (runningItems, openRunning)
 const busyLive={state:'ready',lifecycle:'live',liveState:{...runningProjection,primary_turn_open:true,background_tasks:{}}};
 const stripRows=()=>{
-  const full=cond(950,'FULL01',1,{lineage:{quickProgram:false,title:'[ap:FULL01]-001 · Full one'},createdAt:2000,...busyLive});
+  const full=cond(950,'FULL01',1,{lineage:{quickProgram:false,title:'[ap:FULL01]-001 · Full one'},createdAt:2000,...busyLive,display:{shortTitle:'Full one'}});
   const qc=cond(951,'QUIK01',1,{lineage:{title:'[ap:QUIK01]-001 · ⚡ Quick one'},createdAt:3000,state:'ready',lifecycle:'live',
-    liveState:{...waitingProjection,primary_turn_open:false,background_tasks:{t1:{task_type:'local_bash',started_at:3001,tool_input:{command:'bash /r/scripts/oc_seat.sh wait '+cc(952)+' --max 540'}}}}});
-  const qw=seat(952,{program:'QUIK01',kind:'seat',conductorN:1,title:'[ap:QUIK01]-001 ▸ ⚡ worker · build it'},{createdAt:3100,socket:'[ap:SOCKQW]',...busyLive});
-  const idle=cond(953,'IDLE01',1,{lineage:{title:'[ap:IDLE01]-001 · ⚡ Idle one',launchedBy:cc(955)},createdAt:4000});   // launched by `fork`
-  const lead=seat(954,{kind:'seat',quick:true,managerSession:'305',title:'▸ ⚡ quick worker · Strip job'},{managerSession:'305',socket:'[ap:SOCKST]',createdAt:5000,...busyLive});
-  const fork=seat(955,{kind:'seat',quick:true,title:'Manager-Session-219 ▸ ⚡ quick fork worker · fix Y'},{createdAt:6000,...busyLive});
-  const forklift=seat(956,{kind:'seat',quick:true,title:'Manager-Session-305 ▸ 🚜 forklift · launch X'},{createdAt:7000,...busyLive});   // the hint; launched nothing
+    display:{shortTitle:'Quick one'},
+    liveState:{...waitingProjection,primary_turn_open:false,wait:{kind:'doorbell',target_session_id:cc(952),blocking:false},
+      background_tasks:{t1:{task_type:'local_bash',started_at:3001}}}});
+  const qw=seat(952,{program:'QUIK01',kind:'seat',conductorN:1,title:'[ap:QUIK01]-001 ▸ ⚡ worker · build it'},{createdAt:3100,socket:'[ap:SOCKQW]',display:{shortTitle:'build it'},...busyLive});
+  const idle=cond(953,'IDLE01',1,{lineage:{title:'[ap:IDLE01]-001 · ⚡ Idle one',launchedBy:cc(955)},createdAt:4000,display:{shortTitle:'Idle one'}});   // launched by `fork`
+  const lead=seat(954,{kind:'seat',quick:true,managerSession:'305',title:'▸ ⚡ quick worker · Strip job'},{managerSession:'305',socket:'[ap:SOCKST]',createdAt:5000,...busyLive,display:{shortTitle:'Strip job'}});
+  const fork=seat(955,{kind:'seat',quick:true,forkedFrom:'cc-manager219',title:'Manager-Session-219 ▸ ⚡ quick fork worker · fix Y'},{createdAt:6000,...busyLive,display:{shortTitle:'🚜 fix Y'}});
+  const forklift=seat(956,{kind:'seat',quick:true,forkedFrom:'cc-manager305',title:'Manager-Session-305 ▸ 🚜 forklift · launch X'},{createdAt:7000,...busyLive,display:{shortTitle:'🍴 launch X'}});   // the hint; launched nothing
   const manager={...host,sessionRef:'mgr305',uuid:U(957),executionId:cc(957),title:'Manager-Session-305',sessionLabel:'Manager-Session-305',...busyLive};
   return {full,qc,qw,idle,lead,fork,forklift,manager,claude:[full,qc,qw,idle,lead,fork,forklift,manager]};
 };

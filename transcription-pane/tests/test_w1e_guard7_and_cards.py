@@ -26,7 +26,9 @@ from engine.mark.store import MarkStore
 from engine.prog.store import ProgRecords
 from engine.room import Room
 from engine.store import FILE_NAME, Store
-from fixtures.w1_fixtures import T0, make_card1, make_meta_store
+from fixtures.w1_fixtures import T0, make_card1, make_meta_store, mark_cutovers
+from engine.prog.cards import CardsStore
+from engine.prog.reports import ReportsStore
 import oc_history_settings
 import oc_seal_ledger
 import pane_program_cards
@@ -34,7 +36,7 @@ from program_cards import ProgramCards
 from oc_pins import SessionPins
 from universe import UniverseEvidence, session_key, unit_keys
 import test_engine_guards as guards
-from test_app_cpu_hotspots import _put_meta_program, _write_card
+from test_app_cpu_hotspots import _put_meta_program
 from test_universe import row as universe_row
 
 BASE = "5803964d6578d1b384440e1b3033115ccf54c01b"
@@ -69,6 +71,8 @@ class RoomRig:
         self.settings = settings
         seed = make_meta_store(now=T0)
         try:
+            mark_cutovers(seed)
+            ReportsStore(seed)
             seed.backup(self.path)
         finally:
             seed.close()
@@ -194,6 +198,8 @@ class RoomRig:
             now=self.now,
         )
         try:
+            mark_cutovers(replacement)
+            ReportsStore(replacement)
             replacement.backup(incoming / FILE_NAME)
         finally:
             replacement.close()
@@ -432,14 +438,16 @@ def test_C08_store_loss_clears_a_previous_pause_without_guessing(room_app, fault
     assert builder.pauses() == {} and builder.read()["revision"] == settled
 
 
-def test_S01_snapshot_reads_room_program_and_uses_only_engine_name_kind_fallback(room_app):
+def test_S01_snapshot_reads_room_name_and_preserves_typed_card_parts_and_kind(room_app):
     rig = room_app
     rig.program(name="The engine fallback title", kind="full")
-    authored = _write_card(rig.cards, "PROG01", "")
-    authored.pop("title")
-    authored.pop("kind")
-    import mark_files
-    mark_files.publish(rig.cards.folder / "PROG01.json", json.dumps(authored).encode("utf-8"))
+    CardsStore(rig.writer).upsert_card(
+        PROGRAM, kind="full", purpose_text="Purpose of PROG01", purpose_rev=1,
+        purpose_at=T0, purpose_by="fixture", progress_text="working", progress_at=T0,
+        progress_by="Conductor -001", result_text="status", result_state="running",
+        result_at=T0, result_by="fixture", updated_at=T0)
+    authored = rig.cards.load("PROG01", strict=True)
+    assert authored["title"] is None  # The Card schema has no title; Room owns its display name.
     rig.pins.set("program:PROG01")
     rig.evidence.publish("claude", [{"program": "PROG01", "live": False, "last_at": (T0 - 60) * 1000}])
     rig.clear_calls()

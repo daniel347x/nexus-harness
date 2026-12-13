@@ -1638,9 +1638,9 @@ class _Tree:
 
     # @beacon[
     #   id=conductor-bookkeeping@record_row,
-    #   slice_labels=opc-basic,opc-program-core,
+    #   slice_labels=opc-basic,opc-program-core,opc-cards-reports,
     #   kind=ast,
-    #   comment=Classify a bookkeeping activity row by its own typed artifact and status, else the anchored canonical title head; DISPATCHED PARTIAL and DRAFT remain open records and later title words never turn a DECISION into a RESULT.,
+    #   comment=Classify the authored return once for the RowsStore projection with the existing kind/status tuple; typed artifacts lead canonical title heads and DISPATCHED PARTIAL and DRAFT stay open without changing W4-D state ownership.,
     # ]
     def record_row(self, node):
         """A row's kind and status, in one read (C4-1 of [ap:4KJOJA]; WorkOrder
@@ -1654,7 +1654,9 @@ class _Tree:
         typed Decision or verdict record is never a RESULT or a consolidation
         socket by its title. Where no typed record speaks, the anchored title
         head (ROW_TITLE_HEAD) decides. result, row_in_flight, consolidation,
-        rows and the pending-PREFIX loop all read this predicate."""
+        rows and the pending-PREFIX loop all read this predicate. The step's
+        RowsStore projection uses this same tuple to commit returned-row facts;
+        no second title classifier or W4-D state replacement is introduced."""
         record = self.typed_record(node)
         artifact = str(record.get("artifact", "")).upper()
         status = str(record.get("status", "")).upper()
@@ -2583,10 +2585,16 @@ def _source_fields(note, key):
             for k, v in mapping.value}
 
 
+def _unique_source(note, source):
+    """An exact W4-D edit witness, not a row or ledger concurrency token."""
+    at = note.find(source)
+    return bool(source) and at >= 0 and note.find(source, at + len(source)) < 0
+
+
 def _exact_edit(note, start, end, replacement):
     """Grow unchanged context only until one exact search witness identifies the owned edit."""
     left, right = start, end
-    while note.count(note[left:right]) != 1:
+    while not _unique_source(note, note[left:right]):
         if left:
             left = note.rfind("\n", 0, max(0, left - 1)) + 1
         elif right < len(note):
@@ -2663,7 +2671,7 @@ def _field_edit(note, key, field, value, *, remove=False, row_socket=None):
 
 
 def _apply_edit(note, edit):
-    _require(note.count(edit["search"]) == 1, "An exact state edit does not have one source match.", code="state_conflict")
+    _require(_unique_source(note, edit["search"]), "An exact state edit does not have one source match.", code="state_conflict")
     return note.replace(edit["search"], edit["replace"], 1)
 
 
@@ -4939,18 +4947,18 @@ def _batch_edit_ack(reply, name, count):
 
 
 def _after_witness(note, search, replacement):
-    return bool(replacement and note.count(replacement) == 1 and
+    return bool(_unique_source(note, replacement) and
                 note.replace(replacement, "", 1).count(search) == 0)
 
 
 # @beacon[
 #   id=conductor-bookkeeping@exact_edit,
-#   slice_labels=opc-basic,
+#   slice_labels=opc-basic,opc-cards-reports,
 #   kind=ast,
-#   comment=Use a fresh live note for one exact search replacement requiring one applied matched edit and intended readback; preserve disjoint text and retain conflicts or bad acknowledgements without a broad repair.,
+#   comment=Preserve exact W4-D state and receipt edit witnesses with one matched acknowledgement and readback; row and ledger locks instead belong solely to the journaled RowsStore CAS batch.,
 # ]
 async def exact_edit(journal, name, *, runtime, target, search, replacement):
-    """Apply exactly one owned edit and read it back; never dump a parsed root."""
+    """Apply one W4-D state or authored receipt edit; RowsStore alone locks semantic rows and ledger items."""
     async with journal.executing():
         journal.initialize()
         stored = journal.data["effects"].get(name)
@@ -4958,7 +4966,7 @@ async def exact_edit(journal, name, *, runtime, target, search, replacement):
             return copy.deepcopy(stored)
         _, note = await runtime.wf.read_note(target)
         if stored is None:
-            _require(bool(search) and note.count(search) == 1, f"The {name} source does not have one exact match.",
+            _require(_unique_source(note, search), f"The {name} source does not have one exact match.",
                      code="state_conflict", step=name)
             after = note.replace(search, replacement, 1)
             witness = {"before": search, "after": replacement, "note_before_sha256": _digest(note),
@@ -6614,6 +6622,130 @@ async def _capture_step_log(journal, *, runtime, parent):
     return log
 
 
+# @beacon[
+#   id=conductor-bookkeeping@_returned_rows,
+#   slice_labels=opc-cards-reports,opc-program-core,
+#   kind=ast,
+#   comment=Project returned AP records through the existing record_row tuple and derive obligation openings or discharges from the exact state-plan memory.owed diff; retain compact evidence without adding U1 grammar or title-derived ledger semantics.,
+# ]
+def _returned_rows(plan):
+    """Project only authored returned records and the before/after memory.owed diff; invent no input grammar."""
+    from engine.prog.cards import anchor_point
+    t = _Tree(plan["context"]["tree"])
+    rows = []
+    verdicts = {"GO", "AMEND", "NO-GO", "REVISE", "UPHOLD", "AGREE", "DISAGREE"}
+    for returned in plan["input"]["run"]["returned"]:
+        node = t.resolve(returned["socket"])
+        ap = t.ref(node)
+        if not AP_ID.fullmatch(ap):
+            continue
+        kind, status = t.record_row(node)
+        row_kind = {"RESULT": "result", "DECISION": "decision",
+                    "CONSOLIDATION": "consolidation"}.get(kind)
+        act_kind = None
+        if kind in verdicts:
+            row_kind, act_kind = "verdict", kind.lower().replace("-", "_")
+        if row_kind is None:
+            continue
+        role = t.record_role(node)
+        rows.append({
+            "ap": ap, "row_kind": row_kind, "status": status.lower() if status else "landed",
+            "act_kind": act_kind, "session_role": role.strip() if role else None, "scope_kind": None, "human_ap": None,
+            "payload": {"version": returned.get("version"), "disposition": returned["disposition"],
+                        "scope": plan["input"]["run"]["scope"], "operation": plan["input"]["run"]["id"],
+                        "title": node["title"]},
+        })
+    state_plan = plan["state_plan"]
+    before = (state_plan["before"].get("memory") or {}).get("owed") or {}
+    after = (state_plan["after"].get("memory") or {}).get("owed") or {}
+    retired = {item["id"]: item for item in state_plan.get("retired", []) if item["class"] == "owed"}
+    ledger = []
+    for item_id in sorted(before.keys() | after.keys()):
+        if item_id in before and item_id in after and before[item_id] == after[item_id]:
+            continue
+        removed = item_id not in after
+        entry = before[item_id] if removed else after[item_id]
+        payload = copy.deepcopy(entry)
+        if removed:
+            payload.update(retired=True, retirement_source=retired.get(item_id, {}).get("retirement_source"))
+        source = entry.get("source")
+        ledger.append({
+            "item_id": item_id.strip(), "item_kind": "obligation", "status": "discharged" if removed else "open",
+            "ref_ap": anchor_point(source) if isinstance(source, str) and AP_ID.fullmatch(source) else None,
+            "payload": payload,
+        })
+    return rows, ledger
+
+
+# @beacon[
+#   id=conductor-bookkeeping@_commit_rows,
+#   slice_labels=opc-cards-reports,opc-program-core,
+#   kind=ast,
+#   comment=Journal primary-key basis versions before one atomic RowsStore CAS batch for returned records and the memory.owed diff; recover an acknowledged or lost-ack whole batch by exact desired fields at basis plus one and never mutate W4-D tables.,
+# ]
+def _commit_rows(journal, runtime, *, rows, ledger):
+    """Commit the whole semantic batch once, including crash recovery between SQLite commit and journal save."""
+    from engine.prog.rows import RowsStore
+    from engine.store import ProgConflict, ProgInvalidRecord
+
+    store = _runtime_store(runtime)
+    writer = RowsStore(store)
+    desired_sha256 = _digest({"rows": rows, "ledger": ledger})
+    try:
+        saved = journal.data.get("rows_commit")
+        replay = saved is not None
+        if saved is None:
+            basis = {"rows": {}, "ledger": {}}
+            for row in rows:
+                current = RowsStore.get_row(store, journal.program, row["ap"])
+                basis["rows"][row["ap"]] = int(current["version"]) if current else 0
+            for item in ledger:
+                current = RowsStore.get_ledger_item(store, journal.program, item["item_id"])
+                basis["ledger"][item["item_id"]] = int(current["version"]) if current else 0
+            saved = journal.data["rows_commit"] = {
+                "desired_sha256": desired_sha256, "basis": basis, "status": "pending"}
+            journal.save()
+        if saved["desired_sha256"] != desired_sha256:
+            raise ProgConflict("The saved row batch differs from the operation's desired facts.")
+        if saved["status"] == "committed":
+            return copy.deepcopy(saved)
+
+        states = []
+        for family, entries, identity, reader in (
+            ("rows", rows, "ap", RowsStore.get_row),
+            ("ledger", ledger, "item_id", RowsStore.get_ledger_item),
+        ):
+            for entry in entries if replay else ():
+                key = entry[identity]
+                basis_version = saved["basis"][family][key]
+                current = reader(store, journal.program, key)
+                if (current is None and basis_version == 0) or (
+                        current is not None and int(current["version"]) == basis_version):
+                    states.append("before")
+                elif current is not None and int(current["version"]) == basis_version + 1 and all(
+                        current.get(field) == value for field, value in entry.items()):
+                    states.append("after")
+                else:
+                    raise ProgConflict(f"The {family} fact {key} diverged from its saved CAS basis.")
+        if states and all(state == "after" for state in states):
+            saved["status"] = "committed"
+            journal.save()
+            return copy.deepcopy(saved)
+        if any(state != "before" for state in states):
+            raise ProgConflict("The row and ledger batch is only partially present at its saved versions.")
+
+        result = writer.commit_batch(
+            journal.program,
+            rows=[{**row, "expected_version": saved["basis"]["rows"][row["ap"]]} for row in rows],
+            ledger_items=[{**item, "expected_version": saved["basis"]["ledger"][item["item_id"]]} for item in ledger])
+        saved["status"] = "committed"
+        journal.save()
+        return result
+    except (ProgConflict, ProgInvalidRecord) as error:
+        raise BookkeepingError(str(error), code="state_conflict" if isinstance(error, ProgConflict) else "state_invalid",
+                               step="phase2", outcome="failed") from error
+
+
 def _commit_sqlite_step(journal, runtime, *, log_handle):
     """Phase 2 for a step: one authoritative SQLite commit, then current-version readback."""
     from engine.prog.bookkeeping import BookkeepingConflict as ProgBookkeepingConflict
@@ -6765,12 +6897,12 @@ async def _flush_finished_observations(data):
 
 # @beacon[
 #   id=conductor-bookkeeping@execute_step,
-#   slice_labels=opc-basic,
+#   slice_labels=opc-basic,opc-cards-reports,
 #   kind=ast,
-#   comment=Fail closed pre-cutover, hold the shared migration lock, and run the A->B-safe Phase 0-4 saga for a full program: one pinned history Dock, one Phase-2 SQLite commit, Dock-parented log/human/receipt, a monotonic mirror and a compact <=2 KiB receipt; a finished repeat repairs only pending observations. A Conductor that no longer holds the plan's program is refused before the first effect, a superseded root policy stub is stripped once a distinct StageConfiguration is the live authority, and only the final exact receipt is frozen with its full input cut to identity. Quick programs and bare test doubles keep the legacy orchestration seam.,
+#   comment=Keep the W4-D Phase 0-4 saga and quick legacy seam; full steps gate cards before effects and commit a journaled atomic RowsStore CAS batch immediately after the baton commit and before human mirrors, without changing state or journal ownership.,
 # ]
 async def execute_step(page: str, *, runtime, max_s: int | None = None) -> dict:
-    """Fail closed before cutover, then run the bounded Phase 0-4 saga for a full program."""
+    """Run W4-D's saga plus the separate typed returned-row and owed-ledger commit before mirrors."""
     from engine.prog.bookkeeping import acquire_bookkeeping_shared_lock
     if not _engine_backed(runtime):
         return await _execute_step_legacy(page, runtime=runtime, max_s=max_s)
@@ -6788,6 +6920,8 @@ async def execute_step(page: str, *, runtime, max_s: int | None = None) -> dict:
 async def _execute_step_saga(plan, page, *, runtime, max_s):
     from conductor_fence import require_conductor_hold
     require_conductor_hold(plan["program"])
+    from engine.prog.cards import CardsStore
+    CardsStore.require_migrated(_runtime_store(runtime))
     journal = OperationJournal(plan, directory=getattr(runtime, "journal_directory", None))
     journal.runtime = runtime
     async with journal.executing():
@@ -6811,6 +6945,8 @@ async def _execute_step_saga(plan, page, *, runtime, max_s):
             log = await _capture_step_log(journal, runtime=runtime, parent=dock)
             async with journal.mutating_program():
                 _commit_sqlite_step(journal, runtime=runtime, log_handle=log)
+                rows, ledger = _returned_rows(plan)
+                _commit_rows(journal, runtime, rows=rows, ledger=ledger)
                 journal.step("phase2", "completed")
                 journal.recovered("phase2")
             await _step_record(journal, runtime=runtime)
@@ -7873,20 +8009,39 @@ def seat_return_evidence(target, *, program):
             "completion_id": idle["id"], "completion_call_id": own[-1]["id"], "completion_note": reason}
 
 
+def _relay_state(series, *, room=None):
+    """Read the migrated Room projection, borrowing a supplied Room and closing an owned reader."""
+    if room is None:
+        from engine.room import Room
+        from engine.store import Store
+        with Store.reader() as store:
+            return _relay_state(series, room=Room(store))
+    answer = room.relay_status(series)
+    if not answer.get("ok"):
+        error = answer.get("error") or {}
+        if error.get("code") == "not_found":
+            return None
+        raise BookkeepingError(
+            f"Room could not read relay {series}: {error.get('message') or error}",
+            code=error.get("code") or "relay_unreadable")
+    return answer["data"]
+
+
 # @beacon[
 #   id=conductor-bookkeeping@relay_return_evidence,
-#   slice_labels=opc-basic,
+#   slice_labels=opc-basic,opc-program-core,opc-relay-series,
 #   kind=ast,
-#   comment=Read the existing relay terminal stop or a consumed interim report as one stable series episode; use its owner clock or the actual interim wait-observation clock without classifying ordinary seats by their titles.,
+#   comment=Read terminal and consumed interim evidence only through Room.relay_status on a read-only Store; preserve exact stop identities and real interim observation clocks, propagate migration pending and close only owned readers.,
 # ]
-def relay_return_evidence(series, *, program, observed_at=None):
-    """Use the relay owner's stop identity; an interim clock needs a real wait observation."""
-    from oc_relay import SeriesStore
-    state = SeriesStore(series).read()
+def relay_return_evidence(series, *, program, observed_at=None, room=None):
+    """Use SQLite's terminal stop identity; a consumed interim needs the actual wait observation clock."""
+    state = _relay_state(series, room=room)
+    if state is None:
+        return None
     outcome = state.get("outcome")
     if not outcome or not state.get("ended"):
         interim = state.get("interim_return") or {}
-        if interim.get("report") and interim.get("consumed") and observed_at:
+        if interim.get("report") and interim.get("consumed") is True and observed_at:
             return {"program": program, "return_id": _digest([program, series, interim["report"], "interim"]),
                     "returned_at": observed_at, "kind": "relay", "series": series,
                     "completion_report": interim["report"],
@@ -8178,15 +8333,15 @@ def _retained_anchor_order(nodes, events, root_id, program_ap, placements):
 #   id=conductor-bookkeeping@BookkeepingRuntime,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Adapt the shared Workflowy native start wait card and records owners to returns and hand-overs (resolving self.launcher canonically via published_source.stable_entry); surface daemon scry refusals before inventory projection and retain existing self-resume dry run HTML registry and doubtful-launch evidence without a replacement or routing service; the return_loop boundaries hand an adopted program's waits (its own return_loop: adopted and stage 2 live) to the Switchboard through oc.sh switchboard, adopting no program themselves.,
+#   comment=Adapt the shared Workflowy native start wait card and records owners to returns and hand-overs using stable launchers; relay reconciliation borrows Room or closes its own read-only Store without legacy state or relaunch. Preserve inventory refusals and native evidence; return_loop hands adopted waits to the Switchboard without adopting a program itself.,
 # ]
 class BookkeepingRuntime:
-    """Reuse existing step and stop owners; O(1) light reads and a bounded active-scope inventory."""
+    """Reuse step and stop owners, SQLite relay evidence and a bounded active-scope inventory."""
     # A real runtime is the one class the saga trusts with the engine authority; a test double
     # monkeypatched onto this module name never carries it, so the return lane keeps its old seam.
     _IS_REAL_BOOKKEEPING_RUNTIME = True
 
-    def __init__(self, wf, *, journal_directory=None, store=None, bookkeeping=None, room=None):
+    def __init__(self, wf=None, *, journal_directory=None, store=None, bookkeeping=None, room=None):
         from published_source import stable_entry
         self.wf = wf
         self.journal_directory = journal_directory
@@ -8473,7 +8628,14 @@ class BookkeepingRuntime:
         messages = await asyncio.to_thread(oc_messages, target)
         return next((m["id"] for m in reversed(messages) if msg_type(m) == "user"), None)
 
+    # @beacon[
+    #   id=conductor-bookkeeping@BookkeepingRuntime.reconcile_start,
+    #   slice_labels=opc-basic,opc-program-core,opc-relay-series,
+    #   kind=ast,
+    #   comment=Reconcile an explicit start without launching again; relay evidence comes only from Room.relay_status with verified owner liveness or a terminal outcome, while absent and dead owners remain unknown and migration pending propagates.,
+    # ]
     async def reconcile_start(self, compiled, *, journal, job, receipt):
+        """Read the native start evidence; a completed relay proves admission, not ongoing execution."""
         text = Path(receipt["output_path"]).read_text(encoding="utf-8", errors="replace") if receipt.get("output_path") else ""
         target = receipt.get("target") or _native_id(text, compiled)
         if not target:
@@ -8481,10 +8643,10 @@ class BookkeepingRuntime:
         if compiled["owner"] == "relay":
             # The relay owns its admission and detached owner. A terminal or live owner
             # for this explicit series is evidence, never another relay.start.
-            from oc_relay import SeriesStore, owner_alive
-            state = await asyncio.to_thread(SeriesStore(target).read)
+            state = await asyncio.to_thread(_relay_state, target, room=self.room)
             return {"status": "running", "target": target, "kind": "relay", "evidence": state} if (
-                owner_alive(state) or state.get("outcome")) else {"status": "unknown", "target": target, "kind": "relay"}
+                state is not None and (state.get("owner_alive") is True or state.get("outcome"))) else {
+                    "status": "unknown", "target": target, "kind": "relay"}
         socket = journal.data["produce"]["sockets"][job["key"]]
         if compiled["owner"] == "seat" and compiled["verb"] == "resume":
             proof = await asyncio.to_thread(_send_evidence, target, socket,

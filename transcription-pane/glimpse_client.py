@@ -2,6 +2,8 @@
 
 Lookup stays in oc_view; this module never constructs its SDK Workflowy client.
 The pane server establishes the scripts import path before importing this module.
+It also owns the discriminated render_request contract and the typed view_resolution
+normalization that the App's render route shares.
 """
 from contextlib import contextmanager
 import contextvars
@@ -16,6 +18,7 @@ import re
 import socket
 import threading
 import time
+from typing import Any
 import urllib.error
 import urllib.request
 from urllib.parse import urlsplit
@@ -188,18 +191,195 @@ def _row_envelope(reply):
             and (reply.get("render_spec") is None or isinstance(reply["render_spec"], dict)))
 
 
+RENDER_REQUEST_KINDS = ("node", "subtree", "dock", "group", "tags", "symbols", "estate", "modal")
+_REF_RENDER_KINDS = frozenset(("node", "subtree", "dock", "group", "estate"))
+_NAMED_RENDER_KINDS = frozenset(("tags", "symbols"))
+_RENDER_REQUEST_FIELDS = frozenset(("kind", "ref", "tags", "symbols", "root", "options"))
+
+
+def _render_text(render_request, field):
+    value = render_request.get(field)
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError("render_request kind " + render_request["kind"] + " needs a nonempty text " + field)
+    return value.strip()
+
+
+def _render_names(render_request, field):
+    value = render_request.get(field)
+    if not isinstance(value, list) or not all(isinstance(item, str) and item.strip() for item in value):
+        raise ValueError("render_request " + field + " needs a list of nonempty names")
+    return [item.strip() for item in value]
+
+
+# @beacon[
+#   id=opc-pane@validate_render_request,
+#   slice_labels=opc-pane,opc-app-surface,
+#   kind=ast,
+#   comment=The discriminated render_request contract the App's render route and GlimpseClient.validate_render_request share: one closed kind set, the exact fields each kind carries, and a normalized copy back. Unknown kinds or fields and malformed shapes raise ValueError; no cap or extra gate is added.,
+# ]
+def validate_render_request(render_request: Any) -> dict[str, Any]:
+    """Return a normalized copy of one discriminated render_request, or raise ValueError.
+
+    Kinds and their fields: node, subtree, dock, group and estate carry a nonempty text ``ref``;
+    tags and symbols carry a list of names plus a nonempty text ``root``; modal carries
+    neither (it reads the docked modal's current view). An ``options`` object may accompany any
+    kind; what an option means is the render surface's own grammar. A field that does not belong
+    to the request's kind is refused rather than dropped, so a typo never silently changes a read.
+    """
+    if not isinstance(render_request, dict):
+        raise ValueError("render_request must be a JSON object")
+    unknown = sorted(set(render_request) - _RENDER_REQUEST_FIELDS)
+    if unknown:
+        raise ValueError("unknown render_request field(s): " + ", ".join(unknown))
+    kind = render_request.get("kind")
+    if not isinstance(kind, str) or kind not in RENDER_REQUEST_KINDS:
+        raise ValueError("render_request needs a kind in " + ", ".join(RENDER_REQUEST_KINDS))
+    applicable = {"kind", "options"}
+    if kind in _REF_RENDER_KINDS:
+        applicable.add("ref")
+    elif kind in _NAMED_RENDER_KINDS:
+        applicable |= {kind, "root"}
+    stray = sorted(set(render_request) - applicable)
+    if stray:
+        raise ValueError("render_request kind " + kind + " does not take: " + ", ".join(stray))
+    request = {"kind": kind}
+    if kind in _REF_RENDER_KINDS:
+        request["ref"] = _render_text(render_request, "ref")
+    elif kind in _NAMED_RENDER_KINDS:
+        request[kind] = _render_names(render_request, kind)
+        request["root"] = _render_text(render_request, "root")
+    if "options" in render_request:
+        if not isinstance(render_request["options"], dict):
+            raise ValueError("render_request options must be a JSON object")
+        request["options"] = dict(render_request["options"])
+    return request
+
+
+def _render_reply_parts(reply):
+    """The (markdown, rows, effective spec) of a render reply; the reply itself is only read."""
+    if reply is None:
+        return None, None, None
+    if isinstance(reply, str):
+        return reply, None, None
+    if _row_envelope(reply):
+        spec = reply.get("render_spec")
+        return reply["markdown"], reply["rows"], spec if isinstance(spec, dict) else None
+    raise ValueError("render reply must be the daemon's row envelope, its Markdown text, or None")
+
+
+def _view_title(rows, spec, markdown):
+    """The resolved root's own name: the first row's, then the group's, then the leading heading."""
+    if rows and isinstance(rows[0], dict) and isinstance(rows[0].get("name"), str) and rows[0]["name"].strip():
+        return rows[0]["name"]
+    if isinstance(spec, dict) and isinstance(spec.get("group_name"), str) and spec["group_name"].strip():
+        return spec["group_name"]
+    for line in markdown.splitlines() if isinstance(markdown, str) else ():
+        text = line.strip()
+        if not text:
+            continue
+        if text.startswith("#"):
+            return text.lstrip("#").strip() or None
+        break
+    return None
+
+
+def _view_description(markdown):
+    """The root's first meaningful body line below the render's leading heading; None when a child heading follows.
+
+    Decoration a note can open with (a Cartographer moved-from trail, a fence, a horizontal rule) is
+    passed over the way View's own root description passes it over.
+    """
+    if not isinstance(markdown, str):
+        return None
+    lines = markdown.splitlines()
+    index = 0
+    while index < len(lines) and not lines[index].strip():
+        index += 1
+    if index < len(lines) and lines[index].lstrip().startswith("#"):
+        index += 1
+    while True:
+        while index < len(lines) and not lines[index].strip():
+            index += 1
+        if index >= len(lines):
+            return None
+        text = lines[index].strip()
+        index += 1
+        if text.startswith("#"):
+            return None
+        if text.startswith(("↩", "```", "~~~")) or re.fullmatch(r"[-*_]{3,}", text):
+            continue
+        return text.removeprefix(">").strip() or None
+
+
+def _view_handle(request, rows, spec):
+    """The identity the render resolved: the effective spec's, then its first row's, then the request's."""
+    if request["kind"] == "modal":
+        return None
+    if isinstance(spec, dict):
+        keys = ("group_id", "group_name", "root_uuid") if request["kind"] == "group" else ("root_uuid",)
+        for key in keys:
+            value = spec.get(key)
+            if isinstance(value, str) and value.strip():
+                return value
+        lightning = spec.get("lightning")
+        roots = lightning.get("root_uuids") if isinstance(lightning, dict) else None
+        if isinstance(roots, list) and roots and isinstance(roots[0], str) and roots[0].strip():
+            return roots[0]
+    if rows and isinstance(rows[0], dict) and isinstance(rows[0].get("uuid"), str) and rows[0]["uuid"].strip():
+        return rows[0]["uuid"]
+    return request.get("ref") or request.get("root")
+
+
+# @beacon[
+#   id=opc-pane@normalize_view_resolution,
+#   slice_labels=opc-pane,opc-app-surface,
+#   kind=ast,
+#   comment=Builds the typed view_resolution for one resolved render from the daemon's effective spec, its first row and its leading Markdown block, never rewriting markdown, rows or notices. kind stays the request's discriminated kind; the resolved handle, title, description and the effective spec travel beside it.,
+# ]
+def normalize_view_resolution(render_request: dict[str, Any], reply: Any = None) -> dict[str, Any]:
+    """The typed view_resolution for one resolved render, read from what the render itself returned.
+
+    ``render_request`` is the discriminated request (validated here). ``reply`` is the daemon's
+    include_rows envelope ``{markdown, rows, render_spec?}``, its plain Markdown text, or None
+    before any reply exists; the reply is only read, so markdown, rows and the server's notices
+    stay exactly as they came.
+
+    Returns ``{kind, canonical_handle, title, description, render_scope}``: kind is the request's
+    discriminated kind (the effective spec keeps its own raw_root/slice/lightning_rod kind inside
+    render_scope); canonical_handle is the identity the render resolved (a group's id/name, else
+    the effective spec's root, else the first row's uuid, else the request's own ref/root; None
+    for modal); title is the first row's name, the group's name, then the leading heading;
+    description is the root's first meaningful body line below that heading; render_scope is the
+    effective spec the daemon echoed, or the request's own selection when it echoed none.
+    """
+    request = validate_render_request(render_request)
+    markdown, rows, spec = _render_reply_parts(reply)
+    if isinstance(spec, dict):
+        scope = dict(spec)
+    else:
+        scope = {"kind": request["kind"]}
+        scope.update({key: request[key] for key in ("ref", "tags", "symbols", "root", "options") if key in request})
+    return {"kind": request["kind"], "canonical_handle": _view_handle(request, rows, spec),
+            "title": _view_title(rows, spec, markdown), "description": _view_description(markdown),
+            "render_scope": scope}
+
+
+
 class _SessionLost(Exception):
     pass
 
 
 # @beacon[
 #   id=opc-pane@GlimpseClient,
-#   slice_labels=opc-pane,opc-view,
+#   slice_labels=opc-pane,opc-view,opc-app-surface,
 #   kind=ast,
-#   comment=Request-local stdlib MCP client retains serial handshake exact replies replay and socket timeouts; read_refresh_activity independently reads the broker with server-only credentials and conservative response age. No pool background sampler or cross-request status cache.,
+#   comment=Request-local stdlib MCP client retains serial handshake exact replies replay and socket timeouts; read_refresh_activity independently reads the broker with server-only credentials and conservative response age. It carries the discriminated render_request validator beside the calls it serves. No pool background sampler or cross-request status cache.,
 # ]
 class GlimpseClient:
-    """Own one explicit request/batch; broker observation reads never initialize MCP."""
+    """Own one explicit transport request/batch and expose the pure render-request validator without MCP."""
+
+    # The discriminated render_request contract, usable without owning a transport.
+    validate_render_request = staticmethod(validate_render_request)
 
     def __init__(self, *, url=None, token=None, timeout=30):
         _view_timing_event("client construction start")

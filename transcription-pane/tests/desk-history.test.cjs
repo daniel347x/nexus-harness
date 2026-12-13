@@ -16,6 +16,7 @@ const SPAN={'1h':3600e3,'6h':6*3600e3,'24h':86400e3,'7d':7*86400e3,all:Infinity}
 const payload=(since,change={})=>({...copy(FIXTURE),since,rulings:FIXTURE.rulings.filter(r=>SPAN[since]===Infinity||Date.parse(r.written.at)>=NOW-SPAN[since]).map(copy),...change});
 
 function load(){const win={console,setTimeout,clearTimeout,Promise,JSON,Number,Math,Date,Object,String,Array,RegExp,Error,Map,Set,Infinity};win.globalThis=win;
+  require('./_app_metadata_fixture.cjs').inject(win);
   vm.createContext(win);vm.runInContext(source,win);return win.opcDeskHistory;}
 function deferred(){const asked=[];const transport=body=>new Promise(resolve=>asked.push({body,resolve}));
   return {asked,transport,answer:(i,status,data)=>asked[i].resolve({status,data})};}

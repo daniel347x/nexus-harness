@@ -2,19 +2,33 @@
 from __future__ import annotations
 
 import io
-from contextlib import redirect_stdout
+from contextlib import nullcontext, redirect_stdout
+from types import SimpleNamespace
 from types import SimpleNamespace
 
 import oc_agy
 import oc_claude
 import oc_seat
 import seat_turn
+from engine.seats import forks as fork_reports
+from engine.store import Store
 from seat_turn import TurnEnd
 from test_turn_end_on_card import phase_card
 
 
 EID_AGY = "agy-44444444-4444-4444-8444-444444444444"
 EID_CC = "cc-11111111-1111-4111-8111-111111111111"
+
+
+def commit_report(fork, receipt):
+    """One committed seats_fork_reports row in the test's own engine store."""
+    with Store.open() as store:
+        return fork_reports.ForkReports(store).record(
+            fork, manager_session_num=219, manager_session_id=EID_CC, fork_kind="quick_fork",
+            route_kind="done", receipt_ap=receipt,
+            programs=[{"disposition": "none", "program_ap": None, "note": "Answered directly."}])
+
+
 MID = "66666666-6666-4666-8666-666666666666"
 
 
@@ -38,7 +52,7 @@ class FakeAgyHost:
         card["episode"]["input"] = self.record.get("last_input_uuid")
         if phase == "attention" and self.record.get("reasons"):
             card["episode"]["outcome"] = "succeeded"
-            card["faults"] = [{"code": r} for r in self.record["reasons"]]
+            card["faults"] = [{"code": "delivery_incomplete", "detail": r} for r in self.record["reasons"]]
         return {**self.record, "card1": card, "version": 1, "card_version": 1}
 
     def call(self, method: str, **params):
@@ -61,6 +75,8 @@ class FakeAgyHost:
             return self.reply
         if op == "context":
             return self.record.get("context")
+        if op == "delivery":
+            return {"results": [], "has_more": False}
         raise AssertionError(f"unexpected op {op}")
 
 
@@ -122,6 +138,15 @@ def test_seat_info_neon_dedupes_reasons_omits_diagnostics_and_supports_tail(monk
     host = FakeAgyHost(rec, reply={"completed": True, "text": "PREFIX " + "Final Neon answer."})
     monkeypatch.setattr(oc_agy, "connect", lambda **kw: host)
     monkeypatch.setattr(seat_turn, "_host_client", lambda: host)
+    import oc_meta
+    from engine.room import Room
+    room = SimpleNamespace(
+        session=lambda sid, **kwargs: {"ok": True, "data": {
+            "id": sid, "backend": "antigravity", "state": "open", "phase": rec["phase"],
+            "context": rec["context"]}},
+        store=SimpleNamespace(close=lambda: None))
+    monkeypatch.setattr(oc_meta, "open_room", lambda: nullcontext(room))
+    monkeypatch.setattr(Room, "open", lambda: room)
 
     buf = io.StringIO()
     with redirect_stdout(buf):
@@ -397,6 +422,7 @@ def test_fork_wait_strips_wait_chatter_but_keeps_report_warnings_and_non_done_de
         return 0
 
     monkeypatch.setattr(oc_seat, "wait_any", fake_claude_wait)
+    commit_report(EID_CC, "[ap:RCPT01]")
     buf = io.StringIO()
     with redirect_stdout(buf):
         code = oc_seat.fork_wait(EID_CC, doorbell="auto", max_s=60, caller=None)
@@ -450,6 +476,7 @@ def test_fork_wait_strips_neon_turn_ended_chatter(monkeypatch):
         return 0
 
     monkeypatch.setattr(oc_agy, "wait_turn", fake_agy_wait_turn)
+    commit_report(EID_AGY, "[ap:NEON01]")
     buf = io.StringIO()
     with redirect_stdout(buf):
         code = oc_seat.fork_wait(EID_AGY, doorbell="auto", max_s=60, caller=None)

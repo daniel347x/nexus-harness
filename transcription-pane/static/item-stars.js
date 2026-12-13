@@ -16,6 +16,7 @@
 // under the head, each tagged row's chips and a 🏷 Tags action in every entry menu; without it the list is as it was.
 (function () {
   'use strict';
+  const meta = () => (typeof globalThis.opcAppMetadata?.get === 'function' ? globalThis.opcAppMetadata.get() : globalThis.opcAppMetadata);
   const ROUTE = '/api/item-stars', NOTE_LINE = 'opc-item-note';
   const tagging = () => globalThis.opcItemTags || null;
   // The saved excerpt keeps the message's start verbatim, including its Desk stamp. Reuse the conversation parser.
@@ -525,11 +526,19 @@
   }
   // managerSession on a worker is its launcher's Manager, NOT this conversation. Only a saved Manager label uses it.
   // An older Manager without that field can still carry the ordinary full session name as its title.
+  // @beacon[
+  //   id=opc-pane@itemStarsManagerIndex,
+  //   slice_labels=opc-app-surface,opc-pane,
+  //   kind=ast,
+  //   comment=Extract Manager-Session-NNN origin index from item entry labels via inline regex for Starred list badges and sorting.,
+  // ]
   function managerIndex(entry) {
     const label = entry.label || {};
     if (String(label.role || '').toLowerCase() !== 'manager') return '';
-    const index = /^(?:Manager-Session-)?(\d+(?:-[a-z]+)?)$/i.exec(String(label.managerSession || '').trim()) ||
-      /^Manager-Session-(\d+(?:-[a-z]+)?)$/i.exec(String(label.title || '').trim());
+    const identity = meta().identities.manager_session, pattern = new RegExp(identity.pattern, 'i');
+    const title = String(label.title || '').trim();
+    const index = pattern.exec(String(label.managerSession || '').trim()) ||
+      (title.toLowerCase().startsWith(identity.prefix.toLowerCase()) ? pattern.exec(title) : null);
     return index ? index[1] : '';
   }
   function what(entry) {
@@ -1560,7 +1569,7 @@
   }
   // @beacon[
   //   id=opc-pane@opcItemStars.openList,
-  //   slice_labels=opc-pane,
+  //   slice_labels=opc-pane,opc-app-surface,
   //   kind=ast,
   //   comment=Mounts the shared keyed Starred list on either host with its existing scope sort star/note choices readers note folds tag bar and reading holds. A remembered Desk toggle narrows the same starred or noted pool through the existing stamp parser, without a new entry kind store or read. The items playlist follows that same filtered list; saved bodies still load only through loadBody.,
   // ]

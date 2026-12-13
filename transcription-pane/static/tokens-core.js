@@ -28,9 +28,10 @@ const opcTokensCore = (() => {
   const KIND_COLORS = {conductor: '#7d8799', spec: '#c792ea', implementation: '#5aa9ff', audit: '#ffb454', remediation: '#ff7a90',
     consolidation: '#4dd0c1', authoring: '#f2d45c', research: '#8fa8ff', prose: '#a3d977', sidecar: '#66c7e8',
     experiment: '#e58fd0', manager: '#ff9e64', helper: '#5f7a99', other: '#4b5362', unknown: '#b0554f'};
-  const FAMILY_NAMES = {claude: 'Claude', chatgpt: 'ChatGPT', grok: 'Grok', kimi: 'Kimi', glm: 'GLM', go: 'Go / DeepSeek',
-    openrouter: 'OpenRouter', ollama: 'Ollama', cmdcode: 'Command Code', opendesign: 'Open Design', other: 'Unknown provider'};
-  const familyName = f => FAMILY_NAMES[f] || String(f || '').replace(/^provider:/, '');
+  // The one App metadata payload (app-metadata.js, GET /api/app/metadata): the server's provider display names, read at
+  // call time. This file keeps no copy of them.
+  const meta = () => (typeof globalThis.opcAppMetadata?.get === 'function' ? globalThis.opcAppMetadata.get() : globalThis.opcAppMetadata);
+  const familyName = f => meta().family_display?.[f] || String(f || '').replace(/^provider:/, '');
 
   // ---- numbers and times
   const finite = n => typeof n === 'number' && Number.isFinite(n);
@@ -91,6 +92,12 @@ const opcTokensCore = (() => {
     return {last: 86400};
   }
   // The request body for the pane's choices (state) and one window ({last} or {from,to}).
+  // @beacon[
+  //   id=opc-pane@tokensCore.buildRequest,
+  //   slice_labels=opc-app-surface,opc-pane,
+  //   kind=ast,
+  //   comment=DOM-free Tokens request builder and display tables; familyName reads the server's provider display names (opcAppMetadata family_display) at call time, this module keeping no copy.,
+  // ]
   function buildRequest(state, window_, extra = {}) {
     const body = {schemaVersion: SCHEMA, ...window_, bucket: state.bucket || 'auto', mode: state.mode || 'window',
       programs: Array.isArray(state.programs) ? state.programs.map(p => p.key) : (state.programs || 'all'),

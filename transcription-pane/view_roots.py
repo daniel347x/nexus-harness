@@ -36,6 +36,14 @@ OPTIONAL = {'visit': {'root_kind', 'root_ref', 'render_spec', 'root_title', 'roo
             'open': {'device'}, 'note': set()}
 NAME_MAX, DESCRIPTION_MAX, DESCRIBE_MAX = 2048, 320, 12
 HANDLE = re.compile(r'(?:\[ap:[A-Za-z0-9]{3,16}\]|[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})?)')
+VIEW_SUMMARY_SKIP_HEADINGS = (
+    'task', 'purpose', 'result', 'overview', 'description', 'contents', 'summary',
+    'context', 'background', 'introduction',
+)
+_SKIP_HEADING_RE = re.compile(
+    r'#{1,6}\s+(?:' + '|'.join(re.escape(heading) for heading in VIEW_SUMMARY_SKIP_HEADINGS) + r')\s*',
+    re.I,
+)
 
 
 def _middle(text, maximum):
@@ -43,8 +51,14 @@ def _middle(text, maximum):
     return text if len(text) <= maximum else text[:maximum // 2] + '…' + text[-((maximum - 1) // 2):]
 
 
+# @beacon[
+#   id=opc-pane@view_roots._description,
+#   slice_labels=opc-app-surface,opc-pane,opc-marks,
+#   kind=ast,
+#   comment=Extract the first meaningful note line for a View root card; compile the generic-heading filter from VIEW_SUMMARY_SKIP_HEADINGS, the same ten headings published by app_metadata for browser consumers.,
+# ]
 def _description(note):
-    """First meaningful note line; leave its words intact, drop only Markdown heading/quote decoration."""
+    """First meaningful note line, skipping the shared generic headings and dropping only Markdown decoration."""
     comment = False
     for line in note.splitlines():
         line = line.strip()
@@ -56,7 +70,7 @@ def _description(note):
             continue
         if not line or re.match(r'^(?:↩|```|~~~|[-*_]{3,}\s*$)', line):
             continue
-        if re.fullmatch(r'#{1,6}\s+(?:Task|Purpose|Result|Overview|Description|Contents|Summary|Context|Background|Introduction)\s*', line, re.I):
+        if _SKIP_HEADING_RE.fullmatch(line):
             continue
         return _middle(re.sub(r'^>\s?', '', re.sub(r'^#{1,6}\s+', '', line)), DESCRIPTION_MAX)
     return ''
@@ -121,7 +135,7 @@ def _bare_key(raw):
 
 # @beacon[
 #   id=opc-pane@ViewRoots,
-#   slice_labels=opc-pane,
+#   slice_labels=opc-pane,opc-app-surface,
 #   kind=ast,
 #   comment=Recent roots over the engine store: one mark_views row per root keyed by its opaque vw_ id with kind ref render spec last open and device, the root's note in mark_notes('view_recent'), the list limit in mark_meta, and the revision the recent and note counters together. Reads, describe and versions answer from the AppRoomHub's frozen RAM projection (versions through its one serialized note read); a visit is either a typed descriptor (root_kind root_ref render_spec title description device) or the legacy key plus root, and open/note/remove/limit each run in one mark transaction and wake the Hub. describe is a read-only metadata fill, older noted roots stay, and no trail, Library document or lock is read or written.,
 # ]

@@ -5,7 +5,6 @@ with only the external Workflowy/seat boundary replaced by a recording
 transport: git facts, claim execution and command output stay production.
 Fixtures use explicit temporary roots, never a HOME assignment.
 """
-import argparse
 import copy
 import json
 import re
@@ -17,6 +16,8 @@ import pytest
 import yaml
 
 import oc_relay as R
+from test_relay_sqlite_fixtures import (RelayFixture, engine_root, open_store, stamp_migrated,
+                                        submit_handup)
 
 TITLE = "⚖️ RESULT · Unit · Leg 1 · continues · @abcdef1 (base abcdef0) · contract [ap:SPEC] · 1/0/0"
 
@@ -194,12 +195,28 @@ class RecordingRuntime(R.Runtime):
         subprocess.run(["git", "-C", str(work), "commit", "-q", "-m", f"work {label}"],
                        check=True, capture_output=True)
 
+    def head(self) -> str:
+        """The worker's committed head, read from the same git boundary the owner evaluates."""
+        return subprocess.run(["git", "-C", str(self.worktree), "rev-parse", "HEAD"],
+                              check=True, capture_output=True, text=True).stdout.strip()
+
+    def submit(self, sid, value, *, attempt=None):
+        """The worker's landing: one structured hand-up through the sole typed writer, never a parsed note."""
+        run = R.RelayRun(self.series)
+        try:
+            view = run.read()
+            leg = next(row for row in view["legs"] if row.get("session") == sid)
+            submit_handup(run, leg["leg"], value, self.head(), attempt=attempt)
+        finally:
+            run.close()
+
     def wait_leg(self, sid):
         assert sid in self.running
         self.running.remove(sid)
         row = next(s for s in self.started if s["session"] == sid)
         self.commit_work(row["session"])
         value = self.landings[len(self.started) - 1]
+        self.submit(row["session"], value)
         with self.transport:
             self.notes[row["socket"]] += "\n## Result\n" + fenced({"addendum": value})
             self.names[row["socket"]] = TITLE
@@ -222,10 +239,11 @@ class RecordingRuntime(R.Runtime):
                               check=True, capture_output=True, text=True).stdout.strip()
         receipt = Path(self.tmp) / f"receipt{len(self.back_messages)}.json"
         receipt.write_text(json.dumps({"tree_hash": tree}), encoding="utf-8")
+        value = addendum(pieces_done=["P1"], new_facts=[f"receipt: {receipt}"])
+        self.submit(leg["session"], value)
         with self.transport:
-            self.notes[leg["socket"]] += ("\n## Result\n" + fenced(
-                {"addendum": addendum(pieces_done=["P1"], new_facts=[f"receipt: {receipt}"])}
-            ) + f"\nreceipt: {receipt}\n")
+            self.notes[leg["socket"]] += ("\n## Result\n" + fenced({"addendum": value})
+                                          + f"\nreceipt: {receipt}\n")
 
     def wait_back(self, sid, scope):
         return 0, "Back done"
@@ -238,10 +256,13 @@ class RecordingRuntime(R.Runtime):
 
 
 def arm(tmp_path, monkeypatch, runtime, *, record_format=2, root=None, real_prescreen=False):
-    """Arm through the real start validation, at an explicit temporary state root."""
+    """Arm through the real start validation, in an explicit migrated engine store."""
     root = tmp_path if root is None else root
-    monkeypatch.setattr(R, "state_root", lambda: root)
-    monkeypatch.setattr(R, "spawn_owner", lambda store: (None, None))
+    engine = engine_root(root, monkeypatch)
+    handle = open_store(engine)
+    stamp_migrated(handle)
+    handle.close()
+    monkeypatch.setattr(R, "spawn_owner", lambda store: (None, None, None))
     if not real_prescreen:
         monkeypatch.setattr(R, "build_prescreen", fake_prescreen)
     args = R.parser().parse_args(["start", "--series", "[ap:SERIES]", "--program", "[ap:PROG]",
@@ -249,9 +270,9 @@ def arm(tmp_path, monkeypatch, runtime, *, record_format=2, root=None, real_pres
                                   "--worktree", str(runtime.worktree),
                                   "--scratch", str(root / "scratch"), "--records", "legacy"])
     assert R.start(args, runtime=runtime) == 0
-    store = R.SeriesStore("[ap:SERIES]")
-    if record_format == 2:
-        store.update(lambda state: state.update(record_format=2))
+    store = RelayFixture("[ap:SERIES]", root=engine)
+    if record_format != 1:
+        store.set_record_format(record_format)
     return store
 
 
@@ -431,7 +452,7 @@ def test_full_evaluation_once_and_compact_leg_summary(tmp_path, monkeypatch, bul
     legacy = yaml.safe_load(legacy_fences[0].body)["facts"]
     assert legacy["claims"] and legacy["claims"][0]["stdout"] == marker + "x" * bulk_bytes
     assert "record_format" not in legacy and "done_when_items" not in legacy
-    assert not legacy_runtime.docks and "records" not in legacy_store.read()
+    assert not legacy_runtime.docks and legacy_store.read()["records"]["evidence_home"] is None
 
 
 def test_fact_issues_preserve_all_statuses_and_exact_suffixes(tmp_path, monkeypatch):
@@ -531,13 +552,8 @@ def test_publication_faults_and_written_recovery(tmp_path, monkeypatch, fault):
         runtime.fail_append = True
         with pytest.raises(RuntimeError):
             R.append_evaluation_facts(store, runtime, leg, payload, result)
-        state = store.read()
-        args = argparse.Namespace(ruling=None, orders=[], acceptance_changed=[])
-        admitted = {"plan": state["plan"], "digest": state["standing_prompt"]["sha256"],
-                    "git": R.git_facts(work, None), "baseline": None, "recording": None,
-                    "orders": [], "planned": {p["id"] for p in state["plan"]["pieces"]}}
-        R.resume_legs(state, args, admitted)
-        store.update(lambda current: current.update(legs=state["legs"]))
+        # The public resume abandons the unwritten evaluation retained after the failure.
+        assert R.resume(R.parser().parse_args(["resume", "--series", "[ap:SERIES]"]), runtime=runtime) == 0
         leg = landed_leg(store)
         leg["evaluation_pending"] = {"number": 2}
         R.append_evaluation_facts(store, runtime, leg, payload, result)

@@ -231,11 +231,10 @@ def prepare_file_store(path=None):
 
 
 def mark_cutovers(store) -> None:
-    """A test's fresh store stands for a deployed one: both cutovers this train lands read as migrated.
+    """A test's fresh store stands for a deployed one: records, marks, and cards read as migrated.
 
-    W4-B's ``prog_records`` gate (``records_migrated_at``) and W5-A's mark gate (``mark_meta.migrated_at``) are
-    seeded here, so production readers see a post-migration deployment; a test that asserts the pre-cutover
-    refusal opens its own store and never calls this.
+    The production cutover gates are seeded here; a pre-cutover refusal test opens its own store and
+    never calls this helper.
     """
     from engine.prog import Boom, ProgRecords
     ProgRecords.ensure(store)
@@ -245,6 +244,10 @@ def mark_cutovers(store) -> None:
     from engine.mark.store import MarkStore
     mark_schema(store)
     MarkStore(store).mark_migrated_for_test()
+    from engine.prog import cards
+    cards.ensure(store)
+    with store.write("prog") as tx:
+        tx.execute("INSERT OR REPLACE INTO prog_cards_meta(key, value) VALUES ('migrated_at', ?)", (str(T0),))
 
 
 def make_launch_owner(*, kind="seat", lifetime_class=None, program=None, accounting_owner=None, row=None,

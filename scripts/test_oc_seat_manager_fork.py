@@ -23,6 +23,7 @@ import oc_running
 import oc_seat
 import oc_telemetry
 from claude_headless.host import validate_labels
+from engine.store import Store
 
 REAL_START = oc_claude.start
 REAL_BEGIN = oc_fork_packet.begin
@@ -203,14 +204,37 @@ PACKET_TEXT = "===== FIXED READS · fake =====\nFake live reads\n===== END OF FI
 PACKET_LABEL = "fake · 81 B · ok 1 · cut — · missing —"
 FIRST_PACKET = SimpleNamespace(text=PACKET_TEXT, parts={"always": PACKET_TEXT}, label=PACKET_LABEL)
 PINNED_REPORT_CALL = (
-    "In one Bash call, write the three UTF-8 files in project scratch and run "
+    "**Your report.** Write structured JSON for `oc.sh seat report --report-json`, never a prose routing "
+    "template. Its required fields are "
+    f"`fork_session: {NEW}`, `manager_session_id: {MGR}`, "
+    "`manager_session_num: 219`, `manager_session_sub: \"\"`, "
+    "`fork_kind: quick_fork`, and `route_kind` from "
+    "`steered|waiting|ask_dan|launched|boom|done`. Use `launched` when you launched a program, `boom` for "
+    "a boom-only answer, otherwise the actual disposition. Put the clause's route comparison and the outcome "
+    "(done, partial or failed), evidence, files, commits and anything the Manager must decide or do into "
+    "`route_summary` (or a literal narrative file passed as `--report-file` when no summary is set). "
+    "For each program you engaged, resumed, created or were declined by, add a `programs` item with "
+    "`program_ap`, `disposition` (`engaged|resumed|created|declined|none`) and `note`: its phrase, the "
+    "Purpose paragraph you gave each launch, its job and shape Brief, worker and Conductor ids, launch line, "
+    "Q&A or steer links, and any declined reason and what you did instead. With no program, record one "
+    "`{disposition: none, program_ap: null, note: why no program was needed}` item. Record a pending "
+    "steered handover in `pending_program_ap` and `pending_reason`, not a parenthesized prose hint. "
+    "For one quick program, commit `ring_mode: now|at_end` and `ring_reason` according to the launch "
+    "doctrine's choice; its displayed RING line is only a one-way mirror of those fields. A final-message "
+    "line never sets the doorbell: without a committed row it returns needs attention with no ring. "
+    "The separate human file is short and stands alone: what you did or found, each program you created "
+    "by its phrase, and anything Dan must decide. "
+    "In one Bash call, write the title, human and JSON UTF-8 files in project scratch and run "
     '`oc.sh seat report --receipt "[ap:RECEIPT]" --title-file ‹title file› '
-    '--human-file ‹human file› --report-file ‹report file›`. The command captures the one '
-    "`🗣️ For the human` child titled for this fork (`prog-human`, `ap_id: auto`, no `Created by` line), adds "
-    "its `Full record →` backlink, and appends the report below the receipt's stub with the child's AP-ID "
-    "filled in, and prints a two-line receipt naming the human child's AP-ID (not the report body). "
-    "End with the receipt's AP-ID first, then the report starting with ROUTE (your report.md, with "
-    "`For the human → [ap:…]` filled in), under 20,000 characters. The doorbell prints that message."
+    '--human-file ‹human file› --report-json ‹JSON file›`. The command commits SQLite FIRST, captures the one '
+    "`🗣️ For the human` child titled for this fork (`prog-human`, `ap_id: auto`, no `Created by` line), "
+    "commits its AP-ID, adds its `Full record →` backlink, and appends the rendered receipt below the stub. "
+    "It prints a two-line receipt naming the human child's AP-ID, not the report body. End with the "
+    "receipt's AP-ID first, then your account with `For the human → [ap:…]` filled in, under 20,000 "
+    "characters. The doorbell prints that message; the Manager quotes and links the child to Dan. "
+    "A fork boom appends each boom's own final output to the receipt byte for byte "
+    "(`node.append_note` with `text_file`) and writes no human child: it finishes with the same structured "
+    "command and `--no-human` in place of the human file, so its rendered report lands below that output."
 )
 
 
@@ -241,7 +265,7 @@ def test_the_opening_note_says_what_the_fork_is_and_is_not(forklift):
                   "you do not talk to Dan", f"Never pass {MGR} to any script.", "Leave the Agent and SendMessage tools unused",
                   f"--parent-seat {NEW} --no-wait", "/mnt/e/x/manager-sessions is not your project",
                   "Anchor Points are encouraged, consolidated there; your helpers' sockets", "ap_id: auto",
-                  f"tagged `{oc_seat.RESULT_TAG}`", "the receipt's AP-ID first", "The Manager quotes and links the child to Dan",
+                  f"tagged `{oc_seat.RESULT_TAG}`", "the receipt's AP-ID first", "the Manager quotes and links the child to Dan",
                   "`--no-human`", "oc.sh seat fork-reads"):
         assert words in text, words
     for gone in ("launch no program", "only a forklift does", "PROCEED means doing your assigned job",
@@ -280,23 +304,31 @@ def test_every_opening_note_pins_its_head_room_and_turn_and_keeps_the_readers_or
 
 
 @pytest.mark.parametrize("forklift", [False, True])
-def test_the_report_leads_with_route_then_the_worker_id_line_then_purpose_and_programs(forklift):
-    """Contract [ap:NO3P6I] §2.5: the AP-ID (printed by seat report), ROUTE and its comparison, the Worker id line
-    (`forklift of` with the hint), a Purpose per launch, the Programs block, the human link, the rest, RING last."""
+def test_the_report_is_structured_json_with_pinned_identity_routing_and_programs(forklift):
+    """Contract [ap:MBG56M] §2.2: the fork commits typed identity, routing, ring choice and program dispositions;
+    the final message is display only and never parser input."""
     text = note(forklift=forklift)
-    assert "the receipt's AP-ID first, then the report starting with ROUTE" in text
-    report = text[text.index("**Your report.**"):text.index("In one Bash call, write the three UTF-8 files")]
-    marks = ("ROUTE line and one-sentence comparison",
-             f"`Worker: {NEW} · {'forklift' if forklift else 'fork'} of Manager-Session-219 ({MGR})`",
-             "the Purpose paragraph you gave it", "your `Programs:` block", "only `For the human →`", "the outcome",
-             "a RING line when the launch doctrine asks for one")
+    assert "the receipt's AP-ID first, then your account with `For the human → [ap:…]` filled in" in text
+    report = text[text.index("**Your report.**"):text.index("In one Bash call, write the title")]
+    marks = ("Write structured JSON for `oc.sh seat report --report-json`, never a prose routing template",
+             f"`fork_session: {NEW}`", f"`manager_session_id: {MGR}`", "`manager_session_num: 219`",
+             "`manager_session_sub: \"\"`", f"`fork_kind: {'forklift' if forklift else 'quick_fork'}`",
+             "`route_kind` from `steered|waiting|ask_dan|launched|boom|done`",
+             "`route_summary` (or a literal narrative file passed as `--report-file` when no summary is set)",
+             "add a `programs` item with `program_ap`, `disposition` (`engaged|resumed|created|declined|none`) and `note`",
+             "With no program, record one `{disposition: none, program_ap: null, note: why no program was needed}` item",
+             "Record a pending steered handover in `pending_program_ap` and `pending_reason`",
+             "commit `ring_mode: now|at_end` and `ring_reason`",
+             "its displayed RING line is only a one-way mirror of those fields",
+             "A final-message line never sets the doorbell",
+             "The separate human file is short and stands alone")
     at = [report.index(m) for m in marks]
     assert at == sorted(at)
-    for kind in ("- engaged [ap:ROOT] · ‹phrase› · ", "- resumed [ap:ROOT] · ", "- created [ap:ROOT] · ‹a new phrase, 4–20 words›",
-                 "- declined [ap:ROOT] · ‹phrase› · ‹its reason, in its words | no answer within the wait› · ‹what you did instead›",
-                 "`- none · ‹why no program was needed›`", "`seat report` refuses a report without it"):
-        assert kind in report, kind
-    assert PINNED_REPORT_CALL in text
+    assert "ROUTE line and one-sentence comparison" not in report
+    assert "Worker:" not in report and "your `Programs:` block" not in report
+    expected = PINNED_REPORT_CALL.replace(
+        "`fork_kind: quick_fork`", f"`fork_kind: {'forklift' if forklift else 'quick_fork'}`")
+    assert expected in text
 
 
 @pytest.mark.parametrize("forklift", [False, True])
@@ -308,7 +340,7 @@ def test_overlap_routing_reads_its_routing_group_and_keeps_the_recorded_request_
                   "blind to other sessions", "run `oc.sh view --running --records` once more in your last read batch",
                   "The clause's git overview, for each repository the work will change, is yours to run",
                   "Read the routing group before you route, and the launch group before you launch anything",
-                  "Its exit 2 names what was not saved", "ROUTE line and one-sentence comparison"):
+                  "Its exit 2 names what was not saved", "Put the clause's route comparison and the outcome"):
         assert words in text, words
 
 
@@ -741,7 +773,7 @@ def test_the_one_call_forks_a_titled_labelled_quick_fork_worker_and_a_forklift(f
         assert labels["title"] == f"Manager-Session-219 ▸ {kind} · X"
         assert {k: labels[k] for k in ("kind", "quick", "forked_from", "fork_source", "fork_point", "fork_entry",
                                        "manager_session", "composer", "variant", "fork_call", "fork_mode")} == {
-            "kind": "fork", "quick": True, "forked_from": MGR, "fork_source": "manager", "fork_point": "call",
+            "kind": "manager_fork", "quick": True, "forked_from": MGR, "fork_source": "manager", "fork_point": "call",
             "fork_entry": "call-entry-1", "manager_session": "219", "composer": "manager", "variant": "max",
             "fork_call": "toolu_1", "fork_mode": "background"}
         assert (labels.get("forklift") is True) is forklift and "job" not in labels and "socket" not in labels
@@ -996,25 +1028,36 @@ def test_a_pre_created_receipt_changes_only_where_the_fork_writes(forklift):
         text = text.replace(old, new, 1)
     assert oc_seat.manager_fork_prompt(**kw, receipt=RCPT) == text
     native = oc_seat.manager_fork_prompt(**kw, receipt=RCPT, runtime="opencode")
-    assert f'In one `shell` call, write the three UTF-8 files in project scratch and run `oc.sh seat report --receipt "{RCPT}"' in native
+    assert (f'In one `shell` call, write the title, human and JSON UTF-8 files in project scratch and run '
+            f'`oc.sh seat report --receipt "{RCPT}"') in native
     assert "`node.append_note`" not in native
 
 
 @pytest.mark.parametrize("forklift", [False, True])
 @pytest.mark.parametrize("failure", [None, "capture", "append"])
-def test_report_cli_writes_the_child_then_appends_under_the_stub(
+def test_report_commits_sqlite_then_captures_the_child_then_appends_the_rendered_receipt(
         forklift, failure, tmp_path, monkeypatch, capsys):
+    """Commit before any Workflowy call; commit the child under CAS before the append; a failed mirror keeps the row."""
     human_file = tmp_path / "human.md"
     human_file.write_text("The change is ready.\n", encoding="utf-8")
-    report_file = tmp_path / "report.md"
-    report = (f"ROUTE: PROCEED\nNo overlap.\nWorker: {NEW}\n\nPrograms:\n- none · the fork did it itself\n\n"
-              "For the human →\n\n**Done.**\n" + ("RING: AT END · routine\n" if forklift else ""))
+    report_json = tmp_path / "report.json"
+    report_json.write_text(json.dumps({
+        "fork_session": NEW, "manager_session_num": 219, "manager_session_id": MGR,
+        "fork_kind": "forklift" if forklift else "quick_fork", "route_kind": "done",
+        "route_summary": "No overlap.", "receipt_ap": RCPT,
+        "ring_mode": "at_end" if forklift else None, "ring_reason": "routine" if forklift else None,
+        "programs": [{"disposition": "none", "program_ap": None, "note": "the fork did it itself"}],
+    }), encoding="utf-8")
     monkeypatch.setattr(oc_seat, "launched_conductors", lambda fork: ([], None))
-    report_file.write_text(report, encoding="utf-8")
     child = "[ap:HUMAN1]"
-    stub = oc_seat.fork_receipt_stub("Use both", NEW, forklift)
-    note = stub
-    operations = []
+    operations, seen, appended = [], [], []
+
+    def row():
+        with Store.reader() as store:
+            found = store.read("SELECT version, human_page_ap, route_kind FROM seats_fork_reports "
+                               "WHERE fork_session=?", (NEW,))
+        assert len(found) == 1
+        return dict(found[0])
 
     class Workflowy:
         async def __aenter__(self):
@@ -1024,43 +1067,55 @@ def test_report_cli_writes_the_child_then_appends_under_the_stub(
             pass
 
         async def call(self, family, verb, params):
-            nonlocal note
             operations.append((family, verb))
             if verb == "point.capture":
+                committed = row()
+                assert committed["human_page_ap"] is None and committed["version"] == 1
+                seen.append(("capture", committed["version"]))
                 assert params == {"parent_handle": RCPT, "name": "🗣️ For the human · Use both",
                                   "tags": ["prog-human"], "ap_id": "auto", "record_kind": "human",
                                   "content": f"The change is ready.\n\nFull record → {RCPT}"}
                 return '{"success": false}' if failure == "capture" else json.dumps(
                     {"success": True, "detail": {"ap_id": child}})
-            assert failure != "capture" and params["node_handle"] == RCPT
-            assert params["text"] == report.rstrip("\n").replace("For the human →", f"For the human → {child}")
+            assert (family, verb) == ("node", "append_note") and params["node_handle"] == RCPT
+            committed = row()
+            assert committed["human_page_ap"] == child and committed["version"] == 2
+            seen.append(("append", committed["version"]))
+            appended.append(params["text"])
             if failure == "append":
                 return '{"success": false, "error": {"message": "append failed"}}'
-            note += params["separator"] + params["text"]
             return '{"success": true}'
 
     monkeypatch.setattr(oc_seat, "WorkflowyHTTP", Workflowy)
     monkeypatch.setattr(sys, "argv", ["oc_seat", "report", "--receipt", RCPT, "--title", "Use both",
-                                     "--human-file", str(human_file), "--report-file", str(report_file)])
+                                     "--human-file", str(human_file), "--report-json", str(report_json)])
     assert oc_seat.main() == (1 if failure else 0)
     assert operations == [("anchor", "point.capture")] + (
         [] if failure == "capture" else [("node", "append_note")])
     captured = capsys.readouterr()
     if failure:
-        assert not captured.out and note == stub
-        assert "Report not confirmed" in captured.err
+        assert not captured.out
+        assert len(appended) == (0 if failure == "capture" else 1)
+        assert "Report committed, but Workflowy mirror not confirmed" in captured.err
+        committed = row()
+        assert committed["route_kind"] == "done"
         if failure == "append":
+            assert committed["human_page_ap"] == child and committed["version"] == 2
             assert f"Human child {child} is already saved" in captured.err
-    else:
-        assert not captured.err
-        appended = note.removeprefix(stub + "\n\n")
-        assert appended.splitlines()[0] == "ROUTE: PROCEED"
-        assert appended.splitlines()[-1] == ("RING: AT END · routine" if forklift else "**Done.**")
-        assert captured.out.splitlines() == [
-            f"✅ report appended → {RCPT} · human → {child} · {len(appended.encode('utf-8'))} B",
-            f"Final message: {RCPT} on line 1, then your report.md starting with ROUTE: (fill `For the human → {child}`).",
-        ]
-        assert "ROUTE: PROCEED" not in captured.out and "**Done.**" not in captured.out
+        else:
+            assert committed["human_page_ap"] is None and committed["version"] == 1
+        return
+    assert not captured.err and seen == [("capture", 1), ("append", 2)]
+    body = appended[0]
+    assert body.splitlines()[0] == RCPT and body.splitlines()[1] == "ROUTE: DONE · No overlap."
+    assert f"For the human → {child}" in body
+    assert "Programs:\n- none · the fork did it itself" in body
+    assert ("RING: AT END · routine" in body) is forklift
+    assert captured.out.splitlines() == [
+        f"✅ report appended → {RCPT} · human → {child} · {len(body.encode('utf-8'))} B",
+        f"Final message: {RCPT} on line 1, then your account with For the human → {child}.",
+    ]
+    assert "ROUTE: DONE" not in captured.out and "the fork did it itself" not in captured.out
 
 
 def test_a_subagent_caller_is_refused(forking):
@@ -1527,43 +1582,78 @@ class ReportWorkflowy:
         return self.name, "stub"
 
 
-def report_args(tmp_path, report, *, human="Done.", no_human=False):
-    (tmp_path / "report.md").write_text(report, encoding="utf-8")
+def report_args(tmp_path, report="", *, human="Done.", no_human=False, **fields):
+    """Structured `seat report` args; `report` is the optional narrative, stored as route_summary."""
+    payload = {
+        "fork_session": NEW, "manager_session_num": 219, "manager_session_id": MGR,
+        "fork_kind": "quick_fork", "route_kind": "done", "receipt_ap": RCPT,
+        "programs": [{"disposition": "none", "program_ap": None, "note": "No program was needed."}],
+    }
+    if report:
+        payload["route_summary"] = report
+    payload.update(fields)
+    (tmp_path / "report.json").write_text(json.dumps(payload), encoding="utf-8")
     human_file = None
     if human is not None:
         human_file = tmp_path / "human.md"
         human_file.write_text(human, encoding="utf-8")
     return SimpleNamespace(receipt=RCPT, title="Use both", human_file=None if no_human else human_file,
-                           report_file=tmp_path / "report.md", no_human=no_human)
+                           report_file=None, report_json=str(tmp_path / "report.json"),
+                           program_json=None, program_item=None, no_human=no_human)
 
 
-@pytest.mark.parametrize("programs", ["", "Programs:\n", "Programs:\nnone\n", "Programs: - none · inline\n"])
-def test_report_refuses_a_report_without_its_programs_block_and_names_the_fix(tmp_path, monkeypatch, programs):
+@pytest.mark.parametrize("fields,message", [
+    ({"manager_session_num": None}, "manager_session_num must be an int >= 1"),
+    ({"manager_session_num": 0}, "manager_session_num must be an int >= 1, not 0"),
+    ({"manager_session_id": None}, "manager_session_id is not a runtime session id"),
+    ({"fork_kind": None}, "fork_kind must be one of quick_fork, forklift"),
+    ({"route_kind": "proceed"}, "route_kind must be one of steered, waiting, ask_dan, launched, boom, done"),
+    ({"receipt_ap": None}, "Give --receipt or receipt_ap inside --report-json"),
+    ({"programs": "none"}, "programs must be a JSON array of structured program rows"),
+])
+def test_report_refuses_invalid_input_before_any_persistent_write(tmp_path, monkeypatch, capsys, fields, message):
     log = []
     monkeypatch.setattr(oc_seat, "WorkflowyHTTP", lambda: ReportWorkflowy(log))
-    args = report_args(tmp_path, f"ROUTE: PROCEED\nNo overlap.\nWorker: {NEW} · fork of X\n{programs}For the human →\n")
-    with pytest.raises(SystemExit, match=r"no `Programs:` block.*the fix is one line under `Programs:`: `- none · ‹why›`"
-                                         r".*Nothing was written"):
+    args = report_args(tmp_path, **fields)
+    if "receipt_ap" in fields:
+        args.receipt = None                   # clear the CLI override so the JSON's null is the missing receipt
+    with pytest.raises(SystemExit, match=message + r".*Nothing was written") as excinfo:
         oc_seat.cmd_report(args)
-    assert log == []
+    assert log == [] and not (tmp_path / "engine" / "engine.sqlite3").exists()
+    assert "Nothing was written" in str(excinfo.value)
 
 
-def test_report_with_no_human_appends_the_boom_report_as_written(tmp_path, monkeypatch, capsys):
+def test_report_refuses_missing_required_fields_before_any_persistent_write(tmp_path, monkeypatch):
+    empty = tmp_path / "empty.json"
+    empty.write_text("{}", encoding="utf-8")
+    monkeypatch.setattr(oc_seat, "WorkflowyHTTP", lambda: pytest.fail("no Workflowy write for an invalid report"))
+    args = SimpleNamespace(receipt=RCPT, title="Use both", human_file=None, no_human=True,
+                           report_file=None, report_json=str(empty), program_json=None, program_item=None)
+    with pytest.raises(SystemExit, match=r"missing a required argument: 'manager_session_num'.*Nothing was written"):
+        oc_seat.cmd_report(args)
+    assert not (tmp_path / "engine" / "engine.sqlite3").exists()
+
+
+def test_report_with_no_human_appends_only_the_rendered_receipt(tmp_path, monkeypatch, capsys):
     log = []
     monkeypatch.setattr(oc_seat, "WorkflowyHTTP", lambda: ReportWorkflowy(log))
     monkeypatch.setattr(oc_seat, "launched_conductors", lambda fork: ([], None))
-    report = (f"ROUTE: PROCEED\nNo overlap.\nWorker: {NEW} · fork of Manager-Session-219 ({MGR})\nPrograms:\n"
-              "- engaged [ap:ROOT1] · the parser rewrite · asked the boom (run r1, 🧾 [ap:ANS1])\nBoom above.")
-    assert oc_seat.cmd_report(report_args(tmp_path, report, human=None, no_human=True)) == 0
-    assert [verb for verb, _ in log] == ["append_note"] and log[0][1]["text"] == report
+    args = report_args(tmp_path, "No overlap.", human=None, no_human=True, route_kind="boom",
+                       programs=[{"program_ap": "[ap:ROOT1]", "disposition": "engaged",
+                                  "note": "the parser rewrite · asked the boom"}])
+    assert oc_seat.cmd_report(args) == 0
+    assert [verb for verb, _ in log] == ["append_note"]
+    body = log[0][1]["text"]
+    assert body.startswith(f"{RCPT}\nROUTE: BOOM · No overlap.\n")
+    assert "Programs:\n- engaged [ap:ROOT1] · the parser rewrite · asked the boom" in body
     out = capsys.readouterr().out
     lines = out.splitlines()
     assert len(lines) == 2
-    assert lines[0] == f"✅ report appended → {RCPT} · no human child · {len(report.encode('utf-8'))} B"
-    assert lines[1] == f"Final message: {RCPT} on line 1, then your report.md starting with ROUTE:."
-    assert "Boom above." not in out and "ROUTE: PROCEED" not in out
+    assert lines[0] == f"✅ report appended → {RCPT} · no human child · {len(body.encode('utf-8'))} B"
+    assert lines[1] == f"Final message: {RCPT} on line 1, then your account."
+    assert "ROUTE: BOOM" not in out and "asked the boom" not in out
     with pytest.raises(SystemExit, match="or --no-human for a boom-only result"):
-        oc_seat.cmd_report(report_args(tmp_path, report, human=None))
+        oc_seat.cmd_report(report_args(tmp_path, "No overlap.", human=None))
 
 
 @pytest.mark.parametrize("launched,name,renamed", [
@@ -1576,10 +1666,10 @@ def test_report_retitles_a_result_page_once_its_fork_launched(tmp_path, monkeypa
     log, asked = [], []
     monkeypatch.setattr(oc_seat, "WorkflowyHTTP", lambda: ReportWorkflowy(log, name))
     monkeypatch.setattr(oc_seat, "launched_conductors", lambda fork: (asked.append(fork), (launched, None))[1])
-    report = (f"ROUTE: PROCEED\nNo overlap.\nWorker: {NEW} · fork of Manager-Session-219 ({MGR})\nPrograms:\n"
-              "- created [ap:ROOT2] · a new quick program for the parser · quick program; its worker; it needed an owner\n"
-              "For the human →\nDone.")
-    assert oc_seat.cmd_report(report_args(tmp_path, report)) == 0
+    args = report_args(tmp_path, "No overlap.", programs=[
+        {"program_ap": "[ap:ROOT2]", "disposition": "created",
+         "note": "a new quick program for the parser · quick program; its worker; it needed an owner"}])
+    assert oc_seat.cmd_report(args) == 0
     assert asked == [NEW]
     edits = [params for verb, params in log if verb == "edit"]
     assert edits == ([{"node_handle": RCPT, "name": renamed, "replace_emoji": True}] if renamed else [])
@@ -1597,17 +1687,31 @@ def test_report_retitles_a_result_page_once_its_fork_launched(tmp_path, monkeypa
         assert f"retitled {renamed}" in lines[0]
     else:
         assert "retitled" not in lines[0]
-    assert f"For the human → [ap:HUMAN1]" in lines[1] and "ROUTE: PROCEED" not in out
+    assert f"For the human → [ap:HUMAN1]" in lines[1] and "ROUTE: DONE" not in out
 
 
 def test_a_failed_retitle_is_one_line_and_never_fails_the_report(tmp_path, monkeypatch, capsys):
     monkeypatch.setattr(oc_seat, "WorkflowyHTTP", lambda: ReportWorkflowy([]))
     monkeypatch.setattr(oc_seat, "launched_conductors", lambda fork: (_ for _ in ()).throw(RuntimeError("host gone")))
-    report = f"ROUTE: PROCEED\nx\nWorker: {NEW} · fork of y\nPrograms:\n- none · it did it itself\nFor the human →\n"
-    assert oc_seat.cmd_report(report_args(tmp_path, report)) == 0
+    assert oc_seat.cmd_report(report_args(tmp_path, "No overlap.")) == 0
     err = capsys.readouterr().err
     assert f"⚠️ {RCPT} not retitled 🚜 Forklift (host gone)" in err
     assert oc_seat.retitle_launched(RCPT, "ROUTE: PROCEED\nno worker line") is None
+
+
+@pytest.mark.parametrize("fork,receipt", [
+    (NEW, "[ap:RCPTCC]"), ("ses_managerfork1", "[ap:RCPSES]"), ("agy-" + str(uuid.UUID(int=3)), "[ap:RCPTAGY]")])
+def test_retitle_launched_uses_the_typed_session_across_cc_ses_and_agy(fork, receipt, monkeypatch):
+    log, asked = [], []
+    name = f"[ap:RCPT01] 🍴 Result · Use both #sift-programs--expand #prog-fork-result"
+    monkeypatch.setattr(oc_seat, "WorkflowyHTTP", lambda: ReportWorkflowy(log, name))
+    monkeypatch.setattr(oc_seat, "launched_conductors",
+                        lambda sid: (asked.append(sid), ([{"id": "cc-conductor"}], None))[1])
+    assert oc_seat.retitle_launched(receipt, "no prose, no Worker line", title="Use both",
+                                    fork_session=fork) == "🚜 Forklift · Use both"
+    assert asked == [fork]
+    assert [params for verb, params in log if verb == "edit"] == [
+        {"node_handle": receipt, "name": "🚜 Forklift · Use both", "replace_emoji": True}]
 
 
 def test_fork_reads_waits_for_the_saved_groups_and_lists_one_line_per_file(tmp_path, monkeypatch, capsys):

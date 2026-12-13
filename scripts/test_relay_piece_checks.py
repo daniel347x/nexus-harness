@@ -1,18 +1,28 @@
 """P1 contract tests for the relay's own piece checks (U2 [ap:YTGG90] §§5.1, 6.4–6.6):
 plain accept, one cheap repair with a second check, escalation and failure cases,
 same-owner recovery, the piece-only packet with its explicit context index, and the
-prescribed standing-prompt layout (the pieces block before the piece headings)."""
+prescribed standing-prompt layout (the pieces block before the piece headings).
+
+The series live in a migrated engine.sqlite3 through oc_relay.RelayRun; a checker's
+verdict is the committed `relay piece-check submit` row, never a line of its note."""
 import contextlib
 import copy
 import json
+import os
+from dataclasses import dataclass
+from pathlib import Path
 
 import pytest
 import yaml
 
 import oc_relay as R
 import relay_piece_checks as PC
+from engine.relay.migrate import migrate
+from engine.store import Store
+from test_relay_sqlite_fixtures import handup_refs
 
 BUILD_PRESCREEN = R.build_prescreen
+SERIES = "[ap:SERIES]"
 
 
 def piece(pid="P1", *, risk="low", route=None, after=(), check=None):
@@ -70,7 +80,7 @@ def standing_text(pieces, *, fence_first=False):
 
 def decision_note(pieces=("P1",)):
     block = {"piece_check_delegation": {
-        "schema_version": 1, "series": "[ap:SERIES]",
+        "schema_version": 1, "series": SERIES,
         "pieces": {pid: {"contract": [{"handle": "[ap:SPEC]", "revision": 3,
                                        "start_line": 1, "end_line": 2}],
                              "bindings": ["S1"]} for pid in pieces}}}
@@ -94,10 +104,49 @@ class OwnerDied(BaseException):
     pass
 
 
+@dataclass
+class Submission:
+    """One checker's typed submission: the committed row the relay resolves."""
+    verdict: str
+    reason: str = ""
+    findings: str = ""
+    submit: bool = True
+
+    def note_text(self) -> str:
+        parts = [part for part in (self.reason, self.findings) if part]
+        return "\n\n".join(parts)
+
+
+def engine_dir() -> Path:
+    return Path(os.environ["OC_ENGINE_DIR"])
+
+
+def migrate_engine(tmp_path: Path) -> None:
+    with Store.open() as db:
+        migrate(db, relay_dir=tmp_path / "legacy-relay", apply=True)
+
+
+def reset_engine(tmp_path: Path) -> None:
+    path = engine_dir() / "engine.sqlite3"
+    for suffix in ("", "-wal", "-shm"):
+        Path(f"{path}{suffix}").unlink(missing_ok=True)
+    migrate_engine(tmp_path)
+
+
+def view(series: str = SERIES) -> dict:
+    with R.RelayRun(series) as run:
+        return run.read()
+
+
+def run_of(series: str = SERIES):
+    return R.RelayRun(series)
+
+
 class CheckRuntime:
-    """No live API, ledger, process launch or git write: legs, checkers and
-    follow-ups land from fixture tables, and named one-shot effects kill the owner."""
-    def __init__(self, pieces=None, landings=None, check_notes=None, *, delegation=("P1",),
+    """No live API, ledger, process launch or git write: legs and checkers land from
+    fixture tables, a checker's verdict is a committed row, and named one-shot effects
+    kill the owner."""
+    def __init__(self, pieces=None, landings=None, check_results=None, *, delegation=("P1",),
                  followup_fix=None, die=None, provider_errors=0, unknown_find=False, heads=None,
                  fence_first=False):
         self.prompt, self.plan = standing_text(pieces or [
@@ -105,7 +154,7 @@ class CheckRuntime:
             fence_first=fence_first)
         first = header(**R.next_seat(self.plan["pieces"], set()))
         first["standing_prompt"]["sha256"] = R.prompt_sha256(self.prompt)
-        self.notes = {"[ap:SERIES]": "Series dock", "[ap:SPROMP]": self.prompt,
+        self.notes = {SERIES: "Series dock", "[ap:SPROMP]": self.prompt,
                       "[ap:FIRSTL]": R.leg_note(first, []),
                       "[ap:DECISION]": decision_note(delegation),
                       "[ap:SPEC]": "Contract window line one.\nContract window line two.\n"
@@ -113,9 +162,10 @@ class CheckRuntime:
                       "[ap:PROG]": "## Purpose\n\nKeep the relay cheap while judgment stays"
                                    " with the Conductor.\n"}
         self.names = {"[ap:FIRSTL]": "⏳ Unit · S1 Leg 1"}
-        self.child_rows = {"[ap:SERIES]": [{"uuid": "[ap:FIRSTL]", "name": self.names["[ap:FIRSTL]"]}]}
+        self.child_rows = {SERIES: [{"uuid": "[ap:FIRSTL]", "name": self.names["[ap:FIRSTL]"]}]}
         self.landings = landings if landings is not None else leg_landings()
-        self.check_notes = list(check_notes or ["no finding\n\nPIECE CHECK · P1 · accept · nothing reproduced"])
+        self.check_results = list(check_results if check_results is not None else [Submission(
+            "accept", "nothing reproduced that later pieces build on")])
         self.followup_fix = followup_fix
         self.die = die or {}
         self.unknown_find = unknown_find
@@ -123,13 +173,15 @@ class CheckRuntime:
         self.check_errors_left = provider_errors
         self.started, self.running, self.waited = [], set(), []
         self.check_started, self.check_waited = [], []
+        self.check_sockets = {}
         self.follow_ups = []
         self.captures = []
         self.appends = []
         self.refusal = None
         self.on_leg_wait = None
         self.on_check_wait = None
-        self.series = "[ap:SERIES]"
+        self.series = SERIES
+        self.program = "[ap:PROG]"
 
     def _die(self, key):
         if self.die.get(key):
@@ -143,13 +195,13 @@ class CheckRuntime:
         return copy.deepcopy(self.child_rows.get(handle, []))
 
     def capture(self, parent, name, note, *, record_kind="note"):
-        assert parent == self.series
+        assert parent in (self.series, self.program)
         if name.startswith("🔎 Piece check"):
             self._die("before capture")
         handle = f"[ap:CAP{len(self.captures):04d}]"
         self.captures.append((parent, name, note))
         self.names[handle], self.notes[handle] = name, note
-        self.child_rows[parent].append({"uuid": handle, "name": name})
+        self.child_rows.setdefault(parent, []).append({"uuid": handle, "name": name})
         if name.startswith("🔎 Piece check"):
             self._die("after capture")
         if name.startswith("Piece check application"):
@@ -197,9 +249,27 @@ class CheckRuntime:
             return R.Evidence("unknown", detail="The checker session cannot be observed")
         return R.known(rows[-1]["session"] if rows else None)
 
+    def check_id(self, socket):
+        piece_id, number = self.check_sockets[socket]
+        return f"PC-{R.series_core(self.series)}-{piece_id}-{number}"
+
+    def submit(self, socket, result):
+        """The checker's own `relay piece-check submit`, through the real typed writer."""
+        if not result.submit:
+            return
+        with run_of(self.series) as run:
+            run.writer.submit_piece_check(
+                run.series, self.check_id(socket), verdict=result.verdict, phase="resolved",
+                note=result.note_text(), verdict_reason=result.reason,
+                findings_text=result.findings or result.note_text())
+
     def start_leg(self, agent, socket, program, role):
         if role == "piece checker":
             assert not self.running, "A checker started while another seat was running"
+            name = self.names.get(socket, "")
+            parts = [part.strip() for part in name.split("·")]
+            assert len(parts) >= 2 and parts[-1].isdigit(), f"No piece check in the title {name!r}"
+            self.check_sockets[socket] = (parts[-2], int(parts[-1]))
             sid = f"check_{len(self.check_started) + 1}"
             self.check_started.append({"session": sid, "agent": agent, "socket": socket, "role": role})
             self.running.add(sid)
@@ -226,11 +296,13 @@ class CheckRuntime:
                 self.running.discard(sid)
                 return 4, "Provider error"
             row = next(s for s in self.check_started if s["session"] == sid)
-            if not row.get("landed_note") and self.check_notes:
-                entry = self.check_notes.pop(0)
+            if not row.get("landed_note") and self.check_results:
+                entry = self.check_results.pop(0)
                 if entry is not None:
-                    self.notes[row["socket"]] += "\n## Result\n\n## Check\n\n" + entry + "\n"
-                    row["landed_note"] = True
+                    self.notes[row["socket"]] += ("\n## Result\n\n## Check\n\n"
+                                                  + (entry.findings or "no finding") + "\n")
+                    self.submit(row["socket"], entry)
+                row["landed_note"] = True
             if len(self.check_started) == 2:
                 self._die("second check")
             self._die("after result")
@@ -242,17 +314,29 @@ class CheckRuntime:
             self.on_leg_wait()
         self.running.remove(sid)
         row = next(s for s in self.started if s["session"] == sid)
-        value = self.landings[len(self.started) - 1]
-        self.heads["head"] = f"leg{len(self.started)}h"
+        leg_number = len(self.started)
+        value = self.landings[leg_number - 1]
+        self.heads["head"] = f"leg{leg_number}h"
         self.notes[row["socket"]] += "\n## Result\n" + fenced({"addendum": value})
         self.names[row["socket"]] = ("⚖️ RESULT · Unit · Leg 1 · continues · @abc "
                                      "· contract [ap:CLAUSE] · 1/1/1")
+        # The leg's own structured landing submission, through the real typed writer.
+        # A real submission records its evaluated head but does not grant landing
+        # credit before the owner runs C1–C17.
+        with run_of(self.series) as run:
+            run.writer.record_handup(
+                run.series, leg_number, landing=value["landing"], confidence=value["confidence"],
+                flag=value["flag"], pieces_done=value["pieces_done"],
+                piece_open=value.get("piece_open"), next_step=value.get("next_step"),
+                head_sha=self.heads["head"], leg_status="held", refs=handup_refs(value))
         return 0, "Done"
 
     def resume_leg(self, leg, message, on_scope, on_observation, stall_minutes):
         self.follow_ups.append(message)
         if self.followup_fix is not None and len(self.follow_ups) == 1:
-            self.notes[leg["socket"]] += "\n" + self.followup_fix + "\n"
+            self.notes[leg["socket"]] += ("\n## Result\n\n## Check\n\n"
+                                          + (self.followup_fix.findings or "no finding") + "\n")
+            self.submit(leg["socket"], self.followup_fix)
         return {"code": 0, "text": "The follow-up landed", "guard_refused": False}
 
     def stall(self, sid, minutes):
@@ -273,15 +357,19 @@ def fake_prescreen(state, runtime, **kw):
 def process_fixture(tmp_path, monkeypatch):
     heads = {"head": "arm0"}
     monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("OC_ENGINE_DIR", str(tmp_path / "engine"))
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
+    migrate_engine(tmp_path)
     monkeypatch.setattr(R, "git_facts", lambda worktree, previous, **kw: R.known({
         "base": previous, "head": heads["head"], "tree": "tree", "pushed": True,
-        "files": ["scripts/x.py"], "empty": False, "diff_stat": " scripts/x.py | 1 +"}))
+        "files": ["scripts/x.py"], "empty": False, "diff_stat": " scripts/x.py | 1 +",
+        "integrity": []}))
     monkeypatch.setattr(R, "build_prescreen", fake_prescreen)
     return heads
 
 
 def check_args(*flags, agents="checker-a,checker-b", ruling="[ap:DECISION]"):
-    values = ["start", "--series", "[ap:SERIES]", "--program", "[ap:PROG]",
+    values = ["start", "--series", SERIES, "--program", "[ap:PROG]",
               "--agent", "cheap-one,cheap-two", "--round", "--foreground", "--records", "legacy"]
     if ruling is not None:
         values += ["--piece-check-ruling", ruling]
@@ -291,16 +379,9 @@ def check_args(*flags, agents="checker-a,checker-b", ruling="[ap:DECISION]"):
 
 
 def plain_args(*flags):
-    return R.parser().parse_args(["start", "--series", "[ap:SERIES]", "--program", "[ap:PROG]",
+    return R.parser().parse_args(["start", "--series", SERIES, "--program", "[ap:PROG]",
                                    "--agent", "cheap-one,cheap-two", "--round", "--foreground",
                                    "--records", "legacy", *flags])
-
-
-def fresh_store():
-    store = R.SeriesStore("[ap:SERIES]")
-    for path in (store.path, store.lock_path):
-        path.unlink(missing_ok=True)
-    return store
 
 
 def report_of(runtime):
@@ -313,14 +394,16 @@ def application_block(runtime, handle):
     return yaml.safe_load(note.split("```yaml\n", 1)[1].rsplit("```", 1)[0])["piece_check_application"]
 
 
-CHEAP = "F1: the helper returns None on empty input. Reproduction: run the helper empty → observed None, expected 1.\n\nPIECE CHECK · P1 · repair: cheap · a reproduced defect the cheap seat can fix"
-ACCEPT = "no finding\n\nPIECE CHECK · P1 · accept · nothing reproduced that later pieces build on"
+CHEAP = "F1: the helper returns None on empty input. Reproduction: run the helper empty → observed None, expected 1."
+CHEAP_RESULT = Submission("repair: cheap", "a reproduced defect the cheap seat can fix", findings=CHEAP)
+ACCEPT = "no finding"
+ACCEPT_RESULT = Submission("accept", "nothing reproduced that later pieces build on", findings=ACCEPT)
 
 
-def test_standing_delegation_and_plain_accept(process_fixture):
-    runtime = CheckRuntime(heads=process_fixture)
+def test_standing_delegation_and_plain_accept(process_fixture, tmp_path):
+    runtime = CheckRuntime(heads=process_fixture, check_results=[ACCEPT_RESULT])
     assert R.start(check_args(), runtime=runtime) == 0
-    state = R.SeriesStore("[ap:SERIES]").read()
+    state = view()
     # Arming: both fields together, the cast recorded, the selections resolved and retained.
     assert state["piece_check"]["ruling"] == "[ap:DECISION]"
     assert state["cast"]["piece_check"] == ["checker-a", "checker-b"]
@@ -338,6 +421,7 @@ def test_standing_delegation_and_plain_accept(process_fixture):
     packet = runtime.notes[record["socket"]]
     assert PC.SELECTION_INSTRUCTION in packet and "```" not in packet
     assert "session_role: PIECE_CHECKER" in packet
+    assert 'relay piece-check submit --series "[ap:SERIES]" --check-id PC-SERIES-P1-1' in packet
     # The mechanical application is captured under the standing DECISION and cited.
     title = f"Piece check application · [ap:SERIES] · P1 · 1"
     assert [c[1] for c in runtime.captures].count(title) == 1
@@ -351,10 +435,10 @@ def test_standing_delegation_and_plain_accept(process_fixture):
     assert report["piece_checks"]["applications"][0]["piece"] == "P1"
     assert report["piece_checks"]["unresolved"] == []
     # Without the two flags the existing Conductor-driven path is unchanged.
-    fresh_store()
+    reset_engine(tmp_path)
     runtime = CheckRuntime(heads=process_fixture)
     assert R.start(plain_args(), runtime=runtime) == 3
-    state = R.SeriesStore("[ap:SERIES]").read()
+    state = view()
     assert state["outcome"]["reason"] == "check_due"
     assert runtime.check_started == [] and state["piece_check"] is None
 
@@ -366,7 +450,7 @@ def test_pieces_block_before_the_headings_still_yields_each_pieces_prose(process
     piece instead of refusing an empty window."""
     runtime = CheckRuntime(heads=process_fixture, fence_first=True, delegation=("P1", "P2", "P3"))
     assert R.start(check_args(), runtime=runtime) == 0
-    state = R.SeriesStore("[ap:SERIES]").read()
+    state = view()
     sources = state["piece_check"]["sources"]
     assert [sources[pid]["paragraph"] for pid in ("P1", "P2", "P3")] == [
         PROSE["P1"], PROSE["P2"], PROSE["P3"]]
@@ -400,9 +484,10 @@ def test_delegation_arming_refuses_malformed_selections(process_fixture, mutate)
 
 
 def test_cheap_repair_then_accept(process_fixture):
-    runtime = CheckRuntime(heads=process_fixture, landings=repair_landings(), check_notes=[CHEAP, ACCEPT])
+    runtime = CheckRuntime(heads=process_fixture, landings=repair_landings(),
+                           check_results=[CHEAP_RESULT, ACCEPT_RESULT])
     assert R.start(check_args(), runtime=runtime) == 0
-    state = R.SeriesStore("[ap:SERIES]").read()
+    state = view()
     # The first cheap repair removes only that piece from done through the reopen
     # transition, keeps its check handle in Re-opened and runs the repair alone.
     assert len(runtime.started) == 3 and len(runtime.check_started) == 2
@@ -428,14 +513,15 @@ def test_cheap_repair_on_a_frontier_piece_uses_its_own_implementer(process_fixtu
     pieces = [piece("P1", risk="high" if frontier else "low",
                     route="frontier" if frontier else None, check="after"),
               piece("P2", after=["P1"]), piece("P3")]
-    runtime = CheckRuntime(pieces=pieces, landings=repair_landings(), check_notes=[CHEAP, ACCEPT])
+    runtime = CheckRuntime(pieces=pieces, landings=repair_landings(),
+                           check_results=[CHEAP_RESULT, ACCEPT_RESULT])
     flags = check_args("--implementer-agent", "frontier")
     assert R.start(flags, runtime=runtime) == 0
     assert [s["role"] for s in runtime.started] == [
         "implementer" if frontier else "step-down implementer",
         "implementer" if frontier else "step-down implementer",
         "step-down implementer"]
-    assert R.SeriesStore("[ap:SERIES]").read()["done"] == ["P1", "P2", "P3"]
+    assert view()["done"] == ["P1", "P2", "P3"]
 
 
 @pytest.mark.parametrize("first,second", [
@@ -444,13 +530,20 @@ def test_cheap_repair_on_a_frontier_piece_uses_its_own_implementer(process_fixtu
     ("repair: cheap", "contract"),
 ])
 def test_second_non_accept_and_other_verdicts_escalate(process_fixture, first, second):
-    notes = {"repair: cheap": CHEAP, "repair: frontier":
-             "F2: a seam the cheap seat cannot judge.\n\nPIECE CHECK · P1 · repair: frontier · a seam needs a design judgment",
-             "contract": "F3: the plan is unclear.\n\nPIECE CHECK · P1 · contract · the plan contradicts the code",
-             "accept": ACCEPT}
-    runtime = CheckRuntime(landings=repair_landings(), check_notes=[notes[first]] + ([notes[second]] if second else []))
+    reasons = {"repair: cheap": "a reproduced defect the cheap seat can fix",
+               "repair: frontier": "a seam needs a design judgment",
+               "contract": "the plan contradicts the code",
+               "accept": "nothing reproduced that later pieces build on"}
+    findings = {"repair: cheap": CHEAP,
+                "repair: frontier": "F2: a seam the cheap seat cannot judge.",
+                "contract": "F3: the plan is unclear.",
+                "accept": ACCEPT}
+    results = [Submission(first, reasons[first], findings=findings[first])]
+    if second:
+        results.append(Submission(second, reasons[second], findings=findings[second]))
+    runtime = CheckRuntime(landings=repair_landings(), check_results=results)
     assert R.start(check_args(), runtime=runtime) == 3
-    state = R.SeriesStore("[ap:SERIES]").read()
+    state = view()
     records = state["piece_checks"]
     assert state["outcome"]["reason"] == "check_due"
     assert state["outcome"]["landing_stop"] == "held"
@@ -471,7 +564,7 @@ def test_second_non_accept_and_other_verdicts_escalate(process_fixture, first, s
     assert state["pending"] == {} and (state["reopened"] == {} if second is None else True)
 
 
-def test_mixed_causes_cap_and_cancel_are_preserved(process_fixture):
+def test_mixed_causes_cap_and_cancel_are_preserved(process_fixture, tmp_path):
     # C14a with C16 keeps the existing stop with every cause; no checker starts.
     # Leg 1 spills P2 quietly; leg 2 spills P3 while claiming a doubted high P2,
     # so the spill limit and the doubt hold land together.
@@ -483,7 +576,7 @@ def test_mixed_causes_cap_and_cancel_are_preserved(process_fixture):
         addendum(landing="continues", pieces_done=["P2"], piece_open="P3: halfway",
                  confidence="low", next_step="Continue P3")])
     assert R.start(check_args(), runtime=runtime) == 3
-    state = R.SeriesStore("[ap:SERIES]").read()
+    state = view()
     assert state["outcome"]["reason"] == "check_due"
     details = state["outcome"]["detail"].splitlines()
     assert any(line.startswith("C14a · check_due") for line in details)
@@ -492,50 +585,101 @@ def test_mixed_causes_cap_and_cancel_are_preserved(process_fixture):
     assert runtime.check_started == [] and state["piece_check_phase"] is None
 
     # C17 still closes at the cap: the held stop never diverts the close.
-    fresh_store()
+    reset_engine(tmp_path)
     runtime = CheckRuntime(landings=[addendum(pieces_done=["P1"], next_step="Land the helper")])
     assert R.start(check_args("--legs", "1"), runtime=runtime) == 3
-    state = R.SeriesStore("[ap:SERIES]").read()
+    state = view()
     assert state["outcome"]["reason"] == "cap_reached"
     assert runtime.check_started == []
 
     # Cancellation during a check collects the current result and starts nothing.
-    fresh_store()
-    runtime = CheckRuntime(check_notes=[ACCEPT])
+    reset_engine(tmp_path)
+    runtime = CheckRuntime(check_results=[ACCEPT_RESULT])
     runtime.on_check_wait = lambda: R.cancel(R.parser().parse_args(
-        ["cancel", "--series", "[ap:SERIES]"]))
+        ["cancel", "--series", SERIES]))
     assert R.start(check_args(), runtime=runtime) == 3
-    state = R.SeriesStore("[ap:SERIES]").read()
+    state = view()
     assert state["outcome"]["reason"] == "cancelled"
     assert len(runtime.started) == 1 and state["done"] == ["P1"]
     assert len(runtime.check_started) == 1 and len(state["piece_checks"]) == 1
     assert state["piece_checks"][0]["phase"] == "applied"
 
 
-@pytest.mark.parametrize("note,problem", [
-    ("no finding", "holds no PIECE CHECK line"),
-    ("PIECE CHECK · P1 · accept · one\nPIECE CHECK · P1 · accept · two", "doubled"),
-    ("PIECE CHECK · P2 · accept · the other piece", "names piece P2"),
-    ("PIECE CHECK · P1 · maybe · not on the menu", "off the menu"),
-])
-def test_line_followup_once_then_escalation(process_fixture, note, problem):
-    runtime = CheckRuntime(check_notes=[note])
+def test_report_without_a_committed_verdict_follows_up_once_then_escalates(process_fixture):
+    """A checker that landed a report but no committed row gets one structured
+    submission follow-up; still empty, the check escalates without a repair."""
+    runtime = CheckRuntime(check_results=[Submission("accept", "not committed", submit=False)])
     assert R.start(check_args(), runtime=runtime) == 3
-    state = R.SeriesStore("[ap:SERIES]").read()
+    state = view()
     assert state["outcome"]["reason"] == "check_due"
-    assert len(runtime.follow_ups) == 1 and problem in runtime.follow_ups[0]
-    assert "PIECE CHECK · " in runtime.follow_ups[0]
+    assert len(runtime.follow_ups) == 1
+    assert 'relay piece-check submit --series "[ap:SERIES]" --check-id PC-SERIES-P1-1' in runtime.follow_ups[0]
     assert state["piece_checks"][0]["phase"] == "escalated"
     assert runtime.check_started and len(runtime.started) == 1  # no repair, no dependant
 
 
-def test_line_followup_that_fixes_the_line_continues(process_fixture):
-    runtime = CheckRuntime(check_notes=["no finding"],
-                           followup_fix="PIECE CHECK · P1 · accept · fixed after the follow-up")
+def test_followup_submission_continues(process_fixture):
+    runtime = CheckRuntime(check_results=[Submission("accept", "not committed", submit=False)],
+                           followup_fix=Submission("accept", "fixed after the follow-up",
+                                                   findings="no finding"))
     assert R.start(check_args(), runtime=runtime) == 0
-    state = R.SeriesStore("[ap:SERIES]").read()
+    state = view()
     assert state["outcome"]["reason"] == "series_done" and len(runtime.follow_ups) == 1
     assert state["piece_checks"][0]["verdict"]["reason"] == "fixed after the follow-up"
+
+
+def test_followup_submission_waits_for_the_resumed_turn(process_fixture):
+    class AsyncFollowup(CheckRuntime):
+        resumed_session = None
+        resumed_observed = False
+
+        def resume_leg(self, leg, message, on_scope, on_observation, stall_minutes):
+            result = super().resume_leg(leg, message, on_scope, on_observation, stall_minutes)
+            self.resumed_session = leg["session"]
+            self.running.add(leg["session"])
+            return {**result, "code": 2}
+
+        def wait_leg(self, sid):
+            if sid == self.resumed_session:
+                assert len(self.started) == 1
+                assert view()["piece_checks"][0]["application"] is None
+                self.resumed_observed = True
+                self.check_waited.append(sid)
+                self.running.remove(sid)
+                return 0, "The resumed checker turn ended"
+            return super().wait_leg(sid)
+
+    runtime = AsyncFollowup(
+        heads=process_fixture,
+        check_results=[Submission("accept", "not committed", submit=False)],
+        followup_fix=Submission("accept", "committed before the resumed turn ended", findings="no finding"))
+    assert R.start(check_args(), runtime=runtime) == 0
+    assert runtime.resumed_observed is True
+    assert runtime.check_waited.count(runtime.resumed_session) == 2
+    assert len(view()["piece_checks"]) == 1
+
+
+def test_old_orphan_is_not_adopted_by_a_new_landing(process_fixture, monkeypatch):
+    runtime = CheckRuntime(heads=process_fixture)
+    args = check_args()
+    args.foreground = False
+    monkeypatch.setattr(R, "spawn_owner", lambda run: (None, None, None))
+    assert R.start(args, runtime=runtime) == 0
+    with run_of(SERIES) as run:
+        run.writer.open_piece_check(
+            SERIES, check_id="PC-SERIES-P1-1", piece_id="P1", leg_num=1, evaluation_num=1,
+            phase="prepared", pins={"prompt_sha256": run.read()["standing_prompt"]["sha256"]})
+        run.writer.apply_resume(SERIES, expected_version=run.read()["revision"], pieces=[piece("P2")])
+        assert next(row for row in R.room_data(R.Room.over(run.store).relay_pieces(SERIES))["items"]
+                    if row["piece_id"] == "P1")["state"] == "retired"
+        run.writer.apply_resume(SERIES, expected_version=run.read()["revision"], pieces=[piece(), piece("P2")])
+        run.writer.set_piece_check_phase(SERIES, leg_num=1, evaluation_num=2, queue=["P1"])
+        state = run.read()
+        PC._open_check(run, state, state["piece_check_phase"], "P1")
+        current = run.read()
+        assert current["piece_check_phase"]["current"] == "PC-SERIES-P1-2"
+        assert [(row["id"], row["evaluation"], row["phase"]) for row in current["piece_checks"]] == [
+            ("PC-SERIES-P1-1", 1, "prepared"), ("PC-SERIES-P1-2", 2, "prepared")]
 
 
 @pytest.mark.parametrize("note,has_report", [
@@ -561,20 +705,27 @@ def test_malformed_check_report_presence_uses_only_the_shared_landing(monkeypatc
         def resume_leg(self, *args):
             raise FailedReport("follow-up")
 
+    class Run:
+        def read(self):
+            return {"piece_checks": [{"id": "PC-SERIES-P1-1", "piece": "P1", "number": 1,
+                                      "socket": "[ap:CHECK1]", "session": "ses_checker",
+                                      "phase": "landed", "attempts": [], "landed": None}]}
+
     def failure(*args, **kwargs):
         raise FailedReport("no report")
 
     monkeypatch.setattr(PC, "_record_failure", failure)
-    state = {"options": {"stall_minutes": 10}}
-    current = {"socket": "[ap:CHECK1]", "session": "ses_checker", "piece": "P1"}
+    state = {"options": {"stall_minutes": 10}, "series": SERIES}
+    current = {"id": "PC-SERIES-P1-1", "socket": "[ap:CHECK1]", "session": "ses_checker",
+               "piece": "P1", "number": 1, "phase": "landed", "attempts": [], "landed": None}
     with pytest.raises(FailedReport, match="follow-up" if has_report else "no report"):
-        PC._land_check(None, Runtime(), state, current)
+        PC._land_check(Run(), Runtime(), state, current)
 
 
 def test_missing_report_restarts_once_on_the_same_agent(process_fixture):
-    runtime = CheckRuntime(check_notes=[None, None])
+    runtime = CheckRuntime(check_results=[None, None])
     assert R.start(check_args(), runtime=runtime) == 3
-    state = R.SeriesStore("[ap:SERIES]").read()
+    state = view()
     record = state["piece_checks"][0]
     assert state["outcome"]["reason"] == "check_due"
     assert [a["status"] for a in record["attempts"]] == ["no_report", "no_report"]
@@ -583,23 +734,23 @@ def test_missing_report_restarts_once_on_the_same_agent(process_fixture):
 
 
 def test_provider_failure_restarts_once_on_the_next_agent(process_fixture):
-    runtime = CheckRuntime(check_notes=[None], provider_errors=2)
+    runtime = CheckRuntime(check_results=[None], provider_errors=2)
     assert R.start(check_args(), runtime=runtime) == 3
-    state = R.SeriesStore("[ap:SERIES]").read()
+    state = view()
     record = state["piece_checks"][0]
     assert [a["status"] for a in record["attempts"]] == ["provider_error", "provider_error"]
     assert [s["agent"] for s in runtime.check_started] == ["checker-a", "checker-b"]
 
 
 def test_unknown_start_is_reconciled_not_replaced(process_fixture):
-    runtime = CheckRuntime(check_notes=[ACCEPT], unknown_find=True, die={"after start": True})
+    runtime = CheckRuntime(check_results=[ACCEPT_RESULT], unknown_find=True, die={"after start": True})
     with pytest.raises(OwnerDied):
-        R.start(check_args("--unknown-minutes", "0"), runtime=runtime)
+        R.start(check_args("--unknown-minutes", "0.0001"), runtime=runtime)
     started = len(runtime.check_started)
     # The unobserved start is never replaced by another checker; the unknown window
     # expires and the stop names it.
-    assert R.owner(R.SeriesStore("[ap:SERIES]"), runtime=runtime) == 3
-    state = R.SeriesStore("[ap:SERIES]").read()
+    assert R.owner(run_of(), runtime=runtime) == 3
+    state = view()
     assert state["outcome"]["reason"] == "crashed"
     assert len(runtime.check_started) == started and len(runtime.follow_ups) == 0
 
@@ -609,16 +760,16 @@ def test_unknown_start_is_reconciled_not_replaced(process_fixture):
     "after application", "after reopen", "second check",
 ])
 def test_recovery_at_every_checker_effect(process_fixture, kill):
-    runtime = CheckRuntime(landings=repair_landings(), check_notes=[CHEAP, ACCEPT], die={kill: True})
+    runtime = CheckRuntime(landings=repair_landings(), check_results=[CHEAP_RESULT, ACCEPT_RESULT],
+                           die={kill: True})
     with pytest.raises(OwnerDied):
         R.start(check_args(), runtime=runtime)
-    store = R.SeriesStore("[ap:SERIES]")
     # Public resume still refuses while this owner is alive.
     with pytest.raises(R.FormError, match="The series owner is already running"):
-        R.resume(R.parser().parse_args(["resume", "--series", "[ap:SERIES]"]), runtime=runtime)
+        R.resume(R.parser().parse_args(["resume", "--series", SERIES]), runtime=runtime)
     # The same owner re-enters and recovers the journaled phase.
-    assert R.owner(store, runtime=runtime) == 0
-    state = store.read()
+    assert R.owner(run_of(), runtime=runtime) == 0
+    state = view()
     assert state["outcome"]["reason"] == "series_done"
     assert state["done"] == ["P1", "P2", "P3"] and state["reopened"] == {}
     # The same artifacts and ids, applied once.
@@ -631,8 +782,9 @@ def test_recovery_at_every_checker_effect(process_fixture, kill):
     # The credit and the reopen were each applied exactly once.
     assert len(runtime.started) == 3 and len(runtime.check_started) == 2
     assert len([c for c in runtime.captures if c[1].startswith("⏳")]) == 2
-    assert state["reopen_orders"] == [{"piece": "P1", "ruling": "[ap:DECISION]",
-                                       "check": records[0]["socket"]}]
+    assert [{key: row[key] for key in ("piece", "ruling", "check")}
+            for row in state["reopen_orders"]] == [
+        {"piece": "P1", "ruling": "[ap:DECISION]", "check": records[0]["socket"]}]
 
 
 def held_pieces():
@@ -643,13 +795,13 @@ def held_pieces():
 
 def test_packet_contains_only_the_selected_piece(process_fixture):
     runtime = CheckRuntime(heads=process_fixture, pieces=held_pieces(), delegation=("P1",),
-                           check_notes=["PIECE CHECK · P1 · accept · fine"])
+                           check_results=[Submission("accept", "fine")])
     runtime.landings = [addendum(pieces_done=["P1", "P10"], confidence="low",
                                  next_step="Land both pieces"),
                         addendum(landing="done", pieces_done=["P2", "P3"],
                                  next_step="Finish the series")]
     assert R.start(check_args(), runtime=runtime) == 3
-    state = R.SeriesStore("[ap:SERIES]").read()
+    state = view()
     # A held piece without a delegation entry escalates naming the source.
     assert state["outcome"]["reason"] == "check_due"
     assert "P10" in state["outcome"]["detail"] and "no selection" in state["outcome"]["detail"]
@@ -660,7 +812,9 @@ def test_packet_contains_only_the_selected_piece(process_fixture):
     packet = PC.piece_check_packet(state, leg, "P1", 1)
     # The exact selected prose and complete field values, never P10's.
     assert packet["paragraph"] == PROSE["P1"] and PROSE["P10"] not in packet["note"]
-    assert packet["block"] == state["plan"]["pieces"][0]
+    # The armed block is the plan's own piece, without the live scheduling state.
+    assert packet["block"] == {key: value for key, value in state["plan"]["pieces"][0].items()
+                               if key != "state"}
     assert packet["block"]["done_when"][0]["expect"] == {"exit": 0}
     assert packet["prerequisites"] == []
     # Named bindings and contract windows with their digests.
@@ -673,6 +827,8 @@ def test_packet_contains_only_the_selected_piece(process_fixture):
     assert packet["pins"] == {"from": "arm0", "to": "leg1h",
                               "prompt_sha256": state["standing_prompt"]["sha256"]}
     assert "doubt" in packet["check"]["reason"]
+    assert packet["check"]["id"] == "PC-SERIES-P1-1"
+    assert "PC-SERIES-P1-1" in packet["note"]
     # Excludes other pieces, logs and YAML fences.
     assert "```" not in packet["note"] and "facts line" not in packet["note"]
     assert PROSE["P2"] not in packet["note"] and PROSE["P3"] not in packet["note"]
@@ -689,7 +845,7 @@ def test_packet_selects_p10_not_p1_by_exact_heading(process_fixture):
                         addendum(landing="done", pieces_done=["P2", "P3"],
                                  next_step="Finish the series")]
     assert R.start(check_args(), runtime=runtime) == 3
-    state = R.SeriesStore("[ap:SERIES]").read()
+    state = view()
     assert "P1" in state["outcome"]["detail"] and "no selection" in state["outcome"]["detail"]
     assert runtime.check_started == []
     leg = next(l for l in state["legs"] if l["leg"] == 1)
@@ -700,10 +856,10 @@ def test_packet_selects_p10_not_p1_by_exact_heading(process_fixture):
 
 def test_packet_preserves_file_locator_and_unknown_evidence(process_fixture):
     runtime = CheckRuntime(heads=process_fixture, pieces=held_pieces(), delegation=("P1",),
-                           check_notes=["PIECE CHECK · P1 · accept · fine"])
+                           check_results=[Submission("accept", "fine")])
     runtime.landings = [addendum(pieces_done=["P1", "P10"], confidence="low")]
     assert R.start(check_args(), runtime=runtime) == 3
-    state = R.SeriesStore("[ap:SERIES]").read()
+    state = view()
     leg = state["legs"][0]
     locator = {"handle": "[ap:ENTRY]", "key": "P1.1", "file": "/fixture/evaluation.json",
                "json_path": ["facts", "claims", 0], "bytes": 123, "sha256": "a" * 64}
@@ -724,9 +880,10 @@ def test_packet_preserves_file_locator_and_unknown_evidence(process_fixture):
 
 
 def test_second_packet_carries_reproductions(process_fixture):
-    runtime = CheckRuntime(heads=process_fixture, landings=repair_landings(), check_notes=[CHEAP, ACCEPT])
+    runtime = CheckRuntime(heads=process_fixture, landings=repair_landings(),
+                           check_results=[CHEAP_RESULT, ACCEPT_RESULT])
     assert R.start(check_args(), runtime=runtime) == 0
-    state = R.SeriesStore("[ap:SERIES]").read()
+    state = view()
     sockets = [r["socket"] for r in state["piece_checks"]]
     first, second = (runtime.notes[s] for s in sockets)
     # The first reproductions and findings, with their handle.
@@ -744,9 +901,10 @@ def test_second_packet_carries_reproductions(process_fixture):
 
 
 def test_prescreen_carries_the_piece_check_summary(process_fixture, tmp_path, monkeypatch):
-    runtime = CheckRuntime(heads=process_fixture, landings=repair_landings(), check_notes=[CHEAP, ACCEPT])
+    runtime = CheckRuntime(heads=process_fixture, landings=repair_landings(),
+                           check_results=[CHEAP_RESULT, ACCEPT_RESULT])
     assert R.start(check_args("--scratch", str(tmp_path)), runtime=runtime) == 0
-    state = R.SeriesStore("[ap:SERIES]").read()
+    state = view()
     monkeypatch.setattr(R, "build_prescreen", BUILD_PRESCREEN)
     monkeypatch.setattr(R, "git_facts", lambda worktree, previous, **kw: R.known({
         "base": previous, "head": process_fixture["head"], "tree": "tree", "pushed": True,
@@ -761,7 +919,7 @@ def test_prescreen_carries_the_piece_check_summary(process_fixture, tmp_path, mo
     assert "piece_checks" in result["sections"]
     rows = result["sections"]["piece_checks"]
     assert [a["piece"] for a in rows["applications"]] == ["P1", "P1"]
-    assert rows["repairs"] == [{"series": "[ap:SERIES]", "piece": "P1",
+    assert rows["repairs"] == [{"series": SERIES, "piece": "P1",
                                 "check": state["piece_checks"][0]["socket"],
                                 "ruling": "[ap:DECISION]"}]
     assert len(rows["attempts"]) == 2 and rows["unresolved"] == []
@@ -772,28 +930,17 @@ def test_prescreen_carries_the_piece_check_summary(process_fixture, tmp_path, mo
 CUT = ("# Program title\n\nFull program on Dan's go: mission prose.\n\nSkyView [ap:SKY] · Brief [ap:B]\n\n"
        "```yaml\nprogram_interface:\n  state: x\n```\n\nLater prose.\n")
 SHELL = "```bash\ngit diff a..b\n```\n\nno finding\n\n```bash\nbash scripts/run_tests.sh scripts/test_x.py\n```\n\n"
-QUOTED = "```bash\necho quoted\nPIECE CHECK · P1 · contract · quoted\n```\n\n"
-REAL = "PIECE CHECK · P1 · accept · real terminal line"
-NOTES = {"forward": SHELL + REAL, "quoted": QUOTED + REAL,
-         "doubled": SHELL + "PIECE CHECK · P1 · accept · one\nPIECE CHECK · P1 · accept · two"}
 # Test 3's contract window: lines 1–2 open a ```text block that line 3 closes.
 SPEC_OPEN = "```text\nContract window line two.\n```\nContract window line three.\n"
 
 
-@pytest.mark.parametrize("case", ["forward", "quoted", "doubled"])
-def test_cut_purpose_fence_keeps_the_checker_verdict(process_fixture, case):
-    runtime = CheckRuntime(heads=process_fixture, check_notes=[NOTES[case]])
+def test_cut_purpose_fence_keeps_the_committed_verdict(process_fixture):
+    runtime = CheckRuntime(heads=process_fixture,
+                           check_results=[Submission("accept", "real terminal line",
+                                                     findings=SHELL + "no finding")])
     runtime.notes["[ap:PROG]"] = CUT
     result = R.start(check_args(), runtime=runtime)
-    state = R.SeriesStore("[ap:SERIES]").read()
-    if case == "doubled":
-        assert result == 3
-        assert state["outcome"]["reason"] == "check_due"
-        assert len(runtime.follow_ups) == 1 and "doubled" in runtime.follow_ups[0]
-        assert "PIECE CHECK · " in runtime.follow_ups[0]
-        assert state["piece_checks"][0]["phase"] == "escalated"
-        assert runtime.check_started and len(runtime.started) == 1  # no repair, no dependant
-        return
+    state = view()
     assert result == 0 and state["outcome"]["reason"] == "series_done"
     verdict = state["piece_checks"][0]["verdict"]
     assert verdict["verdict"] == "accept" and verdict["reason"] == "real terminal line"
@@ -805,26 +952,24 @@ def test_cut_purpose_fence_keeps_the_checker_verdict(process_fixture, case):
 def test_already_armed_purpose_renders_without_fences(process_fixture):
     runtime = CheckRuntime(heads=process_fixture)
     assert R.start(check_args(), runtime=runtime) == 0
-    state = R.SeriesStore("[ap:SERIES]").read()
+    state = view()
     leg = next(l for l in state["legs"] if l["leg"] == 1)
     # What a series armed before the repair holds: the raw eight-line cut, fence open.
     state["piece_check"]["purpose"]["text"] = "\n".join(CUT.splitlines()[:8])
     packet = PC.piece_check_packet(state, leg, "P1", 1)
     assert "```" not in packet["note"] and "mission prose" in packet["note"]
     assert state["piece_check"]["purpose"]["text"].endswith("program_interface:")
-    parsed = PC.parse_piece_check(packet["note"] + "\n## Check\n\n" + NOTES["forward"], piece="P1")
-    assert parsed["verdict"] == "accept" and parsed["reason"] == "real terminal line"
 
 
 def test_exact_excerpt_left_open_is_closed_in_the_packet(process_fixture):
-    runtime = CheckRuntime(heads=process_fixture, check_notes=[NOTES["forward"]])
+    runtime = CheckRuntime(heads=process_fixture)
     runtime.notes["[ap:SPEC]"] = SPEC_OPEN
     assert R.start(check_args(), runtime=runtime) == 0
-    state = R.SeriesStore("[ap:SERIES]").read()
+    state = view()
     window = state["piece_check"]["sources"]["P1"]["contract"][0]
     assert window["text"] == "```text\nContract window line two."
     assert window["sha256"] == R.prompt_sha256("```text\nContract window line two.")
-    assert state["piece_checks"][0]["verdict"]["reason"] == "real terminal line"
+    assert state["piece_checks"][0]["verdict"]["reason"] == "nothing reproduced that later pieces build on"
     packet = next(c[2] for c in runtime.captures if c[1].startswith("🔎 Piece check"))
     assert "```text\nContract window line two.\n```\n" in packet
 
@@ -832,7 +977,7 @@ def test_exact_excerpt_left_open_is_closed_in_the_packet(process_fixture):
 def test_fence_free_purpose_is_unchanged(process_fixture):
     runtime = CheckRuntime(heads=process_fixture)
     assert R.start(check_args(), runtime=runtime) == 0
-    record = R.SeriesStore("[ap:SERIES]").read()["piece_checks"][0]
+    record = view()["piece_checks"][0]
     packet = runtime.notes[record["socket"]]
     assert ("Program purpose [ap:PROG]: Keep the relay cheap while judgment stays"
             " with the Conductor.\n") in packet

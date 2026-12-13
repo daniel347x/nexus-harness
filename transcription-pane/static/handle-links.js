@@ -6,6 +6,13 @@
 // selection rule and copy of a message stays exactly as it was. A tap or left-click on a handle opens it in View; a
 // press-and-hold or right-click opens a small menu: Open in View · Copy. No server involved.
 const handleLinks = (() => {
+  const meta = () => (typeof globalThis.opcAppMetadata?.get === 'function' ? globalThis.opcAppMetadata.get() : globalThis.opcAppMetadata);
+  const inline = pattern => pattern.replace(/^\^|\$$/g, '');
+  const rulingPattern = () => {
+    const memory = meta().identities.memory;
+    return memory.patterns?.DR || ('^' + memory.pattern + '$');
+  };
+  const isRuling = handle => new RegExp(rulingPattern()).test(handle);
   const HOLD_MS = 450, SLOP = 10, SWALLOW_MS = 500;      // hold below iOS's own ~500 ms long-press; finger slop in px
   const MAX_TEXT = 1 << 20, MAX_RANGES = 5000;           // decoration caps (the gesture works past them)
   // [data-opc-no-handles]: a region whose whole card is one target (View's history strip and sheet), never a handle.
@@ -24,18 +31,20 @@ const handleLinks = (() => {
   // [ap:…] always; a lowercase-hex 8-token (digits-only too), a whole UUID or a six-character uppercase base36 AP
   // core only standing alone: not glued to a prefix (ses_, cc-, #, 0x, a path or URL, =, @, :) and not followed by
   // a word character, a hyphen or a .ext. Capture bare cores only, to normalize them without changing their text range.
-  const SOURCE = '\\[ap:[A-Za-z0-9]{3,16}\\]|(?<![0-9A-Za-z_\\-])DR-\\d{8}-\\d+(?![0-9A-Za-z_\\-])|(?<![0-9A-Za-z_\\-./#=@:\\\\])(?:[0-9a-f]{8}(?:-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})?|([A-Z0-9]{6}))(?![0-9A-Za-z_\\-]|\\.\\w)';
 
   // @beacon[
   //   id=opc-pane@findHandles,
-  //   slice_labels=opc-pane,
+  //   slice_labels=opc-pane,opc-app-surface,
   //   kind=ast,
-  //   comment=The one matching rule for clickable handles: Desk DR-YYYYMMDD-NNN ids anywhere (including stamps paths and Manager replies; the numeric suffix has no size bound, as in the record parser), every [ap:XXX], whole lowercase UUID, standalone 8-character lowercase-hex token and six-character uppercase base36 AP core. Non-Desk bare forms keep their prefix path URL and suffix exclusions. Returns {handle, start, end} in text order; bare AP cores normalize to [ap:CORE], Desk ids stay whole and open their card through View's existing opener.,
+  //   comment=Find clickable AP and Desk handles using the current App metadata grammars, including unbounded Desk sequences of at least three digits. Keep whole lowercase UUIDs, standalone 8-hex tokens and bare six-character AP cores with their existing prefix path URL and suffix exclusions. Return handles and exact text offsets without depending on capture groups in injected grammars.,
   // ]
   function findHandles(text) {
-    const out = [], re = new RegExp(SOURCE, 'g');
+    const anchor = meta().identities.anchor;
+    const source = '(?:' + inline(anchor.inline_pattern || anchor.ap_pattern || anchor.pattern) + ')|(?<![0-9A-Za-z_\\-])(?:' +
+      inline(rulingPattern()) + ')(?![0-9A-Za-z_\\-])|(?<![0-9A-Za-z_\\-./#=@:\\\\])(?:[0-9a-f]{8}(?:-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})?|(?<bareCore>[A-Z0-9]{6}))(?![0-9A-Za-z_\\-]|\\.\\w)';
+    const out = [], re = new RegExp(source, 'g');
     let m;
-    while ((m = re.exec(text))) out.push({handle: m[1] ? `[ap:${m[1]}]` : m[0], start: m.index, end: m.index + m[0].length});
+    while ((m = re.exec(text))) out.push({handle: m.groups?.bareCore ? `[ap:${m.groups.bareCore}]` : m[0], start: m.index, end: m.index + m[0].length});
     return out;
   }
 
@@ -110,7 +119,7 @@ const handleLinks = (() => {
     if (skipped(node.parentElement) && !link) return null;
     const text = node.data, from = Math.max(0, offset - 64), to = Math.min(text.length, offset + 64), slice = text.slice(from, to);
     for (const f of findHandles(slice)) {
-      if (link && !/^DR-\d{8}-\d+$/.test(f.handle)) continue;
+      if (link && !isRuling(f.handle)) continue;
       if ((f.start === 0 && from > 0) || (f.end === slice.length && to < text.length)) continue;  // cut by the window
       const start = from + f.start, end = from + f.end;
       if (offset >= start && offset <= end && inside(node, start, end, x, y)) return {handle: f.handle, node, start, end};
@@ -130,7 +139,7 @@ const handleLinks = (() => {
     if (!el || (skipped(el) && !rulingLink(el)) || (el.textContent || '').length > 4096) return null;
     const walker = document.createTreeWalker(el, NodeFilter.SHOW_TEXT);
     for (let n = walker.nextNode(); n; n = walker.nextNode()) {
-      for (const f of findHandles(n.data)) if ((!rulingLink(n.parentElement) || /^DR-\d{8}-\d+$/.test(f.handle)) &&
+      for (const f of findHandles(n.data)) if ((!rulingLink(n.parentElement) || isRuling(f.handle)) &&
           inside(n, f.start, f.end, x, y)) return {handle: f.handle, node: n, start: f.start, end: f.end};
     }
     return null;
@@ -287,7 +296,9 @@ const handleLinks = (() => {
     addEventListener('scroll', event => { if (menu && !menu.contains(event.target)) closeMenu(); }, true);
     addEventListener('resize', closeMenu);
   }
-  if (document.body) start(); else document.addEventListener('DOMContentLoaded', start, {once: true});
+   if (typeof document !== 'undefined') {
+     if (document.body) start(); else document.addEventListener('DOMContentLoaded', start, {once: true});
+   }
   return Object.freeze({findHandles, handleAt, openInView, openMenu, closeMenu, copy, flush,
     stats: () => ({ranges: count, nodes: marked.size, decorated: !!highlight}), HOLD_MS, MAX_RANGES, MAX_TEXT});
 })();

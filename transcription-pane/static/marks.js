@@ -1,23 +1,45 @@
 // The marks layer in the browser: the one client of /api/marks/<kind> (server.py _marks_route, marks.py KINDS), shared by
-// the phone (/m) and the desktop viewer. Kind-agnostic: the route comes from the kind's name and a key is checked by its
-// prefix only. Two shapes, declared in SHAPES, share one ordered core (openKind): a sharded kind (round-reads) addresses
-// one conversation's document by any stamped item key in it (`of=`), so pages never build or parse a key (a read without
-// watching, peek, names the conversation by the session key the page already holds: `session=`); a single-document kind
-// (view-saved, item-tags, and the marks that predate the layer: stars, showcase, bookmarks, session-notes, view-roots, model-choices)
-// is one permanent document of valued entries, read whole. One refresh cadence for the page (every 10 s while the page,
-// and any frame it sits in, is shown, with `rev`; on becoming visible; and each own write's reply). A read asked during
-// a GET shares that turn's follow-up; a superseded GET stays outstanding and cannot repaint. A late reply cannot repaint over a newer one. A failed read keeps
-// the last good document and sets unavailable, quietly — never an empty success, never a toast on the poll. Only a 404
-// makes a kind gone. recoverRead asks the server to bypass its stat witness. Writes stay usable unless the kind is gone.
-// Operations keep their captured owner through watch changes. A later kind is a declaration in SHAPES, not a new client.
+// the phone (/m) and the desktop viewer. Its declarative inventory — each kind's shape, key prefixes and what its failure
+// note calls it, plus the page cadence and the two batch sizes — comes from the one App metadata payload
+// (app-metadata.js, GET /api/app/metadata) at each public method's entry, never at load (the page boot loader must be able
+// to finish first), and this file keeps no fallback copy of it. Only behavior stays here: the five client-side hooks.
+// Kind-agnostic otherwise: the route comes from the kind's name. Two shapes share one ordered core (openKind): a sharded
+// kind (round-reads) addresses one conversation's document by any stamped item key in it (`of=`), so pages never build or
+// parse a key (a read without watching, peek, names the conversation by the session key the page already holds:
+// `session=`); a single-document kind (view-saved, item-tags, and the marks that predate the layer: stars, showcase,
+// bookmarks, session-notes, view-roots, model-choices) is one permanent document of valued entries, read whole. One
+// refresh cadence for the page (every metadata cadence_ms while the page, and any frame it sits in, is shown, with `rev`;
+// on becoming visible; and each own write's reply). A read asked during a GET shares that turn's follow-up; a superseded
+// GET stays outstanding and cannot repaint. A late reply cannot repaint over a newer one. A failed read keeps the last
+// good document and sets unavailable, quietly — never an empty success, never a toast on the poll. Only a 404 makes a
+// kind gone. recoverRead asks the server to bypass its stat witness. Writes stay usable unless the kind is gone.
+// Operations keep their captured owner through watch changes. A later kind is a declaration in the server's KINDS, not a
+// new client.
 (function () {
   'use strict';
-  const CADENCE_MS = 10000, BATCH = 2000, DOCUMENT_BATCH = 100, kinds = new Map();
-  // Each kind's shape, its key prefix (or prefixes), and what its failure note calls it. A name not listed here is a
-  // single-document kind.
-  const SHAPES = Object.freeze({
-    'round-reads': {shape: 'sharded', what: 'Read state'},
-    'view-saved': {shape: 'document', prefix: 'view:', what: 'Saved view change', project(value, current) {
+  const kinds = new Map();
+  // The one App metadata payload, read at a public method's entry: never at load, and never copied into a fallback here.
+  function appMetadata() {
+    const holder = globalThis.opcAppMetadata;
+    if (!holder || typeof holder !== 'object') throw new Error('marks.js: app metadata is not loaded; app-metadata.js must run before any marks consumer');
+    const payload = typeof holder.get === 'function' ? holder.get() : holder;
+    if (!payload || typeof payload !== 'object' || !payload.marks || typeof payload.marks !== 'object') throw new Error('marks.js: app metadata carries no marks descriptors');
+    return payload;
+  }
+  // The page's polling cadence and the server's two batch limits, from the same payload marks.py declares.
+  function limits() {
+    const marks = appMetadata().marks;
+    return {cadence: marks.cadence_ms, batch: marks.batch_limit, documents: marks.document_batch_limit};
+  }
+  // The key grammars the server declares for its entity kinds (marks.py ENTITY), part of the client's metadata surface.
+  // Keys stay accepted by their declared prefixes, as they always were; nothing here imposes a second key validator.
+  function entityPatterns() {
+    return {...appMetadata().marks.entity_patterns};
+  }
+  // The five client-side code hooks, keyed by the kind names the server declares. Behavior never travels as metadata.
+  // Each kind's key prefixes and failure label come from the payload; only these projections stay code.
+  const HOOKS = Object.freeze({
+    'view-saved': { project(value, current) {
       // A note command overlays its current saved copy, not its wire fields. Only the server stamps times.
       if (Object.keys(value).every(field => ['text', 'note', 'base', 'operationId', 'retry', 'parts'].includes(field))
           && ('text' in value || 'note' in value)) {
@@ -26,10 +48,7 @@
       const {whole, ...entry} = value;  // whole is transport intent, never saved-entry state
       return entry;
     }},
-    'stars': {shape: 'document', prefix: ['program:', 'session:'], what: 'Star'},
-    'showcase': {shape: 'document', prefix: ['program:', 'session:'], what: 'Pin'},
-    'bookmarks': {shape: 'document', prefix: 'program:', what: 'Bookmark'},
-    'session-notes': {shape: 'document', prefix: 'session:', what: 'Session note', project(value, current) {
+    'session-notes': { project(value, current) {
       if (value && typeof value === 'object' && ('text' in value || 'note' in value)
           && Object.keys(value).every(field => ['text', 'note', 'base', 'operationId', 'retry', 'parts'].includes(field))) {
         const note = value.text ?? value.note;
@@ -37,8 +56,7 @@
       }
       return value;
     }},
-    'view-roots': {shape: 'document', prefix: 'view:', what: 'Recent roots change'},
-    'item-favorites': {shape: 'document', prefix: 'item:', what: 'Star', project(value, current) {
+    'item-favorites': { project(value, current) {
       // A command paints the entry the page should show until the reply. starred is client-only.
       if (!value || typeof value !== 'object') return current || null;
       if (value.starred === true) {
@@ -65,19 +83,25 @@
       for (const [key, entry] of Object.entries(data.retainedNoted || {})) if (entry && typeof entry === 'object' && !entries[key]) entries[key] = {...entry, starred: false};
       return {...data, entries, retainedNotes: data.retainedNotes || {}, retainedNoted: data.retainedNoted || {}};
     }},
-    'model-choices': {shape: 'document', prefix: 'model:', what: 'Model choice', project(value, current) {
+    'model-choices': { project(value, current) {
       const next = {...(current || {pinned: false})};
       if ('pinned' in value) next.pinned = value.pinned;
       if (value.used) {
         next.usedAt = Date.now() / 1000;
         if (value.variant) next.variant = value.variant; else delete next.variant;
       }
+      // Every other plain field a command carries (saved, or one a later page adds) stays on the projected entry;
+      // pinned, used and variant keep their own handling above.
+      for (const [field, entry] of Object.entries(value)) {
+        if (field === 'pinned' || field === 'used' || field === 'variant') continue;
+        next[field] = entry;
+      }
       return next;
     }},
     // Shared item and saved-view tags (item-tags.js): partial commands project the same stored shape. An entity's
     // add/remove lists apply to its tag list, tags sets it whole (Undo), and an emptied list leaves no entry; a tag's
     // name or colour overlays its entry. Only the server stamps created.
-    'item-tags': {shape: 'document', prefix: ['item:', 'view:', 'tag:'], what: 'Tag', project(value, current) {
+    'item-tags': { project(value, current) {
       if (!value || typeof value !== 'object') return current || null;
       if (Array.isArray(value.tags)) return value.tags.length ? {tags: [...value.tags]} : null;
       if ('add' in value || 'remove' in value) {
@@ -88,6 +112,12 @@
       return {...(current || {}), ...value};
     }},
   });
+  // One kind's metadata descriptor plus its code hooks; a kind the payload does not declare is a loud error, never a default.
+  function descriptor(name) {
+    const declared = appMetadata().marks.kinds?.[name];
+    if (!declared || typeof declared !== 'object') throw new Error('marks.js: app metadata declares no mark kind ' + JSON.stringify(String(name)));
+    return {shape: declared.shape, prefix: [].concat(declared.prefixes || []), what: declared.what, ...(HOOKS[name] || {})};
+  }
   let timer = null;
   const REJECTED = [400, 403, 404, 405, 413];
 
@@ -263,9 +293,9 @@
 
   // @beacon[
   //   id=opc-pane@opcMarks.openKind,
-  //   slice_labels=opc-pane,opc-marks,opc-rounds,
+  //   slice_labels=opc-pane,opc-marks,opc-rounds,opc-app-surface,
   //   kind=ast,
-  //   comment=The one ordered marks core for both client forms. Item favourites assemble revisioned pages within one existing read job and adopt only the complete same-revision document; a moved revision restarts the assembly and a superseded job stops fetching. The unchanged envelope and every existing adoption fence stay in place. A read asked during a GET shares one follow-up launched without waiting for the earlier GET; the superseded GET cannot repaint clear the newer lane settle its waiters or advance the fence. A failed read keeps the last good document quietly; only a 404 makes the kind gone. Keyed replies without a list leave status entries and the order fence alone. Failed writes reread without rev; recoverRead bypasses the stat witness. Operations keep their captured owner chunks and previous values through watch changes.,
+  //   comment=The one ordered marks core for both client forms; the kind's descriptor (shape, key prefixes, failure label and batch size) arrives hydrated from the App metadata payload, never from a fallback here. Item favourites assemble revisioned pages within one existing read job and adopt only the complete same-revision document; a moved revision restarts the assembly and a superseded job stops fetching. The unchanged envelope and every existing adoption fence stay in place. A read asked during a GET shares one follow-up launched without waiting for the earlier GET; the superseded GET cannot repaint clear the newer lane settle its waiters or advance the fence. A failed read keeps the last good document quietly; only a 404 makes the kind gone. Keyed replies without a list leave status entries and the order fence alone. Failed writes reread without rev; recoverRead bypasses the stat witness. Operations keep their captured owner chunks and previous values through watch changes.,
   // ]
   function openKind(name, spec) {
     const sharded = spec.shape === 'sharded';
@@ -466,13 +496,13 @@
         if (lane.gone || !mine(key) || typeof read !== 'boolean') return Promise.resolve(false);
         const before = explicit(key);
         if (before?.read === read && !pending.has(key)) return Promise.resolve(true);
-        return post(operation(lane.session, {[key]: read}, BATCH)).then(result => result.ok);
+        return post(operation(lane.session, {[key]: read}, limits().batch)).then(result => result.ok);
       }
       async function setMany(map) {
         if (isReceipt(map)) return undo(map);
         const keys = Object.keys(map || {}).filter(key => mine(key) && (map[key] === null || typeof map[key] === 'boolean'));
         if (lane.gone || !keys.length) return null;
-        const result = operation(lane.session, Object.fromEntries(keys.map(key => [key, map[key]])), BATCH);
+        const result = operation(lane.session, Object.fromEntries(keys.map(key => [key, map[key]])), limits().batch);
         result.previousValues = Object.freeze(Object.fromEntries(keys.map(key => [key, explicit(key)?.read ?? null])));
         return post(result);
       }
@@ -480,7 +510,7 @@
         if (!isReceipt(receipt)) return Promise.resolve(null);
         const keys = receipt.chunks.filter(chunk => chunk.state === 'confirmed' || chunk.state === 'uncertain').flatMap(chunk => chunk.keys);
         if (!keys.length) return Promise.resolve(null);
-        return post(operation(receipt.session, Object.fromEntries(keys.map(key => [key, receipt.previousValues[key]])), BATCH));
+        return post(operation(receipt.session, Object.fromEntries(keys.map(key => [key, receipt.previousValues[key]])), limits().batch));
       }
       function reconcile(receipt) { return isReceipt(receipt) ? post(receipt) : Promise.resolve(null); }
       async function peek(sessionKey, rev = null) {
@@ -570,7 +600,7 @@
       },
     };
     function postDocument(changes) {
-      const op = operation(null, changes, DOCUMENT_BATCH);
+      const op = operation(null, changes, limits().documents);
       op.previousValues = Object.freeze(Object.fromEntries(Object.keys(changes).map(key => [key, entries.has(key) ? copy(entries.get(key)) : null])));
       return deliver(lane, op, docStrategy);
     }
@@ -583,8 +613,9 @@
       if (!entries.has(key) && !pending.has(key)) return Promise.resolve(true);
       return postDocument({[key]: null}).then(result => result.ok);
     }
-    // Several keys in one ordered operation ({key: value | null}; chunks of DOCUMENT_BATCH, one POST each, the server's
-    // one promised batch per POST): one optimistic paint, then its receipt (ok, chunks, previousValues), as undo answers.
+    // Several keys in one ordered operation ({key: value | null}; chunks of the metadata document batch limit, one POST
+    // each, the server's one promised batch per POST): one optimistic paint, then its receipt (ok, chunks,
+    // previousValues), as undo answers.
     function setMany(map) {
       const keys = Object.keys(map || {}).filter(key => fits(key) && (map[key] === null || object(map[key])));
       if (lane.gone || !keys.length) return Promise.resolve(null);
@@ -654,13 +685,13 @@
 
   // @beacon[
   //   id=opc-pane@opcMarks.kind,
-  //   slice_labels=opc-pane,opc-rounds,opc-marks,
+  //   slice_labels=opc-pane,opc-rounds,opc-marks,opc-app-surface,
   //   kind=ast,
-  //   comment=The public marks client. Document kinds forward to documentKind; every kind is the one ordered core. set keeps its boolean result; setMany answers an operation receipt with original setters and previous bool/null values plus confirmed/uncertain chunks. Navigation never cancels accepted chunks. undo(receipt) restores attempted chunks to their captured session from any view; setMany(receipt) is the legacy Undo adapter. A failed read keeps last-good and sets unavailable; only a 404 refuses writes. writesUsable and listKnown are separate. recoverRead bypasses the stat witness. Existing read rule, peek, availability and cadence remain.,
+  //   comment=The public marks client. Each kind's shape, key prefixes, failure label and batch size come from the App metadata payload at call time (a loud error when it is absent or undeclared, never a fallback), so a new kind is a server KINDS declaration, not a client edit. Document kinds forward to documentKind; every kind is the one ordered core. set keeps its boolean result; setMany answers an operation receipt with original setters and previous bool/null values plus confirmed/uncertain chunks. Navigation never cancels accepted chunks. undo(receipt) restores attempted chunks to their captured session from any view; setMany(receipt) is the legacy Undo adapter. A failed read keeps last-good and sets unavailable; only a 404 refuses writes. writesUsable and listKnown are separate. recoverRead bypasses the stat witness. Existing read rule, peek, availability and cadence remain.,
   // ]
   function kind(name) {
     if (kinds.has(name)) return kinds.get(name);
-    const spec = SHAPES[name] || {shape: 'document', what: 'Change'};
+    const spec = descriptor(name);
     if (spec.shape === 'document') return documentKind(name, spec);
     return openKind(name, spec);
   }
@@ -668,24 +699,26 @@
   //   id=opc-pane@opcMarks.document,
   //   slice_labels=opc-pane,opc-marks,
   //   kind=ast,
-  //   comment=Forwards a single-document kind to the one ordered core. No refresh loop, timer or adoption of its own: the core reads with rev, keeps last-good on a failed read (a 503 stays transient, never gone), and serializes optimistic writes. set/remove answer a boolean; setMany({key: value | null}) is one ordered operation of several keys (one optimistic paint, one POST per 100 keys) answering its receipt, which undo takes. Saved-note and session-note commands (text, base, operationId, retry, and typed parts) project note text onto the complete entry without clobbering its metadata.,
+  //   comment=Forwards a single-document kind to the one ordered core. No refresh loop, timer or adoption of its own (the page cadence comes from the App metadata payload): the core reads with rev, keeps last-good on a failed read (a 503 stays transient, never gone), and serializes optimistic writes. set/remove answer a boolean; setMany({key: value | null}) is one ordered operation of several keys (one optimistic paint, one POST per metadata document batch) answering its receipt, which undo takes. Saved-note and session-note commands (text, base, operationId, retry, and typed parts) project note text onto the complete entry without clobbering its metadata.,
   // ]
   function documentKind(name, spec) {
     return openKind(name, spec);
   }
   function startCadence() {
-    if (timer || typeof setInterval === 'undefined') return;
+    // Only a page polls: without a document there is no visibility to obey and nothing to repaint, so no timer is left behind.
+    if (timer || typeof document === 'undefined' || typeof setInterval === 'undefined') return;
     timer = setInterval(() => {
       if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
       // A frame the page around keeps hidden (/m's Programs or View while another view shows) reads nothing either.
       try { if (globalThis.frameElement?.closest?.('[hidden]')) return; } catch (_) { /* a cross-origin parent: read on */ }
       for (const api of kinds.values()) void api.refresh();
-    }, CADENCE_MS);
+    }, limits().cadence);
   }
   if (typeof document !== 'undefined') {
     document.addEventListener('visibilitychange', () => {
       if (document.visibilityState === 'visible') for (const api of kinds.values()) void api.refresh();
     });
   }
-  globalThis.opcMarks = Object.freeze({kind, CADENCE_MS});
+  // The one public surface. CADENCE_MS and entityPatterns() read the metadata payload at call time, never a literal here.
+  globalThis.opcMarks = Object.freeze({kind, entityPatterns, get CADENCE_MS() { return limits().cadence; }});
 })();

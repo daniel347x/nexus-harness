@@ -42,7 +42,36 @@ bash scripts/oc.sh relay seats --series "[ap:SERIES]" \
 bash scripts/oc.sh relay prescreen --series "[ap:SERIES]" [--base COMMIT] [--head COMMIT]
 bash scripts/oc.sh relay evidence --locator 'COMPLETE_LOCATOR_JSON'
 bash scripts/oc.sh relay artifacts [--json]
+
+bash scripts/oc.sh relay land --series "[ap:SERIES]" --leg N \
+  --landing next|continues|blocked|done --confidence high|medium|low --head COMMIT \
+  [--pieces-done P1,P2] [--piece-open Pk] [--flag none|question|contract|scope|failure] \
+  [--stale-line 'S‹n›=‹detail›' …] [--departure 'P‹k›=‹detail›' …] [--next-step-file F] \
+  [--step-up Pk] [--doubts TEXT|--doubts-file F] [--flag-detail TEXT|--flag-detail-file F] [--json]
+bash scripts/oc.sh relay piece-check submit --series "[ap:SERIES]" --check-id ID \
+  --verdict 'accept|repair: cheap|repair: frontier|contract' [--note-file F] [--json]
+bash scripts/oc.sh relay audit finder-complete --series "[ap:SERIES]" --audit-id ID [--json]
+bash scripts/oc.sh relay audit verdict --series "[ap:SERIES]" --audit-id ID \
+  --verdict GO|AMEND|NO-GO --confidence high|med|low [--work-order-json F] [--json]
+bash scripts/oc.sh relay migrate (--dry-run | --apply) [--verify] [--json]
 ```
+
+The series' one record is `engine.sqlite3`: `relay_meta` and sixteen physical `relay_*` tables —
+the series root, standing lines, pieces, legs (their attempts and popped unstarted legs), hand-ups
+and their refs, evaluations, piece-check phases and checks, audits and Work Order items, test runs,
+acceptance recordings and series orders — written only by `RelayStore` in literal `"relay"`
+transactions with a compare-and-set `version` (`RelayConflict`). `start`, `resume`, `seats` and
+`cancel` take their facts from that record; the Workflowy sockets, pages and report stay one-way
+mirrors. The four structured verbs are how a worker, checker or auditor writes its own verdict:
+`land` commits an authored hand-up (landing, confidence, flag, head, pieces done, the open piece,
+authored `step_up`, `doubts` and `flag_detail`, typed stale-line and departure refs) and leaves it
+**held** — the owner alone credits it; `piece-check submit` records the checker's one verdict;
+`audit finder-complete` records a finished finder; `audit verdict` records the adjudicator's
+verdict, its confidence (`med` is read as `medium`) and its typed Work Order items. Each prints one
+JSON answer (`--json` makes it one compact line) and exits **75** (`relay_migration_pending`) before
+migration, with nothing written and no legacy JSON file or lock created. `migrate` is the explicit
+cutover of the quarantined `relay/*.json` folder: `--dry-run` and `--verify` read only, `--apply`
+imports in one transaction — no ordinary command runs the importer.
 
 `start` validates the prepared first socket, standing prompt, agents and audit
 slots before starting, then detaches one owner. Exactly one of `--audit` and
@@ -110,7 +139,7 @@ A failed list write does not stop arming: the printed exact row is added
 by hand. The existing seal cleanup deletes listed released roots; the relay adds
 no retention timer or deletion service.
 
-`relay artifacts` reads the relay state files and reports every retained series
+`relay artifacts` reads the `relay_*` rows and reports every retained series
 root with its program, byte size, seal status and list membership. It writes and
 deletes nothing and exits non-zero for a root that outlived the program's seal,
 is not listed, or cannot be accounted for. P2 owns its nightly invocation.
@@ -141,7 +170,16 @@ row reached and any command the pending evaluation is running.
    `--step-up-reason-file W` for anything long or carrying a quote).
    `--step-up` with `--step-up-reason` (or `--step-up-reason-file`) names an undone piece not re-opened.
 
-An admitted working resume installs the refreshed plan and prompt hash. It
+An admitted working resume installs the refreshed plan and prompt hash through
+one `RelayStore.apply_resume` compare-and-set transaction. The same transaction
+commits leg re-entry metadata (including agent position, `resumed_after`, paired
+destructive ruling and the interrupted evaluation to abandon), clears the
+explicit completed-reopen markers and, when requested, clears the delegated
+piece-check phase. Clearing a reopen marker preserves the piece state, historical
+orders, flags and both heads. A caller interrupted before commit leaves none of
+the transition; one interrupted after commit leaves the complete transition for
+its successor. The unfinished-close audit continuation remains a separate path.
+The working resume
 advances a fully evaluated landing, or advances without credit after a BACK
 that failed again or could not be sent. A ruled `destructive` stop runs the
 table again with C2 ruled. A stop with no landing normally needs no ruling;
@@ -173,6 +211,7 @@ and report, but leaves the audit to the chain's focused recheck.
 | 1 | Usage or internal error |
 | 2 | Still running at `wait --max`; re-arm |
 | 3 | Escalation; the reason is printed first |
+| 75 | The relay's records are not migrated yet (`relay_migration_pending`): nothing was read as truth and nothing written |
 
 Escalation reasons are `crashed`, `stalled`, `blocked`, `low_confidence`,
 `stale_binding`, `check_due`, `spill_limit`, `cap_reached`, `step_up_wait`, `start_refused`,
@@ -200,9 +239,16 @@ transitive prerequisites are done or earlier in its run. A repair runs alone;
 its note names the check in `Re-opened:`. After an uncredited landing, the next
 note says `Not credited:` before the carried addenda.
 
-State is `~/.local/state/opencode-companion/relay/CORE.json`, beside `CORE.lock`.
-The lock also journals the state; short locked updates let observers change
-future seats without holding a lock throughout a model wait. State retains
+State is the `relay_*` rows in `engine.sqlite3` (its `relay_meta['migrated_at']` is the cutover
+gate). There is no `CORE.json`, no `CORE.lock` and no state journal any more: a short compare-and-set
+update on one series lets observers change future seats without holding a lock throughout a model
+wait, and every writer that reads a version another writer moved gets `RelayConflict`, never a
+lost update. Ownership is typed: `owner_pid`, `owner_start` and `owner_boot_id` come from
+`scripts/proc_witness.py` (`current_owner_witness()` — pid, kernel start ticks and boot id), and a
+successor asks `RelayStore.owner_is_alive` before it touches a series; a migrated legacy row with no
+`owner_boot_id` never claims a live owner, and a reused pid from before a reboot can never look
+alive. `claim_owner` / `release_owner` are the two ownership transitions.
+The record retains
 each leg's attempts, addendum, evaluations, raw F session rows and projected
 facts, pending hand-ups, the closing phase and each auditor's session, and,
 when piece checks are armed, every check record and the delegated check phase.
@@ -211,10 +257,20 @@ which recovers a journaled check by its id and socket and never starts a
 replacement check for an unobserved start.
 An audit wait uses the existing seat waiter and row W: 5 is an observation gap,
 not done or an immediate crash. It has no separate audit stall deadline.
+Readers are Room's one-way projections and snapshots (`Room.relay_roots`,
+`Room.relay_status`, `Room.relay_legs`, `Room.relay_audit`, and the
+`relay_{pieces,standing_lines,handups,evaluations,piece_checks,test_runs}` readers), so the
+Switchboard's return lane and the `relay-leg-guard` plugin read the same rows: the lane routes a
+terminal stop once by `(outcome, ended)` and a dead owner once per stop generation, and the guard
+resolves a leg's `{worktree, scratch}` roots from `relay_legs` (`own_sessions_json` included,
+`scratch` nullable), failing closed when it cannot verify them.
 
 ## Forms and evidence
 
-YAML forms are extracted from fences and parsed with `yaml.safe_load`.
+YAML forms are extracted from fences and parsed with `yaml.safe_load`: a series' **input** is
+authored YAML (the standing prompt's piece block and standing lines, and the leg header). A leg's
+**hand-up is typed, not parsed**: `relay land` commits it into `relay_leg_handups` and its
+`relay_leg_refs`, and the addendum fence in the leg's `## Result` is rendered back from that row.
 The full authoring forms are on the operating pages above.
 
 - **Piece block:** top-level `pieces` and `series`; each piece has `id`, `risk`,
@@ -234,13 +290,25 @@ The full authoring forms are on the operating pages above.
   `standing_prompt: {ap, sha256}`, `clause`, `step_up` and `ruling`.
   Step-up sockets have only their handed-up piece. Hashes cover the exact
   UTF-8 note returned by Workflowy, with no whitespace normalization.
-- **Addendum:** the leg's newest `## Result` contains one capped `addendum`
-  fence, not a carried earlier addendum. Its keys are `landing`, `pieces_done`,
-  `piece_open`, `next_step`, `new_facts`, `dead_ends`, `stale`, `confidence`,
-  `doubts`, `done_when_unsure`, `departures`, `step_up`, `flag` and `flag_detail`.
-  The whole fence is at most 1,500 characters. Id-bearing prose starts with
-  its id token. `pieces_done` must be a prefix of the header's `pieces`.
-  `Departures` lines remain the leg's own text.
+- **Hand-up:** committed by `relay land`, one row per attempt. Its columns are
+  `landing`, `confidence`, `flag`, `flag_detail` (the authored detail of that flag),
+  `head`, `base`, `pieces_done`, `piece_open`, `next_step`, `step_up` (the planned
+  piece asking for a stronger seat, `none` when none), `doubts` (the authored
+  doubts that support the hand-up) and the evidence path and digest; its refs are
+  typed `stale_line`, `departure`, `done_when_unsure`, `new_fact` and `dead_end`
+  rows, and `--stale-line 'S‹n›=‹detail›'` / `--departure 'P‹k›=‹detail›'` are
+  the authored spelling. `pieces_done` must be a prefix of the header's `pieces`.
+  A committed hand-up is **held**: only the owner's evaluation credits it.
+  The leg's `## Result` carries the rendered `addendum` fence (one per leg, not a
+  carried earlier one), with `landing`, `pieces_done`, `piece_open`, `next_step`,
+  `new_facts`, `dead_ends`, `stale`, `confidence`, `doubts`, `done_when_unsure`,
+  `departures`, `step_up`, `flag`, `flag_detail` and `submission_attempt`; it is a
+  mirror, so a hand-edited fence is never read as the submission.
+  `step_up` is nullable (`none` is stored as SQL NULL); `doubts` and `flag_detail`
+  are authored text columns with empty-string defaults. The addendum and
+  stronger-seat consumers read those columns directly, never an evaluation
+  overlay or a note fallback. The inline and file flags above write the same
+  columns; file text retains its line breaks.
 - **Facts:** one immutable `facts` fence per evaluation, written after the
   ordered checks finish. It records `leg`, `evaluation`, `ledger`, `git`,
   `receipts`, `sessions`, `totals`, `tests`, `last_errors`, `claims`, `attempts`,
@@ -320,11 +388,14 @@ the blind summary's handle; that note names its open companion. There is no
 fourth token. The prepared audit prompts read the pre-screen summary first and
 consult the done-when trace by item, a legacy one-note pre-screen by its heading
 windows (PROMPT AUTHOR [ap:IULRU4] §5); the stored shapes are the ones described
-above. The finder must finish with `## Findings` and
-`## Coverage` and no later PARTIAL marker before the adjudicator starts.
-The relay reads the audit dock's child titles for `⚖️ GO|AMEND … conf: …`,
-never judges a finding. It mechanically counts WorkOrder child items, numbered
-entries or item headings; an unreadable count is `unknown`, not a new gate.
+above. The finder finishes by committing `relay audit finder-complete`; the
+adjudicator commits `relay audit verdict` with its verdict, confidence and typed
+Work Order items (`--work-order-json`, an array of
+`{item_id, piece_id?, severity, summary}`). Both are rows in `relay_audits` and
+`relay_work_order_items`; the finder's page and the adjudicator's title
+(`⚖️ GO|AMEND … conf: …`) are one-way mirrors of them. The relay never judges a
+finding and never infers a verdict or a Work Order count from a title, a numbered
+line or a heading: an absent committed answer is `unknown`, not a new gate.
 
 **Series report:** one `series_report` fence with `series`, `cast`, `legs`,
 `pieces`, `totals`, `judgment`, `prescreen`, `clean`, `audit`, `exit`,
@@ -361,11 +432,17 @@ The canonical JSON object contains `relay_record`, complete `facts` and the
 evaluation's `addendum_snapshot`. C8 and C10 refer to their canonical facts
 sections instead of repeating them. Files use UTF-8 canonical JSON (sorted keys,
 no separator spaces, non-ASCII preserved) and one final newline. The file is
-staged under the existing series lock before its one-capture Workflowy entry
-point and leg summary. Recovery adopts identical bytes; a same-key different
+written, hashed and then committed to its `relay_evaluations` row — its path,
+byte count and SHA-256 — before any Workflowy entry point or leg summary is
+rendered. Recovery adopts identical bytes; a same-key different
 file, entry point or summary is a publication conflict, never an overwrite.
 
-A file locator is `{handle, key, file, json_path, bytes, sha256}`. The handle
+Two locators are kept apart. The **recovery** locator is the row's
+`evidence_file`, `evidence_json_path`, `evidence_bytes` and `evidence_sha256`
+(with the ledger body's own path and digest beside it): an owner recovering an
+interrupted series reads it and verifies the digest before reusing the facts. The
+**published** locator is what a page presents,
+`{handle, key, file, json_path, bytes, sha256}`. The handle
 still names the small citable Workflowy entry point; `file` is absolute and
 `json_path` selects object keys and array indices. Size and digest cover the
 selected value: decoded UTF-8 for a string, canonical JSON otherwise. An entry
@@ -396,8 +473,9 @@ The relay creates leg sockets, pre-screens and reports only in the series dock
 summaries). It appends the compact `facts:` summary (legacy: the full facts
 block) and BACK instructions to leg sockets, replaces only the three audit
 tokens, and appends only the one `Superseded by [ap:REPORT]` line to its own
-deferred report. The paired completion update touches only the first series'
-state and lock. It never edits a standing prompt, addendum or leg code.
+deferred report. The paired completion update is one CAS update on the first
+series' `relay_series` row (`covered_by`), nothing else. It never edits a standing
+prompt, addendum or leg code.
 
 Publication is append-only and recovers by identity: evidence publishes before
 the summary that points at it; after a lost capture acknowledgement the same
@@ -412,8 +490,9 @@ publication error. A summary without a readable run key is left untouched:
 publication prints its handle in a warning and creates a fresh summary. Titles
 alone never identify a run.
 
-State, its lock and its journal live under the relay state root
-(`~/.local/state/opencode-companion/relay/`), not under `--scratch`. Under
+The series record is `engine.sqlite3`'s `relay_*` rows, not a state root: there
+is no `~/.local/state/opencode-companion/relay/CORE.json`, no `.lock` and no
+journal, and no legacy file is written under that folder. Under
 `--scratch` (default `/tmp/opencode/PROGRAM_CORE`) the relay writes the pinned
 pre-screen worktrees, staged runs and format-3 artifact files. Files never enter
 Git or nexus-data. Keep the worktrees until the applicable verdict is recorded
@@ -422,7 +501,8 @@ manifests or their artifact entries. Keep manifests and evidence through the
 receiving program's seal, including publication recovery. The existing seal's
 Development-artifacts cleanup deletes the automatically registered root and
 accounts for each row; repeat seals retry failures. Older series need manual
-listing, and `relay artifacts` exposes missed listings or deletions.
+listing, and `relay artifacts` exposes missed listings or deletions. A series
+record itself never moves out of `engine.sqlite3`.
 
 Workflowy reports, entry points, pins, counts, hashes and the retention statement
 remain after release; raw-file locators then stop resolving. A `/tmp` scratch can

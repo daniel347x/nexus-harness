@@ -19,19 +19,27 @@ required.
 Between the head and the brief, open lists Dan's recorded words (his follow-ups, rulings and steers) since the
 program's last report landed, dated, with handles, the writer's first read (gather_words; leg 6, DECISION [ap:F7LAUA]).
 
-land checks index.html, copies its marked lead to lead.json (missing or empty: warn; desk: refuse), commits the folder
-(Exporter.commit_artifact, under the export's lock), marks the page landed,
-puts the landed line on the card(s) and on each For-the-human page that can still be written (looked at first, never
-tried), checks the address answers, and prints the report's line first. Run again, it repeats nothing already done.
+land reads the report's committed row, checks index.html, copies its marked lead to lead.json (missing or empty: warn;
+desk: refuse), commits the folder (Exporter.commit_artifact, under the export's lock), then commits the report's
+landing — artifact path and digest, writer provenance and links — in the engine, and only then renders the page, the
+card(s) and each For-the-human page that can still be written (looked at first, never tried) one way from that
+committed state; it checks the address answers, and prints the report's line first. Run again, it repeats nothing
+already done. The page, its head and its links are projections: no report state is ever parsed back out of them.
+
+The report's row, briefs and links live in prog_reports / prog_report_briefs / prog_report_links (engine prog.reports);
+the door commits them first and renders Workflowy from them one way. An engine whose cards are not migrated refuses
+before any page, folder or mirror.
 
 Spec: [ap:7KCEA8] rev 2, page B §1 and §6, as amended by rev 2.1 [ap:ZE2IP8] §3; the contract is page D §1, locked
 by DECISION [ap:OHVTJN] and amended by DECISION [ap:QXASD1].
-Exit 0 done (warnings included) · 1 refused or a failed check, nothing published · 2 bad use.
+Exit 0 done (warnings included) · 1 refused, a failed check or an incomplete publication · 2 bad use · 75 the engine's
+cards are not migrated (nothing written). Committed artifact and metadata outcomes survive a later projection failure.
 """
 from __future__ import annotations
 
 import argparse
 import asyncio
+from contextlib import contextmanager
 from datetime import datetime, timezone
 import hashlib
 from html.parser import HTMLParser
@@ -57,8 +65,10 @@ TAG = 'prog-html'
 TITLE = '🖼️ HTML report · '
 WRITER_AGENT = 'quick-opus55-xhigh'   # CAST default; seat quick resolves RESEARCH.explain through the program overlay
 FIRST = '**HTML report** · '
-STAMP = r'\d{4}-\d\d-\d\d \d\d:\d\d'
 AP = re.compile(r'\[ap:([A-Za-z0-9]{6})\]')
+# The door's report read pages through Room.reports: a full page means more exist, so it grows until a short page —
+# never a fixed report-count ceiling, and the narrow Room default stays as it is.
+REPORT_PAGE = 100
 BRIEFING = '## How this page is written and landed'
 FOR_AGENT = ('For an agent: read the file itself; its source carries every diagram. `oc.sh export dir "[ap:{id}]"` '
              'prints its folder, and `curl -s {address}` gives the same source. Never a summarizing fetch.')
@@ -74,7 +84,7 @@ RULING = re.compile(r'^\W*Ruling\b\s*(?:·\s*)?')
 
 
 class Refused(Exception):
-    """Refused, or a failed check: nothing was published (exit 1)."""
+    """A refused input or incomplete publication (exit 1); any already committed outcomes are retained."""
 
 
 # ----------------------------------------------------------------------------- small pieces
@@ -96,9 +106,9 @@ def _stamp(at: float) -> str:
 
 
 async def _read(wf, handle: str) -> tuple[str, str]:
-    """(name, note) of a live page; the client hands the note back after a newline, so it is stripped of them."""
+    """A live page without the client's fixed name frame or note-framing newlines; neither carries report state."""
     name, note = await wf.read_note(handle)
-    return name or '', (note or '').strip('\n')
+    return (name or '').removeprefix('[name: not editable] '), (note or '').strip('\n')
 
 
 def _ap(handle: str) -> str:
@@ -120,6 +130,150 @@ def _exporter(wf=None, clock=time.time) -> oc_export.Exporter:
     repo = oc_export.open_repo(settings, create=False)
     source = oc_export.Source(wf, oc_export.render_scratch_dir(repo)) if wf is not None else None
     return oc_export.Exporter(repo, source, settings, journal=None, clock=clock, log=lambda *a: None)
+
+
+# ----------------------------------------------------------------------------- the report's committed state
+
+def _require_migrated() -> None:
+    """The cards cutover gate: an unmigrated engine refuses here, before any page, folder or mirror (exit 75)."""
+    from engine.prog.cards import CardsStore
+    from engine.store import Store
+    store = Store.open()
+    try:
+        CardsStore.require_migrated(store)
+    finally:
+        store.close()
+
+
+@contextmanager
+def _writable_store():
+    """The engine store the door commits through, checked migrated before anything is done with it."""
+    from engine.prog.cards import CardsStore
+    from engine.store import Store
+    store = Store.open()
+    try:
+        CardsStore.require_migrated(store)
+        yield store
+    finally:
+        store.close()
+
+
+@contextmanager
+def _reader_room():
+    """The door's authoritative reads: Room over Store.reader(), closed here even when the read fails."""
+    from engine.room import Room
+    from engine.store import Store
+    store = Store.reader()
+    try:
+        yield Room.over(store)
+    finally:
+        store.close()
+
+
+def _room_error(answer: dict) -> Exception:
+    """The exception one failed Room answer stands for: migration pending is the 75 gate, anything else a refusal."""
+    error = answer.get('error') or {}
+    code = error.get('code')
+    if code in ('cards_migration_pending', 'prog_migration_pending'):
+        from engine.store import ProgNotMigrated
+        return ProgNotMigrated(error.get('message') or code)
+    return RuntimeError(f"{error.get('message') or 'the engine answered no report facts'} ({code or 'failed'})")
+
+
+def _typed_report(ident: str) -> dict | None:
+    """One report's committed row, links and brief history, read through Room on Store.reader(); None when absent."""
+    with _reader_room() as room:
+        answer = room.report(ident)
+    if answer.get('ok'):
+        return answer.get('data')
+    if (answer.get('error') or {}).get('code') == 'not_found':
+        return None
+    raise _room_error(answer)
+
+
+def _typed_reports(core: str) -> list[dict]:
+    """Every report of one program — its own home or also on it — with its committed links and brief history: all of
+    them, as the door's old whole-tree walk saw, through Room on Store.reader(). A full page means more exist, so the
+    read grows its own page until one comes back short; there is no fixed report-count ceiling."""
+    limit = REPORT_PAGE
+    while True:
+        with _reader_room() as room:
+            answer = room.reports(home_program=f'[ap:{core}]', include_also=True, include_briefs=True, limit=limit)
+        if not answer.get('ok'):
+            raise _room_error(answer)
+        items = answer.get('items')
+        if items is None:
+            items = (answer.get('data') or {}).get('items')
+        items = list(items or [])
+        if len(items) < limit:
+            return items
+        limit *= 2
+
+
+def _links(report: dict | None, kind: str) -> list[str]:
+    """The committed links of one report, one kind, in their stored order."""
+    return [link['target_ap'] for link in (report or {}).get('links') or [] if link.get('link_kind') == kind]
+
+
+def _latest_brief(briefs: list[dict]) -> dict | None:
+    return briefs[-1] if briefs else None
+
+
+def _report_head(report: dict, *, brief: dict | None, human: list[str], also: list[str], address: str) -> dict:
+    """The render-side head of one report: its state, provenance and links, all from its committed row and briefs."""
+    writing = report.get('state') in ('open', 'writing')
+    last = brief or {}
+    since_at = last.get('opened_at') if writing else None
+    return {
+        'about': report.get('about_ref'), 'home': report.get('home_program'), 'human': list(human),
+        'also': list(also), 'address': address,
+        'landed': _stamp(report['landed_at']) if report.get('landed_at') is not None else None,
+        'writer': report.get('landed_by'),
+        'updated': _stamp(report['updated_at']) if report.get('updated_at') is not None else None,
+        'since': _stamp(since_at if since_at is not None else report['created_at']) if writing else None,
+        'opened_by': last.get('opened_by') if writing else None,
+        'trigger': report.get('trigger_kind'),
+        'taker': last.get('opened_by'),
+    }
+
+
+def _brief_blocks(briefs: list[dict]) -> str:
+    """Every brief in its recorded order: the first bare, each later one with its stamp and its opener."""
+    blocks = []
+    for seq, brief in enumerate(briefs, 1):
+        heading = '## Brief'
+        if seq > 1:
+            heading += f" · {_stamp(brief['opened_at'])}"
+            if brief.get('opened_by'):
+                heading += f" · opened by {brief['opened_by']}"
+        blocks.append(f"{heading}\n\n{brief.get('brief_text') or ''}".rstrip())
+    return '\n\n'.join(blocks)
+
+
+def _last_landing(reports: list[dict]) -> tuple[str, str] | None:
+    """(its Eastern stamp, its AP) of the newest landing, as the report heads used to give it."""
+    landed = [(_stamp(item['updated_at'] if item.get('updated_at') is not None else item['landed_at']),
+               item['report_ap']) for item in reports if item.get('landed_at') is not None]
+    return max(landed) if landed else None
+
+
+def _last_landing_epoch(reports: list[dict]) -> float | None:
+    """The newest landing, in epoch seconds: the instant Dan's words are gathered from."""
+    stamps = [float(item['updated_at'] if item.get('updated_at') is not None else item['landed_at'])
+              for item in reports if item.get('landed_at') is not None]
+    return max(stamps) if stamps else None
+
+
+def _writer_result(rest: str, line: str) -> str | None:
+    """The body of the page's newest literal Result heading (the writer's own provenance); None when it has none.
+    The door's own one-line landing Result is not the writer's, so it never becomes writer provenance."""
+    from oc_landing import read_landing
+    landing = read_landing(rest)
+    if landing.state != 'result' or landing.line is None:
+        return None
+    body = '\n'.join(rest.split('\n')[landing.line + 1:])
+    stopped = re.split(r'(?m)^## ', body, 1)[0].strip()
+    return None if not stopped or stopped == line else stopped
 
 
 def probe(ident: str) -> bool:
@@ -183,47 +337,15 @@ async def find_home(wf, handle: str) -> dict:
 def first_line(head: dict) -> str:
     """The head's first line: being written, landed, updated, taken up again (D §1.1)."""
     if not head.get('landed'):
-        return f"{FIRST}being written since {head['since']} · opened by {head['opened_by']} · trigger: {head['trigger']}"
+        return (f"{FIRST}being written since {head['since']} · opened by "
+                f"{head['opened_by'] or 'a session not recorded'} · trigger: {head['trigger']}")
     line = f"{FIRST}landed {head['landed']} · written by {head['writer']} · trigger: {head['trigger']}"
     line += f" · updated {head['updated']}" if head.get('updated') else ''
     return line + (f" · being written since {head['since']}" if head.get('since') else '')
 
 
-def read_head(note: str) -> dict | None:
-    """The door's head, as data; None when the note does not open with one."""
-    lines = note.split('\n')
-    if not lines or not lines[0].startswith(FIRST):
-        return None
-    first = lines[0]
-    head = {'about': None, 'home': None, 'human': [], 'also': [], 'address': None, 'landed': None, 'writer': None,
-            'updated': None, 'since': None, 'opened_by': None,
-            'trigger': (re.search(r' · trigger: (\w+)', first) or [None, None])[1]}
-    if landed := re.match(rf'{re.escape(FIRST)}landed ({STAMP}) · written by (.+?) · trigger: ', first):
-        head.update(landed=landed[1], writer=landed[2])
-        head['updated'] = (re.search(rf' · updated ({STAMP})', first) or [None, None])[1]
-        head['since'] = (re.search(rf' · being written since ({STAMP})$', first) or [None, None])[1]
-    elif opened := re.match(rf'{re.escape(FIRST)}being written since ({STAMP}) · opened by (.+?) · trigger: ', first):
-        head.update(since=opened[1], opened_by=opened[2])
-    for line in lines[1:]:
-        key, sep, value = line.partition(' → ')
-        if not sep:
-            if not line.strip():
-                break
-            continue
-        if key in ('About', 'Home', 'Address'):
-            head[key.lower()] = value.strip()
-        elif key == 'For the human':
-            head['human'].append(value.strip())
-        elif key == 'Also on':
-            head['also'].append(value.strip())
-    # The latest taker: the opener of the last --reuse (its brief's heading), else the first line's opener.
-    reused = re.findall(r'^## Brief · .+? · opened by (.+)$', note, re.M)
-    head['taker'] = reused[-1] if reused else head['opened_by']
-    return head
-
-
 def head_block(head: dict, *, ident: str, file_line: str) -> str:
-    lines = [first_line(head), f"About → {head['about']}"]
+    lines = [first_line(head)] + ([f"About → {head['about']}"] if head.get('about') else [])
     lines += [f"Home → {head['home']}"] if head.get('home') else []
     lines += [f'For the human → {page}' for page in head['human']]
     lines += [f'Also on → {page}' for page in head['also']]
@@ -277,11 +399,6 @@ def page_name(name: str) -> str:
     return TITLE + name
 
 
-def _name_of(page_title: str) -> str:
-    """The report's name from its page's title (AP-ID, emoji run, prefix and tags left out)."""
-    return re.sub(r'^.*?HTML report · ', '', L.plain_title(page_title)).strip()
-
-
 def _file_line(repository: Path, folder: Path, ident: str) -> str:
     rel = folder.resolve().relative_to(repository.resolve()).as_posix()
     if rel.startswith(('programs/', 'docks/')):
@@ -313,25 +430,23 @@ def _drop_words(rest: str) -> str:
     return rest[len(WORDS) + cut.start():] if cut else ''
 
 
-def _briefs(note: str) -> str:
-    """A report page's briefs (its `## Brief` sections, up to the briefing): the words its taker quoted."""
-    return _body(_drop_words(_split(note)[1]))[0]
-
-
 # @beacon[
 #   id=oc-html@gather_words,
-#   slice_labels=opc-html-report,opc-basic,
+#   slice_labels=opc-html-report,opc-basic,opc-cards-reports,
 #   kind=ast,
-#   comment=The report page's list of Dan's words (D §1.1 as leg 6 amends it), which open writes between the head and the brief: one whole-tree scry of the home program (a nested program and completed nodes left out) finds his ↪ Follow-up and Ruling nodes and the recorded steers whose label is his (oc_steer.dans_words), dated by createdAt. Since the program's last landed report (the report heads in its tree, and the card's Reports part), newest first, each marked when another report's brief quotes its handle or it sits under another report's page; older ones on one Earlier line. Never stops an open: a tree it cannot read is said in the section.,
+#   comment=The report page's list of Dan's words (D §1.1 as leg 6 amends it), which open writes between the head and the brief: one whole-tree scry of the home program (a nested program and completed nodes left out) finds his ↪ Follow-up and Ruling nodes and the recorded steers whose label is his (oc_steer.dans_words), dated by createdAt. The program's reports, their landing times and brief texts come committed from Room.reports on Store.reader; a page is a report only when its AP is in that typed set. Since the last landing, newest first, each marked when another report's brief quotes its handle or it sits under another report's page; older ones on one Earlier line. Never stops an open: a tree it cannot read is said in the section, and migration pending is never turned into absence.,
 # ]
 async def gather_words(wf, home: dict, ident: str) -> str:
     """The section `## Dan's words since the last report` for report `ident` ('' when the page has no home program).
-    Never raises: what could not be read is said in the section, and the open goes on."""
+    Never raises except migration pending: what could not be read is said in the section, and the open goes on."""
     if not home.get('core') or not home.get('root'):
         return ''
     try:
         lines = await _gather(wf, home, ident)
     except Exception as error:  # noqa: BLE001 — the gather never stops an open
+        from engine.store import ProgNotMigrated
+        if isinstance(error, ProgNotMigrated):
+            raise
         lines = [f'Not gathered ({str(error)[:160]}): find his follow-ups, rulings and recorded steers yourself '
                  '(HTML REPORT [ap:JMH50D] section 2, item 3).']
     return '\n'.join([WORDS, '', *lines])
@@ -340,11 +455,13 @@ async def gather_words(wf, home: dict, ident: str) -> str:
 async def _gather(wf, home: dict, ident: str) -> list[str]:
     import oc_steer
     core = home['core']
+    reports = _typed_reports(core)                # committed report rows, links and briefs: the only report state
+    report_aps = {item['report_ap']: item for item in reports}
     answer = await _call(wf, 'node', 'scry', {'root_handle': home['root']['id'], 'size_limit': 2 ** 63 - 1,
                                               'allow_anchor_dock': True})
     if answer.get('export_root_children_status', 'complete') != 'complete':
         raise RuntimeError("the program's tree came back incomplete")
-    reports, words = {}, []                       # this program's report pages (ID → note); his messages
+    words = []                                    # his messages; a report's subtree is "sent to" its writer
 
     def walk(nodes, under):
         for node in nodes:
@@ -352,12 +469,8 @@ async def _gather(wf, home: dict, ident: str) -> list[str]:
             if node.get('completed') or L.is_program_root(name):
                 continue                          # done with; or another program's
             note, own = node.get('note') or '', L.ap_of(name)
-            head = read_head(note) if L.has_tag(name, TAG) else None
-            if head is not None:                  # a report page: this program's when it is home or also on it
-                ours = bool(own) and f'[ap:{core}]' in [head.get('home'), *head.get('also', [])]
-                if ours:
-                    reports[own] = note
-                walk(node.get('children') or [], own if ours else under)
+            if own and f'[ap:{own}]' in report_aps:   # a report page this program committed
+                walk(node.get('children') or [], own)
                 continue
             title, kind, text = L.plain_title(name), None, ''
             if FOLLOW_UP.match(title):
@@ -377,26 +490,16 @@ async def _gather(wf, home: dict, ident: str) -> list[str]:
             walk(node.get('children') or [], under)
 
     walk(answer.get('children') or [], None)
-    for item in ((ProgramCards().load(core) or {}).get('reports') or {}).get('items') or []:
-        other = item.get('id')                    # a report of this program opened --under a page elsewhere
-        if other and other not in reports:
-            try:
-                _, note = await _read(wf, f'[ap:{other}]')
-            except Exception:  # noqa: BLE001 — a report page gone is no report
-                continue
-            if read_head(note):
-                reports[other] = note
-    heads = {r: read_head(n) or {} for r, n in reports.items()}
-    landed = [(h.get('updated') or h.get('landed'), r) for r, h in heads.items() if h.get('landed')]
-    last = max(landed) if landed else None        # (its time, its ID): the newest landing, a --reuse's own included
-    briefs = {r: _briefs(n) for r, n in reports.items() if r != ident}
+    last = _last_landing(reports)                 # (its time, its ID): the newest landing, a --reuse's own included
+    briefs = {item['report_ap']: '\n'.join(brief.get('brief_text') or '' for brief in item.get('briefs') or [])
+              for item in reports if item['report_ap'] != f'[ap:{ident}]'}
     words.sort(key=lambda w: w['at'], reverse=True)
     since, earlier = [], []
     for w in words:                               # to the minute, as the heads give a landing
         (since if last is None or _stamp(w['at']) >= last[0] else earlier).append(w)
 
     def line(w):
-        took = [f'[ap:{r}]' for r, text in briefs.items() if w['handle'] in text]
+        took = [r for r, text in briefs.items() if w['handle'] in text]
         marks = [f"quoted in the brief of {', '.join(took)}"] if took else []
         if w['under'] and w['under'] != ident:
             marks.append(f"sent to the writer of [ap:{w['under']}]")
@@ -407,10 +510,10 @@ async def _gather(wf, home: dict, ident: str) -> list[str]:
         first = ('No report of this program has landed yet: all of his recorded follow-ups, rulings and steers in '
                  'this program, newest first.' if words else 'None on record in this program.')
     elif since:
-        first = (f'Since [ap:{last[1]}] landed ({last[0]}), newest first: his recorded follow-ups, rulings and '
+        first = (f'Since {last[1]} landed ({last[0]}), newest first: his recorded follow-ups, rulings and '
                  'steers in this program.')
     else:
-        first = f'None since [ap:{last[1]}] landed ({last[0]}).'
+        first = f'None since {last[1]} landed ({last[0]}).'
     lines = [first, *(line(w) for w in since)]
     if earlier:
         lines += ['', 'Earlier, before it landed: ' + ' · '.join(f"{_stamp(w['at'])} {w['handle']}" for w in earlier)]
@@ -421,28 +524,19 @@ async def _gather(wf, home: dict, ident: str) -> list[str]:
 
 # @beacon[
 #   id=oc-html@_card_lines,
-#   slice_labels=opc-html-report,
+#   slice_labels=opc-html-report,opc-cards-reports,
 #   kind=ast,
-#   comment=The report-to-card seam: read the report Anchor Point's own createdAt once from the cache and carry optional created_at through the existing card item. Never infer creation from open reuse publication or file clocks; unavailable metadata stays optional. Update live cards only and skip identical retained items on repeated landing.,
+#   comment=The report-to-card seam: carry the report's committed created_at through the existing card item; nothing is inferred from the page, the open/reuse or the publication clock. Update live cards only and skip identical retained items on a repeated landing.,
 # ]
 async def _card_lines(wf, programs: list[tuple[str, str]], item: dict, *, skip_if_first=False) -> list[str]:
-    """Put one report on its live cards with its own immutable createdAt from one cache read.
+    """Put one report on its live cards with the creation time its committed row holds.
 
-    Creation is never inferred from the open/reuse or publication clock. Missing
-    metadata remains optional; the card writer preserves any known prior value.
-    The legacy skip_if_first flag skips an identical retained item anywhere in
-    the creation-sorted list, so re-landing an older report stays a no-op.
+    Creation is typed metadata (prog_reports.created_at); nothing is inferred from
+    the page, the open/reuse or the publication clock. The legacy skip_if_first
+    flag skips an identical retained item anywhere in the creation-sorted list,
+    so re-landing an older report stays a no-op.
     """
     out, cards = [], ProgramCards()
-    if any(state == 'live' for _, state in programs):
-        try:
-            report = (await _call(wf, 'node', 'scry', {'root_handle': f"[ap:{item['id']}]", 'depth': 0})).get('root') or {}
-            created = report.get('createdAt')
-            if isinstance(created, (int, float)) and not isinstance(created, bool):
-                datetime.fromtimestamp(created, timezone.utc)
-                item = {**item, 'created_at': created}
-        except Exception:  # Metadata is optional; never substitute another clock or block publication.
-            pass
     for core, state in programs:
         if state != 'live':
             out.append(f'⚠️ no card line: [ap:{core}] is {state}')
@@ -478,13 +572,16 @@ async def _programs(wf, home: dict, also: list[str]) -> tuple[list[tuple[str, st
 
 # @beacon[
 #   id=oc-html@open_report,
-#   slice_labels=opc-html-report,opc-basic,opc-addressing,
+#   slice_labels=opc-html-report,opc-basic,opc-addressing,opc-cards-reports,
 #   kind=ast,
-#   comment=Prepare the existing HTML report page folder card lines and exact start receipt using stable launchers; choose kind seat for a live program or desk_report without one. Preserve home brief and reuse rules Dan's gathered words and existing output shape.,
+#   comment=Open (or take up again) one HTML report: mint its identity, commit its prog_reports row, first brief and human/also links through ReportsStore before rendering anything, then project the page head and briefs, the card lines and the start receipt one way from the committed row; an unmigrated engine refuses 75 before any page or folder. Preserve home, trigger and brief rules, gathered words, reuse brief history and the exact output shape.,
 # ]
 async def open_report(wf, *, about: str, name: str, trigger: str, brief: str, human=(), also=(), under=None,
                       reuse=None, by=None, clock=time.time, receipt_out: dict | None = None) -> list[str]:
-    """Open a human-kind report (or take it up again); returns the printed lines. Raises Refused before anything is written."""
+    """Open a human-kind report (or take it up again) and return the printed lines.
+
+    Validation refusals and CardsNotMigrated (exit 75) precede identity allocation.
+    The row, brief and links commit before page and card projection; a later projection failure retains those facts."""
     name = ' '.join((name or '').split())
     if not name or len(name) > NAME_CHARS:
         raise Refused(f'--name is one line of 1 to {NAME_CHARS} characters ({len(name)} given)')
@@ -493,44 +590,52 @@ async def open_report(wf, *, about: str, name: str, trigger: str, brief: str, hu
     if not (brief or '').strip() and trigger not in ('stop', 'wave'):
         raise Refused('the brief is empty: a report at your discretion names its DECISION, and one on request carries '
                       'his words; a Desk report carries its card')
+    from engine.prog.reports import ReportsStore
+    _require_migrated()
     home = await find_home(wf, about)
     if home['state'] != 'live' and not under:
         raise Refused(f'no report page can sit under its home: {home["why"]}. Add --under "[ap:‹a page that takes a '
                       'write›]" (your own result page, say); its file still goes to the right folder.')
-    programs, also_cores = await _programs(wf, home, list(also))
+    reuse_id = _ap(reuse) if reuse else None
+    typed, prior, tail = None, [], ''
+    if reuse:
+        if not AP.fullmatch(reuse_id):
+            raise Refused('--reuse takes the report\'s [ap:ID]')
+        ident = AP.fullmatch(reuse_id)[1].upper()
+        typed = _typed_report(f'[ap:{ident}]')
+        if typed is None:
+            raise Refused(f'--reuse [ap:{ident}] is not a report the door opened: the engine holds no report row for '
+                          'it, and its page is never read as authority')
+        why = await writable(wf, f'[ap:{ident}]')
+        if why:
+            raise Refused(f'--reuse [ap:{ident}] is {why}: it takes no write')
+        _, note = await _read(wf, f'[ap:{ident}]')
+        prior = typed.get('briefs') or []
+        tail = _body(_drop_words(_split(note)[1]))[1].strip()
+    humans = _merge(_links(typed, 'human_page'), [_ap(page) for page in human])
+    programs, also_pages = await _programs(wf, home, _merge(_links(typed, 'also_program'), [_ap(a) for a in also]))
     exporter = _exporter(wf, clock)              # the export set up, and the address composable: before any write
     phone_links_server.address('AAAAAA')
     by = by or _caller()
     now = clock()
     lines = []
-    reused = _ap(reuse) if reuse else None
-    for child in home['children']:               # a live home's direct children (none otherwise)
-        note = child.get('note') or ''
-        if (L.has_tag(child.get('name'), TAG) and (reused is None or reused not in child['name'])
-                and 'being written since' in note.split('\n', 1)[0]):
-            since = (re.search(rf'being written since ({STAMP})', note) or [None, '?'])[1]
-            lines.append(f"⚠️ already open: [ap:{L.ap_of(child['name'])}] · {_name_of(child['name'])} · being "
-                         f"written since {since}")
+    program_reports = _typed_reports(home['core']) if home.get('core') else []
+    for item in program_reports:                 # this program's reports still being written (a typed read)
+        if item.get('state') not in ('open', 'writing') or item['report_ap'] == reuse_id:
+            continue
+        brief_at = (_latest_brief(item.get('briefs') or []) or {}).get('opened_at') or item['created_at']
+        lines.append(f"⚠️ already open: {item['report_ap']} · {item['title']} · being written since "
+                     f"{_stamp(brief_at)}")
+    last_landing = _last_landing_epoch(program_reports)
     parent = under or (home['root'] or {}).get('id')
     words = (brief or '').strip() or NO_BRIEF.format(trigger=trigger)
-    if reuse:
-        if not AP.fullmatch(reused):
-            raise Refused('--reuse takes the report\'s [ap:ID]')
-        ident = AP.fullmatch(reused)[1].upper()
-        page_title, note = await _read(wf, f'[ap:{ident}]')
-        old = read_head(note)
-        if old is None or not L.has_tag(page_title, TAG):
-            raise Refused(f'--reuse [ap:{ident}] is not a report page opened by oc.sh html')
-        head = {**old, 'since': _stamp(now), 'trigger': trigger, **({} if old.get('landed') else {'opened_by': by})}
-        briefs, tail = _body(_drop_words(_split(note)[1]))
-        dated = f'## Brief · {_stamp(now)} · opened by {by}' if briefs.strip() else '## Brief'
-        rest = '\n\n'.join(part for part in (await gather_words(wf, home, ident), briefs.strip(),
-                                             f'{dated}\n\n{words}', briefing(ident, home['core']), tail.strip()) if part)
-    else:
+    title = typed['title'] if typed else name
+    page_title = None
+    if not typed:                                # identity before the row: the AP is minted, nothing semantic rendered
         try:
             reply = await _call(wf, 'anchor', 'point.capture', {
-                'parent_handle': parent, 'name': page_name(name), 'tags': [TAG], 'ap_id': 'auto', 'record_kind': 'human',
-                'content': f'{FIRST}being written since {_stamp(now)} · opened by {by} · trigger: {trigger}'})
+                'parent_handle': parent, 'name': TITLE.rstrip(' ·'), 'tags': [TAG], 'ap_id': 'auto',
+                'record_kind': 'human', 'content': FIRST.strip()})
         except Exception as error:  # noqa: BLE001 — never retried blindly: read back first
             raise Refused(f'the report page capture under {parent} failed or its outcome is unknown ({error}): read '
                           'that page\'s children before running open again; a page already made is taken up with '
@@ -539,23 +644,42 @@ async def open_report(wf, *, about: str, name: str, trigger: str, brief: str, hu
         match = re.search(r'([A-Z0-9]{6})', str(minted))
         if not match:
             raise Refused(f'the capture returned no AP-ID ({json.dumps(reply)[:200]}); read back {parent} first')
-        ident, page_title, head = match[1], page_name(name), {'landed': None, 'since': _stamp(now), 'opened_by': by,
-                                                              'trigger': trigger, 'human': [], 'also': []}
-        rest = '\n\n'.join(part for part in (await gather_words(wf, home, ident), f'## Brief\n\n{words}',
-                                             briefing(ident, home['core'])) if part)
+        ident, page_title = match[1].upper(), page_name(name)
+    with _writable_store() as store:             # the authoritative commit, before any rendered content or link
+        reports = ReportsStore(store, clock=clock)
+        report_ap = f'[ap:{ident}]'
+        if typed is not None:
+            row = reports.open_report(
+                report_ap, title=title, home_program=f"[ap:{home['core']}]" if home.get('core') else None,
+                about_ref=_ap(home['subject']), trigger_kind=trigger, state='writing', brief_text=words,
+                opened_by=by, words_since_at=last_landing, expected_version=int(typed['version']), now=now)
+            briefs = [*prior, {'opened_at': now, 'opened_by': by, 'brief_text': words}]
+        else:
+            row = reports.open_report(
+                report_ap, title=title, home_program=f"[ap:{home['core']}]" if home.get('core') else None,
+                about_ref=_ap(home['subject']), trigger_kind=trigger, state='open', brief_text=words,
+                opened_by=by, words_since_at=last_landing, now=now)
+            briefs = [{'opened_at': now, 'opened_by': by, 'brief_text': words}]
+        for page in humans:
+            reports.add_link(report_ap, page, link_kind='human_page')
+        for page in also_pages:
+            reports.add_link(report_ap, page, link_kind='also_program')
+    rest = '\n\n'.join(part for part in (
+        await gather_words(wf, home, ident), _brief_blocks(briefs), briefing(ident, home['core']), tail) if part)
     address = phone_links_server.address(ident)
-    head.update(about=_ap(home['subject']), home=f"[ap:{home['core']}]" if home['core'] else None, address=address,
-                human=_merge(head.get('human') or [], [_ap(h) for h in human]),
-                also=_merge(head.get('also') or [], also_cores))
+    head = _report_head(row, brief=_latest_brief(briefs), human=humans, also=also_pages, address=address)
     try:
         folder = await exporter.folder_for(about, token=ident)
     except Exception as error:  # noqa: BLE001
         raise Refused(f'the report page [ap:{ident}] exists, but its folder was not made ({error}): fix that and run '
                       f'open again with --reuse "[ap:{ident}]"') from None
     note = f'{head_block(head, ident=ident, file_line=_file_line(exporter.repo.path, folder, ident))}\n\n{rest.strip()}'
-    await _call(wf, 'node', 'edit', {'node_handle': f'[ap:{ident}]', 'note': note, 'diff': 'none'})
-    cards = await _card_lines(wf, programs, {'id': ident, 'name': _name_of(page_title) or name,
-                                             'since': f'{L.eastern(now):%H:%M}'})
+    params = {'node_handle': f'[ap:{ident}]', 'note': note, 'diff': 'none'}
+    if page_title is not None:
+        params.update(name=page_title, replace_emoji=True)
+    await _call(wf, 'node', 'edit', params)
+    cards = await _card_lines(wf, programs, {'id': ident, 'name': title, 'since': f'{L.eastern(now):%H:%M}',
+                                             'created_at': row['created_at']})
     seat_sh = stable_entry('scripts/oc_seat.sh', origin=__file__)
     oc_sh = stable_entry('scripts/oc.sh', origin=__file__)
     kind = 'seat' if home['state'] == 'live' else 'desk_report'
@@ -571,7 +695,7 @@ async def open_report(wf, *, about: str, name: str, trigger: str, brief: str, hu
             socket=f'[ap:{ident}]',
             report={'id': f'[ap:{ident}]', 'folder': os.path.abspath(str(folder)), 'start': start_argv},
         )
-    lines += [f'🖼️ report [ap:{ident}] · {_name_of(page_title) or name} · being written',
+    lines += [f'🖼️ report [ap:{ident}] · {title} · being written',
               f'folder   {folder}', f'address  {address}',
               f'start    {seat} --row RESEARCH.explain --no-wait',
               f'land     bash {oc_sh} html land "[ap:{ident}]"']
@@ -820,7 +944,7 @@ def _lead_render(nodes, *, in_link=False, inline=False, marker=None) -> str:
 
 # @beacon[
 #   id=oc-html@lead_markdown,
-#   slice_labels=opc-html-report,
+#   slice_labels=opc-html-report,opc-cards-reports,
 #   kind=ast,
 #   comment=Lift the first exact id="lead" into readable Markdown with lists and inline formatting; tolerate broken markup, omit diagrams and scripts, and distinguish no element (None) from no retained text ("").,
 # ]
@@ -836,7 +960,13 @@ def lead_markdown(html: str) -> str | None:
 
 # ----------------------------------------------------------------------------- the For-the-human line
 
-async def link_human(wf, page: str, line: str, ident: str) -> str:
+# @beacon[
+#   id=oc-html@project_human_link,
+#   slice_labels=opc-cards-reports,opc-html-report,
+#   kind=ast,
+#   comment=Render one committed human_page link's landed HTML report line above Full record -> on a writable For-the-human Workflowy page, looking first and skipping frozen or archived pages; the page's text preserves its body and never decides report state.,
+# ]
+async def _project_human_link(wf, page: str, line: str, ident: str) -> str:
     """The report's line above the page's `Full record →` line (appended when it has none). Looked at first, never
     tried: a frozen or archived page is skipped. One edit; a page already carrying the identifier is left alone."""
     try:
@@ -860,25 +990,34 @@ async def link_human(wf, page: str, line: str, ident: str) -> str:
 
 # @beacon[
 #   id=oc-html@land_report,
-#   slice_labels=opc-html-report,opc-basic,opc-export,
+#   slice_labels=opc-html-report,opc-basic,opc-export,opc-cards-reports,
 #   kind=ast,
-#   comment=oc.sh html land: checks index.html and extracts its lead before any write (desk requires a usable lead); submits a durable S10.2 artifact request carrying lead.json bytes (or removal) through MemoryWriter so lead.json is written and committed only under Repo.foreground() writer.lock (timeout raises Queued -> exit 4 with the request standing). Marks the head landed or updated and adds Result unless read_landing already sees a current Result; frozen or archived pages stay untouched. Updates live cards and writable human pages and checks the address; identical repeated landings repeat nothing.,
+#   comment=oc.sh html land: checks index.html and extracts its lead before any write (desk requires a usable lead); submits the durable S10.2 artifact request carrying lead.json bytes (or removal) through MemoryWriter so it is committed only under Repo.foreground() writer.lock (Queued -> exit 4 before the typed landing). Then commits the report's landing in prog_reports (artifact path, digest, writer provenance, atomic human/also links via CAS) and only then renders the page, cards and human links one way from that row; frozen or archived pages stay untouched, identical repeated landings repeat nothing.,
 # ]
 async def land_report(wf, ident: str, *, name=None, human=(), also=(), by=None, clock=time.time,
                       lock_wait=120.0, state_dir: Path | None = None) -> list[str]:
-    """Land one report and its lead.json via durable artifact request; check and desk-lead refusals precede every write."""
+    """Land one report: checks, the durable artifact outcome (Queued exits 4 first), the committed typed landing,
+    then one-way projections. A later metadata or projection failure does not undo earlier committed outcomes."""
     match = AP.fullmatch(_ap(ident))
     if not match:
         raise Refused('land takes the report\'s [ap:ID]')
+    from engine.prog import ProgConflict
+    from engine.prog.reports import ReportsStore
     ident, by, now = match[1].upper(), by or _caller(), clock()
+    _require_migrated()
+    report = _typed_report(f'[ap:{ident}]')
+    if report is None:
+        raise Refused(f'[ap:{ident}] is not a report the engine holds (no committed report row): open one with '
+                      'oc.sh html open')
     page_title, note = await _read(wf, f'[ap:{ident}]')
-    head = read_head(note)
-    if head is None or not L.has_tag(page_title, TAG):
-        raise Refused(f'[ap:{ident}] is not a report page opened by oc.sh html (no head, or no #{TAG})')
+    _, rest = _split(note)
+    from oc_landing import read_landing
+    has_result = read_landing(rest).state == 'result'
     new_name = ' '.join((name or '').split()) or None
     if new_name and len(new_name) > NAME_CHARS:
         raise Refused(f'--name is one line of 1 to {NAME_CHARS} characters ({len(new_name)} given)')
-    title = new_name or _name_of(page_title)
+    title = new_name or report['title']
+    renamed = bool(new_name) and new_name != report['title']
     exporter = _exporter(clock=clock)
     folder = oc_export.artifact_dir(exporter.repo.path, ident)
     if folder is None:
@@ -888,31 +1027,36 @@ async def land_report(wf, ident: str, *, name=None, human=(), also=(), by=None, 
     if errors:
         raise Refused('\n'.join(['the page did not pass its checks; nothing was published:', *errors]))
     raw = (folder / 'index.html').read_bytes()
+    digest = hashlib.sha256(raw).hexdigest()
     try:
         md = lead_markdown(raw.decode('utf-8', errors='replace'))
         lead_reason = 'no element with id="lead"' if md is None else 'it has no usable text' if not md else None
     except Exception as error:  # noqa: BLE001 — a lead must never stop an ordinary landing
         md, lead_reason = None, f'it could not be read ({error})'
     if lead_reason:
-        if head.get('trigger') == 'desk':
+        if report['trigger_kind'] == 'desk':
             raise Refused(f'the page has no usable lead ({lead_reason}): put a short standalone summary in one '
                           '<section id="lead"> right under the head line (HTML REPORT [ap:JMH50D] §3 item 2); '
                           'nothing was published')
         warnings.append(f'lead     none: {lead_reason}; the card will show no explanation '
                         '(HTML REPORT [ap:JMH50D] §3 item 2)')
-    address = head.get('address') or phone_links_server.address(ident)
+    address = phone_links_server.address(ident)
     line = report_line(title, ident, address)
-    home = await find_home(wf, head['home']) if head.get('home') else {'core': None, 'state': 'none',
-                                                                      'git_none': False}
-    programs, also_cores = await _programs(wf, home, _merge(head.get('also') or [], [_ap(a) for a in also]))
+    writer_result = _writer_result(rest, line)
+    home = await find_home(wf, report['home_program']) if report.get('home_program') else {
+        'core': None, 'state': 'none', 'git_none': False}
+    humans = _merge(_links(report, 'human_page'), [_ap(page) for page in human])
+    programs, also_pages = await _programs(wf, home,
+                                           _merge(_links(report, 'also_program'), [_ap(a) for a in also]))
     out = [line, *(f'⚠️ {w}' for w in warnings)]
-    lead_sha = None if lead_reason else hashlib.sha256(raw).hexdigest()
+    lead_sha = None if lead_reason else digest
     lead_bytes = None
     if not lead_reason:
         data = {'schema': 1, 'markdown': md, 'chars': len(md), 'sha256': lead_sha,
                 'at': datetime.fromtimestamp(now, timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')}
         lead_bytes = json.dumps(data, ensure_ascii=False, indent=2) + '\n'
-    # The commit: lead.json rides the durable artifact request and is written ONLY under writer.lock.
+    # The artifact: lead.json rides the durable artifact request and is written ONLY under writer.lock. A Queued
+    # request exits 4 here, with nothing landed in the engine.
     commit = None
     if home.get('git_none'):
         sidecar = folder / 'lead.json'
@@ -931,7 +1075,7 @@ async def land_report(wf, ident: str, *, name=None, human=(), also=(), by=None, 
         mem_state = (Path(state_dir) if state_dir is not None
                      else oc_export._memory_state_for_repo(exporter.repo)
                      or (exporter.repo.path.parent / 'memory-state'))
-        rel_folder = folder.resolve().relative_to(exporter.repo.path.resolve()).as_posix()
+        rel_folder = folder.resolve().relative_to(exporter.repo.path).as_posix()
         mw = MemoryWriter(exporter.repo.path, mem_state)
         req = mw.submit(
             'artifact',
@@ -951,37 +1095,57 @@ async def land_report(wf, ident: str, *, name=None, human=(), also=(), by=None, 
         raw_commit = done.get('commit')
         commit = None if raw_commit in (None, 'noop') else raw_commit
         out.append(f'commit   {commit[:12]}' if commit else 'commit   none: nothing changed since the last one')
-    # The report page: landed (or updated); its name; a one-line Result when it has none.
-    pending = not head.get('landed') or bool(head.get('since'))
-    renamed = bool(new_name) and new_name != _name_of(page_title)
-    humans = _merge(head['human'], [_ap(h) for h in human])
-    alsos = _merge(head.get('also') or [], also_cores)
-    _, rest = _split(note)
-    from oc_landing import read_landing
-    has_result = read_landing(rest).state == 'result'
+    # The authoritative landing: one CAS transaction commits artifact, digest, provenance and every link. A repeated
+    # landing whose committed row already holds exactly this artifact, title, links and writer result writes nothing;
+    # an absent newly authored Result is never a request to erase the typed provenance.
+    taker = (_latest_brief(report.get('briefs') or []) or {}).get('opened_by')
+    writer_text = f'{by}, {"the taker itself" if taker == by else "a fresh writer"}'
+    rel_index = (folder / 'index.html').resolve().relative_to(exporter.repo.path.resolve()).as_posix()
+    latest = _latest_brief(report.get('briefs') or []) or {}
+    provenance_ok = writer_result is None or writer_result == latest.get('writer_result_text')
+    no_op = (report.get('state') == 'landed' and commit is None and not renamed
+             and humans == _links(report, 'human_page') and also_pages == _links(report, 'also_program')
+             and digest == report.get('html_sha256') and rel_index == report.get('artifact_path') and provenance_ok)
+    if no_op:
+        landed_row = report
+    else:
+        links = [(page, 'human_page') for page in humans] + [(page, 'also_program') for page in also_pages]
+        try:
+            with _writable_store() as store:
+                landed_row = ReportsStore(store, clock=clock).land_report(
+                    f'[ap:{ident}]', artifact_path=rel_index, html_sha256=digest, landed_by=writer_text,
+                    title=new_name if renamed else None, links=links, writer_result_text=writer_result, now=now,
+                    expected_version=int(report['version']))
+        except ProgConflict as error:
+            raise Refused(f'the artifact step finished ({out[-1].strip()}), but the report metadata did not commit '
+                          f'({error}); run land again') from None
+    # The page: the whole note is rendered from the landed row (head plus the one-way body, and a one-line Result
+    # only when the page carries none), then compared with the live view; drift left by an earlier failed edit is
+    # repaired here. The live page supplies the writer's body only, never report state.
+    was_landed = report.get('landed_at') is not None
+    pending = report.get('state') != 'landed'
+    head = _report_head(landed_row, brief=None, human=humans, also=also_pages, address=address)
+    body = rest.strip() + ('' if has_result else f'\n\n## Result\n\n{line}')
+    file_line = _file_line(exporter.repo.path, folder, ident)
+    desired = f'{head_block(head, ident=ident, file_line=file_line)}\n\n{body.strip()}'
+    name_drift = L.plain_title(page_title) != page_name(title)
     why = await writable(wf, f'[ap:{ident}]')
     if why:
         out.append(f'⚠️ page     [ap:{ident}] is {why}: left as it is')
-    elif pending or commit or renamed or humans != head['human'] or alsos != head['also'] or not has_result:
-        kind = 'the taker itself' if head.get('taker') == by else 'a fresh writer'
-        new_head = {**head, 'landed': head.get('landed') or _stamp(now), 'since': None, 'human': humans,
-                    'also': alsos, 'writer': f'{by}, {kind}' if pending or not head.get('writer') else head['writer'],
-                    'updated': _stamp(now) if head.get('landed') and (pending or commit) else head.get('updated')}
-        body = rest.strip() + ('' if has_result else f'\n\n## Result\n\n{line}')
-        file_line = _file_line(exporter.repo.path, folder, ident)
-        params = {'node_handle': f'[ap:{ident}]', 'diff': 'none',
-                  'note': f'{head_block(new_head, ident=ident, file_line=file_line)}\n\n{body.strip()}'}
-        if renamed:
-            params.update(name=page_name(new_name), replace_emoji=True)
+    elif desired != note or name_drift:
+        params = {'node_handle': f'[ap:{ident}]', 'diff': 'none', 'note': desired}
+        if name_drift:
+            params.update(name=page_name(title), replace_emoji=True)
         await _call(wf, 'node', 'edit', params)
-        out.append(f'page     [ap:{ident}] · ' + ('updated' if head.get('landed') else 'landed'))
-    out += await _card_lines(wf, programs, {'id': ident, 'name': title, 'address': address},
+        out.append(f'page     [ap:{ident}] · ' + ('updated' if was_landed else 'landed'))
+    out += await _card_lines(wf, programs, {'id': ident, 'name': title, 'address': address,
+                                            'created_at': landed_row['created_at']},
                              skip_if_first=not (pending or commit or renamed))
     for page in humans:
-        out.append(await link_human(wf, page, line, ident))
+        out.append(await _project_human_link(wf, page, line, ident))
     if not probe(ident):
         out.append(f'⚠️ address  {address} does not answer yet (the phone-links server on :{phone_links_server.PORT})')
-    out.append(f"next     {_next(head.get('trigger'), home, ident, line)}")
+    out.append(f"next     {_next(landed_row['trigger_kind'], home, ident, line)}")
     return out
 
 
@@ -1037,6 +1201,7 @@ async def _run(args, receipt_out: dict | None = None) -> list[str]:
 
 def main(argv=None) -> int:
     import oc_receipt
+    from engine.store import ProgConflict, ProgNotMigrated, StoreError
     from memory.gitwriter import Queued
     args = parser().parse_args(argv)
     want_json = bool(getattr(args, 'json', False))
@@ -1048,6 +1213,16 @@ def main(argv=None) -> int:
         if want_json:
             oc_receipt.emit_receipt('queued', request_id=queued.request_id, identity=queued.identity)
         return 4
+    except ProgNotMigrated as error:
+        print(f'❌ {error}', file=sys.stderr, flush=True)
+        if want_json:
+            oc_receipt.emit_receipt('failed', error=oc_receipt.make_error(error))
+        return 75
+    except (ProgConflict, StoreError) as error:
+        print(f'❌ oc.sh html {args.verb}: {error}', file=sys.stderr, flush=True)
+        if want_json:
+            oc_receipt.emit_receipt('failed', error=oc_receipt.make_error(error))
+        return 1
     except Refused as error:
         print(f'❌ {error}', file=sys.stderr, flush=True)
         if want_json:

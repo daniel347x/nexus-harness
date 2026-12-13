@@ -2,7 +2,7 @@
 r"""oc_quick.py — launch a quick or job-seeded full program in one command (⚡ QUICK PROGRAM [ap:XUWU84]).
 
     oc.sh quick --parent "‹session Dock›" --title-file T --job FILE --route fork|fresh|scouted --row CODE \
-                --authority-file A --purpose-file P [--owed-file O] \
+                --authority-file A --purpose-file P [--owed-item-file O | --owed-json-file O] \
                 [--map "[ap:MAP]" ... | --no-map] [--fork-from ses_…] [--before msg_…] \
                 [--worker-speed fast|standard] [--worker-thinking xhigh] [--worker quick-…] \
                 [--conductor-speed fast|standard | --model provider/model] [--variant xhigh] \
@@ -16,7 +16,7 @@ The Conductor writes the StageConfiguration from that job. --dry-run shows the r
 
 T holds the title, A the authority, P the purpose and O one Owed item. Each file is written first.
 Each prose flag also has its direct form (--title ‹what›, --authority ‹Dan's words›, --purpose ‹for Dan›,
---owed ‹Dan: …›, --queue-note ‹words›, --queue-care ‹word›, --queue-hold ‹words›): give it directly,
+--owed-item ‹words›, --owed-json ‹JSON›, --queue-note ‹words›, --queue-care ‹word›, --queue-hold ‹words›): give it directly,
 from a --X-file PATH, or from standard input with `-`. Use a file or a quoted heredoc for long text,
 $ signs, backticks and quotes.
 
@@ -84,7 +84,7 @@ import oc_managers  # noqa: E402 — the caller recorded on a job seed, never su
 import oc_kimi_seats  # noqa: E402 — Kimi Code admission; actual starts share the seat/launch gates
 import gpt62_launch_guard  # noqa: E402 — the same model ruling before a program writes anything
 from oc_client import parse_model_ref  # noqa: E402
-from oc_card import validate_birth, write_birth  # noqa: E402
+from oc_card import owed_arguments, validate_birth, write_birth  # noqa: E402
 from program_cards import render_note  # noqa: E402
 from oc_common import (QUICK_PAGE, Workflowy, ap_core, normalize_session_id, oc_messages,  # noqa: E402
                        primary_manager_session, map_arguments, prose_flag, resolve_sid, today)
@@ -661,7 +661,19 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--route", metavar="R", choices=ROUTES, help="worker route: fork | fresh | scouted")
     prose_flag(ap, "--authority", metavar="TEXT", required=True, help="Dan's launch authority words")
     prose_flag(ap, "--purpose", metavar="TEXT", required=True, help="Purpose card text for Dan")
-    prose_flag(ap, "--owed", metavar="TEXT", action="append", help="seed Owed item (repeatable, or 'none')")
+    from engine.prog.cards import OWED_ACTION_KINDS, OWED_URGENCIES
+    prose_flag(ap, "--owed", metavar="none", action="append",
+               help="only 'none' now (clears Owed); write items with --owed-item or --owed-json")
+    prose_flag(ap, "--owed-item", metavar="TEXT", action="append",
+               help="repeatable typed Owed item text; owners, kind and urgency come from --owed-* below")
+    prose_flag(ap, "--owed-json", metavar="JSON",
+               help="structured Owed input: JSON item object or array with text/owners/action_kind/state/urgency")
+    ap.add_argument("--owed-owners", metavar="dan,manager", default="dan",
+                    help="comma-separated owners for --owed-item / --owed-json without owners (default: dan)")
+    ap.add_argument("--owed-kind", choices=OWED_ACTION_KINDS, default="action",
+                    help="action kind for new Owed items (default: action)")
+    ap.add_argument("--owed-urgency", choices=OWED_URGENCIES, default="batch",
+                    help="urgency for new Owed items (default: batch)")
     maps = ap.add_mutually_exclusive_group()
     maps.add_argument("--map", action="extend", nargs="+", metavar="AP",
                       help="Project Map(s), repeatable/comma (else infer)")
@@ -706,8 +718,15 @@ def main(argv: list[str] | None = None) -> int:
     a = ap.parse_args(argv)
     want_json = bool(a.json)
     rec: dict = {"agent": "conductor"}
+    from engine.prog.cards import CardsNotMigrated
     try:
         rc = _run_quick(ap, a, rec)
+    except CardsNotMigrated as error:
+        print(f"❌ {error}", file=sys.stderr, flush=True)
+        if want_json:
+            import oc_receipt
+            oc_receipt.emit_receipt("failed", error=oc_receipt.make_error("cards_migration_pending", str(error)), **rec)
+        return 75
     except SystemExit as exc:
         if not want_json:
             raise
@@ -752,7 +771,7 @@ def conductor_launch_fence() -> None:
 #   id=oc-quick@_run_quick,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Validate the launch before writes, create the root and job, start a fresh or fork worker when requested, then acknowledge the canonical root note and seed its policy row at birth before writing the first-child card and launching the Conductor. A Conductor caller must still hold its own program before the first write. Full launches start no worker; dry runs write nothing and all routes retain the structured launch receipt.,
+#   comment=Validate the launch before writes (translating structured --owed-item/--owed-json/--owed none via oc_card.owed_arguments with zero prose owner parsing), create the root and job, start a fresh or fork worker when requested, then acknowledge the canonical root note and seed its policy row at birth before writing the first-child card and launching the Conductor. A Conductor caller must still hold its own program before the first write. Full launches start no worker; dry runs write nothing and all routes retain the structured launch receipt.,
 # ]
 def _run_quick(ap: argparse.ArgumentParser, a: argparse.Namespace, rec: dict) -> int:
 
@@ -771,7 +790,12 @@ def _run_quick(ap: argparse.ArgumentParser, a: argparse.Namespace, rec: dict) ->
     a.row = oc_seat.checked_row(a.row, required=True, where="`oc.sh quick`, the quick program's worker",
                                 nothing="Nothing written.")
     try:
-        card_plan = validate_birth(a.purpose, a.owed)
+        birth_owed, _ = owed_arguments(argparse.Namespace(
+            owed=a.owed, owed_item=a.owed_item, owed_json=a.owed_json,
+            owed_owners=a.owed_owners, owed_kind=a.owed_kind, owed_urgency=a.owed_urgency,
+            owed_close=None,
+        ))
+        card_plan = validate_birth(a.purpose, birth_owed)
         a.worker, a.model, a.variant = select_models(worker=a.worker, worker_speed=a.worker_speed,
                 worker_thinking=a.worker_thinking, model=a.model, conductor_speed=a.conductor_speed, variant=a.variant)
         if a.full:
@@ -938,7 +962,7 @@ def _run_quick(ap: argparse.ArgumentParser, a: argparse.Namespace, rec: dict) ->
                           state=state, worker_sid=worker_sid, record=record, now=now, day=day, row=a.row,
                           skyview=skyview,
                           **({"full": True, "brief": a.brief_handle, "launcher": launcher} if a.full else {}))
-    asyncio.run(write_root(root, note, purpose=a.purpose, owed=a.owed, by=a.card_by, full=a.full))
+    asyncio.run(write_root(root, note, purpose=a.purpose, owed=birth_owed, by=a.card_by, full=a.full))
     # The keeper's first pass is seconds away; the new root's policy is answerable from this moment on.
     seed_program_birth(root, kind="full" if a.full else "quick", root_note=note, root_id=root_uuid)
     if worker_limit:

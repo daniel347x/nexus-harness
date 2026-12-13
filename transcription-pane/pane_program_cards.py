@@ -14,6 +14,7 @@ import uuid
 import oc_seal_ledger
 from app_room_hub import HubUnavailableError, get_hub
 from engine.prog import ProgRecords
+from engine.prog.cards import CardsNotMigrated, CardsStore
 from engine.store import ProgNotMigrated
 from program_cards import GROUPS, QUIET_GRACE, core_of, group
 
@@ -30,6 +31,7 @@ def _is_default_fn(fn, module, qualname):
 def _core_key(handle):
     """One Hub projection key as the local core: an [ap:CORE] handle, or the core as written."""
     return handle[4:-1] if isinstance(handle, str) and handle.startswith('[ap:') and handle.endswith(']') else handle
+
 
 
 _REMOTE_FS = frozenset({'9p', 'drvfs', 'cifs', 'fuse.drvfs'})
@@ -123,16 +125,21 @@ def _hub_snapshot(snapshot=None):
 
 
 def require_prog_migrated(store=None, *, snapshot=None):
-    """Fail closed (ProgNotMigrated) until prog_meta['records_migrated_at'] is set; strictly read-only.
+    """Fail closed (ProgNotMigrated / CardsNotMigrated) until both typed gates are stamped; strictly read-only.
 
-    The App reads ``HubSnapshot.prog_migrated`` in RAM (one Hub lap old, never a request-thread reader); an
-    unavailable Hub raises ``HubUnavailableError``, a different 503 from the migration gate. A supplied engine
-    Store (an injected test store) answers through ``ProgRecords.require_migrated`` exactly as before."""
+    The App reads ``HubSnapshot.prog_migrated`` and ``HubSnapshot.cards_migrated`` in RAM (one Hub lap old,
+    never a request-thread reader); an unavailable Hub raises ``HubUnavailableError``, a different 503 from
+    the migration gate. A supplied engine Store (an injected test store) answers through
+    ``ProgRecords.require_migrated`` and ``CardsStore.require_migrated`` directly."""
     if store is not None:
-        return ProgRecords.require_migrated(store)
+        ProgRecords.require_migrated(store)
+        CardsStore.require_migrated(store)
+        return True
     snap = _hub_snapshot(snapshot)
     if not getattr(snap, 'prog_migrated', False):
         raise ProgNotMigrated("prog_records migration pending (prog_meta['records_migrated_at'] unset)")
+    if not getattr(snap, 'cards_migrated', False):
+        raise CardsNotMigrated("prog_cards migration pending (prog_cards_meta['migrated_at'] unset)")
     return True
 
 
@@ -445,9 +452,9 @@ class Snapshot:
 
 # @beacon[
 #   id=opc-pane@pane_program_cards.snapshot,
-#   slice_labels=opc-programs,opc-host-callers,opc-room-api,
+#   slice_labels=opc-programs,opc-host-callers,opc-room-api,opc-cards-reports,
 #   kind=ast,
-#   comment=The builder joins the Hub's canonical Room program work pause and lifecycle with the authored Workflowy card files, stars, seals and queue; Room names and kinds fill only missing authored display fields. Reuse cached inputs unchanged core witnesses and quiet-grace deadlines; resident process presence never proves work and HTTP requests never build snapshots.,
+#   comment=The builder joins the Hub's canonical Room program work pause and lifecycle with the Hub's typed SQLite cards (Owed, reports, passive Seal request), stars, seals and queue; Room names and kinds fill only missing authored display fields. Reuse cached inputs unchanged core witnesses and quiet-grace deadlines; resident process presence never proves work and HTTP requests never build snapshots.,
 # ]
 def snapshot(cards, pins, evidence, *, pauses=None, seals=None, previous=None, programs=None,
              _stored=None, _stars=None, _ledger=None, _programs=None, _seals_norm=None):
@@ -460,8 +467,8 @@ def snapshot(cards, pins, evidence, *, pauses=None, seals=None, previous=None, p
     from engine.meta import rules
     stored = get_hub().program_cards_all() if _stored is None else _stored
     stars = get_hub().marks_document("stars")["entries"] if _stars is None else _stars
-    ledger = ({k: _plain(v) for k, v in get_hub().require_ready().seals_latest.items()
-               if v.get('reopened_at') is None} if _ledger is None else _ledger)
+    ledger = ({k: _plain(v) for k, v in get_hub().require_ready().seals_latest.items()}
+              if _ledger is None else _ledger)
     wired = programs is not None or _programs is not None
     room = programs if isinstance(programs, (dict, MappingProxyType)) else {}
     if _programs is not None:
@@ -495,14 +502,27 @@ def snapshot(cards, pins, evidence, *, pauses=None, seals=None, previous=None, p
         quiet_since = answer.get('quiet_since') if type(answer.get('quiet_since')) in (int, float) else None
         room_life = answer.get('lifecycle') if isinstance(answer.get('lifecycle'), (dict, MappingProxyType)) else None
         room_pause = answer.get('pause') if isinstance(answer.get('pause'), (dict, MappingProxyType)) else None
+        card_plain = _plain(card) if card is not None else {}
         if room_life is not None:
             life = _plain(room_life)
+            # The passive request is Card-typed truth. Room.programs' canonical lifecycle may still echo
+            # the old Card mirror's request, so only the typed Card Seal part (with the typed ledger line)
+            # decides `seal_requested`; the canonical sealed outcome, seal and clocks are preserved.
+            # When the typed ledger has no line but Room's canonical pointer already proves the seal, that
+            # outcome is the seal fact rules.lifecycle reads, so its fulfillment rule is reused, never
+            # duplicated here.
+            line = _plain(ledger.get(identity)) if ledger.get(identity) is not None else None
+            if line is None and life.get('sealed'):
+                sealed_at = life.get('sealed_at')
+                line = {'sealed_at': sealed_at * 1000 if isinstance(sealed_at, (int, float)) else None,
+                        'seal': life.get('seal'), 'state': 'sealed',
+                        'outcome': 'stopped' if life.get('sealed') == 'stopped' else None}
+            typed_life = rules.lifecycle(line, request=card_plain.get('seal_request'))
+            life['seal_requested'] = typed_life.get('seal_requested')
         elif wired:
             life = None
         else:
-            seal = ledger.get(identity)
-            seal_plain = _plain(seal) if seal is not None else None
-            card_plain = _plain(card) if card is not None else {}
+            seal_plain = _plain(ledger.get(identity)) if ledger.get(identity) is not None else None
             life = rules.lifecycle(seal_plain, request=card_plain.get('seal_request'))
         sealed = life.get('sealed') if isinstance(life, dict) else life
         crossed = quiet_since is not None and now - quiet_since >= QUIET_GRACE
@@ -513,17 +533,31 @@ def snapshot(cards, pins, evidence, *, pauses=None, seals=None, previous=None, p
         pause_plain = _plain(room_pause) if room_pause is not None else (
             _plain(pauses.get(identity)) if not wired and pauses.get(identity) is not None else None)
         room_fallback = (answer.get('name'), answer.get('kind'))
-        witness = _freeze((card, entry, live, quiet_since, sealed, pause_plain, crossed, room_fallback))
+        room_status = answer.get('status') if isinstance(answer.get('status'), str) else None
+        # The whole lifecycle is an input: a seal followed by a reopen fulfills an unchanged Card
+        # request while `sealed` stays None, so `seal_requested` must move the witness by itself.
+        witness = _freeze((card, entry, live, quiet_since, life, pause_plain, crossed, room_fallback, room_status))
         witnesses[identity] = witness
         if previous is not None and previous.witnesses.get(identity) == witness:
             programs[identity] = previous.programs[identity]
             continue
-        card_plain = _plain(card) if card is not None else {}
         mark = (entry or {}).get('mark')
-        key, reason = group(card_plain or None, live=live, quiet_since=quiet_since, sealed=life, mark=mark,
+        group_card = card_plain
+        if (card_plain and card_plain.get('kind') == 'quick' and card_plain.get('result') is None
+                and not card_plain.get('state_seen') and room_status == 'done'):
+            # A typed quick card no longer carries the mirror's observed quick_state. The canonical Room
+            # program status is the one typed answer that this old grouping rule may read: a program
+            # Program Core already reads done, with no Result, falls to unjudged instead of running/stuck.
+            group_card = {**card_plain, 'state_seen': {'value': 'done', 'question': None, 'at': None}}
+        key, reason = group(group_card or None, live=live, quiet_since=quiet_since, sealed=life, mark=mark,
                             pause=pause_plain)
+        # A typed card's placeholder title is its core; the canonical Room program name is then the
+        # display name, so a card-authored title still wins when one exists.
+        title = card_plain.get('title')
+        if title in (None, '', identity):
+            title = room_fallback[0] or identity
         programs[identity] = _freeze({
-            'core': identity, 'title': card_plain.get('title') or room_fallback[0] or identity,
+            'core': identity, 'title': title,
             'kind': card_plain.get('kind') or room_fallback[1], 'group': key, 'reason': reason, 'live': live,
             'sealed': sealed is not None, 'seal_outcome': sealed,
             'sealed_at': (seal or {}).get('sealed_at') if sealed else None,
@@ -548,9 +582,9 @@ def snapshot(cards, pins, evidence, *, pauses=None, seals=None, previous=None, p
 
 # @beacon[
 #   id=opc-pane@SnapshotBuilder,
-#   slice_labels=opc-programs,opc-host-callers,opc-room-api,
+#   slice_labels=opc-programs,opc-host-callers,opc-room-api,opc-cards-reports,
 #   kind=ast,
-#   comment=One builder joins change-marked authored Workflowy card files, stars, seals and the canonical Hub Room program projections including missing display names and kinds. Its inputs are the App Room Hub's frozen publication in RAM (cards_by_program, marks['stars'].entries, seals_latest, seal_queue, programs_by_handle) and the in-process evidence rows and seal scan: zero SQLite polling, zero Room follower, zero idle reads. It projects changed inputs only (object-identity change marks), skips full snapshot rebuilds when projected card fields did not move, and publishes one immutable revision for every tab; canonical pause and lifecycle never come from private tables and unchanged inputs retain quiet-grace memoization and request-thread separation. An unavailable Hub keeps the last publication; the cards route's require_prog_migrated answers the Hub's 503 separately.,
+#   comment=One builder joins the Hub's immutable RAM publication of typed SQLite cards (Owed, reports, passive Seal), stars, seals, queue and canonical Room program projections (including missing display names and kinds) with in-process evidence rows and seal scan: zero SQLite polling, zero Room follower, zero idle reads. It projects changed inputs only (object-identity change marks), skips full snapshot rebuilds when projected card fields did not move, and publishes one immutable revision for every tab; canonical pause and lifecycle never come from private tables and unchanged inputs retain quiet-grace memoization and request-thread separation. An unavailable Hub keeps the last publication; require_prog_migrated answers the Hub's 503 and both migration gates separately.,
 # ]
 class SnapshotBuilder:
     """The sole snapshot writer; HTTP readers take a pointer and copy at most 100 cores."""
@@ -645,8 +679,7 @@ class SnapshotBuilder:
         hub_ledger = not custom_programs and not self._ledger_injected
         if hub_ledger:
             ledger_dirty = not self._built_once or seals_now != self._ledger_obj
-            ledger = ({core: entry for core, entry in seals_now.items() if entry.get('state') != 'reopened'}
-                      if ledger_dirty else self._ledger_cache)
+            ledger = (seals_now if ledger_dirty else self._ledger_cache)
         else:
             ledger_dirty = True
             ledger = self.evidence.ledger()
@@ -819,22 +852,23 @@ class SnapshotBuilder:
 
 # @beacon[
 #   id=opc-pane@pane_program_cards.progress,
-#   slice_labels=opc-programs,opc-cards,
+#   slice_labels=opc-cards-reports,opc-programs,opc-pane,
 #   kind=ast,
-#   comment=The listed programs' progress and report items from the App Room Hub's published cards_by_program in RAM (or a passed cards-builder publication's projected programs): the authored Workflowy card JSON's progress and reports with zero _read_raw shortcut, zero per-core Store.reader() and zero cards.load() opens; an unavailable Hub raises HubUnavailableError (HTTP 503), never a guessed card.,
+#   comment=The listed programs' progress and home/secondary report items from the App Room Hub's published typed cards_by_program in RAM (or a passed cards-builder publication's projected programs); accepts both progress(cores) and progress(cards, cores) shapes with zero per-core Store.reader() opens and zero JSON fallback; an unavailable Hub raises HubUnavailableError (HTTP 503).,
 # ]
-def progress(cards, cores, *, snapshot=None):
+def progress(cards, cores=None, *, snapshot=None):
     """Read the listed programs' progress and report items from the published Hub cards (RAM).
 
-    ``progress`` and ``reports`` live in the authored Workflowy card JSON, which the Hub's published
-    ``cards_by_program`` already carries; the cards builder's own publication may be passed instead and answers
-    the same two fields from its projected programs. An unavailable Hub raises ``HubUnavailableError``; there is
-    no per-core Store.reader() and no cards.load() path."""
+    Accepts both ``progress(cores)`` and ``progress(cards, cores)``. ``progress`` and ``reports`` come
+    from the Hub's published typed ``cards_by_program`` in RAM (or a passed builder Snapshot); an
+    unavailable Hub raises ``HubUnavailableError``; there is zero per-core Store.reader() and zero JSON read."""
+    if cores is None:
+        cores = cards
     snap = _hub_snapshot(snapshot)
     cards_map = getattr(snap, 'cards_by_program', None)
     programs_map = getattr(snap, 'programs', None)
     lines, reports = {}, {}
-    for core in cores:
+    for core in (cores or ()):
         identity = core_of(core)
         card = cards_map.get(identity) if hasattr(cards_map, 'get') else None
         if card is not None:

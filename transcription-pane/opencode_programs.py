@@ -25,6 +25,7 @@ import urllib.parse
 import urllib.request
 from collections.abc import Mapping
 
+from claude_reader import attach_display_projection, project_opencode_waits, project_row_wake
 from universe import UniverseEvidence, session_key
 
 import session_card  # noqa: E402  (universe put scripts/ on sys.path; card/1's phase vocabulary)
@@ -331,7 +332,8 @@ def opencode_row(info, by_id, placed=None) -> dict | None:
                createdAt=_ms(times.get("created")), updatedAt=_ms(times.get("updated")), idleAt=_ms(times.get("idle")),
                outcome=_text(info.get("outcome"), 40) if isinstance(info.get("outcome"), str) else None,
                directory=_directory(info))
-    return {key: value for key, value in row.items() if value is not None}
+    cleaned = {key: value for key, value in row.items() if value is not None}
+    return attach_display_projection(cleaned)
 
 
 # @beacon[
@@ -968,6 +970,15 @@ class OpenCodeNativeObserver:
             activity = self.activity_cached[1] if self.activity_cached and not self.activity_last_error else {}
         owners = frozenset(row['id'] for row in activity.get('sessions', []) if row.get('runningShells') and
                            now - row.get('shellObservedAt', 0) <= 15)
+        waits_by_id = {}
+        for act_row in activity.get('sessions', []):
+            if not isinstance(act_row, dict) or not isinstance(act_row.get('id'), str):
+                continue
+            shells = act_row.get('runningShells') if now - act_row.get('shellObservedAt', 0) <= 15 else ()
+            calls = act_row.get('runningCalls') or ()
+            waits = act_row.get('wait') if isinstance(act_row.get('wait'), list) else project_opencode_waits(shells, calls)
+            if waits:
+                waits_by_id[act_row['id']] = waits
         with self.lock:
             if self.cached is None:
                 return self._unavailable_result(window, now)
@@ -977,8 +988,11 @@ class OpenCodeNativeObserver:
             running_cores = self._running_cores
             if result.get('status') == 'complete':
                 result['sessions'] = [
-                    {**row, 'nativeWaiting': row['id'] in owners,
-                     'waiting': row.get('phase') == 'waiting' if row.get('turn_live') is not None else None}
+                    attach_display_projection({
+                        **row, 'nativeWaiting': row['id'] in owners,
+                        'waiting': row.get('phase') == 'waiting' if row.get('turn_live') is not None else None,
+                        **({'wait': waits_by_id[row['id']]} if row['id'] in waits_by_id else {}),
+                    })
                     for row in result['sessions']
                 ]
                 evidence = opencode_evidence(result['sessions'], unknown_ids=unknown_ids)
@@ -1285,14 +1299,34 @@ class OpenCodeNativeObserver:
             else:
                 unknown_ids.update(sid for sid in wanted if sid not in views)
             projections = project_turn_truth([{'id': sid} for sid in wanted], views)
+            visible_sessions = [row for row in activity['sessions']
+                                if not (isinstance(row, dict) and row.get('id') in unknown_ids)]
+            waits_by_id: dict[str, list[dict]] = {}
+            for act_row in visible_sessions:
+                if not isinstance(act_row, dict) or not isinstance(act_row.get('id'), str):
+                    continue
+                sid = act_row['id']
+                wake = project_row_wake(views.get(sid))
+                waits = project_opencode_waits(act_row.get('runningShells') or (), act_row.get('runningCalls') or (), wake=wake)
+                if waits:
+                    act_row['wait'] = waits
+                    waits_by_id[sid] = waits
+            projected_map = {}
+            for r in projections:
+                sid = r['id']
+                entry = {key: r[key] for key in ('projected', 'phase', 'turn_live', 'settled', 'process_kept')}
+                if sid in waits_by_id:
+                    entry['wait'] = waits_by_id[sid]
+                wake = project_row_wake(views.get(sid))
+                if wake is not None:
+                    entry['wake'] = wake
+                projected_map[sid] = entry
             return {"schemaVersion": 1, "backend": "opencode", "status": "complete",
                     "observedAt": self.clock(),
                     "active": [sid for sid in ids if sid not in unknown_ids],
-                    "sessions": [row for row in activity['sessions']
-                                 if not (isinstance(row, dict) and row.get('id') in unknown_ids)],
+                    "sessions": visible_sessions,
                     "shellLocations": activity['shellLocations'],
-                    "projections": {r['id']: {key: r[key] for key in
-                        ('projected', 'phase', 'turn_live', 'settled', 'process_kept')} for r in projections}}
+                    "projections": projected_map}
         except Unavailable as error:
             return self._activity_failure(str(error))
 

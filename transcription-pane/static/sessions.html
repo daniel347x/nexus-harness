@@ -1,6 +1,7 @@
 <!doctype html>
 <html lang="en">
 <head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<script src="/app-metadata.js"></script>
 <title>Managers and stored history · Manager App</title><link rel="stylesheet" href="/sessions.css"><link rel="stylesheet" href="/read-aloud.css"><link rel="stylesheet" href="/note-editor.css"><link rel="stylesheet" href="/model-picker.css"><link rel="stylesheet" href="/v2/v2-widgets.css"></head>
 <body>
 <header><h1>Managers and stored history</h1><a href="/" target="pane-editor">Open the existing editor</a>
@@ -71,17 +72,19 @@
 <div id="view-divider" class="side-divider" role="separator" aria-orientation="vertical" tabindex="0" aria-label="View width" title="Drag (or focus and use Left/Right, Home/End) to widen or narrow View; remembered in this browser"></div>
 <div id="desktop-view" class="desktop-view" aria-label="View"><div class="pane-title">View<button type="button" data-view-back="desktop-view-frame" title="Return to the View you were reading" hidden>← Back</button></div><iframe id="desktop-view-frame" title="View: NEXUS documents" allow="fullscreen"></iframe></div>
 </main>
+<template data-opc-defer>
 <script src="/tool-record-text.js"></script><script src="/tool-preview-core.js"></script>
 <!-- 🧱 The Edit Note window's structure pass (noteStructure, Leg 15): read only as a window opens, so it may load before its own dependencies. -->
 <script src="/structure-pass.js"></script>
-<link rel="stylesheet" href="/dictation-flow.css">
+
 <script src="/dictation.js"></script>
 <script src="/dictation-flow.js"></script>
 <script src="/composer-core.js"></script>
 <script src="/composer.js"></script>
 <script src="/composer-view.js"></script>
 <script src="/page-source.js"></script>
-<link rel="stylesheet" href="/view-frame.css"><script src="/view-frame.js"></script>
+<script src="/view-frame.js"></script>
 <!-- U59 loads A4 for native long-source admission, not a live View opener. -->
 <script src="/vendor/marked.umd.js"></script><script src="/vendor/purify.min.js"></script><script src="/message-markdown.js"></script><script src="/tool-reading.js"></script><script src="/refine-defaults.js"></script><script src="/refine-core.js"></script><script src="/refine-settings.js"></script><script src="/context-service.js"></script><script src="/edit-records.js"></script><script src="/note-editor.js"></script><script src="/manager-order.js"></script><script src="/read-aloud-doc.js"></script><script src="/read-aloud.js"></script><script src="/v2/markdown.js"></script><script src="/v2/v2-marks-client.js"></script><script src="/v2/v2-programs-pane.js"></script><script src="/v2/v2-conversation-core.js"></script><script src="/v2/v2-rounds-pane.js"></script><script src="/sessions.js"></script><script src="/sessions-quota.js"></script><script src="/standing-agents.js"></script><script src="/handle-links.js"></script>
+</template>
 </body></html>

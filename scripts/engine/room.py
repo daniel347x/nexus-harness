@@ -8,6 +8,7 @@ from __future__ import annotations
 import base64
 import copy
 from contextlib import contextmanager, nullcontext
+from datetime import datetime, timezone
 from functools import wraps
 import hashlib
 import heapq
@@ -34,12 +35,18 @@ from .meta.references import _canon_ap, read_active_session_references
 from .meta.views import coverage_entry, coverage_state, format_coverage
 from .mark import MarkAddressError, MarkMigrationPendingError, MarkNotFoundError
 from .prog.boom import Boom, BoomAnswerError, BoomNotMigrated, verify_question_record
+from .prog.cards import CARD_KINDS, CardsNotMigrated, CardsStore, program_handle
+from .prog.reports import ReportsStore
+from .prog.rows import RowsStore
 from .prog.bookkeeping import (Bookkeeping, BookkeepingConflict, BookkeepingInvalid, BookkeepingNotFound,
                                normalize_outcome)
 from .seats import Seats, ResolveStatus, queue
 from .seats.address import _page_key
 from .seats.health import LATE_AFTER, STALE_AFTER
 from .seats.roles import ADDRESS_RULES, ELECT_FALLBACK
+from .seats.forks import ForkReports
+from .relay.schema import canon_ap
+from .relay.store import RelayNotMigrated, RelayStore
 from .seats.tenures import Hold, _tenure
 from .prog import ProgConflict, ProgInvalidRecord, ProgNotFound, ProgRecords
 from .store import ProgNotMigrated, StaleBuildError, Store, StoreError
@@ -82,6 +89,10 @@ ROOM_ERROR_CODES: tuple[str, ...] = (
     "invalid_argument", "not_found", "unknown_coverage", "copy_unavailable", "operation_failed",
     "mark_migration_pending", "mail_not_live", "conflict", "unauthorized", "invalid_transition",
 )
+_INTERNAL_ERROR_CODES = frozenset({
+    "prog_migration_pending", "boom_migration_pending",
+    "cards_migration_pending", "relay_migration_pending",
+})
 HOLD_REFUSAL_CODES: tuple[str, ...] = (
     "unknown_coverage", "sealed", "retired", "not_live", "unheld", "not_holder",
 )
@@ -98,8 +109,7 @@ _INTERNAL_ERROR_CODES = frozenset({
 
 
 def _query(method):
-    """Keep argument, missing-target, pre-cutover Boom, migration-pending bookkeeping and unavailable-store
-    failures in the same answer envelope."""
+    """Envelope argument, target, card and store failures; relay migration failures propagate to callers."""
     @wraps(method)
     def read(self, *args, **kwargs):
         try:
@@ -120,6 +130,12 @@ def _query(method):
                                 error=("boom_migration_pending", str(error)))
         except BoomAnswerError as error:
             return self._answer(coverage={"prog": "ok"}, error=(error.code, str(error)))
+        except CardsNotMigrated as error:
+            return self._answer(coverage={"prog": "migration_pending"},
+                                error=("cards_migration_pending", str(error)))
+        except RelayNotMigrated:
+            # Return-lane and bookkeeping callers must distinguish pre-cutover from an absent series.
+            raise
         except ProgNotMigrated as error:
             # Fail closed before the store clause: a prog answer that is not migrated is never "unknown coverage".
             return self._answer(
@@ -541,11 +557,13 @@ def _read_permanent_questions(program_uuid: str) -> list[dict]:
 #   id=engine-room@Room,
 #   slice_labels=opc-room-api,opc-engine,opc-data-questions,opc-mail,
 #   kind=ast,
-#   comment=Canonical read-only Room questions over Meta facts, seats_tenures, allocator policy, typed program records, Marks, Mail, Decisions and the Boom facade. Shared serializers preserve listing/detail projections; changes is the one paged feed. Resolve exposes canonical leg_id and reason_code, and errors use the closed H19 code registries, including program and Boom migration gates. Store.reader never migrates; restore markers degrade coverage explicitly. Holds and closes are the explicit writable commands, while narrow read questions preserve their existing envelopes and coverage.,
-
+#   comment=Canonical read-only Room questions over Meta facts, seats_tenures, allocator policy, typed program records, Marks, Mail, Decisions, Boom, fork reports, program cards, Owed, reports, bookkeeping/ledger rows and relay series. Shared serializers preserve listing/detail projections; changes is the one paged feed. Resolve exposes canonical leg_id and reason_code, errors use closed H19 code registries plus migration gates (program, Boom, cards, relay), and breaking reader floors are checked before domain SQL. Tail Packet 3 adds O(1) batched fork reports, cards/owed/reports/rows/ledger and relay readers (desk_cards preserves Desk compatibility; zero SQL JSON extraction or prose fallback). Store.reader never migrates; restore markers degrade coverage explicitly.,
 # ]
 class Room:
-    """One answer shape; queries never write, and command verbs explicitly open a writable store."""
+    """One answer shape over engine facts, including batched fork, card, report, row and relay reads.
+
+    Queries never write; migration gates fail closed and only command verbs explicitly open a writable store.
+    """
 
     def __init__(self, store: Store, *, meta: Meta | None = None, seats: Seats | None = None,
                  door=None, clock=time.time):
@@ -892,7 +910,7 @@ class Room:
     #   id=engine-room@Room.program,
     #   slice_labels=opc-room-api,opc-engine,
     #   kind=ast,
-    #   comment=Read one program's canonical ProgramView, acting Conductor holder, open legs, and optional paged sessions (index-only, cold, fresh, or History-inclusive) with explicit coverage and stale reasons; its scheduled_wait is the open typed wait from prog_records when that schema is present and migrated, and null otherwise. Always projects the bounded Conductor history Dock handle (None cleanly before migration) and, with baton=True, the full bookkeeping baton plus handoff_stuck counted from the open Conductor tenure and its indexed liveness; the baton read is strictly read-only and fails closed prog_migration_pending before cutover.,
+    #   comment=Read one canonical ProgramView with acting Conductor, optional paged sessions, coverage and typed scheduled wait. Adds mailbox, decision and migrated Owed summaries without writes; pre-cutover Owed is empty. Projects the bounded Conductor history Dock and optional bookkeeping baton with handoff_stuck; baton reads fail closed before cutover.,
     # ]
     @_query
     @_listing
@@ -957,6 +975,16 @@ class Room:
                 "SELECT id FROM dk_decisions WHERE program = ? AND state = 'applied' AND resume_owed = 1 "
                 "AND resume_paid_at IS NULL ORDER BY seq ASC", (p,))]
         data.update(open_decisions=open_decisions, resume_owed=resume_owed)
+        open_owed = []
+        if (self._has_table("prog_owed") and self._has_table("prog_owed_owners")
+                and CardsStore.is_migrated(self.store)):
+            open_owed = CardsStore.list_owed(self.store, program=p, state="open", limit=100)
+        data["owed"] = {
+            "open": len(open_owed),
+            "dan_open": sum(1 for item in open_owed if "dan" in item["owners"]),
+            "seal_only": sum(1 for item in open_owed if item["action_kind"] == "seal_only"),
+            "items": open_owed,
+        }
         # The bounded history Dock is a plain projection of the bookkeeping state: None before cutover, never a write.
         data["conductor_history_dock"] = Bookkeeping.history_dock(self.store, p)
         if baton:
@@ -3376,13 +3404,13 @@ class Room:
         })
 
     # @beacon[
-    #   id=engine-room@Room.cards,
+    #   id=engine-room@Room.desk_cards,
     #   slice_labels=opc-room-api,opc-desk-rulings,opc-engine,
     #   kind=ast,
     #   comment=Read open Desk cards exactly as Desk.open_cards() hydrates them, oldest first, 20 per page with a (written_at_ms, ruling_id) keyset and an optional program; each row gains only its bound decision_id and decider, and a store without the Desk tables answers unknown coverage with zero writes.,
     # ]
     @_query
-    def cards(self, *, program: str | None = None, limit: int = 20, cursor: str | None = None) -> dict:
+    def desk_cards(self, *, program: str | None = None, limit: int = 20, cursor: str | None = None) -> dict:
         """Open cards (to-dan/to-manager, active) as ``Desk.open_cards()`` reads them, oldest first, 20 per page."""
         from .desk.store import Desk
         _limit(limit)
@@ -3697,3 +3725,378 @@ class Room:
                     coverage={"store": "silent"}, stale=[f"missing tables: {detail}"],
                     error=("unknown_coverage", f"missing required tables: {detail}"))
             return self._answer(data=data, coverage={"store": "ok"})
+
+    # ------------------------------------------------------------------ Tail Packet 3 (batched, strictly read-only)
+
+    @_query
+    @_listing
+    def fork_report(self, fork_session: str) -> dict:
+        """One committed fork report and its programs, never a prose receipt fallback."""
+        if not isinstance(fork_session, str) or not fork_session.strip():
+            raise ValueError("fork_session must be a non-empty string")
+        report = ForkReports.get(self.store, fork_session)
+        if report is None:
+            return self._answer(error=("not_found", f"fork report not found: {fork_session}"))
+        return self._answer(data=report)
+
+    # @beacon[
+    #   id=engine-room@Room.fork_reports,
+    #   slice_labels=opc-room-api,opc-engine,opc-fork-lane,
+    #   kind=ast,
+    #   comment=Read fork reports and all reported programs in two batched SELECTs, independent of page size, with no schema admission or prose fallback.,
+    # ]
+    @_query
+    @_listing
+    def fork_reports(self, *, manager_session_num: int | None = None, program_ap: str | None = None,
+                     limit: int = 20) -> dict:
+        """Newest fork reports, with one batched child-row read rather than an N+1 reader."""
+        _limit(limit)
+        items = []
+        if self._has_table("seats_fork_reports"):
+            where, args = [], []
+            if manager_session_num is not None:
+                where.append("r.manager_session_num = ?")
+                args.append(manager_session_num)
+            if program_ap is not None:
+                where.append("r.fork_session IN (SELECT fork_session FROM seats_fork_programs WHERE program_ap = ?)")
+                args.append(canon_ap(program_ap))
+            clause = " WHERE " + " AND ".join(where) if where else ""
+            items = [dict(row) for row in self.store.read(
+                "SELECT r.* FROM seats_fork_reports r" + clause
+                + " ORDER BY r.manager_session_num DESC, r.manager_session_sub ASC, r.reported_at DESC LIMIT ?",
+                (*args, limit))]
+            by_session = {item["fork_session"]: [] for item in items}
+            if items:
+                marks = ",".join("?" for _ in items)
+                for row in self.store.read(
+                        "SELECT fork_session, seq, program_ap, disposition, note FROM seats_fork_programs "
+                        "WHERE fork_session IN (" + marks + ") ORDER BY fork_session, seq",
+                        tuple(by_session)):
+                    by_session[row["fork_session"]].append(
+                        {key: row[key] for key in ("seq", "program_ap", "disposition", "note")})
+            for item in items:
+                item["programs"] = by_session[item["fork_session"]]
+        return self._answer(data={"count": len(items), "items": items}, items=items)
+
+    @_query
+    @_listing
+    def card(self, program: str) -> dict:
+        """A migrated card with Seal, Owed owners, and its ten newest home or also_program reports."""
+        card = CardsStore.get_card(self.store, program)
+        if card is None:
+            return self._answer(error=("not_found", f"program card not found: {program}"))
+        card = CardsStore.project_card(card)
+        owed = CardsStore.list_owed(self.store, program=card["program"], limit=100)
+        reports = (ReportsStore.list_reports(self.store, home_program=card["program"], include_also=True, limit=10)
+                   if self._has_table("prog_reports") else [])
+        return self._answer(data={**card, "owed": {"items": owed}, "reports": reports})
+
+    # @beacon[
+    #   id=engine-room@Room.program_cards,
+    #   slice_labels=opc-room-api,opc-engine,opc-cards-reports,
+    #   kind=ast,
+    #   comment=Read migrated program cards with pure passive Seal projection and optional kind or batched program filters; projection adds zero SQL and explicit limits have no ceiling.,
+    # ]
+    @_query
+    @_listing
+    def program_cards(self, *, kind: str | None = None, programs: Sequence[str] | None = None,
+                      limit: int = 20) -> dict:
+        """Typed program cards with passive Seal projection, newest first, separate from Desk ruling cards."""
+        _limit(limit)
+        CardsStore.require_migrated(self.store)
+        where, args = [], []
+        if kind is not None:
+            if kind not in CARD_KINDS:
+                raise ValueError(f"kind must be one of {', '.join(CARD_KINDS)}")
+            where.append("kind = ?")
+            args.append(kind)
+        if programs is not None:
+            handles = [program_handle(program) for program in programs]
+            where.append("program IN (" + ",".join("?" for _ in handles) + ")" if handles else "0")
+            args.extend(handles)
+        clause = " WHERE " + " AND ".join(where) if where else ""
+        items = [CardsStore.project_card(row) for row in self.store.read(
+            "SELECT * FROM prog_cards" + clause + " ORDER BY updated_at DESC, program ASC LIMIT ?", (*args, limit))]
+        return self._answer(data={"count": len(items), "items": items, "kind": kind}, items=items)
+
+    # @beacon[
+    #   id=engine-room@Room.cards,
+    #   slice_labels=opc-room-api,opc-engine,opc-cards-reports,opc-desk-rulings,
+    #   kind=ast,
+    #   comment=Select migrated program cards with zero-query passive Seal projection through program_cards while retaining explicit program and cursor Desk reads; unmigrated program-only stores fail closed.,
+    # ]
+    @_query
+    @_listing
+    def cards(self, *, kind: str | None = None, program: str | None = None,
+              programs: Sequence[str] | None = None, limit: int = 20, cursor: str | None = None) -> dict:
+        """Projected program cards after cutover; the established program/cursor Desk interface remains available."""
+        _limit(limit)
+        if kind is not None or programs is not None:
+            return self.program_cards(kind=kind, programs=programs, limit=limit)
+        if cursor is not None:
+            return self.desk_cards(program=program, limit=limit, cursor=cursor)
+        if program is None and self._has_table("prog_cards") and CardsStore.is_migrated(self.store):
+            return self.program_cards(limit=limit)
+        if self._has_table("desk_rulings"):
+            return self.desk_cards(program=program, limit=limit, cursor=cursor)
+        if self._has_table("prog_cards"):
+            return self.program_cards(limit=limit)
+        return self.desk_cards(program=program, limit=limit, cursor=cursor)
+
+    @_query
+    @_listing
+    def owed(self, *, program: str | None = None, state: str | None = None, actor: str | None = None,
+             exclude_action_kinds: Sequence[str] = (), limit: int = 20) -> dict:
+        """Typed Owed items and owners, including Dan-only archival blocker selection."""
+        _limit(limit)
+        items = CardsStore.list_owed(self.store, program=program, state=state, actor=actor,
+                                     exclude_action_kinds=exclude_action_kinds, limit=limit)
+        return self._answer(data={"count": len(items), "items": items}, items=items)
+
+    # @beacon[
+    #   id=engine-room@Room.report,
+    #   slice_labels=opc-room-api,opc-engine,opc-cards-reports,opc-html-report,
+    #   kind=ast,
+    #   comment=Read one migrated report with its links and ordered brief history through fixed indexed queries on the strict reader; an absent report answers not_found.,
+    # ]
+    @_query
+    @_listing
+    def report(self, report_ap: str) -> dict:
+        """One migrated report, its links, and ordered brief history; zero writes."""
+        CardsStore.require_migrated(self.store)
+        row = ReportsStore.get_report(self.store, report_ap, include_briefs=True)
+        if row is None:
+            return self._answer(error=("not_found", f"report not found: {report_ap}"))
+        return self._answer(data=row)
+
+    @_query
+    @_listing
+    def reports(self, *, home_program: str | None = None, program: str | None = None,
+                include_also: bool = False, include_briefs: bool = False,
+                state: str | None = None, limit: int = 20) -> dict:
+        """Reports with optional also-program membership and batched links / briefs; constant SQL count."""
+        CardsStore.require_migrated(self.store)
+        _limit(limit)
+        target = home_program if home_program is not None else program
+        items = ReportsStore.list_reports(
+            self.store, home_program=target, include_also=include_also, state=state, limit=limit)
+        if items and self._has_table("prog_report_links"):
+            by_report = {item["report_ap"]: [] for item in items}
+            marks = ",".join("?" for _ in items)
+            for row in self.store.read(
+                    "SELECT report_ap, target_ap, link_kind FROM prog_report_links WHERE report_ap IN ("
+                    + marks + ") ORDER BY report_ap, link_kind, target_ap", tuple(by_report)):
+                by_report[row["report_ap"]].append(
+                    {"target_ap": row["target_ap"], "link_kind": row["link_kind"]})
+            for item in items:
+                item["links"] = by_report[item["report_ap"]]
+        if items and include_briefs:
+            by_report = {item["report_ap"]: [] for item in items}
+            marks = ",".join("?" for _ in items)
+            for row in self.store.read(
+                    "SELECT report_ap, seq, opened_at, opened_by, words_since_at, brief_text, writer_result_text "
+                    "FROM prog_report_briefs WHERE report_ap IN (" + marks +
+                    ") ORDER BY report_ap ASC, seq ASC", tuple(by_report)):
+                by_report[row["report_ap"]].append(dict(row))
+            for item in items:
+                item["briefs"] = by_report[item["report_ap"]]
+        return self._answer(data={"count": len(items), "items": items}, items=items)
+
+    @_query
+    @_listing
+    def bookkeeping_rows(self, program: str, *, row_kind: str | None = None, status: str | None = None,
+                         limit: int = 20) -> dict:
+        """A program's typed bookkeeping rows, newest first."""
+        _limit(limit)
+        canonical = canon_ap(program)
+        items = RowsStore.list_rows(self.store, canonical, row_kind=row_kind, status=status, limit=limit)
+        return self._answer(data={"program": canonical, "count": len(items), "items": items}, items=items)
+
+    @_query
+    @_listing
+    def ledger_items(self, program: str, *, status: str | None = None, item_kind: str | None = None,
+                     limit: int = 20) -> dict:
+        """A program's typed ledger items, newest first."""
+        _limit(limit)
+        canonical = canon_ap(program)
+        items = RowsStore.list_ledger_items(self.store, canonical, status=status, item_kind=item_kind, limit=limit)
+        return self._answer(data={"program": canonical, "count": len(items), "items": items}, items=items)
+
+    @_query
+    @_listing
+    def relay_series(self, *, series_ap: str | None = None, program_ap: str | None = None,
+                     state: str | None = None, limit: int = 20) -> dict:
+        """Migrated relay series, either one exact series or a newest-first filtered page."""
+        _limit(limit)
+        RelayStore.require_migrated(self.store)
+        if series_ap is not None:
+            row = RelayStore.get_series(self.store, series_ap)
+            items = [row] if row is not None else []
+        else:
+            items = RelayStore.list_series(self.store, program_ap=program_ap, state=state, limit=limit)
+        return self._answer(data={"count": len(items), "items": items}, items=items, coverage={"relay": "ok"})
+
+    # @beacon[
+    #   id=engine-room@Room.relay_status,
+    #   slice_labels=opc-room-api,opc-engine,opc-relay-series,
+    #   kind=ast,
+    #   comment=Project migrated relay outcomes, cancel and ruling state, audit status, distinct evaluated and credited heads, UTC stop identity and live proc_witness ownership without legacy JSON fallback.,
+    # ]
+    @_query
+    def relay_status(self, series_ap: str) -> dict:
+        """The relay return-lane projection, strictly from SQLite and the live process witness."""
+        RelayStore.require_migrated(self.store)
+        row = RelayStore.get_series(self.store, series_ap)
+        if row is None:
+            return self._answer(coverage={"relay": "ok"},
+                                error=("not_found", f"relay series not found: {canon_ap(series_ap)}"))
+        ended = (datetime.fromtimestamp(float(row["finished_at"]), tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+                 if row["finished_at"] is not None else None)
+        outcome = ({
+            "code": row["outcome_code"], "reason": row["outcome_reason"], "detail": row["outcome_detail"] or "",
+            **({"landing_stop": row["outcome_landing_stop"]} if row["outcome_landing_stop"] else {}),
+        } if row["outcome_reason"] is not None else None)
+        interim = ({
+            "outcome": {"code": 0, "reason": row["interim_outcome_reason"],
+                        "detail": "The clean series audit is running"},
+            "report": row["interim_report_ap"], "consumed": bool(row["interim_consumed"]),
+        } if row["interim_outcome_reason"] is not None or row["interim_report_ap"] is not None else None)
+        owner_alive = bool(row["owner_pid"] is not None and witness_matches(
+            {"pid": row["owner_pid"], "start_ticks": row["owner_start"], "boot_id": row["owner_boot_id"]},
+            current_boot_id=boot_id()) is True)
+        data = {key: row[key] for key in (
+            "program_ap", "state", "stop_reason", "worktree_path", "scratch_path", "branch", "base_sha", "head_sha",
+            "report_ap", "report_error", "started_at", "updated_at", "finished_at", "cancel_requested", "ruling_ap",
+            "audit_status", "credited_head_sha",
+            "owner_pid", "owner_start", "owner_boot_id", "version")}
+        data.update(series=row["series_ap"], ended=ended,
+                    stop_generation=ended if ended is not None else f"v{row['version']}",
+                    outcome=outcome, interim_return=interim, owner_alive=owner_alive,
+                    cancel_requested=bool(row["cancel_requested"]))
+        return self._answer(data=data, coverage={"relay": "ok"})
+
+    @_query
+    def relay_legs(self, series_ap: str) -> dict:
+        """All legs of a migrated series, with owned sessions decoded in Python."""
+        canonical = canon_ap(series_ap)
+        RelayStore.require_migrated(self.store)
+        items = RelayStore.list_legs(self.store, canonical)
+        for item in items:
+            item["own_sessions"] = json.loads(item["own_sessions_json"] or "[]")
+        return self._answer(data={"series": canonical, "count": len(items), "items": items}, items=items,
+                            coverage={"relay": "ok"})
+
+    @_query
+    def relay_audit(self, series_ap: str) -> dict:
+        """All audits of a migrated series, in their stored order."""
+        canonical = canon_ap(series_ap)
+        RelayStore.require_migrated(self.store)
+        items = RelayStore.list_audits(self.store, canonical)
+        return self._answer(data={"series": canonical, "count": len(items), "items": items}, items=items,
+                            coverage={"relay": "ok"})
+
+    # @beacon[
+    #   id=engine-room@Room.relay_roots,
+    #   slice_labels=opc-room-api,opc-engine,opc-relay-series,
+    #   kind=ast,
+    #   comment=Require the relay migration gate before resolving session roots with an indexed join or one fallback whole-column session scan; nullable scratch and ambiguous or missing matches remain explicit.,
+    # ]
+    @_query
+    def relay_roots(self, session_id: str) -> dict:
+        """Gate migration, then one indexed session lookup or one fallback whole-column owned-session scan."""
+        RelayStore.require_migrated(self.store)
+        sid = str(session_id or "").strip()
+        if not sid:
+            raise ValueError("session_id must be a non-empty string")
+        matches = self.store.read(
+            "SELECT DISTINCT s.series_ap, s.worktree_path, s.scratch_path "
+            "FROM relay_legs l JOIN relay_series s ON s.series_ap = l.series_ap WHERE l.session_id = ?", (sid,))
+        if not matches:
+            by_series = {}
+            for row in self.store.read(
+                    "SELECT l.series_ap, l.own_sessions_json, s.worktree_path, s.scratch_path "
+                    "FROM relay_legs l JOIN relay_series s ON s.series_ap = l.series_ap"):
+                sessions = json.loads(row["own_sessions_json"] or "[]")
+                if sid in sessions:
+                    by_series[row["series_ap"]] = row
+            matches = list(by_series.values())
+        if len(matches) == 1:
+            row = matches[0]
+            data = {"found": True, "series_ap": row["series_ap"],
+                    "worktree": row["worktree_path"], "scratch": row["scratch_path"]}
+        else:
+            data = {"found": False, "reason": "ambiguous" if matches else "not_found"}
+        return self._answer(data=data, coverage={"relay": "ok"})
+
+    @_query
+    def relay_pieces(self, series_ap: str) -> dict:
+        """All typed plan rows, including retired pieces, in one ordered query."""
+        RelayStore.require_migrated(self.store)
+        canonical = canon_ap(series_ap)
+        items = RelayStore.list_pieces(self.store, canonical)
+        return self._answer(data={"series": canonical, "count": len(items), "items": items},
+                            items=items, coverage={"relay": "ok"})
+
+    @_query
+    def relay_standing_lines(self, series_ap: str) -> dict:
+        """Standing policy lines in stored ordinal order."""
+        RelayStore.require_migrated(self.store)
+        canonical = canon_ap(series_ap)
+        items = RelayStore.list_standing_lines(self.store, canonical)
+        return self._answer(data={"series": canonical, "count": len(items), "items": items},
+                            items=items, coverage={"relay": "ok"})
+
+    @_query
+    def relay_handups(self, series_ap: str, *, leg_num: int | None = None) -> dict:
+        """Structured hand-ups and attached references, read in two batched queries."""
+        RelayStore.require_migrated(self.store)
+        canonical = canon_ap(series_ap)
+        items = RelayStore.list_handups(self.store, canonical, leg_num=leg_num)
+        return self._answer(data={"series": canonical, "count": len(items), "items": items},
+                            items=items, coverage={"relay": "ok"})
+
+    @_query
+    def relay_evaluations(self, series_ap: str, *, leg_num: int | None = None) -> dict:
+        """Compact typed evaluation metadata and immutable publication locators."""
+        RelayStore.require_migrated(self.store)
+        canonical = canon_ap(series_ap)
+        items = RelayStore.list_evaluations(self.store, canonical, leg_num=leg_num)
+        return self._answer(data={"series": canonical, "count": len(items), "items": items},
+                            items=items, coverage={"relay": "ok"})
+
+    @_query
+    def relay_piece_checks(self, series_ap: str, *, piece_id: str | None = None, leg_num: int | None = None) -> dict:
+        """Delegated phase and filtered checks, always two batched queries."""
+        RelayStore.require_migrated(self.store)
+        canonical = canon_ap(series_ap)
+        phase = RelayStore.get_piece_check_phase(self.store, canonical)
+        items = RelayStore.list_piece_checks(self.store, canonical, piece_id=piece_id, leg_num=leg_num)
+        return self._answer(data={"series": canonical, "phase": phase, "count": len(items), "items": items},
+                            items=items, coverage={"relay": "ok"})
+
+    @_query
+    def relay_test_runs(self, series_ap: str, *, leg_num: int | None = None, scope_kind: str | None = None,
+                        limit: int = 20) -> dict:
+        """Recent structured test runs, filtered by leg and scope in one query."""
+        RelayStore.require_migrated(self.store)
+        _limit(limit)
+        canonical = canon_ap(series_ap)
+        items = RelayStore.list_test_runs(self.store, canonical, leg_num=leg_num, scope_kind=scope_kind, limit=limit)
+        return self._answer(data={"series": canonical, "count": len(items), "items": items},
+                            items=items, coverage={"relay": "ok"})
+
+    # @beacon[
+    #   id=engine-room@Room.relay_snapshot,
+    #   slice_labels=opc-room-api,opc-engine,opc-relay-series,
+    #   kind=ast,
+    #   comment=Read the complete normalized relay graph through one consistent fixed-query snapshot with an optional 1-CTE lump chain; migration is mandatory and retired pieces remain visible.,
+    # ]
+    @_query
+    def relay_snapshot(self, series_ap: str, *, include_lumped: bool = False) -> dict:
+        """One authoritative typed domain graph; active-plan filtering belongs to the caller."""
+        RelayStore.require_migrated(self.store)
+        data = RelayStore.load_series_snapshot(self.store, series_ap, include_lumped=include_lumped)
+        if data["series"] is None:
+            return self._answer(coverage={"relay": "ok"},
+                                error=("not_found", f"relay series not found: {canon_ap(series_ap)}"))
+        return self._answer(data=data, coverage={"relay": "ok"})

@@ -555,15 +555,45 @@ def lane3_provider(switchboard):
     return getattr(module, class_name)(switchboard)
 
 
-def _series_state(series: str) -> dict:
-    """The relay series' own state (the child and pass read it through the one store owner)."""
-    from oc_relay import SeriesStore
-    return SeriesStore(series).read()
+def _series_state(series: str, *, store: Store | None = None) -> dict:
+    """The relay series' own typed state (contract §4.3): Room's relay projection over the caller's store — the
+    child and the pass read it through the one store owner, never a series JSON file, a duplicate SQL reader or an
+    ``oc_relay`` import. ``LookupError`` when the series does not exist; ``RuntimeError`` while the relay records
+    are not migrated, so the pass records "nothing decided" and routes nothing."""
+    import importlib
+    room = importlib.import_module("engine.room")    # the §9 seam: this package imports no engine.room itself
+    try:
+        if store is not None:
+            answer = room.Room.over(store).relay_status(series)
+        else:
+            with Store.reader() as reader:
+                answer = room.Room.over(reader).relay_status(series)
+    except room.RelayNotMigrated as error:
+        raise RuntimeError(f"the relay records are not migrated yet: {error}") from error
+    failure = answer.get("error") or {}
+    if failure.get("code") == "not_found":
+        raise LookupError(failure.get("message") or f"relay series not found: {series}")
+    if failure:
+        raise RuntimeError(f"{series}'s state could not be read ({failure.get('code')}: {failure.get('message')})")
+    data = answer.get("data")
+    if not isinstance(data, dict):
+        raise RuntimeError(f"{series}'s state projected nothing")
+    return data
 
 
 def _series_owner_alive(state) -> bool:
-    from oc_relay import owner_alive
-    return bool(owner_alive(state))
+    """Whether the series' recorded owner is that same live process (contract §4.3): Room's projected
+    ``owner_alive`` when the state carries it, else the raw owner triple through the one ``proc_witness`` reading.
+    A record with no boot id never claims a live owner."""
+    if not isinstance(state, dict):
+        return False
+    if "owner_alive" in state:
+        return bool(state["owner_alive"])
+    pid, start, boot = state.get("owner_pid"), state.get("owner_start"), state.get("owner_boot_id")
+    if pid is None or not boot:
+        return False
+    from proc_witness import witness_matches
+    return witness_matches({"pid": pid, "start_ticks": start, "boot_id": boot}) is True
 
 
 def _policy_map(program: str):
@@ -1456,7 +1486,8 @@ class ReturnLanes:
     def step(self, now: float, events: list[dict], world: dict | None = None) -> dict:
         """The pass's returns part (contract §6.11): retained claims and notices dispatch their original action's
         settlement through the existing owner, without a new key, timer, queue or native read. A relay
-        target's SeriesStore is read here (never ``relay wait`` in the keeper): an active check or repair is running
+        target's typed state is read here through Room's relay projection over the pass's own store (never
+        ``relay wait`` in the keeper): an active check or repair is running
         work, not a return; only its exposed stop or finished series is the external return; a dead owner's recovery
         routes to its Conductor, never ``relay start`` again. Held notices rest while the switch is off or the
         indexed current recipient is unavailable, instead of respawning a child on every pass."""
@@ -1507,6 +1538,12 @@ class ReturnLanes:
         return [return_actions.settle(self.store, row["key"], now=now, alive=self.sb.world.get("alive"),
                                       spawner=self.sb.world.get("spawn_action"))]
 
+    # @beacon[
+    #   id=engine-sb@return_relay,
+    #   slice_labels=opc-engine,opc-relay-series,
+    #   kind=ast,
+    #   comment=One relay target's typed observation (contracts YTGG90 §6.11, MBG56M §4.3): the series state arrives from Room's relay_status over the pass's own Store (an injected series_state seam keeps its one-argument interface), never a series JSON file; a terminal (outcome, ended) routes once, running, checking or repair work decides nothing, and a dead owner's recovery routes once per stop generation to its Conductor, never a relay start.,
+    # ]
     def _relay(self, w: dict, series: str, now: float, world: dict) -> list[str]:
         """One relay target's observation (contract §6.11): the series' own state decides — an exposed stop or a
         finished series is the external return, once; running work (a check or a repair among them) is not a return;
@@ -1525,7 +1562,8 @@ class ReturnLanes:
             if not arm_keys:
                 return []                     # an owned one-shot wait is not a subscription to future relay stops
         try:
-            state = (world.get("series_state") or _series_state)(series)
+            seam = world.get("series_state")
+            state = seam(series) if seam else _series_state(series, store=self.store)
             alive = (world.get("series_owner_alive") or _series_owner_alive)(state)
         except Exception as error:  # noqa: BLE001 — an unreadable state decides nothing
             return [f"{program}: {series}'s state could not be read ({type(error).__name__}: "
@@ -2109,7 +2147,7 @@ def _snapshot(sb, w: dict, *, now: float) -> dict:
     success. The claim's own completion witness rides in ``identity`` (the stable return id is read from U1's
     existing owners against it, never re-derived): Claude's ``record.last_input_uuid`` and ``result.cursor``,
     Antigravity's ``record.last_input_uuid``, ``generation`` and ``last_rpc_cursor``, an OpenCode closing idle
-    marker's id with the newest user message before it; a relay retains the SeriesStore terminal series, outcome and
+    marker's id with the newest user message before it; a relay retains the terminal series, outcome and
     ended witness already claimed by its observer. The extraction keys stay P2's."""
     session = ((w.get("return_target") or {}).get("session")) or w.get("target")
     turn = _turn_end(str(session)) if session and not str(session).startswith("[ap:") else None

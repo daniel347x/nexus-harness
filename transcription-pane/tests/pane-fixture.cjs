@@ -14,6 +14,16 @@ const contextService = (() => {
 })();
 const ocManager = fs.readFileSync(path.join(__dirname, '../static/opencode-manager.js'), 'utf8');
 const browserStorage = fs.readFileSync(path.join(__dirname, '../static/browser-storage.js'), 'utf8');
+// The page's one metadata authority (static/app-metadata.js in a browser) for these VMs: the shared fixture's
+// real payload (tests/_app_metadata_fixture.cjs builds it from transcription-pane/app_metadata.py, once per
+// process) exposed through the same get()/ready() seam the page loader and the acceptance tests provide. No
+// descriptor list is mirrored here. Built on first read only, so a VM test that never touches storage diagnostics
+// pays nothing.
+let appMetadataSeam = null;
+function appMetadata() {
+  if (!appMetadataSeam) appMetadataSeam = require('./_app_metadata_fixture.cjs').metadataApi();
+  return appMetadataSeam;
+}
 const contentText = content => typeof content === 'string' ? content : content.map(block => block.text).join('');
 const sseFrame = e => `event: ${e.type}\ndata: ${JSON.stringify(e)}\n\n`;
 function messageEvents(response) {
@@ -120,6 +130,9 @@ function pane({ provider = 'anthropic', response, clipboardFails = false, storag
     },
   };
   ctx.window = ctx;
+  // static/app-metadata.js supplies this in the browser; lazily, so a VM test that never reads storage diagnostics
+  // does not build the metadata payload. The shared fixture's get()/ready() seam reads the real registries.
+  Object.defineProperty(ctx, 'opcAppMetadata', {enumerable: true, configurable: true, get: appMetadata});
   vm.createContext(ctx);
   const models = JSON.parse(fs.readFileSync(path.join(__dirname, '../../config/models.json'), 'utf8'));
   // Inherit a ready same-origin descriptor so this offline page has no boot fetch or timer.

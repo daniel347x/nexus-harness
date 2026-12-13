@@ -185,10 +185,22 @@ its position in `.git/nexus-export/state.json`, so the next tick does not render
 repeats cleanly: files are written beside and renamed, a failed program's staging is dropped, and the cursor never
 passes a change that is not committed.
 
-An HTML report's landing commits its folder at once (`Exporter.commit_artifact`, under the repository's lock): one
-commit, `‹AP› · HTML report · ‹name›`, with the current `Journal-Through:` carried forward unchanged. For a live program
-it only brings the commit forward; for a report on a page in no program, or on a program gone from Workflowy, it is the
-only commit.
+An HTML report's landing is two commits of different kinds, in this order. First the **durable
+artifact request**: `oc.sh html land` submits one `MemoryWriter` `artifact` request (the folder, the
+title, and `lead.json`'s bytes or its removal) and drains it only under `writer.lock` through
+`Repo.foreground()`. That request writes `lead.json` and commits the folder (`Exporter.commit_artifact`)
+— one commit, `‹AP› · HTML report · ‹name›`, with the current `Journal-Through:` carried forward
+unchanged, idempotent by its `Request` trailer — or it stays queued: a `Queued` wait expires as exit
+**4**, the request stands for the next drain, and nothing landed in the engine. For a live program
+it only brings the commit forward; for a report on a page in no program, or on a program gone from
+Workflowy, it is the only commit.
+
+Second the **typed landing**: one CAS transaction in `prog_reports` (with `prog_report_links`)
+records the artifact path, its SHA-256, the landing provenance, any new title and the report's
+links — the authoritative report record, which the page, the card and the `For the human` lines
+are then projected from one way. A queued artifact is not a landed report; a committed metadata
+row is not a Git commit. A later run repairs whichever of the two is missing without repeating the
+one that already happened.
 
 The committer adds exact paths and never asks Git for a status: the working tree on E: is never walked.
 

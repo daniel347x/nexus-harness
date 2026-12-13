@@ -1,17 +1,9 @@
-"""The shared v1 program-card contract (CLI and pane; no runtime/liveness reads).
+"""Shared program-card writers and display projections over the one typed engine.
 
-Workflowy owns the text and ``program-cards/CORE.json`` is only its rebuildable
-cache. ProgramCards.write is the text-writing door's plumbing and sync heals that
-cache. The local record lives in the engine's ``prog_records`` (W4-B, one
-recoverable SQLite store): resume's stamp (resumed_at, and how it came:
-resumed_how), the Stop, the typed waits (a Docket decision or one scheduled event)
-and the typed milestones, read and written through ProgRecords and merged into
-load/all so deleting the JSON cache loses none of them. An unmigrated store fails
-closed (ProgNotMigrated) instead of answering from JSON. The card rule (group)
-groups a program by its card, its lifecycle and its pause, each Program Core's
-reading; pauses() is the callers' one read of the pause.
-All times in JSON are epoch seconds; note stamps are Eastern, to the minute.
-See docs/program-cards.md for the locked wire contract and consumer recipe.
+CardsStore owns Card and Owed facts. Room supplies every read; Workflowy notes
+and compatibility JSON are one-way mirrors, never recovery authorities.
+ProgRecords retains sole ownership of resume, Stop, waits and milestones.
+The pure historical note parser remains available to the one-time importer.
 """
 from __future__ import annotations
 
@@ -35,6 +27,10 @@ from zoneinfo import ZoneInfo
 
 import oc_history_settings
 import mark_files
+from actors_vocab import format_owed_prefix, normalize_owed_owners
+
+_UNSET = object()
+_ALL_ROWS = 2**63 - 1
 
 
 SCHEMA_VERSION = 1
@@ -136,15 +132,158 @@ def _done_progress(text):
     return '100% · done' + (f' — {summary}' if summary and summary != '…' else '')
 
 
-def _owed(value):
-    """Accept CLI repeatable strings or note-style lines; []/none means none."""
-    lines = value.splitlines() if isinstance(value, str) else list(value)
-    items = [re.sub(r'^\s*-\s*', '', line).strip() for line in lines if line.strip()]
-    if len(items) == 1 and items[0].lower() == 'none':
+def structured_owed(value, *, warn=_warn):
+    """Validate explicit Owed records without deriving actors or actions from prose."""
+    from engine.prog.cards import OWED_ACTION_KINDS, OWED_STATES, OWED_URGENCIES
+    if _clears(value):
         return []
-    if any(not re.match(r'^(Dan|Manager):\s*\S', item) for item in items):
-        raise ValueError('Owed is none, or items starting Dan: or Manager:')
+    if not isinstance(value, (list, tuple)):
+        raise ValueError('Owed needs structured records, or none to clear it')
+    items, seen = [], set()
+    for raw in value:
+        if not isinstance(raw, dict):
+            raise ValueError('Owed needs structured records, not Dan: or Manager: strings')
+        item = deepcopy(raw)
+        for field in ('owed_id', 'text'):
+            if not isinstance(item.get(field), str) or not item[field].strip():
+                raise ValueError(f'Owed {field} needs non-empty text')
+            item[field] = item[field].strip()
+        if item['owed_id'] in seen:
+            raise ValueError(f'duplicate Owed id: {item["owed_id"]}')
+        seen.add(item['owed_id'])
+        item['owners'] = list(normalize_owed_owners(item.get('owners')))
+        for field, allowed, default in (('action_kind', OWED_ACTION_KINDS, 'action'),
+                                        ('state', OWED_STATES, 'open'),
+                                        ('urgency', OWED_URGENCIES, 'batch')):
+            item.setdefault(field, default)
+            if item[field] not in allowed:
+                raise ValueError(f'Owed {field} must be one of {", ".join(allowed)}')
+        if item.get('source_ref') is not None and (
+                not isinstance(item['source_ref'], str) or not item['source_ref'].strip()):
+            raise ValueError('Owed source_ref needs non-empty text or null')
+        if 'version' in item and (type(item['version']) is not int or item['version'] < 1):
+            raise ValueError('Owed version must be a positive integer')
+        items.append(item)
+    _text('\n'.join(owed_line(i) for i in items) or 'none', 'Owed', warn)
     return items
+
+
+def owed_line(item):
+    """One-way owner labels; historical parser output is rendered, never interpreted."""
+    if isinstance(item, dict):
+        return f'{format_owed_prefix(item["owners"])}: {item["text"]}'
+    return str(item)
+
+
+def dan_owed(owed):
+    """Open typed items containing Dan, including joint ownership."""
+    items = owed.get('items') if isinstance(owed, dict) else owed
+    return [i for i in items or () if isinstance(i, dict)
+            and i.get('state') == 'open' and 'dan' in (i.get('owners') or ())]
+
+
+def room_data(answer, *, missing=False):
+    """Unwrap Room without turning migration or read failure into an empty answer."""
+    from engine.prog.cards import CardsNotMigrated
+    from engine.store import ProgNotMigrated
+    error = (answer or {}).get('error') or {}
+    code = error.get('code')
+    message = error.get('message') or 'Room card read failed'
+    if code == 'cards_migration_pending':
+        raise CardsNotMigrated(message)
+    if code == 'prog_migration_pending':
+        raise ProgNotMigrated(message)
+    if code == 'not_found' and missing:
+        return None
+    if code or not isinstance(answer, dict) or not answer.get('ok'):
+        raise RuntimeError(message)
+    return answer.get('data') or {}
+
+
+def room_items(answer):
+    data = room_data(answer)
+    return answer.get('items') if answer.get('items') is not None else data.get('items', [])
+
+
+def index_reports(items):
+    """Index one report batch by home and also_program links, once per program and report AP."""
+    indexed, seen = {}, set()
+    for item in items:
+        programs = {item['home_program']} if item.get('home_program') is not None else set()
+        programs.update(link['target_ap'] for link in item.get('links') or ()
+                        if link.get('link_kind') == 'also_program')
+        for program in programs:
+            key = (program, item['report_ap'])
+            if key not in seen:
+                indexed.setdefault(program, []).append(item)
+                seen.add(key)
+    return indexed
+
+
+# @beacon[
+#   id=program-cards@typed_card,
+#   slice_labels=opc-cards-reports,opc-basic,opc-pane,
+#   kind=ast,
+#   comment=Project flat Room Cards and typed Owed and reports without hydration; preserve IDs versions provenance and creation order while a reused writing report displays its latest typed brief opening clock.,
+# ]
+def typed_card(row, *, owed=None, reports=None):
+    """Preserve flat facts and ten report lines, keeping creation and latest opening clocks distinct."""
+    if row is None:
+        return None
+    card = deepcopy(row)
+    core = core_of(card['program'])
+    card.update(schemaVersion=SCHEMA_VERSION, core=core, root=card['program'],
+                card=card.get('card_ap'), title=card.get('title'),
+                written_at=card.get('updated_at'), source='room',
+                state_seen=None, workflowy_modified=None)
+    for key in ('purpose', 'progress', 'result'):
+        card[key] = None
+        if row.get(f'{key}_text') is not None:
+            card[key] = {field: row.get(f'{key}_{field}') for field in ('text', 'at', 'by')}
+    if card['purpose'] is not None:
+        card['purpose'].update(rev=row.get('purpose_rev') or 1, why=row.get('purpose_why'))
+    if card['result'] is not None:
+        card['result'].update(state=row.get('result_state'), report_ap=row.get('result_report_ap'),
+                              no_report_reason=row.get('result_no_report_reason'))
+    if 'seal_request' not in card:
+        card['seal_request'] = ({'why': row['seal_request_why'], 'at': row.get('seal_request_at'),
+                                 'by': row.get('seal_request_by')} if row.get('seal_request_why') else None)
+    owed = (row.get('owed') or {}).get('items', []) if owed is None else owed
+    card['owed'] = {'items': deepcopy(owed), 'at': max(
+        (i.get('updated_at') or 0 for i in owed), default=row.get('updated_at')), 'by': None}
+    reports = (row.get('reports') or []) if reports is None else reports
+    report_items = []
+    for report in reports:
+        if 'report_ap' not in report:
+            raise ValueError('reports must come from typed Room report rows')
+        ident = core_of(report['report_ap'])
+        item = {**deepcopy(report), 'id': ident, 'name': report['title']}
+        if report.get('state') == 'landed':
+            import phone_links_server
+            item['address'] = phone_links_server.address(ident)
+        else:
+            latest = max(report.get('briefs') or (), key=lambda b: b['seq'], default={})
+            opened_at = latest.get('opened_at') or report['created_at']
+            item['since'] = datetime.fromtimestamp(opened_at, EASTERN).strftime('%H:%M')
+        report_items.append(item)
+    report_items.sort(key=lambda i: (i['created_at'], i['id']), reverse=True)
+    visible = report_items[:REPORT_LINES]
+    if len(report_items) > REPORT_LINES:
+        visible.append({'earlier': len(report_items) - REPORT_LINES})
+    card['reports'] = ({'items': visible, 'at': max(
+        max(i.get('updated_at') or i.get('landed_at') or i['created_at'],
+            max((b['opened_at'] for b in i.get('briefs') or ()), default=i['created_at']))
+        for i in report_items),
+                        'by': 'oc.sh html'} if report_items else None)
+    if card['result'] is not None:
+        reference = row.get('result_report_ap')
+        if reference:
+            item = next((i for i in report_items if i['report_ap'] == reference), None)
+            if item is not None:
+                card['result']['text'] += '\n\n' + _report_result_line({'items': [item]}, reference)
+        elif row.get('result_no_report_reason'):
+            card['result']['text'] += '\n\nHTML report: none — ' + row['result_no_report_reason']
+    return card
 
 
 def report_line(item: dict) -> str:
@@ -275,7 +414,7 @@ def _report_refusal(reports):
 
 # @beacon[
 #   id=program-cards@parse_note,
-#   slice_labels=opc-basic,opc-pane,
+#   slice_labels=opc-basic,opc-pane,opc-cards-reports,
 #   kind=ast,
 #   comment=Parse stamped Purpose/Progress/Result/Seal/Reports/Owed without hand-edit length gates; exclude the footer wherever it occurs, accept Done/Halted/Running case variants, retain revision reasons and allow the door to repair a supplied part with damaged stamp syntax. The Seal part (stamped · requested) is the typed seal request, {why, at, by} under seal_request (R8). Reports lines become items: {id, name, address} or {id, name, since} for the door's lines, {earlier: N} for the counting line, {text} for any other (a hand edit, kept as written).,
 # ]
@@ -334,18 +473,18 @@ def parse_note(note: str, *, replacing=()) -> dict:
 
 # @beacon[
 #   id=program-cards@render_note,
-#   slice_labels=opc-basic,opc-pane,
+#   slice_labels=opc-basic,opc-pane,opc-cards-reports,
 #   kind=ast,
-#   comment=Render the locked short card note in Purpose/Progress/Result/Seal/Reports/Owed order with Eastern minute stamps and its one closing line; absent parts remain absent, so a card with no Seal or Reports part renders exactly as before. The Seal part is stamped · requested above its why; Reports items render through report_line.,
+#   comment=Render the one-way short Card mirror with Eastern stamps and the passive Seal part; typed Owed owners become display labels only and report facts render through report_line.,
 # ]
 def render_note(parts: dict) -> str:
-    """Render only the card's parts, not local projection/state fields."""
+    """Render display parts only; typed owner labels are never read back as authority."""
     blocks = []
     for key in PARTS:
         part = parts.get(key)
         if part is None:
             continue
-        heading = f'**{TITLES[key]}** · {_stamp(part["at"])} · {part["by"]}'
+        heading = f'**{TITLES[key]}** · {_stamp(part["at"] or parts.get("updated_at") or 0)} · {part["by"] or "oc.sh card"}'
         if key == 'purpose' and part.get('rev', 1) > 1:
             heading += f' · rev {part["rev"]} · {part.get("why") or "revised"}'
         elif key == 'result':
@@ -356,7 +495,8 @@ def render_note(parts: dict) -> str:
             lines = '\n'.join(f'- {report_line(item)}' for item in part['items'])
             blocks.append(f'{heading}\n\n{lines}' if lines else heading)
             continue
-        text = (('\n'.join(f'- {item}' for item in part['items']) or 'none') if key == 'owed' else
+        text = (('\n'.join(f'- {owed_line(item)}' for item in part['items']
+                          if not isinstance(item, dict) or item.get('state') == 'open') or 'none') if key == 'owed' else
                 part['why'] if key == 'seal_request' else part['text'])
         blocks.append(f'{heading}\n\n{text}')
     return '\n\n'.join([*blocks, FOOTER])
@@ -364,14 +504,14 @@ def render_note(parts: dict) -> str:
 
 # @beacon[
 #   id=program-cards@replace_parts,
-#   slice_labels=opc-basic,opc-pane,opc-html-report,
+#   slice_labels=opc-basic,opc-pane,opc-html-report,opc-cards-reports,
 #   kind=ast,
-#   comment=Replace supplied card parts with the existing done Progress fallback and writer limits. seal_request writes the typed Seal part (the program's request that the Manager seal it, one line, R8), 'none' withdraws it; never an Owed line. The HTML door's report_add retains ten newest report creations with optional exact creation metadata, preserves undated legacy lines and hand edits, and counts earlier reports. Landing still clears the Result's being-written mark without changing its stamp; report/no_report and the done rule keep their existing ownership.,
+#   comment=Replace supplied typed display parts with existing length and done-report policies; structured Owed preserves owner IDs and versions, omission preserves obligations, explicit none clears, and a passive Seal request remains separate from the operational Seal Queue.,
 # ]
 def replace_parts(parts: dict, *, by: str, at: float, purpose=None, progress=None, result=None,
                   owed=None, state=None, state_seen=None, why='revised', warn=_warn,
                   report_add=None, report=None, no_report=None, seal_request=None) -> dict:
-    """Pure edit. None means omitted; owed='none' or [] explicitly clears Owed.
+    """Pure typed edit. None or _UNSET means omitted; owed='none' or [] explicitly clears Owed.
     seal_request='‹why›' writes the Seal part {why, at, by}, the program's typed
     request that the Manager seal it (R8: never an Owed line; a seal fulfils it by
     derivation, so nothing is written at or after the seal); 'none' withdraws it.
@@ -390,6 +530,7 @@ def replace_parts(parts: dict, *, by: str, at: float, purpose=None, progress=Non
     report's line; the length limits count the caller's own text. While
     DONE_NEEDS_REPORT, a done Result with neither is refused.
     """
+    owed = None if owed is _UNSET else owed
     updated = deepcopy(parts)
     if not isinstance(by, str) or not by.strip() or '\n' in by:
         raise ValueError('writer must be one non-empty line')
@@ -425,12 +566,12 @@ def replace_parts(parts: dict, *, by: str, at: float, purpose=None, progress=Non
         if owed is None:
             question = (state_seen or {}).get('question')
             if state == 'halted' and question:
-                owed = [f'Dan: answer — {question}']
+                owed = [{'owed_id': 'halt-question', 'action_kind': 'decision',
+                         'text': f'answer — {question}', 'state': 'open', 'owners': ['dan'], 'urgency': 'batch'}]
             elif updated.get('owed') is None:
                 owed = []
     if owed is not None:
-        items = _owed(owed)
-        _text('\n'.join(items) or 'none', 'Owed', warn)
+        items = structured_owed(owed, warn=warn)
         updated['owed'] = {'items': items, 'at': at, 'by': by}
     if seal_request is not None:
         updated['seal_request'] = None if _clears(seal_request) else {
@@ -572,12 +713,12 @@ def pauses(cores=None, *, meta=None, snapshot=None, now=None) -> dict:
 
 # @beacon[
 #   id=program-cards@surface_group,
-#   slice_labels=opc-basic,opc-pane,opc-programs,
+#   slice_labels=opc-basic,opc-pane,opc-programs,opc-cards-reports,
 #   kind=ast,
-#   comment=One string action-group projection for Room status and card obligations: idle unfulfilled seal requests need attention while scheduled and bare waiting remain running; paused and unjudged stay distinct from forgettable.,
+#   comment=One string action-group projection for Room status and typed Dan-owned open Owed obligations: idle unfulfilled seal requests need attention while scheduled and bare waiting remain running; Manager-only or closed Owed rows do not trigger attention, and paused and unjudged stay distinct from forgettable.,
 # ]
 def surface_group(status, *, card=None, owed=None, unjudged=False, lifecycle=None, scheduled_wait=None) -> str:
-    """Project a canonical status, preserving obligations and unknown judgment."""
+    """Project canonical status with Dan-owned open obligations and unknown judgment."""
     if isinstance(status, dict):
         lifecycle = status.get("lifecycle") if lifecycle is None else lifecycle
         scheduled_wait = status.get("scheduled_wait") if scheduled_wait is None else scheduled_wait
@@ -587,8 +728,7 @@ def surface_group(status, *, card=None, owed=None, unjudged=False, lifecycle=Non
     if status == "paused":
         return "paused"
     owed = (card or {}).get("owed") if owed is None else owed
-    if status in ("needs_you", "needs-you", "halted", "attention") or (
-            owed.get("items") if isinstance(owed, dict) else owed):
+    if status in ("needs_you", "needs-you", "halted", "attention") or dan_owed(owed):
         return "needs_you"
     if unjudged or status in (None, "UNKNOWN", "unknown", "unjudged"):
         return "unjudged"
@@ -604,9 +744,9 @@ def surface_group(status, *, card=None, owed=None, unjudged=False, lifecycle=Non
 
 # @beacon[
 #   id=program-cards@group,
-#   slice_labels=opc-basic,opc-pane,
+#   slice_labels=opc-basic,opc-pane,opc-cards-reports,
 #   kind=ast,
-#   comment=The sole five-group card rule over canonical lifecycle, pause and current Result. An idle unfulfilled seal request without a current Result needs attention before the quiet fallback, respecting Owed and Keep; genuinely live turns do not take that branch. Terminal done with nothing owed stays forgettable even while its seal request waits.,
+#   comment=The sole five-group card rule over canonical lifecycle, pause and current Result. Only open typed Owed rows containing Dan trigger Needs you; an idle unfulfilled seal request without a current Result needs attention before the quiet fallback (respecting Dan-owned Owed and Keep) while terminal done with nothing Dan-owed stays forgettable even while its passive Seal request waits.,
 # ]
 def group(card, *, live, quiet_since, sealed, mark, pause=None) -> tuple[str, str]:
     """Return (stable group key, reason); quiet_since is epoch seconds or None.
@@ -661,7 +801,7 @@ def group(card, *, live, quiet_since, sealed, mark, pause=None) -> tuple[str, st
     superseded = bool(result) and now is None
     asked = life.get('seal_requested')
     if not sealed and live is not True and now is None and isinstance(asked, dict) and not asked.get('fulfilled'):
-        if (card.get('owed') or {}).get('items'):
+        if dan_owed(card.get('owed')):
             return 'needs_you', 'owed'
         if mark == 'keep':
             return 'needs_you', 'kept'
@@ -674,11 +814,11 @@ def group(card, *, live, quiet_since, sealed, mark, pause=None) -> tuple[str, st
         question = seen.get('question') if seen.get('value') == 'halted' else None
         return 'needs_you', f'halted · {question}' if question else 'halted'
     owed = card.get('owed')
-    if owed and owed.get('items'):
+    if dan_owed(owed):
         return 'needs_you', 'owed'
     if mark == 'keep':
         return 'needs_you', 'kept'
-    if now == 'done' and owed is not None and not owed.get('items'):
+    if now == 'done' and owed is not None and not dan_owed(owed):
         asked = life.get('seal_requested') or {}
         return 'forgettable', 'done; seal requested' if asked and not asked.get('fulfilled') else 'done; nothing owed'
     if sealed:
@@ -718,6 +858,7 @@ async def _terrain(wf, root):
 
 
 def _state(root, *, room=None, room_evidence=None):
+    """Read Room's indexed kind only; an unread kind never overwrites the stored Card kind."""
     from oc_common import extract_yaml_block
     # Some cached root notes store their YAML with HTML-escaped quotes (&quot;).
     note = html.unescape(root.get('note') or '')
@@ -733,22 +874,22 @@ def _state(root, *, room=None, room_evidence=None):
                 from engine.room import Room
                 opened = Room.open()
                 try:
-                    kind = (opened.program(f"[ap:{match.group(1)}]").get("data") or {}).get("kind")
+                    kind = (opened.program(f"[ap:{match.group(1)}]", index_only=True).get("data") or {}).get("kind")
                 finally:
                     opened.store.close()
             else:
-                kind = (room.program(f"[ap:{match.group(1)}]").get("data") or {}).get("kind")
+                kind = (room.program(f"[ap:{match.group(1)}]", index_only=True).get("data") or {}).get("kind")
         except Exception:  # noqa: BLE001 — a named program with no Room answer is not quick
             kind = None
         if kind not in ("quick", "full"):
-            kind = "full"
+            kind = None
     else:
         block = extract_yaml_block(note, "policy") or {}
         policy = block.get("policy") if isinstance(block.get("policy"), dict) else None
         kind = ("quick" if isinstance(policy, dict) and str(policy.get("profile") or "").strip() == "quick"
                 else "full")
     if kind != 'quick':
-        return 'full', None
+        return kind, None
     block = extract_yaml_block(note, "policy") or {}
     state = block.get("quick_state") if isinstance(block.get("quick_state"), dict) else None
     if state is None:
@@ -891,21 +1032,12 @@ def _ending(value, what):
 
 # @beacon[
 #   id=program-cards@ProgramCards,
-#   slice_labels=opc-basic,opc-pane,opc-data-map,
+#   slice_labels=opc-basic,opc-pane,opc-data-map,opc-cards-reports,
 #   kind=ast,
-#   comment=One per-program projection over the rebuildable Workflowy cache (program-cards/CORE.json) and the engine's prog_records: every local-only section (stop · waits · milestones · resumed_at/resumed_how) is read and written there through ProgRecords and merged on load/all, so deleting the cache loses none of them, and an unmigrated store fails closed ProgNotMigrated. write/sync hold the WSL lock only around Workflowy read/edit/sync and the stripped cache publish; the local writers take no program flock. load/all accept the App Room Hub lap's already-open read-only Store so the App shares that one connection and never opens a second reader. A bound Conductor's Room hold is checked before local or Workflowy writes, including a new root's card; preserve strict previous-card reads, verified atomic publication and cache-only healing. Cheap display reads never persist a view; no polling or private liveness verdict.,
+#   comment=Own atomic Card and Owed writes through CardsStore and fixed-count Room projections including home and secondary reports; load/all accept an existing read-only Store or Room so AppRoomHub and Meta share one connection with zero second reader. Workflowy and JSON remain one-way mirrors, while ProgRecords local sections and caller-bound Conductor holds are preserved.,
 # ]
 class ProgramCards:
-    """Shared store. wf has the existing async call/read_note client interface.
-
-    Local methods use CORE/[ap:CORE]; write/sync also accept a root UUID. The
-    folder and lock_dir default together through the one settings loader to the
-    Library cards folder and its WSL lock folder. program-cards/CORE.json is the
-    rebuildable Workflowy cache only: the local-only sections live in the engine's
-    prog_records (W4-B), and load/all merge them back. write/sync read strictly and
-    publish atomically with read-back; failed preservation is an I/O failure, not an
-    absent card. E: mode bits are never asserted.
-    """
+    """One typed Card door; mirrors may fail without rolling back committed facts."""
 
     def __init__(self, folder=None, lock_dir=None, *, clock=time.time, warn=_warn):
         settings = oc_history_settings.load() if folder is None or lock_dir is None else None
@@ -969,22 +1101,30 @@ class ProgramCards:
         finally:
             os.close(fd)
 
-    def load(self, root, *, strict=False, store=None):
-        """Return display_card, or strict raw parts for preservation; I/O failures propagate strictly.
+    def load(self, root, *, strict=False, store=None, room=None):
+        """Read typed truth including secondary reports, precise clocks and local sections; never read JSON.
 
-        The rebuildable Workflowy cache is merged with prog_records' local-only sections, so the answer is the whole
-        card record: deleting program-cards/CORE.json loses none of them. An unmigrated store fails closed
-        (ProgNotMigrated) — never an empty section and never a JSON fallback. ``store`` is the caller's already-open
-        read-only engine Store (the App Room Hub's one lap connection): the local sections are read on it and no
-        second reader is opened; without it this call opens and closes its own ``Store.reader()``.
+        When ``room`` is omitted and ``store`` is supplied (for example, the App Room Hub's already-open
+        read-only engine Store), reuse that Store via ``Room.over(store)`` without opening a second reader.
         """
+        from engine.room import Room
         core = core_of(root)
-        local = self._local_sections(core, store=store)
-        raw = self._read_raw(core, strict=strict)
-        if raw is None:
-            return None
-        merged = {**raw, **local}
-        return deepcopy(merged) if strict else display_card(merged)
+        opened = Room.open() if (room is None and store is None) else None
+        room = room or (Room.over(store) if store is not None else opened)
+        try:
+            raw = room_data(room.card(f'[ap:{core}]'), missing=True)
+            if raw is None:
+                return None
+            owed = room_items(room.owed(program=f'[ap:{core}]', limit=_ALL_ROWS))
+            reports = room_items(room.reports(program=f'[ap:{core}]', include_also=True,
+                                              include_briefs=True, limit=_ALL_ROWS))
+            _Store, ProgRecords = self._store()
+            card = {**typed_card(raw, owed=owed, reports=reports),
+                    **ProgRecords.card_locals(room.store, f'[ap:{core}]')}
+            return card if strict else display_card(card)
+        finally:
+            if opened is not None:
+                opened.store.close()
 
     @staticmethod
     def _store():
@@ -1010,59 +1150,34 @@ class ProgramCards:
         return ProgRecords.card_locals(_engine_store(), f'[ap:{core_of(core)}]')
 
     def _read_raw(self, root, *, strict=False):
-        """The rebuildable Workflowy cache alone: the raw local record with every local-only section stripped.
+        """Compatibility spelling for typed preservation reads; no legacy JSON authority remains."""
+        return self.load(root, strict=True)
 
-        A legacy file that still carries one of them is read without it, never as a fallback. I/O failures propagate
-        exactly as load's did: unreadable raises under a strict read and preserves the exact bytes; unparseable is
-        copied aside.
+    def all(self, cores=None, *, store=None, room=None):
+        """Read cards, owners, home and secondary reports, and local sections in fixed-count batches.
+
+        When ``room`` is omitted and ``store`` is supplied (for example, the App Room Hub's already-open
+        read-only engine Store), reuse that Store via ``Room.over(store)`` without opening a second reader.
         """
-        path = self._path(root)
-        with self._cache_lock:
-            try:
-                stat = path.stat()
-                stamp = stat.st_mtime_ns, stat.st_size, stat.st_ino
-                cached = self._cache.get(path)
-            except OSError as error:
-                self._cache.pop(path, None)
-                if strict and not isinstance(error, FileNotFoundError):
-                    raise
-                return None
-            if strict or cached is None or cached[0] != stamp:
-                state, card, error = mark_files.read_document(path)
-                if strict and state == 'unreadable':
-                    raise error
-                if strict and state == 'unparseable':
-                    mark_files.preserve_unreadable(path)
-                if state != 'ok' or not isinstance(card, dict):
-                    self._cache.pop(path, None)
-                    return None
-                self._cache[path] = stamp, card
-            card = self._cache[path][1]
-        return {key: deepcopy(value) for key, value in card.items() if key not in _LOCAL_KEYS}
-
-    def all(self, cores=None, *, store=None):
-        """Local only; callers normally select their program stars first.
-
-        One read of prog_records for every asked program, then each rebuildable cache file; a program with no cache
-        file stays absent exactly as before, and an unmigrated store fails closed before any file is read. ``store``
-        is the App Room Hub's already-open read-only engine Store: the batch of local sections is read on that one
-        connection (never a second reader); without it this call opens and closes its own ``Store.reader()``.
-        """
-        if cores is None:
-            cores = [p.stem for p in self.folder.glob('*.json') if re.fullmatch(r'[A-Z0-9]{6}\.json', p.name)]
-        Store, ProgRecords = self._store()
-        handles = [f'[ap:{core_of(core)}]' for core in cores]
-        if store is not None:
-            batch = ProgRecords.card_locals_many(store, handles)
-        else:
-            with Store.reader() as reader:
-                batch = ProgRecords.card_locals_many(reader, handles)
-        found = {}
-        for core, handle in zip(cores, handles):
-            raw = self._read_raw(core)
-            if raw is not None:
-                found[core_of(core)] = display_card({**raw, **batch.get(handle, {})})
-        return found
+        from engine.room import Room
+        opened = Room.open() if (room is None and store is None) else None
+        room = room or (Room.over(store) if store is not None else opened)
+        try:
+            handles = None if cores is None else list(dict.fromkeys(f'[ap:{core_of(c)}]' for c in cores))
+            rows = room_items(room.cards(programs=handles, limit=max(1, len(handles)))) if handles is not None else (
+                room_items(room.program_cards(limit=_ALL_ROWS)))
+            owed = {}
+            for item in room_items(room.owed(limit=_ALL_ROWS)):
+                owed.setdefault(item['program'], []).append(item)
+            reports = index_reports(room_items(room.reports(include_briefs=True, limit=_ALL_ROWS)))
+            _Store, ProgRecords = self._store()
+            locals_many = ProgRecords.card_locals_many(room.store, [r['program'] for r in rows])
+            return {core_of(r['program']): display_card({
+                **typed_card(r, owed=owed.get(r['program'], []), reports=reports.get(r['program'], [])),
+                **locals_many.get(r['program'], {})}) for r in rows}
+        finally:
+            if opened is not None:
+                opened.store.close()
 
     def _save(self, card, *, local_sections=None):
         """Publish the rebuildable cache without any local-only section; return the same display view as load."""
@@ -1104,34 +1219,23 @@ class ProgramCards:
 
     # @beacon[
     #   id=program-cards@ProgramCards.write,
-    #   slice_labels=opc-basic,opc-pane,
+    #   slice_labels=opc-basic,opc-pane,opc-cards-reports,
     #   kind=ast,
-    #   comment=Verify a bound Conductor's Room hold before lock or card writes; then preserve raw part clocks and report metadata under the existing program flock and publish the rebuildable cache with no local-only section (prog_records owns stop, waits, milestones and the resume stamp). Births retain ap_id auto and record_kind card while progress-only healing and quick-done queue removal stay unchanged.,
+    #   comment=Commit Card and all accompanying Owed mutations atomically under observed CAS before one-way mirrors; metadata stamps follow Workflowy I/O, acknowledged AP identities survive late inventories, and only post-commit compatibility publication errors carry a committed witness.,
     # ]
     async def write(self, wf, root, *, by, purpose=None, progress=None, result=None, owed=None, state=None,
-                    why='revised', kind=None, report_add=None, report=None, no_report=None, seal_request=None):
-        """Plumbing for oc.sh card, oc.sh html and births; new cards carry an AP-ID and record_kind card.
+                    why='revised', kind=None, report_add=None, report=None, no_report=None, seal_request=None,
+                    owed_close=None, expected_version=None):
+        """The existing write door: one atomic Card and Owed commit, then one-way mirrors.
 
-        A strict previous-card read precedes all Workflowy mutation. A failure
-        after a Workflowy acknowledgement is healed by sync, never by
-        blindly repeating create. Untouched parts retain their precise local
-        clocks. Supplied parts can repair their own damaged stamp syntax. Owed
-        can be updated alone by the Manager. Unchanged progress-only text skips
-        Workflowy writes and heals only a differing local projection.
-        replace_parts stamps omitted Progress on done with a Result excerpt;
-        display_card supplies the same fallback for readers without feeding
-        derived parts into storage.
-        Birth may pass kind='quick' before oc_quick has written the root policy.
-        Only a current quick profile's transition to done starts the queue remover;
-        it does not wait on that child or change the acknowledged card on failure.
-        report_add is the HTML report door's (oc.sh html): a program with no card
-        is refused as any new card without Purpose is. report/no_report end a
-        Result with its report's line (replace_parts). Actual report creation
-        metadata survives the live note reread in the existing local projection.
-        A missing or malformed root identity warns here, before the card makes
-        the root discoverable; it does not block a legacy card or invent a seed.
-        seal_request='‹why›' writes the typed Seal part, 'none' withdraws it (R8).
+        A committed mutation survives a failed mirror. A retry discovers the same
+        Card child or uses its committed AP, never blindly repeating capture.
+        report_add is only the HTML door's notification of committed report facts.
+        A failed compatibility-file publish carries a committed witness for the CLI.
         """
+        from engine.prog.cards import CardsStore
+        from engine.room import Room
+        owed = None if owed is _UNSET else owed
         # Validate supplied text before ANY mutation (even lock-file creation).
         for label, value in (('Purpose', purpose), ('Result', result)):
             if value is not None:
@@ -1139,78 +1243,108 @@ class ProgramCards:
         if progress is not None:
             _progress_text(progress, self.warn)
         if owed is not None:
-            _text('\n'.join(_owed(owed)) or 'none', 'Owed', self.warn)
+            owed = structured_owed(owed, warn=self.warn)
         if seal_request is not None and not _clears(seal_request):
             _seal_why(seal_request, self.warn)
         _report_flags(result, report, no_report)
         if report_add is not None:
             _report_add(report_add)
+        # The migration gate precedes every Workflowy call, including UUID discovery.
+        gate = Room.open()
+        try:
+            CardsStore.require_migrated(gate.store)
+        finally:
+            gate.store.close()
         core = await _root_core(wf, root)
         self._require_hold(core)
         async with self._async_locked(core):
-            identity, children = await _terrain(wf, f'[ap:{core}]')
-            from oc_seal_status import parse_root
-            problem = parse_root(identity.get('note'))['identity_error']
             previous = self.load(core, strict=True)
-            found = find_card(children, warn=self.warn)
-            parts = dict.fromkeys(PARTS)
+            identity, children = await _terrain(wf, f'[ap:{core}]')
+            observed_kind, seen = _state(identity, room=getattr(wf, '_state_room', None))
+            parts = {key: deepcopy((previous or {}).get(key)) for key in PARTS}
             prior_result = (previous or {}).get('result') or {}
-            if found:
-                _, note = await wf.read_note(found['id'])
-                try:
-                    prior_result = _retain_precision(
-                        parse_note(note, replacing=set(PARTS) - {'result'}), previous,
-                        found.get('modifiedAt', found.get('modified')))['result'] or {}
-                except ValueError:
-                    pass  # A supplied Result can still repair its damaged old stamp.
-                if (progress is not None and purpose is None and result is None and owed is None
-                        and report_add is None and seal_request is None):
-                    try:
-                        live = parse_note(note)
-                    except ValueError:
-                        live = None  # The ordinary path repairs Progress or names the damaged part.
-                    if live and (live.get('progress') or {}).get('text') == _progress_text(progress, lambda _: None):
-                        live = _retain_precision(live, previous, found.get('modifiedAt', found.get('modified')), children=children)
-                        if previous and all(previous.get(k) == v for k, v in _public_parts(live).items()):
-                            return display_card(previous)
-                        return self._save(self._project(identity, found, live, previous, 'sync', kind,
-                                                        room=getattr(wf, '_state_room', None)))
-                replacing = {key for key, value in (('purpose', purpose), ('progress', progress),
-                                                   ('result', result), ('reports', report_add), ('owed', owed),
-                                                   ('seal_request', seal_request))
-                             if value is not None}
-                parts = _retain_precision(parse_note(note, replacing=replacing), previous,
-                                          found.get('modifiedAt', found.get('modified')), children=children)
-                # Purpose still needs its prior revision number when replaced.
-                # A malformed Purpose stamp is repairable from its last local
-                # revision, without inventing a second Purpose or a new gate.
-                if purpose is not None:
-                    try:
-                        parts['purpose'] = parse_note(note, replacing=set(PARTS) - {'purpose'})['purpose']
-                    except ValueError:
-                        parts['purpose'] = (previous or {}).get('purpose')
-                # A report joins the lines already there; a malformed Reports stamp is
-                # repaired from the last local card, as Purpose's is.
-                if report_add is not None:
-                    try:
-                        parts['reports'] = parse_note(note, replacing=set(PARTS) - {'reports'})['reports']
-                    except ValueError:
-                        parts['reports'] = (previous or {}).get('reports')
-                    parts = _retain_precision(parts, previous, found.get('modifiedAt', found.get('modified')), children=children)
-            _, seen = _state(identity, room=getattr(wf, '_state_room', None))
+            # report_add does not write or resurrect report facts. The report door
+            # has already committed ReportsStore before asking for a Card mirror.
+            if (previous and progress is not None and purpose is None and result is None and owed is None
+                    and report_add is None and seal_request is None and not owed_close
+                    and (parts.get('progress') or {}).get('text') == _progress_text(progress, lambda _: None)):
+                return display_card(previous)
+            stamp = self.clock()
             try:
-                updated = replace_parts(parts, by=by, at=self.clock(), purpose=purpose, progress=progress,
+                updated = replace_parts(parts, by=by, at=stamp, purpose=purpose, progress=progress,
                                         result=result, owed=owed, state=state, state_seen=seen, why=why,
                                         warn=lambda _: None,  # advice was already emitted once above
-                                        report_add=report_add, report=report, no_report=no_report,
+                                        report=report, no_report=no_report,
                                         seal_request=seal_request)
             except ValueError as error:  # the done rule's refusal names this program's root
                 raise ValueError(str(error).replace('[ap:‹ROOT›]', f'[ap:{core}]')) from None
+            values = {}
+            for key, supplied in (('purpose', purpose), ('progress', progress), ('result', result)):
+                if supplied is not None or (key == 'progress' and result is not None
+                                            and (updated.get('result') or {}).get('state') == 'done'):
+                    part = updated[key]
+                    for field in ('text', 'at', 'by'):
+                        values[f'{key}_{field}'] = part[field]
+                    if key == 'purpose':
+                        values.update(purpose_rev=part['rev'],
+                                      purpose_why=('initial' if part['rev'] == 1 else
+                                                   why if why in ('initial', 'steered', 'discovery', 'backfill')
+                                                   else 'steered'))
+                    elif key == 'result':
+                        # Store caller text and explicit report references, never parse
+                        # the rendered HTML report line back into fields.
+                        values.update(result_text=result.strip(), result_state=part['state'],
+                                      result_report_ap=f'[ap:{core_of(report)}]' if report is not None else None,
+                                      result_no_report_reason=' '.join(no_report.split()) if no_report else None)
+            if seal_request is not None:
+                values['seal_request'] = updated['seal_request']
+            engine = _engine_store()
+            writer = CardsStore(engine, clock=self.clock)
+            current_owed = {i['owed_id']: i for i in ((previous or {}).get('owed') or {}).get('items', [])}
+            clear_open_owed, owed_puts, owed_closes = [], [], []
+            # A non-empty update upserts named rows only. Only explicit clear
+            # closes every open item; omitting Owed never closes anything.
+            if owed == []:
+                for item in current_owed.values():
+                    if item['state'] == 'open':
+                        clear_open_owed.append({'owed_id': item['owed_id'], 'expected_version': item['version']})
+                        current_owed[item['owed_id']] = {**item, 'version': item['version'] + 1}
+            else:
+                supplied_items = (updated.get('owed') or {}).get('items', []) if (
+                    owed is not None or updated.get('owed') != parts.get('owed')) else []
+                for item in supplied_items:
+                    old = current_owed.get(item['owed_id'])
+                    owed_puts.append(dict(
+                        owed_id=item['owed_id'], action_kind=item['action_kind'], text=item['text'],
+                        state=item['state'], owners=item['owners'], urgency=item.get('urgency', 'batch'),
+                        source_ref=item.get('source_ref'), expected_version=item.get('version', (old or {}).get('version'))))
+                    current_owed[item['owed_id']] = {**item, 'version': (old or {}).get('version', 0) + 1}
+            for closing in owed_close or ():
+                item_id = closing['owed_id'] if isinstance(closing, dict) else closing
+                old = current_owed.get(item_id)
+                owed_closes.append({
+                    'owed_id': item_id,
+                    'expected_version': closing.get('version', (old or {}).get('version'))
+                    if isinstance(closing, dict) else (old or {}).get('version')})
+            stored = writer.commit_card(
+                f'[ap:{core}]', kind=kind or observed_kind or (previous or {}).get('kind') or 'full',
+                updated_at=stamp, expected_version=expected_version if expected_version is not None
+                else (previous or {}).get('version'), clear_open_owed=clear_open_owed,
+                owed_puts=owed_puts, owed_closes=owed_closes, **values)
+            committed = self.load(core, strict=True)
+            from oc_seal_status import parse_root
+            problem = parse_root(identity.get('note'))['identity_error']
             if problem:
                 self.warn(f'{identity.get("name") or root}: {problem}; the card is still written, but this root '
                           f'cannot be sealed. Check it with oc.sh records_check "[ap:{core}]".')
-            note = render_note(updated)
+            note = render_note(committed)
+            found = find_card(children, warn=self.warn)
+            if found is None and stored.get('card_ap'):
+                # A prior acknowledged capture may not yet be in the export
+                # cache. Its committed identity is sufficient to edit it.
+                found = {'id': stored['card_ap']}
             if found:
+                await wf.read_note(found['id'])  # live edit basis only, never card truth
                 await _call(wf, 'node', 'edit', {'node_handle': found['id'],
                             'name': f'📇 Card · {program_title(identity["name"])}', 'note': note, 'diff': 'none'})
             else:
@@ -1221,22 +1355,41 @@ class ProgramCards:
                 if not ids:
                     raise RuntimeError('card capture acknowledged without its node id')
                 found = {'id': ids[0]}
+                # The capture's acknowledged AP is committed before move/export,
+                # so a later failure cannot turn a retry into a second capture.
+                assigned = (reply.get('detail') or {}).get('ap_id') or reply.get('ap_id')
+                if not assigned:
+                    name, _note = await wf.read_note(found['id'])
+                    ap = _AP.search(name)
+                    assigned = f'[ap:{ap[1]}]' if ap else None
+                if assigned:
+                    stored = writer.upsert_card(stored['program'], kind=stored['kind'], card_ap=assigned,
+                                                updated_at=stamp, expected_version=stored['version'])
             if children and children[0]['id'] != found['id']:
                 await _call(wf, 'node', 'move', {'node_handle': found['id'],
                             'parent_handle': identity['id'], 'position': 'top'})
             # Export only the card (normally a leaf), for same-snapshot exact
             # note+modifiedAt. This never exports the program's records/history.
             reply = await _call(wf, 'node', 'export', {'node_handle': found['id']})
-            record = next((n for n in reply.get('nodes', []) if n['id'] == found['id']), None)
+            record = next((n for n in reply.get('nodes', []) if n['id'] == found['id'] or (
+                stored.get('card_ap') and (match := _AP.search(n.get('name') or ''))
+                and f'[ap:{match[1]}]' == stored['card_ap'])), None)
             if record is None:
-                raise RuntimeError('written card snapshot unavailable; sync will heal it')
-            if record.get('note', '') != note:
-                # A later hand edit can win after our acknowledgement; project it,
-                # not the older text we wrote. No confirmation/gate on showing it.
-                updated = _retain_precision(parse_note(record.get('note') or ''), previous,
-                                            record.get('modifiedAt', record.get('modified')), children=children)
-            card = self._save(self._project(identity, record, updated, previous, 'write', kind,
-                                            room=getattr(wf, '_state_room', None)))
+                raise RuntimeError('Card mirror snapshot unavailable; typed truth is committed')
+            match = _AP.search(record.get('name') or '')
+            card_ap = f'[ap:{match[1]}]' if match else stored.get('card_ap')
+            import hashlib
+            digest = hashlib.sha256(note.encode('utf-8')).hexdigest()
+            writer.upsert_card(stored['program'], kind=stored['kind'], card_ap=card_ap,
+                               last_rendered_sha256=digest, updated_at=stamp, expected_version=stored['version'])
+            try:
+                card = self._save(self.load(core, strict=True))
+            except OSError as error:
+                # The CLI may recover this disposable projection from typed
+                # truth. A pre-commit read/transport failure must never acquire
+                # the same successful-write acknowledgement.
+                error.card_committed = True
+                raise
             was_done = _current_done(prior_result, (previous or {}).get('resumed_at'))
             if card['kind'] == 'quick' and (card.get('result') or {}).get('state') == 'done' and not was_done:
                 try:
@@ -1250,42 +1403,17 @@ class ProgramCards:
     #   id=program-cards@ProgramCards.sync,
     #   slice_labels=opc-basic,opc-pane,
     #   kind=ast,
-    #   comment=Heal the rebuildable Workflowy card cache under the existing program flock, preserving raw part precision and newer local data. App fresh reads inject Hub evidence for prior locals and program kind, use the Hub's named hold check for known Conductors, and never open an engine reader or retain a writable Store; CLI sync keeps its existing read path.,
+    #   comment=Read typed Card truth without Workflowy or JSON hydration; sync and fresh retain their caller signatures (including Hub room_evidence) without opening an extra Store reader or importing hand-edited mirrors.,
     # ]
     async def sync(self, wf, root, *, source='sync', room_evidence=None):
-        """No Workflowy writes. source='fresh' for a single-card popup read.
-
-        The pane/CLI owns the read's observer deadline/fail-soft presentation.
-        This module does not hide the last local card on a failed fresh read;
-        an unreadable previous file fails the mutation rather than replacing it.
-        Return the shared display view, retaining raw part clocks and optional
-        report creation metadata from the same snapshot or prior local item.
-        """
+        """Read-only typed refresh; Workflowy is a mirror, not a hydration source."""
         if source not in ('sync', 'fresh'):
             raise ValueError('sync source must be sync or fresh')
         core = await _root_core(wf, root)
-        self._require_hold(core, room_evidence=room_evidence)
-        async with self._async_locked(core):
-            identity, children = await _terrain(wf, f'[ap:{core}]')
-            if room_evidence is None:
-                previous = self.load(core, strict=True)
-                local = None
-            else:
-                prior = room_evidence.cards_by_program.get(core) or {}
-                local = {key: prior[key] for key in _LOCAL_KEYS if key in prior}
-                raw = self._read_raw(core, strict=True)
-                previous = {**raw, **local} if raw is not None else None
-            found = find_card(children, warn=self.warn)
-            if found is None:
-                return display_card(previous)
-            modified = found.get('modifiedAt', found.get('modified'))
-            old_modified = (previous or {}).get('workflowy_modified')
-            if previous and old_modified is not None and (modified is None or modified < old_modified):
-                return display_card(previous)
-            parts = _retain_precision(parse_note(found.get('note') or ''), previous, modified, children=children)
-            return self._save(self._project(identity, found, parts, previous, source,
-                                            room=getattr(wf, '_state_room', None),
-                                            room_evidence=room_evidence), local_sections=local)
+        if room_evidence is not None and hasattr(room_evidence, 'cards_by_program'):
+            prior = room_evidence.cards_by_program.get(core)
+            return display_card(prior) if prior is not None else None
+        return self.load(core)
 
     # @beacon[
     #   id=program-cards@ProgramCards.resume,

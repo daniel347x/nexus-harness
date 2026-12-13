@@ -117,6 +117,10 @@ retired repo-wide; `scripts/oc_view_now.py` imports no `engine.meta.index`, and 
 `scripts/oc_common.py` names no `excepthook`; every production `store.schema` literal is registered in
 `CODE_SCHEMA_MODULES`; and the constant-SQL rule extends to `Room.sessions(since/programs/launched_by)`,
 `Room.program_reach` and `Room.mail_health`.
+
+Tail Packet 3 (LOCKED [ap:MBG56M] rev 7, AT-T3-16) registers the relay owner, forbids SQL
+``json_extract`` in its normalized packages, and traces every new Room lookup and bulk reader at
+N=5 versus N=50, including report briefs, hand-up refs and the lumped relay snapshot.
 """
 from __future__ import annotations
 
@@ -136,7 +140,8 @@ SCRIPTS = Path(__file__).resolve().parent
 REPO = SCRIPTS.parent
 ENGINE = SCRIPTS / "engine"
 OWNERS = {"seats": "seats", "meta": "meta", "switchboard": "sb", "desk": "desk", "alloc": "alloc",
-          "mark": "mark", "msg": "msg", "strand": "strand", "dk": "dk", "prog": "prog"}  # engine/<package>/ → the module its code writes as
+          "mark": "mark", "msg": "msg", "strand": "strand", "dk": "dk", "prog": "prog",
+          "relay": "relay"}  # engine/<package>/ → the module its code writes as
 # The closed cross-module outbox allowlist: W2-A P1's Strand loss pair, completed by W2-B P1 with the
 # mailbox's four sender pairs (Seats, Desk, Switchboard and alloc write with "msg") and the Desk mirror
 # pair ("msg", "desk"), by W3-A P1 with the docket's three (the docket with the mailbox, and the docket
@@ -220,6 +225,32 @@ def test_alloc_package_registration_and_zero_json_selection(tmp_path):
         created = {row["name"] for row in store.read(
             "SELECT name FROM sqlite_master WHERE type='table' AND name LIKE 'alloc\\_%' ESCAPE '\\'")}
         assert created == set(schema.ALLOC_TABLES), sorted(set(schema.ALLOC_TABLES) ^ created)
+
+
+def _t3_json_extract_violations(engine: Path) -> list[str]:
+    """The normalized Tail Packet 3 packages cannot select queried fields from JSON."""
+    targets = [*python_files(engine / "relay"),
+               *(engine / "prog" / name for name in ("cards.py", "reports.py", "rows.py")),
+               engine / "seats" / "forks.py"]
+    return [path.relative_to(engine).as_posix() for path in targets
+            if path.is_file() and re.search(r"\bjson_extract\s*\(", path.read_text(encoding="utf-8"), re.I)]
+
+
+def test_relay_package_registration_and_zero_json_extract(tmp_path):
+    from engine.store import MODULES
+
+    assert "relay" in MODULES
+    assert OWNERS["relay"] == "relay"
+    assert foreign_writes(ENGINE) == []
+    assert _t3_json_extract_violations(ENGINE) == []
+    planted = tmp_path / "engine"
+    (planted / "relay").mkdir(parents=True)
+    (planted / "relay" / "bad.py").write_text(
+        "def steal(store):\n    with store.write('prog') as tx:\n"
+        "        tx.execute('SELECT JSON_EXTRACT (body, \"$.state\") FROM relay_series')\n",
+        encoding="utf-8")
+    assert _t3_json_extract_violations(planted) == ["relay/bad.py"]
+    assert foreign_writes(planted) == ["relay/bad.py:2 relay code writes as 'prog'"]
 
 
 def test_mark_package_registration_and_zero_json_extract(tmp_path):
@@ -464,7 +495,7 @@ def store_file_openers(repo: Path, engine: Path, *, besides: tuple[Path, ...] = 
 
     Tests, fixtures and the established read-only evidence/backup readers are out of scope: the guard judges the
     production code that could bypass the Store, never a fixture that names the file it builds or the backup tools
-    that read it read-only."""
+    that read it read-only. Comments and leading docstrings are documentation, not executable paths."""
     found = []
     for path in python_files(repo):
         if engine in path.parents or path in besides:
@@ -476,11 +507,65 @@ def store_file_openers(repo: Path, engine: Path, *, besides: tuple[Path, ...] = 
         if rel in STORE_FILE_READERS or rel.startswith("scripts/backup/"):
             continue
         text = path.read_text(encoding="utf-8", errors="replace")
+        tree = ast.parse(text)
+        prose = _w6_prose(tree)
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Expr) and id(node.value) in prose:
+                node.value = ast.Constant(value=None)
+        text = ast.unparse(tree)   # drops comments too; executable string literals and SQLite calls stay visible
         if STORE_FILE in text and rel not in STORE_FILE_MENTIONS:
             found.append(f"{rel} names {STORE_FILE}")
-        elif "sqlite3.connect" in text and _sqlite_connection_targets_store(ast.parse(text)):
+        elif "sqlite3.connect" in text and _sqlite_connection_targets_store(tree):
             found.append(f"{rel} opens SQLite where the engine's store lives")
     return found
+
+
+def test_t3_store_file_guard_ignores_documentation_but_catches_executable_paths(tmp_path):
+    scripts, engine = tmp_path / "scripts", tmp_path / "scripts" / "engine"
+    engine.mkdir(parents=True)
+    probe = scripts / "oc_probe.py"
+    documentation = (
+        f'"""The Store owns {STORE_FILE}; consumers use engine.store."""\n'
+        f"# No direct SQLite opening of {STORE_FILE} is permitted here.\n"
+        "class Reader:\n"
+        f'    """The Store owns {STORE_FILE}."""\n'
+        "    def read(self):\n"
+        f'        """Read through the Store, not {STORE_FILE}."""\n'
+        "        return None\n")
+    probe.write_text(documentation, encoding="utf-8")
+    assert store_file_openers(tmp_path, engine) == []
+    probe.write_text(documentation + f"DB_PATH = '{STORE_FILE}'\n", encoding="utf-8")
+    assert store_file_openers(tmp_path, engine) == [f"scripts/oc_probe.py names {STORE_FILE}"]
+    probe.write_text(documentation + "import sqlite3\nDB = sqlite3.connect('/tmp/other.db')\n", encoding="utf-8")
+    assert store_file_openers(tmp_path, engine) == []   # a docstring's engine.store is not a source import
+    probe.write_text(documentation + "import sqlite3\nfrom engine.store import default_path\n"
+                     "DB = sqlite3.connect(default_path())\n", encoding="utf-8")
+    assert store_file_openers(tmp_path, engine) == [
+        "scripts/oc_probe.py opens SQLite where the engine's store lives"]
+
+
+def test_t3_store_file_guard_resolves_native_usage_and_engine_targets_in_their_own_scopes(tmp_path):
+    scripts, engine = tmp_path / "scripts", tmp_path / "scripts" / "engine"
+    engine.mkdir(parents=True)
+    probe = scripts / "oc_probe.py"
+    native_and_store = (
+        "import os, sqlite3\nfrom engine.store import Store, default_path\n"
+        "path = default_path()\n"
+        "def relay_reader():\n    return Store.reader(path)\n"
+        "def ledger():\n"
+        "    path = os.environ.get('OC_USAGE_DB', 'usage.sqlite')\n"
+        "    return sqlite3.connect(path)\n")
+    probe.write_text(native_and_store, encoding="utf-8")
+    assert store_file_openers(tmp_path, engine) == []
+    for expression in ("default_path()", "os.environ['OC_ENGINE_DIR']",
+                       "'/state/opencode-companion/engine/data.db'"):
+        probe.write_text(native_and_store + "def bypass():\n"
+                         f"    path = {expression}\n    return sqlite3.connect(path)\n", encoding="utf-8")
+        assert store_file_openers(tmp_path, engine) == [
+            "scripts/oc_probe.py opens SQLite where the engine's store lives"]
+    probe.write_text(native_and_store + "def bypass():\n    return sqlite3.connect(path)\n", encoding="utf-8")
+    assert store_file_openers(tmp_path, engine) == [
+        "scripts/oc_probe.py opens SQLite where the engine's store lives"]   # resolves the module binding
 
 
 # ------------------------------------------------------------------ planted violations, in a copy of the engine
@@ -708,8 +793,8 @@ def meta_tables_outside(repo: Path, engine: Path, *, besides: tuple[Path, ...] =
     for path in python_files(repo):
         if (engine / "meta") in path.parents or path in besides or path.name.startswith("test_"):
             continue
-        if path == engine / "seats" / "tenures_backfill.py":
-            continue   # Tier 3(a): the one-time migration names the programs it reads; it never writes a meta table
+        if path in (engine / "seats" / "tenures_backfill.py", engine / "seats" / "forks_migrate.py"):
+            continue   # exact one-time importers only: read the indexed cohort, never write a Meta table
         text = path.read_text(encoding="utf-8", errors="replace")
         allowed = META_LEGACY_READ_SEAMS.get(path.relative_to(repo).as_posix(), frozenset())
         for table in META_TABLES:
@@ -717,6 +802,27 @@ def meta_tables_outside(repo: Path, engine: Path, *, besides: tuple[Path, ...] =
                 found.append(f"{path.relative_to(repo)} names {table}")
                 break
     return found
+
+
+def test_t3_fork_importer_meta_read_exception_is_file_exact_and_keeps_write_import_guards(tmp_path):
+    engine = tmp_path / "scripts" / "engine"
+    seats = engine / "seats"
+    seats.mkdir(parents=True)
+    cohort_read = "SQL = 'SELECT * FROM meta_sessions'\n"
+    for name in ("tenures_backfill.py", "forks_migrate.py"):
+        (seats / name).write_text(cohort_read, encoding="utf-8")
+    assert meta_tables_outside(tmp_path, engine) == []
+    for name in ("forks.py", "forks_migrate_extra.py", "address.py"):
+        path = seats / name
+        path.write_text(cohort_read, encoding="utf-8")
+        assert meta_tables_outside(tmp_path, engine) == [f"scripts/engine/seats/{name} names meta_sessions"]
+        path.unlink()
+    importer = seats / "forks_migrate.py"
+    importer.write_text(cohort_read + "from ..meta import Meta\n", encoding="utf-8")
+    assert seats_imports_meta_or_switchboard(engine)[0].startswith("seats/forks_migrate.py:2 imports ")
+    importer.write_text(cohort_read + "def steal(store):\n    with store.write('meta') as tx:\n"
+                        "        tx.execute('DELETE FROM meta_sessions')\n", encoding="utf-8")
+    assert foreign_writes(engine) == ["seats/forks_migrate.py:3 seats code writes as 'meta'"]
 
 
 @pytest.mark.parametrize("line", ["from ..switchboard import watches", "import engine.door", "from ..keeper import Keeper",
@@ -5352,6 +5458,150 @@ def _w6_mem_targets(scripts: Path):
     if cli.is_file():
         targets.append(cli)
     return targets
+
+
+
+def _t3_seed_trace_db(path: Path, n: int) -> str:
+    """Reuse the immutable acceptance seed, then grow point-lookup children and the complete relay graph."""
+    from engine.prog.cards import CardsStore
+    from engine.prog.reports import ReportsStore
+    from engine.relay.store import RelayStore
+    from engine.seats.forks import ForkReports
+    from test_t3_p8_room_cli import CC_MGR, _seed_scaled_db
+    from fixtures.w1_fixtures import T0
+
+    _seed_scaled_db(path, n)
+    with Store.open(path) as store:
+        cards, reports, relay = CardsStore(store), ReportsStore(store), RelayStore(store)
+        ForkReports(store).record(
+            "cc-00000000-0000-4000-8000-000000000001", manager_session_num=397,
+            manager_session_id=CC_MGR, fork_kind="quick_fork", route_kind="done", ring_mode="at_end",
+            programs=[{"program_ap": f"[ap:PRG{i:03d}]", "disposition": "engaged"} for i in range(n)],
+            expected_version=1, reported_at=T0)
+        prior = None
+        for i in range(n):
+            cards.put_owed("[ap:PRG000]", f"extra-{i}", action_kind="action", text=f"Task {i}",
+                           owners=("dan", "manager"), state="open", now=T0 + i)
+            reports.add_link(f"[ap:REP{i:03d}]", "[ap:PRG000]", link_kind="also_program")
+            reports.add_link("[ap:REP000]", f"[ap:LNK{i:03d}]", link_kind="human_page")
+            reports.open_report("[ap:REP000]", title="Report with brief history", home_program="[ap:PRG000]",
+                                brief_text=f"Brief revision {i}", opened_by="conductor",
+                                expected_version=i + 1, now=T0 + i)
+            series = f"[ap:CHN{i:03d}]"
+            relay.create_series(
+                series, program_ap="[ap:PRG000]", standing_prompt_ap="[ap:PROMPT]",
+                standing_prompt_sha256="a" * 64, worktree_path="/work/relay", lump_with_ap=prior,
+                pieces=[{"id": f"P{j}", "risk": "low", "route": None}
+                        for j in range(n if i == n - 1 else 1)],
+                standing_lines=[{"line_id": f"S{j}", "text": f"Rule {j}"} for j in range(1, n + 1)],
+                started_at=T0 + i)
+            prior = series
+        for i in range(1, n + 1):
+            relay.open_leg(series, leg_num=i, role="implementer", socket_ap=f"[ap:CHL{i:03d}]",
+                           session_id=f"ses_trace_{i}", own_sessions=[f"ses_trace_old_{i}"],
+                           agent="worker", base_sha="a" * 40, started_at=T0 + i)
+            relay.record_handup(
+                series, i, landing="next", confidence="high", step_up="P0", doubts="Check the plan",
+                flag_detail="Authored detail",
+                refs=[{"ref_kind": "stale_line", "line_id": "S1", "detail": "Clarify the rule"}])
+            relay.upsert_evaluation(series, i, 1)
+            relay.open_piece_check(series, check_id=f"C{i}", piece_id="P0", leg_num=i)
+            relay.open_audit(series, audit_id=f"A{i}", role="adjudicator", socket_ap=f"[ap:CHA{i:03d}]")
+            relay.record_test_run(series, run_id=f"R{i}", leg_num=i, scope_kind="landing",
+                                  test_selector="test a.py", exit_code=0, duration_s=1)
+    return series
+
+
+def _t3_trace_queries(room, series: str) -> dict:
+    """Every new public lookup and bulk method, including filtered and historical-reader paths."""
+    return {
+        "fork_report": lambda: room.fork_report("cc-00000000-0000-4000-8000-000000000001"),
+        "fork_reports": lambda: room.fork_reports(limit=100),
+        "card": lambda: room.card("[ap:PRG000]"),
+        "cards": lambda: room.cards(limit=100),
+        "program_cards": lambda: room.program_cards(limit=100),
+        "owed": lambda: room.owed(limit=200),
+        "owed_dan": lambda: room.owed(actor="dan", state="open", limit=200),
+        "report": lambda: room.report("[ap:REP000]"),
+        "reports": lambda: room.reports(include_briefs=True, limit=100),
+        "reports_also": lambda: room.reports(
+            home_program="[ap:PRG000]", include_also=True, include_briefs=True, limit=100),
+        "bookkeeping_rows": lambda: room.bookkeeping_rows("[ap:PRG000]", limit=100),
+        "ledger_items": lambda: room.ledger_items("[ap:PRG000]", limit=100),
+        "relay_series": lambda: room.relay_series(limit=200),
+        "relay_status": lambda: room.relay_status(series),
+        "relay_legs": lambda: room.relay_legs(series),
+        "relay_audit": lambda: room.relay_audit(series),
+        "relay_roots_direct": lambda: room.relay_roots("ses_trace_1"),
+        "relay_roots_owned": lambda: room.relay_roots("ses_trace_old_1"),
+        "relay_roots_absent": lambda: room.relay_roots("ses_trace_absent"),
+        "relay_pieces": lambda: room.relay_pieces(series),
+        "relay_standing_lines": lambda: room.relay_standing_lines(series),
+        "relay_handups": lambda: room.relay_handups(series),
+        "relay_evaluations": lambda: room.relay_evaluations(series),
+        "relay_piece_checks": lambda: room.relay_piece_checks(series),
+        "relay_test_runs": lambda: room.relay_test_runs(series, limit=100),
+        "relay_snapshot": lambda: room.relay_snapshot(series),
+        "relay_snapshot_lumped": lambda: room.relay_snapshot(series, include_lumped=True),
+    }
+
+
+def test_t3_bulk_and_lookup_room_methods_are_o1_sql(tmp_path, monkeypatch):
+    """AT-T3-16: N=5 and N=50 add zero SQL, stay read-only, and reject a planted per-row query."""
+    from contextlib import ExitStack
+    from engine.meta import Meta
+    from engine.room import Room
+    from fixtures.w1_fixtures import T0
+    from test_engine_program_summaries import assert_read_only
+    from test_w4e_sql_trace_and_static_guards import _assert_constant
+
+    with ExitStack() as stack:
+        worlds = []
+        for n in (5, 50):
+            path = tmp_path / f"engine-{n}.sqlite3"
+            series = _t3_seed_trace_db(path, n)
+            store = stack.enter_context(Store.reader(path))
+            room = Room.over(store, meta=Meta(store, feeds={}, clock=lambda: T0), clock=lambda: T0)
+            worlds.append((n, room, _t3_trace_queries(room, series)))
+        traces = {}
+        for n, room, calls in worlds:
+            traces[n] = {}
+            for label, call in calls.items():
+                answer, sql = trace_sql_count(room, call)
+                assert answer["ok"] is True, (label, answer)
+                assert_read_only(sql)
+                traces[n][label] = sql
+                if isinstance(answer.get("items"), list):
+                    expected = (2 * n if label in ("owed", "relay_series") else n + (n + 1) // 2
+                                if label == "owed_dan" else n)
+                    assert len(answer["items"]) == expected, (label, n, answer)
+                if label == "fork_report":
+                    assert len(answer["data"]["programs"]) == n
+                if label == "card":
+                    assert len(answer["data"]["owed"]["items"]) == n + 1
+                if label == "report":
+                    assert len(answer["data"]["briefs"]) == n + 1
+                    assert len(answer["data"]["links"]) == n + 1
+                if label == "relay_snapshot_lumped":
+                    assert sum(s.lstrip().upper().startswith("WITH RECURSIVE") for s in sql) == 1
+                    assert len(answer["data"]["series_aps"]) > 1
+        assert traces[5].keys() == traces[50].keys()
+        for label in traces[5]:
+            _assert_constant(traces[5][label], traces[50][label], label)
+        original = Room.relay_handups
+
+        def per_row_handups(self, *args, **kwargs):
+            answer = original(self, *args, **kwargs)
+            for _ in answer["items"]:
+                self.store.read("SELECT 1")
+            return answer
+
+        with monkeypatch.context() as patch:
+            patch.setattr(Room, "relay_handups", per_row_handups)
+            planted = [trace_sql_count(room, calls["relay_handups"])[1] for _, room, calls in worlds]
+        with pytest.raises(AssertionError):
+            _assert_constant(*planted, "planted per-row hand-up reads")
+
 
 
 def _w6_mem_v2_retirement_findings(scripts: Path) -> list[str]:

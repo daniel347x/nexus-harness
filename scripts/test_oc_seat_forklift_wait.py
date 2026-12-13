@@ -5,9 +5,11 @@ a scripted wait and a fake doorbell registry. Phase 1 watches the fork; its Cond
 watches it under its own Bell with --doorbell program); two or more ring once with every launch line. Whole final
 messages, lookup-time handover and the remaining phase-2 budget. No registry is ever read. No host, no network."""
 import json
+import os
 import sys
 import time
 import uuid
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -16,9 +18,24 @@ import oc_backend
 import oc_claude
 import oc_doorbell
 import oc_seat
+from engine.seats import forks as fork_reports
+from engine.store import Store
 
 FORK = f"cc-{uuid.UUID(int=100)}"
+MANAGER_ID = f"cc-{uuid.UUID(int=2)}"
 CALLER = oc_doorbell.Caller("cc-" + str(uuid.UUID(int=1)), "claude", 1.0, "Manager-Session-219")
+
+
+def commit_report(fork=FORK, *, route="done", receipt="[ap:RECEIPT]", fork_kind="quick_fork",
+                  ring_mode=None, ring_reason=None, pending=None, pending_reason=None, summary=None,
+                  programs=(), human=None, version=None):
+    """Seed one committed seats_fork_reports row in the test's own engine store, typed field by field."""
+    with Store.open() as store:
+        return fork_reports.ForkReports(store).record(
+            fork, manager_session_num=219, manager_session_id=MANAGER_ID, fork_kind=fork_kind,
+            route_kind=route, route_summary=summary, ring_mode=ring_mode, ring_reason=ring_reason,
+            receipt_ap=receipt, human_page_ap=human, pending_program_ap=pending, pending_reason=pending_reason,
+            programs=list(programs), expected_version=version)
 
 
 class Host:
@@ -131,6 +148,13 @@ def world(monkeypatch):
         raise AssertionError("a forklift's doorbell reads no registry (no Workflowy)")
     monkeypatch.setattr(oc_seat, "Workflowy", no_workflowy)
     monkeypatch.setattr(oc_seat, "WorkflowyHTTP", lambda: Notes(state["notes"], state["reads"]))
+    # quick_result first asks the existing Room program-kind seam, then reads the authored result note.
+    # Fork-report reads still use the real Room constructor and the isolated committed SQLite rows.
+    from engine.room import Room
+    monkeypatch.setattr(Room, "open", lambda: SimpleNamespace(
+        program=lambda root: {"ok": True, "data": {"kind": "quick"}},
+        holder=lambda *args, **kwargs: {"ok": False, "error": {"code": "not_found"}},
+        store=SimpleNamespace(close=lambda: None)))
     return state
 
 
@@ -148,11 +172,17 @@ def add(world, *conductors):
         world["host"].states[row["execution_id"]] = st
 
 
-def steered(monkeypatch, route, result):
-    """forklift_wait on a final report ending STEERED `route`, with the inbox filing faked → (exit code, what was
-    filed)."""
+def steered(monkeypatch, result, *, pending=True):
+    """fork_wait on a committed STEERED row, with the inbox filing faked → (exit code, what was filed).
+
+    The final message is display evidence only; the committed pending fields are the routing authority."""
     import oc_inbox_agent
     filed = {}
+    commit_report(route="steered", summary="The receiving Conductor owns it.",
+                  pending="[ap:PROG1]" if pending else None,
+                  pending_reason=("Conductor -212 still owns its disposition and any declined launch."
+                                  if pending else None),
+                  programs=[{"program_ap": "[ap:PROG1]", "disposition": "engaged", "note": "The named program"}])
 
     def pending_relay(receipt, text, *, program=None, recommends=None):
         filed.update(receipt=receipt, program=program, text=text)
@@ -161,7 +191,7 @@ def steered(monkeypatch, route, result):
         return result
 
     def wait(sid, maximum, superseded=None, tail=None, result_text=None):
-        result_text.append(f"[ap:RECEIPT]\nROUTE: STEERED → [ap:PROG1] {route}\n"
+        result_text.append("[ap:RECEIPT]\nROUTE: STEERED → [ap:PROG1] display only\n"
                            "Conductor -212 still owns its disposition and any declined launch.\n"
                            "Worker: cc-worker · fork of the Manager\nPrograms:\n"
                            "- engaged [ap:PROG1] · The named program · Sent the request.\n")
@@ -175,7 +205,7 @@ def steered(monkeypatch, route, result):
 def test_a_pending_steer_is_held_for_the_batch_and_nothing_is_woken(world, monkeypatch, capsys):
     """The engine's keeper sends the batch that carries it: the fork's doorbell wakes no one (S-D: the dead tick wake,
     `_wake_inbox_tick`, is gone)."""
-    code, filed = steered(monkeypatch, "(pending)", {"filed": True, "n": 7, "urgent": False})
+    code, filed = steered(monkeypatch, {"filed": True, "n": 7, "urgent": False})
     out = capsys.readouterr().out
     assert code == 0 and not hasattr(oc_seat, "_wake_inbox_tick")
     assert filed["receipt"] == "[ap:RECEIPT]" and filed["program"] == "[ap:PROG1]"
@@ -185,9 +215,9 @@ def test_a_pending_steer_is_held_for_the_batch_and_nothing_is_woken(world, monke
 
 
 def test_a_delivered_pending_route_is_filed_and_an_absorbed_one_is_not(world, monkeypatch, capsys):
-    assert steered(monkeypatch, "(delivered, pending)", {"filed": True, "n": 9, "urgent": False})[1]
+    assert steered(monkeypatch, {"filed": True, "n": 9, "urgent": False})[1]
     capsys.readouterr()
-    code, filed = steered(monkeypatch, "(absorbed)", {"filed": True, "n": 10, "urgent": False})
+    code, filed = steered(monkeypatch, {"filed": True, "n": 10, "urgent": False}, pending=False)
     assert code == 0 and filed == {} and "📥" not in capsys.readouterr().out
 
 
@@ -197,7 +227,7 @@ def test_a_delivered_pending_route_is_filed_and_an_absorbed_one_is_not(world, mo
 ])
 def test_without_a_covering_inbox_the_pending_line_is_the_managers_now_and_moves_no_launch(
         world, monkeypatch, capsys, result, why):
-    code, _ = steered(monkeypatch, "(pending)", result)
+    code, _ = steered(monkeypatch, result)
     out = capsys.readouterr().out
     assert code == 0 and why in out and "this pending line is yours in this wake" in out
     assert oc_seat.PENDING_OWNER in out
@@ -206,7 +236,8 @@ def test_without_a_covering_inbox_the_pending_line_is_the_managers_now_and_moves
 
 def test_a_fork_that_did_the_job_itself_rings_now_and_cleanly(world, monkeypatch, capsys):
     """[ap:872WY3] §1 item 7: "ended, no launched Conductor, route PROCEED" was needs attention; it is a clean
-    outcome, whichever doorbell the call carries."""
+    outcome, whichever doorbell the call carries, once the report is committed."""
+    commit_report()
     for doorbell in (None, "launch", "program"):
         code, waits = run(world, monkeypatch, {FORK: 0}, doorbell=doorbell)
         assert code == 0 and code.headline == "🍴 fork done: [ap:RECEIPT]"
@@ -214,6 +245,7 @@ def test_a_fork_that_did_the_job_itself_rings_now_and_cleanly(world, monkeypatch
         out = capsys.readouterr().out
         assert "needs attention" not in out and "read [ap:" not in out
         assert world["registry"].log[-2:] == [("arm", FORK), ("disarm", FORK)]
+    commit_report(fork_kind="forklift", version=1)
     final = ("[ap:RECEIPT]\nROUTE: PROCEED\nWorker: cc-x · forklift of Manager-Session-219 (cc-m)\n"
              "Programs:\n- none · The fork did the work itself.\n")
     code, _ = run(world, monkeypatch, {FORK: 0}, final=final)
@@ -227,7 +259,8 @@ def test_a_fork_that_did_the_job_itself_rings_now_and_cleanly(world, monkeypatch
 ])
 def test_healthy_restated_final_reports_need_no_adjacent_or_mandatory_metadata(
         world, monkeypatch, fork, body):
-    """Observed healthy Claude layouts, using invented report content on both native wait routes."""
+    """Observed healthy Claude layouts, using invented display content on both native wait routes."""
+    commit_report(fork)
     report = "\n\n[ap:RECEIPT]\n" + body + "\nPrograms:\n- none · The fork answered directly."
 
     def wait(sid, maximum, superseded=None, tail=None, result_text=None):
@@ -238,11 +271,13 @@ def test_healthy_restated_final_reports_need_no_adjacent_or_mandatory_metadata(
     assert oc_seat.fork_wait(fork, doorbell="auto", max_s=1, caller=None) == 0
 
 
-@pytest.mark.parametrize("route,words", [("STEERED → [ap:OTHER] (absorbed)", "steered"),
-                                        ("WAITING for the named merge", "waiting"),
-                                        ("ASK DAN", "asking Dan")])
+@pytest.mark.parametrize("route,kind,words", [("STEERED → [ap:OTHER] (absorbed)", "steered", "steered"),
+                                              ("WAITING for the named merge", "waiting", "waiting"),
+                                              ("ASK DAN", "ask_dan", "asking Dan")])
 @pytest.mark.parametrize("fork", [FORK, "ses_fork"])
-def test_reported_no_launch_routes_are_clean_and_outcome_first(world, monkeypatch, capsys, route, words, fork):
+def test_reported_no_launch_routes_are_clean_and_outcome_first(world, monkeypatch, capsys, route, kind, words, fork):
+    commit_report(fork, route=kind, summary="The receiving Conductor owns it.")
+
     def wait(sid, maximum, superseded=None, tail=None, result_text=None):
         result_text.append(f"[ap:RECEIPT]\nROUTE: {route}\nThe receiving Conductor owns it.\n"
                            "Worker: cc-worker · fork of the Manager\nPrograms:\n"
@@ -261,23 +296,60 @@ def test_reported_no_launch_routes_are_clean_and_outcome_first(world, monkeypatc
     assert not world["registry"].armed
 
 
-@pytest.mark.parametrize("text,code,expected", [("", 0, 4), ("  \n", 0, 4), ("Created by forklift.", 0, 4),
-                                                ("ROUTE: STEERED → [ap:OTHER]", 0, 4),
-                                                ("**Reading plan (Round 1):**", 0, 4),
-                                                ("[ap:RECEIPT]\nReading plan: read the packet, then report.", 0, 4),
-                                                ("[ap:RECEIPT]\nPrograms:\n", 0, 4),
-                                                ("[ap:RECEIPT]\nROUTE: STEERED → [ap:OTHER]", 4, 4),
-                                                ("[ap:RECEIPT]\nROUTE: STEERED → [ap:OTHER]", 5, 5)])
-def test_only_a_seat_report_final_message_can_ring_success(
-        world, monkeypatch, text, code, expected):
+@pytest.mark.parametrize("text", ["", "  \n", "Created by forklift.", "ROUTE: STEERED → [ap:OTHER]",
+                                  "**Reading plan (Round 1):**",
+                                  "[ap:RECEIPT]\nReading plan: read the packet, then report.",
+                                  "[ap:RECEIPT]\nPrograms:\n",
+                                  "[ap:RECEIPT]\nROUTE: STEERED → [ap:OTHER]\nRING: AT END · routine"])
+def test_a_final_message_alone_never_rings_success(world, monkeypatch, text):
+    """A display message is never a report, however much ROUTE, Programs or RING prose it carries."""
     def wait(*args, result_text=None, **kwargs):
         result_text.append(text)
+        return 0
+    monkeypatch.setattr(oc_seat, "wait_any", wait)
+    assert oc_seat.fork_wait(FORK, doorbell="program", max_s=0, caller=CALLER) == oc_backend.EXIT_ATTENTION
+
+
+@pytest.mark.parametrize("code,expected", [(4, 4), (5, 5)])
+def test_the_waits_own_failure_code_is_kept(world, monkeypatch, code, expected):
+    def wait(*args, result_text=None, **kwargs):
+        result_text.append("[ap:RECEIPT]\nROUTE: STEERED → [ap:OTHER]")
         return code
     monkeypatch.setattr(oc_seat, "wait_any", wait)
     assert oc_seat.fork_wait(FORK, doorbell="program", max_s=0, caller=CALLER) == expected
 
 
+def test_a_committed_report_rings_success_even_with_a_plain_display_message(world, monkeypatch, capsys):
+    commit_report(receipt="[ap:RECEIPT]", route="done", programs=[
+        {"disposition": "none", "program_ap": None, "note": "The fork completed the job itself."}])
+    plain = "plain text with no receipt, route, Worker, Programs or RING lines"
+
+    def wait(*args, result_text=None, **kwargs):
+        print(plain)                                  # the native wait owns printing its display text
+        result_text.append(plain)
+        return 0
+    monkeypatch.setattr(oc_seat, "wait_any", wait)
+    code = oc_seat.fork_wait(FORK, doorbell="program", max_s=0, caller=CALLER)
+    assert code == 0 and code.headline == "🍴 fork done: [ap:RECEIPT]"
+    assert plain in capsys.readouterr().out
+
+
+def test_an_unreadable_committed_store_is_attention_with_no_ring(world, monkeypatch, capsys):
+    """The Room lookup is the authority: a store that cannot be read is attention, never a prose fallback."""
+    engine = Path(os.environ["OC_ENGINE_DIR"])
+    engine.mkdir(parents=True, exist_ok=True)
+    (engine / "engine.sqlite3").write_bytes(b"this is not a SQLite database")
+    code, waits = run(world, monkeypatch, {FORK: 0})
+    assert code == oc_backend.EXIT_ATTENTION and not isinstance(code, oc_doorbell.Outcome)
+    out = capsys.readouterr().out
+    assert "committed seats_fork_reports row could not be read" in out
+    assert "seat report" in out and "import-inflight" in out
+    assert [w[0] for w in waits.calls] == [FORK]
+    assert world["registry"].log == [("arm", FORK), ("disarm", FORK)]
+
+
 def test_a_quick_conductor_moves_the_bell_to_it_and_rings_when_it_stops(world, monkeypatch, capsys):
+    commit_report()
     row, st = conductor(7)
     add(world, (row, st))
     cid = row["execution_id"]
@@ -292,6 +364,7 @@ def test_a_quick_conductor_moves_the_bell_to_it_and_rings_when_it_stops(world, m
 
 @pytest.mark.parametrize("doorbell", [None, "launch", "program"])
 def test_a_full_program_or_doorbell_launch_rings_at_the_launch(world, monkeypatch, capsys, doorbell):
+    commit_report()
     full, _ = conductor(8, quick=False)
     add(world, (full, _))
     code, waits = run(world, monkeypatch, {FORK: 0}, doorbell=doorbell)
@@ -305,17 +378,18 @@ def test_a_full_program_or_doorbell_launch_rings_at_the_launch(world, monkeypatc
     assert code == 4 and len(waits.calls) == 1
 
 
-def test_a_quick_programs_default_doorbell_rings_at_its_launch_when_the_forklift_gives_no_ring_line(
+def test_a_quick_programs_default_doorbell_rings_at_its_launch_when_the_report_commits_no_ring(
         world, monkeypatch, capsys):
+    commit_report(ring_mode=None)
     row, st = conductor(20)
     add(world, (row, st))
     cid = row["execution_id"]
-    code, waits = run(world, monkeypatch, {FORK: 0})            # the default is auto; this report has no RING line
+    code, waits = run(world, monkeypatch, {FORK: 0})            # the default is auto; this report commits no ring mode
     assert code == 0 and [w[0] for w in waits.calls] == [FORK]
     assert world["registry"].log == [("arm", FORK), ("disarm", FORK)] and not world["registry"].armed
     out = capsys.readouterr().out
     assert f"🚀 launched: {cid} · [ap:ROOT20] · quick" in out
-    assert "🔔 no RING line in its final message: this doorbell rings now" in out
+    assert "🔔 its committed ring mode: NOW" in out
     assert "🛎️ No doorbell (" in out           # nothing watches the program
     assert f"oc_seat.sh wait {cid} --max 3000 --tail 20000`" in out
 
@@ -323,6 +397,7 @@ def test_a_quick_programs_default_doorbell_rings_at_its_launch_when_the_forklift
 @pytest.mark.parametrize("doorbell", [None, "program"])
 def test_two_programs_ring_once_now_with_every_launch_line_and_one_claude_plus_one_sol_counts_as_two(
         world, monkeypatch, capsys, doorbell):
+    commit_report(ring_mode="at_end", ring_reason="routine")
     (a, sa), (b, sb) = conductor(10), conductor(11, quick=False)
     add(world, (a, sa), (b, sb))
     final = ring_report("RING: AT END · routine\n")
@@ -347,6 +422,7 @@ def test_two_programs_ring_once_now_with_every_launch_line_and_one_claude_plus_o
 
 
 def test_a_sol_conductor_is_found_by_its_opencode_metadata(world, monkeypatch, capsys):
+    commit_report()
     world["sessions"] = [{"id": "ses_other", "metadata": {"kind": "conductor", "launched_by": "cc-someone-else"}},
                          {"id": "ses_sol1", "metadata": {"kind": "conductor", "launched_by": FORK,
                                                          "program": "[ap:ROOT99]", "quick_program": True}}]
@@ -358,15 +434,17 @@ def test_a_sol_conductor_is_found_by_its_opencode_metadata(world, monkeypatch, c
 
 
 def test_an_unreadable_runtime_rings_now_cleanly_and_says_so(world, monkeypatch, capsys):
-    """Its report's Programs: lines (seat report requires them) name what it created; the lookup gap is said."""
+    """Its committed report is present; the runtime lookup gap is said and the committed dispositions follow."""
+    commit_report(programs=[{"program_ap": "[ap:ROOT13]", "disposition": "engaged", "note": "the parser rewrite"}])
     def down():
         raise ConnectionRefusedError("connection refused")
     monkeypatch.setattr(oc_seat, "oc_sessions", down)
     code, _ = run(world, monkeypatch, {FORK: 0})
     assert code == 0 and code.headline.startswith("🍴 fork done: ")
     out = capsys.readouterr().out
-    assert ("⚠️ could not check every runtime for programs this fork launched (connection refused): its `Programs:` "
-            "lines above name what it created") in out
+    assert ("⚠️ could not check every runtime for programs this fork launched (connection refused): its "
+            "committed program dispositions follow") in out
+    assert "   engaged [ap:ROOT13] · the parser rewrite" in out
     assert "read [ap:" not in out
     add(world, conductor(13))                                  # a host match still launches; the gap is said
     row = world["host"].rows[0]
@@ -381,6 +459,7 @@ def test_an_unreadable_runtime_rings_now_cleanly_and_says_so(world, monkeypatch,
 
 
 def test_max_in_either_phase_is_2_with_the_exact_re_arm(world, monkeypatch, capsys):
+    commit_report()
     code, _ = run(world, monkeypatch, {FORK: 2}, max_s=60, doorbell="launch")
     assert code == 2
     assert f"oc_seat.sh wait --fork {FORK} --doorbell launch --max 60`" in capsys.readouterr().out
@@ -423,13 +502,16 @@ def test_superseded_is_9_and_unknown_is_5(world, monkeypatch, capsys):
 
 
 def test_no_registry_is_ever_read(world, monkeypatch):
+    commit_report()
     row, st = conductor(16)
     add(world, (row, st))
     run(world, monkeypatch, {FORK: 0, row["execution_id"]: 0})
-    assert set(world["host"].calls) == {"list", "state"}
+    # The native session/card question is not the authored Workflowy program registry.
+    assert set(world["host"].calls) == {"list", "state", "session"}
 
 
 def test_a_conductor_never_ignited_is_4_and_never_waited_on(world, monkeypatch, capsys):
+    commit_report()
     row, st = conductor(17, ignited=False)
     add(world, (row, st))
     code, waits = run(world, monkeypatch, {FORK: 0, row["execution_id"]: 0})
@@ -449,6 +531,7 @@ def test_a_conductor_never_ignited_is_4_and_never_waited_on(world, monkeypatch, 
 def test_phase_two_watches_the_conductors_own_bell(world, monkeypatch):
     """A newer Manager re-arming the Conductor's target closes this waiter (9); a refused phase-2 arm is 9; after
     phase 1 no Bell of this waiter remains on the fork's target."""
+    commit_report()
     row, st = conductor(18)
     add(world, (row, st))
     cid = row["execution_id"]
@@ -462,6 +545,7 @@ def test_phase_two_watches_the_conductors_own_bell(world, monkeypatch):
 
 
 def test_a_caller_that_is_not_a_manager_waits_unregistered(world, monkeypatch):
+    commit_report()
     row, st = conductor(19)
     add(world, (row, st))
     code, waits = run(world, monkeypatch, {FORK: 0, row["execution_id"]: 0}, caller=None, doorbell="program")
@@ -502,6 +586,7 @@ def test_wait_passes_its_tail_to_claude_only(world, monkeypatch, caller, extra, 
 @pytest.mark.parametrize("code", [0, 4])
 def test_a_stopped_quick_conductor_rings_with_its_programs_result_handle(world, monkeypatch, capsys, code):
     """The program bell's last line names quick_state's result (a later leg's, not the job), read from the root."""
+    commit_report()
     row, st = conductor(21)
     add(world, (row, st))
     cid = row["execution_id"]
@@ -515,6 +600,7 @@ def test_a_stopped_quick_conductor_rings_with_its_programs_result_handle(world, 
 
 def test_the_result_line_is_a_courtesy_never_a_failure(world, monkeypatch, capsys):
     """An unreadable root, or a quick_state with no result yet: the ring keeps its code, with no line or 'no result'."""
+    commit_report()
     row, st = conductor(22)
     add(world, (row, st))
     cid = row["execution_id"]
@@ -564,6 +650,7 @@ def test_wait_any_passes_an_explicit_tail_to_either_backend(world, monkeypatch):
                                                  (None, True, 2), ("program", True, 5)])
 def test_a_handover_during_either_lookup_is_seen_before_any_announcement_or_phase_two(
         world, monkeypatch, capsys, doorbell, quick, phase1):
+    commit_report()
     row, st = conductor(21, quick=quick)
     add(world, (row, st))
     original = oc_seat.launched_conductors
@@ -581,6 +668,7 @@ def test_a_handover_during_either_lookup_is_seen_before_any_announcement_or_phas
 
 
 def test_phase_two_gets_only_the_budget_remaining_after_phase_one_and_lookup(world, monkeypatch):
+    commit_report()
     row, st = conductor(22)
     add(world, (row, st))
     t, calls = [100.0], []
@@ -611,51 +699,65 @@ def ring_report(line):
             + line)
 
 
-@pytest.mark.parametrize("line,choice,why", [
-    ("RING: NOW · Dan asked whether the option ever existed", "now", "Dan asked whether the option ever existed"),
-    ("RING: AT END · a routine launch", "end", "a routine launch"),
-    ("**RING:** AT END — routine", "end", "routine"),
-    ("ring: at end", "end", ""),
-    ("RING: AT END · routine\nRING: NOW · his question", "now", "his question"),       # a NOW anywhere wins
-    ("RING: AT THE END · routine", "now", ""),                                         # not the form: rings now
-    ("RING: NOWHERE", "now", ""),
-    ("Nothing here is urgent, so it could ring at the end.", "now", ""),               # prose is never read
-    ("", "now", ""),
+@pytest.mark.parametrize("record,choice,why", [
+    ({"ring_mode": "now", "ring_reason": "Dan asked whether the option ever existed"},
+     "now", "Dan asked whether the option ever existed"),
+    ({"ring_mode": "at_end", "ring_reason": "a routine launch"}, "end", "a routine launch"),
+    ({"ring_mode": "at_end", "ring_reason": "  routine  "}, "end", "routine"),
+    ({"ring_mode": "at_end"}, "end", ""),
+    ({"ring_reason": "no mode committed"}, "now", "no mode committed"),
+    ({"ring_mode": None, "ring_reason": None}, "now", ""),
+    ({}, "now", ""),
 ])
-def test_the_ring_line_is_read_exactly_and_anything_else_rings_now(line, choice, why):
-    assert oc_seat.ring_choice(ring_report(line)) == (choice, why)
+def test_the_committed_ring_mode_and_reason_are_read_exactly(record, choice, why):
+    assert oc_seat.ring_choice(record) == (choice, why)
 
 
-def test_auto_rings_at_the_launch_when_the_forklift_says_now(world, monkeypatch, capsys):
+@pytest.mark.parametrize("record", [None, "", "RING: AT END · prose", [], ("at_end",)])
+def test_ring_choice_refuses_anything_but_a_committed_mapping(record):
+    with pytest.raises(TypeError):
+        oc_seat.ring_choice(record)
+
+
+def test_a_final_messages_ring_line_never_sets_the_choice():
+    """The old prose regex is gone: a committed at_end is at_end however the displayed message reads."""
+    assert oc_seat.ring_choice({"ring_mode": "at_end", "ring_reason": "routine"}) == ("end", "routine")
+    assert not hasattr(oc_seat, "RING_LINE")
+
+
+def test_auto_rings_at_the_launch_when_the_committed_mode_says_now(world, monkeypatch, capsys):
+    commit_report(ring_mode="now", ring_reason="his answer")
     row, st = conductor(30)
     add(world, (row, st))
     cid = row["execution_id"]
-    code, waits = run(world, monkeypatch, {FORK: 0, cid: 0}, final=ring_report("RING: NOW · his answer"))
+    code, waits = run(world, monkeypatch, {FORK: 0, cid: 0}, final=ring_report("RING: AT END · prose ignored"))
     out = capsys.readouterr().out
     assert code == 0 and code.headline == f"🚜 forklift launched: [ap:ROOT30] · {cid}"
-    assert [w[0] for w in waits.calls] == [FORK] and "🔔 its RING line: NOW · his answer" in out
+    assert [w[0] for w in waits.calls] == [FORK] and "🔔 its committed ring mode: NOW · his answer" in out
     assert f"oc_seat.sh wait {cid} --max 3000 --tail 20000`" in out                   # its program's own re-arm
 
 
 def test_auto_at_end_with_no_inbox_rings_at_the_launch_exactly_as_today(world, monkeypatch, capsys):
+    commit_report(ring_mode="at_end", ring_reason="a routine launch")
     row, st = conductor(31)
     add(world, (row, st))
     cid = row["execution_id"]
-    code, waits = run(world, monkeypatch, {FORK: 0, cid: 0}, final=ring_report("RING: AT END · a routine launch"))
+    code, waits = run(world, monkeypatch, {FORK: 0, cid: 0})
     out = capsys.readouterr().out
     assert code == 0 and code.headline == f"🚜 forklift launched: [ap:ROOT31] · {cid}" and [w[0] for w in waits.calls] == [FORK]
-    assert "🔔 its RING line: AT END · a routine launch" in out
+    assert "🔔 its committed ring mode: AT END · a routine launch" in out
     assert "(no inbox agent watches its program: this doorbell rings now, with its Conductor's re-arm)" in out
     assert f"oc_seat.sh wait {cid} --max 3000 --tail 20000`" in out                   # its program's own re-arm
 
 
-def test_auto_with_a_full_program_rings_at_its_launch_whatever_the_line_says(world, monkeypatch, capsys):
+def test_auto_with_a_full_program_rings_at_its_launch_whatever_the_mode_says(world, monkeypatch, capsys):
+    commit_report(ring_mode="at_end", ring_reason="routine")
     full, st = conductor(32, quick=False)
     add(world, (full, st))
-    code, waits = run(world, monkeypatch, {FORK: 0}, final=ring_report("RING: AT END · routine"))
+    code, waits = run(world, monkeypatch, {FORK: 0}, final=ring_report("RING: NOW · prose ignored"))
     out = capsys.readouterr().out
     assert code == 0 and len(waits.calls) == 1
-    assert "a full program's doorbell rings at its launch only" in out and "RING line" not in out
+    assert "a full program's doorbell rings at its launch only" in out and "committed ring mode" not in out
 
 
 def keeper_up(ia, now=None):
@@ -715,6 +817,12 @@ def test_a_program_the_inbox_watches_rings_once_at_its_stop_settled_only_on_its_
     add(world, (row, st))
     cid = row["execution_id"]
     ia = covering_inbox(cid, "[ap:ROOT21]", monkeypatch)
+    real_claim, claim_receipts = ia.claim, []
+
+    def claim_with_committed_receipt(*args, **kwargs):
+        claim_receipts.append(kwargs.get("receipt"))
+        return real_claim(*args, **kwargs)
+    monkeypatch.setattr(ia, "claim", claim_with_committed_receipt)
     world["notes"]["[ap:ROOT21]"] = quick_note()
     final = None
     if doorbell is None:
@@ -731,26 +839,34 @@ def test_a_program_the_inbox_watches_rings_once_at_its_stop_settled_only_on_its_
                 assert (family, verb) == ("node", "append_note")
                 return '{"success": true}'
 
-        human_file, report_file = tmp_path / "human.md", tmp_path / "report.md"
+        human_file, report_json = tmp_path / "human.md", tmp_path / "report.json"
         human_file.write_text("The quick program started.", encoding="utf-8")
-        report_file.write_text("ROUTE: PROCEED\nNo overlap.\nWorker: cc-worker · forklift of the Manager\n"
-                               "Programs:\n- created [ap:ROOT21] · a routine quick "
-                               "program · quick program; its worker; it needed an owner\nFor the human →\n"
-                               "RING: AT END · routine\n", encoding="utf-8")
+        report_json.write_text(json.dumps({
+            "fork_session": FORK, "manager_session_num": 219, "manager_session_id": MANAGER_ID,
+            "fork_kind": "quick_fork", "route_kind": "done", "route_summary": "No overlap.",
+            "ring_mode": "at_end", "ring_reason": "routine", "receipt_ap": "[ap:RECEIPT]",
+            "programs": [{"program_ap": "[ap:ROOT21]", "disposition": "created",
+                          "note": "a routine quick program; its worker; it needed an owner"}],
+        }), encoding="utf-8")
         capsys.readouterr()
         with monkeypatch.context() as report_patch:
             report_patch.setattr(oc_seat, "WorkflowyHTTP", ReportWrites)
-            assert oc_seat.cmd_report(SimpleNamespace(receipt="[ap:RECEIPT]", title="Routine launch",
-                                                      human_file=human_file, report_file=report_file)) == 0
+            report_patch.setattr(oc_seat, "launched_conductors", lambda fork: ([], None))
+            assert oc_seat.cmd_report(SimpleNamespace(
+                receipt="[ap:RECEIPT]", title="Routine launch", human_file=human_file, no_human=False,
+                report_json=str(report_json), report_file=None, program_json=None, program_item=None)) == 0
         receipt_out = capsys.readouterr().out
         receipt_lines = receipt_out.splitlines()
         assert len(receipt_lines) == 2
         assert receipt_lines[0].startswith("✅ report appended → [ap:RECEIPT] · human → [ap:HUMAN1] · ")
-        assert "ROUTE: PROCEED" not in receipt_out and "For the human → [ap:HUMAN1]" in receipt_lines[1]
-        # The fork constructs its final message from its own report.md plus the receipt's [ap:HUMAN1].
-        final = "[ap:RECEIPT]\n" + report_file.read_text(encoding="utf-8").replace(
-            "For the human →", "For the human → [ap:HUMAN1]", 1)
-        assert final.startswith("[ap:RECEIPT]\nROUTE: PROCEED") and "For the human → [ap:HUMAN1]" in final
+        assert receipt_lines[1] == ("Final message: [ap:RECEIPT] on line 1, then your account with "
+                                    "For the human → [ap:HUMAN1].")
+        assert "ROUTE:" not in receipt_out
+        final = "[ap:RECEIPT]\nThe quick program started. For the human → [ap:HUMAN1]"
+    else:
+        commit_report(ring_mode="at_end", ring_reason="routine", programs=[
+            {"program_ap": "[ap:ROOT21]", "disposition": "created",
+             "note": "a routine quick program; its worker; it needed an owner"}])
 
     if restated:
         final = ("[ap:RECEIPT]\n\nThe independent audit is running; its answer arrives at the program stop.\n\n"
@@ -770,6 +886,7 @@ def test_a_program_the_inbox_watches_rings_once_at_its_stop_settled_only_on_its_
     assert "arm no doorbell of your own" not in out and "🏁 its program stopped (📥1)" in out
     assert "📌 result [ap:LEG2] · quick_state done · program [ap:ROOT21]\n🏁 its program stopped (📥1)" in out
     assert out.endswith("🏁 its program stopped (📥1): [ap:ROOT21] finished, Result ready: [ap:LEG2]\n")
+    assert claim_receipts == ["[ap:RECEIPT]"]            # the committed receipt, never a scrape of the final prose
     item = ia.load()["items"]["1"]
     assert item["state"] == "delivering" and item["delivery"]["call"] == CALL and "printed_at" not in item["delivery"]
     assert ia.waiting(ia.load()) == [] and not ia.load()["watches"][cid].get("claim")
@@ -779,6 +896,7 @@ def test_a_program_the_inbox_watches_rings_once_at_its_stop_settled_only_on_its_
 
 def test_the_report_is_marked_printed_only_after_the_whole_notice_is_written_then_its_receipt_settles_it(
         world, monkeypatch, capsys):
+    commit_report(ring_mode="at_end", ring_reason="routine")
     row, st = conductor(22)
     add(world, (row, st))
     cid = row["execution_id"]
@@ -818,6 +936,7 @@ def test_an_exception_after_taking_the_stop_never_marks_it_printed(monkeypatch, 
 
 
 def test_auto_now_leaves_the_program_with_the_inbox(world, monkeypatch, capsys):
+    commit_report(ring_mode="now", ring_reason="a question for Dan")
     row, st = conductor(23)
     add(world, (row, st))
     cid = row["execution_id"]
@@ -833,6 +952,7 @@ def test_auto_now_leaves_the_program_with_the_inbox(world, monkeypatch, capsys):
                                  "this Manager is no longer the current primary (Manager-Session-220 is)"])
 def test_auto_at_end_rings_now_exactly_as_today_when_any_piece_of_the_receipt_is_missing(
         world, monkeypatch, capsys, why):
+    commit_report(ring_mode="at_end", ring_reason="routine")
     row, st = conductor(24)
     add(world, (row, st))
     cid = row["execution_id"]
@@ -854,6 +974,7 @@ def test_a_claim_that_cannot_be_made_claims_nothing_and_a_refused_one_takes_the_
     closed between the doorbell's look and its claim) takes the no-inbox path, never "the inbox agent watches its
     program": auto rings now with its headline and the Conductor's re-arm; an explicit program doorbell waits on the
     Conductor itself. No claim is left on any row."""
+    commit_report(ring_mode="at_end", ring_reason="routine")
     row, st = conductor(25)
     add(world, (row, st))
     cid = row["execution_id"]
@@ -889,6 +1010,7 @@ def test_a_claim_that_cannot_be_made_claims_nothing_and_a_refused_one_takes_the_
 
 
 def test_at_max_the_claim_is_let_go_and_the_batch_carries_the_stop(world, monkeypatch, capsys):
+    commit_report(ring_mode="at_end", ring_reason="routine")
     row, st = conductor(26)
     add(world, (row, st))
     cid = row["execution_id"]
@@ -903,6 +1025,7 @@ def test_at_max_the_claim_is_let_go_and_the_batch_carries_the_stop(world, monkey
 
 
 def test_a_handover_lets_go_of_a_claimed_stop_and_the_batch_carries_it(world, monkeypatch, capsys):
+    commit_report(ring_mode="at_end", ring_reason="routine")
     row, st = conductor(27)
     add(world, (row, st))
     cid = row["execution_id"]
@@ -918,6 +1041,7 @@ def test_a_handover_lets_go_of_a_claimed_stop_and_the_batch_carries_it(world, mo
 
 
 def test_a_manager_no_longer_the_primary_lets_its_stop_go_to_the_batch(world, monkeypatch, capsys):
+    commit_report(ring_mode="at_end", ring_reason="routine")
     row, st = conductor(28)
     add(world, (row, st))
     cid = row["execution_id"]
@@ -934,6 +1058,7 @@ def test_a_manager_no_longer_the_primary_lets_its_stop_go_to_the_batch(world, mo
 
 def test_a_newer_claim_takes_the_stop_and_the_older_doorbell_stops(world, monkeypatch, capsys):
     import os
+    commit_report(ring_mode="at_end", ring_reason="routine")
     row, st = conductor(29)
     add(world, (row, st))
     cid = row["execution_id"]
@@ -946,6 +1071,7 @@ def test_a_newer_claim_takes_the_stop_and_the_older_doorbell_stops(world, monkey
 
 
 def test_a_halt_stays_the_inbox_s_while_the_claimant_waits_for_the_end(world, monkeypatch, capsys):
+    commit_report(ring_mode="at_end", ring_reason="routine")
     row, st = conductor(34)
     add(world, (row, st))
     cid = row["execution_id"]
@@ -968,6 +1094,7 @@ def test_a_halt_stays_the_inbox_s_while_the_claimant_waits_for_the_end(world, mo
 def test_at_max_only_a_silent_keeper_makes_the_call_name_the_conductors_re_arm(world, monkeypatch, capsys, change):
     """The watch is the engine's, not the inbox's: an inbox standing down leaves the stop to the engine (it then goes
     to the primary at once), so the call arms nothing; only a keeper that stopped passing leaves it unheard."""
+    commit_report(ring_mode="at_end", ring_reason="routine")
     row, st = conductor(35)
     add(world, (row, st))
     cid = row["execution_id"]
@@ -993,6 +1120,7 @@ def test_at_max_only_a_silent_keeper_makes_the_call_name_the_conductors_re_arm(w
 
 
 def test_a_stop_it_cannot_take_is_left_to_the_inbox_never_retried_in_a_loop(world, monkeypatch, capsys):
+    commit_report(ring_mode="at_end", ring_reason="routine")
     row, st = conductor(33)
     add(world, (row, st))
     cid = row["execution_id"]

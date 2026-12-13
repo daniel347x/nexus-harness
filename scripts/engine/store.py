@@ -71,7 +71,7 @@ import time
 from typing import Any, Callable, Iterator, Sequence
 import weakref
 
-MODULES = ("engine", "seats", "meta", "sb", "desk", "alloc", "mark", "msg", "strand", "dk", "prog")  # each writes only tables named "<module>_…"
+MODULES = ("engine", "seats", "meta", "sb", "desk", "alloc", "mark", "msg", "strand", "dk", "prog", "relay")  # each writes only tables named "<module>_…"
 # The closed cross-module outbox allowlist (spec [ap:L7WER9] §6.1): a declared multi-module write is legal only
 # between these pairs. ("meta", "prog") is W6-Engine-Typed's one addition, strictly for typed_migrate.py's atomic
 # cutover commit; no other pair is added.
@@ -118,6 +118,11 @@ CODE_SCHEMA_MODULES: dict[str, tuple[str, str]] = {
     "prog.records": ("engine.prog.schema", "PROG_SCHEMA"),
     "prog.boom": ("engine.prog.boom", "BOOM_SCHEMA"),
     "prog.bookkeeping": ("engine.prog.bookkeeping", "BOOKKEEPING_SCHEMA"),
+    "prog.cards": ("engine.prog.cards", "CARDS_SCHEMA"),
+    "prog.reports": ("engine.prog.reports", "REPORTS_SCHEMA"),
+    "prog.rows": ("engine.prog.rows", "ROWS_SCHEMA"),
+    "seats.forks": ("engine.seats.forks", "FORKS_SCHEMA"),
+    "relay": ("engine.relay.schema", "RELAY_SCHEMA"),
     "dk": ("engine.dk.schema", "DK_SCHEMA"),
 }
 # The lazy resolution cache: one import and one ``len()`` per schema name per process, only ever filled when a live
@@ -244,24 +249,32 @@ STRAND_KINDS: tuple = ("strand.recorded",)
 DK_KINDS: tuple = ("decision.opened", "decision.answered", "decision.applied",
                    "decision.closed", "decision.resume_paid")
 # The program records' facts (W4-B §2.1): each written by the prog package alone, beside its own rows in one
-# transaction — plus the queue's own invalidation so W4-E's SnapshotBuilder hears every SealQueue change.
+# transaction — plus the queue's own invalidation so W4-E's SnapshotBuilder hears every SealQueue change, and Tail
+# Packet 3's four card/owed/report/row change facts the followers read (each still prog's alone).
 PROG_KINDS: tuple[str, ...] = ("prog.record_changed", "prog.wait_changed", "prog.sealed", "prog.reopened",
-                               "prog.seal_request_changed", "prog.pause_changed", "prog.config_changed")
+                               "prog.seal_request_changed", "prog.pause_changed", "prog.config_changed",
+                               "prog.card_changed", "prog.owed_changed", "prog.report_changed", "prog.row_changed")
 # The seats' notification (W4-E P1 §5.1): a program Conductor tenure opened or ended, written by the seats package
-# alone beside its own rows in the same transaction; standing roles emit none.
-SEATS_KINDS: tuple[str, ...] = ("tenure.changed",)
+# alone beside its own rows in the same transaction; standing roles emit none. "fork.reported" (Tail Packet 3) is a
+# fork report's own record, likewise seats' alone.
+SEATS_KINDS: tuple[str, ...] = ("tenure.changed", "fork.reported")
 MARK_EVENT_KINDS: tuple[str, ...] = (
     "mark.changed", "mark.note_changed", "mark.view_changed", "mark.tag_def_changed", "mark.meta_changed",
 )
+# The series relay's facts (Tail Packet 3 §4.1): each written by the relay package alone beside its own rows in the
+# same transaction — a series root, a leg, a delegated piece check or an audit changed.
+RELAY_KINDS: tuple[str, ...] = ("relay.series_changed", "relay.leg_changed", "relay.piece_check_changed",
+                                "relay.audit_changed")
 EVENT_KINDS: tuple = (META_KINDS + SB_KINDS + ALLOC_KINDS + MSG_KINDS + STRAND_KINDS + DK_KINDS
-                      + SEATS_KINDS + PROG_KINDS + MARK_EVENT_KINDS)
+                      + SEATS_KINDS + PROG_KINDS + MARK_EVENT_KINDS + RELAY_KINDS)
 # kind → the module that may record it: one writer per kind (§7). steer.arrived is Meta's alone: the watches read it
 # (§19), and never write it.
 WRITERS: dict = {**{k: ("meta",) for k in META_KINDS}, **{k: ("sb",) for k in SB_KINDS},
                  **{k: ("alloc",) for k in ALLOC_KINDS}, **{k: ("msg",) for k in MSG_KINDS},
                  **{k: ("strand",) for k in STRAND_KINDS}, **{k: ("dk",) for k in DK_KINDS},
                  **{k: ("seats",) for k in SEATS_KINDS},
-                 **{k: ("prog",) for k in PROG_KINDS}, **{k: ("mark",) for k in MARK_EVENT_KINDS}}
+                 **{k: ("prog",) for k in PROG_KINDS}, **{k: ("mark",) for k in MARK_EVENT_KINDS},
+                 **{k: ("relay",) for k in RELAY_KINDS}}
 
 _NAME = re.compile(r"^(?P<module>[a-z]+)(?:\.[a-z][a-z0-9_]*)?$")
 _TRUSTED, _READ_ONLY = object(), object()
@@ -610,7 +623,7 @@ def _classify_restore_marker(marker_path: Path) -> dict[str, Any] | None:
 #   id=engine@Store,
 #   slice_labels=opc-engine,opc-data-map,
 #   kind=ast,
-#   comment=One prefix-authorized SQLite store with hydrated additive schemas (schema-only quick_check(table) permits SQLite's internal ADD COLUMN CHECK validation on an owned table only), subset-only nested BEGIN IMMEDIATE writes, read-only WAL snapshots and one writer per journal kind including MARK_EVENT_KINDS. last_tx_event_id comes from the root Tx only after COMMIT and stays None on rollback or event-free writes. Explicit min_writer_version/min_reader_version breaking floors (Step 9, DEFAULT 0) fence stale builds at Store.schema, the outermost Store.write and Act.intend alone, while Store.check_reader_floors refuses a stale reader live without closing it; additive releases never lock an old build out. Typed guarded once intents retain the Step 8 old-writer trigger; closed-allowlist retirement verifies copied rows and foreign keys. Group N restore receipts commit holds before acknowledgment or quarantine and readers report restore state without writing. One re-entrant lock protects the connection across threads.,
+#   comment=One prefix-authorized SQLite store across engine, seats, meta, sb, desk, alloc, mark, msg, strand, dk, prog and relay with hydrated additive schemas (schema-only quick_check(table) permits SQLite's internal ADD COLUMN CHECK validation on an owned table only), subset-only nested BEGIN IMMEDIATE writes, read-only WAL snapshots and one writer per journal kind including MARK_EVENT_KINDS, RELAY_KINDS, fork.reported and prog.{card,owed,report,row}_changed. last_tx_event_id comes from the root Tx only after COMMIT and stays None on rollback or event-free writes. Explicit min_writer_version/min_reader_version breaking floors (Step 9, DEFAULT 0) fence stale builds at Store.schema, the outermost Store.write and Act.intend alone via CODE_SCHEMA_MODULES, while Store.check_reader_floors refuses a stale reader live without closing it; additive releases never lock an old build out. Typed guarded once intents retain the Step 8 old-writer trigger; closed-allowlist retirement verifies copied rows and foreign keys. Group N restore receipts commit holds before acknowledgment or quarantine and readers report restore state without writing. One re-entrant lock protects the connection across threads.,
 # ]
 class Store:
     """One engine store: one SQLite connection with the prefix rule, the schema versions and the once-only acts,

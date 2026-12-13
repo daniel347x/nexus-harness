@@ -1,42 +1,67 @@
-/* Size-only origin diagnostics and one quota-recovery attempt. Journal owners decide what is disposable. */
+/* Size-only origin diagnostics, typed-record wrapping and one quota-recovery attempt. Journal owners decide what is disposable. */
 'use strict';
 (function(root) {
   const FINISHED_BYTES=512*1024, FINISHED_COUNT=50;
-  const families=[
-    ['Phone Send journals',key=>key.startsWith('pane_m_v1:send:')],
-    ['Phone draft mirror',key=>key==='pane_m_v1:draft'],
-    ['Phone originals',key=>key==='pane_m_v1:original'],
-    ['Main draft edit records',key=>key.startsWith('pane_m_v1:drafts') || key.startsWith('pane_drafts_v1')],
-    ['OpenCode journals',key=>key.startsWith('pane_m_v1:manager:opencode:') || key.startsWith('pane_manager_v1:opencode:')],
-    ['Phone controls',key=>key.startsWith('pane_m_v1:control:')],
-    ['Note edit records',key=>key.startsWith('opc_note_draft_v1:')],
-    ['Reply drafts',key=>key.startsWith('pane_reply') || key.startsWith('pane_m_v1:reply')],
-    ['Desktop Send journals',key=>key.startsWith('pane_claude_send_v1')],
-    ['Desktop controls',key=>key.startsWith('pane_claude_control_v1')],
-    ['Desktop drafts and originals',key=>['pane_draft','pane_manager_draft_v1','pane_last_sent','pane_originals_v1'].includes(key) || key.startsWith('pane_manager_original_v1:')],
-    ['View history',key=>key.startsWith('pane_view_history_v1:')],
-    ['Journal exports',key=>key.startsWith('pane_claude_journal_quarantine_v1')],
-    ['Settings and other',()=>true],
-  ];
+  // The origin's key families are the server's declaration (GET /api/app/metadata, storage_families); this file keeps
+  // no list of its own, so a renamed key family moves in one place.
+  function appMetadata() {
+    const holder=root.opcAppMetadata;
+    if(!holder || typeof holder!=='object') throw new Error('browser-storage.js: app metadata is not loaded; app-metadata.js must run before any storage consumer');
+    const payload=typeof holder.get==='function'?holder.get():holder;
+    if(!payload || typeof payload!=='object') throw new Error('browser-storage.js: app metadata is empty');
+    return payload;
+  }
+  // Explicit matches keep declaration order; the declared fallback family takes only keys no explicit family matched.
+  function families() {
+    const declared=appMetadata().storage_families;
+    if(!Array.isArray(declared)) throw new Error('browser-storage.js: app metadata carries no storage_families');
+    return declared.map(family=>{
+      const exact=[].concat(family?.exact || []), prefixes=[].concat(family?.prefixes || []);
+      return {label:family?.label,fallback:family?.fallback===true,
+        matches:key=>exact.includes(key) || prefixes.some(prefix=>key.startsWith(prefix))};
+    });
+  }
   const bytes=(key,value)=>2*(key.length+value.length);
   // @beacon[
   //   id=opc-pane@measureBrowserStorage,
-  //   slice_labels=opc-pane,
+  //   slice_labels=opc-pane,opc-app-surface,
   //   kind=ast,
-  //   comment=Counts origin-local key and value UTF-16 bytes by kind without returning text or secrets; unreadable storage is explicitly partial. Marks live on the server and add no browser-local cache here.,
+  //   comment=Counts origin-local key and value UTF-16 bytes by kind without returning text or secrets, classifying through the server's storage_families (exact keys, prefixes and its one fallback) read at call time; unreadable storage is explicitly partial. Beside it, wrapRecord/unwrapRecord read and write the typed version-1 browser record and hand a pre-cutover plain record back untouched, so an unsent draft is never dropped. Marks live on the server and add no browser-local cache here.,
   // ]
   function measure(storage) {
-    const kinds=Object.fromEntries(families.map(([name])=>[name,{keys:0,bytes:0}]));
+    const list=families();
+    const kinds=Object.fromEntries(list.map(({label})=>[label,{keys:0,bytes:0}]));
     let totalBytes=0,complete=true;
     try {
       for(let i=0;i<storage.length;i++) {
         const key=storage.key(i); if(typeof key!=='string') continue;
         const value=storage.getItem(key); if(typeof value!=='string') { complete=false;continue; }
-        const kind=families.find(([,matches])=>matches(key))[0],size=bytes(key,value);
+        const kind=(list.find(family=>family.matches(key)) || list.find(family=>family.fallback)).label,size=bytes(key,value);
         kinds[kind].keys++;kinds[kind].bytes+=size;totalBytes+=size;
       }
     } catch(_) { complete=false; }
     return {totalBytes,kinds,complete};
+  }
+  // The typed record a new browser-local write uses: its kind, its own id, the marks target it belongs to, the server
+  // revision it was written against, and its payload. Pure data; nothing here reads or rewrites stored text.
+  function wrapRecord(kind,id,targetRef,revision,payload) {
+    return {schema_version:1,record_kind:kind,record_id:id,target_ref:targetRef,revision,payload};
+  }
+  // Read one stored record without loss. A version-1 record comes back as it was written (its kind checked against
+  // expectedKind when one is given); an explicitly versioned record must be version 1. Older unversioned draft JSON
+  // (or the plain words) written before this
+  // cutover — comes back as a schema_version 0 record still carrying its own payload, so an unsent Dan draft is read,
+  // not discarded: `(unwrapped.payload ?? unwrapped).text` is the draft either way.
+  function unwrapRecord(raw,expectedKind) {
+    let parsed=raw;
+    if(typeof raw==='string') { try { parsed=JSON.parse(raw); } catch(_) { parsed=raw; } }
+    if(parsed && typeof parsed==='object' && Object.prototype.hasOwnProperty.call(parsed,'schema_version')) {
+      if(parsed.schema_version!==1) throw new Error('browser storage record has unsupported schema_version '+parsed.schema_version);
+      if(expectedKind!=null && parsed.record_kind!==expectedKind)
+        throw new Error('browser storage record '+parsed.record_id+' is '+parsed.record_kind+', not '+expectedKind);
+      return parsed;
+    }
+    return {schema_version:0,record_kind:expectedKind || (parsed && typeof parsed==='object' ? parsed.record_kind || null : null),payload:parsed,legacy:true};
   }
   function describe(storage) {
     const report=measure(storage),size=value=>(value/1024).toFixed(1)+' KiB';
@@ -51,7 +76,7 @@
   const quota=error=>error?.name==='QuotaExceededError' || error?.name==='NS_ERROR_DOM_QUOTA_REACHED' || error?.code===22 || error?.code===1014;
   // @beacon[
   //   id=opc-pane@writeBrowserStorage,
-  //   slice_labels=opc-pane,
+  //   slice_labels=opc-pane,opc-app-surface,
   //   kind=ast,
   //   comment=Writes and verifies exact bytes before returning; only a quota error invokes the caller's finished-journal collector and retries once. Remaining failures report size-only storage kinds beside the existing draft-copy guidance; no transport or draft deletion.,
   // ]
@@ -79,7 +104,7 @@
       return all || used>FINISHED_BYTES || count>FINISHED_COUNT;
     }).reverse(); // Free oldest first; the current write's kept record is never a collection target.
   }
-  const api={measure,describe,failure,write,expired,bytes,quota,FINISHED_BYTES,FINISHED_COUNT};
+  const api={measure,describe,failure,write,expired,wrapRecord,unwrapRecord,bytes,quota,FINISHED_BYTES,FINISHED_COUNT};
   root.opcBrowserStorage=api;
   if(typeof module!=='undefined') module.exports=api;
 })(globalThis);
