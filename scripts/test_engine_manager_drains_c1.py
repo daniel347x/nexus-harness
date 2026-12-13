@@ -3,6 +3,7 @@ fail-closed Room.tenures drains (WO-3). Real Store, real modules; no W4-A accept
 from __future__ import annotations
 
 import asyncio
+from types import SimpleNamespace
 
 import pytest
 
