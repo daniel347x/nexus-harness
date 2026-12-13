@@ -655,11 +655,13 @@ def test_phase_four_b_v1_byte_index_migration_seeds_idle_scalar_cache_without_na
 
 
 def legacy_controls(root, rows, *, dead_bytes=0):
-    """A genuine v1 database: no typed table exists before the atomic startup transfer."""
+    """A genuine v1 database, including its globally named receipt acceptance index."""
     root.mkdir(parents=True, exist_ok=True)
     with sqlite3.connect(root / "host.sqlite3") as db:
         db.execute("CREATE TABLE agy_records(kind TEXT NOT NULL,host_uuid TEXT NOT NULL,record_key TEXT NOT NULL,"
                    "body TEXT NOT NULL,PRIMARY KEY(kind,host_uuid,record_key))")
+        db.execute("CREATE INDEX agy_receipts_by_acceptance ON agy_records("
+                   "host_uuid,COALESCE(json_extract(body,'$.accepted_at'),0),record_key) WHERE kind='receipt'")
         db.execute("CREATE TABLE agy_versions(host_uuid TEXT PRIMARY KEY,version INTEGER NOT NULL,updated_at REAL,"
                    "program TEXT,socket TEXT,parent TEXT,records_version INTEGER NOT NULL DEFAULT 0)")
         db.execute("INSERT INTO agy_versions(host_uuid,version) VALUES (?,1)", (HOST,))
@@ -698,6 +700,61 @@ def transfer_rows():
         rows.extend([(kind, HOST, f"2:{kind}", body),
                      (kind, HOST, f"1:{kind}", {**body, "generation": 1})])
     return rows
+
+
+@pytest.mark.parametrize("legacy", [True, False], ids=["first-v1-open", "fresh"])
+def test_receipt_acceptance_index_serves_both_readers_on_first_open(tmp_path, monkeypatch, legacy):
+    """No reopen may repair the index before either actual indexed reader is exercised."""
+    import ast
+    import inspect
+    import textwrap
+    from claude_headless import agy_reads
+    from claude_headless.antigravity import Native
+    from claude_headless.store import Store
+    root = tmp_path / "host"
+    if legacy:
+        legacy_controls(root, transfer_rows())
+    original, statements = sqlite3.connect, []
+    def connect(*args, **kwargs):
+        db = original(*args, **kwargs)
+        db.set_trace_callback(statements.append)
+        return db
+    monkeypatch.setattr(sqlite3, "connect", connect)
+    store = Store(root)
+    try:
+        if not legacy:
+            store.agy_put("execution", HOST, {"host_uuid": HOST, "execution_id": EID, "state": "ready"})
+            store.agy_put("receipt", HOST, {"message_uuid": "send-1", "generation": 1, "accepted_at": 1,
+                                          "original": "Exact input", "completed": False}, "send-1")
+        assert tuple(store.db.execute(
+            "SELECT type,name,tbl_name FROM sqlite_master WHERE name='agy_receipts_by_acceptance'").fetchone()) == (
+                "index", "agy_receipts_by_acceptance", "agy_sends")
+        assert [row["name"] for row in store.db.execute(
+            "PRAGMA index_info(agy_receipts_by_acceptance)")] == ["host_uuid", "accepted_at", "message_uuid"]
+        page = agy_reads.inputs_page(store.db, EID)
+        assert page["complete"] and [row["id"] for row in page["inputs"]] == ["send-1"]
+        tree = ast.parse(textwrap.dedent(inspect.getsource(Native.reconcile_receipts)))
+        queries = [node.value for node in ast.walk(tree) if isinstance(node, ast.Constant)
+                   and isinstance(node.value, str) and node.value.startswith(
+                       "SELECT message_uuid FROM agy_sends INDEXED BY agy_receipts_by_acceptance")]
+        assert len(queries) == 1
+        assert [row[0] for row in store.db.execute(queries[0], (HOST, 1))] == ["send-1"]
+        if legacy:
+            drop = statements.index("DROP TABLE agy_records")
+            create = next(index for index, sql in enumerate(statements)
+                          if sql.startswith("CREATE INDEX IF NOT EXISTS agy_receipts_by_acceptance"))
+            begin = max(index for index, sql in enumerate(statements[:drop]) if sql == "BEGIN")
+            commit = next(index for index in range(drop + 1, len(statements)) if statements[index] == "COMMIT")
+            assert begin < drop < create < commit
+    finally:
+        store.db.close()
+    # Idempotence is a separate assertion, never a prerequisite for the first-open checks above.
+    reopened = Store(root)
+    try:
+        assert reopened.db.execute(
+            "SELECT tbl_name FROM sqlite_master WHERE name='agy_receipts_by_acceptance'").fetchone()[0] == "agy_sends"
+    finally:
+        reopened.db.close()
 
 
 def test_phase_four_c_atomic_transfer_only_control_kinds_and_direct_drop(tmp_path, monkeypatch):

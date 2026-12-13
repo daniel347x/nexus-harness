@@ -97,6 +97,178 @@ def test_direct_v1_drop_and_open_escalation_transfer(tmp_path, v2):
         store.db.close()
 
 
+def legacy_incident(sid, rid, **values):
+    """The baseline attention body, retaining its original identity, detail and clock."""
+    return {'incident_id': rid, 'execution_id': 'cc-' + sid, 'native_uuid': sid,
+            'generation': 1, 'time': 123.25, 'category': 'reconstruction_failed',
+            'detail': {'message': 'Original diagnostic 雪', 'session': sid},
+            'escalation': {'status': 'pending', 'target': 'Dan'}, **values}
+
+
+def legacy_incidents(root, records, incidents):
+    """Seed v1 directly, before any current Store has created or migrated its schema."""
+    root.mkdir()
+    with sqlite3.connect(root / 'host.sqlite3') as db:
+        db.execute('CREATE TABLE sessions(sid TEXT PRIMARY KEY,record TEXT NOT NULL)')
+        db.execute('CREATE TABLE incidents(sid TEXT,rid TEXT,body TEXT,PRIMARY KEY(sid,rid))')
+        db.executemany('INSERT INTO sessions VALUES (?,?)', records.items())
+        db.executemany('INSERT INTO incidents VALUES (?,?,?)', [
+            (sid, rid, json.dumps(body, ensure_ascii=False) if isinstance(body, dict) else body)
+            for sid, rid, body in incidents])
+
+
+def assert_session_scoped_escalations(db):
+    columns = list(db.execute('PRAGMA table_info(escalations)'))
+    assert [row['name'] for row in sorted(columns, key=lambda row: row['pk']) if row['pk']] == ['sid', 'id']
+    assert [row['name'] for row in db.execute('PRAGMA index_info(escalations_by_session)')] == ['sid', 'status']
+
+
+def resolve_shared_escalations(store, sids, rid):
+    """Use the real singular readers and resolver, without a live host or native process."""
+    host = SimpleNamespace(store=store, sessions={}, changed=asyncio.Event(),
+                           state=lambda sid: store.get('sessions', sid))
+    supervisor = Supervisor(host, clock=lambda: 500.5)
+    first, second = sids
+    before = store.incident(second, rid)
+    assert supervisor.resolve_incident(first, rid, 'Handled first session')['resolved_at'] == 500.5
+    assert store.incident(second, rid) == before
+    assert store.incident(first, rid)['disposition'] == 'Handled first session'
+    assert store.get('sessions', first)['pending_escalations'] == []
+    assert store.get('sessions', second)['pending_escalations']
+    supervisor.resolve_incident(second, rid, 'Handled second session')
+    assert store.incident(second, rid)['disposition'] == 'Handled second session'
+    assert store.incident(first, rid)['disposition'] == 'Handled first session'
+    assert {row[0] for row in store.db.execute('SELECT status FROM escalations')} == {'resolved'}
+
+
+@pytest.mark.parametrize('rid', [
+    hashlib.sha256(json.dumps([1, 'reconstruction_failed', None, None], sort_keys=True).encode()).hexdigest(),
+    'adoption-1-lock_held', 'root-search-hook-1-default', 'undecodable-session-record',
+], ids=['baseline-hash', 'adoption', 'root-search', 'undecodable'])
+@pytest.mark.parametrize('duplicate', [False, True], ids=['single', 'duplicate-pending'])
+def test_cutover_session_scoped_legacy_escalation_identity(tmp_path, rid, duplicate):
+    root = tmp_path / 'legacy'
+    sids = [str(uuid.uuid4()), str(uuid.uuid4())]
+    records = {sid: json.dumps(record(sid, pending_escalations=[rid] * (2 if duplicate else 1))) for sid in sids}
+    bodies = {sid: legacy_incident(sid, rid) for sid in sids}
+    legacy_incidents(root, records, [(sid, rid, bodies[sid]) for sid in sids])
+    store = Store(root)
+    try:
+        assert_session_scoped_escalations(store.db)
+        assert dict(store.db.execute('SELECT sid,record FROM sessions')) == records
+        assert store.db.execute('SELECT COUNT(*) FROM escalations').fetchone()[0] == 2
+        for sid in sids:
+            assert store.incident(sid, rid) == {**bodies[sid], 'disposition': None, 'resolved_at': None}
+        resolve_shared_escalations(store, sids, rid)
+    finally:
+        store.db.close()
+
+
+@pytest.mark.parametrize('writer', ['store', 'supervisor'])
+def test_live_session_scoped_explicit_escalation_identity(store, writer):
+    sids, rid = [str(uuid.uuid4()), str(uuid.uuid4())], 'adoption-1-lock_held'
+    host = SimpleNamespace(store=store, sessions={}, changed=asyncio.Event())
+    supervisor = Supervisor(host, clock=lambda: 123.25)
+    for sid in sids:
+        rec = record(sid, pending_escalations=[rid] if writer == 'store' else [])
+        store.put('sessions', sid, rec)
+        if writer == 'store':
+            store.put('escalations', sid, legacy_incident(sid, rid), rid)
+        else:
+            alert = supervisor.incident(rec, 'reconstruction_failed', attention=True, key=rid,
+                                        detail={'session': sid})
+            assert supervisor.incident(rec, 'reconstruction_failed', attention=True, key=rid) == (
+                store.incident(sid, rid))
+            assert alert['incident_id'] == rid
+    assert store.db.execute('SELECT COUNT(*) FROM escalations').fetchone()[0] == 2
+    assert {store.incident(sid, rid)['native_uuid'] for sid in sids} == set(sids)
+    resolve_shared_escalations(store, sids, rid)
+
+
+@pytest.mark.parametrize('abort', [False, True], ids=['commit', 'rollback'])
+def test_existing_global_escalation_key_upgrade_is_atomic_and_lossless(tmp_path, monkeypatch, abort):
+    root = tmp_path / 'legacy'
+    root.mkdir()
+    rows = [('open', 'one', 'auth', 'open', '{"detail":{"exact":"雪"}}', 12.25, None),
+            ('done', 'two', 'auth', 'resolved', '{"disposition":"Handled"}', 2.5, 10.75),
+            (None, 'three', 'auth', 'open', '{}', 3.5, None)]
+    with sqlite3.connect(root / 'host.sqlite3') as db:
+        db.execute('CREATE TABLE escalations(id TEXT PRIMARY KEY,sid TEXT NOT NULL,kind TEXT NOT NULL,'
+                   "status TEXT NOT NULL CHECK(status IN ('open','resolved')),"
+                   'detail_json TEXT NOT NULL CHECK(json_valid(detail_json)),created_at REAL NOT NULL,resolved_at REAL)')
+        db.execute('CREATE INDEX escalations_by_session ON escalations(sid,status)')
+        db.executemany('INSERT INTO escalations VALUES (?,?,?,?,?,?,?)', rows)
+    original = sqlite3.connect
+    if abort:
+        def connect(*args, **kwargs):
+            db = original(*args, **kwargs)
+            db.set_authorizer(lambda action, name, *_: sqlite3.SQLITE_DENY
+                              if action == sqlite3.SQLITE_DROP_TABLE and name == 'escalations' else sqlite3.SQLITE_OK)
+            return db
+        monkeypatch.setattr(sqlite3, 'connect', connect)
+        with pytest.raises(sqlite3.DatabaseError):
+            Store(root)
+        with original(root / 'host.sqlite3') as db:
+            assert list(db.execute('SELECT * FROM escalations ORDER BY rowid')) == rows
+            assert {row[1]: row[5] for row in db.execute('PRAGMA table_info(escalations)')}['sid'] == 0
+            assert not db.execute("SELECT 1 FROM sqlite_master WHERE name='escalations_new'").fetchone()
+        monkeypatch.setattr(sqlite3, 'connect', original)
+    for _ in range(2):
+        store = Store(root)
+        try:
+            assert_session_scoped_escalations(store.db)
+            assert [tuple(row) for row in store.db.execute('SELECT * FROM escalations ORDER BY rowid')] == rows
+        finally:
+            store.db.close()
+
+
+def test_fresh_session_scoped_escalation_schema_is_idempotent(tmp_path):
+    for _ in range(2):
+        store = Store(tmp_path / 'state')
+        try:
+            assert_session_scoped_escalations(store.db)
+        finally:
+            store.db.close()
+
+
+@pytest.mark.parametrize('damaged', [
+    ('{', b'\xff\xfe'), ('[1, 2]', 'null'), ('42', '"Not an object"'),
+    ('{}'.encode('utf-16'), None),
+], ids=['json-and-utf8', 'array-and-null', 'number-and-string', 'utf16-and-missing'])
+def test_cutover_preserves_undecodable_and_host_wide_attention(tmp_path, damaged):
+    root = tmp_path / 'legacy'
+    sids = [str(uuid.uuid4()), str(uuid.uuid4())]
+    records = {sid: raw for sid, raw in zip(sids, damaged) if raw is not None}
+    rid = 'undecodable-session-record'
+    bodies = [(sid, rid, legacy_incident(sid, rid, time=101.25 + index)) for index, sid in enumerate(sids)]
+    bodies.append(('', 'host-crash', legacy_incident('', 'host-crash',
+                  category='group_sync_machine_crash', time=99.125)))
+    excluded = [
+        ('', 'acknowledged', legacy_incident('', 'acknowledged', escalation={'status': 'acknowledged'})),
+        ('', 'resolved', legacy_incident('', 'resolved', escalation={'status': 'resolved'})),
+        ('', 'disposition', legacy_incident('', 'disposition', disposition='Already handled')),
+        ('', 'notice', legacy_incident('', 'notice', escalation=None)),
+        ('', 'bad-json', '{'), ('', 'bad-utf8', b'\xff\xfe'),
+        ('', 'bad-shape', '[]'), ('', 'missing-fields', {'escalation': {'status': 'pending'}}),
+    ]
+    legacy_incidents(root, records, bodies + excluded)
+    store = Store(root)
+    try:
+        assert dict(store.db.execute('SELECT sid,record FROM sessions')) == records
+        assert not store.db.execute("SELECT 1 FROM sqlite_master WHERE name='incidents'").fetchone()
+        rows = {(row['sid'], row['id']): row for row in store.db.execute('SELECT * FROM escalations')}
+        assert set(rows) == {(sid, key) for sid, key, _ in bodies}
+        assert len(rows) == 3
+        for sid, key, body in bodies:
+            row = rows[sid, key]
+            assert (row['kind'], row['status'], row['created_at'], row['resolved_at']) == (
+                body['category'], 'open', body['time'], None)
+            assert json.loads(row['detail_json']) == body
+            assert store.incident(sid, key) == {**body, 'disposition': None, 'resolved_at': None}
+    finally:
+        store.db.close()
+
+
 def test_straddling_receipts_backfill_exact_read_boundary(tmp_path):
     root = tmp_path / 'state'
     sid, mid, original, cursor, _ = legacy(root)
