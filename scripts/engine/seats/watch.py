@@ -294,14 +294,14 @@ def reaping(store, *, at: float) -> dict:
 #   id=engine-watch@raise_item,
 #   slice_labels=opc-engine,opc-watch-items,
 #   kind=ast,
-#   comment=Admit a watch item and its JSON key in one seats transaction, filling the typed seats_items mirror and the typed seats_item_keys row (subject_kind, subject_ref, reason_kind, reason_detail) from the item's structured fields; a card/program_core item's structured reason code must be a session_card.DIAG_CODES code or a WATCH_ITEM_KINDS code, while a census line's opaque reason passes unchanged. An already indexed key returns its existing number with no write, including after disposition. Census generations are opaque scalars and census reasons are not session codes.,
+#   comment=Admit a watch item and its JSON key in one Seats transaction through the shared item writer, retaining typed subject/reason keys while ignoring the separate ingress Mail field in the typed tuple. Preserve closed card/program-core reason validation, opaque census reasons and no-write reuse of an indexed cause after disposition.,
 # ]
 def raise_item(store, item: dict, *, source: str) -> int:
     """Admit once per open key, through ``queue.admit``; the key and its typed row commit or roll back together."""
     if source not in SOURCES:
         raise ValueError(f"an item's source is one of {', '.join(SOURCES)}")
     key = key_text(item["key"])
-    subject_kind, subject_ref, reason_kind, reason_detail, _program_ap, _unanswered = \
+    subject_kind, subject_ref, reason_kind, reason_detail, _program_ap, _unanswered, _mail_id = \
         queue._extract_item_typed(item)
     if source in ("card", "program_core") and reason_kind is not None \
             and reason_kind not in DIAG_CODES and reason_kind not in WATCH_ITEM_KINDS:

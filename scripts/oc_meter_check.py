@@ -259,44 +259,68 @@ def notice_text(pending, path):
     return head + "\n".join(shown) + extra + tail
 
 
+def _mail_get(message_id=None, *, key=None):
+    """Ask Room only; a missing pre-send key is absence, never a missing committed receipt."""
+    from engine.room import Room
+    room = Room.open()
+    try:
+        answer = room.mail_get(message_id, key=key)
+    finally:
+        room.store.close()
+    error = answer.get("error") or {}
+    if error:
+        if key is not None and error.get("code") == "not_found":
+            return None
+        raise RuntimeError("mail_not_found" if error.get("code") == "not_found" else
+                           f"Mail read failed: {error.get('code')}")
+    if not answer.get("ok"):
+        raise RuntimeError("Mail read failed")
+    return answer["data"]
+
+
 def _reconcile(dispatch):
-    """Read the exact native receipt after a lost reply; never issue a second input."""
-    sid, mid = dispatch["conversation"], dispatch["message_id"]
-    if dispatch["backend"] == "claude":
-        import oc_backend
-        host = oc_backend.connect(require_seats=False, wait=False)
-        receipt = host.call("receipt", execution_id=sid, message_uuid=mid, wait=False)
-        if not receipt or receipt.get("status") in ("uncertain", "cancelled"):
-            return None
-    else:
-        from oc_client import confirm_prompt
-        status, detail = confirm_prompt(sid, mid)
-        if status == "missing":
-            return None
-        receipt = {"detail": detail}
-    if dispatch.get("inbox_item"):
-        import oc_inbox_agent
-        item = (oc_inbox_agent.load().get("items") or {}).get(str(dispatch["inbox_item"]))
-        if item and item.get("state") == "sending":
-            oc_inbox_agent.arrived(dispatch["inbox_item"], message_id=mid, conversation=sid)
-    return {**dispatch, "detail": "Confirmed by exact native message receipt", "native": receipt}
+    """Read the committed Mail obligation as delivered, in flight or terminally failed; never probe a backend."""
+    if dispatch.get("backend") != "mail" or type(dispatch.get("mail_id")) is not int:
+        raise ValueError("a Mail dispatch with an integer mail_id is required")
+    message = _mail_get(dispatch["mail_id"])
+    if message["state"] == "delivered":
+        return "delivered", {**dispatch, "delivered_to": message.get("delivered_to"),
+                             "native_message_id": message.get("native_message_id")}
+    if message["state"] in ("pending", "delivering", "held", "uncertain"):
+        return "in_flight", None
+    if message["state"] in ("withdrawn", "returned"):
+        return "failed", message.get("why") or message["state"]
+    raise ValueError(f"unknown Mail state {message['state']!r}")
 
 
 # @beacon[
 #   id=oc-meter-check@deliver_notice,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Deliver one retained meter gap batch through the existing Manager on duty or covering inbox route with dispatch and admission hooks; retry unsent notices and reconcile exact native receipts after uncertain sends without replaying input.,
+#   comment=Deliver a retained meter notice through the Manager or inbox using one persisted Mail key. Recover crash-between-commit-and-dispatch by read-only Room key lookup; acknowledge only delivered, retain in-flight obligations and rearm terminal failures without native probes or arrival callbacks.,
 # ]
 async def deliver_notice(path, state):
-    """Use oc_steer's existing automation hooks, as archive and memory notices do."""
+    """Retain the stable key before commit and reconcile actual Mail delivery, never enqueue as acknowledgement."""
     pending = state["pending"]
+    pending.setdefault("attempt_seq", 1)
+    pending.setdefault("mail_key", f"meter:{pending['since']}:{pending['until']}:{pending['attempt_seq']}")
+    write_state(path, state)
+    if pending["phase"] != "sending":
+        prior = _mail_get(key=pending["mail_key"])
+        if prior is not None:
+            pending.update(phase="sending", dispatch={"backend": "mail", "mail_id": int(prior["id"]),
+                           "message_id": f"M-{prior['id']}", "mail_key": pending["mail_key"]})
     if pending["phase"] == "sending":
-        receipt = _reconcile(pending["dispatch"])
-        if receipt:
+        outcome, receipt = _reconcile(pending["dispatch"])
+        if outcome == "delivered":
             pending["receipt"] = receipt
             _acknowledge(state)
-            write_state(path, state)
+        elif outcome == "failed":
+            pending["phase"] = "waiting"
+            pending["attempt_seq"] += 1
+            pending["mail_key"] = f"meter:{pending['since']}:{pending['until']}:{pending['attempt_seq']}"
+            pending.pop("dispatch", None)
+        write_state(path, state)
         return
     import oc_managers
     import oc_steer
@@ -306,25 +330,40 @@ async def deliver_notice(path, state):
     args = oc_steer.build_parser().parse_args(["--manager", "--asks", "--file", "-"])
     args.automated_notice = True
     args.deliver_wait = 2
+    args.mail_key = pending["mail_key"]
 
     def dispatch(info):
-        pending.update(phase="sending", dispatch=info)
+        if info.get("backend") != "mail" or type(info.get("mail_id")) is not int:
+            raise ValueError("meter notice requires a Mail dispatch")
+        pending.update(phase="sending", dispatch={**info, "mail_key": pending["mail_key"]})
         write_state(path, state)
 
-    def delivered(info):
-        pending["receipt"] = info
+    args.on_dispatch = dispatch
+    code = await oc_steer.run_manager(args, notice_text(pending, path), args.manager, who=who, state=directory)
+    if code:
+        raise RuntimeError(f"meter notice Mail commit failed with exit {code}")
+    # A pending-only hook may have lost the race to delivery or failed after commit. The durable key is sufficient.
+    prior = _mail_get(key=pending["mail_key"])
+    if prior is None:
+        raise RuntimeError("mail_not_found")
+    pending.update(phase="sending", dispatch={**pending.get("dispatch", {}), "backend": "mail",
+                   "mail_id": int(prior["id"]), "message_id": f"M-{prior['id']}", "mail_key": pending["mail_key"]})
+    outcome, receipt = _reconcile(pending["dispatch"])
+    if outcome == "delivered":
+        pending["receipt"] = receipt
         _acknowledge(state)
-        write_state(path, state)
-
-    args.on_dispatch, args.on_delivered = dispatch, delivered
-    await oc_steer.run_manager(args, notice_text(pending, path), args.manager, who=who, state=directory)
+    elif outcome == "failed":
+        pending.update(phase="waiting", attempt_seq=pending["attempt_seq"] + 1)
+        pending["mail_key"] = f"meter:{pending['since']}:{pending['until']}:{pending['attempt_seq']}"
+        pending.pop("dispatch", None)
+    write_state(path, state)
 
 
 # @beacon[
 #   id=oc-meter-check@notify,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Persist and deliver only new or materially grown meter gaps under one state lock; growth is at least 100 new calls or 5 new priced dollars and at least the prior notice volume in that unit. Retain and reconcile uncertain batches without blocking later new gaps and rearm resolved gaps without changing meters.,
+#   comment=Persist and deliver new or materially grown meter gaps under one state lock. Reconcile outstanding Mail read-only without blocking newer gaps, retain unknown receipts visibly and remove only a terminal failure's matching reported volume so active gaps can retry; stable keys survive until refreshes.,
 # ]
 def notify(report, db_path, *, path=None, deliver=None):
     """One small outbox, shared by the CLI and the existing 15-minute build."""
@@ -349,13 +388,21 @@ def notify(report, db_path, *, path=None, deliver=None):
             write_state(path, state)
         for pending in list(unconfirmed):
             try:
-                receipt = _reconcile(pending["dispatch"])
-                if receipt:
+                outcome, receipt = _reconcile(pending["dispatch"])
+                if outcome == "delivered":
                     pending.update(receipt=receipt, phase="admitted")
                     state["last_delivery"], state["last_notice"] = receipt, pending
                     unconfirmed.remove(pending)
+                elif outcome == "failed":
+                    unconfirmed.remove(pending)
+                    for gap in pending["gaps"]:
+                        old = state["reported"].get(gap["key"])
+                        if old and old["through"] == pending["until"]:
+                            state["reported"].pop(gap["key"], None)
             except Exception as error:  # noqa: BLE001 - retain this exact dispatch, not another send
-                state["delivery_error"] = f"delivery could not be confirmed ({type(error).__name__})"
+                pending["delivery_error"] = ("mail_not_found" if str(error) == "mail_not_found" else
+                                              f"delivery could not be confirmed ({type(error).__name__})")
+                state["delivery_error"] = pending["delivery_error"]
         if not unconfirmed and not state["pending"]:
             state.pop("delivery_error", None)
         current = {g["key"]: g for g in report["gaps"]}
@@ -382,6 +429,10 @@ def notify(report, db_path, *, path=None, deliver=None):
                 state["pending"] = {"phase": "waiting", "gaps": due, "since": report["since"],
                                     "until": report["until"]}
         state.update(checked_at=report["until"], active_gaps=len(current), complete=report["complete"])
+        if state["pending"]:
+            state["pending"].setdefault("attempt_seq", 1)
+            p = state["pending"]
+            p.setdefault("mail_key", f"meter:{p['since']}:{p['until']}:{p['attempt_seq']}")
         write_state(path, state)
         if state["pending"]:
             try:
@@ -390,6 +441,10 @@ def notify(report, db_path, *, path=None, deliver=None):
             except Exception as error:  # noqa: BLE001 - keep this notice for the next existing timer run
                 state["delivery_error"] = f"delivery could not be confirmed ({type(error).__name__})"
             write_state(path, state)
+        for pending in unconfirmed:
+            if pending.get("delivery_error"):
+                state["delivery_error"] = pending["delivery_error"]
+        write_state(path, state)
         return {"active_gaps": len(current), "delivery": (state["pending"] or {}).get(
                     "phase", "confirmation outstanding" if unconfirmed else "settled"),
                 "unconfirmed_notices": len(unconfirmed),

@@ -116,7 +116,7 @@ flowchart LR
     subgraph MSG["Messages"]
         HELD[["RETIRED at W2-C: oc.sh steer --queue process memory<br/>(a held send is now a msg_messages row with when='idle')"]]
         MAIL[("engine.sqlite3 msg_messages · msg_records · msg_attempts<br/>(W2-C's one live mailbox)")]
-        INBOX[("engine.sqlite3 seats_items (typed subject/reason) + seats_batches (7 days)<br/>12-value desk_state · offer_token · item_count/message_id<br/>+ engine_events (log.jsonl is read-only history)")]
+        INBOX[("engine.sqlite3 seats_items (typed subject/reason + unique ingress mail_id)<br/>seats_batches (7 days): desk_state · offer_token · item_count/message_id<br/>+ engine_events (log.jsonl is read-only history)")]
         DOOR[("engine.sqlite3 engine_once<br/>(owner_module · intent_kind · target_key; Act.intend refuses an untyped row, Step 8 trigger)")]
         SB[("engine.sqlite3 sb_watches (owner/target kind+ref) · sb_switch (after_kind/return_source)<br/>sb_actions (return_page_*) · sb_commitments (seat_kind/parent_seat/model_pinned/pinned_model)")]
         FILES[("RETIRED at W2-C: asks/*.json · doorbells/*.json ·<br/>desk-wakes/*.sh + user timers (no live writer)")]
@@ -469,8 +469,6 @@ flowchart LR
 (`bookkeeping_migration_pending`); `Bookkeeping.on_program_seal` runs inside `ProgRecords.seal`'s atomic
 `("prog","seats","msg","dk")` transaction and is installed as a default seal hook by `engine.prog`.
 
-## 3. Where a message waits until it is delivered
-
 ## 3. Where a message waits until it is delivered: the W2-C Mail authority
 
 After the W2-C flip (`msg_counters.cutover_state = (1,'live')`) every producer commits one `msg_messages` row and only
@@ -523,6 +521,33 @@ flowchart LR
 is Switchboard's `sb:` wake act (`actions.py:161`), settled by `Switchboard.settle`; the one-time
 `engine/msg/cutover.py` importer ran the five cohorts, dropped the three retired tables and flipped the counter
 atomically.
+
+### Inbox ingress: admission is not arrival
+
+`oc_steer.run_inbox` uses the single `_enqueue_mail` seam. Mail liveness and explicit key / about / resend
+deduplication precede a counter-only `reserve_item_number`; external Workflowy capture runs with no SQLite lock.
+`commit_inbox_enqueue` then commits `msg_messages`, `msg_records` and `seats_items(state='sending', mail_id)`
+in one `("seats","msg")` transaction. Only a pending row emits `on_dispatch`; no sender callback claims delivery.
+A typed question opens or reuses one post-commit `D-n` with both `message=mail_id` and `key=inbox:<n>`.
+
+```mermaid
+flowchart TD
+    STEER["run_inbox -> _enqueue_mail<br/>preflight / dedup -> reserve n -> external record"] --> COMMIT["commit_inbox_enqueue<br/>one seats + msg transaction"]
+    COMMIT --> DB[("seats_items sending + mail_id<br/>msg_messages + msg_records")]
+    DB --> OUTCOME["Mail / MailWorker outcome transaction<br/>nine outcome paths; six composition seams"]
+    OUTCOME -->|"delivered"| NEW["queue.on_mail_settled<br/>sending -> new"]
+    OUTCOME -->|"withdrawn / returned"| TERMINAL["sending -> undelivered<br/>outside OPEN and KEEP; prune by settled_at"]
+    OUTCOME -->|"pending / delivering / held / uncertain"| WAIT["No ingress change"]
+    OUTCOME --> MIRRORS["Desk -> outgoing batch return -> ingress<br/>non-shadowing, declared upfront"]
+    SIBLINGS["meter check / memory cap / History Keep plan"] -->|"Room.mail_get by id or deterministic key"| DB
+```
+
+`seats.queue` Step 5 is additive with zero reader/writer floor bump. Its partial unique `seats_items_mail` index
+is the sole steady-state ingress join; native message ids, displayed `M-n`, outgoing batch reply ids and `D-n`
+are distinct. Every item write uses `_upsert_item_row` to keep JSON and SQL synchronized.
+Real outcome settlement is atomic, leaves unattempted admitted resolution's `delivered_to` honestly `None`,
+and never reopens non-`sending` work or closes a question. Queue events use dedicated `SEATS_QUEUE_KINDS`,
+not the tenure / fork `SEATS_KINDS` subscriber family.
 
 ### W3-A Decisions layer (`dk_decisions`, authority fence, `Docket.applied` & `Docket.step`)
 
