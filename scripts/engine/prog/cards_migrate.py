@@ -356,10 +356,20 @@ def _report_source(source: Any, *, live: bool) -> tuple[list[Mapping[str, Any]],
                 repo_dir = Path(data["repo_dir"])
             except TypeError:
                 raise ProgInvalidRecord("reports snapshot repo_dir must be a path") from None
-        if "nodes" in data:
+        if "archive" in data:
+            from nexus_adapter import NexusAdapterError, parse_archive_export
+            try:
+                data = parse_archive_export(data).nodes
+            except NexusAdapterError as error:
+                raise ProgInvalidRecord(f"reports snapshot invalid archive envelope: {error}") from None
+        elif "snapshot_schema_version" in data:
+            from nexus_adapter import NexusAdapterError, parse_snapshot_v1
+            try:
+                data = parse_snapshot_v1(data).nodes
+            except NexusAdapterError as error:
+                raise ProgInvalidRecord(f"reports snapshot invalid v1 envelope: {error}") from None
+        elif "nodes" in data:
             data = data["nodes"]
-        elif "nodes_export" in data and isinstance(data["nodes_export"], Mapping):
-            data = data["nodes_export"].get("nodes")
         elif "name" in data or "nm" in data:
             data = [data]
         else:

@@ -1367,7 +1367,10 @@ def test_the_inbox_log_has_one_line_for_each_new_kind():
                "program.changed", "tenure.changed", "session.changed",
                # Typed program authority events are records, not extra inbox log lines.
                "prog.pause_changed", "prog.config_changed",
-               "mark.changed", "mark.note_changed", "mark.view_changed", "mark.tag_def_changed", "mark.meta_changed"}
+               "mark.changed", "mark.note_changed", "mark.view_changed", "mark.tag_def_changed", "mark.meta_changed",
+               "relay.series_changed", "relay.leg_changed", "relay.piece_check_changed", "relay.audit_changed",
+               "prog.card_changed", "prog.owed_changed", "prog.report_changed", "prog.row_changed",
+               "fork.reported"}
     assert set(oc_inbox_agent.RECORD_ONLY) == records
     # The Delivery table's mail kinds, the allocator's policy records, the strand's record and the review retry are
     # records of their own tables, never inbox-log lines (render_journal answers None for each).

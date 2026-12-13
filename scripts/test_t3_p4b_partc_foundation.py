@@ -486,8 +486,9 @@ def test_migration_completed_filter_and_explicit_json_snapshot(tmp_path):
     completed_at = {**_node("REP103"), "completedAt": 1}
     other_tag = {**_node("REP104"), "name": "[ap:REP104] Not an HTML report #prog-html-old"}
     fixture = tmp_path / "reports.json"
-    fixture.write_text(json.dumps({"nodes_export": {"nodes": [_node(), completed, completed_at, other_tag]},
-                                  "repo_dir": str(repo)}), encoding="utf-8")
+    fixture.write_text(json.dumps({"snapshot_schema_version": 1,
+                                   "nodes_export": {"nodes": [_node(), completed, completed_at, other_tag]},
+                                   "repo_dir": str(repo)}), encoding="utf-8")
     with Store.memory() as fresh:
         summary = cards_migrate.migrate(fresh, cards_dir=folder, reports_source=fixture, apply=True, verify=True)
         assert summary["reports"] == summary["stored_reports"] == 1

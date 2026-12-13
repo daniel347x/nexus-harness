@@ -4326,8 +4326,10 @@ def test_stageb_programs_http_capabilities_seat_cards_time_spark_and_fail_closed
 
 
 def test_stageb_program_card_endpoint_fail_closed_and_handle_validation(tmp_path: Path):
-    """GET /api/v2/programs/<handle>/card fails closed when Room.card is absent (never 500),
-    returns 400 for an invalid handle and 404 for an unknown sub-route."""
+    """GET /api/v2/programs/<handle>/card fails closed both when cards are unmigrated and when Room.card
+    capability is absent (never 500), returns 400 for an invalid handle and 404 for an unknown sub-route."""
+    import marks_bridge
+
     engine_db = tmp_path / "engine.sqlite3"
     _init_isolated_engine_marks_db(engine_db)
 
@@ -4341,7 +4343,10 @@ def test_stageb_program_card_endpoint_fail_closed_and_handle_validation(tmp_path
         assert data["ok"] is True and data["available"] is False
         assert data["card"] is None and data["owed"] == [] and data["reports"] == []
         assert data["program"] == "[ap:KHCNY3]"
-        assert "Room.card" in data["reason"]
+        assert "cards_migration_pending" in data["reason"] or "Room.card" in data["reason"]
+
+        absent = marks_bridge.read_program_card(engine_db, "KHCNY3", room_caps={"card": False})
+        assert absent["ok"] is True and absent["available"] is False and "Room.card" in absent["reason"]
 
         st, _h, body = _v2_fetch(port, "/api/v2/programs/not-a-handle/card")
         assert st == 400 and json.loads(body)["ok"] is False
@@ -4440,8 +4445,10 @@ def test_stageb_program_card_and_reports_autolight_when_room_methods_present(tmp
 
 
 def test_stageb_reports_endpoint_fail_closed_and_invalid_state(tmp_path: Path):
-    """GET /api/v2/reports returns {available:false, items:[]} when Room.reports is absent and
-    400 for a state outside open|writing|landed|archived."""
+    """GET /api/v2/reports returns {available:false, items:[]} both when cards are unmigrated and when
+    Room.reports capability is absent, and 400 for a state outside open|writing|landed|archived."""
+    import marks_bridge
+
     engine_db = tmp_path / "engine.sqlite3"
     _init_isolated_engine_marks_db(engine_db)
 
@@ -4453,7 +4460,10 @@ def test_stageb_reports_endpoint_fail_closed_and_invalid_state(tmp_path: Path):
         assert st == 200
         data = json.loads(body)
         assert data["ok"] is True and data["available"] is False and data["items"] == []
-        assert "Room.reports" in data["reason"]
+        assert "cards_migration_pending" in data["reason"] or "Room.reports" in data["reason"]
+
+        absent = marks_bridge.read_reports(engine_db, room_caps={"reports": False})
+        assert absent["ok"] is True and absent["available"] is False and "Room.reports" in absent["reason"]
 
         st, _h, body = _v2_fetch(port, "/api/v2/reports?state=bogus")
         assert st == 400 and json.loads(body)["ok"] is False
