@@ -386,8 +386,10 @@ class Route(unittest.TestCase):
         self.assertEqual(self.request(urlencode({'key': key}), 'POST')[0], 405)
         self.assertEqual(self.request(urlencode({'key': key}), 'OPTIONS')[0], 403)
         missing = 'item:' + OC + '@msg_never'
+        before_reads = len(self.reads)
         status, data = self.request({'key': missing})
         self.assertEqual((status, data['status']), (404, 'missing'))
+        self.assertEqual(self.reads[before_reads:], [('opencode', 0)])  # One complete walk, no 409 rescan.
         status, data = self.request({'key': missing, 'ref': item_keys.make_ref('opencode', [SID], 0)})
         self.assertEqual((status, data['status']), (409, 'changed'))  # A valid changed hint keeps its contract.
         for ref in ('[object Object]', 'r1.not-an-owned-reference'):

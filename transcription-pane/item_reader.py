@@ -400,18 +400,17 @@ def _read_one(key, call_id, backend, address, read_page, read_snapshot):
 #   id=opc-pane@item_reader.read_item,
 #   slice_labels=opc-pane,opc-conversation,
 #   kind=ast,
-#   comment=Reads one item's whole native span by its stamped key. The hint ref only names where to look first; an expired ref is relocated through the candidate readers (live, then History) before any failure. The end is a different item key or source exhaustion, never a keyless or own-tool row. Empty indexing or validating answers are asked again with no count until rows or a terminal status. Both ends are proved from reader evidence or the result is partial with a reason, or preview. Never a neighbour, never a fragment labelled full.,
+#   comment=Reads one exact item span through existing candidate readers. A single no-hint walk returns 404 only on complete absence; changed hints remain 409, and incomplete/index-limited/erroring reads remain failures. Existing span, call, continuation and relocation owners are reused, with no second absence scan or neighbour substitution.,
 # ]
 def read_item(key, read_page, *, hint=None, candidates=None, read_snapshot=None):
-    """``{itemKey, rows, text, completeness, availability, source}`` for the stamped key.
+    """Read the stamped key once per candidate; no-hint proven absence is 404, changed hints stay 409.
 
-    ``completeness`` is ``full``, ``preview``, or ``{status: partial, reason}``.
-    ``availability`` stays ``full|partial|preview|oversize`` beside it. ``hint`` is a ref.
-    ``candidates`` are ``(backend, address)`` in relocation order, after the hint's own reader.
+    Existing span/call owners still supply completeness, availability and source. No failure is proof of absence.
     """
     session, message, call_id = item_keys.parse(key)
     order = []
-    if isinstance(hint, str) and hint:
+    has_hint = isinstance(hint, str) and bool(hint)
+    if has_hint:
         backend, address, _seq = item_keys.read_ref(hint)
         order.append((backend, address))
     for candidate in candidates or []:
@@ -423,20 +422,59 @@ def read_item(key, read_page, *, hint=None, candidates=None, read_snapshot=None)
     last_error = None
     for backend, address in order:
         try:
-            item = _read_one(key, call_id, backend, address, read_page, read_snapshot)
+            if has_hint:
+                item = _read_one(key, call_id, backend, address, read_page, read_snapshot)
+            elif call_id:
+                # Use the existing call locator once, then its exact row, as _read_one does.
+                hit = locate_item(key, read_page, [(backend, address)])[0]
+                if hit['seq'] is None:
+                    if not hit['complete']:
+                        reason = hit['completeness']
+                        raise ItemReadError(409, reason.get('reason', 'incomplete') if isinstance(reason, dict) else 'incomplete',
+                                            'that conversation has not proved the item absent')
+                    item = None
+                else:
+                    try:
+                        got = read_row(item_keys.make_ref(backend, address, hit['seq']), read_page)
+                    except Exception as error:
+                        if _relocate(error):
+                            raise ItemReadError(409, 'changed', 'the located item changed before its row was read') from error
+                        raise
+                    row = got.get('row')
+                    if row is None or _call_of(row, key) is None:
+                        raise ItemReadError(409, 'changed', 'the located item changed before its row was read')
+                    item = _finish_call(key, backend, address, row, got.get('page') or {}, read_snapshot, message)
+            else:
+                # Retain the existing walk's witness instead of collapsing it and rewalking after a 409.
+                rows, pages, reason, last = _walk(key, backend, address, read_page)
+                item = _message(key, backend, address, rows, pages, reason, last)
+                if item is None:
+                    complete = (reason is None and _rows_exhausted(backend, last)
+                                and last.get('status') in (None, 'complete', 'incomplete-tail', 'empty')
+                                and not last.get('indexLimit'))
+                    if not complete:
+                        raise ItemReadError(409, reason or 'incomplete',
+                                            'that conversation has not proved the item absent')
         except ItemReadError as error:
             last_error = error
             # Indexing is not proof the item is absent, so it is not a reason to read a later copy instead.
             raise
         except Exception as error:
             if _relocate(error):
-                last_error = error
+                # A typed 404 means this candidate copy does not exist, not an incomplete reached copy.
+                # Stale/cancelled reads remain failures if no later candidate supplies the exact item.
+                if has_hint or getattr(error, 'code', None) != 404:
+                    last_error = error
                 continue
             raise
         if item is not None:
             return item
     if isinstance(last_error, ItemReadError):
         raise last_error
+    if not has_hint:
+        if last_error is not None:
+            raise last_error
+        raise ItemReadError(404, 'missing', 'no item for that key')
     raise ItemReadError(409, 'changed',
                         'that item is no longer where it was; open the conversation and star it again')
 

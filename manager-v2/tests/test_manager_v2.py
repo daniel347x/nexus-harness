@@ -2455,10 +2455,12 @@ def test_reply_click_uses_core_wire_key_in_both_shells(tmp_path: Path, monkeypat
 
         class RoomCopy:
             store = SimpleNamespace(close=lambda: None)
+            copy_kind = "archive"
 
             def turns(self, sid, **kwargs):
                 assert sid == archived_sid
-                return {"ok": True, "data": {"session": sid, "copy": "archive", "label": "History copy"},
+                return {"ok": True, "data": {"session": sid, "label": "Selected Room copy",
+                                           **({"copy": self.copy_kind} if self.copy_kind is not None else {})},
                         "items": [{"address": f"turn:{sid}@msg_archived", "message_id": "msg_archived",
                                    "role": "assistant", "text": "Archived source message.", "ts": 1793566300}],
                         "has_more": False}
@@ -2474,6 +2476,15 @@ def test_reply_click_uses_core_wire_key_in_both_shells(tmp_path: Path, monkeypat
         }  # Room's archive copy, not the closed lifecycle state, supplies this fact.
         assert rdr.get_turn_by_subject(archived_sid, archived_turn["subject"])[1]["reply_source"] == archived_turn["reply_source"]
         turns.append({**archived_turn, "session_id": archived_sid})
+        RoomCopy.copy_kind = "live"
+        room_live = rdr.get_turns(archived_sid)["turns"][0]
+        assert room_live["reply_source"]["archived"] is False
+        turns.append({**room_live, "session_id": archived_sid})
+        RoomCopy.copy_kind = None
+        room_unknown = rdr.get_turns(archived_sid)["turns"][0]
+        assert room_unknown["reply_source"]["archived"] is None
+        assert rdr.get_turn_by_subject(archived_sid, room_unknown["subject"])[1]["reply_source"]["archived"] is None
+        turns.append({**room_unknown, "session_id": archived_sid})
     finally:
         rdr.close()
 
@@ -2501,6 +2512,14 @@ def test_reply_click_uses_core_wire_key_in_both_shells(tmp_path: Path, monkeypat
         vm2.runInContext(get(name), ctx);
         // Callback identity, not a potentially newer shell selection, belongs to this clicked message.
         const clicked = {...turn}; delete clicked.session_id;
+        const noSource = {...clicked}; delete noSource.reply_source;
+        eq(ctx[name](noSource), false, name + ' refuses absent source metadata without a shell fallback');
+        ok(!ctx.opcReply.isOpen(), 'absent metadata never opens an unarchived Reply');
+        if (turn.reply_source.archived === null) {
+          eq(ctx[name](clicked), false, name + ' preserves unknown archive status');
+          ok(!ctx.opcReply.isOpen(), 'unknown Room copy does not open an unarchived Reply');
+          continue;
+        }
         ok(ctx[name](clicked, {sessionId:'ses_differentshell'}), name + ' opens the real composer');
         ok(ctx.opcReply.isOpen(), name + ' opens a visible Reply view');
         const reply = ctx.opcReply.reply(turn.item_key);

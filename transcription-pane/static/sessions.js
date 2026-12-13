@@ -1192,13 +1192,14 @@
     //   id=opc-pane@desktopV2Reply,
     //   slice_labels=opc-pane,opc-v2,opc-v2-conversation,
     //   kind=ast,
-    //   comment=Opens the existing desktop Reply composer with the core item_key and clicked-conversation title and archive facts projected by the same API response; no shell selection, prefix parsing, or browser-made reader reference.,
+    //   comment=Opens Reply only with the clicked response's core item_key and known archive/title projection. Absent or unknown source metadata cannot open an unarchived Reply; no shell fallback, prefix parsing, or browser-made reference.,
     // ]
     function desktopV2Reply(turn) {
       const rv = replyView();
       if (!rv || !turn?.subject) return false;
       const itemKey = turn.item_key;
       if (!itemKey) return false;
+      if (typeof turn.reply_source?.archived !== 'boolean') return false;
       return rv.open({
         star: { key: itemKey },
         archived: turn.reply_source.archived,

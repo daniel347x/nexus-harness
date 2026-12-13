@@ -170,7 +170,7 @@ def _row_to_turn(
 #   id=opc-v2@_public_turn,
 #   slice_labels=opc-v2,opc-v2-reader,opc-v2-conversation,opc-v2-rounds,
 #   kind=ast,
-#   comment=Serializes turns and rounds with the existing core wire-key codec. Conversation replies also carry their own canonical session identity, existing projected display title, and selected-copy archive fact; never shell selection, lifecycle inference, another lookup, or a browser-side codec.,
+#   comment=Serializes turns with the core wire-key codec and their own session/title/copy projection. Archive is true only for Room archive, false only for Room live or a native v2-store row, and otherwise unknown; never a lifecycle or shell-state inference.,
 # ]
 def _public_turn(
     turn: dict[str, Any], *, session: dict[str, Any] | None = None, copy_kind: str | None = None
@@ -183,7 +183,7 @@ def _public_turn(
         **({"reply_source": {
             "session_id": session["id"],
             "title": session["display_name"],
-            "archived": copy_kind == "archive",
+            "archived": True if copy_kind == "archive" else False if copy_kind == "live" else None,
         }} if session is not None else {}),
     }
 
@@ -983,7 +983,7 @@ class V2Reader:
         has_more = len(sliced) > limit
         meta = self._overlay_live_meta(sid, entry["meta"])
         # Native V2 rows are live copies. Room supplies its selected copy explicitly, independently of lifecycle.
-        copy_kind = meta.get("copy") if entry["source"] == "room_turns" else "live"
+        copy_kind = meta.get("copy") if entry["source"] == "room_turns" else "live" if entry["source"] == "v2" else None
         page = [_public_turn(t, session=meta, copy_kind=copy_kind) for t in sliced[:limit]]
         return {
             "ok": True,
@@ -1036,7 +1036,7 @@ class V2Reader:
         meta = self._overlay_live_meta(sid, entry["meta"])
         for turn in reversed(entry["turns"]):
             if turn.get("subject") == subject:
-                copy_kind = meta.get("copy") if entry["source"] == "room_turns" else "live"
+                copy_kind = meta.get("copy") if entry["source"] == "room_turns" else "live" if entry["source"] == "v2" else None
                 return meta, _public_turn(turn, session=meta, copy_kind=copy_kind)
         return None
 

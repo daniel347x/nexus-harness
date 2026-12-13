@@ -5040,10 +5040,10 @@ class Handler(BaseHTTPRequestHandler):
     #   id=opc-pane@Handler._item_capture,
     #   slice_labels=opc-pane,
     #   kind=ast,
-    #   comment=Reads star and Reply items through the existing exact-key reader and candidates. A ref remains a hint with changed-item semantics; a no-hint changed result is missing only when the existing locator proves complete absence. Incomplete reads and reader failures are never converted to missing. Optional ref decoding shares the existing schema-error conversion.,
+    #   comment=Reads star and Reply items through the existing exact-key reader and candidates in one walk. The reader owns no-hint missing versus changed-hint and incomplete/error outcomes; this handler never catches 409 to rescan or relabel it. Optional ref decoding shares the existing schema-error conversion.,
     # ]
     def _item_capture(self, key, ref, label):
-        """Read by exact key; distinguish proven no-hint absence from changed hints and reader failures."""
+        """Read by exact key once; preserve the item reader's missing, changed, and failure outcomes."""
         claude = getattr(self.server, 'claude_reader', _claude_reader)
         opencode = getattr(self.server, 'opencode_conversation', _opencode_conversation)
 
@@ -5078,23 +5078,7 @@ class Handler(BaseHTTPRequestHandler):
             history = ('history', [session])
             if (history[0], tuple(history[1])) != hinted_reader:
                 candidates.append(history)
-            try:
-                return capture_item(key, ref, self._item_read_page, read_snapshot, label=label, candidates=candidates)
-            except CaptureError as error:
-                if ref is not None or error.code != 409 or error.status != 'changed':
-                    raise
-                # read_item's changed result also covers an exhausted no-hint search. Ask its existing
-                # exact-key locator for the absence witness; do not translate a stale/incomplete/erroring read.
-                for backend, address in candidates:
-                    try:
-                        found = locate_item(key, backend, address, self._item_read_page)
-                    except ReaderError as lookup_error:
-                        if lookup_error.code == 404:  # This candidate copy does not exist.
-                            continue
-                        raise
-                    if found['seq'] is not None or not found['complete']:
-                        raise error
-                raise CaptureError(404, 'missing', 'no item for that key') from error
+            return capture_item(key, ref, self._item_read_page, read_snapshot, label=label, candidates=candidates)
         except ValueError as error:
             raise CaptureError(400, 'schema', str(error)) from error
         except HistoryRequestGone:
