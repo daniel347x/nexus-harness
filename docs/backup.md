@@ -32,7 +32,7 @@ refuses bare catch-all roots (`.config`, `.local/state/opencode-companion`, `.cl
 | **C** | `tree` (delta) | `15m`, `daily` | `ladder` · `strict` | Claude transcripts (`~/.claude/projects`), host run folders (`claude-headless`, excl. `host.sqlite3*`, `rows.sqlite3*`, and `antigravity-{removing,parked,restoring}/`), plus optional `.gemini/antigravity-cli/{conversations,brain,annotations}` (`optional_absent` if missing, never `red`). 15m saves files changed since the daily base. |
 | **D** | `sqlite` | `15m`, `daily` | `ladder` · `strict` | History's database (`archive.sqlite3`, `only_when_changed: true`; kept current by `oc-history-capture.timer` at :10/:25/:40/:55). |
 | **E** | `sqlite` | `6h` | `usage` · `strict` | Usage database (`usage.sqlite`, 00:20/06:20/12:20/18:20; its own 04:30 Library backup is unchanged). |
-| **F** | `sqlite` | `6h` | `host` · `strict` | Claude host database (`host.sqlite3`, only that file; `rows.sqlite3` is rebuilt by the host). |
+| **F** | `sqlite` | `6h` | `host` · `strict` | Claude host database (`host.sqlite3`, only that file; the host retired `rows.sqlite3` on 2026-12-12, `4b8caf96`, and deletes any it finds each time it opens `host.sqlite3`). |
 | **G** | `nodes` | `1h` | `nodes` · `floor_only` (`min_nodes: 1000`) | Workflowy nodes cache: the snapshot named by `cartographer_jobs/.coherence/*/manifest.json` (:05). `floor_only` prevents daily Workflowy archiving from false-alarming. |
 | **H** | `tree` | `daily` | `ladder` · `off` | Workflowy daemon's `archive_folder.json`, `broker_token`, and pre-delete exports (`nexus_backups\`). |
 | **I** | `rebuild` | `daily` | `ladder` · `off` | Version manifests, dpkg/unit lists, `/etc` pieces (root-only files via narrow sudo rule), repo-local files, five AutoHotkey Startup shortcuts, and checkout patches (`git --no-optional-locks`). |
@@ -260,8 +260,10 @@ refuses while the owner runs (`owner_running`: open fds, ports, locks, or system
 what to stop; it never stops anything. It verifies `PRAGMA quick_check` in staging, moves the
 current database and `-wal`/`-shm`/`-journal` aside as `….before-restore-STAMP` (never deleting),
 and hard-links the checked copy in without old sidecars.
-- **Group `F` (`host.sqlite3`):** delete any `rows.sqlite3` and its `-wal`/`-shm` beside it before
-  starting the host so it rebuilds cleanly from `host.sqlite3` + Group `C` raw files.
+- **Group `F` (`host.sqlite3`):** nothing else to delete. Since `4b8caf96` (2026-12-12) the host
+  keeps no `rows.sqlite3`; when it opens `host.sqlite3` it removes any `rows.sqlite3` and its
+  `-wal`/`-shm` left beside it (`claude_headless/store.py`). Old set-aside `rows.sqlite3.bad-*`
+  files are not touched.
 - **Group `N` (`engine.sqlite3`) L1 restore marker & W2-A gate:** `restore_in_place` atomically
   writes `~/.local/state/opencode-companion/engine/restore-marker.json` (`0600`) so `Store.open()`
   freezes non-terminal messages and rearmable reviews to `held (why='restore')`. Group `N` ships

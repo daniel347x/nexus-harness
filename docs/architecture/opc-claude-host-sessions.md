@@ -187,8 +187,8 @@ Warm restart drains admitted writer work and replaces only the host.
 counts and notice delivery. Guarded restart can deliberately settle/close
 owners first and supports opt-in `--compact-store`
 (`RestartLifecycle.compact_store`, invalid with `--warm`): after proved Claude
-native absence and `host.lock` absence, it converts `host.sqlite3` (and offline
-`rows.sqlite3`) to `PRAGMA auto_vacuum=INCREMENTAL` and runs offline `VACUUM`
+native absence and `host.lock` absence, it converts `host.sqlite3` (the only
+store since `rows.sqlite3` was retired) to `PRAGMA auto_vacuum=INCREMENTAL` and runs offline `VACUUM`
 once on the forward path (bypassed on recovery). `Supervisor.proved_loss` and
 `execute` own the distinct recovery journal; a Manager never receives a generic
 automatic continuation.

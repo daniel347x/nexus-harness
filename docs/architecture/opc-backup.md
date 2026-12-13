@@ -125,8 +125,8 @@ flowchart TD
   private-staged hot-journal recovery in `/var/lib/wsl-backup/stage` (zero writes to source);
   if still unrecoverable, they emit a typed non-critical notice
   (`incidental_sqlite_unrecoverable`, `degraded`, exit `0`) rather than failing the run or
-  halting thinning. `rows.sqlite3` is deliberately not copied: the host rebuilds it from
-  `host.sqlite3`.
+  halting thinning. `rows.sqlite3` is not copied: the host retired it (`4b8caf96`,
+  2026-12-12) and deletes any it finds when it opens `host.sqlite3`.
 - **Workflowy nodes cache (`backup.engine.pack_nodes_group`, Group `G`):** reads the daemon
   coherence manifest read-only with one manifest retry, decodes the strict NEXUS v1 envelope
   through `nexus_adapter.read_manifest_snapshot` (`nodes_export.nodes`, zero fallback),
