@@ -47,7 +47,10 @@ const opcBoom = (() => {
   function errorText(reply) {
     if (!reply || !reply.status) return 'the pane server did not answer' + (reply?.error ? ' (' + reply.error + ')' : '');
     if (reply.status === 404) return 'Boom needs the pane server restarted once (it does not serve /api/boom yet)';
-    const said = typeof reply.data?.error === 'string' ? reply.data.error.trim() : '';
+    // The HTTP boundary owns the error envelope; read its message or code without stringifying or changing it.
+    const error = reply.data?.error;
+    const said = (typeof error === 'string' ? [error] : [error?.message, error?.code])
+      .find(value => typeof value === 'string' && value.trim())?.trim() || '';
     return said || 'HTTP ' + reply.status + (reply.data ? '' : ' with no readable reply');
   }
 
