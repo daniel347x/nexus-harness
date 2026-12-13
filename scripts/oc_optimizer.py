@@ -1091,7 +1091,7 @@ def socket_title(since: float, agent: str, *, mode: str = "clock") -> str:
 #   id=oc-optimizer@compose_prompt,
 #   slice_labels=opc-optimizer-clock,opc-basic,opc-addressing,
 #   kind=ast,
-#   comment=Composes the Tower-mode or clock-mode optimizer prompt from Room's allocator projection and the program's records, emitting canonical scripts/oc.sh commands via published_source.stable_entry; the Tower prompt asks for a clearance ruling and never for optimizer done.,
+#   comment=Composes the Tower-mode or clock-mode optimizer prompt from Room's allocator projection and the program's records, emitting canonical scripts/oc.sh commands via published_source.stable_entry; the Tower prompt states correct architecture as the Tower's absolute first priority (never cleared on a weak or brittle architecture without the human's approval), asks for a clearance ruling and never for optimizer done.,
 # ]
 def compose_prompt(*, program: str, records: dict, since: float | None = None, until: float | None = None,
                    digest_path: str | None = None, previous: dict | None = None,
@@ -1111,6 +1111,11 @@ def compose_prompt(*, program: str, records: dict, since: float | None = None, u
              "You sit outside the program as a control tower: not an audit, no code or specification edits, and no design proposals of your own. "
              "Grill the specification author in `grill-me` frontier rounds using `CODEBASE-DESIGN.md` vocabulary (checking committed ground truth first and pressing the deletion test on the Architecture delta), "
              "and write your clearance ruling (`cleared` or `not cleared`, with unanswered questions and any curation pass ordered or started) in `## Result` of this socket."),
+            "",
+            ("**🏛️ Your primary purpose is correct architecture: your absolute first priority, with no exceptions** (every flight, and both halves of a dual Tower). "
+             "Never rule `cleared` on a weak or brittle architecture unless the human has specifically approved it (a recorded ruling, cited by handle): "
+             "no side channel or second path to a fact, no inferred, guessed or pieced-together state, no brittle heuristics (timeouts, scans, leftovers, events that must arrive), "
+             "no unnecessary non-first-class rows or data types. The program's SkyView, read in full first, says what correct architecture means for this program."),
             "",
             f"Program: {program} · {'quick' if records.get('quick') else 'full'} · {title}",
             f"Plan: {plan_line}",

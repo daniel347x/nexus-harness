@@ -1433,6 +1433,8 @@ def test_a_tower_start_uses_the_analyst_tower_row_and_leaves_clock_state_alone(s
     for line in ("Tower mode", "one combined flight by default", "optional takeoff and landing",
                  "never your choice to split", "committed ground truth first",
                  "pressing the deletion test on the Architecture delta", "[ap:3XGMY1]", "cleared", "not cleared",
+                 "Your primary purpose is correct architecture: your absolute first priority, with no exceptions",
+                 "Never rule `cleared` on a weak or brittle architecture unless the human has specifically approved it",
                  "Program: [ap:ROOTAA] · quick · The composer", "Plan: the job [ap:JOBJOB]", "[ap:K8FSEV]",
                  "From the Conductor: Takeoff grill for Unit 2 spec [ap:SPEC02]; author session cc-author1",
                  "never call `oc.sh optimizer done`"):
