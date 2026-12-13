@@ -29,7 +29,7 @@ from oc_common import MANAGER_SESSIONS_DOCK
 import oc_seal as seal
 import oc_seal_ledger as ledger
 import oc_seal_status as status
-from program_cards import ProgramCards
+from program_cards import ProgramCards, owed_line
 import record_kinds
 from workflowy_invocation import ReplyTooLarge
 
@@ -494,7 +494,7 @@ def print_rows(rows, *, states=None):
         if row.get("seal_outcome") and row["outcome"] in ("sealed", "would_seal"):
             out += f" ({row['seal_outcome']})"
         if row.get("owed"):
-            detail = (detail + " · " if detail else "") + "Card Owed: " + "; ".join(row["owed"])
+            detail = (detail + " · " if detail else "") + "Card Owed: " + "; ".join(owed_line(i) for i in row["owed"])
         print(f"🗄️ {row['title']} {row['program']} · {out}" + (f": {detail}" if detail else ""), flush=True)
 
 

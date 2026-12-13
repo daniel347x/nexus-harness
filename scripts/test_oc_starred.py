@@ -329,3 +329,16 @@ def test_default_json_strips_app_extras_and_finished_bodies_unless_all(env, monk
     assert cli.main(['--json', '--all']) == 0
     full = rows(json.loads(capsys.readouterr().out))
     assert full['DONE01']['purpose'] == {'text': 'huge'} and full['DONE01']['result'] == {'text': 'huge'}
+
+
+def test_text_view_prints_typed_owed_items(monkeypatch, capsys):
+    item = {'owed_id': 'o1', 'action_kind': 'review', 'text': 'review the pause', 'owners': ['dan'], 'state': 'open'}
+    monkeypatch.setattr(cli, 'SessionPins', lambda: SimpleNamespace(all=lambda: {}, mark=lambda *a: True))
+    async def inventory(stars):
+        return {'groups': [{'key': key, 'programs': [{'core': 'OWED02', 'root': '[ap:OWED02]', 'title': 'Program OWED02',
+                                                       'reason': 'owed', 'owed': {'items': [item]}}] if key == 'needs_you' else []}
+                           for key in GROUPS]}
+    monkeypatch.setattr(cli, 'inventory', inventory)
+    assert cli.main([]) == 0
+    out = capsys.readouterr().out
+    assert '  [ap:OWED02] · Program OWED02 · owed\n    Dan: review the pause\n' in out and 'owed_id' not in out

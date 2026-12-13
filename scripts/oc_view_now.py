@@ -1171,14 +1171,16 @@ def row_line(row: Row, status: dict, now_ms: float) -> str:
                 parts.append(f"+{len(others)} busy")
             parts += facts
             if row.owed:
-                parts.append(brief(row.owed[0], 120) + (f" (+{len(row.owed) - 1})" if len(row.owed) > 1 else ""))
+                from program_cards import owed_line
+                parts.append(brief(owed_line(row.owed[0]), 120) + (f" (+{len(row.owed) - 1})" if len(row.owed) > 1 else ""))
         else:
             state = ("done" if ((row.card or {}).get("result") or {}).get("state") == "done" else row.reason)
             age_s = age(row.updated, now_ms)
             parts += [state, age_s if age_s in ("now", "?") else f"{age_s} ago"] + ([TRIMMED] if row.trimmed else [])
             parts += facts
             if row.owed:
-                parts.append("owed: " + brief(row.owed[0], 80) + (f" (+{len(row.owed) - 1})" if len(row.owed) > 1 else ""))
+                from program_cards import owed_line
+                parts.append("owed: " + brief(owed_line(row.owed[0]), 80) + (f" (+{len(row.owed) - 1})" if len(row.owed) > 1 else ""))
         return " · ".join(parts)
     title = re.sub(r"^(?:Quick job · |Session · )+", "", row.title)
     if row.program_kind == "quick worker":
@@ -1443,8 +1445,10 @@ def _card_lines(card: dict | None, *, compact: bool = False) -> list[str]:
             state = f" · {result['state']}" if result.get("state") else ""
             stale = " · pre-resume" if stale_result else ""
             out.append(f"📇 Result{state}{stale}: {brief(result.get('text'), 160)}")
+        from program_cards import owed_line
         owed = card.get("owed")
-        items = [str(i).strip() for i in (owed.get("items") or []) if str(i).strip() and str(i).strip().lower() != "none"] if owed else []
+        lines = [owed_line(i).strip() for i in (owed.get("items") or [])] if owed else []
+        items = [line for line in lines if line and line.lower() != "none"]
         if items:
             out.append("📇 Owed: " + " | ".join(brief(i, 120) for i in items[:3]) + (f" (+{len(items) - 3})" if len(items) > 3 else ""))
         return out
@@ -1458,7 +1462,8 @@ def _card_lines(card: dict | None, *, compact: bool = False) -> list[str]:
                                              part.get("state")) if x)
         out.append(f"📇 {key.title()} · {stamp}")
         if key == "owed":
-            out.extend(f"   - {item}" for item in part.get("items") or ["none"])
+            from program_cards import owed_line
+            out.extend(f"   - {owed_line(item)}" for item in part.get("items") or ["none"])
         elif key == "reports":
             from program_cards import report_line
             out.extend(f"   - {report_line(item)}" for item in part.get("items") or [])

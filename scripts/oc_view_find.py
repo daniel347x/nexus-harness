@@ -535,7 +535,8 @@ def index_line(entry) -> str:
     if entry.get("result"):
         line += " ‖ Result: " + crop(entry["result"], CROP["result"])
     if entry.get("owed"):
-        line += " ‖ Owed: " + crop(entry["owed"][0], CROP["owed"]) + (f" (+{len(entry['owed']) - 1})" if len(entry["owed"]) > 1 else "")
+        from program_cards import owed_line
+        line += " ‖ Owed: " + crop(owed_line(entry["owed"][0]), CROP["owed"]) + (f" (+{len(entry['owed']) - 1})" if len(entry["owed"]) > 1 else "")
     return line
 
 

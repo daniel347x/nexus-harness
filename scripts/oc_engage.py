@@ -827,7 +827,7 @@ def _compact_move_first(card: dict, m: dict) -> str:
 
 def _card_part_lines(parts: dict) -> list[str]:
     from datetime import datetime
-    from program_cards import EASTERN
+    from program_cards import EASTERN, owed_line
     out = []
     purpose = parts.get("purpose")
     if purpose and str(purpose.get("text") or "").strip():
@@ -838,8 +838,8 @@ def _card_part_lines(parts: dict) -> list[str]:
         meta = " · ".join(x for x in (result.get("state"), stamp) if x)
         out.append("  Result" + (f" ({meta})" if meta else "") + f": {crop(result.get('text'), 220)}")
     owed = parts.get("owed")
-    items = ([str(i).strip() for i in (owed.get("items") or []) if str(i).strip() and str(i).strip().lower() != "none"]
-             if owed else [])
+    lines = [owed_line(i).strip() for i in (owed.get("items") or [])] if owed else []
+    items = [line for line in lines if line and line.lower() != "none"]
     if items:
         out.append("  Owed: " + " | ".join(crop(i, 200) for i in items[:3])
                    + (f" (+{len(items) - 3})" if len(items) > 3 else ""))

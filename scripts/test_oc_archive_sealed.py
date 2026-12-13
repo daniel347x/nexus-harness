@@ -834,3 +834,10 @@ def test_the_archive_reads_room_programs_and_never_needs_known_cores(wf):
     report = run(wf)
     assert [row['outcome'] for row in report['quick_seals']] == ['sealed']
     assert report['sealed_programs'][0]['outcome'] == 'archived'
+
+
+def test_print_rows_writes_typed_owed_items_as_owner_and_text(capsys):
+    archive.print_rows([{'outcome': 'sealed', 'seal_outcome': 'stopped', 'title': 'T', 'program': '[ap:X]',
+                         'owed': [{'owed_id': 'o1', 'text': 'Reload the App', 'owners': ['manager']}]}])
+    out = capsys.readouterr().out
+    assert 'Card Owed: Manager: Reload the App' in out and 'owed_id' not in out

@@ -736,8 +736,9 @@ def app_account(parsed: dict, card: dict | None, outcome: str, finished: bool, r
                 state = f" · {part.get('state')}" if key == "result" else ""
                 out.append(f"**Card {key.title()}**{state}: {part.get('text', '').strip()}")
     if daily or (card and card.get("purpose")):
+        from program_cards import owed_line
         owed = ((card or {}).get("owed") or {}).get("items") or []
-        out.append("**Card Owed:** " + ("; ".join(owed) if owed else "none"))
+        out.append("**Card Owed:** " + ("; ".join(owed_line(i) for i in owed) if owed else "none"))
     if parsed.get("kind") == "quick":
         qs = parsed.get("quick_state") or {}
         out.append(f"**quick_state** (left as it was): state `{qs.get('state')}`"

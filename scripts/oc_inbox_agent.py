@@ -1425,7 +1425,8 @@ def ring_facts(watch_entry: dict, code: int, output: str, *, kind: str, facts_re
     details = [f"- wait: exit {code}" + (" (needs attention)" if code == 4 else "")] + [f"- {f}" for f in found] \
         + [f"- attention: {r}" for r in reasons[:3]]
     if owed := card.get("owed"):
-        details += [f"- Owed: {row}" for row in owed]
+        from program_cards import owed_line
+        details += [f"- Owed: {owed_line(row)}" for row in owed]
     text = (summary + "\n\n" + "\n".join(details) + (f"\n\nIts last words:\n{final[-LAST_WORDS:]}" if final else ""))
     clean_finish = (kind == "result" and code == 0 and not reasons and not facts.get("why")
                     and not facts.get("question") and (not quick or landed == "Result"))

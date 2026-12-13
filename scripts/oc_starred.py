@@ -13,7 +13,7 @@ import urllib.request
 
 from oc_common import WorkflowyHTTP, cap_list
 from oc_pins import SessionPins
-from program_cards import ProgramCards, GROUPS, GROUP_TITLES, core_of, group, pauses
+from program_cards import ProgramCards, GROUPS, GROUP_TITLES, core_of, group, owed_line, pauses
 import oc_seal_ledger
 
 
@@ -188,7 +188,7 @@ async def run(args):
             for row in shown:
                 print(f'  {row["root"]} · {row["title"]} · {row["reason"]}')
                 for item in (row.get('owed') or {}).get('items') or []:
-                    print('    ' + item)
+                    print('    ' + owed_line(item))
             if more:
                 print('  ' + more)
     return 0

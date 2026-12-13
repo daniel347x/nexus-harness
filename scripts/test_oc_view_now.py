@@ -792,3 +792,16 @@ def test_u06_l5_boom_agy_newest_messages_a3_busy_latest_error_a4_and_view_reader
     rc_missing = asyncio.run(oc_view.run_selected(view_args))
     out_missing = capsys.readouterr().out
     assert rc_missing == 1 and "No sessions selected" not in out_missing
+
+
+TYPED_OWED = {"owed_id": "o1", "action_kind": "review", "text": "Read the SkyView", "owners": ["dan"],
+              "state": "open", "urgency": "batch", "version": 1}
+
+
+def test_card_lines_print_typed_owed_items_as_owner_and_text():
+    current = card("running", owed=[TYPED_OWED, dict(TYPED_OWED, owed_id="o2", text="Merge", owners=["manager", "conductor"])])
+    verbose = "\n".join(N._card_lines(current))
+    compact = "\n".join(N._card_lines(current, compact=True))
+    assert "   - Dan: Read the SkyView\n   - Manager + Conductor: Merge" in verbose
+    assert "📇 Owed: Dan: Read the SkyView | Manager + Conductor: Merge" in compact
+    assert "owed_id" not in verbose + compact

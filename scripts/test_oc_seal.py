@@ -1228,3 +1228,10 @@ def test_unsealed_text_caps_finished_and_keeps_actionable_groups_and_all_flag(en
     assert env.guarded(oc_seal.parser().parse_args(['--unsealed', '--json'])) == 0
     data = json.loads(capsys.readouterr().out)
     assert data['ok'] is True and len(data['programs']) == 29
+
+
+def test_app_account_writes_typed_owed_items_as_owner_and_text():
+    card = {'purpose': {'text': 'Why'}, 'result': {'text': 'Done', 'state': 'done'},
+            'owed': {'items': [{'owed_id': 'o1', 'text': 'Reload the App', 'owners': ['dan']}]}}
+    text = oc_seal.app_account({'kind': 'quick', 'quick_state': {'state': 'done'}}, card, 'completed', True, False)
+    assert '**Card Owed:** Dan: Reload the App' in text and 'owed_id' not in text
