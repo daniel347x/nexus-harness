@@ -86,6 +86,15 @@ class OfflineWorkflowy:
         raise AssertionError(f"Unexpected external call: {family}.{verb} {params}")
 
 
+def _seed_legacy_row(store, tx, table, values):
+    """Insert one pre-W4-E v9 row using only columns present on that legacy table before index.ensure upgrades it."""
+    cols = [r["name"] for r in store.read(f"PRAGMA table_info({table})")]
+    present = [c for c in cols if c in values]
+    sql = f"INSERT INTO {table}({','.join(present)}) VALUES ({','.join('?' * len(present))})"
+    tx.execute(sql, tuple(json.dumps(values[c]) if isinstance(values[c], (dict, list, tuple)) else values[c]
+                          for c in present))
+
+
 def _seed_session(store, sid, now):
     card = make_card1(sid, phase="done", lifetime_class="conductor", program=P,
                       role="conductor", labels={"kind": "conductor"}, updated_at=now)
@@ -95,7 +104,7 @@ def _seed_session(store, sid, now):
         "updated_at": now, "busy": 0, "tracked": 1, "archived": 0, "facts": {"card1": card},
     }, now=now)
     with store.write("meta") as tx:
-        index.put_sessions(tx, [row])
+        _seed_legacy_row(store, tx, "meta_sessions", row)
 
 
 @pytest.fixture
@@ -118,9 +127,9 @@ def migrated(tmp_path, monkeypatch):
         assert not ProgRecords.is_migrated(store)
         assert not Bookkeeping.is_migrated(store)
         with store.write("meta") as tx:
-            index.put_program(tx, {
+            _seed_legacy_row(store, tx, "meta_programs", {
                 "handle": P, "core": "SMOKE1", "name": "Post-migration smoke",
-                "kind": "full", "status": "running", "registry": [], "records": {},
+                "kind": "full", "status": "running", "registry": "[]", "records": "{}",
                 "read_at": now, "updated_at": now, "version": 1,
             })
             for backend in ("claude", "opencode", "antigravity", "workflowy",

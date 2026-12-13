@@ -199,7 +199,7 @@ def launcher_tree(tmp_path):
     scripts = root / "scripts"
     scripts.mkdir(parents=True)
     for name in ("oc.sh", "oc_seat.sh", "restart_oc_server.sh",
-                 "_published_source_prelude.sh", "_oc_wsl_env.sh", "oc_receipt.py"):
+                 "_published_source_prelude.sh", "_oc_wsl_env.sh", "_oc_cli_run.py", "oc_receipt.py"):
         shutil.copyfile(SCRIPTS / name, scripts / name)
     (scripts / "source_entry.sh").write_text(
         "#!/bin/bash\n"

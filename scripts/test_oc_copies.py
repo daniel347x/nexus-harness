@@ -767,6 +767,8 @@ def test_history_pipeline_real_cli_spawn_preserves_labels_errors_and_worker_clea
         "    argv = sys.argv[1:]\n"
         "    if argv[:2] == ['-X', 'utf8']:\n"
         "        argv = argv[2:]\n"
+        "    if argv and Path(argv[0]).name == '_oc_cli_run.py':\n"
+        "        argv = argv[1:]\n"
         "    script = Path(argv[0]).resolve()\n"
         "    sys.argv = [str(script), *argv[1:]]\n"
         "    sys.path.insert(0, str(script.parent))\n"
@@ -904,7 +906,8 @@ def test_reader_launcher_fast_path_preserves_args_cwd_exit_and_program_setup(tmp
                U5_SETUP=str(tmp_path / 'setup'))
     run = subprocess.run(['bash', str(launcher), name, *args], cwd=caller, env=env, capture_output=True, timeout=10)
     assert run.returncode == 23 and not run.stdout and not run.stderr
-    assert (tmp_path / 'argv').read_text().splitlines() == ['-X', 'utf8', str(root / ('oc_' + name + '.py')), *args]
+    assert (tmp_path / 'argv').read_text().splitlines() == [
+        '-X', 'utf8', str(root / '_oc_cli_run.py'), str(root / ('oc_' + name + '.py')), *args]
     assert (tmp_path / 'cwd').read_text() == str(caller)
     assert (tmp_path / 'setup').read_text() == ('yes' if setup else 'no')
 

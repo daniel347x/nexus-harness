@@ -648,6 +648,10 @@ def program_sessions(handles, claude=(), agy=(), *, window=None, failed=None, ro
         native = {s["id"]: s for s in found + [s for s in claude if s.get("id") in cc_ids] + agy_found}
         if window is not None:
             window.status.update(status)
+            room_tokens = (getattr(window, "room", None) or {}).get("tokens")
+            if isinstance(room_tokens, dict):
+                for sid, data in canonical.items():
+                    room_tokens.setdefault(sid, phase_token(data.get("phase")) or "unknown")
         return [oc_meta._room_native(data, native.get(sid)) for sid, data in canonical.items()]
 
     if room is not None:
