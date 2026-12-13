@@ -124,6 +124,9 @@ N=5 versus N=50, including report briefs, hand-up refs and the lumped relay snap
 
 W6-Host-Store adds planted retirement guards for the removed body tables, Projector and row files,
 settled capability trims, scripts importing the pane, and automated Manager input attribution.
+
+W5-B.9 adds the C23 allocator hold guard: callers consume the central active-only answer without
+reimplementing its state predicate. Planted comprehensions, loops, aliases and local helpers prove the scan.
 """
 from __future__ import annotations
 
@@ -344,6 +347,167 @@ def test_w5b9_no_delivery_hook_wiring_and_planted_violation(tmp_path):
     (tmp_path / "oc_caller.py").write_text("args.on_delivered = callback\nsend(on_delivered=callback)\n")
     assert len(_w5b9_delivery_hooks(tmp_path)) == 2
     assert _w5b9_delivery_hooks(SCRIPTS) == []
+
+
+def _w5b9_hold_state_filters(scripts: Path) -> list[str]:
+    """Find active-state predicates derived from allocator_holds, not unrelated queue or history rows.
+
+    Follow lexical bindings through answers, item projections, comprehensions, loops and module-local
+    helper arguments. An explicit active_only=False is history, not the active-only reader contract.
+    This is a source guard, not Python execution or a second allocator policy.
+    """
+    found = []
+    scope_types = (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda,
+                   ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)
+    for path in python_files(scripts):
+        if path.name.startswith("test_") or {"tests", "fixtures"} & set(path.parts):
+            continue
+        source = path.read_text(encoding="utf-8")
+        if "allocator_holds" not in source:
+            continue
+        tree = ast.parse(source)
+        owners, outer, bindings, definitions = {}, {}, {}, {}
+
+        def index(node, scope):
+            owners[node] = scope
+            if isinstance(node, scope_types):
+                outer[node] = scope
+                scope = node
+            for child in ast.iter_child_nodes(node):
+                index(child, scope)
+
+        index(tree, tree)
+
+        def lookup(scope, name, table):
+            while scope is not None:
+                key = (scope, name)
+                if key in table:
+                    return key
+                scope = outer.get(scope)
+            return None
+
+        def bind(target, value):
+            for name in ast.walk(target):
+                if isinstance(name, ast.Name) and isinstance(name.ctx, ast.Store):
+                    bindings.setdefault((owners[name], name.id), []).append(value)
+
+        for node in ast.walk(tree):
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
+                for arg in (*node.args.posonlyargs, *node.args.args, *node.args.kwonlyargs):
+                    bindings.setdefault((node, arg.arg), [])
+                if not isinstance(node, ast.Lambda):
+                    definitions[(owners[node], node.name)] = node
+            if isinstance(node, ast.Assign):
+                for target in node.targets:
+                    bind(target, node.value)
+            elif isinstance(node, (ast.AnnAssign, ast.NamedExpr)) and node.value is not None:
+                bind(node.target, node.value)
+            elif isinstance(node, (ast.For, ast.AsyncFor, ast.comprehension)):
+                bind(node.target, node.iter)
+
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.Call):
+                continue
+            key = (lookup(owners[node], node.func.id, definitions)
+                   if isinstance(node.func, ast.Name) else None)
+            if key is not None:
+                fn = definitions[key]
+                params = [arg.arg for arg in (*fn.args.posonlyargs, *fn.args.args)]
+                for name, value in zip(params, node.args):
+                    bindings[(fn, name)].append(value)
+                for kw in node.keywords:
+                    if (fn, kw.arg) in bindings:
+                        bindings[(fn, kw.arg)].append(kw.value)
+            # filter's predicate receives rows from its iterable, including a local named predicate.
+            if isinstance(node.func, ast.Name) and node.func.id == "filter" and len(node.args) == 2:
+                predicate, rows = node.args
+                key = (lookup(owners[node], predicate.id, definitions)
+                       if isinstance(predicate, ast.Name) else None)
+                fn = predicate if isinstance(predicate, ast.Lambda) else definitions.get(key)
+                if fn is not None and fn.args.args:
+                    bindings[(fn, fn.args.args[0].arg)].append(rows)
+
+        def derives(expr, seen=frozenset()):
+            if (isinstance(expr, ast.Call) and isinstance(expr.func, ast.Attribute)
+                    and expr.func.attr == "allocator_holds"):
+                return not any(kw.arg == "active_only" and isinstance(kw.value, ast.Constant)
+                               and kw.value.value is False for kw in expr.keywords)
+            if isinstance(expr, ast.Name):
+                key = lookup(owners[expr], expr.id, bindings)
+                return (key is not None and key not in seen
+                        and any(derives(value, seen | {key}) for value in bindings[key]))
+            return any(derives(child, seen) for child in ast.iter_child_nodes(expr))
+
+        def hold_state(expr, seen=frozenset()):
+            if isinstance(expr, ast.Name):
+                key = lookup(owners[expr], expr.id, bindings)
+                return (key is not None and key not in seen
+                        and any(hold_state(value, seen | {key}) for value in bindings[key]))
+            state = ((isinstance(expr, ast.Subscript) and isinstance(expr.slice, ast.Constant)
+                      and expr.slice.value == "state")
+                     or (isinstance(expr, ast.Attribute) and expr.attr == "state")
+                     or (isinstance(expr, ast.Call) and isinstance(expr.func, ast.Attribute)
+                         and expr.func.attr == "get" and expr.args
+                         and isinstance(expr.args[0], ast.Constant) and expr.args[0].value == "state"))
+            return state and derives(expr)
+
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.Compare):
+                continue
+            sides = [node.left, *node.comparators]
+            if any(isinstance(op, (ast.Eq, ast.NotEq))
+                   and ((hold_state(left) and isinstance(right, ast.Constant) and right.value == "active")
+                        or (hold_state(right) and isinstance(left, ast.Constant) and left.value == "active"))
+                   for left, op, right in zip(sides, node.ops, sides[1:])):
+                found.append(f"{path.relative_to(scripts)}:{node.lineno} caller filters active allocator holds")
+    return found
+
+
+@pytest.mark.parametrize("code", [
+    "return [row for row in room.allocator_holds(active_only=True)['items'] if row['state'] == 'active']",
+    "answer = room.allocator_holds()\nreturn next((h for h in answer['items'] if 'active' == h.get('state')), None)",
+    "answer = room.allocator_holds(active_only=True)\nrows = _items(answer)\n"
+    "return {h['program']: h for h in rows if h.get('state') == 'active'}",
+    "rows = room.allocator_holds(active_only=True)['items']\n"
+    "for hold in rows:\n    if hold.get('state') != 'active':\n        continue",
+    "answer = room.allocator_holds(active_only=True)\nalias = answer\n"
+    "for row in alias.get('items', []):\n    state = row['state']\n    if state == 'active':\n        return row",
+    "def select(rows):\n    return [row for row in rows if row['state'] == 'active']\n"
+    "return select(_items(room.allocator_holds(active_only=True)))",
+    "def select(*, rows):\n    return next((row for row in rows if row.get('state') == 'active'), None)\n"
+    "return select(rows=room.allocator_holds(active_only=True)['items'])",
+    "return filter(lambda row: row.get('state') == 'active', room.allocator_holds()['items'])",
+    "def active(row):\n    return row['state'] == 'active'\n"
+    "return filter(active, room.allocator_holds(active_only=True)['items'])",
+    "answer = room.allocator_holds(active_only=True) if program else room.allocator_holds()\n"
+    "return (row for row in _items(answer) if (\n    row.get('state')\n    == 'active'\n))",
+])
+def test_w5b9_allocator_hold_state_guard_bites_on_planted_filters(tmp_path, code):
+    source = "def caller(room, program=None):\n" + "\n".join("    " + line for line in code.splitlines()) + "\n"
+    (tmp_path / "oc_caller.py").write_text(source, encoding="utf-8")
+    hits = _w5b9_hold_state_filters(tmp_path)
+    assert len(hits) == 1 and hits[0].startswith("oc_caller.py:"), hits
+
+
+def test_w5b9_allocator_hold_state_guard_preserves_history_and_unrelated_states(tmp_path):
+    (tmp_path / "oc_caller.py").write_text(
+        "def caller(room):\n"
+        "    holds = room.allocator_holds(active_only=True)\n"
+        "    queue = room.allocator_queue()\n"
+        "    active_queue = [row for row in queue['items'] if row['state'] == 'active']\n"
+        "    indexed_holds = {row['program']: row for row in holds['items']}\n"
+        "    history = room.allocator_holds(active_only=False)\n"
+        "    return [row for row in history['items'] if row.get('state') == 'active']\n"
+        "def unrelated(row):\n"
+        "    return row['state'] == 'active'\n", encoding="utf-8")
+    (tmp_path / "test_fixture.py").write_text(
+        "rows = [h for h in room.allocator_holds()['items'] if h['state'] == 'active']\n",
+        encoding="utf-8")
+    assert _w5b9_hold_state_filters(tmp_path) == []
+
+
+def test_w5b9_allocator_hold_state_guard_covers_production_callers():
+    assert _w5b9_hold_state_filters(SCRIPTS) == []
 
 
 def test_w5b9_queue_events_are_separate_and_outbox_manifest_stays_closed():

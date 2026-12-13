@@ -41,7 +41,9 @@ Local synchronous check-in / relay / alert / ring items retain guarded `oc_inbox
 Desk and Docket closure only match a DR `about` on ruling-kind or Desk-sent Mail, never a user's inbox reference.
 
 Historical `sending` rows use the explicit, lazy-loaded `room inbox reconcile` read-only plan and reviewed CAS
-apply, never a resend or an arrive-then-dismiss loop. It preserves handled work and `D-n` identities.
+apply only through an existing durable `mail_id`. A missing binding stays unbound and not known. There is no
+time/text matcher or scan of handling records, and no inferred dismissal. It preserves handled work and `D-n`
+identities, never resends and never creates a binding.
 The operational `W5-B.9-OP` pass remains separately gated after publication and verified live activation.
 
 ## The engine's Desk start: detached child, reconciled across passes (P3 E3.1)
