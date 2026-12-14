@@ -7,7 +7,19 @@ undelivered* and *is this card open*). Neighbouring diagrams keep their own dept
 (`opc-addressing`), [backups](opc-backup.md) (`opc-backup`), [host store](opc-host-store.md), [Neon host](opc-neon-host.md),
 [Claude seats](opc-claude-seats.md) (`opc-claude-seats`, `opc-fork-lane`), [Desk rulings](opc-desk-rulings.md).
 
-**Drawn from:** committed `origin/main` at `0a974099` (2026-12-10), with live read-only checks of every database named
+**Store-seam baseline (`d2/part2` `075bed7dd`, P1 merged) & tag-to-diagram pointers:** the engine Store schema,
+version, and ownership seam (`scripts/engine/store.py`), three-value OS process oracle
+(`scripts/engine/state/process.py`, `scripts/proc_witness.py`, `Room.boom*`, `Room.relay_status`), caller identity /
+system-unit attestation (`scripts/engine/identity.py`, `config/field_ownership.toml`), and removal of
+`Room._answer`'s restore-marker read are drawn from committed `d2/part2` at
+`075bed7ddebd05bf6a65d8e3f07fefa5e48645fa` (tree `74b39b38d62aebe579f1790960c3d12909b82ed5`). Tag-to-diagram
+pointers: `opc-data-map` → `docs/architecture/opc-data-map.md`; `opc-stores` → `docs/architecture/opc-stores.md`;
+`opc-engine` Store entries (`scripts/engine/store.py`) → covered across both diagrams. P2's `engine/state/schema.py`
+DDL, `"state"` schema entry, `cutover` table, and structured field rows are not built at this commit. Non-Store
+program, host, and message lifecycle sections below retain their prior recorded baseline until their owning units
+replace them.
+
+**Drawn from (prior non-Store baseline):** committed `origin/main` at `0a974099` (2026-12-10), with live read-only checks of every database named
 here on 2026-12-07, the joined W1-G close/release authority delta (R1 engine ledger, R2 host, Syncer and
 App actuators), the post-D-4 Desk cutover (`desk_*` in `engine.sqlite3`, 2026-12-10), and the W1-F2b Room
 Conductor-tenure projection and Manager App C6 observation delta (`Meta._session_view` → `Room._session_data`,
@@ -15,9 +27,11 @@ Conductor-tenure projection and Manager App C6 observation delta (`Meta._session
 it actually runs, landed `Room` reads and remaining gaps included; it draws no unbuilt future proposals. The other
 inventory paths retain their recorded baseline; joined publication and resident activation are separate. Row counts,
 sizes and growth live in the program's inventory ([ap:8J9OSE]), not here. The W2-A mailbox consumer (`msg_*`,
-`strand_losses`, `engine_restore_receipts`, `MailWorker`, `oc-mail-*`, `Room.mail_*`) is the live authority after the
-W2-C flip: `msg_counters.cutover_state` reads `(1,'live')`, every producer commits one `msg_messages` row under the
-closed fifteen-pair `OUTBOX_WRITES`, and `desk_deliveries`, `seats_deliveries` and `sb_digest` are dropped. The
+`strand_losses`, `MailWorker`, `oc-mail-*`, `Room.mail_*`) is the live authority after the
+W2-C flip: `msg_counters.cutover_state` reads `(1,'live')`, and `desk_deliveries`, `seats_deliveries` and
+`sb_digest` are dropped (at `d2/part2` `075bed7dd`, P1 removes `OUTBOX_WRITES` and `Store.open`'s restore-marker
+read, drops `engine_once`, `engine_heartbeat`, `engine_events`, and `engine_restore_receipts` at `ENGINE_SCHEMA`
+Step 10, and restricts `Store.write` to 9 single `MODULES` or the 2 static `ALLOWED_MODULE_PAIRS`). The
 retired file stores (`asks/*.json`, `doorbells/*.json`, `desk-wakes/*.sh`, `strands/ledger.json`,
 `inbox-agent/log.jsonl`) have no live writer; a pre-cutover `log.jsonl` stays readable as history only. The W4-B
 program-records delta is woven below: `engine.sqlite3` `prog_records` + `prog_meta` behind `ProgRecords` are the truth
@@ -37,10 +51,10 @@ The W5-B.6 delta reads NOW through one shared `Room` per run: exact indexed sess
 (`Room.sessions(since=…, programs=…, launched_by=…, include_history=…)` over `meta_sessions_age`,
 `meta_sessions_program` and the partial `meta_sessions_launched_by`), `Room.program_reach(handles)` over one
 `history/archive.sqlite3` read (`COALESCE(kind, '') != 'warm'`, exact live ∪ archive ids), and the retired
-`oc_meta._room_watch_wait` probe deleted from all six callers. The program records' seal converges the Desk's ruling
-state inside one `("prog", "desk")` outbox transaction, and `Store` gains an explicit breaking-epoch fence
-(`min_writer_version` / `min_reader_version` in `engine_schema` Step 9, `DEFAULT 0`, enforced at `Store.schema`, the
-outermost `Store.write` and `Act.intend` only) drawn beside the stores below.
+`oc_meta._room_watch_wait` probe deleted from all six callers. At `d2/part2` `075bed7dd`, `Store`'s schema,
+version and ownership seam uses static literal `SCHEMA_CODE_VERSIONS` (11 kept + 21 retired, no lazy import, no
+default `0`), `ENGINE_SCHEMA` Step 10 (`engine` floors `10/10`), and B2 writer-floor enforcement inside the
+outermost `Store.write` `BEGIN IMMEDIATE` (with `Act.intend/done/release` removed), drawn below.
 
 **Single-source identity codecs and structured codes (H19).** Five zero-dependency stdlib codecs are the only
 parsers and formatters for every identity stored here — `anchor_ids.py` (AP handles), `session_ids.py` (runtime
@@ -117,7 +131,7 @@ flowchart LR
         HELD[["RETIRED at W2-C: oc.sh steer --queue process memory<br/>(a held send is now a msg_messages row with when='idle')"]]
         MAIL[("engine.sqlite3 msg_messages · msg_records · msg_attempts<br/>(W2-C's one live mailbox)")]
         INBOX[("engine.sqlite3 seats_items (typed subject/reason + unique ingress mail_id)<br/>seats_batches (7 days): desk_state · offer_token · item_count/message_id<br/>+ engine_events (log.jsonl is read-only history)")]
-        DOOR[("engine.sqlite3 engine_once<br/>(owner_module · intent_kind · target_key; Act.intend refuses an untyped row, Step 8 trigger)")]
+        DOOR[["DROPPED at P1 Step 10: engine_once<br/>(Act.intend/done/release &amp; Store.once removed from Store)"]]
         SB[("engine.sqlite3 sb_watches (owner/target kind+ref) · sb_switch (after_kind/return_source)<br/>sb_actions (return_page_*) · sb_commitments (seat_kind/parent_seat/model_pinned/pinned_model)")]
         FILES[("RETIRED at W2-C: asks/*.json · doorbells/*.json ·<br/>desk-wakes/*.sh + user timers (no live writer)")]
         STR[("engine.sqlite3 strand_losses + strands/last.json:<br/>OpenCode shell losses, one notice through Mail<br/>(ledger.json/ledger.lock retired)")]
@@ -128,7 +142,7 @@ flowchart LR
         WAITB["oc_socket_wait.boom_wait<br/>Room.boom_run + prog_boom_waiters every 5 s"]
         BRIDGEB["BoomBridge + server.py Handler._boom_route<br/>read-only Room; 503 + Retry-After pre-migration; operation_id dedup"]
         BOOMW["Boom (scripts/engine/prog/boom.py)<br/>sole writer · claim/publish/failure fences · zero-I/O Keeper step"]
-        ROOMB["Room.boom / boom_run / boom_runs<br/>(Store.reader · retry eligibility · owner_alive)"]
+        ROOMB["Room.boom / boom_run / boom_runs<br/>(Store.reader · retry eligibility · owner_process &amp; waiter_process_counts via read_process)"]
         BOOMDB[("engine.sqlite3 prog_boom_meta · prog_boom_programs/aliases<br/>prog_boom_accounts · prog_boom_runs · prog_boom_operations<br/>prog_boom_waiters · prog_boom_reclaim")]
         BOOMBLOB[("view-summaries/v2/‹uuid›/blobs/‹run_id›.md (immutable)<br/>questions/‹record_id›.json (permanent) · cut_path · scratch")]
     end
@@ -604,7 +618,7 @@ flowchart LR
 | Programs | Workflowy program root (`program_interface.sessions` ≤2-row human mirror, `sessions_archive` parts, the `program_interface`/`policy`/`quick_state`/`program_pause` islands, ConductorState, card, seal note; 📇 cards, 🖼️ HTML reports, bookkeeping/ledger rows and relay pages are one-way mirrors) | one program's authored human notes plus the one-way human mirror of the tenure, policy, pause, card, report, bookkeeping and relay authorities | mirror / projection only (the typed authorities are SQLite; islands via `engine.meta.islands`; never read back as authority after the typed cutover) | `oc_launch`, `oc_registry`, Conductors, `oc_seal`; `tenures.bind` + `oc_registry.sync_root_mirror` (tenure rows); `oc_pause` / `oc_policy` / `oc_records_check --sync-mirrors` (islands); `oc_card`, `oc_html`, `conductor_bookkeeping`, relay renderers |
 | Programs | `engine/engine.sqlite3` `meta_programs` (+8 typed columns; the eight W1-F3 policy columns frozen after cutover), `meta_legs` (rebuilt: reuses `status`), `meta_sessions` (+7 typed columns, `has_card1`, `launched_by`), `meta_cursors` (typed bookmark columns), `meta_index_meta` (singleton; `meta_tenures` dropped at W4-A), and `seats_tenures` as the one tenure authority | one program / socket leg / session / typed cursor / index singleton / Conductor tenure | rebuildable projection (`seats_tenures` projects Conductor `tenure`/`conductor_n`/`is_conductor`/`kind='conductor'` via `Meta._session_view` → `Room._session_data` in registry order; the policy authority is `prog_records(program_config)`; read via read-only `Room` / `Store.reader` / `Room.policy` in `oc_meta.py`, `pane_room.py` and the Groups 1–7 consumers, zero direct `meta_*` SQL in App readers) | `Meta.step` (read-only toward `seats_tenures`); `ProgRecords.set_program_config` through `oc_policy` for the policy row |
 | Listing summaries | `engine.sqlite3` `meta_program_summaries` (`meta.index`, schema v3) | one program's listing summary, its semantic `coverage_fingerprint`, its dual-boundary `next_transition_at` and its `card_summary` (≤ 200 chars, display prose only; `None` while the program's records are unread) | rebuildable (rebuilt by `Meta.step`; never migrated) | `Meta.step` / `engine/meta/index.py` (Part B one-time v3 card refresh and the pre-commit `prog.card_changed`/`prog.owed_changed` refresh); read by `Room.programs` only |
-| Events | `engine.sqlite3` `engine_events` (+ `engine_events_kind_id`) | one change-feed row (`program.changed`, `tenure.changed`, `prog.*` incl. `prog.card_changed`/`prog.owed_changed`/`prog.report_changed`/`prog.row_changed`, `fork.reported`, `relay.*`, `seat.*`, `MARK_EVENT_KINDS`) | durable change feed (RECORD_ONLY) | `Store.Tx.event`; read by `Room.changes` |
+| Events | `engine.sqlite3` `engine_events` (**dropped at P1**, `ENGINE_SCHEMA` Step 10) | formerly change-feed rows (`Store.event`/`Tx.event`/`EVENT_KINDS` deleted from `scripts/engine/store.py` at `075bed7dd`) | dropped from `Store` at P1 (unmigrated `Room.changes` / producer callers remain for later units) | none in `Store` |
 | Policy | `engine.sqlite3` `alloc_program_policy`, `alloc_look_state` and the 15 extended `alloc_*` tables (`alloc_queue`, `alloc_holds`, `alloc_hold_blockers`, `alloc_spikes`, `alloc_spike_programs`, `alloc_spike_families`, `alloc_ladders`, `alloc_ladder_rungs`, `alloc_directives`, `alloc_directive_seats`, `alloc_actuations`, `alloc_price_runs`, `alloc_price_cells`, `alloc_artifacts`, `alloc_notices`) | one program policy / global or program look / one queue entry, hold, spike, ladder, directive, actuation, price run and cell, artifact or notice | truth after explicit legacy cutover; `actions.sqlite3`, `state.json`, `statements.json` and `settings.json` carry no allocator authority (each `perform_look` still writes `looks/<stamp>[-N].json`, `looks/<stamp>-problem-input.json`, and non-atomic `cockpit.txt` under `$OC_ALLOCATOR_STATE`, registered in `alloc_artifacts`, and `latest_record` reads `look_snapshot` back from disk) | `Allocator` only (`commit_directive_and_notify`, `commit_look_checkpoint`, `begin/attach/finish/resolve_external_actuation`, `reconcile_step`, `prune_step`, `reclaim_artifacts`); `Room.allocator*` reads one WAL snapshot without migrating (`Room.allocator()` additionally folds in `oc_seat_posture.neon_validation_closed()`, reading private `api-key-usage/neon-native-quota.json` and `antigravity.login_account()`), and `[ap:153CP4]`/`[ap:UM3CSW]` are strictly one-way post-commit mirrors |
 | Optimizer | `optimizer/programs/<CORE>.json` `wallclock-state/2` | clock start/done, assessed work snapshot, skip, releases and bounded Tower history | local cadence state, never work identity | `oc_optimizer.mutate_state`, per-program flock and pass-session CAS |
 | Programs | `engine/engine.sqlite3` `prog_records`, `prog_meta` | one program record (wait, milestone, stop, resume, pause, program_config, the seven extended kinds), one program's seal-ledger row, or one SealQueue entry / the cutover gate and queue counters | truth (15 closed kinds; `program_config` is the sole policy authority and `pause` carries `until` as `due_at`; CAS `version`, zero `json_extract`; `program-seals.jsonl` and `seal-queue.json` retired) | `ProgRecords` (sole `prog_*` writer); read by `ProgramCards`, `oc_seal_ledger`, `SealQueue`, `Room.prog_records`, `Room.policy`, `Room.program` and the pane witnesses |
@@ -622,11 +636,11 @@ flowchart LR
 | Record kinds | `config/record_kinds.toml` → `scripts/record_kinds.py` | one record kind's family, test, tags and L3 retrieval projection | config (single source) | `scripts/record_kinds.py` (read-only projection; no shadow dict) |
 | Dock vocabulary | `config/nexus_vocab.toml` → `scripts/nexus_vocab.py` | one NEXUS Dock base/postfix snapshot and its live `system.config.get` decoder | config (single source; live decode only on explicit fetch) | `scripts/nexus_vocab.py` (pure local classifier; zero per-node RPC) |
 | Memory vocab | `config/memory_vocab.toml` → `scripts/memory/vocab.py` | the seven document-key prefixes, the closed enums and the claim default days | config (single source, stat-cached frozen loader) | `scripts/memory/vocab.py` (`load_vocab`, `split_doc_key`, `format_doc_key`, `validate_enum`) |
-| Messages | `engine.sqlite3` `seats_items`, `seats_batches`, `seats_batch_replies`, `engine_once`, `sb_watches`, `sb_actions`, `sb_commitments`, `sb_unsettled_episodes` | one inbox item / batch / Manager-answer reply / once-only send / watch / action / commitment / idle-unsettled episode | truth (7- to 30-day retention; `seats_deliveries` and `sb_digest` are dropped at W2-C) | keeper, `oc_inbox_agent`, `oc_steer`, `batch.on_mail_returned` |
+| Messages | `engine.sqlite3` `seats_items`, `seats_batches`, `seats_batch_replies`, `sb_watches`, `sb_actions`, `sb_commitments`, `sb_unsettled_episodes` (`engine_once` dropped at P1 Step 10; `Act` and `Store.once` deleted from `Store`) | one inbox item / batch / Manager-answer reply / watch / action / commitment / idle-unsettled episode | truth (7- to 30-day retention; `seats_deliveries` and `sb_digest` dropped at W2-C; `engine_once` dropped at P1 Step 10) | keeper, `oc_inbox_agent`, `oc_steer`, `batch.on_mail_returned` |
 | Messages | `inbox-agent/log.jsonl`; `asks/<mid>.json`; `doorbells/<sid>.json`; `desk-wakes/` + `~/.config/systemd/user/desk-wake-*` | one inbox event / ask / shell-wait claim / deferred wake | **retired at W2-C**: no live writer; a pre-cutover `log.jsonl` is read-only history | none (the Mail rows are truth) |
 | Messages | process memory of `oc_steer.py --queue` (**retired at W2-C**) | a held send is a `msg_messages` row (`when='idle'`) | truth is the Mail row | `Mail.send` / `MailWorker` |
 | Messages | `~/.local/state/opencode-companion/strands/last.json` | the latest sweep report (the `ledger.json`/`ledger.lock` outbox is retired; losses live in `strand_losses`) | report only | `oc_strands.sweep` (`oc-strands.timer`) |
-| Messages | `engine.sqlite3` `msg_messages`, `msg_records`, `msg_attempts`, `msg_handover_obligations`, `msg_counters`, `strand_losses` (W2-A's consumer, now every live producer's one mailbox behind `msg_counters.cutover_state`; the closed 7-pair `OUTBOX_WRITES` is the only way a write crosses modules) | one durable message / linked record / worker attempt / handover obligation / cutover counter / Strand loss | truth (30d body clear, 90d tombstone prune; open/unanswered/review-referenced retained) | `engine.msg.Mail`, `MailWorker`, `engine.strand.Strand`, `oc_room` |
+| Messages | `engine.sqlite3` `msg_messages`, `msg_records`, `msg_attempts`, `msg_handover_obligations`, `msg_counters`, `strand_losses` (W2-A's consumer, now every live producer's one mailbox behind `msg_counters.cutover_state`; at P1 `075bed7dd`, `OUTBOX_WRITES` is deleted from `Store` and `Store.write` admits only the 9 single `MODULES` or the 2 static `ALLOWED_MODULE_PAIRS`: `("desk","state")` and `("alloc","state")`) | one durable message / linked record / worker attempt / handover obligation / cutover counter / Strand loss | truth (30d body clear, 90d tombstone prune; open/unanswered/review-referenced retained) | `engine.msg.Mail`, `MailWorker`, `engine.strand.Strand`, `oc_room` |
 | Memory | `~/.cache/opencode-companion/memory/vectors/` | one level's packed vector matrix, chunk-id array and generation manifest | derived (rebuilt during a search when stale) | `memory/vectors.build_matrix` |
 | Sessions | `~/.local/share/opencode/{shell,tool-output,snapshot,log}/` | shell outputs / retained tool outputs / snapshots / service log | truth (native) | OpenCode service; `plugins/tool-output-stub.ts` |
 | Source | `/var/lib/opencode-companion/runtime/` (commit trees, `blobs/`, `.published-source.json`) | one published commit of a repository | derived from published Git | `published_source.SourceStore.materialize`; read by launchers and resident services |
@@ -636,7 +650,9 @@ flowchart LR
 | Programs | `nexus-data/manifest.json` (`nexus-export-index/1`) and `‹unit›/manifest.json` (`nexus-export-unit/1`) | one deterministic validated export unit / record / dock / artifact manifest (record kinds via H05 `record_kinds.is_known_record_kind`, Dock vocabulary via H16 `nexus_vocab`, AP identity via H19 `anchor_ids`) | truth for machine-read export identity and structure; committed atomically by `oc_export` + `oc_export_manifest` (`oc.sh export manifest-backfill` for a pre-manifest history); read O(1) by `oc_export`, `oc_desk.proxy_context` and `memory.l3_nexus` (fail-closed `ManifestMissingError`) | `oc_export`, `oc_export_manifest` |
 | Operations | `~/.local/state/opencode-companion/upgrade-watch/` | latest upgrade check, history, per-version reports | truth (operational) | `oc_upgrade_watch.check` (weekly timer) |
 | Backups | `~/.local/state/opencode-companion/backup/decisions/` (`active/`, `consumed/`, `receipts/`, `shrink-credits.json`) and `E:\WSL-Backup\receipts\{health,alarms,deletes}` | one backup delete/ignore/allowlist decision, shrink credit, health verdict, or domain alarm | truth (90-day retention on consumed/applied) | `backup.decisions`, `backup.engine`, `backup.health`, `backup.vault` |
-| Backups | `engine.sqlite3` `engine_restore_receipts` + `restore-marker.json` (Group N write-before-link) | one consumed or quarantined Group N restore marker receipt | truth (deterministic crash-stable quarantine) | `backup.vault.restore_in_place`, `engine.store.Store.open` |
+| Backups | `engine.sqlite3` `engine_restore_receipts` (**dropped at P1**, `ENGINE_SCHEMA` Step 10) + `restore-marker.json` | formerly consumed/quarantined Group N restore receipts; at `075bed7dd`, `backup.vault.restore_in_place` still writes `restore-marker.json` (`engine-restore-marker/1`), while `Store.open` and `Room._answer` read no restore marker (`Store.restore_marker_state` removed; `Room.health:2599` retains an unmigrated call for 2q) | marker written by backup restore; no Store-side reader at P1 | `backup.vault.restore_in_place` (writes marker); `Store` reads none |
+| Store schema & actor registry | `engine.sqlite3` `engine_schema` + `config/field_ownership.toml` | one schema row (`name`, `version`, `min_writer_version`, `min_reader_version`) validated against literal `SCHEMA_CODE_VERSIONS` (11 kept + 21 retired, `engine` at `10/10`, no `"state"` entry yet); 9 verified `[[non_session_actors]]` rows (`app:oc-manager-app` excluded; structured field rows not yet present) | truth for schema floors and non-session unit attestation | `engine.store.Store` (`Store.__init__`/`schema`); `engine.identity.attested_unit` (`load_non_session_actors`) & `session_identity` (3 launcher env vars) |
+| OS process liveness | `scripts/engine/state/process.py` (`read_process`, `capture_witness`) over `/proc/<pid>/stat` + kernel `boot_id` | one live OS three-value process verdict (`alive \| gone \| not known`, never a boolean) | first-class OS read (not persisted as a store) | read by `proc_witness.py` CLI, `Room._project_boom_run` (`owner_process`, `waiter_process_counts`), and `Room.relay_status` (`owner_process`) |
 | Desk | `engine.sqlite3` `desk_*` (`desk_rulings`, `desk_ruling_bodies`, `desk_ruling_notes`, `desk_ruling_evidence`, `desk_ruling_fates`, `desk_runs`, `desk_run_items`, `desk_proxy_rounds`, `desk_proxy_answers`, `desk_modes`, `desk_seq_log`, `desk_counters`) | one ruling / body / note / evidence / fate / run / item / proxy round / proxy answer / mode / sequence witness / counter | truth (W2-C: `commit_ruling`/`finish_run` also commit the ruling's `msg_messages` row in ONE `("desk","msg")` transaction; `desk_rulings.delivery_state` mirrors the Mail state; `desk_deliveries` is dropped; `rounds/pending.json` is gone) | `engine.desk` (`oc_desk`), `oc-desk-sweep` |
 | Desk (pre-D-4 archive) | `nexus-data/memory/archive/rulings-pre-db/` and `desk-modes-pre-db.yaml` | one pre-cutover ruling file / the old modes file | read-only history | none (archived at the D-4 cutover) |
 | Marks | `engine.sqlite3` `mark_*` (`mark_marks`, `mark_tag_defs`, `mark_notes`, `mark_note_parts`, `mark_views`, `mark_history`, `mark_meta`) | one star, Keep, showcase entry, bookmark, item star, round read, tag, model choice, session name, note (with its ≤ 1024 B `capture_meta_json`) or saved/recent view | truth (no age deletion: an explicit clear/delete only; every version stays in `mark_history`) | `engine.mark.MarkStore` (writes) and `Room` (reads, incl. `Room.mark_revisions`/`note_versions`); the retired `ManagerLibrary/app-marks/*.json`, `round-reads/` and `item-favorites/` are one-time import inputs of `oc.sh room mark import-legacy` |
@@ -648,7 +664,7 @@ flowchart LR
 | Seats | `engine.sqlite3` `seats_fork_reports`, `seats_fork_programs` (`SCHEMA_NAME = "seats.forks"`) | one committed fork report (ring/route/receipt APs, CAS version) / one forked program disposition | truth (Workflowy 🍴 Result and 🚜 Forklift pages are strictly one-way mirrors; `fork.reported` event) | `ForkReports.record` (`Store.write('seats')`) via `oc_seat.cmd_report`; read by `Room.fork_report`/`fork_reports` |
 | Usage | `usage.sqlite` `calls`, `quota_readings`, `refusals`, `prices` (v6 additive typed columns, incl. `quota_readings.(meter_kind, window_kind, parent_window, rollup_kind, window_scope_model, budget_period_kind)`; `tap_observations.match_kind`; `tap_state`; readers on `connect(..., readonly=True)`) | one model call / meter reading / refusal / rate | truth for readings and old calls | usage timers |
 | Decisions | `engine.sqlite3` `dk_decisions`, `dk_counters`, `dk_handover_watermarks` | one decision / counter / handover watermark | truth | `engine.dk.Docket`, `oc_desk`, `oc_inbox_agent`, `oc_room`, `Keeper` |
-| Relay | `engine.sqlite3` `relay_*` (16 tables) + `relay_meta` (module `relay`) | one series / standing line / piece / leg / attempt / unstarted leg / hand-up / evaluation / piece check / audit / work order / test run / acceptance recording / series order / the `migrated_at` gate | truth (`RelayStore` CAS; `~/.local/state/opencode-companion/relay/<CORE>.json` + `.lock` retired to one-time `oc.sh relay migrate` input; immutable format-3 evidence under `SCRATCH/relay/<CORE>/` by SHA-256) | `RelayStore` (`Store.write('relay')`) and `proc_witness`; read by `Room.relay_*`, `return_lanes.py`, `conductor_bookkeeping.py` and `plugins/relay-leg-guard.ts` (`Room.relay_roots`) |
+| Relay | `engine.sqlite3` `relay_*` (16 tables) + `relay_meta` (module `relay`) | one series / standing line / piece / leg / attempt / unstarted leg / hand-up / evaluation / piece check / audit / work order / test run / acceptance recording / series order / the `migrated_at` gate | truth (`RelayStore` CAS; `~/.local/state/opencode-companion/relay/<CORE>.json` + `.lock` retired to one-time `oc.sh relay migrate` input; immutable format-3 evidence under `SCRATCH/relay/<CORE>/` by SHA-256) | `RelayStore` (`Store.write('relay')`) and `proc_witness` (delegating to `engine.state.process`); read by `Room.relay_*` (`owner_process` via `read_process`), `return_lanes.py`, `conductor_bookkeeping.py` and `plugins/relay-leg-guard.ts` (`Room.relay_roots`) |
 | Plugin & provider configs | `config/allocator-providers.json` (`allocator-providers/2`), `config/transport_routes.json` (`transport-routes/1`), `config/proxy_wire_contract.json` (`proxy-wire-contract/1`), and the plugin JSON configs (`session_metadata.schema.json`, `context_profiles.json`, `lifecycle_commands.json`, `command_memory_cap.json`, `prompt_rules.json`, `config/stamp_rows.json`) | one single-source typed config, read through zero-dependency `plugins/companion-schema.ts` and the Python `@lru_cache` loaders | truth (one copy; zero TOML twin, zero npm dependency) | `allocator_providers` / `transport_routes` (Python) and the 8 OpenCode TS plugins via `plugins/companion-schema.ts` |
 
 Both vocabularies are distinct from W7's `scripts/nexus_adapter.py`, which decodes snapshot and export JSON; neither
@@ -675,12 +691,17 @@ under `models`. See [opc-agents-prompts.md](opc-agents-prompts.md).
 
 ## 5. What the slices select
 
-- **`opc-data-map` (26 entry points):** `engine.store.Store`, `Meta.step`, `engine.seats.tenures.bind`,
+- **`opc-data-map` (41 on-disk entry points at `d2/part2` `075bed7dd`):** Store/seam entries in
+  `scripts/engine/store.py` (`SCHEMA_CODE_VERSIONS`, `StaleBuildError`, `Store`, `Store.schema`,
+  `Store.check_reader_floors`, `Store.drop_retired_tables`, `Store.rebuild_table_drop_fk`, `Store.write`;
+  `CODE_SCHEMA_MODULES` and `Act.intend` removed at P1), `engine.state.process.read_process`,
+  `engine.identity.session_identity`, `engine.identity.attested_unit`; plus `Meta.step`,
   `oc_launch.bind_row`, the host's `Store.put` and `Store.agy_put`, `oc_history.write_session`,
-  `usage_db_turns.ingest_turns`, `usage_db_sources.classify_sessions`, `oc_posture.outside_lane`,
-  `oc_view_usage.run_usage`, `ProgramCards`, `ProgRecords` (`scripts/engine/prog/`, sole `prog_*` writer),
-  `engine.desk.Desk` (sole `desk_*` writer), `oc_seal_ledger.append`/`get`/`latest`, `MemoryWriter` (`scripts/memory/gitwriter.py`),
-  `oc_export.Exporter`, `engine.seats.queue.admit`, `oc_inbox_agent.log_event`, `oc_doorbell.arm`,
+  `usage_db_turns.ingest_turns`, `usage_db_sources.classify_sessions`, `oc_stamp.{catalog,work_kind,allocator_seat_kind}`,
+  `oc_posture.outside_lane`, `oc_view_usage.run_usage`, `ProgramCards`, `ProgRecords` (`scripts/engine/prog/`, sole
+  `prog_*` writer), `engine.desk.Desk` (sole `desk_*` writer), `engine.msg.cutover.{run_cutover_census,cutover_status,import_and_flip}`,
+  `oc_seal_ledger.{append,get,latest}`, `MemoryWriter` (`scripts/memory/gitwriter.py`),
+  `oc_export.Exporter`, `engine.seats.queue.admit`, `oc_doorbell.arm`,
   `oc_strands.sweep`, `SessionPins` (`scripts/oc_pins.py`), `ItemStars` (`transcription-pane/item_stars.py`),
   `RoundReads` (`transcription-pane/round_reads.py`), and `SessionNames` (`transcription-pane/claude_launch.py`).
 - **`opc-data-questions` (28 entry points):** `engine.room.Room`, `rules.acting_conductor`, `rules.conductor_now`,
@@ -759,7 +780,7 @@ flowchart LR
     end
 ```
 
-## The W5-B.6 one-Room NOW read and the breaking-epoch fence
+## The committed Store schema, version, ownership and P1 primitives seam (at `d2/part2` `075bed7dd`)
 
 `oc.sh view` builds ONE read-only `Room` per run and answers every cohort from indexed, batched reads: the running
 set, an exact `since` window, `sessions_by_id` for known shells, `programs(handles)`, and
@@ -768,22 +789,72 @@ set, an exact `since` window, `sessions_by_id` for known shells, `programs(handl
 open. `meta_sessions_age`, `meta_sessions_program` and the partial `meta_sessions_launched_by` index bound every
 page, and `oc_meta._room_watch_wait` is gone: the row's own `Meta._canonical_phase` already carries `waiting`.
 
-The store's breaking-epoch fence is explicit and additive by default. `engine_schema` Step 9 stores
-`min_writer_version` / `min_reader_version` (`DEFAULT 0`); `Store.schema`, the outermost `Store.write` and
-`Act.intend` alone enforce the writer floor through `CODE_SCHEMA_MODULES`' lazy code version, while `Act.done` and
-`Act.release` always succeed so no intent is orphaned. A stale build is refused, never half-written: the CLI runner
-`scripts/_oc_cli_run.py` exits `75`, the Apps answer HTTP `503`, `Keeper` closes its store and exits `75` (stopped by
-`RestartPreventExitStatus=75` in `oc-engine.service`), and `Store.reader()` reports
-`coverage: {"store": "stale_build"}` instead of silently degrading. Every public Room read checks
-`Store.check_reader_floors()` before domain SQL, including all allocator reads, `leg`,
-`program_sensitivity` and `boom_answer`. Their stale envelope is `unknown_coverage` with
-`data: {"state": "unknown"}`; the CLI returns exit `75` and the Boom hub bridge maps it to HTTP `503`.
+**Committed Store seam (`scripts/engine/store.py` at `d2/part2` `075bed7ddebd05bf6a65d8e3f07fefa5e48645fa`, tree
+`74b39b38d62aebe579f1790960c3d12909b82ed5`):**
+- **Open & Step 10:** `Store.open` enforces F1's three live-store refusals (`/mnt/`, test process, unadmitted Git
+  checkout) before any `mkdir`, `sqlite3.connect`, pragmas, or schema work, and reads no restore marker.
+  `Store.__init__` hydrates `engine_schema` first without mutating a pre-v9 DB, validates every existing row name
+  against `SCHEMA_CODE_VERSIONS` (`StoreError` on any unlisted name) and every positive `min_writer_version`
+  (`StaleBuildError`), then adds missing floor columns and runs `ENGINE_SCHEMA` Step 10 (steps 1–9 empty; drops
+  `engine_once`, `engine_heartbeat`, `engine_events`, `engine_restore_receipts`; sets `engine` floors to `10/10`).
+  `Act` (`intend`/`done`/`release`), `Store.once`, `Store.event`/`Tx.event`, `OUTBOX_WRITES`, and
+  `CODE_SCHEMA_MODULES` are removed.
+- **Static literal versions:** `SCHEMA_CODE_VERSIONS` maps 11 `"kept"` schemas (`engine: 10`, `seats.forks: 1`,
+  `desk: 3`, `alloc: 3`, `mark: 2`, `prog.{records:2, boom:2, cards:1, reports:1}`, `relay: 1`, `warm: 1`) and 21
+  `"retired"` schemas at pin versions, with no lazy import and no default `0`. `"state"` is not listed yet at
+  `075bed7dd`, and `scripts/engine/state/` contains only `__init__.py` and `process.py` (no `schema.py` yet).
+- **Module/pair writes & authorizer:** `Store.write` accepts only one single module in `MODULES` (9: `engine`,
+  `state`, `seats`, `desk`, `alloc`, `mark`, `prog`, `relay`, `warm`) or one exact 2-tuple in `ALLOWED_MODULE_PAIRS`
+  (`("desk", "state")`, `("alloc", "state")`), validated before `BEGIN IMMEDIATE`, with subset-only nesting. Inside
+  the outermost `BEGIN IMMEDIATE` (B2), `_enforce_writer_floors` validates every `engine_schema` row against
+  `SCHEMA_CODE_VERSIONS` (`StoreError`) and checks positive `min_writer_version` for `"engine"` and `wanted`
+  (`StaleBuildError`), rolling back with zero bytes written on refusal. `Store.schema` requires status `"kept"` in
+  `SCHEMA_CODE_VERSIONS` and commits steps + floor updates atomically inside `Store.write(module)`.
+  `Store._authorize` enforces exact-table ownership for `state` (`programs`, `sessions`, `messages` — no `cutover`
+  table yet), `warm` (`warm_bases`), and `seats` (`seats_fork_reports`, `seats_fork_programs`), and `<module>_*`
+  prefix ownership for the other 6 modules; `SQLITE_REINDEX` is authorized via `_stmt_created_indexes` and a
+  pre-prepare `sqlite_master` `index -> tbl_name` lookup before any `sqlite_` skip.
+- **Reader floors & downstream handling:** `Store.reader()` (`mode=ro`) and every public `Room` query check
+  `Store.check_reader_floors()` before domain SQL: pass 1 validates every `engine_schema` row (pre-v9 included)
+  against `SCHEMA_CODE_VERSIONS` (`StoreError` unconditionally, closing `db` in `Store.reader`), and pass 2 checks
+  positive `min_reader_version` (`StaleBuildError`, keeping `db` open unless `raise_on_stale=True` so `Room`
+  answers `unknown_coverage` with `coverage: {"store": "stale_build"}` and `data: {"state": "unknown"}`). The CLI
+  runner `scripts/_oc_cli_run.py` and `Keeper` exit `75` (`RestartPreventExitStatus=75`), and the Apps (`AppRoomHub`,
+  `BoomBridge`) map `stale_build` to HTTP `503`. `Room._answer` reads no restore marker (`Room.health:2599` still
+  holds an unmigrated `store.restore_marker_state()` call left for checkpoint 2q).
+- **P1 companion primitives beside `Store`:** `scripts/engine/state/process.py` (`read_process`, `capture_witness`)
+  is the sole OS three-value process oracle (`alive | gone | not known`) over `/proc/<pid>/stat` + `boot_id`,
+  consumed by `scripts/proc_witness.py`, `Room._project_boom_run` (`owner_process`, `waiter_process_counts`), and
+  `Room.relay_status` (`owner_process`). `scripts/engine/identity.py` provides `session_identity` (strict single
+  non-empty env var among `CC_CONTEXT_EXECUTION_ID`, `AGY_CONTEXT_EXECUTION_ID`, `OPENCODE_SESSION_ID`) and
+  `attested_unit` (initial cgroup namespace `cgroup:[4026531835]`, single `0::/system.slice/<unit>.service` line, no
+  session env var, listed in `config/field_ownership.toml`'s 9 verified `[[non_session_actors]]` rows; no structured
+  field rows yet).
 
 ```mermaid
 flowchart LR
-    VN["oc_view_now (1 Room/run)"] -->|"sessions(running/since/programs/launched_by)<br/>sessions_by_id · programs(handles) · program_reach"| RM["Room (Store.reader)"]
-    WR["Writer Process<br/>(V1 · V2 · oc-engine · Host · oc.sh CLI)"] -->|"Store.schema / Store.write / Act.intend<br/>CODE_SCHEMA_MODULES lazy check"| FENCE{"disk min_writer_version<br/>&gt; code_version?"}
-    FENCE -->|"yes (breaking epoch)"| ERR["StaleBuildError<br/>(CLI exit 75 · App 503 · Keeper exit 75)"]
-    FENCE -->|"no (additive or current)"| DB[("engine.sqlite3 WAL")]
-    RM -->|"every public read checks min_reader_version before domain SQL<br/>else stale_build · CLI 75 · Boom HTTP 503"| DB
+    subgraph STORE_SEAM["Committed P1 Store Seam (scripts/engine/store.py @ 075bed7dd)"]
+        OPEN["Store.open (F1 refusals before mkdir/connect)<br/>no restore-marker read<br/>Store.__init__: hydrate + validate → Step 10 (floors 10/10;<br/>drops engine_once/heartbeat/events/restore_receipts)"]
+        WR["Store.schema (status=='kept') /<br/>Store.write (9 MODULES or 2 ALLOWED_MODULE_PAIRS:<br/>desk+state | alloc+state)<br/>B2 floor check inside outermost BEGIN IMMEDIATE"]
+        SCV["SCHEMA_CODE_VERSIONS (static literal)<br/>11 kept (no 'state' yet) + 21 retired<br/>no lazy import · no default 0"]
+        AUTH["Store._authorize<br/>exact: state{programs,sessions,messages},<br/>warm{warm_bases}, seats{seats_fork_reports,seats_fork_programs}<br/>prefix &lt;mod&gt;_*: engine, desk, alloc, mark, prog, relay<br/>REINDEX via _stmt_created_indexes + sqlite_master"]
+        ERR_SE["StoreError (unlisted schema / retired in schema())"]
+        ERR_SB["StaleBuildError<br/>(CLI/Keeper exit 75 · App HTTP 503)"]
+        DB[("engine.sqlite3 WAL<br/>engine_schema")]
+        OPEN --> SCV
+        WR --> SCV
+        SCV -->|"unlisted"| ERR_SE
+        SCV -->|"floor &gt; code"| ERR_SB
+        WR -->|"admitted"| AUTH --> DB
+    end
+
+    subgraph READERS["Read Seam &amp; P1 Companion Primitives (@ 075bed7dd)"]
+        RM["Room (Store.reader · check_reader_floors before domain SQL)<br/>Room._answer reads no restore marker<br/>oc_view_now (1 Room/run)"]
+        PROC["engine.state.process.read_process<br/>/proc/&lt;pid&gt;/stat + boot_id → alive | gone | not known<br/>used by proc_witness.py · Room.boom* · Room.relay_status"]
+        IDENT["engine.identity: session_identity (3 env vars) &amp;<br/>attested_unit (cgroup-v2 init ns + system.slice)<br/>config/field_ownership.toml (9 non_session_actors; no field rows yet)"]
+        RM --> SCV
+        RM -->|"current"| DB
+        RM -->|"stale floor"| COV["coverage: store = stale_build<br/>(CLI 75 · Boom/App HTTP 503)"]
+        PROC -.->|"owner_process · waiter_process_counts"| RM
+    end
 ```

@@ -1,7 +1,7 @@
 # Every store the harness grows: writer, readers, retention and owner today
 
 **Beacon tag:** `opc-stores` (the writers and retention owners named here). Each store's
-own architecture stays with its topic: `opc-host-store`
+own architecture stays with its topic: `opc-data-map` ([data map](opc-data-map.md)), `opc-host-store`
 ([host store](opc-host-store.md)), `opc-history`
 ([History](opc-host-store.md), *Retention and permanent copies*), `opc-neon-host`
 ([Neon](opc-neon-host.md)), `opc-backup` ([backups](opc-backup.md)), `opc-archive`
@@ -10,6 +10,14 @@ own architecture stays with its topic: `opc-host-store`
 `opc-runtime-code` ([the runtime store](opc-runtime-code.md), *What the runtime store
 keeps*). How a conversation leaves the live stores of all three runtimes, and what of
 Neon's nothing reaches, is in [the trim](opc-trim.md).
+
+**Store-seam baseline & tag-to-diagram pointers:** the engine Store schema, version, and
+ownership seam below is drawn from committed `d2/part2` at
+`075bed7ddebd05bf6a65d8e3f07fefa5e48645fa` (tree
+`74b39b38d62aebe579f1790960c3d12909b82ed5`, P1 merged). Pointers: `opc-stores` →
+`docs/architecture/opc-stores.md`; `opc-data-map` → `docs/architecture/opc-data-map.md`;
+`opc-engine` Store entries (`scripts/engine/store.py`) → covered across both diagrams.
+Other rows and sections retain their prior baseline until their owning units replace them.
 
 **Scope:** one view of every store that grows with use: what writes it, what reads it,
 what (if anything) ever deletes from it, which unit runs that, and its backup group.
@@ -28,7 +36,7 @@ flowchart LR
         Usage["oc_usage_db.build (15 min)<br/>usage_db_quota.sample (5 min)<br/>user timers"]
         Hist["oc_history.capture<br/>oc-history-capture.timer (15 min)"]
         Eng["oc-engine.service keeper (5 s pass)<br/>Close.step deletes cleared cursors; legacy empty blocked cursors drain 128/pass"]
-        Open["Store.open live-path admission<br/>OS-account canonical path; tests and unadmitted Git checkouts refused<br/>private paths and Store.reader unaffected"]
+        Open["Store.open F1 admission (before mkdir/connect/schema)<br/>refuses /mnt/, canonical live path in tests, unadmitted Git checkouts<br/>reads no restore marker · private paths &amp; Store.reader unaffected"]
         Mem["oc.sh mem ingest / embed timers"]
         Cap["oc-memory-cap-watch.service"]
         Daemon["NEXUS daemon node.export<br/>(archive_daily, carry_forward)"]
@@ -112,7 +120,7 @@ flowchart LR
 | Neon run folders (`claude-headless/antigravity/‹host_uuid›/`, incl. `generation-‹N›/hooks.bin`) | the host's channel files (`antigravity.py` appends `hooks.bin`); `agy` writes its `native-acp.log` there | the host's `Runtime`, `agy_context.Transcript`, `oc_telemetry.agy_steps` (`hooks.bin`) | `Host.remove_neon_files`, in the Neon forget's background deleter, after History's verified original | as History's trim | C (15 min changed, daily; Library daily delta + weekly transcripts) |
 | Antigravity's native store, `~/.gemini/antigravity-cli/`: `conversations/‹id›.db`, `brain/‹id›/`, `annotations/`, and the shared `conversation_summaries.db`, `cache/conversation_metadata.json`, `jetbox_summaries_proto.pb` | the `agy` binary only | `agy` itself (a startup reconciliation of the summaries index, seen in its log); History's original copies one conversation's `.db` and `brain/`; the census reads the index's header and counts `.db` names | **none active today.** `Host.remove_neon_files` deletes nothing here; `history_trim.NeonTrim.unnamed` stays gated until the host advertises `forget_native` (not yet implemented); `agy`'s own `conversations clean` is never called; History's restore is the only writer of ours and replaces nothing. See [the trim](opc-trim.md) | — | **C** (15 min changed, daily; Library daily delta + weekly transcripts) captures optional `conversations/`, `brain/`, `annotations/`; shared index/cache files (`conversation_summaries.db`, `cache/`, `jetbox_summaries_proto.pb`) are not in any group |
 | `history/archive.sqlite3` + full originals | `oc_history.capture` → `write_session` (schema v3 / archive v4); `oc.sh history migrate` (metadata-only v2→v3, no `bodies` decompression); `oc.sh history backfill-turns`; `history_trim._write_originals` before a trim | the App's History, `oc_search`, the engine feeds, `history_trim`, `oc_view_find`, and memory L1 (`l1_history` reads `s.role='manager'` and persisted `session_turns` on V4); an unmigrated v2 fails closed with `ArchiveMigrationRequired` | none: permanent (rows are marked pruned, not removed); originals permanent; the sweep removes day-old hidden publication temps only | `oc-history-capture.timer` (15 min); `oc-history-sweep.timer` (daily export and trim; atomic `trim-status.json` for `history:trim`) | D (15 min, daily); Library monthly v3/v4 images carrying `session_turns`, `rebuild` restores v1–v4 parity |
-| `engine/engine.sqlite3` | `Store.write` callers: keeper, Boom CLI/App owners, Allocator, `MarkStore`, `ForkReports` (`seats`), `CardsStore`/`ReportsStore`/`RowsStore` (`prog`), and `RelayStore` (`relay`) | Meta, Seats, Switchboard, read-only Room (including Boom, Mark, allocator, fork, card/Owed/report/row and relay questions), AppRoomHub/App routes, `history_trim`, `oc_carry_forward`, `memory/app_notes`, `oc.sh engine`, `return_lanes.py`, `conductor_bookkeeping.py`, and `plugins/relay-leg-guard.ts` | One round-robin housekeeping step per pass: existing 500-of-2,000 indexed engine/Mail steps; bounded allocator retention and detached artifact reclaim; Boom runs retain 30 days with FK/waiter protection and idle non-standing accounts/blobs retain 7 days before detached reclaim; bookkeeping slots remain SQLite-only. Mark rows never age out and every explicit change stays in history. Role pruning, History facts and Meta kinds/carriers retain separate passes | `oc-engine.service` | **N** (dedicated SQLite: 15 min, daily; Library daily; census `store:engine`; `restore.in_place_enabled: true` with the `engine-restore-marker/1` write-before-link marker and W2-A activation boundary — see [backups](opc-backup.md)) |
+| `engine/engine.sqlite3` | `Store.write` callers: keeper, Boom CLI/App owners, Allocator, `MarkStore`, `ForkReports` (`seats`), `CardsStore`/`ReportsStore`/`RowsStore` (`prog`), and `RelayStore` (`relay`) | Meta, Seats, Switchboard, read-only Room (including Boom, Mark, allocator, fork, card/Owed/report/row and relay questions), AppRoomHub/App routes, `history_trim`, `oc_carry_forward`, `memory/app_notes`, `oc.sh engine`, `return_lanes.py`, `conductor_bookkeeping.py`, and `plugins/relay-leg-guard.ts` | One round-robin housekeeping step per pass: existing 500-of-2,000 indexed engine/Mail steps; bounded allocator retention and detached artifact reclaim; Boom runs retain 30 days with FK/waiter protection and idle non-standing accounts/blobs retain 7 days before detached reclaim; bookkeeping slots remain SQLite-only. Mark rows never age out and every explicit change stays in history. Role pruning, History facts and Meta kinds/carriers retain separate passes | `oc-engine.service` | **N** (dedicated SQLite: 15 min, daily; Library daily; census `store:engine`; `backup.vault.restore_in_place` still writes `restore-marker.json` (`engine-restore-marker/1`), while at `075bed7dd` `Store.open` reads no restore marker and `ENGINE_SCHEMA` Step 10 drops `engine_restore_receipts` — see [backups](opc-backup.md)) |
 | `engine.sqlite3` `prog_records` + `prog_meta` | `ProgRecords` (`scripts/engine/prog/`), the sole `prog_*` writer; `ProgramCards`, `oc_seal_ledger` and `SealQueue` write through it | `ProgramCards`' local sections, `oc_seal_ledger`, `Room.seal*`/`Room.prog_records`, the Manager App `SealQueue`, and `pane_program_cards`' O(1) witnesses | `SealQueue`'s `queue_mutate` prunes finished `seal_request` entries past `KEEP_FINISHED = 400` inside the same transaction; no age deleter removes record rows; `program-seals.jsonl` and `seal-queue.json` are retired | `oc-engine.service` (keeper and CLI) and the App's SealQueue | **N** (the `engine.sqlite3` SQLite group: 15 min, daily; Library daily) |
 | `engine.sqlite3` `prog.{cards,reports,rows}` + `seats.forks` + `relay_*` | `CardsStore`/`ReportsStore`/`RowsStore`, `ForkReports`, and `RelayStore` (typed CAS APIs on `Store.write` for the `prog`, `seats` and `relay` modules) | `Room.{card*,owed,reports,bookkeeping_rows,ledger_items}`, `Room.{fork_report,fork_reports}`, `Room.relay_*`, `AppRoomHub`/`pane_program_cards`, `oc_carry_forward`, `oc_engage`, `oc_html`, `conductor_bookkeeping`, `return_lanes.py`, `plugins/relay-leg-guard.ts` | no age deleter; `SealQueue` prunes finished `seal_request` entries past `KEEP_FINISHED = 400`; immutable format-3 relay artifacts stay under `SCRATCH/relay/<CORE>/` by SHA-256 | `oc-engine.service` and `AppRoomHub` | **N** (the `engine.sqlite3` SQLite group: 15 min, daily; Library daily) |
 | `ManagerLibrary/app-marks/program-cards/<CORE>.json` | **retired** (one-time `oc.sh room cards migrate` input only; zero live writer) | none: card readers answer from `prog.*` | — | — | lives in the Library |
@@ -139,37 +147,81 @@ flowchart LR
 | `E:\WSL-Backup\` and the Library set | `backup.engine.run_tier`, `run_library` (via `oc_backup.py`) | `oc.sh backup status`, verify, restore | `backup.engine.plan_thinning` and `plan_library_thinning` (unconditional per-domain keep-ladders with Last-Good Pin; a latched alarm in `receipts/alarms.json` pauses only its own domain) | `wsl-backup-*` timers (six independent system timers) | — |
 | Workflowy itself | every agent and Dan | everyone | the daily archive and `carry_forward` only | `oc-archive-daily.timer` | G (nodes cache, hourly) |
 
-## The engine store's breaking-epoch fence (W5-B.6)
+## The engine store's schema, version and ownership seam (at `d2/part2` `075bed7dd`)
 
-Additive steps stay the default: `store.schema(name, steps)` applies new steps to every build. A *breaking* release
-raises a floor instead. `engine_schema` Step 9 adds `min_writer_version` and `min_reader_version`, both
-`DEFAULT 0`, so every pre-Step-9 store and backup hydrates (through `PRAGMA table_info`) with no row rewritten and no
-old build locked out by an ordinary release. `CODE_SCHEMA_MODULES` maps each production schema name to its
-`(module, steps attribute)`; `Store.schema` records the running code's version before its WO-2 fast path, the
-outermost `Store.write` refuses a stale build with `StaleBuildError` before a byte is written, and `Act.intend` checks
-the engine floor alone — `Act.done` and `Act.release` always succeed, so an intent committed before an upgrade is
-never orphaned. A reader below `min_reader_version` answers `coverage: {"store": "stale_build"}` instead of silently
-degrading. The CLI exits `75` through the CLI-only `scripts/_oc_cli_run.py` (never a `sys.excepthook` in
-`oc_common`), the Apps answer HTTP `503`, and `Keeper` closes its store and exits `75`, which
-`oc-engine.service`'s `RestartPreventExitStatus=75` treats as a clean stop rather than a restart loop.
+Drawn strictly from `scripts/engine/store.py` at committed `d2/part2` `075bed7ddebd05bf6a65d8e3f07fefa5e48645fa`
+(tree `74b39b38d62aebe579f1790960c3d12909b82ed5`, P1 merged). P2's `engine/state/schema.py` DDL, `"state"`
+schema entry, and `cutover` table are not built at this commit.
+
+- **F1 open admission and `ENGINE_SCHEMA` Step 10:** `Store.open` enforces F1's three refusals (`/mnt/`, canonical
+  live path in a test process, unadmitted Git checkout via `_is_unadmitted_git_checkout`) before any `mkdir`,
+  `sqlite3.connect`, pragmas (`WAL`, `FULL`, `busy_timeout`, `foreign_keys=ON`), or schema step, and reads no
+  restore marker (`RESTORE_MARKER_NAME`, `_consume_restore_marker`, and `Store.restore_marker_state` are removed).
+  `Store.__init__` creates `engine_schema` if absent, hydrates existing rows first without mutating a pre-v9
+  database, validates every existing row name against `SCHEMA_CODE_VERSIONS` (`StoreError` on any unlisted name)
+  and every positive `min_writer_version` (`StaleBuildError`), then adds missing floor columns (`_FLOOR_STEPS`)
+  and runs `ENGINE_SCHEMA` (steps 1–9 empty; breaking step 10 drops `engine_once`, `engine_heartbeat`,
+  `engine_events`, and `engine_restore_receipts` and sets `engine` writer/reader floors to `10/10`). `Act`
+  (`intend`/`done`/`release`), `Store.once`, `Store.event`/`Tx.event`, `OUTBOX_WRITES`, and `CODE_SCHEMA_MODULES`
+  are removed.
+- **Static literal `SCHEMA_CODE_VERSIONS`:** maps 32 admitted `engine_schema` names literally to
+  `(version, "kept" | "retired")` — **11 `"kept"`** (`engine: 10`, `seats.forks: 1`, `desk: 3`, `alloc: 3`,
+  `mark: 2`, `prog.records: 2`, `prog.boom: 2`, `prog.cards: 1`, `prog.reports: 1`, `relay: 1`, `warm: 1`;
+  `"state"` is not yet listed) and **21 `"retired"`** at pin versions (`seats.{tenures,duties,coverage,recoveries,mirror,waits,queue}`,
+  `meta.{index,closes,records}`, `sb.{cursor,switch,actions,commitments,mirror,watches}`, `msg`, `strand`, `dk`,
+  `prog.{bookkeeping,rows}`). `_static_code_version` does no lazy import and has no default `0`: any unlisted
+  `engine_schema` name raises `StoreError` unconditionally.
+- **`Store.schema`, `Store.write` (B2) and SQLite authorizer:** `Store.schema(name, steps, min_writer_version=0,
+  min_reader_version=0)` requires `name` to be `"kept"` in `SCHEMA_CODE_VERSIONS` (unlisted or `"retired"` raises
+  `StoreError`), keeps the WO-2 no-op fast path, and applies steps + floor updates atomically inside
+  `Store.write(module)`. `Store.write(module)` validates its argument before `BEGIN IMMEDIATE`: ONLY one module in
+  `MODULES` (9: `engine`, `state`, `seats`, `desk`, `alloc`, `mark`, `prog`, `relay`, `warm`) or one exact 2-tuple
+  in `ALLOWED_MODULE_PAIRS` (`("desk", "state")`, `("alloc", "state")`), with subset-only nesting. Inside the
+  outermost `BEGIN IMMEDIATE` (B2), `_enforce_writer_floors` validates every `engine_schema` row against
+  `SCHEMA_CODE_VERSIONS` (`StoreError`) and checks positive `min_writer_version` floors for `"engine"` and `wanted`
+  (`StaleBuildError`), rolling back with zero bytes written on refusal. `Store._authorize` enforces exact-table
+  ownership for `state` (`programs`, `sessions`, `messages`), `warm` (`warm_bases`), and `seats`
+  (`seats_fork_reports`, `seats_fork_programs`), and `<module>_*` prefix ownership for `engine`, `desk`, `alloc`,
+  `mark`, `prog`, `relay`; `SQLITE_REINDEX` is authorized via `_stmt_created_indexes` and a pre-prepare
+  `sqlite_master` `index -> tbl_name` lookup before any `sqlite_` skip.
+- **Reader check and downstream exit/HTTP mapping:** `Store.reader` (`mode=ro`) calls `Store.check_reader_floors()`,
+  reading every `engine_schema` row (pre-v9 included): pass 1 validates every row name against `SCHEMA_CODE_VERSIONS`
+  (unconditional `StoreError`, closing `db` in `Store.reader`), and pass 2 checks positive `min_reader_version`
+  floors (`StaleBuildError`, keeping `db` open unless `raise_on_stale=True` so `Room` answers
+  `coverage: {"store": "stale_build"}` on every query). `scripts/_oc_cli_run.py` converts unhandled
+  `StaleBuildError` to CLI exit `75`, `Keeper` closes its store and exits `75` (`RestartPreventExitStatus=75`),
+  and the Manager Apps (`AppRoomHub` / `BoomBridge`) answer HTTP `503`.
 
 ```mermaid
 flowchart LR
-    subgraph WRITERS["Every writer (engine · modules · CLIs · Apps · Host)"]
-        S["Store.schema(name, steps, min_writer_version=0, min_reader_version=0)"]
-        W["Store.write(...) — outermost BEGIN IMMEDIATE"]
-        A["Act.intend (engine floor)"]
-        D["Act.done / Act.release — ALWAYS allowed"]
+    subgraph OPEN["Store.open / Store.__init__"]
+        F1["F1 live-path guard (before mkdir/connect)<br/>refuses /mnt/, tests, unadmitted checkouts<br/>reads no restore marker"]
+        INIT["Store.__init__: hydrate engine_schema first<br/>check all rows vs SCHEMA_CODE_VERSIONS &amp; writer floors<br/>then add missing floor cols + ENGINE_SCHEMA step 10<br/>(drops engine_once/heartbeat/events/restore_receipts; floors 10/10)"]
+        F1 --> INIT
     end
-    C["CODE_SCHEMA_MODULES[name] → (module, steps attr)<br/>lazy len(steps) once per process"]
-    S --> C
-    W --> C
-    A --> C
-    C -->|"code_version &lt; disk min_writer_version"| E["StaleBuildError<br/>(nothing written)"]
-    C -->|"additive or current"| OK[("engine.sqlite3 WAL")]
-    D --> OK
-    R["Store.reader / Room"] -->|"code_version &lt; min_reader_version"| COV["coverage: store = stale_build"]
-    R -->|"else"| OK
+
+    subgraph WRITERS["Writer Entry Points"]
+        S["Store.schema(name, steps, min_writer=0, min_reader=0)<br/>requires status == 'kept' · WO-2 fast path · atomic floor upsert"]
+        W["Store.write(module | pair)<br/>pre-BEGIN check: 9 MODULES or 2 ALLOWED_MODULE_PAIRS<br/>('desk','state') | ('alloc','state') · subset-only nesting"]
+        B2["Outermost BEGIN IMMEDIATE (B2)<br/>_enforce_writer_floors over all engine_schema rows"]
+        S --> W --> B2
+    end
+
+    SCV["SCHEMA_CODE_VERSIONS (static literal dict)<br/>11 kept (no 'state' yet) + 21 retired at pins<br/>no lazy import · no default 0"]
+
+    AUTH["Store._authorize (SQLite authorizer)<br/>exact tables: state{programs,sessions,messages},<br/>warm{warm_bases}, seats{seats_fork_reports,seats_fork_programs}<br/>prefix &lt;mod&gt;_*: engine, desk, alloc, mark, prog, relay<br/>REINDEX via _stmt_created_indexes + sqlite_master map"]
+
+    INIT --> SCV
+    S --> SCV
+    B2 --> SCV
+    SCV -->|"unlisted name (or retired in schema())"| SE["StoreError<br/>(rollback / db closed · nothing written)"]
+    SCV -->|"code_version &lt; disk min_writer_version"| SBE["StaleBuildError<br/>(rollback · CLI/Keeper exit 75 · App 503)"]
+    B2 -->|"admitted"| AUTH --> DB[("engine.sqlite3 WAL<br/>engine_schema floors 10/10")]
+
+    R["Store.reader (mode=ro) / Room<br/>Store.check_reader_floors() on all engine_schema rows"] --> SCV
+    R -->|"unlisted name"| SE
+    R -->|"code_version &lt; min_reader_version"| COV["StaleBuildError → Room coverage: store = stale_build<br/>(reader stays open unless raise_on_stale=True)"]
+    R -->|"current"| DB
 ```
 
 ## The gaps, read off this table
