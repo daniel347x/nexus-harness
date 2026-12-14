@@ -66,7 +66,7 @@ flowchart TB
         RULE["oc_desk.cmd_rule<br/>existing-ruling retry check first -> open_reader quote check -> confirm_offer latch -> one atomic (desk, dk, msg) tx -> Mail row -> detached L5 kick"]
         FIN["oc_desk.cmd_finish<br/>confirm_offer -> indexed run check -> card_notice Mail row in the same tx -> enroll explain"]
         FATE["oc_desk.cmd_fate (close/confirm/overrule/wipe)<br/>atomic desk_rulings + desk_ruling_fates (R6 actor/rev) +<br/>answered/overruled/wiped supersede unsent deliveries &amp; empty card_notice + desk_seq_log"]
-        EXP["oc_desk.cmd_explain + _ExplainCard<br/>indexed desk_runs_explain_pending -> report_* update + desk_seq_log"]
+        EXP["oc_desk.cmd_explain --write-report + _ExplainCard<br/>indexed desk_runs_explain_pending -> report_* update + desk_seq_log"]
         MODE["oc_desk.cmd_mode<br/>desk_modes primary-key write"]
         SWEEP["oc-desk-sweep.timer (1 min, watched by oc-engine-check JOBS)<br/>fast indexed scan only -> offer-acceptance transfer + spawns detached units:<br/>oc-desk-explain · abandoned-run check"]
     end

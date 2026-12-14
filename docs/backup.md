@@ -87,13 +87,19 @@ good copies, checked with offline `git fsck`, Git bytes intact and not credentia
   checksums, and notices) and is published whole by one rename.
 - **Unconditional per-domain retention:** `plan_thinning` and `plan_library_thinning` run after
   every capture, bounded by `max_removals_per_run: 4` per domain:
-  - `ladder`: 8×15m, 12×hourly, 8×6h, 14×daily, 8×weekly, 12×monthly (+ `depends_on` closure)
+  - `ladder`: 8×15m, 12×hourly, 8×6h, 14×daily; no weekly or monthly tier
+    (`weekly: 0`, `monthly: 0`; + `depends_on` closure). This shared-folder cut applies to
+    `A`, `B`, `C`, `D`, `H`, `I`, `L`, and `V`, not just the large `B` and `C` groups.
   - `engine` (`N`): 8×15m, 12×hourly, 14×daily, 4×weekly
   - `usage` (`E`): 4×6h, 7×daily · `host` (`F`): 4×6h, 7×daily, 4×weekly
   - `nodes` (`G`): 24×1h, 14×daily, 8×weekly · `claude` (`J`): newest 2 · `memory` (`M`): newest 1
   - `git` (`K`): newest 1, 14×daily, 4×weekly · `state` (`S`): 14×daily, 4×weekly
   - Library: `library-daily` (14×daily + monthly firsts), `library-weekly` (4×weekly),
     `library-memory` (newest 3), `library-repository` (newest 3); `exports` never rotates.
+  These are copy-count windows, not a byte cap: growing sources grow the retained copies,
+  dependencies and Last-Good Pins retain needed snapshots, and a latched domain alarm pauses
+  that domain's thinning. Preview with `oc.sh backup prune --dry-run --json`, then apply with
+  `oc.sh backup prune --apply --json`; each call retains the configured per-domain removal cap.
 - **Authoritative receipts (`E:\WSL-Backup\receipts\`):**
   - **`health.json`** (`schema_version: 2`) — single atomic 3-state health truth (`ok | degraded | red`)
     published only by `backup.health.publish_health` under `run.lock`. Also writes backward-compatible

@@ -22,8 +22,9 @@ builds no digest, writes a Tower clearance prompt, leaves clock-mode pass state 
 `reminders`) and the hot list untouched, and never asks the Tower to call `done` (its session is recorded under
 `tower_history` so the single clock-pass projection keeps clock cadence isolated). The same command starts the
 side-channel veto seat (`--mode veto`, its page [ap:QBVKQP]): one frontier seat that rules `pass` or `fail` on one
-specification draft or remediation revision, named in its note, on side channels, inferred state and brittle made-up
-algorithms alone; its seat is the `side_channel_veto` ladder (built in: Neon xhigh, then Opus 5.5 xhigh, never cheaper),
+specification draft or remediation revision, named in its note, on side channels, inferred state, brittle made-up
+algorithms and features cut instead of supported on first-class facts alone (each `fail` names the feature it touches
+and the route that keeps it); its seat is the `side_channel_veto` ladder (built in: Neon xhigh, then Opus 5.5 xhigh, never cheaper),
 its birth row `ANALYST.veto`, and it writes no optimizer state. `resume` continues a Tower flight or a veto seat warm
 on a new socket composed exactly as a start's (so the architecture paragraph and the `SkyView:` line come from this
 module, never from a Conductor's copy), through `oc_seat.sh resume`. Clock passes end with `done`, which
@@ -1131,7 +1132,7 @@ def _skyview_line(records: dict, plan: str | None, *, read: str, ask: str) -> st
 #   id=oc-optimizer@compose_prompt,
 #   slice_labels=opc-optimizer-clock,opc-basic,opc-addressing,
 #   kind=ast,
-#   comment=Composes the clock-mode, Tower-mode or side-channel veto prompt from Room's allocator projection and the program's records, emitting canonical scripts/oc.sh commands via published_source.stable_entry; the Tower prompt states correct architecture as the Tower's absolute first priority (never cleared on a weak or brittle architecture without the human's approval) and asks for a clearance ruling, never for optimizer done; the veto prompt is a few lines pointing at its page VETO_PAGE and asks only for pass or fail on side channels, inferred or guessed state and brittle made-up algorithms, never correctness or fit. Both name the program's SkyView from its engine record (a quick program's job when none; otherwise none recorded or unknown, ask the Conductor).,
+#   comment=Composes the clock-mode, Tower-mode or side-channel veto prompt from Room's allocator projection and the program's records, emitting canonical scripts/oc.sh commands via published_source.stable_entry; the Tower prompt states correct architecture as the Tower's absolute first priority (never cleared on a weak or brittle architecture without the human's approval, nor on a delta that cuts a feature to reach it) and asks for a clearance ruling, never for optimizer done; the veto prompt is a few lines pointing at its page VETO_PAGE and asks only for pass or fail on side channels, inferred or guessed state, brittle made-up algorithms and features cut instead of supported on first-class facts (each fail naming the feature and its route, or no clean fit), never correctness or fit. Both name the program's SkyView from its engine record (a quick program's job when none; otherwise none recorded or unknown, ask the Conductor).,
 # ]
 def compose_prompt(*, program: str, records: dict, since: float | None = None, until: float | None = None,
                    digest_path: str | None = None, previous: dict | None = None,
@@ -1150,9 +1151,11 @@ def compose_prompt(*, program: str, records: dict, since: float | None = None, u
         return "\n".join([
             "session_role: SIDE_CHANNEL_VETO",
             (f"You are this program's side-channel veto seat. Read your page first, in full: {VETO_PAGE}. "
-             "Your one job is to rule `pass` or `fail` on the draft named below, on one thing only: side channels, "
-             "inferred or guessed state, and brittle, made-up algorithms that do not use the ground truth at the core "
-             "of the data model; never on correctness or fit. You edit nothing but this socket."),
+             "Your one job is to rule `pass` or `fail` on the draft named below, on one question only: does it rest on "
+             "side channels, inferred or guessed state, or brittle, made-up algorithms that do not use the ground truth "
+             "at the core of the data model, or does it cut a feature instead of supporting it on first-class facts? "
+             "A cut fails like a side channel, and so does a side channel kept to save a feature; never rule on "
+             "correctness or fit. You edit nothing but this socket."),
             "",
             f"Program: {program} · {'quick' if records.get('quick') else 'full'} · {title}",
             f"SkyView: {skyview_line}",
@@ -1160,7 +1163,7 @@ def compose_prompt(*, program: str, records: dict, since: float | None = None, u
             "",
             f"Run every oc_* command as bash {stable_entry('scripts/oc.sh', origin=__file__)} ‹name›.",
             "End with `pass` or `fail` in `## Result` of this socket; each `fail` names the mechanism and where it "
-            "sits, nothing else.",
+            "sits, the feature it touches, and the first-class route that keeps it or `no clean fit`, nothing else.",
         ]) + "\n"
     if mode == "tower":
         skyview_line = _skyview_line(records, plan,
@@ -1176,7 +1179,8 @@ def compose_prompt(*, program: str, records: dict, since: float | None = None, u
             ("**🏛️ Your primary purpose is correct architecture: your absolute first priority, with no exceptions** (every flight, and both halves of a dual Tower). "
              "Never rule `cleared` on a weak or brittle architecture unless the human has specifically approved it (a recorded ruling, cited by handle): "
              "no side channel or second path to a fact, no inferred, guessed or pieced-together state, no brittle heuristics (timeouts, scans, leftovers, events that must arrive), "
-             "no unnecessary non-first-class rows or data types. The program's SkyView (the `SkyView:` line below), read in full first, says what correct architecture means for this program."),
+             "no unnecessary non-first-class rows or data types. Nor clear a delta that cuts a feature to reach that bar: \"Don't remove features. Instead, ask whether or not the feature can be supported or not.\" (Dan; manual §6). "
+             "The program's SkyView (the `SkyView:` line below), read in full first, says what correct architecture means for this program."),
             "",
             f"Program: {program} · {'quick' if records.get('quick') else 'full'} · {title}",
             f"SkyView: {skyview_line}",
@@ -1452,7 +1456,9 @@ def cmd_start(program: str, *, agent: str | None = None, note: str | None = None
         print(f"🛎️ Collect it beside your wait, {bg}; exit 2 = still running, start the same wait again:\n   {wait_line(sid)}")
         print(f"   Record it as support (quick_state.support, or ConductorState in_flight): the side-channel veto seat · "
               f"{socket} · {sid}. Its Result is `pass` or `fail`; a `fail` sends the draft to a remediation revision "
-              "that removes what failed, and the veto seat runs again on that revision.")
+              "that quotes its failed lines, removes what failed and keeps each feature on the route the `fail` names "
+              "(never deleting the feature; a `no clean fit` goes up as a finding: inbox, Desk, Manager, Dan), and the "
+              "veto seat runs again on that revision.")
         return 0
     if tower:
         def remember(state):

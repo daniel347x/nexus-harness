@@ -48,7 +48,7 @@ def test_exact_fixed_command_and_exit_zero_or_one_payload_passes_through(code, d
     desk = owner(runner)
     reply = desk.explain(' dr-20270115-004 ')
     assert reply == (200, {**data, 'exitCode': code})
-    assert runner.calls == [(['bash', str(standing_agents.OC_SH), 'desk', 'explain', RID, '--json'], str(standing_agents.REPO), None)]
+    assert runner.calls == [(['bash', str(standing_agents.OC_SH), 'desk', 'explain', RID, '--write-report', '--json'], str(standing_agents.REPO), None)]
     assert desk.explaining == {} and desk.generation == 1
     assert desk.explain(RID) == reply
     assert len(runner.calls) == 2, 'completed replies are not kept; the CLI owns idempotency'
@@ -69,7 +69,7 @@ def test_unusable_child_is_a_plain_502_and_always_fences_history(code, out, need
     desk.kept['24h'] = (1800000000, (200, {'old': True}))
     status, data = desk.explain(RID)
     assert status == 502 and data['ok'] is False and data['schemaVersion'] == 1
-    assert data['error'] == 'oc.sh desk explain --json gave ' + needle + ': a stderr tail'
+    assert data['error'] == 'oc.sh desk explain --write-report --json gave ' + needle + ': a stderr tail'
     assert desk.explaining == {} and desk.kept == {} and desk.generation == 1
 
 
@@ -90,7 +90,7 @@ def test_id_normalization_uses_the_parsers_one_or_more_digits():
     runner = Runner()
     desk = owner(runner)
     assert desk.explain(' dr-20270115-1000 ')[0] == 200
-    assert runner.calls[0][0][-2] == SECOND
+    assert runner.calls[0][0][-3] == SECOND
     for bad in ['DR-2027011-004', 'DR-20270115-004--again', '', 'not-an-id']:
         with pytest.raises(desk_history.DeskHistoryError) as caught:
             desk.explain(bad)
@@ -102,7 +102,7 @@ def test_two_waiters_share_one_id_but_different_ids_start_independently():
     gate, entered, second_waiting = threading.Event(), threading.Event(), threading.Event()
     calls, results = [], []
     def run(argv):
-        calls.append(argv[-2]); entered.set()
+        calls.append(argv[-3]); entered.set()
         assert gate.wait(5)
         return 0, json.dumps(ANSWER), ''
     desk = owner(Runner(run))
@@ -208,7 +208,7 @@ def test_post_route_uses_the_injected_owner_and_has_no_cors_or_cache_grant(pane)
     status, headers, payload = request(pane, data={'schemaVersion': 1, 'id': ' dr-20270115-1000 '})
     assert status == 200 and payload == {**ANSWER, 'exitCode': 0}
     assert 'Access-Control-Allow-Origin' not in headers and headers['Cache-Control'] == 'no-store'
-    assert pane.desk_history.runner.calls[0][0][-2] == SECOND
+    assert pane.desk_history.runner.calls[0][0][-3] == SECOND
     assert '/api/desk/explain' in server.MUTATION_PATHS
 
 
