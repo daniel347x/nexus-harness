@@ -12,7 +12,7 @@ import threading
 import pytest
 
 import oc_desk
-from test_mem_desk import cfg, desk, seed_ruling, seed_run, caller, args  # noqa: F401
+from test_mem_desk import cfg, desk, seed_ruling, seed_run, caller, args, proxy_mailbox  # noqa: F401
 
 RUN = "DK-20261202-110000"
 STAMP = "2026-12-04T12:00:00Z"
@@ -88,7 +88,9 @@ class Reports:
 
 
 @pytest.fixture
-def runtime(cfg, monkeypatch):
+def runtime(cfg, desk, monkeypatch):
+    # Rulings that deliver and finish's card notice require the real live Mail authority too.
+    proxy_mailbox(desk)
     cfg["desk_reports"] = {"dock": "[ap:DOCK01]", "writer": "quick-fixture", "for": ["to-dan"]}
     fake = Reports(cfg)
     fake.install(monkeypatch)
@@ -304,3 +306,38 @@ def test_cli_several_ids_print_each_whole_and_json_carries_the_same_records(
     assert code == 0 and "id" not in value and value["count"] == 2
     assert [row["id"] for row in value["rulings"]] == [second, first]
     assert not runtime.doors and not runtime.starts
+
+
+def test_finish_and_recovery_sweep_explicitly_request_the_report_writer(cfg, desk, runtime, monkeypatch):
+    from engine.desk import sweep
+
+    seeded(cfg, desk)
+    monkeypatch.setattr(oc_desk.claude_crunch, "desk_reports_auto", lambda: True)
+    finished = []
+    assert oc_desk.cmd_finish(
+        args("finish", "--run", RUN), cfg, desk=desk, caller_details=caller(),
+        spawn=lambda argv, **kwargs: finished.append(argv),
+    ) == 0
+    assert len(finished) == 1
+    assert finished[0][-3:] == ["desk", "explain", "--write-report"]
+
+    recovered = []
+    report = sweep(desk.store, cfg, spawn_fn=lambda unit, argv: recovered.append((unit, argv)),
+                   meta_reader=lambda sid: {"state": "ended"}, proc_alive_fn=lambda *a: False)
+    assert report.spawned == ["oc-desk-explain"]
+    assert recovered[0][1][-3:] == ["desk", "explain", "--write-report"]
+
+
+def test_flagged_backlog_pause_keeps_reports_owed_and_named_report_is_still_explicit(
+        cfg, desk, runtime, capsys, monkeypatch):
+    rid = seeded(cfg, desk)["id"]
+    desk.finish_run(RUN, enroll_explain=True)
+    monkeypatch.setattr(oc_desk.claude_crunch, "desk_reports_auto", lambda: False)
+    code, value, _, _ = cli(capsys, monkeypatch, cfg, "explain", "--write-report", "--json")
+    assert code == 0 and value["results"] == []
+    assert "--write-report" in value["paused"]
+    assert desk.store.read("SELECT explain_done_at_ms FROM desk_runs WHERE run_id=?", (RUN,))[0][0] is None
+    assert not runtime.doors and not runtime.starts
+    code, value, _, _ = cli(capsys, monkeypatch, cfg, "explain", rid, "--write-report", "--json")
+    assert code == 0 and value["results"][0]["result"] == "started"
+    assert len(runtime.doors) == len(runtime.starts) == 1

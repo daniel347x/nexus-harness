@@ -712,11 +712,11 @@ def cmd_rule(args, cfg, *, caller_details=None, steer_fn=None, ingest=None, spaw
 #   id=opc-memory@desk_finish,
 #   slice_labels=opc-memory,opc-desk-delivery,opc-desk-rulings,
 #   kind=ast,
-#   comment=Finishes one Desk run in engine.desk inside the exact live gate: reads the run and its rulings from the database, refuses while any accepted item still lacks a ruling (exit 1), enrolls explain when a card or shown ruling matches desk_reports.for, and lets Desk.finish_run commit the run's transition and its one kind='ruling' card notice atomically inside the single (desk, msg) transaction, after failing closed on a Mail authority that is not live, before spawning the detached explain unless the crunch file pauses automatic reports (the run stays enrolled and owed). An already-finished run is an idempotent retry: no gate, no run rewrite, and Mail.send's key returns the existing notice instead of a second row.,
+#   comment=Finishes one Desk run in engine.desk inside the exact live gate: reads the run and its rulings from the database, refuses while any accepted item still lacks a ruling (exit 1), enrolls explain when a card or shown ruling matches desk_reports.for, and lets Desk.finish_run commit the run's transition and its one kind='ruling' card notice atomically inside the single (desk, msg) transaction, after failing closed on a Mail authority that is not live, before spawning detached explain --write-report unless the crunch file pauses automatic reports (the run stays enrolled and owed). An already-finished run is an idempotent retry: no gate, no run rewrite, and Mail.send's key returns the existing notice instead of a second row.,
 # ]
 def cmd_finish(args, cfg, *, caller_details=None, steer_fn=None, spawn=None, engine_store=None,
                seats=None, look_fn=None, standing_fn=None, desk=None):
-    """Finish a run in the database with its card notice, and hand the owed report to a detached explain."""
+    """Finish a run with its card notice, and hand the owed report to detached explain --write-report."""
     if desk is None and engine_store is not None:
         desk = Desk(engine_store)
     with _open_live_desk(cfg, read_only=False, desk=desk) as d:
@@ -1231,6 +1231,7 @@ class _ExplainCard:
 # ]
 def cmd_explain(args, cfg, *, caller_details=None, door=None, start=None, dock_pages=None,
                 socket_sessions=None, first_input=None, desk=None) -> int:
+    """Print stored rulings, or explicitly write their HTML reports with --write-report."""
     ids = list(dict.fromkeys(rid.strip().upper() for rid in args.rulings))
     if not args.write_report:
         # Dan's lookup: the stored ruling printed whole through the same authoritative read `desk history --id`
@@ -1267,7 +1268,8 @@ def cmd_explain(args, cfg, *, caller_details=None, door=None, start=None, dock_p
             # The bare backlog is the automatic path (a Desk finish's detached spawn): paused, it waits. Nothing is marked
             # done and no writer starts, so every enrolled run is still owed when the switch goes; named ids go on below.
             paused = (f"automatic Desk reports are paused ({claude_crunch.SOURCE}: desk_reports_auto false): the enrolled "
-                      "runs stay owed until it is removed; name ruling ids (DR-YYYYMMDD-NNN) to write one now")
+                      "runs stay owed until it is removed; name ruling ids (DR-YYYYMMDD-NNN) with --write-report "
+                      "to write one now")
             _explain_log(cfg, paused)
             if args.json:
                 emit({"schemaVersion": 1, "results": results, "reason": None, "paused": paused}, args)

@@ -35,11 +35,11 @@ def _meta_state(value):
 #   id=engine-desk@sweep,
 #   slice_labels=opc-desk-rulings,opc-engine,opc-memory,
 #   kind=ast,
-#   comment=Exact-protocol-gated local Desk sweep: transfers matching accepted Seats offers read from the typed seats_batches columns (desk_state, desk_run_id, offer_token, offer_accepted_at_ms) with zero body parsing, marks a released/unknown/withdrawn offer's run withdrawn, alerts once for abandoned unruled runs, schedules the pending explain in one detached unit and stamps the heartbeat. When a run is retired abandoned or failed, its open desk_proxy_rounds are moved to 'abandoned' in the same desk transaction (guarded by the table's existence, since P4 installs it). Mail owns every delivery now, so no desk_deliveries row is claimed, retried or spawned here; the sweep uses indexed reads and tiny Desk transactions with zero serial Door look, steer or network work, and installs no timer.,
+#   comment=Exact-protocol-gated local Desk sweep: transfers matching accepted Seats offers read from the typed seats_batches columns (desk_state, desk_run_id, offer_token, offer_accepted_at_ms) with zero body parsing, marks a released/unknown/withdrawn offer's run withdrawn, alerts once for abandoned unruled runs, schedules pending explain --write-report in one detached unit and stamps the heartbeat. When a run is retired abandoned or failed, its open desk_proxy_rounds are moved to 'abandoned' in the same desk transaction (guarded by the table's existence, since P4 installs it). Mail owns every delivery now, so no desk_deliveries row is claimed, retried or spawned here; the sweep uses indexed reads and tiny Desk transactions with zero serial Door look, steer or network work, and installs no timer.,
 # ]
 def sweep(store, cfg=None, *, spawn_fn=None, standing_fn=None, meta_reader=None,
           proc_alive_fn=None, now_ms=None) -> SweepReport:
-    """Return scheduling facts, never receipt guesses; no operation precedes the exact live protocol gate."""
+    """Schedule explicit report writes and local work only after the exact live protocol gate."""
     desk = Desk(store)
     desk.require_live()
     at, report = _now(now_ms), SweepReport()
