@@ -1565,7 +1565,7 @@ class NativeSession:
     #   id=opc@NativeSession.project,
     #   slice_labels=opc-claude-seats,opc-claude-host-sessions,
     #   kind=ast,
-    #   comment=Project typed primary state, receipts, results, billing initialization and exact active task inputs directly; preserve Agent isolation, Workflowy outcomes and annual-auth rules without a conversation journal.,
+    #   comment=Project primary state, receipts, results, billing init, active task inputs, and rate_limit_event frames directly onto host.sqlite3 sessions: rate_limit_event stamps last_rate_limit_{info,cursor,at=time.time(),account,generation} (gated on annual_initialize/financial_route_attention; cleared on annual apiKeySource!=none) and triggers quota_lockout during api_retry.,
     # ]
     def project(self, event, text, cursor):
         from .accounts import ANNUAL_OAUTH
@@ -2122,7 +2122,7 @@ class NativeSession:
     #   id=opc@NativeSession.permission,
     #   slice_labels=opc-claude-seats,
     #   kind=ast,
-    #   comment=Answer native permissions with existing policy, persisted open-request coordinates, active-generation dedupe and separate Workflowy associations; no event history is read or written.,
+    #   comment=Split incoming control_request frames by subtype: delegates subtype=='hook_callback' to hook_callback and handles subtype=='can_use_tool' directly, including fallback root-search/delete checks (cwd=None) and the Workflowy lexical updatedInput splice (workflowy_invocations.prepare/.input) emitted on control_response behavior=allow.,
     # ]
     def permission(self, event, text, cursor, *, workflowy_capability=None, source_path=()):
         """Replay exact decisions only after associating their original invocation with this observer."""
@@ -2283,7 +2283,7 @@ class NativeSession:
     #   id=opc@NativeSession.hook_callback,
     #   slice_labels=opc-claude-seats,
     #   kind=ast,
-    #   comment=Answer native hooks under existing policies and persist only open-request coordinates and response dedupe; no hook lifecycle event row is appended.,
+    #   comment=Handle INITIALIZE_HOOKS PreToolUse callbacks (root-search-guard on Bash|Grep|Glob plus Bash delete_guard; retired-conductor-guard on mutating Workflowy tools), reading tool_use_id and answering strictly via hook_response (deny or {} only, never updatedInput), separate from can_use_tool permissions.,
     # ]
     def hook_callback(self, event, text, cursor, *, source_path=()):
         request = event.get('request', {})
@@ -4443,7 +4443,7 @@ class Host:
     #   id=opc@Host.launch,
     #   slice_labels=opc-claude-seats,opc-claude-host-sessions,
     #   kind=ast,
-    #   comment=Use the existing launch admission and spawn lanes, seal the old billing interval and reclaim its ended stdout only after verified durable billing proof, then preserve snapshot and owner invariants for the next generation.,
+    #   comment=Consume the one-use admission_id ticket, acquire Host.launch_lock and accounts.launch_gate, run catalog.check_launch preconditions (socket_idle, seats_below) over cards before spawn, validate fork_base/resume snapshots, seal prior billing intervals, and spawn the generation.,
     # ]
     async def launch(self, *, native_uuid, cwd, model, effort, system_prompt=None, resume=False,
                      role='worker', agent=None, program=None, socket_handle=None, parent=None,

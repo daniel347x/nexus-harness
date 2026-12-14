@@ -5,7 +5,7 @@
 undelivered* and *is this card open*). Neighbouring diagrams keep their own depth: [stores and retention](opc-stores.md)
 (`opc-stores`), [Program Core](opc-program-core.md) (`opc-program-core`, `opc-room-api`), [addressing](opc-addressing.md)
 (`opc-addressing`), [backups](opc-backup.md) (`opc-backup`), [host store](opc-host-store.md), [Neon host](opc-neon-host.md),
-[Desk rulings](opc-desk-rulings.md).
+[Claude seats](opc-claude-seats.md) (`opc-claude-seats`, `opc-fork-lane`), [Desk rulings](opc-desk-rulings.md).
 
 **Drawn from:** committed `origin/main` at `0a974099` (2026-12-10), with live read-only checks of every database named
 here on 2026-12-07, the joined W1-G close/release authority delta (R1 engine ledger, R2 host, Syncer and
@@ -596,7 +596,7 @@ flowchart LR
 | Sessions | `~/.claude/projects/<slug>/<uuid>.jsonl` | one Claude conversation | truth (prose) | Claude Code |
 | Sessions | `~/.local/share/opencode/opencode.db` `session_v2`, `session_message`, `session_part` | one OpenCode session / message / part | truth | OpenCode service |
 | Sessions | `~/.gemini/antigravity-cli/{brain,conversations}/<native-uuid>` | one Neon native conversation | truth (prose) | Antigravity CLI |
-| Sessions | `claude-headless/host.sqlite3` `sessions`, `cards`, `receipts`, `controls`, `escalations`, … | one Claude conversation record / card / send receipt / control or attention alert | truth for host control state | Claude host `Store` |
+| Sessions | `claude-headless/host.sqlite3` `sessions`, `cards` (incl. `cards_by_quota`), `receipts`, `controls`, `escalations`, … | one Claude conversation record (incl. per-session `last_rate_limit_*` frame fields) / card / send receipt / control or attention alert | truth for host control state; per-session rate-limit frames and `busy` predicates also feed Claude start admission ([opc-claude-seats.md](opc-claude-seats.md)) | Claude host `Store` |
 | Sessions | `host.sqlite3` `agy_sessions`, `agy_sends`, `agy_sources`, `agy_delivery`, `agy_live`, `agy_events`, `agy_event_order`, `agy_cards`, `agy_versions` | one Neon execution / Send / native source / retained delivery pointer / active-generation binding; native-hook offsets, byte-ordered steps, card and version | truth for Neon host control state | Claude host `Store.agy_put` |
 | Session closes | `engine.sqlite3` `meta_session_closes` (`meta.closes`) | one generation's admission, teardown, absence and release receipt; old generations remain visible | truth | `Close.admit` / `Close.step`; host `close_task` and natural exit write the `card/1` release evidence; read by `Room` through Meta only. By-hand `oc.sh seat close` / `oc_agy.close` ask the host directly and write no row |
 | Turns | `usage.sqlite` `turns`, `tool_calls`, `calls` (v6 additive typed columns: `calls.billing_provider`/`billing_account_label`/`billing_account_kind`, `sessions.is_subagent`/`seat_role_id`/`work_kind`/`attribution_kind`/`attribution_source`/`launched_by`; `config/{tool_taxonomy,repo_path_kinds}.toml`; readers on `connect(..., readonly=True)`) | one input turn / tool call / model call | derived; truth for calls once natives are trimmed | `oc_usage_db.build` |
@@ -630,7 +630,7 @@ flowchart LR
 | Memory | `~/.cache/opencode-companion/memory/vectors/` | one level's packed vector matrix, chunk-id array and generation manifest | derived (rebuilt during a search when stale) | `memory/vectors.build_matrix` |
 | Sessions | `~/.local/share/opencode/{shell,tool-output,snapshot,log}/` | shell outputs / retained tool outputs / snapshots / service log | truth (native) | OpenCode service; `plugins/tool-output-stub.ts` |
 | Source | `/var/lib/opencode-companion/runtime/` (commit trees, `blobs/`, `.published-source.json`) | one published commit of a repository | derived from published Git | `published_source.SourceStore.materialize`; read by launchers and resident services |
-| Accounts | `~/.config/opencode-companion/{claude-accounts,chatgpt-accounts,subscriptions}.json`, `state/claude-account.json` | account identities, credential references, the selected Claude account | truth | account commands |
+| Accounts | `~/.config/opencode-companion/{claude-accounts,chatgpt-accounts,subscriptions}.json`, `state/claude-account.json`, `scripts/.oc_config.json` (`claude_max_seats`, live `50`), plus Claude admission sidecars (`<sock_dir>/seat-start.lock`, `<sock>.failed-fork-inputs/<eid>`, `manager-forks/<mgr>.{lock,json}`, `seat-refusals.jsonl`, `claude-usage/<sha256>.json` 120 s OAuth cache; see [opc-claude-seats.md](opc-claude-seats.md)) | account identities, credential references, selected Claude account, Claude seat-cap config, and client-side admission locks/caches/journals | truth (configs/accounts) · local sidecars/caches (locks, failure markers, refusal journal, OAuth cache) | account commands, `oc_backend`, `oc_claude`, `oc_manager_fork`, `oc_usage` |
 | Manager | `engine.sqlite3` `seats_tenures` (`scope=''`, `role='primary'`) | the acting Manager tenure — number, sub-ordinal and dock from the typed row | truth (W4-A absorbed the `.oc_config.json` `manager_session` pointer; `.oc_config.json` keeps only the Claude settings) | `tenures.bind`/`tenures.end`; read by `Room.holder("primary")` / `oc_common.primary_manager_session` |
 | Programs | `nexus-data/.git/nexus-export/{state.json,render/}` and `.git/nexus-export-locks/{run,writer}.lock` | the exporter's journal cursor and watched units / shared writer lock / render staging | truth (local, not in Git history) | `oc_export.Exporter`, `oc_export_git.Repo`, `oc_export_relocate` |
 | Programs | `nexus-data/manifest.json` (`nexus-export-index/1`) and `‹unit›/manifest.json` (`nexus-export-unit/1`) | one deterministic validated export unit / record / dock / artifact manifest (record kinds via H05 `record_kinds.is_known_record_kind`, Dock vocabulary via H16 `nexus_vocab`, AP identity via H19 `anchor_ids`) | truth for machine-read export identity and structure; committed atomically by `oc_export` + `oc_export_manifest` (`oc.sh export manifest-backfill` for a pre-manifest history); read O(1) by `oc_export`, `oc_desk.proxy_context` and `memory.l3_nexus` (fail-closed `ManifestMissingError`) | `oc_export`, `oc_export_manifest` |
@@ -719,8 +719,9 @@ under `models`. See [opc-agents-prompts.md](opc-agents-prompts.md).
   and `oc_room.main`.
 - **Tail Packet 3 surfaces (post-cutover):** [Manager App metadata](opc-app-surface.md) (`opc-app-surface`),
   [program cards, Owed, HTML reports and rows](opc-cards-reports.md) (`opc-cards-reports`),
-  [the Series Relay](opc-relay-series.md) (`opc-relay-series`), and
-  [Manager quick-forks and seat-role registries](opc-fork-lane.md) (`opc-fork-lane`).
+  [the Series Relay](opc-relay-series.md) (`opc-relay-series`),
+  [Manager quick-forks and seat-role registries](opc-fork-lane.md) (`opc-fork-lane`), and
+  [Claude seats start admission, quota/cap sources and self-fork invocation](opc-claude-seats.md) (`opc-claude-seats`).
 
 ## The W4-E component after-diagram
 

@@ -959,7 +959,7 @@ def new_execution_id() -> str:
 #   id=oc-claude@_start_manager_fork_input,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=First input of this exact Manager fork: preserve fixed no-startup-turn readiness and complete one confirmed-undelivered own-turn refusal only. A host-gap UNKNOWN never releases its live-count slot; accepted or ambiguous input is never repeated or relabelled as unsent.,
+#   comment=First input of a Claude self-fork: waits for fork_start readiness and retries once only on a proved pre-admission OWN_TURN_BUSY refusal; on a definite unsent failure touches <sock_dir>/<sock_name>.failed-fork-inputs/<eid> to release its live_manager_forks slot before UNSENT_GRACE expires (ignored once last_input_uuid exists); accepted or unknown outcomes never write the marker or resend.,
 # ]
 def _start_manager_fork_input(host: HostConnection, eid: str, prompt: str, *, ready_budget: float,
                               ack_budget: float, out: Callable, poll: float, sleep: Callable,
@@ -1019,10 +1019,10 @@ def _start_manager_fork_input(host: HostConnection, eid: str, prompt: str, *, re
 
 
 # @beacon[
-#   id=oc-claude@account_admission,
+#   id=oc-claude@launch_preconditions,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=Pass the host's exact account and optional credential binding through to quota and the same launch ticket. Show any safe admission warning without a gate. Older hosts retain default admission and release never retries uncertain work. The seat cap's precondition goes wherever quota_guard applies the cap: never for a Conductor fork (labels fork_source conductor).,
+#   comment=Build Host.launch preconditions when host health announces launch_preconditions: passes seats_below=claude_max_seats whenever enforce_quota applies to a SEAT_ROLES role that is not conductor_fork(labels), and socket_idle=socket when socket_guard is active; returns None on older hosts.,
 # ]
 def launch_preconditions(host, *, role: str, settings: dict | None, socket: str | None,
                          enforce_quota: bool, labels: dict | None = None) -> dict | None:
@@ -1041,6 +1041,12 @@ def launch_preconditions(host, *, role: str, settings: dict | None, socket: str 
     return preconditions or None
 
 
+# @beacon[
+#   id=oc-claude@launch_refusal,
+#   slice_labels=opc-claude-seats,
+#   kind=ast,
+#   comment=Translate host LaunchRefused errors into client guard refusals: SEAT_CAP re-reads busy_sessions/counted_seat into seat_cap_refusal (exit 7, journaled); SOCKET_BUSY reads busy_on_socket (exit 1); other errors pass through unchanged.,
+# ]
 def launch_refusal(host, error: SeatError, *, socket: str | None, role: str, settings: dict | None,
                    account: dict | None) -> SeatError:
     """A host's LaunchRefused in today's words and exit codes: the seat cap's (exit 7, journaled, the busy seats
@@ -1146,7 +1152,7 @@ def _admission_after_gap(host, eid, method, attempt, *, previous_generation=None
 #   id=oc-claude@start,
 #   slice_labels=opc-basic,opc-claude-seats,
 #   kind=ast,
-#   comment=Start with one captured quota and credential admission, carrying the report writer's RESEARCH.explain row into the existing quota guard so paid extra usage cannot admit support. Preserve native fork affinity, fresh defaults, self and return proofs, preconditions, cap exceptions and query-only loss handling. After accepted input enroll only intended fork bases in the commissioned warmth timer. Ordinary first messages retain the caller-pinned UUID when given.,
+#   comment=Start a Claude session or native fork under oc_backend.start_lock and _admission_after_gap: runs account_admission, optional self-fork precheck, quota_guard (forwarding conductor_fork/RESEARCH.explain labels), launch_preconditions, and host.call('launch') with launch_refusal translation; delivers first input (or _start_manager_fork_input for self-forks) and registers fork-base warmth.,
 # ]
 def start(*, model: str, effort: str, system_prompt: str | None, prompt: str | Callable[[], str], role: str, cwd: str,
           socket: str | None = None, program: str | None = None, parent: str | None = None, agent: str | None = None,
@@ -1714,7 +1720,7 @@ def _await_gone(host: HostConnection, eid: str, *, budget: float, sleep: Callabl
 #   id=oc-claude@follow_up,
 #   slice_labels=opc-basic,opc-claude-seats,
 #   kind=ast,
-#   comment=Follow-up guards the live generation's actual credential or exact resume ticket, preserving fork affinity and defaults. Carry a report writer's RESEARCH.explain row so paid extra usage cannot admit a new support input. Other weekly-only warnings and exact input, context, recovery and uncertain reply handling stay in place. An optional message_uuid sends the follow-up under an input id its caller chose before the send (P3 E1.3: the result boundary oc_seat stamps on it).,
+#   comment=Send a follow-up to an idle Claude seat under oc_backend.start_lock: ended sessions (owner=='gone') run account_admission, quota_guard(follow_up=True, carrying conductor_fork/RESEARCH.explain labels) and host.call('resume') (no launch_preconditions); live-ready sessions guard on process_account (forwarding labels only for RESEARCH.explain), then apply any planned switch and deliver.,
 # ]
 def follow_up(execution_id: str, prompt: str, *, host: HostConnection | None = None, force: bool = False,
               check_context: bool = True, settings: dict | None = None, enforce_quota: bool = True,

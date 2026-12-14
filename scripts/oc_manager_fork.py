@@ -52,6 +52,12 @@ def state_dir():
                 Path.home() / ".local/state/opencode-companion/manager-forks")
 
 
+# @beacon[
+#   id=oc-manager-fork@start_lock,
+#   slice_labels=opc-fork-lane,opc-claude-seats,
+#   kind=ast,
+#   comment=Per-Manager flock and JSON claims store (<state>/manager-forks/<manager>.{lock,json}) shared by OpenCode and Neon self-forks so one tool call cannot allocate a second fork across processes.,
+# ]
 @contextmanager
 def start_lock(manager):
     """One native start/claim transaction per Manager, shared across CLI checkouts.
@@ -159,7 +165,7 @@ def own_shell(session, *, pid=None):
 
 # @beacon[
 #   id=oc-manager-fork@call_proof,
-#   slice_labels=opc-basic,
+#   slice_labels=opc-basic,opc-fork-lane,
 #   kind=ast,
 #   comment=Proves the calling OpenCode shell by session-bound native pid and exact shellID in its assistant history; exact title/kind shell words, or a door's (oc_seat.ForkCallDoor: a Conductor's fork --self with exactly its --return/--note words) refused in that door's words; waits for the creating background step and its next message then returns that exclusive native fork boundary. No transcript reconstruction or source mutation.,
 # ]
@@ -408,7 +414,7 @@ def _wake_input_id(me: str, entry: str) -> str | None:
 
 # @beacon[
 #   id=oc-manager-fork@start_conductor,
-#   slice_labels=opc-basic,opc-claude-seats,opc-room-api,opc-data-questions,
+#   slice_labels=opc-basic,opc-claude-seats,opc-fork-lane,opc-room-api,opc-data-questions,
 #   kind=ast,
 #   comment=Require fresh Room holder currency before an OpenCode manual Conductor fork and stamp it through vocab as conductor_fork with Conductor class and program owner. Preserve native identity, shell, room and model proofs, adopted serial actions, common packets and transaction receipts.,
 # ]
@@ -589,7 +595,7 @@ def start_conductor(*, returns, note, variant=None, allow_high_context=False, en
 
 # @beacon[
 #   id=oc-manager-fork@start_conductor_return,
-#   slice_labels=opc-basic,opc-claude-seats,opc-room-api,
+#   slice_labels=opc-basic,opc-claude-seats,opc-fork-lane,opc-room-api,
 #   kind=ast,
 #   comment=Require fresh Room holder currency before an OpenCode return Conductor fork and stamp it as conductor_fork with registry Conductor class and program owner. Preserve the armed action, native adoption and conflict rules, exact settled-history boundary, variants and input receipts; open turns remain Pending and moved boundaries re-arm through the engine owner.,
 # ]
