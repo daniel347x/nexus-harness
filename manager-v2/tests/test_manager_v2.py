@@ -26,6 +26,7 @@ if str(V2_DIR) not in sys.path:
     sys.path.insert(0, str(V2_DIR))
 
 import db as v2db
+import parsers as v2parsers
 import reader as v2reader
 
 
@@ -5168,3 +5169,254 @@ def test_v2_rounds_pane_clears_removed_last_tag_synchronously_without_touching_o
     rounds.destroy();
     """
     _run_node_js(body)
+
+
+# --------------------------------------------------------------------------- Mid-turn queued messages (UnitSpec [ap:B4WU1H])
+
+
+def _midturn_t1_lines(source_uuid: str, *, attachment_extra: dict | None = None, prompt: str = "mid-turn words") -> list[dict]:
+    """Build T1's canonical Claude JSONL sequence: user u1, assistant m1 tool_use, user tool_result, queued_command attachment, assistant m2."""
+    att = {
+        "type": "queued_command",
+        "prompt": prompt,
+        "commandMode": "prompt",
+    }
+    if source_uuid:
+        att["source_uuid"] = source_uuid
+    if attachment_extra:
+        att.update(attachment_extra)
+    return [
+        {"type": "user", "uuid": "u1", "timestamp": "2026-12-14T14:00:00Z", "message": {"role": "user", "content": "initial ask"}},
+        {
+            "type": "assistant",
+            "uuid": "a1",
+            "timestamp": "2026-12-14T14:00:01Z",
+            "message": {
+                "id": "msg_m1",
+                "role": "assistant",
+                "model": "claude-opus-5-5",
+                "content": [{"type": "tool_use", "id": "toolu_m1", "name": "Bash", "input": {"command": "echo hi"}}],
+            },
+        },
+        {
+            "type": "user",
+            "uuid": "u_tr1",
+            "timestamp": "2026-12-14T14:00:02Z",
+            "message": {
+                "role": "user",
+                "content": [{"type": "tool_result", "tool_use_id": "toolu_m1", "content": "hi", "is_error": False}],
+            },
+        },
+        {
+            "type": "attachment",
+            "uuid": "att-rec-0001",
+            "timestamp": "2026-12-14T14:00:03Z",
+            "isSidechain": False,
+            "attachment": att,
+        },
+        {
+            "type": "assistant",
+            "uuid": "a2",
+            "timestamp": "2026-12-14T14:00:04Z",
+            "message": {
+                "id": "msg_m2",
+                "role": "assistant",
+                "model": "claude-opus-5-5",
+                "content": [{"type": "text", "text": "after mid-turn"}],
+            },
+        },
+    ]
+
+
+def _make_claude_updater_and_reader(tmp_path: Path, claude_root: Path, *, cache_max: int = 20, process_generation: int | None = None):
+    db_path = tmp_path / "v2.sqlite3"
+    rdr_kwargs: dict = {"cache_max": cache_max, "engine_db_path": None}
+    if process_generation is not None:
+        rdr_kwargs["process_generation"] = process_generation
+    rdr = v2reader.V2Reader(db_path, **rdr_kwargs)
+    upd = v2updater.V2Updater(
+        db_path,
+        reader=rdr,
+        claude_roots=(claude_root,),
+        opencode_db_path=tmp_path / "missing.db",
+        agy_brain_root=tmp_path / "no-brain",
+        agy_runs_root=tmp_path / "no-runs",
+        engine_db_path=None,
+    )
+    return db_path, upd, rdr
+
+
+def test_midturn_queued_attachment_becomes_user_turn_in_file_order(tmp_path: Path):
+    """T1: delivered queued_command attachment becomes a user turn in file order keyed by source_uuid."""
+    claude_root = tmp_path / "claude"
+    proj = claude_root / "proj-t1"
+    proj.mkdir(parents=True)
+    uid = "11111111-aaaa-4bbb-8ccc-000000000001"
+    s1 = "aaaaaaaa-1111-4222-8333-000000000001"
+    f = proj / f"{uid}.jsonl"
+    f.write_text("\n".join(json.dumps(x) for x in _midturn_t1_lines(s1)) + "\n", encoding="utf-8")
+
+    db_path, upd, rdr = _make_claude_updater_and_reader(tmp_path, claude_root)
+    try:
+        upd.tick()
+        sid = f"cc-{uid}"
+        ro = v2db.open_ro(db_path)
+        try:
+            rows = ro.execute(
+                "SELECT seq, native_turn_id, role, ts, text, thinking, tools_json FROM turns WHERE session_id = ? ORDER BY seq ASC",
+                (sid,),
+            ).fetchall()
+        finally:
+            ro.close()
+        assert [(r["seq"], r["native_turn_id"], r["role"]) for r in rows] == [
+            (0, "u1", "user"),
+            (1, "msg_m1", "assistant"),
+            (2, s1, "user"),
+            (3, "msg_m2", "assistant"),
+        ]
+        assert rows[2]["text"] == "mid-turn words"
+        assert rows[2]["ts"] == v2parsers.iso_to_ms("2026-12-14T14:00:03Z")
+        assert rows[2]["thinking"] is None
+        assert rows[2]["tools_json"] == rows[0]["tools_json"] and rows[2]["tools_json"] is None
+    finally:
+        upd.stop()
+        rdr.close()
+
+
+def test_midturn_task_notification_attachment_is_a_user_turn(tmp_path: Path):
+    """T2: task-notification queued_command attachment becomes a user turn (parity with between-turn notifications)."""
+    claude_root = tmp_path / "claude"
+    proj = claude_root / "proj-t2"
+    proj.mkdir(parents=True)
+    uid = "11111111-aaaa-4bbb-8ccc-000000000002"
+    s1 = "aaaaaaaa-1111-4222-8333-000000000002"
+    f = proj / f"{uid}.jsonl"
+    lines = _midturn_t1_lines(
+        s1,
+        attachment_extra={"commandMode": "task-notification", "origin": {"kind": "task-notification", "producer": "session-task"}},
+        prompt="<task-notification>done</task-notification>",
+    )
+    f.write_text("\n".join(json.dumps(x) for x in lines) + "\n", encoding="utf-8")
+
+    db_path, upd, rdr = _make_claude_updater_and_reader(tmp_path, claude_root)
+    try:
+        upd.tick()
+        sid = f"cc-{uid}"
+        ro = v2db.open_ro(db_path)
+        try:
+            rows = ro.execute(
+                "SELECT seq, native_turn_id, role, text FROM turns WHERE session_id = ? ORDER BY seq ASC",
+                (sid,),
+            ).fetchall()
+        finally:
+            ro.close()
+        assert [(r["seq"], r["native_turn_id"], r["role"]) for r in rows] == [
+            (0, "u1", "user"),
+            (1, "msg_m1", "assistant"),
+            (2, s1, "user"),
+            (3, "msg_m2", "assistant"),
+        ]
+        assert rows[2]["text"] == "<task-notification>done</task-notification>"
+    finally:
+        upd.stop()
+        rdr.close()
+
+
+def test_midturn_attachment_without_source_uuid_keys_on_record_uuid(tmp_path: Path):
+    """T3: queued_command attachment without source_uuid keys native_turn_id on the record's uuid."""
+    f = tmp_path / "t3.jsonl"
+    r1 = "bbbbbbbb-1111-4222-8333-000000000003"
+    rec = {
+        "type": "attachment",
+        "uuid": r1,
+        "timestamp": "2026-12-14T14:00:05Z",
+        "isSidechain": False,
+        "attachment": {"type": "queued_command", "prompt": "no source uuid", "commandMode": "prompt"},
+    }
+    f.write_text(json.dumps(rec) + "\n", encoding="utf-8")
+    events, _, _, _ = v2parsers.parse_claude_delta(f, 0, None)
+    assert len(events) == 1
+    assert events[0]["kind"] == "turn"
+    assert events[0]["role"] == "user"
+    assert events[0]["native_turn_id"] == r1
+    assert events[0]["text"] == "no source uuid"
+
+
+def test_midturn_sidechain_meta_and_other_attachments_stay_dropped(tmp_path: Path):
+    """T4: sidechain/meta/empty queued attachments, other attachment types, and queue-operation stay dropped."""
+    f = tmp_path / "t4.jsonl"
+    records = [
+        {
+            "type": "attachment",
+            "uuid": "r-sidechain",
+            "timestamp": "2026-12-14T14:01:00Z",
+            "isSidechain": True,
+            "attachment": {"type": "queued_command", "prompt": "sidechain msg", "source_uuid": "s-side"},
+        },
+        {
+            "type": "attachment",
+            "uuid": "r-meta",
+            "timestamp": "2026-12-14T14:01:01Z",
+            "isMeta": True,
+            "attachment": {"type": "queued_command", "prompt": "meta msg", "source_uuid": "s-meta"},
+        },
+        {
+            "type": "attachment",
+            "uuid": "r-empty",
+            "timestamp": "2026-12-14T14:01:02Z",
+            "isSidechain": False,
+            "attachment": {"type": "queued_command", "prompt": "", "source_uuid": "s-empty"},
+        },
+        {
+            "type": "attachment",
+            "uuid": "r-silent",
+            "timestamp": "2026-12-14T14:01:03Z",
+            "attachment": {"type": "silent_turn_reminder", "prompt": "reminder"},
+        },
+        {
+            "type": "attachment",
+            "uuid": "r-edited",
+            "timestamp": "2026-12-14T14:01:04Z",
+            "attachment": {"type": "edited_text_file", "filename": "foo.py"},
+        },
+        {
+            "type": "queue-operation",
+            "operation": "enqueue",
+            "timestamp": "2026-12-14T14:01:05Z",
+            "content": "queued text",
+        },
+    ]
+    f.write_text("\n".join(json.dumps(x) for x in records) + "\n", encoding="utf-8")
+    events, _, _, _ = v2parsers.parse_claude_delta(f, 0, None)
+    assert events == []
+
+
+def test_midturn_turn_served_in_order_by_reader(tmp_path: Path):
+    """T5: V2Reader.get_turns serves the stored mid-turn user turn in order with canonical mark subject."""
+    claude_root = tmp_path / "claude"
+    proj = claude_root / "proj-t5"
+    proj.mkdir(parents=True)
+    uid = "11111111-aaaa-4bbb-8ccc-000000000005"
+    s1 = "aaaaaaaa-1111-4222-8333-000000000005"
+    f = proj / f"{uid}.jsonl"
+    f.write_text("\n".join(json.dumps(x) for x in _midturn_t1_lines(s1)) + "\n", encoding="utf-8")
+
+    _, upd, rdr = _make_claude_updater_and_reader(tmp_path, claude_root)
+    try:
+        upd.tick()
+        sid = f"cc-{uid}"
+        res = rdr.get_turns(sid)
+        assert res is not None and res["turn_count"] == 4
+        turns = res["turns"]
+        assert [(t["seq"], t["native_turn_id"], t["role"]) for t in turns] == [
+            (0, "u1", "user"),
+            (1, "msg_m1", "assistant"),
+            (2, s1, "user"),
+            (3, "msg_m2", "assistant"),
+        ]
+        assert turns[2]["text"] == "mid-turn words"
+        assert turns[2]["subject"] == f"turn:{sid}@{s1}"
+        assert turns[2]["item_key"]
+    finally:
+        upd.stop()
+        rdr.close()

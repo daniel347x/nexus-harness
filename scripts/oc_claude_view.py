@@ -585,9 +585,9 @@ def transcript_messages(records, agent: str | None = None) -> list[dict]:
 
 # @beacon[
 #   id=oc-claude-view@queued_message,
-#   slice_labels=opc-basic,opc-claude-seats,opc-history,
+#   slice_labels=opc-basic,opc-claude-seats,opc-history,opc-v2-updater,
 #   kind=ast,
-#   comment=The one scripts-side recognition of a delivered queued attachment: text and native input id with History's unchanged task-notification then relay then steer then queued origin precedence; no queue bookkeeping.,
+#   comment=The one recognition of a delivered queued attachment (History, the live reader, telemetry and the V2 store's Claude parser): text and native input id with History's unchanged task-notification then relay then steer then queued origin precedence; no queue bookkeeping.,
 # ]
 def queued_message(record):
     """A delivered Claude attachment → {text, origin, source_uuid}, else None.

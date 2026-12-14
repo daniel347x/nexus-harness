@@ -17,6 +17,7 @@ from adapters.agy_transcript import (  # noqa: E402 — the one shared pure on-d
     parse_antigravity_delta as _parse_antigravity_delta,
     scan_agy_acp_logs as _scan_agy_acp_logs,
 )
+from oc_claude_view import queued_message  # noqa: E402
 
 PREVIEW_CHARS = 120
 _UUID_ONLY_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$", re.IGNORECASE)
@@ -130,7 +131,7 @@ def _read_complete_lines(path: Path, byte_offset: int, prev_inode: int | None) -
 #   id=opc-v2@parse_claude_delta,
 #   slice_labels=opc-v2,opc-v2-updater,
 #   kind=ast,
-#   comment=Seeks a Claude Code JSONL transcript to its stored byte offset, restarting at offset 0 with reset=True when the inode changed or the file shrank, and parses only complete lines: user records become user turns keyed by the record uuid (their tool_result blocks patch the call), assistant blocks merge by message.id, system text is kept, isSidechain/isMeta records are skipped and every other record type is dropped, including the attachment/queued_command record written for a message delivered mid-turn. Tool calls and results carry exact byte offsets for O(1) tool fetch.,
+#   comment=Seeks a Claude Code JSONL transcript to its stored byte offset, restarting at offset 0 with reset=True when the inode changed or the file shrank, and parses only complete lines: user records become user turns keyed by the record uuid (their tool_result blocks patch the call), assistant blocks merge by message.id, system text is kept, a message delivered mid-turn becomes a user turn keyed by its source_uuid (recognized only by oc_claude_view.queued_message), isSidechain/isMeta records are skipped and every other record type is dropped. Tool calls and results carry exact byte offsets for O(1) tool fetch.,
 # ]
 def parse_claude_delta(path: Path, byte_offset: int = 0, prev_inode: int | None = None) -> tuple[list[dict[str, Any]], int, int, bool]:
     raw_lines, new_offset, inode, reset = _read_complete_lines(path, byte_offset, prev_inode)
@@ -259,6 +260,19 @@ def parse_claude_delta(path: Path, byte_offset: int = 0, prev_inode: int | None 
                     "ts": ts,
                     "native_turn_id": str(obj.get("uuid") or f"s-{line_offset}"),
                     "text": text,
+                    "thinking": None,
+                    "tools": [],
+                    "merge": False,
+                })
+        else:
+            queued = queued_message(obj)
+            if queued is not None:
+                events.append({
+                    "kind": "turn",
+                    "role": "user",
+                    "ts": ts,
+                    "native_turn_id": str(queued["source_uuid"] or obj.get("uuid") or f"u-{line_offset}"),
+                    "text": queued["text"],
                     "thinking": None,
                     "tools": [],
                     "merge": False,
