@@ -2538,8 +2538,10 @@ reports in its socket without touching the hot list or clock cadence). Design [a
 
 The same `start` command also starts the **side-channel veto seat** (`--mode veto --note-file F`, F naming one
 specification draft or remediation revision; refused without it): a frontier seat that rules only `pass` or `fail` on
-side channels, inferred or guessed state and brittle made-up algorithms (its page [ap:QBVKQP]; when a program uses it:
-Universal Brief Template [ap:CDRDBM] §7). Its seat is the `side_channel_veto` ladder (built in: Neon xhigh behind the H2
+side channels, inferred or guessed state, brittle made-up algorithms and a feature cut instead of supported on
+first-class facts; each `fail` names the feature it touches and the route that keeps it, or `no clean fit`, and the
+remediation revision keeps the feature (its page [ap:QBVKQP]; when a program uses it: Universal Brief Template
+[ap:CDRDBM] §7). Its seat is the `side_channel_veto` ladder (built in: Neon xhigh behind the H2
 start gate, then Opus 5.5 xhigh, never cheaper; exit 3 when neither is open), its birth row `ANALYST.veto`, and it writes
 no optimizer state.
 
