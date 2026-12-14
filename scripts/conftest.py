@@ -6,11 +6,16 @@ path where no host listens (a test that wants a host sets its own), and with the
 
 It also holds the parallel mode's two hooks (`run_tests.sh --parallel N`): each xdist worker gets its own TMPDIR, and
 the files and tests in EXCLUSIVE carry the `exclusive` marker, so they run alone after the parallel pass.
+
+No test may open the live engine store either: every test's store is its own (OC_ENGINE_DIR, below), and a SQLite
+connection to the account's live engine.sqlite3, by any path, URI or OC_ENGINE_DIR, is refused and fails its test.
 """
 import json
 import os
 from pathlib import Path
+import sys
 import tempfile
+import urllib.parse
 
 import pytest
 
@@ -83,9 +88,82 @@ EXCLUSIVE = {
 }
 
 
+# The live engine store guard (the 12-12 incident, [ap:JI5TJ6]: a test world opened the live store because
+# OC_ENGINE_DIR was unset). CPython raises the audit event "sqlite3.connect" for every SQLite connection a process
+# opens, so one audit hook sees Store.open(), Store.reader() and any ad-hoc connect alike, before SQLite touches the
+# file. A connection naming the live store is refused (LiveEngineStoreRefused) and recorded, and the test that made it
+# fails at teardown even when the code under test swallowed the refusal. The guard refuses; it never redirects a path.
+_LIVE_ENGINE_STORE: Path | None = None   # engine.store._canonical_live_path(), read once when pytest configures
+_LIVE_ENGINE_STORE_OPENS: list[tuple[str, str]] = []   # (the test, the refused path) until that test's teardown
+
+
+class LiveEngineStoreRefused(RuntimeError):
+    """A test process tried to open the live engine store."""
+
+
+def _sqlite_file(database) -> Path | None:
+    """The file a ``sqlite3.connect(database, …)`` names (a path, bytes, a path-like or a ``file:`` URI), resolved;
+    None for an in-memory or temporary database."""
+    if isinstance(database, os.PathLike):
+        database = os.fspath(database)
+    if isinstance(database, bytes):
+        database = os.fsdecode(database)
+    if not isinstance(database, str) or database in ("", ":memory:"):
+        return None
+    if database.startswith("file:"):
+        parts = urllib.parse.urlsplit(database)
+        database = urllib.parse.unquote(parts.path)
+        if database in ("", ":memory:") or "mode=memory" in parts.query:
+            return None
+    try:
+        return Path(database).expanduser().resolve()
+    except (OSError, RuntimeError, ValueError):
+        return Path(database).expanduser().absolute()
+
+
+# @beacon[
+#   id=oc-conftest@_refuse_live_engine_store,
+#   slice_labels=opc-stores,
+#   kind=ast,
+#   comment=The test session's audit hook on sqlite3.connect: a connection to the account's live engine.sqlite3 (the store module's canonical path, by any path, URI or OC_ENGINE_DIR) raises LiveEngineStoreRefused before SQLite opens it and is recorded, so _no_live_engine_store_open fails that test at teardown even if the refusal was swallowed. Refuses, never redirects.,
+# ]
+def _refuse_live_engine_store(event, args):
+    """The audit hook: refuse and record a connection to the live engine store; every other event passes."""
+    if event != "sqlite3.connect" or _LIVE_ENGINE_STORE is None:
+        return
+    target = _sqlite_file(args[0] if args else None)
+    if target != _LIVE_ENGINE_STORE:
+        return
+    test = os.environ.get("PYTEST_CURRENT_TEST", "outside any test (collection or a session hook)")
+    _LIVE_ENGINE_STORE_OPENS.append((test, str(target)))
+    raise LiveEngineStoreRefused(f"live_engine_store_refused_in_test: {target} is the live engine store; a test opens "
+                                 "only a store it created (the OC_ENGINE_DIR this conftest sets, or a private path)")
+
+
+def _install_live_engine_store_guard() -> None:
+    """Install the audit hook once per process (an audit hook cannot be removed), naming the live store as the store
+    module names it."""
+    global _LIVE_ENGINE_STORE
+    if _LIVE_ENGINE_STORE is None:
+        from engine.store import _canonical_live_path
+        _LIVE_ENGINE_STORE = _canonical_live_path()
+        sys.addaudithook(_refuse_live_engine_store)
+
+
+def _fail_on_live_engine_store_opens(before: int) -> None:
+    """Fail the current test if it recorded a refused open of the live engine store since ``before``; consumes them."""
+    refused = _LIVE_ENGINE_STORE_OPENS[before:]
+    del _LIVE_ENGINE_STORE_OPENS[before:]
+    if refused:
+        pytest.fail(f"{refused[0][0]} tried to open the live engine store {refused[0][1]} ({len(refused)} time(s)): "
+                    "a test opens only a store it created (OC_ENGINE_DIR or a private path)", pytrace=False)
+
+
 def pytest_configure(config):
     """Register the `exclusive` marker; give each xdist worker its own TMPDIR beneath the runner's private one, so a
-    fixed name under tempfile.gettempdir() (a lock, a staged file) is never shared between workers."""
+    fixed name under tempfile.gettempdir() (a lock, a staged file) is never shared between workers. Install the live
+    engine store guard."""
+    _install_live_engine_store_guard()
     config.addinivalue_line("markers", "exclusive: runs alone after the parallel pass of run_tests.sh --parallel N")
     config.addinivalue_line("markers", "slow: a long real-runtime proof, opt-in by its own environment switch; "
                                        "`-m 'not slow'` leaves it out")
@@ -205,6 +283,22 @@ def _private_engine_store(tmp_path, monkeypatch):
     for seats in opened.values():
         seats.store.close()
     opened.clear()
+
+
+@pytest.fixture(autouse=True)
+def _no_live_engine_store_open():
+    """A test that tried to open the live engine store fails, even if what it ran swallowed the refusal."""
+    before = len(_LIVE_ENGINE_STORE_OPENS)
+    yield
+    _fail_on_live_engine_store_opens(before)
+
+
+def pytest_sessionfinish(session, exitstatus):
+    """A refused open outside any test (collection, a session hook) fails the run as well."""
+    if _LIVE_ENGINE_STORE_OPENS:
+        sys.stderr.write(f"\nconftest: refused opens of the live engine store outside a test: "
+                         f"{_LIVE_ENGINE_STORE_OPENS}\n")
+        session.exitstatus = pytest.ExitCode.TESTS_FAILED
 
 
 @pytest.fixture(autouse=True)
