@@ -85,8 +85,11 @@ def test_verify_alive_gone_corrupt_and_not_known(tmp_path, monkeypatch, capsys):
     def write_reg(payload):
         reg.write_text(json.dumps(payload), encoding="utf-8")
 
-    # Alive -> exit 0
-    write_reg({"schema": "service-runtime/1", "service": "s", "pid": 6001, "start_ticks": 11111, "boot_id": "boot-v1"})
+    # Alive -> exit 0 (stray 'alive', 'ok', or 'process' keys in registration cannot leak or overwrite per P1.1.R6)
+    write_reg({
+        "schema": "service-runtime/1", "service": "s", "pid": 6001, "start_ticks": 11111, "boot_id": "boot-v1",
+        "alive": False, "ok": False, "process": "gone",
+    })
     rc = proc_witness.main(["verify", "--file", str(reg), "--json"])
     body = json.loads(capsys.readouterr().out)
     assert rc == 0 and body["ok"] is True and body["process"] == "alive" and "alive" not in body

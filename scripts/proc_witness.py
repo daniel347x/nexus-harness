@@ -158,7 +158,7 @@ def _verify(args) -> int:
         clean_data = {k: v for k, v in data.items() if k != "alive"}
         return _emit_verify(
             args.json,
-            {"ok": True, **clean_data, "process": "alive"},
+            {**clean_data, "ok": True, "process": "alive"},
             f"process alive: pid {data['pid']} start_ticks {data['start_ticks']}",
             0,
         )
