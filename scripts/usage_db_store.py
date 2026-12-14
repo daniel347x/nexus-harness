@@ -474,6 +474,12 @@ def attribution_kind_of(program_root) -> str:
     return "unattributed"
 
 
+# @beacon[
+#   id=usage-db-store@attribution_source_of,
+#   slice_labels=opc-usage-store,
+#   kind=ast,
+#   comment=Derive v6 session attribution_source from stamp_program first, then substring-matching the stored prose attribution string (e.g. 'inherited parent', 'birth-stamped').,
+# ]
 def attribution_source_of(stamp_program, attribution) -> str:
     """The v6 attribution source: a launch stamp first, then the stored evidence text's own words."""
     text = attribution or ""
@@ -548,6 +554,12 @@ def _budget_period_kind(kind, seconds, base="") -> str:
     return "unknown"
 
 
+# @beacon[
+#   id=usage-db-store@classify_quota_window,
+#   slice_labels=opc-usage-store,
+#   kind=ast,
+#   comment=Classify a quota_readings row into typed meter_kind/window_kind/parent_window/rollup_kind/window_scope_model/budget_period_kind from raw envelope fields plus string partitioning and 'balance:' prefix/seconds slicing on window text.,
+# ]
 def classify_quota_window(provider, window, raw) -> dict:
     """The one typed reading of a quota row's window id and raw envelope: meter, window kind, parent, rollup and the
     budget period it spends against. A balance is typed from its row_kind/balance envelope, never a string prefix."""

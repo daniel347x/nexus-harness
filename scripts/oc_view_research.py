@@ -115,9 +115,9 @@ class SensitivityUnreadableError(RuntimeError):
 
 # @beacon[
 #   id=oc-view-research@company_facing,
-#   slice_labels=opc-basic,opc-program-core,
+#   slice_labels=opc-basic,opc-program-core,opc-boom,opc-engage,
 #   kind=ast,
-#   comment=W6-Engine-Typed fail-closed company-facing owner: empty/None handles answer False without a store read, non-handle slugs are ignored, and every handle-shaped token is resolved by Room.program_sensitivity over durable program truth and its child inheritance; an unreadable store, unmigrated gate, ambiguous prefix or (under the default strict_program=True) any unresolved handle raises SensitivityUnreadableError, never a silent False, and only a distinct non-program target may opt out.,
+#   comment=Fail-closed company-facing owner: empty/None handles answer False without a store read, non-handle slugs are ignored, and every handle-shaped token is resolved by Room.program_sensitivity over durable program truth and its child inheritance; an unreadable store, unmigrated gate, ambiguous prefix or (under the default strict_program=True) any unresolved handle raises SensitivityUnreadableError, never a silent False, and only a distinct non-program target may opt out.,
 # ]
 def company_facing(*handles, room=None, strict_program: bool = True) -> bool:
     """Whether any handle names a company_restricted program; fail-closed over the typed truth (strict by default)."""
@@ -152,6 +152,12 @@ def no_chinese_requested(flag=False) -> bool:
     return bool(flag) or (os.environ.get(NO_CHINESE_ENV) or "").strip().lower() not in ("", "0", "false", "no", "off")
 
 
+# @beacon[
+#   id=oc-view-research@run_no_chinese,
+#   slice_labels=opc-boom,
+#   kind=ast,
+#   comment=Re-derive whether a boom run is under the no-Chinese policy: checks run['noChinese'], then company_facing(program, strict_program=True), then company_facing(target, strict_program=False) for a distinct non-program target.,
+# ]
 def run_no_chinese(run: dict) -> bool:
     """The owner's own reading: the run record's rule, its PROGRAM's strict rule, or a distinct non-program target's."""
     if bool(run.get("noChinese")):
@@ -167,9 +173,9 @@ def run_no_chinese(run: dict) -> bool:
 
 # @beacon[
 #   id=oc-view-research@research_agent_choice,
-#   slice_labels=opc-basic,
+#   slice_labels=opc-basic,opc-boom,
 #   kind=ast,
-#   comment=Resolve the gatherer from explicit or environment choices, the typed crunch_overlay:boom ladder and posture. Neon is allowed while the H2 start gate is open and skipped when closed. Standing accounts and questions share the choice; unreadable readings retain ladder order or the default.,
+#   comment=Resolve the gatherer from explicit or environment choices, the typed boom crunch overlay ladder and posture. Neon is allowed while the Neon start gate is open and skipped when closed. Standing accounts and questions share the choice; unreadable readings retain ladder order or the default.,
 # ]
 def research_agent_choice(value=None, *, no_chinese=False, tools=False) -> str:
     """Flag, environment, then the first open boom_gatherers rung; tools has the same ladder."""
@@ -180,7 +186,7 @@ def research_agent_choice(value=None, *, no_chinese=False, tools=False) -> str:
 #   id=oc-view-research@seat_choices,
 #   slice_labels=opc-boom,
 #   kind=ast,
-#   comment=Plan up to two seats from an explicit or environment rung zero, then the typed boom overlay, ordinary engine ladder or built-in default. Neon remains allowed for gatherer and answerer while the H2 gate is open, skipped when closed, and forbidden for finder. Walls and program rules skip rungs; DeepSeek pools go by room.,
+#   comment=Plan up to two seats from an explicit or environment rung zero, then the typed boom overlay, ordinary engine ladder or built-in default. Neon remains allowed for gatherer and answerer while the Neon start gate is open, skipped when closed, and forbidden for finder. Walls and program rules skip rungs; DeepSeek pools go by room.,
 # ]
 def seat_choices(role, value=None, *, no_chinese=False, reading=None) -> list[str]:
     """Up to two distinct seats, chosen once from measured walls, the H2 Neon start gate and the named ladder.

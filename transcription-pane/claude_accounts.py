@@ -229,9 +229,9 @@ def _alive(pid, witness):
 
 # @beacon[
 #   id=opc-pane@AccountSwitch,
-#   slice_labels=opc-pane,opc-claude-restart,
+#   slice_labels=opc-pane,opc-claude-restart,opc-provider-billing,opc-manager,
 #   kind=ast,
-#   comment=Project per-label sign-in health beside the default and actual running accounts. Private renewal is separate from synchronous default selection and durable full-restart switch and cancel receipts.,
+#   comment=Project per-label sign-in health beside the default and actual running accounts. Private in-RAM LoginRenewals is separate from synchronous default selection and durable full-restart switch and cancel receipts (persisting claude-account-switch.json and .control.json).,
 # ]
 class AccountSwitch:
     """Account reads and new-work selection, independent of renewal and durable full restarts."""
@@ -385,6 +385,12 @@ class AccountSwitch:
             return {'schemaVersion': SCHEMA_VERSION, 'backend': BACKEND, 'status': 'operation',
                     'operation': self._public_operation(record)}
 
+    # @beacon[
+    #   id=opc-pane@AccountSwitch.switch,
+    #   slice_labels=opc-pane,opc-manager,opc-provider-billing,opc-claude-restart,
+    #   kind=ast,
+    #   comment=Start or deduplicate a durable full-restart Claude account switch by browser operationId: validates label/enrollment, records managerUuid via _manager_uuid to resume the newest Manager, writes claude-account-switch.json and RestartControl .control.json, and spawns the detached restart helper recording (pid, procStart).,
+    # ]
     def switch(self, account, operation_id, reader=None):
         if not valid_label(account):
             raise AccountError(400, 'schema', 'the account label must be a short lowercase name')

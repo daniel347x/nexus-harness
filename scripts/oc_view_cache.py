@@ -174,7 +174,7 @@ DAN_ASKERS = frozenset({"manager", "fork", "unknown"})
 #   id=oc-view-cache@agent_asker,
 #   slice_labels=opc-boom,
 #   kind=ast,
-#   comment=Who is Dan for the boom ([ap:NO3P6I] §1.5): his Manager, its forks and a caller with no session (DAN_ASKERS), and every legacy unmarked question; any other asker kind is an agent's, returned as its kind and, when its program is known, whether it is this program's own, for the who-asked marks, the selector and the briefs; an entry's promptAuthor marker decides a prompt author's question, so Dan's claim wins.,
+#   comment=Classify whether a boom asker is Dan (his Manager, its forks, a caller with no session, or legacy unmarked questions) or an agent (returning kind and whether its program matches this program) for who-asked marks, selector and briefs; promptAuthor overrides so Dan's claim wins.,
 # ]
 def agent_asker(asker, *, prompt_author=None):
     """Who asked a stored question when it was an agent, not Dan (contract [ap:NO3P6I] §1.5): {"kind"} plus "own" (the
@@ -606,7 +606,7 @@ class Cache:
     #   id=oc-view-cache@Cache.questions,
     #   slice_labels=opc-boom,
     #   kind=ast,
-    #   comment=The Boom history read: every permanent question is loaded through the shared shape and checksum verifier, newest answered first with optional time and count selection. Missing files miss, corruption fails closed, legacy checksum-free records remain valid, and no account state is read or written; the W4-C migration owns backfill.,
+    #   comment=The Boom history read: every permanent question is loaded through the shared shape and checksum verifier, newest answered first with optional time and count selection. Missing files miss, corruption fails closed, legacy checksum-free records remain valid, and no account state is read or written.,
     # ]
     def questions(self, since=None, limit=None):
         """The program's slim records, newest answered first: only those answered at or after `since` (epoch
@@ -741,7 +741,7 @@ def full_owed(base, configuration, now=None):
 #   id=oc-view-cache@question_action,
 #   slice_labels=opc-boom,
 #   kind=ast,
-#   comment=The same-words decision for a question ([ap:NO3P6I] §1.8), pure: from its base (oc_view_run.question_base) within the hour of the stored answer, or of the last check that found the program's records unchanged, the stored answer (no run; UNCHANGED_LINE when that check said so); older, an update on it (kind delta: the owner checks the records without a model call and then shows the stored answer, builds the delta, or a full build on a trigger, question_full_reason); a near-repeat (the selector's base) an update on that answer; no base a full build, a swept answer to these words attached as related; --refresh a full build. Age alone never forces a full build.,
+#   comment=Pure same-words decision for a question: from its base (oc_view_run.question_base) within the hour of the stored answer or last unchanged-records check returns the stored answer (no run); older runs a delta check (stored answer, delta, or full on question_full_reason); a near-repeat updates the selector's base; no base or --refresh runs a full build. Age alone never forces a full build.,
 # ]
 def question_action(base, *, refresh=False, now=None):
     """How a question is answered from its base ([ap:NO3P6I] §1.8) → {"kind", "reason"}: kind None (the stored answer:
@@ -777,7 +777,7 @@ def question_action(base, *, refresh=False, now=None):
 #   id=oc-view-cache@question_full_reason,
 #   slice_labels=opc-boom,
 #   kind=ast,
-#   comment=Why a full build replaces a question's delta ([ap:NO3P6I] §1.8), or None when the delta runs: --refresh; a partial or failed base; three deltas in a row (MAX_DELTAS); a swept cut (no heavy entry or no fingerprints); a wider scope than the base answered (asked at a larger size than it; for a near-repeat the selector's base already means the same scope); the changes since its cut over the size's ceiling C. Age is never a reason.,
+#   comment=Why a full build replaces a question's delta, or None when the delta runs: --refresh, a partial or failed base, three deltas in a row (MAX_DELTAS), a swept cut without fingerprints, a wider size scope than the base answered, or changes over the size's ceiling C. Age is never a reason.,
 # ]
 def question_full_reason(base, *, refresh=False, numbers=None, changes_tokens=None):
     """Why a full build replaces the delta on this base entry (one line), or None. `numbers` is the run's tool_numbers;

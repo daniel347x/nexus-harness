@@ -192,7 +192,7 @@ def _public_turn(
 #   id=opc-v2@V2Reader,
 #   slice_labels=opc-v2,opc-v2-reader,
 #   kind=ast,
-#   comment=Sole serialized reader over v2.sqlite3 (one mode=ro connection guarded by one lock), bounded 20-conversation RAM LRU with generation-safe invalidation, C13/C15 commit-before-notify convergence (meta_only never absorbs sessions.rev changes and dirty turn reloads monotonically advance published rev with exact min_dirty_seq _rev_changes), reset_epoch convergence, Room.turns fallback (zero raw archive.sqlite3 SQL), and in-memory Room programs/managers/context/marks/turn-items snapshot refreshed via updater notify() or immediate mark writeback with zero reader polling threads.,
+#   comment=Sole serialized reader over v2.sqlite3 (one mode=ro connection guarded by one lock), bounded 20-conversation RAM LRU with generation-safe invalidation, commit-before-notify convergence (meta_only never absorbs sessions.rev changes and dirty turn reloads monotonically advance published rev with exact min_dirty_seq _rev_changes), reset_epoch convergence, Room.turns fallback (zero raw archive.sqlite3 SQL), and in-memory Room programs/managers/context/marks/turn-items snapshot (with get_programs merging Room and v2.sqlite3:sessions LIMIT 300) refreshed via updater notify() or immediate mark writeback with zero reader polling threads.,
 # ]
 class V2Reader:
     def __init__(
@@ -401,6 +401,12 @@ class V2Reader:
             size += wal.stat().st_size
         return {"session_count": s_cnt, "turn_count": t_cnt, "db_bytes": size}
 
+    # @beacon[
+    #   id=opc-v2@V2Reader.get_programs,
+    #   slice_labels=opc-v2,opc-v2-reader,opc-v2-programs,opc-programs,
+    #   kind=ast,
+    #   comment=Build the cached /api/v2/programs payload by merging the in-memory Room programs/sessions snapshot with up to 300 recent rows from v2.sqlite3:sessions (ORDER BY updated_at DESC LIMIT 300), attaching marks snapshot, tag definitions and _room_caps.,
+    # ]
     def get_programs(self) -> dict[str, Any]:
         """Return programs list + per-program sessions + recent/freestanding sessions + marks directly from RAM snapshot."""
         with self._cache_lock:
@@ -900,6 +906,12 @@ class V2Reader:
         meta = self._overlay_live_meta(sid, entry["meta"])
         return {"ok": True, "session": meta, "context": meta.get("context"), "rev": entry["rev"], "turn_count": len(entry["turns"]), "source": entry["source"]}
 
+    # @beacon[
+    #   id=opc-v2@V2Reader.get_turns,
+    #   slice_labels=opc-v2,opc-v2-reader,opc-v2-conversation,
+    #   kind=ast,
+    #   comment=Serve /api/v2/sessions/<id>/turns from the 20-conversation RAM LRU (loading v2.sqlite3 or falling back to Room.turns), honoring after_seq, rev, reset_epoch and an optional up-to-15 s long-poll wait on self._cond.,
+    # ]
     def get_turns(
         self,
         raw_id: str,
@@ -1130,7 +1142,7 @@ class V2Reader:
     #   id=opc-v2@V2Reader.get_rounds,
     #   slice_labels=opc-v2,opc-v2-reader,opc-v2-rounds,
     #   kind=ast,
-    #   comment=Unified V2 Rounds and Starred projection: both scopes serialize through _public_turn for the core-owned item_key; scope='all' lists Room starred, noted, and tagged turns with cleared-star metadata retention and Desk source stamps; scope='conversation' joins LRU turns with fresh Room session marks (no stale RAM resurrection), enforces D1 Manager-only read/unread eligibility, and annotates Desk-stamped turns.,
+    #   comment=Unified V2 Rounds and Starred projection: both scopes serialize through _public_turn for the core-owned item_key; scope='all' lists Room starred, noted, and tagged turns with cleared-star metadata retention and Desk source stamps; scope='conversation' joins LRU turns with fresh Room session marks (no stale RAM resurrection), enforces Manager-only read/unread eligibility, and annotates Desk-stamped turns.,
     # ]
     def get_rounds(
         self,

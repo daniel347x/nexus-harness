@@ -792,9 +792,9 @@ def registry_pointer(interface) -> str:
 
 # @beacon[
 #   id=oc-view@program_records,
-#   slice_labels=opc-basic,
+#   slice_labels=opc-basic,opc-addressing,opc-boom,
 #   kind=ast,
-#   comment=The one records pointer line from a program root note (Program Interface §3): SkyView · newest registry row's Briefs (Room's complete tenure history when the caller passes the already-resolved interface) · the live StageConfiguration from Room's stage_config_handle (the historical seed kept distinct) · a quick root's job and quick_state from Room policy · seal, then the additive migrated-bookkeeping projections `history ‹dock›` and `report ‹ap›` when supplied; any structural surprise is records: unknown, never a guess.,
+#   comment=Build the one records pointer line from a program root note and optional Room policy_data: SkyView, newest registry row's Briefs (from caller-supplied Room tenures or the root note's program_interface.sessions mirror), live StageConfiguration from Room's stage_config_handle (historical seed_sc kept distinct), quick root's job from Room policy while scraping quick_state from the root note's quick_state/policy YAML (silently swallowing Room.policy errors to policy_data=None), seal, and optional history/report projections; structural errors return records: unknown.,
 # ]
 def program_records(note: str, interface: dict | None = None, *, program: str | None = None,
                     policy_data: dict | None = None,
@@ -887,7 +887,7 @@ def record_for(records: dict[str, str], handle: str) -> str:
 
 # @beacon[
 #   id=oc-view@all_room_tenures,
-#   slice_labels=opc-basic,opc-room-api,
+#   slice_labels=opc-basic,opc-room-api,opc-addressing,
 #   kind=ast,
 #   comment=Read every seats_tenures row of one program's Conductor line from Room, following next_cursor past Room's default 20-row page, and project each tenure into the registry-row shape the records line and view renderers read; Room's newest-first pages come back oldest number first, and an unbound reservation keeps no execution binding.,
 # ]
@@ -1183,9 +1183,9 @@ def recent_lines(sid: str, n: int, width: int, purpose: bool = False) -> tuple[l
 # @beacon[
 #   id=auto-beacon@load_program-f5h2,
 #   role=load_program,
-#   slice_labels=opc-basic,
+#   slice_labels=opc-basic,opc-addressing,
 #   kind=ast,
-#   comment=Read one program's registry and state/pointers without a modal push: Room.tenures supplies the complete Conductor registry (every cursor page), and an unreadable Room is a visible no-rows line, never a silent gap; the seal shows its state (oc_seal_status.sealed_now: index, else the pointer's note), never the pointer's presence; quick roots show every policy.maps entry with legacy scalar policy.map fallback; a cut-over program shows the SQLite baton (version, history Dock, next step, open in-flight count, newest tenure Report) instead of the ⚙️ ConductorState mirror, degrading to the mirror when unmigrated or without a store.,
+#   comment=Read one program's registry and state/pointers without a modal push: Room.tenures supplies the complete Conductor registry (every cursor page), and an unreadable Room is a visible no-rows line, never a silent gap; the seal shows its state (oc_seal_status.sealed_now: index, else the pointer's note), never the pointer's presence; quick roots show every policy.maps entry with legacy scalar policy.map fallback; a cut-over program shows the SQLite baton (version, history Dock, next step, open in-flight count, newest tenure Report) instead of the ConductorState mirror, degrading to the mirror when unmigrated or without a store.,
 # ]
 async def load_program(wf: Workflowy, program: str, compact: bool = False, pointers: bool = True) -> dict[str, Any]:
     """Registry + state for one root, including all quick Project Maps (+ compact pointers). Never pushes the modal."""

@@ -162,7 +162,7 @@ def _standing(config: Path) -> list[dict[str, Any]]:
 #   id=opc-pane@build_metadata,
 #   slice_labels=opc-app-surface,opc-pane,opc-marks,opc-programs,
 #   kind=ast,
-#   comment=Assemble the commit-pinned App metadata v1 payload from all twelve owning descriptor families; read and validate all six backing configuration files fail-closed with source-specific errors, and export only declarative JSON.,
+#   comment=Assemble the commit-pinned App metadata v1 payload from all twelve owning descriptor families; read and validate all six backing configuration files fail-closed with source-specific errors, and export only declarative JSON (note: stamp_rows.role_colors and tool_diff currently have zero browser consumers, and _STORAGE_FAMILIES omits pane_claude_launch_v1 while phone OC prefix differs from declared pane_m_v1:manager:opencode:).,
 # ]
 def build_metadata(*, config_dir: Path | None = None, commit: str | None = None) -> dict[str, Any]:
     """Build all twelve families from their authorities; any unavailable source fails the whole payload."""

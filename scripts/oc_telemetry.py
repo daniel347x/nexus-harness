@@ -2367,6 +2367,12 @@ REVIEW = "flag"   # a boundary resting on a heuristic or the finalization gray z
 NOTE = "note"     # a fact worth knowing about the segment; never changes a boundary
 
 
+# @beacon[
+#   id=oc-telemetry@segment_bounds,
+#   slice_labels=opc-usage-store,
+#   kind=ast,
+#   comment=Split session steps into (start, end) job segments at step 0 and every later user turn whose text matches FOLLOWUP_RX.,
+# ]
 def segment_bounds(steps: list[dict]) -> list[tuple[int, int]]:
     """[(start, end)) positions of job segments: the first prompt and each follow-up job's message (none before the
     first stored message: a session just created has no job yet)."""

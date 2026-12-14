@@ -388,9 +388,9 @@ def _valid_segments(segments, length):
 
 # @beacon[
 #   id=opc-history@classify_turn_metadata,
-#   slice_labels=opc-history,opc-stores,
+#   slice_labels=opc-history,opc-stores,opc-memory,
 #   kind=ast,
-#   comment=The one turn classifier behind a body's author_kind and its offset-addressed segments: assistant turns are assistant; a user turn's L1 verdict (classify_turn, reused, never copied) maps onto the closed TURN_AUTHOR_KINDS and exact character ranges of its said relayed pasted unsure reply-prefix and reply-user parts, so memory slices prose instead of re-deriving it and no prose is duplicated. A relayed turn's range starts past its sender label and must slice back to the verdict text; an App Reply section takes its item_key from the paired L1 ReplySection in source order, never from the section string itself.,
+#   comment=The one turn classifier behind a V4 body's author_kind and offset-addressed session_turns segments: assistant turns are assistant; user turns delegate to memory.l1_history.classify_turn and map onto closed TURN_AUTHOR_KINDS and exact character ranges of said/relayed/pasted/unsure/reply-prefix/reply-user parts without duplicating prose.,
 # ]
 def classify_turn_metadata(turn, prev_assistant_text=''):
     """``(author_kind, segments)`` for one reduced turn; segments are ordered ranges into ``turn['text']``."""

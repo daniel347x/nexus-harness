@@ -193,7 +193,7 @@ class MarkBridgeError(Exception):
 #   id=opc-v2@agy_row_uuid,
 #   slice_labels=opc-v2,opc-v2-reader,opc-marks,
 #   kind=ast,
-#   comment=Computes V1's exact deterministic Antigravity/Neon stored-row UUIDv5 from (host_sid, native_brain_id, step_index) matching scripts/claude_headless/agy_reads.py:766 with zero host.sqlite3 or rows.sqlite3 reads.,
+#   comment=Computes V1's exact deterministic Antigravity/Neon stored-row UUIDv5 from (host_sid, native_brain_id, step_index) matching scripts/claude_headless/agy_reads.py:766 with zero host.sqlite3 reads.,
 # ]
 def agy_row_uuid(host_sid: str, native_brain_id: str, step_index: int) -> str | None:
     """Return V1's exact Antigravity stored row UUIDv5 for (agy-<host>, brain_uuid, step_index)."""
@@ -853,7 +853,7 @@ def read_room_turns(
 #   id=opc-v2@read_recent_managers,
 #   slice_labels=opc-v2,opc-v2-reader,opc-marks,
 #   kind=ast,
-#   comment=Reads legitimate recent Managers strictly through Room.tenures("primary"), Room.sessions(kind="manager"), and Room.marks(kind="name") via engine.store.default_path(); only the open root tenure (sub_ordinal == "") is primary, session-backed sub-sessions retain their own tenure fields without replacing root fields, conversation-less sub-sessions are skipped, and Room generation, manager_session, display, context, account, resumable, and can_receive_now fields are forwarded. Closes owned Room in finally for 0 idle FDs.,
+#   comment=Reads legitimate recent Managers strictly through Room.tenures("primary"), Room.sessions(kind="manager"), and Room.marks(kind="name") via engine.store.default_path(); only the open root tenure (sub_ordinal == "") is primary, session-backed sub-sessions retain their own tenure fields without replacing root fields, conversation-less sub-sessions are skipped, and Room generation, manager_session, display, context, account, resumable, and can_receive_now fields are forwarded. Swallows Room errors into available=False and closes owned Room in finally for 0 idle FDs.,
 # ]
 def read_recent_managers(
     engine_db_path: Path | str | None | Any = USE_DEFAULT_ENGINE_DB,
@@ -1323,7 +1323,7 @@ def _normalize_program_handle(raw: str) -> str:
 #   id=opc-v2@read_program_card,
 #   slice_labels=opc-v2,opc-v2-reader,opc-programs,opc-cards-reports,
 #   kind=ast,
-#   comment=On-demand fail-closed Room.card(program) reader for Stage B hover/touch program cards: short-circuits without touching the engine store when Room.card capability is absent, auto-lights once Train 4 publishes Room.card, returns available=false on any Room failure (never 500), and closes Room immediately in finally for 0 idle engine store FDs.,
+#   comment=On-demand fail-closed Room.card(program) reader for hover/touch program cards: short-circuits without touching the engine store when Room.card capability is absent, returns available=false on any Room failure (never 500), and closes Room immediately in finally for 0 idle engine store FDs.,
 # ]
 def read_program_card(
     engine_db_path: Path | str | None | Any,
@@ -1436,7 +1436,7 @@ def read_program_card(
 #   id=opc-v2@read_reports,
 #   slice_labels=opc-v2,opc-v2-reader,opc-programs,opc-cards-reports,
 #   kind=ast,
-#   comment=THE ONE universal HTML-reports interface over Room.reports(home_program, program, state, limit) with item.links: short-circuits fail-closed without touching the engine store when Room.reports capability is absent, auto-lights once Train 4 publishes Room.reports, returns available=false with items=[] on any Room failure (never 500), and closes Room immediately in finally for 0 idle engine store FDs.,
+#   comment=THE ONE universal HTML-reports interface over Room.reports(home_program, program, state, limit) with item.links: short-circuits fail-closed without touching the engine store when Room.reports capability is absent, returns available=false with items=[] on any Room failure (never 500), and closes Room immediately in finally for 0 idle engine store FDs.,
 # ]
 def read_reports(
     engine_db_path: Path | str | None | Any,

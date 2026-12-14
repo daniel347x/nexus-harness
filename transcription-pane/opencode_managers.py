@@ -109,7 +109,7 @@ def message_row_refs(message):
 
 # @beacon[
 #   id=opc-pane@OpenCodeManagers,
-#   slice_labels=opc-pane,opc-app-surface,
+#   slice_labels=opc-pane,opc-app-surface,opc-manager,
 #   kind=ast,
 #   comment=Own durable OpenCode Manager intents with registry-stamped Manager births actual root-agent authority server-clock ids and one create send or control POST followed by exact read-only reconciliation across pane restarts. The journal's additive migration promotes manager_ordinal manager_sub_ordinal intent_kind and target_session_id as indexed typed columns, backfilling existing JSON rows in one transaction without touching their bytes. Browser responses carry no process lifecycle or credentials.,
 # ]

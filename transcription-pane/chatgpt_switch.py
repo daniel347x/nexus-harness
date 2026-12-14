@@ -33,7 +33,7 @@ def _activate(credential_id):
 
 # @beacon[
 #   id=opc-pane@ChatGptSwitch,
-#   slice_labels=opc-pane,
+#   slice_labels=opc-pane,opc-provider-billing,
 #   kind=ast,
 #   comment=Journals immutable GPT switch intents with shared readiness and verified switch-back. GET status adds passive login evidence from the same public inventory and registry binding; it never gates Switch. Lost replies read receipts without replay.,
 # ]

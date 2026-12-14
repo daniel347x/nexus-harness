@@ -574,6 +574,12 @@ def _row(data):
     return SimpleNamespace(**{k: data.get(k) for k in ("handle", "title", "card", "lead", "number")}, entry=entry)
 
 
+# @beacon[
+#   id=oc-view-run@spawn_owner,
+#   slice_labels=opc-boom,
+#   kind=ast,
+#   comment=Spawn the detached Python Boom run owner (`oc.sh view_run --program ... --run ...`) in a new session with devnull stdio so callers never hold its pipes open, returning (pid, process_start).,
+# ]
 def spawn_owner(cache, run, *, popen=None):
     """Do not leave an App communicate() caller holding this owner's pipes open."""
     from oc_view_cache import SCRATCH
@@ -714,7 +720,7 @@ def _has_recoverable_publish(cache, key, configuration, *, no_chinese=False, ref
 #   id=oc-view-run@request,
 #   slice_labels=opc-basic,opc-boom,
 #   kind=ast,
-#   comment=Claims or joins one run in Boom's SQLite authority: durable operation_id dedup (a cached hit binds its operation_id to the existing run through record_operation), the one compatible active run joined (refresh upgrades it to a full rebuild), a cooldown only an explicit refresh bypasses, an unpublished completed generation detected before the no-op return and resumed by claim_run as recover_publish, and a new launching run whose account exists in the same transaction. The gatherer, the no-Chinese rule, the tool size and the earlier-answer base ride on the run's non-controlling detail; a question asked again goes by question_action on its base, and --keep-under/joiner provenance merge on join. The owner witness attaches typed through Boom.attach_owner (replace_dead only on a recover_publish claim). No JSON receipt is written.,
+#   comment=Claims or joins one run in Boom's SQLite authority: durable operation_id dedup (a cached hit binds its operation_id to the existing run through record_operation), the one compatible active run joined (refresh upgrades it to a full rebuild; join merges keepUnder/joined/humanJoined but not noChinese), a cooldown only an explicit refresh bypasses, an unpublished completed generation detected before the no-op return and resumed by claim_run as recover_publish, and a new launching run whose account exists in the same transaction. Caller identity (_caller_now) reads only Claude/OpenCode env vars (omitting AGY_CONTEXT_EXECUTION_ID, so Neon askers record as Dan). The owner witness attaches typed through Boom.attach_owner (replace_dead only on a recover_publish claim). No JSON receipt is written.,
 # ]
 def request(cache, *, key, configuration, row, hint=None, mode="summary", refresh=False, probe=None,
             json_mode=False, now=None, start=None, check_unknown=False, research_agent=None, thread=None,
@@ -1062,7 +1068,7 @@ def _selection(thread) -> set:
 #   id=oc-view-run@question_base,
 #   slice_labels=opc-boom,
 #   kind=ast,
-#   comment=The earlier answer a question builds on ([ap:NO3P6I] §1.8), read in the foreground without a model call: the same words, the stored answer under its own key, else the newest tool answer to exactly these words whose attached earlier questions are all still attached now (so a bare "tell me more about that" never builds on another thread's answer), else a swept answer's slim record (attached as related to the full build); a near-repeat, the selector's base (thread["base"]) when its entry is usable. question_action decides from it.,
+#   comment=The earlier answer a question builds on, read in the foreground without a model call: the same words, the stored answer under its own key, else the newest tool answer to exactly these words whose attached earlier questions are all still attached now (so a bare "tell me more about that" never builds on another thread's answer), else a swept answer's slim record (attached as related to the full build); a near-repeat, the selector's base (thread["base"]) when its entry is usable. question_action decides from it.,
 # ]
 def question_base(cache, key, hint, thread, *, entries=None) -> dict | None:
     """{"key", "sameWords", "usable", "at", "when", "checkedAt", "recordId", "question", "partial", "swept"} or None.
@@ -1552,7 +1558,7 @@ async def _verified(wf, handle, record, folder) -> bool:
 #   id=oc-view-run@keep_answer,
 #   slice_labels=opc-boom,
 #   kind=ast,
-#   comment=The answer node writer ([ap:NO3P6I] §1.3): under each parent, one `🧾 Answer · ‹run› · ‹first words›` node of record_kind qa per (parent, run): its note the header, the question verbatim and after `---` the stored answer byte for byte; an existing node (the slim record's nodes) is verified, never duplicated; each new node recorded in the record at once; verified by an exact note read; a failure is one ⚠️ line, never a failed answer. Called by the detached owner at publication and by the command for a stored answer (--keep-under, --answer RUN).,
+#   comment=The answer node writer: under each parent, writes one Answer node of record_kind qa per (parent, run) with header, verbatim question and stored answer; an existing node is verified and never duplicated, each new node is recorded and verified by an exact note read, and failures emit a warning line without failing the answer. Called by the detached owner at publication and by --keep-under / --answer RUN.,
 # ]
 async def keep_answer(cache, record_id, parents, *, wf, folder=None) -> list[dict]:
     """Write or verify the answer node of slim record `record_id` under each of `parents` → one row per parent
@@ -3263,6 +3269,12 @@ async def measure(run_id, *, root=None, wf=None, now=None) -> tuple[int, list[st
     return 0, lines
 
 
+# @beacon[
+#   id=oc-view-run@publish_only,
+#   slice_labels=opc-boom,
+#   kind=ast,
+#   comment=Detached publication-recovery entry (`oc.sh view_run --publish-only --run ID`): attaches owner witness via Boom.attach_owner(replace_dead=True), verifies the retained draft.json SHA-256 (failing with generation_blob_missing if absent/corrupt), writes permanent question/body/cut blobs, and commits Boom.publish_account without rerunning gatherer or writer.,
+# ]
 def publish_only(run_id, *, root=None, scratch=None) -> int:
     """`view_run --publish-only --run ID`: publish one retained generation, never calling a writer or gatherer."""
     import sys

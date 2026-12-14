@@ -560,6 +560,12 @@ def body_items(backend, body):
 
 # ------------------------------------------------------------------------------------------------ kinds and legs
 
+# @beacon[
+#   id=usage-db-turns@wording_kind,
+#   slice_labels=opc-usage-store,
+#   kind=ast,
+#   comment=Fallback prose regex classifier for unstamped pre-cutover turns: first-turn launch, NOTICE_RX, LABEL_RX (with RELAY_TAIL check), DAN_QUESTION, QUESTION_FROM, FOLLOWUP_RX, RECOVERY_RX/RESTART_RX/QUOTA_RX, then manager==True defaulting to ('human','dan','human') last, else unknown.,
+# ]
 def wording_kind(text, *, first, manager):
     """(kind, sender, sender_kind) from today's wording, for a send that carries no stamp."""
     text = text or ""
@@ -623,6 +629,12 @@ def launch_stamp(source, warnings=None):
     return stamp
 
 
+# @beacon[
+#   id=usage-db-turns@build_facts,
+#   slice_labels=opc-usage-store,
+#   kind=ast,
+#   comment=Build turn, call and leg rows for one session via the 9-step attribution ladder (host receipt mail_id -> send stamp -> host receipt stamp_row -> recovery_id -> runtime notice -> post-cutover structural launch/manager/unknown gated on cutover_flipped_at -> pre-cutover wording_kind prose fallback) plus segment_bounds FOLLOWUP_RX leg splits.,
+# ]
 def build_facts(items, *, session, receipts=None, manager=False, launch=None, source="live", cutover_flipped_at=None):
     """The rows of one session from its parsed items. `session` is the dict oc_telemetry.own_steps reads (sid,
     record, created, kind, forked_from); `receipts` maps a Claude input id to its host receipt facts. `source` is the
@@ -815,7 +827,7 @@ def opencode_facts(sid, info, messages, *, source="live", cutover_flipped_at=Non
 #   id=usage-db-turns@host_receipts,
 #   slice_labels=opc-basic,opc-usage-store,
 #   kind=ast,
-#   comment=Reads Claude host.sqlite3 receipts read-only (mode=ro, 30s) through W6-Host-Store's promoted columns — mail_id, mail_kind, mail_origin, author_kind, stamp_row, recovery_id — with no SQL JSON path; a legacy nested send stamp in the body is parsed whole when it is the only place one lives.,
+#   comment=Reads Claude host.sqlite3 receipts read-only (mode=ro, 30s) for promoted columns (mail_id, mail_kind, mail_origin, author_kind, stamp_row, recovery_id) with no SQL JSON path; runs Python json.loads(body) on every non-empty body column to extract any legacy nested send stamp.,
 # ]
 def host_receipts(host_db, natives):
     """{native uuid: {input id: receipt facts}} from the host database, read-only; only the facts the turns read."""

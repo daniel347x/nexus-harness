@@ -2653,6 +2653,12 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
     if (op.operation === 'interrupt' && status === 'replied') op.repliedAt=op.repliedAt || Date.now();
     saveControl(op);
   }
+  // @beacon[
+  //   id=opc-pane@pollControls,
+  //   slice_labels=opc-pane,opc-manager,
+  //   kind=ast,
+  //   comment=Poll /api/claude/control-receipt for unsettled Claude controls journaled via saveControl/restoreControls (pane_claude_control_v1) and run pollOcControls for OpenCode controls, updating tune and interrupt UI on settlement.,
+  // ]
   async function pollControls() {
     for (const op of state.controls.values()) {
       if (op.settled || op.refused || state.controlBusy.has(op.requestId) || Date.now() < (op.nextPoll || 0)) continue;

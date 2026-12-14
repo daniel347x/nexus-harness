@@ -1091,7 +1091,7 @@ def _with_annual_meter(monthly: dict, binding: dict, rows: list[dict], now: floa
 
 # @beacon[
 #   id=oc-usage@account_usage,
-#   slice_labels=opc-basic,opc-claude-seats,
+#   slice_labels=opc-basic,opc-claude-seats,opc-provider-billing,
 #   kind=ast,
 #   comment=Read one named or selected Claude account through the existing stored meter with the supplied transport. Match annual fallback evidence exactly and retain monthly history and sign-in state. Preserve a null legacy frame line when the shared host read fails.,
 # ]
@@ -1171,7 +1171,7 @@ def account_usage(label: str | None, fetch: Fetch = http_json, now: float | None
 
 # @beacon[
 #   id=oc-usage@trigger_claude_renewal,
-#   slice_labels=opc-basic,opc-claude-seats,
+#   slice_labels=opc-basic,opc-claude-seats,opc-provider-billing,
 #   kind=ast,
 #   comment=Start the existing detached native refresh for a due monthly login, never for an annual fallback. Per-identity claims and provider backoff remain; no model turn, selection or output of private native diagnostics.,
 # ]

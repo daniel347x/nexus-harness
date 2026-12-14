@@ -921,7 +921,7 @@ _UNSET = object()
 
 # @beacon[
 #   id=oc-claude-view@conversation,
-#   slice_labels=opc-basic,opc-claude-seats,opc-history,opc-room-api,opc-data-questions,
+#   slice_labels=opc-basic,opc-claude-seats,opc-history,opc-room-api,opc-data-questions,opc-addressing,
 #   kind=ast,
 #   comment=The sole non-recursive complete-copy backend beneath Room.turns and specialized rich readers across all three runtimes. Preserve live-first native detail, verified History and original copies, snapshot prefilters, transient worker validation, ordered accounting and lazy Neon tool hydration; never call Room from this router.,
 # ]

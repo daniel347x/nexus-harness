@@ -125,7 +125,7 @@ class Verdict:
 #   id=opc-memory@classify_turn,
 #   slice_labels=opc-memory,
 #   kind=ast,
-#   comment=Classifies declared origins and senders before mixed Reply flows; plain words survive before between and after Reply sections, only actual Reply prefixes become L3 context, and each Reply contributes its User says text and named source without upgrading generated summaries to Dan's words.,
+#   comment=First-match regex cascade for user-turn authorship: drops non-user roles, synthetic/task-notification/relay/interrupt origins, non-Dan LABEL_HEAD, LABEL_TAIL from-stamps, and SCRIPTED_HEADS; splits Dan relays and mixed Reply sections (Reply prefixes -> L3 context, User says -> L1); any unmatched user turn defaults to Verdict('dan', 'default', text).,
 # ]
 def classify_turn(turn: dict, prev_assistant_text: str = "") -> Verdict:
     """First matching rule wins, including known diagnostic reports; prior assistant text is context only."""
@@ -362,7 +362,7 @@ def excluded_source(session: dict) -> bool:
 #   id=opc-memory@history_rows,
 #   slice_labels=opc-memory,
 #   kind=ast,
-#   comment=History's Manager rows through one read-only pass and one connection: canonical lowercase s.role = 'manager' on the v3 archive (no live-spelling workaround), and when bodies are read, each archive_version >= 4 row also carries its persisted session_turns authorship keyed by seq, so the caller never reclassifies it.,
+#   comment=Read History Manager rows in one read-only connection over the schema-v3 archive (canonical lowercase s.role = 'manager', 4-try lock retry); when bodies=True, rows at archive_version >= 4 carry persisted session_turns authorship keyed by seq so callers slice instead of reclassifying.,
 # ]
 def history_rows(*, after: int = 0, archive_path=None, bodies: bool = True) -> list[dict]:
     """One read-only pass; close History before decompression, filtering or index writes."""

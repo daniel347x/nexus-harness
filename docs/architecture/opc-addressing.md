@@ -1,7 +1,7 @@
 # Addressing, 3-backend holder liveness, and launcher paths
 
-**Status:** Current architecture (promoted from `docs/architecture/opc-addressing-after.md` on final Unit U06 behavioral leg `U06-L3`; contract `UnitSpec · U06 addresses, never instances · rev 4 · LOCKED`, `[ap:C7MJ6Y]`, cleared by Takeoff Tower `[ap:Q6SMR7]` and Landing Tower `[ap:5LCTIQ]`).
-**Beacon tag:** `opc-addressing` (with `opc-engine`, `opc-engage`, `opc-program-core`, `opc-seat-lifecycle`, `opc-desk-delivery`, `opc-runtime-code`, `opc-room-api`, `opc-mail`).
+**Status:** Current architecture at commit `28dab6a91` (originally promoted from `docs/architecture/opc-addressing-after.md` on `U06-L3`, then reconciled to W2-B/W2-C Mail, W6-Engine-Typed `Room.policy`/`Room.program_sensitivity`, disk-backed `adapters/agy_transcript.py`, `ResolveStatus.LANDED`, and CLI engagement/view readers).
+**Beacon tags:** `opc-addressing` and `opc-engage` (§6, CLI program engagement & named CLI view readers — separate from the Manager App View controller in [opc-view.md](opc-view.md)), with `opc-engine`, `opc-program-core`, `opc-seat-lifecycle`, `opc-desk-delivery`, `opc-runtime-code`, `opc-room-api`, `opc-mail`, and `opc-boom` ([diagram](opc-boom.md)).
 **Explicit seam (outside U06, never duplicated):** deferred sends as durable rows, obligation carryover across seal/handover (Case 2 `FYTPUR → X0TAAY`), fenced late rulings/deploy versions, and Docket's 3-runtime coverage belong to Docket (`[ap:T10QLX]`, `[ap:3X5TLR]`). Docket calls this engine's unified resolver and Meta liveness layer; no third resolver exists.
 
 ---
@@ -36,10 +36,7 @@ a deliverable or resumable holder, not a running process: a closed Conductor rem
 `NOT_LIVE`, no target session and its own ended provenance, never an older holder.
 Missing lifecycle or silent source evidence is `UNKNOWN`, not idle or live.
 Fresh socket absence is answer-only `ended` with `fresh_socket_gone`, never closed.
-For sockets, the current resolver returns `LIVE` for the newest known lifecycle state
-other than `ended`, including `closed` or a session whose turn is `done`. It does not
-treat a landed Result or a done phase as a separate routing disposition. `LIVE` target
-selection is not proof that a runtime Send gate will admit the message.
+For sockets, `engine.seats.address._resolve_socket` (`scripts/engine/seats/address.py:558-655`) now distinguishes landed legs: an open leg stays `LIVE` and resumable, while a landed leg redirects an owned socket to its program's open Conductor or returns `ResolveStatus.LANDED` (`session=None`, `:58, :647`) for a standalone/no-redirect socket and is never woken. `LIVE` target selection is not proof that a runtime Send gate will admit the message.
 
 ```mermaid
 flowchart TD
@@ -179,18 +176,10 @@ the strictly indexed `sessions`, `tenures` and `changes` verbs reject it with
 accept larger explicit limits with cursors; CLI readers drain every cursor page
 and preserve all page envelopes so degraded coverage or `incomplete` floors are
 never masked. `Room.changes` follows event IDs with default 100 and a retention
-`reset` flag. Turns use only the existing three-runtime
-`oc_claude_view.conversation` router in one direction (`Room.turns -> conversation`,
-never recursive); unreadable copies produce `copy_unavailable`, not an empty
-transcript, and full bodies require `--body`. Lossless complete-copy readers
-(`oc_view.history`, `oc_view_reports.report_messages`, `oc_view_story._native_messages`,
-`oc_view_answer.read_conversation`, `oc_view_now.newest_messages`, `oc_peek.run`,
-`oc_search.messages`/`claude_rows`), `Rooms.reading`,
-`oc_managers.read_standing` (W1-C single `Seats.health` evaluator), `oc_posture`'s
-H2.6 Neon quota meter, `oc_launch.earlier_conductor`'s `5c6a11a8` no-input-death
-predicates, and specialized maintenance owners (`oc_seal_status.sealed_now`,
-`oc_pause`, `oc_registry`, `oc_unbog`, `oc_uncaptured`, plus untouched legacy
-shims `oc_inbox_agent` / `oc_allocator_agent`) keep their existing owners.
+`reset` flag. Turns use only the existing three-runtime `oc_claude_view.conversation` router in one direction (`Room.turns -> conversation`, never recursive); unreadable copies produce `copy_unavailable`, not an empty transcript, and full bodies require `--body`. Note two cross-layer reverse imports inside `scripts/engine/room.py`: `Room.turns` delegates to `oc_claude_view.conversation`, and `_read_permanent_questions` (`room.py:538`) dynamically imports `oc_view_cache.ROOT` to read `questions/*.json` directly from disk. Lossless complete-copy readers (`oc_view.history`, `oc_view_reports.report_messages`, `oc_view_story._native_messages`, `oc_view_now.newest_messages`, `oc_peek.run`, `oc_search.messages`/`claude_rows`) keep their existing owners; note two distinctions often misgrouped here:
+- `oc_view_answer.read_conversation` (`oc_view_answer.py:494-506`) is its own three-branch prefix dispatcher (`is_agy_handle -> oc_claude_view.agy_messages`, `is_claude_handle -> oc_claude_view.messages`, else `oc_client.oc_messages`) that **bypasses `oc_claude_view.conversation`** and therefore has no History/full-original fallback (Neon errors become `AnswerError("unavailable: ...")`).
+- `oc_engage.Rooms.reading` (`oc_engage.py:223-251`) is **not** a conversation reader: it measures context room (indexed `Room.session(sid)` for Claude/Neon; `oc_client.oc_recent_messages` for OpenCode).
+`oc_managers.read_standing` (W1-C single `Seats.health` evaluator), `oc_posture`'s H2.6 Neon quota meter, `oc_launch.earlier_conductor`'s `5c6a11a8` no-input-death predicates, and specialized maintenance owners (`oc_seal_status.sealed_now`, `oc_pause`, `oc_registry`, `oc_unbog`, `oc_uncaptured`, plus untouched legacy shims `oc_inbox_agent` / `oc_allocator_agent`) keep their existing owners.
 The existing `oc.sh` auto-dispatch discovers `oc_room.py`; no launcher change is needed.
 K1's `operator_force_closed` card latch reads `ended` / `force_closed`, never a
 resumable holder until explicit operator reopen clears it. Manager App (`transcription-pane`)
@@ -201,7 +190,7 @@ branch commits are not live until integrated to `origin/main` and loaded by thei
 
 ## 3. Canonical launcher path in every prompt and printed command
 
-Every script that writes a reusable command into a prompt, socket, message, or terminal output resolves `scripts/oc.sh` and `scripts/oc_seat.sh` through `published_source.stable_entry(..., origin=__file__)`. Internal same-snapshot subprocess calls keep `HERE` for within-invocation code consistency. A static regression test guards against new snapshot-path leaks.
+Every script that writes a reusable command into a prompt, socket, message, or terminal output resolves `scripts/oc.sh` and `scripts/oc_seat.sh` through `published_source.stable_entry(..., origin=__file__)`. Internal same-snapshot subprocess calls keep `HERE` for within-invocation code consistency. A static regression test guards against new snapshot-path leaks. Two content-root constants remain literal checkout paths compiled into code (outside the printed-command guard): `oc_view_cache.SCRATCH` (`scripts/oc_view_cache.py:31`) and `oc_view_find.SCRATCH` (`scripts/oc_view_find.py:54`).
 
 ```mermaid
 flowchart LR
@@ -227,7 +216,7 @@ flowchart LR
 
 | Removed / collapsed | Replaced by |
 | --- | --- |
-| `oc_engage.live_status` 2-backend (`cc-` else `opencode`) split + `Rooms.reading` 2-backend split | Meta `acting_conductor` liveness + 3-backend phase/room dispatch (`cc-` / `agy-` / `ses_`) |
+| `oc_engage.live_status` 2-backend (`cc-` else `opencode`) split + `Rooms.reading` 2-backend split | Meta `acting_conductor` liveness + `Rooms.reading` still branches two ways (`backend_of(sid) in ("claude", "antigravity")` -> indexed `Room.session` vs OpenCode -> `oc_recent_messages`, `oc_engage.py:225-249`) |
 | `oc_view_now` 2-backend `Window` / `session_status` / `program_sessions` / `program_rows`, plus `oc_running.collect_running` OpenCode-early-return / Claude-only join & `oc_running_accounts.build_running_json` `cc-` else `opencode` | 3-backend `Window` (`opencode`, `claude`, `antigravity`) + 3-backend `collect_running` / `build_running_json` surviving OpenCode outage for live Neon/Claude |
 | `Switchboard._resolve`'s duplicate resolver & `except Exception: return sid` | Single `engine.seats.address.resolve(..., meta=...)` |
 | `engine.meta.rules.current_conductor` 2-backend body & `oc_common.current_conductor` `agy-` shim | Meta `acting_conductor` across all 3 backends |
@@ -245,68 +234,94 @@ flowchart LR
 
 ---
 
-## 5. Where a live Neon session is still missed or not reached (ground truth on `main` after U06 L1-L5)
+## 5. Where a live Neon session is still missed or not reached (ground truth at `28dab6a91`)
 
-U06 L1 to L4 made one resolver (`engine.seats.address.resolve`) and one liveness authority
-(Meta) serve every sender and the program-level readers, and U06-L5 (`7a2aa4b5`, merged
-`ce0d0bd3`) moved the CLI conversation, boom, telemetry context-growth and `seat info`
-readers onto stored host `events` v2 (`oc_agy` + `oc_claude_view`). Two classes of gaps
-remain on `main`: smaller 2-backend lookup/parentage/cache/caller-identity splits outside
-U06 L1–L5's surfaces, and the omitted-Stop turn-state defect. Qualified parked
-background waits are supported by the current send path. This section records
-today's behavior; it is not a target design.
+One resolver (`engine.seats.address.resolve`) and one liveness authority (Meta) serve every sender and program-level reader; W2-B/W2-C retired `claude_queue`/`agy_queue` onto `Mail`/`MailWorker`; and the host's retired `events`/`tool_step` RPCs were replaced by the pure on-disk Neon adapter `scripts/adapters/agy_transcript.py` (`read_session`, `tool_step`, `read_synthetic_steps`), called by `oc_agy.py:257-281` and `oc_claude_view.py:846-849` (zero `agy_reads.events_page`/`tool_step_read` remain at `28dab6a91`). Two classes of gaps remain at `28dab6a91`: smaller 2-backend lookup/parentage/cache/caller-identity splits, and the omitted-Stop turn-state defect. Qualified parked background waits are supported by the current send path. This section records today's behavior; it is not a target design.
 
 ```mermaid
 flowchart LR
-    subgraph FOUND["Finds the live holder through Meta / address.resolve (U06 L1-L4)"]
-        ENG["oc.sh engage: conductor_card, build_card"]
+    subgraph FOUND["Finds the live holder through Meta / address.resolve"]
+        ENG["oc.sh engage: conductor_card, build_card (see §6)"]
         NOW["oc.sh view (NOW): window_inventory, program_rows"]
         RUNNING["oc.sh view --running: collect_running"]
         SENDERS["steer, ask, Desk rulings, Switchboard wakes: address resolved at delivery"]
-        HOLD["--queue hold: agy_queue follows the holder's card (seat_turn.follow), claude_queue polls the host each lap;<br/>claude_queue re-resolves the logical address each lap and before admission (U06-L2);<br/>agy_queue re-resolves before its first card read and after every hold (the hold observer that ends each seat_turn.changes call),<br/>and admits on that resolution with no hold in between (its separate pre-admission check runs only when no resolution is fresh: 5e7a6cd7);<br/>both switch live on handover"]
+        HOLD["Held sends (W2-B/W2-C): Mail.send(when='idle') -> MailWorker<br/>re-resolves logical address at delivery (claude_queue &amp; agy_queue retired)"]
     end
 
-    subgraph SHIPPED_READERS["Shipped 3-backend conversation & turn readers on stored host events v2 (U06-L5, 7a2aa4b5)"]
-        PEEK["oc.sh peek (incl. --wait-steer): reads agy- via oc_claude_view / oc_agy;<br/>oc_common.resolve_session_id intentionally keeps its OpenCode-only agy- safety refusal"]
+    subgraph SHIPPED_READERS["3-backend conversation &amp; turn readers (on-disk adapters/agy_transcript.py + Claude JSONL + opencode.db)"]
+        PEEK["oc.sh peek (incl. --wait-steer): reads agy- via oc_claude_view / adapters.agy_transcript;<br/>oc_common.resolve_session_id intentionally keeps its OpenCode-only agy- safety refusal"]
         SEARCH["oc.sh search: reads antigravity: History keys via oc_agy / oc_claude_view"]
-        BOOM["boom readers: oc_view_now.newest_messages, oc_view_story, oc_view.history, oc_view_reports, oc_view_answer, oc_view_run._members_now"]
-        TEL["oc_telemetry context growth & oc_agy.info --tail (turn_reply + events_tail_until)"]
+        BOOM["boom readers: oc_view_now.newest_messages, oc_view_story, oc_view.history, oc_view_reports,<br/>oc_view_answer.read_conversation (3-prefix bypass, no History fallback), oc_view_run._members_now"]
+        TEL["oc_telemetry context growth &amp; oc_agy.info --tail (turn_reply + events_tail_until -> agy_transcript)"]
     end
 
-    subgraph REMAINING["Remaining 2-backend lookup, parentage, cache & caller-identity splits on main"]
-        PARENT["Parentage & seat lookup: oc_common.children_of (cc- only, misses Neon workers' parent_seat);<br/>oc_seat.cmd_fork & fork_claude --parent-seat, quick_result, own_session_id, --then-start; oc_doorbells:714 target"]
-        CACHE["Telemetry cache & formatting: oc_telemetry.cache_sources / cache_source_removed (OpenCode & Claude only, ignores agy_records / forgotten);<br/>short_sid truncates agy- to 7 hex"]
-        CALLER["Caller-identity env splits (omit AGY_CONTEXT_EXECUTION_ID):<br/>oc_view_run, oc_view_find, oc_session, oc_tripwire, oc_managers:943"]
-        RELAY["Tracked relay/bookkeeping & profiler follow-ups: oc_relay, conductor_bookkeeping (_latest_input, _handoff_native_evidence), claude_headless/observations.py"]
+    subgraph REMAINING["Remaining 2-backend lookup, parentage, cache &amp; caller-identity splits at 28dab6a91"]
+        PARENT["Parentage &amp; seat lookup: oc_common.children_of (cc- only, misses Neon workers' parent_seat);<br/>oc_seat.cmd_fork &amp; fork_claude --parent-seat, quick_result, own_session_id, --then-start; oc_doorbells:714 target"]
+        CACHE["Telemetry cache &amp; formatting: oc_telemetry.cache_sources / cache_source_removed (OpenCode &amp; Claude only);<br/>short_sid truncates agy- to 7 hex"]
+        CALLER["Caller-identity env splits (omit AGY_CONTEXT_EXECUTION_ID):<br/>oc_view_run.py:588-594,623,1421-1423 &amp; oc_view_find.py:1024-1031 (consequence: Neon asker -> unknown -> DAN_ASKERS -> stored as Dan!);<br/>oc_session, oc_tripwire (oc_managers.py:335-336 now has all 3 keys)"]
+        RELAY["Tracked relay/bookkeeping &amp; profiler follow-ups: oc_relay, conductor_bookkeeping (_latest_input, _handoff_native_evidence), claude_headless/observations.py"]
     end
 
     subgraph ADMISSION["Target selection, lifecycle, occupancy and Send admission are separate"]
-        SELECT["address._resolve_socket: newest known non-ended session -> LIVE;<br/>done turn or landed Result alone does not redirect to the Conductor"]
+        SELECT["address._resolve_socket (address.py:558-655): open leg -> LIVE;<br/>landed leg -> redirects owned socket to open Conductor or returns LANDED (session=None)"]
         BG["Qualified Neon parked wait after Stop(fullyIdle=False): own_turn=idle;<br/>NEON_BG_PROMPT_SUPPORTED = True; consumed inputs + bg work can admit via may_send;<br/>wake/retry/readiness/currency gates still apply; multi-RPC preserves running tasks"]
         SEPARATE["Lifecycle can be waiting and socket writer exclusion remains occupied;<br/>neither implies Send refusal"]
         OMIT["Omitted Stop: completed planner/PostInvocation alone leaves own_turn=running;<br/>may_send refuses own_turn; a final reply without Stop can mark unknown, not idle"]
     end
 
     META["Meta (sole 3-backend holder and liveness authority) + address.resolve"] --> FOUND
-    HOSTREADER["host stored reads: agy_reads events v2, turn_reply, tool_step (oc_agy + oc_claude_view)"] --> SHIPPED_READERS
+    DISKADAP["On-disk adapters: scripts/adapters/agy_transcript.py + Claude JSONL + opencode.db<br/>(+ host agy_reads.turn_reply_page reading transcript_full.jsonl directly)"] --> SHIPPED_READERS
     META --> SELECT
     HOLD -->|"idle-turn admission check"| BG
     BG --> SEPARATE
     HOLD -->|"no Stop idle witness"| OMIT
 ```
 
-| Surface | On `main` | Owner of what remains |
+| Surface | At `28dab6a91` | Owner of what remains |
 | --- | --- | --- |
-| `engage`, NOW view, `view --running` | Meta's 3-backend reading (U06-L1 `31d91b4d`); Neon-only programs listed | none |
-| Sends and held sends across a handover | resolved at delivery; a hold re-resolves after every hold, and admits with no hold since its last resolution (Desk-408, U06-L2 `2db1fca7`; `agy_queue` reuses a still-fresh resolution since `5e7a6cd7`); a cross-backend handover re-enters with the remaining `--max`. **W2-B** retires both queue owners: a held send is one `Mail.send(when='idle')` row and `MailWorker` performs the native send and its retry, re-resolving the address at the send | none |
-| `peek`, `search`, boom message readers, telemetry context growth, `seat info` turns | **shipped 3-backend by U06-L5 (`7a2aa4b5`)** on stored host `events` v2 (`oc_agy` + `oc_claude_view`); `oc_common.resolve_session_id` intentionally keeps its OpenCode-only `agy-` safety refusal | none (shipped) |
+| `engage`, NOW view, `view --running` | Meta/Room 3-backend reading; Neon-only programs listed | none (see §6 for `oc_engage` fresh/indexed mix & uncaught `company_facing`) |
+| Sends and held sends across a handover | W2-B/W2-C retired `claude_queue`/`agy_queue`: a held send is one `Mail.send(when='idle')` row and `MailWorker` performs the native send and its retry, re-resolving the address at delivery | none |
+| `peek`, `search`, boom message readers, telemetry context growth, `seat info` turns | 3-backend via `scripts/adapters/agy_transcript.py` (`oc_agy.py:257-281`, `oc_claude_view.py:846-849`) + `agy_reads.turn_reply_page`; host `events`/`tool_step` RPCs are deleted; `oc_common.resolve_session_id` intentionally keeps its OpenCode-only `agy-` safety refusal | `oc_view_answer.read_conversation` bypasses `oc_claude_view.conversation` (no History fallback) |
 | A held send to a Neon holder in a background wait | qualified idle-turn waits admit through `may_send` with `NEON_BG_PROMPT_SUPPORTED = True`, consumed inputs and background work, even while an RPC keeps the episode open; wake/retry/readiness/currency still gate admission | current multi-RPC send path and CF-32 reply bounds; see `opc-session-lifecycle.md`, *Send admission* |
 | A completed model turn whose Stop hook was omitted | own turn stays running after planner completion / `PostInvocation`, so `may_send` refuses `own_turn`; a later final reply without Stop may mark unknown, never idle | `Runtime.hook` remains the only hook that sets own-turn idle; no secondary completion transition exists |
-| A socket's newest session has a done turn or landed Result but is not ended | resolver still returns that session as `LIVE`; no landed-socket disposition or done-phase redirect is implemented | `engine.seats.address._resolve_socket`; runtime and caller delivery gates are separate |
-| Remaining 2-backend lookup, parentage, cache & caller-identity splits (`oc_common.children_of`, `oc_telemetry.cache_sources` / `cache_source_removed` / `short_sid`, `oc_seat.cmd_fork` / `fork_claude` / `quick_result` / `own_session_id` / `--then-start`, `oc_doorbells:714`, `AGY_CONTEXT_EXECUTION_ID` in `oc_view_run` / `oc_view_find` / `oc_session` / `oc_tripwire` / `oc_managers:943`) | two-backend (`cc-` / OpenCode only) | P3 E4 (engine `[ap:KAGHVA]`) |
-| `oc_relay` (`find_session`, `first_input_witness`) | **migrated to 3-backend Room + Neon durable multi-candidate receipts** (`W1-D` P4) | none (other relay/bookkeeping/profiler sites stay tracked separately) |
-| Out-of-E4 bookkeeping & profiler sites (`conductor_bookkeeping`, `claude_headless/observations.py`) | two-backend | explicitly tracked follow-ups (allowlisted in E4) |
-| A new prefix split elsewhere | H19's C23 static guards in `scripts/test_engine_guards.py` forbid a local AP, session, Manager-Session or Desk/Memory id regex in every H19-migrated file and `prefix_claude_host_uuid` outside `scripts/claude_headless/`; a split outside those files is still unguarded | P3 E4 (NP8/NP9 static guard) & Design §11 arrival line 9 |
+| A socket's newest session has a landed Result | `address._resolve_socket` (`address.py:558-655`) redirects owned landed sockets to the program's open Conductor or returns `ResolveStatus.LANDED` (`session=None`); an open leg stays `LIVE` | runtime and caller delivery gates remain separate |
+| Remaining 2-backend lookup, parentage, cache & caller-identity splits (`oc_common.children_of`, `oc_telemetry.cache_sources` / `cache_source_removed` / `short_sid`, `oc_seat.cmd_fork` / `fork_claude` / `quick_result` / `own_session_id` / `--then-start`, `oc_doorbells:714`, `AGY_CONTEXT_EXECUTION_ID` omitted in `oc_view_run.py:588-594,623,1421-1423` / `oc_view_find.py:1024-1031` / `oc_session` / `oc_tripwire`) | two-backend (`cc-` / OpenCode only); omitting `AGY_CONTEXT_EXECUTION_ID` in Boom makes Neon askers `unknown`, which `DAN_ASKERS` counts as Dan (`oc_view_cache.py:170`) | `oc_managers.py:335-336` already reads all 3 keys; remaining sites tracked under Unit 9 |
+| `oc_relay` (`find_session`, `first_input_witness`) | 3-backend Room + Neon durable multi-candidate receipts | other relay/bookkeeping/profiler sites stay tracked separately |
+| Out-of-E4 bookkeeping & profiler sites (`conductor_bookkeeping`, `claude_headless/observations.py`) | two-backend | explicitly tracked follow-ups |
+| A new prefix split elsewhere | H19's C23 static guards in `scripts/test_engine_guards.py` forbid a local AP, session, Manager-Session or Desk/Memory id regex in every H19-migrated file and `prefix_claude_host_uuid` outside `scripts/claude_headless/` | unguarded outside H19-migrated files |
+
+---
+
+## 6. CLI program engagement (`opc-engage`) and named CLI view readers
+
+**Scope boundary:** this section covers the **CLI** view and engagement readers (`scripts/oc_engage.py`, `scripts/oc_view.py:load_program`/`program_records`, `scripts/oc_view_now.py:window_inventory`). It is NOT the Manager App's NEXUS View page (`opc-view` / [opc-view.md](opc-view.md)). `oc_engage` owns **no store, writer, lock, poll, or cache** and has zero Python module importers (invoked only via `oc.sh engage` by humans/agents/forks).
+
+```mermaid
+flowchart LR
+    subgraph CLI_VIEW["Named CLI View Readers (Separate from App View opc-view.md)"]
+        ENG["oc.sh engage (scripts/oc_engage.py)<br/>main() -> read_program() -> inventory() -> build_card()<br/>Pure projections: state_of() + moves_of() (9 moves)<br/>Zero own store/writer/lock/cache"]
+        VIEW["oc.sh view [ap:PROG] (scripts/oc_view.py)<br/>load_program(:1190-1362): live node.read + children + ledger regex + newest_tagged<br/>program_records(:799-867): seed.skyview, newest sessions[] Briefs, Room stage_config_handle,<br/>note YAML quick_state (even when Room answered), silent Room policy swallow<br/>read_program_records_bounded(:1048-1054): throwaway python -c 15 s subprocess"]
+        NOW["oc.sh view (NOW) (scripts/oc_view_now.py)<br/>window_inventory(:740-746): Room cohorts + direct opencode.db (?mode=ro 2 s, HTTP fallback)<br/>Nulls window.room['room'] when self-opened (unowned handle convention)"]
+    end
+
+    subgraph SOURCES["Upstream Sources Read by oc_engage (Mixed Fresh + Indexed!)"]
+        WF["Workflowy cache-only scry (read_root -> parse_root YAML)<br/>+ fallback wf.read_note on seal pointer (sealed_now)"]
+        RM_IDX["Room (index_only=True):<br/>Room.program + Room.policy (SILENTLY swallowed -> note fallback!)<br/>Room.tenures (fail-closed + rows_error)<br/>Room.card / owed(actor=dan) / reports (CardsNotMigrated escapes)<br/>Room.decisions(open_only) / decision(id) · Room.session (Claude/Neon context &amp; drift)"]
+        RM_FRESH["Room (fresh=True, index_only=False):<br/>main(:944-955) paged room.program(ap, sessions=True, fresh=True)<br/>Live host/RPC overlay mixed with index_only reads for same program"]
+        OC_MSG["oc_client.oc_recent_messages (OpenCode context room only)"]
+        BOOM_Q["oc_view_cache.Cache(uuid).questions(limit=5) (swallowed -> asked_error)"]
+        SENS["oc_view_research.company_facing(ap, uuid)<br/>UNCAUGHT in main(:733,:956-957): SensitivityUnreadableError crashes whole CLI!"]
+    end
+
+    ENG --> WF & RM_IDX & RM_FRESH & OC_MSG & BOOM_Q & SENS
+    ENG --> NOW
+    VIEW --> WF & RM_IDX
+    NOW --> RM_IDX
+```
+
+- **State precedence (`oc_engage.state_of`, `:478-513`):** archived root → sealed → quick state (`quick_state` YAML) → open formal Room decision or Dan-owned open typed Owed (`owed_question`, never root-prose fallback) → Conductor status (`running`/`attention`/`unknown`/`closed resumable`/`no live conductor`).
+- **Nine-move policy table (`oc_engage.moves_of`, `:516-633`, rank `MOVES` `:76`):** `read · ask · boom · tell · follow-up · offer · resume · reopen · new`. Prints `[ap:PROG]` only while the Conductor is live and root unarchived, else session ID (`:526`); `tell`/`offer` require a live Conductor; `resume` requires no live Conductor and suggests `model`/`variant` from the newest tenure row (`:408-410`) or placeholders (`:536-537`); `reopen` requires sealed + live root.
+- **Honest gaps in `oc_engage.py`:** (1) mixes `index_only=True` (`read_program`, `_room_tenures`, `Rooms.reading`) with `fresh=True` (`main:944-955`) for the same program; (2) `read_program` (`:171-172`) silently swallows `Room.program`/`Room.policy` failures to `{}` (falling back to note `kind` and silently losing `policy.job`); (3) `build_card` (`:733`) calls `company_facing()` with no `try`, so `SensitivityUnreadableError` aborts the entire `oc.sh engage` run instead of marking one program unknown; (4) `_worker_status` (`:292-300`) reaches into `window.room["room"]`, which `oc_view_now.window_inventory` (`:740-746`) nulls when self-opened.
 
 Sources: `scripts/anchor_ids.py:HANDLE_KINDS,Handle,parse_handle,try_parse_handle,ap_core,find_ap_citations,grammar_descriptor`;
 `scripts/session_ids.py:BACKENDS,SessionRef,parse_session_id,prefix_claude_host_uuid,parse_agy_id,parse_agy_prefix,parse_input_id,backend_of,grammar_descriptor`;

@@ -2551,7 +2551,7 @@ CONTEXT_WITNESS_LIMIT = 64
 #   id=opc-pane@PaneHostClient,
 #   slice_labels=opc-pane,opc-host-callers,opc-programs,
 #   kind=ast,
-#   comment=Send one method and params packet on a fresh local socket with a per-call 12 s observer budget, labelled caller app in the host's counters (P1 §5.1) with no browser-tab attribution; ReaderUnavailable is a host gap not an empty answer. Required controls keep their own connect wait and observer disconnect never changes native work. Claude content uses native JSONL rather than host conversation IPC.,
+#   comment=Send one method and params packet on a fresh local socket with a per-call 12 s observer budget, labelled caller app in the host's counters with no browser-tab attribution; ReaderUnavailable is a host gap not an empty answer. Required controls keep their own connect wait and observer disconnect never changes native work. Claude content uses native JSONL rather than host conversation IPC.,
 # ]
 class PaneHostClient:
     """Read-only IPC on fresh sockets with per-call budgets; disconnect never changes native work."""
@@ -4333,9 +4333,9 @@ class ClaudeFacade:
 
     # @beacon[
     #   id=opc-pane@ClaudeFacade.manager_operation,
-    #   slice_labels=opc-pane,opc-host-callers,
+    #   slice_labels=opc-pane,opc-manager,opc-host-callers,
     #   kind=ast,
-    #   comment=Own Manager state Send controls and receipts on the control lane without waiting for history; identity and state answers come from ClaudeList's card map with zero host state polls, while unresolved receipt/control-receipt queries remain exact Reader reads. Exact execution generation and UUID/text bind one intent; required commands wait out a host gap outside lane and budget while final refusal codes (account_mismatch, account_unknown, neon_gate_closed) never retry.,
+    #   comment=Own Manager state, Send, controls, reconnect and resolve-incident on the control lane without waiting for history; identity and state answers come from ClaudeHostObserver's (claude_list) card map with zero host state polls, while unresolved receipt/control-receipt queries remain exact Reader reads. Exact execution, generation and UUID/text bind one intent; required commands wait out a host gap outside lane and budget while final refusal codes (account_mismatch, account_unknown, neon_gate_closed) never retry.,
     # ]
     def manager_operation(self, action, targetRef, executionId, generation, **fields):
         """One Manager operation; a required one waits out a host gap with its same IDs."""
