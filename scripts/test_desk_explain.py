@@ -108,7 +108,7 @@ def seeded(cfg, desk, *, outcome="to-dan", ref="B1.1", refs=None, title="One dat
 
 def test_cli_explicit_json_and_stored_field(cfg, desk, runtime, capsys, monkeypatch):
     rid = seeded(cfg, desk)["id"]
-    code, value, text, _ = cli(capsys, monkeypatch, cfg, "explain", rid, "--json")
+    code, value, text, _ = cli(capsys, monkeypatch, cfg, "explain", rid, "--write-report", "--json")
     assert code == 0
     report = {"id": "ABC123", "folder": "reports/2026/12/ABC123", "opened_at": STAMP,
               "writer": "ses_report1", "error": None}
@@ -133,7 +133,7 @@ def test_cli_explicit_json_and_stored_field(cfg, desk, runtime, capsys, monkeypa
 def test_cli_default_backlog_after_an_enrolling_finish(cfg, desk, runtime, capsys, monkeypatch):
     rid = seeded(cfg, desk, outcome="to-dan")["id"]
     desk.finish_run(RUN, enroll_explain=True)
-    code, value, _, _ = cli(capsys, monkeypatch, cfg, "explain", "--json")
+    code, value, _, _ = cli(capsys, monkeypatch, cfg, "explain", "--write-report", "--json")
     assert code == 0
     assert [row["id"] for row in value["results"]] == [rid]
     assert desk.store.read("SELECT explain_done_at_ms FROM desk_runs WHERE run_id=?", (RUN,))[0][0] is not None
@@ -151,8 +151,8 @@ def test_cli_page_without_a_receipt_is_adopted_and_reused(cfg, desk, runtime, ca
         return (1, "", "") if len(count) == 1 else result
 
     monkeypatch.setattr(oc_desk, "explain_door", lost, raising=False)
-    assert cli(capsys, monkeypatch, cfg, "explain", rid, "--json")[0] == 1
-    code, value, _, _ = cli(capsys, monkeypatch, cfg, "explain", rid, "--json")
+    assert cli(capsys, monkeypatch, cfg, "explain", rid, "--write-report", "--json")[0] == 1
+    code, value, _, _ = cli(capsys, monkeypatch, cfg, "explain", rid, "--write-report", "--json")
     assert code == 0 and value["results"][0]["result"] == "started"
     assert len(runtime.pages) == 1 and len(runtime.starts) == 1
     assert "--reuse" not in runtime.doors[0][0] and "--reuse" in runtime.doors[1][0]
@@ -173,12 +173,12 @@ def test_cli_unaccepted_first_input_stays_owed_and_recovers(cfg, desk, runtime, 
         return {"sent": True, "state": "delivered"}
 
     monkeypatch.setattr(oc_desk, "explain_first_input", confirm, raising=False)
-    code, value, _, _ = cli(capsys, monkeypatch, cfg, "explain", "--json")
+    code, value, _, _ = cli(capsys, monkeypatch, cfg, "explain", "--write-report", "--json")
     assert code == 1
     report = value["results"][0]["report"]
     assert report["writer"] == "ses_report1" and "first message not confirmed" in report["error"]
     assert desk.store.read("SELECT explain_done_at_ms FROM desk_runs")[0][0] is None
-    code, value, _, _ = cli(capsys, monkeypatch, cfg, "explain", "--json")
+    code, value, _, _ = cli(capsys, monkeypatch, cfg, "explain", "--write-report", "--json")
     assert code == 0 and value["results"][0]["reason"] == "found a writer started earlier"
     assert calls == ["ses_report1", "ses_report1"] and len(runtime.starts) == 1 and len(runtime.doors) == 1
     assert desk.store.read("SELECT explain_done_at_ms FROM desk_runs")[0][0] is not None
@@ -188,7 +188,7 @@ def test_cli_unaccepted_first_input_stays_owed_and_recovers(cfg, desk, runtime, 
 def test_cli_unset_dock_is_a_whole_call_reason(cfg, desk, runtime, capsys, monkeypatch, explicit):
     rid = seeded(cfg, desk)["id"]
     cfg["desk_reports"]["dock"] = None
-    code, value, _, _ = cli(capsys, monkeypatch, cfg, "explain", *([rid] if explicit else []), "--json")
+    code, value, _, _ = cli(capsys, monkeypatch, cfg, "explain", *([rid] if explicit else []), "--write-report", "--json")
     assert code == 1
     reason = "desk_reports.dock is not set"
     assert value == {"schemaVersion": 1, "results": [
@@ -200,7 +200,7 @@ def test_cli_unset_dock_is_a_whole_call_reason(cfg, desk, runtime, capsys, monke
 @pytest.mark.parametrize("outcome", ["settled", "going-ahead", "decided", "to-dan", "to-manager", "parked", "returned"])
 def test_cli_explicit_ids_take_any_outcome(cfg, desk, runtime, capsys, monkeypatch, outcome):
     rid = seeded(cfg, desk, outcome=outcome)["id"]
-    assert cli(capsys, monkeypatch, cfg, "explain", rid, "--json")[0] == 0
+    assert cli(capsys, monkeypatch, cfg, "explain", rid, "--write-report", "--json")[0] == 0
     expected = ("a card for Dan: it asks him to decide" if outcome == "to-dan" else
                 "a pass-up to the Manager" if outcome == "to-manager" else "asked for on demand")
     assert expected in runtime.doors[0][1]
@@ -208,14 +208,14 @@ def test_cli_explicit_ids_take_any_outcome(cfg, desk, runtime, capsys, monkeypat
 
 def test_cli_ids_normalize_deduplicate_and_validate(cfg, desk, runtime, capsys, monkeypatch):
     rid = seeded(cfg, desk)["id"]
-    code, value, _, _ = cli(capsys, monkeypatch, cfg, "explain", rid.lower(), rid, "--json")
+    code, value, _, _ = cli(capsys, monkeypatch, cfg, "explain", rid.lower(), rid, "--write-report", "--json")
     assert code == 0 and [row["id"] for row in value["results"]] == [rid]
-    code, value, _, _ = cli(capsys, monkeypatch, cfg, "explain", "DR-1", "--json")
+    code, value, _, _ = cli(capsys, monkeypatch, cfg, "explain", "DR-1", "--write-report", "--json")
     assert code == 1 and value["results"][0]["reason"] == "not a ruling id (DR-YYYYMMDD-NNN)"
-    code, value, _, _ = cli(capsys, monkeypatch, cfg, "explain", "DR-20261204-999", "--json")
+    code, value, _, _ = cli(capsys, monkeypatch, cfg, "explain", "DR-20261204-999", "--write-report", "--json")
     assert value["results"] == [{"id": "DR-20261204-999", "result": "not started",
                                  "reason": "no such ruling", "report": None}]
-    code, _, _, err = cli(capsys, monkeypatch, cfg, "explain", "--again", "--json")
+    code, _, _, err = cli(capsys, monkeypatch, cfg, "explain", "--again", "--write-report", "--json")
     assert code == 2 and "--again requires explicit ruling ids" in err
 
 
@@ -233,10 +233,74 @@ def test_cli_one_card_exception_is_recorded_and_the_next_card_runs(cfg, desk, ru
         return original(sid)
 
     monkeypatch.setattr(oc_desk, "explain_first_input", flaky, raising=False)
-    code, value, _, _ = cli(capsys, monkeypatch, cfg, "explain", "--json")
+    code, value, _, _ = cli(capsys, monkeypatch, cfg, "explain", "--write-report", "--json")
     assert code == 1
     assert [row["result"] for row in value["results"]] == ["not started", "started"]
     assert "writer record unreadable" in value["results"][0]["report"]["error"]
     # Both writers start; only the first card's confirmation fails, and the run stays owed.
     assert len(runtime.starts) == 2 and len(runtime.doors) == 2
     assert desk.store.read("SELECT explain_done_at_ms FROM desk_runs")[0][0] is None
+
+
+def test_cli_named_id_without_the_flag_prints_the_whole_stored_ruling_and_starts_nothing(
+        cfg, desk, runtime, capsys, monkeypatch):
+    rid = seeded(cfg, desk)["id"]
+    cfg["desk_reports"] = {"dock": None, "writer": None, "for": []}
+    monkeypatch.setattr(oc_desk.seats, "caller_category", lambda: "quick")
+    code, value, text, err = cli(capsys, monkeypatch, cfg, "explain", rid)
+    assert code == 0 and err == "" and value is None
+    assert f"[desk:{rid}]" in text and f"[/desk:{rid}]" in text
+    assert "Question: Use the database?" in text
+    assert "Ruling:\nUse the database state." in text
+    assert "Recommended: Use the database state." in text
+    assert "Program: [ap:PROGAA]" in text
+    assert not runtime.doors and not runtime.starts
+    assert desk.ruling_by_id(rid).get("report") is None
+
+
+def test_cli_named_id_without_the_flag_reads_like_desk_history(cfg, desk, runtime, capsys, monkeypatch):
+    rid = seeded(cfg, desk)["id"]
+    cfg["desk_reports"] = {"dock": None}
+    desk.update_report(rid, report_id="ABC123", report_folder="reports/2026/12/ABC123", report_writer="ses_w")
+    code, value, _, _ = cli(capsys, monkeypatch, cfg, "explain", rid, "--json")
+    assert code == 0
+    assert value["schemaVersion"] == 1 and value["since"] == "one" and value["id"] == rid
+    assert value["count"] == 1 and value["unreadable"] == []
+    assert value["rulings"][0]["id"] == rid and value["rulings"][0]["ruling"] == "Use the database state."
+    assert value["rulings"][0]["report"]["id"] == "ABC123"
+    assert value["rulings"][0]["report"]["state"] == "writing"
+    assert not runtime.doors and not runtime.starts
+    stored = desk.ruling_by_id(rid)["report"]
+    assert (stored["id"], stored["writer"]) == ("ABC123", "ses_w")
+    # The lookup carries exactly the facts `desk history --id` reads.
+    assert cli(capsys, monkeypatch, cfg, "history", "--id", rid, "--json")[1] == value
+
+
+def test_cli_writer_options_without_the_flag_still_write_nothing(cfg, desk, runtime, capsys, monkeypatch):
+    rid = seeded(cfg, desk)["id"]
+    code, value, text, _ = cli(capsys, monkeypatch, cfg, "explain", rid, "--again")
+    assert code == 0 and value is None and f"[desk:{rid}]" in text
+    assert not runtime.doors and not runtime.starts
+    assert desk.ruling_by_id(rid).get("report") is None
+
+
+def test_cli_missing_and_bare_reads_name_what_to_do_and_write_nothing(cfg, desk, runtime, capsys, monkeypatch):
+    code, value, text, _ = cli(capsys, monkeypatch, cfg, "explain", "DR-20261204-999")
+    assert code == 1 and value is None and "DR-20261204-999 · no such ruling" in text
+    code, _, text, _ = cli(capsys, monkeypatch, cfg, "explain")
+    assert code == 0 and "--write-report" in text
+    assert not runtime.doors and not runtime.starts
+
+
+def test_cli_several_ids_print_each_whole_and_json_carries_the_same_records(
+        cfg, desk, runtime, capsys, monkeypatch):
+    first = seeded(cfg, desk, refs=("B1.1", "B1.2"))["id"]
+    second = seed_ruling(desk, ref="B1.2", outcome="to-dan", title="Second question")["id"]
+    code, value, text, _ = cli(capsys, monkeypatch, cfg, "explain", first, second)
+    assert code == 0 and value is None
+    assert text.index(f"[desk:{first}]") < text.index(f"[desk:{second}]")
+    assert "Second question" in text
+    code, value, _, _ = cli(capsys, monkeypatch, cfg, "explain", second, first, "--json")
+    assert code == 0 and "id" not in value and value["count"] == 2
+    assert [row["id"] for row in value["rulings"]] == [second, first]
+    assert not runtime.doors and not runtime.starts

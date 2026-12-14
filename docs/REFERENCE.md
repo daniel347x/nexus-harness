@@ -1165,7 +1165,8 @@ Between the head and the brief, `open` (and each `--reuse`, afresh) lists Dan's 
 `Ruling` nodes and the recorded steers labelled `Dan rules:` / `Dan writes:` in the program, since its last report
 landed, newest first, dated, with handles, each marked when another report's brief quotes it or it was sent to another
 report's writer, and the older ones on one `Earlier` line; the briefing tells the writer to begin there.
-For card-linked reports, use `oc.sh desk explain`: [Manager memory](memory.md#grill-me-and-explanation-reports).
+For card-linked reports, use `oc.sh desk explain DR-… --write-report` (without the flag it only prints the stored
+ruling): [Manager memory](memory.md#grill-me-and-explanation-reports).
 
 On every landing, `land` copies a usable `<section id="lead">` to `lead.json` beside the page
 (keys: `schema`, `markdown`, `chars`, `sha256`, `at`). A `desk` page without a usable lead is refused;

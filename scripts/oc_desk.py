@@ -765,7 +765,7 @@ def cmd_finish(args, cfg, *, caller_details=None, steer_fn=None, spawn=None, eng
                 import oc_usage_wake
                 import service_env
                 (spawn or oc_usage_wake._SPAWN)(
-                    ["bash", str(REPO / "scripts/oc.sh"), "desk", "explain"],
+                    ["bash", str(REPO / "scripts/oc.sh"), "desk", "explain", "--write-report"],
                     env=service_env.child_environment()[0], cwd=str(REPO), unit_prefix="oc-desk-explain-",
                     stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                     start_new_session=True, close_fds=True)
@@ -1227,12 +1227,37 @@ class _ExplainCard:
 #   id=opc-memory@desk_explain,
 #   slice_labels=opc-memory,opc-desk-rulings,
 #   kind=ast,
-#   comment=Explains explicit ruling ids (Desk.ruling_by_id) or the enrolled owed backlog (the explain_pending index and Desk.run_rulings) through the existing report door and writer; serializes each card with an inherited door lock, reconciles pages and sessions, confirms first input, and persists report-only updates through Desk.update_report. While the crunch file pauses automatic reports (claude_crunch.desk_reports_auto) the bare backlog form waits and marks nothing done; named ids are asked for and go on.,
+#   comment=Prints named rulings read-only unless --write-report: each id through the same authoritative Desk read as desk history --id, rendered whole by the shared ruling renderer, with no caller gate, report configuration, writer or state write (--again alone starts nothing). With --write-report it explains explicit ruling ids (Desk.ruling_by_id) or the enrolled owed backlog (the explain_pending index and Desk.run_rulings) through the existing report door and writer; serializes each card with an inherited door lock, reconciles pages and sessions, confirms first input, and persists report-only updates through Desk.update_report. While the crunch file pauses automatic reports (claude_crunch.desk_reports_auto) the bare backlog form waits and marks nothing done; named ids are asked for and go on.,
 # ]
 def cmd_explain(args, cfg, *, caller_details=None, door=None, start=None, dock_pages=None,
                 socket_sessions=None, first_input=None, desk=None) -> int:
+    ids = list(dict.fromkeys(rid.strip().upper() for rid in args.rulings))
+    if not args.write_report:
+        # Dan's lookup: the stored ruling printed whole through the same authoritative read `desk history --id`
+        # makes and the one shared ruling renderer; no caller gate, report configuration, writer or state write.
+        # `--again` is a writer option and starts nothing on its own.
+        if not ids:
+            print("Name ruling ids (DR-YYYYMMDD-NNN) to read them; --write-report starts their reports.")
+            return 0
+        with _open_live_desk(cfg, read_only=True, desk=desk) as d:
+            found = []
+            for rid in ids:
+                rows = d.history(ruling_id=rid)
+                found.append(rows[0] if rows else None)
+        missing = [rid for rid, ruling in zip(ids, found) if ruling is None]
+        rulings = [ruling for ruling in found if ruling is not None]
+        if args.json:
+            payload = {"schemaVersion": 1, "since": "one", "id": ids[0]} if len(ids) == 1 else {"schemaVersion": 1}
+            payload.update(count=len(rulings), unreadable=[], rulings=[
+                {**r, "report": _report_view(cfg, r["report"])} if isinstance(r.get("report"), Mapping) else r
+                for r in rulings])
+            emit(payload, args)
+        else:
+            lines = [records.render_ruling_record(ruling) for ruling in rulings]
+            lines += [f"{rid} · no such ruling" for rid in missing]
+            print("\n\n".join(lines))
+        return 1 if missing else 0
     with _open_live_desk(cfg, read_only=False, desk=desk) as d:
-        ids = list(dict.fromkeys(rid.strip().upper() for rid in args.rulings))
         if args.again and not ids:
             raise ValueError("--again requires explicit ruling ids")
         reason = caller_allowed(caller_details=caller_details)
@@ -2077,6 +2102,8 @@ def build_parser():
     explain = commands.add_parser("explain")
     explain.add_argument("rulings", nargs="*")
     explain.add_argument("--again", action="store_true")
+    explain.add_argument("--write-report", action="store_true",
+                         help="start the HTML report writer; without it explain only prints the stored ruling")
     talk = commands.add_parser("conversation", help="Dan's recent conversation with the Manager, text only")
     talk.add_argument("--program", action="append", help="only the recent Manager turns naming this program "
                                                          "(repeatable)")

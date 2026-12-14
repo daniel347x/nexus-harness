@@ -81,7 +81,7 @@ def sweep(store, cfg=None, *, spawn_fn=None, standing_fn=None, meta_reader=None,
                                          " WHERE state IN ('starting','running')")]
     if explains:
         unit = "oc-desk-explain"
-        spawn(unit, ["/bin/bash", launcher, "desk", "explain"])
+        spawn(unit, ["/bin/bash", launcher, "desk", "explain", "--write-report"])
         report.spawned.append(unit)
     if meta_reader is None:
         from ..meta import index

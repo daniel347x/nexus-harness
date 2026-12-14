@@ -8,7 +8,7 @@ child (oc_desk.cmd_history over oc_desk.read_rulings: the one reader and parser 
 its own process group on a worker thread, never in a request thread (standing_agents.run_child). The rulings come back as
 the CLI parsed them, every outcome and state, newest first; only each one's `sent.receipt` (the steer's whole printout)
 is left out, its length kept as `sent.receiptChars`. The sheet never changes a ruling's decision; its one action asks
-the Desk for a report through `oc.sh desk explain ID --json`, which writes only the ruling's report field. A
+the Desk for a report through `oc.sh desk explain ID --write-report --json`, which writes only the ruling's report field. A
 window's reading answers again for KEEP_SECONDS (the desktop and the phone together start one child); identical reads in
 flight share it; refresh=1 reads again. A single id reads only its dated ruling file, never the other rulings.
 The action shares in-flight starts by id and adds no child deadline. Its completion fences older history jobs out of
@@ -55,7 +55,7 @@ def slim(ruling):
 #   id=opc-pane@DeskHistory,
 #   slice_labels=opc-pane,opc-memory,opc-desk-rulings,
 #   kind=ast,
-#   comment=Owns fixed Desk history reads and the one explicit-id report action through the existing worker-thread runner. History keeps its 90 s deadline and 15 s reuse per window or exact id. Explain shares in-flight starts per id without an App deadline; every completion clears and generation-fences history caches while detached old jobs still answer their own waiters. Only oc.sh desk explain writes the report field; the decision stays unchanged.,
+#   comment=Owns fixed Desk history reads and the one explicit-id report action through the existing worker-thread runner. History keeps its 90 s deadline and 15 s reuse per window or exact id. Explain shares in-flight starts per id without an App deadline; every completion clears and generation-fences history caches while detached old jobs still answer their own waiters. Only oc.sh desk explain --write-report writes the report field; the decision stays unchanged.,
 # ]
 class DeskHistory:
     def __init__(self, *, runner=None, clock=time.time, start=None, oc_sh=OC_SH, cwd=REPO,
@@ -121,7 +121,7 @@ class DeskHistory:
     #   id=opc-pane@DeskHistory.explain,
     #   slice_labels=opc-pane,opc-memory,
     #   kind=ast,
-    #   comment=Runs only oc.sh desk explain ID --json through the existing child runner with timeout None. Same-id waiters share an in-flight start; exit 0 or 1 schema-1 replies pass through with exitCode and other failures are plain 502s. Every completion removes the job and fences all history cache keys; a gone page stops waiting without stopping the command.,
+    #   comment=Runs only oc.sh desk explain ID --write-report --json through the existing child runner with timeout None. Same-id waiters share an in-flight start; exit 0 or 1 schema-1 replies pass through with exitCode and other failures are plain 502s. Every completion removes the job and fences all history cache keys; a gone page stops waiting without stopping the command.,
     # ]
     def explain(self, id, *, gone=None, wait=0.25):
         """Ask the Desk for one report; no completed action reply is cached."""
@@ -137,7 +137,8 @@ class DeskHistory:
         def run():
             reply = None
             try:
-                code, out, err = self.runner(['bash', str(self.oc_sh), 'desk', 'explain', id, '--json'], self.cwd, None)
+                code, out, err = self.runner(['bash', str(self.oc_sh), 'desk', 'explain', id,
+                                             '--write-report', '--json'], self.cwd, None)
                 text = (out or '').strip()
                 try:
                     data = json.loads(text) if text else None
@@ -152,7 +153,7 @@ class DeskHistory:
                     what = 'no output' if not text else 'output that is not its JSON'
                     exit_word = 'no exit: stopped' if code is None else f'exit {code}'
                     reply = (502, {'schemaVersion': SCHEMA, 'ok': False,
-                                   'error': f'oc.sh desk explain --json gave {what} ({exit_word})' + (f': {tail}' if tail else '')})
+                                   'error': f'oc.sh desk explain --write-report --json gave {what} ({exit_word})' + (f': {tail}' if tail else '')})
             except Exception as error:  # noqa: BLE001 — every waiter gets the failed start's answer
                 reply = (502, {'schemaVersion': SCHEMA, 'ok': False,
                                'error': f'Generate report could not run oc.sh: {error}'})

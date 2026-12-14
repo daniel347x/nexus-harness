@@ -126,8 +126,8 @@ def source(as_read: str | None) -> str | None:
 
 def desk_reports_auto() -> bool:
     """False only while the file says `"desk_reports_auto": false`: a Desk finish then still enrolls its run's owed
-    reports but starts no writer, and the bare `oc.sh desk explain` (the owed backlog) waits; named ruling ids are
-    asked for and still write."""
+    reports but starts no writer, and the bare `oc.sh desk explain --write-report` (the owed backlog) waits; named
+    ruling ids are asked for and still write."""
     return policy().get("desk_reports_auto") is not False
 
 

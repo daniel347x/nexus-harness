@@ -602,7 +602,7 @@ def test_desk_explain_and_l45_use_structured_records_and_report_id(db, tmp_path,
     cfg["desk_reports"] = {"dock": "[ap:DOCK01]", "writer": "quick-fixture", "for": ["to-dan"]}
     reports = Reports(cfg)
     reports.install(monkeypatch)
-    args = oc_desk.build_parser().parse_args(["explain", ruling["id"], "--json"])
+    args = oc_desk.build_parser().parse_args(["explain", ruling["id"], "--write-report", "--json"])
     H.adapt(oc_desk.cmd_explain, args=args, cfg=cfg, desk=d,
             caller_details=lambda: {"category": "terminal", "labels": {}, "run": None})
     current = d.ruling_by_id(ruling["id"])

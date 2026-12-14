@@ -4927,7 +4927,7 @@ Reading the history writes nothing. Its one action, **Generate report**, starts 
   An id lists only its dated folder and parses only its matching file. The rulings come back as parsed, only each one's steer printout (`sent.receipt`) replaced by its length. A selection's
   reading is reused 15 s (↻ skips that); identical reads in flight share one child; 502 with a plain error for anything
   unusable. History reads write nothing. The one action is `POST /api/desk/explain`, running the fixed
-  `oc.sh desk explain DR-… --json` through the same `DeskHistory` owner and changing only the `report` field.
+  `oc.sh desk explain DR-… --write-report --json` through the same `DeskHistory` owner and changing only the `report` field.
 - **Activation:** loading the **Generate report** route and browser assets needs one guarded pane-server restart (`start.sh restart --max 1800`); until it is loaded, the
   card says “Generate report needs the pane server restarted once”. After that restart, reload the desktop page and `/m` for the icons,
   filter, fold and report slot. Report configuration and automatic coverage: [Manager memory](../docs/memory.md#grill-me-and-explanation-reports).
