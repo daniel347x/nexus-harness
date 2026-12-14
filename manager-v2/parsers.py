@@ -130,7 +130,7 @@ def _read_complete_lines(path: Path, byte_offset: int, prev_inode: int | None) -
 #   id=opc-v2@parse_claude_delta,
 #   slice_labels=opc-v2,opc-v2-updater,
 #   kind=ast,
-#   comment=Seeks a Claude Code JSONL transcript to its stored byte offset, parses newly completed lines into assistant merges, user turns, and compacted tool results with exact byte offsets for O(1) tool fetch.,
+#   comment=Seeks a Claude Code JSONL transcript to its stored byte offset, restarting at offset 0 with reset=True when the inode changed or the file shrank, and parses only complete lines: user records become user turns keyed by the record uuid (their tool_result blocks patch the call), assistant blocks merge by message.id, system text is kept, isSidechain/isMeta records are skipped and every other record type is dropped, including the attachment/queued_command record written for a message delivered mid-turn. Tool calls and results carry exact byte offsets for O(1) tool fetch.,
 # ]
 def parse_claude_delta(path: Path, byte_offset: int = 0, prev_inode: int | None = None) -> tuple[list[dict[str, Any]], int, int, bool]:
     raw_lines, new_offset, inode, reset = _read_complete_lines(path, byte_offset, prev_inode)
