@@ -6201,3 +6201,289 @@ def test_exception_mid_pass_reselects_later_listed_files(tmp_path: Path, monkeyp
     finally:
         upd.stop()
         rdr.close()
+
+
+def test_unaccounted_client_rev_is_answered_as_reset(tmp_path: Path):
+    """T13: a client revision outside the reader's retained change floor..published rev answers reset=True from seq 0."""
+    db_path = tmp_path / "v2.sqlite3"
+    sid = "cc-33333333-aaaa-4bbb-8ccc-000000000013"
+    conn = v2db.open_rw(db_path)
+    try:
+        v2db.upsert_session(conn, sid=sid, runtime="claude", native_id=sid[3:], title="Unaccounted rev", state="open")
+        for i in range(12):
+            v2db.upsert_turn(conn, session_id=sid, role="user", ts=1000 + i, text=f"turn {i}", native_turn_id=f"u{i}")
+        conn.commit()
+    finally:
+        conn.close()
+
+    rdr = v2reader.V2Reader(db_path, engine_db_path=None)
+    try:
+        first = rdr.get_turns(sid)
+        assert first is not None and first["turn_count"] == 12
+        old_rev = first["rev"]
+        epoch = first["reset_epoch"]
+
+        # Advance past the 64-entry _rev_changes collapse so floor > old_rev.
+        for _ in range(70):
+            rdr.notify({sid: 11})
+            latest = rdr.get_turns(sid)
+            assert latest is not None
+
+        res = rdr.get_turns(sid, after_seq=11, rev=old_rev, reset_epoch=epoch)
+        assert res is not None
+        assert res["reset"] is True, res
+        assert [t["seq"] for t in res["turns"]] == list(range(12))
+
+        # Also check a client revision strictly newer than the reader's published rev.
+        res_hi = rdr.get_turns(sid, after_seq=11, rev=latest["rev"] + 10, reset_epoch=epoch)
+        assert res_hi is not None
+        assert res_hi["reset"] is True, res_hi
+        assert [t["seq"] for t in res_hi["turns"]] == list(range(12))
+    finally:
+        rdr.close()
+
+
+def test_open_pane_converges_across_restart_rebuild(tmp_path: Path):
+    """T14: a pane holding pre-restart reset_epoch=1 and equal rev/after_seq resets and receives S1 in place after restart+rebuild."""
+    claude_root = tmp_path / "claude"
+    proj = claude_root / "proj-t14"
+    proj.mkdir(parents=True)
+    uid = "33333333-aaaa-4bbb-8ccc-000000000014"
+    s1 = "aaaaaaaa-3333-4444-8555-000000000014"
+    f = proj / f"{uid}.jsonl"
+    f.write_text("\n".join(json.dumps(x) for x in _midturn_t1_lines(s1)) + "\n", encoding="utf-8")
+
+    db_path = tmp_path / "v2.sqlite3"
+    sid, _, _, _ = _seed_gen1_pre_rebuild_store(db_path, f, uid)
+
+    rdr0 = v2reader.V2Reader(db_path, engine_db_path=None, process_generation=0)
+    try:
+        rdr0.notify({sid: 0}, reset_sids={sid})
+        pane_before = rdr0.get_turns(sid)
+        assert pane_before is not None
+        kept_epoch = pane_before["reset_epoch"]
+        assert kept_epoch == 1
+        kept_after_seq = pane_before["turns"][-1]["seq"]
+    finally:
+        rdr0.close()
+
+    _, upd1, rdr1 = _make_claude_updater_and_reader(tmp_path, claude_root, process_generation=1)
+    try:
+        upd1.tick()
+        fresh = rdr1.get_turns(sid)
+        assert fresh is not None
+        published_rev = fresh["rev"]
+
+        # Poll with the new server's exact published rev, plus the pane's kept pre-restart epoch (1) and after_seq.
+        res = rdr1.get_turns(sid, after_seq=kept_after_seq, rev=published_rev, reset_epoch=kept_epoch)
+        assert res is not None
+        assert res["reset"] is True, res
+        assert res["reset_epoch"] == (1 << 32) + 1
+        assert [(t["seq"], t["native_turn_id"], t["role"]) for t in res["turns"]] == [
+            (0, "u1", "user"),
+            (1, "msg_m1", "assistant"),
+            (2, s1, "user"),
+            (3, "msg_m2", "assistant"),
+        ]
+    finally:
+        upd1.stop()
+        rdr1.close()
+
+
+def test_each_server_start_takes_a_new_generation(tmp_path: Path):
+    """T19: build_server increments cursors['server:generation'] inside BEGIN IMMEDIATE and wires V2Reader(process_generation)."""
+    claude_root = tmp_path / "claude"
+    proj = claude_root / "proj-t19"
+    proj.mkdir(parents=True)
+    uid = "33333333-aaaa-4bbb-8ccc-000000000019"
+    f = proj / f"{uid}.jsonl"
+    f.write_text(_claude_jsonl_line("user", "u1", "2026-12-14T14:00:00Z", "hello"), encoding="utf-8")
+
+    db_path, upd, rdr = _make_claude_updater_and_reader(tmp_path, claude_root)
+    try:
+        upd.tick()
+    finally:
+        upd.stop()
+        rdr.close()
+    sid = f"cc-{uid}"
+
+    srv1 = v2server.build_server(
+        host="127.0.0.1",
+        port=0,
+        db_path=db_path,
+        start_updater=False,
+        updater_kwargs={"engine_db_path": None},
+        quiet_logs=True,
+    )
+    try:
+        r1 = srv1.v2_reader.get_turns(sid)
+        assert r1 is not None and r1["reset_epoch"] == 1 * (2**32)
+    finally:
+        srv1.v2_reader.close()
+        srv1.server_close()
+
+    srv2 = v2server.build_server(
+        host="127.0.0.1",
+        port=0,
+        db_path=db_path,
+        start_updater=False,
+        updater_kwargs={"engine_db_path": None},
+        quiet_logs=True,
+    )
+    try:
+        ro = v2db.open_ro(db_path)
+        try:
+            gen_cur = v2db.get_cursor(ro, "server:generation")
+        finally:
+            ro.close()
+        assert gen_cur == {"generation": 2}
+        r2 = srv2.v2_reader.get_turns(sid)
+        assert r2 is not None and r2["reset_epoch"] == 2 * (2**32)
+    finally:
+        srv2.v2_reader.close()
+        srv2.server_close()
+
+
+def test_response_marker_is_never_newer_than_its_turns(tmp_path: Path, monkeypatch):
+    """T21: get_turns samples reset_epoch before obtaining the entry, so a reset notified in between never stamps old turns."""
+    claude_root = tmp_path / "claude"
+    proj = claude_root / "proj-t21"
+    proj.mkdir(parents=True)
+    uid = "33333333-aaaa-4bbb-8ccc-000000000021"
+    f = proj / f"{uid}.jsonl"
+    f.write_text(
+        _claude_jsonl_line("user", "u1", "2026-12-14T14:00:00Z", "first")
+        + _claude_jsonl_line("assistant", "a1", "2026-12-14T14:00:01Z", "reply"),
+        encoding="utf-8",
+    )
+
+    _, upd, rdr = _make_claude_updater_and_reader(tmp_path, claude_root)
+    try:
+        upd.tick()
+        sid = f"cc-{uid}"
+        first = rdr.get_turns(sid)
+        assert first is not None and first["reset_epoch"] == 0
+        pane_rev = first["rev"]
+        pane_after = first["turns"][-1]["seq"]
+
+        orig_load = rdr._load_or_refresh_entry
+        fired = {"done": False}
+
+        def _load_then_notify(*args, **kwargs):
+            entry = orig_load(*args, **kwargs)
+            if not fired["done"]:
+                fired["done"] = True
+                rdr.notify({sid: 0}, reset_sids={sid})
+            return entry
+
+        monkeypatch.setattr(rdr, "_load_or_refresh_entry", _load_then_notify)
+        resp1 = rdr.get_turns(sid, after_seq=pane_after, rev=pane_rev, reset_epoch=first["reset_epoch"])
+        monkeypatch.setattr(rdr, "_load_or_refresh_entry", orig_load)
+
+        assert fired["done"] is True
+        assert resp1 is not None
+        assert resp1["reset_epoch"] == first["reset_epoch"]
+
+        # Remove LRU and _last_rev entries so next load publishes sessions.rev (equal to pane_rev).
+        with rdr._cache_lock:
+            rdr._lru.pop(sid, None)
+            rdr._last_rev.pop(sid, None)
+
+        resp2 = rdr.get_turns(sid, after_seq=pane_after, rev=resp1["rev"], reset_epoch=resp1["reset_epoch"])
+        assert resp2 is not None
+        assert resp2["reset"] is True, resp2
+        assert resp2["reset_epoch"] == first["reset_epoch"] + 1
+    finally:
+        upd.stop()
+        rdr.close()
+
+
+def test_pending_load_across_reset_and_capacity_eviction_keeps_no_old_prefix(tmp_path: Path, monkeypatch):
+    """T22: capacity eviction preserves _dirty_history so a pending load across a reset installs dirty from seq 0."""
+    claude_root = tmp_path / "claude"
+    proj = claude_root / "proj-t22"
+    proj.mkdir(parents=True)
+    uid_a = "33333333-aaaa-4bbb-8ccc-000000000022"
+    uid_b = "33333333-aaaa-4bbb-8ccc-000000000122"
+    fa = proj / f"{uid_a}.jsonl"
+    fb = proj / f"{uid_b}.jsonl"
+    fa.write_text(
+        _claude_jsonl_line("user", "u1", "2026-12-14T14:00:00Z", "u1 long text for shrink")
+        + _claude_jsonl_line("assistant", "a1", "2026-12-14T14:00:01Z", "a1 long text for shrink")
+        + _claude_jsonl_line("user", "u2", "2026-12-14T14:00:02Z", "u2 old turn to be replaced")
+        + _claude_jsonl_line("assistant", "a2", "2026-12-14T14:00:03Z", "a2 long text for shrink")
+        + _claude_jsonl_line("user", "u3", "2026-12-14T14:00:04Z", "u3 trailing turn")
+        + _claude_jsonl_line("assistant", "a3", "2026-12-14T14:00:05Z", "a3 trailing turn"),
+        encoding="utf-8",
+    )
+    fb.write_text(_claude_jsonl_line("user", "ub1", "2026-12-14T14:00:00Z", "session B"), encoding="utf-8")
+
+    db_path, upd, rdr = _make_claude_updater_and_reader(tmp_path, claude_root, cache_max=1)
+    try:
+        upd.tick()
+        sid_a = f"cc-{uid_a}"
+        sid_b = f"cc-{uid_b}"
+        real_a = os.path.realpath(str(fa))
+
+        pane0 = rdr.get_turns(sid_a)
+        assert pane0 is not None and pane0["turn_count"] == 6
+        old_epoch = pane0["reset_epoch"]
+        old_rev = pane0["rev"]
+        old_after = pane0["turns"][-1]["seq"]
+
+        # Mark A's cached entry dirty from seq 3 (keeps old prefix u1, a1, u2).
+        rdr.notify({sid_a: 3})
+
+        # Rewrite A shorter as u1, a1, uX, a2 (shrink reset) and commit without delivering notify yet.
+        fa.write_text(
+            _claude_jsonl_line("user", "u1", "2026-12-14T14:00:00Z", "u1")
+            + _claude_jsonl_line("assistant", "a1", "2026-12-14T14:00:01Z", "a1")
+            + _claude_jsonl_line("user", "uX", "2026-12-14T14:00:02Z", "uX")
+            + _claude_jsonl_line("assistant", "a2", "2026-12-14T14:00:03Z", "a2"),
+            encoding="utf-8",
+        )
+        changed: dict[str, int] = {}
+        resets: set[str] = set()
+        assert upd._ingest_claude_file(Path(real_a), changed, reset_sids=resets) is True
+        upd._conn.commit()
+        assert sid_a in resets
+
+        orig_row_to_turn = v2reader._row_to_turn
+        interleaved = {"done": False}
+
+        def _row_to_turn_with_reset_and_eviction(*args, **kwargs):
+            if not interleaved["done"] and kwargs.get("session_id") == sid_a:
+                interleaved["done"] = True
+                rdr.notify(changed, reset_sids=resets)
+                # Serving B with cache_max=1 capacity-evicts A while A's load is pending.
+                b_res = rdr.get_turns(sid_b)
+                assert b_res is not None
+            return orig_row_to_turn(*args, **kwargs)
+
+        monkeypatch.setattr(v2reader, "_row_to_turn", _row_to_turn_with_reset_and_eviction)
+        resp1 = rdr.get_turns(sid_a, after_seq=old_after, rev=old_rev, reset_epoch=old_epoch)
+        monkeypatch.setattr(v2reader, "_row_to_turn", orig_row_to_turn)
+
+        assert interleaved["done"] is True
+        assert resp1 is not None
+        assert resp1["reset_epoch"] == old_epoch
+
+        resp1_tail = resp1["turns"][-1]["seq"] if resp1["turns"] else -1
+        resp2 = rdr.get_turns(sid_a, after_seq=resp1_tail, rev=resp1["rev"], reset_epoch=resp1["reset_epoch"])
+        assert resp2 is not None
+        assert resp2["reset"] is True, resp2
+
+        ro = v2db.open_ro(db_path)
+        try:
+            sql_rows = ro.execute(
+                "SELECT seq, native_turn_id FROM turns WHERE session_id = ? ORDER BY seq ASC",
+                (sid_a,),
+            ).fetchall()
+        finally:
+            ro.close()
+        expected = [(r["seq"], r["native_turn_id"]) for r in sql_rows]
+        assert expected == [(0, "u1"), (1, "msg_a1"), (2, "uX"), (3, "msg_a2")]
+        assert [(t["seq"], t["native_turn_id"]) for t in resp2["turns"]] == expected
+    finally:
+        upd.stop()
+        rdr.close()

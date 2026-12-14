@@ -192,7 +192,7 @@ def _public_turn(
 #   id=opc-v2@V2Reader,
 #   slice_labels=opc-v2,opc-v2-reader,
 #   kind=ast,
-#   comment=Sole serialized reader over v2.sqlite3 (one mode=ro connection guarded by one lock), bounded 20-conversation RAM LRU with generation-guarded invalidation, commit-before-notify convergence (meta_only never absorbs sessions.rev changes and dirty turn reloads monotonically advance published rev with exact min_dirty_seq _rev_changes), reset_epoch convergence, Room.turns fallback (zero raw archive.sqlite3 SQL), and in-memory Room programs/managers/context/marks/turn-items snapshot (with get_programs merging Room and v2.sqlite3:sessions LIMIT 300) refreshed via updater notify() or immediate mark writeback with zero reader polling threads. Reset epochs, the revision history and its floor are process-local RAM that a restart starts at 0 and empty; a published rev is max(SQL rev, previous published + 1) and can pass sessions.rev; a clean cached entry is returned with no SQL read until notify() marks it dirty or it leaves the LRU; a dirty reload joins rows from dirty_from onto the cached prefix; get_turns resends from seq 0 on an epoch change or a shorter cached tail, from the recorded dirty_from when the client rev is at or above the floor, and otherwise only the last 6 turns. get_turns samples the entry and the epoch under separate lock holds; a missing session row is observed, then request_ingest is awaited up to 3 s without holding that observation (False or a timeout serves Room.turns); _last_rev is bounded, and a prune eviction drops the entry and _last_rev but keeps the reset epoch, after which the next load publishes sessions.rev. A load copies the cached turns and both generations under the cache lock, releases it for SQL and writes back unless a prune eviction moved the eviction generation; a capacity eviction drops the entry and its dirty history and advances no generation, so a load in flight across a reset can join an old dirty prefix to the rebuilt suffix and, with the reset's dirty-from-zero record gone, install that mixed entry as meta_dirty; the next metadata-only refresh sees the same sessions.rev, keeps those turns, and get_turns resends them from seq 0 under the new reset epoch.,
+#   comment=Sole serialized reader over v2.sqlite3 (one mode=ro connection guarded by one lock), bounded 20-conversation RAM LRU with generation-guarded invalidation, commit-before-notify convergence (meta_only never absorbs sessions.rev changes and dirty turn reloads monotonically advance published rev with exact min_dirty_seq _rev_changes), reset_epoch convergence, Room.turns fallback (zero raw archive.sqlite3 SQL), and in-memory Room programs/managers/context/marks/turn-items snapshot (with get_programs merging Room and v2.sqlite3:sessions LIMIT 300) refreshed via updater notify() or immediate mark writeback with zero reader polling threads. The revision history, its floor and the per-session reset counts are process-local RAM that a restart starts empty; every published reset_epoch is process_generation (taken by build_server in the cursors row server:generation) times 2^32 plus the resets notified in this process, so no value repeats across server starts; a published rev is max(SQL rev, previous published + 1) and can pass sessions.rev; a clean cached entry is returned with no SQL read until notify() marks it dirty or it leaves the LRU; a dirty reload joins rows from dirty_from onto the cached prefix; get_turns resends from seq 0 on an epoch change, a shorter cached tail or a client rev outside floor..published rev, and otherwise from the recorded dirty_from; it samples the epoch before it obtains the entry, so a response's marker is never newer than its turns. A missing session row is observed, then request_ingest is awaited up to 3 s without holding that observation (False or a timeout serves Room.turns); _last_rev is bounded, and a prune eviction drops the entry, _last_rev and the dirty history but keeps the reset epoch, after which the next load publishes sessions.rev. A load copies the cached turns and both generations under the cache lock, releases it for SQL and writes back unless a prune eviction moved the eviction generation; a capacity eviction drops only the entry, so a load in flight when a notice lands still reads that notice's dirty record at its writeback and installs its entry dirty from seq 0 when a reset landed: no cached entry keeps a row from before a counted reset.,
 # ]
 class V2Reader:
     def __init__(
@@ -201,10 +201,12 @@ class V2Reader:
         *,
         cache_max: int = DEFAULT_CACHE_MAX,
         engine_db_path: Path | str | None | Any = marks_bridge.USE_DEFAULT_ENGINE_DB,
+        process_generation: int = 0,
     ) -> None:
         self.db_path = Path(db_path)
         self.cache_max = max(1, int(cache_max))
         self._engine_db_arg = engine_db_path
+        self._epoch_base = int(process_generation) << 32
 
         self._db_lock = threading.Lock()
         self._conn: sqlite3.Connection | None = None
@@ -757,8 +759,7 @@ class V2Reader:
             self._lru[sid] = entry
             self._lru.move_to_end(sid)
             while len(self._lru) > self.cache_max:
-                evicted_k, _ = self._lru.popitem(last=False)
-                self._dirty_history.pop(evicted_k, None)
+                self._lru.popitem(last=False)
         return entry
 
     def _read_room_turns_fallback(self, sid: str) -> dict[str, Any] | None:
@@ -900,6 +901,9 @@ class V2Reader:
         meta = self._overlay_live_meta(sid, entry["meta"])
         return {"ok": True, "session": meta, "context": meta.get("context"), "rev": entry["rev"], "turn_count": len(entry["turns"]), "source": entry["source"]}
 
+    def _published_epoch(self, sid: str) -> int:
+        return self._epoch_base + self._reset_epoch.get(sid, 0)
+
     def get_turns(
         self,
         raw_id: str,
@@ -916,12 +920,12 @@ class V2Reader:
         if not sid:
             return None
         self._ensure_room_enrichment(sid, on_demand_room, always_refresh=False)
+        with self._cache_lock:
+            cur_epoch = self._published_epoch(sid)
         entry = self._load_or_refresh_entry(sid, on_demand_ingest=on_demand_ingest)
         if entry is None:
             return None
 
-        with self._cache_lock:
-            cur_epoch = self._reset_epoch.get(sid, 0)
         last_seq = entry["turns"][-1]["seq"] if entry["turns"] else -1
         did_reset = (reset_epoch is not None and reset_epoch != cur_epoch) or (after_seq >= 0 and last_seq < after_seq)
 
@@ -936,14 +940,14 @@ class V2Reader:
                         and not cached.get("dirty")
                         and not cached.get("meta_dirty")
                         and cached["rev"] == rev
-                        and self._reset_epoch.get(sid, 0) == cur_epoch
+                        and self._published_epoch(sid) == cur_epoch
                     ):
                         self._cond.wait(timeout=capped)
+                with self._cache_lock:
+                    cur_epoch = self._published_epoch(sid)
                 entry = self._load_or_refresh_entry(sid)
                 if entry is None:
                     return None
-                with self._cache_lock:
-                    cur_epoch = self._reset_epoch.get(sid, 0)
                 last_seq = entry["turns"][-1]["seq"] if entry["turns"] else -1
                 did_reset = (reset_epoch is not None and reset_epoch != cur_epoch) or (after_seq >= 0 and last_seq < after_seq)
             if not did_reset and entry["rev"] == rev and after_seq >= last_seq:
@@ -960,8 +964,8 @@ class V2Reader:
                     "has_more": False,
                 }
 
-        # Use exact recorded min_dirty_seq when rev advanced (catching patch_tool_result >6 turns back),
-        # or resend from seq 0 on inode/truncation reset_epoch change.
+        # Use exact recorded min_dirty_seq when rev advanced inside floor..published rev,
+        # or resend from seq 0 on reset or an unaccounted client rev.
         effective_after = after_seq
         if did_reset:
             effective_after = -1
@@ -969,14 +973,15 @@ class V2Reader:
             with self._cache_lock:
                 floor = self._rev_changes_floor.get(sid)
                 changes = list(self._rev_changes.get(sid, ()))
-            if floor is not None and rev >= floor:
+            if floor is not None and floor <= rev <= entry["rev"]:
                 changed_after = [mseq for r, mseq in changes if r > rev]
                 if changed_after:
                     effective_after = min(after_seq, min(changed_after) - 1)
                 else:
                     effective_after = after_seq
             else:
-                effective_after = max(-1, after_seq - 6)
+                did_reset = True
+                effective_after = -1
 
         limit = max(1, min(int(limit), 2000))
         sliced = [t for t in entry["turns"] if t["seq"] > effective_after]
