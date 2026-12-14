@@ -3169,7 +3169,7 @@ class Host:
 
     # @beacon[
     #   id=opc@Host.reinstate,
-    #   slice_labels=opc-basic,opc-history,
+    #   slice_labels=opc-basic,opc-history,opc-host-store,
     #   kind=ast,
     #   comment=Lift a completed Claude forget tombstone or insert its original record without state overlays; preserve identity and labels and seed restored raw stream ends. Neon originals are file-only restores and never reinstate host rows.,
     # ]
@@ -3444,7 +3444,7 @@ class Host:
     #   id=opc@Host.maintain_working_store,
     #   slice_labels=opc-host-store,opc-stores,
     #   kind=ast,
-    #   comment=Run bounded surviving Neon closure, forgotten observations and seven-day recovery/control TTL maintenance, then the unchanged adaptive five-millisecond idle-gated page reclaim; no conversation table or Projector is consulted.,
+    #   comment=Run a 20 ms cooperative control-store maintenance slice per 1 s tick: Neon closure_slice, forgotten observations, 7-day finished recovery and 30d/90d control TTL expiry, then idle-gated adaptive 5 ms page reclaim; no conversation table or Projector exists, and exceptions are swallowed into a discarded summary dict.,
     # ]
     async def maintain_working_store(self, *, limit=250):
         """One cooperative control-store maintenance pass; no retired working-store payload."""
@@ -4212,6 +4212,12 @@ class Host:
             raise ValueError("the base's stored run directory is gone (pruned?), so it cannot be forked")
         return base
 
+    # @beacon[
+    #   id=opc@Host.account_status,
+    #   slice_labels=opc-host-core,opc-claude-host-sessions,
+    #   kind=ast,
+    #   comment=Report default_for_new_work from selected_account() and running_accounts by scanning unsettled non-tombstone Catalog cards plus self.sessions, checking raw witness(pid) for non-resident records.,
+    # ]
     def account_status(self):
         """Default for future starts and actual logins still held by native process owners. A stored record's process
         can be alive only while its owner is not proved gone, so only the unsettled cards' records are read, each by
@@ -4237,7 +4243,7 @@ class Host:
 
     # @beacon[
     #   id=opc@Host.use_account,
-    #   slice_labels=opc-basic,opc-claude-seats,
+    #   slice_labels=opc-basic,opc-claude-seats,opc-claude-host-sessions,
     #   kind=ast,
     #   comment=Choose the default for new native generations without launch-lock or live-turn waits: resolve enrolled login off-loop, commit only the atomic selector/shared links, and report actual accounts still running; no process or restart-history mutation.,
     # ]
@@ -4251,7 +4257,7 @@ class Host:
 
     # @beacon[
     #   id=opc@Host.admit_account,
-    #   slice_labels=opc-claude-seats,
+    #   slice_labels=opc-claude-seats,opc-claude-host-sessions,
     #   kind=ast,
     #   comment=Capture one account and route before quota admission: every native fork follows its actual base through capture_fork_account, including plain seats and pre-passes; self-forks retain their binding proof and resumed forks follow their own recorded route. Fresh work still takes the selected default; only the expiry owner pins recovery routes.,
     # ]
@@ -4912,7 +4918,7 @@ class Host:
 
     # @beacon[
     #   id=opc@Host.resume_snapshot,
-    #   slice_labels=opc-claude-seats,
+    #   slice_labels=opc-claude-seats,opc-claude-host-sessions,
     #   kind=ast,
     #   comment=Resume the exact stored snapshot through the sole launch owner. Ordinary resumes capture the selected annual revision while retaining the same default and fork affinity rules; an exact expiry ticket alone pins stored OAuth.,
     # ]
@@ -5309,6 +5315,12 @@ class Host:
                     await self.retire_generation_stdout(record, generation)
                     await asyncio.sleep(0)
 
+    # @beacon[
+    #   id=opc@Host.hold,
+    #   slice_labels=opc-host-core,opc-claude-host-sessions,
+    #   kind=ast,
+    #   comment=Admit a standing hold (tenure, base or stays) on a Claude session under command_lock, refusing forgotten tombstones, clearing settled_since, persisting on sessions.record and returning the updated card/1.,
+    # ]
     async def hold(self, params):
         """Admit a session hold (class tenure, base or stays) under command_lock; survives resume, refuses forgotten (§4.11)."""
         from .card_writer import claude_card
@@ -5455,6 +5467,12 @@ class Host:
             task.add_done_callback(session.control_tasks.discard)
             return {'ok': True, 'status': 'queued'}
 
+    # @beacon[
+    #   id=opc@Host.release,
+    #   slice_labels=opc-host-core,opc-claude-host-sessions,
+    #   kind=ast,
+    #   comment=Release a standing hold matching ref on a Claude session under command_lock, refusing forgotten tombstones, updating sessions.record so the settled clock can resume, and returning the updated card/1.,
+    # ]
     async def release(self, params):
         """Release a standing hold matching ref under command_lock and restart the settled clock (§4.11)."""
         from .card_writer import claude_card
@@ -5846,7 +5864,7 @@ class Host:
     #   id=opc@Host.dispatch,
     #   slice_labels=opc-basic,opc-host-core,opc-neon-host,
     #   kind=ast,
-    #   comment=Dispatch surviving native actuators, exact receipts, typed reads and singular incident resolution without changing admission policy; expose open escalations, keep Neon control reads routable during a stop, and omit retired Claude rows/replay/working-store and Neon events/tool_step routes.,
+    #   comment=Dispatch core Claude and Antigravity verbs, exact receipts, typed reads, top-level drain alias to Neon and singular incident resolution; self.stopping allows Neon reads and neon_gate(status) but omits delivery; health.implemented still advertises internal/sub-routed names (mcp_status, mcp_reconnect, context_tool_rebind, forget_neon) and stale collection_scope text despite read-only Collector; retired rows/replay/working-store and Neon events/tool_step routes are absent.,
     # ]
     async def dispatch(self, packet, reply=None):
         """Dispatch each runtime to its owner; surviving typed Neon control reads remain available during a stop."""

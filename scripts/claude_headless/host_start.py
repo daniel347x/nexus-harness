@@ -68,6 +68,12 @@ def clean_host_env(environ=None) -> dict[str, str]:
     return service_env.child_environment(os.environ if environ is None else environ)[0]
 
 
+# @beacon[
+#   id=opc@write_start_receipt,
+#   slice_labels=opc-host-core,opc-claude-restart,
+#   kind=ast,
+#   comment=Write private claude-host-start/1 receipt to host-start-receipt.json carrying host_pid, process_witness, phase (initializing/bound/initialization_failed), account and published source identity; read by restart.py and start_after_reboot.sh.,
+# ]
 def write_start_receipt(root, socket_path, *, operation_id=None, start_token=None,
                         phase='initializing', account=None, error=None, source=_UNSET):
     from .accounts import _write, selector_snapshot

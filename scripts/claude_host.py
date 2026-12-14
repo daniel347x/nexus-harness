@@ -31,9 +31,9 @@ STATUS_METHODS = frozenset({
 
 # @beacon[
 #   id=opc@claude_host_main,
-#   slice_labels=opc-basic,opc-claude-restart,opc-runtime-code,opc-runtime-compat,
+#   slice_labels=opc-basic,opc-claude-restart,opc-runtime-code,opc-runtime-compat,opc-host-core,
 #   kind=ast,
-#   comment=Starts or serves the bound published snapshot's host file carrying host.lock through detached spawn, forwarding hidden test-host-only --_test-config-dir (refused on production STATE_ROOT in Host.__init__) so isolated test hosts keep Claude transcripts outside ~/.claude/projects/. Start builds the host's environment (service_env.service_environment) and passes it; serve replaces itself once with that environment before any lock, fork or socket and forks the Reader parent before Host; failure receipts record startup source.,
+#   comment=Host CLI entry (serve, start, call, reader): carries host.lock through detached spawn, builds host env via service_env.service_environment (serve re-execs once before locks/forks/sockets), forks reader.fork_parent before Host.__init__, writes host-start-receipt.json (swallowing receipt write errors on initialization_failed), and forwards test-only --_test-config-dir.,
 # ]
 def main(*, fork_parent=False):
     """``fork_parent``: only the program's own entry (``python claude_host.py serve``) forks the Reader's fork parent;

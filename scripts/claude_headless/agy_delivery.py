@@ -262,12 +262,6 @@ class Delivery:
         from .agy_lifecycle import _select_records
         return _select_records(self.store, 'batch', self.sid, '1', (), predicate)
 
-    # @beacon[
-    #   id=opc-neon-host@Delivery.put,
-    #   slice_labels=opc-neon-host,
-    #   kind=ast,
-    #   comment=Persist a result through the ordinary Store transaction and durability hook; this thin boundary makes reconciliation from a status read advance versions and sync even when the result body is unchanged.,
-    # ]
     def put(self, result):
         self.store.agy_put('result', self.sid, result, result['result_id'])
 
@@ -1148,7 +1142,7 @@ class Delivery:
     #   id=opc-neon-host@Delivery.report,
     #   slice_labels=opc-neon-host,
     #   kind=ast,
-    #   comment=Read all execution results and source coverage to project current-turn completeness plus historical counts; compact=True emits only incomplete required results as slim scalar rows without proof objects or delivered latest-batch arrays (full proofs stay in compact=False and delivery_page), and performs no reconciliation.,
+    #   comment=Read and JSON-decode every agy_delivery row for the execution unpaged plus source coverage to project current-turn completeness and historical counts; compact=True slims only emitted JSON (never the full-history decode) and performs no reconciliation.,
     # ]
     def report(self, *, compact=False):
         """Every unresolved result remains visible; compact status is not a result-data cap.

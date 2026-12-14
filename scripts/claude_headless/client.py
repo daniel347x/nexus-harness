@@ -240,7 +240,7 @@ class Client:
     #   id=opc@Client.request,
     #   slice_labels=opc-claude-restart,opc-claude-seats,opc-host-core,
     #   kind=ast,
-    #   comment=One packet after connect, carrying this process's caller label (P1 §5.1: OC_HOST_CALLER or the entry script's stem); a required call (connect_wait) refused with the exact ReaderUnavailable envelope, which read nothing, asks again under the connect-wait rules (0.25 s to 2 s apart, a notice from 5 s, the caller's deadline); an observer makes one attempt. Never a resend after a possible write.,
+    #   comment=One packet after connect, carrying this process's caller label (OC_HOST_CALLER or entry script stem); a required call (connect_wait) refused with the exact ReaderUnavailable envelope, which read nothing, retries under connect-wait backoff (0.25 s to 2 s apart, notice from 5 s, caller deadline); an observer makes one attempt. Never resends after a possible write.,
     # ]
     def request(self, method, *, connect_wait=False, deadline=None, on_reconnect=None, **params):
         """One packet after connect. A gap callback may refresh capabilities before that packet.

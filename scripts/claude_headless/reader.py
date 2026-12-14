@@ -920,7 +920,7 @@ def _handoff_message(packet, context=None, took=None, flushed=None, via=None):
 #   id=opc@reader.ChildLink,
 #   slice_labels=opc-claude-restart,opc-host-core,
 #   kind=ast,
-#   comment=A child of the fork parent the core keeps alive (Reader front, query/bulk workers, door and Projector): forked on request running an entry already in memory with its own comm and socket pair, ended by core EOF, restarted with 1 s to 30 s backoff, reading non-blocking packets with recvmsg(65536) and failing visibly on MSG_TRUNC or malformed JSON/non-dict payloads. start() waits a bounded time for ready; send() never blocks.,
+#   comment=A child of the fork parent the core keeps alive (Reader front, query/bulk workers and door; no Projector): forked on request running an entry already in memory with its own comm and socket pair, ended by core EOF, restarted with 1 s to 30 s backoff, reading non-blocking packets with recvmsg(65536) and failing visibly on MSG_TRUNC or malformed JSON/non-dict payloads. start() waits a bounded time for ready; send() never blocks.,
 # ]
 class ChildLink:
     """One child of the fork parent, kept alive by the core: forked on request running ``entry`` (``'reader'``, or a
@@ -1088,7 +1088,7 @@ class ChildLink:
 #   id=opc@reader.ReaderLink,
 #   slice_labels=opc-claude-restart,opc-host-core,
 #   kind=ast,
-#   comment=The core's side of the Reader, a ChildLink for its front plus one per query process, the bulk one and the door (DECISION [ap:QEPPTB]; each restarted with its own backoff): started by serve before the public socket binds while the switch is on, all of them awaited within the start bound; broker and broker_door hand each worker, and the door, and the current front the two ends of one socket pair, never waiting; numbers read from status messages and the door's page without waiting (the front's stage histograms among them, kept across its restarts for health.reader.stages; handed_off and refused count the core's hand-offs and the door's); hand_off is one non-blocking send_fds carrying the front door's stamps, refused at once while it cannot take one; watch_file names an extra database whose data_version wakes held callers (item 69, 3). Never awaited, never an automatic fallback onto the core.,
+#   comment=The core's side of the Reader, a ChildLink for its front plus one per query process, the bulk worker and the door (each restarted with its own backoff): started by serve before the public socket binds while the switch is on, all awaited within the start bound; broker and broker_door hand workers, door and front socket pairs without waiting; stats come from status messages and DoorPage (preserving stage histograms across restarts); hand_off is one non-blocking send_fds, refused at once when full; watch_file names an extra database whose data_version wakes held callers. Never awaited, never an automatic fallback onto the core.,
 # ]
 class ReaderLink(ChildLink):
     """The core's side of the Reader: its switch, its numbers and the one non-blocking hand-off to its front, and the
@@ -1829,7 +1829,7 @@ def _writer_carrier(packet):
 #   id=opc@reader.decorate_writer,
 #   slice_labels=opc-host-core,
 #   kind=ast,
-#   comment=Shared pure CorePage writer-age helper (part 1 R8): stamps fresh tick_age_ms/stalled on card1 carriers and every changes answer (including unchanged deadline answers) with one 8-byte monotonic read and zero SQLite, lock or core waits; called in workers for unfenced answers and in the Reader front for fenced answers only after syncer.fence_covered releases them.,
+#   comment=Shared pure CorePage writer-age helper: stamps fresh tick_age_ms/stalled on card1 carriers and every changes answer (including unchanged deadline answers) with one 8-byte monotonic read and zero SQLite, lock or core waits; called in workers for unfenced answers and in the Reader front for fenced answers only after syncer.fence_covered releases them.,
 # ]
 def decorate_writer(core_page, packet, result):
     """Decorate only ``card1`` carriers, and every ``changes`` answer (including unchanged held ``changes`` deadline
@@ -1938,7 +1938,7 @@ class _Reads:
     #   id=opc@reader._Reads.answer,
     #   slice_labels=opc-host-core,
     #   kind=ast,
-    #   comment=Run one Reader answer inside its read-only snapshot, capture any durability fence via syncer.reader_fence, and return immediately without waiting (part 1 R8); stamps CorePage writer age via decorate_writer only when unfenced.,
+    #   comment=Run one Reader answer inside its read-only snapshot, capture any durability fence via syncer.reader_fence, and return immediately without waiting; stamps CorePage writer age via decorate_writer only when unfenced.,
     # ]
     def answer(self, packet, context=None, *, with_fence=False):
         """The core's reply to ``packet``, as ``Host.connection`` would build it: result or error envelope.
@@ -1972,7 +1972,7 @@ class _Reads:
     #   id=opc@reader._Reads.look,
     #   slice_labels=opc-host-core,
     #   kind=ast,
-    #   comment=Run one held-request look inside its read-only snapshot, capture any durability fence via syncer.reader_fence, and return immediately without waiting (part 1 R8); stamps CorePage writer age via decorate_writer only when unfenced.,
+    #   comment=Run one held-request look inside its read-only snapshot, capture any durability fence via syncer.reader_fence, and return immediately without waiting; stamps CorePage writer age via decorate_writer only when unfenced.,
     # ]
     def look(self, packet, ready, since, context=None, *, with_fence=False):
         """One snapshot for a held request: its ordinary answer (so its own refusals come at once, never after a
@@ -3116,7 +3116,7 @@ class _Request:
 #   id=opc@reader._worker_main,
 #   slice_labels=opc-basic,opc-host-core,
 #   kind=ast,
-#   comment=Runs one query or bulk worker in its own inherited interpreter with a read-only connection and per-statement VM budget; shared host read code ends its snapshot and returns immediately with any durability fence on its reply frame (never waiting), stamping CorePage writer age via decorate_writer only when unfenced (part 1 R8).,
+#   comment=Runs one query or bulk worker in its own inherited interpreter with a read-only connection and per-statement VM budget; shared host read code ends its snapshot and returns immediately with any durability fence on its reply frame (never waiting), stamping CorePage writer age via decorate_writer only when unfenced.,
 # ]
 def _worker_main(sock, config):
     """A Reader worker process (called as ``_worker_main(sock, config)`` in a fresh fork of the fork parent, as any

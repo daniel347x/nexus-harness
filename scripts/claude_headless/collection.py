@@ -63,7 +63,7 @@ def start_readback(host, session, event_kind, **detail):
 #   id=opc@observe_readback,
 #   slice_labels=opc-basic,opc-claude-host-sessions,
 #   kind=ast,
-#   comment=Observes the collector or restart probe for at most 30 seconds: a correlated current-PID initialize response followed by a fresh ordered task level is proof; late or changed evidence abandons observation without cancelling native work.,
+#   comment=Observes a seed_readback or settle_for_restart probe for at most 30 seconds: a correlated current-PID initialize response followed by a fresh ordered task level is proof; late or changed evidence abandons observation without cancelling native work.,
 # ]
 async def observe_readback(host, session, probe, *, tolerate_unknown_level, automatic=True):
     """Observe one readback until its fresh task snapshot, or name why it cannot settle.
@@ -105,7 +105,7 @@ def snapshot_refusal(probe):
 #   id=opc@collect_settled_process,
 #   slice_labels=opc-basic,opc-claude-host-sessions,
 #   kind=ast,
-#   comment=Under the Send gate checks the class grace through may_close (Collector.check_automatic), reinitializes an owned PID and requires its fresh idle empty-task snapshot plus every shared hold before EOF with its typed collector decider; unknown or late readback never closes. Under group sync (line R2, item 94(c)) its commits are deferred scopes between awaits, the close's own journal inline before the writer ends input. Claude control facts are retained directly without lifecycle event writes.,
+#   comment=Uncalled dead code (zero production callers; Engine Close -> Host.close_session owns automatic close policy and Collector has no tick): legacy automatic idle-reaper path that checked may_close, probed initialize/task readback and closed input under deferred group scopes.,
 # ]
 async def collect_session(host, session, *, decider_obj=None):
     """No reference counts: a push-observed class grace via ``may_close`` followed by native state/level readback.
@@ -273,9 +273,9 @@ def command_line(argv, limit=400):
 
 # @beacon[
 #   id=opc@settle_for_restart,
-#   slice_labels=opc-basic,opc-claude-restart,
+#   slice_labels=opc-basic,opc-claude-restart,opc-claude-host-sessions,
 #   kind=ast,
-#   comment=Guarded-restart settle for a session held only by an unknown task level: the collector's native readback first (settled = closable through close_input); only if it cannot answer, and allow_stop, the process-tree proof then one SIGTERM, reported by name. Never a blind kill. Claude control facts are retained directly without lifecycle event writes.,
+#   comment=Settle a Claude session held only by an unknown task level (called by guarded restart and Supervisor.consider_quota_close with allow_stop=False): runs native initialize/task readback first so close_input can proceed, or if allow_stop is true and the process-tree proof holds, sends one SIGTERM; never a blind kill.,
 # ]
 async def settle_for_restart(host, session, *, allow_stop=False, descendants_fn=process_descendants):
     """Settle one session whose only operator hold is "native background task level is unknown".

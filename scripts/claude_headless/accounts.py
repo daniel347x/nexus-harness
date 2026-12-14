@@ -301,6 +301,12 @@ def login_expiry_key(binding):
     return 'login-expiry:' + hashlib.sha256(json.dumps(binding, sort_keys=True).encode()).hexdigest()
 
 
+# @beacon[
+#   id=opc@known_login_expiry,
+#   slice_labels=opc-host-store,opc-claude-host-sessions,
+#   kind=ast,
+#   comment=Direct read-only SQLite reader opening host.sqlite3 outside the host to look up meta['login-expiry:*'] (falling back to scanning recoveries for pre-revision annual bindings); swallows OSError, sqlite3.Error and ValueError into None.,
+# ]
 def known_login_expiry(binding, *, db=None, root=None):
     """Read the committed grant fact, including pre-revision-key annual failures; never contact the host."""
     if not binding:

@@ -544,7 +544,7 @@ def native_rows_range(store, record, *, start_step=0):
 #   id=opc@agy_inputs,
 #   slice_labels=opc-claude-seats,opc-neon-host,
 #   kind=ast,
-#   comment=The accepted-input interval after seen through newest by the agy_receipts_by_acceptance index range, paged (after, limit): the pin's rows and complete flag; a missing or reversed boundary is incomplete. Needs no kept order (Conductor's ruling YBGCZ7); neither reconciles nor returns input text.,
+#   comment=The accepted-input interval after seen through newest by the agy_receipts_by_acceptance index range, paged (after, limit): returns rows and complete flag without needing kept event order; a missing or reversed boundary is incomplete, and the read neither reconciles nor returns input text.,
 # ]
 def inputs_page(conn, execution_id, seen=None, newest=None, after=None, limit=LIST_LIMIT):
     """``inputs`` (§5.8): the interval after ``seen`` through ``newest`` in acceptance order, read by the receipt

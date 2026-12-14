@@ -70,6 +70,12 @@ def read_operations(root, operation_id=None):
         return [json.loads(row[0]) for row in db.execute('SELECT body FROM observer_recoveries WHERE sid=?', ('',))]
 
 
+# @beacon[
+#   id=opc@read_operations_owed,
+#   slice_labels=opc-host-core,opc-host-store,opc-claude-restart,
+#   kind=ast,
+#   comment=Direct read-only SQLite reader opening host.sqlite3 outside the host for start_admission: probes sqlite_master, reads meta.agenda_through and agenda transition entries, and returns owed observer_recoveries rows (falling back to scanning all rows when no watermark exists).,
+# ]
 def read_operations_owed(root):
     """The operation rows a start's admission must judge (``host_start.start_admission``; [ap:BQKQDF] 128(2)),
     read-only even when the host is absent: when the agenda's position (``meta.agenda_through``) was written with its
@@ -285,6 +291,12 @@ def warm_outcome_text(result):
     return '\n'.join(line for line in lines if line)
 
 
+# @beacon[
+#   id=opc@lock_free,
+#   slice_labels=opc-host-core,opc-claude-restart,
+#   kind=ast,
+#   comment=Probe non-blocking fcntl.flock(LOCK_EX | LOCK_NB) on host.lock or <native>/owner.lock to judge whether an old host or Claude native process has exited.,
+# ]
 def lock_free(path, *, read_only=False):
     """Probe the EXISTING ownership lock; no deletion, new lock namespace or age policy."""
     import fcntl
