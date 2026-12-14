@@ -21,7 +21,7 @@ import time
 from typing import Sequence
 import uuid
 
-from proc_witness import boot_id, witness_matches
+from .state.process import read_process
 import session_card
 import session_ids
 from anchor_ids import ap_core
@@ -477,20 +477,21 @@ def _resolve_boom_program_inner(store, handle: str) -> tuple[dict | None, tuple[
     return (None, ("not_found", f"no boom program matches {handle!r}"))
 
 
-def _project_boom_run(row, *, waiters=(), current_boot_id=None, operation_id=None,
+def _project_boom_run(row, *, waiters=(), operation_id=None,
                       retry_eligibility=None) -> dict:
-    """One ``prog_boom_runs`` row as readers see it: typed columns, live witnesses, and detail_json provenance in Python."""
+    """One ``prog_boom_runs`` row as readers see it: typed columns, live three-value witnesses, and detail_json provenance in Python."""
     detail = json.loads(row["detail_json"] or "{}")
     if not isinstance(detail, dict):
         detail = {}
     coverage_detail = json.loads(row["coverage_detail_json"]) if row["coverage_detail_json"] else None
-    owner_alive = bool(row["owner_pid"] is not None and witness_matches(
-        {"pid": row["owner_pid"], "start_ticks": row["owner_start"], "boot_id": row["owner_boot_id"]},
-        current_boot_id=current_boot_id) is True)
-    live_waiter_count = sum(
-        1 for waiter in waiters
-        if witness_matches({"pid": waiter["pid"], "start_ticks": waiter["start_token"],
-                            "boot_id": waiter["boot_id"]}, current_boot_id=current_boot_id) is True)
+    owner_process = (
+        read_process(row["owner_pid"], row["owner_start"], row["owner_boot_id"])
+        if row["owner_pid"] is not None else "not known"
+    )
+    waiter_process_counts = {"alive": 0, "gone": 0, "not known": 0}
+    for waiter in waiters:
+        waiter_state = read_process(waiter["pid"], waiter["start_token"], waiter["boot_id"])
+        waiter_process_counts[waiter_state] += 1
     if retry_eligibility is None:
         retry_eligibility = _boom_retry_eligibility(row["retry_eligible_at"], time.time())
     return {
@@ -504,7 +505,7 @@ def _project_boom_run(row, *, waiters=(), current_boot_id=None, operation_id=Non
         "no_chinese": bool(row["no_chinese"]), "refresh": bool(row["refresh"]),
         "full_owed": bool(row["full_owed"]), "owner_pid": row["owner_pid"],
         "owner_start": row["owner_start"], "owner_boot_id": row["owner_boot_id"],
-        "owner_alive": owner_alive, "live_waiter_count": live_waiter_count,
+        "owner_process": owner_process, "waiter_process_counts": waiter_process_counts,
         "gatherer_session": row["gatherer_session"], "gatherer_socket": row["gatherer_socket"],
         "gatherer_state": row["gatherer_state"], "gatherer_completed_at": row["gatherer_completed_at"],
         "manifest_path": row["manifest_path"], "manifest_sha256": row["manifest_sha256"],
@@ -698,17 +699,7 @@ class Room:
     def _answer(self, *, data=None, items=None, coverage=None, stale=(), more=False, cursor=None, error=None):
         raw = self.meta._coverage() if coverage is None else coverage
         cov, reasons = {"store": "ok"}, list(stale)
-        # Fail-closed restore honesty (W2-A §6.7, I4): a marker still on disk means the facts being read may have been
-        # taken across a Group N restore boundary. Reading it is read-only; nothing here consumes or quarantines it.
-        marker_state = self.store.restore_marker_state()
-        if marker_state is not None:
-            cov["store"] = marker_state
-            reasons.append(f"store: {marker_state}")
-            if error is None:
-                error = ("unknown_coverage", f"store: {marker_state}")
         for source, entry in raw.items():
-            if source == "store" and marker_state is not None:
-                continue
             state = coverage_state(entry) if isinstance(entry, dict) else str(entry)
             cov[source] = state or "unknown"
             if state in ("silent", "stale", "not_indexed", "not_offered", "unknown", "unnoted", "absent") or (
@@ -3575,7 +3566,6 @@ class Room:
         """One program's standing state; optional answer verification and permanent history run off-snapshot."""
         Boom.require_migrated(self.store)
         now = float(self.clock())
-        cur_boot = boot_id()
         with self.store.read_snapshot() as snapshot:
             resolved, error = _resolve_boom_program_inner(snapshot, handle)
             if error is not None:
@@ -3615,7 +3605,7 @@ class Room:
                 "program_record": dict(programs[0]) if programs else None,
                 "account": dict(standing) if standing is not None else None,
                 "latest_run": (_project_boom_run(
-                    latest, waiters=latest_waiters, current_boot_id=cur_boot,
+                    latest, waiters=latest_waiters,
                     retry_eligibility=_boom_retry_eligibility(latest["retry_eligible_at"], now))
                     if latest is not None else None),
                 "retry_eligibility": _boom_retry_eligibility(
@@ -3624,7 +3614,7 @@ class Room:
             data["body"] = body_text
         if include_runs:
             data["runs"] = [_project_boom_run(
-                item, waiters=waiters_by_run.get(item["run_id"], ()), current_boot_id=cur_boot,
+                item, waiters=waiters_by_run.get(item["run_id"], ()),
                 retry_eligibility=_boom_retry_eligibility(item["retry_eligible_at"], now)) for item in recent]
         if include_questions:
             data["questions"] = _read_permanent_questions(program_uuid)
@@ -3634,7 +3624,7 @@ class Room:
     #   id=engine-room@Room.boom_run,
     #   slice_labels=opc-room-api,opc-boom,
     #   kind=ast,
-    #   comment=One Boom run resolved by run_id or by operation_id, with every typed stage column, the live owner_alive and live_waiter_count witnesses from proc_witness, the account's retry_eligibility, and keepUnder/joined/humanJoined unpacked from detail_json in Python; an unknown id is not_found and a pre-cutover store is boom_migration_pending.,
+    #   comment=One Boom run resolved by run_id or by operation_id, with every typed stage column, three-value owner_process and waiter_process_counts from engine.state.process.read_process (no boolean), the account's retry_eligibility, and keepUnder/joined/humanJoined unpacked from detail_json in Python; an unknown id is not_found and a pre-cutover store is boom_migration_pending.,
     # ]
     @_query
     def boom_run(self, run_or_op_id: str) -> dict:
@@ -3644,7 +3634,6 @@ class Room:
         if not ident:
             raise ValueError("run_id or operation_id is required")
         now = float(self.clock())
-        cur_boot = boot_id()
         with self.store.read_snapshot() as snapshot:
             rows = snapshot.read("SELECT * FROM prog_boom_runs WHERE run_id = ?", (ident,))
             operation_id = None
@@ -3668,7 +3657,7 @@ class Room:
                 (run["program_uuid"], run["account_key"]))
             retry_at = account[0]["retry_eligible_at"] if account else None
         return self._answer(data=_project_boom_run(
-            run, waiters=waiters, current_boot_id=cur_boot, operation_id=operation_id,
+            run, waiters=waiters, operation_id=operation_id,
             retry_eligibility=_boom_retry_eligibility(retry_at, now)), coverage={"prog": "ok"})
 
     # @beacon[
@@ -3688,7 +3677,6 @@ class Room:
                 and not isinstance(key[0], bool) and isinstance(key[1], str)):
             raise ValueError("invalid cursor for this question")
         now = float(self.clock())
-        cur_boot = boot_id()
         with self.store.read_snapshot() as snapshot:
             resolved, error = _resolve_boom_program_inner(snapshot, handle)
             if error is not None:
@@ -3708,7 +3696,6 @@ class Room:
                     waiters_by_run.setdefault(waiter["run_id"], []).append(waiter)
         more = len(rows) > limit
         items = [_project_boom_run(item, waiters=waiters_by_run.get(item["run_id"], ()),
-                                   current_boot_id=cur_boot,
                                    retry_eligibility=_boom_retry_eligibility(item["retry_eligible_at"], now))
                  for item in rows[:limit]]
         next_cursor = _cursor("boom_runs", [items[-1]["started_at"], items[-1]["run_id"]]) if more else None
@@ -3976,7 +3963,7 @@ class Room:
     #   id=engine-room@Room.relay_status,
     #   slice_labels=opc-room-api,opc-engine,opc-relay-series,
     #   kind=ast,
-    #   comment=Project migrated relay outcomes, cancel and ruling state, audit status, distinct evaluated and credited heads, UTC stop identity and live proc_witness ownership without legacy JSON fallback.,
+    #   comment=Project migrated relay outcomes, cancel and ruling state, audit status, distinct evaluated and credited heads, UTC stop identity, and three-value owner_process from engine.state.process.read_process (no boolean) without legacy JSON fallback.,
     # ]
     @_query
     def relay_status(self, series_ap: str) -> dict:
@@ -3997,9 +3984,7 @@ class Room:
                         "detail": "The clean series audit is running"},
             "report": row["interim_report_ap"], "consumed": bool(row["interim_consumed"]),
         } if row["interim_outcome_reason"] is not None or row["interim_report_ap"] is not None else None)
-        owner_alive = bool(row["owner_pid"] is not None and witness_matches(
-            {"pid": row["owner_pid"], "start_ticks": row["owner_start"], "boot_id": row["owner_boot_id"]},
-            current_boot_id=boot_id()) is True)
+        owner_process = read_process(row["owner_pid"], row["owner_start"], row["owner_boot_id"])
         data = {key: row[key] for key in (
             "program_ap", "state", "stop_reason", "worktree_path", "scratch_path", "branch", "base_sha", "head_sha",
             "report_ap", "report_error", "started_at", "updated_at", "finished_at", "cancel_requested", "ruling_ap",
@@ -4007,7 +3992,7 @@ class Room:
             "owner_pid", "owner_start", "owner_boot_id", "version")}
         data.update(series=row["series_ap"], ended=ended,
                     stop_generation=ended if ended is not None else f"v{row['version']}",
-                    outcome=outcome, interim_return=interim, owner_alive=owner_alive,
+                    outcome=outcome, interim_return=interim, owner_process=owner_process,
                     cancel_requested=bool(row["cancel_requested"]))
         return self._answer(data=data, coverage={"relay": "ok"})
 
