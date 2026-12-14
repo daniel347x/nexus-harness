@@ -899,7 +899,7 @@ def start_archive_child(core: str) -> None:
 #   id=oc_seal@resolve_outcome,
 #   slice_labels=opc-history,opc-engine,
 #   kind=ast,
-#   comment=The seal's outcome, read off Program Core's one reading (R8 e of R8L9XH), never the card interpreted here: finished when its status reading says done (oc_seal_status.record_finished: the card's current Result, else quick_state); auto is rules.auto_outcome (completed when the card's current Result says done and it owes nothing; a typed seal request is not owed, so Dan's App press on a done card whose only open item is that request records completed). With --via app:* a completed request on a record that does not say finished is sealed stopped.,
+#   comment=Resolve the seal's outcome through Program Core's reading rather than re-interpreting the card locally: finished when oc_seal_status.record_finished says done (card current Result, else quick_state); auto uses rules.auto_outcome (completed when done and nothing is owed; a typed seal request is not owed). With --via app:* a completed request on an unfinished record is sealed stopped.,
 # ]
 def resolve_outcome(args, parsed: dict, card: dict | None, reply: Reply) -> tuple[str, bool]:
     """(outcome, finished). auto: Program Core's ``auto_outcome``, completed when the card's current Result says done
@@ -968,7 +968,7 @@ async def existing_seals(wf, core: str, root: dict, parsed: dict, line: dict | N
 #   id=oc_seal@run_seal,
 #   slice_labels=opc-basic,opc-history,
 #   kind=ast,
-#   comment=With the caller's program lock held, parse_root supplies root identity and the daily route's same done-quick verdict as discovery and admission. An automatic (daily) seal of a program Dan's pause holds, or one whose pause Program Core cannot answer for, is refused there, under that lock (Paused, from oc_seal_status.pause_hold: asked fresh only for a root holding a pause block), so a pause that lands after discovery wins; Dan's own seal (the App, the CLI) is admitted paused and ends the pause. Read the whole registry and verify live quiescence before sealing; live child notes travel out of band and archived reads keep their daemon-supported route. Daily seals stay under live roots and never touch stars. CLI routes retain retries and the shared finalizer.,
+#   comment=With the caller's program lock held, parse_root supplies root identity and the daily route's done-quick verdict. An automatic (daily) seal of a paused program or unreadable pause state is refused under the lock via oc_seal_status.pause_hold (backed by typed ProgRecords.pause and fresh Program Core); Dan's own seal (App, CLI) is admitted paused and ends the pause. Reads the whole registry, verifies live quiescence, writes the seal record, spawns a detached history archive --program child (swallowing spawn errors into a warning) and runs oc_dev_artifacts.cleanup_program. Daily seals stay under live roots and never touch stars.,
 # ]
 async def run_seal(args, reply: Reply, *, workflowy=None, check_root=None) -> int:
     """Seal using the shared root reading, caller's lock and optional open client and live eligibility check. An

@@ -1448,7 +1448,7 @@ def _delete(sids: list[str]) -> tuple[int, int]:
 
 # @beacon[
 #   id=oc_sessions@run_prune,
-#   slice_labels=opc-basic,
+#   slice_labels=opc-basic,opc-history,opc-trim,
 #   kind=ast,
 #   comment=The sessions --prune door calls history_trim.run for the shared three-runtime R1-R7 policy, verified originals, adapter forget and completion observation. The optional age override and shared report remain; no snapshot seal-age rule or unattributed deletion is added.,
 # ]

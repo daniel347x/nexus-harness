@@ -103,7 +103,7 @@ def marked_quick(text: str, iface: dict | None = None) -> bool:
 #   id=oc-seal-status@parse_root,
 #   slice_labels=opc-basic,opc-history,
 #   kind=ast,
-#   comment=One root reader for status and automatic quick sealing: identity diagnostics plus Room policy's kind/policy when a program handle is supplied (else the note's own policy fence) and the note's quick_state (marked_quick via program_interface.seed.kind or YAML policy.profile) determine a supported done quick program for discovery admission and seal alike. Promotion is never automatic completion. Registry rows are live only; a seal hydrates history separately. It never parses Dan's pause record: `pause` stays None, because the pause authority is the typed engine store (``_typed_pause_probe``, then Program Core), never Workflowy YAML.,
+#   comment=One root reader for status and automatic quick sealing: identity diagnostics plus Room.policy kind/policy when a program handle is supplied (catching Room errors into empty policy, else reading the note's own policy fence) and quick_state determine a supported done quick program for discovery, admission and seal alike. Promotion is never automatic completion. Registry rows are live only; a seal hydrates history separately. Never parses pause from Workflowy YAML: pause stays None because the pause authority is the typed engine store (_typed_pause_probe, then Program Core).,
 # ]
 def parse_root(note: str | None, *, program: str | None = None) -> dict:
     """Root identity and lifecycle, shared by pick, admission and seal.
@@ -434,7 +434,7 @@ def _typed_pause_probe(core: str) -> tuple[str, str | None]:
 #   id=oc-seal-status@pause_hold,
 #   slice_labels=opc-history,opc-engine,
 #   kind=ast,
-#   comment=Is Dan's pause holding this program, for a script about to act on it (the automatic seal's admission and its lock recheck, quick_evidence, the old-session sweep's judge_root, the daily run's full-program row; U03 2UPBBM §5.4)? The typed engine store decides first (ProgRecords.pause behind prog_meta['engine_typed_migrated_at']): a readable, migrated store with no pause row answers None and Program Core is never asked; an unreadable or unmigrated store fails closed; a typed pause row asks Program Core fresh (meta.program(p, fresh=True), on a thread): in force → paused since Dec 5; ended or lifted → None; an answer it cannot give counts as in force. Never decides a pause from the note.,
+#   comment=Determine whether Dan's pause holds a program before acting (automatic seal admission and lock recheck, quick_evidence, old-session sweep, daily full-program row): the typed engine store decides first (ProgRecords.pause behind prog_meta['engine_typed_migrated_at']); a readable migrated store with no pause row answers None without asking Program Core, an unreadable or unmigrated store fails closed, and a typed pause row asks Program Core fresh (in force -> paused; ended/lifted -> None; error counts as in force). Never decides a pause from Workflowy note YAML.,
 # ]
 async def pause_hold(core: str, note: str | None) -> dict | None:
     """→ None: the typed engine store is readable, past the cutover gate and holds no pause row for this program
@@ -463,6 +463,12 @@ async def pause_hold(core: str, note: str | None) -> dict | None:
     return {'since': None, 'by': None, 'confirmed': False, 'why': 'paused as far as can be told: ' + why}
 
 
+# @beacon[
+#   id=oc-seal-status@session_star_counts,
+#   slice_labels=opc-history,
+#   kind=ast,
+#   comment=Compute per-program session star counts by joining SessionPins().all() (session: keys) against read-only archive.sqlite3.sessions (program_core IS NOT NULL), swallowing all store or archive exceptions into an empty dict.,
+# ]
 def session_star_counts(cores) -> dict[str, int]:
     """{core: how many of its conversations carry a session ★} from the star store and History's session keys.
     A session ★ does not hold trimming, so Seal all's preview names these (gap 2)."""
@@ -549,7 +555,7 @@ async def program_cores(*, include_sealed: bool = False) -> set[str]:
 #   id=opc-history@oc_seal_status.unsealed,
 #   slice_labels=opc-history,
 #   kind=ast,
-#   comment=List unsealed programs from every page of Room.programs, carrying the same canonical execution pause lifecycle and revision into the status scan. Cards stars and Workflowy roots remain presentation inputs, not alternate inventories. Optional root caching matches Room revisions; unreadable Room inventory fails explicitly without a Library or Meta fallback. Ancestry filtering and seals-Dock warnings remain.,
+#   comment=List unsealed programs from every page of Room.programs, carrying canonical execution, pause, lifecycle and revision into scan(). Cards, stars and Workflowy roots remain presentation inputs, not alternate inventories. Optional root_cache (pane/seal-roots.json) caches depth-0 Workflowy reads by Room version under --changed-since MARK, swallowing unreadable MARK/cache errors into a full scan; unreadable Room inventory fails explicitly without a Library or Meta fallback.,
 # ]
 async def unsealed(wf, under=(), *, seals_dock=None, changed_since=None, root_cache=None) -> dict:
     """The listing's JSON: {schema, action: list, ok, as_of, programs, warnings}.

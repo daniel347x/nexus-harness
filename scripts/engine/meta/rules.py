@@ -1363,7 +1363,7 @@ def seal_pointer(root_note: str | None) -> str | None:
 #   id=engine-meta@lifecycle,
 #   slice_labels=opc-engine,opc-history,
 #   kind=ast,
-#   comment=A program's lifecycle, the one reading (R8 of R8L9XH) that the seal's acting readers decide through too (oc_seal_status.sealed_now, program_cards.group): sealed (completed or stopped; None while unsealed) from the Program Seal record, the Library's seal index line (oc_seal_ledger.outcome: a reopen unseals; no outcome is completed), with its seal note and time; with no index line, the note the root pointer names when the caller read it (its program_seal state sealed reads sealed, outcome from finalized, the missing line a problem: a seal to finish); a pointer read by no one is a problem, never a pick. The card's typed seal request (its Seal part) reads as seal_requested, fulfilled by derivation (sealed now, or a seal recorded since the request), never written at or after the seal. Never a word of Owed prose.,
+#   comment=Canonical program lifecycle reading shared by seal status and cards (oc_seal_status.sealed_now, program_cards.group): reads sealed (completed or stopped; None while unsealed) from the seal ledger line (oc_seal_ledger.outcome: reopen unseals, no outcome defaults to completed) with its seal note and time; when absent, defers to a caller-read root pointer note (flagging the missing ledger line as a problem) and flags an unread pointer. Derives seal_requested from the card's typed Seal part, never from Owed prose.,
 # ]
 def lifecycle(line: dict | None, pointer: str | None = None, request: dict | None = None, *,
               pointer_seal: dict | None = None) -> dict:

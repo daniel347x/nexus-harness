@@ -753,7 +753,7 @@ class HistoryArchive:
     #   id=opc-history@HistoryArchive.trimmed,
     #   slice_labels=opc-history,opc-pane,
     #   kind=ast,
-    #   comment=Count archived program members whose live copies History deleted, using sessions.pruned_at; restore clears the mark. Trimming covers Claude and OpenCode and Neon alike. Reads metadata only for the live Programs pane's trimmed count.,
+    #   comment=Count archived program members with sessions.pruned_at IS NOT NULL across Claude, OpenCode and Neon for the live Programs pane trimmed badge (metadata-only read). Claude and OpenCode restores clear pruned_at; Neon execution restore restores files only and leaves pruned_at set.,
     # ]
     def trimmed(self) -> dict:
         """How many of each program's conversations were trimmed from the live stores into History."""

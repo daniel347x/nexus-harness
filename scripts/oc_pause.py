@@ -223,7 +223,7 @@ def block_edit(note: str, block: str) -> tuple[str, str]:
 #   id=oc_pause@write_block,
 #   slice_labels=opc-basic,opc-history,
 #   kind=ast,
-#   comment=U03 mirror writer, SQLite-first world (FM-3): renders the typed prog_records(kind='pause') row through engine.meta.islands, splices exactly its program_pause island (absent appended, present edited in place), sends ONE exact-text node.edit (or append_note for a pure append), never re-sent, and reads the root back comparing pause_source_sha256 -- a divergence is a mirror warning, never a SQLite rollback and never a YAML read-back. --dry-run shows the block and writes nothing.,
+#   comment=SQLite-first pause mirror writer: renders the typed prog_records(kind='pause') row through engine.meta.islands, splices its program_pause island (absent appended, present edited in place), sends ONE exact-text node.edit (or append_note for a pure append), never re-sent, and reads the root back comparing pause_source_sha256 -- a divergence is a mirror warning, never a SQLite rollback and never a YAML read-back. --dry-run shows the block and writes nothing.,
 # ]
 async def write_block(wf, reply: PauseReply, core: str, note: str, record: dict, *, dry_run: bool = False) -> dict:
     """Write the typed pause record into the root's ``program_pause`` island → a mirror result dict.

@@ -198,9 +198,9 @@ def _observe_and_mark(con, settings, pairs, adapters, result, pending_reason, *,
 
 # @beacon[
 #   id=history-host-prune@prune_host,
-#   slice_labels=opc-history,opc-host-store,opc-stores,
+#   slice_labels=opc-history,opc-host-store,opc-stores,opc-trim,
 #   kind=ast,
-#   comment=Prune closed, compact-History-verified host sessions via Host.forget and Host.forget_neon: refuses when Room.active_session_references or Host.health's open-escalation state is unreadable, holds every referenced session eid and session with an open escalation (rechecked again before each forget), relaxes R2/R1 age holds for closed Neon workers (after usage-ingest and first-launch grace), missing-raw Claude orphans, sealed-plain Claude sessions, and freestanding closed Claude workers/helpers while keeping every running/open, structural, starred, Keep, persist, relay, wait, and uncaptured guard intact. Writes and reads back each full original before calling the host deleter.,
+#   comment=15-minute and CLI host-store pruner for closed Claude and Neon sessions via Host.forget / Host.forget_neon (never touches OpenCode or unsealed intact Claude sessions): refuses on tripwire_halt() or unreadable Room.marks, Room.programs #oc-persist title regex, freestanding/relay keeps, Room.active_session_references or Host.health escalations; classifies 4 buckets (neon_closed 30 m, claude_orphan_missing_raw via stdout.bin/prompt.md probe, claude_sealed_plain 30 m, claude_free_worker 60 m); under non-blocking per-session locks verifies via verified(..., require_export=False) (bypassing monthly backup checks), writes/reads back full originals, forgets and stamps pruned_at (wait=True polls Host.health['forget'] every 0.5 s).,
 # ]
 def prune_host(con=None, settings=None, *, sources=None, host=None, pins=None, ledger=None,
                keeps=None, relay=None, persisted=None, now=None, dry_run=False, automatic=True,
@@ -585,9 +585,9 @@ def prune_host(con=None, settings=None, *, sources=None, host=None, pins=None, l
 
 # @beacon[
 #   id=history-host-prune@run_after_capture,
-#   slice_labels=opc-history,opc-host-store,opc-stores,
+#   slice_labels=opc-history,opc-host-store,opc-stores,opc-trim,
 #   kind=ast,
-#   comment=Non-blocking, bounded 15-minute host-retention pass invoked immediately after oc.sh history capture releases the capture lock: skips cleanly if maintenance lock is busy or tripwire is halted, caps per-tick work so capture stays well inside TimeoutStartSec, and never fails capture on a non-fatal prune skip.,
+#   comment=Non-blocking 15-minute host-retention hook invoked by oc_history.main immediately after capture releases its lock when trim_enabled: runs prune_host(lock_wait_seconds=0, max_sessions=50, time_budget_seconds=120), skips on HistoryBusy or tripwire_halt, and catches all Exception (logging to history-operations.log) so capture never fails.,
 # ]
 def run_after_capture(settings, *, max_sessions=CAPTURE_MAX_SESSIONS,
                       time_budget_seconds=CAPTURE_TIME_BUDGET_SECONDS):
