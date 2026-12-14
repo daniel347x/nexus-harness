@@ -3549,10 +3549,10 @@ def _start_history(tree, assignment, policy):
 #   id=conductor-bookkeeping@plan_step,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Plan one authored return against live full or quick state with per-job briefings explicit carry HOME blind-copy projections and adoption of a pre-made existing socket; validate native commands write destinations start agents the prompt_for owed core the required history and the adopted then grammar before effects, each ordered-core refusal naming the first input that differs from the derived core; in a full program every start (created self adopted or relay-resume) is classified for history at the run's scope (a quick job with its own prompt's session_role line as its role) and refused as DISPATCH SCHEMA check 4 exactly as a full-form job while a quick program's job carries derived null with its reason.,
+#   comment=Plan one authored return against live full or quick state with per-job briefings explicit carry HOME blind-copy projections and adoption of a pre-made existing socket; carry the context's resolved program handle into commands, return-loop reads and the plan while preserving the submitted run. Validate native commands write destinations start agents the prompt_for owed core the required history and the adopted then grammar before effects, each ordered-core refusal naming the first input that differs from the derived core; in a full program every start (created self adopted or relay-resume) is classified for history at the run's scope (a quick job with its own prompt's session_role line as its role) and refused as DISPATCH SCHEMA check 4 exactly as a full-form job while a quick program's job carries derived null with its reason.,
 # ]
 async def plan_step(page: str, *, runtime, max_s: int | None = None) -> dict:
-    """Read-only preflight, including exact per-job instruction projections; no effects.
+    """Read-only preflight carrying the resolved caller program into every command and owner; no effects.
 
     In a full program preflight classifies history for every start it plans: a
     created job, a self-mode page, an adopted pre-made socket or a relay resume.
@@ -3613,7 +3613,7 @@ async def plan_step(page: str, *, runtime, max_s: int | None = None) -> dict:
             _require(requested is None or requested["command"] == "relay.resume",
                      "next.mode none has no worker start; an existing relay may be resumed without a new socket.")
             if requested:
-                compiled = compile_start(requested, {"program": run["program"], "page": page})
+                compiled = compile_start(requested, {"program": context["program"], "page": page})
                 job["compiled_start"] = compiled
                 if state["kind"] == "full":
                     job["derived"] = _start_history(tree, {"scope": run["scope"]}, policy)
@@ -3688,13 +3688,14 @@ async def plan_step(page: str, *, runtime, max_s: int | None = None) -> dict:
             # The $socket reference is that node; state registration, native start,
             # id recording, receipts and the wait are the same U1 steps.
             compiled = compile_start(start_by_job.pop(key, None),
-                                     {"socket": handle, "program": run["program"], "page": page})
+                                     {"socket": handle, "program": context["program"], "page": page})
             if compiled:
                 if compiled["owner"] == "seat":
                     _require(compiled["parsed"].get("socket") == handle,
                              "The supplied start does not target its job's pre-made socket.")
                     if compiled["parsed"].get("program"):
-                        _require(t.resolve(compiled["parsed"]["program"])["id"] == t.root["id"],
+                        _require(compiled["parsed"]["program"] == context["program"] or
+                                 t.resolve(compiled["parsed"]["program"])["id"] == t.root["id"],
                                  "The start names another program.")
                     if job["form"] == "full":
                         _check_start_agent(compiled, existing_dispatch, policy)
@@ -3760,12 +3761,13 @@ async def plan_step(page: str, *, runtime, max_s: int | None = None) -> dict:
                 derived = None
                 job["derived_reason"] = QUICK_PROGRAM_HISTORY
         socket = page if job["mode"] == "self" else "$created:" + key
-        compiled = compile_start(start_by_job.pop(key, None), {"socket": socket, "program": run["program"], "page": page})
+        compiled = compile_start(start_by_job.pop(key, None), {"socket": socket, "program": context["program"], "page": page})
         if compiled:
             if compiled["owner"] == "seat":
                 _require(compiled["parsed"].get("socket") == socket, "The supplied start does not target its job socket.")
                 if compiled["parsed"].get("program"):
-                    _require(t.resolve(compiled["parsed"]["program"])["id"] == t.root["id"],
+                    _require(compiled["parsed"]["program"] == context["program"] or
+                             t.resolve(compiled["parsed"]["program"])["id"] == t.root["id"],
                              "The start names another program.")
                 if job["form"] == "full":
                     _check_start_agent(compiled, dispatch, policy)
@@ -3777,7 +3779,7 @@ async def plan_step(page: str, *, runtime, max_s: int | None = None) -> dict:
     # U2 §6.3: validate this unit's then grammar only when the adopted path is
     # selected; otherwise U1's opaque mapping round trip stays byte for byte.
     enabled = getattr(runtime, "return_loop_enabled", None)
-    if enabled is not None and await _await(enabled(run["program"])):
+    if enabled is not None and await _await(enabled(context["program"])):
         import conductor_return_rules
         try:
             conductor_return_rules.parse_then(run.get("then"),
@@ -3797,7 +3799,7 @@ async def plan_step(page: str, *, runtime, max_s: int | None = None) -> dict:
     hook = getattr(runtime, "preflight", None)
     if hook:
         await _await(hook(context, parsed, jobs))
-    plan = {"kind": "step", "program": run["program"], "page": page, "page_name": name,
+    plan = {"kind": "step", "program": context["program"], "page": page, "page_name": name,
             "input": parsed, "context": context, "state": state, "state_plan": state_plan,
             "jobs": jobs, "waits": waits, "max_s": max_s, "then": run.get("then"), "on_return": run.get("on_return"),
             "steps": ["check", "socket", "state before start", "record and human", "start", "card and parse", "wait"]}
@@ -3818,10 +3820,10 @@ async def plan_step(page: str, *, runtime, max_s: int | None = None) -> dict:
 #   id=conductor-bookkeeping@plan_handoff,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Plan the facts-only hand-over against live full or quick state and the sole registry with complete tidy inventory exact candidate edits Report human HTML link startup facts and measuring-only state and accepted PREFIX sizes; repeated kind measurements carry the context's caller program handle, never the scried root identity. Continue only the numbered session's own Report page titled and placed per the recipe never a same-numbered dry-run capture; use the existing self-resume dry run without writes or starts and pass it a requested successor model/variant that the preview also records.,
+#   comment=Plan the facts-only hand-over against live full or quick state and the sole registry with complete tidy inventory exact candidate edits Report human HTML link startup facts and measuring-only state and accepted PREFIX sizes; carry the context's resolved caller program handle into the plan, journal, facts and self-resume preview, never the scried root identity. Continue only the numbered session's own Report page titled and placed per the recipe never a same-numbered dry-run capture; use the existing self-resume dry run without writes or starts and pass it a requested successor model/variant that the preview also records.,
 # ]
 async def plan_handoff(program: str, request: dict, *, runtime) -> dict:
-    """Print the proposed stop and measure state using the caller identity carried by the context."""
+    """Plan the stop, its journal and successor preview using the resolved caller identity in the context."""
     submitted_text = getattr(request, "submitted_text", None) or yaml.safe_dump(
         {"handoff_request": dict(request)}, sort_keys=False)
     request = parse_handoff_file(submitted_text, program)
@@ -3843,7 +3845,7 @@ async def plan_handoff(program: str, request: dict, *, runtime) -> dict:
                             for index, item in enumerate(request.get("chat_only_notes", []))],
         "unhandled_returns": copy.deepcopy(request.get("unhandled_returns", [])),
         "next_step": request["next_step"], "next_reads": copy.deepcopy(request.get("next_reads", [])),
-        "resume_sentence": f"You are the CONDUCTOR. Read [ap:QE4RXD] and follow it. Resuming from {program}.",
+        "resume_sentence": f"You are the CONDUCTOR. Read [ap:QE4RXD] and follow it. Resuming from {context['program']}.",
         "successor": None,
     }
     state_plan["after"]["handoff"] = handoff
@@ -3865,7 +3867,7 @@ async def plan_handoff(program: str, request: dict, *, runtime) -> dict:
     card_node = find_card(card_tree.children[card_tree.root["id"]], warn=lambda text: None)
     parts = parse_note(card_node["note"]) if card_node else None
     _card_preflight(card, kind=state["kind"], occasion=request["occasion"], parts=parts)
-    plan = {"kind": "handoff", "program": context["root"].get("ap_id") or program,
+    plan = {"kind": "handoff", "program": context["program"],
              "input": request, "submitted_text": submitted_text,
              "context": context, "state": state,
              "state_plan": state_plan, "handoff": handoff, "report": copy.deepcopy(request["report"]),
@@ -4232,11 +4234,12 @@ async def _file_lock(path):
 #   id=conductor-bookkeeping@OperationJournal,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Keep one atomically published full input only while an operation can resume; reject identity-only cut plans before constructing an executor. Execution and short mutation locks retain native ids waits return evidence and successor facts without a second registry.,
+#   comment=Keep one atomically published full input only while an operation can resume; use the plan's caller program handle for owner calls and the program directory, retaining the root UUID only in the unchanged operation identity. Reject identity-only cut plans before constructing an executor. Execution and short mutation locks retain native ids waits return evidence and successor facts without a second registry.,
 # ]
 class OperationJournal:
     """Resume a full accepted plan, never a finished operation's identity-only input."""
     def __init__(self, plan, *, directory=None):
+        """Use the plan's resolved program handle, with the root UUID only in the stable operation identity."""
         _require("tree" in plan.get("context", {}),
                  "This operation's input was cut to identity; read its final journal receipt instead.",
                  code="input_cut", step="receipt")
@@ -4244,7 +4247,7 @@ class OperationJournal:
         self.requested_max_s = plan.get("max_s")
         root = plan["context"]["root"]
         program_uuid = root["id"]
-        self.program = root.get("ap_id") or plan["program"]
+        self.program = plan["program"]
         if plan["kind"] == "step":
             instruction = _Tree(plan["context"]["tree"]).resolve(plan["page"])["id"]
             operation = plan["input"]["run"]["id"]
@@ -4256,8 +4259,7 @@ class OperationJournal:
         self.identity = [program_uuid, instruction, operation]
         self.operation, self.input_sha256 = operation, _digest(submitted)
         self.submitted = submitted
-        core = re.search(r"\[ap:([A-Za-z0-9]+)\]", self.program)
-        core = core[1] if core else _digest(program_uuid)
+        core = re.fullmatch(r"\[ap:([A-Za-z0-9]+)\]", self.program)[1]
         base = Path(directory) if directory is not None else Path.home() / ".local/state/opencode-companion/conductor-bookkeeping"
         self.program_directory = base / core
         self.directory = self.program_directory / _digest(self.identity)
@@ -8709,10 +8711,10 @@ class BookkeepingRuntime:
 
     async def returned_observation(self, returned, *, plan):
         """Route one returned socket to its evidence: a relay series first, then
-        the seat producer with the canonical program; an unmatched row, or one
+        the seat producer with the plan's resolved caller program; an unmatched row, or one
         without a session, stays None."""
         t = _Tree(plan["context"]["tree"])
-        program = plan["context"]["root"].get("ap_id") or plan["program"]
+        program = plan["program"]
         rows = plan["state"]["value"].get("in_flight", []) if plan["state"]["kind"] == "full" else [
             *plan["state"]["value"].get("support", []),
             *([{"socket": plan["state"]["value"].get("active_socket"),
