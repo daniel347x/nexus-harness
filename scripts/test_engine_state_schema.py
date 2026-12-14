@@ -4,10 +4,12 @@ from __future__ import annotations
 import os
 from pathlib import Path
 import sqlite3
+import tomllib
 
 import pytest
 
 from engine.desk.schema import DESK_SCHEMA
+from engine.identity import DEFAULT_OWNERSHIP_CONFIG, load_non_session_actors
 from engine.mark.schema import SCHEMA as MARK_SCHEMA
 from engine.state.schema import SCHEMA_NAME, STATE_SCHEMA, ensure
 import engine.store as engine_store
@@ -540,5 +542,47 @@ def test_partial_indexes_on_open_rows():
         assert len(master) == 1
         assert master[0]["tbl_name"] == "messages"
         assert "ON messages(id) WHERE body IS NOT NULL AND state IN ('passed', 'returned')" in master[0]["sql"]
+    finally:
+        store.close()
+
+
+def test_field_rows_name_each_column_once():
+    with DEFAULT_OWNERSHIP_CONFIG.open("rb") as fh:
+        data = tomllib.load(fh)
+
+    # P1's 9 non_session_actors stay intact and load_non_session_actors() still parses cleanly.
+    raw_actors = data.get("non_session_actors")
+    assert isinstance(raw_actors, list) and len(raw_actors) == 9
+    loaded_actors = load_non_session_actors(DEFAULT_OWNERSHIP_CONFIG)
+    assert len(loaded_actors) == 9
+
+    fields = data.get("fields")
+    assert isinstance(fields, list), "config/field_ownership.toml must define [[fields]] rows"
+    assert len(fields) == 93
+
+    required_keys = ("block", "field", "plane", "table", "column", "owner_script", "moment")
+    seen: list[tuple[str, str]] = []
+    for row in fields:
+        assert set(required_keys).issubset(row.keys()), f"missing required keys in {row!r}"
+        for key in required_keys:
+            val = row[key]
+            assert isinstance(val, str) and val.strip(), f"{key!r} must be a non-empty string in {row!r}"
+        assert row["plane"] == "managed"
+        assert row["field"] == row["column"]
+        assert row["block"] == f"engine.state.{row['table']}"
+        seen.append((row["table"], row["column"]))
+
+    assert len(seen) == len(set(seen)), "duplicate (table, column) entries in [[fields]]"
+    assert ("cutover", "id") not in set(seen)
+
+    store = Store.memory()
+    try:
+        ensure(store)
+        created_columns: set[tuple[str, str]] = set()
+        for table in ("programs", "sessions", "messages", "cutover"):
+            for col in store.read(f"PRAGMA table_info({table})"):
+                created_columns.add((table, col["name"]))
+        assert ("cutover", "id") in created_columns
+        assert set(seen) == created_columns - {("cutover", "id")}
     finally:
         store.close()
