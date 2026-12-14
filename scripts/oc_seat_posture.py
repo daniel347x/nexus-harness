@@ -95,7 +95,7 @@ def family_of(model: str | None, families: dict[str, str]) -> str | None:
 
 # @beacon[
 #   id=oc-seat-posture@read_bands,
-#   slice_labels=opc-allocator,
+#   slice_labels=opc-allocator,opc-pool-choice,
 #   kind=ast,
 #   comment=Runs one posture reading as a subprocess (`--json --no-view --no-queue`) and returns {family: band} with the reading's UTC time; a failed, timed-out or unparseable run returns None with its reason, which a start treats as unknown rather than a wall.,
 # ]
@@ -597,7 +597,7 @@ def helper_rungs(ladders: dict, *, company_facing: bool = False, ladder_name: st
 
 # @beacon[
 #   id=oc-seat-posture@step_down,
-#   slice_labels=opc-allocator,opc-provider-billing,
+#   slice_labels=opc-allocator,opc-provider-billing,opc-pool-choice,
 #   kind=ast,
 #   comment=Choose on a named ladder (helpers by default): with bands a DeepSeek subscription request takes the coldest open subscription pool, the pools named by allocator_providers.deepseek_pools() with ladder order breaking ties; wall and program-closed families are skipped. Otherwise walk the named ladder in refusal order, enforcing company-facing RULES['no_chinese'] exclusions (even without a company_facing sub-block), skipping OpenRouter cash unless named in cash_routes, and skipping Neon on standing/background ladders (background_seat_policy) or when forbid_neon is set (e.g. a background parent's helper) even from a cached ladder. Unknown bands never become walls; no usable rung returns None.,
 # ]

@@ -1014,7 +1014,7 @@ def _subscription_readings(payload: Any) -> list[dict]:
 
 # @beacon[
 #   id=usage-db@sample,
-#   slice_labels=opc-basic,opc-stores,opc-usage-store,
+#   slice_labels=opc-basic,opc-stores,opc-usage-store,opc-pool-choice,
 #   kind=ast,
 #   comment=One quota reading (every 5 minutes from the usage timer): runs oc.sh usage --json and stores each subscription window's normalized reading in the ledger, keeping the ledger's source clock apart from the sample time; it never invents a reading.,
 # ]
@@ -1710,7 +1710,7 @@ def attach_pace(reading: dict, *, db: Any = None, aim: float = PACE_AIM_DEFAULT,
 
 # @beacon[
 #   id=usage-db@pace_report,
-#   slice_labels=opc-basic,opc-usage-store,
+#   slice_labels=opc-basic,opc-usage-store,opc-pool-choice,
 #   kind=ast,
 #   comment=Reads the 40-day windows and balances series through the process-local connection memo (a caller-supplied, never-written connection only) — exact remembered rows re-filtered for sliding now and a historical until — with exact stale token estimates through the totals seam and typed Neon provenance. A balance is read from the typed meter_kind (or a pre-v6 row's raw envelope), never the window's string prefix; a replay keeps its moment cut and never promotes an estimate to an independent meter.,
 # ]

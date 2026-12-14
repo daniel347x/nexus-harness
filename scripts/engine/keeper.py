@@ -497,6 +497,12 @@ class Keeper:
                               f"{' '.join(str(error).split())[:160]}")
         return said
 
+    # @beacon[
+    #   id=engine@Keeper.run,
+    #   slice_labels=opc-engine,opc-engine-check,
+    #   kind=ast,
+    #   comment=The loop oc-engine.service runs: run_pass, a line only when a step did something or raised, the rest of five seconds (PASS_SECONDS), again; a StaleBuildError closes the store and exits 75, the one status RestartPreventExitStatus keeps systemd from restarting.,
+    # ]
     def run(self, *, passes: int | None = None, sleep=time.sleep, out=None) -> None:
         """Pass after pass, every five seconds (``passes``: stop after that many, for tests and ``--passes``).
 
@@ -998,6 +1004,12 @@ class Keeper:
         if lines:
             report["steps"][name] = lines
 
+    # @beacon[
+    #   id=engine@Keeper._beat,
+    #   slice_labels=opc-engine,opc-engine-check,
+    #   kind=ast,
+    #   comment=The one writer of the engine_heartbeat row (id=1), twice a pass: started_at with ended_at NULL as the pass starts, ended_at as it ends, with steps and errors as JSON. Everything that supervises the loop reads this row; nothing else writes it.,
+    # ]
     def _beat(self, started: float, ended: float | None, report: dict) -> None:
         with self.store.write("engine") as tx:
             tx.execute("INSERT INTO engine_heartbeat(id, pass, started_at, ended_at, pid, steps, errors) "

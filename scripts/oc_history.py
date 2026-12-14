@@ -1222,6 +1222,12 @@ class Sources:
         self._transcripts = None
         self._host = None
 
+    # @beacon[
+    #   id=opc-history@Sources.transcripts,
+    #   slice_labels=opc-history,opc-engine-stores,
+    #   kind=ast,
+    #   comment=Find Claude's transcripts by geometry: every project folder under ~/.claude/projects, its top-level .jsonl files and the subagents folder's agent transcripts; a subagent's parent and child keys come from the folder layout, its description and agentType from .meta.json. The transcript's place is discovered, never reported by the engine.,
+    # ]
     def transcripts(self, *, refresh=False):
         if self._transcripts is None or refresh:
             import uuid
@@ -1270,7 +1276,7 @@ class Sources:
 
     # @beacon[
     #   id=opc@history_host_list,
-    #   slice_labels=opc-history,opc-host-callers,
+    #   slice_labels=opc-history,opc-host-callers,opc-engine-stores,
     #   kind=ast,
     #   comment=History Claude summaries use session for one id, paged inventory for ids or programs, and remembered changes for all records; no whole-inventory list, health probe or wait for a host restart. Preserve per-selection metrics and raise unreadable sources rather than inventing an empty inventory.,
     # ]
@@ -1331,7 +1337,7 @@ class Sources:
 
     # @beacon[
     #   id=opc-host-callers@Sources.antigravity_list,
-    #   slice_labels=opc-host-callers,opc-history,
+    #   slice_labels=opc-host-callers,opc-history,opc-engine-stores,
     #   kind=ast,
     #   comment=History reads at most 50 Neon changes pages from its stored store/version cursor, committing each page with its cards before asking for the next. A changed store resets the cursor and catches up over runs. Role selections remain indexed. The returned inventory is a repeatable SQLite view, not a whole feed held in memory; read-only plans use an in-memory overlay.,
     # ]

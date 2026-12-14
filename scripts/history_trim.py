@@ -858,6 +858,12 @@ class NeonTrim(_TrimAdapter):
             return False, 'native conversation has not been quiet for 30 days'
         return True, None
 
+    # @beacon[
+    #   id=opc-trim@NeonTrim._trim_native_one,
+    #   slice_labels=opc-trim,opc-engine-stores,
+    #   kind=ast,
+    #   comment=The native lane's one trim step, a 30-day file-time quiet rule (UNNAMED_QUIET_DAYS) over a page of the native directory: inert at the pin, gated on forget_native, which the host does not advertise.,
+    # ]
     def _trim_native_one(self, cid, con, settings, *, now=False, dry_run=False, wait=False):
         result = {'key': self.native_prefix + cid, 'state': 'ineligible', 'reason': None, 'originals': [],
                   'removed': False, 'pending': False, 'eligible': False}
@@ -1178,6 +1184,12 @@ class NeonTrim(_TrimAdapter):
             return {}
 
 
+    # @beacon[
+    #   id=opc-history@_neon_original_members,
+    #   slice_labels=opc-trim,opc-engine-stores,
+    #   kind=ast,
+    #   comment=List a Neon execution's native members for its format-2 original by a read-only open of Antigravity's own index (conversation_summaries.db: conversation_summaries, conversation_parents), cache/conversation_metadata.json and the conversation's brain/ and annotations/ files. Nothing is written under ~/.gemini.,
+    # ]
     @staticmethod
     def _neon_original_members(main, *, sources, host, state_root=None):
         """Build the Neon original file list: run folder, native files, native index and agy-meta.json."""

@@ -70,6 +70,12 @@ def _legacy_window(key: str, row: dict) -> dict | None:
     }
 
 
+# @beacon[
+#   id=oc-usage-ollama@parse_ollama,
+#   slice_labels=opc-pool-choice,opc-provider-billing,
+#   kind=ast,
+#   comment=Normalize Ollama Cloud's balance endpoint: the monthly dollar allowance and its period, a legacy plan's session and weekly windows, and purchased credits as a prepaid balance.,
+# ]
 def parse_ollama(body: Any) -> dict:
     """Normalize the balance endpoint's monthly dollar allowance, legacy windows and purchased credits."""
     if not isinstance(body, dict):
@@ -163,7 +169,7 @@ def render_ollama(reading: dict) -> list[str]:
 
 # @beacon[
 #   id=oc-usage-ollama@ollama_usage,
-#   slice_labels=opc-basic,opc-provider-billing,
+#   slice_labels=opc-basic,opc-provider-billing,opc-pool-choice,
 #   kind=ast,
 #   comment=Read Ollama Cloud's documented /api/balance with an active or credential_id-selected OpenCode Bearer key; emit monthly dollars legacy percentages and separate purchased credits; report missing keys plainly while unreadable credentials remain unavailable and cached readings stay identity-matched.,
 # ]

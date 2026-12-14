@@ -42,6 +42,9 @@ flowchart TD
 
 Fresh prompts compose through `prompt_composer.compose` over `config/prompt_slots.toml` and `agents/prompts/**` (`manager.compose_manager_prompt`, `seat_prompt.*`, `quick_agent.manager_quick_definition`). Resumes retain primary snapshots while migrating the Workflowy URL and context-tool script path in `mcp.json` to the running host's tree; Manager resumes regenerate `agents.json`.
 
+
+**What a fork, a resume and a reconnect carry (`docs/architecture/opc-agents-prompts.md` §4):** `Host.launch(fork_from=BASE)` uses the base's `prompt.md` as the fork's system prompt (omitted, the base's is used; given, it must equal it, else refused) and, for a fork of a Manager and that fork's resumes, the base's `agents.json` byte-identically. `Host.launch(resume=True)` refuses a text whose hash differs from the stored `prompt_sha256`, and `Host.resume_snapshot` reads the old `prompt.md` back. `Host.reconnect` (Manager only) keeps a live process as it is and replaces a proved-gone owner through `resume_snapshot`; warm adoption (`adoption.takeover` / `build`) sends nothing. None of these reads a newly composed text: only a fresh launch does.
+
 ## 2. What the host knows, and from which level
 
 | Held fact or public state | Producer, store and authority at `28dab6a91` |

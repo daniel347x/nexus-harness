@@ -308,6 +308,12 @@ def period_hours(window) -> float | None:
     return window_period_hours(window)
 
 
+# @beacon[
+#   id=oc-posture@login_line,
+#   slice_labels=opc-allocator-agent,opc-pool-choice,
+#   kind=ast,
+#   comment=The points an hour that would land a login on the aim at its reset: max(aim - used, 0) / hours_left; a weekly or monthly login within three hours of its reset counts as refilled. The denominator of a window's pace ratio.,
+# ]
 def login_line(used, hours_left, period, aim) -> tuple[float | None, bool]:
     """Points an hour that land the login on the aim at its reset; a weekly or monthly login within
     three hours of its reset counts as refilled (A4 §4)."""

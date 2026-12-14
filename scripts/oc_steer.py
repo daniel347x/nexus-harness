@@ -2185,7 +2185,7 @@ async def run_note(args: argparse.Namespace, text: str, nnn: str | None, *, who:
 
 # @beacon[
 #   id=oc_steer@run_manager,
-#   slice_labels=opc-basic,opc-manager,opc-addressing,
+#   slice_labels=opc-basic,opc-manager,opc-addressing,opc-desk-delivery,
 #   kind=ast,
 #   comment=Route Manager steers to one Mail commitment behind require_live after the unchanged policy, label, cap, record and logged_only logic: role:primary / role:inbox / manager for the on-duty routes and session:<conversation> for an explicit Manager, with the caller's dispatch and delivered hooks on the Mail identity and no native send or CLI queue; --dry-run prints the receipt and composed message only.,
 # ]

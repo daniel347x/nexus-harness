@@ -233,3 +233,48 @@ re-parsing `/proc/<pid>/stat` and `boot_id` itself: `proc_witness(pid)` supplies
 `witness_matches(saved)` is `True`. An interval percentage is therefore computed only from the
 previous minute's *same* process; a replaced, exited or unreadable process (including a zombie
 and a `comm` carrying spaces or parentheses) reads unavailable and never becomes an alarm.
+
+## 8. The loop and what supervises it (at `28dab6a91`)
+
+What the sections above watch from outside: the keeper's own loop, the one row it writes about itself, and the four things that act on it. Each acts on a different fact. None is a watchdog in systemd's sense at the pin: no unit carries `WatchdogSec`, and nothing under `scripts/` calls `sd_notify`.
+
+```mermaid
+flowchart TD
+    Unit["oc-engine.service · system unit (scripts/systemd/oc-engine.service)<br/>Type=simple · ExecStart=bash oc.sh engine run<br/>Restart=always · RestartSec=10 · RestartPreventExitStatus=75 · Nice=5 · ProtectSystem=full"]
+    Run["oc.sh engine run -> oc_engine._main<br/>Store.open() · SourceKeeper(store, identity_from_file)<br/>capture.arm(): answers SIGUSR2 with every thread's stack; armed before the first pass"]
+    Loop["Keeper.run: pass after pass<br/>sleep(5 s minus the pass's own time) (PASS_SECONDS)<br/>StaleBuildError: close the store, exit 75, systemd does not restart it"]
+    Pass["Keeper.run_pass: one pass, its steps in order<br/>table · intents · meta · mirror · holds · closes · switchboard · boom<br/>recovery (when due) · seats · mail · alloc · docket · housekeeping (when due)<br/>every Workflowy and Claude-host call under one PassDeadline (25 s a call, 60 s a pass)"]
+    Beat[("engine.sqlite3 · engine_heartbeat, one row (id=1)<br/>pass · started_at · ended_at · pid · steps (JSON) · errors (JSON)")]
+    Start["Keeper._beat as the pass starts: ended_at NULL,<br/>the last pass's errors said again"]
+    End["Keeper._beat as the pass ends: the pass's steps and errors<br/>(workflowy · claude host · delivery table · each step that raised)"]
+    Systemd["systemd: restarts the keeper only when its process EXITS<br/>(10 s later; NRestarts counts them)"]
+    Check["oc-engine-check.timer, every minute -> oc.sh engine check<br/>unit_state() from systemctl show · keeper_reading() from the row (Store.open, health.keeper) · _halt()<br/>judge(): silent when no pass for 5 min (STALE_AFTER) -> stopped · unreadable · restarting · frozen · hung<br/>or passing with: table · workflowy (15 min) · step"]
+    Alarm["advance() + send(): one Mail row to role:primary per outage, one on recovery<br/>sudo -n systemctl start --no-block oc-mail-‹runtime›.service; receipt read back for 10 s<br/>memory: engine-check.json"]
+    Restart["oc.sh engine restart, by hand: capture_keeper (the heartbeat's pid and systemd's MainPID, verified from /proc)<br/>then sudo -n systemctl restart oc-engine; waits up to 15 s for the new keeper's source"]
+    Halt["The tripwire's halt: pause_timers lists oc-engine (DEFAULT_TIMERS['system'])<br/>and freezes the unit; judge() reads FreezerState=frozen with a halt standing"]
+
+    Unit --> Run --> Loop --> Pass
+    Pass --> Start --> Beat
+    Pass --> End --> Beat
+    Loop -. "the process exits" .-> Systemd -. "a new process" .-> Run
+    Beat --> Check
+    Systemd --> Check
+    Halt -.-> Check
+    Check --> Alarm
+    Restart -.-> Systemd
+```
+
+**The loop (`scripts/engine/keeper.py`).** `oc.sh engine run` opens the store, builds one `Keeper` carrying the source identity it started from (`SourceKeeper` puts it on every heartbeat as `steps.source`), arms the capture, and calls `Keeper.run`. `run` calls `run_pass`, prints a line only when a step did something or raised, sleeps the rest of five seconds, and repeats; `--passes N` stops after N passes. A `StaleBuildError` (the store's breaking floor, raised by a newer build) ends the loop with exit 75, the one exit status `RestartPreventExitStatus` keeps systemd from restarting. A pass is serial: `_step` wraps each step and records what it did or the error it raised; the Workflowy and Claude-host calls share one `PassDeadline` (25 s per call, 60 s per pass), and when it is spent the rest of the pass runs without Workflowy and `errors["workflowy"]` says why. The heartbeat row is written twice a pass by the keeper itself and by nothing else: `started_at` with `ended_at` NULL as the pass starts, `ended_at` when it ends.
+
+**What acts on the loop, each on its own fact:**
+
+| Actor | The fact it reads | Its act | What it does not do |
+|---|---|---|---|
+| `systemd` (`oc-engine.service`) | the keeper process's exit | starts it again 10 s later (`Restart=always`), except on exit 75 | nothing for a process that stays alive but stops passing |
+| `oc_engine.check` (the minute check, §1) | `unit_state()` (systemd's own unit record), the heartbeat row the keeper wrote, the tripwire's halt | tells `role:primary` once per outage and once at recovery (§5) | never restarts, stops or thaws `oc-engine`; never writes the store (its memory is `engine-check.json` beside it) |
+| `oc.sh engine restart` | the heartbeat's `pid` and systemd's `MainPID`, each verified from `/proc` | a capture first (`engine.capture.take`), then `sudo -n systemctl restart oc-engine`, then the new keeper's source read back for up to 15 s when started from a published snapshot | nothing runs it by itself at the pin: a person or the Manager does |
+| the tripwire (`opc-tripwire`) | its own halt | pauses the unit and freezes it while the halt stands | the check reads a frozen unit with a halt standing as `halted` and stays quiet |
+
+**How silence is decided.** `judge` counts from the later of the newest pass it has seen (the row's `at`, the greater of `started_at` and `ended_at`) and the unit's last start. Past `STALE_AFTER` (5 min, `scripts/engine/seats/health.py`) the keeper is silent, and `diagnose` names why from systemd's record and the store: stopped (not installed, inactive, failed) · unreadable (the store cannot be opened in 5 s) · restarting (`NRestarts` grew since the last look, or `SubState=auto-restart`) · frozen (`FreezerState`) · hung (the rest). A keeper that passes can still be told on when its row says it cannot read its delivery table, that no pass has reached Workflowy for 15 minutes, or that one step raised at one look and still raises two passes later. The rule is a time threshold over a row the keeper writes about itself: a pass blocked inside a step leaves `ended_at` NULL, and five minutes later the primary Manager is told.
+
+**Readback.** `oc.sh engine status [--json]` prints the row's pass, times, steps and errors, the source line (the heartbeat's commit against `/proc/‹MainPID›/cmdline` through `commit_from_cmdline`), the unit's state, the check's last look and the daily pass's; it exits 2 when the newest beat is older than five minutes.

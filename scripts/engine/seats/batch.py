@@ -251,7 +251,7 @@ def reply_target(item: dict) -> tuple[str | None, str | None]:
 
 # @beacon[
 #   id=engine-seats@compose_batch,
-#   slice_labels=opc-engine,opc-allocator-agent,
+#   slice_labels=opc-engine,opc-allocator-agent,opc-desk-delivery,
 #   kind=ast,
 #   comment=The primary's batch text: one line per item with its sender, its reply ADDRESS as the primary answers it (→ allocator, → [ap:PROG]), summary and recommendation; optional repeat-stop details and the clean finish's (noted) hint only in room left under the send cap. No page instruction: a reply to a role reaches its holder now. When the Desk took some items, the rest keep their positions in the batch (B0141.2) and the head says how many went to the Desk, with its run. The batch row carrying this text has its typed seats_batches mirror (urgent, sent_at, settled_at, desk_state, desk_run_id, offer_token, offer_accepted_at_ms, item_count, message_id) written by queue._save on every change, never parsed back out of the text.,
 # ]
@@ -412,6 +412,12 @@ def advance(seats, role: str = "inbox", duty=None, *, now: float | None = None, 
 
 # ---------------------------------------------------------------------------------------------- the four steps
 
+# @beacon[
+#   id=engine-seats@_compose,
+#   slice_labels=opc-engine,opc-desk-delivery,
+#   kind=ast,
+#   comment=The batch window: open one when items wait without it and compose at its due time, or at once when an item is urgent; one batch row per window with its items moved into it. An item unseen for twice the nudge duty interval is held as unseen first.,
+# ]
 def _compose(seats, role, *, now, force, log) -> str | None:
     decl = seats.roles.role(role)
     nudge = next((d for d in decl.duties if d.kind == "nudge" and d.after), None)

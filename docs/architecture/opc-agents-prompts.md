@@ -143,6 +143,50 @@ flowchart TD
     OC_INST --> OC_CWD
 ```
 
+## 4. Where the composed text is carried (at `28dab6a91`)
+
+Section 3 ends at the composers. Each one runs at a **start act only** (`oc_seat.py` for a quick, cast or Conductor seat, `oc_launch.py` for a Conductor, `claude_manager_headless.py` for a Manager); what it returns is one text, `system_prompt`, and from there the text travels as stored bytes. A Claude fork, a Claude resume, a reconnect that keeps the live process, a warm adoption and a Neon `session/resume` or `session/load` all carry the text their own record or their base was started with. Only a fresh Claude launch (a new `--session-id`) and a fresh Neon `session/new` read a newly composed text; a changed source page changes nothing already launched.
+
+```mermaid
+flowchart TD
+    Start["The start acts: oc_seat.py · oc_launch.py · claude_manager_headless.py<br/>call the composers of section 3 and pass one text, system_prompt"]
+
+    subgraph CC["Claude Code: scripts/claude_headless/launch.py and host.py"]
+        BL["launch.build_launch(system_prompt, resume, fork_from, snapshot_source)<br/>fresh: writes run/prompt.md from the text; the record keeps prompt_sha256<br/>argv: --append-system-prompt-file run/prompt.md<br/>(--system-prompt-file when the role policy says replace)"]
+        AG["A Manager's launch: quick_agent.manager_quick_definition() -> run/agents.json (--agents)<br/>A fork of a Manager, and its resumes: the base's agents.json, byte-identical"]
+        Fresh["Host.launch, fresh: system_prompt required"]
+        Fork["Host.launch(fork_from=BASE)<br/>the base's run/prompt.md is the fork's system prompt:<br/>omitted, the base's is used; given, it must equal it"]
+        Resume["Host.launch(resume=True)<br/>the text must hash to the stored prompt_sha256<br/>(the exact launch snapshot: no new prompt, settings or MCP config)"]
+        RS["Host.resume_snapshot<br/>reads the old run/prompt.md and calls launch(resume=True);<br/>refused when the run directory is gone"]
+        Rec["Host.reconnect (Manager only)<br/>a live process is kept as it is;<br/>a proved-gone owner is replaced through resume_snapshot"]
+        Warm["Warm adoption after a host restart (adoption.takeover / build)<br/>the running claude process is taken over; it never launches, resumes or sends"]
+    end
+
+    subgraph NEON["Antigravity / Neon: scripts/claude_headless/antigravity.py"]
+        NL["Runtime.launch(system_prompt, doctrine_source)<br/>the text is stored on the execution record,<br/>written to generation-1/system-prompt.txt and hashed (prompt_sha256)"]
+        SPF["system_prompt_for(record)<br/>the record's text, else generation-1/system-prompt.txt"]
+        NF["Runtime.fork<br/>the base's text, unless the caller passes one"]
+        NR["Runtime.resume · Runtime.load -> _attach<br/>a new generation folder written from system_prompt_for(record);<br/>neither interface takes a prompt text"]
+        NS["Native.setup<br/>_meta.antigravity.systemPrompt.append = system_prompt_for(record), sent with<br/>session/new · session/fork · session/resume · session/load"]
+        NW["Warm attachment (Runtime.reconstruct of a live generation)<br/>the live frontend is taken over: Native.setup does not run and no prompt is sent"]
+    end
+
+    Start -->|"fresh"| Fresh --> BL
+    Start -->|"resume"| RS --> Resume --> BL
+    Fork --> BL
+    BL --> AG
+    Rec --> RS
+    Warm -.-> CC
+    Start --> NL --> SPF
+    SPF --> NF
+    SPF --> NR --> NS
+    NW -.-> NEON
+```
+
+- **Claude's carrier is a file the child reads at start:** `build_launch` writes `prompt.md`, `settings.json` and `mcp.json` into the private run directory and names `prompt.md` on the argv; no prompt body enters the argv. For a resume or a fork the caller's text must equal the snapshot's `prompt.md` byte for byte (`'resume prompt differs from snapshot'` / `'fork prompt differs from snapshot'`), which is what lets the first call read the base from the prompt cache.
+- **A resume is the snapshot, not a re-composition:** `Host.launch(resume=True)` also requires the same cwd, model, effort and role as the stored record, and `Host.resume_snapshot` passes them from the record.
+- **Neon's carrier is the record:** `system_prompt_for` is called only on an explicit setup, fork or attach, never on a control read, so `session/resume` and `session/load` send the text the execution was launched with. `Native.setup` refuses a native ACP that does not advertise the `systemPrompt.append` route.
+
 ## Preserved deliberate policies
 
 Calibrated subscription pricing stays separate from launch eligibility; Refine API prices are

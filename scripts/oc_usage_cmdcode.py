@@ -88,6 +88,12 @@ def _fetch_billing(fetch: Callable[[str, dict], Any], url: str, headers: dict, c
     return result
 
 
+# @beacon[
+#   id=oc-usage-cmdcode@parse_cmdcode,
+#   slice_labels=opc-pool-choice,opc-provider-billing,
+#   kind=ast,
+#   comment=Normalize Command Code's own numbers: the five-hour and weekly credit windows with their used, cap and reset, and a monthly window only from this read's used and remaining together; nothing is guessed or carried over, and a later read's failure leaves the earlier windows fresh.,
+# ]
 def parse_cmdcode(body: Any) -> dict:
     """Normalize the provider's own numbers: credit windows with exact resets, and a monthly window only
     from this read's used and remaining together. Nothing is guessed and nothing is carried over."""
@@ -190,7 +196,7 @@ def render_cmdcode(reading: dict) -> list[str]:
 
 # @beacon[
 #   id=oc-usage-cmdcode@cmdcode_usage,
-#   slice_labels=opc-basic,opc-provider-billing,
+#   slice_labels=opc-basic,opc-provider-billing,opc-pool-choice,
 #   kind=ast,
 #   comment=Read Command Code's own billing meter with the active or credential_id-selected saved OpenCode key: the 5-hour and weekly credit windows with exact resets and the monthly window from this read's used plus remaining credits, never a constant or an old value; the period end is reread only once it has passed, a failed later read leaves the earlier windows fresh, and every read runs under the shared identity cache and backoff. Replaces the ledger estimate that read 2x high on the windows and 7x low on the month.,
 # ]
