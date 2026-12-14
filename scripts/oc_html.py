@@ -574,7 +574,7 @@ async def _programs(wf, home: dict, also: list[str]) -> tuple[list[tuple[str, st
 #   id=oc-html@open_report,
 #   slice_labels=opc-html-report,opc-basic,opc-addressing,opc-cards-reports,
 #   kind=ast,
-#   comment=Open (or take up again) one HTML report: mint its identity, commit its prog_reports row, first brief and human/also links through ReportsStore before rendering anything, then project the page head and briefs, the card lines and the start receipt one way from the committed row; an unmigrated engine refuses 75 before any page or folder. Preserve home, trigger and brief rules, gathered words, reuse brief history and the exact output shape.,
+#   comment=Open (or take up again) one HTML report: discover home via find_home (node.ancestors #prog-root/#git--none + depth-1 scry + sealed_now) and check --reuse writability (node.ancestors #frozen) while reading the live note to preserve its post-briefing tail; mint identity, commit prog_reports/brief/links through ReportsStore first, then gather_words (whole-tree scry), resolve folder via Exporter.folder_for (ancestors walk), render the page and cards, and emit the start receipt; unmigrated engine refuses 75.,
 # ]
 async def open_report(wf, *, about: str, name: str, trigger: str, brief: str, human=(), also=(), under=None,
                       reuse=None, by=None, clock=time.time, receipt_out: dict | None = None) -> list[str]:
@@ -992,7 +992,7 @@ async def _project_human_link(wf, page: str, line: str, ident: str) -> str:
 #   id=oc-html@land_report,
 #   slice_labels=opc-html-report,opc-basic,opc-export,opc-cards-reports,
 #   kind=ast,
-#   comment=oc.sh html land: checks index.html and extracts its lead before any write (desk requires a usable lead); submits the durable S10.2 artifact request carrying lead.json bytes (or removal) through MemoryWriter so it is committed only under Repo.foreground() writer.lock (Queued -> exit 4 before the typed landing). Then commits the report's landing in prog_reports (artifact path, digest, writer provenance, atomic human/also links via CAS) and only then renders the page, cards and human links one way from that row; frozen or archived pages stay untouched, identical repeated landings repeat nothing.,
+#   comment=oc.sh html land: read committed prog_reports row and live report note (preserving authored body, checking oc_landing.read_landing and extracting _writer_result), check index.html and extract lead (desk requires usable lead), resolve home via find_home (node.ancestors #prog-root/#git--none + sealed_now), publish via MemoryWriter under writer.lock (or direct lead.json write/unlink if #git--none; Queued -> exit 4), commit landing in ReportsStore via CAS, then render writable page (node.ancestors #frozen check), cards and For-the-human links.,
 # ]
 async def land_report(wf, ident: str, *, name=None, human=(), also=(), by=None, clock=time.time,
                       lock_wait=120.0, state_dir: Path | None = None) -> list[str]:

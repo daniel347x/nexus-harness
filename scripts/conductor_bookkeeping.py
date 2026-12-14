@@ -8663,7 +8663,7 @@ class BookkeepingRuntime:
     #   id=conductor-bookkeeping@BookkeepingRuntime.reconcile_start,
     #   slice_labels=opc-basic,opc-program-core,opc-relay-series,
     #   kind=ast,
-    #   comment=Reconcile an explicit start without launching again; relay evidence comes only from Room.relay_status with verified owner liveness or a terminal outcome, while absent and dead owners remain unknown and migration pending propagates.,
+    #   comment=Reconcile an explicit start without launching again; relay evidence reads Room.relay_status and checks outcome or owner_alive is True (whereas Room.relay_status emits three-value owner_process), leaving absent or unmatched owners unknown and propagating migration pending.,
     # ]
     async def reconcile_start(self, compiled, *, journal, job, receipt):
         """Read the native start evidence; a completed relay proves admission, not ongoing execution."""

@@ -451,7 +451,7 @@ export async function relayScope(ctx: any, sessionID: unknown): Promise<RelaySco
 //   id=relay-leg-guard@setupRelayLegGuard,
 //   slice_labels=opc-relay-series,opc-proxy-plugins,
 //   kind=ast,
-//   comment=Refuses the named C2 commands only in metadata-identified relay legs and helpers, reading each relay row group from config/stamp_rows.json and every service or restart command predicate from config/lifecycle_commands.json, resolving root facts from one bounded Room.relay_roots launcher call whose absence fails only the recursive-rm and branch-deletion rules closed, and keeping positive native shell ownership; auditors, unknown scope and read-only commands are untouched.,
+//   comment=Refuses named C2 commands only in metadata-identified relay legs and helpers using config/stamp_rows.json and config/lifecycle_commands.json, resolves roots from one bounded Room.relay_roots call failing recursive-rm and branch-delete closed when unreadable, and tracks kill-ownership in memory via ShellOwners/watchShells subscribing to OpenCode shell events.,
 // ]
 export async function setupRelayLegGuard(ctx: any, options: any = {}): Promise<() => void> {
   const refused = new Map<string, string>()

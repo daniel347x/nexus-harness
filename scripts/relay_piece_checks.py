@@ -652,7 +652,7 @@ RESOLVED_PHASES = ("applied", "escalated")
 #   id=oc-relay@advance_piece_checks,
 #   slice_labels=opc-relay-series,
 #   kind=ast,
-#   comment=Advances the delegated check phase one journaled step at a time through capture start wait committed verdict application and the guarded reopen transition; every stop is journaled and goes through the phase end so the landing's earlier cheap reopens are applied first (or recorded not applied) and the stop lists every check of the landing.,
+#   comment=Advances delegated piece checks one journaled step at a time: captures check and application notes via series child title-substring scan and readback, polls checker seats via wait_leg, lands via _land_check (live socket read_landing and resume_leg follow-up when unsubmitted), appends returns.jsonl via _observe, and finishes via _finish_phase.,
 # ]
 def advance_piece_checks(run, runtime) -> dict:
     """One step of the relay's own check phase: pending belongs to this owner,
@@ -907,6 +907,12 @@ def _submission_command(state, check_id: str) -> str:
             "--verdict 'accept' --note-file /absolute/findings.txt --json")
 
 
+# @beacon[
+#   id=oc-relay@_land_check,
+#   slice_labels=opc-relay-series,
+#   kind=ast,
+#   comment=Resolves a landed piece check: applies a committed relay_piece_checks verdict directly, or reads the live checker socket note via oc_landing.read_landing to distinguish no_report from one appended submission follow-up and resume_leg retry before escalating.,
+# ]
 def _land_check(run, runtime, state, current) -> dict:
     import oc_relay as R
     from oc_landing import read_landing

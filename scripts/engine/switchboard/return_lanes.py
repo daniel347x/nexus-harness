@@ -1542,7 +1542,7 @@ class ReturnLanes:
     #   id=engine-sb@return_relay,
     #   slice_labels=opc-engine,opc-relay-series,
     #   kind=ast,
-    #   comment=One relay target's typed observation (contracts YTGG90 §6.11, MBG56M §4.3): the series state arrives from Room's relay_status over the pass's own Store (an injected series_state seam keeps its one-argument interface), never a series JSON file; a terminal (outcome, ended) routes once, running, checking or repair work decides nothing, and a dead owner's recovery routes once per stop generation to its Conductor, never a relay start.,
+    #   comment=One relay target's typed observation: reads Room.relay_status over the pass's own Store (never a series JSON file); routes terminal outcome once and dead-owner recovery once per stop generation, while _series_owner_alive still checks absent owner_alive before falling back to removed proc_witness.witness_matches.,
     # ]
     def _relay(self, w: dict, series: str, now: float, world: dict) -> list[str]:
         """One relay target's observation (contract §6.11): the series' own state decides — an exposed stop or a

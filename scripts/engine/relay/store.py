@@ -318,7 +318,7 @@ def _fields(table: str, fields: Mapping[str, Any]) -> dict:
 #   id=engine-relay@RelayStore,
 #   slice_labels=opc-relay-series,opc-engine,
 #   kind=ast,
-#   comment=Sole typed CAS writer for 16 relay tables with complete authored hand-ups, atomic landing and resume re-entry with retired pieces, and O(1) 1-CTE snapshots; whole-value evidence fields never become opaque state.,
+#   comment=Sole typed CAS writer for 16 relay tables with authored hand-ups, atomic landing and resume re-entry with retired pieces, and O(1) 1-CTE snapshots; owner_is_alive/current_owner_witness still lazily import removed proc_witness and 16 mutators still call removed tx.event.,
 # ]
 class RelayStore:
     """Sole typed writer for authored hand-ups and atomic recovery, with batched relay domain readers."""
