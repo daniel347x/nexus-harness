@@ -653,11 +653,103 @@ def test_running_previous_run_checks_status_for_idle_and_status_error(env, monke
 
 @pytest.mark.parametrize(("previous_days", "expected_days"), [(0.2, 1), (3, 3), (10, 7)])
 def test_default_window_clamps_to_one_through_seven_days(previous_days, expected_days):
-    previous = {"until": int((NOW - timedelta(days=previous_days)).timestamp() * 1000)}
+    previous = {"state": "finished", "until": int((NOW - timedelta(days=previous_days)).timestamp() * 1000)}
     since, until = claims._window(None, previous, NOW)
     assert since == int((NOW - timedelta(days=expected_days)).timestamp() * 1000)
     assert until == int(NOW.timestamp() * 1000)
     assert claims._window("7d", previous, NOW)[0] == int((NOW - timedelta(days=7)).timestamp() * 1000)
+
+
+def test_default_window_anchors_on_newest_running_or_finished_run():
+    """Recorded-state rule: state in ('running', 'finished') anchors _window; starting/failed are skipped."""
+    t_4d = int((NOW - timedelta(days=4)).timestamp() * 1000)
+    t_3d = int((NOW - timedelta(days=3)).timestamp() * 1000)
+    t_2d = int((NOW - timedelta(days=2)).timestamp() * 1000)
+    t_1d = int((NOW - timedelta(days=1)).timestamp() * 1000)
+    now_ms = int(NOW.timestamp() * 1000)
+
+    # 1. failed newest row is skipped -> anchors on older finished row.
+    assert claims._window(
+        None,
+        [{"state": "failed", "until": t_1d}, {"state": "finished", "until": t_3d}],
+        NOW,
+    ) == (t_3d, now_ms)
+
+    # 2. starting newest row is skipped -> anchors on older finished row.
+    assert claims._window(
+        None,
+        [{"state": "starting", "until": t_1d}, {"state": "finished", "until": t_3d}],
+        NOW,
+    ) == (t_3d, now_ms)
+
+    # 3. crashed running newest row is anchored on as today -> never re-covers its window.
+    assert claims._window(
+        None,
+        [{"state": "running", "until": t_2d}, {"state": "finished", "until": t_4d}],
+        NOW,
+    ) == (t_2d, now_ms)
+
+    # 4. finished newest row is anchored on.
+    assert claims._window(
+        None,
+        [{"state": "finished", "until": t_2d}, {"state": "finished", "until": t_4d}],
+        NOW,
+    ) == (t_2d, now_ms)
+
+    # Only failed/starting rows -> falls back to default 1-day window.
+    assert claims._window(
+        None,
+        [{"state": "failed", "until": t_3d}, {"state": "starting", "until": t_4d}],
+        NOW,
+    ) == (t_1d, now_ms)
+
+
+@pytest.mark.parametrize(
+    ("newest_state", "expected_days_back"),
+    [
+        ("failed", 3),    # skips failed -> anchors on older finished (3d ago)
+        ("starting", 3),  # skips starting -> anchors on older finished (3d ago)
+        ("running", 2),   # crashed running (idle) -> anchors on running (2d ago)
+        ("finished", 2),  # finished newest -> anchors on finished (2d ago)
+    ],
+)
+def test_cmd_claims_run_default_window_uses_running_or_finished_anchor(
+    env, monkeypatch, newest_state, expected_days_back,
+):
+    """End-to-end check on cmd_claims_run: state in ('running', 'finished') anchors default window."""
+    import oc_claude
+
+    run_config(env)
+    t_3d = int((NOW - timedelta(days=3)).timestamp() * 1000)
+    t_2d = int((NOW - timedelta(days=2)).timestamp() * 1000)
+    with ClaimsStore(env.cfg["claims_db_path"]) as claims_store:
+        claims_store.create_run(
+            "CW-20261129-123000", state="finished",
+            started_at_ms=t_3d, session_id="cc-old-finished",
+            summary={"until": t_3d},
+        )
+        claims_store.update_run("CW-20261129-123000", finished_at_ms=t_3d + 1000)
+        claims_store.create_run(
+            "CW-20261130-132539", state=newest_state,
+            started_at_ms=t_2d,
+            session_id="cc-newest-run" if newest_state in ("running", "finished", "failed") else None,
+            summary={"until": t_2d},
+            error="Max quota guard refused" if newest_state == "failed" else None,
+        )
+        if newest_state in ("failed", "finished"):
+            claims_store.update_run("CW-20261130-132539", finished_at_ms=t_2d + 1000)
+
+    if newest_state == "running":
+        monkeypatch.setattr(oc_claude, "status", lambda eid: {"busy": False})
+    else:
+        monkeypatch.setattr(oc_claude, "status", lambda eid: pytest.fail(f"must not query status for {newest_state}"))
+    calls = []
+    fake_launcher(monkeypatch, calls)
+    assert claims.cmd_claims_run(Namespace(store=env.db, since=None, no_wait=True, json=True), env.cfg) == 0
+    newest = claims._previous_runs(env.cfg)[0]
+    assert newest["state"] == "running"
+    assert newest["since"] == int((NOW - timedelta(days=expected_days_back)).timestamp() * 1000)
+    assert newest["until"] == int(NOW.timestamp() * 1000)
 
 
 def test_finish_counts_real_batches_and_horizon_receipt(env, monkeypatch, capsys):
