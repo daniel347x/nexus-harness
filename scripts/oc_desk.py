@@ -308,6 +308,12 @@ def caller_allowed(run=None, *, caller_details=None, categories=("desk", "manage
     return None
 
 
+# @beacon[
+#   id=opc-memory@_open_live_desk,
+#   slice_labels=opc-memory,opc-desk-rulings,
+#   kind=ast,
+#   comment=Context manager opening the one live Desk authority (Desk.reader or writable Desk.open with Mail and desk_mirror=mirror_mail), enforcing require_live() so pre-cutover stores fail closed with exit 75.,
+# ]
 @contextlib.contextmanager
 def _open_live_desk(cfg, *, read_only: bool = False, desk=None):
     """Open the one Desk a live command may use, refusing before the cutover flip (exit 75).
@@ -394,7 +400,7 @@ def _desk_run_record(row: dict, run_items, reply_lines, *, none_accepted: bool =
 #   id=opc-memory@desk_run,
 #   slice_labels=opc-memory,opc-desk-delivery,opc-desk-rulings,
 #   kind=ast,
-#   comment=Starts one Desk batch on engine.desk inside the exact live gate: loads modes and the conversation feed, allocates the Desk label in the database, creates the run and every item payload, preallocates offered-run session and first-input ids, runs offer CAS (offering to claimed to accepted or released) on the engine store, and keeps only drafts/rounds scratch on disk (never run.json or cards.json). Every --json exit prints one canonical desk-run/1 record (format, run, desk, session, state, batch, item ref/accepted/why, reply_lines, desk_session, why), and a late launcher receipt records its session without moving a run that already left starting. W3-A P3 composes the Docket over the same store and opens or reuses one D- decision per accepted item in the same write as the run.,
+#   comment=Starts one Desk batch on engine.desk inside the exact live gate: loads modes and the conversation feed, allocates the Desk label in the database, creates the run and every item payload, opens or reuses one Docket D- decision per accepted item in the same write, preallocates offered-run session and first-input ids, runs offer CAS (offering to claimed to accepted or released) on the engine store, and keeps only drafts/rounds scratch on disk (never run.json or cards.json). Every --json exit prints one canonical desk-run/1 record, and a late launcher receipt records its session without moving a run that already left starting.,
 # ]
 def cmd_run(args, cfg, *, start_seat=None, caller_details=None, conversation=None,
             engine_store=None, new_execution_id=None, desk=None):
@@ -600,7 +606,7 @@ def ingest_level5(cfg, *, spawn=None, argv=None):
 #   id=opc-memory@desk_rule,
 #   slice_labels=opc-memory,opc-desk-delivery,opc-desk-rulings,
 #   kind=ast,
-#   comment=Issues one Desk ruling straight into engine.desk inside the exact live gate: a delivering outcome fails closed on a Mail authority that is not live before anything is validated or written, then validates the draft, reads the run and its accepted item payload from the database, evaluates quotes through the read-only memory reader, and lets Desk.commit_ruling allocate the DR id, compose the voice message with it and enqueue the one kind='ruling' message atomically inside the single (desk, msg) transaction (a withdrawn offer exits 1). The command reports sent pending when a message was created and none otherwise; no delivery seam runs after the commit. W3-A P3 supplies the Docket and Mail so commit_ruling binds the ruling's decision, carries the docket revision header, fences or supersedes pending instructions and updates a card's decider inside its one transaction. One detached level-5 ingest starts only when a new ruling was created.,
+#   comment=Issues one Desk ruling straight into engine.desk inside the exact live gate: a delivering outcome fails closed on a Mail authority that is not live before anything is validated or written, then validates the draft, reads the run and its accepted item payload from the database, evaluates quotes through the read-only memory reader, and lets Desk.commit_ruling bind the Docket decision, allocate the DR id, compose the voice message with docket revision header, fence/supersede pending instructions, update card decider and enqueue the kind='ruling' Mail row atomically in one transaction (a withdrawn offer exits 1). Starts one detached level-5 ingest only when a new ruling was created.,
 # ]
 def cmd_rule(args, cfg, *, caller_details=None, steer_fn=None, ingest=None, spawn=None, db=None,
              attention=None, engine_store=None, seats=None, look_fn=None, standing_fn=None, desk=None):
@@ -1368,7 +1374,7 @@ def cmd_mode(args, cfg, *, caller_details=None, desk=None):
 #   id=opc-memory@desk_fate,
 #   slice_labels=opc-memory,opc-desk-rulings,
 #   kind=ast,
-#   comment=Handles desk close, confirm, overrule and wipe: validates the DR id, then delegates the attested fate to Desk.record_fate, which writes the fate witness, advances the ruling's authority and supersedes the unsent deliveries it invalidates in one transaction; a Desk caller may not override a Manager, Dan or legacy fate (exit 1). W3-A P3 supplies the Docket and Mail so a direct fate mirrors into docket.on_desk_fate and withdraws its pending instruction inside the same transaction.,
+#   comment=Handles desk close, confirm, overrule and wipe: validates the DR id, then delegates the attested fate to Desk.record_fate with Docket and Mail wired so fate witness, ruling authority, docket.on_desk_fate mirror and withdrawal of superseded pending instructions commit in one transaction; a Desk caller may not override a Manager, Dan or legacy fate (exit 1).,
 # ]
 def cmd_fate(args, cfg, *, caller_details=None, desk=None):
     """Change only this command's fate fields through the Desk's attested authority."""

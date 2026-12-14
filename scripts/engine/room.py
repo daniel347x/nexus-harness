@@ -3567,7 +3567,7 @@ class Room:
     #   id=engine-room@Room.boom,
     #   slice_labels=opc-room-api,opc-boom,
     #   kind=ast,
-    #   comment=One program's Boom metadata in a single read snapshot, including standing account, latest run, retry eligibility and recent run witnesses. Optional standing body and cut use indexed answer metadata followed by off-snapshot SHA-256 verification with typed blob errors; permanent question history uses the shared shape and checksum verifier and preserves per-row error reporting.,
+    #   comment=One program's Boom metadata in a single read snapshot, including standing account, latest run, retry eligibility and recent run witnesses. Optional standing body and cut use indexed answer metadata followed by off-snapshot SHA-256 verification with typed blob errors; permanent question history reads questions JSON files on disk via a dynamic reverse import of oc_view_cache.ROOT (_read_permanent_questions) using the shared shape/checksum verifier and per-row error reporting.,
     # ]
     @_query
     def boom(self, handle: str, *, include_runs: bool = False, include_questions: bool = False,

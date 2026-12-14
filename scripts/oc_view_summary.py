@@ -602,7 +602,7 @@ DELTA_HEAD = ("{intro} Below it are the records new or revised since it was writ
 #   id=oc-view-summary@delta_prompt,
 #   slice_labels=opc-boom,
 #   kind=ast,
-#   comment=A question's delta material ([ap:NO3P6I] §1.8, E2 [ap:X2YFT0]): the earlier answer verbatim under its heading and DELTA_HEAD (Part C's second heading: the answer these words, or a question this one nearly repeats, were last given; the changes below; the whole packet's path), then the changes' table of contents (packet_toc of changes.md), the changes themselves inline only when small, the other related answers (thread_block), and the question last, headed as Dan's or the asking agent's; no frame inline (the changes file opens with it).,
+#   comment=Compose a question's delta material: the earlier answer verbatim under DELTA_HEAD, the changes table of contents (packet_toc of changes.md), small changes inline, other related answers (thread_block), and the question last headed as Dan's or the asking agent's; omits the frame because changes.md opens with it.,
 # ]
 def delta_prompt(*, handle, title, answer, delta, toc, changes=None, thread="", hint=None, asker=None) -> str:
     """The answering seat's material for a question's delta, in this order: the earlier answer (under DELTA_HEAD), the

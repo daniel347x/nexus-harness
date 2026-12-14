@@ -125,6 +125,12 @@ def _prefix(title: str, *patterns: str) -> bool:
     return any(re.match(pattern, title, re.I) for pattern in patterns)
 
 
+# @beacon[
+#   id=opc-memory@_stored_kind,
+#   slice_labels=opc-memory,opc-record-kinds,
+#   kind=ast,
+#   comment=Read an Anchor Point's stored Program Core record kind through one process-scoped Store.reader() opened once (_KIND_STORE_TRIED, closed via atexit); swallows all exceptions into None and never retries opening the store for the rest of the process.,
+# ]
 def _stored_kind(ap: str) -> str | None:
     """Read through one process-scoped Store.reader, closed at exit; never cache kinds."""
     global _KIND_STORE, _KIND_STORE_TRIED
@@ -146,7 +152,7 @@ def _stored_kind(ap: str) -> str | None:
 #   id=opc-memory@kind_of_title,
 #   slice_labels=opc-memory,opc-record-kinds,
 #   kind=ast,
-#   comment=Map a leading AP's stored Program Core kind to the Desk retrieval vocabulary through record_kinds.retrieval_kind_of and a reused read-only store; socket maps to result as a search category, not landing proof, and unavailable unknown or outside kinds retain title tag and path fallback.,
+#   comment=Map a leading AP's stored Program Core kind (via _stored_kind, which swallows open/read errors once per process without retrying) through record_kinds.retrieval_kind_of (socket maps to result as a search category, not landing proof), falling back to ~30 Workflowy title/tag/path regex rules when unavailable or outside the catalog.,
 # ]
 def kind_of_title(title, tags=(), path=None) -> str:
     """Shared own ID and stored kind first; otherwise Workflowy title/tag/path rules."""

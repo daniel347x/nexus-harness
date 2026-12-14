@@ -1560,6 +1560,12 @@ def _claude_native(native: dict) -> dict:
             "running_accounts_available": native.get("running_accounts_available")}
 
 
+# @beacon[
+#   id=oc-subscriptions@_switch_claude,
+#   slice_labels=opc-provider-billing,opc-claude-seats,
+#   kind=ast,
+#   comment=Claude account switch adapter: mode='migrate' returns manager_action with `oc.sh claude_restart --account <label> --close-idle` without mutating state; mode='new_work' checks expected_active (returning conflict on mismatch), calls oc_claude_accounts.use(label) to move the host default, and verifies selector readback.,
+# ]
 def _switch_claude(item: Account, mode: str, expected_active: str | None,
                    registry: Registry, ctx: Context) -> dict:
     if mode == "migrate":
@@ -1652,6 +1658,12 @@ def _chatgpt_account_id(ctx: Context, credential_id: Any) -> str | None:
     return None
 
 
+# @beacon[
+#   id=oc-subscriptions@_switch_chatgpt,
+#   slice_labels=opc-provider-billing,
+#   kind=ast,
+#   comment=ChatGPT account switch adapter: resolves target and expected_active OpenCode credential_ids via chatgpt_accounts.account_for_label, calls oc_chatgpt_accounts.use_account, and maps native outcomes to confirmed, unchanged, restored, conflict or failed.,
+# ]
 def _switch_chatgpt(item: Account, mode: str, expected_active: str | None,
                     registry: Registry, ctx: Context) -> dict:
     expected = _expected_account(registry, item, expected_active)
@@ -1693,7 +1705,7 @@ SWITCHES: dict[str, Callable] = {"claude": _switch_claude, "chatgpt": _switch_ch
 #   id=oc-subscriptions@switch_account,
 #   slice_labels=opc-basic,opc-claude-seats,opc-provider-billing,
 #   kind=ast,
-#   comment=Use existing Claude and GPT selection engines or Neon's native sign-in instructions; explicit mode record writes a dated operator declaration and changes no authentication.,
+#   comment=Route explicit account switches across providers: Claude new_work moves host default while mode='migrate' returns Manager-only manager_action; ChatGPT delegates to oc_chatgpt_accounts with expected_active yielding conflict on mismatch; Neon returns manual `agy acp --login` instructions or mode='record' dated declaration without changing authentication.,
 # ]
 def switch_account(ref: str, mode: str | None = None, *, expected_active: str | None = None) -> dict:
     """Use existing selection engines; Neon returns explicit native sign-in instructions only."""

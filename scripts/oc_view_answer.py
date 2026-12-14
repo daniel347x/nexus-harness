@@ -491,6 +491,12 @@ def _seconds(messages, mid, fallback: float) -> float:
     return round(fallback, 1)
 
 
+# @beacon[
+#   id=oc-view-answer@read_conversation,
+#   slice_labels=opc-boom,opc-addressing,
+#   kind=ast,
+#   comment=Three-branch prefix-routed live conversation body reader for Boom answerer accounting (agy- via oc_claude_view.agy_messages without tool bodies, cc- via oc_claude_view.messages, else common.oc_messages) with no History fallback; companion seat_provenance below reads host/OpenCode state RPCs best-effort.,
+# ]
 def read_conversation(sid: str) -> list[dict]:
     """The seat's whole conversation, oldest first: OpenCode history, Claude native transcript
     (oc_claude_view.messages), or Antigravity stored host events v2 (oc_claude_view.agy_messages)."""

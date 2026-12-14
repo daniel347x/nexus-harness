@@ -664,7 +664,7 @@ FRAME_FLOOR = 4_000  # the least fit_frame keeps of a cropped Brief or SkyView, 
 #   id=oc-view-story@fit_frame,
 #   slice_labels=opc-boom,
 #   kind=ast,
-#   comment=Specification [ap:GMOCN3] §4's fallback for an extraordinarily long frame (the card, SkyView, current Briefs and quick assignment over the caller's limit, half its ceiling): every current Brief but the newest becomes one reference line (handle, for -NNN, rev, size), then the newest Brief and then the SkyView are cropped head and tail around one line naming the whole text's handle; the card and the assignment stay whole, the index (appended later) is never cropped; within the limit the orientation is returned untouched.,
+#   comment=Long-frame fallback when card, SkyView, current Briefs and quick assignment exceed the caller's limit (half its ceiling): turns older Briefs into reference lines, then head/tail crops the newest Brief and SkyView around a handle pointer while keeping the card, assignment and appended index whole.,
 # ]
 def fit_frame(packet, card, limit_characters):
     """→ (orientation, record): the packet's orientation within `limit_characters` where §4 can bring it there, and

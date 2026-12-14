@@ -664,7 +664,7 @@ class Boom:
     #   id=prog-boom@Boom.claim_run,
     #   slice_labels=opc-boom,opc-engine,
     #   kind=ast,
-    #   comment=Claim or join one build run in ONE BEGIN IMMEDIATE transaction: durable operation_id dedup/conflict by canonical request_sha256, join of the one compatible active run (union-merging keepUnder/keep_under case-insensitively, joined by session/promptAuthor and humanJoined/human_joined into its detail, full_owed/kind=full upgrade on refresh), SQLite-only recovery of a completed writer's unpublished generation, a cooldown that only refresh bypasses, and a new launching run whose account upsert never clears retry_eligible_at or an older attempt's last_attempt._* fence.,
+    #   comment=Claim or join one build run in ONE BEGIN IMMEDIATE transaction: durable operation_id dedup/conflict by canonical request_sha256, join of the one compatible active run (union-merging keepUnder/keep_under case-insensitively, joined by session/promptAuthor and humanJoined/human_joined into its detail without merging noChinese, full_owed/kind=full upgrade on refresh), SQLite-only recovery of a completed writer's unpublished generation, a cooldown that only refresh bypasses, and a new launching run whose account upsert never clears retry_eligible_at or an older attempt's last_attempt_* fence.,
     # ]
     def claim_run(self, *, program_uuid: str, program: str, account_key: str, is_standing: bool,
                   mode: str, kind: str, config_model: str, config_effort: str, config_policy: str,
@@ -881,6 +881,12 @@ class Boom:
 
     # ------------------------------------------------------------------ owner & stage transitions
 
+    # @beacon[
+    #   id=prog-boom@Boom.attach_owner,
+    #   slice_labels=opc-boom,opc-engine,
+    #   kind=ast,
+    #   comment=CAS-attach a Boom run owner witness (pid, start_token, boot_id) on a launching run with NULL/same witness, or with replace_dead=True on any unpublished non-terminal run whose existing witness is NULL, identical, or proven dead via proc_witness.witness_matches.,
+    # ]
     def attach_owner(self, run_id: str, pid: int, start_token: str, boot_id: str, *,
                      replace_dead: bool = False, now: float | None = None) -> dict:
         """CAS-attach a launched owner (default: ``launching`` with NULL or identical witness).
@@ -1053,6 +1059,12 @@ class Boom:
             updated = self._fetch(tx, "SELECT * FROM prog_boom_runs WHERE run_id = ?", (run_id,))
             return {"applied": True, "reason": "updated", "run": self._run_dict(updated)}
 
+    # @beacon[
+    #   id=prog-boom@Boom.finish_no_generation,
+    #   slice_labels=opc-boom,opc-engine,
+    #   kind=ast,
+    #   comment=Terminal-monotonically commit a clean no-generation probe or unchanged-delta outcome (state='ready', publication_state='not_needed') and fence the account's last_attempt_* and checked_at metadata.,
+    # ]
     def finish_no_generation(self, run_id: str, *, reason: str | None = None, checked_at: float | None = None,
                              detail_patch: Mapping[str, Any] | None = None,
                              now: float | None = None) -> dict:
@@ -1206,6 +1218,12 @@ class Boom:
 
     # ------------------------------------------------------------------ touch & waiters
 
+    # @beacon[
+    #   id=prog-boom@Boom.touch,
+    #   slice_labels=opc-boom,
+    #   kind=ast,
+    #   comment=Debounced (1 h) last_used_at bump for a non-standing Boom account (never standing accounts), updating prog_boom_accounts and prog_boom_programs.,
+    # ]
     def touch(self, program_uuid: str, account_key: str, *, at: float | None = None) -> bool:
         """Debounced (1 h) ``last_used_at`` bump for a non-standing account; a standing account is never touched."""
         self.require_migrated()
@@ -1258,7 +1276,7 @@ class Boom:
     #   id=prog-boom@Boom.step,
     #   slice_labels=opc-boom,opc-engine,
     #   kind=ast,
-    #   comment=The keeper's zero-disk-I/O Boom pass: scans at most 8 non-terminal runs, CAS-fails a NULL-witness launching run after the 30s start grace, leaves a live or unknown owner alone, and for a dead owner either spawns at most ONE detached view_run --publish-only child per pass while publish_retries < 2 and records that live child's proc_witness as the run owner, fails it as publish_recovery_failed at the cap, or fails it as owner_died without cooldown; no hashing, fsync, unlink or rmtree ever runs here.,
+    #   comment=The keeper's zero-disk-I/O Boom pass: scans at most 8 non-terminal runs, CAS-fails a NULL-witness launching run after the 30s start grace, leaves live or unreadable-witness (witness_matches is None, fail-open) owners alone, and for a dead owner either spawns at most ONE detached view_run --publish-only child per pass while publish_retries < 2 (calling attach_owner while swallowing exceptions since the child also attaches on entry), fails it as publish_recovery_failed at the cap, or fails it as owner_died without cooldown; no hashing, fsync, unlink or rmtree ever runs here.,
     # ]
     def step(self, now: float | None = None) -> dict:
         """One bounded owner/publication recovery pass (SQLite + proc_witness only)."""

@@ -389,6 +389,12 @@ def merged_index(programs, results) -> list[dict]:
                   key=lambda e: (e.get("last") is None, -(e.get("last") or 0), -_ms_number(e), e["core"]))
 
 
+# @beacon[
+#   id=oc-view-find@live_programs,
+#   slice_labels=opc-boom,
+#   kind=ast,
+#   comment=Project Room-backed NOW classifications (window_inventory + program_rows) over LIVE_DAYS across all three backends into a core->metadata dict for --find, catching exceptions into ({}, [note]).,
+# ]
 def live_programs(days=LIVE_DAYS) -> tuple[dict, list]:
     """core → the NOW classification of every program with a session in the last `days`, on all three backends; its
     group and busy count come from Room's canonical execution answer (oc_view_now.program_rows), never a backend's

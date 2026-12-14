@@ -138,6 +138,12 @@ def _room_tenures(program: str) -> list[dict]:
         room.store.close()
 
 
+# @beacon[
+#   id=oc-engage@read_program,
+#   slice_labels=opc-engage,opc-addressing,
+#   kind=ast,
+#   comment=Read one program's engagement look: fetches Workflowy root note (parse_root for program_interface and quick_state), checks sealed_now and read_card, queries Room.program/Room.policy (swallowing Room errors back to the parsed note), and drains _room_tenures fail-closed.,
+# ]
 async def read_program(wf, handle: str) -> dict:
     """One program's Workflowy facts → a look: handle, ap, uuid, title, kind, archived, note facts, seal, card; or
     {"handle", "error"} when the handle is not a readable program root."""
@@ -218,7 +224,7 @@ class Rooms:
     #   id=oc-engage@Rooms.reading,
     #   slice_labels=opc-engage,opc-addressing,
     #   kind=ast,
-    #   comment=Reads one session's context room for oc.sh engage from Room.session's single stored context projection through oc_ask.context_reading (Claude and Antigravity included), keeping OpenCode's recent-message measure; zero host RPC and strictly room metadata, never liveness.,
+    #   comment=Reads one session's context room for oc.sh engage from indexed (non-fresh) Room.session stored context projection through oc_ask.context_reading for Claude and Antigravity, or oc_recent_messages for OpenCode; catches exceptions into (None, error), zero host RPC and strictly room metadata, never liveness.,
     # ]
     def reading(self, session: dict) -> tuple[dict | None, str]:
         """(reading or None, why it is unknown) from Room's single stored context projection; OpenCode keeps its message measure."""
@@ -414,6 +420,12 @@ def conductor_card(view, look: dict, window, sessions: list[dict], rooms: Rooms,
     return out
 
 
+# @beacon[
+#   id=oc-engage@workers_of,
+#   slice_labels=opc-engage,opc-addressing,
+#   kind=ast,
+#   comment=Project a program's non-Conductor sessions across all three backends from the NOW window newest-first, reading context room via Rooms.reading and prompt_drift for live rows to decide askability and land-by-line refusals.,
+# ]
 def workers_of(look: dict, window, sessions: list[dict], rooms: Rooms, *, limit: int | None = WORKERS_SHOWN) -> tuple[list[dict], int]:
     """The program's other sessions across all three backends still on the host or the server, newest first:
     (the first `limit` — or all when None — and the count of the rest). Each: session, socket, role, askable
@@ -513,6 +525,12 @@ def state_of(look: dict, conductor: dict, *, decisions: list[dict] | None = None
     return {"word": "unknown", "text": f"unknown (quick_state says {quick.get('state')!r})" + tail}
 
 
+# @beacon[
+#   id=oc-engage@moves_of,
+#   slice_labels=opc-engage,
+#   kind=ast,
+#   comment=Evaluate the nine engagement moves (read, ask, boom, tell, follow-up, offer, resume, reopen, new) from archived, seal, Conductor liveness, context room and worker askability, returning each open move's exact oc.sh command or closed reason.,
+# ]
 def moves_of(card: dict) -> list[dict]:
     """The nine moves in MOVES order, teaching literal file/stdin forms for prose."""
     P = f'"{card["handle"]}"'

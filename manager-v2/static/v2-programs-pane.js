@@ -149,7 +149,7 @@
   //   id=opc-v2@mountV2Programs,
   //   slice_labels=opc-v2,opc-v2-programs,opc-programs,opc-cards-reports,
   //   kind=ast,
-  //   comment=Direct-mount shared Room-only V2 Programs pane mounted identically on desktop (#v2-programs-host), phone /m (#m-programs-host), and standalone :9912: renders clickable Room programs with live card_summary, up to 3 RAM seat cards, row-2 right flexible token spark (fail-closed per D-63/M89373) and fixed-width time spark (RAM Room.sessions), hover (desktop) / touch-hold+button (phone) program card detail via /api/v2/programs/<handle>/card, and the ONE universal HTML-reports popover strictly via /api/v2/reports.,
+  //   comment=Direct-mount shared V2 Programs pane mounted identically on desktop (#v2-programs-host), phone /m (#m-programs-host), and standalone :9912 over /api/v2/programs (Room + v2.sqlite3:sessions LIMIT 300): renders clickable programs with live card_summary, up to 3 RAM seat cards, row-2 right flexible token spark (fail-closed) and fixed-width time spark (RAM Room.sessions), hover (desktop) / touch-hold+button (phone) program card detail via /api/v2/programs/<handle>/card, and the ONE universal HTML-reports popover strictly via /api/v2/reports.,
   // ]
   function mountV2Programs(hostEl, options = {}) {
     if (!hostEl) throw new Error('mountV2Programs requires a host element');

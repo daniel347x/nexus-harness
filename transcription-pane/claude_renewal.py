@@ -115,9 +115,9 @@ def _authorization_link(value):
 
 # @beacon[
 #   id=opc-pane@LoginRenewals,
-#   slice_labels=opc-pane,
+#   slice_labels=opc-pane,opc-provider-billing,opc-manager,
 #   kind=ast,
-#   comment=Bind each private browser attempt to one label and native monthly callback or annual enrollment flow. Return the link before the human acts and consume one POST paste without the account status lock. Annual stored is local capture only.,
+#   comment=In-RAM browser OAuth renewal manager (lost on App restart; account status never consults it): binds each flowId to one Claude label and native monthly callback or annual enrollment flow, returning the authorization link before human action and consuming one POST paste without holding the account status lock.,
 # ]
 class LoginRenewals:
     """Only active attempt objects live here; account status reads never consult this map."""
@@ -128,6 +128,12 @@ class LoginRenewals:
         self._attempts = {}
         self._lock = threading.Lock()
 
+    # @beacon[
+    #   id=opc-pane@LoginRenewals.request,
+    #   slice_labels=opc-pane,opc-manager,opc-provider-billing,
+    #   kind=ast,
+    #   comment=Validate schemaVersion=1 Claude renewal JSON (action start/paste/close, mode monthly/annual, flowId) and dispatch to in-RAM _attempts, starting _MonthlyFlow or annual_enrollment.start to return authorization_url or consuming a pasted authorization code.,
+    # ]
     def request(self, args):
         """Validate the existing guarded JSON transport, then dispatch one explicit action."""
         action = args.get('action') if isinstance(args, dict) else None

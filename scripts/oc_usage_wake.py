@@ -199,7 +199,7 @@ def _finish(provider: str, label: str, wake: dict, owner: str, ok: bool, detail:
 
 # @beacon[
 #   id=oc-usage-wake@trigger,
-#   slice_labels=opc-basic,
+#   slice_labels=opc-basic,opc-provider-billing,
 #   kind=ast,
 #   comment=The generic stale-meter wake: when a provider's declared hook finds a reading due, claim that meter (lock plus marker; in flight, done hold and failure cooldown deduplicate every reader) and start one detached worker that outlives its caller, systemd sampler included. Returns started/in_flight/cooldown/failed with retry_at; never raises into a reading.,
 # ]

@@ -235,11 +235,23 @@ def oc_running_shells(*, directories=None, timeout: float = 5.0, get=None) -> di
     return owners
 
 
+# @beacon[
+#   id=oc_client@oc_messages,
+#   slice_labels=opc-addressing,opc-opencode-sessions,
+#   kind=ast,
+#   comment=Read one OpenCode session's full message history oldest-first via paged GET /api/session/<sid>/message (120 s timeout).,
+# ]
 def oc_messages(sid: str, type: str | None = None) -> list[dict]:
     """The whole history of one session, oldest first. The list index is a stable pin (append-only)."""
     return oc_list(f"/api/session/{sid}/message", {"order": "asc", "type": type}, timeout=120)
 
 
+# @beacon[
+#   id=oc_client@oc_recent_messages,
+#   slice_labels=opc-addressing,opc-opencode-sessions,
+#   kind=ast,
+#   comment=Read up to n newest messages of one OpenCode session newest-first via bounded GET /api/session/<sid>/message (60 s timeout) without paging full history.,
+# ]
 def oc_recent_messages(sid: str, n: int = 20, type: str | None = None) -> list[dict]:
     """The newest `n` messages of one session (optionally one type), newest first, without paging the whole history."""
     return oc_list(f"/api/session/{sid}/message", {"order": "desc", "type": type, "limit": n},

@@ -233,7 +233,7 @@ def _freestanding(metadata):
 #   id=opc-pane@opencode_row,
 #   slice_labels=opc-pane,opc-programs,
 #   kind=ast,
-#   comment=One pure OpenCode attribution/display row before live inclusion or windowing: typed launch metadata alone (no title parsing), genuine Managers through oc_running, and plain children through parentID in by_id; only parked warm bases (metadata kind warm) return None. Each of the tree's three facts (program, conductorN, parent) is Meta's or Room's answer where it has a value (placed: oc_meta.places and Room's canonical session data, spec VXED27 §5 M13), else the stamp's own reading, its parent by Meta's rule (rules.started_by; a plain child its parentID), field by field, so a session Meta indexes but cannot place keeps its stamp's place and never drops into the freestanding forest. A Room Conductor (placed.is_conductor, never a fork) carries top-level kind conductor and its Room conductorN even when the native agent and metadata kind are unset. A Conductor fork (fork_source conductor) is a seat row marked conductorFork, never a Conductor. Stored session titles stay whole without a character crop; typed model providerID travels beside display model; other display-field limits and clocks stay separate, busy is the caller's live augmentation.,
+#   comment=One pure OpenCode attribution/display row before live inclusion or windowing: typed launch metadata alone (no title parsing), genuine Managers through oc_running, and plain children through parentID in by_id; only parked warm bases (metadata kind warm) return None. Each of the tree's three facts (program, conductorN, parent) takes Meta/Room's answer where present, else the stamp's own reading and parentID. A Room Conductor (never a fork) carries kind conductor and conductorN; a Conductor fork carries conductorFork. Titles stay whole and typed model providerID travels beside display model; busy is the caller's live augmentation.,
 # ]
 def opencode_row(info, by_id, placed=None) -> dict | None:
     """Build one display row with its whole stored title, without a live-view filter, clock read or busy state.
@@ -949,7 +949,7 @@ class OpenCodeNativeObserver:
     #   id=opc-pane@OpenCodeNativeObserver.programs,
     #   slice_labels=opc-pane,opc-programs,opc-room-api,
     #   kind=ast,
-    #   comment=Project whole units over the immutable Hub snapshot's uncapped OpenCode membership, canonical turn truth and Hub running programs; a cold start wakes and wait-bounds the persistent observer and never drains on the request thread, and unavailable answers carry LG-123 windowDays plus the LG-126 observation. Preserve age-window live members HTTP degradation native browser IDs and unknown precedence; no Room read, program cache or engine read runs here.,
+    #   comment=Project whole units over the immutable Hub snapshot's uncapped OpenCode membership, canonical turn truth and Hub running programs; a cold start wakes and wait-bounds the persistent observer and never drains on the request thread, and unavailable answers carry windowDays plus the observation block. Preserve age-window live members, HTTP degradation, native browser IDs and unknown precedence; no Room read, program cache or engine read runs here.,
     # ]
     def programs(self, view='all') -> dict:
         """Project the immutable Hub generation with unknown precedence; the follower owns every refresh."""

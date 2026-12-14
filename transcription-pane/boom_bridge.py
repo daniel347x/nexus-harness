@@ -292,9 +292,9 @@ class _Job:
 
 # @beacon[
 #   id=opc-pane@BoomBridge,
-#   slice_labels=opc-pane,
+#   slice_labels=opc-pane,opc-boom,
 #   kind=ast,
-#   comment=POST /api/boom's owner: every read uses the five-method AppRoomHub with zero standalone Room paths or raw Boom SQL. Migration gates, raised stale-build errors and returned stale envelopes including tuple replies return HTTP 503 before any mode dispatch; answer verification follows the metadata return after the Hub reader and I/O lock close, preserving typed 404/409/502/503 errors. Only genuine not_found continues a poll or dispatch. Rebuild and ask deduplicate durable operation IDs and launch one fixed-argv child under PaneActivity; polls consult SQLite, in-flight work and bounded pre-claim faults. Verified question opens retain the off-thread hourly touch. List and cast retain their existing contracts without a RAM answer cache.,
+#   comment=POST /api/boom's owner: reads Boom metadata through the five-method AppRoomHub with zero standalone Room paths or raw Boom SQL; migration gates and stale envelopes return HTTP 503 before dispatch; answer verification runs off-lock via Boom.verify_and_load_answer preserving typed 404/409/502/503 errors. Rebuild and ask deduplicate durable operation IDs and spawn fixed-argv children under PaneActivity; polls consult SQLite, in-flight jobs, in-memory _preclaim_faults (300 s TTL, 64-entry cap answering 502) and _completed_seq race counter. Verified question opens keep the off-thread hourly touch.,
 # ]
 class BoomBridge:
     def __init__(self, *, runner=None, clock=time.time, activity=None, start=None, oc_sh=OC_SH, cwd=REPO, hub=None):

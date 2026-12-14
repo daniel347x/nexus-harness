@@ -162,7 +162,7 @@ def _wait_session_target(token: str) -> str | None:
 #   id=opc-pane@project_short_title,
 #   slice_labels=opc-app-surface,opc-pane,opc-programs,
 #   kind=ast,
-#   comment=Server-side display.shortTitle projection replacing deleted browser shortTitle regexes: strips script-written AP, Manager-Session, forklift and worker/helper/seat prefixes while leaving chosen names untouched.,
+#   comment=Server-side display.shortTitle projection (V1 sessions.js browser consumer retired; still attached on /api/claude/sessions rows): strips script-written AP, Manager-Session, forklift and worker/helper/seat prefixes while leaving chosen names untouched.,
 # ]
 def project_short_title(title, *, launched: bool = False, name_source=None) -> str | None:
     """Project a clean short display title for script-titled session summaries; chosen names return None."""
@@ -218,7 +218,7 @@ def attach_display_projection(row, *, launched: bool = False):
 #   id=opc-pane@project_command_waits,
 #   slice_labels=opc-app-surface,opc-pane,opc-programs,
 #   kind=ast,
-#   comment=Server-side typed row.wait projection replacing deleted browser WAIT_RECOGNISERS: parses shell argv segments (unwrapping env, timeout and bash/sh -c) to emit typed doorbell (cc-/ses_/agy- via session_ids) and map-refresh waits with blocking, folder, started_at and wake.,
+#   comment=Server-side typed row.wait projection (V1 sessions.js browser consumer retired; still attached on /api/claude/sessions rows): parses shell argv segments (unwrapping env, timeout and bash/sh -c) to emit typed doorbell (cc-/ses_/agy- via session_ids) and map-refresh waits with blocking, folder, started_at and wake.,
 # ]
 def project_command_waits(command, *, blocking: bool = False, started_at=None, wake=None, _depth: int = 0) -> list[dict]:
     """Recognize owned seat-wait (cc-, ses_, agy-) and map-refresh invocations as typed row.wait entries."""

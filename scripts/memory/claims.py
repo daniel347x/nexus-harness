@@ -686,6 +686,12 @@ def _summary(data) -> str:
             f"Horizon commit: {data.get('horizon_commit') or 'none'}")
 
 
+# @beacon[
+#   id=memory-claims@_start_run,
+#   slice_labels=opc-memory,
+#   kind=ast,
+#   comment=Start one unattended claim-writer run: checks previous run busy via oc_claude.status, allocates the CW id and creates claims/runs/<run>/ plus durable claims.sqlite3 run row, runs L1/L2 ingest, builds inventory/horizon/Eastern-day digests, and launches the frontier seat through memory.seats.start_seat.,
+# ]
 def _start_run(args, cfg):
     import oc_claude
     from oc_backend import SeatError

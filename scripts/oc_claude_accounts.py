@@ -29,9 +29,9 @@ class _HostObservation:
 
 # @beacon[
 #   id=opc@claude_accounts_use,
-#   slice_labels=opc-basic,opc-claude-seats,
+#   slice_labels=opc-basic,opc-claude-seats,opc-provider-billing,
 #   kind=ast,
-#   comment=oc.sh claude_accounts use LABEL chooses only the new-work default through the live host; an explicit control that waits out a host restart (§10.3), with no restart fallback, credential mutation, quota gate or Manager wake. Missing capability reports its one-time activation requirement; status/list stay fast.,
+#   comment=oc.sh claude_accounts use LABEL chooses only the new-work default through the live host; an explicit control that waits out a host restart, with no restart fallback, credential mutation, quota gate or Manager wake. Missing capability reports its one-time activation requirement; status/list stay fast.,
 # ]
 def use(label):
     """Select a default on the running host; an uncertain reply is observed through status, not retried. An explicit
@@ -43,6 +43,12 @@ def use(label):
     return host.call('use_account', label=label)
 
 
+# @beacon[
+#   id=opc@claude_accounts_status,
+#   slice_labels=opc-provider-billing,opc-claude-seats,
+#   kind=ast,
+#   comment=Read enrolled Claude identities via accounts.status(), attempt one bounded non-waiting host account_status RPC for running_accounts (swallowing SeatError), and attach local annual_enrollment.status metadata per label.,
+# ]
 def status():
     """Enrolled identities plus default and live-account observations; no absent host is auto-started. A status read:
     one fast attempt, so it reports UNKNOWN instead of waiting out a restart, and a host that does not answer

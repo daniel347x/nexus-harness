@@ -3237,7 +3237,7 @@ def _neon_sessions_from_quiet(code, out, *, enricher=None, facade=None, program_
 #   id=opc-pane@PaneHTTPServer,
 #   slice_labels=opc-pane,opc-programs,opc-host-callers,
 #   kind=ast,
-#   comment=ThreadingHTTPServer subclass whose shutdown closes the attached ClaudeList condition before stopping serve_forever so every parked GET /api/cards request wakes at once and answers 503.,
+#   comment=ThreadingHTTPServer subclass whose shutdown closes the attached ClaudeHostObserver (claude_list) condition before stopping serve_forever so every parked GET /api/cards request wakes at once and answers 503.,
 # ]
 class PaneHTTPServer(ThreadingHTTPServer):
     """ThreadingHTTPServer that wakes parked /api/cards waiters immediately on shutdown (P3 W2.3)."""
@@ -3606,7 +3606,7 @@ class Handler(BaseHTTPRequestHandler):
     #   id=opc-pane@Handler._cards_route,
     #   slice_labels=opc-programs,opc-host-callers,opc-pane,
     #   kind=ast,
-    #   comment=GET /api/cards?ids=a,b&since=V&hold=25 over ClaudeList's card map in one <instance>.<rev> revision space across Claude, Neon and OpenCode. Foreign-instance tokens answer at once with every requested card; parked requests wait on ClaudeList.condition and answer 503 immediately on shutdown; projected states come strictly from session_card with zero host state polls.,
+    #   comment=GET /api/cards?ids=a,b&since=V&hold=25 over ClaudeHostObserver's (claude_list) card map in one <instance>.<rev> revision space across Claude, Neon and OpenCode. Foreign-instance tokens answer at once with every requested card; parked requests wait on its condition and answer 503 immediately on shutdown; projected states come strictly from session_card with zero host state polls.,
     # ]
     def _cards_route(self, query):
         """Held card-change route over the App's follower card map (P3 §5 W2.3)."""
@@ -3755,7 +3755,7 @@ class Handler(BaseHTTPRequestHandler):
     #   id=opc-pane@Handler._claude_route,
     #   slice_labels=opc-pane,opc-host-callers,opc-programs,opc-room-api,
     #   kind=ast,
-    #   comment=Route accounts controls and viewer reads through the shared origin funnel; warm host lists use ClaudeList snapshots, session-state answers (target incl. on-demand executionId, state, targetInfo, context) read ClaudeList's card map with zero host state polls, and GET /api/claude/turns falls back to read-only Room.turns when no local transcript ledger exists. Inventory diagnostics retain App-only tab attribution bytes host age and timings; client departure is checked before sending and never changes native execution.,
+    #   comment=Route accounts controls and viewer reads through the shared origin funnel; warm host lists use ClaudeHostObserver (claude_list) snapshots, session-state answers (target incl. on-demand executionId, state, targetInfo, context) read its card map with zero host state polls, and GET /api/claude/turns falls back to read-only Room.turns when no local transcript ledger exists. Inventory diagnostics retain App-only tab attribution bytes host age and timings; client departure is checked before sending and never changes native execution.,
     # ]
     def _claude_route(self, path, query):
         """Share the Claude origin policy across account actions, Manager controls and viewer reads."""
@@ -4060,6 +4060,12 @@ class Handler(BaseHTTPRequestHandler):
                 if timed_reader is not None:
                     timed_reader._operation.list_timing = None
 
+    # @beacon[
+    #   id=opc-pane@Handler._claude_manager_route,
+    #   slice_labels=opc-pane,opc-manager,opc-app-surface,
+    #   kind=ast,
+    #   comment=Validate schemaVersion 1 claude|antigravity Manager routes (POST send, control [set_model|apply_effort|interrupt|get_settings], reconnect, resolve-incident; GET state, receipt, control-receipt), enforcing exact cc-/agy- prefix match and delegating to ClaudeFacade.manager_operation.,
+    # ]
     def _claude_manager_route(self, path, query):
         action = path.rsplit('/', 1)[1]
         mutation = action in ('send', 'control', 'reconnect', 'resolve-incident')
@@ -5254,7 +5260,7 @@ class Handler(BaseHTTPRequestHandler):
     #   id=opc-pane@Handler._program_seal_route,
     #   slice_labels=opc-pane,opc-programs,
     #   kind=ast,
-    #   comment=The /m-guarded seal route: GET the queue from prog_records(kind='seal_request') via the SQLite SealQueue; POST queues Seal, Release or Revoke release (single or batch), ⏸ Pause or ▶ Unpause (U03: one program, never a batch), an Unseal/Undo (a still-queued seal of the core cancels out), cancels not-started entries, resumes after the queue's own pause or forgets shown rows. ProgNotMigrated before records_migrated_at answers HTTP 503 prog_migration_pending with Retry-After: 5 and zero cards/queue/sealed keys, never an empty queue. It never runs a script itself: the one SealQueue worker does.,
+    #   comment=The /m-guarded /api/program-seal route (currently zero browser callers after V1 Programs UI retirement): GET answers from AppRoomHub RAM via _seal_block() with zero request-thread SQL; only POST and the SealQueue worker touch ProgRecords to enqueue Seal, Unseal/Undo, Release, Revoke release, single-program Pause/Unpause, cancel, resume or dismiss. ProgNotMigrated answers HTTP 503 prog_migration_pending with Retry-After: 5.,
     # ]
     def _program_seal_route(self, query):
         """Seal, Release, Pause, their Undo, Cancel, Resume and Dismiss through the one queue; same-origin JSON only."""
@@ -5322,7 +5328,7 @@ class Handler(BaseHTTPRequestHandler):
     #   id=opc-pane@Handler._program_cards_route,
     #   slice_labels=opc-pane,opc-marks,opc-programs,
     #   kind=ast,
-    #   comment=The guarded local card API reads the one builder publication by revision and at most 100 cores per page; its seals share that revision and no request joins evidence. Before any read (including ?core= and /progress) require_prog_migrated proves prog_meta['records_migrated_at'], and ProgNotMigrated answers HTTP 503 prog_migration_pending with Retry-After: 5, never the builder's initial empty publication. Clear all uses the published group and never clears a paused program. Deliberate fresh alone heals through Workflowy and wakes the same builder; progress stays local. Lossless Clear/restar and full-entry Undo retain operationId reconciliation and never seal. A departed response client is not a store failure.,
+    #   comment=The guarded local card API reads the one builder publication by revision and at most 100 cores per page; its seals share that revision and no request joins evidence. Before any read (including ?core= and /progress) require_prog_migrated proves both prog_meta['records_migrated_at'] and prog_cards_meta['migrated_at'], and ProgNotMigrated answers HTTP 503 prog_migration_pending with Retry-After: 5, never the builder's initial empty publication. Clear all uses the published group and never clears a paused program. Deliberate fresh alone heals through Workflowy and wakes the same builder; progress stays local. Lossless Clear/restore and full-entry Undo retain operationId reconciliation and never seal. A departed response client is not a store failure.,
     # ]
     def _program_cards_route(self, path, query):
         """Revisioned card pages, local progress, one bounded fresh read, and lossless Clear/Undo."""
@@ -5503,9 +5509,9 @@ class Handler(BaseHTTPRequestHandler):
 
     # @beacon[
     #   id=opc-pane@Handler._claude_accounts_route,
-    #   slice_labels=opc-pane,
+    #   slice_labels=opc-pane,opc-manager,opc-provider-billing,
     #   kind=ast,
-    #   comment=Public selector and login health reads. Strict same-origin JSON carries a private renewal paste only on the independent renewal route; default selection and restart or cancel keep their existing schemas.,
+    #   comment=Same-origin JSON routes for Claude accounts: GET /api/claude/accounts (status/refresh), POST /api/claude/account-renewal (in-RAM LoginRenewals), POST /api/claude/account-default (synchronous new-work default), and GET/POST /api/claude/account-switch (+ /cancel) for durable full-restart switches.,
     # ]
     def _claude_accounts_route(self, path, query):
         accounts = getattr(self.server, 'claude_accounts', _accounts_switch)
@@ -5552,7 +5558,7 @@ class Handler(BaseHTTPRequestHandler):
 
     # @beacon[
     #   id=opc-pane@Handler._chatgpt_route,
-    #   slice_labels=opc-pane,
+    #   slice_labels=opc-pane,opc-provider-billing,
     #   kind=ast,
     #   comment=Fixed OpenAI saved-account inventory quota and explicit native switch routes under the unchanged loopback/Serve guard; strict IDs and immutable intent only no arbitrary provider URL CLI or credentials. Lost replies query receipts without replay.,
     # ]
@@ -6399,7 +6405,7 @@ class Handler(BaseHTTPRequestHandler):
     #   id=opc-pane@Handler._app_metadata_route,
     #   slice_labels=opc-app-surface,opc-pane,opc-marks,opc-agents-prompts,
     #   kind=ast,
-    #   comment=The one same-origin GET/HEAD metadata surface builds all twelve registry families fail-closed (preserving the AP-P4 models projection and HTTP 503 models_catalog_unavailable with Cache-Control no-store on invalid models.json, and HTTP 500 metadata_unavailable on other registry failures) and sends commit-pinned strong ETags with empty conditional 304 replies. No duplicate route or fallback registry exists.,
+    #   comment=The one same-origin GET/HEAD metadata surface builds all twelve registry families fail-closed (returning HTTP 503 models_catalog_unavailable with Cache-Control no-store on invalid models.json, and HTTP 500 metadata_unavailable on other registry failures) and sends commit-pinned strong ETags with empty conditional 304 replies. No duplicate route or fallback registry exists.,
     # ]
     def _app_metadata_route(self, query):
         """Serve the authoritative metadata representation, or a source-specific structured failure."""
