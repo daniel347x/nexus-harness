@@ -1437,6 +1437,8 @@ def test_a_tower_start_uses_the_analyst_tower_row_and_leaves_clock_state_alone(s
                  "pressing the deletion test on the Architecture delta", "[ap:3XGMY1]", "cleared", "not cleared",
                  "Your primary purpose is correct architecture: your absolute first priority, with no exceptions",
                  "Never rule `cleared` on a weak or brittle architecture unless the human has specifically approved it",
+                 "Nor clear a delta that cuts a feature to reach that bar",
+                 "Don't remove features. Instead, ask whether or not the feature can be supported or not.",
                  "Program: [ap:ROOTAA] · quick · The composer", "Plan: the job [ap:JOBJOB]", "[ap:K8FSEV]",
                  "SkyView: none recorded; this quick program's job [ap:JOBJOB] stands in",
                  "From the Conductor: Takeoff grill for Unit 2 spec [ap:SPEC02]; author session cc-author1",
@@ -1529,8 +1531,11 @@ def test_a_veto_start_runs_neon_on_its_own_row_with_a_short_prompt_and_leaves_op
     assert veto_env["name"] == "⚡ QUICK · SIDE-CHANNEL VETO · 08:00 UTC · quick-neon-xhigh"
     prompt = veto_env["content"]
     assert prompt.startswith("session_role: SIDE_CHANNEL_VETO\n")
-    for line in (O.VETO_PAGE, "side channels", "inferred or guessed state", "brittle", "never on correctness or fit",
+    for line in (O.VETO_PAGE, "side channels", "inferred or guessed state", "brittle", "never rule on correctness or fit",
+                 "does it cut a feature instead of supporting it on first-class facts?",
+                 "A cut fails like a side channel, and so does a side channel kept to save a feature",
                  "`pass` or `fail`", "names the mechanism and where it sits",
+                 "the feature it touches, and the first-class route that keeps it or `no clean fit`",
                  "SkyView: none recorded; this quick program's job [ap:JOBJOB] stands in",
                  "Program: [ap:ROOTAA] · quick · The composer",
                  "From the Conductor: Database Design [ap:SPEC02] rev 6; author session cc-author1"):
@@ -1540,6 +1545,7 @@ def test_a_veto_start_runs_neon_on_its_own_row_with_a_short_prompt_and_leaves_op
     assert len(prompt.splitlines()) <= 12                                   # a few lines; the page carries the rest
     assert O.load_state("[ap:ROOTAA]") == before                            # no clock or Tower state touched
     assert "Veto seat started:" in out
+    assert "keeps each feature on the route the `fail` names (never deleting the feature" in out
     assert "oc_seat.sh wait cc-12345678-1234-1234-1234-123456789abc --max 3000" in out
 
 
