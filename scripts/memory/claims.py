@@ -691,7 +691,7 @@ def _start_run(args, cfg):
     from oc_backend import SeatError
 
     previous = _previous_runs(cfg)
-    if previous and previous[0].get("session"):
+    if previous and previous[0].get("state") == "running" and previous[0].get("session"):
         try:
             busy = oc_claude.status(previous[0]["session"])["busy"]
         except SeatError as error:
@@ -753,11 +753,10 @@ def _start_run(args, cfg):
                     run, day.isoformat(), turn_count=bundle.turns,
                     digest_sha=hashlib.sha256(bundle.markdown.encode("utf-8")).hexdigest())
                 day += timedelta(days=1)
-            claims.update_run(run, summary={"digests": digests})
+            run_data = claims.update_run(run, summary={"digests": digests})
 
             def message(execution_id):
-                claims.update_run(run, session_id=execution_id)
-                return _first_message(claims.get_run(run), folder, cfg, execution_id)
+                return _first_message(run_data, folder, cfg, execution_id)
 
             receipt = seats.start_seat("claim-writer", folder, message,
                                        **cfg["seats"]["claim_writer"], extra_labels={"run": run})
@@ -780,7 +779,7 @@ def _start_run(args, cfg):
 #   id=memory-claims@cmd_claims_run,
 #   slice_labels=opc-memory,opc-addressing,
 #   kind=ast,
-#   comment=Any caller may start one unattended claim-writer run after ingesting levels one and two; allocates the CW id and creates the durable run row in claims.sqlite3 before launching the explicitly configured frontier seat, builds Eastern-day DigestBundles and helper prompts from that store, and reports SeatError as exit three without retry.,
+#   comment=Any caller may start one unattended claim-writer run after ingesting levels one and two; checks previous-run session busyness only when the newest run is state running with a recorded session, allocates the CW id and creates the durable run row in claims.sqlite3 before launching the explicitly configured frontier seat, records session_id only after seats.start_seat returns, builds Eastern-day DigestBundles and helper prompts from that store, and reports SeatError as exit three without retry.,
 # ]
 def cmd_claims_run(args, cfg) -> int:
     """One run at a time; no caller restriction and no vector prerequisite."""
