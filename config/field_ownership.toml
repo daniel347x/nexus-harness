@@ -1,0 +1,63 @@
+# Destination 2 I-13 non-session actor registry (P1 foundation).
+# Governed by MigrationSpec §6 I-13 [ap:VY8SGP], P1 scoped LOCK [ap:FMJDSQ] B4,
+# LOCK amendment [ap:4L7HL7] A3, and Conductor CQ-1 ruling [ap:IEYPRD] option (a).
+#
+# Structured field rows and retired blocks arrive with Unit 2 checkpoint 2a's DDL.
+# Only units passing the ExecStart-to-children cgroup exclusivity witness at
+# d2/part2 67e2f55d23 are listed here. app:oc-manager-app is excluded at P1 as a
+# blocking C7 hold routed to Units 3 and 9 (never a cut) because its current
+# entrypoints spawn claude_host.py serve and claude -p inside its own cgroup.
+
+[[non_session_actors]]
+id = "job:oc-boom"
+kind = "job"
+unit = "oc-boom.service"
+acts = ["own_failure", "notice"]
+
+[[non_session_actors]]
+id = "job:oc-allocator-loop"
+kind = "job"
+unit = "oc-allocator-loop.service"
+acts = ["own_failure"]
+
+[[non_session_actors]]
+id = "job:oc-memory-cap-watch"
+kind = "job"
+unit = "oc-memory-cap-watch.service"
+acts = ["own_failure", "notice"]
+
+[[non_session_actors]]
+id = "job:oc-tripwire"
+kind = "job"
+unit = "oc-tripwire.service"
+acts = ["own_failure", "notice"]
+
+[[non_session_actors]]
+id = "job:usage-db-build"
+kind = "job"
+unit = "usage-db-build.service"
+acts = ["own_failure", "notice"]
+
+[[non_session_actors]]
+id = "job:oc-upgrade-watch"
+kind = "job"
+unit = "oc-upgrade-watch.service"
+acts = ["own_failure", "notice"]
+
+[[non_session_actors]]
+id = "job:oc-base-warm"
+kind = "job"
+unit = "oc-base-warm.service"
+acts = ["own_failure", "warm_prompt"]
+
+[[non_session_actors]]
+id = "job:oc-engine-daily"
+kind = "job"
+unit = "oc-engine-daily.service"
+acts = ["own_failure", "scheduled_start"]
+
+[[non_session_actors]]
+id = "job:oc-mem-claims"
+kind = "job"
+unit = "oc-mem-claims.service"
+acts = ["own_failure", "scheduled_start"]
