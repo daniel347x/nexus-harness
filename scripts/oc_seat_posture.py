@@ -62,6 +62,12 @@ from allocator_providers import (  # noqa: E402  the one typed provider registry
 )
 
 
+# @beacon[
+#   id=oc-seat-posture@disabled,
+#   slice_labels=opc-allocator,
+#   kind=ast,
+#   comment=Return True when env OC_SEAT_POSTURE is off/0/no/false, bypassing live posture checks in standing_seat, posture_lines, oc_seat.helper_seat and worker_seat's prose-writer branch.,
+# ]
 def disabled() -> bool:
     """OC_SEAT_POSTURE=off skips the live check (the test suite sets it: no test reads the live usage database)."""
     return os.environ.get("OC_SEAT_POSTURE", "").strip().lower() in ("off", "0", "no", "false")
@@ -312,6 +318,12 @@ def pick_standing(role: str, ladders: dict, bands: dict[str, str | None], famili
     return StandingSeat(agent, f"{detail}{reason} · skipped: {skipped or 'none'}")
 
 
+# @beacon[
+#   id=oc-seat-posture@standing_seat,
+#   slice_labels=opc-allocator,opc-allocator-agent,
+#   kind=ast,
+#   comment=Choose a standing role's launchable non-Neon quick agent from read_bands() and read_ladders() via pick_standing; enforces background_seat_policy.check_launch on default, honours disabled(), and swallows any exception into default.,
+# ]
 def standing_seat(role: str, default: str, *, reading=None, ladder_read=None) -> StandingSeat:
     """The standing choice; an unreadable reading keeps only a non-Neon fallback."""
     from background_seat_policy import check_launch
@@ -343,9 +355,9 @@ def suggestion(role: str, seat: str, model: str, *, flag: str, agents: Path = AG
 
 # @beacon[
 #   id=oc-seat-posture@posture_lines,
-#   slice_labels=opc-basic,opc-allocator-agent,
+#   slice_labels=opc-basic,opc-allocator-agent,opc-allocator,
 #   kind=ast,
-#   comment=Launch-time posture check for quick seats: stamp the family and measured band or unmetered state, and name the next open rung on hot or wall. Given the program's closures (closed_families), a closed seat family is named with where it was read whatever its band (even unread), and no alternative is ever a closed family, company-facing excluded model, unnamed OpenRouter cash seat, or Neon on a standing/background ladder (even from a cached ladder); none open says so. Quick Conductors skip Kimi and quick-only native aliases. Explicit selections remain unchanged; unreadable posture only warns.,
+#   comment=Launch-time courtesy posture check for quick seats (skipped when disabled(), swallowing any exception into one warning line): stamp each seat's family/band and name the next open rung on hot, wall or closed_families while enforcing company-facing RULES['no_chinese'], cash_routes and standing/background Neon exclusion; warns only, never refuses.,
 # ]
 def posture_lines(seats: list[tuple[str, str, str | None]], *, flag: str = "--agent", bands=None, at=None,
                   ladders=None, families=None, agents: Path = AGENTS, closure: Closure | None = None,
@@ -478,6 +490,12 @@ class Closure:
         return _normalize_cash(raw)
 
 
+# @beacon[
+#   id=oc-seat-posture@neon_validation_closed,
+#   slice_labels=opc-allocator,opc-neon-usage,
+#   kind=ast,
+#   comment=Return a closure reason when the signed-in Neon account carries validation_required by calling oc_usage_neon.signed_in_validation_required() (reads private api-key-usage/neon-native-quota.json and antigravity.login_account()); invoked inside Room.allocator().,
+# ]
 def neon_validation_closed() -> str | None:
     """Return a URL-free closure source when the signed-in Neon account carries validation_required."""
     import oc_usage_neon
@@ -488,6 +506,12 @@ def neon_validation_closed() -> str | None:
     return f"Neon quota meter: {label} validation_required"
 
 
+# @beacon[
+#   id=oc-seat-posture@neon_gate_closed,
+#   slice_labels=opc-allocator,opc-neon-host,
+#   kind=ast,
+#   comment=Query the local Claude host's health IPC (connect_wait=False, 2 s deadline, OC_CLAUDE_HOST_SOCKET override) and return a reason when lifecycle.neon.gate.state is closed; swallows any exception into None so unreachable hosts never block selection.,
+# ]
 def neon_gate_closed() -> str | None:
     """Return a short reason when the local host reports the H2 Neon start gate closed, else None.
 
@@ -510,7 +534,7 @@ def neon_gate_closed() -> str | None:
 #   id=oc-seat-posture@closed_families,
 #   slice_labels=opc-allocator,opc-session-lifecycle,opc-provider-billing,
 #   kind=ast,
-#   comment=Read the sole Room.allocator closure authority, which resolves every look's meter account through allocator_providers.meter_families(), retaining exact source labels, role seats and line policy. Unread coverage raises before admission; no Workflowy, state-file or last-known closure fallback remains.,
+#   comment=Read Room.allocator(program) fail-closed (which combines SQLite policy/look closures with oc_seat_posture.neon_validation_closed() reading private neon-native-quota.json), returning Closure with source labels, role seats and line policy; raises RuntimeError on unreadable/unknown coverage with no Workflowy or last-known fallback.,
 # ]
 def closed_families(program: str | None) -> Closure:
     """An answered Room allocator policy, or explicit failure before a launch can use it."""
@@ -544,6 +568,12 @@ class Rung:
         return (self.agent, self.seat, self.family, self.passed)[index]
 
 
+# @beacon[
+#   id=oc-seat-posture@helper_rungs,
+#   slice_labels=opc-allocator,
+#   kind=ast,
+#   comment=Flatten a named ladder's tiers (preferred, acceptable, last_resort) or its company_facing order into the ordered seat list scanned by next_open and step_down.,
+# ]
 def helper_rungs(ladders: dict, *, company_facing: bool = False, ladder_name: str = HELPERS) -> list[str]:
     """The named ladder's seats in order (preferred, acceptable, last_resort); a company-facing program's from the
     ladder's company_facing order, as the allocator's compile reads it. A tier may be a single seat, and a typed

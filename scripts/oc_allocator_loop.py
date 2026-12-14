@@ -107,6 +107,12 @@ def initial_state():
             "last_moment": {}, "chatgpt_edge_anchor": None}
 
 
+# @beacon[
+#   id=oc-allocator-loop@LookLock,
+#   slice_labels=opc-allocator,
+#   kind=ast,
+#   comment=Serialize allocator looks and mode edits with an exclusive fcntl.flock on <state_dir>/lock ($OC_ALLOCATOR_STATE, default ~/.local/state/opencode-companion/allocator): non-blocking in main_run and up to 300 s polling every 0.1 s in main; releases automatically on process death.,
+# ]
 class LookLock:
     """flock releases on process death; no heartbeat, age or lease."""
 
@@ -2990,7 +2996,7 @@ def _directive_memory(seats):
 #   id=oc-allocator-loop@load_loop_state,
 #   slice_labels=opc-allocator,opc-engine,
 #   kind=ast,
-#   comment=Rebuild the loop's control fields and each program's working memory from one Room read of engine.sqlite3 alone: the global look row (mode, freeze, acting-on, last look, login stands, the ChatGPT edge anchor and the spend cursor) plus every queue row's state, serving lines, hold pin, stand clock, last steer and line change, whether line credit was initialized, ledger, exposure and its effective directive's seat rungs; a missing store is a first look, never a sidecar.,
+#   comment=Rebuild loop control fields and per-program working memory from Room reads of engine.sqlite3 (alloc_look_state, alloc_queue, effective alloc_directives); swallows Room.open() exceptions into initial_state() as if a first look.,
 # ]
 def _load_loop_state(store=None):
     """The loop's own state, read from engine.sqlite3 through Room; absent storage is a first look."""
@@ -3120,7 +3126,7 @@ def _action_from_actuation(row, directives):
 #   id=oc-allocator-loop@attempted_actions,
 #   slice_labels=opc-allocator,opc-engine,
 #   kind=ast,
-#   comment=Recovers the allocator's attempted actions from engine.sqlite3 alone: every recorded actuation joined to its directive's line, audit and seat rungs, so a start, steer, login switch, login or Manager notice and the ChatGPT edge anchor replay without a journal file or a scan of historical looks.,
+#   comment=Read up to 500 recent alloc_actuations joined to alloc_directives from engine.sqlite3 to replay prior starts, steers, login switches and notices; swallows Room/query exceptions into [].,
 # ]
 def attempted_actions(directory, *, allocator=None):
     """Every recorded allocator action, oldest first, read through Room; absent storage is an empty list."""
@@ -4786,7 +4792,7 @@ def observe(programs, running, state, counts=None):
 #   id=oc-allocator-loop@latest_record,
 #   slice_labels=opc-allocator,opc-engine,
 #   kind=ast,
-#   comment=Read the newest committed look through Room and its registered look_snapshot artifact, verified by Room.allocator_artifacts; an absent store or artifact is an empty record, never a stored path from a sidecar.,
+#   comment=Look up the newest committed look_snapshot row via Room.allocator_artifacts (swallowing Room/query exceptions into {}) and read that JSON file from disk under <state_dir>/looks/ via read_json; returns {} when absent or unreadable.,
 # ]
 def latest_record(directory, state, *, store=None):
     """The newest registered look record; → {} when no look has ever committed."""
@@ -4865,7 +4871,7 @@ def open_allocator(allocator=None):
 #   id=oc-allocator-loop@look_snapshot,
 #   slice_labels=opc-allocator,opc-engine,
 #   kind=ast,
-#   comment=Capture in ONE read snapshot, before decide, every generation this look's commits will be judged against: the global ladders and budget revisions and, per program, its queue version, active hold id and version, policy version and effective directive id, plus the caller's Conductor standing bound only when a meta_programs row names this session or a tenure proves it.,
+#   comment=Capture in one read snapshot before decide the global ladders/budget revisions and per-program queue, hold, policy and directive versions plus Conductor caller identity; swallows calling_session() exceptions and falls back to ambient OPENCODE_SESSION_ID.,
 # ]
 def _look_snapshot(write, programs):
     """One pre-decide read of every generation witness; a missing table means the witness is simply absent."""
@@ -5076,6 +5082,12 @@ def _recover_external(write, history, state, now, look_id, next_slot):
     return needs
 
 
+# @beacon[
+#   id=oc-allocator-loop@artifact_record,
+#   slice_labels=opc-allocator,opc-engine,
+#   kind=ast,
+#   comment=Write one look artifact under <state_dir> (atomic JSON + fsync for look_snapshot and problem_input; non-atomic Path.write_text for cockpit.txt despite its docstring) and return its SHA-256 and byte-size registration record for alloc_artifacts.,
+# ]
 def _artifact_record(look_id, kind, target, payload, *, now, text=False):
     """Write one look file atomically and describe it with its exact SHA-256 and size."""
     target = Path(target)
@@ -5276,7 +5288,7 @@ def write_policy_and_notify(handle, change, *, message_body, message_key, now=No
 #   id=oc-allocator-loop@perform_look,
 #   slice_labels=opc-allocator,opc-mail,opc-engine,
 #   kind=ast,
-#   comment=One look of the deterministic allocator loop: capture one pre-decide snapshot of every generation the look must witness, settle a crashed look's own external actuations first, join the live reads, record the look's closures, decide, run live starts and login switches in three witnessed phases inside private process groups, commit each acting steer's directive and Mail message in ONE literal ("alloc", "msg") transaction with the complete C15 witnesses, register the look's own artifacts, and commit the cursor, ledgers, notices and loop metadata LAST and atomically through commit_look_checkpoint. A refused closure or a stale witness refuses the look before anything is sent, and no sidecar file is read or written.,
+#   comment=One look of the deterministic allocator loop under LookLock: captures pre-decide generation snapshot (_look_snapshot), settles crashed external actuations, runs observe/build_problem/apply_rules/record_look, reads the prior look_snapshot JSON from disk via latest_record, runs decide/keep_stable/enforce_seat_caps, executes acting login switches and starts via three-phase _witnessed_effect, sends Manager notices and commits acting steers atomically across ("alloc", "msg") with C15 witnesses, writes three files under <state_dir> via _artifact_record (looks/<stamp>[-N].json, looks/<stamp>-problem-input.json, non-atomic cockpit.txt), and commits the final checkpoint atomically via commit_look_checkpoint.,
 # ]
 def perform_look(windows, programs, prices, running, state, directory, now, *, counts=None, crash=None,
                  allocator=None):
@@ -5724,7 +5736,7 @@ def read_statements(directory):
 #   id=oc-allocator-loop@read_live,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Overlaps fresh statements ledger running and usage reads with one thread-owned snapshot; observed execution is Room's live sessions joined to the running envelope's seat attribution, keeps cash after snapshot closure plus out-of-band reader timings, and refuses the look when the engine cannot answer.,
+#   comment=Concurrently gather live look inputs: observe_running (subprocess oc.sh view --running --json --no-workflowy, swallowing exceptions into empty attribution, joined onto fail-closed Room execution), oc.sh allocator_statements read + compile_programs, oc.sh usage --json, direct ?mode=ro $OC_USAGE_DB telemetry (swallowing sqlite3/OSError), today's OpenRouter cash via oc.sh usage_db query (swallowed), subscriptions.json (_ledger_settings, swallowed) and Monte Carlo option_ratios.,
 # ]
 def read_live(args, state):
     """Collect independent fresh readers concurrently, then join their dependencies.
@@ -5908,6 +5920,12 @@ def _previous_allocation(key, record):
     return None
 
 
+# @beacon[
+#   id=oc-allocator-loop@persist_loop_state,
+#   slice_labels=opc-allocator,opc-engine,
+#   kind=ast,
+#   comment=Write the loop's control fields (mode, freeze, acting_on, ChatGPT edge anchor/reset, login_stands) to alloc_look_state through Allocator.open().set_loop_state; used by main for act/freeze/go/undo while perform_look uses commit_look_checkpoint.,
+# ]
 def _persist_loop_state(state):
     """Write the loop's control fields through the Allocator's sole writer; no file is touched."""
     from engine.alloc import Allocator
@@ -5956,7 +5974,7 @@ def main_run(argv=None):
 #   id=oc-allocator-loop@timer,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Installs removes or reports the one systemd user timer for a look every fifteen minutes; it never changes acting mode.,
+#   comment=Installs, removes or reports ~/.config/systemd/user/opencode-allocator.{service,timer} (15-minute calendar; never changes acting mode). Installed on neither manager at 28dab6a91.,
 # ]
 def timer(action):
     unit = "opencode-allocator"

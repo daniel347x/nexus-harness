@@ -335,9 +335,9 @@ def meter_point_scale(unit, limit_value) -> float:
 
 # @beacon[
 #   id=oc-posture@read_logins,
-#   slice_labels=opc-allocator-agent,opc-neon-usage,opc-provider-billing,opc-usage-store,
+#   slice_labels=opc-allocator-agent,opc-allocator,opc-neon-usage,opc-provider-billing,opc-usage-store,
 #   kind=ast,
-#   comment=Read quota windows with source age and exclude sampled Neon rows from live and historical family arithmetic; the normalized Neon batch is its sole live account projection, never a second copy beside retained samples. Every meter's family comes from allocator_providers.meter_families() rather than a local table.,
+#   comment=Read quota windows via usage_db_quota.pace_report (falling back to a writable pace_report(str(db_path)) open on sqlite3.OperationalError whenever read_only=False, as called by build_posture), check private subscriptions.json via _reader_configured to drop shadowed ledger rows, clear readings older than STALE_AFTER (15 m), exclude sampled Neon rows, and map providers through allocator_providers.meter_families().,
 # ]
 def read_logins(conn, now: float, until: float | None, aim: float,
                 db_path: Path | None = None, *, read_only: bool = False) -> tuple[list[dict], list[dict]]:
@@ -488,6 +488,12 @@ def first_spend_after(conn, programs: list[str], start: float, end: float) -> fl
     return rows[0]["first"] if rows else None
 
 
+# @beacon[
+#   id=oc-posture@selected_logins,
+#   slice_labels=opc-allocator-agent,opc-allocator,
+#   kind=ast,
+#   comment=Read the selected Claude login from private $XDG_STATE_HOME/opencode-companion/claude-account.json (swallowing OSError/ValueError/TypeError into a usage.sqlite newest-anthropic-session fallback) and always infer the selected ChatGPT login from the newest openai row in usage.sqlite calls.,
+# ]
 def selected_logins(conn, end: float, replay: bool) -> dict[str, dict]:
     """Which login takes new work: Claude from its selection file (live, or a replay after the
     selection), else the newest Claude session's login; ChatGPT from the newest GPT call's login
@@ -592,6 +598,12 @@ def read_view() -> tuple[dict[str, dict], str | None]:
 
 # ----------------------------------------------------------------------------- the posture
 
+# @beacon[
+#   id=oc-posture@band,
+#   slice_labels=opc-allocator-agent,opc-allocator,
+#   kind=ast,
+#   comment=Classify a family's pace ratio into wall (every fresh login within WALL_MARGIN=3.0 pts of aim or >=100%), cold (<0.7), on line (<=1.3) or hot (>1.3), and bump cold/on line up one band during provider peak hours.,
+# ]
 def _band(ratio, logins, aim, peak_now) -> str | None:
     """wall only when every login with a reading is within 3 points of the aim or at its limit; else the ratio's
     band. One login at 100% beside one with room is no wall: its line of 0 is in the sum, and the ratio decides."""
@@ -651,7 +663,7 @@ def neon_logins(reading, now, aim):
 #   id=oc-posture@family_table,
 #   slice_labels=opc-allocator-agent,opc-allocator,opc-provider-billing,
 #   kind=ast,
-#   comment=One family's rows of the posture: each fresh account window's line at the 95% aim, its 1 h and 6 h burn, their ratio to the line and the band every start reads (cold, on line, hot, wall). A stale meter adds no room; missing Neon burn stays unknown, not zero. Family order, peak-band families and primary windows come from allocator_providers (meter_families, peak_families, primary_windows) rather than a local table.,
+#   comment=Build per-family posture rows: fresh window room at aim (95%, less Claude's 10 pts/day buffer), 1 h and 6 h burn, ratio to line and _band verdict (cold <0.7, on line <=1.3, hot >1.3, wall within 3 pts or >=100%, +1 peak-hour bump; exhausted Claude buffer with burn6>0 -> hot); stale meters add no room and missing Neon burn stays unknown.,
 # ]
 def family_table(logins: list[dict], spend: dict, *, aim: float, buffer_a_day: float) -> list[dict]:
     """Aggregate only fresh logins, retaining stale rows as evidence; no fresh reading means unknown.
@@ -936,7 +948,7 @@ def _mark_spikes_started(rows: list[tuple[dict, float]], now: float) -> None:
 #   id=oc-posture@build_posture,
 #   slice_labels=opc-allocator-agent,opc-neon-usage,opc-allocator,
 #   kind=ast,
-#   comment=Join quota burn bands and login proposals with Room execution truth; recent calls remain accounting evidence rather than running and paused programs never work by inference. Spikes are read from their typed programs/starts_at/families and a live first spend is durably recorded with its version witness; missing dates and unknown forms stay visible, and unknown usage is never zero or cold.,
+#   comment=Join quota burn bands, selected_logins, login proposals, Room execution truth (read_view), ProgramCards, pauses and seals; live runs have two side effects: _mark_spikes_started opens writable Store.open() to mark started spikes in alloc_spikes (swallowing exceptions) and oc_subscriptions.read_all('neon', renew='never') reads/caches Neon observations; passes read_only=False to read_logins.,
 # ]
 def build_posture(conn, *, now: float, replay: bool, queue: dict | None, queue_source: str,
                   queue_error: str | None, view: dict | None, view_error: str | None,

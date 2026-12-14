@@ -483,6 +483,12 @@ class Allocator:
                  module="alloc")
         return row
 
+    # @beacon[
+    #   id=engine-alloc@record_look,
+    #   slice_labels=opc-allocator,opc-engine,
+    #   kind=ast,
+    #   comment=Write one look's global or per-program closures (hard_accounts, closed_routes, watch_accounts, look_at) into alloc_look_state with version CAS and an alloc.look_recorded event; never advances spend_cursor_at.,
+    # ]
     def record_look(self, scope, *, hard_accounts, closed_routes, watch_accounts, look_at, expect_version=None):
         """Write one look's closure row with version CAS and an event receipt; never touches the spend cursor."""
         scope = _scope(scope)
@@ -1051,7 +1057,7 @@ class Allocator:
     #   id=engine-alloc@reclaim_artifacts,
     #   slice_labels=opc-allocator,opc-engine,
     #   kind=ast,
-    #   comment=Unlink registered artifact files strictly beneath the allocator state directory and delete their rows, bounded by limit and budget_s; a file outside that root is left and its row kept, and no unlink ever happens inside Keeper.run_pass.,
+    #   comment=Unlink reclaim_eligible=1 registered artifact files strictly beneath $XDG_STATE_HOME/opencode-companion/allocator (ignores $OC_ALLOCATOR_STATE) and delete their rows, bounded by limit (32) and budget_s (10.0), swallowing per-file OSError; never runs inside Keeper.run_pass.,
     # ]
     def reclaim_artifacts(self, limit: int = 32, budget_s: float = 10.0):
         """Delete reclaim-eligible artifact files and rows; → the number of artifacts removed."""
@@ -1186,6 +1192,12 @@ class Allocator:
             return _row_dict(tx.execute("SELECT * FROM alloc_actuations WHERE actuation_id=?",
                                         (actuation_id,)).fetchone())
 
+    # @beacon[
+    #   id=engine-alloc@finish_external_actuation,
+    #   slice_labels=opc-allocator,opc-engine,
+    #   kind=ast,
+    #   comment=Record a spawned external start or login_switch child's final submission_state and application_state in alloc_actuations, updating alloc_queue.started_root or alloc_look_state.login_stands_json and emitting alloc.actuation_recorded.,
+    # ]
     def finish_external_actuation(self, actuation_id, *, submission_state, application_state,
                                   started_root=None, login_stands=None, notice_actuation_id=None,
                                   error_code: str = "", detail=None, now=None):

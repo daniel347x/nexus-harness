@@ -120,7 +120,7 @@ def _room_tenures(program: str) -> list[dict]:
 #   id=oc-allocator-statements@program,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Reads Room.policy's kind and policy (cast, demand, conductor_model) and every program tenure from Room.tenures (newest first) while the running observation proceeds; no root policy block or seed StageConfiguration read. The newest tenure's recorded model/variant is the Conductor model, and an observed running row supplies it only when no tenure recorded one.,
+#   comment=Reads each program root's live Workflowy note via wf.read_note(root) (extracting title plus an unused program_interface YAML block), Room.tenures (index_only=True, newest first), Room.policy(root) (kind, cast/worker, demand, conductor_model) and fail-closed company_facing(root); if no tenure recorded a Conductor model, falls back to the last Conductor row in the awaited running observation (from oc.sh view --running --json, whose errors _run swallows into {}).,
 # ]
 async def _program(wf, root, running=None):
     """Read cast, demand and the program's tenures; keep model precedence.
@@ -231,7 +231,7 @@ def _queue_entries(queue_answer: dict, holds_answer: dict) -> list[dict]:
 #   id=oc-allocator-statements@read,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Composes allocator-statements/1 from engine.sqlite3 (the committed queue, its active holds, the global ladders with their roles and open cash routes, and the loop state) plus each rooted program's own notes through _program while an optional running task proceeds independently; a failed typed read raises before anything is written, and the result reaches the disk only when the caller named an explicit out path - never a statements.json.,
+#   comment=Composes allocator-statements/1 from five Room reads of engine.sqlite3 (queue, active holds, raw/resolved global ladders, loop state) plus per-root _program (which calls live Workflowy wf.read_note(root), Room.tenures, Room.policy, company_facing and falls back to oc.sh view --running --json for conductor_model); raises on a failed Room read and writes disk only when --out is given.,
 # ]
 async def read(wf, configured=None, *, now=None, out=None, running=None):
     """§6.5.1 from the typed engine, with no last-good side file and no page grammar.
