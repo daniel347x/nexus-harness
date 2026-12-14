@@ -1912,7 +1912,7 @@ def _week_start(day: Any) -> Any:
 #   id=backup@plan_thinning,
 #   slice_labels=opc-backup,opc-stores,
 #   kind=ast,
-#   comment=Unconditional per-domain retention planner with universal Last-Good Pin: counts only clean receipts (status ok, no missing_required) toward own-folder newest/keep-ladder floors, pauses ONLY domains present in latched_domains while thinning every sibling domain unconditionally, pins last-good snapshots for active degraded notices and missed Git repositories, enforces depends_on closure, and caps removals per domain.,
+#   comment=Unconditional per-domain retention planner with universal Last-Good Pin: counts only clean receipts (status ok, no missing_required) toward own-folder newest/keep-ladder floors, treats zero weekly or monthly shared-ladder counts as disabled tiers, pauses ONLY latched domains, pins last-good snapshots for active degraded notices and missed Git repositories, enforces depends_on closure, and caps removals per domain.,
 # ]
 def plan_thinning(
     snaps: list[dict[str, Any]],
@@ -1922,7 +1922,7 @@ def plan_thinning(
     latched_domains: set[str] | frozenset[str] = frozenset(),
     pinned_snapshots: dict[str, list[str]] | None = None,
 ) -> dict[str, Any]:
-    """Plan per-domain snapshot retention unconditionally across all non-alarmed domains (§5.1, §5.4, C1)."""
+    """Plan per-domain retention; zero weekly/monthly counts disable those shared-ladder tiers."""
     tz = tz or datetime.now().astimezone().tzinfo
     keep: dict[str, list[str]] = {}
     paused = set(latched_domains)
@@ -2023,10 +2023,12 @@ def plan_thinning(
     dailies = [s for s in pool if s["tier"] == "daily"]
     for snap in _bucket_firsts(dailies, lambda s: local(s).date())[-int(ladder.get("daily", 14)) :]:
         mark(snap, f"daily: {local(snap):%a %d %b}")
-    for snap in _bucket_firsts(dailies, week)[-int(ladder.get("weekly", 8)) :]:
-        mark(snap, f"weekly: week from Sunday {week(snap):%d %b}")
-    for snap in _bucket_firsts(dailies, lambda s: local(s).strftime("%Y%m"))[-int(ladder.get("monthly", 12)) :]:
-        mark(snap, f"monthly: {local(snap):%b %Y}")
+    if int(ladder.get("weekly", 8)):
+        for snap in _bucket_firsts(dailies, week)[-int(ladder.get("weekly", 8)) :]:
+            mark(snap, f"weekly: week from Sunday {week(snap):%d %b}")
+    if int(ladder.get("monthly", 12)):
+        for snap in _bucket_firsts(dailies, lambda s: local(s).strftime("%Y%m"))[-int(ladder.get("monthly", 12)) :]:
+            mark(snap, f"monthly: {local(snap):%b %Y}")
     if pool:
         mark(pool[-1], "the newest snapshot")
     for tier, count in (("15m", ladder.get("15m", 8)), ("daily", ladder.get("daily", 14))):

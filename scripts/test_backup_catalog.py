@@ -80,6 +80,10 @@ def test_real_config_v2_schema_and_groups(tmp_path):
         "library-daily", "library-weekly", "library-memory", "library-repository",
     }
     assert expected_domains.issubset(set(cat.retention_domains))
+    assert cat.retention_domains["ladder"].keep == {
+        "15m": 8, "hourly": 12, "6h": 8, "daily": 14, "weekly": 0, "monthly": 0,
+    }
+    assert cat.ladder == cat.retention_domains["ladder"].keep
     assert cat.retention_domains["engine"].keep == {"15m": 8, "hourly": 12, "daily": 14, "weekly": 4}
     assert cat.retention_domains["state"].keep == {"daily": 14, "weekly": 4}
 

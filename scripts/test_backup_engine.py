@@ -320,6 +320,73 @@ def test_unconditional_per_domain_thinning_and_universal_last_good_pin(tmp_path)
     assert any("last-good pin" in why for why in plan["keep"]["20261208T0100Z-15m"])
 
 
+@pytest.mark.parametrize("weekly,monthly", [(8, 12), (0, 12), (8, 0), (0, 0)])
+def test_shared_ladder_zero_long_tiers_disable_only_the_named_tier(tmp_path, weekly, monthly):
+    cat, _cfg, _home, _local_root, _state, _dec_dir = _make_engine_fixture(tmp_path)
+    rules = {"15m": 8, "hourly": 12, "6h": 8, "daily": 14, "weekly": weekly, "monthly": monthly}
+    cat = dataclasses.replace(cat, retention_domains={
+        **cat.retention_domains,
+        "ladder": catalog.RetentionDomain("ladder", rules, 4),
+    })
+    start = datetime(2026, 9, 1, 10, 15, tzinfo=timezone.utc)
+    snaps = [{
+        "name": (start + timedelta(days=i)).strftime("%Y%m%dT%H%MZ-daily"),
+        "at": start + timedelta(days=i),
+        "tier": "daily",
+        "label": None,
+        "receipt": {"groups": {"A": {"status": "ok"}}, "depends_on": []},
+    } for i in range(100)]
+
+    plan = plan_thinning(snaps, cat, tz=timezone.utc)
+    reasons = [why for whys in plan["keep"].values() for why in whys]
+    assert any(why.startswith("weekly:") for why in reasons) == bool(weekly)
+    assert any(why.startswith("monthly:") for why in reasons) == bool(monthly)
+    assert all(s["name"] in plan["keep"] for s in snaps[-14:])
+    assert len(plan["remove"]) == 4
+    if not weekly and not monthly:
+        assert set(plan["keep"]) == {s["name"] for s in snaps[-14:]}
+        assert len(plan["deferred"]) == 82
+
+
+def test_prune_daily_only_ladder_preserves_newest_pins_and_delta_bases(tmp_path):
+    cat, _cfg, _home, local_root, _state, _dec_dir = _make_engine_fixture(tmp_path)
+    rules = {"15m": 8, "hourly": 12, "6h": 8, "daily": 14, "weekly": 0, "monthly": 0}
+    cat = dataclasses.replace(cat, retention_domains={
+        **cat.retention_domains,
+        "ladder": catalog.RetentionDomain("ladder", rules, 4),
+    })
+    start = datetime(2026, 11, 1, 10, 15, tzinfo=timezone.utc)
+    names = []
+    for i in range(21):
+        name = (start + timedelta(days=i)).strftime("%Y%m%dT%H%MZ-daily")
+        names.append(name)
+        folder = local_root / "snapshots" / name
+        folder.mkdir()
+        (folder / "A.tar.gz").write_bytes(b"stored copy")
+        (folder / "receipt.json").write_text(json.dumps({
+            "groups": {"A": {"status": "ok"}},
+            "depends_on": [names[1]] if i == 20 else [],
+        }))
+    (local_root / "receipts" / "health.json").write_text(json.dumps({
+        "notices": [{"code": "parse_check_fallback", "group": "A", "pinned_snapshot": names[0]}],
+    }))
+    ports = _ports(start + timedelta(days=21))
+    code, preview = prune_now(cat, ports)
+    assert code == 0
+    assert [s["name"] for s in list_snapshots(local_root)] == names
+    assert set(preview["keep"]) == {names[0], names[1], *names[-14:]}
+    assert [r["name"] for r in preview["remove"]] == names[2:6]
+    assert preview["deferred"] == [names[6]]
+
+    code, applied = prune_now(cat, ports, apply=True)
+    assert code == 0
+    assert applied["problems"] == []
+    assert applied["removed"] == names[2:6]
+    remaining = {s["name"] for s in list_snapshots(local_root)}
+    assert remaining == set(names) - set(applied["removed"])
+    assert (local_root / "snapshots" / names[-1] / "A.tar.gz").read_bytes() == b"stored copy"
+
+
 def test_catalog_fingerprint_baseline_reset_and_shrink_credit_prevents_false_alarm(tmp_path):
     cat, _cfg, home, local_root, _state, dec_dir = _make_engine_fixture(tmp_path)
     t0 = datetime(2026, 12, 9, 10, 0, tzinfo=timezone.utc)
