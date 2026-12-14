@@ -369,7 +369,7 @@ def open_piece(value: str, pieces: list[dict]) -> str:
 #   id=oc-relay@parse_addendum,
 #   slice_labels=opc-relay-series,
 #   kind=ast,
-#   comment=Uses the shared landing reader to locate only the newest Result addendum, then checks its required fields and caps.,
+#   comment=Legacy Result-addendum YAML parser kept unused on disk (row_l2 consumes committed relay_leg_handups instead); locates the newest Result marker via read_landing and validates addendum fields and caps.,
 # ]
 def parse_addendum(note: str) -> tuple[dict, str]:
     """Read only this leg's newest Result, never an addendum carried in its prompt."""
@@ -1545,7 +1545,7 @@ def cause_lines(causes) -> str:
 #   id=oc-relay@landing_check,
 #   slice_labels=opc-relay-series,
 #   kind=ast,
-#   comment=Runs C1–C17 on the committed structured hand-up and standing lines in order, retaining held causes and BACK semantics without reading addendum YAML or title words as authority.,
+#   comment=Runs L1/L2 and C1–C17 in order: L1 still checks the live leg socket note via read_landing and C1 verifies the live standing prompt sha256, while L2 consumes committed relay_leg_handups without parsing addendum YAML or title words.,
 # ]
 def landing_check(ctx: Landing) -> dict:
     """Evaluate once, distinguishing a full gate from one that stopped early."""
@@ -2041,7 +2041,7 @@ def read_series(series, *, store=None):
 #   id=oc-relay@RelayRun,
 #   slice_labels=opc-relay-series,opc-engine,
 #   kind=ast,
-#   comment=Application lifetime for one relay: all reads use Room snapshots on Store.reader and every transition uses the sole typed RelayStore writer; no state blob, callback writer, legacy file or lock exists.,
+#   comment=Application lifetime for one relay: opens writable Store.open() by default, reads Room snapshots over self.store via read_series, and runs transitions through RelayStore; no legacy JSON file or lock remains.,
 # ]
 class RelayRun:
     """Own a connection, not a persistence dialect; callers invoke named RelayStore domain transitions."""
@@ -2074,7 +2074,7 @@ def owner_alive(state: dict) -> bool:
 #   id=oc-relay@spawn_owner,
 #   slice_labels=opc-relay-series,opc-engine,
 #   kind=ast,
-#   comment=Detaches the existing owner and journals the child's full process witness under series CAS, without reinstalling ownership after a fast terminal completion.,
+#   comment=Spawns detached relay --owner through snapshot-relative oc.sh and journals the child process witness under series CAS without reinstalling ownership after a fast finish; still lazily imports removed proc_witness.proc_witness.,
 # ]
 def spawn_owner(store: RelayRun) -> tuple[int, str | None, str | None]:
     """Detach without caller pipes, retaining the full child witness before the caller returns."""
@@ -2716,6 +2716,12 @@ def validate_cast(cast: dict, runtime: Runtime) -> None:
             raise FormError(f"Relay cast refused {agent!r}: {detail}; use a registered quick-* agent") from None
 
 
+# @beacon[
+#   id=oc-relay@validate_start,
+#   slice_labels=opc-relay-series,
+#   kind=ast,
+#   comment=Validates arming by scanning series children for the leg-1 header, reading and parsing the live standing prompt (pieces, standing lines, sha256), checking piece-check ruling and contract windows, scanning audit Dock children by title_role and slot tokens, and verifying git base and cast.,
+# ]
 def validate_start(args, runtime: Runtime) -> dict:
     """Validate arming, including scratch outside Git; the selected-runner warning never stops it."""
     require(bool(args.audit) != bool(args.round), "Give exactly one of --audit and --round")
@@ -2992,7 +2998,7 @@ def development_artifact_lists(runtime: Runtime, program: str) -> list:
 #   id=oc-relay@register_series_artifacts,
 #   slice_labels=opc-relay-series,
 #   kind=ast,
-#   comment=Registers the exact series scratch root with the fixed at seal release field on the receiving program's Development artifacts list at arming; deduplicates paths and reports a failed write without stopping arming.,
+#   comment=Scans live program children by title for the Development artifacts list, reads its note to deduplicate paths, and appends the series scratch root with at seal release; swallows write errors into a warning without stopping arming.,
 # ]
 def register_series_artifacts(state: dict, runtime: Runtime) -> None:
     """List the series files with release at seal; failure leaves arming successful."""
@@ -3025,7 +3031,7 @@ def register_series_artifacts(state: dict, runtime: Runtime) -> None:
 #   id=oc-relay@retained_artifacts,
 #   slice_labels=opc-relay-series,
 #   kind=ast,
-#   comment=Reports retained relay roots from migrated Room series rows with sizes, seal status and artifact-list membership; never scans legacy state files or writes or deletes anything.,
+#   comment=Reports retained relay scratch roots from Room.relay_series by checking runtime.sealed_program, scanning live program children by title for the Development artifacts list, reading that note and parsing listed_roots (swallowing per-program read errors into unknown); writes and deletes nothing.,
 # ]
 def retained_artifacts(args, *, runtime: Runtime | None = None) -> int:
     """Read-only missed-deletion report for the existing seal cleanup and P2's nightly caller."""
@@ -3380,7 +3386,7 @@ def publication_lane(store):
 #   id=oc-relay@ensure_evidence_home,
 #   slice_labels=opc-relay-series,
 #   kind=ast,
-#   comment=Serializes in-process evidence-Dock creation, adopts its committed handle or exact format identity after a lost acknowledgement, then commits evidence_home_ap without a legacy lock file.,
+#   comment=Serializes in-process evidence-Dock creation, scans live series children notes for matching relay_evidence YAML identity on lost acknowledgement, creates the Dock if absent, and commits evidence_home_ap.,
 # ]
 def ensure_evidence_home(store: RelayRun, runtime: Runtime, *, journal: bool = True) -> str:
     """The one-way evidence mirror; a lost capture is adopted by exact identity, not its title."""
@@ -3411,7 +3417,7 @@ def find_evidence_home(store, runtime, *, journal):
 #   id=oc-relay@publish_evidence_item,
 #   slice_labels=opc-relay-series,
 #   kind=ast,
-#   comment=Publishes by evidence key; stored format-2 pre-screens retain multipart prefix recovery, while format-3 entry points use one capture and require the exact complete note.,
+#   comment=Scans live evidence-home children notes for a matching relay_record YAML key for lost-acknowledgement recovery; format-2 pre-screens complete exact prefixes via capture_in_parts while format-3 entries require an exact single-capture body.,
 # ]
 def publish_evidence_item(runtime: Runtime, home: str, name: str, record: dict, body: str) -> str:
     """Publish by key; pre-screen items complete an exact prefix using bounded writes.
@@ -3448,7 +3454,7 @@ def publish_evidence_item(runtime: Runtime, home: str, name: str, record: dict, 
 #   id=oc-relay@publish_compact_evaluation,
 #   slice_labels=opc-relay-series,
 #   kind=ast,
-#   comment=Publishes canonical measured evidence before its leg mirror, deriving departures from the committed hand-up and retaining file hashes and typed publication progress for exact lost-acknowledgement recovery.,
+#   comment=Reads the live leg socket note, stages format-3 evidence JSON and publishes its evidence item before appending the compact leg summary (departures come from the committed hand-up), retaining file hashes and typed progress for recovery.,
 # ]
 def publish_compact_evaluation(store: RelayRun, runtime: Runtime, state: dict, leg: dict,
                                pending: dict, facts: dict, result: dict) -> None:
@@ -3558,7 +3564,7 @@ def build_facts(ctx: Landing, leg: dict) -> dict:
 #   id=oc-relay@append_evaluation_facts,
 #   slice_labels=opc-relay-series,
 #   kind=ast,
-#   comment=Commits typed evaluation progress and hashed evidence before any one-way leg summary; a missing raw artifact remains explicit and is never reconstructed from compact summaries during publication recovery.,
+#   comment=Commits typed evaluation progress before publishing leg evidence: formats 2 and 3 delegate to publish_compact_evaluation, while format 1 reads the live leg socket note for idempotency before appending YAML facts.,
 # ]
 def append_evaluation_facts(store: RelayRun, runtime: Runtime, leg: dict, payload: dict, result: dict) -> None:
     pending = leg["evaluation_pending"]
@@ -3587,7 +3593,7 @@ def append_evaluation_facts(store: RelayRun, runtime: Runtime, leg: dict, payloa
 #   id=oc-relay@start,
 #   slice_labels=opc-relay-series,
 #   kind=ast,
-#   comment=Requires relay migration before semantic publication, validates arming input, atomically creates the typed plan and first leg through RelayStore, registers immutable scratch evidence and starts the boot-witnessed owner.,
+#   comment=Requires relay migration, validates arming via validate_start, atomically creates the series and leg 1 through RelayStore, registers scratch artifacts on the program list, reads leg 1 before appending its hand-up instruction, and starts the detached owner.,
 # ]
 def start(args, *, runtime: Runtime | None = None) -> int:
     with RelayRun(args.series) as store:
@@ -3746,7 +3752,7 @@ def report_payload(state: dict, outcome: dict) -> dict:
 #   id=oc-relay@write_report,
 #   slice_labels=opc-relay-series,
 #   kind=ast,
-#   comment=Renders the decision-first report only from committed typed relay facts; publishes immutable detail before its one-way Workflowy report and records the publication hash for recovery.,
+#   comment=Publishes the series report from committed relay facts: formats 2 and 3 delegate to publish_compact_report, while format 1 scans live series children by title substring and reads notes to recover an identical prior capture.,
 # ]
 def write_report(store: RelayRun, runtime: Runtime, outcome: dict) -> str:
     """Publish the gate and audit record, recovering an identical prior capture."""
@@ -3988,6 +3994,12 @@ def compact_report_summary(state: dict, outcome: dict, detail: dict, detail_hand
     return {"series_report": fields}
 
 
+# @beacon[
+#   id=oc-relay@publish_compact_report,
+#   slice_labels=opc-relay-series,
+#   kind=ast,
+#   comment=Stages format-3 report detail JSON and publishes its evidence item before capturing the summary; recovers lost summary captures by scanning live series children by title substring and reading notes for exact-body or report-key comparison.,
+# ]
 def publish_compact_report(store: RelayRun, runtime: Runtime, state: dict, outcome: dict,
                            payload: dict, title: str) -> str:
     """Publish complete backing detail before its decision-first summary, in the pinned format.
@@ -4038,6 +4050,12 @@ def publish_compact_report(store: RelayRun, runtime: Runtime, state: dict, outco
     return runtime.capture(state["series"], title, note, record_kind="report")
 
 
+# @beacon[
+#   id=oc-relay@evaluation_check_selection,
+#   slice_labels=opc-relay-series,
+#   kind=ast,
+#   comment=Projects one evaluation's check rows and issues for a piece checker across all three record formats: format 3 reads disk JSON via read_locator, format 2 reads the live Workflowy evidence note and parses facts YAML, and format 1 returns legacy.,
+# ]
 def evaluation_check_selection(runtime: Runtime, state: dict, leg: dict, number: int) -> dict:
     """The checker-facing selection of one evaluation, preserving stored-format readers.
 
@@ -4207,6 +4225,12 @@ def fill_audit_slots(store: RelayRun, runtime: Runtime) -> int | None:
     return None
 
 
+# @beacon[
+#   id=oc-relay@wait_auditor,
+#   slice_labels=opc-relay-series,
+#   kind=ast,
+#   comment=Starts and polls one split-audit seat (finder or adjudicator) in 5 s wait_leg loops with unknown_minutes tracking, adopting found sessions only via classify_found_start and reading the live audit socket before appending structured submission instructions.,
+# ]
 def wait_auditor(store: RelayRun, runtime: Runtime, role: str) -> int | None:
     """The existing start and wait adapters, with row W only and no new deadline; a session found for a starting
     or refused run is finished and adopted only through the first-input owner (classify_found_start), else
@@ -4336,7 +4360,7 @@ def wait_auditor(store: RelayRun, runtime: Runtime, role: str) -> int | None:
 #   id=oc-relay@run_audit_pair,
 #   slice_labels=opc-relay-series,
 #   kind=ast,
-#   comment=Runs the existing split pair from committed finder completion, audit verdict and typed Work Order rows; missing submissions stay partial, with no title, heading or numbered-prose fallback.,
+#   comment=Reads and edits audit socket slot tokens via fill_audit_slots, polls finder and adjudicator via wait_auditor, and commits audit status from structured relay_audits rows; missing submissions stop as audit_partial without title or prose fallback.,
 # ]
 def run_audit_pair(store: RelayRun, runtime: Runtime) -> int | None:
     """Continue each recorded stage; incomplete or unreadable findings never advance."""
@@ -4381,7 +4405,7 @@ def series_clean(state: dict, screen: dict) -> bool:
 #   id=oc-relay@complete_report_links,
 #   slice_labels=opc-relay-series,
 #   kind=ast,
-#   comment=Completes deferred and lumped report mirrors through typed audit coverage columns and one exact Superseded by line; no legacy state is read or written.,
+#   comment=Updates deferred and lumped audit coverage columns in SQLite and reads the live earlier deferred report note before appending one exact Superseded by line.,
 # ]
 def complete_report_links(store: RelayRun, runtime: Runtime, report: str) -> None:
     """The only edits to prior evidence are the contract's two completion writes."""
@@ -4629,7 +4653,7 @@ def back_stop(store: RelayRun, runtime: Runtime, result: dict, detail: str) -> i
 #   id=oc-relay@send_back,
 #   slice_labels=opc-relay-series,
 #   kind=ast,
-#   comment=Prepares one BACK for the same seat, or stops on a repeated failure with the preceding held causes.,
+#   comment=Journals one same-seat BACK repair or stops on a repeated failure; paired observe_back reads the live leg socket before appending the BACK notice and polls via resume_leg (daemon thread + 5 s stall) or 5 s wait_back.,
 # ]
 def send_back(store: RelayRun, runtime: Runtime, leg: dict, result: dict) -> int | None:
     """Journal the same-seat repair once per row, without crediting its landing."""
@@ -4837,7 +4861,7 @@ def select_next_run(state: dict) -> dict | None:
 #   id=oc-relay@prepare_next,
 #   slice_labels=opc-relay-series,
 #   kind=ast,
-#   comment=Selects only active plan rows, closes on the done set or existing cap, or recovers and opens the next typed leg with its structured submission instruction, ruling and repair evidence.,
+#   comment=Selects active plan rows, closes on completion or leg cap, or opens the next typed leg; recovers a lost leg capture by scanning live series children by title substring and parsing leg headers.,
 # ]
 def prepare_next(store: RelayRun, runtime: Runtime) -> int | None:
     """Close or prepare the next run, preserving credit and repair evidence in its note."""
@@ -4892,7 +4916,7 @@ def prepare_next(store: RelayRun, runtime: Runtime) -> int | None:
 #   id=oc-relay@owner,
 #   slice_labels=opc-relay-series,
 #   kind=ast,
-#   comment=Claims full boot-witnessed ownership and extends the existing one-leg loop using Room facts, typed attempt and evaluation journals, atomic landing credit and delegated checks; no JSON state or live hand-up scraper remains.,
+#   comment=Detached one-leg owner loop: claims ownership via RelayStore.current_owner_witness, polls seats via 5 s wait_leg/wait_back/resume_leg and Runtime.stall, reads live leg socket and standing prompt notes for L1/C1 alongside committed relay_leg_handups, runs delegated piece checks, and drives close_series.,
 # ]
 def owner(store: RelayRun, *, runtime: Runtime | None = None) -> int:
     """Own leg starts, landed evaluations, same-seat repairs and the journaled close. A session found for a
@@ -5229,7 +5253,7 @@ def rearm_line(series: str, maximum: float = 6900) -> str:
 #   id=oc-relay@wait,
 #   slice_labels=opc-relay-series,
 #   kind=ast,
-#   comment=Reads Room state and consumes audit_running through RelayStore version CAS exactly once, then returns the terminal report or ordinary still-running rearm without a legacy lock file.,
+#   comment=Opens RelayRun (Store.open()) and polls SQLite every 1 s via wait_run, consuming interim_return through RelayStore version CAS once and returning the terminal report or exit 2 rearm with owner_alive.,
 # ]
 def wait(args, *, clock=time.monotonic, sleep=time.sleep) -> int:
     with RelayRun(args.series) as store:
@@ -5458,7 +5482,7 @@ def require_done_tests(runtime, state, plan, git, reopening):
 #   id=oc-relay@prepare_resume_inputs,
 #   slice_labels=opc-relay-series,
 #   kind=ast,
-#   comment=Prepares read-only resume admission, including refreshed typed standing lines, plan preservation, acceptance bytes, structured test measurements and orders; apply_resume rechecks the observed version and optional live owner witness.,
+#   comment=Prepares read-only resume admission by re-reading and re-parsing the live standing prompt note (parse_piece_block, standing_lines, prompt_sha256), validating plan preservation, acceptance recordings, test measurements and orders before apply_resume CAS.,
 # ]
 def prepare_resume_inputs(state, args, runtime: Runtime) -> dict | None:
     """Check every owed admission item except the live owner; return the inputs to
@@ -5941,7 +5965,7 @@ def prescreen_summary_key(note: str) -> str | None:
 #   id=oc-relay@capture_recovering,
 #   slice_labels=opc-relay-series,
 #   kind=ast,
-#   comment=Recovers pre-screen summaries by immutable run key; format 3 captures once and adopts only exact notes, while stored format 2 retains multipart prefix completion and the disclosed keyless-orphan warning.,
+#   comment=Publishes or recovers pre-screen summaries across parent children: format 3 scans all children notes for prescreen_summary_key and adopts only an exact body; default format 2 matches children by title substring, reads notes, warns on keyless orphans, and completes prefixes via capture_in_parts.,
 # ]
 def capture_recovering(runtime: Runtime, parent: str, title: str, note: str, *, record_format=2) -> str:
     """Publish a summary in its pinned format, recovering the same immutable run.

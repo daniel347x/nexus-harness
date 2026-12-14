@@ -2094,7 +2094,7 @@ def _apply(store: Store, plan: list[dict[str, Any]], *, stamp: float) -> None:
 #   id=engine-relay@migrate,
 #   slice_labels=opc-relay-series,opc-engine,
 #   kind=ast,
-#   comment=Import real relay-series/1 and canonical records offline with authored hand-ups and native answer JSON preserved; validate recovery fields and topologically order standalone-first records before one atomic UPSERT transaction.,
+#   comment=Import legacy relay-series/1 and canonical JSON records offline with authored hand-ups and native answers preserved before one atomic UPSERT transaction; _legacy_owner_alive still lazily imports removed proc_witness.witness_matches and apply still calls removed tx.event.,
 # ]
 def migrate(store: Store, *, relay_dir: Path | str | None = None, apply: bool = False, verify: bool = False,
             now: float | None = None) -> dict:
