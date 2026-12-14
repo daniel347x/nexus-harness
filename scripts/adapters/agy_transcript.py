@@ -262,9 +262,9 @@ def resolve_sources(execution_id, *, record=None, runs_root=None, brain_root=Non
 
 # @beacon[
 #   id=opc@agy_synthetic_steps,
-#   slice_labels=opc-neon-host,opc-history,opc-memory,
+#   slice_labels=opc-neon-host,opc-host-store,opc-history,opc-memory,
 #   kind=ast,
-#   comment=Read automated attribution only from typed agy_sends and agy_sources in one read-only snapshot; native-session and consumption-step keys plus original hashes work across generations and forgotten sessions without host IPC or a body-table fallback.,
+#   comment=Direct read-only SQLite reader opening host.sqlite3 outside the host to read automated attribution from typed agy_sends and agy_sources in one snapshot; native-session and consumption-step keys plus original hashes work across generations and forgotten sessions without host IPC or a body-table fallback.,
 # ]
 def read_synthetic_steps(host_db_path, host_uuid):
     """Return native step identities and original hashes, never a host receipt request."""

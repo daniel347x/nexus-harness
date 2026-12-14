@@ -175,9 +175,9 @@ def derive(table, body):
 
 # @beacon[
 #   id=opc@agenda.attach,
-#   slice_labels=opc-basic,opc-claude-restart,
+#   slice_labels=opc-basic,opc-claude-restart,opc-host-store,
 #   kind=ast,
-#   comment=Host.__init__'s seam, before the start walk: create the agenda table, rebuild it when it is new and repair it by rowid from the rows other writers touched since the last start (deferred commits: derived, acknowledging nothing), install its hooks at the journal tables' write point (Store.journal_hook, inside Store.put) and at the store's commit or rollback (Store.journal_commit_hook: what it remembers is taken on only when committed) and announce agenda: 1; a stand-in host with no store attaches nothing.,
+#   comment=Host.__init__ seam creating the derived agenda table and meta.agenda_through watermark, rebuilding or repairing by rowid from external writes in deferred commits, installing Store.journal_hook and Store.journal_commit_hook, and announcing agenda: 1; a stand-in host with no store attaches nothing.,
 # ]
 def attach(host):
     """Attach the agenda to one core (``host.agenda``); a stand-in with no store answers None."""

@@ -567,6 +567,12 @@ class Store:
         row = self.db.execute('SELECT body, body_sha256 FROM receipts WHERE sid=? AND mid=?', (sid, mid)).fetchone()
         return self._receipt_read(row) if row is not None else None
 
+    # @beacon[
+    #   id=opc@Store.admit_receipt,
+    #   slice_labels=opc-host-store,opc-claude-host-sessions,
+    #   kind=ast,
+    #   comment=Increment monotonic meta.receipt_seq, persist one queued Claude receipt with accepted_seq and stamp sessions.first_turn_at inside the caller's Store.batch before stdin enqueue.,
+    # ]
     def admit_receipt(self, sid, mid, body):
         """Allocate acceptance order and stamp the first input inside the caller's admission transaction."""
         if not self.depth:
@@ -618,6 +624,12 @@ class Store:
             outcomes.extend(facts['outcomes'])
         return decisions, outcomes
 
+    # @beacon[
+    #   id=opc@Store.phase2_columns,
+    #   slice_labels=opc-host-store,
+    #   kind=ast,
+    #   comment=Idempotently add surviving control columns to sessions (first_turn_at, prior_generations_json, stdin_closed_generation, pending_native_requests_json), results and receipts, and drop legacy task_inputs.,
+    # ]
     def phase2_columns(self):
         """Idempotent additive columns precede every session or result migration write."""
         additions = {
@@ -733,6 +745,12 @@ class Store:
         return {'complete': True, 'inputs': inputs, 'has_more': more,
                 'next_after_seq': selected[-1]['accepted_seq'] if more else None}
 
+    # @beacon[
+    #   id=opc@Store.retire_generation,
+    #   slice_labels=opc-host-store,opc-claude-host-sessions,
+    #   kind=ast,
+    #   comment=In a deferred Store.batch on Claude generation exit, wipe workflowy_invocations, background_task_inputs, sessions.pending_native_requests_json and terminal controls for that generation.,
+    # ]
     def retire_generation(self, sid, generation):
         """Generation exit wipes active invocation, task-input and pending-request facts and terminal controls."""
         with self.batch(defer_sync=True):
@@ -751,6 +769,12 @@ class Store:
             "('success','error','replied','applied','no_op_applied','superseded','refused',"
             "'unsupported','cancelled','withheld','uncertain','mismatch'))", (sid, generation))
 
+    # @beacon[
+    #   id=opc@Store.meta_get,
+    #   slice_labels=opc-host-store,
+    #   kind=ast,
+    #   comment=Read and JSON-decode one key from host.sqlite3 meta(key, value), returning default when absent or undecodable.,
+    # ]
     def meta_get(self, key, default=None):
         """Read one JSON-encoded host lifecycle key from the existing ``meta(key, value)`` table (§5.3)."""
         row = self.db.execute('SELECT value FROM meta WHERE key=?', (key,)).fetchone()
@@ -761,6 +785,12 @@ class Store:
         except ValueError:
             return default
 
+    # @beacon[
+    #   id=opc@Store.meta_set,
+    #   slice_labels=opc-host-store,
+    #   kind=ast,
+    #   comment=JSON-encode and upsert one key into host.sqlite3 meta(key, value) inside Store.batch (optional defer_sync; meta_put immediately below is its durable defer_sync=False wrapper).,
+    # ]
     def meta_set(self, key, value, *, defer_sync=False):
         """Write one JSON-encoded host lifecycle key into the existing ``meta(key, value)`` table (§5.3)."""
         raw = json.dumps(value, ensure_ascii=False, separators=(',', ':'))
@@ -1326,6 +1356,12 @@ class Store:
             self.agy_wakes.update(hosts)
         return len(effective)
 
+    # @beacon[
+    #   id=opc@Store.agy_retire,
+    #   slice_labels=opc-host-store,opc-neon-host,
+    #   kind=ast,
+    #   comment=Delete closed-generation Neon agy_live rows (hook, hook_sha, batch and control only) inside the caller's batch carrying record.retired and advance agy_versions.records_version directly without marking cards.,
+    # ]
     def agy_retire(self, host_uuid, rows):
         """Delete ``rows`` (``(kind, record_key)``) of one execution: P4 rev 2.8 §6.1 N1.1's closure point. Only the
         four retired kinds (never an execution, receipt, source or result row, never an ``agy_events``
@@ -1713,7 +1749,7 @@ class Store:
     #   id=opc@Store.agy_records,
     #   slice_labels=opc-host-store,opc-neon-host,
     #   kind=ast,
-    #   comment=Read surviving typed Neon control rows through the shared exact decoder in rowid order; kind and optional owner constrain the table query, with no native-body kind or dropped-table fallback.,
+    #   comment=Read and decode every matching typed Neon control row unpaged through the shared decoder in rowid order; kind and optional owner constrain the query, with no native-body kind or dropped-table fallback.,
     # ]
     def agy_records(self, kind, host_uuid=None):
         """Complete matching records or an explicit decode error; never a cropped inventory."""
@@ -1723,7 +1759,7 @@ class Store:
     #   id=opc@Store.agy_event,
     #   slice_labels=opc-host-store,
     #   kind=ast,
-    #   comment=Append an independent Neon event with owner, generation and clock in a deferred batch (part 1 R5: its sync is the group round's, never inline); an enclosing batch owns its commit. These cursors never enter Claude events, row projection or the Claude forget table list.,
+    #   comment=Append an independent Neon event with owner, generation and clock in a deferred batch so group sync covers it on the log round rather than inline; an enclosing batch owns its commit. These cursors never enter Claude tables or FORGET_TABLES.,
     # ]
     def agy_event(self, host_uuid, generation, kind, body=None, *, at=None):
         """Independent native cursors without feeding ACP frames to Claude's projector."""

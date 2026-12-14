@@ -1077,7 +1077,7 @@ def _finalize_interrupt(session, request_id, state, *, payload=None, disclosure=
 #   id=opc@dispatch_control,
 #   slice_labels=opc-basic,opc-claude-host-sessions,
 #   kind=ast,
-#   comment=Correlates interrupt/model/effort/readback controls and exact-observation task stops plus native MCP status/reconnect through durable UUID receipts; an acknowledgement alone never proves tools or settlement. Its caller is answered only once every commit the control made is on disk (under group sync, line R2: the barrier first; clarification 134(2)(i)); verify_initial_settings answers no caller and passes answers=False.,
+#   comment=Correlates interrupt/model/effort/readback controls and exact-observation task stops plus native MCP status/reconnect through durable UUID receipts; an acknowledgement alone never proves tools or settlement. Under group sync awaits the durability barrier before answering callers; verify_initial_settings answers no caller and passes answers=False.,
 # ]
 async def dispatch_control(session, method, params, *, answers=True):
     """Dispatch one correlated native control and return its durable receipt.

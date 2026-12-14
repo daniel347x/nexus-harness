@@ -83,7 +83,7 @@ class SourceStatus(NamedTuple):
 #   id=agy-context@classify_source,
 #   slice_labels=opc-session-lifecycle,opc-neon-host,
 #   kind=ast,
-#   comment=Classify one typed agy_sources control dictionary into corrupt, unavailable, observed or awaiting_hook under P2 §5.3a; cross-generation usage readers retain the same completeness and continuity qualification without a body-store dependency.,
+#   comment=Classify one typed agy_sources control dictionary in total order into corrupt, unavailable, observed or awaiting_hook; cross-generation usage readers retain the same completeness and continuity qualification without a body-store dependency.,
 # ]
 def classify_source(row, *, execution_native) -> SourceStatus:
     """Classify one typed source dictionary totally under P2 [ap:DSXMTG] §5.3a.

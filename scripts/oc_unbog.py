@@ -259,6 +259,12 @@ def descendants(pid):
     return found
 
 
+# @beacon[
+#   id=oc-unbog@stop_idle,
+#   slice_labels=opc-claude-host-sessions,
+#   kind=ast,
+#   comment=External closer bypassing the host when close_input refuses: verifies local IDLE_PROOF fields, inspects /proc/<pid>/cmdline and descendants (allowing only claude_context_mcp.py), sends raw os.kill(pid, 15), and polls up to 60 s for owner=='gone'.,
+# ]
 def stop_idle(client, execution_id):
     """SIGTERM one Claude Code process that is provably idle but held only by a stale host marker.
 

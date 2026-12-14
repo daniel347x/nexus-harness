@@ -126,9 +126,9 @@ class Register:
 
     # @beacon[
     #   id=native-register@Register.observe,
-    #   slice_labels=opc-runtime-compat,opc-claude-host-sessions,opc-neon-host,
+    #   slice_labels=opc-runtime-compat,opc-claude-host-sessions,opc-neon-host,opc-host-store,
     #   kind=ast,
-    #   comment=Record an unknown native item once per runtime/surface/name: until flush confirms a record at the next tick it is written to meta in every transaction that commits an event carrying its name; a store error on that write inside an open transaction is never caught, so the event and its record commit together or not at all; counts in memory; at most 256 records, the one seen longest ago dropped first and counted; served as health.native_surface,
+    #   comment=Record an unknown native item once per runtime/surface/name in host.sqlite3 meta['native_surface.unknown'] (capped at 256 entries, oldest dropped and counted, served as health.native_surface); inside an open transaction write errors propagate so event and record commit together, while outside a transaction storage errors are swallowed and retried on flush().,
     # ]
     def observe(self, runtime, surface, name, *, effect, session=None, version=None) -> None:
         """Record one unknown native item. Never refuses anything; a store failure follows the site's transaction."""

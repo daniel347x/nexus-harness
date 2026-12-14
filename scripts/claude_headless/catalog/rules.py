@@ -236,7 +236,7 @@ def unreviewed_envelope_names(record):
 #   id=opc@rules.collection_refusal,
 #   slice_labels=opc-basic,opc-claude-host-sessions,opc-runtime-compat,
 #   kind=ast,
-#   comment=Version-independent collector admission returning typed {code, text} or None; the unreviewed-name envelope reasons (unknown_profile_keys, unknown_env_names) stop refusing and are re-judged against today's reviewed and parent-stripped lists (including stripped starter env names), an unknown system subtype refuses only while the loaded inventory still rejects it (a review cures its generations at the next pass), and every idle-proof check keeps refusing with its typed code.,
+#   comment=Version-independent close-eligibility admission (called by card_writer.claude_card / may_close) returning typed {code, text} or None; unreviewed-name envelope reasons (unknown_profile_keys, unknown_env_names) no longer refuse and are re-judged against reviewed and parent-stripped lists, an unknown system subtype refuses only while the loaded inventory still rejects it, and every idle-proof check keeps refusing with its typed code.,
 # ]
 def collection_refusal(record, generation=None):
     """Why this process may not be collected as ``{code, text}``, or None: its own native capability evidence.

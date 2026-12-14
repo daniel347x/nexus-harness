@@ -553,9 +553,9 @@ class Supervisor:
 
     # @beacon[
     #   id=opc@Supervisor.login_expiry,
-    #   slice_labels=opc-claude-restart,opc-claude-seats,
+    #   slice_labels=opc-claude-restart,opc-claude-seats,opc-claude-host-sessions,opc-host-store,
     #   kind=ast,
-    #   comment=Bind expiry or typed annual auth failure to the exact generation and revision. Retire the revision and retain one handoff; only a scheduled action may gain zero-effect synthetic proof for original-input re-delivery. Claimed and handled actions stay fixed.,
+    #   comment=Bind login expiry or typed annual auth failure to the exact generation and revision, writing meta['login-expiry:*'], escalations and recoveries in one batch; only a scheduled action may gain zero-effect synthetic proof for original-input re-delivery, and claimed or handled actions stay fixed.,
     # ]
     def login_expiry(self, record, cursor, mids, native_basis=None, *, terminal=False, interrupted=False,
                      annual_proof=None):
@@ -736,6 +736,12 @@ class Supervisor:
             self.store.put('recoveries', session.sid, recovery, rid)
             session.update(pending_recovery=None)
 
+    # @beacon[
+    #   id=opc@Supervisor.consider_quota_close,
+    #   slice_labels=opc-claude-host-sessions,
+    #   kind=ast,
+    #   comment=Called every 5 s per live session from Supervisor.tick: for a quota-halted ready/launch_blocked Claude session, schedules close_halted which runs settle_for_restart(allow_stop=False) and closes input via close_input(reason='quota_halt') when idle.,
+    # ]
     def consider_quota_close(self, session, now):
         """A halted session's process holds the old login and nothing useful: close its input once it is provably
         idle (the operator-close rule, plus no wake-up due), so the guarded restart is never blocked by it and the next
@@ -1009,7 +1015,7 @@ class Supervisor:
     #   id=opc@Supervisor.tick,
     #   slice_labels=opc-basic,opc-host-core,
     #   kind=ast,
-    #   comment=The one-second supervision pass: runs Host.lifecycle_tick (live channel space, one bounded cooperative Host.maintain_working_store slice, due observer publication, 60 s orphan recheck and live-process collection), notice and sign-in passes, silence and quota-close for each live session, then each recovery the agenda names as due (or every recovery row on a stand-in host without an agenda).,
+    #   comment=The one-second supervision pass: runs Host.lifecycle_tick (release checklists, channel maintenance, bounded Host.maintain_working_store, Neon backfill/observer ticks, observer publication and 60 s orphan recheck; no host idle reaper), quota_wake/conductor_notices/login_warnings ticks, per-live-session observe_silence and consider_quota_close (catching per-session errors into supervision_attention), then due agenda recoveries.,
     # ]
     async def tick(self):
         """Observe coverage and live-host sign-in deadlines without holding this lifecycle loop."""

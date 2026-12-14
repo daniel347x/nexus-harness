@@ -147,9 +147,9 @@ def call_outcome(block, diagnostic=None):
 
 # @beacon[
 #   id=opc@WorkflowyInvocations,
-#   slice_labels=opc-claude-seats,
+#   slice_labels=opc-claude-seats,opc-claude-host-sessions,
 #   kind=ast,
-#   comment=Binds tool-use IDs and exact cached decisions to unresolved logical keys across pending reissues; conclusive outcomes close every sibling and legacy compatibility stays on known attempt affinity, never fresh unkeyed recovery.,
+#   comment=Active-generation Workflowy invocation state machine: matches tool calls by (agent_id, tool_name, input_raw) signature across reissues, adopts unresolved lineages, splices _nexus invocation/intent fields into tool inputs, persists decisions/outcomes in workflowy_invocations and denies permissions when recovery cannot verify the upstream call.,
 # ]
 class WorkflowyInvocations:
     """One generation's bindings; durable permission rows retain keys beside their exact answers."""
@@ -239,6 +239,12 @@ class WorkflowyInvocations:
         self.calls[identity] = row
         return row
 
+    # @beacon[
+    #   id=opc@WorkflowyInvocations.prepare,
+    #   slice_labels=opc-claude-host-sessions,
+    #   kind=ast,
+    #   comment=Match an incoming Workflowy tool call by (agent_id, tool_name, input_raw) signature against unresolved siblings, either minting a fresh invocation_id or adopting an unresolved lineage with intent='recover'.,
+    # ]
     def prepare(self, request, input_raw):
         """Bind fresh intent independently, or join the first still-unresolved exact logical lineage."""
         tool_id = request.get('tool_use_id')
@@ -269,6 +275,12 @@ class WorkflowyInvocations:
         self.calls[identity] = row
         return row
 
+    # @beacon[
+    #   id=opc@WorkflowyInvocations.input,
+    #   slice_labels=opc-claude-host-sessions,
+    #   kind=ast,
+    #   comment=Splice _nexus invocation_id and intent lexically into tool input_raw when daemon protocol 1 is active on a non-legacy instance; returns None (causing upstream_outcome_unknown denial) when an unkeyed recover cannot be verified.,
+    # ]
     def input(self, row, capability):
         """None means typed unknown. Legacy evidence applies only to a known attempt/probe affinity."""
         row['attempt_instance'] = capability.get('instance_id')
@@ -281,6 +293,12 @@ class WorkflowyInvocations:
                 row['keyed'] = False  # Invalid original input still gets the daemon's existing validation.
         return None if row['intent'] == 'recover' else row['input_raw']
 
+    # @beacon[
+    #   id=opc@WorkflowyInvocations.observe,
+    #   slice_labels=opc-claude-host-sessions,
+    #   kind=ast,
+    #   comment=Record a tool-result outcome onto the matching Workflowy invocation and its sibling lineage: conclusive resolved closes every sibling, ambiguous latches recover across siblings, and legacy invalidates cached daemon capability.,
+    # ]
     def observe(self, block, diagnostic=None):
         """Observe even an adopted sibling; conclusive delivery closes K and cannot be undone by late loss."""
         tool_id = block.get('tool_use_id')

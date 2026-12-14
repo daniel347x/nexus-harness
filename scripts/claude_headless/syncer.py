@@ -521,7 +521,7 @@ def _sync_run_nowait(db):
 #   id=opc@syncer.reader_fence,
 #   slice_labels=opc-claude-restart,opc-basic,opc-host-store,
 #   kind=ast,
-#   comment=Inside a read-only answer snapshot, identify acceptance that may precede group durability and capture this sync_run plus its visible WAL position. No group run or no acceptance needs no fence; returned to the Reader front, which checks fence_covered without occupying its worker (part 1 R8).,
+#   comment=Inside a read-only answer snapshot, identify acceptance that may precede group durability and capture this sync_run plus its visible WAL position. No group run or no acceptance needs no fence; returned to the Reader front, which checks fence_covered without occupying its worker.,
 # ]
 def reader_fence(store, method, result, operation=None):
     """Clarification 143 / part 1 R8, in the Reader worker, inside the answer's read snapshot: ``None`` when the
@@ -555,7 +555,7 @@ def _covered(record, text, where):
 #   id=opc@syncer.fence_covered,
 #   slice_labels=opc-claude-restart,opc-basic,opc-host-store,
 #   kind=ast,
-#   comment=Non-blocking durability-fence check called by the Reader front (part 1 R8): tests whether this run's published boundary covers the fence's WAL position (re-reading host.sqlite3-shm when unknown) or whether meta.sync_run ceased to name this run with zero busy timeout. Unreadable/torn boundary, unreadable header or busy DB count as not covered; never waits.,
+#   comment=Non-blocking durability-fence check called by the Reader front: tests whether this run's published sync-boundary covers the fence's WAL position (re-reading host.sqlite3-shm when unknown) or whether meta.sync_run ceased to name this run with zero busy timeout. Unreadable/torn boundary, unreadable header or busy DB count as not covered; never waits.,
 # ]
 def fence_covered(root, fence, *, db=None, boundary=_UNSET, shm=_UNSET, check_run=True, run=_UNSET):
     """Part 1 R8 ([ap:NQ6Z23] §6 R8): non-blocking check whether ``fence`` (``(text, where)`` from
@@ -1561,7 +1561,7 @@ class Syncer:
     #   id=opc@Syncer._sync_hook,
     #   slice_labels=opc-host-store,
     #   kind=ast,
-    #   comment=After each Store commit, defer only explicitly deferred work while running; every other commit calls _inline on the core thread. Then seal decision targets, finish the WAL tail and kick prepared work. Every Neon write commits deferred (part 1 R5), so no Neon site reaches _inline.,
+    #   comment=After each Store commit, defer only explicitly deferred work while running; every other commit calls _inline on the core thread. Then seal decision targets, finish the WAL tail and kick prepared work. Every Neon write commits deferred, so no Neon site reaches _inline.,
     # ]
     def _sync_hook(self, deferred):
         """After every commit of the two funnels: a deferred one is the next log round's; any other is synced here.

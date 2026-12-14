@@ -852,7 +852,7 @@ def _sync_active_mirrors(record):
 #   id=opc@agy_idle_blocker,
 #   slice_labels=opc-claude-seats,opc-seat-lifecycle,opc-neon-host,opc-session-lifecycle,
 #   kind=ast,
-#   comment=Delegate to card/1 predicates over card_writer.neon_card with idle-only Send admission by default and only_if_idle=False waiving only the active turn; preserve may_close for include_tasks=True, Send wake_pending=None normalization and stored_state pending_message_uuids mirror dedup when H4.1 unconsumed_inputs is present.,
+#   comment=Delegate to card/1 predicates over card_writer.neon_card with idle-only Send admission by default and only_if_idle=False waiving only the active turn; preserve may_close for include_tasks=True, Send wake_pending=None normalization and stored_state pending_message_uuids mirror dedup when unconsumed_inputs is present.,
 # ]
 def idle_blocker(record, *, include_tasks=False, process_exited=False, bg_prompt_supported=None, only_if_idle=True):
     """Delegate to card/1's one send/close gate, forwarding only_if_idle solely for Send admission."""
@@ -1205,7 +1205,7 @@ class Native:
     #   id=opc-session-lifecycle@Native.native_boundary,
     #   slice_labels=opc-session-lifecycle,opc-neon-host,
     #   kind=ast,
-    #   comment=Stamp a native boundary and reset the writer's settled span; byte-only stamps are coalesced to a minute per M7, and a new boundary ends the cause of self-started-turn and stalled items.,
+    #   comment=Stamp a native boundary and reset the writer's settled span; byte-only stamps are coalesced to once a minute, and a new boundary ends the cause of self-started-turn and stalled items.,
     # ]
     def native_boundary(self, *, output_bytes=False):
         """Stamp actual native activity, byte-only at most once a minute; M7 decides whether bytes reset the span."""
@@ -1531,7 +1531,7 @@ class Native:
     #   id=opc-neon-host@Native.writer,
     #   slice_labels=opc-neon-host,opc-session-lifecycle,
     #   kind=ast,
-    #   comment=Sole FIFO stdin writer for a Neon generation (P2 §5.3 rule 4): marks control possible_write and awaits final durable(), then executes pre_write_gate synchronously with zero awaits before stdin.write(raw); rolls back refused prompts pre-input to not admitted + SendBusy, and fails unresolved futures on exit so command_lock never deadlocks.,
+    #   comment=Sole FIFO stdin writer for a Neon generation: marks control possible_write and awaits final durable(), then executes pre_write_gate synchronously with zero awaits before stdin.write(raw); rolls back refused prompts pre-input to not admitted + SendBusy, and fails unresolved futures on exit so command_lock never deadlocks.,
     # ]
     async def writer(self):
         from .host import SendBusy
@@ -3960,7 +3960,7 @@ class Runtime:
     #   id=opc@Runtime.admit_generation,
     #   slice_labels=opc-session-lifecycle,opc-neon-host,
     #   kind=ast,
-    #   comment=The one admission of a new Neon generation (launch, fork, resume, load): the start gate, the login's account from the one structured source, and the stamp; a refusal writes nothing.,
+    #   comment=Gate every new Neon generation (launch, fork, resume, load) under spawn_lock against meta['lifecycle.neon_gate'], login_account() and the session account stamp; a login mismatch auto-closes lifecycle.neon_gate durably with a forged collector decider (LOGIN_CHANGED), while other refusals write nothing.,
     # ]
     async def admit_generation(self, mode: str, record=None, *, _in_spawn_lock: bool = False,
                                _admitted_account=None) -> dict:
@@ -4046,6 +4046,12 @@ class Runtime:
         async with self.spawn_lock:
             return await _check()
 
+    # @beacon[
+    #   id=opc-neon-host@Runtime.verify_send_account,
+    #   slice_labels=opc-neon-host,
+    #   kind=ast,
+    #   comment=Compare a live Neon generation's stamped account against login_account() before writing any Send receipt; refuses unknown or mismatched logins with ACCOUNT_UNKNOWN or ACCOUNT_MISMATCH.,
+    # ]
     async def verify_send_account(self, session) -> dict:
         """Compare a live generation's account stamp with the active login before writing any Send receipt (§4.8.2 (b))."""
         record = session.record
@@ -4076,6 +4082,12 @@ class Runtime:
             )
         return {'identity': current['identity'], 'label': current['label']}
 
+    # @beacon[
+    #   id=opc-neon-host@Runtime.neon_lifecycle_health,
+    #   slice_labels=opc-neon-host,opc-host-core,
+    #   kind=ast,
+    #   comment=Build health.lifecycle.neon from meta['lifecycle.neon_gate'], cached login/validation_required state and an in-memory scan of self.sessions.values(); merged into Host.dispatch('health') and queried externally by oc_seat_posture.neon_gate_closed().,
+    # ]
     def neon_lifecycle_health(self) -> dict:
         """In-memory ``health.lifecycle.neon`` (§4.8.2, §4.12, rev 2.6 A3/A5): gate record, host-closed flag,
         last-read login, upgrade check, local validation_required state, and live sessions."""
@@ -4383,6 +4395,12 @@ class Runtime:
             return hook(acct, payload, observed_at, parsed=parsed)
         return None
 
+    # @beacon[
+    #   id=opc-neon-host@Runtime.neon_gate,
+    #   slice_labels=opc-neon-host,opc-host-store,
+    #   kind=ast,
+    #   comment=Control the host-private Neon start gate in host.sqlite3 meta['lifecycle.neon_gate']: status reads gate and login; close durably closes under spawn_lock; open checks neon_quiet (/proc scan), verifies login, mints a one-use _pending_open token, runs quota_read (agy usage --json), writes the oc_usage_neon sidecar, rechecks quiet and login, and durably opens.,
+    # ]
     async def neon_gate(self, *, action: str, decider=None, account=None, binding=None) -> dict:
         """Control the durable Neon start gate (§4.8.2 (c), (d) d4–d5, rev 2.6)."""
         if action not in ('status', 'close', 'open'):
@@ -4566,6 +4584,12 @@ class Runtime:
             if isinstance(self._pending_open, dict) and self._pending_open.get('open') == open_id:
                 self._pending_open = None
 
+    # @beacon[
+    #   id=opc-neon-host@Runtime.drain,
+    #   slice_labels=opc-neon-host,opc-host-core,
+    #   kind=ast,
+    #   comment=Durably close meta['lifecycle.neon_gate'] (reason='drain'), save outgoing quota via oc_usage_neon.save_for_drain, then iterate only in-memory self.sessions.values() closing settled sessions via close_task (Semaphore(4)); also reachable via top-level Host.dispatch('drain').,
+    # ]
     async def drain(self, *, runtime: str = 'neon', decider=None, binding=None, timeout: float = 30.0) -> dict:
         """Close the Neon start gate, save outgoing quota, then close every settled Neon session (§4.8.2)."""
         from . import close_task
@@ -4951,7 +4975,7 @@ class Runtime:
     #   id=opc-neon-host@Runtime.reconcile_owned,
     #   slice_labels=opc-neon-host,opc-seat-lifecycle,
     #   kind=ast,
-    #   comment=Observe and reconcile incrementally over a live or shadow view, never from a read (skipping forgotten tombstones, P4 N1.2); fold only new rows into schedule_scan, Delivery.reconcile, receipts and task_scan, read keyed open calls only for missing hooks, persist reconciled_through_step, and answer the reconciled source view (reconciled True) rather than the observation's pre-reconcile dict.,
+    #   comment=Observe and reconcile incrementally over a live or shadow view, never from a read (skipping forgotten tombstones); fold only new rows into schedule_scan, Delivery.reconcile, receipts and task_scan, read keyed open calls only for missing hooks, persist reconciled_through_step, and answer the reconciled source view (reconciled True) rather than the observation's pre-reconcile dict.,
     # ]
     def reconcile_owned(self, view):
         """The one observe-and-reconcile sequence ([ap:NQ6Z23] §5.6, N2; P2 H3.2), over ``view`` (a ReconcileView):
@@ -5116,6 +5140,12 @@ class Runtime:
             task.add_done_callback(lambda _task, sid=host_uuid: self.card_tasks.pop(sid, None))
         return task
 
+    # @beacon[
+    #   id=opc-neon-host@Runtime.answer_state,
+    #   slice_labels=opc-neon-host,
+    #   kind=ast,
+    #   comment=Readback helper for Neon mutations (launch, fork, resume, load, close): awaits off-loop card publication up to three attempts while agy_reads.card_owed holds, then returns agy_reads.stored_state without computing cards on the loop.,
+    # ]
     async def answer_state(self, execution_id):
         """A mutation's answer (launch, fork, resume, load, close): the stored state once its own card is current,
         the card computed off the loop and awaited, never on it. A session still writing may answer card_stale."""
@@ -5331,7 +5361,7 @@ class Runtime:
 
     # @beacon[
     #   id=opc-manager@Runtime.bound,
-    #   slice_labels=opc-manager,opc-claude-seats,
+    #   slice_labels=opc-manager,opc-claude-seats,opc-neon-host,
     #   kind=ast,
     #   comment=Verify the existing private generation binding and optionally one transported Manager shell-call binding against its exact native conversation, immutable original arguments and positively active ACP call lifetime. Completed callbacks and stale generations never substitute; initial native background return is not completion.,
     # ]
@@ -5368,7 +5398,7 @@ class Runtime:
     #   id=opc-neon-host@Runtime.hook,
     #   slice_labels=opc-neon-host,
     #   kind=ast,
-    #   comment=Retain a generation-bound native hook with a keyed hook_sha duplicate lookup (one legacy index build per execution), reconcile evidence, account schedule denials and effective post-hooks, update open call membership, stamp turned_generation and attribute PreInvocation and Stop (stamping CF-32 own_turn_stopped + reconciled own_turn_stop_step on positively consumed active receipts at clean post-admission Stop(fullyIdle=False) while keeping wire responded/completed truthful), stamp the hook's durable clock (hook.recorded_at equals the agy_events time it indexes, and PreInvocation records turn_started_at, turn_context_epoch and turn_pre_invocation_step), raise work_cut_by_close on a closing or closed generation, and durably retain the response and index together; callback emission is separate from native acceptance.,
+    #   comment=Retain a generation-bound native hook with a keyed hook_sha duplicate lookup (one legacy index build per execution), reconcile evidence, account schedule denials and effective post-hooks, update open call membership, stamp turned_generation and attribute PreInvocation and Stop (stamping own_turn_stopped + reconciled own_turn_stop_step on positively consumed active receipts at clean post-admission Stop(fullyIdle=False) while keeping wire responded/completed truthful), stamp the hook's durable clock (hook.recorded_at equals the agy_events time it indexes, and PreInvocation records turn_started_at, turn_context_epoch and turn_pre_invocation_step), raise work_cut_by_close on a closing or closed generation, and durably retain the response and index together; callback emission is separate from native acceptance.,
     # ]
     async def hook(self, *, execution_id, generation, binding, raw, instance_id):
         """Keep the existing response owner by keyed generation and raw SHA, and update open calls at tool hooks."""
@@ -5607,7 +5637,7 @@ class Runtime:
 
     # @beacon[
     #   id=opc-manager@Runtime.pre_tool,
-    #   slice_labels=opc-manager,opc-claude-seats,
+    #   slice_labels=opc-manager,opc-claude-seats,opc-neon-host,
     #   kind=ast,
     #   comment=Deny every native schedule and retain its de-duplicated generation denial (only an unhonoured deny latches an effective hook); retain shared shell policy, Manager invocation bindings, the retired-Conductor refusal before any Workflowy call, and Workflowy's lexical injector, uncertain-effect rule and open call native step tracking.,
     # ]
@@ -6130,7 +6160,7 @@ class Runtime:
     #   id=opc@agy_attach,
     #   slice_labels=opc-claude-seats,opc-neon-host,
     #   kind=ast,
-    #   comment=Refuse a forgotten execution with code forgotten (P4 N1.2), refuse an operator force-closed execution with code operator_force_closed unless reopen is explicit and carries a dan or manager decider (the operator's manual escape hatch, archiving the latch and its reopener in generation_history and clearing the latch on the new generation), and admit through admit_generation against the session's account stamp before writing anything, then resume or load an ended conversation after checked owner absence: build any owed kept order and verify the prior committed prefix in a worker thread, retain the prior generation's account, close and release proof, reconcile history on the increment without replaying native rows, create the new frontend and binding, and scan retained schedule prefixes off the loop.,
+    #   comment=Refuse a forgotten execution with code forgotten, refuse an operator force-closed execution with code operator_force_closed unless reopen is explicit and carries a dan or manager decider (the operator's manual escape hatch, archiving the latch and its reopener in generation_history and clearing the latch on the new generation), and admit through admit_generation against the session's account stamp before writing anything, then resume or load an ended conversation after checked owner absence: build any owed kept order and verify the prior committed prefix in a worker thread, retain the prior generation's account, close and release proof, reconcile history on the increment without replaying native rows, create the new frontend and binding, and scan retained schedule prefixes off the loop.,
     # ]
     async def _attach(self, *, mode: str, execution_id, model=None, effort=None, reopen: bool = False,
                       decider=None):
@@ -6327,6 +6357,12 @@ class Runtime:
         return await self._attach(mode='load', execution_id=execution_id, model=model, effort=effort,
                                   reopen=reopen, decider=decider)
 
+    # @beacon[
+    #   id=opc-neon-host@Runtime.hold,
+    #   slice_labels=opc-neon-host,
+    #   kind=ast,
+    #   comment=Admit a standing hold (tenure, base or stays) on a Neon execution under command_lock, refusing forgotten tombstones, clearing settled_since, recording hold_admitted in agy_events and returning updated neon_card.,
+    # ]
     async def hold(self, **params):
         """Admit a session hold (class tenure, base or stays) under command_lock; survives resume, refuses forgotten (§4.11)."""
         from .card_writer import neon_card
@@ -6366,6 +6402,12 @@ class Runtime:
             source = self.store.agy_get('source', sid, record['generation']) or {}
             return {'hold': entry, 'card': neon_card(record, source=source)}
 
+    # @beacon[
+    #   id=opc-neon-host@Runtime.release,
+    #   slice_labels=opc-neon-host,
+    #   kind=ast,
+    #   comment=Release a standing hold matching ref on a Neon execution under command_lock, refusing forgotten tombstones, recording hold_released in agy_events so the settled clock can resume, and returning updated neon_card.,
+    # ]
     async def release(self, **params):
         """Release a standing hold matching ref under command_lock and restart the settled clock (§4.11)."""
         from .card_writer import neon_card
@@ -6410,7 +6452,7 @@ class Runtime:
     #   id=opc-manager@Runtime.dispatch,
     #   slice_labels=opc-manager,opc-neon-host,
     #   kind=ast,
-    #   comment=Dispatch surviving typed control reads through agy_reads.answer without observation; native conversation and tool-step host verbs and original export are deleted, mutations retain their ACP owner and publication waits, and native boundaries still reconcile fresh context.,
+    #   comment=Dispatch stored Neon reads via agy_reads.answer without observation and core operations (launch, send, close, hold, release, fork, resume, load, fork_call, bound context, _hook, _hook_emitted, neon_gate, drain, quota_read); retired events, tool_step, export_original and reinstate_neon routes are absent.,
     # ]
     async def dispatch(self, operation, **params):
         """Dispatch native work and exact Manager call evidence; typed control reads use agy_reads.answer."""

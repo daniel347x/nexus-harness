@@ -52,6 +52,12 @@ def exists(db):
     return db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='cards'").fetchone() is not None
 
 
+# @beacon[
+#   id=catalog-schema@ensure,
+#   slice_labels=opc-host-store,
+#   kind=ast,
+#   comment=Create derived Catalog tables cards (32 columns, 19 indexes) and catalog_meta in host.sqlite3 when absent and mint a fresh catalog_meta.store token so followers resync in full.,
+# ]
 def ensure(db):
     """Create the Catalog's tables and indexes where absent, uncommitted (the caller commits); answer whether ``cards``
     was created now. A Catalog created now gets a new ``store`` token: callers holding another resync in full."""

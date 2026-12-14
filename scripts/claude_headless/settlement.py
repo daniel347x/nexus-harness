@@ -82,7 +82,7 @@ def _settlement_holds(record, *, require_native=None, ignore_control=None, autom
 #   id=opc@process_settlement_blockers,
 #   slice_labels=opc-basic,opc-claude-host-sessions,
 #   kind=ast,
-#   comment=Shared close/collector/restart work holds via typed codes and advisory flags; NativeSession.update additionally clears its settled clock for an unreleased standing hold. Durable escalations remain review-only; operator close/restart reports advisory markers rather than blocking. Silence is never settlement.,
+#   comment=Shared close and restart work holds via typed codes and advisory flags; NativeSession.update additionally clears its settled clock for an unreleased standing hold. Durable escalations remain review-only; operator close/restart reports advisory markers rather than blocking. Silence is never settlement.,
 # ]
 def settlement_blockers(record, *, require_native=None, ignore_control=None, automatic=True):
     """Reasons a process must not be closed now.
