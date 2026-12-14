@@ -506,7 +506,7 @@ def render_note(parts: dict) -> str:
 #   id=program-cards@replace_parts,
 #   slice_labels=opc-basic,opc-pane,opc-html-report,opc-cards-reports,
 #   kind=ast,
-#   comment=Replace supplied typed display parts with existing length and done-report policies; structured Owed preserves owner IDs and versions, omission preserves obligations, explicit none clears, and a passive Seal request remains separate from the operational Seal Queue.,
+#   comment=Replace supplied typed display parts with existing length and done-report policies; a bare Result infers done or halted from state_seen (supplied by _state's root-note quick_state YAML read); structured Owed preserves owner IDs and versions, omission preserves obligations, explicit none clears, and a passive Seal request remains separate from the operational Seal Queue.,
 # ]
 def replace_parts(parts: dict, *, by: str, at: float, purpose=None, progress=None, result=None,
                   owed=None, state=None, state_seen=None, why='revised', warn=_warn,
@@ -1034,7 +1034,7 @@ def _ending(value, what):
 #   id=program-cards@ProgramCards,
 #   slice_labels=opc-basic,opc-pane,opc-data-map,opc-cards-reports,
 #   kind=ast,
-#   comment=Own atomic Card and Owed writes through CardsStore and fixed-count Room projections including home and secondary reports; load/all accept an existing read-only Store or Room so AppRoomHub and Meta share one connection with zero second reader. Workflowy and JSON remain one-way mirrors, while ProgRecords local sections and caller-bound Conductor holds are preserved.,
+#   comment=Own atomic Card and Owed writes through CardsStore and fixed-count Room projections including home and secondary reports; load/all read SQLite only and accept an existing read-only Store or Room. write still scries the root (_terrain) and reads root-note quick_state YAML via _state plus parse_root and find_card, renders the Workflowy Card mirror, and publishes the compatibility program-cards/<CORE>.json mirror via _save; ProgRecords local sections and caller-bound Conductor holds are preserved.,
 # ]
 class ProgramCards:
     """One typed Card door; mirrors may fail without rolling back committed facts."""
@@ -1221,7 +1221,7 @@ class ProgramCards:
     #   id=program-cards@ProgramCards.write,
     #   slice_labels=opc-basic,opc-pane,opc-cards-reports,
     #   kind=ast,
-    #   comment=Commit Card and all accompanying Owed mutations atomically under observed CAS before one-way mirrors; metadata stamps follow Workflowy I/O, acknowledged AP identities survive late inventories, and only post-commit compatibility publication errors carry a committed witness.,
+    #   comment=Scry root (_terrain) and read kind/quick_state via _state (root-note quick_state YAML feeds replace_parts state_seen on bare Result), commit Card and Owed mutations atomically in CardsStore under observed CAS, warn on oc_seal_status.parse_root, locate card via find_card before stored card_ap, render and node.export the Workflowy Card, publish the compatibility JSON mirror via _save, and notify oc_allocator_queue.card_done on quick done (swallowing errors into warnings).,
     # ]
     async def write(self, wf, root, *, by, purpose=None, progress=None, result=None, owed=None, state=None,
                     why='revised', kind=None, report_add=None, report=None, no_report=None, seal_request=None,
