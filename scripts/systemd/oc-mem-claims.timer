@@ -1,8 +1,8 @@
 [Unit]
-Description=Manager memory claim writer every day at 07:30 EST
+Description=Manager memory claim writer: hourly check, one finished run a day from 07:30 EST
 
 [Timer]
-OnCalendar=*-*-* 12:30:00 UTC
+OnCalendar=*-*-* *:30:00 UTC
 Persistent=true
 AccuracySec=15s
 

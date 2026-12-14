@@ -364,8 +364,17 @@ installing user:
 
 - `oc-mem-ingest.timer` / `.service`: every 15 minutes, at :13, :28, :43 and :58,
   three minutes after History capture. Ingest skips a run already in progress.
-- `oc-mem-claims.timer` / `.service`: daily at 12:30 UTC (07:30 EST), starting
-  `mem claims run --no-wait`. Both timers are persistent.
+- `oc-mem-claims.timer` / `.service`: hourly at :30 UTC, running
+  `mem claims run --no-wait` for one finished run a claims day (a day starts at
+  12:30 UTC, 07:30 EST). Each firing exits at once when a run already finished
+  that day; waits while the newest run's Claude session is alive and under an
+  hour old; closes it through the host past one hour (Dan's cutoff), or finds it
+  gone, marks that run failed, tells the Manager on duty once, and starts again.
+  A refused start (the quota guard) exits 3, which the engine check tells the
+  Manager, and the next hour tries again. The default window starts at the newest
+  finished run, so a cut-off run's days are redone; its claims stay, and the new
+  run reads them in `inventory.md` instead of writing them again. Both timers are
+  persistent.
 
 `oc.sh mem timers --install` writes changed units through `sudo -n` and reloads
 systemd; it does not enable them. `--install --dry-run` prints all four rendered

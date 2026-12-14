@@ -403,6 +403,29 @@ def fake_launcher(monkeypatch, calls, *, error=None):
     monkeypatch.setattr(seats, "start_seat", launch)
 
 
+def fake_close_and_notice(monkeypatch, *, refused=False):
+    """The host's close and the engine check's role:primary sender, recorded instead of called."""
+    import oc_engine
+    import seat_turn
+
+    closes, notices = [], []
+
+    def close(sid, decider, **kwargs):
+        closes.append({"sid": sid, "decider": decider, **kwargs})
+        return {"ok": False, "code": "refused", "why": "the host said no"} if refused else {"ok": True}
+
+    monkeypatch.setattr(seat_turn, "close", close)
+    monkeypatch.setattr(oc_engine, "send", lambda text, **kwargs: notices.append({"text": text, **kwargs})
+                        or {"outcome": "pending", "message_id": "M-1"})
+    return closes, notices
+
+
+def running_run(env, *, started, session="cc-live-run", run="CW-20261202-110000"):
+    with ClaimsStore(env.cfg["claims_db_path"]) as claims_store:
+        claims_store.create_run(run, state="running", started_at_ms=int(started.timestamp() * 1000),
+                                session_id=session, summary={"until": int(started.timestamp() * 1000)})
+
+
 def test_digest_eastern_day_classes_context_abbreviation_and_fate(env):
     key = "h:claude:cc-fixture#11223344-abcd"
     said = "I confirm DR-20261202-001 and want the small fix made."
@@ -478,6 +501,7 @@ def test_run_files_first_message_agents_and_own_id(env, monkeypatch, capsys):
     assert "mem claim add --run " + data["run"] in prompt
     assert "mem claims horizon --run " + data["run"] in prompt
     assert "mem claims finish --run " + data["run"] in prompt
+    assert "a cut-off earlier run's included: never write one again" in prompt
     assert "mem search" in prompt and "mem show" in prompt and "mem verify" in prompt
     company = next(d for d in record["digests"] if d["company"])
     assert company["agent"] == "quick-haiku55-high"
@@ -578,17 +602,18 @@ def test_non_running_previous_run_skips_status_even_with_legacy_session(env, mon
             session_id="cc-aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa",
             summary={"until": int((NOW - timedelta(days=2)).timestamp() * 1000)},
         )
+        # A day back: finished before this claims day began (12:30 UTC), so the done-today check passes it.
         claims_store.create_run(
             "CW-20261202-110000", state=prior_state,
-            started_at_ms=int((NOW - timedelta(hours=1)).timestamp() * 1000),
+            started_at_ms=int((NOW - timedelta(days=1)).timestamp() * 1000),
             session_id="cc-81024e4a-5a2d-44a9-8dca-cb52283e0b2d",
-            summary={"until": int((NOW - timedelta(hours=1)).timestamp() * 1000)},
+            summary={"until": int((NOW - timedelta(days=1)).timestamp() * 1000)},
             error="Max quota guard refused" if prior_state == "failed" else None,
         )
         if prior_state in ("failed", "finished"):
             claims_store.update_run(
                 "CW-20261202-110000",
-                finished_at_ms=int((NOW - timedelta(hours=1)).timestamp() * 1000) + 2000,
+                finished_at_ms=int((NOW - timedelta(days=1)).timestamp() * 1000) + 2000,
             )
     monkeypatch.setattr(oc_claude, "status", lambda eid: pytest.fail(f"must not query status for {prior_state} {eid}"))
     calls = []
@@ -601,54 +626,133 @@ def test_non_running_previous_run_skips_status_even_with_legacy_session(env, mon
     assert len(calls) == 1
 
 
-def test_busy_previous_run_exits_zero_without_ingest_or_new_run(env, monkeypatch, capsys):
+def test_finished_today_exits_at_once_without_status_or_ingest(env, monkeypatch, capsys):
+    """The hourly timer's first question: a run finished since 12:30 UTC means nothing to do."""
     import oc_claude
 
     run_config(env)
     with ClaimsStore(env.cfg["claims_db_path"]) as claims_store:
-        claims_store.create_run(
-            "CW-20261202-110000", state="running",
-            started_at_ms=int(NOW.timestamp() * 1000), session_id="cc-busy",
-            summary={"until": int(NOW.timestamp() * 1000)})
-    monkeypatch.setattr(oc_claude, "status", lambda eid: {"busy": eid == "cc-busy"})
-    monkeypatch.setattr(claims, "_ingest", lambda *_: pytest.fail("a busy run must skip ingest"))
+        claims_store.create_run("CW-20261201-123000", state="finished",
+                                started_at_ms=int((NOW - timedelta(hours=23, minutes=30)).timestamp() * 1000),
+                                summary={"until": int((NOW - timedelta(hours=23, minutes=30)).timestamp() * 1000)})
+        claims_store.update_run("CW-20261201-123000", finished_at_ms=int(
+            (NOW - timedelta(hours=23, minutes=15)).timestamp() * 1000))
+    monkeypatch.setattr(oc_claude, "status", lambda eid: pytest.fail("a finished day asks the host nothing"))
+    monkeypatch.setattr(claims, "_ingest", lambda *_: pytest.fail("a finished day must skip ingest"))
     assert claims.cmd_claims_run(Namespace(store=env.db, since=None, no_wait=True, json=False), env.cfg) == 0
-    assert "still busy" in capsys.readouterr().out
+    assert "already finished today" in capsys.readouterr().out
     assert len(claims._previous_runs(env.cfg)) == 1
 
+    # An operator's explicit --since still runs on a finished day.
+    monkeypatch.setattr(claims, "_ingest", lambda levels: None)
+    calls = []
+    fake_launcher(monkeypatch, calls)
+    assert claims.cmd_claims_run(Namespace(store=env.db, since="1d", no_wait=True, json=True), env.cfg) == 0
+    assert len(calls) == 1
 
-def test_running_previous_run_checks_status_for_idle_and_status_error(env, monkeypatch, capsys):
+    # The next claims day (from 12:30 UTC) starts again.
+    monkeypatch.setattr(claims, "_now", lambda: NOW + timedelta(minutes=31))
+    capsys.readouterr()
+    claims_store = ClaimsStore(env.cfg["claims_db_path"])
+    claims_store.update_run(claims._previous_runs(env.cfg)[0]["run"], state="finished",
+                            finished_at_ms=int((NOW + timedelta(minutes=10)).timestamp() * 1000))
+    claims_store.close()
+    assert claims.cmd_claims_run(Namespace(store=env.db, since=None, no_wait=True, json=False), env.cfg) == 0
+    assert "already finished today" not in capsys.readouterr().out
+    assert len(calls) == 2
+
+
+def test_running_under_an_hour_exits_zero_without_ingest_or_new_run(env, monkeypatch, capsys):
     import oc_claude
+
+    run_config(env)
+    running_run(env, started=NOW - timedelta(minutes=59), session="cc-busy")
+    monkeypatch.setattr(oc_claude, "status", lambda eid: {"owner": "host", "busy": False})
+    monkeypatch.setattr(claims, "_ingest", lambda *_: pytest.fail("a working run must skip ingest"))
+    closes, notices = fake_close_and_notice(monkeypatch)
+    assert claims.cmd_claims_run(Namespace(store=env.db, since=None, no_wait=True, json=False), env.cfg) == 0
+    assert "still working, 59 minutes in" in capsys.readouterr().out
+    assert len(claims._previous_runs(env.cfg)) == 1 and not closes and not notices
+
+
+@pytest.mark.parametrize("gone", ["owner", "not_found"])
+def test_running_status_error_holds_and_gone_session_is_failed_noticed_and_redone(env, monkeypatch, capsys, gone):
+    import oc_claude
+    from claude_headless.errors import EXECUTION_NOT_FOUND
     from oc_backend import SeatError
 
     run_config(env)
-    with ClaimsStore(env.cfg["claims_db_path"]) as claims_store:
-        claims_store.create_run(
-            "CW-20261202-110000", state="running",
-            started_at_ms=int((NOW - timedelta(hours=1)).timestamp() * 1000),
-            session_id="cc-live-run",
-            summary={"until": int((NOW - timedelta(hours=1)).timestamp() * 1000)})
+    running_run(env, started=NOW - timedelta(minutes=10))
 
-    # Status error on a genuinely running run still fails closed with exit 3.
+    # A host that cannot answer is not a gone session: exit 3, nothing marked, nothing started.
     seen = []
 
     def broken_status(eid):
         seen.append(eid)
-        raise SeatError(f"no Claude session {eid} on the host")
+        raise SeatError("the Claude host did not answer")
 
     monkeypatch.setattr(oc_claude, "status", broken_status)
+    closes, notices = fake_close_and_notice(monkeypatch)
     assert claims.cmd_claims_run(Namespace(store=env.db, since=None, no_wait=True, json=False), env.cfg) == 3
     assert seen == ["cc-live-run"]
     assert "Claim-writer status failed" in capsys.readouterr().out
-    assert len(claims._previous_runs(env.cfg)) == 1
+    assert [run["state"] for run in claims._previous_runs(env.cfg)] == ["running"]
 
-    # Once that running seat is idle (busy=False), a new run starts cleanly.
-    monkeypatch.setattr(oc_claude, "status", lambda eid: {"busy": False})
+    # The host's own answer that the session is gone: failed, one notice, a new run over the same days.
+    def gone_status(eid):
+        if gone == "owner":
+            return {"owner": "gone", "busy": False}
+        raise SeatError(f"no Claude session {eid} on the host", code=EXECUTION_NOT_FOUND)
+
+    monkeypatch.setattr(oc_claude, "status", gone_status)
     calls = []
     fake_launcher(monkeypatch, calls)
     assert claims.cmd_claims_run(Namespace(store=env.db, since=None, no_wait=True, json=True), env.cfg) == 0
     runs = claims._previous_runs(env.cfg)
-    assert len(runs) == 2 and runs[0]["state"] == "running" and len(calls) == 1
+    assert [run["state"] for run in runs] == ["running", "failed"] and len(calls) == 1 and not closes
+    assert "gone without finishing" in runs[1]["error"]
+    assert runs[1]["finished_at"] == int(NOW.timestamp() * 1000)
+    assert [notice["key"] for notice in notices] == ["oc-mem-claims:CW-20261202-110000"]
+    assert runs[0]["since"] == int((NOW - timedelta(days=1)).timestamp() * 1000)
+
+
+def test_running_past_the_hour_is_closed_failed_noticed_and_its_days_redone(env, monkeypatch):
+    import oc_claude
+
+    run_config(env)
+    t_3d = int((NOW - timedelta(days=3)).timestamp() * 1000)
+    with ClaimsStore(env.cfg["claims_db_path"]) as claims_store:
+        claims_store.create_run("CW-20261129-123000", state="finished", started_at_ms=t_3d, summary={"until": t_3d})
+        claims_store.update_run("CW-20261129-123000", finished_at_ms=t_3d + 1000)
+    running_run(env, started=NOW - timedelta(minutes=61))
+    monkeypatch.setattr(oc_claude, "status", lambda eid: {"owner": "host", "busy": True})
+    closes, notices = fake_close_and_notice(monkeypatch)
+    calls = []
+    fake_launcher(monkeypatch, calls)
+    assert claims.cmd_claims_run(Namespace(store=env.db, since=None, no_wait=True, json=True), env.cfg) == 0
+    assert closes == [{"sid": "cc-live-run", "force": True,
+                       "decider": {"kind": "dan", "ref": "M-6903 claims one-hour cutoff", "attested": False}}]
+    runs = claims._previous_runs(env.cfg)
+    assert [run["state"] for run in runs] == ["running", "failed", "finished"]
+    assert runs[1]["error"] == "timed out: its session cc-live-run was closed 61 minutes after the run started"
+    assert len(notices) == 1 and notices[0]["key"] == "oc-mem-claims:CW-20261202-110000"
+    assert "CW-20261202-110000 timed out" in notices[0]["text"]
+    # The killed run's days are redone: the window anchors on the newest finished run, not the killed one.
+    assert runs[0]["since"] == t_3d and len(calls) == 1
+
+
+def test_refused_close_starts_nothing_and_marks_nothing(env, monkeypatch, capsys):
+    import oc_claude
+
+    run_config(env)
+    running_run(env, started=NOW - timedelta(hours=2))
+    monkeypatch.setattr(oc_claude, "status", lambda eid: {"owner": "host", "busy": True})
+    closes, notices = fake_close_and_notice(monkeypatch, refused=True)
+    monkeypatch.setattr(claims, "_ingest", lambda *_: pytest.fail("a refused close must start nothing"))
+    assert claims.cmd_claims_run(Namespace(store=env.db, since=None, no_wait=True, json=False), env.cfg) == 3
+    assert "close of cc-live-run refused" in capsys.readouterr().out
+    assert len(closes) == 1 and not notices
+    assert [run["state"] for run in claims._previous_runs(env.cfg)] == ["running"]
 
 
 @pytest.mark.parametrize(("previous_days", "expected_days"), [(0.2, 1), (3, 3), (10, 7)])
@@ -660,8 +764,8 @@ def test_default_window_clamps_to_one_through_seven_days(previous_days, expected
     assert claims._window("7d", previous, NOW)[0] == int((NOW - timedelta(days=7)).timestamp() * 1000)
 
 
-def test_default_window_anchors_on_newest_running_or_finished_run():
-    """Recorded-state rule: state in ('running', 'finished') anchors _window; starting/failed are skipped."""
+def test_default_window_anchors_on_newest_finished_run():
+    """Recorded-state rule: only a finished run anchors _window; starting/failed/running are covered again."""
     t_4d = int((NOW - timedelta(days=4)).timestamp() * 1000)
     t_3d = int((NOW - timedelta(days=3)).timestamp() * 1000)
     t_2d = int((NOW - timedelta(days=2)).timestamp() * 1000)
@@ -682,12 +786,12 @@ def test_default_window_anchors_on_newest_running_or_finished_run():
         NOW,
     ) == (t_3d, now_ms)
 
-    # 3. crashed running newest row is anchored on as today -> never re-covers its window.
+    # 3. an unfinished running row is skipped -> its window is covered again.
     assert claims._window(
         None,
         [{"state": "running", "until": t_2d}, {"state": "finished", "until": t_4d}],
         NOW,
-    ) == (t_2d, now_ms)
+    ) == (t_4d, now_ms)
 
     # 4. finished newest row is anchored on.
     assert claims._window(
@@ -709,14 +813,14 @@ def test_default_window_anchors_on_newest_running_or_finished_run():
     [
         ("failed", 3),    # skips failed -> anchors on older finished (3d ago)
         ("starting", 3),  # skips starting -> anchors on older finished (3d ago)
-        ("running", 2),   # crashed running (idle) -> anchors on running (2d ago)
+        ("running", 3),   # a gone running run is failed -> its days are redone from the older finished
         ("finished", 2),  # finished newest -> anchors on finished (2d ago)
     ],
 )
-def test_cmd_claims_run_default_window_uses_running_or_finished_anchor(
+def test_cmd_claims_run_default_window_uses_finished_anchor(
     env, monkeypatch, newest_state, expected_days_back,
 ):
-    """End-to-end check on cmd_claims_run: state in ('running', 'finished') anchors default window."""
+    """End-to-end check on cmd_claims_run: only a finished run anchors the default window."""
     import oc_claude
 
     run_config(env)
@@ -739,8 +843,9 @@ def test_cmd_claims_run_default_window_uses_running_or_finished_anchor(
         if newest_state in ("failed", "finished"):
             claims_store.update_run("CW-20261130-132539", finished_at_ms=t_2d + 1000)
 
+    fake_close_and_notice(monkeypatch)
     if newest_state == "running":
-        monkeypatch.setattr(oc_claude, "status", lambda eid: {"busy": False})
+        monkeypatch.setattr(oc_claude, "status", lambda eid: {"owner": "gone", "busy": False})
     else:
         monkeypatch.setattr(oc_claude, "status", lambda eid: pytest.fail(f"must not query status for {newest_state}"))
     calls = []

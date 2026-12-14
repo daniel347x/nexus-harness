@@ -606,11 +606,15 @@ def _previous_runs(cfg) -> list[dict]:
         return claims.list_runs()
 
 
-_WINDOW_ANCHOR_STATES = frozenset({"running", "finished"})
+# A claims day starts at the old daily fire, 12:30 UTC (07:30 EST); the hourly timer fires at :30.
+_DAY_STARTS = day_time(12, 30)
+# Dan's one-hour cutoff on a claim-writer session (M-6903); the longest healthy run took 31 minutes.
+_CUTOFF = timedelta(hours=1)
 
 
 def _window(since, previous, now) -> tuple[int, int]:
-    """Compute [since, until]; default anchors on the newest run with state running or finished."""
+    """Compute [since, until]; default anchors on the newest finished run only, so the days of a
+    failed, timed-out or merely started run are covered again by the next run."""
     if since is not None:
         match = re.fullmatch(r"([1-7])d", since)
         if not match:
@@ -618,7 +622,7 @@ def _window(since, previous, now) -> tuple[int, int]:
         start = now - timedelta(days=int(match.group(1)))
     else:
         runs = [previous] if isinstance(previous, dict) else (previous or ())
-        anchor = next((run for run in runs if run.get("state") in _WINDOW_ANCHOR_STATES), None)
+        anchor = next((run for run in runs if run.get("state") == "finished"), None)
         prior = _instant(anchor["until"]) if anchor else now - timedelta(days=1)
         start = max(now - timedelta(days=7), min(prior, now - timedelta(days=1)))
     return _milliseconds(start), _milliseconds(now)
@@ -639,6 +643,7 @@ def _first_message(data, folder: Path, cfg, execution_id: str) -> str:
         f"Extraction helper: {helper}. Company helper: {company}.",
         f"Working-pages node for helper sockets: {working}.",
         "", "Read inventory.md and l2-leads.md, and horizon.md if present, in this run folder.",
+        "inventory.md holds every claim already written, a cut-off earlier run's included: never write one again.",
         "Digests (each paragraph ref is its turn's doc key followed by ¶ and its printed paragraph number):",
     ]
     for digest in data["digests"]:
@@ -694,20 +699,60 @@ def _summary(data) -> str:
 
 def _start_run(args, cfg):
     import oc_claude
+    from claude_headless.errors import EXECUTION_NOT_FOUND
     from oc_backend import SeatError
 
     previous = _previous_runs(cfg)
-    if previous and previous[0].get("state") == "running" and previous[0].get("session"):
-        try:
-            busy = oc_claude.status(previous[0]["session"])["busy"]
-        except SeatError as error:
-            _emit(args, {"error": str(error)}, f"Claim-writer status failed: {error}")
-            return 3, None
-        if busy:
-            _emit(args, {"skipped": True, "run": previous[0]["run"], "session": previous[0]["session"]},
-                  f"Claim writer {previous[0]['session']} is still busy; no new run started.")
-            return 0, None
     now = _now()
+    day_start = datetime.combine(now.date(), _DAY_STARTS, timezone.utc)
+    if day_start > now:
+        day_start -= timedelta(days=1)
+    # The hourly timer's first question: did a run already finish this claims day? (An explicit --since
+    # is an operator's backfill and always runs.)
+    if getattr(args, "since", None) is None and any(
+            run.get("state") == "finished" and run.get("finished_at") and _instant(run["finished_at"]) >= day_start
+            for run in previous):
+        _emit(args, {"skipped": True, "reason": "finished today"},
+              "A claim-writer run already finished today; no new run started.")
+        return 0, None
+    if previous and previous[0].get("state") == "running" and previous[0].get("session"):
+        run, session = previous[0]["run"], previous[0]["session"]
+        try:   # the Claude host's own record: its owner is gone, or it has no such session at all
+            alive = oc_claude.status(session)["owner"] != "gone"
+        except SeatError as error:
+            if error.code != EXECUTION_NOT_FOUND:
+                _emit(args, {"error": str(error)}, f"Claim-writer status failed: {error}")
+                return 3, None
+            alive = False
+        age = now - _instant(previous[0]["started_at"])
+        minutes = int(age.total_seconds() // 60)
+        if alive and age < _CUTOFF:
+            _emit(args, {"skipped": True, "run": run, "session": session},
+                  f"Claim writer {session} ({run}) is still working, {minutes} minutes in; no new run started.")
+            return 0, None
+        if alive:
+            import seat_turn
+            from engine.meta.holds import decider
+            closed = seat_turn.close(session, decider("dan", "M-6903 claims one-hour cutoff"), force=True)
+            if not closed["ok"]:
+                _emit(args, {"error": closed}, f"Claim-writer close of {session} refused: "
+                      f"{closed.get('code')}: {closed.get('why')}; no new run started.")
+                return 3, None
+            why = f"timed out: its session {session} was closed {minutes} minutes after the run started"
+        else:
+            why = f"its session {session} is gone without finishing"
+        with _claims_store(cfg) as claims:
+            claims.update_run(run, state="failed", finished_at_ms=_milliseconds(now), error=why)
+        try:   # one notice to the Manager on duty, through the engine check's own role:primary Mail
+            import oc_engine
+            sent = oc_engine.send(
+                f"Memory claims: run {run} {why}. The hourly claims job marked it failed and starts a new run "
+                "now over the same days; claims it wrote stay, and the new run reads them in inventory.md "
+                "instead of writing them again. Look: journalctl -u oc-mem-claims -n 50 --no-pager",
+                key=f"oc-mem-claims:{run}")
+            print(f"notice {sent.get('outcome')} · {sent.get('message_id') or sent.get('detail')}", file=sys.stderr)
+        except Exception as error:  # noqa: BLE001 — a lost notice never holds the claims back
+            print(f"notice failed: {error}", file=sys.stderr)
     since, until = _window(getattr(args, "since", None), previous, now)
     root = Path(cfg["state_dir"]).expanduser() / "claims/runs"
     claims = _claims_store(cfg)
@@ -785,10 +830,10 @@ def _start_run(args, cfg):
 #   id=memory-claims@cmd_claims_run,
 #   slice_labels=opc-memory,opc-addressing,
 #   kind=ast,
-#   comment=Any caller may start one unattended claim-writer run after ingesting levels one and two; checks previous-run session busyness only when the newest run is state running with a recorded session, anchors the default window on the newest run with state running or finished (skipping starting/failed), allocates the CW id and creates the durable run row in claims.sqlite3 before launching the explicitly configured frontier seat, records session_id only after seats.start_seat returns, builds Eastern-day DigestBundles and helper prompts from that store, and reports SeatError as exit three without retry.,
+#   comment=The hourly oc-mem-claims timer's entry (any caller may run it): under claims/run.lock it exits 0 at once when a run already finished this claims day (from 12:30 UTC; an explicit --since always runs); when the newest run is running it asks the Claude host whether that session is alive, waits while under an hour, closes it through seat_turn.close past the one-hour cutoff, marks a closed or gone run failed with one role:primary notice through oc_engine.send, then starts. The default window anchors on the newest finished run only, so a cut-off run's days are redone. Ingests levels one and two, creates the run row before launching the configured frontier seat, records session_id only after seats.start_seat returns, and reports a refused start (SeatError) as exit three, which the engine check tells the Manager.,
 # ]
 def cmd_claims_run(args, cfg) -> int:
-    """One run at a time; no caller restriction and no vector prerequisite."""
+    """One run at a time, and one finished run a claims day; no caller restriction and no vector prerequisite."""
     import oc_claude
 
     folder = Path(cfg["state_dir"]).expanduser() / "claims"

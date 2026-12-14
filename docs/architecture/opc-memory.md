@@ -196,8 +196,12 @@ D-2 retires its Git ruling and receipt paths; D-3 retains the detached ingest an
 - `oc-mem-ingest.timer`: every 15 minutes at :13, :28, :43, :58 (`TimeoutStartSec=840`, idle I/O). Levels 1 to 6,
   App notes, then immediate L1 and L2 vectors and hourly L3 to L6 vectors. After publication, the
   L5 leg returns exit 75 until the protocol flip; no fallback source is used.
-- `oc-mem-claims.timer`: daily at 12:30 UTC, `mem claims run --no-wait` under `claims/run.lock`; its seat writes claims
-  through `MemoryWriter.submit` + `complete`.
+- `oc-mem-claims.timer`: hourly at :30 UTC, `mem claims run --no-wait` under `claims/run.lock`: one finished run a
+  claims day (from 12:30 UTC). A firing exits at once when one finished that day; a running run whose Claude session
+  the host reports alive waits under an hour and past it is closed through `seat_turn.close` (Dan's one-hour cutoff);
+  a closed or gone run is marked `failed` with one `role:primary` notice (`oc_engine.send`), then a new run starts.
+  The default window anchors on the newest `finished` run only. Its seat writes claims through
+  `MemoryWriter.submit` + `complete`.
 
 ## Where it is fragile today
 
