@@ -19,7 +19,7 @@ def _canon_ap(raw) -> str | None:
 #   id=engine-meta@read_active_session_references,
 #   slice_labels=opc-room-api,opc-history,
 #   kind=ast,
-#   comment=Read the required-table witness and complete active session union on the caller's one snapshot. Meta owns all static pre-P7 SQL and canonical socket joins; missing tables return no partial union and unreadable tables propagate to Room's unknown_coverage envelope.,
+#   comment=Read the required-table witness and complete active session union on the caller's one snapshot. Meta owns all static SQL and canonical socket joins over prog_conductor_items, meta_legs, meta_sessions and seats_tenures; missing tables return no partial union and unreadable tables propagate to Room's unknown_coverage envelope.,
 # ]
 def read_active_session_references(snapshot) -> tuple[list[str], dict]:
     """Return missing tables and reference data without opening another snapshot or writing the store."""

@@ -517,6 +517,12 @@ def _migrate_archive(con, path):
     con.execute('PRAGMA foreign_keys=ON')
 
 
+# @beacon[
+#   id=opc-history@open_archive,
+#   slice_labels=opc-history,opc-stores,
+#   kind=ast,
+#   comment=Sole opener for archive.sqlite3 (WAL, synchronous=FULL, schema v3 / V4): writer open creates DDL and runs metadata-only v2-to-v3 migration (_migrate_archive); readonly=True returns None if absent, enables 256 MiB mmap, and raises ArchiveMigrationRequired when schema_version < 3.,
+# ]
 def open_archive(path, *, readonly=False):
     """Open/migrate the writer schema, or read an existing archive without migration (absent = None).
 
@@ -1075,7 +1081,7 @@ def _row_id(row):
 #   id=opc-history@RememberedHostRows,
 #   slice_labels=opc-history,
 #   kind=ast,
-#   comment=History's own remembered copy of every host session (tombstones included) cut to the keys the trim rules read (trim_record), with the store's token and the card version it is current through, in a derived, droppable file beside the archive. read asks the host's changes question from that version (never wait), folds the changed rows in with one compare-and-set write and answers every row: the set a whole-inventory list(all=True) gave, at the cost of what changed. Another store token or none, a version below the remembered one, a changed key list, or the old host's way (K0's fallback: version None, a full resync) starts again from the beginning; two stores' versions never mix.,
+#   comment=History's derived droppable SQLite cache (host-rows.sqlite3) of every Claude host session (tombstones included) cut to trim_record keys, tagged with store token and card version. read() asks the host changes feed from that version (never wait), folds updates via CAS and returns all rows; a store token/version/shape change or legacy host version-None fallback resets from scratch.,
 # ]
 class RememberedHostRows:
     """History's remembered host rows: every session's trim row (trim_record), current through one store's version.
@@ -1525,7 +1531,7 @@ class Telemetry:
 #   id=opc-history@compact_facts,
 #   slice_labels=opc-history,
 #   kind=ast,
-#   comment=The compact copy's telemetry rows for one session, through the ledger's own reader (usage_db_turns): the launch stamp, every turn with its send kind, sender, leg and absorption, and every tool call with its whole input, clocks, background run and completion notice, tt0.4 class, what a wait waits on, edited paths and exit, in epoch ms. None when unreadable: the body is archived regardless and trimming never waits on it.,
+#   comment=Build optional compact telemetry rows for one session via usage_db_turns (opening host.sqlite3 directly read-only via host_receipts for Claude): launch stamp, turns, tool inputs/clocks/classes/paths/exit in epoch ms. Catches all Exception and returns None when unreadable so the body archives regardless and trimming never waits on it.,
 # ]
 def compact_facts(backend, key, *, path=None, record=None, info=None, messages=None, sources=None):
     """History's compact copy of one session's telemetry (the ledger's turns and tool_calls), or None."""
@@ -1701,7 +1707,7 @@ def backfill_turns(con, *, batch=50, max_seconds=None, rewrite_bodies=False, exp
 #   id=opc-history@programs_for_opencode,
 #   slice_labels=opc-history,opc-engine,
 #   kind=ast,
-#   comment=Which program each session of one OpenCode read belongs to, for History's archive attribution, its seal census (source_programs) and its trim plan (spec VXED27 §5 M8): Meta's one ownership ladder (engine.meta.rules.RunningOwners: launch stamp, parent links, title flagged) judged over the whole read, never a rule of History's own; a six-character core or None, with the ladder's problem when it could not settle the owner (unclear: the trim holds it, never judges it as of no program). opencode_row stays only for the display fields History stores (kind, socket, Manager session, folder, the Manager flag). Sessions no longer live keep the program History archived them under (Meta's History adapter).,
+#   comment=Resolve program ownership for each session of one OpenCode read for History archive attribution, seal census (source_programs) and trim planning: delegates to engine.meta.rules.RunningOwners (launch stamp, parent links, title flagged) over the whole read, returning a six-character core or None plus any unclear problem (trim holds unclear owners instead of treating them as freestanding). opencode_row provides display fields only.,
 # ]
 def programs_for_opencode(by_id):
     """``{sid: (core, row, unclear)}`` for every session of one OpenCode read (``by_id``, the whole list: the ladder
@@ -2439,6 +2445,12 @@ def backfill_seals(con, *, programs=None, sources=None, workflowy_factory=None, 
     return report
 
 
+# @beacon[
+#   id=opc-history@refresh_seals,
+#   slice_labels=opc-history,
+#   kind=ast,
+#   comment=Copy current oc_seal_ledger.read() (sealed_at, seal) into archive.sqlite3.units program rows inside BEGIN IMMEDIATE, advancing archived_at for export without rewriting session rows.,
+# ]
 def refresh_seals(con):
     """Ledger-only unit metadata changes are export changes, never session rewrites."""
     ledger, changed = oc_seal_ledger.read(), []
@@ -2581,6 +2593,12 @@ def history_session_locks(settings, keys, verb, *, wait_seconds=0):
         yield
 
 
+# @beacon[
+#   id=opc-history@tripwire_halt,
+#   slice_labels=opc-history,opc-trim,
+#   kind=ast,
+#   comment=Return oc_tripwire.halt_in_force() for daily sweep and history_host_prune; catches every Exception and returns None (fail-open).,
+# ]
 def tripwire_halt() -> str | None:
     """The sentinel tripwire's halt reason while one stands (oc_tripwire.halt_in_force), else None; never raises."""
     try:
@@ -2594,7 +2612,7 @@ def tripwire_halt() -> str | None:
 #   id=opc-history@sweep,
 #   slice_labels=opc-history,
 #   kind=ast,
-#   comment=Hold the maintenance lock through archive, export and shared trimming. The first Keep plan is a deterministic Mail obligation reconciled through Room; in-flight delivery is healthy pending, never a false trim failure. Persist its id/attempt and delivery-only timestamp inside the existing final history transaction with the sweep counts and atomic status.,
+#   comment=Daily maintenance under history-maintenance.lock: initializes keep_rule_since, unlinks stale original .tmp files (>24 h), archives conversations via Selection(idle=sweep_idle_hours, default 24 h), runs finish_archive_run (backfill_seals, refresh_seals, export_archive), then when trim_enabled and tripwire_halt() (fail-open) is clear runs history_trim.run(automatic=True) and one-time _send_keep_plan via Mail. Commits sweep/trim/keep-plan meta keys and atomically writes trim-status.json.,
 # ]
 def sweep(con, settings=None, *, sources=None, telemetry=None, workflowy_factory=None, host=None, pins=None):
     """Archive/publish, then trim by Keep on the daily timer, independently of the App.
@@ -2682,6 +2700,12 @@ def _trim_counts(trim):
             'failed': len(trim.get('failures', []))}
 
 
+# @beacon[
+#   id=opc-history@_write_trim_status,
+#   slice_labels=opc-history,opc-trim,
+#   kind=ast,
+#   comment=Atomically replace private trim-status.json beside archive.sqlite3 at sweep completion, error or tripwire skip as the census health receipt.,
+# ]
 def _write_trim_status(con, settings, result=None, *, error=None):
     """The census's one S1 record, in UTC, by same-folder temporary file and rename."""
     result = result or {}
@@ -2720,6 +2744,12 @@ def _write_trim_status(con, settings, result=None, *, error=None):
             os.unlink(temp)
 
 
+# @beacon[
+#   id=opc-history@_send_keep_plan,
+#   slice_labels=opc-history,opc-trim,
+#   kind=ast,
+#   comment=Reconcile the one-time Keep-plan transition Mail obligation (history:keep-plan:<seq>) through Room.mail_get and oc_steer.run_manager, advancing attempt_seq on withdrawn/returned mail so sweep commits keep_rule_card_* meta keys.,
+# ]
 def _send_keep_plan(plan, *, delivery: dict) -> str:
     """Reconcile one deterministic Keep-plan Mail obligation as delivered, pending or failed, without native probes.
 
@@ -2896,7 +2926,7 @@ CAPTURE_STALE_MINUTES = 45        # status: three missed 15-minute captures (the
 #   id=opc-history@capture,
 #   slice_labels=opc-history,
 #   kind=ast,
-#   comment=The 15-minute capture under independent admission: archive every changed conversation, open ones included, while maintenance runs. A publication-locked key alone is deferred without waiting; its next capture retries. No seals/exports/trim or last_sweep_at. Torn final lines skip once then fail if unchanged or torn an hour; confirmed owner deletions are gone, source failures fail. Persist capture metadata and bounded deferred counts.,
+#   comment=15-minute capture under history_capture_lock: archives all changed conversations (Selection() with no idle cutoff, open ones included) without seals/exports/trim or last_sweep_at; busy per-session keys defer without waiting. Converts OpenCode HTTP 404 and missing Claude transcript paths to gone, skips IncompleteTranscript torn final lines once and fails only if (ino, size, mtime_ns) is unchanged or elapsed >= 1 h (CAPTURE_TORN_LIMIT_MS), and persists capture_incomplete, last_capture_at and last_capture in meta.,
 # ]
 def capture(con, settings=None, *, sources=None, telemetry=None):
     """Copy changed conversations beside maintenance; the caller holds capture admission."""
@@ -3158,7 +3188,7 @@ class ExportIndex:
 #   id=opc-history@valid_turns,
 #   slice_labels=opc-history,
 #   kind=ast,
-#   comment=The exact §3.4 body shape, V1 to V4 alike (not a second reducer): dense ordered turns and tool stubs; V2 adds an optional native `id` right after a turn's text and after a stub's child; V3 adds the user origins queued steer relay synthetic and an optional last key `end` (an OpenCode turn's end-of-turn outcome); V4 adds each turn's optional `author_kind` (a closed TURN_AUTHOR_KINDS value) and offset-addressed `segments` that stay ordered and inside the turn's text without duplicating it. Used by verified (trim rule R7), rebuild and backfill, so an older body is never body-corrupt and V1-V3 bodies stay valid.,
+#   comment=Canonical V1-V4 reduced-body validator (not a second reducer): dense ordered turns and tool stubs; V2 adds optional native id on turns/stubs; V3 adds user origins queued/steer/relay/synthetic and optional trailing end outcome; V4 adds optional closed author_kind and ordered in-bounds offset segments. Used by verified, rebuild and backfill so V1-V3 bodies stay valid.,
 # ]
 def valid_turns(turns):
     """The §3.4 shape of V1-V4 bodies, not a second reducer: dense ordered turns and tool entries (V2: optional ids;
@@ -3277,9 +3307,9 @@ def conversation_rows(con, *, sid=None, prefix=False):
 
 # @beacon[
 #   id=opc-history@verified,
-#   slice_labels=opc-history,
+#   slice_labels=opc-history,opc-trim,
 #   kind=ast,
-#   comment=The ONE trim gate: stored_turns preserves V1 row/body/version/codec/hash/shape/count checks, then parse completeness, the freshly recomputed WHOLE live witness and current-grain backup witness/hash; fixed reasons and results remain unchanged.,
+#   comment=The ONE trim gate: validates stored row/body/version/codec/hash/shape/count (stored_turns) and unparsable_lines == 0, recomputes the live witness (mapping FileNotFoundError and OpenCode HTTP 404 to source-gone, and swallowing any other live_witness exception to witness-changed), and when require_export=True (default; False in history_host_prune) checks ExportIndex witness and body_sha256.,
 # ]
 def verified(key, *, con=None, settings=None, sources=None, exports=None, require_export=True):
     """The §3.9 (ok, reason) gate: validate the whole body and recompute the whole live witness."""
@@ -3624,7 +3654,7 @@ class OriginalUnusable(ValueError):
 
 # @beacon[
 #   id=opc-history@read_original,
-#   slice_labels=opc-history,
+#   slice_labels=opc-history,opc-trim,
 #   kind=ast,
 #   comment=Read a full original without extracting: unique regular members, exact manifest sizes and hashes, runtime paths and restore fields. Neon admits format 2 (agy-meta.json) and still reads frozen format-1 archives; every other backend is format 1. Native-only and aside originals retain their recorded own-file paths and derived index snapshot. Claude requires its prompt only when a run folder was archived. Damaged and missing remain distinct answers.,
 # ]
@@ -3992,6 +4022,12 @@ def seed_missing(settings):
     return result
 
 
+# @beacon[
+#   id=opc-history@status,
+#   slice_labels=opc-history,
+#   kind=ast,
+#   comment=Read-only status summary from archive.sqlite3 counts/sizes/meta keys plus monthly export jsonl.gz and full-originals period tar.gz globs, with no live source reads.,
+# ]
 def status(settings):
     con = open_archive(settings.archive_path, readonly=True)
     try:
@@ -4028,7 +4064,7 @@ def status(settings):
 #   id=opc-history@junk,
 #   slice_labels=opc-history,
 #   kind=ast,
-#   comment=oc.sh history junk feature-detects the host forget verb, starts exact empty-sid row cleanup and prints the six health progress fields until complete or interrupted; its capability read and admission wait out a host restart (§10.3) while progress stays fast; an older host gets one Manager-restart line, never a restart or a fallback deletion.,
+#   comment=oc.sh history junk feature-detects Host.forget, starts exact empty-sid row cleanup (waiting out a host restart during capability read and admission), and polls Host.health['forget'] every 0.5 s until complete/failed or interrupted; an older host gets a Manager-restart message with no fallback deletion.,
 # ]
 def junk():
     """Monitor host-owned cleanup; interruption stops this reader, never the job. Starting it is an explicit control
@@ -4120,7 +4156,7 @@ def parser():
 #   id=opc-history@main,
 #   slice_labels=opc-history,
 #   kind=ast,
-#   comment=History CLI dispatch keeps capture and archive commands here and routes prune, the key/now door and restore through history_trim's four-function interface. Install-capture needs no archive; writers seed from backup images. Capture stays independently admitted and the sweep publishes daily trim health with full-result exit truth.,
+#   comment=History CLI dispatch: handles capture (invoking history_host_prune.run_after_capture after lock release when trim_enabled; HistoryBusy exits 0), sweep (exits 1 on tripwire_halt or HistoryBusy), host-prune, archive, verify, export, rebuild, status, migrate, backfill-turns, facts, seals, junk and install-capture, and routes prune (--key/--now) and restore through history_trim.,
 # ]
 def main(argv=None):
     """Dispatch App-independent capture and daily maintenance, with Keep and trim status."""

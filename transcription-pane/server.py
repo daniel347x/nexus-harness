@@ -4316,7 +4316,7 @@ class Handler(BaseHTTPRequestHandler):
     #   id=opc-pane@Handler._bookmarks_route,
     #   slice_labels=opc-pane,opc-history,
     #   kind=ast,
-    #   comment=GET/POST /api/bookmarks behind the shared /m origin guard: Bookmarks alone reads or toggles program:CORE find-again marks in program-bookmarks.json. Exact showcase-shaped schema; no liveness pruning and no star Cards universe or trim effects.,
+    #   comment=GET/POST /api/bookmarks behind the shared /m origin guard: Bookmarks alone reads or toggles program:CORE find-again marks in mark_marks(kind='bookmark') via MarkStore and AppRoomHub RAM projection. Exact showcase-shaped schema; no liveness pruning and no star Cards universe or trim effects.,
     # ]
     def _bookmarks_route(self, query):
         """Shared live/History 🔖 marks; all persistence belongs to Bookmarks."""
@@ -4356,7 +4356,7 @@ class Handler(BaseHTTPRequestHandler):
     #   id=opc-pane@Handler._session_notes_route,
     #   slice_labels=opc-pane,opc-history,
     #   kind=ast,
-    #   comment=The guarded session-notes alias accepts C8 field-only and legacy note bodies through SessionNotes.save_note with its locked compatible envelope; GET key and versions=1 reads exact versions on demand. Empty notes clear only the session note and no star Cards universe or trim state changes.,
+    #   comment=Guarded session-notes alias accepting structured field-only and legacy note bodies through SessionNotes.save_note with its compatible envelope; GET key and versions=1 reads exact versions on demand. Empty notes clear only the session note with no star, Cards, universe or trim effects.,
     # ]
     def _session_notes_route(self, query):
         """Shared live/History session notes; all persistence belongs to SessionNotes."""
@@ -6021,7 +6021,7 @@ class Handler(BaseHTTPRequestHandler):
     #   id=opc-pane@Handler._history_route,
     #   slice_labels=opc-pane,opc-history,
     #   kind=ast,
-    #   comment=GET /api/history/ routes (📦 History) behind the /m origin guard (_claude_origin), GET only (405), answered by HistoryArchive.route, which opens the archive read-only on the first such request, and encoded by encode_answer (stored telemetry spliced in undecoded); a queued departed viewer is skipped before the archive open. Errors keep §3.8's statuses (400 bad-request, 404 missing, 409 stale-epoch, 413 response-limit, 503 unavailable).,
+    #   comment=GET /api/history/ routes behind the /m origin guard (_claude_origin), GET only (405), answered by HistoryArchive.route (opening archive.sqlite3 read-only on first request) and encoded by encode_answer (stored telemetry spliced undecoded); queued departed viewers are skipped before open. Preserves fixed HTTP error statuses (400 bad-request, 404 missing, 409 stale-epoch, 413 response-limit, 503 unavailable).,
     # ]
     def _history_route(self, path, query):
         try:

@@ -21,7 +21,7 @@ NOTE_LIMIT = note_saves.NOTE_LIMIT
 #   id=opc-pane@SessionNotes,
 #   slice_labels=opc-pane,opc-history,
 #   kind=ast,
-#   comment=Independent session notes held in the engine store as mark_notes(subject_kind='session') with their C8 versions in mark_history: first pinned_at stays, noted moves only with the text, an empty note leaves no entry. Reads and the revisioned snapshot answer from the AppRoomHub's frozen RAM snapshot, saves write through MarkStore and wake the Hub, and no Library notes file or recovery folder is touched.,
+#   comment=Independent session notes held in the engine store as mark_notes(subject_kind='session') with versioned history in mark_history: first pinned_at stays, noted moves only with the text, an empty note leaves no entry. Reads and the revisioned snapshot answer from the AppRoomHub's frozen RAM snapshot, saves write through MarkStore and wake the Hub, and no Library notes file or recovery folder is touched.,
 # ]
 class SessionNotes:
     """{schemaVersion: 1, notes: {session:KEY: {pinned_at, note, noted}}}; no note, no entry."""

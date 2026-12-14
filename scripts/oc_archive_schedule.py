@@ -124,7 +124,7 @@ def _legacy_delivery(path, key, doc):
 #   id=oc-archive-schedule@write_notice,
 #   slice_labels=opc-archive,opc-history,
 #   kind=ast,
-#   comment=The one writer of a retained archive notice: stamps schema archive-notice/1, freezes the semantic Mail key over the notice's immutable fields, keeps an idempotent same-content rerun's delivery verbatim (absorbing pre-W7 .admitted/.seen/.dispatched), starts a fresh pending delivery for new content, and retires the legacy sidecars under the permanent notices lock.,
+#   comment=The one writer of a retained archive notice: stamps schema archive-notice/1, freezes the semantic Mail key over the notice's immutable fields, keeps an idempotent same-content rerun's delivery verbatim (absorbing legacy .admitted/.seen/.dispatched sidecars), starts a fresh pending delivery for new content, and retires the legacy sidecars under the permanent notices lock.,
 # ]
 def write_notice(path, payload):
     """Write or refresh one notice and its delivery key under the permanent directory lock."""
@@ -305,7 +305,7 @@ def notice_path(folder, day):
 #   id=oc-archive-schedule@show_repair,
 #   slice_labels=opc-basic,opc-history,
 #   kind=ast,
-#   comment=oc.sh archive_schedule --repair HANDLE: a held program's repair text (what is wrong, where, the concrete repair, the read-only check), from the newest receipt that planned it, for the Manager, who fixes it under Dan's standing ruling G5MLJR. Exit 1 when no receipt holds the program.,
+#   comment=oc.sh archive_schedule --repair HANDLE: print a held program's repair text (what is wrong, where, the concrete repair and read-only check) from the newest receipt that planned it for the Manager repair workflow; exit 1 when no receipt holds the program.,
 # ]
 def show_repair(folder, handle):
     """Print the repair for `handle` from the newest receipt (apply or dry run) that planned it."""

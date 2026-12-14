@@ -51,6 +51,12 @@ def _trim_descendants(rows, key):
     return order
 
 
+# @beacon[
+#   id=history-trim@_trim_program_notes,
+#   slice_labels=opc-history,opc-trim,
+#   kind=ast,
+#   comment=Read each old-enough sealed program's Workflowy root and seal note for R2/R6 trimming: matches #oc-persist by title regex (PERSIST_RE), parses raw program_interface and program_seal YAML (state == 'sealed'), and records per-core errors on unreadable notes.,
+# ]
 def _trim_program_notes(cores, ledger, workflowy_factory):
     """R2/R6 evidence: one root read and one seal-note read per old-enough core."""
     from oc_common import Workflowy, extract_yaml_block, program_short_name
@@ -186,7 +192,7 @@ NEON_ORIGINAL_META = 'agy-meta.json'
 
 # @beacon[
 #   id=opc-history@_TrimAdapter,
-#   slice_labels=opc-history,opc-stores,
+#   slice_labels=opc-history,opc-stores,opc-trim,
 #   kind=ast,
 #   comment=Private runtime mechanism interface for one shared policy: normalized inventory, liveness, closure and first-launch evidence, metadata and size estimates, capability checks, full original members and their manifest format version, forget, completion observation and restore. Runtime-specific inventory and removal stay behind the adapter; no members or unused witness method remains.,
 # ]
@@ -461,7 +467,7 @@ class ClaudeTrim(_TrimAdapter):
 #   id=history-trim@OpenCodeTrim,
 #   slice_labels=opc-history,opc-stores,opc-trim,
 #   kind=ast,
-#   comment=OpenCode mechanism for the shared trim: native inventory and activity, recursive removal geometry, full session and message originals, final update-time re-read before native DELETE, and parent-first native import with comparison. It owns no separate retention policy.,
+#   comment=OpenCode mechanism for the shared trim: native inventory and activity (absent status treated as idle), recursive removal geometry, full session and message originals, _moved_since_verified time.updated re-read (narrows but cannot close the write race and swallows read exceptions before unconditional HTTP DELETE), and parent-first native import with settled-message comparison. Owns no separate retention policy.,
 # ]
 class OpenCodeTrim(_TrimAdapter):
     backend = 'opencode'
@@ -683,7 +689,7 @@ class OpenCodeTrim(_TrimAdapter):
 #   id=history-trim@NeonTrim,
 #   slice_labels=opc-history,opc-stores,opc-trim,
 #   kind=ast,
-#   comment=Neon mechanism for the shared trim: stored indexed inventory, closed-with-proof cards and first-launch evidence, the advertised forget capabilities, format-2 originals holding the on-disk run folder, native files, a committed native-index snapshot and agy-meta.json, a native witness once forget_native is advertised, fork-parent holds, host completion observation, file-only execution restores and native restore-id ordering. The unnamed and aside sweep asks the host to remove bytes; History never deletes native files or writes index rows.,
+#   comment=Neon mechanism for the shared trim: stored neon_inventory cards, closed-with-proof checks, format-2 originals (run folder, native files, RO SQLite native-index.json and agy-meta.json; no export_original), Host.forget -> Host.forget_neon (removes host DB rows and run folder only, leaving ~/.gemini/antigravity-cli untouched), and files-only execution restore (_restore_antigravity returning [] without host reinstatement). Native-only removal/restore (forget_native, restore_native, native witness) and claude_headless.agy_native_vocab are unimplemented/absent and inert.,
 # ]
 class NeonTrim(_TrimAdapter):
     backend = 'antigravity'
@@ -896,7 +902,7 @@ class NeonTrim(_TrimAdapter):
     #   id=history-trim@NeonTrim.unnamed,
     #   slice_labels=opc-history,opc-stores,opc-trim,
     #   kind=ast,
-    #   comment=Archive and request native removal through the host only after forget_native is advertised: up to 500 selected directory names, 20 quiet unnamed conversations, 50 forgotten leftovers and 50 aside ids. Save the directory cursor and pending observations in History meta; every original is read back and every aside publication takes a free name.,
+    #   comment=Gated on 'forget_native' in host health.antigravity_operations and imports missing claude_headless.agy_native_vocab, so inert today (returns empty counts immediately). When active, scans up to 500 directory names, 30-day quiet files, orphan/aside lists (comparing /proc/sys/kernel/random/boot_id), writes native originals and persists neon_unnamed_cursor and neon_native_pending in archive meta.,
     # ]
     def unnamed(self, con, settings):
         result = {'examined': 0, 'unnamed': [], 'leftovers': [], 'aside': [], 'observed': [], 'failures': []}
@@ -1222,6 +1228,12 @@ class NeonTrim(_TrimAdapter):
         return host.call('antigravity', operation='state', execution_id=eid, wait=wait)
 
 
+    # @beacon[
+    #   id=history-trim@NeonTrim._restore_antigravity,
+    #   slice_labels=opc-history,opc-trim,
+    #   kind=ast,
+    #   comment=Restore a Neon execution original's run/ and native/ files on disk by no-replace links after confirming card is not forget-pending, skipping metadata/index/legacy members. Never reinstates host rows (Host.reinstate_neon is removed), reports readable not resumable, and returns [] so restore() does not clear pruned_at or set restored_at.,
+    # ]
     @staticmethod
     def _restore_antigravity(original, sources, host, item):
         """Restore a Neon execution original's run-folder and native files without replacement; host rows are never reinstated."""
@@ -1347,7 +1359,7 @@ def _trim_adapters(**context):
 #   id=history-trim@_write_originals,
 #   slice_labels=opc-history,opc-trim,
 #   kind=ast,
-#   comment=Ask the adapter for every member of an action's removal closure, publish each full original and read it back by exact hashes before any forget request. Neon includes its on-disk run folder, native files, annotations, native index snapshot and agy-meta.json; the same archive remains the witness for the adapter's effect-time call.,
+#   comment=Ask the adapter for every member of an action's removal closure, publish each full original tar.gz and read it back by exact SHA-256 hashes before any forget request. Neon writes format-2 archives (run/, native/, RO SQLite native-index.json and agy-meta.json; no export_original call); the published archive remains the witness for effect-time calls.,
 # ]
 def _write_originals(con, settings, row, removed, *, sources, host, state_root=None):
     """Everything one deletion removes, compressed beside the backups; returns the verified files.
@@ -1389,9 +1401,9 @@ def _write_originals(con, settings, row, removed, *, sources, host, state_root=N
 
 # @beacon[
 #   id=opc-history@_freestanding_keeps,
-#   slice_labels=opc-history,
+#   slice_labels=opc-history,opc-trim,
 #   kind=ast,
-#   comment=What trimming keeps whatever its age: the current primary Manager and every listed sub-session, the watch, the inbox and allocator agents (oc.sh managers' own state), every parked seat base, and every live doorbell waiter's target and holder. Any unreadable source returns an error that holds every freestanding conversation and every Manager.,
+#   comment=What trimming keeps whatever its age: current primary Manager and listed sub-sessions, watch, inbox/allocator agents (oc_managers.manager_state), parked seat bases (oc_seat.read_map), and live doorbell waiters (oc_doorbells.registered_waiters). Catches BaseException (re-raising KeyboardInterrupt) so any unreadable source returns an error holding every freestanding conversation and Manager.,
 # ]
 def _freestanding_keeps():
     """``{'conversations': {id: (rule, reason)}, 'targets': [wait targets], 'error': str | None}``, read once per plan."""
@@ -1476,7 +1488,7 @@ def _state_handles(texts):
 
 # @beacon[
 #   id=opc-history@_relay_named,
-#   slice_labels=opc-history,
+#   slice_labels=opc-history,opc-trim,
 #   kind=ast,
 #   comment=Read every migrated relay series through Room, unioning leg sessions and own_sessions, piece-check sessions and attempts, audit sessions, and retained first-input sessions so resumable actors stay protected. Recheck fresh without a JSON scan or cache; refused or unmigrated reads propagate instead of returning a partial set, and the Room store always closes.,
 # ]
@@ -1515,6 +1527,12 @@ def _relay_named(cache=None):
         room.store.close()
 
 
+# @beacon[
+#   id=history-trim@_program_newest,
+#   slice_labels=opc-history,opc-trim,
+#   kind=ast,
+#   comment=Holiday-wake cutoff heuristic for unsealed programs: when the newest run of activity started less than days ago after a quiet spell longer than days, measures session idleness against the newest activity before that quiet gap instead of the latest timestamp.,
+# ]
 def _program_newest(points, days, now):
     """(newest, woke) for a program that is not sealed: the activity its sessions' idleness is measured against.
 
@@ -1535,9 +1553,9 @@ def _program_newest(points, days, now):
 
 # @beacon[
 #   id=opc-history@_program_trim_state,
-#   slice_labels=opc-history,
+#   slice_labels=opc-history,opc-trim,
 #   kind=ast,
-#   comment=What trimming inside a program that is not sealed reads from Workflowy, once per program with a candidate: the root's pure raw program_interface, its seal and ConductorState references (the ConductorState title regex is local, no registry authority), then each remaining socket's newest landing from read_landing; a current PARTIAL holds its conversation. A seal not reopened, or anything unreadable or unparseable, holds the program.,
+#   comment=Read each unsealed program with trim candidates from Workflowy: checks #oc-persist by title regex (PERSIST_RE), parses raw program_interface/seal/quick_state YAML, locates ConductorState via pointer or local STATE_TITLE child-title regex fallback, regex-scrapes root and ConductorState prose for session IDs and [ap:CORE] handles, and scans remaining sockets with read_landing (a current PARTIAL holds). Any un-reopened seal or unreadable/unparseable note holds the program.,
 # ]
 def _program_trim_state(wanted, workflowy_factory):
     """{core: {'name', 'persisted', 'error', 'names', 'handles', 'sockets': {handle: None | 'partial' | 'unreadable: …'}}}.
@@ -2163,9 +2181,9 @@ def plan(now=None, *, con=None, settings=None, sources=None, host=None, workflow
 
 # @beacon[
 #   id=opc-history@_write_plan,
-#   slice_labels=opc-history,
+#   slice_labels=opc-history,opc-trim,
 #   kind=ast,
-#   comment=The sole unchanged-format plan writer: after success with trim enabled and trim_plans_keep set remove older exact-name plans beyond the newest observed count independently of retention_rules_enabled while protecting this pass's own plan. Cleanup errors append through the permanent receipt owner and never fail the write; overlaps may leave surplus until a quiescent pass.,
+#   comment=Write prune-plan-<stamp>.json beside archive_path; when trim_enabled and trim_plans_keep is set (default 3), scans TRIM_PLAN_RE files and unlinks older plans independently of retention_rules_enabled while protecting this pass's own plan. Cleanup OSErrors are logged to history-operations.log and swallowed without failing the write; overlaps may leave surplus until a quiescent pass.,
 # ]
 def _write_plan(plan, settings):
     """Write unchanged plan bytes/path, then retain newest plans when trim is on.
@@ -2228,9 +2246,9 @@ def _mark_pruned(con, keys):
 
 # @beacon[
 #   id=opc-history@_mark_restored,
-#   slice_labels=opc-history,
+#   slice_labels=opc-history,opc-trim,
 #   kind=ast,
-#   comment=For verified restored keys, durably record restored_at and clear pruned_at together, advancing archived_at beyond the export clock. Repeated completed restores write nothing; the next export heals interrupted publication.,
+#   comment=For verified restored keys returned by an adapter, durably record restored_at and clear pruned_at together while advancing archived_at beyond the export clock (Neon execution restore returns [] and never reaches this). Repeated completed restores write nothing; the next export heals interrupted publication.,
 # ]
 def _mark_restored(con, keys):
     """Record hand restoration only for verified live keys; retain it across explicit re-trims."""
@@ -2318,7 +2336,7 @@ def _restore_link_file(path, data, mtime_ns, transcript, *, staging=None):
 #   id=history-trim@restore,
 #   slice_labels=opc-history,opc-trim,
 #   kind=ast,
-#   comment=Restore one permanent History key through its adapter from a verified read-only original. A Neon execution restores files only and reports them readable, not resumable (host rows are never reinstated); an unnamed native restore starts on the host before files and carries its restore id through the commit. Files replace nothing, parked files are never opened and index rows are never written. Only verified restored keys clear trim marks and republish images.,
+#   comment=Restore one permanent History key through its adapter from a verified read-only original; acquires NO History lock (neither history_lock nor history_session_locks) while writing files, updating archive.sqlite3 and running export_archive. Claude and OpenCode return restored keys so _mark_restored clears pruned_at and sets restored_at; Neon execution restore (_restore_antigravity) restores run/ and native/ files only, never reinstates host rows, reports readable not resumable and returns [] (pruned_at stays set). The antigravity-native: branch (_restore_managed) depends on unimplemented restore_native and missing agy_native_vocab.,
 # ]
 def restore(key, *, con=None, settings=None, sources=None, host=None):
     """Parent-first native restore; reconcile or healing its image is restored, a completed re-run is not.
@@ -2389,7 +2407,7 @@ def restore(key, *, con=None, settings=None, sources=None, host=None):
 #   id=history-trim@run,
 #   slice_labels=opc-history,opc-stores,opc-trim,
 #   kind=ast,
-#   comment=The one trim executor for the sweep and both CLI doors: reuse the sweep's held maintenance lock or acquire it for standalone calls, read the active star/Keep document only through Room.marks (fail closed pre-migration), then lock each removal closure, replan (re-reading Room.active_session_references and the Host.health escalation state), publish and read back originals, verify again, ask the adapter to forget and observe completion before stamping. Capture admission stays independent. Automatic runs include the capability-gated native sweep and pack bookkeeping only after a program is wholly trimmed.,
+#   comment=The one trim executor for daily sweep and CLI prune doors: reuses the sweep's maintenance lock or acquires it standalone, reads active stars/Keeps via Room.marks (fail closed), then per closure takes history_session_locks, replans (re-reading Room.active_session_references and Host.health escalations), writes/reads back originals, re-verifies, calls adapter.forget and observes completion (--key polls every 0.2 s up to 90 s; sweep checks once) before stamping pruned_at and exporting. Automatic runs invoke NeonTrim.unnamed (inert without forget_native) and pack_finished after a program is wholly trimmed.,
 # ]
 def run(con=None, settings=None, *, sources=None, host=None, workflowy_factory=None, pins=None,
         older_than_days=None, dry_run=False, print_report=True, programs=None, automatic=False,
@@ -2634,7 +2652,7 @@ def run(con=None, settings=None, *, sources=None, host=None, workflowy_factory=N
 #   id=history-trim@trim_one,
 #   slice_labels=opc-history,opc-stores,opc-trim,
 #   kind=ast,
-#   comment=The one-key door uses the same plan and executor; now removes only age holds, never Keep, stars, persist, liveness or verification. It reads the active star/Keep document through Room.marks before planning, so an unmigrated store fails closed. Native-only keys delegate to the native adapter after the host advertises the capability; the door observes for at most 90 seconds and prints the actual end.,
+#   comment=The one-key trim door using plan() and run(); --now sets aside age holds only, never Keep, stars, persist, liveness or verification, and reads Room.marks fail-closed. Polls observe() up to 90 s and prints the outcome. Native-only keys (antigravity-native:) delegate to NeonTrim._trim_native_one, which is non-runnable while host forget_native and agy_native_vocab are absent.,
 # ]
 def trim_one(key, now=False, *, con=None, settings=None, sources=None, host=None,
              dry_run=False, print_report=True, **kwargs):

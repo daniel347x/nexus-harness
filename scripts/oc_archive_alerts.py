@@ -301,7 +301,7 @@ def host_unreachable(row):
 #   id=oc-archive-alerts@notice_class,
 #   slice_labels=opc-basic,opc-history,
 #   kind=ast,
-#   comment=Classify retained material for the daily notice without changing archive eligibility: specific faults need a fix, Keep, ordinary protection waits, keeps caused only by an unreachable session host (retries at the next run) and a run whose sweep just froze pages are held on purpose, and a full program with known empty work days and no live work or release waits on Dan's word. Dan's pause (U03 2UPBBM §6.5, A4) is his own mark, never a question back to him: a quick seal held with hold_kind paused is silent like the age hold, and a full program's row carrying paused is held on purpose, never waiting on Dan (a fault in it still needs a fix). Unknown or mixed faulty evidence never becomes a deliberate hold.,
+#   comment=Classify retained material for the daily notice without changing archive eligibility: specific faults need a fix, Keep, ordinary protection waits, keeps caused only by an unreachable session host (retries at the next run) and a run whose sweep just froze pages are held on purpose, and a full program with known empty work days and no live work or release waits on Dan's word. Dan's pause is his own mark, never a question back to him: a quick seal held with hold_kind paused is silent like the age hold, and a full program's row carrying paused is held on purpose, never waiting on Dan (a fault in it still needs a fix). Unknown or mixed faulty evidence never becomes a deliberate hold.,
 # ]
 def notice_class(row, section="programs"):
     """needs_a_fix, held_on_purpose, waiting_on_dan, or None for the ordinary quick age or pause hold.

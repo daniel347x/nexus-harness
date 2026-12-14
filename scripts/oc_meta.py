@@ -859,7 +859,7 @@ def _old_quiescence(rows, program) -> tuple[bool, list[str], set]:
 #   id=oc-meta@_seal_compare,
 #   slice_labels=opc-engine,opc-history,
 #   kind=ast,
-#   comment=oc.sh meta compare seal ‹handle…› (spec VXED27 §5 M7, M1-seal: shown equal first): the seal's quiescence before (_old_quiescence, its own live walk) beside now (oc_seal.quiet_verdict over Program Core's members_now), over the program's whole registry read once: the sessions each checks that still exist (read now through Meta: ended ones set apart), the verdicts and the busy sessions; equal when both live sets and both verdicts agree. History's pruned members and every ended one are counted beside, never a difference.,
+#   comment=oc.sh meta compare seal <handle...>: compare legacy seal quiescence (_old_quiescence live walk) against Program Core's oc_seal.quiet_verdict over members_now from one registry read; checks live session sets and verdicts for equality while listing History-pruned and ended sessions separately.,
 # ]
 def _seal_compare(meta, handle) -> dict:
     """The seal's quiescence, old and new, for one program, read now from the live fleet; both read-only."""
