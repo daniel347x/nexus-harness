@@ -68,7 +68,7 @@ def seats():
 #   id=oc-allocator-agent@status,
 #   slice_labels=opc-allocator-agent,
 #   kind=ast,
-#   comment=One release's shim onto Seats' health of the allocator role: covering, starting (a new tenure within its 65-minute grace), overdue (its reported next wake missed by ten minutes, or a holder its backend says is gone) or stopped; exit 0 · 3 · 4 · 5, in the shape oc.sh managers and the App read. No backend call with check_host=False.,
+#   comment=Shim onto engine.seats.Seats.health('allocator') (65 m grace, 50 m wake + 10 m late margin, 5 m heartbeat staleness, optional backend liveness via oc_standing.read_session): maps covering (0), starting (3), overdue (4) or stopped (5), collapsing Seats.health's 'unknown' state into 'stopped' (exit 5); check_host=False skips backend liveness.,
 # ]
 def status(*, now: float | None = None, state: dict | None = None, check_host: bool = True, alive=None) -> dict:
     """The allocator role's one reading (``state`` is ignored: the registry is the store's)."""

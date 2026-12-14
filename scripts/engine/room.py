@@ -1349,7 +1349,7 @@ class Room:
     #   id=engine-room@allocator,
     #   slice_labels=opc-room-api,opc-allocator,opc-engine,
     #   kind=ast,
-    #   comment=Check the reader floor before reading policy plus global and program look closures through allocator_providers.meter_families() including OpenRouter cash caps, retaining exact provenance and versions. Unknown meters, unreadable storage or validation failure return unknown coverage without a fallback.,
+    #   comment=Check the reader floor before reading alloc_program_policy plus global and program alloc_look_state closures through allocator_providers.meter_families(), and also fold in oc_seat_posture.neon_validation_closed() (which reads private api-key-usage/neon-native-quota.json and antigravity.login_account()), retaining provenance and versions; unknown meters, unreadable storage or validation failure return unknown coverage without fallback.,
     # ]
     def allocator(self, program: str | None) -> dict:
         """Check the reader floor, then read policy and look closures; programless work uses the global look."""
