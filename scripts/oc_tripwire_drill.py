@@ -168,7 +168,7 @@ def wait_for(predicate, timeout: float, step: float = 0.05):
 #   id=oc-tripwire@drill,
 #   slice_labels=opc-tripwire,
 #   kind=ast,
-#   comment=`oc.sh tripwire drill`: builds test sentinels (ext4 and /mnt/e), a fake Claude host and OpenCode server and a dummy agent/service/deleter tree, runs the real watcher from this checkout scoped to that tree, trips it by MOVING a sentinel aside, then checks move→freeze time, frozen/exempt/named, interrupts, both messages (drill and real-trip sample), the History halt flag, resume (refusal, then --kill-culprits); then the E: phase: a real Windows watcher on the drill's own config sees a move made from WSL and one made in Windows, each freezing the dummy tree and naming the E: deleter, with resume --force and --kill-culprits. Writes report.json/md; deletes nothing.,
+#   comment=End-to-end tripwire drill (`oc.sh tripwire drill`; honors ambient OC_TRIPWIRE_DRILL_{DIR,EXT4,WINDIR}): runs real Watcher (drill=true, scope_pid-bounded) against FakeHost (list/interrupt), fake OpenCode and a real Windows oc_tripwire_watch.ps1 -Run, verifies freeze/exempt/culprits/interrupts/halt_in_force/resume, and writes report.json/md without deleting files.,
 # ]
 def main(popup_once: bool = False) -> int:
     run = tw.stamp()

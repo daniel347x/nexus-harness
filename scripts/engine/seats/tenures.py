@@ -512,9 +512,9 @@ def holds(store: Store, roles: Roles, role: str, session: str, *, scope: str = "
 
 # @beacon[
 #   id=engine-seats@tenures_bind,
-#   slice_labels=opc-engine,opc-program-core,opc-addressing,
+#   slice_labels=opc-engine,opc-manager,opc-program-core,opc-addressing,
 #   kind=ast,
-#   comment=One transactional writer for root handovers and independent primary sub-sessions: adopted root numbers advance even with the same session, same-Dock refresh or replacement is idempotent, older sub-session upserts never retire siblings, nullable identities stay strict, and replacement or program tenure events commit atomically.,
+#   comment=Sole transactional tenure writer on seats_tenures (Store.write('seats') or ('seats','msg')) for root standing/program handovers and primary sub-sessions: validates backend via session_ids.parse_session_id and background_seat_policy.check_launch (non-adopted), enforces expect/expect_session CAS, supports idempotent workflowy_adopted refresh and concurrent sub_ordinal a..z, and never starts or stops native sessions.,
 # ]
 def bind(store: Store, roles: Roles, *, scope: str, role: str, to: str | None = None, number: int | None = None,
          sub_ordinal: str = "", title: str | None = None, page: str | None = None, dock_ap: str | None = None,
@@ -681,9 +681,9 @@ def bind(store: Store, roles: Roles, *, scope: str, role: str, to: str | None = 
 
 # @beacon[
 #   id=engine-seats@tenures_end,
-#   slice_labels=opc-engine,opc-program-core,opc-addressing,
+#   slice_labels=opc-engine,opc-manager,opc-program-core,opc-addressing,
 #   kind=ast,
-#   comment=Close only the open root tenure by default, or one explicitly numbered primary sub-session without touching its root or siblings; compare-and-set checks and version increments remain atomic, with program tenure events in the same transaction.,
+#   comment=Marks the open root tenure (or one explicitly numbered primary sub-session) state='ended' in seats_tenures with optional expect/expect_session CAS and version increment (tenures.stand_down wraps it with no expect); updates DB rows only and never stops or closes the native session process.,
 # ]
 def end(store: Store, roles: Roles, *, scope: str, role: str, expect: int | None = None,
          expect_session: str | None = None, ending: str = "ended", now: float | None = None,
@@ -783,9 +783,9 @@ def set_report(store: Store, scope: str, role: str, number: int, report_ap: str 
 
 # @beacon[
 #   id=engine-seats@hand_over,
-#   slice_labels=opc-engine,
+#   slice_labels=opc-engine,opc-manager,
 #   kind=ast,
-#   comment=The root-only standing wrapper over tenures.bind, forwarding explicit Dock number and metadata for primary adoption while retaining held-role numbering, handover endings and supplied-title rules; no sub-session parameter or sibling retirement.,
+#   comment=Root-only standing wrapper over tenures.bind (scope='') forwarding explicit Dock number and metadata for primary adoption while retaining held-role numbering, handover endings and supplied-title rules; no sub-session parameter or sibling retirement.,
 # ]
 def hand_over(store: Store, roles: Roles, role: str, *, to: str, page: str | None = None, title: str | None = None,
               agent: str | None = None, expect: int | None = None, ending: str = "handover",

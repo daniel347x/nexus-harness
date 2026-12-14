@@ -85,6 +85,12 @@ def next_number(store, role: str) -> int:
                           (role,))[0]["n"])
 
 
+# @beacon[
+#   id=engine-seats@handover_hand_over,
+#   slice_labels=opc-engine,opc-manager,
+#   kind=ast,
+#   comment=Orchestrates standing-role root handover: checks background_seat_policy.check_launch (using str(to).startswith("agy-") for non-adopted roles), prepares a successor outside SQLite via RealStarter when to is None, commits via tenures.hand_over CAS (leaving any newly started orphan session running on HandoverConflict), and sends post-commit retirement Mail via _tell (swallowing send errors).,
+# ]
 def hand_over(seats, role: str, *, to: str | None = None, page: str | None = None, agent: str | None = None,
               carry: str | None = None, title: str | None = None, expect: int | None = None,
               ending: str = "handover", starter: Starter | None = None, tell: bool = True,
@@ -136,6 +142,12 @@ def hand_over(seats, role: str, *, to: str | None = None, page: str | None = Non
     return Handover(tenure, current, agent, pick, told)
 
 
+# @beacon[
+#   id=engine-seats@stand_down,
+#   slice_labels=opc-engine,opc-manager,
+#   kind=ast,
+#   comment=Ends a standing role's open tenure with no successor through tenures.stand_down (no expect CAS and never closes the native session) and sends a post-commit stood-down Mail notice via _tell (swallowing Mail errors).,
+# ]
 def stand_down(seats, role: str, *, now: float | None = None, tell: bool = True) -> Tenure:
     """End the role's open tenure with no successor (the Manager's ``oc.sh standing stop``) → the ended tenure."""
     ended = tenures.stand_down(seats.store, seats.roles, role, now=now)
@@ -169,6 +181,12 @@ def _mail(seats):
 
 # ---------------------------------------------------------------------------------------------- the real world
 
+# @beacon[
+#   id=engine-seats@RealStarter,
+#   slice_labels=opc-engine,opc-manager,
+#   kind=ast,
+#   comment=Standing-seat launcher used during prepared handovers: selects agent via oc_seat_posture.standing_seat (fallback role.agent), reads template and creates successor page via WorkflowyHTTP, and spawns `bash <snapshot>/scripts/oc.sh seat quick --no-wait --json` (snapshot-relative rather than stable_entry, OC_SEAT_POSTURE=off unless explicit, stdout parsed via oc_receipt.read_receipt).,
+# ]
 class RealStarter:
     """The ladder (oc_seat_posture), Workflowy (the template page, the new page: create_successor's exact-edit
     recipe) and the seat start (``oc.sh seat quick``)."""

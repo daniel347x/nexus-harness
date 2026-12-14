@@ -126,7 +126,7 @@ class Seats:
     #   id=engine-seats@step,
     #   slice_labels=opc-engine,
     #   kind=ast,
-    #   comment=Seats' step in the keeper's pass (§5 step 3): recovery when asked, the watch queue's 24-hour step to each item's responsible owner and the keeper's OpenCode abort at an item's deadline (P3 rev 2.5 E2.5), every declared duty through the existing wake/nudge/batch registry, then the watch's coverage notice, evaluated with the world's injected index holder liveness and never a host read. Each part is caught independently so one role's failure never stops another's; → {did, errors}.,
+    #   comment=Seats' step inside a keeper pass: optional recovery, the watch queue's 24-hour owner step and deadline OpenCode abort, every declared wake/nudge/batch duty, and the watch coverage notice evaluated with injected index holder liveness (no host read); catches each part independently and returns {did, errors}.,
     # ]
     def step(self, now: float | None = None, *, boot_at: float | None = None, recover_: bool = False,
              world: dict | None = None) -> dict:
@@ -212,7 +212,7 @@ class Seats:
     #   id=engine-seats@housekeeping,
     #   slice_labels=opc-engine,opc-stores,
     #   kind=ast,
-    #   comment=Seats retention (P3 E3.2 + E3.1): prunes each role queue (prune_queue inside queue.edit, each prune given this store so a batch the Desk may still take is retained), cleared wait marks (prune_policy), day-old unreferenced detached Desk offer folders (prune_offers), and seats_recoveries older than KEEP_DAYS in bounded 500-of-2000 indexed (at, rowid) transactions (prune_recoveries_step); the keeper schedules each piece and step one per pass.,
+    #   comment=Seats retention: prunes each role queue (retaining batches the Desk may still take), cleared wait marks (prune_policy), day-old unreferenced Desk offer folders (prune_offers), and seats_recoveries older than KEEP_DAYS in bounded 500-of-2000 (at, rowid) transactions; the keeper schedules each piece and step one per pass.,
     # ]
     def housekeeping(self, now: float | None = None, *, keep_days: float = KEEP_DAYS) -> str:
         """Prune what is closed and older than ``keep_days``: each queue's settled items, finished batches and old

@@ -16,9 +16,9 @@ INIT = "/init.scope"
 
 # @beacon[
 #   id=oc-memory-cap@escape_host,
-#   slice_labels=opc-basic,opc-claude-restart,
+#   slice_labels=opc-basic,opc-claude-restart,opc-runtime-code,
 #   kind=ast,
-#   comment=At the exec boundary only, moves a new host launcher out of the tools slice and back to the existing init scope. It never moves an incumbent or changes handoff and adoption. A failed move is logged and never prevents the original exec.,
+#   comment=At the exec boundary of host/daemon launchers, moves the current PID out of /engine-room-tools.slice back into /init.scope via sudo -n tee /sys/fs/cgroup/init.scope/cgroup.procs; warns and continues uncapped on error.,
 # ]
 def escape_host(parent: str = TOOLS_PARENT) -> None:
     try:
@@ -31,6 +31,12 @@ def escape_host(parent: str = TOOLS_PARENT) -> None:
         warn(f"could not place the new host outside the tools slice; starting it anyway ({error}).")
 
 
+# @beacon[
+#   id=oc-memory-cap@host_argv,
+#   slice_labels=opc-basic,opc-runtime-code,
+#   kind=ast,
+#   comment=Checks whether the current process sits inside /engine-room-tools.slice (silently swallowing OSError on cgroup read) and wraps argv through memory_cap_host.py so the child escapes to /init.scope before exec.,
+# ]
 def host_argv(args: list[str]) -> list[str]:
     try:
         if not cgroup().startswith(TOOLS_PARENT + "/"):
