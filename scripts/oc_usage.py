@@ -750,9 +750,9 @@ def _claude_resets(data: Any, now: float) -> tuple[list[dict] | None, str | None
 
 # @beacon[
 #   id=oc-usage@claude_usage,
-#   slice_labels=opc-basic,
+#   slice_labels=opc-basic,opc-claude-seats,
 #   kind=ast,
-#   comment=Claude Max windows and structured extra-usage monthly spend-cap headroom from the shared identity snapshot/backoff; prepaid balance stays unknown when absent. Only explicit renew invokes native zero-turn /context; passive quota admission never starts Claude.,
+#   comment=Claude OAuth quota reader called by oc_backend._quota_usage and oc_usage.account_usage: real HTTP callers always route through _shared_claude_usage (flock-coalesced 120 s identity cache and 429 backoff); only cache_dir=None or an injected fetch calls _read_claude_usage directly. Passive guard calls pass renew=False.,
 # ]
 def claude_usage(fetch: Fetch = http_json, creds_path: Path | None = None, now: float | None = None,
                  cli_version: str | None = None, account: dict | None = None, *,
@@ -834,7 +834,7 @@ def _claude_five_hour(percent: Any, resets_at: Any) -> dict | None:
 #   id=oc-usage@read_claude_usage,
 #   slice_labels=opc-basic,opc-claude-seats,
 #   kind=ast,
-#   comment=Read one stored login's quota. Keep the reported account and scoped weekly windows, named five-hour window and scoped shares together. A missing value stays unknown and primary and banked requests retain separate backoffs.,
+#   comment=Live OAuth GETs for one stored Claude login: GET CLAUDE_USAGE_URL (/api/oauth/usage) for five-hour, weekly, scoped weekly windows and extra_usage spend fields, plus GET CLAUDE_RESETS_URL (?cedar_ember=1&skip_spend=1) for banked resets (skipped on primary 429 or fresh cached _banked).,
 # ]
 def _read_claude_usage(fetch: Fetch, path: Path, now: float, cli_version: str | None,
                        selected: dict, _banked: dict | None = None, _oauth: dict | None = None) -> dict:

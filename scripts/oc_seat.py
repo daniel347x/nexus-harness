@@ -3969,9 +3969,9 @@ def _fork_call_blocks(path: Path, oldest: float, *, main_chain: bool = True,
 
 # @beacon[
 #   id=oc-seat@manager_fork_call,
-#   slice_labels=opc-claude-seats,
+#   slice_labels=opc-claude-seats,opc-fork-lane,
 #   kind=ast,
-#   comment=The one original-command matcher for Manager and Conductor fork doors. A native Manager uses the Host's invocation-bound active-call witness and the same exact title/kind shell-word predicate, without historical lookup or Claude age rules. Claude retains main-chain Bash proof, claim skip, 600 s age and bounded settling, with subagent/layout and transcript-read refusals; no job text or task-file proof.,
+#   comment=Self-fork invocation matcher for Manager and Conductor doors. Neon Manager forks pass a host-bound native_witness (exact CommandLine check only, no transcript scan or age rule); Claude forks scan the caller's JSONL transcript tail (1/8/64 MiB), poll 0.25 s up to 120 s (FORK_CALL_WAIT_S), drop entries older than 600 s (FORK_CALL_MAX_AGE_S), settle matches older than 2 s for 5 s, skip labels.fork_call via claimed_fork_calls, and inspect subagents jsonl files.,
 # ]
 def manager_fork_call(transcript: str | None, title: str, *, forklift: bool = False, budget: float = FORK_CALL_WAIT_S,
                       sleep: Callable = time.sleep, clock: Callable = time.monotonic,
@@ -4083,9 +4083,9 @@ def fork_rows(host) -> list[dict]:
 
 # @beacon[
 #   id=oc-seat@live_manager_forks,
-#   slice_labels=opc-manager,opc-claude-seats,
+#   slice_labels=opc-manager,opc-claude-seats,opc-fork-lane,
 #   kind=ast,
-#   comment=The existing Manager fork count and inventory reader uses each runtime's own stored work evidence; native agy children come from parent selection and shared occupancy, never Claude failure markers or title inference.,
+#   comment=Count a Manager's live forks by ID prefix: cc- reads fork_rows and counts seat_busy or unsent starts within oc_claude.UNSENT_GRACE (3900 s) unless <sock>.failed-fork-inputs/<eid> releases an unsent failure; agy- uses parent selection and oc_agy.socket_occupied; ses_ delegates to oc_manager_fork.live_forks.,
 # ]
 def live_manager_forks(host, manager: str, rows: list[dict] | None = None) -> list[dict]:
     """The Manager's busy forks, plus unsent starts within oc_claude.UNSENT_GRACE. Summary rows retain the input and
@@ -4122,6 +4122,12 @@ def live_manager_forks(host, manager: str, rows: list[dict] | None = None) -> li
     return live
 
 
+# @beacon[
+#   id=oc-seat@fork_precheck,
+#   slice_labels=opc-claude-seats,opc-fork-lane,
+#   kind=ast,
+#   comment=In-lock self-fork admission check (inside oc_backend.start_lock on Claude or oc_manager_fork.start_lock on Neon): enforces MAX_LIVE_MANAGER_FORKS (12) via live_manager_forks, populates informational Conductor beside forks (labels.fork_source=='conductor'), and scans rows for duplicate labels.fork_call.,
+# ]
 def fork_precheck(me: str, call: str, *, cap: int | None, beside: list | None = None) -> Callable:
     """The self-fork's admission check, run by oc_claude.start inside the seat start lock (so no burst passes it
     together): one read (fork_rows) for the base's live forks, at most `cap` of them (the Manager's door:
@@ -4166,9 +4172,9 @@ def claimed_fork_calls(host) -> set:
 
 # @beacon[
 #   id=oc-seat@start_manager_fork,
-#   slice_labels=opc-claude-seats,opc-manager,
+#   slice_labels=opc-claude-seats,opc-manager,opc-fork-lane,
 #   kind=ast,
-#   comment=Route a Manager's native self-fork with kind manager_fork and registry job class and Manager owner; retain transported call bindings proofs locks packet Result bell model and level inheritance title words login handling and advisory Neon context.,
+#   comment=Manager self-fork router across Neon (_start_manager_fork_agy), OpenCode (oc_manager_fork.start), and Claude: on Claude proves the call via manager_fork_call (transcript scan), passes fork_precheck(cap=MAX_LIVE_MANAGER_FORKS) into oc_claude.start with role='worker', CC_CONTEXT_BINDING, and immutable labels (fork_source='manager', fork_call, fork_entry), and saves fork packets and pre-created receipt AP.,
 # ]
 def start_manager_fork(*, title: str, forklift: bool = False, doorbell: str | None = None,
                        variant: str | None = None, environ: dict | None = None,
@@ -4330,9 +4336,9 @@ def start_manager_fork(*, title: str, forklift: bool = False, doorbell: str | No
 
 # @beacon[
 #   id=oc-seat@_start_manager_fork_agy,
-#   slice_labels=opc-manager,opc-claude-seats,
+#   slice_labels=opc-manager,opc-claude-seats,opc-fork-lane,
 #   kind=ast,
-#   comment=Stamp a Neon Manager fork as manager_fork with registry job class and owner; retain native invocation and title binding thinking-level inheritance one claim packet Result exact input receipt and concise output without a second fork engine.,
+#   comment=Neon Manager self-fork using host-bound AGY_CONTEXT_TOOL_CALL_ID/BINDING witness (oc_agy fork_call -> manager_fork_call native_witness, zero transcript scan), serialized under oc_manager_fork.start_lock with fork_precheck(cap=MAX_LIVE_MANAGER_FORKS), packet/receipt setup, and oc_agy.fork.,
 # ]
 def _start_manager_fork_agy(*, title: str, forklift: bool, doorbell: str | None, variant: str | None,
                             model: str | None, row: str | None, login: str | None, env: dict) -> "ManagerFork":
@@ -4594,9 +4600,9 @@ class EngineConductorFork(ConductorFork):
 
 # @beacon[
 #   id=oc-seat@start_conductor_fork,
-#   slice_labels=opc-claude-seats,opc-room-api,opc-data-questions,
+#   slice_labels=opc-claude-seats,opc-fork-lane,opc-room-api,opc-data-questions,
 #   kind=ast,
-#   comment=Start a genuine Conductor self-fork only after passing the host-proven Conductor caller identity into the fail-closed index-only Room hold fence across all three native doors; native call binding room and capability proofs remain separate from authority. Preserve conductor_fork attribution fork-never-forks policy and adopted returns' serial handling action and packet.,
+#   comment=Conductor self-fork router across Neon (_start_conductor_fork_agy), OpenCode (oc_manager_fork.start_conductor), and Claude: fences on index-only Room.holds (require_conductor_hold), proves the Claude call via manager_fork_call (transcript scan), transfers adopted wakes via _manual_transfer, or launches role='worker' with fork_source='conductor' label (cap-excluded) and fork_precheck(cap=None, beside=...).,
 # ]
 def start_conductor_fork(*, returns: list[str], note: str | None, variant: str | None = None,
                          allow_high_context: bool = False, environ: dict | None = None) -> ConductorFork:
@@ -4832,9 +4838,9 @@ def _wait_manual_turn(adopted: dict, *, call: str, background: bool):
 
 # @beacon[
 #   id=oc-seat@_start_adopted_manual_fork,
-#   slice_labels=opc-claude-seats,
+#   slice_labels=opc-claude-seats,opc-fork-lane,
 #   kind=ast,
-#   comment=Launch an adopted manual Claude attempt with registered conductor_fork attribution at its engine-owned serial turn; retain the native binding common packet before-and-after receipts and handling action so repeated calls join without a second launch or completion wait.,
+#   comment=Launch an adopted manual Claude Conductor fork at its engine-owned serial turn with role='worker' and fork_source='conductor' label, CC_CONTEXT_BINDING, common return packet, and switchboard before/after receipts so repeated calls join without a second launch or wait.,
 # ]
 def _start_adopted_manual_fork(adopted: dict, *, host, me: str, binding: str, n: int, program: str, core: str,
                                choice: dict, call: str, background: bool, cwd: str, target,
@@ -4943,9 +4949,9 @@ def _start_adopted_manual_fork_agy(adopted: dict, *, host, me: str, binding: str
 
 # @beacon[
 #   id=oc-seat@_start_conductor_fork_agy,
-#   slice_labels=opc-claude-seats,opc-room-api,
+#   slice_labels=opc-claude-seats,opc-fork-lane,opc-room-api,
 #   kind=ast,
-#   comment=Fence native Neon Conductor self-forks through index-only Room.holds with the host-proven caller identity before fork or adopted-action mutation; retain native binding capability room and explicit or inherited level proofs conductor_fork attribution result_required=false choice readback and one shared-prompt delivery.,
+#   comment=Neon Conductor self-fork fenced on index-only Room.holds with AGY_CONTEXT_BINDING and call key 'agy:' + last_input_uuid (no manager_fork_call scan), supporting adopted manual transfer or direct oc_agy.fork with conductor_fork labels and beside listing.,
 # ]
 def _start_conductor_fork_agy(*, returns: list[str], note: str | None, variant: str | None = None,
                               allow_high_context: bool = False, env: dict) -> ConductorFork:
@@ -5068,9 +5074,9 @@ def _start_conductor_fork_agy(*, returns: list[str], note: str | None, variant: 
 
 # @beacon[
 #   id=oc-seat@start_return_conductor_fork,
-#   slice_labels=opc-claude-seats,
+#   slice_labels=opc-claude-seats,opc-fork-lane,
 #   kind=ast,
-#   comment=`oc_seat fork --return-action ‹id›` (U3 P2, spec [ap:1AJIEE] §§5.2, 6.3): the engine's armed return-fork action launches one fork of the program's live bound Conductor — the base is idle, its turn completed, so this is no self-call: Claude uses fork_return_proof, Antigravity uses existing idle oc_agy.fork (fork_self_binding=None) with return labels and receipts, OpenCode hands off to oc_manager_fork.start_conductor_return behind the same interface. A fork already carrying the action and attempt is adopted on replay (a different candidate is an input conflict); a lost launch reply retains the id in the door's receipts; a base whose turn is open leaves the action pending (conductor_fork_return.Pending, no attempt spent), and an OpenCode base settled past the arm's boundary raises BoundaryMoved so the engine re-arms the same attempt. Raises SystemExit (Nothing started) or oc_backend.SeatError (5 unknown, 6 quota, 8 no usable host).,
+#   comment=Launch an engine-armed return-fork action (oc_seat fork --return-action) across Claude (fork_return_proof, idle base), Neon (idle oc_agy.fork), and OpenCode (oc_manager_fork.start_conductor_return): adopts replays, preserves lost-reply receipts, leaves open-turn bases Pending, and raises BoundaryMoved on settled OpenCode drift.,
 # ]
 def start_return_conductor_fork(action_id: str, *, runtime=None) -> dict:
     """Launch the engine's armed return-fork action (spec [ap:1AJIEE] §5.2's internal form): resolve the action and

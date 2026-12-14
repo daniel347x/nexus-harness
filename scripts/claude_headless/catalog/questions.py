@@ -420,6 +420,12 @@ def _quota_rows(context, sids):
     return rows
 
 
+# @beacon[
+#   id=opc@quota,
+#   slice_labels=opc-claude-seats,
+#   kind=ast,
+#   comment=Host-side indexed quota candidate query behind oc_backend.quota_rows (ask_quota): hops distinct cards_by_quota groups to return the top 4 newest timed frame rows per stored login identity and unattributed legacy group, plus top 4 own-generation frames and binding/readiness witnesses per requested annual {label, revision}.,
+# ]
 def quota(db, **params):
     """Quota candidates (§4, [ap:BQKQDF] item 78): ``stored``, by login: for each login identity the 4 newest frame
     rows across all its epochs' groups, and for each identity-less group, and the legacy unattributed one, its own

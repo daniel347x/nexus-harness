@@ -1,11 +1,15 @@
 # The Conductor fork lane: lane 3 of the return loop
 
-**Beacon tags:** `opc-engine`, `opc-claude-seats`.
+**Beacon tags:** `opc-fork-lane`, `opc-engine`, `opc-claude-seats`.
 **Scope:** the provider in the return loop's lane-3 slot: how a return the
 Conductor wrote no rule for is selected for a Conductor fork, the one handling
 action that carries it, the return proof and the native doors, the one page each
-action settles, and retry and hand-back. Custody, lanes 1 and 2 and the queue are
-on [the return loop](opc-return-loop.md).
+action settles, and retry and hand-back, plus Manager fork reports and seat-role /
+launch-mode registries. Custody, lanes 1 and 2 and the queue are on
+[the return loop](opc-return-loop.md); Claude start admission, quota/cap sources,
+Manager fork counting, host PreToolUse vs `can_use_tool` paths, and the full
+self-fork invocation proof path are drawn in
+[Claude seats](opc-claude-seats.md).
 
 These are source facts at the paths below, not an attestation of the code loaded
 by resident services.
@@ -160,7 +164,16 @@ the proof through `oc.sh switchboard return-fork-proof`, a thin adapter over
 
 A Conductor's own manual self-fork first requires its local, index-only `Room.holds`
 authority (exit 5 on retirement or unreadable authority), never a Workflowy registry
-fallback. It joins the same lane in an adopted program, on
+fallback. **Self-fork invocation proof differs by runtime** (drawn in full in
+[opc-claude-seats.md](opc-claude-seats.md) §2): Claude's `oc_seat.start_conductor_fork`
+proves the calling Bash invocation via `oc_seat.manager_fork_call` (JSONL transcript-tail
+search over `1/8/64 MiB`, `600 s` max age, `2 s/5 s` settle, `0.25 s/120 s` poll,
+`labels.fork_call` claim skip, and `subagents/*.jsonl` scan) and launches with
+`role="worker"`, generation-scoped `CC_CONTEXT_BINDING`, and `fork_source: "conductor"`
+label; Antigravity's `_start_conductor_fork_agy` skips `manager_fork_call` and uses
+`AGY_CONTEXT_BINDING` with call key `agy:<last_input_uuid>`; OpenCode's
+`oc_manager_fork.start_conductor` proves the calling shell via `call_proof` (`own_shell`
+PID ancestry + `shellID` in settled assistant history). It joins the same lane in an adopted program, on
 Claude, Antigravity and OpenCode alike: `oc_seat._manual_transfer` submits the
 current wake through `switchboard return-fork-manual`, whose `ForkLane.manual_entry`
 selects exactly the episodes lane 2 delivered to that input. `transfer_manual`
@@ -177,8 +190,8 @@ unchanged.
 
 Sources: `scripts/engine/switchboard/conductor_forks.py:ForkLane._phase_arm,ForkLane._write_arm,ForkLane.proof,ForkLane._launch,ForkLane._manual_door_launch,ForkLane.manual_entry,ForkLane.transfer_manual,ForkLane.manual_record,ForkLane.manual_launched,delivered_to,has_deliveries,manual_attempt_of`;
 `scripts/conductor_fork_return.py:resolve_return_action,_engine_arm,_manual_action_arm,proof_facts,action_receipts,conductor_fork_return_prompt,Pending,BoundaryMoved`;
-`scripts/oc_seat.py:start_return_conductor_fork,_start_return_conductor_fork_claude,_start_return_conductor_fork_agy,start_conductor_fork,_manual_transfer,_manual_fork_call,_wait_manual_turn,_start_adopted_manual_fork,_start_adopted_manual_fork_agy,cmd_fork_self`;
-`scripts/oc_manager_fork.py:start_conductor_return,start_conductor`;
+`scripts/oc_seat.py:manager_fork_call,fork_precheck,live_manager_forks,start_return_conductor_fork,_start_return_conductor_fork_claude,_start_return_conductor_fork_agy,start_conductor_fork,_manual_transfer,_manual_fork_call,_wait_manual_turn,_start_adopted_manual_fork,_start_adopted_manual_fork_agy,cmd_fork_self`;
+`scripts/oc_manager_fork.py:call_proof,start_lock,start_conductor_return,start_conductor`;
 `scripts/oc_switchboard.py:_return_fork_manual,main`.
 
 ## One page per action
@@ -302,11 +315,11 @@ flowchart LR
     end
 
     subgraph FORKS["Manager Quick-Fork &amp; Forklift Flow (scripts/oc_seat.py &amp; oc_manager_fork.py)"]
-        START["oc_manager_fork.start · oc_seat.start_quick_fork<br/>doorbells &amp; tags from seat_roles"]
+        START["oc_seat.start_manager_fork (cc- / _start_manager_fork_agy / oc_manager_fork.start)<br/>invocation proof: manager_fork_call (Claude JSONL tail / Neon fork_call witness) · call_proof (OpenCode)<br/>count &amp; dedup: fork_precheck + live_manager_forks (MAX_LIVE_MANAGER_FORKS=12) · see opc-claude-seats.md"]
         REP["oc_seat.cmd_report<br/>1. ForkReports.record() commits SQLite FIRST<br/>2. one-way render_report_markdown() to Workflowy"]
         RET["oc_seat.retitle_launched<br/>typed fork_kind / pending_program_ap + launched_conductors<br/>covers cc-, ses_, AND agy- (zero ^Worker: regex)"]
         WAIT["oc_seat.fork_wait (A1 REQUIRED CUTOVER)<br/>reads committed row via Room.fork_report<br/>ring_mode='at_end'-&gt;program · 'now'-&gt;launch · route_kind + programs<br/>FAIL-CLOSED non-zero no-ring if row absent<br/>RING_LINE/PROGRAMS_BLOCK/FORK_REPORT/inline ROUTE: DELETED"]
-        SIDECARS["Retained Disk Sidecars (Outside engine.sqlite3)<br/>packages/seatbases.json · first-inputs/ · manager-forks/*.json"]
+        SIDECARS["Retained Disk Sidecars (Outside engine.sqlite3)<br/>packages/seatbases.json · first-inputs/ · manager-forks/*.json<br/>&lt;sock_dir&gt;/seat-start.lock · &lt;sock&gt;.failed-fork-inputs/&lt;eid&gt;"]
     end
 
     subgraph STORE["engine.sqlite3 · module 'seats' (SCHEMA_NAME='seats.forks')"]
@@ -336,5 +349,5 @@ flowchart LR
 | `scripts/oc_backend.py` · `scripts/claude_headless/catalog/launch.py` · `scripts/oc_claude.py` · `scripts/oc_allocator_compile.py` | Role/cap & launch-mode consumers | Import `SEAT_ROLES`, `LAUNCH_ROLES`, and launch-mode helpers from `seat_roles` (duplicate literals and inline `"quick"`/`"conductor"` checks deleted). |
 | `scripts/engine/seats/forks.py` | `SCHEMA_NAME = "seats.forks"`, `ForkReports.record`, `render_report_markdown` | Sole writer for `seats_fork_reports` (`ring_mode`, `ring_reason`, `route_kind`, `receipt_ap`, `human_page_ap`, CAS `version`) + `seats_fork_programs` + `"fork.reported"` event inside `Store.write("seats")`, plus deterministic one-way Workflowy renderer preserving `ROUTE:`/`Programs:` for historical `oc_view_find.page_facts`. |
 | `scripts/engine/seats/forks_migrate.py` | `import_inflight` (`oc.sh room fork import-inflight`) | Quarantined one-time idempotent pre-cutover cohort importer implementing the 5-way classifier (`already_imported`/`still_running`/`settled`/`crashed_unreported`/`unsettled`), deterministic mapping for real `ROUTE: PROCEED`/`PROCEED+NOTE`/restated/free-form `Programs:`/birth-metadata `manager_session`+`forked_from`, and 3-runtime native final-message `RING: AT END` precedence; skips `settled` & `crashed_unreported` non-fatally while failing loudly on `still_running`/unparseable unsettled receipts; zero runtime fallback in `oc_seat.py`. |
-| `scripts/oc_seat.py` | `cmd_report`, `retitle_launched`, `fork_wait` | `cmd_report` commits `ForkReports.record(...)` FIRST then renders Workflowy one-way; `retitle_launched` uses typed fork state + `launched_conductors` covering `cc-`, `ses_`, and `agy-`; `fork_wait` reads committed rows strictly via `Room.fork_report` (`ring_mode='at_end'→'program'`, `'now'→'launch'`, absent row fails closed `EXIT_ATTENTION` non-zero with no ring). All `RING_LINE`, `PROGRAMS_BLOCK`, `FORK_REPORT`, inline `ROUTE:`, `^Worker:.*forklift of`, and `^Worker:` regexes deleted; `ring_choice` deleted or pure over the committed row. |
-| `scripts/oc_manager_fork.py` | `start_lock`, `start`, `start_conductor`, `start_conductor_return` | Reads doorbells/modes from `seat_roles` and fork status/dispositions from `Room.fork_report`; retains per-Manager `manager-forks/<manager>.json` start claim lock, `packages/seatbases.json`, and `first-inputs/` outside `engine.sqlite3`. |
+| `scripts/oc_seat.py` | `start_manager_fork`, `_start_manager_fork_agy`, `manager_fork_call`, `fork_precheck`, `live_manager_forks`, `cmd_report`, `retitle_launched`, `fork_wait` | Self-fork invocation proof (`manager_fork_call`: Claude JSONL tail search with `FORK_CALL_*` rules vs Neon host-bound `native_witness`) and live fork count (`live_manager_forks` / `fork_precheck` against `MAX_LIVE_MANAGER_FORKS = 12`, `oc_claude.UNSENT_GRACE = 3900 s`, `_fork_input_failure` marker; detailed in [opc-claude-seats.md](opc-claude-seats.md)). `cmd_report` commits `ForkReports.record(...)` FIRST then renders Workflowy one-way; `retitle_launched` uses typed fork state + `launched_conductors` covering `cc-`, `ses_`, and `agy-`; `fork_wait` reads committed rows strictly via `Room.fork_report` (`ring_mode='at_end'→'program'`, `'now'→'launch'`, absent row fails closed `EXIT_ATTENTION` non-zero with no ring). All `RING_LINE`, `PROGRAMS_BLOCK`, `FORK_REPORT`, inline `ROUTE:`, `^Worker:.*forklift of`, and `^Worker:` regexes deleted; `ring_choice` is pure over the committed row. |
+| `scripts/oc_manager_fork.py` | `start_lock`, `call_proof`, `start`, `start_conductor`, `start_conductor_return` | Proves OpenCode self-fork calls via `call_proof` (`own_shell` PID ancestry + `shellID`), reads doorbells/modes from `seat_roles` and fork status/dispositions from `Room.fork_report`; retains per-Manager `manager-forks/<manager>.{lock,json}` start claim lock (shared with Neon Manager forks), `packages/seatbases.json`, and `first-inputs/` outside `engine.sqlite3`. |

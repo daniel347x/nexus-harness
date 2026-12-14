@@ -1,6 +1,7 @@
 # Provider policy, subscription adapters, and billing seams
 
-**Beacon tag:** `opc-provider-billing`. Related tags: `opc-allocator` ([diagram](opc-allocator.md)),
+**Beacon tag:** `opc-provider-billing`. Related tags: `opc-claude-seats` ([diagram](opc-claude-seats.md)),
+`opc-allocator` ([diagram](opc-allocator.md)),
 `opc-usage-store` ([diagram](opc-usage-store.md)), `opc-proxy-plugins` ([diagram](opc-proxy-plugins.md)),
 `opc-neon-usage` ([diagram](opc-neon-usage.md)), `opc-stores` ([diagram](opc-stores.md)),
 `opc-runtime-code` ([diagram](opc-runtime-code.md)).
@@ -30,7 +31,7 @@ flowchart LR
         SUBPY["scripts/oc_subscriptions.py<br/>ADAPTERS (executable hooks only; set == subscription_providers)<br/>load · accounts · status · billing_account · conform<br/>read_usage · read_all · snapshot · switch_account · main"]
         API["scripts/oc_usage_api.py<br/>active_api_key · read_provider"]
         ADAP["External HTTP & Ledger Adapters<br/>oc_usage_{kimi,zai,grok,openrouter,ollama,<br/>opendesign,go,cmdcode,ledger}.py"]
-        NAT["Native Account Readers (untouched siblings)<br/>oc_claude_usage · chatgpt_accounts · oc_usage_neon"]
+        NAT["Native Account Readers (untouched siblings)<br/>oc_usage (Claude OAuth/frames · see opc-claude-seats.md) · chatgpt_accounts · oc_usage_neon"]
     end
 
     subgraph Billing["Unified Consumers (Zero Hardcoded Provider/Family Tables)"]
@@ -68,7 +69,7 @@ provider or agent stays null; OpenCode context tokens and unavailable call times
 
 | `meter_id` (`allocator-providers/2` `providers.<meter_id>`) | OpenCode `call_provider` | Family (`subscription_families`) | Credential / billing seam | Notes |
 |---|---|---|---|---|
-| `claude` | `anthropic` | `claude` | Enrolled Claude Code login (`oc_claude_usage`) | Multi-login (`keep_login`); switch modes `new_work`, `migrate`; no billing identity |
+| `claude` | `anthropic` | `claude` | Enrolled Claude Code login (`oc_usage.account_usage` / `_shared_claude_usage` / `_read_claude_usage`; see [opc-claude-seats.md](opc-claude-seats.md)) | Multi-login (`keep_login`); switch modes `new_work`, `migrate`; no billing identity (`oc_claude_usage.py` is the separate raw JSONL token-usage reporter) |
 | `chatgpt` | `openai` | `chatgpt` | Enrolled Codex login (`chatgpt_accounts`) + `billing-identity.ts` | Multi-login (`follow_active`); switch mode `activate`; billed through `billed_providers()` |
 | `grok` | `xai` | `grok` | OpenCode OAuth/key (`oc_usage_grok`) + `billing-identity.ts` | Direct-on-purpose (`xai` has no proxy `baseURL` in `config/opencode.json`; `direct_on_purpose: true` in `transport_routes.json`) |
 | `kimi` | `kimi-code-plan-global` | `kimi` | OpenCode key (`oc_usage_kimi`) | Single account (`main`) via `single_account_map()`; `parse_account_filter` resolves both `kimi` and `kimi-code-plan-global` |

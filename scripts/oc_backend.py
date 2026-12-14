@@ -196,6 +196,12 @@ def same_socket(a: str | None, b: str | None) -> bool:
 
 # ------------------------------------------------------------------------------------ settings
 
+# @beacon[
+#   id=oc-backend@load_settings,
+#   slice_labels=opc-claude-seats,
+#   kind=ast,
+#   comment=Read Claude routing switch and quota/cap thresholds from scripts/.oc_config.json (live claude_max_seats=50), overridden by env (OC_CLAUDE_MAX_SEATS, OC_CLAUDE_QUOTA_SEVEN_DAY, OC_CLAUDE_BACKEND) and falling back to hardcoded DEFAULTS (claude_max_seats=5, claude_quota_seven_day=0.97).,
+# ]
 def load_settings(config: dict | None = None, environ: dict | None = None) -> dict:
     """The routing switch and the quota thresholds: .oc_config.json, overridden by the environment."""
     env = os.environ if environ is None else environ
@@ -1037,7 +1043,7 @@ def _annual_quota_snapshot(records: list[dict], now: float, account: dict, crede
 #   id=oc-backend@quota_snapshot,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=Select the newest matching quota frame by observation time and cursor. An exact annual binding requires both projected generation and account witnesses; stale or elapsed native usage is unknown. The stored lane keeps its legacy window and paid entitlement behavior.,
+#   comment=Select the newest matching quota frame by (last_rate_limit_at, cursor_seq). Stored OAuth matches _frame_account/_frame_belongs_to, counts unattributed legacy frames for unset default epoch 0 when last_rate_limit_at >= claude_login_time (.credentials.json mtime), rewrites reset-passed windows to 0.0, treats unknown status as not exhausted, and joins _quota_usage (shared 120 s cache, swallowing errors) via extra_usage_entitlement. Annual bindings delegate to _annual_quota_snapshot (exact generation/account witnesses, 120 s freshness, elapsed windows unknown).,
 # ]
 def quota_snapshot(records: list[dict], now: float | None = None, login_at: float | None = None,
                    account: dict | None = None, *, include_extra_usage: bool = False,
@@ -1167,6 +1173,12 @@ def question_pages(ask: Callable, *args, **kwargs) -> list[dict]:
         cursor = page["cursor"]
 
 
+# @beacon[
+#   id=oc-backend@busy_sessions,
+#   slice_labels=opc-claude-seats,
+#   kind=ast,
+#   comment=Cap population reader: pages host v1 list(live=True, summary=True) including kept tombstones and filters by seat_busy (catalog.rules.is_busy). Used by quota_guard and oc_claude.launch_refusal.,
+# ]
 def busy_sessions(host: Any, *, wait: bool | None = None) -> list[dict]:
     """Every busy Claude session (seat_busy) as a summary row, from v1 ``list live=True``: the live set with its kept
     tombstones ([ap:BQKQDF] item 40: ``ask_live`` drops those), never the default window. Busy implies kept, so
@@ -1426,6 +1438,12 @@ def quota_line(snap: dict) -> str:
     return line
 
 
+# @beacon[
+#   id=oc-backend@start_lock,
+#   slice_labels=opc-claude-seats,opc-fork-lane,
+#   kind=ast,
+#   comment=Client-side flock on <host.socket_path.parent>/seat-start.lock (120 s budget) serializing self-fork precheck, quota_guard, and Claude launch/resume across processes beside Host.launch_lock.,
+# ]
 @contextmanager
 def start_lock(host: HostConnection, budget: float = 120.0):
     """Serializes the cap check with the launch it admits, across processes (one lock file beside the host socket)."""
@@ -1450,6 +1468,12 @@ def start_lock(host: HostConnection, budget: float = 120.0):
         os.close(fd)
 
 
+# @beacon[
+#   id=oc-backend@_annual_guard_snapshot,
+#   slice_labels=opc-claude-seats,
+#   kind=ast,
+#   comment=Build annual-lane quota admission by calling oc_usage.account_usage (monthly-first, falling back to _annual_quota_snapshot within 120 s freshness) and joining extra_usage_entitlement; native overage rejection wins over monthly figures and an unmeasured enabled toggle becomes unknown.,
+# ]
 def _annual_guard_snapshot(rows, account, binding, now) -> dict:
     from oc_usage import account_usage, current_claude_week
 
@@ -1491,7 +1515,7 @@ def _annual_guard_snapshot(rows, account, binding, now) -> dict:
 #   id=oc-backend@quota_guard,
 #   slice_labels=opc-basic,opc-claude-seats,opc-fork-lane,
 #   kind=ast,
-#   comment=D5 admission on the actual captured route. RESEARCH.explain support writers require subscription room from native or current same-login meter evidence and never use paid extra usage; Manager admission is unchanged. Annual quota retains its monthly-first meter and exact native rejection. Other stored OAuth and follow-up rules remain unchanged. The seat cap excludes Conductor forks; capable hosts supply quota_rows and the busy set, with the old one-read fallback.,
+#   comment=D5 Claude start/follow-up admission against load_settings thresholds: reads quota_rows (or list_all on older hosts), branches stored vs annual snapshot, enforces subscription-only on labels.row=='RESEARCH.explain' (with upfront _quota_usage meter check), warns-through weekly high on non-support follow-ups unless extra usage is disabled/exhausted, appends refusals to seat-refusals.jsonl via journal_guard_refusal (swallowing errors), and enforces the global seat cap over busy_sessions/counted_seat excluding conductor_fork(labels).,
 # ]
 def quota_guard(host: HostConnection, *, role: str, settings: dict | None = None, records: list[dict] | None = None,
                 exclude: str | None = None, now: float | None = None, out: Callable = print,
