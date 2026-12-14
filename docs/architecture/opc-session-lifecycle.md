@@ -2,7 +2,11 @@
 
 Beacon topic: `opc-session-lifecycle` (with Neon host nodes in `opc-neon-host`, caller gates in
 `opc-seat-lifecycle` and `opc-claude-seats`, OpenCode delivery in `opc-opencode-sessions`).
-Contract authority: P2 `[ap:DSXMTG]` rev 2.7 LOCKED (§3, §4.8.2, §4.13 N1, §5.2, §5.3, §7 M9, §9.1).
+Related checked host diagrams: [host store, tables and meta keys](opc-host-store.md) (`opc-host-store`),
+[Neon host](opc-neon-host.md) (`opc-neon-host`), [host core](opc-host-core.md) (`opc-host-core`),
+and [Claude host sessions](opc-claude-host-sessions.md) (`opc-claude-host-sessions`).
+Contract authority: P2 `[ap:DSXMTG]` rev 2.7 LOCKED (§3, §4.8.2, §4.13 N1, §5.2, §5.3, §7 M9, §9.1);
+source/store references verified against committed base `075bed7ddebd05bf6a65d8e3f07fefa5e48645fa` (P1 merged).
 This describes implemented behavior, not an attestation of resident activation.
 
 ## Birth attribution (W1-B Phase A1)
@@ -107,7 +111,7 @@ flowchart LR
     META --> ROOM["engine/room.py (Store.reader only) · programs / program(running=) / sessions(running=) / session(+accounting_owner,+assess) / holds / health"]
     SEATSQL["seats_tenures / seats_items / seats_duties / engine_heartbeat (read-only SQL)"] --> ROOM
     ROOM --> CLI["oc.sh room · read questions and explicit allocator, close and hold commands"]
-    PROC["scripts/proc_witness.py · stdlib /proc Z/X + boot_id"] --> HW["host.witness"]
+    PROC["scripts/engine/state/process.py (I-9 read_process/capture_witness)<br/>scripts/proc_witness.py CLI (deleted proc_witness/witness_matches;<br/>host.py:31,250 host.witness still imports deleted proc_witness)"] --> HW["host.witness"]
     ROOM --> HOLD["Room.holds(program, session, index_only=True)<br/>answered envelope plus data.ok is True"]
     HOLD --> FENCE["conductor_fence: CLI mutations exit 5<br/>wait arm and each lap: handed over or honest unknown"]
     HOLD --> PRE["OpenCode retired-conductor-guard plugin<br/>Claude dedicated PreToolUse callback<br/>Neon direct and lazy Workflowy pre_tool"]
@@ -149,7 +153,7 @@ code `turn_interrupted_by_exit` joins the card vocabulary.
 flowchart LR
     subgraph HOSTS["Runtime Host Core (Warm Restart Restages)"]
         CL_STORE["host.sqlite3:sessions<br/>last_completed_model_call + context_windows<br/>CARD_FORMAT 4→5 background restage"]
-        NE_STORE["host.sqlite3:agy_records + agy_cards<br/>agy_context.context_report (fat host-internal)<br/>Runtime._warm_backfill_slice card1.context restage"]
+        NE_STORE["host.sqlite3:agy_sessions + agy_sources + agy_delivery + agy_cards<br/>(retired agy_records dropped; agy_context.context_report reads<br/>agy_sources.last_model_invocation_json + unpaged agy_delivery)<br/>Runtime._warm_backfill_slice card1.context restage"]
         DIAG["Host RPC ONLY: agy_reads.answer<br/>mcp_context_context_status · oc_agy --diagnostics · oc_ask"]
         NE_STORE -->|"fat sibling (host-internal)"| DIAG
     end
@@ -161,14 +165,14 @@ flowchart LR
         NE_STORE --> ADP_N --> SC
     end
     subgraph ENGINE["Engine Room (store.py + meta + room)"]
-        META["Meta._plan (1 SQLite BEGIN IMMEDIATE tx)<br/>facts['card1'] (AGY_FACTS['context'] DELETED)<br/>full _card_context_fingerprint → META_KINDS 'session.context'<br/>(suppressed if seat.ended already fired for sid)"]
-        EV["engine_events<br/>'session.context' in oc_inbox_agent.RECORD_ONLY"]
+        META["Meta._plan (1 SQLite BEGIN IMMEDIATE tx)<br/>facts['card1'] (AGY_FACTS['context'] DELETED)<br/>full _card_context_fingerprint → queues 'session.context' in plan.events<br/>(suppressed if seat.ended already fired for sid)"]
+        EV["engine_events DROPPED at P1 (ENGINE_SCHEMA step 10; Tx.event/META_KINDS removed)<br/>'session.context' still listed in oc_inbox_agent.RECORD_ONLY"]
         RM["Room._session_data<br/>generation · account · display · prompt_drift · context"]
         SC --> META --> EV
         META --> RM
     end
     subgraph READERS["Zero-Fallback Consumers"]
-        APP["ClaudeList.follow(:1815–1925)<br/>reloads any cc-/agy- event → _merge_room_host<br/>lastContext & contextReadout (unknown if None;<br/>context_readout_for_uuid DELETED)"]
+        APP["ClaudeHostObserver.follow (alias ClaudeList, claude_live.py:2127)<br/>reloads any cc-/agy- event → _merge_room_host<br/>lastContext & contextReadout (unknown if None;<br/>context_readout_for_uuid DELETED)"]
         SB["switchboard/checks.py:context_of<br/>reads card/1.context (Claude RPC DELETED)"]
         CLI["oc_claude · oc_agy · oc_managers · oc_engage<br/>Room._session_data (neutral prompt_drift copy)"]
         EV --> APP
@@ -203,7 +207,7 @@ flowchart LR
    T -.->|"card/1 release and release.previous<br/>missing exact-generation witness becomes release_stuck at 300 s"| C
   D -->|"handover only"| O["OpenCode shell DELETE + busy wake interrupt"]
   DB -.-> Q["Room.closes / session / health · read-only"]
-  Q -.-> RA["oc_managers.reaping_health → server._reaping_status → paintReaping<br/>numeric/boolean projection; non-green on any fault"]
+  Q -.-> RA["oc_managers.reaping_health → server._reaping_status (paintReaping retired from sessions.js)<br/>numeric/boolean projection; non-green on any fault"]
 ```
 
 Only `terminating` rows with `absence_proved == 0` occupy teardown slots:
@@ -244,7 +248,8 @@ checklist, including `previous` generations, through the existing Catalog and
 Meta card adapters. Close identity and preemption evidence survive card
 construction too. Historical cards without that evidence remain readable;
 absence alone, without the complete legacy proof above, never fabricates release.
-The Catalog's internal derivation stamp is 4 (the public format is still
+The Catalog's internal derivation stamp is `CARD_FORMAT = 5` (`catalog/cards.py:42`; bumped
+through 4 for generation release checklists and 5 for context/account/display; the public format is still
 `card/1`), so pre-activation Claude cards restage through the existing bounded
 background runner. Neon's existing 64-row warm-list slices mark only gone
 executions whose stored release is missing from an otherwise published card,
@@ -318,9 +323,8 @@ resident/past-grace counts and the watch queue, projecting numeric `close_stuck`
 and `release_stuck`, boolean `host_durability_unhealthy` (true for degraded or
 unhealthy durability, or a non-empty unhealthy witness list), dict
 `closes_in_flight`, and `available`/`degraded` with a warning line;
-`transcription-pane/server.py:_reaping_status` calls it and
-`paintReaping` renders those numbers and booleans (never Room lists), staying
-non-green outside History while any fault or unavailable evidence exists.
+`transcription-pane/server.py:_reaping_status` calls it (`paintReaping` was retired from
+`transcription-pane/static/sessions.js`, leaving server-side `_reaping_status` and `#sessions-reaping` CSS).
 
 Existing by-hand closes stay compatible but outside this ledger: `oc.sh seat close`
 through `seat_turn.close` asks Claude's `close_input` or Neon's legacy `close`
@@ -340,7 +344,7 @@ Sources: `scripts/session_card.py:may_close,collection_bound,reason_obj,phase_re
 `scripts/claude_headless/close_task.py:admit,preflight,release_tick,terminal,retire_collection_items`;
 `scripts/claude_headless/syncer.py:release_session_watches,durability_health`;
 `scripts/engine/meta/items.py:project_closes`; `scripts/oc_managers.py:reaping_health`;
-`transcription-pane/server.py:_reaping_status`; `transcription-pane/static/sessions.js:paintReaping`.
+`transcription-pane/server.py:_reaping_status`.
 
 ## Send admission and delivery across the three runtimes
 
@@ -444,30 +448,34 @@ Sources: `scripts/session_card.py:NEON_BG_PROMPT_SUPPORTED,may_send`; `scripts/c
 `scripts/engine/door.py:ClaudeAdapter,AgyAdapter,OpenCodeAdapter`;
 `docs/measurements/host-reaper/m9-neon-bg-prompt.json`.
 
-## The per-generation `source` row: its writers and its readers
+## The per-generation `source` row (`agy_sources`): its writers and its readers
 
-Each Neon generation has one `agy_records` row of kind `source`, keyed by execution and
-generation: the native transcript reference (`path`, `artifact_root`, `native_session_id`)
-and what the host has observed of it (`offset`, `prefix_sha256`, `last_step`, `ok`,
-`pending`, `prefix_ok`, `reconciled`, `continuity_lost`, `reason`). Rows are never deleted
-while the execution's records stand, so every superseded generation keeps its row.
+Each Neon generation has one `agy_sources` row in `host.sqlite3`, keyed by `(host_uuid, generation)`
+(one of the five typed Neon control tables replacing the retired `agy_records` table dropped by
+`Store.__init__`; see [host store](opc-host-store.md)): the native transcript reference
+(`path`, `artifact_root`, `native_session_id`) and what the host has observed of it
+(`offset`, `prefix_sha256`, `tail_sha256`, `last_step`, `file_identity`, `pending`,
+`prefix_ok`, `reconciled`, `continuity_lost`, `reason`, `attached_prior_offset`,
+`attached_prior_last_step`, `last_model_invocation_json`, `body_json`). Rows are never deleted
+while the execution's records stand, so every superseded generation keeps its row until
+`Host.forget_neon` / `run_neon_forget` deletes `NEON_FORGET_TABLES`.
 
 ```mermaid
 flowchart LR
-  subgraph WRITERS["Writers (unchanged ledger append/update; rows retained until P4 N1 forget)"]
-    OBS["Transcript.observe -> observed (path, native_session_id, offset, prefix)"]
+  subgraph WRITERS["Writers (Store.agy_put/agy_put_encoded; rows retained until Host.forget_neon)"]
+    OBS["Transcript.observe -> observed (path, native_session_id, offset, prefix, last_model_invocation_json)"]
     UNAV["Transcript.unavailable -> unavailable (prefix_ok=False / continuity_lost, pathful or pathless)"]
     ATTACH["reconcile_history_on_attach -> observed (seeded) | awaiting_hook (pathless, offset=0) | unavailable"]
   end
-  SRC["agy_records kind=source (execution, generation)"]
+  SRC["host.sqlite3:agy_sources (host_uuid, generation)<br/>(retired agy_records dropped; Store.agy_get/agy_records('source') route here)"]
   CLS["Writer-owned total classifier: agy_context.classify_source (§5.3a, N11)<br/>-> corrupt | unavailable | observed | awaiting_hook"]
-  subgraph HOST_READERS["Host-internal readers (unchanged in H4.2; zero host restart)"]
-    CARD["neon_card / card_body / collector / observer / delivery: current generation only"]
-    MULTI["host multi-gen scans: skip offset==0 / <=capture_base_offset"]
+  subgraph HOST_READERS["Host-internal readers"]
+    CARD["neon_card / agy_reads.card_body / agy_observer_worker / agy_delivery: current generation only<br/>(collector.py passes source={} without querying agy_sources)"]
+    MULTI["host multi-gen scans (agy_context / agy_lifecycle / antigravity): skip offset==0 / <=capture_base_offset"]
   end
-  subgraph EXT_READERS["External / cross-generation readers"]
-    USAGE["oc_usage_neon.read_calls (H4.2): calls classify_source; enforces generation-independent possible_generations witness<br/>(fails closed on corrupt, any possible gen with continuity_lost, or possible gen lacking intact observed g'>=gen;<br/>zero-work pathless attaches benign)"]
-    CONV["History & U06-L5 conversation readers: read native rows & events (never source rows)"]
+  subgraph EXT_READERS["External / cross-generation direct RO SQLite readers"]
+    USAGE["oc_usage_neon.read_calls (H4.2): queries agy_sources/agy_sessions/agy_sends, calls classify_source;<br/>enforces generation-independent possible_generations witness (fails closed on corrupt, continuity_lost, or uncovered gen)"]
+    CONV["History &amp; conversation readers (adapters/agy_transcript.py, oc_history.reduce_antigravity):<br/>read transcript_full.jsonl on disk (no stored native-body or events table);<br/>agy_transcript.read_synthetic_steps reads agy_sends + agy_sources directly RO"]
   end
   OBS --> SRC
   UNAV --> SRC
@@ -475,6 +483,7 @@ flowchart LR
   SRC --> CARD
   SRC --> MULTI
   SRC --> CLS --> USAGE
+  SRC --> CONV
 ```
 
 - **A pathless row is a normal state, not damage.** A generation attached with no prior
@@ -483,22 +492,29 @@ flowchart LR
   `path`); one with no prior reference gains a path at its first hook; a generation closed or superseded
   before that hook keeps its pathless row for good.
 - **One total writer-owned classifier (`agy_context.classify_source`, P2 §5.3a, N11).**
-  Host-internal single-generation and capture-chain readers keep their scoped reads unchanged.
-  External cross-generation readers (`oc_usage_neon.read_calls`) classify every `source` row
-  exclusively through `agy_context.classify_source` (`corrupt` → `unavailable` before `observed` →
-  `observed` → `awaiting_hook` → `corrupt` catch-all) and enforce the generation-independent
+  Host-internal single-generation and capture-chain readers keep their scoped reads through
+  `Store.agy_get('source', …)` and `Store.agy_records('source', …)`, which query the typed `agy_sources`
+  table (`agy_records` as a SQL table is dropped). External cross-generation usage readers
+  (`oc_usage_neon.read_calls`) query `agy_sources` directly and classify every row exclusively through
+  `agy_context.classify_source` (`corrupt` → `unavailable` before `observed` →
+  `observed` → `awaiting_hook` → `corrupt` catch-all), enforcing the generation-independent
   `possible_generations` completeness witness: failing closed on any `corrupt` row, any
   submitted generation with `continuity_lost=True` (current or superseded), or any submitted
   generation lacking intact `observed` coverage at `g' >= gen`, while treating zero-work
   pathless attaches as benign.
-- History's Neon adapter and the conversation readers do not read `source` rows; they read
-  stored `native` rows and host `events`.
+- **Conversation & History readers (`host.sqlite3` is control-only).** `host.sqlite3` retains no stored
+  native conversation-body rows or v1 `events` payload table (`Store.__init__` drops them; see
+  [host store](opc-host-store.md)). History (`oc_history.reduce_antigravity`) and conversation readers
+  read native bodies directly from disk (`transcript_full.jsonl`) via `scripts/adapters/agy_transcript.py:read_session`,
+  while `agy_transcript.read_synthetic_steps` opens `host.sqlite3` directly read-only and queries
+  `agy_sends` and `agy_sources` (`generation -> native_session_id`) for synthetic-step attribution.
 
-Sources: `scripts/claude_headless/agy_context.py:SourceStatus,classify_source,Transcript.source,Transcript.unavailable,Transcript.observe`;
+Sources: `scripts/claude_headless/store.py:agy_control_schema,agy_get,agy_records` (methods reading typed `agy_sources`);
+`scripts/claude_headless/agy_context.py:SourceStatus,classify_source,Transcript.source,Transcript.unavailable,Transcript.observe`;
 `scripts/claude_headless/agy_lifecycle.py:reconcile_history_on_attach`;
-`scripts/claude_headless/card_writer.py:neon_card`; `scripts/claude_headless/agy_delivery.py`,
-`collector.py`, `agy_observer_worker.py`, `antigravity.py` (`agy_get('source', …)` and `agy_records('source', …)` call sites);
-`scripts/oc_usage_neon.py:read_calls`.
+`scripts/claude_headless/card_writer.py:neon_card`; `scripts/claude_headless/agy_reads.py:card_body`;
+`scripts/claude_headless/agy_delivery.py`, `agy_observer_worker.py`, `antigravity.py` (calling `Store.agy_get('source', …)` / `Store.agy_records('source', …)` over `agy_sources`; `collector.py` passes `source={}` without querying `agy_sources`);
+`scripts/oc_usage_neon.py:read_calls,_native_rows`; `scripts/adapters/agy_transcript.py:read_session,read_synthetic_steps`; `scripts/oc_history.py:reduce_antigravity`.
 
 ## Neon account switch, start gate, and machine quiet reading
 
@@ -531,7 +547,7 @@ flowchart TD
 
   subgraph STORE["host.sqlite3"]
     META["meta table: lifecycle.neon_gate {state, epoch, account, at, decider, reason}"]
-    RECS["agy_records / agy_cards: record.account, generation_history[].account, card1.account, inherited input outcome=unknown"]
+    RECS["agy_sessions (record.account, generation_history[].account)<br/>agy_sends (inherited input outcome=unknown) · agy_cards (card1.account)<br/>(retired agy_records table dropped)"]
   end
 
   subgraph CLI["Operator & meter callers"]
