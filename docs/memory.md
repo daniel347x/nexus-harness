@@ -13,9 +13,12 @@ not duplicated here. The Desk's standing permission is [ap:9CZAZP].
 The Slice Catalog topic is `opc-memory`.
 
 Memory seats accept a registered quick `agent` as well as the existing Claude
-`model` form. During the Claude crunch, `memory_seats` in
-`config/claude-crunch.json` chooses Grok 4.7 for the Desk and proxy; the user's
-`~/.config/opencode-companion/memory.json` overlay wins. Removing those choices
+`model` form. During a Claude crunch, `memory_seats` in
+`config/claude-crunch.json` can choose a temporary agent for a seat; the user's
+`~/.config/opencode-companion/memory.json` overlay wins. The first crunch chose Grok 4.7
+for the Desk and proxy; it ended and its file was retired on 2026-12-13 (`8cd82b088`), so
+the committed Claude defaults in `config/memory.json` apply (Opus 5.5 at xhigh for the Desk,
+at high for the proxy). Removing those choices
 returns to the committed Claude defaults, or set a seat's `agent` to `null` in
 the user overlay to use its `model`. An explicit user `model` without an
 `agent` also replaces the temporary agent choice. GPT is not a Desk or proxy choice, and
@@ -211,7 +214,8 @@ all programs); set `desk_feed` in the settings overlay to change them.
 
 Reports start automatically only for cards that ask Dan to decide (`to-dan`),
 at a qualifying Desk run's finish. While `config/claude-crunch.json` says
-`"desk_reports_auto": false` (Dan's Claude-less days, `scripts/claude_crunch.py`),
+`"desk_reports_auto": false` (Dan's Claude-less days, `scripts/claude_crunch.py`; no such
+file since 2026-12-13, `8cd82b088`, so reports start automatically again),
 that finish still enrolls the run but starts no writer, and the bare
 `oc.sh desk explain` waits; nothing owed is dropped. Any other card can have one on demand:
 **Generate report** in the App, or `oc.sh desk explain DR-…`. They live in

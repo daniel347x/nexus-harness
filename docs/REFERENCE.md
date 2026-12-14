@@ -546,9 +546,10 @@ reviewed, approved, sent). `--no-summary` leaves the account out: none is shown 
 model or agent runs, a question or tool mode included (every other account option yields to it), while
 `-v` still shows the rest of each block at once; `--summary-model MODEL[:EFFORT]` or `OC_VIEW_SUMMARY_MODEL` selects the standing account's sealed
 writer (default `claude-opus-5-5:high`, an unsuffixed model retains medium; refused beside a question).
-During the Claude crunch, `sealed_models` in `config/claude-crunch.json` chooses
-ordinary `openai/gpt-6.1-sol` for the standing writer and selector at xhigh and
-the ask checker at high. Explicit flags and their environment overrides still
+During a Claude crunch, `sealed_models` in `config/claude-crunch.json` can choose
+other writers: the first crunch chose ordinary `openai/gpt-6.1-sol` for the standing writer and selector at xhigh and
+the ask checker at high. That crunch ended and its file was retired on 2026-12-13 (`8cd82b088`), so the Claude
+choices and print route apply. Explicit flags and their environment overrides still
 win. `sealed_opencode: true` enables only OpenCode's public
 `experimental.generate.text` stopgap: one stateless combined prompt, explicit
 model and effort, no tools, MCP or session history. Its reply has no usage,
@@ -560,8 +561,9 @@ existing Claude choices and print route.
 
 `--research-agent AGENT` or `OC_VIEW_RESEARCH_AGENT` selects the gatherer for standing-account builds over the
 budget and for every question (the `boom_gatherers` ladder, initially Grok 4.7 xhigh, then GLM 5.4 max;
-while `config/claude-crunch.json` names a ladder, its rungs replace the page's for the boom: Dan's Claude-less days,
-`scripts/claude_crunch.py`);
+while `engine.sqlite3` holds an enabled `crunch_overlay:boom` ladder, its rungs replace the page's for the boom: Dan's
+Claude-less days, set or removed with `oc.sh room allocator ladders --scope crunch_overlay:boom`, `scripts/claude_crunch.py`;
+the crunch file's old `seat_ladders` key is retired and ignored);
 an unknown name warns and uses
 the next default, and never refuses. **`--no-chinese`** (or
 `OC_VIEW_NO_CHINESE=1`) runs no Chinese-provider model anywhere in the build (the gatherer below); it is automatic
@@ -968,7 +970,8 @@ window share appears only when known; older answers report that the largest sing
 gone. `No new answer` names an exhausted role without a usable answer file; any previous saved answer stays available.
 Overrides, each flag beating its environment
 twin (an unknown agent warns and uses the default; a model that is not a Claude id refuses, and an unsuffixed Claude
-model takes `xhigh`; under both, a ladder `config/claude-crunch.json` names replaces the page's for the boom):
+model takes `xhigh`; under both, an enabled `crunch_overlay:boom` ladder in `engine.sqlite3` replaces the page's for
+the boom):
 `--answer-agent` ·
 `OC_VIEW_ANSWER_AGENT`, `--research-agent` · `OC_VIEW_RESEARCH_AGENT`, `--helper-agent` · `OC_VIEW_HELPER_AGENT`
 (the gatherer's helpers, `quick-ds41go-flash`; `quick-haiku55-high` under the no-Chinese rule), `--combiner-model` ·
