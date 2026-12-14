@@ -606,14 +606,20 @@ def _previous_runs(cfg) -> list[dict]:
         return claims.list_runs()
 
 
+_WINDOW_ANCHOR_STATES = frozenset({"running", "finished"})
+
+
 def _window(since, previous, now) -> tuple[int, int]:
+    """Compute [since, until]; default anchors on the newest run with state running or finished."""
     if since is not None:
         match = re.fullmatch(r"([1-7])d", since)
         if not match:
             raise ValueError("--since must be 1d through 7d")
         start = now - timedelta(days=int(match.group(1)))
     else:
-        prior = _instant(previous["until"]) if previous else now - timedelta(days=1)
+        runs = [previous] if isinstance(previous, dict) else (previous or ())
+        anchor = next((run for run in runs if run.get("state") in _WINDOW_ANCHOR_STATES), None)
+        prior = _instant(anchor["until"]) if anchor else now - timedelta(days=1)
         start = max(now - timedelta(days=7), min(prior, now - timedelta(days=1)))
     return _milliseconds(start), _milliseconds(now)
 
@@ -691,7 +697,7 @@ def _start_run(args, cfg):
     from oc_backend import SeatError
 
     previous = _previous_runs(cfg)
-    if previous and previous[0].get("session"):
+    if previous and previous[0].get("state") == "running" and previous[0].get("session"):
         try:
             busy = oc_claude.status(previous[0]["session"])["busy"]
         except SeatError as error:
@@ -702,7 +708,7 @@ def _start_run(args, cfg):
                   f"Claim writer {previous[0]['session']} is still busy; no new run started.")
             return 0, None
     now = _now()
-    since, until = _window(getattr(args, "since", None), previous[0] if previous else None, now)
+    since, until = _window(getattr(args, "since", None), previous, now)
     root = Path(cfg["state_dir"]).expanduser() / "claims/runs"
     claims = _claims_store(cfg)
     try:
@@ -753,11 +759,10 @@ def _start_run(args, cfg):
                     run, day.isoformat(), turn_count=bundle.turns,
                     digest_sha=hashlib.sha256(bundle.markdown.encode("utf-8")).hexdigest())
                 day += timedelta(days=1)
-            claims.update_run(run, summary={"digests": digests})
+            run_data = claims.update_run(run, summary={"digests": digests})
 
             def message(execution_id):
-                claims.update_run(run, session_id=execution_id)
-                return _first_message(claims.get_run(run), folder, cfg, execution_id)
+                return _first_message(run_data, folder, cfg, execution_id)
 
             receipt = seats.start_seat("claim-writer", folder, message,
                                        **cfg["seats"]["claim_writer"], extra_labels={"run": run})
@@ -780,7 +785,7 @@ def _start_run(args, cfg):
 #   id=memory-claims@cmd_claims_run,
 #   slice_labels=opc-memory,opc-addressing,
 #   kind=ast,
-#   comment=Any caller may start one unattended claim-writer run after ingesting levels one and two; allocates the CW id and creates the durable run row in claims.sqlite3 before launching the explicitly configured frontier seat, builds Eastern-day DigestBundles and helper prompts from that store, and reports SeatError as exit three without retry.,
+#   comment=Any caller may start one unattended claim-writer run after ingesting levels one and two; checks previous-run session busyness only when the newest run is state running with a recorded session, anchors the default window on the newest run with state running or finished (skipping starting/failed), allocates the CW id and creates the durable run row in claims.sqlite3 before launching the explicitly configured frontier seat, records session_id only after seats.start_seat returns, builds Eastern-day DigestBundles and helper prompts from that store, and reports SeatError as exit three without retry.,
 # ]
 def cmd_claims_run(args, cfg) -> int:
     """One run at a time; no caller restriction and no vector prerequisite."""
