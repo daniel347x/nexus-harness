@@ -233,6 +233,12 @@ def classify(kinds, *, sender: str | None = None, program: str | None = None, st
     return table.classify(kinds, sender=sender, program_class=lambda: program_class(program, store=store))
 
 
+# @beacon[
+#   id=engine-seats@window,
+#   slice_labels=opc-engine,opc-desk-delivery,
+#   kind=ast,
+#   comment=The batch window in seconds: the delivery table's own, always; Dan's fifteen minutes when the table cannot be read, so a broken install never stops the batch.,
+# ]
 def window(table: Table | None = None) -> float:
     """The batch window in seconds: the table's, always (no posture read); Dan's 15 minutes when the table cannot be
     read, so that a broken install never stops the batch."""
@@ -242,6 +248,12 @@ def window(table: Table | None = None) -> float:
         return UNREAD_WINDOW
 
 
+# @beacon[
+#   id=engine-seats@kind_of,
+#   slice_labels=opc-engine,opc-desk-delivery,
+#   kind=ast,
+#   comment=A message's kinds from where it is already structured, else None for free text: the allocator's headline kinds by one regular expression, a known notice sender's notice, or a message opening addressed to Dan or an RTM halt by regular expressions. The delivery table classifies on these.,
+# ]
 def kind_of(sender: str | None, text: str | None) -> tuple[str, ...] | None:
     """A message's kinds from where it is already structured, or None for free text (the inbox's disposition classes
     it). The allocator's: its headline's kinds (``🎛️ Allocator-NNN → Manager · ‹kind›[ | ‹kind›] · …``), else

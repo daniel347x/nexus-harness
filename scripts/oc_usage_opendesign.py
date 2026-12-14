@@ -126,6 +126,12 @@ def _fetch_billing(fetch: Callable, headers: dict) -> dict:
     return result
 
 
+# @beacon[
+#   id=oc-usage-opendesign@parse_opendesign,
+#   slice_labels=opc-pool-choice,opc-provider-billing,
+#   kind=ast,
+#   comment=Normalize Open Design's Coding Plan windows for deepseek-v4.1-flash in credits after a strict shape check, with the separate subscription and recharge wallets in USD; never guessed dollars or a synthetic month.,
+# ]
 def parse_opendesign(body: Any) -> dict:
     """Normalize actual app-shaped windows in credits, never guessed dollars or a synthetic month."""
     funding = body.get("funding") if isinstance(body, dict) else None
@@ -280,7 +286,7 @@ def render_opendesign(reading: dict) -> list[str]:
 
 # @beacon[
 #   id=oc-usage-opendesign@opendesign_usage,
-#   slice_labels=opc-basic,opc-provider-billing,
+#   slice_labels=opc-basic,opc-provider-billing,opc-pool-choice,
 #   kind=ast,
 #   comment=Read the saved Vela prod control login in memory; discover the current workspace and fetch DeepSeek Flash funding windows plus separate subscription and recharge wallet balances. Reuse the shared last-good cache and backoff; returned windows alone are meters and rejected logins name the full Vela sign-in command. Never writes credentials or calls a model.,
 # ]

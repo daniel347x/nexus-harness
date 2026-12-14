@@ -2984,6 +2984,12 @@ def _current_generation_last_input(record):
     return prior is None or prior.get('last_input_uuid') != current
 
 
+# @beacon[
+#   id=opc-neon-host@system_prompt_for,
+#   slice_labels=opc-agents-prompts,opc-neon-host,
+#   kind=ast,
+#   comment=The prompt text a Neon setup, fork or attach sends: the execution record's stored system_prompt, else generation-1/system-prompt.txt; the launch snapshot, never recomposed and never read on a control read.,
+# ]
 def system_prompt_for(record):
     """Use the immutable launch snapshot on explicit setup, fork or attach, never on a control read."""
     prompt = record.get('system_prompt')

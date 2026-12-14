@@ -441,7 +441,7 @@ def oc_fork(sid: str, before: str | None = None) -> tuple[int, Any]:
 
 # @beacon[
 #   id=oc-client@oc_delete,
-#   slice_labels=opc-opencode-sessions,opc-stores,
+#   slice_labels=opc-opencode-sessions,opc-stores,opc-engine-stores,
 #   kind=ast,
 #   comment=Invoke native persistent session deletion including linked children; unlike interrupt or archive this removes conversation data. Eligibility and verified originals belong to the History caller rather than this transport wrapper.,
 # ]

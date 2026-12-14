@@ -635,7 +635,7 @@ def _ensure_decision_for_item(item: dict, *, decider: str, now: float) -> str:
 
 # @beacon[
 #   id=oc-inbox-agent@admit,
-#   slice_labels=opc-allocator-agent,
+#   slice_labels=opc-allocator-agent,opc-desk-delivery,
 #   kind=ast,
 #   comment=Admit a local synchronous inbox item for check-in, pending relay, alert or ring, retaining its sender, reply route and delivery class. Local arrived alone makes it visible; Mail steers instead use queue reservation, atomic seats+msg binding and on_mail_settled. A typed local question opens its one D-n outside the Seats transaction, keyed inbox:n, for later holds and Desk offers to reuse.,
 # ]
@@ -718,7 +718,7 @@ def delivery_of(item: dict, *, urgent: bool = False):
 
 # @beacon[
 #   id=oc-inbox-agent@hold,
-#   slice_labels=opc-allocator-agent,
+#   slice_labels=opc-allocator-agent,opc-desk-delivery,
 #   kind=ast,
 #   comment=The inbox's disposition for anything that needs a decision: item N joins the next batch with the inbox's one- or two-line summary and the sender's recommendation, its class the delivery table's (delivery_of, engine.seats.policy) and the deciding kind recorded on the item (delivery_kind: hold, urgent or finding for free text, else the event or notice kind recorded where it entered): at once (urgent: the keeper sends it now) for what the table sends at once (a held message of a program Dan waits on or a critical one, the model's --urgent on free text, a class recorded where it entered), else batch; an urgent item the batch's one rule leaves to the Desk first (engine.seats.batch._desk_first: a message held by the hold row, a program's question or a HALT stated only in its words; a question ring) is offered to the Desk before the primary, which gets at once what the Desk does not take, and the result and the log say so (desk_first); the first item into an empty window opens it at the table's window (15 minutes, always: no posture read). A class recorded where the item entered (a ring, a notice) outranks the model's --urgent. A retired holder is refused. A ring the keeper decided is held by oc_inbox_agent.ring (wake=False): a script's disposition, not a wake of the inbox. A non-log-only hold also opens the item's one D-N decision when it carries none (Docket.open, outside the seats transaction, keyed inbox:<n> or its integer message id, referenced by 📥<n>) and stamps decision_id; an item that already carries one keeps it, with zero extra docket writes.,
 # ]
@@ -1436,7 +1436,7 @@ def ring_facts(watch_entry: dict, code: int, output: str, *, kind: str, facts_re
 
 # @beacon[
 #   id=oc-inbox-agent@ring,
-#   slice_labels=opc-allocator-agent,
+#   slice_labels=opc-allocator-agent,opc-desk-delivery,
 #   kind=ast,
 #   comment=The delivery of one ring the keeper decided (engine.switchboard.watches), its class the delivery table's for the ring's event and program (the Switchboard's verdict, else engine.seats.policy), the ring's own kind recorded beside its event (ring_kind: halt, partial, question, finished, gone …): at once, an urgent item the keeper sends to the primary on its next pass, whoever is on duty (a question ring is offered to the Desk first, engine.seats.batch._desk_first; a HALT, PARTIAL, finish, death or error stop keeps the primary's copy first); batch, the role's queue (folded into a check-in item for the same program, or held for the batch; a HALT also nudges the inbox's holder, resolved at the ring's own clock, to apply its halt bar); log only, journalled and never sent. A stop a live fork doorbell claims is written claimed (a HALT never is). A newer ring supersedes the watch's earlier stop still only held. A rest or a wait the table sends anyway (NORMAL: an unreadable table sends everything) is said as itself and is no stop: never claimed, it supersedes nothing. A program's finish sent at once clears the Manager's waited-on mark. → {n, to, summary, delivery}.,
 # ]

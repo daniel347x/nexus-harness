@@ -384,7 +384,7 @@ def _read_locked(spec: dict[str, Any], account: dict, api_key: str, identity: st
 
 # @beacon[
 #   id=oc-usage-api@read_provider,
-#   slice_labels=opc-basic,opc-provider-billing,
+#   slice_labels=opc-basic,opc-provider-billing,opc-pool-choice,
 #   kind=ast,
 #   comment=Dispatch explicit provider readers and credential_id-selected keys through the identity cache/backoff; preserve provider plan on cache hits, map rejected credentials to auth_needed and admission failures with last-good to stale, and retain true observation age and secret-free normalized readings. An ordinary (unforced) read hands its reading to the provider's declared meter wake (oc_usage_wake.after_read) only when wake=True; forced --refresh-only or wake=False reads never wake.,
 # ]

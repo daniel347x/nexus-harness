@@ -474,6 +474,12 @@ def peak_families(*, path: str | Path | None = None) -> frozenset[str]:
                      if row["peak_band_bump"])
 
 
+# @beacon[
+#   id=allocator-providers@deepseek_pools,
+#   slice_labels=opc-allocator,opc-pool-choice,
+#   kind=ast,
+#   comment=The subscription families that draw on the shared DeepSeek capacity pools (deepseek_pool in config/allocator-providers.json): ollama, go, cmdcode and opendesign at the pin.,
+# ]
 def deepseek_pools(*, path: str | Path | None = None) -> frozenset[str]:
     """The families that draw on the shared DeepSeek capacity pools."""
     return frozenset(family for family, row in load_provider_data(path)["subscription_families"].items()

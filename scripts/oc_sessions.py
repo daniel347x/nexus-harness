@@ -1433,6 +1433,12 @@ async def set_persist(progs: list[Program], cores: set[str], on: bool) -> int:
     return failed
 
 
+# @beacon[
+#   id=oc_sessions@_delete,
+#   slice_labels=opc-engine-stores,opc-history,
+#   kind=ast,
+#   comment=Delete OpenCode sessions by HTTP, one unconditional DELETE /api/session/<id> per id (OpenCode's own Session.remove); a 404 counts as already gone. The door of OpenCodeTrim.forget and oc.sh sessions --delete.,
+# ]
 def _delete(sids: list[str]) -> tuple[int, int]:
     """DELETE each session in order. → (deleted, failed). A 404 counts as already gone (a parent's delete took it)."""
     ok = failed = 0

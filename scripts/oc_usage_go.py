@@ -32,7 +32,7 @@ def _reset(value):
 
 # @beacon[
 #   id=oc-usage-go@parse_go,
-#   slice_labels=opc-basic,
+#   slice_labels=opc-basic,opc-pool-choice,
 #   kind=ast,
 #   comment=Normalize Go's reported rolling weekly and monthly integer percentages and exact ISO resets; retain missing fields as unknown and allowlisted window statuses without inventing a plan billing anchor or extra-usage setting.,
 # ]
@@ -87,7 +87,7 @@ def render_go(reading: dict) -> list[str]:
 
 # @beacon[
 #   id=oc-usage-go@go_usage,
-#   slice_labels=opc-basic,opc-provider-billing,
+#   slice_labels=opc-basic,opc-provider-billing,opc-pool-choice,
 #   kind=ast,
 #   comment=Read Go's actual account counters from inference/go/v1/usage with the active or explicitly referenced saved opencode-go Bearer key through the shared identity-bound cache and backoff; no model call credential write or estimated allowance.,
 # ]

@@ -302,6 +302,12 @@ def source_text(source: dict) -> str:
 
 # ---------------------------------------------------------------------------------------------- the check
 
+# @beacon[
+#   id=oc-engine@keeper_reading,
+#   slice_labels=opc-engine,opc-engine-check,
+#   kind=ast,
+#   comment=The check's one read of the keeper's newest pass as a client of the store: Store.open within patience, then Seats' heartbeat reader (health.keeper) giving pass, at, pid and errors; an empty dict when the keeper never ran on this store, an error when it cannot be opened or read in time (a missing file is never created).,
+# ]
 def keeper_reading(*, patience: float = PATIENCE) -> dict:
     """The keeper's newest pass as a client of the store sees it: ``Store.open`` (as every caller opens it, waiting at
     most ``patience`` for another process's transaction), then Seats' heartbeat reader (``health.keeper``, the one the
@@ -1198,6 +1204,12 @@ def _within(seconds: float, read) -> dict:
     return box.get("value", {"error": f"no answer within {seconds:g} s"})
 
 
+# @beacon[
+#   id=oc-engine@diagnose,
+#   slice_labels=opc-engine,opc-engine-check,
+#   kind=ast,
+#   comment=Why a silent keeper is silent, the first that applies: stopped, unreadable, restarting, frozen or hung, from systemd's unit record, whether the store could be read, and whether systemd restarted it since the last look.,
+# ]
 def diagnose(unit: dict, readable: bool, restarting: bool) -> str:
     """Why the keeper is silent, the first that applies: stopped · unreadable · restarting · frozen · hung."""
     if not unit.get("installed") or unit.get("active") in ("inactive", "failed", "deactivating"):
@@ -2725,6 +2737,12 @@ def main(argv=None) -> int:
         return 75
 
 
+# @beacon[
+#   id=oc-engine@_main,
+#   slice_labels=opc-engine,opc-engine-check,opc-runtime-code,
+#   kind=ast,
+#   comment=The engine CLI's verbs. run is what oc-engine.service starts: Store.open, a SourceKeeper carrying the source identity it started from, capture.arm before the first pass, then Keeper.run; pass is one pass by hand; the other verbs are status, capture, restart, check, daily and install.,
+# ]
 def _main(argv=None) -> int:
     for stream in (sys.stdout, sys.stderr):
         try:

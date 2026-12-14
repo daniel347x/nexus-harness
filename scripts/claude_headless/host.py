@@ -3283,7 +3283,7 @@ class Host:
 
     # @beacon[
     #   id=opc-neon-host@Host.remove_neon_files,
-    #   slice_labels=opc-neon-host,opc-stores,
+    #   slice_labels=opc-neon-host,opc-stores,opc-engine-stores,
     #   kind=ast,
     #   comment=Executor-only file step of a Neon forget: deletes the execution's run folder claude-headless/antigravity/<host_uuid>/ and nothing else. Leaves ~/.gemini untouched (native .db, -wal, -shm, brain/<id>/, and shared summaries); an already-absent folder succeeds so crash retries complete.,
     # ]
@@ -3353,7 +3353,7 @@ class Host:
 
     # @beacon[
     #   id=opc@Host.remove_forget_files,
-    #   slice_labels=opc-claude-host-sessions,opc-stores,
+    #   slice_labels=opc-claude-host-sessions,opc-stores,opc-engine-stores,
     #   kind=ast,
     #   comment=Executor-only file removal step of a Claude forget: deletes the forgotten conversation's run folder, native transcript, and native subagent transcripts after History verified the full original.,
     # ]
@@ -3375,7 +3375,7 @@ class Host:
 
     # @beacon[
     #   id=opc@Host.run_forgets,
-    #   slice_labels=opc-basic,opc-claude-host-sessions,opc-host-store,
+    #   slice_labels=opc-basic,opc-claude-host-sessions,opc-host-store,opc-engine-stores,
     #   kind=ast,
     #   comment=Delete surviving control tables in adaptive exact-owner batches, yield to socket I/O, remove admitted run files off-loop and finish the tombstone without a row Projector or legacy payload table.,
     # ]
