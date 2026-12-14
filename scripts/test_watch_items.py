@@ -363,6 +363,78 @@ def test_a_missed_intake_replays_committed_rows_without_a_new_host_card(monkeypa
     assert len(queue.read(meta.store, "watch")["items"]) == 1
 
 
+def rewrite_session_row(meta, sid, *, items=None):
+    """Write a session's index row again through the index's own writer, which gives it a new version, so the watch
+    intake reads it again (as the live rewrite of 12-12 19:12:54 UTC did); ``items`` replaces its stored card's items."""
+    from engine.meta import index
+    row = index.session(meta.store, sid)
+    if items is not None:
+        row["facts"]["card1"]["items"] = items
+    with meta.store.write("meta") as tx:
+        index.put_sessions(tx, [row])
+
+
+def stored_legacy_card(meta, feeds, sid, legacy, *, at):
+    """The live shape behind D-457: a session's indexed card that still lists an item under a combined code from before
+    the codes closed (a card publishing one today is refused at intake by session_card.reason_obj): the card is indexed
+    clean, then its stored card is given the legacy item through the index's own writer."""
+    feeds["claude"].put(card(sid, generation=3))
+    assert meta.step(at)["errors"] == []
+    rewrite_session_row(meta, sid, items=[legacy])
+
+
+def test_a_recorded_legacy_code_cause_is_reused_unchanged_and_its_intake_page_commits(monkeypatch):
+    """D-457: a cause recorded while its combined code was still admitted (the live watch n=48 and n=51 hold
+    'stalled:advisory') answers by its own key, unchanged and with no write; the intake page carrying its card commits,
+    and nothing in the same pass judges the settled row again."""
+    from session_card import DIAG_CODES
+    from engine.meta import index
+    w = watch()
+    meta, feeds, _ = build()
+    legacy = item("stalled:advisory")
+    stored_legacy_card(meta, feeds, C1, legacy, at=T0)
+    with monkeypatch.context() as earlier:   # the intake under the code list as it stood when the cause was recorded
+        earlier.setattr(w, "DIAG_CODES", (*DIAG_CODES, "stalled:advisory"))
+        assert meta.step(T0 + 1)["errors"] == []
+    [opened] = queue.open_items(queue.read(meta.store, "watch"))
+    n = opened["n"]
+    assert opened["item"]["key"] == legacy["key"]
+    w.dispose(meta.store, n, by={"kind": "watch_seat", "ref": f"item:{n}", "attested": False}, how="dan", at=T0 + 2)
+
+    def recorded():
+        return [[dict(r) for r in rows] for rows in (
+            meta.store.read("SELECT state, at, body FROM seats_items WHERE role='watch'"),
+            meta.store.read("SELECT * FROM seats_item_keys"))]
+    before = recorded()
+    changes = meta.store.db.total_changes
+    assert w.raise_item(meta.store, copy.deepcopy(legacy), source="card") == n   # reused, before any code check
+    assert meta.store.db.total_changes == changes
+    rewrite_session_row(meta, C1)   # the row read again, its card unchanged
+    assert meta.step(T0 + 5)["errors"] == []
+    assert recorded() == before   # the same row and key, byte for byte: nothing written, nothing judged
+    cursor = w.intake_cursor(meta.store)
+    assert index.session_changes(meta.store, cursor["version"], identity=cursor["identity"])["rows"] == []
+
+
+def test_a_new_legacy_code_cause_is_still_refused_and_writes_nothing():
+    from engine.meta import index
+    w, store = watch(), Store.memory()
+    queue.ensure(store)
+    for source in ("card", "program_core"):
+        changes = store.db.total_changes
+        with pytest.raises(ValueError, match="closed DIAG_CODES code, not 'stalled:advisory'"):
+            w.raise_item(store, item("stalled:advisory"), source=source)
+        assert store.db.total_changes == changes
+    assert queue.read(store, "watch")["items"] == {} and store.read("SELECT * FROM seats_item_keys") == []
+    meta, feeds, _ = build()   # through the intake: a page carrying it is still refused, and its cursor stays put
+    stored_legacy_card(meta, feeds, C1, item("stalled:advisory"), at=T0)
+    assert any("closed DIAG_CODES code, not 'stalled:advisory'" in e for e in meta.step(T0 + 5)["errors"])
+    assert queue.read(meta.store, "watch")["items"] == {}
+    cursor = w.intake_cursor(meta.store)
+    pending = index.session_changes(meta.store, int(cursor.get("version") or 0), identity=cursor.get("identity"))
+    assert C1 in [row["id"] for row in pending["rows"]]
+
+
 def test_opencode_unknown_uses_program_core_and_the_shared_bound():
     from session_card import QUIET
     from engine.meta import index
