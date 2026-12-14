@@ -172,9 +172,9 @@ def test_at_pb06_pane_tokens_typed_quota_and_allocator_order(tmp_path):
 
 
 def test_at_pb07_host_receipts_promoted_columns_and_wording_kind_cutover_production_units(tmp_path, monkeypatch):
-    """AT-PB07 (rev 4 Folds 1 & 2, C4):
-    1. host_receipts reads W6-Host-Store promoted columns (mail_id, mail_kind, mail_origin,
-       author_kind, stamp_row, recovery_id) directly with zero json_extract(body, ...).
+    """AT-PB07 (rev 4 Folds 1 & 2, C4; aligned for post-4b8caf967 11-column receipts):
+    1. host_receipts reads the live 11-column host.sqlite3 receipts schema (sid, mid, body, ...)
+       with zero json_extract(body, ...) and parses the nested body JSON send stamp when present.
     2. ingest_turns reads engine.sqlite3:msg_counters key='cutover_flipped_at' integer value
        in epoch SECONDS when key='cutover_state' has text_value='live' (never cutover_at).
     3. Flip-spanning live session in PRODUCTION UNITS (msg_counters.value in epoch seconds
@@ -189,35 +189,40 @@ def test_at_pb07_host_receipts_promoted_columns_and_wording_kind_cutover_product
     import usage_db_store as store
     import usage_db_turns as T
 
-    # --- Part A: W6-Host-Store promoted columns, zero json_extract(body, ...) ---
+    # --- Part A: Live 11-column receipts schema (post-4b8caf967), body stamp, zero json_extract(body, ...) ---
     turns_src = (SCRIPTS / "usage_db_turns.py").read_text(encoding="utf-8")
     assert "json_extract(body" not in turns_src.replace(" ", ""), (
-        "usage_db_turns.py must read promoted receipts columns directly, never json_extract(body, ...)"
+        "usage_db_turns.py must never use SQL json_extract(body, ...)"
     )
 
     native = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee"
     sid = f"cc-{native}"
     host_db = tmp_path / "host.sqlite3"
+    stamp_payload = {
+        "v": 1,
+        "kind": "steer",
+        "sender": "conductor",
+        "sender_kind": "conductor",
+        "row": "IMPL.primary",
+    }
     hconn = sqlite3.connect(host_db)
     hconn.executescript(
         """
         CREATE TABLE receipts(
-            sid TEXT, mid TEXT, body TEXT NOT NULL,
-            status TEXT, mail_id INTEGER, mail_kind TEXT, mail_origin TEXT,
-            author_kind TEXT, stamp_row TEXT, recovery_id TEXT,
-            generation INTEGER, written INTEGER,
+            sid TEXT NOT NULL, mid TEXT NOT NULL, body TEXT NOT NULL,
+            body_sha256 TEXT NOT NULL, queued INTEGER NOT NULL DEFAULT 0 CHECK(queued IN (0,1)),
+            accepted_seq INTEGER, created_at REAL NOT NULL,
+            generation INTEGER, delivered_kind TEXT, is_primary INTEGER, delivered_seq INTEGER,
             PRIMARY KEY(sid, mid)
         );
         """
     )
-    # body is deliberately '{}' so any json_extract(body, ...) returns NULL and fails!
     hconn.executemany(
-        "INSERT INTO receipts(sid, mid, body, status, mail_id, mail_kind, mail_origin, author_kind, stamp_row, recovery_id, generation, written) "
-        "VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+        "INSERT INTO receipts(sid, mid, body, body_sha256, queued, accepted_seq, created_at, "
+        "generation, delivered_kind, is_primary, delivered_seq) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
         [
-            (native, "u_mail", "{}", "delivered", 77, "steer", "conductor", "conductor", None, None, 1, 1),
-            (native, "u_rec", "{}", "delivered", None, None, None, None, None, "rec-001", 1, 1),
-            (native, "u_stamp", "{}", "delivered", None, None, None, "human", "IMPL.primary", None, 1, 1),
+            (native, "u_stamp", json.dumps({"original": "stamped", "stamp": stamp_payload}), "sha-1", 0, None, 1.0, 1, "steer", 1, 1),
+            (native, "u_plain", "{}", "sha-2", 0, None, 2.0, 1, "steer", 0, 2),
         ],
     )
     hconn.commit()
@@ -225,13 +230,8 @@ def test_at_pb07_host_receipts_promoted_columns_and_wording_kind_cutover_product
 
     got = T.host_receipts(host_db, [native])
     assert native in got
-    assert got[native]["u_mail"]["mail_id"] == 77
-    assert got[native]["u_mail"]["mail_kind"] == "steer"
-    assert got[native]["u_mail"]["mail_origin"] == "conductor"
-    assert got[native]["u_mail"]["author_kind"] == "conductor"
-    assert got[native]["u_rec"]["recovery_id"] == "rec-001"
-    assert got[native]["u_stamp"]["stamp_row"] == "IMPL.primary"
-    assert got[native]["u_stamp"]["author_kind"] == "human"
+    assert got[native]["u_stamp"] == {"stamp": stamp_payload}
+    assert got[native]["u_plain"] == {}
 
     # --- Part B: Production-unit flip-spanning session (T_s seconds vs t['at'] ms) ---
     T_s = 1_795_000_000  # epoch seconds (exact production unit of msg_counters.value)
@@ -311,7 +311,7 @@ def test_at_pb07_host_receipts_promoted_columns_and_wording_kind_cutover_product
     assert mgr_facts["turns"][1]["kind"] == "human" and mgr_facts["turns"][1]["kind_source"] in ("structural", "host_receipt")
     assert len(spy_calls) == 0, f"post-flip structural launch/human turns must make 0 wording_kind calls, got {spy_calls}"
 
-    # 3. Post-flip mail_id host receipt emits kind_source='mail' (0 wording_kind calls).
+    # 3. Post-flip synthetic mail_id receipt passed to claude_facts emits kind_source='mail' (0 wording_kind calls).
     mail_records = [
         _u(T_s + 10, "Start", "u_m0"),
         _a(T_s + 11, "m_m0"),
@@ -320,7 +320,10 @@ def test_at_pb07_host_receipts_promoted_columns_and_wording_kind_cutover_product
     ]
     mail_lines = [json.dumps(r).encode("utf-8") + b"\n" for r in mail_records]
     spy_calls.clear()
-    mail_facts = T.claude_facts(mail_lines, sid, {}, got[native], source="live", cutover_flipped_at=T_s)
+    synthetic_mail_receipt = {
+        "u_mail": {"mail_id": 77, "mail_kind": "steer", "mail_origin": "conductor", "author_kind": "conductor"},
+    }
+    mail_facts = T.claude_facts(mail_lines, sid, {}, synthetic_mail_receipt, source="live", cutover_flipped_at=T_s)
     assert mail_facts["turns"][1]["kind_source"] == "mail"
     assert len(spy_calls) == 0
 
