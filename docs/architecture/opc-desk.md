@@ -40,6 +40,39 @@ The three mirrors are independent and declared upfront, not an `if/elif` choice.
 Local synchronous check-in / relay / alert / ring items retain guarded `oc_inbox_agent.arrived`; Mail never calls it.
 Desk and Docket closure only match a DR `about` on ruling-kind or Desk-sent Mail, never a user's inbox reference.
 
+## The inbox's side: who covers, what is classed how, and the batch window (at `28dab6a91`)
+
+The sections above and below start where an item is already in the queue or a batch is already composed. What puts a message there, and what the inbox seat does with it before the engine's Desk start:
+
+```mermaid
+flowchart TD
+    Sender["A sender: oc.sh steer --manager (bare, `inbox`, or the current primary by number),<br/>a program's reply or finish notice, the allocator's notices"]
+    Cover{"oc_managers.current_target / inbox_target:<br/>the inbox role's health in the engine store<br/>(engine.seats.health: covering · starting · overdue · stopped)"}
+    Direct["Straight to the primary from the sender, no inbox item<br/>(the table's `at once` rows: a word for Dan, an RTM question · halt,<br/>the tripwire, the allocator's money and runaway kinds, the engine check)"]
+    RunInbox["oc_steer.run_inbox -> _enqueue_mail(recipient='role:inbox')<br/>queue.commit_inbox_enqueue: the item and its Mail row in one transaction<br/>`sending` until Mail settles it `new` (queue.on_mail_settled)"]
+    Agent["The inbox seat: Inbox-NNN, a standing role (oc.sh inbox_agent)<br/>each message arrives tagged 📥N in its own conversation"]
+    Dispo{"The inbox's disposition, in its own turn:<br/>hold N · done N · reply N · rule N"}
+    Hold["hold N: delivery_of(item) applies config/delivery.toml<br/>log only -> done · at once -> urgent · else held for the window<br/>the kind that decided is kept on the item (delivery_kind)"]
+    Window["engine.seats.batch.advance, once per keeper pass<br/>the window is the table's, 15 minutes, always (policy.window)<br/>one batch out at a time, except what the table sends at once"]
+    Compose["compose_batch: one line per item with its reply ADDRESS<br/>the batch row: composed"]
+    Offer["offer_to_desk (next section): the Desk's items first;<br/>an urgent batch's copy to Dan goes before the Desk runs"]
+    Send["_send: one Mail row to the adopted primary (batch:Bnnnn)<br/>the primary answers in its own chat, one line per item"]
+    Read["_read: the reply is read from the primary's conversation by the batch duty<br/>_settle: each line sent verbatim under the primary's label, via Inbox-NNN"]
+    Late["20 minutes to a disposition, 10 for a due batch to go out:<br/>past either the inbox reads overdue and messages fall back to the primary"]
+
+    Sender --> Cover
+    Cover -->|"the inbox covers, or is starting"| RunInbox --> Agent --> Dispo
+    Cover -->|"nobody covers, or the table says at once"| Direct
+    Dispo --> Hold --> Window --> Compose --> Offer --> Send --> Read
+    Agent -.-> Late
+```
+
+- **Who covers.** While an inbox holder covers, or is starting, a program's `oc.sh steer --manager` (bare, or naming the current primary by number) and the allocator's notices reach the inbox seat instead of the primary; a non-Manager cannot bypass it by naming the primary. `oc_steer.run_manager` takes a structured message's class from the delivery table (`delivery_class`) before it chooses, and an `at once` verdict turns the target into the primary. A message bound for the inbox carries `(kinds, verdict)` on its item, so its later `hold` applies the table's class rather than guessing again.
+- **The classifier is a table plus the message's text.** `engine.seats.policy.classify(kinds, sender, program)` reads `config/delivery.toml` (12 rows at the pin: 7 `at once`, 1 `log only`, 4 `batch`). The kinds come from `policy.kind_of(sender, text)`: the allocator's headline kinds by a regular expression, a known notice sender's `notice`, a message opening `MESSAGE FOR DAN` / `For Dan` or an `RTM question · halt` by regular expressions, else `None` (free text, which the inbox's own disposition classes). A row's `programs = ["waited on", "critical"]` reads the Manager's `wait-on` mark (`policy.wait_on`, one `seats_waits` row per program) and the allocator queue's critical entries (`policy.critical_programs`, through `Room.allocator_queue`, read at most every five minutes per process).
+- **Its fallbacks.** A table that cannot be read classes everything `batch`, "so that it still reaches the Manager", and gives the window Dan's 15 minutes; the keeper reads the table once at its first pass and never again while it lives (`Keeper._table`), and a table it cannot read is the engine check's `table` outage.
+- **Items that never ride Mail.** A check-in, a pending relay, an alert or a ring is admitted by `oc_inbox_agent.admit` through `queue.admit` as a local synchronous item. A ring's class is the delivery table's for its event and program: at once (an urgent item the keeper sends to the primary on its next pass; a question ring is offered to the Desk first), batch (held), or log only (journalled).
+- **The window.** `_compose` opens a window when items wait without one, and composes at its due time or at once when an item is `urgent`; an item unseen for twice the nudge duty's interval is held as unseen. The 20-minute and 10-minute rules are the inbox's own overdue reading (`oc_inbox_agent.status`).
+
 ## The engine's Desk start: detached child, reconciled across passes (P3 E3.1)
 
 The keeper (`engine.keeper.Keeper`) runs one serial pass every 5 s for every program: intents, Meta, holds, the
@@ -104,7 +137,7 @@ sequenceDiagram
 
 ## The engine's retention, in the same pass
 
-`Keeper._housekeeping` runs at most one retention step or one hourly piece per keeper pass in round-robin (P3 [ap:Y1I5DT] rev 2.6 §E3.2). The age-pruned tables — `seats_recoveries` (7 days), `meta_sessions` (30 days, expression index on `COALESCE(recency, created, 0)`), settled `engine_once` (7 days) and `engine_events` (30 days) — each delete at most 500 rows chosen from at most 2,000 bare-index entries in `(age, rowid)` order inside one `BEGIN IMMEDIATE … COMMIT`, evaluating eligibility (`busy`, the program filter, `settled`, `state <> 'sending'`) inside the deleting transaction. Each rule resumes after its last examined key, restarts from the oldest key only when it reaches its end (never on a clock), and sleeps one hour after a cycle that deleted nothing. Each role's `queue.edit` prune, `policy.prune`, `Seats.prune_offers` (`batch.prune_offer_folders`), `Switchboard.housekeeping`, `Meta._history_facts` and Meta's kinds-and-carriers pass each run in a pass of their own (Meta's kinds inserts and carrier updates are stepped in 500-row `ap`-ordered batches over one hourly snapshot's compact carrier map; the once-hourly snapshot JSON read still runs on one pass).
+`Keeper._housekeeping` (`scripts/engine/keeper.py:798–831, :966–975`) runs at most one ready retention step or hourly piece per keeper pass in round-robin (`_build_housekeeping_slots`). At `28dab6a91`, the slot registry holds **9 stepped `_RetentionSlot`s** — `seats:recoveries` (7 days), `meta:sessions` (30 days, expression index on `COALESCE(recency, created, 0)`), settled `engine:once` (7 days), `engine:events` (30 days), `mail:retention`, `prog:boom_runs` (30 days), `prog:bookkeeping_items` (90 days), `prog:bookkeeping_journals` (90 days, queuing at most one detached `oc.sh room bookkeeping reclaim` child tracked via `bookkeeping-reclaim.json`), and `alloc:retention` (limit 50, queuing at most one detached `oc.sh room allocator reclaim-artifacts` child) — plus **`6 + len(queue_roles)` isolated `_PieceSlot`s**: each queue-bearing role's `seats:queue:<role>` (`queue.edit` prune), `seats:policy` (`policy.prune`), `seats:offers` (`Seats.prune_offers` / `batch.prune_offer_folders`), `switchboard` (`Switchboard.housekeeping`), `meta:history` (`Meta.housekeeping_history`), `meta:kinds` (`Meta.housekeeping_kinds_step`, 500-row `ap`-ordered batches over the hourly snapshot), and `prog:boom_blobs` (`Boom.sweep_idle_blobs`, queuing detached `oc.sh boom reclaim`). **There is no Marks slot in `_build_housekeeping_slots`** (`engine/mark` has no age-based keeper retention). Each stepped rule deletes at most 500 rows chosen from at most 2,000 bare-index entries in `(age, rowid)` order inside one `BEGIN IMMEDIATE … COMMIT`, resumes after its last examined key, restarts from the oldest key only on exhaustion, and sleeps one hour after a zero-delete cycle.
 
 ## The Desk seat's commands
 
