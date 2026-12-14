@@ -20,6 +20,7 @@ from adapters.agy_transcript import (  # noqa: E402 — the one shared pure on-d
 from oc_claude_view import queued_message  # noqa: E402
 
 PREVIEW_CHARS = 120
+CLAUDE_PARSER_GENERATION = 2
 _UUID_ONLY_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$", re.IGNORECASE)
 
 

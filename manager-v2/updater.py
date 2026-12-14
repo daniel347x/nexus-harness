@@ -5,6 +5,7 @@ import json
 import os
 import queue
 import sqlite3
+import stat
 import sys
 import threading
 import time
@@ -54,7 +55,7 @@ def _dedupe_roots(roots: tuple[Path, ...]) -> list[Path]:
 #   id=opc-v2@V2Updater,
 #   slice_labels=opc-v2,opc-v2-updater,
 #   kind=ast,
-#   comment=Sole read-write owner of v2.sqlite3 running a 3-second delta tick with persisted bootstrap floor cutoff across restarts over Claude JSONL, OpenCode SQLite (mode=ro, closed per tick), Antigravity transcript_full.jsonl via manager-v2/parsers.py (zero host.sqlite3 reads), and Room (closed per tick, paged Room.sessions capped at 20x500 rows per state — C11 structural limit because projected resumable state='closed' generations have no hard count bound, guarded with one loud error log and health-visible updater.room_sessions_truncated per-state counter if has_more remains true at the 20-page cap — canonical status/turn_live/context/card_summary forwarded directly from Room.programs() with zero N+1 Room calls, archived/sealed excluded, bounded recent Managers via Room.tenures+Room.sessions, plus Room.marks/Room.notes/Room.mark_revisions snapshots refreshed strictly on witness change or reset, Room errors surfaced to health). Claude files are chosen in writer RAM only, never rolled back with SQL: _sync_claude records a folder mtime before listing it, deduplicates candidates by realpath (not by session), keeps a direct-stat watchlist (active within 30 min, or pinned by Room, the reader LRU or a poke) and records each file signature whatever the ingest returned; _ingest_single records a signature taken after parsing. A pre-read stat OSError drops the file's watchlist path, signature and session-to-path entry without ingesting it; a watchlist path that is no longer a file loses its watchlist path and signature; an exception from one candidate ends the loop at tick's rollback, leaving the later listed files unread. In each case the folder mtime stays recorded, so the file is selected again only by a folder change, the reader LRU, Room (a change event, or the 300 s full load unless Room shows the session ended) or a restart; the reader pokes only for a missing session row. The cursor is per realpath while the reset in _ingest_claude_file deletes every turn of the filename's session. tick commits, then runs the daily _maybe_prune (deleting the cursors of each pruned session's last source_path and its realpath), and notifies the reader only when both succeed; on-demand ingest commits and notifies only when rows, resets or metadata changed. _ingest_single runs the ingest inside its discovery except OSError, so an OSError after a reset delete can return False while the on-demand route still commits that delete without re-derived rows or a new cursor; _drain_pokes never rolls back a failed poke, leaving its partial writes for the next tick's commit or rollback.,
+#   comment=Sole read-write owner of v2.sqlite3 running a 3-second delta tick with persisted bootstrap floor cutoff across restarts over Claude JSONL, OpenCode SQLite (mode=ro, closed per tick), Antigravity transcript_full.jsonl via manager-v2/parsers.py (zero host.sqlite3 reads), and Room (closed per tick, paged Room.sessions capped at 20x500 rows per state — C11 structural limit because projected resumable state='closed' generations have no hard count bound, guarded with one loud error log and health-visible updater.room_sessions_truncated per-state counter if has_more remains true at the 20-page cap — canonical status/turn_live/context/card_summary forwarded directly from Room.programs() with zero N+1 Room calls, archived/sealed excluded, bounded recent Managers via Room.tenures+Room.sessions, plus Room.marks/Room.notes/Room.mark_revisions snapshots refreshed strictly on witness change or reset, Room errors surfaced to health). Claude files are chosen in writer RAM only: every route stats a file before reading it, and a record that lets a later pass skip a file (a signature, a folder mtime) is published only after the commit of the read it describes, while a rollback discards it; _sync_claude deduplicates candidates by realpath (not by session) and makes every watchlist path a candidate, and one pre-read stat decides each: a path the OS reports absent or not a regular file leaves selection (a file that returns changes its folder's mtime), any other OSError keeps the file's records and puts it on the watchlist, and every file passed to the ingest joins the watchlist, whatever it returned, until a later pass finds its published signature equal and it is quiet and unpinned, so a discovered file stays a candidate until a read of it commits. Each Claude cursor records the parser generation that produced its turns, and a cursor from another generation is rebuilt once from offset 0 through the existing reset branch when it is the session's only Claude cursor; the reset deletes every turn of the filename's session. Every route commits its own read (a cursor-only advance included), then publishes its selection and notifies the reader before any later step; tick runs the daily _maybe_prune (deleting the cursors of each pruned session's last source_path and its realpath) after that notice and notifies prune's evictions after it returns; a failed route rolls back and discards its staged selection.,
 # ]
 class V2Updater:
     def __init__(
@@ -99,6 +100,8 @@ class V2Updater:
         self._claude_open_paths: set[str] = set()
         self._claude_sid_to_path: dict[str, str] = {}
         self._claude_poked_sids: set[str] = set()
+        self._claude_staged_stats: dict[str, tuple[int, int, int]] = {}
+        self._claude_staged_dir_mtimes: dict[str, int] = {}
         self._agy_dir_mtimes: dict[str, int] = {}
         self._agy_native_to_host: dict[str, str] = {}
         self._agy_file_stats: dict[str, tuple[int, int, int]] = {}
@@ -168,6 +171,13 @@ class V2Updater:
                 "room_sessions_page_cap": ROOM_SESSIONS_MAX_PAGES,
             }
 
+    def _end_claude_selection(self, committed: bool) -> None:
+        if committed:
+            self._claude_file_stats.update(self._claude_staged_stats)
+            self._claude_dir_mtimes.update(self._claude_staged_dir_mtimes)
+        self._claude_staged_stats.clear()
+        self._claude_staged_dir_mtimes.clear()
+
     def request_ingest(self, sid: str, timeout: float = 3.0) -> bool:
         """Enqueue a single-session on-demand ingest onto the sole writer thread and wait up to timeout."""
         canonical = v2db.extract_session_id(sid)
@@ -178,9 +188,18 @@ class V2Updater:
             changed: dict[str, int] = {}
             reset_sids: set[str] = set()
             meta_sids: set[str] = set()
-            found = self._ingest_single(canonical, changed, reset_sids=reset_sids, meta_sids=meta_sids)
-            if changed or reset_sids or meta_sids:
+            try:
+                found = self._ingest_single(canonical, changed, reset_sids=reset_sids, meta_sids=meta_sids)
                 self._conn.commit()
+            except Exception:
+                try:
+                    self._conn.rollback()
+                except sqlite3.Error:
+                    pass
+                self._end_claude_selection(False)
+                raise
+            self._end_claude_selection(True)
+            if changed or reset_sids or meta_sids:
                 self._notify_reader(changed, programs_changed=False, reset_sids=reset_sids, meta_changed_sids=meta_sids)
             return found
         done = threading.Event()
@@ -219,13 +238,22 @@ class V2Updater:
             changed: dict[str, int] = {}
             reset_sids: set[str] = set()
             meta_sids: set[str] = set()
+            committed = False
             try:
                 found = self._ingest_single(sid, changed, reset_sids=reset_sids, meta_sids=meta_sids)
+                self._conn.commit()
+                committed = True
+                self._end_claude_selection(True)
                 if changed or reset_sids or meta_sids:
-                    self._conn.commit()
                     self._notify_reader(changed, programs_changed=False, reset_sids=reset_sids, meta_changed_sids=meta_sids)
                 box["found"] = found
             except Exception as exc:  # noqa: BLE001
+                if not committed:
+                    try:
+                        self._conn.rollback()
+                    except sqlite3.Error:
+                        pass
+                    self._end_claude_selection(False)
                 box["found"] = False
                 box["error"] = str(exc)
                 if self._log_error is not None:
@@ -233,6 +261,12 @@ class V2Updater:
             finally:
                 done.set()
 
+    # @beacon[
+    #   id=opc-v2@V2Updater.tick,
+    #   slice_labels=opc-v2,opc-v2-updater,
+    #   kind=ast,
+    #   comment=One writer pass over Claude, OpenCode, Antigravity and Room in one transaction: commit, publish the staged selection, notify the reader, then the daily prune and its evictions' notice; any exception rolls back and discards the staged selection.,
+    # ]
     def tick(self) -> dict[str, Any]:
         """Run one delta-only update pass across all three runtimes, Room, and daily prune."""
         t0 = time.perf_counter()
@@ -242,6 +276,7 @@ class V2Updater:
         evicted_sids: list[str] = []
         programs_changed = False
         err: str | None = None
+        committed = False
 
         try:
             boot_cur = v2db.get_cursor(self._conn, "bootstrap:v1")
@@ -269,13 +304,26 @@ class V2Updater:
                 v2db.set_cursor(self._conn, "bootstrap:v1", {"bootstrapped_at": boot_at, "cutoff_ms": floor_cutoff_ms})
 
             self._conn.commit()
+            committed = True
+            self._end_claude_selection(True)
+            if changed_seqs or programs_changed or reset_sids or meta_sids:
+                self._notify_reader(
+                    changed_seqs,
+                    programs_changed=programs_changed,
+                    reset_sids=reset_sids,
+                    meta_changed_sids=meta_sids,
+                )
             evicted_sids = self._maybe_prune()
+            if evicted_sids:
+                self._notify_reader({}, programs_changed=False, evicted_sids=evicted_sids)
         except Exception as exc:  # noqa: BLE001
             err = f"{type(exc).__name__}: {exc}"
             try:
                 self._conn.rollback()
             except sqlite3.Error:
                 pass
+            if not committed:
+                self._end_claude_selection(False)
             raise
         finally:
             elapsed_ms = (time.perf_counter() - t0) * 1000.0
@@ -286,14 +334,6 @@ class V2Updater:
                 self._last_tick_at = v2db.now_ms()
                 self._last_error = err if err is not None else self._room_error
 
-        if changed_seqs or programs_changed or reset_sids or meta_sids or evicted_sids:
-            self._notify_reader(
-                changed_seqs,
-                programs_changed=programs_changed,
-                reset_sids=reset_sids,
-                evicted_sids=evicted_sids,
-                meta_changed_sids=meta_sids,
-            )
         return {"elapsed_ms": elapsed_ms, "changed_sessions": len(changed_seqs), "programs_changed": programs_changed}
 
     def _record_change(self, changed_seqs: dict[str, int], sid: str, seq: int) -> None:
@@ -364,6 +404,12 @@ class V2Updater:
         else:
             self._claude_poked_sids.discard(sid)
 
+    # @beacon[
+    #   id=opc-v2@V2Updater._sync_claude,
+    #   slice_labels=opc-v2,opc-v2-updater,
+    #   kind=ast,
+    #   comment=Chooses the Claude files a pass reads: folders whose mtime differs from the published one, plus every watchlist path; one pre-read stat decides each candidate, and a discovered file stays a candidate until a read of it commits or the OS reports its path absent or not a regular file.,
+    # ]
     def _sync_claude(
         self,
         changed_seqs: dict[str, int],
@@ -389,11 +435,11 @@ class V2Updater:
                     continue
                 if self._claude_dir_mtimes.get(pdir.path) == dmtime:
                     continue
-                self._claude_dir_mtimes[pdir.path] = dmtime
                 try:
                     files = list(os.scandir(pdir.path))
                 except OSError:
                     continue
+                self._claude_staged_dir_mtimes[pdir.path] = dmtime
                 for entry in files:
                     if not entry.name.endswith(".jsonl") or not entry.is_file(follow_symlinks=False):
                         continue
@@ -418,13 +464,8 @@ class V2Updater:
         # Directly stat known open/Room-active/LRU/poked Claude files even when parent dir mtime did not change.
         for fpath in list(self._claude_open_paths):
             if fpath not in seen_paths:
-                p = Path(fpath)
-                if p.is_file():
-                    candidates.append(p)
-                    seen_paths.add(fpath)
-                else:
-                    self._claude_open_paths.discard(fpath)
-                    self._claude_file_stats.pop(fpath, None)
+                candidates.append(Path(fpath))
+                seen_paths.add(fpath)
 
         now = v2db.now_ms()
         for path in candidates:
@@ -432,10 +473,17 @@ class V2Updater:
             sid = "cc-" + path.stem.lower()
             try:
                 st = path.stat()
-            except OSError:
+            except (FileNotFoundError, NotADirectoryError):
                 self._claude_open_paths.discard(key)
                 self._claude_file_stats.pop(key, None)
                 self._claude_sid_to_path.pop(sid, None)
+                continue
+            except OSError:
+                self._claude_open_paths.add(key)
+                continue
+            if not stat.S_ISREG(st.st_mode):
+                self._claude_open_paths.discard(key)
+                self._claude_file_stats.pop(key, None)
                 continue
             sig = (int(st.st_ino), int(st.st_size), int(st.st_mtime_ns))
             mtime_ms = int(st.st_mtime * 1000)
@@ -456,14 +504,17 @@ class V2Updater:
                 if pinned:
                     self._claude_open_paths.add(key)
                 continue
-            self._ingest_claude_file(path, changed_seqs, reset_sids=reset_sids, meta_sids=meta_sids)
-            self._claude_file_stats[key] = sig
-            # Keep files active in the last 30 min OR pinned by Room (non-ended/touched) / LRU / poke on the watchlist.
-            if (now - mtime_ms <= 1_800_000) or pinned:
-                self._claude_open_paths.add(key)
-            else:
-                self._claude_open_paths.discard(key)
+            ok = self._ingest_claude_file(path, changed_seqs, reset_sids=reset_sids, meta_sids=meta_sids)
+            if ok:
+                self._claude_staged_stats[key] = sig
+            self._claude_open_paths.add(key)
 
+    # @beacon[
+    #   id=opc-v2@V2Updater._ingest_claude_file,
+    #   slice_labels=opc-v2,opc-v2-updater,
+    #   kind=ast,
+    #   comment=Reads one Claude transcript from its cursor into the store, rebuilding the session from offset 0 on an inode change, a shrink or another parser generation when the file holds the session's only Claude cursor; returns False only before any write.,
+    # ]
     def _ingest_claude_file(
         self,
         path: Path,
@@ -479,13 +530,23 @@ class V2Updater:
         cur = v2db.get_cursor(self._conn, cursor_key) or {}
         byte_offset = int(cur.get("byte_offset") or 0)
         prev_inode = cur.get("inode")
+        stale = bool(cur) and cur.get("parser") != parsers.CLAUDE_PARSER_GENERATION
+        rebuild = stale and {
+            row["source"]
+            for row in self._conn.execute(
+                "SELECT source FROM cursors WHERE source LIKE 'claude:%/' || ? || '.jsonl'",
+                (native_id,),
+            )
+        } == {cursor_key}
+        if rebuild:
+            byte_offset, prev_inode = 0, None
 
         try:
             events, new_offset, inode, reset = parsers.parse_claude_delta(path, byte_offset, prev_inode)
         except OSError:
             return False
 
-        if reset:
+        if reset or rebuild:
             self._conn.execute("DELETE FROM turns WHERE session_id = ?", (sid,))
             self._conn.execute("UPDATE sessions SET turn_count = 0, rev = rev + 1 WHERE id = ?", (sid,))
             self._record_change(changed_seqs, sid, 0)
@@ -547,7 +608,12 @@ class V2Updater:
                 if mutated:
                     self._record_change(changed_seqs, sid, seq)
 
-        v2db.set_cursor(self._conn, cursor_key, {"byte_offset": new_offset, "inode": inode})
+        value: dict[str, Any] = {"byte_offset": new_offset, "inode": inode}
+        if rebuild or not stale:
+            value["parser"] = parsers.CLAUDE_PARSER_GENERATION
+        elif "parser" in cur:
+            value["parser"] = cur["parser"]
+        v2db.set_cursor(self._conn, cursor_key, value)
         return True
 
     # ------------------------------------------------------------------ OpenCode
@@ -1046,6 +1112,12 @@ class V2Updater:
 
     # ------------------------------------------------------------------ On-demand single-session ingest
 
+    # @beacon[
+    #   id=opc-v2@V2Updater._ingest_single,
+    #   slice_labels=opc-v2,opc-v2-updater,
+    #   kind=ast,
+    #   comment=On-demand ingest of one session the reader found absent: the first matching transcript in scan order, its stat taken before the read; an exception from the ingest reaches the route, which rolls back.,
+    # ]
     def _ingest_single(
         self,
         sid: str,
@@ -1059,6 +1131,7 @@ class V2Updater:
         if sid.startswith("cc-"):
             native = sid[3:].lower()
             target_name = f"{native}.jsonl"
+            found_candidate: tuple[Path, tuple[int, int, int]] | None = None
             for root in _dedupe_roots(self.claude_roots):
                 try:
                     for pdir in os.scandir(root):
@@ -1066,17 +1139,24 @@ class V2Updater:
                             continue
                         candidate = Path(os.path.realpath(str(Path(pdir.path) / target_name)))
                         if candidate.is_file():
-                            ok = self._ingest_claude_file(candidate, changed_seqs, reset_sids=reset_sids, meta_sids=meta_sids)
-                            if ok:
-                                st = candidate.stat()
-                                self._claude_file_stats[str(candidate)] = (int(st.st_ino), int(st.st_size), int(st.st_mtime_ns))
-                                self._claude_open_paths.add(str(candidate))
-                                self._claude_sid_to_path[sid] = str(candidate)
-                                self._claude_poked_sids.add(sid)
-                            return ok
+                            st = candidate.stat()
+                            found_candidate = (candidate, (int(st.st_ino), int(st.st_size), int(st.st_mtime_ns)))
+                            break
                 except OSError:
                     continue
-            return False
+                if found_candidate is not None:
+                    break
+            if found_candidate is None:
+                return False
+            candidate, sig = found_candidate
+            ok = self._ingest_claude_file(candidate, changed_seqs, reset_sids=reset_sids, meta_sids=meta_sids)
+            if ok:
+                key = str(candidate)
+                self._claude_staged_stats[key] = sig
+                self._claude_open_paths.add(key)
+                self._claude_sid_to_path[sid] = key
+                self._claude_poked_sids.add(sid)
+            return ok
         if sid.startswith("agy-"):
             parsers.scan_agy_acp_logs(self.agy_runs_root, self._agy_dir_mtimes, self._agy_native_to_host)
             brain_id = None
