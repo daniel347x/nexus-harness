@@ -79,7 +79,7 @@ def self_commit(source: dict | None = None) -> str:
 #   id=oc-memory-cap@install,
 #   slice_labels=opc-basic,opc-runtime-code,
 #   kind=ast,
-#   comment=Installs the shared system slice, automatic session slice defaults, commit-addressed /usr/local/lib/oc-memory-cap/commits/<commit>/memory_cap_exec.py shim with relative shell alias symlinks, and journal watcher unit bound to canonical stable_entry oc.sh; reuses passwordless sudo without restarting an engine process.,
+#   comment=Installs the shared system slice, session slice drop-in, commit-addressed /usr/local/lib/oc-memory-cap/commits/<commit>/memory_cap_exec.py with 8 relative symlinks (7 ALIASES vs 6 config JSON native_names; old commits/ never pruned), and oc-memory-cap-watch.service bound to stable_entry oc.sh; restarting the watcher alone does not update the installed shim or symlinks.,
 # ]
 def install(source: dict | None = None) -> int:
     """Install as the setup user, using sudo only for owned unit files and the root-installed shim. The shim lives
@@ -123,6 +123,12 @@ def install(source: dict | None = None) -> int:
     return status(config)
 
 
+# @beacon[
+#   id=oc-memory-cap@event_command,
+#   slice_labels=opc-basic,opc-runtime-code,
+#   kind=ast,
+#   comment=Matches kernel/systemd OOM journal lines to oc-mem-<hex>.scope and looks up events.sqlite3.commands; when the row is absent, reconstructs backend and claude/opencode session ID by slicing the kernel task_memcg cgroup path string.,
+# ]
 def event_command(config: cap.Profile, event: dict) -> tuple[str, dict] | None:
     message = event.get("MESSAGE") or ""
     if isinstance(message, list):
@@ -184,9 +190,9 @@ def event_command(config: cap.Profile, event: dict) -> tuple[str, dict] | None:
 
 # @beacon[
 #   id=oc-memory-cap@record_event,
-#   slice_labels=opc-basic,
+#   slice_labels=opc-basic,opc-runtime-code,
 #   kind=ast,
-#   comment=Decode and attribute one journal OOM event through event_command, then persist it by exact command scope. Leave database failures to the watcher's retry queue and bad events to its per-line isolation.,
+#   comment=Attributes one journal OOM event through event_command and persists it into the separate memory-cap/events.sqlite3 notices table by command scope (INSERT OR IGNORE via cap.observed); leaves DB errors to watcher retry.,
 # ]
 def record_event(config: cap.Profile, event: dict) -> None:
     """Record one attributed kill idempotently; the watcher owns skip and retry policy."""
@@ -209,6 +215,12 @@ def transition(config: cap.Profile, key: str, state: str, receipt: dict) -> None
                    (state, json.dumps(receipt), key))
 
 
+# @beacon[
+#   id=oc-memory-cap@reconcile_dispatch,
+#   slice_labels=opc-basic,opc-runtime-code,
+#   kind=ast,
+#   comment=Polls Room.open().mail_get for a retained Mail dispatch and updates events.sqlite3.notices (delivered -> admitted; withdrawn/returned -> pending with attempt_seq+1; swallows lookup errors to keep state 'sending').,
+# ]
 def reconcile_dispatch(config: cap.Profile, key: str, dispatch: dict) -> int:
     """Reconcile the exact Mail obligation; unknown/missing receipts remain sending without a native fallback."""
     try:
@@ -273,9 +285,9 @@ def notice_text(key: str, at: float, record: dict, attribution: dict) -> str:
 
 # @beacon[
 #   id=oc-memory-cap@deliver,
-#   slice_labels=opc-basic,opc-allocator-agent,
+#   slice_labels=opc-basic,opc-allocator-agent,opc-runtime-code,
 #   kind=ast,
-#   comment=Commit a retained OOM alert through the Manager or covering inbox with a persisted deterministic Mail key. Recover a lost dispatch by Room key lookup, return in-flight without admission and acknowledge only delivered; terminal failure rearms the existing watcher under the next attempt key, with no native receipt probe.,
+#   comment=Drains one events.sqlite3 notice across its private pending -> sending -> admitted outbox (separate tx from engine.sqlite3 Mail): checks Room.mail_get by memory-cap:<key>:<seq>, calls oc_managers.read_own + oc_archive_schedule.local_duty(oc_managers.manager_state(fabricated who)) + oc_steer.run_manager(--manager --asks), then reconciles via reconcile_dispatch.,
 # ]
 async def deliver(config: cap.Profile, key: str) -> int:
     """Persist identity before Mail commit and let Room delivery evidence, not a sender hook, admit the alert."""
@@ -336,6 +348,12 @@ async def deliver(config: cap.Profile, key: str) -> int:
     return reconcile_dispatch(config, key, info)
 
 
+# @beacon[
+#   id=oc-memory-cap@prune,
+#   slice_labels=opc-basic,opc-runtime-code,
+#   kind=ast,
+#   comment=Hourly cleanup deleting events.sqlite3.commands rows older than 7 days when /sys/fs/cgroup/<scope> does not exist; has no guard for an unreadable /sys/fs/cgroup tree and never prunes the notices table.,
+# ]
 def prune(config: cap.Profile) -> None:
     with closing(cap.connection(config)) as db, db:
         for key, text in db.execute("SELECT id, body FROM commands WHERE at < ?", (time.time() - 7 * 86400,)):
@@ -371,7 +389,7 @@ def watch_log(text: str) -> None:
 #   id=oc-memory-cap@watch,
 #   slice_labels=opc-basic,opc-runtime-code,opc-stores,
 #   kind=ast,
-#   comment=Runs the long-lived OOM journal watcher outside tool scopes from its startup-bound published snapshot: records kills in memory-cap/events.sqlite3, prunes command rows older than 7 days whose cgroup is gone (prune), skips malformed records, retains database failures for retry, and drains the durable outbox through canonical stable_entry oc.sh.,
+#   comment=Runs the oc-memory-cap-watch.service journalctl --follow loop (since min(commands.at, now-86400)): records OOM events in memory-cap/events.sqlite3, runs hourly prune, and drains pending/sending notices one 240s child at a time (20s per-key cooldown) via canonical stable_entry oc.sh memory_cap --deliver.,
 # ]
 def watch(config: cap.Profile, delivery: list[str], *, once: bool = False, test_worker=None) -> int:
     """Keep reading through bad lines and database contention; bound only the notice subprocess."""
@@ -508,6 +526,12 @@ def shim_commit() -> str | None:
     return commit_from_cmdline([str(cap.INSTALL_DIR / target)]) if target else None
 
 
+# @beacon[
+#   id=oc-memory-cap@status,
+#   slice_labels=opc-basic,opc-runtime-code,
+#   kind=ast,
+#   comment=Reports oc-memory-cap-watch.service state (systemctl is-active), watcher commit (/proc MainPID cmdline) vs shim commit (readlink), live cgroup memory budgets, and events.sqlite3 ?mode=ro notice counts (silently swallows sqlite3.Error: pass).,
+# ]
 def status(config: cap.Profile) -> int:
     info = subprocess.run(["/usr/bin/systemctl", "is-active", WATCH], capture_output=True, text=True, timeout=4)
     watcher = info.stdout.strip() or "unknown"

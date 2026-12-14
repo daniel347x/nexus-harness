@@ -754,7 +754,7 @@ class Keeper:
     #   id=engine@recovery_look,
     #   slice_labels=opc-engine,
     #   kind=ast,
-    #   comment=The keeper's minute recovery look outside its pass ([ap:RKOXZ0]): one detached oc.sh standing ensure child on this store (OC_ENGINE_DIR: the same recover.step_result, seats_recoveries, tenure compare-and-swap and 30-minute window, under its own PassDeadline), its process witness kept beside the store; while it is alive no second look starts, a due look says so; once it has ended the pass names its pid, exit and lines, then a due look starts the next. The pass never waits on a recovery's start.,
+    #   comment=Keeper's minute recovery look outside its pass: spawns at most one detached `oc.sh standing ensure` child on this store (OC_ENGINE_DIR) tracked by private witness files recovery-look.json and recovery-look.log beside the store; reports pid/exit/lines once ended without waiting on a recovery start.,
     # ]
     def _recovery_look(self, now: float, *, due: bool) -> list[str]:
         """The recovery look in its own child (when ``due``), never a second while one is alive; an ended one is said
@@ -961,7 +961,7 @@ class Keeper:
     #   id=engine@Keeper._housekeeping,
     #   slice_labels=opc-engine,opc-stores,
     #   kind=ast,
-    #   comment=Run one ready retention or hourly piece per pass in round-robin, retaining each owner's page sizes and eligibility checks. Mail, Marks, engine journals, Boom, bookkeeping and allocator slots coexist. Bookkeeping journal pruning and allocator artifact pruning only queue detached reclaim children; no file deletion blocks the pass. A zero-delete cycle waits an hour, and errors stay on the heartbeat.,
+    #   comment=Runs at most one ready retention step or hourly piece per keeper pass in round-robin across 9 _RetentionSlots (seats:recoveries, meta:sessions, engine:once, engine:events, mail:retention, prog:boom_runs, prog:bookkeeping_items, prog:bookkeeping_journals, alloc:retention) and 6+len(queue_roles) _PieceSlots (seats:queue:<role>, seats:policy, seats:offers, switchboard, meta:history, meta:kinds, prog:boom_blobs); there is NO Marks slot. Bookkeeping, Boom and allocator blob/artifact reclaims queue detached children; zero-delete cycles sleep one hour and errors stay on the heartbeat.,
     # ]
     def _housekeeping(self, now: float) -> dict:
         """Run the next ready retention step or hourly piece (at most one per pass); errors stay on the heartbeat."""

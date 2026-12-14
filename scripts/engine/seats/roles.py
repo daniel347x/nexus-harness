@@ -111,7 +111,7 @@ class Roles:
 #   id=engine-seats@load,
 #   slice_labels=opc-engine,
 #   kind=ast,
-#   comment=Loads config/standing_roles.toml (or OC_STANDING_ROLES, or a given path) into Roles: held roles (title dock template ladder row target grace), adopted (primary) and elected (watch) roles, their duties of the closed kinds (wake · nudge · batch) and derived addresses (manager). Any unknown key, kind, rule or row code refuses to load; an empty template is accepted until S-A makes the launch template pages.,
+#   comment=Loads config/standing_roles.toml (honoring ambient $OC_STANDING_ROLES override or explicit path) into Roles: held roles (inbox, allocator), adopted (primary), elected (watch), closed wake/nudge/batch duties and derived addresses (manager); rejects unknown keys/kinds/rules.,
 # ]
 def load(path: str | os.PathLike | None = None) -> Roles:
     """The declarations at ``path`` (default ``$OC_STANDING_ROLES``, else ``config/standing_roles.toml``)."""

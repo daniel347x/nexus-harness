@@ -100,7 +100,7 @@ def _seat_identity(session: str, evidence: dict | None) -> tuple[str | None, str
 #   id=oc-standing@read_session,
 #   slice_labels=opc-seat-lifecycle,opc-engine,opc-host-callers,opc-room-api,opc-data-questions,
 #   kind=ast,
-#   comment=Read canonical Room session lifecycle and separate holder existence from resumable holder health; alive is a fixed compatibility alias for resumable_holder rather than a caller-dependent process verdict. Missing or unread evidence stays unknown.,
+#   comment=Reads canonical Room session lifecycle (`Room.open().session(session, fresh=True)` without closing the opened Room/Store handle; checks `session.startswith("agy-")` before `oc_agy.exact_id`) and separates holder_exists from resumable_holder (alive aliases resumable_holder); missing or unread evidence stays unknown.,
 # ]
 def read_session(session: str, *, resumable: bool = False) -> SessionReading:
     """Read Room once. ``resumable`` is retained for old callers but never changes the answer."""
@@ -187,7 +187,7 @@ def _seats_with_mail():
 #   id=oc-standing@ensure,
 #   slice_labels=opc-engine,
 #   kind=ast,
-#   comment=oc.sh standing ensure: one pass of the keeper's recovery step (engine.seats.recover.step_result), by hand or as the keeper's own detached recovery look ([ap:RKOXZ0]): a held role's holder proved gone or at its family's wall is handed over, at most once per role per 30 minutes; unknown liveness decides nothing; --dry-run says what it would do. It runs under the keeper's PassDeadline (its Workflowy and Claude host bounds), so a recovery that cannot reach Workflowy before writing anything waits for the next look exactly as in the keeper's pass, never read as a failed start. At boot (--wait-ready, start_after_reboot.sh) it first waits for OpenCode, the Claude host and a Workflowy tab. Its Seats carry the live mailbox (the keeper's lazy construction, mirrors by runtime getattr), so a recovery's notice is committed rather than raising; ensure_result returns the typed StepResult; ensure returns its lines.,
+#   comment=Runs one standing recovery pass (engine.seats.recover.step_result) under PassDeadline with lazy live Mail wiring (by hand or as the keeper's detached recovery look): hands over a held role proved dead or at a family wall at most once per 30m, waits on unreachable Workflowy without counting a failure, and supports --wait-ready (90s boot poll) and --dry-run.,
 # ]
 def ensure_result(dry_run: bool):
     """One recovery pass (§14.2) as a typed ``recover.StepResult``, under the keeper's own deadline (a
@@ -357,9 +357,9 @@ def migrate(args) -> int:
 
 # @beacon[
 #   id=oc-standing@main,
-#   slice_labels=opc-allocator-agent,opc-engine,
+#   slice_labels=opc-allocator-agent,opc-engine,opc-manager,
 #   kind=ast,
-#   comment=Expose existing standing holder handover health duty delivery and watch-item verbs; explicit Neon standing starts or adoptions refuse even in dry-run before host reads or effects. Preserve caller and retired-holder admission the one watch queue and unchanged human primary Manager adoption.,
+#   comment=CLI entrypoint for `oc.sh standing` (13 verbs: holder, hand-over, stop, health, done, ack, ensure, wait-on, delivery, items, item, watch, migrate): refuses explicit Neon standing starts/adoptions via str(to).startswith("agy-") before host reads; `stop` calls Seats.stand_down with no caller authority check, no expect CAS, and without closing the native session.,
 # ]
 def main(argv=None) -> int:
     from oc_common import prose_flag
@@ -555,7 +555,7 @@ def main(argv=None) -> int:
 #   id=oc-standing@watch_verb,
 #   slice_labels=opc-engine,opc-watch-items,
 #   kind=ast,
-#   comment=List and dispose the existing watch role's items (P3 rev 2.5 §4.6, owner included), or ingest a census JSON array of raises/clears. The holder is proved by Seats.holds through watch.act; owner refusals return their code and record no disposal. Opaque census generations and arbitrary census reasons pass unchanged; an unopenable store exits non-zero and writes nothing.,
+#   comment=Lists and disposes watch-role queue items (verifying holder via Seats.holds through watch.act) or ingests a census JSON array of raises/clears; owner refusals return their code with no write and an unopenable store exits non-zero.,
 # ]
 def watch_verb(args) -> int:
     """P3 §4.6 and E2.7's CLI boundary; the item implementation is the queue's, not another producer."""

@@ -218,6 +218,12 @@ def inline_notice(config: Profile, key: str, record: dict, *, witnessed: bool) -
     return True
 
 
+# @beacon[
+#   id=oc-memory-cap@await_command,
+#   slice_labels=opc-basic,
+#   kind=ast,
+#   comment=Waits on a capped shell child via pidfd_open and cgroup memory.events.local POLLPRI/POLLERR (kills() coerces OSError to 0), triggering inline_notice (INSERT OR IGNORE into events.sqlite3 + 50ms poll up to 4s, swallowing sqlite3.Error) and preserving exit status.,
+# ]
 def await_command(pid: int, fd: int, config: Profile, key: str, record: dict) -> int:
     noted = False
     if fd >= 0:
@@ -252,9 +258,9 @@ def await_command(pid: int, fd: int, config: Profile, key: str, record: dict) ->
 
 # @beacon[
 #   id=oc-memory-cap@run_command,
-#   slice_labels=opc-basic,opc-claude-seats,
+#   slice_labels=opc-basic,opc-claude-seats,opc-runtime-code,
 #   kind=ast,
-#   comment=Start one native shell as the original user under a per-command scope and its shared session limit. The outside shim witnesses OOM and preserves exit status; an attach failure logs and releases the same child without a command deadline.,
+#   comment=Allocates a fresh uuid4().hex per-command scope (oc-mem-<key>.scope) under engine-room-tools-<backend>_<sid>.slice, records it in events.sqlite3 (swallowing sqlite3.Error), attaches via sudo -n busctl StartTransientUnit (OOMPolicy=continue, 1s cgroup poll) and verifies limits, falling back to uncapped execution in origin cgroup on attach or limit-readback error.,
 # ]
 def run_command(argv: list[str], env: dict[str, str], config: Profile, backend: str, sid: str) -> int:
     """Put only the child in the cap; the tool-facing wait process stays outside."""
@@ -342,6 +348,12 @@ def run_command(argv: list[str], env: dict[str, str], config: Profile, backend: 
             signal.signal(kind, handler)
 
 
+# @beacon[
+#   id=oc-memory-cap@shim,
+#   slice_labels=opc-basic,opc-runtime-code,
+#   kind=ast,
+#   comment=Installed shell-alias entry point (/usr/local/lib/oc-memory-cap/commits/<C>/memory_cap_exec.py): resolves session identity by ambient env precedence (OC_MEMORY_CLAUDE_ID over OPENCODE_SESSION_ID; no Neon hook), falling back to uncapped os.execvpe when session id is absent or invalid.,
+# ]
 def shim() -> None:
     env = dict(os.environ)
     real = env.pop(REAL_SHELL, "")

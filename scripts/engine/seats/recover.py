@@ -93,7 +93,7 @@ class StepResult:
 #   id=engine-seats@recover,
 #   slice_labels=opc-engine,opc-host-callers,
 #   kind=ast,
-#   comment=Observe each held-role holder through the shared liveness reader when the keeper's minute recovery clock is due, or on explicit ensure. Proved non-resumable absence or a family wall can hand over with tenure compare-and-swap, at most once per role per 30 minutes. Unknown liveness and stood-down roles stay untouched; failed starts or repeat failures tell the primary. Return typed outcomes, retaining the keeper's Workflowy deadline semantics.,
+#   comment=Evaluates each held-role holder via oc_standing.read_session and 300s-cached Walls posture reads: hands over with tenure CAS on proved dead holder or family wall at most once per role per 30m (recorded in seats_recoveries), leaves unknown or stood-down roles alone, and notifies primary on failed starts (Walls.__call__, _now and _later swallow posture and Mail errors).,
 # ]
 def step_result(seats, *, now: float | None = None, alive=None, wall=None, starter=None,
                 dry_run: bool = False) -> StepResult:

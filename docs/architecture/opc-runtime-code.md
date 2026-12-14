@@ -393,6 +393,56 @@ flowchart TD
   processes (the keeper, background waits and timers, and boom runs) keep importing from
   their own build folder across upgrades; every new `oc.sh` call resolves the link afresh.
 
+## Command memory cap: installed shim, execution cgroups, watcher and local event store (at `28dab6a91`)
+
+**Beacon tags:** `opc-basic`, `opc-runtime-code`, `opc-stores` (`oc_memory_cap.watch`), `opc-claude-seats` (`memory_cap_exec.run_command`, `launch.command_memory_environment`), `opc-claude-restart` (`memory_cap_host.escape_host`), `opc-proxy-plugins` (`plugins/command-memory-cap.ts`), `opc-allocator-agent` (`oc_memory_cap.deliver`). Drawn from committed source at `28dab6a91` (`scripts/oc_memory_cap.py`, `scripts/memory_cap_exec.py`, `scripts/memory_cap_host.py`, `plugins/command-memory-cap.ts`, `config/command_memory_cap.json`, `scripts/claude_headless/launch.py`, and `scripts/systemd/{engine-room-tools.slice,engine-room-tools-.slice.d/50-session-memory.conf,oc-memory-cap-watch.service}`); describes today's implementation as-is, faults included.
+
+```mermaid
+flowchart TB
+    subgraph Install["Root install (oc.sh memory_cap --install; oc_memory_cap.install)"]
+        Ins["oc_memory_cap.install() [non-root; requires 40-hex published commit]<br/>sudo -n installs:<br/>1. /usr/local/lib/oc-memory-cap/commits/&lt;C&gt;/memory_cap_exec.py (0755)<br/>2. atomic relative symlinks: bash, zsh, sh, pwsh, powershell, cmd, shell, memory_cap_exec.py<br/>3. /etc/systemd/system/engine-room-tools.slice (160/192/24 GiB)<br/>4. /etc/systemd/system/engine-room-tools-.slice.d/50-session-memory.conf (64/80/8 GiB)<br/>5. /etc/systemd/system/oc-memory-cap-watch.service (User=@USER@, SupplementaryGroups=systemd-journal,<br/>   ExecStart=/bin/bash &lt;stable_entry oc.sh&gt; memory_cap --watch)<br/>[restarting the watcher does NOT update commits/&lt;C&gt; or alias symlinks; old commits/ never pruned]"]
+    end
+
+    subgraph Exec["Shell interception & per-command cgroup execution (memory_cap_exec.py)"]
+        CC["Claude launch.command_memory_environment:<br/>CLAUDE_CODE_SHELL=/usr/local/lib/oc-memory-cap/&lt;bash|zsh&gt;<br/>OC_MEMORY_REAL_SHELL · OC_MEMORY_CLAUDE_ID=cc-&lt;uuid&gt; · OC_MEMORY_CLAUDE_SHELL_PREVIOUS"]
+        OC["OpenCode plugin: command-memory-cap.ts<br/>loads config/command_memory_cap.json (6 native_names; 'shell' fallback)<br/>shell create.before -> sets event.shell, OC_MEMORY_REAL_SHELL, deletes OC_MEMORY_CLAUDE_ID<br/>(OpenCode stamps OPENCODE_SESSION_ID afterwards; NO Neon/Antigravity hook)"]
+        Shim["memory_cap_exec.shim()<br/>env precedence: OC_MEMORY_CLAUDE_ID wins over OPENCODE_SESSION_ID<br/>(no sid / bad session_key -> direct execvpe uncapped)"]
+        Run["run_command(): fresh key = uuid4().hex per command<br/>scope: /engine-room-tools.slice/engine-room-tools-&lt;backend&gt;_&lt;sid&gt;.slice/oc-mem-&lt;key&gt;.scope<br/>fork child paused on pipe -> remember() in events.sqlite3 (swallows sqlite3.Error)<br/>-> sudo -n busctl StartTransientUnit (OOMPolicy=continue, 1s cgroup poll)<br/>-> verify memory.{high,max,swap.max} &amp; oom.group==0 (failure -> move_to origin, run uncapped)<br/>-> await_command(): pidfd_open + memory.events.local poll; kills() coerces OSError -> 0<br/>-> inline_notice(): INSERT OR IGNORE notices + 50ms poll up to 4s (swallows sqlite3.Error)"]
+        Esc["memory_cap_host.py: host_argv() / escape_host()<br/>used by claude_host, opencode_server, proxy, start_after_reboot, oc_upgrade<br/>sudo -n tee /sys/fs/cgroup/init.scope/cgroup.procs (swallows OSError)"]
+        CC & OC --> Shim --> Run
+    end
+
+    subgraph Watch["Watcher, local SQLite store & private outbox (oc_memory_cap.py)"]
+        DB[("~/.local/state/opencode-companion/memory-cap/events.sqlite3 (WAL, 0.5s timeout)<br/>commands(id, at, body) · notices(id, at, body, state, receipt)<br/>state: pending -> sending -> admitted (notices never pruned)")]
+        Jrnl["oc-memory-cap-watch.service -> watch()<br/>journalctl --system --follow --output=json --since=@min(min(commands.at), now-86400)<br/>event_command(): lookup commands; if missing, synthesizes claude/opencode sid from cgroup path!<br/>record_event() -> cap.observed() (INSERT OR IGNORE notices)"]
+        Outbox["watch() outbox loop (20s cooldown per key; 1 child at a time):<br/>timeout 240s bash &lt;stable_entry oc.sh&gt; memory_cap --deliver &lt;key&gt;"]
+        Deliver["deliver(key): pending -> sending -> admitted<br/>persists mail_key = memory-cap:&lt;key&gt;:&lt;attempt_seq&gt;<br/>_mail_get(key) via Room.open().mail_get<br/>oc_managers.read_own() + oc_archive_schedule.local_duty(oc_managers.manager_state(fabricated who))<br/>-> oc_steer.run_manager(--manager --asks, on_dispatch=committed)<br/>-> reconcile_dispatch(): delivered -> admitted; withdrawn/returned -> pending (seq+1)"]
+        Prune["prune() [hourly]: deletes commands &gt; 7d where /sys/fs/cgroup/&lt;scope&gt; not exists<br/>(no unreadable-cgroup guard; notices never pruned)"]
+        Stat["oc.sh memory_cap --status: systemctl is-active + watcher_commit (/proc/MainPID/cmdline)<br/>+ shim_commit (readlink) + cgroup files + events.sqlite3 ?mode=ro (swallows sqlite3.Error: pass!)"]
+        Run --> DB
+        Jrnl --> DB --> Outbox --> Deliver
+        Deliver --> Mail[("engine.sqlite3 Mail<br/>(separate tx from events.sqlite3)")]
+        Deliver <--> DB
+        Jrnl --> Prune --> DB
+        DB -.-> Stat
+    end
+
+    Ins -.->|"symlinked shim"| Shim
+    Ins -.->|"unit ExecStart"| Jrnl
+```
+
+### Current stores, custody seams and faults (`28dab6a91`)
+
+| Kind | Exact site | Current behaviour at `28dab6a91` |
+|---|---|---|
+| Two-step activation boundary | `oc_memory_cap.install` (`:84–123`) vs `oc-memory-cap-watch.service` | Restarting `oc-memory-cap-watch.service` updates only the watcher process; `/usr/local/lib/oc-memory-cap/commits/<C>/memory_cap_exec.py` and its 8 relative symlinks change only on `oc.sh memory_cap --install`. Old `commits/<old>/` directories are never removed. |
+| Config vs code alias split | `config/command_memory_cap.json` (`native_names`: 6) vs `memory_cap_exec.ALIASES` (`:29`: 7 incl. `"shell"`) | `plugins/command-memory-cap.ts` reads the JSON 6-name list and hardcodes `"shell"` fallback; `memory_cap_exec.py` hardcodes all 7 in `ALIASES` plus session/shared GiB constants (`SESSION`, `SHARED`). |
+| Env-precedence identity & no Neon hook | `memory_cap_exec.shim` (`:345–372`), `launch.command_memory_environment` (`launch.py:1019–1041`), `plugins/command-memory-cap.ts` | `shim()` trusts `OC_MEMORY_CLAUDE_ID` over `OPENCODE_SESSION_ID` from ambient env (no I-3/Room check); Antigravity/Neon sessions have no shim hook. |
+| Separate local store & private outbox | `memory_cap_exec.SCHEMA` (`:42–50`), `oc_memory_cap.deliver` (`:280–336`), `reconcile_dispatch` (`:212–231`) | `events.sqlite3` (`commands`, `notices`) is outside `engine.sqlite3`; `deliver` runs a separate `pending -> sending -> admitted` outbox polling `Room.mail_get`, calling `oc_managers.read_own`, `oc_managers.manager_state` (with fabricated `who`), `oc_archive_schedule.local_duty`, and `oc_steer.run_manager`. |
+| Cgroup-path session synthesis | `oc_memory_cap.event_command` (`:147–163`) | When a `commands` row is absent, reconstructs `backend` and `cc-<uuid>` / `ses_...` by slicing the kernel `task_memcg` path string. |
+| Coerced errors & swallows | `memory_cap_exec.kills` (`:184–190`), `inline_notice` (`:205–206`), `run_command` (`:306–307`, `:316–324`), `memory_cap_host.host_argv` (`:38–39`), `oc_memory_cap.status` (`:554–555`), `prune` (`:339–343`) | `kills()` returns `0` on `OSError`; `status()` swallows `sqlite3.Error: pass` (can exit 0 on corrupt DB); `prune()` treats any non-existing `/sys/fs/cgroup/<scope>` as gone without guarding unreadable `/sys/fs/cgroup`; `host_argv` swallows `OSError`; `run_command` falls back to running uncapped on `busctl` or limit-readback error. |
+| Per-command scope uniqueness | `memory_cap_exec.run_command` (`:261–262`) | Each shell invocation allocates a fresh `uuid.uuid4().hex` (`oc-mem-<hex>.scope`), so distinct commands never share a scope; multiple OOM victims inside one command (`memory.oom.group == 0`) share that command's one `id` (`INSERT OR IGNORE`). |
+
 ## Honest boundaries
 
 - **Live-acceptance verification:** never accept a landed change as live (nor clear its Owed
@@ -422,8 +472,9 @@ flowchart TD
 
 There is one maintained architecture document for `opc-runtime-code` (`docs/architecture/opc-runtime-code.md`),
 carrying the publication/loading diagram, the as-built resident use-time file-read diagram, the
-runtime store's retention diagram, the interpreter diagram and the resident-identity/receipt-channel
-diagram.
+runtime store's retention diagram, the interpreter diagram, the resident-identity/receipt-channel
+diagram, and the command memory-cap shim/execution/watcher diagram.
 The shell entry adapters above are documented here because the Cartographer map tracks
 Python, JavaScript and TypeScript AST symbols. The dynamic beacon slice (`opc-runtime-code`) marks the
-47 curated Python/JavaScript/TypeScript selection, loading, installation, use-time read and readback entry points.
+curated Python/JavaScript/TypeScript selection, loading, installation, command memory-cap
+execution/watch, use-time read and readback entry points.

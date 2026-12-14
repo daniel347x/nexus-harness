@@ -255,7 +255,7 @@ def read_json(path: str, default=None):
 #   id=oc-tripwire@halt_in_force,
 #   slice_labels=opc-tripwire,opc-history,
 #   kind=ast,
-#   comment=The one halt check other code reads (History's sweep skips while a halt stands): the tripwire's state file says halted → a reason line; missing or unreadable → None (fail open: no tripwire, no effect).,
+#   comment=Shared halt check read by History sweep, oc_engine._halt and oc_optimizer: reads state.json (or $OC_TRIPWIRE_STATE override, never /var/lib/oc-tripwire/halt.lock directly) via fail-open read_json and returns a reason line if state=='halted', else None on missing/unreadable/non-halted file.,
 # ]
 def halt_in_force(path: str | None = None) -> str | None:
     """A one-line reason while a tripwire halt stands, else None. Never raises; unreadable means no halt."""
@@ -498,7 +498,7 @@ def crop(text: str, n: int = 300) -> str:
 #   id=oc-tripwire@plan_freeze,
 #   slice_labels=opc-tripwire,opc-pty,
 #   kind=ast,
-#   comment=Which exact PIDs a halt freezes, read from /proc: every descendant of each top-level agent session (claude, opencode serve), parents before children, minus a session's service children (context MCP) and its shell host itself (the opencode-pty daemon runs on, its shells freeze); History's sweep beneath the Manager App; and, outside the trees, a process deleting in the tripped zone (argv rm -r/find -delete/rmtree with a path link) or a user process walking it with open directory handles. Services, the watcher and system processes are never chosen. Never a name-pattern kill.,
+#   comment=Selects PIDs to SIGSTOP from /proc solely by argv command-text matching (first_match against DEFAULT_SESSIONS claude / opencode serve, services, exemptions, opencode-pty passthrough, and History sweep service_work; no Neon/agy session root and no cgroup/systemd witness), plus outside walkers matching is_deleter(argv) with proc_links to the zone or non-root processes with open dirfds in the zone, skipping hardcoded system_proc basenames.,
 # ]
 def plan_freeze(procs: dict[int, Proc], cfg: Config, zone: list[str], *, own: set[int],
                 already: set[int] = frozenset(), walkers: bool = True) -> tuple[list[dict], dict]:
@@ -576,6 +576,12 @@ def plan_freeze(procs: dict[int, Proc], cfg: Config, zone: list[str], *, own: se
     return targets, layout
 
 
+# @beacon[
+#   id=oc-tripwire@stop_exact,
+#   slice_labels=opc-tripwire,
+#   kind=ast,
+#   comment=Sends one signal to one planned PID after verifying /proc/<pid>/stat start time matches target['start'] via read_proc; no pidfd or boot_id guard against a read-to-os.kill PID-reuse race, and unreadable /proc returns 'gone'.,
+# ]
 def stop_exact(target: dict, sig: int, cfg: Config, scope: set[int] | None = None) -> str:
     """One signal to one exact PID, only if it is still the process that was planned (start time unchanged)."""
     pid = target['pid']
@@ -597,7 +603,7 @@ def stop_exact(target: dict, sig: int, cfg: Config, scope: set[int] | None = Non
 #   id=oc-tripwire@freeze,
 #   slice_labels=opc-tripwire,
 #   kind=ast,
-#   comment=The halt's first act: SIGSTOP the planned exact PIDs, shell before its children, re-planning until no new process appears (a shell between scan and stop may fork). A live check showed why the order matters: with only its child stopped, a non-interactive bash reports Stopped and runs its next command. Returns each frozen process with argv, cwd and session ids for the record.,
+#   comment=Runs up to 6 fixpoint passes of scan(/proc) -> plan_freeze -> stop_exact(SIGSTOP) parents before children, recording argv, cwd, dirfds and /proc/<pid>/environ session IDs (CC_CONTEXT_EXECUTION_ID and OPENCODE_SESSION_ID only; no AGY_CONTEXT_EXECUTION_ID).,
 # ]
 def freeze(cfg: Config, zone: list[str], *, own: set[int], already: dict[int, dict] | None = None,
            passes: int = 6) -> tuple[list[dict], dict]:
@@ -632,7 +638,7 @@ def freeze(cfg: Config, zone: list[str], *, own: set[int], already: dict[int, di
 #   id=oc-tripwire@name_culprits,
 #   slice_labels=opc-tripwire,
 #   kind=ast,
-#   comment=Names the suspected deleter among the frozen processes: a recursive delete in its argv linked to the tripped zone first, then a process walking it with open directory handles, then one whose cwd is in it; each with its reasons, session (CC_CONTEXT_EXECUTION_ID / OPENCODE_SESSION_ID from its environment) and the tool command above it.,
+#   comment=Heuristically scores frozen processes 1..4 (4=is_deleter+zone link, 3=is_deleter, 2=open dirfds in zone, 1=cwd in zone) and attaches CC_CONTEXT_EXECUTION_ID / OPENCODE_SESSION_ID (no AGY env); score >= 3 entries gate resume refusal and --kill-culprits SIGKILL.,
 # ]
 def name_culprits(frozen: list[dict], zone: list[str], limit: int = 5) -> list[dict]:
     by_pid = {f['pid']: f for f in frozen if 'argv' in f}
@@ -699,7 +705,7 @@ def run_as_user(cfg: Config, argv: list[str], *, timeout: float, cwd: str = '/')
 #   id=oc-tripwire@host_call,
 #   slice_labels=opc-tripwire,
 #   kind=ast,
-#   comment=One request on the Claude host's socket, one reply. Its one retried answer is ReaderUnavailable (contract rev 1 §6: the core sends it at once, without running the verb, when its Reader is gone or full), asked again until the call's timeout has passed since the first attempt, so the trip's list walk and its interrupt pass never break on it; every other refusal raises, and nothing that may have run is ever sent twice.,
+#   comment=Sends one framed JSON request to the Claude host Unix socket, retrying only ReaderUnavailable until the call timeout elapses and raising on every other refusal.,
 # ]
 def host_call(socket_path: str, method: str, timeout: float = 20.0, **params):
     """One request on the Claude host's local socket (8-byte length + JSON, its wire format); one reply.
@@ -760,6 +766,12 @@ def running_turn(r: dict) -> bool:
             and (r.get('native_session_state') == 'running' or r.get('primary_turn_open') is True))
 
 
+# @beacon[
+#   id=oc-tripwire@claude_interrupt_child,
+#   slice_labels=opc-tripwire,
+#   kind=ast,
+#   comment=User-uid helper (_claude-interrupt) that pages Claude host.list (up to 100 pages via host_rows), selects sessions via running_turn card predicates (owner/state/native_session_state/primary_turn_open), and fires parallel host.interrupt(cancel_queued=True) calls, recording refusals in errors.,
+# ]
 def claude_interrupt_child(socket_path: str, authority: str, reason: str, timeout: float) -> dict:
     """In the user's own process: list the host's sessions, interrupt every running turn (in parallel)."""
     out = {'interrupted': [], 'errors': [], 'sessions': {}}
@@ -795,7 +807,7 @@ def claude_interrupt_child(socket_path: str, authority: str, reason: str, timeou
 #   id=oc-tripwire@interrupt_turns,
 #   slice_labels=opc-tripwire,
 #   kind=ast,
-#   comment=Interrupts every running agent turn through each host's own control so nothing new starts: Claude through the host socket's correlated interrupt, run as the user (the host checks its caller's uid), the same control oc.sh unbog interrupt sends; OpenCode through POST /api/session/ID/interrupt with the password read at arm time. Live check: Claude Code then SIGTERMs and kills the frozen tool tree within ~7 s; the turn ends aborted_tools, never hangs.,
+#   comment=Interrupts active Claude and OpenCode turns: spawns run_as_user _claude-interrupt (host.list + running_turn predicates + host.interrupt) and calls OpenCode GET /api/session/active + POST /interrupt with cached service.json password; has no Neon/Antigravity interrupt path.,
 # ]
 def interrupt_turns(cfg: Config, incident_id: str, password: str | None) -> dict:
     authority = (f'Sentinel tripwire halt {incident_id}: a sentinel file went; every running agent turn is '
@@ -859,7 +871,7 @@ def unit_states(cfg: Config, scope: str, units: list[str]) -> dict[str, str]:
 #   id=oc-tripwire@pause_timers,
 #   slice_labels=opc-tripwire,
 #   kind=ast,
-#   comment=Stops each configured timer that is active (backups, History capture, archive, the nexus-data export, the Desk's sweep, the three on-demand mail workers oc-mail-claude, oc-mail-opencode and oc-mail-antigravity, usage-db backup rotation, the strands waker, and two that start agent work: the memory's claim writer and the fork-base warmer) and freezes its service if a run is under way (the engine's keeper, oc-engine.service, has no timer: a halt freezes it) (systemctl freeze, cgroup v2); then runtime-masks the three mail worker services (systemctl mask --runtime) so no launch can start one while the halt stands, recording the masked units; records exactly what it changed so resume undoes only that. dry_run (the drill) reads states and prints the commands, changing and masking nothing.,
+#   comment=Queries unit_states (coercing missing is-active lines to 'unknown') across DEFAULT_TIMERS (16 system + 3 user names; omits wsl-backup-library, oc-mem-ingest, oc-vitals, oc-upgrade-watch, usage-db-build, oc-engine-daily, oc-optimizer and has no oc-pass-* freeze), stops active .timers, freezes active/activating/reloading .services, and runtime-masks MAIL_UNITS (oc-mail-{claude,opencode,antigravity}.service); dry_run changes nothing.,
 # ]
 def pause_timers(cfg: Config, *, dry_run: bool) -> dict:
     out = {'stopped': [], 'frozen': [], 'masked': [], 'commands': [], 'errors': []}
@@ -940,7 +952,7 @@ def describe_sentinels(trips: list[dict]) -> list[str]:
 #   id=oc-tripwire@compose_messages,
 #   slice_labels=opc-tripwire,
 #   kind=ast,
-#   comment=Composes the pop-up and the message to the Manager on duty from the record: what went and when, what was frozen and interrupted, the suspected culprit and its session, the timers paused, the record's path, resume. A real trip carries Dan's ruling [ap:9P73OJ] verbatim with the fork and forklift commands (Opus 5.5 max, empowered to recon, restore from the 15-minute backups, resume or keep the halt); a drill says it authorizes nothing.,
+#   comment=Formats the Windows popup text and Manager alert Markdown from the incident record (sentinels, frozen PIDs, heuristic culprits, interrupts, paused timers, resume hints, and DAN_WORDS verbatim for real trips; drill notice otherwise).,
 # ]
 def compose_messages(cfg: Config, incident: dict) -> tuple[str, str, str]:
     """→ (popup title, popup text, Manager message)."""
@@ -1042,6 +1054,12 @@ def popup(cfg: Config, title: str, text: str) -> str:
         return f'failed: {error}'
 
 
+# @beacon[
+#   id=oc-tripwire@steer_manager,
+#   slice_labels=opc-tripwire,
+#   kind=ast,
+#   comment=Runs `bash <cfg.repo>/scripts/oc.sh steer --manager --tripwire --asks --file <path>` as the configured user (3060s timeout; uses cfg.repo directly rather than stable_entry) and returns exit/output or a captured error dict.,
+# ]
 def steer_manager(cfg: Config, message_path: str) -> dict:
     """Notify the Manager on duty with the existing native queue allowed to finish its default 3000-second wait."""
     argv = ['bash', os.path.join(cfg.repo, 'scripts/oc.sh'), 'steer', '--manager', '--tripwire', '--asks',
@@ -1142,7 +1160,7 @@ class Watcher:
     #   id=oc-tripwire@Watcher.run,
     #   slice_labels=opc-tripwire,
     #   kind=ast,
-    #   comment=The watcher's event loop: blocks on the inotify fd (no polling), classifies each event (a sentinel deleted or moved away, its folder deleted or moved, a hand trip in the inbox, a config change, a folder or sentinel coming back), trips at once, re-arms watches whose folders come back, reloads the config on a mode switch. A halt that stands across a restart re-pauses its timers.,
+    #   comment=Blocks on the Linux inotify fd watching sentinels, folders, pending ancestors, config_dir and trips/; on restart while state.json is 'halted' re-runs pause_timers only when inc['timers']['stopped'] is truthy, and never retries a lost aftermath thread.,
     # ]
     def run(self) -> None:
         self.rearm()
@@ -1230,7 +1248,7 @@ class Watcher:
     #   id=oc-tripwire@Watcher.trip,
     #   slice_labels=opc-tripwire,
     #   kind=ast,
-    #   comment=The halt itself, within a second of the event: a real halt (never a drill) atomically writes the mail gate /var/lib/oc-tripwire/halt.lock at the start, before anything is frozen or paused; halt mode freezes first (freeze), then writes the record and the halted state, pauses the timers; a background step names the culprit, interrupts every running turn, pops up the Windows alert and messages the Manager on duty (oc.sh steer --tripwire). observe records and alerts only; off logs one line. A further trip while halted freezes again and is appended to the same record.,
+    #   comment=Synchronous halt path under self.lock: in halt mode writes /var/lib/oc-tripwire/halt.lock BEFORE freeze(), saves incident, writes state.json='halted' AFTER freeze() (two-file crash window), runs pause_timers, saves again, and spawns fire-and-forget daemon thread self.aftermath; observe records/alerts only; off logs only.,
     # ]
     def trip(self, trips: list[dict]) -> None:
         cfg = self.cfg
@@ -1279,6 +1297,12 @@ class Watcher:
                      f"record {record}")
         threading.Thread(target=self.aftermath, args=(incident,), daemon=True).start()
 
+    # @beacon[
+    #   id=oc-tripwire@Watcher.aftermath,
+    #   slice_labels=opc-tripwire,
+    #   kind=ast,
+    #   comment=Fire-and-forget daemon thread launched by Watcher.trip: runs name_culprits, interrupt_turns, compose_messages, popup and steer_manager under broad except Exception and saves the incident once; never retried across watcher crash or restart.,
+    # ]
     def aftermath(self, incident: dict) -> None:
         cfg = self.cfg
         try:
@@ -1352,7 +1376,7 @@ def write_windows_config(cfg: Config) -> str | None:
 #   id=oc-tripwire@deploy_windows,
 #   slice_labels=opc-tripwire,
 #   kind=ast,
-#   comment=Deploys the E: side from the repository: copies scripts/windows/oc_tripwire_watch.ps1 to C:\\ProgramData\\oc-tripwire\\, writes its config.json from the TOML (the mode, the E: folders, the wsl.exe trip command), and registers and starts the logon task oc-tripwire-e through the script's own -Install, run as the user.,
+#   comment=Copies scripts/windows/oc_tripwire_watch.ps1 to C:\ProgramData\oc-tripwire\, writes config.json from TOML, and runs `-Install` as the user (which stops prior watchers by state.json pid + Win32_Process CommandLine match and registers logon task oc-tripwire-e).,
 # ]
 def deploy_windows(cfg: Config, *, register: bool = True) -> list[str]:
     if not cfg.windows_folders:
@@ -1434,7 +1458,7 @@ def clear_halt_lock() -> None:
 #   id=oc-tripwire@resume,
 #   slice_labels=opc-tripwire,
 #   kind=ast,
-#   comment=`oc.sh tripwire resume`: on a successful real halt (never a drill), once the culprit check has passed and before thawing, unlinks the mail gate /var/lib/oc-tripwire/halt.lock; refuses while a named culprit is still alive unless --kill-culprits (SIGKILL each culprit's whole tool tree, exact PIDs, start time checked) or --force (a refusal leaves the gate standing); then SIGCONT every other frozen process children first (so no shell sees a stop and runs on), unmasks the halted mail units and thaws and restarts exactly the timers the halt paused, puts the missing sentinels back, marks the state armed and lists the interrupted sessions to wake.,
+#   comment=Resumes a halt: reads state.json via fail-open read_json (unreadable/non-halted clears halt.lock and exits 0), refuses exit 3 if any heuristic culprit with score >= 3 still matches read_proc(pid) unless --kill-culprits (SIGKILL tree via stop_exact) or --force, SIGCONTs frozen PIDs children-first, unlinks halt.lock BEFORE restore_timers and state.json='armed' (crash window), and restores missing sentinels.,
 # ]
 def resume(cfg: Config, *, kill_culprits: bool, force: bool) -> int:
     state = read_json(cfg.state_path, {}) or {}
@@ -1514,7 +1538,7 @@ def watcher_alive(armed: dict) -> bool:
 #   id=oc-tripwire@status,
 #   slice_labels=opc-tripwire,
 #   kind=ast,
-#   comment=`oc.sh tripwire status`: the mode, the WSL watcher (armed.json, its pid alive) and each ext4 sentinel present and watched, the live Linux watcher's commit-addressed installed file and its SHA-256 from oc-tripwire.service's MainPID cmdline, the Windows watcher .ps1 file's SHA-256 read on disk, then the E: side through windows_status (the Windows watcher's heartbeat under 660 s, its task, each E: sentinel), and any halt in force; exit 0 only when every sentinel on both sides is present and watched,
+#   comment=Reports tripwire mode, WSL watcher liveness (armed.json + os.kill(pid, 0) PID-reuse check), live service MainPID commit/SHA-256, ext4 sentinels, Windows watcher status (DST-unaware 660s heartbeat age in state.json, schtasks, .ps1 SHA-256, E: sentinels), and halt_in_force; exits 0 only when all watched sentinels are present.,
 # ]
 def status(cfg: Config) -> int:
     armed = read_json(os.path.join(cfg.state_dir, 'armed.json'), {}) or {}
@@ -1668,7 +1692,7 @@ WantedBy=multi-user.target
 #   id=oc-tripwire@install,
 #   slice_labels=opc-tripwire,opc-runtime-code,
 #   kind=ast,
-#   comment=Installs a self-contained commit-addressed copy under /usr/local/lib/oc-tripwire/commits/<commit>/oc_tripwire.py (no sidecar manifest), removes the legacy unversioned script, updates the unit and Windows watcher, and restarts without adding runtime-store dependencies to watch().,
+#   comment=Installs a commit-addressed root copy at /usr/local/lib/oc-tripwire/commits/<commit>/oc_tripwire.py (unlinks legacy copy; old commits/ never pruned), writes sentinels.toml and oc-tripwire.service, calls systemctl daemon-reload/enable/restart (prints errors and always returns 0), and deploys the Windows watcher.,
 # ]
 def install(mode: str, dest: str | None, user: str, repo: str, source: dict | None = None) -> int:
     """Install this commit's script outside $HOME, write the config (if absent) and the unit; enable and start (unless --dest)."""
@@ -1741,7 +1765,7 @@ def as_root(argv: list[str]) -> int:
 #   id=oc-tripwire@trip_by_hand,
 #   slice_labels=opc-tripwire,
 #   kind=ast,
-#   comment=`oc.sh tripwire trip`: the door into the watcher's inbox (state_dir/trips/), used by hand as a panic button and by the Windows watcher (--source windows); the note carries the path, the reason, the source and the tripped folder as its zone,
+#   comment=Writes a JSON trip note into state_dir/trips/ (manual panic button or Windows watcher `--source windows` via wsl.exe) for Watcher.run to consume via inotify.,
 # ]
 def trip_by_hand(cfg: Config, reason: str, path: str | None, source: str | None = None) -> int:
     inbox = os.path.join(cfg.state_dir, 'trips')
@@ -1767,6 +1791,12 @@ def _prose_reason(parser) -> None:
     prose_flag(parser, '--reason', required=True, help='why you are tripping it, in your own words')
 
 
+# @beacon[
+#   id=oc-tripwire@main,
+#   slice_labels=opc-tripwire,
+#   kind=ast,
+#   comment=CLI entrypoint for `oc.sh tripwire` (status, mode, resume, place, trip, watch, install, deploy-windows, drill, _claude-interrupt); honors ambient $OC_TRIPWIRE_CONFIG and re-execs privileged verbs via sudo -n python3 -I.,
+# ]
 def main(argv: list[str] | None = None) -> int:
     argv = sys.argv[1:] if argv is None else argv
     ap = argparse.ArgumentParser(prog='oc.sh tripwire', description=__doc__.split('\n\n')[0])

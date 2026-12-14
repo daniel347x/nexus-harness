@@ -8,9 +8,9 @@ const capNativeNames = new Set(MEMORY_CAP.native_names)
 
 // @beacon[
 //   id=oc-memory-cap@setupCommandMemoryCap,
-//   slice_labels=opc-basic,opc-proxy-plugins,
+//   slice_labels=opc-basic,opc-proxy-plugins,opc-runtime-code,
 //   kind=ast,
-//   comment=Selects the installed same-dialect shim (its path and native shell names from config/command_memory_cap.json) before the local shell spawn. The shell tool stamps the exact session ID after the hook. The original command and permission parser dialect are unchanged.,
+//   comment=OpenCode shell create.before hook loading config/command_memory_cap.json (6 native_names plus hardcoded "shell" fallback vs 7 ALIASES in memory_cap_exec.py): points event.shell at the installed shim, sets OC_MEMORY_REAL_SHELL and deletes OC_MEMORY_CLAUDE_ID (OpenCode stamps OPENCODE_SESSION_ID afterwards; no Neon hook).,
 // ]
 export async function setupCommandMemoryCap(ctx: any, install = MEMORY_CAP.install_path) {
   if (process.platform !== "linux" || ctx.location?.workspaceID !== undefined) return

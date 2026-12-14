@@ -133,12 +133,6 @@ def conversation(cid: str, backend: str, scope: dict, status: str, busy: bool | 
             "context": copy.deepcopy(item["context"]) if isinstance(item.get("context"), dict) else None}
 
 
-# @beacon[
-#   id=opc-manager@read_conversations,
-#   slice_labels=opc-manager,opc-room-api,
-#   kind=ast,
-#   comment=Acquire canonical 3-backend session identity and state through paged Room.sessions (plus Room.session for cold exact IDs), carrying Room._session_data prompt_drift and context onto each conversation, joining native host records, typed Room name marks and OpenCode metadata by exact SID while keeping per-backend coverage honest; worker forks never enter the directory and unavailable Room coverage never restores native lifecycle.,
-# ]
 def _opened_room():
     """A read-only Room over the existing store, closed after the caller's block.
 
@@ -160,6 +154,12 @@ def _opened_room():
     return opened()
 
 
+# @beacon[
+#   id=opc-manager@read_conversations,
+#   slice_labels=opc-manager,opc-room-api,
+#   kind=ast,
+#   comment=Acquires 3-backend Manager conversation state through paged Room.sessions (plus Room.session for cold IDs), joining live Claude/Antigravity host records (honoring $CC_CONTEXT_HOST_SOCKET / $AGY_CONTEXT_HOST_SOCKET), typed Room name marks and OpenCode metadata by exact SID while keeping per-backend coverage honest; excludes worker forks.,
+# ]
 def read_conversations(records=None) -> tuple[dict[str, dict], dict[str, bool], list[str]]:
     """Manager inventory backed by canonical Room state plus exact-SID native Manager labels; `records` supplies Claude rows."""
     import oc_backend
@@ -624,9 +624,9 @@ def assemble(newest, pages: list[dict], convs: dict[str, dict], ok: dict[str, bo
 
 # @beacon[
 #   id=oc-managers@manager_state,
-#   slice_labels=opc-basic,
+#   slice_labels=opc-basic,opc-manager,
 #   kind=ast,
-#   comment=Read the shared Manager directory once and pass newest Dock, all sub-session pages and conversations together to primary adoption; root and concurrent sub-session tenures reconcile independently. Local-only notices reuse adopted authority without Workflowy reads or tenure changes.,
+#   comment=Reads Workflowy Manager pages and 3-backend conversations, then mutates seats_tenures as a read side effect by calling adopt_primary() and elect_watch() (swallowing errors from both); local-only notices reuse adopted authority without Workflowy reads or tenure changes.,
 # ]
 async def manager_state(*, session: str | None = None, env=None, runtime: str | None = "auto", who: dict | None = None,
                         read=None, local_only=False) -> dict:
@@ -687,9 +687,9 @@ def standing_roles() -> dict[str, str]:
 
 # @beacon[
 #   id=oc-managers@adopt_primary,
-#   slice_labels=opc-basic,opc-engine,
+#   slice_labels=opc-basic,opc-engine,opc-manager,
 #   kind=ast,
-#   comment=Reconcile the newest primary Dock with explicit ordinal and Dock metadata, then always reconcile every open or closed sub-session page independently through Seats bind_sub_session or end_sub_session, including older parents and pages with no conversation; unchanged or conversation-less roots never skip sub-sessions, and unreadable readings retain the adopted root.,
+#   comment=Reconciles the newest Manager-Session-NNN Dock into seats_tenures via Seats.hand_over(source='workflowy_adopted') and every open/closed sub-session page independently via bind_sub_session/end_sub_session against live conversations; swallows read/write errors and retains the prior adopted root on unreadable readings.,
 # ]
 def adopt_primary(seats=None, *, reading=None):
     """Reconcile root and sub-session tenures from ``(newest, pages, conversations)``; return the root holder."""
@@ -866,6 +866,12 @@ def keeper_line(standing: dict | None, now=None) -> str | None:
     return None
 
 
+# @beacon[
+#   id=oc-managers@elect_watch,
+#   slice_labels=opc-engine,opc-manager,
+#   kind=ast,
+#   comment=Reconciles the elected watch standing tenure in seats_tenures when current primary is known: hands over `watch` to the newest open #mgr-watch page with a known conversation (ending='adopted') or calls Seats.stand_down('watch') so inbox holds it again.,
+# ]
 def elect_watch(state: dict, seats=None):
     """Reconcile the watch's tenure with this reading (§11.3): the newest open #mgr-watch page whose conversation is
     known holds it (a tenure titled Manager-Session-NNN-x on its page); with no such page, its tenure ends and the
@@ -1421,7 +1427,7 @@ def stores_health() -> dict:
 #   id=oc-managers@main,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Read-only Manager directory with unchanged routing: keeper and standing roles, sign-in warnings, archive health, the stored Workflowy budget, the stored Stores census line and the reaping line (host lifecycle beside Meta's watch queue). Size readings use their last local reports; neither measures a store. Never scan session state or the nodes cache for these lines; JSON carries all three. Its JSON envelope carries schema managers-status/1 beside the fifteen public keys. Exit 1 when the primary is unknown.,
+#   comment=CLI entrypoint for `oc.sh managers` (schema managers-status/1, exits 1 when primary is unknown): calls manager_state() (which side-effect reconciles primary/watch tenures in seats_tenures), then appends login_statuses, archive_health, workflowy_size_health, stores_health and reaping_health from stored local reports.,
 # ]
 def main(argv=None) -> int:
     for s in (sys.stdout, sys.stderr):
