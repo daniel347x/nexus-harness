@@ -23,8 +23,6 @@ import time
 from typing import Any, Mapping, Sequence
 import uuid
 
-from proc_witness import boot_id as _kernel_boot_id, proc_witness, witness_matches
-
 from ..store import ProgError, ProgNotMigrated, RetentionStep, Store, Tx
 
 SCHEMA_NAME = "prog.boom"
@@ -918,6 +916,7 @@ class Boom:
                           and row["owner_boot_id"] == boot_str)
             can_replace = (row["owner_pid"] is None or same_owner)
             if not can_replace:
+                from proc_witness import witness_matches
                 live = witness_matches(
                     {"pid": row["owner_pid"], "start_ticks": row["owner_start"], "boot_id": row["owner_boot_id"]},
                     current_boot_id=self._current_boot_id())
@@ -1312,6 +1311,7 @@ class Boom:
                     except Exception as error:  # noqa: BLE001 — one run's failure never stops the pass
                         errors.append(f"{run['run_id']}: {type(error).__name__}: {' '.join(str(error).split())[:200]}")
                 continue
+            from proc_witness import proc_witness, witness_matches
             match = witness_matches({"pid": run["owner_pid"], "start_ticks": run["owner_start"],
                                      "boot_id": run["owner_boot_id"]}, current_boot_id=current_boot)
             if match is True or match is None:
@@ -1410,6 +1410,7 @@ class Boom:
                 live = False
                 for waiter in tx.execute("SELECT * FROM prog_boom_waiters WHERE run_id = ?",
                                          (run["run_id"],)).fetchall():
+                    from proc_witness import witness_matches
                     waiter_row = dict(waiter)
                     match = witness_matches(
                         {"pid": waiter_row["pid"], "start_ticks": waiter_row["start_token"],
@@ -1466,6 +1467,7 @@ class Boom:
                     "WHERE r.program_uuid = ? AND r.account_key = ?",
                     (account["program_uuid"], account["account_key"])).fetchall()
                 for waiter in waiters:
+                    from proc_witness import witness_matches
                     waiter_row = dict(waiter)
                     match = witness_matches(
                         {"pid": waiter_row["pid"], "start_ticks": waiter_row["start_token"],
@@ -1740,6 +1742,7 @@ class Boom:
         dead: list[dict] = []
         live = False
         for waiter in waiters:
+            from proc_witness import witness_matches
             waiter_row = dict(waiter)
             match = witness_matches(
                 {"pid": waiter_row["pid"], "start_ticks": waiter_row["start_token"],
@@ -1817,6 +1820,7 @@ class Boom:
 
     def _current_boot_id(self) -> str | None:
         if not self._boot_read:
+            from proc_witness import boot_id as _kernel_boot_id
             self._boot_id = _kernel_boot_id()
             self._boot_read = True
         return self._boot_id

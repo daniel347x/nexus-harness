@@ -2883,7 +2883,8 @@ def _t3_lines(answer, verb, at):
             return [f"relay roots · {data.get('reason')} · as of {at}"]
         return [f"{data['series_ap']} · worktree {data['worktree']} · scratch {data['scratch'] or 'none'} · as of {at}"]
     if verb == "relay":
-        lines = [f"{data.get('series')} · {data.get('state')} · owner {'live' if data.get('owner_alive') else 'not live'}"
+        owner = data.get("owner_process")
+        lines = [f"{data.get('series')} · {data.get('state')} · owner {owner if owner is not None else '?'}"
                  f" · stop generation {data.get('stop_generation')} · as of {at}"]
         if data.get("cancel_requested"):
             lines.append("cancel requested")
@@ -3047,10 +3048,15 @@ def present(answer, verb):
         if data.get("body") is not None:
             lines.append(f"body · {len(data['body'])} chars")
     elif verb == "boom-run" and data:
-        owner = "live" if data.get("owner_alive") else "not live"
+        owner = data.get("owner_process")
+        counts = data.get("waiter_process_counts") or {}
+        a = "?" if counts.get("alive") is None else counts.get("alive")
+        g = "?" if counts.get("gone") is None else counts.get("gone")
+        u = "?" if counts.get("not known") is None else counts.get("not known")
         lines.append(f"{data.get('run_id') or '?'} · {data.get('program') or '?'}"
                      f" · {data.get('state') or 'unknown'} · publication {data.get('publication_state') or '?'}"
-                     f" · owner {owner} · waiters {data.get('live_waiter_count')} · as of {at}")
+                     f" · owner {owner if owner is not None else '?'}"
+                     f" · waiters alive {a} · gone {g} · not known {u} · as of {at}")
         lines.append(f"gatherer {data.get('gatherer_state') or 'none'} · writer {data.get('writer_state') or 'none'}"
                      f" · {data.get('config_model') or '?'}/{data.get('config_effort') or '?'}")
         if data.get("failed_stage") or data.get("error_code"):
