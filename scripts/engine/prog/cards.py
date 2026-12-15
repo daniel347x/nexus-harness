@@ -15,7 +15,7 @@ from typing import Any, Callable
 from actors_vocab import format_owed_prefix, normalize_owed_owners
 from anchor_ids import parse_handle
 from ..state import StateRefused, sessions
-from ..store import ProgConflict, ProgInvalidRecord, ProgNotFound, Store, WriteRefused
+from ..store import ProgConflict, ProgInvalidRecord, ProgNotFound, Store
 
 SCHEMA_NAME = "prog.cards"
 MIN_WRITER_VERSION = MIN_READER_VERSION = 2
@@ -371,7 +371,7 @@ class CardsStore:
 
     @staticmethod
     def needs_you_owed(store, program):
-        return CardsStore.list_owed(store, program=program, state="open", actor="dan")
+        return CardsStore.list_owed(store, program=program, state="open", actor="dan", limit=2**63 - 1)
 
     @staticmethod
     def render_card_markdown(card, owed_items=(), reports=()):

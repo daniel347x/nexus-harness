@@ -4,6 +4,7 @@ from __future__ import annotations
 from contextlib import contextmanager
 from copy import deepcopy
 from datetime import datetime, timezone
+import re
 import sys
 import textwrap
 import time
@@ -67,7 +68,11 @@ def _seal_why(value, warn):
 
 
 def _done_progress(text):
-    summary = textwrap.shorten(" ".join(text.split()), width=DONE_SUMMARY_CHARS, placeholder="…",
+    text = " ".join(text.split())
+    end = re.search(r'[.!?]["\'’”)\]]*(?=\s|$)', text)
+    if end:
+        text = text[:end.end()]
+    summary = textwrap.shorten(text, width=DONE_SUMMARY_CHARS, placeholder="…",
                                break_long_words=False, break_on_hyphens=False)
     return "100% · done" + (f" — {summary}" if summary else "")
 
@@ -204,7 +209,7 @@ def _report_result_line(reports, report):
 #   id=program-cards@replace_parts,
 #   slice_labels=opc-basic,opc-pane,opc-html-report,opc-cards-reports,
 #   kind=ast,
-#   comment=Merge supplied prose and typed Owed using caller-stated done or halted only; preserve omitted Owed, record initial purpose at birth and the exact revision reason thereafter, and keep the done-report policy.,
+#   comment=Merge supplied prose and typed Owed using caller-stated done or halted only; preserve omitted Owed, record initial purpose at birth and exact revision reasons thereafter, leave an unrecorded revision unknown, and keep the done-report policy.,
 # ]
 def replace_parts(parts, *, by, at, purpose=None, progress=None, result=None, owed=None, state=None,
                   why=None, warn=_warn, report=None, no_report=None, seal_request=None):
@@ -218,7 +223,7 @@ def replace_parts(parts, *, by, at, purpose=None, progress=None, result=None, ow
         raise ValueError("--report or --no-report, not both")
     if purpose is not None:
         prior = parts.get("purpose")
-        rev = 1 if prior is None else prior["rev"] + 1
+        rev = 1 if prior is None else None if prior["rev"] is None else prior["rev"] + 1
         updated["purpose"] = dict(text=_text(purpose, "Purpose", warn), at=at, by=by, rev=rev,
                                   why="initial" if prior is None else why)
     if progress is not None:
@@ -264,6 +269,12 @@ def _paused_reason(program, *, now):
             f" · ref: {program['pause_ref'] or 'not recorded'}")
 
 
+# @beacon[
+#   id=program-cards@display_card,
+#   slice_labels=opc-basic,opc-pane,
+#   kind=ast,
+#   comment=Project only Room's explicit pause until why and ref plus its shown state and title onto a retained card; expired or absent pauses add no active pause line and no resume or inferred state is read.,
+# ]
 def display_card(card, program=None, *, now=None):
     """Attach only Room's explicit pause fields and display status."""
     if card is None:
@@ -280,7 +291,7 @@ def display_card(card, program=None, *, now=None):
 #   id=program-cards@render_note,
 #   slice_labels=opc-basic,opc-pane,opc-cards-reports,
 #   kind=ast,
-#   comment=Render a whole one-way card with explicit pause until why and ref, exact authored prose and report provenance; absent writer or clock stays visibly unrecorded.,
+#   comment=Render a whole one-way card with explicit pause until why and ref, authored prose and report provenance; absent writer clock or result state stays visibly unrecorded and unknown purpose revisions are not filled while their authored reasons remain visible.,
 # ]
 def render_note(parts):
     """Render display parts or Room.card's flat record without reading a page."""
@@ -294,12 +305,13 @@ def render_note(parts):
         if part is None:
             continue
         heading = f"**{TITLES[key]}** · {_stamp(part.get('at'))} · {part.get('by') or 'writer not recorded'}"
-        if key == "purpose" and part.get("rev") is not None:
-            heading += f" · rev {part['rev']}"
+        if key == "purpose":
+            if part.get("rev") is not None:
+                heading += f" · rev {part['rev']}"
             if part.get("why") is not None:
                 heading += f" · {part['why']}"
         elif key == "result":
-            heading += f" · {part['state']}"
+            heading += f" · {part['state'] if part['state'] is not None else 'state not recorded'}"
         elif key == "seal_request":
             heading += f" · {SEAL_REQUESTED}"
         if key == "reports":

@@ -1,8 +1,4 @@
-"""Unit 5 checkpoints 5d and 5h tests: prog.records Step 3, pure-syntax oc_records_check, and clean ProgRecords.
-
-Pending later Unit 5 checkpoint (not stubbed here):
-- ``::test_cards_step2_drops_kind_running_and_digest`` (checkpoint 5c)
-"""
+"""Unit 5 retained store checks: records step 3, cards step 2, syntax checks and clean ProgRecords."""
 from __future__ import annotations
 
 import inspect

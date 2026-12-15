@@ -62,6 +62,8 @@ def test_render_without_writer_says_not_recorded():
     assert "writer not recorded" in note
     assert "time not recorded" in note
     assert "oc.sh card · rev" not in note
+    result = pc.render_note(dict(result=dict(text="Retained words", state=None, at=None, by=None)))
+    assert "state not recorded" in result and "Retained words" in result
 
 
 def test_no_inferred_state_or_made_up_owed(world):
@@ -73,8 +75,15 @@ def test_no_inferred_state_or_made_up_owed(world):
     assert parts["purpose"]["why"] == "initial"
     changed = pc.replace_parts(parts, by=S, at=NOW + 1, purpose="Revised")
     assert changed["purpose"]["why"] is None
+    unknown = pc.replace_parts(dict(purpose=dict(text="Earlier", rev=None, at=None, by=None)),
+                               by=S, at=NOW, purpose="Revised", why="discovery")
+    assert unknown["purpose"]["rev"] is None
+    assert "discovery" in pc.render_note(unknown) and "rev 1" not in pc.render_note(unknown)
     with pytest.raises(ValueError, match="invalid_argument"):
         pc.replace_parts(parts, by=S, at=NOW, purpose="Revised", why="revised")
+    done = pc.replace_parts(parts, by=S, at=NOW, result="Opening sentence. Later sentence.",
+                            state="done", no_report="No report for this check")
+    assert done["progress"]["text"] == "100% · done — Opening sentence."
     cards = pc.ProgramCards(store=world)
     with pytest.raises(StateRefused, match="no_authority"):
         asyncio.run(cards.write(PageWriter(), P, by=S, purpose="Not held"))
@@ -87,6 +96,12 @@ def test_no_inferred_state_or_made_up_owed(world):
     assert cards.load(P)["owed"]["items"][0]["state"] == "open"
     asyncio.run(cards.write(PageWriter(), P, by=S, owed="none"))
     assert cards.load(P)["owed"]["items"][0]["state"] == "withdrawn"
+    with world.write("prog") as tx:
+        for index in range(101):
+            tx.execute("INSERT INTO prog_owed VALUES (?, ?, 'decision', 'Question', 'open', 'batch', NULL, 1, 1, 1)",
+                       (P, f"large-{index}"))
+            tx.execute("INSERT INTO prog_owed_owners VALUES (?, ?, 'dan')", (P, f"large-{index}"))
+    assert len(CardsStore.needs_you_owed(world, P)) == 101
 
 
 def test_report_items_from_room_reports_with_also(world):
