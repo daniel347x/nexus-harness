@@ -28,9 +28,9 @@ PROGRAM = '[ap:ABC123]'
 AT = 1790858096789
 
 
-def answer(data=None, *, items=None, more=False, cursor=None):
+def answer(data=None, *, items=None, has_more=False, next_cursor=None):
     return {'ok': True, 'error': None, 'data': data,
-            'items': [] if items is None else items, 'more': more, 'cursor': cursor}
+            'items': [] if items is None else items, 'has_more': has_more, 'next_cursor': next_cursor}
 
 
 def not_found():
@@ -38,10 +38,14 @@ def not_found():
 
 
 class Room:
-    def __init__(self, rows=None, names=None):
+    def __init__(self, rows=None, names=None, *, open_neon=None, active_purges=None, captures=None):
         self.rows = {} if rows is None else rows
         self.names = [] if names is None else names
+        self.open_neon = [] if open_neon is None else list(open_neon)
+        self.active_purges = [] if active_purges is None else list(active_purges)
+        self.captures = {} if captures is None else dict(captures)
         self.calls = []
+        self.on_open_sessions = None
 
     def session(self, sid, *, live=True):
         self.calls.append(('session', sid, live))
@@ -57,8 +61,27 @@ class Room:
     def marks(self, *, kind, limit, cursor):
         self.calls.append(('marks', kind, cursor))
         if cursor is None and len(self.names) > 1:
-            return answer(items=self.names[:1], more=True, cursor='second page')
+            return answer(items=self.names[:1], has_more=True, next_cursor='second page')
         return answer(items=self.names[1:] if cursor is not None else self.names)
+
+    def open_sessions(self, *, engine=None, live=True, **kwargs):
+        self.calls.append(('open_sessions', engine, live))
+        items = list(self.open_neon) if engine == 'antigravity' else []
+        if self.on_open_sessions is not None:
+            self.on_open_sessions()
+        return answer(items=items)
+
+    def purges_active(self, *, limit=200, cursor=None):
+        self.calls.append(('purges_active', limit, cursor))
+        idx = 0 if cursor is None else int(cursor)
+        page_size = 1 if len(self.active_purges) > 1 else max(1, limit)
+        chunk = self.active_purges[idx:idx + page_size]
+        more = idx + page_size < len(self.active_purges)
+        return answer(items=chunk, has_more=more, next_cursor=str(idx + page_size) if more else None)
+
+    def history_capture(self, sid):
+        self.calls.append(('history_capture', sid))
+        return answer(self.captures[sid]) if sid in self.captures else not_found()
 
 
 class OpenCode:
@@ -378,15 +401,301 @@ def test_antigravity_capture_uses_agy_records_as_sole_archive_writer_and_records
     assert not list(tmp_path.rglob('*.tar.gz'))
 
 
-@pytest.mark.xfail(reason='Checkpoint 7i owns the first-class Neon capture fact store', strict=True)
-def test_antigravity_recorded_fact_store_is_pending_7i(world):
-    assert False, 'No capture-fact store is allocated in this block'
+def _make_f2_store():
+    from engine.mark import schema as mark_schema
+    from engine.purge import ensure as ensure_purge
+    from engine.state import schema as state_schema
+    from engine.store import Store
+
+    store = Store.memory()
+    state_schema.ensure(store)
+    mark_schema.ensure(store)
+    ensure_purge(store)
+    return store
 
 
-def test_complete_neon_inventory_stays_unresolved_without_an_invented_source(world):
+def _seed_store_session(
+    store,
+    sid,
+    *,
+    engine='antigravity',
+    program=None,
+    program_kind='freestanding',
+    engine_session_id=None,
+    transcript_path=None,
+    close_requested_at=None,
+    role='worker',
+    socket=None,
+):
+    with store.write('state') as tx:
+        tx.execute(
+            'INSERT INTO sessions ('
+            'id, engine, program, role, generation, holds_seat, covered_seq, '
+            'started_at, close_requested_at, engine_session_id, program_kind, '
+            'transcript_path, socket, close_on_done'
+            ') VALUES (?, ?, ?, ?, 1, 0, 0, 100.0, ?, ?, ?, ?, ?, 0)',
+            (
+                sid, engine, program, role, close_requested_at,
+                engine_session_id, program_kind, transcript_path, socket,
+            ),
+        )
+
+
+def test_complete_neon_inventory_uses_open_sessions_then_paginated_purges_active_closing_race(world, tmp_path):
+    open_sid = 'agy-' + NATIVE
+    racing_sid = 'agy-22222222-2222-4333-8444-555555555555'
+    closed_sid = 'agy-33333333-2222-4333-8444-555555555555'
+    null_path_sid = 'agy-44444444-2222-4333-8444-555555555555'
+    open_path = jsonl(tmp_path / 'open/transcript_full.jsonl', [
+        {'step_index': 1, 'type': 'USER_INPUT', 'source': 'USER_EXPLICIT',
+         'created_at': '2026-10-01T12:34:56.789Z', 'content': 'Open prompt'}])
+    racing_path = jsonl(tmp_path / 'racing/transcript_full.jsonl', [
+        {'step_index': 1, 'type': 'USER_INPUT', 'source': 'USER_EXPLICIT',
+         'created_at': '2026-10-01T12:35:00Z', 'content': 'Racing prompt'}])
+    closed_path = jsonl(tmp_path / 'closed/transcript_full.jsonl', [
+        {'step_index': 1, 'type': 'USER_INPUT', 'source': 'USER_EXPLICIT',
+         'created_at': '2026-10-01T12:36:00Z', 'content': 'Closed prompt'}])
+
+    open_row = managed(open_sid, transcript_path=str(open_path), engine_session_id=ENGINE_NATIVE)
+    racing_row = managed(racing_sid, transcript_path=str(racing_path),
+                         engine_session_id='bbbbbbbb-bbbb-4ccc-8ddd-eeeeeeeeeeee')
+    closed_row = managed(closed_sid, transcript_path=str(closed_path),
+                         engine_session_id='cccccccc-bbbb-4ccc-8ddd-eeeeeeeeeeee')
+    null_row = managed(null_path_sid, transcript_path=None,
+                       engine_session_id='dddddddd-bbbb-4ccc-8ddd-eeeeeeeeeeee')
+
+    world.room.rows = {
+        open_sid: open_row,
+        racing_sid: racing_row,
+        closed_sid: closed_row,
+        null_path_sid: null_row,
+    }
+    world.room.open_neon = [open_row, racing_row]
+    world.room.active_purges = [
+        {'target': 'foreign:antigravity:' + ENGINE_NATIVE, 'engine': 'antigravity', 'state': 'deleting'},
+        {'target': CC_ID, 'engine': 'claude', 'state': 'pending'},
+        {'target': closed_sid, 'engine': 'antigravity', 'state': 'pending'},
+        {'target': null_path_sid, 'engine': 'antigravity', 'state': 'pending'},
+    ]
+
+    # Simulate racing_sid closing right after open_sessions returns (moving into purges_active).
+    def close_mid_inventory():
+        world.room.active_purges.append({'target': racing_sid, 'engine': 'antigravity', 'state': 'pending'})
+
+    world.room.on_open_sessions = close_mid_inventory
+
     result = copy(world)
-    assert result['unresolved'][0]['feature'] == 'complete Neon reduced History capture'
-    assert not any(call[0] == 'open_sessions' for call in world.room.calls)
+    assert result['unresolved'] == []
+    assert result['failed'] == 0
+    assert result['archived'] == 3
+    assert set(result['written']) == {
+        'antigravity:' + open_sid,
+        'antigravity:' + racing_sid,
+        'antigravity:' + closed_sid,
+    }
+    # Null transcript_path row stays honestly uncaptured with zero error.
+    assert row(world, 'antigravity:' + null_path_sid) is None
+    # Verify exact call ordering: open_sessions(engine='antigravity', live=False) BEFORE purges_active.
+    call_kinds = [call[0] for call in world.room.calls]
+    open_idx = call_kinds.index('open_sessions')
+    purge_idx = call_kinds.index('purges_active')
+    assert open_idx < purge_idx
+    assert ('open_sessions', 'antigravity', False) in world.room.calls
+    # Foreign and Claude purge rows skipped; racing_sid already seen in open_sessions so not re-fetched.
+    session_lookups = [call[1] for call in world.room.calls if call[0] == 'session']
+    assert closed_sid in session_lookups
+    assert null_path_sid in session_lookups
+    assert racing_sid not in session_lookups
+    assert CC_ID not in session_lookups
+
+
+def test_capture_neon_writes_history_captures_upserts_and_uses_zero_ofd_lock_on_ordinary_capture(world, tmp_path):
+    from engine.room import Room as RealRoom
+
+    store = _make_f2_store()
+    try:
+        sid = 'agy-' + NATIVE
+        key = 'antigravity:' + sid
+        tpath = jsonl(tmp_path / 'brain' / ENGINE_NATIVE / 'transcript_full.jsonl', [
+            {'step_index': 1, 'type': 'USER_INPUT', 'source': 'USER_EXPLICIT',
+             'created_at': '2026-10-01T12:34:56.789Z', 'content': 'Turn 1'}])
+        _seed_store_session(store, sid, engine='antigravity', engine_session_id=ENGINE_NATIVE,
+                            transcript_path=str(tpath))
+        real_room = RealRoom.over(store)
+
+        # Hold an active SQLite write transaction on a separate conversation DB to prove
+        # ordinary live capture never takes F_OFD_SETLK and succeeds while live agy holds C.db.
+        conv_db = tmp_path / 'conversations' / (ENGINE_NATIVE + '.db')
+        conv_db.parent.mkdir(parents=True)
+        holder = sqlite3.connect(str(conv_db), isolation_level=None)
+        holder.execute('CREATE TABLE t(x)')
+        holder.execute('BEGIN EXCLUSIVE')
+        try:
+            cap1 = h.capture_neon(
+                sid,
+                source_path=tpath,
+                engine_session_id=ENGINE_NATIVE,
+                con=world.con,
+                settings=world.settings,
+                room=real_room,
+                store=store,
+                caller='job:oc-history-capture',
+                under_purge_lock=False,
+            )
+            assert cap1['status'] == 'captured' and cap1['written'] is True
+            hc1 = real_room.history_capture(sid)
+            assert hc1['ok'] is True
+            assert hc1['data']['status'] == 'captured'
+            assert hc1['data']['source_path'] == str(tpath)
+            assert hc1['data']['source_size'] == tpath.stat().st_size
+            assert hc1['data']['source_sha256'] == hashlib.sha256(tpath.read_bytes()).hexdigest()
+            assert hc1['data']['archive_key'] == key
+            assert hc1['data']['body_sha256'] == row(world, key)['body_sha256']
+            assert hc1['data']['recorded_by'] == 'job:oc-history-capture'
+
+            # Append turn 2 and re-capture -> upserts history_captures with updated size/sha256/body_sha256.
+            with tpath.open('ab') as fh:
+                fh.write((json.dumps({
+                    'step_index': 2, 'type': 'PLANNER_RESPONSE', 'source': 'MODEL',
+                    'created_at': '2026-10-01T12:35:10Z', 'content': 'Turn 2', 'status': 'DONE',
+                }) + '\n').encode())
+            cap2 = h.capture_neon(
+                sid,
+                source_path=tpath,
+                engine_session_id=ENGINE_NATIVE,
+                con=world.con,
+                settings=world.settings,
+                room=real_room,
+                store=store,
+                caller='job:oc-history-capture',
+                under_purge_lock=False,
+            )
+            assert cap2['written'] is True
+            assert cap2['source_size'] > cap1['source_size']
+            assert cap2['source_sha256'] != cap1['source_sha256']
+            assert cap2['body_sha256'] != cap1['body_sha256']
+            hc2 = real_room.history_capture(sid)
+            assert hc2['data']['source_sha256'] == cap2['source_sha256']
+            assert hc2['data']['body_sha256'] == cap2['body_sha256']
+
+            # Simulate crash between archive.sqlite3 commit and history_captures commit:
+            # delete history_captures row, rerun capture -> idempotently confirms archive & commits row.
+            with store.write('purge') as tx:
+                tx.execute('DELETE FROM history_captures WHERE session_id = ?', (sid,))
+            assert real_room.history_capture(sid)['ok'] is False
+            cap3 = h.capture_neon(
+                sid,
+                source_path=tpath,
+                engine_session_id=ENGINE_NATIVE,
+                con=world.con,
+                settings=world.settings,
+                room=real_room,
+                store=store,
+                caller='job:oc-history-sweep',
+                under_purge_lock=True,
+            )
+            assert cap3['written'] is False  # archive.sqlite3 already matched
+            hc3 = real_room.history_capture(sid)
+            assert hc3['ok'] is True and hc3['data']['body_sha256'] == cap2['body_sha256']
+        finally:
+            holder.rollback()
+            holder.close()
+
+        # Failed capture writes NO history_captures row and raises typed NeonCaptureError.
+        bad_sid = 'agy-99999999-2222-4333-8444-555555555555'
+        _seed_store_session(store, bad_sid, engine='antigravity', engine_session_id=None)
+        with pytest.raises(h.NeonCaptureError) as missing_err:
+            h.capture_neon(bad_sid, source_path=tmp_path / 'does-not-exist.jsonl',
+                           con=world.con, settings=world.settings, room=real_room, store=store,
+                           under_purge_lock=True)
+        assert missing_err.value.code == 'capture_source_missing'
+        assert real_room.history_capture(bad_sid)['ok'] is False
+
+        bad_jsonl = tmp_path / 'broken.jsonl'
+        bad_jsonl.write_bytes(b'{"not valid\n')
+        with pytest.raises(h.NeonCaptureError) as decode_err:
+            h.capture_neon(bad_sid, source_path=bad_jsonl,
+                           con=world.con, settings=world.settings, room=real_room, store=store,
+                           under_purge_lock=True)
+        assert decode_err.value.code == 'capture_decode_failed'
+        assert real_room.history_capture(bad_sid)['ok'] is False
+    finally:
+        store.close()
+
+
+def test_compact_month_refuses_open_or_non_purged_owners_and_admits_once_all_purged(world, tmp_path):
+    from engine.room import Room as RealRoom
+
+    store = _make_f2_store()
+    try:
+        sid_a = 'agy-' + NATIVE
+        sid_b = 'agy-55555555-2222-4333-8444-555555555555'
+        caller_sid = 'ses_caller_open_0001'
+        tpath = jsonl(tmp_path / 'shared/transcript_full.jsonl', [
+            {'step_index': 1, 'type': 'USER_INPUT', 'source': 'USER_EXPLICIT',
+             'created_at': '2026-10-01T12:34:56.789Z', 'content': 'Shared Neon prompt'}])
+        _seed_store_session(store, caller_sid, engine='opencode', close_requested_at=None)
+        _seed_store_session(store, sid_a, engine='antigravity', engine_session_id=ENGINE_NATIVE,
+                            transcript_path=str(tpath), close_requested_at=None)
+        _seed_store_session(store, sid_b, engine='antigravity', engine_session_id=ENGINE_NATIVE,
+                            transcript_path=str(tpath), close_requested_at=200.0)
+        real_room = RealRoom.over(store)
+
+        h.capture_neon(sid_a, source_path=tpath, engine_session_id=ENGINE_NATIVE,
+                       con=world.con, settings=world.settings, room=real_room, store=store)
+        key_a = 'antigravity:' + sid_a
+        # 1. Refused before export exists.
+        res_unexported = h.compact_month('2026-10', con=world.con, settings=world.settings,
+                                         room=real_room, store=store)
+        assert res_unexported['ok'] is False and res_unexported['dropped'] == 0
+        assert any('export_unverified' in item['reason'] for item in res_unexported['held'])
+
+        # Export the month.
+        assert h.export_archive(world.con, world.settings)['failures'] == []
+
+        # 2. Refused while owner sid_a is still open.
+        res_open = h.compact_month('2026-10', con=world.con, settings=world.settings,
+                                   room=real_room, store=store)
+        assert res_open['ok'] is False and res_open['dropped'] == 0
+        assert any('session_open' in item['reason'] for item in res_open['held'])
+        assert world.con.execute('SELECT count(*) FROM bodies WHERE key=?', (key_a,)).fetchone()[0] == 1
+
+        # 3. Close sid_a and mark sid_a purged, while sibling owner sid_b is still pending -> still refused!
+        with store.write(('purge', 'state')) as tx:
+            tx.execute('UPDATE sessions SET close_requested_at=300.0 WHERE id=?', (sid_a,))
+            tx.execute(
+                "INSERT INTO purges (target, engine, engine_session_id, state, plan_count, members_json) "
+                "VALUES (?, 'antigravity', ?, 'purged', 1, '[]')",
+                (sid_a, ENGINE_NATIVE),
+            )
+            tx.execute(
+                "INSERT INTO purges (target, engine, engine_session_id, state, plan_count) "
+                "VALUES (?, 'antigravity', ?, 'pending', 0)",
+                (sid_b, ENGINE_NATIVE),
+            )
+        res_sibling = h.compact_month('2026-10', con=world.con, settings=world.settings,
+                                      room=real_room, store=store)
+        assert res_sibling['ok'] is False and res_sibling['dropped'] == 0
+        assert any('owner_not_purged' in item['reason'] for item in res_sibling['held'])
+        assert world.con.execute('SELECT count(*) FROM bodies WHERE key=?', (key_a,)).fetchone()[0] == 1
+
+        # 4. Mark sibling owner sid_b purged as well -> admitted! (Also verify I-3 caller check).
+        with store.write('purge') as tx:
+            tx.execute(
+                "UPDATE purges SET state='purged', members_json='[]' WHERE target=?",
+                (sid_b,),
+            )
+        from engine.state import StateRefused
+        with pytest.raises(StateRefused):
+            h.compact_month('2026-10', con=world.con, settings=world.settings,
+                            room=real_room, store=store, require_caller=True, env={})
+        res_ok = h.compact_month('2026-10', con=world.con, settings=world.settings,
+                                 room=real_room, store=store, require_caller=True,
+                                 env={'OPENCODE_SESSION_ID': caller_sid})
+        assert res_ok['ok'] is True and res_ok['dropped'] == 1 and res_ok['keys'] == [key_a]
+        assert world.con.execute('SELECT count(*) FROM bodies WHERE key=?', (key_a,)).fetchone()[0] == 0
+    finally:
+        store.close()
 
 
 def test_no_l1_history_classifier_or_backfill_turns_preserves_precutover_v4_readonly(world, tmp_path):
@@ -421,8 +730,7 @@ def test_no_l1_history_classifier_or_backfill_turns_preserves_precutover_v4_read
 @pytest.mark.parametrize('origin,expected', [
     ({'commandMode': 'task-notification'}, 'task-notification'),
     ({'origin': {'kind': 'typed relay'}}, 'relay'),
-    pytest.param({}, None, marks=pytest.mark.xfail(
-        reason='Unit 9 queued_delivery must return None without a typed origin', strict=True)),
+    ({}, None),
 ])
 def test_reduce_claude_uses_typed_queued_delivery_no_prose_steer_classifier(tmp_path, origin, expected):
     path = jsonl(tmp_path / 'native.jsonl', [{
@@ -525,6 +833,63 @@ def test_optional_fact_errors_are_explicit_and_body_capture_continues(world, mon
 def test_usage_facts_owner_import_is_pending_unit9():
     import usage_db_turns
     assert not hasattr(usage_db_turns, 'host_receipts')
+
+
+def test_real_room_multipage_pagination_for_names_and_purges_active(tmp_path):
+    """Prove _room_names, _neon_inventory_from_room, _page_active_rowed_purges, and _program_mark_kinds
+    traverse real Room._answer(has_more, next_cursor) pages on a tmp_path Store without truncation."""
+    import history_trim as trim
+    from engine.mark import schema as mark_schema
+    from engine.purge import ensure as ensure_purge
+    from engine.room import Room as RealRoom
+    from engine.state import schema as state_schema
+    from engine.store import Store
+
+    store = Store.open()
+    try:
+        state_schema.ensure(store)
+        mark_schema.ensure(store)
+        ensure_purge(store)
+        # Seed 105 name marks (> limit=100) and 205 closed Neon sessions + active purges (> limit=200).
+        with store.write('mark') as tx:
+            for i in range(105):
+                tx.execute(
+                    "INSERT INTO mark_marks (subject, kind, value, set_at) VALUES (?, 'name', ?, 100.0)",
+                    (f'session:ses_named_{i:03d}', f'Title {i:03d}'),
+                )
+            tx.execute(
+                "INSERT INTO mark_marks (subject, kind, value, set_at) VALUES ('program:[ap:PROG99]', 'keep', '1', 100.0)"
+            )
+        with store.write(('purge', 'state')) as tx:
+            for i in range(205):
+                sid = f'agy-{i:08x}-2222-4333-8444-555555555555'
+                tx.execute(
+                    'INSERT INTO sessions (id, engine, role, generation, holds_seat, covered_seq, '
+                    'started_at, close_requested_at, program_kind, close_on_done) '
+                    "VALUES (?, 'antigravity', 'worker', 1, 0, 0, 100.0, 200.0, 'freestanding', 0)",
+                    (sid,),
+                )
+                tx.execute(
+                    "INSERT INTO purges (target, engine, engine_session_id, state, plan_count) "
+                    "VALUES (?, 'antigravity', NULL, 'pending', 0)",
+                    (sid,),
+                )
+        real_room = RealRoom.over(store)
+
+        names = h._room_names(real_room)
+        assert len(names) == 105 and names['ses_named_104'] == 'Title 104'
+
+        neon_inv = h._neon_inventory_from_room(real_room)
+        assert len(neon_inv) == 205
+
+        active_rowed = trim._page_active_rowed_purges(real_room)
+        assert len(active_rowed) == 205
+
+        failures = []
+        prog_marks = trim._program_mark_kinds(real_room, '[ap:PROG99]', failures)
+        assert failures == [] and prog_marks == {'keep'}
+    finally:
+        store.close()
 
 
 REAL_COMPACT_FACTS = h.compact_facts

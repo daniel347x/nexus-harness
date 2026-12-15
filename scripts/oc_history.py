@@ -4,8 +4,9 @@
 Room alone supplies managed attribution. Native transcript files and OpenCode
 HTTP supply conversation bytes, not ownership or lifecycle. New bodies carry
 no inferred authorship; older V4 bodies and turn rows remain archival-legacy
-material. Conversation deletion is pending checkpoint 7i; older originals can
-still be restored by history_trim.
+material. Post-C7 Antigravity (Neon) transcripts enumerate via Room's ordered
+open_sessions union purges_active, capture reduced History via pure agy_records
+into archive.sqlite3 and history_captures, and purge purge-only via history_trim.
 """
 from __future__ import annotations
 
@@ -14,6 +15,7 @@ from collections import Counter
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
+import errno
 import fcntl
 import gzip
 import hashlib
@@ -169,11 +171,20 @@ def _prepare_session_row(row, *, migration=False):
     result = dict(row)
     role, legacy = normalize_role(result.get('role'), migration=migration)
     result['role'] = role
-    ref = session_ids.parse_session_id(result['id'])
-    result['native_uuid'] = result.get('native_uuid') or ref.native_id
-    subagent = result.get('is_subagent') == 1 or result['kind'] == 'subagent'
-    result['is_subagent'] = int(subagent)
-    result['agent_id'] = (result.get('agent_id') or ref.agent_id) if subagent else None
+    ident = result['id']
+    if isinstance(ident, str) and ident.startswith('foreign:antigravity:'):
+        cid = ident[len('foreign:antigravity:'):]
+        if str(uuid.UUID(cid)) != cid:
+            raise ValueError(f'not a canonical foreign antigravity conversation id: {ident!r}')
+        result['native_uuid'] = result.get('native_uuid') or cid
+        result['is_subagent'] = 0
+        result['agent_id'] = None
+    else:
+        ref = session_ids.parse_session_id(ident)
+        result['native_uuid'] = result.get('native_uuid') or ref.native_id
+        subagent = result.get('is_subagent') == 1 or result['kind'] == 'subagent'
+        result['is_subagent'] = int(subagent)
+        result['agent_id'] = (result.get('agent_id') or ref.agent_id) if subagent else None
     if migration and result.get('manager_session'):
         try:
             manager = manager_session_ids.parse_manager_session(
@@ -580,7 +591,7 @@ def reduce_opencode(info, messages):
 #   id=opc-history@reduce_antigravity,
 #   slice_labels=opc-history,
 #   kind=ast,
-#   comment=Reduce one caller-named Neon transcript from Room transcript_path through the pure agy_records decoder; retain native clocks and exact row witnesses without host reads or raw-byte archives. Complete inventory remains owned by checkpoint 7i.,
+#   comment=Reduce one Neon transcript from Room transcript_path (or caller-named path) through the pure agy_records decoder; retain native clocks and exact row witnesses without host reads or raw-byte archives.,
 # ]
 def reduce_antigravity(transcript_path, *, engine_session_id, host_session_id):
     decoded = agy_records.read_conversation(
@@ -604,6 +615,329 @@ def reduce_antigravity(transcript_path, *, engine_session_id, host_session_id):
     reduced.raw_bytes = decoded['rows'][-1]['end'] if decoded['rows'] else 0
     reduced.witness = compact({'kind': 'antigravity-transcript', 'records': witnesses}, sort_keys=True)
     return _reduced_facts(reduced)
+
+
+class NeonCaptureError(RuntimeError):
+    """Typed failure during Neon reduced-History capture (never writes history_captures)."""
+
+    def __init__(self, code, message):
+        self.code = code
+        self.message = message
+        super().__init__(f'{code}: {message}')
+
+
+def _utc_iso(now=None):
+    if now is None:
+        return datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%S.%fZ')
+    if isinstance(now, str):
+        return now
+    return datetime.fromtimestamp(float(now), tz=timezone.utc).strftime('%Y-%m-%dT%H:%M:%S.%fZ')
+
+
+def _read_and_hash_neon_source(path, *, allow_incomplete=False):
+    """Read and hash a regular non-symlink Neon transcript with before/after fstat stability check."""
+    target = Path(path)
+    try:
+        fd = os.open(target, os.O_RDONLY | os.O_NOFOLLOW)
+    except (FileNotFoundError, NotADirectoryError) as error:
+        raise NeonCaptureError('capture_source_missing', f'{target}: {error}') from None
+    except OSError as error:
+        if error.errno == errno.ELOOP:
+            raise NeonCaptureError('capture_source_missing', f'{target}: symlink refused') from None
+        raise NeonCaptureError('capture_source_missing', f'{target}: {error}') from None
+    try:
+        st1 = os.fstat(fd)
+        if not stat.S_ISREG(st1.st_mode):
+            raise NeonCaptureError('capture_source_missing', f'{target}: not a regular file')
+        chunks = []
+        while True:
+            block = os.read(fd, 65536)
+            if not block:
+                break
+            chunks.append(block)
+        raw = b''.join(chunks)
+        st2 = os.fstat(fd)
+    except NeonCaptureError:
+        raise
+    except OSError as error:
+        raise NeonCaptureError('capture_decode_failed', f'{target}: read error: {error}') from None
+    finally:
+        os.close(fd)
+    try:
+        st_path = os.lstat(target)
+    except OSError as error:
+        raise NeonCaptureError('capture_source_missing', f'{target}: {error}') from None
+    if (
+        (st1.st_dev, st1.st_ino, st1.st_size, st1.st_mtime_ns)
+        != (st2.st_dev, st2.st_ino, st2.st_size, st2.st_mtime_ns)
+        or (st_path.st_dev, st_path.st_ino) != (st1.st_dev, st1.st_ino)
+        or len(raw) != st1.st_size
+    ):
+        if allow_incomplete:
+            raise IncompleteTranscript('torn-append')
+        raise NeonCaptureError('capture_decode_failed', f'{target}: file changed during read (torn append)')
+    if raw and not raw.endswith(b'\n'):
+        if allow_incomplete:
+            raise IncompleteTranscript('incomplete-last-line')
+        raise NeonCaptureError('capture_decode_failed', f'{target}: incomplete trailing JSONL line')
+    return raw, len(raw), hashlib.sha256(raw).hexdigest(), st1
+
+
+def _upsert_history_capture(
+    engine_store,
+    *,
+    session_id,
+    engine,
+    engine_session_id,
+    source_path,
+    source_sha256,
+    source_size,
+    archive_key,
+    body_sha256,
+    recorded_at,
+    recorded_by,
+):
+    with engine_store.write('purge') as tx:
+        tx.execute(
+            'INSERT INTO history_captures ('
+            'session_id, engine, engine_session_id, status, '
+            'source_path, source_sha256, source_size, '
+            'archive_key, body_sha256, recorded_at, recorded_by'
+            ") VALUES (?, ?, ?, 'captured', ?, ?, ?, ?, ?, ?, ?) "
+            'ON CONFLICT(session_id) DO UPDATE SET '
+            'engine=excluded.engine, '
+            'engine_session_id=excluded.engine_session_id, '
+            'status=excluded.status, '
+            'source_path=excluded.source_path, '
+            'source_sha256=excluded.source_sha256, '
+            'source_size=excluded.source_size, '
+            'archive_key=excluded.archive_key, '
+            'body_sha256=excluded.body_sha256, '
+            'recorded_at=excluded.recorded_at, '
+            'recorded_by=excluded.recorded_by',
+            (
+                session_id,
+                engine,
+                engine_session_id,
+                source_path,
+                source_sha256,
+                source_size,
+                archive_key,
+                body_sha256,
+                recorded_at,
+                recorded_by,
+            ),
+        )
+
+
+def _neon_inventory_from_room(reading):
+    """Exact post-C7 Neon capture inventory: open_sessions FIRST, then paginated purges_active + PK session."""
+    open_ans = reading.open_sessions(engine='antigravity', live=False)
+    if not isinstance(open_ans, dict) or open_ans.get('ok') is not True or not isinstance(open_ans.get('items'), list):
+        raise RuntimeError('Room.open_sessions(engine=antigravity) refused: ' + compact(open_ans))
+    by_id = {}
+    for row in open_ans['items']:
+        by_id[row['id']] = row
+    cursor = None
+    while True:
+        page = reading.purges_active(limit=200, cursor=cursor)
+        if not isinstance(page, dict) or page.get('ok') is not True or not isinstance(page.get('items'), list):
+            raise RuntimeError('Room.purges_active refused: ' + compact(page))
+        for item in page['items']:
+            target = item.get('target')
+            if not isinstance(target, str) or target.startswith('foreign:'):
+                continue
+            if item.get('engine') != 'antigravity':
+                continue
+            if target in by_id:
+                continue
+            by_id[target] = _room_data(reading.session(target, live=False))
+        if not page['has_more']:
+            break
+        next_cursor = page['next_cursor']
+        if not isinstance(next_cursor, str) or not next_cursor or next_cursor == cursor:
+            raise RuntimeError('Room.purges_active returned has_more without an advancing next_cursor')
+        cursor = next_cursor
+    return [(sid, by_id[sid]) for sid in sorted(by_id)]
+
+
+# @beacon[
+#   id=opc-history@capture_neon,
+#   slice_labels=opc-history,opc-trim,opc-engine-stores,
+#   kind=ast,
+#   comment=Sole writer of archive.sqlite3 and history_captures for Antigravity/Neon: checks before/after fstat, hashes live bytes, decodes via pure agy_records, commits archive.sqlite3 and verifies readback first, then commits history_captures(status='captured') in Store.write('purge'); ordinary live capture takes history_lock(blocking=False) with zero F_OFD_SETLK, while final purge capture runs under caller-held history_lock and F_OFD_SETLK.,
+# ]
+def capture_neon(
+    session_id,
+    *,
+    source_path,
+    engine_session_id=None,
+    con=None,
+    settings=None,
+    room=None,
+    store=None,
+    caller='job:oc-history-capture',
+    under_purge_lock=False,
+    _session_locked=False,
+    _acquire_lock=True,
+    session_row=None,
+    chosen_name=None,
+    now=None,
+    allow_incomplete=False,
+):
+    """Capture one Neon transcript into archive.sqlite3 + history_captures with readback verification."""
+    if not isinstance(session_id, str) or not session_id.strip():
+        raise NeonCaptureError('capture_decode_failed', 'session_id must be a non-empty string')
+    if source_path is None or not str(source_path).strip():
+        raise NeonCaptureError('capture_source_missing', f'{session_id}: source_path is missing')
+    settings = oc_history_settings.load() if settings is None else settings
+    source_str = str(source_path)
+
+    with ExitStack() as stack:
+        if not under_purge_lock and _acquire_lock:
+            stack.enter_context(history_lock(settings, 'capture', blocking=False))
+        owned_con = con is None
+        if owned_con:
+            seed_missing(settings)
+            con = open_archive(settings.archive_path)
+            stack.callback(con.close)
+
+        _, source_size, source_sha256, st_before = _read_and_hash_neon_source(
+            source_str, allow_incomplete=allow_incomplete)
+
+        is_foreign = session_id.startswith('foreign:antigravity:')
+        if is_foreign:
+            cid = session_id[len('foreign:antigravity:'):]
+            try:
+                if str(uuid.UUID(cid)) != cid:
+                    raise ValueError('not canonical UUID')
+            except ValueError as error:
+                raise NeonCaptureError('capture_decode_failed', f'{session_id}: {error}') from None
+            decode_host_id = cid
+            decode_native_id = cid
+            recorded_esid = cid
+        else:
+            decode_host_id = session_id
+            recorded_esid = engine_session_id
+            if engine_session_id is not None:
+                decode_native_id = engine_session_id
+            else:
+                try:
+                    decode_native_id = session_ids.parse_agy_id(session_id)
+                except ValueError as error:
+                    raise NeonCaptureError('capture_decode_failed', f'{session_id}: {error}') from None
+
+        try:
+            reduced = reduce_antigravity(
+                source_str,
+                engine_session_id=decode_native_id,
+                host_session_id=decode_host_id,
+            )
+        except agy_records.CopyUnavailableError as error:
+            raise NeonCaptureError('capture_source_missing', str(error)) from None
+        except (agy_records.AgyRecordError, ValueError, OSError) as error:
+            raise NeonCaptureError('capture_decode_failed', str(error)) from None
+
+        try:
+            st_after = os.lstat(source_str)
+        except OSError as error:
+            raise NeonCaptureError('capture_source_missing', f'{source_str}: {error}') from None
+        if (st_before.st_dev, st_before.st_ino, st_before.st_size, st_before.st_mtime_ns) != (
+            st_after.st_dev, st_after.st_ino, st_after.st_size, st_after.st_mtime_ns
+        ):
+            if allow_incomplete:
+                raise IncompleteTranscript('torn-append')
+            raise NeonCaptureError('capture_decode_failed', f'{source_str}: file changed during decode (torn append)')
+
+        managed = session_row
+        reading = room
+        owned_room = None
+        if managed is None and not is_foreign:
+            if reading is None and store is not None:
+                from engine.room import Room
+                reading = Room.over(store)
+            elif reading is None:
+                from engine.room import Room
+                owned_room = Room.open()
+                stack.callback(owned_room.store.close)
+                reading = owned_room
+            managed = _room_data(reading.session(session_id, live=False), missing=True)
+            if managed is not None and recorded_esid is None:
+                recorded_esid = managed.get('engine_session_id')
+
+        key = 'antigravity:' + session_id
+        core = _program_core(managed['program']) if managed is not None else None
+        parent = managed.get('parent') if managed is not None else None
+        archive_row = _archive_row(
+            key, 'antigravity', session_id, core, reduced,
+            parent_key='antigravity:' + parent if parent is not None else None,
+            role=managed.get('role') if managed is not None else None,
+            socket=managed.get('socket') if managed is not None else None,
+            chosen_name=chosen_name,
+            source_json=compact({'kind': 'antigravity_transcript'}),
+        )
+        expected_body_sha256 = hashlib.sha256(compact(reduced.turns).encode('utf-8')).hexdigest()
+
+        try:
+            written = write_session(
+                con, archive_row, reduced, settings=settings, _session_locked=_session_locked)
+        except (HistoryBusy, sqlite3.Error, OSError, ValueError) as error:
+            raise NeonCaptureError('archive_write_failed', f'{key}: {error}') from None
+
+        try:
+            stored_row, _ = stored_turns(con, key)
+        except (BodyUnreadable, sqlite3.Error) as error:
+            raise NeonCaptureError('archive_write_failed', f'{key}: archive readback failed: {error}') from None
+        if stored_row['body_sha256'] != expected_body_sha256:
+            raise NeonCaptureError(
+                'archive_write_failed',
+                f"{key}: archive readback body_sha256 mismatch ({stored_row['body_sha256']} != {expected_body_sha256})",
+            )
+
+        engine_store = store
+        if engine_store is None and reading is not None:
+            candidate = getattr(reading, 'store', None)
+            if candidate is not None and hasattr(candidate, 'write'):
+                engine_store = candidate
+        if engine_store is None and room is None:
+            from engine.store import Store
+            owned_store = Store.open()
+            stack.callback(owned_store.close)
+            engine_store = owned_store
+
+        recorded_at = _utc_iso(now)
+        if engine_store is not None:
+            try:
+                _upsert_history_capture(
+                    engine_store,
+                    session_id=session_id,
+                    engine='antigravity',
+                    engine_session_id=recorded_esid,
+                    source_path=source_str,
+                    source_sha256=source_sha256,
+                    source_size=source_size,
+                    archive_key=key,
+                    body_sha256=expected_body_sha256,
+                    recorded_at=recorded_at,
+                    recorded_by=caller,
+                )
+            except Exception as error:
+                raise NeonCaptureError('archive_write_failed', f'{session_id}: history_captures write failed: {error}') from None
+
+        return {
+            'session_id': session_id,
+            'engine': 'antigravity',
+            'engine_session_id': recorded_esid,
+            'status': 'captured',
+            'source_path': source_str,
+            'source_sha256': source_sha256,
+            'source_size': source_size,
+            'archive_key': key,
+            'body_sha256': expected_body_sha256,
+            'recorded_at': recorded_at,
+            'recorded_by': caller,
+            'written': written,
+        }
 
 
 @dataclass
@@ -894,7 +1228,7 @@ def _older_capture(new, old):
 #   kind=ast,
 #   comment=Publish classifier-free native turns and optional facts with their offline aggregate in one transaction under the key lock; trimmed, older and unchanged legacy captures remain untouched, no new turn-author rows or live seal copies are written.,
 # ]
-def write_session(con, row, reduced, *, ledger=None, unit_telemetry=None, settings=None):
+def write_session(con, row, reduced, *, ledger=None, unit_telemetry=None, settings=None, _session_locked=False):
     settings = oc_history_settings.load() if settings is None else settings
     row = dict(row)
     row.update(first_at=next((item['ts'] for item in reduced.turns if item['ts'] is not None), None),
@@ -908,7 +1242,9 @@ def write_session(con, row, reduced, *, ledger=None, unit_telemetry=None, settin
     body = compact(reduced.turns).encode('utf-8')
     compressed = zlib.compress(body, 6)
     row.update(body_sha256=hashlib.sha256(body).hexdigest(), body_bytes=len(compressed))
-    with history_session_locks(settings, [row['key']], 'archive', blocking=False):
+    with ExitStack() as lock_stack:
+        if not _session_locked:
+            lock_stack.enter_context(history_session_locks(settings, [row['key']], 'archive', blocking=False))
         con.execute('BEGIN IMMEDIATE')
         try:
             old = con.execute('SELECT * FROM sessions WHERE key=?', (row['key'],)).fetchone()
@@ -983,9 +1319,9 @@ def _room_names(room):
             subject = row['subject']
             if subject.startswith('session:'):
                 names[subject[len('session:'):]] = row['value']
-        if not page['more']:
+        if not page['has_more']:
             return names
-        cursor = page['cursor']
+        cursor = page['next_cursor']
 
 
 def _opencode_chain(info, by_id):
@@ -1016,11 +1352,12 @@ def _archive_row(key, backend, ident, core, reduced, **fields):
 
 # @beacon[
 #   id=opc-history@archive,
-#   slice_labels=opc-history,
+#   slice_labels=opc-history,opc-trim,
 #   kind=ast,
-#   comment=Copy native conversation bytes with Room-only attribution and exact name marks; optional display metadata errors do not block bytes, internal children receive grouping only, and explicit Neon keys use recorded transcript_path while checkpoint 7i still owns complete Neon inventory.,
+#   comment=Copy native conversation bytes with Room-only attribution and exact name marks; enumerates post-C7 Neon via ordered Room.open_sessions(engine='antigravity', live=False) union paginated Room.purges_active + PK Room.session, capturing non-null transcript_path into archive.sqlite3 and history_captures with zero F_OFD_SETLK on ordinary live capture and leaving null transcript_path honestly uncaptured.,
 # ]
-def archive(con, selection, *, sources=None, room=None, settings=None):
+def archive(con, selection, *, sources=None, room=None, settings=None, engine_store=None,
+            recorded_by='job:oc-history-capture'):
     settings = oc_history_settings.load() if settings is None else settings
     sources = Sources(room=room) if sources is None else sources
     report = {'archived': 0, 'unchanged': 0, 'failed': 0, 'skipped': 0,
@@ -1035,9 +1372,14 @@ def archive(con, selection, *, sources=None, room=None, settings=None):
         if isinstance(error, IncompleteTranscript):
             report['incomplete'].append(key)
             return
-        code = ('opencode_http_' + str(error.status) if isinstance(error, oc_client.OpenCodeError)
-                else 'source_missing_during_capture' if isinstance(error, FileNotFoundError)
-                else 'source_unreadable')
+        if isinstance(error, NeonCaptureError):
+            code = error.code
+        elif isinstance(error, oc_client.OpenCodeError):
+            code = 'opencode_http_' + str(error.status)
+        elif isinstance(error, FileNotFoundError):
+            code = 'source_missing_during_capture'
+        else:
+            code = 'source_unreadable'
         report['failed'] += 1
         report['failures'].append({'key': key, 'code': code, 'reason': str(error)})
 
@@ -1139,24 +1481,92 @@ def archive(con, selection, *, sources=None, room=None, settings=None):
                                          'parentID': info.get('parentID')})), reduced)
             except Exception as error:
                 failure(key, error)
-        neon_keys = sorted(key for key in wanted or () if key.partition(':')[0] == 'antigravity')
+        neon_candidates = []
         if wanted is None:
-            report['unresolved'].append({
-                'feature': 'complete Neon reduced History capture',
-                'source': 'checkpoint 7i must declare the complete first-class Neon transcript inventory'})
-        for key in neon_keys:
+            try:
+                neon_candidates = _neon_inventory_from_room(reading)
+            except Exception as error:
+                failure('antigravity:*', error)
+        else:
+            for key in sorted(k for k in wanted if k.partition(':')[0] == 'antigravity'):
+                sid = key.split(':', 1)[1]
+                found.add(key)
+                try:
+                    managed = _room_data(reading.session(sid, live=False))
+                    neon_candidates.append((sid, managed))
+                except Exception as error:
+                    report['source_counts']['antigravity'] += 1
+                    failure(key, error)
+        effective_store = engine_store
+        if effective_store is None:
+            candidate_store = getattr(reading, 'store', None)
+            if candidate_store is not None and hasattr(candidate_store, 'write'):
+                effective_store = candidate_store
+        for sid, managed in neon_candidates:
+            key = 'antigravity:' + sid
             found.add(key)
             report['source_counts']['antigravity'] += 1
+            core = _program_core(managed['program']) if managed is not None else None
+            if selection.program is not None and core != selection.program:
+                continue
+            tpath = managed.get('transcript_path')
+            if not isinstance(tpath, str) or not tpath.strip():
+                if wanted is not None:
+                    failure(key, NeonCaptureError('capture_source_missing', f'{sid}: transcript_path is not recorded'))
+                continue
             try:
-                sid = key.split(':', 1)[1]
-                managed = _room_data(reading.session(sid, live=False))
-                reduced = reduce_antigravity(managed['transcript_path'],
-                    engine_session_id=managed['engine_session_id'], host_session_id=managed['id'])
-                parent = managed['parent']
-                save(_archive_row(key, 'antigravity', sid, _program_core(managed['program']), reduced,
-                    parent_key='antigravity:' + parent if parent is not None else None,
-                    role=managed['role'], socket=managed['socket'], chosen_name=names.get(sid),
-                    source_json=compact({'kind': 'antigravity_transcript'})), reduced)
+                if selection.dry_run:
+                    _, source_size, source_sha256, _ = _read_and_hash_neon_source(tpath, allow_incomplete=True)
+                    decode_native = managed['engine_session_id'] or session_ids.parse_agy_id(sid)
+                    reduced = reduce_antigravity(tpath, engine_session_id=decode_native, host_session_id=sid)
+                    previous = old.get(key)
+                    if previous is not None and previous['witness'] == reduced.witness:
+                        report['unchanged'] += 1
+                    else:
+                        report['written'].append(key)
+                        report['archived'] += 1
+                    continue
+                existing_hc = None
+                if hasattr(reading, 'history_capture'):
+                    hc_ans = reading.history_capture(sid)
+                    if isinstance(hc_ans, dict) and hc_ans.get('ok') is True:
+                        existing_hc = hc_ans.get('data')
+                previous = old.get(key)
+                if previous is not None and existing_hc is not None and existing_hc.get('status') == 'captured':
+                    _, live_size, live_sha256, _ = _read_and_hash_neon_source(tpath, allow_incomplete=True)
+                    if (
+                        existing_hc.get('source_path') == tpath
+                        and existing_hc.get('source_size') == live_size
+                        and existing_hc.get('source_sha256') == live_sha256
+                        and existing_hc.get('archive_key') == key
+                        and existing_hc.get('body_sha256') == previous['body_sha256']
+                    ):
+                        report['unchanged'] += 1
+                        continue
+                cap = capture_neon(
+                    sid,
+                    source_path=tpath,
+                    engine_session_id=managed.get('engine_session_id'),
+                    con=con,
+                    settings=settings,
+                    room=reading,
+                    store=effective_store,
+                    caller=recorded_by,
+                    under_purge_lock=False,
+                    _session_locked=False,
+                    _acquire_lock=False,
+                    session_row=managed,
+                    chosen_name=names.get(sid),
+                    allow_incomplete=True,
+                )
+                if cap['written']:
+                    report['archived'] += 1
+                    report['written'].append(key)
+                else:
+                    report['unchanged'] += 1
+            except HistoryBusy:
+                report['deferred'].append(key)
+                report['skipped'] += 1
             except Exception as error:
                 failure(key, error)
         for key in sorted((wanted or set()) - found):
@@ -1279,10 +1689,13 @@ def _run_receipt(con, verb, report):
 #   kind=ast,
 #   comment=Capture every changed native conversation with no idle cutoff; torn trailing records remain incomplete for this run only, missing sources and every OpenCode HTTP error remain failures, and no seal, trim or host action runs.,
 # ]
-def capture(con, settings=None, *, sources=None, room=None):
+def capture(con, settings=None, *, sources=None, room=None, engine_store=None):
     settings = oc_history_settings.load() if settings is None else settings
     with history_capture_lock(settings, blocking=False):
-        result = archive(con, Selection(), sources=sources, room=room, settings=settings)
+        extra = {'engine_store': engine_store} if engine_store is not None else {}
+        result = archive(
+            con, Selection(), sources=sources, room=room, settings=settings,
+            recorded_by='job:oc-history-capture', **extra)
         result['state'] = 'failed' if result['failed'] else 'partial' if result['unresolved'] else 'ok'
         _run_receipt(con, 'capture', result)
         return result
@@ -1327,22 +1740,43 @@ def capture_summary(result):
 #   id=opc-history@sweep_summary,
 #   slice_labels=opc-history,
 #   kind=ast,
-#   comment=Project the existing bounded diagnostic counts and failure samples without mutating full sweep evidence or exit truth; no plan, host inventory or growing success payload reaches stdout.,
+#   comment=Project the existing bounded diagnostic counts and failure samples plus F2 purge counts without mutating full sweep evidence or exit truth; no growing success payload reaches stdout.,
 # ]
 def sweep_summary(result):
     exports = result['exports']
-    return {**capture_summary(result), 'exports': {
+    summary = {**capture_summary(result), 'exports': {
         'exported': len(exports['exported']),
         'failures': _summary_failures(exports['failures']),
         'failures_count': len(exports['failures'])}}
+    purge = result.get('purge')
+    if isinstance(purge, dict):
+        summary['purge'] = {
+            'recovered': len(purge.get('recovered', ())),
+            'purged': len(purge.get('purged', ())),
+            'withdrawn': len(purge.get('withdrawn', ())),
+            'plan_returned': len(purge.get('plan_returned', ())),
+            'planned': len(purge.get('planned', ())),
+            'held': len(purge.get('held', ())),
+            'notice_key': purge.get('notice_key'),
+            'failures': _summary_failures(purge.get('failures', ())),
+            'failures_count': len(purge.get('failures', ())),
+        }
+    return summary
 
 
 def _write_trim_status(con, settings, result=None, *, error=None):
     result = {} if result is None else result
+    purge = result.get('purge') if isinstance(result.get('purge'), dict) else {}
+    trimmed = len(purge.get('purged', ())) + len(purge.get('recovered', ()))
+    held_pairs = purge.get('held', ())
+    held_dict = {t: r for t, r in held_pairs} if held_pairs else {}
+    purge_failures = purge.get('failures', ())
     value = {'at': datetime.now(timezone.utc).isoformat(),
              'last_sweep_at': meta_get(con, 'last_sweep_at'),
-             'last_trim_at': None, 'trimmed': 0, 'held': {}, 'failed': result.get('failed'),
-             'ok': error is None and result.get('failed') == 0 and not result.get('unresolved'),
+             'last_trim_at': now_ms() if trimmed > 0 else meta_get(con, 'last_trim_at'),
+             'trimmed': trimmed, 'held': held_dict, 'failed': result.get('failed'),
+             'ok': (error is None and result.get('failed') == 0
+                    and not result.get('unresolved') and not purge_failures),
              'error': str(error) if error is not None else None,
              'unresolved': result.get('unresolved')}
     folder = Path(settings.archive_path).parent
@@ -1361,20 +1795,50 @@ def _write_trim_status(con, settings, result=None, *, error=None):
 
 # @beacon[
 #   id=opc-history@sweep,
-#   slice_labels=opc-history,
+#   slice_labels=opc-history,opc-trim,
 #   kind=ast,
-#   comment=Scheduled sweep waits only in kernel flock, then captures Selection() and publishes fail-closed period images; no live deletion, host action, seal mirror, notice or age sweep is reachable.,
+#   comment=Scheduled sweep takes history_lock(blocking=True) strictly for attested oc-history-sweep.service (blocking=False otherwise), captures Selection(), publishes fail-closed period images, and runs F2 3-step history_trim.sweep_purges under the held lock.,
 # ]
-def sweep(con, settings=None, *, sources=None, room=None):
+def sweep(con, settings=None, *, sources=None, room=None, engine_store=None, blocking=None,
+          env=None, opencode=None, antigravity_root=None, proc_root=None,
+          claude_sessions_dir=None, tmp_root=None, boot_id_path=None, cgroup_root=None):
+    import history_trim
+
     settings = oc_history_settings.load() if settings is None else settings
+    eff_blocking = history_trim.is_attested_sweep_unit(env=env) if blocking is None else bool(blocking)
     result = None
-    with history_lock(settings, 'sweep', blocking=True):
+    with history_lock(settings, 'sweep', blocking=eff_blocking):
         try:
-            result = archive(con, Selection(), sources=sources, room=room, settings=settings)
+            extra = {'engine_store': engine_store} if engine_store is not None else {}
+            result = archive(
+                con, Selection(), sources=sources, room=room, settings=settings,
+                recorded_by='job:oc-history-sweep', **extra)
             result['exports'] = export_archive(con, settings)
-            result['state'] = 'failed' if result['failed'] or result['exports']['failures'] else (
-                'partial' if result['unresolved'] else 'ok')
+            purge_res = history_trim.sweep_purges(
+                con=con,
+                settings=settings,
+                sources=sources,
+                room=room,
+                store=engine_store,
+                opencode=opencode,
+                antigravity_root=antigravity_root,
+                proc_root=proc_root,
+                claude_sessions_dir=claude_sessions_dir,
+                tmp_root=tmp_root,
+                boot_id_path=boot_id_path,
+                cgroup_root=cgroup_root,
+                env=env,
+                _lock_held=True,
+            )
+            result['purge'] = purge_res
+            result['state'] = (
+                'failed'
+                if (result['failed'] or result['exports']['failures'] or purge_res['failures'])
+                else ('partial' if result['unresolved'] else 'ok')
+            )
             _run_receipt(con, 'sweep', result)
+            if purge_res['purged'] or purge_res['recovered']:
+                meta_set(con, 'last_trim_at', now_ms())
             _write_trim_status(con, settings, result)
             return result
         except BaseException as error:
@@ -1546,6 +2010,194 @@ def export_archive(con, settings=None, *, month=None):
         meta_set(con, 'last_export_at', now_ms())
         meta_set(con, 'export_stale_periods', compact(sorted(stale - {item['period'] for item in exported})))
     return {'exported': exported, 'failures': failures}
+
+
+# @beacon[
+#   id=opc-history@compact_month,
+#   slice_labels=opc-history,opc-trim,opc-engine-stores,
+#   kind=ast,
+#   comment=Explicit month-body compaction (§3.9.7): attests I-3 caller when required, takes history_lock(blocking=False) with zero F_OFD_SETLK, verifies the month's export image via ExportIndex, runs short read-only Room checks refusing to drop bodies while any owning session is open or any owning session or native purge row is not purged, then drops that month's bodies in one short archive.sqlite3 transaction.,
+# ]
+def compact_month(
+    month,
+    *,
+    con=None,
+    settings=None,
+    room=None,
+    store=None,
+    exports=None,
+    caller=None,
+    env=None,
+    require_caller=False,
+):
+    """Drop verified exported month bodies from archive.sqlite3 only once all owners are purged."""
+    if not isinstance(month, str) or (month != 'unknown' and re.fullmatch(r'\d{4}-\d{2}', month) is None):
+        raise ValueError(f'month must be YYYY-MM or unknown, got {month!r}')
+    settings = oc_history_settings.load() if settings is None else settings
+
+    with ExitStack() as stack:
+        engine_store = store
+        if engine_store is None and room is not None:
+            candidate = getattr(room, 'store', None)
+            if candidate is not None and hasattr(candidate, 'read_snapshot'):
+                engine_store = candidate
+        if require_caller:
+            from engine.state import sessions as state_sessions
+            if engine_store is None:
+                from engine.store import Store
+                engine_store = Store.open()
+                stack.callback(engine_store.close)
+            with engine_store.read_snapshot() as snap:
+                class _SnapTx:
+                    def execute(self, sql, args=()):
+                        snap_rows = snap.read(sql, args)
+                        class _Cur:
+                            def fetchone(self):
+                                return snap_rows[0] if snap_rows else None
+                            def fetchall(self):
+                                return list(snap_rows)
+                        return _Cur()
+                caller_row = state_sessions.check_caller(_SnapTx(), caller, env)
+                caller = caller_row['id']
+
+        stack.enter_context(history_lock(settings, 'compact-month', blocking=False))
+        owned_con = con is None
+        if owned_con:
+            seed_missing(settings)
+            con = open_archive(settings.archive_path)
+            stack.callback(con.close)
+
+        period_sql = "COALESCE(strftime('%Y-%m',s.created_at/1000.0,'unixepoch'),'unknown')"
+        rows = [dict(r) for r in con.execute(
+            f'SELECT s.* FROM sessions s JOIN bodies b ON b.key=s.key '
+            f'WHERE {period_sql}=? ORDER BY s.key',
+            (month,),
+        )]
+        if not rows:
+            return {'ok': True, 'month': month, 'dropped': 0, 'keys': [], 'held': []}
+
+        export_index = ExportIndex(settings) if exports is None else exports
+        held = []
+        for srow in rows:
+            reason, found = export_index.session(srow)
+            if found != (srow['witness'], srow['body_sha256']):
+                held.append({'key': srow['key'], 'reason': f'export_unverified:{reason}'})
+        if held:
+            return {'ok': False, 'month': month, 'dropped': 0, 'keys': [], 'held': held}
+
+        reading = room
+        if reading is None:
+            from engine.room import Room
+            if engine_store is not None:
+                reading = Room.over(engine_store)
+            else:
+                owned_room = Room.open()
+                stack.callback(owned_room.store.close)
+                reading = owned_room
+
+        # Short read-only Room checks strictly BEFORE any archive.sqlite3 write transaction.
+        for srow in rows:
+            key = srow['key']
+            backend = srow['backend']
+            sid = srow['parent_key'].split(':', 1)[1] if (backend == 'claude' and srow.get('parent_key')) else srow['id']
+            sess_ans = reading.session(sid, live=False)
+            sess_data = None
+            if not isinstance(sess_ans, dict):
+                held.append({'key': key, 'reason': 'room_unreadable:session'})
+                continue
+            if sess_ans.get('ok') is True:
+                sess_data = sess_ans['data']
+                if sess_data.get('close_requested_at') is None:
+                    held.append({'key': key, 'reason': f'session_open:{sid}'})
+                    continue
+            elif (sess_ans.get('error') or {}).get('code') != 'not_found':
+                held.append({'key': key, 'reason': 'room_unreadable:' + compact(sess_ans.get('error'))})
+                continue
+
+            purge_ans = reading.purge(sid)
+            if not isinstance(purge_ans, dict):
+                held.append({'key': key, 'reason': 'room_unreadable:purge'})
+                continue
+            if purge_ans.get('ok') is True:
+                if purge_ans['data']['state'] != 'purged':
+                    held.append({'key': key, 'reason': f"purge_not_purged:{sid}:{purge_ans['data']['state']}"})
+                    continue
+            elif (purge_ans.get('error') or {}).get('code') == 'not_found':
+                if sess_data is not None:
+                    held.append({'key': key, 'reason': f'purge_not_recorded:{sid}'})
+                    continue
+            else:
+                held.append({'key': key, 'reason': 'room_unreadable:' + compact(purge_ans.get('error'))})
+                continue
+
+            if backend == 'antigravity':
+                esid = (sess_data.get('engine_session_id') if sess_data is not None else None)
+                if esid is None and isinstance(sid, str) and sid.startswith('foreign:antigravity:'):
+                    esid = sid[len('foreign:antigravity:'):]
+                if esid:
+                    owners_ans = reading.sessions_by_engine_session_id(esid)
+                    if not isinstance(owners_ans, dict) or owners_ans.get('ok') is not True:
+                        held.append({'key': key, 'reason': 'room_unreadable:sessions_by_engine_session_id'})
+                        continue
+                    owner_held = False
+                    for owner in owners_ans.get('items', ()):
+                        if owner.get('engine') != 'antigravity':
+                            continue
+                        oid = owner['id']
+                        if owner.get('close_requested_at') is None:
+                            held.append({'key': key, 'reason': f'owner_open:{oid}'})
+                            owner_held = True
+                            break
+                        op_ans = reading.purge(oid)
+                        if not isinstance(op_ans, dict) or op_ans.get('ok') is not True:
+                            held.append({'key': key, 'reason': f'owner_purge_not_recorded:{oid}'})
+                            owner_held = True
+                            break
+                        if op_ans['data']['state'] != 'purged':
+                            held.append({'key': key, 'reason': f"owner_not_purged:{oid}:{op_ans['data']['state']}"})
+                            owner_held = True
+                            break
+                    if owner_held:
+                        continue
+                    pn_ans = reading.purges_by_native('antigravity', esid)
+                    if not isinstance(pn_ans, dict) or pn_ans.get('ok') is not True:
+                        held.append({'key': key, 'reason': 'room_unreadable:purges_by_native'})
+                        continue
+                    for prow in pn_ans.get('items', ()):
+                        if prow['state'] != 'purged':
+                            held.append({'key': key, 'reason': f"native_purge_not_purged:{prow['target']}:{prow['state']}"})
+                            break
+            else:
+                native_ids = [sid]
+                if srow.get('native_uuid') and srow['native_uuid'] not in native_ids:
+                    native_ids.append(srow['native_uuid'])
+                for nid in native_ids:
+                    pn_ans = reading.purges_by_native(backend, nid)
+                    if not isinstance(pn_ans, dict) or pn_ans.get('ok') is not True:
+                        held.append({'key': key, 'reason': 'room_unreadable:purges_by_native'})
+                        break
+                    blocked = False
+                    for prow in pn_ans.get('items', ()):
+                        if prow['state'] != 'purged':
+                            held.append({'key': key, 'reason': f"native_purge_not_purged:{prow['target']}:{prow['state']}"})
+                            blocked = True
+                            break
+                    if blocked:
+                        break
+
+        if held:
+            return {'ok': False, 'month': month, 'dropped': 0, 'keys': [], 'held': held}
+
+        keys = [srow['key'] for srow in rows]
+        con.execute('BEGIN IMMEDIATE')
+        try:
+            for key in keys:
+                con.execute('DELETE FROM bodies WHERE key=?', (key,))
+            con.commit()
+        except BaseException:
+            con.rollback()
+            raise
+        return {'ok': True, 'month': month, 'dropped': len(keys), 'keys': keys, 'held': []}
 
 
 class ExportIndex:
@@ -2079,40 +2731,103 @@ def parser():
     prune.add_argument('--dry-run', action='store_true')
     prune.add_argument('--key')
     purge = verbs.add_parser('purge')
-    purge.add_argument('--key', required=True)
-    purge.add_argument('--path', nargs='+')
+    purge.add_argument('--key')
+    purge.add_argument('--batch')
+    purge.add_argument('--replan', action='store_true')
+    purge.add_argument('--list', nargs='?', const=True, default=False)
+    purge.add_argument('--foreign', action='store_true')
+    purge.add_argument('--engine')
+    purge.add_argument('--path', action='append', nargs='+')
+    purge.add_argument('--transcript-path')
+    purge.add_argument('--no-transcript', action='store_true')
     purge.add_argument('--apply', action='store_true')
     facts = verbs.add_parser('facts')
     facts.add_argument('--backfill', action='store_true', required=True)
     facts.add_argument('--limit', type=int)
+    compact_cli = verbs.add_parser('compact-month')
+    compact_cli.add_argument('month', nargs='?')
+    compact_cli.add_argument('--month', dest='month_flag')
     return cli
 
 
 # @beacon[
 #   id=opc-history@main,
-#   slice_labels=opc-history,
+#   slice_labels=opc-history,opc-trim,
 #   kind=ast,
-#   comment=Dispatch rebuilt History verbs; prune and purge delegate before settings are read so every live deletion reaches the named pending-design refusal, capture uses native bytes plus Room, and older-original restore never reactivates the host.,
+#   comment=Dispatch rebuilt F2 History verbs: purge (--key, --batch, --replan, --list, --foreign --list, --path, --transcript-path, --no-transcript, --apply), restore (I-3 attested, purges->restored), capture, sweep (3-step F2), export, compact-month, and verify.,
 # ]
 def main(argv=None):
     args = parser().parse_args(argv)
     try:
         if args.verb == 'install-capture':
             return history_capture_units.install_capture_units(dry_run=args.dry_run)
-        if args.verb in ('prune', 'purge'):
-            import history_trim
-            dry = args.dry_run if args.verb == 'prune' else not args.apply
-            result = (history_trim.trim_one(args.key, dry_run=dry)
-                      if args.key is not None else history_trim.run(dry_run=dry))
-            print(compact(result))
-            return int(bool(result['failures']))
         settings = oc_history_settings.load()
+        if args.verb == 'prune':
+            import history_trim
+            if args.key is not None:
+                result = history_trim.trim_one(
+                    args.key, settings=settings, dry_run=args.dry_run, require_caller=not args.dry_run)
+            else:
+                result = history_trim.run(settings=settings, dry_run=args.dry_run)
+            print(compact(result))
+            return int(bool(result.get('failures')) or (not args.dry_run and bool(result.get('skipped'))))
+        if args.verb == 'purge':
+            import history_trim
+            flat_paths = [p for group in (args.path or ()) for p in group] or None
+            if args.foreign and args.list:
+                eng = args.list if isinstance(args.list, str) else args.engine
+                if not eng:
+                    raise ValueError('purge --foreign --list requires an engine (claude|opencode|antigravity)')
+                result = history_trim.list_foreign(eng)
+                print(compact(result))
+                return 0
+            if args.list:
+                result = history_trim.list_purges()
+                print(compact(result))
+                return 0
+            if args.replan:
+                if not args.key:
+                    raise ValueError('purge --replan requires --key <target>')
+                result = history_trim.replan_purge(args.key, require_caller=True)
+                print(compact(result))
+                return 0 if result.get('ok') else 1
+            if args.batch:
+                if not args.apply:
+                    raise ValueError('purge --batch requires --apply')
+                result = history_trim.purge_batch(
+                    args.batch,
+                    settings=settings,
+                    paths=flat_paths,
+                    transcript_path=args.transcript_path,
+                    no_transcript=args.no_transcript,
+                    require_caller=True,
+                )
+                print(compact(result))
+                return 0 if result.get('ok') else 1
+            if args.key:
+                if args.apply:
+                    result = history_trim.purge_one(
+                        args.key,
+                        settings=settings,
+                        paths=flat_paths,
+                        transcript_path=args.transcript_path,
+                        no_transcript=args.no_transcript,
+                        require_caller=True,
+                    )
+                    print(compact(result))
+                    return 0 if result.get('ok') else 1
+                result = history_trim.trim_one(args.key, settings=settings, dry_run=True)
+                print(compact(result))
+                return int(bool(result.get('failures')))
+            result = history_trim.list_purges()
+            print(compact(result))
+            return 0
         if args.verb == 'status':
             print(compact({**status(settings), 'capture_timer': history_capture_units.timer_status()}))
             return 0
         if args.verb == 'restore':
             import history_trim
-            result = history_trim.restore(args.key, settings=settings)
+            result = history_trim.restore_purged(args.key, settings=settings, require_caller=True)
             _print_restore(result)
             return int(bool(result['exports']['failures']) or any(
                 item['outcome'] not in ('restored', 'already-restored') for item in result['conversations']))
@@ -2135,12 +2850,24 @@ def main(argv=None):
             elif args.verb == 'sweep':
                 result = sweep(con, settings)
                 print(compact(sweep_summary(result)))
-                return int(bool(result['failed'] or result['unresolved'] or result['exports']['failures']))
+                return int(bool(
+                    result['failed']
+                    or result['unresolved']
+                    or result['exports']['failures']
+                    or result.get('purge', {}).get('failures')
+                ))
             elif args.verb == 'export':
                 result = export_archive(con, settings, month=args.month)
             elif args.verb == 'facts':
                 result = backfill_facts(con, settings, limit=args.limit)
                 result['exports'] = export_archive(con, settings)
+            elif args.verb == 'compact-month':
+                target_month = args.month_flag or args.month
+                if not target_month:
+                    raise ValueError('compact-month requires a YYYY-MM (or unknown) month argument')
+                result = compact_month(target_month, con=con, settings=settings, require_caller=True)
+                print(compact(result))
+                return 0 if result['ok'] else 1
             else:
                 program = _program_core(args.program) if args.program is not None else None
                 if args.verb == 'verify':
@@ -2160,6 +2887,11 @@ def main(argv=None):
     except (HistoryBusy, OSError, ValueError, RuntimeError, sqlite3.Error) as error:
         print('oc.sh history: ' + str(error), file=sys.stderr)
         return 1
+    except Exception as error:
+        if type(error).__name__ in ('StateRefused', 'IdentityRefused'):
+            print('oc.sh history: ' + str(error), file=sys.stderr)
+            return 1
+        raise
 
 
 if __name__ == '__main__':

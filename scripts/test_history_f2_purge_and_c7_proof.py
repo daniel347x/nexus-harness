@@ -1,0 +1,1806 @@
+"""Isolated per-engine C7 proof suite for simplified Design F2 (§3.9.1-§3.9.9).
+
+Every test runs strictly inside pytest's tmp_path (isolated HOME, CLAUDE_CONFIG_DIR,
+OC_ENGINE_DIR, History settings, synthetic /proc, cgroup root, boot_id, and loopback
+OpenCode HTTP server) with real SQLite Store/Room/Mail/X6/X12 and real Linux
+F_OFD_SETLK/F_OFD_GETLK locks. Zero live stores, sockets, mail, or Workflowy nodes
+are ever touched.
+"""
+from __future__ import annotations
+
+import copy
+import fcntl
+import hashlib
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
+import os
+from pathlib import Path
+import sqlite3
+import subprocess
+import sys
+import tarfile
+import threading
+import io
+import urllib.parse
+
+import pytest
+
+import history_trim as trim
+import oc_client
+import oc_history as history
+import oc_history_settings
+
+
+CREATED_MS = 1790856000000  # 2026-10-01T12:00:00Z -> period 2026-10
+BOOT_1 = '11111111-1111-4111-8111-111111111111'
+BOOT_2 = '22222222-2222-4222-8222-222222222222'
+
+
+def _uuid(n: int) -> str:
+    return f'{n:08x}-2222-4333-8444-555555555555'
+
+
+def _dir_bytes(root: Path) -> int:
+    if not root.exists():
+        return 0
+    total = 0
+    for dirpath, _, filenames in os.walk(root, followlinks=False):
+        for fname in filenames:
+            p = Path(dirpath) / fname
+            if not p.is_symlink():
+                total += p.stat().st_size
+    return total
+
+
+def _write_jsonl(path: Path, records: list[dict]) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    body = ''.join(json.dumps(rec, ensure_ascii=True, separators=(',', ':')) + '\n' for rec in records)
+    path.write_text(body, encoding='utf-8')
+    return path
+
+
+def _claude_records(text: str = 'Hello Claude', reply: str = 'Hello Dan') -> list[dict]:
+    return [
+        {
+            'type': 'user',
+            'uuid': 'u-1',
+            'timestamp': '2026-10-01T12:00:00Z',
+            'message': {'role': 'user', 'content': text},
+        },
+        {
+            'type': 'assistant',
+            'uuid': 'a-1',
+            'timestamp': '2026-10-01T12:00:05Z',
+            'message': {
+                'id': 'msg-1',
+                'role': 'assistant',
+                'model': 'claude-opus-4-6',
+                'content': [{'type': 'text', 'text': reply}],
+            },
+        },
+    ]
+
+
+def _neon_records(turn1: str = 'Neon prompt 1', reply1: str = 'Neon reply 1') -> list[dict]:
+    return [
+        {
+            'step_index': 1,
+            'type': 'USER_INPUT',
+            'source': 'USER_EXPLICIT',
+            'created_at': '2026-10-01T12:00:00Z',
+            'content': turn1,
+        },
+        {
+            'step_index': 2,
+            'type': 'PLANNER_RESPONSE',
+            'source': 'MODEL',
+            'created_at': '2026-10-01T12:00:05Z',
+            'content': reply1,
+            'status': 'DONE',
+        },
+    ]
+
+
+def _proc_stat_line(pid: int, state: str = 'S', start_ticks: int = 424242, comm: str = 'claude') -> str:
+    middle = ' '.join(['0'] * 18)
+    return f'{pid} ({comm}) {state} {middle} {start_ticks} 0\n'
+
+
+class _EmptyOpenCode:
+    """Offline test-named double returning zero OpenCode sessions (never touches live port 4096)."""
+
+    def oc_sessions(self):
+        return []
+
+    def oc_session(self, sid):
+        raise oc_client.OpenCodeError(404, 'NotFound', f'offline test double: {sid}')
+
+    def oc_messages(self, sid):
+        raise oc_client.OpenCodeError(404, 'NotFound', f'offline test double: {sid}')
+
+    def oc_children(self, sid):
+        return []
+
+    def oc_status(self):
+        return True, {}
+
+    def oc_inbox(self, sid):
+        return []
+
+    def oc_get(self, path):
+        return []
+
+
+class _FakeHost:
+    def __init__(self, state_root: Path):
+        self.state_root = Path(state_root)
+        self.calls: list[tuple[str, dict]] = []
+
+    def call(self, method: str, **kwargs):
+        self.calls.append((method, kwargs))
+        assert method == 'health'
+        return {'state_root': str(self.state_root)}
+
+
+class _IsolatedEnv:
+    """Per-test isolated filesystem, cgroup, /proc, boot_id, Store, Room, and History archive."""
+
+    def __init__(self, tmp_path: Path, monkeypatch):
+        self.root = tmp_path
+        self.home = tmp_path / 'home'
+        self.claude_dir = self.home / '.claude'
+        self.claude_projects = self.claude_dir / 'projects'
+        self.claude_sessions_dir = self.claude_dir / 'sessions'
+        self.agy_root = self.home / '.gemini' / 'antigravity-cli'
+        self.host_state = tmp_path / 'host-state'
+        self.proc_root = tmp_path / 'proc'
+        self.tmp_root = tmp_path / 'tmp'
+        self.cgroup_root = tmp_path / 'cgroup'
+        self.boot_id_path = self.proc_root / 'sys' / 'kernel' / 'random' / 'boot_id'
+        self.self_cgroup = tmp_path / 'self-cgroup'
+        self.self_ns_link = tmp_path / 'self-cgroup-ns'
+
+        for d in (
+            self.claude_projects,
+            self.claude_sessions_dir,
+            self.agy_root / 'conversations',
+            self.agy_root / 'brain',
+            self.agy_root / 'annotations',
+            self.host_state,
+            self.proc_root,
+            self.tmp_root,
+            self.cgroup_root / 'engine-room.slice',
+        ):
+            d.mkdir(parents=True, exist_ok=True)
+        self.set_boot_id(BOOT_1)
+        self.set_attested_unit('oc-history-sweep.service')
+
+        monkeypatch.setenv('HOME', str(self.home))
+        monkeypatch.setenv('CLAUDE_CONFIG_DIR', str(self.claude_dir))
+        monkeypatch.setattr(trim, 'ANTIGRAVITY_ROOT', self.agy_root)
+        # Never allow any test to contact the live OpenCode server on 127.0.0.1:4096.
+        monkeypatch.setattr(oc_client, 'OPENCODE_BASE', 'http://127.0.0.1:1')
+        monkeypatch.setattr(oc_client, 'auth_header', lambda password=None: 'Basic b2ZmbGluZTp0ZXN0')
+
+        from engine import identity
+        from engine.state import process as state_process
+
+        monkeypatch.setattr(state_process, 'PROC', self.proc_root)
+        monkeypatch.setattr(state_process, 'BOOT_ID_PATH', self.boot_id_path)
+        monkeypatch.setattr(identity, 'DEFAULT_CGROUP_FILE', self.self_cgroup)
+        monkeypatch.setattr(identity, 'DEFAULT_NS_LINK', self.self_ns_link)
+
+        from engine.mark import schema as mark_schema
+        from engine.purge import ensure as ensure_purge
+        from engine.room import Room
+        from engine.state import schema as state_schema
+        from engine.store import Store
+
+        self.store = Store.open()
+        state_schema.ensure(self.store)
+        mark_schema.ensure(self.store)
+        ensure_purge(self.store)
+        self.room = Room.over(self.store)
+        self.settings = oc_history_settings.load()
+        self.con = history.open_archive(self.settings.archive_path)
+
+        # Open caller session for I-3 attested explicit CLI / restore calls.
+        self.caller_id = 'ses_attested_operator'
+        with self.store.write('state') as tx:
+            tx.execute(
+                'INSERT INTO sessions '
+                '(id, engine, role, generation, holds_seat, covered_seq, started_at, close_on_done) '
+                "VALUES (?, 'opencode', 'worker', 1, 0, 0, 100.0, 0)",
+                (self.caller_id,),
+            )
+
+    def close(self) -> None:
+        self.con.close()
+        self.store.close()
+
+    def set_boot_id(self, boot_id: str) -> None:
+        self.boot_id_path.parent.mkdir(parents=True, exist_ok=True)
+        self.boot_id_path.write_text(boot_id + '\n', encoding='utf-8')
+
+    def set_attested_unit(self, unit_name: str | None) -> None:
+        if self.self_ns_link.exists() or self.self_ns_link.is_symlink():
+            self.self_ns_link.unlink()
+        if unit_name is None:
+            self.self_cgroup.write_text('0::/user.slice/user-1000.slice\n', encoding='utf-8')
+            os.symlink('cgroup:[9999999999]', self.self_ns_link)
+        else:
+            self.self_cgroup.write_text(f'0::/system.slice/{unit_name}\n', encoding='utf-8')
+            os.symlink('cgroup:[4026531835]', self.self_ns_link)
+
+    def set_cutover(self, boot_id: str) -> None:
+        with self.store.write('state') as tx:
+            tx.execute(
+                'INSERT INTO cutover (id, boot_id, recorded_at) '
+                'VALUES (1, ?, 100.0) '
+                'ON CONFLICT(id) DO UPDATE SET boot_id=excluded.boot_id',
+                (boot_id,),
+            )
+
+    def set_scope_populated(self, run_scope: str, populated: int | None) -> Path:
+        scope_dir = self.cgroup_root / run_scope.lstrip('/')
+        scope_dir.parent.mkdir(parents=True, exist_ok=True)
+        if populated is None:
+            if scope_dir.exists():
+                for child in list(scope_dir.iterdir()):
+                    child.unlink()
+                scope_dir.rmdir()
+        else:
+            scope_dir.mkdir(parents=True, exist_ok=True)
+            (scope_dir / 'cgroup.events').write_text(f'populated {populated}\nfrozen 0\n', encoding='utf-8')
+        return scope_dir
+
+    def insert_session(
+        self,
+        sid: str,
+        *,
+        engine: str,
+        program_kind: str | None = 'freestanding',
+        program: str | None = None,
+        engine_session_id: str | None = None,
+        transcript_path: str | None = None,
+        run_dir: str | None = None,
+        run_scope: str | None = None,
+        generation: int = 1,
+        drained_generation: int | None = 1,
+        pid: int | None = 999991,
+        pid_start: int | None = 12345,
+        boot_id: str | None = BOOT_1,
+        close_requested_at: float | None = None,
+        stop_kind: str | None = 'done',
+    ) -> None:
+        with self.store.write('state') as tx:
+            tx.execute(
+                'INSERT INTO sessions ('
+                'id, engine, role, generation, holds_seat, covered_seq, started_at, '
+                'close_requested_at, program_kind, program, engine_session_id, transcript_path, '
+                'run_dir, run_scope, drained_generation, pid, pid_start, boot_id, stop_kind, close_on_done'
+                ') VALUES (?, ?, ?, ?, 0, 0, 100.0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)',
+                (
+                    sid,
+                    engine,
+                    'worker',
+                    generation,
+                    close_requested_at,
+                    program_kind,
+                    program,
+                    engine_session_id,
+                    transcript_path,
+                    run_dir,
+                    run_scope,
+                    drained_generation,
+                    pid,
+                    pid_start,
+                    boot_id,
+                    stop_kind,
+                ),
+            )
+
+    def close_via_x6(self, sid: str, *, now: float = 200.0) -> None:
+        from engine import state as engine_state
+        from engine.state import sessions as state_sessions
+
+        with self.store.write(engine_state.close_write_modules()) as tx:
+            state_sessions.request_close(tx, session=sid, by=self.caller_id, now=now)
+
+    def mark_notice(self, key: str, state: str, *, returned_why: str | None = None) -> None:
+        with self.store.write('state') as tx:
+            if state == 'passed':
+                tx.execute(
+                    "UPDATE messages SET state='passed', passed_at=300.0 WHERE key=?",
+                    (key,),
+                )
+            elif state == 'returned':
+                tx.execute(
+                    "UPDATE messages SET state='returned', marked_at=300.0, returned_why=? WHERE key=?",
+                    (returned_why or 'dropped', key),
+                )
+            else:
+                tx.execute('UPDATE messages SET state=? WHERE key=?', (state, key))
+
+    def create_neon_native(
+        self,
+        cid: str,
+        *,
+        parent_cid: str | None = None,
+        records: list[dict] | None = None,
+    ) -> dict[str, Path]:
+        idx = self.agy_root / 'conversation_summaries.db'
+        con = sqlite3.connect(str(idx))
+        try:
+            con.execute(
+                'CREATE TABLE IF NOT EXISTS conversation_summaries ('
+                'conversation_id TEXT PRIMARY KEY, parent_conversation_id TEXT)'
+            )
+            con.execute(
+                'INSERT OR REPLACE INTO conversation_summaries (conversation_id, parent_conversation_id) '
+                'VALUES (?, ?)',
+                (cid, parent_cid),
+            )
+            con.commit()
+        finally:
+            con.close()
+
+        db_path = self.agy_root / 'conversations' / f'{cid}.db'
+        db_con = sqlite3.connect(str(db_path))
+        try:
+            db_con.execute('CREATE TABLE IF NOT EXISTS steps (id INTEGER PRIMARY KEY, body TEXT)')
+            db_con.execute("INSERT INTO steps (body) VALUES ('" + ('x' * 4096) + "')")
+            db_con.commit()
+        finally:
+            db_con.close()
+        wal = self.agy_root / 'conversations' / f'{cid}.db-wal'
+        shm = self.agy_root / 'conversations' / f'{cid}.db-shm'
+        wal.write_bytes(b'wal-bytes-' * 64)
+        shm.write_bytes(b'shm-bytes-' * 64)
+
+        ann = self.agy_root / 'annotations' / f'{cid}.pbtxt'
+        ann.write_text(f'conversation_id: "{cid}"\n', encoding='utf-8')
+
+        brain_dir = self.agy_root / 'brain' / cid
+        tpath = brain_dir / '.system_generated' / 'logs' / 'transcript_full.jsonl'
+        _write_jsonl(tpath, _neon_records() if records is None else records)
+        return {'db': db_path, 'wal': wal, 'shm': shm, 'ann': ann, 'brain': brain_dir, 'transcript': tpath}
+
+    def add_fake_proc(
+        self,
+        pid: int,
+        *,
+        start_ticks: int = 77777,
+        cmdline: list[str] = ('/usr/bin/node',),
+        fds: dict[str, str] | None = None,
+        claude_session_record: dict | None = None,
+    ) -> Path:
+        pdir = self.proc_root / str(pid)
+        (pdir / 'fd').mkdir(parents=True, exist_ok=True)
+        (pdir / 'stat').write_text(_proc_stat_line(pid, 'S', start_ticks), encoding='utf-8')
+        (pdir / 'cmdline').write_bytes(b'\x00'.join(a.encode('utf-8') for a in cmdline) + b'\x00')
+        for fd_num, target in (fds or {}).items():
+            link = pdir / 'fd' / str(fd_num)
+            if link.exists() or link.is_symlink():
+                link.unlink()
+            os.symlink(target, link)
+        if claude_session_record is not None:
+            rec_path = self.claude_sessions_dir / f'{pid}.json'
+            rec_path.write_text(json.dumps(claude_session_record), encoding='utf-8')
+        return pdir
+
+    def remove_fake_proc(self, pid: int) -> None:
+        pdir = self.proc_root / str(pid)
+        if pdir.exists():
+            trim._safe_unlink_path(str(pdir))
+        rec_path = self.claude_sessions_dir / f'{pid}.json'
+        rec_path.unlink(missing_ok=True)
+
+    def sweep_kwargs(self, **extra) -> dict:
+        base = dict(
+            con=self.con,
+            settings=self.settings,
+            sources=history.Sources(projects=self.claude_projects, opencode=_EmptyOpenCode(), room=self.room),
+            room=self.room,
+            store=self.store,
+            antigravity_root=self.agy_root,
+            proc_root=self.proc_root,
+            claude_sessions_dir=self.claude_sessions_dir,
+            tmp_root=self.tmp_root,
+            boot_id_path=self.boot_id_path,
+            cgroup_root=self.cgroup_root,
+            env={},
+        )
+        base.update(extra)
+        return base
+
+
+class _LocalOpenCodeServer:
+    """Real loopback HTTP server implementing OpenCode's exact API over a tmp_path folder."""
+
+    def __init__(self, store_dir: Path):
+        self.store_dir = Path(store_dir)
+        self.store_dir.mkdir(parents=True, exist_ok=True)
+        self.active: dict[str, dict] = {}
+        self.inboxes: dict[str, list[dict]] = {}
+        self.jobs: dict[str, list[dict]] = {}
+        self.delete_log: list[str] = []
+        self.import_log: list[str] = []
+        self.on_before_recheck = None
+        self._lock = threading.Lock()
+        self._server: ThreadingHTTPServer | None = None
+        self._thread: threading.Thread | None = None
+
+    def _session_file(self, sid: str) -> Path:
+        return self.store_dir / f'{sid}.json'
+
+    def put_session(self, info: dict, messages: list[dict]) -> Path:
+        with self._lock:
+            p = self._session_file(info['id'])
+            p.write_text(json.dumps({'info': info, 'messages': messages}), encoding='utf-8')
+            return p
+
+    def get_session_record(self, sid: str) -> dict | None:
+        p = self._session_file(sid)
+        if not p.is_file():
+            return None
+        return json.loads(p.read_text(encoding='utf-8'))
+
+    def all_records(self) -> list[dict]:
+        return [json.loads(p.read_text(encoding='utf-8')) for p in sorted(self.store_dir.glob('*.json'))]
+
+    def start(self, monkeypatch) -> str:
+        srv = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, fmt, *args):
+                return
+
+            def _send_json(self, code: int, payload) -> None:
+                raw = json.dumps(payload).encode('utf-8')
+                self.send_response(code)
+                self.send_header('Content-Type', 'application/json')
+                self.send_header('Content-Length', str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+            def do_GET(self):
+                parsed = urllib.parse.urlsplit(self.path)
+                path = parsed.path
+                qs = urllib.parse.parse_qs(parsed.query)
+                with srv._lock:
+                    if path == '/api/session/active':
+                        if srv.on_before_recheck is not None:
+                            cb = srv.on_before_recheck
+                            cb()
+                        self._send_json(200, {'data': dict(srv.active)})
+                        return
+                    if path == '/api/experimental/job':
+                        root_id = (qs.get('sessionID') or [''])[0]
+                        self._send_json(200, {'data': list(srv.jobs.get(root_id, []))})
+                        return
+                    if path == '/api/session':
+                        parent_filter = (qs.get('parentID') or [None])[0]
+                        infos = [r['info'] for r in srv.all_records()]
+                        if parent_filter is not None:
+                            infos = [i for i in infos if i.get('parentID') == parent_filter]
+                        self._send_json(200, {'data': infos})
+                        return
+                    if path.startswith('/api/session/'):
+                        rest = path[len('/api/session/'):].split('/')
+                        sid = rest[0]
+                        rec = srv.get_session_record(sid)
+                        if len(rest) == 2 and rest[1] == 'inbox':
+                            self._send_json(200, {'data': list(srv.inboxes.get(sid, []))})
+                            return
+                        if rec is None:
+                            self._send_json(404, {'_tag': 'NotFound', 'message': f'missing {sid}'})
+                            return
+                        if len(rest) == 1:
+                            self._send_json(200, {'data': rec['info']})
+                            return
+                        if len(rest) == 2 and rest[1] == 'message':
+                            self._send_json(200, {'data': rec['messages']})
+                            return
+                self._send_json(404, {'_tag': 'NotFound', 'message': path})
+
+            def do_DELETE(self):
+                parsed = urllib.parse.urlsplit(self.path)
+                if parsed.path.startswith('/api/session/'):
+                    sid = parsed.path[len('/api/session/'):]
+                    with srv._lock:
+                        srv.delete_log.append(sid)
+                        p = srv._session_file(sid)
+                        if not p.is_file():
+                            self._send_json(404, {'_tag': 'NotFound', 'message': f'missing {sid}'})
+                            return
+                        p.unlink()
+                        self._send_json(200, {'data': {'deleted': sid}})
+                        return
+                self._send_json(404, {'_tag': 'NotFound', 'message': parsed.path})
+
+            def do_POST(self):
+                length = int(self.headers.get('Content-Length') or 0)
+                body = json.loads(self.rfile.read(length).decode('utf-8')) if length else {}
+                if self.path == '/api/experimental/session/import':
+                    info = copy.deepcopy(body['info'])
+                    messages = copy.deepcopy(body['messages'])
+                    sid = info['id']
+                    with srv._lock:
+                        srv.import_log.append(sid)
+                        p = srv._session_file(sid)
+                        if p.is_file():
+                            self._send_json(409, {'error': 'already exists'})
+                            return
+                        p.write_text(json.dumps({'info': info, 'messages': messages}), encoding='utf-8')
+                        self._send_json(200, {'data': {'imported': sid}})
+                        return
+                self._send_json(404, {'_tag': 'NotFound', 'message': self.path})
+
+        self._server = ThreadingHTTPServer(('127.0.0.1', 0), Handler)
+        port = self._server.server_address[1]
+        base = f'http://127.0.0.1:{port}'
+        self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
+        self._thread.start()
+        monkeypatch.setattr(oc_client, 'OPENCODE_BASE', base)
+        monkeypatch.setattr(oc_client, 'auth_header', lambda password=None: 'Basic dGVzdDp0ZXN0')
+        return base
+
+    def stop(self) -> None:
+        if self._server is not None:
+            self._server.shutdown()
+            self._server.server_close()
+            self._server = None
+        if self._thread is not None:
+            self._thread.join(timeout=5)
+            self._thread = None
+
+
+@pytest.fixture
+def env(tmp_path, monkeypatch):
+    iso = _IsolatedEnv(tmp_path, monkeypatch)
+    try:
+        yield iso
+    finally:
+        iso.close()
+
+
+# ------------------------------------------------------------------ 1. Claude round-trip & edge cases
+
+
+def test_claude_c7_round_trip_plan_notice_archive_delete_shrink_restore_and_repurge(env):
+    native = _uuid(101)
+    sid = 'cc-' + native
+    slug_dir = env.claude_projects / 'proj-alpha'
+    tpath = _write_jsonl(slug_dir / f'{native}.jsonl', _claude_records())
+    sub_path = _write_jsonl(slug_dir / native / 'subagents' / 'agent-sub1.jsonl', _claude_records('Sub task', 'Sub ok'))
+    tool_out = slug_dir / native / 'tool-results' / 'out.txt'
+    tool_out.parent.mkdir(parents=True, exist_ok=True)
+    tool_out.write_text('tool output payload ' * 128, encoding='utf-8')
+    run_dir = env.host_state / native
+    prompt_file = run_dir / 'g000001' / 'prompt.md'
+    prompt_file.parent.mkdir(parents=True, exist_ok=True)
+    prompt_file.write_text('launch prompt bytes ' * 64, encoding='utf-8')
+
+    orig_t_bytes = tpath.read_bytes()
+    orig_sub_bytes = sub_path.read_bytes()
+    orig_tool_bytes = tool_out.read_bytes()
+    orig_prompt_bytes = prompt_file.read_bytes()
+
+    env.insert_session(
+        sid,
+        engine='claude',
+        transcript_path=str(tpath),
+        run_dir=str(run_dir),
+        generation=1,
+        drained_generation=1,
+        boot_id=BOOT_1,
+    )
+    # Close through real core X6 -> atomically creates purges.pending.
+    env.close_via_x6(sid)
+    assert env.room.purge(sid)['data']['state'] == 'pending'
+
+    bytes_before = _dir_bytes(env.claude_projects) + _dir_bytes(env.host_state)
+    assert bytes_before > 0
+
+    # Sweep 1 (Step 3): plan + content-keyed Mail.send notice to role:inbox in ONE ('purge','state') tx.
+    sw1 = trim.sweep_purges(**env.sweep_kwargs())
+    assert len(sw1['planned']) == 1 and sw1['planned'][0]['target'] == sid
+    assert sw1['planned'][0]['plan_count'] == 1
+    expected_key = trim._plan_notice_key([(sid, 0)])
+    assert sw1['notice_key'] == expected_key
+    prow = env.room.purge(sid)['data']
+    assert prow['state'] == 'planned' and prow['plan_count'] == 1 and prow['plan_notice_key'] == expected_key
+    msg = env.room.message_by_key(expected_key)['data']
+    assert msg['sender'] == 'job:oc-history-sweep'
+    assert msg['to'] == 'role:inbox'
+    assert msg['kind'] == 'notice'
+    assert msg['state'] == 'waiting'
+    assert sid in msg['body']
+
+    # Sweep 2 while notice is still 'waiting': stays planned, held plan_notice_not_yet_delivered, zero delete.
+    sw2 = trim.sweep_purges(**env.sweep_kwargs())
+    assert sw2['purged'] == [] and sw2['withdrawn'] == [] and sw2['planned'] == []
+    assert (sid, 'plan_notice_not_yet_delivered') in sw2['held']
+    assert env.room.purge(sid)['data']['state'] == 'planned'
+    assert env.room.purge(sid)['data']['plan_count'] == 1
+    assert tpath.exists()
+
+    # Notice delivered ('passed') -> Sweep 3 archives verified .tar.gz, unlinks all members, commits purged.
+    env.mark_notice(expected_key, 'passed')
+    sw3 = trim.sweep_purges(**env.sweep_kwargs())
+    assert len(sw3['purged']) == 1 and sw3['purged'][0]['target'] == sid
+    prow_purged = env.room.purge(sid)['data']
+    assert prow_purged['state'] == 'purged'
+    assert prow_purged['archive_path'] and Path(prow_purged['archive_path']).is_file()
+    assert prow_purged['archive_sha256'] == hashlib.sha256(Path(prow_purged['archive_path']).read_bytes()).hexdigest()
+    assert not tpath.exists() and not (slug_dir / native).exists() and not run_dir.exists()
+    bytes_after = _dir_bytes(env.claude_projects) + _dir_bytes(env.host_state)
+    assert bytes_after < bytes_before and bytes_after == 0
+
+    # Restore via I-3 attested caller -> files restored identically, purges.state -> restored.
+    host = _FakeHost(env.host_state)
+    restored = trim.restore_purged(
+        sid,
+        con=env.con,
+        settings=env.settings,
+        sources=history.Sources(projects=env.claude_projects, room=env.room),
+        host=host,
+        room=env.room,
+        store=env.store,
+        env={'OPENCODE_SESSION_ID': env.caller_id},
+        require_caller=True,
+    )
+    assert restored['conversations'][0]['outcome'] == 'restored'
+    assert restored['purges_restored'] == [sid]
+    prow_restored = env.room.purge(sid)['data']
+    assert prow_restored['state'] == 'restored'
+    assert prow_restored['restored_by'] == env.caller_id
+    assert prow_restored['restored_at'] is not None
+    assert tpath.read_bytes() == orig_t_bytes
+    assert sub_path.read_bytes() == orig_sub_bytes
+    assert tool_out.read_bytes() == orig_tool_bytes
+    assert prompt_file.read_bytes() == orig_prompt_bytes
+
+    # Automatic sweep never touches a restored row.
+    sw_after_restore = trim.sweep_purges(**env.sweep_kwargs())
+    assert sw_after_restore['planned'] == [] and sw_after_restore['purged'] == []
+    assert env.room.purge(sid)['data']['state'] == 'restored'
+
+    # Explicit purge_one purges restored -> purged again.
+    repurged = trim.purge_one(
+        sid,
+        **env.sweep_kwargs(env={'OPENCODE_SESSION_ID': env.caller_id}),
+        require_caller=True,
+    )
+    assert repurged['ok'] is True and repurged['outcome'] == 'purged'
+    assert env.room.purge(sid)['data']['state'] == 'purged'
+    assert not tpath.exists() and not run_dir.exists()
+
+
+def test_claude_in_use_holds_modified_file_hold_cas_loser_and_carried_paths(env):
+    native = _uuid(102)
+    sid = 'cc-' + native
+    slug_dir = env.claude_projects / 'proj-beta'
+    tpath = _write_jsonl(slug_dir / f'{native}.jsonl', _claude_records())
+    run_dir = env.host_state / native
+    (run_dir / 'g000001').mkdir(parents=True, exist_ok=True)
+    (run_dir / 'g000001' / 'prompt.md').write_text('prompt', encoding='utf-8')
+
+    env.insert_session(sid, engine='claude', transcript_path=str(tpath), run_dir=str(run_dir))
+    env.close_via_x6(sid)
+
+    # 1. Live ~/.claude/sessions/<pid>.json hold
+    env.add_fake_proc(
+        5001,
+        start_ticks=88001,
+        cmdline=['/usr/bin/node', 'claude'],
+        claude_session_record={'pid': 5001, 'procStart': 88001, 'bootId': BOOT_1, 'sessionId': native},
+    )
+    res_rec = trim.purge_one(sid, **env.sweep_kwargs())
+    assert res_rec['ok'] is False and res_rec['reason'].startswith('claude_session_record_live:pid=5001')
+    env.remove_fake_proc(5001)
+
+    # 2. Live /proc/<pid>/cmdline hold (hand-run claude --resume <uuid>)
+    env.add_fake_proc(5002, start_ticks=88002, cmdline=['claude', '--resume', native])
+    res_cmd = trim.purge_one(sid, **env.sweep_kwargs())
+    assert res_cmd['ok'] is False and res_cmd['reason'].startswith('claude_cmdline_live:pid=5002')
+    env.remove_fake_proc(5002)
+
+    # 3. Live /tmp/claude-<uid>/.../<uuid>/tasks fd hold
+    tasks_target = env.tmp_root / f'claude-{os.getuid()}' / 'proj-beta' / native / 'tasks' / 't1'
+    env.add_fake_proc(5003, start_ticks=88003, fds={'3': str(tasks_target)})
+    res_tasks = trim.purge_one(sid, **env.sweep_kwargs())
+    assert res_tasks['ok'] is False and res_tasks['reason'].startswith('claude_tasks_fd_live:pid=5003')
+    env.remove_fake_proc(5003)
+
+    # 4. Live run_dir fd hold
+    env.add_fake_proc(5004, start_ticks=88004, fds={'4': str(run_dir / 'g000001' / 'prompt.md')})
+    res_rd = trim.purge_one(sid, **env.sweep_kwargs())
+    assert res_rd['ok'] is False and res_rd['reason'].startswith('claude_rundir_fd_live:pid=5004')
+    env.remove_fake_proc(5004)
+    assert tpath.exists()
+
+    # 5. Modified-before-unlink hold: changing file bytes after manifest capture refuses unlink.
+    file_specs, dirs = trim._collect_claude_files(str(tpath), str(run_dir), native_uuid=native)
+    _, _, disk_entries = trim._build_claude_original(
+        sid, {'generation': 1}, file_specs, con=env.con, settings=env.settings,
+    )
+    tpath.write_bytes(tpath.read_bytes() + b'{"extra":true}\n')
+    with pytest.raises(trim.PurgeHold, match='claude_member_changed'):
+        trim._unlink_claude_verified(disk_entries, dirs, require_dev_ino=True)
+    assert tpath.exists()
+
+    # 6. Two-purge CAS loser deletes ONLY its own staging archive and leaves winner's canonical archive intact.
+    winner_archives_before = sorted(Path(env.settings.originals_dir).rglob('*.tar.gz'))
+    assert len(winner_archives_before) == 1
+    with env.store.write('purge') as tx:
+        tx.execute(
+            "UPDATE purges SET state='deleting', archive_path=?, archive_sha256='abc', members_json='[]' "
+            'WHERE target=?',
+            (str(winner_archives_before[0]), sid),
+        )
+    # Call _execute_rowed_purge as a concurrent loser expecting 'pending'; stages under p-<nonce>, hits state_changed.
+    loser_kwargs = env.sweep_kwargs(exports=history.ExportIndex(env.settings))
+    loser_kwargs.pop('env', None)
+    with pytest.raises(trim.PurgeHold, match='state_changed:deleting'):
+        trim._execute_rowed_purge(
+            sid,
+            expected_states=('pending',),
+            automatic=False,
+            caller=env.caller_id,
+            **loser_kwargs,
+        )
+    winner_archives_after = sorted(Path(env.settings.originals_dir).rglob('*.tar.gz'))
+    assert winner_archives_after == winner_archives_before
+    assert not list(Path(env.settings.originals_dir).rglob('p-*'))
+
+    # 7. Carried Claude row (boot_id IS NULL, transcript_path IS NULL): reboot gate + History witness / --path.
+    env.set_cutover(BOOT_1)
+    carried_uuid = _uuid(103)
+    carried_sid = 'cc-' + carried_uuid
+    carried_tpath = _write_jsonl(slug_dir / f'{carried_uuid}.jsonl', _claude_records('Carried', 'Yes'))
+    env.insert_session(
+        carried_sid,
+        engine='claude',
+        transcript_path=None,
+        run_dir=None,
+        boot_id=None,
+        drained_generation=None,
+    )
+    env.close_via_x6(carried_sid)
+    # Same boot as cutover -> holds carried_requires_reboot.
+    same_boot = trim.purge_one(carried_sid, **env.sweep_kwargs())
+    assert same_boot['ok'] is False and same_boot['reason'] == 'carried_requires_reboot'
+
+    # Reboot -> without History capture or --path, holds transcript_path_not_recorded.
+    env.set_boot_id(BOOT_2)
+    no_path = trim.purge_one(carried_sid, **env.sweep_kwargs())
+    assert no_path['ok'] is False and no_path['reason'] == 'transcript_path_not_recorded'
+
+    # Explicit --path purges carried Claude row cleanly after reboot.
+    with_path = trim.purge_one(carried_sid, **env.sweep_kwargs(), paths=[str(carried_tpath)])
+    assert with_path['ok'] is True and with_path['outcome'] == 'purged'
+    assert not carried_tpath.exists()
+    assert f'carried_boot:{BOOT_1}->{BOOT_2}' in (env.room.purge(carried_sid)['data']['why'] or '')
+
+
+# ------------------------------------------------------------------ 2. OpenCode round-trip & in-use holds
+
+
+def _oc_info(sid: str, *, parent_id: str | None = None, updated: int = CREATED_MS + 1000, suspended=None) -> dict:
+    times = {'created': CREATED_MS, 'updated': updated}
+    if suspended is not None:
+        times['suspended'] = suspended
+    return {
+        'id': sid,
+        'parentID': parent_id,
+        'title': f'Session {sid}',
+        'location': {'directory': '/synthetic/opencode'},
+        'time': times,
+    }
+
+
+def _oc_messages(prefix: str = 'm', *, settled: bool = True) -> list[dict]:
+    assistant_time = {'created': CREATED_MS + 200}
+    if settled:
+        assistant_time['completed'] = CREATED_MS + 300
+    return [
+        {'id': f'{prefix}-1', 'type': 'user', 'text': 'OpenCode prompt', 'time': {'created': CREATED_MS + 100}},
+        {'id': f'{prefix}-2', 'type': 'assistant', 'text': 'OpenCode answer', 'time': assistant_time},
+    ]
+
+
+def test_opencode_c7_round_trip_with_child_local_http_server_delete_shrink_restore_repurge(env, tmp_path, monkeypatch):
+    srv = _LocalOpenCodeServer(tmp_path / 'opencode-store')
+    srv.start(monkeypatch)
+    try:
+        parent_id = 'ses_oc_parent'
+        child_id = 'ses_oc_parent_child'
+        p_info, p_msgs = _oc_info(parent_id), _oc_messages('p')
+        c_info, c_msgs = _oc_info(child_id, parent_id=parent_id), _oc_messages('c')
+        srv.put_session(p_info, p_msgs)
+        srv.put_session(c_info, c_msgs)
+
+        env.insert_session(parent_id, engine='opencode')
+        env.insert_session(child_id, engine='opencode')
+        env.close_via_x6(parent_id)
+        env.close_via_x6(child_id)
+
+        # Capture both into History archive so oc_history.verified matches live witness.
+        oc_sources = history.Sources(projects=env.claude_projects, opencode=oc_client, room=env.room)
+        cap = history.archive(env.con, history.Selection(), sources=oc_sources, room=env.room, settings=env.settings)
+        assert cap['failed'] == 0 and cap['archived'] == 2
+
+        bytes_before = _dir_bytes(srv.store_dir)
+        assert bytes_before > 0
+
+        # Step 3 plan -> notice passed -> Step 2 archives both and deletes leaves-first.
+        sw1 = trim.sweep_purges(**env.sweep_kwargs(sources=oc_sources, opencode=oc_client))
+        assert {p['target'] for p in sw1['planned']} == {parent_id, child_id}
+        env.mark_notice(sw1['notice_key'], 'passed')
+
+        sw2 = trim.sweep_purges(**env.sweep_kwargs(sources=oc_sources, opencode=oc_client))
+        assert any(p['target'] == parent_id for p in sw2['purged'])
+        assert srv.delete_log == [child_id, parent_id]  # leaves-first, root last!
+        assert _dir_bytes(srv.store_dir) == 0 and _dir_bytes(srv.store_dir) < bytes_before
+        assert env.room.purge(parent_id)['data']['state'] == 'purged'
+        assert env.room.purge(child_id)['data']['state'] == 'purged'
+
+        # Restore parents-first via real oc_client.oc_import_session over loopback HTTP.
+        restored = trim.restore_purged(
+            parent_id,
+            con=env.con,
+            settings=env.settings,
+            sources=oc_sources,
+            room=env.room,
+            store=env.store,
+            import_session=oc_client.oc_import_session,
+            env={'OPENCODE_SESSION_ID': env.caller_id},
+            require_caller=True,
+        )
+        assert srv.import_log == [parent_id, child_id]  # parents-first!
+        assert [c['outcome'] for c in restored['conversations']] == ['restored', 'restored']
+        assert sorted(restored['purges_restored']) == sorted([parent_id, child_id])
+        assert env.room.purge(parent_id)['data']['state'] == 'restored'
+        assert env.room.purge(child_id)['data']['state'] == 'restored'
+        assert srv.get_session_record(parent_id)['info'] == p_info
+        assert srv.get_session_record(child_id)['messages'] == c_msgs
+
+        # Explicit purge_one purges the restored tree again (leaves-first).
+        srv.delete_log.clear()
+        repurged = trim.purge_one(
+            parent_id,
+            **env.sweep_kwargs(sources=oc_sources, opencode=oc_client, env={'OPENCODE_SESSION_ID': env.caller_id}),
+            require_caller=True,
+        )
+        assert repurged['ok'] is True and repurged['outcome'] == 'purged'
+        assert srv.delete_log == [child_id, parent_id]
+        assert _dir_bytes(srv.store_dir) == 0
+        assert env.room.purge(parent_id)['data']['state'] == 'purged'
+        assert env.room.purge(child_id)['data']['state'] == 'purged'
+    finally:
+        srv.stop()
+
+
+def test_opencode_in_use_holds_and_last_read_recheck_withdraw(env, tmp_path, monkeypatch):
+    srv = _LocalOpenCodeServer(tmp_path / 'opencode-holds')
+    srv.start(monkeypatch)
+    try:
+        sid = 'ses_oc_hold'
+        info, msgs = _oc_info(sid), _oc_messages('h')
+        srv.put_session(info, msgs)
+        env.insert_session(sid, engine='opencode')
+        env.close_via_x6(sid)
+        oc_sources = history.Sources(projects=env.claude_projects, opencode=oc_client, room=env.room)
+        kwargs = env.sweep_kwargs(sources=oc_sources, opencode=oc_client)
+
+        # 1. Active session in /api/session/active
+        srv.active[sid] = {'state': 'busy'}
+        r1 = trim.purge_one(sid, **kwargs)
+        assert r1['ok'] is False and r1['reason'] == f'opencode_active:{sid}'
+        srv.active.clear()
+
+        # 2. Non-empty /api/session/:id/inbox
+        srv.inboxes[sid] = [{'id': 'inb-1'}]
+        r2 = trim.purge_one(sid, **kwargs)
+        assert r2['ok'] is False and r2['reason'] == f'opencode_inbox_nonempty:{sid}'
+        srv.inboxes.clear()
+
+        # 3. Active /api/experimental/job
+        srv.jobs[sid] = [{'id': 'job-1'}]
+        r3 = trim.purge_one(sid, **kwargs)
+        assert r3['ok'] is False and r3['reason'] == f'opencode_job_active:{sid}'
+        srv.jobs.clear()
+
+        # 4. time.suspended set
+        srv.put_session(_oc_info(sid, suspended=CREATED_MS + 5000), msgs)
+        r4 = trim.purge_one(sid, **kwargs)
+        assert r4['ok'] is False and r4['reason'] == f'opencode_suspended:{sid}'
+
+        # 5. Unsettled assistant message
+        srv.put_session(info, _oc_messages('h', settled=False))
+        r5 = trim.purge_one(sid, **kwargs)
+        assert r5['ok'] is False and r5['reason'] == f'opencode_unsettled_message:{sid}'
+
+        # 6. Last-read recheck after deleting tombstone: time.updated changes -> withdrawn, zero DELETE!
+        srv.put_session(info, msgs)
+        calls = {'n': 0}
+
+        def bump_on_second_active_read():
+            calls['n'] += 1
+            if calls['n'] == 2:
+                bumped = _oc_info(sid, updated=CREATED_MS + 99999)
+                srv._session_file(sid).write_text(json.dumps({'info': bumped, 'messages': msgs}), encoding='utf-8')
+
+        srv.on_before_recheck = bump_on_second_active_read
+        r6 = trim.purge_one(sid, **kwargs)
+        srv.on_before_recheck = None
+        assert r6['ok'] is False and r6['reason'] == f'opencode_updated_before_delete:{sid}'
+        assert srv.delete_log == []
+        assert env.room.purge(sid)['data']['state'] == 'withdrawn'
+        assert srv.get_session_record(sid) is not None
+    finally:
+        srv.stop()
+
+
+# ------------------------------------------------------------------ 3. Antigravity (Neon) purge-only round-trip
+
+
+def test_antigravity_c7_purge_only_round_trip_with_child_live_open_capture_and_restore_refusal(env):
+    c0 = _uuid(201)
+    c_child = _uuid(202)
+    c_owned = _uuid(203)
+    sid = 'agy-' + _uuid(211)
+    owned_sid = 'agy-' + _uuid(212)
+
+    files_c0 = env.create_neon_native(c0, records=_neon_records('Turn 1 open', 'Reply 1 open'))
+    files_child = env.create_neon_native(c_child, parent_cid=c0)
+    files_owned = env.create_neon_native(c_owned, parent_cid=c0)
+
+    run_dir = env.host_state / 'antigravity' / _uuid(211)
+    (run_dir / 'g000001').mkdir(parents=True, exist_ok=True)
+    (run_dir / 'g000001' / 'stdout.bin').write_bytes(b'wire-spool-' * 64)
+    run_scope = '/engine-room.slice/agy-211-g1.scope'
+    env.set_scope_populated(run_scope, 0)
+
+    env.insert_session(
+        sid,
+        engine='antigravity',
+        engine_session_id=c0,
+        transcript_path=str(files_c0['transcript']),
+        run_dir=str(run_dir),
+        run_scope=run_scope,
+        generation=1,
+        drained_generation=1,
+        boot_id=BOOT_1,
+        close_requested_at=None,
+    )
+    # Owned descendant session stays open -> its native conversation MUST be excluded from C0's closure!
+    env.insert_session(
+        owned_sid,
+        engine='antigravity',
+        engine_session_id=c_owned,
+        transcript_path=str(files_owned['transcript']),
+        close_requested_at=None,
+    )
+
+    # A. Live open capture while a separate SQLite exclusive transaction locks C0.db (zero F_OFD_SETLK on live capture!).
+    holder = sqlite3.connect(str(files_c0['db']), isolation_level=None)
+    holder.execute('BEGIN EXCLUSIVE')
+    try:
+        cap = history.archive(
+            env.con,
+            history.Selection(),
+            sources=history.Sources(projects=env.claude_projects, opencode=_EmptyOpenCode(), room=env.room),
+            room=env.room,
+            settings=env.settings,
+            engine_store=env.store,
+        )
+        assert cap['failed'] == 0
+        assert f'antigravity:{sid}' in cap['written']
+        hc1 = env.room.history_capture(sid)['data']
+        assert hc1['status'] == 'captured'
+        assert hc1['source_path'] == str(files_c0['transcript'])
+    finally:
+        holder.rollback()
+        holder.close()
+    # Ensure uncheckpointed -wal / -shm sidecars exist on disk to prove exact -wal -> -shm -> .db unlink order.
+    files_c0['wal'].write_bytes(b'wal-bytes-' * 64)
+    files_c0['shm'].write_bytes(b'shm-bytes-' * 64)
+
+    # B. Close sid via real X6 and append Turn 2 AFTER live capture (purge MUST re-hash & run final capture under F_OFD_SETLK).
+    env.close_via_x6(sid)
+    assert env.room.purge(sid)['data']['state'] == 'pending'
+    with files_c0['transcript'].open('ab') as fh:
+        fh.write((json.dumps({
+            'step_index': 3,
+            'type': 'USER_INPUT',
+            'source': 'USER_EXPLICIT',
+            'created_at': '2026-10-01T12:01:00Z',
+            'content': 'Turn 2 appended before purge',
+        }) + '\n').encode('utf-8'))
+
+    bytes_before = _dir_bytes(env.agy_root) + _dir_bytes(run_dir)
+    assert bytes_before > 0
+
+    # C. Step 3 plan -> notice passed -> Step 2 final capture under F_OFD_SETLK + ordered delete, ZERO .tar.gz.
+    sw1 = trim.sweep_purges(**env.sweep_kwargs())
+    assert [p['target'] for p in sw1['planned']] == [sid]
+    env.mark_notice(sw1['notice_key'], 'passed')
+
+    sw2 = trim.sweep_purges(**env.sweep_kwargs())
+    assert len(sw2['purged']) == 1 and sw2['purged'][0]['target'] == sid
+    prow = env.room.purge(sid)['data']
+    assert prow['state'] == 'purged'
+    assert prow['archive_path'] is None and prow['archive_sha256'] is None
+
+    # Verify exact unlink order recorded in members_json: run_dir -> brain -> annotations -> -wal -> -shm -> .db last.
+    members = json.loads(prow['members_json'])
+    idx_run = members.index(str(run_dir))
+    idx_brain_c0 = members.index(str(files_c0['brain']))
+    idx_ann_c0 = members.index(str(files_c0['ann']))
+    idx_wal_c0 = members.index(str(files_c0['wal']))
+    idx_shm_c0 = members.index(str(files_c0['shm']))
+    idx_db_c0 = members.index(str(files_c0['db']))
+    assert idx_run < idx_brain_c0 < idx_ann_c0 < idx_wal_c0 < idx_shm_c0 < idx_db_c0
+    assert str(files_child['db']) in members
+    assert str(files_owned['db']) not in members
+
+    # Verify C0, C_child, and run_dir are gone, C_owned is untouched, store is smaller, zero .tar.gz written.
+    assert not run_dir.exists()
+    for fset in (files_c0, files_child):
+        for path in (fset['brain'], fset['ann'], fset['wal'], fset['shm'], fset['db']):
+            assert not path.exists()
+    assert files_owned['db'].exists() and files_owned['brain'].exists()
+    assert _dir_bytes(env.agy_root) + _dir_bytes(run_dir) < bytes_before
+    originals_dir = Path(env.settings.originals_dir)
+    assert not originals_dir.exists() or not list(originals_dir.rglob('antigravity-*.tar.gz'))
+
+    # Reduced History contains BOTH Turn 1 and Turn 2 and matches history_captures!
+    stored_row, turns = history.stored_turns(env.con, f'antigravity:{sid}')
+    assert any('Turn 2 appended before purge' in t['text'] for t in turns)
+    hc2 = env.room.history_capture(sid)['data']
+    assert hc2['status'] == 'captured' and hc2['body_sha256'] == stored_row['body_sha256']
+    assert hc2['source_size'] > hc1['source_size']
+
+    # D. Post-C7 restore refuses antigravity_not_archived.
+    refused = trim.restore_purged(
+        sid,
+        con=env.con,
+        settings=env.settings,
+        room=env.room,
+        store=env.store,
+        env={'OPENCODE_SESSION_ID': env.caller_id},
+        require_caller=True,
+    )
+    assert refused['conversations'][0]['outcome'] == 'refused'
+    assert refused['conversations'][0]['code'] == 'antigravity_not_archived'
+
+    # Contrast: existing pre-cutover antigravity-agy-*.tar.gz (no F2 purge row) stays restorable files-only!
+    pre_host_uuid = _uuid(219)
+    pre_sid = 'agy-' + pre_host_uuid
+    pre_native = _uuid(220)
+    pre_key = 'antigravity:' + pre_sid
+    env.insert_session(pre_sid, engine='antigravity', close_requested_at=150.0, boot_id=None, drained_generation=None)
+    pre_archive = Path(env.settings.originals_dir) / '2026-10' / f'antigravity-{pre_sid}.tar.gz'
+    pre_archive.parent.mkdir(parents=True, exist_ok=True)
+    meta_bytes = json.dumps({
+        'execution_id': pre_sid, 'host_uuid': pre_host_uuid, 'native_session_id': pre_native, 'cwd': '/pre',
+    }).encode('utf-8')
+    brain_bytes = b'pre-cutover-note'
+    pre_files = {'agy-meta.json': meta_bytes, f'native/brain/{pre_native}/note.txt': brain_bytes}
+    pre_manifest = {
+        'format': 'session-history-original', 'format_version': 2, 'backend': 'antigravity',
+        'id': pre_sid, 'key': pre_key, 'witnesses': {pre_key: {'kind': 'pre-cutover'}},
+        'files': [{'name': n, 'bytes': len(d), 'sha256': hashlib.sha256(d).hexdigest()} for n, d in pre_files.items()],
+    }
+    with tarfile.open(pre_archive, 'w:gz') as tf:
+        for name, data in [('manifest.json', json.dumps(pre_manifest).encode('utf-8')), *pre_files.items()]:
+            ti = tarfile.TarInfo(name)
+            ti.size = len(data)
+            tf.addfile(ti, io.BytesIO(data))
+    env.con.execute(
+        'INSERT INTO sessions (key,unit_key,backend,id,native_uuid,kind,created_at,models_json,levels_json,'
+        'turns,turn_facts_json,source_json,raw_bytes,witness,body_sha256,body_bytes,archived_at,pruned_at,archive_version) '
+        "VALUES (?,?, 'antigravity', ?, ?, 'session', ?, '[]', '[]', 0, '{}', '{}', 0, '{}', '', 0, 1, 500, 5)",
+        (pre_key, 'session:' + pre_key, pre_sid, pre_host_uuid, CREATED_MS),
+    )
+    env.con.commit()
+    pre_res = trim.restore_purged(
+        pre_key,
+        con=env.con,
+        settings=env.settings,
+        room=env.room,
+        antigravity_root=env.agy_root,
+    )
+    assert pre_res['conversations'][0]['outcome'] == 'restored'
+    assert pre_res['conversations'][0]['resumability'] == 'readable, not resumable'
+    assert (env.agy_root / 'brain' / pre_native / 'note.txt').read_bytes() == brain_bytes
+
+
+# ------------------------------------------------------------------ 4. Antigravity honest holds & explicit overrides
+
+
+def test_antigravity_honest_holds_explicit_transcript_path_no_transcript_and_null_esid(env):
+    # Case A: NULL transcript_path with valid C0 -> sweep holds honestly; explicit --transcript-path captures & purges.
+    c1 = _uuid(301)
+    s1 = 'agy-' + _uuid(311)
+    f1 = env.create_neon_native(c1)
+    rd1 = env.host_state / 'antigravity' / _uuid(311)
+    rd1.mkdir(parents=True)
+    scope1 = '/engine-room.slice/agy-311-g1.scope'
+    env.set_scope_populated(scope1, 0)
+    env.insert_session(s1, engine='antigravity', engine_session_id=c1, transcript_path=None,
+                       run_dir=str(rd1), run_scope=scope1)
+    env.close_via_x6(s1)
+
+    sw_p = trim.sweep_purges(**env.sweep_kwargs())
+    env.mark_notice(sw_p['notice_key'], 'passed')
+    sw_hold = trim.sweep_purges(**env.sweep_kwargs())
+    assert any(w['target'] == s1 and w['why'] == 'transcript_path_not_recorded' for w in sw_hold['withdrawn'])
+    assert f1['db'].exists() and rd1.exists()
+
+    exp_cap = trim.purge_one(s1, **env.sweep_kwargs(), transcript_path=str(f1['transcript']))
+    assert exp_cap['ok'] is True and exp_cap['outcome'] == 'purged'
+    assert env.room.history_capture(s1)['data']['status'] == 'captured'
+    assert not f1['db'].exists() and not rd1.exists()
+
+    # Case B: NULL transcript_path with --no-transcript -> operator_waived when zero siblings have a path.
+    c2 = _uuid(302)
+    s2 = 'agy-' + _uuid(312)
+    f2 = env.create_neon_native(c2)
+    rd2 = env.host_state / 'antigravity' / _uuid(312)
+    rd2.mkdir(parents=True)
+    scope2 = '/engine-room.slice/agy-312-g1.scope'
+    env.set_scope_populated(scope2, 0)
+    env.insert_session(s2, engine='antigravity', engine_session_id=c2, transcript_path=None,
+                       run_dir=str(rd2), run_scope=scope2)
+    env.close_via_x6(s2)
+
+    exp_waive = trim.purge_one(s2, **env.sweep_kwargs(), no_transcript=True)
+    assert exp_waive['ok'] is True and exp_waive['outcome'] == 'purged'
+    hc_waive = env.room.history_capture(s2)['data']
+    assert hc_waive['status'] == 'operator_waived'
+    assert all(hc_waive[col] is None for col in ('source_path', 'source_sha256', 'source_size', 'archive_key', 'body_sha256'))
+    assert not f2['db'].exists() and not rd2.exists()
+
+    # Case C: --no-transcript REFUSED sibling_has_transcript_path when a sibling in owners(C) carries transcript_path.
+    c3 = _uuid(303)
+    s3_a = 'agy-' + _uuid(313)
+    s3_b = 'agy-' + _uuid(314)
+    f3 = env.create_neon_native(c3)
+    scope3 = '/engine-room.slice/agy-313-g1.scope'
+    env.set_scope_populated(scope3, 0)
+    env.insert_session(s3_a, engine='antigravity', engine_session_id=c3, transcript_path=None, run_scope=scope3)
+    env.insert_session(s3_b, engine='antigravity', engine_session_id=c3, transcript_path=str(f3['transcript']), run_scope=scope3)
+    env.close_via_x6(s3_a)
+    env.close_via_x6(s3_b)
+    refused_waive = trim.purge_one(s3_a, **env.sweep_kwargs(), no_transcript=True)
+    assert refused_waive['ok'] is False and refused_waive['reason'] == 'sibling_has_transcript_path'
+    assert env.room.history_capture(s3_a)['ok'] is False
+    assert f3['db'].exists()
+
+    # Case D: NULL engine_session_id -> automatic sweep holds engine_session_id_not_recorded;
+    # explicit --no-transcript deletes ONLY run_dir; two NULL engine_session_id rows are NEVER grouped.
+    s4_a = 'agy-' + _uuid(315)
+    s4_b = 'agy-' + _uuid(316)
+    rd4_a = env.host_state / 'antigravity' / _uuid(315)
+    rd4_a.mkdir(parents=True)
+    (rd4_a / 'spool.bin').write_bytes(b'data')
+    scope4 = '/engine-room.slice/agy-315-g1.scope'
+    env.set_scope_populated(scope4, 0)
+    env.insert_session(s4_a, engine='antigravity', engine_session_id=None, transcript_path=None,
+                       run_dir=str(rd4_a), run_scope=scope4)
+    # s4_b stays OPEN with NULL engine_session_id -> proves NULL rows are never grouped as siblings!
+    env.insert_session(s4_b, engine='antigravity', engine_session_id=None, transcript_path=None, close_requested_at=None)
+    env.close_via_x6(s4_a)
+
+    sw_null = trim.sweep_purges(**env.sweep_kwargs())
+    assert (s4_a, 'engine_session_id_not_recorded') in sw_null['held']
+    assert rd4_a.exists()
+
+    exp_null = trim.purge_one(s4_a, **env.sweep_kwargs(), no_transcript=True)
+    assert exp_null['ok'] is True and exp_null['outcome'] == 'purged'
+    assert not rd4_a.exists()
+    assert env.room.purge(s4_a)['data']['why'] == 'run_dir_only'
+
+
+# ------------------------------------------------------------------ 5. Real F_OFD_SETLK conflict, scope populated, failed capture
+
+
+def test_antigravity_real_ofd_lock_conflict_scope_populated_and_failed_capture_hold(env):
+    c0 = _uuid(401)
+    sid = 'agy-' + _uuid(411)
+    files = env.create_neon_native(c0)
+    rd = env.host_state / 'antigravity' / _uuid(411)
+    rd.mkdir(parents=True)
+    (rd / 'stdout.bin').write_bytes(b'wire')
+    scope = '/engine-room.slice/agy-411-g1.scope'
+    env.set_scope_populated(scope, 0)
+
+    env.insert_session(sid, engine='antigravity', engine_session_id=c0,
+                       transcript_path=str(files['transcript']), run_dir=str(rd), run_scope=scope)
+    env.close_via_x6(sid)
+
+    # 1. Real subprocess holding a SQLite EXCLUSIVE lock on C0.db -> F_OFD_SETLK conflicts & F_OFD_GETLK names PID!
+    holder_script = (
+        'import os, sqlite3, sys\n'
+        'con = sqlite3.connect(sys.argv[1], isolation_level=None)\n'
+        'con.execute("BEGIN EXCLUSIVE")\n'
+        'sys.stdout.write(f"{os.getpid()}\\n")\n'
+        'sys.stdout.flush()\n'
+        'sys.stdin.read()\n'
+        'con.rollback()\n'
+        'con.close()\n'
+    )
+    proc = subprocess.Popen(
+        [sys.executable, '-c', holder_script, str(files['db'])],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        holder_pid = int(proc.stdout.readline().strip())
+        assert holder_pid == proc.pid
+        locked_res = trim.purge_one(sid, **env.sweep_kwargs())
+        assert locked_res['ok'] is False
+        assert locked_res['reason'] == f'sqlite_lock_held:{c0}.db:pid={holder_pid}'
+        assert files['db'].exists() and rd.exists()
+    finally:
+        proc.stdin.close()
+        proc.wait(timeout=10)
+
+    # 2. Populated run_scope (cgroup.events populated 1) holds on same boot.
+    env.set_scope_populated(scope, 1)
+    pop_res = trim.purge_one(sid, **env.sweep_kwargs())
+    assert pop_res['ok'] is False and pop_res['reason'] == 'run_scope_populated'
+    assert files['db'].exists() and rd.exists()
+    env.set_scope_populated(scope, 0)
+
+    # 3. Failed Neon capture (corrupt JSONL) withdraws capture_decode_failed, writes NO history_captures, deletes nothing!
+    files['transcript'].write_bytes(b'{"broken json\n')
+    sw1 = trim.sweep_purges(**env.sweep_kwargs())
+    env.mark_notice(sw1['notice_key'], 'passed')
+    sw2 = trim.sweep_purges(**env.sweep_kwargs())
+    assert any(w['target'] == sid and w['why'] == 'capture_decode_failed' for w in sw2['withdrawn'])
+    assert env.room.purge(sid)['data']['state'] == 'withdrawn'
+    assert env.room.history_capture(sid)['ok'] is False
+    assert files['db'].exists() and rd.exists()
+
+
+# ------------------------------------------------------------------ 6. Notice returned, W_this_run, purge_uses, sibling cohort
+
+
+def test_notice_returned_sticky_replan_w_this_run_purge_uses_and_sibling_cohort(env):
+    # A. plan_returned is sticky across sweeps until explicit --replan; re-plan increments plan_count & changes key.
+    c_ret = _uuid(501)
+    s_ret = 'agy-' + _uuid(511)
+    f_ret = env.create_neon_native(c_ret)
+    scope_ret = '/engine-room.slice/agy-511-g1.scope'
+    env.set_scope_populated(scope_ret, 0)
+    env.insert_session(s_ret, engine='antigravity', engine_session_id=c_ret,
+                       transcript_path=str(f_ret['transcript']), run_scope=scope_ret)
+    env.close_via_x6(s_ret)
+
+    sw1 = trim.sweep_purges(**env.sweep_kwargs())
+    k1 = sw1['notice_key']
+    assert k1 == trim._plan_notice_key([(s_ret, 0)])
+    env.mark_notice(k1, 'returned', returned_why='dropped')
+
+    sw2 = trim.sweep_purges(**env.sweep_kwargs())
+    assert sw2['plan_returned'] == [{'target': s_ret, 'why': 'plan_notice_returned:dropped'}]
+    assert env.room.purge(s_ret)['data']['state'] == 'plan_returned'
+    assert sw2['planned'] == []  # NOT re-planned!
+
+    # Next sweep ALSO skips sticky plan_returned.
+    sw3 = trim.sweep_purges(**env.sweep_kwargs())
+    assert sw3['planned'] == []
+    assert env.room.purge(s_ret)['data']['state'] == 'plan_returned'
+
+    # Explicit --replan resets plan_returned -> pending; subsequent sweep re-plans with plan_count=2 and new key!
+    rep = trim.replan_purge(
+        s_ret,
+        room=env.room,
+        store=env.store,
+        env={'OPENCODE_SESSION_ID': env.caller_id},
+        require_caller=True,
+    )
+    assert rep['ok'] is True and rep['state'] == 'pending'
+    sw4 = trim.sweep_purges(**env.sweep_kwargs())
+    k2 = sw4['notice_key']
+    assert k2 != k1 and k2 == trim._plan_notice_key([(s_ret, 1)])
+    assert env.room.purge(s_ret)['data']['plan_count'] == 2
+
+    # B. W_this_run: Step-2 withdrawal excludes target from Step-3 re-plan in the SAME run!
+    env.mark_notice(k2, 'passed')
+    env.set_scope_populated(scope_ret, 1)  # causes Step 2 withdrawal
+    sw5 = trim.sweep_purges(**env.sweep_kwargs())
+    assert any(w['target'] == s_ret and w['why'] == 'run_scope_populated' for w in sw5['withdrawn'])
+    assert sw5['planned'] == []  # excluded by W_this_run in the SAME run!
+    assert env.room.purge(s_ret)['data']['state'] == 'withdrawn'
+    assert env.room.purge(s_ret)['data']['plan_count'] == 2
+
+    # Next sweep (after scope empties) re-plans it with plan_count=3 and new key.
+    env.set_scope_populated(scope_ret, 0)
+    sw6 = trim.sweep_purges(**env.sweep_kwargs())
+    assert [p['target'] for p in sw6['planned']] == [s_ret]
+    assert env.room.purge(s_ret)['data']['plan_count'] == 3
+    env.mark_notice(sw6['notice_key'], 'passed')
+    sw7 = trim.sweep_purges(**env.sweep_kwargs())
+    assert [p['target'] for p in sw7['purged']] == [s_ret]
+
+    # C. purge_uses live hold + boot-only reconciliation (ZERO after-the-fact drained_generation reconciliation!).
+    from engine.purge.fillers import on_purge_fence, reconcile_purge_uses_for_boot
+
+    c_use = _uuid(502)
+    s_use = 'agy-' + _uuid(512)
+    s_forker = 'agy-' + _uuid(513)
+    f_use = env.create_neon_native(c_use)
+    scope_use = '/engine-room.slice/agy-512-g1.scope'
+    env.set_scope_populated(scope_use, 0)
+    env.insert_session(s_use, engine='antigravity', engine_session_id=c_use,
+                       transcript_path=str(f_use['transcript']), run_scope=scope_use)
+    # Forker session already has drained_generation == generation, yet its purge_uses row stays active on same boot!
+    env.insert_session(s_forker, engine='antigravity', generation=1, drained_generation=1, boot_id=BOOT_1)
+    env.close_via_x6(s_use)
+    with env.store.write('purge') as tx:
+        on_purge_fence(
+            tx,
+            phase='start',
+            session=s_forker,
+            engine='antigravity',
+            source=c_use,
+            generation=1,
+            now='2026-10-01T12:00:00Z',
+        )
+    # Same-boot reconcile_purge_uses_for_boot must NOT end same-boot active row even though forker is drained!
+    with env.store.write('purge') as tx:
+        ended_same = reconcile_purge_uses_for_boot(tx, current_boot_id=BOOT_1, now='2026-10-01T12:05:00Z')
+    assert ended_same == 0
+    sw_use_held = trim.sweep_purges(**env.sweep_kwargs())
+    assert sw_use_held['planned'] == []
+    assert (s_use, f'active_purge_use:{s_forker}:1') in sw_use_held['held']
+
+    # Boot change reconciles ONLY boot_id mismatch -> ended_why='reboot', unblocking purge!
+    env.set_boot_id(BOOT_2)
+    res_after_boot = trim.purge_one(s_use, **env.sweep_kwargs())
+    assert res_after_boot['ok'] is True and res_after_boot['outcome'] == 'purged'
+    with env.store.read_snapshot() as snap:
+        u_row = snap.read('SELECT state, ended_why FROM purge_uses WHERE use_id=?', (f'{s_forker}:1',))[0]
+        assert u_row['state'] == 'ended' and u_row['ended_why'] == 'reboot'
+    env.set_boot_id(BOOT_1)
+
+    # D. Fact-7 shared-native sibling cohort: undrained sibling holds; conflicting transcript_paths hold;
+    #    once S1 purges C_sib, S2 deletes ONLY S2.run_dir with why='native_already_purged_by:<S1>'.
+    c_sib = _uuid(503)
+    s_sib1 = 'agy-' + _uuid(514)
+    s_sib2 = 'agy-' + _uuid(515)
+    f_sib = env.create_neon_native(c_sib)
+    rd_sib1 = env.host_state / 'antigravity' / _uuid(514)
+    rd_sib2 = env.host_state / 'antigravity' / _uuid(515)
+    rd_sib1.mkdir(parents=True)
+    rd_sib2.mkdir(parents=True)
+    scope_s1 = '/engine-room.slice/agy-514-g1.scope'
+    scope_s2 = '/engine-room.slice/agy-515-g1.scope'
+    env.set_scope_populated(scope_s1, 0)
+    env.set_scope_populated(scope_s2, 0)
+
+    env.insert_session(s_sib1, engine='antigravity', engine_session_id=c_sib,
+                       transcript_path=str(f_sib['transcript']), run_dir=str(rd_sib1), run_scope=scope_s1,
+                       generation=1, drained_generation=1)
+    # s_sib2 starts with undrained generation (drained_generation=0 < 1) -> holds s_sib1!
+    env.insert_session(s_sib2, engine='antigravity', engine_session_id=c_sib,
+                       transcript_path=str(f_sib['transcript']), run_dir=str(rd_sib2), run_scope=scope_s2,
+                       generation=1, drained_generation=0)
+    env.close_via_x6(s_sib1)
+    env.close_via_x6(s_sib2)
+
+    hold_undrained = trim.purge_one(s_sib1, **env.sweep_kwargs())
+    assert hold_undrained['ok'] is False and hold_undrained['reason'] == f'sibling_drain_not_observed:{s_sib2}'
+
+    # Mark s_sib2 drained, then set mismatched transcript_path -> holds sibling_transcript_path_mismatch!
+    with env.store.write('state') as tx:
+        tx.execute("UPDATE sessions SET drained_generation=1, transcript_path='/other/path.jsonl' WHERE id=?", (s_sib2,))
+    hold_mismatch = trim.purge_one(s_sib1, **env.sweep_kwargs())
+    assert hold_mismatch['ok'] is False and hold_mismatch['reason'] == 'sibling_transcript_path_mismatch'
+
+    # Align transcript_path -> s_sib1 purges native + rd_sib1; s_sib2 purges ONLY rd_sib2!
+    with env.store.write('state') as tx:
+        tx.execute('UPDATE sessions SET transcript_path=? WHERE id=?', (str(f_sib['transcript']), s_sib2))
+    ok_s1 = trim.purge_one(s_sib1, **env.sweep_kwargs())
+    assert ok_s1['ok'] is True and not f_sib['db'].exists() and not rd_sib1.exists() and rd_sib2.exists()
+    ok_s2 = trim.purge_one(s_sib2, **env.sweep_kwargs())
+    assert ok_s2['ok'] is True and not rd_sib2.exists()
+    assert env.room.purge(s_sib2)['data']['why'] == f'native_already_purged_by:{s_sib1}'
+
+
+# ------------------------------------------------------------------ 7. Carried Neon T2 re-capture after boot change
+
+
+def test_carried_neon_t2_recapture_and_t1_unchanged_after_boot_change(env):
+    env.set_cutover(BOOT_1)
+
+    def seed_pre_c7_archive(sid: str, tpath: Path) -> None:
+        raw = tpath.read_bytes()
+        t1_turns = [{'seq': 0, 'role': 'user', 'ts': CREATED_MS, 'text': 'T1 pre-C7 prompt', 'id': 'step-1'}]
+        body = history.compact(t1_turns).encode('utf-8')
+        body_sha = hashlib.sha256(body).hexdigest()
+        import zlib
+        witness = json.dumps({
+            'kind': 'antigravity-native',
+            'execution': sid,
+            'files': [{
+                'path': str(tpath),
+                'file_identity': [tpath.stat().st_ino, tpath.stat().st_dev],
+                'offset': len(raw),
+                'prefix_sha256': hashlib.sha256(raw).hexdigest(),
+            }],
+            'automation': {},
+        }, sort_keys=True)
+        akey = 'antigravity:' + sid
+        env.con.execute(
+            'INSERT INTO sessions (key,unit_key,backend,id,native_uuid,kind,created_at,models_json,levels_json,'
+            'turns,turn_facts_json,source_json,raw_bytes,witness,body_sha256,body_bytes,archived_at,archive_version) '
+            "VALUES (?,?, 'antigravity', ?, ?, 'session', ?, '[]', '[]', 1, '{}', '{}', ?, ?, ?, ?, 10, 5)",
+            (
+                akey, 'session:' + akey, sid, sid.removeprefix('agy-'), CREATED_MS,
+                len(raw), witness, body_sha, len(zlib.compress(body)),
+            ),
+        )
+        env.con.execute(
+            "INSERT INTO bodies (key, codec, body) VALUES (?, 'zlib-json', ?)",
+            (akey, zlib.compress(body)),
+        )
+        env.con.commit()
+
+    # Row 1: T2 turn appended after T1 -> holds on cutover boot, re-captures T1+T2 & purges after reboot!
+    c_t2 = _uuid(601)
+    s_t2 = 'agy-' + _uuid(611)
+    f_t2 = env.create_neon_native(c_t2, records=_neon_records('T1 pre-C7 prompt', 'T1 reply'))
+    seed_pre_c7_archive(s_t2, f_t2['transcript'])
+    # Append T2 turn on disk AFTER T1 capture!
+    with f_t2['transcript'].open('ab') as fh:
+        fh.write((json.dumps({
+            'step_index': 3,
+            'type': 'USER_INPUT',
+            'source': 'USER_EXPLICIT',
+            'created_at': '2026-10-01T12:10:00Z',
+            'content': 'T2 turn appended before close',
+        }) + '\n').encode('utf-8'))
+
+    rd_t2 = env.host_state / 'antigravity' / _uuid(611)
+    rd_t2.mkdir(parents=True)
+    env.insert_session(s_t2, engine='antigravity', engine_session_id=c_t2, transcript_path=None,
+                       run_dir=str(rd_t2), run_scope=None, boot_id=None, drained_generation=None)
+    env.close_via_x6(s_t2)
+
+    # Same boot as cutover -> holds carried_requires_reboot!
+    same_boot = trim.purge_one(s_t2, **env.sweep_kwargs())
+    assert same_boot['ok'] is False and same_boot['reason'] == 'carried_requires_reboot'
+    assert f_t2['db'].exists()
+
+    # Boot changes -> re-captures T2 turns under F_OFD_SETLK and purges cleanly!
+    env.set_boot_id(BOOT_2)
+    purged_t2 = trim.purge_one(s_t2, **env.sweep_kwargs())
+    assert purged_t2['ok'] is True and purged_t2['outcome'] == 'purged'
+    assert not f_t2['db'].exists() and not rd_t2.exists()
+    assert f'carried_boot:{BOOT_1}->{BOOT_2}' in (env.room.purge(s_t2)['data']['why'] or '')
+    _, turns_after = history.stored_turns(env.con, f'antigravity:{s_t2}')
+    assert any('T2 turn appended before close' in t['text'] for t in turns_after)
+    assert env.room.history_capture(s_t2)['data']['status'] == 'captured'
+
+    # Row 2: Unchanged T1 file -> commits history_captures directly and purges cleanly after reboot.
+    c_t1 = _uuid(602)
+    s_t1 = 'agy-' + _uuid(612)
+    f_t1 = env.create_neon_native(c_t1, records=_neon_records('T1 unchanged', 'T1 reply'))
+    seed_pre_c7_archive(s_t1, f_t1['transcript'])
+    env.insert_session(s_t1, engine='antigravity', engine_session_id=c_t1, transcript_path=None,
+                       run_dir=None, run_scope=None, boot_id=None, drained_generation=None)
+    env.close_via_x6(s_t1)
+    purged_t1 = trim.purge_one(s_t1, **env.sweep_kwargs())
+    assert purged_t1['ok'] is True and not f_t1['db'].exists()
+    assert env.room.history_capture(s_t1)['data']['status'] == 'captured'
+
+    # Row 3: Carried row with NO pre-C7 files[0] witness -> holds reduced_history_source_not_recorded.
+    c_now = _uuid(603)
+    s_now = 'agy-' + _uuid(613)
+    f_now = env.create_neon_native(c_now)
+    env.insert_session(s_now, engine='antigravity', engine_session_id=c_now, transcript_path=None,
+                       run_dir=None, run_scope=None, boot_id=None, drained_generation=None)
+    env.close_via_x6(s_now)
+    held_now = trim.purge_one(s_now, **env.sweep_kwargs())
+    assert held_now['ok'] is False and held_now['reason'] == 'reduced_history_source_not_recorded'
+    assert f_now['db'].exists()
+
+
+# ------------------------------------------------------------------ 8. Foreign plain delete (§3.9.5)
+
+
+def test_foreign_plain_delete_claude_antigravity_opencode_refusals_and_list(env, tmp_path, monkeypatch):
+    # Setup foreign Claude, foreign Antigravity, owned Antigravity + owned descendant, and foreign OpenCode.
+    f_claude_uuid = _uuid(701)
+    f_claude_target = f'foreign:claude:{f_claude_uuid}'
+    f_claude_jsonl = _write_jsonl(env.claude_projects / 'orphan' / f'{f_claude_uuid}.jsonl', _claude_records())
+    f_claude_sib = env.claude_projects / 'orphan' / f_claude_uuid / 'subagents' / 'agent-x.jsonl'
+    _write_jsonl(f_claude_sib, _claude_records())
+
+    f_agy_cid = _uuid(702)
+    f_agy_target = f'foreign:antigravity:{f_agy_cid}'
+    f_agy_files = env.create_neon_native(f_agy_cid)
+
+    owned_agy_cid = _uuid(703)
+    owned_agy_sid = 'agy-' + _uuid(713)
+    owned_desc_cid = _uuid(704)
+    env.create_neon_native(owned_agy_cid)
+    env.create_neon_native(owned_desc_cid, parent_cid=owned_agy_cid)
+    env.insert_session(owned_agy_sid, engine='antigravity', engine_session_id=owned_agy_cid)
+
+    marked_agy_cid = _uuid(705)
+    marked_agy_target = f'foreign:antigravity:{marked_agy_cid}'
+    env.create_neon_native(marked_agy_cid)
+    with env.store.write('mark') as tx:
+        tx.execute(
+            "INSERT INTO mark_marks (kind, subject, value, set_at) "
+            "VALUES ('keep', ?, '1', 100.0)",
+            (f'session:{marked_agy_target}',),
+        )
+
+    srv = _LocalOpenCodeServer(tmp_path / 'opencode-foreign')
+    srv.start(monkeypatch)
+    try:
+        f_oc_id = 'ses_foreign_oc_1'
+        f_oc_target = f'foreign:opencode:{f_oc_id}'
+        srv.put_session(_oc_info(f_oc_id), _oc_messages('foc'))
+        oc_sources = history.Sources(projects=env.claude_projects, opencode=oc_client, room=env.room)
+
+        # 1. --foreign --list is pure read-only and writes ZERO rows to purges.
+        listed_c = trim.list_foreign('claude', sources=oc_sources, room=env.room)
+        assert [i['target'] for i in listed_c['items']] == [f_claude_target]
+        listed_a = trim.list_foreign('antigravity', room=env.room, antigravity_root=env.agy_root)
+        assert f_agy_target in {i['target'] for i in listed_a['items']}
+        assert f'foreign:antigravity:{owned_agy_cid}' not in {i['target'] for i in listed_a['items']}
+        listed_o = trim.list_foreign('opencode', room=env.room, opencode=oc_client)
+        assert [i['target'] for i in listed_o['items']] == [f_oc_target]
+        assert env.room.purges_active()['items'] == []
+
+        # 2. Refusals: owned, descendant of owned, marked.
+        assert trim.purge_one(f'foreign:antigravity:{owned_agy_cid}', **env.sweep_kwargs())['reason'] == f'target_is_owned:{owned_agy_cid}'
+        assert trim.purge_one(f'foreign:antigravity:{owned_desc_cid}', **env.sweep_kwargs())['reason'] == f'target_is_descendant_of_owned:{owned_desc_cid}'
+        assert trim.purge_one(marked_agy_target, **env.sweep_kwargs())['reason'].startswith('marked:keep:')
+
+        # 3. Foreign Claude plain delete: direct unlink, zero .tar.gz, zero quarantine, archive_path=NULL.
+        res_fc = trim.purge_one(f_claude_target, **env.sweep_kwargs(), paths=[str(f_claude_jsonl)])
+        assert res_fc['ok'] is True and res_fc['outcome'] == 'purged'
+        assert not f_claude_jsonl.exists() and not (env.claude_projects / 'orphan' / f_claude_uuid).exists()
+        fc_row = env.room.purge(f_claude_target)['data']
+        assert fc_row['state'] == 'purged' and fc_row['archive_path'] is None and fc_row['archive_sha256'] is None
+        originals_dir = Path(env.settings.originals_dir)
+        assert not originals_dir.exists() or not list(originals_dir.rglob(f'*{f_claude_uuid}*'))
+
+        # 4. Foreign Antigravity plain delete (with optional --transcript-path capture): zero .tar.gz, hidden from list afterwards.
+        res_fa = trim.purge_one(
+            f_agy_target,
+            **env.sweep_kwargs(),
+            transcript_path=str(f_agy_files['transcript']),
+        )
+        assert res_fa['ok'] is True and res_fa['outcome'] == 'purged'
+        assert not f_agy_files['db'].exists() and not f_agy_files['brain'].exists()
+        fa_row = env.room.purge(f_agy_target)['data']
+        assert fa_row['state'] == 'purged' and fa_row['archive_path'] is None
+        assert env.room.history_capture(f_agy_target)['data']['status'] == 'captured'
+        # Index still has row in conversation_summaries.db, yet list_foreign hides already-purged absent Neon entry!
+        listed_a_after = trim.list_foreign('antigravity', room=env.room, antigravity_root=env.agy_root)
+        assert f_agy_target not in {i['target'] for i in listed_a_after['items']}
+
+        # 5. Foreign OpenCode live API archive + delete.
+        res_fo = trim.purge_one(f_oc_target, **env.sweep_kwargs(sources=oc_sources, opencode=oc_client))
+        assert res_fo['ok'] is True and res_fo['outcome'] == 'purged'
+        assert srv.get_session_record(f_oc_id) is None
+        fo_row = env.room.purge(f_oc_target)['data']
+        assert fo_row['state'] == 'purged' and fo_row['archive_path'] and Path(fo_row['archive_path']).is_file()
+    finally:
+        srv.stop()
+
+
+# ------------------------------------------------------------------ 9. Crash recovery in 'deleting' (§3.9.6)
+
+
+def test_crash_recovery_in_deleting_claude_antigravity_and_opencode(env, tmp_path, monkeypatch):
+    # A. Claude row left in 'deleting' with one member already absent and transcript + run_dir still present.
+    c_uuid = _uuid(801)
+    c_sid = 'cc-' + c_uuid
+    c_tpath = _write_jsonl(env.claude_projects / 'crash' / f'{c_uuid}.jsonl', _claude_records())
+    c_sub = _write_jsonl(env.claude_projects / 'crash' / c_uuid / 'subagents' / 'agent-s1.jsonl', _claude_records())
+    c_rd = env.host_state / c_uuid
+    (c_rd / 'g000001').mkdir(parents=True)
+    (c_rd / 'g000001' / 'prompt.md').write_text('crash prompt', encoding='utf-8')
+    env.insert_session(c_sid, engine='claude', transcript_path=str(c_tpath), run_dir=str(c_rd))
+    env.close_via_x6(c_sid)
+
+    specs, dirs = trim._collect_claude_files(str(c_tpath), str(c_rd), native_uuid=c_uuid)
+    apath, asha, disk_entries = trim._build_claude_original(
+        c_sid, {'generation': 1}, specs, con=env.con, settings=env.settings,
+    )
+    members_c = [e['path'] for e in disk_entries] + list(dirs)
+    # Simulate crash halfway through unlink: subagent file already gone, main transcript & run_dir remain!
+    c_sub.unlink()
+    with env.store.write('purge') as tx:
+        tx.execute(
+            "UPDATE purges SET state='deleting', archive_path=?, archive_sha256=?, members_json=?, "
+            "started_at='2026-10-01T12:00:00Z', started_by='job:oc-history-sweep' WHERE target=?",
+            (str(apath), asha, trim._canonical_json(members_c), c_sid),
+        )
+
+    # B. Antigravity purge-only row left in 'deleting' with run_dir & brain already gone, .db/.wal/.shm/.pbtxt remaining.
+    a_cid = _uuid(802)
+    a_sid = 'agy-' + _uuid(812)
+    a_files = env.create_neon_native(a_cid)
+    a_rd = env.host_state / 'antigravity' / _uuid(812)
+    a_rd.mkdir(parents=True)
+    a_scope = '/engine-room.slice/agy-812-g1.scope'
+    env.set_scope_populated(a_scope, 0)
+    env.insert_session(a_sid, engine='antigravity', engine_session_id=a_cid,
+                       transcript_path=str(a_files['transcript']), run_dir=str(a_rd), run_scope=a_scope)
+    env.close_via_x6(a_sid)
+    history.capture_neon(a_sid, source_path=a_files['transcript'], engine_session_id=a_cid,
+                         con=env.con, settings=env.settings, room=env.room, store=env.store)
+    _, a_members = trim._neon_closure_members([a_cid], antigravity_root=env.agy_root, run_dir=str(a_rd))
+    # Simulate crash after unlinking run_dir and brain, leaving ann, wal, shm, db!
+    trim._safe_unlink_path(str(a_rd))
+    trim._safe_unlink_path(str(a_files['brain']))
+    with env.store.write('purge') as tx:
+        tx.execute(
+            "UPDATE purges SET state='deleting', archive_path=NULL, archive_sha256=NULL, members_json=?, "
+            "started_at='2026-10-01T12:00:00Z', started_by='job:oc-history-sweep' WHERE target=?",
+            (trim._canonical_json(a_members), a_sid),
+        )
+
+    # C. OpenCode row left in 'deleting' with child already 404 and root still present.
+    srv = _LocalOpenCodeServer(tmp_path / 'opencode-crash')
+    srv.start(monkeypatch)
+    try:
+        oc_root = 'ses_crash_root'
+        oc_child = 'ses_crash_child'
+        r_info, r_msgs = _oc_info(oc_root), _oc_messages('cr')
+        srv.put_session(r_info, r_msgs)  # child already deleted (returns 404)!
+        env.insert_session(oc_root, engine='opencode')
+        env.close_via_x6(oc_root)
+        oc_apath, oc_asha, _ = trim._build_opencode_original(oc_root, r_info, r_msgs, con=env.con, settings=env.settings)
+        with env.store.write('purge') as tx:
+            tx.execute(
+                "UPDATE purges SET state='deleting', archive_path=?, archive_sha256=?, members_json=?, "
+                "started_at='2026-10-01T12:00:00Z', started_by='job:oc-history-sweep' WHERE target=?",
+                (str(oc_apath), oc_asha, trim._canonical_json([oc_child, oc_root]), oc_root),
+            )
+
+        oc_sources = history.Sources(projects=env.claude_projects, opencode=oc_client, room=env.room)
+        sw = trim.sweep_purges(**env.sweep_kwargs(sources=oc_sources, opencode=oc_client))
+        recovered_targets = {item['target'] for item in sw['recovered']}
+        assert recovered_targets == {c_sid, a_sid, oc_root}
+        assert sw['failures'] == []
+
+        # Verify every row reached 'purged' with already_absent noted and zero members remaining!
+        assert env.room.purge(c_sid)['data']['state'] == 'purged'
+        assert 'already_absent:' in (env.room.purge(c_sid)['data']['why'] or '')
+        assert not c_tpath.exists() and not c_rd.exists()
+
+        assert env.room.purge(a_sid)['data']['state'] == 'purged'
+        assert 'already_absent:2' in (env.room.purge(a_sid)['data']['why'] or '')
+        assert not a_files['db'].exists() and not a_files['ann'].exists()
+
+        assert env.room.purge(oc_root)['data']['state'] == 'purged'
+        assert 'already_absent:' + oc_child in (env.room.purge(oc_root)['data']['why'] or '')
+        assert srv.get_session_record(oc_root) is None
+    finally:
+        srv.stop()
+
+
+# ------------------------------------------------------------------ 10. compact-month, CLI batch/modes, sweep blocking
+
+
+def test_compact_month_guard_cli_batch_modes_and_sweep_blocking_attestation(env, tmp_path, monkeypatch, capsys):
+    # A. compact-month over a real captured & swept month (2026-10): refuses until ALL owners are purged.
+    c_cid = _uuid(901)
+    n_sid = 'agy-' + _uuid(911)
+    n_files = env.create_neon_native(c_cid)
+    n_scope = '/engine-room.slice/agy-911-g1.scope'
+    env.set_scope_populated(n_scope, 0)
+    env.insert_session(n_sid, engine='antigravity', engine_session_id=c_cid,
+                       transcript_path=str(n_files['transcript']), run_scope=n_scope, close_requested_at=None)
+
+    history.capture_neon(n_sid, source_path=n_files['transcript'], engine_session_id=c_cid,
+                         con=env.con, settings=env.settings, room=env.room, store=env.store)
+    assert history.export_archive(env.con, env.settings)['failures'] == []
+
+    # Open session -> compact-month refuses.
+    cm_open = history.compact_month('2026-10', con=env.con, settings=env.settings, room=env.room, store=env.store)
+    assert cm_open['ok'] is False and cm_open['dropped'] == 0
+
+    # Closed but still pending -> compact-month still refuses.
+    env.close_via_x6(n_sid)
+    cm_pending = history.compact_month('2026-10', con=env.con, settings=env.settings, room=env.room, store=env.store)
+    assert cm_pending['ok'] is False and cm_pending['dropped'] == 0
+
+    # Purge n_sid via real sweep -> re-export -> compact-month succeeds and drops bodies!
+    sw1 = trim.sweep_purges(**env.sweep_kwargs())
+    env.mark_notice(sw1['notice_key'], 'passed')
+    sw2 = trim.sweep_purges(**env.sweep_kwargs())
+    assert [p['target'] for p in sw2['purged']] == [n_sid]
+    assert history.export_archive(env.con, env.settings)['failures'] == []
+
+    cm_ok = history.compact_month(
+        '2026-10', con=env.con, settings=env.settings, room=env.room, store=env.store,
+        require_caller=True, env={'OPENCODE_SESSION_ID': env.caller_id},
+    )
+    assert cm_ok['ok'] is True and cm_ok['dropped'] == 1
+    assert env.con.execute('SELECT count(*) FROM bodies WHERE key=?', (f'antigravity:{n_sid}',)).fetchone()[0] == 0
+
+    # B. Explicit CLI --batch (one eligible + one held: held holds alone while eligible purges!).
+    c_ok = _uuid(902)
+    s_ok = 'agy-' + _uuid(912)
+    f_ok = env.create_neon_native(c_ok)
+    sc_ok = '/engine-room.slice/agy-912-g1.scope'
+    env.set_scope_populated(sc_ok, 0)
+    env.insert_session(s_ok, engine='antigravity', engine_session_id=c_ok,
+                       transcript_path=str(f_ok['transcript']), run_scope=sc_ok)
+    env.close_via_x6(s_ok)
+
+    c_held = _uuid(903)
+    s_held = 'agy-' + _uuid(913)
+    f_held = env.create_neon_native(c_held)
+    env.insert_session(s_held, engine='antigravity', engine_session_id=c_held,
+                       transcript_path=None, run_scope=None)
+    env.close_via_x6(s_held)
+
+    batch_file = tmp_path / 'batch.txt'
+    batch_file.write_text(f'# comment line\n{s_ok}\n{s_held}\n', encoding='utf-8')
+    batch_res = trim.purge_batch(
+        batch_file,
+        **env.sweep_kwargs(env={'OPENCODE_SESSION_ID': env.caller_id}),
+        require_caller=True,
+    )
+    assert batch_res['ok'] is False
+    assert batch_res['purged'] == [s_ok]
+    assert len(batch_res['held']) == 1 and batch_res['held'][0]['target'] == s_held
+    assert not f_ok['db'].exists() and f_held['db'].exists()
+
+    # CLI --list works read-only without caller identity; --batch without --apply fails cleanly.
+    assert history.main(['purge', '--list']) == 0
+    assert s_held in capsys.readouterr().out
+    assert history.main(['purge', '--batch', str(batch_file)]) == 1
+    assert '--apply' in capsys.readouterr().err
+
+    # C. oc_history.sweep takes blocking=True strictly when attested as oc-history-sweep.service, else blocking=False.
+    observed_flock_modes: list[int] = []
+    real_flock = history.fcntl.flock
+
+    def spy_flock(fd, op):
+        if op != fcntl.LOCK_UN:
+            observed_flock_modes.append(op)
+        return real_flock(fd, op)
+
+    monkeypatch.setattr(history.fcntl, 'flock', spy_flock)
+    monkeypatch.setattr(history, 'archive', lambda *a, **kw: {
+        'archived': 0, 'unchanged': 0, 'failed': 0, 'skipped': 0, 'written': [],
+        'failures': [], 'source_failures': [], 'facts_error': [], 'incomplete': [],
+        'deferred': [], 'unresolved': [], 'source_counts': {}, 'duration_seconds': 0.0,
+    })
+    monkeypatch.setattr(history, 'export_archive', lambda *a, **kw: {'exported': [], 'failures': []})
+
+    # Attested oc-history-sweep.service -> blocking (no LOCK_NB bit).
+    sweep_extra = env.sweep_kwargs(engine_store=env.store)
+    sweep_extra.pop('con', None)
+    sweep_extra.pop('settings', None)
+    sweep_extra.pop('store', None)
+    env.set_attested_unit('oc-history-sweep.service')
+    observed_flock_modes.clear()
+    history.sweep(env.con, env.settings, **sweep_extra)
+    assert observed_flock_modes and all((m & fcntl.LOCK_NB) == 0 for m in observed_flock_modes[:2])
+
+    # Unattested caller -> non-blocking (LOCK_NB set).
+    env.set_attested_unit(None)
+    observed_flock_modes.clear()
+    history.sweep(env.con, env.settings, **sweep_extra)
+    assert observed_flock_modes and all((m & fcntl.LOCK_NB) != 0 for m in observed_flock_modes[:2])
