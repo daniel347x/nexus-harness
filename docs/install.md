@@ -248,7 +248,8 @@ runbooks; [ap:813C0E] is the fuller operational check after setup.
     repository (every program in Git, [nexus-data](nexus-data.md)); its timer is
     installed **off** and runs only after `oc export timer --on`, on the owner's
     word. The separate Manager memory pairs, `oc-mem-ingest` (:13, :28, :43,
-    :58) and `oc-mem-claims` (12:30 UTC), are also installed without enabling
+    :58) and `oc-mem-claims` (hourly at :30 UTC; one finished run a claims day,
+    from 12:30 UTC), are also installed without enabling
     them. Check the memory paths and source handles in `config/memory.json`
     and the user's `~/.config/opencode-companion/memory.json` overlay.
     The first `oc mem ingest` fills the index; hosted embeddings use the

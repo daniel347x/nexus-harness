@@ -22,12 +22,11 @@ flowchart TB
     Bulk["One claude-rbulk worker<br/>inventory by all; Neon changes from 0"]
     Catalog["Committed Claude cards and catalog_meta<br/>cards.derive adds card_writer.claude_card as card1<br/>CARD_FORMAT 3: one background restage"]
     Tick["reader.CorePage: one memfd, core writer<br/>tick_mono_ns, tick_wall_ms, ticks"]
-    DB["host.sqlite3<br/>Store records, events, receipts and journals"]
+    DB["host.sqlite3<br/>Store records, receipts, controls and Neon events"]
     Native["Resident Claude NativeSession tasks<br/>writer, stdout, stderr, exit and controls"]
     Neon["Antigravity Runtime.dispatch<br/>mutations and native boundaries; stored reads only while the Reader is off"]
     AgyReads["agy_reads.answer<br/>stored Neon reads: never writes, never computes a card;<br/>paged inventories and events; one large record whole"]
     Sync["Optional Syncer thread<br/>durability barriers and channel tail"]
-    Projector["Optional claude-projector process<br/>rows.sqlite3"]
 
     CLI --> Socket
     Socket --> Door
@@ -55,13 +54,15 @@ flowchart TB
     DB -->|"record hook in the same transaction"| Catalog
     Core --> Sync
     Sync -.->|"published boundary releases fenced answers via fence_covered (R8)"| Front
-    Core --> Projector
     Forker -.-> Door
     Forker -.-> Front
     Forker -.-> Query
     Forker -.-> Bulk
-    Forker -.-> Projector
 ```
+
+There is no Projector and no `rows.sqlite3`: the Claude conversation row projection was retired with the
+conversation storage (`4b8caf967`, 2026-12-12; [Claude headless host](../claude-headless-host.md)), and
+`Store` unlinks a leftover `rows.sqlite3` at open.
 
 The fork parent owns only its exact children; the core remains the native
 session owner. A Reader never launches or controls a native process.
@@ -107,11 +108,10 @@ method in `reader.READER_VERBS`, or `antigravity` with an operation in
 | Route with Reader on | Methods |
 |---|---|
 | Reader; Catalog must serve | `state`, `list`, `program_activity`, `session`, `live`, `inventory`, `changes`, `quota`, `seat_facts` |
-| Reader; no Catalog readiness dependency | `receipt`, `inputs`, `background_task_input`, `replay`, `raw`, `raw_frames`, `rows`, `rows_changed`, `row_witnesses`, `row_diagnostics`, `incident`, `recoveries`, `quota_checks`, `working_store_status` |
-| Reader; stored Neon reads (`antigravity`) | `state`, `card`, filtered `list`, `changes`, `select`, `inputs`, `events`, `turn_reply`, `receipt`, `resolve`, `export_original`, and `context` without a `binding`: answered by `agy_reads.answer` on the worker's read-only connection; `changes` from 0 on the bulk worker |
-| Routed but not implemented or advertised | Neon `delivery` is in `NEON_READER_OPERATIONS`, but `agy_reads.answer` currently rejects it as not a stored read; callers check `antigravity_operations` before using it. |
+| Reader; no Catalog readiness dependency | `receipt`, `inputs`, `background_task_input`, `raw`, `raw_frames`, `incident`, `recoveries`, `quota_checks` |
+| Reader; stored Neon reads (`antigravity`) | `state`, `card`, filtered `list`, `changes`, `select`, `inputs`, `turn_reply`, `receipt`, `resolve`, `delivery`, and `context` without a `binding`: answered by `agy_reads.answer` on the worker's read-only connection; `changes` from 0 on the bulk worker |
 | Front door switch operation | `reader_switch` |
-| Core | Every other method, including `health` (with `lifecycle` and on-demand `lifecycle_memory`), `hold`, `release`, `close_input`, `control_receipt`, launch/resume/reconnect, Send/steer, controls, context reads, account and observer operations, forget/reinstate, rows/sync switches, and every `antigravity` mutation or native boundary (`launch`, `send`, `close`, `hold`, `release`, `fork`, `resume`, `load`, `_hook`, `_hook_emitted`, `fork_call`, the bound `context`) |
+| Core | Every other method, including `health` (with `lifecycle` and on-demand `lifecycle_memory`), `hold`, `release`, `close_input`, `control_receipt`, launch/resume/reconnect, Send/steer, controls, context reads, account and observer operations, forget/reinstate, the `sync_switch`, and every `antigravity` mutation or native boundary (`launch`, `send`, `close`, `hold`, `release`, `fork`, `resume`, `load`, `_hook`, `_hook_emitted`, `fork_call`, the bound `context`) |
 
 When the Reader is off, reads run in the core. While the Catalog is not
 serving, its methods stay on the core: questions return `questions_not_ready`,
@@ -129,9 +129,10 @@ connection: the same function, so the same bytes, but on the loop. A Neon
 `receipt` takes (`syncer.reader_fence` in the worker, held in the Reader front
 until non-blocking `syncer.fence_covered` releases it; part 1 R8). Bounds are
 `agy_reads.answer`'s own: `limit` and the id lists at most 200
-(`limit_too_large`); `changes`, `select`, `list`, `events` and `export_original`
-apply the 1 MiB page rule with at least one whole row. Continue by `next_after`,
-by `changes.version`, or by `events.next_offset`, according to the operation.
+(`limit_too_large`); `changes`, `select`, `list` and `delivery` apply the 1 MiB
+page rule (`agy_reads._page`, `PAGE_BYTES`) with at least one whole row. Continue
+by `next_after` or by `changes.version`, according to the operation. The old
+`events` and `export_original` reads are gone (`5e044929b`).
 An indivisible large row and a single-record answer travel whole. `resolve`
 uses a primary-key UUID range with `LIMIT 2`, not an inventory walk.
 Claude context and control operations remain
@@ -151,8 +152,8 @@ per-verb CPU or wall-time deadline in `Host.dispatch`.
 | Claude cards | `Cards.record_hook` / `stage_record` derive cards in the record transaction. `Cards.step` targets 12 ms of work inline or 6 ms in group mode; that is not a preemptive SQLite or commit deadline. |
 | Channel tail | `channels.tail_tick` checks resident readers every 50 ms in inline mode. Group mode uses the Syncer thread's tail and read coalescing instead. |
 | Lifecycle | `Supervisor.run` sleeps one second between passes; `Supervisor.tick` visits live sessions and due agenda work. `Host.lifecycle_tick` drives `close_task.release_tick` on both runtimes, `Host.maintain_working_store`, bounded Neon backfill/observer ticks, and `collector.Collector.tick()` (card-change and deadline judgements over Claude and Neon, capped at 16 judgements/tick and 4 closes in flight, zero observing calls; no 180 s sweep). Card computation belongs to the separate publisher. |
-| Working-store maintenance | `Host.maintain_working_store` runs a cooperative 20 ms / 250-entry slice per 1 s `lifecycle_tick` on the core loop: fetches 61,440 B `SOCK_SEQPACKET` candidate/legacy pages from the Projector link in file mode (or scans inline), deletes obsolete legacy sets, retires closed-stream deltas (`Store.retire_stream_batch`), collects inline `row_parts`, and runs `Store.reclaim_pages(64)`. Batches use deferred durability under group sync (one `Syncer.durable()` fence per file-mode pass); individual SQLite/raw slices remain synchronous on the core thread. |
-| Forget | `Host.run_forgets` deletes up to 2,000 rows per batch across `FORGET_TABLES` (including `working_store`) with an adaptive 3 ms transaction target, yields eight loop turns, and removes files in an executor. Individual database work is still synchronous. |
+| Control-store maintenance | `Host.maintain_working_store` (the name outlived the working store) runs one cooperative pass of at most `ROW_SLICE_MS` (20 ms) per 1 s `lifecycle_tick` on the core loop, skipped while stopping or already running: bounded Neon closure steps (`closure_slice`), forgotten observations, finished-recovery expiry and control TTL steps (`maintain_once_slices`), then the adaptive, write-quiet freelist page reclaim (`_reclaim_working_store_step`). No conversation table or Projector is consulted. The SQLite slices remain synchronous on the core thread. |
+| Forget | `Host.run_forgets` deletes up to 2,000 rows per batch across `store.FORGET_TABLES` (`receipts`, `controls`, `recoveries`, `results`, `stream_ends`, `workflowy_invocations`, `background_task_inputs`, `escalations`; observations by owner; `NEON_FORGET_TABLES` for Neon) with an adaptive 3 ms transaction target, yields eight loop turns, and removes files in an executor. No transaction crosses a yield; individual database work is still synchronous. |
 | Durability | Inline mode syncs synchronously. Group mode defers Neon record, offset and retained-raw writes to the existing `Syncer` round; spawn, prompt frames, ACP close and hook responses await durability. Acceptance reads end their snapshot and return their fence immediately to the Reader front, which holds fenced answers (bounded by `FENCED_MAX`) until `syncer.fence_covered` releases them (part 1 R8). See [opc-host-store.md](opc-host-store.md) and the host manual. |
 
 These are code budgets and cadences, not measured latency guarantees.
@@ -168,19 +169,15 @@ in a short read-only transaction and ends the snapshot before sending.
 steps, the configured approximation of 200 ms of database work; it does not
 preempt arbitrary Python, raw-file reads or JSON encoding.
 
-Held `subscribe` and supported `since`/`wait` requests live in the front,
-not in occupied workers. Its `PRAGMA data_version` watcher runs every 20 ms,
+Held `since`/`wait` requests (`session` and `changes`, `catalog/waits.py:HOLDS`)
+live in the front, not in occupied workers. Its `PRAGMA data_version` watcher runs every 20 ms,
 rechecks are scheduled at most 20 times per second, `wait` is at most 60 s,
 and at most 1,024 callers are held (`catalog/waits.py:hold_terms`,
 `hold_ready`; `reader._Reader`, `_Wake`). A Neon `changes` with `hold_ms`
 (at most 30 s) is held the same way: one look, a wake on registration, a
 re-query on each `data_version` wake (`agy_reads.changed_since`), and its last
-query's answer at `hold_ms`. Held `subscribe` callers also record
-their initial local `source_revision` (`subscribe_rev`) and wake/reply
-immediately when that session's `working_store` revision advances or it is
-tombstoned by `forget` (never spuriously on unrelated sessions' allocation
-heads). Both `reader.ChildLink._from_child` and `projector._Link._from_projector`
-read with `recvmsg(65536)` and fail the link visibly on `MSG_TRUNC` or
+query's answer at `hold_ms`. Host IPC `subscribe` is retired (`36a7de3ac`). `reader.ChildLink._from_child`
+reads with `recvmsg(65536)` and fail the link visibly on `MSG_TRUNC` or
 malformed packets. An abandoned sender is dropped
 after 30 s. A query unanswered for 30 s loses that caller; this is not an
 execution kill. Ended children use individual restart backoff of 1–30 s.
