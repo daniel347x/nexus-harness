@@ -6885,7 +6885,7 @@ class Handler(BaseHTTPRequestHandler):
     #   id=opc-pane@Handler._companion_asset_file,
     #   slice_labels=opc-pane,opc-runtime-code,
     #   kind=ast,
-    #   comment=Serves companion browser assets (transcription-pane/static files and shared watcher JS) from commit-addressed /src/companion paths via _resolve_commit_root, rematerializing pruned commits on local origin/main history (with one retry if pruned mid-open) and returning 404 for commits off origin/main, with immutable caching and origin guard on guarded assets.,
+    #   comment=Serves pane assets and V2 assets from the requested companion snapshot, mapping v2/tag-filter.js to that snapshot's one shared pane core and watcher JS to its existing directory. Uses _resolve_commit_root, rematerializes pruned commits on local origin/main history with one mid-open retry, and preserves immutable caching and origin policy without using the independent V2 service.,
     # ]
     def _companion_asset_file(self, path):
         if self.command != "GET":
@@ -6900,6 +6900,8 @@ class Handler(BaseHTTPRequestHandler):
             except ReaderError as e:
                 return self._json(e.code, envelope(status=e.status, error=str(e)))
         is_shared = rel in ("tool-record-text.js", "tool-preview-core.js")
+        is_v2 = rel.startswith("v2/")
+        asset_rel = rel.removeprefix("v2/") if is_v2 else rel
         for attempt in range(2):
             repo_root = self._resolve_commit_root("opencode-companion", commit, "companion_source")
             if repo_root is None:
@@ -6910,8 +6912,9 @@ class Handler(BaseHTTPRequestHandler):
                 if base_root not in target.parents:
                     return self._json(404, {"error": "not found"})
             else:
-                base_root = (repo_root / "transcription-pane" / "static").resolve()
-                target = (base_root / rel).resolve()
+                package = "manager-v2" if is_v2 and asset_rel != "tag-filter.js" else "transcription-pane"
+                base_root = (repo_root / package / "static").resolve()
+                target = (base_root / asset_rel).resolve()
                 if base_root not in target.parents or target.suffix.lower() == ".html":
                     return self._json(404, {"error": "not found"})
             try:
