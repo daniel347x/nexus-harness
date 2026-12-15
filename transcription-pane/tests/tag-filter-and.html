@@ -161,12 +161,12 @@
     try {
       pane = mount();
       h.chip = id => d.querySelector('.v2-rounds-tags-bar [data-tag="' + id + '"]');
-      h.rowNumbers = () => [...pane.listEl.children].map(node => Number(node.dataset.subject?.split('-').at(-1)));
+      h.rowNumbers = () => [...pane.listEl.querySelectorAll('[data-subject]')].map(node => Number(node.dataset.subject.split('-').at(-1)));
       Object.assign(h, {memory, preferenceKey: 'v2_rounds_tags'});
-      await until(() => h.chip(ids[0]) && pane.listEl.children.length === 2, label + ' first filtered paint');
+      await until(() => h.chip(ids[0]) && h.rowNumbers().length === 2, label + ' first filtered paint');
       await exercise(h, label, phone);
       pane.destroy(); pane = mount();
-      await until(() => pane.listEl.children.length === 1 && h.chip(ids[0])?.dataset.required === 'true', label + ' remount');
+      await until(() => h.rowNumbers().length === 1 && h.chip(ids[0])?.dataset.required === 'true', label + ' remount');
       check(label + ': remount keeps the AND selection and no filter action writes marks',
         h.rowNumbers().join() === '3' && posts === 0);
     } finally { pane?.destroy(); h.frame.remove(); }
