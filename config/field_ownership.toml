@@ -17,6 +17,12 @@ factory = "engine.desk.fillers:build_f6_fillers"
 interfaces = ["X8", "X14", "X18"]
 store_modules = ["desk"]
 
+[[extension_fillers]]
+piece = "F2"
+factory = "engine.purge.fillers:build_f2_fillers"
+interfaces = ["X6", "X12"]
+store_modules = ["purge"]
+
 [[non_session_actors]]
 id = "job:oc-boom"
 kind = "job"
@@ -89,6 +95,31 @@ id = "job:oc-infra-watch"
 kind = "job"
 unit = "oc-infra-watch.service"
 acts = ["own_failure", "notice"]
+
+# F2 garbage-collection and daily dev-artifact cleanup actors (F2 LOCK [ap:ZY46P7], §3.9.1:72, SE-D2D3-37/41).
+[[non_session_actors]]
+id = "job:oc-history-sweep"
+kind = "job"
+unit = "oc-history-sweep.service"
+acts = ["own_failure", "notice", "purge_sweep"]
+
+[[non_session_actors]]
+id = "job:oc-history-capture"
+kind = "job"
+unit = "oc-history-capture.service"
+acts = ["own_failure", "history_capture"]
+
+[[non_session_actors]]
+id = "job:oc-engine-retention"
+kind = "job"
+unit = "oc-engine-retention.service"
+acts = ["own_failure", "drop_body"]
+
+[[non_session_actors]]
+id = "job:oc-archive-daily"
+kind = "job"
+unit = "oc-archive-daily.service"
+acts = ["own_failure", "notice", "dev_artifacts_clean"]
 
 [[units]]
 unit = "oc-optimizer.service"
@@ -1793,3 +1824,491 @@ table = "desk_seq_log"
 column = "seq"
 owner_script = "engine.desk.store.Desk.{commit_ruling,record_fate,record_report_ap}"
 moment = "append-only witness log paired with ruling_chain_hash"
+
+# --- F2 garbage-collection, dev_roots, and snapshots fields (54 rows, F2 LOCK [ap:ZY46P7], §3.9.1 & §3.9.10) ---
+
+[[fields]]
+block = "engine.purge.purges"
+field = "target"
+plane = "managed"
+table = "purges"
+column = "target"
+owner_script = "F2 X6(on_session_close) / history_trim.py"
+moment = "at core close (X6) or explicit foreign purge act, naming session id or foreign:<engine>:<native_id>"
+
+[[fields]]
+block = "engine.purge.purges"
+field = "engine"
+plane = "managed"
+table = "purges"
+column = "engine"
+owner_script = "F2 X6(on_session_close) / history_trim.py"
+moment = "at insert alongside target (claude, opencode, or antigravity)"
+
+[[fields]]
+block = "engine.purge.purges"
+field = "engine_session_id"
+plane = "managed"
+table = "purges"
+column = "engine_session_id"
+owner_script = "F2 X6(on_session_close) / history_trim.py"
+moment = "at insert (sessions.engine_session_id on antigravity or sessions.id on claude/opencode, or foreign native id) or updated once from NULL before plan/purge"
+
+[[fields]]
+block = "engine.purge.purges"
+field = "state"
+plane = "managed"
+table = "purges"
+column = "state"
+owner_script = "F2 X6(on_session_close) / history_trim.py"
+moment = "pending at core close (X6) or --replan; planned/plan_returned/deleting/withdrawn/purged/restored by CAS in history_trim.py"
+
+[[fields]]
+block = "engine.purge.purges"
+field = "plan_count"
+plane = "managed"
+table = "purges"
+column = "plan_count"
+owner_script = "F2 X6(on_session_close) / history_trim.py"
+moment = "0 at insert and incremented by +1 on each transition into planned"
+
+[[fields]]
+block = "engine.purge.purges"
+field = "planned_at"
+plane = "managed"
+table = "purges"
+column = "planned_at"
+owner_script = "history_trim.py"
+moment = "UTC timestamp recorded in the sweep plan step transaction"
+
+[[fields]]
+block = "engine.purge.purges"
+field = "plan_notice_key"
+plane = "managed"
+table = "purges"
+column = "plan_notice_key"
+owner_script = "history_trim.py"
+moment = "purge-plan:<sha256_16> written in the plan step alongside its Mail.send notice and cleared on withdrawn/purged"
+
+[[fields]]
+block = "engine.purge.purges"
+field = "archive_path"
+plane = "managed"
+table = "purges"
+column = "archive_path"
+owner_script = "history_trim.py"
+moment = "verified .tar.gz path recorded in the deleting tombstone transaction on archived Claude/OpenCode (always NULL on antigravity)"
+
+[[fields]]
+block = "engine.purge.purges"
+field = "archive_sha256"
+plane = "managed"
+table = "purges"
+column = "archive_sha256"
+owner_script = "history_trim.py"
+moment = "verified .tar.gz SHA-256 recorded in the deleting tombstone transaction alongside archive_path (always NULL on antigravity)"
+
+[[fields]]
+block = "engine.purge.purges"
+field = "members_json"
+plane = "managed"
+table = "purges"
+column = "members_json"
+owner_script = "history_trim.py"
+moment = "canonical JSON array of resolved target paths/ids recorded in the deleting tombstone transaction and kept through purged"
+
+[[fields]]
+block = "engine.purge.purges"
+field = "started_at"
+plane = "managed"
+table = "purges"
+column = "started_at"
+owner_script = "history_trim.py"
+moment = "UTC timestamp recorded in the deleting tombstone transaction"
+
+[[fields]]
+block = "engine.purge.purges"
+field = "started_by"
+plane = "managed"
+table = "purges"
+column = "started_by"
+owner_script = "history_trim.py"
+moment = "attested caller (job:oc-history-sweep or session id) recorded in the deleting tombstone transaction"
+
+[[fields]]
+block = "engine.purge.purges"
+field = "ended_at"
+plane = "managed"
+table = "purges"
+column = "ended_at"
+owner_script = "history_trim.py"
+moment = "UTC timestamp recorded on withdrawn, plan_returned, or purged transition"
+
+[[fields]]
+block = "engine.purge.purges"
+field = "why"
+plane = "managed"
+table = "purges"
+column = "why"
+owner_script = "history_trim.py"
+moment = "holding fact or purge outcome note recorded on withdrawn, plan_returned, or purged transition"
+
+[[fields]]
+block = "engine.purge.purges"
+field = "restored_at"
+plane = "managed"
+table = "purges"
+column = "restored_at"
+owner_script = "history_trim.py"
+moment = "UTC timestamp recorded by the restore act on archived Claude/OpenCode (always NULL on antigravity)"
+
+[[fields]]
+block = "engine.purge.purges"
+field = "restored_by"
+plane = "managed"
+table = "purges"
+column = "restored_by"
+owner_script = "history_trim.py"
+moment = "attested session caller recorded by the restore act on archived Claude/OpenCode (always NULL on antigravity)"
+
+[[fields]]
+block = "engine.purge.purge_uses"
+field = "use_id"
+plane = "managed"
+table = "purge_uses"
+column = "use_id"
+owner_script = "F2 X12(on_purge_fence)"
+moment = "at load/fork pre_effect (start_key) or start (<session>:<generation>) inside ('purge','state') transaction"
+
+[[fields]]
+block = "engine.purge.purge_uses"
+field = "engine"
+plane = "managed"
+table = "purge_uses"
+column = "engine"
+owner_script = "F2 X12(on_purge_fence)"
+moment = "at insert alongside use_id"
+
+[[fields]]
+block = "engine.purge.purge_uses"
+field = "source_native_id"
+plane = "managed"
+table = "purge_uses"
+column = "source_native_id"
+owner_script = "F2 X12(on_purge_fence)"
+moment = "at insert naming the source native conversation id guarded against deletion"
+
+[[fields]]
+block = "engine.purge.purge_uses"
+field = "started_session"
+plane = "managed"
+table = "purge_uses"
+column = "started_session"
+owner_script = "F2 X12(on_purge_fence)"
+moment = "at Claude/Neon start insert or populated via COALESCE at OpenCode outcome transition"
+
+[[fields]]
+block = "engine.purge.purge_uses"
+field = "started_generation"
+plane = "managed"
+table = "purge_uses"
+column = "started_generation"
+owner_script = "F2 X12(on_purge_fence)"
+moment = "explicit integer generation at Claude/Neon start insert (NULL on OpenCode)"
+
+[[fields]]
+block = "engine.purge.purge_uses"
+field = "boot_id"
+plane = "managed"
+table = "purge_uses"
+column = "boot_id"
+owner_script = "F2 X12(on_purge_fence)"
+moment = "kernel /proc/sys/kernel/random/boot_id read at insert"
+
+[[fields]]
+block = "engine.purge.purge_uses"
+field = "state"
+plane = "managed"
+table = "purge_uses"
+column = "state"
+owner_script = "F2 X12(on_purge_fence) / reconcile_purge_uses_for_boot"
+moment = "active at insert; ended at act-time outcome (drained/failed_start/engine_replied/gate_refused) or boot_id mismatch reboot reconciliation"
+
+[[fields]]
+block = "engine.purge.purge_uses"
+field = "created_at"
+plane = "managed"
+table = "purge_uses"
+column = "created_at"
+owner_script = "F2 X12(on_purge_fence)"
+moment = "UTC timestamp recorded at insert"
+
+[[fields]]
+block = "engine.purge.purge_uses"
+field = "ended_at"
+plane = "managed"
+table = "purge_uses"
+column = "ended_at"
+owner_script = "F2 X12(on_purge_fence) / reconcile_purge_uses_for_boot"
+moment = "UTC timestamp recorded on transition from active to ended (NULL while active)"
+
+[[fields]]
+block = "engine.purge.purge_uses"
+field = "ended_why"
+plane = "managed"
+table = "purge_uses"
+column = "ended_why"
+owner_script = "F2 X12(on_purge_fence) / reconcile_purge_uses_for_boot"
+moment = "exact ending reason (drained, failed_start, engine_replied, gate_refused, or reboot) set alongside ended_at"
+
+[[fields]]
+block = "engine.purge.history_captures"
+field = "session_id"
+plane = "managed"
+table = "history_captures"
+column = "session_id"
+owner_script = "oc_history.py / history_trim.py"
+moment = "at reduced-History capture commit (oc_history.py) or explicit --no-transcript waiver (history_trim.py)"
+
+[[fields]]
+block = "engine.purge.history_captures"
+field = "engine"
+plane = "managed"
+table = "history_captures"
+column = "engine"
+owner_script = "oc_history.py / history_trim.py"
+moment = "at capture or operator waiver commit alongside session_id"
+
+[[fields]]
+block = "engine.purge.history_captures"
+field = "engine_session_id"
+plane = "managed"
+table = "history_captures"
+column = "engine_session_id"
+owner_script = "oc_history.py / history_trim.py"
+moment = "at capture or operator waiver commit (NULL only when sessions.engine_session_id IS NULL)"
+
+[[fields]]
+block = "engine.purge.history_captures"
+field = "status"
+plane = "managed"
+table = "history_captures"
+column = "status"
+owner_script = "oc_history.py / history_trim.py"
+moment = "captured by oc_history.py after archive.sqlite3 commit or operator_waived by history_trim.py on explicit --no-transcript --apply"
+
+[[fields]]
+block = "engine.purge.history_captures"
+field = "source_path"
+plane = "managed"
+table = "history_captures"
+column = "source_path"
+owner_script = "oc_history.py"
+moment = "live verified transcript path recorded iff status='captured' (NULL iff operator_waived)"
+
+[[fields]]
+block = "engine.purge.history_captures"
+field = "source_sha256"
+plane = "managed"
+table = "history_captures"
+column = "source_sha256"
+owner_script = "oc_history.py"
+moment = "live verified transcript SHA-256 recorded iff status='captured' (NULL iff operator_waived)"
+
+[[fields]]
+block = "engine.purge.history_captures"
+field = "source_size"
+plane = "managed"
+table = "history_captures"
+column = "source_size"
+owner_script = "oc_history.py"
+moment = "live verified transcript byte length recorded iff status='captured' (NULL iff operator_waived)"
+
+[[fields]]
+block = "engine.purge.history_captures"
+field = "archive_key"
+plane = "managed"
+table = "history_captures"
+column = "archive_key"
+owner_script = "oc_history.py"
+moment = "archive.sqlite3 sessions.key recorded after archive commit iff status='captured' (NULL iff operator_waived)"
+
+[[fields]]
+block = "engine.purge.history_captures"
+field = "body_sha256"
+plane = "managed"
+table = "history_captures"
+column = "body_sha256"
+owner_script = "oc_history.py"
+moment = "verified archive.sqlite3 sessions.body_sha256 recorded after archive commit iff status='captured' (NULL iff operator_waived)"
+
+[[fields]]
+block = "engine.purge.history_captures"
+field = "recorded_at"
+plane = "managed"
+table = "history_captures"
+column = "recorded_at"
+owner_script = "oc_history.py / history_trim.py"
+moment = "UTC timestamp recorded at capture or operator waiver commit"
+
+[[fields]]
+block = "engine.purge.history_captures"
+field = "recorded_by"
+plane = "managed"
+table = "history_captures"
+column = "recorded_by"
+owner_script = "oc_history.py / history_trim.py"
+moment = "attested caller (job:oc-history-capture, job:oc-history-sweep, or session id) at capture or waiver commit"
+
+[[fields]]
+block = "engine.dev_roots.dev_roots"
+field = "root_path"
+plane = "managed"
+table = "dev_roots"
+column = "root_path"
+owner_script = "oc_worktree.py / oc_dev_artifacts.py"
+moment = "canonical realpath inserted on creating act success inside Store.write('dev_roots')"
+
+[[fields]]
+block = "engine.dev_roots.dev_roots"
+field = "program"
+plane = "managed"
+table = "dev_roots"
+column = "program"
+owner_script = "oc_worktree.py / oc_dev_artifacts.py"
+moment = "owning program [ap:CORE] from --program at creating act"
+
+[[fields]]
+block = "engine.dev_roots.dev_roots"
+field = "kind"
+plane = "managed"
+table = "dev_roots"
+column = "kind"
+owner_script = "oc_worktree.py / oc_dev_artifacts.py"
+moment = "worktree, scratch, or clone recorded at creating act"
+
+[[fields]]
+block = "engine.dev_roots.dev_roots"
+field = "repo_path"
+plane = "managed"
+table = "dev_roots"
+column = "repo_path"
+owner_script = "oc_worktree.py"
+moment = "canonical primary checkout path recorded iff kind='worktree' (NULL for scratch/clone)"
+
+[[fields]]
+block = "engine.dev_roots.dev_roots"
+field = "state"
+plane = "managed"
+table = "dev_roots"
+column = "state"
+owner_script = "oc_worktree.py / oc_dev_artifacts.py"
+moment = "active on creating act success; removed on removal act"
+
+[[fields]]
+block = "engine.dev_roots.dev_roots"
+field = "created_by"
+plane = "managed"
+table = "dev_roots"
+column = "created_by"
+owner_script = "oc_worktree.py / oc_dev_artifacts.py"
+moment = "attested session caller recorded at creating act"
+
+[[fields]]
+block = "engine.dev_roots.dev_roots"
+field = "created_at"
+plane = "managed"
+table = "dev_roots"
+column = "created_at"
+owner_script = "oc_worktree.py / oc_dev_artifacts.py"
+moment = "UTC timestamp recorded at creating act"
+
+[[fields]]
+block = "engine.dev_roots.dev_roots"
+field = "removed_at"
+plane = "managed"
+table = "dev_roots"
+column = "removed_at"
+owner_script = "oc_worktree.py / oc_dev_artifacts.py"
+moment = "UTC timestamp recorded on transition to removed (NULL while active)"
+
+[[fields]]
+block = "engine.dev_roots.dev_roots"
+field = "removed_by"
+plane = "managed"
+table = "dev_roots"
+column = "removed_by"
+owner_script = "oc_worktree.py / oc_dev_artifacts.py"
+moment = "attested session caller or job:oc-archive-daily recorded on transition to removed (NULL while active)"
+
+[[fields]]
+block = "engine.snapshots.snapshots"
+field = "handle"
+plane = "managed"
+table = "snapshots"
+column = "handle"
+owner_script = "oc_sessions.py"
+moment = "fresh [ap:CORE] minted and inserted before calling NEXUS capture inside Store.write('snapshots')"
+
+[[fields]]
+block = "engine.snapshots.snapshots"
+field = "dock"
+plane = "managed"
+table = "snapshots"
+column = "dock"
+owner_script = "oc_sessions.py"
+moment = "target Workflowy Dock handle recorded at insert"
+
+[[fields]]
+block = "engine.snapshots.snapshots"
+field = "mode"
+plane = "managed"
+table = "snapshots"
+column = "mode"
+owner_script = "oc_sessions.py"
+moment = "program, shelves, or scoped recorded at insert"
+
+[[fields]]
+block = "engine.snapshots.snapshots"
+field = "scope_key"
+plane = "managed"
+table = "snapshots"
+column = "scope_key"
+owner_script = "oc_sessions.py"
+moment = "empty string for program/shelves or sorted comma-joined program AP-IDs for scoped recorded at insert"
+
+[[fields]]
+block = "engine.snapshots.snapshots"
+field = "root_uuid"
+plane = "managed"
+table = "snapshots"
+column = "root_uuid"
+owner_script = "oc_sessions.py"
+moment = "Workflowy UUID returned by anchor.point.capture on acknowledgement (NULL until reply)"
+
+[[fields]]
+block = "engine.snapshots.snapshots"
+field = "created_at"
+plane = "managed"
+table = "snapshots"
+column = "created_at"
+owner_script = "oc_sessions.py"
+moment = "UTC timestamp recorded at insert"
+
+[[fields]]
+block = "engine.snapshots.snapshots"
+field = "created_by"
+plane = "managed"
+table = "snapshots"
+column = "created_by"
+owner_script = "oc_sessions.py"
+moment = "attested session caller recorded at insert"
+
+[[fields]]
+block = "engine.snapshots.snapshots"
+field = "etched_at"
+plane = "managed"
+table = "snapshots"
+column = "etched_at"
+owner_script = "oc_sessions.py"
+moment = "UTC timestamp recorded once snapshot etch completes"

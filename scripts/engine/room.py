@@ -2376,9 +2376,9 @@ class Room:
 
     # @beacon[
     #   id=engine-room@Room.trim_facts,
-    #   slice_labels=opc-room-api,opc-data-map,
+    #   slice_labels=opc-room-api,opc-data-map,opc-trim,
     #   kind=ast,
-    #   comment=Bounded purge/trim fact bundle for one session PK: returns host, close, and seat facts, three-value OS process verdict, strict three-way program_scope (never treating null program_kind as freestanding), program_lifecycle, indexed has_active_messages and has_waiting_ring, delegated owes_work, and active star/keep marks via Room.marks (propagating unknown_coverage if mark_marks absent).,
+    #   comment=Bounded purge/trim fact bundle for one session PK: returns host, close, and seat facts, three-value OS process verdict, strict three-way program_scope (never treating null program_kind as freestanding), program_lifecycle, indexed has_active_messages and has_waiting_ring, delegated owes_work, active session and program star/keep marks via Room.marks, and F2 purge, active purge_uses, and history_capture rows (propagating unknown_coverage if mark_marks or F2 tables are absent).,
     # ]
     @_query
     def trim_facts(self, session_id: str, *, tx: Any = None) -> dict[str, Any]:
@@ -2445,7 +2445,41 @@ class Room:
             keep_res = self.marks(subject=f"session:{sid}", kind="keep", limit=100, tx=reader)
             if not keep_res["ok"]:
                 return keep_res
-            active_marks = sorted([*star_res["items"], *keep_res["items"]], key=lambda item: int(item["id"]))
+            mark_items = [*star_res["items"], *keep_res["items"]]
+            if row["program"]:
+                prog_star_res = self.marks(subject=f"program:{row['program']}", kind="star", limit=100, tx=reader)
+                if not prog_star_res["ok"]:
+                    return prog_star_res
+                prog_keep_res = self.marks(subject=f"program:{row['program']}", kind="keep", limit=100, tx=reader)
+                if not prog_keep_res["ok"]:
+                    return prog_keep_res
+                mark_items.extend(prog_star_res["items"])
+                mark_items.extend(prog_keep_res["items"])
+            marks_by_id = {int(item["id"]): item for item in mark_items}
+            active_marks = [marks_by_id[mid] for mid in sorted(marks_by_id)]
+
+            purge_rows = self._sql_read("SELECT * FROM purges WHERE target = ?", (sid,), tx=reader)
+            purge_row = self._project_purge(purge_rows[0]) if purge_rows else None
+
+            native_id = row["engine_session_id"] if row["engine"] == "antigravity" else sid
+            if native_id is not None:
+                use_rows = self._sql_read(
+                    "SELECT * FROM purge_uses INDEXED BY purge_uses_active_idx "
+                    "WHERE engine = ? AND source_native_id = ? AND state = 'active' "
+                    "ORDER BY use_id ASC",
+                    (row["engine"], native_id),
+                    tx=reader,
+                )
+                active_uses = [self._project_purge_use(u) for u in use_rows]
+            else:
+                active_uses = []
+
+            hc_rows = self._sql_read(
+                "SELECT * FROM history_captures WHERE session_id = ?",
+                (sid,),
+                tx=reader,
+            )
+            history_capture_row = self._project_history_capture(hc_rows[0]) if hc_rows else None
 
             return self._answer(
                 data={
@@ -2469,6 +2503,9 @@ class Room:
                     "has_waiting_ring": has_waiting_ring,
                     "owes_work": owes,
                     "marks": active_marks,
+                    "purge": purge_row,
+                    "purge_uses": active_uses,
+                    "history_capture": history_capture_row,
                 }
             )
 
@@ -4643,3 +4680,355 @@ class Room:
         if data["series"] is None:
             return self._answer(error=("not_found", f"relay series not found: {canon_ap(series_ap)}"))
         return self._answer(data=data)
+
+    # --- Retained: F2 (purge, dev_roots, snapshots)
+
+    _F2_PURGE_ACTIVE_STATES: tuple[str, ...] = (
+        "pending",
+        "planned",
+        "withdrawn",
+        "plan_returned",
+        "deleting",
+    )
+    _F2_DEV_ROOT_STATES: tuple[str, ...] = ("active", "removed")
+    _F2_SNAPSHOT_MODES: tuple[str, ...] = ("program", "shelves", "scoped")
+
+    @staticmethod
+    def _f2_limit(value: Any, *, max_limit: int = 500) -> int:
+        lim = _limit(value)
+        if lim > max_limit:
+            raise ValueError(f"limit must be at most {max_limit}")
+        return lim
+
+    @staticmethod
+    def _f2_engine(value: Any) -> str:
+        eng = _non_empty_str(value, "engine")
+        if eng not in _ENGINES:
+            raise ValueError(f"engine must be one of {', '.join(_ENGINES)}")
+        return eng
+
+    @staticmethod
+    def _project_purge(row: sqlite3.Row) -> dict[str, Any]:
+        return {
+            "target": row["target"],
+            "engine": row["engine"],
+            "engine_session_id": row["engine_session_id"],
+            "state": row["state"],
+            "plan_count": int(row["plan_count"]),
+            "planned_at": row["planned_at"],
+            "plan_notice_key": row["plan_notice_key"],
+            "archive_path": row["archive_path"],
+            "archive_sha256": row["archive_sha256"],
+            "members_json": row["members_json"],
+            "started_at": row["started_at"],
+            "started_by": row["started_by"],
+            "ended_at": row["ended_at"],
+            "why": row["why"],
+            "restored_at": row["restored_at"],
+            "restored_by": row["restored_by"],
+        }
+
+    @staticmethod
+    def _project_purge_use(row: sqlite3.Row) -> dict[str, Any]:
+        return {
+            "use_id": row["use_id"],
+            "engine": row["engine"],
+            "source_native_id": row["source_native_id"],
+            "started_session": row["started_session"],
+            "started_generation": row["started_generation"],
+            "boot_id": row["boot_id"],
+            "state": row["state"],
+            "created_at": row["created_at"],
+            "ended_at": row["ended_at"],
+            "ended_why": row["ended_why"],
+        }
+
+    @staticmethod
+    def _project_history_capture(row: sqlite3.Row) -> dict[str, Any]:
+        return {
+            "session_id": row["session_id"],
+            "engine": row["engine"],
+            "engine_session_id": row["engine_session_id"],
+            "status": row["status"],
+            "source_path": row["source_path"],
+            "source_sha256": row["source_sha256"],
+            "source_size": row["source_size"],
+            "archive_key": row["archive_key"],
+            "body_sha256": row["body_sha256"],
+            "recorded_at": row["recorded_at"],
+            "recorded_by": row["recorded_by"],
+        }
+
+    @staticmethod
+    def _project_dev_root(row: sqlite3.Row) -> dict[str, Any]:
+        return {
+            "root_path": row["root_path"],
+            "program": row["program"],
+            "kind": row["kind"],
+            "repo_path": row["repo_path"],
+            "state": row["state"],
+            "created_by": row["created_by"],
+            "created_at": row["created_at"],
+            "removed_at": row["removed_at"],
+            "removed_by": row["removed_by"],
+        }
+
+    @staticmethod
+    def _project_snapshot(row: sqlite3.Row) -> dict[str, Any]:
+        return {
+            "handle": row["handle"],
+            "dock": row["dock"],
+            "mode": row["mode"],
+            "scope_key": row["scope_key"],
+            "root_uuid": row["root_uuid"],
+            "created_at": row["created_at"],
+            "created_by": row["created_by"],
+            "etched_at": row["etched_at"],
+        }
+
+    # @beacon[
+    #   id=engine-room@Room.purge,
+    #   slice_labels=opc-room-api,opc-trim,opc-engine-stores,
+    #   kind=ast,
+    #   comment=PK lookup on F2 purges(target) returning not_found when absent and unknown_coverage when purges table is absent.,
+    # ]
+    @_query
+    def purge(self, target: str, *, tx: Any = None) -> dict[str, Any]:
+        """Read one `purges` row by primary key `target`."""
+        tgt = _non_empty_str(target, "target")
+        rows = self._sql_read("SELECT * FROM purges WHERE target = ?", (tgt,), tx=tx)
+        if not rows:
+            return self._answer(error=("not_found", f"purge not found: {tgt}"))
+        return self._answer(data=self._project_purge(rows[0]))
+
+    # @beacon[
+    #   id=engine-room@Room.purges_active,
+    #   slice_labels=opc-room-api,opc-trim,opc-engine-stores,
+    #   kind=ast,
+    #   comment=Keyset-paginated reader over F2 purges_active_idx (state IN pending/planned/withdrawn/plan_returned/deleting, ORDER BY state ASC, target ASC, cap 500); pairs with Room.open_sessions(engine='antigravity', live=False) as the post-C7 Neon capture inventory.,
+    # ]
+    @_query
+    def purges_active(
+        self,
+        *,
+        limit: int = 200,
+        cursor: str | None = None,
+        tx: Any = None,
+    ) -> dict[str, Any]:
+        """Page active `purges` rows in `(state ASC, target ASC)` order over `purges_active_idx`."""
+        lim = self._f2_limit(limit)
+        after = _uncursor("purges_active", cursor)
+        if after is not None:
+            if not (
+                isinstance(after, list)
+                and len(after) == 2
+                and isinstance(after[0], str)
+                and after[0] in self._F2_PURGE_ACTIVE_STATES
+                and isinstance(after[1], str)
+            ):
+                raise ValueError("invalid cursor for this question")
+            after_state, after_target = after[0], after[1]
+            rows = self._sql_read(
+                "SELECT * FROM purges INDEXED BY purges_active_idx "
+                "WHERE state IN ('pending', 'planned', 'withdrawn', 'plan_returned', 'deleting') "
+                "AND (state, target) > (?, ?) "
+                "ORDER BY state ASC, target ASC LIMIT ?",
+                (after_state, after_target, lim + 1),
+                tx=tx,
+            )
+        else:
+            rows = self._sql_read(
+                "SELECT * FROM purges INDEXED BY purges_active_idx "
+                "WHERE state IN ('pending', 'planned', 'withdrawn', 'plan_returned', 'deleting') "
+                "ORDER BY state ASC, target ASC LIMIT ?",
+                (lim + 1,),
+                tx=tx,
+            )
+        more = len(rows) > lim
+        items = [self._project_purge(r) for r in rows[:lim]]
+        next_cursor = (
+            _cursor("purges_active", [items[-1]["state"], items[-1]["target"]]) if (more and items) else None
+        )
+        return self._answer(items=items, more=more, cursor=next_cursor)
+
+    # @beacon[
+    #   id=engine-room@Room.purges_by_native,
+    #   slice_labels=opc-room-api,opc-trim,opc-engine-stores,
+    #   kind=ast,
+    #   comment=Indexed lookup over F2 purges_native_idx refusing null or empty engine_session_id so NULL rows are never grouped.,
+    # ]
+    @_query
+    def purges_by_native(self, engine: str, engine_session_id: str, *, tx: Any = None) -> dict[str, Any]:
+        """Read `purges` rows sharing `(engine, engine_session_id)` via `purges_native_idx`, refusing null ids."""
+        eng = self._f2_engine(engine)
+        esid = _non_empty_str(engine_session_id, "engine_session_id")
+        rows = self._sql_read(
+            "SELECT * FROM purges INDEXED BY purges_native_idx "
+            "WHERE engine = ? AND engine_session_id = ? AND engine_session_id IS NOT NULL "
+            "ORDER BY target ASC",
+            (eng, esid),
+            tx=tx,
+        )
+        return self._answer(items=[self._project_purge(r) for r in rows])
+
+    # @beacon[
+    #   id=engine-room@Room.purge_uses_active,
+    #   slice_labels=opc-room-api,opc-trim,opc-engine-stores,
+    #   kind=ast,
+    #   comment=Indexed lookup of active purge_uses rows for one (engine, source_native_id) via purge_uses_active_idx, refusing null or empty source_native_id.,
+    # ]
+    @_query
+    def purge_uses_active(self, engine: str, source_native_id: str, *, tx: Any = None) -> dict[str, Any]:
+        """Read active `purge_uses` rows for `(engine, source_native_id)` via `purge_uses_active_idx`."""
+        eng = self._f2_engine(engine)
+        snid = _non_empty_str(source_native_id, "source_native_id")
+        rows = self._sql_read(
+            "SELECT * FROM purge_uses INDEXED BY purge_uses_active_idx "
+            "WHERE engine = ? AND source_native_id = ? AND state = 'active' "
+            "ORDER BY use_id ASC",
+            (eng, snid),
+            tx=tx,
+        )
+        return self._answer(items=[self._project_purge_use(r) for r in rows])
+
+    # @beacon[
+    #   id=engine-room@Room.history_capture,
+    #   slice_labels=opc-room-api,opc-trim,opc-engine-stores,
+    #   kind=ast,
+    #   comment=PK lookup on F2 history_captures(session_id) returning not_found when absent and unknown_coverage when history_captures table is absent.,
+    # ]
+    @_query
+    def history_capture(self, session_id: str, *, tx: Any = None) -> dict[str, Any]:
+        """Read one `history_captures` row by primary key `session_id`."""
+        sid = _non_empty_str(session_id, "session_id")
+        rows = self._sql_read("SELECT * FROM history_captures WHERE session_id = ?", (sid,), tx=tx)
+        if not rows:
+            return self._answer(error=("not_found", f"history capture not found: {sid}"))
+        return self._answer(data=self._project_history_capture(rows[0]))
+
+    # @beacon[
+    #   id=engine-room@Room.history_captures_by_native,
+    #   slice_labels=opc-room-api,opc-trim,opc-engine-stores,
+    #   kind=ast,
+    #   comment=Indexed lookup over F2 history_captures_native_idx refusing null or empty engine_session_id so NULL rows are never grouped.,
+    # ]
+    @_query
+    def history_captures_by_native(self, engine: str, engine_session_id: str, *, tx: Any = None) -> dict[str, Any]:
+        """Read `history_captures` rows sharing `(engine, engine_session_id)` via `history_captures_native_idx`."""
+        eng = self._f2_engine(engine)
+        esid = _non_empty_str(engine_session_id, "engine_session_id")
+        rows = self._sql_read(
+            "SELECT * FROM history_captures INDEXED BY history_captures_native_idx "
+            "WHERE engine = ? AND engine_session_id = ? AND engine_session_id IS NOT NULL "
+            "ORDER BY session_id ASC",
+            (eng, esid),
+            tx=tx,
+        )
+        return self._answer(items=[self._project_history_capture(r) for r in rows])
+
+    # @beacon[
+    #   id=engine-room@Room.dev_roots,
+    #   slice_labels=opc-room-api,opc-trim,opc-engine-stores,
+    #   kind=ast,
+    #   comment=Bounded reader over F2 dev_roots by PK root_path or dev_roots_program_state_idx (program required when root_path is omitted; refuses unbounded calls; cap 500).,
+    # ]
+    @_query
+    def dev_roots(
+        self,
+        *,
+        program: str | None = None,
+        state: str | None = None,
+        root_path: str | None = None,
+        limit: int = 200,
+        tx: Any = None,
+    ) -> dict[str, Any]:
+        """Read owned `dev_roots` rows by PK `root_path` or indexed `program` (+ optional `state`); refuses unbounded calls."""
+        lim = self._f2_limit(limit)
+        if state is not None and state not in self._F2_DEV_ROOT_STATES:
+            raise ValueError("state must be 'active' or 'removed'")
+        if root_path is None and program is None:
+            raise ValueError("dev_roots requires either root_path or program")
+        if root_path is not None:
+            rp = _non_empty_str(root_path, "root_path")
+            clauses = ["root_path = ?"]
+            args: list[Any] = [rp]
+            if program is not None:
+                clauses.append("program = ?")
+                args.append(_ap_handle(program))
+            if state is not None:
+                clauses.append("state = ?")
+                args.append(state)
+            rows = self._sql_read(
+                f"SELECT * FROM dev_roots WHERE {' AND '.join(clauses)}",
+                args,
+                tx=tx,
+            )
+            return self._answer(items=[self._project_dev_root(r) for r in rows], more=False)
+
+        pid = _ap_handle(program)
+        if state is not None:
+            rows = self._sql_read(
+                "SELECT * FROM dev_roots INDEXED BY dev_roots_program_state_idx "
+                "WHERE program = ? AND state = ? ORDER BY root_path ASC LIMIT ?",
+                (pid, state, lim + 1),
+                tx=tx,
+            )
+        else:
+            rows = self._sql_read(
+                "SELECT * FROM dev_roots INDEXED BY dev_roots_program_state_idx "
+                "WHERE program = ? ORDER BY state ASC, root_path ASC LIMIT ?",
+                (pid, lim + 1),
+                tx=tx,
+            )
+        more = len(rows) > lim
+        items = [self._project_dev_root(r) for r in rows[:lim]]
+        return self._answer(items=items, more=more)
+
+    # @beacon[
+    #   id=engine-room@Room.snapshots,
+    #   slice_labels=opc-room-api,opc-trim,opc-engine-stores,
+    #   kind=ast,
+    #   comment=Bounded indexed lookup over F2 snapshots_scope_idx by (dock, mode, scope_key), newest created_at first (cap 500).,
+    # ]
+    @_query
+    def snapshots(
+        self,
+        dock: str,
+        mode: str,
+        scope_key: str = "",
+        *,
+        limit: int = 100,
+        tx: Any = None,
+    ) -> dict[str, Any]:
+        """Read `snapshots` rows for `(dock, mode, scope_key)` via `snapshots_scope_idx`."""
+        d = _non_empty_str(dock, "dock")
+        if mode not in self._F2_SNAPSHOT_MODES:
+            raise ValueError("mode must be 'program', 'shelves', or 'scoped'")
+        if not isinstance(scope_key, str):
+            raise ValueError("scope_key must be a string")
+        lim = self._f2_limit(limit)
+        rows = self._sql_read(
+            "SELECT * FROM snapshots INDEXED BY snapshots_scope_idx "
+            "WHERE dock = ? AND mode = ? AND scope_key = ? "
+            "ORDER BY created_at DESC, handle ASC LIMIT ?",
+            (d, mode, scope_key, lim + 1),
+            tx=tx,
+        )
+        more = len(rows) > lim
+        items = [self._project_snapshot(r) for r in rows[:lim]]
+        return self._answer(items=items, more=more)
+
+    # @beacon[
+    #   id=engine-room@Room.snapshot,
+    #   slice_labels=opc-room-api,opc-trim,opc-engine-stores,
+    #   kind=ast,
+    #   comment=PK lookup on F2 snapshots(handle) validating canonical [ap:CORE] handle and returning not_found when absent.,
+    # ]
+    @_query
+    def snapshot(self, handle: str, *, tx: Any = None) -> dict[str, Any]:
+        """Read one `snapshots` row by primary key `[ap:CORE]` `handle`."""
+        h = _ap_handle(handle)
+        rows = self._sql_read("SELECT * FROM snapshots WHERE handle = ?", (h,), tx=tx)
+        if not rows:
+            return self._answer(error=("not_found", f"snapshot not found: {h}"))
+        return self._answer(data=self._project_snapshot(rows[0]))

@@ -20,12 +20,15 @@ import oc_baton_publish
 
 from ..alloc import schema as alloc_schema
 from ..desk import schema as desk_schema
+from ..dev_roots import schema as dev_roots_schema
 from ..mark import schema as mark_schema
 from ..optimizer import schema as optimizer_schema
 from ..prog import cards as prog_cards, reports as prog_reports, schema as prog_schema
 from ..prog.boom import Boom
+from ..purge import schema as purge_schema
 from ..relay import schema as relay_schema
 from ..seats import forks as seats_forks
+from ..snapshots import schema as snapshots_schema
 from ..store import SCHEMA_CODE_VERSIONS, Store
 from ..warm import schema as warm_schema
 from . import cohort, schema as state_schema
@@ -47,6 +50,9 @@ KEPT_SCHEMA_ENSURERS: tuple[tuple[str, Callable[[Store], Any]], ...] = (
     ("relay", relay_schema.ensure),
     ("warm", warm_schema.ensure),
     ("optimizer", optimizer_schema.ensure),
+    ("purge", purge_schema.ensure),
+    ("dev_roots", dev_roots_schema.ensure),
+    ("snapshots", snapshots_schema.ensure),
 )
 
 BATON_TABLES: tuple[str, ...] = (
