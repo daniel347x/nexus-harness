@@ -422,4 +422,7 @@ def test_private_archive_cut_ledger_isolates_default_path_under_tmp_path(tmp_pat
     assert oc_archive_cut.ledger_read() == []
     oc_archive_cut.ledger_append({"cut_id": "conftest-guard-proof"})
     assert expected.is_file()
-    assert oc_archive_cut.ledger_read() == [{"cut_id": "conftest-guard-proof"}]
+    rows = oc_archive_cut.ledger_read()
+    assert len(rows) == 1
+    assert rows[0]["cut_id"] == "conftest-guard-proof"
+    assert isinstance(rows[0].get("at"), str) and rows[0]["at"]

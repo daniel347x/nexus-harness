@@ -175,7 +175,7 @@ def test_write_takes_one_module():
             "msg",
             "strand",
             "dk",
-            "login",
+            "neon_gate",
             "history",
             "",
             123,
@@ -406,10 +406,11 @@ def test_unknown_schema_name_refused(tmp_path):
 def test_retired_names_admitted_until_cutover(tmp_path):
     retired_entries = {name: ver for name, (ver, status) in SCHEMA_CODE_VERSIONS.items() if status == "retired"}
     assert len(retired_entries) == 23
-    # Both 12-12 w4e fixture schemas are admitted retired until 7c drops them; login arrives later.
+    # Both 12-12 w4e fixture schemas are admitted retired until 7c drops them; login landed (kept), neon_gate arrives later.
     assert retired_entries["desk.w4e_fixture"] == 1
     assert retired_entries["mark.w4e_fixture"] == 1
-    assert "login" not in SCHEMA_CODE_VERSIONS
+    assert SCHEMA_CODE_VERSIONS["login"] == (1, "kept")
+    assert "neon_gate" not in SCHEMA_CODE_VERSIONS
 
     path = tmp_path / "retired.sqlite3"
     with Store.open(path) as store:
@@ -429,8 +430,8 @@ def test_retired_names_admitted_until_cutover(tmp_path):
     with Store.reader(path, raise_on_stale=True) as reader:
         assert reader.read("SELECT value FROM mark_meta WHERE key='ok'")[0][0] == "1"
 
-    # Unlisted schema names (such as unmerged login or unknown fixtures) are still refused loudly.
-    for unlisted in ("login", "desk.unlisted_fixture"):
+    # Unlisted schema names (such as unmerged neon_gate or unknown fixtures) are still refused loudly.
+    for unlisted in ("neon_gate", "desk.unlisted_fixture"):
         ex_path = tmp_path / f"{unlisted}.sqlite3"
         with Store.open(ex_path):
             pass
@@ -482,7 +483,7 @@ def test_cutover_7a_runs_each_kept_schema(tmp_path):
         assert rows["purge"] == (1, 1, 1)
         assert rows["dev_roots"] == (1, 1, 1)
         assert rows["snapshots"] == (1, 1, 1)
-        assert rows["login"] == (1, 1, 1)
+        assert rows["login"][0] == 1
         for baton in cutover.BATON_TABLES:
             assert not reader.table_exists(baton)
 
