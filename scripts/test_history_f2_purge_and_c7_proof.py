@@ -2577,3 +2577,126 @@ def test_wo8_rowed_opencode_descendants_must_pass_all_facts_and_exact_cas(env, t
         assert env.room.purge(child_id)['data']['state'] == 'purged'
     finally:
         srv.stop()
+
+
+def test_wo9_late_neon_engine_session_id_copied_once_from_null_into_purges_and_x12(env, monkeypatch):
+    """WO-9 (F4): late Neon sessions.engine_session_id is copied once-from-NULL into purges
+    inside planning and tombstoning BEGIN IMMEDIATE transactions, making Room.purges_by_native
+    and X12 purge_in_progress see the tombstone; non-null mismatches refuse loudly."""
+    from engine.purge import fillers as purge_fillers
+    from engine.state import StateRefused
+
+    # A. Planning path: close with engine_session_id=NULL -> X6 inserts NULL -> record C -> Step 3 copies C.
+    c_plan = _uuid(970)
+    sid_plan = 'agy-' + _uuid(971)
+    files_plan = env.create_neon_native(c_plan)
+    rd_plan = env.host_state / 'antigravity' / _uuid(971)
+    rd_plan.mkdir(parents=True, exist_ok=True)
+    scope_plan = '/engine-room.slice/agy-971-g1.scope'
+    env.set_scope_populated(scope_plan, 0)
+    env.insert_session(
+        sid_plan, engine='antigravity', engine_session_id=None,
+        transcript_path=str(files_plan['transcript']), run_dir=str(rd_plan), run_scope=scope_plan,
+    )
+    env.close_via_x6(sid_plan)
+    assert env.room.purge(sid_plan)['data']['engine_session_id'] is None
+
+    # Late session/new records c_plan on sessions.engine_session_id while purges still holds NULL.
+    with env.store.write('state') as tx:
+        tx.execute("UPDATE sessions SET engine_session_id=? WHERE id=?", (c_plan, sid_plan))
+    assert env.room.purges_by_native('antigravity', c_plan)['items'] == []
+
+    sw_plan = trim.sweep_purges(**env.sweep_kwargs())
+    assert [p['target'] for p in sw_plan['planned']] == [sid_plan]
+    prow_plan = env.room.purge(sid_plan)['data']
+    assert prow_plan['state'] == 'planned'
+    assert prow_plan['engine_session_id'] == c_plan
+    assert [p['target'] for p in env.room.purges_by_native('antigravity', c_plan)['items']] == [sid_plan]
+
+    # B. Direct tombstoning path (pending -> deleting via purge_one) + live X12 fence during deleting!
+    c_tomb = _uuid(972)
+    sid_tomb = 'agy-' + _uuid(973)
+    sib_tomb = 'agy-' + _uuid(974)
+    files_tomb = env.create_neon_native(c_tomb)
+    rd_tomb = env.host_state / 'antigravity' / _uuid(973)
+    rd_tomb.mkdir(parents=True, exist_ok=True)
+    scope_tomb = '/engine-room.slice/agy-973-g1.scope'
+    env.set_scope_populated(scope_tomb, 0)
+    env.insert_session(
+        sid_tomb, engine='antigravity', engine_session_id=None,
+        transcript_path=str(files_tomb['transcript']), run_dir=str(rd_tomb), run_scope=scope_tomb,
+    )
+    env.close_via_x6(sid_tomb)
+    assert env.room.purge(sid_tomb)['data']['engine_session_id'] is None
+
+    # Record late c_tomb on sessions.engine_session_id (and a closed sibling sharing c_tomb).
+    with env.store.write('state') as tx:
+        tx.execute("UPDATE sessions SET engine_session_id=? WHERE id=?", (c_tomb, sid_tomb))
+    scope_sib = '/engine-room.slice/agy-974-g1.scope'
+    env.set_scope_populated(scope_sib, 0)
+    env.insert_session(
+        sib_tomb, engine='antigravity', engine_session_id=c_tomb,
+        transcript_path=str(files_tomb['transcript']), run_dir=None, run_scope=scope_sib,
+    )
+    env.close_via_x6(sib_tomb)
+
+    fence_checked = {'called': False}
+    real_unlink = trim._neon_unlink_ordered
+
+    def _assert_deleting_fence(ordered_paths):
+        fence_checked['called'] = True
+        drow = env.room.purge(sid_tomb)['data']
+        assert drow['state'] == 'deleting'
+        assert drow['engine_session_id'] == c_tomb
+        by_native = env.room.purges_by_native('antigravity', c_tomb)['items']
+        assert any(p['target'] == sid_tomb and p['state'] == 'deleting' for p in by_native)
+        with env.store.write('purge') as tx:
+            # Concurrent fork/load on C (pre_effect) -> purge_in_progress
+            with pytest.raises(StateRefused, match='purge_in_progress'):
+                purge_fillers.on_purge_fence(
+                    tx, phase='pre_effect', engine='antigravity', source=c_tomb, start_key='wo9-fork-1',
+                )
+            # Concurrent start on C -> purge_in_progress
+            with pytest.raises(StateRefused, match='purge_in_progress'):
+                purge_fillers.on_purge_fence(
+                    tx, phase='start', session='agy-' + _uuid(975), engine='antigravity',
+                    source=c_tomb, generation=1,
+                )
+            # Concurrent mark/action on sibling sharing C (session_fence) -> purge_in_progress
+            with pytest.raises(StateRefused, match='purge_in_progress'):
+                purge_fillers.on_purge_fence(tx, phase='session_fence', session=sib_tomb)
+        return real_unlink(ordered_paths)
+
+    monkeypatch.setattr(trim, '_neon_unlink_ordered', _assert_deleting_fence)
+    res_tomb = trim.purge_one(sid_tomb, **env.sweep_kwargs())
+    monkeypatch.setattr(trim, '_neon_unlink_ordered', real_unlink)
+    assert fence_checked['called'] is True
+    assert res_tomb['ok'] is True and res_tomb['outcome'] == 'purged'
+    assert env.room.purge(sid_tomb)['data']['engine_session_id'] == c_tomb
+
+    # C. Non-null purges.engine_session_id differing from sessions.engine_session_id refuses loudly on plan AND tombstone!
+    c_old = _uuid(976)
+    c_new = _uuid(977)
+    sid_bad = 'agy-' + _uuid(978)
+    files_bad = env.create_neon_native(c_new)
+    scope_bad = '/engine-room.slice/agy-978-g1.scope'
+    env.set_scope_populated(scope_bad, 0)
+    env.insert_session(
+        sid_bad, engine='antigravity', engine_session_id=c_old,
+        transcript_path=str(files_bad['transcript']), run_dir=None, run_scope=scope_bad,
+    )
+    env.close_via_x6(sid_bad)
+    assert env.room.purge(sid_bad)['data']['engine_session_id'] == c_old
+    with env.store.write('state') as tx:
+        tx.execute("UPDATE sessions SET engine_session_id=? WHERE id=?", (c_new, sid_bad))
+
+    sw_bad = trim.sweep_purges(**env.sweep_kwargs())
+    assert all(p['target'] != sid_bad for p in sw_bad['planned'])
+    assert any(t == sid_bad and 'purge_engine_session_id_mismatch:' in r for t, r in sw_bad['held'])
+    assert env.room.purge(sid_bad)['data']['state'] == 'pending'
+    assert env.room.purge(sid_bad)['data']['engine_session_id'] == c_old
+
+    res_bad = trim.purge_one(sid_bad, **env.sweep_kwargs())
+    assert res_bad['ok'] is False and res_bad['reason'].startswith('purge_engine_session_id_mismatch:')
+    assert env.room.purge(sid_bad)['data']['engine_session_id'] == c_old
+    assert files_bad['db'].exists()

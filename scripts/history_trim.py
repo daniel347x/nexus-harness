@@ -2135,6 +2135,26 @@ def _neon_unlink_ordered(ordered_paths):
 # ------------------------------------------------------------------ Rowed purge execution & recovery
 
 
+def _sync_neon_purge_native_id(tx, prow, engine, esid):
+    """Once-from-NULL copy of late Neon sessions.engine_session_id into purges (§3.9.1)."""
+    if engine != 'antigravity':
+        return
+    existing = prow.get('engine_session_id')
+    if existing is not None:
+        if existing != esid:
+            raise PurgeHold(f"purge_engine_session_id_mismatch:{prow['target']}:{existing}!={esid}")
+        return
+    if not esid:
+        return
+    cur = tx.execute(
+        "UPDATE purges SET engine_session_id=? "
+        "WHERE target=? AND engine='antigravity' AND engine_session_id IS NULL",
+        (esid, prow['target']),
+    )
+    if cur.rowcount != 1:
+        raise PurgeHold(f"purge_engine_session_id_cas_lost:{prow['target']}")
+
+
 def _verify_all_9_facts_in_tx(
     room,
     target,
@@ -2178,8 +2198,12 @@ def _verify_all_9_facts_in_tx(
 
     engine = facts['engine']
     esid = facts.get('engine_session_id')
-    if engine == 'antigravity' and not esid and automatic:
-        raise PurgeHold('engine_session_id_not_recorded')
+    if engine == 'antigravity':
+        prow_esid = prow.get('engine_session_id')
+        if prow_esid is not None and prow_esid != esid:
+            raise PurgeHold(f'purge_engine_session_id_mismatch:{target}:{prow_esid}!={esid}')
+        if not esid and automatic:
+            raise PurgeHold('engine_session_id_not_recorded')
     native_id = esid if engine == 'antigravity' else target
     cutover_boot = _cutover_boot_id(room, tx=tx)
 
@@ -2640,11 +2664,14 @@ def _execute_rowed_purge(
 
             ordered = [str(facts['run_dir'])] if facts.get('run_dir') and os.path.lexists(facts['run_dir']) else []
             with store.write('purge') as tx:
-                prow, _ = _verify_all_9_facts_in_tx(
+                prow, tx_facts = _verify_all_9_facts_in_tx(
                     room, target, tx=tx, automatic=False, expected_states=expected_states,
                     current_boot_id=current_boot, boot_id_path=boot_id_path, cgroup_root=cgroup_root,
                     require_history_capture=True, con=con,
                 )
+                if tx_facts.get('engine_session_id') is not None:
+                    raise PurgeHold('engine_session_id_changed')
+                _sync_neon_purge_native_id(tx, prow, 'antigravity', tx_facts.get('engine_session_id'))
                 cur = tx.execute(
                     "UPDATE purges SET state='deleting', archive_path=NULL, archive_sha256=NULL, "
                     "members_json=?, started_at=?, started_by=?, ended_at=NULL, why=NULL "
@@ -2679,11 +2706,15 @@ def _execute_rowed_purge(
         if prior_purged is not None:
             ordered = [str(facts['run_dir'])] if facts.get('run_dir') and os.path.lexists(facts['run_dir']) else []
             with store.write('purge') as tx:
-                prow, _ = _verify_all_9_facts_in_tx(
+                prow, tx_facts = _verify_all_9_facts_in_tx(
                     room, target, tx=tx, automatic=automatic, expected_states=expected_states,
                     current_boot_id=current_boot, boot_id_path=boot_id_path, cgroup_root=cgroup_root,
                     native_already_purged=True,
                 )
+                tx_esid = tx_facts.get('engine_session_id')
+                if tx_esid != esid:
+                    raise PurgeHold('engine_session_id_changed')
+                _sync_neon_purge_native_id(tx, prow, 'antigravity', tx_esid)
                 cur = tx.execute(
                     "UPDATE purges SET state='deleting', archive_path=NULL, archive_sha256=NULL, "
                     "members_json=?, started_at=?, started_by=?, ended_at=NULL, why=NULL "
@@ -2719,11 +2750,15 @@ def _execute_rowed_purge(
                 now_iso=now_iso,
             )
             with store.write('purge') as tx:
-                prow, _ = _verify_all_9_facts_in_tx(
+                prow, tx_facts = _verify_all_9_facts_in_tx(
                     room, target, tx=tx, automatic=automatic, expected_states=expected_states,
                     current_boot_id=current_boot, boot_id_path=boot_id_path, cgroup_root=cgroup_root,
                     require_history_capture=True, con=con,
                 )
+                tx_esid = tx_facts.get('engine_session_id')
+                if tx_esid != esid:
+                    raise PurgeHold('engine_session_id_changed')
+                _sync_neon_purge_native_id(tx, prow, 'antigravity', tx_esid)
                 cur = tx.execute(
                     "UPDATE purges SET state='deleting', archive_path=NULL, archive_sha256=NULL, "
                     "members_json=?, started_at=?, started_by=?, ended_at=NULL, why=NULL "
@@ -3356,6 +3391,12 @@ def sweep_purges(
             if state in ('pending', 'withdrawn') and target not in w_this_run:
                 hold_reason, facts = _eval_planning_predicate(reading, target)
                 if hold_reason is None:
+                    if row['engine'] == 'antigravity':
+                        existing_esid = row.get('engine_session_id')
+                        sess_esid = facts.get('engine_session_id') if isinstance(facts, dict) else None
+                        if existing_esid is not None and existing_esid != sess_esid:
+                            held_map[target] = f'purge_engine_session_id_mismatch:{target}:{existing_esid}!={sess_esid}'
+                            continue
                     candidates.append(target)
                 else:
                     held_map[target] = hold_reason
@@ -3387,16 +3428,23 @@ def sweep_purges(
                     if hold_reason is not None:
                         held_map[target] = hold_reason
                         continue
+                    sess_esid = facts.get('engine_session_id') if isinstance(facts, dict) else None
+                    if prow['engine'] == 'antigravity':
+                        existing_esid = prow.get('engine_session_id')
+                        if existing_esid is not None and existing_esid != sess_esid:
+                            held_map[target] = f'purge_engine_session_id_mismatch:{target}:{existing_esid}!={sess_esid}'
+                            continue
                     scope = facts.get('program_scope') if isinstance(facts, dict) else None
                     prog = scope[1] if (isinstance(scope, (tuple, list)) and len(scope) == 2 and scope[0] == 'program') else None
-                    committed.append((target, int(prow['plan_count']), prog, prow['engine']))
+                    committed.append((target, int(prow['plan_count']), prog, prow['engine'], prow, sess_esid))
 
                 if committed:
                     committed.sort(key=lambda item: item[0])
-                    notice_key = _plan_notice_key([(t, pc) for t, pc, _, _ in committed])
-                    planned_entries = [(t, prog, eng, pc + 1) for t, pc, prog, eng in committed]
+                    notice_key = _plan_notice_key([(t, pc) for t, pc, _, _, _, _ in committed])
+                    planned_entries = [(t, prog, eng, pc + 1) for t, pc, prog, eng, _, _ in committed]
                     held_sorted = sorted(held_map.items())
-                    for t, pc, _, _ in committed:
+                    for t, pc, _, eng, prow_snap, sess_esid in committed:
+                        _sync_neon_purge_native_id(tx, prow_snap, eng, sess_esid)
                         tx.execute(
                             "UPDATE purges SET state='planned', planned_at=?, "
                             "plan_count=plan_count+1, plan_notice_key=?, ended_at=NULL, why=NULL "
@@ -3432,7 +3480,7 @@ def sweep_purges(
                     result['notice_key'] = notice_key
                     result['planned'] = [
                         {'target': t, 'program': prog, 'engine': eng, 'plan_count': pc + 1}
-                        for t, pc, prog, eng in committed
+                        for t, pc, prog, eng, _, _ in committed
                     ]
 
         result['held'] = sorted(held_map.items())
