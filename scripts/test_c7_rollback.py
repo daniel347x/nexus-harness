@@ -1164,3 +1164,217 @@ def test_c2_live_orchestration_order_launch_before_health_10c_notice_and_rerun(t
             mgr_proc.terminate()
             mgr_proc.wait(timeout=5)
 
+
+# ---------------------------------------------------------------------------
+# C3 · Full end-to-end pre-C7 dry run on temporary copies (§17:221, §17:272)
+# ---------------------------------------------------------------------------
+
+def test_c7_rollback_full_dry_run_on_copies(tmp_path: Path):
+    """Full §17:221 readiness dry run on temp copies under tmp_path with zero live touches."""
+    fx = _build_c1_fixture(tmp_path)
+
+    # Record raw pre-gzip SQLite bytes for v2 and chatgpt-switch so we can assert byte-exact restore
+    raw_v2_sha = _sha256(tmp_path / "raw_v2.sqlite3")
+    raw_switch_sha = _sha256(tmp_path / "raw_switch.sqlite3")
+    pre_oc_cfg_sha = _sha256(fx["companion_repo"] / "scripts/.oc_config.json")
+    pre_pkg_sha = _sha256(fx["companion_repo"] / "packages/seatbases.json")
+    pre_sudoers_sha = _sha256(fx["sudoers_file"])
+    pre_opencode_json_sha = _sha256(fx["home_dir"] / ".config/opencode/opencode.json")
+    pre_home_agents_sha = _sha256(fx["home_dir"] / "AGENTS.md")
+    pre_qw_agents_sha = _sha256(fx["home_dir"] / ".local/share/opencode-companion/quick-worker/AGENTS.md")
+    pre_engine_unit_sha = _sha256(fx["sys_dir"] / "oc-engine.service")
+    pre_mail_unit_sha = _sha256(fx["sys_dir"] / "oc-mail-claude.service")
+    pre_desk_unit_sha = _sha256(fx["sys_dir"] / "oc-desk-sweep.timer")
+    pre_dropin_sha = _sha256(fx["sys_dir"] / "engine-room-tools-.slice.d/50-session-memory.conf")
+    pre_strands_sha = _sha256(fx["user_dir"] / "oc-strands.timer")
+
+    # Run manifest writer using default sibling scripts/c7_rollback.sh (omit --rollback-script)
+    cmd_manifest = [
+        "bash",
+        str(MANIFEST_SCRIPT),
+        "--activation-id",
+        "c7-dryrun-001",
+        "--engine-backup",
+        str(fx["engine_backup"]),
+        "--host-backup",
+        str(fx["host_backup"]),
+        "--v2-archive",
+        str(fx["v2_archive"]),
+        "--chatgpt-switch-archive",
+        str(fx["chatgpt_archive"]),
+        "--out-dir",
+        str(fx["out_dir"]),
+        "--companion-repo",
+        str(fx["companion_repo"]),
+        "--quick-worker-repo",
+        str(fx["quick_worker_repo"]),
+        "--nexus-repo",
+        str(fx["nexus_repo"]),
+        "--runtime-root",
+        str(fx["runtime_root"]),
+        "--home-dir",
+        str(fx["home_dir"]),
+        "--systemd-system-dir",
+        str(fx["sys_dir"]),
+        "--journald-dir",
+        str(fx["journald_dir"]),
+        "--sudoers-file",
+        str(fx["sudoers_file"]),
+        "--tripwire-dir",
+        str(fx["tripwire_dir"]),
+        "--memory-cap-dir",
+        str(fx["memory_cap_dir"]),
+        "--manifest-10c",
+        str(fx["manifest_10c"]),
+        "--systemctl-bin",
+        str(fx["systemctl_stub"]),
+    ]
+    proc_m = subprocess.run(cmd_manifest, capture_output=True, text=True, check=False)
+    assert proc_m.returncode == 0, proc_m.stderr
+
+    staged_script = fx["out_dir"] / "c7_rollback.sh"
+    manifest_path = fx["out_dir"] / "manifest.json"
+    assert staged_script.read_bytes() == ROLLBACK_SCRIPT.read_bytes()
+
+    # Give d2/part2 its own distinct commit so we prove rollback leaves d2/part2 completely untouched
+    _git(fx["companion_repo"], "checkout", "-b", "d2/part2")
+    (fx["companion_repo"] / "d2_marker.txt").write_text("d2 branch stays intact\n", encoding="utf-8")
+    _git(fx["companion_repo"], "add", "d2_marker.txt")
+    _git(fx["companion_repo"], "commit", "-m", "d2/part2 tip")
+    d2_part2_sha = _git(fx["companion_repo"], "rev-parse", "HEAD")
+    _git(fx["companion_repo"], "checkout", "main")
+
+    # Apply simulated C7 mutations across every artifact (skip branch creation since d2/part2 already exists)
+    (fx["companion_repo"] / "README.md").write_text("post-C7 D2 companion\n", encoding="utf-8")
+    _git(fx["companion_repo"], "add", "README.md")
+    _git(fx["companion_repo"], "commit", "-m", "simulated C7 step 6 merge")
+    _git(fx["companion_repo"], "push", "origin", "main")
+
+    (fx["quick_worker_repo"] / "AGENTS.md").write_text("post-C7 quick-worker\n", encoding="utf-8")
+    _git(fx["quick_worker_repo"], "add", "AGENTS.md")
+    _git(fx["quick_worker_repo"], "commit", "-m", "simulated C7 step 6 qw")
+    _git(fx["quick_worker_repo"], "push", "origin", "master")
+
+    state_root = fx["home_dir"] / ".local/state/opencode-companion"
+    _make_sqlite_db(state_root / "engine/engine.sqlite3", "d2_new_table", [(99, "post-c7")])
+    (state_root / "engine/engine.sqlite3-wal").write_bytes(b"post-c7-wal")
+    (state_root / "engine/engine.sqlite3-shm").write_bytes(b"post-c7-shm")
+    _make_sqlite_db(state_root / "claude-headless/host.sqlite3", "restart_operations", [(99, "post-c7")])
+    (state_root / "claude-headless/host.sqlite3-wal").write_bytes(b"post-c7-wal")
+
+    (fx["companion_repo"] / "scripts/.oc_config.json").write_text('{"mutated": true}\n', encoding="utf-8")
+    (fx["companion_repo"] / "packages/seatbases.json").write_text('{"base": "post-c7"}\n', encoding="utf-8")
+    (fx["companion_repo"] / "packages/extra-d2.txt").write_text("extra\n", encoding="utf-8")
+    fx["sudoers_file"].unlink()
+    (fx["home_dir"] / ".config/opencode/opencode.json").write_text('{"model": "post-c7"}\n', encoding="utf-8")
+    (fx["home_dir"] / "AGENTS.md").write_text("post-c7\n", encoding="utf-8")
+    (fx["home_dir"] / ".local/share/opencode-companion/quick-worker/AGENTS.md").write_text("post-c7\n", encoding="utf-8")
+    (state_root / "allocator/marker.txt").write_text("post-c7\n", encoding="utf-8")
+    (state_root / "allocator/d2-extra.txt").write_text("extra\n", encoding="utf-8")
+    (state_root / "neon-close").mkdir(parents=True, exist_ok=True)
+    (state_root / "neon-close/post-c7.txt").write_text("post-c7\n", encoding="utf-8")
+
+    (fx["sys_dir"] / "oc-engine.service").write_text("[Unit]\nDescription=D2\n", encoding="utf-8")
+    (fx["sys_dir"] / "oc-mail-claude.service").unlink()
+    (fx["sys_dir"] / "oc-desk-sweep.timer").unlink()
+    (fx["sys_dir"] / "engine-room-tools-.slice.d/50-session-memory.conf").write_text("mutated\n", encoding="utf-8")
+    (fx["user_dir"] / "oc-strands.timer").unlink()
+    (fx["journald_dir"] / "journald-oc-oom.conf").write_text("[Journal]\nRateLimitBurst=0\n", encoding="utf-8")
+    simulated_new_d2_units = (
+        "oc-manager-app.service",
+        "oc-boom.timer",
+        "oc-standing-recover.timer",
+        "oc-context-line.timer",
+        "oc-seat-cutoff.timer",
+        "oc-login-watch.timer",
+        "oc-session-recover.timer",
+        "oc-engine-retention.timer",
+        "oc-phone-links.service",
+        "usage-db-sample.timer",
+        "usage-db-backup.timer",
+        "engine-room.slice",
+    )
+    for unit_name in simulated_new_d2_units:
+        (fx["sys_dir"] / unit_name).write_text(f"[Unit]\nDescription=D2 {unit_name}\n", encoding="utf-8")
+
+    # Run staged c7_rollback.sh directly from out_dir in --dry-run-trace mode (zero live touches, no stubs needed)
+    trace_path = tmp_path / "dry-run-trace.jsonl"
+    proc_rb = subprocess.run(
+        [
+            "bash",
+            str(staged_script),
+            "--manifest",
+            str(manifest_path),
+            "--dry-run-trace",
+            str(trace_path),
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc_rb.returncode == 0, proc_rb.stderr
+    assert proc_rb.stdout.splitlines()[0] == EXPECTED_STATED_LOSS
+
+    # Verify byte-exact repo restoration + untouched d2/part2 and NEXUS
+    assert _git(fx["companion_repo"], "rev-parse", "HEAD") == fx["companion_sha"]
+    assert _git(fx["companion_repo"], "rev-parse", "refs/remotes/origin/main") == fx["companion_sha"]
+    assert _git(fx["companion_origin"], "rev-parse", "refs/heads/main") == fx["companion_sha"]
+    assert _git(fx["companion_repo"], "rev-parse", "refs/heads/d2/part2") == d2_part2_sha
+    assert _git(fx["quick_worker_repo"], "rev-parse", "HEAD") == fx["quick_worker_sha"]
+    assert _git(fx["quick_worker_origin"], "rev-parse", "refs/heads/master") == fx["quick_worker_sha"]
+    assert _git(fx["nexus_repo"], "rev-parse", "HEAD") == fx["nexus_sha"]
+
+    # Verify all 4 SQLite stores restored byte-identically, sidecars removed, PRAGMA integrity_check == ok
+    restored_engine = state_root / "engine/engine.sqlite3"
+    restored_host = state_root / "claude-headless/host.sqlite3"
+    restored_v2 = state_root / "manager-v2/v2.sqlite3"
+    restored_switch = state_root / "transcription-pane/chatgpt-switch.sqlite3"
+    assert _sha256(restored_engine) == _sha256(fx["engine_backup"])
+    assert _sha256(restored_host) == _sha256(fx["host_backup"])
+    assert _sha256(restored_v2) == raw_v2_sha
+    assert _sha256(restored_switch) == raw_switch_sha
+    assert not (state_root / "engine/engine.sqlite3-wal").exists()
+    assert not (state_root / "engine/engine.sqlite3-shm").exists()
+    assert not (state_root / "claude-headless/host.sqlite3-wal").exists()
+    for db_path in (restored_engine, restored_host, restored_v2, restored_switch):
+        conn = sqlite3.connect(f"{db_path.resolve().as_uri()}?mode=ro", uri=True)
+        try:
+            assert conn.execute("PRAGMA integrity_check").fetchall() == [("ok",)]
+        finally:
+            conn.close()
+
+    # Verify config, packages, sudoers, OpenCode files, state dirs
+    assert _sha256(fx["companion_repo"] / "scripts/.oc_config.json") == pre_oc_cfg_sha
+    assert _sha256(fx["companion_repo"] / "packages/seatbases.json") == pre_pkg_sha
+    assert not (fx["companion_repo"] / "packages/extra-d2.txt").exists()
+    assert _sha256(fx["sudoers_file"]) == pre_sudoers_sha
+    assert _sha256(fx["home_dir"] / ".config/opencode/opencode.json") == pre_opencode_json_sha
+    assert _sha256(fx["home_dir"] / "AGENTS.md") == pre_home_agents_sha
+    assert _sha256(fx["home_dir"] / ".local/share/opencode-companion/quick-worker/AGENTS.md") == pre_qw_agents_sha
+    assert (state_root / "allocator/marker.txt").read_text(encoding="utf-8") == "pre-c7-allocator\n"
+    assert not (state_root / "allocator/d2-extra.txt").exists()
+    assert not (state_root / "neon-close").exists()
+
+    # Verify pre-C7 units restored byte-identically, NEW D2 units and Step-8 journald drop-in removed
+    assert _sha256(fx["sys_dir"] / "oc-engine.service") == pre_engine_unit_sha
+    assert _sha256(fx["sys_dir"] / "oc-mail-claude.service") == pre_mail_unit_sha
+    assert _sha256(fx["sys_dir"] / "oc-desk-sweep.timer") == pre_desk_unit_sha
+    assert _sha256(fx["sys_dir"] / "engine-room-tools-.slice.d/50-session-memory.conf") == pre_dropin_sha
+    assert _sha256(fx["user_dir"] / "oc-strands.timer") == pre_strands_sha
+    assert not (fx["journald_dir"] / "journald-oc-oom.conf").exists()
+    for unit_name in simulated_new_d2_units:
+        assert not (fx["sys_dir"] / unit_name).exists(), f"NEW D2 unit left behind: {unit_name}"
+
+    # Verify dry-run trace covers steps (a), (b), (c), (d), (e) in exact order
+    trace = [json.loads(line) for line in trace_path.read_text(encoding="utf-8").splitlines() if line.strip()]
+    steps_seen = [row["step"] for row in trace]
+    assert steps_seen == sorted(steps_seen)
+    assert set(steps_seen) == {"a", "b", "c", "d", "e"}
+    e_cmds = [row["cmd"] for row in trace if row["step"] == "e"]
+    assert any("claude_manager_headless.sh" in " ".join(c) and "launch" in c for c in e_cmds)
+    assert e_cmds[0][-4:] == ["--model", "claude-opus-5-5", "--effort", "high"]
+    assert e_cmds[1][-2:] == ["call", "state"]
+    assert e_cmds[2][-2:] == ["call", "health"]
+    assert e_cmds[3][0] == "curl"
+
+
