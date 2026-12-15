@@ -748,14 +748,14 @@ def test_reduce_claude_uses_typed_queued_delivery_no_prose_steer_classifier(tmp_
 
 
 def test_history_locks_nonblocking_busy_or_blocking_os_flock_no_sleep_poll(world, monkeypatch):
-    path = Path(world.settings.lock_dir) / h.HISTORY_CAPTURE_LOCK_NAME
+    path = Path(world.settings.lock_dir) / h.HISTORY_LOCK_NAME
     path.parent.mkdir(parents=True, exist_ok=True)
     fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
     try:
         fcntl.flock(fd, fcntl.LOCK_EX)
         with pytest.raises(h.HistoryBusy):
-            with h.history_capture_lock(world.settings):
-                pytest.fail('a held capture lock was admitted')
+            with h.history_lock(world.settings, 'capture'):
+                pytest.fail('a held unified history lock was admitted')
     finally:
         os.close(fd)
     modes, actual = [], h.fcntl.flock
@@ -768,7 +768,10 @@ def test_history_locks_nonblocking_busy_or_blocking_os_flock_no_sleep_poll(world
     with h.history_lock(world.settings, 'sweep', blocking=True):
         pass
     acquisitions = [mode for mode in modes if mode != fcntl.LOCK_UN]
-    assert acquisitions == [fcntl.LOCK_EX, fcntl.LOCK_SH]
+    assert acquisitions == [fcntl.LOCK_EX]
+    assert not hasattr(h, 'HISTORY_CAPTURE_LOCK_NAME')
+    assert not hasattr(h, 'HISTORY_MAINTENANCE_LOCK_NAME')
+    assert not hasattr(h, 'history_capture_lock')
     assert 'sleep' not in inspect.getsource(h._history_file_lock)
     assert 'wait_seconds' not in inspect.signature(h.history_lock).parameters
 

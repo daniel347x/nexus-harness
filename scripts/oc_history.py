@@ -12,7 +12,7 @@ from __future__ import annotations
 
 import argparse
 from collections import Counter
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 import errno
@@ -1448,10 +1448,10 @@ def _archive_row(key, backend, ident, core, reduced, **fields):
 #   id=opc-history@archive,
 #   slice_labels=opc-history,opc-trim,
 #   kind=ast,
-#   comment=Copy native conversation bytes with Room-only attribution and exact name marks; enumerates post-C7 Neon via ordered Room.open_sessions(engine='antigravity', live=False) union paginated Room.purges_active + PK Room.session, capturing non-null transcript_path into archive.sqlite3 and history_captures with zero F_OFD_SETLK on ordinary live capture and leaving null transcript_path honestly uncaptured.,
+#   comment=Copy native conversation bytes with Room-only attribution and exact name marks under the unified history_lock when mutating; enumerates post-C7 Neon via ordered Room.open_sessions(engine='antigravity', live=False) union paginated Room.purges_active + PK Room.session, capturing non-null transcript_path into archive.sqlite3 and history_captures with zero F_OFD_SETLK on ordinary live capture and leaving null transcript_path honestly uncaptured.,
 # ]
 def archive(con, selection, *, sources=None, room=None, settings=None, engine_store=None,
-            recorded_by=None, require_caller=False, env=None):
+            recorded_by=None, require_caller=False, env=None, _lock_held=False):
     settings = oc_history_settings.load() if settings is None else settings
     sources = Sources(room=room) if sources is None else sources
     if require_caller and not selection.dry_run:
@@ -1463,6 +1463,14 @@ def archive(con, selection, *, sources=None, room=None, settings=None, engine_st
             env=env,
             caller=recorded_by,
         )
+    with (nullcontext() if (selection.dry_run or _lock_held) else history_lock(settings, 'archive', blocking=False)):
+        return _archive_body(
+            con, selection, sources=sources, room=room, settings=settings,
+            engine_store=engine_store, recorded_by=recorded_by, env=env,
+        )
+
+
+def _archive_body(con, selection, *, sources, room, settings, engine_store, recorded_by, env):
     report = {'archived': 0, 'unchanged': 0, 'failed': 0, 'skipped': 0,
               'written': [], 'failures': [], 'source_failures': [], 'facts_error': [],
               'incomplete': [], 'deferred': [], 'unresolved': [],
@@ -1688,9 +1696,6 @@ def archive(con, selection, *, sources=None, room=None, settings=None, engine_st
 
 
 HISTORY_LOCK_NAME = 'history-run.lock'
-HISTORY_MAINTENANCE_LOCK_NAME = 'history-maintenance.lock'
-HISTORY_CAPTURE_LOCK_NAME = 'history-capture.lock'
-_history_lock_held = threading.local()
 
 
 class HistoryBusy(RuntimeError):
@@ -1700,19 +1705,14 @@ class HistoryBusy(RuntimeError):
 
 
 @contextmanager
-def _history_file_lock(settings, verb, lock_name, *, blocking=False, shared=False, reentrant=False):
-    """Exactly one immediate or kernel-blocking flock call, never a timed poll."""
+def _history_file_lock(settings, verb, lock_name, *, blocking=False):
+    """Exactly one immediate or kernel-blocking exclusive OS flock call, never a timed poll."""
     path = Path(settings.lock_dir) / lock_name
-    held = getattr(_history_lock_held, 'paths', set())
-    if reentrant and path in held:
-        yield
-        return
     path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
-    mode = fcntl.LOCK_SH if shared else fcntl.LOCK_EX
     try:
         try:
-            fcntl.flock(fd, mode if blocking else mode | fcntl.LOCK_NB)
+            fcntl.flock(fd, fcntl.LOCK_EX if blocking else fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             raw = os.pread(fd, 4096, 0)
             try:
@@ -1720,20 +1720,13 @@ def _history_file_lock(settings, verb, lock_name, *, blocking=False, shared=Fals
             except ValueError:
                 holder = {'holder': 'not known'}
             raise HistoryBusy(holder) from None
-        if not shared:
-            os.ftruncate(fd, 0)
-            os.pwrite(fd, compact({'verb': verb, 'pid': os.getpid(),
-                'since': datetime.now(timezone.utc).isoformat()}).encode('utf-8'), 0)
-        if reentrant:
-            held.add(path)
-            _history_lock_held.paths = held
+        os.ftruncate(fd, 0)
+        os.pwrite(fd, compact({'verb': verb, 'pid': os.getpid(),
+            'since': datetime.now(timezone.utc).isoformat()}).encode('utf-8'), 0)
         try:
             yield
         finally:
-            if reentrant:
-                held.remove(path)
-            if not shared:
-                os.ftruncate(fd, 0)
+            os.ftruncate(fd, 0)
             fcntl.flock(fd, fcntl.LOCK_UN)
     finally:
         os.close(fd)
@@ -1743,27 +1736,12 @@ def _history_file_lock(settings, verb, lock_name, *, blocking=False, shared=Fals
 #   id=opc-history@history_lock,
 #   slice_labels=opc-history,
 #   kind=ast,
-#   comment=Serialize maintenance with one OS flock acquisition: interactive acts raise HistoryBusy immediately, scheduled sweep waits in the kernel with no local clock or wait cap.,
+#   comment=Serialize every mutating History act (capture, archive, sweep, capture_neon, compact-month, purge, replan, restore) on the ONE non-reentrant OS flock: interactive acts raise HistoryBusy immediately, attested job:oc-history-sweep waits in the kernel with no local clock or wait cap.,
 # ]
 @contextmanager
 def history_lock(settings, verb, *, blocking=False):
-    with _history_file_lock(settings, verb, HISTORY_MAINTENANCE_LOCK_NAME,
-                            blocking=blocking, reentrant=True):
-        with _history_file_lock(settings, verb, HISTORY_LOCK_NAME, blocking=blocking, shared=True):
-            yield
-
-
-# @beacon[
-#   id=opc-history@history_capture_lock,
-#   slice_labels=opc-history,
-#   kind=ast,
-#   comment=Admit one capture through the OS capture lock and shared run fence, without polling or a lock-wait deadline.,
-# ]
-@contextmanager
-def history_capture_lock(settings, *, blocking=False):
-    with _history_file_lock(settings, 'capture', HISTORY_CAPTURE_LOCK_NAME, blocking=blocking):
-        with _history_file_lock(settings, 'capture', HISTORY_LOCK_NAME, blocking=blocking, shared=True):
-            yield
+    with _history_file_lock(settings, verb, HISTORY_LOCK_NAME, blocking=blocking):
+        yield
 
 
 # @beacon[
@@ -1775,8 +1753,6 @@ def history_capture_lock(settings, *, blocking=False):
 @contextmanager
 def history_session_locks(settings, keys, verb, *, blocking=False):
     with ExitStack() as stack:
-        stack.enter_context(_history_file_lock(settings, verb, HISTORY_LOCK_NAME,
-                                               blocking=blocking, shared=True))
         for key in sorted(set(keys)):
             name = 'history-sessions/' + hashlib.sha256(key.encode('utf-8')).hexdigest() + '.lock'
             stack.enter_context(_history_file_lock(settings, verb, name, blocking=blocking))
@@ -1798,7 +1774,7 @@ def _run_receipt(con, verb, report):
 #   id=opc-history@capture,
 #   slice_labels=opc-history,
 #   kind=ast,
-#   comment=Capture every changed native conversation with no idle cutoff; attests I-13 job:oc-history-capture or aligned I-3 session caller when require_caller=True before any write, torn trailing records remain incomplete for this run only, missing sources and every OpenCode HTTP error remain failures, and no seal, trim or host action runs.,
+#   comment=Capture every changed native conversation with no idle cutoff under the unified non-blocking history_lock; attests I-13 job:oc-history-capture or aligned I-3 session caller when require_caller=True before any write, torn trailing records remain incomplete for this run only, missing sources and every OpenCode HTTP error remain failures, and no seal, trim or host action runs.,
 # ]
 def capture(con, settings=None, *, sources=None, room=None, engine_store=None,
             recorded_by=None, require_caller=False, env=None):
@@ -1812,11 +1788,11 @@ def capture(con, settings=None, *, sources=None, room=None, engine_store=None,
             env=env,
             caller=recorded_by,
         )
-    with history_capture_lock(settings, blocking=False):
+    with history_lock(settings, 'capture', blocking=False):
         extra = {'engine_store': engine_store} if engine_store is not None else {}
         result = archive(
             con, Selection(), sources=sources, room=room, settings=settings,
-            recorded_by=recorded_by, env=env, **extra)
+            recorded_by=recorded_by, env=env, _lock_held=True, **extra)
         result['state'] = 'failed' if result['failed'] else 'partial' if result['unresolved'] else 'ok'
         _run_receipt(con, 'capture', result)
         return result
@@ -1948,7 +1924,7 @@ def sweep(con, settings=None, *, sources=None, room=None, engine_store=None, blo
             extra = {'engine_store': engine_store} if engine_store is not None else {}
             result = archive(
                 con, Selection(), sources=sources, room=room, settings=settings,
-                recorded_by=recorded_by, env=env, **extra)
+                recorded_by=recorded_by, env=env, _lock_held=True, **extra)
             result['exports'] = export_archive(con, settings)
             purge_res = history_trim.sweep_purges(
                 con=con,
@@ -2927,7 +2903,7 @@ def main(argv=None):
             if args.replan:
                 if not args.key:
                     raise ValueError('purge --replan requires --key <target>')
-                result = history_trim.replan_purge(args.key, require_caller=True)
+                result = history_trim.replan_purge(args.key, settings=settings, require_caller=True)
                 print(compact(result))
                 return 0 if result.get('ok') else 1
             if args.batch:
@@ -3023,19 +2999,21 @@ def main(argv=None):
                     result = verify_archive(con, settings, program=program, keys=args.sessions)
                     print(compact(result))
                     return int(any(not item['ok'] for item in result['sessions']))
-                result = archive(
-                    con,
-                    Selection(
-                        program=program,
-                        sessions=set(args.sessions) if args.sessions is not None else None,
-                        all=args.all,
-                        dry_run=args.dry_run,
-                    ),
-                    settings=settings,
-                    recorded_by=attested_actor,
-                )
-                if not args.dry_run:
-                    result['exports'] = export_archive(con, settings)
+                with (nullcontext() if args.dry_run else history_lock(settings, 'archive', blocking=False)):
+                    result = archive(
+                        con,
+                        Selection(
+                            program=program,
+                            sessions=set(args.sessions) if args.sessions is not None else None,
+                            all=args.all,
+                            dry_run=args.dry_run,
+                        ),
+                        settings=settings,
+                        recorded_by=attested_actor,
+                        _lock_held=not args.dry_run,
+                    )
+                    if not args.dry_run:
+                        result['exports'] = export_archive(con, settings)
             print(compact(result))
             return int(bool(result.get('failed') or result.get('failures') or result.get('facts_error')
                             or result.get('exports', {}).get('failures')))

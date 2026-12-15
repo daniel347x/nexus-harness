@@ -18,7 +18,7 @@ Tolerated: warm prompts are not owed work (Room.owes_work's exact answer).
 from __future__ import annotations
 
 from collections import Counter
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, nullcontext
 from datetime import datetime, timezone
 import errno
 import fcntl
@@ -3222,6 +3222,7 @@ def purge_one(
     env=None,
     require_caller=False,
     now=None,
+    _lock_held=False,
 ):
     """Explicitly purge one rowed or foreign:* target under non-blocking history_lock."""
     settings = oc_history_settings.load() if settings is None else settings
@@ -3239,7 +3240,8 @@ def purge_one(
         else:
             caller_id = caller or 'operator'
 
-        stack.enter_context(history.history_lock(settings, 'purge', blocking=False))
+        if not _lock_held:
+            stack.enter_context(history.history_lock(settings, 'purge', blocking=False))
         if con is None:
             history.seed_missing(settings)
             con = history.open_archive(settings.archive_path)
@@ -3331,21 +3333,25 @@ def purge_one(
 
 
 def purge_batch(targets_or_file, **kwargs):
-    """Run explicit purge_one on each target independently; held targets hold alone (§3.9.4)."""
+    """Run explicit purge_one on each target independently under the unified history_lock (§3.9.4)."""
+    settings = oc_history_settings.load() if kwargs.get('settings') is None else kwargs['settings']
     if isinstance(targets_or_file, (str, Path)):
         raw_lines = Path(targets_or_file).read_text(encoding='utf-8').splitlines()
         targets = [line.strip() for line in raw_lines if line.strip() and not line.strip().startswith('#')]
     else:
         targets = [str(item).strip() for item in targets_or_file if str(item).strip()]
     results = []
-    for item in targets:
-        # Support optional "<target> <path>" or plain "<target>" lines in batch files.
-        parts = item.split(None, 1)
-        tgt = parts[0]
-        call_kwargs = dict(kwargs)
-        if len(parts) == 2 and not call_kwargs.get('paths'):
-            call_kwargs['paths'] = [parts[1].strip()]
-        results.append(purge_one(tgt, **call_kwargs))
+    with history.history_lock(settings, 'purge', blocking=False):
+        for item in targets:
+            # Support optional "<target> <path>" or plain "<target>" lines in batch files.
+            parts = item.split(None, 1)
+            tgt = parts[0]
+            call_kwargs = dict(kwargs)
+            call_kwargs['settings'] = settings
+            call_kwargs['_lock_held'] = True
+            if len(parts) == 2 and not call_kwargs.get('paths'):
+                call_kwargs['paths'] = [parts[1].strip()]
+            results.append(purge_one(tgt, **call_kwargs))
     return {
         'ok': all(r.get('ok') for r in results),
         'results': results,
@@ -3354,14 +3360,18 @@ def purge_batch(targets_or_file, **kwargs):
     }
 
 
-def replan_purge(target, *, room=None, store=None, caller=None, env=None, require_caller=False):
-    """Reset one sticky plan_returned row back to pending so the next sweep re-plans it (§3.9.4)."""
+def replan_purge(target, *, settings=None, room=None, store=None, caller=None, env=None,
+                 require_caller=False, _lock_held=False):
+    """Reset one sticky plan_returned row back to pending under history_lock (§3.9.4)."""
+    settings = oc_history_settings.load() if settings is None else settings
     norm_target = _normalize_target(target)
     with ExitStack() as stack:
         engine_store, reading = _open_store_and_room(stack, room=room, store=store)
         engine_store = _ensure_store(stack, engine_store, room=reading)
         if require_caller:
             _attested_session_caller(engine_store, caller=caller, env=env)
+        if not _lock_held:
+            stack.enter_context(history.history_lock(settings, 'replan', blocking=False))
         with engine_store.write('purge') as tx:
             p_ans = reading.purge(norm_target, tx=tx)
             if not isinstance(p_ans, dict) or p_ans.get('ok') is not True:
@@ -3892,11 +3902,11 @@ def restore_purged(
         row = dict(row)
         backend = row['backend']
         if backend == 'claude':
-            return _restore_claude_flow(con, settings, sources, host, result, row)
+            return _restore_claude_flow(con, settings, sources, host, result, row, _lock_held=True)
         if backend == 'opencode':
-            return _restore_opencode_flow(con, settings, sources, result, row, import_session)
+            return _restore_opencode_flow(con, settings, sources, result, row, import_session, _lock_held=True)
         if backend == 'antigravity':
-            return _restore_antigravity_flow(con, settings, sources, host, result, row, room, antigravity_root)
+            return _restore_antigravity_flow(con, settings, sources, host, result, row, room, antigravity_root, _lock_held=True)
         result['conversations'].append(_failed_item(key, backend, 'unsupported archived backend: ' + str(backend)))
         return _log_restore(result, settings)
 
@@ -4052,7 +4062,7 @@ def restore(key, *, con=None, settings=None, sources=None, host=None, room=None,
     )
 
 
-def _restore_claude_flow(con, settings, sources, host, result, row):
+def _restore_claude_flow(con, settings, sources, host, result, row, *, _lock_held=False):
     key = row['key']
     path = history.original_path(settings, row)
     item = _restore_item(row, path)
@@ -4065,7 +4075,7 @@ def _restore_claude_flow(con, settings, sources, host, result, row):
             item['original_verdict'] = error.kind
         return _log_restore(result, settings)
     keys = list(original['manifest']['witnesses'])
-    with history.history_lock(settings, 'restore', blocking=False):
+    with (nullcontext() if _lock_held else history.history_lock(settings, 'restore', blocking=False)):
         with history.history_session_locks(settings, keys, 'restore', blocking=False):
             try:
                 verified_keys = _restore_claude_original(original, sources, host, item)
@@ -4076,7 +4086,7 @@ def _restore_claude_flow(con, settings, sources, host, result, row):
     return _log_restore(result, settings)
 
 
-def _restore_opencode_flow(con, settings, sources, result, row, import_session):
+def _restore_opencode_flow(con, settings, sources, result, row, import_session, *, _lock_held=False):
     key = row['key']
     try:
         ordered = _restore_rows(con, key, sources)
@@ -4097,7 +4107,7 @@ def _restore_opencode_flow(con, settings, sources, result, row, import_session):
             return _log_restore(result, settings)
         prepared.append((member, path, original))
     keys = [member['key'] for member, _, _ in prepared]
-    with history.history_lock(settings, 'restore', blocking=False):
+    with (nullcontext() if _lock_held else history.history_lock(settings, 'restore', blocking=False)):
         with history.history_session_locks(settings, keys, 'restore', blocking=False):
             verified_keys = []
             for member, path, original in prepared:
@@ -4114,7 +4124,7 @@ def _restore_opencode_flow(con, settings, sources, result, row, import_session):
     return _log_restore(result, settings)
 
 
-def _restore_antigravity_flow(con, settings, sources, host, result, row, room, antigravity_root):
+def _restore_antigravity_flow(con, settings, sources, host, result, row, room, antigravity_root, *, _lock_held=False):
     key = row['key']
     path = history.original_path(settings, row)
     item = _restore_item(row, path)
@@ -4133,7 +4143,7 @@ def _restore_antigravity_flow(con, settings, sources, host, result, row, room, a
         if isinstance(error, history.OriginalUnusable):
             item['original_verdict'] = error.kind
         return _log_restore(result, settings)
-    with history.history_lock(settings, 'restore', blocking=False):
+    with (nullcontext() if _lock_held else history.history_lock(settings, 'restore', blocking=False)):
         with history.history_session_locks(settings, [key], 'restore', blocking=False):
             try:
                 verified_keys = _restore_antigravity_original(

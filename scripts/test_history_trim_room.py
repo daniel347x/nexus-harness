@@ -613,8 +613,8 @@ def test_trim_and_restore_use_os_flock_with_zero_sleep_polls(tmp_path):
         _insert_session(con, key, 'claude', ident, created_at=CREATED, pruned_at=555)
         sources = history.Sources(projects=projects)
         target = projects / 'slug' / (_uuid(21) + '.jsonl')
-        # Held maintenance OS flock: restore raises HistoryBusy at once with zero effects.
-        maintenance = Path(settings.lock_dir) / 'history-maintenance.lock'
+        # Held unified history OS flock: restore raises HistoryBusy at once with zero effects.
+        maintenance = Path(settings.lock_dir) / history.HISTORY_LOCK_NAME
         maintenance.parent.mkdir(parents=True, exist_ok=True)
         fd = os.open(maintenance, os.O_RDWR | os.O_CREAT, 0o600)
         try:
