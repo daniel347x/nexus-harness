@@ -13,6 +13,7 @@ from pathlib import Path
 from .errors import (EXECUTION_NOT_FOUND, INVALID_LIST_CURSOR, OPERATION_FAILED, QUESTIONS_NOT_READY,
                      QUESTION_REFUSED, READER_UNAVAILABLE, UNKNOWN_METHOD, decode_error, error_code, error_object,
                      is_reader_unavailable_reply)
+from . import host as _host
 from .host import SOCKET_PATH
 from .wire import IPC_LIMIT, read_packet, write_packet
 
@@ -226,8 +227,8 @@ async def alist_all(call, **params):
 #   comment=Exact local requests and durable cursors on fresh sockets: optional connect-only wait, explicit not-sent versus possible-send loss, no implicit resend or execution deadline. Raw operator/async observers stay fast by default.,
 # ]
 class Client:
-    def __init__(self, socket_path=SOCKET_PATH):
-        self.socket_path = str(socket_path)
+    def __init__(self, socket_path=None):
+        self.socket_path = str(_host.SOCKET_PATH if socket_path is None else socket_path)
 
     async def context(self, execution_id, generation):
         """Operator read; MCP uses its launch capability instead, never caller-selected identity."""

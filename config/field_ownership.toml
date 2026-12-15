@@ -2559,3 +2559,34 @@ table = "unit_notices"
 column = "observed_at"
 owner_script = "engine.supervision.notices.UnitNotices"
 moment = "recorded as the observing act's epoch timestamp at publication"
+
+# --- sessions D-3 additive core columns (2 rows, STATE_SCHEMA step 3, packet-d2d3-e / [ap:VU743F]) ---
+
+[[fields]]
+block = "engine.state.sessions"
+field = "cwd"
+plane = "managed"
+table = "sessions"
+column = "cwd"
+owner_script = "claude_headless.host; claude_headless.antigravity; C7 transfer"
+moment = "at Claude/Neon session birth inside sessions.start from start act cwd (absolute path; inherited on fork unless overridden; immutable; null on OpenCode; copied 1:1 from host record at C7)"
+
+[[fields]]
+block = "engine.state.sessions"
+field = "effort"
+plane = "managed"
+table = "sessions"
+column = "effort"
+owner_script = "claude_headless.host; claude_headless.antigravity; engine.state.sessions.next_generation; C7 transfer"
+moment = "at Claude/Neon session birth inside sessions.start from validated canonical effort (inherited on fork unless overridden; updated only by explicit operator resume in next_generation; null on OpenCode; copied 1:1 from host record at C7)"
+
+# --- programs F4 additive column (1 row, STATE_SCHEMA step 4, F4 LOCK [ap:Q3ACVR] §3.14.6) ---
+
+[[fields]]
+block = "engine.state.programs"
+field = "export_opt_out"
+plane = "managed"
+table = "programs"
+column = "export_opt_out"
+owner_script = "engine.state.programs.set_export_opt_out; oc_room._program_meta_set"
+moment = "explicitly declared by role:primary or program:[ap:CORE] holder inside Store.write('state') (NULL/0 exportable, 1 excluded from oc.sh export; NULL at birth and C7)"

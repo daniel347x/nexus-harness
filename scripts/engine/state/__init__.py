@@ -272,7 +272,7 @@ def check_tx_modules(
 #   id=engine.state@seal_write_modules,
 #   slice_labels=opc-data-map,opc-program-core,opc-seat-lifecycle,
 #   kind=ast,
-#   comment=Single-registry multi-module selector for Store.write(...) across bound X6/X7 fillers (CH-W): returns 'state' or canonical sorted tuple in ALLOWED_MODULE_COMPOSITIONS; paired with stop/start/seat/close/resume/reopen_write_modules and check_tx_modules.,
+#   comment=Single-registry multi-module selector for Store.write(...) across bound X6/X7 fillers (CH-W): returns 'state' or canonical sorted tuple in ALLOWED_MODULE_COMPOSITIONS; paired with stop/start/seat/close/resume/reopen/drain/failed_start_write_modules and check_tx_modules.,
 # ]
 def seal_write_modules() -> str | tuple[str, ...]:
     """Return 'state' or the canonical sorted Store.write tuple needed by bound X6/X7 fillers."""
@@ -311,3 +311,34 @@ def resume_write_modules() -> str | tuple[str, ...]:
 def reopen_write_modules() -> str | tuple[str, ...]:
     """Return 'state' or the canonical sorted Store.write tuple needed by bound X12 fillers."""
     return _write_modules_for(("X12",))
+
+
+def drain_write_modules() -> str | tuple[str, ...]:
+    """Return 'state' or the canonical sorted Store.write tuple needed by bound X12 fillers."""
+    return _write_modules_for(("X12",))
+
+
+def failed_start_write_modules() -> str | tuple[str, ...]:
+    """Return 'state' or the canonical sorted Store.write tuple needed by bound X6/X12 fillers."""
+    return _write_modules_for(("X6", "X12"))
+
+
+__all__ = [
+    "BoundFillerContext",
+    "CoreExtensions",
+    "FillerLoadError",
+    "StateRefused",
+    "VALID_EXTENSION_INTERFACES",
+    "VALID_FILLER_STORE_MODULES",
+    "check_tx_modules",
+    "close_write_modules",
+    "drain_write_modules",
+    "failed_start_write_modules",
+    "reopen_write_modules",
+    "require_executable_filler",
+    "resume_write_modules",
+    "seal_write_modules",
+    "seat_write_modules",
+    "start_write_modules",
+    "stop_write_modules",
+]

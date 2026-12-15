@@ -412,7 +412,7 @@ def _is_paused(paused_until: Any, now: float) -> bool:
 
 
 def _project_session_core(row: sqlite3.Row) -> dict[str, Any]:
-    """Project all 47 non-secret columns of `sessions` (40 core + 7 locked F1/F3; never `binding_sha256`)."""
+    """Project all 49 non-secret columns of `sessions` (42 core incl. D-3 cwd/effort + 7 locked F1/F3; never `binding_sha256`)."""
     return {
         "id": row["id"],
         "engine": row["engine"],
@@ -448,6 +448,8 @@ def _project_session_core(row: sqlite3.Row) -> dict[str, Any]:
         "program_kind": row["program_kind"],
         "transcript_path": row["transcript_path"],
         "run_dir": row["run_dir"],
+        "cwd": row["cwd"],
+        "effort": row["effort"],
         "run_scope": row["run_scope"],
         "drained_generation": row["drained_generation"],
         "close_on_done": bool(row["close_on_done"]),
@@ -1180,6 +1182,7 @@ class Room:
             "skyview": row["skyview"],
             "brief": row["brief"],
             "project_map": row["project_map"],
+            "export_opt_out": row["export_opt_out"],
             "lead": lead_id,
             "lead_state": lead_state,
             "lifecycle_not_recorded": row["lifecycle"] is None,
@@ -1192,11 +1195,11 @@ class Room:
     #   id=engine-room@Room.program,
     #   slice_labels=opc-room-api,opc-data-map,opc-program-core,
     #   kind=ast,
-    #   comment=Read one program by PK programs(id) with its held program:<id> lead via idx_sessions_seat_held, projecting all 21 core columns (excluded_families JSON-decoded), lead, lead_state, lifecycle_not_recorded, and first-match shows; refuses not_found when absent and skips live reads when tx is supplied or live is False.,
+    #   comment=Read one program by PK programs(id) with its held program:<id> lead via idx_sessions_seat_held, projecting all 22 columns (21 core + F4 export_opt_out, excluded_families JSON-decoded), lead, lead_state, lifecycle_not_recorded, and first-match shows; refuses not_found when absent and skips live reads when tx is supplied or live is False.,
     # ]
     @_query
     def program(self, handle: str, *, tx: Any = None, live: bool = True) -> dict[str, Any]:
-        """One program row (21 core columns), its held lead, and §2.3 first-match shows."""
+        """One program row (22 columns incl. export_opt_out), its held lead, and §2.3 first-match shows."""
         pid = _ap_handle(handle)
         now = float(self.clock())
         live_enabled = bool(live and tx is None)
@@ -1357,7 +1360,7 @@ class Room:
     #   id=engine-room@Room.session,
     #   slice_labels=opc-room-api,opc-data-map,opc-seat-lifecycle,
     #   kind=ast,
-    #   comment=Read one session strictly by PK sessions(id): projects all 47 non-secret columns (40 core + 7 locked F1/F3 cols, excluding binding_sha256), three-value OS process verdict, owes_work via engine.state.sessions.owes_work, passing, waiting_rings, oldest_refused, live turn/idle_since/tokens (tx is None and live only), and first-match shows with overlays; absent row refuses not_found before calling owes_work.,
+    #   comment=Read one session strictly by PK sessions(id): projects all 49 non-secret columns (42 core incl. D-3 cwd/effort + 7 locked F1/F3 cols, excluding binding_sha256), three-value OS process verdict, owes_work via engine.state.sessions.owes_work, passing, waiting_rings, oldest_refused, live turn/idle_since/tokens (tx is None and live only), and first-match shows with overlays; absent row refuses not_found before calling owes_work.,
     # ]
     @_query
     def session(self, session_id: str, *, tx: Any = None, live: bool = True) -> dict[str, Any]:
@@ -1677,6 +1680,89 @@ class Room:
                 for row in rows
             ]
             return self._answer(items=items)
+
+        if tx is not None:
+            return run(tx)
+        with self.store.read_snapshot() as snap:
+            return run(snap)
+
+    # @beacon[
+    #   id=engine-room@Room.sessions,
+    #   slice_labels=opc-room-api,opc-data-map,
+    #   kind=ast,
+    #   comment=Program-bounded keyset-paged session reader (Unit 5 B7): requires canonical program [ap:CORE], filters by close_requested bool via idx_sessions_program_close_requested (True) or idx_sessions_program (False), caps limit 1..500, orders id ASC with immutable id cursor, and projects each row via _project_session_view incl. I-9 process.,
+    # ]
+    @_query
+    def sessions(
+        self,
+        *,
+        program: str,
+        close_requested: bool = True,
+        limit: int = 200,
+        cursor: str | None = None,
+        tx: Any = None,
+        live: bool = True,
+    ) -> dict[str, Any]:
+        """Program-bounded keyset-paged sessions filtered by close_requested (Unit 5 B7)."""
+        pid = _ap_handle(program)
+        if not isinstance(close_requested, bool):
+            raise ValueError("close_requested must be a bool")
+        limit = _limit(limit)
+        if limit > 500:
+            raise ValueError("limit must be at most 500")
+        after_id = self._text_cursor("sessions", cursor)
+
+        if close_requested:
+            if after_id is None:
+                sql = (
+                    "SELECT * FROM sessions INDEXED BY idx_sessions_program_close_requested "
+                    "WHERE program = ? AND close_requested_at IS NOT NULL ORDER BY id ASC LIMIT ?"
+                )
+                args: list[Any] = [pid, limit + 1]
+            else:
+                sql = (
+                    "SELECT * FROM sessions INDEXED BY idx_sessions_program_close_requested "
+                    "WHERE program = ? AND close_requested_at IS NOT NULL AND id > ? ORDER BY id ASC LIMIT ?"
+                )
+                args = [pid, after_id, limit + 1]
+        else:
+            if after_id is None:
+                sql = (
+                    "SELECT * FROM sessions INDEXED BY idx_sessions_program "
+                    "WHERE program = ? AND close_requested_at IS NULL ORDER BY id ASC LIMIT ?"
+                )
+                args = [pid, limit + 1]
+            else:
+                sql = (
+                    "SELECT * FROM sessions INDEXED BY idx_sessions_program "
+                    "WHERE program = ? AND close_requested_at IS NULL AND id > ? ORDER BY id ASC LIMIT ?"
+                )
+                args = [pid, after_id, limit + 1]
+
+        live_enabled = bool(live and tx is None)
+
+        def run(reader: Any) -> dict[str, Any]:
+            rows = self._sql_read(sql, args, tx=reader)
+            more = len(rows) > limit
+            page = rows[:limit]
+            oc_active: set[str] | None = None
+            oc_loaded = False
+            if live_enabled and any(r["engine"] == "opencode" for r in page):
+                oc_active = _read_opencode_active()
+                oc_loaded = True
+            items = [
+                self._project_session_view(
+                    row,
+                    reader=reader,
+                    live_enabled=live_enabled,
+                    include_opencode_messages=False,
+                    opencode_active_loaded=oc_loaded,
+                    opencode_active=oc_active,
+                )
+                for row in page
+            ]
+            next_cursor = _cursor("sessions", items[-1]["id"]) if (more and items) else None
+            return self._answer(items=items, more=more, cursor=next_cursor)
 
         if tx is not None:
             return run(tx)

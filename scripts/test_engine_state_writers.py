@@ -178,11 +178,15 @@ def _seed_session(
     spool: str | None = None,
     read_offset: int | None = None,
     drained_generation: int | None = None,
+    cwd: str | None = None,
+    effort: str | None = None,
 ) -> None:
     is_host = engine in ("claude", "antigravity")
     eff_gen = (1 if is_host else None) if generation is None else generation
     eff_boot = ("boot-1" if is_host else None) if boot_id is None else boot_id
     eff_bind = _sha256(binding_secret) if binding_secret else (_sha256("tok-" + sid) if is_host else None)
+    eff_cwd = cwd if cwd is not None else ("/tmp/cwd" if is_host else None)
+    eff_effort = effort if effort is not None else ("high" if is_host else None)
     tx.execute(
         """INSERT INTO sessions (
             id, engine, program, socket, parent, role,
@@ -192,7 +196,7 @@ def _seed_session(
             covered_seq, stop_kind, stopped_at,
             context_tokens, context_window, context_at,
             started_at, started_by_job, close_requested_at, close_requested_by,
-            engine_session_id, program_kind, transcript_path, run_dir, run_scope,
+            engine_session_id, program_kind, transcript_path, run_dir, cwd, effort, run_scope,
             drained_generation, close_on_done, label, excluded_families, prompt_source
         ) VALUES (
             ?, ?, ?, NULL, NULL, ?,
@@ -202,7 +206,7 @@ def _seed_session(
             ?, NULL, NULL,
             NULL, NULL, NULL,
             100.0, ?, ?, NULL,
-            NULL, ?, NULL, ?, ?,
+            NULL, ?, NULL, ?, ?, ?, ?,
             ?, ?, NULL, NULL, NULL
         )""",
         (
@@ -228,6 +232,8 @@ def _seed_session(
             close_requested_at,
             "program" if program is not None else "freestanding",
             f"/tmp/run/{sid}" if is_host else None,
+            eff_cwd,
+            eff_effort,
             run_scope,
             drained_generation,
             close_on_done,
@@ -739,7 +745,7 @@ def test_stop_waits_on_passing_then_covers():
         res = sessions.stop(store, caller="ses_w1", covers=mid, kind="done", env={}, now=120.0, poll_interval=0.01)
         t.join(timeout=5.0)
 
-        assert res == {"covered_seq": 1, "changed": True}
+        assert res == {"covered_seq": 1, "changed": True, "closes": [], "seal": None}
         row = store.read("SELECT covered_seq, stop_kind, stopped_at FROM sessions WHERE id = 'ses_w1'")[0]
         assert row["covered_seq"] == 1
         assert row["stop_kind"] == "done"
@@ -806,7 +812,7 @@ def test_stop_close_requests_own_close_in_the_same_transaction(tmp_path, monkeyp
             _mark_passed(tx, m1["id"], passed_to="ses_w1", passed_seq=1)
 
         res = sessions.stop(store, caller="ses_w1", covers=m1["id"], kind="partial", close=True, env={}, now=200.0)
-        assert res == {"covered_seq": 1, "changed": True}
+        assert res == {"covered_seq": 1, "changed": True, "closes": [("ses_w1", None)], "seal": None}
         row = store.read(
             "SELECT covered_seq, stop_kind, close_requested_at, close_requested_by FROM sessions WHERE id = 'ses_w1'"
         )[0]
@@ -916,8 +922,14 @@ def test_seal_returns_waiting_messages():
             )
 
             res = programs.seal(tx, id="[ap:P10015]", caller="ses_mgr", env={}, now=150.0)
-            assert res["sealed"] is True
-            assert res["returned_waiting"] == 2
+            assert res == {
+                "id": "[ap:P10015]",
+                "sealed": True,
+                "already_sealed": False,
+                "returned": [f"M-{m_prog['id']}", f"M-{m_sess['id']}"],
+                "closed": [("ses_w1", None)],
+                "tenures_ended": [],
+            }
 
             for mid in (m_prog["id"], m_sess["id"]):
                 r = tx.execute("SELECT state, returned_why FROM messages WHERE id = ?", (mid,)).fetchone()
@@ -949,6 +961,7 @@ def test_hold_read_inside_each_setter():
                 lambda: programs.set_pointers(tx, id="[ap:P10016]", brief="[ap:BRF001]", caller="ses_mgr", env={}),
                 lambda: programs.seal(tx, id="[ap:P10016]", caller="ses_mgr", env={}),
                 lambda: programs.reopen(tx, id="[ap:P10016]", caller="ses_mgr", env={}),
+                lambda: programs.set_export_opt_out(tx, id="[ap:P10016]", opt_out=True, caller="ses_mgr", env={}),
             ):
                 with pytest.raises(StateRefused) as exc:
                     call()
@@ -1486,7 +1499,10 @@ def test_seal_ends_tenures_closes_open_sessions_calls_x6_x7_and_leaves_passing_r
                 now=200.0,
             )
             assert seal1["sealed"] is True
-            assert set(seal1["closed_sessions"]) == {"agy_lead", "ses_worker"}
+            assert seal1["already_sealed"] is False
+            assert set(seal1["closed"]) == {("agy_lead", 1), ("ses_worker", None)}
+            assert seal1["tenures_ended"] == ["program:[ap:P10024]"]
+            assert f"M-{gone_ring_id}" in seal1["returned"]
             assert sessions.holds(tx, "agy_lead", "program:[ap:P10024]") is False
             ring1 = tx.execute("SELECT state, returned_why FROM messages WHERE id = ?", (gone_ring_id,)).fetchone()
             assert ring1["state"] == "returned" and ring1["returned_why"] == "sealed"
@@ -1509,7 +1525,14 @@ def test_seal_ends_tenures_closes_open_sessions_calls_x6_x7_and_leaves_passing_r
 
             # Idempotent repeat seal is a no-op with zero extra X7 calls.
             repeat = programs.seal(tx, id="[ap:P10025]", attested_actor=True, door="app:phone", env={}, now=220.0)
-            assert repeat == {"id": "[ap:P10025]", "sealed": False, "closed_sessions": [], "returned_waiting": 0}
+            assert repeat == {
+                "id": "[ap:P10025]",
+                "sealed": False,
+                "already_sealed": True,
+                "returned": [],
+                "closed": [],
+                "tenures_ended": [],
+            }
             assert len(x7_events) == 1
     finally:
         store.close()
@@ -1614,7 +1637,7 @@ def test_stop_already_covered_input_is_total_noop(tmp_path, monkeypatch):
         res_new = sessions.stop(
             store, caller="ses_qlead", covers=m_new["id"], kind="waiting", stance_note="holding", env={}, now=200.0,
         )
-        assert res_new == {"covered_seq": 2, "changed": True}
+        assert res_new == {"covered_seq": 2, "changed": True, "closes": [], "seal": None}
         assert hook_hits == {"X5": 1, "X6": 0, "X7": 0}
 
         # Now an older --done + --close + stance stop covering seq=1 arrives -> TOTAL NO-OP FIRST!
@@ -1629,7 +1652,7 @@ def test_stop_already_covered_input_is_total_noop(tmp_path, monkeypatch):
             env={},
             now=250.0,
         )
-        assert res_old == {"covered_seq": 2, "changed": False}
+        assert res_old == {"covered_seq": 2, "changed": False, "closes": [], "seal": None}
         assert hook_hits == {"X5": 1, "X6": 0, "X7": 0}
 
         sess = store.read(
@@ -1853,7 +1876,17 @@ def test_stop_close_on_done_and_quick_lead_done_seals_unless_keep_mark(tmp_path,
         x6_calls.clear()
         x7_calls.clear()
         res_q1 = sessions.stop(store, caller="ses_q1_lead", covers=mq1_done["id"], kind="done", env={}, now=200.0)
-        assert res_q1 == {"covered_seq": 1, "changed": True}
+        assert res_q1["covered_seq"] == 1
+        assert res_q1["changed"] is True
+        assert res_q1["closes"] == []
+        assert res_q1["seal"] == {
+            "id": "[ap:QS0001]",
+            "sealed": True,
+            "already_sealed": False,
+            "returned": [f"M-{mq1_wait_prog['id']}", f"M-{mq1_wait_worker['id']}"],
+            "closed": [("ses_q1_lead", None), ("ses_q1_worker", None)],
+            "tenures_ended": ["program:[ap:QS0001]"],
+        }
         p1 = store.read("SELECT lifecycle, sealed_at, sealed_by, stance FROM programs WHERE id = '[ap:QS0001]'")[0]
         assert p1["lifecycle"] == "sealed"
         assert p1["sealed_at"] == 200.0
@@ -1873,7 +1906,17 @@ def test_stop_close_on_done_and_quick_lead_done_seals_unless_keep_mark(tmp_path,
         # Scenario 3: quick lead --done with a CLEARED keep mark still seals [ap:QS0002].
         x7_calls.clear()
         res_q2 = sessions.stop(store, caller="ses_q2_lead", covers=mq2_done["id"], kind="done", env={}, now=250.0)
-        assert res_q2 == {"covered_seq": 1, "changed": True}
+        assert res_q2["covered_seq"] == 1
+        assert res_q2["changed"] is True
+        assert res_q2["closes"] == []
+        assert res_q2["seal"] == {
+            "id": "[ap:QS0002]",
+            "sealed": True,
+            "already_sealed": False,
+            "returned": [],
+            "closed": [("ses_q2_lead", None)],
+            "tenures_ended": ["program:[ap:QS0002]"],
+        }
         p2 = store.read("SELECT lifecycle, sealed_by FROM programs WHERE id = '[ap:QS0002]'")[0]
         assert p2["lifecycle"] == "sealed" and p2["sealed_by"] == "ses_q2_lead"
         assert len(x7_calls) == 1 and x7_calls[0]["program"] == "[ap:QS0002]"
@@ -1883,7 +1926,7 @@ def test_stop_close_on_done_and_quick_lead_done_seals_unless_keep_mark(tmp_path,
         x6_calls.clear()
         x7_calls.clear()
         res_q3 = sessions.stop(store, caller="ses_q3_lead", covers=mq3_done["id"], kind="done", env={}, now=300.0)
-        assert res_q3 == {"covered_seq": 1, "changed": True}
+        assert res_q3 == {"covered_seq": 1, "changed": True, "closes": [("ses_q3_lead", None)], "seal": None}
         p3 = store.read("SELECT lifecycle, sealed_at, sealed_by, stance FROM programs WHERE id = '[ap:QS0003]'")[0]
         assert p3["lifecycle"] == "open"
         assert p3["sealed_at"] is None and p3["sealed_by"] is None
@@ -1900,7 +1943,7 @@ def test_stop_close_on_done_and_quick_lead_done_seals_unless_keep_mark(tmp_path,
         x6_calls.clear()
         x7_calls.clear()
         res_f4 = sessions.stop(store, caller="ses_f4_lead", covers=mf4_done["id"], kind="done", env={}, now=350.0)
-        assert res_f4 == {"covered_seq": 1, "changed": True}
+        assert res_f4 == {"covered_seq": 1, "changed": True, "closes": [], "seal": None}
         p4 = store.read("SELECT lifecycle, sealed_at, stance FROM programs WHERE id = '[ap:FS0004]'")[0]
         assert p4["lifecycle"] == "open" and p4["sealed_at"] is None and p4["stance"] == "done"
         assert store.read("SELECT holds_seat, close_requested_at FROM sessions WHERE id = 'ses_f4_lead'")[0]["holds_seat"] == 1
@@ -2628,6 +2671,10 @@ def test_x11_per_engine_proofs_and_neon_immutable_setup_receipt():
         assert sessions.x11_prove_claim(
             ["rule:no_chinese"], engine="antigravity", model="google/gemini-4-neon",
             requested_model=None, requested_ladder="safe_ladder", catalog=_CATALOG,
+        )["code"] == "not_proved"
+        assert sessions.x11_prove_claim(
+            ["rule:no_chinese"], engine="antigravity", model="google/gemini-4-neon",
+            requested_model="google/gemini-4-neon", requested_ladder="safe_ladder", catalog=_CATALOG,
         )["proved"] is True
         assert sessions.x11_prove_claim(
             ["rule:no_chinese"], engine="opencode", model=None,

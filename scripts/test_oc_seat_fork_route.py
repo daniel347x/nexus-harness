@@ -77,11 +77,11 @@ def _seed_store():
     with store.write("state") as tx:
         tx.execute(
             """INSERT INTO sessions (
-                id, engine, role, model, generation, boot_id, binding_sha256, run_dir,
+                id, engine, role, model, generation, boot_id, binding_sha256, run_dir, cwd, effort,
                 context_tokens, context_window, context_at,
                 program_kind, close_on_done, holds_seat, covered_seq, started_at
             ) VALUES (
-                'cc-mgr-1', 'claude', 'manager', 'anthropic/claude-opus-5-5', 1, 'boot-1', ?, '/tmp/r',
+                'cc-mgr-1', 'claude', 'manager', 'anthropic/claude-opus-5-5', 1, 'boot-1', ?, '/tmp/r', '/tmp/cwd', 'high',
                 50000, 100000, 100.0,
                 'freestanding', 0, 0, 0, 100.0
             )""",
@@ -117,12 +117,12 @@ def _seed_store():
         # Bases in unprotected & protected programs across all 3 engines
         tx.execute(
             """INSERT INTO sessions (
-                id, engine, program, role, model, requested_model, generation, boot_id, binding_sha256, run_dir,
+                id, engine, program, role, model, requested_model, generation, boot_id, binding_sha256, run_dir, cwd, effort,
                 program_kind, close_on_done, holds_seat, covered_seq, started_at
             ) VALUES
-                ('base_claude_p', 'claude', '[ap:PRG402]', 'base', 'anthropic/claude-opus-5-5', 'anthropic/claude-opus-5-5', 1, 'b', ?, '/tmp/r', 'program', 0, 0, 0, 100.0),
-                ('base_neon_p', 'antigravity', '[ap:PRG402]', 'base', 'antigravity/gemini-4-neon', 'antigravity/gemini-4-neon', 1, 'b', ?, '/tmp/r', 'program', 0, 0, 0, 100.0),
-                ('base_claude_null', 'claude', '[ap:PRG401]', 'base', NULL, 'anthropic/claude-opus-5-5', 1, 'b', ?, '/tmp/r', 'program', 0, 0, 0, 100.0)
+                ('base_claude_p', 'claude', '[ap:PRG402]', 'base', 'anthropic/claude-opus-5-5', 'anthropic/claude-opus-5-5', 1, 'b', ?, '/tmp/r', '/tmp/cwd', 'high', 'program', 0, 0, 0, 100.0),
+                ('base_neon_p', 'antigravity', '[ap:PRG402]', 'base', 'antigravity/gemini-4-neon', 'antigravity/gemini-4-neon', 1, 'b', ?, '/tmp/r', '/tmp/cwd', 'xhigh', 'program', 0, 0, 0, 100.0),
+                ('base_claude_null', 'claude', '[ap:PRG401]', 'base', NULL, 'anthropic/claude-opus-5-5', 1, 'b', ?, '/tmp/r', '/tmp/cwd', 'high', 'program', 0, 0, 0, 100.0)
             """,
             (b_hash, b_hash, b_hash),
         )
@@ -149,22 +149,28 @@ class _FakeHost:
         self._n += 1
         self.calls.append((method, params))
         sid = f"fork_out_{self._n}"
-        if self.store is not None and method in ("start_session", "fork_base"):
+        if self.store is not None and (
+            method in ("launch", "fork")
+            or (method == "antigravity" and params.get("operation") in ("launch", "fork"))
+        ):
+            eng = "antigravity" if method == "antigravity" else "claude"
             with self.store.write("state") as tx:
                 tx.execute(
                     """INSERT INTO sessions (
                         id, engine, program, socket, parent, role, model, requested_model,
-                        generation, boot_id, run_dir, program_kind, close_on_done, holds_seat, covered_seq, started_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, 'boot-1', '/tmp/r', ?, 0, 0, 0, 105.0)""",
+                        generation, boot_id, run_dir, cwd, effort, program_kind, close_on_done, holds_seat, covered_seq, started_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, 'boot-1', '/tmp/r', ?, ?, ?, 0, 0, 0, 105.0)""",
                     (
                         sid,
-                        params.get("engine", "claude"),
+                        eng,
                         params.get("program"),
-                        params.get("socket"),
+                        params.get("socket_handle"),
                         params.get("parent"),
                         params.get("role", "worker"),
                         params.get("model"),
-                        params.get("requested_model"),
+                        params.get("model"),
+                        params.get("cwd") or "/tmp/cwd",
+                        params.get("effort") or "high",
                         "program" if params.get("program") else "freestanding",
                     ),
                 )
@@ -203,7 +209,9 @@ def test_fork_takes_the_bases_engine_without_backend_for(monkeypatch):
             env={"OPENCODE_SESSION_ID": "ses_mgr_1"},
         )
         assert rc == 0
-        assert host.calls[0][1]["engine"] == "antigravity"
+        assert host.calls[0][0] == "antigravity"
+        assert host.calls[0][1]["operation"] == "fork"
+        assert host.calls[0][1]["source_execution_id"] == "base_neon_p"
     finally:
         store.close()
 
@@ -621,7 +629,8 @@ def test_self_fork_context_limit_refuses_at_or_above_and_not_known_unless_overri
             catalog=_CATALOG,
         )
         assert res["session"] == "fork_out_1"
-        assert host.calls[0][1]["override_context"] is True
+        assert host.calls[0][0] == "fork"
+        assert host.calls[0][1]["start_args"]["override_context"] is True
 
         # OpenCode R9: exact (providerID, id) live oc_models() — unmatched model reads not known, refuses without override!
         monkeypatch.setattr(
