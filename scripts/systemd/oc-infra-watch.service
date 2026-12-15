@@ -1,0 +1,25 @@
+[Unit]
+Description=Engine infrastructure watch (opencode-companion oc.sh engine infra-watch): declared unit observations
+Documentation=file:@REPO@/docs/REFERENCE.md
+After=local-fs.target network-online.target
+Wants=network-online.target
+
+[Service]
+# Destination 2 infrastructure watch (U4-P10 duty 2, Design §3.15.4 / §3.15.5):
+# - Watches strictly the declared unit list on each unit's owner manager (never reads its own unit).
+# - Per-run deadline basis: new at C7, zero prior healthy systemd runs; 3600 s rule floor under
+#   [ap:ERSQ0A] on Desk D-504's reading (q1, q2) as Manager, not Dan's words; TimeoutStopSec=3600 bounds
+#   ExecStopPost= (Desk D-481).
+# - User manager XDG_RUNTIME_DIR written at install for systemctl --user reads and pass launches.
+Type=oneshot
+User=@USER@
+Group=@USER@
+Environment=HOME=@HOME@
+Environment=XDG_RUNTIME_DIR=/run/user/@UID@
+Environment=PYTHONDONTWRITEBYTECODE=1
+ExecStart=/bin/bash "@OC_SH@" engine infra-watch
+ExecStopPost=/bin/bash "@OC_SH@" engine stopped
+TimeoutStartSec=3600
+TimeoutStopSec=3600
+Nice=5
+ProtectSystem=full

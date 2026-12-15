@@ -2,9 +2,8 @@
 Description=The engine's daily pass once a day at 11:30 UTC (opencode-companion oc.sh engine daily)
 
 [Timer]
-# Installed and started by `oc.sh engine install`, beside the keeper and the engine check. Once a day, never more: the
-# one-minute check (oc-engine-check.timer) keeps the easy facts; this pass is for what a script gets wrong ([ap:ZHTJD0]).
-# Not persistent: a day the machine was off at 11:30 UTC is skipped, never run at boot before the Claude host is up.
+# Installed and started by `oc.sh engine install`, beside oc-engine.service and oc-infra-watch.timer.
+# Not persistent: a day the machine was off at 11:30 UTC is skipped, never run at boot before services are up.
 OnCalendar=*-*-* 11:30:00 UTC
 Persistent=false
 AccuracySec=1min

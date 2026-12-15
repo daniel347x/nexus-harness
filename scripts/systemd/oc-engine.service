@@ -1,20 +1,31 @@
 [Unit]
-Description=The Engine Room's engine (opencode-companion oc.sh engine run): the keeper, one pass every 5 s
+Description=The Engine Room's engine (opencode-companion oc.sh engine run): single-job mail delivery loop
 Documentation=file:@REPO@/docs/REFERENCE.md
 After=local-fs.target network-online.target
 Wants=network-online.target
+OnFailure=oc-engine-alert.service
 
 [Service]
-# The keeper (spec [ap:D0GOY0] §5): wakes whoever holds a standing role when a duty is due, sends the inbox's batch,
-# recovers a standing seat proved dead and tells the Manager. A system unit, not a user one: user units die with a home
-# wipe. It waits for OpenCode, the Claude host and a Workflowy tab before its first recovery; a step that cannot read
-# says so and runs again next pass. The tripwire's halt freezes it (DEFAULT_TIMERS['system'] lists oc-engine).
-Type=simple
+# Destination 2 single-job mail delivery loop (U4-P2, Design §3.15.3 / §7):
+# - Dan's approved 1-hour loop watchdog ([ap:GFLHZS]): Type=notify, NotifyAccess=main, 3600s watchdog.
+# - W2 attribution (Desk D-476 / D-510 reading of [ap:GFLHZS], not Dan's verbatim words):
+#   explicit 3600s start, stop, and abort deadlines written below (no 90s systemd default).
+# - User manager XDG_RUNTIME_DIR written at install so ExecStopPost= and user launches reach
+#   the user manager without a code default (Desk D-504 point 2).
+# - Exit 75 (StaleBuildError) is not restarted.
+Type=notify
+NotifyAccess=main
 User=@USER@
 Group=@USER@
 Environment=HOME=@HOME@
+Environment=XDG_RUNTIME_DIR=/run/user/@UID@
 Environment=PYTHONDONTWRITEBYTECODE=1
 ExecStart=/bin/bash "@OC_SH@" engine run
+ExecStopPost=/bin/bash "@OC_SH@" engine stopped
+WatchdogSec=3600
+TimeoutStartSec=3600
+TimeoutStopSec=3600
+TimeoutAbortSec=3600
 Restart=always
 RestartSec=10
 RestartPreventExitStatus=75

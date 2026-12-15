@@ -1,18 +1,37 @@
-"""Mail.send: the single Destination 2 sending door over Unit 2's core `messages` table (U4-P1).
+"""Mail: Destination 2 sending door (`Mail.send`, U4-P1) and single-job loop pass (`Mail.step`, U4-P2).
 
-Resolves callers strictly via I-3 (session identity + check_caller, kernel-attested listed unit +
-act, or system sender in {'engine', 'claude-host'}) with zero caller-supplied raw sender override,
-validates closed sendable kinds, locked §5.5 wakes, explicit delivery, root-only supersedes, and
-session-sender reply addresses for answers, and delegates once to engine.state.messages.send_message.
+`Mail.send` resolves callers strictly via I-3 (session identity + check_caller, kernel-attested listed unit +
+act, or system sender in {'engine', 'claude-host'}) with zero caller-supplied raw sender override, validates
+closed sendable kinds, locked §5.5 wakes, explicit delivery, root-only supersedes, and session-sender reply
+addresses for answers, and delegates once to `engine.state.messages.send_message`.
+
+`Mail.step` runs one bounded single-job loop pass reading only SQLite rows, `/proc` via I-9, and
+`/var/lib/oc-tripwire/halt.lock` outside SQLite (zero engine/host calls): settles dead claims, returns
+superseded and session-closed waiting rows (never sealed-program waiting rows), picks the oldest due waiting
+message per target session (evaluating X11 read-only and required F8 gate `X21` when halted), and launches
+transient user units (`oc-pass-<id>-<k>`, `oc-pass-recovery-<id>-<k>`, `oc-settle-<id>-<claims>`).
 """
 from __future__ import annotations
 
+from collections.abc import Callable, Mapping
+from pathlib import Path
+import subprocess
+import sys
 import time
-from typing import Any, Mapping
+import traceback
+from typing import Any
 
-from ..state import StateRefused
-from ..state import messages as state_messages
-from ..store import Store, Tx
+from published_source import stable_entry
+
+from .. import identity
+from ..state import (
+    CoreExtensions,
+    StateRefused,
+    messages as state_messages,
+    process as state_process,
+    require_executable_filler,
+)
+from ..store import StaleBuildError, Store, Tx
 from .vocab import (
     DELIVERIES,
     SENDABLE_KINDS,
@@ -21,16 +40,130 @@ from .vocab import (
     parse_record_ap,
     parse_wake,
 )
+from .worker import (
+    DEFAULT_HALT_LOCK,
+    _is_seat_address,
+    _maybe_carry_on_holder_change,
+    _next_passed_seq,
+    _record_not_known_with_notice,
+    _target_program_lifecycle,
+    check_claim_predicates,
+    read_halt_lock,
+)
+
+
+def default_oc_sh() -> Path:
+    """Canonical stable path to scripts/oc.sh for launched transient units."""
+    return stable_entry("scripts/oc.sh", origin=__file__)
+
+
+def build_pass_unit_cmd(
+    message_id: int,
+    next_claims: int,
+    *,
+    halt_incident: str | None = None,
+    halt_lock_path: Path | str = DEFAULT_HALT_LOCK,
+    oc_sh: Path | str | None = None,
+) -> list[str]:
+    """Build the exact `systemd-run --user` command for one pass unit (ordinary or X-13 recovery)."""
+    launcher = str(default_oc_sh() if oc_sh is None else Path(oc_sh))
+    if halt_incident is None:
+        unit_name = f"oc-pass-{message_id}-{next_claims}"
+        return [
+            "systemd-run",
+            "--user",
+            "--no-block",
+            "--collect",
+            "--unit",
+            unit_name,
+            "-p",
+            f"ConditionPathExists=!{Path(halt_lock_path)}",
+            "/bin/bash",
+            launcher,
+            "engine",
+            "pass-one",
+            str(message_id),
+        ]
+    unit_name = f"oc-pass-recovery-{message_id}-{next_claims}"
+    return [
+        "systemd-run",
+        "--user",
+        "--no-block",
+        "--collect",
+        "--unit",
+        unit_name,
+        "/bin/bash",
+        launcher,
+        "engine",
+        "pass-one",
+        str(message_id),
+        "--halt-incident",
+        halt_incident,
+    ]
+
+
+def build_settle_unit_cmd(
+    message_id: int,
+    claims: int,
+    *,
+    oc_sh: Path | str | None = None,
+) -> list[str]:
+    """Build the exact `systemd-run --user` command for one OpenCode settler unit."""
+    launcher = str(default_oc_sh() if oc_sh is None else Path(oc_sh))
+    unit_name = f"oc-settle-{message_id}-{claims}"
+    return [
+        "systemd-run",
+        "--user",
+        "--no-block",
+        "--collect",
+        "--unit",
+        unit_name,
+        "/bin/bash",
+        launcher,
+        "engine",
+        "settle-one",
+        str(message_id),
+    ]
+
+
+def _default_launch_unit(cmd: list[str]) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(cmd, capture_output=True, text=True)
+
+
+class _ReadOnlyCursor:
+    """Minimal cursor adapter returned by `_ReadOnlyTxView.execute`."""
+
+    def __init__(self, rows: list[Any]) -> None:
+        self._rows = rows
+
+    def fetchone(self) -> Any:
+        return self._rows[0] if self._rows else None
+
+    def fetchall(self) -> list[Any]:
+        return list(self._rows)
+
+
+class _ReadOnlyTxView:
+    """Read-only `.execute()`/`.read()` view over `Store.read_snapshot()` enforcing zero writes."""
+
+    def __init__(self, snap: Any) -> None:
+        self._snap = snap
+
+    def execute(self, sql: str, args: Any = ()) -> _ReadOnlyCursor:
+        return _ReadOnlyCursor(self._snap.read(sql, args))
+
+    def read(self, sql: str, args: Any = ()) -> list[Any]:
+        return self._snap.read(sql, args)
 
 
 # @beacon[
 #   id=msg@Mail,
 #   slice_labels=opc-mail,opc-engine,
 #   kind=ast,
-#   comment=Destination 2 Mail facade over Unit 2's core state.messages table and Store.write('state'): holds only store and clock, with Mail.send as the single sending door.,
+#   comment=Destination 2 Mail facade over Unit 2's core state.messages table and Store.write('state'): holds store and clock only, exposing Mail.send (single sending door, U4-P1) and Mail.step (single-job loop pass, U4-P2).,
 # ]
 class Mail:
-    """Single Destination 2 sending door over the core `messages` table."""
+    """Single Destination 2 sending door (`send`) and single-job loop pass (`step`) over core `messages`."""
 
     def __init__(self, store: Store, *, clock=time.time) -> None:
         self.store = store
@@ -149,35 +282,394 @@ class Mail:
         with self.store.write("state") as cur_tx:
             return _commit(cur_tx)
 
+    # @beacon[
+    #   id=msg@Mail.step,
+    #   slice_labels=opc-mail,opc-engine,
+    #   kind=ast,
+    #   comment=Single-job Destination 2 loop pass (U4-P2 + X-13 SH-U4-02) making zero engine/host calls: settles dead claims via I-9 (leaving not known passing), returns superseded/session-closed waiting rows (never sealed), evaluates due waiting rows with read-only X11 and halt.lock/X21 gate, and launches transient oc-pass, oc-pass-recovery, and oc-settle user units with independent per-item transactions so any raise rolls back alone, journals its traceback to stderr, and suppresses WATCHDOG=1.,
+    # ]
+    def step(
+        self,
+        *,
+        now: float | None = None,
+        halt_lock_path: Path | str = DEFAULT_HALT_LOCK,
+        launch_unit: Callable[[list[str]], Any] | None = None,
+        read_proc: Callable[..., str] = state_process.read_process,
+        boot_id_path: Path = state_process.BOOT_ID_PATH,
+        exts: CoreExtensions | None = None,
+        catalog: Mapping[str, Any] | None = None,
+        oc_sh: Path | str | None = None,
+    ) -> dict[str, Any]:
+        """Run one bounded single-job loop pass reading only SQLite rows, `/proc` (I-9), and `halt.lock`."""
+        ts = float(self.clock()) if now is None else float(now)
+        launcher = _default_launch_unit if launch_unit is None else launch_unit
+        oc_sh_path = default_oc_sh() if oc_sh is None else Path(oc_sh)
 
-# -----------------------------------------------------------------------------
-# Q1 Option A import-only shims so untouched forbidden engine/msg/__init__.py and
-# engine/msg/worker.py still import cleanly in checkpoint 4a. Unreachable on all
-# 4a paths; deleted in checkpoints 4b/4e with worker.py and __init__.py.
+        # Read halt.lock once per pass outside SQLite (X-13 SH-U4-02).
+        lock_state, lock_incident = read_halt_lock(halt_lock_path)
 
-_RETIRED_STUB_MSG = "retired; deleted in 4b/4e"
+        settled: list[dict[str, Any]] = []
+        returned: list[dict[str, Any]] = []
+        picked: list[dict[str, Any]] = []
+        launched: list[dict[str, Any]] = []
+        settlers_launched: list[dict[str, Any]] = []
+        errors: list[str] = []
 
+        def _run_tx(label: str, fn: Callable[[Tx], Any]) -> Any:
+            try:
+                with self.store.write("state") as cur_tx:
+                    return fn(cur_tx)
+            except StaleBuildError:
+                raise
+            except Exception as exc:  # noqa: BLE001 — roll back alone, journal traceback, withhold WATCHDOG=1
+                traceback.print_exc(file=sys.stderr)
+                errors.append(f"{label}: {type(exc).__name__}: {exc}")
+                return None
 
-class WorkerWitness:
-    def __init__(self, *_args: Any, **_kwargs: Any) -> None:
-        raise NotImplementedError(_RETIRED_STUB_MSG)
+        # Step 1: Settle dead claims via I-9 (alive / not known stay passing).
+        passing_rows: list[dict[str, Any]] = []
+        target_engines: dict[str, str] = {}
+        with self.store.read_snapshot() as snap:
+            for raw in snap.read("SELECT * FROM messages WHERE state = 'passing' ORDER BY id ASC"):
+                item = dict(raw)
+                passing_rows.append(item)
+                pt = item.get("passed_to")
+                if pt and pt not in target_engines:
+                    srows = snap.read("SELECT engine FROM sessions WHERE id = ?", (pt,))
+                    if srows:
+                        target_engines[pt] = srows[0]["engine"]
 
+        for row in passing_rows:
+            mid = int(row["id"])
+            pstate = read_proc(row["claim_pid"], row["claim_start"], row["claim_boot"])
+            if pstate != "gone":
+                continue
 
-def ensure_seats_read_schemas(*_args: Any, **_kwargs: Any) -> Any:
-    raise NotImplementedError(_RETIRED_STUB_MSG)
+            dead_witness = {
+                "pid": row["claim_pid"],
+                "pid_start": row["claim_start"],
+                "boot_id": row["claim_boot"],
+            }
 
+            if row["marked_at"] is None:
+                def _settle_unmarked(
+                    cur_tx: Tx,
+                    *,
+                    _mid: int = mid,
+                    _w: dict[str, Any] = dead_witness,
+                ) -> dict[str, Any] | None:
+                    fresh = cur_tx.execute("SELECT * FROM messages WHERE id = ?", (_mid,)).fetchone()
+                    if (
+                        fresh is None
+                        or fresh["state"] != "passing"
+                        or fresh["marked_at"] is not None
+                        or fresh["claim_pid"] != _w["pid"]
+                        or fresh["claim_start"] != _w["pid_start"]
+                        or fresh["claim_boot"] != _w["boot_id"]
+                    ):
+                        return None
+                    srow = (
+                        cur_tx.execute("SELECT * FROM sessions WHERE id = ?", (fresh["passed_to"],)).fetchone()
+                        if fresh["passed_to"]
+                        else None
+                    )
+                    lifecycle = _target_program_lifecycle(cur_tx, fresh["to"], dict(srow) if srow else None)
+                    if lifecycle == "sealed":
+                        cur = cur_tx.execute(
+                            """UPDATE messages
+                                  SET state = 'returned',
+                                      returned_why = 'sealed',
+                                      passed_to = NULL,
+                                      generation = NULL,
+                                      native_id = NULL,
+                                      claim_pid = NULL,
+                                      claim_start = NULL,
+                                      claim_boot = NULL,
+                                      rang_on = NULL,
+                                      marked_at = NULL
+                                WHERE id = ? AND state = 'passing'
+                                  AND claim_pid = ? AND claim_start = ? AND claim_boot = ?
+                                  AND marked_at IS NULL""",
+                            (_mid, _w["pid"], _w["pid_start"], _w["boot_id"]),
+                        )
+                        if cur.rowcount == 1:
+                            return {"id": _mid, "outcome": "returned", "returned_why": "sealed"}
+                        return None
+                    cur = cur_tx.execute(
+                        """UPDATE messages
+                              SET state = 'waiting',
+                                  passed_to = NULL,
+                                  generation = NULL,
+                                  native_id = NULL,
+                                  claim_pid = NULL,
+                                  claim_start = NULL,
+                                  claim_boot = NULL,
+                                  rang_on = NULL,
+                                  marked_at = NULL
+                            WHERE id = ? AND state = 'passing'
+                              AND claim_pid = ? AND claim_start = ? AND claim_boot = ?
+                              AND marked_at IS NULL""",
+                        (_mid, _w["pid"], _w["pid_start"], _w["boot_id"]),
+                    )
+                    if cur.rowcount == 1:
+                        return {"id": _mid, "outcome": "waiting"}
+                    return None
 
-def _should_return_unlive(*_args: Any, **_kwargs: Any) -> Any:
-    raise NotImplementedError(_RETIRED_STUB_MSG)
+                res = _run_tx(f"settle-unmarked:M-{mid}", _settle_unmarked)
+                if res is not None:
+                    settled.append(res)
+                continue
 
+            engine = target_engines.get(row["passed_to"] or "")
+            if engine == "claude":
+                def _settle_claude(
+                    cur_tx: Tx,
+                    *,
+                    _mid: int = mid,
+                    _w: dict[str, Any] = dead_witness,
+                ) -> dict[str, Any] | None:
+                    fresh = cur_tx.execute("SELECT * FROM messages WHERE id = ?", (_mid,)).fetchone()
+                    if (
+                        fresh is None
+                        or fresh["state"] != "passing"
+                        or fresh["marked_at"] is None
+                        or fresh["claim_pid"] != _w["pid"]
+                        or fresh["claim_start"] != _w["pid_start"]
+                        or fresh["claim_boot"] != _w["boot_id"]
+                    ):
+                        return None
+                    if _record_not_known_with_notice(
+                        cur_tx,
+                        dict(fresh),
+                        claim_witness=_w,
+                        reason="dead marked Claude pass process",
+                        now=ts,
+                    ):
+                        return {"id": _mid, "outcome": "not known"}
+                    return None
 
-def _checker_takes_tx(*_args: Any, **_kwargs: Any) -> Any:
-    raise NotImplementedError(_RETIRED_STUB_MSG)
+                res = _run_tx(f"settle-claude:M-{mid}", _settle_claude)
+                if res is not None:
+                    settled.append(res)
+            elif engine == "antigravity":
+                def _settle_neon(
+                    cur_tx: Tx,
+                    *,
+                    _mid: int = mid,
+                    _w: dict[str, Any] = dead_witness,
+                ) -> dict[str, Any] | None:
+                    fresh = cur_tx.execute("SELECT * FROM messages WHERE id = ?", (_mid,)).fetchone()
+                    if (
+                        fresh is None
+                        or fresh["state"] != "passing"
+                        or fresh["marked_at"] is None
+                        or fresh["claim_pid"] != _w["pid"]
+                        or fresh["claim_start"] != _w["pid_start"]
+                        or fresh["claim_boot"] != _w["boot_id"]
+                    ):
+                        return None
+                    fresh_dict = dict(fresh)
+                    if fresh_dict["replied_at"] is not None:
+                        seq = _next_passed_seq(cur_tx, fresh_dict["passed_to"])
+                        cur = cur_tx.execute(
+                            """UPDATE messages
+                                  SET state = 'passed',
+                                      passed_at = ?,
+                                      passed_seq = ?
+                                WHERE id = ? AND state = 'passing'
+                                  AND claim_pid = ? AND claim_start = ? AND claim_boot = ?
+                                  AND marked_at IS NOT NULL AND replied_at IS NOT NULL""",
+                            (ts, seq, _mid, _w["pid"], _w["pid_start"], _w["boot_id"]),
+                        )
+                        if cur.rowcount == 1:
+                            carried = _maybe_carry_on_holder_change(
+                                cur_tx,
+                                fresh_dict,
+                                fresh_dict["passed_to"],
+                                now=ts,
+                            )
+                            return {
+                                "id": _mid,
+                                "outcome": "passed",
+                                "passed_seq": seq,
+                                "carry_id": None if carried is None else int(carried["id"]),
+                            }
+                        return None
+                    if _record_not_known_with_notice(
+                        cur_tx,
+                        fresh_dict,
+                        claim_witness=_w,
+                        reason="dead marked Neon pass process without recorded reply",
+                        now=ts,
+                    ):
+                        return {"id": _mid, "outcome": "not known"}
+                    return None
 
+                res = _run_tx(f"settle-neon:M-{mid}", _settle_neon)
+                if res is not None:
+                    settled.append(res)
+            elif engine == "opencode":
+                # Tolerated (X-13 amend-x13.md:37,84): no halted-mode settler branch during a halt.
+                if lock_state == "absent":
+                    cmd = build_settle_unit_cmd(mid, int(row["claims"]), oc_sh=oc_sh_path)
+                    try:
+                        launcher(cmd)
+                        settlers_launched.append(
+                            {"id": mid, "unit": f"oc-settle-{mid}-{int(row['claims'])}", "cmd": cmd}
+                        )
+                    except StaleBuildError:
+                        raise
+                    except Exception as exc:  # noqa: BLE001
+                        traceback.print_exc(file=sys.stderr)
+                        errors.append(f"launch-settle:M-{mid}: {type(exc).__name__}: {exc}")
 
-def _call_validity_checker(*_args: Any, **_kwargs: Any) -> Any:
-    raise NotImplementedError(_RETIRED_STUB_MSG)
+        # Step 2: Final-fact returns on waiting rows (superseded or session_closed only; NEVER sealed).
+        return_candidates: list[int] = []
+        with self.store.read_snapshot() as snap:
+            view = _ReadOnlyTxView(snap)
+            for raw in snap.read("SELECT id, \"to\", carry_of FROM messages WHERE state = 'waiting' ORDER BY id ASC"):
+                mid = int(raw["id"])
+                root_id = int(raw["carry_of"]) if raw["carry_of"] is not None else mid
+                if state_messages.is_superseded(view, root_id):
+                    return_candidates.append(mid)
+                    continue
+                if not _is_seat_address(raw["to"]):
+                    srows = snap.read("SELECT close_requested_at FROM sessions WHERE id = ?", (raw["to"],))
+                    if srows and srows[0]["close_requested_at"] is not None:
+                        return_candidates.append(mid)
 
+        for mid in return_candidates:
+            def _return_one(cur_tx: Tx, *, _mid: int = mid) -> dict[str, Any] | None:
+                fresh = cur_tx.execute(
+                    'SELECT id, "to", state, carry_of FROM messages WHERE id = ?',
+                    (_mid,),
+                ).fetchone()
+                if fresh is None or fresh["state"] != "waiting":
+                    return None
+                root_id = int(fresh["carry_of"]) if fresh["carry_of"] is not None else _mid
+                if state_messages.is_superseded(cur_tx, root_id):
+                    cur = cur_tx.execute(
+                        "UPDATE messages SET state = 'returned', returned_why = 'superseded' "
+                        "WHERE id = ? AND state = 'waiting'",
+                        (_mid,),
+                    )
+                    if cur.rowcount == 1:
+                        return {"id": _mid, "returned_why": "superseded"}
+                    return None
+                if not _is_seat_address(fresh["to"]):
+                    srow = cur_tx.execute(
+                        "SELECT close_requested_at FROM sessions WHERE id = ?",
+                        (fresh["to"],),
+                    ).fetchone()
+                    if srow is not None and srow["close_requested_at"] is not None:
+                        cur = cur_tx.execute(
+                            "UPDATE messages SET state = 'returned', returned_why = 'session_closed' "
+                            "WHERE id = ? AND state = 'waiting'",
+                            (_mid,),
+                        )
+                        if cur.rowcount == 1:
+                            return {"id": _mid, "returned_why": "session_closed"}
+                return None
 
-def _validity_checkers(*_args: Any, **_kwargs: Any) -> Any:
-    raise NotImplementedError(_RETIRED_STUB_MSG)
+            res = _run_tx(f"return-waiting:M-{mid}", _return_one)
+            if res is not None:
+                returned.append(res)
+
+        # Step 3 & 4: Pick oldest due waiting per target session (zero engine calls) and launch transient units.
+        if lock_state == "unreadable":
+            msg = f"halt_lock_unreadable: {halt_lock_path} unreadable or malformed; failed closed picking 0 rows"
+            print(msg, file=sys.stderr, flush=True)
+            errors.append(msg)
+        else:
+            active_halt_incident = lock_incident if lock_state == "active" else None
+            loaded_exts = identity.load_extension_fillers() if exts is None else exts
+            gate_ok = True
+            if active_halt_incident is not None:
+                try:
+                    require_executable_filler("F8", "X21", registry=loaded_exts)
+                except StateRefused as err:
+                    traceback.print_exc(file=sys.stderr)
+                    errors.append(f"{err.code}: {err.message}")
+                    gate_ok = False
+
+            if gate_ok:
+                picked_sessions: set[str] = set()
+                try:
+                    with self.store.read_snapshot() as snap:
+                        view = _ReadOnlyTxView(snap)
+                        wrows = snap.read("SELECT * FROM messages WHERE state = 'waiting' ORDER BY id ASC")
+                        for raw in wrows:
+                            row = dict(raw)
+                            admitted, _why, sess, rang_on, gone_detail = check_claim_predicates(
+                                view,
+                                row,
+                                now=ts,
+                                active_halt_incident=active_halt_incident,
+                                exts=loaded_exts,
+                                read_proc=read_proc,
+                                boot_id_path=boot_id_path,
+                                catalog=catalog,
+                            )
+                            if admitted and sess is not None and sess["id"] not in picked_sessions:
+                                picked_sessions.add(sess["id"])
+                                picked.append(
+                                    {
+                                        "id": int(row["id"]),
+                                        "to": row["to"],
+                                        "target_session": sess["id"],
+                                        "claims": int(row["claims"]),
+                                        "rang_on": rang_on,
+                                        "gone_detail": gone_detail,
+                                    }
+                                )
+                except StaleBuildError:
+                    raise
+                except Exception as exc:  # noqa: BLE001
+                    traceback.print_exc(file=sys.stderr)
+                    errors.append(f"pick: {type(exc).__name__}: {exc}")
+                    picked.clear()
+
+                for item in picked:
+                    mid = item["id"]
+                    next_claims = item["claims"] + 1
+                    cmd = build_pass_unit_cmd(
+                        mid,
+                        next_claims,
+                        halt_incident=active_halt_incident,
+                        halt_lock_path=halt_lock_path,
+                        oc_sh=oc_sh_path,
+                    )
+                    unit_name = (
+                        f"oc-pass-{mid}-{next_claims}"
+                        if active_halt_incident is None
+                        else f"oc-pass-recovery-{mid}-{next_claims}"
+                    )
+                    try:
+                        launcher(cmd)
+                        launched.append(
+                            {
+                                "id": mid,
+                                "unit": unit_name,
+                                "cmd": cmd,
+                                "halt_incident": active_halt_incident,
+                                "rang_on": item["rang_on"],
+                                "gone_detail": item["gone_detail"],
+                            }
+                        )
+                    except StaleBuildError:
+                        raise
+                    except Exception as exc:  # noqa: BLE001
+                        traceback.print_exc(file=sys.stderr)
+                        errors.append(f"launch-pass:M-{mid}: {type(exc).__name__}: {exc}")
+
+        return {
+            "now": ts,
+            "halt_lock": lock_state,
+            "halt_incident": lock_incident,
+            "settled": settled,
+            "returned": returned,
+            "picked": picked,
+            "launched": launched,
+            "settlers_launched": settlers_launched,
+            "errors": errors,
+        }
