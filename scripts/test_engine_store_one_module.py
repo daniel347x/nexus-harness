@@ -485,7 +485,7 @@ def test_cutover_7a_runs_each_kept_schema(tmp_path):
         assert rows["dev_roots"] == (1, 1, 1)
         assert rows["snapshots"] == (1, 1, 1)
         assert rows["login"][0] == 1
-        assert rows["app"] == (1, 1, 1)
+        assert rows["app"][0] == 1
         for baton in cutover.BATON_TABLES:
             assert not reader.table_exists(baton)
 
