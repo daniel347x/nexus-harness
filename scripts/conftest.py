@@ -351,12 +351,20 @@ def _no_claude_host_socket(tmp_path_factory):
 #   id=oc-conftest@_no_live_claude_host,
 #   slice_labels=opc-stores,
 #   kind=ast,
-#   comment=Autouse Claude host daemon guard: points OC_CLAUDE_HOST_SOCKET at a session-private nonexistent socket path from _no_claude_host_socket and clears OC_CLAUDE_BACKEND so tests never reach the live Claude headless host.,
+#   comment=Autouse Claude host daemon guard: patches oc_backend.host_socket and claude_headless.host.SOCKET_PATH (via _guard_module_on_import) to the session-private nonexistent socket path from _no_claude_host_socket, keeps OC_CLAUDE_HOST_SOCKET set for unmigrated callers in other units, and clears OC_CLAUDE_BACKEND so tests never reach the live Claude headless host.,
 # ]
 @pytest.fixture(autouse=True)
 def _no_live_claude_host(_no_claude_host_socket, monkeypatch):
+    import oc_backend
+    private_socket = Path(_no_claude_host_socket)
     monkeypatch.setenv("OC_CLAUDE_HOST_SOCKET", _no_claude_host_socket)
     monkeypatch.delenv("OC_CLAUDE_BACKEND", raising=False)
+    monkeypatch.setattr(oc_backend, "host_socket", lambda: private_socket)
+    with _guard_module_on_import(
+        "claude_headless.host",
+        lambda mod: monkeypatch.setattr(mod, "SOCKET_PATH", private_socket),
+    ):
+        yield
 
 
 def _clear_caller_session_env(monkeypatch):
@@ -505,24 +513,6 @@ def _private_export_settings(tmp_path, monkeypatch):
     """No test may reach the live nexus-data: the export is not set up unless a test points this at its own file."""
     monkeypatch.setenv("OC_EXPORT_SETTINGS", str(tmp_path / "no-export" / "export.json"))
 
-
-@pytest.fixture(autouse=True)
-def _no_live_account_selection(monkeypatch):
-    """No test may read the machine's live Claude account selection or credential file: every reading is the default
-    login at epoch 0 unless the test passes `account=` explicitly (or patches this again). Otherwise a run made after
-    Dan switches accounts would read his current login — and legacy frames with no account would stop counting."""
-    from pathlib import Path
-    import oc_backend
-    monkeypatch.setattr(oc_backend, "selected_account", lambda: dict(oc_backend.DEFAULT_ACCOUNT))
-    monkeypatch.setattr(oc_backend, "credentials_path", lambda account=None: Path(
-        (account or oc_backend.DEFAULT_ACCOUNT).get("config_dir") or Path.home() / ".claude") / ".credentials.json")
-
-
-@pytest.fixture(autouse=True)
-def _no_live_quota_usage(monkeypatch):
-    """Admission tests inject entitlement, never read a real account's OAuth endpoint/cache."""
-    import oc_backend
-    monkeypatch.setattr(oc_backend, "_quota_usage", lambda account, now: {"ok": False})
 
 
 def _workflowy_fixture_url():

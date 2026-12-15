@@ -3,8 +3,7 @@
 Private temporary / in-memory SQLite stores only; zero live-store touches.
 
 Honestly pending tests (omitted here; never faked or skipped):
-- `test_seeded_needs_equal_recorded_kind`: pending `2e`/`2f`.
-- `test_no_room_answer_carries_a_copy`: pending `2e`/`2f`.
+- `test_no_room_answer_carries_a_copy`: pending `2f`.
 """
 from __future__ import annotations
 
@@ -446,5 +445,143 @@ def test_promote_quick_to_full_by_lead_only():
             with pytest.raises(StateRefused) as exc:
                 programs.promote(tx, id="[ap:PRG303]", caller="ses_lead_303", env={})
             assert exc.value.code == "no_authority"
+    finally:
+        store.close()
+
+
+def test_seeded_needs_equal_recorded_kind(monkeypatch):
+    """Unit 2 2e (U2-P6 / §4.11 (a)): oc_launch --seeded writes NO kind and admits ONLY equal Room.program_kind."""
+    import oc_backend
+    import oc_client
+    import oc_launch
+
+    catalog = {
+        "models": {"openai/gpt-6.1-sol": {"family": "openai"}},
+        "rules": {"no_chinese": ["deepseek", "qwen", "glm"]},
+    }
+    store = _open_store()
+    try:
+        room = Room.over(store)
+        with store.write("state") as tx:
+            _seed_session(tx, "ses_mgr", role="manager", seat="role:primary", holds_seat=1)
+            programs.birth(
+                tx,
+                id="[ap:KND401]",
+                kind="quick",
+                title="Quick Seeded",
+                started_by="ses_mgr",
+                excluded_families=[],
+                env={},
+                now=100.0,
+            )
+            programs.birth(
+                tx,
+                id="[ap:KND402]",
+                kind="full",
+                title="Full Seeded",
+                started_by="ses_mgr",
+                excluded_families=[],
+                env={},
+                now=100.0,
+            )
+            _seed_null_kind_program(tx, "[ap:KND403]")
+
+        created = 0
+
+        def fake_create(**kw):
+            nonlocal created
+            created += 1
+            return {"id": f"ses_knd_{created}"}
+
+        monkeypatch.setattr(oc_client, "oc_create_session", fake_create)
+        mgr_env = {"OPENCODE_SESSION_ID": "ses_mgr"}
+
+        # 1. Recorded quick refused when --seeded asks for full; recorded full refused when --seeded asks for quick.
+        with pytest.raises(oc_backend.SeatError) as exc_qf:
+            oc_launch.launch_seeded(
+                program="[ap:KND401]",
+                kind="full",
+                model="openai/gpt-6.1-sol",
+                variant="high",
+                no_wait=True,
+                store=store,
+                room=room,
+                catalog=catalog,
+                env=mgr_env,
+            )
+        assert exc_qf.value.code == "kind_mismatch"
+
+        with pytest.raises(oc_backend.SeatError) as exc_fq:
+            oc_launch.launch_seeded(
+                program="[ap:KND402]",
+                kind="quick",
+                model="openai/gpt-6.1-sol",
+                variant="high",
+                no_wait=True,
+                store=store,
+                room=room,
+                catalog=catalog,
+                env=mgr_env,
+            )
+        assert exc_fq.value.code == "kind_mismatch"
+
+        # 2. NULL kind refused `not_recorded`; absent row refused `no_program`; zero sessions created.
+        with pytest.raises(oc_backend.SeatError) as exc_nk:
+            oc_launch.launch_seeded(
+                program="[ap:KND403]",
+                kind="quick",
+                model="openai/gpt-6.1-sol",
+                variant="high",
+                no_wait=True,
+                store=store,
+                room=room,
+                catalog=catalog,
+                env=mgr_env,
+            )
+        assert exc_nk.value.code == "not_recorded"
+
+        with pytest.raises(oc_backend.SeatError) as exc_np:
+            oc_launch.launch_seeded(
+                program="[ap:KND999]",
+                kind="full",
+                model="openai/gpt-6.1-sol",
+                variant="high",
+                no_wait=True,
+                store=store,
+                room=room,
+                catalog=catalog,
+                env=mgr_env,
+            )
+        assert exc_np.value.code == "no_program"
+        assert created == 0
+        # Null kind stays NULL (never mutated by --seeded).
+        assert room.program_kind("[ap:KND403]")["code"] == "not_recorded"
+
+        # 3. Equal recorded kinds admit cleanly and leave kind untouched.
+        r_q = oc_launch.launch_seeded(
+            program="[ap:KND401]",
+            kind="quick",
+            model="openai/gpt-6.1-sol",
+            variant="high",
+            no_wait=True,
+            store=store,
+            room=room,
+            catalog=catalog,
+            env=mgr_env,
+        )
+        r_f = oc_launch.launch_seeded(
+            program="[ap:KND402]",
+            kind="full",
+            model="openai/gpt-6.1-sol",
+            variant="high",
+            no_wait=True,
+            store=store,
+            room=room,
+            catalog=catalog,
+            env=mgr_env,
+        )
+        assert r_q["kind"] == "quick" and r_f["kind"] == "full"
+        assert room.program_kind("[ap:KND401]")["data"]["kind"] == "quick"
+        assert room.program_kind("[ap:KND402]")["data"]["kind"] == "full"
     finally:
         store.close()
