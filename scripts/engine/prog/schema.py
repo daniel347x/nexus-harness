@@ -50,18 +50,6 @@ TETHER_STATES: tuple[str, ...] = ("active", "released")
 CARRY_STATES: tuple[str, ...] = ("staged", "applied", "archived")
 CLEARANCE_STATES: tuple[str, ...] = ("cleared", "revoked")
 
-# Legacy constant definitions deferred to checkpoint 5h alongside import removals in
-# engine/prog/{__init__,store}.py; unused by PROG_SCHEMA, RECORD_KINDS, or validate_body.
-WAIT_SUBKINDS: tuple[str, ...] = ("decision", "scheduled_event")
-SEAL_STATES: tuple[str, ...] = ("sealed", "reopened")
-SEAL_OUTCOMES: tuple[str, ...] = ("completed", "stopped")
-SEAL_REQUEST_STATES: tuple[str, ...] = ("queued", "running", "done", "refused", "cancelled", "uncertain")
-SEAL_REQUEST_ACTIONS: tuple[str, ...] = ("seal", "reopen", "release", "release_revoke", "pause", "unpause")
-POLICY_SOURCES: tuple[str, ...] = ("stage_config", "root_policy", "quick_policy", "seed_stub")
-PROGRAM_KINDS: tuple[str, ...] = ("quick", "full")
-PAUSE_VIAS: tuple[str, ...] = ("cli", "app:desktop", "app:phone")
-STRIP_POLICY_KEYS: frozenset[str] = frozenset({"hold_lines", "max_lines"})
-
 _AP = r"\[ap:[A-Za-z0-9]{2,}\]"
 _V2_KIND_LIST = ", ".join(f"'{kind}'" for kind in _V2_RECORD_KINDS)
 _CUT_KIND_LIST = ", ".join(f"'{kind}'" for kind in _CUT_KINDS)

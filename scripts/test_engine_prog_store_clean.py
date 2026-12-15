@@ -1,20 +1,30 @@
-"""Unit 5 checkpoint 5d tests: prog.records breaking Step 3 and pure-syntax oc_records_check.
+"""Unit 5 checkpoints 5d and 5h tests: prog.records Step 3, pure-syntax oc_records_check, and clean ProgRecords.
 
-Pending later Unit 5 checkpoints (not stubbed here):
+Pending later Unit 5 checkpoint (not stubbed here):
 - ``::test_cards_step2_drops_kind_running_and_digest`` (checkpoint 5c)
-- ``::test_no_mail_or_has_table_in_prog_store`` (checkpoint 5h)
 """
 from __future__ import annotations
 
+import inspect
 import json
+from pathlib import Path
 import re
 import sqlite3
 import sys
 
 import pytest
 
-from engine.prog import schema
-from engine.store import SCHEMA_CODE_VERSIONS, StaleBuildError, Store
+import engine.prog as prog_pkg
+from engine.prog import ProgRecord, ProgRecords, schema
+from engine.prog import store as prog_store_mod
+from engine.store import (
+    SCHEMA_CODE_VERSIONS,
+    ProgConflict,
+    ProgInvalidRecord,
+    ProgNotMigrated,
+    StaleBuildError,
+    Store,
+)
 import oc_records_check
 
 CUT_KINDS: tuple[str, ...] = (
@@ -337,3 +347,229 @@ def test_records_check_reads_only_named_handles_and_claims_parse_only(monkeypatc
 
     # Verify oc_records_check never imports engine.store or engine.prog.
     assert "oc_seal_ledger" not in sys.modules
+
+
+def test_no_mail_or_has_table_in_prog_store(tmp_path):
+    """U5-P12 + Q3: clean ProgRecords, clean engine.prog.__init__, 9 Q3 constants gone, CRUD/CAS/readers green."""
+    # 1. Static source inspection: zero Mail/Docket/Seats/probes/gates/digests/events/Bookkeeping/Q3 constants.
+    prog_dir = Path(schema.__file__).resolve().parent
+    forbidden_re = re.compile(
+        r"mail\.|msg_messages|docket|tenures|_has_table|_columns|_meta_get|_meta_float|"
+        r"is_migrated|require_migrated|EngineTypedNotMigrated|pause_source_sha256|policy_source_sha256|"
+        r"tx\.event|cur\.event|on_seal_hooks|Bookkeeping|render_conductor_state|"
+        r"acquire_bookkeeping_shared_lock|SealPreview|SealSummary|"
+        r"WAIT_SUBKINDS|SEAL_STATES|SEAL_OUTCOMES|SEAL_REQUEST_STATES|SEAL_REQUEST_ACTIONS|"
+        r"POLICY_SOURCES|PROGRAM_KINDS|PAUSE_VIAS|STRIP_POLICY_KEYS|record_kind|activity-YYYY-MM"
+    )
+    for filename in ("schema.py", "store.py", "__init__.py"):
+        source = (prog_dir / filename).read_text(encoding="utf-8")
+        match = forbidden_re.search(source)
+        assert match is None, f"forbidden token {match.group(0)!r} found in engine/prog/{filename}"
+
+    # 2. Removed attributes & clean constructor signature (no monkey-patched seal hook, no cross-module kwargs).
+    for removed in (
+        "WAIT_SUBKINDS", "SEAL_STATES", "SEAL_OUTCOMES", "SEAL_REQUEST_STATES",
+        "SEAL_REQUEST_ACTIONS", "POLICY_SOURCES", "PROGRAM_KINDS", "PAUSE_VIAS", "STRIP_POLICY_KEYS",
+    ):
+        assert not hasattr(schema, removed), f"Q3 constant {removed} still on engine.prog.schema"
+    for removed in (
+        "Bookkeeping", "BookkeepingError", "render_conductor_state", "acquire_bookkeeping_shared_lock",
+        "_install_default_bookkeeping_seal_hook", "SealPreview", "SealSummary", "WAIT_SUBKINDS",
+        "SEAL_STATES", "SEAL_OUTCOMES", "SEAL_REQUEST_STATES", "SEAL_REQUEST_ACTIONS",
+    ):
+        assert not hasattr(prog_pkg, removed), f"removed symbol {removed} still on engine.prog"
+    for removed in (
+        "set_scheduled_wait", "clear_scheduled_wait", "_clear_scheduled", "seal", "reopen",
+        "record_resume", "record_stop", "upsert_decision_wait", "record_milestone", "record_seal_entry",
+        "queue_mutate", "set_program_config", "program_config", "set_pause", "clear_pause", "pause",
+        "pauses", "card_locals", "card_locals_many", "_locals_for", "open_scheduled_wait", "seal_get",
+        "seals_latest", "seals_active", "preview_seal", "seal_queue_status", "_active_desk_cards",
+        "is_migrated", "require_migrated", "mark_migrated", "engine_typed_migrated_at",
+        "engine_typed_verified_at", "cutover_digests", "mark_engine_typed_migrated",
+        "mark_engine_typed_verified", "set_cutover_digests", "set_mirror_digest", "mirror_digest",
+    ):
+        assert not hasattr(ProgRecords, removed), f"removed method {removed} still on ProgRecords"
+    for removed in ("SealPreview", "SealSummary", "EngineTypedNotMigrated", "pause_source_sha256",
+                    "policy_source_sha256", "_has_table", "_columns", "_meta_get", "_meta_float"):
+        assert not hasattr(prog_store_mod, removed), f"removed symbol {removed} still on engine.prog.store"
+
+    assert not getattr(ProgRecords.__init__, "_w4d_bookkeeping_hook", False)
+    params = inspect.signature(ProgRecords.__init__).parameters
+    assert list(params) == ["self", "store", "clock"]
+
+    # 3. Direct CRUD, CAS, strict validation, strict JSON decode, and gate-free readers on Step-3 prog_records.
+    # Prepared with Store.schema(SCHEMA_NAME, PROG_SCHEMA) (floors 0/0, real Step-3 DDL, zero prog_meta,
+    # zero SCHEMA_CODE_VERSIONS monkeypatch).
+    crud_db = tmp_path / "crud.sqlite3"
+    now = [1700010000.0]
+    bodies = _valid_extended_bodies()
+
+    with Store.open(crud_db) as store:
+        assert store.schema(schema.SCHEMA_NAME, schema.PROG_SCHEMA) == 3
+        assert store.read("SELECT name FROM sqlite_master WHERE type='table' AND name='prog_meta'") == []
+
+        for bad_kw in ("mail", "docket", "roles", "on_seal_hooks"):
+            with pytest.raises(TypeError):
+                ProgRecords(store, **{bad_kw: object()})
+
+        records = ProgRecords(store, clock=lambda: now[0])
+
+        # Upsert all 7 EXTENDED_KINDS (verifies uppercase program canonicalization, single-module write, version 1).
+        for idx, kind in enumerate(schema.EXTENDED_KINDS, start=1):
+            now[0] = 1700010000.0 + idx
+            rec = records.put_typed_record(
+                "[ap:p5h001]",
+                kind,
+                f"rec-{idx}",
+                bodies[kind],
+                subkind=f"sub-{idx}",
+                ending=f"end-{idx}" if idx % 2 == 0 else None,
+                ended_at=now[0] + 10.0 if idx % 2 == 0 else None,
+                due_at=now[0] + 100.0,
+            )
+            assert isinstance(rec, ProgRecord)
+            assert rec.program == "[ap:P5H001]"
+            assert rec.kind == kind
+            assert rec.id == f"rec-{idx}"
+            assert rec.version == 1
+            assert rec.body == bodies[kind]
+            assert rec.open is (idx % 2 != 0)
+            assert rec.to_dict()["open"] is rec.open
+
+        # CAS update with expected_version=1 -> version 2; stale expected_version=1 -> ProgConflict.
+        now[0] = 1700010500.0
+        updated_tether = dict(bodies["tether"], state="released")
+        rec2 = records.put_typed_record(
+            "[ap:P5H001]",
+            "tether",
+            "rec-5",
+            updated_tether,
+            expected_version=1,
+            ended_at=1700010500.0,
+            ending="released",
+        )
+        assert rec2.version == 2
+        assert rec2.body["state"] == "released"
+        assert rec2.open is False
+
+        with pytest.raises(ProgConflict):
+            records.put_typed_record("[ap:P5H001]", "tether", "rec-5", bodies["tether"], expected_version=1)
+        with pytest.raises(ProgConflict):
+            records.put_typed_record("[ap:P5H001]", "tether", "missing-id", bodies["tether"], expected_version=1)
+
+        # Caller-supplied single-module tx works cleanly.
+        with store.write("prog") as tx:
+            rec_tx = records.put_typed_record("[ap:P5H002]", "tether", "in-tx", bodies["tether"], tx=tx)
+            assert rec_tx.version == 1
+
+        # Upfront validation rejects bad inputs BEFORE opening any tx (DB count unchanged).
+        before_count = store.read("SELECT COUNT(*) FROM prog_records")[0][0]
+        for cut_kind in CUT_KINDS:
+            with pytest.raises(ProgInvalidRecord):
+                records.put_typed_record("[ap:P5H001]", cut_kind, "bad", {})
+        for bad_call in (
+            lambda: records.put_typed_record("not-an-ap", "tether", "x", bodies["tether"]),
+            lambda: records.put_typed_record("[ap:P5H001]", "tether", "   ", bodies["tether"]),
+            lambda: records.put_typed_record("[ap:P5H001]", "tether", "x", {"target_handle": ""}),
+            lambda: records.put_typed_record("[ap:P5H001]", "tether", "x", bodies["tether"], subkind=""),
+            lambda: records.put_typed_record("[ap:P5H001]", "tether", "x", bodies["tether"], ending="  "),
+            lambda: records.put_typed_record("[ap:P5H001]", "tether", "x", bodies["tether"], expected_version=0),
+            lambda: records.put_typed_record("[ap:P5H001]", "tether", "x", bodies["tether"], expected_version=True),
+            lambda: records.put_typed_record("[ap:P5H001]", "tether", "x", bodies["tether"], opened_at=float("nan")),
+        ):
+            with pytest.raises(ProgInvalidRecord):
+                bad_call()
+        assert store.read("SELECT COUNT(*) FROM prog_records")[0][0] == before_count
+
+        # Readers on writable Store (no migration gate!).
+        got = ProgRecords.get(store, "[ap:p5h001]", "tether", "rec-5")
+        assert got is not None and got.version == 2 and got.body == updated_tether
+        assert ProgRecords.get(store, "[ap:P5H001]", "tether", "absent") is None
+
+        tethers = ProgRecords.list_typed_records(store, "tether")
+        assert [(r.program, r.id) for r in tethers] == [("[ap:P5H001]", "rec-5"), ("[ap:P5H002]", "in-tx")]
+        open_tethers = ProgRecords.list_typed_records(store, "tether", open_only=True)
+        assert [(r.program, r.id) for r in open_tethers] == [("[ap:P5H002]", "in-tx")]
+
+        page1, more1 = ProgRecords.list_records(store, program="[ap:P5H001]", limit=3)
+        assert len(page1) == 3 and more1 is True
+        cursor = (page1[-1].program, page1[-1].kind, page1[-1].id)
+        page2, more2 = ProgRecords.list_records(store, program="[ap:P5H001]", limit=10, after=cursor)
+        assert len(page2) == 4 and more2 is False
+        assert len({(r.program, r.kind, r.id) for r in (*page1, *page2)}) == 7
+
+        for bad_read in (
+            lambda: ProgRecords.get(store, "[ap:P5H001]", "pause", "current"),
+            lambda: ProgRecords.list_typed_records(store, "seal"),
+            lambda: ProgRecords.list_records(store, limit=0),
+            lambda: ProgRecords.list_records(store, limit=True),
+            lambda: ProgRecords.list_records(store, after=("only-two", "parts")),  # type: ignore[arg-type]
+        ):
+            with pytest.raises(ProgInvalidRecord):
+                bad_read()
+
+        # Strict JSON decode: non-object JSON body raises ProgInvalidRecord (zero silent {} fallback).
+        with store.write("prog") as tx:
+            tx.execute(
+                "INSERT INTO prog_records(program, kind, id, opened_at, body, updated_at, version) "
+                "VALUES ('[ap:P5HBAD]', 'tether', 'bad-json', 1700000000.0, '[1,2,3]', 1700000000.0, 1)"
+            )
+        with pytest.raises(ProgInvalidRecord):
+            ProgRecords.get(store, "[ap:P5HBAD]", "tether", "bad-json")
+        with store.write("prog") as tx:
+            tx.execute("DELETE FROM prog_records WHERE program = '[ap:P5HBAD]'")
+
+    # 4. Gate-free readers and ProgRecords.ensure on Store.reader().
+    with Store.reader(crud_db, raise_on_stale=True) as reader:
+        assert ProgRecords.ensure(reader) == 3
+        got_ro = ProgRecords.get(reader, "[ap:P5H001]", "tether", "rec-5")
+        assert got_ro is not None and got_ro.version == 2
+        all_ro, has_more_ro = ProgRecords.list_records(reader, limit=20)
+        assert len(all_ro) == 8 and has_more_ro is False
+
+    empty_db = tmp_path / "unapplied.sqlite3"
+    with Store.open(empty_db):
+        pass
+    with Store.reader(empty_db, raise_on_stale=True) as reader:
+        with pytest.raises(ProgNotMigrated):
+            ProgRecords.ensure(reader)
+
+    # 5. Fresh-store engine.prog.ensure(store): applies ONLY the 4 kept sub-schemas (zero baton tables) + Q1 branch.
+    fresh_db = tmp_path / "fresh_ensure.sqlite3"
+    with Store.open(fresh_db) as fresh:
+        versions = prog_pkg.ensure(fresh)
+        assert versions == {
+            "prog.records": 3,
+            "prog.boom": 2,
+            "prog.cards": 1,
+            "prog.reports": 1,
+        }
+        # Idempotent re-call hits Store.schema's WO-2 no-op fast path.
+        assert prog_pkg.ensure(fresh) == versions
+
+        schema_names = {row["name"] for row in fresh.read("SELECT name FROM engine_schema")}
+        assert schema_names == {"engine", "prog.boom", "prog.cards", "prog.reports", "prog.records"}
+        assert "prog.bookkeeping" not in schema_names
+        assert "prog.rows" not in schema_names
+
+        table_names = {row["name"] for row in fresh.read("SELECT name FROM sqlite_master WHERE type='table'")}
+        for baton in BATON_TABLES:
+            assert baton not in table_names, f"engine.prog.ensure created baton table {baton!r}"
+        assert "prog_meta" not in table_names
+        assert "prog_records" in table_names
+
+        row = fresh.read(
+            "SELECT version, min_writer_version, min_reader_version FROM engine_schema WHERE name = ?",
+            (schema.SCHEMA_NAME,),
+        )[0]
+        assert tuple(row) == (3, 3, 3)
+
+        code_version, _status = SCHEMA_CODE_VERSIONS[schema.SCHEMA_NAME]
+        if code_version < 3:
+            with pytest.raises(StaleBuildError) as exc_stale:
+                ProgRecords(fresh).put_typed_record("[ap:P5H003]", "tether", "r1", bodies["tether"])
+            assert schema.SCHEMA_NAME in str(exc_stale.value) and "3" in str(exc_stale.value)
+        else:
+            rec_v3 = ProgRecords(fresh).put_typed_record("[ap:P5H003]", "tether", "r1", bodies["tether"])
+            assert rec_v3.version == 1
+
