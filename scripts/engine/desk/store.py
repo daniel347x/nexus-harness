@@ -258,7 +258,7 @@ def message_key(delivery_key: str) -> str:
 #   id=engine-desk@_ruling_id_from_mail,
 #   slice_labels=opc-desk-delivery,opc-desk-rulings,opc-engine,
 #   kind=ast,
-#   comment=The one Mail-to-Desk ruling identity: a DR-… about is the ruling id; a W3-A D-n carrier is resolved through its desk:ruling:<DR-…> key; any other message names no ruling.,
+#   comment=Resolves the Mail-to-Desk ruling id in production Before (origin/main 2e344e4ea): a DR-... about is the ruling id, a Docket D-n carrier resolves through its desk:ruling:<DR-...> key, and any other message names no ruling. Inactive on staging d2/part2 where legacy Mail mirroring is retired.,
 # ]
 def _ruling_id_from_mail(about: str | None, key: str | None) -> str | None:
     """The Desk ruling a Mail row settles, for both a legacy ``DR-…`` about and a W3-A ``D-n`` carrier key."""
@@ -273,7 +273,7 @@ def _ruling_id_from_mail(about: str | None, key: str | None) -> str | None:
 #   id=engine-desk@delivery_valid,
 #   slice_labels=opc-desk-delivery,opc-desk-rulings,opc-engine,
 #   kind=ast,
-#   comment=The closed three-kind Desk delivery-validity check, read inside a caller's transaction through the one Mail-to-Desk ruling identifier: a run:<id> needs a finished run and a card or shown ruling still live; a DR-… needs an active Manager pass-up, or an active-or-confirmed settled, going-ahead, decided or returned ruling; every other string, and every missing row, is False.,
+#   comment=Closed three-kind Desk delivery-validity check inside a caller transaction (production Before, origin/main 2e344e4ea): run:<id> needs a finished run with a live card or shown ruling; DR-... needs an active Manager pass-up or active/confirmed settled, going-ahead, decided, or returned ruling; everything else is False. Inactive on staging d2/part2 where legacy Mail mirroring is retired.,
 # ]
 def delivery_valid(tx, about: str) -> bool:
     """Whether a Desk ``about`` identity still admits delivery, in exactly three kinds."""
@@ -298,7 +298,7 @@ def delivery_valid(tx, about: str) -> bool:
 #   id=engine-desk@project_delivery_state,
 #   slice_labels=opc-desk-delivery,opc-desk-rulings,opc-engine,
 #   kind=ast,
-#   comment=The one Mail-to-Desk projection: pending; a claim marked or not by the worker's write mark; delivered as logged, queued or delivered by positive consumption only; uncertain; a withdrawal as superseded; the Mail states held and returned; and the row's own state for anything else.,
+#   comment=Projects a legacy Mail row and latest attempt into Desk delivery_state (production Before, origin/main 2e344e4ea): pending, claimed, delivered/logged/queued by positive consumption only, uncertain, superseded on withdrawal, held, or returned. Inactive on staging d2/part2 where Mail is rebuilt on core state.messages.,
 # ]
 def project_delivery_state(message: Mapping[str, Any], attempt: Mapping[str, Any] | None = None) -> str:
     """Project one Mail row (and its attempt) onto the Desk's delivery_state vocabulary."""
@@ -349,7 +349,7 @@ def _advance_ruling_tx(tx, ruling_id: str, at: int) -> None:
 #   id=engine-desk@mirror_mail,
 #   slice_labels=opc-desk-delivery,opc-desk-rulings,opc-engine,
 #   kind=ast,
-#   comment=The Desk's half of one Mail settlement, run inside Mail's own declared transaction: the message's ruling — a DR-… about or a W3-A D-n carrier's desk:ruling:<DR-…> key — takes the projected Mail state, its witness advances in milliseconds converted from the settlement's seconds (settled_at, else delivered_at, else updated_at), and a card notice or any non-Desk message is a clean no-op.,
+#   comment=Desk half of legacy Mail settlement run inside Mail's transaction (production Before, origin/main 2e344e4ea): updates desk_rulings.delivery_state and advances the millisecond sequence witness for DR-... or D-n desk:ruling:<DR-...> rows; card notices and non-Desk rows are no-ops. Inactive on staging d2/part2 where rebuilt Mail carries no desk_mirror.,
 # ]
 def mirror_mail(tx, message: Mapping[str, Any], attempt: Mapping[str, Any] | None = None) -> None:
     """Mirror one settled ruling message onto desk_rulings inside the settlement's own transaction."""
@@ -465,7 +465,7 @@ def ruling_to_dict(row, bodies, notes, evidence, fates, delivery) -> dict:
 #   id=engine-desk@Desk,
 #   slice_labels=opc-desk-rulings,opc-engine,opc-memory,opc-data-map,
 #   kind=ast,
-#   comment=One Desk facade over module desk in the shared store: indexed parent reads and batched hydration inside one read_snapshot that also projects each ruling's Mail delivery — its one msg_messages row and that message's latest msg_attempts receipt — into sent.to/label/at/state/receipt, with zero SQL against any retired delivery table; durable offer transfer before atomic issuance or finish; existing-item retries before gates; caller-attested fate precedence and three-kind delivery supersession linearized against Door intent, where any delivery-invalidating fate (overrule, close, wipe) supersedes the ruling's own projection and withdraws EVERY pending or held Mail row carrying the ruling — its desk:ruling key, a DR-… about, or a Desk-sent W3-A carrier addressed to its decision — inside a (desk,msg) write even when no docket or decision is attached, while a pending Manager/Dan instruction for that decision is never withdrawn by a card's fate. A delivering ruling or a card notice requires a live Mail authority before any write and then commits its Desk rows and its one outbox message in a single (desk, msg) transaction, composed with the allocated ruling id inside that transaction when a caller supplies a builder, so no ruling exists without its message and no message without its ruling, and a caller voice label the run did not name is kept in the ruling's own sent metadata; the Desk-built Mail carries mirror_mail, so a withdraw, settlement or seal converges desk_rulings.delivery_state in the same transaction; run-state updates can be held monotonic to their current state; all-card reads exclude wiped cards. Finish is idempotent for an already-finished run (no offer check, gate or run rewrite) and its notice is idempotent by Mail key, never a second row; explicit legacy resolution can clear standing alerts through an injected hook after commit. Appends nonce-chained sequence witnesses for source changes, never for passive reconciliation and never prunes them. W3-A P3 binds accepted run items and new rulings to their Docket decisions inside the same literal write set (desk+dk, plus msg when a Mail is wired): an instructing ruling's Mail body carries the docket revision header, a fenced revision and superseded pending instructions are withdrawn and the docket's supersedes notice sent in that transaction, a card's decider is updated, and record_fate runs on a caller's outer dk+desk+msg transaction without narrowing it while mirroring direct fates through docket.on_desk_fate. Since the D-4 cutover the live Desk commands run on this module (`oc_desk.cmd_run`/`cmd_rule`/`cmd_finish`/`cmd_fate`/`cmd_mode`/`cmd_explain`, the card and history readers), and `cmd_sweep` reconciles offers without touching a delivery.,
+#   comment=Desk facade over module desk in engine.sqlite3 (production Before, origin/main 2e344e4ea): indexed read_snapshot hydration (projecting legacy msg_messages/msg_attempts when present), durable offer-transfer checks via batch.confirm_offer, atomic (desk, dk, msg) ruling issuance and (desk, msg) run finish with Mail mirroring and Docket binding, caller-attested fate precedence with Mail withdrawal and docket.on_desk_fate, and immutable nonce-chained desk_seq_log witnesses. On staging d2/part2, Desk.reader() and schema v3 stay usable read-only, while _mail() (deleted Seats + legacy Mail), _confirm_offer() (deleted seats.batch), standing_call() (deleted seats.watch), and legacy (desk, msg)/(desk, dk, msg) writes are inactive pending port.,
 # ]
 class Desk:
     """Normalized Desk state. Reads return legacy ruling dictionaries; raw delivery rows retain SQL column names."""
@@ -1172,7 +1172,7 @@ class Desk:
     #   id=engine-desk@claim_proxy_round,
     #   slice_labels=opc-desk-rulings,opc-memory,opc-engine,
     #   kind=ast,
-    #   comment=Claims one Grill Me proxy round before any host contact inside one BEGIN IMMEDIATE: a first round writes its durable prompt text, the pre-minted native input identity and the claimant's process witness as state claiming, a later round with a mail body commits its round rows and the caller's steer message in the same desk+msg transaction so a crash leaves neither, and a retry either reclaims a proved-dead claimant's witness or rotates a proved-gone session, refusing DeskProxyInFlight while a live or unprovable claimant holds it.,
+    #   comment=Claims one Grill Me proxy round before host contact in one BEGIN IMMEDIATE: round 1 writes durable prompt text, pre-minted native input id, and claimant witness as claiming; later rounds with a mail body commit round rows and the legacy steer message in one (desk, msg) transaction (inactive on staging d2/part2 where legacy Mail is rebuilt on core state.messages); retries reclaim proved-dead witnesses or rotate proved-gone sessions and refuse DeskProxyInFlight while a live or unprovable claimant holds it.,
     # ]
     def claim_proxy_round(
         self, run_id: str, round_num: int, questions: Sequence[Mapping[str, Any]], *,

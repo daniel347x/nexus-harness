@@ -60,7 +60,7 @@ def _verify_persisted_first_input(eid: str, *, backend: str, message_id: str, te
 #   id=memory-seats@start_seat,
 #   slice_labels=opc-memory,opc-runtime-code,
 #   kind=ast,
-#   comment=Start registered memory or daily-engine seats through vocab on Claude and inline OpenCode with registry birth kind class owner and row; retain doctrine preallocated native ids caller attribution extra run labels and context target. A proxy seat writes its first-input recovery record and proves it on disk before any host create or launch (SeatError otherwise). Neon background exclusion and Dan's no-GPT Desk ruling precede launch effects.,
+#   comment=Starts registered memory or daily-engine seats via engine.meta.vocab on Claude and inline OpenCode (production Before, origin/main 2e344e4ea), proving a proxy seat's persisted first-input record on disk before host contact (SeatError otherwise) and enforcing Neon background exclusion and Dan's no-GPT Desk ruling. Inactive on staging d2/part2 where engine.meta.vocab is deleted.,
 # ]
 def start_seat(kind: str, run_dir: Path, first_message: str | Callable[[str], str], *,
                model: str | None = None, effort: str | None = None, context_target: float = 0.65,

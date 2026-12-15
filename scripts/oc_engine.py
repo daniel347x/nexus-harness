@@ -899,7 +899,7 @@ def answer(job: Job) -> dict:
 #   id=oc-engine@desk_health_reading,
 #   slice_labels=opc-engine,opc-desk-rulings,
 #   kind=ast,
-#   comment=Read-only Desk health delegates live delivery judgments to the sole Room.mail_health oracle scoped to Desk ruling and notice mail. No-holder program waits, sealed returns and durable uncertainty are informational; overdue live or dead holders, unheld roles, sending attempts and non-sealed returns alarm. Retain sweep, abandoned-run and retired Git checks; pre-Mail stores alone use Desk delivery rows.,
+#   comment=Read-only Desk health in production Before (origin/main 2e344e4ea): delegates live delivery judgments to Room.mail_health scoped to Desk ruling and notice mail alongside sweep heartbeat, abandoned-run, and retired-Git checks. Inactive on staging d2/part2 where Room.mail_health is removed in rebuilt Room.,
 # ]
 def desk_health_reading(*, cfg=None, desk=None, now_ms=None) -> dict:
     """The Desk's post-cutover health, read-only: ``off`` only when the store is genuinely absent, pre-D-1 (its

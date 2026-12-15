@@ -219,7 +219,7 @@ def parser():
 #   id=oc-card@wait,
 #   slice_labels=opc-basic,opc-desk-delivery,opc-cards-reports,
 #   kind=ast,
-#   comment=`oc.sh card wait "<program>" --until <ISO-UTC> --why-file F | --clear`: the program's one-shot scheduled wait, dispatched before the card parser and always through ProgramCards.typed_wait, whose ONE atomic ("prog","msg") transaction writes the wait and its prog-wait wake (no card flock, no JSON write). A mailbox that is not live (MailNotLive) or an unmigrated store (ProgNotMigrated) fails closed with exit 75 and nothing written.,
+#   comment=CLI parser for `oc.sh card wait "<program>" --until <ISO-UTC> --why-file F | --clear` in production Before (origin/main 2e344e4ea), delegating through ProgramCards.typed_wait for an atomic ("prog","msg") wait-and-wake commit (exit 75 on MailNotLive/ProgNotMigrated). Inactive on staging d2/part2 where ProgramCards.typed_wait targets removed ProgRecords wait writers and deleted engine.meta.rules/Seats.,
 # ]
 def wait_parser():
     """`oc.sh card wait` — the typed one-shot scheduled wait, separate from the card's prose parts."""
