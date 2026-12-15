@@ -725,3 +725,201 @@ def test_standalone_check_model_refused_loudly(
         assert store.read("SELECT COUNT(*) AS n FROM messages")[0]["n"] == 0
     finally:
         store.close()
+
+
+def test_observe_answer_surfaces_non_not_found_room_errors_without_stale_answer(tmp_path: Path) -> None:
+    store = _open_store(tmp_path)
+    try:
+        asker_env = _seed_session(store, "ses_err_asker")
+        ans_env = _seed_session(store, "ses_err_target")
+        mail = Mail(store)
+        ask_row, _ = mail.send(kind="ask", body="Status?", key="ask:ses_err_asker:e1", to="ses_err_target", env=asker_env)
+        root_id = ask_row["id"]
+        real_room = Room.over(store)
+
+        # 1. Non-not_found error from Room.message_by_key surfaces immediately (exit 4, not timeout exit 2)
+        class KeyErrorRoom:
+            def message(self, message_id: int | str) -> dict[str, Any]:
+                return real_room.message(message_id)
+
+            def message_by_key(self, key: str) -> dict[str, Any]:
+                return {"ok": False, "code": "unknown_coverage", "message": "stale schema floor"}
+
+            def messages(self, **kwargs: Any) -> dict[str, Any]:
+                return real_room.messages(**kwargs)
+
+        lines_key: list[str] = []
+        rc_key, got_key = oc_ask.observe_answer(
+            KeyErrorRoom(),  # type: ignore[arg-type]
+            root_id,
+            10.0,
+            out=lines_key.append,
+        )
+        assert rc_key == 4
+        assert got_key is None
+        assert any("unknown_coverage" in line and "stale schema floor" in line for line in lines_key)
+
+        # 2. Error from Room.messages(supersedes=...) surfaces immediately (exit 4, NEVER stale answer exit 0)
+        ans1, _ = mail.send(kind="answer", reply_to=root_id, body="STALE SUPERSEDED ANSWER", env=ans_env)
+        mail.send(
+            kind="steer",
+            body="FINAL REVISED ANSWER",
+            key=f"answer:{root_id}:rev2",
+            to="ses_err_asker",
+            supersedes=ans1["id"],
+            env=ans_env,
+        )
+
+        class SupersedesErrorRoom:
+            def message(self, message_id: int | str) -> dict[str, Any]:
+                return real_room.message(message_id)
+
+            def message_by_key(self, key: str) -> dict[str, Any]:
+                return real_room.message_by_key(key)
+
+            def messages(self, **kwargs: Any) -> dict[str, Any]:
+                return {"ok": False, "code": "unknown_coverage", "message": "sqlite read failed"}
+
+        lines_sup: list[str] = []
+        rc_sup, got_sup = oc_ask.observe_answer(
+            SupersedesErrorRoom(),  # type: ignore[arg-type]
+            root_id,
+            10.0,
+            out=lines_sup.append,
+        )
+        assert rc_sup == 4
+        assert got_sup is None
+        joined_sup = "\n".join(lines_sup)
+        assert "unknown_coverage" in joined_sup
+        assert "sqlite read failed" in joined_sup
+        assert "STALE SUPERSEDED ANSWER" not in joined_sup
+    finally:
+        store.close()
+
+
+def test_ask_keyed_retry_surfaces_non_not_found_room_error_without_capture_or_send(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    store = _open_store(tmp_path)
+    try:
+        asker_env = _seed_session(store, "ses_kerr_asker", socket="[ap:ASKKE1]")
+        _seed_session(store, "cc-kerr-target", engine="claude")
+        qf = _write_q(tmp_path, "qke.md", "Keyed retry Room error check.")
+        captures: list[tuple[str, str]] = []
+
+        def forbid_capture(parent: str, title: str, body: str) -> str:
+            captures.append((parent, title))
+            raise AssertionError("must not capture when Room.message_by_key fails")
+
+        monkeypatch.setattr(
+            Room,
+            "message_by_key",
+            lambda _self, _key, **_kw: {"ok": False, "code": "unknown_coverage", "message": "db floor mismatch"},
+        )
+
+        args = oc_ask.build_parser().parse_args(
+            ["cc-kerr-target", "--file", str(qf), "--key", "retry-err"]
+        )
+        with pytest.raises(oc_ask.Refused) as exc_info:
+            oc_ask.ask(args, store=store, env=asker_env, capture=forbid_capture)
+        assert "unknown_coverage" in str(exc_info.value)
+        assert "db floor mismatch" in str(exc_info.value)
+        assert captures == []
+        assert store.read("SELECT COUNT(*) AS n FROM messages")[0]["n"] == 0
+    finally:
+        store.close()
+
+
+def test_ask_explicit_empty_arguments_refused_before_opening_store(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    import argparse
+
+    qf = _write_q(tmp_path, "qemp.md", "Empty arg guard.")
+
+    def forbid_open(*_args: Any, **_kwargs: Any) -> Any:
+        raise AssertionError("must not open Store on explicit empty argument")
+
+    monkeypatch.setattr(oc_ask.Store, "open", staticmethod(forbid_open))
+    monkeypatch.setattr(oc_ask.Store, "reader", staticmethod(forbid_open))
+
+    def forbid_capture(*_args: Any, **_kwargs: Any) -> str:
+        raise AssertionError("must not capture on explicit empty argument")
+
+    ap = oc_ask.build_parser()
+    cases = [
+        (["--wait-on", ""], "--wait-on"),
+        (["--wait-on", "   "], "--wait-on"),
+        (["cc-target-1", "--wait-on", "", "--file", str(qf)], "--wait-on"),
+        (["", "--manager", "inbox", "--file", str(qf)], "target"),
+        (["", "--file", str(qf)], "target"),
+        (["cc-target-1", "--file", ""], "--file"),
+        (["cc-target-1", "--key", "", "--file", str(qf)], "--key"),
+        (["cc-target-1", "--socket", "", "--no-record", "--file", str(qf)], "--socket"),
+    ]
+    for argv, expected_name in cases:
+        with pytest.raises(oc_ask.Refused) as exc_info:
+            oc_ask.ask(ap.parse_args(argv), store=None, env={}, capture=forbid_capture)
+        msg = str(exc_info.value)
+        assert "invalid_argument" in msg
+        assert expected_name in msg
+
+    # Direct Namespace with manager="" also refuses rather than falling through via truthiness
+    ns_empty_mgr = argparse.Namespace(
+        target="cc-target-1",
+        manager="",
+        file=str(qf),
+        key=None,
+        queue=False,
+        wait=False,
+        max=540.0,
+        wait_on=None,
+        force_context=False,
+        no_record=True,
+        socket=None,
+        check_answer=False,
+        check_model=None,
+    )
+    with pytest.raises(oc_ask.Refused, match="invalid_argument.*--manager"):
+        oc_ask.ask(ns_empty_mgr, store=None, env={}, capture=forbid_capture)
+
+    # CLI main() exits non-zero (4) on --wait-on "" even when target + valid file are given
+    capsys.readouterr()
+    rc = oc_ask.main(["cc-target-1", "--wait-on", "", "--file", str(qf)])
+    err = capsys.readouterr().err
+    assert rc == 4
+    assert "invalid_argument" in err
+    assert "--wait-on" in err
+
+
+def test_observe_answer_reports_dropped_or_null_answer_body_honestly(tmp_path: Path) -> None:
+    store = _open_store(tmp_path)
+    try:
+        asker_env = _seed_session(store, "ses_body_asker")
+        ans_env = _seed_session(store, "ses_body_target")
+        mail = Mail(store)
+
+        ask1, _ = mail.send(kind="ask", body="Q1?", key="ask:ses_body_asker:b1", to="ses_body_target", env=asker_env)
+        ans1, _ = mail.send(kind="answer", reply_to=ask1["id"], body="Temp", env=ans_env)
+        with store.write("state") as tx:
+            tx.execute("UPDATE messages SET body = NULL, body_dropped_at = 2000.0 WHERE id = ?", (ans1["id"],))
+        lines1: list[str] = []
+        rc1, got1 = oc_ask.observe_answer(Room.over(store), ask1["id"], 1.0, out=lines1.append)
+        assert rc1 == 4
+        assert got1 is None
+        assert any("body_dropped" in line for line in lines1)
+
+        ask2, _ = mail.send(kind="ask", body="Q2?", key="ask:ses_body_asker:b2", to="ses_body_target", env=asker_env)
+        ans2, _ = mail.send(kind="answer", reply_to=ask2["id"], body="Temp2", env=ans_env)
+        with store.write("state") as tx:
+            tx.execute("UPDATE messages SET body = NULL, body_dropped_at = NULL WHERE id = ?", (ans2["id"],))
+        lines2: list[str] = []
+        rc2, got2 = oc_ask.observe_answer(Room.over(store), ask2["id"], 1.0, out=lines2.append)
+        assert rc2 == 4
+        assert got2 is None
+        assert any("not recorded" in line for line in lines2)
+    finally:
+        store.close()

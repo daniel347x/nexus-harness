@@ -1046,3 +1046,169 @@ def test_pending_4h_follow_up_and_standalone_note_id_refused_loudly(
         assert store.read("SELECT COUNT(*) AS n FROM messages")[0]["n"] == 0
     finally:
         store.close()
+
+
+def test_steer_keyed_retry_surfaces_non_not_found_room_error_without_capture_or_send(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    store = _open_store(tmp_path)
+    try:
+        caller_env = _seed_session(store, "ses_kerr_steer", socket="[ap:SOCKKE]")
+        f = _write_text(tmp_path, "ke.md", "Keyed retry Room error.")
+        captures: list[tuple[str, str]] = []
+
+        def forbid_capture(parent: str, title: str, body: str) -> str:
+            captures.append((parent, title))
+            raise AssertionError("must not capture when Room.message_by_key fails")
+
+        monkeypatch.setattr(
+            Room,
+            "message_by_key",
+            lambda _self, _key, **_kw: {"ok": False, "code": "unknown_coverage", "message": "stale store"},
+        )
+
+        capsys.readouterr()
+        args = oc_steer.build_parser().parse_args(
+            ["--manager", "inbox", "--writes", "--key", "retry-err", "--record", "--file", str(f)]
+        )
+        rc = oc_steer.run(args, store=store, env=caller_env, capture=forbid_capture)
+        err = capsys.readouterr().err
+        assert rc == 4
+        assert "unknown_coverage" in err
+        assert "stale store" in err
+        assert captures == []
+        assert store.read("SELECT COUNT(*) AS n FROM messages")[0]["n"] == 0
+    finally:
+        store.close()
+
+
+def test_steer_caller_session_room_error_surfaces_by_name_never_guesses_sender(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    store = _open_store(tmp_path)
+    try:
+        mgr_env = _seed_session(
+            store,
+            "cc-mgr-422",
+            engine="claude",
+            role="manager",
+            seat="role:primary",
+            seat_number=422,
+            holds_seat=1,
+            socket="[ap:MGR422]",
+        )
+        f = _write_text(tmp_path, "cs.md", '"Rule from Dan." Keep it exact.')
+        captures: list[tuple[str, str]] = []
+
+        def forbid_capture(parent: str, title: str, body: str) -> str:
+            captures.append((parent, title))
+            raise AssertionError("must not capture when Room.session(caller) fails")
+
+        for err_code, err_msg in (
+            ("unknown_coverage", "caller row unreadable"),
+            ("not_found", "caller row vanished"),
+        ):
+            real_session = Room.session
+
+            def _fail_caller(self: Room, session_id: str, **kwargs: object) -> dict[str, object]:
+                if session_id == "cc-mgr-422":
+                    return {"ok": False, "code": err_code, "message": err_msg}
+                return real_session(self, session_id, **kwargs)  # type: ignore[arg-type]
+
+            monkeypatch.setattr(Room, "session", _fail_caller)
+            capsys.readouterr()
+            args = oc_steer.build_parser().parse_args(
+                ["--manager", "inbox", "--rules", "--record", "--file", str(f)]
+            )
+            rc = oc_steer.run(args, store=store, env=mgr_env, capture=forbid_capture)
+            err = capsys.readouterr().err
+            assert rc == 4
+            assert err_code in err
+            assert err_msg in err
+            assert "no_caller_socket" not in err
+            monkeypatch.setattr(Room, "session", real_session)
+
+        assert captures == []
+        assert store.read("SELECT COUNT(*) AS n FROM messages")[0]["n"] == 0
+    finally:
+        store.close()
+
+
+def test_steer_explicit_empty_arguments_refused_before_opening_store(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    f = _write_text(tmp_path, "emp_args.md", "Empty arg refusal.")
+
+    def forbid_open(*_args: object, **_kwargs: object) -> object:
+        raise AssertionError("must not open Store read-write on explicit empty argument")
+
+    monkeypatch.setattr(oc_steer.Store, "open", staticmethod(forbid_open))
+
+    def forbid_capture(*_args: object, **_kwargs: object) -> str:
+        raise AssertionError("must not capture on explicit empty argument")
+
+    cases = [
+        (["--manager", "--writes", "--under", "", "--file", str(f)], "--under"),
+        (["--manager", "--rules", "--under", "", "--file", str(f)], "--under"),
+        (["--manager", "--rules", "--under", "   ", "--file", str(f)], "--under"),
+        (["--manager", "--rules", "--adds-file", "", "--file", str(f)], "--adds-file"),
+        (["--manager", "--writes", "--adds-file", "   ", "--file", str(f)], "--adds-file"),
+        (["--manager", "--writes", "--file", ""], "--file"),
+        (["--manager", "--writes", "--key", "", "--file", str(f)], "--key"),
+        (["--manager", "--writes", "--socket", "", "--file", str(f)], "--socket"),
+        (["--sid", "", "--writes", "--file", str(f)], "--sid"),
+        (["", "--writes", "--file", str(f)], "program"),
+    ]
+    for cli, expected_name in cases:
+        capsys.readouterr()
+        args = oc_steer.build_parser().parse_args(cli)
+        rc = oc_steer.run(args, store=None, env={}, capture=forbid_capture)
+        err = capsys.readouterr().err
+        assert rc == 2
+        assert "invalid_argument" in err
+        assert expected_name in err
+
+
+def test_steer_record_capture_surfaces_runtime_error_and_does_not_swallow_bugs(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    store = _open_store(tmp_path)
+    try:
+        caller_env = _seed_session(store, "ses_cap_err", socket="[ap:CAPE01]")
+        f = _write_text(tmp_path, "cap.md", "Capture failure check.")
+        args = oc_steer.build_parser().parse_args(
+            ["--manager", "inbox", "--writes", "--record", "--file", str(f)]
+        )
+
+        # Workflowy runtime error -> REFUSED: capture_failed, exit 4, zero messages sent
+        capsys.readouterr()
+        rc = oc_steer.run(
+            args,
+            store=store,
+            env=caller_env,
+            capture=lambda _p, _t, _b: (_ for _ in ()).throw(RuntimeError("wf daemon unreachable")),
+        )
+        err = capsys.readouterr().err
+        assert rc == 4
+        assert "capture_failed" in err
+        assert "wf daemon unreachable" in err
+        assert store.read("SELECT COUNT(*) AS n FROM messages")[0]["n"] == 0
+
+        # Programming bug / AssertionError must propagate rather than be converted into capture_failed
+        with pytest.raises(AssertionError, match="unexpected capture bug"):
+            oc_steer.run(
+                args,
+                store=store,
+                env=caller_env,
+                capture=lambda _p, _t, _b: (_ for _ in ()).throw(AssertionError("unexpected capture bug")),
+            )
+        assert store.read("SELECT COUNT(*) AS n FROM messages")[0]["n"] == 0
+    finally:
+        store.close()

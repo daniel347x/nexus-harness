@@ -146,7 +146,8 @@ def compose(
         prefix = f"{sender} {verb}" + (f", under {under}" if under else "") + ": "
         suffix = f"(from {sender}{through}, not Dan)"
     if worker_reminder:
-        return f"{prefix}{body}\n\n{reminder or WORKER_REMINDER}\n{suffix}"
+        reminder_text = WORKER_REMINDER if reminder is None else reminder
+        return f"{prefix}{body}\n\n{reminder_text}\n{suffix}"
     if "\n" in body:
         return f"{prefix}{body}\n\n{suffix}"
     return f"{prefix}{body} {suffix}"
@@ -232,6 +233,8 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def _read_text(path_arg: str, label: str) -> str:
+    if not isinstance(path_arg, str) or not path_arg.strip():
+        raise ValueError(f"{label} must not be empty")
     if path_arg == "-":
         text = sys.stdin.read()
     else:
@@ -427,9 +430,13 @@ def _compose_body(
         desk_label = f"Desk-{int(args.desk):03d}"
         return compose(body, bool(args.rules), None, sender=desk_label, under=under_ap, reply=None, adds=adds_text)
 
-    if caller_sess and caller_sess.get("seat") == "role:primary" and isinstance(caller_sess.get("seat_number"), int):
+    if (
+        caller_sess is not None
+        and caller_sess.get("seat") == "role:primary"
+        and type(caller_sess.get("seat_number")) is int
+    ):
         nnn = f"{caller_sess['seat_number']:03d}"
-        if args.rules and not under_ap:
+        if args.rules and under_ap is None:
             return compose(body, True, nnn, sender=None, reply=None, adds=adds_text)
         return compose(
             body,
@@ -460,7 +467,8 @@ def _observe_if_requested(
     out: Callable[[str], Any],
 ) -> int:
     if getattr(args, "wait", False):
-        budget = float(getattr(args, "max", 0.0) or 0.0)
+        raw_max = getattr(args, "max", 0.0)
+        budget = 0.0 if raw_max is None else float(raw_max)
         return observe_message(room, message_id, budget, clock=clock, sleep=sleep, out=out)
     deliver_wait = getattr(args, "deliver_wait", None)
     if deliver_wait is not None:
@@ -496,14 +504,18 @@ def _run_impl(
         return EXIT_CLI_REFUSED
 
     under_ap: str | None = None
-    if getattr(args, "under", None):
+    raw_under = getattr(args, "under", None)
+    if raw_under is not None:
+        if not isinstance(raw_under, str) or not raw_under.strip():
+            _err("REFUSED: invalid_argument: --under must not be empty")
+            return EXIT_CLI_REFUSED
         if not args.rules:
             _err("REFUSED: invalid_argument: --under requires --rules")
             return EXIT_CLI_REFUSED
         try:
-            under_ap = vocab.parse_record_ap(args.under)
+            under_ap = vocab.parse_record_ap(raw_under)
         except vocab.InvalidEnvelope as exc:
-            _err(f"REFUSED: invalid_argument: {exc}")
+            _err(f"REFUSED: invalid_argument: --under: {exc}")
             return EXIT_CLI_REFUSED
 
     supersedes_id: int | None = None
@@ -514,21 +526,56 @@ def _run_impl(
             _err(f"REFUSED: invalid_argument: {exc}")
             return EXIT_CLI_REFUSED
 
-    if args.manager is not None and not str(args.manager).strip():
+    if args.manager is not None and (not isinstance(args.manager, str) or not args.manager.strip()):
         _err(
             "REFUSED: invalid_argument: --manager must not be empty or whitespace; "
             "omit its value for role:inbox or pass inbox|desk|primary|<session_id>"
         )
         return EXIT_CLI_REFUSED
 
+    if args.sid is not None and (not isinstance(args.sid, str) or not args.sid.strip()):
+        _err("REFUSED: invalid_argument: --sid must not be empty")
+        return EXIT_CLI_REFUSED
+
+    if args.program is not None and (not isinstance(args.program, str) or not args.program.strip()):
+        _err("REFUSED: invalid_argument: program must not be empty")
+        return EXIT_CLI_REFUSED
+
     if getattr(args, "desk", None) is not None:
-        if not str(args.desk).strip().isdigit():
+        raw_desk = str(args.desk).strip()
+        if not (raw_desk.isascii() and raw_desk.isdigit()):
             _err(f"REFUSED: invalid_argument: --desk requires a number, got {args.desk!r}")
             return EXIT_CLI_REFUSED
 
-    if getattr(args, "adds_file", None) and args.adds_file == args.file == "-" and text_override is None:
-        _err("REFUSED: invalid_argument: --file and --adds-file cannot both read stdin")
+    if text_override is None and (not isinstance(args.file, str) or not args.file.strip()):
+        _err("REFUSED: invalid_argument: --file must not be empty")
         return EXIT_CLI_REFUSED
+
+    raw_adds_file = getattr(args, "adds_file", None)
+    if raw_adds_file is not None:
+        if not isinstance(raw_adds_file, str) or not raw_adds_file.strip():
+            _err("REFUSED: invalid_argument: --adds-file must not be empty")
+            return EXIT_CLI_REFUSED
+        if raw_adds_file == args.file == "-" and text_override is None:
+            _err("REFUSED: invalid_argument: --file and --adds-file cannot both read stdin")
+            return EXIT_CLI_REFUSED
+
+    raw_key = getattr(args, "key", None)
+    if raw_key is not None and (not isinstance(raw_key, str) or not raw_key.strip()):
+        _err("REFUSED: invalid_argument: --key must not be empty")
+        return EXIT_CLI_REFUSED
+
+    explicit_socket_ap: str | None = None
+    raw_socket = getattr(args, "socket", None)
+    if raw_socket is not None:
+        if not isinstance(raw_socket, str) or not raw_socket.strip():
+            _err("REFUSED: invalid_argument: --socket must not be empty")
+            return EXIT_CLI_REFUSED
+        try:
+            explicit_socket_ap = vocab.parse_record_ap(raw_socket)
+        except vocab.InvalidEnvelope as exc:
+            _err(f"REFUSED: invalid_argument: --socket: {exc}")
+            return EXIT_CLI_REFUSED
 
     # 1. Resolve caller strictly by I-3 BEFORE any capture or write.
     attested_actor = False
@@ -567,18 +614,20 @@ def _run_impl(
                 return EXIT_ATTENTION
 
         # 2. Keyed-retry pre-check FIRST (before any capture or send).
-        raw_key = getattr(args, "key", None)
         if raw_key is not None:
             try:
                 full_key = vocab.namespace_key("steer", caller_id, raw_key)
             except vocab.InvalidEnvelope as exc:
-                _err(f"REFUSED: invalid_argument: {exc}")
+                _err(f"REFUSED: invalid_argument: --key: {exc}")
                 return EXIT_CLI_REFUSED
             hit = room.message_by_key(full_key)
             if hit["ok"]:
                 existing = hit["data"]
                 out(_format_receipt(existing))
                 return _observe_if_requested(args, room, int(existing["id"]), clock=clock, sleep=sleep, out=out)
+            if hit.get("code") != "not_found":
+                _err(f"REFUSED: {hit.get('code')}: {hit.get('message')}")
+                return EXIT_ATTENTION
         else:
             full_key = f"steer:{caller_id}:{uuid.uuid4().hex}"
 
@@ -614,7 +663,7 @@ def _run_impl(
             raw_text = text_override.strip() if text_override is not None else _read_text(args.file, "--file")
             if not raw_text:
                 raise ValueError("steer text must not be empty")
-            adds_text = _read_text(args.adds_file, "--adds-file") if getattr(args, "adds_file", None) else None
+            adds_text = _read_text(raw_adds_file, "--adds-file") if raw_adds_file is not None else None
         except (OSError, ValueError) as exc:
             _err(f"REFUSED: invalid_argument: {exc}")
             return EXIT_CLI_REFUSED
@@ -622,8 +671,10 @@ def _run_impl(
         caller_sess: dict[str, Any] | None = None
         if not attested_actor:
             c_ans = room.session(caller_id, live=False)
-            if c_ans["ok"]:
-                caller_sess = c_ans["data"]
+            if not c_ans["ok"]:
+                _err(f"REFUSED: {c_ans.get('code')}: {c_ans.get('message')}")
+                return EXIT_ATTENTION
+            caller_sess = c_ans["data"]
 
         message = _compose_body(
             args,
@@ -642,20 +693,15 @@ def _run_impl(
         # 7. Optional --record capture (no legacy kind tag; zero home fallback).
         record_ap: str | None = None
         if getattr(args, "record", False):
-            if getattr(args, "socket", None) is not None:
-                try:
-                    parent_ap = vocab.parse_record_ap(args.socket)
-                except vocab.InvalidEnvelope as exc:
-                    _err(f"REFUSED: invalid_argument: {exc}")
-                    return EXIT_CLI_REFUSED
-                assert parent_ap is not None
+            if explicit_socket_ap is not None:
+                parent_ap = explicit_socket_ap
             elif target_sess is not None:
                 parent_ap = target_sess.get("socket")
                 if not parent_ap:
                     _err(f"REFUSED: no_target_socket: target {to} has no recorded socket; pass --socket [ap:X]")
                     return EXIT_ATTENTION
             elif to in vocab.STANDING_SEATS:
-                parent_ap = caller_sess.get("socket") if caller_sess else None
+                parent_ap = caller_sess.get("socket") if caller_sess is not None else None
                 if not parent_ap:
                     _err(f"REFUSED: no_caller_socket: caller {caller_id} has no recorded socket; pass --socket [ap:X]")
                     return EXIT_ATTENTION
@@ -676,7 +722,7 @@ def _run_impl(
                     else _capture_workflowy_steer(parent_ap, title, rec_body)
                 )
                 record_ap = vocab.parse_record_ap(raw_ap)
-            except Exception as exc:  # noqa: BLE001
+            except (RuntimeError, OSError, vocab.InvalidEnvelope) as exc:
                 _err(f"REFUSED: capture_failed: {exc}")
                 return EXIT_ATTENTION
 

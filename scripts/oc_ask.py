@@ -161,7 +161,7 @@ def context_guard(
     out: Callable[[str], Any] = print,
 ) -> None:
     """Enforce the G7 context guard; an unknown reading (None) never refuses."""
-    if not reading:
+    if reading is None:
         return
     fraction = reading["used"] / reading["window"]
     at = f"{sid} is at {fraction:.0%} of its window"
@@ -262,6 +262,8 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def _read_question(path_arg: str) -> str:
+    if not isinstance(path_arg, str) or not path_arg.strip():
+        raise Refused("invalid_argument: --file must not be empty")
     if path_arg == "-":
         if sys.stdin.isatty():
             raise Refused("give the question on stdin (a heredoc) or with --file F")
@@ -315,16 +317,29 @@ def _capture_workflowy_qa(parent_ap: str, title: str, body: str) -> str:
     return cites[0]
 
 
+class _RoomReadError(Exception):
+    """Non-not_found Room error raised inside _active_answer so observe_answer surfaces it by name."""
+
+    def __init__(self, ans: Mapping[str, Any]) -> None:
+        self.code = ans.get("code")
+        self.message = ans.get("message")
+        super().__init__(f"{self.code}: {self.message}")
+
+
 def _active_answer(room: Room, root_id: int) -> dict[str, Any] | None:
     """Resolve the active answer for root_id strictly through 2b's locked Room reads."""
     ans = room.message_by_key(f"answer:{root_id}")
     if not ans["ok"]:
-        return None
+        if ans.get("code") == "not_found":
+            return None
+        raise _RoomReadError(ans)
     cur = ans["data"]
     visited: set[int] = {int(cur["id"])}
     while True:
         sup = room.messages(supersedes=cur["id"])
-        if not sup["ok"] or not sup["items"]:
+        if not sup["ok"]:
+            raise _RoomReadError(sup)
+        if not sup["items"]:
             break
         fresh = [item for item in sup["items"] if int(item["id"]) not in visited]
         if not fresh:
@@ -362,9 +377,20 @@ def observe_answer(
             else:
                 out(f"⚠️ NEEDS ATTENTION: M-{root_id} returned (returned_why: not recorded)")
             return EXIT_ATTENTION, None
-        active = _active_answer(room, root_id)
+        try:
+            active = _active_answer(room, root_id)
+        except _RoomReadError as err:
+            out(f"⚠️ NEEDS ATTENTION: M-{root_id}: {err.code}: {err.message}")
+            return EXIT_ATTENTION, None
         if active is not None:
-            print_answer(active.get("body") or "", root_row.get("to") or "", out=out)
+            body = active.get("body")
+            if body is None:
+                if active.get("body_dropped_at") is not None:
+                    out(f"⚠️ NEEDS ATTENTION: M-{root_id}: answer M-{active['id']} body_dropped (not retained)")
+                else:
+                    out(f"⚠️ NEEDS ATTENTION: M-{root_id}: answer M-{active['id']} body: not recorded")
+                return EXIT_ATTENTION, None
+            print_answer(body, root_row["to"], out=out)
             return 0, active
         now = clock()
         if now >= deadline:
@@ -395,15 +421,22 @@ def _resolve_target(
     a: argparse.Namespace,
     room: Room,
 ) -> tuple[str, dict[str, Any] | None]:
-    if a.manager and a.target:
+    if a.manager is not None and a.target is not None:
         raise Refused("invalid_target: give either a target or --manager, not both")
-    if not a.manager and not a.target:
+    if a.manager is None and a.target is None:
         raise Refused("invalid_target: give a target or --manager inbox|desk|primary")
 
-    if a.manager:
-        return f"role:{a.manager}", None
+    if a.manager is not None:
+        raw_mgr = str(a.manager).strip()
+        if raw_mgr not in ("inbox", "desk", "primary"):
+            raise Refused(
+                f"invalid_argument: --manager must be one of inbox, desk, primary, got {a.manager!r}"
+            )
+        return f"role:{raw_mgr}", None
 
     raw = str(a.target).strip()
+    if not raw:
+        raise Refused("invalid_argument: target must not be empty")
     if raw in vocab.STANDING_SEATS:
         return raw, None
     if raw.startswith("program:"):
@@ -469,9 +502,42 @@ def ask(
             "(U4-P17, packet-u4k 11-s11-BVE3OL.md:27, :104, :154)"
         )
 
+    wait_on_id: int | None = None
+    if a.wait_on is not None:
+        if not isinstance(a.wait_on, str) or not a.wait_on.strip():
+            raise Refused("invalid_argument: --wait-on must not be empty")
+        try:
+            wait_on_id = vocab.parse_message_id(a.wait_on)
+        except vocab.InvalidEnvelope as err:
+            raise Refused(f"invalid_argument: --wait-on: {err}") from None
+
+    if a.key is not None and (not isinstance(a.key, str) or not a.key.strip()):
+        raise Refused("invalid_argument: --key must not be empty")
+
+    explicit_socket_ap: str | None = None
+    if a.socket is not None:
+        if not isinstance(a.socket, str) or not a.socket.strip():
+            raise Refused("invalid_argument: --socket must not be empty")
+        try:
+            explicit_socket_ap = vocab.parse_record_ap(a.socket)
+        except vocab.InvalidEnvelope as err:
+            raise Refused(f"invalid_argument: --socket: {err}") from None
+
+    if wait_on_id is None:
+        if not isinstance(a.file, str) or not a.file.strip():
+            raise Refused("invalid_argument: --file must not be empty")
+        if a.target is not None and (not isinstance(a.target, str) or not a.target.strip()):
+            raise Refused("invalid_argument: target must not be empty")
+        if a.manager is not None and (
+            not isinstance(a.manager, str) or a.manager.strip() not in ("inbox", "desk", "primary")
+        ):
+            raise Refused(
+                f"invalid_argument: --manager must be one of inbox, desk, primary, got {a.manager!r}"
+            )
+
     owned_store: Store | None = None
     if store is None:
-        owned_store = Store.reader() if a.wait_on else Store.open()
+        owned_store = Store.reader() if wait_on_id is not None else Store.open()
         cur_store = owned_store
     else:
         cur_store = store
@@ -479,20 +545,16 @@ def ask(
     try:
         room = Room.over(cur_store)
 
-        if a.wait_on:
-            try:
-                mid = vocab.parse_message_id(a.wait_on)
-            except vocab.InvalidEnvelope as err:
-                raise Refused(str(err)) from None
-            msg_ans = room.message(mid)
+        if wait_on_id is not None:
+            msg_ans = room.message(wait_on_id)
             if not msg_ans["ok"]:
                 if msg_ans.get("code") == "not_found":
-                    raise Refused(f"no_message: message M-{mid} not found")
+                    raise Refused(f"no_message: message M-{wait_on_id} not found")
                 raise Refused(f"{msg_ans.get('code')}: {msg_ans.get('message')}")
             msg_row = msg_ans["data"]
             if msg_row["kind"] != "ask":
-                raise Refused(f"not_an_ask: message M-{mid} has kind {msg_row['kind']!r}, expected 'ask'")
-            rc, _ans = observe_answer(room, mid, a.max, clock=clock, sleep=sleep, out=out)
+                raise Refused(f"not_an_ask: message M-{wait_on_id} has kind {msg_row['kind']!r}, expected 'ask'")
+            rc, _ans = observe_answer(room, wait_on_id, a.max, clock=clock, sleep=sleep, out=out)
             return rc
 
         try:
@@ -505,7 +567,7 @@ def ask(
             try:
                 full_key = vocab.namespace_key("ask", caller_sid, a.key)
             except vocab.InvalidEnvelope as err:
-                raise Refused(str(err)) from None
+                raise Refused(f"invalid_argument: --key: {err}") from None
             hit = room.message_by_key(full_key)
             if hit["ok"]:
                 existing = hit["data"]
@@ -515,6 +577,8 @@ def ask(
                     return 0
                 rc, _ans = observe_answer(room, mid, a.max, clock=clock, sleep=sleep, out=out)
                 return rc
+            if hit.get("code") != "not_found":
+                raise Refused(f"{hit.get('code')}: {hit.get('message')}")
         else:
             full_key = f"ask:{caller_sid}:{uuid.uuid4().hex}"
 
@@ -526,12 +590,8 @@ def ask(
 
         record_ap: str | None = None
         if not a.no_record:
-            if a.socket is not None:
-                try:
-                    parent_ap = vocab.parse_record_ap(a.socket)
-                except vocab.InvalidEnvelope as err:
-                    raise Refused(str(err)) from None
-                assert parent_ap is not None
+            if explicit_socket_ap is not None:
+                parent_ap = explicit_socket_ap
             else:
                 caller_ans = room.session(caller_sid, live=False)
                 if not caller_ans["ok"]:
