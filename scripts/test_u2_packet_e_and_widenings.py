@@ -632,19 +632,33 @@ def test_resume_session_three_caller_authority_and_narrow_wire(tmp_path, monkeyp
 
         host = _Host()
 
-        # 1. Attested app:oc-manager-app without Dan door refuses door_required
+        # 1. Attested app:oc-manager-app requires F4 Dan door 1 or 2 (dan_door_required on missing/loopback/legacy)
         _setup_cgroup_attestation(tmp_path, monkeypatch, "oc-manager-app")
-        with pytest.raises(oc_backend.SeatError) as exc_door:
-            oc_seat.resume_session("agy-w-1", attested_actor=True, door=None, store=store, room=room, host=host, catalog=_CATALOG)
-        assert exc_door.value.code == "door_required"
+        for bad_door in (None, "loopback", "door1", "door2", "cloudflare_access", "paired_device"):
+            with pytest.raises(oc_backend.SeatError) as exc_door:
+                oc_seat.resume_session(
+                    "agy-w-1", attested_actor=True, door=bad_door, store=store, room=room, host=host, catalog=_CATALOG
+                )
+            assert exc_door.value.code == "dan_door_required"
         assert calls == []
 
-        # With door1 on Neon -> dispatches antigravity(operation='resume') with NO model/effort/cwd/system_prompt
+        # With F4 Dan door 1 (cloudflare_access:<email>) on Neon -> dispatches antigravity(operation='resume')
         res_app = oc_seat.resume_session(
-            "agy-w-1", attested_actor=True, door="door1", live_replacement=True,
+            "agy-w-1", attested_actor=True, door="cloudflare_access:dan@example.com", live_replacement=True,
             store=store, room=room, host=host, catalog=_CATALOG,
         )
         assert res_app["generation"] == 4
+        assert calls[-1] == (
+            "antigravity",
+            {"operation": "resume", "execution_id": "agy-w-1", "expect_generation": 3, "live_replacement": True},
+        )
+
+        # With F4 Dan door 2 (paired:<credential_id>) on Neon -> admitted identically
+        res_app_paired = oc_seat.resume_session(
+            "agy-w-1", attested_actor=True, door="paired:cred-1", live_replacement=True,
+            store=store, room=room, host=host, catalog=_CATALOG,
+        )
+        assert res_app_paired["generation"] == 4
         assert calls[-1] == (
             "antigravity",
             {"operation": "resume", "execution_id": "agy-w-1", "expect_generation": 3, "live_replacement": True},
