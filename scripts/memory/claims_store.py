@@ -152,7 +152,6 @@ class ClaimsStore:
         self.db = sqlite3.connect(str(self.path), timeout=15.0, isolation_level=None)
         self.db.row_factory = sqlite3.Row
         os.chmod(self.path, DB_MODE)
-        self.db.execute("PRAGMA journal_mode=WAL")
         self.db.execute("PRAGMA synchronous=FULL")
         self.db.execute("PRAGMA foreign_keys=ON")
         self.db.execute(f"PRAGMA busy_timeout={BUSY_TIMEOUT_MS}")
@@ -173,6 +172,7 @@ class ClaimsStore:
         page_count = self.db.execute("PRAGMA page_count").fetchone()[0]
         if version == 0 and page_count == 0:
             self.db.execute("PRAGMA auto_vacuum=INCREMENTAL")
+            self.db.execute("PRAGMA journal_mode=WAL")
             with self._write():
                 for statement in _DDL:
                     self.db.execute(statement)
@@ -181,11 +181,14 @@ class ClaimsStore:
                     "INSERT OR IGNORE INTO mem_claims_meta(id, schema_version, store_id, seq) "
                     "VALUES(1, ?, ?, 0)", (SCHEMA_VERSION, uuid.uuid4().hex))
         elif version == 1:
+            self.db.execute("PRAGMA journal_mode=WAL")
             self._upgrade_v1_to_v2()
         elif version != SCHEMA_VERSION:
             self.db.close()
             raise RuntimeError(
                 f"claims_schema_mismatch: {self.path} has PRAGMA user_version={version}; expected {SCHEMA_VERSION}")
+        else:
+            self.db.execute("PRAGMA journal_mode=WAL")
         if restored is not None:
             with self._write():
                 # The marker names a database vault just linked in place: a fresh identity
