@@ -1,11 +1,16 @@
 """Single caller session-identity reader and Linux cgroup-v2 system-unit attestation (I-3, Design §3.1)."""
 from __future__ import annotations
 
+import importlib
 import os
+from collections.abc import Mapping as MappingABC
 from pathlib import Path
 import re
 import tomllib
-from typing import Any, Mapping
+from typing import TYPE_CHECKING, Any, Mapping
+
+if TYPE_CHECKING:
+    from .state import CoreExtensions
 
 SESSION_ENV_VARS: tuple[str, ...] = (
     "CC_CONTEXT_EXECUTION_ID",
@@ -15,6 +20,8 @@ SESSION_ENV_VARS: tuple[str, ...] = (
 INIT_CGROUP_NS = "cgroup:[4026531835]"
 _SYSTEM_UNIT_RE = re.compile(r"^0::/system\.slice/([^/\s]+)\.service$")
 DEFAULT_OWNERSHIP_CONFIG = Path(__file__).resolve().parents[2] / "config" / "field_ownership.toml"
+DEFAULT_CGROUP_FILE = Path("/proc/self/cgroup")
+DEFAULT_NS_LINK = Path("/proc/self/ns/cgroup")
 VALID_ACTOR_KINDS = frozenset({"job", "app"})
 
 
@@ -119,14 +126,14 @@ def load_non_session_actors(config_path: str | os.PathLike[str] | None = None) -
 #   comment=Linux cgroup-v2 system-unit attestation in the caller's own process (I-3, Design §3.1): requires initial cgroup namespace cgroup:[4026531835], single line 0::/system.slice/<unit>.service, no session identity env var, and a listed non_session_actors row in config/field_ownership.toml; returns (kind, bare_unit) or raises IdentityRefused(not_attested).,
 # ]
 def attested_unit(
-    cgroup_file: str | os.PathLike[str] = "/proc/self/cgroup",
+    cgroup_file: str | os.PathLike[str] | None = None,
     *,
-    ns_link: str | os.PathLike[str] = "/proc/self/ns/cgroup",
+    ns_link: str | os.PathLike[str] | None = None,
     environ: Mapping[str, Any] | None = None,
     config_path: str | os.PathLike[str] | None = None,
 ) -> tuple[str, str]:
     """Attest the calling process's systemd system unit in the initial cgroup namespace."""
-    ns_path = os.fspath(ns_link)
+    ns_path = os.fspath(DEFAULT_NS_LINK if ns_link is None else ns_link)
     try:
         ns_target = os.readlink(ns_path)
     except OSError as error:
@@ -137,7 +144,7 @@ def attested_unit(
             f"non-initial cgroup namespace at {ns_path}: {ns_target!r} (expected {INIT_CGROUP_NS!r})",
         )
 
-    cg_path = Path(os.fspath(cgroup_file))
+    cg_path = Path(os.fspath(DEFAULT_CGROUP_FILE if cgroup_file is None else cgroup_file))
     try:
         text = cg_path.read_text(encoding="utf-8")
     except (OSError, UnicodeDecodeError) as error:
@@ -171,3 +178,205 @@ def attested_unit(
     if row is None:
         raise IdentityRefused("not_attested", f"system unit {unit_name!r} is not listed in non_session_actors")
     return (row["kind"], bare_unit)
+
+
+# @beacon[
+#   id=engine.identity@load_extension_fillers,
+#   slice_labels=opc-data-map,opc-program-core,opc-seat-lifecycle,
+#   kind=ast,
+#   comment=ONE runtime reader of config/field_ownership.toml extension_fillers and message_key_families via DEFAULT_OWNERSHIP_CONFIG (zero parameters); imports declared module:factory callables, builds immutable CoreExtensions and BoundFillerContext instances, and fails loudly on malformed config or broken declared fillers.,
+# ]
+def load_extension_fillers() -> "CoreExtensions":
+    """Read DEFAULT_OWNERSHIP_CONFIG fresh and build the ONE bound CoreExtensions registry."""
+    from .state import (
+        BoundFillerContext,
+        CoreExtensions,
+        FillerLoadError,
+        VALID_EXTENSION_INTERFACES,
+        VALID_FILLER_STORE_MODULES,
+    )
+
+    path = Path(os.fspath(DEFAULT_OWNERSHIP_CONFIG))
+    try:
+        with path.open("rb") as handle:
+            data = tomllib.load(handle)
+    except (OSError, tomllib.TOMLDecodeError, ValueError) as error:
+        raise FillerLoadError(f"cannot load extension fillers from {path}: {error}", piece=None) from None
+
+    if not isinstance(data, dict):
+        raise FillerLoadError(f"{path}: top-level TOML document must be a table", piece=None)
+    if "extension_fillers" not in data or not isinstance(data["extension_fillers"], list):
+        raise FillerLoadError(f"{path}: extension_fillers must be present as a list", piece=None)
+    if "message_key_families" not in data or not isinstance(data["message_key_families"], list):
+        raise FillerLoadError(f"{path}: message_key_families must be present as a list", piece=None)
+
+    raw_fillers = data["extension_fillers"]
+    raw_families = data["message_key_families"]
+
+    parsed_fillers: list[tuple[str, str, list[str], tuple[str, ...]]] = []
+    seen_pieces: set[str] = set()
+    for idx, row in enumerate(raw_fillers):
+        if not isinstance(row, dict):
+            raise FillerLoadError(f"{path}: extension_fillers[{idx}] must be a table", piece=None)
+        piece = row.get("piece")
+        if not isinstance(piece, str) or not piece.strip() or piece != piece.strip():
+            raise FillerLoadError(
+                f"{path}: extension_fillers[{idx}].piece must be a non-empty string",
+                piece=None,
+            )
+        if piece in seen_pieces:
+            raise FillerLoadError(
+                f"{path}: duplicate extension_fillers piece {piece!r}",
+                piece=piece,
+            )
+        seen_pieces.add(piece)
+
+        factory_spec = row.get("factory")
+        if (
+            not isinstance(factory_spec, str)
+            or not factory_spec.strip()
+            or factory_spec != factory_spec.strip()
+            or ":" not in factory_spec
+        ):
+            raise FillerLoadError(
+                f"{path}: extension_fillers[{idx}].factory for {piece!r} must be 'module.path:callable'",
+                piece=piece,
+            )
+        mod_name, attr_name = factory_spec.split(":", 1)
+        if not mod_name or not attr_name or ":" in attr_name:
+            raise FillerLoadError(
+                f"{path}: invalid factory specifier {factory_spec!r} for {piece!r}",
+                piece=piece,
+            )
+
+        interfaces = row.get("interfaces")
+        if (
+            not isinstance(interfaces, list)
+            or not interfaces
+            or not all(isinstance(iface, str) and iface in VALID_EXTENSION_INTERFACES for iface in interfaces)
+        ):
+            raise FillerLoadError(
+                f"{path}: extension_fillers[{idx}].interfaces for {piece!r} must be a non-empty list of valid interfaces",
+                piece=piece,
+            )
+        if len(set(interfaces)) != len(interfaces):
+            raise FillerLoadError(
+                f"{path}: duplicate interface in extension_fillers[{idx}].interfaces for {piece!r}",
+                piece=piece,
+            )
+
+        raw_store_modules = row.get("store_modules", [])
+        if (
+            not isinstance(raw_store_modules, list)
+            or not all(isinstance(mod, str) and mod in VALID_FILLER_STORE_MODULES for mod in raw_store_modules)
+        ):
+            raise FillerLoadError(
+                f"{path}: extension_fillers[{idx}].store_modules for {piece!r} must be a subset of {sorted(VALID_FILLER_STORE_MODULES)}",
+                piece=piece,
+            )
+
+        parsed_fillers.append((piece, factory_spec, list(interfaces), tuple(dict.fromkeys(raw_store_modules))))
+
+    prefixes_by_piece: dict[str, list[str]] = {piece: [] for piece in seen_pieces}
+    prefix_owner: dict[str, str] = {}
+    seen_family_pieces: set[str] = set()
+    for idx, row in enumerate(raw_families):
+        if not isinstance(row, dict):
+            raise FillerLoadError(f"{path}: message_key_families[{idx}] must be a table", piece=None)
+        piece = row.get("piece")
+        if not isinstance(piece, str) or not piece.strip() or piece != piece.strip():
+            raise FillerLoadError(
+                f"{path}: message_key_families[{idx}].piece must be a non-empty string",
+                piece=None,
+            )
+        if piece not in seen_pieces:
+            raise FillerLoadError(
+                f"{path}: message_key_families[{idx}].piece {piece!r} is not declared in extension_fillers",
+                piece=None,
+            )
+        if piece in seen_family_pieces:
+            raise FillerLoadError(
+                f"{path}: duplicate message_key_families entry for piece {piece!r}",
+                piece=piece,
+            )
+        seen_family_pieces.add(piece)
+
+        prefixes = row.get("prefixes")
+        if (
+            not isinstance(prefixes, list)
+            or not prefixes
+            or not all(isinstance(p, str) and bool(p.strip()) and p == p.strip() for p in prefixes)
+        ):
+            raise FillerLoadError(
+                f"{path}: message_key_families[{idx}].prefixes for {piece!r} must be a non-empty list of non-empty strings",
+                piece=piece,
+            )
+        for prefix in prefixes:
+            existing_owner = prefix_owner.get(prefix)
+            if existing_owner is not None and existing_owner != piece:
+                raise FillerLoadError(
+                    f"{path}: message key prefix {prefix!r} owned by both {existing_owner!r} and {piece!r}",
+                    piece=None,
+                )
+            prefix_owner[prefix] = piece
+            if prefix not in prefixes_by_piece[piece]:
+                prefixes_by_piece[piece].append(prefix)
+
+    contexts: dict[str, BoundFillerContext] = {
+        piece: BoundFillerContext(piece, prefixes_by_piece[piece])
+        for piece in seen_pieces
+    }
+    hooks_by_iface: dict[str, list[tuple[str, Any]]] = {}
+    store_modules_by_pair: dict[tuple[str, str], tuple[str, ...]] = {}
+
+    for piece, factory_spec, declared_ifaces, row_store_modules in parsed_fillers:
+        mod_name, attr_name = factory_spec.split(":", 1)
+        try:
+            module = importlib.import_module(mod_name)
+            factory_fn = getattr(module, attr_name)
+        except Exception as error:
+            raise FillerLoadError(
+                f"failed to import factory {factory_spec!r} for piece {piece!r}: {error}",
+                piece=piece,
+            ) from None
+        if not callable(factory_fn):
+            raise FillerLoadError(
+                f"factory {factory_spec!r} for piece {piece!r} is not callable",
+                piece=piece,
+            )
+        try:
+            result = factory_fn(contexts[piece])
+        except FillerLoadError:
+            raise
+        except Exception as error:
+            raise FillerLoadError(
+                f"factory {factory_spec!r} for piece {piece!r} raised {type(error).__name__}: {error}",
+                piece=piece,
+            ) from None
+        if not isinstance(result, MappingABC):
+            raise FillerLoadError(
+                f"factory {factory_spec!r} for piece {piece!r} must return a mapping of interface hooks",
+                piece=piece,
+            )
+        declared_set = set(declared_ifaces)
+        extra_keys = sorted(str(k) for k in result.keys() if k not in declared_set)
+        if extra_keys:
+            raise FillerLoadError(
+                f"factory {factory_spec!r} for piece {piece!r} returned undeclared interfaces: {extra_keys}",
+                piece=piece,
+            )
+        for iface in declared_ifaces:
+            if iface not in result or not callable(result[iface]):
+                raise FillerLoadError(
+                    f"factory {factory_spec!r} for piece {piece!r} missing callable hook for {iface}",
+                    piece=piece,
+                )
+            hooks_by_iface.setdefault(iface, []).append((piece, result[iface]))
+            store_modules_by_pair[(piece, iface)] = row_store_modules
+
+    return CoreExtensions(
+        hooks=hooks_by_iface,
+        store_modules=store_modules_by_pair,
+        contexts=contexts,
+        pieces=seen_pieces,
+    )

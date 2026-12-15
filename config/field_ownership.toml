@@ -8,6 +8,9 @@
 # blocking C7 hold routed to Units 3 and 9 (never a cut) because its current
 # entrypoints spawn claude_host.py serve and claude -p inside its own cgroup.
 
+extension_fillers = []
+message_key_families = []
+
 [[non_session_actors]]
 id = "job:oc-boom"
 kind = "job"
@@ -54,13 +57,13 @@ acts = ["own_failure", "warm_prompt"]
 id = "job:oc-engine-daily"
 kind = "job"
 unit = "oc-engine-daily.service"
-acts = ["own_failure", "scheduled_start"]
+acts = ["own_failure", "scheduled_start", "close"]
 
 [[non_session_actors]]
 id = "job:oc-mem-claims"
 kind = "job"
 unit = "oc-mem-claims.service"
-acts = ["own_failure", "scheduled_start"]
+acts = ["own_failure", "scheduled_start", "close"]
 
 # ------------------------------------------------------------------------------
 # Destination 2 I-13 core managed field ownership rows (P2 B3 reconciliation).

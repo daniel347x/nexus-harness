@@ -1,0 +1,814 @@
+"""Core single-owner writers for the `messages` table (Destination 2, I-5, Design §5 & §7)."""
+from __future__ import annotations
+
+import time
+from typing import Any, Mapping
+
+from .. import identity
+from ..identity import IdentityRefused
+from . import CoreExtensions, FillerLoadError, StateRefused, require_executable_filler
+
+STANDING_SEATS: frozenset[str] = frozenset({
+    "role:primary",
+    "role:inbox",
+    "role:desk",
+    "role:allocator",
+})
+VALID_MESSAGE_KINDS: frozenset[str] = frozenset({
+    "steer",
+    "ask",
+    "answer",
+    "ring",
+    "notice",
+    "carry",
+})
+VALID_DELIVERIES: frozenset[str] = frozenset({"steer", "queue"})
+_SYSTEM_SENDERS: frozenset[str] = frozenset({"engine", "claude-host"})
+
+
+def _load_extensions_requiring(piece: str, interface: str) -> CoreExtensions:
+    try:
+        exts = identity.load_extension_fillers()
+    except FillerLoadError as exc:
+        if exc.piece == piece:
+            raise StateRefused(
+                f"required_piece_missing:{piece}",
+                f"required filler {piece} failed to load for {interface}: {exc.message}",
+                details={"piece": piece, "interface": interface},
+            ) from None
+        raise
+    require_executable_filler(piece, interface, registry=exts)
+    return exts
+
+
+def _validate_wake_syntax(wake: Any) -> str:
+    if not isinstance(wake, str):
+        raise StateRefused("invalid_argument", f"wake must be a string, got {wake!r}")
+    if wake == "now":
+        return wake
+    if wake.startswith("at:") and wake[3:].strip():
+        return wake
+    if wake.startswith("covered:") and wake[8:].strip():
+        return wake
+    if wake.startswith("gone:") and wake[5:].strip():
+        return wake
+    raise StateRefused("invalid_argument", f"invalid wake syntax: {wake!r}")
+
+
+def _resolve_target_program_lifecycle(tx: Any, to: str) -> str | None:
+    if to.startswith("program:"):
+        prog_id = to[len("program:") :]
+        row = tx.execute("SELECT lifecycle FROM programs WHERE id = ?", (prog_id,)).fetchone()
+        if row is None:
+            raise StateRefused("no_program", f"program {prog_id} has no row")
+        return row["lifecycle"]
+    if to in STANDING_SEATS:
+        return None
+    sess = tx.execute("SELECT program FROM sessions WHERE id = ?", (to,)).fetchone()
+    if sess is None:
+        raise StateRefused("no_session_row", f"session {to!r} has no row")
+    if sess["program"] is not None:
+        prog = tx.execute("SELECT lifecycle FROM programs WHERE id = ?", (sess["program"],)).fetchone()
+        if prog is not None:
+            return prog["lifecycle"]
+    return None
+
+
+def _insert_message_impl(
+    tx: Any,
+    *,
+    key: str,
+    kind: str,
+    sender: str | None,
+    to: str,
+    body: str | None,
+    delivery: str,
+    record: str | None = None,
+    reply_to: int | None = None,
+    supersedes: int | None = None,
+    carry_of: int | None = None,
+    wake: str | None = None,
+    door: str | None = None,
+    now: float | None = None,
+    exts: CoreExtensions | None = None,
+) -> tuple[dict[str, Any], bool]:
+    if not isinstance(key, str) or not key.strip():
+        raise StateRefused("invalid_argument", "message key must be a non-empty string")
+
+    existing = tx.execute("SELECT * FROM messages WHERE key = ?", (key,)).fetchone()
+    if existing is not None:
+        return dict(existing), False
+
+    if not isinstance(kind, str) or kind not in VALID_MESSAGE_KINDS:
+        raise StateRefused("invalid_argument", f"invalid message kind: {kind!r}")
+    if not isinstance(delivery, str) or delivery not in VALID_DELIVERIES:
+        raise StateRefused(
+            "invalid_argument",
+            f"delivery must be explicitly 'steer' or 'queue', got {delivery!r}",
+        )
+    if not isinstance(to, str) or not to.strip():
+        raise StateRefused("invalid_argument", "target address 'to' must be a non-empty string")
+    if sender is None:
+        if kind != "carry":
+            raise StateRefused("invalid_argument", "sender may be None only for carry messages")
+    elif not isinstance(sender, str) or not sender.strip():
+        raise StateRefused("invalid_argument", f"invalid sender: {sender!r}")
+
+    lifecycle = _resolve_target_program_lifecycle(tx, to)
+    ts = time.time() if now is None else float(now)
+    loaded_exts = identity.load_extension_fillers() if exts is None else exts
+
+    if kind == "ring":
+        if not isinstance(wake, str):
+            raise StateRefused("invalid_argument", f"ring requires explicit wake, got {wake!r}")
+        if wake.startswith("covered:"):
+            raw_mid = wake[len("covered:") :]
+            if not raw_mid.isdigit() or int(raw_mid) <= 0:
+                raise StateRefused("invalid_argument", f"invalid covered: wake target {wake!r}")
+            target_mid = int(raw_mid)
+            target_msg = tx.execute('SELECT id, "to" FROM messages WHERE id = ?', (target_mid,)).fetchone()
+            if target_msg is None:
+                raise StateRefused("not_found", f"ring target message M-{target_mid} not found")
+            target_to = target_msg["to"]
+            if target_to.startswith("program:") or target_to in STANDING_SEATS or target_to.startswith("role:"):
+                raise StateRefused(
+                    "seat_addressed_target",
+                    f"ring cannot target seat-addressed message M-{target_mid} ({target_to})",
+                )
+            for _piece, hook in loaded_exts.hooks_for("X12"):
+                hook(
+                    tx,
+                    phase="session_fence",
+                    session=target_to,
+                    program=None,
+                    source=None,
+                    start_key=None,
+                    engine=None,
+                    outcome=None,
+                    now=ts,
+                )
+        elif wake.startswith("gone:"):
+            target_sid = wake[len("gone:") :].strip()
+            if not target_sid:
+                raise StateRefused("invalid_argument", f"empty gone: wake target {wake!r}")
+            if tx.execute("SELECT 1 FROM sessions WHERE id = ?", (target_sid,)).fetchone() is None:
+                raise StateRefused("no_session_row", f"gone: ring target session {target_sid!r} has no row")
+            for _piece, hook in loaded_exts.hooks_for("X12"):
+                hook(
+                    tx,
+                    phase="session_fence",
+                    session=target_sid,
+                    program=None,
+                    source=None,
+                    start_key=None,
+                    engine=None,
+                    outcome=None,
+                    now=ts,
+                )
+        elif wake.startswith("at:"):
+            if not wake[3:].strip():
+                raise StateRefused("invalid_argument", f"empty at: wake time {wake!r}")
+        else:
+            raise StateRefused("invalid_argument", f"invalid ring wake {wake!r}")
+
+    x14_wakes: list[str] = []
+    for _piece, hook in loaded_exts.hooks_for("X14"):
+        ans = hook(
+            tx,
+            phase="wake",
+            sender=sender,
+            to=to,
+            kind=kind,
+            key=key,
+            wake=wake,
+            door=door,
+            message_id=None,
+            now=ts,
+        )
+        if ans is not None:
+            if not isinstance(ans, str) or not ans.strip():
+                raise StateRefused("invalid_argument", f"X14 wake hook returned invalid wake: {ans!r}")
+            x14_wakes.append(ans)
+
+    if wake is not None:
+        effective_wake = _validate_wake_syntax(wake)
+    else:
+        distinct = list(dict.fromkeys(x14_wakes))
+        if len(distinct) > 1:
+            raise StateRefused("invalid_argument", f"conflicting X14 wake answers: {distinct!r}")
+        effective_wake = _validate_wake_syntax(distinct[0] if distinct else "now")
+
+    if lifecycle == "sealed":
+        state = "returned"
+        returned_why: str | None = "sealed"
+    else:
+        state = "waiting"
+        returned_why = None
+
+    cur = tx.execute(
+        """INSERT INTO messages (
+            key, kind, sender, "to", body, record, reply_to, supersedes, carry_of,
+            wake, delivery, created_at, state,
+            passed_to, native_id, generation, claim_pid, claim_start, claim_boot,
+            claims, rang_on, marked_at, passed_at, passed_seq,
+            replied_at, reply_error, refused_at, refused_why, returned_why, body_dropped_at
+        ) VALUES (
+            ?, ?, ?, ?, ?, ?, ?, ?, ?,
+            ?, ?, ?, ?,
+            NULL, NULL, NULL, NULL, NULL, NULL,
+            0, NULL, NULL, NULL, NULL,
+            NULL, NULL, NULL, NULL, ?, NULL
+        )""",
+        (
+            key,
+            kind,
+            sender,
+            to,
+            body,
+            record,
+            reply_to,
+            supersedes,
+            carry_of,
+            effective_wake,
+            delivery,
+            ts,
+            state,
+            returned_why,
+        ),
+    )
+    new_id = cur.lastrowid
+
+    for _piece, hook in loaded_exts.hooks_for("X14"):
+        hook(
+            tx,
+            phase="record",
+            sender=sender,
+            to=to,
+            kind=kind,
+            key=key,
+            wake=effective_wake,
+            door=door,
+            message_id=new_id,
+            now=ts,
+        )
+
+    row = tx.execute("SELECT * FROM messages WHERE id = ?", (new_id,)).fetchone()
+    return dict(row), True
+
+
+# @beacon[
+#   id=engine.state.messages@insert_message,
+#   slice_labels=opc-data-map,opc-program-core,opc-seat-lifecycle,
+#   kind=ast,
+#   comment=Sole SQL INSERT into messages: enforces key idempotency, explicit delivery (steer|queue), no_program refusal on missing program: target, ring X12 fence, X14 wake/record hooks, and sealed-program invariant 9.,
+# ]
+def insert_message(
+    tx: Any,
+    *,
+    key: str,
+    kind: str,
+    sender: str | None,
+    to: str,
+    body: str | None,
+    delivery: str,
+    record: str | None = None,
+    reply_to: int | None = None,
+    supersedes: int | None = None,
+    carry_of: int | None = None,
+    wake: str | None = None,
+    door: str | None = None,
+    now: float | None = None,
+) -> tuple[dict[str, Any], bool]:
+    """Sole SQL INSERT into `messages`, writing all 31 core columns with zero silent delivery default."""
+    return _insert_message_impl(
+        tx,
+        key=key,
+        kind=kind,
+        sender=sender,
+        to=to,
+        body=body,
+        delivery=delivery,
+        record=record,
+        reply_to=reply_to,
+        supersedes=supersedes,
+        carry_of=carry_of,
+        wake=wake,
+        door=door,
+        now=now,
+    )
+
+
+# @beacon[
+#   id=engine.state.messages@send_message,
+#   slice_labels=opc-data-map,opc-program-core,opc-seat-lifecycle,
+#   kind=ast,
+#   comment=Core Mail.send entry point: attests session caller or kernel-attested unit + listed act (or system sender), maps verb-boundary delivery default, enforces one-answer rule on root ask key, and delegates to insert_message.,
+# ]
+def send_message(
+    tx: Any,
+    *,
+    kind: str,
+    body: str | None,
+    key: str | None = None,
+    to: str | None = None,
+    delivery: str | None = None,
+    sender: str | None = None,
+    record: str | None = None,
+    reply_to: int | None = None,
+    supersedes: int | None = None,
+    wake: str | None = None,
+    door: str | None = None,
+    act: str | None = None,
+    env: Mapping[str, Any] | None = None,
+    attested_actor: bool = False,
+    system_sender: str | None = None,
+    now: float | None = None,
+) -> tuple[dict[str, Any], bool]:
+    """Attest caller, resolve verb-boundary delivery & one-answer rule, and insert into `messages`."""
+    from . import sessions
+
+    if not isinstance(kind, str) or kind not in VALID_MESSAGE_KINDS:
+        raise StateRefused("invalid_argument", f"invalid message kind: {kind!r}")
+
+    if system_sender is not None:
+        if system_sender not in _SYSTEM_SENDERS:
+            raise StateRefused(
+                "invalid_argument",
+                f"system_sender must be one of {sorted(_SYSTEM_SENDERS)}, got {system_sender!r}",
+            )
+        actual_sender = system_sender
+        effective_door: str | None = None
+    elif attested_actor:
+        if not isinstance(act, str) or not act.strip():
+            raise StateRefused("invalid_argument", "attested_actor=True requires an explicit act name")
+        try:
+            unit_kind, bare_unit = identity.attested_unit(environ=env)
+            actors = identity.load_non_session_actors()
+        except IdentityRefused as err:
+            raise StateRefused(err.code, err.message) from None
+        actor_row = actors.get(f"{bare_unit}.service")
+        if actor_row is None or act not in actor_row["acts"]:
+            raise StateRefused(
+                "act_not_listed",
+                f"{unit_kind}:{bare_unit} does not list act {act!r} in config/field_ownership.toml",
+            )
+        actual_sender = f"{unit_kind}:{bare_unit}"
+        effective_door = door if unit_kind == "app" else None
+    else:
+        caller_row = sessions.check_caller(tx, sender, env)
+        actual_sender = caller_row["id"]
+        effective_door = None
+
+    if delivery is None:
+        eff_delivery = "queue" if (kind == "ask" or actual_sender == "job:oc-base-warm") else "steer"
+    else:
+        if not isinstance(delivery, str) or delivery not in VALID_DELIVERIES:
+            raise StateRefused("invalid_argument", f"invalid delivery: {delivery!r}")
+        eff_delivery = delivery
+
+    if kind == "answer":
+        if reply_to is None or isinstance(reply_to, bool) or not isinstance(reply_to, int):
+            raise StateRefused("invalid_argument", "answer messages require integer reply_to")
+        root = root_of(tx, reply_to)
+        if root["kind"] != "ask":
+            raise StateRefused(
+                "invalid_argument",
+                f"answer target M-{root['id']} has kind {root['kind']!r}, expected 'ask'",
+            )
+        if not root["sender"]:
+            raise StateRefused("invalid_argument", f"ask M-{root['id']} has no recorded sender")
+        eff_key = f"answer:{root['id']}"
+        eff_to = root["sender"]
+        eff_reply_to: int | None = root["id"]
+    else:
+        if not isinstance(key, str) or not key.strip():
+            raise StateRefused("invalid_argument", "key is required")
+        if not isinstance(to, str) or not to.strip():
+            raise StateRefused("invalid_argument", "to is required")
+        eff_key = key
+        eff_to = to
+        eff_reply_to = reply_to
+
+    return insert_message(
+        tx,
+        key=eff_key,
+        kind=kind,
+        sender=actual_sender,
+        to=eff_to,
+        body=body,
+        delivery=eff_delivery,
+        record=record,
+        reply_to=eff_reply_to,
+        supersedes=supersedes,
+        wake=wake,
+        door=effective_door,
+        now=now,
+    )
+
+
+def root_of(tx: Any, row_or_id: int | Mapping[str, Any]) -> dict[str, Any]:
+    """Return the root message row (follow `carry_of` at most once)."""
+    if isinstance(row_or_id, bool):
+        raise StateRefused("invalid_argument", "row_or_id must be a message id or row mapping")
+    if isinstance(row_or_id, int):
+        row = tx.execute("SELECT * FROM messages WHERE id = ?", (row_or_id,)).fetchone()
+        if row is None:
+            raise StateRefused("not_found", f"message M-{row_or_id} not found")
+        row_dict = dict(row)
+    else:
+        row_dict = dict(row_or_id)
+    carry_of = row_dict.get("carry_of")
+    if carry_of is None:
+        return row_dict
+    root = tx.execute("SELECT * FROM messages WHERE id = ?", (carry_of,)).fetchone()
+    if root is None:
+        raise StateRefused("not_found", f"root message M-{carry_of} not found")
+    return dict(root)
+
+
+def is_superseded(tx: Any, root_id: int) -> bool:
+    """Return True iff any message names `root_id` in `supersedes` (indexed lookup)."""
+    return (
+        tx.execute("SELECT 1 FROM messages WHERE supersedes = ? LIMIT 1", (root_id,)).fetchone()
+        is not None
+    )
+
+
+def _carry_impl(
+    tx: Any,
+    row_id: int,
+    *,
+    now: float | None = None,
+    exts: CoreExtensions | None = None,
+) -> tuple[dict[str, Any], bool] | None:
+    row = tx.execute("SELECT * FROM messages WHERE id = ?", (row_id,)).fetchone()
+    if row is None:
+        raise StateRefused("not_found", f"message M-{row_id} not found")
+    root = root_of(tx, row)
+    if is_superseded(tx, root["id"]):
+        return None
+    gen_label = str(row["generation"]) if row["generation"] is not None else "none"
+    time_label = str(row["passed_at"]) if row["passed_at"] is not None else "unknown"
+    body = (
+        f"Carried: first handed to {row['passed_to']}, {gen_label} at {time_label}; "
+        f"check that holder's handoff, or your own earlier work, before acting.\n\n"
+        f"{row['body'] or ''}"
+    )
+    return _insert_message_impl(
+        tx,
+        key=f"carry:{row_id}",
+        kind="carry",
+        sender=root["sender"],
+        to=row["to"],
+        body=body,
+        delivery=root["delivery"],
+        record=root["record"],
+        reply_to=None,
+        supersedes=None,
+        carry_of=root["id"],
+        wake="now",
+        door=None,
+        now=now,
+        exts=exts,
+    )
+
+
+# @beacon[
+#   id=engine.state.messages@carry,
+#   slice_labels=opc-data-map,opc-program-core,opc-seat-lifecycle,
+#   kind=ast,
+#   comment=Creates one idempotent carry row keyed carry:<row_id> copying root sender, record, and delivery (Design §5.6), skipping superseded roots and honoring sealed-program invariant 9.,
+# ]
+def carry(tx: Any, row_id: int, *, now: float | None = None) -> tuple[dict[str, Any], bool] | None:
+    """Create a labelled carry of `row_id`, copying `sender`, `record`, and `delivery` from its root."""
+    return _carry_impl(tx, row_id, now=now)
+
+
+def notice(
+    tx: Any,
+    *,
+    key: str,
+    sender: str,
+    to: str,
+    body: str,
+    record: str | None = None,
+    now: float | None = None,
+) -> tuple[dict[str, Any], bool]:
+    """Insert an internal `engine` or `claude-host` notice (`delivery='steer'`, `wake='now'`)."""
+    if sender not in _SYSTEM_SENDERS:
+        raise StateRefused(
+            "invalid_argument",
+            f"notice sender must be one of {sorted(_SYSTEM_SENDERS)}, got {sender!r}",
+        )
+    return insert_message(
+        tx,
+        key=key,
+        kind="notice",
+        sender=sender,
+        to=to,
+        body=body,
+        delivery="steer",
+        record=record,
+        wake="now",
+        now=now,
+    )
+
+
+# @beacon[
+#   id=engine.state.messages@mark_restored,
+#   slice_labels=opc-data-map,opc-program-core,opc-seat-lifecycle,
+#   kind=ast,
+#   comment=Restore act (Design §7): snapshots waiting/passing rows and waiting covered: ring targets first, transitions snapshotted rows to not known, and emits deduped engine notices per §5.3.,
+# ]
+def mark_restored(tx: Any, *, now: float | None = None) -> int:
+    """Mark every `waiting` and `passing` row `'not known'` after backup restore and emit §5.3 notices."""
+    snap = tx.execute(
+        "SELECT * FROM messages WHERE state IN ('waiting', 'passing') ORDER BY id"
+    ).fetchall()
+    if not snap:
+        return 0
+
+    ring_targets: dict[int, list[str]] = {}
+    for row in snap:
+        if (
+            row["state"] == "waiting"
+            and row["kind"] == "ring"
+            and isinstance(row["wake"], str)
+            and row["wake"].startswith("covered:")
+        ):
+            raw_mid = row["wake"][len("covered:") :]
+            if raw_mid.isdigit():
+                mid = int(raw_mid)
+                bucket = ring_targets.setdefault(mid, [])
+                if row["to"] not in bucket:
+                    bucket.append(row["to"])
+
+    for row in snap:
+        tx.execute("UPDATE messages SET state = 'not known' WHERE id = ?", (row["id"],))
+
+    ts = time.time() if now is None else float(now)
+    exts = identity.load_extension_fillers()
+    for row in snap:
+        targets = ring_targets.get(row["id"])
+        if not targets:
+            sender = row["sender"]
+            if (
+                sender is not None
+                and tx.execute("SELECT 1 FROM sessions WHERE id = ?", (sender,)).fetchone() is not None
+            ):
+                targets = [sender]
+            else:
+                targets = ["role:primary"]
+        for target in targets:
+            _insert_message_impl(
+                tx,
+                key=f"restored:{row['id']}:{target}",
+                kind="notice",
+                sender="engine",
+                to=target,
+                body=f"Message M-{row['id']} marked not known after store restore; decide drop or resend.",
+                delivery="steer",
+                record=None,
+                reply_to=None,
+                supersedes=None,
+                carry_of=None,
+                wake="now",
+                door=None,
+                now=ts,
+                exts=exts,
+            )
+    return len(snap)
+
+
+def _return_waiting_bound(
+    tx: Any,
+    *,
+    piece: str,
+    key_prefixes: tuple[str, ...],
+    key: str,
+    why: str,
+) -> bool:
+    """Internal implementation exposed ONLY through BoundFillerContext.return_waiting."""
+    if why not in ("covered", "session_closed"):
+        raise StateRefused(
+            "invalid_argument",
+            f"return_waiting why must be 'covered' or 'session_closed', got {why!r}",
+        )
+    if not isinstance(key, str) or not any(key.startswith(prefix) for prefix in key_prefixes):
+        raise StateRefused(
+            "key_family_not_owned",
+            f"piece {piece} does not own message key {key!r}",
+        )
+    cur = tx.execute(
+        "UPDATE messages SET state = 'returned', returned_why = ? WHERE key = ? AND state = 'waiting'",
+        (why, key),
+    )
+    return cur.rowcount == 1
+
+
+# @beacon[
+#   id=engine.state.messages@drop_body,
+#   slice_labels=opc-data-map,opc-program-core,opc-seat-lifecycle,
+#   kind=ast,
+#   comment=Core Mail.drop_body act (Design §5.1 & §5.6): requires kernel-attested job:oc-engine-retention listing drop_body, unconditionally excludes waiting/passing/not known, verifies 5 core no-reselect rules, and CAS-nulls body with body_dropped_at.,
+# ]
+def drop_body(
+    tx: Any,
+    *,
+    id: int,
+    env: Mapping[str, Any] | None = None,
+    now: float | None = None,
+) -> bool:
+    """Drop `messages.body` and record `body_dropped_at` for attested `job:oc-engine-retention`."""
+    try:
+        unit_kind, bare_unit = identity.attested_unit(environ=env)
+        actors = identity.load_non_session_actors()
+    except IdentityRefused as err:
+        raise StateRefused(err.code, err.message) from None
+
+    if (unit_kind, bare_unit) != ("job", "oc-engine-retention"):
+        raise StateRefused(
+            "no_authority",
+            f"only job:oc-engine-retention may drop message bodies, got {unit_kind}:{bare_unit}",
+        )
+    actor_row = actors.get(f"{bare_unit}.service")
+    if actor_row is None or "drop_body" not in actor_row["acts"]:
+        raise StateRefused(
+            "act_not_listed",
+            "job:oc-engine-retention does not list act 'drop_body' in config/field_ownership.toml",
+        )
+
+    row = tx.execute("SELECT * FROM messages WHERE id = ?", (id,)).fetchone()
+    if row is None or row["body"] is None or row["state"] not in ("passed", "returned"):
+        return False
+
+    eligible = False
+    if row["state"] == "returned":
+        eligible = True
+    else:
+        passed_to = row["passed_to"]
+        sess = (
+            tx.execute(
+                "SELECT covered_seq, close_requested_at FROM sessions WHERE id = ?",
+                (passed_to,),
+            ).fetchone()
+            if passed_to is not None
+            else None
+        )
+        if sess is not None and row["passed_seq"] is not None and sess["covered_seq"] >= row["passed_seq"]:
+            eligible = True
+        else:
+            root_id = row["carry_of"] if row["carry_of"] is not None else row["id"]
+            if is_superseded(tx, root_id):
+                eligible = True
+            elif tx.execute("SELECT 1 FROM messages WHERE key = ? LIMIT 1", (f"carry:{id}",)).fetchone() is not None:
+                eligible = True
+            elif passed_to is not None and row["to"] == passed_to and sess is not None and sess["close_requested_at"] is not None:
+                eligible = True
+
+    if not eligible:
+        return False
+
+    ts = time.time() if now is None else float(now)
+    cur = tx.execute(
+        """UPDATE messages
+           SET body = NULL, body_dropped_at = ?
+           WHERE id = ? AND body IS NOT NULL AND state IN ('passed', 'returned')""",
+        (ts, id),
+    )
+    return cur.rowcount == 1
+
+
+def withdraw_waiting(
+    tx: Any,
+    *,
+    id: int,
+    caller: str | None = None,
+    env: Mapping[str, Any] | None = None,
+) -> bool:
+    """Withdraw a `waiting` message as its sender or `role:primary` (`returned`, `'dropped'`)."""
+    from . import sessions
+
+    caller_row = sessions.check_caller(tx, caller, env)
+    row = tx.execute("SELECT id, sender, state FROM messages WHERE id = ?", (id,)).fetchone()
+    if row is None:
+        raise StateRefused("not_found", f"message M-{id} not found")
+    if caller_row["id"] != row["sender"] and not sessions.holds(tx, caller_row["id"], "role:primary"):
+        raise StateRefused("no_authority", f"caller {caller_row['id']} may not withdraw M-{id}")
+    cur = tx.execute(
+        "UPDATE messages SET state = 'returned', returned_why = 'dropped' WHERE id = ? AND state = 'waiting'",
+        (id,),
+    )
+    return cur.rowcount == 1
+
+
+# @beacon[
+#   id=engine.state.messages@resolve_not_known,
+#   slice_labels=opc-data-map,opc-program-core,opc-seat-lifecycle,
+#   kind=ast,
+#   comment=Resolves a not known message (drop or resend): enforces Rule 7 required F1 X15 gate on Claude targets, core Neon generation hold, sealed invariant 9, and A1 clearing of all per-delivery + reply fields while keeping claims.,
+# ]
+def resolve_not_known(
+    tx: Any,
+    *,
+    id: int,
+    action: str,
+    caller: str | None = None,
+    env: Mapping[str, Any] | None = None,
+    now: float | None = None,
+) -> dict[str, Any]:
+    """Resolve a `'not known'` message (`'drop'` or `'resend'`) as sender or `role:primary`."""
+    from . import sessions
+
+    caller_row = sessions.check_caller(tx, caller, env)
+    if action not in ("drop", "resend"):
+        raise StateRefused("invalid_argument", f"resolve action must be 'drop' or 'resend', got {action!r}")
+
+    row = tx.execute("SELECT * FROM messages WHERE id = ?", (id,)).fetchone()
+    if row is None:
+        raise StateRefused("not_found", f"message M-{id} not found")
+    if row["state"] != "not known":
+        raise StateRefused("invalid_state", f"message M-{id} is {row['state']!r}, expected 'not known'")
+    if caller_row["id"] != row["sender"] and not sessions.holds(tx, caller_row["id"], "role:primary"):
+        raise StateRefused("no_authority", f"caller {caller_row['id']} may not resolve M-{id}")
+
+    ts = time.time() if now is None else float(now)
+    if row["passed_to"] is not None:
+        target_sess = tx.execute(
+            "SELECT id, engine, generation FROM sessions WHERE id = ?",
+            (row["passed_to"],),
+        ).fetchone()
+        if target_sess is not None:
+            if target_sess["engine"] == "claude":
+                exts = _load_extensions_requiring("F1", "X15")
+                hook = require_executable_filler("F1", "X15", registry=exts)
+                msg_facts = {
+                    field: row[field]
+                    for field in ("id", "state", "passed_to", "generation", "claims", "marked_at", "kind", "sender")
+                }
+                sess_facts = {
+                    "id": target_sess["id"],
+                    "engine": target_sess["engine"],
+                    "generation": target_sess["generation"],
+                }
+                hook(
+                    tx,
+                    message=msg_facts,
+                    session=sess_facts,
+                    action=action,
+                    caller=caller_row["id"],
+                    now=ts,
+                )
+            elif target_sess["engine"] == "antigravity":
+                if row["generation"] is not None and row["generation"] == target_sess["generation"]:
+                    raise StateRefused(
+                        "generation_held_neon_not_known",
+                        f"Neon session {target_sess['id']} generation {target_sess['generation']} "
+                        f"holds not known M-{id} until resumed",
+                    )
+
+    if action == "drop":
+        tx.execute(
+            "UPDATE messages SET state = 'returned', returned_why = 'dropped' WHERE id = ? AND state = 'not known'",
+            (id,),
+        )
+        return {"id": id, "action": "drop", "state": "returned", "returned_why": "dropped"}
+
+    to = row["to"]
+    lifecycle: str | None = None
+    if to.startswith("program:"):
+        prog = tx.execute("SELECT lifecycle FROM programs WHERE id = ?", (to[len("program:") :],)).fetchone()
+        lifecycle = prog["lifecycle"] if prog is not None else None
+    elif to not in STANDING_SEATS:
+        sess = tx.execute("SELECT program FROM sessions WHERE id = ?", (to,)).fetchone()
+        if sess is not None and sess["program"] is not None:
+            prog = tx.execute("SELECT lifecycle FROM programs WHERE id = ?", (sess["program"],)).fetchone()
+            lifecycle = prog["lifecycle"] if prog is not None else None
+
+    if lifecycle == "sealed":
+        new_state = "returned"
+        returned_why: str | None = "sealed"
+    else:
+        new_state = "waiting"
+        returned_why = None
+
+    tx.execute(
+        """UPDATE messages
+           SET state = ?,
+               returned_why = ?,
+               passed_to = NULL,
+               native_id = NULL,
+               generation = NULL,
+               claim_pid = NULL,
+               claim_start = NULL,
+               claim_boot = NULL,
+               rang_on = NULL,
+               marked_at = NULL,
+               refused_at = NULL,
+               refused_why = NULL,
+               replied_at = NULL,
+               reply_error = NULL
+           WHERE id = ? AND state = 'not known'""",
+        (new_state, returned_why, id),
+    )
+    return {"id": id, "action": "resend", "state": new_state, "returned_why": returned_why}
