@@ -14,7 +14,7 @@ producers with zero module-level live filesystem paths and zero compatibility sh
 - ``log``: bounded newest-first ``Room.messages(to='role:inbox', ...)`` across all 5
   closed states in one read snapshot; refuses ``--window T`` with ``pending_d4_12``
   until C0 adds indexed ``Room.messages(to=..., wake=...)``; ``--publish --parent AP``
-  captures the exact Room answer via ``oc_view.WorkflowyHTTP`` (zero ``record_kind``).
+  captures the exact Room answer via ``oc_view.WorkflowyHTTP``.
 - ``relay``: delegates strictly to F6 ``Desk.record_inbox_relay`` in one ``('desk', 'state')``
   transaction.
 """

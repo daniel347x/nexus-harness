@@ -672,9 +672,9 @@ def test_inbox_log_publish_captures_room_query_to_explicit_parent(
             assert call["name"] == "anchor"
             assert call["arguments"]["verb"] == "point.capture"
             params = call["arguments"]["params"]
+            assert set(params) == {"parent_handle", "name", "content", "ap_id"}
             assert params["parent_handle"] == "[ap:INBX01]"
             assert params["ap_id"] == "auto"
-            assert "record_kind" not in params
             assert f"M-{m_rt}" in params["content"]
             assert "waiting body" in params["content"]
         finally:
