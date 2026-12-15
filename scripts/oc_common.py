@@ -99,7 +99,7 @@ __all__ = [
     "resolve_session_id", "resolve_sid", "match_session_id",
     "ap_core", "all_tenures", "primary_manager_session", "quick_policy", "policy_maps", "map_arguments", "QUICK_PAGE",
     "pick_workers",
-    "row_binding", "row_session_id", "row_backend", "is_reservation", "claude_live_checker",
+    "claude_live_checker",
     "program_short_name", "today", "hms", "read_text_source", "prose_flag", "parse_model",
     "cap_line", "cap_list",
     "CONFIG_PATH", "IGNITION_ROOT", "load_config", "save_config", "note_json", "find_yaml_key",
@@ -312,12 +312,6 @@ def primary_manager_session(*, room=None) -> str | None:
         except (TypeError, ValueError):
             pass
     return None
-
-
-# ----------------------------------------------------------------------------- registry binding (decision D4)
-# The binding readers live in oc_binding (stdlib only, so the viewers can import them without a cycle); every script
-# reads a row's binding through them, never through the raw keys.
-from oc_binding import is_reservation, row_backend, row_binding, row_session_id  # noqa: E402,F401
 
 
 # @beacon[
