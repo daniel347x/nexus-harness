@@ -1,36 +1,53 @@
-// OpenCode 2.2's tool-layer not-sent retry: the actual registered transform over a contract-shaped editor.
+// Workflowy deterministic invocation key and typed-only tool-layer not-sent retry tests.
 // node --test scripts/test_workflowy_notsent_retry.mjs
 import assert from "node:assert/strict"
 import test from "node:test"
+
 const plugin = await import(process.env.WORKFLOWY_INVOCATION_PLUGIN ?? "../plugins/mcp-fetch-timeout.ts")
-const { default: Plugin, NOT_SENT_DELAYS_S } = plugin
+const { default: Plugin, NOT_SENT_DELAYS_S, invocationKey, refusedConnection } = plugin
 
-const STATE = Symbol.for("opencode-companion.mcp-fetch-timeout")
-const originalFetch = globalThis.fetch
 const production = [...NOT_SENT_DELAYS_S]
-// Exactly what OpenCode 2.2.6 delivered for a refused connection and for two possibly-sent drops (throwaway server).
-const REFUSED = 'MCP tool "node" on server "workflowy" failed: ECONNREFUSED: Unable to connect. Is the computer able to access the url?'
-const RESET = 'MCP tool "node" on server "workflowy" failed: ECONNRESET: The socket connection was closed unexpectedly. For more information, pass `verbose: true` in the second argument to fetch()'
-const toolError = (message) => Object.assign(new Error(message), { _tag: "Tool.Error", name: "Tool.Error" })
-const keyed = () => ({ verb: "append_note", params: { node_handle: "abc", text: "same",
-  _nexus: { protocol: 1, invocation_id: "nxi1-11111111-2222-4333-8444-555555555555", intent: "invoke" } } })
+const UUID_V4_KEY = /^nxi1-[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/
+const TEXT_ONLY_REFUSED =
+  'MCP tool "node" on server "workflowy" failed: ECONNREFUSED: Unable to connect. Is the computer able to access the url?'
+const TEXT_ONLY_RESET =
+  'MCP tool "node" on server "workflowy" failed: ECONNRESET: The socket connection was closed unexpectedly.'
 
-// Registers the plugin against a fake ctx, then runs its tool transform the way 2.2's promise adapter does.
+const typedRefused = (code = "ECONNREFUSED", nested = "direct") => {
+  if (nested === "cause") return Object.assign(new Error("connect failed"), { cause: Object.assign(new Error("refused"), { code }) })
+  if (nested === "error") return Object.assign(new Error("wrapped"), { error: Object.assign(new Error("refused"), { code }) })
+  if (nested === "error.cause") {
+    return Object.assign(new Error("wrapped"), {
+      error: Object.assign(new Error("inner"), { cause: Object.assign(new Error("refused"), { code }) }),
+    })
+  }
+  return Object.assign(new Error("connect failed"), { code })
+}
+
+const toolError = (message) => Object.assign(new Error(message), { _tag: "Tool.Error", name: "Tool.Error" })
+
 async function registry(executors) {
-  delete globalThis[STATE]
+  const toolHooks = {}
   const transforms = []
   await Plugin.setup({
-    tool: { hook: async () => {}, transform: async (callback) => { transforms.push(callback) } },
-    mcp: { transform: async (callback) => callback({ list: () => [["workflowy", { type: "remote", url: "http://127.0.0.1:18987/mcp" }]] }) },
+    tool: {
+      hook: async (name, callback) => { toolHooks[name] = callback },
+      transform: async (callback) => { transforms.push(callback) },
+    },
   })
+  assert.deepEqual(Object.keys(toolHooks), ["execute.before"], "only execute.before may be registered (no execute.after)")
+  assert.equal(transforms.length, 1)
   const tools = new Map(Object.entries(executors).map(([id, execute]) => [id, { id, name: id, execute }]))
   const editor = {
     list: () => [...tools.values()],
-    update: (id, update) => { const tool = { ...tools.get(id) }; update(tool); tools.set(id, tool) },
+    update: (id, update) => {
+      const tool = { ...tools.get(id) }
+      update(tool)
+      tools.set(id, tool)
+    },
   }
-  assert.equal(transforms.length, 1)
   transforms[0](editor)
-  return tools
+  return { tools, before: toolHooks["execute.before"] }
 }
 
 function scripted(outcomes) {
@@ -44,87 +61,155 @@ function scripted(outcomes) {
   return { execute, calls }
 }
 
-test.beforeEach(() => { NOT_SENT_DELAYS_S.splice(0, Infinity, ...production.map(() => 0)) })
+test.beforeEach(() => {
+  NOT_SENT_DELAYS_S.splice(0, Infinity, ...production.map(() => 0))
+})
 test.afterEach(() => {
   NOT_SENT_DELAYS_S.splice(0, Infinity, ...production)
-  globalThis.fetch = originalFetch
-  delete globalThis[STATE]
 })
 
-test("the production bound is ten attempts over about 90 seconds", () => {
+test("the production bound is ten attempts over 90 seconds", () => {
   assert.equal(production.length + 1, 10)
   assert.equal(production.reduce((a, b) => a + b, 0), 90)
 })
 
-test("only workflowy_* executors are wrapped", async () => {
+test("deterministic SHA-256 invocationKey from (sessionID, messageID, id) with no map or global state", async () => {
+  const symbolsBefore = Object.getOwnPropertySymbols(globalThis)
+  const k1 = invocationKey("ses_a", "msg_1", "call_1")
+  const k2 = invocationKey("ses_a", "msg_1", "call_1")
+  const k3 = invocationKey("ses_a", "msg_1", "call_2")
+  const k4 = invocationKey("ses_b", "msg_1", "call_1")
+  assert.match(k1, UUID_V4_KEY)
+  assert.equal(k1, k2, "same call identity produces exact same key")
+  assert.notEqual(k1, k3, "new call id produces a new key")
+  assert.notEqual(k1, k4, "different session produces a new key")
+  assert.throws(() => invocationKey("", "msg_1", "call_1"), /requires non-empty/)
+
+  const { before } = await registry({ workflowy_node: async () => ({ content: [] }) })
+  const ev1 = { tool: "workflowy_node", sessionID: "ses_a", messageID: "msg_1", id: "call_1", input: { verb: "append_note", params: { node_handle: "x", text: "hi" } } }
+  const ev2 = { tool: "workflowy_node", sessionID: "ses_a", messageID: "msg_1", id: "call_1", input: { verb: "append_note", params: { node_handle: "x", text: "hi" } } }
+  before(ev1)
+  before(ev2)
+  assert.deepEqual(ev1.input.params._nexus, { protocol: 1, invocation_id: k1, intent: "invoke" })
+  assert.deepEqual(ev2.input.params._nexus, { protocol: 1, invocation_id: k1, intent: "invoke" })
+
+  // Stringified params are spliced cleanly and re-runs do not duplicate _nexus.
+  const strEv = { tool: "workflowy_node", sessionID: "ses_a", messageID: "msg_1", id: "call_1", input: { verb: "append_note", params: '{"node_handle":"x"}' } }
+  before(strEv)
+  assert.deepEqual(JSON.parse(strEv.input.params)._nexus, { protocol: 1, invocation_id: k1, intent: "invoke" })
+  before(strEv)
+  assert.deepEqual(JSON.parse(strEv.input.params)._nexus, { protocol: 1, invocation_id: k1, intent: "invoke" })
+
+  // Non-workflowy tools stay untouched.
+  const otherEv = { tool: "shell", sessionID: "ses_a", messageID: "msg_1", id: "call_1", input: { command: "ls" } }
+  before(otherEv)
+  assert.equal(otherEv.input.params, undefined)
+  assert.deepEqual(Object.getOwnPropertySymbols(globalThis), symbolsBefore, "no globalThis state attached")
+})
+
+test("only workflowy_* family executors are wrapped", async () => {
   const workflowy = scripted([{ content: [] }])
   const other = scripted([{ content: [] }])
-  const tools = await registry({ workflowy_node: workflowy.execute, other_tool: other.execute, workflowy_extra: other.execute })
+  const { tools } = await registry({
+    workflowy_node: workflowy.execute,
+    other_tool: other.execute,
+    workflowy_extra: other.execute,
+  })
   assert.notEqual(tools.get("workflowy_node").execute, workflowy.execute)
   assert.equal(tools.get("other_tool").execute, other.execute)
   assert.equal(tools.get("workflowy_extra").execute, other.execute)
 })
 
-test("a proven not-sent call is retried with the same input and its result returned", async () => {
+test("typed refused-connection code retries with the exact same deterministic key and returns its result", async () => {
   const done = { content: [{ type: "text", text: "landed once" }] }
-  const node = scripted([toolError(REFUSED), toolError(REFUSED), done])
-  const tools = await registry({ workflowy_node: node.execute })
-  const input = keyed()
-  const context = { signal: new AbortController().signal, id: "call_1" }
-  assert.equal(await tools.get("workflowy_node").execute(input, context), done)
-  assert.equal(node.calls.length, 3)
-  for (const call of node.calls) {
-    assert.equal(call.input, input)
-    assert.equal(call.context, context)
-  }
-  assert.equal(node.calls[2].input.params._nexus.invocation_id, "nxi1-11111111-2222-4333-8444-555555555555")
-})
-
-test("a possibly sent call is never retried and its failure reaches the caller unchanged", async () => {
-  for (const message of [
-    RESET,
-    `MCP tool "node" on server "workflowy" failed: Connection closed: ECONNREFUSED: Unable to connect. Is the computer able to access the url?`,
-    `MCP server "workflowy" is not connected: ECONNREFUSED: Unable to connect. Is the computer able to access the url?. Reconnect it from /mcps.`,
-    `${REFUSED} (retry)`,
-    'MCP tool "node" on server "other" failed: ECONNREFUSED: Unable to connect. Is the computer able to access the url?',
-    "Request timed out",
-    // OpenCode 2.4.5's final failures for a call that had been sent (core/src/mcp/index.ts MCP.callTool).
-    'MCP tool "node" on server "workflowy" lost its reply before it finished. It may already have run, and OpenCode did not repeat it. Check before calling it again.',
-    'MCP tool "node" on client "workflowy" lost its reply before it finished. It may already have run, and OpenCode did not repeat it. Check before calling it again.',
-    'MCP tool "node" on server "workflowy" was interrupted when the connection was replaced. It may already have run, and OpenCode did not repeat it. Check before calling it again.',
+  for (const failure of [
+    typedRefused("ECONNREFUSED", "direct"),
+    typedRefused("ConnectionRefused", "cause"),
+    typedRefused("ECONNREFUSED", "error"),
+    typedRefused("ConnectionRefused", "error.cause"),
   ]) {
-    const failure = toolError(message)
-    const node = scripted([failure, { content: [] }])
-    const tools = await registry({ workflowy_node: node.execute })
-    await assert.rejects(tools.get("workflowy_node").execute(keyed(), { signal: new AbortController().signal }), (error) => error === failure)
-    assert.equal(node.calls.length, 1, message)
+    assert.equal(refusedConnection(failure), true)
+    const node = scripted([failure, failure, done])
+    const { tools, before } = await registry({ workflowy_node: node.execute })
+    const ev = { tool: "workflowy_node", sessionID: "ses_r", messageID: "msg_r", id: "call_r", input: { verb: "append_note", params: { node_handle: "abc", text: "same" } } }
+    before(ev)
+    const expectedKey = invocationKey("ses_r", "msg_r", "call_r")
+    const context = { signal: new AbortController().signal, id: "call_r" }
+    assert.equal(await tools.get("workflowy_node").execute(ev.input, context), done)
+    assert.equal(node.calls.length, 3)
+    for (const call of node.calls) {
+      assert.equal(call.input, ev.input)
+      assert.equal(call.input.params._nexus.invocation_id, expectedKey)
+      assert.equal(call.context, context)
+    }
   }
 })
 
-test("the bound is respected: ten attempts, then the refusal reaches the caller", async () => {
-  const last = toolError(REFUSED)
-  const node = scripted([...production.map(() => toolError(REFUSED)), last])
-  const tools = await registry({ workflowy_node: node.execute })
-  await assert.rejects(tools.get("workflowy_node").execute(keyed(), { signal: new AbortController().signal }), (error) => error === last)
+test("text-only message words and every other failure are never retried and pass through unchanged", async () => {
+  for (const failure of [
+    toolError(TEXT_ONLY_REFUSED),
+    toolError(TEXT_ONLY_RESET),
+    toolError("Request timed out"),
+    toolError('MCP tool "node" on server "workflowy" lost its reply before it finished. It may already have run, and OpenCode did not repeat it.'),
+    Object.assign(new Error("reset"), { code: "ECONNRESET" }),
+    Object.assign(new Error("timeout"), { code: "ETIMEDOUT" }),
+    new TypeError("fetch failed"),
+  ]) {
+    assert.equal(refusedConnection(failure), false)
+    const node = scripted([failure, { content: [] }])
+    const { tools, before } = await registry({ workflowy_node: node.execute })
+    const ev = { tool: "workflowy_node", sessionID: "ses_1", messageID: "msg_1", id: "call_1", input: { verb: "append_note", params: { text: "x" } } }
+    before(ev)
+    await assert.rejects(
+      tools.get("workflowy_node").execute(ev.input, { signal: new AbortController().signal }),
+      (error) => error === failure,
+    )
+    assert.equal(node.calls.length, 1, failure.message)
+  }
+})
+
+test("the retry bound is respected: ten attempts, then the refusal reaches the caller unchanged", async () => {
+  const last = typedRefused("ECONNREFUSED", "direct")
+  const node = scripted([...production.map(() => typedRefused("ECONNREFUSED", "direct")), last])
+  const { tools, before } = await registry({ workflowy_node: node.execute })
+  const ev = { tool: "workflowy_node", sessionID: "ses_1", messageID: "msg_1", id: "call_1", input: { verb: "append_note", params: { text: "x" } } }
+  before(ev)
+  await assert.rejects(
+    tools.get("workflowy_node").execute(ev.input, { signal: new AbortController().signal }),
+    (error) => error === last,
+  )
   assert.equal(node.calls.length, 10)
 })
 
 test("an aborted call is not retried", async () => {
   const controller = new AbortController()
   controller.abort()
-  const failure = toolError(REFUSED)
+  const failure = typedRefused("ECONNREFUSED", "direct")
   const node = scripted([failure, { content: [] }])
-  const tools = await registry({ workflowy_node: node.execute })
-  await assert.rejects(tools.get("workflowy_node").execute(keyed(), { signal: controller.signal }), (error) => error === failure)
+  const { tools, before } = await registry({ workflowy_node: node.execute })
+  const ev = { tool: "workflowy_node", sessionID: "ses_1", messageID: "msg_1", id: "call_1", input: { verb: "append_note", params: { text: "x" } } }
+  before(ev)
+  await assert.rejects(
+    tools.get("workflowy_node").execute(ev.input, { signal: controller.signal }),
+    (error) => error === failure,
+  )
   assert.equal(node.calls.length, 1)
 })
 
-test("a failing editor leaves the registry usable", async () => {
-  delete globalThis[STATE]
+test("missing ctx.tool.transform refuses plugin load by name and editor errors propagate loudly", async () => {
+  await assert.rejects(
+    () => Plugin.setup({ tool: { hook: async () => {} } }),
+    /ctx\.tool\.transform is required/,
+  )
   let transform
   await Plugin.setup({
-    tool: { hook: async () => {}, transform: async (callback) => { transform = callback } },
-    mcp: { transform: async () => {} },
+    tool: {
+      hook: async () => {},
+      transform: async (callback) => { transform = callback },
+    },
   })
-  assert.doesNotThrow(() => transform({ list: () => { throw new Error("editor broke") }, update: () => {} }))
+  assert.throws(
+    () => transform({ list: () => { throw new Error("editor broke") }, update: () => {} }),
+    /editor broke/,
+  )
 })
