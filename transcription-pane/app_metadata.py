@@ -8,9 +8,9 @@ from __future__ import annotations
 import hashlib
 import json
 from pathlib import Path
+import re
 import subprocess
 import sys
-import threading
 import tomllib
 from typing import Any, Callable
 
@@ -30,7 +30,6 @@ import marks
 import standing_agents
 import tool_diff
 import view_roots
-from engine.seats import roles as standing_roles
 
 
 class MetadataUnavailableError(Exception):
@@ -77,26 +76,16 @@ _ROLE_COLORS = (
 )
 
 _STORAGE_FAMILIES = (
-    ("phone_send_journals", "Phone Send journals", ("pane_m_v1:send:",), ()),
     ("phone_draft_mirror", "Phone draft mirror", (), ("pane_m_v1:draft",)),
     ("phone_originals", "Phone originals", (), ("pane_m_v1:original",)),
     ("main_draft_edit_records", "Main draft edit records", ("pane_m_v1:drafts", "pane_drafts_v1"), ()),
-    ("opencode_journals", "OpenCode journals",
-     ("pane_m_v1:manager:opencode:", "pane_manager_v1:opencode:"), ()),
-    ("phone_controls", "Phone controls", ("pane_m_v1:control:",), ()),
     ("note_edit_records", "Note edit records", ("opc_note_draft_v1:",), ()),
     ("reply_drafts", "Reply drafts", ("pane_reply", "pane_m_v1:reply"), ()),
-    ("desktop_send_journals", "Desktop Send journals", ("pane_claude_send_v1",), ()),
-    ("desktop_controls", "Desktop controls", ("pane_claude_control_v1",), ()),
     ("desktop_drafts_and_originals", "Desktop drafts and originals", ("pane_manager_original_v1:",),
      ("pane_draft", "pane_manager_draft_v1", "pane_last_sent", "pane_originals_v1")),
     ("view_history", "View history", ("pane_view_history_v1:",), ()),
-    ("journal_exports", "Journal exports", ("pane_claude_journal_quarantine_v1",), ()),
     ("settings_and_other", "Settings and other", (), ()),
 )
-
-_provider_lock = threading.Lock()
-_provider_source: tuple[Any, ...] | None = None
 
 
 def _source(path: Path, read: Callable[[], Any]) -> Any:
@@ -107,17 +96,34 @@ def _source(path: Path, read: Callable[[], Any]) -> Any:
         raise MetadataUnavailableError(str(path), str(error)) from error
 
 
-def _providers(path: Path) -> dict[str, Any]:
-    """Reuse the provider projection, invalidating its path-only cache when the file changes."""
-    global _provider_source
-    with _provider_lock:
-        stat = path.stat()  # A missing file must fail even when its old descriptor was cached.
-        witness = (path, stat.st_mtime_ns, stat.st_ctime_ns, stat.st_size, stat.st_ino)
-        if witness != _provider_source:
-            allocator_providers.load_provider_data.cache_clear()
-        result = allocator_providers.descriptor_dict(path=path)
-        _provider_source = witness
-        return result
+_HELD_KEYS = ("title", "dock", "template", "ladder", "row", "target", "grace")
+_ROLE_NAME = re.compile(r"^[a-z][a-z0-9_]*$")
+
+
+def _declared_held_roles(path: Path) -> list[str]:
+    """The held role names in the static standing-role declarations, read from the TOML per call.
+
+    A role is held when it declares the full held shape and no adopt/elect rule; an adopted or elected
+    role's holder is read elsewhere. Anything else refuses to load rather than being guessed."""
+    data = tomllib.loads(path.read_text(encoding="utf-8"))
+    roles = data.get("role")
+    if not isinstance(roles, dict) or not roles:
+        raise ValueError("standing_roles needs a [role.<name>] table")
+    held = []
+    for name, body in roles.items():
+        if not _ROLE_NAME.fullmatch(name):
+            raise ValueError(f"standing_roles role name {name!r} is not lowercase snake_case")
+        if not isinstance(body, dict):
+            raise ValueError(f"standing_roles [role.{name}] is not a table")
+        if "adopt" in body or "elect" in body:
+            continue
+        missing = [key for key in _HELD_KEYS if key not in body]
+        if missing:
+            raise ValueError(
+                f"standing_roles [role.{name}] declares no adopt/elect rule and is missing {', '.join(missing)}"
+            )
+        held.append(name)
+    return sorted(held)
 
 
 def _pointers(path: Path) -> dict[str, dict[str, str]]:
@@ -140,8 +146,7 @@ def _pointers(path: Path) -> dict[str, dict[str, str]]:
 def _standing(config: Path) -> list[dict[str, Any]]:
     """Join validated held-role declarations to their configured App display pointers."""
     role_path, pointer_path = config / "standing_roles.toml", config / "workflowy_pointers.toml"
-    declared = _source(role_path, lambda: standing_roles.load(role_path))
-    held = sorted(name for name, role in declared.roles.items() if role.how == "held")
+    held = _source(role_path, lambda: _declared_held_roles(role_path))
     if not held:
         raise MetadataUnavailableError(str(role_path), "no held standing roles are declared")
     pointers = _source(pointer_path, lambda: _pointers(pointer_path))
@@ -162,7 +167,7 @@ def _standing(config: Path) -> list[dict[str, Any]]:
 #   id=opc-pane@build_metadata,
 #   slice_labels=opc-app-surface,opc-pane,opc-marks,opc-programs,
 #   kind=ast,
-#   comment=Assemble the commit-pinned App metadata v1 payload from all twelve owning descriptor families; read and validate all six backing configuration files fail-closed with source-specific errors, and export only declarative JSON (note: stamp_rows.role_colors and tool_diff currently have zero browser consumers, and _STORAGE_FAMILIES omits pane_claude_launch_v1 while phone OC prefix differs from declared pane_m_v1:manager:opencode:).,
+#   comment=Assemble the commit-pinned App metadata v1 payload from all twelve owning descriptor families; read and validate all six backing configuration files directly per call, fail-closed with source-specific errors, and export only declarative JSON. Provider descriptors are read per call with no file-time cache witness and the commit read carries no wall-clock timeout (note: stamp_rows.role_colors and tool_diff currently have zero browser consumers, and _STORAGE_FAMILIES omits pane_claude_launch_v1 while phone OC prefix differs from declared pane_m_v1:manager:opencode:).,
 # ]
 def build_metadata(*, config_dir: Path | None = None, commit: str | None = None) -> dict[str, Any]:
     """Build all twelve families from their authorities; any unavailable source fails the whole payload."""
@@ -176,13 +181,13 @@ def build_metadata(*, config_dir: Path | None = None, commit: str | None = None)
         lambda: (model_catalog.app_metadata_projection() if config_dir is None
                  else model_catalog.app_metadata_projection(path=model_path)),
     )
-    providers = _source(provider_path, lambda: _providers(provider_path))
+    providers = _source(provider_path, lambda: allocator_providers.descriptor_dict(path=provider_path))
     stamps = _source(stamp_path, lambda: oc_stamp.descriptor_dict(path=stamp_path))
     agents = _standing(config)
     capabilities = _source(native_path, lambda: tool_diff.capabilities_descriptor(path=native_path))
     if commit is None:
         commit = _source(REPO / ".git", lambda: subprocess.check_output(
-            ["git", "rev-parse", "HEAD"], cwd=REPO, text=True, timeout=10,
+            ["git", "rev-parse", "HEAD"], cwd=REPO, text=True,
         ).strip())
     if not isinstance(commit, str) or not commit.strip():
         raise MetadataUnavailableError("commit", "a nonempty companion commit is required")

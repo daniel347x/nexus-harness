@@ -15,6 +15,11 @@ COORDS = ("oldStart", "oldLines", "newStart", "newLines")
 NATIVE_SURFACE_PATH = Path(__file__).resolve().parent.parent / "config" / "native_surface.toml"
 
 
+class ToolDiffConfigError(ValueError):
+    """The native surface inventory cannot be read or validated; the reason is named, never a fallback table."""
+
+
+
 def recorded_value(text, span):
     """Decode an optional lexical payload, rejecting ambiguous duplicate members locally."""
     def pairs(items):
@@ -223,11 +228,15 @@ def opencode_diff(tool_name, state):
 
 
 def _native_surface():
-    """This process's native surface module; importing it validates the committed inventory file."""
+    """This process's native surface module; importing it validates the committed inventory file.
+
+    A missing module is named here. A committed inventory the module refuses at import propagates as the
+    module's own `InventoryError`, never flattened into a generic failure.
+    """
     try:
         import native_surface
-    except Exception as error:  # the module loads and validates config/native_surface.toml at import
-        raise ValueError("native surface inventory unavailable: " + str(error)) from None
+    except ImportError as error:
+        raise ToolDiffConfigError("native surface inventory module unavailable: " + str(error)) from None
     return native_surface
 
 
@@ -251,8 +260,10 @@ def capabilities_descriptor(*, path: Path | None = None) -> dict[str, Any]:
     source = NATIVE_SURFACE_PATH if path is None else Path(path)
     try:
         inventory = native_surface._load(source)
+    except OSError as error:
+        raise ToolDiffConfigError("native surface inventory unreadable " + str(source) + ": " + str(error)) from None
     except native_surface.InventoryError as error:
-        raise ValueError("native surface inventory " + str(source) + ": " + str(error)) from None
+        raise ToolDiffConfigError("native surface inventory " + str(source) + ": " + str(error)) from None
     runtimes = {}
     for runtime, surfaces in inventory["surfaces"].items():
         tools = surfaces.get("tool")

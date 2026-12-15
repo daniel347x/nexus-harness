@@ -2,7 +2,8 @@
 
 Each root View showed is one `mark_views` row with an opaque `vw_…` id, its root kind/ref, its render spec, the
 last open time and device; Dan's note on why it mattered is one `mark_notes(subject_kind='view_recent')` row and
-the list limit is `mark_meta['view_roots_limit']`. There is no Library JSON document, no inner-history trail and
+the list limit is `mark_meta['view_roots_limit']`. Every read is one request-scoped `MarkStore` read of those rows
+and counters and every change one mark transaction. There is no Library JSON document, no inner-history trail and
 no lock file: the phone and the desktop share the one store.
 """
 from __future__ import annotations
@@ -17,10 +18,12 @@ import time
 _SCRIPTS = str(Path(__file__).resolve().parent.parent / 'scripts')
 if _SCRIPTS not in sys.path:
     sys.path.insert(0, _SCRIPTS)
-import hub_mark_projection
 import mark_document
 import note_saves
 LIMITS = (10, 20, 30, 50, 100)
+# The list limit a store that has never recorded one answers: the initial configuration the migration importer
+# records ('30'). It is never a repair for a recorded value that cannot be read — that one is a named read
+# failure in `ViewRoots._limit`.
 DEFAULT_LIMIT = 30
 NOTED_MAX = None         # compatibility metadata: null means every noted root stays, without a count cap
 ROOT_BYTES = 96 * 1024   # one root entry never outgrows the page's own store
@@ -137,7 +140,7 @@ def _bare_key(raw):
 #   id=opc-pane@ViewRoots,
 #   slice_labels=opc-pane,opc-app-surface,
 #   kind=ast,
-#   comment=Recent roots over the engine store: one mark_views row per root keyed by its opaque vw_ id with kind ref render spec last open and device, the root's note in mark_notes('view_recent'), the list limit in mark_meta, and the revision the recent and note counters together. Reads, describe and versions answer from the AppRoomHub's frozen RAM projection (versions through its one serialized note read); a visit is either a typed descriptor (root_kind root_ref render_spec title description device) or the legacy key plus root, and open/note/remove/limit each run in one mark transaction and wake the Hub. describe is a read-only metadata fill, older noted roots stay, and no trail, Library document or lock is read or written.,
+#   comment=Recent roots over the engine store: one mark_views row per root keyed by its opaque vw_ id with kind ref render spec last open and device, the root's note in mark_notes('view_recent'), the list limit in mark_meta, and the revision the recent and note counters together. Every read, describe and versions query opens one request-scoped MarkStore.reader() read of those rows and counters; a visit is either a typed descriptor (root_kind root_ref render_spec title description device) or the legacy key plus root, and open/note/remove/limit each run in one MarkStore.open() mark transaction. describe is a read-only metadata fill, older noted roots stay, and no trail, Library document or lock is read or written.,
 # ]
 class ViewRoots:
     """Recent roots and their notes for every View page, in the one engine store."""
@@ -151,12 +154,24 @@ class ViewRoots:
 
     @staticmethod
     def _limit(marks):
-        raw = marks.get_meta('view_roots_limit', str(DEFAULT_LIMIT))
+        """The recorded list limit, or the initial default when the store has never recorded one.
+
+        A recorded value that is not one of LIMITS cannot be read as this document's: it raises
+        ``mark_document.ReadFailure`` naming the recorded value, so a client answers an honest read error and
+        never a silently repaired limit."""
+        raw = marks.get_meta('view_roots_limit')
+        if raw is None:
+            return DEFAULT_LIMIT
         try:
             value = int(raw)
         except (TypeError, ValueError):
-            return DEFAULT_LIMIT
-        return value if value in LIMITS else DEFAULT_LIMIT
+            raise mark_document.ReadFailure(
+                f'recent roots cannot be read: the recorded list limit {raw!r} is not a number') from None
+        if value not in LIMITS:
+            raise mark_document.ReadFailure(
+                'recent roots cannot be read: the recorded list limit ' + str(value) + ' is not one of '
+                + ', '.join(map(str, LIMITS)))
+        return value
 
     @staticmethod
     def _revision(marks):
@@ -194,27 +209,16 @@ class ViewRoots:
             out['opened'] = opened
         return out
 
-    @staticmethod
-    def _listed_from(data, key=None):
-        """The same list from the Hub projection's frozen cards; only a route answer's own copy is mutable."""
-        out = {'schemaVersion': 1, 'limit': data['limit'], 'limits': data['limits'], 'notedMax': data['notedMax'],
-               'roots': [dict(card) for card in data['roots']]}
-        if key is not None:
-            opened = next((card for card in out['roots'] if card['key'] == key), None)
-            if opened is None:
-                raise Missing('that root is no longer in the list')
-            out['opened'] = opened
-        return out
-
-    def read(self, key=None, *, snapshot=False, rev=None, uncached=False):
+    def read(self, key=None, *, snapshot=False, rev=None):
         """The list; with a key, also that root's card as `opened`, changing nothing. Both ``vw_…`` and
-        ``view:vw_…`` are accepted. snapshot pairs the list with its revision; both answer from the Hub's RAM
-        projection of the recent-roots document."""
+        ``view:vw_…`` are accepted. snapshot pairs the list with its own revision; every answer is one
+        request-scoped store read of the roots, their notes and the limit."""
         key = _bare_key(key) if key is not None else None
-        revision, _entries, data = hub_mark_projection.mark_snapshot('view-roots')
-        if snapshot and not uncached and key is None and rev is not None and rev == revision:
-            return revision, None
-        out = self._listed_from(data, key)
+        with mark_document.read_marks() as marks:
+            revision = self._revision(marks)
+            if snapshot and key is None and rev is not None and rev == revision:
+                return revision, None
+            out = self._listed(marks, key)
         return (revision, out) if snapshot else out
 
     # ------------------------------------------------------------------ changes
@@ -246,7 +250,8 @@ class ViewRoots:
 
     def apply(self, args, *, snapshot=False):
         """One change from a View page: {schemaVersion 1, op, …} → the list (and, for visit/open, `opened`).
-        Notes accept C8 field-only saves and optional typed parts; every change is one mark transaction."""
+        Notes accept C8 field-only saves and optional typed parts; every change is one mark transaction, and a
+        recorded list limit that cannot be read refuses the change before any row is written."""
         if not isinstance(args, dict) or type(args.get('schemaVersion')) is not int or args['schemaVersion'] != 1:
             raise ValueError('a change needs schemaVersion 1')
         op = args.get('op')
@@ -284,6 +289,7 @@ class ViewRoots:
                                      {name: args[name] for name in note_saves.FIELDS if name in args},
                                      normalize=str.strip) if op == 'note' else None
         with mark_document.open_marks(self.clock) as marks:
+            self._limit(marks)  # a recorded limit that cannot be read refuses the change before any row is written
             if op == 'visit':
                 root_kind, root_ref, spec, title, description = self._visit_identity(args, marks)
                 view = marks.open_view(root_kind, root_ref, render_spec=spec, root_title=title,
@@ -327,16 +333,17 @@ class ViewRoots:
         view_id = _bare_key(key)
         if not VIEW_ID.fullmatch(view_id):
             raise ValueError('a root key is required')
-        return hub_mark_projection.hub().view_note_versions(view_id, subject_kind='view_recent')
+        with mark_document.read_marks() as marks:
+            return marks.note_versions('view_recent', view_id)
 
     # @beacon[
     #   id=opc-pane@ViewRoots.describe,
     #   slice_labels=opc-pane,
     #   kind=ast,
-    #   comment=Compatibility metadata fill: resolve names for the listed roots that have none through the caller's cache-only reader and merge them into the answered cards, top level and card.root with metadataVersion 1 so the page adopts them. Keys are normalized through _bare_key, so both vw_… and view:vw_… are accepted and a duplicate after normalization is refused. Read-only, so a describe never reorders recents, rewrites a view or resurrects a removal.,
+    #   comment=Compatibility metadata fill: resolve names for the listed roots that have none through the caller's cache-only reader and merge them into the answered cards, top level and card.root with metadataVersion 1 so the page adopts them. Keys are normalized through _bare_key, so both vw_… and view:vw_… are accepted and a duplicate after normalization is refused. Read-only: the list is one request-scoped store read taken before any metadata read and a describe never reorders recents, rewrites a view or resurrects a removal. A metadata read that fails for one root is reported as that root's own metadataError beside the card, never dropped and never spread to the other roots.,
     # ]
     def describe(self, args, read_metadata, *, snapshot=False):
-        """Resolve metadata outside locks, merge into this answer only; nothing is rewritten."""
+        """Resolve metadata outside any store read, merge into this answer only; nothing is rewritten."""
         if (not isinstance(args, dict) or set(args) != {'schemaVersion', 'op', 'keys'}
                 or type(args.get('schemaVersion')) is not int or args['schemaVersion'] != 1
                 or args.get('op') != 'describe'):
@@ -348,17 +355,22 @@ class ViewRoots:
         if len(set(normalized)) != len(normalized):
             raise ValueError(f'describe takes 1 to {DESCRIBE_MAX} distinct root keys')
         wanted = set(normalized)
-        revision, _entries, data = hub_mark_projection.mark_snapshot('view-roots')
-        out = self._listed_from(data)
+        with mark_document.read_marks() as marks:
+            revision = self._revision(marks)
+            out = self._listed(marks)
         for card in out['roots']:
             if card['key'] not in wanted or card.get('rootTitle'):
                 continue
             target = _target(card.get('root') or {})
+            if not target:
+                continue
             try:
-                name, note = read_metadata(*target) if target else ('', '')
-            except Exception:  # Cosmetic metadata must never refuse a root or erase old text.
+                name, note = read_metadata(*target)
+            except Exception as error:  # Reported on its own card, never dropped and never spread.
+                card['metadataError'] = str(error) or error.__class__.__name__
                 continue
             if not isinstance(name, str) or not isinstance(note, str):
+                card['metadataError'] = 'the metadata reader answered neither a name nor a note'
                 continue
             if name.strip():
                 card['rootTitle'] = _middle(name, NAME_MAX)

@@ -1,11 +1,11 @@
 """The marks layer's single-document adapter over the engine's mark tables, dispatching by kind.
 
-Each kind is one permanent document of valued entries, now held in the engine store through `MarkStore`:
+Each kind is one permanent document of valued entries, held in the engine store through `MarkStore`:
 `view-saved` in `mark_views(saved=1)` + `mark_notes('view_saved')`, `model-choices` in
-`mark_marks(kind='model')`, `item-tags` in `mark_tag_defs` + `mark_marks(kind='tag')`. Reads answer from the
-process `AppRoomHub`'s frozen RAM projection (`hub_mark_projection`); the one `open_marks()` door is the writer,
-and every write is one mark transaction whose committed event wakes the Hub. There is no Library document, no
-recovery folder and no per-request reader: C8 versions are `mark_history`.
+`mark_marks(kind='model')`, `item-tags` in `mark_tag_defs` + `mark_marks(kind='tag')`. Every request reads the
+store itself through `read_marks()` (one read-only `MarkStore` for that request) and the one `open_marks()` door
+is the writer, every write one mark transaction. There is no Library document, no recovery folder and no
+process-wide projection: C8 versions are `mark_history`.
 """
 from __future__ import annotations
 
@@ -14,7 +14,6 @@ import sys
 from pathlib import Path
 import time
 
-import hub_mark_projection
 import note_saves
 
 _SCRIPTS = str(Path(__file__).resolve().parent.parent / 'scripts')
@@ -24,37 +23,56 @@ if _SCRIPTS not in sys.path:
 SCHEMA = 1
 
 
-class ReadFailure(Exception):
-    """A document that cannot be read as this kind's: the route answers 502 and the page keeps its last state."""
+class ReadFailure(OSError):
+    """A document that cannot be read as this kind's: the route answers 502 and the page keeps its last state.
+
+    It is an ``OSError`` because the store that could not be read is an I/O fact, so every route-side
+    ``except OSError`` read-failure answer carries its named reason without a second handler.
+    """
 
 
 @contextmanager
 def open_marks(clock=time.time):
     """The one WRITE door to the engine's mark tables: ``MarkStore.open()`` for one mark transaction.
 
-    Reads answer from the process ``AppRoomHub`` RAM snapshot (``hub_mark_projection``) and never open a store.
-    After a block that completed normally the committed event id is handed to ``AppRoomHub.refresh_domain_sync``
-    so the next read sees its own write; a no-op write (``None``) skips the wait, and a failed block refreshes
-    nothing. A refresh that cannot catch up raises the Hub's own timeout/unavailable error to the route (HTTP 503
-    with ``committed: true``)."""
+    A read never shares it: every read opens its own request-scoped store through :func:`read_marks`. The block's
+    writes commit together in one mark transaction, a failed block commits nothing, and the store is closed either
+    way; a caller builds its reply inside the block, from the same transaction that wrote it."""
     from engine.mark import MarkStore
     marks = MarkStore.open(clock=clock)
-    completed = False
     try:
         yield marks
-        completed = True
     finally:
-        event_id = marks.last_event_id if completed else None
         marks.close()
-    if event_id is not None:
-        hub_mark_projection.hub().refresh_domain_sync(event_id)
+
+
+@contextmanager
+def read_marks():
+    """The one READ door: ``MarkStore.reader()``, one read-only store for exactly one request.
+
+    Nothing is kept between requests and no process-wide copy answers a read: the caller asks the engine store's
+    own rows and counters through the returned ``MarkStore``, so a write another pane tab or device committed a
+    moment ago is what this read sees. A store that cannot be opened (no engine store at the configured path, an
+    unlisted or older schema) is a :class:`ReadFailure`, which every adapter answers as a 502 read failure naming
+    the reason; a pending mark migration stays ``MarkStore.require_migrated``'s own
+    ``MarkMigrationPendingError``."""
+    from engine.mark import MarkStore
+    from engine.store import StoreError
+    try:
+        marks = MarkStore.reader()
+    except StoreError as error:
+        raise ReadFailure(str(error)) from error
+    try:
+        yield marks
+    finally:
+        marks.close()
 
 
 # @beacon[
 #   id=opc-pane@MarkDocument,
 #   slice_labels=opc-pane,opc-marks,
 #   kind=ast,
-#   comment=The single-document adapter over the engine's mark tables, dispatching by kind: saved views from mark_views(saved=1) and their own view_saved notes, model choices from mark_marks(kind='model'), tag definitions and assignments from mark_tag_defs and mark_marks(kind='tag'). Reads answer from the AppRoomHub's frozen RAM projection and versions from its one serialized note read; every write runs in one mark transaction and wakes the Hub with its committed event. No Library JSON, recovery file or per-request reader is opened.,
+#   comment=The single-document adapter over the engine's mark tables, dispatching by kind: saved views from mark_views(saved=1) and their own view_saved notes, model choices from mark_marks(kind='model'), tag definitions and assignments from mark_tag_defs and mark_marks(kind='tag'). Every read is one request-scoped MarkStore.reader() read of the store's own rows and counters and every write runs in one MarkStore.open() mark transaction; no Library JSON, recovery file or process-wide projection is read or kept.,
 # ]
 class MarkDocument:
     """{entity key: value} for one kind, in the one engine store shared by every pane tab and device."""
@@ -124,15 +142,14 @@ class MarkDocument:
     def read(self, rev=None):
         """The GET reply {schemaVersion, kind, revision, entries}; {…, unchanged: true} while `rev` still matches.
 
-        Entries and the revision come from the Hub's RAM projection of this kind (one coherent snapshot), never a
-        per-request store; the model-choice read filter is this instance's own, as on a write reply."""
-        document = hub_mark_projection.hub().marks_document(self.kind)
-        revision = document['revision']
-        if rev is not None and rev == revision:
-            return {'schemaVersion': SCHEMA, 'kind': self.kind, 'revision': revision, 'unchanged': True}
-        entries = document['entries']
-        if self.kind == 'model-choices':
-            entries = {key: value for key, value in entries.items() if self.valid(key, value)}
+        One request-scoped store read: the revision is the store's own counter for this kind and the entries are
+        its rows, both from that one read. The model-choice read filter is this instance's own, as on a write
+        reply."""
+        with read_marks() as marks:
+            revision = self._revision(marks)
+            if rev is not None and rev == revision:
+                return {'schemaVersion': SCHEMA, 'kind': self.kind, 'revision': revision, 'unchanged': True}
+            entries = self._entries(marks)
         return {'schemaVersion': SCHEMA, 'kind': self.kind, 'revision': revision, 'entries': entries}
 
     # ------------------------------------------------------------------ write
@@ -232,11 +249,12 @@ class MarkDocument:
     # ------------------------------------------------------------------ versions
 
     def note_versions(self, key):
-        """One saved view's exact C8 versions from mark_history; no other document kind keeps notes."""
+        """One saved view's exact C8 versions from mark_history, from one request-scoped store read."""
         if self.kind != 'view-saved':
             raise ValueError(f'{self.kind} keeps no note versions')
         view_id = key[len('view:'):] if key.startswith('view:') else key
-        return hub_mark_projection.hub().view_note_versions(view_id)
+        with read_marks() as marks:
+            return marks.note_versions('view_saved', view_id)
 
 
 def _note_only(value):

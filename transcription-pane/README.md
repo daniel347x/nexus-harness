@@ -1,4 +1,4 @@
-# transcription-pane: Transcription Control for OpenCode / Claude
+# transcription-pane: Manager App for OpenCode, Claude and Neon
 
 > **Activation & live-snapshot verification:**
 > The Manager App server executes loaded Python from the published `origin/main` snapshot bound at
@@ -13,13 +13,12 @@
 > - **Server-executing Python changes** (`transcription-pane/*.py` or imported `scripts/**/*.py`),
 >   and any browser/NEXUS change paired with them: the server holds the startup `(C0, N0)` pair and
 >   shows a compact expandable amber title-bar notice (`↻ App restart needed ▾`, or a warning row on
->   `/m`) until `bash transcription-pane/start.sh restart --max 1800` runs, followed by a desktop
+>   `/m`) until `bash transcription-pane/start.sh restart` runs, followed by a desktop
 >   and `/m` reload.
 > - **Verification:** never accept a landed change as live until confirming
 >   `git merge-base --is-ancestor <commit> <active_commit>` against `GET /api/pane-quiet`
 >   (`companion_source.commit` / `nexus_source.commit` for server restarts;
->   `page_source.served_companion_commit` / `served_nexus_commit` with `restart_required: false`
->   for browser-only reloads).
+>   the served page's commit-pinned asset URLs for browser-only reloads).
 
 ## Claude Manager / live history — the terminal cockpit is gone
 
@@ -158,7 +157,7 @@ or `config/session-history.json`, the archive scripts (`oc_archive_daily.py`, `o
 and 📦 ARCHIVING [ap:8AWIWO], updates that tab, its Glossary terms and `checked` too; the test reads the unit files and
 the three config files, so a changed schedule or limit fails it until the tab says the same.
 Maintainer guide: ❓ IN-APP HELP [ap:41RJSJ].
-Activation for Help content: once pushed to `origin/main`, reload the desktop App and `/m` (Help content is a browser-only static asset and follows the newest compatible published snapshot without a server restart; if server-executing Python also changed, run `transcription-pane/start.sh restart --max 1800` first). The tool inspector lives in
+Activation for Help content: once pushed to `origin/main`, reload the desktop App and `/m` (Help content is a browser-only static asset and follows the newest compatible published snapshot without a server restart; if server-executing Python also changed, run `transcription-pane/start.sh restart` first). The tool inspector lives in
 its own full-height column right of the transcription column, present from page load (round 9a:
 "No tool call selected" until a tool is clicked; input above output) and moves back under
 dictation in OpenCode mode, keeping its reading position. Its top is one thin row, the tool name
@@ -485,7 +484,7 @@ block that does not parse stays the ordinary code block. Another game is one mor
 `boards` map of `message-markdown.js` (e.g. `sgf` for Go); a `pgn` block would need a move
 generator and is not drawn.
 Unchanged prose is not reparsed on polling/metadata updates. Activate with a guarded pane-server
-restart (`start.sh restart --max 1800`), then a pane page reload (save unsaved dictation first); no Claude host restart.
+restart (`start.sh restart`), then a pane page reload (save unsaved dictation first); no Claude host restart.
 The same banner carries the session's context figure as of the **last completed model
 call** — its input only (`input_tokens + cache_read_input_tokens + cache_creation_input_tokens`;
 output is never occupancy) with an honest time, e.g. `context 348K / 1M (35%) · as of 15:29`.
@@ -2025,7 +2024,7 @@ Pins and successful launch choices are shared between desktop and phone through 
 cadence). They survive reloads and restarts, with no age expiry or automatic deletion; only the top recent group
 is limited to twelve. Pinning and recording a use update independent fields under the store's existing lock.
 A failed preference save never holds a launch or changes its receipt. **Activation:** guarded pane-server
-restart (`start.sh restart --max 1800`), then reload desktop and `/m` (for both the shared marks kind and the
+restart (`start.sh restart`), then reload desktop and `/m` (for both the shared marks kind and the
 browser filtering/label assets). No OpenCode or Claude-host restart is needed for this picker.
 
 Existing genuine OpenCode Managers share **Manager Sessions** on desktop and the phone's chip
@@ -3189,7 +3188,7 @@ preserves the validated backend wire part once (without duplicating its body) an
 No OpenCode/proxy restart. (Historically, before startup-pinned published-source snapshots, browser-only inspector updates needed only a Pane page reload; today every Manager App change — including static assets — requires a guarded pane-server restart first, then a page reload.)
 
 For **Word wrap and size emphasis (0.1.11)**, reload the unpacked extension and CodeNomad, run a guarded pane-server
-restart (`start.sh restart --max 1800`) to bind the updated static snapshot, and reload the Pane page (save any unsaved dictation externally before reload).
+restart (`start.sh restart`) to bind the updated static snapshot, and reload the Pane page (save any unsaved dictation externally before reload).
 
 ## CodeNomad thinking level on Send
 
@@ -3257,7 +3256,7 @@ closes. Save and Delete use the captured operation's acknowledgement. New Manage
 mounted words. Wispr remains available.
 All recorders share one Read Aloud microphone handoff. Reply and note pills are views of the page's one composer
 snapshot, not additional unsent-words stores; the deferred desktop main draft strip is unchanged.
-Browser assets require a guarded pane-server restart (`transcription-pane/start.sh restart --max 1800`) first, then reload the desktop App and `/m`, including View.
+Browser assets require a guarded pane-server restart (`transcription-pane/start.sh restart`) first, then reload the desktop App and `/m`, including View.
 
 Ported from the TypingMind widget (`deepgram-typingmind-extension.js`, the "Transcription Control" widget):
 the four editable prompt parts with their anti-injection order (`static/refine-defaults.js`, now the source of truth, edited
@@ -3544,7 +3543,7 @@ of the cause of any particular missing brain dump** without its original/provide
 clipping, stored-message integrity, model context windows, and explicit saved tool-output stubs are distinct.
 These tests prove the offline pane transport, not what a dictation tool typed or a provider saw in a past incident.
 
-**Activate this safety update:** run a guarded pane-server restart (`transcription-pane/start.sh restart --max 1800`), then reload the pane page after saving any unsaved text externally (no OpenCode/proxy server restart or extension reload is required).
+**Activate this safety update:** run a guarded pane-server restart (`transcription-pane/start.sh restart`), then reload the pane page after saving any unsaved text externally (no OpenCode/proxy server restart or extension reload is required).
 
 ## ☆ Starred items (one message or tool call)
 
@@ -3778,7 +3777,7 @@ program ★ and trimming: a starred item never keeps its program or conversation
   position is not transferred between live host, native transcript and History readers; a whole-conversation scan
   has no page or elapsed-time cutoff. If the item is truly absent, it says so (on the desktop in Status messages too, for Programs hidden); a conversation no longer live (including
   a still-listed Claude trim tombstone) opens its 📦 History copy. Found nowhere, the saved copy remains. A locate whose tab has already gone still answers; it does not fail the server.
-- **Activation:** guarded pane-server restart (`start.sh restart --max 1800`, required for both server routes and static browser assets), then a desktop and `/m` page reload.
+- **Activation:** guarded pane-server restart (`start.sh restart`, required for both server routes and static browser assets), then a desktop and `/m` page reload.
 
 ### The Edit Note window (session notes and starred items)
 
@@ -4493,63 +4492,38 @@ and read by ElevenLabs in a pop-over player.
   warm) plus the first part's synthesis (4.3–6.1 s). Cost: a few cents more per long turn (each pass re-reads the cached
   history and sees the message once more): $0.090 vs $0.087 warm, $0.32 vs $0.25 cold.
 - **Activation:** every Manager App change — browser/player/native-admission assets and server changes alike —
-  requires a guarded pane-server restart (`transcription-pane/start.sh restart --max 1800`) first, then a page reload
+  requires a guarded pane-server restart (`transcription-pane/start.sh restart`) first, then a page reload
   on desktop and phone; loading A4 alone is not a live View activation.
 
 ## Running it
 
-    bash transcription-pane/start.sh            # start (WSL, 127.0.0.1:9911)
-    bash transcription-pane/start.sh stop|status
-    bash transcription-pane/start.sh restart [--max SECONDS]
+The backend is the system unit `oc-manager-app.service`, running as the configured user.
+`start.sh` is a thin systemd wrapper:
 
-**`start.sh restart` is how the pane server is restarted — required for server-executing Python changes
-(and any browser/NEXUS change paired with them) and to fetch GitHub-side merges.** Pure browser-only
-companion changes (`transcription-pane/static/*`, Help content, shared watcher JS) and already-local
-NEXUS renderer updates go live on a desktop and `/m` page reload without restarting the server, because
-HTML routes select the newest locally published `refs/remotes/origin/main` snapshot when the server's
-executing Python closure (`transcription-pane/*.py` and imported `scripts/**/*.py`) is unchanged
-(`docs/architecture/opc-runtime-code.md`). When server-executing Python and browser/NEXUS assets both
-change, the server holds the working startup `(C0, N0)` pair and displays a compact expandable amber
-title-bar notice (`page-source.js`) until restarted. `start.sh restart` refreshes both companion and
-NEXUS `origin/main`, waits for a quiet moment (`tools/pane_quiet.py`: no Send, Refine, control,
-reconnect or launch in flight in the pane on `/api/pane-quiet`, and every live Manager's reply finished
-— host records: turn closed, no Send unanswered; a Manager only waiting on a background task is quiet —
-two checks a second apart), then stops, starts on the new bound snapshots, and verifies
-`companion_source` and `nexus_source` on `GET /api/pane-quiet` (which also reports additive
-`page_source`). Once restarted, open pane tabs resync by themselves for server-only changes, and
-desktop + `/m` browser reloads load updated browser-side assets and clear any restart notice. Never
-accept a change as live until confirming `git merge-base --is-ancestor <commit> <active_commit>`
-against `GET /api/pane-quiet`. From a Manager's own turn, run it in the background (`--max 1800`): it
-restarts once that turn ends. `--max` gives up (exit 3, nothing restarted). A pane server older than
-the quiet check is waited on only for the Managers' replies, once.
+    bash transcription-pane/start.sh start
+    bash transcription-pane/start.sh stop
+    bash transcription-pane/start.sh restart
+    bash transcription-pane/start.sh status
 
-`~/.local/state/opencode-companion/transcription-pane.log` uses the same 4 MiB diagnostic bound, keeping a
-recent 2 MiB tail on overflow. `start.sh` trims an already-oversized log before launching the server and drains
-stdout/stderr through the bounded sink without changing the server PID, stop or quiet-restart behavior.
-View request timings go to `~/.local/state/opencode-companion/view-latency.jsonl` (or the same path under
-`XDG_STATE_HOME`), through that existing bounded sink on a separate log thread. `X-View-Trace` joins the real
-App route to MCP construction, initialize, notification, response headers and complete body observations.
-The log contains scalar timings and explicit node handles, never credentials, headers or document bodies.
+Restart refreshes the published companion and NEXUS sources before the synchronous systemd
+restart. Before stopping, `tools/pane_quiet.py` checks systemd once and reads
+`GET /api/pane-quiet` once. A non-empty `busy` list names the requests in flight and refuses
+that attempt; retry explicitly when they finish. HTTP, JSON and transport failures are errors,
+never evidence of quiet. There is no wall-clock limit, sleep, Manager-idle check or browser lease.
+The quiet read cannot see browser-only editing or a non-Claude browser Refine call; Claude Refine's
+`POST /api/note-writer` is a server mutation and is counted.
 
-The App's own sampler (`pane_sampler.py`, P3 W2.0) writes to `transcription-pane.log` too, so a CPU episode names
-its consumer. A request over 250 ms of wall time or 100 ms of its thread's CPU gets a `route {…}` line: the route
-(its path, ids written as `{commit}`, `{path}` or `{sessionID}`), method, status, wall and CPU ms, reply bytes, the
-`X-Pane-Tab` when sent, and the App's thread count. Each minute, one `route-minute {…}` line per route gives its
-count and its total and maximum wall and CPU. The `pane-sampler` thread reads `/proc/self/stat` every 5 s; when the
-last minute used more than one core it writes at most one block a minute: a `sampler {…}` line, a `sampler-thread`
-line for each of the twelve busiest threads (name, CPU seconds, top eight frames), and from 30 threads a
-`sampler-waiters` count by top frame. It only reads; it changes no answer.
+After start or restart, one source readback must match the expected commits. Verify
+`git merge-base --is-ancestor <commit> <active_commit>` against
+`GET /api/pane-quiet`'s `companion_source.commit`, then reload desktop and `/m` for browser changes.
+Nothing on a private development branch becomes live by pushing it.
 
-`server.py` serves the page, proxies `/oc/*` to the OpenCode service with its Basic auth (the password never
-reaches the page; base URL and password come from `scripts/oc_client.py`), and relays the watcher's reports
-(`/api/active-session`).
-Normal Send goes through pane-only `/api/send`, which performs the guarded thinking bridge and then submits
-OpenCode's text prompt. The watcher origin is restricted to the two loopback CodeNomad URLs; the Send bridge
-accepts same-origin pane JSON only and does not expose a general browser-control interface or credentials.
-
-**Activate this bridge after an update:** reload the unpacked extension in `chrome://extensions`, reload
-CodeNomad, restart the pane server with `start.sh restart` (it waits until no Send/Refine is in flight), and
-reload the pane. No OpenCode/proxy restart is needed.
+V2's `/v2/` page and `/api/v2/*` routes run inside this same process, not a second service or proxy.
+V2 uses the single pane `tag-filter.js` core. Commit-pinned V2 assets come from the requested
+snapshot's `manager-v2/static/`, except `v2/tag-filter.js`, which comes from that same snapshot's
+`transcription-pane/static/`. The App reads Room and MarkStore per request and starts no agent child
+inside its unit. A silent HTTP wedge without process exit is the accepted systemd limitation;
+no watchdog or self-probe is installed.
 
 ### NEXUS document view bridge
 
@@ -4762,7 +4736,7 @@ opens it on its own, and on the phone it is `/m`'s **View** tab (below).
   catalog and the error say so); a pasted Node or Subtree works without one. A missing renderer file
   is named at the top with the `pane-glimpse.json` setting and the pane's own diagnostic; there is
   no fallback renderer.
-- **Activation:** a guarded pane-server restart (`start.sh restart --max 1800`, which refreshes both companion and NEXUS published snapshots), then a page reload; `pane-glimpse.json` must
+- **Activation:** a guarded pane-server restart (`start.sh restart`, which refreshes both companion and NEXUS published snapshots), then a page reload; `pane-glimpse.json` must
   point at a NEXUS checkout that has `glimpse-md-render.js` (tonight the B1 worktree, a local
   setting only). After Dan merges NEXUS, point it back at main (or remove it) and restart the pane.
   The row list needs a daemon with `include_rows` (Dan merges the NEXUS branch and restarts the
@@ -4928,7 +4902,7 @@ Reading the history writes nothing. Its one action, **Generate report**, starts 
   reading is reused 15 s (↻ skips that); identical reads in flight share one child; 502 with a plain error for anything
   unusable. History reads write nothing. The one action is `POST /api/desk/explain`, running the fixed
   `oc.sh desk explain DR-… --write-report --json` through the same `DeskHistory` owner and changing only the `report` field.
-- **Activation:** loading the **Generate report** route and browser assets needs one guarded pane-server restart (`start.sh restart --max 1800`); until it is loaded, the
+- **Activation:** loading the **Generate report** route and browser assets needs one guarded pane-server restart (`start.sh restart`); until it is loaded, the
   card says “Generate report needs the pane server restarted once”. After that restart, reload the desktop page and `/m` for the icons,
   filter, fold and report slot. Report configuration and automatic coverage: [Manager memory](../docs/memory.md#grill-me-and-explanation-reports).
   Checks: `node --test transcription-pane/tests/desk-history.test.cjs`, `desk-explain.test.cjs`, `desk-attention.test.cjs`,
@@ -5616,117 +5590,40 @@ acceptance still needs the real second login/mapping if desired, desktop and phy
 viewing, A → B → A actual active-ID checks and a short new call per login. Offline fixtures do not prove
 real credentials, quota binding, billing or physical-phone behavior.
 
-### Remote Manager App access through Tailscale Serve (optional; OFF by default)
+### Remote Manager App access and pairing
 
-The pane still binds only to `127.0.0.1:9911`. To reach the full desktop Manager App at `/`, its
-OpenCode and Claude APIs, `/sessions` viewer and [phone Manager page `/m`](#phone-manager-page-m) from another computer or your phone, use
-**HTTPS Tailscale Serve, not Funnel**. This is a server access setting, not a login page. Loopback clients work exactly as
-before, without a Tailscale identity. Nothing installs Tailscale or restarts services automatically.
+The App binds to `127.0.0.1:9911`. Tailscale Serve and Cloudflare Tunnel carry traffic;
+neither a transport login header nor a Host or Origin header proves who pressed.
+Each request has one of three verified doors: Cloudflare Access's signed token,
+a paired device cookie, or bare loopback (which proves no person). Consequential acts
+and Dan's own marks and notes require a verified Dan door. Loopback Mail is recorded
+as loopback and never as Dan's words.
 
-1. **Windows PC and iPhone:** install Tailscale, sign into the same account/tailnet and turn on
-   the phone's Tailscale connection. In the Tailscale admin console, keep MagicDNS ON and enable
-   HTTPS certificates. On the admin console's **Users** page, copy **your exact full login**
-   (usually the account email, including its domain and original case). Do not use a display name
-   or a shortened `tailscale status` label such as `dan@`: the comparison is exact.
-2. **On Windows, in PowerShell/Windows Terminal:**
-
-   ```powershell
-   tailscale serve --bg http://127.0.0.1:9911
-   tailscale serve status
-   ```
-
-   Copy the exact `https://<pc>.<tailnet>.ts.net` origin shown by status, not an HTTP URL or
-   bare tailnet IP. Serve reaches the existing WSL localhost pane through Windows localhost
-   forwarding and preserves that external Host.
-3. **In the WSL account running the pane:** replace both placeholders below with the origin
-   from step 2 and the full login from step 1, then create the setting:
-
-   ```bash
-   mkdir -p "$HOME/.config/opencode-companion"
-   cat > "$HOME/.config/opencode-companion/pane-remote.json" <<'JSON'
-   {"origin":"https://<pc>.<tailnet>.ts.net","login":"<your exact Tailscale login>"}
-   JSON
-   ```
-
-   No API key goes in this file. An absent file, empty file or `{}` means OFF. One valid
-   nonempty `origin` + `login` enables one HTTPS origin; this is not a list. The origin may
-   have an explicit port, but no credentials, URL path, query or fragment (a trailing `/`
-   is normalized away, as are host/scheme case and HTTPS's default port). Invalid, partial
-   or unreadable configuration leaves remote access OFF with a startup-log diagnostic;
-   loopback still starts.
-4. **Dan or his Manager activates it with the existing guarded pane restart, in WSL:**
-
-   ```bash
-   bash /mnt/e/__daniel347x/__Dan_Root/__repos/opencode-companion/transcription-pane/start.sh restart
-   ```
-
-   It waits for the quiet conditions described above; from a Manager's own turn, run it in
-   the background so it can proceed after that turn ends. No Claude host or OpenCode restart.
-   The policy is read once at server startup: editing the file alone does not change the
-     running server. Reload pages for changed browser code. Open the configured HTTPS origin's
-     `/` for the desktop app, or `/m` for the phone page.
-
-On the configured remote authority only, every guarded request needs exactly one
-`Tailscale-User-Login` equal to the configured login. Serve strips client-supplied identity
-headers and supplies this header; no browser form or extra token is needed. Origin, when
-present, must exactly equal the serialized HTTPS origin; page navigations may omit it.
-Foreign/duplicate Host or Origin, missing/wrong/duplicate identity, and `cross-site` or
-`same-site` fetches are refused. `Sec-Fetch-Site` may be absent, `same-origin` or `none`.
-Forwarded headers alone authorize nothing; this adds no cross-origin CORS grant.
-
-**Turn guarded remote access OFF:** in that WSL account, rename/remove the setting, then
-Dan or his Manager runs the same guarded restart:
-
-```bash
-mv "$HOME/.config/opencode-companion/pane-remote.json" "$HOME/.config/opencode-companion/pane-remote.json.disabled"
-bash /mnt/e/__daniel347x/__Dan_Root/__repos/opencode-companion/transcription-pane/start.sh restart
-```
-
-To stop this specific Serve mapping too, in Windows (append `off` with the original flags;
-do not reset unrelated mappings):
-
-```powershell
-tailscale serve --bg http://127.0.0.1:9911 off
-tailscale serve status
-```
-
-**The desktop app shares `/m`'s existing origin policy:** `/oc/*`, `/api/send` and the held-tool
-inspector accept loopback same-origin requests, or the configured HTTPS Serve authority/origin
-with exactly one matching login header, as described above. Session lists, programs, live conversations
-and Send work at the plain HTTPS origin; OpenCode Basic auth stays server-side and no preflight is
-granted. With remote access OFF, these routes refuse the tailnet Host. CodeNomad remains local:
-**Open in CodeNomad**, following its visible selection and tool-selection POSTs from its watcher need
-the PC's CodeNomad page; they are not meeting-computer features. Generic static files keep their
-existing policy; the remote switch is not an all-path firewall, and stopping the Serve mapping removes it entirely.
-Serve reference: <https://tailscale.com/kb/1242/tailscale-serve>.
-
-### A second remote door: Cloudflare Access (optional; OFF by default)
-
-For when Tailscale itself fails. The same `pane-remote.json` takes an optional `cloudflare` object beside (or
-instead of) the Tailscale `origin`/`login`; each door is validated on its own, so an invalid `cloudflare` object
-leaves only that door OFF, with one startup-log line, and the guarded restart above activates it:
+Configure Cloudflare Access's application in the App user's
+`~/.config/opencode-companion/pane-remote.json`:
 
 ```json
-{"origin":"https://<pc>.<tailnet>.ts.net","login":"<your exact Tailscale login>",
- "cloudflare":{"origin":"https://mgr.<your-domain>","team_domain":"<team>.cloudflareaccess.com",
-               "aud":"<the Access application's AUD tag>","email":"<the one email Access lets through>"}}
+{"cloudflare":{"origin":"https://mgr.<your-domain>","team_domain":"<team>.cloudflareaccess.com",
+               "aud":"<the Access application's AUD tag>","email":"<the email Access admits>"}}
 ```
 
-**Cloudflare must send it:** a Cloudflare Tunnel (`cloudflared`) whose public hostname is that origin's host and whose
-service is `http://127.0.0.1:9911`, keeping the public Host (never set an HTTP Host Header override such as
-`httpHostHeader`: a request Cloudflare forwards is refused on any other Host, loopback included), and a self-hosted
-Access application on exactly that hostname, with an Allow policy for only that email; its AUD tag is on the
-application's overview. Access then adds one `Cf-Access-Jwt-Assertion` to every request it lets through.
+The tunnel sends the Access token in `Cf-Access-Jwt-Assertion`. The App verifies RS256,
+issuer, audience, expiry and configured email with 60 s clock-skew leeway. A signing-key
+fetch or verification failure is an explicit error, with no stale-key fallback.
 
-On that host **every path**, static files included, needs exactly one such token, checked here (`cloudflare_access.py`):
-RS256 against the team's keys from `https://<team_domain>/cdn-cgi/access/certs` (fetched at startup, cached, refetched
-hourly or on an unknown key id at most every 30 s, 5 s timeout), `aud` containing the AUD tag, `iss` the team domain,
-`exp`/`nbf` within 60 s, and `email` equal to the configured one (case-insensitive). `Cf-Access-Authenticated-User-Email`
-alone grants nothing, and a `Tailscale-User-Login` on this host is refused, as a Cloudflare token is on the Tailscale host.
-Host, Origin and `Sec-Fetch-Site` follow the Serve rules above, with one addition: a GET top-level document navigation to a
-fixed page (`/`, `/m`, `/sessions`, `/glimpse.html` …) may arrive `cross-site`, which is how Access's login redirect lands.
-No preflight is granted. Unreachable keys refuse requests (one log line per outage) and leave Tailscale untouched. On the
-iPhone, open `https://mgr.<your-domain>/m`; a Home Screen copy keeps its own cookies and signs in to Access once itself.
+Pair desktop and phone separately, once the core pairing producer is commissioned:
+
+1. On the device, **Request** pairing and display its one-time code.
+2. On a Cloudflare-admitted page, **Approve** by typing that code. There is no list of
+   pending devices to pick from, and another paired device cannot approve.
+3. Back on the requesting device, **Finish** with that same code. Its credential is
+   delivered once as an `HttpOnly; SameSite=Strict` cookie, `Secure` on HTTPS.
+
+Only hashes are stored. A paired cookie stays valid until explicitly revoked; there is
+no expiry timer, extra login layer, rate limit or automatic logout. If Finish's reply is
+lost, pair again and revoke the unused credential rather than replaying its raw secret.
+Until Unit 2 supplies the locked pairing transition adapter, these presses name that
+producer as unavailable rather than using a substitute identity path.
 
 ### Phone Manager page `/m`
 

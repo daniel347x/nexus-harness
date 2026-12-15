@@ -35,18 +35,25 @@ SAFE_INTEGER = 2**53 - 1
 
 
 def claude_session(uuid, agent=None):
-    """`claude:cc-<uuid>[/agent-<id>]`, or None when the parts are not canonical."""
+    """`claude:cc-<uuid>[/agent-<id>]` from the exact engine session UUID (Room's `engine_session_id`), or None.
+
+    The caller passes the provider's own bare UUID: this module never strips or guesses a id prefix, so a
+    `cc-…` session id is refused rather than silently reinterpreted.
+    """
     if not isinstance(uuid, str):
         return None
-    value = 'claude:cc-' + (uuid[3:] if uuid.startswith('cc-') else uuid) + ('/agent-' + agent if agent else '')
+    value = 'claude:cc-' + uuid + ('/agent-' + agent if agent else '')
     return value if SESSION.fullmatch(value) else None
 
 
 def antigravity_session(uuid):
-    """`antigravity:agy-<uuid>`, or None when the UUID is not canonical."""
+    """`antigravity:agy-<uuid>` from the exact Antigravity session UUID, or None.
+
+    The caller passes Antigravity's own bare UUID; an `agy-…` id is refused, never stripped.
+    """
     if not isinstance(uuid, str):
         return None
-    value = 'antigravity:agy-' + (uuid[4:] if uuid.startswith('agy-') else uuid)
+    value = 'antigravity:agy-' + uuid
     return value if SESSION.fullmatch(value) else None
 
 

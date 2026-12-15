@@ -1,89 +1,42 @@
-"""Pane-side Claude account switching: one enrolled-label control over one durable switch operation.
+"""Pane-side Claude account control: the core selector, the core login rows, and Unit 3's restart.
 
-The selector is **not** the pane's. ``scripts/oc_claude_accounts.py`` (through
-``bash scripts/oc.sh claude_accounts status --json``) is the single authority for which label is
-active, which native login folder each label uses, and the selector's monotonic ``epoch``. This
-module reads that answer, selects a new-work default, or starts the separate full restart:
+Nothing here owns account state. Which label new work runs under is the selector written by
+``claude_headless.accounts.commit_selection`` (Unit 3's sole selector writer, read lazily at the press);
+each enrolled login's recorded health and sign-in times are ``Room.login_watch_health()`` and
+``Room.login_signins()`` (Unit 3 3l); which accounts live sessions run under is the ``sessions.login``
+fact the start records; and a full restart is Unit 3's synchronous ``oc_claude_restart --account``
+command with its record in the host's kept ``restart_operations``.
 
-* ``status`` reads the CLI status and projects labels, the public identity (email/plan), the epoch
-  and the named sign-in windows, never a login folder path or a secret;
-* ``switch`` spawns the **existing** queued guarded restart
-  (``scripts/oc_claude_restart.py --_worker``) with ``--account <label> --close-idle`` and, when
-   a registered Manager is observed, ``--resume <uuid>`` for the newest Manager (even halted/ended), so the same conversation continues
-  under the new login. The wrapper retries every 15 s while busy work refuses the restart, so
-  "Dan tapped the button" never has to be repeated;
-* ``cancel`` atomically cancels the waiting worker through its durable restart gate; after the
-  first old-process close/stop begins cancellation is refused, never decided from log timing;
-* the one operation is recorded on disk (owner-only JSON under
-  ``~/.local/state/opencode-companion/transcription-pane/``). A lost browser reply, a second tab
-  or a pane-server restart observes the **same** operation instead of starting another.
-
-Phases project the engine's canonical claude-restart/1 receipt, never log/exit/label-only
-success. Selection, ready service, Manager and notice are distinct. Starting/recovering/unknown
-remain reconcilable after reload; restored means failed switch with verified old service.
-GET never advances recovery. Full restart remains available even for the current default,
-because running generations may still use older logins. ``use`` never waits on restart receipts.
-
-**CLI contract.** ``oc.sh claude_accounts status --json`` must print one JSON object on stdout:
-
-    {"selected": {"label": "personal", "epoch": 4,
-                  "identity": {"email": "dan@example", "plan": "max"}},
-     "accounts": [{"label": "personal", "enrolled": true, "identity": {...}},
-                  {"label": "work", "enrolled": true, "identity": {...}}]}
-
-``epoch`` is a monotonically increasing integer that changes whenever the selector changes.
-Missing/alias fields are tolerated (``active``/``current`` for ``selected``, ``name`` for
-``label``), but a status without a determinable selected label is reported unavailable rather than
-guessed. The browser receives public identity, selector and running-account facts, plus the
-allowlisted login state and dates. The health observation clock is independent of selector epoch.
-
-**Restart contract.** ``scripts/claude_headless/restart.py`` accepts ``--account <label>`` for any
-enrolled label; ``scripts/oc_claude_restart.py`` passes unknown arguments through to
-``claude_restart.sh`` unchanged. The user-facing command remains
-``bash scripts/oc.sh claude_restart --account work --close-idle --resume <uuid>``. This module runs
-the wrapper's own worker entry point so it owns the log and the exit code; if the wrapper's flags
-change, ``_spawn`` is the one place to adjust.
+This module projects those answers for the browser and validates its requests. It keeps no snapshot,
+no TTL, no operation file, no PID witness, no child watcher and no retry loop: every answer is read at
+the request that asks for it, and a read that fails answers by name.
 """
 from __future__ import annotations
 
-import json
-import os
-from pathlib import Path
 import re
 import subprocess
 import sys
-import tempfile
-import threading
 import time
+from pathlib import Path
 
 from claude_reader import ReaderError
 
 HERE = Path(__file__).resolve().parent
 REPO = HERE.parent
 SCRIPTS = REPO / 'scripts'
-sys.path.insert(0, str(SCRIPTS))
-from claude_headless.accounts import account_labels, max_plan, valid_label  # noqa: E402
-from claude_headless.restart import RestartControl  # noqa: E402
-from claude_renewal import LoginRenewals, public_annual, public_login  # noqa: E402
-STATUS_SCRIPT = SCRIPTS / 'oc_claude_accounts.py'
-RESTART_WRAPPER = SCRIPTS / 'oc_claude_restart.py'
-STATE_PATH = Path.home() / '.local/state/opencode-companion/transcription-pane/claude-account-switch.json'
-LOG_PATH = Path.home() / '.local/state/opencode-companion/transcription-pane/claude-account-switch.log'
+if str(SCRIPTS) not in sys.path:
+    sys.path.insert(0, str(SCRIPTS))
+
+from claude_headless.accounts import (  # noqa: E402
+    account_labels, resolve_account, selected_account, valid_label,
+)
+from engine.room import Room  # noqa: E402
 
 SCHEMA_VERSION = 1
 BACKEND = 'claude-accounts'
 REQUEST_ID = re.compile(r'[A-Za-z0-9_-]{8,64}')
-PHASES = ('waiting', 'switching', 'starting', 'recovering', 'active', 'restored', 'recovery_required',
-          'refused', 'failed', 'unknown', 'cancelled')
-TERMINAL = ('active', 'restored', 'recovery_required', 'refused', 'failed', 'cancelled')
-# The wrapper's own retry window and cadence (oc_claude_restart.py defaults): an hour of waiting
-# costs nothing, and a stuck switch lands as a plain "still busy" answer.
-RESTART_TIMEOUT = 3600
-RESTART_INTERVAL = 15
-STATUS_TTL = 20.0        # an ordinary accounts read is reused this long
-PENDING_TTL = 3.0        # ... and this long while a switch is being watched
-STATUS_TIMEOUT = 20.0
-LOG_TAIL = 64 * 1024
+LOGIN_WORDS = ('ready', 'signed_out', 'expired', 'unknown')
+LOGIN_OVERALL = ('ready', 'unknown', 'not_recorded')
 
 
 class AccountError(ReaderError):
@@ -91,7 +44,7 @@ class AccountError(ReaderError):
 
 
 def _public_identity(value):
-    """The identity fields a browser may see: who is signed in, never a token or a folder path."""
+    """The identity fields a browser may see: who is signed in (address and plan), never a token or folder path."""
     if isinstance(value, str):
         # An opaque hash is not an identity to show; only an address-like string is.
         return {'email': value[:200]} if '@' in value[:200] else {}
@@ -99,7 +52,7 @@ def _public_identity(value):
         return {}
     out = {}
     for key in ('email', 'account'):
-        if isinstance(value.get(key), str) and 0 < len(value[key]) <= 200:
+        if isinstance(value.get(key), str) and 0 < len(value[key]) <= 200 and '@' in value[key][:200]:
             out['email'] = value[key]
             break
     for key in ('plan', 'subscriptionType', 'subscription_type', 'planType'):
@@ -135,26 +88,55 @@ def _epoch_of(value):
     return None
 
 
+def _login_projection(label, overall, health_rows, signins):
+    """One label's core login row, read from Room's two answers; the owner's recorded fields pass verbatim.
+
+    ``login_watch_health``'s registry status decides what an absent row means: ``not_recorded`` before the
+    watcher's first run (nothing is known), ``unknown`` when the registry could not be read (rows were cleared,
+    so no stale ``ready`` shows), and ``ready`` with a fresh per-login row for each enrolled label.
+    """
+    signed_in_at = signins.get(label)
+    if overall == 'not_recorded':
+        return {'status': 'not_recorded', 'checked_at': None, 'login_expires_at': None,
+                'detail': None, 'signed_in_at': signed_in_at}
+    row = health_rows.get(label)
+    if not isinstance(row, dict):
+        return {'status': 'unknown', 'checked_at': None, 'login_expires_at': None,
+                'detail': None, 'signed_in_at': signed_in_at}
+    status = row.get('status') if row.get('status') in LOGIN_WORDS else 'unknown'
+    detail = row.get('detail')
+    return {'status': status, 'checked_at': row.get('checked_at'),
+            'login_expires_at': row.get('login_expires_at'),
+            'detail': detail[:300] if isinstance(detail, str) else None,
+            'signed_in_at': signed_in_at}
+
+
 # @beacon[
 #   id=opc-pane@public_status,
 #   slice_labels=opc-pane,
 #   kind=ast,
-#   comment=Project the selector and running counts apart from each label's email and login facts. Keep the email already present on the named row even if auth omits it; monthly verification and annual capture remain distinct.,
+#   comment=Project the core selector and each enrolled label's public identity and recorded login row for the browser: addresses and plans only, never a folder path, token or native diagnostic; the login row is Room.login_watch_health's 4-state status, checked_at, raw login_expires_at and detail plus Room.login_signins' signed_in_at, with the registry's own not_recorded/unknown deciding absent rows.,
 # ]
 def public_status(payload):
-    """Project per-label email and login facts beside the selector, without private fields."""
+    """Project per-label identity and login facts beside the selector, without private fields."""
     if not isinstance(payload, dict):
         return None
-    selected = payload.get('selected') or payload.get('active') or payload.get('current') or {}
+    selected = payload.get('selected') or {}
     if isinstance(selected, str):
         selected = {'label': selected}
     if not isinstance(selected, dict):
         selected = {}
-    source = payload.get('accounts') or payload.get('labels') or []
-    if isinstance(source, dict):
-        source = [dict(value if isinstance(value, dict) else {}, label=key) for key, value in source.items()]
-    if not isinstance(source, list):
-        source = []
+    health = payload.get('logins') if isinstance(payload.get('logins'), dict) else {}
+    overall = health.get('status') if health.get('status') in LOGIN_OVERALL else 'unknown'
+    health_rows = {}
+    for row in health.get('accounts') or []:
+        if isinstance(row, dict) and _label(row.get('label')) is not None:
+            health_rows[row['label']] = row
+    signins = {}
+    for row in (payload.get('signins') or {}).get('signins') or []:
+        if isinstance(row, dict) and _label(row.get('label')) is not None:
+            signins[row['label']] = row.get('signed_in_at')
+    source = payload.get('accounts') or []
     accounts = []
     for item in source:
         label = _label_of(item)
@@ -162,538 +144,248 @@ def public_status(payload):
             continue
         fields = item if isinstance(item, dict) else {}
         auth = fields.get('auth') if isinstance(fields.get('auth'), dict) else {}
-        details = {key: value for key, value in fields.items() if key != 'identity'}
-        details.update({key: value for key, value in auth.items()
-                        if key in ('subscriptionType', 'loggedIn')})
-        address = _public_identity({'email': auth.get('email')}) or _public_identity({'email': fields.get('email')})
-        details.update(address)
-        identity = _public_identity(fields.get('identity')) or _public_identity(details)
-        if address:
-            identity.setdefault('email', address['email'])
-        enrolled = fields.get('enrolled')
-        if enrolled is None and isinstance(auth.get('loggedIn'), bool):
-            enrolled = auth['loggedIn']
-        accounts.append({'label': label, 'enrolled': True if enrolled is None else bool(enrolled),
-                         'identity': identity, 'active': fields.get('active') is True,
-                         'login': public_login(fields.get('login'), label,
-                                               verified=auth.get('loggedIn') is True and
-                                               auth.get('authMethod') == 'claude.ai' and
-                                               max_plan(auth.get('subscriptionType'))),
-                         'annual_enrollment': public_annual(fields.get('annual_enrollment'), label)})
-    label = _label_of(selected)
-    if label is None:
-        label = next((row['label'] for row in accounts if row['active']), None)
-    if label is None:
+        identity = _public_identity(fields.get('identity'))
+        email = fields.get('email')
+        if isinstance(email, str) and '@' in email and 'email' not in identity:
+            identity['email'] = email[:200]
+        plan = auth.get('subscriptionType')
+        if isinstance(plan, str) and 'plan' not in identity:
+            identity['plan'] = plan[:64]
+        if isinstance(auth.get('loggedIn'), bool) and 'loggedIn' not in identity:
+            identity['loggedIn'] = auth['loggedIn']
+        accounts.append({'label': label, 'enrolled': True, 'identity': identity, 'active': False,
+                         'login': _login_projection(label, overall, health_rows, signins)})
+    selected_label = _label_of(selected)
+    if selected_label is None:
         return None
-    if label not in {row['label'] for row in accounts}:
+    if selected_label not in {row['label'] for row in accounts}:
         # The selector names a label the registry did not list: report it, never hide it.
-        accounts.append({'label': label, 'enrolled': True,
-                         'identity': _public_identity(selected.get('identity')), 'active': True,
-                         'login': public_login(None, label), 'annual_enrollment': public_annual(None, label)})
+        email = selected.get('email')
+        identity = _public_identity(selected.get('identity'))
+        if isinstance(email, str) and '@' in email and 'email' not in identity:
+            identity['email'] = email[:200]
+        accounts.append({'label': selected_label, 'enrolled': True, 'identity': identity, 'active': True,
+                         'login': _login_projection(selected_label, overall, health_rows, signins)})
+    for row in accounts:
+        row['active'] = row['label'] == selected_label
+    email = selected.get('email')
+    matching = next((row for row in accounts if row['label'] == selected_label), None)
+    if matching is not None and isinstance(email, str) and '@' in email and 'email' not in matching['identity']:
+        # The selected folder's own recorded address is the selector's own fact; other labels carry none.
+        matching['identity']['email'] = email[:200]
     epoch = _epoch_of(selected.get('epoch'))
     if epoch is None:
         epoch = _epoch_of(payload.get('epoch'))
     identity = _public_identity(selected.get('identity')) or _public_identity(selected)
-    matching = next((row for row in accounts if row['label'] == label), None)
     if matching and matching['identity']:
         identity = {**matching['identity'], **identity}   # the folder's plan fills in for the selector's email
-    for row in accounts:
-        row['active'] = row['label'] == label
-        if row['active'] and not row['identity']:
-            row['identity'] = dict(identity)
-    running = []
-    for row in payload.get('running_accounts') or []:
-        if isinstance(row, dict) and _label_of(row) and type(row.get('count')) is int and row['count'] >= 0:
-            running.append({'label': _label_of(row), 'epoch': _epoch_of(row.get('epoch')),
-                            'identity': _public_identity(row.get('identity')), 'count': row['count']})
-    selected_public = {'label': label, 'epoch': epoch, 'identity': identity}
+    selected_public = {'label': selected_label, 'epoch': epoch, 'identity': identity,
+                       'signed_in_at': matching['login']['signed_in_at'] if matching else None}
     return {'selected': selected_public, 'default_for_new_work': selected_public, 'accounts': accounts,
-            'running_accounts': running, 'running_accounts_available': payload.get('running_accounts_available') is True}
+            'login_overall': overall}
 
 
-def _proc_start(pid):
-    """The process start-time witness from /proc, or None when the process is gone/unreadable."""
-    try:
-        raw = Path(f'/proc/{int(pid)}/stat').read_text(encoding='utf-8', errors='replace')
-    except (OSError, ValueError, TypeError):
-        return None
-    try:
-        return raw.rsplit(')', 1)[1].split()[19]
-    except IndexError:
-        return None
+def _room_result(room, name):
+    """One named Room read's data, or an AccountError naming what could not answer."""
+    reader = getattr(room, name, None)
+    if not callable(reader):
+        raise AccountError(503, 'unavailable',
+                           f'Room.{name}() is not available in this checkout (Unit 3 3l is not built); '
+                           'the login rows are not known')
+    answer = reader()
+    if not isinstance(answer, dict) or answer.get('ok') is not True:
+        message = (answer or {}).get('message') if isinstance(answer, dict) else None
+        raise AccountError(503, 'unavailable', f'Room.{name}() answered: {message or "no reading"}')
+    data = answer.get('data')
+    if not isinstance(data, dict):
+        raise AccountError(503, 'unavailable', f'Room.{name}() answered without its documented data')
+    return data
 
 
-def _alive(pid, witness):
-    return bool(pid and witness) and _proc_start(pid) == witness
+def _core_status():
+    """The selector and every enrolled label, read from the core's own selector and registry.
+
+    Deliberately no identity probe and no login-health read here: the design's account model exposes the
+    label (the folder's address is not a first-class App fact), and ``Room.login_watch_health`` alone owns
+    each login's health, so this read never becomes a second login reader.
+    """
+    return {'selected': selected_account(), 'accounts': [{'label': label} for label in account_labels()]}
 
 
-# @beacon[
-#   id=opc-pane@AccountSwitch,
-#   slice_labels=opc-pane,opc-claude-restart,opc-provider-billing,opc-manager,
-#   kind=ast,
-#   comment=Project per-label sign-in health beside the default and actual running accounts. Private in-RAM LoginRenewals is separate from synchronous default selection and durable full-restart switch and cancel receipts (persisting claude-account-switch.json and .control.json).,
-# ]
+def _commit_default(label):
+    """Choose the new-work default through Unit 3's one selector writer, read lazily at the press.
+
+    The act is ``claude_headless.accounts.commit_selection`` itself (the sole selector writer); this
+    module reads the selector once to answer ``changed`` truthfully, then calls that writer with the
+    core's own ``default_only`` kind. A checkout without the writer refuses by name instead of using a
+    private selector path or another accounts helper.
+    """
+    from claude_headless import accounts as core
+    commit = getattr(core, 'commit_selection', None)
+    if not callable(commit):
+        raise AccountError(503, 'unavailable',
+                           'claude_headless.accounts.commit_selection is not available in this checkout '
+                           '(Unit 3 expected); the new-work default was not changed')
+    account = resolve_account(label)
+    current = selected_account()
+    if all(current.get(key) == account.get(key) for key in ('label', 'config_dir', 'identity')):
+        return {'changed': False, 'account': current}
+    committed = commit(account, selection_kind='default_only')
+    return {'changed': True, 'account': committed}
+
+
 class AccountSwitch:
-    """Account reads and new-work selection, independent of renewal and durable full restarts."""
+    """Account reads, the new-work default, and Unit 3's full restart; every answer is read at the request."""
 
-    def __init__(self, *, state_path=STATE_PATH, log_path=LOG_PATH, run_status=None, spawn=None,
-                 clock=time.time, alive=_alive, reader=None, timeout=RESTART_TIMEOUT,
-                 interval=RESTART_INTERVAL, read_operation=None, state_root=None, run_use=None, renewals=None):
-        self.state_path = Path(state_path)
-        self.log_path = Path(log_path)
-        self.run_status = run_status or self._run_status
-        self.run_use = run_use or self._run_use
-        self.renewals = renewals if renewals is not None else LoginRenewals()
-        self.spawn = spawn or self._spawn
-        self.clock = clock
-        self.alive = alive
-        self.reader = reader
-        self.timeout, self.interval = timeout, interval
-        self.lock = threading.RLock()
-        self.procs = {}
-        self._snapshot_cache, self._snapshot_at = None, None
-        self.state_root = Path(state_root) if state_root else Path.home() / '.local/state/opencode-companion/claude-headless'
-        self.read_operation = read_operation or self._read_lifecycle
+    def __init__(self, *, core_status=None, room=None, use_selection=None, run_restart=None, clock=None):
+        self.core_status = core_status or _core_status
+        self.room = room or Room.open
+        self.use_selection = use_selection or _commit_default
+        self.run_restart = run_restart or self._run_restart
+        self.clock = clock or time.time
 
-    # ---- the CLI's answer
-    def _run_status(self):
-        """Read one CLI snapshot without passing through any native diagnostics on failure."""
-        if not STATUS_SCRIPT.is_file():
-            raise AccountError(503, 'unavailable', 'the claude_accounts command is not installed in this checkout')
+    def status(self):
+        """The selector and every enrolled label, read from the core now."""
+        core = self.core_status()
         try:
-            result = subprocess.run(['bash', str(SCRIPTS / 'oc.sh'), 'claude_accounts', 'status', '--json'],
-                                    stdin=subprocess.DEVNULL, capture_output=True, text=True, encoding='utf-8',
-                                    errors='replace', timeout=STATUS_TIMEOUT, cwd=str(REPO))
-        except (OSError, subprocess.SubprocessError) as error:
+            room = self.room()
+            try:
+                health = _room_result(room, 'login_watch_health')
+                signins = _room_result(room, 'login_signins')
+                running = self._running_accounts(room)
+            finally:
+                room.store.close()
+        except AccountError:
+            raise
+        except Exception as error:  # noqa: BLE001 - an unreadable core is answered by name at the route
             raise AccountError(503, 'unavailable',
-                               f'the account status could not be read: {type(error).__name__}') from None
-        if result.returncode != 0:
-            raise AccountError(503, 'unavailable', f'the account status failed (exit {result.returncode})')
-        try:
-            return json.loads(result.stdout)
-        except ValueError:
-            start = result.stdout.find('{')   # a shell banner before the JSON is not an answer
-            if start > 0:
-                try:
-                    return json.loads(result.stdout[start:])
-                except ValueError:
-                    pass
-            raise AccountError(503, 'unavailable', 'the account status did not print JSON') from None
+                               f'the account rows could not be read: {type(error).__name__}: {error}') from None
+        body = public_status({'selected': core.get('selected'), 'accounts': core.get('accounts'),
+                              'logins': health, 'signins': signins})
+        if body is None:
+            raise AccountError(503, 'unavailable', 'the Claude account selector named no account')
+        return {'schemaVersion': SCHEMA_VERSION, 'backend': BACKEND, 'status': 'ready', 'available': True,
+                'now': self.clock(), **body,
+                'running_accounts': running['accounts'], 'running_accounts_available': running['complete'],
+                'running_accounts_unrecorded': running['unrecorded']}
 
-    def _run_use(self, label):
-        """One command only; retain its real sanitized error rather than invent an activation failure."""
-        try:
-            result = subprocess.run(['bash', str(SCRIPTS / 'oc.sh'), 'claude_accounts', 'use', label, '--json'],
-                                    stdin=subprocess.DEVNULL, capture_output=True, text=True,
-                                    timeout=STATUS_TIMEOUT, cwd=str(REPO))
-            payload = json.loads(result.stdout)
-        except (OSError, subprocess.SubprocessError, ValueError):
-            raise AccountError(503, 'unavailable', 'Default selection did not answer; read status before trying again. Host activation may be needed.') from None
-        if result.returncode:
-            from claude_headless.restart_state import public_value
-            raise AccountError(503, 'unavailable', public_value(str(payload.get('error') or 'Default selection failed; read current status.')))
-        if payload.get('action') != 'default_only':
-            raise AccountError(503, 'activation-needed', 'Default-only selection is unavailable; activate the updated Claude host. No restart was requested.')
-        return payload
+    def _running_accounts(self, room):
+        """Open Claude/Neon sessions grouped by the login each start recorded; a null login counts as unrecorded."""
+        answer = room.open_sessions()
+        if not isinstance(answer, dict) or answer.get('ok') is not True:
+            message = (answer or {}).get('message') if isinstance(answer, dict) else None
+            raise AccountError(503, 'unavailable',
+                               f'Room.open_sessions() answered: {message or "no reading"}')
+        counts, unrecorded = {}, 0
+        for item in answer.get('items') or []:
+            if not isinstance(item, dict) or item.get('engine') not in ('claude', 'antigravity'):
+                continue
+            label = item.get('login')
+            if isinstance(label, str) and valid_label(label):
+                counts[label] = counts.get(label, 0) + 1
+            else:
+                unrecorded += 1
+        return {'accounts': [{'label': label, 'count': counts[label]} for label in sorted(counts)],
+                'complete': unrecorded == 0, 'unrecorded': unrecorded}
 
     # @beacon[
     #   id=opc-pane@AccountSwitch.use,
     #   slice_labels=opc-pane,
     #   kind=ast,
-    #   comment=One default-only CLI action independent of historical restart receipts and status locks; immediately project its safe account/count answer without a second native-status wait or automatic retry.,
+    #   comment=One default-only selection through Unit 3's one selector writer, commit_selection, imported and called lazily at the press with the core's own default_only kind; a checkout without that writer refuses 503 by name. This module only reads the selector to answer changed truthfully; running generations and live owners keep their login, and no restart is requested or waited for.,
     # ]
     def use(self, label):
-        """One selector command, with no restart-receipt/status-lock wait after selection."""
+        """Choose the new-work default through the one core act; no restart follows."""
         if not valid_label(label):
             raise AccountError(400, 'schema', 'the account label must be a short lowercase name')
-        answer = self.run_use(label)
-        if not isinstance(answer, dict) or answer.get('action') != 'default_only':
-            raise AccountError(503, 'activation-needed', 'Activate the updated Claude host for default-only selection; no restart requested.')
-        body = public_status({'active': answer.get('account'), 'running_accounts': answer.get('running_accounts'),
-                              'running_accounts_available': True})
-        if body is None:
-            raise AccountError(503, 'unavailable', 'Default reply did not name an account; read current status, do not automatically retry.')
+        try:
+            result = self.use_selection(label)
+        except ValueError as error:
+            raise AccountError(409, 'conflict', str(error)) from None
+        except RuntimeError as error:
+            raise AccountError(503, 'unavailable', str(error)) from None
+        account = result.get('account') if isinstance(result, dict) else None
+        if not isinstance(account, dict) or _label(account.get('label')) is None:
+            raise AccountError(503, 'unavailable', 'the selection answered without its chosen account')
+        identity = _public_identity(account.get('identity')) or _public_identity(account)
+        selected_public = {'label': account['label'], 'epoch': _epoch_of(account.get('epoch')),
+                           'identity': identity}
         return {'schemaVersion': SCHEMA_VERSION, 'backend': BACKEND, 'status': 'ready', 'available': True,
-                **body, 'action': 'default_only', 'changed': answer.get('changed') is True, 'restarted': False}
-
-    # @beacon[
-    #   id=opc-host-callers@AccountSwitch._snapshot,
-    #   slice_labels=opc-host-callers,
-    #   kind=ast,
-    #   comment=Share one account-status child observation with 20 s reuse or 3 s while a switch is pending; the browser normally asks every 60 s and this account inventory is not a per-session state walk.,
-    # ]
-    def _snapshot(self, force=False, pending=False):
-        with self.lock:
-            now = self.clock()
-            ttl = PENDING_TTL if pending else STATUS_TTL
-            if not force and self._snapshot_cache is not None and self._snapshot_at is not None and now - self._snapshot_at < ttl:
-                return {'snapshot': self._snapshot_cache, 'error': None, 'observed_at': self._snapshot_at}
-            try:
-                snapshot, error = public_status(self.run_status()), None
-                if snapshot is None:
-                    raise AccountError(503, 'unavailable', 'the account status did not name the selected account')
-            except AccountError as failure:
-                snapshot, error = None, str(failure)
-            except Exception:
-                snapshot, error = None, 'the account status could not be read'
-            self._snapshot_cache, self._snapshot_at = snapshot, now
-        return {'snapshot': snapshot, 'error': error, 'observed_at': now if snapshot is not None else None}
-
-    def status(self, force=False):
-        """Read the one account projection, retaining the real observation time on a cache hit."""
-        operation = self.operation()['operation']
-        pending = bool(operation and operation.get('phase') not in TERMINAL)
-        reading = self._snapshot(force=force, pending=pending)
-        snapshot = reading['snapshot']
-        # Membership is whatever the CLI status reports; the registry/default fallback is only
-        # for the unavailable reading, so no fixed label pair lives in the pane.
-        if snapshot:
-            labels = [row['label'] for row in snapshot['accounts']]
-        else:
-            try:
-                labels = list(account_labels())
-            except Exception:  # an unreadable registry of any shape cannot turn unknown status into a crash
-                labels = []  # a corrupt registry is still an unavailable status, not a crash
-        return {
-            'schemaVersion': SCHEMA_VERSION, 'backend': BACKEND,
-            'status': 'ready' if snapshot else 'unavailable',
-            'installed': STATUS_SCRIPT.is_file(),
-            'available': snapshot is not None,
-            'now': self.clock(),
-            'login_observed_at': reading['observed_at'],
-            'labels': labels,
-            'selected': snapshot['selected'] if snapshot else None,
-            'default_for_new_work': snapshot['default_for_new_work'] if snapshot else None,
-            'running_accounts': snapshot['running_accounts'] if snapshot else [],
-            'running_accounts_available': snapshot['running_accounts_available'] if snapshot else False,
-            'accounts': snapshot['accounts'] if snapshot else [
-                {'label': label, 'enrolled': None, 'identity': {}, 'active': False,
-                 'login': public_login(None, label), 'annual_enrollment': public_annual(None, label)}
-                for label in labels],
-            'operation': operation,
-            'error': reading['error'],
-        }
-
-    # ---- the one operation
-    def operation(self, operation_id=None):
-        with self.lock:
-            record = self._read_record(operation_id)
-            if record is None:
-                if operation_id is not None:
-                    raise AccountError(404, 'notfound', 'no such switch operation; read the account status again')
-                return {'schemaVersion': SCHEMA_VERSION, 'backend': BACKEND, 'status': 'none', 'operation': None}
-            return {'schemaVersion': SCHEMA_VERSION, 'backend': BACKEND, 'status': 'operation',
-                    'operation': self._public_operation(record)}
+                'selected': selected_public, 'default_for_new_work': selected_public,
+                'action': 'default_only', 'changed': bool(result.get('changed')),
+                'restarted': False}
 
     # @beacon[
     #   id=opc-pane@AccountSwitch.switch,
     #   slice_labels=opc-pane,opc-manager,opc-provider-billing,opc-claude-restart,
     #   kind=ast,
-    #   comment=Start or deduplicate a durable full-restart Claude account switch by browser operationId: validates label/enrollment, records managerUuid via _manager_uuid to resume the newest Manager, writes claude-account-switch.json and RestartControl .control.json, and spawns the detached restart helper recording (pid, procStart).,
+    #   comment=Start Unit 3's one synchronous full-restart press (oc.sh claude_restart --account LABEL --operation-id ID, optional --expected-active CAS) and answer the host's kept restart_operations row for that id; a command that refuses before any operation records nothing and its own exit and words are answered by name. No App operation file, PID witness, watcher or retry exists.,
     # ]
-    def switch(self, account, operation_id, reader=None):
+    def switch(self, account, operation_id, expected_active=None):
         if not valid_label(account):
             raise AccountError(400, 'schema', 'the account label must be a short lowercase name')
         if not isinstance(operation_id, str) or not REQUEST_ID.fullmatch(operation_id):
             raise AccountError(400, 'schema', 'operationId must be 8-64 letters, digits, _ or -')
-        with self.lock:
-            prior = self._read_record(operation_id)
-            if prior is not None:
-                if prior['account'] != account:
-                    raise AccountError(409, 'identity', 'that operationId already names another account')
-                return {'schemaVersion': SCHEMA_VERSION, 'backend': BACKEND,
-                        'operation': self._public_operation(prior)}, 200
-            record = self._read_record()
-            if record is not None:
-                current = self._public_operation(record)
-                if record.get('id') == operation_id:
-                    return {'schemaVersion': SCHEMA_VERSION, 'backend': BACKEND, 'operation': current}, 200
-                if current['phase'] not in TERMINAL:
-                    raise AccountError(409, 'busy', f"a switch to {current['account']} is already in progress")
-            reading = self._snapshot(force=True)
-            snapshot = reading['snapshot']
-            if snapshot is None:
-                raise AccountError(503, 'unavailable', reading['error'] or 'the account status is unavailable')
-            selected = snapshot['selected']['label']
-            known = {row['label']: row for row in snapshot['accounts']}
-            if account not in known:
-                raise AccountError(409, 'unenrolled',
-                                   f"'{account}' is not enrolled yet: run oc.sh claude_accounts enroll {account}")
-            if known[account].get('enrolled') is False:
-                raise AccountError(409, 'unenrolled', f"'{account}' is enrolled but not signed in")
-            now = self.clock()
-            record = {
-                'schemaVersion': SCHEMA_VERSION, 'id': operation_id, 'account': account,
-                'fromAccount': selected, 'epochBefore': snapshot['selected']['epoch'],
-                'managerUuid': self._manager_uuid(reader or self.reader), 'startedAt': now, 'updatedAt': now,
-                'finishedAt': None, 'phase': None, 'detail': None, 'pid': None, 'procStart': None,
-                'exitCode': None, 'timeout': self.timeout, 'interval': self.interval,
-            }
-            control = RestartControl(self.state_path.with_name(f'{self.state_path.stem}-{operation_id}.control.json'))
-            control.initialize()
-            record['controlPath'] = str(control.path)
-            self._save(record)
+        if expected_active is not None and not valid_label(expected_active):
+            raise AccountError(400, 'schema', 'expectedActive must be an account label or null')
+        completed = self.run_restart(account, operation_id, expected_active)
+        record = self.operation_record(operation_id)
+        detail = ' '.join(((completed.stderr or '') or (completed.stdout or '')).split())[-400:]
+        if record is None and completed.returncode != 0:
+            raise AccountError(502, 'refused',
+                               f'the claude_restart command refused the switch (exit {completed.returncode})'
+                               + (f': {detail}' if detail else ''))
+        return {'schemaVersion': SCHEMA_VERSION, 'backend': BACKEND,
+                'operation': record or {'id': operation_id, 'phase': 'not known'},
+                'exitCode': completed.returncode, 'detail': detail or None}, 200
+
+    def _run_restart(self, account, operation_id, expected_active):
+        """Run the owner's own synchronous command, passing only its account, id and optional CAS label."""
+        argv = ['bash', str(SCRIPTS / 'oc.sh'), 'claude_restart', '--account', account,
+                '--operation-id', operation_id]
+        if expected_active is not None:
+            argv += ['--expected-active', expected_active]
+        try:
+            return subprocess.run(argv, cwd=str(REPO), stdin=subprocess.DEVNULL, capture_output=True,
+                                  text=True, encoding='utf-8', errors='replace')
+        except OSError as error:
+            raise AccountError(503, 'unavailable',
+                               f'the claude_restart command could not run: {type(error).__name__}: {error}') from None
+
+    def operation_record(self, operation_id):
+        """The host's kept restart_operations row for this id, projected; None when no row exists."""
+        from claude_headless.host import STATE_ROOT
+        import claude_headless.restart_record as restart_record
+        try:
+            row = restart_record.read_operations(STATE_ROOT, operation_id)
+        except Exception as error:  # noqa: BLE001 - an unreadable record is answered by name at the route
+            raise AccountError(503, 'unavailable',
+                               f'the restart_operations record could not be read: {type(error).__name__}: {error}') from None
+        return _public_operation(row) if isinstance(row, dict) else None
+
+    def operation(self, operation_id=None):
+        """One operation id, or the newest recorded operation, read from the host's own record."""
+        if operation_id is None:
+            from claude_headless.host import STATE_ROOT
+            import claude_headless.restart_record as restart_record
             try:
-                proc = self.spawn(record)
-            except Exception as error:  # noqa: BLE001 — the record must say the spawn never happened
-                record.update(phase='failed', finishedAt=self.clock(),
-                              detail=f'the restart helper could not start: {error}')
-                self._save(record)
-                return {'schemaVersion': SCHEMA_VERSION, 'backend': BACKEND,
-                        'operation': self._public_operation(record)}, 200
-            record['pid'] = getattr(proc, 'pid', None)
-            record['procStart'] = _proc_start(record['pid']) if record['pid'] else None
-            record['updatedAt'] = self.clock()
-            if record['pid']:
-                self.procs[record['id']] = proc
-            self._save(record)
-            return {'schemaVersion': SCHEMA_VERSION, 'backend': BACKEND,
-                    'operation': self._public_operation(record)}, 202
+                rows = restart_record.read_operations(STATE_ROOT, limit=1)
+            except Exception as error:  # noqa: BLE001 - an unreadable record is answered by name at the route
+                raise AccountError(503, 'unavailable',
+                                   f'the restart_operations record could not be read: {type(error).__name__}: {error}') from None
+            record = _public_operation(rows[0]) if rows else None
+        else:
+            if not isinstance(operation_id, str) or not REQUEST_ID.fullmatch(operation_id):
+                raise AccountError(400, 'schema', 'operationId must be 8-64 letters, digits, _ or -')
+            record = self.operation_record(operation_id)
+        return {'schemaVersion': SCHEMA_VERSION, 'backend': BACKEND,
+                'status': 'operation' if record else 'none', 'operation': record}
 
-    # @beacon[
-    #   id=opc-pane@AccountSwitch.cancel,
-    #   slice_labels=opc-pane,
-    #   kind=ast,
-    #   comment=Cancel one exact durable operation only while its interprocess restart gate is waiting; terminal cancelled survives reload/replay and prevents in-flight attempts from ever closing/stopping or selecting. Refuse once stopping wins; never kill based on a log.,
-    # ]
-    def cancel(self, operation_id):
-        """Cancel the queued action, not a host; a child already inspecting must still pass the gate."""
-        if not isinstance(operation_id, str) or not REQUEST_ID.fullmatch(operation_id):
-            raise AccountError(400, 'schema', 'operationId must be 8-64 letters, digits, _ or -')
-        with self.lock:
-            record = self._read_record(operation_id)
-            if record is None:
-                raise AccountError(404, 'notfound', 'no such switch operation; read the account status again')
-            current = self._public_operation(record)
-            if current['phase'] in TERMINAL:
-                return {'schemaVersion': SCHEMA_VERSION, 'backend': BACKEND, 'operation': current}
-            gate = record.get('controlPath')
-            if not gate:
-                raise AccountError(409, 'unavailable', 'this older operation has no durable cancellation gate; cancellation cannot be safely confirmed')
-            try:
-                accepted = RestartControl(gate).cancel()
-            except (OSError, ValueError):
-                raise AccountError(503, 'unavailable', 'the cancellation gate could not be read; no cancellation was confirmed') from None
-            if not accepted:
-                raise AccountError(409, 'too-late', 'stopping admission already won; cancellation is no longer available (not proof of host exit)')
-            # The gate was durably written first. Even a crash before this receipt is recovered as
-            # cancelled by _public_operation, and the worker can never cross the stopping boundary.
-            record.update(phase='cancelled', finishedAt=self.clock(), updatedAt=self.clock(),
-                          detail='switch cancelled; the account was not changed')
-            self._save(record)
-            return {'schemaVersion': SCHEMA_VERSION, 'backend': BACKEND,
-                    'operation': self._public_operation(record)}
 
-    def _manager_uuid(self, reader):
-        """Newest host-registered Manager, even when quota-halted/ended.
-
-        The role-filtered facade inventory is host-only and creation-ordered. A halted Manager
-        must not disappear merely because it currently has no native-input capability.
-        """
-        if reader is None:
-            return None
-        try:
-            rows = reader.sessions(role='Manager').get('sessions') or []
-            candidates = [row for row in rows
-                          if isinstance(row, dict) and isinstance(row.get('uuid'), str)
-                           and row.get('source', 'host') == 'host']
-        except Exception:  # noqa: BLE001 — a failed lookup must never block the switch itself
-            return None
-        return max(candidates, key=lambda row: row.get('createdAt') or 0)['uuid'] if candidates else None
-
-    def _spawn(self, record):
-        args = [sys.executable, '-X', 'utf8', str(RESTART_WRAPPER), '--_worker',
-                '--timeout', str(self.timeout), '--interval', str(self.interval),
-                '--account', record['account'], '--close-idle', '--operation-id', record['id']]
-        if record.get('controlPath'):
-            args += ['--_control', record['controlPath']]
-        if record.get('managerUuid'):
-            args += ['--resume', record['managerUuid']]
-        self.log_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-        # A cancelled child may finish printing after a new operation starts. Replace the inode,
-        # rather than truncate it, so its old stdout cannot corrupt the new operation's receipts.
-        fd, name = tempfile.mkstemp(prefix='.claude-switch-log-', dir=self.log_path.parent)
-        os.replace(name, self.log_path)
-        with os.fdopen(fd, 'wb') as log:
-            return subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
-                                    start_new_session=True, cwd=str(REPO), env=os.environ.copy())
-
-    # ---- durable record
-    def _read_record(self, operation_id=None):
-        try:
-            data = json.loads(self.state_path.read_text(encoding='utf-8'))
-        except (OSError, ValueError):
-            return None
-        record = data.get('operation') if isinstance(data, dict) else None
-        if operation_id is not None and (not isinstance(record, dict) or record.get('id') != operation_id):
-            history = data.get('operations') if isinstance(data, dict) else None
-            record = history.get(operation_id) if isinstance(history, dict) else None
-        if (not isinstance(record, dict) or record.get('schemaVersion') != SCHEMA_VERSION
-                or _label(record.get('account')) is None
-                or not isinstance(record.get('id'), str)):
-            return None
-        return record
-
-    def _save(self, record, *, select=True):
-        self.state_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-        try:
-            previous = json.loads(self.state_path.read_text(encoding='utf-8'))
-        except (OSError, ValueError):
-            previous = {}
-        if not isinstance(previous, dict):
-            previous = {}
-        operations = previous.get('operations')
-        if not isinstance(operations, dict):
-            operations = {}
-        if isinstance(previous.get('operation'), dict):
-            old = previous['operation']
-            operations[old['id']] = old
-        operations[record['id']] = record
-        current = record if select or not isinstance(previous.get('operation'), dict) else previous['operation']
-        if current.get('id') == record['id']:
-            current = record
-        body = json.dumps({'schemaVersion': SCHEMA_VERSION, 'operation': current, 'operations': operations},
-                          ensure_ascii=False, indent=1).encode('utf-8')
-        fd, temp = tempfile.mkstemp(prefix='.claude-account-switch-', dir=str(self.state_path.parent))
-        try:
-            os.fchmod(fd, 0o600)
-            with os.fdopen(os.dup(fd), 'wb') as output:
-                output.write(body)
-                output.flush()
-            os.fsync(fd)
-        finally:
-            os.close(fd)
-        os.replace(temp, self.state_path)
-
-    # ---- the phase Dan sees
-    def _exit_code(self, record):
-        if record.get('exitCode') is not None:
-            return record['exitCode']
-        proc = self.procs.get(record.get('id'))
-        return None if proc is None else proc.poll()
-
-    def _tail(self):
-        try:
-            with open(self.log_path, 'rb') as log:
-                log.seek(0, os.SEEK_END)
-                size = log.tell()
-                log.seek(max(0, size - LOG_TAIL))
-                return log.read().decode('utf-8', 'replace')
-        except OSError:
-            return ''
-
-    def _public_operation(self, record):
-        """Query-only receipt + worker/gate projection; no PID/log/exit/selector-only success."""
-        with self.lock:
-            record = dict(record)
-            if record.get('alreadyActive'):
-                return self._project(record, record['phase'], record.get('detail') or '', self.clock())
-            gate_phase = self._control_phase(record)
-            receipt = self.read_operation(record['id'])
-            if receipt is None:
-                # Initial non-admission can have no journal row. Its MACHINE envelope is
-                # still evidence, but a vanished wrapper or human prose never invents success.
-                from oc_claude_restart import restart_envelope
-                receipt = restart_envelope(self._tail(), record['id'])
-            if receipt and receipt.get('schema') == 'claude-restart/1' and receipt.get('operation_id') == record['id']:
-                from claude_headless.restart_state import public_value, commands
-                receipt = {**public_value(receipt), 'commands': commands(record['id'], receipt.get('request') or {}, public=True)}
-                phase, detail = self._receipt_phase(receipt, record)
-                if gate_phase == 'cancelled':
-                    phase, detail = 'cancelled', 'switch cancelled; the account was not changed'
-                elif gate_phase == 'stopping' and phase not in TERMINAL:
-                    phase, detail = 'switching', 'stopping admission won; host exit/service/Manager readiness not yet proved. ' + detail
-                elif gate_phase == 'waiting' and record.get('pid') and self.alive(record['pid'], record.get('procStart')):
-                    from oc_claude_restart import retryable
-                    if retryable(receipt):
-                        phase = 'waiting'
-                        detail = 'waiting to switch to ' + record['account'] + ': ' + (receipt['retry'].get('reason') or detail)
-                record.update(phase=phase, detail=detail, receipt=receipt,
-                    service=receipt.get('service'), manager=receipt.get('manager'), notice=receipt.get('notice'),
-                    recoverCommand=(receipt.get('commands') or {}).get('recover'), updatedAt=self.clock())
-                if phase in TERMINAL:
-                    record['finishedAt'] = record.get('finishedAt') or self.clock()
-                self._save(record, select=False)
-                return self._project(record, phase, detail, self.clock())
-            if gate_phase == 'cancelled':
-                record.update(phase='cancelled', detail='switch cancelled; the account was not changed',
-                              finishedAt=self.clock(), updatedAt=self.clock())
-                self._save(record, select=False)
-                return self._project(record, 'cancelled', record['detail'], self.clock())
-            exit_code = self._exit_code(record)
-            if exit_code is not None:
-                record['exitCode'] = exit_code
-            running = self.alive(record.get('pid'), record.get('procStart')) if record.get('pid') else False
-            target = record['account']
-            detail = ''
-            if running:
-                phase = 'switching' if gate_phase == 'stopping' else 'waiting'
-            elif exit_code == 3:
-                phase = 'refused'
-                detail = 'the helper reported refusal; exact effect evidence unavailable — query this operation ID'
-            elif exit_code == 2:
-                phase = 'refused'
-                detail = ('the restart command rejected the request (usage); nothing was signalled')
-            else:
-                phase = 'unknown'
-                detail = 'operation evidence is pending/unknown; query this same ID, never submit another switch to recover a reply'
-            if not detail:
-                detail = {'waiting': f'inspecting Claude owners and observation waits before switching to {target}',
-                          'switching': f'stopping admission won for {target}; host exit/service/Manager readiness not yet proved'}.get(phase, '')
-            if phase in TERMINAL:
-                record.update(phase=phase, detail=detail, finishedAt=self.clock(), updatedAt=self.clock())
-                self._save(record, select=False)
-            elif exit_code is not None:
-                record['updatedAt'] = self.clock()
-                self._save(record, select=False)
-            return self._project(record, phase, detail, self.clock())
-
-    def _read_lifecycle(self, operation_id):
-        from claude_headless.restart_state import read_receipt
-        try:
-            return read_receipt(self.state_root, operation_id, public=True)
-        except (OSError, ValueError, __import__('sqlite3').Error):
-            return None  # unknown remains reconcilable; GET never finalizes or schedules anything
-
-    @staticmethod
-    def _receipt_phase(receipt, record):
-        service, manager, notice = (receipt.get(k) or {} for k in ('service', 'manager', 'notice'))
-        account = service.get('account') or {}
-        requested, phase = receipt.get('requested_transition'), receipt.get('phase')
-        extra = f"Manager {manager.get('state', 'unknown')}; notice {notice.get('delivery_status') or notice.get('status') or 'pending'}."
-        if service.get('state') == 'ready' and receipt.get('direction') == 'restore_old':
-            return 'restored', f"Switch failed; {account.get('label', 'old')} service restored. " + extra
-        if (requested == 'succeeded' and service.get('state') == 'ready' and
-                account.get('label') == record['account']):
-            return 'active', record['account'] + ' host ready. ' + extra
-        if phase == 'recovery_required':
-            errors = receipt.get('errors') or []
-            return 'recovery_required', (errors[-1].get('message', 'Recovery required') if errors else 'Recovery required') + '. ' + extra
-        if service.get('state') == 'starting' or phase in ('starting', 'start_intended'):
-            return 'starting', 'Replacement starting; not ready yet. ' + extra
-        if requested in ('refused', 'cancelled'):
-            return requested, ('; '.join(str(e.get('message', '')) for e in receipt.get('errors') or []) or requested) + '. ' + extra
-        if receipt.get('direction') in ('restore_old', 'continue_destination') and requested != 'succeeded':
-            return 'recovering', 'Recovering this same operation; service readiness not yet proved. ' + extra
-        return ('waiting' if phase in ('waiting', 'settling') else 'switching'), extra
-
-    @staticmethod
-    def _control_phase(record):
-        try:
-            return RestartControl(record['controlPath']).phase() if record.get('controlPath') else None
-        except (OSError, ValueError):
-            return None  # missing/legacy gates never grant cancellation
-
-    def _project(self, record, phase, detail, now):
-        started = record.get('startedAt') if isinstance(record.get('startedAt'), (int, float)) else now
-        return {'id': record['id'], 'account': record['account'], 'fromAccount': record.get('fromAccount'),
-                'alreadyActive': bool(record.get('alreadyActive')), 'service': record.get('service') or {'state': 'unchecked'},
-                'manager': record.get('manager') or {'state': 'unknown'}, 'notice': record.get('notice') or {'status': 'unknown'},
-                'receipt': record.get('receipt'), 'recoverCommand': record.get('recoverCommand'),
-                'phase': phase, 'detail': detail, 'startedAt': started,
-                'canCancel': phase == 'waiting' and self._control_phase(record) == 'waiting',
-                'updatedAt': now if phase in TERMINAL else record.get('updatedAt') or now,
-                'finishedAt': record.get('finishedAt') if phase in TERMINAL else None,
-                'durationSeconds': max(0.0, now - started),
-                'retrySeconds': record.get('interval') or self.interval,
-                'timeoutSeconds': record.get('timeout') or self.timeout}
+def _public_operation(row):
+    """The host's restart_operations row as the page shows it: its own phase and recorded words, nothing derived."""
+    error = row.get('error')
+    return {'id': row.get('operation_id'), 'phase': row.get('phase'), 'kind': row.get('kind'),
+            'account': row.get('account_target'), 'oldHostDrained': row.get('old_host_drained'),
+            'createdAt': row.get('created_at'), 'updatedAt': row.get('updated_at'),
+            'error': error[:400] if isinstance(error, str) else None}

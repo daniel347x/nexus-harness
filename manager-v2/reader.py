@@ -1,1391 +1,1489 @@
-"""Sole serialized reader for Manager App v2: single RO SQLite connection + 20-conversation RAM LRU + in-memory Room programs."""
+"""Manager App v2 reads: one live request each, no store, no cache, no saved position.
+
+Every answer is computed from the core's own recorded rows (`Room`), the engine's recorded transcript
+through the one decoders (`claude_records`, `agy_records`, `opencode_records`), or the History archive's
+labelled historical copy — chosen once per request by `history_archive.select_copy` from recorded facts
+(a recorded purge row, a close request with no recorded transcript_path, or an id with no Room row that
+the archive records). A read that cannot answer from a recorded fact refuses by name (never an empty
+list, never a live-error fallback).
+
+Per-engine read positions (packet U9D-1): a turn read answers the records after the supplied position
+**and the whole current form of every item a returned record belongs to or completes**, keyed by its
+canonical `turn:<session>@<message>` subject. Claude's position is its last record `uuid`; Neon's is its
+last `step_index`; OpenCode keeps no position and every read returns the whole message list. A position the
+source no longer holds answers 409 `position_unknown`.
+"""
 from __future__ import annotations
 
+import gzip
+import hashlib
 import json
-import sqlite3
-import threading
-from collections import OrderedDict
+import re
+import sys
+import time
+from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any
 
-import db as v2db
-import marks_bridge
-from marks_bridge import compact_room_session, is_manager_session, is_program_archived_or_sealed
+_HERE = Path(__file__).resolve().parent
+_SCRIPTS = _HERE.parent / "scripts"
+_PANE = _HERE.parent / "transcription-pane"
+for _path in (str(_SCRIPTS), str(_PANE)):
+    if _path not in sys.path:
+        sys.path.insert(0, _path)
 
-DEFAULT_CACHE_MAX = 20
-_STATUS_SORT_ORDER = {"running": 0, "waiting": 1, "paused": 2, "halted": 3, "done": 4, "UNKNOWN": 5}
-_TIME_SPARK_BINS = 16
-_SEAT_CARDS_MAX = 3
-_TOKEN_SPARK_FAIL_CLOSED: dict[str, Any] = {
-    "available": False,
-    "reason": "D-63 · Ticket [ap:M89373] not served",
-    "series": [],
+import agy_records  # noqa: E402
+import claude_records  # noqa: E402
+from . import marks_bridge  # noqa: E402
+import opencode_records  # noqa: E402
+from engine.room import Room  # noqa: E402
+from .marks_bridge import MarkBridgeError  # noqa: E402
+
+PAGE_SIZE = 500
+PREVIEW_CHARS = 120
+DETAIL_BYTES = 2 * 1024 * 1024
+TIME_SPARK_BINS = 16
+NOTE_KIND_RE = re.compile(r"^[a-z][a-z0-9_]{0,31}$")
+DECISION_ID_RE = re.compile(r"^(?:D-\d+|DR-\d{8}-\d+)$")
+REPORT_STATES = frozenset(("open", "writing", "landed", "archived"))
+TOKEN_SPARK = {"available": False, "reason": "D-63 · Ticket [ap:M89373] not served", "series": []}
+HISTORY_COPY_LABEL = "historical (Docket retired at C7)"
+_TOOL_STATUS = {
+    "completed": "ok",
+    "error": "error",
+    "running": "running",
+    "pending": "running",
+    "stored": "ok",
+    "pending-or-missing": "unknown",
 }
+EMPTY_SESSION_MARKS = {"starred": False, "pinned": False, "name": None, "manager_session": None, "tags": []}
 
 
-def _default_room_caps() -> dict[str, bool]:
+# --------------------------------------------------------------------------- small shared readers
+
+
+def _room_failure(answer: Any, what: str) -> MarkBridgeError:
+    error = answer.get("error") if isinstance(answer, dict) else None
+    code = str((error or {}).get("code") or (answer.get("code") if isinstance(answer, dict) else "") or "unknown_coverage")
+    message = str((error or {}).get("message") or (answer.get("message") if isinstance(answer, dict) else "") or f"{what} failed")
+    return MarkBridgeError(404 if code == "not_found" else 503, code, message)
+
+
+def answer_items(answer: Any, what: str) -> list[dict[str, Any]]:
+    """One Room listing answer's items; an unavailable answer refuses by the core's own code."""
+    if not isinstance(answer, dict) or answer.get("ok") is not True:
+        raise _room_failure(answer, what)
+    items = answer.get("items")
+    if not isinstance(items, list):
+        raise MarkBridgeError(503, "unknown_coverage", f"{what} returned no items list")
+    return items
+
+
+def answer_data(answer: Any, what: str) -> dict[str, Any]:
+    """One Room single-answer payload; an unavailable answer refuses by the core's own code."""
+    if not isinstance(answer, dict) or answer.get("ok") is not True:
+        raise _room_failure(answer, what)
+    data = answer.get("data")
+    if not isinstance(data, dict):
+        raise MarkBridgeError(503, "unknown_coverage", f"{what} returned no data object")
+    return data
+
+
+def drain(room: Room, method: str, **kwargs: Any) -> list[dict[str, Any]]:
+    """Page one Room keyset listing to completion; a repeated cursor or a failed page refuses loudly."""
+    items: list[dict[str, Any]] = []
+    cursor: str | None = None
+    seen: set[str] = set()
+    while True:
+        answer = getattr(room, method)(**kwargs, limit=PAGE_SIZE, cursor=cursor)
+        items.extend(answer_items(answer, f"Room.{method}"))
+        if not answer.get("has_more"):
+            return items
+        cursor = answer.get("next_cursor")
+        if not isinstance(cursor, str) or not cursor or cursor in seen:
+            raise MarkBridgeError(503, "unknown_coverage", f"Room.{method} page cursor is not usable")
+        seen.add(cursor)
+
+
+def session_row(room: Room, sid: str) -> dict[str, Any] | None:
+    """One session strictly by PK, or None when the store records no row for it."""
+    answer = room.session(sid)
+    if isinstance(answer, dict) and answer.get("ok") is True:
+        return answer.get("data") if isinstance(answer.get("data"), dict) else None
+    error = answer.get("error") if isinstance(answer, dict) else None
+    if str((error or {}).get("code") or "") == "not_found":
+        return None
+    raise _room_failure(answer, "Room.session")
+
+
+def iso_ms(value: Any) -> int | None:
+    """Epoch milliseconds from an ISO-8601 transcript timestamp, or None when it is not one."""
+    if not isinstance(value, str) or not value.strip():
+        return None
+    text = value.strip()
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+    try:
+        parsed = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return int(parsed.timestamp() * 1000)
+
+
+def _ms(value: Any) -> int | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    number = float(value)
+    if number <= 0:
+        return None
+    return int(number * 1000) if number < 1e11 else int(number)
+
+
+def _json_text(value: Any) -> str:
+    if value is None:
+        return ""
+    if isinstance(value, str):
+        return value
+    try:
+        return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+    except (TypeError, ValueError):
+        return str(value)
+
+
+def _preview(value: Any, limit: int = PREVIEW_CHARS) -> str:
+    return _json_text(value)[:limit]
+
+
+def _truncate(text: str, limit: int = DETAIL_BYTES) -> tuple[str, int, bool]:
+    raw = text.encode("utf-8", errors="replace")
+    if len(raw) <= limit:
+        return text, len(raw), False
+    return raw[:limit].decode("utf-8", errors="ignore"), len(raw), True
+
+
+def _fingerprint(payload: Any) -> int:
+    """The answer's own content fingerprint, computed in the same request (a poll marker, never stored)."""
+    raw = json.dumps(payload, ensure_ascii=False, separators=(",", ":"), sort_keys=True, default=str)
+    return int.from_bytes(hashlib.sha256(raw.encode("utf-8")).digest()[:6], "big")
+
+
+def _public_tool(tool_id: Any, name: Any, status: Any, input_value: Any, input_bytes: int | None,
+                 output_value: Any, output_bytes: int | None, *, has_ref: bool) -> dict[str, Any]:
     return {
-        "card": False,
-        "program_cards": False,
-        "reports": False,
-        "owed": False,
-        "card_summary": False,
+        "id": None if tool_id is None else str(tool_id),
+        "name": str(name or "tool"),
+        "status": _TOOL_STATUS.get(str(status or ""), str(status or "unknown")),
+        "in_preview": _preview(input_value),
+        "in_bytes": int(input_bytes) if isinstance(input_bytes, int) else len(_json_text(input_value).encode("utf-8")),
+        "out_preview": _preview(output_value),
+        "out_bytes": int(output_bytes) if isinstance(output_bytes, int) else len(_json_text(output_value).encode("utf-8")),
+        "has_ref": has_ref,
     }
 
 
-def _build_seat_cards(
-    room_seats: list[dict[str, Any]],
-    sess_marks_map: dict[str, dict[str, Any]],
-) -> tuple[list[dict[str, Any]], int]:
-    """Project up to 3 compact seat cards strictly from RAM Room.sessions rows."""
-    if not room_seats:
-        return [], 0
-    ordered = sorted(
-        room_seats,
-        key=lambda rs: (
-            not bool(rs.get("turn_live")),
-            rs.get("state") not in ("open", "starting"),
-            -(int(rs.get("updated_at") or 0)),
-            str(rs.get("id") or ""),
-        ),
+def session_context(row: dict[str, Any]) -> dict[str, Any]:
+    """The session's own recorded context measurement, or its honest absence."""
+    if row.get("context_at") is None:
+        return {"state": "not recorded"}
+    return {
+        "state": "measured",
+        "occupancy_tokens": row.get("context_tokens"),
+        "window_tokens": row.get("context_window"),
+        "measured_at": row.get("context_at"),
+        "model": row.get("model") or row.get("requested_model"),
+    }
+
+
+def session_meta(row: dict[str, Any], marks: dict[str, Any] | None = None) -> dict[str, Any]:
+    """One Room session row projected for the App: recorded facts only, runtime named by its engine."""
+    sid = str(row.get("id") or "")
+    entry = marks if isinstance(marks, dict) else {}
+    name = entry.get("name") if isinstance(entry.get("name"), str) and entry["name"].strip() else None
+    label = row.get("label") if isinstance(row.get("label"), str) and row["label"].strip() else None
+    ctx = session_context(row)
+    role = row.get("role")
+    return {
+        "id": sid,
+        "runtime": row.get("engine"),
+        "native_id": row.get("engine_session_id"),
+        "program": row.get("program"),
+        "socket": row.get("socket"),
+        "parent": row.get("parent"),
+        "parent_id": row.get("parent"),
+        "role": row.get("role"),
+        "seat": row.get("seat"),
+        "seat_number": row.get("seat_number"),
+        "state": "open" if row.get("close_requested_at") is None else "closed",
+        "shows": row.get("shows"),
+        "process": row.get("process"),
+        "turn": row.get("turn"),
+        "turn_live": (row.get("turn") == "running") if isinstance(row.get("turn"), str) else None,
+        "context": ctx,
+        "model": ctx.get("model"),
+        "requested_model": row.get("requested_model"),
+        "title": label,
+        "label": label,
+        "generation": row.get("generation"),
+        "started_at": row.get("started_at"),
+        "created_at": _ms(row.get("started_at")),
+        "close_requested_at": row.get("close_requested_at"),
+        "transcript_path": row.get("transcript_path"),
+        "run_dir": row.get("run_dir"),
+        "manager_session": entry.get("manager_session"),
+        "marks": {
+            "starred": bool(entry.get("starred")),
+            "pinned": bool(entry.get("pinned")),
+            "name": name,
+            "manager_session": entry.get("manager_session"),
+            "tags": list(entry.get("tags") or []),
+        },
+        "is_manager": (role == "manager") if isinstance(role, str) and role else None,
+        "display_name": name or label or sid,
+    }
+
+
+# --------------------------------------------------------------------------- per-engine turn reads
+
+
+def _claude_tool(tool: dict[str, Any]) -> dict[str, Any]:
+    return _public_tool(
+        tool.get("tool_use_id"), tool.get("name"), tool.get("status"), tool.get("input"), None,
+        tool.get("result"), None, has_ref=bool(tool.get("tool_use_id")),
     )
-    cards: list[dict[str, Any]] = []
-    for rs in ordered[:_SEAT_CARDS_MAX]:
-        sid = str(rs.get("id") or "")
-        sm = sess_marks_map.get(sid)
-        mark_name = sm.get("name") if isinstance(sm, dict) and isinstance(sm.get("name"), str) and sm["name"].strip() else None
-        ms = rs.get("manager_session") or (sm.get("manager_session") if isinstance(sm, dict) else None)
-        last_ms = int(rs.get("updated_at") or 0) or None
-        cards.append({
-            "id": sid,
-            "name": mark_name or rs.get("title") or sid,
-            "role": rs.get("role"),
-            "kind": rs.get("kind"),
-            "runtime": rs.get("runtime") or "claude",
-            "state": rs.get("state") or "unknown",
-            "phase": rs.get("phase"),
-            "turn_live": bool(rs.get("turn_live")),
-            "manager_session": ms,
-            "since_ms": marks_bridge.epoch_ms(rs.get("created")),
-            "last_ms": last_ms,
-        })
-    return cards, len(room_seats)
 
 
-def _build_time_spark(room_seats: list[dict[str, Any]], bins: int = _TIME_SPARK_BINS) -> dict[str, Any]:
-    """Build fixed-width time spark buckets strictly from RAM Room.sessions created..ended_at/updated_at."""
-    intervals: list[tuple[int, int]] = []
-    active_count = 0
-    for rs in room_seats:
-        if rs.get("turn_live") or rs.get("state") in ("open", "starting"):
-            active_count += 1
-        start_ms = marks_bridge.epoch_ms(rs.get("created"))
-        if start_ms is None:
-            continue
-        end_ms = marks_bridge.epoch_ms(rs.get("ended_at")) or int(rs.get("updated_at") or 0) or start_ms
-        if end_ms < start_ms:
-            end_ms = start_ms
-        intervals.append((start_ms, end_ms))
-    if not intervals:
+def _claude_reading(row: dict[str, Any], position: str | None) -> tuple[list[tuple[int, dict[str, Any]]], str | None, int]:
+    """Every Claude item with its global position, the new last-record position, and the item count."""
+    try:
+        records = claude_records.read_records(row.get("transcript_path"))
+        items = claude_records.merge_answer(records)
+    except claude_records.CopyUnavailableError as error:
+        raise MarkBridgeError(404, "copy_unavailable", str(error)) from error
+    except claude_records.PositionUnknownError as error:
+        raise MarkBridgeError(409, "position_unknown", str(error)) from error
+    except claude_records.ClaudeRecordError as error:
+        raise MarkBridgeError(503, error.code, str(error)) from error
+    position_out = None
+    for record in reversed(records):
+        uuid = record.get("uuid")
+        if isinstance(uuid, str) and uuid:
+            position_out = uuid
+            break
+    selected: list[int] = list(range(len(items)))
+    if position is not None:
+        anchor = next((i for i, record in enumerate(records) if record.get("uuid") == position), None)
+        if anchor is None:
+            raise MarkBridgeError(409, "position_unknown", f"record {position!r} is not in this transcript")
+        after = {record.get("uuid") for record in records[anchor + 1:] if isinstance(record.get("uuid"), str)}
+        selected = [
+            index for index, item in enumerate(items)
+            if any(uuid in after for uuid in item.get("record_uuids") or ())
+        ]
+    total = sum(1 for item in items if item.get("kind") != "orphan_tool_result")
+    return [(index, items[index]) for index in selected], position_out, total
+
+
+def _claude_turn(row: dict[str, Any], item: dict[str, Any], seq: int) -> dict[str, Any] | None:
+    sid = str(row.get("id") or "")
+    kind = item.get("kind")
+    if kind == "assistant":
+        text = "\n\n".join(block.get("text") or "" for block in item.get("text_blocks") or ()).strip("\n")
+        thinking = "\n\n".join(block.get("thinking") or "" for block in item.get("thinking_blocks") or ()).strip("\n")
+        usage = item.get("usage") if isinstance(item.get("usage"), dict) else {}
+        native = item.get("message_id") or item.get("id")
         return {
-            "available": False,
-            "reason": "no Room.sessions window",
-            "start_ms": None,
-            "end_ms": None,
-            "duration_ms": 0,
-            "seat_count": 0,
-            "active_count": active_count,
-            "buckets": [],
+            "seq": seq,
+            "native_turn_id": native,
+            "subject": marks_bridge.turn_subject(sid, "claude", row.get("engine_session_id"), native),
+            "role": "assistant",
+            "ts": iso_ms(item.get("timestamp")) or 0,
+            "text": text,
+            "thinking": thinking or None,
+            "tools": [_claude_tool(tool) for tool in item.get("tool_calls") or ()],
+            "model": item.get("model"),
+            "input_tokens": usage.get("input_tokens"),
+            "output_tokens": usage.get("output_tokens"),
+            "cache_read_tokens": usage.get("cache_read_input_tokens"),
+            "partial": False,
         }
-    w_start = min(s for s, _ in intervals)
-    w_end = max(e for _, e in intervals)
-    span = max(1, w_end - w_start)
-    buckets = [0] * bins
-    for i in range(bins):
-        b_lo = w_start + (span * i) / bins
-        b_hi = w_start + (span * (i + 1)) / bins
-        is_last = i == bins - 1
-        cnt = 0
-        for s_ms, e_ms in intervals:
-            if is_last:
-                if s_ms <= b_hi and e_ms >= b_lo:
-                    cnt += 1
-            else:
-                if s_ms < b_hi and e_ms >= b_lo:
-                    cnt += 1
-        buckets[i] = cnt
-    return {
-        "available": True,
-        "start_ms": w_start,
-        "end_ms": w_end,
-        "duration_ms": max(0, w_end - w_start),
-        "seat_count": len(intervals),
-        "active_count": active_count,
-        "buckets": buckets,
-    }
-
-
-def _row_to_turn(
-    row: sqlite3.Row,
-    *,
-    session_id: str = "",
-    runtime: str = "",
-    native_id: str | None = None,
-) -> dict[str, Any]:
-    tools = json.loads(row["tools_json"]) if row["tools_json"] else []
-    # Strip native lookup refs from list payloads? No: keep compact ref only server-side, send clean UI fields.
-    public_tools = [
-        {
-            "id": t.get("id"),
-            "name": t.get("name"),
-            "status": t.get("status", "unknown"),
-            "in_preview": t.get("in_preview", ""),
-            "in_bytes": int(t.get("in_bytes") or 0),
-            "out_preview": t.get("out_preview", ""),
-            "out_bytes": int(t.get("out_bytes") or 0),
-            "has_ref": bool(t.get("ref")),
+    if kind in ("user", "synthetic"):
+        queued = bool(item.get("queued"))
+        native = (item.get("source_uuid") if queued else None) or item.get("id")
+        entry = {
+            "seq": seq,
+            "native_turn_id": native,
+            "subject": marks_bridge.turn_subject(sid, "claude", row.get("engine_session_id"), native),
+            "role": "user",
+            "ts": iso_ms(item.get("timestamp")) or 0,
+            "text": str(item.get("text") or ""),
+            "thinking": None,
+            "tools": [],
+            "model": None,
+            "input_tokens": None,
+            "output_tokens": None,
+            "cache_read_tokens": None,
+            "partial": False,
         }
-        for t in tools
-    ]
-    native_turn_id = row["native_turn_id"]
-    subject = marks_bridge.turn_subject(session_id, runtime, native_id, native_turn_id) if session_id else None
-    return {
-        "seq": int(row["seq"]),
-        "native_turn_id": native_turn_id,
-        "subject": subject,
-        "role": row["role"],
-        "ts": int(row["ts"]),
-        "text": row["text"] or "",
-        "thinking": v2db.decode_thinking(row["thinking"], row["thinking_z"]),
-        "tools": public_tools,
-        "_raw_tools": tools,
-        "model": row["model"],
-        "input_tokens": row["input_tokens"],
-        "output_tokens": row["output_tokens"],
-        "cache_read_tokens": row["cache_read_tokens"],
-    }
-
-
-# @beacon[
-#   id=opc-v2@_public_turn,
-#   slice_labels=opc-v2,opc-v2-reader,opc-v2-conversation,opc-v2-rounds,
-#   kind=ast,
-#   comment=Serializes turns with the core wire-key codec and their own session/title/copy projection. Archive is true only for Room archive, false only for Room live or a native v2-store row, and otherwise unknown; never a lifecycle or shell-state inference.,
-# ]
-def _public_turn(
-    turn: dict[str, Any], *, session: dict[str, Any] | None = None, copy_kind: str | None = None
-) -> dict[str, Any]:
-    """Expose the core wire key and the clicked conversation's existing metadata, when supplied."""
-    subject = turn.get("subject")
-    return {
-        **{k: v for k, v in turn.items() if k != "_raw_tools"},
-        "item_key": marks_bridge.addresses.to_wire(subject) if subject else None,
-        **({"reply_source": {
-            "session_id": session["id"],
-            "title": session["display_name"],
-            "archived": True if copy_kind == "archive" else False if copy_kind == "live" else None,
-        }} if session is not None else {}),
-    }
-
-
-# @beacon[
-#   id=opc-v2@V2Reader,
-#   slice_labels=opc-v2,opc-v2-reader,
-#   kind=ast,
-#   comment=Sole serialized reader over v2.sqlite3 (one mode=ro connection guarded by one lock), bounded 20-conversation RAM LRU with generation-guarded invalidation, commit-before-notify convergence (meta_only never absorbs sessions.rev changes and dirty turn reloads monotonically advance published rev with exact min_dirty_seq _rev_changes), reset_epoch convergence, Room.turns fallback (zero raw archive.sqlite3 SQL), and in-memory Room programs/managers/context/marks/turn-items snapshot (with get_programs merging Room and v2.sqlite3:sessions LIMIT 300) refreshed via updater notify() or immediate mark writeback with zero reader polling threads. The revision history, its floor and the per-session reset counts are process-local RAM that a restart starts empty; every published reset_epoch is process_generation (taken by build_server in the cursors row server:generation) times 2^32 plus the resets notified in this process, so no value repeats across server starts; a published rev is max(SQL rev, previous published + 1) and can pass sessions.rev; a clean cached entry is returned with no SQL read until notify() marks it dirty or it leaves the LRU; a dirty reload joins rows from dirty_from onto the cached prefix; get_turns resends from seq 0 on an epoch change, a shorter cached tail or a client rev outside floor..published rev, and otherwise from the recorded dirty_from; it samples the epoch before it obtains the entry, so a response's marker is never newer than its turns. A missing session row is observed, then request_ingest is awaited up to 3 s without holding that observation (False or a timeout serves Room.turns); _last_rev is bounded, and a prune eviction drops the entry, _last_rev and the dirty history but keeps the reset epoch, after which the next load publishes sessions.rev. A load copies the cached turns and both generations under the cache lock, releases it for SQL and writes back unless a prune eviction moved the eviction generation; a capacity eviction drops only the entry, so a load in flight when a notice lands still reads that notice's dirty record at its writeback and installs its entry dirty from seq 0 when a reset landed: no cached entry keeps a row from before a counted reset.,
-# ]
-class V2Reader:
-    def __init__(
-        self,
-        db_path: Path | str = v2db.DEFAULT_DB_PATH,
-        *,
-        cache_max: int = DEFAULT_CACHE_MAX,
-        engine_db_path: Path | str | None | Any = marks_bridge.USE_DEFAULT_ENGINE_DB,
-        process_generation: int = 0,
-    ) -> None:
-        self.db_path = Path(db_path)
-        self.cache_max = max(1, int(cache_max))
-        self._engine_db_arg = engine_db_path
-        self._epoch_base = int(process_generation) << 32
-
-        self._db_lock = threading.Lock()
-        self._conn: sqlite3.Connection | None = None
-
-        self._cache_lock = threading.Lock()
-        self._cond = threading.Condition(self._cache_lock)
-        self._lru: OrderedDict[str, dict[str, Any]] = OrderedDict()
-        self._notify_gen: dict[str, int] = {}
-        self._evict_gen: dict[str, int] = {}
-        self._dirty_history: dict[str, list[tuple[int, int]]] = {}
-        self._rev_changes: dict[str, list[tuple[int, int]]] = {}
-        self._rev_changes_floor: dict[str, int] = {}
-        self._last_rev: OrderedDict[str, tuple[int, int]] = OrderedDict()
-        self._reset_epoch: dict[str, int] = {}
-
-        # In-memory Room programs, recent Managers & global marks/turn-items snapshots (Room owns all; never stored in v2.sqlite3).
-        self._programs_list: list[dict[str, Any]] = []
-        self._room_sessions: dict[str, dict[str, Any]] = {}
-        self._room_probed: set[str] = set()
-        self._recent_managers: list[dict[str, Any]] = []
-        self._managers_loaded: bool = False
-        self._marks_snapshot: dict[str, Any] = {
-            "available": False,
-            "tag_defs": [],
-            "round_reads_since": None,
-            "programs": {},
-            "sessions": {},
-        }
-        self._turn_items_snapshot: dict[str, Any] = {
-            "available": False,
-            "tag_defs": [],
-            "round_reads_since": None,
-            "items": {},
-        }
-        self._programs_rev: int = 0
-        self._rounds_rev: int = 0
-        self._room_caps: dict[str, bool] = _default_room_caps()
-        self._room_caps_loaded: bool = False
-        self._programs_payload_cache: dict[str, Any] | None = None
-
-    def close(self) -> None:
-        with self._db_lock:
-            if self._conn is not None:
-                try:
-                    self._conn.close()
-                except sqlite3.Error:
-                    pass
-                self._conn = None
-
-    def _ro_conn(self) -> sqlite3.Connection:
-        if self._conn is None:
-            self._conn = v2db.open_ro(self.db_path)
-        return self._conn
-
-    def cached_session_ids(self) -> set[str]:
-        """Return session IDs currently held in V2Reader's RAM LRU (used by updater's Claude watchlist)."""
-        with self._cache_lock:
-            return set(self._lru.keys())
-
-    def room_capabilities(self) -> dict[str, bool] | None:
-        """Return the updater-probed Room capabilities dict once loaded, else None (auto-probe on demand)."""
-        with self._cache_lock:
-            return dict(self._room_caps) if self._room_caps_loaded else None
-
-    def notify(
-        self,
-        changed_seqs: dict[str, int] | set[str],
-        *,
-        programs_snapshot: list[dict[str, Any]] | None = None,
-        room_sessions: dict[str, dict[str, Any]] | None = None,
-        marks_snapshot: dict[str, Any] | None = None,
-        recent_managers: list[dict[str, Any]] | None = None,
-        turn_items_snapshot: dict[str, Any] | None = None,
-        room_caps: dict[str, bool] | None = None,
-        reset_sids: set[str] | list[str] | None = None,
-        evicted_sids: set[str] | list[str] | None = None,
-        meta_changed_sids: set[str] | list[str] | None = None,
-    ) -> None:
-        """Called by V2Updater after a commit to mark cached conversations dirty, handle resets/evictions, and refresh RAM snapshots."""
-        seq_map = changed_seqs if isinstance(changed_seqs, dict) else {sid: 0 for sid in changed_seqs}
-        reset_set = set(reset_sids or ())
-        evict_set = set(evicted_sids or ())
-        meta_set = set(meta_changed_sids or ())
-        with self._cond:
-            for sid in evict_set:
-                self._lru.pop(sid, None)
-                self._room_probed.discard(sid)
-                self._dirty_history.pop(sid, None)
-                self._rev_changes.pop(sid, None)
-                self._rev_changes_floor.pop(sid, None)
-                self._last_rev.pop(sid, None)
-                self._notify_gen[sid] = self._notify_gen.get(sid, 0) + 1
-                self._evict_gen[sid] = self._evict_gen.get(sid, 0) + 1
-            for sid in reset_set:
-                self._reset_epoch[sid] = self._reset_epoch.get(sid, 0) + 1
-                self._rev_changes.pop(sid, None)
-                self._rev_changes_floor.pop(sid, None)
-            for sid, min_seq in seq_map.items():
-                eff_min = 0 if sid in reset_set else int(min_seq)
-                gen = self._notify_gen.get(sid, 0) + 1
-                self._notify_gen[sid] = gen
-                hist = self._dirty_history.setdefault(sid, [])
-                hist.append((gen, eff_min))
-                if len(hist) > 64:
-                    collapsed = min(sq for _, sq in hist[:-32])
-                    self._dirty_history[sid] = [(hist[-33][0], collapsed), *hist[-32:]]
-                entry = self._lru.get(sid)
-                if entry is not None:
-                    prev_dirty = entry.get("dirty_from_seq")
-                    entry["dirty"] = True
-                    entry["dirty_from_seq"] = 0 if sid in reset_set else (eff_min if prev_dirty is None else min(prev_dirty, eff_min))
-            for sid in meta_set:
-                if sid in seq_map or sid in evict_set:
-                    continue
-                self._notify_gen[sid] = self._notify_gen.get(sid, 0) + 1
-                entry = self._lru.get(sid)
-                if entry is not None:
-                    entry["meta_dirty"] = True
-            if programs_snapshot is not None:
-                self._programs_list = programs_snapshot
-            if room_sessions is not None:
-                # Preserve on-demand enriched Room metadata for currently cached older LRU sessions not in snapshot.
-                kept = {k: v for k, v in self._room_sessions.items() if k in self._lru and k not in room_sessions and k not in evict_set}
-                self._room_sessions = {**kept, **room_sessions}
-                self._room_probed.clear()
-            if recent_managers is not None:
-                self._recent_managers = list(recent_managers)
-                self._managers_loaded = True
-            if marks_snapshot is not None:
-                self._marks_snapshot = marks_snapshot
-            if turn_items_snapshot is not None:
-                self._turn_items_snapshot = turn_items_snapshot
-                self._rounds_rev += 1
-            if room_caps is not None:
-                merged_caps = _default_room_caps()
-                for k in merged_caps:
-                    if k in room_caps:
-                        merged_caps[k] = bool(room_caps[k])
-                self._room_caps = merged_caps
-                self._room_caps_loaded = True
-            if (
-                programs_snapshot is not None
-                or room_sessions is not None
-                or marks_snapshot is not None
-                or recent_managers is not None
-                or room_caps is not None
-                or seq_map
-                or meta_set
-                or reset_set
-                or evict_set
-            ):
-                self._programs_rev += 1
-                self._programs_payload_cache = None
-                if seq_map or marks_snapshot is not None or reset_set or evict_set:
-                    self._rounds_rev += 1
-            self._cond.notify_all()
-
-    def set_marks_snapshot(self, marks_snapshot: dict[str, Any]) -> None:
-        """Immediately update in-memory global marks snapshot after a V2 MarkStore write."""
-        with self._cond:
-            self._marks_snapshot = marks_snapshot
-            self._programs_rev += 1
-            self._rounds_rev += 1
-            self._programs_payload_cache = None
-            self._cond.notify_all()
-
-    def set_turn_items_snapshot(self, turn_items_snapshot: dict[str, Any]) -> None:
-        """Immediately update in-memory Room turn stars/notes/tags snapshot after a V2 MarkStore write."""
-        with self._cond:
-            self._turn_items_snapshot = turn_items_snapshot
-            self._rounds_rev += 1
-            self._cond.notify_all()
-
-    def cache_stats(self) -> dict[str, Any]:
-        with self._cache_lock:
-            return {
-                "cache_sessions": len(self._lru),
-                "cache_max": self.cache_max,
-                "programs_count": len(self._programs_list),
-                "room_sessions_count": len(self._room_sessions),
-                "programs_rev": self._programs_rev,
-            }
-
-    def db_counts(self) -> dict[str, int]:
-        if not self.db_path.is_file():
-            return {"session_count": 0, "turn_count": 0, "db_bytes": 0}
-        with self._db_lock:
-            con = self._ro_conn()
-            s_cnt = int(con.execute("SELECT COUNT(*) FROM sessions").fetchone()[0])
-            t_cnt = int(con.execute("SELECT COUNT(*) FROM turns").fetchone()[0])
-        size = self.db_path.stat().st_size if self.db_path.is_file() else 0
-        wal = Path(str(self.db_path) + "-wal")
-        if wal.is_file():
-            size += wal.stat().st_size
-        return {"session_count": s_cnt, "turn_count": t_cnt, "db_bytes": size}
-
-    # @beacon[
-    #   id=opc-v2@V2Reader.get_programs,
-    #   slice_labels=opc-v2,opc-v2-reader,opc-v2-programs,opc-programs,
-    #   kind=ast,
-    #   comment=Build the cached /api/v2/programs payload by merging the in-memory Room programs/sessions snapshot with up to 300 recent rows from v2.sqlite3:sessions (ORDER BY updated_at DESC LIMIT 300), attaching marks snapshot, tag definitions and _room_caps.,
-    # ]
-    def get_programs(self) -> dict[str, Any]:
-        """Return programs list + per-program sessions + recent/freestanding sessions + marks directly from RAM snapshot."""
-        with self._cache_lock:
-            if self._programs_payload_cache is not None:
-                return self._programs_payload_cache
-            programs_copy = [dict(p) for p in self._programs_list]
-            room_sess_copy = {k: dict(v) for k, v in self._room_sessions.items()}
-            marks_snap = dict(self._marks_snapshot)
-            caps_copy = dict(self._room_caps)
-            rev = self._programs_rev
-
-        if not caps_copy.get("card_summary") and any("card_summary" in p for p in programs_copy):
-            caps_copy["card_summary"] = True
-
-        room_by_program: dict[str, list[dict[str, Any]]] = {}
-        for rs in room_sess_copy.values():
-            rprog = rs.get("program")
-            if rprog:
-                room_by_program.setdefault(str(rprog), []).append(rs)
-
-        prog_marks_map: dict[str, dict[str, Any]] = marks_snap.get("programs") or {}
-        sess_marks_map: dict[str, dict[str, Any]] = marks_snap.get("sessions") or {}
-        tag_defs = list(marks_snap.get("tag_defs") or [])
-        round_reads_since = marks_snap.get("round_reads_since")
-
-        # Merge recent sessions known in v2.sqlite3 so standalone/unmanaged sessions also appear.
-        db_sessions: list[dict[str, Any]] = []
-        if self.db_path.is_file():
-            with self._db_lock:
-                con = self._ro_conn()
-                rows = con.execute(
-                    "SELECT id, runtime, program, role, kind, socket, parent_id, title, state, model, "
-                    "created_at, updated_at, turn_count, rev FROM sessions ORDER BY updated_at DESC LIMIT 300"
-                ).fetchall()
-                db_sessions = [dict(r) for r in rows]
-
-        merged_sessions: dict[str, dict[str, Any]] = {}
-        for sid, rs in room_sess_copy.items():
-            merged_sessions[sid] = {
-                "id": sid,
-                "runtime": rs.get("runtime", "claude"),
-                "program": rs.get("program"),
-                "role": rs.get("role"),
-                "kind": rs.get("kind"),
-                "socket": rs.get("socket"),
-                "parent_id": rs.get("parent"),
-                "title": rs.get("title") or sid,
-                "state": rs.get("state") or "unknown",
-                "model": None,
-                "updated_at": int(rs.get("updated_at") or 0),
-                "turn_count": 0,
-                "turn_live": bool(rs.get("turn_live")),
-                "in_v2": False,
-            }
-        for ds in db_sessions:
-            sid = ds["id"]
-            if sid in merged_sessions:
-                m = merged_sessions[sid]
-                m["turn_count"] = int(ds.get("turn_count") or 0)
-                m["model"] = ds.get("model") or m.get("model")
-                m["updated_at"] = max(int(m["updated_at"] or 0), int(ds.get("updated_at") or 0))
-                if not m.get("title") or m["title"] == sid:
-                    m["title"] = ds.get("title") or sid
-                if not m.get("program"):
-                    m["program"] = ds.get("program")
-                if not m.get("role"):
-                    m["role"] = ds.get("role")
-                if not m.get("state") or m["state"] == "unknown":
-                    m["state"] = ds.get("state") or m["state"]
-                m["in_v2"] = True
-            else:
-                merged_sessions[sid] = {
-                    "id": sid,
-                    "runtime": ds.get("runtime", "claude"),
-                    "program": ds.get("program"),
-                    "role": ds.get("role"),
-                    "kind": ds.get("kind"),
-                    "socket": ds.get("socket"),
-                    "parent_id": ds.get("parent_id"),
-                    "title": ds.get("title") or sid,
-                    "state": ds.get("state") or "unknown",
-                    "model": ds.get("model"),
-                    "updated_at": int(ds.get("updated_at") or 0),
-                    "turn_count": int(ds.get("turn_count") or 0),
-                    "turn_live": False,
-                    "in_v2": True,
-                }
-
-        by_program: dict[str, list[dict[str, Any]]] = {}
-        freestanding: list[dict[str, Any]] = []
-        for sess in merged_sessions.values():
-            sm = sess_marks_map.get(sess["id"])
-            sess["marks"] = (
-                {
-                    "starred": bool(sm.get("starred")),
-                    "pinned": bool(sm.get("pinned")),
-                    "name": sm.get("name"),
-                    "manager_session": sm.get("manager_session"),
-                    "tags": list(sm.get("tags") or []),
-                }
-                if isinstance(sm, dict)
-                else {"starred": False, "pinned": False, "name": None, "manager_session": None, "tags": []}
-            )
-            sess["display_name"] = sess["marks"]["name"] or sess.get("title") or sess["id"]
-            prog = sess.get("program")
-            if prog:
-                by_program.setdefault(prog, []).append(sess)
-            else:
-                freestanding.append(sess)
-
-        for slist in by_program.values():
-            slist.sort(key=lambda x: (x.get("state") != "open", -(x.get("updated_at") or 0), x["id"]))
-        freestanding.sort(key=lambda x: (x.get("state") != "open", -(x.get("updated_at") or 0), x["id"]))
-
-        prog_map: dict[str, dict[str, Any]] = {}
-        for p in programs_copy:
-            h = p.get("handle")
-            if not h or is_program_archived_or_sealed(p):
-                continue
-            slist = by_program.get(h, [])
-            max_upd = max([int(p.get("updated_at") or 0)] + [int(s.get("updated_at") or 0) for s in slist])
-            active_sessions = list(p.get("active_sessions") or [])
-            # Pass Room's canonical status and turn_live through directly (no V2 status derivation).
-            p["status"] = p.get("status") or "UNKNOWN"
-            p["turn_live"] = bool(p.get("turn_live"))
-            p["active_sessions"] = active_sessions
-            p["quiet_since"] = p.get("quiet_since")
-            p["sessions"] = slist
-            p["updated_at"] = max_upd
-            p["open_count"] = int(p.get("open_count") if p.get("open_count") is not None else len(active_sessions))
-            p["session_count"] = max(int(p.get("session_count") or 0), len(slist))
-            pm = prog_marks_map.get(h)
-            room_seats = room_by_program.get(h, [])
-            seat_cards, seat_count = _build_seat_cards(room_seats, sess_marks_map)
-            time_spark = _build_time_spark(room_seats)
-            p["seat_cards"] = seat_cards
-            p["seat_count"] = seat_count
-            p["time_spark"] = time_spark
-            p["token_spark"] = dict(_TOKEN_SPARK_FAIL_CLOSED)
-            p["marks"] = (
-                {
-                    "starred": bool(pm.get("starred")),
-                    "keep": bool(pm.get("keep")),
-                    "pinned": bool(pm.get("pinned")),
-                    "bookmarked": bool(pm.get("bookmarked")),
-                    "tags": list(pm.get("tags") or []),
-                }
-                if isinstance(pm, dict)
-                else {"starred": False, "keep": False, "pinned": False, "bookmarked": False, "tags": []}
-            )
-            prog_map[h] = p
-
-        programs_out = sorted(
-            prog_map.values(),
-            key=lambda p: (
-                not bool(p.get("turn_live")),
-                _STATUS_SORT_ORDER.get(str(p.get("status") or "UNKNOWN"), 5),
-                -(int(p.get("updated_at") or 0)),
-                str(p.get("handle") or ""),
-            ),
-        )
-        seat_cards_by_prog = {str(p["handle"]): p["seat_cards"] for p in programs_out}
-        time_spark_by_prog = {str(p["handle"]): p["time_spark"] for p in programs_out}
-        any_time_spark = any(bool(ts.get("available")) for ts in time_spark_by_prog.values())
-        time_spark_summary: dict[str, Any] = {
-            "available": any_time_spark,
-            "bins": _TIME_SPARK_BINS,
-            "by_program": time_spark_by_prog,
-        }
-        if not any_time_spark:
-            time_spark_summary["reason"] = "no Room.sessions window"
-        payload = {
-            "ok": True,
-            "rev": rev,
-            "programs": programs_out,
-            "recent": freestanding[:150],
-            "tag_defs": tag_defs,
-            "round_reads_since": round_reads_since,
-            "capabilities": caps_copy,
-            "reports_available": bool(caps_copy.get("reports")),
-            "card_summary_available": bool(caps_copy.get("card_summary")),
-            "seat_cards": seat_cards_by_prog,
-            "time_spark": time_spark_summary,
-            "token_spark": dict(_TOKEN_SPARK_FAIL_CLOSED),
-        }
-        with self._cache_lock:
-            if self._programs_rev == rev:
-                self._programs_payload_cache = payload
-        return payload
-
-    def _load_or_refresh_entry(
-        self,
-        sid: str,
-        *,
-        on_demand_ingest: Callable[[str], bool] | None = None,
-    ) -> dict[str, Any] | None:
-        with self._cache_lock:
-            cached = self._lru.get(sid)
-            start_gen = self._notify_gen.get(sid, 0)
-            start_evict = self._evict_gen.get(sid, 0)
-            if cached is not None:
-                self._lru.move_to_end(sid)
-                if not cached.get("dirty") and not cached.get("meta_dirty"):
-                    return cached
-                meta_only = (not cached.get("dirty")) and bool(cached.get("meta_dirty"))
-                dirty_from = int(cached.get("dirty_from_seq") or 0) if not meta_only else -1
-                existing_turns = list(cached["turns"])
-                prev_rev: int | None = int(cached["rev"])
-                raw_db_rev = cached.get("db_rev")
-                prev_db_rev: int | None = int(raw_db_rev) if raw_db_rev is not None else prev_rev
-            else:
-                meta_only = False
-                dirty_from = 0
-                existing_turns = []
-                prev_rev = None
-                prev_db_rev = None
-
-        # Single serialized DB read (outside _cache_lock; guarded by start_gen/start_evict on writeback).
-        meta_row = None
-        new_turn_rows: list[sqlite3.Row] = []
-        if self.db_path.is_file():
-            with self._db_lock:
-                con = self._ro_conn()
-                meta_row = con.execute("SELECT * FROM sessions WHERE id = ?", (sid,)).fetchone()
-                if meta_row is not None:
-                    # C13/C15: meta_only must never absorb a sessions.rev bump without reloading turns.
-                    if meta_only and prev_db_rev is not None and int(meta_row["rev"]) != prev_db_rev:
-                        meta_only = False
-                        dirty_from = 0
-                    if not meta_only:
-                        new_turn_rows = con.execute(
-                            "SELECT seq, native_turn_id, role, ts, text, thinking, thinking_z, tools_json, "
-                            "model, input_tokens, output_tokens, cache_read_tokens "
-                            "FROM turns WHERE session_id = ? AND seq >= ? ORDER BY seq ASC",
-                            (sid, dirty_from),
-                        ).fetchall()
-
-        if meta_row is None and on_demand_ingest is not None:
-            if on_demand_ingest(sid):
-                with self._db_lock:
-                    con = self._ro_conn()
-                    meta_row = con.execute("SELECT * FROM sessions WHERE id = ?", (sid,)).fetchone()
-                    if meta_row is not None:
-                        meta_only = False
-                        dirty_from = 0
-                        existing_turns = []
-                        new_turn_rows = con.execute(
-                            "SELECT seq, native_turn_id, role, ts, text, thinking, thinking_z, tools_json, "
-                            "model, input_tokens, output_tokens, cache_read_tokens "
-                            "FROM turns WHERE session_id = ? ORDER BY seq ASC",
-                            (sid,),
-                        ).fetchall()
-
-        if meta_row is None:
-            # Centralized Room.turns fallback when session is not in live v2.sqlite3 (zero raw archive.sqlite3 SQL).
-            return self._read_room_turns_fallback(sid)
-
-        meta = dict(meta_row)
-        # Overlay freshest Room metadata from RAM if available.
-        with self._cache_lock:
-            rm = self._room_sessions.get(sid)
-            if rm:
-                for key in ("program", "role", "kind", "socket", "state", "title", "manager_session"):
-                    if rm.get(key) and not meta.get(key):
-                        meta[key] = rm[key]
-                if rm.get("state"):
-                    meta["state"] = rm["state"]
-
-        # Merge incrementally fetched turns onto existing RAM turn list.
-        rt = str(meta.get("runtime") or "")
-        nat_id = meta.get("native_id")
-        if meta_only:
-            merged_turns = existing_turns
-        elif dirty_from == 0 or not existing_turns:
-            merged_turns = [_row_to_turn(r, session_id=sid, runtime=rt, native_id=nat_id) for r in new_turn_rows]
-        else:
-            prefix = [t for t in existing_turns if t["seq"] < dirty_from]
-            merged_turns = prefix + [_row_to_turn(r, session_id=sid, runtime=rt, native_id=nat_id) for r in new_turn_rows]
-
-        db_rev = int(meta["rev"])
-        entry: dict[str, Any] = {
-            "meta": meta,
-            "rev": db_rev,
-            "db_rev": db_rev,
-            "_gen": start_gen,
-            "turns": merged_turns,
-            "dirty": False,
-            "dirty_from_seq": None,
-            "meta_dirty": False,
-            "source": "v2",
-        }
-        with self._cache_lock:
-            if self._evict_gen.get(sid, 0) != start_evict:
-                return None
-            cur_cached = self._lru.get(sid)
-            if cur_cached is not None and not cur_cached.get("dirty") and not cur_cached.get("meta_dirty"):
-                cur_cached_db_rev = int(cur_cached["db_rev"]) if cur_cached.get("db_rev") is not None else int(cur_cached["rev"])
-                if cur_cached.get("_gen", -1) >= start_gen and cur_cached_db_rev >= db_rev:
-                    self._lru.move_to_end(sid)
-                    return cur_cached
-
-            if prev_rev is None:
-                prev_pub = self._last_rev.get(sid)
-                if prev_pub is not None:
-                    last_pub_rev, last_db_rev = prev_pub
-                    if db_rev != last_db_rev:
-                        new_rev = max(db_rev, last_pub_rev + 1)
-                        self._rev_changes_floor.setdefault(sid, last_pub_rev)
-                        changes = self._rev_changes.setdefault(sid, [])
-                        changes.append((new_rev, 0))
-                        if len(changes) > 64:
-                            drop = changes[:-48]
-                            self._rev_changes_floor[sid] = drop[-1][0]
-                            self._rev_changes[sid] = changes[-48:]
-                    else:
-                        new_rev = last_pub_rev
-                        self._rev_changes_floor.setdefault(sid, new_rev)
-                else:
-                    new_rev = db_rev
-                    self._rev_changes_floor.setdefault(sid, new_rev)
-            elif meta_only:
-                base_rev = max(prev_rev, int(cur_cached["rev"])) if cur_cached is not None else prev_rev
-                new_rev = base_rev
-            else:
-                # C13/C15: any dirty turn reload advances published rev monotonically and records exact dirty_from,
-                # so a commit-before-notify partial reload (e.g. dirty_from=18 missing seq=5) never strands clients
-                # behind prev_rev == db_rev -> changed: False once notify({sid: 5}) arrives.
-                base_rev = max(prev_rev, int(cur_cached["rev"])) if cur_cached is not None else prev_rev
-                new_rev = max(db_rev, base_rev + 1)
-                if sid not in self._rev_changes_floor:
-                    self._rev_changes_floor[sid] = base_rev
-                changes = self._rev_changes.setdefault(sid, [])
-                changes.append((new_rev, max(0, dirty_from)))
-                if len(changes) > 64:
-                    drop = changes[:-48]
-                    self._rev_changes_floor[sid] = drop[-1][0]
-                    self._rev_changes[sid] = changes[-48:]
-
-            entry["rev"] = new_rev
-            self._last_rev[sid] = (new_rev, db_rev)
-            self._last_rev.move_to_end(sid)
-            max_last_rev = max(256, self.cache_max * 16)
-            while len(self._last_rev) > max_last_rev:
-                self._last_rev.popitem(last=False)
-
-            cur_gen = self._notify_gen.get(sid, 0)
-            if cur_gen != start_gen:
-                pending_seqs = [sq for g, sq in self._dirty_history.get(sid, ()) if g > start_gen]
-                if pending_seqs:
-                    entry["dirty"] = True
-                    entry["dirty_from_seq"] = min(pending_seqs)
-                else:
-                    entry["meta_dirty"] = True
-            self._lru[sid] = entry
-            self._lru.move_to_end(sid)
-            while len(self._lru) > self.cache_max:
-                self._lru.popitem(last=False)
+        if queued:
+            entry.update({"queued": True, "delivery_id": item.get("delivery_id"),
+                          "origin": item.get("origin"), "sender": "not recorded"})
         return entry
+    # A tool result that matched no call is that call's record; it is never a message of its own.
+    return None
 
-    def _read_room_turns_fallback(self, sid: str) -> dict[str, Any] | None:
-        return marks_bridge.read_room_turns(self._engine_db_arg, sid)
 
-    def _session_context(self, sid: str) -> dict[str, Any] | None:
-        with self._cache_lock:
-            rm = self._room_sessions.get(sid)
-            ctx = rm.get("context") if isinstance(rm, dict) else None
-            return dict(ctx) if isinstance(ctx, dict) else None
+def _neon_tool(body: dict[str, Any]) -> dict[str, Any]:
+    call = body.get("call") if isinstance(body.get("call"), dict) else {}
+    preview = body.get("preview")
+    return _public_tool(
+        call.get("id"), call.get("name"), call.get("status"), call.get("previewData"), call.get("inputBytes"),
+        preview if preview is not None else body.get("output"), call.get("outputBytes"),
+        has_ref=isinstance(call.get("id"), str),
+    )
 
-    def _session_marks(self, sid: str) -> dict[str, Any]:
-        with self._cache_lock:
-            sm = (self._marks_snapshot.get("sessions") or {}).get(sid)
-            return (
-                {
-                    "starred": bool(sm.get("starred")),
-                    "pinned": bool(sm.get("pinned")),
-                    "name": sm.get("name"),
-                    "manager_session": sm.get("manager_session"),
-                    "tags": list(sm.get("tags") or []),
-                }
-                if isinstance(sm, dict)
-                else {"starred": False, "pinned": False, "name": None, "manager_session": None, "tags": []}
-            )
 
-    def _ensure_room_enrichment(
-        self,
-        sid: str,
-        on_demand_room: Callable[..., dict[str, Any]] | None,
-        *,
-        always_refresh: bool = False,
-    ) -> dict[str, Any] | None:
-        """Populate Room.session(sid) context and Room.marks(kind='name', subject='session:<sid>') on demand."""
-        if on_demand_room is None or not sid or sid.startswith("agy-native:"):
-            return None
-        with self._cache_lock:
-            have_room_sess = sid in self._room_sessions
-            marks_ready = bool(self._marks_snapshot.get("available"))
-            already_probed = sid in self._room_probed
-        if not always_refresh:
-            if have_room_sess and marks_ready:
-                return None
-            if already_probed:
-                return None
-            need_session = not have_room_sess
-            need_marks = not marks_ready
-        else:
-            need_session = True
-            need_marks = True
-        try:
-            info = on_demand_room(sid, include_session=need_session, include_marks=need_marks)
-        except Exception:  # noqa: BLE001
-            return None
-        if not isinstance(info, dict) or not info.get("available"):
-            return info if isinstance(info, dict) else None
-        with self._cache_lock:
-            if len(self._room_probed) > 512:
-                self._room_probed.clear()
-            self._room_probed.add(sid)
-            sdata = info.get("session")
-            if isinstance(sdata, dict) and sdata.get("id") == sid:
-                self._room_sessions[sid] = compact_room_session(sdata)
-            smarks = info.get("marks")
-            if isinstance(smarks, dict):
-                sessions_map = dict(self._marks_snapshot.get("sessions") or {})
-                sessions_map[sid] = dict(smarks)
-                self._marks_snapshot = {**self._marks_snapshot, "sessions": sessions_map}
-        return info
+def _neon_reading(row: dict[str, Any], position: int | None) -> tuple[list[tuple[int, dict[str, Any]]], int | None, int]:
+    """Every selected Neon row with its step position, the new last step, and the transcript's row count."""
+    try:
+        reading = agy_records.read_conversation(
+            row.get("transcript_path"),
+            engine_session_id=row.get("engine_session_id") or "",
+            host_session_id=str(row.get("id") or ""),
+            # The retained display root is the session's own recorded run_dir. Unit 3's
+            # agy_result_codec.retained_body is the seam agy_records delegates to (wave 19); this reader
+            # passes the recorded path and never checks whether a live run directory exists.
+            retained=row.get("run_dir"),
+            after_step=position,
+        )
+    except agy_records.CopyUnavailableError as error:
+        raise MarkBridgeError(404, "copy_unavailable", str(error)) from error
+    except agy_records.PositionUnknownError as error:
+        raise MarkBridgeError(409, "position_unknown", str(error)) from error
+    except agy_records.AgyRecordError as error:
+        raise MarkBridgeError(503, error.code, str(error)) from error
+    except ValueError as error:
+        raise MarkBridgeError(404, "copy_unavailable", f"Neon copy not recorded for this session: {error}") from error
+    rows = reading.get("rows") or []
+    return ([(event["seq"], event) for event in rows], reading.get("position"),
+            int(reading.get("total_rows") or 0))
 
-    def _overlay_live_meta(self, sid: str, base_meta: dict[str, Any]) -> dict[str, Any]:
-        meta = dict(base_meta)
-        with self._cache_lock:
-            rm = self._room_sessions.get(sid)
-            if isinstance(rm, dict):
-                for key in ("program", "role", "kind", "socket", "title", "manager_session"):
-                    if rm.get(key) and not meta.get(key):
-                        meta[key] = rm[key]
-                if rm.get("state"):
-                    meta["state"] = rm["state"]
-                ctx = rm.get("context")
-                meta["context"] = dict(ctx) if isinstance(ctx, dict) else None
-            else:
-                meta.setdefault("context", None)
-            sm = (self._marks_snapshot.get("sessions") or {}).get(sid)
-            meta["marks"] = (
-                {
-                    "starred": bool(sm.get("starred")),
-                    "pinned": bool(sm.get("pinned")),
-                    "name": sm.get("name"),
-                    "manager_session": sm.get("manager_session"),
-                    "tags": list(sm.get("tags") or []),
-                }
-                if isinstance(sm, dict)
-                else {"starred": False, "pinned": False, "name": None, "manager_session": None, "tags": []}
-            )
-            if not meta.get("manager_session") and meta["marks"].get("manager_session"):
-                meta["manager_session"] = meta["marks"]["manager_session"]
-            meta["is_manager"] = is_manager_session(meta, session_marks=meta["marks"])
-            meta["display_name"] = meta["marks"]["name"] or meta.get("title") or sid
-        return meta
 
-    def get_session(
-        self,
-        raw_id: str,
-        *,
-        on_demand_ingest: Callable[[str], bool] | None = None,
-        on_demand_room: Callable[..., dict[str, Any]] | None = None,
-    ) -> dict[str, Any] | None:
-        sid = v2db.extract_session_id(raw_id)
-        if not sid:
-            return None
-        info = self._ensure_room_enrichment(sid, on_demand_room, always_refresh=True)
-        entry = self._load_or_refresh_entry(sid, on_demand_ingest=on_demand_ingest)
-        if entry is None:
-            if isinstance(info, dict) and isinstance(info.get("session"), dict):
-                compact = compact_room_session(info["session"])
-                base_meta = {
-                    "id": sid,
-                    "runtime": compact["runtime"],
-                    "native_id": sid[3:] if sid.startswith("cc-") else sid,
-                    "source_path": None,
-                    "program": compact.get("program"),
-                    "role": compact.get("role"),
-                    "kind": compact.get("kind"),
-                    "socket": compact.get("socket"),
-                    "parent_id": compact.get("parent"),
-                    "title": compact.get("title"),
-                    "state": compact.get("state"),
-                    "model": (compact.get("context") or {}).get("model") if isinstance(compact.get("context"), dict) else None,
-                    "created_at": 0,
-                    "updated_at": compact.get("updated_at") or 0,
-                    "turn_count": 0,
-                    "rev": 0,
-                }
-                meta = self._overlay_live_meta(sid, base_meta)
-                return {"ok": True, "session": meta, "context": meta.get("context"), "rev": 0, "turn_count": 0, "source": "room"}
-            return None
-        meta = self._overlay_live_meta(sid, entry["meta"])
-        return {"ok": True, "session": meta, "context": meta.get("context"), "rev": entry["rev"], "turn_count": len(entry["turns"]), "source": entry["source"]}
-
-    def _published_epoch(self, sid: str) -> int:
-        return self._epoch_base + self._reset_epoch.get(sid, 0)
-
-    # @beacon[
-    #   id=opc-v2@V2Reader.get_turns,
-    #   slice_labels=opc-v2,opc-v2-reader,opc-v2-conversation,
-    #   kind=ast,
-    #   comment=Serve /api/v2/sessions/<id>/turns from the 20-conversation RAM LRU (loading v2.sqlite3 or falling back to Room.turns), honoring after_seq, rev, reset_epoch and an optional up-to-15 s long-poll wait on self._cond.,
-    # ]
-    def get_turns(
-        self,
-        raw_id: str,
-        *,
-        after_seq: int = -1,
-        rev: int = 0,
-        limit: int = 500,
-        wait_s: float = 0.0,
-        reset_epoch: int | None = None,
-        on_demand_ingest: Callable[[str], bool] | None = None,
-        on_demand_room: Callable[..., dict[str, Any]] | None = None,
-    ) -> dict[str, Any] | None:
-        sid = v2db.extract_session_id(raw_id)
-        if not sid:
-            return None
-        self._ensure_room_enrichment(sid, on_demand_room, always_refresh=False)
-        with self._cache_lock:
-            cur_epoch = self._published_epoch(sid)
-        entry = self._load_or_refresh_entry(sid, on_demand_ingest=on_demand_ingest)
-        if entry is None:
-            return None
-
-        last_seq = entry["turns"][-1]["seq"] if entry["turns"] else -1
-        did_reset = (reset_epoch is not None and reset_epoch != cur_epoch) or (after_seq >= 0 and last_seq < after_seq)
-
-        # Fast-path: client already holds current revision, epoch, and tail seq; optionally wait briefly for notify().
-        if not did_reset and rev > 0 and entry["rev"] == rev and after_seq >= last_seq:
-            if wait_s > 0 and entry["source"] == "v2":
-                capped = min(float(wait_s), 15.0)
-                with self._cond:
-                    cached = self._lru.get(sid)
-                    if (
-                        cached is not None
-                        and not cached.get("dirty")
-                        and not cached.get("meta_dirty")
-                        and cached["rev"] == rev
-                        and self._published_epoch(sid) == cur_epoch
-                    ):
-                        self._cond.wait(timeout=capped)
-                with self._cache_lock:
-                    cur_epoch = self._published_epoch(sid)
-                entry = self._load_or_refresh_entry(sid)
-                if entry is None:
-                    return None
-                last_seq = entry["turns"][-1]["seq"] if entry["turns"] else -1
-                did_reset = (reset_epoch is not None and reset_epoch != cur_epoch) or (after_seq >= 0 and last_seq < after_seq)
-            if not did_reset and entry["rev"] == rev and after_seq >= last_seq:
-                return {
-                    "ok": True,
-                    "changed": False,
-                    "session_id": sid,
-                    "context": self._session_context(sid),
-                    "session_marks": self._session_marks(sid),
-                    "rev": entry["rev"],
-                    "reset_epoch": cur_epoch,
-                    "turn_count": len(entry["turns"]),
-                    "turns": [],
-                    "has_more": False,
-                }
-
-        # Use exact recorded min_dirty_seq when rev advanced inside floor..published rev,
-        # or resend from seq 0 on reset or an unaccounted client rev.
-        effective_after = after_seq
-        if did_reset:
-            effective_after = -1
-        elif rev > 0 and entry["rev"] != rev and after_seq >= 0:
-            with self._cache_lock:
-                floor = self._rev_changes_floor.get(sid)
-                changes = list(self._rev_changes.get(sid, ()))
-            if floor is not None and floor <= rev <= entry["rev"]:
-                changed_after = [mseq for r, mseq in changes if r > rev]
-                if changed_after:
-                    effective_after = min(after_seq, min(changed_after) - 1)
-                else:
-                    effective_after = after_seq
-            else:
-                did_reset = True
-                effective_after = -1
-
-        limit = max(1, min(int(limit), 2000))
-        sliced = [t for t in entry["turns"] if t["seq"] > effective_after]
-        has_more = len(sliced) > limit
-        meta = self._overlay_live_meta(sid, entry["meta"])
-        # Native V2 rows are live copies. Room supplies its selected copy explicitly, independently of lifecycle.
-        copy_kind = meta.get("copy") if entry["source"] == "room_turns" else "live" if entry["source"] == "v2" else None
-        page = [_public_turn(t, session=meta, copy_kind=copy_kind) for t in sliced[:limit]]
+def _neon_turn(row: dict[str, Any], event: dict[str, Any], seq: int) -> dict[str, Any] | None:
+    sid = str(row.get("id") or "")
+    kind = event.get("kind")
+    native = event.get("uuid")
+    subject = event.get("subject") or marks_bridge.turn_subject(
+        sid, "antigravity", row.get("engine_session_id"), native)
+    if kind == "assistant":
+        tools = event.get("_tool_bodies") if isinstance(event.get("_tool_bodies"), list) else []
+        usage = event.get("usage") if isinstance(event.get("usage"), dict) else {}
         return {
-            "ok": True,
-            "changed": True,
-            "reset": did_reset,
-            "reset_epoch": cur_epoch,
-            "session_id": sid,
-            "session": meta,
-            "context": meta.get("context"),
-            "rev": entry["rev"],
-            "turn_count": len(entry["turns"]),
-            "turns": page,
-            "has_more": has_more,
-            "source": entry["source"],
+            "seq": seq,
+            "native_turn_id": native,
+            "subject": subject,
+            "role": "assistant",
+            "ts": event.get("created_at_ms") or 0,
+            "text": str(event.get("text") or ""),
+            "thinking": event.get("thinking") if isinstance(event.get("thinking"), str) else None,
+            "tools": [_neon_tool(body) for body in tools],
+            "model": event.get("model"),
+            "input_tokens": usage.get("input_tokens"),
+            "output_tokens": usage.get("output_tokens"),
+            "cache_read_tokens": usage.get("cache_read_tokens"),
+            "partial": (event.get("native_status") == "RUNNING")
+            if isinstance(event.get("native_status"), str) else None,
+            "native_status": event.get("native_status"),
         }
-
-    def get_tool_ref(
-        self,
-        raw_id: str,
-        call_id: str,
-        *,
-        on_demand_ingest: Callable[[str], bool] | None = None,
-    ) -> tuple[dict[str, Any], dict[str, Any]] | None:
-        sid = v2db.extract_session_id(raw_id)
-        if not sid or not call_id:
-            return None
-        entry = self._load_or_refresh_entry(sid, on_demand_ingest=on_demand_ingest)
-        if entry is None:
-            return None
-        for turn in reversed(entry["turns"]):
-            for raw_tool in turn.get("_raw_tools") or []:
-                if raw_tool.get("id") == call_id:
-                    return entry["meta"], raw_tool
+    if kind == "user":
+        return {
+            "seq": seq,
+            "native_turn_id": native,
+            "subject": subject,
+            "role": "user",
+            "ts": event.get("created_at_ms") or 0,
+            "text": str(event.get("text") or ""),
+            "thinking": None,
+            "tools": [],
+            "model": None,
+            "input_tokens": None,
+            "output_tokens": None,
+            "cache_read_tokens": None,
+            "partial": event.get("native_status") == "RUNNING",
+            "sender": event.get("sender") or "not recorded",
+        }
+    if kind == "meta":
         return None
+    return {
+        "seq": seq,
+        "native_turn_id": native,
+        "subject": subject,
+        "role": "system",
+        "ts": event.get("created_at_ms") or 0,
+        "text": str(event.get("text") or ""),
+        "thinking": None,
+        "tools": [],
+        "model": None,
+        "input_tokens": None,
+        "output_tokens": None,
+        "cache_read_tokens": None,
+        "partial": False,
+        "native_status": event.get("native_status"),
+    }
 
-    def get_turn_by_subject(
-        self,
-        raw_id: str,
-        subject: str,
-        *,
-        on_demand_ingest: Callable[[str], bool] | None = None,
-    ) -> tuple[dict[str, Any], dict[str, Any]] | None:
-        """Locate one exact turn and serialize its own session and selected-copy metadata."""
-        sid = v2db.extract_session_id(raw_id)
-        if not sid or not subject:
+
+def _opencode_tools(message: dict[str, Any]) -> list[dict[str, Any]]:
+    message_id = str(message.get("id") or "")
+    tools: list[dict[str, Any]] = []
+    for index, part in enumerate(message.get("content") or ()):
+        if not isinstance(part, dict) or part.get("type") != "tool":
+            continue
+        state = part.get("state") if isinstance(part.get("state"), dict) else {}
+        output = state.get("output")
+        if output is None:
+            output = state.get("content")
+        if output is None and state.get("error") is not None:
+            output = state.get("error")
+        tools.append(_public_tool(
+            part.get("id") or part.get("callID") or f"{message_id}:{index}",
+            part.get("name") or part.get("tool"),
+            state.get("status"),
+            state.get("input"),
+            None,
+            output,
+            None,
+            has_ref=bool(part.get("id") or part.get("callID")),
+        ))
+    return tools
+
+
+def _opencode_turn(message: dict[str, Any], seq: int) -> dict[str, Any] | None:
+    kind = str(message.get("type") or message.get("role") or "")
+    message_id = str(message.get("id") or "")
+    clock = message.get("time") if isinstance(message.get("time"), dict) else {}
+    created = _ms(clock.get("created")) or 0
+    if kind in ("user", "synthetic", "system"):
+        text = message.get("text") if isinstance(message.get("text"), str) else ""
+        parts = message.get("content") if isinstance(message.get("content"), list) else []
+        extra = [
+            part.get("text") for part in parts
+            if isinstance(part, dict) and part.get("type") == "text" and isinstance(part.get("text"), str)
+        ]
+        joined = "\n\n".join([text, *extra]) if (text or extra) else ""
+        if not joined.strip():
             return None
-        entry = self._load_or_refresh_entry(sid, on_demand_ingest=on_demand_ingest)
-        if entry is None:
-            return None
-        meta = self._overlay_live_meta(sid, entry["meta"])
-        for turn in reversed(entry["turns"]):
-            if turn.get("subject") == subject:
-                copy_kind = meta.get("copy") if entry["source"] == "room_turns" else "live" if entry["source"] == "v2" else None
-                return meta, _public_turn(turn, session=meta, copy_kind=copy_kind)
+        return {
+            "seq": seq,
+            "native_turn_id": message_id,
+            "role": "system" if kind == "system" else "user",
+            "ts": created,
+            "text": joined,
+            "thinking": None,
+            "tools": [],
+            "model": None,
+            "input_tokens": None,
+            "output_tokens": None,
+            "cache_read_tokens": None,
+            "partial": False,
+        }
+    if kind != "assistant":
         return None
+    parts = message.get("content") if isinstance(message.get("content"), list) else []
+    text_parts, thinking_parts = [], []
+    for part in parts:
+        if not isinstance(part, dict):
+            continue
+        if part.get("type") == "text" and isinstance(part.get("text"), str):
+            text_parts.append(part["text"])
+        elif part.get("type") in ("reasoning", "thinking") and isinstance(part.get("text"), str):
+            thinking_parts.append(part["text"])
+    tools = _opencode_tools(message)
+    if not text_parts and not thinking_parts and not tools:
+        return None
+    model = message.get("model") if isinstance(message.get("model"), dict) else {}
+    model_id = model.get("id") if isinstance(model.get("id"), str) else None
+    variant = model.get("variant")
+    tokens = message.get("tokens") if isinstance(message.get("tokens"), dict) else {}
+    cache = tokens.get("cache") if isinstance(tokens.get("cache"), dict) else {}
+    return {
+        "seq": seq,
+        "native_turn_id": message_id,
+        "role": "assistant",
+        "ts": created,
+        "text": "\n\n".join(text_parts),
+        "thinking": "\n\n".join(thinking_parts) or None,
+        "tools": tools,
+        "model": f"{model_id}#{variant}" if model_id and isinstance(variant, str) and variant else model_id,
+        "input_tokens": tokens.get("input") if isinstance(tokens.get("input"), int) else None,
+        "output_tokens": tokens.get("output") if isinstance(tokens.get("output"), int) else None,
+        "cache_read_tokens": cache.get("read") if isinstance(cache.get("read"), int) else None,
+        "partial": not isinstance(clock.get("completed"), (int, float)),
+    }
 
-    def get_managers(
-        self,
-        *,
-        on_demand_managers: Callable[[], dict[str, Any]] | None = None,
-    ) -> dict[str, Any]:
-        """Return bounded recent Managers strictly from Room (overlaying freshest Room kind='name' marks)."""
-        with self._cache_lock:
-            loaded = self._managers_loaded
-            managers_copy = [dict(m) for m in self._recent_managers]
-            sess_marks = dict(self._marks_snapshot.get("sessions") or {})
-            rev = self._programs_rev
 
-        available = loaded
-        if not loaded and on_demand_managers is not None:
-            ans = on_demand_managers()
-            if isinstance(ans, dict) and ans.get("available"):
-                available = True
-                managers_copy = [dict(m) for m in (ans.get("managers") or [])]
-                with self._cache_lock:
-                    self._recent_managers = [dict(m) for m in managers_copy]
-                    self._managers_loaded = True
-                    sess_marks = dict(self._marks_snapshot.get("sessions") or {})
-                    rev = self._programs_rev
+def _opencode_reading(row: dict[str, Any]) -> tuple[list[tuple[int, dict[str, Any]]], None, int]:
+    """Every OpenCode message with its list position; OpenCode keeps no saved position."""
+    sid = str(row.get("id") or "")
+    try:
+        reading = opencode_records.read_conversation(sid)
+    except opencode_records.OpenCodeReadError as error:
+        raise MarkBridgeError(503, "opencode_read_failed", str(error)) from error
+    messages = reading.get("messages") or []
+    return list(enumerate(messages)), None, len(messages)
 
-        for m in managers_copy:
-            sid = m.get("id")
-            sm = sess_marks.get(sid) if isinstance(sid, str) else None
-            if isinstance(sm, dict) and isinstance(sm.get("name"), str) and sm["name"].strip():
-                m["display_name"] = sm["name"].strip()
-            if isinstance(sm, dict) and sm.get("manager_session"):
-                m["manager_session"] = sm["manager_session"]
-        return {"ok": True, "available": available, "rev": rev, "managers": managers_copy}
 
-    @staticmethod
-    def _turn_preview(text: str) -> tuple[str, str]:
-        """Return (head, tail) compact preview for a round row."""
-        clean = str(text or "").strip()
-        if len(clean) <= 360:
-            return clean, ""
-        return clean[:220].rstrip(), clean[-120:].lstrip()
+def engine_reading(row: dict[str, Any], position: Any) -> tuple[list[tuple[int, dict[str, Any]]], Any, int]:
+    """Selected (seq, item) pairs at this engine's own position, the new position, and the record count."""
+    engine = row.get("engine")
+    if engine == "claude":
+        return _claude_reading(row, position)
+    if engine == "antigravity":
+        step = None
+        if position is not None:
+            try:
+                step = int(position)
+            except (TypeError, ValueError):
+                raise MarkBridgeError(409, "position_unknown", f"Neon position {position!r} is not a step index") from None
+        return _neon_reading(row, step)
+    if engine == "opencode":
+        return _opencode_reading(row)
+    raise MarkBridgeError(503, "unknown_engine", f"session engine {engine!r} is not recorded")
 
-    def _ensure_turn_items_loaded(self, on_demand_turn_items: Callable[[], dict[str, Any]] | None) -> dict[str, Any]:
-        with self._cache_lock:
-            snap = self._turn_items_snapshot
-            loaded = bool(snap.get("available"))
-        if loaded or on_demand_turn_items is None:
-            return snap
-        fresh = on_demand_turn_items()
-        if isinstance(fresh, dict) and fresh.get("available"):
-            with self._cache_lock:
-                self._turn_items_snapshot = fresh
-                self._rounds_rev += 1
-            return fresh
-        return snap
 
-    def overlay_session_turn_notes(
-        self,
-        sid: str,
-        session_marks: dict[str, Any],
-        *,
-        on_demand_turn_items: Callable[[], dict[str, Any]] | None = None,
-    ) -> dict[str, Any]:
-        """Merge RAM-cached Room turn notes for one session into a read_session_marks payload (zero extra DB scan)."""
-        if not isinstance(session_marks, dict) or not session_marks.get("ok"):
-            return session_marks
-        clean_sid = v2db.extract_session_id(sid) or sid
-        if not clean_sid:
-            return session_marks
-        snap = self._ensure_turn_items_loaded(on_demand_turn_items)
-        ti_items = snap.get("items") if isinstance(snap, dict) else None
-        if not isinstance(ti_items, dict) or not ti_items:
-            return session_marks
-        prefix = f"turn:{clean_sid}@"
-        turns = session_marks.setdefault("turns", {})
-        for subj, ti in ti_items.items():
-            if not isinstance(subj, str) or not subj.startswith(prefix):
-                continue
-            note_text = str(ti.get("note") or "")
-            if not note_text.strip():
-                continue
-            entry = turns.setdefault(subj, {"read": None, "starred": False, "tags": []})
-            entry["note"] = note_text
-            entry["noted_at"] = ti.get("noted_at")
-            entry["note_version"] = ti.get("note_version")
-        return session_marks
+def _turn_for(row: dict[str, Any], item: dict[str, Any], seq: int) -> dict[str, Any] | None:
+    engine = row.get("engine")
+    if engine == "claude":
+        return _claude_turn(row, item, seq)
+    if engine == "antigravity":
+        return _neon_turn(row, item, seq)
+    turn = _opencode_turn(item, seq)
+    if turn is not None:
+        turn["subject"] = marks_bridge.turn_subject(
+            str(row.get("id") or ""), "opencode", row.get("engine_session_id"), turn["native_turn_id"])
+    return turn
 
-    # @beacon[
-    #   id=opc-v2@V2Reader.get_rounds,
-    #   slice_labels=opc-v2,opc-v2-reader,opc-v2-rounds,
-    #   kind=ast,
-    #   comment=Unified V2 Rounds and Starred projection: both scopes serialize through _public_turn for the core-owned item_key; scope='all' lists Room starred, noted, and tagged turns with cleared-star metadata retention and Desk source stamps; scope='conversation' joins LRU turns with fresh Room session marks (no stale RAM resurrection), enforces Manager-only read/unread eligibility, and annotates Desk-stamped turns.,
-    # ]
-    def get_rounds(
-        self,
-        *,
-        scope: str = "conversation",
-        session_id: str | None = None,
-        on_demand_ingest: Callable[[str], bool] | None = None,
-        on_demand_room: Callable[..., dict[str, Any]] | None = None,
-        on_demand_session_marks: Callable[[str], dict[str, Any]] | None = None,
-        on_demand_turn_items: Callable[[], dict[str, Any]] | None = None,
-    ) -> dict[str, Any]:
-        """Unified conversation/all rounds, both serialized through _public_turn with the core's item_key."""
-        turn_items_snap = self._ensure_turn_items_loaded(on_demand_turn_items)
-        with self._cache_lock:
-            ti_items: dict[str, dict[str, Any]] = dict(turn_items_snap.get("items") or {})
-            sess_marks_map: dict[str, dict[str, Any]] = dict(turn_items_snap.get("session_names") or {})
-            sess_marks_map.update(self._marks_snapshot.get("sessions") or {})
-            room_sess_map: dict[str, dict[str, Any]] = dict(self._room_sessions)
-            tag_defs = list(turn_items_snap.get("tag_defs") or self._marks_snapshot.get("tag_defs") or [])
-            since = turn_items_snap.get("round_reads_since")
-            if since is None:
-                since = self._marks_snapshot.get("round_reads_since")
-            rounds_rev = self._rounds_rev
 
-        if scope == "all":
-            rows: list[dict[str, Any]] = []
-            for subj, ti in ti_items.items():
-                if not (ti.get("starred") or (ti.get("note") or "").strip() or ti.get("tags")):
-                    continue
-                sid = str(ti.get("session_id") or "")
-                meta = ti.get("meta") if isinstance(ti.get("meta"), dict) else {}
-                label = meta.get("label") if isinstance(meta.get("label"), dict) else {}
-                sm = sess_marks_map.get(sid) if isinstance(sess_marks_map.get(sid), dict) else {}
-                rs = room_sess_map.get(sid) if isinstance(room_sess_map.get(sid), dict) else {}
-                sess_name = (
-                    (sm.get("name") if isinstance(sm.get("name"), str) and sm["name"].strip() else None)
-                    or (label.get("title") if isinstance(label.get("title"), str) and label["title"].strip() else None)
-                    or (rs.get("title") if isinstance(rs.get("title"), str) and rs["title"].strip() else None)
-                    or sid
-                )
-                prog = rs.get("program")
-                if not prog and isinstance(label.get("program"), str) and len(label["program"]) == 6:
-                    prog = f"[ap:{label['program']}]"
-                rt = (
-                    rs.get("runtime")
-                    or meta.get("backend")
-                    or ("opencode" if sid.startswith("ses_") else ("antigravity" if sid.startswith("agy-") else "claude"))
-                )
-                excerpt = str(meta.get("excerpt") or "")
-                role = str(meta.get("role") or "assistant")
-                seq = meta.get("seq")
-                raw_time = meta.get("time")
-                desk_source: str | None = None
-                # Opportunistically fill excerpt/role/seq (and full Desk source when stamped) from already-loaded RAM LRU with zero DB I/O.
-                if sid:
-                    with self._cache_lock:
-                        lru_entry = self._lru.get(sid)
-                    if lru_entry is not None:
-                        for t in lru_entry.get("turns") or []:
-                            if t.get("subject") == subj:
-                                full_t = str(t.get("text") or "")
-                                if not excerpt:
-                                    excerpt = full_t[:300]
-                                if "[desk:DR-" in full_t or "From Desk-" in full_t:
-                                    desk_source = full_t[:8000]
-                                if seq is None:
-                                    seq = t.get("seq")
-                                if not meta.get("role"):
-                                    role = str(t.get("role") or role)
-                                if raw_time is None and t.get("ts"):
-                                    raw_time = float(t["ts"]) / 1000.0
-                                break
-                ts_ms = int(float(raw_time) * 1000) if isinstance(raw_time, (int, float)) and raw_time > 0 else 0
-                set_at = ti.get("set_at")
-                noted_at = ti.get("noted_at")
-                sort_ts = max(
-                    float(noted_at) if isinstance(noted_at, (int, float)) else 0.0,
-                    float(set_at) if isinstance(set_at, (int, float)) else 0.0,
-                    float(raw_time) if isinstance(raw_time, (int, float)) else 0.0,
-                )
-                head, tail = self._turn_preview(excerpt)
-                ms_num = sm.get("manager_session") or rs.get("manager_session")
-                row_out: dict[str, Any] = {
-                    "subject": subj,
-                    "session_id": sid,
-                    "session_name": sess_name,
-                    "manager_session": ms_num,
-                    "program": prog,
-                    "runtime": rt,
-                    "role": role,
-                    "seq": seq,
-                    "ts": ts_ms,
-                    "excerpt": head,
-                    "excerpt_tail": tail,
-                    "read": None,
-                    "starred": bool(ti.get("starred")),
-                    "note": str(ti.get("note") or ""),
-                    "noted_at": noted_at,
-                    "note_version": ti.get("note_version"),
-                    "tags": list(ti.get("tags") or []),
-                    "set_at": set_at,
-                    "_sort_ts": sort_ts,
-                }
-                if desk_source is not None:
-                    row_out["desk_source"] = desk_source
-                rows.append(_public_turn(row_out))
-            rows.sort(key=lambda r: (-r["_sort_ts"], r["subject"]))
-            for r in rows:
-                r.pop("_sort_ts", None)
-            return {
-                "ok": True,
-                "available": bool(turn_items_snap.get("available")),
-                "scope": "all",
-                "rev": rounds_rev,
-                "round_reads_since": since,
-                "tag_defs": tag_defs,
-                "unread_count": 0,
-                "items": rows,
-            }
+_TURN_KEYS = (
+    "seq", "native_turn_id", "subject", "role", "ts", "text", "thinking", "tools", "model",
+    "input_tokens", "output_tokens", "cache_read_tokens", "partial", "queued", "delivery_id",
+    "origin", "sender", "native_status",
+)
 
-        # scope == "conversation"
-        sid = v2db.extract_session_id(session_id or "") if session_id else None
-        if not sid:
-            return {
-                "ok": True,
-                "available": True,
-                "scope": "conversation",
-                "session_id": None,
-                "session_name": None,
-                "program": None,
-                "rev": rounds_rev,
-                "round_reads_since": since,
-                "tag_defs": tag_defs,
-                "unread_count": 0,
-                "items": [],
-            }
 
-        self._ensure_room_enrichment(sid, on_demand_room, always_refresh=False)
-        entry = self._load_or_refresh_entry(sid, on_demand_ingest=on_demand_ingest)
-        smarks = on_demand_session_marks(sid) if on_demand_session_marks is not None else None
-        smarks_ok = isinstance(smarks, dict) and bool(smarks.get("ok")) and bool(smarks.get("available"))
-        if smarks_ok:
-            if smarks.get("tag_defs"):
-                tag_defs = list(smarks["tag_defs"])
-            if "round_reads_since" in smarks and smarks["round_reads_since"] is not None:
-                since = smarks["round_reads_since"]
-        turn_marks = (smarks.get("turns") or {}) if smarks_ok else {}
-        sess_mark_obj = (smarks.get("session") or {}) if smarks_ok else {}
+def _public_turn(turn: dict[str, Any], *, engine: str | None) -> dict[str, Any]:
+    """Add the core item key for one turn (the wire key V1's ☆ and Reply already use)."""
+    entry = {key: value for key, value in turn.items() if key in _TURN_KEYS}
+    subject = entry.get("subject")
+    entry["item_key"] = marks_bridge.addresses.to_wire(subject, engine=engine) if (subject and engine) else None
+    return entry
 
-        if entry is None:
-            return {
-                "ok": True,
-                "available": True,
-                "scope": "conversation",
-                "session_id": sid,
-                "session_name": sess_mark_obj.get("name") or sid,
-                "program": (room_sess_map.get(sid) or {}).get("program"),
-                "is_manager": is_manager_session(room_sess_map.get(sid), session_marks=sess_mark_obj),
-                "rev": rounds_rev,
-                "round_reads_since": since,
-                "tag_defs": tag_defs,
-                "unread_count": 0,
-                "items": [],
-            }
 
-        meta = self._overlay_live_meta(sid, entry["meta"])
-        is_mgr = is_manager_session(meta, session_marks=sess_mark_obj or meta.get("marks"))
-        sess_name = sess_mark_obj.get("name") or meta.get("display_name") or meta.get("title") or sid
-        prog = meta.get("program")
-        rt = meta.get("runtime") or "claude"
-        items_out: list[dict[str, Any]] = []
-        unread_count = 0
+def _read_session_marks(room: Room, sid: str) -> dict[str, Any]:
+    marks = marks_bridge.read_session_marks(marks_bridge.USE_DEFAULT_ENGINE_DB, sid, room=room)
+    return marks if isinstance(marks, dict) else {}
 
-        for turn in entry["turns"]:
-            subj = turn.get("subject")
-            role = str(turn.get("role") or "assistant")
-            text = str(turn.get("text") or "")
-            has_prose = bool(text.strip()) and role in ("user", "assistant")
-            tm = turn_marks.get(subj) if (smarks_ok and subj) else None
-            ti = ti_items.get(subj) if subj else None
-            if smarks_ok:
-                # Fresh Room.marks for this session is authoritative: never let stale RAM ti resurrect cleared stars/tags.
-                starred = bool(tm.get("starred")) if isinstance(tm, dict) else False
-                tags = list(tm.get("tags") or []) if isinstance(tm, dict) else []
-            else:
-                starred = bool(ti and ti.get("starred"))
-                tags = list(ti.get("tags") or []) if ti else []
-            note_text = str(ti.get("note") or "") if ti else ""
-            if not has_prose and not starred and not note_text.strip() and not tags:
-                continue
-            ts_ms = int(turn.get("ts") or 0)
-            # D1 strict rule: read dots and unread counts ONLY on canonical Manager sessions' assistant prose turns.
-            is_prose_round = bool(is_mgr and role == "assistant" and text.strip() and subj)
-            read_val: bool | None = None
-            if is_prose_round:
-                explicit_read = tm.get("read") if isinstance(tm, dict) else None
-                if isinstance(explicit_read, bool):
-                    read_val = explicit_read
-                else:
-                    time_s = float(ts_ms) / 1000.0
-                    read_val = not (isinstance(since, (int, float)) and time_s >= float(since))
-                if not read_val:
-                    unread_count += 1
-            head, tail = self._turn_preview(text)
-            item_out: dict[str, Any] = {
-                "subject": subj,
-                "session_id": sid,
-                "session_name": sess_name,
-                "program": prog,
-                "runtime": rt,
-                "role": role,
-                "seq": int(turn["seq"]),
-                "ts": ts_ms,
-                "excerpt": head,
-                "excerpt_tail": tail,
-                "read": read_val,
-                "starred": starred,
-                "note": note_text,
-                "noted_at": ti.get("noted_at") if ti else None,
-                "note_version": ti.get("note_version") if ti else None,
-                "tags": tags,
-                "set_at": ti.get("set_at") if ti else None,
-            }
-            if "[desk:DR-" in text or "From Desk-" in text:
-                item_out["desk_source"] = text[:8000]
-            items_out.append(_public_turn(item_out))
 
+def live_turns(room: Room, row: dict[str, Any], position: Any) -> tuple[list[dict[str, Any]], Any, int]:
+    """One live engine read: turns keyed by their global seq, the new position, and the count."""
+    pairs, position_out, total = engine_reading(row, position)
+    turns: list[dict[str, Any]] = []
+    for seq, item in pairs:
+        turn = _turn_for(row, item, seq)
+        if turn is not None:
+            turns.append(_public_turn(turn, engine=row.get("engine")))
+    return turns, position_out, total
+
+
+# --------------------------------------------------------------------------- History (the archive's record)
+
+
+def _history():
+    from history_archive import HistoryArchive  # the one archive reader; imported only on this branch
+
+    return HistoryArchive()
+
+
+def _history_reader_error(error: Exception) -> MarkBridgeError:
+    """Name one History failure by its own code: 404 for an absent record, its status otherwise."""
+    code = getattr(error, "code", None)
+    status = getattr(error, "status", None)
+    message = str(error)
+    if code == 404:
+        return MarkBridgeError(404, str(status) if isinstance(status, str) and status else "no_session_row", message)
+    if isinstance(code, int) and 400 <= code < 600:
+        return MarkBridgeError(code, str(status) if isinstance(status, str) and status else "history_read_failed",
+                               message)
+    return MarkBridgeError(503, "history_read_failed", message)
+
+
+def history_record(sid: str) -> dict[str, Any] | None:
+    """The archive's own recorded metadata row for one exact id, or None when it holds none.
+
+    `backend`, `id`, `native_uuid`, `key`, `title` and the archive's existing recorded fields come from the
+    archive's `sessions_id` index; nothing is derived from a session id's spelling or a host display row.
+    """
+    archive = _history()
+    read_record = getattr(archive, "record_for_id", None)
+    if not callable(read_record):
+        raise MarkBridgeError(503, "history_record_reader_not_available",
+                              "the History archive offers no record_for_id reader yet")
+    try:
+        record = read_record(sid)
+    except Exception as error:  # the archive's own typed failure, named rather than hidden
+        raise _history_reader_error(error) from error
+    return record if isinstance(record, dict) else None
+
+
+def history_key(sid: str) -> str | None:
+    """The archive's own stored key for this exact id (its sessions_id index), or None when unarchived."""
+    archive = _history()
+    read_key = getattr(archive, "key_for_id", None)
+    if not callable(read_key):
+        raise MarkBridgeError(503, "history_key_reader_not_available",
+                              "the History archive offers no key_for_id reader yet")
+    try:
+        key = read_key(sid)
+    except Exception as error:
+        raise _history_reader_error(error) from error
+    return key if isinstance(key, str) and key else None
+
+
+# @beacon[
+#   id=opc-v2@copy_decision,
+#   slice_labels=opc-v2,opc-v2-reader,opc-history,
+#   kind=ast,
+#   comment=The one live-vs-historical decision for a rowed session: history_archive.select_copy over the session's recorded row, its recorded purge row from Room.purge(sid), and its recorded transcript_path; a purged session or a close request with no recorded transcript_path reads History, a recorded path reads that file live, and no live error falls back to History.,
+# ]
+def copy_decision(room: Room, sid: str, row: dict[str, Any]) -> dict[str, Any]:
+    """The one live-vs-historical decision for a rowed session, through history_archive.select_copy.
+
+    The facts are the session's own recorded row plus its recorded purge row (`Room.purge(sid).state`); a
+    purged row or a close request with no recorded transcript_path reads History, a recorded transcript_path
+    reads that file live, and no live error ever falls back to History. select_copy uses its session key only
+    for an id with no Room row, which this function never sees; the unrowed branch reads `record_for_id`.
+    """
+    from history_archive import select_copy  # the one source decision
+
+    purge_answer = room.purge(sid)
+    purge = None
+    if isinstance(purge_answer, dict) and purge_answer.get("ok") is True:
+        purge = purge_answer.get("data") if isinstance(purge_answer.get("data"), dict) else None
+    else:
+        error = purge_answer.get("error") if isinstance(purge_answer, dict) else None
+        if str((error or {}).get("code") or "") != "not_found":
+            raise _room_failure(purge_answer, "Room.purge")
+    facts = dict(row)
+    if purge is not None:
+        facts["purge"] = purge
+    try:
+        decision = select_copy(None, facts)
+    except Exception as error:  # select_copy's own typed refusal, by its code
+        raise _history_reader_error(error) from error
+    if not isinstance(decision, dict) or decision.get("copy") not in ("live", "historical"):
+        raise MarkBridgeError(503, "history_copy_decision_not_recorded",
+                              f"the copy decision for {sid} records no live or historical copy")
+    return decision
+
+
+def _record_key(record: dict[str, Any], sid: str) -> str:
+    """The archive's own recorded key for this record, or the same archive's sessions_id lookup for it."""
+    key = record.get("key")
+    if isinstance(key, str) and key:
+        return key
+    key = history_key(sid)
+    if key:
+        return key
+    raise MarkBridgeError(503, "history_record_key_not_recorded",
+                          f"the archived record for {sid} records no History key")
+
+
+def _record_text(record: dict[str, Any], name: str) -> str | None:
+    value = record.get(name)
+    return value if isinstance(value, str) and value.strip() else None
+
+
+def history_meta(sid: str, record: dict[str, Any], marks: dict[str, Any] | None = None) -> dict[str, Any]:
+    """One archived session's recorded metadata; an absent fact stays null or not known, never invented."""
+    role = _record_text(record, "role")
+    state = _record_text(record, "state") or _record_text(record, "status")
+    title = _record_text(record, "title")
+    entry = marks if isinstance(marks, dict) else None
+    name = entry.get("name") if isinstance(entry, dict) and isinstance(entry.get("name"), str) else None
+    recorded_id = _record_text(record, "id") or sid
+    return {
+        "id": recorded_id,
+        "runtime": _record_text(record, "backend"),
+        "native_id": _record_text(record, "native_uuid"),
+        "program": None,
+        "socket": _record_text(record, "socket"),
+        "parent": None,
+        "parent_id": _record_text(record, "parentID") or _record_text(record, "parentId"),
+        "role": role,
+        "seat": None,
+        "seat_number": None,
+        "state": state,
+        "shows": None,
+        "process": "not known",
+        "turn": None,
+        "turn_live": None,
+        "context": {"state": "not recorded"},
+        "model": _record_text(record, "model"),
+        "requested_model": None,
+        "title": title,
+        "label": title,
+        "generation": None,
+        "started_at": None,
+        "created_at": _ms(record.get("createdAt")),
+        "close_requested_at": None,
+        "transcript_path": None,
+        "run_dir": None,
+        "manager_session": _record_text(record, "managerSession"),
+        "marks": dict(entry) if entry is not None else None,
+        "is_manager": (role == "manager") if role is not None else None,
+        "display_name": name or title or recorded_id,
+        "copy": "historical",
+        "archived": True,
+    }
+
+
+def history_session(sid: str) -> dict[str, Any] | None:
+    """The labelled historical meta for an id the core store does not row, or None when unarchived."""
+    record = history_record(sid)
+    return history_meta(sid, record) if record is not None else None
+
+
+def history_turns(sid: str, position: Any, *, key: str, backend: str | None) -> tuple[list[dict[str, Any]], Any, int]:
+    """The archived conversation's turns, labelled historical, paged through its own event cursor."""
+    if position is not None:
+        try:
+            start = int(position)
+        except (TypeError, ValueError):
+            raise MarkBridgeError(409, "position_unknown", f"History position {position!r} is not a seq") from None
+    else:
+        start = 0
+    events: list[dict[str, Any]] = []
+    cursor = None
+    first = True
+    try:
+        archive = _history()
+        while True:
+            page = archive.events(key, fromSeq=start if first else None, cursor=cursor)
+            events.extend(page.get("events") or [])
+            first = False
+            if not page.get("hasMore"):
+                break
+            cursor = page.get("nextCursor")
+            if not isinstance(cursor, str) or not cursor:
+                raise MarkBridgeError(503, "history_read_failed", "History page has no cursor")
+    except MarkBridgeError:
+        raise
+    except Exception as error:
+        raise _history_reader_error(error) from error
+    turns: list[dict[str, Any]] = []
+    total = 0
+    for row in events:
+        if not isinstance(row, dict):
+            continue
+        record = row.get("record") if isinstance(row.get("record"), dict) else {}
+        aliases = record.get("aliases") if isinstance(record.get("aliases"), list) else []
+        native = aliases[0] if aliases and isinstance(aliases[0], str) else None
+        subject = marks_bridge.turn_subject(sid, backend, None, native) if (
+            native and isinstance(backend, str)) else None
+        kind = str(row.get("kind") or "")
+        role = "user" if kind in ("user", "task") else "assistant" if kind == "assistant" else "system"
+        thinking_blocks = row.get("thinking") if isinstance(row.get("thinking"), list) else []
+        thinking = "\n\n".join(
+            block.get("text", "") for block in thinking_blocks
+            if isinstance(block, dict) and isinstance(block.get("text"), str)
+        ).strip("\n") or None
+        calls = row.get("calls") if isinstance(row.get("calls"), list) else []
+        turns.append(_public_turn({
+            "seq": int(row.get("seq") or 0),
+            "native_turn_id": native,
+            "subject": subject,
+            "role": role,
+            "ts": _ms(row.get("time")) or 0,
+            "text": str(row.get("text") or ""),
+            "thinking": thinking,
+            "tools": [
+                _public_tool(call.get("id"), call.get("name"), call.get("status"), call.get("previewData"),
+                             call.get("inputBytes"), None, calls[i].get("outputBytes"), has_ref=False)
+                for i, call in enumerate(calls) if isinstance(call, dict)
+            ],
+            "model": row.get("model") if isinstance(row.get("model"), str) else None,
+            "input_tokens": None,
+            "output_tokens": None,
+            "cache_read_tokens": None,
+            "partial": (row.get("partial") is True) if isinstance(row.get("partial"), bool) else None,
+            "copy": "historical",
+        }, engine=None))
+        total = max(total, int(row.get("seq") or 0) + 1)
+    return turns, total, total
+
+
+def session_turns(
+    room: Room, sid: str, row: dict[str, Any] | None, position: Any,
+) -> tuple[list[dict[str, Any]], Any, int, dict[str, Any], str, str, dict[str, Any]]:
+    """One request's one copy decision: its turns, position, count, meta, source, copy and marks."""
+    if row is None:
+        record = history_record(sid)
+        if record is None:
+            raise MarkBridgeError(404, "no_session_row", f"no recorded session or archived copy for {sid}")
+        marks = _read_session_marks(room, sid)
+        backend = _record_text(record, "backend")
+        turns, position_out, total = history_turns(sid, position, key=_record_key(record, sid), backend=backend)
+        meta = history_meta(sid, record, marks.get("session"))
+        return turns, position_out, total, meta, "history", "historical", marks
+    decision = copy_decision(room, sid, row)
+    marks = _read_session_marks(room, sid)
+    if decision["copy"] == "historical":
+        record = history_record(sid)
+        if record is None:
+            raise MarkBridgeError(
+                404, "copy_unavailable",
+                f"{sid} is recorded {decision.get('reason')} and History holds no archived copy")
+        backend = _record_text(record, "backend")
+        turns, position_out, total = history_turns(sid, position, key=_record_key(record, sid), backend=backend)
+        meta = {**session_meta(row, marks.get("session")), "copy": "historical", "archived": True}
+        return turns, position_out, total, meta, "history", "historical", marks
+    turns, position_out, total = live_turns(room, row, position)
+    meta = session_meta(row, marks.get("session"))
+    return turns, position_out, total, meta, "engine", "live", marks
+
+
+# --------------------------------------------------------------------------- payload builders
+
+
+def _time_spark(rows: list[dict[str, Any]]) -> dict[str, Any]:
+    """Fixed-width buckets of when these open sessions started (their own recorded started_at)."""
+    starts = sorted(value for value in (_ms(row.get("started_at")) for row in rows) if value)
+    if not starts:
+        return {"available": False, "reason": "no recorded session start", "start_ms": None, "end_ms": None,
+                "duration_ms": 0, "seat_count": 0, "active_count": 0, "buckets": []}
+    first, last = starts[0], starts[-1]
+    span = max(1, last - first)
+    buckets = [0] * TIME_SPARK_BINS
+    for value in starts:
+        buckets[min(TIME_SPARK_BINS - 1, int((value - first) * TIME_SPARK_BINS / span))] += 1
+    return {"available": True, "start_ms": first, "end_ms": last, "duration_ms": last - first,
+            "seat_count": len(starts), "active_count": len(starts), "buckets": buckets}
+
+
+# @beacon[
+#   id=opc-v2@programs_payload,
+#   slice_labels=opc-v2,opc-v2-reader,opc-v2-programs,opc-programs,
+#   kind=ast,
+#   comment=Builds /api/v2/programs from one request's Room reads: every program page, the unclosed sessions it attributes, the global marks, and each program's own seat cards and start-time spark; the payload's own fingerprint is the poll marker and nothing is stored.,
+# ]
+def programs_payload(room: Room) -> dict[str, Any]:
+    """`GET /api/v2/programs`: Room programs, their open sessions, and the global marks beside them."""
+    programs = drain(room, "programs")
+    sessions = answer_items(room.open_sessions(), "Room.open_sessions")
+    marks = marks_bridge.read_global_marks(marks_bridge.USE_DEFAULT_ENGINE_DB, room=room)
+    session_marks = marks.get("sessions") or {}
+    program_marks = marks.get("programs") or {}
+    by_program: dict[str, list[dict[str, Any]]] = {}
+    for row in sessions:
+        program = row.get("program")
+        if isinstance(program, str) and program:
+            by_program.setdefault(program, []).append(row)
+    entries: list[dict[str, Any]] = []
+    for program in programs:
+        handle = program.get("id")
+        if not isinstance(handle, str):
+            continue
+        members = sorted(by_program.get(handle, []), key=lambda item: str(item.get("id") or ""))
+        projected = [session_meta(row, session_marks.get(row.get("id"))) for row in members]
+        entry_marks = program_marks.get(handle) or {}
+        started = [value for value in (_ms(row.get("started_at")) for row in members) if value]
+        entries.append({
+            "handle": handle,
+            "name": program.get("title"),
+            "title": program.get("title"),
+            "status": program.get("shows"),
+            "shows": program.get("shows"),
+            "lifecycle": program.get("lifecycle"),
+            "kind": program.get("kind"),
+            "started_at": program.get("started_at"),
+            "paused_until": program.get("paused_until"),
+            "stance": program.get("stance"),
+            "conductor_id": program.get("lead"),
+            "lead": program.get("lead"),
+            "updated_at": max(started) if started else _ms(program.get("started_at")),
+            "open_count": len(projected),
+            "session_count": len(projected),
+            "active_sessions": [row.get("id") for row in members],
+            "sessions": projected,
+            "seat_cards": projected[:3],
+            "seat_count": len(projected),
+            "time_spark": _time_spark(members),
+            "token_spark": dict(TOKEN_SPARK),
+            "marks": {
+                "starred": bool(entry_marks.get("starred")),
+                "keep": bool(entry_marks.get("keep")),
+                "pinned": bool(entry_marks.get("pinned")),
+                "bookmarked": bool(entry_marks.get("bookmarked")),
+                "tags": list(entry_marks.get("tags") or []),
+            },
+        })
+    entries.sort(key=lambda item: (not bool(item["open_count"]), str(item.get("handle") or "")))
+    recent = [session_meta(row, session_marks.get(row.get("id"))) for row in sessions if not row.get("program")]
+    recent.sort(key=lambda item: (-(item.get("created_at") or 0), str(item.get("id") or "")))
+    payload = {
+        "ok": True,
+        "programs": entries,
+        "recent": recent,
+        "tag_defs": marks.get("tag_defs") or [],
+        "round_reads_since": marks.get("round_reads_since"),
+        "capabilities": {"card": True, "program_cards": True, "reports": True, "owed": True,
+                         "card_summary": False},
+        "reports_available": True,
+        "card_summary_available": False,
+        "seat_cards": {entry["handle"]: entry["seat_cards"] for entry in entries},
+        "time_spark": {
+            "available": any(entry["time_spark"]["available"] for entry in entries),
+            "bins": TIME_SPARK_BINS,
+            "by_program": {entry["handle"]: entry["time_spark"] for entry in entries},
+        },
+        "token_spark": dict(TOKEN_SPARK),
+    }
+    payload["rev"] = _fingerprint({key: value for key, value in payload.items() if key != "rev"})
+    return payload
+
+
+def program_card(room: Room, handle: str) -> dict[str, Any]:
+    """`GET /api/v2/programs/<P>/card`: Room.program(P) membership and Room.card(P) detail."""
+    program = room.program(handle)
+    if not (isinstance(program, dict) and program.get("ok") is True):
+        error = program.get("error") if isinstance(program, dict) else None
+        if str((error or {}).get("code") or "") == "not_found":
+            raise MarkBridgeError(404, "not_found", f"program not found: {handle}")
+        raise _room_failure(program, "Room.program")
+    card = room.card(handle)
+    if isinstance(card, dict) and card.get("ok") is True:
+        data = dict(card.get("data") or {})
+        owed = data.pop("owed", None)
+        reports = data.pop("reports", None)
         return {
             "ok": True,
             "available": True,
-            "scope": "conversation",
-            "session_id": sid,
-            "session_name": sess_name,
-            "program": prog,
-            "is_manager": is_mgr,
-            "rev": f"{entry['rev']}:{rounds_rev}",
-            "round_reads_since": since,
-            "tag_defs": tag_defs,
-            "unread_count": unread_count,
-            "items": items_out,
+            "found": True,
+            "program": handle,
+            "program_row": program.get("data"),
+            "card": data,
+            "owed": list(owed.get("items") or []) if isinstance(owed, dict) else list(owed or []),
+            "reports": list(reports or []),
         }
+    error = card.get("error") if isinstance(card, dict) else None
+    if str((error or {}).get("code") or "") == "not_found":
+        return {"ok": True, "available": True, "found": False, "program": handle,
+                "program_row": program.get("data"), "card": None, "owed": [], "reports": []}
+    raise _room_failure(card, "Room.card")
+
+
+def reports_payload(room: Room, *, home_program: str | None, program: str | None,
+                    state: str | None, limit: int) -> dict[str, Any]:
+    """`GET /api/v2/reports`: the one universal Room.reports(home_program, program, state, limit) read."""
+    if state is not None and str(state).strip():
+        state = str(state).strip().lower()
+        if state not in REPORT_STATES:
+            raise MarkBridgeError(400, "schema", "report state must be one of " + ", ".join(sorted(REPORT_STATES)))
+    else:
+        state = None
+    cap = max(1, min(int(limit), 200))
+    items = answer_items(room.reports(home_program=home_program, program=program, state=state, limit=cap),
+                         "Room.reports")
+    return {"ok": True, "available": True, "count": len(items), "items": items}
+
+
+def managers_payload(room: Room) -> dict[str, Any]:
+    """`GET /api/v2/managers`: the primary seat's holder and every open manager session beside it."""
+    seat = answer_data(room.seat("role:primary"), "Room.seat")
+    primary = seat.get("holder")
+    sessions = answer_items(room.open_sessions(role="manager"), "Room.open_sessions")
+    names = marks_bridge.read_global_marks(marks_bridge.USE_DEFAULT_ENGINE_DB, room=room).get("sessions") or {}
+    managers: list[dict[str, Any]] = []
+    for row in sessions:
+        entry = session_meta(row, names.get(row.get("id")))
+        managers.append({
+            "id": entry["id"],
+            "runtime": entry["runtime"],
+            "state": entry["state"],
+            "shows": entry["shows"],
+            "turn_live": entry["turn_live"],
+            "generation": entry["generation"],
+            "manager_session": entry["manager_session"],
+            "display": None,
+            "context": entry["context"],
+            "account": None,
+            "resumable": None,
+            "can_receive_now": None,
+            "is_primary": entry["id"] == primary,
+            "tenure_state": None,
+            "tenure_number": entry["seat_number"],
+            "tenure_title": entry["label"],
+            "title": entry["title"],
+            "recency": row.get("started_at"),
+            "started_at": row.get("started_at"),
+            "ended_at": None,
+            "display_name": entry["display_name"],
+        })
+    managers.sort(key=lambda item: (not item["is_primary"], -(float(item.get("recency") or 0)), item["id"]))
+    return {"ok": True, "available": True, "rev": _fingerprint(managers), "managers": managers}
+
+
+def _turn_preview(text: str) -> tuple[str, str]:
+    clean = str(text or "").strip()
+    if len(clean) <= 360:
+        return clean, ""
+    return clean[:220].rstrip(), clean[-120:].lstrip()
+
+
+# @beacon[
+#   id=opc-v2@rounds_payload,
+#   slice_labels=opc-v2,opc-v2-reader,opc-v2-rounds,
+#   kind=ast,
+#   comment=Builds /api/v2/rounds: one conversation's turns joined with its fresh Room turn marks (Manager-only read dots) or every starred/noted/tagged turn with its own Room session; one request, zero caches.,
+# ]
+def rounds_payload(room: Room, *, scope: str, session_id: str | None) -> dict[str, Any]:
+    """`GET /api/v2/rounds`: one conversation's turns with their marks, or every starred/noted/tagged turn."""
+    turn_items = marks_bridge.read_turn_items(marks_bridge.USE_DEFAULT_ENGINE_DB, room=room)
+    if scope == "all":
+        return _rounds_all(room, turn_items)
+    return _rounds_conversation(room, session_id, turn_items)
+
+
+def _rounds_all(room: Room, turn_items: dict[str, Any]) -> dict[str, Any]:
+    items = turn_items.get("items") if isinstance(turn_items.get("items"), dict) else {}
+    names = turn_items.get("session_names") if isinstance(turn_items.get("session_names"), dict) else {}
+    noted = items
+    rows: list[dict[str, Any]] = []
+    sessions: dict[str, dict[str, Any]] = {}
+    for subject, item in noted.items():
+        if not isinstance(subject, str) or not isinstance(item, dict):
+            continue
+        if not (item.get("starred") or (item.get("note") or "").strip() or item.get("tags")):
+            continue
+        sid = str(item.get("session_id") or "")
+        if sid and sid not in sessions:
+            sessions[sid] = session_row(room, sid) or history_session(sid) or {}
+        meta = item.get("meta") if isinstance(item.get("meta"), dict) else {}
+        label = meta.get("label") if isinstance(meta.get("label"), dict) else {}
+        row = sessions.get(sid) or {}
+        entry = session_meta(row, names.get(sid)) if row else {}
+        excerpt = str(meta.get("excerpt") or "")
+        head, tail = _turn_preview(excerpt)
+        ts = int(float(meta["time"]) * 1000) if isinstance(meta.get("time"), (int, float)) else 0
+        rows.append({
+            "subject": subject,
+            "session_id": sid,
+            "session_name": entry.get("display_name") or label.get("title") or sid,
+            "manager_session": entry.get("manager_session"),
+            "program": entry.get("program"),
+            "runtime": entry.get("runtime"),
+            "role": meta.get("role") or "assistant",
+            "seq": meta.get("seq"),
+            "ts": ts,
+            "excerpt": head,
+            "excerpt_tail": tail,
+            "read": None,
+            "starred": bool(item.get("starred")),
+            "note": str(item.get("note") or ""),
+            "noted_at": item.get("noted_at"),
+            "note_version": item.get("note_version"),
+            "tags": list(item.get("tags") or []),
+            "set_at": item.get("set_at"),
+            "item_key": marks_bridge.addresses.to_wire(subject),
+            "_sort": max(float(item.get("noted_at") or 0), float(item.get("set_at") or 0), float(ts) / 1000.0),
+        })
+    rows.sort(key=lambda row: (-row["_sort"], str(row.get("subject") or "")))
+    for row in rows:
+        row.pop("_sort", None)
+    return {
+        "ok": True,
+        "available": True,
+        "scope": "all",
+        "rev": _fingerprint(rows),
+        "round_reads_since": turn_items.get("round_reads_since"),
+        "tag_defs": turn_items.get("tag_defs") or [],
+        "unread_count": 0,
+        "items": rows,
+    }
+
+
+def _rounds_conversation(room: Room, session_id: str | None, turn_items: dict[str, Any]) -> dict[str, Any]:
+    if not session_id:
+        raise MarkBridgeError(400, "schema", "conversation rounds take a session")
+    row = session_row(room, session_id)
+    turns, _position, _total, meta, _source, copy, marks = session_turns(room, session_id, row, None)
+    turn_marks = marks.get("turns") if isinstance(marks.get("turns"), dict) else {}
+    since = marks.get("round_reads_since")
+    manager_flag = meta.get("is_manager")
+    is_manager = manager_flag is True
+    noted = turn_items.get("items") if isinstance(turn_items.get("items"), dict) else {}
+    items: list[dict[str, Any]] = []
+    unread = 0
+    for turn in turns:
+        subject = turn.get("subject")
+        role = str(turn.get("role") or "assistant")
+        text = str(turn.get("text") or "")
+        mark = turn_marks.get(subject) if subject else None
+        entry = noted.get(subject) if subject else None
+        starred = bool(mark.get("starred")) if isinstance(mark, dict) else False
+        tags = list(mark.get("tags") or []) if isinstance(mark, dict) else []
+        note = str(entry.get("note") or "") if isinstance(entry, dict) else ""
+        if not text.strip() and not starred and not note.strip() and not tags:
+            continue
+        read_value: bool | None = None
+        if is_manager and role == "assistant" and text.strip() and subject:
+            explicit = mark.get("read") if isinstance(mark, dict) else None
+            if isinstance(explicit, bool):
+                read_value = explicit
+            else:
+                read_value = not (
+                    isinstance(since, (int, float)) and float(turn.get("ts") or 0) / 1000.0 >= float(since)
+                )
+            if not read_value:
+                unread += 1
+        head, tail = _turn_preview(text)
+        item = {
+            "subject": subject,
+            "session_id": session_id,
+            "session_name": meta.get("display_name") or session_id,
+            "program": meta.get("program"),
+            "runtime": meta.get("runtime"),
+            "role": role,
+            "seq": turn.get("seq"),
+            "ts": turn.get("ts"),
+            "excerpt": head,
+            "excerpt_tail": tail,
+            "read": read_value,
+            "starred": starred,
+            "note": note,
+            "noted_at": entry.get("noted_at") if isinstance(entry, dict) else None,
+            "note_version": entry.get("note_version") if isinstance(entry, dict) else None,
+            "tags": tags,
+            "set_at": entry.get("set_at") if isinstance(entry, dict) else None,
+            "item_key": turn.get("item_key"),
+        }
+        if "[desk:DR-" in text or "From Desk-" in text:
+            item["desk_source"] = text[:8000]
+        items.append(item)
+    return {
+        "ok": True,
+        "available": True,
+        "scope": "conversation",
+        "session_id": session_id,
+        "session_name": meta.get("display_name") or session_id,
+        "program": meta.get("program"),
+        "is_manager": manager_flag,
+        "copy": copy,
+        "rev": _fingerprint(items),
+        "round_reads_since": since,
+        "tag_defs": marks.get("tag_defs") or [],
+        "unread_count": unread,
+        "items": items,
+    }
+
+
+def note_payload(room: Room, subject_kind: str, subject_id: str, *, include_parts: bool,
+                 include_captured: bool) -> dict[str, Any]:
+    """`GET /api/v2/notes/<kind>/<id>`: one note row through Room.note, captured body decoded when asked."""
+    kind = str(subject_kind or "").strip()
+    sid = str(subject_id or "").strip()
+    if not NOTE_KIND_RE.fullmatch(kind):
+        raise MarkBridgeError(400, "schema", f"invalid note subject_kind: {subject_kind!r}")
+    if not sid or len(sid) > 512:
+        raise MarkBridgeError(400, "schema", "subject_id must be a non-empty string")
+    answer = room.note(kind, sid, include_parts=include_parts, include_captured=include_captured)
+    if not (isinstance(answer, dict) and answer.get("ok") is True):
+        raise _room_failure(answer, "Room.note")
+    data = dict(answer.get("data") or {})
+    captured = data.get("captured")
+    body = None
+    if isinstance(captured, str) and captured.strip():
+        try:
+            parsed = json.loads(captured)
+            body = parsed if isinstance(parsed, dict) else None
+        except ValueError as error:
+            raise MarkBridgeError(503, "captured_body_unreadable", f"{kind}:{sid}: {error}") from error
+    data["captured_body"] = body
+    return {"ok": True, "available": True, "note": data}
+
+
+def decision_payload(room: Room, ruling_id: str, *, settings_path: Path | str | None = None) -> dict[str, Any]:
+    """`GET /api/v2/decisions/<id>`: a Desk ruling by id, or the retired Docket's own C7 archive row."""
+    clean = str(ruling_id or "").strip().upper()
+    if not DECISION_ID_RE.fullmatch(clean):
+        raise MarkBridgeError(400, "schema", "expected decision id D-<n> or ruling id DR-YYYYMMDD-NNN")
+    if clean.startswith("DR-"):
+        answer = room.desk_ruling(clean)
+        if not (isinstance(answer, dict) and answer.get("ok") is True):
+            raise _room_failure(answer, "Room.desk_ruling")
+        if answer.get("data") is None:
+            raise MarkBridgeError(404, "not_found", f"no Desk ruling is recorded as {clean}")
+        return {"ok": True, "available": True, "id": clean, "copy": "live", "decision": answer["data"]}
+    return {"ok": True, "available": True, "id": clean, "copy": "historical",
+            "note": HISTORY_COPY_LABEL, "decision": _docket_decision(clean, settings_path)}
+
+
+def _docket_decision(decision_id: str, settings_path: Path | str | None = None) -> dict[str, Any]:
+    """The retired Docket's decision row from C7's own archive file, labelled historical."""
+    import oc_history_settings  # the one settings loader for the Manager Library
+
+    settings = oc_history_settings.load(settings_path)
+    folder = Path(settings.library_dir).expanduser() / "retired" / "docket"
+    files = sorted(folder.glob("decisions.*.json.gz")) if folder.is_dir() else []
+    if not files:
+        raise MarkBridgeError(404, "not_found",
+                              f"the Docket is retired and {decision_id} has no archived row under {folder}")
+    path = files[-1]
+    try:
+        document = json.loads(gzip.decompress(path.read_bytes()).decode("utf-8"))
+    except (OSError, ValueError, EOFError) as error:
+        raise MarkBridgeError(503, "docket_archive_unreadable", f"{path}: {error}") from error
+    rows = document if isinstance(document, list) else document.get("decisions") if isinstance(document, dict) else None
+    if not isinstance(rows, list):
+        raise MarkBridgeError(503, "docket_archive_shape_not_known",
+                              f"{path} is not the archived decision rows this route reads")
+    for row in rows:
+        if isinstance(row, dict) and str(row.get("id") or row.get("decision_id") or "").upper() == decision_id:
+            return row
+    raise MarkBridgeError(404, "not_found", f"{decision_id} is not in {path.name}")
+
+
+def session_payload(room: Room, sid: str) -> dict[str, Any]:
+    """`GET /api/v2/sessions/<sid>`: the recorded row with its chosen copy, or the archive's own record."""
+    row = session_row(room, sid)
+    marks = _read_session_marks(room, sid)
+    if row is not None:
+        decision = copy_decision(room, sid, row)
+        meta = session_meta(row, marks.get("session"))
+        if decision["copy"] == "historical":
+            meta = {**meta, "copy": "historical", "archived": True}
+            return {"ok": True, "session": meta, "context": meta.get("context"), "source": "history",
+                    "copy": "historical", "rev": _fingerprint(meta)}
+        return {"ok": True, "session": meta, "context": meta.get("context"), "source": "room",
+                "copy": "live", "rev": _fingerprint(meta)}
+    record = history_record(sid)
+    if record is None:
+        raise MarkBridgeError(404, "no_session_row", f"no recorded session or archived copy for {sid}")
+    meta = history_meta(sid, record, marks.get("session"))
+    return {"ok": True, "session": meta, "context": meta.get("context"), "source": "history",
+            "copy": "historical", "rev": _fingerprint(meta)}
+
+
+# @beacon[
+#   id=opc-v2@turns_payload,
+#   slice_labels=opc-v2,opc-v2-reader,opc-v2-conversation,
+#   kind=ast,
+#   comment=Serve /api/v2/sessions/<sid>/turns: the one copy decision (history_archive.select_copy over the recorded row, its purge row and its transcript_path) then either one live engine read through the one decoders at that engine's own position (Claude record uuid, Neon step index, OpenCode whole list) or the archive's labelled historical copy; unchanged answers are recognised by the answer's own fingerprint and a position the source no longer holds answers 409 position_unknown.,
+# ]
+def turns_payload(room: Room, sid: str, *, position: Any = None, client_rev: int | None = None,
+                  after_seq: int | None = None) -> dict[str, Any]:
+    """`GET /api/v2/sessions/<sid>/turns`: the engine's own records, optionally after one position."""
+    row = session_row(room, sid)
+    turns, position_out, total, meta, source, copy, _marks = session_turns(room, sid, row, position)
+    meta = {**meta, "copy": copy}
+    reset = position is None and copy == "historical"
+    rev = _fingerprint([
+        (turn.get("seq"), turn.get("subject"), turn.get("text"), turn.get("thinking"),
+         [(tool.get("id"), tool.get("status")) for tool in turn.get("tools") or ()])
+        for turn in turns
+    ])
+    last_seq = turns[-1]["seq"] if turns else -1
+    if position is None and client_rev is not None and client_rev == rev and (
+            after_seq is None or after_seq >= last_seq):
+        return {"ok": True, "changed": False, "session_id": sid, "context": meta.get("context"),
+                "rev": rev, "reset_epoch": 0, "turn_count": total, "turns": [], "has_more": False,
+                "position": position_out, "source": source, "copy": meta.get("copy")}
+    return {
+        "ok": True,
+        "changed": True,
+        "reset": reset,
+        "reset_epoch": 0,
+        "session_id": sid,
+        "session": meta,
+        "context": meta.get("context"),
+        "rev": rev,
+        "turn_count": total,
+        "turns": turns,
+        "has_more": False,
+        "position": position_out,
+        "source": source,
+        "copy": meta.get("copy"),
+    }
+
+
+# @beacon[
+#   id=opc-v2@tool_payload,
+#   slice_labels=opc-v2,opc-v2-reader,
+#   kind=ast,
+#   comment=Serve /api/v2/sessions/<sid>/tools/<call_id>: the call's whole input and output from its own engine read (transcript, Neon step, or OpenCode message route), bounded to 2 MiB per field, 404 tool_call_not_found when that engine no longer holds the call.,
+# ]
+def tool_payload(room: Room, sid: str, call_id: str) -> dict[str, Any]:
+    """`GET /api/v2/sessions/<sid>/tools/<call_id>`: one tool call's whole body from its own engine."""
+    row = session_row(room, sid)
+    if row is None:
+        if history_session(sid) is not None:
+            raise MarkBridgeError(404, "tool_call_not_found",
+                                  "an archived conversation carries tool previews only; no live body exists")
+        raise MarkBridgeError(404, "no_session_row", f"no recorded session or archived copy for {sid}")
+    if copy_decision(room, sid, row)["copy"] != "live":
+        raise MarkBridgeError(404, "tool_call_not_found",
+                              "a historical copy carries tool previews only; no live body exists")
+    engine = row.get("engine")
+    if engine == "claude":
+        pairs, _position, _total = _claude_reading(row, None)
+        for _seq, item in pairs:
+            for tool in item.get("tool_calls") or ():
+                if tool.get("tool_use_id") == call_id:
+                    return _tool_detail(call_id, tool.get("name"), tool.get("status"),
+                                        tool.get("input"), tool.get("result"))
+        raise MarkBridgeError(404, "tool_call_not_found", f"no Claude call {call_id!r} in this transcript")
+    if engine == "antigravity":
+        pairs, _position, _total = _neon_reading(row, None)
+        for _seq, event in pairs:
+            for body in event.get("_tool_bodies") or ():
+                call = body.get("call") if isinstance(body, dict) and isinstance(body.get("call"), dict) else {}
+                if call.get("id") == call_id:
+                    return _tool_detail(call_id, call.get("name"), call.get("status"),
+                                        body.get("input"), body.get("output"))
+        raise MarkBridgeError(404, "tool_call_not_found", f"no Neon call {call_id!r} in this transcript")
+    if engine == "opencode":
+        try:
+            reading = opencode_records.read_conversation(sid)
+        except opencode_records.OpenCodeReadError as error:
+            raise MarkBridgeError(503, "opencode_read_failed", str(error)) from error
+        for message in reading.get("messages") or ():
+            message_id = str(message.get("id") or "")
+            for index, part in enumerate(message.get("content") or ()):
+                if not isinstance(part, dict) or part.get("type") != "tool":
+                    continue
+                part_id = part.get("id") or part.get("callID") or f"{message_id}:{index}"
+                if part_id != call_id:
+                    continue
+                state = part.get("state") if isinstance(part.get("state"), dict) else {}
+                output = state.get("output")
+                if output is None:
+                    output = state.get("content")
+                if output is None:
+                    output = state.get("error")
+                return _tool_detail(call_id, part.get("name") or part.get("tool"),
+                                    state.get("status"), state.get("input"), output)
+        raise MarkBridgeError(404, "tool_call_not_found", f"no OpenCode call {call_id!r} in this session")
+    raise MarkBridgeError(503, "unknown_engine", f"session engine {engine!r} is not recorded")
+
+
+def _tool_detail(tool_id: str, name: Any, status: Any, input_value: Any, output_value: Any) -> dict[str, Any]:
+    in_text, in_bytes, in_truncated = _truncate(_json_text(input_value))
+    out_text, out_bytes, out_truncated = _truncate(_json_text(output_value))
+    return {
+        "ok": True,
+        "tool": {
+            "id": tool_id,
+            "name": str(name or "tool"),
+            "status": _TOOL_STATUS.get(str(status or ""), str(status or "unknown")),
+            "available": True,
+            "input": in_text,
+            "input_bytes": in_bytes,
+            "input_truncated": in_truncated,
+            "output": out_text,
+            "output_bytes": out_bytes,
+            "output_truncated": out_truncated,
+        },
+    }
+
+
+def probe_room(room: Room) -> dict[str, Any]:
+    """One live Room probe for the health route: the store answers a real indexed query or refuses."""
+    programs = answer_items(room.programs(limit=1), "Room.programs")
+    return {"ok": True, "programs": len(programs)}
+
+
+# --------------------------------------------------------------------------- star / note capture
+
+
+# @beacon[
+#   id=opc-v2@turn_capture,
+#   slice_labels=opc-v2,opc-v2-reader,opc-marks,
+#   kind=ast,
+#   comment=The V1 capture (fields and body) for one turn: subject, read from that turn's own engine record through the same conversation projection every V2 view uses, so marks_bridge stores what this returns and no second parser exists.,
+# ]
+def turn_capture(room: Room, subject: str) -> dict[str, Any] | None:
+    """The V1 capture (`fields`, `body`) for one `turn:` subject, read from that turn's own engine record.
+
+    One conversation projection serves every V2 caller, so no second parser exists beside it; the
+    resolver belongs to the reader, and `marks_bridge` only stores what it returns.
+    """
+    if not isinstance(subject, str) or not subject.startswith("turn:"):
+        return None
+    rest = subject[len("turn:"):]
+    sid, separator, native = rest.partition("@")
+    if not separator or not sid or not native or "/" in native:
+        return None
+    row = session_row(room, sid)
+    if row is None:
+        return None
+    try:  # a star on a historical turn is captured from the client's own shown text, never a live re-read
+        if copy_decision(room, sid, row)["copy"] != "live":
+            return None
+        turns, _position, _total = live_turns(room, row, None)
+    except MarkBridgeError:
+        return None
+    for turn in turns:
+        if turn.get("subject") != subject:
+            continue
+        engine = row.get("engine")
+        session_key = f"{engine}:{sid}"
+        label: dict[str, str] = {}
+        title = row.get("label")
+        if isinstance(title, str) and title.strip() and title.isprintable():
+            label["title"] = title.strip()[:400]
+        role = row.get("role")
+        if isinstance(role, str) and role.strip() and role.isprintable():
+            label["role"] = role.strip()[:40]
+        program = row.get("program")
+        if isinstance(program, str):
+            matched = marks_bridge.CORE_RE.fullmatch(program.strip())
+            if matched and len(matched.group(1)) == 6:
+                label["program"] = matched.group(1)
+        name_mark = marks_bridge.read_session_marks(marks_bridge.USE_DEFAULT_ENGINE_DB, sid, room=room)
+        manager_session = (name_mark.get("session") or {}).get("manager_session")
+        if isinstance(manager_session, str) and manager_session.strip() and manager_session.isprintable():
+            label["managerSession"] = manager_session.strip()[:80]
+        text = str(turn.get("text") or "")
+        seq = turn.get("seq") if isinstance(turn.get("seq"), int) else 0
+        seconds = float(turn.get("ts") or 0) / 1000.0
+        now = float(time.time())
+        wire_key = marks_bridge.addresses.to_wire(subject, engine=engine)
+        fields = {
+            "kind": "message",
+            "role": turn.get("role") or "assistant",
+            "time": seconds,
+            "excerpt": text[:marks_bridge.EXCERPT_LIMIT],
+            "availability": "complete",
+            "session": session_key,
+            "backend": engine,
+            "seq": seq,
+            "label": label,
+            "completeness": "full",
+        }
+        body = {
+            "schemaVersion": 1,
+            "key": wire_key,
+            "kind": "message",
+            "role": turn.get("role") or "assistant",
+            "text": text,
+            "textBytes": len(text.encode("utf-8")),
+            "parts": None,
+            "time": seconds,
+            "model": turn.get("model"),
+            "effort": None,
+            "savedAt": now,
+            "completeness": "full",
+            "source": {"backend": engine, "session": session_key, "seq": seq},
+        }
+        return {"fields": fields, "body": body}
+    return None

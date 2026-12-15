@@ -1,249 +1,223 @@
-"""🎛️ 📥 Standing agents in the Manager App: the allocator's and the inbox's health, and the inbox's history.
+"""🎛️ 📥 Standing agents in the Manager App: each held role's seat, the engine loop, and the inbox's messages.
 
-    GET /api/standing-agents[?refresh=1]                      every held role's reading from the App Room Hub's health snapshot
-    GET /api/standing-agents/inbox-log?since=24h|7d|all[&refresh=1]   the inbox's history: `inbox_agent log --json`
+    GET /api/standing-agents                     every declared held role's seat, read from the core now
+    GET /api/standing-agents/inbox-log?since=24h|7d|all   the messages the core addresses to role:inbox
 
-server.Handler._standing_agents_route → StandingAgents.status() / .inbox_log(since). Status reads the App Room Hub's
-cached health_snapshot — Room.health's per-role reading and Room.holder's tenure (the one standing source, W1-F1) —
-status, session, page, title, reason, the wake and batch times — in the shape the page reads; the inbox's history is
-the one `bash scripts/oc.sh inbox_agent log --json --since …` child, in its own process group on a worker thread. The
-roles are the held roles declared by config/standing_roles.toml (`usage_db_sources.standing_roles`), never a hardcoded
-pair: a new standing role appears with no code edit. Nothing here is a second store of program or conversation truth.
-A reading answers again for STATUS_SECONDS (a log window for LOG_SECONDS), so the desktop and the phone polling together
-start one child; identical reads in flight share it; refresh=1 reads again. A child silent for CHILD_SECONDS is stopped
-with its group and answered as unavailable. The browser names no flag, path or command: only `since`, one of three fixed
-windows.
+server.Handler._standing_agents_route → StandingAgents.status() / .inbox_log(since). A role's answer is
+``Room.seat("role:‹name›")`` and, for a holder, ``Room.session(holder)``; the engine loop is the
+operating system's own ``systemctl show -p ActiveState,SubState,Result,NRestarts,InvocationID
+oc-engine`` (Desk D-585 Note 1). The inbox's history is ``Room.messages`` for the core rows addressed to
+``role:inbox`` — the core's own state words, never a private event log. The declared roles are
+``config/standing_roles.toml`` through ``usage_db_sources.standing_roles``, never a hardcoded pair.
+
+Nothing is cached, reused or watched: every request reads the core and the operating system again, and
+a read that cannot answer says so by name. The one child runner left here is the App's synchronous
+``oc.sh`` reader (``backup_status`` uses it); it finishes by its own answer or a transport error, never
+by a caller's clock.
 """
 from __future__ import annotations
 
-from collections.abc import Mapping
-import json
-import os
 from pathlib import Path
-import signal
 import subprocess
-import threading
+import sys
 import time
 
 REPO = Path(__file__).resolve().parents[1]
 OC_SH = REPO / 'scripts' / 'oc.sh'
 SCHEMA = 1
-STATUS_SECONDS = 15.0   # one status reading answers again for this long (the page polls every 20 s while shown)
-LOG_SECONDS = 10.0      # one log window answers again for this long
-CHILD_SECONDS = 60.0    # a status or log child that has not answered by then is stopped
+# The core's own messages.state vocabulary (engine.room._MESSAGE_STATES): the words the App may read.
+MESSAGE_STATES = ('waiting', 'passing', 'passed', 'not known', 'returned')
+INBOX = 'role:inbox'
 WORDS = ('covering', 'in_wake', 'starting', 'overdue', 'stopped', 'unknown')
-SINCE = {'24h': '24h', '7d': '7d', 'all': '0'}  # the page's window → the CLI's --since (0 = everything)
+SINCE = {'24h': 24 * 60 * 60, '7d': 7 * 24 * 60 * 60, 'all': None}
 
+_SCRIPTS = str(REPO / 'scripts')
+if _SCRIPTS not in sys.path:
+    sys.path.insert(0, _SCRIPTS)
 
-def standing_roles():
-    """The held standing roles declared by config/standing_roles.toml, newest declaration first-class.
-
-    One source (``usage_db_sources.standing_roles``, the same reading Tokens' standing lanes and the
-    allocator use), never a hardcoded pair: a role added to the file appears here with no code edit.
-    An unreadable declaration file answers no roles — never an invented one."""
-    try:
-        from usage_db_sources import standing_roles as declared
-        return tuple(sorted(declared()))
-    except Exception:  # noqa: BLE001 — unreadable declarations: no role is shown, never a guessed one
-        return ()
-
-
-def _utc(value):
-    """Room's epoch-seconds fact as the CLI's UTC words (None when it has no such fact)."""
-    if type(value) not in (int, float) or not value:
-        return None
-    from datetime import datetime, timezone
-    return datetime.fromtimestamp(float(value), tz=timezone.utc).strftime('%Y-%m-%d %H:%M UTC')
-
-
-def _holder_data(value):
-    """One Hub standing entry as the holder's data payload (a {data: …} envelope is unwrapped)."""
-    if isinstance(value, Mapping) and 'number' not in value and isinstance(value.get('data'), Mapping):
-        return value['data']
-    return value if isinstance(value, Mapping) else {}
-
-
-# @beacon[
-#   id=opc-pane@standing_agents.room_status,
-#   slice_labels=opc-app-surface,opc-pane,opc-allocator-agent,opc-room-api,
-#   kind=ast,
-#   comment=Every declared role's reading from the App Room Hub's health_snapshot in RAM: the cached Room.health role reading (preserving every shared WORDS state including in_wake, also published by app_metadata) and the per-role holder tenure (number, session, page, backend, phase) with zero request-thread Store.reader()/Room.holder opens and zero idle SQLite polls; an unavailable Hub raises, so the route reports unavailable rather than inventing a role.,
-# ]
-def room_status(roles=None, *, snapshot=None):
-    """Every declared role's reading from the App Room Hub's health snapshot — the one standing source.
-
-    The status word (including in_wake), holder identity, page, reason, holder existence/resumability and the wake/batch
-    times all come from the Hub's cached Room.health + Room.holder projection (W1-F1); no parallel ``standing health`` CLI
-    result is read for status. Raises when the Hub cannot answer, so the route reports unavailable rather than
-    inventing a role. A test may hand a focused snapshot in."""
-    from app_room_hub import get_hub
-    declared = tuple(roles) if roles is not None else tuple(sorted(standing_roles()))
-    reading = snapshot if snapshot is not None else get_hub().health_snapshot(max_age=5.0)
-    if not isinstance(reading, Mapping):
-        raise RuntimeError('Room store unavailable')
-    health = (reading.get('health') or {}).get('data') or {}
-    standing = reading.get('standing') if isinstance(reading.get('standing'), Mapping) else {}
-    known = health.get('roles') if isinstance(health.get('roles'), Mapping) else {}
-    out = {}
-    for name in declared:
-        role = known.get(name) if isinstance(known.get(name), Mapping) else {}
-        holder = _holder_data(standing.get(name))
-        facts = role.get('facts') if isinstance(role.get('facts'), Mapping) else {}
-        number = holder.get('number')
-        state = role.get('state')
-        out[name] = {
-            'status': state if state in WORDS else 'unknown',
-            'session': holder.get('session'), 'page': holder.get('page'),
-            'title': f'{name.title()}-{number:03d}' if isinstance(number, int) else None,
-            'agent': None, 'reason': role.get('reason'),
-            'last_wake_at': _utc(facts.get('last_done_at')),
-            'next_wake_at': _utc(facts.get('next_due_at')),
-            'due_at': _utc(facts.get('due_at')),
-            'host': holder.get('backend') or None,
-            'open': facts.get('open'), 'unhandled': facts.get('unhandled'), 'out': facts.get('out'),
-            'holder_exists': role.get('holder_exists'),
-            'resumable_holder': role.get('resumable_holder'),
-            'backend': holder.get('backend'), 'phase': holder.get('phase')}
-    return out
+from engine.room import Room  # noqa: E402
 
 
 class StandingError(Exception):
-    """A refused request (its query), answered with its HTTP code."""
+    """A refused request (its query) or an unreadable core answer, with the HTTP code the route answers."""
 
     def __init__(self, code, message):
         super().__init__(message)
         self.code = code
 
 
-def run_child(argv, cwd, timeout=CHILD_SECONDS):
-    """One oc.sh child in its own process group → (returncode, stdout, stderr); returncode None when it did not answer
-    within `timeout` and was stopped. Both pipes are drained and the child reaped; its group is killed on any exit
-    path that leaves it running."""
+def open_room():
+    """One read-only Room snapshot for this request; the caller closes ``room.store``."""
+    return Room.open()
+
+
+def standing_roles():
+    """The held standing roles declared by config/standing_roles.toml, newest declaration first-class.
+
+    One source (``usage_db_sources.standing_roles``, the same reading the allocator and Tokens use): a role
+    added to the file appears here with no code edit. An empty answer is refused by name, never shown as
+    "no standing roles".
+    """
+    from usage_db_sources import standing_roles as declared
+    roles = tuple(sorted(declared()))
+    if not roles:
+        raise StandingError(503, 'unavailable',
+                            'config/standing_roles.toml declared no held standing roles; no role is shown')
+    return roles
+
+
+def engine_reading():
+    """The engine loop's own systemd facts, read once per request (Desk D-585 Note 1; display only, never stored)."""
+    try:
+        done = subprocess.run(
+            ['systemctl', 'show', 'oc-engine',
+             '--property=ActiveState,SubState,Result,NRestarts,InvocationID'],
+            stdin=subprocess.DEVNULL, capture_output=True, text=True, encoding='utf-8', errors='replace')
+    except OSError as error:
+        return {'ok': False, 'error': f'{type(error).__name__}: {error}'[:300]}
+    if done.returncode != 0:
+        return {'ok': False, 'exit': done.returncode,
+                'error': ' '.join((done.stderr or '').split())[-300:] or 'systemctl show failed'}
+    values = {}
+    for line in (done.stdout or '').splitlines():
+        if '=' in line:
+            key, value = line.split('=', 1)
+            values[key] = value
+    restarts = values.get('NRestarts', '')
+    return {'ok': True, 'activeState': values.get('ActiveState'), 'subState': values.get('SubState'),
+            'result': values.get('Result'),
+            'nRestarts': int(restarts) if restarts.isdigit() else None,
+            'invocationId': values.get('InvocationID')}
+
+
+def run_child(argv, cwd):
+    """One oc.sh child in its own process group → (returncode, stdout, stderr).
+
+    It finishes by its own answer or a transport error; there is no wall-clock cutoff and no retry.
+    """
     child = subprocess.Popen(argv, cwd=str(cwd), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                              stderr=subprocess.PIPE, text=True, encoding='utf-8', errors='replace',
                              start_new_session=True)
-    try:
-        try:
-            out, err = child.communicate(timeout=timeout)
-            return child.returncode, out, err
-        except subprocess.TimeoutExpired:
-            _kill(child)
-            out, err = child.communicate()
-            return None, out, (err or '') + f' (no answer within {timeout:.0f} s: stopped)'
-    finally:
-        if child.returncode is None:
-            _kill(child)
-            child.wait()
+    out, err = child.communicate()
+    return child.returncode, out, err
 
 
-def _kill(child):
-    try:
-        os.killpg(child.pid, signal.SIGKILL)
-    except OSError:
-        pass
-
-
-class _Job:
-    def __init__(self):
-        self.done = threading.Event()
-        self.reply = None    # (HTTP code, payload) once read
+def _role_reading(room, name):
+    """One held role's seat and holder facts; the status word states only what the core recorded."""
+    answer = room.seat('role:' + name)
+    if not isinstance(answer, dict) or answer.get('ok') is not True:
+        message = (answer or {}).get('message') if isinstance(answer, dict) else None
+        raise StandingError(503, 'unavailable', f"Room.seat('role:{name}') answered: {message or 'no reading'}")
+    seat = answer.get('data') or {}
+    number = seat.get('seat_number')
+    reading = {'status': 'stopped', 'session': None, 'page': None,
+               'title': f'{name.title()}-{number:03d}' if type(number) is int else None,
+               'agent': None, 'reason': 'no holder recorded',
+               'last_wake_at': None, 'next_wake_at': None, 'due_at': None,
+               'host': None, 'open': None, 'unhandled': None, 'out': None,
+               'holder_exists': False, 'resumable_holder': None, 'backend': None, 'phase': None}
+    holder = seat.get('holder') if seat.get('status') == 'held' else None
+    if not isinstance(holder, str) or not holder:
+        return reading
+    session_answer = room.session(holder)
+    if not isinstance(session_answer, dict) or session_answer.get('ok') is not True:
+        message = (session_answer or {}).get('message') if isinstance(session_answer, dict) else None
+        raise StandingError(503, 'unavailable', f'Room.session({holder}) answered: {message or "no reading"}')
+    session = session_answer.get('data') or {}
+    closing = session.get('close_requested_at') is not None
+    process = session.get('process')
+    if closing:
+        status, reason = 'stopped', 'its holder is closing'
+    elif process == 'gone':
+        status, reason = 'stopped', 'its holder process is gone'
+    elif process == 'not known':
+        status, reason = 'unknown', 'its holder process could not be read'
+    else:
+        status, reason = 'covering', None
+    return {**reading, 'status': status, 'session': holder, 'page': session.get('socket'),
+            'reason': reason, 'host': session.get('engine'), 'holder_exists': True,
+            'backend': session.get('engine')}
 
 
 # @beacon[
 #   id=opc-pane@StandingAgents,
 #   slice_labels=opc-pane,opc-allocator-agent,opc-app-surface,
 #   kind=ast,
-#   comment=GET /api/standing-agents and /api/standing-agents/inbox-log's owner: every held role (config/standing_roles.toml via usage_db_sources.standing_roles, never a hardcoded pair) read from the App Room Hub's health_snapshot in RAM — Room.health's role reading and Room.holder's tenure, the one standing source and its page/wake/batch facts, no parallel standing-health CLI result and no request-thread reader — and the inbox's `oc.sh inbox_agent log --json --since 24h|7d|0`, an own-process-group child on a worker thread, stopped after 60 s. Status is reused 15 s and a usable log window 10 s (refresh skips it), identical reads in flight share it, an unavailable Hub answers 502 unavailable rather than a guessed role, and nothing is stored.,
+#   comment=GET /api/standing-agents and its inbox log's owner, read fresh per request: every held role (config/standing_roles.toml via usage_db_sources.standing_roles, never a hardcoded pair) through Room.seat + Room.session (covering while an open holder holds the seat with a live process; stopped when none, closing or gone; unknown when its process cannot be read), the engine loop through systemctl show oc-engine, and the inbox history through Room.messages for role:inbox. Zero cache, TTL, worker thread, child status read or private event log; an unreadable core or declaration answers by name.,
 # ]
 class StandingAgents:
-    def __init__(self, *, runner=None, clock=time.time, start=None, oc_sh=OC_SH, cwd=REPO,
-                 status_seconds=STATUS_SECONDS, log_seconds=LOG_SECONDS, child_seconds=CHILD_SECONDS,
-                 roles=None, room=room_status):
-        self.runner = runner or run_child
-        self.clock = clock
-        self.start = start or (lambda work: threading.Thread(target=work, name='standing-agents', daemon=True).start())
-        self.oc_sh, self.cwd = Path(oc_sh), Path(cwd)
-        self.status_seconds, self.log_seconds, self.child_seconds = status_seconds, log_seconds, child_seconds
-        self.roles = tuple(roles) if roles is not None else standing_roles()
-        self.room = room
-        self.lock = threading.Lock()
-        self.jobs = {}       # key → the _Job in flight for it
-        self.kept = {}       # key → (kept_at, payload): its last reading, while it still answers
+    def __init__(self, *, room=None, roles=None, clock=None, engine=None):
+        self.room = room or open_room
+        self.roles = tuple(roles) if roles is not None else None
+        self.clock = clock or time.time
+        self.engine = engine or engine_reading
 
-    def argv(self, args):
-        return ['bash', str(self.oc_sh), *args]
+    def _roles(self):
+        return self.roles if self.roles is not None else standing_roles()
 
-    def status(self, *, refresh=False, gone=None, wait=0.25):
-        """Both agents' status → (HTTP code, payload), or None when the page went away while it waited."""
-        return self._answer(('status',), self._read_status, self.status_seconds, refresh, gone, wait)
+    def status(self):
+        """Both agents' seats and the engine loop → (HTTP code, payload)."""
+        read_at = int(self.clock() * 1000)
+        roles = self._roles()
+        try:
+            room = self.room()
+            try:
+                agents = {name: {'ok': True, 'readAt': read_at, 'status': _role_reading(room, name)}
+                          for name in roles}
+            finally:
+                room.store.close()
+        except StandingError:
+            raise
+        except Exception as error:  # noqa: BLE001 - an unreadable core is answered by name at the route
+            raise StandingError(503, 'unavailable',
+                                f'the standing roles could not be read: {type(error).__name__}: {error}') from None
+        return 200, {'schemaVersion': SCHEMA, 'ok': True, 'readAt': read_at,
+                     'engine': self.engine(), 'agents': agents}
 
-    def inbox_log(self, since='24h', *, refresh=False, gone=None, wait=0.25):
-        """The inbox's history over one window → (HTTP code, payload), or None when the page went away."""
+    def inbox_log(self, since='24h'):
+        """The core's messages addressed to role:inbox over one window → (HTTP code, payload)."""
         if since not in SINCE:
             raise StandingError(400, 'since is 24h, 7d or all')
-        return self._answer(('log', since), lambda: self._read_log(since), self.log_seconds, refresh, gone, wait)
-
-    def _answer(self, key, work, keep, refresh, gone, wait):
-        with self.lock:
-            now = self.clock()
-            kept = self.kept.get(key)
-            if kept is not None and not refresh and now - kept[0] < keep:
-                return kept[1][0], self._served(kept[1][1], True)
-            job, new = self.jobs.get(key), False
-            if job is None:
-                job, new = _Job(), True
-                self.jobs[key] = job
-        if new:  # outside the lock: the worker takes it again to publish
-            self.start(lambda: self._run(key, work, job))
-        while not job.done.wait(wait):
-            if gone is not None and gone():
-                return None
-        code, payload = job.reply
-        return code, self._served(payload, False)
-
-    def _served(self, payload, hit):
-        return {**payload, 'servedAt': int(self.clock() * 1000), 'cacheHit': hit}
-
-    def _run(self, key, work, job):
-        reply = None
-        try:
-            reply = work()
-        except Exception as error:  # noqa: BLE001 — a failed read is answered, never kept
-            reply = (502, {'schemaVersion': SCHEMA, 'ok': False, 'error': f'Standing agents could not run oc.sh: {error}'})
-        finally:
-            with self.lock:
-                if reply is not None and reply[0] == 200:
-                    self.kept[key] = (self.clock(), reply)
-                if self.jobs.get(key) is job:
-                    del self.jobs[key]
-            job.reply = reply or (502, {'schemaVersion': SCHEMA, 'ok': False, 'error': 'Standing agents stopped before oc.sh answered'})
-            job.done.set()
-
-    def _read_status(self):
-        """Every declared role's reading from the Hub's health snapshot; no parallel standing-health child."""
         read_at = int(self.clock() * 1000)
+        since_epoch = None if SINCE[since] is None else self.clock() - SINCE[since]
         try:
-            readings = self.room(self.roles)
-        except Exception as error:  # noqa: BLE001 — Hub unreadable: answered as unavailable, never guessed
-            return 502, {'schemaVersion': SCHEMA, 'ok': False,
-                         'error': f'Room could not answer the standing roles: {error}'}
-        agents = {name: {'ok': True, 'readAt': read_at, 'status': reading}
-                  for name, reading in (readings or {}).items()}
-        return 200, {'schemaVersion': SCHEMA, 'agents': agents}
+            room = self.room()
+            try:
+                events = []
+                for state in MESSAGE_STATES:
+                    events.extend(self._messages(room, state, since_epoch))
+            finally:
+                room.store.close()
+        except StandingError:
+            raise
+        except Exception as error:  # noqa: BLE001 - an unreadable core is answered by name at the route
+            raise StandingError(503, 'unavailable',
+                                f'the inbox messages could not be read: {type(error).__name__}: {error}') from None
+        events.sort(key=lambda row: (row.get('at') or 0, row.get('messageId') or 0))
+        return 200, {'schemaVersion': SCHEMA, 'since': since, 'ok': True, 'readAt': read_at, 'events': events}
 
-    def _read_log(self, since):
-        code, out, err = self.runner(self.argv(['inbox_agent', 'log', '--json', '--since', SINCE[since]]),
-                                     self.cwd, self.child_seconds)
-        read_at = int(self.clock() * 1000)
-        text = (out or '').strip()
-        try:
-            events = json.loads(text) if text else None
-        except ValueError:
-            events = None
-        if code == 0 and isinstance(events, list) and all(isinstance(e, dict) for e in events):
-            return 200, {'schemaVersion': SCHEMA, 'since': since, 'ok': True, 'readAt': read_at, 'events': events}
-        tail = ' '.join((err or '').split())[-300:]
-        what = 'no output' if not text else 'output that is not its log JSON'
-        exit_word = 'no exit: stopped' if code is None else f'exit {code}'
-        return 502, {'schemaVersion': SCHEMA, 'since': since, 'ok': False, 'readAt': read_at,
-                     'error': f'oc.sh inbox_agent log --json gave {what} ({exit_word})' + (f': {tail}' if tail else '')}
+    @staticmethod
+    def _messages(room, state, since_epoch):
+        """Every core message row in one state addressed to the inbox, keyset-paged through Room's own cursor."""
+        rows, cursor = [], None
+        while True:
+            answer = room.messages(to=INBOX, state=state, limit=500, cursor=cursor, created_after=since_epoch)
+            if not isinstance(answer, dict) or answer.get('ok') is not True:
+                message = (answer or {}).get('message') if isinstance(answer, dict) else None
+                raise StandingError(503, 'unavailable',
+                                    f'Room.messages(to={INBOX!r}, state={state!r}) answered: {message or "no reading"}')
+            rows.extend(_event(row) for row in answer.get('items') or [] if isinstance(row, dict))
+            if not answer.get('has_more') or not answer.get('next_cursor'):
+                return rows
+            cursor = answer['next_cursor']
+
+
+def _event(row):
+    """One core message row as a log entry: its own state word and timestamps, no second classification."""
+    state = row.get('state')
+    return {'at': row.get('created_at'), 'event': f'message.{state}', 'state': state,
+            'messageId': row.get('id'), 'key': row.get('key'), 'kind': row.get('kind'),
+            'sender': row.get('sender'), 'to': row.get('to'),
+            'passedAt': row.get('passed_at'), 'returnedWhy': row.get('returned_why'),
+            'replyError': row.get('reply_error'),
+            'summary': f"{row.get('key')} ({row.get('kind')}) {state}"}
