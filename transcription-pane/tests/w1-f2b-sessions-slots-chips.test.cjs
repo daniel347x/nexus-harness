@@ -111,7 +111,7 @@ function fixture({hosts = [], opencode = []} = {}) {
   const assets = ['conversation-reader.js', 'conversation-row.js', 'conversation.js', 'conversation-rounds.js'];
   let prelude = assets.filter(name => fs.existsSync(path.join(__dirname, '../static', name))).map(readStatic).join('\n');
   for (const name of ['tool-record-text.js', 'tool-preview-core.js'])
-    prelude += '\n' + fs.readFileSync(path.join(__dirname, '../../chrome-extension/codenomad-session-watcher', name), 'utf8');
+    prelude += '\n' + fs.readFileSync(path.join(__dirname, '../static', name), 'utf8');
   prelude += '\n' + fs.readFileSync(path.join(__dirname, 'marks-legacy-shim.js'), 'utf8');
   prelude += '\nglobalThis.fetch = legacyMarks(globalThis.fetch);\n' + readStatic('marks.js');
   if (fs.existsSync(path.join(__dirname, '../static/conversation-selection.js'))) prelude += '\n' + readStatic('conversation-selection.js');

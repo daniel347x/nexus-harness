@@ -8,8 +8,8 @@ const __u23Selection = (fs.existsSync(path.join(__dirname, '../static/conversati
 const conversation=(()=>{const p=path.join(__dirname,'../static/conversation-row.js');return (fs.existsSync(p)?fs.readFileSync(p,'utf8')+'\n':'')+(fs.existsSync(path.join(__dirname,'../static/conversation.js'))?fs.readFileSync(path.join(__dirname,'../static/conversation.js'),'utf8'):'')+(fs.existsSync(path.join(__dirname,'../static/conversation-rounds.js'))?'\n'+fs.readFileSync(path.join(__dirname,'../static/conversation-rounds.js'),'utf8'):'');})();
 const source=fs.readFileSync(path.join(__dirname,'../static/sessions.js'),'utf8');
 const presenterSource=(fs.existsSync(path.join(__dirname, '../static/conversation-presenter.js')) ? fs.readFileSync(path.join(__dirname, '../static/conversation-presenter.js'), 'utf8') : '');
-const shared=fs.readFileSync(path.join(__dirname,'../../chrome-extension/codenomad-session-watcher/tool-record-text.js'),'utf8');
-const core=fs.readFileSync(path.join(__dirname,'../../chrome-extension/codenomad-session-watcher/tool-preview-core.js'),'utf8');
+const shared=fs.readFileSync(path.join(__dirname,'../static/tool-record-text.js'),'utf8');
+const core=fs.readFileSync(path.join(__dirname,'../static/tool-preview-core.js'),'utf8');
 const U=n=>String(n).padStart(8,'0')+'-0000-4000-8000-000000000000';
 const b64u=text=>Buffer.from(text).toString('base64url');
 const CAPS={history:true,live:false,context:false,inspect:false,nativeInput:false,controls:false,subagents:false,reconnect:false};

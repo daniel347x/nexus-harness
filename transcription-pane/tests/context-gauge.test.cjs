@@ -122,8 +122,8 @@ function fixture({entry = null, contextReadout = null} = {}) {
     }};
   // These real helpers follow sessions.html's relative order. The selection owner precedes sessions.js.
   const sources = [
-    fs.readFileSync(path.join(__dirname,'../../chrome-extension/codenomad-session-watcher/tool-record-text.js'),'utf8'),
-    fs.readFileSync(path.join(__dirname,'../../chrome-extension/codenomad-session-watcher/tool-preview-core.js'),'utf8'),
+    fs.readFileSync(path.join(__dirname,'../static/tool-record-text.js'),'utf8'),
+    fs.readFileSync(path.join(__dirname,'../static/tool-preview-core.js'),'utf8'),
     ...['tool-reading.js','refine-defaults.js','refine-core.js','refine-settings.js','context-service.js',
       'edit-records.js','manager-order.js','conversation-reader.js'].map(read),
   ];

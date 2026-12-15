@@ -85,8 +85,8 @@ function sessionsFixture(transport, {sidebarOnly = false} = {}) {
       return body({error: 'inert ' + url});
     },
   };
-  const shared = fs.readFileSync(path.join(__dirname, '../../chrome-extension/codenomad-session-watcher/tool-record-text.js'), 'utf8');
-  const core = fs.readFileSync(path.join(__dirname, '../../chrome-extension/codenomad-session-watcher/tool-preview-core.js'), 'utf8');
+  const shared = fs.readFileSync(path.join(__dirname, '../static/tool-record-text.js'), 'utf8');
+  const core = fs.readFileSync(path.join(__dirname, '../static/tool-preview-core.js'), 'utf8');
   const files = ['conversation-reader.js', 'sessions.js'];
   vm.runInNewContext(shared + '\n;\n' + core + '\n;\n' + files.map(read).join('\n;\n'), ctx);
   ctx.document = doc;

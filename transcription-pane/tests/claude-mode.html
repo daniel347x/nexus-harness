@@ -21,7 +21,7 @@ globalThis.fetch=(async(input,init)=>{const url=typeof input==='string'?input:(i
     const [html, conversationReader, app, defaults, refineCore, refineSettings, inspector, historyHTML, model, viewer, historyCSS]=await Promise.all(['index.html', 'conversation-reader.js', 'app.js', 'refine-defaults.js', 'refine-core.js', 'refine-settings.js', 'tool-inspector.js', 'sessions.html', 'conversation.js', 'sessions.js', 'sessions.css'].map(read));
     const historyJS=model+'\n'+viewer;
     const reading=await read('tool-reading.js');const refineView=await read('refine-view.js');
-    const sharedBase=new URL('../../chrome-extension/codenomad-session-watcher/',base);
+    const sharedBase=new URL('../static/',base);
     const [shared,preview]=await Promise.all(['tool-record-text.js','tool-preview-core.js'].map(async n=>(await fetch(new URL(n,sharedBase))).text()));
     const safe=t=>t.replace(/<\/script/gi,'<\\/script'),env=x=>({schemaVersion:1,backend:'claude',...x}),ref=c=>c.repeat(32);
     window.inert={requests:[],copies:[],mail:{epoch:'mail',revision:0,selection:null},channels:[]};

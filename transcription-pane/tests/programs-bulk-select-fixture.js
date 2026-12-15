@@ -41,7 +41,7 @@
       (p==='conversation.js'||p==='sessions.css'?await fetch(new URL(p==='conversation.js'?'conversation-presenter.js':'conversation-presenter.css',base)).then(async r=>r.ok?'\n'+await r.text():''):'');
     const [html,css,rowProjection,conversationReader,selection,model,viewer,order,phoneCss,glare,marksJs,shim]=await Promise.all([phone?'m-programs.html':'sessions.html','sessions.css','conversation-row.js','conversation-reader.js','conversation.js','conversation-selection.js','sessions.js','manager-order.js','m-programs.css','glare.css',
       'marks.js','../tests/marks-legacy-shim.js'].map(read));
-    const core=await (await fetch(new URL('../../chrome-extension/codenomad-session-watcher/tool-preview-core.js',base))).text();
+    const core=await (await fetch(new URL('../static/tool-preview-core.js',base))).text();
     const mock=`
       const fixture=parent.bulkFixture;addEventListener('error',e=>fixture.errors.push(e.message));addEventListener('unhandledrejection',e=>fixture.errors.push(String(e.reason)));
       window.setInterval=()=>0;window.BroadcastChannel=class{postMessage(){}};window.confirm=()=>{fixture.confirms++;return true;};

@@ -6,7 +6,7 @@ const vm = require('node:vm');
 const __u13Reader = fs.readFileSync(path.join(__dirname, '../static/conversation-reader.js'), 'utf8');
 const source = fs.readFileSync(path.join(__dirname, '../static/tool-inspector.js'), 'utf8');
 const readingSource = fs.readFileSync(path.join(__dirname, '../static/tool-reading.js'), 'utf8');
-const shared = fs.readFileSync(path.join(__dirname, '../../chrome-extension/codenomad-session-watcher/tool-record-text.js'), 'utf8');
+const shared = fs.readFileSync(path.join(__dirname, '../static/tool-record-text.js'), 'utf8');
 const selection = (partId = 'prt_a') => ({ origin: 'http://127.0.0.1:9899', instanceId: 'workspace',
   sessionId: 'ses_original', messageId: 'msg_original', partId, toolName: 'bash', sessionTitle: 'Original' });
 const mail = (revision = 1, partId = 'prt_a', epoch = 'epoch') => ({ epoch, revision, selection: selection(partId) });

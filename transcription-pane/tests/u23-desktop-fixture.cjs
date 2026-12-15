@@ -19,7 +19,7 @@ const selectionSource = fs.existsSync(selectionAssetPath) ? fs.readFileSync(sele
 const copy = value => JSON.parse(JSON.stringify(value));
 const task = () => new Promise(resolve => setImmediate(resolve));
 const asset = name => fs.readFileSync(path.join(__dirname,'../static',name),'utf8');
-const shared = name => fs.readFileSync(path.join(__dirname,'../../chrome-extension/codenomad-session-watcher',name),'utf8');
+const shared = name => fs.readFileSync(path.join(__dirname,'../static',name),'utf8');
 const SOURCES = ['host-stored','host-replay','opencode','history'];
 
 function makeSample(source, {rows = 1290, positionless = false, historyOpenCode = false} = {}) {

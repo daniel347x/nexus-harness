@@ -127,7 +127,7 @@
     name = name.replace(/^\//, '');
     if (!assets.has(name)) assets.set(name, (async () => {
       const base = new URL('../static/', location.href);
-      const shared = new URL('../../chrome-extension/codenomad-session-watcher/', base);
+      const shared = new URL('../static/', base);
       const url = new URL(name, ['tool-record-text.js', 'tool-preview-core.js'].includes(name) ? shared : base);
       const response = await fetch(url);
       if (!response.ok) throw Error('U29 fixture asset is unavailable: ' + name);

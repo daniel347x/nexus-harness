@@ -20,7 +20,7 @@ globalThis.fetch=(async(input,init)=>{const url=typeof input==='string'?input:(i
     claudeGlanceReads:[],claudeGlanceText:'Checking the tree first.',claudeCall:null};
   let w=null,d=null,diagnostics=null;
   try {
-    const base=new URL('../static/',location.href),sharedBase=new URL('../../chrome-extension/codenomad-session-watcher/',base);
+    const base=new URL('../static/',location.href),sharedBase=new URL('../static/',base);
     const read=async u=>(u==='conversation.js'?await fetch(new URL('conversation-row.js',base)).then(async r=>r.ok?(await r.text())+'\n':''):'')+await (await fetch(new URL(u,base))).text()+
       (u==='conversation.js'?await fetch(new URL('conversation-rounds.js',base)).then(async r=>{if(r.status===404)return '';if(!r.ok)throw Error('Rounds loader response: '+r.status);return '\n'+await r.text();}):'')+
       (u==='conversation.js'||u==='sessions.css'?await fetch(new URL(u==='conversation.js'?'conversation-presenter.js':'conversation-presenter.css',base)).then(async r=>r.ok?'\n'+await r.text():''):'');

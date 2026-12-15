@@ -11,8 +11,8 @@ const conversationSource=(()=>{const p=path.join(__dirname,'../static/conversati
 const {webcrypto}=require('node:crypto');
 const source=fs.readFileSync(process.env.HISTORY_TEST_SOURCE || path.join(__dirname,'../static/sessions.js'),'utf8');
 const presenterSource=(fs.existsSync(path.join(__dirname, '../static/conversation-presenter.js')) ? fs.readFileSync(path.join(__dirname, '../static/conversation-presenter.js'), 'utf8') : '');
-const core=fs.readFileSync(path.join(__dirname,'../../chrome-extension/codenomad-session-watcher/tool-preview-core.js'),'utf8');
-const shared=fs.readFileSync(path.join(__dirname,'../../chrome-extension/codenomad-session-watcher/tool-record-text.js'),'utf8');
+const core=fs.readFileSync(path.join(__dirname,'../static/tool-preview-core.js'),'utf8');
+const shared=fs.readFileSync(path.join(__dirname,'../static/tool-record-text.js'),'utf8');
 const reading=fs.readFileSync(path.join(__dirname,'../static/tool-reading.js'),'utf8');
 const {makeBindingReply}=require('./conversation-harness.cjs');
 const U=n=>String(n).padStart(8,'0')+'-0000-4000-8000-000000000000';

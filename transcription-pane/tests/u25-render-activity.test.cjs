@@ -12,9 +12,9 @@ const read = name => fs.readFileSync(path.join(staticRoot, name), 'utf8');
 const scripts = [
   ['conversation-reader.js', read('conversation-reader.js')],
   ['tool-record-text.js', fs.readFileSync(path.join(__dirname,
-    '../../chrome-extension/codenomad-session-watcher/tool-record-text.js'), 'utf8')],
+    '../static/tool-record-text.js'), 'utf8')],
   ['tool-preview-core.js', fs.readFileSync(path.join(__dirname,
-    '../../chrome-extension/codenomad-session-watcher/tool-preview-core.js'), 'utf8')],
+    '../static/tool-preview-core.js'), 'utf8')],
   ['sessions.js', read('sessions.js')]
 ];
 const envelope = fields => ({schemaVersion: 1, backend: 'claude', ...fields});

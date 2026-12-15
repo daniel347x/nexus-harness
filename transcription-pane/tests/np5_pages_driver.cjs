@@ -126,8 +126,8 @@ function makeDesktop(counters, getNow) {
     'conversation-reader.js', 'marks.js', 'seen-latest.js',
     'quota-halt.js', 'manager-order.js', 'sessions.js',
   ];
-  const shared = fs.readFileSync(path.join(__dirname, '../../chrome-extension/codenomad-session-watcher/tool-record-text.js'), 'utf8');
-  const core = fs.readFileSync(path.join(__dirname, '../../chrome-extension/codenomad-session-watcher/tool-preview-core.js'), 'utf8');
+  const shared = fs.readFileSync(path.join(__dirname, '../static/tool-record-text.js'), 'utf8');
+  const core = fs.readFileSync(path.join(__dirname, '../static/tool-preview-core.js'), 'utf8');
   vm.runInNewContext(
     shared + '\n;\n' + core + '\n;\n' + files.map(f => fs.readFileSync(path.join(STATIC, f), 'utf8')).join('\n;\n'),
     ctx,

@@ -15,8 +15,8 @@ const __u13Reader=fs.readFileSync(path.join(__dirname,'../static/conversation-re
 const __u23Selection=(fs.existsSync(path.join(__dirname, '../static/conversation-selection.js')) ? fs.readFileSync(path.join(__dirname, '../static/conversation-selection.js'), 'utf8') : '');
 const conversation=(()=>{const p=path.join(__dirname,'../static/conversation-row.js');return (fs.existsSync(p)?fs.readFileSync(p,'utf8')+'\n':'')+(fs.existsSync(path.join(__dirname,'../static/conversation.js'))?fs.readFileSync(path.join(__dirname,'../static/conversation.js'),'utf8'):'');})();
 const source=fs.readFileSync(path.join(__dirname,'../static/sessions.js'),'utf8');
-const shared=fs.readFileSync(path.join(__dirname,'../../chrome-extension/codenomad-session-watcher/tool-record-text.js'),'utf8');
-const core=fs.readFileSync(path.join(__dirname,'../../chrome-extension/codenomad-session-watcher/tool-preview-core.js'),'utf8');
+const shared=fs.readFileSync(path.join(__dirname,'../static/tool-record-text.js'),'utf8');
+const core=fs.readFileSync(path.join(__dirname,'../static/tool-preview-core.js'),'utf8');
 const env=x=>({schemaVersion:1,backend:'claude',...x});
 const host={sessionRef:'host',uuid:'native-uuid',executionId:'cc-native-uuid',storeRef:'store-1',generation:2,role:'worker',source:'host',
   title:'Worker',cwd:'fixture',state:{},capabilities:{},scopes:[{scopeRef:'main',label:'main'}]};

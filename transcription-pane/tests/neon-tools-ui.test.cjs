@@ -8,7 +8,7 @@ const path = require('node:path');
 const vm = require('node:vm');
 
 const STATIC = path.join(__dirname, '../static');
-const SHARED = path.join(__dirname, '../../chrome-extension/codenomad-session-watcher');
+const SHARED = path.join(__dirname, '../static');
 
 const convReader = require(path.join(STATIC, 'conversation-reader.js'));
 const seenCtx = vm.createContext({ Object, Array, Map, Set, Number, String, Boolean, Math, Date, RegExp });

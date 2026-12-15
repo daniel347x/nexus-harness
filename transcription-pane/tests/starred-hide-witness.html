@@ -86,7 +86,7 @@ globalThis.fetch=(async(input,init)=>{const url=typeof input==='string'?input:(i
       'vendor/marked.umd.js','vendor/purify.min.js','message-markdown.js','seen-latest.js','tool-reading.js','manager-order.js',
       'm.html','m.css','m.js','edit-records.js','note-editor.js','note-editor.css','glare.css','vendor/highlight.min.js','diff-view.js','structure-pass.js','dictation.js','composer-core.js','composer.js','composer-view.js','phone-composer.js','composer-delivery.js','drafts.css','dictation-flow.css'].map(read));
     const historyJS=model+'\n'+viewer;
-    const sharedBase=new URL('../../chrome-extension/codenomad-session-watcher/',base);
+    const sharedBase=new URL('../static/',base);
     const [shared,preview]=await Promise.all(['tool-record-text.js','tool-preview-core.js'].map(async n=>(await fetch(new URL(n,sharedBase))).text()));
     const safe=text=>text.replace(/<\/script/gi,'<\\/script'),env=x=>({schemaVersion:1,backend:'claude',...x});
 

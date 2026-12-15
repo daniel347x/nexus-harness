@@ -26,7 +26,7 @@ globalThis.fetch=(async(input,init)=>{const url=typeof input==='string'?input:(i
   const until=async(fn,what='fixture wait',n=400)=>{for(let i=0;i<n;i++){try{if(fn())return;}catch(_){}await sleep(25);}throw new Error((typeof what==='function'?what():what)+' did not settle');};
   let seq=0;
   try {
-    const statics=new URL('../static/',location.href),shared=new URL('../../chrome-extension/codenomad-session-watcher/',statics);
+    const statics=new URL('../static/',location.href),shared=new URL('../static/',statics);
     const SHARED=new Set(['tool-record-text.js','tool-preview-core.js']); // the pane serves these two from the extension's folder
     const read=async name=>{const r=await fetch(new URL(name,SHARED.has(name)?shared:statics));if(!r.ok)throw new Error('missing '+name+' ('+r.status+')');return r.text();};
     const safe=text=>text.replace(/<\/script/gi,'<\\/script');

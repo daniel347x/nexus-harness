@@ -38,7 +38,7 @@
       (p==='conversation.js'||p==='sessions.css'?await fetch(new URL(p==='conversation.js'?'conversation-presenter.js':'conversation-presenter.css',base)).then(async r=>r.ok?'\n'+await r.text():''):'');
     const [html,css,conversationReader,selection,model,viewer,order,phoneCss,glare,marksJs,shim]=await Promise.all([phone?'m-programs.html':'sessions.html','sessions.css','conversation-reader.js','conversation.js','conversation-selection.js','sessions.js','manager-order.js','m-programs.css','glare.css',
       'marks.js','../tests/marks-legacy-shim.js'].map(read));
-    const core=await (await fetch(new URL('../../chrome-extension/codenomad-session-watcher/tool-preview-core.js',base))).text();
+    const core=await (await fetch(new URL('../static/tool-preview-core.js',base))).text();
     const mock=`
       const fixture=parent.cardsFixture;addEventListener('error',e=>fixture.errors.push(e.message));addEventListener('unhandledrejection',e=>fixture.errors.push(String(e.reason)));
       const fixtureMeta={schema_version:1,commit:'fixture',note_parts:{labels:{dan:'Dan',summary:'Summary'}},standing_agents:[{id:'allocator',name:'Allocator'},{id:'inbox',name:'Inbox'}],stamp_rows:{roles:[{seat_role_id:'manager',display_label:'Manager'},{seat_role_id:'conductor',display_label:'Conductor'}],role_colors:{}},identities:{anchor:{pattern:'^\\\\[ap:([A-Z0-9]{6})\\\\]$',inline_pattern:'\\\\[ap:[A-Z0-9]{6}\\\\]'},manager_session:{prefix:'Manager-Session-',pattern:'^(?:Manager-Session-)?(\\\\d+(?:-[a-z])?)$'},memory:{patterns:{DR:'^DR-\\\\d{8}-\\\\d{3,}$'}}},semantic_kinds:['user','assistant','toolCarrier','receipt','task','meta','system','shell','unknown']};

@@ -12,8 +12,8 @@ const conversation=(()=>{const p=path.join(__dirname,'../static/conversation-row
 const {webcrypto}=require('node:crypto');
 const source=fs.readFileSync(process.env.HISTORY_TEST_SOURCE || path.join(__dirname,'../static/sessions.js'),'utf8');
 const presenterSource=(fs.existsSync(path.join(__dirname, '../static/conversation-presenter.js')) ? fs.readFileSync(path.join(__dirname, '../static/conversation-presenter.js'), 'utf8') : '');
-const shared=fs.readFileSync(path.join(__dirname,'../../chrome-extension/codenomad-session-watcher/tool-record-text.js'),'utf8');
-const core=fs.readFileSync(path.join(__dirname,'../../chrome-extension/codenomad-session-watcher/tool-preview-core.js'),'utf8');
+const shared=fs.readFileSync(path.join(__dirname,'../static/tool-record-text.js'),'utf8');
+const core=fs.readFileSync(path.join(__dirname,'../static/tool-preview-core.js'),'utf8');
 const PHONE=fs.readFileSync(path.join(__dirname,'../static/m.js'),'utf8');
 const REFINE_DEFAULTS=fs.readFileSync(path.join(__dirname,'../static/refine-defaults.js'),'utf8');
 const REFINE_SETTINGS=fs.readFileSync(path.join(__dirname,'../static/refine-settings.js'),'utf8');

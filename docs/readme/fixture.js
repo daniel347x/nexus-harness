@@ -106,7 +106,6 @@
     else if(p==='/api/pins')data={schemaVersion:1,pins};
     else if(p==='/api/usage')data=usage;
     else if(p==='/api/opencode/programs')data={schemaVersion:1,backend:'opencode',status:'complete',observedAt:now,sessions:[],error:null};
-    else if(p==='/api/opencode/activity')data={schemaVersion:1,backend:'opencode',status:'complete',observedAt:now,active:[],sessions:[]};
     else if(p==='/api/claude/subagents')data=env({sessionRef:q.sessionRef,sessions:[],hasMore:false,status:'complete'});
     else if(p==='/api/telemetry')data={schemaVersion:1,backend:'telemetry',status:'complete',asOf:now,sessions:tele};
     else if(p==='/api/claude/events'){
@@ -125,8 +124,6 @@
         fileEpoch:'epoch-'+String(1).padStart(26,'0'),contextIdentity:'context-'+String(1).padStart(26,'0'),leafUuid:null,
         turns:prose.length,users:prose.filter(e=>e.kind==='user').length,readAt:NOW,bytes:bytes(text),text});
     }
-    else if(p==='/api/tool-selection')data={epoch:'readme-mail',revision:1,selection};
-    else if(p==='/api/tool-record')data=env({epoch:'readme-mail',revision:1,selection,identity,provenance:'host-durable-feed',snapshot});
     else if(p==='/api/claude/tool-record')data=snapshot;
     else if(p==='/api/claude/accounts')data=env({available:true,selected:{label:'personal',identity:{plan:'Max'}},accounts:[{label:'personal',enrolled:true},{label:'work',enrolled:true}],operation:null});
     else if(p==='/api/chatgpt/accounts')data={schemaVersion:1,backend:'chatgpt-accounts',available:true,accounts:[{id:'account-a',label:'OpenAI',method:'oauth',active:true,quota:{state:'mapped',label:'primary'}}],active:{known:true,credential_id:'account-a',credential_label:'OpenAI'},operation:null};
@@ -142,7 +139,6 @@
           sort_by:'none',sort_direction:'asc',since:null,recent_by:null,ancestor_notes:false,full_uuids:false,as_markdown:true,content_format:'markdown',tree_mode:'render_tree'}};
     }
     else if(p==='/api/view/roots')data={schemaVersion:1,limit:30,roots:[]};
-    else if(p==='/api/pane-activity')data={ok:true};
     else {unknown.push(p);throw Error('No capture fixture for '+p);}
     return json(data);
   };

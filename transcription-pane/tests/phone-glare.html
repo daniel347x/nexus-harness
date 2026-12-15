@@ -54,8 +54,8 @@ async function u25TouchHost(checks) {
     'conversation-row.js', 'conversation.js', 'conversation-reader.js', 'marks.js', 'item-stars.js',
     'vendor/marked.umd.js', 'vendor/purify.min.js', 'message-markdown.js',
     'refine-defaults.js', 'refine-core.js', 'refine-settings.js', 'context-service.js', 'read-aloud-doc.js', 'read-aloud.js',
-    '../../chrome-extension/codenomad-session-watcher/tool-record-text.js',
-    '../../chrome-extension/codenomad-session-watcher/tool-preview-core.js'])
+    '../static/tool-record-text.js',
+    '../static/tool-preview-core.js'])
     assets[name] = await read(name);
   const harness = await fetch('conversation-harness.cjs');
   if (!harness.ok) throw Error('U25 touch fixture harness is missing');
@@ -138,8 +138,8 @@ async function u25TouchHost(checks) {
       };
       for (const name of ['conversation-row.js', 'conversation.js', 'conversation-reader.js', 'marks.js', 'item-stars.js',
         'vendor/marked.umd.js', 'vendor/purify.min.js', 'message-markdown.js',
-        '../../chrome-extension/codenomad-session-watcher/tool-record-text.js',
-        '../../chrome-extension/codenomad-session-watcher/tool-preview-core.js',
+        '../static/tool-record-text.js',
+        '../static/tool-preview-core.js',
         'refine-defaults.js', 'refine-core.js', 'refine-settings.js', 'context-service.js', 'read-aloud-doc.js', 'read-aloud.js']) inject(assets[name]);
       await w.opcItemStars.ready; inject(files[0].text);
       const frames = async () => { for (let i = 0; i < 2; i++) await new Promise(resolve => w.requestAnimationFrame(resolve)); };

@@ -8,7 +8,7 @@
 async function startConversationDeviceFixture(){
   'use strict';
   const H=ConversationHarness,assetFetch=window.fetch.bind(window),base=new URL('../static/',location.href),
-    shared=new URL('../../chrome-extension/codenomad-session-watcher/',base),q=new URLSearchParams(location.search),checks=[],events=[];
+    shared=new URL('../static/',base),q=new URLSearchParams(location.search),checks=[],events=[];
   const sleep=ms=>new Promise(r=>setTimeout(r,ms));
   const until=async(fn,what)=>{for(let i=0;i<800;i++){if(fn())return;await sleep(5);}throw Error(what+' did not settle');};
   const check=(name,passed)=>{checks.push({name,passed:!!passed});if(!passed)throw Error(name);};

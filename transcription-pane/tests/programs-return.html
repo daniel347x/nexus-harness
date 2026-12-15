@@ -15,7 +15,7 @@ globalThis.fetch=(async(input,init)=>{const url=typeof input==='string'?input:(i
   const checks=[],check=(name,passed)=>{checks.push({name,passed:!!passed});if(!passed)throw Error(name);},sleep=ms=>new Promise(r=>setTimeout(r,ms));
   const until=async fn=>{for(let i=0;i<200;i++){if(fn())return;await sleep(10);}throw Error('fixture did not settle');};
   try {
-    const base=new URL('../static/',location.href),shared=new URL('../../chrome-extension/codenomad-session-watcher/',base),cache=new Map();
+    const base=new URL('../static/',location.href),shared=new URL('../static/',base),cache=new Map();
     const read=async name=>{if(!cache.has(name))cache.set(name,fetch(new URL(name,['tool-record-text.js','tool-preview-core.js'].includes(name)?shared:base)).then(r=>r.text()));return cache.get(name);};
     const safe=s=>s.replace(/<\/script/gi,'<\\/script');
     const inline=async(page,mock,transform={})=>{

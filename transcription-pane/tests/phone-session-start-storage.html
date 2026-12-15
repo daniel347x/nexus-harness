@@ -40,7 +40,7 @@ globalThis.fetch=(async(input,init)=>{const url=typeof input==='string'?input:(i
   };
   try{
     const names=['refine-defaults.js','refine-core.js','refine-settings.js','context-service.js','refine-view.js',
-      '../../chrome-extension/codenomad-session-watcher/tool-preview-core.js','../../chrome-extension/codenomad-session-watcher/tool-record-text.js',
+      '../static/tool-preview-core.js','../static/tool-record-text.js',
       'tool-reading.js','seen-latest.js','manager-order.js','status-toast.js','browser-storage.js','edit-records.js','drafts.js',
       'structure-pass.js','dictation.js','dictation-flow.js','conversation-reader.js','conversation.js','conversation-selection.js','composer-core.js','composer.js','composer-view.js','phone-composer.js','composer-delivery.js','m.js'];
     const [html,css,micCss,opcLoaderDraftsCss,...scripts]=await Promise.all(['m.html','m.css','drafts.css','dictation-flow.css',...names].map(read));

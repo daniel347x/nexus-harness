@@ -13,8 +13,8 @@ const conversationJs = [
   'conversation-row.js', 'conversation.js', 'conversation-rounds.js',
 ].map(f => fs.readFileSync(path.join(STATIC, f), 'utf8')).join('\n');
 const presenterJs = fs.readFileSync(path.join(STATIC, 'conversation-presenter.js'), 'utf8');
-const sharedJs = fs.readFileSync(path.join(__dirname, '../../chrome-extension/codenomad-session-watcher/tool-record-text.js'), 'utf8');
-const coreJs = fs.readFileSync(path.join(__dirname, '../../chrome-extension/codenomad-session-watcher/tool-preview-core.js'), 'utf8');
+const sharedJs = fs.readFileSync(path.join(__dirname, '../static/tool-record-text.js'), 'utf8');
+const coreJs = fs.readFileSync(path.join(__dirname, '../static/tool-preview-core.js'), 'utf8');
 const sessionsJs = fs.readFileSync(path.join(STATIC, 'sessions.js'), 'utf8');
 const sessionsHtml = fs.readFileSync(path.join(STATIC, 'sessions.html'), 'utf8');
 const toolInspectorJs = fs.readFileSync(path.join(STATIC, 'tool-inspector.js'), 'utf8');

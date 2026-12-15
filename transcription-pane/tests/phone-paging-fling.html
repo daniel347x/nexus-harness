@@ -42,8 +42,8 @@ globalThis.fetch=(async(input,init)=>{const url=typeof input==='string'?input:(i
     }
     const base=new URL('../static/',location.href),read=async name=>(await fetch(new URL(name,base))).text();
     const files=await Promise.all(['m.html','m.css','diff-view.css','glare.css','status-toast.css','drafts.css','dictation-flow.css','vendor/marked.umd.js','vendor/purify.min.js','message-markdown.js',
-      'refine-defaults.js','refine-core.js','refine-settings.js','context-service.js','refine-view.js','../../chrome-extension/codenomad-session-watcher/tool-preview-core.js',
-      '../../chrome-extension/codenomad-session-watcher/tool-record-text.js','tool-reading.js','seen-latest.js','vendor/highlight.min.js','diff-view.js','quota-halt.js',
+      'refine-defaults.js','refine-core.js','refine-settings.js','context-service.js','refine-view.js','../static/tool-preview-core.js',
+      '../static/tool-record-text.js','tool-reading.js','seen-latest.js','vendor/highlight.min.js','diff-view.js','quota-halt.js',
       'manager-order.js','status-toast.js','conversation-reader.js','conversation.js','conversation-selection.js','structure-pass.js','dictation.js','composer-core.js','composer.js','composer-view.js','phone-composer.js','composer-delivery.js',Q.get('app')||'m.js'].map(read));
     const [html,css,diffCss,glareCss,toastCss,opcLoaderDraftsCss,opcLoaderFlowCss,...scripts]=files,app=scripts.at(-1);
     record('the fixture loaded the actual m.html, m.css and '+(Q.get('app')||'m.js')+' at '+innerWidth+'×'+innerHeight,
