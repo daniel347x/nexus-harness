@@ -3,8 +3,8 @@
 
     oc.sh step "[ap:P]" --return "[ap:R]" --jobs-file F [--dry-run] [--json]
 
-Reads no Workflowy page (never reads ``--return``), imports no ``conductor_bookkeeping``,
-Workflowy client, or ``engine.prog``, writes no journal/continuation/page/stop, and waits
+Reads no Workflowy page (never reads ``--return``), imports no legacy bookkeeping,
+Workflowy client, or program-record module, writes no journal/continuation/page/stop, and waits
 for nothing. Validates caller identity (I-3) and ``program:[ap:P]`` seat hold, deduplicates
 each job by its M1 key ``step:[ap:R]:<key>`` via ``Room.message_by_key`` before start, and
 dispatches each unstarted job through ``oc_seat.dispatch_two_tx`` (``ring_to="program:[ap:P]"``,

@@ -910,7 +910,7 @@ def startup_parts(material: dict, *, units: int = PART_UNITS, octets: int = PART
 #   id=conductor-loads@printed_inventory,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=U3F-W2: the startup inventory a base holds after the given parts of startup_parts were printed into it: only standing spans every line of which a printed part carried, the baton only when its span is among them, the card only when all its lines were printed, with the parts named (material digest, count, printed). What summary --record records, so a fork's packet subtracts only what reached its base.,
+#   comment=U3F-W2: the startup inventory a base holds after the given parts of startup_parts were printed into it: only standing spans every line of which a printed part carried, the baton only when its span is among them, the card only when all its lines were printed, with the parts named (material digest, count, printed).,
 # ]
 def printed_inventory(material: dict, layout: dict, printed) -> dict:
     """``material``'s inventory narrowed to what the printed parts carried whole (see ``startup_parts``)."""
