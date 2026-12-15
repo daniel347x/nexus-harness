@@ -1,0 +1,10 @@
+[Unit]
+Description=Weekly OpenCode and Claude Code upgrade watch (opencode-companion oc.sh upgrade_watch)
+
+[Timer]
+OnCalendar=Sun *-*-* 12:00:00
+Persistent=true
+RandomizedDelaySec=15min
+
+[Install]
+WantedBy=timers.target

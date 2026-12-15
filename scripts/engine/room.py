@@ -1606,7 +1606,7 @@ class Room:
     #   id=engine-room@Room.open_sessions,
     #   slice_labels=opc-room-api,opc-data-map,
     #   kind=ast,
-    #   comment=List all unclosed sessions (close_requested_at IS NULL, adding engine IN ('claude','opencode','antigravity') when engine/parent/socket/program are omitted) via core indexes (idx_sessions_open_engine_role, idx_sessions_open_parent_role, idx_sessions_socket, idx_sessions_program): fetches and Python-sorts every matching row by id with no limit or cursor, defaults to live=True (projecting process, passing, rings, refused, shows, and at most one batched OpenCode active-list call while skipping OpenCode recent messages), excludes binding_sha256, and omits owes_work.,
+    #   comment=List all unclosed sessions (close_requested_at IS NULL, adding engine IN ('claude','opencode','antigravity') when engine/parent/socket/program/login are omitted) via core/F1 indexes (idx_sessions_open_engine_role, idx_sessions_open_parent_role, idx_sessions_socket, idx_sessions_program, sessions_open_login_idx): fetches and Python-sorts every matching row by id with no limit or cursor, defaults to live=True (projecting process, passing, rings, refused, shows, and at most one batched OpenCode active-list call while skipping OpenCode recent messages), excludes binding_sha256, and omits owes_work.,
     # ]
     @_query
     def open_sessions(
@@ -1618,10 +1618,11 @@ class Room:
         socket: str | None = None,
         program: str | None = None,
         prompt_source: str | None = None,
+        login: str | None = None,
         tx: Any = None,
         live: bool = True,
     ) -> dict[str, Any]:
-        """Unclosed sessions filtered strictly through core indexes, with §3.3 shows and batched OpenCode active read."""
+        """Unclosed sessions filtered strictly through core/F1 indexes, with §3.3 shows and batched OpenCode active read."""
         if engine is not None and engine not in _ENGINES:
             raise ValueError(f"engine must be one of {', '.join(_ENGINES)}")
         if role is not None:
@@ -1634,10 +1635,12 @@ class Room:
             program = _ap_handle(program)
         if prompt_source is not None:
             prompt_source = _non_empty_str(prompt_source, "prompt_source")
+        if login is not None:
+            login = _non_empty_str(login, "login")
 
         where: list[str] = ["close_requested_at IS NULL"]
         args: list[Any] = []
-        if engine is None and parent is None and socket is None and program is None:
+        if engine is None and parent is None and socket is None and program is None and login is None:
             where.append("engine IN ('claude', 'opencode', 'antigravity')")
         if engine is not None:
             where.append("engine = ?")
@@ -1657,6 +1660,9 @@ class Room:
         if prompt_source is not None:
             where.append("prompt_source = ?")
             args.append(prompt_source)
+        if login is not None:
+            where.append("login = ?")
+            args.append(login)
 
         sql = "SELECT * FROM sessions WHERE " + " AND ".join(where)
         live_enabled = bool(live and tx is None)
@@ -5225,3 +5231,180 @@ class Room:
         if not rows:
             return self._answer(error=("not_found", f"unit notice not found: {mgr}/{unit_name}"))
         return self._answer(data=dict(rows[0]))
+
+    # ------------------------------------------------------------------
+    # F1 login module readers (Design §3.7 & §3.8, I-4)
+    # ------------------------------------------------------------------
+
+    # @beacon[
+    #   id=engine-room@Room.login_selection,
+    #   slice_labels=opc-room-api,opc-claude-seats,
+    #   kind=ast,
+    #   comment=Read the singleton Claude login_selection row from Store module login (None when no selection is recorded yet); zero fallback to files or defaults.,
+    # ]
+    @_query
+    def login_selection(self, *, tx: Any = None) -> dict[str, Any]:
+        """Read the singleton `login_selection` row for Claude (`None` if not yet recorded)."""
+        rows = self._sql_read(
+            "SELECT engine, label, config_dir, identity, scope, version, selected_at, selected_by "
+            "FROM login_selection WHERE engine = 'claude'",
+            (),
+            tx=tx,
+        )
+        return self._answer(data=dict(rows[0]) if rows else None)
+
+    # @beacon[
+    #   id=engine-room@Room.login_signins,
+    #   slice_labels=opc-room-api,opc-claude-seats,
+    #   kind=ast,
+    #   comment=Read all recorded interactive Claude login_signins rows ordered by label from Store module login.,
+    # ]
+    @_query
+    def login_signins(self, *, tx: Any = None) -> dict[str, Any]:
+        """Read all interactive sign-in rows from `login_signins` ordered by label."""
+        rows = self._sql_read(
+            "SELECT label, signed_in_at, signed_in_by FROM login_signins ORDER BY label ASC",
+            (),
+            tx=tx,
+        )
+        items = [dict(r) for r in rows]
+        return self._answer(data={"items": items}, items=items)
+
+    # @beacon[
+    #   id=engine-room@Room.login_watch_health,
+    #   slice_labels=opc-room-api,opc-claude-seats,
+    #   kind=ast,
+    #   comment=Single read_snapshot() over login_watch_registry and 4-state login_watch_health returning one deterministic shape (enrollment_status in not_recorded|unknown|ready, checked_at, detail, accounts) with zero problem_started_at or 5-minute delay.,
+    # ]
+    @_query
+    def login_watch_health(self, *, tx: Any = None) -> dict[str, Any]:
+        """Read `login_watch_registry` + `login_watch_health` in one `read_snapshot()` (§3.8)."""
+        def run(reader: Any) -> dict[str, Any]:
+            reg_rows = self._sql_read(
+                "SELECT id, status, checked_at, detail FROM login_watch_registry WHERE id = 1",
+                (),
+                tx=reader,
+            )
+            if not reg_rows:
+                return self._answer(
+                    data={
+                        "enrollment_status": "not_recorded",
+                        "checked_at": None,
+                        "detail": None,
+                        "accounts": [],
+                    }
+                )
+            reg = dict(reg_rows[0])
+            if reg["status"] == "unknown":
+                return self._answer(
+                    data={
+                        "enrollment_status": "unknown",
+                        "checked_at": reg["checked_at"],
+                        "detail": reg["detail"],
+                        "accounts": [],
+                    }
+                )
+            health_rows = self._sql_read(
+                "SELECT label, status, checked_at, login_expires_at, detail "
+                "FROM login_watch_health ORDER BY label ASC",
+                (),
+                tx=reader,
+            )
+            return self._answer(
+                data={
+                    "enrollment_status": "ready",
+                    "checked_at": reg["checked_at"],
+                    "detail": None,
+                    "accounts": [dict(r) for r in health_rows],
+                }
+            )
+
+        if tx is not None:
+            return run(tx)
+        with self.store.read_snapshot() as snap:
+            return run(snap)
+
+    # @beacon[
+    #   id=engine-room@Room.open_counted,
+    #   slice_labels=opc-room-api,opc-claude-seats,
+    #   kind=ast,
+    #   comment=List open counted sessions for an engine (default claude) over core idx_sessions_open_engine_role using config/seat_roles.toml concurrency_capped plus manager_fork (excluding manager and conductor_fork).,
+    # ]
+    @_query
+    def open_counted(self, engine: str = "claude", *, tx: Any = None) -> dict[str, Any]:
+        """Open sessions of counted roles (`config/seat_roles.toml` `concurrency_capped` + `manager_fork`)."""
+        import seat_roles
+
+        if engine not in _ENGINES:
+            raise ValueError(f"engine must be one of {', '.join(_ENGINES)}")
+        counted = list(seat_roles.concurrency_capped_roles())
+        if "manager_fork" not in counted:
+            counted.append("manager_fork")
+        marks = ", ".join("?" for _ in counted)
+        sql = (
+            f"SELECT * FROM sessions WHERE close_requested_at IS NULL "
+            f"AND engine = ? AND role IN ({marks})"
+        )
+
+        def run(reader: Any) -> dict[str, Any]:
+            rows = sorted(self._sql_read(sql, (engine, *counted), tx=reader), key=lambda r: r["id"])
+            items = [_project_session_core(row) for row in rows]
+            return self._answer(items=items)
+
+        if tx is not None:
+            return run(tx)
+        with self.store.read_snapshot() as snap:
+            return run(snap)
+
+    # @beacon[
+    #   id=engine-room@Room.open_forks_for_curation,
+    #   slice_labels=opc-room-api,opc-claude-seats,
+    #   kind=ast,
+    #   comment=List open manager_fork sessions across all engines whose parent is not primary_id (former primary or sub-session Manager forks) via idx_sessions_open_engine_role, joined with each parent's seat, holds_seat, and close_requested_at.,
+    # ]
+    @_query
+    def open_forks_for_curation(self, primary_id: str, *, tx: Any = None) -> dict[str, Any]:
+        """Open `manager_fork` rows across all engines with `parent != primary_id` and parent seat/close facts."""
+        primary_id = _non_empty_str(primary_id, "primary_id")
+
+        def run(reader: Any) -> dict[str, Any]:
+            forks: list[dict[str, Any]] = []
+            for eng in _ENGINES:
+                rows = self._sql_read(
+                    "SELECT * FROM sessions WHERE close_requested_at IS NULL "
+                    "AND engine = ? AND role = 'manager_fork'",
+                    (eng,),
+                    tx=reader,
+                )
+                for row in rows:
+                    if row["parent"] == primary_id:
+                        continue
+                    item = _project_session_core(row)
+                    parent_id = row["parent"]
+                    if parent_id is not None:
+                        prows = self._sql_read(
+                            "SELECT id, seat, holds_seat, close_requested_at FROM sessions WHERE id = ?",
+                            (parent_id,),
+                            tx=reader,
+                        )
+                        if prows:
+                            pr = prows[0]
+                            item["parent_seat"] = pr["seat"]
+                            item["parent_holds_seat"] = bool(pr["holds_seat"])
+                            item["parent_close_requested_at"] = pr["close_requested_at"]
+                        else:
+                            item["parent_seat"] = None
+                            item["parent_holds_seat"] = False
+                            item["parent_close_requested_at"] = None
+                    else:
+                        item["parent_seat"] = None
+                        item["parent_holds_seat"] = False
+                        item["parent_close_requested_at"] = None
+                    forks.append(item)
+            forks.sort(key=lambda r: r["id"])
+            return self._answer(items=forks)
+
+        if tx is not None:
+            return run(tx)
+        with self.store.read_snapshot() as snap:
+            return run(snap)

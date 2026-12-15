@@ -1,10 +1,11 @@
 """oc_client.py — the one client of the OpenCode server API, shared by every oc_* script.
 
-The server is OpenCode's background service (`opencode service`, 127.0.0.1:4096 in WSL; Windows reaches it through
-WSL's localhost forwarding). Every route is under /api, replies are wrapped in {"data": …}, lists are paged with
-{"cursor": {"next": …}}, and errors are {"_tag", "message"}. The service always has a password: Basic auth, user
-`opencode`. It is read at the act from the service config, ~/.config/opencode/service.json in WSL (read directly on
-Linux, through `wsl.exe` on Windows); an explicit `password=` parameter is accepted only for throwaway probe servers.
+The server is OpenCode's background service (`opencode service`, origin read at the act from
+`config/transport_routes.json` `opencode_base`; an explicit `base_url=` parameter is accepted only for throwaway probe
+servers). Every route is under /api, replies are wrapped in {"data": …}, lists are paged with {"cursor": {"next": …}},
+and errors are {"_tag", "message"}. The service always has a password: Basic auth, user `opencode`. It is read at the
+act from the service config, ~/.config/opencode/service.json in WSL (read directly on Linux, through `wsl.exe` on
+Windows); an explicit `password=` parameter is accepted only for throwaway probe servers.
 
 A session's history is one flat list of messages typed by `type`: user · assistant · synthetic · system · shell ·
 skill · compaction · agent-switched · model-switched · location-switched · idle. An assistant message holds
@@ -24,9 +25,18 @@ import urllib.request
 from collections.abc import Collection
 from typing import Any
 
-OPENCODE_BASE = os.environ.get("OPENCODE_BASE", "http://127.0.0.1:4096").rstrip("/")
 SERVICE_CONFIG = "~/.config/opencode/service.json"
 PAGE = 200
+
+
+def _base_url(*, base_url: str | None = None) -> str:
+    if base_url is not None:
+        if not isinstance(base_url, str) or not base_url.strip():
+            raise ValueError("explicit OpenCode base_url must be a non-empty string")
+        return base_url.rstrip("/")
+    import transport_routes
+
+    return transport_routes.opencode_base()
 
 
 class OpenCodeError(RuntimeError):
@@ -78,16 +88,16 @@ def _unwrap(parsed: Any) -> Any:
 #   id=oc-client@oc_raw,
 #   slice_labels=opc-opencode-sessions,
 #   kind=ast,
-#   comment=Shared authenticated OpenCode HTTP boundary: read the full reply and preserve status plus wrapped JSON or text; HTTP errors are returned while transport failures still raise.,
+#   comment=Shared authenticated OpenCode HTTP boundary reading origin at the act from transport_routes.opencode_base() (or explicit throwaway-probe base_url=); preserves status plus wrapped JSON or text, returning HTTP errors while transport failures raise.,
 # ]
 def oc_raw(method: str, path: str, body: Any = None, timeout: int = 60,
-           *, password: str | None = None) -> tuple[int, Any]:
+           *, password: str | None = None, base_url: str | None = None) -> tuple[int, Any]:
     """(status, parsed JSON — still wrapped — or text). Never raises on HTTP errors."""
     data = json.dumps(body).encode("utf-8") if body is not None else None
     headers = {"Accept": "application/json", "Authorization": auth_header(password=password)}
     if data is not None:
         headers["Content-Type"] = "application/json"
-    req = urllib.request.Request(OPENCODE_BASE + path, data=data, method=method, headers=headers)
+    req = urllib.request.Request(_base_url(base_url=base_url) + path, data=data, method=method, headers=headers)
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             raw = resp.read()
@@ -103,16 +113,22 @@ def oc_raw(method: str, path: str, body: Any = None, timeout: int = 60,
 
 
 def oc_request(method: str, path: str, body: Any = None, timeout: int = 60,
-               *, password: str | None = None) -> tuple[int, Any]:
+               *, password: str | None = None, base_url: str | None = None) -> tuple[int, Any]:
     """(status, unwrapped data, or the server's error object/text). Never raises on HTTP errors."""
-    status, parsed = oc_raw(method, path, body, timeout, password=password)
+    kwargs: dict[str, Any] = {"password": password}
+    if base_url is not None:
+        kwargs["base_url"] = base_url
+    status, parsed = oc_raw(method, path, body, timeout, **kwargs)
     return status, (_unwrap(parsed) if status < 400 else parsed)
 
 
 def oc_call(method: str, path: str, body: Any = None, timeout: int = 60,
-            *, password: str | None = None) -> Any:
+            *, password: str | None = None, base_url: str | None = None) -> Any:
     """The unwrapped data; raises OpenCodeError on an HTTP error."""
-    status, parsed = oc_raw(method, path, body, timeout, password=password)
+    kwargs: dict[str, Any] = {"password": password}
+    if base_url is not None:
+        kwargs["base_url"] = base_url
+    status, parsed = oc_raw(method, path, body, timeout, **kwargs)
     if status >= 400:
         tag = parsed.get("_tag", "") if isinstance(parsed, dict) else ""
         msg = parsed.get("message", "") if isinstance(parsed, dict) else str(parsed or "")
@@ -120,8 +136,11 @@ def oc_call(method: str, path: str, body: Any = None, timeout: int = 60,
     return _unwrap(parsed)
 
 
-def oc_get(path: str, timeout: int = 60, *, password: str | None = None) -> Any:
-    return oc_call("GET", path, None, timeout, password=password)
+def oc_get(path: str, timeout: int = 60, *, password: str | None = None, base_url: str | None = None) -> Any:
+    kwargs: dict[str, Any] = {"password": password}
+    if base_url is not None:
+        kwargs["base_url"] = base_url
+    return oc_call("GET", path, None, timeout, **kwargs)
 
 
 def _query(params: dict[str, Any] | None) -> str:
@@ -136,7 +155,7 @@ def _query(params: dict[str, Any] | None) -> str:
 #   comment=Page native session or message lists through cursor.next with filters only on the first request; accumulate every item unless a caller supplies a count or monotonic deadline.,
 # ]
 def oc_list(path: str, params: dict[str, Any] | None = None, timeout: int = 60, max_items: int | None = None,
-            deadline: float | None = None, *, password: str | None = None) -> list:
+            deadline: float | None = None, *, password: str | None = None, base_url: str | None = None) -> list:
     """Every item of a paged list (following cursor.next), or the first max_items. A cursor already encodes the
     order and the filters, so a follow-up page sends only the cursor and the page size.
     Optional monotonic deadline bounds paging; each request gets at most the remaining time."""
@@ -144,11 +163,14 @@ def oc_list(path: str, params: dict[str, Any] | None = None, timeout: int = 60, 
     first = dict(params or {})
     first.setdefault("limit", PAGE)
     query = _query(first)
+    raw_kwargs: dict[str, Any] = {"password": password}
+    if base_url is not None:
+        raw_kwargs["base_url"] = base_url
     while True:
         remaining = timeout if deadline is None else min(timeout, deadline - time.monotonic())
         if remaining <= 0:
             raise TimeoutError("OpenCode list deadline exceeded")
-        status, parsed = oc_raw("GET", path + query, None, remaining, password=password)
+        status, parsed = oc_raw("GET", path + query, None, remaining, **raw_kwargs)
         if status >= 400:
             tag = parsed.get("_tag", "") if isinstance(parsed, dict) else ""
             raise OpenCodeError(status, tag, (parsed.get("message", "") if isinstance(parsed, dict) else str(parsed))[:500])
@@ -184,9 +206,12 @@ def oc_import_session(info: dict, messages: list[dict], directory: str) -> tuple
         'info': info, 'messages': messages, 'location': {'directory': directory}})
 
 
-def oc_children(parent_sid: str, *, password: str | None = None) -> list[dict]:
+def oc_children(parent_sid: str, *, password: str | None = None, base_url: str | None = None) -> list[dict]:
     """Direct children (workers) of a session, newest updated first."""
-    kids = oc_list("/api/session", {"parentID": parent_sid}, password=password)
+    kwargs: dict[str, Any] = {"password": password}
+    if base_url is not None:
+        kwargs["base_url"] = base_url
+    kids = oc_list("/api/session", {"parentID": parent_sid}, **kwargs)
     return sorted(kids, key=lambda s: (s.get("time") or {}).get("updated", 0), reverse=True)
 
 
@@ -384,12 +409,15 @@ def _require_unrowed_in_room(sid: str, *, room: Any = None) -> None:
 #   kind=ast,
 #   comment=Throwaway-probe blocking wait over POST /api/experimental/session/<sid>/wait after fail-closed Room.session unrowed check; raises OpenCodeError visibly on HTTP >= 400 or transport timeout with zero retry loop.,
 # ]
-def oc_wait(sid: str, timeout: int = 3600, *, room: Any = None, password: str | None = None) -> tuple[int, Any]:
+def oc_wait(sid: str, timeout: int = 3600, *, room: Any = None, password: str | None = None,
+            base_url: str | None = None) -> tuple[int, Any]:
     """Wait on one unrowed throwaway-probe session (single RPC); raises ProbeGuardError or OpenCodeError visibly."""
     _require_unrowed_in_room(sid, room=room)
+    req_kwargs: dict[str, Any] = {"timeout": timeout, "password": password}
+    if base_url is not None:
+        req_kwargs["base_url"] = base_url
     try:
-        status, data = oc_request("POST", f"/api/experimental/session/{sid}/wait", None,
-                                  timeout=timeout, password=password)
+        status, data = oc_request("POST", f"/api/experimental/session/{sid}/wait", None, **req_kwargs)
     except TimeoutError:
         raise OpenCodeError(408, "timeout", "this probe's wait did not finish") from None
     except urllib.error.URLError as exc:
@@ -445,9 +473,12 @@ def oc_fork(sid: str, before: str | None = None) -> tuple[int, Any]:
 #   kind=ast,
 #   comment=Pure 1-HTTP-call DELETE /api/session/<sid> primitive (sole production caller: Unit 7 History purge); probe-only unrowed/owned_children guards live in probe_delete.,
 # ]
-def oc_delete(sid: str, *, password: str | None = None) -> tuple[int, Any]:
+def oc_delete(sid: str, *, password: str | None = None, base_url: str | None = None) -> tuple[int, Any]:
     """Pure 1-HTTP-call DELETE /api/session/{sid} primitive (production caller: Unit 7 purge)."""
-    return oc_request("DELETE", f"/api/session/{sid}", password=password)
+    kwargs: dict[str, Any] = {"password": password}
+    if base_url is not None:
+        kwargs["base_url"] = base_url
+    return oc_request("DELETE", f"/api/session/{sid}", **kwargs)
 
 
 # @beacon[
@@ -457,7 +488,7 @@ def oc_delete(sid: str, *, password: str | None = None) -> tuple[int, Any]:
 #   comment=Throwaway-probe guarded teardown: verifies unrowed Room.session(sid) and every oc_children(sid) entry against owned_children and Room.session before calling pure oc_delete.,
 # ]
 def probe_delete(sid: str, *, owned_children: Collection[str] = (), room: Any = None,
-                 password: str | None = None) -> tuple[int, Any]:
+                 password: str | None = None, base_url: str | None = None) -> tuple[int, Any]:
     """Fail-closed unrowed throwaway-probe delete checking parent and every child against Room and owned_children."""
     owned_room = None
     if room is None:
@@ -471,8 +502,11 @@ def probe_delete(sid: str, *, owned_children: Collection[str] = (), room: Any = 
         active_room = room
     try:
         _require_unrowed_in_room(sid, room=active_room)
+        call_kwargs: dict[str, Any] = {"password": password}
+        if base_url is not None:
+            call_kwargs["base_url"] = base_url
         try:
-            children = oc_children(sid, password=password)
+            children = oc_children(sid, **call_kwargs)
         except Exception as exc:  # noqa: BLE001
             raise ProbeGuardError("rowed_or_unowned_children", f"cannot inspect children of {sid}: {exc}") from None
         if not isinstance(children, list):
@@ -489,7 +523,7 @@ def probe_delete(sid: str, *, owned_children: Collection[str] = (), room: Any = 
                     "rowed_or_unowned_children",
                     f"child {cid} refused ({exc.code}): {exc.message}",
                 ) from None
-        return oc_delete(sid, password=password)
+        return oc_delete(sid, **call_kwargs)
     finally:
         if owned_room is not None:
             store = getattr(owned_room, "store", None)

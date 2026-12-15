@@ -24,7 +24,7 @@ from pathlib import Path
 
 SILENCE = int(sys.argv[1]) if len(sys.argv) > 1 else 330
 BINARY = Path(os.environ.get('OPENCODE_BIN') or Path.home() / '.opencode/bin/opencode')
-REPO = Path('/mnt/e/__daniel347x/__Dan_Root/__repos/opencode-companion')
+REPO = Path(__file__).resolve().parents[1]
 T0 = time.monotonic()
 
 
@@ -125,19 +125,10 @@ def start_instance(tag, port, mcp_port, with_plugin):
                                        'url': f'http://127.0.0.1:{mcp_port}/mcp'}}},
         'plugins': []}))
     if with_plugin:
-        src = (REPO / 'plugins/mcp-fetch-timeout.ts').read_text()
-        probe_log = root / 'wrapper-hits.log'
-        anchor = '    const key = normalize(requestUrl(input) ?? "")\n'
-        assert anchor in src, 'probe anchor missing from plugins/mcp-fetch-timeout.ts'
-        src = src.replace(anchor, anchor +
-                          '    if ((key && state.urls.has(key)) || hasMcpHeader(input, init))\n'
-                          f'      require("fs").appendFileSync({json.dumps(str(probe_log))}, '
-                          '`saw ${key} timeout=${init?.timeout} ${Date.now()}\\n`)\n', 1)
-        (cfg / 'plugins/mcp-fetch-timeout.ts').write_text(src)
+        shutil.copyfile(REPO / 'plugins/mcp-fetch-timeout.ts', cfg / 'plugins/mcp-fetch-timeout.ts')
     password = secrets.token_urlsafe(16)
-    env = dict(os.environ, XDG_CONFIG_HOME=str(root / 'config'), XDG_DATA_HOME=str(root / 'data'),
-               XDG_STATE_HOME=str(root / 'state'), OPENCODE_PASSWORD=password)
-    env.pop('OPENCODE_SERVER_PASSWORD', None)
+    (cfg / 'service.json').write_text(json.dumps({'password': password}), encoding='utf-8')
+    env = dict(os.environ, HOME=str(root), XDG_CONFIG_HOME=str(root / 'config'), XDG_DATA_HOME=str(root / 'data'))
     out = (root / 'serve.log').open('wb')
     proc = subprocess.Popen([str(BINARY), 'serve', '--hostname', '127.0.0.1', '--port', str(port),
                              '--print-logs', '--log-level', 'info'], cwd=str(root), env=env,

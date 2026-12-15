@@ -73,7 +73,7 @@ def save(path, value):
 def file_size(path):
     try:
         stat = path.stat()
-        return {"path": str(path), "bytes": stat.st_size, "mtime_ns": stat.st_mtime_ns}
+        return {"path": str(path), "bytes": stat.st_size}
     except OSError as error:
         return {"path": str(path), "error": type(error).__name__}
 

@@ -32,7 +32,7 @@ Prepared measurements for [ap:E7O4O0] rev 1.1, section 8.2 (run on operator foll
 
 L1 adds a post-close native resume and final close, and writes verdict.json.
 L5 alone starts and warm-replaces a throwaway host, with a unique state directory
-and OC_CLAUDE_HOST_SOCKET used by every child command, and without the caller's own
+and explicit --socket-path used by child host commands, and without the caller's own
 Claude or Neon session environment (CLAUDE*, CC_CONTEXT_*, AGY_CONTEXT_*). Before the
 warm departure it waits up to --settle-budget seconds for the Claude settled span.
 To keep one host commit across all three starts, pass --companion as the materialized
@@ -78,13 +78,8 @@ def utc() -> str:
 
 
 def typed_execution(row) -> dict:
-    """One typed Neon execution row rehydrated through its codec; no legacy body-table fallback."""
-    import sys
-    scripts = Path(__file__).resolve().parents[1]
-    if str(scripts) not in sys.path:
-        sys.path.insert(0, str(scripts))
-    from claude_headless.agy_control import decode
-    return decode("execution", row) if row is not None else {}
+    """Return a plain dict copy when a session row mapping is provided."""
+    return dict(row) if isinstance(row, dict) else {}
 
 
 def write_json(path: Path, value) -> None:
@@ -173,8 +168,7 @@ def file_inventory(root: Path) -> list[dict]:
                 info = path.lstat()
                 kind = ("fifo" if stat.S_ISFIFO(info.st_mode) else "socket" if stat.S_ISSOCK(info.st_mode)
                         else "directory" if path.is_dir() else "symlink" if path.is_symlink() else "file")
-                rows.append({"path": str(path), "kind": kind, "bytes": info.st_size,
-                             "mtime_ns": info.st_mtime_ns})
+                rows.append({"path": str(path), "kind": kind, "bytes": info.st_size})
             except OSError:
                 pass
     return rows
@@ -369,7 +363,7 @@ class Sampler:
                 path = self.root / name
                 try:
                     info = path.stat()
-                    stores[name] = {"bytes": info.st_size, "mtime_ns": info.st_mtime_ns}
+                    stores[name] = {"bytes": info.st_size}
                 except OSError:
                     stores[name] = None
             sockets = {}
@@ -401,8 +395,7 @@ class Sampler:
             if self.transcript:
                 try:
                     info = self.transcript.stat()
-                    result["transcript"] = {"path": str(self.transcript), "bytes": info.st_size,
-                                            "mtime_ns": info.st_mtime_ns}
+                    result["transcript"] = {"path": str(self.transcript), "bytes": info.st_size}
                 except OSError:
                     result["transcript"] = {"path": str(self.transcript), "exists": False}
             append_json(self.output / "samples.jsonl", result)
@@ -484,8 +477,8 @@ class Probe:
                             launch=launch)
 
     def host(self, label: str, method: str, **params) -> dict:
-        socket_args = (["--socket-path", self.env["OC_CLAUDE_HOST_SOCKET"]]
-                       if self.env.get("OC_CLAUDE_HOST_SOCKET") else [])
+        iso_sock = getattr(self, "isolated_socket", None)
+        socket_args = ["--socket-path", iso_sock] if iso_sock else []
         return self.command(label, ["bash", str(self.args.companion / "scripts/claude_host.sh"), *socket_args,
                                    "call", method], params)
 
@@ -568,27 +561,16 @@ class Probe:
         raise TimeoutError("Turn observation expired; the session was left untouched")
 
     def row_counts(self) -> dict:
-        """The surviving host tables' row counts for the owned session, read-only from the host store."""
+        """The surviving host tables' row counts, read-only from host.sqlite3 (declared tables only)."""
         path = self.sampler.root / "host.sqlite3"
         counts = {}
         try:
             with sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=2) as db:
-                tables = db.execute("SELECT name FROM sqlite_master WHERE type = 'table'").fetchall()
-                for (table,) in tables:
-                    quoted = '"' + table.replace('"', '""') + '"'
-                    columns = db.execute(f"PRAGMA table_info({quoted})").fetchall()
-                    if not any(column[1] == "sid" for column in columns):
-                        continue
-                    deadline = time.monotonic() + 2
-                    db.set_progress_handler(lambda: int(time.monotonic() > deadline), 1000)
+                for table in ("restart_operations", "restart_drained_streams"):
                     try:
-                        counts[table] = db.execute(
-                            f"SELECT count(*) FROM {quoted} WHERE sid = ?",
-                            (self.sampler.sid.removeprefix("cc-"),)).fetchone()[0]
+                        counts[table] = db.execute(f"SELECT count(*) FROM {table}").fetchone()[0]
                     except sqlite3.Error as error:
                         counts[table] = {"unavailable": str(error)}
-                    finally:
-                        db.set_progress_handler(None, 0)
         except sqlite3.Error as error:
             counts["unavailable"] = str(error)
         result = {path.name: counts}
@@ -695,7 +677,7 @@ class Probe:
                 reply = self.oc("Owned Claude close", "seat", "cancel", session, "--note-file", str(note))
             else:
                 reply = self.host("Owned Neon close", "antigravity", operation="close",
-                                  execution_id=session, generation=before["generation"], only_if_idle=True)
+                                  execution_id=session, generation=before["generation"])
             if reply["command"]["returncode"] != 0:
                 raise RuntimeError("The runtime refused the owned normal close; inspect its saved receipt")
         deadline = time.monotonic() + self.args.command_budget
@@ -827,14 +809,14 @@ class Probe:
         try:
             self.isolated_host = subprocess.Popen(
                 ["bash", str(self.args.companion / "scripts/claude_host.sh"),
-                 "--socket-path", self.env["OC_CLAUDE_HOST_SOCKET"],
+                 "--socket-path", self.isolated_socket,
                  "--state-root", str(self.isolated_root), "serve"],
                 cwd=self.args.companion, env=self.env, stdin=subprocess.DEVNULL, stdout=log, stderr=log)
         finally:
             log.close()
         append_json(self.output / "isolated_hosts.jsonl", {
             "at": utc(), "action": "Started the owned throwaway host", "pid": self.isolated_host.pid,
-            "state_root": str(self.isolated_root), "socket": self.env["OC_CLAUDE_HOST_SOCKET"]})
+            "state_root": str(self.isolated_root), "socket": self.isolated_socket})
         deadline = time.monotonic() + self.args.command_budget
         while time.monotonic() < deadline:
             reply = self.host("Isolated host readiness", "health")
@@ -903,7 +885,7 @@ class Probe:
                    old_host["host_pid"] != health["host_pid"]
                    and Path(health["state_root"]) == self.isolated_root,
                    before=old_host["process_witness"], after=health["process_witness"],
-                   socket=self.env["OC_CLAUDE_HOST_SOCKET"], state_root=str(self.isolated_root))
+                   socket=self.isolated_socket, state_root=str(self.isolated_root))
         self.check("Both isolated host incarnations ran the same published source",
                    bool((old_host.get("source") or {}).get("commit"))
                    and (old_host.get("source") or {}).get("commit")
@@ -1000,17 +982,14 @@ class Probe:
             same = bool(observed and observed["start_ticks"] == witness["start_ticks"])
             alive = same and observed["state"] != "Z" and witness["boot_id"] == BOOT_ID
             absent = not same and witness["boot_id"] == BOOT_ID
-            lock = (self.sampler.root / session[3:] if session.startswith("cc-")
-                    else Path(current["run_dir"]))
-            lock_free = self.lock_is_free(lock / "owner.lock")
             attached = current.get("owner") == ("host" if session.startswith("cc-") else "owned")
-            closed = current.get("owner") == "gone" and lock_free
+            closed = current.get("owner") == "gone" and absent
             self.check("After the abrupt end the new host proves closed or alive: " + session,
                        current.get("generation") == prior.get("generation")
                        and current.get("pid") == prior.get("pid") and current.get("process_witness") == witness
                        and ((alive and attached) or (absent and closed)),
                        os_alive=alive, os_absent=absent, os_process=observed,
-                       recorded_owner=current.get("owner"), lock_free=lock_free,
+                       recorded_owner=current.get("owner"),
                        process_witness=witness)
             after_inputs = self.semantic_inputs(current)
             self.check("Abrupt recovery replayed no semantic input: " + session,
@@ -1033,9 +1012,10 @@ class Probe:
         baseline = None
         continuation_evidence = None
         inherited_removed = []
+        self.isolated_socket = None
         if self.args.assertion == "L5":
             self.isolated_root = self.output / f"isolated-state-{os.getpid()}"
-            self.env["OC_CLAUDE_HOST_SOCKET"] = f"/tmp/opencode/re7euz-l5-{os.getpid()}.sock"
+            self.isolated_socket = f"/tmp/opencode/re7euz-l5-{os.getpid()}.sock"
             # A service-started host carries no caller session context. Started from a Claude tool shell it
             # would pass names its strip list does not know to every seat, which refuses their collection.
             inherited_removed = sorted(name for name in self.env
@@ -1114,7 +1094,8 @@ class Probe:
                     item["gone"] for item in cleanup):
                 try:
                     self.stop_isolated_host()
-                    Path(self.env["OC_CLAUDE_HOST_SOCKET"]).unlink(missing_ok=True)
+                    if self.isolated_socket:
+                        Path(self.isolated_socket).unlink(missing_ok=True)
                 except Exception as error:
                     errors.append({"at": utc(), "error": repr(error)})
         passed = (not errors and bool(self.assertion_checks)
@@ -1125,7 +1106,7 @@ class Probe:
                    "started_at": started, "finished_at": utc(), "status": "pass" if passed else "fail",
                    "checks": self.assertion_checks, "sessions": self.owned, "cleanup": cleanup, "errors": errors,
                    "continuation": continuation_evidence,
-                   "isolation": {"socket": self.env.get("OC_CLAUDE_HOST_SOCKET"),
+                   "isolation": {"socket": self.isolated_socket,
                                  "inherited_env_names_removed": inherited_removed,
                                  "state_root": str(self.isolated_root) if self.args.assertion == "L5" else None,
                                  "host_pid": self.isolated_host.pid if self.isolated_host else None,

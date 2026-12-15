@@ -1,6 +1,6 @@
 """The reloadable session-kind catalog; launchers resolve birth class and owner here.
 
-The five lifetime classes belong to session_card; row codes belong to oc_stamp.
+Row codes belong to oc_stamp; the five birth classes are declared locally here.
 No runtime, engine, or third-party dependency is needed to read this catalog.
 """
 from __future__ import annotations
@@ -12,8 +12,9 @@ import re
 import tomllib
 from types import MappingProxyType
 
-from session_card import LIFETIME_CLASSES
 import anchor_ids  # the one AP codec
+
+LIFETIME_CLASSES: tuple[str, ...] = ("job", "conductor", "manager", "standing", "base")
 
 
 DEFAULT_PATH = Path(__file__).resolve().parents[1] / "config" / "session_kinds.toml"

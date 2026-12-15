@@ -27,9 +27,19 @@ factory = "engine.supervision.hooks:build_f5_fillers"
 interfaces = ["X1", "X2", "X3", "X5", "X6", "X13", "X19", "X20"]
 store_modules = ["supervision"]
 
+[[extension_fillers]]
+piece = "F1"
+factory = "engine.login.fillers:build_fillers"
+interfaces = ["X1", "X3", "X4", "X13", "X15"]
+store_modules = []
+
 [[message_key_families]]
 piece = "F5"
 prefixes = ["deadline:", "base-gone:"]
+
+[[message_key_families]]
+piece = "F1"
+prefixes = ["login-expiring:", "signin-age:", "login-config-missing:", "login-recover:", "claude-refusal:"]
 
 [[non_session_actors]]
 id = "job:oc-boom"
@@ -53,7 +63,7 @@ acts = ["own_failure", "notice"]
 id = "job:oc-tripwire"
 kind = "job"
 unit = "oc-tripwire.service"
-acts = ["own_failure", "notice"]
+acts = ["own_failure", "notice", "interrupt_all"]
 
 [[non_session_actors]]
 id = "job:usage-db-build"
@@ -135,6 +145,12 @@ kind = "job"
 unit = "oc-phone-links.service"
 acts = ["own_failure"]
 
+[[non_session_actors]]
+id = "job:oc-login-watch"
+kind = "job"
+unit = "oc-login-watch.service"
+acts = ["own_failure", "notice", "login_resume", "use_account"]
+
 [[units]]
 unit = "oc-optimizer.service"
 owner_unit = "unit9"
@@ -146,6 +162,36 @@ halt_class = "pause"
 [[units]]
 unit = "oc-phone-links.service"
 owner_unit = "unit9"
+manager = "system"
+class = "continuous_service"
+
+[[units]]
+unit = "oc-login-watch.service"
+owner_unit = "unit3"
+manager = "system"
+class = "timer_job"
+timer = "oc-login-watch.timer"
+halt_class = "pause"
+
+[[units]]
+unit = "oc-upgrade-watch.service"
+owner_unit = "unit3"
+manager = "system"
+class = "timer_job"
+timer = "oc-upgrade-watch.timer"
+halt_class = "pause"
+
+[[units]]
+unit = "oc-base-warm.service"
+owner_unit = "unit3"
+manager = "system"
+class = "timer_job"
+timer = "oc-base-warm.timer"
+halt_class = "pause"
+
+[[units]]
+unit = "oc-payload-proxy.service"
+owner_unit = "unit3"
 manager = "system"
 class = "continuous_service"
 
@@ -2590,3 +2636,185 @@ table = "programs"
 column = "export_opt_out"
 owner_script = "engine.state.programs.set_export_opt_out; oc_room._program_meta_set"
 moment = "explicitly declared by role:primary or program:[ap:CORE] holder inside Store.write('state') (NULL/0 exportable, 1 excluded from oc.sh export; NULL at birth and C7)"
+
+# --- F1 login module single-owner tables (Design §3.8, Store.write("login")) ---
+
+[[fields]]
+block = "engine.login.login_selection"
+field = "engine"
+plane = "managed"
+table = "login_selection"
+column = "engine"
+owner_script = "claude_headless.accounts.commit_selection"
+moment = "singleton primary key ('claude') written inside Store.write('login') on selection commit"
+
+[[fields]]
+block = "engine.login.login_selection"
+field = "label"
+plane = "managed"
+table = "login_selection"
+column = "label"
+owner_script = "claude_headless.accounts.commit_selection"
+moment = "enrolled Claude login label committed inside Store.write('login')"
+
+[[fields]]
+block = "engine.login.login_selection"
+field = "config_dir"
+plane = "managed"
+table = "login_selection"
+column = "config_dir"
+owner_script = "claude_headless.accounts.commit_selection"
+moment = "enrolled login directory path or 'default' verified at the selection act"
+
+[[fields]]
+block = "engine.login.login_selection"
+field = "identity"
+plane = "managed"
+table = "login_selection"
+column = "identity"
+owner_script = "claude_headless.accounts.commit_selection"
+moment = "SHA-256 of casefolded engine-reported email recorded at the selection act"
+
+[[fields]]
+block = "engine.login.login_selection"
+field = "scope"
+plane = "managed"
+table = "login_selection"
+column = "scope"
+owner_script = "claude_headless.accounts.commit_selection"
+moment = "provider profile account.uuid/organization.uuid scope verified at the selection act"
+
+[[fields]]
+block = "engine.login.login_selection"
+field = "version"
+plane = "managed"
+table = "login_selection"
+column = "version"
+owner_script = "claude_headless.accounts.commit_selection"
+moment = "monotonic CAS version incremented only on selection change"
+
+[[fields]]
+block = "engine.login.login_selection"
+field = "selected_at"
+plane = "managed"
+table = "login_selection"
+column = "selected_at"
+owner_script = "claude_headless.accounts.commit_selection"
+moment = "ISO-8601 UTC timestamp of the selection commit"
+
+[[fields]]
+block = "engine.login.login_selection"
+field = "selected_by"
+plane = "managed"
+table = "login_selection"
+column = "selected_by"
+owner_script = "claude_headless.accounts.commit_selection"
+moment = "attested caller identity (role:primary/role:allocator session or job:oc-login-watch or activation/restart)"
+
+[[fields]]
+block = "engine.login.login_signins"
+field = "label"
+plane = "managed"
+table = "login_signins"
+column = "label"
+owner_script = "claude_headless.accounts.record_signin"
+moment = "enrolled Claude login label written at oc.sh claude_accounts login"
+
+[[fields]]
+block = "engine.login.login_signins"
+field = "signed_in_at"
+plane = "managed"
+table = "login_signins"
+column = "signed_in_at"
+owner_script = "claude_headless.accounts.record_signin"
+moment = "ISO-8601 UTC timestamp recorded immediately after interactive browser sign-in succeeds"
+
+[[fields]]
+block = "engine.login.login_signins"
+field = "signed_in_by"
+plane = "managed"
+table = "login_signins"
+column = "signed_in_by"
+owner_script = "claude_headless.accounts.record_signin"
+moment = "actor identity recorded at the interactive login act"
+
+[[fields]]
+block = "engine.login.login_watch_registry"
+field = "id"
+plane = "managed"
+table = "login_watch_registry"
+column = "id"
+owner_script = "oc_login_watch.run_once"
+moment = "singleton primary key (1) written inside Store.write('login') at each login-watch check"
+
+[[fields]]
+block = "engine.login.login_watch_registry"
+field = "status"
+plane = "managed"
+table = "login_watch_registry"
+column = "status"
+owner_script = "oc_login_watch.run_once"
+moment = "'ready' on clean enrollment registry read or 'unknown' with atomic DELETE FROM login_watch_health on read/parse error"
+
+[[fields]]
+block = "engine.login.login_watch_registry"
+field = "checked_at"
+plane = "managed"
+table = "login_watch_registry"
+column = "checked_at"
+owner_script = "oc_login_watch.run_once"
+moment = "ISO-8601 UTC timestamp of the login-watch check"
+
+[[fields]]
+block = "engine.login.login_watch_registry"
+field = "detail"
+plane = "managed"
+table = "login_watch_registry"
+column = "detail"
+owner_script = "oc_login_watch.run_once"
+moment = "error text on status='unknown' or NULL on status='ready'"
+
+[[fields]]
+block = "engine.login.login_watch_health"
+field = "label"
+plane = "managed"
+table = "login_watch_health"
+column = "label"
+owner_script = "oc_login_watch.run_once"
+moment = "enrolled Claude login label written inside Store.write('login') at each clean registry check"
+
+[[fields]]
+block = "engine.login.login_watch_health"
+field = "status"
+plane = "managed"
+table = "login_watch_health"
+column = "status"
+owner_script = "oc_login_watch.run_once"
+moment = "4-state observed check outcome ('ready', 'signed_out', 'expired', 'unknown'); zero problem_started_at"
+
+[[fields]]
+block = "engine.login.login_watch_health"
+field = "checked_at"
+plane = "managed"
+table = "login_watch_health"
+column = "checked_at"
+owner_script = "oc_login_watch.run_once"
+moment = "ISO-8601 UTC timestamp of the per-login check"
+
+[[fields]]
+block = "engine.login.login_watch_health"
+field = "login_expires_at"
+plane = "managed"
+table = "login_watch_health"
+column = "login_expires_at"
+owner_script = "oc_login_watch.run_once"
+moment = "verbatim ISO-8601 loginExpiresAt from claude auth status --json or NULL when absent/unparsable"
+
+[[fields]]
+block = "engine.login.login_watch_health"
+field = "detail"
+plane = "managed"
+table = "login_watch_health"
+column = "detail"
+owner_script = "oc_login_watch.run_once"
+moment = "optional error or summary detail for this per-login watch check"

@@ -78,6 +78,7 @@ CONTROL_VERBS: frozenset[str] = frozenset(
     {"interrupt", "apply_effort", "apply_flag_settings", "get_settings", "get_context_usage"}
 )
 IMPLEMENTED_VERBS: tuple[str, ...] = (
+    "account_status",
     "antigravity",
     "apply_effort",
     "apply_flag_settings",
@@ -87,9 +88,11 @@ IMPLEMENTED_VERBS: tuple[str, ...] = (
     "get_settings",
     "health",
     "interrupt",
+    "interrupt_all",
     "launch",
     "resume",
     "send",
+    "use_account",
 )
 
 
@@ -1822,13 +1825,245 @@ class Host:
             **kwargs,
         )
 
+    # ------------------------------------------------------------------
+    # Unit 3 3l verbs: Host.use_account & Host.account_status (F1 §3.8)
+    # ------------------------------------------------------------------
+
+    def _attest_use_account_caller(
+        self,
+        *,
+        peer_sock: Any = None,
+        caller: str | None = None,
+        env: Mapping[str, Any] | None = None,
+        ownership_config_path: str | os.PathLike[str] | None = None,
+    ) -> str:
+        """Admit role:primary, role:allocator, or SO_PEERPIDFD-attested job:oc-login-watch (act='use_account')."""
+        from engine import identity as engine_identity
+
+        # 1. Session caller (role:primary or role:allocator) when caller/env is provided.
+        if caller is not None or env is not None:
+            class _SnapCursor:
+                def __init__(self, rows: list[Any]) -> None:
+                    self._rows = rows
+
+                def fetchone(self) -> Any:
+                    return self._rows[0] if self._rows else None
+
+                def fetchall(self) -> list[Any]:
+                    return list(self._rows)
+
+            class _SnapTx:
+                def __init__(self, snap: Any) -> None:
+                    self._snap = snap
+
+                def execute(self, sql: str, params: Any = ()) -> _SnapCursor:
+                    return _SnapCursor(self._snap.read(sql, params))
+
+            with self.engine_store.read_snapshot() as snap:
+                stx = _SnapTx(snap)
+                try:
+                    crow = session_writers.check_caller(stx, caller, env)
+                except StateRefused as exc:
+                    raise SendBusy("caller_refused", f"use_account caller refused: {exc.code}: {exc.message}") from None
+                if (
+                    session_writers.holds(stx, crow["id"], "role:primary")
+                    or session_writers.holds(stx, crow["id"], "role:allocator")
+                ):
+                    return str(crow["id"])
+                raise SendBusy(
+                    "caller_refused",
+                    f"use_account requires role:primary or role:allocator hold; session {crow['id']!r} holds neither",
+                )
+
+        # 2. Peer-attested system unit job:oc-login-watch via SO_PEERPIDFD (option 77).
+        if peer_sock is not None:
+            try:
+                kind, unit = engine_identity.attested_peer_unit(
+                    peer_sock,
+                    required_act="use_account",
+                    config_path=ownership_config_path,
+                )
+            except engine_identity.IdentityRefused as exc:
+                raise SendBusy("caller_refused", f"use_account peer attestation failed: {exc.code}: {exc.message}") from None
+            actor = f"{kind}:{unit}"
+            if actor != "job:oc-login-watch":
+                raise SendBusy("caller_refused", f"use_account peer {actor!r} is not admitted")
+            return actor
+
+        raise SendBusy("caller_refused", "use_account requires role:primary, role:allocator, or attested job:oc-login-watch")
+
+    # @beacon[
+    #   id=claude-headless@Host.use_account,
+    #   slice_labels=opc-host-core,opc-claude-seats,
+    #   kind=ast,
+    #   comment=Commit Claude login_selection inside account-transition.lock shared side via accounts.commit_selection (Store.write('login')), admitting strictly role:primary, role:allocator, or SO_PEERPIDFD-attested job:oc-login-watch (required_act='use_account').,
+    # ]
+    def use_account(
+        self,
+        *,
+        label: str,
+        expected_version: int | None = None,
+        caller: str | None = None,
+        env: Mapping[str, Any] | None = None,
+        peer_sock: Any = None,
+        registry_file: str | os.PathLike[str] | None = None,
+        auth_reader: Callable[[str | None], dict[str, Any]] | None = None,
+        profile_reader: Callable[[str | None], dict[str, Any]] | None = None,
+        ownership_config_path: str | os.PathLike[str] | None = None,
+    ) -> dict[str, Any]:
+        """Select an enrolled Claude login for new work under shared account-transition.lock (§3.8)."""
+        from engine.login import schema as login_schema
+        from engine.room import Room
+        from . import accounts
+
+        selected_by = self._attest_use_account_caller(
+            peer_sock=peer_sock,
+            caller=caller,
+            env=env,
+            ownership_config_path=ownership_config_path,
+        )
+        with accounts.transition_lock(root=self.root, shared=True):
+            target = accounts.resolve_account(
+                label,
+                registry_file=registry_file,
+                auth_reader=auth_reader,
+                profile_reader=profile_reader,
+            )
+            if not accounts.is_default_config_dir(target["config_dir"]):
+                accounts.prepare_shared_directory(target["config_dir"], mirror_preferences=False)
+            login_schema.ensure(self.engine_store)
+            if expected_version is None:
+                sel = Room(self.engine_store).login_selection()
+                if not sel.get("ok"):
+                    raise SendBusy("store_error", f"Room.login_selection failed: {sel.get('message')}")
+                cur = sel.get("data")
+                eff_expected = 0 if cur is None else int(cur["version"])
+            else:
+                eff_expected = expected_version
+            try:
+                return accounts.commit_selection(
+                    target,
+                    eff_expected,
+                    store=self.engine_store,
+                    selected_by=selected_by,
+                    registry_file=registry_file,
+                    auth_reader=auth_reader,
+                    profile_reader=profile_reader,
+                )
+            except StateRefused as exc:
+                raise SendBusy(exc.code, exc.message, extra=dict(exc.details) if exc.details else None) from None
+
+    # @beacon[
+    #   id=claude-headless@Host.account_status,
+    #   slice_labels=opc-host-core,opc-claude-seats,
+    #   kind=ast,
+    #   comment=Read Claude login selection, interactive sign-ins, 4-state watch health strictly through Room plus the enrolled registry (zero cards, zero quota_frames, zero self.sessions witness scans).,
+    # ]
+    def account_status(
+        self,
+        *,
+        registry_file: str | os.PathLike[str] | None = None,
+    ) -> dict[str, Any]:
+        """Return F1 login selection, sign-ins, watch health, and enrolled accounts from Room + registry."""
+        from engine.login import schema as login_schema
+        from engine.room import Room
+        from . import accounts
+
+        login_schema.ensure(self.engine_store)
+        room = Room(self.engine_store)
+        sel = room.login_selection()
+        if not sel.get("ok"):
+            raise SendBusy("store_error", f"Room.login_selection failed: {sel.get('message')}")
+        signins = room.login_signins()
+        if not signins.get("ok"):
+            raise SendBusy("store_error", f"Room.login_signins failed: {signins.get('message')}")
+        watch = room.login_watch_health()
+        if not watch.get("ok"):
+            raise SendBusy("store_error", f"Room.login_watch_health failed: {watch.get('message')}")
+
+        registry_error: str | None = None
+        enrolled: list[dict[str, Any]] = []
+        try:
+            enrolled = accounts.enrolled_entries(accounts.read_registry(registry_file))
+        except (OSError, ValueError) as exc:
+            registry_error = str(exc)
+
+        return {
+            "selection": sel.get("data"),
+            "default_for_new_work": sel.get("data"),
+            "signins": list(signins.get("items") or []),
+            "watch": watch.get("data"),
+            "enrolled": enrolled,
+            "registry_error": registry_error,
+        }
+
+    # @beacon[
+    #   id=claude-headless@Host.interrupt_all,
+    #   slice_labels=opc-host-core,opc-claude-seats,
+    #   kind=ast,
+    #   comment=Emergency tripwire interrupt_all(reason) attested strictly via SO_PEERPIDFD attested_peer_unit (job:oc-tripwire, required_act='interrupt_all', zero authority string or SO_PEERCRED pid fallback); iterates only live open NativeSession stdin handles sending native interrupt (cancel_queued=True) and returns {ok, interrupted, errors}.,
+    # ]
+    async def interrupt_all(
+        self,
+        *,
+        reason: str = "",
+        peer_sock: Any = None,
+        ownership_config_path: str | os.PathLike[str] | None = None,
+    ) -> dict[str, Any]:
+        """Interrupt every live open Claude NativeSession on this host for attested job:oc-tripwire (U3-P18/U8-P9)."""
+        from engine import identity as engine_identity
+
+        if peer_sock is None:
+            raise SendBusy("caller_refused", "interrupt_all requires SO_PEERPIDFD-attested job:oc-tripwire peer socket")
+        try:
+            kind, unit = engine_identity.attested_peer_unit(
+                peer_sock,
+                required_act="interrupt_all",
+                config_path=ownership_config_path,
+            )
+        except engine_identity.IdentityRefused as exc:
+            raise SendBusy("caller_refused", f"interrupt_all peer attestation failed: {exc.code}: {exc.message}") from None
+        actor = f"{kind}:{unit}"
+        if actor != "job:oc-tripwire":
+            raise SendBusy("caller_refused", f"interrupt_all peer {actor!r} is not admitted")
+
+        _ = reason
+        interrupted: list[str] = []
+        errors: list[dict[str, Any]] = []
+        for sess in sorted(self.sessions.values(), key=lambda s: s.execution_id):
+            if sess.process is None or sess.process.returncode is not None:
+                continue
+            if not sess.input_stream_known:
+                errors.append(
+                    {
+                        "execution_id": sess.execution_id,
+                        "generation": sess.generation,
+                        "code": "input_stream_not_known",
+                        "message": "cannot send interrupt on unknown input stream",
+                    }
+                )
+                continue
+            try:
+                await sess.run_control("interrupt", {"cancel_queued": True})
+                interrupted.append(sess.execution_id)
+            except Exception as exc:  # noqa: BLE001 — record per-session error and keep interrupting remaining sessions
+                errors.append(
+                    {
+                        "execution_id": sess.execution_id,
+                        "generation": sess.generation,
+                        "code": getattr(exc, "code", type(exc).__name__),
+                        "message": str(exc),
+                    }
+                )
+        return {"ok": len(errors) == 0, "interrupted": interrupted, "errors": errors}
+
     # @beacon[
     #   id=opc@Host.dispatch,
     #   slice_labels=opc-basic,opc-host-core,opc-neon-host,
     #   kind=ast,
-    #   comment=Dispatch strictly surviving host verbs (health, launch, resume, send, close_session, in-the-act controls excluding set_model, antigravity, drain); serves health and I-8 close_session/antigravity close during host exit while refusing all other verbs host_exiting, and answers every cut verb unknown_method.,
+    #   comment=Dispatch strictly surviving host verbs (health, launch, resume, send, close_session, in-the-act controls excluding set_model, interrupt_all, antigravity, drain, use_account, account_status); serves health and I-8 close_session/antigravity close during host exit while refusing all other verbs host_exiting, and answers every cut verb unknown_method.,
     # ]
-    async def dispatch(self, packet: Mapping[str, Any]) -> Any:
+    async def dispatch(self, packet: Mapping[str, Any], *, peer_sock: Any = None) -> Any:
         """Route framed IPC calls strictly to kept verbs; cut verbs answer unknown_method."""
         method = packet.get("method")
         params = packet.get("params", {})
@@ -1848,6 +2083,12 @@ class Host:
 
         if method == "health":
             return self.health()
+        if method == "use_account":
+            return self.use_account(peer_sock=peer_sock, **params)
+        if method == "account_status":
+            return self.account_status(**params)
+        if method == "interrupt_all":
+            return await self.interrupt_all(peer_sock=peer_sock, **params)
         if method == "antigravity":
             return await self.antigravity.dispatch(**params)
         if method == "drain":
@@ -1905,7 +2146,7 @@ class Host:
                     return
                 timing = self.metrics.begin(packet, peer_pid) if self.metrics is not None else None
                 try:
-                    result = await self.dispatch(packet)
+                    result = await self.dispatch(packet, peer_sock=peer)
                     response: dict[str, Any] = {"ok": True, "result": result}
                 except Exception as error:
                     response = failure_envelope(error)

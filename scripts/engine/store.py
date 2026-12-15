@@ -55,6 +55,7 @@ MODULES: tuple[str, ...] = (
     "operations",
     "dev_roots",
     "snapshots",
+    "login",
 )
 ALLOWED_MODULE_COMPOSITIONS: frozenset[tuple[str, ...]] = frozenset({
     # 2-tuples (5 — exact ALLOWED_MODULE_PAIRS; desk never combines with a 3rd module; warm stays single-module)
@@ -106,16 +107,17 @@ _EXACT_MODULE_TABLES: dict[str, frozenset[str]] = {
     }),
     "dev_roots": frozenset({"dev_roots"}),
     "snapshots": frozenset({"snapshots"}),
+    "login": frozenset({"login_selection", "login_signins", "login_watch_registry", "login_watch_health"}),
 }
 
 # @beacon[
 #   id=engine-store@SCHEMA_CODE_VERSIONS,
 #   slice_labels=opc-engine,opc-data-map,
 #   kind=ast,
-#   comment=One static literal code-version table mapping every admitted engine_schema name to (version, 'kept' | 'retired') with 17 kept (engine:11, state:4, alloc:4, desk:4, prog.records:3, optimizer:1, supervision:1, purge:1, dev_roots:1, snapshots:1) + 23 retired (including desk.w4e_fixture and mark.w4e_fixture), no lazy import and no default 0; enforces StoreError (unlisted name) vs StaleBuildError (floor exceeded) at Store.open, inside Store.write's outermost BEGIN IMMEDIATE, and in Store.check_reader_floors.,
+#   comment=One static literal code-version table mapping every admitted engine_schema name to (version, 'kept' | 'retired') with 18 kept (engine:11, state:4, alloc:4, desk:4, prog.records:3, optimizer:1, supervision:1, purge:1, dev_roots:1, snapshots:1, login:1) + 23 retired (including desk.w4e_fixture and mark.w4e_fixture), no lazy import and no default 0; enforces StoreError (unlisted name) vs StaleBuildError (floor exceeded) at Store.open, inside Store.write's outermost BEGIN IMMEDIATE, and in Store.check_reader_floors.,
 # ]
 SCHEMA_CODE_VERSIONS: dict[str, tuple[int, str]] = {
-    # Kept schemas (literal entries; unbuilt feature schemas land with their owning units)
+    # Kept schemas (18 literal entries; unbuilt feature schemas land with their owning units)
     "engine": (11, "kept"),
     "state": (4, "kept"),
     "seats.forks": (1, "kept"),
@@ -133,6 +135,7 @@ SCHEMA_CODE_VERSIONS: dict[str, tuple[int, str]] = {
     "purge": (1, "kept"),
     "dev_roots": (1, "kept"),
     "snapshots": (1, "kept"),
+    "login": (1, "kept"),
     # Retired schemas admitted at pin versions until cutover step 7c (23 literal entries; includes w4e fixtures)
     "seats.tenures": (3, "retired"),
     "seats.duties": (1, "retired"),

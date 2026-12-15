@@ -53,9 +53,13 @@ def test_common_imports_with_ordinary_conftest():
     import oc_client
     import oc_common
     import oc_view
+    import transport_routes
 
     assert oc_common.Workflowy is oc_view.Workflowy
-    assert oc_common.OPENCODE_BASE == oc_client.OPENCODE_BASE
+    assert not hasattr(oc_client, "OPENCODE_BASE")
+    assert not hasattr(oc_common, "OPENCODE_BASE")
+    assert "OPENCODE_BASE" not in oc_common.__all__
+    assert transport_routes.opencode_base().startswith("http")
     assert oc_common.AP_RE is oc_view.AP_RE
     assert not hasattr(oc_common, "confirm_prompt")
     assert not hasattr(oc_common, "current_conductor")

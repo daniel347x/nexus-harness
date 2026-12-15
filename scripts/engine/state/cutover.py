@@ -21,6 +21,7 @@ import oc_baton_publish
 from ..alloc import schema as alloc_schema
 from ..desk import schema as desk_schema
 from ..dev_roots import schema as dev_roots_schema
+from ..login import schema as login_schema
 from ..mark import schema as mark_schema
 from ..optimizer import schema as optimizer_schema
 from ..prog import cards as prog_cards, reports as prog_reports, schema as prog_schema
@@ -55,6 +56,7 @@ KEPT_SCHEMA_ENSURERS: tuple[tuple[str, Callable[[Store], Any]], ...] = (
     ("purge", purge_schema.ensure),
     ("dev_roots", dev_roots_schema.ensure),
     ("snapshots", snapshots_schema.ensure),
+    ("login", login_schema.ensure),
 )
 
 BATON_TABLES: tuple[str, ...] = (
