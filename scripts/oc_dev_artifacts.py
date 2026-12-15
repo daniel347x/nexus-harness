@@ -1238,8 +1238,8 @@ def _clean_path(
         now_iso = _utc_iso(now_fn)
         # If a dev_roots active row happens to exist for this path, keep the single store truthful.
         active_room = room if room is not None else Room.over(active_store)
-        ans = active_room.dev_roots(root_path=canon_root, state="active")
-        if isinstance(ans, dict) and ans.get("ok") is True and ans.get("items"):
+        existing_rows = _room_dev_roots_checked(active_room, root_path=canon_root, state="active")
+        if existing_rows:
             _mark_removed(active_store, canon_root, removed_at=now_iso, removed_by=str(caller))
 
         return {
@@ -1270,7 +1270,7 @@ def _clean_path(
 #   id=oc_dev_artifacts@clean,
 #   slice_labels=opc-trim,opc-engine-stores,
 #   kind=ast,
-#   comment=Clean development roots for a sealed unkept program (attested I-3 session or job:oc-archive-daily dev_artifacts_clean, marking ENOENT rows removed as already_absent_on_disk, checking git/scratch + /proc) or an explicit hand-created worktree path (--path, attested I-3 session only); apply=False runs a read-only preview.,
+#   comment=Clean development roots for a sealed unkept program (keyset-paginated Room.dev_roots, attested I-3 session or job:oc-archive-daily dev_artifacts_clean, marking ENOENT rows removed as already_absent_on_disk, checking git/scratch + /proc) or an explicit hand-created worktree path (--path, attested I-3 session only, failing closed on post-removal Room.dev_roots errors); apply=False runs a read-only preview.,
 # ]
 def clean(
     target: str | None = None,

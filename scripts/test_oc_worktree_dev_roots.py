@@ -752,3 +752,103 @@ def test_dev_artifacts_list_and_clean_paginate_past_first_page(tmp_path: Path) -
             DA._room_dev_roots_checked(_StuckCursorRoom(), program="[ap:PAGE01]")
     finally:
         store.close()
+
+
+def test_clean_path_fails_closed_on_post_removal_room_error(tmp_path: Path) -> None:
+    world = _make_repo_world(tmp_path)
+    store = _open_store(tmp_path)
+    try:
+        _seed_program(store, "[ap:PATH01]", lifecycle="open")
+        _seed_session(store, "ses_path", program="[ap:PATH01]")
+        env = {"OPENCODE_SESSION_ID": "ses_path"}
+
+        # 1. Post-removal Room.dev_roots error MUST raise DevArtifactsRefused loudly (never ok=True).
+        wt_err = world["scratch_root"] / "wt-path-err"
+        WT.add(
+            "[ap:PATH01]",
+            str(world["primary"]),
+            str(wt_err),
+            git_args=("-b", "br-path-err", "origin/main"),
+            store=store,
+            env=env,
+        )
+
+        class _ErrRoom:
+            def dev_roots(self, **_kwargs: Any) -> dict[str, Any]:
+                return {
+                    "ok": False,
+                    "code": "stale_build",
+                    "error": {"code": "stale_build", "message": "reader snapshot stale"},
+                }
+
+        with pytest.raises(DA.DevArtifactsRefused) as err:
+            DA.clean(
+                path=str(wt_err),
+                apply=True,
+                store=store,
+                room=_ErrRoom(),
+                env=env,
+                proc_root=world["proc_root"],
+                self_pid=9999,
+            )
+        assert err.value.code == "stale_build"
+
+        # 2. Malformed post-removal Room.dev_roots reply MUST also raise DevArtifactsRefused.
+        wt_bad = world["scratch_root"] / "wt-path-bad"
+        _git(world["primary"], "worktree", "add", "-q", "-b", "br-path-bad", str(wt_bad), "origin/main")
+
+        class _MalformedRoom:
+            def dev_roots(self, **_kwargs: Any) -> Any:
+                return "not-a-dict"
+
+        with pytest.raises(DA.DevArtifactsRefused) as err_bad:
+            DA.clean(
+                path=str(wt_bad),
+                apply=True,
+                store=store,
+                room=_MalformedRoom(),
+                env=env,
+                proc_root=world["proc_root"],
+                self_pid=9999,
+            )
+        assert err_bad.value.code == "room_unavailable"
+
+        # 3. Unregistered worktree with ok=True, items=[] succeeds cleanly.
+        wt_unreg = world["scratch_root"] / "wt-path-unreg"
+        _git(world["primary"], "worktree", "add", "-q", "-b", "br-path-unreg", str(wt_unreg), "origin/main")
+        res_unreg = DA.clean(
+            path=str(wt_unreg),
+            apply=True,
+            store=store,
+            env=env,
+            proc_root=world["proc_root"],
+            self_pid=9999,
+        )
+        assert res_unreg["ok"] is True
+        assert len(res_unreg["removed"]) == 1
+        assert not wt_unreg.exists()
+
+        # 4. Registered active worktree cleaned via --path marks its dev_roots row removed.
+        wt_reg = world["scratch_root"] / "wt-path-reg"
+        WT.add(
+            "[ap:PATH01]",
+            str(world["primary"]),
+            str(wt_reg),
+            git_args=("-b", "br-path-reg", "origin/main"),
+            store=store,
+            env=env,
+        )
+        res_reg = DA.clean(
+            path=str(wt_reg),
+            apply=True,
+            store=store,
+            env=env,
+            proc_root=world["proc_root"],
+            self_pid=9999,
+        )
+        assert res_reg["ok"] is True
+        assert not wt_reg.exists()
+        after = Room.over(store).dev_roots(root_path=os.path.realpath(wt_reg))["items"]
+        assert len(after) == 1 and after[0]["state"] == "removed" and after[0]["removed_by"] == "ses_path"
+    finally:
+        store.close()
