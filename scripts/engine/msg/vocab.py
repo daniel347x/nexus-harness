@@ -1,35 +1,24 @@
-"""The mailbox's closed vocabulary (W2-A §6.3 item 1): one actor file, canonical recipients and envelopes.
+"""Closed Destination 2 message vocabulary and canonical §5.4 address validation (U4-P1).
 
-``config/actors.toml`` is read once through a cached loader and exposed as immutable collections (the authorities as
-their ordered tuple, every other table as a frozenset), so an unknown authority, sender actor, sender class, author
-kind or policy kind is refused before any row is written.
-``parse_recipient`` is the mailbox's canonical-address gate: exactly five forms (``manager``, ``role:<name>``,
-``program:[ap:<CORE>]``, ``socket:[ap:<CORE>]`` and ``session:<full id>``), never a bare UUID and never a shortened
-session id. ``validate_envelope`` checks every closed field and returns the normalized values ``Mail.send`` stores.
+Owns the closed core message sets (Design §5.1, §5.4, §5.5) and pure syntax validators for
+recipients, wakes, deliveries, record Anchor Point handles, namespaced keys, and M-<n> ids.
+Reads no engine from any session id and keeps no legacy actor or cutover tables.
 """
 from __future__ import annotations
 
-from collections.abc import Sequence as _SequenceABC
-import functools
-import json
-from pathlib import Path
-import re
-from typing import Any, Iterable
+from typing import Any
 
-from actors_vocab import load_actors_vocab
 from anchor_ids import parse_handle
-from session_ids import parse_session_id
 
-from ..seats.address import AddressKind, parse_address
 from ..store import StoreError
 
 
 class MailError(StoreError):
-    """Base domain error for mailbox operations."""
+    """Base domain error for Mail operations."""
 
 
 class InvalidRecipient(MailError):
-    """The recipient is not one of the five canonical address forms."""
+    """The recipient is not one of Design §5.4's canonical address forms."""
 
 
 class InvalidEnvelope(MailError):
@@ -37,189 +26,166 @@ class InvalidEnvelope(MailError):
 
 
 class UnauthorizedAction(MailError):
-    """The caller is not permitted to change this mailbox state."""
+    """The caller is not permitted to perform this Mail action."""
 
 
 class InvalidTransition(MailError):
     """The requested state change is not legal for this row."""
 
 
+# Q1 Option A import-only shims so untouched forbidden engine/msg/__init__.py and cutover.py
+# still import cleanly in checkpoint 4a; never raised anywhere in 4a and deleted in 4e/4h.
 class MailNotLive(MailError):
-    """Mail authority cutover_state is not (1, 'live'); CLI callers exit 75 (EX_TEMPFAIL)."""
+    pass
 
 
 class CutoverBlocked(MailError):
-    """A W2-C pre-flip cutover gate refused execution (CLI exit 4)."""
+    pass
 
 
-ACTORS_FILE = Path(__file__).resolve().parents[3] / "config" / "actors.toml"
+KINDS: frozenset[str] = frozenset({"steer", "ask", "answer", "ring", "notice", "carry"})
+SENDABLE_KINDS: frozenset[str] = frozenset({"steer", "ask", "answer", "ring", "notice"})
+DELIVERIES: frozenset[str] = frozenset({"steer", "queue"})
+STATES: frozenset[str] = frozenset({"waiting", "passing", "passed", "not known", "returned"})
+RETURNED_WHYS: frozenset[str] = frozenset({
+    "sealed",
+    "session_closed",
+    "superseded",
+    "dropped",
+    "covered",
+    "retired",
+})
+RANG_ON_VALUES: frozenset[str] = frozenset({
+    "gone",
+    "closed",
+    "returned",
+    "time",
+    "covered:done",
+    "covered:partial",
+    "covered:failed",
+    "covered:halted",
+    "covered:waiting",
+    "covered:handoff",
+})
+STANDING_SEATS: frozenset[str] = frozenset({
+    "role:primary",
+    "role:inbox",
+    "role:desk",
+    "role:allocator",
+})
+
+_CANONICAL_RECIPIENTS = "role:primary|inbox|desk|allocator, program:[ap:<CORE>], or a bare session id"
 
 
 # @beacon[
-#   id=engine-msg-vocab@_load_vocabulary,
-#   slice_labels=opc-cards-reports,opc-mail,
+#   id=engine-msg-vocab@parse_recipient,
+#   slice_labels=opc-mail,opc-addressing,
 #   kind=ast,
-#   comment=Cached loader for config/actors.toml's 5 live mailbox tables (authorities, actors, sender_classes, author_kinds, policy_kinds), delegated to actors_vocab.load_actors_vocab so the additive [owed_actors] tables are validated once in the shared stdlib loader.,
+#   comment=Validate Design §5.4 message recipient syntax (standing seat, bracketed program:[ap:CORE] normalized uppercase via anchor_ids.parse_handle, or bare session id without whitespace or colon); refuses legacy aliases and reads no engine from any session id.,
 # ]
-@functools.lru_cache(maxsize=1)
-def _load_vocabulary() -> dict[str, Any]:
-    vocabulary = load_actors_vocab(path=ACTORS_FILE)
-    return {
-        "order": tuple(vocabulary["authorities_order"]),
-        "actors": frozenset(vocabulary["actors"]),
-        "sender_classes": frozenset(vocabulary["sender_classes"]),
-        "author_kinds": frozenset(vocabulary["author_kinds"]),
-        "policy_kinds": frozenset(vocabulary["policy_kinds"]),
-    }
-
-
-_VOCABULARY = _load_vocabulary()
-AUTHORITIES_ORDER: tuple[str, ...] = tuple(_VOCABULARY["order"])
-# The ordered tuple, never a frozenset: AT-T3-08 compares ``tuple(AUTHORITIES)`` to the file's own order, and
-# ``_closed`` only ever asks membership. ``AUTHORITIES_ORDER`` remains the canonical name for the same sequence.
-AUTHORITIES: tuple[str, ...] = AUTHORITIES_ORDER
-ACTORS: frozenset[str] = _VOCABULARY["actors"]
-SENDER_CLASSES: frozenset[str] = _VOCABULARY["sender_classes"]
-AUTHOR_KINDS: frozenset[str] = _VOCABULARY["author_kinds"]
-POLICY_KINDS: frozenset[str] = _VOCABULARY["policy_kinds"]
-
-KINDS = frozenset({"steer", "ask", "answer", "ruling", "notice", "wake", "note", "relay", "batch", "reminder",
-                   "offer"})
-WHENS = frozenset({"now", "idle", "with_next"})
-DEFAULT_WHEN: dict[str, str] = {
-    "steer": "now", "ruling": "now", "notice": "now", "offer": "now", "ask": "now", "note": "with_next",
-    "answer": "now", "wake": "now", "relay": "now", "batch": "now", "reminder": "now",
-}
-RESUME_GRANTS = frozenset({"none", "dan_follow_up"})
-DISPOSITIONS = frozenset({"take", "decline"})
-RECORD_ROLES = frozenset({"steer_record", "qa", "qa_pointer", "asker_pointer"})
-NO_WAKE_LANDED_KINDS = frozenset({"ruling", "answer", "notice"})
-
-_ROLE_RE = re.compile(r"^[a-z][a-z0-9_-]*$")
-_CANONICAL = ("manager, role:<name>, program:[ap:<CORE>], socket:[ap:<CORE>] or session:<full session id>")
-_RECIPIENT_KINDS = (AddressKind.MANAGER, AddressKind.ROLE, AddressKind.PROGRAM,
-                    AddressKind.SOCKET, AddressKind.SESSION)
-
-
-class _AnchorPointGuard:
-    """Regex-shaped compatibility for ``engine/msg/store.py``'s ``node_ap`` check (that file is outside P2's
-    five files). The AP grammar is ``anchor_ids.parse_handle``; this guard adds only the bracketed, already-canonical
-    form the stored field requires, so no local AP regex remains in this module. It goes when ``msg/store.py``
-    uses the codec directly."""
-
-    def fullmatch(self, value: Any):
-        if not isinstance(value, str) or not (value.lower().startswith("[ap:") and value.endswith("]")):
-            return None
-        try:
-            handle = parse_handle(value)
-        except ValueError:
-            return None
-        return handle if handle.kind == "ap" and handle.canonical == value else None
-
-
-_AP_RE = _AnchorPointGuard()
-
-
-def _recipient_hint(text: str, roles: Iterable[str] | None) -> str:
-    """The one hint the mailbox's gate gives: a declared role or a full session id used without its prefix."""
-    if roles is not None and _ROLE_RE.fullmatch(text) and text in roles:
-        return f"; use role:{text}"
-    try:
-        parse_session_id(text)
-    except (TypeError, ValueError):
-        return ""
-    return f"; use session:{text}"
-
-
-def parse_recipient(recipient: str, *, roles: Iterable[str] | None = None) -> str:
-    """Return the canonical recipient address, or raise ``InvalidRecipient`` for any other form."""
-    if not isinstance(recipient, str):
-        raise InvalidRecipient(f"a recipient address is a non-empty string; canonical forms: {_CANONICAL}")
-    text = recipient.strip()
-    if not text:
-        raise InvalidRecipient(f"a recipient address is a non-empty string; canonical forms: {_CANONICAL}")
-    try:
-        return parse_address(text, allowed_kinds=_RECIPIENT_KINDS, roles=roles,
-                             min_opencode_len=12).canonical
-    except ValueError as error:
+def parse_recipient(recipient: str) -> str:
+    """Return a canonical Design §5.4 recipient address, or raise InvalidRecipient."""
+    if not isinstance(recipient, str) or not recipient or any(ch.isspace() for ch in recipient):
         raise InvalidRecipient(
-            f"{recipient!r} is not a canonical recipient address (canonical forms: {_CANONICAL})"
-            f"{_recipient_hint(text, roles)}") from error
+            f"recipient {recipient!r} must be a non-empty string with no whitespace ({_CANONICAL_RECIPIENTS})"
+        )
+    if recipient in STANDING_SEATS:
+        return recipient
+    if recipient.startswith("program:"):
+        raw_ap = recipient[len("program:") :]
+        if not (raw_ap.lower().startswith("[ap:") and raw_ap.endswith("]")):
+            raise InvalidRecipient(
+                f"program recipient {recipient!r} must use a bracketed [ap:<CORE>] handle"
+            )
+        try:
+            handle = parse_handle(raw_ap)
+        except ValueError:
+            raise InvalidRecipient(
+                f"program recipient {recipient!r} carries an invalid Anchor Point handle"
+            ) from None
+        if handle.kind != "ap":
+            raise InvalidRecipient(
+                f"program recipient {recipient!r} must carry an [ap:<CORE>] handle, got {handle.kind}"
+            )
+        return f"program:{handle.canonical}"
+    if ":" in recipient:
+        raise InvalidRecipient(
+            f"{recipient!r} is not a canonical recipient address ({_CANONICAL_RECIPIENTS})"
+        )
+    if recipient.lower() == "manager":
+        raise InvalidRecipient(
+            f"{recipient!r} is retired; address role:inbox, role:desk, role:primary, or a session id"
+        )
+    return recipient
 
 
-def _closed(field: str, value: Any, allowed: frozenset[str]) -> str:
-    if not isinstance(value, str) or value not in allowed:
-        raise InvalidEnvelope(f"{field} {value!r} is not one of {', '.join(sorted(allowed))}")
-    return value
+def parse_wake(wake: str | None) -> str | None:
+    """Validate locked Design §5.5 wake forms admitted by Mail.send (None, now, at:<T>, covered:<id>)."""
+    if wake is None:
+        return None
+    if not isinstance(wake, str):
+        raise InvalidEnvelope(f"wake must be a string or None, got {wake!r}")
+    if wake == "now":
+        return "now"
+    if wake.startswith("at:"):
+        if wake[3:].strip():
+            return wake
+        raise InvalidEnvelope(f"at: wake requires a non-empty time value, got {wake!r}")
+    if wake.startswith("covered:"):
+        digits = wake[8:]
+        if digits.isascii() and digits.isdigit() and int(digits) > 0:
+            return wake
+        raise InvalidEnvelope(f"covered: wake requires a positive integer message id, got {wake!r}")
+    raise InvalidEnvelope(
+        f"unsupported wake {wake!r}: Mail.send admits only 'now', 'at:<time>', or 'covered:<id>'"
+    )
 
 
-def _anchor_point(field: str, value: Any) -> str:
-    message = f"{field} must be an uppercase Anchor Point handle such as [ap:CORE]"
-    if not isinstance(value, str) or not (value.lower().startswith("[ap:") and value.endswith("]")):
-        raise InvalidEnvelope(message)
+def parse_delivery(delivery: str | None, *, kind: str, sender: str | None = None) -> str:
+    """Resolve explicit or verb-boundary delivery ('queue' for ask / job:oc-base-warm, else 'steer')."""
+    if delivery is None:
+        return "queue" if (kind == "ask" or sender == "job:oc-base-warm") else "steer"
+    if isinstance(delivery, str) and delivery in DELIVERIES:
+        return delivery
+    raise InvalidEnvelope(f"delivery must be 'steer' or 'queue', got {delivery!r}")
+
+
+def parse_record_ap(record: str | None) -> str | None:
+    """Validate an optional bracketed [ap:CORE] record handle and return canonical uppercase form."""
+    if record is None:
+        return None
+    if not isinstance(record, str) or not (record.lower().startswith("[ap:") and record.endswith("]")):
+        raise InvalidEnvelope(f"record must be a bracketed [ap:CORE] handle, got {record!r}")
     try:
-        handle = parse_handle(value)
+        handle = parse_handle(record)
     except ValueError:
-        raise InvalidEnvelope(message) from None
+        raise InvalidEnvelope(f"record must be a bracketed [ap:CORE] handle, got {record!r}") from None
     if handle.kind != "ap":
-        raise InvalidEnvelope(message)
+        raise InvalidEnvelope(f"record must be an Anchor Point handle, got {record!r}")
     return handle.canonical
 
 
-# @beacon[
-#   id=msg@validate_envelope,
-#   slice_labels=opc-mail,opc-allocator,
-#   kind=ast,
-#   comment=Validate the closed Mail envelope and normalize stored fields; reject an exact empty body only for allocator program steers, preserving existing empty-body behavior for unrelated actors, kinds and non-program notices.,
-# ]
-def validate_envelope(*, key: str, kind: str, sender: str, body: str, authority: str, sender_actor: str,
-                      sender_class: str, author_kind: str, when: str | None = None, program: str | None = None,
-                      policy_kinds: _SequenceABC = (), delegation_ap: str | None = None,
-                      resume_grant: str = "none", follow_up_ap: str | None = None,
-                      disposition: str | None = None, wake_landed: bool = False) -> dict[str, Any]:
-    """Check the closed fields and allocator program-steer body, then return the values ``Mail.send`` stores."""
-    _closed("kind", kind, KINDS)
-    effective_when = DEFAULT_WHEN[kind] if when is None else when
-    _closed("when", effective_when, WHENS)
-    _closed("authority", authority, AUTHORITIES)
-    _closed("sender_actor", sender_actor, ACTORS)
-    _closed("sender_class", sender_class, SENDER_CLASSES)
-    _closed("author_kind", author_kind, AUTHOR_KINDS)
-    _closed("resume_grant", resume_grant, RESUME_GRANTS)
-    if isinstance(policy_kinds, (str, bytes)) or not isinstance(policy_kinds, _SequenceABC):
-        raise InvalidEnvelope("policy_kinds must be a sequence of PolicyKind strings")
-    for item in policy_kinds:
-        _closed("policy_kinds entry", item, POLICY_KINDS)
-    if resume_grant == "dan_follow_up":
-        if authority != "dan":
-            raise InvalidEnvelope("resume_grant 'dan_follow_up' requires authority 'dan'")
-        _anchor_point("follow_up_ap", follow_up_ap)
-    if delegation_ap is not None:
-        _anchor_point("delegation_ap", delegation_ap)
-    if follow_up_ap is not None:
-        _anchor_point("follow_up_ap", follow_up_ap)
-    if program is not None:
-        _anchor_point("program", program)
-    if disposition is not None:
-        _closed("disposition", disposition, DISPOSITIONS)
-    if bool(wake_landed) and kind in NO_WAKE_LANDED_KINDS:
-        raise InvalidEnvelope("wake_landed must be False for ruling, answer, and notice")
-    if not (isinstance(sender, str) and sender):
-        raise InvalidEnvelope("sender is a non-empty string")
-    if not (isinstance(key, str) and key):
-        raise InvalidEnvelope("key is a non-empty string")
-    if not isinstance(body, str):
-        raise InvalidEnvelope("body is a string")
-    if body == "" and kind == "steer" and sender_actor == "allocator" and program is not None:
-        raise InvalidEnvelope("allocator program steer body must not be empty")
-    return {
-        "kind": kind,
-        "when": effective_when,
-        "policy_kinds": json.dumps(list(policy_kinds), separators=(",", ":")),
-        "program": program,
-        "delegation_ap": delegation_ap,
-        "resume_grant": resume_grant,
-        "follow_up_ap": follow_up_ap,
-        "disposition": disposition,
-        "wake_landed": int(bool(wake_landed)),
-    }
+def namespace_key(prefix: str, caller: str, key: str) -> str:
+    """Namespace a caller-supplied operation key as '<prefix>:<caller>:<key>'."""
+    parts: list[str] = []
+    for field, value in (("prefix", prefix), ("caller", caller), ("key", key)):
+        if not isinstance(value, str) or not value.strip():
+            raise InvalidEnvelope(f"{field} must be a non-empty string")
+        parts.append(value.strip())
+    return f"{parts[0]}:{parts[1]}:{parts[2]}"
+
+
+def parse_message_id(value: int | str) -> int:
+    """Parse a positive integer or 'M-<n>' / '<n>' string into an integer message id."""
+    if isinstance(value, bool):
+        raise InvalidEnvelope(f"expected positive message id or M-<n>, got {value!r}")
+    if isinstance(value, int):
+        if value > 0:
+            return value
+        raise InvalidEnvelope(f"message id must be positive, got {value!r}")
+    if isinstance(value, str):
+        text = value.strip()
+        digits = text[2:] if text[:2].lower() == "m-" else text
+        if digits.isascii() and digits.isdigit() and int(digits) > 0:
+            return int(digits)
+    raise InvalidEnvelope(f"expected positive message id or M-<n>, got {value!r}")
