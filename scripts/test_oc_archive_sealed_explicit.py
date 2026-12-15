@@ -280,3 +280,131 @@ def test_positive_archived_true_exits_zero(tmp_path: Path) -> None:
         assert "archive_file" not in res and "archive_root" not in res
     finally:
         store.close()
+
+
+def _seed_program_session(
+    store: Store,
+    sid: str,
+    *,
+    program: str = PROG,
+    engine: str = "opencode",
+    socket: str | None = "[ap:SOCK99]",
+    close_requested_at: float | None = None,
+) -> None:
+    with store.write("state") as tx:
+        tx.execute(
+            """INSERT INTO sessions (
+                id, engine, program, socket, parent, role,
+                model, requested_model, requested_ladder, requested_rung,
+                generation, pid, pid_start, boot_id, binding_sha256,
+                spool, read_offset, seat, seat_number, holds_seat, seat_input,
+                covered_seq, stop_kind, stopped_at,
+                context_tokens, context_window, context_at,
+                started_at, started_by_job, close_requested_at, close_requested_by,
+                engine_session_id, program_kind, transcript_path, run_dir, run_scope,
+                drained_generation, close_on_done, label, excluded_families, prompt_source
+            ) VALUES (
+                ?, ?, ?, ?, NULL, 'worker',
+                'm', NULL, NULL, NULL,
+                1, NULL, NULL, NULL, NULL,
+                NULL, NULL, NULL, NULL, 0, NULL,
+                0, NULL, NULL,
+                NULL, NULL, NULL,
+                100.0, NULL, ?, NULL,
+                NULL, NULL, NULL, NULL, NULL,
+                NULL, 0, NULL, NULL, NULL
+            )""",
+            (sid, engine, program, socket, close_requested_at),
+        )
+
+
+def test_sealed_export_refuses_open_sessions_including_opencode_not_known_and_room_error(
+    tmp_path: Path,
+) -> None:
+    """WO-15 (F9): _check_room_sealed_and_unkept enforces Room.open_sessions fail-closed."""
+    store = _open_store(tmp_path)
+    try:
+        _seed_program(store, PROG, lifecycle="sealed")
+        env = _seed_primary(store)
+        _seed_program_session(
+            store,
+            "ses_oc_open_01",
+            program=PROG,
+            engine="opencode",
+            close_requested_at=None,
+        )
+        room = Room.over(store)
+
+        # Confirm the seeded OpenCode session is returned with process == "not known".
+        probe = room.open_sessions(program=PROG, live=False)
+        assert probe["ok"] is True
+        assert len(probe["items"]) == 1
+        assert probe["items"][0]["process"] == "not known"
+        assert probe["items"][0]["close_requested_at"] is None
+
+        wf = FakeWF({})
+        with pytest.raises(S.SealedArchiveRefused) as exc_open:
+            run(S.export_sealed_root(wf, PROG, apply=True, room=room, store=store, env=env))
+        assert exc_open.value.code == "program_has_open_sessions"
+        assert wf.calls == []
+
+        # Closing the session clears the open_sessions hold.
+        with store.write("state") as tx:
+            tx.execute(
+                "UPDATE sessions SET close_requested_at = 250.0, close_requested_by = 'ses_mgr' WHERE id = ?",
+                ("ses_oc_open_01",),
+            )
+        pdata = S._check_room_sealed_and_unkept(PROG, room=room)
+        assert pdata["id"] == PROG
+
+        # Room.open_sessions returning a Room error fails closed before any NEXUS call.
+        class ErrorOpenSessionsRoom:
+            def program(self, handle, *, live=False):
+                return room.program(handle, live=live)
+
+            def marks(self, **kwargs):
+                return room.marks(**kwargs)
+
+            def open_sessions(self, **kwargs):
+                return {"ok": False, "code": "unknown_coverage", "message": "coverage unavailable"}
+
+        with pytest.raises(S.SealedArchiveRefused) as exc_err:
+            run(S.export_sealed_root(wf, PROG, apply=True, room=ErrorOpenSessionsRoom(), store=store, env=env))
+        assert exc_err.value.code == "unknown_coverage"
+        assert wf.calls == []
+
+        # Paginated Room.open_sessions pages to completion and catches an open session on page 2.
+        seen_cursors: list[str | None] = []
+
+        class PagedOpenSessionsRoom:
+            def program(self, handle, *, live=False):
+                return room.program(handle, live=live)
+
+            def marks(self, **kwargs):
+                return room.marks(**kwargs)
+
+            def open_sessions(self, *, program=None, live=False, cursor=None):
+                seen_cursors.append(cursor)
+                if cursor is None:
+                    return {"ok": True, "items": [], "has_more": True, "next_cursor": "page-2"}
+                return {
+                    "ok": True,
+                    "items": [{"id": "ses_oc_page2", "engine": "opencode", "process": "not known", "close_requested_at": None}],
+                    "has_more": False,
+                }
+
+        with pytest.raises(S.SealedArchiveRefused) as exc_paged:
+            S._check_room_sealed_and_unkept(PROG, room=PagedOpenSessionsRoom())
+        assert exc_paged.value.code == "program_has_open_sessions"
+        assert seen_cursors == [None, "page-2"]
+
+        # has_more without advancing next_cursor refuses fail-closed.
+        class BrokenCursorRoom(PagedOpenSessionsRoom):
+            def open_sessions(self, *, program=None, live=False, cursor=None):
+                return {"ok": True, "items": [], "has_more": True, "next_cursor": None}
+
+        with pytest.raises(S.SealedArchiveRefused) as exc_bad_cursor:
+            S._check_room_sealed_and_unkept(PROG, room=BrokenCursorRoom())
+        assert exc_bad_cursor.value.code == "open_sessions_unreadable"
+    finally:
+        store.close()

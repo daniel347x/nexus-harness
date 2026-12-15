@@ -567,3 +567,94 @@ def test_sealed_retention_no_code_default_and_no_kind_coercion(tmp_path: Path) -
         assert by_prog_2["[ap:QCK001]"]["reason"] == "sealed_retention_not_recorded:quick"
     finally:
         store.close()
+
+
+def test_daily_step2_holds_sealed_program_with_open_session_or_room_error(tmp_path: Path) -> None:
+    """WO-15 (F9): run_daily Step 2 (using real oc_archive_sealed.export_sealed_root) holds a due
+    sealed unkept program when Room.open_sessions returns an open session (including OpenCode
+    process == 'not known') or a Room error, with zero NEXUS calls and zero dev clean."""
+    store = _open_store(tmp_path)
+    try:
+        now = 1_800_000_000.0
+        _seed_program(
+            store,
+            "[ap:SEALOP]",
+            kind="full",
+            title="SealedWithOpenSession",
+            lifecycle="sealed",
+            sealed_at=now - 10 * 86400,
+        )
+        _seed_open_session(
+            store,
+            "ses_oc_sealed_open",
+            engine="opencode",
+            program="[ap:SEALOP]",
+            socket="[ap:SK9901]",
+        )
+        room = Room.over(store)
+        archive_cfg = _write_archive_config(tmp_path, "[archive_sealed_after_days]\nfull = 7\n")
+
+        wf = FakeWF({})
+        mail_open = FakeMail()
+        cleaned: list[str] = []
+
+        def fake_clean(prog, *, apply=False):
+            cleaned.append(prog)
+            return {"ok": True, "program": prog, "apply": apply}
+
+        res_open = run(D.run_daily(
+            wf,
+            apply=True,
+            room=room,
+            mail=mail_open,
+            ledger=tmp_path / "cuts.jsonl",
+            daily_dir=tmp_path / "daily-open-sess",
+            archive_config=archive_cfg,
+            now_fn=lambda: now,
+            clean_dev_fn=fake_clean,
+            attested_actor="job:oc-archive-daily",
+        ))
+        assert wf.calls == []
+        assert cleaned == []
+        assert len(res_open["sealed"]) == 1
+        assert res_open["sealed"][0]["program"] == "[ap:SEALOP]"
+        assert res_open["sealed"][0]["outcome"] == "held"
+        assert res_open["sealed"][0]["reason"] == "program_has_open_sessions"
+        assert "program_has_open_sessions" in mail_open.sent[0]["body"]
+
+        # Now prove Step 2 also holds cleanly when Room.open_sessions returns a Room error.
+        class FailingOpenSessionsRoom:
+            def programs(self, **kwargs):
+                return room.programs(**kwargs)
+
+            def program(self, handle, *, live=False):
+                return room.program(handle, live=live)
+
+            def marks(self, **kwargs):
+                return room.marks(**kwargs)
+
+            def open_sessions(self, **kwargs):
+                return {"ok": False, "code": "unknown_coverage", "message": "coverage unknown"}
+
+        mail_err = FakeMail()
+        res_err = run(D.run_daily(
+            wf,
+            apply=True,
+            room=FailingOpenSessionsRoom(),
+            mail=mail_err,
+            ledger=tmp_path / "cuts.jsonl",
+            daily_dir=tmp_path / "daily-err-sess",
+            archive_config=archive_cfg,
+            now_fn=lambda: now,
+            clean_dev_fn=fake_clean,
+            attested_actor="job:oc-archive-daily",
+        ))
+        assert wf.calls == []
+        assert cleaned == []
+        assert len(res_err["sealed"]) == 1
+        assert res_err["sealed"][0]["program"] == "[ap:SEALOP]"
+        assert res_err["sealed"][0]["outcome"] == "held"
+        assert res_err["sealed"][0]["reason"] == "unknown_coverage"
+        assert "unknown_coverage" in mail_err.sent[0]["body"]
+    finally:
+        store.close()
