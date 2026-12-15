@@ -1,24 +1,16 @@
-"""The boom's gatherer and shared seat lifecycle, not a run owner.
+"""Boom's gatherer, scope gate, and Room-backed stage-seat runner (Destination 2, U9-P1).
 
-Every role uses a typed turn end and the file the boom consumes. Running and unknown re-arm; usable output is used,
-labelled incomplete after attention or gone. A clean missing deliverable gets one same-seat nudge; otherwise one
-fallback rung is available. Error text is diagnosis only. Claims and native allocation callbacks make restarts
-adopt rather than repeat starts. A second seat has its own socket and output path.
-
-gather_research prepares the existing standing or tool brief and inline frame, then renders the manifest through
-the owner's render_manifest or render_handoff. At least one usable rendered item is required in both modes. The
-named boom_gatherers ladder and one posture snapshot choose seats before spending; explicit agents are rung 0.
-The no-Chinese start allow-list and company-facing ladder preserve that named property.
-
-progress(**receipt_updates), sync or async, saves seats plus the existing phase, identity, input, usage and recovery
-fields. Native chatter stays in the owned log. 540-second observations re-arm on exits 2 and 5 without a deadline.
-The caller still owns account cadence, the sealed writer, publication and scratch cleanup. Saved source provenance
-and per-item coverage remain the renderer's facts, not a second freshness probe.
+Resolves run scope once at entry from exactly three recorded facts (Room.resolve_boom_program,
+a recorded session socket, or explicit --programless + --exclusions), re-reads live
+Room.program(P).excluded_families before every stage start, routes every seat choice through
+oc_seat_posture.choose_seat(..., program=P), isolates each stage attempt in its own attempt
+folder, and observes seat completion strictly via Room.session(S) and I-9/I-8 facts.
 """
 from __future__ import annotations
 
 import asyncio
 import copy
+from dataclasses import dataclass
 import hashlib
 import inspect
 import json
@@ -30,288 +22,377 @@ import sys
 import time
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
-from types import SimpleNamespace
+from typing import Any, Sequence
 
 import agent_catalog
-import oc_backend
-import oc_common as common
-import oc_pack as pack
 import oc_seat as seat
 import oc_seat_posture as posture
-import claude_crunch
 from published_source import stable_entry
-from seat_turn import TurnEnd, turn_end
+
+
+def _host_path(value: str | Path) -> Path:
+    text = str(value or "")
+    m = re.match(r"^([A-Za-z]):[\\/](.*)$", text)
+    if m:
+        drive, rest = m.group(1).lower(), m.group(2).replace("\\", "/")
+        return Path(f"/mnt/{drive}/{rest}")
+    return Path(text)
+
+
+def _pack():
+    import oc_pack
+
+    return oc_pack
 
 
 DEFAULT_RESEARCH_AGENT = "quick-grok47sub-xhigh"
-RESEARCH_AGENT_ENV = "OC_VIEW_RESEARCH_AGENT"
-# The no-Chinese rule (--no-chinese, OC_VIEW_NO_CHINESE=1, or a company-facing program below): no Chinese-provider
-# model runs for the boom. A company-facing program is read from the engine's durable typed truth (meta_program_truth
-# behind prog_meta['engine_typed_migrated_at']), fail-closed; the providers are an allow-list, so a new Chinese
-# provider never slips through.
-NO_CHINESE_ENV = "OC_VIEW_NO_CHINESE"
-COMPANY_HELPER_AGENT = "quick-haiku55-high"
-NON_CHINESE_PROVIDERS = ("anthropic", "openai", "xai", "antigravity")
-# The gatherer's legwork helpers keep their own CAST rule.
+DEFAULT_ANSWER_AGENT = "quick-opus55-xhigh"
 DEFAULT_HELPER_AGENT = "quick-ds41go-flash"
-HELPER_AGENT_ENV = "OC_VIEW_HELPER_AGENT"
-BOOM_ROLES = {
-    "gatherer": ("boom_gatherers", "researchAgent", RESEARCH_AGENT_ENV, DEFAULT_RESEARCH_AGENT),
-    "answerer": ("boom_answerers", "answerAgent", "OC_VIEW_ANSWER_AGENT", "quick-opus55-xhigh"),
-    "finder": ("helpers", "agent", "OC_VIEW_FIND_AGENT", DEFAULT_HELPER_AGENT),
+STAGE_LADDERS = {
+    "gatherer": ("boom_gatherers", "researchAgent", DEFAULT_RESEARCH_AGENT),
+    "answerer": ("boom_answerers", "answerAgent", DEFAULT_ANSWER_AGENT),
+    "finder": ("helpers", "agent", DEFAULT_HELPER_AGENT),
 }
-ALREADY_IN_PACKET = "already in the packet"     # a packet record on the direct route: left out of the hand-off
-NO_SUCH_EARLIER = "no such earlier question"    # an `earlier N` the run did not offer
-# A long `symbol` line's coverage reason: oc_pack's default is beacon.snippet's guarded call (291), a true partial.
-GUARDED_SNIPPET = ("Guarded snippet: its head and tail; the elision row names the start_line/end_line that read the "
-                   "omitted lines.")
-OUTSIDE_OPENING = ("Material the gatherer brought from outside the packet, in its order; gaps and qualifications are "
-                   "not empty sources.")
+ALREADY_IN_PACKET = "already in the packet"
+NO_SUCH_EARLIER = "no such earlier question"
+GUARDED_SNIPPET = (
+    "Guarded snippet: its head and tail; the elision row names the start_line/end_line that read the "
+    "omitted lines."
+)
+OUTSIDE_OPENING = (
+    "Material the gatherer brought from outside the packet, in its order; gaps and qualifications are "
+    "not empty sources."
+)
 RESEARCH_INCOMPLETE = "Research incomplete"
-WAIT_SECONDS = 540  # One existing native wait observation, never a research deadline.
-# Dan's headless rule: lengthen timeouts, and add one only where it ends something that otherwise never ends. This is
-# that case. A seat whose turn end reads `unknown` without a break (its host cannot settle the turn, e.g. a Neon first
-# input it never marks consumed) re-armed WAIT_SECONDS forever: on 12-05/06 four boom answers sat 25-27 h in
-# `summarizing`, each with answer.md written, until the Desk stopped their owners ([ap:LG2JNG]). After this long
-# unknown, _settled ends the turn as `attention` ("turn end unknown"): a usable deliverable is used, labelled partial;
-# otherwise the existing ladder and the one-hour failed-key retry apply. A turn that reads running is never bounded.
-UNKNOWN_BOUND_SECONDS = 3 * 3600
-UNKNOWN_CATEGORY = "turn end unknown"
 _QUICK_AGENT = re.compile(r"quick-[a-zA-Z0-9-]+")
 _WINDOW_KEYS = ("start_line", "end_line", "offset", "limit")
 _BODY_KEYS = {"text", "body", "note", "content", "rendered", "renderedtext", "currenttext", "account"}
 
 
 class ResearchError(RuntimeError):
-    """A readable adapter failure, with known identities/artifacts for the owner."""
+    """A readable stage failure, carrying known identities/artifacts for the run owner."""
 
-    def __init__(self, message: str, **details):
+    def __init__(self, message: str, *, code: str | None = None, **details):
         super().__init__(message)
+        self.code = code
         self.details = details
+
+
+class ScopeError(ResearchError):
+    """Typed refusal from the three-fact Boom scope gate or live exclusion read."""
+
+
+@dataclass(frozen=True)
+class BoomScope:
+    """Immutable run scope decided once at entry from three recorded facts."""
+
+    program: str | None
+    programless: bool
+    exclusions: tuple[str, ...]
+    source: str  # "program" | "session_socket" | "programless"
 
 
 def _registered_quick(agent: str) -> bool:
     return bool(_QUICK_AGENT.fullmatch(agent or "")) and agent_catalog.get_agent(agent) is not None
 
 
-def non_chinese_model(model) -> bool:
-    """True only for an allow-listed provider (`provider/model`, a session's {providerID}, or a bare claude-… id)."""
-    if isinstance(model, dict):
-        provider = str(model.get("providerID") or "")
+def _normalize_exclusions(value: Sequence[str] | str | None) -> tuple[str, ...]:
+    if value is None:
+        return ()
+    if isinstance(value, str):
+        items = [part.strip() for part in value.split(",") if part.strip()]
     else:
-        text = str(model or "").strip()
-        provider = text.split("/", 1)[0] if "/" in text else ("anthropic" if text.startswith("claude-") else "")
-    return provider in NON_CHINESE_PROVIDERS
+        items = [str(part).strip() for part in value if str(part).strip()]
+    return tuple(dict.fromkeys(items))
 
 
-def non_chinese_agent(agent) -> bool:
-    return _registered_quick(agent) and non_chinese_model(posture.model_of_agent(agent))
+def _room_error_code(answer: Any) -> str | None:
+    if not isinstance(answer, dict):
+        return None
+    err = answer.get("error")
+    if isinstance(err, dict):
+        code = err.get("code")
+        return str(code) if code else None
+    return None
 
 
-class SensitivityUnreadableError(RuntimeError):
-    """A company-facing decision that could not be read: an unreadable store, an unmigrated engine_typed gate, an
-    ambiguous UUID prefix or a handle-shaped token no durable program truth resolves (FM-1 / FM-10)."""
+def _require_room_ok(answer: Any, verb: str) -> dict[str, Any]:
+    if not isinstance(answer, dict) or answer.get("ok") is False or answer.get("error"):
+        err = answer.get("error") if isinstance(answer, dict) else answer
+        raise ResearchError(f"{verb} unreadable: {err}", code="room_unreadable")
+    return answer
 
 
 # @beacon[
-#   id=oc-view-research@company_facing,
-#   slice_labels=opc-basic,opc-program-core,opc-boom,opc-engage,
+#   id=oc-view-research@read_program_exclusions,
+#   slice_labels=opc-boom,opc-program-core,
 #   kind=ast,
-#   comment=Fail-closed company-facing owner: empty/None handles answer False without a store read, non-handle slugs are ignored, and every handle-shaped token is resolved by Room.program_sensitivity over durable program truth and its child inheritance; an unreadable store, unmigrated gate, ambiguous prefix or (under the default strict_program=True) any unresolved handle raises SensitivityUnreadableError, never a silent False, and only a distinct non-program target may opt out.,
+#   comment=Read live Room.program(P).excluded_families before any stage start; refuses exclusions_not_recorded naming oc.sh room exclusions set when null.,
 # ]
-def company_facing(*handles, room=None, strict_program: bool = True) -> bool:
-    """Whether any handle names a company_restricted program; fail-closed over the typed truth (strict by default)."""
-    if all(handle is None or not str(handle).strip() for handle in handles):
-        return False
-    opened = room
+def read_program_exclusions(program: str, *, room: Any = None) -> tuple[str, ...]:
+    """Read live excluded_families for one program from Room.program(P); fail closed when unrecorded."""
+    from engine.room import Room
+
+    owned = room is None
+    active_room = Room.open() if owned else room
     try:
-        if opened is None:
-            from engine.room import Room
-            opened = Room.open()
-        answer = opened.program_sensitivity(*handles, strict_program=strict_program)
-    except SensitivityUnreadableError:
-        raise
-    except Exception as error:  # noqa: BLE001 — any unreadable store becomes the one typed refusal
-        raise SensitivityUnreadableError(
-            f"company-facing could not be read ({type(error).__name__}: {error})") from None
+        ans = active_room.program(program, live=False)
+        code = _room_error_code(ans)
+        if code == "not_found":
+            raise ScopeError(
+                f"unknown_target_program: {program} is not recorded in Room.programs",
+                code="unknown_target_program",
+            )
+        _require_room_ok(ans, f"Room.program({program})")
+        data = ans.get("data") if isinstance(ans.get("data"), dict) else {}
+        raw = data.get("excluded_families")
+        if raw is None:
+            raise ScopeError(
+                f"exclusions_not_recorded: excluded_families is not recorded for {program}; "
+                f"declare it with `oc.sh room exclusions set {program} <families>`",
+                code="exclusions_not_recorded",
+            )
+        return _normalize_exclusions(raw)
     finally:
-        if room is None and opened is not None:
-            try:
-                opened.store.close()
-            except Exception:  # noqa: BLE001 — a close failure never hides the answer
-                pass
-    if (not isinstance(answer, dict) or answer.get("error") is not None
-            or not isinstance(answer.get("data"), dict)):
-        raise SensitivityUnreadableError(
-            f"company-facing could not be read ({(answer or {}).get('error') or 'no typed answer'})")
-    return bool(answer["data"].get("company_facing"))
-
-
-def no_chinese_requested(flag=False) -> bool:
-    """The caller's --no-chinese, or its OC_VIEW_NO_CHINESE twin (any value but empty/0/false/no/off)."""
-    return bool(flag) or (os.environ.get(NO_CHINESE_ENV) or "").strip().lower() not in ("", "0", "false", "no", "off")
+        if owned:
+            active_room.store.close()
 
 
 # @beacon[
-#   id=oc-view-research@run_no_chinese,
-#   slice_labels=opc-boom,
+#   id=oc-view-research@resolve_boom_scope,
+#   slice_labels=opc-boom,opc-program-core,
 #   kind=ast,
-#   comment=Re-derive whether a boom run is under the no-Chinese policy: checks run['noChinese'], then company_facing(program, strict_program=True), then company_facing(target, strict_program=False) for a distinct non-program target.,
+#   comment=Enforce Boom's three-fact scope gate once at entry: Room.resolve_boom_program(target), recorded session socket/id relation in Room, or explicit --programless; anything else refuses unknown_target_program or exclusions_not_recorded.,
 # ]
-def run_no_chinese(run: dict) -> bool:
-    """The owner's own reading: the run record's rule, its PROGRAM's strict rule, or a distinct non-program target's."""
-    if bool(run.get("noChinese")):
-        return True
+def resolve_boom_scope(
+    target: str | None,
+    *,
+    programless: bool = False,
+    exclusions: Sequence[str] | str | None = None,
+    room: Any = None,
+) -> BoomScope:
+    """Resolve Boom scope strictly from three recorded facts; never treat an unknown handle as programless."""
+    from engine.room import Room
+
+    owned = room is None
+    active_room = Room.open() if owned else room
+    try:
+        clean_target = str(target or "").strip() or None
+        if clean_target:
+            # Fact 1: Room.resolve_boom_program(target) names a program P.
+            resolved = active_room.resolve_boom_program(clean_target)
+            r_code = _room_error_code(resolved)
+            if r_code is None and isinstance(resolved, dict) and isinstance(resolved.get("data"), dict):
+                prog = (
+                    resolved["data"].get("program")
+                    or resolved["data"].get("id")
+                    or resolved["data"].get("program_handle")
+                )
+                if isinstance(prog, str) and prog.strip():
+                    if programless:
+                        raise ScopeError(
+                            f"scope_conflict: {clean_target} resolves to program {prog}; omit --programless",
+                            code="scope_conflict",
+                        )
+                    prog_exclusions = read_program_exclusions(prog.strip(), room=active_room)
+                    return BoomScope(
+                        program=prog.strip(),
+                        programless=False,
+                        exclusions=prog_exclusions,
+                        source="program",
+                    )
+            elif r_code not in (None, "not_found", "unresolved", "invalid_argument"):
+                _require_room_ok(resolved, f"Room.resolve_boom_program({clean_target})")
+
+            # Fact 2: target is the socket of a recorded session (or a recorded session id) whose program names P.
+            found_program: str | None = None
+            open_sock = active_room.open_sessions(socket=clean_target)
+            o_code = _room_error_code(open_sock)
+            if o_code is None:
+                for item in open_sock.get("items") or ():
+                    if isinstance(item, dict) and isinstance(item.get("program"), str) and item["program"].strip():
+                        found_program = item["program"].strip()
+                        break
+            elif o_code not in ("not_found", "invalid_argument"):
+                _require_room_ok(open_sock, f"Room.open_sessions(socket={clean_target})")
+
+            if found_program is None:
+                sess_ans = active_room.session(clean_target, live=False)
+                s_code = _room_error_code(sess_ans)
+                if s_code is None and isinstance(sess_ans.get("data"), dict):
+                    prog = sess_ans["data"].get("program")
+                    if isinstance(prog, str) and prog.strip():
+                        found_program = prog.strip()
+                elif s_code not in (None, "not_found", "invalid_argument"):
+                    _require_room_ok(sess_ans, f"Room.session({clean_target})")
+
+            if found_program is not None:
+                if programless:
+                    raise ScopeError(
+                        f"scope_conflict: {clean_target} belongs to program {found_program}; omit --programless",
+                        code="scope_conflict",
+                    )
+                prog_exclusions = read_program_exclusions(found_program, room=active_room)
+                return BoomScope(
+                    program=found_program,
+                    programless=False,
+                    exclusions=prog_exclusions,
+                    source="session_socket",
+                )
+
+        # Fact 3: explicit --programless declaration when target is neither a program nor a recorded session.
+        if programless:
+            return BoomScope(
+                program=None,
+                programless=True,
+                exclusions=_normalize_exclusions(exclusions),
+                source="programless",
+            )
+
+        raise ScopeError(
+            f"unknown_target_program: {clean_target!r} is neither a recorded program nor a recorded session socket "
+            "(declare --programless to run without a program)",
+            code="unknown_target_program",
+        )
+    finally:
+        if owned:
+            active_room.store.close()
+
+
+def read_stage_exclusions(run: dict[str, Any], *, room: Any = None) -> tuple[str, ...]:
+    """Re-read live exclusions before starting any Boom stage (tightening governs the next stage)."""
+    if run.get("programless"):
+        return _normalize_exclusions(run.get("exclusions"))
     program = run.get("program")
-    if program and company_facing(program, strict_program=True):
-        return True
-    target = run.get("target")
-    if target and target != program and company_facing(target, strict_program=False):
-        return True
-    return False
+    if not isinstance(program, str) or not program.strip():
+        raise ScopeError(
+            "unknown_target_program: run carries neither a recorded program nor programless scope",
+            code="unknown_target_program",
+        )
+    return read_program_exclusions(program.strip(), room=room)
 
 
 # @beacon[
-#   id=oc-view-research@research_agent_choice,
-#   slice_labels=opc-basic,opc-boom,
+#   id=oc-view-research@choose_boom_seat,
+#   slice_labels=opc-boom,opc-allocator,
 #   kind=ast,
-#   comment=Resolve the gatherer from explicit or environment choices, the typed boom crunch overlay ladder and posture. Neon is allowed while the Neon start gate is open and skipped when closed. Standing accounts and questions share the choice; unreadable readings retain ladder order or the default.,
+#   comment=Choose one Boom stage seat strictly through oc_seat_posture.choose_seat(..., program=P) after live exclusion verification; allows GPT and Neon on protected programs alike and never reads env overrides.,
 # ]
-def research_agent_choice(value=None, *, no_chinese=False, tools=False) -> str:
-    """Flag, environment, then the first open boom_gatherers rung; tools has the same ladder."""
-    return seat_choices("gatherer", value, no_chinese=no_chinese)[0]
+def choose_boom_seat(
+    role: str,
+    *,
+    program: str | None = None,
+    agent: str | None = None,
+    model: str | None = None,
+    variant: str | None = None,
+    refused: Sequence[Any] = (),
+    room: Any = None,
+    catalog: dict[str, Any] | None = None,
+) -> posture.SeatChoice:
+    """Route seat selection strictly through oc_seat_posture.choose_seat(..., program=P)."""
+    ladder_role, _, _default = STAGE_LADDERS[role]
+    if program is not None:
+        read_program_exclusions(program, room=room)
+    neon_allowed = role != "finder"
+    explicit_agent = str(agent or "").strip() or None
+    try:
+        return posture.choose_seat(
+            ladder_role,
+            program,
+            explicit_agent,
+            model,
+            variant,
+            neon_allowed,
+            refused=refused,
+            room=room,
+            catalog=catalog,
+        )
+    except posture.SeatChoiceError as error:
+        if getattr(error, "code", None) == "not_recorded" and program:
+            raise ScopeError(
+                f"exclusions_not_recorded: {error}; declare it with `oc.sh room exclusions set {program} <families>`",
+                code="exclusions_not_recorded",
+            ) from error
+        raise ResearchError(str(error), code=getattr(error, "code", None)) from error
 
 
-# @beacon[
-#   id=oc-view-research@seat_choices,
-#   slice_labels=opc-boom,
-#   kind=ast,
-#   comment=Plan up to two seats from an explicit or environment rung zero, then the typed boom overlay, ordinary engine ladder or built-in default. Neon remains allowed for gatherer and answerer while the Neon start gate is open, skipped when closed, and forbidden for finder. Walls and program rules skip rungs; DeepSeek pools go by room.,
-# ]
-def seat_choices(role, value=None, *, no_chinese=False, reading=None) -> list[str]:
-    """Up to two distinct seats, chosen once from measured walls, the H2 Neon start gate and the named ladder.
-    The ladder is the typed boom overlay's replacement, else the ordinary engine ladder, else the role's default."""
-    from background_seat_policy import background_role, check_launch, is_neon
-    from allocator_providers import deepseek_pools
-    name, _, env, default = BOOM_ROLES[role]
-    forbid_neon = bool(background_role(role=f"boom {role}"))
-    gate_closed = None if forbid_neon else posture.neon_gate_closed()
-    if reading is None:
-        bands, at, why = ({}, None, None) if posture.disabled() else posture.read_bands()
-        ladders, source = ({}, "posture check off") if posture.disabled() else posture.read_ladders()
-        if why or (source not in (posture.LADDERS_PAGE, posture.LADDERS_SOURCE) and not posture.disabled()):
-            print(f"⚠️ Boom seat reading: {why or source}; using available ladder order.", file=sys.stderr)
-    else:
-        bands, ladders = reading
-    bands, ladders = bands or {}, claude_crunch.ladders(ladders)
-    if not posture.helper_rungs(ladders, company_facing=no_chinese, ladder_name=name):
-        if not posture.disabled():
-            print(f"⚠️ Boom ladder {name} is unreadable; using its built-in default.", file=sys.stderr)
-        builtin = COMPANY_HELPER_AGENT if role == "finder" and no_chinese else default
-        ladders = {**ladders, name: {"preferred": [builtin]}}
-    families, chosen = posture.call_families(), []
-    for agent in (value, os.environ.get(env)):
-        agent = str(agent or "").strip()
-        if agent and _registered_quick(agent):
-            try:
-                check_launch(agent=agent, role=f"boom {role}")
-            except ValueError as error:
-                raise ResearchError(str(error)) from None
-            if gate_closed and is_neon(agent=agent):
-                print(f"⚠️ Explicit boom {role} {agent} skipped: {gate_closed}; using the next open rung.",
-                      file=sys.stderr)
+def research_agent_choice(value=None, *, program: str | None = None, room: Any = None) -> str:
+    """Resolve the gatherer seat via oc_seat_posture.choose_seat."""
+    choice = choose_boom_seat("gatherer", program=program, agent=value, room=room)
+    return choice.agent or DEFAULT_RESEARCH_AGENT
+
+
+def seat_choices(
+    role: str,
+    value=None,
+    *,
+    program: str | None = None,
+    room: Any = None,
+    catalog: dict[str, Any] | None = None,
+) -> list[str]:
+    """Plan up to two distinct launchable seats via oc_seat_posture.choose_seat(..., program=P)."""
+    chosen: list[str] = []
+    refused: list[dict[str, Any]] = []
+    explicit = str(value or "").strip() or None
+    for idx in range(2):
+        req_agent = explicit if idx == 0 else None
+        try:
+            pick = choose_boom_seat(
+                role,
+                program=program,
+                agent=req_agent,
+                refused=refused,
+                room=room,
+                catalog=catalog,
+            )
+        except ScopeError:
+            raise
+        except ResearchError:
+            if chosen:
                 break
-            chosen.append(agent)
-            if bands.get(posture.family_of(posture.model_of_agent(agent), families)) == "wall":
-                print(f"⚠️ Explicit boom {role} {agent} reads wall; starting as asked.", file=sys.stderr)
-            break
-        if agent:
-            print(f"⚠️ Boom {role} {agent!r} is not a registered quick agent; using the next default.", file=sys.stderr)
-    closed = frozenset({"neon"}) if gate_closed else frozenset()
-    rungs = posture.helper_rungs(ladders, company_facing=no_chinese, ladder_name=name)
-    if forbid_neon:
-        rungs = [r for r in rungs if not is_neon(agent=r if r.startswith("quick-") else f"quick-{r}",
-                                              model=posture.seat_model(r))]
-    while len(chosen) < 2:
-        remaining = [r for r in rungs if (r if r.startswith("quick-") else "quick-" + r) not in chosen]
-        available = {name: {"preferred": remaining}}
-        open_rungs = [r for r in remaining
-                      if (fam := posture.family_of(posture.seat_model(r), families))
-                      and fam not in closed and bands.get(fam) != "wall"]
-        first_model = posture.seat_model(open_rungs[0]) if open_rungs else None
-        pick = posture.step_down("", closed, available, families, company_facing=no_chinese, ladder_name=name,
-                                 model=first_model if posture.family_of(first_model, families) in deepseek_pools()
-                                 else None, bands=bands, forbid_neon=forbid_neon)
-        if not pick:
-            break
-        chosen.append(pick.agent)
+            raise
+        if pick.agent and pick.agent not in chosen:
+            chosen.append(pick.agent)
+        refused.append({"agent": pick.agent, "model": pick.model, "variant": pick.variant})
     if not chosen:
-        raise ResearchError(f"No open rung on the boom {name} ladder; nothing started.")
+        raise ResearchError(f"No open rung on the boom {role} ladder; nothing started.")
     return chosen
 
 
-# @beacon[
-#   id=oc-view-research@prepare_seats,
-#   slice_labels=opc-boom,
-#   kind=ast,
-#   comment=Freeze one posture and ladder reading and both up-front role choices before any spend. Preserve saved choices on restart; a pre-lifecycle claimed seat remains rung zero when its snapshot is missing. Unreadable readings warn and use available ladder order or the role default.,
-# ]
-async def prepare_seats(run, roles, *, progress=None):
-    """Freeze role choices once; a legacy claim remains rung zero instead of being rejected by a newer wall."""
+async def prepare_seats(run: dict[str, Any], roles: Sequence[str], *, progress=None, room: Any = None) -> None:
+    """Resolve seat choices per stage from live Room exclusions and oc_seat_posture.choose_seat."""
+    program = None if run.get("programless") else run.get("program")
+    exclusions = read_stage_exclusions(run, room=room)
     plans = run.setdefault("seatChoices", {})
-    missing = [role for role in roles if role not in plans]
-    if not missing:
-        return
-    bands, at, why = ({}, None, None) if posture.disabled() else await asyncio.to_thread(posture.read_bands)
-    ladders, source = ({}, "posture check off") if posture.disabled() else await asyncio.to_thread(posture.read_ladders)
-    if why or (source not in (posture.LADDERS_PAGE, posture.LADDERS_SOURCE) and not posture.disabled()):
-        print(f"⚠️ Boom seat reading: {why or source}; using available ladder order.", file=sys.stderr)
-    for role in missing:
-        claimed = (run.get("seats") or {}).get(role) or []
-        requested = claimed[0]["agent"] if claimed else run.get(BOOM_ROLES[role][1])
-        plans[role] = seat_choices(role, requested, no_chinese=run_no_chinese(run),
-                                   reading=(bands, ladders))
-    await _notify(progress, seatChoices=plans,
-                  seatPosture={"bands": bands, "at": at, "warning": why, "ladders": claude_crunch.source(source)})
+    for role in roles:
+        requested = run.get(STAGE_LADDERS[role][1])
+        plans[role] = await asyncio.to_thread(seat_choices, role, requested, program=program, room=room)
+    await _notify(progress, seatChoices=plans, exclusions=list(exclusions))
 
 
-def crunch_first(role, *, no_chinese=False) -> str | None:
-    """The typed boom overlay's first seat for a boom role (an enabled `crunch_overlay:boom` ladder in
-    engine.sqlite3), or None when the engine holds none for it. Under the no-Chinese rule only an allow-listed seat
-    is offered: the answering agent's crunch seat (Sol) holds on a company-facing program, and a Chinese-provider
-    seat never does."""
-    rungs = posture.helper_rungs(claude_crunch.ladders({}), ladder_name=BOOM_ROLES[role][0])
-    if not rungs:
-        return None
-    agent = rungs[0] if rungs[0].startswith("quick-") else f"quick-{rungs[0]}"
-    return agent if not no_chinese or non_chinese_agent(agent) else None
+def helper_agent_choice(value=None, *, program: str | None = None, room: Any = None) -> str:
+    """Resolve the tool-mode gatherer's legwork helper through oc_seat_posture.choose_seat."""
+    explicit = str(value or "").strip() or None
+    try:
+        pick = choose_boom_seat("finder", program=program, agent=explicit, room=room)
+        return pick.agent or DEFAULT_HELPER_AGENT
+    except ResearchError:
+        if explicit and _registered_quick(explicit):
+            return explicit
+        raise
 
 
-def helper_agent_choice(value=None, *, no_chinese=False) -> str:
-    """The tool-mode gatherer's legwork helper: an explicit name (--helper-agent), else OC_VIEW_HELPER_AGENT, else
-    CAST's default quick-ds41go-flash; an unknown name warns and uses the next default. Under the no-Chinese rule it
-    is always COMPANY_HELPER_AGENT (quick-haiku55-high), whatever was asked."""
-    from background_seat_policy import check_launch
-    if no_chinese:
-        return COMPANY_HELPER_AGENT
-    for name, source in ((value, "helper agent"), (os.environ.get(HELPER_AGENT_ENV), "helper agent")):
-        name = (name or "").strip()
-        if name and _registered_quick(name):
-            try:
-                check_launch(agent=name, launcher="oc_view.helper")
-            except ValueError as error:
-                raise ResearchError(str(error)) from None
-            return name
-        if name:
-            print(f"⚠️  {source} {name!r} is not a registered quick agent; using the next default", file=sys.stderr)
-    return DEFAULT_HELPER_AGENT
+def research_launch(agent: str) -> dict[str, Any]:
+    """Model and variant from agent metadata / native quick descriptor."""
+    from engine.state.sessions import native_quick_worker
 
-
-def research_launch(agent: str) -> dict:
-    """Model and level from the native registry or agent file, as start_quick derives them; no second table."""
-    native = oc_backend.native_quick_worker(agent)
-    model = f"{native['backend']}/{native['model']}" if native else seat.agent_model(agent)
-    variant = native["effort"] if native else seat.agent_variant(agent)
+    native = native_quick_worker(agent)
+    if native:
+        model = f"{native['engine']}/{native['model']}" if native.get("engine") else str(native["model"])
+        variant = native.get("effort")
+    else:
+        model = seat.agent_model(agent)
+        variant = seat.agent_variant(agent)
     return {"agent": agent, "model": f"{model}#{variant}" if variant else model, "variant": variant}
 
 
@@ -324,20 +405,20 @@ def _model_text(value) -> str | None:
 
 
 def investigator_of(launch: dict, usage=None) -> dict:
-    """The seat that actually started, preferring the session's own model when usage recorded one."""
+    """The seat that actually started, preferring Room/usage model when recorded."""
     gatherer = (usage or {}).get("gatherer") if isinstance(usage, dict) else None
     gatherer = gatherer if isinstance(gatherer, dict) else {}
-    return {"agent": launch.get("agent"),
-            "model": _model_text(gatherer.get("model")) or _model_text(launch.get("model")),
-            "effort": gatherer.get("effort") or launch.get("variant"),
-            "requested": launch.get("requested") or launch.get("agent"),
-            "fallback": bool(launch.get("fallback")),
-            **({"noChinese": True} if launch.get("noChinese") else {}),
-            **({"chineseHelpers": launch["chineseHelpers"]} if launch.get("chineseHelpers") else {})}
+    return {
+        "agent": launch.get("agent"),
+        "model": _model_text(gatherer.get("model")) or _model_text(launch.get("model")),
+        "effort": gatherer.get("effort") or launch.get("variant"),
+        "requested": launch.get("requested") or launch.get("agent"),
+        "fallback": bool(launch.get("fallback")),
+    }
 
 
 def investigator_line(info) -> str | None:
-    """Render the actual ladder seats and typed incomplete category; their words are diagnosis only."""
+    """Render the actual ladder seat and incomplete category if present."""
     if not isinstance(info, dict):
         return None
     incomplete = info.get("researchIncomplete")
@@ -353,10 +434,6 @@ def investigator_line(info) -> str | None:
         diagnostic = "; ".join(previous.get("reasons") or [])
         if diagnostic:
             line += ": " + diagnostic
-    if info.get("noChinese"):
-        line += "; no Chinese model (the no-Chinese rule)"
-    if info.get("chineseHelpers"):
-        line += "; ⚠️ yet a helper ran on a Chinese model: " + ", ".join(map(str, info["chineseHelpers"]))
     if incomplete:
         line += "; " + RESEARCH_INCOMPLETE
         end = info.get("end") or {}
@@ -539,7 +616,7 @@ def prepare_research(run: dict, bundle: dict, *, base: dict | None = None, packe
         return _prepare_tool_research(run, bundle, tools)
     from oc_view_cache import CEILING_TOKENS, CHARS_PER_TOKEN, SELECTION_TOKENS, opus_tokens
     from oc_view_story import TOC_CONVENTIONS
-    scratch = pack.host_path(str(run["scratch"]))
+    scratch = _host_path(str(run["scratch"]))
     if not scratch.is_absolute():
         raise ResearchError("Research scratch must be an absolute host-readable directory.", scratch=str(scratch))
     scratch.mkdir(parents=True, exist_ok=True)
@@ -564,7 +641,7 @@ def prepare_research(run: dict, bundle: dict, *, base: dict | None = None, packe
         changes_path = _write(scratch / "changes-since-base.txt", str(changes.get("text") or ""))
         _write(Path(changes_path + ".provenance.json"), _json(_source_catalog(changes)))
     earlier_path = run.get("threadFile")
-    earlier = pack.host_path(str(earlier_path)).read_text(encoding="utf-8") if earlier_path else ""
+    earlier = _host_path(str(earlier_path)).read_text(encoding="utf-8") if earlier_path else ""
     frame = opus_tokens(str(bundle.get("orientation") or "")) + opus_tokens(base_text) + opus_tokens(earlier) + \
         opus_tokens(current if isinstance(current, str) else _json(current))
     # The selection target, less only what the writer's frame leaves under the ceiling (never below 60K): at the edge
@@ -635,10 +712,13 @@ def prepare_research(run: dict, bundle: dict, *, base: dict | None = None, packe
         "resending. Include the answer/source in context, labelled as a Conductor answer rather than independently "
         "checked evidence. No steers, rulings, direction, acceptance or changes to the target's work.",
         "Write only your own scratch artifacts, own socket receipt, permitted helper artifacts and recorded Q&A. "
-        + ("No Chinese model may run for this target (the no-Chinese rule). Start a helper only as "
-         f"{COMPANY_HELPER_AGENT}, never DeepSeek, GLM, Kimi, Qwen or any other Chinese-provider model, whatever the "
-         "usual helper default says. " if run_no_chinese(run) else
-         "Useful legwork helpers may follow the harness's current CAST rules. ")
+        + (
+            "Respect this program's recorded excluded model families ("
+            + ", ".join(run.get("exclusions") or ())
+            + ") when starting any helper. "
+            if run.get("exclusions")
+            else "Useful legwork helpers may follow the harness's current CAST rules. "
+        )
         + "Never write target/source/code records, move archives, refresh map/cache, restart a service or open a "
         "visible browser.",
         "The hand-off is the one UTF-8 manifest file above, using existing oc_pack grammar in chronological source order: "
@@ -689,7 +769,7 @@ def _prepare_tool_research(run: dict, bundle: dict, tools: dict) -> dict:
     from oc_view_story import TOC_CONVENTIONS
     from oc_view_answer import run_asker
     from oc_view_summary import THREAD_HEAD, question_head
-    scratch = pack.host_path(str(run["scratch"]))
+    scratch = _host_path(str(run["scratch"]))
     if not scratch.is_absolute():
         raise ResearchError("Research scratch must be an absolute host-readable directory.", scratch=str(scratch))
     scratch.mkdir(parents=True, exist_ok=True)
@@ -710,7 +790,7 @@ def _prepare_tool_research(run: dict, bundle: dict, tools: dict) -> dict:
     inline_packet = job == "outside" and len(packet_text) <= INLINE_PACKET_CHARACTERS
     ceiling, selection = int(tools["ceiling"]), int(tools["selection"])
     thread = run.get("thread") if isinstance(run.get("thread"), dict) else {}
-    picks = pack.host_path(str(run["threadFile"])).read_text(encoding="utf-8") if run.get("threadFile") else ""
+    picks = _host_path(str(run["threadFile"])).read_text(encoding="utf-8") if run.get("threadFile") else ""
     picks = picks[len(THREAD_HEAD):].lstrip("\n") if picks.startswith(THREAD_HEAD) else picks
     block = str(thread.get("block") or "")
     orientation = str(bundle.get("orientation") or "")
@@ -725,7 +805,7 @@ def _prepare_tool_research(run: dict, bundle: dict, tools: dict) -> dict:
         if not isinstance(packet_tokens, int):
             packet_tokens = opus_tokens(str(bundle.get("text") or "")) + opus_tokens(picks) + opus_tokens(question)
         room = aim = max(0, ceiling - packet_tokens)       # H = C - P: the outside hand-off's room
-    no_chinese = run_no_chinese(run)
+    exclusions = _normalize_exclusions(run.get("exclusions"))
     title = str(run.get("title") or run.get("target") or run.get("program") or "program")
     target = str(run.get("target") or run.get("program"))
     asked = f'"{target}"' if re.fullmatch(r"\[ap:[A-Za-z0-9]+\]", target) else shlex.quote(target)
@@ -831,16 +911,18 @@ def _prepare_tool_research(run: dict, bundle: dict, tools: dict) -> dict:
         "searches/sifts/estates, Project Maps/documentation, repository files/code, native session histories and useful "
         "references. Follow maps and slices for mapped code; distinguish primary snippets from named worktree bytes "
         "and record observed revisions/hashes when consequential. Outside evidence is allowed when it improves context. "
-        + ("No web lookups: this program is company-facing." if no_chinese else
+        + ("No web lookups when this program declares restricted exclusions." if exclusions else
            "Web lookups: only public references, never with program content in the query."),
         "No steers, rulings, direction, acceptance or changes to the target's work: a chained ask is a question to the "
         "Conductor, which decides.",
         "Write only your own scratch artifacts, own socket receipt, permitted helper artifacts and recorded Q&A. "
-        + ("No Chinese model may run for this target (the no-Chinese rule). Start a helper only as "
-            f"{COMPANY_HELPER_AGENT}, never DeepSeek, GLM, Kimi, Qwen or any other Chinese-provider model, whatever the "
-           "usual helper default says. " if no_chinese else
-           f"Legwork helpers are welcome for wide reading: start them with `--agent "
-           f"{helper_agent_choice(run.get('helperAgent'))}` (CAST's outage fallbacks if it fails to start). ")
+        + (
+            "Respect this program's recorded excluded model families ("
+            + ", ".join(exclusions)
+            + ") when starting any helper. "
+            if exclusions
+            else f"Legwork helpers are welcome for wide reading (override: {run.get('helperAgent') or DEFAULT_HELPER_AGENT}). "
+        )
         + "Never write target/source/code records, move archives, refresh map/cache, restart a service or open a "
         "visible browser.",
         "The manifest's grammar is oc_pack's: ap HANDLE for a whole note; file ABSOLUTE_PATH for saved actual material; "
@@ -911,56 +993,80 @@ def _number(value):
     return type(value) in (int, float) and math.isfinite(value) and value >= 0
 
 
-def _session_usage(sid: str, session=None) -> dict:
-    result = {"sessionId": sid, "source": "native own assistant turns", "status": "unavailable",
-              "input": None, "output": None, "reasoning": None, "cache_read": None, "cache_write": None,
-              "cost": None, "turns": None, "account": None, "model": None, "effort": None}
+def _session_usage(sid: str, session=None, *, room: Any = None) -> dict:
+    from engine.room import Room
+    from oc_view_reports import report_messages
+    from oc_client import msg_tokens, msg_type
+
+    result = {
+        "sessionId": sid, "source": "Room-routed own assistant turns", "status": "unavailable",
+        "input": None, "output": None, "reasoning": None, "cache_read": None, "cache_write": None,
+        "cost": None, "turns": None, "account": None, "model": None, "effort": None,
+    }
+    owned = False
+    active_room = room
     try:
-        session = common.oc_session(sid) if session is None else session
-        messages = common.oc_messages(sid)
-        own, inherited = common.split_session_turns(session, messages)
-        metadata = session.get("metadata") or {}
-        result.update(model=session.get("model") or metadata.get("model"),
-                      effort=session.get("variant") or metadata.get("variant"),
-                      account=session.get("account") or metadata.get("account"), turns=len(own),
-                      inheritedTurnsExcluded=len(inherited), messageIds=[m.get("id") for m in own])
+        if session is None:
+            if active_room is None:
+                active_room = Room.open()
+                owned = True
+            ans = active_room.session(sid, live=False)
+            _require_room_ok(ans, f"Room.session({sid})")
+            session = ans.get("data") or {}
+        messages = report_messages(sid, room=active_room, session=session)
+        own = [m for m in messages if msg_type(m) == "assistant"]
+        result.update(
+            model=session.get("model"),
+            effort=session.get("variant") or session.get("effort"),
+            account=session.get("login"),
+            turns=len(own),
+            messageIds=[m.get("id") for m in own],
+        )
         if not own:
             result["error"] = "No own assistant turns with usage are available; no zero spend is claimed."
             return result
-        for key in ("input", "output", "reasoning", "cache_read", "cache_write", "cost"):
-            values = []
-            for message in own:
-                tokens = message.get("tokens") or {}
-                cache = tokens.get("cache") or {}
-                value = (message.get("cost") if key == "cost" else cache.get(key[6:]) if key.startswith("cache_")
-                         else tokens.get(key))
-                values.append(value)
-            if all(_number(value) for value in values):
-                result[key] = sum(values)
-        result["status"] = "available" if all(result[key] is not None for key in
-                                                ("input", "output", "reasoning", "cache_read", "cache_write", "cost")) else "partial"
-        if result["status"] == "partial":
-            result["error"] = "Some native counters are unavailable; unknown amounts remain null."
+        totals = {"input": 0, "output": 0, "reasoning": 0, "cache_read": 0, "cache_write": 0}
+        for message in own:
+            tok = msg_tokens(message)
+            totals["input"] += tok["input"]
+            totals["output"] += tok["output"]
+            totals["reasoning"] += tok["reasoning"]
+            totals["cache_read"] += tok["cache"]["read"]
+            totals["cache_write"] += tok["cache"]["write"]
+        result.update(totals)
+        result["status"] = "available"
     except Exception as error:
-        result["error"] = str(error) or type(error).__name__
+        result["error"] = f"{type(error).__name__}: {error}"
+    finally:
+        if owned and active_room is not None:
+            active_room.store.close()
     return result
 
 
-def _collect_native_usage(sid: str) -> dict:
-    usage = {"gatherer": _session_usage(sid), "helpers": [],
-             "helpersCoverage": "Observed OpenCode parent/parent-seat descendants; other runtime helper usage is not verified."}
+def _collect_native_usage(sid: str, *, room: Any = None) -> dict:
+    from engine.room import Room
+
+    usage: dict[str, Any] = {
+        "gatherer": _session_usage(sid, room=room),
+        "helpers": [],
+        "helpersCoverage": "Observed Room parent descendants.",
+    }
+    owned = room is None
+    active_room = Room.open() if owned else room
     try:
-        sessions = common.oc_sessions()
+        ans = _require_room_ok(active_room.open_sessions(), "Room.open_sessions")
+        sessions = [s for s in (ans.get("items") or ()) if isinstance(s, dict) and s.get("id")]
         parents, seen = {sid}, {sid}
         while parents:
-            children = [session for session in sessions if session.get("id") not in seen and
-                        (session.get("parentID") in parents or
-                         (session.get("metadata") or {}).get("parent_seat") in parents)]
-            parents = {session["id"] for session in children if session.get("id")}
+            children = [s for s in sessions if s["id"] not in seen and s.get("parent") in parents]
+            parents = {s["id"] for s in children}
             seen.update(parents)
-            usage["helpers"].extend(_session_usage(session["id"], session) for session in children if session.get("id"))
+            usage["helpers"].extend(_session_usage(s["id"], s, room=active_room) for s in children)
     except Exception as error:
-        usage["helpersError"] = str(error) or type(error).__name__
+        usage["helpersError"] = f"{type(error).__name__}: {error}"
+    finally:
+        if owned:
+            active_room.store.close()
     return usage
 
 
@@ -1043,12 +1149,16 @@ class _ResearchReads:
 
 
 def _file_facts(path: str, rendered: str) -> dict:
-    file = pack.host_path(path)
+    file = _host_path(path)
     raw = file.read_bytes()
-    facts = {"kind": "file", "path": str(file), "sha256": hashlib.sha256(raw).hexdigest(), "bytes": len(raw),
-             "modifiedAtNs": file.stat().st_mtime_ns,
-             "renderedSha256": hashlib.sha256(rendered.encode("utf-8")).hexdigest(),
-             "hashMatchesRendered": _lf(raw.decode("utf-8", errors="replace")) == rendered}
+    facts = {
+        "kind": "file",
+        "path": str(file),
+        "sha256": hashlib.sha256(raw).hexdigest(),
+        "bytes": len(raw),
+        "renderedSha256": hashlib.sha256(rendered.encode("utf-8")).hexdigest(),
+        "hashMatchesRendered": _lf(raw.decode("utf-8", errors="replace")) == rendered,
+    }
     sidecar = Path(str(file) + ".provenance.json")
     if sidecar.exists():
         try:
@@ -1182,8 +1292,9 @@ def handoff_texts(rendered: dict) -> tuple[str, str]:
     outside = [tuple(section) for section, row in zip(sections, items)
                if not row.get("packet") and row.get("status") != "dropped"]
     name = rendered.get("name") or "Boom research"
-    return (pack.compose(name, inside, rendered.get("opening") or "") if inside else "",
-            pack.compose(name + " · gathered outside the packet", outside, OUTSIDE_OPENING) if outside else "")
+    p = _pack()
+    return (p.compose(name, inside, rendered.get("opening") or "") if inside else "",
+            p.compose(name + " · gathered outside the packet", outside, OUTSIDE_OPENING) if outside else "")
 
 
 # @beacon[
@@ -1211,7 +1322,8 @@ async def render_manifest(manifest: str, *, wf=None, name: str = "Boom research"
     """
     body, lifted = lift_earlier(manifest)
     try:
-        parsed = (pack.parse_manifest(body, full=True) if not lifted or body.strip() else
+        p = _pack()
+        parsed = (p.parse_manifest(body, full=True) if not lifted or body.strip() else
                   {"maps": [], "skyview": None, "skyview_note": "", "items": []})
     except (SystemExit, Exception) as error:
         raise ResearchError(f"Research manifest could not be parsed: {error}", manifest=manifest) from error
@@ -1230,7 +1342,7 @@ async def render_manifest(manifest: str, *, wf=None, name: str = "Boom research"
     tool = packet_handles is not None
     packet = ({str(key).lower(): value for key, value in packet_handles.items()} if isinstance(packet_handles, dict)
               else {str(key).lower(): {"full": True} for key in packet_handles or []})
-    packet_paths = {str(pack.host_path(str(path))) for path in packet_files or ()}
+    packet_paths = {str(_host_path(str(path))) for path in packet_files or ()}
     known = {}
     ordered = [("ap", handle, "Project Map") for handle in parsed["maps"]]
     if parsed["skyview"]:
@@ -1241,10 +1353,12 @@ async def render_manifest(manifest: str, *, wf=None, name: str = "Boom research"
     connection_error = None
     if wf is None and any(kind not in ("file", "text") for kind, _, _ in ordered):
         try:
-            owned = common.Workflowy()
+            from oc_view import Workflowy
+
+            owned = Workflowy()
             wf = await owned.__aenter__()
         except Exception as error:
-            connection_error = str(error) or type(error).__name__
+            connection_error = f"{type(error).__name__}: {error}"
     sections, items, dependencies, gaps, file_coverages = [], [], [], [], []
     try:
         for order, item in enumerate(ordered, 1):
@@ -1256,7 +1370,7 @@ async def render_manifest(manifest: str, *, wf=None, name: str = "Boom research"
                 read = _note_read(kind, locator)
                 uuid = await _identity(wf, read[0], packet, known) if read else None
                 row["packet"] = bool(uuid and _covered(packet[uuid], read[1], read[2])) or (
-                    kind == "file" and str(pack.host_path(locator)) in packet_paths)
+                    kind == "file" and str(_host_path(locator)) in packet_paths)
                 if uuid:
                     row["uuid"] = uuid
                 if direct and row["packet"]:
@@ -1267,7 +1381,7 @@ async def render_manifest(manifest: str, *, wf=None, name: str = "Boom research"
                     items.append(row)
                     continue
             try:
-                rendered = await pack.render_items([item], wf=reads)
+                rendered = await _pack().render_items([item], wf=reads)
                 section = rendered[0]
                 body = section[2]
                 facts = _reply_facts(body)
@@ -1326,7 +1440,7 @@ async def render_manifest(manifest: str, *, wf=None, name: str = "Boom research"
     if tool:
         text, outside = handoff_texts({"sections": sections, "items": items, "name": name, "opening": opening})
     else:
-        text, outside = pack.compose(name, sections, opening), ""
+        text, outside = _pack().compose(name, sections, opening), ""
     merged = copy.deepcopy(coverage or {})
     merged["deterministic"] = copy.deepcopy(coverage or {})
     merged["sourceCoverages"] = copy.deepcopy(file_coverages)
@@ -1360,7 +1474,7 @@ async def render_handoff(run: dict, manifest: str, packet: dict, *, wf=None) -> 
     `oc.sh view_run --measure` makes before it finishes, so the two cannot differ. Identity from the packet's records
     (packet_records), the packet's own file, the run's offered earlier questions (thread["offered"]), and its route
     (direct: packet records left out, already in the packet)."""
-    scratch = pack.host_path(str(run["scratch"]))
+    scratch = _host_path(str(run["scratch"]))
     return await render_manifest(manifest, wf=wf, name=str(run.get("title") or "Boom research"),
                                  coverage=(packet or {}).get("coverage"), packet_handles=packet_records(packet),
                                  offered=(run.get("thread") or {}).get("offered") or [],
@@ -1382,8 +1496,11 @@ def _gathering_action(run, prepared, items):
 
 async def _capture_socket(wf, parent, name, content):
     """Capture one boom socket (gatherer, answerer, finder, nudge or trim) with ap_id auto."""
-    reply = await wf.call("anchor", "point.capture", {"parent_handle": parent, "name": name,
-                                                    "content": content, "ap_id": "auto"})
+    reply = await wf.call(
+        "anchor",
+        "point.capture",
+        {"parent_handle": parent, "name": name, "content": content, "ap_id": "auto"},
+    )
     data = json.loads(reply) if isinstance(reply, str) else reply
     handle = (data.get("detail") or {}).get("ap_id") or data.get("ap_id")
     if data.get("success") is False or not re.fullmatch(r"\[ap:[A-Za-z0-9]+\]", str(handle or "")):
@@ -1391,215 +1508,346 @@ async def _capture_socket(wf, parent, name, content):
     return handle
 
 
-def _session_on_socket(row):
-    """The claimed socket's backend identity, or proved absence; unreadable discovery raises, never means absent."""
-    backend = seat.seat_backend(row["agent"], None)
-    if backend == "claude":
-        found = seat.oc_claude.sessions_on_socket(row["socket"])
-    elif backend == "antigravity":
-        found = seat.oc_agy.sessions_on_socket(row["socket"])
-    else:
-        found = [s for s in common.oc_sessions()
-                 if oc_backend.same_socket((s.get("metadata") or {}).get("socket"), row["socket"])]
-    return (found[0].get("id") or found[0].get("execution_id")) if found else None
+def attempt_key(run_id: str, stage: str, attempt: int) -> str:
+    """Stable producer key boom:<run_id>:<stage>:<attempt> for U2-P5 first-input keyed insert."""
+    return f"boom:{run_id}:{stage}:{attempt}"
 
 
-# @beacon[
-#   id=oc-view-research@_settled,
-#   slice_labels=opc-boom,
-#   kind=ast,
-#   comment=The boom's one turn waiter: a typed done attention or gone closes the turn; a live phase re-arms without limit; an unknown turn end re-arms only until it has read unknown without a break for UNKNOWN_BOUND_SECONDS (unknownSince on the row survives an owner restart and clears on any live reading), then ends the turn as attention with category "turn end unknown" so the deliverable check, the ladder and the one-hour retry decide.,
-# ]
-async def _settled(row, log, save, *, seconds=WAIT_SECONDS, rearm=True):
-    """Typed turn_end phase (`done`, `attention`, `gone`) closes a turn; a live phase re-arms without a decision.
-    An `unknown` phase re-arms too, until it has read unknown without a break for UNKNOWN_BOUND_SECONDS (counted from
-    the row's unknownSince, which a live reading clears): then the turn ends as `attention` with category
-    UNKNOWN_CATEGORY, the one end this waiter decides itself (the bound's comment says why)."""
-    while True:
+def attempt_folder(scratch: str | Path, stage: str, attempt: int) -> Path:
+    """Isolated per-attempt deliverable folder under the run's scratch root."""
+    folder = Path(scratch) / "attempts" / f"{stage}-{attempt}"
+    folder.mkdir(parents=True, exist_ok=True)
+    return folder
+
+
+def seat_process_state(session_row: dict[str, Any]) -> str:
+    """I-9 process state for a recorded Room session row ('alive' | 'gone' | 'not known')."""
+    from engine.state.process import read_process
+
+    proc = session_row.get("process")
+    if proc in ("alive", "gone", "not known"):
+        return str(proc)
+    return read_process(
+        session_row.get("pid"),
+        session_row.get("pid_start"),
+        session_row.get("boot_id"),
+    )
+
+
+def can_retry_seat(session_row: dict[str, Any] | None) -> tuple[bool, str]:
+    """Retry gate: Claude/Neon require I-9 process == 'gone'; OpenCode requires close_requested_at IS NOT NULL."""
+    if session_row is None:
+        return True, "no recorded session"
+    engine = str(session_row.get("engine") or "").strip().lower()
+    if engine in ("claude", "antigravity"):
+        proc = seat_process_state(session_row)
+        if proc == "gone":
+            return True, "process gone"
+        return False, f"seat_still_active_before_retry: {engine} process is {proc}"
+    if engine == "opencode":
+        if session_row.get("close_requested_at") is not None:
+            return True, "close requested"
+        return False, "seat_still_active_before_retry: opencode close_requested_at is null"
+    return False, f"seat_still_active_before_retry: unsupported engine {engine!r}"
+
+
+def _seat_terminal_end(session_row: dict[str, Any]) -> dict[str, Any] | None:
+    """Derive a stage seat's completion strictly from Room.session(S) facts (stop_kind, close_requested_at, I-9)."""
+    stop_kind = session_row.get("stop_kind")
+    if isinstance(stop_kind, str) and stop_kind.strip():
+        phase = "done" if stop_kind in ("done", "completed", "ended", "idle") else "attention"
+        return {"phase": phase, "category": stop_kind}
+    engine = str(session_row.get("engine") or "").strip().lower()
+    if engine in ("claude", "antigravity") and seat_process_state(session_row) == "gone":
+        return {"phase": "gone", "category": "process_gone"}
+    if engine == "opencode" and session_row.get("close_requested_at") is not None:
+        return {"phase": "gone", "category": "close_requested"}
+    return None
+
+
+def await_stage_seat(sid: str, *, room: Any = None) -> dict[str, Any]:
+    """Wait for one recorded stage seat strictly via Room.session(S) + Room.open_state_watch (zero sleep/deadline)."""
+    from engine.room import Room
+
+    owned = room is None
+    active_room = Room.open() if owned else room
+    try:
+        watch = active_room.open_state_watch() if hasattr(active_room, "open_state_watch") else None
         try:
-            code = await asyncio.to_thread(_quiet_call, log, seat.wait_any, row["session"], seconds)
-        except (SystemExit, Exception) as error:
-            code = None
-            row["waitError"] = str(error) or type(error).__name__
-        turn = await asyncio.to_thread(turn_end, row["session"])
-        now = time.time()
-        row["observed"] = {"phase": turn.phase, "at": now, "waitExit": code, "reasons": list(turn.reasons)}
-        if turn.phase == "unknown" and now - row.setdefault("unknownSince", now) >= UNKNOWN_BOUND_SECONDS:
-            hours = (now - row["unknownSince"]) / 3600
-            reason = (f"Its turn end read unknown for {hours:.1f} h without a break (last wait exit {code}); the boom "
-                      f"stopped waiting after {UNKNOWN_BOUND_SECONDS // 3600} h.")
-            turn = TurnEnd("attention", error={"category": UNKNOWN_CATEGORY, "text": reason}, reasons=(reason,))
-        elif turn.live:
-            row.pop("unknownSince", None)  # a live reading breaks the unknown stretch; a settled one keeps its record
-        if turn.phase in ("done", "attention", "gone"):
-            reasons = list(row.get("reasons") or [])
-            row.update(end={"phase": turn.phase, "category": (turn.error or {}).get("category")},
-                       reasons=reasons + [r for r in turn.reasons if r not in reasons],
-                       error=(turn.error or {}).get("text"))
-            if row["error"] and row["error"] not in row["reasons"]:
-                row["reasons"].append(row["error"])
-            await save()
-            return turn
-        await save()
-        if not rearm:
-            return None
-        if code is None:
-            await asyncio.sleep(5)
+            while True:
+                ans = active_room.session(sid, live=False)
+                if _room_error_code(ans) == "not_found":
+                    raise ResearchError(f"stage seat missing from Room: {sid}", code="no_session_row")
+                _require_room_ok(ans, f"Room.session({sid})")
+                data = ans.get("data") if isinstance(ans.get("data"), dict) else {}
+                end = _seat_terminal_end(data)
+                if end is not None:
+                    return end
+                if watch is None:
+                    raise ResearchError(
+                        f"Room.open_state_watch unavailable while awaiting stage seat {sid}",
+                        code="room_watch_unavailable",
+                    )
+                watch.wait()
+        finally:
+            if watch is not None:
+                watch.close()
+    finally:
+        if owned:
+            active_room.store.close()
 
 
 # @beacon[
-#   id=oc-view-research@seat_lifecycle,
-#   slice_labels=opc-boom,
+#   id=oc-view-research@run_stage_seat,
+#   slice_labels=opc-boom,opc-seat-lifecycle,
 #   kind=ast,
-#   comment=One lifecycle for every boom role: claim before start and adopt on restart; wait for a typed turn end then check the consumed deliverable. A typed pre-spawn neon_gate_closed refusal fails that rung immediately and moves to the next open rung without waiting or socket reconciliation. Use usable output including labelled attention or gone; nudge a clean missing deliverable once on the same seat with a socket-kind child when its backend supports follow-ups (else record the capability fact without creating a nudge socket and move on); otherwise move once to the next open rung. Silence and a live turn are recorded only; an unknown turn end is recorded until _settled's bound ends it as attention (turn end unknown); error words never choose an action.,
+#   comment=Execute one Boom stage seat with live per-stage Room exclusions, attempt-scoped deliverable folder, producer key boom:<run_id>:<stage>:<attempt>, launcher_exited_before_writeback recovery, I-9/I-8 retry gating, and Room.session/open_state_watch completion observation.,
 # ]
-async def seat_lifecycle(run, role, *, prepare, start, check, wf, log, progress=None,
-                         seconds=WAIT_SECONDS, rearm=True, start_only=False):
-    """The design's four rows; callbacks only prepare a role's files, start its seat and read its deliverable."""
-    await prepare_seats(run, [role], progress=progress)
+async def run_stage_seat(
+    run: dict[str, Any],
+    role: str,
+    *,
+    prepare,
+    start,
+    check,
+    wf,
+    log: str,
+    progress=None,
+    room: Any = None,
+    start_only: bool = False,
+):
+    """Run one Boom stage (gatherer, answerer, finder) under Destination 2's execution contract."""
+    from engine.room import Room
+
+    run_id = str(run.get("runId") or "run")
+    program = None if run.get("programless") else run.get("program")
     rows = run.setdefault("seats", {}).setdefault(role, [])
 
-    async def save():
-        await _notify(progress, seats=copy.deepcopy({**run["seats"], role: rows}))
+    async def save(**extra) -> None:
+        await _notify(progress, seats=copy.deepcopy({**run["seats"], role: rows}), **extra)
+
+    def _read_session(sid: str) -> dict[str, Any] | None:
+        owned = room is None
+        active_room = Room.open() if owned else room
+        try:
+            ans = active_room.session(sid, live=False)
+            if _room_error_code(ans) == "not_found":
+                return None
+            _require_room_ok(ans, f"Room.session({sid})")
+            return ans.get("data") if isinstance(ans.get("data"), dict) else None
+        finally:
+            if owned:
+                active_room.store.close()
 
     while True:
+        # Always re-read live exclusions before starting any new stage attempt.
+        live_exclusions = read_stage_exclusions(run, room=room)
+        run["exclusions"] = list(live_exclusions)
+
         row = rows[-1] if rows else None
+
+        # Reclaiming owner observes an attempt whose launcher crashed before writing session_id back.
+        if row is not None and not row.get("failed") and row.get("startedAt") is not None and not row.get("session"):
+            row.update(
+                failed=True,
+                end={"phase": "gone", "category": "launcher_exited_before_writeback"},
+                deliverableError="launcher_exited_before_writeback: owner exited before recording session_id",
+            )
+            row.setdefault("reasons", []).append("launcher_exited_before_writeback")
+            await save()
+
         if row is None or row.get("failed"):
-            choices = run["seatChoices"][role]
-            if len(rows) >= min(2, len(choices)):
-                detail = "; ".join(f"{r['agent']} ended {r.get('end')}: {r.get('deliverableError')}; "
-                                   + "; ".join(r.get("reasons") or []) for r in rows)
-                raise ResearchError(f"Boom {role} has no usable deliverable and no next open rung. {detail}", seats=run["seats"])
-            row = {"rung": len(rows), **research_launch(choices[len(rows)]), "session": None, "socket": None,
-                   "startedAt": None, "end": None, "deliverable": None, "nudged": False, "reasons": []}
+            # Gate retry on prior recorded seat ending (Claude/Neon process=='gone'; OpenCode close_requested_at).
+            if row is not None and row.get("session"):
+                prev_sess = await asyncio.to_thread(_read_session, row["session"])
+                allowed, why = can_retry_seat(prev_sess)
+                if not allowed:
+                    raise ResearchError(why, code="seat_still_active_before_retry", seats=run["seats"])
+            if len(rows) >= 2:
+                detail = "; ".join(
+                    f"{r.get('agent')} ended {r.get('end')}: {r.get('deliverableError')}; "
+                    + "; ".join(r.get("reasons") or [])
+                    for r in rows
+                )
+                raise ResearchError(
+                    f"Boom {role} has no usable deliverable and no next open rung. {detail}",
+                    code="stage_exhausted",
+                    seats=run["seats"],
+                )
+            refused = [
+                {"agent": r.get("agent"), "model": _model_text(r.get("model")), "variant": r.get("variant")}
+                for r in rows
+            ]
+            requested = run.get(STAGE_LADDERS[role][1]) if not rows else None
+            pick = await asyncio.to_thread(
+                choose_boom_seat,
+                role,
+                program=program,
+                agent=requested,
+                refused=refused,
+                room=room,
+            )
+            attempt = len(rows) + 1
+            a_key = attempt_key(run_id, role, attempt)
+            a_dir = attempt_folder(run["scratch"], role, attempt)
+            agent_name = pick.agent or STAGE_LADDERS[role][2]
+            row = {
+                "rung": len(rows),
+                "attempt": attempt,
+                "attemptKey": a_key,
+                "attemptDir": str(a_dir),
+                "agent": agent_name,
+                "model": f"{pick.model}#{pick.variant}" if pick.variant else pick.model,
+                "variant": pick.variant,
+                "session": None,
+                "socket": None,
+                "startedAt": None,
+                "end": None,
+                "deliverable": None,
+                "nudged": False,
+                "reasons": [],
+            }
             await prepare(row, rows[0]["socket"] if rows else None)
             rows.append(row)
-            await save()  # the claim precedes every start
-        if not row["session"] and not row.get("failed"):
-            if row["startedAt"] is not None:  # a restarted owner must adopt, never repeat the claimed start
-                try:
-                    row["session"] = await asyncio.to_thread(_session_on_socket, row)
-                except (SystemExit, Exception) as error:
-                    row["observed"] = {"phase": "unknown", "at": time.time(), "error": str(error)}
-                    await save()
-                    if not rearm:
-                        return None
-                    await asyncio.sleep(5)
-                    continue
-                if not row["session"]:
-                    row.update(failed=True, end={"phase": "gone", "category": "start failed"},
-                               deliverableError="No session on its claimed socket.")
-                    await save()
-                    continue
-            else:
-                if run_no_chinese(run) and not non_chinese_model(row["model"]):
-                    raise ResearchError(f"{row['agent']} ({row['model']}) is not allowed under the no-Chinese rule; not started.")
-                row["startedAt"] = time.time()
-                await save()
-                loop = asyncio.get_running_loop()
+            # Record attempt under the owner fence BEFORE dispatch.
+            row["startedAt"] = time.time()
+            await save(attemptKey=a_key, attemptDir=str(a_dir))
 
-                def allocated(**identity):
-                    row["session"] = identity["session"]
-                    asyncio.run_coroutine_threadsafe(save(), loop).result()
+            def allocated(**identity) -> None:
+                sid = identity.get("session")
+                if sid:
+                    row["session"] = sid
 
-                try:
-                    row["session"] = await asyncio.to_thread(start, row, allocated)
-                except (SystemExit, Exception) as error:
-                    row["reasons"].append(str(error) or type(error).__name__)
-                    if getattr(error, "code", None) == "neon_gate_closed" and not row["session"]:
-                        row.update(failed=True, end={"phase": "attention", "category": "neon_gate_closed"},
-                                   deliverableError=str(error) or "Neon start gate is closed.")
-                    await save()
-                    continue  # known session is waited; otherwise reconcile the socket before any fallback
+            try:
+                row["session"] = await asyncio.to_thread(start, row, allocated)
+            except (SystemExit, Exception) as error:
+                row.setdefault("reasons", []).append(f"{type(error).__name__}: {error}")
+                if not row.get("session"):
+                    row.update(
+                        failed=True,
+                        end={"phase": "attention", "category": getattr(error, "code", "start_failed")},
+                        deliverableError=f"{type(error).__name__}: {error}",
+                    )
                 await save()
+                continue
+            await save()
+
         if start_only:
             return row, None
-        if not row["end"]:
-            if seconds <= 0 or await _settled(row, log, save, seconds=seconds, rearm=rearm) is None:
-                return None
+
+        if not row.get("end"):
+            end = await asyncio.to_thread(await_stage_seat, row["session"], room=room)
+            row["end"] = end
+            await save()
+
+        # Read deliverable ONLY from this recorded attempt's folder.
         try:
             value = await check(row)
             row.update(usable=True, deliverableError=None)
         except (OSError, ValueError, ResearchError) as error:
             value = None
-            row.update(usable=False, deliverableError=str(error) or type(error).__name__)
+            row.update(usable=False, deliverableError=f"{type(error).__name__}: {error}")
         await save()
         if row["usable"]:
-            return row, value  # done uses it; attention or gone uses it labelled incomplete by the caller
-        if row["end"]["phase"] == "done" and not row["nudged"]:
-            if not seat.backend_supports_resume(row["session"]):
-                backend = seat.session_backend(row["session"])
-                row["resumeCapability"] = {"backend": backend, "supported": False}
-                row["reasons"].append(f"Backend {backend} does not support follow-up turns; skipping nudge.")
-                row["failed"] = True
-                await save()
-                continue
-            prefix = {"gatherer": "🔬 Boom research", "answerer": "🧰 Boom answer", "finder": "✍️ Boom finder"}[role]
-            row["nudgeSocket"] = await _capture_socket(
-                wf, row["socket"], prefix + " · finish the deliverable",
-                f"Your {role} deliverable at {row['deliverable']} is missing or unusable "
-                f"({row['deliverableError']}). Write it now. The task and output paths are unchanged.")
-            row.update(nudged=True, end=None)
-            await save()  # a restart collects this seat rather than sending this turn twice
-            args = SimpleNamespace(sid=row["session"], socket=row["nudgeSocket"], model=None, variant=None,
-                                   extend=False, check_only=False, force=True, window=None, land_by=None,
-                                   no_wait=True, timeout=WAIT_SECONDS)
-            try:
-                code = await asyncio.to_thread(_quiet_call, log, seat.cmd_resume, args)
-                if code:
-                    row["reasons"].append(f"Nudge resume exit {code}.")
-            except (SystemExit, Exception) as error:
-                row["reasons"].append(str(error) or type(error).__name__)
-            await save()
-            continue
+            return row, value
         row["failed"] = True
         await save()
 
 
-def _start_one(launch, *, socket, title, log_path, allocated, launcher="oc_view.research", default_row="MGR_TOOL.boom",
-               attachment=None, target=None, socket_result=True, kind="boom"):
-    """One registered boom or finder start; background_seat_policy still gates non-boom roles such as finder."""
-    from background_seat_policy import check_launch
-    try:
-        check_launch(agent=launch["agent"], model=launch.get("model"), launcher=launcher, row=default_row)
-    except ValueError as error:
-        raise ResearchError(str(error)) from None
-    extra = {key: value for key, value in (("attachment", attachment), ("target", target)) if value is not None}
+def _start_one(
+    launch,
+    *,
+    socket,
+    title,
+    log_path,
+    allocated,
+    launcher="oc_view.research",
+    default_row="MGR_TOOL.boom",
+    attachment=None,
+    target=None,
+    socket_result=True,
+    kind="boom",
+    program=None,
+    exclusions=(),
+    producer_key=None,
+):
+    """Start one Boom stage seat via oc_seat.start_quick with producer key and scope facts."""
+    from engine.state.sessions import native_quick_worker
+
+    extra: dict[str, Any] = {
+        key: value
+        for key, value in (
+            ("attachment", attachment),
+            ("target", target),
+            ("producer_key", producer_key),
+            ("excluded_families", list(exclusions) if exclusions else None),
+        )
+        if value is not None
+    }
     if not socket_result:
         extra["socket_result"] = False
-    if not oc_backend.native_quick_worker(launch["agent"]):
+    if not native_quick_worker(launch["agent"]):
         extra.update(model=launch["model"], variant=launch["variant"])
-    return _quiet_call(log_path, seat.start_quick, allocated=allocated, agent=launch["agent"], socket=socket,
-                       program=None, parent_seat=None, lookup_conductor=False, map_handles=[], title=title, launcher=launcher,
-                       default_row=default_row, kind=kind, **extra)
+    return _quiet_call(
+        log_path,
+        seat.start_quick,
+        allocated=allocated,
+        agent=launch["agent"],
+        socket=socket,
+        program=program,
+        parent_seat=None,
+        lookup_conductor=False,
+        map_handles=[],
+        title=title,
+        launcher=launcher,
+        default_row=default_row,
+        kind=kind,
+        **extra,
+    )
 
 
 def _existing_inputs(run: dict) -> dict:
     """Adopt only the owner's explicit same-cycle collect request, never infer it."""
     known = {key: run.get(key) for key in ("sessionId", "gathererSocket", "manifestPath")}
     if not all(known.values()):
-        raise ResearchError("Collect-existing research needs this cycle's recorded seat, socket and manifest identities.", **known)
-    scratch = pack.host_path(str(run["scratch"]))
+        raise ResearchError(
+            "Collect-existing research needs this cycle's recorded seat, socket and manifest identities.", **known
+        )
+    scratch = _host_path(str(run["scratch"]))
     inputs = dict(run.get("gathererInputs") or {})
     packet = str(scratch / "deterministic-packet.txt")
-    return {"delta": inputs.get("delta", run.get("kind") == "delta"), "baselinePath": inputs.get("baselinePath") or packet,
-            "packetPath": inputs.get("packetPath") or packet, "changesPath": inputs.get("changesPath"),
-            **inputs, "manifestPath": str(pack.host_path(str(known["manifestPath"]))),
-            "logPath": str(pack.host_path(str(run.get("logPath") or inputs.get("logPath") or scratch / "gatherer.log")))}
+    return {
+        "delta": inputs.get("delta", run.get("kind") == "delta"),
+        "baselinePath": inputs.get("baselinePath") or packet,
+        "packetPath": inputs.get("packetPath") or packet,
+        "changesPath": inputs.get("changesPath"),
+        **inputs,
+        "manifestPath": str(_host_path(str(known["manifestPath"]))),
+        "logPath": str(_host_path(str(run.get("logPath") or inputs.get("logPath") or scratch / "gatherer.log"))),
+    }
 
 
 # @beacon[
 #   id=oc-view-research@gather_research,
 #   slice_labels=opc-basic,opc-boom,
 #   kind=ast,
-#   comment=Gather through the shared boom seat lifecycle in both modes. Claim and adopt each ladder seat (each socket captured under its own AP); require the owner's manifest render to contain usable evidence, nudge once on a clean missing hand-off and fall back once on failure. A second seat has its own socket manifest and dossier. Return rendered evidence usage and typed incomplete provenance; words never decide success.,
+#   comment=Run the Boom gatherer stage via run_stage_seat with live Room exclusions, attempt-scoped deliverable folders, producer key boom:<run_id>:gatherer:<attempt>, and Room-backed usage accounting.,
 # ]
-async def gather_research(run: dict, bundle: dict, *, base=None, packet=None, wf=None, progress=None,
-                          target=None) -> dict:
-    """The existing briefs and renderer, with one typed lifecycle for standing accounts and questions."""
+async def gather_research(
+    run: dict,
+    bundle: dict,
+    *,
+    base=None,
+    packet=None,
+    wf=None,
+    progress=None,
+    target=None,
+    room: Any = None,
+) -> dict:
+    """Run the gatherer stage with isolated attempt folders and live Room exclusions."""
     tools = run.get("tools") if isinstance(run.get("tools"), dict) else None
-    log = str(pack.host_path(str(run["scratch"])) / "gatherer.log")
-    pack.host_path(str(run["scratch"])).mkdir(parents=True, exist_ok=True)
+    log = str(_host_path(str(run["scratch"])) / "gatherer.log")
+    _host_path(str(run["scratch"])).mkdir(parents=True, exist_ok=True)
     owned = None
     usage = {"gatherer": {"status": "unavailable", "sessionId": None}, "helpers": []}
 
@@ -1607,71 +1855,122 @@ async def gather_research(run: dict, bundle: dict, *, base=None, packet=None, wf
         rows = (updates.get("seats") or run.get("seats") or {}).get("gatherer") or []
         if rows:
             row = rows[-1]
-            updates.update(sessionId=row["session"], gathererSocket=row["socket"], manifestPath=row["deliverable"],
-                           logPath=log, gathererInputs=row["inputs"])
+            updates.update(
+                sessionId=row["session"],
+                gathererSocket=row["socket"],
+                manifestPath=row["deliverable"],
+                logPath=log,
+                gathererInputs=row.get("inputs"),
+            )
         run.update(updates)
         await _notify(progress, **updates)
 
     try:
         if wf is None:
-            owned = common.Workflowy()
+            from oc_view import Workflowy
+
+            owned = Workflowy()
             wf = await owned.__aenter__()
-        if run.get("resumeGatherer") and not (run.get("seats") or {}).get("gatherer"):
-            inputs = _existing_inputs(run)  # adopt pre-lifecycle receipts as well
-            legacy_agent = (run.get("investigator") or {}).get("agent") or run.get("researchAgent") or DEFAULT_RESEARCH_AGENT
-            run.setdefault("seats", {})["gatherer"] = [{
-                "rung": 0, **research_launch(legacy_agent),
-                "session": run["sessionId"], "socket": run["gathererSocket"], "startedAt": time.time(),
-                "end": None, "deliverable": inputs["manifestPath"], "inputs": inputs, "nudged": False, "reasons": []}]
 
         async def prepare(row, parent):
-            prepared = prepare_research({**run, "gathererAttempt": row["rung"]}, bundle, base=base, tools=tools)
+            a_dir = Path(row["attemptDir"])
+            prepared = prepare_research(
+                {**run, "scratch": str(a_dir), "gathererAttempt": row["rung"]},
+                bundle,
+                base=base,
+                tools=tools,
+            )
             row["deliverable"] = prepared["manifestPath"]
             Path(row["deliverable"]).unlink(missing_ok=True)
             if prepared.get("dossierPath"):
                 Path(prepared["dossierPath"]).unlink(missing_ok=True)
-            row["socket"] = await _capture_socket(wf, parent or run.get("gathererParent") or run["result"],
-                                                "🔬 Boom research · " + str(run.get("title") or "program"),
-                                                prepared["prompt"])
-            brief = _write(pack.host_path(str(run["scratch"])) / f"gatherer-brief-{row['rung']}.md", prepared["prompt"])
-            row["inputs"] = {**{k: v for k, v in prepared.items() if k not in ("prompt", "attachment")}, "briefPath": brief}
+            row["socket"] = await _capture_socket(
+                wf,
+                parent or run.get("gathererParent") or run["result"],
+                "🔬 Boom research · " + str(run.get("title") or "program"),
+                prepared["prompt"],
+            )
+            brief = _write(a_dir / "gatherer-brief.md", prepared["prompt"])
+            row["inputs"] = {
+                **{k: v for k, v in prepared.items() if k not in ("prompt", "attachment")},
+                "briefPath": brief,
+            }
 
         def start(row, allocated):
-            return _start_one(row, socket=row["socket"], title="Boom research · " + str(run.get("title") or "program"),
-                              log_path=log, allocated=allocated, target=target,
-                              attachment=Path(row["inputs"]["attachmentPath"]).read_text(encoding="utf-8"))
+            return _start_one(
+                row,
+                socket=row["socket"],
+                title="Boom research · " + str(run.get("title") or "program"),
+                log_path=log,
+                allocated=allocated,
+                target=target,
+                program=(None if run.get("programless") else run.get("program")),
+                exclusions=run.get("exclusions") or (),
+                producer_key=row["attemptKey"],
+                attachment=Path(row["inputs"]["attachmentPath"]).read_text(encoding="utf-8"),
+            )
 
         async def check(row):
             manifest = Path(row["deliverable"]).read_text(encoding="utf-8")
-            rendered = (await render_handoff(run, manifest, bundle, wf=wf) if tools else
-                        await render_manifest(manifest, wf=wf, name=str(run.get("title") or "Boom research"),
-                                              coverage=bundle.get("coverage")))
-            if not any(item["status"] in ("rendered", "partial") and section[2].strip()
-                       for item, section in zip(rendered["items"], rendered["sections"])):
+            rendered = (
+                await render_handoff(run, manifest, bundle, wf=wf)
+                if tools
+                else await render_manifest(
+                    manifest,
+                    wf=wf,
+                    name=str(run.get("title") or "Boom research"),
+                    coverage=bundle.get("coverage"),
+                )
+            )
+            if not any(
+                item["status"] in ("rendered", "partial") and section[2].strip()
+                for item, section in zip(rendered["items"], rendered["sections"])
+            ):
                 raise ResearchError("The manifest renders without usable evidence.")
             return rendered
 
         await report(phase="gathering")
-        row, rendered = await seat_lifecycle(run, "gatherer", prepare=prepare, start=start, check=check,
-                                            wf=wf, log=log, progress=report)
+        row, rendered = await run_stage_seat(
+            run,
+            "gatherer",
+            prepare=prepare,
+            start=start,
+            check=check,
+            wf=wf,
+            log=log,
+            progress=report,
+            room=room,
+        )
         sid = row["session"]
-        usage = await asyncio.to_thread(_quiet_call, log, _collect_native_usage, sid)
-        launch = {**row, "requested": run["seats"]["gatherer"][0]["agent"], "fallback": row["rung"] > 0,
-                  "noChinese": run_no_chinese(run)}
-        if run_no_chinese(run):
-            launch["chineseHelpers"] = [h.get("sessionId") for h in usage.get("helpers") or []
-                                       if h.get("model") and not non_chinese_model(h["model"])]
-        investigator = {**investigator_of(launch, usage), "end": row["end"], "reasons": row["reasons"],
-                        "seats": copy.deepcopy(run["seats"]["gatherer"])}
+        usage = await asyncio.to_thread(_quiet_call, log, _collect_native_usage, sid, room=room)
+        launch = {
+            **row,
+            "requested": run["seats"]["gatherer"][0]["agent"],
+            "fallback": row["rung"] > 0,
+        }
+        investigator = {
+            **investigator_of(launch, usage),
+            "end": row["end"],
+            "reasons": row["reasons"],
+            "seats": copy.deepcopy(run["seats"]["gatherer"]),
+        }
         if row["end"]["phase"] != "done":
             investigator["researchIncomplete"] = True
         action = _gathering_action(run, row["inputs"], rendered["items"])
         await report(phase="rendering", gatheringAction=action, usage=usage, investigator=investigator)
-        recovery = {key: run.get(key) for key in ("runId", "result", "manifestPath", "logPath", "sessionId",
-                                                 "gathererSocket", "resumeGatherer")}
+        recovery = {
+            key: run.get(key)
+            for key in ("runId", "result", "manifestPath", "logPath", "sessionId", "gathererSocket", "resumeGatherer")
+        }
         recovery.update({key: row["inputs"].get(key) for key in ("baselinePath", "packetPath")})
-        rendered.update(usage=usage, sessionId=sid, gathererSocket=row["socket"], gatheringAction=action,
-                        artifacts=recovery, investigator=investigator)
+        rendered.update(
+            usage=usage,
+            sessionId=sid,
+            gathererSocket=row["socket"],
+            gatheringAction=action,
+            artifacts=recovery,
+            investigator=investigator,
+        )
         return rendered
     except (SystemExit, Exception) as error:
         details = {key: run.get(key) for key in ("sessionId", "gathererSocket", "manifestPath", "logPath", "seats")}
@@ -1679,8 +1978,8 @@ async def gather_research(run: dict, bundle: dict, *, base=None, packet=None, wf
         try:
             await _notify(progress, usage=usage, gathererRecovery=details)
         except Exception as receipt_error:
-            details["receiptError"] = str(receipt_error) or type(receipt_error).__name__
-        raise ResearchError(str(error) or type(error).__name__, **details) from error
+            details["receiptError"] = f"{type(receipt_error).__name__}: {receipt_error}"
+        raise ResearchError(str(error) or type(error).__name__, code=getattr(error, "code", None), **details) from error
     finally:
         if owned is not None and wf is not None:
             await owned.__aexit__(None, None, None)
@@ -1690,87 +1989,90 @@ async def gather_research(run: dict, bundle: dict, *, base=None, packet=None, wf
 #   id=oc-view-research@trim_research,
 #   slice_labels=opc-boom,opc-addressing,
 #   kind=ast,
-#   comment=The ceiling's one trim turn is recorded under the same gatherer row and uses the shared typed turn waiter when the seat's backend supports follow-ups (capturing a socket-kind child; else records the capability fact without creating a trim socket and returns directly to the owner's oldest-first drops). Re-render and check the target; attention gone or oversize returns directly to the owner's oldest-first drops, spending no nudge or fallback because the original manifest is already usable. Both modes retain their briefs and authoritative renders, resolving scripts/oc.sh via published_source.stable_entry.,
+#   comment=Run one optional trim turn on the recorded gatherer seat via Room.session/open_state_watch completion observation (zero wall-clock deadlines); falls back to deterministic oldest-first drops if unsupported or still over target.,
 # ]
-async def trim_research(run: dict, bundle: dict, *, target_characters: int, wf=None, progress=None) -> dict:
-    """Ask the same gatherer once to rewrite its manifest within `target_characters` of rendered evidence.
+async def trim_research(
+    run: dict,
+    bundle: dict,
+    *,
+    target_characters: int,
+    wf=None,
+    progress=None,
+    room: Any = None,
+) -> dict:
+    """Ask the gatherer once to trim its manifest within target_characters, observed strictly via Room."""
+    from types import SimpleNamespace
 
-    A trim spends no nudge or fallback: the original manifest is already usable ([ap:2NMEPF]).
-    Tool mode (`run["tools"]`; `bundle` is its render_handoff result): the target covers the whole hand-off (its
-    packet selection and its outside material, "text" plus "outsideText"), the turn is worded for the gatherer's
-    tool-mode job, and the rewritten manifest is rendered again by render_handoff with the frozen packet."""
     sid, socket, manifest = run.get("sessionId"), run.get("gathererSocket"), run.get("manifestPath")
     if not (sid and socket and manifest and wf is not None):
         raise ResearchError("The trim turn needs the gatherer's recorded seat, socket, manifest and a source connection.")
     tools = isinstance(run.get("tools"), dict)
-    log_path = str(pack.host_path(str(run.get("logPath") or Path(str(run["scratch"])) / "gatherer.log")))
+    log_path = str(_host_path(str(run.get("logPath") or Path(str(run["scratch"])) / "gatherer.log")))
     rows = run.setdefault("seats", {}).setdefault("gatherer", [])
-    if not rows:  # a receipt created before the lifecycle was introduced
-        rows.append({"rung": 0, **research_launch(run.get("researchAgent") or DEFAULT_RESEARCH_AGENT),
-                     "session": sid, "socket": socket, "startedAt": time.time(), "end": {"phase": "done", "category": None},
-                     "deliverable": manifest, "nudged": False, "reasons": [], "inputs": run.get("gathererInputs") or {}})
+    if not rows:
+        raise ResearchError("The trim turn requires a recorded gatherer attempt row.")
     turn = rows[-1].setdefault("trim", {"session": sid, "socket": run.get("trimSocket"), "end": None, "reasons": []})
 
     async def save():
         await _notify(progress, seats=copy.deepcopy({**run["seats"], "gatherer": rows}), trimSocket=turn.get("socket"))
+
     if tools:
         launcher = shlex.quote(str(stable_entry("scripts/oc.sh", origin=__file__)))
         handed = len(bundle.get("text") or "") + len(bundle.get("outsideText") or "")
-        sizes = [f"- {row.get('order')}: {row.get('kind')} {row.get('locator')} · {row.get('characters') or 0:,} characters"
-                 f" · {'from the packet' if row.get('packet') else 'outside the packet'}"
-                 for row in bundle.get("items") or [] if row.get("status") not in ("missing", "omitted")]
+        sizes = [
+            f"- {row.get('order')}: {row.get('kind')} {row.get('locator')} · {row.get('characters') or 0:,} characters"
+            f" · {'from the packet' if row.get('packet') else 'outside the packet'}"
+            for row in bundle.get("items") or []
+            if row.get("status") not in ("missing", "omitted")
+        ]
         content = "\n\n".join([
             "Trim your boom hand-off: the same task, the same manifest file and the same dossier.",
-            f"Your manifest {manifest} rendered {handed:,} characters (your packet selection and your outside material "
-            "together), which with the answering agent's frame is over its ceiling. Rewrite that manifest, and your "
-            f"dossier where it is the large part, so the hand-off renders to at most {target_characters:,} characters: "
-            "drop or window the least necessary items, or summarize them in your dossier (labelled as yours, with the "
-            "handles they cover), and keep whole what the question turns on. Gather, never answer.",
+            f"Your manifest {manifest} rendered {handed:,} characters, which with the answering agent's frame is over "
+            f"its ceiling. Rewrite that manifest so the hand-off renders to at most {target_characters:,} characters.",
             f"Then measure it again, `bash {launcher} view_run --measure {run['runId']}`, until it fits.",
             "Rendered sizes, in manifest order:\n" + "\n".join(sizes),
-            "Then put a one-line receipt under ## Result in this socket."])
+            "Then put a one-line receipt under ## Result in this socket.",
+        ])
     else:
-        sizes = [f"- {row.get('order')}: {row.get('kind')} {row.get('locator')} · {row.get('characters') or 0:,} characters"
-                 for row in bundle.get("items") or [] if row.get("status") != "missing"]
+        sizes = [
+            f"- {row.get('order')}: {row.get('kind')} {row.get('locator')} · {row.get('characters') or 0:,} characters"
+            for row in bundle.get("items") or []
+            if row.get("status") != "missing"
+        ]
         content = "\n\n".join([
             "Trim your boom selection: the same task and the same manifest file.",
-            f"Your manifest {manifest} rendered {len(bundle.get('text') or ''):,} characters, which with the writer's frame "
-            f"is over its ceiling. Rewrite that manifest so it renders to at most {target_characters:,} characters: drop or "
-            "window the least necessary items and keep the most important evidence. Select, never answer.",
+            f"Your manifest {manifest} rendered {len(bundle.get('text') or ''):,} characters, over its ceiling. "
+            f"Rewrite that manifest to at most {target_characters:,} characters.",
             "Rendered sizes, in manifest order:\n" + "\n".join(sizes),
-            "Then put a one-line receipt under ## Result in this socket."])
+            "Then put a one-line receipt under ## Result in this socket.",
+        ])
     try:
         if not turn["socket"]:
             if not seat.backend_supports_resume(sid):
-                backend = seat.session_backend(sid)
-                turn["resumeCapability"] = {"backend": backend, "supported": False}
-                turn["reasons"].append(f"Backend {backend} does not support follow-up turns; skipping trim.")
+                turn["reasons"].append("Seat engine does not support follow-up turns; skipping trim.")
                 await save()
-                raise ResearchError(f"Backend {backend} does not support follow-up turns; the owner drops oldest-first.",
-                                    trim=turn)
+                raise ResearchError("Seat engine does not support follow-up turns; the owner drops oldest-first.", trim=turn)
             turn["socket"] = await _capture_socket(wf, socket, "✂️ Boom trim · " + str(run.get("title") or "program"), content)
-            await save()  # claim before resume; a restarted owner collects, never repeats the turn
-            args = SimpleNamespace(sid=sid, socket=turn["socket"], model=None, variant=None, extend=False,
-                                   check_only=False, force=False, window=None, land_by=None,
-                                   no_wait=True, timeout=WAIT_SECONDS)
-            try:
-                code = await asyncio.to_thread(_quiet_call, log_path, seat.cmd_resume, args)
-                if code:
-                    turn["reasons"].append(f"Trim resume exit {code}.")
-            except (SystemExit, Exception) as error:
-                turn["reasons"].append(str(error) or type(error).__name__)
+            await save()
+            args = SimpleNamespace(
+                sid=sid, socket=turn["socket"], model=None, variant=None, extend=False,
+                check_only=False, force=False, window=None, land_by=None, no_wait=True,
+            )
+            code = await asyncio.to_thread(_quiet_call, log_path, seat.cmd_resume, args)
+            if code:
+                turn["reasons"].append(f"Trim resume exit {code}.")
         if not turn["end"]:
-            await _settled(turn, log_path, save)
-        # Conductor's reading [ap:2NMEPF]: an already usable manifest needs deterministic drops, not another seat.
+            turn["end"] = await asyncio.to_thread(await_stage_seat, sid, room=room)
+            await save()
         if turn["end"]["phase"] != "done":
             raise ResearchError(f"The trim turn ended {turn['end']}; the owner drops oldest-first.", trim=turn)
-        text = pack.host_path(str(manifest)).read_text(encoding="utf-8")
+        text = _host_path(str(manifest)).read_text(encoding="utf-8")
     except ResearchError:
         raise
     except (SystemExit, Exception) as error:
         raise ResearchError(f"The trim turn failed: {error}") from error
     if tools:
-        frozen = pack.host_path(str(Path(str(run["scratch"])) / "research-input.json"))
+        frozen = _host_path(str(Path(str(run["scratch"])) / "research-input.json"))
         try:
             packet = json.loads(frozen.read_text(encoding="utf-8"))["packet"]
         except (OSError, ValueError, KeyError, TypeError) as error:

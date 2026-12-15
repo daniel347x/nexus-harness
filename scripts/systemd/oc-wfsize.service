@@ -1,0 +1,20 @@
+[Unit]
+Description=Nightly Workflowy text size accounting and 30-night retention (opencode-companion oc.sh wfsize)
+After=local-fs.target
+
+[Service]
+Type=oneshot
+User=@USER@
+Group=@USER@
+Environment=HOME=@HOME@
+Environment=PYTHONDONTWRITEBYTECODE=1
+ExecStart=/bin/bash "@OC_SH@" wfsize --scheduled
+ExecStopPost=/bin/bash "@OC_SH@" engine stopped
+# Hung-run limit: measured 2026-12-15 — new standalone system unit (job:oc-wfsize; previously ran as a
+# short child step inside the nightly archive pass in well under 60 s; 0 standalone systemd runs yet;
+# 3600 s floor per Dan [ap:ERSQ0A], Manager-Session-417 M-6065/M-6069, Desk D-460/D-481/D-504).
+TimeoutStartSec=3600
+TimeoutStopSec=3600
+Nice=10
+IOSchedulingClass=idle
+ProtectSystem=full

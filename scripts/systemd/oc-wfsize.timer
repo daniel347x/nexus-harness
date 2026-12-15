@@ -1,0 +1,10 @@
+[Unit]
+Description=Nightly Workflowy text size accounting at 19:15 UTC (opencode-companion oc.sh wfsize)
+
+[Timer]
+# Offset from the 19:00 UTC archive pass and 19:30 UTC store census.
+OnCalendar=*-*-* 19:15:00 UTC
+Persistent=true
+
+[Install]
+WantedBy=timers.target
