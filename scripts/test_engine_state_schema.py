@@ -64,9 +64,9 @@ def test_three_tables_and_their_indexes():
     store = Store.memory()
     try:
         assert SCHEMA_NAME == "state"
-        assert len(STATE_SCHEMA) == 1
-        assert ensure(store) == 1
-        assert ensure(store) == 1  # idempotent
+        assert len(STATE_SCHEMA) == 2
+        assert ensure(store) == 2
+        assert ensure(store) == 2  # idempotent
 
         schema_row = store.read(
             "SELECT name, version, updated_at, min_writer_version, min_reader_version "
@@ -78,7 +78,7 @@ def test_three_tables_and_their_indexes():
             schema_row[0]["version"],
             schema_row[0]["min_writer_version"],
             schema_row[0]["min_reader_version"],
-        ) == ("state", 1, 1, 1)
+        ) == ("state", 2, 2, 2)
         assert schema_row[0]["updated_at"] > 0
 
         created_tables = set(store.tables()) - {"engine_schema"}
@@ -106,6 +106,7 @@ def test_three_tables_and_their_indexes():
                 "close_requested_by", "engine_session_id", "program_kind",
                 "transcript_path", "run_dir", "run_scope", "drained_generation",
                 "close_on_done", "label", "excluded_families", "prompt_source",
+                "row", "context_target", "login", "login_dir", "login_scope", "pool", "pool_read",
             ],
             "messages": [
                 "id", "key", "kind", "sender", "to", "body", "record", "reply_to",
@@ -118,7 +119,7 @@ def test_three_tables_and_their_indexes():
             "cutover": ["id", "boot_id", "recorded_at"],
         }
         assert (len(expected_columns["programs"]), len(expected_columns["sessions"]),
-                len(expected_columns["messages"]), len(expected_columns["cutover"])) == (21, 41, 31, 3)
+                len(expected_columns["messages"]), len(expected_columns["cutover"])) == (21, 48, 31, 3)
 
         for table, want_cols in expected_columns.items():
             info = store.read(f"PRAGMA table_info({table})")
@@ -152,7 +153,6 @@ def test_three_tables_and_their_indexes():
         assert "DEFAULT" not in messages_sql.upper()
 
         for forbidden_col in (
-            "row", "login", "login_dir", "login_scope", "pool", "pool_read",
             "close_door", "fork_call", "requested_variant",
             "model_switch_pid", "model_switch_start", "model_switch_boot",
         ):
@@ -194,7 +194,7 @@ def test_three_tables_and_their_indexes():
             )
             for r in sess_idx_rows
         }
-        assert len(sess_indexes) == 9
+        assert len(sess_indexes) == 11
         assert sess_indexes == {
             "idx_sessions_seat_held": (1, 1, ["seat"]),
             "idx_sessions_seat_seat_number": (0, 1, ["seat", "seat_number"]),
@@ -205,6 +205,8 @@ def test_three_tables_and_their_indexes():
             "idx_sessions_program": (0, 0, ["program"]),
             "idx_sessions_started_at": (0, 0, ["started_at"]),
             "idx_sessions_open_label": (1, 1, ["label"]),
+            "sessions_open_login_idx": (0, 1, ["login"]),
+            "sessions_open_pool_idx": (0, 1, ["engine", "pool"]),
         }
         assert [r for r in store.read("PRAGMA index_list(programs)") if r["origin"] == "c"] == []
         assert store.read("PRAGMA index_list(cutover)") == []
@@ -246,6 +248,10 @@ def test_three_tables_and_their_indexes():
             for idx, pk in enumerate((None, "program", "freestanding")):
                 _insert_session(tx, f"s-pk-{idx}", program_kind=pk)
             _insert_session(tx, "s-flags-1", holds_seat=1, seat="role:primary", close_on_done=1)
+            # CH-F1-1 context_target CHECK: NULL, 0.65, and 1.0 pass; 0.0, -0.1, 1.01 fail below.
+            _insert_session(tx, "s-ct-null", context_target=None)
+            _insert_session(tx, "s-ct-mid", context_target=0.65, login="max-1", pool="ds-go")
+            _insert_session(tx, "s-ct-one", context_target=1.0)
             # started_by_job: nullable (omitted -> NULL), accepts listed job:‹unit› values and explicit None.
             _insert_session(tx, "s-sbj-omitted")
             _insert_session(tx, "s-sbj-none", started_by_job=None)
@@ -284,6 +290,9 @@ def test_three_tables_and_their_indexes():
             {"program_kind": "other"},
             {"close_on_done": 2},
             {"close_on_done": -1},
+            {"context_target": 0.0},
+            {"context_target": -0.1},
+            {"context_target": 1.01},
         ):
             with pytest.raises(sqlite3.IntegrityError):
                 with store.write("state") as tx:
@@ -397,7 +406,10 @@ def test_only_state_writes_the_three_tables():
         assert [r["id"] for r in store.read("SELECT id FROM programs")] == ["[ap:P10001]"]
 
         other_modules = [m for m in MODULES if m != "state"]
-        assert other_modules == ["engine", "seats", "desk", "alloc", "mark", "prog", "relay", "warm"]
+        assert other_modules == [
+            "engine", "seats", "desk", "alloc", "mark", "prog", "relay", "warm",
+            "purge", "supervision", "operations",
+        ]
         refused_writes = (
             "INSERT INTO programs(id) VALUES ('[ap:P99999]')",
             "UPDATE programs SET title = 'x'",
@@ -448,7 +460,7 @@ def test_old_build_refused_by_floors(tmp_path: Path, monkeypatch: pytest.MonkeyP
     try:
         raw = sqlite3.connect(path_a)
         raw.execute(
-            "UPDATE engine_schema SET version=2, min_writer_version=2, min_reader_version=2 WHERE name='state'"
+            "UPDATE engine_schema SET version=3, min_writer_version=3, min_reader_version=3 WHERE name='state'"
         )
         raw.commit()
         raw.close()
@@ -456,7 +468,7 @@ def test_old_build_refused_by_floors(tmp_path: Path, monkeypatch: pytest.MonkeyP
         with pytest.raises(StaleBuildError) as open_exc:
             Store.open(path_a)
         assert open_exc.value.schema_name == "state"
-        assert open_exc.value.disk_floor == 2 and open_exc.value.code_version == 1
+        assert open_exc.value.disk_floor == 3 and open_exc.value.code_version == 2
 
         with pytest.raises(StaleBuildError) as reader_exc:
             Store.reader(path_a, raise_on_stale=True)
@@ -728,7 +740,7 @@ def test_field_rows_name_each_column_once():
 
     fields = data.get("fields")
     assert isinstance(fields, list), "config/field_ownership.toml must define [[fields]] rows"
-    assert len(fields) == 95
+    assert len(fields) == 102
 
     required_keys = ("block", "field", "plane", "table", "column", "owner_script", "moment")
     seen: list[tuple[str, str]] = []
@@ -747,7 +759,7 @@ def test_field_rows_name_each_column_once():
         by_table[row["table"]] = by_table.get(row["table"], 0) + 1
         by_pair[pair] = row
 
-    assert by_table == {"programs": 21, "sessions": 41, "messages": 31, "cutover": 2}
+    assert by_table == {"programs": 21, "sessions": 48, "messages": 31, "cutover": 2}
     assert len(seen) == len(set(seen)), "duplicate (table, column) entries in [[fields]]"
     seen_set = set(seen)
     assert ("cutover", "id") not in seen_set

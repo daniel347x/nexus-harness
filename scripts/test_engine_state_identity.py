@@ -25,6 +25,8 @@ from engine.state import (
     CoreExtensions,
     FillerLoadError,
     StateRefused,
+    VALID_EXTENSION_INTERFACES,
+    VALID_FILLER_STORE_MODULES,
     messages,
     programs,
     require_executable_filler,
@@ -278,7 +280,22 @@ def test_load_extension_fillers_builds_bound_registry_and_rejects_broken_declare
     mod.make_raising = make_raising
     monkeypatch.setitem(sys.modules, mod_name, mod)
 
-    # Valid TOML builds immutable CoreExtensions preserving non-2c interfaces (X3), store_modules, and key prefixes.
+    # Valid TOML builds immutable CoreExtensions preserving non-2c interfaces (X3), X16-X21, 5 filler store_modules, and key prefixes.
+    assert {"X16", "X17", "X18", "X19", "X20", "X21"} <= VALID_EXTENSION_INTERFACES
+    assert "X11" not in VALID_EXTENSION_INTERFACES
+    assert VALID_FILLER_STORE_MODULES == frozenset({"alloc", "desk", "purge", "supervision", "operations"})
+    mod.make_f8 = lambda ctx: {
+        "X16": lambda tx, **kw: None,
+        "X17": lambda tx, **kw: None,
+        "X21": lambda tx, **kw: None,
+    }
+    mod.make_f6 = lambda ctx: {"X18": lambda tx, **kw: None}
+    mod.make_f2 = lambda ctx: {"X12": lambda tx, **kw: None}
+    mod.make_f5_ext = lambda ctx: {
+        "X5": lambda tx, **kw: ("f5_x5", ctx.piece, ctx.key_prefixes, kw),
+        "X19": lambda tx, **kw: None,
+        "X20": lambda tx, **kw: None,
+    }
     valid_toml = tmp_path / "valid_fillers.toml"
     valid_toml.write_text(
         f'[[extension_fillers]]\n'
@@ -286,14 +303,30 @@ def test_load_extension_fillers_builds_bound_registry_and_rejects_broken_declare
         f'factory = "{mod_name}:make_f1"\n'
         f'interfaces = ["X1", "X3", "X15"]\n\n'
         f'[[extension_fillers]]\n'
+        f'piece = "F2"\n'
+        f'factory = "{mod_name}:make_f2"\n'
+        f'interfaces = ["X12"]\n'
+        f'store_modules = ["purge"]\n\n'
+        f'[[extension_fillers]]\n'
         f'piece = "F3"\n'
         f'factory = "{mod_name}:make_f3"\n'
         f'interfaces = ["X7"]\n'
         f'store_modules = ["alloc"]\n\n'
         f'[[extension_fillers]]\n'
         f'piece = "F5"\n'
-        f'factory = "{mod_name}:make_f5"\n'
-        f'interfaces = ["X5"]\n\n'
+        f'factory = "{mod_name}:make_f5_ext"\n'
+        f'interfaces = ["X5", "X19", "X20"]\n'
+        f'store_modules = ["supervision"]\n\n'
+        f'[[extension_fillers]]\n'
+        f'piece = "F6"\n'
+        f'factory = "{mod_name}:make_f6"\n'
+        f'interfaces = ["X18"]\n'
+        f'store_modules = ["desk"]\n\n'
+        f'[[extension_fillers]]\n'
+        f'piece = "F8"\n'
+        f'factory = "{mod_name}:make_f8"\n'
+        f'interfaces = ["X16", "X17", "X21"]\n'
+        f'store_modules = ["operations"]\n\n'
         f'[[message_key_families]]\n'
         f'piece = "F5"\n'
         f'prefixes = ["deadline:"]\n',
@@ -301,8 +334,17 @@ def test_load_extension_fillers_builds_bound_registry_and_rejects_broken_declare
     )
     monkeypatch.setattr(identity, "DEFAULT_OWNERSHIP_CONFIG", valid_toml)
     exts = load_extension_fillers()
-    assert exts.pieces == frozenset({"F1", "F3", "F5"})
+    assert exts.pieces == frozenset({"F1", "F2", "F3", "F5", "F6", "F8"})
     assert exts.get_hook("F1", "X3") is not None
+    assert exts.get_hook("F8", "X16") is not None
+    assert exts.get_hook("F8", "X17") is not None
+    assert exts.get_hook("F6", "X18") is not None
+    assert exts.get_hook("F5", "X19") is not None
+    assert exts.get_hook("F5", "X20") is not None
+    assert exts.get_hook("F8", "X21") is not None
+    assert exts.store_modules_for("F2", "X12") == frozenset({"purge"})
+    assert exts.store_modules_for("F5", "X19") == frozenset({"supervision"})
+    assert exts.store_modules_for("F8", "X16") == frozenset({"operations"})
     assert len(exts.hooks_for("X1")) == 1
     assert exts.store_modules_for("F3", "X7") == frozenset({"alloc"})
     assert exts.context_for("F5").key_prefixes == ("deadline:",)

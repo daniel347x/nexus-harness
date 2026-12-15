@@ -6,9 +6,9 @@ import re
 import time
 from typing import Any, Mapping
 
-from .. import identity
+from .. import identity, store as engine_store
 from ..identity import IdentityRefused
-from . import CoreExtensions, StateRefused
+from . import CoreExtensions, FillerLoadError, StateRefused, check_tx_modules, require_executable_filler
 
 _UNSET: Any = object()
 _AP_ID_RE = re.compile(r"^\[ap:[A-Za-z0-9]{3,}\]$")
@@ -65,11 +65,33 @@ def _attested_app(env: Mapping[str, Any] | None, *, required_act: str) -> str:
     return f"app:{bare_unit}"
 
 
+def _operations_kept() -> bool:
+    entry = engine_store.SCHEMA_CODE_VERSIONS.get("operations")
+    return entry is not None and entry[1] == "kept"
+
+
+def _load_extensions_for_operations(interface: str) -> CoreExtensions:
+    if _operations_kept():
+        try:
+            exts = identity.load_extension_fillers()
+        except FillerLoadError as exc:
+            if exc.piece == "F8":
+                raise StateRefused(
+                    "required_piece_missing:F8",
+                    f"required filler F8 failed to load for {interface}: {exc.message}",
+                    details={"piece": "F8", "interface": interface},
+                ) from None
+            raise
+        require_executable_filler("F8", interface, registry=exts)
+        return exts
+    return identity.load_extension_fillers()
+
+
 # @beacon[
 #   id=engine.state.programs@birth,
 #   slice_labels=opc-data-map,opc-program-core,opc-seat-lifecycle,
 #   kind=ast,
-#   comment=Writes a new open programs row at program birth with caller attestation and unexpanded excluded_families; refuses duplicate PK.,
+#   comment=Writes a new open programs row at program birth with caller attestation, unexpanded excluded_families, duplicate PK refusal, and bound X16 archive fence before INSERT (Rule 7 F8 when operations kept, Rule 5 otherwise).,
 # ]
 def birth(
     tx: Any,
@@ -83,6 +105,7 @@ def birth(
     skyview: str | None = None,
     brief: str | None = None,
     project_map: str | None = None,
+    preflight: Mapping[str, Any] | None = None,
     env: Mapping[str, Any] | None = None,
     now: float | None = None,
 ) -> dict[str, Any]:
@@ -103,6 +126,17 @@ def birth(
         raise StateRefused("already_exists", f"program {prog_id} already exists")
 
     ts = time.time() if now is None else float(now)
+    exts = _load_extensions_for_operations("X16")
+    for _piece, hook in exts.hooks_for("X16"):
+        hook(
+            tx,
+            act="programs.birth",
+            program=prog_id,
+            required_roots=frozenset({prog_id}),
+            preflight=preflight,
+            now=ts,
+        )
+
     tx.execute(
         """INSERT INTO programs (
             id, kind, title, started_at, started_by, excluded_families,
@@ -422,17 +456,14 @@ def _seal_attested(
     from . import messages, sessions
 
     prog_id = _validate_ap_id(id, field="id")
-    loaded_exts = identity.load_extension_fillers() if exts is None else exts
+    if exts is None:
+        loaded_exts = _load_extensions_for_operations("X7")
+    else:
+        loaded_exts = exts
+        if _operations_kept():
+            require_executable_filler("F8", "X7", registry=loaded_exts)
 
-    if (
-        loaded_exts.get_hook("F3", "X7") is not None
-        and "alloc" in loaded_exts.store_modules_for("F3", "X7")
-        and "alloc" not in tx.modules
-    ):
-        raise StateRefused(
-            "missing_store_module",
-            "F3 X7 filler requires Store.write(('alloc', 'state')) via seal_write_modules()",
-        )
+    check_tx_modules(tx, loaded_exts, ("X6", "X7"))
 
     row = tx.execute("SELECT lifecycle FROM programs WHERE id = ?", (prog_id,)).fetchone()
     if row is None:
@@ -523,7 +554,7 @@ def _seal_attested(
 #   id=engine.state.programs@seal,
 #   slice_labels=opc-data-map,opc-program-core,opc-seat-lifecycle,
 #   kind=ast,
-#   comment=Seals a program in one transaction: attests caller once, verifies ('alloc','state') when F3 X7 is bound, ends tenures with sealed carries and O(1) gone: returns, returns waiting messages, closes open sessions via X6, and runs bound X7.,
+#   comment=Seals a program in one transaction: attests caller once, verifies generalized X6/X7 tx.modules (CH-W) and Rule 7 F8 X7 when operations kept, ends tenures with sealed carries and O(1) gone: returns, returns waiting messages, closes open sessions via X6, and runs bound X7.,
 # ]
 def seal(
     tx: Any,
@@ -561,7 +592,7 @@ def seal(
 #   id=engine.state.programs@reopen,
 #   slice_labels=opc-data-map,opc-program-core,opc-seat-lifecycle,
 #   kind=ast,
-#   comment=Reopens a sealed or null-lifecycle program by role:primary or attested app listing reopen: short-circuits lifecycle=='open' as reopened=False before invoking bound X12 program_fence, then commits CAS lifecycle='open' clearing sealed_at and sealed_by; no X17 post-archive gate yet.,
+#   comment=Reopens a sealed or null-lifecycle program by role:primary or attested app listing reopen: invokes bound X17 post-archive reopen gate FIRST (before lifecycle=='open' no-op, X16, and X12; Rule 7 F8 when operations kept), then checks X12 tx.modules, runs bound X16 archive fence and X12 program_fence, and commits CAS lifecycle='open' clearing sealed_at and sealed_by.,
 # ]
 def reopen(
     tx: Any,
@@ -570,25 +601,46 @@ def reopen(
     caller: str | None = None,
     env: Mapping[str, Any] | None = None,
     attested_actor: bool = False,
+    preflight: Mapping[str, Any] | None = None,
+    now: float | None = None,
 ) -> dict[str, Any]:
-    """Reopen a sealed or null-lifecycle program; calls bound X12 program_fence before write."""
+    """Reopen a sealed or null-lifecycle program; calls X17 first, then X16 and X12 before write."""
     from . import sessions
 
     prog_id = _validate_ap_id(id, field="id")
     if attested_actor:
-        _attested_app(env, required_act="reopen")
+        caller_actor = _attested_app(env, required_act="reopen")
     else:
         caller_row = sessions.check_caller(tx, caller, env)
         if not sessions.holds(tx, caller_row["id"], "role:primary"):
             raise StateRefused("no_authority", f"caller {caller_row['id']} does not hold role:primary")
+        caller_actor = caller_row["id"]
 
     row = tx.execute("SELECT lifecycle FROM programs WHERE id = ?", (prog_id,)).fetchone()
     if row is None:
         raise StateRefused("not_found", f"{prog_id} has no program row")
+
+    exts = _load_extensions_for_operations("X17")
+    for _piece, hook in exts.hooks_for("X17"):
+        hook(tx, program=prog_id, current_lifecycle=row["lifecycle"], caller=caller_actor)
+
     if row["lifecycle"] == "open":
         return {"id": prog_id, "reopened": False}
 
-    exts = identity.load_extension_fillers()
+    check_tx_modules(tx, exts, ("X12",))
+    if _operations_kept():
+        require_executable_filler("F8", "X16", registry=exts)
+    ts = time.time() if now is None else float(now)
+    for _piece, hook in exts.hooks_for("X16"):
+        hook(
+            tx,
+            act="programs.reopen",
+            program=prog_id,
+            required_roots=frozenset({prog_id}),
+            preflight=preflight,
+            now=ts,
+        )
+
     for _piece, hook in exts.hooks_for("X12"):
         hook(
             tx,

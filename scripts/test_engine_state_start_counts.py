@@ -174,7 +174,9 @@ def test_start_writes_core_columns_only_null_model_requested_fields_and_started_
             )
             assert res == {"session": "ses_oc1", "generation": None, "refused": False}
             row = dict(tx.execute("SELECT * FROM sessions WHERE id = 'ses_oc1'").fetchone())
-            assert len(row) == 41
+            assert len(row) == 48
+            for f1f3_col in ("row", "context_target", "login", "login_dir", "login_scope", "pool", "pool_read"):
+                assert row[f1f3_col] is None
             assert row["model"] is None
             assert row["requested_model"] == "openai/gpt-6-sol"
             assert row["requested_ladder"] == "safe_ladder"

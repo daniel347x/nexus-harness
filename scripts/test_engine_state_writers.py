@@ -285,6 +285,7 @@ def test_every_seating_writes_seat_input():
                     session="ses_c1",
                     expect_holder=None,
                     first_input={"key": "only-key"},
+                    caller="ses_mgr",
                     birth_program="[ap:P10001]",
                     env={},
                 )
@@ -296,6 +297,7 @@ def test_every_seating_writes_seat_input():
                 session="ses_c1",
                 expect_holder=None,
                 first_input=_first_input("seat-in-1"),
+                caller="ses_mgr",
                 birth_program="[ap:P10001]",
                 env={},
                 now=110.0,
@@ -518,8 +520,9 @@ def test_seat_authority_four_cases(tmp_path, monkeypatch):
                 session="agy_c1",
                 expect_holder=None,
                 first_input=_first_input("fi-c1", sender="agy_mgr2"),
+                caller="agy_mgr2",
                 birth_program="[ap:P10005]",
-                env={},
+                env=mgr2_env,
                 now=106.0,
             )
             assert res3["seat_number"] == 1
@@ -652,13 +655,13 @@ def test_birth_seat_number_is_one():
             with pytest.raises(StateRefused) as exc:
                 sessions.seat(
                     tx, seat="program:[ap:P10006]", session="ses_lead", expect_holder=None,
-                    first_input=_first_input("fi-bad-num"), birth_program="[ap:P10006]", number=5, env={},
+                    first_input=_first_input("fi-bad-num"), caller="ses_mgr", birth_program="[ap:P10006]", number=5, env={},
                 )
             assert exc.value.code == "number_refused"
 
             res = sessions.seat(
                 tx, seat="program:[ap:P10006]", session="ses_lead", expect_holder=None,
-                first_input=_first_input("fi-birth-1"), birth_program="[ap:P10006]", env={}, now=101.0,
+                first_input=_first_input("fi-birth-1"), caller="ses_mgr", birth_program="[ap:P10006]", env={}, now=101.0,
             )
             assert res["seat_number"] == 1
     finally:
@@ -1460,7 +1463,7 @@ def test_seal_ends_tenures_closes_open_sessions_calls_x6_x7_and_leaves_passing_r
             # Seat agy_lead (creates waiting gone:program:[ap:P10024]:agy_lead ring) and test BOTH waiting and passing gone rings.
             seat_res = sessions.seat(
                 tx, seat="program:[ap:P10024]", session="agy_lead", expect_holder=None,
-                first_input=_first_input("fi-lead"), birth_program="[ap:P10024]", env={}, now=101.0,
+                first_input=_first_input("fi-lead"), caller="ses_mgr", birth_program="[ap:P10024]", env={}, now=101.0,
             )
             gone_ring_id = seat_res["gone_ring_id"]
             assert gone_ring_id is not None
@@ -1470,7 +1473,7 @@ def test_seal_ends_tenures_closes_open_sessions_calls_x6_x7_and_leaves_passing_r
             _seed_session(tx, "agy_lead2", engine="antigravity", role="conductor", program="[ap:P10025]")
             seat_res2 = sessions.seat(
                 tx, seat="program:[ap:P10025]", session="agy_lead2", expect_holder=None,
-                first_input=_first_input("fi-lead2"), birth_program="[ap:P10025]", env={}, now=103.0,
+                first_input=_first_input("fi-lead2"), caller="ses_mgr", birth_program="[ap:P10025]", env={}, now=103.0,
             )
             tx.execute("UPDATE messages SET state = 'passing', passed_to = 'ses_mgr' WHERE id = ?", (seat_res2["gone_ring_id"],))
 
@@ -2141,7 +2144,7 @@ def test_seat_refuses_closed_holder_and_program_mismatch_and_calls_x12_x2(tmp_pa
             with pytest.raises(StateRefused) as exc:
                 sessions.seat(
                     tx, seat="program:[ap:P10030]", session="ses_closed", expect_holder=None,
-                    first_input=_first_input("fi-cl"), birth_program="[ap:P10030]", env={},
+                    first_input=_first_input("fi-cl"), caller="ses_mgr", birth_program="[ap:P10030]", env={},
                 )
             assert exc.value.code == "close_requested"
 
@@ -2149,7 +2152,7 @@ def test_seat_refuses_closed_holder_and_program_mismatch_and_calls_x12_x2(tmp_pa
             with pytest.raises(StateRefused) as exc:
                 sessions.seat(
                     tx, seat="program:[ap:P10030]", session="ses_wrong_prog", expect_holder=None,
-                    first_input=_first_input("fi-wp"), birth_program="[ap:P10030]", env={},
+                    first_input=_first_input("fi-wp"), caller="ses_mgr", birth_program="[ap:P10030]", env={},
                 )
             assert exc.value.code == "program_mismatch"
 
@@ -2157,7 +2160,7 @@ def test_seat_refuses_closed_holder_and_program_mismatch_and_calls_x12_x2(tmp_pa
             with pytest.raises(StateRefused) as exc:
                 sessions.seat(
                     tx, seat="program:[ap:P10030]", session="ses_wrong_seat", expect_holder=None,
-                    first_input=_first_input("fi-ws"), birth_program="[ap:P10030]", env={},
+                    first_input=_first_input("fi-ws"), caller="ses_mgr", birth_program="[ap:P10030]", env={},
                 )
             assert exc.value.code == "seat_mismatch"
 
@@ -2166,7 +2169,7 @@ def test_seat_refuses_closed_holder_and_program_mismatch_and_calls_x12_x2(tmp_pa
             with pytest.raises(StateRefused) as exc:
                 sessions.seat(
                     tx, seat="program:[ap:P10030]", session="ses_good", expect_holder=None,
-                    first_input=_first_input("fi-x12-block"), birth_program="[ap:P10030]", env={},
+                    first_input=_first_input("fi-x12-block"), caller="ses_mgr", birth_program="[ap:P10030]", env={},
                 )
             assert exc.value.code == "purge_in_progress"
             assert sessions.holds(tx, "ses_good", "program:[ap:P10030]") is False
@@ -2176,7 +2179,7 @@ def test_seat_refuses_closed_holder_and_program_mismatch_and_calls_x12_x2(tmp_pa
             block_x12["on"] = False
             sessions.seat(
                 tx, seat="program:[ap:P10030]", session="ses_good", expect_holder=None,
-                first_input=_first_input("fi-good"), birth_program="[ap:P10030]", env={}, now=120.0,
+                first_input=_first_input("fi-good"), caller="ses_mgr", birth_program="[ap:P10030]", env={}, now=120.0,
             )
             assert order == [
                 ("X12", "session_fence", "ses_good"),
@@ -2199,7 +2202,7 @@ def test_seat_program_writes_gone_ring_supersedes_prev_and_returns_superseded_on
             # 1. Claude holder writes gone:program:[ap:P10031]:cc_c1 addressed to role:inbox, supersedes=None.
             r1 = sessions.seat(
                 tx, seat="program:[ap:P10031]", session="cc_c1", expect_holder=None,
-                first_input=_first_input("fi-1"), birth_program="[ap:P10031]", env={}, now=101.0,
+                first_input=_first_input("fi-1"), caller="ses_mgr", birth_program="[ap:P10031]", env={}, now=101.0,
             )
             ring1 = tx.execute("SELECT * FROM messages WHERE id = ?", (r1["gone_ring_id"],)).fetchone()
             assert ring1["key"] == "gone:program:[ap:P10031]:cc_c1"
@@ -2658,7 +2661,7 @@ def test_x11_per_engine_proofs_and_neon_immutable_setup_receipt():
             with pytest.raises(StateRefused) as exc:
                 sessions.seat(
                     tx, seat="program:[ap:P10039]", session="cc_p", expect_holder=None,
-                    first_input=_first_input("fi-cc-drift"), birth_program="[ap:P10039]",
+                    first_input=_first_input("fi-cc-drift"), caller="ses_mgr", birth_program="[ap:P10039]",
                     protected_proof={"generation": 1, "model": "anthropic/claude-opus-4-6", "route_supported": True},
                     catalog=_CATALOG, env={},
                 )
@@ -2668,7 +2671,7 @@ def test_x11_per_engine_proofs_and_neon_immutable_setup_receipt():
             assert sessions.confirm_model(tx, session="cc_p", generation=1, model="anthropic/claude-opus-4-6") is True
             sessions.seat(
                 tx, seat="program:[ap:P10039]", session="cc_p", expect_holder=None,
-                first_input=_first_input("fi-cc-ok"), birth_program="[ap:P10039]",
+                first_input=_first_input("fi-cc-ok"), caller="ses_mgr", birth_program="[ap:P10039]",
                 protected_proof={"generation": 1, "model": "anthropic/claude-opus-4-6", "route_supported": True},
                 catalog=_CATALOG, env={}, now=110.0,
             )
@@ -2860,7 +2863,19 @@ def test_host_output_commit_two_case_fence_and_post_drain_run_scope_clear(tmp_pa
 
 
 def test_one_answer_rule_idempotent_on_root_key(tmp_path, monkeypatch):
-    cfg = _write_ownership_toml(tmp_path)
+    mod_name = "_test_2c_w_one_answer_f6"
+    _reg_mod(
+        monkeypatch,
+        mod_name,
+        {"make_f6": lambda ctx: {"X18": lambda tx, **kw: None}},
+    )
+    cfg = _write_ownership_toml(
+        tmp_path,
+        fillers_toml=(
+            f'[[extension_fillers]]\npiece = "F6"\nfactory = "{mod_name}:make_f6"\n'
+            'interfaces = ["X18"]\nstore_modules = ["desk"]\n'
+        ),
+    )
     monkeypatch.setattr(identity, "DEFAULT_OWNERSHIP_CONFIG", cfg)
 
     store = _open_store()

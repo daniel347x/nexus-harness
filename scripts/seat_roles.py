@@ -188,6 +188,24 @@ def excluded_from_cap_fork_sources(*, path: Path | str | None = None) -> tuple[s
     return tuple(load_seat_roles(path=path)["fork_exclusions"]["excluded_from_cap_fork_sources"])
 
 
+# @beacon[
+#   id=seat-roles@seat_cutoff_seconds,
+#   slice_labels=opc-fork-lane,opc-claude-seats,opc-basic,
+#   kind=ast,
+#   comment=Fail-closed reader for [seat_cutoff].cutoff_s in config/seat_roles.toml (strict non-bool integer >= 3600; zero code default; SW-1 / CH-CUT).,
+# ]
+def seat_cutoff_seconds(*, path: Path | str | None = None) -> int:
+    """Return configured [seat_cutoff].cutoff_s (strict non-bool int >= 3600), or raise InvalidSeatRolesConfig."""
+    document = load_seat_roles(path=path)
+    section = _table(document, "seat_cutoff", InvalidSeatRolesConfig)
+    value = section.get("cutoff_s")
+    if type(value) is not int or value < 3600:
+        raise InvalidSeatRolesConfig(
+            f"[seat_cutoff].cutoff_s must be an integer >= 3600, not {value!r}"
+        )
+    return value
+
+
 def launch_modes(*, path: Path | str | None = None) -> tuple[str, ...]:
     """Every declared launch mode, in registry order."""
     return tuple(load_launch_modes(path=path)["modes"]["values"])

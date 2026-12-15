@@ -6,18 +6,21 @@ What a caller learns:
   BEFORE any ``mkdir``, ``sqlite3.connect``, pragmas, or schema step; sets WAL/FULL/busy_timeout/foreign_keys;
   validates every existing ``engine_schema`` row against the static literal ``SCHEMA_CODE_VERSIONS`` table and
   writer floors before running ``ENGINE_SCHEMA`` (steps 1-9 empty, breaking step 10 dropping ``engine_once``,
-  ``engine_heartbeat``, ``engine_events``, ``engine_restore_receipts`` and raising ``engine``'s writer and reader
-  floors to 10); reads no restore marker.
+  ``engine_heartbeat``, ``engine_events``, ``engine_restore_receipts``, empty breaking step 11 raising ``engine``'s
+  writer floor to 11 while keeping reader floor at 10); reads no restore marker.
 - ``Store.memory()``: the same store in memory, for tests.
 - ``Store.reader(path, raise_on_stale=False)`` / ``store.check_reader_floors()``: validates EVERY ``engine_schema``
   row against ``SCHEMA_CODE_VERSIONS`` (unconditional ``StoreError``, closing ``db`` in ``Store.reader``) and then
   checks positive ``min_reader_version`` floors (``StaleBuildError``).
-- ``with store.write(module) as tx:`` takes ONLY one module name in ``MODULES`` or one exact 2-tuple in
-  ``ALLOWED_MODULE_PAIRS`` (``("desk", "state")``, ``("alloc", "state")``). Argument validation precedes
+- ``with store.write(module) as tx:`` takes ONLY one module name in ``MODULES`` or one exact canonical sorted tuple
+  in ``ALLOWED_MODULE_COMPOSITIONS`` (16 static compositions; ``ALLOWED_MODULE_PAIRS`` is its 5-tuple 2-element subset;
+  ``warm`` stays single-module and ``desk`` combines only with ``state``). Argument validation precedes
   ``BEGIN IMMEDIATE``; writer-floor and static schema-membership checks run INSIDE the outermost ``BEGIN IMMEDIATE``
-  (B2), rolling back with zero bytes written on refusal. Exact-table ownership applies to ``state``, ``warm``, and
-  ``seats``; ``<module>_`` prefix ownership applies to ``engine``, ``desk``, ``alloc``, ``mark``, ``prog``, ``relay``.
-  Reads stay open inside any write transaction.
+  (B2), rolling back with zero bytes written on refusal. Exact-table ownership applies to ``state``, ``warm``,
+  ``seats``, ``purge``, ``supervision``, and ``operations``; ``<module>_`` prefix ownership applies to ``engine``,
+  ``desk``, ``alloc``, ``mark``, ``prog``, ``relay``. Reads stay open inside any write transaction. Outermost
+  file-backed ``"state"`` commits touch 0-byte ``state.wake`` post-COMMIT (raising ``StateWakeSignalError`` on
+  ``OSError`` while leaving the committed row intact).
 - ``store.schema(name, steps, min_writer_version=0, min_reader_version=0)``: requires ``name`` to be a ``"kept"``
   entry in ``SCHEMA_CODE_VERSIONS``.
 """
@@ -36,27 +39,80 @@ import time
 from typing import Any, Callable, Iterator, Sequence
 import weakref
 
-MODULES: tuple[str, ...] = ("engine", "state", "seats", "desk", "alloc", "mark", "prog", "relay", "warm")
-ALLOWED_MODULE_PAIRS: frozenset[tuple[str, str]] = frozenset({
-    ("desk", "state"),
+MODULES: tuple[str, ...] = (
+    "engine",
+    "state",
+    "seats",
+    "desk",
+    "alloc",
+    "mark",
+    "prog",
+    "relay",
+    "warm",
+    "purge",
+    "supervision",
+    "operations",
+)
+ALLOWED_MODULE_COMPOSITIONS: frozenset[tuple[str, ...]] = frozenset({
+    # 2-tuples (5 — exact ALLOWED_MODULE_PAIRS; desk never combines with a 3rd module; warm stays single-module)
     ("alloc", "state"),
+    ("desk", "state"),
+    ("operations", "state"),
+    ("purge", "state"),
+    ("state", "supervision"),
+    # 3-tuples (6 — non-empty subsets of {alloc, operations, purge, supervision} sorted with state)
+    ("alloc", "operations", "state"),
+    ("alloc", "purge", "state"),
+    ("alloc", "state", "supervision"),
+    ("operations", "purge", "state"),
+    ("operations", "state", "supervision"),
+    ("purge", "state", "supervision"),
+    # 4-tuples (4)
+    ("alloc", "operations", "purge", "state"),
+    ("alloc", "operations", "state", "supervision"),
+    ("alloc", "purge", "state", "supervision"),
+    ("operations", "purge", "state", "supervision"),
+    # 5-tuple (1)
+    ("alloc", "operations", "purge", "state", "supervision"),
+})
+ALLOWED_MODULE_PAIRS: frozenset[tuple[str, str]] = frozenset({
+    ("alloc", "state"),
+    ("desk", "state"),
+    ("operations", "state"),
+    ("purge", "state"),
+    ("state", "supervision"),
 })
 _EXACT_MODULE_TABLES: dict[str, frozenset[str]] = {
     "state": frozenset({"programs", "sessions", "messages", "cutover"}),
     "warm": frozenset({"warm_bases"}),
     "seats": frozenset({"seats_fork_reports", "seats_fork_programs"}),
+    "purge": frozenset({"purges", "purge_uses", "history_captures"}),
+    "supervision": frozenset({"session_supervision", "recovered_generations", "unit_notices"}),
+    "operations": frozenset({
+        "opencode_restart_requests",
+        "opencode_restart_runs",
+        "archive_operations",
+        "archive_receipts",
+        "standing_stand_downs",
+        "program_waits",
+        "delete_guard_mode",
+        "backup_deadlines",
+        "archive_targets",
+        "program_archives",
+        "halt_recovery_sessions",
+    }),
 }
 
 # @beacon[
 #   id=engine-store@SCHEMA_CODE_VERSIONS,
 #   slice_labels=opc-engine,opc-data-map,
 #   kind=ast,
-#   comment=One static literal code-version table mapping every admitted engine_schema name to (version, 'kept' | 'retired') with 12 kept (including state:1 and prog.records:3; no archive schema) + 23 retired (including desk.w4e_fixture and mark.w4e_fixture), no lazy import and no default 0; enforces StoreError (unlisted name) vs StaleBuildError (floor exceeded) at Store.open, inside Store.write's outermost BEGIN IMMEDIATE, and in Store.check_reader_floors.,
+#   comment=One static literal code-version table mapping every admitted engine_schema name to (version, 'kept' | 'retired') with 12 kept (engine:11, state:2, alloc:3 kept for 6c, desk:3, prog.records:3; no unbuilt feature schemas) + 23 retired (including desk.w4e_fixture and mark.w4e_fixture), no lazy import and no default 0; enforces StoreError (unlisted name) vs StaleBuildError (floor exceeded) at Store.open, inside Store.write's outermost BEGIN IMMEDIATE, and in Store.check_reader_floors.,
 # ]
 SCHEMA_CODE_VERSIONS: dict[str, tuple[int, str]] = {
-    # Kept schemas at P2 (12 literal entries; state present, login arrives later)
-    "engine": (10, "kept"),
-    "state": (1, "kept"),
+    # Kept schemas at Unit 2 2c-hooks (12 literal entries; unbuilt feature schemas land with their owning units)
+    "engine": (11, "kept"),
+    "state": (2, "kept"),
     "seats.forks": (1, "kept"),
     "desk": (3, "kept"),
     "alloc": (3, "kept"),
@@ -118,7 +174,8 @@ _FLOOR_STEPS: tuple[tuple[str, str], ...] = (
 )
 
 # Step numbers 1-9 kept empty so step numbers never collapse and no legacy backfill runs;
-# step 10 drops the 4 cut engine tables and raises engine's writer and reader floors to 10.
+# step 10 drops the 4 cut engine tables and raises engine's writer/reader floors to 10;
+# step 11 (empty breaking step) raises engine's writer floor to 11 (fencing engine<=10 writers for X16/X17).
 ENGINE_SCHEMA: tuple[tuple[str, ...], ...] = (
     (),  # 1 (emptied)
     (),  # 2 (emptied)
@@ -136,6 +193,8 @@ ENGINE_SCHEMA: tuple[tuple[str, ...], ...] = (
         "DROP TABLE IF EXISTS engine_events",
         "DROP TABLE IF EXISTS engine_restore_receipts",
     ),
+    # 11 · CH-A/CH-P breaking writer floor: fences engine<=10 on every Store.write across all modules
+    (),
 )
 
 _NAME = re.compile(r"^(?P<module>[a-z]+)(?:\.[a-z][a-z0-9_]*)?$")
@@ -172,6 +231,10 @@ _SCHEMA_OBJECT_TABLE_ACTIONS = {
 
 class StoreError(Exception):
     """A store operation refused or failed, said plainly."""
+
+
+class StateWakeSignalError(StoreError):
+    """Committed SQLite state row stands, but touching post-COMMIT state.wake failed; callers never resend."""
 
 
 class WriteRefused(StoreError):
@@ -345,16 +408,16 @@ def _static_code_version(name: str) -> int:
 
 
 def _validate_write_module(module: Any) -> tuple[str, ...]:
-    """Accept ONLY a single module name in MODULES or an exact 2-tuple in ALLOWED_MODULE_PAIRS."""
+    """Accept ONLY a single module name in MODULES or an exact sorted tuple in ALLOWED_MODULE_COMPOSITIONS."""
     if isinstance(module, str):
         if module not in MODULES:
             raise StoreError(f"unsupported write module {module!r}: must be one of {', '.join(MODULES)}")
         return (module,)
-    if type(module) is tuple and module in ALLOWED_MODULE_PAIRS:
+    if type(module) is tuple and module in ALLOWED_MODULE_COMPOSITIONS:
         return module
     raise StoreError(
-        f"unsupported write module or pair {module!r}: allowed single modules {MODULES} "
-        f"or pairs {sorted(ALLOWED_MODULE_PAIRS)}"
+        f"unsupported write module or composition {module!r}: allowed single modules {MODULES} "
+        f"or compositions {sorted(ALLOWED_MODULE_COMPOSITIONS)}"
     )
 
 
@@ -400,7 +463,7 @@ def _is_unadmitted_git_checkout() -> bool:
 #   id=engine@Store,
 #   slice_labels=opc-engine,opc-data-map,opc-stores,
 #   kind=ast,
-#   comment=One SQLite store across MODULES (engine, state, seats, desk, alloc, mark, prog, relay, warm) with exact-table authorization for state ({programs, sessions, messages, cutover}), warm, and seats and prefix authorization for the rest, single-module or static pair writes (desk+state, alloc+state), one-time C7 stage 7c cutover_write() entry, live-store open refusals before mkdir/connect/schema, static literal SCHEMA_CODE_VERSIONS (12 kept incl. state:1 and prog.records:3 + 23 retired), ENGINE_SCHEMA step 10 (floors 10/10, drops cut engine tables, no engine_events or restore-marker reads), all-row checks in Store.__init__ and check_reader_floors, and engine-plus-wanted writer-floor checks inside outermost BEGIN IMMEDIATE.,
+#   comment=One SQLite store across 12 MODULES (engine, state, seats, desk, alloc, mark, prog, relay, warm, purge, supervision, operations) with exact-table authorization for state, warm, seats, purge, supervision, and operations and prefix authorization for the rest, single-module or static 16-tuple ALLOWED_MODULE_COMPOSITIONS writes (warm single-module, desk 2-tuple-only), one-time C7 stage 7c cutover_write() entry, live-store open refusals before mkdir/connect/schema, static literal SCHEMA_CODE_VERSIONS (engine:11, state:2, alloc:3 + 23 retired), ENGINE_SCHEMA step 11 (floors 11/10 fencing engine<=10 writers), simplified post-COMMIT state.wake doorbell raising StateWakeSignalError on OSError, and engine-plus-wanted writer-floor checks inside outermost BEGIN IMMEDIATE.,
 # ]
 class Store:
     """One engine store: one SQLite connection enforcing I-1's module/pair authority, static literal schema floors,
@@ -447,7 +510,7 @@ class Store:
                     self._run(alter_sql)
             self._hydrate_schema_table()
         self._mode = _READ_ONLY
-        self.schema("engine", ENGINE_SCHEMA, min_writer_version=10, min_reader_version=10)
+        self.schema("engine", ENGINE_SCHEMA, min_writer_version=11, min_reader_version=10)
 
     # ------------------------------------------------------------------ opening
 
@@ -780,11 +843,11 @@ class Store:
     #   id=engine-store@Store.write,
     #   slice_labels=opc-engine,opc-data-map,
     #   kind=ast,
-    #   comment=One writer transaction (BEGIN IMMEDIATE) accepting only one module in MODULES or an exact 2-tuple in ALLOWED_MODULE_PAIRS, validating arguments before BEGIN and running _enforce_writer_floors inside the outermost BEGIN IMMEDIATE: every engine_schema row must be listed in SCHEMA_CODE_VERSIONS (StoreError), while positive min_writer_version is checked only for 'engine' and the wanted module(s) (StaleBuildError), rolling back on refusal with zero bytes written.,
+    #   comment=One writer transaction (BEGIN IMMEDIATE) accepting only one module in MODULES or an exact canonical sorted tuple in ALLOWED_MODULE_COMPOSITIONS (16 static compositions), validating arguments before BEGIN, running _enforce_writer_floors inside outermost BEGIN IMMEDIATE (fencing engine<=10 at floor 11), rolling back on refusal with zero bytes written, and touching 0-byte state.wake post-COMMIT on outermost file-backed state commits (raising StateWakeSignalError on OSError while keeping committed rows; zero R36C-1).,
     # ]
     @contextmanager
-    def write(self, module: str | tuple[str, str]) -> Iterator["Tx"]:
-        """One transaction for one module in ``MODULES`` or one exact 2-tuple in ``ALLOWED_MODULE_PAIRS``."""
+    def write(self, module: str | tuple[str, ...]) -> Iterator["Tx"]:
+        """One transaction for one module in ``MODULES`` or one exact tuple in ``ALLOWED_MODULE_COMPOSITIONS``."""
         if getattr(self, "read_only", False):
             raise WriteRefused(f"a {module!r} write on a read-only store (Store.reader): nothing was written")
         wanted = _validate_write_module(module)
@@ -829,6 +892,18 @@ class Store:
             except BaseException:
                 self._rollback()
                 raise
+            if self.path is not None and "state" in wanted_set:
+                wake_path = self.path.parent / "state.wake"
+                try:
+                    wake_fd = os.open(wake_path, os.O_CREAT | os.O_WRONLY | os.O_CLOEXEC, 0o644)
+                    try:
+                        os.utime(wake_fd, None)
+                    finally:
+                        os.close(wake_fd)
+                except OSError as err:
+                    raise StateWakeSignalError(
+                        f"committed state write, failed to touch {wake_path}: {err}"
+                    ) from err
 
     @contextmanager
     def cutover_write(self) -> Iterator["CutoverTx"]:

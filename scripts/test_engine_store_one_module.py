@@ -21,11 +21,13 @@ from engine.seats.forks import FORKS_SCHEMA
 from engine.state.schema import ensure as ensure_state
 import engine.store as engine_store
 from engine.store import (
+    ALLOWED_MODULE_COMPOSITIONS,
     ALLOWED_MODULE_PAIRS,
     ENGINE_SCHEMA,
     MODULES,
     SCHEMA_CODE_VERSIONS,
     StaleBuildError,
+    StateWakeSignalError,
     Store,
     StoreError,
     WriteRefused,
@@ -61,8 +63,21 @@ def test_write_takes_one_module():
     ):
         assert not hasattr(Store, deleted_attr), f"Store.{deleted_attr} must be deleted"
 
-    assert MODULES == ("engine", "state", "seats", "desk", "alloc", "mark", "prog", "relay", "warm")
-    assert ALLOWED_MODULE_PAIRS == frozenset({("desk", "state"), ("alloc", "state")})
+    assert MODULES == (
+        "engine", "state", "seats", "desk", "alloc", "mark", "prog", "relay", "warm",
+        "purge", "supervision", "operations",
+    )
+    assert ALLOWED_MODULE_PAIRS == frozenset({
+        ("alloc", "state"),
+        ("desk", "state"),
+        ("operations", "state"),
+        ("purge", "state"),
+        ("state", "supervision"),
+    })
+    assert len(ALLOWED_MODULE_COMPOSITIONS) == 16
+    assert ALLOWED_MODULE_PAIRS == frozenset(c for c in ALLOWED_MODULE_COMPOSITIONS if len(c) == 2)
+    assert all("warm" not in c for c in ALLOWED_MODULE_COMPOSITIONS)
+    assert {c for c in ALLOWED_MODULE_COMPOSITIONS if "desk" in c} == {("desk", "state")}
 
     store = Store.memory()
     try:
@@ -146,6 +161,9 @@ def test_write_takes_one_module():
             ("desk", "desk"),
             ("state", "desk"),
             ("state", "alloc"),
+            ("supervision", "state"),
+            ("warm", "state"),
+            ("desk", "operations", "state"),
             ("desk",),
             ("desk", "mark"),
             ("strand", "msg"),
@@ -187,7 +205,7 @@ def test_open_reads_no_restore_marker(tmp_path):
         row = store.read(
             "SELECT version, min_writer_version, min_reader_version FROM engine_schema WHERE name='engine'"
         )[0]
-        assert (row["version"], row["min_writer_version"], row["min_reader_version"]) == (10, 10, 10)
+        assert (row["version"], row["min_writer_version"], row["min_reader_version"]) == (11, 11, 10)
 
     corrupt_dir = tmp_path / "corrupt_case"
     corrupt_dir.mkdir()
@@ -219,7 +237,7 @@ def test_open_reads_no_restore_marker(tmp_path):
         row = upgraded.read(
             "SELECT version, min_writer_version, min_reader_version FROM engine_schema WHERE name='engine'"
         )[0]
-        assert (row["version"], row["min_writer_version"], row["min_reader_version"]) == (10, 10, 10)
+        assert (row["version"], row["min_writer_version"], row["min_reader_version"]) == (11, 11, 10)
 
     # 3. Pre-v9 3-column DB with an unlisted schema row refuses with StoreError BEFORE ALTER TABLE mutates it (P1.3.R3).
     pre_v9_bad = tmp_path / "pre_v9_bad.sqlite3"
@@ -247,19 +265,19 @@ def test_engine_floor_fences_an_old_build(tmp_path):
     with Store.open(path) as store:
         store.schema("mark", MARK_SCHEMA)
 
-    # Simulate a newer build raising engine's floors to 11.
+    # Simulate a newer build raising engine's floors to 12.
     raw = sqlite3.connect(path)
-    raw.execute("UPDATE engine_schema SET version=11, min_writer_version=11, min_reader_version=11 WHERE name='engine'")
+    raw.execute("UPDATE engine_schema SET version=12, min_writer_version=12, min_reader_version=12 WHERE name='engine'")
     raw.commit()
     raw.close()
 
     with pytest.raises(StaleBuildError) as open_exc:
         Store.open(path)
-    assert open_exc.value.schema_name == "engine" and open_exc.value.disk_floor == 11
+    assert open_exc.value.schema_name == "engine" and open_exc.value.disk_floor == 12
 
     with pytest.raises(StaleBuildError) as reader_exc:
         Store.reader(path, raise_on_stale=True)
-    assert reader_exc.value.floor_kind == "reader" and reader_exc.value.disk_floor == 11
+    assert reader_exc.value.floor_kind == "reader" and reader_exc.value.disk_floor == 12
 
     # raise_on_stale=False keeps reader open and records reader_stale_error; check_reader_floors raises live.
     with Store.reader(path, raise_on_stale=False) as reader:
@@ -304,14 +322,14 @@ def test_engine_floor_fences_an_old_build(tmp_path):
         time.sleep(0.15)  # allow Writer B to block on SQLite's file write lock inside BEGIN IMMEDIATE
 
         # Writer A commits the raised engine writer floor while Writer B is queued on the lock.
-        store_a._run("UPDATE engine_schema SET version=11, min_writer_version=11 WHERE name='engine'")
+        store_a._run("UPDATE engine_schema SET version=12, min_writer_version=12 WHERE name='engine'")
         store_a._run("COMMIT")
 
         t.join(15.0)
         assert not t.is_alive(), "Writer B hung"
         err = b_outcome.get("error")
         assert isinstance(err, StaleBuildError), f"expected StaleBuildError, got {b_outcome!r}"
-        assert err.schema_name == "engine" and err.disk_floor == 11 and err.code_version == 10
+        assert err.schema_name == "engine" and err.disk_floor == 12 and err.code_version == 11
         assert not store_b.db.in_transaction
         assert store_a.read("SELECT * FROM mark_meta") == []
     finally:
@@ -436,12 +454,12 @@ def test_cutover_7a_runs_each_kept_schema(tmp_path):
     expected_kept = {k: v for k, (v, status) in SCHEMA_CODE_VERSIONS.items() if status == "kept"}
     assert set(first["kept_schemas"]) == set(expected_kept) - {"engine"}
     assert len(first["kept_schemas"]) == 11
-    assert first["engine_version"] == expected_kept["engine"] == 10
-    assert first["engine_floors"] == [10, 10]
+    assert first["engine_version"] == expected_kept["engine"] == 11
+    assert first["engine_floors"] == [11, 10]
     for name in first["kept_schemas"]:
         assert first["versions"][name] == expected_kept[name]
     assert second["versions"] == first["versions"]
-    assert second["engine_floors"] == [10, 10]
+    assert second["engine_floors"] == [11, 10]
 
     with Store.reader(path, raise_on_stale=True) as reader:
         rows = {
@@ -449,8 +467,8 @@ def test_cutover_7a_runs_each_kept_schema(tmp_path):
             for r in reader.read("SELECT name, version, min_writer_version, min_reader_version FROM engine_schema")
         }
         assert set(rows) == set(expected_kept)
-        assert rows["engine"] == (10, 10, 10)
-        assert rows["state"] == (1, 1, 1)
+        assert rows["engine"] == (11, 11, 10)
+        assert rows["state"] == (2, 2, 2)
         assert rows["warm"][0] == 1
         for baton in cutover.BATON_TABLES:
             assert not reader.table_exists(baton)
@@ -566,7 +584,7 @@ def test_open_refuses_mnt_path():
 def test_two_static_pairs_admitted_any_other_set_refused():
     store = Store.memory()
     try:
-        assert ensure_state(store) == 1
+        assert ensure_state(store) == 2
         assert store.schema("desk", DESK_SCHEMA) == 3
         assert store.schema("alloc", ALLOC_SCHEMA) == 3
         assert store.schema("mark", MARK_SCHEMA) == 2
@@ -652,11 +670,14 @@ def test_two_static_pairs_admitted_any_other_set_refused():
             rejected = [
                 ("state", "desk"),
                 ("state", "alloc"),
+                ("supervision", "state"),
+                ("warm", "state"),
                 ("desk", "alloc"),
                 ("desk", "mark"),
                 ("mark", "state"),
                 ("prog", "state"),
                 ("desk", "state", "alloc"),
+                ("desk", "operations", "state"),
                 ["desk", "state"],
                 {"desk", "state"},
                 ("desk", "desk"),
