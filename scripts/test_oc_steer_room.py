@@ -12,8 +12,6 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-import types
-
 import oc_steer
 from engine import identity
 from engine.msg.store import Mail
@@ -1541,6 +1539,9 @@ def test_record_freezes_loudly_and_exits_6_on_freeze_refusal(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
+    import oc_common
+    import oc_freeze
+
     store = _open_store(tmp_path)
     try:
         caller_env = _seed_session(store, "ses_frz_caller", socket="[ap:FSOCK1]")
@@ -1614,38 +1615,7 @@ def test_record_freezes_loudly_and_exits_6_on_freeze_refusal(
                 calls.append((family, verb, dict(params)))
                 return json.dumps(canned_reply[0])
 
-        class _FakeFreezeUnavailable(RuntimeError):
-            def __init__(self, verb: str) -> None:
-                self.verb = verb
-                super().__init__(f"the daemon has no node.{verb} yet")
-
-        def _fake_error_code(reply: object) -> str | None:
-            error = reply.get("error") if isinstance(reply, dict) else None
-            return error.get("code") if isinstance(error, dict) else None
-
-        async def _fake_freeze_call(
-            wf: _FakeWorkflowy,
-            handles: list[str] | str,
-            *,
-            basis: str,
-            basis_ref: str | None = None,
-            by: str | None = None,
-        ) -> dict[str, object]:
-            h_list = [handles] if isinstance(handles, str) else [str(h) for h in handles]
-            raw = await wf.call("node", "freeze", {"handles": h_list, "basis": basis, "basis_ref": basis_ref, "by": by})
-            reply = json.loads(raw)
-            if _fake_error_code(reply) == "unknown_operation":
-                raise _FakeFreezeUnavailable("freeze")
-            return reply
-
-        fake_oc_common = types.SimpleNamespace(Workflowy=_FakeWorkflowy)
-        fake_oc_freeze = types.SimpleNamespace(
-            FreezeUnavailable=_FakeFreezeUnavailable,
-            error_code=_fake_error_code,
-            freeze=_fake_freeze_call,
-        )
-        monkeypatch.setitem(sys.modules, "oc_common", fake_oc_common)
-        monkeypatch.setitem(sys.modules, "oc_freeze", fake_oc_freeze)
+        monkeypatch.setattr(oc_common, "Workflowy", _FakeWorkflowy)
 
         # 4a. NEXUS make_mutation_ack success reply passes cleanly with exact params (zero record_kind).
         canned_reply[:] = [
@@ -1706,7 +1676,7 @@ def test_record_freezes_loudly_and_exits_6_on_freeze_refusal(
 
         # 4e. Daemon unknown_operation raises FreezeUnavailable and exits EXIT_FREEZE_FAILED (6) through oc_steer.run.
         canned_reply[:] = [{"success": False, "error": {"code": "unknown_operation", "message": "unknown"}}]
-        with pytest.raises(_FakeFreezeUnavailable):
+        with pytest.raises(oc_freeze.FreezeUnavailable):
             oc_steer._freeze_workflowy_steer("[ap:REC604]", "M-42", "ses_frz_caller")
 
         capsys.readouterr()
