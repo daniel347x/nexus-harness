@@ -35,7 +35,6 @@ for _stream in (sys.stdout, sys.stderr):  # Windows consoles default to cp1252 (
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from oc_client import (  # noqa: E402  — the one OpenCode client
-    OPENCODE_BASE,
     OpenCodeError,
     model_ref_str,
     msg_cost,
@@ -83,7 +82,7 @@ from manager_session_ids import (  # noqa: E402  — the one Manager-Session cod
 )
 
 __all__ = [
-    "AP_RE", "OPENCODE_BASE", "Workflowy", "WorkflowyHTTP", "cached_children", "cached_note", "ago", "extract_yaml_block", "oc_get", "oc_sessions", "oc_status",
+    "AP_RE", "Workflowy", "WorkflowyHTTP", "cached_children", "cached_note", "ago", "extract_yaml_block", "oc_get", "oc_sessions", "oc_status",
     "oc_request", "oc_call", "oc_messages", "oc_recent_messages", "oc_inbox", "oc_session", "oc_children",
     "oc_create_session", "oc_update_session", "oc_switch_model",
     "oc_prompt", "oc_wait", "oc_interrupt", "oc_fork", "oc_delete", "OpenCodeError",
@@ -201,7 +200,8 @@ def resolve_session_id(handle: str, sessions: list[dict] | None = None, fuzzy: b
         try:
             sessions = oc_sessions()
         except OSError as e:  # refused, unreachable or timed out (URLError is an OSError): one line, never a traceback
-            raise SystemExit(f"❌ OpenCode is not reachable at {OPENCODE_BASE} "
+            import transport_routes
+            raise SystemExit(f"❌ OpenCode is not reachable at {transport_routes.opencode_base()} "
                              f"({getattr(e, 'reason', None) or e}), so '{handle}' cannot be resolved") from None
     by_id = {s.get("id"): s for s in sessions if s.get("id")}
     sid, _how, near = match_session_id(handle, list(by_id), fuzzy=False)

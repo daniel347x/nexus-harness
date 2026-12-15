@@ -61,14 +61,19 @@ def _format_error_body(payload: Any) -> str:
     return repr(payload)[:240]
 
 
-def _default_get(path: str) -> tuple[int, Any]:
+def _default_get(path: str, *, base_url: str | None = None) -> tuple[int, Any]:
     """Authenticated stdlib GET against OpenCode's HTTP API with zero client-side deadlines."""
     try:
         auth = oc_client.auth_header()
+        if base_url is None:
+            import transport_routes
+            origin = transport_routes.opencode_base()
+        else:
+            origin = base_url.rstrip("/")
     except (OSError, ValueError, RuntimeError) as exc:
-        raise OpenCodeReadError(f"auth error on {path}: {exc}") from exc
+        raise OpenCodeReadError(f"auth/route error on {path}: {exc}") from exc
     req = urllib.request.Request(
-        oc_client.OPENCODE_BASE + path,
+        origin + path,
         method="GET",
         headers={"Accept": "application/json", "Authorization": auth},
     )

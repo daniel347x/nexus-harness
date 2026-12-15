@@ -27,8 +27,7 @@ def isolate(scratch, socket_path, scripts):
     """Everything live cut off before any host or oc_* module runs (mirrors scripts/conftest.py)."""
     os.environ.update({'OC_CLAUDE_HOST_SOCKET': str(socket_path), 'OC_DOORBELL_DIR': str(scratch / 'doorbells'),
                        'OC_STREAM_NATIVE_ROOT': str(scratch / 'stream-native'), 'OC_SEAT_POSTURE': 'off',
-                       'OC_ARCHIVE_LEDGER': str(scratch / 'archive' / 'cuts.jsonl'),
-                       'OPENCODE_BASE': 'http://127.0.0.1:9'})
+                       'OC_ARCHIVE_LEDGER': str(scratch / 'archive' / 'cuts.jsonl')})
     history = scratch / 'history-settings.json'
     history.write_text(json.dumps({key: str(scratch / value) for key, value in (
         ('library_dir', 'library'), ('lock_dir', 'locks'), ('archive_path', 'history/archive.sqlite3'),
@@ -45,7 +44,10 @@ def isolate(scratch, socket_path, scripts):
     import oc_inbox_agent
     import oc_usage_wake
     import oc_view
+    import transport_routes
     from claude_headless import observer_recovery
+
+    transport_routes.opencode_base = lambda **_kw: 'http://127.0.0.1:9'
 
     def no_daemon():
         raise RuntimeError('the rig never reaches the live Workflowy daemon')

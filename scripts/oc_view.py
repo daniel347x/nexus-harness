@@ -188,7 +188,6 @@ Options:
     --show-tools     include one-line tool-call markers in the tails
 
 Env:
-    OPENCODE_BASE                  default http://127.0.0.1:4096
     OPENCODE_PASSWORD              the service password; else read from WSL ~/.config/opencode/service.json
     WORKFLOWY_MCP_URL              default http://<dial-host>:8766/mcp
     WORKFLOWY_MCP_HTTP_DIAL_HOST   default 127.0.0.1 on Windows; from WSL, the host in
@@ -229,7 +228,6 @@ for _stream in (sys.stdout, sys.stderr):  # Windows consoles default to cp1252; 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from oc_client import (  # noqa: E402  — the one OpenCode client
-    OPENCODE_BASE,
     msg_created,
     msg_text,
     msg_tools,
@@ -1729,7 +1727,8 @@ async def run_selected(args: argparse.Namespace, wf=None, workflowy_err="") -> i
         try:
             sessions = oc_sessions()
         except Exception as e:  # noqa: BLE001
-            print(f"OpenCode unavailable at {OPENCODE_BASE}: {e}")
+            import transport_routes
+            print(f"OpenCode unavailable at {transport_routes.opencode_base()}: {e}")
             return 2
         status_ok, status = oc_status()
         from oc_claude_view import inventory as claude_inventory
