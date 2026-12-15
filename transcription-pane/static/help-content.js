@@ -74,7 +74,7 @@
 // Keep every line true of today's code: when a way of handing an agent work, asking it or telling it something changes,
 // change it here with the other documentation (❓ IN-APP HELP [ap:41RJSJ] in the Manager App's Dock [ap:3FAH7A]).
 window.opcHelpContent = {
-  checked: '2026-12-08 · one-line phone warning strip and scrollable overlay against `phone-warning-stack.js`, `phone-warning-stack.css` and `backup-warning.js`; '
+  checked: '2026-12-15 · Destination 2 help-content cleanup: retired internal symbols removed, affected entries updated for the Room-recorded `engine` field, the daily archive in `scripts/oc_archive_daily.py`, and the stateless native-onset backup warning against `docs/backup.md` and `static/backup-warning.js`; 2026-12-08 · one-line phone warning strip and scrollable overlay against `phone-warning-stack.js`, `phone-warning-stack.css` and `backup-warning.js`; '
     + '2026-12-04 · Desk routing icons, Sent to you, the explanation/report slot, Generate report, the attention ring and three-line titles against `desk-history.js`, `desk-history.css`, `message-markdown.js`, `desk_history.py` and `server.py`; 2026-12-03 · compact Desk conversation messages and direct ruling links against `desk_records.py`, `message-markdown.js`, `handle-links.js`, `desk-history.js` and `glimpse.js`; shared ElevenLabs dictation against `dictation-flow.js`, `dictation.js`, `boom-question.js`, `note-editor.js` and `reply.js`; the boom question window’s model and thinking-level pickers against `boom_bridge.py`, `boom.js`, `boom-question.js` and `oc_view_research.py`/`oc_view_answer.py`/`gpt62_launch_guard.py`; '
     + '2026-12-02 · against `scripts/oc_seat.py`, `oc_quick.py`, `oc_ask.py`, `oc_steer.py`, `oc_socket_wait.py`, `oc_view*.py`, '
     + '`scripts/claude_headless/quick_agent.py`, the Manager\'s instructions and the Program Conductor Toolkit; 2026-11-15 · `ask` against the rebuilt `oc_ask.py`, '
@@ -83,7 +83,7 @@ window.opcHelpContent = {
     + '2026-11-16 · what the boom\'s readers receive, stage by stage, against `oc_view_story.py`, `oc_view_research.py`, `oc_view_sources.py`, `oc_view_run.py`, '
     + '`oc_view_summary.py`, `oc_view_answer.py`, `oc_view_cache.py` and `oc_pack.py` at `75603a9`; '
     + '2026-12-05 · Neon account usage checked against the shared native hourly owner, subscription registry, posture and App cache; operator-declared attribution and hand fallback follow [ap:QCMBFC] and [ap:2RELX2]; '
-    + '2026-11-18 · the allocator tab rewritten for the allocator as it runs from that day (one Opus agent, Allocator-NNN; the old solver\'s tab and its Glossary removed): against `oc_posture.py`, `usage_db_quota.py` (`pace_report`, `_segments`, `_burns`), `oc_allocator_agent.py`, `oc_seat_posture.py`, `oc_kimi_seats.py`, `oc_usage_ledger.py`, `oc_usage_wake.py` and `config/allocator-providers.json` on `main` at `995bc532` (the DeepSeek plans banded from estimates since `776b38dc`); the allocator\'s job page, status page, seat ladders, menu and wake records; and its reading of 20:23 UTC that day, which the worked example traces and `oc.sh posture --at` replays; 2026-11-18, evening · the allocator tab corrected against its factual check [ap:T9JZIE] (23 findings and 3 clarity notes, each verified first) on `main` at `887f3eae`, Open Design\'s real weekly meter (`d538f79a`) included; '
+    + '2026-11-18 · the allocator tab rewritten for the allocator as it runs from that day (one Opus agent, Allocator-NNN; the old solver\'s tab and its Glossary removed): against `oc_posture.py`, `usage_db_quota.py` (`pace_report`, `_segments`, `_burns`), `oc_allocator_agent.py`, `oc_seat_posture.py`, `oc_usage_ledger.py` and `config/allocator-providers.json` on `main` at `995bc532` (the DeepSeek plans banded from estimates since `776b38dc`); the allocator\'s job page, status page, seat ladders, menu and wake records; and its reading of 20:23 UTC that day, which the worked example traces and `oc.sh posture --at` replays; 2026-11-18, evening · the allocator tab corrected against its factual check [ap:T9JZIE] (23 findings and 3 clarity notes, each verified first) on `main` at `887f3eae`, Open Design\'s real weekly meter (`d538f79a`) included; '
     + '2026-11-19 · the inbox tab (📥 Inbox · batched Manager messages) written against `oc_inbox_agent.py`, `oc_steer.py` (`run_inbox`, `voice`, `compose`, `manager_reply`) '
     + 'and `oc_managers.py` (`current_target`, `inbox_target`) on `main` at `f896f7da` (the inbox landed at `17de13ba`, not started live), its job page [ap:Z08PJ3] and '
     + '`docs/REFERENCE.md`; *An agent asks the Manager* and the allocator\'s notice now say where the inbox takes their messages; '
@@ -117,7 +117,7 @@ window.opcHelpContent = {
     + 'and, where they differ, the code on `main` at `9dcbab2b`: `oc_seat.py` (`manager_fork_prompt`, `cmd_report`, `fork_wait`, `cmd_fork_reads`), `oc_engage.py`, '
     + '`oc_ask.py` (`qa_home`, `asked_from_outside`, `write_pointer`), `oc_view_run.py` (`show_asked`, `show_answer`, `keep_answer`), `oc_view_find.py`, '
     + '`claude_headless/manager.py` (`NATIVE_RUNTIME`) and the `--help` texts of `oc.sh view`, `seat`, `engage` and `human`.'
-    + ' 2026-11-26 · the Archiving and backups tab\'s Workflowy layer brought to the frozen state as built and running: the two marks and who sets them, the refusal, work days, a release against a seal, the halted daily archive and the one command that turns it on, previews that are not write-free, and the check for old Manager Sessions; against `scripts/oc_freeze.py`, `oc_freeze_sweep.py`, `oc_archive_cut.py`, `oc_archive_daily.py`, `oc_archive_schedule.py`, `oc_archive_alerts.py`, `oc_carry_forward.py` and `oc_card.py` on `main` at `d1735c06`, the daemon\'s own descriptions of its `node` freeze verbs, and MasterSpec [ap:NMAS6N] rev 4.'
+    + ' 2026-11-26 · the Archiving and backups tab\'s Workflowy layer brought to the frozen state as built and running: the two marks and who sets them, the refusal, work days, a release against a seal, the halted daily archive and the one command that turns it on, previews that are not write-free, and the check for old Manager Sessions; against `scripts/oc_freeze.py`, `oc_freeze_sweep.py`, `oc_archive_cut.py`, `oc_archive_daily.py`, `oc_carry_forward.py` and `oc_card.py` on `main` at `d1735c06`, the daemon\'s own descriptions of its `node` freeze verbs, and MasterSpec [ap:NMAS6N] rev 4.'
     + ' 2026-11-27 · the allocator tab brought to the allocator governing every running program (governed at defaults, done and dormant, `unlined`), '
     + 'the one writer `oc.sh allocator_queue` and the launch, resume, steer and seal events that call it, holds with `release:` and `held_at`, '
     + 'posture\'s `runaways` and the pause they allow, and its Glossary terms; the Conductors tab\'s launch, follow-up and promotion lines with them; '
@@ -127,7 +127,7 @@ window.opcHelpContent = {
     + '`static/sessions.js`, `static/running-gauges.js` and `scripts/usage_db_sources.py` as changed on `cfork-u3-app` from `main` at `99d1c8c2`.'
     + ' 2026-11-30 · the Archiving and backups tab\'s Workflowy layer brought to the sweep, the cut and the schedule as merged: the sweep\'s five rules and where its list falls short, '
     + 'a live worker\'s page protecting what lies under and above it, the timer\'s run applying the sweep, and what is checked before the timer is installed, in words that hold whether that timer is off or on; against '
-    + '`scripts/oc_freeze_sweep.py`, `oc_freeze.py` (`socket_overlap`), `oc_archive_cut.py` (`ripeness`), `oc_archive_schedule.py` (`run_archive`) and '
+    + '`scripts/oc_freeze_sweep.py`, `oc_freeze.py` (`socket_overlap`), `oc_archive_cut.py` (`ripeness`) and '
     + '`scripts/systemd/oc-archive-daily.service` on `main` at `5454ed74`, and MasterSpec [ap:NMAS6N] rev 5 (§6.2, §7.3 and §11).'
     + ' 2026-12-03 · the prose flags: every free-text flag also takes a `-file` twin, `-` reads stdin, and words go in by file rather than inside a command\'s quotes. Taught once in the Conductors tab\'s reference aside, with a working `--purpose-file -` heredoc, and in the commands that carry words: quick, launch, steer, card, allocator_queue, inbox, freeze, release, view and claude follow-up; against `read_text_source` and `prose_flag` in `scripts/oc_common.py` and the parsers on `quick/free-text-funnel`.'
     + ' 2026-12-12 · the typed pointers of the Tail Packet 3 cutover, and only those: the card read from `prog.cards` with its Workflowy note a one-way copy, Owed items typed (owners, kind, urgency, `--owed-item`/`--owed-json`/`--owed-close`, `--owed none`), *Needs you* counting open items that carry Dan; and the relay\'s typed verbs (`relay land`, `piece-check submit`, `audit finder-complete`, `audit verdict`, exit 75 before migration, `relay_*` tables in `engine.sqlite3`); plus the App\'s one `GET /api/app/metadata` payload; against `scripts/oc_card.py`, `scripts/program_cards.py`, `scripts/engine/prog/cards.py`, `scripts/engine/prog/reports.py`, `scripts/engine/relay/`, `transcription-pane/app_metadata.py`, `pane_program_cards.py` and `static/app-metadata.js`.',
@@ -460,7 +460,7 @@ window.opcHelpContent = {
               '- `--row CODE` is required when the Manager starts it: what kind of work the session is, for the usage records (`oc.sh stamp --rows` lists every code). A missing or unknown code is refused before anything starts, with every option printed. A helper or a program worker gets its row by default.',
               '- The wait prints the last 1,500 characters of the final message; 20,000 when it is a Manager that waits; `--tail N` sets it.',
               '- The start is refused while another session on the same socket is busy (`--force` overrides).',
-              '- A Claude agent (`quick-opus55-…`, `quick-haiku55-…`) runs on Claude Code and gets a `cc-…` id. Any other runs on OpenCode and gets a `ses_…` id.',
+              '- Which engine an agent runs on is its Room-recorded `engine` field, not the prefix of its id: a Claude agent (`quick-opus55-…`, `quick-haiku55-…`) runs on Claude Code; any other runs on OpenCode. The engine gives the id (`cc-…`, `agy-…` or `ses_…`).',
               '- A worker starts its own [[helper|helpers]] the same way, with `--parent-seat ‹its own id›`. A helper never starts helpers.',
               '- A Manager wait ends cleanly for stopped, still running (re-arm) or handed over (stop here): read its first outcome line, not just exit 0. Other callers retain 2 still running; real needs attention stays 4 and unknown stays 5.',
             ],
@@ -561,7 +561,7 @@ window.opcHelpContent = {
             fine: [
               '- `--lead` starts a [[lead seat]]: a worker that may run helpers of its own.',
               '- The agent must be one registered for program work; a quick worker\'s agent is refused.',
-              '- A Claude agent runs on Claude Code (`cc-…`), any other on OpenCode (`ses_…`).',
+              '- A Claude agent runs on Claude Code, any other on OpenCode; the engine comes from the Room-recorded `engine` field, never from an id prefix.',
             ],
           },
           {
@@ -803,7 +803,7 @@ window.opcHelpContent = {
               ['The long answer lives', 'In the command\'s output. The socket holds the finder\'s prompt, not the answer.'],
               ['What comes back', 'Each match, rendered from the index, with the finder\'s reason: a program as a row with the commands to look closer; a fork\'s page as a 🍴 or 🚜 row with the first lines of its account for you, its `Programs:` lines, and `oc.sh view`, `oc.sh human` and `oc.sh ask ‹fork id›`. It opens by counting what it indexed: `N programs and M fork results indexed`.'],
               ['The doorbell', 'The call waits itself (`--wait`, 540 s by default). Past it: still searching and a `--wait-on find-…` line to run again, exit 0 for a proven Manager and 2 for other callers. Exit 1: the search failed.'],
-              ['Where it is written', 'Code: `scripts/oc_view_find.py` (`read_results`, `result_index`, `merged_index`); `oc.sh view --help`. PROGRAM ENGAGEMENT [ap:FWSV8B] §1, step 3.'],
+              ['Where it is written', 'Code: `scripts/oc_view_find.py` (`result_index`, `merged_index`); `oc.sh view --help`. PROGRAM ENGAGEMENT [ap:FWSV8B] §1, step 3.'],
             ],
             fine: [
               '- The same question within the hour is answered from the stored result; `--refresh` asks again. Fork result pages come from one cached search of the Manager Sessions, renewed every six hours (`--refresh` renews it).',
@@ -2334,7 +2334,7 @@ window.opcHelpContent = {
             ],
             fine: [
               '- A wake claims the meter (a lock and a marker) and starts one worker in the background. Each wake has its own limits: Grok\'s gives up after 4 minutes, the call load after 16, Open Design\'s after 1; after a failure, Grok and the call load wait 15 minutes before the next try, Open Design 5.',
-              '- Code: `scripts/oc_posture.py` (`STALE_AFTER`, `stale` in `read_logins`); `scripts/oc_usage_wake.py` (`after_read`, `trigger`); the ledger\'s own 45 minutes: `STALE_AFTER` in `scripts/oc_usage_ledger.py`. The rule: job page §1.',
+              '- Code: `scripts/oc_posture.py` (`STALE_AFTER`, `stale` in `read_logins`); the ledger\'s own 45 minutes: `STALE_AFTER` in `scripts/oc_usage_ledger.py`. The rule: job page §1.',
             ],
           },
           {group: 'Who spent it, and which login', cat: 'al-ask'},
@@ -3286,7 +3286,7 @@ window.opcHelpContent = {
             ['`scripts/usage_db_quota.py`', '`pace_report`, `_segments`, `_burns`.'],
             ['`scripts/oc_allocator_agent.py`', '`status`, `beat`, `start`, `stop`.'],
             ['`scripts/oc_seat_posture.py`', '`posture_lines`, `next_open`, `read_bands`.'],
-            ['`scripts/oc_usage_ledger.py` · `scripts/oc_usage_opendesign.py` · `scripts/oc_usage_wake.py`', 'Go\'s and Command Code\'s estimates; Open Design\'s real meter; stale meters waking themselves.'],
+            ['`scripts/oc_usage_ledger.py` · `scripts/oc_usage_opendesign.py`', 'Go\'s and Command Code\'s estimates; Open Design\'s real meter.'],
           ]},
         ],
       },
@@ -6075,7 +6075,7 @@ window.opcHelpContent = {
           {note: '**What the installers need:** WSL with systemd, and your passwordless `sudo`. They call it themselves, so run them as yourself, never as root. The whole order for a new machine is the setup checklist [ap:MESGYS], rows 14, 14b and 14c.'},
           {note: '**Installing the daily archive is switching it on.** No form of that command only installs. Whenever the timer is off, `--status` prints `⚠️ the archive timer is disabled: oc.sh archive_schedule --install`. That line is a reading, not an instruction: {{ab-workflowy/ab-y-on|The switch, and whether it is on}}.'},
           {group: 'Where it is written', cat: 'ab-tell'},
-          {note: 'Each schedule is owned by its unit file: `scripts/systemd/` for the seven system timers, `usage_db timers --install` for the three user timers, `scripts/windows/` for the two Windows tasks. The archive\'s hour is also `SLOT_UTC` in `scripts/oc_archive_schedule.py`. Why system timers: `docs/backup.md`, *Schedules and alarms*. What starts after a restart: the startup page [ap:5BMTLI].'},
+          {note: 'Each schedule is owned by its unit file: `scripts/systemd/` for the seven system timers, `usage_db timers --install` for the three user timers, `scripts/windows/` for the two Windows tasks. The archive\'s hour is its timer\'s own `OnCalendar` line in `scripts/systemd/oc-archive-daily.timer`. Why system timers: `docs/backup.md`, *Schedules and alarms*. What starts after a restart: the startup page [ap:5BMTLI].'},
         ],
       },
       {
@@ -6103,7 +6103,7 @@ window.opcHelpContent = {
             columns: ['Group', 'What is copied', 'From', 'How often'],
             rows: [
               ['**A**', 'Logins, settings and small state. All of `~/.config`; `~/.claude.json`, `~/.claude` (without its transcripts), `~/.claude-third` and `~/.claude-work`; `~/.codex` and `~/.codex-2`; `~/.ssh`, `~/.databucket` and `~/.amr`; the companion\'s and the proxy\'s state folders under `~/.local/state`; `.bashrc`, `.profile`, `.bash_logout`, `.gitconfig`, `.tmux.conf`, `.bash_history` and `~/AGENTS.md`.', 'WSL', 'Every 15 minutes, whole'],
-              ['**B**', 'OpenCode\'s database, which holds every OpenCode conversation: `~/.local/share/opencode/opencode.db`.', 'WSL', 'Every 15 minutes'],
+              ['**B**', 'OpenCode\'s database, which holds every OpenCode conversation (under `~/.local/share/opencode/`).', 'WSL', 'Every 15 minutes'],
               ['**C**', 'Claude Code\'s transcripts, `~/.claude/projects`, and the Claude host\'s run folders.', 'WSL', 'Every 15 minutes: the files changed since the [[daily base]]'],
               ['**D**', 'History\'s database.', 'WSL', 'Every 15 minutes, when it changed'],
               ['**E**', 'The usage database: every model call and every meter reading.', 'WSL', 'Every 6 hours'],
@@ -6200,7 +6200,7 @@ window.opcHelpContent = {
               ]},
             ],
             fields: [
-              ['What this system saves anyway', 'Two ignored files, both in its own repository, every day, in group I: `packages/seatbases.json` and `packages/measure_cache.json`.'],
+              ['What this system saves anyway', 'The ignored repository-local file saved every day in group I: `packages/seatbases.json`.'],
               ['Where it is written', '`docs/backup.md`, *Git data (K)*. `config/backup.json`: `groups.K.allow_ignored` and `groups.I.repo_local`.'],
             ],
           },
@@ -6545,7 +6545,7 @@ window.opcHelpContent = {
               ['**A sentinel trips**', '**You:** a pop-up on top of everything, *SENTINEL TRIPWIRE · HALT*. **The Manager:** one message, straight to the [[primary]], never through the inbox\'s batch.', 'Recover and resume when it is reasonably safe, or keep everything frozen for you. {{ab-messages/ab-m-trip|A sentinel trips}}'],
               ['**The E: watcher cannot reach WSL**', '**You:** its own pop-up, which says that nothing was frozen.', 'Look. If WSL was simply down, no agent was running.'],
               ['**The daily archive holds or fails a program**', '**The Manager on duty:** one notice naming every such program, with its size and the cause. While the [[inbox agent]] covers, it goes to the inbox first.', 'Fix what stops the program from archiving. {{ab-messages/ab-m-archive|The archive\'s notice}}'],
-              ['**The backup goes stale, a source shrinks, a verify fails, or the Library set is missing**', '**You, and no agent.** `oc.sh backup status` turns red. After five unbroken minutes the App shows an amber 💾 box. Within the hour the Windows watchdog notifies.', 'Run `oc.sh backup status`, or ask a Manager to.'],
+              ['**The backup goes stale, a source shrinks, a verify fails, or the Library set is missing**', '**You, and no agent.** `oc.sh backup status` turns red. The App shows an amber 💾 box once that trouble, timed from its native onset timestamps, has held five unbroken minutes; a timestamp-less red problem, and a distinct status-read error, show at once. Within the hour the Windows watchdog notifies.', 'Run `oc.sh backup status`, or ask a Manager to.'],
               ['**WSL itself is down**', '**You:** the Windows watchdog\'s notification. It is the one check that works without WSL.', 'Start WSL.'],
               ['**History\'s 15-minute copy fails or goes stale**', '**You:** the same 💾 box in the App.', '`oc.sh history status` says why.'],
               ['**The delete guard refuses a command**', '**Only the agent that ran it:** the refusal is the command\'s answer.', 'Work around it, or wait for the reviewer. {{ab-guard/ab-g-reviewer|The reviewer}}'],
@@ -6606,17 +6606,17 @@ window.opcHelpContent = {
               ['If it cannot be delivered', '`oc.sh archive_schedule --pending` shows it at the next Manager\'s start.'],
               ['Check at any time', '`oc.sh archive_schedule --status`, or the `Archive:` line of `oc.sh managers`.'],
               ['While the timer is off', 'No run, so no notice. `--status` still lists the holds of the last scheduled run. Lines about a missing keep list, or a state note that would not parse, are the old cut\'s, and the cut no longer reads either. Do not repair them, and do not install the timer to clear them.'],
-              ['Where it is written', 'Your ruling [ap:G5MLJR]; MANAGING PROGRAMS FROM HERE [ap:8Z49BK], *Archiving a live program*. Code: `notice_text` and `deliver_notice` in `scripts/oc_archive_schedule.py`; `scripts/oc_archive_alerts.py` owns *large* (4 MiB) and *about a day*.'],
+              ['Where it is written', 'Your ruling [ap:G5MLJR]; MANAGING PROGRAMS FROM HERE [ap:8Z49BK], *Archiving a live program*. Code: the daily run and its Mail receipt in `scripts/oc_archive_daily.py`; the Workflowy size budget and its notice in `scripts/oc_wfsize.py`.'],
             ],
           },
           {group: 'Straight to you', cat: 'ab-tell'},
           {
             id: 'ab-m-box', cat: 'ab-tell', name: 'The amber 💾 box', tag: 'in the Manager App',
-            in: 'A compact expandable amber item in the desktop title bar (right of the pane toggles), or part of the one-line phone warning strip, when the backup or History\'s copy has needed attention for five minutes.',
-            lives: '*WSL backup needs attention*. Click the desktop item or tap the phone\'s **⚠️ N warnings ▾** strip for the original problem lines and the one command, `oc.sh backup status`, in a scrollable overlay over the panes. A single phone warning takes the same one line as several; tap again, tap outside or press Escape to close. It appears only after five unbroken minutes of trouble, and goes at the first good reading.',
+            in: 'A compact expandable amber item in the desktop title bar (right of the pane toggles), or part of the one-line phone warning strip, when the backup or History\'s copy is in trouble.',
+            lives: '*WSL backup needs attention*. Click the desktop item or tap the phone\'s **⚠️ N warnings ▾** strip for the original problem lines and the one command, `oc.sh backup status`, in a scrollable overlay over the panes. A single phone warning takes the same one line as several; tap again, tap outside or press Escape to close. Its five-minute display grace is stateless over the problem\'s native onset timestamps: it appears once that recorded trouble has held five unbroken minutes; a timestamp-less red problem, and a distinct status-read error, appear immediately, and the box goes at the first good reading.',
             back: '**Once a minute**, the Manager App looks. It never acts.',
             fields: [
-              ['Why five minutes', 'So that one slow or failed reading, during a restart for instance, shows nothing.'],
+              ['Why five minutes', 'A display grace over the recorded onset timestamps (a passed due ring\'s `passed_at`, the failed run, verify or Library receipt\'s `finished_at`, a strict alarm\'s `raised_at`, systemd\'s `ExecMainExitTimestamp` as `units[u].exited_at`, or History\'s recorded failure time or capture-staleness onset). A timestamp-less red problem shows at once; nothing is remembered in the browser across a reload.'],
               ['What it cannot show', 'WSL itself being down: then the App is down too. The Windows watchdog covers that.'],
               ['Where it is written', 'The App\'s README, *The backup box*; `docs/backup.md`, *Schedules and alarms*. Code: `GRACE_MS` and `POLL_MS` in `static/backup-warning.js`.'],
             ],
@@ -7076,7 +7076,7 @@ window.opcHelpContent = {
               ['Not a status command', '`oc.sh archive_schedule` with no flag runs this same preview. The read-only one is `oc.sh archive_schedule --status`.'],
               ['Is it working?', '`oc.sh archive_schedule --status`: the timer, the last run, and what is being held.'],
               ['Its records', 'One report a run, and a ledger of every cut, export and delete, in the companion\'s state folder: `archive/daily/` and `archive/cuts.jsonl`.'],
-              ['Where it is written', '[ap:8Z49BK], *Archiving a live program*; the Engine Room map [ap:K8FSEV], its 📦 ARCHIVING entry. Code: `scripts/oc_archive_daily.py`; the timer starts it through `run_archive` in `scripts/oc_archive_schedule.py`, which adds `--sweep-apply`.'],
+              ['Where it is written', '[ap:8Z49BK], *Archiving a live program*; the Engine Room map [ap:K8FSEV], its 📦 ARCHIVING entry. Code: `scripts/oc_archive_daily.py` (`run_daily`, `systemd_status`, `format_receipt_body`); its timer is `scripts/systemd/oc-archive-daily.{timer,service}`.'],
             ],
           },
           {
@@ -7110,7 +7110,7 @@ window.opcHelpContent = {
             fields: [
               ['Is it on?', '`oc.sh archive_schedule --status`, or the `Archive:` line of `oc.sh managers`.'],
               ['Old lines under the status', 'Its *held since* lines are kept from the last scheduled run, however long ago that was. Lines about a missing keep list, or a state note that would not parse, are the old cut\'s. The cut no longer reads either: do not repair them.'],
-              ['Where it is written', 'MasterSpec [ap:NMAS6N] §11; `docs/nexus-data.md` for the Git checkpoint. Code: `install` and `run_archive` in `scripts/oc_archive_schedule.py`; `status` in `scripts/oc_archive_alerts.py`.'],
+              ['Where it is written', 'MasterSpec [ap:NMAS6N] §11; `docs/nexus-data.md` for the Git checkpoint. Code: `scripts/oc_archive_daily.py` (`systemd_status`) and `scripts/systemd/oc-archive-daily.{timer,service}`.'],
             ],
           },
           {
@@ -7238,7 +7238,7 @@ window.opcHelpContent = {
             columns: ['The number or setting', 'Its owner'],
             rows: [
               ['Every schedule in WSL', 'The unit files: `scripts/systemd/` for the system timers; `scripts/oc_usage_db.py` writes the three usage timers.'],
-              ['The Workflowy archive\'s hour, 19:00 UTC', '`scripts/systemd/oc-archive-daily.timer`, kept in step with `SLOT_UTC` in `scripts/oc_archive_schedule.py`.'],
+              ['The Workflowy archive\'s hour, 19:00 UTC', '`scripts/systemd/oc-archive-daily.timer` (its `OnCalendar` line).'],
               ['The two Windows tasks: hourly at :07; at sign-in', '`scripts/windows/wsl_backup_watchdog.ps1` and `scripts/windows/oc_tripwire_watch.ps1`.'],
               ['What each backup group copies; the ladder; when `status` turns red; the shrink alarm\'s 30 %; the Library\'s rotation', '`config/backup.json`.'],
               ['The pause from 08:45 to 09:15', '`SYNCBACK_WINDOW` in `scripts/oc_backup.py`.'],
@@ -7251,8 +7251,8 @@ window.opcHelpContent = {
               ['The smallest cut worth making, 1 MiB', '`--min-mib` in `scripts/oc_archive_daily.py`.'],
               ['The two work days and their time zone; a release\'s two-day grace', '`window_work_days`, `day_zone` and `release_grace_days` in `config/session-history.json`.'],
               ['The names of the two marks, `#frozen` and `#pinned`', '`freeze_tag` and `pin_tag`, settings of the Workflowy daemon.'],
-              ['An archive notice for a held program: 4 MiB, held about a day', '`LARGE_BYTES` and `STANDING_SECONDS` in `scripts/oc_archive_alerts.py`.'],
-              ['The App box\'s five minutes; the watchdog\'s 45', '`GRACE_MS` in `static/backup-warning.js`; `scripts/windows/wsl_backup_watchdog.ps1`.'],
+              ['Daily archive reports kept: 30', '`DEFAULT_DAILY_REPORTS_KEEP` in `scripts/oc_archive_daily.py`.'],
+              ['The App box\'s five-minute display grace; the watchdog\'s 45', 'the stateless native onset timestamps and `GRACE_MS` in `static/backup-warning.js`; `scripts/windows/wsl_backup_watchdog.ps1`.'],
               ['The inbox\'s batch', 'The 📥 Inbox tab: {{ib-batch|The batch}}.'],
               ['The number of archive files, and what each read costs', 'The measurement [ap:X6ZCP8]; the to-do [ap:BBUMVS].'],
             ],
@@ -7265,7 +7265,7 @@ window.opcHelpContent = {
             ['`scripts/claude_headless/delete_guard.py` · `delete_guard_shell.py` · `delete_guard_review.py`', 'The delete guard: the rules, the shell reader, the reviewer. `plugins/delete-guard.ts` is its OpenCode side; `scripts/oc_delete_guard.py` is `oc.sh delete_guard`.'],
             ['`scripts/oc_history.py` · `config/session-history.json`', 'History: `capture` (the 15-minute copy), `sweep` (the daily run), `trim_plan`, `write_originals` and `prune` (trimming), `export_archive` (the monthly image).'],
             ['`scripts/oc_uncaptured.py` · `scripts/oc_usage_db.py`', 'What History lacks; the usage database, its timers and its own copy.'],
-            ['`scripts/oc_archive_daily.py` · `scripts/oc_archive_schedule.py` · `scripts/oc_archive_alerts.py`', 'The daily archive: `run_sweep`, `one_program`, `plan_holds`, `export_pending`; its timer, its slot and its notice; which holds are worth a message.'],
+            ['`scripts/oc_archive_daily.py`', 'The daily archive: `run_daily`, `format_receipt_body`, `systemd_status`, `write_daily_report` and `prune_daily_reports`; its timer (`scripts/systemd/oc-archive-daily.{timer,service}`) and its Mail receipt.'],
             ['`scripts/oc_archive_cut.py` · `scripts/oc_archive_sealed.py`', 'The cut: `ripeness`, `plan_cut`, `apply_cut`, `read_move_evidence`, `archive_target`. Sealed programs, whole: `archive_batch`, `self_seal`, `stage`, `commit_staged`.'],
             ['`scripts/oc_freeze.py` · `scripts/oc_freeze_sweep.py`', 'The frozen state: its commands, the work-day reader (`work_days`, `program_facts`), who is live and where they write (`live_sessions`, `live_sockets`, `socket_overlap`), the checked delete (`archive_delete`); the sweep\'s rules and gates (`close_evidence`, `matches`, `gate`).'],
             ['`scripts/oc_carry_forward.py` · `scripts/oc_records_check.py`', 'Old Manager Sessions; and every record of a program that does not parse.'],
@@ -7296,7 +7296,7 @@ window.opcHelpContent = {
       ]},
       {title: 'Agents and conversations', terms: [
         {term: 'Manager', text: 'The agent you talk to. One Manager conversation is one Manager Session, with its own session Dock.'},
-        {term: 'Session', also: ['cc-', 'ses_'], text: 'One agent conversation. Its id starts `cc-` when it runs on Claude Code (your Max logins) and `ses_` when it runs on OpenCode (every other model).'},
+        {term: 'Session', also: ['cc-', 'ses_'], text: 'One agent conversation. Its engine is the Room-recorded `engine` field: Claude Code (your Max logins) or OpenCode (every other model). Its id is given by the engine (`cc-…`, `agy-…` or `ses_…`), and the prefix does not decide the engine.'},
         {term: 'Top-level session', text: 'A session a script starts, with its own id, context and history. It can outlive whoever started it, and it sends no notice when it stops. A subagent is the opposite: it runs inside its parent\'s conversation.'},
         {term: 'Seat', text: 'Any top-level worker session a script starts for a job: a quick worker, a program worker, a helper. In the seat allocator, a seat is what fills a role: a model at a thinking level, written by its agent name (`sol61-xhigh`) or as `model@level` (`gpt-6.1-sol@xhigh`).'},
         {term: 'Lead seat', text: 'A program worker that may run helpers of its own.'},
@@ -7327,7 +7327,7 @@ window.opcHelpContent = {
         {term: 'ConductorState', text: 'A full program\'s state record, kept by its Conductor: what is in flight, the last decision, the next step.'},
         {term: '`quick_state`', also: ['quick_state'], text: 'A quick program\'s state record, in its root\'s note: running, done or halted; its workers; the newest Result; and, when halted, the one question for you.'},
         {term: 'Policy', also: ['StageConfiguration'], text: 'A program\'s settings, in its root\'s note. A quick program\'s holds its profile (`quick`), its job, route, Project Maps and worker agent; it has no cap on how many workers it may start in turn. Its formal name is StageConfiguration. The allocator reads a program\'s cast here, with its Brief, and never binds a seat the program rules out.'},
-        {term: '📇 Card', also: ['Card'], text: 'A program\'s summary for you, shown in the App: its Purpose, its Conductor\'s rough Progress, its Result, and what is Owed — typed items with owners, each written and closed, so only open items that carry Dan count in Needs you. Its Reports section and the 📑 icon in Running, Recently finished and Programs list up to ten newest reports with full wrapping names and creation times labelled ET (or unavailable): hover or tap, open a name in a new Tailscale tab, choose View for its record, or tap an identifier to copy it; a missing address stays visible.'},
+        {term: '📇 Card', also: ['Card'], text: 'A program\'s summary for you, shown in the App: its Purpose, its Conductor\'s rough Progress, its Result, and what is Owed — typed items with owners, each written and closed, so only open items that carry Dan count in Needs you. Its Reports section and the 📑 icon in Running, Recently finished and Programs list up to ten newest reports with full wrapping names and creation times labelled ET (or unavailable): hover or tap, open a name in a new browser tab, choose View for its record, or tap an identifier to copy it; a missing address stays visible.'},
         {term: 'SkyView', text: 'A program\'s page on what you want from it: what you are trying to get, how you will use the result, and at what scale.'},
         {term: 'Brief', also: ['Briefs', 'current Briefs'], text: 'A program\'s written assignment for its Conductor. Each Conductor\'s row in the registry lists the Briefs it works from; the current Briefs are the current Conductor\'s.'},
         {term: 'Continuation', also: ['leg', 'continuation leg'], text: 'A leg is one stretch of work on a job by one worker. When a quick program\'s worker stops with more to do, its Conductor starts a continuation leg on a new socket: the same worker if it has room, else a fresh one.'},
@@ -7391,7 +7391,7 @@ window.opcHelpContent = {
         {term: 'Programs\' share', also: ['programs\' burn'], text: 'Of all Claude API dollars in the last six hours, the part spent by programs. Claude\'s burn × that share is the programs\' burn. `claude_program_share_h6`, `programs_burn_h6`.'},
         {term: 'Peak hours', also: ['peak'], text: 'Hours a provider counts every call double: z.ai weekdays 06:00–10:00 UTC (GLM reads one band hotter); Go weekdays 01:00–04:00 and 06:00–10:00 UTC (on its estimated band; and the allocator names no DeepSeek seat then). `allocator_providers.peak_families()` (`config/allocator-providers.json`); `PEAK_CLOCKS` in `usage_db_prices.py`.'},
         {term: 'Stale meter', also: ['stale', 'stale meters'], text: 'A meter whose reading is over 15 minutes old, or not ok: flagged, and still banded, by the code; unknown, never room, to the allocator. `STALE_AFTER`, `stale`.'},
-        {term: 'Meter wake', text: 'A reader renewing a stale meter by itself: one tiny Grok call for Grok, a fresh billing read for Open Design, a call load for the Go and Command Code ledger. `after_read` and `trigger` in `oc_usage_wake.py`; by hand, `oc.sh usage --wake ‹provider›`.'},
+        {term: 'Meter wake', text: 'A reader renewing a stale meter by itself: one tiny Grok call for Grok, a fresh billing read for Open Design, a call load for the Go and Command Code ledger; by hand, `oc.sh usage --wake ‹provider›`.'},
         {term: 'Ledger estimate', text: 'For Go and Command Code, which have no meter: a window\'s percent worked out from our own calls at list prices, model by model against each model\'s allowance. Stored every 5 minutes and banded by the reading, labelled *estimated* (`_share_used` in `oc_usage_ledger.py`).'},
         {term: 'Role group', also: ['role groups', 'landed'], text: 'Who in a program spent it: conductor, authors, auditors, doing, other. A group is *landed* when its last call is over 15 minutes old. `role_group`, `GROUPS`, `LANDED_AFTER`.'},
         {term: 'Login proposal', also: ['proposal'], text: 'The reading\'s suggestion of which login should take new work: stay, or switch, at 95% or early to rescue room about to expire (a rescue prints as a switch). A sort with no memory: `propose_logins`.'},
