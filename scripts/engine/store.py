@@ -17,7 +17,7 @@ What a caller learns:
   ``warm`` stays single-module and ``desk`` combines only with ``state``). Argument validation precedes
   ``BEGIN IMMEDIATE``; writer-floor and static schema-membership checks run INSIDE the outermost ``BEGIN IMMEDIATE``
   (B2), rolling back with zero bytes written on refusal. Exact-table ownership applies to ``state``, ``warm``,
-  ``seats``, ``purge``, ``supervision``, and ``operations``; ``<module>_`` prefix ownership applies to ``engine``,
+  ``seats``, ``purge``, ``supervision``, and ``operations``; ``<module>_`` prefix ownership applies to ``engine``, ``optimizer``,
   ``desk``, ``alloc``, ``mark``, ``prog``, ``relay``. Reads stay open inside any write transaction. Outermost
   file-backed ``"state"`` commits touch 0-byte ``state.wake`` post-COMMIT (raising ``StateWakeSignalError`` on
   ``OSError`` while leaving the committed row intact).
@@ -49,6 +49,7 @@ MODULES: tuple[str, ...] = (
     "prog",
     "relay",
     "warm",
+    "optimizer",
     "purge",
     "supervision",
     "operations",
@@ -107,10 +108,10 @@ _EXACT_MODULE_TABLES: dict[str, frozenset[str]] = {
 #   id=engine-store@SCHEMA_CODE_VERSIONS,
 #   slice_labels=opc-engine,opc-data-map,
 #   kind=ast,
-#   comment=One static literal code-version table mapping every admitted engine_schema name to (version, 'kept' | 'retired') with 12 kept (engine:11, state:2, alloc:3 kept for 6c, desk:3, prog.records:3; no unbuilt feature schemas) + 23 retired (including desk.w4e_fixture and mark.w4e_fixture), no lazy import and no default 0; enforces StoreError (unlisted name) vs StaleBuildError (floor exceeded) at Store.open, inside Store.write's outermost BEGIN IMMEDIATE, and in Store.check_reader_floors.,
+#   comment=One static literal code-version table mapping every admitted engine_schema name to (version, 'kept' | 'retired') with 13 kept (engine:11, state:2, alloc:3 kept for 6c, desk:3, prog.records:3, optimizer:1; no unbuilt feature schemas) + 23 retired (including desk.w4e_fixture and mark.w4e_fixture), no lazy import and no default 0; enforces StoreError (unlisted name) vs StaleBuildError (floor exceeded) at Store.open, inside Store.write's outermost BEGIN IMMEDIATE, and in Store.check_reader_floors.,
 # ]
 SCHEMA_CODE_VERSIONS: dict[str, tuple[int, str]] = {
-    # Kept schemas at Unit 2 2c-hooks (12 literal entries; unbuilt feature schemas land with their owning units)
+    # Kept schemas at Unit 2 2f4-opt (13 literal entries; unbuilt feature schemas land with their owning units)
     "engine": (11, "kept"),
     "state": (2, "kept"),
     "seats.forks": (1, "kept"),
@@ -123,6 +124,7 @@ SCHEMA_CODE_VERSIONS: dict[str, tuple[int, str]] = {
     "prog.reports": (1, "kept"),
     "relay": (1, "kept"),
     "warm": (1, "kept"),
+    "optimizer": (1, "kept"),
     # Retired schemas admitted at pin versions until cutover step 7c (23 literal entries; includes w4e fixtures)
     "seats.tenures": (3, "retired"),
     "seats.duties": (1, "retired"),
@@ -463,7 +465,7 @@ def _is_unadmitted_git_checkout() -> bool:
 #   id=engine@Store,
 #   slice_labels=opc-engine,opc-data-map,opc-stores,
 #   kind=ast,
-#   comment=One SQLite store across 12 MODULES (engine, state, seats, desk, alloc, mark, prog, relay, warm, purge, supervision, operations) with exact-table authorization for state, warm, seats, purge, supervision, and operations and prefix authorization for the rest, single-module or static 16-tuple ALLOWED_MODULE_COMPOSITIONS writes (warm single-module, desk 2-tuple-only), one-time C7 stage 7c cutover_write() entry, live-store open refusals before mkdir/connect/schema, static literal SCHEMA_CODE_VERSIONS (engine:11, state:2, alloc:3 + 23 retired), ENGINE_SCHEMA step 11 (floors 11/10 fencing engine<=10 writers), simplified post-COMMIT state.wake doorbell raising StateWakeSignalError on OSError, and engine-plus-wanted writer-floor checks inside outermost BEGIN IMMEDIATE.,
+#   comment=One SQLite store across 13 MODULES (engine, state, seats, desk, alloc, mark, prog, relay, warm, optimizer, purge, supervision, operations) with exact-table authorization for state, warm, seats, purge, supervision, and operations and prefix authorization for the rest, single-module or static 16-tuple ALLOWED_MODULE_COMPOSITIONS writes (warm and optimizer single-module, desk 2-tuple-only), one-time C7 stage 7c cutover_write() entry, live-store open refusals before mkdir/connect/schema, static literal SCHEMA_CODE_VERSIONS (13 kept: engine:11, state:2, alloc:3, optimizer:1 + 23 retired), ENGINE_SCHEMA step 11 (floors 11/10 fencing engine<=10 writers), simplified post-COMMIT state.wake doorbell raising StateWakeSignalError on OSError, and engine-plus-wanted writer-floor checks inside outermost BEGIN IMMEDIATE.,
 # ]
 class Store:
     """One engine store: one SQLite connection enforcing I-1's module/pair authority, static literal schema floors,

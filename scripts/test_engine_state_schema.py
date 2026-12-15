@@ -408,7 +408,7 @@ def test_only_state_writes_the_three_tables():
         other_modules = [m for m in MODULES if m != "state"]
         assert other_modules == [
             "engine", "seats", "desk", "alloc", "mark", "prog", "relay", "warm",
-            "purge", "supervision", "operations",
+            "optimizer", "purge", "supervision", "operations",
         ]
         refused_writes = (
             "INSERT INTO programs(id) VALUES ('[ap:P99999]')",
@@ -730,16 +730,18 @@ def test_field_rows_name_each_column_once():
     with DEFAULT_OWNERSHIP_CONFIG.open("rb") as fh:
         data = tomllib.load(fh)
 
-    # P1's 9 non_session_actors stay intact and load_non_session_actors() still parses cleanly;
-    # Units 4/8/9 own "close" entries per packet-d33 §12.6:271, so none carry "close" at B3.
+    # P1's actors stay intact; F4 adds the optimizer job with its declared close act.
     raw_actors = data.get("non_session_actors")
-    assert isinstance(raw_actors, list) and len(raw_actors) == 9
+    assert isinstance(raw_actors, list) and len(raw_actors) == 10
     loaded_actors = load_non_session_actors(DEFAULT_OWNERSHIP_CONFIG)
-    assert len(loaded_actors) == 9
-    assert {u for u, row in loaded_actors.items() if "close" in row["acts"]} == {"oc-engine-daily.service", "oc-mem-claims.service"}
+    assert len(loaded_actors) == 10
+    assert {u for u, row in loaded_actors.items() if "close" in row["acts"]} == {
+        "oc-engine-daily.service", "oc-mem-claims.service", "oc-optimizer.service",
+    }
 
     fields = data.get("fields")
     assert isinstance(fields, list), "config/field_ownership.toml must define [[fields]] rows"
+    fields = [row for row in fields if row["block"].startswith("engine.state.")]
     assert len(fields) == 102
 
     required_keys = ("block", "field", "plane", "table", "column", "owner_script", "moment")

@@ -65,7 +65,7 @@ def test_write_takes_one_module():
 
     assert MODULES == (
         "engine", "state", "seats", "desk", "alloc", "mark", "prog", "relay", "warm",
-        "purge", "supervision", "operations",
+        "optimizer", "purge", "supervision", "operations",
     )
     assert ALLOWED_MODULE_PAIRS == frozenset({
         ("alloc", "state"),
@@ -443,7 +443,7 @@ def test_retired_names_admitted_until_cutover(tmp_path):
 
 def test_cutover_7a_runs_each_kept_schema(tmp_path):
     """P1 pending check activated in 2h: cutover.apply_7a runs every kept schema built on this branch
-    (11 kept schemas incl. state v1 and warm v1, plus engine v10) idempotently with zero baton tables.
+    (12 kept schemas including optimizer v1, plus engine v11) idempotently with zero baton tables.
     Unbuilt locked schemas (login, neon_gate, proxy, supervision, operations, F2 GC) register in their merges."""
     from engine.state import cutover
 
@@ -453,7 +453,7 @@ def test_cutover_7a_runs_each_kept_schema(tmp_path):
 
     expected_kept = {k: v for k, (v, status) in SCHEMA_CODE_VERSIONS.items() if status == "kept"}
     assert set(first["kept_schemas"]) == set(expected_kept) - {"engine"}
-    assert len(first["kept_schemas"]) == 11
+    assert len(first["kept_schemas"]) == 12
     assert first["engine_version"] == expected_kept["engine"] == 11
     assert first["engine_floors"] == [11, 10]
     for name in first["kept_schemas"]:
@@ -487,6 +487,7 @@ def test_kept_schema_steps_name_no_baton_table():
         "prog.cards": ("engine.prog.cards", "CARDS_SCHEMA"),
         "prog.reports": ("engine.prog.reports", "REPORTS_SCHEMA"),
         "relay": ("engine.relay.schema", "RELAY_SCHEMA"),
+        "optimizer": ("engine.optimizer.schema", "OPTIMIZER_SCHEMA"),
     }
     kept_declared = {k for k, (_, status) in SCHEMA_CODE_VERSIONS.items() if status == "kept"}
     assert set(kept_on_branch) | {"warm"} == kept_declared

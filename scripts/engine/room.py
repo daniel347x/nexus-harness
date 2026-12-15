@@ -1501,6 +1501,113 @@ class Room:
         return self._answer(items=items)
 
     # @beacon[
+    #   id=engine-room@Room.optimizer_passes,
+    #   slice_labels=opc-room-api,opc-data-map,
+    #   kind=ast,
+    #   comment=Read optimizer declarations by program and optional kind through the two optimizer-prefixed indexes, newest id first with immutable id keyset paging and a 500-row maximum; absent schema answers unknown_coverage without a presence probe or cache.,
+    # ]
+    @_query
+    def optimizer_passes(
+        self, program: str, *, kind: str | None = None, limit: int = 200,
+        cursor: str | None = None, tx: Any = None,
+    ) -> dict[str, Any]:
+        """Page declarations through optimizer-owned indexes without interpreting timestamps."""
+        pid = _ap_handle(program)
+        limit = _limit(limit)
+        if limit > 500:
+            raise ValueError("limit must be at most 500")
+        if kind is not None and kind not in ("done", "skip", "skip_clear", "release"):
+            raise ValueError("kind must be done, skip, skip_clear or release")
+        before_id = self._id_cursor("optimizer_passes", cursor)
+        clauses = ["program = ?"]
+        args: list[Any] = [pid]
+        index = "optimizer_passes_program_id"
+        if kind is not None:
+            clauses.append("kind = ?")
+            args.append(kind)
+            index = "optimizer_passes_program_kind_id"
+        if before_id is not None:
+            clauses.append("id < ?")
+            args.append(before_id)
+        rows = self._sql_read(
+            f"SELECT * FROM optimizer_passes INDEXED BY {index} "
+            f"WHERE {' AND '.join(clauses)} ORDER BY id DESC LIMIT ?",
+            (*args, limit + 1), tx=tx,
+        )
+        more = len(rows) > limit
+        items = [dict(row) for row in rows[:limit]]
+        next_cursor = _cursor("optimizer_passes", items[-1]["id"]) if more else None
+        return self._answer(items=items, more=more, cursor=next_cursor)
+
+    # @beacon[
+    #   id=engine-room@Room.optimizer_program_summary,
+    #   slice_labels=opc-room-api,opc-data-map,
+    #   kind=ast,
+    #   comment=Read latest done and skip/skip_clear declarations through bounded per-kind probes of optimizer-owned indexes and at most 50 recent releases in one snapshot; optional open-pass release membership is queried directly and independently of that display limit, with no inferred due state, table probe or cache.,
+    # ]
+    @_query
+    def optimizer_program_summary(
+        self, program: str, *, open_pass_sessions: Iterable[str] | None = None,
+        tx: Any = None,
+    ) -> dict[str, Any]:
+        """Read optimizer-owned indexes for declarations and exact supplied-pass release membership."""
+        pid = _ap_handle(program)
+        open_ids = None
+        if open_pass_sessions is not None:
+            if isinstance(open_pass_sessions, (str, bytes)):
+                raise ValueError("open_pass_sessions must be an iterable of non-empty strings")
+            try:
+                open_ids = list(open_pass_sessions)
+            except TypeError:
+                raise ValueError("open_pass_sessions must be an iterable of non-empty strings") from None
+            for sid in open_ids:
+                _non_empty_str(sid, "open_pass_sessions item")
+
+        def run(reader: Any) -> dict[str, Any]:
+            done = self._sql_read(
+                "SELECT * FROM optimizer_passes INDEXED BY optimizer_passes_program_kind_id "
+                "WHERE program = ? AND kind = 'done' ORDER BY id DESC LIMIT 1",
+                (pid,), tx=reader,
+            )
+            skips = []
+            for kind in ("skip", "skip_clear"):
+                skips.extend(self._sql_read(
+                    "SELECT * FROM optimizer_passes INDEXED BY optimizer_passes_program_kind_id "
+                    "WHERE program = ? AND kind = ? ORDER BY id DESC LIMIT 1",
+                    (pid, kind), tx=reader,
+                ))
+            last_skip = max(skips, key=lambda row: row["id"]) if skips else None
+            releases = self._sql_read(
+                "SELECT * FROM optimizer_passes INDEXED BY optimizer_passes_program_kind_id "
+                "WHERE program = ? AND kind = 'release' ORDER BY id DESC LIMIT 50",
+                (pid,), tx=reader,
+            )
+            released_open_sessions = None
+            if open_ids is not None:
+                released = set()
+                if open_ids:
+                    marks = ", ".join("?" for _ in open_ids)
+                    rows = self._sql_read(
+                        "SELECT session FROM optimizer_passes INDEXED BY optimizer_passes_program_kind_id "
+                        f"WHERE program = ? AND kind = 'release' AND session IN ({marks})",
+                        (pid, *open_ids), tx=reader,
+                    )
+                    released = {row["session"] for row in rows}
+                released_open_sessions = [sid for sid in open_ids if sid in released]
+            return self._answer(data={
+                "program": pid,
+                "last_done": dict(done[0]) if done else None,
+                "last_skip": dict(last_skip) if last_skip is not None else None,
+                "recent_releases": [dict(row) for row in releases],
+                "released_open_sessions": released_open_sessions,
+            })
+
+        if tx is not None:
+            return run(tx)
+        with self.store.read_snapshot() as snap:
+            return run(snap)
+
+    # @beacon[
     #   id=engine-room@Room.open_sessions,
     #   slice_labels=opc-room-api,opc-data-map,
     #   kind=ast,

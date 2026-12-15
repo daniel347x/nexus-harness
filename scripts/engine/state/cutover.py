@@ -21,6 +21,7 @@ import oc_baton_publish
 from ..alloc import schema as alloc_schema
 from ..desk import schema as desk_schema
 from ..mark import schema as mark_schema
+from ..optimizer import schema as optimizer_schema
 from ..prog import cards as prog_cards, reports as prog_reports, schema as prog_schema
 from ..prog.boom import Boom
 from ..relay import schema as relay_schema
@@ -31,7 +32,7 @@ from . import cohort, schema as state_schema
 from .cohort import CutoverRefused
 from .process import BOOT_ID_PATH, _read_boot_id
 
-# All 11 kept schemas built on base 3e751bd42 in SCHEMA_CODE_VERSIONS order (excluding 'engine',
+# All 12 kept schemas built through Unit 2 2f4-opt in SCHEMA_CODE_VERSIONS order (excluding 'engine',
 # which Store.open applies). Later locked schemas register here in the merge that lands their DDL.
 KEPT_SCHEMA_ENSURERS: tuple[tuple[str, Callable[[Store], Any]], ...] = (
     ("state", state_schema.ensure),
@@ -45,6 +46,7 @@ KEPT_SCHEMA_ENSURERS: tuple[tuple[str, Callable[[Store], Any]], ...] = (
     ("prog.reports", prog_reports.ensure),
     ("relay", relay_schema.ensure),
     ("warm", warm_schema.ensure),
+    ("optimizer", optimizer_schema.ensure),
 )
 
 BATON_TABLES: tuple[str, ...] = (
