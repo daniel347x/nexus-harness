@@ -147,7 +147,7 @@ class SystemdOps:
 
     def restart_phone_links(self) -> tuple[bool, str]:
         done = subprocess.run(
-            ["systemctl", "--user", "restart", self.phone_links_unit],
+            ["sudo", "-n", "systemctl", "restart", self.phone_links_unit],
             capture_output=True, text=True,
         )
         if done.returncode == 0:

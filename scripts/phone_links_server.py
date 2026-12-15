@@ -9,9 +9,10 @@ folder in nexus-data named by the report's own Anchor Point, wherever its progra
 address(ident) is the one place a report's address is composed: the origin of config/pane-remote.json (its live
 copy in ~/.config/opencode-companion/ when there is one) and this server's port.
 
-Run by the user unit oc-phone-links (`python3 -I`, which leaves this file's folder off the import path: the script
-puts scripts/ first itself). That unit's tracked template is scripts/systemd/oc-phone-links.service, launched through
-scripts/source_entry.sh; `--install-unit` writes it for this user.
+Run by the system continuous_service unit oc-phone-links.service (`python3 -I`, which leaves this file's folder off
+the import path: the script puts scripts/ first itself). That unit's tracked template is
+scripts/systemd/oc-phone-links.service, launched through scripts/source_entry.sh; `--install-unit` installs it into
+/etc/systemd/system through sudo -n systemctl.
 """
 from __future__ import annotations
 
@@ -22,7 +23,9 @@ import json
 import os
 from pathlib import Path
 import re
+import subprocess
 import sys
+from typing import Any
 import urllib.parse
 
 HERE = Path(__file__).resolve().parent
@@ -38,6 +41,7 @@ REMOTE_CONFIG = HERE.parent / "config" / "pane-remote.json"
 LIVE_REMOTE_CONFIG = Path.home() / ".config" / "opencode-companion" / "pane-remote.json"
 REPORT_PATH = re.compile(r"^/r/([^/]+)(/.*)?$")
 UNIT = "oc-phone-links.service"
+UNIT_DIR = Path("/etc/systemd/system")
 TEMPLATE = HERE / "systemd" / UNIT
 
 
@@ -143,37 +147,76 @@ def serve(root: str = ROOT, port: int = PORT) -> None:
     server.serve_forever()
 
 
-def render_unit(origin: str | Path = __file__) -> str:
-    """The tracked user unit with its one placeholder filled: the canonical checkout, so every service start re-enters
-    source_entry.sh and binds published origin/main rather than this file's folder in a snapshot."""
-    return TEMPLATE.read_text(encoding="utf-8").replace("@REPO@", str(stable_entry("", origin=origin)))
+def render_unit(origin: str | Path = __file__, *, user: str | None = None, home: str | None = None) -> str:
+    """The tracked system unit with canonical placeholders filled (@REPO@, @OC_SH@, @USER@, @HOME@), so every start
+    re-enters source_entry.sh and binds published origin/main rather than this file's folder in a snapshot."""
+    import pwd
+
+    entry = pwd.getpwuid(os.getuid())
+    eff_user = user or entry.pw_name
+    eff_home = home or entry.pw_dir
+    return (
+        TEMPLATE.read_text(encoding="utf-8")
+        .replace("@REPO@", str(stable_entry("", origin=origin)))
+        .replace("@OC_SH@", str(stable_entry("scripts/oc.sh", origin=origin)))
+        .replace("@USER@", eff_user)
+        .replace("@HOME@", eff_home)
+    )
 
 
-def install_unit(unit_dir: Path | None = None, origin: str | Path = __file__) -> Path:
-    """Write ~/.config/systemd/user/oc-phone-links.service from the tracked template, changed only when its bytes
-    changed; reloading and restarting the unit stay the operator's next step, never this install's."""
-    target = (Path(unit_dir) if unit_dir is not None else Path.home() / ".config" / "systemd" / "user") / UNIT
-    target.parent.mkdir(parents=True, exist_ok=True)
-    text = render_unit(origin)
-    current = target.read_text(encoding="utf-8") if target.is_file() else None
-    if current != text:
-        target.write_text(text, encoding="utf-8")
-        print(f"installed {target}")
-    else:
-        print(f"unchanged {target}")
-    print("Next: systemctl --user daemon-reload && systemctl --user restart oc-phone-links "
-          "(then /proc/‹MainPID›/cmdline names the bound snapshot's phone_links_server.py)")
-    return target
+def install_commands(unit_dir: Path = UNIT_DIR) -> list[list[str]]:
+    """Commands `install_unit` runs through sudo -n: write unit, chmod 0644, daemon-reload, enable --now."""
+    target = Path(unit_dir) / UNIT
+    return [
+        ["sudo", "-n", "tee", str(target)],
+        ["sudo", "-n", "chmod", "0644", str(target)],
+        ["sudo", "-n", "systemctl", "daemon-reload"],
+        ["sudo", "-n", "systemctl", "enable", "--now", UNIT],
+    ]
+
+
+def install_unit(
+    unit_dir: Path | None = None,
+    origin: str | Path = __file__,
+    *,
+    dry_run: bool = False,
+    run: Any = None,
+    user: str | None = None,
+    home: str | None = None,
+) -> int:
+    """Install /etc/systemd/system/oc-phone-links.service via sudo -n systemctl (same pattern as oc_optimizer.install)."""
+    eff_dir = Path(unit_dir) if unit_dir is not None else UNIT_DIR
+    text = render_unit(origin, user=user, home=home)
+    commands = install_commands(eff_dir)
+    if dry_run:
+        print(f"# {eff_dir / UNIT}\n{text}")
+        print("would run:\n" + "\n".join("  " + " ".join(c) for c in commands))
+        return 0
+    runner = run or subprocess.run
+    for command in commands:
+        is_tee = len(command) >= 3 and command[2] == "tee"
+        done = runner(command, input=text if is_tee else None, capture_output=True, text=True)
+        if done.returncode != 0:
+            print(
+                f"❌ {' '.join(command)} failed (exit {done.returncode}): "
+                f"{' '.join((done.stderr or done.stdout or '').split())[:300]}"
+            )
+            return 1
+    print(f"✅ {UNIT} installed and enabled ({eff_dir / UNIT})")
+    return 0
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Serve the phone links, or install the user unit that does.")
-    parser.add_argument("--install-unit", action="store_true",
-                        help="write ~/.config/systemd/user/oc-phone-links.service (reload and restart are yours)")
+    parser = argparse.ArgumentParser(description="Serve the phone links, or install the system unit that does.")
+    parser.add_argument(
+        "--install-unit",
+        action="store_true",
+        help="install /etc/systemd/system/oc-phone-links.service through sudo -n systemctl",
+    )
+    parser.add_argument("--dry-run", action="store_true", help="with --install-unit, print the unit and commands only")
     args = parser.parse_args(argv)
     if args.install_unit:
-        install_unit()
-        return 0
+        return install_unit(dry_run=args.dry_run)
     serve()
     return 0
 

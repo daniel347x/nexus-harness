@@ -3,11 +3,17 @@ Description=Phone links: static files for Dan's phone (127.0.0.1:8505, behind Ta
 After=network.target
 
 [Service]
-# The entry seam selects published origin/main once and runs the bound snapshot's server with python -I, so a merge in
-# the checkout reaches the phone's pages at the next service restart and never mid-run.
+# System continuous_service (F4 §3.14.8): the entry seam selects published origin/main once and runs the bound
+# snapshot's server with python -I, so a merge in the checkout reaches the phone's pages at the next service
+# restart and never mid-run.
+# Tolerated: a silent HTTP wedge without process exit is not detected by systemd; accepted as continuous_service under F4 §3.14.8 item 2 and Dan 12-15 ~03:50 EST [ap:HAOAN5].
+User=@USER@
+Group=@USER@
+Environment=HOME=@HOME@
 ExecStart=/bin/bash "@REPO@/scripts/source_entry.sh" --python-isolated scripts/phone_links_server.py
+ExecStopPost=/bin/bash "@OC_SH@" engine stopped
 Restart=always
 RestartSec=5
 
 [Install]
-WantedBy=default.target
+WantedBy=multi-user.target
