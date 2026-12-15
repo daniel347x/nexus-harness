@@ -460,18 +460,6 @@ def _add_missing_look_columns(store):
             tx.execute(f"ALTER TABLE alloc_look_state ADD COLUMN {name} {ddl}")
 
 
-def _ensure_message_parent(store):
-    """Create the mailbox schema the actuation ledger's ``message_id`` foreign key references.
-
-    The alloc schema declares ``message_id REFERENCES msg_messages(id)``, and SQLite refuses an insert into a child
-    whose parent table is absent even when the foreign-key value is NULL, so the outbox must exist before the first
-    actuation row. ``Mail.ensure`` owns those tables and is idempotent; it writes no allocator table.
-    """
-    from ..msg import Mail
-
-    Mail.ensure(store)
-
-
 def _seed_fresh_look(store):
     """Stamp a brand-new database: one global look row with ``imported_w6_at`` set, and no row on an old W1-F2 store.
 
@@ -493,12 +481,11 @@ def _seed_fresh_look(store):
 #   id=engine-alloc@ensure,
 #   slice_labels=opc-allocator,opc-engine,
 #   kind=ast,
-#   comment=Writer-only initialization of the allocator's SQLite authority: turn on foreign keys, apply the two W1-F2 steps and the 15 W6 tables with their partial indexes, add the 15 alloc_look_state columns only when PRAGMA table_info proves them absent, ensure the msg_messages parent the actuation foreign key references, and stamp imported_w6_at only on a database that holds no W1-F2 row; readers never call it.,
+#   comment=Writer-only initialization of the allocator's SQLite authority: turn on foreign keys, apply the two W1-F2 steps and the 15 W6 tables with their partial indexes, add the 15 alloc_look_state columns only when PRAGMA table_info proves them absent, and stamp imported_w6_at only on a database that holds no W1-F2 row; readers never call it.,
 # ]
 def ensure(store):
     """Bring an ``alloc`` store to the full 17-table generation; idempotent and writer-only."""
     store.enable_foreign_keys()
     store.schema(SCHEMA_NAME, SCHEMA)
     _add_missing_look_columns(store)
-    _ensure_message_parent(store)
     _seed_fresh_look(store)

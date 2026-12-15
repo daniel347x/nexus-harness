@@ -28,6 +28,8 @@ from .schema import (ALLOC_CORE_TABLES, ALLOC_TABLES, JSON_COLUMNS, KEY_COLUMNS,
 UNSET = object()
 STATES = frozenset(("active", "paused", "stopped", "halted"))
 SOURCES = frozenset(("allocator_loop", "allocator_seat", "manager", "dan", "seed"))
+QUEUE_CLASSES = frozenset({"critical", "important", "background"})
+QUEUE_CARES = frozenset({"strict", "careful", "flexible", "open"})
 FAMILIES = frozenset(("claude", "chatgpt", "grok", "kimi", "glm", "go", "ollama", "cmdcode",
                       "opendesign", "neon", "openrouter"))
 JSON_FIELDS = frozenset(("closed_families", "role_seats", "extra_seats", "hard_accounts",
@@ -267,6 +269,41 @@ def _table_content(table, row, fields):
     return data
 
 
+def _validate_queue_fields(data: dict, *, require_declared: bool) -> None:
+    """Enforce declared class and care on alloc_queue writes with no silent defaults and no 'ordinary'."""
+    if "class" not in data:
+        if require_declared:
+            raise ValueError("alloc_queue.class is not recorded: supply critical, important, or background")
+    else:
+        raw_class = data["class"]
+        if raw_class is None or (isinstance(raw_class, str) and not raw_class.strip()):
+            if require_declared:
+                raise ValueError("alloc_queue.class is not recorded: supply critical, important, or background")
+            raise ValueError("alloc_queue.class: use critical, important, or background; 'ordinary' is refused")
+        if not isinstance(raw_class, str):
+            raise ValueError("alloc_queue.class: use critical, important, or background; 'ordinary' is refused")
+        klass = raw_class.strip().lower()
+        if klass not in QUEUE_CLASSES:
+            raise ValueError("alloc_queue.class: use critical, important, or background; 'ordinary' is refused")
+        data["class"] = klass
+
+    if "care" not in data:
+        if require_declared:
+            raise ValueError("alloc_queue.care is not recorded: supply strict, careful, flexible, or open")
+    else:
+        raw_care = data["care"]
+        if raw_care is None or (isinstance(raw_care, str) and not raw_care.strip()):
+            if require_declared:
+                raise ValueError("alloc_queue.care is not recorded: supply strict, careful, flexible, or open")
+            raise ValueError("alloc_queue.care: use strict, careful, flexible, or open")
+        if not isinstance(raw_care, str):
+            raise ValueError("alloc_queue.care: use strict, careful, flexible, or open")
+        care = raw_care.strip().lower()
+        if care not in QUEUE_CARES:
+            raise ValueError("alloc_queue.care: use strict, careful, flexible, or open")
+        data["care"] = care
+
+
 def _encode_row(table, data):
     json_columns = JSON_COLUMNS.get(table, ())
     row = {}
@@ -415,7 +452,7 @@ def _artifact_root() -> Path:
 #   id=engine-alloc@Allocator,
 #   slice_labels=opc-allocator,opc-mail,opc-engine,
 #   kind=ast,
-#   comment=Own allocator policy, look, queue, hold, spike, ladder, directive, actuation, price, artifact and notice writes with codecs, version CAS and event receipts, plus the Allocator-owned policy and message outbox in one literal ("alloc", "msg") transaction. The writer-only ensure_schema initializes the 17-table generation; File and memory factories keep engine storage opening inside this package, separate from callers' operational SQLite journals. Readers never initialize schema or scrape legacy records.,
+#   comment=Own allocator policy, look, queue, hold, spike, ladder, directive, actuation, price, artifact and notice writes with codecs and version CAS, enforcing declared queue class and care (refusing missing values and 'ordinary') with no retired engine_events writes on kept queue/hold/spike/ladder mutators. The writer-only ensure_schema initializes the 17-table generation; File and memory factories keep engine storage opening inside this package, separate from callers' operational SQLite journals. Readers never initialize schema or scrape legacy records.,
 # ]
 class Allocator:
     """The sole writer of allocator policy and observed look closures."""
@@ -1557,6 +1594,7 @@ class Allocator:
         _require_admitted(self.store)
         at = _at(fields.get("now", now))
         data = _table_content("alloc_queue", row, fields)
+        _validate_queue_fields(data, require_declared=True)
         data.setdefault("updated_at", at)
         data.setdefault("updated_by", updated_by)
         data.setdefault("version", 1)
@@ -1565,8 +1603,6 @@ class Allocator:
             self._check_conductor_programs(tx, [data.get("program"), data.get("queue_key")],
                                            caller_conductor_session)
             _insert_row(tx, "alloc_queue", data)
-            tx.event("alloc.queue_changed", at=at, program=data.get("program"), subject=data["queue_key"],
-                     module="alloc", state="created")
         return data
 
     def set_queue_entry(self, *, queue_key, row=None, expected_version=UNSET, now=None,
@@ -1575,6 +1611,7 @@ class Allocator:
         _require_admitted(self.store)
         at = _at(fields.get("now", now))
         data = _table_content("alloc_queue", row, fields)
+        _validate_queue_fields(data, require_declared=False)
         data.pop("version", None)
         key = queue_key or data.pop("queue_key", None)
         if not key:
@@ -1588,7 +1625,6 @@ class Allocator:
                     tx, [existing["program"] if existing else None, data.get("program"), key],
                     caller_conductor_session)
             _update_row(tx, "alloc_queue", {"queue_key": key}, data, expected_version)
-            tx.event("alloc.queue_changed", at=at, subject=key, module="alloc", state="updated")
         return data
 
     def remove_queue_entry(self, *, queue_key, expected_version=UNSET, now=None,
@@ -1609,7 +1645,6 @@ class Allocator:
             removed = tx.execute(sql, tuple(args)).rowcount
             if removed != 1:
                 raise ConflictError("alloc_queue: stale version or missing row")
-            tx.event("alloc.queue_changed", at=at, subject=queue_key, module="alloc", state="removed")
         return removed
 
     def create_hold(self, *, row=None, now=None, updated_by: str = "allocator",
@@ -1635,8 +1670,6 @@ class Allocator:
                 for blocker in fields["blockers"] or ():
                     _insert_row(tx, "alloc_hold_blockers",
                                 {"hold_id": data["hold_id"], "blocker_program": canonical_program(blocker)})
-            tx.event("alloc.hold_changed", at=at, program=data.get("program"), subject=data["hold_id"],
-                     module="alloc", state="active")
         return data
 
     def set_hold(self, *, hold_id, row=None, expected_version=UNSET, now=None,
@@ -1658,7 +1691,6 @@ class Allocator:
                     tx, [hrow["program"] if hrow else None, data.get("program"),
                          hrow["queue_key"] if hrow else None], caller_conductor_session)
             _update_row(tx, "alloc_holds", {"hold_id": key}, data, expected_version)
-            tx.event("alloc.hold_changed", at=at, subject=key, module="alloc", state=data.get("state", "active"))
         return data
 
     def lift_hold(self, *, hold_id, reason: str = "", now=None, updated_by: str = "manager",
@@ -1682,8 +1714,6 @@ class Allocator:
             tx.execute("UPDATE alloc_holds SET state='lifted', released_at=?, released_by=?, reason_text=?, "
                        "version=version+1, updated_at=?, updated_by=? WHERE hold_id=?",
                        (at, updated_by, reason or row["reason_text"], at, updated_by, hold_id))
-            tx.event("alloc.hold_changed", at=at, program=row["program"], subject=hold_id, module="alloc",
-                     state="lifted")
             return _row_dict(tx.execute("SELECT * FROM alloc_holds WHERE hold_id=?", (hold_id,)).fetchone())
 
     def create_spike(self, *, row=None, now=None, updated_by: str = "allocator", programs=(), families=(),
@@ -1704,7 +1734,6 @@ class Allocator:
                             {"spike_id": spike_id, "program": canonical_program(program)})
             for family in families or ():
                 _insert_row(tx, "alloc_spike_families", {"spike_id": spike_id, "family": family})
-            tx.event("alloc.spike_changed", at=at, subject=spike_id, module="alloc", state="created")
         return data
 
     def set_spike(self, *, spike_id=None, row=None, expected_version=UNSET, now=None,
@@ -1724,7 +1753,6 @@ class Allocator:
                     "SELECT program FROM alloc_spike_programs WHERE spike_id=?", (key,)).fetchall()]
                 self._check_conductor_programs(tx, covered, caller_conductor_session)
             _update_row(tx, "alloc_spikes", {"spike_id": key}, data, expected_version)
-            tx.event("alloc.spike_changed", at=at, subject=key, module="alloc", state=data.get("state", "pending"))
         return data
 
     def mark_spike_started(self, *, spike_id, first_spend_at=UNSET, expected_version=UNSET,
@@ -1763,7 +1791,6 @@ class Allocator:
             for rung in rungs or ():
                 _insert_row(tx, "alloc_ladder_rungs", rung.to_row() if isinstance(rung, LadderRung) else dict(rung))
             tx.execute("UPDATE alloc_look_state SET ladders_revision=ladders_revision+1 WHERE scope='*'")
-            tx.event("alloc.ladder_changed", at=at, subject=data["ladder_id"], module="alloc", state="created")
         return data
 
     def set_ladder(self, *, ladder_id, row=None, expected_version=UNSET, now=None,
@@ -1789,7 +1816,6 @@ class Allocator:
                         caller_conductor_session)
             _update_row(tx, "alloc_ladders", {"ladder_id": key}, data, expected_version)
             tx.execute("UPDATE alloc_look_state SET ladders_revision=ladders_revision+1 WHERE scope='*'")
-            tx.event("alloc.ladder_changed", at=at, subject=key, module="alloc", state="updated")
         return data
 
     def set_ladder_rungs(self, *, ladder_id, rungs, expected_version=UNSET, now=None,
@@ -1812,7 +1838,6 @@ class Allocator:
             tx.execute("UPDATE alloc_ladders SET version=version+1, updated_at=?, updated_by=? "
                        "WHERE ladder_id=?", (at, updated_by, ladder_id))
             tx.execute("UPDATE alloc_look_state SET ladders_revision=ladders_revision+1 WHERE scope='*'")
-            tx.event("alloc.ladder_changed", at=at, subject=ladder_id, module="alloc", state="rungs")
         return {"ladder_id": ladder_id, "rungs": len(list(rungs or ()))}
 
     def remove_ladder(self, *, ladder_id, expected_version=UNSET, now=None, caller_conductor_session=None):
@@ -1833,7 +1858,6 @@ class Allocator:
             if tx.execute(sql, tuple(args)).rowcount != 1:
                 raise ConflictError("alloc_ladders: stale version or missing row")
             tx.execute("UPDATE alloc_look_state SET ladders_revision=ladders_revision+1 WHERE scope='*'")
-            tx.event("alloc.ladder_changed", at=at, subject=ladder_id, module="alloc", state="removed")
         return 1
 
     def record_price_run(self, *, run_id, look_id=None, program=None, seed: int = 1, basis_fingerprint: str = "",

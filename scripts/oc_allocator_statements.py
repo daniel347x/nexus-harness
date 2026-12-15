@@ -25,7 +25,6 @@ from yaml.events import AliasEvent, MappingStartEvent, MappingEndEvent, Sequence
 import oc_registry
 
 from oc_common import Workflowy, extract_yaml_block, read_text_source
-from oc_view_research import company_facing
 from oc_allocator_compile import LANGUAGE, SeatCatalog, care_value, _jsonable
 from oc_allocator import AGENTS_DIR, READ_TIMEOUT, _launch
 
@@ -54,9 +53,9 @@ def _settings(settings=None):
 
 
 def _items(answer) -> list[dict]:
-    """One Room answer's rows, or nothing when the read itself is in doubt."""
+    """One Room answer's rows; refuses loudly on any Room error envelope."""
     if not isinstance(answer, dict) or answer.get("error") or answer.get("ok") is False:
-        return []
+        raise RuntimeError(f"allocator Room read failed: {_answer_error(answer)}")
     data = answer.get("data") if isinstance(answer.get("data"), dict) else {}
     rows = data.get("items") or answer.get("items") or []
     return [row for row in rows if isinstance(row, dict)]
@@ -120,7 +119,7 @@ def _room_tenures(program: str) -> list[dict]:
 #   id=oc-allocator-statements@program,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Reads each program root's live Workflowy note via wf.read_note(root) (extracting title plus an unused program_interface YAML block), Room.tenures (index_only=True, newest first), Room.policy(root) (kind, cast/worker, demand, conductor_model) and fail-closed company_facing(root); if no tenure recorded a Conductor model, falls back to the last Conductor row in the awaited running observation (from oc.sh view --running --json, whose errors _run swallows into {}).,
+#   comment=Reads each program root's live Workflowy note via wf.read_note(root) (extracting title plus an unused program_interface YAML block), Room.tenures (index_only=True, newest first) and Room.policy(root) (kind, cast/worker, demand, conductor_model); if no tenure recorded a Conductor model, falls back to the last Conductor row in the awaited running observation (from oc.sh view --running --json, whose errors _run swallows into {}).,
 # ]
 async def _program(wf, root, running=None):
     """Read cast, demand and the program's tenures; keep model precedence.
@@ -148,7 +147,7 @@ async def _program(wf, root, running=None):
     policy = pdata.get("policy") if isinstance(pdata.get("policy"), dict) else {}
     is_quick = pdata.get("kind") == "quick"
     result = {"title": title, "policy": policy, "policy_present": bool(policy), "cast": [],
-              "conductor_model": policy.get("conductor_model"), "company_facing": company_facing(root)}
+              "conductor_model": policy.get("conductor_model")}
     if is_quick:
         worker = policy.get("worker")
         if worker:
@@ -188,20 +187,29 @@ async def _program(wf, root, running=None):
 
 def _ladder_block(raw: dict, resolved: dict, loop: dict) -> dict:
     """One seat-ladders/1 block from the typed rows: every enabled global ladder with its ordered tiers, the
-    caller-scoped roles map, the open cash routes and the standing OpenRouter budget."""
+    caller-scoped roles map (None when unrecorded), the open cash routes and the standing OpenRouter budget."""
+    for ans in (resolved, loop):
+        if not isinstance(ans, dict) or ans.get("error") or ans.get("ok") is False:
+            raise RuntimeError(f"allocator Room read failed: {_answer_error(ans)}")
     seat_ladders: dict[str, dict] = {}
     for row in _items(raw):
         if row.get("scope_kind") != "global" or not row.get("enabled"):
             continue
         name = row.get("ladder_name") or row.get("ladder_id")
-        tiers = {tier: [] for tier in LANGUAGE["tiers"]}
+        tiers = {tier: [] for tier in ("preferred", "acceptable", "last_resort")}
         for rung in row.get("rungs") or ():
             tier = rung.get("tier")
             if tier in tiers and isinstance(rung.get("agent"), str) and rung["agent"].strip():
                 tiers[tier].append(rung["agent"].strip())
         seat_ladders[str(name)] = tiers
     data = resolved.get("data") if isinstance(resolved.get("data"), dict) else {}
-    block = {"seat_ladders": seat_ladders, "roles": dict(data.get("roles") or {}),
+    if "roles" not in data or data["roles"] is None:
+        roles = None
+    elif not isinstance(data["roles"], dict):
+        raise ValueError("roles must be a mapping")
+    else:
+        roles = dict(data["roles"])
+    block = {"seat_ladders": seat_ladders, "roles": roles,
              "rules": {"cash_routes": list(data.get("cash_routes") or ())}}
     look = loop.get("data", {}).get("look") if isinstance(loop.get("data"), dict) else None
     if isinstance(look, dict) and look.get("openrouter_dollars_a_day") is not None:
@@ -217,21 +225,29 @@ def _queue_entries(queue_answer: dict, holds_answer: dict) -> list[dict]:
         hold = active.get(row.get("program")) or active.get(row.get("queue_key")) or {}
         entry = {"program": row.get("program"), "key": row.get("queue_key"), "words": row.get("words"),
                  "class": row.get("class"), "care": row.get("care"), "hold": bool(hold),
-                 "unlined": bool(row.get("unlined")), "start": row.get("start_cmd"),
-                 "note": row.get("note")}
+                 "unlined": None if row.get("unlined") is None else bool(row["unlined"]),
+                 "start": row.get("start_cmd"), "note": row.get("note")}
         kind, value = row.get("cap_kind"), row.get("cap_value")
         if kind is not None and value is not None:
             entry["bucket"] = {"cap": {"kind": kind, "value": float(value),
-                                       "unit": row.get("cap_unit") or "fraction"}}
+                                       "unit": row.get("cap_unit")}}
         entries.append(entry)
     return entries
+
+
+def require_cap_unit(cap) -> str:
+    """Return the recorded cap unit string, or refuse by name when unrecorded."""
+    unit = (cap["unit"] if "unit" in cap else cap.get("cap_unit")) if isinstance(cap, dict) else cap
+    if not isinstance(unit, str) or not unit.strip():
+        raise ValueError("cap_unit is not recorded")
+    return unit.strip()
 
 
 # @beacon[
 #   id=oc-allocator-statements@read,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Composes allocator-statements/1 from five Room reads of engine.sqlite3 (queue, active holds, raw/resolved global ladders, loop state) plus per-root _program (which calls live Workflowy wf.read_note(root), Room.tenures, Room.policy, company_facing and falls back to oc.sh view --running --json for conductor_model); raises on a failed Room read and writes disk only when --out is given.,
+#   comment=Composes allocator-statements/1 from five Room reads of engine.sqlite3 (queue, active holds, raw/resolved global ladders, loop state) plus per-root _program (which calls live Workflowy wf.read_note(root), Room.tenures, Room.policy and falls back to oc.sh view --running --json for conductor_model); raises on a failed Room read and writes disk only when --out is given.,
 # ]
 async def read(wf, configured=None, *, now=None, out=None, running=None):
     """§6.5.1 from the typed engine, with no last-good side file and no page grammar.
@@ -389,20 +405,25 @@ async def hold(wf, program, lines):
 #   id=oc-allocator-statements@set,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Changes only one program's typed alloc_queue class or care column through Allocator.set_queue_entry with its version witness, using the shared language to normalize ordinary to important and a care number to its care word, then publishes the one-way queue mirror after the commit.,
+#   comment=Changes only one program's typed alloc_queue class or care column through Allocator.set_queue_entry with its version witness, using the declared vocabulary to refuse 'ordinary' and invalid class/care values loudly, then publishes the one-way queue mirror after the commit.,
 # ]
 async def set(wf, program, key, value):
     if key == "care":
-        if isinstance(value, str) and value.isdecimal():
-            value = int(value)
+        if value is None or isinstance(value, bool):
+            raise ValueError("care: use strict, careful, flexible, open, or an importance from 1 to 10")
+        if isinstance(value, str):
+            text = value.strip().lower()
+            if not text:
+                raise ValueError("care: use strict, careful, flexible, open, or an importance from 1 to 10")
+            value = int(text) if text.isascii() and text.isdecimal() else text
         care, _ = care_value(value)
         return await _write_queue(wf, program, {"care": care})
     if key == "class":
-        klass = str(value or "").strip().lower()
-        if klass == "ordinary":
-            klass = "important"
+        if not isinstance(value, str) or not value.strip():
+            raise ValueError("class: use critical, important, or background; 'ordinary' is refused")
+        klass = value.strip().lower()
         if klass not in LANGUAGE["classes"]:
-            raise ValueError("class: use critical, important, ordinary, or background")
+            raise ValueError("class: use critical, important, or background; 'ordinary' is refused")
         return await _write_queue(wf, program, {"class": klass})
     raise ValueError("set: choose class or care")
 
@@ -556,10 +577,15 @@ def main(argv=None):
     publish_parser = verbs.add_parser("publish", help="publish a cockpit file to the configured cockpit node")
     publish_parser.add_argument("--file", required=True, help="the cockpit note: a UTF-8 file, or - for stdin")
     publish_parser.add_argument("--cockpit-node", help="the cockpit node handle, when Dan names it here")
-    args = parser.parse_args(argv)
     try:
+        args = parser.parse_args(argv)
         return asyncio.run(_run(args))
-    except (OSError, ValueError, KeyError, RuntimeError) as error:
+    except SystemExit as exc:
+        return 0 if exc.code is None else (int(exc.code) if isinstance(exc.code, int) else 1)
+    except Exception as error:
+        if type(error).__name__ == "ConductorRetiredError":
+            print(str(error), file=sys.stderr)
+            return 5
         print(f"allocator_statements: {error}", file=sys.stderr)
         return 2
 
