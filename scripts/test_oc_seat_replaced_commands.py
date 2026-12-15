@@ -553,3 +553,11 @@ def test_list_socket_forks_resolve_use_core_room_readers(tmp_path, capsys):
         assert resolved["id"] == "cc-aaa11111-0000-0000-0000-000000000001"
     finally:
         store.close()
+
+
+def test_auto_resume_default_excludes_manager_keeps_forks_and_quick_seats():
+    for engine in ("claude", "antigravity"):
+        assert oc_seat.auto_resume_default("manager", engine=engine) == 0
+        for role in ("manager_fork", "worker", "helper", "seat", "conductor", "conductor_fork"):
+            assert oc_seat.auto_resume_default(role, engine=engine) == 1
+    assert oc_seat.auto_resume_default("manager_fork", engine="opencode") == 0

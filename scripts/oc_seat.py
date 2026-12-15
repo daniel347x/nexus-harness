@@ -107,7 +107,6 @@ _AUTO_RESUME_ROLES = frozenset({
     "relay-leg",
     "relay-auditor",
     "manager_fork",
-    "manager",
 })
 _NO_AUTO_RESUME_ROLES = frozenset({"base", "desk", "inbox", "allocator"})
 
