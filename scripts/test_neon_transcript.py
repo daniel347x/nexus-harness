@@ -1,0 +1,789 @@
+"""Disjoint unit tests for scripts/agy_records.py using tmp_path fixtures only.
+
+Note: usage_db_neon ledger tests (::test_usage_db_neon_counts_from_planner_and_checkpoint_rows
+and ::test_no_host_db_or_scalar_cache) belong to checkpoint 9d once usage_db_neon rewires
+onto agy_records.
+"""
+from __future__ import annotations
+
+import ast
+import hashlib
+import json
+from pathlib import Path
+import sys
+import uuid
+
+SCRIPTS_DIR = Path(__file__).resolve().parent
+if str(SCRIPTS_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPTS_DIR))
+
+import agy_records as ar  # noqa: E402
+
+HOST_UUID = "11111111-2222-3333-4444-555555555555"
+HOST_SID = f"agy-{HOST_UUID}"
+NATIVE_UUID = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+STAMP = "2026-12-15T04:00:00Z"
+
+
+def _write_jsonl(path: Path, rows: list[dict]) -> Path:
+    path.write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+    return path
+
+
+def _expect_error(exc_type, fn, *args, **kwargs):
+    try:
+        fn(*args, **kwargs)
+    except exc_type as exc:
+        return exc
+    raise AssertionError(f"Expected {exc_type.__name__} to be raised")
+
+
+def _make_btrd_v2_frames(
+    *,
+    native: str,
+    call_id: str,
+    result_id: str,
+    tool_name: str,
+    chunks: list[str],
+    error_state: str = "not_error",
+) -> list[str]:
+    encoded = [c.encode("utf-8") for c in chunks]
+    total = sum(len(b) for b in encoded)
+    frames: list[str] = []
+    pos = 0
+    for idx, (text_piece, raw_piece) in enumerate(zip(chunks, encoded)):
+        end = pos + len(raw_piece)
+        header = json.dumps(
+            {
+                "s": native,
+                "c": call_id,
+                "r": result_id,
+                "t": tool_name,
+                "e": {"state": error_state, "native_error": None},
+                "i": idx,
+                "n": len(chunks),
+                "b": [pos, end, total],
+                "h": hashlib.sha256(raw_piece).hexdigest()[:16],
+            },
+            ensure_ascii=False,
+            separators=(",", ":"),
+        )
+        frame = (
+            f"BEGIN TOOL RESULT DATA v2\n{header}\n{text_piece}\n"
+            f"END TOOL RESULT DATA · {result_id} · {idx}"
+        )
+        frames.append(frame)
+        pos = end
+    return frames
+
+
+def _make_btrd_v1_frames(
+    *,
+    native: str,
+    call_id: str,
+    result_id: str,
+    tool_name: str,
+    chunks: list[str],
+) -> list[str]:
+    encoded = [c.encode("utf-8") for c in chunks]
+    full_raw = b"".join(encoded)
+    full_sha = hashlib.sha256(full_raw).hexdigest()
+    total = len(full_raw)
+    frames: list[str] = []
+    pos = 0
+    for idx, (text_piece, raw_piece) in enumerate(zip(chunks, encoded)):
+        end = pos + len(raw_piece)
+        frame = "\n".join(
+            [
+                "BEGIN TOOL RESULT DATA",
+                f"native_session_id: {native}",
+                f"tool_call_id: {call_id}",
+                f"result_id: {result_id}",
+                f"tool_name: {tool_name}",
+                'original_error: {"state":"not_error","native_error":null}',
+                f"chunk: {idx} of {len(chunks)}",
+                f"UTF-8 byte range: [{pos}, {end})",
+                f"source bytes: {total}; source SHA-256: {full_sha}",
+                f"chunk SHA-256: {hashlib.sha256(raw_piece).hexdigest()}",
+                ar._BTRD_AUTHORITY,
+                f"{text_piece}\nEND TOOL RESULT DATA · {result_id} · {idx}",
+            ]
+        )
+        frames.append(frame)
+        pos = end
+    return frames
+
+
+def _write_retained(root: Path, rid: str, raw: bytes, *, manifest_override: dict | None = None) -> Path:
+    folder = root / "results" / rid
+    folder.mkdir(parents=True, exist_ok=True)
+    manifest = {
+        "result_id": rid,
+        "source_bytes": len(raw),
+        "source_sha256": hashlib.sha256(raw).hexdigest(),
+    }
+    if manifest_override is not None:
+        manifest.update(manifest_override)
+    (folder / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+    (folder / "original.bin").write_bytes(raw)
+    return folder
+
+
+def test_neon_conversation_from_reported_transcript_full(tmp_path: Path) -> None:
+    missing = tmp_path / "missing_transcript_full.jsonl"
+    err = _expect_error(
+        ar.CopyUnavailableError,
+        ar.read_conversation,
+        missing,
+        engine_session_id=NATIVE_UUID,
+        host_session_id=HOST_SID,
+        retained=None,
+    )
+    assert err.code == "copy_unavailable"
+
+    err_none = _expect_error(
+        ar.CopyUnavailableError,
+        ar.read_conversation,
+        None,
+        engine_session_id=NATIVE_UUID,
+        host_session_id=HOST_SID,
+        retained=None,
+    )
+    assert err_none.code == "copy_unavailable"
+
+    folder = tmp_path / "dir_not_file"
+    folder.mkdir()
+    err_dir = _expect_error(
+        ar.CopyUnavailableError,
+        ar.read_conversation,
+        folder,
+        engine_session_id=NATIVE_UUID,
+        host_session_id=HOST_SID,
+        retained=None,
+    )
+    assert err_dir.code == "copy_unavailable"
+
+    path = _write_jsonl(
+        tmp_path / "transcript_full.jsonl",
+        [
+            {
+                "step_index": 0,
+                "type": "USER_INPUT",
+                "source": "USER_EXPLICIT",
+                "status": "DONE",
+                "content": "<USER_REQUEST>\nHello Neon\n</USER_REQUEST>\n<META>ignore</META>",
+                "created_at": STAMP,
+            },
+            {
+                "step_index": 1,
+                "type": "PLANNER_RESPONSE",
+                "source": "MODEL",
+                "status": "DONE",
+                "model": "gemini-4-neon-xhigh",
+                "thinking": "Planning tool call.",
+                "content": "Running tool.",
+                "tool_calls": [{"id": "call-1", "name": "read_file", "args": {"path": "/a"}}],
+                "input_tokens": 120,
+                "cache_read_tokens": 880,
+                "output_tokens": 35,
+                "created_at": STAMP,
+            },
+            {
+                "step_index": 2,
+                "type": "GENERIC",
+                "source": "MODEL",
+                "status": "DONE",
+                "tool_call_id": "call-1",
+                "content": "inline output ok",
+                "created_at": STAMP,
+            },
+            {
+                "step_index": 3,
+                "type": "PLANNER_RESPONSE",
+                "source": "MODEL",
+                "status": "ERROR",
+                "model": "gemini-4-neon-xhigh",
+                "content": "partial before error",
+                "input_tokens": 200,
+                "cache_read_tokens": 900,
+                "output_tokens": 14,
+                "created_at": STAMP,
+            },
+            {
+                "step_index": 4,
+                "type": "SYSTEM_MESSAGE",
+                "source": "SYSTEM",
+                "status": "DONE",
+                "content": "system notice",
+                "created_at": STAMP,
+            },
+        ],
+    )
+
+    conv = ar.read_conversation(
+        path,
+        engine_session_id=NATIVE_UUID,
+        host_session_id=HOST_SID,
+        retained=None,
+    )
+    assert conv["engine_session_id"] == NATIVE_UUID
+    assert conv["host_session_id"] == HOST_SID
+    assert conv["position"] == 4
+    assert conv["total_rows"] == 5
+
+    rows = conv["rows"]
+    assert rows[0]["kind"] == "user"
+    assert rows[0]["sender"] == "not recorded"
+    assert rows[0]["text"] == "Hello Neon"
+
+    assert rows[1]["kind"] == "assistant"
+    assert rows[1]["thinking"] == "Planning tool call."
+    assert rows[1]["text"] == "Running tool."
+    assert rows[1]["model"] == "gemini-4-neon-xhigh"
+    assert rows[1]["tool_calls"] == [{"id": "call-1", "name": "read_file", "args": {"path": "/a"}}]
+    assert rows[1]["usage"] == {"input_tokens": 120, "cache_read_tokens": 880, "output_tokens": 35}
+
+    assert rows[2]["kind"] == "assistant"
+    assert rows[2]["calls"][0]["name"] == "read_file"
+    assert rows[2]["calls"][0]["outputSource"] == "committed-step"
+    assert rows[2]["_tool_bodies"][0]["output"] == "inline output ok"
+    assert rows[2]["_tool_bodies"][0]["input"] == '{"path":"/a"}'
+
+    assert rows[3]["kind"] == "assistant"
+    assert rows[3]["native_status"] == "ERROR"
+    assert rows[3]["usage"] == {"input_tokens": 200, "cache_read_tokens": 900, "output_tokens": 14}
+
+    assert rows[4]["kind"] == "meta"
+    assert rows[4]["isMeta"] is True
+
+    # Exact UUIDv5 parity with marks_bridge.agy_row_uuid formula.
+    for row in rows:
+        expected_uuid = str(
+            uuid.uuid5(
+                uuid.UUID(HOST_UUID),
+                json.dumps([NATIVE_UUID, row["step_index"]], ensure_ascii=False, sort_keys=True, separators=(",", ":")),
+            )
+        )
+        assert row["uuid"] == expected_uuid
+        assert row["subject"] == f"turn:{HOST_SID}@{expected_uuid}"
+        assert ar.agy_row_uuid(HOST_UUID, NATIVE_UUID, row["step_index"]) == expected_uuid
+
+
+def test_agy_records_exact_path_no_glob_no_env_no_room(tmp_path: Path) -> None:
+    source_path = SCRIPTS_DIR / "agy_records.py"
+    source = source_path.read_text(encoding="utf-8")
+    tree = ast.parse(source, filename=str(source_path))
+
+    stdlib = sys.stdlib_module_names
+    imported_roots: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                imported_roots.add(alias.name.split(".")[0])
+        elif isinstance(node, ast.ImportFrom):
+            assert node.level == 0 and node.module
+            imported_roots.add(node.module.split(".")[0])
+        elif isinstance(node, ast.ExceptHandler):
+            assert node.type is not None, "bare except is forbidden"
+            if isinstance(node.type, ast.Name):
+                assert node.type.id != "ImportError"
+        elif isinstance(node, ast.Attribute):
+            assert node.attr not in {"glob", "rglob", "scandir", "environ", "getenv", "st_mtime", "st_mtime_ns", "sleep"}
+        elif isinstance(node, ast.Call):
+            for kw in node.keywords:
+                assert kw.arg != "timeout"
+
+    assert imported_roots <= stdlib
+    assert "sqlite3" not in imported_roots
+    for forbidden in (
+        "Room",
+        "host.sqlite3",
+        "OC_CLAUDE_STATE_ROOT",
+        "OC_AGY_BRAIN_ROOT",
+        "hooks.bin",
+        "generation-",
+        "brains",
+        "native-acp",
+        "read_synthetic_steps",
+        "record" + "_kind",
+    ):
+        assert forbidden not in source
+
+    # Runtime proof: another valid transcript sitting in the same directory is never scanned or discovered.
+    sibling = tmp_path / "transcript_full.jsonl"
+    _write_jsonl(
+        sibling,
+        [{"step_index": 0, "type": "USER_INPUT", "source": "USER_EXPLICIT", "status": "DONE", "content": "hi"}],
+    )
+    err = _expect_error(
+        ar.CopyUnavailableError,
+        ar.read_conversation,
+        tmp_path / "nonexistent.jsonl",
+        engine_session_id=NATIVE_UUID,
+        host_session_id=HOST_SID,
+        retained=tmp_path,
+    )
+    assert err.code == "copy_unavailable"
+
+
+def test_running_row_shown_as_written_never_superseded(tmp_path: Path) -> None:
+    path = _write_jsonl(
+        tmp_path / "running.jsonl",
+        [
+            {"step_index": 0, "type": "USER_INPUT", "source": "USER_EXPLICIT", "status": "DONE", "content": "go"},
+            {"step_index": 1, "type": "GENERIC", "source": "MODEL", "status": "RUNNING", "content": "started bg"},
+            {"step_index": 2, "type": "GENERIC", "source": "MODEL", "status": "CANCELED", "content": "canceled"},
+            {"step_index": 3, "type": "GENERIC", "source": "MODEL", "status": "INVALID", "content": "invalid"},
+            {"step_index": 4, "type": "PLANNER_RESPONSE", "source": "MODEL", "status": "DONE", "content": "next"},
+        ],
+    )
+    full = ar.read_conversation(
+        path,
+        engine_session_id=NATIVE_UUID,
+        host_session_id=HOST_SID,
+        retained=None,
+    )
+    assert full["position"] == 4
+    running_row = full["rows"][1]
+    assert running_row["status"] == "RUNNING"
+    assert running_row["native_status"] == "RUNNING"
+    assert running_row["partial"] is True
+    assert running_row["calls"][0]["status"] == "running"
+    assert [r["native_status"] for r in full["rows"]] == ["DONE", "RUNNING", "CANCELED", "INVALID", "DONE"]
+
+    # Cursor moves past the RUNNING row; it never holds position.
+    delta = ar.read_conversation(
+        path,
+        engine_session_id=NATIVE_UUID,
+        host_session_id=HOST_SID,
+        retained=None,
+        after_step=1,
+    )
+    assert [r["step_index"] for r in delta["rows"]] == [2, 3, 4]
+    assert delta["position"] == 4
+
+
+def test_checkpoint_keeps_its_kind(tmp_path: Path) -> None:
+    path = _write_jsonl(
+        tmp_path / "checkpoint.jsonl",
+        [
+            {
+                "step_index": 1,
+                "type": "PLANNER_RESPONSE",
+                "source": "MODEL",
+                "status": "DONE",
+                "model": "gemini-4-neon-xhigh",
+                "content": "answer",
+                "input_tokens": 100,
+                "cache_read_tokens": 400,
+                "output_tokens": 25,
+                "created_at": STAMP,
+            },
+            {
+                "step_index": 2,
+                "type": "CHECKPOINT",
+                "source": "SYSTEM",
+                "status": "DONE",
+                "model": "should-never-surface-as-billed-model",
+                "content": "compacted summary",
+                "input_tokens": 15,
+                "cache_read_tokens": 500,
+                "output_tokens": 4,
+                "created_at": STAMP,
+            },
+        ],
+    )
+    conv = ar.read_conversation(
+        path,
+        engine_session_id=NATIVE_UUID,
+        host_session_id=HOST_SID,
+        retained=None,
+    )
+    planner, checkpoint = conv["rows"]
+    assert planner["kind"] == "assistant"
+    assert planner["model"] == "gemini-4-neon-xhigh"
+    assert checkpoint["kind"] == "checkpoint"
+    assert checkpoint["model"] is None
+    assert checkpoint["usage"] == {"input_tokens": 15, "cache_read_tokens": 500, "output_tokens": 4}
+    assert checkpoint["text"] == "compacted summary"
+
+
+def test_neon_precutover_chunked_result_completes_earlier_item(tmp_path: Path) -> None:
+    rid_v2 = "result-11111111-2222-3333-4444-555555555555"
+    pieces_v2 = ["First chunk αβγ\n", "Second chunk δεζ\n"]
+    frames_v2 = _make_btrd_v2_frames(
+        native=NATIVE_UUID,
+        call_id="call-chunk-v2",
+        result_id=rid_v2,
+        tool_name="mcp_workflowy_node",
+        chunks=pieces_v2,
+    )
+
+    rid_v1 = "result-99999999-8888-7777-6666-555555555555"
+    pieces_v1 = ["Legacy v1 part 1\n", "Legacy v1 part 2\n"]
+    frames_v1 = _make_btrd_v1_frames(
+        native=NATIVE_UUID,
+        call_id="call-chunk-v1",
+        result_id=rid_v1,
+        tool_name="mcp_workflowy_anchor",
+        chunks=pieces_v1,
+    )
+
+    path = _write_jsonl(
+        tmp_path / "chunked.jsonl",
+        [
+            {"step_index": 0, "type": "USER_INPUT", "source": "USER_EXPLICIT", "status": "DONE", "content": "read"},
+            {
+                "step_index": 1,
+                "type": "GENERIC",
+                "source": "MODEL",
+                "status": "DONE",
+                "tool_call_id": "call-chunk-v2",
+                "content": f"[{rid_v2}] retained, not yet delivered",
+            },
+            {
+                "step_index": 2,
+                "type": "GENERIC",
+                "source": "MODEL",
+                "status": "DONE",
+                "tool_call_id": "call-chunk-v1",
+                "content": f"[{rid_v1}] retained, not yet delivered",
+            },
+            {
+                "step_index": 3,
+                "type": "USER_INPUT",
+                "source": "SYSTEM_SDK",
+                "status": "DONE",
+                "content": f"<USER_REQUEST>\n{frames_v2[0]}\n</USER_REQUEST>",
+            },
+            {
+                "step_index": 4,
+                "type": "USER_INPUT",
+                "source": "SYSTEM_SDK",
+                "status": "DONE",
+                "content": f"<USER_REQUEST>\n{frames_v2[1]}\n</USER_REQUEST>",
+            },
+            {
+                "step_index": 5,
+                "type": "USER_INPUT",
+                "source": "SYSTEM_SDK",
+                "status": "DONE",
+                "content": f"<USER_REQUEST>\n{frames_v1[0]}\n</USER_REQUEST>",
+            },
+            {
+                "step_index": 6,
+                "type": "USER_INPUT",
+                "source": "SYSTEM_SDK",
+                "status": "DONE",
+                "content": f"<USER_REQUEST>\n{frames_v1[1]}\n</USER_REQUEST>",
+            },
+        ],
+    )
+
+    # Reading after step 2 must re-emit steps 1 and 2 whole (completed by chunks at steps 3..6) plus steps 3..6.
+    delta = ar.read_conversation(
+        path,
+        engine_session_id=NATIVE_UUID,
+        host_session_id=HOST_SID,
+        retained=None,
+        after_step=2,
+    )
+    assert [r["step_index"] for r in delta["rows"]] == [1, 2, 3, 4, 5, 6]
+    assert delta["rows"][0]["_tool_bodies"][0]["output"] == "".join(pieces_v2)
+    assert delta["rows"][0]["calls"][0]["outputSource"] == "transcript-chunks"
+    assert delta["rows"][1]["_tool_bodies"][0]["output"] == "".join(pieces_v1)
+    assert delta["rows"][1]["calls"][0]["outputSource"] == "transcript-chunks"
+    assert delta["rows"][2]["result_frame"] is True
+
+    # Corrupt/duplicated chunks fail loudly with AgyIntegrityError.
+    dup_chunks = [ar.result_chunk(frames_v2[0], NATIVE_UUID), ar.result_chunk(frames_v2[0], NATIVE_UUID)]
+    err_dup = _expect_error(ar.AgyIntegrityError, ar._reconstruct, dup_chunks)
+    assert err_dup.code == "integrity_mismatch"
+
+
+def test_retained_original_through_unit3_interface(tmp_path: Path) -> None:
+    """Verify locked packet-u9n:108 results/<rid>/{manifest.json, original.bin} contract.
+
+    Note: Unit 3 packet-u3i:127's post-rewrite run_dir/retained/ display interface
+    awaits Conductor reconciliation and is never guessed here.
+    """
+    rid = "result-aaaaaaaa-1111-2222-3333-444444444444"
+    original_text = "Full retained tool output with unicode ✓\nLine 2.\n"
+    original_bytes = original_text.encode("utf-8")
+
+    path = _write_jsonl(
+        tmp_path / "retained_only.jsonl",
+        [
+            {
+                "step_index": 0,
+                "type": "GENERIC",
+                "source": "MODEL",
+                "status": "DONE",
+                "tool_call_id": "call-ret",
+                "content": f"[{rid}] retained preview text",
+            }
+        ],
+    )
+
+    retained_ok = tmp_path / "run_ok"
+    _write_retained(retained_ok, rid, original_bytes)
+    conv = ar.read_conversation(
+        path,
+        engine_session_id=NATIVE_UUID,
+        host_session_id=HOST_SID,
+        retained=retained_ok,
+    )
+    body = conv["rows"][0]["_tool_bodies"][0]
+    assert body["output"] == original_text
+    assert body["outputSource"] == "retained-original"
+    assert body["preview"] is None
+
+    # 1. Manifest result_id mismatch -> AgyIntegrityError.
+    retained_bad_id = tmp_path / "run_bad_id"
+    _write_retained(retained_bad_id, rid, original_bytes, manifest_override={"result_id": "result-other"})
+    err_id = _expect_error(
+        ar.AgyIntegrityError,
+        ar.read_conversation,
+        path,
+        engine_session_id=NATIVE_UUID,
+        host_session_id=HOST_SID,
+        retained=retained_bad_id,
+    )
+    assert err_id.code == "integrity_mismatch"
+
+    # 2. Byte-length mismatch -> AgyIntegrityError.
+    retained_bad_len = tmp_path / "run_bad_len"
+    _write_retained(retained_bad_len, rid, original_bytes, manifest_override={"source_bytes": len(original_bytes) + 1})
+    _expect_error(
+        ar.AgyIntegrityError,
+        ar.read_conversation,
+        path,
+        engine_session_id=NATIVE_UUID,
+        host_session_id=HOST_SID,
+        retained=retained_bad_len,
+    )
+
+    # 3. SHA-256 mismatch -> AgyIntegrityError.
+    retained_bad_sha = tmp_path / "run_bad_sha"
+    _write_retained(retained_bad_sha, rid, original_bytes, manifest_override={"source_sha256": "0" * 64})
+    _expect_error(
+        ar.AgyIntegrityError,
+        ar.read_conversation,
+        path,
+        engine_session_id=NATIVE_UUID,
+        host_session_id=HOST_SID,
+        retained=retained_bad_sha,
+    )
+
+    # 4. Invalid UTF-8 original.bin -> AgyIntegrityError.
+    retained_bad_utf8 = tmp_path / "run_bad_utf8"
+    _write_retained(retained_bad_utf8, rid, b"\xff\xfe\xfd")
+    _expect_error(
+        ar.AgyIntegrityError,
+        ar.read_conversation,
+        path,
+        engine_session_id=NATIVE_UUID,
+        host_session_id=HOST_SID,
+        retained=retained_bad_utf8,
+    )
+
+    # 5. Half-missing retained entry (manifest without original.bin) -> AgyIntegrityError.
+    retained_half = tmp_path / "run_half"
+    folder_half = retained_half / "results" / rid
+    folder_half.mkdir(parents=True)
+    (folder_half / "manifest.json").write_text(
+        json.dumps({"result_id": rid, "source_bytes": 1, "source_sha256": "a" * 64}),
+        encoding="utf-8",
+    )
+    _expect_error(
+        ar.AgyIntegrityError,
+        ar.read_conversation,
+        path,
+        engine_session_id=NATIVE_UUID,
+        host_session_id=HOST_SID,
+        retained=retained_half,
+    )
+
+    # 6. Complete transcript chunks disagreeing with retained manifest -> AgyIntegrityError.
+    frames = _make_btrd_v2_frames(
+        native=NATIVE_UUID,
+        call_id="call-ret",
+        result_id=rid,
+        tool_name="mcp_workflowy_node",
+        chunks=["Different chunk text\n"],
+    )
+    chunk_vs_manifest = _write_jsonl(
+        tmp_path / "chunk_vs_manifest.jsonl",
+        [
+            {"step_index": 0, "type": "GENERIC", "source": "MODEL", "status": "DONE", "content": f"[{rid}] preview"},
+            {"step_index": 1, "type": "USER_INPUT", "source": "SYSTEM_SDK", "status": "DONE", "content": frames[0]},
+        ],
+    )
+    _expect_error(
+        ar.AgyIntegrityError,
+        ar.read_conversation,
+        chunk_vs_manifest,
+        engine_session_id=NATIVE_UUID,
+        host_session_id=HOST_SID,
+        retained=retained_ok,
+    )
+
+
+def test_tool_output_not_known_only_when_absent_everywhere(tmp_path: Path) -> None:
+    rid = "result-bbbbbbbb-1111-2222-3333-444444444444"
+    preview_text = f"[{rid}] truncated preview from native step"
+
+    # Absent from both transcript chunks and retained -> 'tool output not known' beside labelled 'preview'.
+    absent_path = _write_jsonl(
+        tmp_path / "absent.jsonl",
+        [
+            {
+                "step_index": 0,
+                "type": "GENERIC",
+                "source": "MODEL",
+                "status": "DONE",
+                "tool_call_id": "call-abs",
+                "content": preview_text,
+            }
+        ],
+    )
+    conv_none = ar.read_conversation(
+        absent_path,
+        engine_session_id=NATIVE_UUID,
+        host_session_id=HOST_SID,
+        retained=None,
+    )
+    row = conv_none["rows"][0]
+    body = row["_tool_bodies"][0]
+    assert body["output"] == "tool output not known"
+    assert body["outputSource"] == "not_known"
+    assert body["preview"] == preview_text
+    assert body["previewLabel"] == "preview"
+    assert row["calls"][0]["outputSource"] == "not_known"
+    assert row["calls"][0]["preview"] == preview_text
+    assert row["calls"][0]["previewLabel"] == "preview"
+
+    # Partial chunks (1 of 2) with no retained original also read 'tool output not known' beside 'preview'.
+    frames = _make_btrd_v2_frames(
+        native=NATIVE_UUID,
+        call_id="call-abs",
+        result_id=rid,
+        tool_name="mcp_workflowy_node",
+        chunks=["part-1", "part-2"],
+    )
+    partial_path = _write_jsonl(
+        tmp_path / "partial_chunks.jsonl",
+        [
+            {"step_index": 0, "type": "GENERIC", "source": "MODEL", "status": "DONE", "content": preview_text},
+            {"step_index": 1, "type": "USER_INPUT", "source": "SYSTEM_SDK", "status": "DONE", "content": frames[0]},
+        ],
+    )
+    conv_partial = ar.read_conversation(
+        partial_path,
+        engine_session_id=NATIVE_UUID,
+        host_session_id=HOST_SID,
+        retained=tmp_path / "empty_retained",
+    )
+    assert conv_partial["rows"][0]["_tool_bodies"][0]["output"] == "tool output not known"
+    assert conv_partial["rows"][0]["_tool_bodies"][0]["preview"] == preview_text
+    assert conv_partial["rows"][0]["_tool_bodies"][0]["previewLabel"] == "preview"
+
+    # Once retained original is supplied, it returns the verified text instead of 'tool output not known'.
+    retained_dir = tmp_path / "has_retained"
+    _write_retained(retained_dir, rid, b"part-1part-2")
+    conv_present = ar.read_conversation(
+        partial_path,
+        engine_session_id=NATIVE_UUID,
+        host_session_id=HOST_SID,
+        retained=retained_dir,
+    )
+    assert conv_present["rows"][0]["_tool_bodies"][0]["output"] == "part-1part-2"
+    assert conv_present["rows"][0]["_tool_bodies"][0]["outputSource"] == "retained-original"
+
+
+def test_neon_step_order_corrupt_jsonl_and_position_unknown(tmp_path: Path) -> None:
+    # Duplicate step_index -> step_order_invalid.
+    dup = _write_jsonl(
+        tmp_path / "dup.jsonl",
+        [
+            {"step_index": 0, "type": "USER_INPUT", "source": "USER_EXPLICIT", "status": "DONE", "content": "a"},
+            {"step_index": 0, "type": "PLANNER_RESPONSE", "source": "MODEL", "status": "DONE", "content": "b"},
+        ],
+    )
+    err_dup = _expect_error(
+        ar.AgyReadError,
+        ar.read_conversation,
+        dup,
+        engine_session_id=NATIVE_UUID,
+        host_session_id=HOST_SID,
+        retained=None,
+    )
+    assert err_dup.code == "step_order_invalid"
+
+    # Decreasing step_index -> step_order_invalid.
+    dec = _write_jsonl(
+        tmp_path / "dec.jsonl",
+        [
+            {"step_index": 2, "type": "USER_INPUT", "source": "USER_EXPLICIT", "status": "DONE", "content": "a"},
+            {"step_index": 1, "type": "PLANNER_RESPONSE", "source": "MODEL", "status": "DONE", "content": "b"},
+        ],
+    )
+    err_dec = _expect_error(
+        ar.AgyReadError,
+        ar.read_conversation,
+        dec,
+        engine_session_id=NATIVE_UUID,
+        host_session_id=HOST_SID,
+        retained=None,
+    )
+    assert err_dec.code == "step_order_invalid"
+
+    # Boolean/missing step_index -> step_order_invalid.
+    bad_step = _write_jsonl(
+        tmp_path / "bad_step.jsonl",
+        [{"step_index": True, "type": "USER_INPUT", "source": "USER_EXPLICIT", "status": "DONE", "content": "a"}],
+    )
+    err_bool = _expect_error(
+        ar.AgyReadError,
+        ar.read_conversation,
+        bad_step,
+        engine_session_id=NATIVE_UUID,
+        host_session_id=HOST_SID,
+        retained=None,
+    )
+    assert err_bool.code == "step_order_invalid"
+
+    # Corrupt JSONL -> read_failed naming exact path and 1-based line.
+    corrupt = tmp_path / "corrupt.jsonl"
+    corrupt.write_text('{"step_index":0,"type":"USER_INPUT"}\n{broken\n', encoding="utf-8")
+    err_corrupt = _expect_error(
+        ar.AgyReadError,
+        ar.read_conversation,
+        corrupt,
+        engine_session_id=NATIVE_UUID,
+        host_session_id=HOST_SID,
+        retained=None,
+    )
+    assert err_corrupt.code == "read_failed"
+    assert err_corrupt.path == str(corrupt)
+    assert err_corrupt.line == 2
+    assert f"{corrupt}:2" in str(err_corrupt)
+
+    # Unknown after_step -> position_unknown (never silently re-reads from step 0).
+    valid = _write_jsonl(
+        tmp_path / "valid.jsonl",
+        [
+            {"step_index": 0, "type": "USER_INPUT", "source": "USER_EXPLICIT", "status": "DONE", "content": "a"},
+            {"step_index": 2, "type": "PLANNER_RESPONSE", "source": "MODEL", "status": "DONE", "content": "b"},
+        ],
+    )
+    err_pos = _expect_error(
+        ar.PositionUnknownError,
+        ar.read_conversation,
+        valid,
+        engine_session_id=NATIVE_UUID,
+        host_session_id=HOST_SID,
+        retained=None,
+        after_step=1,
+    )
+    assert err_pos.code == "position_unknown"
