@@ -1,0 +1,17 @@
+[Unit]
+Description=Claude login health watch and act-9 recovery (opencode-companion oc.sh login_watch run)
+Documentation=file:@REPO@/docs/REFERENCE.md
+After=local-fs.target network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=@USER@
+Group=@USER@
+Environment=HOME=@HOME@
+Environment=PATH=@PATH@
+Environment=PYTHONDONTWRITEBYTECODE=1
+ExecStart=/bin/bash "@OC_SH@" login_watch run
+ExecStopPost=/bin/bash "@OC_SH@" engine stopped
+Nice=10
+ProtectSystem=full
