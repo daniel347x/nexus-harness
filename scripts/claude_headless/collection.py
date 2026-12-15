@@ -105,7 +105,7 @@ def snapshot_refusal(probe):
 #   id=opc@collect_settled_process,
 #   slice_labels=opc-basic,opc-claude-host-sessions,
 #   kind=ast,
-#   comment=Uncalled dead code (zero production callers; Engine Close -> Host.close_session owns automatic close policy and Collector has no tick): legacy automatic idle-reaper path that checked may_close, probed initialize/task readback and closed input under deferred group scopes.,
+#   comment=Uncalled dead code (zero production callers; Collector has no tick; production Before uses Engine Close -> Host.close_session and staging uses Host.stop_session -> close_task.stop_generation): legacy automatic idle-reaper path that checked may_close, probed initialize/task readback and closed input under deferred group scopes.,
 # ]
 async def collect_session(host, session, *, decider_obj=None):
     """No reference counts: a push-observed class grace via ``may_close`` followed by native state/level readback.

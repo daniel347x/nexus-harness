@@ -848,7 +848,7 @@ class NativeSession:
     #   id=opc@NativeSession.close_input,
     #   slice_labels=opc-basic,opc-claude-host-sessions,
     #   kind=ast,
-    #   comment=Admit EOF with the existing force and decider rules and the single writer; persist close state directly, leaving stdin_closed_generation and the shared close actuator as the durable input-end proof.,
+    #   comment=Production Before (origin/main) EOF admission with force and decider rules through the single FIFO writer (stdin_closed_generation and pre-3a close_task.start); unported and inactive on staging after close_task.py was replaced by stop_generation (see Host.stop_session).,
     # ]
     def close_input(self, *, reason='manual', settled_age=None, decider_obj=None, force=False):
         if (self.record.get('close') or {}).get('state') in ('closing', 'closed'):
@@ -2489,7 +2489,7 @@ class NativeSession:
     #   id=opc@NativeSession.exited,
     #   slice_labels=opc-basic,opc-claude-host-sessions,
     #   kind=ast,
-    #   comment=Await native exit, retire active controls and settle both drains before release; only then persist and sync the exact generation billing witness before reclaiming stdout. A failed witness leaves its bytes intact without blocking release.,
+    #   comment=Await native exit, retire active controls and settle both drains before release, then persist and sync the generation billing witness before reclaiming stdout; production Before calls pre-3a close_task.{begin_release,census_once} which are unported and inactive on staging.,
     # ]
     async def exited(self):
         self._exit_task = asyncio.current_task()
@@ -5128,7 +5128,7 @@ class Host:
     #   id=opc@Host.lifecycle_tick,
     #   slice_labels=opc-basic,opc-host-core,opc-claude-host-sessions,
     #   kind=ast,
-    #   comment=One-second release and storage maintenance pass for both runtimes, including bounded backfill and observer work; never schedules automatic closes or runs a private collector policy.,
+    #   comment=One-second release and storage maintenance pass for both runtimes, including bounded backfill and observer work (never schedules automatic closes or runs a private collector policy); its pre-3a close_task.release_tick calls are production Before and unported on staging.,
     # ]
     async def lifecycle_tick(self):
         if self.stopping:
@@ -5255,7 +5255,7 @@ class Host:
     #   id=opc@Host.release_ended,
     #   slice_labels=opc-basic,opc-claude-host-sessions,
     #   kind=ast,
-    #   comment=Starts the idempotent generation release checklist after journaled owner absence and drains; the census, tasks, channel readers, Syncer watches, registry and owner descriptor are named until released, without deleting evidence.,
+    #   comment=Starts the production Before (origin/main) idempotent generation release checklist via pre-3a close_task.terminal after journaled owner absence and drains; unported and inactive on staging after close_task.py was replaced by stop_generation.,
     # ]
     def release_ended(self, session):
         """Host.sessions holds live owners only. A session whose process exited, whose drains settled and whose exit
@@ -5389,7 +5389,7 @@ class Host:
     #   id=claude-headless@Host.stop_session,
     #   slice_labels=opc-claude-host-sessions,opc-host-core,
     #   kind=ast,
-    #   comment=I-8 pidfd-verified process and population stop delegating strictly to close_task.stop_generation without mutating host.sqlite3.,
+    #   comment=Pidfd-verified process and population stop method delegating strictly to close_task.stop_generation (reason='close' or 'replace') without mutating host.sqlite3, close_requested_at, or drained_generation; not yet wired into Host.dispatch IPC on this staging line.,
     # ]
     async def stop_session(
         self,
@@ -5419,7 +5419,7 @@ class Host:
     #   id=opc@Host.close_session,
     #   slice_labels=opc-session-lifecycle,opc-claude-host-sessions,
     #   kind=ast,
-    #   comment=Route exact-generation closes to the existing idempotent actuator with typed state and decider; preserve readmission, witnessed absence and writer-error semantics without a Claude event callback.,
+    #   comment=Production Before (origin/main) exact-generation close route delegating to pre-3a close_task.{validate_request,receipt,admit,retire_collection_items}; unported and inactive on staging after close_task.py was replaced by stop_generation (see Host.stop_session).,
     # ]
     async def close_session(self, *, execution_id, generation, close_id, mode, decider):
         """Own bounded effects and cause retirement; automatic and explicit retries always recheck fresh eligibility."""

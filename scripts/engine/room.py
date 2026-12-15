@@ -1366,7 +1366,7 @@ class Room:
     #   id=engine-room@Room.open_sessions,
     #   slice_labels=opc-room-api,opc-data-map,
     #   kind=ast,
-    #   comment=List unclosed sessions (close_requested_at IS NULL) strictly via locked partial/core indexes (idx_sessions_open_engine_role, idx_sessions_open_parent_role, idx_sessions_socket, idx_sessions_program), excluding binding_sha256 and batching OpenCode active-list reads to at most one call when live and tx is None.,
+    #   comment=List all unclosed sessions (close_requested_at IS NULL, adding engine IN ('claude','opencode','antigravity') when engine/parent/socket/program are omitted) via core indexes (idx_sessions_open_engine_role, idx_sessions_open_parent_role, idx_sessions_socket, idx_sessions_program): fetches and Python-sorts every matching row by id with no limit or cursor, defaults to live=True (projecting process, passing, rings, refused, shows, and at most one batched OpenCode active-list call while skipping OpenCode recent messages), excludes binding_sha256, and omits owes_work.,
     # ]
     @_query
     def open_sessions(

@@ -4,8 +4,23 @@
 `opc-data-questions` (the call sites that answer *which session is this program's*, *is it alive*, *what is still
 undelivered* and *is this card open*). Neighbouring diagrams keep their own depth: [stores and retention](opc-stores.md)
 (`opc-stores`), [Program Core](opc-program-core.md) (`opc-program-core`, `opc-room-api`), [addressing](opc-addressing.md)
-(`opc-addressing`), [backups](opc-backup.md) (`opc-backup`), [host store](opc-host-store.md), [Neon host](opc-neon-host.md),
-[Claude seats](opc-claude-seats.md) (`opc-claude-seats`, `opc-fork-lane`), [Desk rulings](opc-desk-rulings.md).
+(`opc-addressing`), [backups](opc-backup.md) (`opc-backup`), [host store](opc-host-store.md), [Claude host sessions](opc-claude-host-sessions.md)
+(`opc-claude-host-sessions`), [Neon host](opc-neon-host.md), [Claude seats](opc-claude-seats.md) (`opc-claude-seats`,
+`opc-fork-lane`), [Desk rulings](opc-desk-rulings.md).
+
+**Session close / stop / carry / Room-reader seam baseline (`d2/part2` `6faeb5fc4c69891d85d6eaa115f0852c9766d44d`, tree
+`00f586742e12c329da53db7191d108b72cd18013`):** the built core close/stop/seating/carry writers
+(`scripts/engine/state/sessions.py` `request_close`, `stop`, `seat`, `_holder_cannot_act`, `close_failed_start`,
+`wait_for_no_passing`, `owes_work`, `next_generation`; `scripts/engine/state/messages.py` `_carry_impl`/`carry`,
+`_return_waiting_bound`) and the `Room` reader entry points those use (`scripts/engine/room.py` `open_sessions`,
+`session`, `seat`, `seat_holders`, `session_owes_work`, `messages`, `marks`, `warm_bases`) are drawn at the bottom of
+this page under **Session close, stop, carry, and Room-reader seam**. The host-side I-8 / U3-P7 stop actuator
+(`Host.stop_session` → `close_task.stop_generation`) at the same `6faeb5fc4` commit is drawn in
+[opc-claude-host-sessions.md](opc-claude-host-sessions.md) §0. For the companion CH-A/CH-P `Store`, `CoreExtensions`,
+`Keep`/`Undo`, and `opc-program-core.md` Before, see `origin/d2/part2` `73b1ebcec` (`ef87fb3ba`, grounded at `b39b91edf`,
+whose `engine/state/*` and `claude_headless/*` bytes match `6faeb5fc4` identically; `6faeb5fc4` adds `Room.warm_bases`).
+Unbuilt design (`CH-CUT`, `job:oc-seat-cutoff`, `seat_cutoff_close`, F5 `last_checkin_at`, paged `Room.open_sessions`)
+is excluded from the Before.
 
 **Committed core-state, Store, extension-registry, and Keep seam baseline (`d2/part2` `b39b91edf`, tree `42aef8e7a5ab37686349bfc4be84aaceb4177b3e`):**
 `scripts/engine/store.py` (static literal `SCHEMA_CODE_VERSIONS`: **12 kept** incl. `"state": (1, "kept")` and
@@ -1035,3 +1050,72 @@ flowchart TD
     SES -->|"stop: stance/quick seal; seat/next_gen/output: msgs"| T_PRG & T_MSG
     MSG --> T_MSG
 ```
+
+## Session close, stop, carry, and Room-reader seam (committed Before at `d2/part2` `6faeb5fc4`)
+
+**Committed Before identity:** `d2/part2` `6faeb5fc4c69891d85d6eaa115f0852c9766d44d` (tree
+`00f586742e12c329da53db7191d108b72cd18013`). Source files read directly from `6faeb5fc4`:
+`scripts/engine/state/sessions.py`, `scripts/engine/state/messages.py`, `scripts/engine/state/process.py`,
+`scripts/engine/state/schema.py`, `scripts/engine/room.py`, `config/field_ownership.toml` (and host-side
+`Host.stop_session` → `close_task.stop_generation` in [opc-claude-host-sessions.md](opc-claude-host-sessions.md) §0).
+
+### A. Core close, stop, seating/carry, and `_holder_cannot_act` (`scripts/engine/state/sessions.py`)
+
+```mermaid
+flowchart TD
+    subgraph CLOSE["request_close (sessions.py:1613) &amp; _close_session_attested (:1067)"]
+        RC_ACT["4 exact close actors at 6faeb5fc4:<br/>1. failed_start_by_host → 'claude-host' (close_failed_start :1120)<br/>2. attested_actor=True → identity.attested_unit + field_ownership.toml 'close':<br/>   app:* (excluded at 6faeb5fc4) or job:* STRICTLY requiring sessions.started_by_job == actor<br/>   (only job:oc-engine-daily &amp; job:oc-mem-claims list 'close'; zero timeout/cutoff logic)<br/>3. session check_caller(by, env)<br/>Optional expect_seat CAS: session caller holding role:primary or expect_seat only"]
+        RC_WR["Once-only UPDATE sessions SET close_requested_at, close_requested_by<br/>WHERE id = ? AND close_requested_at IS NULL [AND started_by_job = ?]<br/>+ bound X6 hooks · DOES NOT return or carry messages directly"]
+        WNP["wait_for_no_passing (sessions.py:1698)<br/>separate no-timeout poll: SELECT 1 FROM messages WHERE passed_to=? AND state='passing' LIMIT 1"]
+        HOST_STOP["Native process stop (separate step):<br/>Host.stop_session → close_task.stop_generation<br/>(opc-claude-host-sessions.md §0)"]
+        RC_ACT --> RC_WR
+        WNP -.->|"caller waits before native stop"| HOST_STOP
+        RC_WR -.->|"durable close fence"| HOST_STOP
+    end
+
+    subgraph STOP["stop (sessions.py:1461)"]
+        ST_WAIT["No-timeout level wait while covers is 'passing' to caller<br/>Store.write(seal_write_modules() if kind=='done' else 'state')"]
+        ST_NOOP["Requires msg.state=='passed' &amp; passed_to==caller<br/>Already-covered TOTAL NO-OP FIRST (covered_seq &gt;= passed_seq):<br/>returns changed=False · zero writes · stopped_at untouched · zero hooks"]
+        ST_CAS["CAS UPDATE sessions SET covered_seq, stop_kind, stopped_at<br/>WHERE id=? AND close_requested_at IS NULL AND covered_seq &lt; ?<br/>[AND generation=? for claude/antigravity]"]
+        ST_POST["If holding program:&lt;P&gt;: programs.set_stance<br/>If kind=='done' &amp; quick open program: check Room(tx.store).marks(kind='keep', tx=tx)<br/>→ empty ⇒ programs._seal_attested BEFORE own close/close_on_done (_close_session_attested + X6)<br/>owes_work(tx, caller) → bound X5"]
+        ST_WAIT --> ST_NOOP --> ST_CAS --> ST_POST
+    end
+
+    subgraph SEAT_CARRY["seat (sessions.py:1154), _holder_cannot_act (:1131), &amp; carry scope"]
+        HCA["_holder_cannot_act(holder, expect_holder_generation) (:1131)<br/>True if holder is None or close_requested_at IS NOT NULL;<br/>False if engine=='opencode' or expect_holder_generation missing/bool/mismatch;<br/>else read_process(pid, pid_start, boot_id) == 'gone' ONLY (not 'not known')"]
+        SEAT_AUTH["5 exact authority cases in tx:<br/>1 self-handoff · 2 role:primary | role:desk (program:) | role:allocator (program: + HCA)<br/>3 birth_program · 4 role:primary recovery (+ HCA) · 5 job:oc-standing-recover (+ HCA)<br/>Core X11 (protected program:) · bound X12 session_fence · O(log N) seat_number · first_input"]
+        CARRY_SEAT["Seat carry (sessions.py:1381–1390):<br/>SELECT id FROM messages WHERE passed_to=expect_holder AND state='passed'<br/>AND &quot;to&quot;=seat AND passed_seq &gt; current_holder.covered_seq<br/>→ messages._carry_impl (key='carry:&lt;id&gt;', copies root sender/record/delivery, skips superseded)<br/>DOES NOT carry passed direct-session messages (&quot;to&quot;=expect_holder)!"]
+        CARRY_GEN["Contrast · next_generation (sessions.py:1873–1884):<br/>carries same-session earlier-gen rows (passed_to=session, generation &lt; new_gen, passed_seq &gt; covered_seq)"]
+        SEAT_END["Program-seat gone: ring (claude/antigravity) or OpenCode superseded return;<br/>optional handoff_close_outgoing=True → _close_session_attested (X6); bound X2"]
+        HCA --> SEAT_AUTH --> CARRY_SEAT --> SEAT_END
+        CARRY_SEAT -.-> CARRY_GEN
+    end
+```
+
+### B. Room reader entry points used by close / stop / carry (`scripts/engine/room.py` at `6faeb5fc4`)
+
+```mermaid
+flowchart LR
+    subgraph ROOM_READERS["Strictly Read-Only Room Queries (scripts/engine/room.py @ 6faeb5fc4; @_query → check_reader_floors)"]
+        OS["Room.open_sessions (:1372)<br/>WHERE close_requested_at IS NULL<br/>(+ engine IN 3 engines when engine/parent/socket/program all None)<br/>indexes: idx_sessions_open_{engine,parent}_role, socket, program<br/>FETCHES &amp; PYTHON-SORTS ALL MATCHING ROWS BY id:<br/>NO limit · NO cursor · defaults live=True<br/>(_project_session_view: read_process, passing, rings, refused, turn;<br/>batches OpenCode active-list ≤1 call, skips OC messages; NO owes_work)"]
+        SES["Room.session (:1233)<br/>PK sessions(id) · 40 core cols (no binding_sha256)<br/>_project_session_view + owes_work (delegates to sessions.owes_work)<br/>live turn/idle_since/tokens only when live=True &amp; tx is None"]
+        SEAT_R["Room.seat (:1263) &amp; Room.seat_holders (:1295)<br/>INDEXED BY idx_sessions_seat_held (holds_seat=1)<br/>returns id, seat, seat_number, engine, program, close_requested_at, seat_input<br/>zero live probes"]
+        OWES["Room.session_owes_work (:1605)<br/>PK check → engine.state.sessions.owes_work<br/>(idx_messages_passing_passed_to + idx_messages_owes_work;<br/>excludes job:oc-base-warm, keeps null-sender carries)"]
+        MSGS["Room.messages (:1672)<br/>5 index-bounded paths: to, passed_to (passing/state), carry_of, supersedes, active state<br/>historical states (passed/returned) require positive limit"]
+        MARKS["Room.marks (:2503)<br/>supports tx= for in-tx reads (used by sessions.stop Keep check)<br/>zero nested snapshots"]
+        WARM["Room.warm_bases (:1335 · added before 6faeb5fc4)<br/>direct read of warm_bases (all by session ASC or exact PK)"]
+    end
+
+    DB[("engine.sqlite3<br/>sessions (9 idx) · messages (9 idx)<br/>mark_marks · warm_bases")]
+    PROC["engine.state.process.read_process<br/>alive | gone | not known"]
+
+    DB --> OS & SES & SEAT_R & OWES & MSGS & MARKS & WARM
+    PROC -.->|"process verdict"| OS & SES
+```
+
+**Not built at `6faeb5fc4` (unimplemented After — strictly excluded from Before):**
+- `CH-CUT` (`request_close` extension for `job:oc-seat-cutoff` / act `seat_cutoff_close`) and the seat-cutoff system job itself do not exist at `6faeb5fc4`.
+- F5 `session_supervision.last_checkin_at`, `oc.sh checkin`, and any core check-in/cutoff extension hook do not exist at `6faeb5fc4`.
+- Bounded `limit`/`cursor` paging on `Room.open_sessions` does not exist at `6faeb5fc4` (`open_sessions` fetches and sorts all matching rows in memory and defaults to `live=True`).
+- Waiting direct-session messages are not returned by `request_close` / `_close_session_attested` (only `BoundFillerContext.return_waiting` accepts `why='session_closed'` for a filler's own key prefix, and `programs.seal` returns waiting rows with `returned_why='sealed'`).
+

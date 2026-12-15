@@ -1115,7 +1115,7 @@ def _close_session_attested(
 #   id=engine.state.sessions@close_failed_start,
 #   slice_labels=opc-data-map,opc-program-core,opc-seat-lifecycle,
 #   kind=ast,
-#   comment=Claude-host close of its own failed new start: writes close_requested_by='claude-host' once plus bound X6 and returns close_requested_at float.,
+#   comment=Claude-host close of its own failed new start: writes close_requested_by='claude-host' once plus bound X6 (without mutating messages) and returns close_requested_at float.,
 # ]
 def close_failed_start(
     tx: Any,
@@ -1149,7 +1149,7 @@ def _holder_cannot_act(
 #   id=engine.state.sessions@seat,
 #   slice_labels=opc-data-map,opc-program-core,opc-seat-lifecycle,
 #   kind=ast,
-#   comment=Core seating CAS: checks all 5 authority cases in tx, program_mismatch, close_requested, core X11, and bound X12 session_fence, bounded O(log N) seat_number max via idx_sessions_seat_seat_number, first_input, carries copying delivery, gone: ring or OpenCode superseded return, optional handoff outgoing close + X6, and bound X2.,
+#   comment=Core seating CAS: checks all 5 authority cases in tx (via _holder_cannot_act: closed or absent True, OpenCode False, Claude/Antigravity read_process=='gone' only), program_mismatch, close_requested, core X11, and bound X12 session_fence; bounded O(log N) seat_number via idx_sessions_seat_seat_number; inserts first_input; carries only uncovered passed messages addressed to the seat (not direct-session passed messages) copying root sender, record, and delivery; emits gone: ring or OpenCode superseded return; optional handoff_close_outgoing -> X6; and bound X2.,
 # ]
 def seat(
     tx: Any,
@@ -1456,7 +1456,7 @@ def seat(
 #   id=engine.state.sessions@stop,
 #   slice_labels=opc-data-map,opc-program-core,opc-seat-lifecycle,
 #   kind=ast,
-#   comment=Core stop verb: no-timeout level wait on passing covers, Store.write(seal_write_modules()) on done, already-covered total no-op first, covered_seq CAS, stance, quick-lead auto-seal checking Room(tx.store).marks(kind='keep', tx=tx) before own close or close_on_done (X6), and owes_work -> X5.,
+#   comment=Core stop verb: no-timeout level wait while covers is passing, Store.write(seal_write_modules()) on done, already-covered total no-op first (leaves stopped_at and hooks untouched), covered_seq CAS (pinned to generation on Claude and Antigravity), program set_stance, quick-lead auto-seal checking Room(tx.store).marks(kind='keep', tx=tx) before own close or close_on_done (X6), and owes_work -> X5.,
 # ]
 def stop(
     store: Any,
@@ -1608,7 +1608,7 @@ def stop(
 #   id=engine.state.sessions@request_close,
 #   slice_labels=opc-data-map,opc-program-core,opc-seat-lifecycle,
 #   kind=ast,
-#   comment=Core close writer: enforces 4 exact close actors including an attested listed job matching started_by_job (zero timeout logic), expect_seat CAS, once-only close_requested_at, and bound X6.,
+#   comment=Core close writer: enforces 4 exact close actors (failed_start_by_host 'claude-host', attested app:* or listed job:* requiring sessions.started_by_job match with zero timeout or cutoff logic, or check_caller session), optional session-only expect_seat CAS, once-only close_requested_at and close_requested_by, and bound X6 without mutating messages (paired with no-timeout wait_for_no_passing).,
 # ]
 def request_close(
     tx: Any,
