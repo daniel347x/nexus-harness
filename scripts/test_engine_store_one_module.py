@@ -386,10 +386,11 @@ def test_unknown_schema_name_refused(tmp_path):
 
 def test_retired_names_admitted_until_cutover(tmp_path):
     retired_entries = {name: ver for name, (ver, status) in SCHEMA_CODE_VERSIONS.items() if status == "retired"}
-    assert len(retired_entries) == 21
-    # B4 exclusions: no desk.w4e_fixture, no mark.w4e_fixture, no login (state admitted at P2).
-    for excluded in ("desk.w4e_fixture", "mark.w4e_fixture", "login"):
-        assert excluded not in SCHEMA_CODE_VERSIONS
+    assert len(retired_entries) == 23
+    # Both 12-12 w4e fixture schemas are admitted retired until 7c drops them; login arrives later.
+    assert retired_entries["desk.w4e_fixture"] == 1
+    assert retired_entries["mark.w4e_fixture"] == 1
+    assert "login" not in SCHEMA_CODE_VERSIONS
 
     path = tmp_path / "retired.sqlite3"
     with Store.open(path) as store:
@@ -409,17 +410,50 @@ def test_retired_names_admitted_until_cutover(tmp_path):
     with Store.reader(path, raise_on_stale=True) as reader:
         assert reader.read("SELECT value FROM mark_meta WHERE key='ok'")[0][0] == "1"
 
-    # Excluded w4e fixture schema rows are NOT admitted at P1 (B4).
-    for excluded in ("desk.w4e_fixture", "mark.w4e_fixture"):
-        ex_path = tmp_path / f"{excluded}.sqlite3"
+    # Unlisted schema names (such as unmerged login or unknown fixtures) are still refused loudly.
+    for unlisted in ("login", "desk.unlisted_fixture"):
+        ex_path = tmp_path / f"{unlisted}.sqlite3"
         with Store.open(ex_path):
             pass
         raw = sqlite3.connect(ex_path)
-        raw.execute("INSERT INTO engine_schema VALUES (?, 1, 1.0, 0, 0)", (excluded,))
+        raw.execute("INSERT INTO engine_schema VALUES (?, 1, 1.0, 0, 0)", (unlisted,))
         raw.commit()
         raw.close()
-        with pytest.raises(StoreError, match=excluded):
+        with pytest.raises(StoreError, match=unlisted):
             Store.open(ex_path)
+
+
+def test_cutover_7a_runs_each_kept_schema(tmp_path):
+    """P1 pending check activated in 2h: cutover.apply_7a runs every kept schema built on this branch
+    (11 kept schemas incl. state v1 and warm v1, plus engine v10) idempotently with zero baton tables.
+    Unbuilt locked schemas (login, neon_gate, proxy, supervision, operations, F2 GC) register in their merges."""
+    from engine.state import cutover
+
+    path = tmp_path / "cutover_7a.sqlite3"
+    first = cutover.apply_7a(path)
+    second = cutover.apply_7a(path)
+
+    expected_kept = {k: v for k, (v, status) in SCHEMA_CODE_VERSIONS.items() if status == "kept"}
+    assert set(first["kept_schemas"]) == set(expected_kept) - {"engine"}
+    assert len(first["kept_schemas"]) == 11
+    assert first["engine_version"] == expected_kept["engine"] == 10
+    assert first["engine_floors"] == [10, 10]
+    for name in first["kept_schemas"]:
+        assert first["versions"][name] == expected_kept[name]
+    assert second["versions"] == first["versions"]
+    assert second["engine_floors"] == [10, 10]
+
+    with Store.reader(path, raise_on_stale=True) as reader:
+        rows = {
+            r["name"]: (int(r["version"]), int(r["min_writer_version"]), int(r["min_reader_version"]))
+            for r in reader.read("SELECT name, version, min_writer_version, min_reader_version FROM engine_schema")
+        }
+        assert set(rows) == set(expected_kept)
+        assert rows["engine"] == (10, 10, 10)
+        assert rows["state"] == (1, 1, 1)
+        assert rows["warm"][0] == 1
+        for baton in cutover.BATON_TABLES:
+            assert not reader.table_exists(baton)
 
 
 def test_kept_schema_steps_name_no_baton_table():

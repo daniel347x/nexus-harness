@@ -43,7 +43,6 @@ import yaml
 
 from anchor_ids import try_parse_handle
 from engine.store import SCHEMA_CODE_VERSIONS, StaleBuildError, Store, StoreError, default_path
-import oc_view
 from workflowy_invocation import WorkflowyToolError, tool_error
 
 BOOKKEEPING_SCHEMA_NAME = "prog.bookkeeping"
@@ -833,7 +832,12 @@ async def publish_batons(
     check_7a_ready(db_path)
 
     clock = now_fn or (lambda: datetime.now(timezone.utc))
-    factory = client_factory or oc_view.Workflowy
+    if client_factory is None:
+        import oc_view
+
+        factory = oc_view.Workflowy
+    else:
+        factory = client_factory
     activation_id = activation_record.stem
 
     store = Store.open(db_path)

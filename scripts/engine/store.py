@@ -51,7 +51,7 @@ _EXACT_MODULE_TABLES: dict[str, frozenset[str]] = {
 #   id=engine-store@SCHEMA_CODE_VERSIONS,
 #   slice_labels=opc-engine,opc-data-map,
 #   kind=ast,
-#   comment=One static literal code-version table mapping every admitted engine_schema name to (version, 'kept' | 'retired') with 12 kept (including state:1 and prog.records:3; no archive schema) + 21 retired, no lazy import and no default 0; enforces StoreError (unlisted name) vs StaleBuildError (floor exceeded) at Store.open, inside Store.write's outermost BEGIN IMMEDIATE, and in Store.check_reader_floors.,
+#   comment=One static literal code-version table mapping every admitted engine_schema name to (version, 'kept' | 'retired') with 12 kept (including state:1 and prog.records:3; no archive schema) + 23 retired (including desk.w4e_fixture and mark.w4e_fixture), no lazy import and no default 0; enforces StoreError (unlisted name) vs StaleBuildError (floor exceeded) at Store.open, inside Store.write's outermost BEGIN IMMEDIATE, and in Store.check_reader_floors.,
 # ]
 SCHEMA_CODE_VERSIONS: dict[str, tuple[int, str]] = {
     # Kept schemas at P2 (12 literal entries; state present, login arrives later)
@@ -67,7 +67,7 @@ SCHEMA_CODE_VERSIONS: dict[str, tuple[int, str]] = {
     "prog.reports": (1, "kept"),
     "relay": (1, "kept"),
     "warm": (1, "kept"),
-    # Retired schemas admitted at pin versions until cutover step 7c (21 literal entries; B4 excludes w4e fixtures)
+    # Retired schemas admitted at pin versions until cutover step 7c (23 literal entries; includes w4e fixtures)
     "seats.tenures": (3, "retired"),
     "seats.duties": (1, "retired"),
     "seats.coverage": (1, "retired"),
@@ -89,6 +89,8 @@ SCHEMA_CODE_VERSIONS: dict[str, tuple[int, str]] = {
     "dk": (1, "retired"),
     "prog.bookkeeping": (1, "retired"),
     "prog.rows": (1, "retired"),
+    "desk.w4e_fixture": (1, "retired"),
+    "mark.w4e_fixture": (1, "retired"),
 }
 
 STORE_DIR_ENV = "OC_ENGINE_DIR"
@@ -398,7 +400,7 @@ def _is_unadmitted_git_checkout() -> bool:
 #   id=engine@Store,
 #   slice_labels=opc-engine,opc-data-map,opc-stores,
 #   kind=ast,
-#   comment=One SQLite store across MODULES (engine, state, seats, desk, alloc, mark, prog, relay, warm) with exact-table authorization for state ({programs, sessions, messages, cutover}), warm, and seats and prefix authorization for the rest, single-module or static pair writes (desk+state, alloc+state), live-store open refusals before mkdir/connect/schema, static literal SCHEMA_CODE_VERSIONS (12 kept incl. state:1 and prog.records:3 + 21 retired), ENGINE_SCHEMA step 10 (floors 10/10, drops cut engine tables, no engine_events or restore-marker reads), all-row checks in Store.__init__ and check_reader_floors, and engine-plus-wanted writer-floor checks inside outermost BEGIN IMMEDIATE.,
+#   comment=One SQLite store across MODULES (engine, state, seats, desk, alloc, mark, prog, relay, warm) with exact-table authorization for state ({programs, sessions, messages, cutover}), warm, and seats and prefix authorization for the rest, single-module or static pair writes (desk+state, alloc+state), one-time C7 stage 7c cutover_write() entry, live-store open refusals before mkdir/connect/schema, static literal SCHEMA_CODE_VERSIONS (12 kept incl. state:1 and prog.records:3 + 23 retired), ENGINE_SCHEMA step 10 (floors 10/10, drops cut engine tables, no engine_events or restore-marker reads), all-row checks in Store.__init__ and check_reader_floors, and engine-plus-wanted writer-floor checks inside outermost BEGIN IMMEDIATE.,
 # ]
 class Store:
     """One engine store: one SQLite connection enforcing I-1's module/pair authority, static literal schema floors,
@@ -828,6 +830,54 @@ class Store:
                 self._rollback()
                 raise
 
+    @contextmanager
+    def cutover_write(self) -> Iterator["CutoverTx"]:
+        """One trusted transaction solely for ``engine/state/cutover.py`` stage 7c (deleted with it at C7 step 11)."""
+        if getattr(self, "read_only", False):
+            raise WriteRefused("a read never writes")
+        with self._held():
+            if self._read_tx is not None:
+                raise StoreError("a cutover write inside an open read_snapshot()")
+            if self._tx is not None:
+                raise StoreError("a cutover write inside an open write transaction")
+            self._run("PRAGMA foreign_keys=ON")
+            fk_row = self._run("PRAGMA foreign_keys").fetchone()
+            if fk_row is None or int(fk_row[0]) != 1:
+                raise StoreError("cutover_write requires PRAGMA foreign_keys=ON")
+            self._run("BEGIN IMMEDIATE")
+            try:
+                self._enforce_writer_floors(frozenset({"engine", "state"}))
+            except BaseException:
+                self._rollback()
+                raise
+            tx = self._tx = CutoverTx(self)
+            try:
+                yield tx
+            except BaseException:
+                tx._active = False
+                self._tx = None
+                self._rollback()
+                raise
+            try:
+                fk_rows = self._run("PRAGMA foreign_key_check").fetchall()
+                if fk_rows:
+                    raise StoreError(
+                        f"foreign_key_check failed in cutover_write: {[tuple(r) for r in fk_rows[:5]]}"
+                    )
+            except BaseException:
+                tx._active = False
+                self._tx = None
+                self._rollback()
+                raise
+            tx._active = False
+            self._tx = None
+            try:
+                self._run("COMMIT")
+            except BaseException:
+                self._rollback()
+                raise
+            self._hydrate_schema_table()
+
     def read(self, sql: str, args: Sequence = ()) -> list[sqlite3.Row]:
         """Rows of one statement; any write through it is refused."""
         with self._held():
@@ -1240,3 +1290,27 @@ class Tx:
     def _open(self) -> None:
         if not self._active or self.store._tx is not self:
             raise StoreError("this transaction has ended")
+
+
+class CutoverTx:
+    """One trusted transaction handle used solely by ``engine/state/cutover.py`` stage 7c (deleted at C7 step 11)."""
+
+    def __init__(self, store: Store):
+        self.store = store
+        self.modules: frozenset[str] = frozenset()
+        self.module: str = "cutover"
+        self._active: bool = True
+
+    def execute(self, sql: str, args: Sequence = ()) -> sqlite3.Cursor:
+        with self.store._held():
+            self._open()
+            return self.store._execute(_TRUSTED, sql, args, "cutover write refused")
+
+    def executemany(self, sql: str, rows: Sequence[Sequence]) -> sqlite3.Cursor:
+        with self.store._held():
+            self._open()
+            return self.store._execute(_TRUSTED, sql, rows, "cutover write refused", many=True)
+
+    def _open(self) -> None:
+        if not self._active or self.store._tx is not self:
+            raise StoreError("this cutover transaction has ended")
