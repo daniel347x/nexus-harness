@@ -39,7 +39,7 @@ import session_ids  # noqa: E402
 from engine import identity  # noqa: E402
 from engine.identity import IdentityRefused  # noqa: E402
 from engine.room import Room  # noqa: E402
-from engine.state import StateRefused, messages as state_messages, sessions as state_sessions  # noqa: E402
+from engine.state import StateRefused, close_write_modules, messages as state_messages, sessions as state_sessions  # noqa: E402
 from engine.store import StaleBuildError, Store  # noqa: E402
 
 
@@ -2486,7 +2486,7 @@ def cmd_close(
         sess = _require_room_session(target_room, a.sid, live=False)
         engine = sess["engine"]
         try:
-            with target_store.write("state") as tx:
+            with target_store.write(close_write_modules()) as tx:
                 state_sessions.request_close(tx, session=a.sid, env=env)
                 closed_ans = target_room.session(a.sid, tx=tx, live=False)
         except StateRefused as exc:
