@@ -203,14 +203,13 @@ def test_spike_ends_by_its_own_time():
 
 
 def test_prune_never_deletes_effective_directive():
-    """prune_step deletes >90d superseded directives, released/lifted holds, and expired spikes; never effective directives, policy, or global closures."""
+    """prune_step deletes >90d superseded directives, released/lifted holds, and expired spikes; never effective directives or policy."""
     store = Store.memory()
     try:
         alloc = Allocator(store)
         now = 1_800_000_000.0
         old = now - PRUNE_DIRECTIVE_SECONDS - 100.0
         fresh = now - 3600.0
-        sha = "c" * 64
         with store.write("alloc") as tx:
             tx.execute(
                 "INSERT INTO alloc_program_policy(program, state, updated_by, updated_at, version) "
@@ -218,22 +217,17 @@ def test_prune_never_deletes_effective_directive():
                 (old,),
             )
             tx.execute(
-                "INSERT INTO alloc_global_closures(id, closed_families, version, updated_by, updated_at) "
-                "VALUES (1, '[\"go\"]', 1, 'cc-alloc', ?)",
-                (old,),
-            )
-            tx.execute(
                 "INSERT INTO alloc_directives("
-                "directive_id, directive_version, payload_sha256, program, verb, disposition, "
+                "directive_id, directive_version, program, verb, disposition, "
                 "supersedes_directive_id, message_id, has_lines, lines, lines_held_by_dan, "
                 "has_audit_level, audit_level, has_seats, has_closed_families, closed_families_json, "
                 "has_wait, wait_until, wait_reason, wait_account, why, "
                 "has_line_summary, line_summary, has_message_body, message_body, created_at, created_by"
                 ") VALUES ("
-                "'d-sup-old', 1, ?, '[ap:PRN001]', 'run', 'superseded', NULL, 'M-1', 0, NULL, 0, "
+                "'d-sup-old', 1, '[ap:PRN001]', 'run', 'superseded', NULL, 'M-1', 0, NULL, 0, "
                 "0, NULL, 1, 0, NULL, 0, NULL, '', '', 'old', 0, NULL, 0, NULL, ?, 'cc-alloc'"
                 ")",
-                (sha, old),
+                (old,),
             )
             tx.execute(
                 "INSERT INTO alloc_directive_seats(directive_id, role_or_ladder, rank_order, agent, account, slot_count) "
@@ -241,29 +235,29 @@ def test_prune_never_deletes_effective_directive():
             )
             tx.execute(
                 "INSERT INTO alloc_directives("
-                "directive_id, directive_version, payload_sha256, program, verb, disposition, "
+                "directive_id, directive_version, program, verb, disposition, "
                 "supersedes_directive_id, message_id, has_lines, lines, lines_held_by_dan, "
                 "has_audit_level, audit_level, has_seats, has_closed_families, closed_families_json, "
                 "has_wait, wait_until, wait_reason, wait_account, why, "
                 "has_line_summary, line_summary, has_message_body, message_body, created_at, created_by"
                 ") VALUES ("
-                "'d-eff-old', 2, ?, '[ap:PRN001]', 'run', 'effective', 'd-sup-old', 'M-2', 0, NULL, 0, "
+                "'d-eff-old', 2, '[ap:PRN001]', 'run', 'effective', 'd-sup-old', 'M-2', 0, NULL, 0, "
                 "0, NULL, 0, 0, NULL, 0, NULL, '', '', 'still effective', 0, NULL, 0, NULL, ?, 'cc-alloc'"
                 ")",
-                (sha, old),
+                (old,),
             )
             tx.execute(
                 "INSERT INTO alloc_directives("
-                "directive_id, directive_version, payload_sha256, program, verb, disposition, "
+                "directive_id, directive_version, program, verb, disposition, "
                 "supersedes_directive_id, message_id, has_lines, lines, lines_held_by_dan, "
                 "has_audit_level, audit_level, has_seats, has_closed_families, closed_families_json, "
                 "has_wait, wait_until, wait_reason, wait_account, why, "
                 "has_line_summary, line_summary, has_message_body, message_body, created_at, created_by"
                 ") VALUES ("
-                "'d-sup-fresh', 1, ?, '[ap:PRN002]', 'run', 'superseded', NULL, 'M-3', 0, NULL, 0, "
+                "'d-sup-fresh', 1, '[ap:PRN002]', 'run', 'superseded', NULL, 'M-3', 0, NULL, 0, "
                 "0, NULL, 0, 0, NULL, 0, NULL, '', '', 'recent', 0, NULL, 0, NULL, ?, 'cc-alloc'"
                 ")",
-                (sha, fresh),
+                (fresh,),
             )
             _seed_queue(tx, "q-prn", "[ap:PRN001]", now=old)
             _seed_hold(tx, "h-rel-old", "q-prn", program="[ap:PRN001]", state="released", release_kind="manual",
@@ -297,7 +291,6 @@ def test_prune_never_deletes_effective_directive():
         assert store.read("SELECT * FROM alloc_spike_families WHERE spike_id='spk-exp-old'") == []
 
         assert len(store.read("SELECT * FROM alloc_program_policy WHERE program='[ap:PRN001]'")) == 1
-        assert len(store.read("SELECT * FROM alloc_global_closures WHERE id=1")) == 1
     finally:
         store.close()
 

@@ -221,7 +221,7 @@ class HoldRecord(_Record):
 
 @dataclass(frozen=True)
 class SpikeRecord(_Record):
-    """One planned heavy-spend spike (step 4: paired started_at/started_by)."""
+    """One planned heavy-spend spike (step 4)."""
 
     spike_id: str
     label: str
@@ -229,8 +229,6 @@ class SpikeRecord(_Record):
     release_by: float
     pace: float
     state: str
-    started_at: float | None = None
-    started_by: str | None = None
     cancelled_at: float | None = None
     cancelled_by: str | None = None
     note: str = ""
@@ -279,7 +277,6 @@ class DirectiveRecord(_Record):
 
     directive_id: str = ""
     directive_version: int = 1
-    payload_sha256: str = ""
     program: str = ""
     verb: str = "run"
     disposition: str = "effective"
@@ -319,24 +316,3 @@ class DirectiveSeat(_Record):
     agent: str = ""
     account: str = ""
     slot_count: int = 1
-
-
-@dataclass(frozen=True)
-class GlobalClosuresRecord(_Record):
-    """Singleton global pool closures row (alloc_global_closures)."""
-
-    id: int = 1
-    closed_families: tuple | None = None
-    version: int = 1
-    updated_by: str = ""
-    updated_at: float = 0.0
-
-    _JSON_COLUMNS: ClassVar[tuple] = ("closed_families",)
-
-
-@dataclass(frozen=True)
-class SessionBackgroundRecord(_Record):
-    """Session background classification row (alloc_session_background)."""
-
-    session_id: str = ""
-    classification: str = "not_recorded"

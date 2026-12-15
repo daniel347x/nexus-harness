@@ -9,7 +9,6 @@ from __future__ import annotations
 from collections.abc import Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
-import hashlib
 import json
 import math
 import re
@@ -246,40 +245,11 @@ def _update_row(tx, table, key, data, expected_version=UNSET):
         raise ConflictError(f"{table}: stale version or missing row")
 
 
-def _directive_payload(program: str, expected_version: int, record: DirectiveRecord, seats) -> str:
-    """Hash only caller inputs for one step-4 directive commit."""
-    payload = {
-        "program": program,
-        "expected_version": int(expected_version),
-        "verb": record.verb,
-        "has_lines": int(bool(record.has_lines)),
-        "lines": record.lines if record.has_lines else None,
-        "lines_held_by_dan": int(bool(record.lines_held_by_dan)),
-        "has_audit_level": int(bool(record.has_audit_level)),
-        "audit_level": record.audit_level if record.has_audit_level else None,
-        "has_seats": int(bool(record.has_seats)),
-        "seats": [[str(s.role_or_ladder), int(s.rank_order), str(s.agent), str(s.account), int(s.slot_count)]
-                  for s in seats],
-        "has_closed_families": int(bool(record.has_closed_families)),
-        "closed_families": list(record.closed_families) if record.has_closed_families else None,
-        "has_wait": int(bool(record.has_wait)),
-        "wait_until": record.wait_until if record.has_wait else None,
-        "wait_reason": record.wait_reason,
-        "wait_account": record.wait_account,
-        "why": record.why,
-        "has_line_summary": int(bool(record.has_line_summary)),
-        "line_summary": record.line_summary if record.has_line_summary else None,
-        "has_message_body": int(bool(record.has_message_body)),
-        "message_body": record.message_body if record.has_message_body else None,
-    }
-    return hashlib.sha256(_dump(payload).encode("utf-8")).hexdigest()
-
-
 # @beacon[
 #   id=engine-alloc@Allocator,
 #   slice_labels=opc-allocator,opc-mail,opc-engine,
 #   kind=ast,
-#   comment=Sole writer of the allocator's 13 step-4 SQLite tables (floors 4/4, zero look tables, zero legacy import gate, zero engine_events writes): owns kept queue/hold/spike/ladder mutators, directive commit on ('alloc', 'state'), and the bounded keep-job passes reconcile_step(limit=50) and prune_step(limit=50) over alloc's own rows only.,
+#   comment=Sole writer of the allocator's 11 step-4 SQLite tables (floors 4/4, zero look tables, zero legacy import gate, zero engine_events writes): owns kept queue/hold/spike/ladder mutators, directive commit on ('alloc', 'state'), and the bounded keep-job passes reconcile_step(limit=50) and prune_step(limit=50) over alloc's own rows only.,
 # ]
 class Allocator:
     """The sole writer of the allocator's step-4 SQLite tables."""
@@ -373,7 +343,6 @@ class Allocator:
                 raise ConflictError("stale_directive_version")
             new_version = current_version + 1
             directive_id = f"directive:{prog}:{new_version}"
-            payload_sha256 = _directive_payload(prog, current_version, record, seat_records)
 
             prev_policy_row = tx.execute(
                 "SELECT * FROM alloc_program_policy WHERE program=?",
@@ -468,7 +437,6 @@ class Allocator:
             directive_row = {
                 "directive_id": directive_id,
                 "directive_version": new_version,
-                "payload_sha256": payload_sha256,
                 "program": prog,
                 "verb": record.verb,
                 "disposition": "effective",
@@ -566,7 +534,7 @@ class Allocator:
     #   id=engine-alloc@prune_step,
     #   slice_labels=opc-allocator,opc-engine,
     #   kind=ast,
-    #   comment=One bounded 90-day retention pass (limit=50 per family) in one Store.write('alloc') transaction: deletes superseded directives older than 90d (never effective directives, alloc_program_policy, or alloc_global_closures), released/lifted holds older than 90d, and expired or cancelled spikes older than 90d, with child rows cascading and zero engine_events writes.,
+    #   comment=One bounded 90-day retention pass (limit=50 per family) in one Store.write('alloc') transaction: deletes superseded directives older than 90d (never effective directives or alloc_program_policy), released/lifted holds older than 90d, and expired or cancelled spikes older than 90d, with child rows cascading and zero engine_events writes.,
     # ]
     def prune_step(self, now=None, *, after=None, limit: int = 50) -> PruneResult:
         """Delete at most ``limit`` rows per expired (>90d) family; → PruneResult."""

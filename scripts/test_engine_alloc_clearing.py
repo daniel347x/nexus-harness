@@ -1,9 +1,8 @@
 """Contract tests for Unit 6 checkpoint 6c: breaking step 4 clearing, dropped look tables, and schema floors.
 
 Covers U6-P5 (retired import/admission gate) and U6-P6 (breaking step 4 clearing all kept rows, dropping
-the 6 look tables, removing all DDL defaults and inert columns, creating alloc_global_closures and F3's
-alloc_session_background, and raising alloc's writer/reader floors to 4) strictly against private
-Store.memory() / tmp_path stores.
+the 6 look tables, removing all DDL defaults and inert columns, and raising alloc's writer/reader floors
+to 4) strictly against private Store.memory() / tmp_path stores.
 """
 from __future__ import annotations
 
@@ -14,7 +13,6 @@ import pytest
 
 from engine.alloc.schema import ALLOC_TABLES, SCHEMA, SCHEMA_NAME, ensure
 from engine.alloc.store import Allocator
-from engine.state.schema import ensure as ensure_state
 from engine.store import SCHEMA_CODE_VERSIONS, StaleBuildError, Store
 
 SCRIPTS = Path(__file__).resolve().parent
@@ -30,7 +28,6 @@ DROPPED_LOOK_TABLES = (
 
 KEPT_STEP_4_TABLES = (
     "alloc_program_policy",
-    "alloc_global_closures",
     "alloc_queue",
     "alloc_holds",
     "alloc_hold_blockers",
@@ -41,7 +38,6 @@ KEPT_STEP_4_TABLES = (
     "alloc_ladder_rungs",
     "alloc_directives",
     "alloc_directive_seats",
-    "alloc_session_background",
 )
 
 
@@ -158,7 +154,7 @@ def test_clearing_step_empties_the_tables(tmp_path: Path):
 
 
 def test_look_tables_dropped():
-    """Step 4 drops all 6 look tables and leaves strictly the 13 kept tables (incl. global closures & session bg)."""
+    """Step 4 drops all 6 look tables and leaves strictly the 11 kept tables."""
     store = Store.memory()
     try:
         _populate_v3_store(store)
@@ -184,7 +180,6 @@ def test_directive_carries_message_id():
         for required in (
             "directive_id",
             "directive_version",
-            "payload_sha256",
             "program",
             "verb",
             "disposition",
@@ -197,7 +192,7 @@ def test_directive_carries_message_id():
             "closed_families_json",
         ):
             assert required in cols, f"missing column {required}"
-        for dropped in ("look_id", "rendered_text"):
+        for dropped in ("look_id", "rendered_text", "payload_sha256"):
             assert dropped not in cols, f"dropped column still present: {dropped}"
         assert cols["directive_version"]["notnull"] == 1
         assert cols["message_id"]["notnull"] == 1
@@ -207,20 +202,18 @@ def test_directive_carries_message_id():
         assert all(fk["table"] != "msg_messages" for fk in fks)
         assert all(fk["from"] != "message_id" for fk in fks)
 
-        sha = "b" * 64
         with store.write("alloc") as tx:
             tx.execute(
                 "INSERT INTO alloc_directives("
-                "directive_id, directive_version, payload_sha256, program, verb, disposition, "
+                "directive_id, directive_version, program, verb, disposition, "
                 "supersedes_directive_id, message_id, has_lines, lines, lines_held_by_dan, "
                 "has_audit_level, audit_level, has_seats, has_closed_families, closed_families_json, "
                 "has_wait, wait_until, wait_reason, wait_account, why, "
                 "has_line_summary, line_summary, has_message_body, message_body, created_at, created_by"
                 ") VALUES ("
-                "'d-1', 1, ?, '[ap:DIR001]', 'run', 'effective', NULL, 'M-42', 0, NULL, 0, "
+                "'d-1', 1, '[ap:DIR001]', 'run', 'effective', NULL, 'M-42', 0, NULL, 0, "
                 "0, NULL, 0, 0, NULL, 0, NULL, '', '', 'steady', 0, NULL, 0, NULL, 100.0, 'cc-alloc'"
-                ")",
-                (sha,),
+                ")"
             )
 
         for bad_disposition in ("proposed", "withdrawn"):
@@ -228,16 +221,16 @@ def test_directive_carries_message_id():
                 with store.write("alloc") as tx:
                     tx.execute(
                         "INSERT INTO alloc_directives("
-                        "directive_id, directive_version, payload_sha256, program, verb, disposition, "
+                        "directive_id, directive_version, program, verb, disposition, "
                         "supersedes_directive_id, message_id, has_lines, lines, lines_held_by_dan, "
                         "has_audit_level, audit_level, has_seats, has_closed_families, closed_families_json, "
                         "has_wait, wait_until, wait_reason, wait_account, why, "
                         "has_line_summary, line_summary, has_message_body, message_body, created_at, created_by"
                         ") VALUES ("
-                        "'d-bad', 2, ?, '[ap:DIR001]', 'run', ?, NULL, 'M-43', 0, NULL, 0, "
+                        "'d-bad', 2, '[ap:DIR001]', 'run', ?, NULL, 'M-43', 0, NULL, 0, "
                         "0, NULL, 0, 0, NULL, 0, NULL, '', '', 'bad', 0, NULL, 0, NULL, 101.0, 'cc-alloc'"
                         ")",
-                        (sha, bad_disposition),
+                        (bad_disposition,),
                     )
 
         # Blank message_body with has_message_body=1 is rejected by CHECK.
@@ -245,16 +238,15 @@ def test_directive_carries_message_id():
             with store.write("alloc") as tx:
                 tx.execute(
                     "INSERT INTO alloc_directives("
-                    "directive_id, directive_version, payload_sha256, program, verb, disposition, "
+                    "directive_id, directive_version, program, verb, disposition, "
                     "supersedes_directive_id, message_id, has_lines, lines, lines_held_by_dan, "
                     "has_audit_level, audit_level, has_seats, has_closed_families, closed_families_json, "
                     "has_wait, wait_until, wait_reason, wait_account, why, "
                     "has_line_summary, line_summary, has_message_body, message_body, created_at, created_by"
                     ") VALUES ("
-                    "'d-blank', 3, ?, '[ap:DIR001]', 'run', 'superseded', NULL, 'M-44', 0, NULL, 0, "
+                    "'d-blank', 3, '[ap:DIR001]', 'run', 'superseded', NULL, 'M-44', 0, NULL, 0, "
                     "0, NULL, 0, 0, NULL, 0, NULL, '', '', 'blank', 0, NULL, 1, '   ', 102.0, 'cc-alloc'"
-                    ")",
-                    (sha,),
+                    ")"
                 )
     finally:
         store.close()
@@ -309,21 +301,17 @@ def test_old_build_refused(tmp_path: Path):
         bump.commit()
         bump.close()
         with pytest.raises(StaleBuildError) as write_exc:
-            with writer.write("alloc") as tx:
-                tx.execute(
-                    "INSERT INTO alloc_global_closures(id, closed_families, version, updated_by, updated_at) "
-                    "VALUES (1, NULL, 1, 'cc-1', 1.0)"
-                )
+            with writer.write("alloc"):
+                pass
         assert write_exc.value.schema_name == "alloc"
     finally:
         writer.close()
 
 
 def test_no_ddl_defaults_dead_queue_cols_or_company_facing_tier():
-    """All 13 kept tables have zero DDL DEFAULTs; step-4 columns and CHECK/FK constraints match U6-P6 + F3."""
+    """All 11 kept tables have zero DDL DEFAULTs; step-4 columns and CHECK constraints match U6-P6."""
     store = Store.memory()
     try:
-        ensure_state(store)
         ensure(store)
 
         ddl_defaults = []
@@ -358,19 +346,11 @@ def test_no_ddl_defaults_dead_queue_cols_or_company_facing_tier():
         assert {"owner_seat", "created_by"} <= h_cols
         assert "owner_kind" not in h_cols
 
-        # alloc_spikes: started_at + started_by paired CHECK; zero 'started' state or first_spend_at.
+        # alloc_spikes: zero 'started' state, started_at/started_by, or first_spend_at.
         s_cols = {col["name"] for col in store.read("PRAGMA table_info(alloc_spikes)")}
-        assert {"started_at", "started_by"} <= s_cols
+        assert "started_at" not in s_cols and "started_by" not in s_cols
         assert "first_spend_at" not in s_cols
 
-        with pytest.raises(sqlite3.IntegrityError):
-            with store.write("alloc") as tx:
-                tx.execute(
-                    "INSERT INTO alloc_spikes("
-                    "spike_id, label, starts_at, release_by, pace, state, started_at, started_by, "
-                    "note, version, updated_at, updated_by"
-                    ") VALUES ('spk-half', 'x', 10.0, 20.0, 0.5, 'pending', 12.0, NULL, '', 1, 10.0, 'cc-1')"
-                )
         with pytest.raises(sqlite3.IntegrityError):
             with store.write("alloc") as tx:
                 tx.execute(
@@ -398,33 +378,6 @@ def test_no_ddl_defaults_dead_queue_cols_or_company_facing_tier():
                     "INSERT INTO alloc_ladder_rungs("
                     "ladder_id, tier, ordinal, agent, model, effort, account, route_pool, banned"
                     ") VALUES ('lad-1', 'company_facing', 0, 'ag-1', 'm', 'high', '', '', 0)"
-                )
-
-        # alloc_session_background: REFERENCES sessions(id) + closed classification CHECK.
-        bg_fks = store.read("PRAGMA foreign_key_list(alloc_session_background)")
-        assert any(fk["table"] == "sessions" and fk["from"] == "session_id" and fk["to"] == "id" for fk in bg_fks)
-
-        with pytest.raises(sqlite3.IntegrityError):
-            with store.write("alloc") as tx:
-                tx.execute(
-                    "INSERT INTO alloc_session_background(session_id, classification) "
-                    "VALUES ('cc-missing', 'background')"
-                )
-
-        with store.write("state") as tx:
-            tx.execute(
-                "INSERT INTO sessions(id, engine, role, holds_seat, covered_seq, close_on_done) "
-                "VALUES ('cc-bg-1', 'claude', 'worker', 0, 0, 0)"
-            )
-        with store.write("alloc") as tx:
-            tx.execute(
-                "INSERT INTO alloc_session_background(session_id, classification) "
-                "VALUES ('cc-bg-1', 'background')"
-            )
-        with pytest.raises(sqlite3.IntegrityError):
-            with store.write("alloc") as tx:
-                tx.execute(
-                    "UPDATE alloc_session_background SET classification = 'invalid' WHERE session_id = 'cc-bg-1'"
                 )
     finally:
         store.close()
