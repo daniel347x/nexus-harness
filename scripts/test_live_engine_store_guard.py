@@ -3,6 +3,7 @@ account's live engine.sqlite3 by any path, URI or OC_ENGINE_DIR; the refusal com
 never a silent redirect, and a test that swallows it still fails. Nothing here opens the real live store: the real path
 is only ever named to the audit event, and the real connections go to a stand-in under tmp_path."""
 import os
+from pathlib import Path
 import sqlite3
 import sys
 
@@ -10,6 +11,7 @@ import pytest
 
 import conftest
 from engine import store as stores
+from engine.room import Room
 
 
 def test_the_guard_names_the_live_store_as_the_store_module_does():
@@ -38,6 +40,7 @@ def test_with_oc_engine_dir_unset_the_engine_s_own_openers_are_refused_never_red
     stand_in.touch()   # an empty file is an empty SQLite database; Store.reader() wants an existing file
     monkeypatch.delenv("OC_ENGINE_DIR")
     monkeypatch.setenv("XDG_STATE_HOME", str(state))
+    assert conftest._LIVE_ENGINE_STORE == stores._canonical_live_path()
     monkeypatch.setattr(conftest, "_LIVE_ENGINE_STORE", stand_in.resolve())
     assert stores.default_path() == stand_in
     before = len(conftest._LIVE_ENGINE_STORE_OPENS)
@@ -47,12 +50,29 @@ def test_with_oc_engine_dir_unset_the_engine_s_own_openers_are_refused_never_red
         stores.Store.open()   # passes the store's own check (it names the real account path), refused here
     with pytest.raises(conftest.LiveEngineStoreRefused):
         sqlite3.connect(stand_in)   # an ad-hoc connection
-    assert [path for _, path in conftest._LIVE_ENGINE_STORE_OPENS[before:]] == [str(stand_in.resolve())] * 3
+    with pytest.raises(conftest.LiveEngineStoreRefused):
+        Room.open()   # the real Room reader reaches the same audit hook before SQLite opens it
+    assert [path for _, path in conftest._LIVE_ENGINE_STORE_OPENS[before:]] == [str(stand_in.resolve())] * 4
     del conftest._LIVE_ENGINE_STORE_OPENS[before:]
     assert stand_in.stat().st_size == 0
     assert sorted(p.name for p in stand_in.parent.iterdir()) == ["engine.sqlite3"]   # no -wal, no -shm
     with stores.Store.open(tmp_path / "private" / "engine.sqlite3") as private:   # a private store opens as ever
         assert private.read("PRAGMA journal_mode")[0][0] == "wal"
+
+
+def test_private_engine_directory_is_in_force():
+    assert os.environ.get("OC_ENGINE_DIR")
+    expected = Path(os.environ["OC_ENGINE_DIR"]) / stores.FILE_NAME
+    assert stores.default_path() == expected
+    assert expected.resolve() != stores._canonical_live_path()
+    with stores.Store.open() as private:
+        assert private.path.resolve() == expected.resolve()
+    room = Room.open()
+    try:
+        assert room.store.path.resolve() == expected.resolve()
+    finally:
+        room.store.close()
+    assert conftest._LIVE_ENGINE_STORE_OPENS == []
 
 
 def test_a_swallowed_refusal_still_fails_the_test():
