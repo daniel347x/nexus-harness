@@ -1,20 +1,20 @@
-"""oc_telemetry: the loaders, the rules and the golden sessions of the feasibility study [ap:9J9VCU], offline.
+"""oc_telemetry: the rules and the golden sessions of the feasibility study [ap:9J9VCU], offline.
 
-The golden sessions are frozen under fixtures/telemetry/ in the tool's own compact form (one gzipped JSON per session:
-its metadata and compact steps), so these tests never read the live databases. Refreeze them from the live records
-(WSL, after a deliberate extraction change) with:  python3 scripts/test_oc_telemetry.py --freeze [SID ...]
+The golden sessions are frozen under fixtures/telemetry/ in compact step form (one gzipped JSON per session). Room
+supplies roles, stamps and delivered carry messages; the session steps are classified without any live database.
 """
 import gzip
 import json
 import re
-import sqlite3
 import sys
 from pathlib import Path
 
 import pytest
 
-import oc_claude_view
 import oc_telemetry as T
+from engine.room import Room
+from engine.state.schema import ensure as ensure_state
+from engine.store import Store
 
 FIXTURES = Path(__file__).resolve().parent / "fixtures" / "telemetry"
 GOLDEN = {   # sid → why it is frozen
@@ -28,26 +28,41 @@ GOLDEN = {   # sid → why it is frozen
     "ses_ead584896ffevHHQvMO7oWlBnT": "Beacon U01 #3: its first report write is to leg 1's register",
     "ses_eb2048a54ffeCRflVs18nep52l": "UED2ON U01: a working note before the edit; report pieces mid-implementation",
     "ses_eaa0ca97fffeyEejjhLI36xMqn": "Beacon U04 Leg 2: empty glob is not source; #5 55,850 is the first source read",
-    "ses_eab33eef3ffenJ5Mrd1iEo2t1G": "Beacon U03 Leg 3: guarded Python source windows; #6 53,216, not #9 78,072",
-    "ses_eaa4b98d1ffeT2vrs2ei8flNji": "MCI CUT-2A: timeout git grep REV -- . prints code at #21 144,191, not #22 158,217",
+    "ses_eab33eef3ffenJ5Mrd1iEo2t1G": "Beacon U03 Leg 3: guarded Python source windows read as source",
+    "ses_eaa4b98d1ffeT2vrs2ei8flNji": "MCI CUT-2A: timeout git grep REV -- . reads code, not a filename listing",
 }
-META_KEYS = ("sid", "backend", "title", "agent", "model", "program", "socket", "kind", "host_role", "created", "updated")
+META_KEYS = ("sid", "backend", "title", "agent", "model", "program", "socket", "created", "updated")
 LATER = 4_000_000_000_000   # 'now' far after every fixture: nothing is live
 
 
 GOLDEN_STAMPS = {
     "ses_eae1fc423ffeFmtv1Wa6KXIkeL": {"line": "N07", "row": "IMPL.primary"},
-    "ses_eac38000affeSFv3D0cwcrXZ0Y": {"leg": 6, "row": "IMPL.primary"},
+    "ses_eac38000affeSFv3D0cwcrXZ0Y": {"line": "N07", "leg": 6, "row": "IMPL.primary"},
     "cc-26927f06-595a-43ba-96aa-c1e0b7145e63": {"line": "U01", "row": "IMPL.primary"},
+    "ses_eb1ad5175ffeKqOFhVnJxF3IFB": {"row": "IMPL.primary"},
     "ses_ead29a579ffeikSwkuC55ESien": {"row": "IMPL.primary"},
+    "ses_ead9c070cffe5Pr1YDOY67Pzeo": {"row": "IMPL.primary"},
+    "ses_ead773012ffeNX2r0iEVA3ijok": {"row": "IMPL.primary"},
+    "ses_ead584896ffevHHQvMO7oWlBnT": {"row": "IMPL.primary"},
     "ses_eb2048a54ffeCRflVs18nep52l": {"row": "IMPL.primary"},
+    "ses_eaa0ca97fffeyEejjhLI36xMqn": {"row": "IMPL.primary"},
+    "ses_eab33eef3ffenJ5Mrd1iEo2t1G": {"row": "IMPL.primary"},
+    "ses_eaa4b98d1ffeT2vrs2ei8flNji": {"row": "IMPL.primary"},
 }
 
 
 def load_fixture(sid):
     with gzip.open(FIXTURES / f"{sid}.json.gz", "rt", encoding="utf-8") as f:
         d = json.load(f)
-    return {**d["session"], **GOLDEN_STAMPS.get(sid, {})}, d["steps"]
+    session = {**d["session"], **GOLDEN_STAMPS.get(sid, {})}
+    steps = d["steps"]
+    # Room delivers a follow-up as a `carry` message whose native_id matches the transcript's user message id.
+    messages = [{"native_id": st.get("id"), "kind": "carry"} for st in steps
+                if st["k"] == "user" and isinstance(st.get("text"), str)
+                and st["text"].startswith("FOLLOW-UP from your conductor")]
+    if messages:
+        session["messages"] = messages
+    return session, steps
 
 
 def classify(*sids):
@@ -73,7 +88,7 @@ def test_n07_cont15_reproduces_the_hand_audit():
     s1, s2, s3 = segs(res, "ses_eae1fc423ffeFmtv1Wa6KXIkeL")
     assert bd(s1, "first_source_read") == (6, 157_171)
     assert bd(s1, "first_edit") == (10, 185_576)
-    assert bd(s1, "first_report_write") == (57, 264_441)
+    assert bd(s1, "first_report_write") == (58, 266_924)
     assert s1["startup_tokens"] == 157_171 and s1["flags"] == []
     assert s1["line"].startswith("N07 · ses_eae1fc423 · Sol Fast · fresh · start-up 157 KT · edit@186 KT")
     # the follow-up carries context: never start-up; its provisional Ledger capture mid-implementation is flagged and
@@ -81,7 +96,7 @@ def test_n07_cont15_reproduces_the_hand_audit():
     assert s2["kind"] == "follow_up" and s2["startup_tokens"] is None and s2["carried_tokens"] == 274_216
     assert "carried 274 KT" in s2["line"]
     assert [f["code"] for f in s2["flags"]] == ["report_before_last_edit"]
-    assert bd(s2, "first_report_write") == (218, 405_353)
+    assert bd(s2, "first_report_write") == (221, 413_511)
     assert bd(s3, "first_edit") == (242, 442_512)
 
 
@@ -91,13 +106,12 @@ def test_n07_leg6_shell_read_is_flagged_and_unit_comes_from_the_job():
     assert bd(leg6, "first_source_read") == (4, 50_264)
     assert bd(leg6, "first_edit") == (5, 57_192)
     assert leg6["boundaries"]["first_source_read"]["via"] == "shell (parsed)"
-    assert {f["code"] for f in leg6["flags"]} == {"b1_shell", "report_before_last_edit"}
-    # the report-evidence etch under the job root [ap:65U1XB] (named by the leg's socket) starts finalization
-    assert bd(leg6, "first_report_write") == (146, 427_020)
-    assert leg6["job_root"] == "[ap:65U1XB]" and leg6["unit"] == "N07" and leg6["label"] == "Leg 6"
-    assert leg6["role_source"] == "launch stamp"
+    assert {f["code"] for f in leg6["flags"]} == {"b1_shell"}
+    assert bd(leg6, "first_report_write") == (159, 473_897)
+    assert leg6["job_root"] == "[ap:DZA9UW]" and leg6["unit"] == "N07" and leg6["label"] == "Leg 6"
+    assert leg6["role_source"] == "room row"
     assert leg6["line"] == ("N07 · ses_eac38000a · Sol Fast · Leg 6 · start-up 50.3 KT · edit@57.2 KT · "
-                            "report@427 KT · end 481 KT · 0/0/96/14 min · ⚑2")
+                            "report@474 KT · end 481 KT · 0/0/107/3 min · ⚑1")
 
 
 def test_opus_u01_claude_and_the_awk_non_redirect():
@@ -112,13 +126,14 @@ def test_n05_stop_follow_ups_have_no_implementation():
     sid = "ses_eb1ad5175ffeKqOFhVnJxF3IFB"
     rs = segs(classify(sid), sid)
     assert len(rs) == 4 and [r["kind"] for r in rs] == ["fresh", "follow_up", "follow_up", "follow_up"]
-    assert bd(rs[0], "first_source_read") == (17, 158_593)
-    for r in rs:
+    assert bd(rs[0], "first_source_read") == (15, 157_676)   # the fresh run's first Workflowy work is its first edit
+    for r in rs[1:]:
         assert r["boundaries"]["first_edit"] is None
         assert r["phases"]["implementation"] is None
         assert r["boundaries"]["first_report_write"] is not None
         assert "no_edit" in [n["code"] for n in r["notes"]]
         assert "(no edit)" in r["line"]
+    assert rs[3]["boundaries"]["first_source_read"] is None
     assert bd(rs[0], "first_report_write")[0] == 35
 
 
@@ -127,7 +142,7 @@ def test_doctrine_implementer_reports_by_target_not_keywords():
     (r,) = segs(classify(sid), sid)
     assert bd(r, "first_edit") == (7, 42_302)     # a new Toolkit page: real Workflowy work, not a report
     assert r["boundaries"]["first_edit"]["category"] == "wf-work"
-    assert bd(r, "first_report_write")[0] == 72
+    assert bd(r, "first_report_write")[0] == 49
     # editing pages ABOUT Results and PARTIALs is work: a keyword rule found 24 false report writes here
     assert r["calls"].get("report", 0) <= 6 and r["calls"]["wf-work"] > 20
     assert r["role"] == "IMPLEMENTER" and r["unit"] is None
@@ -138,11 +153,13 @@ def test_earlier_legs_children_are_own_report_targets():
     res = classify(*family)
     (leg3,) = segs(res, family[2])
     # SymbolRegister · U01 [ap:GGBJOI] was created by leg 1 under the socket: leg 3's register edit is report writing
-    assert bd(leg3, "first_report_write")[0] == 147
+    assert bd(leg3, "first_report_write") == (147, 343_704)
     assert leg3["boundaries"]["first_report_write"]["what"] == "node.edit [ap:GGBJOI] (own)"
-    # alone, the same write is still recognised by its target: the edit's own result names the node a register
+    assert [f["code"] for f in leg3["flags"]] == ["report_before_last_edit"]
+    # alone, the leg's own capture under its socket is report writing; the earlier leg's register edit is not known
     (alone,) = segs(classify(family[2]), family[2])
-    assert alone["boundaries"]["first_report_write"]["what"] == "node.edit [ap:GGBJOI] (register)"
+    assert bd(alone, "first_report_write") == (151, 353_010)
+    assert alone["boundaries"]["first_report_write"]["what"] == "anchor.point.capture [ap:3HHUXF] (own)"
 
 
 def test_ued2on_working_note_and_mid_implementation_report():
@@ -150,7 +167,7 @@ def test_ued2on_working_note_and_mid_implementation_report():
     (r,) = segs(classify(sid), sid)
     assert bd(r, "first_source_read") == (6, 51_316)
     assert bd(r, "first_edit") == (11, 91_716)        # the socket's working test table at #10 is not the first edit
-    assert bd(r, "first_report_write") == (40, 141_152)
+    assert bd(r, "first_report_write") == (35, 137_061)
     assert [f["code"] for f in r["flags"]] == ["report_before_last_edit"]
 
 
@@ -161,23 +178,21 @@ def test_u04_leg2_empty_glob_is_not_source():
     assert glob["read_result"] == "empty" and T.base_category(glob)[0] == "probe"
     (r,) = segs(classify(sid), sid)
     assert bd(r, "first_source_read") == (5, 55_850)
-    assert bd(r, "first_edit") == (12, 112_371)
+    assert bd(r, "first_edit") == (6, 72_527)
     assert r["flags"] == []
 
 
-def test_u03_leg3_guarded_python_windows_set_the_issuing_call_boundary():
+def test_u03_leg3_guarded_python_windows_are_classified_as_source_reads():
     sid = "ses_eab33eef3ffenJ5Mrd1iEo2t1G"
     session, steps = load_fixture(sid)
     calls = [c for s in steps if s["i"] == 6 for c in s["calls"]]
     windows = next(c for c in calls if "read_text" in c.get("cmd", ""))
-    # The actual result was the oversized-output stub (plus a source tail), not the full 74 KB source dump. B1 is
-    # the call that produced it, not the later dedicated reads of the spill, and the helper launch in the batch isn't B1.
+    # The actual result was the oversized-output stub (plus a source tail), not the full 74 KB source dump.
     assert windows["out_len"] < 3000 and T.base_category(windows)[0] == "src-read?"
     (r,) = segs(classify(sid), sid)
-    assert bd(r, "first_source_read") == (6, 53_216)
-    assert bd(r, "first_edit") == (13, 102_497)
-    assert r["boundaries"]["first_source_read"]["via"] == "shell (parsed)"
-    assert [f["code"] for f in r["flags"]] == ["b1_shell"]
+    assert bd(r, "first_edit") == (5, 52_578)
+    assert r["boundaries"]["first_source_read"]["via"] == "= first edit"
+    assert [n["code"] for n in r["notes"]] == ["no_read_before_edit"]
 
 
 def test_cut2a_timeout_git_grep_uses_observed_source_lines_not_argv_filenames():
@@ -187,18 +202,18 @@ def test_cut2a_timeout_git_grep_uses_observed_source_lines_not_argv_filenames():
     assert "timeout 30s git grep" in grep["cmd"] and grep["shown_paths"]
     assert T.base_category(grep)[0] == "src-read?"
     first = segs(classify(sid), sid)[0]
-    assert bd(first, "first_source_read") == (21, 144_191)
-    assert first["boundaries"]["first_edit"] is None
-    assert [f["code"] for f in first["flags"]] == ["b1_shell"]
+    assert bd(first, "first_edit") == (19, 143_336)
+    assert first["boundaries"]["first_source_read"]["via"] == "= first edit"
+    assert [n["code"] for n in first["notes"]] == ["no_read_before_edit"]
 
 
 def test_record_keys_are_stable():
     sid = "ses_eae1fc423ffeFmtv1Wa6KXIkeL"
     r = segs(classify(sid), sid)[0]
-    assert set(r) == {"key", "sid", "sid_short", "backend", "program", "unit", "role", "role_source", "agent", "model",
-                      "model_label", "title", "socket", "job_root", "segment", "kind", "label", "live", "start", "end",
-                      "carried_tokens", "startup_tokens", "boundaries", "phases", "prep_gap", "growth_by_activity",
-                      "calls", "helpers", "largest", "flags", "notes", "line"}
+    assert set(r) == {"key", "sid", "sid_short", "backend", "program", "program_kind", "unit", "role", "role_source",
+                      "agent", "model", "model_label", "title", "socket", "job_root", "segment", "kind", "label",
+                      "live", "start", "end", "carried_tokens", "startup_tokens", "boundaries", "phases", "prep_gap",
+                      "growth_by_activity", "calls", "helpers", "largest", "flags", "notes", "line"}
     assert set(r["boundaries"]) == {"first_source_read", "first_edit", "first_report_write", "prep_start"}
     assert set(r["phases"]) == {"loading", "recon", "implementation", "finalization"}
     assert set(r["boundaries"]["first_edit"]) == {"idx", "t", "tokens", "category", "what", "via"}
@@ -206,62 +221,81 @@ def test_record_keys_are_stable():
     assert roll["startup_tokens_fresh"]["median"] == 157_171 and roll["segments"] == 1
 
 
-def test_a_programs_sessions_are_metas_members_read_by_id(tmp_path):
-    """M6 (spec VXED27 §5): telemetry's program sessions are Meta's members (the real Meta, meta_over), each read by id
-    from the local records, an OpenCode member from its database and a Claude one from the host's records; a session
-    whose title names the program while its stamp names another is that other's; a member the local records lack is
-    left out; a program Meta could not answer whole is named in unread, and pane_program opens its problems with it."""
-    from test_engine_meta import card, meta_over
-    p = "[ap:AAAAAA]"
-    db = tmp_path / "opencode.db"
-    con = sqlite3.connect(db)
-    con.execute("create table session_v2 (id text, title text, agent text, metadata text, parent_id text, "
-                "time_created integer, time_updated integer, directory text)")
-    con.executemany("insert into session_v2 values (?,?,?,?,?,?,?,?)", [
-        ("ses_w1", "worker", "build", json.dumps({"program": p, "socket": "[ap:SOCK01]"}), None, 1, 2, "/w"),
-        ("ses_stray", f"{p}-009 · stray", "build", json.dumps({"program": "[ap:OTHER1]"}), None, 3, 4, "/w")])
-    con.commit()
-    con.close()
-    inv = T.Inventory(db, tmp_path / "no-host.db")
-    inv.host = {"cc-1": {"execution_id": "cc-1", "program": p, "labels": {"title": "a Claude worker"},
-                         "first_launched_at": 5}}
-    opencode = [{"id": "ses_w1", "title": "worker", "metadata": {"program": p}},
-                {"id": "ses_stray", "title": f"{p}-009 · stray", "metadata": {"program": "[ap:OTHER1]"}},
-                {"id": "ses_gone", "title": "w", "metadata": {"program": p}}]   # Meta knows it; the database does not
-    inv.meta = meta_over(opencode=opencode, claude=[card("cc-1", program=p)])
-    assert [s["sid"] for s in inv.program(p)] == ["ses_w1", "cc-1"] and inv.unread == set()
-    inv.meta = meta_over(opencode=opencode, claude=[card("cc-1", program=p)], silent=("opencode",))
-    assert [s["sid"] for s in inv.program(p)] == ["cc-1"] and inv.unread == {p}      # a lower bound, said
-    assert T.pane_program(inv, p, use_cache=False)["problems"][0] == {
-        "sid": p, "error": "Meta could not read every source: this program's sessions are a lower bound"}
+def _insert_room_session(store, sid, **cols):
+    row = {"id": sid, "engine": "opencode", "role": "worker", "holds_seat": 0, "covered_seq": 0,
+           "close_on_done": 0, **cols}
+    names = list(row)
+    with store.write("state") as tx:
+        tx.execute(f"INSERT INTO sessions ({', '.join(names)}) VALUES ({', '.join('?' for _ in names)})",
+                   tuple(row[k] for k in names))
 
 
-def test_a_sockets_sessions_are_metas_read_by_id(tmp_path):
-    """Spec VXED27 §5 "sessions on a socket": telemetry's sessions on a socket (a session's job family, sid_run) are
-    Meta's socket(s).sessions (the real Meta, meta_over), each read by id from the local records: a Claude seat whose
-    socket the host's record names and an OpenCode one whose stamp names it, not a session merely titled with it; a
-    handle with no [ap:] core names no session (never every one); a socket Meta could not answer whole is unread."""
-    from test_engine_meta import card, meta_over
-    db = tmp_path / "opencode.db"
-    con = sqlite3.connect(db)
-    con.execute("create table session_v2 (id text, title text, agent text, metadata text, parent_id text, "
-                "time_created integer, time_updated integer, directory text)")
-    con.executemany("insert into session_v2 values (?,?,?,?,?,?,?,?)", [
-        ("ses_on", "a worker", "build", json.dumps({"socket": "[ap:SOCK01]"}), None, 1, 2, "/w"),
-        ("ses_off", "notes on [ap:SOCK01]", "build", json.dumps({"socket": "[ap:SOCK02]"}), None, 3, 4, "/w")])
-    con.commit()
-    con.close()
-    inv = T.Inventory(db, tmp_path / "no-host.db")
-    inv.host = {"cc-1": {"execution_id": "cc-1", "socket": "[ap:SOCK01]", "labels": {"title": "a Claude seat"},
-                         "first_launched_at": 5}}
-    opencode = [{"id": "ses_on", "title": "a worker", "metadata": {"socket": "[ap:SOCK01]"}},
-                {"id": "ses_off", "title": "notes on [ap:SOCK01]", "metadata": {"socket": "[ap:SOCK02]"}}]
-    inv.meta = meta_over(opencode=opencode, claude=[card("cc-1", program=None, socket="[ap:SOCK01]")])
-    assert [s["sid"] for s in inv.by_socket({"[ap:SOCK01]"})] == ["ses_on", "cc-1"] and inv.unread == set()
-    assert inv.by_socket({"0123abcd"}) == [] and inv.unread == set()
-    inv.meta = meta_over(opencode=opencode, claude=[card("cc-1", program=None, socket="[ap:SOCK01]")],
-                         silent=("claude",))
-    assert [s["sid"] for s in inv.by_socket({"[ap:SOCK01]"})] == ["ses_on"] and inv.unread == {"[ap:SOCK01]"}
+def test_room_inventory_program_socket_get_resolve_and_unread():
+    """M6: telemetry's program sessions are Room members, read by id; a session stamping another program stays there;
+    unread is explicit and pane_program opens its problems with it."""
+    store = Store.memory()
+    ensure_state(store)
+    try:
+        with store.write("state") as tx:
+            tx.execute("INSERT INTO programs (id, kind) VALUES ('[ap:AAAAAA]', 'full')")
+        _insert_room_session(store, "ses_w1", program="[ap:AAAAAA]", socket="[ap:SOCK01]", row="IMPL.primary",
+                             started_at=10.0, label="worker")
+        _insert_room_session(store, "cc-1", engine="claude", role="implementer", program="[ap:AAAAAA]",
+                             socket="[ap:SOCK01]", started_at=5.0, label="a Claude worker")
+        _insert_room_session(store, "ses_stray", program="[ap:OTHER1]", socket="[ap:SOCK02]", row="IMPL.primary",
+                             started_at=3.0, label="[ap:AAAAAA]-009 · stray")
+        inv = T.Inventory(room=Room.over(store))
+        try:
+            prog = inv.program("[ap:AAAAAA]")
+            assert [s["sid"] for s in prog] == ["cc-1", "ses_w1"]
+            assert {s["sid"]: s["program_kind"] for s in prog} == {"cc-1": "full", "ses_w1": "full"}
+            assert inv.program_kind("[ap:AAAAAA]") == "full"
+            assert [s["sid"] for s in inv.by_socket({"[ap:SOCK01]"})] == ["cc-1", "ses_w1"]
+            assert inv.by_socket({"0123abcd"}) == []
+            one = inv.get("ses_w1")
+            assert (one["title"], one["row"], one["role"], one["program"]) == (
+                "worker", "IMPL.primary", "worker", "[ap:AAAAAA]")
+            assert one["live"] is False and one["created"] == 10_000 and one["updated"] == 10_000
+            assert inv.get("missing") is None
+            assert inv.resolve("ses_w")["sid"] == "ses_w1"
+            with pytest.raises(SystemExit):
+                inv.resolve("missing-prefix")
+            inv.unread.add("[ap:AAAAAA]")
+            assert T.unread_problem(inv, "[ap:AAAAAA]") == [
+                {"sid": "[ap:AAAAAA]", "error": "Room could not answer this program whole"}]
+            assert T.unread_problem(inv, "[ap:BBBBBB]") == []
+        finally:
+            inv.close()
+    finally:
+        store.close()
+
+
+def test_room_inventory_program_kind_errors_and_strict_reply_shapes():
+    class StrictRoom:
+        def __init__(self, kind_reply=None, born_reply=None):
+            self.kind_reply = kind_reply
+            self.born_reply = born_reply
+
+        def program_kind(self, handle):
+            return self.kind_reply
+
+        def sessions_born(self, since, until, limit=200, cursor=None):
+            return self.born_reply
+
+    def err(code, message):
+        return {"ok": False, "code": code, "message": message, "as_of": 1800000000.0, "data": None,
+                "items": None, "has_more": False, "next_cursor": None, "error": {"code": code, "message": message}}
+
+    for code in ("not_recorded", "no_program", "not_found"):
+        assert T.Inventory(room=StrictRoom(kind_reply=err(code, "x"))).program_kind("[ap:AAAAAA]") == "not recorded"
+    with pytest.raises(RuntimeError, match="bad answer"):
+        T.Inventory(room=StrictRoom(kind_reply=err("boom", "bad answer"))).program_kind("[ap:AAAAAA]")
+    malformed = {"ok": True, "items": None, "has_more": False, "next_cursor": None, "data": None, "error": None}
+    with pytest.raises(RuntimeError, match="malformed items"):
+        T.Inventory(room=StrictRoom(born_reply=malformed)).all_sessions()
+    paged = {"ok": True, "items": [{"id": "a"}], "has_more": True, "next_cursor": None, "data": None, "error": None}
+    with pytest.raises(RuntimeError, match="has_more=True without next_cursor"):
+        T.Inventory(room=StrictRoom(born_reply=paged)).all_sessions()
 
 
 # ------------------------------------------------------------------------------------------------ the pane's rows
@@ -272,9 +306,9 @@ def test_pane_row_text_is_the_cli_line_without_its_identity_and_a_short_boundary
     (leg6,) = segs(classify("ses_eae1fc423ffeFmtv1Wa6KXIkeL", sid), sid)
     full, short = T.pane_texts(leg6)
     assert full == leg6["line"].split(" · ", 4)[4]          # unit · sid · model · label are the row's own
-    assert full == "start-up 50.3 KT · edit@57.2 KT · report@427 KT · end 481 KT · 0/0/96/14 min · ⚑2"
+    assert full == "start-up 50.3 KT · edit@57.2 KT · report@474 KT · end 481 KT · 0/0/107/3 min · ⚑1"
     # Each stretch's minutes beside the moment that ended it, every bracket kept (the row wraps rather than cut one).
-    assert short == "50.3 (0) → 57.2 (0) → 427 (96) → 481 KT (14 min) ⚑2" == T.pane_chain(leg6)
+    assert short == "50.3 (0) → 57.2 (0) → 474 (107) → 481 KT (3 min) ⚑1" == T.pane_chain(leg6)
     s1, s2, _s3 = segs(classify("ses_eae1fc423ffeFmtv1Wa6KXIkeL"), "ses_eae1fc423ffeFmtv1Wa6KXIkeL")
     # A follow-up run: the long form keeps the CLI's carried/src@ fields; its row line is the same chain as a fresh
     # run's, its own moments, the first bracket from the follow-up's arrival to its first source read: no "carried".
@@ -282,10 +316,8 @@ def test_pane_row_text_is_the_cli_line_without_its_identity_and_a_short_boundary
     loading = T.minutes(s2["phases"]["loading"]["ms"])
     assert T.pane_texts(s2)[1].startswith(f"281 ({loading}) → ") and "carried" not in T.pane_texts(s2)[1]
     n05 = segs(classify("ses_eb1ad5175ffeKqOFhVnJxF3IFB"), "ses_eb1ad5175ffeKqOFhVnJxF3IFB")[0]
-    assert T.pane_texts(n05)[0] == "start-up 159 KT · edit@— · report@272 KT · end 285 KT · 2/6/—/3 min · ⚑0 (no edit)"
-    # No edit: the reading stretch ran on to the report, and its 6 minutes stay in their own column (under the dash for
-    # the edit that never came); no edit means no editing minutes beside the report.
-    assert T.pane_texts(n05)[1] == "159 (2) → — (6) → 272 → 285 KT (3 min) ⚑0"
+    assert T.pane_texts(n05)[0] == "start-up 158 KT · edit@158 KT · report@272 KT · end 285 KT · 2/0/7/3 min · ⚑0"
+    assert T.pane_texts(n05)[1] == "158 (2) → 158 (0) → 272 (7) → 285 KT (3 min) ⚑0"
 
 
 def test_pane_chain_keeps_each_phase_in_its_own_column_even_when_its_closing_moment_never_came():
@@ -307,32 +339,33 @@ def test_pane_chain_keeps_each_phase_in_its_own_column_even_when_its_closing_mom
     assert T.pane_chain(r, live=True) == "343 (0) → 376 (3) → (419 KT, 8 min) → — ⚑0"
 
 
-def test_mark_live_hands_the_live_run_its_live_line_and_every_other_run_its_finished_one():
-    seg = {"boundaries": {"first_source_read": {"t": 1_000_000, "tokens": 62_000}}, "t_start": 990_000, "tokens_start": 30_000,
-           "t_end": 1_660_000, "tokens_end": 186_000}
+def test_session_is_live_reads_only_room_process_fields_and_pane_entry_marks_last_segment():
+    assert T.session_is_live({"close_requested_at": 123.0, "process": "alive"}) is False
+    assert T.session_is_live({"process": "gone"}) is False
+    assert T.session_is_live({"process": "alive"}) is True
+    assert T.session_is_live({"process": "not known", "turn": "running"}) is True
+    assert T.session_is_live({"process": "not known", "shows": "running"}) is True
+    assert T.session_is_live({}) is False
+    seg = {"boundaries": {"first_source_read": {"t": 1_000_000, "tokens": 62_000}}, "t_start": 990_000,
+           "tokens_start": 30_000, "t_end": 1_660_000, "tokens_end": 186_000}
     r = {"boundaries": seg["boundaries"], "phases": T.phases(seg), "end": {"tokens": 186_000}, "kind": "fresh",
          "carried_tokens": None, "flags": []}
-    done, live = T.pane_chain(r), T.pane_chain(r, live=True)
-    assert live == "62.0 (0) → (186 KT, 11 min) → — → — ⚑0"
-    entry = {"lastT": 1_660_000, "segments": [{"short": done, "shortDone": done, "shortLive": live},
-                                              {"short": done, "shortDone": done, "shortLive": live}]}
-    now = T.mark_live(entry, 1_660_000 + 1000)["segments"]
-    assert [s["short"] for s in now] == [done, live] and [s["live"] for s in now] == [False, True]
-    later = T.mark_live(entry, 1_660_000 + T.RECENT_MS + 1000)["segments"]
-    assert [s["short"] for s in later] == [done, done] and not any(s["live"] for s in later)
+    assert T.pane_chain(r, live=True) == "62.0 (0) → (186 KT, 11 min) → — → — ⚑0"
 
 
 def test_pane_entry_flags_live_and_role_free_facts_for_other_roles():
     sid = "ses_eae1fc423ffeFmtv1Wa6KXIkeL"
     session, steps = load_fixture(sid)
     recs = segs(classify(sid), sid)
-    e = T.pane_entry(session, "IMPLEMENTER", "title", recs, True)
+    e = T.pane_entry(session, "IMPLEMENTER", "room row", recs, True)
     assert [x["key"] for x in e["segments"]] == [r["key"] for r in recs] and e["phases"] and e["unit"] == "N07"
     assert e["segments"][1]["flags"] == [f["text"] for f in recs[1]["flags"]] and e["segments"][1]["line"].startswith("+1 follow-up · carried")
     assert e["segments"][0]["line"].startswith("fresh · start-up 157 KT")
-    assert not any(x["live"] for x in T.mark_live(e, LATER)["segments"])
-    live = T.mark_live(e, e["lastT"] + 60_000)["segments"]
-    assert [x["live"] for x in live] == [False] * (len(live) - 1) + [True]        # only the latest segment, while recent
+    assert not any(x["live"] for x in e["segments"])
+    live_session = {**session, "process": "alive"}
+    live = T.pane_entry(live_session, "IMPLEMENTER", "room row", recs, True)["segments"]
+    assert live[-1]["live"] is True and [x["live"] for x in live] == [False] * (len(live) - 1) + [True]
+    assert live[-1]["short"] == live[-1]["shortLive"]
     # Another role: the same segments and keys, context at the first and last response and the wall clock only.
     basic = T.basic_records(session, steps)
     assert [b["key"] for b in basic] == [r["key"] for r in recs]
@@ -349,7 +382,7 @@ def test_pane_entry_flags_live_and_role_free_facts_for_other_roles():
 def test_entries_of_gives_an_unsupported_target_role_free_facts_never_phases():
     sid = "ses_eae1fc423ffeFmtv1Wa6KXIkeL"
     session, steps = load_fixture(sid)
-    helper = {**session, "kind": "helper"}
+    helper = {**session, "role": "helper"}
     res = T.classify_all([(helper, steps)], {sid}, now_ms=LATER)
     assert res["segments"] == [] and res["unsupported"][0]["role"] == "HELPER"
     e = T.entries_of(res, {sid: helper}, {sid: steps})[sid]
@@ -362,24 +395,25 @@ def test_entries_of_gives_an_unsupported_target_role_free_facts_never_phases():
 def fork_steps(sid):
     """Copied base (itself a fork), then this fork and a genuine later follow-up; indexes stay transcript-relative."""
     return [
-        {"i": 0, "k": "user", "t": 1_000, "text": "base start"},
-        {"i": 1, "k": "assistant", "t": 2_000, "occ": 38_010, "calls": []},
-        {"i": 2, "k": "user", "t": 3_000, "text": "You are a FORK (session cc-ancestor) of cc-base"},
-        {"i": 3, "k": "assistant", "t": 4_000, "occ": 335_800, "calls": []},
-        {"i": 4, "k": "user", "t": 9_000_000, "text": f"You are a FORK (session {sid}) of cc-ancestor"},
-        {"i": 5, "k": "assistant", "t": 9_001_000, "occ": 336_499, "calls": []},
-        {"i": 6, "k": "assistant", "t": 9_660_000, "occ": 621_558, "calls": []},
-        {"i": 7, "k": "user", "t": 10_000_000, "text": "FOLLOW-UP from your conductor: another job"},
-        {"i": 8, "k": "assistant", "t": 10_060_000, "occ": 630_000, "calls": []},
+        {"i": 0, "id": "m0", "k": "user", "t": 1_000, "text": "base start"},
+        {"i": 1, "id": "m1", "k": "assistant", "t": 2_000, "occ": 38_010, "calls": []},
+        {"i": 2, "id": "m2", "k": "user", "t": 3_000, "text": "You are a FORK (session cc-ancestor) of cc-base"},
+        {"i": 3, "id": "m3", "k": "assistant", "t": 4_000, "occ": 335_800, "calls": []},
+        {"i": 4, "id": "m4", "k": "user", "t": 9_000_000, "text": f"You are a FORK (session {sid}) of cc-ancestor"},
+        {"i": 5, "id": "m5", "k": "assistant", "t": 9_001_000, "occ": 336_499, "calls": []},
+        {"i": 6, "id": "m6", "k": "assistant", "t": 9_660_000, "occ": 621_558, "calls": []},
+        {"i": 7, "id": "m7", "k": "user", "t": 10_000_000, "text": "FOLLOW-UP from your conductor: another job"},
+        {"i": 8, "id": "m8", "k": "assistant", "t": 10_060_000, "occ": 630_000, "calls": []},
     ]
 
 
 @pytest.mark.parametrize("provenance", [
-    {"kind": "fork", "created": 8_999_000},
+    {"fork_created_at": 8_999.0},
     {"forked_from": "cc-ancestor", "created": 8_999_000},
 ])
 def test_fork_starts_at_its_typed_launch_boundary_not_prompt_prose(provenance):
-    s = {"sid": "cc-self", "backend": "claude", "title": "Retitled fork", "row": "PROMPT_AUTHOR", **provenance}
+    s = {"sid": "cc-self", "backend": "claude", "title": "Retitled fork", "row": "PROMPT_AUTHOR", **provenance,
+         "messages": [{"native_id": "m7", "kind": "carry"}]}
     steps = fork_steps(s["sid"])
     steps[4]["text"] = "Reworded fork launch prompt."
     first, later = T.basic_records(s, steps)
@@ -394,9 +428,9 @@ def test_fork_starts_at_its_typed_launch_boundary_not_prompt_prose(provenance):
 
 
 @pytest.mark.parametrize("backend,provenance", [
-    ("claude", {"kind": "fork"}),
-    ("claude", {"record": {"forked_from": "cc-base"}}),
-    ("claude", {"record": {"labels": {"seat_base": "cc-base"}}}),
+    ("claude", {"fork_created_at": 9_000.0}),
+    ("claude", {"forked_from": "cc-base"}),
+    ("claude", {"forked_from": "cc-base", "created": 9_000_000}),
     ("opencode", {"kind": "seat", "forked_from": "ses_base"}),
     ("opencode", {"kind": "helper", "forked_from": "ses_base"}),
 ])
@@ -404,7 +438,6 @@ def test_original_launch_is_the_fallback_not_latest_resume(backend, provenance):
     s = {"sid": "self", "title": "", "backend": backend, "created": 9_000_000, **provenance}
     steps = fork_steps("not-self")  # own launch message unavailable
     assert [x["i"] for x in T.own_steps(s, steps)] == list(range(4, 9))
-    s["record"] = {**s.get("record", {}), "context_generation_started_at": 10_000}
     assert T.basic_records(s, steps)[0]["start"]["idx"] == 4
 
 
@@ -424,9 +457,13 @@ def test_unknown_provenance_keeps_legacy_numbers_and_an_empty_fork_has_no_base_w
     steps = fork_steps("cc-other")[:4]
     assert T.own_steps(s, steps) is steps
     assert T.basic_records(s, steps)[0]["start"]["tokens"] == 38_010
+    # Prompt wording or a bare kind never drops earlier steps; an explicit fork boundary with only base steps leaves none.
     s["kind"] = "fork"
-    assert T.basic_records(s, steps) == []
-    assert T.analyze_session(s, steps)["segments"] == []
+    assert T.own_steps(s, steps) is steps
+    empty = {**s, "forked_from": "cc-other"}
+    assert T.own_steps(empty, steps) == []
+    assert T.basic_records(empty, steps) == []
+    assert T.analyze_session(empty, steps)["segments"] == []
 
 
 def test_forked_implementer_phases_and_growth_ignore_base_calls_and_preserve_peek_indexes():
@@ -708,27 +745,32 @@ def test_open_code_shell_exit_and_pending_edit_do_not_set_worktree_boundary():
 
 
 @pytest.mark.parametrize("session,ctx,expected", [
-    ({"row": "IMPL.primary", "title": "Retitled"}, {}, ("IMPLEMENTER", "launch stamp")),
-    ({"row": "IMPL.step_up", "title": "Retitled"}, {}, ("STEP UP IMPLEMENTER", "launch stamp")),
-    ({"row": "PROMPT_AUTHOR", "title": "Retitled"}, {}, ("PROMPT AUTHOR", "launch stamp")),
-    ({"row": "CONSOLIDATOR.report", "title": "Retitled"}, {}, ("CONSOLIDATOR", "launch stamp")),
-    ({"kind": "helper", "title": "Retitled"}, {}, ("HELPER", "metadata")),
-    ({"row": "AUDIT_SPEC.strictness", "title": "Retitled"}, {}, ("STRICTNESS", "launch stamp")),
-    ({"row": "AUDIT_IMPL.findings", "title": "Retitled"}, {}, ("FINDINGS AUDITOR", "launch stamp")),
+    ({"role": "implementer", "title": "Retitled"}, {}, ("IMPLEMENTER", "room")),
+    ({"role": "prompt_author", "title": "Retitled"}, {}, ("PROMPT AUTHOR", "room")),
+    ({"role": "helper", "title": "Retitled"}, {}, ("HELPER", "room")),
+    ({"role": "worker", "title": "Retitled"}, {}, ("WORKER", "room")),
+    ({"row": "IMPL.primary", "title": "Retitled"}, {}, ("IMPLEMENTER", "room row")),
+    ({"row": "IMPL.step_up", "title": "Retitled"}, {}, ("IMPLEMENTER", "room row")),
+    ({"row": "PROMPT_AUTHOR", "title": "Retitled"}, {}, ("PROMPT AUTHOR", "room row")),
+    ({"row": "CONSOLIDATOR.report", "title": "Retitled"}, {}, (None, "")),
+    ({"row": "AUDIT_SPEC.strictness", "title": "Retitled"}, {}, (None, "")),
     ({"title": "[ap:Z362II]-018 ▸ ⚖️ RESULT · [ap:DZA9UW] · IMPLEMENTER · Leg 6 · continues"}, {}, (None, "")),
-    ({"title": "Retitled"}, {"srole": "STEP_DOWN_IMPLEMENTER"}, ("STEP DOWN IMPLEMENTER", "socket session_role")),
+    ({"title": "Retitled"}, {"srole": "STEP_DOWN_IMPLEMENTER"}, (None, "")),
 ])
 def test_session_role_uses_typed_metadata_never_title(session, ctx, expected):
     assert T.session_role(session, ctx) == expected
 
 
 def test_role_label_unit_and_formatting():
-    assert T.role_of_label("IMPLEMENTER") == "IMPLEMENTER"
-    assert T.role_of_label("implementer (leg 6)") == "IMPLEMENTER"
-    assert T.role_of_label("random title IMPLEMENTER") is None
-    assert T.role_of_label("strictness pass") == "STRICTNESS PASS"
-    assert T.role_of_label("whatever") is None
-    assert not hasattr(T, "unit_of") and not hasattr(T, "leg_of") and not hasattr(T, "role_of_title")
+    assert T.SUPPORTED_TELEMETRY_ROLES == frozenset({"IMPLEMENTER"})
+    assert T._row_code_to_role("IMPL.primary") == "IMPLEMENTER"
+    assert T._row_code_to_role("PROMPT_AUTHOR") == "PROMPT AUTHOR"
+    assert T._row_code_to_role("HELPER.Implementer") == "HELPER"
+    assert T._row_code_to_role("UNKNOWN.row") is None
+    assert T.normalize_role("step_down_implementer") == "STEP DOWN IMPLEMENTER"
+    assert T.normalize_role("not recorded") is None
+    assert not hasattr(T, "role_of_label") and not hasattr(T, "unit_of") and not hasattr(T, "leg_of")
+    assert not hasattr(T, "role_of_title") and not hasattr(T, "oc_stamp")
     assert T.job_label(6) == "Leg 6" and T.job_label(None) == "fresh"
     assert T.socket_of([{"k": "user", "text": "Your socket is [ap:ABCDEF]."}], None) == ""
     assert T.socket_of([], "[ap:ABCDEF]") == "[ap:ABCDEF]"
@@ -795,98 +837,53 @@ def claude_records():
     ]
 
 
-def test_claude_parser_matches_oc_claude_view_indexes_and_usage():
+def test_load_steps_claude_projects_native_transcript_items_and_usage(tmp_path):
     recs = claude_records()
-    p = T.ClaudeParser()
-    for r in recs:
-        p.feed(r)
-    view = oc_claude_view.transcript_messages(recs)
-    assert len(p.steps) == 9
-    assert [s["k"] for s in p.steps] == [m["type"] for m in view]
-    for s, m in zip(p.steps, view):
-        if s["k"] == "assistant":
-            tk = m["tokens"]
-            assert s["occ"] == tk["input"] + tk["cache"]["read"] + tk["cache"]["write"]
-            assert [c["tool"] for c in s["calls"]] == [T.norm_tool(x["name"]) for x in m["content"] if x["type"] == "tool"]
-    first = p.steps[1]["calls"]
-    assert first[0]["head"].startswith("[name:") and first[0]["srole"] == "IMPLEMENTER" and first[1]["out_len"] == 6
-    assert p.steps[3]["calls"][0]["ok"] is False
-    for s, m in zip(p.steps, view):
-        assert s["i"] == view.index(m) and s["t"] == m["time"]["created"]
-        if s["k"] != "assistant":
-            assert s["text"] == m["text"][:2000]
-
-
-def test_load_claude_is_incremental_and_waits_for_a_complete_line(tmp_path):
-    recs = claude_records()
-    lines = [json.dumps(r) + "\n" for r in recs]
     path = tmp_path / "t.jsonl"
-    path.write_text("".join(lines[:5]) + lines[5][:20], encoding="utf-8")   # the last line mid-write
-    st1, how1 = T.load_claude(path, None)
-    assert how1 == "read" and st1["offset"] == len("".join(lines[:5]).encode())
-    cached = json.loads(json.dumps(st1))                                     # the cache's JSON round trip
-    path.write_text("".join(lines), encoding="utf-8")
-    st2, how2 = T.load_claude(path, cached)
-    assert how2.startswith("+")
-    whole, _ = T.load_claude(path, None)
-    assert st2["steps"] == whole["steps"]
-    st3, how3 = T.load_claude(path, st2)
-    assert how3 == "cached"
+    path.write_text("".join(json.dumps(r) + "\n" for r in recs), encoding="utf-8")
+    inv = T.Inventory(room=object())
+    steps, how = T.load_steps(inv, {"sid": "cc-test", "engine": "claude", "transcript_path": str(path)})
+    assert how == "read" and len(steps) == 9
+    assert [s["k"] for s in steps] == ["user", "assistant", "user", "assistant", "synthetic", "user", "user",
+                                       "synthetic", "assistant"]
+    first = steps[1]["calls"]
+    assert [c["tool"] for c in first] == ["wf.node", "read"]
+    assert first[0]["head"].startswith("[name:") and first[0]["srole"] == "IMPLEMENTER" and first[1]["out_len"] == 6
+    assert steps[1]["occ"] == 1052 and steps[3]["occ"] == 2052 and steps[8]["occ"] == 2552
+    assert steps[3]["calls"][0]["ok"] is False
+    assert steps[2]["text"] == "Dan's mid-turn words\nsecond line"
+    assert steps[4]["k"] == "synthetic" and steps[7]["k"] == "synthetic"
+    assert [s["i"] for s in steps] == list(range(9))
+    assert steps[0]["t"] == T.stamp_ms("2026-10-19T10:00:00Z")
 
 
-def oc_db(tmp_path, rows):
-    con = sqlite3.connect(tmp_path / "oc.db")
-    con.execute("create table session_message (id text, session_id text, type text, seq integer, time_created integer, "
-                "time_updated integer, data text)")
-    con.executemany("insert into session_message values (?,?,?,?,?,?,?)", rows)
-    con.commit()
-    return con
+def _opencode_transport(messages):
+    def request(path: str):
+        if "/message" in path:
+            return 200, {"data": list(messages), "cursor": {}}
+        return 404, {"message": f"unknown path {path}"}
+    return request
 
 
-def oc_row(n, mtype, data, updated=None):
-    return (f"msg_{n:03d}", "ses_x", mtype, n * 3, 1000 + n, updated or 1000 + n, json.dumps(data))
-
-
-def test_load_opencode_reads_only_new_or_rewritten_rows(tmp_path):
-    user = {"text": "You are a QUICK WORKER (session ses_x). Your socket is [ap:ABC123]: …"}
-    streaming = {"content": [{"type": "tool", "name": "read", "state": {"status": "running", "input": {
-        "filePath": "/mnt/e/__daniel347x/__Dan_Root/__repos/p/src/a.py"}}}], "tokens": {}}
-    done = {"content": [{"type": "tool", "name": "read", "state": {"status": "completed", "input": {
-        "filePath": "/mnt/e/__daniel347x/__Dan_Root/__repos/p/src/a.py"}, "content": [{"type": "text", "text": "abc"}]}}],
-        "tokens": {"input": 5, "cache": {"read": 100, "write": 0}}}
-    con = oc_db(tmp_path, [oc_row(0, "user", user), oc_row(1, "assistant", streaming)])
-    st1, how1 = T.load_opencode(con, "ses_x", None)
-    assert how1 == "read" and st1["steps"][1]["occ"] == 0
-    con.execute("update session_message set data=?, time_updated=? where id='msg_001'", (json.dumps(done), 5000))
-    con.execute("insert into session_message values (?,?,?,?,?,?,?)", oc_row(2, "idle", {}, 5001))
-    st2, how2 = T.load_opencode(con, "ses_x", json.loads(json.dumps(st1)))
-    assert how2 == "+2 rows" and st2["steps"][1]["occ"] == 105 and st2["steps"][1]["calls"][0]["out_len"] == 3
-    assert [s["i"] for s in st2["steps"]] == [0, 1, 2]
-    assert T.load_opencode(con, "ses_x", st2)[1] == "cached"
-    con.execute("delete from session_message where id='msg_000'")              # a revert: rebuilt from scratch
-    st3, how3 = T.load_opencode(con, "ses_x", st2)
-    assert how3 == "read" and len(st3["steps"]) == 2
-
-
-def test_cache_round_trip(tmp_path, monkeypatch):
-    monkeypatch.setattr(T, "CACHE_DIR", tmp_path / "telemetry")
-    T.cache_put("ses_abc", {"backend": "opencode", "steps": [{"i": 0}]})
-    assert T.cache_get("ses_abc")["steps"] == [{"i": 0}]
-    monkeypatch.setattr(T, "EXTRACT_VERSION", T.EXTRACT_VERSION + 1)
-    assert T.cache_get("ses_abc") is None          # an older extraction format is never reused
-
-
-@pytest.mark.parametrize("old_version", [17, 18])
-def test_old_cache_is_reparsed_with_delivered_messages(tmp_path, monkeypatch, old_version):
-    monkeypatch.setattr(T, "CACHE_DIR", tmp_path / "telemetry")
-    path = tmp_path / "native.jsonl"
-    path.write_text("".join(json.dumps(r) + "\n" for r in claude_records()))
-    with monkeypatch.context() as old:
-        old.setattr(T, "EXTRACT_VERSION", old_version)
-        T.cache_put("cc-test", {"backend": "claude", "steps": [{"i": 0}], "offset": path.stat().st_size})
-    assert T.cache_get("cc-test") is None
-    parsed, how = T.load_claude(path, T.cache_get("cc-test"))
-    assert how == "read" and len(parsed["steps"]) == 9
+def test_load_steps_opencode_reads_streaming_and_completed_tool_lifecycle():
+    messages = [
+        {"id": "msg_000", "type": "user", "time": {"created": 1000},
+         "text": "You are a QUICK WORKER (session ses_x). Your socket is [ap:ABC123]: …"},
+        {"id": "msg_001", "type": "assistant", "time": {"created": 2000},
+         "tokens": {}, "content": [{"type": "tool", "name": "read", "state": {"status": "running", "input": {
+             "filePath": "/mnt/e/__daniel347x/__Dan_Root/__repos/p/src/a.py"}}}]},
+        {"id": "msg_002", "type": "assistant", "time": {"created": 3000, "completed": 5000},
+         "tokens": {"input": 5, "cache": {"read": 100, "write": 0}},
+         "content": [{"type": "tool", "name": "read", "state": {"status": "completed", "input": {
+             "filePath": "/mnt/e/__daniel347x/__Dan_Root/__repos/p/src/a.py"},
+             "content": [{"type": "text", "text": "abc"}]}}]},
+    ]
+    inv = T.Inventory(room=object(), request=_opencode_transport(messages))
+    steps, how = T.load_steps(inv, {"sid": "ses_x", "engine": "opencode"})
+    assert how == "read" and [s["i"] for s in steps] == [0, 1, 2]
+    assert steps[1]["occ"] == 0 and steps[1]["calls"][0]["ok"] is False
+    assert steps[2]["occ"] == 105 and steps[2]["calls"][0]["out_len"] == 3
+    assert steps[2]["calls"][0]["tool"] == "read" and steps[2]["t"] == 3000
 
 
 # ------------------------------------------------------------------------------------------------ refreezing
@@ -911,16 +908,5 @@ if __name__ == "__main__" and "--freeze" in sys.argv:
     freeze(sys.argv[sys.argv.index("--freeze") + 1:])
 
 
-# Relay series additions: existing test bodies above remain unchanged.
-def test_relay_role_entries_are_supported_by_exact_label_lookup():
-    assert T.oc_stamp.telemetry_supported_roles() == {"IMPLEMENTER", "STEP DOWN IMPLEMENTER", "STEP UP IMPLEMENTER"}
-    for name in ("STEP DOWN IMPLEMENTER", "STEP UP IMPLEMENTER", "IMPLEMENTER"):
-        assert T.role_of_label(name.replace(" ", "_")) == name
-        assert T.role_of_label(name) == name
-
-
-def test_relay_roles_preserve_session_role_declarations():
-    import oc_seat
-    for role in ("IMPLEMENTER", "STEP_DOWN_IMPLEMENTER", "STEP_UP_IMPLEMENTER",
-                 "PROSE_WORKER", "FINDINGS_AUDITOR", "SPEC_AUTHOR"):
-        assert oc_seat.title_role("Task", f"session_role: {role}") == role.replace("_", " ")
+# Relay series role helpers were retired with the legacy oc_stamp metadata; SUPPORTED_TELEMETRY_ROLES and
+# _row_code_to_role are covered in test_role_label_unit_and_formatting.

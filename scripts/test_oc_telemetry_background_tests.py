@@ -136,19 +136,27 @@ def test_cli_pane_parity_and_display_for_matched_and_unknown_background_tests(mo
 
 
 def test_program_helper_suites_are_measured_on_helper_once_even_across_backends():
-    class Inventory:
-        host = {"cc-helper": dict(sid="cc-helper", parent="ses_parent", created=2)}
+    from engine.room import Room
+    from engine.state.schema import ensure as ensure_state
+    from engine.store import Store
 
-        def program(self, _):
-            return [dict(sid="ses_parent", created=1)]
-
-        def _oc(self, *_):
-            return []
-
-        def _cc(self, row):
-            return row
-
-    assert [r["sid"] for r in T.phase_program_targets(Inventory(), "P")] == ["ses_parent", "cc-helper"]
+    store = Store.memory()
+    ensure_state(store)
+    try:
+        with store.write("state") as tx:
+            tx.execute("INSERT INTO programs (id, kind) VALUES ('[ap:P00001]', 'quick')")
+            tx.execute(
+                "INSERT INTO sessions (id, engine, role, holds_seat, covered_seq, close_on_done, started_at, program) "
+                "VALUES ('ses_parent', 'opencode', 'worker', 0, 0, 0, 1.0, '[ap:P00001]')"
+            )
+            tx.execute(
+                "INSERT INTO sessions (id, engine, role, holds_seat, covered_seq, close_on_done, started_at, parent) "
+                "VALUES ('cc-helper', 'claude', 'helper', 0, 0, 0, 2.0, 'ses_parent')"
+            )
+        inv = T.Inventory(room=Room.over(store))
+        assert [r["sid"] for r in T.phase_program_targets(inv, "[ap:P00001]")] == ["ses_parent", "cc-helper"]
+    finally:
+        store.close()
 
 
 def test_background_tests_split_a_later_explicit_blocking_join_at_job_finish():
@@ -225,7 +233,7 @@ def test_foreground_refresh_and_mixed_refresh_split_with_no_elapsed_invention():
 
 def test_deepseek_helper_gets_a_phase_line_with_cli_identical_figures(monkeypatch, capsys):
     own = [user(0, 900, "You are a quick helper."), *run()]
-    session = dict(GPT, model="deepseek/deepseek-v4.1-flash", agent="quick-ds41-flash", kind="helper", created=900)
+    session = dict(GPT, model="deepseek/deepseek-v4.1-flash", agent="quick-ds41-flash", role="helper", created=900)
     monkeypatch.setattr(T, "load_steps", lambda *_a, **_k: (own, "read"))
     inv = PaneInventory([session])
     monkeypatch.setattr(T, "Inventory", lambda: inv)

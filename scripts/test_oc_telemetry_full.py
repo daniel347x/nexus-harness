@@ -131,7 +131,6 @@ def test_job_context_full_caps_segments_and_largest_items(monkeypatch, capsys):
     monkeypatch.setattr(T, "Inventory", lambda: object())
     monkeypatch.setattr(T, "program_targets", lambda inv, prog: ([], []))
     monkeypatch.setattr(T, "unread_problem", lambda inv, prog: [])
-    monkeypatch.setattr(T, "cache_sweep", lambda force=False: {})
     monkeypatch.setattr(T, "run", lambda inv, targets, use_cache: {
         "segments": recs,
         "unsupported": [],

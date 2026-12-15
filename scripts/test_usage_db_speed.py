@@ -179,14 +179,13 @@ class SpeedReport(unittest.TestCase):
         self.assertEqual(rows["ses_a"]["flag"], "ok")
 
     def test_running_labels_each_session_by_the_reports_one_program_rule(self):
-        """Leg 3's point 6, ruled in [ap:XIQ2GU]: the running table names a session's program as every other table
-        of the report does (usage_db_report.row_program, Meta's program_of_row): its launch stamp's program first, then
-        a real root; a session with neither keeps its own root (here none: "unknown")."""
+        """In v7 Destination 2, usage_db_report.row_program keys strictly on Room's sessions.program_root
+        (no engine.meta override); a session with none shows 'unknown'."""
         upsert_session(self.db, {"id": "ses_fast", "backend": "opencode", "seat_role": "implementer",
-                                 "program_root": "Manager-Session-341", "stamp_program": "[ap:STAMP1]"})
+                                 "program_root": "Manager-Session-341"})
         self.db.commit()
         rows = {r["session_id"]: r for r in self.report(running=True, until=T0 + 1800)["running"]}
-        self.assertEqual(rows["ses_fast"]["program"], "[ap:STAMP1]")
+        self.assertEqual(rows["ses_fast"]["program"], "Manager-Session-341")
         self.assertEqual(rows["ses_a"]["program"], "[ap:TEST]")
         self.assertEqual(rows["ses_b"]["program"], "unknown")
 
