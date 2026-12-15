@@ -23,6 +23,12 @@ from engine.store import Store as EngineStore
 def _open_engine(tmp_path: Path) -> EngineStore:
     store = EngineStore.open(tmp_path / "engine.sqlite3")
     state_schema.ensure(store)
+    from engine.login import schema as login_schema
+    from engine.purge import schema as purge_schema
+    from engine.supervision import schema as supervision_schema
+    purge_schema.ensure(store)
+    supervision_schema.ensure(store)
+    login_schema.ensure(store)
     return store
 
 

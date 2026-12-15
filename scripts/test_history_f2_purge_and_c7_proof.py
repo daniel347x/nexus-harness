@@ -200,6 +200,10 @@ class _IsolatedEnv:
         state_schema.ensure(self.store)
         mark_schema.ensure(self.store)
         ensure_purge(self.store)
+        from engine.login import schema as login_schema
+        from engine.supervision import schema as supervision_schema
+        supervision_schema.ensure(self.store)
+        login_schema.ensure(self.store)
         self.room = Room.over(self.store)
         self.settings = oc_history_settings.load()
         self.con = history.open_archive(self.settings.archive_path)

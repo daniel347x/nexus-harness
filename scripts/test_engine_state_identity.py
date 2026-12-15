@@ -78,8 +78,8 @@ def test_job_and_app_attested_by_system_unit_cgroup(tmp_path):
     )
 
     # 2. Production config lists the 9 B4 jobs + F4's optimizer + Unit 4 4b+4c's engine-alert & infra-watch
-    #    + Unit 7 7i-a's 4 F2 jobs + Unit 4 4c-f5's phone-links + Unit 3 3l's login-watch (18 landed actors;
-    #    oc-tripwire carries interrupt_all; app stays excluded per CQ-1=(a)).
+    #    + Unit 7 7i-a's 4 F2 jobs + Unit 4 4c-f5's phone-links + Unit 3 3l's login-watch
+    #    + Unit 3 3k's session-recover (19 landed actors; oc-tripwire carries interrupt_all; app stays excluded per CQ-1=(a)).
     raw_prod = tomllib.load(DEFAULT_OWNERSHIP_CONFIG.open("rb"))
     expected_jobs = {
         "oc-boom": ["own_failure", "notice"],
@@ -100,9 +100,10 @@ def test_job_and_app_attested_by_system_unit_cgroup(tmp_path):
         "oc-archive-daily": ["own_failure", "notice", "dev_artifacts_clean"],
         "oc-phone-links": ["own_failure"],
         "oc-login-watch": ["own_failure", "notice", "login_resume", "use_account"],
+        "oc-session-recover": ["own_failure", "notice", "session_recover"],
     }
     actors = load_non_session_actors()
-    assert len(raw_prod["non_session_actors"]) == 18
+    assert len(raw_prod["non_session_actors"]) == 19
     assert set(actors.keys()) == {f"{u}.service" for u in expected_jobs}
     for bare, acts in expected_jobs.items():
         cg = _make_cgroup(tmp_path, f"0::/system.slice/{bare}.service\n", name=f"cg_{bare}")

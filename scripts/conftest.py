@@ -516,12 +516,12 @@ def _workflowy_fixture_url():
 #   id=oc-conftest@_no_live_workflowy_daemon,
 #   slice_labels=opc-stores,
 #   kind=ast,
-#   comment=Autouse Workflowy daemon guard: registers _guard_module_on_import on "workflowy_endpoint" (pointing DEFAULT_OPENCODE_CONFIG at an isolated non-existent tmp_path config so tests never read ~/.config/opencode/opencode.json or dial the live daemon) and keeps legacy "oc_view"/"oc_common" _mcp_url guards until 9b and Unit 2 finish migrating them.,
+#   comment=Autouse Workflowy daemon guard: registers _guard_module_on_import on "workflowy_endpoint" (pointing DEFAULT_OPENCODE_CONFIG at an isolated non-existent tmp_path config so tests never read ~/.config/opencode/opencode.json or dial the live daemon) and keeps legacy "oc_common" _mcp_url guard until Unit 2 finishes migrating it.,
 # ]
 @pytest.fixture(autouse=True)
 def _no_live_workflowy_daemon(tmp_path, monkeypatch):
     """The default Workflowy clients find the LIVE daemon by themselves (OpenCode's MCP config and the broker token file).
-    A test reaches only the daemon it declares via an explicit fixture config_path (or, for unmigrated oc_view/oc_common
+    A test reaches only the daemon it declares via an explicit fixture config_path (or, for unmigrated oc_common
     callers, WORKFLOWY_MCP_URL / patching _mcp_url); anything else fails at once, before any connection."""
     isolated_config = tmp_path / "no-workflowy" / "opencode.json"
     with (
@@ -529,7 +529,6 @@ def _no_live_workflowy_daemon(tmp_path, monkeypatch):
             "workflowy_endpoint",
             lambda mod: monkeypatch.setattr(mod, "DEFAULT_OPENCODE_CONFIG", isolated_config),
         ),
-        _guard_module_on_import("oc_view", lambda mod: monkeypatch.setattr(mod, "_mcp_url", _workflowy_fixture_url)),
         _guard_module_on_import("oc_common", lambda mod: monkeypatch.setattr(mod, "_mcp_url", _workflowy_fixture_url)),
     ):
         yield

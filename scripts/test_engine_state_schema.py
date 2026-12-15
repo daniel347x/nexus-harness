@@ -737,7 +737,8 @@ def test_field_rows_name_each_column_once():
         data = tomllib.load(fh)
 
     # P1's 9 B4 jobs + F4's optimizer + Unit 4 4b+4c's engine-alert & infra-watch + Unit 7 7i-a's 4 F2 jobs
-    # + Unit 4 4c-f5's phone-links + Unit 3 3l's login-watch (18 landed actors; oc-tripwire carries interrupt_all).
+    # + Unit 4 4c-f5's phone-links + Unit 3 3l's login-watch + Unit 3 3k's session-recover (19 landed actors;
+    # oc-tripwire carries interrupt_all).
     expected_actors = {
         "oc-boom.service": ("job:oc-boom", ["own_failure", "notice"]),
         "oc-allocator-loop.service": ("job:oc-allocator-loop", ["own_failure"]),
@@ -757,11 +758,12 @@ def test_field_rows_name_each_column_once():
         "oc-archive-daily.service": ("job:oc-archive-daily", ["own_failure", "notice", "dev_artifacts_clean"]),
         "oc-phone-links.service": ("job:oc-phone-links", ["own_failure"]),
         "oc-login-watch.service": ("job:oc-login-watch", ["own_failure", "notice", "login_resume", "use_account"]),
+        "oc-session-recover.service": ("job:oc-session-recover", ["own_failure", "notice", "session_recover"]),
     }
     raw_actors = data.get("non_session_actors")
-    assert isinstance(raw_actors, list) and len(raw_actors) == 18
+    assert isinstance(raw_actors, list) and len(raw_actors) == 19
     loaded_actors = load_non_session_actors(DEFAULT_OWNERSHIP_CONFIG)
-    assert len(loaded_actors) == 18
+    assert len(loaded_actors) == 19
     assert {u: (row["id"], row["acts"]) for u, row in loaded_actors.items()} == expected_actors
     assert {u for u, row in loaded_actors.items() if "close" in row["acts"]} == {
         "oc-engine-daily.service", "oc-mem-claims.service", "oc-optimizer.service",
