@@ -1741,6 +1741,55 @@ class Room:
         return self._answer(items=items, more=more, cursor=next_cursor)
 
     # @beacon[
+    #   id=engine-room@Room.refusals,
+    #   slice_labels=opc-room-api,opc-data-map,
+    #   kind=ast,
+    #   comment=Bounded keyset-paged reader over refusals_events (since_id via INTEGER PRIMARY KEY, optional since_at via refusals_events_at_id, limit<=500, explicit 13-column projection, zero table scan); absent refusals_events table returns unknown_coverage via @_query without a presence probe.,
+    # ]
+    @_query
+    def refusals(
+        self,
+        *,
+        since_id: int = 0,
+        since_at: float | None = None,
+        limit: int = 200,
+        tx: Any = None,
+    ) -> dict[str, Any]:
+        """Bounded PK/index-backed reader over local start/admission/dispatch refusal rows (F4 O27 #9)."""
+        if isinstance(since_id, bool) or not isinstance(since_id, int) or since_id < 0:
+            raise ValueError(f"since_id must be a non-negative integer, got {since_id!r}")
+        if since_at is not None and (
+            isinstance(since_at, bool)
+            or not isinstance(since_at, (int, float))
+            or not math.isfinite(float(since_at))
+        ):
+            raise ValueError(f"since_at must be a finite numeric epoch or None, got {since_at!r}")
+        limit = _limit(limit)
+        if limit > 500:
+            raise ValueError("limit must be at most 500")
+        cols = (
+            "id, at, act, code, engine, provider, pool, login, model, "
+            "program, session, caller, detail"
+        )
+        if since_at is None:
+            rows = self._sql_read(
+                f"SELECT {cols} FROM refusals_events WHERE id > ? ORDER BY id ASC LIMIT ?",
+                (since_id, limit + 1),
+                tx=tx,
+            )
+        else:
+            rows = self._sql_read(
+                f"SELECT {cols} FROM refusals_events INDEXED BY refusals_events_at_id "
+                f"WHERE at >= ? AND id > ? ORDER BY at ASC, id ASC LIMIT ?",
+                (float(since_at), since_id, limit + 1),
+                tx=tx,
+            )
+        more = len(rows) > limit
+        items = [dict(row) for row in rows[:limit]]
+        next_cursor = _cursor("refusals", items[-1]["id"]) if (more and items) else None
+        return self._answer(items=items, more=more, cursor=next_cursor)
+
+    # @beacon[
     #   id=engine-room@Room.open_sessions,
     #   slice_labels=opc-room-api,opc-data-map,
     #   kind=ast,

@@ -169,6 +169,18 @@ kind = "job"
 unit = "oc-mem-ingest.service"
 acts = ["own_failure"]
 
+[[non_session_actors]]
+id = "job:usage-db-sample"
+kind = "job"
+unit = "usage-db-sample.service"
+acts = ["own_failure"]
+
+[[non_session_actors]]
+id = "job:usage-db-backup"
+kind = "job"
+unit = "usage-db-backup.service"
+acts = ["own_failure"]
+
 [[units]]
 unit = "oc-optimizer.service"
 owner_unit = "unit9"
@@ -219,6 +231,22 @@ owner_unit = "unit3"
 manager = "system"
 class = "timer_job"
 timer = "oc-session-recover.timer"
+halt_class = "pause"
+
+[[units]]
+unit = "usage-db-sample.service"
+owner_unit = "unit9"
+manager = "system"
+class = "timer_job"
+timer = "usage-db-sample.timer"
+halt_class = "pause"
+
+[[units]]
+unit = "usage-db-backup.service"
+owner_unit = "unit9"
+manager = "system"
+class = "timer_job"
+timer = "usage-db-backup.timer"
 halt_class = "pause"
 
 [[fields]]
@@ -2999,3 +3027,122 @@ table = "app_pairings"
 column = "revoked_by"
 owner_script = "engine.app.pairings.revoke_pairing"
 moment = "verified Dan door 1 or 2 ('cloudflare_access:*' or 'paired:*') recorded on revocation"
+
+# --- F4 refusals_events (13 rows; Store module 'refusals', Design §3.14.6) ---
+
+[[fields]]
+block = "engine.refusals.refusals_events"
+field = "id"
+plane = "managed"
+table = "refusals_events"
+column = "id"
+owner_script = "engine.refusals.store.record_refusal"
+moment = "monotonic AUTOINCREMENT primary key assigned inside Store.write('refusals') post-rollback"
+
+[[fields]]
+block = "engine.refusals.refusals_events"
+field = "at"
+plane = "managed"
+table = "refusals_events"
+column = "at"
+owner_script = "engine.refusals.store.record_refusal"
+moment = "epoch timestamp recorded inside Store.write('refusals') when a local start/admission/dispatch act refuses"
+
+[[fields]]
+block = "engine.refusals.refusals_events"
+field = "act"
+plane = "managed"
+table = "refusals_events"
+column = "act"
+owner_script = "engine.refusals.store.record_refusal"
+moment = "refusing act name recorded inside Store.write('refusals') post-rollback"
+
+[[fields]]
+block = "engine.refusals.refusals_events"
+field = "code"
+plane = "managed"
+table = "refusals_events"
+column = "code"
+owner_script = "engine.refusals.store.record_refusal"
+moment = "named refusal error code recorded inside Store.write('refusals') post-rollback"
+
+[[fields]]
+block = "engine.refusals.refusals_events"
+field = "engine"
+plane = "managed"
+table = "refusals_events"
+column = "engine"
+owner_script = "engine.refusals.store.record_refusal"
+moment = "known target engine ('claude', 'opencode', or 'antigravity'), or NULL when not known"
+
+[[fields]]
+block = "engine.refusals.refusals_events"
+field = "provider"
+plane = "managed"
+table = "refusals_events"
+column = "provider"
+owner_script = "engine.refusals.store.record_refusal"
+moment = "known provider segment of the requested/target model, or NULL when not known"
+
+[[fields]]
+block = "engine.refusals.refusals_events"
+field = "pool"
+plane = "managed"
+table = "refusals_events"
+column = "pool"
+owner_script = "engine.refusals.store.record_refusal"
+moment = "known pool recorded on the refusing target, or NULL when not known"
+
+[[fields]]
+block = "engine.refusals.refusals_events"
+field = "login"
+plane = "managed"
+table = "refusals_events"
+column = "login"
+owner_script = "engine.refusals.store.record_refusal"
+moment = "known login recorded on the refusing target, or NULL when not known"
+
+[[fields]]
+block = "engine.refusals.refusals_events"
+field = "model"
+plane = "managed"
+table = "refusals_events"
+column = "model"
+owner_script = "engine.refusals.store.record_refusal"
+moment = "known requested or recorded model on the refusing act, or NULL when not known"
+
+[[fields]]
+block = "engine.refusals.refusals_events"
+field = "program"
+plane = "managed"
+table = "refusals_events"
+column = "program"
+owner_script = "engine.refusals.store.record_refusal"
+moment = "known program AP handle on the refusing act, or NULL when not known"
+
+[[fields]]
+block = "engine.refusals.refusals_events"
+field = "session"
+plane = "managed"
+table = "refusals_events"
+column = "session"
+owner_script = "engine.refusals.store.record_refusal"
+moment = "known session id on the refusing act, or NULL when not known"
+
+[[fields]]
+block = "engine.refusals.refusals_events"
+field = "caller"
+plane = "managed"
+table = "refusals_events"
+column = "caller"
+owner_script = "engine.refusals.store.record_refusal"
+moment = "known attested caller or session id on the refusing act, or NULL when not known"
+
+[[fields]]
+block = "engine.refusals.refusals_events"
+field = "detail"
+plane = "managed"
+table = "refusals_events"
+column = "detail"
+owner_script = "engine.refusals.store.record_refusal"
+moment = "refusal detail message recorded inside Store.write('refusals') post-rollback"

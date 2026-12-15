@@ -42,6 +42,7 @@ import seat_roles  # noqa: E402
 import session_ids  # noqa: E402
 from engine import identity, state as state_pkg  # noqa: E402
 from engine.identity import IdentityRefused  # noqa: E402
+from engine.refusals.store import record_refusal_after_rollback  # noqa: E402
 from engine.room import Room  # noqa: E402
 from engine.state import StateRefused, close_write_modules, messages as state_messages, sessions as state_sessions  # noqa: E402
 from engine.store import StaleBuildError, Store  # noqa: E402
@@ -790,6 +791,47 @@ def _read_boot_id() -> str:
     )
 
 
+def _record_seat_refusal(
+    store: Store,
+    *,
+    act: str,
+    code: str | None,
+    engine: str | None = None,
+    model: str | None = None,
+    pool: str | None = None,
+    login: str | None = None,
+    program: str | None = None,
+    session: str | None = None,
+    caller: str | None = None,
+    detail: str | None = None,
+    at: float | None = None,
+) -> None:
+    """Record a local refusal strictly AFTER any state transaction has exited/rolled back (§3.14.6)."""
+    if not isinstance(code, str) or not code.strip():
+        return
+    valid_engine = engine if engine in ("claude", "opencode", "antigravity") else None
+    provider: str | None = None
+    if isinstance(model, str) and "/" in model:
+        head = model.split("/", 1)[0].strip()
+        if head:
+            provider = head
+    record_refusal_after_rollback(
+        store,
+        act=act,
+        code=code,
+        engine=valid_engine,
+        provider=provider,
+        pool=pool,
+        login=login,
+        model=model,
+        program=program,
+        session=session,
+        caller=caller,
+        detail=detail,
+        at=at,
+    )
+
+
 def _start_engine_session(
     *,
     store: Store,
@@ -847,14 +889,27 @@ def _start_engine_session(
     if engine == "opencode":
         start_key = f"start:{uuid.uuid4().hex}"
         if fork_base is not None:
-            with store.write(state_pkg.start_write_modules()) as tx:
-                state_sessions.pre_effect_start(
-                    tx,
-                    start_key=start_key,
+            try:
+                with store.write(state_pkg.start_write_modules()) as tx:
+                    state_sessions.pre_effect_start(
+                        tx,
+                        start_key=start_key,
+                        engine="opencode",
+                        native_source=fork_base,
+                        start_args=start_args,
+                    )
+            except StateRefused as exc:
+                _record_seat_refusal(
+                    store,
+                    act="start",
+                    code=exc.code,
                     engine="opencode",
-                    native_source=fork_base,
-                    start_args=start_args,
+                    model=requested_model or model,
+                    program=program,
+                    caller=caller_id,
+                    detail=exc.message,
                 )
+                raise
             try:
                 created = oc_client.oc_fork(fork_base, before=before)
             except Exception as exc:  # noqa: BLE001
@@ -936,8 +991,30 @@ def _start_engine_session(
                     attested_job_start=attested_job_start,
                 )
         except StateRefused as exc:
+            _record_seat_refusal(
+                store,
+                act="start",
+                code=exc.code,
+                engine="opencode",
+                model=requested_model or model,
+                program=program,
+                session=new_id,
+                caller=caller_id,
+                detail=exc.message,
+            )
             raise oc_backend.SeatError(f"❌ {exc.code}: {exc.message}", oc_backend.EXIT_ERROR, code=exc.code) from None
         if res.get("refused"):
+            _record_seat_refusal(
+                store,
+                act="start",
+                code=res["code"],
+                engine="opencode",
+                model=requested_model or model,
+                program=program,
+                session=new_id,
+                caller=caller_id,
+                detail=res.get("message"),
+            )
             try:
                 oc_client.oc_interrupt(new_id)
             except Exception:  # noqa: BLE001 — best-effort interrupt of refused OpenCode session
@@ -1143,6 +1220,7 @@ def dispatch_two_tx(
     caller_id: str | None = None
     job_sender: str | None = None
     app_sender: str | None = None
+    eff_req_model = requested_model if requested_model is not None else model
     if attested_job_start:
         if parent is not None:
             raise oc_backend.SeatError(
@@ -1154,24 +1232,70 @@ def dispatch_two_tx(
             unit_kind, bare_unit = identity.attested_unit(environ=env)
             actors = identity.load_non_session_actors()
         except IdentityRefused as err:
+            _record_seat_refusal(
+                store,
+                act="dispatch",
+                code=err.code,
+                engine=engine,
+                model=eff_req_model,
+                program=program,
+                detail=err.message,
+                at=now,
+            )
             raise oc_backend.SeatError(f"❌ {err.code}: {err.message}", oc_backend.EXIT_ERROR, code=err.code) from None
         actor_row = actors.get(f"{bare_unit}.service")
         if unit_kind != "job" or actor_row is None or "scheduled_start" not in actor_row["acts"]:
+            detail = f"{unit_kind}:{bare_unit} does not list 'scheduled_start'"
+            _record_seat_refusal(
+                store,
+                act="dispatch",
+                code="act_not_listed",
+                engine=engine,
+                model=eff_req_model,
+                program=program,
+                caller=f"{unit_kind}:{bare_unit}",
+                detail=detail,
+                at=now,
+            )
             raise oc_backend.SeatError(
-                f"❌ act_not_listed: {unit_kind}:{bare_unit} does not list 'scheduled_start'",
+                f"❌ act_not_listed: {detail}",
                 oc_backend.EXIT_ERROR,
                 code="act_not_listed",
             )
         job_sender = f"job:{bare_unit}"
     elif attested_app_start:
-        app_sender = _attest_app_dan_door(env, required_act=app_act or "mail", door=door)
+        try:
+            app_sender = _attest_app_dan_door(env, required_act=app_act or "mail", door=door)
+        except oc_backend.SeatError as err:
+            _record_seat_refusal(
+                store,
+                act="dispatch",
+                code=err.code,
+                engine=engine,
+                model=eff_req_model,
+                program=program,
+                detail=str(err),
+                at=now,
+            )
+            raise
     else:
         try:
             caller_id = identity.session_identity(env)
         except IdentityRefused as err:
+            _record_seat_refusal(
+                store,
+                act="dispatch",
+                code=err.code,
+                engine=engine,
+                model=eff_req_model,
+                program=program,
+                detail=err.message,
+                at=now,
+            )
             raise oc_backend.SeatError(f"❌ {err.code}: {err.message}", oc_backend.EXIT_ERROR, code=err.code) from None
 
     eff_parent = None if (attested_job_start or attested_app_start) else (parent if parent is not None else caller_id)
+    dispatch_caller = job_sender if attested_job_start else (app_sender if attested_app_start else caller_id)
     if (
         not attested_job_start
         and not attested_app_start
@@ -1179,8 +1303,20 @@ def dispatch_two_tx(
         and caller_id is not None
         and parent != caller_id
     ):
+        detail = f"--parent-seat {parent!r} does not equal caller {caller_id!r}"
+        _record_seat_refusal(
+            store,
+            act="dispatch",
+            code="parent_not_caller",
+            engine=engine,
+            model=eff_req_model,
+            program=program,
+            caller=caller_id,
+            detail=detail,
+            at=now,
+        )
         raise oc_backend.SeatError(
-            f"❌ parent_not_caller: --parent-seat {parent!r} does not equal caller {caller_id!r}",
+            f"❌ parent_not_caller: {detail}",
             oc_backend.EXIT_ERROR,
             code="parent_not_caller",
         )
@@ -1189,15 +1325,39 @@ def dispatch_two_tx(
     if program is not None:
         prog = _require_room_program(room, program)
         if prog.get("lifecycle") != "open":
+            detail = f"program {program} lifecycle is {prog.get('lifecycle')!r}"
+            _record_seat_refusal(
+                store,
+                act="dispatch",
+                code="program_not_open",
+                engine=engine,
+                model=eff_req_model,
+                program=program,
+                caller=dispatch_caller,
+                detail=detail,
+                at=now,
+            )
             raise oc_backend.SeatError(
-                f"❌ program_not_open: program {program} lifecycle is {prog.get('lifecycle')!r}",
+                f"❌ program_not_open: {detail}",
                 oc_backend.EXIT_ERROR,
                 code="program_not_open",
             )
         prog_exclusions = prog.get("excluded_families")
         if prog_exclusions is None:
+            detail = f"excluded_families for program {program} is not recorded"
+            _record_seat_refusal(
+                store,
+                act="dispatch",
+                code="not_recorded",
+                engine=engine,
+                model=eff_req_model,
+                program=program,
+                caller=dispatch_caller,
+                detail=detail,
+                at=now,
+            )
             raise oc_backend.SeatError(
-                f"❌ not_recorded: excluded_families for program {program} is not recorded",
+                f"❌ not_recorded: {detail}",
                 oc_backend.EXIT_ERROR,
                 code="not_recorded",
             )
@@ -1209,6 +1369,17 @@ def dispatch_two_tx(
                 catalog=catalog,
             )
             if not admit["proved"]:
+                _record_seat_refusal(
+                    store,
+                    act="dispatch",
+                    code=admit["code"],
+                    engine=engine,
+                    model=eff_req_model,
+                    program=program,
+                    caller=dispatch_caller,
+                    detail=admit["reason"],
+                    at=now,
+                )
                 raise oc_backend.SeatError(
                     f"❌ {admit['code']}: {admit['reason']}",
                     oc_backend.EXIT_ERROR,
@@ -1222,6 +1393,17 @@ def dispatch_two_tx(
             catalog=catalog,
         )
         if not admit["proved"]:
+            _record_seat_refusal(
+                store,
+                act="dispatch",
+                code=admit["code"],
+                engine=engine,
+                model=eff_req_model,
+                program=program,
+                caller=dispatch_caller,
+                detail=admit["reason"],
+                at=now,
+            )
             raise oc_backend.SeatError(
                 f"❌ {admit['code']}: {admit['reason']}",
                 oc_backend.EXIT_ERROR,
@@ -1427,6 +1609,18 @@ def dispatch_two_tx(
                 close_note = f" (close of {sid} refused: {getattr(close_exc, 'code', 'error')}: {msg_txt})"
         except Exception as stop_exc:  # noqa: BLE001 — preserve original Tx 2 refusal
             close_note = f" (engine stop of {sid} failed: {stop_exc})"
+        _record_seat_refusal(
+            store,
+            act="dispatch",
+            code=exc.code,
+            engine=engine,
+            model=eff_req_model,
+            program=program,
+            session=sid,
+            caller=sender_actor,
+            detail=f"{exc.message}{close_note}",
+            at=now,
+        )
         raise oc_backend.SeatError(
             f"❌ {exc.code}: {exc.message}{close_note}",
             oc_backend.EXIT_ERROR,
@@ -1508,8 +1702,21 @@ def launch_manager_session(
         }
 
     # Attestation: Dan door 1/2 App press or CLI cold bootstrap.
+    req_model_for_refusal = requested_model if requested_model is not None else model
     if attested_app_start:
-        sender_actor = _attest_app_dan_door(env, required_act="new_manager", door=door)
+        try:
+            sender_actor = _attest_app_dan_door(env, required_act="new_manager", door=door)
+        except oc_backend.SeatError as err:
+            _record_seat_refusal(
+                store,
+                act="launch_manager",
+                code=err.code,
+                engine=engine,
+                model=req_model_for_refusal,
+                detail=str(err),
+                at=now,
+            )
+            raise
         first_input_door: str | None = door
         first_input_author_kind: str | None = "app_notice"
     else:
@@ -1538,8 +1745,20 @@ def launch_manager_session(
             )
         )
         if not can_replace:
+            detail = f"role:primary is held by live session {holder_id!r}"
+            _record_seat_refusal(
+                store,
+                act="launch_manager",
+                code="primary_already_seated",
+                engine=engine,
+                model=req_model_for_refusal,
+                session=holder_id,
+                caller=sender_actor,
+                detail=detail,
+                at=now,
+            )
             raise oc_backend.SeatError(
-                f"❌ primary_already_seated: role:primary is held by live session {holder_id!r}",
+                f"❌ primary_already_seated: {detail}",
                 oc_backend.EXIT_ERROR,
                 code="primary_already_seated",
             )
@@ -1658,6 +1877,17 @@ def launch_manager_session(
                 close_note = f" (close of {sid} refused: {getattr(close_exc, 'code', 'error')}: {msg_txt})"
         except Exception as stop_exc:  # noqa: BLE001 — preserve original Tx 2 refusal
             close_note = f" (engine stop of {sid} failed: {stop_exc})"
+        _record_seat_refusal(
+            store,
+            act="launch_manager",
+            code=exc.code,
+            engine=engine,
+            model=eff_requested_model or eff_model,
+            session=sid,
+            caller=sender_actor,
+            detail=f"{exc.message}{close_note}",
+            at=now,
+        )
         raise oc_backend.SeatError(
             f"❌ {exc.code}: {exc.message}{close_note}",
             oc_backend.EXIT_ERROR,
@@ -1792,6 +2022,16 @@ def _run_opencode_self_fork(
                 preflight=preflight_info,
             )
     except StateRefused as exc:
+        _record_seat_refusal(
+            store,
+            act="self_fork",
+            code=exc.code,
+            engine="opencode",
+            model=req_model,
+            program=program,
+            caller=caller_id,
+            detail=exc.message,
+        )
         raise oc_backend.SeatError(f"❌ {exc.code}: {exc.message}", oc_backend.EXIT_ERROR, code=exc.code) from None
 
     # Step 3: Native OpenCode fork call with explicit {before}.
@@ -1908,6 +2148,17 @@ def _run_opencode_self_fork(
                 }
 
     if race_refused is not None:
+        _record_seat_refusal(
+            store,
+            act="self_fork",
+            code=race_refused["code"],
+            engine="opencode",
+            model=req_model,
+            program=program,
+            session=new_id,
+            caller=caller_id,
+            detail=race_refused.get("message"),
+        )
         try:
             oc_client.oc_interrupt(new_id)
         except Exception:  # noqa: BLE001 — best-effort interrupt of refused native fork
@@ -1986,9 +2237,20 @@ def _start_self_fork(
         caller_row = _require_room_session(target_room, caller_id, live=False)
         expected_role = "manager" if fork_role == "manager_fork" else "conductor"
         if caller_row.get("role") != expected_role:
+            detail = f"{fork_role} requires caller role {expected_role!r}, got {caller_row.get('role')!r}"
+            _record_seat_refusal(
+                target_store,
+                act="self_fork",
+                code="not_a_forking_role",
+                engine=caller_row.get("engine"),
+                model=caller_row.get("requested_model") or caller_row.get("model"),
+                program=caller_row.get("program"),
+                session=caller_id,
+                caller=caller_id,
+                detail=detail,
+            )
             raise oc_backend.SeatError(
-                f"❌ not_a_forking_role: {fork_role} requires caller role {expected_role!r}, "
-                f"got {caller_row.get('role')!r}",
+                f"❌ not_a_forking_role: {detail}",
                 oc_backend.EXIT_ERROR,
                 code="not_a_forking_role",
             )
@@ -2838,12 +3100,35 @@ def resume_session(
 ) -> dict[str, Any]:
     """Start next generation for Claude/Neon session `sid` via host `resume` / `antigravity(operation='resume')`."""
     target_store, target_room, owned = _open_store_and_room(store=store, room=room)
+    eff_engine: str | None = None
+    eff_program: str | None = None
+    eff_pool: str | None = None
+    eff_login: str | None = None
+    eff_model: str | None = model
+    caller_actor: str | None = None
     try:
         sess = _require_room_session(target_room, sid, live=False)
         engine = sess["engine"]
+        eff_engine = engine
+        eff_pool = sess.get("pool")
+        eff_login = sess.get("login")
+        eff_model = model if model is not None else sess.get("model")
         if engine == "opencode":
+            detail = f"session {sid!r} runs on opencode which has no generation resume"
+            _record_seat_refusal(
+                target_store,
+                act="resume",
+                code="not_offered",
+                engine=engine,
+                model=eff_model,
+                pool=eff_pool,
+                login=eff_login,
+                program=sess.get("program"),
+                session=sid,
+                detail=detail,
+            )
             raise oc_backend.SeatError(
-                f"❌ not_offered: session {sid!r} runs on opencode which has no generation resume",
+                f"❌ not_offered: {detail}",
                 oc_backend.EXIT_ERROR,
                 code="not_offered",
             )
@@ -2854,6 +3139,7 @@ def resume_session(
                 code="invalid_engine",
             )
         program = sess.get("program")
+        eff_program = program
 
         # 3-caller authority (SE-D2D3-10 / SE-D2D3-16).
         if attested_actor:
@@ -2861,39 +3147,125 @@ def resume_session(
                 unit_kind, bare_unit = identity.attested_unit(environ=env)
                 actors = identity.load_non_session_actors()
             except IdentityRefused as err:
+                _record_seat_refusal(
+                    target_store,
+                    act="resume",
+                    code=err.code,
+                    engine=engine,
+                    model=eff_model,
+                    pool=eff_pool,
+                    login=eff_login,
+                    program=program,
+                    session=sid,
+                    detail=err.message,
+                )
                 raise oc_backend.SeatError(
                     f"❌ {err.code}: {err.message}", oc_backend.EXIT_ERROR, code=err.code
                 ) from None
+            caller_actor = f"{unit_kind}:{bare_unit}"
             actor_row = actors.get(f"{bare_unit}.service")
             if unit_kind == "app" and bare_unit == "oc-manager-app":
                 if actor_row is None or "resume" not in actor_row["acts"]:
+                    detail = "app:oc-manager-app does not list 'resume'"
+                    _record_seat_refusal(
+                        target_store,
+                        act="resume",
+                        code="act_not_listed",
+                        engine=engine,
+                        model=eff_model,
+                        pool=eff_pool,
+                        login=eff_login,
+                        program=program,
+                        session=sid,
+                        caller=caller_actor,
+                        detail=detail,
+                    )
                     raise oc_backend.SeatError(
-                        "❌ act_not_listed: app:oc-manager-app does not list 'resume'",
+                        f"❌ act_not_listed: {detail}",
                         oc_backend.EXIT_ERROR,
                         code="act_not_listed",
                     )
                 if not isinstance(door, str) or door not in _VALID_DAN_DOORS:
+                    detail = f"app:oc-manager-app resume requires Dan door 1 or 2, got {door!r}"
+                    _record_seat_refusal(
+                        target_store,
+                        act="resume",
+                        code="door_required",
+                        engine=engine,
+                        model=eff_model,
+                        pool=eff_pool,
+                        login=eff_login,
+                        program=program,
+                        session=sid,
+                        caller=caller_actor,
+                        detail=detail,
+                    )
                     raise oc_backend.SeatError(
-                        f"❌ door_required: app:oc-manager-app resume requires Dan door 1 or 2, got {door!r}",
+                        f"❌ door_required: {detail}",
                         oc_backend.EXIT_ERROR,
                         code="door_required",
                     )
             elif unit_kind == "job" and bare_unit == "oc-login-watch":
                 if actor_row is None or "login_resume" not in actor_row["acts"]:
+                    detail = "job:oc-login-watch does not list 'login_resume'"
+                    _record_seat_refusal(
+                        target_store,
+                        act="resume",
+                        code="act_not_listed",
+                        engine=engine,
+                        model=eff_model,
+                        pool=eff_pool,
+                        login=eff_login,
+                        program=program,
+                        session=sid,
+                        caller=caller_actor,
+                        detail=detail,
+                    )
                     raise oc_backend.SeatError(
-                        "❌ act_not_listed: job:oc-login-watch does not list 'login_resume'",
+                        f"❌ act_not_listed: {detail}",
                         oc_backend.EXIT_ERROR,
                         code="act_not_listed",
                     )
                 if engine != "claude" or sess.get("role") == "manager":
+                    detail = (
+                        f"job:oc-login-watch may resume Claude non-Manager sessions only "
+                        f"(got {engine}/{sess.get('role')!r})"
+                    )
+                    _record_seat_refusal(
+                        target_store,
+                        act="resume",
+                        code="no_authority",
+                        engine=engine,
+                        model=eff_model,
+                        pool=eff_pool,
+                        login=eff_login,
+                        program=program,
+                        session=sid,
+                        caller=caller_actor,
+                        detail=detail,
+                    )
                     raise oc_backend.SeatError(
-                        f"❌ no_authority: job:oc-login-watch may resume Claude non-Manager sessions only (got {engine}/{sess.get('role')!r})",
+                        f"❌ no_authority: {detail}",
                         oc_backend.EXIT_ERROR,
                         code="no_authority",
                     )
             else:
+                detail = f"attested actor {unit_kind}:{bare_unit} may not resume sessions"
+                _record_seat_refusal(
+                    target_store,
+                    act="resume",
+                    code="no_authority",
+                    engine=engine,
+                    model=eff_model,
+                    pool=eff_pool,
+                    login=eff_login,
+                    program=program,
+                    session=sid,
+                    caller=caller_actor,
+                    detail=detail,
+                )
                 raise oc_backend.SeatError(
-                    f"❌ no_authority: attested actor {unit_kind}:{bare_unit} may not resume sessions",
+                    f"❌ no_authority: {detail}",
                     oc_backend.EXIT_ERROR,
                     code="no_authority",
                 )
@@ -2901,19 +3273,47 @@ def resume_session(
             try:
                 caller_id = identity.session_identity(env)
             except IdentityRefused as err:
+                _record_seat_refusal(
+                    target_store,
+                    act="resume",
+                    code=err.code,
+                    engine=engine,
+                    model=eff_model,
+                    pool=eff_pool,
+                    login=eff_login,
+                    program=program,
+                    session=sid,
+                    detail=err.message,
+                )
                 raise oc_backend.SeatError(
                     f"❌ {err.code}: {err.message}", oc_backend.EXIT_ERROR, code=err.code
                 ) from None
+            caller_actor = caller_id
             with target_store.write("state") as tx:
                 state_sessions.check_caller(tx, caller_id, env)
                 holds_primary = state_sessions.holds(tx, caller_id, "role:primary")
                 holds_program = bool(program) and state_sessions.holds(tx, caller_id, f"program:{program}")
-                if not (holds_primary or holds_program):
-                    raise oc_backend.SeatError(
-                        f"❌ no_authority: caller {caller_id!r} holds neither role:primary nor program:{program}",
-                        oc_backend.EXIT_ERROR,
-                        code="no_authority",
-                    )
+                has_authority = holds_primary or holds_program
+            if not has_authority:
+                detail = f"caller {caller_id!r} holds neither role:primary nor program:{program}"
+                _record_seat_refusal(
+                    target_store,
+                    act="resume",
+                    code="no_authority",
+                    engine=engine,
+                    model=eff_model,
+                    pool=eff_pool,
+                    login=eff_login,
+                    program=program,
+                    session=sid,
+                    caller=caller_actor,
+                    detail=detail,
+                )
+                raise oc_backend.SeatError(
+                    f"❌ no_authority: {detail}",
+                    oc_backend.EXIT_ERROR,
+                    code="no_authority",
+                )
 
         # Normalize model & optional explicit effort without forcing --variant.
         explicit_model_arg = model
@@ -2934,8 +3334,22 @@ def resume_session(
         else:
             recorded_model = sess.get("model")
             if not recorded_model:
+                detail = f"session {sid!r} has null model and --model was not supplied"
+                _record_seat_refusal(
+                    target_store,
+                    act="resume",
+                    code="model_not_known",
+                    engine=engine,
+                    model=None,
+                    pool=eff_pool,
+                    login=eff_login,
+                    program=program,
+                    session=sid,
+                    caller=caller_actor,
+                    detail=detail,
+                )
                 raise oc_backend.SeatError(
-                    f"❌ model_not_known: session {sid!r} has null model and --model was not supplied",
+                    f"❌ model_not_known: {detail}",
                     oc_backend.EXIT_ERROR,
                     code="model_not_known",
                 )
@@ -2947,20 +3361,49 @@ def resume_session(
                     validated = oc_backend.agy_launch_choice(canonical_model, variant)
                 canonical_model = validated["canonical_model"]
                 explicit_effort = validated["effort"]
+        eff_model = canonical_model
 
         # D-2 requested_model-only admission (programless checks exact allocator_providers.model_entry).
         if program is not None:
             prog = _require_room_program(target_room, program)
             if prog.get("lifecycle") != "open":
+                detail = f"program {program} lifecycle is {prog.get('lifecycle')!r}"
+                _record_seat_refusal(
+                    target_store,
+                    act="resume",
+                    code="program_not_open",
+                    engine=engine,
+                    model=canonical_model,
+                    pool=eff_pool,
+                    login=eff_login,
+                    program=program,
+                    session=sid,
+                    caller=caller_actor,
+                    detail=detail,
+                )
                 raise oc_backend.SeatError(
-                    f"❌ program_not_open: program {program} lifecycle is {prog.get('lifecycle')!r}",
+                    f"❌ program_not_open: {detail}",
                     oc_backend.EXIT_ERROR,
                     code="program_not_open",
                 )
             prog_ex = prog.get("excluded_families")
             if prog_ex is None:
+                detail = f"excluded_families for program {program} is not recorded"
+                _record_seat_refusal(
+                    target_store,
+                    act="resume",
+                    code="not_recorded",
+                    engine=engine,
+                    model=canonical_model,
+                    pool=eff_pool,
+                    login=eff_login,
+                    program=program,
+                    session=sid,
+                    caller=caller_actor,
+                    detail=detail,
+                )
                 raise oc_backend.SeatError(
-                    f"❌ not_recorded: excluded_families for program {program} is not recorded",
+                    f"❌ not_recorded: {detail}",
                     oc_backend.EXIT_ERROR,
                     code="not_recorded",
                 )
@@ -2968,6 +3411,19 @@ def resume_session(
                 eff_catalog = load_provider_catalog() if catalog is None else catalog
                 admit = state_sessions.x11_admit_request(prog_ex, requested_model=canonical_model, catalog=eff_catalog)
                 if not admit["proved"]:
+                    _record_seat_refusal(
+                        target_store,
+                        act="resume",
+                        code=admit["code"],
+                        engine=engine,
+                        model=canonical_model,
+                        pool=eff_pool,
+                        login=eff_login,
+                        program=program,
+                        session=sid,
+                        caller=caller_actor,
+                        detail=admit["reason"],
+                    )
                     raise oc_backend.SeatError(
                         f"❌ {admit['code']}: {admit['reason']}",
                         oc_backend.EXIT_ERROR,
@@ -2980,8 +3436,22 @@ def resume_session(
                 models_map = catalog.get("models") if isinstance(catalog, Mapping) else None
                 entry = models_map.get(canonical_model) if isinstance(models_map, Mapping) else None
             if not isinstance(entry, Mapping) or not isinstance(entry.get("family"), str) or not entry["family"].strip():
+                detail = f"model {canonical_model!r} is not declared in catalog models"
+                _record_seat_refusal(
+                    target_store,
+                    act="resume",
+                    code="not_proved",
+                    engine=engine,
+                    model=canonical_model,
+                    pool=eff_pool,
+                    login=eff_login,
+                    program=program,
+                    session=sid,
+                    caller=caller_actor,
+                    detail=detail,
+                )
                 raise oc_backend.SeatError(
-                    f"❌ not_proved: model {canonical_model!r} is not declared in catalog models",
+                    f"❌ not_proved: {detail}",
                     oc_backend.EXIT_ERROR,
                     code="not_proved",
                 )
@@ -3026,6 +3496,19 @@ def resume_session(
             "reply": dict(reply) if isinstance(reply, Mapping) else {},
         }
     except StateRefused as exc:
+        _record_seat_refusal(
+            target_store,
+            act="resume",
+            code=exc.code,
+            engine=eff_engine,
+            model=eff_model,
+            pool=eff_pool,
+            login=eff_login,
+            program=eff_program,
+            session=sid,
+            caller=caller_actor,
+            detail=exc.message,
+        )
         raise oc_backend.SeatError(f"❌ {exc.code}: {exc.message}", oc_backend.EXIT_ERROR, code=exc.code) from None
     finally:
         _close_if_owned(target_store, owned)
