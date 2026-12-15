@@ -724,7 +724,7 @@ def test_field_rows_name_each_column_once():
     assert isinstance(raw_actors, list) and len(raw_actors) == 9
     loaded_actors = load_non_session_actors(DEFAULT_OWNERSHIP_CONFIG)
     assert len(loaded_actors) == 9
-    assert all("close" not in row["acts"] for row in loaded_actors.values())
+    assert {u for u, row in loaded_actors.items() if "close" in row["acts"]} == {"oc-engine-daily.service", "oc-mem-claims.service"}
 
     fields = data.get("fields")
     assert isinstance(fields, list), "config/field_ownership.toml must define [[fields]] rows"
