@@ -1790,6 +1790,115 @@ class Room:
         return self._answer(items=items, more=more, cursor=next_cursor)
 
     # @beacon[
+    #   id=engine-room@Room.proxy_exchanges,
+    #   slice_labels=opc-room-api,opc-data-map,opc-proxy-plugins,
+    #   kind=ast,
+    #   comment=Index-backed reader returning every R11 proxy_exchanges row for one session ordered by exchange_id ASC via proxy_exchanges_session_idx (never truncated, has_more=False); absent table returns unknown_coverage via @_query with zero sqlite_master probe.,
+    # ]
+    @_query
+    def proxy_exchanges(self, session: str, *, tx: Any = None) -> dict[str, Any]:
+        """Return every R11 ``proxy_exchanges`` row for ``session`` (never one chosen, never truncated)."""
+        sid = _non_empty_str(session, "session")
+        cols = (
+            "exchange_id, session_id, route, requested_model, response_model, "
+            "wire_account_id, wire_account_kind, state, http_status, stream_outcome, "
+            "error_type, forwarded_at, ended_at"
+        )
+        rows = self._sql_read(
+            f"SELECT {cols} FROM proxy_exchanges INDEXED BY proxy_exchanges_session_idx "
+            "WHERE session_id IS NOT NULL AND session_id = ? ORDER BY exchange_id ASC",
+            (sid,),
+            tx=tx,
+        )
+        items = [dict(row) for row in rows]
+        return self._answer(items=items, more=False, cursor=None)
+
+    # @beacon[
+    #   id=engine-room@Room.proxy_exchanges_by_account,
+    #   slice_labels=opc-room-api,opc-data-map,opc-proxy-plugins,
+    #   kind=ast,
+    #   comment=Bounded keyset-paged reader over proxy_exchanges_account_idx for one wire_account_id ordered (ended_at DESC, rowid DESC) with keyword-only limit<=500 (default 200) and zero temp B-tree; absent table returns unknown_coverage via @_query.,
+    # ]
+    @_query
+    def proxy_exchanges_by_account(
+        self,
+        wire_account_id: str,
+        *,
+        limit: int = 200,
+        cursor: str | None = None,
+        tx: Any = None,
+    ) -> dict[str, Any]:
+        """Bounded newest-first reader over R11 ``proxy_exchanges`` for one ``wire_account_id``."""
+        acct = _non_empty_str(wire_account_id, "wire_account_id")
+        limit = _limit(limit)
+        if limit > 500:
+            raise ValueError("limit must be at most 500")
+        after = _uncursor("proxy_exchanges_by_account", cursor)
+        cols = (
+            "exchange_id, session_id, route, requested_model, response_model, "
+            "wire_account_id, wire_account_kind, state, http_status, stream_outcome, "
+            "error_type, forwarded_at, ended_at, rowid AS _rowid"
+        )
+        if after is None:
+            rows = self._sql_read(
+                f"SELECT {cols} FROM proxy_exchanges INDEXED BY proxy_exchanges_account_idx "
+                "WHERE wire_account_id IS NOT NULL AND wire_account_id = ? "
+                "ORDER BY ended_at DESC, rowid DESC LIMIT ?",
+                (acct, limit + 1),
+                tx=tx,
+            )
+        else:
+            if not (
+                isinstance(after, list)
+                and len(after) == 2
+                and (after[0] is None or isinstance(after[0], str))
+                and isinstance(after[1], int)
+                and not isinstance(after[1], bool)
+            ):
+                raise ValueError("invalid cursor for this question")
+            cursor_ended, cursor_rowid = after[0], after[1]
+            if cursor_ended is None:
+                rows = self._sql_read(
+                    f"SELECT {cols} FROM proxy_exchanges INDEXED BY proxy_exchanges_account_idx "
+                    "WHERE wire_account_id IS NOT NULL AND wire_account_id = ? "
+                    "AND ended_at IS NULL AND rowid < ? "
+                    "ORDER BY ended_at DESC, rowid DESC LIMIT ?",
+                    (acct, cursor_rowid, limit + 1),
+                    tx=tx,
+                )
+            else:
+                rows = list(
+                    self._sql_read(
+                        f"SELECT {cols} FROM proxy_exchanges INDEXED BY proxy_exchanges_account_idx "
+                        "WHERE wire_account_id IS NOT NULL AND wire_account_id = ? "
+                        "AND ended_at <= ? AND (ended_at < ? OR rowid < ?) "
+                        "ORDER BY ended_at DESC, rowid DESC LIMIT ?",
+                        (acct, cursor_ended, cursor_ended, cursor_rowid, limit + 1),
+                        tx=tx,
+                    )
+                )
+                rem = (limit + 1) - len(rows)
+                if rem > 0:
+                    rows.extend(
+                        self._sql_read(
+                            f"SELECT {cols} FROM proxy_exchanges INDEXED BY proxy_exchanges_account_idx "
+                            "WHERE wire_account_id IS NOT NULL AND wire_account_id = ? "
+                            "AND ended_at IS NULL ORDER BY ended_at DESC, rowid DESC LIMIT ?",
+                            (acct, rem),
+                            tx=tx,
+                        )
+                    )
+        more = len(rows) > limit
+        page = rows[:limit]
+        items = [{k: v for k, v in dict(row).items() if k != "_rowid"} for row in page]
+        next_cursor = (
+            _cursor("proxy_exchanges_by_account", [page[-1]["ended_at"], int(page[-1]["_rowid"])])
+            if (more and page)
+            else None
+        )
+        return self._answer(items=items, more=more, cursor=next_cursor)
+
+    # @beacon[
     #   id=engine-room@Room.open_sessions,
     #   slice_labels=opc-room-api,opc-data-map,
     #   kind=ast,

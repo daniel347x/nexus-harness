@@ -181,6 +181,12 @@ kind = "job"
 unit = "usage-db-backup.service"
 acts = ["own_failure"]
 
+[[non_session_actors]]
+id = "job:oc-payload-proxy"
+kind = "job"
+unit = "oc-payload-proxy.service"
+acts = []
+
 [[units]]
 unit = "oc-optimizer.service"
 owner_unit = "unit9"
@@ -3146,3 +3152,122 @@ table = "refusals_events"
 column = "detail"
 owner_script = "engine.refusals.store.record_refusal"
 moment = "refusal detail message recorded inside Store.write('refusals') post-rollback"
+
+# --- F3 proxy_exchanges (13 rows; Store module 'proxy', Design §3.10.5) ---
+
+[[fields]]
+block = "engine.proxy.proxy_exchanges"
+field = "exchange_id"
+plane = "managed"
+table = "proxy_exchanges"
+column = "exchange_id"
+owner_script = "engine.proxy.store.ProxyStore"
+moment = "unique per-attempt key '<proxy_epoch>:<request_seq>:<attempt>' inserted before upstream connect"
+
+[[fields]]
+block = "engine.proxy.proxy_exchanges"
+field = "session_id"
+plane = "managed"
+table = "proxy_exchanges"
+column = "session_id"
+owner_script = "engine.proxy.store.ProxyStore"
+moment = "x-opencode-session-id request header at the act, or NULL when absent (never '-')"
+
+[[fields]]
+block = "engine.proxy.proxy_exchanges"
+field = "route"
+plane = "managed"
+table = "proxy_exchanges"
+column = "route"
+owner_script = "engine.proxy.store.ProxyStore"
+moment = "transport route id from config/transport_routes.json inserted before upstream connect"
+
+[[fields]]
+block = "engine.proxy.proxy_exchanges"
+field = "requested_model"
+plane = "managed"
+table = "proxy_exchanges"
+column = "requested_model"
+owner_script = "engine.proxy.store.ProxyStore"
+moment = "catalog '<provider>/<body.model>' resolved from route and request JSON body, or NULL when absent"
+
+[[fields]]
+block = "engine.proxy.proxy_exchanges"
+field = "response_model"
+plane = "managed"
+table = "proxy_exchanges"
+column = "response_model"
+owner_script = "engine.proxy.store.ProxyStore"
+moment = "upstream response JSON/SSE model recorded on completion CAS, or NULL when absent"
+
+[[fields]]
+block = "engine.proxy.proxy_exchanges"
+field = "wire_account_id"
+plane = "managed"
+table = "proxy_exchanges"
+column = "wire_account_id"
+owner_script = "engine.proxy.store.ProxyStore"
+moment = "non-secret wire identity from chatgpt-account-id (openai) or stripped x-opencode-credential-id, else NULL"
+
+[[fields]]
+block = "engine.proxy.proxy_exchanges"
+field = "wire_account_kind"
+plane = "managed"
+table = "proxy_exchanges"
+column = "wire_account_kind"
+owner_script = "engine.proxy.store.ProxyStore"
+moment = "'chatgpt_account_id' or 'opencode_credential_id' paired with wire_account_id, else NULL"
+
+[[fields]]
+block = "engine.proxy.proxy_exchanges"
+field = "state"
+plane = "managed"
+table = "proxy_exchanges"
+column = "state"
+owner_script = "engine.proxy.store.ProxyStore"
+moment = "'forwarded' on insert before connect, then CAS to 'completed' or 'failed'"
+
+[[fields]]
+block = "engine.proxy.proxy_exchanges"
+field = "http_status"
+plane = "managed"
+table = "proxy_exchanges"
+column = "http_status"
+owner_script = "engine.proxy.store.ProxyStore"
+moment = "upstream HTTP status integer recorded on 'completed' CAS, NULL otherwise"
+
+[[fields]]
+block = "engine.proxy.proxy_exchanges"
+field = "stream_outcome"
+plane = "managed"
+table = "proxy_exchanges"
+column = "stream_outcome"
+owner_script = "engine.proxy.store.ProxyStore"
+moment = "'normal_end', 'read_error', 'write_error', or 'unknown' recorded on 'completed' CAS, NULL otherwise"
+
+[[fields]]
+block = "engine.proxy.proxy_exchanges"
+field = "error_type"
+plane = "managed"
+table = "proxy_exchanges"
+column = "error_type"
+owner_script = "engine.proxy.store.ProxyStore"
+moment = "connect/transport exception type recorded on 'failed' CAS, NULL otherwise"
+
+[[fields]]
+block = "engine.proxy.proxy_exchanges"
+field = "forwarded_at"
+plane = "managed"
+table = "proxy_exchanges"
+column = "forwarded_at"
+owner_script = "engine.proxy.store.ProxyStore"
+moment = "fixed-width UTC ISO-8601 timestamp recorded when the attempt is inserted before connect"
+
+[[fields]]
+block = "engine.proxy.proxy_exchanges"
+field = "ended_at"
+plane = "managed"
+table = "proxy_exchanges"
+column = "ended_at"
+owner_script = "engine.proxy.store.ProxyStore"
+moment = "fixed-width UTC ISO-8601 timestamp recorded on 'completed' or 'failed' CAS, NULL while 'forwarded'"
