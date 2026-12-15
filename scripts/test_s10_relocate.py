@@ -20,7 +20,6 @@ import subprocess
 import sys
 import threading
 import time
-import types
 from types import SimpleNamespace
 import uuid
 
@@ -60,19 +59,7 @@ def _setup_attested_export_actor(tmp_path: Path, monkeypatch) -> None:
     monkeypatch.setattr(identity, "DEFAULT_NS_LINK", ns)
     for var in identity.SESSION_ENV_VARS:
         monkeypatch.delenv(var, raising=False)
-    try:
-        import engine.msg.store  # noqa: F401
-    except ImportError as exc:
-        if "meta" not in str(exc):
-            raise
-        # Pre-existing 4b seam on base 51fe65433: engine/msg/__init__.py eagerly imports worker.py -> deleted engine.meta.
-        worker_stub = types.ModuleType("engine.msg.worker")
-        worker_stub.MailWorker = None
-        cutover_stub = types.ModuleType("engine.msg.cutover")
-        for attr in ("CensusReport", "MailCutoverSummary", "cutover_status", "import_and_flip", "run_cutover_census"):
-            setattr(cutover_stub, attr, None)
-        monkeypatch.setitem(sys.modules, "engine.msg.worker", worker_stub)
-        monkeypatch.setitem(sys.modules, "engine.msg.cutover", cutover_stub)
+    import engine.msg.store  # noqa: F401
 
 
 HERE = Path(__file__).resolve().parent

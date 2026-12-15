@@ -7,8 +7,6 @@ import os
 from pathlib import Path
 import sqlite3
 import subprocess
-import sys
-import types
 
 import pytest
 
@@ -46,19 +44,7 @@ def _make_attested_actor_env(tmp_path: Path, monkeypatch, *, actor_id: str, unit
     monkeypatch.setattr(identity, "DEFAULT_NS_LINK", ns)
     for var in identity.SESSION_ENV_VARS:
         monkeypatch.delenv(var, raising=False)
-    try:
-        import engine.msg.store  # noqa: F401
-    except ImportError as exc:
-        if "meta" not in str(exc):
-            raise
-        # Pre-existing 4b seam on base 51fe65433: engine/msg/__init__.py eagerly imports worker.py -> deleted engine.meta.
-        worker_stub = types.ModuleType("engine.msg.worker")
-        worker_stub.MailWorker = None
-        cutover_stub = types.ModuleType("engine.msg.cutover")
-        for attr in ("CensusReport", "MailCutoverSummary", "cutover_status", "import_and_flip", "run_cutover_census"):
-            setattr(cutover_stub, attr, None)
-        monkeypatch.setitem(sys.modules, "engine.msg.worker", worker_stub)
-        monkeypatch.setitem(sys.modules, "engine.msg.cutover", cutover_stub)
+    import engine.msg.store  # noqa: F401
 
 
 def test_loader_failure_records_source_error_never_default(tmp_path, monkeypatch, capsys):

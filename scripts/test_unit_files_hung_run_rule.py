@@ -1,12 +1,9 @@
 """Unit 9 9a-1 tests for watched oneshot .service templates, oc-mem-claims.timer, and oc_usage_db TIMERS."""
 from __future__ import annotations
 
-import importlib.util
 from pathlib import Path
 import re
 import subprocess
-import sys
-import types
 
 import pytest
 
@@ -14,42 +11,6 @@ import pytest
 ROOT = Path(__file__).resolve().parent.parent
 
 
-def _load_oc_usage_db():
-    """Import oc_usage_db, isolating only pre-existing 9d sibling breaks (engine.meta / HOST_DB) on base 51fe65433."""
-    try:
-        import oc_usage_db as mod
-        return mod
-    except ImportError as exc:
-        if "engine.meta" not in str(exc) and "HOST_DB" not in str(exc):
-            raise
-    stubs: dict[str, types.ModuleType] = {}
-    for mod_name, attrs in (
-        ("usage_db_sources", ("OC_DB", "HOST_DB", "TAP", "NOT_PERSISTED", "open_source", "classify_sessions",
-                              "ingest_opencode", "ingest_tap", "retire_tap_files", "retire_legacy_tap")),
-        ("usage_db_neon", ("ingest_neon",)),
-        ("usage_db_report", ("make_rates", "make_report", "make_speed_report", "render", "render_rates", "render_speed")),
-    ):
-        stub = types.ModuleType(mod_name)
-        for attr in attrs:
-            setattr(stub, attr, None)
-        stubs[mod_name] = stub
-    saved = {k: sys.modules.get(k) for k in stubs}
-    try:
-        sys.modules.update(stubs)
-        spec = importlib.util.spec_from_file_location("oc_usage_db_9a1_under_test", ROOT / "scripts/oc_usage_db.py")
-        assert spec is not None and spec.loader is not None
-        module = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(module)
-        return module
-    finally:
-        for k, prev in saved.items():
-            if prev is None:
-                sys.modules.pop(k, None)
-            else:
-                sys.modules[k] = prev
-
-
-oc_usage_db = _load_oc_usage_db()
 SYSTEMD_DIR = ROOT / "scripts/systemd"
 
 WATCHED_ONESHOT_SERVICES = {
@@ -68,6 +29,8 @@ USAGE_DB_TIMERS = {
 
 
 def _rendered_all_9a1_services() -> dict[str, tuple[str, int]]:
+    import oc_usage_db
+
     out: dict[str, tuple[str, int]] = {}
     for name, expected in WATCHED_ONESHOT_SERVICES.items():
         out[name] = ((SYSTEMD_DIR / name).read_text(encoding="utf-8"), expected)
@@ -140,6 +103,8 @@ def test_each_watched_unit_has_literal_basis_and_stop_report():
 
 
 def test_every_stop_reporter_is_a_listed_system_unit(tmp_path):
+    import oc_usage_db
+
     # Static unit templates carry system-unit User=/Group=.
     for name in WATCHED_ONESHOT_SERVICES:
         text = (SYSTEMD_DIR / name).read_text(encoding="utf-8")
