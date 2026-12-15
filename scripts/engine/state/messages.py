@@ -307,7 +307,7 @@ def insert_message(
 #   id=engine.state.messages@send_message,
 #   slice_labels=opc-data-map,opc-program-core,opc-seat-lifecycle,
 #   kind=ast,
-#   comment=Core message-send entry point (delegated to by engine.msg.store.Mail.send): attests session caller or kernel-attested unit + listed act (or system sender), maps verb-boundary delivery default, enforces X18 answer-obligation gate (Rule 7 F6 when desk kept, Rule 5 core holder check when absent) plus answer:<root>:rev<n> revision chains via supersedes_answer_id, and delegates to insert_message.,
+#   comment=Core message-send entry point (delegated to by engine.msg.store.Mail.send): attests session caller or kernel-attested unit + listed act (or system sender), maps verb-boundary delivery default, enforces X18 answer-obligation gate (Rule 7 F6 when desk kept, Rule 5 core holder check when absent), and delegates to insert_message.,
 # ]
 def send_message(
     tx: Any,
@@ -321,7 +321,6 @@ def send_message(
     record: str | None = None,
     reply_to: int | None = None,
     supersedes: int | None = None,
-    supersedes_answer_id: int | None = None,
     wake: str | None = None,
     door: str | None = None,
     act: str | None = None,
@@ -330,25 +329,11 @@ def send_message(
     system_sender: str | None = None,
     now: float | None = None,
 ) -> tuple[dict[str, Any], bool]:
-    """Attest caller, resolve verb-boundary delivery & X18 answer rule/chains, and insert into `messages`."""
+    """Attest caller, resolve verb-boundary delivery & X18 answer rule, and insert into `messages`."""
     from . import sessions
 
     if not isinstance(kind, str) or kind not in VALID_MESSAGE_KINDS:
         raise StateRefused("invalid_argument", f"invalid message kind: {kind!r}")
-
-    if supersedes_answer_id is not None:
-        if kind != "answer":
-            raise StateRefused("invalid_argument", "supersedes_answer_id is valid only for kind='answer'")
-        if isinstance(supersedes_answer_id, bool) or not isinstance(supersedes_answer_id, int) or supersedes_answer_id < 1:
-            raise StateRefused(
-                "invalid_argument",
-                f"supersedes_answer_id must be a positive integer, got {supersedes_answer_id!r}",
-            )
-        if supersedes is not None and supersedes != supersedes_answer_id:
-            raise StateRefused(
-                "invalid_argument",
-                f"supersedes ({supersedes!r}) conflicts with supersedes_answer_id ({supersedes_answer_id!r})",
-            )
 
     if system_sender is not None:
         if system_sender not in _SYSTEM_SENDERS:
@@ -408,7 +393,6 @@ def send_message(
                     caller=actual_sender,
                     root=root,
                     reply_to_id=reply_to,
-                    supersedes_answer_id=supersedes_answer_id,
                 )
         else:
             if actual_sender != root["to"] and not sessions.holds(tx, actual_sender, root["to"]):
@@ -423,45 +407,11 @@ def send_message(
                     caller=actual_sender,
                     root=root,
                     reply_to_id=reply_to,
-                    supersedes_answer_id=supersedes_answer_id,
                 )
 
-        base_key = f"answer:{root['id']}"
-        if supersedes_answer_id is None:
-            eff_key = base_key
-            eff_supersedes: int | None = None
-            eff_body = body
-        else:
-            prior = tx.execute("SELECT * FROM messages WHERE id = ?", (supersedes_answer_id,)).fetchone()
-            if prior is None:
-                raise StateRefused("not_found", f"prior answer M-{supersedes_answer_id} not found")
-            if prior["kind"] != "answer" or prior["reply_to"] != root["id"]:
-                raise StateRefused(
-                    "invalid_argument",
-                    f"M-{supersedes_answer_id} is not an answer to ask M-{root['id']}",
-                )
-            if is_superseded(tx, prior["id"]):
-                raise StateRefused(
-                    "answer_already_superseded",
-                    f"answer M-{prior['id']} is already superseded",
-                )
-            prior_key = prior["key"]
-            if prior_key == base_key:
-                rev_n = 2
-            elif isinstance(prior_key, str) and prior_key.startswith(f"{base_key}:rev"):
-                suffix = prior_key[len(f"{base_key}:rev") :]
-                if not suffix.isdigit() or str(int(suffix)) != suffix or int(suffix) < 2:
-                    raise StateRefused("invalid_argument", f"malformed prior answer revision key: {prior_key!r}")
-                rev_n = int(suffix) + 1
-            else:
-                raise StateRefused("invalid_argument", f"malformed prior answer key: {prior_key!r}")
-            eff_key = f"{base_key}:rev{rev_n}"
-            eff_supersedes = int(prior["id"])
-            prefix_marker = f"Replaces M-{prior['id']}"
-            if isinstance(body, str) and not body.startswith(prefix_marker):
-                eff_body = f"{prefix_marker}\n\n{body}"
-            else:
-                eff_body = body
+        eff_key = f"answer:{root['id']}"
+        eff_supersedes: int | None = None
+        eff_body = body
 
         eff_to = root["sender"]
         eff_reply_to: int | None = root["id"]

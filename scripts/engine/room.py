@@ -54,7 +54,6 @@ _INTERNAL_ERROR_CODES = frozenset({
     "question_sha_mismatch",
     "corrupt_answer_chain",
 })
-_ANSWER_CHAIN_MAX_HOPS = 100
 
 _IN_CLOEXEC = 0x00080000
 _IN_NONBLOCK = 0x00000800
@@ -1797,7 +1796,7 @@ class Room:
         reader: Any,
         root_id: int,
     ) -> tuple[list[dict[str, Any]] | None, tuple[str, str] | None]:
-        """Follow answer:<root_id> via idx_messages_key and idx_messages_supersedes with hard 100-hop cap."""
+        """Look up the single answer:<root_id> row via idx_messages_key."""
         initial = self._sql_read(
             "SELECT * FROM messages WHERE key = ?",
             (f"answer:{root_id}",),
@@ -1808,52 +1807,17 @@ class Room:
         first_row = initial[0]
         if first_row["kind"] != "answer" or first_row["reply_to"] != root_id:
             return None, ("corrupt_answer_chain", f"initial key answer:{root_id} does not belong to ask M-{root_id}")
-
-        chain: list[dict[str, Any]] = [_project_message(first_row)]
-        current_id = int(first_row["id"])
-        seen_ids: set[int] = {current_id}
-        hops = 0
-
-        while True:
-            next_rows = self._sql_read(
-                "SELECT * FROM messages WHERE supersedes = ?",
-                (current_id,),
-                tx=reader,
-            )
-            if not next_rows:
-                break
-            if len(next_rows) > 1:
-                return None, (
-                    "corrupt_answer_chain",
-                    f"branching answer chain at M-{current_id} for ask M-{root_id}",
-                )
-            nxt = next_rows[0]
-            nxt_id = int(nxt["id"])
-            if nxt_id in seen_ids or nxt["kind"] != "answer" or nxt["reply_to"] != root_id:
-                return None, (
-                    "corrupt_answer_chain",
-                    f"corrupt answer link from M-{current_id} to M-{nxt_id} for ask M-{root_id}",
-                )
-            hops += 1
-            if hops > _ANSWER_CHAIN_MAX_HOPS:
-                return None, (
-                    "corrupt_answer_chain",
-                    f"answer chain for ask M-{root_id} exceeds {_ANSWER_CHAIN_MAX_HOPS} hops",
-                )
-            seen_ids.add(nxt_id)
-            chain.append(_project_message(nxt))
-            current_id = nxt_id
-        return chain, None
+        return [_project_message(first_row)], None
 
     # @beacon[
     #   id=engine-room@Room.active_answer_for,
     #   slice_labels=opc-room-api,opc-data-map,
     #   kind=ast,
-    #   comment=Walks answer:<root_id> via idx_messages_key and idx_messages_supersedes (100-hop hard cap; corrupt_answer_chain on branch/cycle/overflow) returning the latest active answer or not_found; paired with Room.answers_for.,
+    #   comment=Reads the single answer:<root_id> row via idx_messages_key (corrupt_answer_chain on kind/reply_to mismatch) returning the answer or not_found; paired with Room.answers_for.,
     # ]
     @_query
     def active_answer_for(self, root_id: int | str, *, tx: Any = None) -> dict[str, Any]:
-        """Return the latest active answer in the revision chain for ask `root_id`, or not_found."""
+        """Return the answer for ask `root_id`, or not_found."""
         rid = _parse_message_id(root_id)
 
         def run(reader: Any) -> dict[str, Any]:
@@ -1879,11 +1843,9 @@ class Room:
         cursor: str | None = None,
         tx: Any = None,
     ) -> dict[str, Any]:
-        """Return the ordered answer revision chain for ask `root_id` (100-hop hard cap, paged)."""
+        """Return the answer list (empty or single answer) for ask `root_id`, paged."""
         rid = _parse_message_id(root_id)
         lim = _limit(limit)
-        if lim > _ANSWER_CHAIN_MAX_HOPS:
-            raise ValueError(f"limit must be between 1 and {_ANSWER_CHAIN_MAX_HOPS}")
         start = self._id_cursor("answers_for", cursor)
         if start is None:
             start = 0

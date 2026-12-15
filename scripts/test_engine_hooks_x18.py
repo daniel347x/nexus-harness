@@ -1,4 +1,4 @@
-"""Unit 2 checkpoint 2c-hooks tests for X18 (CH-F6-1), answer revision chains, and Room answer readers.
+"""Unit 2 checkpoint 2c-hooks tests for X18 (CH-F6-1) and Room answer readers.
 
 Private temporary / in-memory SQLite stores only.
 """
@@ -92,18 +92,17 @@ def test_x18_rule7_required_while_desk_kept_and_broken_filler_refuses(
         store.close()
 
 
-def test_x18_bound_gate_and_supersedes_answer_id_revision_chain(
+def test_x18_bound_gate_admits_the_holder_and_refuses_others(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     seen: list[dict[str, Any]] = []
 
-    def _x18(tx: Any, *, caller: str, root: dict[str, Any], reply_to_id: int, supersedes_answer_id: int | None) -> None:
+    def _x18(tx: Any, *, caller: str, root: dict[str, Any], reply_to_id: int) -> None:
         seen.append({
             "caller": caller,
             "root_id": root["id"],
             "reply_to_id": reply_to_id,
-            "supersedes_answer_id": supersedes_answer_id,
         })
         if caller != "ses_helper":
             raise StateRefused("not_answer_holder", f"{caller} denied by F6 X18")
@@ -130,9 +129,6 @@ def test_x18_bound_gate_and_supersedes_answer_id_revision_chain(
             ask1, _ = messages.send_message(
                 tx, kind="ask", key="ask-chain-1", to="ses_helper", body="q1", sender="ses_asker", env={}, now=100.0
             )
-            ask2, _ = messages.send_message(
-                tx, kind="ask", key="ask-chain-2", to="ses_helper", body="q2", sender="ses_asker", env={}, now=101.0
-            )
 
             # X18 refusal blocks unauthorized caller
             with pytest.raises(StateRefused) as exc:
@@ -141,7 +137,7 @@ def test_x18_bound_gate_and_supersedes_answer_id_revision_chain(
                 )
             assert exc.value.code == "not_answer_holder"
 
-            # Initial answer (rev 1)
+            # Authorized caller writes the one answer:<root> row
             ans1, c1 = messages.send_message(
                 tx, kind="answer", body="first answer", reply_to=ask1["id"], sender="ses_helper", env={}, now=110.0
             )
@@ -149,78 +145,7 @@ def test_x18_bound_gate_and_supersedes_answer_id_revision_chain(
             assert ans1["key"] == f"answer:{ask1['id']}"
             assert ans1["supersedes"] is None
             assert ans1["body"] == "first answer"
-            assert seen[-1]["supersedes_answer_id"] is None
-
-            # Revision 2 auto-prefixes "Replaces M-<prior>\n\n"
-            ans2, c2 = messages.send_message(
-                tx, kind="answer", body="second answer", reply_to=ask1["id"],
-                supersedes_answer_id=ans1["id"], sender="ses_helper", env={}, now=120.0,
-            )
-            assert c2 is True
-            assert ans2["key"] == f"answer:{ask1['id']}:rev2"
-            assert ans2["supersedes"] == ans1["id"]
-            assert ans2["body"] == f"Replaces M-{ans1['id']}\n\nsecond answer"
-            assert seen[-1]["supersedes_answer_id"] == ans1["id"]
-
-            # Revision 3 already prefixed -> no double prefix
-            prefixed = f"Replaces M-{ans2['id']}\n\nthird answer"
-            ans3, c3 = messages.send_message(
-                tx, kind="answer", body=prefixed, reply_to=ask1["id"],
-                supersedes_answer_id=ans2["id"], sender="ses_helper", env={}, now=130.0,
-            )
-            assert c3 is True
-            assert ans3["key"] == f"answer:{ask1['id']}:rev3"
-            assert ans3["supersedes"] == ans2["id"]
-            assert ans3["body"] == prefixed
-
-            # Validation and refusal checks
-            with pytest.raises(StateRefused) as exc_kind:
-                messages.send_message(
-                    tx, kind="steer", key="st-bad", to="ses_helper", body="x",
-                    supersedes_answer_id=ans1["id"], sender="ses_asker", env={}, now=131.0,
-                )
-            assert exc_kind.value.code == "invalid_argument"
-
-            with pytest.raises(StateRefused) as exc_bool:
-                messages.send_message(
-                    tx, kind="answer", body="x", reply_to=ask1["id"],
-                    supersedes_answer_id=True, sender="ses_helper", env={}, now=132.0,  # type: ignore[arg-type]
-                )
-            assert exc_bool.value.code == "invalid_argument"
-
-            with pytest.raises(StateRefused) as exc_conf:
-                messages.send_message(
-                    tx, kind="answer", body="x", reply_to=ask1["id"],
-                    supersedes=ans1["id"], supersedes_answer_id=ans3["id"], sender="ses_helper", env={}, now=133.0,
-                )
-            assert exc_conf.value.code == "invalid_argument"
-
-            with pytest.raises(StateRefused) as exc_nf:
-                messages.send_message(
-                    tx, kind="answer", body="x", reply_to=ask1["id"],
-                    supersedes_answer_id=999999, sender="ses_helper", env={}, now=134.0,
-                )
-            assert exc_nf.value.code == "not_found"
-
-            # Non-answer or answer belonging to a different ask -> invalid_argument
-            ans_other, _ = messages.send_message(
-                tx, kind="answer", body="other", reply_to=ask2["id"], sender="ses_helper", env={}, now=135.0
-            )
-            for bad_prior in (ask1["id"], ans_other["id"]):
-                with pytest.raises(StateRefused) as exc_bad:
-                    messages.send_message(
-                        tx, kind="answer", body="x", reply_to=ask1["id"],
-                        supersedes_answer_id=bad_prior, sender="ses_helper", env={}, now=136.0,
-                    )
-                assert exc_bad.value.code == "invalid_argument"
-
-            # Already-superseded prior answer -> answer_already_superseded
-            with pytest.raises(StateRefused) as exc_sup:
-                messages.send_message(
-                    tx, kind="answer", body="dup rev", reply_to=ask1["id"],
-                    supersedes_answer_id=ans1["id"], sender="ses_helper", env={}, now=137.0,
-                )
-            assert exc_sup.value.code == "answer_already_superseded"
+            assert seen[-1] == {"caller": "ses_helper", "root_id": ask1["id"], "reply_to_id": ask1["id"]}
     finally:
         store.close()
 
@@ -274,11 +199,11 @@ def test_x18_rule5_core_holder_check_when_desk_absent(
         store.close()
 
 
-def test_room_active_answer_for_and_answers_for_paging_and_corrupt_chain(
+def test_room_answer_readers_read_the_one_answer(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Room.active_answer_for and answers_for walk rev chains, page cleanly, and refuse branches/100-hop overflow."""
+    """Room.active_answer_for and answers_for return not_found/empty when unanswered and the single answer when answered."""
     mod_name = "_test_2ch_x18_room"
     _reg_mod(monkeypatch, mod_name, {"make_f6": lambda ctx: {"X18": lambda tx, **kw: None}})
     cfg = _write_ownership(
@@ -306,65 +231,16 @@ def test_room_active_answer_for_and_answers_for_paging_and_corrupt_chain(
             a1, _ = messages.send_message(
                 tx, kind="answer", body="v1", reply_to=ask_ok["id"], sender="ses_helper", env={}, now=110.0
             )
-            a2, _ = messages.send_message(
-                tx, kind="answer", body="v2", reply_to=ask_ok["id"],
-                supersedes_answer_id=a1["id"], sender="ses_helper", env={}, now=120.0,
-            )
-            a3, _ = messages.send_message(
-                tx, kind="answer", body="v3", reply_to=ask_ok["id"],
-                supersedes_answer_id=a2["id"], sender="ses_helper", env={}, now=130.0,
-            )
 
         # Empty ask
         assert room.active_answer_for(ask_empty["id"])["code"] == "not_found"
         empty_list = room.answers_for(ask_empty["id"])
         assert empty_list["ok"] is True and empty_list["items"] == [] and empty_list["has_more"] is False
 
-        # Active answer is latest revision; answers_for pages deterministically
+        # Answered ask returns the single answer:<root> row
         active = room.active_answer_for(ask_ok["id"])
-        assert active["ok"] is True and active["data"]["id"] == a3["id"]
-        p1 = room.answers_for(ask_ok["id"], limit=2)
-        assert p1["ok"] is True and [r["id"] for r in p1["items"]] == [a1["id"], a2["id"]] and p1["has_more"] is True
-        p2 = room.answers_for(ask_ok["id"], limit=2, cursor=p1["next_cursor"])
-        assert p2["ok"] is True and [r["id"] for r in p2["items"]] == [a3["id"]] and p2["has_more"] is False
-        assert room.answers_for(ask_ok["id"], limit=101)["code"] == "invalid_argument"
-
-        # Branching corruption -> corrupt_answer_chain
-        with store.write("state") as tx:
-            tx.execute(
-                "INSERT INTO messages(key, kind, sender, \"to\", body, reply_to, supersedes, wake, delivery, created_at, state, claims) "
-                "VALUES (?, 'answer', 'ses_helper', 'ses_asker', 'fork', ?, ?, 'now', 'steer', 140.0, 'waiting', 0)",
-                (f"answer:{ask_ok['id']}:rev2b", ask_ok["id"], a1["id"]),
-            )
-        assert room.active_answer_for(ask_ok["id"])["code"] == "corrupt_answer_chain"
-        assert room.answers_for(ask_ok["id"])["code"] == "corrupt_answer_chain"
-
-        # 100-hop cap passes at exactly 100 hops (101 nodes), overflows at 101 hops -> corrupt_answer_chain
-        with store.write("state") as tx:
-            ask_long, _ = messages.send_message(
-                tx, kind="ask", key="ask-100", to="ses_helper", body="long", sender="ses_asker", env={}, now=200.0
-            )
-            cur_id = tx.execute(
-                "INSERT INTO messages(key, kind, sender, \"to\", body, reply_to, supersedes, wake, delivery, created_at, state, claims) "
-                "VALUES (?, 'answer', 'ses_helper', 'ses_asker', 'r1', ?, NULL, 'now', 'steer', 201.0, 'waiting', 0)",
-                (f"answer:{ask_long['id']}", ask_long["id"]),
-            ).lastrowid
-            for hop in range(1, 101):
-                cur_id = tx.execute(
-                    "INSERT INTO messages(key, kind, sender, \"to\", body, reply_to, supersedes, wake, delivery, created_at, state, claims) "
-                    "VALUES (?, 'answer', 'ses_helper', 'ses_asker', ?, ?, ?, 'now', 'steer', ?, 'waiting', 0)",
-                    (f"answer:{ask_long['id']}:rev{hop + 1}", f"r{hop + 1}", ask_long["id"], cur_id, 201.0 + hop),
-                ).lastrowid
-        ok_100 = room.active_answer_for(ask_long["id"])
-        assert ok_100["ok"] is True and ok_100["data"]["id"] == cur_id
-
-        with store.write("state") as tx:
-            tx.execute(
-                "INSERT INTO messages(key, kind, sender, \"to\", body, reply_to, supersedes, wake, delivery, created_at, state, claims) "
-                "VALUES (?, 'answer', 'ses_helper', 'ses_asker', 'r102', ?, ?, 'now', 'steer', 400.0, 'waiting', 0)",
-                (f"answer:{ask_long['id']}:rev102", ask_long["id"], cur_id),
-            )
-        assert room.active_answer_for(ask_long["id"])["code"] == "corrupt_answer_chain"
-        assert room.answers_for(ask_long["id"])["code"] == "corrupt_answer_chain"
+        assert active["ok"] is True and active["data"]["id"] == a1["id"]
+        listed = room.answers_for(ask_ok["id"])
+        assert listed["ok"] is True and [r["id"] for r in listed["items"]] == [a1["id"]] and listed["has_more"] is False
     finally:
         store.close()
