@@ -35,11 +35,13 @@ import secrets
 import select
 import signal
 import socket
+import sqlite3
 import ssl
 import subprocess
 import sys
 import threading
 import time
+import uuid
 import zlib
 from http.client import HTTPConnection, HTTPSConnection
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -56,7 +58,10 @@ for _path in (str(HERE), str(SCRIPTS_DIR)):
 import allocator_providers as provider_table
 import published_source
 import transport_routes
+from engine.proxy.store import ProxyStore, utc_now_iso
+from engine.state import StateRefused
 from engine.state.process import capture_witness, read_process
+from engine.store import Store, StoreError, default_path as default_engine_store_path
 from stream_observation import ObservationStore, observation_header
 
 CONFIG_DIR = HERE.parent / "config"
@@ -394,7 +399,7 @@ def set_state(witness, **fields) -> None:
 #   id=opc-proxy@status_payload,
 #   slice_labels=opc-opencode-sessions,opc-proxy-plugins,
 #   kind=ast,
-#   comment=Project published retry relay and observer-coverage facts with this process, listener identity and the three commit-pinned contract versions; status neither reads native files nor waits for enrichment, and an empty stream list is not session-deletion evidence.,
+#   comment=Project published retry, relay, R11 write-error count, missing-owner hold alerts, and observer-coverage facts with this process, listener identity and the three commit-pinned contract versions; status neither reads native files nor waits for enrichment, and an empty stream list is not session-deletion evidence.,
 # ]
 def status_payload(session: str | None, store=None) -> dict:
     """Cheap process/listener identity, contract versions and published facts, never a disk read or observer join."""
@@ -405,15 +410,173 @@ def status_payload(session: str | None, store=None) -> dict:
         "sessions": {},
         "observation": {"worker_state": "unavailable", "coverage": ["observation_unavailable"]},
     }
+    obs = state.get("observation") if isinstance(state.get("observation"), dict) else {}
     return {
         "now": time.time(),
         "pid": os.getpid(),
         "listener_inode": LISTENER_INODE,
         "retry": FEATURES["retry"],
         "schema_versions": schema_versions(),
+        "proxy_exchange_write_error": int(obs.get("proxy_exchange_write_error", 0)),
+        "held_missing_owner": list(obs.get("held_missing_owner") or []),
         **state,
         "source": SOURCE,
     }
+
+
+def _new_epoch_id() -> str:
+    """Mint one unique proxy worker epoch token (single form only; never carries ':')."""
+    return f"e-{uuid.uuid4().hex}"
+
+
+def _catalog_requested_model(route_name: str, raw_model: Any) -> str | None:
+    """Resolve exact '<provider>/<body.model>' catalog form from route + request body JSON model."""
+    if not isinstance(raw_model, str) or not raw_model.strip():
+        return None
+    model_text = raw_model.strip()
+    provider = transport_routes.route_providers().get(route_name)
+    if provider:
+        if model_text.startswith(f"{provider}/"):
+            return model_text
+        return f"{provider}/{model_text}"
+    return model_text
+
+
+def _extract_wire_account(route_name: str, headers) -> tuple[str | None, str | None]:
+    """Read non-secret wire identity from chatgpt-account-id (openai) or x-opencode-credential-id only."""
+    if not headers:
+        return None, None
+    items = headers.items() if hasattr(headers, "items") else headers
+    chatgpt_id: str | None = None
+    opencode_cred_id: str | None = None
+    for key, value in items:
+        if not isinstance(value, str):
+            continue
+        cleaned = value.strip()
+        if not cleaned:
+            continue
+        low = str(key).strip().lower()
+        if low == "chatgpt-account-id" and chatgpt_id is None:
+            chatgpt_id = cleaned
+        elif low == "x-opencode-credential-id" and opencode_cred_id is None:
+            opencode_cred_id = cleaned
+    if route_name == "openai" and chatgpt_id is not None:
+        return chatgpt_id, "chatgpt_account_id"
+    if opencode_cred_id is not None:
+        return opencode_cred_id, "opencode_credential_id"
+    return None, None
+
+
+def _extract_model_from_obj(obj: Any) -> str | None:
+    """Extract first non-empty scalar model string from a JSON response or SSE event object."""
+    if not isinstance(obj, dict):
+        return None
+    for candidate in (
+        obj.get("model"),
+        (obj.get("response") or {}).get("model") if isinstance(obj.get("response"), dict) else None,
+        (obj.get("message") or {}).get("model") if isinstance(obj.get("message"), dict) else None,
+    ):
+        if isinstance(candidate, str) and candidate.strip():
+            return candidate.strip()
+    return None
+
+
+class _ResponseModelSniffer:
+    """Lightweight non-blocking streaming JSON/SSE extractor for upstream response_model."""
+
+    _MAX_JSON_BYTES = 262144
+    _MAX_SSE_LINE_BYTES = 65536
+
+    def __init__(self, content_type: str | None, content_encoding: str | None) -> None:
+        self.model: str | None = None
+        self._done = False
+        ctype = (content_type or "").lower()
+        self._sse = "text/event-stream" in ctype
+        enc = (content_encoding or "").strip().lower()
+        if enc == "gzip":
+            self._decoder = zlib.decompressobj(16 + zlib.MAX_WBITS)
+        elif enc == "deflate":
+            self._decoder = zlib.decompressobj()
+        else:
+            self._decoder = None
+        self._buf = bytearray()
+
+    def _consume_sse_line(self, line: bytes) -> None:
+        if not line.startswith(b"data:"):
+            return
+        payload = line[5:].strip()
+        if not payload or payload == b"[DONE]" or not payload.startswith(b"{"):
+            return
+        try:
+            obj = json.loads(payload.decode("utf-8"))
+        except (UnicodeDecodeError, ValueError):
+            return
+        found = _extract_model_from_obj(obj)
+        if found is not None:
+            self.model = found
+            self._done = True
+
+    def _consume_decoded(self, data: bytes) -> None:
+        if not data or self._done:
+            return
+        if self._sse:
+            self._buf.extend(data)
+            while True:
+                nl = self._buf.find(b"\n")
+                if nl < 0:
+                    if len(self._buf) > self._MAX_SSE_LINE_BYTES:
+                        self._buf.clear()
+                    break
+                line = bytes(self._buf[:nl]).rstrip(b"\r")
+                del self._buf[: nl + 1]
+                self._consume_sse_line(line)
+                if self._done:
+                    self._buf.clear()
+                    return
+        else:
+            remaining = self._MAX_JSON_BYTES - len(self._buf)
+            if remaining > 0:
+                self._buf.extend(data[:remaining])
+            else:
+                self._done = True
+
+    def feed(self, chunk: bytes) -> None:
+        if self._done or not chunk:
+            return
+        if self._decoder is not None:
+            try:
+                data = self._decoder.decompress(chunk, self._MAX_JSON_BYTES)
+            except zlib.error:
+                self._done = True
+                return
+        else:
+            data = chunk
+        self._consume_decoded(data)
+
+    def finish(self) -> None:
+        if self._done:
+            return
+        if self._decoder is not None:
+            try:
+                tail = self._decoder.flush()
+            except zlib.error:
+                tail = b""
+            if tail:
+                self._consume_decoded(tail)
+        if self._done or not self._buf:
+            return
+        if self._sse:
+            self._consume_sse_line(bytes(self._buf).rstrip(b"\r"))
+        else:
+            try:
+                obj = json.loads(self._buf.decode("utf-8"))
+            except (UnicodeDecodeError, ValueError):
+                return
+            found = _extract_model_from_obj(obj)
+            if found is not None:
+                self.model = found
+        self._done = True
+        self._buf.clear()
 
 
 def schema_versions() -> dict:
@@ -637,14 +800,95 @@ class Relay(BaseHTTPRequestHandler):
         self._send_plain(200, "OK", payload, "application/json")
         self.close_connection = True
 
+    def _r11_report_error(self, observer, op: str, exchange_id: str, exc: BaseException) -> None:
+        if observer is not None and hasattr(observer, "record_proxy_exchange_write_error"):
+            observer.record_proxy_exchange_write_error()
+        print(
+            f"[proxy] R11 proxy_exchanges {op} failed for {exchange_id}: {type(exc).__name__}: {exc}",
+            file=sys.stderr,
+            flush=True,
+        )
+
+    def _r11_record_forwarded(
+        self,
+        observer,
+        *,
+        exchange_id: str,
+        session_id: str | None,
+        route: str,
+        requested_model: str | None,
+        wire_account_id: str | None,
+        wire_account_kind: str | None,
+    ) -> bool:
+        store = getattr(self.server, "proxy_exchange_store", None)
+        if store is None:
+            if getattr(self.server, "proxy_exchange_store_required", False):
+                self._r11_report_error(
+                    observer,
+                    "record_forwarded",
+                    exchange_id,
+                    StoreError("engine store unavailable on worker"),
+                )
+            return False
+        try:
+            ProxyStore.record_forwarded(
+                store,
+                exchange_id=exchange_id,
+                session_id=session_id,
+                route=route,
+                requested_model=requested_model,
+                wire_account_id=wire_account_id,
+                wire_account_kind=wire_account_kind,
+            )
+            return True
+        except (OSError, sqlite3.Error, StoreError, StateRefused, LookupError, ValueError) as exc:
+            self._r11_report_error(observer, "record_forwarded", exchange_id, exc)
+            return False
+
+    def _r11_complete_exchange(
+        self,
+        observer,
+        *,
+        exchange_id: str,
+        http_status: int,
+        stream_outcome: str,
+        response_model: str | None,
+    ) -> None:
+        store = getattr(self.server, "proxy_exchange_store", None)
+        if store is None:
+            return
+        try:
+            ProxyStore.complete_exchange(
+                store,
+                exchange_id=exchange_id,
+                http_status=http_status,
+                stream_outcome=stream_outcome,
+                response_model=response_model,
+            )
+        except (OSError, sqlite3.Error, StoreError, StateRefused, LookupError, ValueError) as exc:
+            self._r11_report_error(observer, "complete_exchange", exchange_id, exc)
+
+    def _r11_fail_exchange(self, observer, *, exchange_id: str, error_type: str) -> None:
+        store = getattr(self.server, "proxy_exchange_store", None)
+        if store is None:
+            return
+        try:
+            ProxyStore.fail_exchange(
+                store,
+                exchange_id=exchange_id,
+                error_type=error_type,
+            )
+        except (OSError, sqlite3.Error, StoreError, StateRefused, LookupError, ValueError) as exc:
+            self._r11_report_error(observer, "fail_exchange", exchange_id, exc)
+
     # @beacon[
     #   id=opc-proxy@Relay._forward,
     #   slice_labels=opc-opencode-sessions,opc-proxy-plugins,
     #   kind=ast,
-    #   comment=Attribute each exchange by x-opencode-session-id while forwarding cache-affinity session-id unchanged; retry eligible failures only before response bytes and relay streams before off-path observation. Refusal handling and retry caps come from config/transport_routes.json; the pre-forward strip removes hop-by-hop headers, the agent_header (x-oc-agent), every legacy strip header and every private prefix. Physical EOF and flush facts do not close a native step or session.,
+    #   comment=Attribute each exchange by x-opencode-session-id (NULL in R11 proxy_exchanges when absent) while forwarding cache-affinity session-id unchanged; write one R11 proxy_exchanges row per upstream attempt (<epoch>:<seq>:<attempt>) with non-blocking response_model sniffing and loud stderr+status counter on write error without blocking relay; strip hop-by-hop, agent_header, legacy headers, and private prefixes (including x-opencode-credential-id) before forwarding.,
     # ]
     def _forward(self):
-        """Existing pre-byte retry loop and transparent relay, with exact memory-only transport witnesses."""
+        """Existing pre-byte retry loop and transparent relay, with per-attempt R11 exchange records and transport witnesses."""
         if self.command == "GET" and self.path.split("?")[0] == "/_proxy/status":
             return self._status_endpoint()
         t0 = time.time()
@@ -694,7 +938,15 @@ class Relay(BaseHTTPRequestHandler):
         if body:
             headers["Content-Length"] = str(len(body))
         summary["user_agent"] = next((v for k, v in headers.items() if k.lower() == "user-agent"), None)
-        sess = self.headers.get("x-opencode-session-id") or "-"
+        raw_sess = self.headers.get("x-opencode-session-id")
+        exchange_session = (
+            raw_sess.strip()
+            if isinstance(raw_sess, str) and raw_sess.strip() and raw_sess.strip() != "-"
+            else None
+        )
+        sess = exchange_session or "-"
+        requested_model = _catalog_requested_model(name, summary.get("model"))
+        wire_account_id, wire_account_kind = _extract_wire_account(name, self.headers)
         observer = self.server.observation_store
         witness = observer.open_exchange(
             headers=self.headers,
@@ -712,7 +964,12 @@ class Relay(BaseHTTPRequestHandler):
         budget_s = (cfg.get("route_retry_budget_s") or {}).get(name)
         conn_cls = HTTPSConnection if upstream.scheme == "https" else HTTPConnection
         status = None
+        attempt_status = None
         attempt = 0
+        attempt_exchange_id: str | None = None
+        attempt_recorded = False
+        attempt_closed = False
+        sniffer: _ResponseModelSniffer | None = None
         conn = None
         history: list = []
         head = b""
@@ -724,6 +981,19 @@ class Relay(BaseHTTPRequestHandler):
             while True:
                 attempt += 1
                 witness.attempt(attempt)
+                attempt_exchange_id = f"{witness.base['exchange_id']}:{attempt}"
+                attempt_status = None
+                attempt_closed = False
+                sniffer = None
+                attempt_recorded = self._r11_record_forwarded(
+                    observer,
+                    exchange_id=attempt_exchange_id,
+                    session_id=exchange_session,
+                    route=name,
+                    requested_model=requested_model,
+                    wire_account_id=wire_account_id,
+                    wire_account_kind=wire_account_kind,
+                )
                 conn = conn_cls(
                     upstream.hostname,
                     upstream.port,
@@ -742,10 +1012,21 @@ class Relay(BaseHTTPRequestHandler):
                 except Exception as e:  # noqa: BLE001
                     err = e
                 code = resp.status if resp is not None else None
+                attempt_status = code
                 encoding = None
+                resp_ctype = None
                 if resp is not None:
                     witness.response(code, resp.getheaders())
-                    encoding = dict((k.lower(), v) for k, v in resp.getheaders()).get("content-encoding")
+                    resp_hdrs = {k.lower(): v for k, v in resp.getheaders()}
+                    encoding = resp_hdrs.get("content-encoding")
+                    resp_ctype = resp_hdrs.get("content-type")
+                if err is not None and attempt_recorded and not attempt_closed:
+                    self._r11_fail_exchange(
+                        observer,
+                        exchange_id=attempt_exchange_id,
+                        error_type=type(err).__name__,
+                    )
+                    attempt_closed = True
                 if refusal_mode == "429_only" and code == 429:
                     head = resp.read(KIMI_429_PEEK)
                     kind = provider_table.proxy_refusal_kind(name, 429, _error_text(head, encoding))
@@ -775,7 +1056,31 @@ class Relay(BaseHTTPRequestHandler):
                 in_budget = err is not None or budget_s is None or time.time() - t0 + wait <= float(budget_s)
                 if failed and attempt <= limit and in_budget:
                     if resp is not None:
-                        resp.read(2000)
+                        tail = b""
+                        eof_clean = False
+                        try:
+                            tail = resp.read(2000)
+                            if resp.isclosed():
+                                eof_clean = True
+                            elif len(tail) < 2000:
+                                eof_clean = resp.read(1) == b""
+                        except OSError:
+                            eof_clean = False
+                        retried_sniffer = _ResponseModelSniffer(resp_ctype, encoding)
+                        if head:
+                            retried_sniffer.feed(head)
+                        if tail:
+                            retried_sniffer.feed(tail)
+                        retried_sniffer.finish()
+                        if attempt_recorded and not attempt_closed:
+                            self._r11_complete_exchange(
+                                observer,
+                                exchange_id=attempt_exchange_id,
+                                http_status=code,
+                                stream_outcome="normal_end" if eof_clean else "unknown",
+                                response_model=retried_sniffer.model,
+                            )
+                            attempt_closed = True
                     conn.close()
                     history.append({
                         "status": code,
@@ -816,6 +1121,7 @@ class Relay(BaseHTTPRequestHandler):
                     stop = "gave_up"
                 break
             status = resp.status
+            sniffer = _ResponseModelSniffer(resp_ctype, encoding)
             if history:
                 set_state(
                     witness,
@@ -858,6 +1164,7 @@ class Relay(BaseHTTPRequestHandler):
                 if not chunk:
                     upstream_eof = True
                     break
+                sniffer.feed(chunk)
                 edge = "write"
                 try:
                     self.wfile.write(f"{len(chunk):X}\r\n".encode() + chunk + b"\r\n")
@@ -872,7 +1179,45 @@ class Relay(BaseHTTPRequestHandler):
             edge = "terminator_flush"
             self.wfile.flush()
             witness.end("normal_end", upstream_eof=True, terminator_written=True, terminator_flushed=True)
+            sniffer.finish()
+            if attempt_recorded and not attempt_closed and attempt_exchange_id is not None:
+                self._r11_complete_exchange(
+                    observer,
+                    exchange_id=attempt_exchange_id,
+                    http_status=status,
+                    stream_outcome="normal_end",
+                    response_model=sniffer.model,
+                )
+                attempt_closed = True
         except Exception as e:  # noqa: BLE001
+            if attempt_recorded and not attempt_closed and attempt_exchange_id is not None:
+                seen_status = status if status is not None else attempt_status
+                if seen_status is not None:
+                    if sniffer is not None:
+                        sniffer.finish()
+                    outcome = (
+                        "read_error"
+                        if edge in ("read", "connect")
+                        else (
+                            "write_error"
+                            if edge in ("headers", "write", "terminator_write", "terminator_flush")
+                            else "unknown"
+                        )
+                    )
+                    self._r11_complete_exchange(
+                        observer,
+                        exchange_id=attempt_exchange_id,
+                        http_status=seen_status,
+                        stream_outcome=outcome,
+                        response_model=sniffer.model if sniffer is not None else None,
+                    )
+                else:
+                    self._r11_fail_exchange(
+                        observer,
+                        exchange_id=attempt_exchange_id,
+                        error_type=type(e).__name__,
+                    )
+                attempt_closed = True
             witness.end(
                 "read_error" if edge in ("read", "connect") else "write_error",
                 upstream_eof=upstream_eof,
@@ -1204,7 +1549,8 @@ def _close_quiet(obj) -> None:
 
 class _WorkerHandle:
     def __init__(self, *, epoch: str, proc: subprocess.Popen, witness: dict[str, Any] | None,
-                 started_for: str, cmd_w, ack_r, state: str = "starting", commit: str | None = None):
+                 started_for: str, cmd_w, ack_r, state: str = "starting", commit: str | None = None,
+                 created_at: str | None = None):
         self.epoch = epoch
         self.proc = proc
         self.witness = witness
@@ -1213,10 +1559,12 @@ class _WorkerHandle:
         self.ack_r = ack_r
         self.state = state
         self.commit = commit
+        self.created_at = created_at or utc_now_iso()
 
     def to_record(self) -> dict[str, Any]:
         return {
             "epoch": self.epoch,
+            "created_at": self.created_at,
             "witness": self.witness,
             "commit": self.commit,
             "started_for": self.started_for,
@@ -1240,6 +1588,7 @@ class _ProxyControl:
         port: int,
         state_dir: Path,
         upstream: str | None = None,
+        engine_db: Path | None = None,
         invocation_id: str | None = None,
         notify=None,
         entry_resolver=None,
@@ -1251,6 +1600,7 @@ class _ProxyControl:
         self.port = port
         self.state_dir = Path(state_dir)
         self.upstream = upstream
+        self.engine_db = Path(engine_db) if engine_db is not None else None
         self.invocation_id = (
             os.environ.get("INVOCATION_ID") or f"local-{os.getpid()}"
             if invocation_id is None
@@ -1296,7 +1646,8 @@ class _ProxyControl:
 
     def _spawn(self, *, started_for: str) -> _WorkerHandle:
         self.epoch_seq += 1
-        epoch = f"epoch-{self.epoch_seq}"
+        epoch = _new_epoch_id()
+        created_at = utc_now_iso()
         cmd_r, cmd_w = os.pipe()
         ack_r, ack_w = os.pipe()
         listener_fd = self.listener.fileno()
@@ -1314,6 +1665,8 @@ class _ProxyControl:
         ]
         if self.upstream:
             worker_args.extend(["--upstream", self.upstream])
+        if self.engine_db is not None:
+            worker_args.extend(["--engine-db", str(self.engine_db)])
         argv = _worker_argv(entry_path, worker_args, use_source_entry=self.use_source_entry)
         try:
             if self.spawn_worker is not None:
@@ -1349,6 +1702,7 @@ class _ProxyControl:
             cmd_w=cmd_stream,
             ack_r=ack_stream,
             state="starting",
+            created_at=created_at,
         )
 
     def start(self) -> bool:
@@ -1514,6 +1868,7 @@ def supervise(
     port: int | None = None,
     state_dir: Path | None = None,
     upstream: str | None = None,
+    engine_db: Path | None = None,
     invocation_id: str | None = None,
     notify=None,
     entry_resolver=None,
@@ -1528,6 +1883,7 @@ def supervise(
         port=resolved_port,
         state_dir=resolved_state,
         upstream=upstream,
+        engine_db=engine_db,
         invocation_id=invocation_id,
         notify=notify,
         entry_resolver=entry_resolver,
@@ -1599,6 +1955,8 @@ def run_worker(
     port: int,
     state_dir: Path,
     upstream: str | None = None,
+    engine_db: Path | None = None,
+    proxy_store: Store | None = None,
 ) -> int:
     """Run one worker generation on an inherited listener (or bound port in standalone mode); SIGTERM stays SIG_DFL."""
     global DEFAULT_UPSTREAM, OBSERVATION, LISTENER_INODE, SOURCE, STATE_DIR, LOG_PATH, DUMP_DIR
@@ -1633,19 +1991,39 @@ def run_worker(
     OBSERVATION.persist_path = OBSERVATION.epoch_dir / (epoch + ".json")
     OBSERVATION.start()
     srv.observation_store = OBSERVATION
+    srv.proxy_exchange_store_required = True
+    owned_store: Store | None = None
+    if proxy_store is not None:
+        srv.proxy_exchange_store = proxy_store
+    else:
+        try:
+            target_db = Path(engine_db) if engine_db is not None else default_engine_store_path()
+            owned_store = Store.open(target_db)
+            srv.proxy_exchange_store = owned_store
+        except (OSError, sqlite3.Error, StoreError) as exc:
+            srv.proxy_exchange_store = None
+            print(
+                f"[proxy] R11 proxy_exchanges store open failed ({exc}); upstream forwarding continues",
+                file=sys.stderr,
+                flush=True,
+            )
 
     commit = SOURCE.get("commit") if isinstance(SOURCE, dict) else None
     if cmd_fd is None or ack_fd is None:
-        print(
-            f"[proxy] oc_payload_proxy worker pid={os.getpid()} epoch={epoch} listening on "
-            f"http://{bind}:{srv.server_port} started_for={started_for}",
-            flush=True,
-        )
-        srv.serve_forever(poll_interval=0.05)
-        OBSERVATION.retire()
-        srv.drain()
-        OBSERVATION.finish()
-        return 0
+        try:
+            print(
+                f"[proxy] oc_payload_proxy worker pid={os.getpid()} epoch={epoch} listening on "
+                f"http://{bind}:{srv.server_port} started_for={started_for}",
+                flush=True,
+            )
+            srv.serve_forever(poll_interval=0.05)
+            OBSERVATION.retire()
+            srv.drain()
+            OBSERVATION.finish()
+            return 0
+        finally:
+            if owned_store is not None:
+                owned_store.close()
 
     os.set_inheritable(cmd_fd, False)
     os.set_inheritable(ack_fd, False)
@@ -1686,6 +2064,8 @@ def run_worker(
     finally:
         _close_quiet(cmd_stream)
         _close_quiet(ack_stream)
+        if owned_store is not None:
+            owned_store.close()
 
 
 # @beacon[
@@ -1709,18 +2089,20 @@ def main(argv: list[str] | None = None) -> int:
     sup.add_argument("--port", type=int, default=default_port)
     sup.add_argument("--upstream", default=None)
     sup.add_argument("--state-dir", default=str(STATE_DIR))
+    sup.add_argument("--engine-db", default=None)
     sup.add_argument("--direct-worker", action="store_true", help="tests only: invoke worker entry directly")
 
     wrk = sub.add_parser("worker", help="run one worker generation over an inherited listener")
     wrk.add_argument("--listener-fd", type=int, default=None)
     wrk.add_argument("--cmd-fd", type=int, default=None)
     wrk.add_argument("--ack-fd", type=int, default=None)
-    wrk.add_argument("--epoch", default=f"epoch-{os.getpid()}")
+    wrk.add_argument("--epoch", default=None)
     wrk.add_argument("--started-for", default="start")
     wrk.add_argument("--bind", default="127.0.0.1")
     wrk.add_argument("--port", type=int, default=default_port)
     wrk.add_argument("--upstream", default=default_upstream)
     wrk.add_argument("--state-dir", default=str(STATE_DIR))
+    wrk.add_argument("--engine-db", default=None)
 
     rep = sub.add_parser("report-reload", help="report one systemctl reload from systemd facts + supervisor.json")
     rep.add_argument("--state-dir", default=str(STATE_DIR))
@@ -1741,6 +2123,7 @@ def main(argv: list[str] | None = None) -> int:
             port=args.port,
             state_dir=Path(args.state_dir),
             upstream=args.upstream,
+            engine_db=Path(args.engine_db) if args.engine_db else None,
             use_source_entry=not args.direct_worker,
         )
     if args.mode == "worker":
@@ -1748,12 +2131,13 @@ def main(argv: list[str] | None = None) -> int:
             listener_fd=args.listener_fd,
             cmd_fd=args.cmd_fd,
             ack_fd=args.ack_fd,
-            epoch=args.epoch,
+            epoch=args.epoch or _new_epoch_id(),
             started_for=args.started_for,
             bind=args.bind,
             port=args.port,
             state_dir=Path(args.state_dir),
             upstream=args.upstream,
+            engine_db=Path(args.engine_db) if args.engine_db else None,
         )
     if args.mode == "report-reload":
         rec_before = None

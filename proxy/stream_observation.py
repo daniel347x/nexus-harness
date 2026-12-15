@@ -33,6 +33,7 @@ for _path in (str(HERE), str(SCRIPTS_DIR)):
     if _path not in sys.path:
         sys.path.insert(0, _path)
 
+from engine.proxy.store import utc_now_iso
 from engine.state.process import capture_witness, read_process
 from raw_argument_recorder import RawArgumentRecorder
 
@@ -86,7 +87,7 @@ OBSERVE_SCHEMA_VERSION = str(_OBS["schema_version"])
 RESPONSES_ROUTE_ID = str(_OBS["route_id"])
 RESPONSES_PATH_PREFIX = str(_OBS["path_prefix"])
 NATIVE_STATE_FALLBACK = str(_OBS["native_state_fallback"])
-_OBSERVE_PREFIXES = tuple(str(p).lower() for p in WIRE["private_header_prefixes"])
+_OBSERVE_PREFIXES = ("x-oc-observe-",)
 
 SCHEMA = 2
 OBSERVE_HEADERS = frozenset(_OBS["headers"])
@@ -554,9 +555,13 @@ class ObservationStore:
         self.current_invocation_id = current_invocation_id
         self.invocation_reader = invocation_reader
         self.process_reader = process_reader or read_process
-        self.epoch = str(uuid.uuid4())
+        self.epoch = f"e-{uuid.uuid4().hex}"
+        self.created_at = utc_now_iso()
         self.pid = os.getpid()
         self.process_witness = capture_witness(self.pid)
+        self._status_lock = threading.Lock()
+        self.proxy_exchange_write_error = 0
+        self.held_missing_owner: list[str] = []
         self.epoch_dir = self.state_dir / "stream-epochs"
         self.legacy_path = self.state_dir / "stream-unresolved.json"
         self.persist_path = self.epoch_dir / (self.epoch + ".json")
@@ -713,6 +718,26 @@ class ObservationStore:
             self.native_revision += 1
         self.health = {**self.health, "coverage": sorted(set(self.health["coverage"]) | {code})}
 
+    def record_proxy_exchange_write_error(self) -> int:
+        """Increment the hot-path R11 proxy_exchanges write error count and expose it in status coverage."""
+        with self._status_lock:
+            self.proxy_exchange_write_error += 1
+            count = self.proxy_exchange_write_error
+        self._health_error("proxy_exchange_write_error")
+        return count
+
+    def set_held_missing_owner(self, epochs) -> list[str]:
+        """Publish stream-native folders held for missing/invalid owner.json in status health (no Mail)."""
+        items = sorted({str(e) for e in epochs if isinstance(e, str) and e})
+        with self._status_lock:
+            self.held_missing_owner = items
+        if items:
+            self._health_error("native_owner_missing")
+        else:
+            cov = [c for c in self.health["coverage"] if c != "native_owner_missing"]
+            self.health = {**self.health, "coverage": cov}
+        return items
+
     def open_exchange(self, *, headers, session, route, model, original_body, started_at_ms, path):
         metadata = request_metadata(headers)
         base = {"schema": 2, "source": "proxy", "proxy_epoch": self.epoch, "proxy_pid": self.pid,
@@ -765,8 +790,12 @@ class ObservationStore:
             row = self._project(cell, reduced.get(key), now)
             if session is None or row["session_id"] == session:
                 rows[key] = row
+        with self._status_lock:
+            write_errors = self.proxy_exchange_write_error
+            missing_owners = list(self.held_missing_owner)
         health = {"schema": 2, "source": "proxy", "proxy_epoch": self.epoch, "proxy_pid": self.pid,
-                  "proxy_hash": self.proxy_hash, "as_of_ms": now, **self.health,
+                  "proxy_hash": self.proxy_hash, "created_at": self.created_at, "as_of_ms": now, **self.health,
+                  "proxy_exchange_write_error": write_errors, "held_missing_owner": missing_owners,
                   "progress": self.jobs.snapshot(), "recovering_needs": len(self.recoveries),
                   "native_catchup": self.tail_work is not None, "retiring": self.retiring.is_set()}
         return {"schema": 2, "streams": [{**r, "step_unresolved": False} if key in self.step_display_ends else r
@@ -2141,7 +2170,8 @@ class ObservationStore:
             if (r["unresolved"] or r.get("relay_end_at_ms") is None) and r.get("proxy_epoch") == self.epoch
         ]
         stable = [{**r, "as_of_ms": max(r.get("observed_at_ms", 0), r.get("native_as_of_ms") or 0)} for r in rows]
-        return {"schema": 2, "persistence": 3, "source": "proxy", "proxy_epoch": self.epoch, "writer": self._writer(),
+        return {"schema": 2, "persistence": 3, "source": "proxy", "proxy_epoch": self.epoch,
+                "created_at": self.created_at, "writer": self._writer(),
                 "final": final, "streams": stable, "resolutions": list(self.foreign_resolutions.values()),
                 "acknowledgements": list(self.acknowledged_resolutions.values()),
                 "native_checkpoint": checkpoint}
