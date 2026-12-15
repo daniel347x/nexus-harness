@@ -375,81 +375,206 @@ class Allocator:
         """The same writer over the Store's in-memory adapter, for isolated tests."""
         return cls(Store.memory())
 
-    # ------------------------------------------------------------------ directive commit (rebuilt whole in 6f)
+    # ------------------------------------------------------------------ directive commit (U6-P12, R9/A16, R15 (c))
 
     # @beacon[
     #   id=engine-alloc@commit_directive_and_notify,
     #   slice_labels=opc-allocator,opc-mail,opc-engine,
     #   kind=ast,
-    #   comment=Commit a step-4 effective directive, its seat rungs, alloc_program_policy, and its Mail steer in one ('alloc', 'state') transaction with zero dropped look/actuation tables or engine_events writes; full I-3 fences and exact retry semantics land in 6f.,
+    #   comment=Sole directive act in one Store.write(('alloc', 'state')) transaction: attests caller via I-3 check_caller + holds for role:allocator or role:primary (refusing not_holder), enforces strict expected_version CAS (refusing stale_directive naming current_version, zero retry hashing), enforces R15 (c) alloc_queue.lines_fixed for non-primary lines changes (refusing lines_fixed), writes alloc_program_policy by exact omission/carry-forward rules (NULL vs '[]', stop->stopped vs halt->halted, _normalize_role_key rank-0 role_seats), inserts the Mail steer via core I-5 insert_message (sender=caller session, zero delivery copy), and records the effective alloc_directives + alloc_directive_seats rows.,
     # ]
     def commit_directive_and_notify(
         self,
         *,
         program,
+        expected_version: int,
         directive: DirectiveRecord = DirectiveRecord(),
         seats: tuple[DirectiveSeat, ...] = (),
-        expected_version: int | None = None,
         verb=None,
         lines=UNSET,
         has_lines=UNSET,
         closed_families=UNSET,
         line_summary=UNSET,
         message_body: str | None = None,
-        updated_by: str | None = None,
+        caller: str | None = None,
+        env: Mapping[str, object] | None = None,
         now=None,
-        env=None,
-        mail=None,
     ):
-        """Commit a step-4 directive, policy row, and Mail steer in one ``('alloc', 'state')`` transaction."""
-        if not isinstance(updated_by, str) or not updated_by.strip():
-            raise ValueError("commit_directive_and_notify requires non-empty updated_by")
+        """Commit one directive revision, policy row, and core Mail steer in one ``('alloc', 'state')`` transaction."""
+        from ..state import StateRefused, messages as state_messages, sessions as state_sessions
+
         prog = canonical_program(program)
         at = _at(now)
-        record = directive if isinstance(directive, DirectiveRecord) else DirectiveRecord(**dict(directive))
+        if type(expected_version) is not int or expected_version < 0:
+            raise StateRefused(
+                "invalid_argument",
+                f"expected_version must be a non-negative integer, got {expected_version!r}",
+            )
+
+        if isinstance(directive, DirectiveRecord):
+            record = directive
+        elif isinstance(directive, Mapping):
+            _reject_unknown_keys(
+                directive,
+                allowed=DirectiveRecord.__dataclass_fields__.keys(),
+                where="commit_directive_and_notify.directive",
+            )
+            record = DirectiveRecord(**dict(directive))
+        else:
+            raise ValueError("directive must be a DirectiveRecord or mapping")
+
         if verb is not None and verb is not UNSET:
             record = replace(record, verb=verb)
-        if lines is not UNSET:
-            record = replace(record, lines=int(lines), has_lines=1)
+        if record.verb not in VERB_POLICY_STATE:
+            raise ValueError(f"unknown directive verb: {record.verb!r}")
+
         if has_lines is not UNSET:
-            record = replace(
-                record,
-                has_lines=1 if has_lines else 0,
-                lines=(int(lines) if lines not in (UNSET, None) else record.lines) if has_lines else None,
-            )
+            if has_lines:
+                raw_lines = record.lines if lines is UNSET else lines
+                if type(raw_lines) is not int or raw_lines < 0:
+                    raise ValueError("lines must be a non-negative integer when has_lines is set")
+                record = replace(record, has_lines=1, lines=raw_lines)
+            else:
+                if lines not in (UNSET, None):
+                    raise ValueError("lines must be omitted or None when has_lines=0")
+                record = replace(record, has_lines=0, lines=None)
+        elif lines is not UNSET:
+            if type(lines) is not int or lines < 0:
+                raise ValueError("lines must be a non-negative integer")
+            record = replace(record, has_lines=1, lines=lines)
+        elif record.has_lines:
+            if type(record.lines) is not int or record.lines < 0:
+                raise ValueError("directive.lines must be a non-negative integer when has_lines is set")
+            record = replace(record, has_lines=1, lines=record.lines)
+        else:
+            if record.lines is not None:
+                raise ValueError("directive.lines must be None when has_lines=0")
+            record = replace(record, has_lines=0, lines=None)
+
+        if record.has_audit_level:
+            if record.audit_level not in ("thorough", "standard", "light"):
+                raise ValueError(f"audit_level must be thorough, standard, or light, got {record.audit_level!r}")
+            record = replace(record, has_audit_level=1)
+        else:
+            if record.audit_level is not None:
+                raise ValueError("directive.audit_level must be None when has_audit_level=0")
+            record = replace(record, has_audit_level=0, audit_level=None)
+
         if closed_families is not UNSET:
             validated_closed = tuple(_strings(closed_families, "closed_families", allowed=FAMILIES))
             record = replace(record, has_closed_families=1, closed_families=validated_closed)
+        elif record.has_closed_families:
+            validated_closed = tuple(_strings(record.closed_families, "closed_families", allowed=FAMILIES))
+            record = replace(record, has_closed_families=1, closed_families=validated_closed)
+        else:
+            if record.closed_families is not None:
+                raise ValueError("directive.closed_families must be None when has_closed_families=0")
+            record = replace(record, has_closed_families=0, closed_families=None)
+
         if line_summary is not UNSET:
+            if not isinstance(line_summary, str):
+                raise ValueError("line_summary must be a string when supplied")
             record = replace(record, has_line_summary=1, line_summary=line_summary)
-        if message_body is not None:
-            if not isinstance(message_body, str) or not message_body.strip():
-                raise ValueError("message_body must be non-empty when supplied")
-            record = replace(record, has_message_body=1, message_body=message_body)
-        if record.verb not in VERB_POLICY_STATE:
-            raise ValueError(f"unknown directive verb: {record.verb!r}")
-        seat_records = tuple(seats or ())
+        elif record.has_line_summary:
+            if not isinstance(record.line_summary, str):
+                raise ValueError("directive.line_summary must be a string when has_line_summary is set")
+            record = replace(record, has_line_summary=1, line_summary=record.line_summary)
+        else:
+            if record.line_summary is not None:
+                raise ValueError("directive.line_summary must be None when has_line_summary=0")
+            record = replace(record, has_line_summary=0, line_summary=None)
+
+        if message_body is not None or record.has_message_body:
+            body = message_body if message_body is not None else record.message_body
+            if not isinstance(body, str) or not body.strip():
+                raise StateRefused("invalid_argument", "message_body must be non-empty when supplied")
+            record = replace(record, has_message_body=1, message_body=body)
+        else:
+            if record.message_body is not None:
+                raise StateRefused("invalid_argument", "directive.message_body must be None when has_message_body=0")
+            record = replace(record, has_message_body=0, message_body=None)
+
+        normalized_seats: list[DirectiveSeat] = []
+        for raw_seat in tuple(seats or ()):
+            if isinstance(raw_seat, DirectiveSeat):
+                seat_obj = raw_seat
+            elif isinstance(raw_seat, Mapping):
+                _reject_unknown_keys(
+                    raw_seat,
+                    allowed=DirectiveSeat.__dataclass_fields__.keys(),
+                    where="commit_directive_and_notify.seats",
+                )
+                seat_obj = DirectiveSeat(**dict(raw_seat))
+            else:
+                raise ValueError("each seat must be a DirectiveSeat or mapping")
+            if not isinstance(seat_obj.role_or_ladder, str) or not seat_obj.role_or_ladder.strip():
+                raise ValueError("seat.role_or_ladder must be a non-empty string")
+            if not isinstance(seat_obj.agent, str) or not seat_obj.agent.strip():
+                raise ValueError("seat.agent must be a non-empty string")
+            if type(seat_obj.rank_order) is not int or seat_obj.rank_order < 0:
+                raise ValueError("seat.rank_order must be a non-negative integer")
+            if type(seat_obj.slot_count) is not int or seat_obj.slot_count < 1:
+                raise ValueError("seat.slot_count must be an integer >= 1")
+            normalized_seats.append(seat_obj)
+        seat_records = tuple(normalized_seats)
         has_seats = 1 if (record.has_seats or seat_records) else 0
         record = replace(record, program=prog, has_seats=has_seats)
 
-        mail_obj = mail if mail is not None else self.mail
-
         with self.store.write(("alloc", "state")) as tx:
+            # (1) I-3 caller attestation & hold check first (R9/A16: role:allocator or role:primary).
+            caller_row = state_sessions.check_caller(tx, caller, env)
+            actor_sid = str(caller_row["id"])
+            holds_allocator = state_sessions.holds(tx, actor_sid, "role:allocator")
+            holds_primary = state_sessions.holds(tx, actor_sid, "role:primary")
+            if not (holds_allocator or holds_primary):
+                raise StateRefused(
+                    "not_holder",
+                    f"session {actor_sid!r} holds neither role:allocator nor role:primary",
+                )
+
+            # (2) Read current effective directive and current alloc_program_policy.
             current = tx.execute(
                 "SELECT * FROM alloc_directives WHERE program=? AND disposition='effective'",
                 (prog,),
             ).fetchone()
             current_version = int(current["directive_version"]) if current is not None else 0
-            if expected_version is not None and int(expected_version) != current_version:
-                raise ConflictError("stale_directive_version")
-            new_version = current_version + 1
-            directive_id = f"directive:{prog}:{new_version}"
-
             prev_policy_row = tx.execute(
                 "SELECT * FROM alloc_program_policy WHERE program=?",
                 (prog,),
             ).fetchone()
             prev_policy = _decode(prev_policy_row) if prev_policy_row is not None else None
+
+            # (3) Strict version CAS (zero retry hashing, zero idempotent replay).
+            if expected_version != current_version:
+                raise ConflictError(
+                    f"stale_directive: expected_version={expected_version}, current_version={current_version}"
+                )
+
+            # (4) R15 (c) alloc_queue.lines_fixed check before any write.
+            qrow = tx.execute(
+                "SELECT lines_fixed FROM alloc_queue WHERE program=?",
+                (prog,),
+            ).fetchone()
+            if record.has_lines and qrow is not None and qrow["lines_fixed"] is not None:
+                effective_lines = (
+                    int(current["lines"])
+                    if (current is not None and current["has_lines"] and current["lines"] is not None)
+                    else (
+                        int(prev_policy["lines_cap"])
+                        if (prev_policy is not None and prev_policy["lines_cap"] is not None)
+                        else None
+                    )
+                )
+                if record.lines != effective_lines and not holds_primary:
+                    raise StateRefused(
+                        "lines_fixed",
+                        f"program {prog} has lines_fixed={qrow['lines_fixed']}; only role:primary may change lines",
+                    )
+
+            # (5) Write alloc_program_policy by exact omission/carry-forward rules.
+            new_version = current_version + 1
+            directive_id = f"directive:{prog}:{new_version}"
+
             policy_closed = (
                 list(record.closed_families)
                 if record.has_closed_families
@@ -457,8 +582,11 @@ class Allocator:
             )
             if has_seats:
                 projected_seats: dict[str, str] = {}
-                for seat in sorted(seat_records, key=lambda s: (s.role_or_ladder, int(s.rank_order))):
-                    role_key = " ".join(str(seat.role_or_ladder).lower().split())
+                for seat in sorted(
+                    seat_records,
+                    key=lambda s: (_normalize_role_key(s.role_or_ladder), int(s.rank_order)),
+                ):
+                    role_key = _normalize_role_key(seat.role_or_ladder)
                     if role_key not in projected_seats:
                         projected_seats[role_key] = str(seat.agent)
                 policy_role_seats = projected_seats
@@ -482,7 +610,7 @@ class Allocator:
                 "role_seats": policy_role_seats,
                 "line_summary": policy_summary,
                 "lines_cap": policy_lines,
-                "updated_by": updated_by,
+                "updated_by": actor_sid,
                 "updated_at": at,
                 "version": new_version,
             }
@@ -497,6 +625,7 @@ class Allocator:
                     expected_version=prev_policy["version"],
                 )
 
+            # (6) Insert steer via core I-5 insert_message in the same ('alloc', 'state') tx.
             if record.has_message_body:
                 effective_body = record.message_body
             else:
@@ -504,32 +633,24 @@ class Allocator:
 
                 effective_body = alloc_render.compose_steer(record, seats=seat_records)
 
-            prev_msg_id = int(current["message_id"]) if current is not None and str(current["message_id"]).isdigit() else None
-            if mail_obj is not None:
-                msg, _created = mail_obj.send(
-                    kind="steer",
-                    to=f"program:{prog}",
-                    key=directive_id,
-                    body=effective_body,
-                    supersedes=prev_msg_id,
-                    env=env,
-                    now=at,
-                    tx=tx,
-                )
-            else:
-                from ..state import messages as state_messages
+            prev_msg_id = (
+                int(current["message_id"])
+                if (current is not None and str(current["message_id"]).isdigit())
+                else None
+            )
+            msg, _created = state_messages.insert_message(
+                tx,
+                key=directive_id,
+                kind="steer",
+                sender=actor_sid,
+                to=f"program:{prog}",
+                body=effective_body,
+                delivery="steer",
+                supersedes=prev_msg_id,
+                now=at,
+            )
 
-                msg, _created = state_messages.send_message(
-                    tx,
-                    kind="steer",
-                    to=f"program:{prog}",
-                    key=directive_id,
-                    body=effective_body,
-                    supersedes=prev_msg_id,
-                    env=env,
-                    now=at,
-                )
-
+            # (7) Supersede prior effective directive and insert new alloc_directives + seats.
             if current is not None:
                 tx.execute(
                     "UPDATE alloc_directives SET disposition='superseded' WHERE directive_id=?",
@@ -553,15 +674,15 @@ class Allocator:
                 "closed_families_json": list(record.closed_families) if record.has_closed_families else None,
                 "has_wait": int(bool(record.has_wait)),
                 "wait_until": record.wait_until if record.has_wait else None,
-                "wait_reason": record.wait_reason,
-                "wait_account": record.wait_account,
-                "why": record.why,
+                "wait_reason": str(record.wait_reason or ""),
+                "wait_account": str(record.wait_account or ""),
+                "why": str(record.why or ""),
                 "has_line_summary": int(bool(record.has_line_summary)),
                 "line_summary": record.line_summary if record.has_line_summary else None,
                 "has_message_body": int(bool(record.has_message_body)),
                 "message_body": record.message_body if record.has_message_body else None,
-                "created_at": record.created_at or at,
-                "created_by": record.created_by or updated_by,
+                "created_at": at,
+                "created_by": actor_sid,
             }
             _insert_row(tx, "alloc_directives", directive_row)
             for seat in seat_records:
@@ -573,7 +694,7 @@ class Allocator:
                         "role_or_ladder": seat.role_or_ladder,
                         "rank_order": int(seat.rank_order),
                         "agent": seat.agent,
-                        "account": seat.account,
+                        "account": str(seat.account or ""),
                         "slot_count": int(seat.slot_count),
                     },
                 )
