@@ -575,6 +575,152 @@ def test_card_run_explicit_db_writes_only_selected_store(tmp_path: Path, monkeyp
     assert card_b is None
 
 
+def test_card_show_uses_program_cards_load_for_pause_open_report_and_over_ten_reports(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """WO-4: --show uses ProgramCards.load so pause, open-report opener, title, and >10 reports all render cleanly."""
+    from engine.prog import cards as cards_schema, reports as reports_schema
+    import phone_links_server
+
+    monkeypatch.setattr(phone_links_server, "address", lambda ident: f"https://test.invalid/r/{ident}/")
+    store = _open_store(tmp_path)
+    try:
+        cards_schema.ensure(store)
+        reports_schema.ensure(store)
+        with store.write("state") as tx:
+            tx.execute(
+                """INSERT INTO programs (
+                    id, kind, title, started_at, started_by, excluded_families,
+                    paused_until, stance, stance_note, stance_until, stance_at, stance_by,
+                    lifecycle, sealed_at, sealed_by, pause_why, pause_ref,
+                    notes_ap, skyview, brief, project_map
+                ) VALUES (
+                    ?, 'full', 'Paused Full Program', 100.0, 'ses_init', '[]',
+                    'forever', NULL, NULL, NULL, NULL, NULL,
+                    'open', NULL, NULL, 'Dan waiting on review', '[ap:REF001]',
+                    NULL, NULL, NULL, NULL
+                )""",
+                (PROG,),
+            )
+        with store.write("prog") as tx:
+            for idx in range(1, 11):
+                rap = f"[ap:RPT{idx:03d}]"
+                tx.execute(
+                    "INSERT INTO prog_reports(report_ap, title, home_program, trigger_kind, state, "
+                    "created_at, landed_at, landed_by, version) VALUES (?, ?, ?, 'stop', 'landed', ?, ?, ?, 1)",
+                    (rap, f"Report {idx}", PROG, 1000.0 + idx, 1000.5 + idx, f"ses_land{idx}"),
+                )
+            # 11th (newest) report is still in progress with an explicit opener in prog_report_briefs.
+            tx.execute(
+                "INSERT INTO prog_reports(report_ap, title, home_program, trigger_kind, state, created_at, version) "
+                "VALUES ('[ap:RPT011]', 'Active Writing Report', ?, 'stop', 'writing', 1011.0, 1)",
+                (PROG,),
+            )
+            tx.execute(
+                "INSERT INTO prog_report_briefs(report_ap, seq, opened_at, opened_by) "
+                "VALUES ('[ap:RPT011]', 1, 1011.0, 'ses_opener11')"
+            )
+        cards_schema.CardsStore(store).upsert_card(
+            PROG,
+            purpose_text="Ship cleanly",
+            purpose_at=1000.0,
+            purpose_by="ses_init",
+            purpose_rev=1,
+            result_text="Finished all pieces",
+            result_at=1020.0,
+            result_by="ses_init",
+            result_state="done",
+            result_report_ap="[ap:RPT001]",
+        )
+
+        rc = asyncio.run(oc_card.run(_card_ns(show=True, json=False), store=store))
+        out = capsys.readouterr().out
+        assert rc == 0
+        assert f"📇 Card · Paused Full Program · {PROG}" in out
+        assert "Paused · until forever · why: Dan waiting on review · ref: [ap:REF001]" in out
+        reports_line = next(ln for ln in out.splitlines() if ln.startswith("**Reports**"))
+        assert "ses_opener11" in reports_line
+        assert "writer not recorded" not in reports_line
+        assert "HTML report → Report 1 · [ap:RPT001]" in out
+
+        # Missing card returns exit 1 naming not_found.
+        rc_miss = asyncio.run(oc_card.run(_card_ns(program="[ap:MISS99]", show=True, json=False), store=store))
+        err_miss = capsys.readouterr().err
+        assert rc_miss == 1
+        assert "not_found" in err_miss
+    finally:
+        store.close()
+
+
+def test_card_sync_and_card_page_with_show_and_without_show(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """WO-4: --card-page/--sync with --show load display card via ProgramCards.load; without --show format handle cleanly."""
+    from engine.prog import cards as cards_schema, reports as reports_schema
+
+    store = _open_store(tmp_path)
+    try:
+        cards_schema.ensure(store)
+        reports_schema.ensure(store)
+        with store.write("state") as tx:
+            tx.execute(
+                """INSERT INTO programs (
+                    id, kind, title, started_at, started_by, excluded_families,
+                    paused_until, stance, stance_note, stance_until, stance_at, stance_by,
+                    lifecycle, sealed_at, sealed_by, pause_why, pause_ref,
+                    notes_ap, skyview, brief, project_map
+                ) VALUES (
+                    ?, 'full', 'Sync Show Program', 100.0, 'ses_init', '[]',
+                    'forever', NULL, NULL, NULL, NULL, NULL,
+                    'open', NULL, NULL, 'sync display check', '[ap:REF002]',
+                    NULL, NULL, NULL, NULL
+                )""",
+                (PROG,),
+            )
+        env = _seed_session(store, "ses_sync_lead", seat=f"program:{PROG}", holds_seat=1)
+        wf = _FakeWorkflowy()
+
+        # 1. --card-page "[ap:PAGE01]" --show renders card without AttributeError.
+        rc1 = asyncio.run(
+            oc_card.run(_card_ns(card_page="[ap:PAGE01]", show=True, json=False), store=store, env=env, wf=wf)
+        )
+        out1 = capsys.readouterr().out
+        assert rc1 == 0
+        assert f"📇 Card · Sync Show Program · {PROG}" in out1
+        assert "Paused · until forever · why: sync display check · ref: [ap:REF002]" in out1
+
+        # 2. --card-page without --show formats page handle cleanly (text and --json).
+        rc2 = asyncio.run(
+            oc_card.run(_card_ns(card_page="[ap:PAGE01]", show=False, json=False), store=store, env=env, wf=wf)
+        )
+        out2 = capsys.readouterr().out
+        assert rc2 == 0 and "[ap:PAGE01]" in out2
+
+        rc2j = asyncio.run(
+            oc_card.run(_card_ns(card_page="[ap:PAGE01]", show=False, json=True), store=store, env=env, wf=wf)
+        )
+        out2j = json.loads(capsys.readouterr().out)
+        assert rc2j == 0 and out2j == {"program": PROG, "card_ap": "[ap:PAGE01]"}
+
+        # 3. --sync --show renders card without AttributeError.
+        rc3 = asyncio.run(oc_card.run(_card_ns(sync=True, show=True, json=False), store=store, env=env, wf=wf))
+        out3 = capsys.readouterr().out
+        assert rc3 == 0
+        assert f"📇 Card · Sync Show Program · {PROG}" in out3
+        assert "Paused · until forever · why: sync display check · ref: [ap:REF002]" in out3
+
+        # 4. --sync without --show formats page handle cleanly (text and --json).
+        rc4 = asyncio.run(oc_card.run(_card_ns(sync=True, show=False, json=False), store=store, env=env, wf=wf))
+        out4 = capsys.readouterr().out
+        assert rc4 == 0 and "[ap:PAGE01]" in out4
+
+        rc4j = asyncio.run(oc_card.run(_card_ns(sync=True, show=False, json=True), store=store, env=env, wf=wf))
+        out4j = json.loads(capsys.readouterr().out)
+        assert rc4j == 0 and out4j == {"program": PROG, "card_ap": "[ap:PAGE01]"}
+    finally:
+        store.close()
+
+
 # ----------------------------------------------------------------------------- named expected-reds owned by Unit 2 (B8/D1/D3/B2)
 
 
