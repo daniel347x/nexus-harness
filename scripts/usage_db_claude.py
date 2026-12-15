@@ -1,868 +1,592 @@
-#!/usr/bin/env python3
-"""Ingest native Claude Code transcript usage into the shared usage ledger.
+"""First-class incremental Claude transcript ingestion onto the v7 usage ledger.
 
-One provider response is one call, keyed ``claude:<provider message id>``.
-Claude repeats a response over several content-block rows, and a fork's
-transcript carries its base's conversation above the fork message. This module
-therefore reuses ``oc_claude_usage``'s rules unchanged: repeated blocks merge
-to each counter's maximum, a response belongs to the session whose own region
-made the call, and copied history is charged to its base, never to the fork.
-Monthly and admitted annual Max calls use the same ledger. Non-Max routes and
-unbound OAuth tokens are skipped; other auth-unverified records stay marked.
-
-Transcripts are streamed from a persisted byte offset, so an unchanged file
-costs one stat and only appended bytes are parsed; a partially written last
-line waits for its newline. Response maxima and fork boundaries persist across
-builds, which makes incremental runs idempotent. Helper tables are prefixed
-``claude_ingest_`` and live beside the shared ledger schema.
-
-The host's call-timing sidecar (``claude_headless/call_timing.py``: one line
-per primary call, keyed by the same provider message id) is read the same way
-and fills a call's ``first_output_ms``, ``streamed_duration_ms`` and
-``duration_ms``; a call without a line keeps them NULL.
+Reads strictly Room-discovered sessions at their engine-reported transcript_path
+plus sibling <stem>/subagents/agent-<id>.jsonl files via claude_records rules,
+tracking per-file (dev, ino, byte_offset, last_uuid) read marks in ingest_files.
+Never scans ~/.claude/projects, never reads host.sqlite3, never uses st_mtime,
+never splits agentType for effort, never synthesizes 'unknown-sidechain' or 'cc-'
+prefixes, and never re-reads a replaced file from byte 0.
 """
 from __future__ import annotations
 
 from collections import Counter
+from datetime import datetime
 import json
+import os
 from pathlib import Path
-import re
+import stat
 import time
+from typing import Any
 
-from engine.meta.rules import fork_boundary_epoch
-from oc_claude_usage import (FIELDS, auth_kind, classify, fork_base,
-                              short_title, timestamp, usage_generation)
-from usage_db_store import (count_fold_skip, fold_skip_counts, state_get, state_put, upsert_call, upsert_session)
-
-# A transcript file older than the requested window by more than this margin
-# cannot hold a response inside it; mtimes and row timestamps are written
-# together by the host.
-OLD_FILE_MARGIN = 3600.0
-
-TABLE_SQL = (
-    """CREATE TABLE IF NOT EXISTS claude_ingest_files (
-        path TEXT PRIMARY KEY, size INTEGER NOT NULL DEFAULT 0,
-        mtime_ns INTEGER NOT NULL DEFAULT 0, offset INTEGER NOT NULL DEFAULT 0,
-        lines INTEGER NOT NULL DEFAULT 0, boundary_line INTEGER,
-        boundary_base TEXT, base TEXT, last_seen REAL)""",
-    """CREATE TABLE IF NOT EXISTS claude_ingest_responses (
-        mid TEXT PRIMARY KEY, at REAL, first_sid TEXT, first_agent TEXT,
-        model TEXT, effort TEXT, request_id TEXT, response_id TEXT,
-        finish TEXT, service_tier TEXT, error_code TEXT,
-        input_uncached INTEGER, cache_read INTEGER, cache_write INTEGER,
-        output INTEGER, usage_known INTEGER NOT NULL DEFAULT 0,
-        tool_ids TEXT, tool_names TEXT, step_index INTEGER,
-        first_file TEXT, first_line INTEGER, emitted_at REAL)""",
-    """CREATE TABLE IF NOT EXISTS claude_ingest_claims (
-        seq INTEGER PRIMARY KEY AUTOINCREMENT, mid TEXT NOT NULL,
-        sid TEXT NOT NULL, agent TEXT NOT NULL DEFAULT '',
-        copied_base TEXT NOT NULL DEFAULT '', file TEXT NOT NULL DEFAULT '',
-        UNIQUE(mid, sid, agent, copied_base, file))""",
-    """CREATE TABLE IF NOT EXISTS claude_ingest_session_calls (
-        session_id TEXT NOT NULL, call_id TEXT NOT NULL, at REAL NOT NULL,
-        PRIMARY KEY (session_id, call_id))""",
-    """CREATE TABLE IF NOT EXISTS claude_ingest_sessions (
-        session_id TEXT PRIMARY KEY, sid TEXT NOT NULL,
-        agent TEXT NOT NULL DEFAULT '', agent_type TEXT, title TEXT)""",
-    """CREATE TABLE IF NOT EXISTS claude_ingest_timings (
-        mid TEXT PRIMARY KEY, sid TEXT, generation INTEGER,
-        requested_at REAL, started_at REAL, ttft_ms REAL,
-        first_output_at REAL, stopped_at REAL,
-        applied INTEGER NOT NULL DEFAULT 0)""",
-)
-TIMING_COLUMNS = ("requested_at", "started_at", "ttft_ms", "first_output_at", "stopped_at")
-
-RESPONSE_COLUMNS = (
-    "mid", "at", "first_sid", "first_agent", "model", "effort", "request_id",
-    "response_id", "finish", "service_tier", "error_code", "input_uncached",
-    "cache_read", "cache_write", "output", "usage_known", "tool_ids",
-    "tool_names", "step_index", "first_file", "first_line", "emitted_at",
-)
-
-PROGRAM_CORE = re.compile(r"\[?ap:([0-9A-Za-z]{6})\]?", re.IGNORECASE)
+import claude_records
+from usage_db_store import upsert_call, upsert_session, upsert_tool_call, upsert_turn
+from usage_db_turns import capped, class_of, edited_paths, tool_classes, waits_of
 
 
-def _program_root(value):
-    """Normalise a recorded program label to the canonical ``[ap:CORE]`` form."""
-    if not value:
-        return None
-    text = str(value).strip()
-    found = PROGRAM_CORE.fullmatch(text)
-    return f"[ap:{found.group(1).upper()}]" if found else text
-
-
-def _counts_from(row):
-    """Map stored columns back to the source field names used in the merge."""
-    return {"input_tokens": row["input_uncached"],
-            "cache_read_input_tokens": row["cache_read"],
-            "cache_creation_input_tokens": row["cache_write"],
-            "output_tokens": row["output"]}
-
-
-def _load_json_list(value):
-    try:
-        parsed = json.loads(value) if value else []
-    except (TypeError, ValueError):
-        return []
-    return parsed if isinstance(parsed, list) else []
-
-
-def _number(value):
-    return isinstance(value, (int, float)) and not isinstance(value, bool)
-
-
-def _clocks(requested_at, started_at, ttft_ms, first_output_at, stopped_at):
-    """A timed call's ledger clocks in ms from its request start.
-
-    The start is the host's arrival of the CLI's ``requesting`` frame, else
-    ``message_start``'s arrival less the CLI's own ``ttft_ms`` (a retry after a
-    broken stream sends no new ``requesting``). Tools run between calls, so the
-    call's completion is its stream end. Anything inconsistent stays unknown.
-    The same start and stream end are kept as ``model_start`` / ``model_end``
-    (UTC seconds): ``calls.timestamp`` is the response's own clock, not its start.
-    """
-    start = (requested_at if _number(requested_at) else
-             started_at - ttft_ms / 1000 if _number(started_at) and _number(ttft_ms) else None)
-    if start is None or not _number(stopped_at) or stopped_at < start:
-        return {}
-    streamed = round((stopped_at - start) * 1000)
-    clocks = {"streamed_duration_ms": streamed, "duration_ms": streamed,
-              "model_start": start, "model_end": stopped_at}
-    if _number(first_output_at) and start <= first_output_at <= stopped_at:
-        clocks["first_output_ms"] = round((first_output_at - start) * 1000)
-    return clocks
-
-
-class _ClaudeIngest:
-    """One incremental pass over the native transcript tree."""
-
-    def __init__(self, db, projects, records, since, until, timings=None):
-        self.db = db
-        self.projects = Path(projects)
-        self.timings = Path(timings) if timings is not None else None
-        self.timing_pending = set()
-        self.records = records or {}
-        self.since = float(since)
-        self.until = float(until)
-        self.diagnostics = Counter()
-        self.files = {}
-        self.responses = {}
-        self.claims = {}
-        self.affected = set()
-        self.new_claims = []
-        self.meta_cache = {}
-        self.titles = {}
-        self.session_latest = {}
-        self._tables()
-
-    # ------------------------------------------------------------------ storage
-
-    def _tables(self):
-        for statement in TABLE_SQL:
-            self.db.execute(statement)
-        self.db.execute("CREATE INDEX IF NOT EXISTS claude_ingest_claims_mid "
-                        "ON claude_ingest_claims(mid)")
-        self.db.execute("CREATE INDEX IF NOT EXISTS claude_ingest_calls_identity "
-                        "ON claude_ingest_session_calls(call_id,at,session_id)")
-        self.db.execute("CREATE INDEX IF NOT EXISTS claude_ingest_timings_pending "
-                        "ON claude_ingest_timings(applied, stopped_at)")
-
-    def _load_files(self):
-        self.files = {
-            row[0]: {"size": row[1], "mtime_ns": row[2], "offset": row[3],
-                     "lines": row[4], "boundary_line": row[5],
-                     "boundary_base": row[6], "base": row[7]}
-            for row in self.db.execute(
-                "SELECT path,size,mtime_ns,offset,lines,boundary_line,"
-                "boundary_base,base FROM claude_ingest_files")
-        }
-
-    def _save_file(self, path, state):
-        values = [path, state["size"], state["mtime_ns"], state["offset"],
-                  state["lines"], state["boundary_line"],
-                  state["boundary_base"], state["base"], time.time()]
-        self.db.execute(
-            "INSERT INTO claude_ingest_files(path,size,mtime_ns,offset,lines,"
-            "boundary_line,boundary_base,base,last_seen) VALUES (?,?,?,?,?,?,?,?,?) "
-            "ON CONFLICT(path) DO UPDATE SET size=excluded.size,"
-            "mtime_ns=excluded.mtime_ns,offset=excluded.offset,"
-            "lines=excluded.lines,boundary_line=excluded.boundary_line,"
-            "boundary_base=excluded.boundary_base,base=excluded.base,"
-            "last_seen=excluded.last_seen", values)
-
-    def _load_response(self, mid):
-        row = self.db.execute(
-            "SELECT " + ",".join(RESPONSE_COLUMNS) +
-            " FROM claude_ingest_responses WHERE mid=?", (mid,)).fetchone()
-        if row is None:
+def _iso_seconds(value: Any) -> float | None:
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        return float(value) / 1000.0 if value > 1e11 else float(value)
+    if isinstance(value, str) and value:
+        try:
+            dt = datetime.fromisoformat(value.replace("Z", "+00:00"))
+            return dt.timestamp() if dt.tzinfo is not None else None
+        except (ValueError, OverflowError):
             return None
-        response = dict(zip(RESPONSE_COLUMNS, row))
-        response["tool_ids"] = _load_json_list(response["tool_ids"])
-        response["tool_names"] = _load_json_list(response["tool_names"])
-        complete = all(response[key] is not None for key in
-                       ("input_uncached", "cache_read", "cache_write", "output"))
-        if response["usage_known"] and complete:
-            response["counts"] = _counts_from(response)
-        else:
-            response["usage_known"] = 0
-            response["counts"] = None
-        self.responses[mid] = response
-        return response
+    return None
 
-    def _new_response(self, mid, block):
-        response = {key: None for key in RESPONSE_COLUMNS}
-        response.update(mid=mid, first_sid=block["sid"],
-                        first_agent=block["agent"], first_file=block["file"],
-                        first_line=block["line"], tool_ids=[], tool_names=[],
-                        usage_known=0, counts=None)
-        self.responses[mid] = response
-        return response
 
-    def _load_claims(self, mid):
-        self.claims[mid] = [
-            (row[0], row[1], row[2], row[3]) for row in self.db.execute(
-                "SELECT sid,agent,copied_base,file FROM claude_ingest_claims "
-                "WHERE mid=? ORDER BY seq", (mid,))
-        ]
-        return self.claims[mid]
-
-    # ------------------------------------------------------------------- reading
-
-    def _meta_for(self, sid, agent, path, child):
-        key = (sid, agent)
-        if key in self.meta_cache:
-            return self.meta_cache[key]
-        meta = {}
-        candidates = []
-        if agent:
-            if child:
-                candidates.append(path.with_suffix(".meta.json"))
-            else:
-                candidates.append(path.parent / path.stem / "subagents" /
-                                  f"agent-{agent}.meta.json")
-        for candidate in candidates:
-            try:
-                meta = json.loads(candidate.read_text(encoding="utf-8"))
-                if not isinstance(meta, dict):
-                    meta = {}
+def _parse_jsonl_chunk(path: Path, offset: int) -> tuple[list[dict[str, Any]], int, str | None]:
+    """Read complete newline-terminated JSONL objects strictly starting at byte offset."""
+    records: list[dict[str, Any]] = []
+    last_uuid: str | None = None
+    pos = offset
+    lineno = 0
+    with path.open("rb") as fh:
+        fh.seek(offset)
+        while True:
+            begin = fh.tell()
+            raw_line = fh.readline()
+            if not raw_line:
+                pos = begin
                 break
-            except FileNotFoundError:
+            if not raw_line.endswith(b"\n"):
+                pos = begin
+                break
+            pos = fh.tell()
+            lineno += 1
+            if not raw_line.strip():
                 continue
-            except (OSError, ValueError):
-                self.diagnostics["unreadable_agent_metadata"] += 1
+            try:
+                decoded = raw_line.decode("utf-8")
+            except UnicodeDecodeError as exc:
+                raise claude_records.ClaudeReadError(
+                    f"read_failed: {path}:+{lineno} (offset {begin}): invalid UTF-8 ({exc})",
+                    path=str(path),
+                    line=lineno,
+                ) from exc
+            try:
+                obj = json.loads(decoded)
+            except json.JSONDecodeError as exc:
+                raise claude_records.ClaudeReadError(
+                    f"read_failed: {path}:+{lineno} (offset {begin}): malformed JSON ({exc.msg})",
+                    path=str(path),
+                    line=lineno,
+                ) from exc
+            if not isinstance(obj, dict):
+                raise claude_records.ClaudeReadError(
+                    f"read_failed: {path}:+{lineno} (offset {begin}): JSONL record must be an object",
+                    path=str(path),
+                    line=lineno,
+                )
+            records.append(obj)
+            uid = obj.get("uuid")
+            if isinstance(uid, str) and uid:
+                last_uuid = uid
+    return records, pos, last_uuid
+
+
+def _verify_uuid_before_offset(path: Path, byte_offset: int, expected_uuid: str | None) -> bool:
+    """Verify the last complete non-blank JSONL line ending at byte_offset carries expected_uuid."""
+    if byte_offset == 0:
+        return expected_uuid is None
+    if not expected_uuid:
+        return True
+    try:
+        with path.open("rb") as fh:
+            # Read backwards in bounded chunks until we capture the final non-blank line ending at byte_offset.
+            chunk_size = min(byte_offset, 65536)
+            pos = byte_offset
+            tail = b""
+            while pos > 0:
+                step = min(pos, chunk_size)
+                pos -= step
+                fh.seek(pos)
+                tail = fh.read(step) + tail
+                lines = [ln for ln in tail.splitlines() if ln.strip()]
+                if len(lines) >= 2 or pos == 0:
+                    if not lines:
+                        return False
+                    obj = json.loads(lines[-1].decode("utf-8"))
+                    return isinstance(obj, dict) and obj.get("uuid") == expected_uuid
+                chunk_size = min(chunk_size * 2, 1024 * 1024)
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        return False
+    return False
+
+
+def _read_incremental_file(
+    path: Path,
+    mark: dict[str, Any] | None,
+) -> tuple[list[dict[str, Any]], int, int, int, str | None, dict[str, Any] | None]:
+    """Read strictly unread records from path using verified (dev, ino, byte_offset, last_uuid) mark.
+
+    Returns (new_records, dev, ino, new_offset, new_last_uuid, warning_or_none).
+    A replaced file NEVER re-reads from byte 0: it continues strictly after last_uuid, or
+    if last_uuid is absent it re-anchors at current EOF with a visible warning.
+    """
+    try:
+        st = os.stat(path)
+    except (FileNotFoundError, NotADirectoryError) as exc:
+        raise claude_records.CopyUnavailableError(f"copy_unavailable: {path}", path=str(path)) from exc
+    except OSError as exc:
+        raise claude_records.ClaudeReadError(f"read_failed: {path}: {exc}", path=str(path)) from exc
+    if not stat.S_ISREG(st.st_mode):
+        raise claude_records.CopyUnavailableError(f"copy_unavailable: not a regular file: {path}", path=str(path))
+
+    dev, ino, size = st.st_dev, st.st_ino, st.st_size
+    if mark is None:
+        recs, new_off, last_uid = _parse_jsonl_chunk(path, 0)
+        return recs, dev, ino, new_off, last_uid, None
+
+    old_dev = mark.get("dev")
+    old_ino = mark.get("ino")
+    old_off = mark.get("byte_offset") or 0
+    old_uid = mark.get("last_uuid")
+
+    same_file = (
+        old_dev == dev
+        and old_ino == ino
+        and size >= old_off
+        and _verify_uuid_before_offset(path, old_off, old_uid)
+    )
+    if same_file:
+        if size == old_off:
+            return [], dev, ino, old_off, old_uid, None
+        recs, new_off, last_uid = _parse_jsonl_chunk(path, old_off)
+        return recs, dev, ino, new_off, (last_uid or old_uid), None
+
+    # File was replaced, rotated, or rewritten: NEVER re-read from byte 0.
+    all_recs, eof_off, eof_uid = _parse_jsonl_chunk(path, 0)
+    if old_uid is not None:
+        anchor_idx = None
+        for idx, rec in enumerate(all_recs):
+            if rec.get("uuid") == old_uid:
+                anchor_idx = idx
                 break
-        if agent and not meta:
-            self.diagnostics["missing_agent_metadata"] += 1
-        self.meta_cache[key] = meta
-        return meta
+        if anchor_idx is not None:
+            tail = all_recs[anchor_idx + 1 :]
+            new_uid = old_uid
+            for rec in reversed(tail):
+                u = rec.get("uuid")
+                if isinstance(u, str) and u:
+                    new_uid = u
+                    break
+            return tail, dev, ino, eof_off, new_uid, None
 
-    def _remember_session_text(self, session_id, sid, agent, title, agent_type=None):
-        if not title and not agent_type:
-            return
-        if title:
-            self.titles[session_id] = title
-        self.db.execute(
-            "INSERT INTO claude_ingest_sessions(session_id,sid,agent,agent_type,title) "
-            "VALUES (?,?,?,?,?) ON CONFLICT(session_id) DO UPDATE SET "
-            "agent_type=coalesce(excluded.agent_type,agent_type),"
-            "title=coalesce(excluded.title,title)",
-            (session_id, sid, agent, agent_type, title))
+    # Unmatched replacement: log visible warning and re-anchor at EOF without re-admitting history.
+    warning = {
+        "code": "file_replaced_reanchored_at_eof",
+        "path": str(path),
+        "previous_last_uuid": old_uid,
+        "reanchored_uuid": eof_uid,
+        "byte_offset": eof_off,
+    }
+    return [], dev, ino, eof_off, eof_uid, warning
 
-    def scan_file(self, path, retry=False):
-        key = str(path)
-        try:
-            stat = path.stat()
-        except OSError:
-            self.diagnostics["unreadable_transcript_files"] += 1
-            return
-        old = self.files.get(key)
-        if old is not None:
-            if stat.st_size == old["size"] and old["offset"] == old["size"]:
-                self.diagnostics["files_skipped_unchanged"] += 1
-                return
-        elif stat.st_mtime < self.since - OLD_FILE_MARGIN:
-            self.diagnostics["files_skipped_old"] += 1
-            return
 
-        child = path.parent.name == "subagents"
-        file_sid = path.parents[1].name if child else path.stem
-        file_agent = path.stem.removeprefix("agent-") if child else ""
-        record = self.records.get(file_sid) or {}
-        base = fork_base(record) or (old or {}).get("base")
-        launched = fork_boundary_epoch(record) if base else None
-        offset = old["offset"] if old else 0
-        line_no = old["lines"] if old else 0
-        if old is not None and stat.st_size < offset:
-            self._forget_claims(key)
-            offset, line_no = 0, 0
-            self.diagnostics["files_reset"] += 1
+def _extract_text_blocks(content: Any) -> str:
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        return "\n".join(
+            b["text"]
+            for b in content
+            if isinstance(b, dict) and b.get("type") == "text" and isinstance(b.get("text"), str)
+        )
+    return ""
 
-        meta = self._meta_for(file_sid, file_agent, path, child) if child else {}
-        pending = []
-        start_offset, start_line = offset, line_no
-        try:
-            with path.open("rb") as stream:
-                stream.seek(offset)
-                while stream.tell() < stat.st_size:
-                    raw = stream.readline(stat.st_size - stream.tell())
-                    if not raw:
-                        break
-                    if not raw.endswith(b"\n"):
-                        break  # a writer's unfinished last line: leave it for next time
-                    line_no += 1
-                    offset += len(raw)
-                    interesting = (b'"assistant"' in raw or b'"custom-title"' in raw)
-                    if not interesting:
-                        continue
-                    try:
-                        row = json.loads(raw)
-                    except (ValueError, UnicodeDecodeError):
-                        self.diagnostics["malformed_json_lines"] += 1
-                        continue
-                    if not isinstance(row, dict):
-                        self.diagnostics["non_object_lines"] += 1
-                        continue
-                    sid = row.get("sessionId") or file_sid
-                    kind = row.get("type")
-                    if kind == "custom-title":
-                        title = short_title(row.get("customTitle"))
-                        self._remember_session_text(f"cc-{sid}", sid, "", title)
-                        continue
-                    if kind != "assistant":
-                        continue
-                    message = row.get("message") or {}
-                    from allocator_providers import model_family_known
-                    model = message.get("model") or ""
-                    if model_family_known(model) != "claude":
-                        self.diagnostics["non_claude_assistant_lines"] += 1
-                        continue
-                    at = timestamp(row.get("timestamp"))
-                    if at is None:
-                        self.diagnostics["assistant_lines_without_timestamp"] += 1
-                        continue
-                    agent = row.get("agentId") or file_agent
-                    if row.get("isSidechain") and not agent:
-                        agent = "unknown-sidechain"
-                    if agent and (file_sid, agent) not in self.meta_cache:
-                        self._meta_for(file_sid, agent, path, child)
-                    mid = message.get("id") or row.get("requestId") or row.get("uuid")
-                    if not mid:
-                        self.diagnostics["assistant_lines_without_identity"] += 1
-                        continue
-                    usage = message.get("usage")
-                    valid = (isinstance(usage, dict) and all(
-                        isinstance(usage.get(k), int) and
-                        not isinstance(usage[k], bool) and usage[k] >= 0
-                        for k in FIELDS))
-                    tools, seen = [], set()
-                    content = message.get("content")
-                    for index, part in enumerate(content if isinstance(content, list) else ()):
-                        if not isinstance(part, dict) or part.get("type") != "tool_use":
-                            continue
-                        tool_id = part.get("id") or f"{row.get('uuid') or mid}:{index}"
-                        if tool_id in seen:
-                            continue
-                        seen.add(tool_id)
-                        tools.append((tool_id, part.get("name") or "unknown"))
-                    pending.append({
-                        "mid": mid, "sid": sid, "agent": agent,
-                        "at": at.timestamp(), "request": row.get("requestId"),
-                        "response_id": message.get("id"),
-                        "counts": {k: usage[k] for k in FIELDS} if valid else None,
+
+def _ingest_claude_file(
+    db,
+    *,
+    sid: str,
+    file_path: Path,
+    is_subagent: bool,
+    file_agent_id: str | None,
+    session_login: str | None,
+    r11_account: str | None,
+    warnings: list[dict[str, Any]],
+) -> Counter:
+    counts = Counter()
+    path_str = str(file_path)
+    mark_row = db.execute(
+        "SELECT dev, ino, byte_offset, last_uuid FROM ingest_files WHERE session_id=? AND path=?",
+        (sid, path_str),
+    ).fetchone()
+    mark = dict(mark_row) if mark_row is not None else None
+
+    records, dev, ino, new_off, new_uid, replace_warn = _read_incremental_file(file_path, mark)
+    if replace_warn is not None:
+        replace_warn["session_id"] = sid
+        warnings.append(replace_warn)
+
+    classes = tool_classes()
+    # Track the latest provider message.id seen in this file so any later distinct message.id
+    # order-closes earlier answers and tool rows in this file.
+    latest_mid_row = db.execute(
+        """SELECT message_id FROM calls
+           WHERE session_id=? AND file_path=? AND message_id IS NOT NULL
+           ORDER BY rowid DESC LIMIT 1""",
+        (sid, path_str),
+    ).fetchone()
+    current_mid: str | None = latest_mid_row[0] if latest_mid_row is not None else None
+    recorded_agent_id: str | None = file_agent_id
+
+    with db:
+        upsert_session(db, {"id": sid, "backend": "claude"})
+        for idx, rec in enumerate(records):
+            if rec.get("isMeta"):
+                continue
+            is_sidechain = bool(rec.get("isSidechain"))
+            raw_agent = rec.get("agentId")
+            agent_id = raw_agent if isinstance(raw_agent, str) and raw_agent else None
+            if is_sidechain and agent_id is None:
+                warnings.append(
+                    {
+                        "code": "sidechain_agent_id_missing",
+                        "session_id": sid,
+                        "path": path_str,
+                        "uuid": rec.get("uuid"),
+                    }
+                )
+            if agent_id is not None and recorded_agent_id is None:
+                recorded_agent_id = agent_id
+
+            rec_type = rec.get("type")
+            rec_uuid = rec.get("uuid") if isinstance(rec.get("uuid"), str) and rec.get("uuid") else None
+            ts = _iso_seconds(rec.get("timestamp")) or 0.0
+            msg = rec.get("message") if isinstance(rec.get("message"), dict) else {}
+
+            if rec_type == "assistant":
+                raw_mid = msg.get("id")
+                mid = raw_mid if isinstance(raw_mid, str) and raw_mid else None
+                if mid is not None and current_mid is not None and mid != current_mid:
+                    # A later distinct message.id order-closes all earlier message.id rows & tool rows in this file.
+                    db.execute(
+                        """UPDATE calls SET order_closed=1
+                           WHERE session_id=? AND file_path=? AND message_id IS NOT NULL AND message_id!=?
+                             AND order_closed=0""",
+                        (sid, path_str, mid),
+                    )
+                    db.execute(
+                        """UPDATE tool_calls SET order_closed=1
+                           WHERE session_id=? AND file_path=? AND message_id IS NOT NULL AND message_id!=?
+                             AND order_closed=0""",
+                        (sid, path_str, mid),
+                    )
+                if mid is not None:
+                    current_mid = mid
+
+                # Population (i): provider-answer counts keyed by (session_id, file_path, message.id).
+                if mid is not None:
+                    usage = msg.get("usage") if isinstance(msg.get("usage"), dict) else {}
+                    inp = usage.get("input_tokens")
+                    cread = usage.get("cache_read_input_tokens")
+                    cwrite = usage.get("cache_creation_input_tokens")
+                    out = usage.get("output_tokens")
+                    usage_known = int(any(isinstance(v, int) for v in (inp, cread, cwrite, out)))
+                    context = None
+                    if any(isinstance(v, int) for v in (inp, cread, cwrite)):
+                        context = int((inp or 0) + (cread or 0) + (cwrite or 0))
+                    stop_reason = msg.get("stop_reason")
+                    is_final = 1 if stop_reason is not None else 0
+                    effort = rec.get("effort") if isinstance(rec.get("effort"), str) and rec.get("effort") else None
+                    model = msg.get("model") if isinstance(msg.get("model"), str) and msg.get("model") else None
+                    content = msg.get("content") if isinstance(msg.get("content"), list) else []
+                    tool_uses = [b for b in content if isinstance(b, dict) and b.get("type") == "tool_use"]
+                    tool_names = [b.get("name") for b in tool_uses if isinstance(b.get("name"), str)]
+                    call_pk = f"claude:{sid}:{path_str}:{mid}"
+                    existing = db.execute(
+                        "SELECT is_final, order_closed, tool_count, tool_names FROM calls WHERE id=?",
+                        (call_pk,),
+                    ).fetchone()
+                    prev_tools = existing["tool_count"] or 0 if existing is not None else 0
+                    prev_names = json.loads(existing["tool_names"]) if (existing is not None and existing["tool_names"]) else []
+                    merged_names = prev_names + tool_names
+                    billing_account = r11_account or session_login
+                    billing_evidence = (
+                        "R11 proxy_exchanges"
+                        if r11_account
+                        else ("Room session.login" if session_login else "not recorded")
+                    )
+                    call_row = {
+                        "id": call_pk,
+                        "session_id": sid,
+                        "timestamp": ts,
+                        "provider": "anthropic",
                         "model": model,
-                        "effort": row.get("effort") or row.get("perTurnEffort"),
-                        "finish": message.get("stop_reason"),
-                        "tier": usage.get("service_tier") if valid else None,
-                        "error": self._error_code(row, message),
-                        "tools": tools, "line": line_no, "file": key,
-                        "child": child,
-                    })
-        except OSError:
-            self.diagnostics["unreadable_transcript_files"] += 1
-            return
+                        "thinking_level": effort,
+                        "input_uncached": inp if isinstance(inp, int) else None,
+                        "cache_read": cread if isinstance(cread, int) else None,
+                        "cache_write": cwrite if isinstance(cwrite, int) else None,
+                        "output": out if isinstance(out, int) else None,
+                        "reasoning": None,
+                        "context_tokens": context,
+                        "tool_count": prev_tools + len(tool_uses),
+                        "tool_names": json.dumps(merged_names) if merged_names else None,
+                        "source": "claude",
+                        "response_id": mid,
+                        "billing_account": billing_account,
+                        "billing_evidence": billing_evidence,
+                        "finish": stop_reason,
+                        "usage_known": usage_known,
+                        "file_path": path_str,
+                        "message_id": mid,
+                        "call_kind": "assistant",
+                        "is_final": 1 if (is_final or (existing is not None and existing["is_final"] == 1)) else 0,
+                        "order_closed": existing["order_closed"] if existing is not None else 0,
+                        "final_reason": "stop_reason" if is_final else None,
+                    }
+                    counts["calls_changed"] += upsert_call(db, call_row)
+                    counts["calls"] += 1
 
-        for block in pending:
-            copied = None
-            if base and launched is not None and block["at"] < launched:
-                copied = base
-                self.diagnostics["copied_response_blocks"] += 1
-            self._merge(block, copied)
-        if base and launched is not None:
-            self.diagnostics["fork_boundaries"] += 1
+                # Population (ii): record text keyed by (session_id, file_path, record_uuid) — final & order-closed as read.
+                content = msg.get("content") if isinstance(msg.get("content"), list) else []
+                text_val = _extract_text_blocks(content)
+                if text_val and rec_uuid is not None:
+                    counts["turns_changed"] += upsert_turn(
+                        db,
+                        {
+                            "id": f"claude-rec:{sid}:{path_str}:{rec_uuid}",
+                            "session_id": sid,
+                            "at": ts,
+                            "input_id": rec_uuid,
+                            "kind": "assistant_text",
+                            "kind_source": "claude_record",
+                            "absorbed": "after-turn",
+                            "source": "claude",
+                            "file_path": path_str,
+                            "message_id": mid,
+                            "record_uuid": rec_uuid,
+                            "text": text_val,
+                            "is_final": 1,
+                            "order_closed": 1,
+                            "final_reason": "record_appended",
+                        },
+                    )
 
-        self.files[key] = {
-            "size": offset, "mtime_ns": stat.st_mtime_ns, "offset": offset,
-            "lines": line_no, "boundary_line": None,
-            "boundary_base": None, "base": base,
-        }
-        self._save_file(key, self.files[key])
-        self.diagnostics["files_scanned"] += 1
-        self.diagnostics["bytes_read"] += offset - start_offset
-        self.diagnostics["lines_read"] += line_no - start_line
+                # Population (iii): tool rows keyed by (session_id, file_path, tool_use_id).
+                for b_idx, block in enumerate(content):
+                    if not isinstance(block, dict) or block.get("type") != "tool_use":
+                        continue
+                    tuid = block.get("id")
+                    if not isinstance(tuid, str) or not tuid:
+                        tuid = f"{rec_uuid or mid or idx}:{b_idx}"
+                    tool_name = str(block.get("name") or "unknown")
+                    raw_inp = block.get("input")
+                    stored_inp = capped(raw_inp)
+                    wk, wo = waits_of(tool_name, stored_inp)
+                    tc_pk = f"claude-tool:{sid}:{path_str}:{tuid}"
+                    counts["tool_calls_changed"] += upsert_tool_call(
+                        db,
+                        {
+                            "id": tc_pk,
+                            "session_id": sid,
+                            "call_id": tuid,
+                            "call_row": f"claude:{sid}:{path_str}:{mid}" if mid else None,
+                            "tool": tool_name,
+                            "input": stored_inp,
+                            "started_at": ts,
+                            "background": 1
+                            if isinstance(raw_inp, dict)
+                            and (raw_inp.get("run_in_background") or raw_inp.get("background"))
+                            else 0,
+                            "class": class_of(tool_name, stored_inp, classes.version),
+                            "class_rules": classes.version,
+                            "edited_paths": edited_paths(tool_name, raw_inp),
+                            "exit_status": "unknown",
+                            "source": "claude",
+                            "waits_on_kind": wk,
+                            "waits_on": wo,
+                            "file_path": path_str,
+                            "message_id": mid,
+                            "is_final": 0,
+                            "order_closed": 0,
+                        },
+                    )
 
-    @staticmethod
-    def _error_code(row, message):
-        if row.get("isApiErrorMessage"):
-            return "api_error"
-        if message.get("stop_reason") == "refusal":
-            return "refusal"
-        error = row.get("error")
-        return str(error)[:120] if isinstance(error, str) and error else None
+            elif rec_type == "user":
+                content = msg.get("content")
+                blocks = content if isinstance(content, list) else []
+                results = [b for b in blocks if isinstance(b, dict) and b.get("type") == "tool_result"]
+                for block in results:
+                    tuid = block.get("tool_use_id")
+                    if not isinstance(tuid, str) or not tuid:
+                        continue
+                    tc_pk = f"claude-tool:{sid}:{path_str}:{tuid}"
+                    exit_status = "error" if block.get("is_error") else "ok"
+                    cur = db.execute(
+                        """UPDATE tool_calls
+                           SET ended_at=?, exit_status=?, is_final=1, order_closed=1, final_reason='tool_result'
+                           WHERE id=?""",
+                        (ts, exit_status, tc_pk),
+                    )
+                    counts["tool_results_matched"] += cur.rowcount
 
-    def _forget_claims(self, file_key):
-        mids = {row[0] for row in self.db.execute(
-            "SELECT DISTINCT mid FROM claude_ingest_claims WHERE file=?", (file_key,))}
-        self.affected |= mids
-        self.db.execute("DELETE FROM claude_ingest_claims WHERE file=?", (file_key,))
-        for mid in mids:
-            self.claims.pop(mid, None)
+                prose = _extract_text_blocks(
+                    [b for b in blocks if not (isinstance(b, dict) and b.get("type") == "tool_result")]
+                ) if results else (content if isinstance(content, str) else _extract_text_blocks(blocks))
+                if prose and rec_uuid is not None:
+                    origin_obj = rec.get("origin") if isinstance(rec.get("origin"), dict) else {}
+                    is_notice = (
+                        origin_obj.get("kind") == "task-notification"
+                        or rec.get("turnOrigin") == "task_notification"
+                    )
+                    counts["turns_changed"] += upsert_turn(
+                        db,
+                        {
+                            "id": f"claude-rec:{sid}:{path_str}:{rec_uuid}",
+                            "session_id": sid,
+                            "at": ts,
+                            "input_id": rec_uuid,
+                            "kind": "notice" if is_notice else "user",
+                            "kind_source": "claude_record",
+                            "absorbed": "after-turn",
+                            "source": "claude",
+                            "file_path": path_str,
+                            "record_uuid": rec_uuid,
+                            "text": prose,
+                            "is_final": 1,
+                            "order_closed": 1,
+                            "final_reason": "record_appended",
+                        },
+                    )
 
-    def load_timings(self):
-        """Read the host's daily call-timing files from persisted byte offsets.
+            elif rec_type == "attachment":
+                queued = claude_records.queued_delivery(rec)
+                if queued is not None:
+                    uid = queued["source_uuid"] or rec_uuid or f"queued-{idx}"
+                    counts["turns_changed"] += upsert_turn(
+                        db,
+                        {
+                            "id": f"claude-rec:{sid}:{path_str}:{uid}",
+                            "session_id": sid,
+                            "at": ts,
+                            "input_id": queued["source_uuid"] or rec_uuid,
+                            "kind": "notice" if queued["origin"] == "task-notification" else "queued_user",
+                            "kind_source": "claude_queued_delivery",
+                            "absorbed": "mid-turn",
+                            "source": "claude",
+                            "file_path": path_str,
+                            "record_uuid": rec_uuid or uid,
+                            "text": queued["text"],
+                            "is_final": 1,
+                            "order_closed": 1,
+                            "final_reason": "record_appended",
+                        },
+                    )
 
-        The first line for a message id wins (the host writes one per live
-        call). Lines not yet applied to a call row are revisited until their
-        response is loaded, so a timing that arrives before or after its
-        transcript row lands either way.
-        """
-        if self.timings is None or not self.timings.is_dir():
-            return
-        first_day = time.strftime("%Y-%m-%d", time.gmtime(self.since - 86400))
-        for path in sorted(self.timings.glob("*.jsonl")):
-            if path.stem < first_day:
-                continue
-            key = "claude-timings:" + str(path)
-            old = state_get(self.db, key, {})
-            try:
-                stat = path.stat()
-                offset = old.get("offset", 0)
-                if old.get("inode") != stat.st_ino or offset > stat.st_size:
-                    offset = 0
-                if offset == stat.st_size:
-                    continue
-                with path.open("rb") as stream:
-                    stream.seek(offset)
-                    while stream.tell() < stat.st_size:
-                        begin = stream.tell()
-                        raw = stream.readline(stat.st_size - begin)
-                        if not raw.endswith(b"\n"):
-                            stream.seek(begin)  # the host's unfinished last line
-                            break
-                        try:
-                            line = json.loads(raw)
-                            mid = line["mid"]
-                            if not isinstance(mid, str) or not mid:
-                                raise ValueError
-                            values = [line.get(column) for column in TIMING_COLUMNS]
-                            values = [value if _number(value) else None for value in values]
-                        except (ValueError, KeyError, TypeError, UnicodeDecodeError):
-                            self.diagnostics["malformed_timing_lines"] += 1
-                            continue
-                        self.diagnostics["timing_lines"] += self.db.execute(
-                            "INSERT OR IGNORE INTO claude_ingest_timings(mid,sid,generation," +
-                            ",".join(TIMING_COLUMNS) + ") VALUES (?,?,?,?,?,?,?,?)",
-                            (mid, line.get("sid"), line.get("generation"), *values)).rowcount
-                    offset = stream.tell()
-            except OSError:
-                self.diagnostics["unreadable_timing_files"] += 1
-                continue
-            state_put(self.db, key, {"offset": offset, "inode": stat.st_ino})
-        self.timing_pending = {row[0] for row in self.db.execute(
-            "SELECT mid FROM claude_ingest_timings WHERE applied=0 AND stopped_at>=?",
-            (self.since - OLD_FILE_MARGIN,))}
+        db.execute(
+            """INSERT INTO ingest_files
+               (session_id, path, is_subagent, agent_id, dev, ino, byte_offset, last_uuid, updated_at)
+               VALUES (?,?,?,?,?,?,?,?,?)
+               ON CONFLICT(session_id, path) DO UPDATE SET
+                 is_subagent=excluded.is_subagent, agent_id=coalesce(excluded.agent_id, ingest_files.agent_id),
+                 dev=excluded.dev, ino=excluded.ino, byte_offset=excluded.byte_offset,
+                 last_uuid=excluded.last_uuid, updated_at=excluded.updated_at""",
+            (sid, path_str, 1 if is_subagent else 0, recorded_agent_id, dev, ino, new_off, new_uid, time.time()),
+        )
+    counts["records"] += len(records)
+    return counts
 
-    def _timing(self, mid):
-        row = self.db.execute("SELECT " + ",".join(TIMING_COLUMNS) +
-                              " FROM claude_ingest_timings WHERE mid=?", (mid,)).fetchone()
-        return None if row is None else _clocks(*row)
 
-    # -------------------------------------------------------------------- merge
-
-    def _merge(self, block, copied):
-        mid = block["mid"]
-        response = self.responses.get(mid)
-        if response is None:
-            response = self._load_response(mid)
-        if response is not None:
-            self.diagnostics["duplicate_response_blocks"] += 1
-        else:
-            response = self._new_response(mid, block)
-        if block["at"] < (response["at"] if response["at"] is not None else block["at"] + 1):
-            response["at"] = block["at"]
-        if response["model"] and block["model"] != response["model"]:
-            self.diagnostics["response_model_conflicts"] += 1
-        response["model"] = response["model"] or block["model"]
-        response["effort"] = response["effort"] or block["effort"]
-        if block["request"]:
-            response["request_id"] = block["request"]
-        if block["response_id"]:
-            response["response_id"] = block["response_id"]
-        if block["finish"]:
-            response["finish"] = block["finish"]
-        if block["tier"]:
-            response["service_tier"] = block["tier"]
-        if block["error"]:
-            response["error_code"] = block["error"]
-        if block["counts"] is not None:
-            if response["counts"] is None:
-                response["counts"] = dict(block["counts"])
-            else:
-                response["counts"] = {
-                    key: max(response["counts"][key], block["counts"][key])
-                    for key in FIELDS}
-            response["usage_known"] = 1
-        if block["tools"]:
-            known = set(response["tool_ids"])
-            for tool_id, name in block["tools"]:
-                if tool_id not in known:
-                    known.add(tool_id)
-                    response["tool_ids"].append(tool_id)
-                    response["tool_names"].append(name)
-        if (block["sid"], block["agent"]) != (response["first_sid"],
-                                              response["first_agent"]):
-            self.diagnostics["response_identity_conflicts"] += 1
-        claims = self.claims[mid] if mid in self.claims else self._load_claims(mid)
-        signature = (block["sid"], block["agent"], copied or "", block["file"])
-        if signature not in claims:
-            claims.append(signature)
-            self.new_claims.append((mid, *signature))
-        self.affected.add(mid)
-
-    def _flush(self):
-        for mid in self.affected:
-            response = self.responses.get(mid) or self._load_response(mid)
-            if response is None:
-                continue
-            counts = response["counts"] or {}
-            values = [
-                response["mid"], response["at"], response["first_sid"],
-                response["first_agent"], response["model"], response["effort"],
-                response["request_id"], response["response_id"],
-                response["finish"], response["service_tier"],
-                response["error_code"], counts.get("input_tokens"),
-                counts.get("cache_read_input_tokens"),
-                counts.get("cache_creation_input_tokens"),
-                counts.get("output_tokens"), int(bool(response["usage_known"])),
-                json.dumps(response["tool_ids"]),
-                json.dumps(response["tool_names"]), response["step_index"],
-                response["first_file"], response["first_line"],
-                response["emitted_at"],
-            ]
-            self.db.execute(
-                "INSERT INTO claude_ingest_responses(" + ",".join(RESPONSE_COLUMNS) +
-                ") VALUES (" + ",".join("?" for _ in RESPONSE_COLUMNS) +
-                ") ON CONFLICT(mid) DO UPDATE SET " +
-                ",".join(f"{column}=excluded.{column}"
-                         for column in RESPONSE_COLUMNS if column != "mid"),
-                values)
-        for claim in self.new_claims:
-            self.db.execute(
-                "INSERT OR IGNORE INTO claude_ingest_claims"
-                "(mid,sid,agent,copied_base,file) VALUES (?,?,?,?,?)", claim)
-        self.new_claims.clear()
-
-    # --------------------------------------------------------------------- emit
-
-    @staticmethod
-    def _owner(claims):
-        """The session that made the call: its own region wins over any copy."""
-        own = next((claim for claim in claims if not claim[2]), None)
-        if own is not None:
-            return own[0], own[1]
-        if not claims:
-            return None, ""
-        seen, origin = set(), claims[0][2]
-        while origin and origin not in seen:
-            seen.add(origin)
-            upward = next((claim[2] for claim in claims
-                           if claim[0] == origin and claim[2]), None)
-            if upward is None:
-                break
-            origin = upward
-        return origin, ""
-
-    def _emit(self):
-        self._flush()
-        mids = []
-        for mid, emitted in self.db.execute(
-                "SELECT mid,emitted_at FROM claude_ingest_responses "
-                "WHERE at>=? AND at<?", (self.since, self.until)):
-            if emitted is None or mid in self.affected or mid in self.timing_pending:
-                mids.append(mid)
-        mids.sort(key=lambda mid: ((self.responses.get(mid) or
-                                    self._load_response(mid) or {}).get("at") or 0,
-                                   mid))
-        sessions, emitted = {}, []
-        for mid in mids:
-            response = self.responses.get(mid) or self._load_response(mid)
-            if response is None or response["at"] is None:
-                continue
-            if not self.since <= response["at"] < self.until:
-                continue
-            claims = self.claims[mid] if mid in self.claims else self._load_claims(mid)
-            sid, agent = self._owner(claims)
-            if not sid:
-                continue
-            record = self.records.get(sid) or {}
-            billed = usage_generation(record, response["at"])
-            auth = auth_kind(billed)
-            if auth == "non_max":
-                self.diagnostics["excluded_non_max_calls"] += 1
-                continue
-            if auth == "unverified":
-                self.diagnostics["auth_unverified_calls"] += 1
-            session_id = f"cc-{sid}" + (f"/agent-{agent}" if agent else "")
-            call_id = "claude:" + mid
-            if self.db.execute("""
-                    SELECT 1 FROM claude_ingest_session_calls c JOIN sessions s ON s.id=c.session_id
-                    WHERE c.call_id=? AND c.at<s.folded_through LIMIT 1""", (call_id,)).fetchone():
-                # Calls rows are gone after a fold. A reset claim must still
-                # respect the response's retained old-owner retirement proof.
-                count_fold_skip(self.db, "calls")
-                continue
-            if response["step_index"] is None:
-                response["step_index"] = self.db.execute(
-                    "SELECT count(*) FROM claude_ingest_session_calls "
-                    "WHERE session_id=? AND (at<? OR (at=? AND call_id<?))",
-                    (session_id, response["at"], response["at"],
-                     call_id)).fetchone()[0]
-            self.db.execute(
-                "INSERT OR IGNORE INTO claude_ingest_session_calls"
-                "(session_id,call_id,at) VALUES (?,?,?)",
-                (session_id, call_id, response["at"]))
-            generation = billed.get("generation") or 1
-            launch = billed.get("launch") or {}
-            effort = response["effort"]
-            if effort is None:
-                effort = launch.get("effort") or billed.get("requested_effort")
-                agent_type = (self.meta_cache.get((sid, agent)) or {}).get("agentType") or ""
-                if agent and agent_type.rsplit("-", 1)[-1] in ("low", "medium", "high", "xhigh", "max"):
-                    effort = agent_type.rsplit("-", 1)[-1]
-            row = {
-                "id": call_id, "session_id": session_id,
-                "timestamp": response["at"],
-                "step_index": response["step_index"],
-                "provider": "anthropic", "model": response["model"],
-                "thinking_level": effort,
-                "tool_count": len(response["tool_ids"]),
-                "tool_names": json.dumps(response["tool_names"]),
-                "source": "claude", "response_id": response["response_id"] or mid,
-                "finish": response["finish"], "reasoning": None,
-                "usage_known": int(bool(response["usage_known"])),
-            }
-            if response["usage_known"]:
-                counts = response["counts"]
-                row["input_uncached"] = counts["input_tokens"]
-                row["cache_read"] = counts["cache_read_input_tokens"]
-                row["cache_write"] = counts["cache_creation_input_tokens"]
-                row["output"] = counts["output_tokens"]
-                row["context_tokens"] = (counts["input_tokens"] +
-                                         counts["cache_read_input_tokens"] +
-                                         counts["cache_creation_input_tokens"])
-            accounting = billed.get("account") if isinstance(billed.get("account"), dict) else {}
-            if accounting.get("label"):
-                row["billing_account"] = accounting["label"]
-                epoch = accounting.get("epoch")
-                row["billing_epoch"] = str(epoch) if epoch is not None else None
-                annual = (billed.get("auth") or {}).get("authMethod") == "oauth_token"
-                row["billing_evidence"] = (f"Recorded host account {accounting['label']} at epoch {accounting.get('epoch')}; "
-                                           f"{'current' if billed is record else 'retained'} generation {generation}; "
-                                           f"auth {auth}" + ("; annual OAuth" if annual else ""))
-            elif not self.db.execute(
-                    "SELECT 1 FROM calls WHERE id=? AND session_id=? AND billing_account IS NOT NULL",
-                    (call_id, session_id)).fetchone():
-                # Losing a generation's source later cannot erase an account already proven for this call.
-                row["billing_account"] = None
-                row["billing_epoch"] = None
-                row["billing_evidence"] = f"Host account is unrecorded for this response; auth {auth}"
-            if response["service_tier"]:
-                row["service_tier"] = response["service_tier"]
-            if response["error_code"]:
-                row["error_code"] = response["error_code"]
-            clocks = self._timing(mid)
-            if clocks is not None:
-                row.update(clocks)
-                self.db.execute("UPDATE claude_ingest_timings SET applied=1 WHERE mid=?", (mid,))
-                self.diagnostics["timed_calls"] += 1
-            self.diagnostics["changed_calls"] += upsert_call(self.db, row)
-            self.diagnostics["calls_upserted"] += 1
-            if not response["usage_known"]:
-                self.diagnostics["responses_without_valid_usage_in_window"] += 1
-            sessions[session_id] = (sid, agent)
-            latest = self.session_latest.get(session_id)
-            if latest is None or response["at"] >= latest[0]:
-                self.session_latest[session_id] = (
-                    response["at"], response["model"], response["effort"])
-            emitted.append((response["step_index"], self.until, mid))
-        self._upsert_sessions(sessions)
-        for step_index, emitted_at, mid in emitted:
-            self.db.execute(
-                "UPDATE claude_ingest_responses SET step_index=?,emitted_at=? "
-                "WHERE mid=?", (step_index, emitted_at, mid))
-
-    # ----------------------------------------------------------------- sessions
-
-    def _upsert_sessions(self, sessions):
-        if not sessions:
-            return
-        for session_id, (sid, agent) in sorted(sessions.items()):
-            record = self.records.get(sid) or {}
-            labels = record.get("labels") if isinstance(record.get("labels"), dict) else {}
-            persisted = self.db.execute(
-                "SELECT agent_type,title FROM claude_ingest_sessions "
-                "WHERE session_id=?", (session_id,)).fetchone()
-            meta = self.meta_cache.get((sid, agent)) or {}
-            agent_type = meta.get("agentType") or (persisted[0] if persisted else None)
-            if agent:
-                title = (short_title(meta.get("description") or meta.get("name")) or
-                         (persisted[1] if persisted else None))
-            else:
-                title = ((persisted[1] if persisted else None) or labels.get("title") or
-                         record.get("title") or self.titles.get(sid) or
-                         self.titles.get(session_id))
-            self._remember_session_text(session_id, sid, agent, title, agent_type)
-            bounds = self.db.execute(
-                "SELECT min(at),max(at) FROM claude_ingest_session_calls "
-                "WHERE session_id=?", (session_id,)).fetchone()
-            latest = self.session_latest.get(session_id) or (None, None, None)
-            account = record.get("account") if isinstance(record.get("account"), dict) else {}
-            program = _program_root(record.get("program") or
-                                    (f"[ap:{labels['program_core']}]"
-                                     if labels.get("program_core") else None))
-            row = {
-                "id": session_id, "backend": "claude",
-                "title": title, "seat_role": agent_type or record.get("role"),
-                "agent": record.get("agent") or ("manager" if record.get("role") == "Manager" else None),
-                "provider": "anthropic",
-                "model": latest[1] or record.get("actual_model") or record.get("requested_model"),
-                "thinking_level": latest[2] or record.get("actual_effort") or
-                record.get("requested_effort"),
-                "first_call": bounds[0] if bounds else None,
-                "last_call": bounds[1] if bounds else None,
-            }
-            if program:
-                row["program_root"] = program
-            conductor = labels.get("conductor_n") or labels.get("registry_n")
-            if conductor is not None:
-                try:
-                    row["conductor_number"] = int(conductor)
-                except (TypeError, ValueError):
-                    pass
-            parent = f"cc-{sid}" if agent else (record.get("parent") or
-                                                labels.get("parent_seat"))
-            if parent:
-                row["parent_session"] = parent
-            if record.get("socket"):
-                row["socket"] = record["socket"]
-            fork_parent = record.get("forked_from") or labels.get("seat_base")
-            if fork_parent and not agent:
-                row["fork_parent"] = fork_parent
-                first = record.get("fork_first_call")
-                first = first if isinstance(first, dict) else {}
-                row["fork_point"] = (labels.get("fork_entry") or
-                                     first.get("message_id") or
-                                     labels.get("fork_call"))
-            if account.get("label"):
-                row["billing_account"] = account["label"]
-                if account.get("epoch") is not None:
-                    row["billing_epoch"] = str(account["epoch"])
-            row["attribution"] = ("Host session record program" if program else
-                                  "Host session record without program" if record else
-                                  "No host session record")
-            category = classify(record, agent, agent_type or "")
-            evidence = ("Native subagent metadata" if agent and agent_type
-                        else "Native subagent id" if agent
-                        else "Host session record role" if record.get("role")
-                        else "No host session record")
-            row["role_evidence"] = f"{category}; {evidence}"
-            metadata = {
-                "backend": "claude", "program": record.get("program"),
-                "socket": record.get("socket"),
-                "kind": labels.get("kind") or (record.get("role")
-                                               if record.get("role") in ("helper", "base")
-                                               else None),
-                "quick": labels.get("quick"),
-                "parent_seat": record.get("parent") or labels.get("parent_seat"),
-                "conductor_sid": labels.get("conductor_id") or record.get("owning_conductor"),
-                "conductor_n": labels.get("conductor_n"),
-                "manager_session": labels.get("manager_session"),
-                "seat_role": labels.get("seat_role"),
-                "standing_role": None if agent else labels.get("standing_role"),
-                "accounting_owner": labels.get("accounting_owner"),
-                "lifetime_class": labels.get("lifetime_class"),
-                "fork_source": None if agent else labels.get("fork_source"),
-                "pre_pass": labels.get("pre_pass"),
-                "seat_base": labels.get("seat_base"),
-                "variant": record.get("requested_effort"),
-                "forked_from": record.get("forked_from"),
-                "agent_type": agent_type, "agent_id": agent or None,
-                "auth": auth_kind(record),
-                "account": {k: account[k] for k in ("label", "epoch", "identity")
-                            if account.get(k) is not None},
-                "title": labels.get("title"),
-            }
-            row["metadata"] = json.dumps(
-                {k: v for k, v in metadata.items() if v not in (None, "", {})},
-                separators=(",", ":"), sort_keys=True)
-            row = {k: v for k, v in row.items() if v is not None}
-            upsert_session(self.db, row)
-            self.diagnostics["sessions_upserted"] += 1
-
-    # --------------------------------------------------------------------- run
-
-    def run(self):
-        """Continue the last successful source interval before advancing its durable cursor."""
-        started = time.perf_counter()
-        skipped_before = fold_skip_counts(self.db)
-        if not self.projects.is_dir():
-            return {"status": "Native Claude projects root is unavailable"}
-        key = "claude:" + str(self.projects)
-        requested_since = self.since
-        previous = state_get(self.db, key, {})
-        if previous.get("since", self.since + 1) <= self.since and previous.get("until", self.until + 1) < self.until:
-            self.since = max(previous["since"], previous["until"] - 300)
-        self._load_files()
-        files = sorted(set(self.projects.glob("*/*.jsonl")) |
-                       set(self.projects.glob("*/*/subagents/*.jsonl")))
-        self.diagnostics["transcript_files"] = len(files)
-        for path in files:
-            try:
-                self.scan_file(path)
-            except Exception as error:  # one malformed file never hides the rest
-                self.diagnostics["file_failures"] += 1
-                self.diagnostics["last_file_error"] = type(error).__name__
-        try:
-            self.load_timings()
-        except Exception as error:  # the clocks are optional; never the calls
-            self.timing_pending = set()
-            self.diagnostics["timing_failure"] = type(error).__name__
-        self._emit()
-        skipped = fold_skip_counts(self.db) - skipped_before
-        if skipped:
-            self.diagnostics["skipped_folded_rows"] = skipped["calls"]
-        state_put(self.db, key, {"since": min(requested_since, previous.get("since", requested_since)),
-                                "until": max(self.until, previous.get("until", self.until))})
-        self.diagnostics["elapsed_seconds"] = round(time.perf_counter() - started, 3)
-        return dict(self.diagnostics)
+def _r11_claude_account(room, sid: str) -> str | None:
+    if room is None or not hasattr(room, "proxy_exchanges"):
+        return None
+    resp = room.proxy_exchanges(sid)
+    if not isinstance(resp, dict) or not resp.get("ok"):
+        return None
+    accounts = {
+        r["wire_account_id"]
+        for r in (resp.get("items") or resp.get("data") or [])
+        if r.get("wire_account_id")
+    }
+    return next(iter(accounts)) if len(accounts) == 1 else None
 
 
 # @beacon[
 #   id=usage-db-claude@ingest_claude,
-#   slice_labels=opc-basic,opc-stores,
+#   slice_labels=opc-basic,opc-stores,opc-usage-store,
 #   kind=ast,
-#   comment=Streams native transcripts across timer gaps, merging global response ids and fork claims. Retained old-owner call bookkeeping protects retired responses even after a claim reset; skipped replays are counted and generation-specific account and timing evidence stays intact.,
+#   comment=Ingests unsettled Claude sessions strictly via Room transcript_path plus sibling subagents/agent-*.jsonl files under per-file ingest_files read marks, maintaining three distinct native populations (calls, record text, tool rows) without folder scans or host.sqlite3.,
 # ]
-def ingest_claude(db, projects, records, since, until, timings=None):
-    """Upsert native Claude responses and sessions, continuing any intervening build gap.
+def ingest_claude(db, room) -> dict:
+    """Ingest all unsettled Claude sessions in ingest_sessions from their Room-recorded transcript_path."""
+    rows = db.execute(
+        """SELECT session_id, transcript_path FROM ingest_sessions
+           WHERE engine='claude' AND settled_at IS NULL
+           ORDER BY discovered_at, session_id"""
+    ).fetchall()
+    totals = Counter()
+    warnings: list[dict[str, Any]] = []
+    errors: list[dict[str, Any]] = []
+    unavailable: list[str] = []
 
-    ``projects`` is the native projects root, ``records`` is
-    ``oc_claude_usage.read_host`` keyed by native UUID, ``timings`` the host's
-    ``call-timings`` folder (None: no clocks), and all times are epoch
-    seconds. A prior successful cursor continues through a later requested
-    lookback; an explicitly wider historical start still backfills that window.
-    Resolved-owner calls before their session's fold mark are left alone and
-    counted; transcript claims remain available for later fork attribution.
-    Returns a diagnostics dictionary; a missing projects root returns
-    a status instead of raising. The caller owns the transaction.
-    """
-    return _ClaudeIngest(db, projects, records, since, until, timings).run()
+    for row in rows:
+        sid = row["session_id"]
+        resp = room.session(sid, live=False)
+        if not isinstance(resp, dict) or not resp.get("ok"):
+            errors.append({"session_id": sid, "error": str(resp.get("error") if isinstance(resp, dict) else resp)})
+            continue
+        data = resp["data"]
+        transcript_path = data.get("transcript_path") or row["transcript_path"]
+        if not transcript_path:
+            unavailable.append(sid)
+            continue
+        tp = Path(transcript_path)
+        session_login = data.get("login")
+        r11_account = _r11_claude_account(room, sid)
+
+        files_to_read: list[tuple[Path, bool, str | None]] = [(tp, False, None)]
+        for sub in claude_records.list_subagents(tp):
+            if sub.get("status") != "ok":
+                warnings.append(
+                    {
+                        "code": "subagent_label_not_known",
+                        "session_id": sid,
+                        "path": sub["path"],
+                        "label": "label not known",
+                        "error": sub.get("error"),
+                    }
+                )
+            files_to_read.append((Path(sub["path"]), True, sub.get("agent_file_id")))
+
+        session_ok = False
+        for file_path, is_subagent, file_agent_id in files_to_read:
+            try:
+                file_counts = _ingest_claude_file(
+                    db,
+                    sid=sid,
+                    file_path=file_path,
+                    is_subagent=is_subagent,
+                    file_agent_id=file_agent_id,
+                    session_login=session_login,
+                    r11_account=r11_account,
+                    warnings=warnings,
+                )
+                totals.update(file_counts)
+                totals["files"] += 1
+                session_ok = True
+            except claude_records.CopyUnavailableError:
+                if not is_subagent:
+                    unavailable.append(sid)
+                else:
+                    warnings.append({"code": "subagent_copy_unavailable", "session_id": sid, "path": str(file_path)})
+            except (claude_records.ClaudeRecordError, OSError) as exc:
+                errors.append({"session_id": sid, "path": str(file_path), "error": str(exc)})
+        if session_ok:
+            totals["sessions"] += 1
+
+    return {
+        "sessions": totals["sessions"],
+        "files": totals["files"],
+        "records": totals["records"],
+        "calls": totals["calls"],
+        "calls_changed": totals["calls_changed"],
+        "turns_changed": totals["turns_changed"],
+        "tool_calls_changed": totals["tool_calls_changed"],
+        "tool_results_matched": totals["tool_results_matched"],
+        "unavailable": unavailable,
+        "warnings": warnings,
+        "errors": errors,
+    }
