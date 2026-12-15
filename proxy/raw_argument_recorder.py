@@ -74,7 +74,7 @@ class RawArgumentRecorder:
             self.size += len(line)
             if fields.get("event_type", "").endswith(".done"):
                 self.output.flush()
-        except Exception:
+        except (OSError, TypeError, ValueError):
             self.on_error("raw_argument_capture_writer_error")
 
     def close(self):
@@ -82,7 +82,7 @@ class RawArgumentRecorder:
             output, self.output = self.output, None
             try:
                 output.close()
-            except Exception:
+            except OSError:
                 self.on_error("raw_argument_capture_writer_error")
 
     def request(self, base, body):
@@ -114,7 +114,7 @@ class RawArgumentRecorder:
                 return
             self.path.parent.mkdir(parents=True, exist_ok=True)
             (self.path.parent / f"request-{self.request_count:04d}.json").write_bytes(encoded)
-        except Exception:
+        except (OSError, UnicodeDecodeError, TypeError, ValueError):
             self.on_error("raw_argument_capture_request_writer_error")
 
     def sink(self, cell):

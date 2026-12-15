@@ -28,26 +28,16 @@ PKG_DIR = REPO / "packages"
 #   id=oc-pack@proxy_cache_ttl,
 #   slice_labels=opc-basic,opc-proxy-plugins,
 #   kind=ast,
-#   comment=Reads Anthropic cache_ttl ('5m'|'1h'|'off') from config/proxy_wire_contract.json's anthropic_cache_ttl, letting a valid optional proxy/features.json cache_ttl win, for cache-write pricing; the retired cache_ttl_1h switch is ignored.,
+#   comment=Reads Anthropic cache_ttl ('5m'|'1h'|'off') from tracked config/proxy_wire_contract.json's anthropic_cache_ttl without fallback or swallows.,
 # ]
 def proxy_cache_ttl() -> str:
-    """The payload proxy's prompt-cache TTL for Anthropic ('5m' | '1h' | 'off'): the wire contract's default, or a
-    valid `cache_ttl` in the optional proxy/features.json. The retired `cache_ttl_1h` switch and any unreadable file
-    are ignored. Used only to price cache writes (oc_measure). Dan returned the TTL to 5 minutes in
-    Manager-Session-064 ([ap:NN279Q])."""
-    try:
-        contract = json.loads((REPO / "config" / "proxy_wire_contract.json").read_text(encoding="utf-8"))
-        ttl_cfg = contract["anthropic_cache_ttl"]
-        default = str(ttl_cfg["default"])
-        valid = tuple(str(t) for t in ttl_cfg["valid_ttls"])
-    except Exception:  # noqa: BLE001  (a missing or unreadable contract keeps the documented 5-minute default)
-        return "5m"
-    try:
-        features = json.loads((REPO / "proxy" / "features.json").read_text(encoding="utf-8"))
-    except Exception:  # noqa: BLE001
-        return default
-    if isinstance(features, dict) and features.get("cache_ttl") in valid:
-        return features["cache_ttl"]
+    """The payload proxy's prompt-cache TTL for Anthropic ('5m' | '1h' | 'off') from tracked config/proxy_wire_contract.json."""
+    contract = json.loads((REPO / "config" / "proxy_wire_contract.json").read_text(encoding="utf-8"))
+    ttl_cfg = contract["anthropic_cache_ttl"]
+    default = str(ttl_cfg["default"])
+    valid = tuple(str(t) for t in ttl_cfg["valid_ttls"])
+    if default not in valid:
+        raise ValueError(f"config/proxy_wire_contract.json: anthropic_cache_ttl.default {default!r} not in {valid!r}")
     return default
 
 
