@@ -1254,7 +1254,9 @@ def dispatch(room, args):
     if verb == "tenures":
         return room.tenures(a["target"], index_only=indexed, **page)
     if verb == "session":
-        return room.session(a["target"], **modes)
+        if fresh:
+            raise ValueError("--fresh is not supported for session")
+        return room.session(a["target"], live=not indexed)
     if verb == "sessions":
         return room.sessions(**{k: a[k] for k in (
             "running", "program", "kind", "state", "lifetime_class", "backend", "release_stuck")},
@@ -3383,29 +3385,36 @@ def present(answer, verb):
         lines.append(f"tenure {data.get('scope') or 'standing'} · -{int(data.get('number') or 0):03d}"
                      f"{data.get('sub_ordinal') or ''} · session:{data.get('session') or 'none'}"
                      f" · {_state(data)} · as of {at}")
+    elif verb == "session" and data:
+        lines.append(
+            f"session:{data.get('id')} · {data.get('shows') or 'not known'}"
+            f" · process {data.get('process') or 'not known'}"
+            f" · turn {data.get('turn') or 'not known'} · as of {at}"
+        )
+        shown = " · ".join(part for part in (
+            f"engine {data['engine']}" if data.get("engine") is not None else "",
+            f"role {data['role']}" if data.get("role") is not None else "",
+            f"row {data['row']}" if data.get("row") is not None else "",
+            f"model {data['model']}" if data.get("model") is not None else "",
+            f"generation {data['generation']}" if data.get("generation") is not None else "",
+            f"login {data['login']}" if data.get("login") is not None else "",
+            f"close_requested_at {data['close_requested_at']}" if data.get("close_requested_at") is not None else "",
+        ) if part)
+        if shown:
+            lines.append(shown)
+        used, window = data.get("context_tokens"), data.get("context_window")
+        if (
+            isinstance(used, int)
+            and not isinstance(used, bool)
+            and isinstance(window, int)
+            and not isinstance(window, bool)
+        ):
+            lines.append(f"context {used}/{window}")
     elif data and verb not in ("socket", "turns", "changes", "bookkeeping", "pause", "unpause", "leg",
                                "program-meta", "record"):
         identity = data.get("canonical") or data.get("address") or (
             f"session:{data.get('id') or data.get('session')}" if data.get("id") or data.get("session") else verb)
         lines.append(f"{identity} · {_state(data)} · {data.get('phase') or 'unknown'} · as of {at}")
-    if verb == "session" and data:   # P3b: the card's projected facts, compact and additive beside the summary line
-        shown = " · ".join(part for part in (
-            f"generation {data['generation']}" if data.get("generation") is not None else "",
-            f"account {data['account'].get('label')}" if isinstance(data.get("account"), dict)
-            and data["account"].get("label") else "",
-            f"manager {data['manager_session']}" if data.get("manager_session") else "",
-            f"model {data['display'].get('actual_model')}" if isinstance(data.get("display"), dict)
-            and data["display"].get("actual_model") else "") if part)
-        if shown:
-            lines.append(shown)
-        ctx = data.get("context")
-        if isinstance(ctx, dict):
-            used, window = ctx.get("occupancy_tokens"), ctx.get("window_tokens")
-            tokens = f" · {used}/{window}" if isinstance(used, int) and isinstance(window, int) else ""
-            lines.append(f"context {ctx.get('state') or 'unknown'}{tokens}")
-        drift = data.get("prompt_drift")
-        if drift:
-            lines.append(f"prompt drift: {', '.join(str(mark) for mark in drift)}")
     if verb == "program" and data:
         if data.get("conductor_history_dock"):
             lines.append(f"history dock {data['conductor_history_dock']}")
@@ -3570,6 +3579,22 @@ def main(argv=None):
             answer = _i15_error("stale_build", str(error))
         except (OSError, sqlite3.Error, StoreError) as error:
             answer = _i15_error("unknown_coverage", str(error))
+        finally:
+            if room is not None:
+                room.store.close()
+        print(json.dumps(answer, ensure_ascii=False) if as_json else present(answer, verb))
+        return exit_code(answer, verb)
+    if verb == "session":
+        try:
+            db_path = getattr(args, "db", None)
+            room = Room.open(db_path) if db_path else Room.open()
+            answer = dispatch(room, args)
+        except ValueError as error:
+            answer = _failure("invalid_argument", str(error))
+        except StaleBuildError as error:
+            answer = _failure("stale_build", str(error), coverage={"store": "stale_build"})
+        except (OSError, RuntimeError, sqlite3.Error, StoreError) as error:
+            answer = _failure("unknown_coverage", str(error))
         finally:
             if room is not None:
                 room.store.close()

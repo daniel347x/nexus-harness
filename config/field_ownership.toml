@@ -33,6 +33,12 @@ factory = "engine.login.fillers:build_fillers"
 interfaces = ["X1", "X3", "X4", "X13", "X15"]
 store_modules = []
 
+[[extension_fillers]]
+piece = "F4"
+factory = "engine.app.fillers:build_f4_fillers"
+interfaces = ["X14"]
+store_modules = []
+
 [[message_key_families]]
 piece = "F5"
 prefixes = ["deadline:", "base-gone:"]
@@ -93,7 +99,7 @@ acts = ["own_failure", "scheduled_start", "close"]
 id = "job:oc-mem-claims"
 kind = "job"
 unit = "oc-mem-claims.service"
-acts = ["own_failure", "scheduled_start", "close"]
+acts = ["own_failure", "notice", "scheduled_start", "close"]
 
 # Optimizer declarations and ownership: F4 LOCK [ap:Q3ACVR], §3.14.5 and §3.14.9.
 [[non_session_actors]]
@@ -156,6 +162,12 @@ id = "job:oc-session-recover"
 kind = "job"
 unit = "oc-session-recover.service"
 acts = ["own_failure", "notice", "session_recover"]
+
+[[non_session_actors]]
+id = "job:oc-mem-ingest"
+kind = "job"
+unit = "oc-mem-ingest.service"
+acts = ["own_failure"]
 
 [[units]]
 unit = "oc-optimizer.service"
@@ -1145,6 +1157,42 @@ table = "messages"
 column = "body_dropped_at"
 owner_script = "Mail.drop_body (called by job:oc-engine-retention)"
 moment = "in Mail.drop_body BEGIN IMMEDIATE CAS when setting body null on eligible passed/returned row"
+
+[[fields]]
+block = "engine.state.messages"
+field = "door"
+plane = "managed"
+table = "messages"
+column = "door"
+owner_script = "engine.app.fillers.x14_record_door_and_provenance"
+moment = "on X14 phase='record' inside Mail.send: verified App door ('cloudflare_access:*', 'paired:*', or 'loopback') for non-carry app: sends; NULL for non-app senders and carry rows"
+
+[[fields]]
+block = "engine.state.messages"
+field = "original_text"
+plane = "managed"
+table = "messages"
+column = "original_text"
+owner_script = "engine.app.fillers.x14_record_door_and_provenance"
+moment = "on X14 phase='record' inside Mail.send: Dan's original dictation/text exclusively for verified Dan-door non-notice app: sends; NULL otherwise"
+
+[[fields]]
+block = "engine.state.messages"
+field = "reply_segments_json"
+plane = "managed"
+table = "messages"
+column = "reply_segments_json"
+owner_script = "engine.app.fillers.x14_record_door_and_provenance"
+moment = "on X14 phase='record' inside Mail.send: validated JSON array of quote/dan segments exclusively for verified Dan-door non-notice app: sends; NULL otherwise"
+
+[[fields]]
+block = "engine.state.messages"
+field = "author_kind"
+plane = "managed"
+table = "messages"
+column = "author_kind"
+owner_script = "engine.app.fillers.x14_record_door_and_provenance"
+moment = "on X14 phase='record' inside Mail.send: derived strictly from attested (sender, kind, door) ('dan_app', 'app_notice', 'agent', 'job', 'author_not_recorded'); NULL on carry rows"
 
 # --- cutover (2 rows; structural key cutover.id excluded) ---
 
@@ -2832,3 +2880,122 @@ table = "login_watch_health"
 column = "detail"
 owner_script = "oc_login_watch.run_once"
 moment = "optional error or summary detail for this per-login watch check"
+
+# --- F4 app_pairings (13 rows; Store module 'app', Design §3.14.2) ---
+
+[[fields]]
+block = "engine.app.app_pairings"
+field = "id"
+plane = "managed"
+table = "app_pairings"
+column = "id"
+owner_script = "engine.app.pairings.request_pairing"
+moment = "random pairing identifier generated inside Store.write('app') at pairing request"
+
+[[fields]]
+block = "engine.app.app_pairings"
+field = "device_label"
+plane = "managed"
+table = "app_pairings"
+column = "device_label"
+owner_script = "engine.app.pairings.request_pairing"
+moment = "non-empty trimmed device label recorded inside Store.write('app') at pairing request"
+
+[[fields]]
+block = "engine.app.app_pairings"
+field = "state"
+plane = "managed"
+table = "app_pairings"
+column = "state"
+owner_script = "engine.app.pairings.request_pairing; engine.app.pairings.approve_pairing; engine.app.pairings.finish_pairing; engine.app.pairings.revoke_pairing"
+moment = "pairing lifecycle state ('requested', 'approved', 'issued', 'revoked') updated via CAS inside Store.write('app')"
+
+[[fields]]
+block = "engine.app.app_pairings"
+field = "code_sha256"
+plane = "managed"
+table = "app_pairings"
+column = "code_sha256"
+owner_script = "engine.app.pairings.request_pairing"
+moment = "lowercase 64-hex SHA-256 digest of the one-time pairing code written at request; never returned by Room"
+
+[[fields]]
+block = "engine.app.app_pairings"
+field = "credential_id"
+plane = "managed"
+table = "app_pairings"
+column = "credential_id"
+owner_script = "engine.app.pairings.finish_pairing"
+moment = "minted credential identifier recorded inside Store.write('app') on approved -> issued CAS"
+
+[[fields]]
+block = "engine.app.app_pairings"
+field = "credential_sha256"
+plane = "managed"
+table = "app_pairings"
+column = "credential_sha256"
+owner_script = "engine.app.pairings.finish_pairing"
+moment = "lowercase 64-hex SHA-256 digest of the 256-bit device credential secret written on approved -> issued CAS; returned solely by Room.app_pairing_by_credential"
+
+[[fields]]
+block = "engine.app.app_pairings"
+field = "requested_at"
+plane = "managed"
+table = "app_pairings"
+column = "requested_at"
+owner_script = "engine.app.pairings.request_pairing"
+moment = "epoch timestamp recorded inside Store.write('app') at pairing request"
+
+[[fields]]
+block = "engine.app.app_pairings"
+field = "requested_door"
+plane = "managed"
+table = "app_pairings"
+column = "requested_door"
+owner_script = "engine.app.pairings.request_pairing"
+moment = "declared App door ('cloudflare_access:*', 'paired:*', or 'loopback') verified at pairing request"
+
+[[fields]]
+block = "engine.app.app_pairings"
+field = "approved_at"
+plane = "managed"
+table = "app_pairings"
+column = "approved_at"
+owner_script = "engine.app.pairings.approve_pairing"
+moment = "epoch timestamp recorded inside Store.write('app') on Cloudflare-authenticated approval"
+
+[[fields]]
+block = "engine.app.app_pairings"
+field = "approved_by"
+plane = "managed"
+table = "app_pairings"
+column = "approved_by"
+owner_script = "engine.app.pairings.approve_pairing"
+moment = "verified Cloudflare Access door 1 ('cloudflare_access:<email>') recorded on requested -> approved CAS"
+
+[[fields]]
+block = "engine.app.app_pairings"
+field = "issued_at"
+plane = "managed"
+table = "app_pairings"
+column = "issued_at"
+owner_script = "engine.app.pairings.finish_pairing"
+moment = "epoch timestamp recorded inside Store.write('app') on approved -> issued CAS"
+
+[[fields]]
+block = "engine.app.app_pairings"
+field = "revoked_at"
+plane = "managed"
+table = "app_pairings"
+column = "revoked_at"
+owner_script = "engine.app.pairings.revoke_pairing"
+moment = "epoch timestamp recorded inside Store.write('app') on Dan-door revocation"
+
+[[fields]]
+block = "engine.app.app_pairings"
+field = "revoked_by"
+plane = "managed"
+table = "app_pairings"
+column = "revoked_by"
+owner_script = "engine.app.pairings.revoke_pairing"
+moment = "verified Dan door 1 or 2 ('cloudflare_access:*' or 'paired:*') recorded on revocation"

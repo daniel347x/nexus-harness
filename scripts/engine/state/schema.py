@@ -8,8 +8,11 @@ defaults, `context_target` CHECK `(>0 AND <=1)`) and 2 partial indexes (`session
 nullable core `sessions` columns (`cwd`, `effort`; zero SQL defaults, zero indexes). Step 4 (C3 · F4 LOCK
 `[ap:Q3ACVR]` §3.14.6 + Unit 5 B7 `[ap:Q1O3A5]`) adds nullable `programs.export_opt_out` (CHECK NULL/0/1,
 zero SQL default, zero index) and partial index `idx_sessions_program_close_requested` on
-`sessions(program) WHERE close_requested_at IS NOT NULL`, for 105 managed fact columns total. Zero SQL
-defaults, zero foreign keys, zero triggers, and zero `records` table (Dan `[ap:ERM79I]`).
+`sessions(program) WHERE close_requested_at IS NOT NULL`. Step 5 (F4 LOCK `[ap:Q3ACVR]` §3.14.4 & §3.14.6)
+adds 4 nullable F4 `messages` columns (`door`, `original_text`, `reply_segments_json`, `author_kind`, zero SQL
+defaults) and 2 partial `sessions` indexes (`idx_sessions_open_started_at`, `idx_sessions_close_requested_at`),
+for 109 managed fact columns total. Zero SQL defaults, zero foreign keys, zero triggers, and zero `records`
+table (Dan `[ap:ERM79I]`).
 """
 from __future__ import annotations
 
@@ -21,7 +24,7 @@ SCHEMA_NAME: str = "state"
 #   id=engine.state.schema@STATE_SCHEMA,
 #   slice_labels=opc-data-map,opc-stores,
 #   kind=ast,
-#   comment=4-step state DDL (programs 22 incl. F4 export_opt_out, sessions 50 = 43 core incl. D-3 cwd/effort + 7 locked nullable F1/F3 cols incl. CH-F1-1 context_target CHECK, messages 31, cutover 2+1; 105 managed fact cols + structural cutover.id; 4 PKs + 12 sessions incl. idx_sessions_program_close_requested + 9 messages indexes; zero defaults, no records table).,
+#   comment=5-step state DDL (programs 22 incl. F4 export_opt_out, sessions 50 = 43 core incl. D-3 cwd/effort + 7 locked nullable F1/F3 cols incl. CH-F1-1 context_target CHECK, messages 35 = 31 core + 4 F4 door/provenance cols, cutover 2+1; 109 managed fact cols + structural cutover.id; 4 PKs + 14 sessions incl. idx_sessions_program_close_requested/open_started_at/close_requested_at + 9 messages indexes; zero defaults, no records table).,
 # ]
 STATE_SCHEMA: tuple[tuple[str, ...], ...] = (
     (
@@ -196,6 +199,15 @@ STATE_SCHEMA: tuple[tuple[str, ...], ...] = (
         "ALTER TABLE programs ADD COLUMN export_opt_out INTEGER CHECK (export_opt_out IS NULL OR export_opt_out IN (0, 1))",
         "CREATE INDEX IF NOT EXISTS idx_sessions_program_close_requested ON sessions(program) WHERE close_requested_at IS NOT NULL",
     ),
+    # Step 5 (F4 LOCK [ap:Q3ACVR] §3.14.4 & §3.14.6): 4 nullable F4 messages cols (zero defaults) + 2 additive sessions partial indexes.
+    (
+        "ALTER TABLE messages ADD COLUMN door TEXT CHECK (door IS NULL OR substr(door, 1, 18) = 'cloudflare_access:' OR substr(door, 1, 7) = 'paired:' OR door = 'loopback')",
+        "ALTER TABLE messages ADD COLUMN original_text TEXT",
+        "ALTER TABLE messages ADD COLUMN reply_segments_json TEXT",
+        "ALTER TABLE messages ADD COLUMN author_kind TEXT CHECK (author_kind IS NULL OR author_kind IN ('dan_app', 'app_notice', 'agent', 'job', 'author_not_recorded'))",
+        "CREATE INDEX IF NOT EXISTS idx_sessions_open_started_at ON sessions(started_at) WHERE close_requested_at IS NULL",
+        "CREATE INDEX IF NOT EXISTS idx_sessions_close_requested_at ON sessions(close_requested_at, started_at) WHERE close_requested_at IS NOT NULL",
+    ),
 )
 
 
@@ -203,7 +215,7 @@ STATE_SCHEMA: tuple[tuple[str, ...], ...] = (
 #   id=engine.state.schema@ensure,
 #   slice_labels=opc-data-map,opc-stores,
 #   kind=ast,
-#   comment=Applies 4-step STATE_SCHEMA through Store.schema('state', ...) raising writer and reader floors to len(STATE_SCHEMA) (4) atomically inside one state transaction.,
+#   comment=Applies 5-step STATE_SCHEMA through Store.schema('state', ...) raising writer and reader floors to len(STATE_SCHEMA) (5) atomically inside one state transaction.,
 # ]
 def ensure(store: Store) -> int:
     """Install the core `state` schema and raise its writer/reader floors to `len(STATE_SCHEMA)`."""

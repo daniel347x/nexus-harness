@@ -64,9 +64,9 @@ def test_three_tables_and_their_indexes():
     store = Store.memory()
     try:
         assert SCHEMA_NAME == "state"
-        assert len(STATE_SCHEMA) == 4
-        assert ensure(store) == 4
-        assert ensure(store) == 4  # idempotent
+        assert len(STATE_SCHEMA) == 5
+        assert ensure(store) == 5
+        assert ensure(store) == 5  # idempotent
 
         schema_row = store.read(
             "SELECT name, version, updated_at, min_writer_version, min_reader_version "
@@ -78,7 +78,7 @@ def test_three_tables_and_their_indexes():
             schema_row[0]["version"],
             schema_row[0]["min_writer_version"],
             schema_row[0]["min_reader_version"],
-        ) == ("state", 4, 4, 4)
+        ) == ("state", 5, 5, 5)
         assert schema_row[0]["updated_at"] > 0
 
         created_tables = set(store.tables()) - {"engine_schema"}
@@ -116,11 +116,12 @@ def test_three_tables_and_their_indexes():
                 "claim_boot", "claims", "rang_on", "marked_at", "passed_at",
                 "passed_seq", "replied_at", "reply_error", "refused_at", "refused_why",
                 "returned_why", "body_dropped_at",
+                "door", "original_text", "reply_segments_json", "author_kind",
             ],
             "cutover": ["id", "boot_id", "recorded_at"],
         }
         assert (len(expected_columns["programs"]), len(expected_columns["sessions"]),
-                len(expected_columns["messages"]), len(expected_columns["cutover"])) == (22, 50, 31, 3)
+                len(expected_columns["messages"]), len(expected_columns["cutover"])) == (22, 50, 35, 3)
 
         for table, want_cols in expected_columns.items():
             info = store.read(f"PRAGMA table_info({table})")
@@ -159,7 +160,8 @@ def test_three_tables_and_their_indexes():
         ):
             assert forbidden_col not in expected_columns["sessions"]
         assert "sealed_door" not in expected_columns["programs"]
-        assert "door" not in expected_columns["messages"]
+        for f4_col in ("door", "original_text", "reply_segments_json", "author_kind"):
+            assert f4_col in expected_columns["messages"]
 
         # Exact named indexes on messages (9, zero sqlite_autoindex_*) and sessions (9).
         msg_idx_rows = store.read("PRAGMA index_list(messages)")
@@ -195,7 +197,7 @@ def test_three_tables_and_their_indexes():
             )
             for r in sess_idx_rows
         }
-        assert len(sess_indexes) == 12
+        assert len(sess_indexes) == 14
         assert sess_indexes == {
             "idx_sessions_seat_held": (1, 1, ["seat"]),
             "idx_sessions_seat_seat_number": (0, 1, ["seat", "seat_number"]),
@@ -209,6 +211,8 @@ def test_three_tables_and_their_indexes():
             "sessions_open_login_idx": (0, 1, ["login"]),
             "sessions_open_pool_idx": (0, 1, ["engine", "pool"]),
             "idx_sessions_program_close_requested": (0, 1, ["program"]),
+            "idx_sessions_open_started_at": (0, 1, ["started_at"]),
+            "idx_sessions_close_requested_at": (0, 1, ["close_requested_at", "started_at"]),
         }
         assert [r for r in store.read("PRAGMA index_list(programs)") if r["origin"] == "c"] == []
         assert store.read("PRAGMA index_list(cutover)") == []
@@ -466,7 +470,7 @@ def test_old_build_refused_by_floors(tmp_path: Path, monkeypatch: pytest.MonkeyP
     try:
         raw = sqlite3.connect(path_a)
         raw.execute(
-            "UPDATE engine_schema SET version=5, min_writer_version=5, min_reader_version=5 WHERE name='state'"
+            "UPDATE engine_schema SET version=6, min_writer_version=6, min_reader_version=6 WHERE name='state'"
         )
         raw.commit()
         raw.close()
@@ -474,7 +478,7 @@ def test_old_build_refused_by_floors(tmp_path: Path, monkeypatch: pytest.MonkeyP
         with pytest.raises(StaleBuildError) as open_exc:
             Store.open(path_a)
         assert open_exc.value.schema_name == "state"
-        assert open_exc.value.disk_floor == 5 and open_exc.value.code_version == 4
+        assert open_exc.value.disk_floor == 6 and open_exc.value.code_version == 5
 
         with pytest.raises(StaleBuildError) as reader_exc:
             Store.reader(path_a, raise_on_stale=True)

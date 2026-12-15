@@ -173,7 +173,7 @@ class Mail:
     #   id=msg@Mail.send,
     #   slice_labels=opc-mail,opc-engine,
     #   kind=ast,
-    #   comment=Validate closed SENDABLE_KINDS, locked §5.5 wakes, delivery, record handle, §5.4 recipient, root-only supersedes, and session-sender answer address, then delegate once to engine.state.messages.send_message under I-3 attestation with zero raw sender override.,
+    #   comment=Validate closed SENDABLE_KINDS, locked §5.5 wakes, delivery, record handle, §5.4 recipient, root-only supersedes, and session-sender answer address, then delegate once to engine.state.messages.send_message under I-3 attestation (forwarding CH-F4-1 provenance) with zero raw sender override.,
     # ]
     def send(
         self,
@@ -188,6 +188,9 @@ class Mail:
         supersedes: int | None = None,
         wake: str | None = None,
         door: str | None = None,
+        original_text: str | None = None,
+        reply_segments_json: str | None = None,
+        author_kind: str | None = None,
         act: str | None = None,
         env: Mapping[str, Any] | None = None,
         attested_actor: bool = False,
@@ -270,6 +273,9 @@ class Mail:
                 supersedes=supersedes,
                 wake=norm_wake,
                 door=door,
+                original_text=original_text,
+                reply_segments_json=reply_segments_json,
+                author_kind=author_kind,
                 act=act,
                 env=env,
                 attested_actor=attested_actor,
