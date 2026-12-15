@@ -1,0 +1,23 @@
+[Unit]
+Description=Crashed-session continuation pass (opencode-companion oc.sh session_recover run)
+Documentation=file:@REPO@/docs/REFERENCE.md
+After=local-fs.target
+
+[Service]
+# Act 8 crashed-session continuation job (CH-R / D-3 / Desk D-711):
+# runs as kernel-attested job:oc-session-recover; sends narrow 3-field recovery resumes to the host
+# so CH-R SO_PEERPIDFD (77) attestation, core next_generation, and F5 X20 decide in core.
+Type=oneshot
+User=@USER@
+Group=@USER@
+Environment=HOME=@HOME@
+Environment=PATH=@PATH@
+Environment=PYTHONDONTWRITEBYTECODE=1
+ExecStart=/bin/bash "@OC_SH@" session_recover run
+ExecStopPost=/bin/bash "@OC_SH@" engine stopped
+# Hung-run limit: new at C7, 0 healthy systemd runs: 3600 s floor per Desk D-504; measured 2026-12-15.
+# Approval: Dan [ap:ERSQ0A]; Manager-Session-417 M-6065/M-6069; Desk D-460/D-481/D-504.
+TimeoutStartSec=3600
+TimeoutStopSec=3600
+Nice=10
+ProtectSystem=full
