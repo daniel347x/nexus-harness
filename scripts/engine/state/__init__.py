@@ -95,7 +95,7 @@ class BoundFillerContext:
 #   id=engine.state@CoreExtensions,
 #   slice_labels=opc-data-map,opc-program-core,opc-seat-lifecycle,
 #   kind=ast,
-#   comment=Immutable single-registry container built solely by engine.identity.load_extension_fillers() holding validated X1-X15 bound hooks, per-(piece, iface) store_modules, and BoundFillerContext instances.,
+#   comment=Immutable single-registry container built solely by engine.identity.load_extension_fillers() holding validated X1-X10 and X12-X15 bound hooks (X11 is core; no X16/X17), per-(piece, iface) store_modules in {alloc, desk}, and BoundFillerContext instances.,
 # ]
 class CoreExtensions:
     """Immutable bound extension-filler registry constructed solely by load_extension_fillers()."""

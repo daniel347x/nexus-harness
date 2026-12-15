@@ -147,7 +147,7 @@ def _compact_json(data, *, include_all=False):
 #   id=oc-starred@run,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=The agent twin of Cards: pane first or active local stars in timestamp/key order with cards/seals, boom liveness and Program Core's pause through the one group rule; default text collapses Finished and forgettable to one cap_list line (--all expands); --json drops App-internal seals/reports/card_cores extras and finished card bodies unless --all, keeping full cleared Undo entries. Keep/unkeep/Clear use SessionPins directly.,
+#   comment=CLI twin of Cards: pane first or active local stars in timestamp/key order with cards, seals, boom liveness, and pause state; default text collapses Finished and forgettable to one cap_list line (--all expands); --json keeps full cleared Undo entries. CLI --keep/--unkeep call SessionPins.mark per core and --clear calls SessionPins.remove_many.,
 # ]
 async def run(args):
     pins = SessionPins()

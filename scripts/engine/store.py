@@ -51,7 +51,7 @@ _EXACT_MODULE_TABLES: dict[str, frozenset[str]] = {
 #   id=engine-store@SCHEMA_CODE_VERSIONS,
 #   slice_labels=opc-engine,opc-data-map,
 #   kind=ast,
-#   comment=One static literal code-version table mapping every admitted engine_schema name to (version, 'kept' | 'retired') with "state": (1, "kept") listed (12 kept + 21 retired), no lazy import and no default 0; preserves StoreError (unlisted name) vs StaleBuildError (floor exceeded) at Store.open, inside Store.write's outermost BEGIN IMMEDIATE, and in Store.check_reader_floors.,
+#   comment=One static literal code-version table mapping every admitted engine_schema name to (version, 'kept' | 'retired') with 12 kept (including state:1 and prog.records:3; no archive schema) + 21 retired, no lazy import and no default 0; enforces StoreError (unlisted name) vs StaleBuildError (floor exceeded) at Store.open, inside Store.write's outermost BEGIN IMMEDIATE, and in Store.check_reader_floors.,
 # ]
 SCHEMA_CODE_VERSIONS: dict[str, tuple[int, str]] = {
     # Kept schemas at P2 (12 literal entries; state present, login arrives later)
@@ -398,7 +398,7 @@ def _is_unadmitted_git_checkout() -> bool:
 #   id=engine@Store,
 #   slice_labels=opc-engine,opc-data-map,opc-stores,
 #   kind=ast,
-#   comment=One SQLite store (I-1 + F1) across MODULES (engine, state, seats, desk, alloc, mark, prog, relay, warm) with exact-table authorization for state ({programs, sessions, messages, cutover})/warm/seats and prefix authorization for the rest, single-module or static pair writes (desk+state, alloc+state), F1 live-store refusals before any mkdir/connect/schema, static literal SCHEMA_CODE_VERSIONS admitting "state" as "kept" (12 kept + 21 retired; unknown schema name raises StoreError unconditionally), breaking ENGINE_SCHEMA step 10 (floors 10/10, drops cut engine tables, reads no restore marker), and B2 transaction-interior writer floor checks inside outermost BEGIN IMMEDIATE.,
+#   comment=One SQLite store across MODULES (engine, state, seats, desk, alloc, mark, prog, relay, warm) with exact-table authorization for state ({programs, sessions, messages, cutover}), warm, and seats and prefix authorization for the rest, single-module or static pair writes (desk+state, alloc+state), live-store open refusals before mkdir/connect/schema, static literal SCHEMA_CODE_VERSIONS (12 kept incl. state:1 and prog.records:3 + 21 retired), ENGINE_SCHEMA step 10 (floors 10/10, drops cut engine tables, no engine_events or restore-marker reads), all-row checks in Store.__init__ and check_reader_floors, and engine-plus-wanted writer-floor checks inside outermost BEGIN IMMEDIATE.,
 # ]
 class Store:
     """One engine store: one SQLite connection enforcing I-1's module/pair authority, static literal schema floors,
@@ -571,7 +571,7 @@ class Store:
     #   id=engine-store@Store.schema,
     #   slice_labels=opc-engine,opc-data-map,
     #   kind=ast,
-    #   comment=Apply kept schema steps under the module's ownership rule: requires name to be a 'kept' entry in static SCHEMA_CODE_VERSIONS (unlisted or retired raises StoreError), enforces writer/reader floors, preserves the WO-2 no-op fast path, and raises breaking floors atomically inside the schema transaction.,
+    #   comment=Apply kept schema steps under the module's ownership rule: requires name to be a 'kept' entry in static SCHEMA_CODE_VERSIONS (unlisted or retired raises StoreError), enforces writer and reader floors, preserves the already-current no-op fast path, and raises breaking floors atomically inside the schema transaction.,
     # ]
     def schema(
         self,
@@ -778,7 +778,7 @@ class Store:
     #   id=engine-store@Store.write,
     #   slice_labels=opc-engine,opc-data-map,
     #   kind=ast,
-    #   comment=One writer transaction (BEGIN IMMEDIATE) accepting only one module in MODULES or an exact 2-tuple in ALLOWED_MODULE_PAIRS, validating arguments before BEGIN and checking every engine_schema row against static SCHEMA_CODE_VERSIONS plus engine/wanted writer floors INSIDE the outermost BEGIN IMMEDIATE (B2), rolling back on refusal with zero bytes written.,
+    #   comment=One writer transaction (BEGIN IMMEDIATE) accepting only one module in MODULES or an exact 2-tuple in ALLOWED_MODULE_PAIRS, validating arguments before BEGIN and running _enforce_writer_floors inside the outermost BEGIN IMMEDIATE: every engine_schema row must be listed in SCHEMA_CODE_VERSIONS (StoreError), while positive min_writer_version is checked only for 'engine' and the wanted module(s) (StaleBuildError), rolling back on refusal with zero bytes written.,
     # ]
     @contextmanager
     def write(self, module: str | tuple[str, str]) -> Iterator["Tx"]:

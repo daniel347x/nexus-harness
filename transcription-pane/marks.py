@@ -700,7 +700,7 @@ class PinsKind(LegacyKind):
 #   id=opc-marks@StarsKind,
 #   slice_labels=opc-pane,opc-marks,opc-history,
 #   kind=ast,
-#   comment=★ on programs and sessions as the stars kind, publishing program/session descriptor prefixes over the engine store's mark_marks(kind='star'|'keep') that oc.sh starred, star_new_program, oc_seal --clear-star and trimming's R4 also write. Reads and the revision answer from the AppRoomHub's frozen RAM projection of the stars document (zero SessionPins read); writes keep the store's own promised batch. {} stars (a program's retained entry back whole), {mark: 'keep' | null} sets or clears Keep on an active star only (Keep never invents a star), null unstars (a program's entry retained, a session's deleted); the server's own fields in a value (pinned_at, …) are ignored.,
+#   comment=Program and session stars kind over mark_marks(kind='star'|'keep') behind POST /api/marks/stars: reads and revision answer from AppRoomHub's frozen RAM projection (zero SessionPins read); writes delegate through inherited PinsKind to SessionPins.apply_batch (one outer MarkStore.batch transaction). Empty object stars (restoring a retained program entry including retained_keep), {mark: 'keep' | null} sets or clears Keep on an active star only, and null unstars (retaining programs, deleting sessions).,
 # ]
 class StarsKind(PinsKind):
     """Program/session stars with pure class descriptors, Keep and retained-on-unstar program lineage."""

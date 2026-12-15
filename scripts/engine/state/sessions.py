@@ -151,7 +151,7 @@ def _read_effective_exclusions_for_session(tx: Any, row: Mapping[str, Any]) -> l
 #   id=engine.state.sessions@check_caller,
 #   slice_labels=opc-data-map,opc-program-core,opc-seat-lifecycle,
 #   kind=ast,
-#   comment=In-transaction I-3 caller check (Design §3.1): resolves session_identity when omitted, checks explicit session_id against env when provided, enforces open row plus Claude/Neon generation and SHA256 binding verification.,
+#   comment=In-transaction caller attestation: resolves session_identity when omitted, checks explicit session_id against env when provided, enforces an open sessions row plus Claude and Neon generation and SHA256 binding verification.,
 # ]
 def check_caller(
     tx: Any,
@@ -215,7 +215,7 @@ def check_caller(
 #   id=engine.state.sessions@holds,
 #   slice_labels=opc-data-map,opc-program-core,opc-seat-lifecycle,
 #   kind=ast,
-#   comment=Indexed in-transaction seat-hold predicate (Design §3.5, invariant 8) over UNIQUE idx_sessions_seat_held.,
+#   comment=Indexed in-transaction seat-hold predicate over UNIQUE idx_sessions_seat_held (holds_seat = 1).,
 # ]
 def holds(tx: Any, session_id: str, seat: str) -> bool:
     """Return True iff `session_id` currently holds `seat` (`holds_seat = 1`) in `tx`."""
@@ -230,7 +230,7 @@ def holds(tx: Any, session_id: str, seat: str) -> bool:
 #   id=engine.state.sessions@owes_work,
 #   slice_labels=opc-data-map,opc-program-core,opc-seat-lifecycle,
 #   kind=ast,
-#   comment=Single-source two-probe bounded owes_work implementation shared with Room.session_owes_work (T2BC-1, Design §5.5): probes passing UNIQUE index and idx_messages_owes_work partial index excluding job:oc-base-warm while keeping null-sender carries.,
+#   comment=Single-source two-probe bounded owes_work predicate shared with Room.session_owes_work: probes the passing UNIQUE index and idx_messages_owes_work partial index excluding job:oc-base-warm while keeping null-sender carries.,
 # ]
 def owes_work(tx: Any, session_id: str) -> bool:
     """Return True iff `session_id` has a non-warm `passing` or uncovered `passed` message."""
@@ -345,7 +345,7 @@ def _check_catalog_ladder(
 #   id=engine.state.sessions@x11_admit_request,
 #   slice_labels=opc-data-map,opc-program-core,opc-seat-lifecycle,
 #   kind=ast,
-#   comment=Core X11 request admission proof (Design §12 X11, §11.3): exact catalog lookup for requested_model or every rung of requested_ladder; fails closed on missing catalog/model/rule/ladder with zero substring fallback.,
+#   comment=Core X11 request admission proof against program family exclusions: exact catalog lookup for requested_model or every rung of requested_ladder; fails closed on missing catalog, model, rule, or ladder with zero substring fallback.,
 # ]
 def x11_admit_request(
     exclusions: Sequence[str] | None,
@@ -524,7 +524,7 @@ def x11_prove_protected_seating(
 #   id=engine.state.sessions@pre_effect_start,
 #   slice_labels=opc-data-map,opc-program-core,opc-seat-lifecycle,
 #   kind=ast,
-#   comment=OpenCode pre-effect transaction before native load/fork (Design §12.3 rule 8): enforces Rule 7 F1 on manager_fork and runs bound X12 pre_effect and optional X1 pre_effect hooks.,
+#   comment=OpenCode pre-effect transaction before native load or fork: requires executable F1 X1 on manager_fork and runs bound X12 pre_effect and optional X1 pre_effect hooks.,
 # ]
 def pre_effect_start(
     tx: Any,
@@ -597,7 +597,7 @@ def pre_effect_start(
 #   id=engine.state.sessions@start,
 #   slice_labels=opc-data-map,opc-program-core,opc-seat-lifecycle,
 #   kind=ast,
-#   comment=Core I-16 sessions.start writer (41 core cols only): validates row, attests caller_check/started_by_job, enforces Rule 7 executable F1 on Claude and manager_fork, runs X11/X12/X1, and handles OpenCode post_create_refusal_mode closed row + X6.,
+#   comment=Core sessions.start writer (41 core cols only): validates row, attests caller_check or started_by_job, requires executable F1 X1 on Claude and manager_fork, runs core X11 plus bound X12 and X1, and handles OpenCode post_create_refusal_mode closed row + X6 + X12.,
 # ]
 def start(
     tx: Any,
@@ -991,7 +991,7 @@ def start(
 #   id=engine.state.sessions@begin_opencode_model_switch,
 #   slice_labels=opc-data-map,opc-program-core,opc-seat-lifecycle,
 #   kind=ast,
-#   comment=OpenCode two-tx model switch Tx1 (Design §3.1, Dan [ap:H72OHQ]): validates OpenCode & unclosed, checks X11 admission, and clears requested_* to NULL before HTTP with zero witness/journal.,
+#   comment=OpenCode two-tx model switch Tx1: validates OpenCode and unclosed row, checks core X11 admission, and clears requested_* to NULL before HTTP with zero witness or journal.,
 # ]
 def begin_opencode_model_switch(
     tx: Any,
@@ -1041,7 +1041,7 @@ def begin_opencode_model_switch(
 #   id=engine.state.sessions@complete_opencode_model_switch,
 #   slice_labels=opc-data-map,opc-program-core,opc-seat-lifecycle,
 #   kind=ast,
-#   comment=OpenCode two-tx model switch Tx2 (Design §3.1, Dan [ap:H72OHQ]): writes requested_* strictly on 2xx succeeded=True for an unclosed OpenCode session, leaving NULL on any failure.,
+#   comment=OpenCode two-tx model switch Tx2: writes requested_* strictly on 2xx succeeded=True for an unclosed OpenCode session, leaving NULL on any failure.,
 # ]
 def complete_opencode_model_switch(
     tx: Any,
@@ -1115,7 +1115,7 @@ def _close_session_attested(
 #   id=engine.state.sessions@close_failed_start,
 #   slice_labels=opc-data-map,opc-program-core,opc-seat-lifecycle,
 #   kind=ast,
-#   comment=Claude-host close of its own failed new start (Design §3.1): writes close_requested_by='claude-host' once + bound X6 and returns close_requested_at float.,
+#   comment=Claude-host close of its own failed new start: writes close_requested_by='claude-host' once plus bound X6 and returns close_requested_at float.,
 # ]
 def close_failed_start(
     tx: Any,
@@ -1149,7 +1149,7 @@ def _holder_cannot_act(
 #   id=engine.state.sessions@seat,
 #   slice_labels=opc-data-map,opc-program-core,opc-seat-lifecycle,
 #   kind=ast,
-#   comment=Core I-6 seating CAS (Design §3.5): checks all 5 authority cases in tx, program_mismatch/close_requested/X11/X12, bounded O(log N) seat_number max via idx_sessions_seat_seat_number, first_input, carries copying delivery, gone: ring or OpenCode superseded return, optional handoff outgoing close + X6, and X2.,
+#   comment=Core seating CAS: checks all 5 authority cases in tx, program_mismatch, close_requested, core X11, and bound X12 session_fence, bounded O(log N) seat_number max via idx_sessions_seat_seat_number, first_input, carries copying delivery, gone: ring or OpenCode superseded return, optional handoff outgoing close + X6, and bound X2.,
 # ]
 def seat(
     tx: Any,
@@ -1456,7 +1456,7 @@ def seat(
 #   id=engine.state.sessions@stop,
 #   slice_labels=opc-data-map,opc-program-core,opc-seat-lifecycle,
 #   kind=ast,
-#   comment=Core I-7 stop verb (Design §3.1): no-timeout level wait on passing covers, Store.write(seal_write_modules()) on done, already-covered total no-op FIRST (T2BC-3), covered_seq CAS, stance, quick-lead seal via Room.marks(tx=) before close/close_on_done, owes_work -> X5.,
+#   comment=Core stop verb: no-timeout level wait on passing covers, Store.write(seal_write_modules()) on done, already-covered total no-op first, covered_seq CAS, stance, quick-lead auto-seal checking Room(tx.store).marks(kind='keep', tx=tx) before own close or close_on_done (X6), and owes_work -> X5.,
 # ]
 def stop(
     store: Any,
@@ -1608,7 +1608,7 @@ def stop(
 #   id=engine.state.sessions@request_close,
 #   slice_labels=opc-data-map,opc-program-core,opc-seat-lifecycle,
 #   kind=ast,
-#   comment=Core I-8 close writer (Design §3.1, T2BC-2): enforces 4 exact close actors incl. attested listed job matching started_by_job (zero timeout code), expect_seat CAS, once-only close_requested_at, and bound X6.,
+#   comment=Core close writer: enforces 4 exact close actors including an attested listed job matching started_by_job (zero timeout logic), expect_seat CAS, once-only close_requested_at, and bound X6.,
 # ]
 def request_close(
     tx: Any,
@@ -1716,7 +1716,7 @@ def wait_for_no_passing(
 #   id=engine.state.sessions@next_generation,
 #   slice_labels=opc-data-map,opc-program-core,opc-seat-lifecycle,
 #   kind=ast,
-#   comment=Core host generation-advance CAS (Design §3.1): enforces Rule 7 F1 on Claude, drain/boot_id unobserved-end gate, M3 sessions.model default, X11 admission, preserves g-1 spool/read_offset and live Neon run_scope, writes generation carries, and runs X1 resume hooks.,
+#   comment=Core host generation-advance CAS (leaves program and socket unchanged): requires executable F1 X1 on Claude, drain or boot_id unobserved-end proof, sessions.model default, core X11 admission, preserves g-1 spool/read_offset and live Neon run_scope, writes generation carries, and runs X1 resume hooks.,
 # ]
 def next_generation(
     tx: Any,
@@ -1914,7 +1914,7 @@ def next_generation(
 #   id=engine.state.sessions@clear_run_scope_after_drain,
 #   slice_labels=opc-data-map,opc-program-core,opc-seat-lifecycle,
 #   kind=ast,
-#   comment=Neon post-drain pre-spawn run_scope clear CAS (D-576 Note 2, Design §3.1:12,27,61): requires generation=g, pid IS NULL, drained_generation=g-1, AND close_requested_at IS NULL.,
+#   comment=Neon post-drain pre-spawn run_scope clear CAS: requires generation=g, pid IS NULL, drained_generation=g-1, and close_requested_at IS NULL.,
 # ]
 def clear_run_scope_after_drain(tx: Any, *, session: str, generation: int) -> bool:
     """Clear Neon `run_scope` after `g - 1` drained and before `g` spawns, iff still unclosed."""
@@ -1932,7 +1932,7 @@ def clear_run_scope_after_drain(tx: Any, *, session: str, generation: int) -> bo
 #   id=engine.state.sessions@record_process,
 #   slice_labels=opc-data-map,opc-program-core,opc-seat-lifecycle,
 #   kind=ast,
-#   comment=Core host spawn CAS (Veto boot_id note & R32-1, Design §3.1:13,16,23,27,61): NEVER writes boot_id; atomically writes pid, pid_start, spool, read_offset=0, optional engine_session_id/run_scope under generation+pid IS NULL (+run_scope IS NULL on Neon).,
+#   comment=Core host spawn CAS: never writes boot_id; atomically writes pid, pid_start, spool, read_offset=0, and optional engine_session_id or run_scope under generation + pid IS NULL (+ run_scope IS NULL on Neon).,
 # ]
 def record_process(
     tx: Any,
@@ -1988,7 +1988,7 @@ def record_process(
 #   id=engine.state.sessions@record_output,
 #   slice_labels=opc-data-map,opc-program-core,opc-seat-lifecycle,
 #   kind=ast,
-#   comment=Core host output-commit CAS enforcing R32-1 symmetrical two-case fence (active k vs pre-spawn-drain k=g-1): 0-row match writes nothing; matched commit updates read_offset/context/Claude model, coupled Neon messages pinned by passed_to+generation, error notices, and bound X13.,
+#   comment=Core host output-commit CAS enforcing the symmetrical two-case generation fence (active k vs pre-spawn-drain k=g-1): 0-row match writes nothing; matched commit updates read_offset, context, Claude model, coupled Neon messages pinned by passed_to+generation, error notices, and bound X13.,
 # ]
 def record_output(
     tx: Any,
@@ -2180,6 +2180,12 @@ def record_drained(tx: Any, *, session: str, generation: int) -> bool:
     return cur.rowcount == 1
 
 
+# @beacon[
+#   id=engine.state.sessions@declare_socket,
+#   slice_labels=opc-data-map,opc-program-core,opc-seat-lifecycle,
+#   kind=ast,
+#   comment=Declares sessions.socket once via CAS WHERE socket IS NULL after check_caller by self or a role:primary holder; validates the AP-ID and invokes no extension hook yet.,
+# ]
 def declare_socket(
     tx: Any,
     *,

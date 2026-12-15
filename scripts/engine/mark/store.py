@@ -322,7 +322,7 @@ def read_note_versions(store, subject_kind: str, subject_id: str) -> dict:
 #   id=opc-marks@MarkStore,
 #   slice_labels=opc-marks,opc-engine,
 #   kind=ast,
-#   comment=The sole mark_* writer and shared-Store reader: atomic MARK_EVENT_KINDS invalidations and last_event_id after commit, CAS versions, keep/star invariants, C8 note history, blob-free note indexes with bounded capture metadata and opaque views; writer open initializes schema and once-only compact capture metadata, zero schema writes on readers and zero events on no-op mutations.,
+#   comment=Sole mark_* writer and shared-Store reader over Store.write('mark') and batch(fn) outer transactions (zero network or filesystem I/O): CAS versions, keep/star and retained_keep invariants, C8 note history, blob-free note indexes with bounded capture metadata, and opaque views; writer open initializes schema and once-only compact capture metadata, zero schema writes on readers. Still carries pre-port tx.event and last_tx_event_id calls predating Store's removal of engine_events.,
 # ]
 class MarkStore:
     """Marks, notes and views on one supplied Store; sharing it never opens a second connection."""
@@ -480,7 +480,7 @@ class MarkStore:
     #   id=opc-marks@MarkStore.set_mark,
     #   slice_labels=opc-marks,opc-engine,
     #   kind=ast,
-    #   comment=Sets one mark under CAS with an atomic mark.changed event and route revision; unchanged active values are no-ops, Keep requires a star, and re-starring restores retained Keep with its own event in the same transaction.,
+    #   comment=Sole SQLite mark mutator inside Store.write('mark') (or an enclosing MarkStore.batch): unchanged active values are no-ops; activates mark_marks(kind='keep') via two paths — direct kind='keep' (requiring an active star, else MarkNotFoundError) and kind='star' on a cleared row with meta.retained_keep=True (reactivating kind='keep' before updating star in the same transaction); no archive fence or X16 hook yet.,
     # ]
     def set_mark(self, subject: str, kind: str, *, value: str = "", meta: dict | None = None,
                  expected_version: int | None = None, preserve_set_at: bool = True,
