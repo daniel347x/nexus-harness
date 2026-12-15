@@ -1,389 +1,731 @@
 #!/usr/bin/env python3
-"""The one program-card text door; ProgramCards owns storage and grammar."""
+"""oc_card.py — the stop verb (I-7) and the program-card prose / typed Owed CLI (Unit 5 U5-P1 + U5-P2).
+
+Two CLI modes:
+1. Stop verb (I-7):
+     oc.sh card (--done | --partial | --failed | --halted | --waiting [--until T] | --handoff)
+                --covers M-‹n› [--note "…" | --note-file F] [--close] [--db PATH] [--json]
+   Resolves caller strictly via I-3, calls engine.state.sessions.stop(...), and runs exactly one
+   post-commit consumer per closed pair: oc_seal.finish when seal is set, or I-8 engine stops
+   (caller's own last) when seal is null.
+2. Card prose / typed Owed:
+     oc.sh card "[ap:P]" [--purpose … [--why steered|discovery|backfill] | --result … (--done | --halted)
+                [--report "[ap:ID]" | --no-report WHY] | --progress … | --owed none | --owed-item TEXT …
+                | --owed-json JSON | --owed-close ID | --seal-request WHY | --pin HANDLE | --card-page "[ap:C]"
+                | --sync | --show | --db PATH | --json]
+   Writes retained card prose and typed Owed through ProgramCards, reads --show solely from Room,
+   pins with --halted loudly through oc_freeze.pin_node (EXIT_PIN_FAILED = 7), and never freezes on --done.
+"""
 from __future__ import annotations
 
 import argparse
 import asyncio
-from datetime import datetime
+from datetime import datetime, timezone
+import inspect
 import json
+import math
 import os
 import re
-import shlex
 import sys
 import time
 import uuid
+from collections.abc import Callable, Mapping, Sequence
+from typing import Any
 
-from oc_common import WorkflowyHTTP, prose_flag
-from program_cards import ProgramCards, render_note, replace_parts
-from workflowy_invocation import tool_error_code
+from engine import identity
+from engine.identity import IdentityRefused
+from engine.room import Room
+from engine.state import StateRefused, sessions
+from engine.store import Store, StoreError
+import oc_freeze
+import oc_seal
 
-# The structured fields one Owed record carries; ProgramCards.structured_owed validates their values.
-_OWED_FIELDS = ('owed_id', 'action_kind', 'text', 'state', 'owners', 'urgency', 'source_ref', 'version')
+EXIT_PIN_FAILED = 7
+
+ALLOWED_PURPOSE_WHYS: tuple[str, ...] = ("steered", "discovery", "backfill")
+STOP_KINDS: tuple[str, ...] = ("done", "partial", "failed", "halted", "waiting", "handoff")
+_OWED_FIELDS: tuple[str, ...] = (
+    "owed_id",
+    "action_kind",
+    "text",
+    "state",
+    "owners",
+    "urgency",
+    "source_ref",
+    "version",
+)
+
+_BRACKETED_AP_RE = re.compile(r"^\[ap:([A-Z0-9]{3,16})\]$")
+_COVERS_RE = re.compile(r"^(?:M-)?([1-9][0-9]*)$")
+_STOP_ONLY_FLAGS: frozenset[str] = frozenset({
+    "--covers",
+    "--partial",
+    "--failed",
+    "--waiting",
+    "--handoff",
+    "--close",
+    "--note",
+    "--note-file",
+    "--until",
+})
+_STOP_ONLY_PREFIXES: tuple[str, ...] = ("--covers=", "--note=", "--note-file=", "--until=")
+
+clock: Callable[[], float] = time.time
 
 
-def default_writer():
-    # Reuse the launcher's nearest-runtime caller rule when both ids were inherited.
-    from oc_launch import launched_by
-    return os.environ.get('OC_CARD_BY') or launched_by() or 'oc.sh card'
+class _SnapshotCursor:
+    def __init__(self, rows: list[Any]) -> None:
+        self._rows = rows
+
+    def fetchone(self) -> Any:
+        return self._rows[0] if self._rows else None
+
+
+class _SnapshotTx:
+    def __init__(self, snap: Any) -> None:
+        self._snap = snap
+
+    def execute(self, sql: str, args: Sequence[Any] = ()) -> _SnapshotCursor:
+        return _SnapshotCursor(list(self._snap.read(sql, args)))
+
+
+def _parse_program(raw: Any) -> str:
+    if not isinstance(raw, str) or _BRACKETED_AP_RE.fullmatch(raw.strip()) is None:
+        raise ValueError(f'invalid_argument: program must be one bracketed [ap:CORE] handle (got {raw!r})')
+    return raw.strip()
+
+
+def _parse_covers(raw: Any) -> int:
+    if isinstance(raw, int) and not isinstance(raw, bool) and raw > 0:
+        return raw
+    if isinstance(raw, str):
+        match = _COVERS_RE.fullmatch(raw.strip())
+        if match is not None:
+            return int(match.group(1))
+    raise ValueError(f"invalid_argument: --covers must be M-<n> or a positive integer (got {raw!r})")
+
+
+def _parse_until(value: Any) -> float:
+    """Parse --until for --waiting as UTC ISO-8601 or finite epoch seconds strictly later than now."""
+    stamp: float | None = None
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        cand = float(value)
+        if math.isfinite(cand):
+            stamp = cand
+    elif isinstance(value, str):
+        text = value.strip()
+        if text:
+            try:
+                numeric = float(text)
+            except ValueError:
+                numeric = None
+            if numeric is not None:
+                if math.isfinite(numeric):
+                    stamp = numeric
+            else:
+                iso = text[:-1] + "+00:00" if text[-1:] in "Zz" else text
+                try:
+                    moment = datetime.fromisoformat(iso)
+                except ValueError:
+                    moment = None
+                if moment is not None and moment.tzinfo is not None:
+                    stamp = moment.timestamp()
+    if stamp is None:
+        raise ValueError(
+            f"invalid_argument: --until must be UTC ISO-8601 (…Z or explicit offset) or finite epoch seconds (got {value!r})"
+        )
+    if stamp <= float(clock()):
+        raise ValueError("invalid_argument: --until must be strictly later than now")
+    return stamp
+
+
+def _check_caller_and_hold(
+    store: Any,
+    caller: str,
+    env: Mapping[str, Any] | None,
+    *,
+    program: str | None = None,
+) -> dict[str, Any]:
+    """Attest caller via I-3 check_caller (and optional program:<P> / role:primary hold) on a read snapshot."""
+    with store.read_snapshot() as snap:
+        snap_tx = _SnapshotTx(snap)
+        row = sessions.check_caller(snap_tx, caller, env)
+        if program is not None and not (
+            sessions.holds(snap_tx, row["id"], f"program:{program}")
+            or sessions.holds(snap_tx, row["id"], "role:primary")
+        ):
+            raise StateRefused(
+                "no_authority",
+                f"caller {row['id']} holds neither program:{program} nor role:primary",
+            )
+        return row
+
+
+# ----------------------------------------------------------------------------- pure Owed parser & birth helpers
 
 
 # @beacon[
 #   id=oc-card@owed_arguments,
 #   slice_labels=opc-cards-reports,opc-basic,
 #   kind=ast,
-#   comment=Translate the typed Owed flags into the records ProgramCards.write takes: --owed-item text with --owed-owners/--owed-kind/--owed-urgency, --owed-json items preserving supplied ids states and versions, and --owed-close ids; the legacy --owed spelling survives only as an explicit none, and no Dan:/Manager: prefix is ever parsed. A new item's owed_id is generated once here so the same call passes a stable id to every writer.,
+#   comment=Pure CLI argument parser for typed Owed flags (--owed-item with --owed-owners/--owed-kind/--owed-urgency, --owed-json, --owed none, and --owed-close); allocates one stable owed_id per new item and performs zero store or Workflowy I/O.,
 # ]
-def owed_arguments(args):
-    """The write's ``(owed, owed_close)``: None preserves, [] clears, or typed Owed records."""
+def owed_arguments(args: argparse.Namespace):
+    """Return ``(owed, owed_close)``: None preserves, [] clears, or typed Owed records."""
     from actors_vocab import normalize_owed_owners
     from engine.prog.cards import OWED_ACTION_KINDS, OWED_STATES, OWED_URGENCIES
 
     def owners_of(value):
         if isinstance(value, str):
-            value = value.split(',')
+            value = value.split(",")
         try:
             return list(normalize_owed_owners(value))
         except ValueError as error:
-            raise ValueError(f'Owed owners: {error}') from None
+            raise ValueError(f"Owed owners: {error}") from None
 
     def choice(value, field, allowed):
         if not isinstance(value, str) or value not in allowed:
-            raise ValueError(f'Owed {field} is one of {", ".join(allowed)}, not {value!r}')
+            raise ValueError(f"Owed {field} is one of {', '.join(allowed)}, not {value!r}")
         return value
 
     default_owners = owners_of(args.owed_owners)
-    default_kind = choice(args.owed_kind, 'kind', OWED_ACTION_KINDS)
-    default_urgency = choice(args.owed_urgency, 'urgency', OWED_URGENCIES)
-    items, seen = [], set()
+    default_kind = choice(args.owed_kind, "kind", OWED_ACTION_KINDS)
+    default_urgency = choice(args.owed_urgency, "urgency", OWED_URGENCIES)
+    items: list[dict[str, Any]] = []
+    seen: set[str] = set()
 
     def add(raw):
         if not isinstance(raw, dict):
-            raise ValueError('--owed-json holds Owed item objects, not prose lines')
+            raise ValueError("--owed-json holds Owed item objects, not prose lines")
         unknown = sorted(set(raw) - set(_OWED_FIELDS))
         if unknown:
-            raise ValueError(f'an Owed item has no {unknown[0]!r} field; it takes {", ".join(_OWED_FIELDS)}')
-        body = raw.get('text')
+            raise ValueError(f"an Owed item has no {unknown[0]!r} field; it takes {', '.join(_OWED_FIELDS)}")
+        body = raw.get("text")
         if not isinstance(body, str) or not body.strip():
-            raise ValueError('an Owed item needs its text')
-        ident = raw.get('owed_id')
+            raise ValueError("an Owed item needs its text")
+        ident = raw.get("owed_id")
         if ident is None:
             ident = uuid.uuid4().hex
         if not isinstance(ident, str) or not ident.strip():
             raise ValueError("an Owed item's owed_id is non-empty text")
         ident = ident.strip()
         if ident in seen:
-            raise ValueError(f'duplicate Owed id in this call: {ident}')
+            raise ValueError(f"duplicate Owed id in this call: {ident}")
         seen.add(ident)
-        item = {'owed_id': ident,
-                'action_kind': choice(raw.get('action_kind', default_kind), 'action_kind', OWED_ACTION_KINDS),
-                'text': ' '.join(body.split()),
-                'state': choice(raw.get('state', 'open'), 'state', OWED_STATES),
-                'owners': owners_of(raw.get('owners', default_owners)),
-                'urgency': choice(raw.get('urgency', default_urgency), 'urgency', OWED_URGENCIES)}
-        if raw.get('source_ref') is not None:
-            source = raw['source_ref']
+        item: dict[str, Any] = {
+            "owed_id": ident,
+            "action_kind": choice(raw.get("action_kind", default_kind), "action_kind", OWED_ACTION_KINDS),
+            "text": " ".join(body.split()),
+            "state": choice(raw.get("state", "open"), "state", OWED_STATES),
+            "owners": owners_of(raw.get("owners", default_owners)),
+            "urgency": choice(raw.get("urgency", default_urgency), "urgency", OWED_URGENCIES),
+        }
+        if raw.get("source_ref") is not None:
+            source = raw["source_ref"]
             if not isinstance(source, str) or not source.strip():
                 raise ValueError("an Owed item's source_ref is non-empty text or null")
-            item['source_ref'] = source.strip()
-        if raw.get('version') is not None:
-            version = raw['version']
+            item["source_ref"] = source.strip()
+        if raw.get("version") is not None:
+            version = raw["version"]
             if isinstance(version, bool) or not isinstance(version, int) or version < 1:
                 raise ValueError("an Owed item's version is a positive integer")
-            item['version'] = version
+            item["version"] = version
         items.append(item)
 
     for text in args.owed_item or ():
-        add({'text': text})
+        add({"text": text})
     if args.owed_json is not None:
         try:
             payload = json.loads(args.owed_json)
         except json.JSONDecodeError as error:
-            raise ValueError(f'--owed-json is not JSON ({error})') from None
+            raise ValueError(f"--owed-json is not JSON ({error})") from None
         if isinstance(payload, dict):
             payload = [payload]
         if not isinstance(payload, list):
-            raise ValueError('--owed-json is a JSON array of Owed items, or one item object')
+            raise ValueError("--owed-json is a JSON array of Owed items, or one item object")
         for raw in payload:
             add(raw)
 
     cleared = args.owed is not None
     for value in args.owed or ():
-        if str(value).strip().lower() != 'none':
-            raise ValueError("--owed takes only 'none' to clear Owed; write an item with --owed-item TEXT "
-                             '(owners from --owed-owners) or a structured --owed-json item')
+        if str(value).strip().lower() != "none":
+            raise ValueError(
+                "--owed takes only 'none' to clear Owed; write an item with --owed-item TEXT "
+                "(owners from --owed-owners) or a structured --owed-json item"
+            )
     closes = [str(value).strip() for value in (args.owed_close or ())]
     if any(not ident for ident in closes):
-        raise ValueError('--owed-close takes the Owed id to close')
+        raise ValueError("--owed-close takes the Owed id to close")
     if len(set(closes)) != len(closes):
-        raise ValueError('--owed-close names the same Owed id twice')
+        raise ValueError("--owed-close names the same Owed id twice")
     if cleared and (items or closes):
-        raise ValueError('--owed none clears Owed and cannot be combined with --owed-item, --owed-json '
-                         'or --owed-close')
+        raise ValueError(
+            "--owed none clears Owed and cannot be combined with --owed-item, --owed-json or --owed-close"
+        )
     if cleared:
         return [], None
     supplied = args.owed_item is not None or args.owed_json is not None
     return (items if supplied else None), (closes or None)
 
 
-def validate_birth(purpose, owed=None, *, by='launcher'):
-    """Use the grammar owner's checks before a launch's first side effect; ``owed`` is structured records."""
+def validate_birth(purpose: str | None, owed: Any = None, *, by: str) -> dict[str, Any]:
+    """Validate birth card arguments with a required I-3 caller; never defaults caller."""
+    if not isinstance(by, str) or not by.strip():
+        raise ValueError("by is required (I-3 caller)")
     if purpose is None:
-        raise ValueError('--purpose is required at program birth')
-    return replace_parts({}, by=by, at=time.time(), purpose=purpose, owed=owed)
+        raise ValueError("--purpose is required at program birth")
+    from program_cards import replace_parts
+
+    return replace_parts({}, by=by.strip(), at=float(clock()), purpose=purpose, owed=owed)
 
 
-async def write_birth(wf, root, *, purpose, owed=None, by='launcher', kind=None):
-    """One best-effort birth write; an unknown write requires read-back, not a blind repair command.
+async def write_birth(
+    wf: Any,
+    root: str,
+    *,
+    purpose: str,
+    owed: Any = None,
+    by: str,
+    cards: Any = None,
+) -> Any:
+    """Write a program's birth card through ProgramCards.write with required I-3 caller and zero swallows."""
+    if not isinstance(by, str) or not by.strip():
+        raise ValueError("by is required (I-3 caller)")
+    if purpose is None:
+        raise ValueError("--purpose is required at program birth")
+    writer = cards
+    if writer is None:
+        from program_cards import ProgramCards
 
-    A failed birth's repair is typed: structured Owed goes back as ``--owed-json`` (its supplied ids kept),
-    never as prose ``Dan:`` / ``Manager:`` lines, and an unacknowledged write is never repeated for the caller.
-    """
-    from engine.prog.cards import CardsNotMigrated
-    try:
-        return await ProgramCards().write(wf, root, by=by, purpose=purpose, owed=owed, kind=kind)
-    except CardsNotMigrated:
-        raise                      # the cutover gate is the caller's to see, never a repairable card failure
-    except Exception as error:
-        if tool_error_code(error) in ('upstream_outcome_unknown', 'invocation_key_conflict'):
-            print(f'⚠️ program {root} card outcome: {error}\n   Read back the card before retrying its write.', flush=True)
-            return None
-        repair = ['oc.sh', 'card', root, '--purpose', purpose, '--by', by]
-        if isinstance(owed, (list, tuple)) and owed:
-            repair += ['--owed-json', json.dumps(list(owed), ensure_ascii=False)]
-        print(f'⚠️ program {root} card write failed: {error}\n   Repair: {shlex.join(repair)}', flush=True)
-        return None
-
-
-def resume_card(root, *, halted_only=False):
-    """Lifecycle stamp through the store; a delivery is never undone by a cache failure."""
-    try:
-        return ProgramCards().resume(root, halted_only=halted_only)
-    except Exception as error:
-        print(f'⚠️ program {root} resume stamp failed: {error}', flush=True)
-        return None
+        writer = ProgramCards()
+    return await writer.write(wf, root, by=by.strip(), purpose=purpose, owed=owed)
 
 
-def parser():
-    from engine.prog.cards import OWED_ACTION_KINDS, OWED_URGENCIES
-    p = argparse.ArgumentParser(description='Write or open one program’s Purpose, Progress, Result, Seal request, '
-                                            'Owed card and typed Owed items.',
-                                epilog='Every prose flag also takes --X-file PATH, or - for stdin: give long text, '
-                                       '$ signs, backticks and quotes from a file or a quoted heredoc.')
-    p.add_argument('program', help='[ap:CORE] or program root UUID')
-    part = p.add_mutually_exclusive_group()
-    prose_flag(p, '--purpose', group=part, help='what the program is for and why Dan wants it')
-    prose_flag(p, '--result', group=part, help='what came out and what it means for Dan')
-    prose_flag(p, '--progress', help="how far along the program is, its Conductor's rough estimate: start with a "
-               "percentage when one number fits (~40%%, ~40%% · Leg 3 of 5), else one short sentence")
-    prose_flag(p, '--owed', action='append',
-               help="only 'none' now (clears Owed); write items with --owed-item or --owed-json — "
-                    "Dan:/Manager: prose is no longer parsed")
-    prose_flag(p, '--seal-request', metavar='WHY',
-               help="the program's typed request that the Manager seal it, why in a line (the card's Seal part; "
-                    "never an Owed line), or none to withdraw it; a seal fulfils it, nothing more is written")
-    prose_flag(p, '--owed-item', action='append', metavar='TEXT',
-               help='repeatable typed Owed item text; owners, kind and urgency come from the flags below')
-    prose_flag(p, '--owed-json', metavar='JSON',
-               help='structured Owed input: a JSON array of item objects, or one object, with '
-                    'owed_id, action_kind, text, state, owners, urgency, source_ref and version')
-    p.add_argument('--owed-owners', metavar='dan,manager', default='dan',
-                   help='comma-separated owners for --owed-item and any --owed-json item without owners '
-                        '(default: dan)')
-    p.add_argument('--owed-kind', choices=OWED_ACTION_KINDS, default='action',
-                   help='action kind for new Owed items (default: action)')
-    p.add_argument('--owed-urgency', choices=OWED_URGENCIES, default='batch',
-                   help='urgency for new Owed items (default: batch)')
-    p.add_argument('--owed-close', action='append', metavar='ID',
-                   help='repeatable: close that Owed item as done through the card write')
-    report = p.add_mutually_exclusive_group()
-    report.add_argument('--report', metavar='"[ap:ID]"',
-                        help="with --result: this stop's HTML report, on this card (landed, or being written); "
-                             "the Result ends with its line")
-    prose_flag(p, '--no-report', group=report, metavar='WHY',
-               help='with --result: why this stop has no HTML report, in a line (shown on the card)')
-    state = p.add_mutually_exclusive_group()
-    state.add_argument('--done', dest='state', action='store_const', const='done')
-    state.add_argument('--halted', dest='state', action='store_const', const='halted')
-    state.add_argument('--running', dest='state', action='store_const', const='running')
-    p.add_argument('--pin', action='append', metavar='HANDLE',
-                   help='with --halted, repeatable: pin the halt record, its page for the human and every page the '
-                        'program writes when it resumes (MasterSpec §8.2)')
-    p.add_argument('--by', default=default_writer(), help='writer stamp (default: caller or oc.sh card)')
-    prose_flag(p, '--why', default='revised', help='Purpose revision reason, e.g. steered or discovery')
-    p.add_argument('--show', action='store_true', help='print the card after writing, or open/heal it')
-    p.add_argument('--json', action='store_true', help='print the shared local projection as JSON')
+# ----------------------------------------------------------------------------- stop verb (I-7)
+
+
+def stop_parser() -> argparse.ArgumentParser:
+    from oc_common import prose_flag
+
+    p = argparse.ArgumentParser(
+        prog="oc.sh card",
+        description="Declare a session stop covering M-<n> (I-7).",
+    )
+    kind_group = p.add_mutually_exclusive_group(required=True)
+    for kind in STOP_KINDS:
+        kind_group.add_argument(f"--{kind}", dest="stop_kind", action="store_const", const=kind)
+    p.add_argument("--covers", required=True, metavar="M-N", help="message id covered by this stop (e.g. M-42)")
+    p.add_argument("--until", help="with --waiting: UTC ISO-8601 instant or finite epoch seconds later than now")
+    prose_flag(p, "--note", help="optional stance note")
+    p.add_argument("--close", action="store_true", help="request this session's own close in the same transaction")
+    p.add_argument("--db", help="explicit engine store path")
+    p.add_argument("--json", action="store_true", help="print one JSON object on stdout")
     return p
 
 
-# @beacon[
-#   id=oc-card@wait,
-#   slice_labels=opc-basic,opc-desk-delivery,opc-cards-reports,
-#   kind=ast,
-#   comment=CLI parser for `oc.sh card wait "<program>" --until <ISO-UTC> --why-file F | --clear` in production Before (origin/main 2e344e4ea), delegating through ProgramCards.typed_wait for an atomic ("prog","msg") wait-and-wake commit (exit 75 on MailNotLive/ProgNotMigrated). Inactive on staging d2/part2 where ProgramCards.typed_wait targets removed ProgRecords wait writers and deleted engine.meta.rules/Seats.,
-# ]
-def wait_parser():
-    """`oc.sh card wait` — the typed one-shot scheduled wait, separate from the card's prose parts."""
-    p = argparse.ArgumentParser(prog='oc.sh card wait',
-                                description='Schedule, or clear, a program’s one-shot scheduled wait.')
-    p.add_argument('program', help='[ap:CORE] or program root UUID')
-    part = p.add_mutually_exclusive_group(required=True)
-    part.add_argument('--until', metavar='ISO-UTC',
-                      help='when the wait is due, ISO-8601 UTC (e.g. 2027-01-15T09:00:00Z)')
-    part.add_argument('--clear', action='store_true',
-                      help='clear every active scheduled wait and withdraw its pending wake')
-    prose_flag(p, '--why', help='why the wait exists, in a line')
-    p.add_argument('--by', default=default_writer(), help='writer stamp (default: caller or oc.sh card)')
-    p.add_argument('--json', action='store_true', help='print the shared local projection as JSON')
-    return p
+async def run_stop(
+    args: argparse.Namespace,
+    *,
+    store: Any = None,
+    db_path: str | os.PathLike[str] | None = None,
+    env: Mapping[str, Any] | None = None,
+    wf: Any = None,
+    stop_fn: Callable[..., dict[str, Any]] | None = None,
+    finish_fn: Callable[..., Any] | None = None,
+    engine_stop: Callable[[str, int | None], Any] | None = None,
+    room: Any = None,
+) -> int:
+    """Execute the I-7 stop verb and run at most one post-commit consumer per closed pair."""
+    kind = getattr(args, "stop_kind", None)
+    if kind not in STOP_KINDS:
+        raise ValueError(f"invalid_argument: stop kind must be one of {', '.join(STOP_KINDS)} (got {kind!r})")
+    covers_id = _parse_covers(getattr(args, "covers", None))
+    until_raw = getattr(args, "until", None)
+    if until_raw is not None and kind != "waiting":
+        raise ValueError("invalid_argument: --until is allowed only with --waiting")
+    until_ts = _parse_until(until_raw) if until_raw is not None else None
+    note = getattr(args, "note", None)
+    close_flag = bool(getattr(args, "close", False))
+    as_json = bool(getattr(args, "json", False))
 
-
-def run_wait(argv):
-    """`oc.sh card wait`: ProgramCards.typed_wait owns the one atomic ("prog","msg") wait-and-wake transaction."""
-    from engine.msg import MailNotLive
-    from engine.store import ProgNotMigrated
-    args = wait_parser().parse_args(argv)
-    until = None
-    if args.until is not None:
-        try:
-            until = datetime.fromisoformat(args.until.replace('Z', '+00:00')).timestamp()
-        except ValueError as error:
-            print(f'card wait: --until is not ISO-8601 UTC ({error})', file=sys.stderr)
-            return 2
     try:
-        card = ProgramCards().typed_wait(args.program, wait_kind='scheduled_event', until=until,
-                                         reason=args.why, clear=args.clear, by=args.by)
-    except (MailNotLive, ProgNotMigrated) as error:
-        print(f'card wait: {error}', file=sys.stderr)
-        return 75
-    except Exception as error:
-        print(f'card wait: {error}', file=sys.stderr)
+        caller = identity.session_identity(env)
+    except IdentityRefused as err:
+        _emit_stop_error(err.code, err.message, as_json=as_json)
         return 1
-    if args.json:
-        print(json.dumps(card, ensure_ascii=False, indent=2))
-        return 0
-    waits = [w for w in (card.get('waits') or []) if isinstance(w, dict)
-             and w.get('wait_kind') == 'scheduled_event' and w.get('ended') is None]
-    print(f'⏳ card wait · {card.get("root") or args.program} · '
-          + (f'{len(waits)} scheduled wait(s) active' if waits else 'no scheduled wait'))
+
+    target_db = db_path if db_path is not None else getattr(args, "db", None)
+    owned = store is None
+    active_store = Store.open(target_db) if owned else store
+    active_stop = sessions.stop if stop_fn is None else stop_fn
+    try:
+        try:
+            res = active_stop(
+                active_store,
+                caller=caller,
+                covers=covers_id,
+                kind=kind,
+                stance_note=note,
+                stance_until=until_ts,
+                close=close_flag,
+                env=env,
+            )
+        except (IdentityRefused, StateRefused) as err:
+            msg = err.message
+            details = getattr(err, "details", {}) or {}
+            if details.get("state") == "not known" or "not known" in msg:
+                msg = f"{msg} — leave your Result and end your turn."
+            _emit_stop_error(err.code, msg, as_json=as_json, details=details)
+            return 1
+
+        # Locked packet-u5e I-7 stop return shape (CQ-U5-2): no presence check, no default, no shim.
+        covered_seq = res["covered_seq"]
+        changed = res["changed"]
+        closes = res["closes"]
+        seal_answer = res["seal"]
+
+        warnings: list[str] = []
+        if seal_answer is not None:
+            active_room = room if room is not None else Room.over(active_store)
+            sess_res = active_room.session(caller, live=False)
+            if not sess_res.get("ok") or not sess_res["data"].get("program"):
+                raise RuntimeError(
+                    f"sealed quick stop could not read caller {caller}'s program from Room: {sess_res}"
+                )
+            prog_id = sess_res["data"]["program"]
+            active_finish = oc_seal.finish if finish_fn is None else finish_fn
+            outcome = active_finish(
+                seal_answer,
+                program=prog_id,
+                caller=caller,
+                wf=wf,
+                store=active_store,
+                room=active_room,
+                engine_stop=engine_stop,
+            )
+            if inspect.isawaitable(outcome):
+                outcome = await outcome
+            warnings = list(outcome or ())
+        elif closes:
+            oc_seal.stop_cohort(active_store, closes, caller=caller, engine_stop=engine_stop, room=room)
+    finally:
+        if owned:
+            active_store.close()
+
+    payload = {
+        "ok": True,
+        "caller": caller,
+        "covers": covers_id,
+        "kind": kind,
+        "covered_seq": covered_seq,
+        "changed": changed,
+        "closes": closes,
+        "seal": seal_answer,
+        "warnings": warnings,
+    }
+    if as_json:
+        print(json.dumps(payload, ensure_ascii=False))
+    else:
+        print(f"stop · {caller} · --{kind} · covers M-{covers_id} · seq {covered_seq}")
     return 0
 
 
-# @beacon[
-#   id=oc-card@require_hold,
-#   slice_labels=opc-addressing,opc-engine,
-#   kind=ast,
-#   comment=The program-card write fence: a card named by an AP, or resolved from the local card when the handle is a UUID, is checked through conductor_fence.require_conductor_hold before any card or pin write. A handle that names no program scope passes, as does every non-Conductor caller.,
-# ]
-def require_hold(handle: str) -> None:
-    """Refuse a retired Conductor's card or pin write; a handle naming no program scope passes."""
-    scope = str(handle or "").strip()
-    if not re.fullmatch(r"\[?ap:[A-Za-z0-9]+\]?", scope, re.I):
-        try:
-            scope = str((ProgramCards().load(handle) or {}).get("root") or "")
-        except Exception:  # noqa: BLE001 — an unknown local card names no program scope
-            scope = ""
-    if not scope:
-        return
-    from conductor_fence import require_conductor_hold
-    require_conductor_hold(scope)
+def _emit_stop_error(
+    code: str,
+    message: str,
+    *,
+    as_json: bool,
+    details: Mapping[str, Any] | None = None,
+) -> None:
+    if as_json:
+        err_obj: dict[str, Any] = {"code": code, "message": message}
+        if details:
+            err_obj["details"] = dict(details)
+        print(json.dumps({"ok": False, "error": err_obj}, ensure_ascii=False))
+    else:
+        print(f"card: {code}: {message}", file=sys.stderr)
+
+
+# ----------------------------------------------------------------------------- card text / typed Owed mode
+
+
+def parser() -> argparse.ArgumentParser:
+    from engine.prog.cards import OWED_ACTION_KINDS, OWED_URGENCIES
+    from oc_common import prose_flag
+
+    p = argparse.ArgumentParser(
+        prog="oc.sh card",
+        description="Write or read a program's card prose and typed Owed items.",
+    )
+    p.add_argument("program", help='bracketed program handle, e.g. "[ap:Y3DWY2]"')
+    part = p.add_mutually_exclusive_group()
+    prose_flag(p, "--purpose", group=part, help="what the program is for and why Dan wants it")
+    prose_flag(p, "--result", group=part, help="what came out and what it means for Dan")
+    prose_flag(p, "--progress", help="rough progress line")
+    prose_flag(p, "--owed", action="append", help="only 'none' (clears Owed)")
+    prose_flag(p, "--seal-request", metavar="WHY", help="passive seal-request prose line, or none to withdraw")
+    prose_flag(p, "--owed-item", action="append", metavar="TEXT", help="repeatable typed Owed item text")
+    prose_flag(p, "--owed-json", metavar="JSON", help="structured Owed JSON array or object")
+    p.add_argument("--owed-owners", metavar="dan,manager", default="dan", help="comma-separated Owed owners")
+    p.add_argument("--owed-kind", choices=OWED_ACTION_KINDS, default="action", help="action kind for new Owed items")
+    p.add_argument("--owed-urgency", choices=OWED_URGENCIES, default="batch", help="urgency for new Owed items")
+    p.add_argument("--owed-close", action="append", metavar="ID", help="repeatable: close that Owed item")
+    report = p.add_mutually_exclusive_group()
+    report.add_argument("--report", metavar='"[ap:ID]"', help="with --result: this stop's HTML report handle")
+    prose_flag(p, "--no-report", group=report, metavar="WHY", help="with --result: why this stop has no HTML report")
+    state = p.add_mutually_exclusive_group()
+    state.add_argument("--done", dest="state", action="store_const", const="done")
+    state.add_argument("--halted", dest="state", action="store_const", const="halted")
+    p.add_argument("--pin", action="append", metavar="HANDLE", help="with --halted, repeatable: loud pin via oc_freeze")
+    prose_flag(p, "--why", default=None, help="Purpose revision reason: steered | discovery | backfill")
+    p.add_argument("--card-page", metavar='"[ap:C]"', help="record an existing card page handle once")
+    p.add_argument("--sync", action="store_true", help="refresh the card page from Room without writing card prose")
+    p.add_argument("--show", action="store_true", help="read and print the card from Room")
+    p.add_argument("--db", help="explicit engine store path")
+    p.add_argument("--json", action="store_true", help="print JSON on stdout")
+    return p
 
 
 # @beacon[
 #   id=oc-card@run,
 #   slice_labels=opc-basic,opc-cards-reports,
 #   kind=ast,
-#   comment=The one typed Card CLI delegates structured Owed items owners kinds urgency and closes to ProgramCards; preserves caller holds halt pins Progress passive Seal and done-report policies with file twins, renders typed truth only, propagates CardsNotMigrated as exit 75, and recovers only a tagged post-commit projection failure through read-only sync rather than acknowledging pre-commit I/O or repeating a write.,
-
+#   comment=Card prose and typed Owed executor: enforces strict --why (steered|discovery|backfill, default None), explicit --done/--halted on --result, Room-only --show, I-3 caller and hold check, --sync and --card-page via ProgramCards, loud --pin through oc_freeze.pin_node returning EXIT_PIN_FAILED=7 after card commit, and zero freezing on --done.,
 # ]
-async def run(args):
-    """Write through the typed owner; only a witnessed post-commit projection error is recoverable."""
-    cards = ProgramCards()
+async def run(
+    args: argparse.Namespace,
+    *,
+    store: Any = None,
+    db_path: str | os.PathLike[str] | None = None,
+    env: Mapping[str, Any] | None = None,
+    wf: Any = None,
+    cards_factory: Callable[[], Any] | None = None,
+    pin_fn: Callable[..., Any] | None = None,
+) -> int:
+    """Execute card prose / typed Owed / --sync / --card-page / --show."""
+    prog_id = _parse_program(args.program)
     owed, owed_close = owed_arguments(args)
-    writing = any(value is not None for value in (args.purpose, args.progress, args.result, args.owed,
-                                                  args.owed_item, args.owed_json,
-                                                  args.seal_request)) or owed_close is not None
-    if writing or args.pin:
-        require_hold(args.program)   # before the card write and before any halt pin
-    if args.state and args.result is None:
-        raise ValueError('--done/--halted accompanies --result')
+
+    why = getattr(args, "why", None)
+    if why is not None:
+        if args.purpose is None:
+            raise ValueError("invalid_argument: --why accompanies --purpose")
+        if why not in ALLOWED_PURPOSE_WHYS:
+            raise ValueError(
+                f"invalid_argument: --why must be one of {', '.join(ALLOWED_PURPOSE_WHYS)}, got {why!r}"
+            )
+
+    if args.result is not None and args.state not in ("done", "halted"):
+        raise ValueError("invalid_argument: --result requires explicit --done or --halted")
+    if args.state is not None and args.result is None:
+        raise ValueError("invalid_argument: --done/--halted accompanies --result")
     if (args.report is not None or args.no_report is not None) and args.result is None:
-        raise ValueError('--report and --no-report accompany --result')
-    if args.pin and args.state != 'halted':
-        raise ValueError('--pin accompanies --halted')
-    pinned = None
-    try:
-        async with WorkflowyHTTP() as wf:
-            if writing:
-                started = time.time()
-                try:
-                    card = await cards.write(wf, args.program, by=args.by, purpose=args.purpose,
-                                             progress=args.progress, result=args.result, owed=owed,
-                                             owed_close=owed_close, state=args.state, why=args.why,
-                                             report=args.report, no_report=args.no_report,
-                                             seal_request=args.seal_request)
-                except OSError as error:
-                    if not getattr(error, 'card_committed', False):
-                        raise
-                    # Only the writer's post-commit projection witness permits
-                    # recovery. Pre-commit I/O must not acknowledge the old card.
-                    # Recover typed truth on its own; never repeat cards.write.
-                    card = await cards.sync(wf, args.program, source='sync')
-                    if card is None:
-                        raise
-                if args.pin:
-                    from oc_freeze import mark_quietly
-                    _reply, missing = await mark_quietly(
-                        wf, 'pin', args.pin, reason='halted: written when the program resumes', by=args.by)
-                    pinned = missing or f'📌 pinned for the resume: {", ".join(args.pin)}'
-            else:
-                card = await cards.sync(wf, args.program, source='fresh')
-    except Exception as error:
-        from engine.prog.cards import CardsNotMigrated
-        if isinstance(error, CardsNotMigrated):
-            raise                  # the cutover gate reaches main as exit 75, never a local fallback
-        if writing:
-            raise
+        raise ValueError("invalid_argument: --report and --no-report accompany --result")
+    if args.pin and args.state != "halted":
+        raise ValueError("invalid_argument: --pin accompanies --halted")
+
+    card_page = getattr(args, "card_page", None)
+    if card_page is not None:
+        if not isinstance(card_page, str) or _BRACKETED_AP_RE.fullmatch(card_page.strip()) is None:
+            raise ValueError(f"invalid_argument: --card-page must be one bracketed [ap:CORE] handle (got {card_page!r})")
+        card_page = card_page.strip()
+
+    writing = (
+        any(
+            value is not None
+            for value in (
+                args.purpose,
+                args.progress,
+                args.result,
+                args.owed,
+                args.owed_item,
+                args.owed_json,
+                args.seal_request,
+            )
+        )
+        or owed_close is not None
+    )
+    syncing = bool(getattr(args, "sync", False))
+    setting_page = card_page is not None
+
+    target_db = db_path if db_path is not None else getattr(args, "db", None)
+    owned = store is None
+
+    if not writing and not syncing and not setting_page:
+        active_store = Store.reader(target_db) if owned else store
         try:
-            card = cards.load(args.program)
-        except CardsNotMigrated:
-            raise
-        except ValueError:
-            card = None
-        if card is None:
-            raise
-        print(f'card: fresh read failed; showing local copy: {error}', file=sys.stderr)
+            ans = Room.over(active_store).card(prog_id)
+        finally:
+            if owned:
+                active_store.close()
+        if not ans.get("ok"):
+            print(f"card: {ans.get('code')}: {ans.get('message')}", file=sys.stderr)
+            return 1
+        card = ans["data"]
+        if args.json:
+            print(json.dumps(card, ensure_ascii=False, indent=2))
+        else:
+            from program_cards import render_note
+
+            label = card.get("title") or card.get("program") or prog_id
+            print(f"📇 Card · {label} · {prog_id}\n\n{render_note(card)}")
+        return 0
+
+    caller = identity.session_identity(env)
+    active_store = Store.open(target_db) if owned else store
+    try:
+        _check_caller_and_hold(
+            active_store,
+            caller,
+            env,
+            program=prog_id if (writing or setting_page) else None,
+        )
+    finally:
+        if owned:
+            active_store.close()
+
+    if cards_factory is not None:
+        cards = cards_factory()
+    else:
+        from program_cards import ProgramCards
+
+        cards = ProgramCards()
+
+    async def _execute(active_wf: Any) -> tuple[Any, list[tuple[str, str]]]:
+        card_out: Any = None
+        pin_failures: list[tuple[str, str]] = []
+        if setting_page:
+            res = cards.set_card_page(prog_id, card_page, caller=caller)
+            if inspect.isawaitable(res):
+                res = await res
+            card_out = res
+        if writing:
+            card_out = await cards.write(
+                active_wf,
+                prog_id,
+                by=caller,
+                purpose=args.purpose,
+                progress=args.progress,
+                result=args.result,
+                owed=owed,
+                owed_close=owed_close,
+                state=args.state,
+                why=why,
+                report=args.report,
+                no_report=args.no_report,
+                seal_request=args.seal_request,
+            )
+            if args.pin:
+                active_pin = oc_freeze.pin_node if pin_fn is None else pin_fn
+                for handle in args.pin:
+                    try:
+                        await active_pin(
+                            active_wf,
+                            handle,
+                            actor=caller,
+                            reason="halted: written when the program resumes",
+                        )
+                    except (oc_freeze.FreezeRefused, oc_freeze.FreezeUnavailable, OSError, RuntimeError, ValueError) as err:
+                        pin_failures.append((handle, str(err)))
+        elif syncing:
+            card_out = await cards.sync(active_wf, prog_id, caller=caller)
+        return card_out, pin_failures
+
+    if wf is not None:
+        card, pin_failures = await _execute(wf)
+    else:
+        from oc_common import WorkflowyHTTP
+
+        async with WorkflowyHTTP() as live_wf:
+            card, pin_failures = await _execute(live_wf)
+
+    if pin_failures:
+        failed_summary = "; ".join(f"{h}: {msg}" for h, msg in pin_failures)
+        if args.json:
+            print(
+                json.dumps(
+                    {
+                        "ok": False,
+                        "card": card,
+                        "pin_failed": [{"handle": h, "error": msg} for h, msg in pin_failures],
+                    },
+                    ensure_ascii=False,
+                )
+            )
+        else:
+            print(f"card: pin failed ({failed_summary}); committed card stands", file=sys.stderr)
+        return EXIT_PIN_FAILED
+
     if card is None:
-        print(f'No card for {args.program}; write --purpose to create it.', file=sys.stderr)
+        print(f"No card for {prog_id}; write --purpose to create it.", file=sys.stderr)
         return 1
+
     if args.json:
         print(json.dumps(card, ensure_ascii=False, indent=2))
-    elif args.show or not writing:
-        label = card.get('title') or card.get('core') or args.program
-        print(f'📇 Card · {label} · {card["root"]}\n\n{render_note(card)}')
+    elif args.show:
+        from program_cards import render_note
+
+        label = (card.get("title") if isinstance(card, Mapping) else None) or prog_id
+        print(f"📇 Card · {label} · {prog_id}\n\n{render_note(card)}")
     else:
-        unchanged = (args.progress is not None and args.purpose is None and args.result is None and args.owed is None
-                     and args.owed_item is None and args.owed_json is None and owed_close is None
-                     and args.seal_request is None and (card.get('progress') or {}).get('at', started) < started)
-        label = 'Progress unchanged' if unchanged else 'Card updated'
-        print(f'📇 {label} · {card["root"]} · {card.get("title") or card.get("core") or args.program}')
-    if pinned:
-        print(pinned, file=sys.stderr if args.json else sys.stdout)
+        label = (card.get("title") if isinstance(card, Mapping) else None) or prog_id
+        print(f"📇 Card updated · {prog_id} · {label}")
     return 0
 
 
-def main(argv=None):
+def _is_stop_invocation(argv: Sequence[str]) -> bool:
+    """True when argv targets the I-7 stop verb rather than card prose/typed Owed mode."""
+    has_positional = False
+    skip_next = False
+    for token in argv:
+        if skip_next:
+            skip_next = False
+            continue
+        if token == "--":
+            break
+        if token in _STOP_ONLY_FLAGS or token.startswith(_STOP_ONLY_PREFIXES):
+            return True
+        if token in ("--db", "--purpose", "--purpose-file", "--result", "--result-file", "--progress",
+                     "--progress-file", "--owed", "--owed-file", "--seal-request", "--seal-request-file",
+                     "--owed-item", "--owed-item-file", "--owed-json", "--owed-json-file", "--owed-owners",
+                     "--owed-kind", "--owed-urgency", "--owed-close", "--report", "--no-report",
+                     "--no-report-file", "--pin", "--why", "--why-file", "--card-page"):
+            skip_next = True
+            continue
+        if not token.startswith("-"):
+            has_positional = True
+    if not has_positional and any(token in ("--done", "--halted") for token in argv):
+        return True
+    return False
+
+
+# @beacon[
+#   id=oc-card@main,
+#   slice_labels=opc-basic,opc-cards-reports,opc-program-core,
+#   kind=ast,
+#   comment=CLI entry dispatching oc.sh card between the I-7 stop verb (one consumer per closed pair: oc_seal.finish or I-8 stops) and card prose/typed Owed mode with loud oc_freeze.pin_node (EXIT_PIN_FAILED=7); retired wait, --running, and --by are rejected.,
+# ]
+def main(
+    argv: Sequence[str] | None = None,
+    *,
+    store: Any = None,
+    env: Mapping[str, Any] | None = None,
+    wf: Any = None,
+) -> int:
     args_list = list(sys.argv[1:] if argv is None else argv)
-    if args_list and args_list[0] == 'wait':
-        return run_wait(args_list[1:])      # the one-shot scheduled wait: its own parser, never a card part
-
-    args = parser().parse_args(args_list)
     try:
-        return asyncio.run(run(args))
-    except Exception as error:
-        from engine.prog.cards import CardsNotMigrated
-        print(f'card: {error}', file=sys.stderr)
-        return 75 if isinstance(error, CardsNotMigrated) else 1
+        if _is_stop_invocation(args_list):
+            args = stop_parser().parse_args(args_list)
+            return asyncio.run(run_stop(args, store=store, env=env, wf=wf))
+        args = parser().parse_args(args_list)
+        return asyncio.run(run(args, store=store, env=env, wf=wf))
+    except (IdentityRefused, StateRefused) as err:
+        print(f"card: {err.code}: {err.message}", file=sys.stderr)
+        return 1
+    except (ValueError, StoreError) as err:
+        print(f"card: {err}", file=sys.stderr)
+        return 1
 
 
-if __name__ == '__main__':
+if __name__ == "__main__":
     raise SystemExit(main())

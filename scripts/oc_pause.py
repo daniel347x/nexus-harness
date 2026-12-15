@@ -1,717 +1,462 @@
 #!/usr/bin/env python3
-"""oc_pause.py — pause or unpause a program on Dan's word, or say whether it is paused (U03, spec [ap:2UPBBM] §5.3).
+"""oc_pause.py — set, clear, or inspect a program's pause in engine.sqlite3 (Unit 5 U5-P3, I-11).
 
-A pause is Dan's declared intent that an unfinished program is set aside on purpose, resumable and not over: never
-sealed by age, never offered for seal, never archived with an old Manager Session, nothing it waits on him for closed.
-Its record is one fenced `program_pause` block in the program's root note, holding Dan's acts only (when he paused it,
-by whom, through which door, why; when he unpaused it), never a state. Whether a pause is in force is Program Core's
-answer (`engine.meta.rules.pause_now` over Program Core's own program view, read on this store through `Room.program`
-so a seal, a resume and real work end the pause exactly as Program Core reads them): this script writes the record
-and asks; it never decides. It is the record's only writer.
-
-THE CLI CONTRACT (spec [ap:2UPBBM] §5.3, §6.3, §7)
-
-    oc.sh pause "[ap:ROOT]" --by Dan [--why "…" | --why-file F] [--ref "[ap:…]"] [--until ISO|EPOCH] [--via …] [--json] [--dry-run]
-                                                                                                            ⏸ Pause
-    oc.sh pause "[ap:ROOT]" --undo --by Dan [--ref "[ap:…]"] [--via …] [--json] [--dry-run]          ▶ Unpause
-    oc.sh pause "[ap:ROOT]" --status [--json]                                         Program Core's answer, read-only
-
-  --by       always Dan: a pause is set or lifted on his word only (his press in the Manager App, his own terminal,
-             or a Manager acting on his recorded word, giving --ref). Any other value is a usage refusal.
-  --why      one line (a file's lines are joined into one): why he set it aside. A pause only.
-  --ref      one handle, "[ap:…]": the record of Dan's word. An unpause's --ref is reported in the reply, not stored:
-             the block holds no field for it.
-  --until    an optional timed expiry, a UTC ISO-8601 instant (…Z or an explicit offset) or epoch seconds, after
-             now and after paused_at; the pause ends by itself at that moment (LG-197), with zero traffic.
-  --via      the door: app:desktop · app:phone · cli (default).
-  --undo     ▶ Unpause: sets unpaused_at, unpaused_by and unpaused_via. A later pause rewrites the act fields and sets
-             those back to null; the block keeps no history (the journal and the program's diary do).
-  --status   Program Core's answer, read fresh now, and the record as it reads it. No lock, no write.
-  --json     exactly one JSON object on stdout, whatever happens; the human transcript goes to stderr.
-  --dry-run  every precondition checked, then the block it would write is shown; nothing written.
-
-The act, under the seal's own per-program lock (`oc_seal.program_lock`: one press at a time with Seal and Unseal;
-a lock still held after its poll refuses `locked`), in this order (§6.3): the root reads; it is a program; its record
-is live (still in Workflowy); it is not sealed (`oc_seal_status.sealed_now`); a pause only: nothing of the program is
-working (`oc_seal.quiescence`, the seal's own check); the typed record's `rules.pause_now` answer is not already the
-asked state (a no-op, nothing written); then the write: `prog_records(kind='pause')` commits FIRST (this is the one
-authority; the root note is its projection), then ONE exact-text edit of the root note via `engine.meta.islands`
-(the block appended after everything the note holds on the first pause, its mapping edited in place after), never
-re-sent, read back by handle, then Program Core's answer after the act. A Workflowy failure after the SQLite commit is
-a mirror warning, never a rollback and never a YAML read-back (`FM-3`). An UNKNOWN program status is not a
-precondition: only an unknown seal or an unknown quiescence refuses.
-
-JSON reply: the seal scripts' envelope (`oc_seal.Reply`: schema, action, core, program, via, ok, result, outcome,
-seal, placement, root_archived, writes, warnings, notes, refusal, star, message) with action pause | unpause | status
-and one extra key, `pause`: Program Core's pause answer after the act (`rules.pause_now`'s: null when never paused,
-{unknown} when its record cannot be read, else {in_force, since, by, via, why, ref, ended, underlying while in force},
-times in epoch seconds).
-  result: paused · unpaused · already_paused · not_paused (the no-ops) · would_pause · would_unpause (--dry-run) ·
-          status · refused.   writes: note_edit, once a write landed.
-
-Refusal classes: usage · sealed (Unseal it first) · archived (its record has left Workflowy) · unreadable (the root is
-in no store) · conflict (not a program, or its program_pause block cannot be read: `oc.sh records_check` names the fix)
-· running (working now) · transient (Workflowy or Program Core did not answer, or cannot tell whether it is sealed or
-working) · account (Workflowy refused for the account: nothing is re-sent) · locked (another seal, unseal or pause held
-the program's lock past the poll) · uncertain (a write may have landed and its read-back did not confirm it).
-
-Exit codes: 0 done, or already so (a no-op says which), a dry run or the status · 2 usage · 3 refused by a precondition
-(sealed, archived, unreadable, conflict, running, not_migrated), nothing written · 4 can't tell or transient
-(transient, account, locked), nothing written · 5 written, or perhaps written, but its read-back did not confirm it
-(uncertain): never re-sent; the next press looks first · 6 `mirror_drift`: the live Workflowy pause record diverged
-from the typed cutover baseline before `--verify`; nothing written until `--verify` / `--adopt-late-external` runs.
-
-Doctrine: spec [ap:2UPBBM] §5.1 (the block), §5.3 (this writer), §5.4 (the reader's interface), §6.1–§6.4, §7.
+Writes programs(paused_until, pause_why, pause_ref) strictly through engine.state.programs.set_pause
+with program-row existence as the sole precondition. Reads --status solely through Room.program(P).
+After a committed pause mutation, refreshes the program's card page through ProgramCards.sync as a
+non-fatal named warning; never reads or writes a program root note.
 """
 from __future__ import annotations
 
 import argparse
 import asyncio
 import contextlib
+from datetime import datetime, timezone
+import inspect
 import json
 import math
+import os
 import re
 import sys
 import time
 import traceback
-from datetime import datetime, timezone
+from collections.abc import Callable, Mapping, Sequence
+from typing import Any
 
-import oc_meta
+from engine import identity
+from engine.identity import IdentityRefused
+from engine.room import Room
+from engine.state import StateRefused, programs, sessions
+from engine.store import Store, StoreError
 import oc_seal
-import oc_seal_status
-from oc_common import prose_flag
 
 Refusal = oc_seal.Refusal
-VIAS = ("app:desktop", "app:phone", "cli")
-PLAIN = ("Dan", *VIAS)          # the record's values written unquoted (§5.1); every other value is quoted text
-EXITS = {"usage": 2, "sealed": 3, "archived": 3, "unreadable": 3, "conflict": 3, "running": 3,
-         "not_migrated": 3, "mirror_drift": 6,
-         "transient": 4, "account": 4, "locked": 4, "uncertain": 5}
-USAGE = ('oc.sh pause "[ap:ROOT]" --by Dan [--why "…" | --why-file F] [--ref "[ap:…]"] [--until ISO|EPOCH] '
-         '[--via app:desktop|app:phone|cli] [--json] [--dry-run]\n'
-         '       oc.sh pause "[ap:ROOT]" --undo --by Dan [--ref "[ap:…]"] [--via …] [--json] [--dry-run]\n'
-         '       oc.sh pause "[ap:ROOT]" --status [--json]')
-clock = time.time               # the writer's clock (paused_at, unpaused_at: UTC, whole seconds); a test sets its own
 
+_BRACKETED_AP_RE = re.compile(r"^\[ap:([A-Z0-9]{3,16})\]$")
 
-def _rules():
-    from engine.meta import rules
-    return rules
+EXITS: dict[str, int] = {
+    "usage": 2,
+    "invalid_argument": 2,
+    "not_found": 3,
+    "no_identity": 3,
+    "several_identities": 3,
+    "not_attested": 3,
+    "no_authority": 3,
+    "act_not_listed": 3,
+    "no_session_row": 3,
+    "close_requested": 3,
+    "stale_generation": 3,
+    "binding_mismatch": 3,
+    "identity_mismatch": 3,
+    "unknown_coverage": 4,
+    "store_error": 4,
+    "transient": 4,
+    "account": 4,
+    "uncertain": 5,
+}
 
+USAGE = (
+    'oc.sh pause "[ap:P]" (--until T | --forever) [--why "…" | --why-file F] [--ref "[ap:…]"] [--db PATH] [--json] [--dry-run]\n'
+    '       oc.sh pause "[ap:P]" --clear [--db PATH] [--json] [--dry-run]\n'
+    '       oc.sh pause "[ap:P]" --status [--db PATH] [--json]'
+)
 
-def _iso(seconds) -> str:
-    """Epoch seconds as the record writes a time (``2026-12-05T14:02:11Z``); ``?`` for none."""
-    if not isinstance(seconds, (int, float)) or isinstance(seconds, bool):
-        return "?"
-    return datetime.fromtimestamp(float(seconds), timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+clock: Callable[[], float] = time.time
 
 
 class PauseReply(oc_seal.Reply):
-    """The seal's reply envelope (oc_seal.Reply) with its one extra key, ``pause``, and §5.3's exit codes."""
+    """Seal reply envelope carrying the program's pause projection and pause exit codes."""
 
-    def __init__(self, action: str, core: str, via: str | None, as_json: bool, out=None):
-        super().__init__(action, core, via, as_json, out)
+    def __init__(self, action: str, core: str, via: str | None, as_json: bool, out=None) -> None:
+        super().__init__(action, core, via or "", as_json, out)
         self.data["pause"] = None
 
     def code(self) -> int:
         if self.data["ok"]:
             return 0
         cls = (self.data["refusal"] or {}).get("class")
-        return EXITS.get(cls, 5 if self.data["writes"] else 4)
+        return EXITS.get(cls, 4)
 
 
-# ----------------------------------------------------------------------------- the record's text
+class _SnapshotCursor:
+    def __init__(self, rows: list[Any]) -> None:
+        self._rows = rows
+
+    def fetchone(self) -> Any:
+        return self._rows[0] if self._rows else None
 
 
-def render(core: str, record: dict) -> str:
-    """The ``program_pause`` mapping as this writer writes it (§5.1): its comment, then the eight fields in the
-    record's order (``rules.PAUSE_KEYS``); ``Dan`` and the doors unquoted, times, why and ref as quoted text."""
-    lines = ["program_pause:",
-             "  # Dan's acts only. Whether a pause is in force is Program Core's answer "
-             f'(oc.sh pause "[ap:{core}]" --status). Written only by oc.sh pause.']
-    for key in _rules().PAUSE_KEYS:
-        value = record.get(key)
-        text = "null" if value is None else value if value in PLAIN else json.dumps(str(value), ensure_ascii=False)
-        lines.append(f"  {key}: {text}")
-    return "\n".join(lines)
+class _SnapshotTx:
+    def __init__(self, snap: Any) -> None:
+        self._snap = snap
+
+    def execute(self, sql: str, args: Sequence[Any] = ()) -> _SnapshotCursor:
+        return _SnapshotCursor(list(self._snap.read(sql, args)))
 
 
-def _yaml_fence_spans(note: str) -> list[tuple[int, int]]:
-    """(body_start, body_end) char offsets of genuine fenced yaml/yml/plain code blocks in ``note``."""
-    spans: list[tuple[int, int]] = []
-    pos, open_start = 0, None
-    for raw in note.splitlines(keepends=True):
-        s = raw.strip()
-        end = pos + len(raw)
-        if open_start is None:
-            if s.startswith("```"):
-                info = s[3:].strip().lower()
-                if info in ("", "yaml", "yml"):
-                    open_start = end
-        elif s.startswith("```"):
-            spans.append((open_start, pos))
-            open_start = None
-        pos = end
-    return spans
+def _parse_program(raw: Any) -> tuple[str, str]:
+    if not isinstance(raw, str):
+        raise Refusal("usage", f'give one bracketed program handle, e.g. "[ap:Y3DWY2]" (got {raw!r})')
+    match = _BRACKETED_AP_RE.fullmatch(raw.strip())
+    if match is None:
+        raise Refusal("usage", f'give one bracketed program handle, e.g. "[ap:Y3DWY2]" (got {raw!r})')
+    core = match.group(1)
+    return f"[ap:{core}]", core
 
 
-def mapping_span(note: str) -> tuple[int, int] | None:
-    """(start, end) offsets of the root note's ``program_pause`` YAML mapping inside a fenced YAML block, located
-    through PyYAML's AST (``yaml.compose``) rather than raw-line matching; None when no YAML fence holds it."""
-    import html
-    import yaml
-    for body_start, body_end in _yaml_fence_spans(note):
-        body = note[body_start:body_end]
-        unescaped = False
-        try:
-            doc = yaml.compose(body)
-        except yaml.YAMLError:
+def _parse_until(value: Any) -> str:
+    """Parse --until as UTC ISO-8601 (Z or explicit offset) or finite epoch seconds strictly after now."""
+    stamp: float | None = None
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        cand = float(value)
+        if math.isfinite(cand):
+            stamp = cand
+    elif isinstance(value, str):
+        text = value.strip()
+        if text:
             try:
-                doc = yaml.compose(html.unescape(body))
-                unescaped = True
-            except yaml.YAMLError:
-                continue
-        if not isinstance(doc, yaml.MappingNode):
-            continue
-        pairs = doc.value
-        for idx, (k_node, v_node) in enumerate(pairs):
-            if isinstance(k_node, yaml.ScalarNode) and k_node.value == "program_pause":
-                if unescaped:
-                    body_lines = body.splitlines(keepends=True)
-                    start_line = k_node.start_mark.line
-                    end_line = (pairs[idx + 1][0].start_mark.line if idx + 1 < len(pairs)
-                                else len(body_lines))
-                    while end_line > start_line + 1 and not body_lines[end_line - 1].strip():
-                        end_line -= 1
-                    start = body_start + sum(len(x) for x in body_lines[:start_line])
-                    chunk = "".join(body_lines[start_line:end_line]).rstrip("\r\n")
-                    return start, start + len(chunk)
-                rel_start = k_node.start_mark.index
-                rel_end = pairs[idx + 1][0].start_mark.index if idx + 1 < len(pairs) else v_node.end_mark.index
-                chunk = body[rel_start:rel_end].rstrip("\r\n")
-                return body_start + rel_start, body_start + rel_start + len(chunk)
-    return None
+                numeric = float(text)
+            except ValueError:
+                numeric = None
+            if numeric is not None:
+                if math.isfinite(numeric):
+                    stamp = numeric
+            else:
+                iso = text[:-1] + "+00:00" if text[-1:] in "Zz" else text
+                try:
+                    moment = datetime.fromisoformat(iso)
+                except ValueError:
+                    moment = None
+                if moment is not None and moment.tzinfo is not None:
+                    stamp = moment.timestamp()
+    if stamp is None:
+        raise Refusal(
+            "invalid_argument",
+            f"--until must be a UTC ISO-8601 instant (…Z or explicit offset) or finite epoch seconds (got {value!r})",
+        )
+    if stamp <= float(clock()):
+        raise Refusal("invalid_argument", "--until must be strictly later than now")
+    return datetime.fromtimestamp(stamp, timezone.utc).isoformat().replace("+00:00", "Z")
 
 
-def closing_lines(note: str) -> str:
-    """The shortest run of whole lines that ends the note and occurs nowhere earlier in it: an exact search text
-    that can only match the note's end."""
-    starts = sorted({0, *(i + 1 for i, ch in enumerate(note) if ch == "\n")}, reverse=True)
-    for start in starts:
-        tail = note[start:]
-        if tail.strip() and note.find(tail) == start:
-            return tail
-    return note
+def _resolve_caller(env: Mapping[str, Any] | None) -> tuple[str, bool]:
+    """Return (caller_id, attested_actor): session identity first, else attested app/system unit."""
+    try:
+        sid = identity.session_identity(env)
+        return sid, False
+    except IdentityRefused as err:
+        if err.code == "several_identities":
+            raise Refusal(err.code, err.message) from None
+    try:
+        kind, bare_unit = identity.attested_unit(environ=env)
+    except IdentityRefused as err:
+        raise Refusal("no_identity", f"no session identity and not an attested unit ({err.message})") from None
+    return f"{kind}:{bare_unit}", True
 
 
-def block_edit(note: str, block: str) -> tuple[str, str]:
-    """(search, replace) of the one exact-text edit that leaves the root note holding this mapping: its existing
-    ``program_pause`` mapping replaced in place, or, with none, the block appended in its own yaml fence after
-    everything the note holds (the note's closing lines kept as they are)."""
-    span = mapping_span(note)
-    if span is not None:
-        return note[span[0]:span[1]], block
-    tail = closing_lines(note)
-    body = tail.rstrip("\n")
-    return tail, f"{body}\n\n```yaml\n{block}\n```{tail[len(body):]}"
+def _check_caller_readonly(
+    store: Any,
+    actor_id: str,
+    attested_actor: bool,
+    env: Mapping[str, Any] | None,
+) -> None:
+    if attested_actor:
+        try:
+            kind, bare_unit = identity.attested_unit(environ=env)
+            actors = identity.load_non_session_actors()
+        except IdentityRefused as err:
+            raise Refusal(err.code, err.message) from None
+        if kind != "app":
+            raise Refusal("no_authority", f"only an attested app unit may pause, got {kind}:{bare_unit}")
+        row = actors.get(f"{bare_unit}.service")
+        if row is None or "pause" not in row["acts"]:
+            raise Refusal("act_not_listed", f"app:{bare_unit} does not list act 'pause'")
+        return
+    try:
+        with store.read_snapshot() as snap:
+            sessions.check_caller(_SnapshotTx(snap), actor_id, env)
+    except StateRefused as err:
+        raise Refusal(err.code, err.message) from None
 
 
-# ----------------------------------------------------------------------------- the write
+def _pause_projection(row: Mapping[str, Any]) -> dict[str, Any]:
+    return {
+        "paused_until": row.get("paused_until"),
+        "pause_why": row.get("pause_why"),
+        "pause_ref": row.get("pause_ref"),
+        "shows": row.get("shows"),
+    }
+
+
+def pause_words(pause: Mapping[str, Any]) -> str:
+    """Format one concise line for a program's pause state."""
+    until = pause.get("paused_until")
+    why = pause.get("pause_why") or "not recorded"
+    ref = pause.get("pause_ref") or "not recorded"
+    shows = pause.get("shows") or "not recorded"
+    if until is None:
+        return f"not paused · shows {shows}"
+    return f"paused until {until} · why: {why} · ref: {ref} · shows {shows}"
+
+
+def check_args(args: argparse.Namespace) -> None:
+    """Validate and normalize pause CLI arguments; raises Refusal on invalid usage."""
+    prog_id, core = _parse_program(getattr(args, "program", None))
+    args.program_id = prog_id
+    args.core = core
+
+    until_raw = getattr(args, "until", None)
+    forever = bool(getattr(args, "forever", False))
+    clear = bool(getattr(args, "clear", False))
+    status = bool(getattr(args, "status", False))
+    chosen = sum(bool(flag) for flag in (until_raw is not None, forever, clear, status))
+    if chosen != 1:
+        raise Refusal("usage", "specify exactly one of --until T, --forever, --clear, or --status")
+
+    why = getattr(args, "why", None)
+    ref = getattr(args, "ref", None)
+    dry_run = bool(getattr(args, "dry_run", False))
+
+    if status:
+        extras = [
+            name
+            for name, present in (("--why", why is not None), ("--ref", ref is not None), ("--dry-run", dry_run))
+            if present
+        ]
+        if extras:
+            raise Refusal("usage", f"--status is read-only and does not take {', '.join(extras)}")
+        return
+
+    if clear:
+        extras = [name for name, present in (("--why", why is not None), ("--ref", ref is not None)) if present]
+        if extras:
+            raise Refusal("usage", f"--clear takes neither --why nor --ref (got {', '.join(extras)})")
+        return
+
+    if until_raw is not None:
+        args.until = _parse_until(until_raw)
+    if why is not None:
+        args.why = " ".join(str(why).split()) or None
+    if ref is not None:
+        if not isinstance(ref, str) or _BRACKETED_AP_RE.fullmatch(ref.strip()) is None:
+            raise Refusal("invalid_argument", f'--ref must be one bracketed [ap:CORE] handle (got {ref!r})')
+        args.ref = ref.strip()
+
+
+async def _default_cards_sync(wf: Any, prog_id: str, *, caller: str) -> Any:
+    """Post-commit card-page sync through ProgramCards.sync (lazy import per [ap:4YELP4])."""
+    from program_cards import ProgramCards
+
+    if wf is None:
+        async with oc_seal.client() as live_wf:
+            return await ProgramCards().sync(live_wf, prog_id, caller=caller)
+    return await ProgramCards().sync(wf, prog_id, caller=caller)
 
 
 # @beacon[
-#   id=oc_pause@write_block,
-#   slice_labels=opc-basic,opc-history,
+#   id=oc_pause@show_status,
+#   slice_labels=opc-basic,opc-program-core,
 #   kind=ast,
-#   comment=SQLite-first pause mirror writer: renders the typed prog_records(kind='pause') row through engine.meta.islands, splices its program_pause island (absent appended, present edited in place), sends ONE exact-text node.edit (or append_note for a pure append), never re-sent, and reads the root back comparing pause_source_sha256 -- a divergence is a mirror warning, never a SQLite rollback and never a YAML read-back. --dry-run shows the block and writes nothing.,
+#   comment=Read-only pause status strictly from Room.program(P) (paused_until, pause_why, pause_ref, shows); fails loudly by name on not_found or unknown_coverage with zero Workflowy I/O.,
 # ]
-async def write_block(wf, reply: PauseReply, core: str, note: str, record: dict, *, dry_run: bool = False) -> dict:
-    """Write the typed pause record into the root's ``program_pause`` island → a mirror result dict.
-
-    The block is ``islands.render_program_pause``'s canonical one-way projection; the edit is one exact search/replace
-    (or one append for a pure append), never re-sent. A refusal, a lost reply, an archived root or a read-back that
-    does not show the block returns a warning: the SQLite commit already stands as truth (`FM-3`), and nothing here
-    ever reads a record back out of Workflowy."""
-    from engine.meta import islands
-    from engine.prog.store import pause_source_sha256
-    from oc_records_check import _tool_error_text, mirror_edit
-
-    program = f"[ap:{core}]"
-    rendered = islands.render_program_pause(record)
-    target = pause_source_sha256(rendered)
-    new_note = islands.replace_fenced_island(note, "program_pause", rendered)
-    if pause_source_sha256(new_note) != target:
-        return {"state": "failed", "target_sha256": target,
-                "warning": "the program_pause block this press would write does not read back as the typed record"}
-    if dry_run:
-        reply.say("-" * 96 + "\n" + rendered + "\n" + "-" * 96)
-        reply.note(f"would {'edit the program_pause block in place' if mapping_span(note) else 'append the program_pause block'}"
-                   f" in {program}'s root note")
-        return {"state": "would_write", "target_sha256": target, "note": note}
-    edit = mirror_edit(note, new_note)
-    if edit is None:
-        return {"state": "unchanged", "target_sha256": target, "note": note}
-    old, new = edit
-    error, lost = "", None
-    try:
-        if old:
-            error = await oc_seal.edit_note(wf, program, old, new)
-        else:
-            error = _tool_error_text(await wf.call("node", "append_note", {"node_handle": program, "text": new,
-                                                                          "separator": ""})) or ""
-    except Refusal as refusal:            # the reply was lost: the edit may or may not have landed
-        lost = refusal
-    except Exception as async_error:      # noqa: BLE001 — FM-3: a mirror failure is a warning, never a rollback
-        return {"state": "failed", "target_sha256": target,
-                "warning": f"Workflowy refused the pause mirror edit ({type(async_error).__name__}: "
-                           f"{' '.join(str(async_error).split())[:160]})"}
-    cls = oc_seal.write_class(error) if error else None
-    if cls == "account":
-        return {"state": "failed", "target_sha256": target,
-                "warning": f"Workflowy refused the pause mirror edit for the account ({error[:160]}); nothing is "
-                           "re-sent"}
-    if cls == "archived":
-        return {"state": "failed", "target_sha256": target,
-                "warning": "the root's record has left Workflowy; the mirror cannot be written"}
-    back = await oc_seal.read_node(wf, program)
-    if not back["error"] and pause_source_sha256(back["note"]) == target:
-        reply.wrote("note_edit")
-        if error or lost is not None:
-            reply.note(f"the edit answered {'nothing (its reply was lost)' if lost else error[:120]}, but the "
-                       "read-back shows the block as written")
-        return {"state": "written", "target_sha256": target, "note": back["note"]}
-    seen = (f"the root could not be read back: {back['detail'] or back['error']}" if back["error"] else
-            "the root's program_pause block does not read as the typed record")
-    sent = ("its reply was lost" if lost is not None else f"it answered {error[:120]}" if error else
-            "Workflowy acknowledged it")
-    return {"state": "failed", "target_sha256": target,
-            "warning": f"the pause mirror edit was sent and {sent}, but its read-back did not confirm it ({seen}); "
-                       "not re-sent, the next press or --sync-mirrors converges it"}
-
-
-# ----------------------------------------------------------------------------- the preconditions and the answer
-
-
-async def working_now(wf, reply: PauseReply, program: str) -> None:
-    """A pause only (§6.3): the seal's own quiescence over the program's whole registry (oc_seal.registry_history,
-    oc_seal.quiescence): a busy member refuses `running`; a member or source Program Core cannot read now refuses
-    `transient` (can't tell)."""
-    try:
-        rows = await oc_seal.registry_history(wf, program)
-    except Refusal as refusal:
-        why = refusal.message.replace(" Nothing written.", "").rstrip(".")
-        raise Refusal("transient", f"Can't tell whether it is working: {why}. Nothing written; press again "
-                                   "later.") from None
-    clear, notes, blockers = oc_seal.quiescence(rows, program)
-    for line in notes:
-        reply.note(line)
-    if clear:
-        return
-    unknown = [b for b in blockers if any(m in b for m in ("cannot verify", "not sealing blind"))]
-    busy = [b for b in blockers if b not in unknown]
-    if busy:
-        raise Refusal("running", f"Working now: {busy[0].rsplit(' — ', 1)[0]}. Pause it once its work stops. "
-                                 "Nothing written.")
-    raise Refusal("transient", f"Can't tell whether it is working: {unknown[0].rsplit(' — ', 1)[0]}. Nothing "
-                               "written; press again later.")
-
-
-def _pause_view_on_store(store, program: str, *, now: float) -> dict | None:
-    """Program Core's pause answer on ONE store: ``Room.program`` (index_only) decides it from that same SQLite file —
-    the typed record and the three record times (a seal, the card's resume, real work) — with no Workflowy traffic.
-    ``{"unknown": …}`` is Program Core's own answer; a store that cannot answer at all fails closed here. Room reports
-    ``unknown_coverage`` when a source it did not need is unread (the holder's registry, say) while still carrying the
-    pause answer: that answer is what decides here, and a pause is never refused for an unrelated unread source."""
-    from engine.room import Room
-
-    try:
-        answer = Room.over(store, clock=lambda: now).program(program, index_only=True)
-    except Exception as error:  # noqa: BLE001 — fail closed: never a pause decided without its exit timestamps
-        raise Refusal("transient", f"Program Core could not evaluate pause exit timestamps on {program} "
-                                   f"({type(error).__name__}: {' '.join(str(error).split())[:120]}). Nothing "
-                                   "written.") from None
-    error = answer.get("error") if isinstance(answer, dict) else None
-    data = answer.get("data") if isinstance(answer, dict) else None
-    code = error.get("code") if isinstance(error, dict) else None
-    if (not isinstance(answer, dict) or answer.get("ok") is not True or not isinstance(data, dict)
-            or "pause" not in data or (error and code != "unknown_coverage")):
-        why = error.get("message") if isinstance(error, dict) else (error or "its answer carries no pause")
-        raise Refusal("transient", f"Program Core could not evaluate pause exit timestamps on {program} "
-                                   f"({why}). Nothing written.")
-    return data["pause"]
-
-
-def _sealed_on_store(store, program: str, *, now: float) -> tuple[str, str]:
-    """Whether the program is sealed, decided on ONE bound store (``Room.program`` index_only, its lifecycle):
-    ("sealed" | "open" | "unknown", why). No Workflowy read and no default store. An ``unknown_coverage`` answer still
-    carries the lifecycle, so it decides; any other error is "can't tell", never "open"."""
-    from engine.room import Room
-
-    try:
-        answer = Room.over(store, clock=lambda: now).program(program, index_only=True)
-    except Exception as error:  # noqa: BLE001 — an unreadable store is "can't tell", never "open"
-        return "unknown", f"Program Core could not read the program ({type(error).__name__}: " \
-                          f"{' '.join(str(error).split())[:120]})"
-    error = answer.get("error") if isinstance(answer, dict) else None
-    code = error.get("code") if isinstance(error, dict) else None
-    if not isinstance(answer, dict) or answer.get("ok") is not True or not isinstance(answer.get("data"), dict) \
-            or (error and code != "unknown_coverage"):
-        why = error.get("message") if isinstance(error, dict) else (error or "no answer")
-        return "unknown", f"Program Core could not read the program ({why})"
-    life = answer["data"].get("lifecycle") or {}
-    if not isinstance(life, dict):
-        return "unknown", "Program Core's lifecycle answer is not a record"
-    if life.get("sealed"):
-        return "sealed", f"Program Core reads the program sealed ({life.get('sealed')})"
-    if life.get("problems"):
-        return "unknown", "; ".join(str(problem) for problem in life["problems"])[:200]
-    return "open", "Room reads the program unsealed"
-
-
-async def answer_after(program: str, reply: PauseReply, *, store=None):
-    """Program Core's answer after the act, read fresh; one it cannot give is a warning, never the act undone. ``store``:
-    a bound store (``--db``) is read in place — never the default live one."""
-    try:
-        if store is not None:
-            from engine.meta import Meta
-            return Meta(store, clock=clock).program(program, index_only=True)
-        return await oc_meta.program_now(program)
-    except Exception as error:  # noqa: BLE001
-        reply.warn(f"Program Core could not answer after the write ({type(error).__name__}: "
-                   f"{' '.join(str(error).split())[:120]}); `oc.sh pause \"{program}\" --status` asks again")
-        return None
-
-
-def pause_words(pause: dict | None, status: str | None = None) -> str:
-    """One line for Program Core's pause answer, in §5.5's words."""
-    if pause is None:
-        return f"not paused{f' · reads {status}' if status else ''}"
-    if "unknown" in pause:
-        return f"UNKNOWN · its program_pause block {pause['unknown']}"
-    who = f"by {pause.get('by') or '?'}" + (f" (via {pause['via']})" if pause.get("via") else "")
-    if pause.get("in_force"):
-        return (f"⏸ paused since {_iso(pause.get('since'))} {who}"
-                + (f" · underlying {pause['underlying']}" if pause.get("underlying") else "")
-                + (f" · why: {pause['why']}" if pause.get("why") else "")
-                + (f" · ref {pause['ref']}" if pause.get("ref") else ""))
-    ended = pause.get("ended") or {}
-    return (f"not paused{f' · reads {status}' if status else ''} · its pause (since {_iso(pause.get('since'))} {who}) "
-            f"ended by {ended.get('by') or '?'} at {_iso(ended.get('at'))}")
-
-
-# ----------------------------------------------------------------------------- the acts
-
-
-async def act(args, reply: PauseReply, *, store=None, db_path=None) -> int:
-    """⏸ Pause or ▶ Unpause, with the program's lock held: §6.3's preconditions, the no-op, then the SQLite-first
-    commit and the guarded one-way Workflowy mirror (``FM-3``: a mirror failure is a warning, never a rollback).
-    ``store``/``db_path``: a bound store (``oc.sh room pause --db``) is used in place, never the default live one."""
-    from engine.meta import islands
-    from engine.prog.store import ProgRecords, pause_source_sha256
-    from engine.store import Store
-
-    rules = _rules()
-    core, program, pausing = args.core, f"[ap:{args.core}]", not args.undo
-    until = getattr(args, "until", None)
-    bound_store = store is not None or db_path is not None
-    owned = store is None
-    if owned:
-        store = Store.open(db_path)
-    try:
-        ProgRecords.ensure(store)
-        if ProgRecords.engine_typed_migrated_at(store) is None:
-            raise Refusal("not_migrated", "engine_typed cutover pending (prog_meta['engine_typed_migrated_at'] "
-                                          "unset). Nothing written.")
-        async with oc_seal.connected() as wf:
-            root = await oc_seal.read_node(wf, program)
-            reply.data["root_archived"] = root["archived"]
-            if root["error"] == "transient":
-                raise Refusal("transient", f"Workflowy didn't answer ({root['detail']}). Nothing written; press again "
-                                           "later.")
-            if root["error"]:
-                raise Refusal("unreadable", "The program's root isn't in Workflowy or any archive file: its record "
-                                            "can't be read. Nothing written.")
-            reply.say(f"{'PAUSE' if pausing else 'UNPAUSE'} · {program}  {oc_seal.title_of(root['name'], program)}")
-            parsed = oc_seal_status.parse_root(root["note"])
-            if not parsed["program"]:
-                raise Refusal("conflict", f"{program} is not a program ({parsed['identity_error']}). Nothing written.")
-            if root["archived"]:
-                raise Refusal("archived", "Its record has left Workflowy: new work is a new program. Nothing written.")
-            sealed, why = (_sealed_on_store(store, program, now=float(clock())) if bound_store
-                           else await oc_seal_status.sealed_now(core, root["note"], wf.read_note))
-            if sealed == "sealed":
-                raise Refusal("sealed", f"Sealed: Unseal it first ({why}). Nothing written.")
-            if sealed != "open":
-                raise Refusal("transient", f"Can't tell whether it is sealed ({why}). Nothing written; press again "
-                                           "later.")
-            if pausing:
-                await working_now(wf, reply, program)
-            # Pre-verification external-drift fence (Tower B2), BEFORE the no-op checks and before any write.
-            verified_at = ProgRecords.engine_typed_verified_at(store)
-            cutover = ProgRecords.cutover_digests(store).get(program) or {}
-            live_sha = pause_source_sha256(root["note"])
-            if verified_at is None and "pause_sha256" in cutover and live_sha != cutover["pause_sha256"]:
-                raise Refusal("mirror_drift", f"External Workflowy program_pause on {program} drifted before "
-                                              "--verify; run `oc.sh room typed-migrate --verify` / "
-                                              "`--adopt-late-external`. Nothing written.")
-            now = float(clock())
-            existing = ProgRecords.pause(store, program)
-            pause = _pause_view_on_store(store, program, now=now) if existing is not None else None
-            problem = None
-            if existing is not None:
-                if not isinstance(pause, dict) or not pause:
-                    problem = "gave no answer for the pause record it holds"
-                elif "unknown" in pause:
-                    problem = pause["unknown"]
-            if problem is not None:
-                raise Refusal("transient", f"Program Core cannot read {program}'s pause record ({problem}). "
-                                           "Nothing written.")
-            in_force = bool(pause and pause.get("in_force"))
-            if pausing and in_force:
-                reply.data["pause"] = pause
-                return reply.done("already_paused", f"Already paused since {_iso(pause.get('since'))}: nothing "
-                                                   "written.")
-            if not pausing and not in_force:
-                reply.data["pause"] = pause
-                ended = (pause or {}).get("ended")
-                tail = f" (its pause ended by {ended['by']} at {_iso(ended.get('at'))})" if ended else ""
-                return reply.done("not_paused", f"Not paused{tail}: nothing written.")
-            stamp = _iso(now)
-            if pausing:
-                body = {"paused_at": stamp, "by": "Dan", "via": args.via, "why": args.why, "ref": args.ref,
-                        "unpaused_at": None, "unpaused_by": None, "unpaused_via": None}
-                if until is not None:
-                    body["until"] = _iso(until)
-            else:
-                prior = existing.body if existing is not None else {}
-                body = {key: prior.get(key) for key in rules.PAUSE_KEYS}
-                if prior.get("until") is not None:
-                    body["until"] = prior["until"]
-                body.update(unpaused_at=stamp, unpaused_by="Dan", unpaused_via=args.via)
-                if args.ref:
-                    reply.note(f"on Dan's word recorded at {args.ref} (an unpause's ref is reported here, not stored: "
-                               "the block holds no field for it)")
-            if args.dry_run:
-                reply.say("-" * 96 + "\n" + islands.render_program_pause(body) + "\n" + "-" * 96)
-                reply.note(f"would {'edit the program_pause block in place' if mapping_span(root['note']) else 'append the program_pause block'}"
-                           f" in {program}'s root note")
-                reply.data["pause"] = pause
-                return reply.done("would_pause" if pausing else "would_unpause",
-                                  f"DRY RUN — would {'pause' if pausing else 'unpause'} {program} at {stamp} "
-                                  f"(via {args.via}); nothing written.")
-            # SQLite FIRST: the typed record commits before any Workflowy edit, under the held program lock.
-            prog = ProgRecords(store, clock=clock)
-            if pausing:
-                saved = prog.set_pause(program, by="Dan", via=args.via, paused_at=now, why=args.why, ref=args.ref,
-                                       until=until,
-                                       expected_version=existing.version if existing is not None else None)
-            else:
-                saved = prog.clear_pause(program, by="Dan", via=args.via, unpaused_at=now,
-                                         expected_version=existing.version if existing is not None else None)
-            # Guarded one-way Workflowy mirror, strictly AFTER the commit and still under the lock: a live block
-            # that diverged from the last mirrored digest (and is not absent) is preserved with a warning, never
-            # blindly overwritten (Tower B2), while the committed SQLite truth stands.
-            last_sha = ProgRecords.mirror_digest(store, program, "pause")
-            absent_sha = pause_source_sha256("")
-            target_sha = pause_source_sha256(islands.render_program_pause(saved.body))
-            if (verified_at is not None and live_sha != target_sha and live_sha != absent_sha
-                    and (last_sha is None or live_sha != last_sha)):
-                reply.warn("MirrorDriftConflict: Workflowy program_pause diverged from the last mirrored digest; "
-                           "SQLite truth kept and the Workflowy witness preserved")
-            else:
-                mirror = await write_block(wf, reply, core, root["note"], saved.body)
-                if mirror.get("warning"):
-                    reply.warn(f"SQLite pause committed; Workflowy mirror: {mirror['warning']}")
-                elif mirror.get("state") in ("written", "unchanged"):
-                    prog.set_mirror_digest(program, "pause", mirror["target_sha256"])
-            try:
-                reply.data["pause"] = _pause_view_on_store(store, program, now=now)
-            except Refusal:                  # the committed act stands; its projection is still known from the record
-                reply.data["pause"] = rules.pause_now(saved.body, now=now)
-            after = await answer_after(program, reply, store=store if bound_store else None)
-            if after is not None:
-                if after.pause is not None:
-                    reply.data["pause"] = after.pause
-                if bool((after.pause or {}).get("in_force")) != pausing:
-                    reply.warn(f"Program Core reads {after.status} after the write: "
-                               f"{pause_words(after.pause, after.status)}")
-            if pausing:
-                underlying = ((after.pause or {}).get("underlying") if after is not None else None)
-                return reply.done("paused", f"⏸ Paused {program} since {stamp} by Dan (via {args.via})"
-                                            + (f" · underlying {underlying}" if underlying else ""))
-            return reply.done("unpaused", f"▶ Unpaused {program}" + (f": it reads {after.status}" if after else ""))
-    finally:
-        if owned:
-            store.close()
-
-
-async def show_status(args, reply: PauseReply, *, store=None, db_path=None) -> int:
-    """--status: the typed pause record and Program Core's answer over it (``Room.program`` on the same store, so a
-    seal, a resume and real work end the pause exactly as the act reads them), fail-closed; Program Core's view is read
-    for its name/status display only. Writes nothing and takes no lock. ``store``/``db_path``: a bound store is read in
-    place, never the default live one."""
-    from engine.prog.store import ProgRecords
-    from engine.store import Store
-
-    program = f"[ap:{args.core}]"
-    bound_store = store is not None or db_path is not None
+def show_status(
+    args: argparse.Namespace,
+    reply: PauseReply,
+    *,
+    store: Any = None,
+    db_path: str | os.PathLike[str] | None = None,
+) -> int:
+    """Read-only --status strictly from Room.program(P)."""
+    prog_id = args.program_id
+    target_db = db_path if db_path is not None else getattr(args, "db", None)
     owned = store is None
     try:
-        reader = Store.reader(db_path) if owned else store
-    except Exception as error:  # noqa: BLE001 — the typed store is the only authority now
-        raise Refusal("not_migrated", f"The engine store is not readable ({type(error).__name__}: "
-                                       f"{' '.join(str(error).split())[:120]}); pauses are typed records now and "
-                                       "there is no Workflowy-authority fallback.") from None
+        reader = Store.reader(target_db) if owned else store
+    except StoreError as err:
+        raise Refusal("store_error", f"engine store unreadable: {err}") from None
     try:
-        if ProgRecords.engine_typed_migrated_at(reader) is None:
-            raise Refusal("not_migrated", "engine_typed cutover pending (prog_meta['engine_typed_migrated_at'] "
-                                          "unset); pauses are typed records now and there is no Workflowy-authority "
-                                          "fallback.")
-        record = ProgRecords.pause(reader, program)
-        pause = _pause_view_on_store(reader, program, now=float(clock())) if record is not None else None
+        answer = Room.over(reader, clock=clock).program(prog_id, live=False)
     finally:
         if owned:
             reader.close()
-    view = None
+
+    if not answer.get("ok"):
+        raise Refusal(
+            str(answer.get("code") or "unknown_coverage"),
+            str(answer.get("message") or f"Room.program refused for {prog_id}"),
+        )
+    proj = _pause_projection(answer["data"])
+    reply.data["pause"] = proj
+    reply.say(f"PAUSE STATUS · {prog_id}")
+    reply.note(f"paused_until: {proj['paused_until'] if proj['paused_until'] is not None else 'not paused'}")
+    reply.note(f"pause_why: {proj['pause_why'] or 'not recorded'}")
+    reply.note(f"pause_ref: {proj['pause_ref'] or 'not recorded'}")
+    reply.note(f"shows: {proj['shows']}")
+    return reply.done("status", pause_words(proj))
+
+
+# @beacon[
+#   id=oc_pause@act,
+#   slice_labels=opc-basic,opc-program-core,
+#   kind=ast,
+#   comment=Commit programs(paused_until, pause_why, pause_ref) solely via engine.state.programs.set_pause (I-3 session or attested app:<unit>; row existence is the sole precondition), then refresh the program card page via ProgramCards.sync outside the transaction as a non-fatal named warning with zero root-note reads or writes.,
+# ]
+async def act(
+    args: argparse.Namespace,
+    reply: PauseReply,
+    *,
+    store: Any = None,
+    db_path: str | os.PathLike[str] | None = None,
+    env: Mapping[str, Any] | None = None,
+    wf: Any = None,
+    cards_sync: Callable[..., Any] | None = None,
+) -> int:
+    """Set or clear a program pause via programs.set_pause, then refresh the card page one way."""
+    prog_id = args.program_id
+    clearing = bool(args.clear)
+    paused_until = None if clearing else ("forever" if args.forever else args.until)
+    pause_why = None if clearing else getattr(args, "why", None)
+    pause_ref = None if clearing else getattr(args, "ref", None)
+
+    actor_id, attested_actor = _resolve_caller(env)
+    reply.data["via"] = actor_id
+
+    target_db = db_path if db_path is not None else getattr(args, "db", None)
+    owned = store is None
     try:
-        if bound_store:
-            from engine.meta import Meta
-            view = Meta(reader, clock=clock).program(program, index_only=True)
-        else:
-            view = await oc_meta.program_now(program)
-    except Exception as error:  # noqa: BLE001 — the view is display only
-        reply.warn(f"Program Core could not name the program's status ({type(error).__name__}: "
-                   f"{' '.join(str(error).split())[:120]}); the typed pause record below stands")
-    reply.data["pause"] = pause
-    reply.say(f"PAUSE STATUS · {program}  {(getattr(view, 'name', '') or '').strip()}".rstrip())
-    if view is not None:
-        reply.note(f"Program Core, read fresh now: status {view.status}")
-    reply.note("record: " + (json.dumps(record.body, ensure_ascii=False) if record is not None
-                             else "no typed pause record"))
-    if view is not None:
-        for problem in view.problems:
-            if str(problem).startswith(("its program_pause block", "paused since")):
-                reply.warn(problem)
-    return reply.done("status", pause_words(pause, getattr(view, "status", None)))
+        active_store = (Store.reader(target_db) if args.dry_run else Store.open(target_db)) if owned else store
+    except StoreError as err:
+        raise Refusal("store_error", f"engine store unreadable: {err}") from None
 
+    try:
+        if args.dry_run:
+            _check_caller_readonly(active_store, actor_id, attested_actor, env)
+            current = Room.over(active_store, clock=clock).program(prog_id, live=False)
+            if not current.get("ok"):
+                raise Refusal(
+                    str(current.get("code") or "unknown_coverage"),
+                    str(current.get("message") or f"Room.program refused for {prog_id}"),
+                )
+            preview = {
+                "paused_until": paused_until,
+                "pause_why": pause_why,
+                "pause_ref": pause_ref,
+                "shows": current["data"]["shows"],
+            }
+            reply.data["pause"] = preview
+            result_word = "would_clear" if clearing else "would_pause"
+            detail = (
+                f"DRY RUN — would clear pause on {prog_id}; nothing written."
+                if clearing
+                else f"DRY RUN — would pause {prog_id} until {paused_until}; nothing written."
+            )
+            return reply.done(result_word, detail)
 
-# ----------------------------------------------------------------------------- run
-
-
-def _parse_until(value) -> float:
-    """--until as UTC epoch seconds: an ISO-8601 instant (…Z or an explicit offset) or a finite epoch number.
-
-    A value that is neither, or that is not after the writer's clock, is a usage refusal (nothing is read or written).
-    """
-    stamp = None
-    if isinstance(value, (int, float)) and not isinstance(value, bool):
-        stamp = float(value) if math.isfinite(float(value)) else None
-    else:
-        text = str(value).strip()
         try:
-            moment = datetime.fromisoformat(text[:-1] + "+00:00" if text[-1:] in "Zz" else text)
-        except ValueError:
-            moment = None
-        if moment is not None and moment.tzinfo is not None:
-            stamp = moment.timestamp()
-    if stamp is None:
-        raise Refusal("usage", f"--until is a UTC ISO-8601 time (…Z or an explicit offset) or epoch seconds "
-                               f"(got {value!r})")
-    if stamp <= float(clock()):
-        raise Refusal("usage", "--until is in the future: a timed pause expires after it starts")
-    return stamp
+            with active_store.write("state") as tx:
+                programs.set_pause(
+                    tx,
+                    id=prog_id,
+                    paused_until=paused_until,
+                    pause_why=pause_why,
+                    pause_ref=pause_ref,
+                    caller=None if attested_actor else actor_id,
+                    env=env,
+                    attested_actor=attested_actor,
+                )
+        except StateRefused as err:
+            raise Refusal(err.code, err.message) from None
+        except StoreError as err:
+            raise Refusal("store_error", f"engine store write failed: {err}") from None
 
+        reply.wrote("programs.set_pause")
+        after = Room.over(active_store, clock=clock).program(prog_id, live=False)
+        if not after.get("ok"):
+            raise Refusal(
+                str(after.get("code") or "unknown_coverage"),
+                str(after.get("message") or f"Room.program refused after commit for {prog_id}"),
+            )
+        proj = _pause_projection(after["data"])
+        reply.data["pause"] = proj
+    finally:
+        if owned:
+            active_store.close()
 
-def check_args(args) -> None:
-    """Usage rules of the contract; raises Refusal('usage'). Normalizes the program, --via, --why, --ref and --until."""
-    rules = _rules()
-    handle = rules.program_handle(args.program or "")
-    m = re.fullmatch(r"\[ap:([A-Z0-9]{6})\]", handle or "")
-    if not m:
-        raise Refusal("usage", f"give the program ROOT handle, e.g. \"[ap:Y3DWY2]\" (got {args.program!r})")
-    args.core = m.group(1)
-    if args.status:
-        extra = [flag for flag, given in (("--undo", args.undo), ("--by", args.by is not None),
-                                          ("--why", args.why is not None), ("--ref", args.ref is not None),
-                                          ("--until", getattr(args, "until", None) is not None),
-                                          ("--via", args.via is not None), ("--dry-run", args.dry_run)) if given]
-        if extra:
-            raise Refusal("usage", f"--status only reads: {', '.join(extra)} belong to a pause or an unpause")
-        return
-    if args.by != "Dan":
-        raise Refusal("usage", "--by Dan is required: a pause is set or lifted on Dan's word only"
-                               + (f" (got --by {args.by})" if args.by else ""))
-    if args.undo and args.why is not None:
-        raise Refusal("usage", "--why belongs to a pause; an unpause records when, by whom and through which door")
-    args.via = args.via or "cli"
-    if getattr(args, "until", None) is not None:
-        if args.undo:
-            raise Refusal("usage", "--until belongs to a pause; an unpause records when, by whom and through which door")
-        args.until = _parse_until(args.until)
-    if args.why is not None:
-        if "```" in args.why:
-            raise Refusal("usage", "--why may not hold ``` (it would end the block's fence)")
-        args.why = " ".join(args.why.split()) or None
-    if args.ref is not None:
-        ref = rules.program_handle(args.ref)
-        if not ref or not ref.startswith("[ap:"):
-            raise Refusal("usage", f"--ref is one handle, e.g. \"[ap:VTBBAP]\" (got {args.ref!r})")
-        args.ref = ref
+    # Post-commit one-way card-page refresh, strictly outside the store transaction.
+    sync_fn = _default_cards_sync if cards_sync is None else cards_sync
+    try:
+        outcome = sync_fn(wf, prog_id, caller=actor_id)
+        if inspect.isawaitable(outcome):
+            await outcome
+    except (OSError, RuntimeError, StoreError, Refusal) as err:
+        reply.warn(f"card page sync failed ({type(err).__name__}: {err}); committed pause stands")
+
+    if clearing:
+        return reply.done("cleared", f"Cleared pause on {prog_id} · shows {proj['shows']}")
+    return reply.done("paused", f"Paused {prog_id} until {paused_until} · shows {proj['shows']}")
 
 
 # @beacon[
 #   id=oc_pause@run,
-#   slice_labels=opc-basic,opc-history,opc-program-core,
+#   slice_labels=opc-basic,opc-program-core,
 #   kind=ast,
-#   comment=Route pause and unpause through the seal's own program lock around the SQLite-first ProgRecords write and the guarded one-way islands mirror (--until admitted as an optional timed expiry); status reads the typed record fail-closed with no Workflowy-authority fallback; refuse a Conductor that no longer holds the program before the lock; return the program-level pause reading and typed reply without confusing pause with native session completion.,
+#   comment=CLI runner for oc.sh pause: validates arguments, dispatches --status to Room.program(P) and --until/--forever/--clear to programs.set_pause plus non-fatal post-commit card-page sync, formatting one JSON or human reply.,
 # ]
-async def run(args: argparse.Namespace) -> int:
-    """One pause, unpause or status; the contract's reply and exit code. With --json exactly one JSON object reaches
-    stdout, whatever happens: every other print goes to stderr, and an unexpected error is a refusal."""
-    out = sys.stdout
+async def run(
+    args: argparse.Namespace,
+    *,
+    store: Any = None,
+    db_path: str | os.PathLike[str] | None = None,
+    env: Mapping[str, Any] | None = None,
+    wf: Any = None,
+    cards_sync: Callable[..., Any] | None = None,
+    out=None,
+) -> int:
+    """Execute one pause, clear, or status command with structured JSON or text output."""
+    dest = sys.stdout if out is None else out
     with contextlib.redirect_stdout(sys.stderr) if args.json else contextlib.nullcontext():
-        action = "status" if args.status else "unpause" if args.undo else "pause"
-        reply = PauseReply(action, "", None if args.status else (args.via or "cli"), args.json, out)
+        action = "status" if args.status else ("clear" if args.clear else "pause")
+        reply = PauseReply(action, "", None, bool(args.json), dest)
         try:
             check_args(args)
-            reply.data.update(core=args.core, program=f"[ap:{args.core}]")
+            reply.data.update(core=args.core, program=args.program_id)
             if args.status:
-                return await show_status(args, reply)
-            if not args.dry_run:
-                from conductor_fence import require_conductor_hold
-                require_conductor_hold(f"[ap:{args.core}]")   # a retired Conductor pauses or unpauses nothing
-            async with oc_seal.program_lock(args.core, oc_seal.LOCK_SECONDS):
-                return await act(args, reply)
+                return show_status(args, reply, store=store, db_path=db_path)
+            return await act(args, reply, store=store, db_path=db_path, env=env, wf=wf, cards_sync=cards_sync)
         except Refusal as refusal:
             return reply.refuse(refusal)
-        except Exception as error:  # noqa: BLE001 — never a traceback in place of the reply
+        except Exception as error:  # noqa: BLE001 — surface unexpected failure in reply envelope
+            if isinstance(error, (AttributeError, TypeError, ModuleNotFoundError)):
+                raise
             traceback.print_exc(file=sys.stderr)
             return reply.refuse(oc_seal.unexpected(error, reply))
 
 
 def parser() -> argparse.ArgumentParser:
+    from oc_common import prose_flag
+
     ap = argparse.ArgumentParser(
-        prog="oc.sh pause", usage=USAGE,
-        description="⏸ Pause or ▶ Unpause a program on Dan's word, or say whether it is paused (Program Core's "
-                    "answer). The record is the root note's program_pause block; this script is its only writer "
-                    "(the contract is in this script's docstring).")
-    ap.add_argument("program", nargs="?", help="the program ROOT handle, [ap:CORE] or CORE")
-    ap.add_argument("--by", help="always Dan: a pause is set or lifted on Dan's word only")
-    prose_flag(ap, "--why", help="a pause only: why Dan set it aside, one line")
-    ap.add_argument("--ref", help='one handle, "[ap:…]": the record of Dan\'s word')
-    ap.add_argument("--until", help="optional pause expiry: a UTC ISO-8601 time (…Z) or epoch seconds")
-    ap.add_argument("--via", choices=VIAS, help="the door: app:desktop · app:phone · cli (default)")
-    ap.add_argument("--undo", action="store_true", help="▶ Unpause")
-    ap.add_argument("--status", action="store_true", help="Program Core's answer, read fresh; writes nothing")
-    ap.add_argument("--json", action="store_true", help="one JSON object on stdout; the transcript on stderr")
-    ap.add_argument("--dry-run", action="store_true", help="check every precondition and show the block; write "
-                                                           "nothing")
+        prog="oc.sh pause",
+        usage=USAGE,
+        description="Set, clear, or inspect a program's pause in engine.sqlite3.",
+    )
+    ap.add_argument("program", help='bracketed program handle, e.g. "[ap:Y3DWY2]"')
+    mode = ap.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--until", help="pause expiry: UTC ISO-8601 (…Z or offset) or finite epoch seconds")
+    mode.add_argument("--forever", action="store_true", help="pause until explicitly cleared")
+    mode.add_argument("--clear", action="store_true", help="clear the program's pause, why, and ref")
+    mode.add_argument("--status", action="store_true", help="read pause state from Room; writes nothing")
+    prose_flag(ap, "--why", help="why the program is paused, one line")
+    ap.add_argument("--ref", help='one bracketed "[ap:CORE]" handle for Dan\'s word')
+    ap.add_argument("--db", help="explicit engine store path")
+    ap.add_argument("--json", action="store_true", help="print one JSON object on stdout; transcript on stderr")
+    ap.add_argument("--dry-run", action="store_true", help="validate arguments, caller, and row; write nothing")
     return ap
 
 
-def main() -> None:
-    sys.exit(asyncio.run(run(parser().parse_args())))
+def main(argv: Sequence[str] | None = None) -> int:
+    return asyncio.run(run(parser().parse_args(argv)))
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())
