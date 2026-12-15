@@ -34,6 +34,10 @@ def _setup_env(tmp_path: Path, **cfg_overrides) -> tuple[Store, Path, Path, str]
     store = Store.open(tmp_path / "engine.sqlite3")
     state_schema.ensure(store)
     login_schema.ensure(store)
+    from engine.purge import schema as purge_schema
+    from engine.supervision import schema as supervision_schema
+    purge_schema.ensure(store)
+    supervision_schema.ensure(store)
 
     folder_b = tmp_path / ".claude-work"
     folder_b.mkdir(exist_ok=True)

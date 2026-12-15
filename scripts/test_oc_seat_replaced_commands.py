@@ -40,6 +40,8 @@ def _make_store_and_room(tmp_path: Path) -> tuple[Store, Room]:
     state_schema.ensure(store)
     purge_schema.ensure(store)
     supervision_schema.ensure(store)
+    from engine.login import schema as login_schema
+    login_schema.ensure(store)
     Allocator(store)
     return store, Room.over(store)
 

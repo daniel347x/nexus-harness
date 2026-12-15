@@ -77,6 +77,14 @@ class _WatchableRoom:
 def _setup_store() -> tuple[Store, Room]:
     store = Store.memory()
     schema.ensure(store)
+    from engine.alloc.store import Allocator
+    from engine.login import schema as login_schema
+    from engine.purge import schema as purge_schema
+    from engine.supervision import schema as supervision_schema
+    purge_schema.ensure(store)
+    supervision_schema.ensure(store)
+    login_schema.ensure(store)
+    Allocator(store)
     with store.write("state") as tx:
         tx.execute(
             """INSERT INTO sessions (id, engine, role, program_kind, close_on_done, seat, seat_number, holds_seat, covered_seq, started_at)

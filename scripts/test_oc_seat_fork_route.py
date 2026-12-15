@@ -73,6 +73,12 @@ def _install_test_ownership(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, 
 def _seed_store():
     store = Store.memory()
     schema.ensure(store)
+    from engine.login import schema as login_schema
+    from engine.purge import schema as purge_schema
+    from engine.supervision import schema as supervision_schema
+    purge_schema.ensure(store)
+    supervision_schema.ensure(store)
+    login_schema.ensure(store)
     b_hash = hashlib.sha256(b"bind-sec").hexdigest()
     with store.write("state") as tx:
         tx.execute(

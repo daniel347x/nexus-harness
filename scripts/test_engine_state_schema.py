@@ -414,6 +414,7 @@ def test_only_state_writes_the_three_tables():
         assert other_modules == [
             "engine", "seats", "desk", "alloc", "mark", "prog", "relay", "warm",
             "optimizer", "purge", "supervision", "operations", "dev_roots", "snapshots",
+            "login",
         ]
         refused_writes = (
             "INSERT INTO programs(id) VALUES ('[ap:P99999]')",
@@ -735,12 +736,13 @@ def test_field_rows_name_each_column_once():
     with DEFAULT_OWNERSHIP_CONFIG.open("rb") as fh:
         data = tomllib.load(fh)
 
-    # P1's 9 B4 jobs + F4's optimizer + Unit 4 4b+4c's engine-alert & infra-watch + Unit 7 7i-a's 4 F2 jobs + Unit 4 4c-f5's phone-links (17 landed actors).
+    # P1's 9 B4 jobs + F4's optimizer + Unit 4 4b+4c's engine-alert & infra-watch + Unit 7 7i-a's 4 F2 jobs
+    # + Unit 4 4c-f5's phone-links + Unit 3 3l's login-watch (18 landed actors; oc-tripwire carries interrupt_all).
     expected_actors = {
         "oc-boom.service": ("job:oc-boom", ["own_failure", "notice"]),
         "oc-allocator-loop.service": ("job:oc-allocator-loop", ["own_failure"]),
         "oc-memory-cap-watch.service": ("job:oc-memory-cap-watch", ["own_failure", "notice"]),
-        "oc-tripwire.service": ("job:oc-tripwire", ["own_failure", "notice"]),
+        "oc-tripwire.service": ("job:oc-tripwire", ["own_failure", "notice", "interrupt_all"]),
         "usage-db-build.service": ("job:usage-db-build", ["own_failure", "notice"]),
         "oc-upgrade-watch.service": ("job:oc-upgrade-watch", ["own_failure", "notice"]),
         "oc-base-warm.service": ("job:oc-base-warm", ["own_failure", "warm_prompt"]),
@@ -754,11 +756,12 @@ def test_field_rows_name_each_column_once():
         "oc-engine-retention.service": ("job:oc-engine-retention", ["own_failure", "drop_body"]),
         "oc-archive-daily.service": ("job:oc-archive-daily", ["own_failure", "notice", "dev_artifacts_clean"]),
         "oc-phone-links.service": ("job:oc-phone-links", ["own_failure"]),
+        "oc-login-watch.service": ("job:oc-login-watch", ["own_failure", "notice", "login_resume", "use_account"]),
     }
     raw_actors = data.get("non_session_actors")
-    assert isinstance(raw_actors, list) and len(raw_actors) == 17
+    assert isinstance(raw_actors, list) and len(raw_actors) == 18
     loaded_actors = load_non_session_actors(DEFAULT_OWNERSHIP_CONFIG)
-    assert len(loaded_actors) == 17
+    assert len(loaded_actors) == 18
     assert {u: (row["id"], row["acts"]) for u, row in loaded_actors.items()} == expected_actors
     assert {u for u, row in loaded_actors.items() if "close" in row["acts"]} == {
         "oc-engine-daily.service", "oc-mem-claims.service", "oc-optimizer.service",

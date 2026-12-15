@@ -76,6 +76,12 @@ def _write_claude_status(sessions_dir: Path, pid: int, payload: dict[str, Any] |
 def _make_state_store() -> Store:
     store = Store.memory()
     ensure_state(store)
+    from engine.login import schema as login_schema
+    from engine.purge import schema as purge_schema
+    from engine.supervision import schema as supervision_schema
+    purge_schema.ensure(store)
+    supervision_schema.ensure(store)
+    login_schema.ensure(store)
     return store
 
 
