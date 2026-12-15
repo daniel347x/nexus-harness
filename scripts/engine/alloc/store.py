@@ -28,6 +28,10 @@ UNSET = object()
 STATES = frozenset(("active", "paused", "stopped", "halted"))
 QUEUE_CLASSES = frozenset({"critical", "important", "background"})
 QUEUE_CARES = frozenset({"strict", "careful", "flexible", "open"})
+HOLD_RELEASE_KINDS = frozenset({"resume", "manual", "sealed", "at"})
+HOLD_STATES = frozenset({"active", "released", "lifted"})
+LADDER_SCOPE_KINDS = frozenset({"global", "crunch_overlay", "program"})
+LADDER_TIERS = frozenset({"preferred", "acceptable", "last_resort"})
 FAMILIES = frozenset((
     "claude", "chatgpt", "grok", "kimi", "glm", "go", "ollama", "cmdcode",
     "opendesign", "neon", "openrouter",
@@ -62,11 +66,106 @@ class PruneResult:
 
 
 def canonical_program(program):
-    text = str(program or "").strip().removeprefix("program:")
-    match = re.fullmatch(r"\[ap:([A-Za-z0-9]+)\]|([A-Za-z0-9]+)", text, re.I)
+    if not isinstance(program, str):
+        raise ValueError("expected a program AP handle")
+    text = program.strip().removeprefix("program:")
+    match = re.fullmatch(r"\[ap:([A-Za-z0-9]{3,})\]|([A-Za-z0-9]{3,})", text, re.I)
     if not match:
         raise ValueError("expected a program AP handle")
     return f"[ap:{(match[1] or match[2]).upper()}]"
+
+
+def _parse_optional_program(program) -> str | None:
+    if program is None:
+        return None
+    return canonical_program(program)
+
+
+def _try_ap_program(value) -> str | None:
+    if not isinstance(value, str):
+        return None
+    text = value.strip()
+    if not text.lower().startswith(("[ap:", "program:[ap:")):
+        return None
+    return canonical_program(text)
+
+
+def _normalize_role_key(value) -> str:
+    return " ".join(str(value).replace("_", " ").replace("-", " ").casefold().split())
+
+
+def _authorize_alloc_act(tx, *, allowed_seats, caller=None, env=None) -> tuple[str, str]:
+    """Attest caller inside `tx` via I-3 check_caller and verify holds(tx, caller, seat)."""
+    from ..state import StateRefused, sessions as state_sessions
+
+    caller_row = state_sessions.check_caller(tx, caller, env)
+    sid = str(caller_row["id"])
+    seats = tuple(dict.fromkeys(s for s in allowed_seats if s))
+    for seat in seats:
+        if state_sessions.holds(tx, sid, seat):
+            return sid, seat
+    raise StateRefused(
+        "no_authority",
+        f"session {sid!r} holds none of {', '.join(seats)}",
+    )
+
+
+def _program_is_sealed(store, tx, program: str) -> bool:
+    """Read Room.program(program, tx=tx, live=False); True iff lifecycle=='sealed', False on not_found, raises on error."""
+    from ..room import Room
+
+    ans = Room.over(store).program(program, tx=tx, live=False)
+    if not isinstance(ans, dict):
+        raise CoverageError(f"Room.program({program}) returned invalid envelope")
+    if ans.get("error") or ans.get("ok") is False:
+        err = ans.get("error")
+        code = err.get("code") if isinstance(err, dict) else ans.get("code")
+        if code == "not_found":
+            return False
+        raise CoverageError(f"Room.program({program}) failed: {err}")
+    data = ans.get("data")
+    if not isinstance(data, dict):
+        raise CoverageError(f"Room.program({program}) returned invalid data")
+    return data.get("lifecycle") == "sealed"
+
+
+def _check_program_not_sealed(store, tx, program: str) -> None:
+    """R6 (b): refuse program_already_sealed if Room.program(program, tx) reads sealed."""
+    from ..state import StateRefused
+
+    if _program_is_sealed(store, tx, program):
+        raise StateRefused("program_already_sealed", f"program {program} is already sealed")
+
+
+def _reject_unknown_keys(mapping, *, allowed, where: str, extra=()) -> None:
+    if not isinstance(mapping, Mapping):
+        return
+    permitted = frozenset(allowed) | frozenset(extra)
+    unknown = sorted(set(mapping) - permitted)
+    if unknown:
+        raise ValueError(f"{where}: unsupported field(s): {', '.join(unknown)}")
+
+
+def _normalize_rung_row(rung, *, ladder_id: str) -> dict:
+    if isinstance(rung, LadderRung):
+        row = rung.to_row()
+    elif isinstance(rung, Mapping):
+        _reject_unknown_keys(rung, allowed=TABLE_COLUMNS["alloc_ladder_rungs"], where="alloc_ladder_rungs")
+        row = dict(rung)
+    else:
+        raise ValueError("rung must be a LadderRung or mapping")
+    row.setdefault("ladder_id", ladder_id)
+    if row["ladder_id"] != ladder_id:
+        raise ValueError(f"rung ladder_id {row['ladder_id']!r} does not match {ladder_id!r}")
+    tier = row.get("tier")
+    if tier not in LADDER_TIERS:
+        raise ValueError(f"alloc_ladder_rungs.tier must be one of {sorted(LADDER_TIERS)}, got {tier!r}")
+    row.setdefault("model", "")
+    row.setdefault("effort", "")
+    row.setdefault("account", "")
+    row.setdefault("route_pool", "")
+    row.setdefault("banned", 0)
+    return row
 
 
 def _number(value, name):
@@ -249,7 +348,7 @@ def _update_row(tx, table, key, data, expected_version=UNSET):
 #   id=engine-alloc@Allocator,
 #   slice_labels=opc-allocator,opc-mail,opc-engine,
 #   kind=ast,
-#   comment=Sole writer of the allocator's 11 step-4 SQLite tables (floors 4/4, zero look tables, zero legacy import gate, zero engine_events writes): owns kept queue/hold/spike/ladder mutators, directive commit on ('alloc', 'state'), and the bounded keep-job passes reconcile_step(limit=50) and prune_step(limit=50) over alloc's own rows only.,
+#   comment=Sole writer of the allocator's step-4 SQLite tables: fences all 12 queue/hold/spike/ladder mutators inside Store.write('alloc') via I-3 check_caller and holds with R6 (b) sealed checks and R14 program-ladder role uniqueness, provides R6 (a) Allocator.on_program_sealed(tx, program, caller) for ('alloc', 'state') seals, owns directive commit on ('alloc', 'state'), and runs bounded keep-job passes reconcile_step(limit=50) and prune_step(limit=50).,
 # ]
 class Allocator:
     """The sole writer of the allocator's step-4 SQLite tables."""
@@ -297,12 +396,14 @@ class Allocator:
         closed_families=UNSET,
         line_summary=UNSET,
         message_body: str | None = None,
-        updated_by: str = "allocator",
+        updated_by: str | None = None,
         now=None,
         env=None,
         mail=None,
     ):
         """Commit a step-4 directive, policy row, and Mail steer in one ``('alloc', 'state')`` transaction."""
+        if not isinstance(updated_by, str) or not updated_by.strip():
+            raise ValueError("commit_directive_and_notify requires non-empty updated_by")
         prog = canonical_program(program)
         at = _at(now)
         record = directive if isinstance(directive, DirectiveRecord) else DirectiveRecord(**dict(directive))
@@ -590,84 +691,131 @@ class Allocator:
         }
         return PruneResult(cursor=cursor, deleted=deleted, examined=examined, exhausted=deleted == 0)
 
-    # ------------------------------------------------------------------ conductor helper (replaced by I-3 in 6b)
+    # ------------------------------------------------------------------ R6 (a) seal hook
 
-    def _require_live_conductor(self, tx, program, session):
-        """Re-verify the calling Conductor inside the open transaction; replaced by I-3 fences in 6b."""
+    # @beacon[
+    #   id=engine-alloc@on_program_sealed,
+    #   slice_labels=opc-allocator,opc-engine,opc-program-core,
+    #   kind=ast,
+    #   comment=R6 (a) seal-transaction act run inside a caller's Store.write(('alloc', 'state')): removes the sealed program's alloc_queue row and releases every active sealed hold naming it whose every blocker Room.program(B, tx) reads sealed (released_by=caller); any blocker read error raises to roll back the whole seal.,
+    # ]
+    @staticmethod
+    def on_program_sealed(tx, program: str, caller: str, *, now=None) -> dict:
+        """Remove `program`'s queue row and release active `sealed` holds whose every blocker reads sealed."""
+        from ..state import StateRefused
+
+        tx_mods = getattr(tx, "modules", frozenset())
+        if not ({"alloc", "state"} <= set(tx_mods)):
+            raise StateRefused(
+                "missing_store_module",
+                f"Allocator.on_program_sealed requires ('alloc', 'state') transaction, got {sorted(tx_mods)!r}",
+            )
         prog = canonical_program(program)
-        core_bare = prog[4:-1]
-        if not tx.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND "
-                          "name='meta_programs'").fetchone():
-            raise ConductorRetiredError(f"{prog}: no program authority table")
-        row = tx.execute("SELECT status FROM meta_programs WHERE handle=? OR core=? OR core=?",
-                         (prog, prog, core_bare)).fetchone()
-        if row is None:
-            raise ConductorRetiredError(f"{prog}: no program authority row")
-        if (row["status"] or "").lower() in ("sealed", "closed"):
-            raise ConductorRetiredError(f"{prog}: sealed")
-        if tx.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND "
-                      "name='meta_tenures'").fetchone():
-            tenure = tx.execute("SELECT session, state, until FROM meta_tenures WHERE program=? "
-                                "ORDER BY number DESC LIMIT 1", (prog,)).fetchone()
-            if tenure is not None:
-                alive = (tenure["session"] == session and tenure["until"] is None
-                         and (tenure["state"] or "").lower() not in ("handed_over", "ended", "closed"))
-                if not alive:
-                    raise ConductorRetiredError(f"{prog}: {session} no longer holds the program")
-                return
-        if not tx.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND "
-                          "name='seats_tenures'").fetchone():
-            raise ConductorRetiredError(f"{prog}: no tenure table")
-        cols = {r["name"] for r in tx.execute("PRAGMA table_info(seats_tenures)").fetchall()}
-        if "scope" in cols:
-            scope_val = f"program:{prog}"
-            sql = ("SELECT session FROM seats_tenures WHERE scope=? AND role='conductor' AND session=? "
-                   "AND ended_at IS NULL")
-            if "state" in cols:
-                sql += " AND state='open'"
-            seat = tx.execute(sql, (scope_val, session)).fetchone()
-        else:
-            seat = tx.execute("SELECT session FROM seats_tenures WHERE role=? AND session=? AND ended_at IS NULL",
-                              (prog, session)).fetchone()
-        if seat is None:
-            raise ConductorRetiredError(f"{prog}: {session} holds no live tenure")
+        if not isinstance(caller, str) or not caller.strip():
+            raise ValueError("on_program_sealed requires caller session id")
+        actor = caller.strip()
+        at = _at(now)
 
-    def _check_conductor_programs(self, tx, programs, caller_conductor_session):
-        if not caller_conductor_session:
-            return
-        seen = []
-        for value in programs or ():
-            if value is None:
+        removed_queue = tx.execute(
+            "DELETE FROM alloc_queue WHERE program = ?",
+            (prog,),
+        ).rowcount
+
+        hold_rows = tx.execute(
+            """
+            SELECT DISTINCT h.hold_id
+            FROM alloc_holds h
+            JOIN alloc_hold_blockers b ON b.hold_id = h.hold_id
+            WHERE h.state = 'active'
+              AND h.release_kind = 'sealed'
+              AND b.blocker_program = ?
+            ORDER BY h.hold_id ASC
+            """,
+            (prog,),
+        ).fetchall()
+
+        released_holds: list[str] = []
+        for hrow in hold_rows:
+            hold_id = hrow["hold_id"]
+            blockers = [
+                row["blocker_program"]
+                for row in tx.execute(
+                    "SELECT blocker_program FROM alloc_hold_blockers WHERE hold_id = ? ORDER BY blocker_program ASC",
+                    (hold_id,),
+                ).fetchall()
+            ]
+            if not blockers:
                 continue
-            text = str(value).strip()
-            if not text.startswith(("[ap:", "program:")):
-                continue
-            prog = canonical_program(text)
-            if prog not in seen:
-                seen.append(prog)
-        for prog in seen:
-            self._require_live_conductor(tx, prog, caller_conductor_session)
+            sealed_states = [_program_is_sealed(tx.store, tx, blocker) for blocker in blockers]
+            if all(sealed_states):
+                updated = tx.execute(
+                    """
+                    UPDATE alloc_holds
+                    SET state = 'released',
+                        released_at = ?,
+                        released_by = ?,
+                        version = version + 1,
+                        updated_at = ?,
+                        updated_by = ?
+                    WHERE hold_id = ? AND state = 'active'
+                    """,
+                    (at, actor, at, actor, hold_id),
+                ).rowcount
+                if updated == 1:
+                    released_holds.append(hold_id)
 
-    # ------------------------------------------------------------------ per-table CRUD/CAS mutators
+        return {
+            "program": prog,
+            "removed_queue": removed_queue,
+            "released_holds": released_holds,
+        }
 
-    def create_queue_entry(self, *, row=None, now=None, updated_by: str = "allocator",
-                           caller_conductor_session=None, **fields):
-        """Insert one step-4 queue row; → the stored row mapping."""
+    # ------------------------------------------------------------------ fenced per-table CRUD/CAS mutators (U6-P3, R6 (b), R14)
+
+    def create_queue_entry(self, *, row=None, now=None, caller=None, env=None, **fields):
+        """Insert one step-4 queue row inside an I-3 fenced Store.write('alloc'); → the stored row mapping."""
+        _reject_unknown_keys(row, allowed=TABLE_COLUMNS["alloc_queue"], extra=("start_cmd",), where="create_queue_entry")
+        _reject_unknown_keys(fields, allowed=TABLE_COLUMNS["alloc_queue"], extra=("start_cmd", "now"), where="create_queue_entry")
         at = _at(fields.get("now", now))
         data = _table_content("alloc_queue", row, fields)
         _validate_queue_fields(data, require_declared=True)
-        data.setdefault("updated_at", at)
-        data.setdefault("updated_by", updated_by)
+        prog = _parse_optional_program(data.get("program"))
+        if prog is not None:
+            data["program"] = prog
+        if not data.get("queue_key"):
+            if prog is not None:
+                data["queue_key"] = prog
+            else:
+                raise ValueError("create_queue_entry needs a queue_key")
+        if prog is None:
+            prog_from_key = _try_ap_program(data["queue_key"])
+            if prog_from_key is not None:
+                prog = prog_from_key
+                data["program"] = prog
+                data["queue_key"] = prog
+        data.setdefault("words", "")
+        data.setdefault("note", "")
+        data.setdefault("state", "active")
+        data.setdefault("unlined", 0)
+        data.setdefault("audit_final", 0)
+        data.setdefault("start_cmd_json", [])
+        data.setdefault("sort_order", 0)
         data.setdefault("version", 1)
+        allowed = ("role:primary", "role:allocator", f"program:{prog}") if prog else ("role:primary", "role:allocator")
         with self.store.write("alloc") as tx:
-            self._check_conductor_programs(tx, [data.get("program"), data.get("queue_key")],
-                                           caller_conductor_session)
+            actor_sid, _seat = _authorize_alloc_act(tx, allowed_seats=allowed, caller=caller, env=env)
+            if prog is not None:
+                _check_program_not_sealed(self.store, tx, prog)
+            data["updated_at"] = at
+            data["updated_by"] = actor_sid
             _insert_row(tx, "alloc_queue", data)
         return data
 
     def set_queue_entry(self, *, queue_key, row=None, expected_version=UNSET, now=None,
-                        updated_by: str = "allocator", caller_conductor_session=None, **fields):
-        """Version-CAS update of one queue row; → the row mapping written."""
+                        caller=None, env=None, **fields):
+        """Version-CAS update of one queue row inside an I-3 fenced Store.write('alloc'); → the row mapping written."""
+        _reject_unknown_keys(row, allowed=TABLE_COLUMNS["alloc_queue"], extra=("start_cmd",), where="set_queue_entry")
+        _reject_unknown_keys(fields, allowed=TABLE_COLUMNS["alloc_queue"], extra=("start_cmd", "now"), where="set_queue_entry")
         at = _at(fields.get("now", now))
         data = _table_content("alloc_queue", row, fields)
         _validate_queue_fields(data, require_declared=False)
@@ -675,26 +823,41 @@ class Allocator:
         key = queue_key or data.pop("queue_key", None)
         if not key:
             raise ValueError("set_queue_entry needs a queue_key")
-        data.setdefault("updated_at", at)
-        data.setdefault("updated_by", updated_by)
+        if "program" in data:
+            data["program"] = _parse_optional_program(data["program"])
         with self.store.write("alloc") as tx:
-            if caller_conductor_session:
-                existing = tx.execute("SELECT program FROM alloc_queue WHERE queue_key=?", (key,)).fetchone()
-                self._check_conductor_programs(
-                    tx, [existing["program"] if existing else None, data.get("program"), key],
-                    caller_conductor_session)
+            existing = tx.execute("SELECT program FROM alloc_queue WHERE queue_key=?", (key,)).fetchone()
+            progs = []
+            for candidate in (
+                existing["program"] if existing is not None else None,
+                data.get("program"),
+                _try_ap_program(key) if existing is None else None,
+            ):
+                if candidate is not None and candidate not in progs:
+                    progs.append(candidate)
+            allowed = (
+                ("role:primary", "role:allocator", f"program:{progs[0]}")
+                if len(progs) == 1
+                else ("role:primary", "role:allocator")
+            )
+            actor_sid, _seat = _authorize_alloc_act(tx, allowed_seats=allowed, caller=caller, env=env)
+            for prog in progs:
+                _check_program_not_sealed(self.store, tx, prog)
+            data["updated_at"] = at
+            data["updated_by"] = actor_sid
             _update_row(tx, "alloc_queue", {"queue_key": key}, data, expected_version)
         return data
 
-    def remove_queue_entry(self, *, queue_key, expected_version=UNSET, now=None,
-                           caller_conductor_session=None):
-        """Delete one queue row after its version check; → rows removed."""
+    def remove_queue_entry(self, *, queue_key, expected_version=UNSET, now=None, caller=None, env=None):
+        """Delete one queue row after I-3 authorization and version check; → rows removed."""
         _at(now)
+        if not queue_key:
+            raise ValueError("remove_queue_entry needs a queue_key")
         with self.store.write("alloc") as tx:
-            if caller_conductor_session:
-                existing = tx.execute("SELECT program FROM alloc_queue WHERE queue_key=?", (queue_key,)).fetchone()
-                self._check_conductor_programs(tx, [existing["program"] if existing else None, queue_key],
-                                               caller_conductor_session)
+            existing = tx.execute("SELECT program FROM alloc_queue WHERE queue_key=?", (queue_key,)).fetchone()
+            prog = existing["program"] if existing is not None else _try_ap_program(queue_key)
+            allowed = ("role:primary", "role:allocator", f"program:{prog}") if prog else ("role:primary", "role:allocator")
+            _authorize_alloc_act(tx, allowed_seats=allowed, caller=caller, env=env)
             sql = "DELETE FROM alloc_queue WHERE queue_key=?"
             args = [queue_key]
             if expected_version is not UNSET:
@@ -705,177 +868,414 @@ class Allocator:
                 raise ConflictError("alloc_queue: stale version or missing row")
         return removed
 
-    def create_hold(self, *, row=None, now=None, updated_by: str = "allocator",
-                    caller_conductor_session=None, **fields):
-        """Insert one step-4 hold row; → the stored row mapping."""
+    def create_hold(self, *, row=None, now=None, caller=None, env=None, blockers=UNSET, **fields):
+        """Insert one step-4 hold row with I-3 attested owner_seat/created_by and R6 (b) sealed checks."""
+        from ..state import StateRefused
+
+        _reject_unknown_keys(row, allowed=TABLE_COLUMNS["alloc_holds"], extra=("blockers",), where="create_hold")
+        _reject_unknown_keys(fields, allowed=TABLE_COLUMNS["alloc_holds"], extra=("now",), where="create_hold")
         at = _at(fields.get("now", now))
         data = _table_content("alloc_holds", row, fields)
-        data.setdefault("updated_at", at)
-        data.setdefault("updated_by", updated_by)
+        if not data.get("hold_id"):
+            raise ValueError("create_hold needs a hold_id")
+        if not data.get("queue_key"):
+            raise ValueError("create_hold needs a queue_key")
+        release_kind = data.get("release_kind")
+        if not isinstance(release_kind, str) or release_kind not in HOLD_RELEASE_KINDS:
+            raise ValueError(f"unknown_release_kind: {release_kind!r}")
+        if release_kind == "at":
+            if data.get("release_at") is None:
+                raise ValueError("release_kind='at' requires release_at")
+            data["release_at"] = _number(data["release_at"], "release_at")
+        else:
+            if data.get("release_at") is not None:
+                raise ValueError(f"release_kind={release_kind!r} must not set release_at")
+            data["release_at"] = None
+
+        raw_blockers = (row.get("blockers") if isinstance(row, Mapping) and "blockers" in row else ()) if blockers is UNSET else (blockers or ())
+        if isinstance(raw_blockers, str):
+            raw_blockers = [raw_blockers]
+        blocker_list = list(dict.fromkeys(canonical_program(b) for b in raw_blockers))
+        if release_kind == "sealed":
+            if not blocker_list:
+                raise ValueError("sealed hold requires at least one blocker program")
+        elif blocker_list:
+            raise ValueError(f"release_kind={release_kind!r} does not take blockers")
+
+        prog = _parse_optional_program(data.get("program"))
+        if prog is not None:
+            data["program"] = prog
+        data.setdefault("state", "active")
+        if data["state"] not in HOLD_STATES:
+            raise ValueError(f"unknown hold state: {data['state']!r}")
+        data.setdefault("reason_text", "")
+        data["held_at"] = _number(data["held_at"], "held_at") if data.get("held_at") is not None else at
         data.setdefault("version", 1)
+
         with self.store.write("alloc") as tx:
-            if caller_conductor_session:
-                program, qrow = data.get("program"), None
-                if program is None and data.get("queue_key"):
-                    qrow = tx.execute("SELECT program FROM alloc_queue WHERE queue_key=?",
-                                      (data["queue_key"],)).fetchone()
-                self._check_conductor_programs(tx, [program, qrow["program"] if qrow else None,
-                                                    data.get("queue_key")], caller_conductor_session)
+            eff_prog = prog
+            if eff_prog is None:
+                qrow = tx.execute("SELECT program FROM alloc_queue WHERE queue_key=?", (data["queue_key"],)).fetchone()
+                if qrow is not None and qrow["program"] is not None:
+                    eff_prog = qrow["program"]
+                else:
+                    eff_prog = _try_ap_program(data["queue_key"])
+            allowed = (
+                ("role:primary", "role:allocator", f"program:{eff_prog}")
+                if eff_prog
+                else ("role:primary", "role:allocator")
+            )
+            actor_sid, owner_seat = _authorize_alloc_act(tx, allowed_seats=allowed, caller=caller, env=env)
+            if eff_prog is not None:
+                _check_program_not_sealed(self.store, tx, eff_prog)
+            if release_kind == "sealed" and data["state"] == "active":
+                sealed_flags = [_program_is_sealed(self.store, tx, b) for b in blocker_list]
+                if all(sealed_flags):
+                    raise StateRefused(
+                        "all_blockers_already_sealed",
+                        f"all blockers are already sealed: {', '.join(blocker_list)}",
+                    )
+            data["owner_seat"] = owner_seat
+            data["created_by"] = actor_sid
+            data["updated_at"] = at
+            data["updated_by"] = actor_sid
             _insert_row(tx, "alloc_holds", data)
-            if "blockers" in fields and fields["blockers"] is not UNSET:
-                for blocker in fields["blockers"] or ():
-                    _insert_row(tx, "alloc_hold_blockers",
-                                {"hold_id": data["hold_id"], "blocker_program": canonical_program(blocker)})
+            for blocker in blocker_list:
+                _insert_row(tx, "alloc_hold_blockers", {"hold_id": data["hold_id"], "blocker_program": blocker})
         return data
 
     def set_hold(self, *, hold_id, row=None, expected_version=UNSET, now=None,
-                 updated_by: str = "allocator", caller_conductor_session=None, **fields):
-        """Version-CAS update of one hold row."""
+                 caller=None, env=None, blockers=UNSET, **fields):
+        """Version-CAS update of one hold row with I-3 attestation and R6 (b) sealed checks."""
+        from ..state import StateRefused
+
+        _reject_unknown_keys(row, allowed=TABLE_COLUMNS["alloc_holds"], where="set_hold")
+        _reject_unknown_keys(fields, allowed=TABLE_COLUMNS["alloc_holds"], extra=("now",), where="set_hold")
         at = _at(fields.get("now", now))
         data = _table_content("alloc_holds", row, fields)
         data.pop("version", None)
+        data.pop("owner_seat", None)
+        data.pop("created_by", None)
         key = hold_id or data.pop("hold_id", None)
         if not key:
             raise ValueError("set_hold needs a hold_id")
-        data.setdefault("updated_at", at)
-        data.setdefault("updated_by", updated_by)
+        if "program" in data:
+            data["program"] = _parse_optional_program(data["program"])
+        if "release_kind" in data:
+            rk = data["release_kind"]
+            if not isinstance(rk, str) or rk not in HOLD_RELEASE_KINDS:
+                raise ValueError(f"unknown_release_kind: {rk!r}")
+        if "state" in data and data["state"] not in HOLD_STATES:
+            raise ValueError(f"unknown hold state: {data['state']!r}")
+        if "release_at" in data and data["release_at"] is not None:
+            data["release_at"] = _number(data["release_at"], "release_at")
+
+        new_blockers: list[str] | None = None
+        if blockers is not UNSET:
+            raw_blockers = [blockers] if isinstance(blockers, str) else list(blockers or ())
+            new_blockers = list(dict.fromkeys(canonical_program(b) for b in raw_blockers))
+
         with self.store.write("alloc") as tx:
-            if caller_conductor_session:
-                hrow = tx.execute("SELECT program, queue_key FROM alloc_holds WHERE hold_id=?", (key,)).fetchone()
-                self._check_conductor_programs(
-                    tx, [hrow["program"] if hrow else None, data.get("program"),
-                         hrow["queue_key"] if hrow else None], caller_conductor_session)
+            hrow = tx.execute("SELECT * FROM alloc_holds WHERE hold_id=?", (key,)).fetchone()
+            progs = []
+            if hrow is not None:
+                if hrow["program"] is not None:
+                    progs.append(hrow["program"])
+                else:
+                    qrow = tx.execute("SELECT program FROM alloc_queue WHERE queue_key=?", (hrow["queue_key"],)).fetchone()
+                    if qrow is not None and qrow["program"] is not None:
+                        progs.append(qrow["program"])
+            if data.get("program") is not None and data["program"] not in progs:
+                progs.append(data["program"])
+            allowed = (
+                ("role:primary", "role:allocator", f"program:{progs[0]}")
+                if len(progs) == 1
+                else ("role:primary", "role:allocator")
+            )
+            actor_sid, _seat = _authorize_alloc_act(tx, allowed_seats=allowed, caller=caller, env=env)
+            if hrow is None:
+                raise ConflictError("alloc_holds: stale version or missing row")
+            eff_prog = data["program"] if "program" in data else (progs[0] if progs else None)
+            eff_kind = data.get("release_kind", hrow["release_kind"])
+            eff_state = data.get("state", hrow["state"])
+            if new_blockers is not None:
+                eff_blockers = new_blockers
+            else:
+                eff_blockers = [
+                    r["blocker_program"]
+                    for r in tx.execute(
+                        "SELECT blocker_program FROM alloc_hold_blockers WHERE hold_id=? ORDER BY blocker_program",
+                        (key,),
+                    ).fetchall()
+                ]
+            if eff_kind == "sealed" and not eff_blockers:
+                raise ValueError("sealed hold requires at least one blocker program")
+            if eff_kind != "sealed" and new_blockers:
+                raise ValueError(f"release_kind={eff_kind!r} does not take blockers")
+            if eff_prog is not None:
+                _check_program_not_sealed(self.store, tx, eff_prog)
+            if eff_kind == "sealed" and eff_state == "active":
+                sealed_flags = [_program_is_sealed(self.store, tx, b) for b in eff_blockers]
+                if all(sealed_flags):
+                    raise StateRefused(
+                        "all_blockers_already_sealed",
+                        f"all blockers are already sealed: {', '.join(eff_blockers)}",
+                    )
+            data["updated_at"] = at
+            data["updated_by"] = actor_sid
             _update_row(tx, "alloc_holds", {"hold_id": key}, data, expected_version)
+            if new_blockers is not None:
+                tx.execute("DELETE FROM alloc_hold_blockers WHERE hold_id=?", (key,))
+                for blocker in new_blockers:
+                    _insert_row(tx, "alloc_hold_blockers", {"hold_id": key, "blocker_program": blocker})
         return data
 
-    def lift_hold(self, *, hold_id, reason: str = "", now=None, updated_by: str = "manager",
-                  expected_version=UNSET, caller_conductor_session=None):
-        """Release one hold by hand; → the stored row mapping."""
+    def lift_hold(self, *, hold_id, reason: str = "", now=None, expected_version=UNSET, caller=None, env=None):
+        """Release one hold by hand under I-3 attestation; → the stored row mapping."""
         at = _at(now)
         with self.store.write("alloc") as tx:
             row = tx.execute("SELECT * FROM alloc_holds WHERE hold_id=?", (hold_id,)).fetchone()
+            prog = None
+            if row is not None:
+                prog = row["program"]
+                if prog is None:
+                    qrow = tx.execute("SELECT program FROM alloc_queue WHERE queue_key=?", (row["queue_key"],)).fetchone()
+                    if qrow is not None:
+                        prog = qrow["program"]
+            allowed = ("role:primary", "role:allocator", f"program:{prog}") if prog else ("role:primary", "role:allocator")
+            actor_sid, _seat = _authorize_alloc_act(tx, allowed_seats=allowed, caller=caller, env=env)
             if row is None:
                 raise ConflictError("unknown_hold")
             if expected_version is not UNSET and row["version"] != expected_version:
                 raise ConflictError("stale_hold_version")
-            if caller_conductor_session:
-                programs = [row["program"]]
-                if row["program"] is None:
-                    qrow = tx.execute("SELECT program FROM alloc_queue WHERE queue_key=?",
-                                      (row["queue_key"],)).fetchone()
-                    programs.append(qrow["program"] if qrow else None)
-                self._check_conductor_programs(tx, programs, caller_conductor_session)
-            tx.execute("UPDATE alloc_holds SET state='lifted', released_at=?, released_by=?, reason_text=?, "
-                       "version=version+1, updated_at=?, updated_by=? WHERE hold_id=?",
-                       (at, updated_by, reason or row["reason_text"], at, updated_by, hold_id))
+            tx.execute(
+                "UPDATE alloc_holds SET state='lifted', released_at=?, released_by=?, reason_text=?, "
+                "version=version+1, updated_at=?, updated_by=? WHERE hold_id=?",
+                (at, actor_sid, reason or row["reason_text"], at, actor_sid, hold_id),
+            )
             return _row_dict(tx.execute("SELECT * FROM alloc_holds WHERE hold_id=?", (hold_id,)).fetchone())
 
-    def create_spike(self, *, row=None, now=None, updated_by: str = "allocator", programs=(), families=(),
-                     caller_conductor_session=None, **fields):
-        """Insert one step-4 spike with its explicit programs/families."""
+    def create_spike(self, *, row=None, now=None, programs=(), families=(), caller=None, env=None, **fields):
+        """Insert one step-4 spike with its explicit programs/families under I-3 attestation."""
+        _reject_unknown_keys(row, allowed=TABLE_COLUMNS["alloc_spikes"], where="create_spike")
+        _reject_unknown_keys(fields, allowed=TABLE_COLUMNS["alloc_spikes"], extra=("now",), where="create_spike")
         at = _at(fields.get("now", now))
         data = _content(row, fields)
-        data.setdefault("updated_at", at)
-        data.setdefault("updated_by", updated_by)
+        if not data.get("spike_id"):
+            raise ValueError("create_spike needs a spike_id")
+        progs = list(dict.fromkeys(canonical_program(p) for p in (programs or ())))
+        data.setdefault("note", "")
+        if data["note"] is None:
+            data["note"] = ""
         data.setdefault("version", 1)
         spike_id = data["spike_id"]
+        allowed = (
+            ("role:primary", "role:allocator", f"program:{progs[0]}")
+            if len(progs) == 1
+            else ("role:primary", "role:allocator")
+        )
         with self.store.write("alloc") as tx:
-            self._check_conductor_programs(tx, list(programs or ()), caller_conductor_session)
+            actor_sid, _seat = _authorize_alloc_act(tx, allowed_seats=allowed, caller=caller, env=env)
+            data["updated_at"] = at
+            data["updated_by"] = actor_sid
             _insert_row(tx, "alloc_spikes", data)
-            for program in programs or ():
-                _insert_row(tx, "alloc_spike_programs",
-                            {"spike_id": spike_id, "program": canonical_program(program)})
+            for program in progs:
+                _insert_row(tx, "alloc_spike_programs", {"spike_id": spike_id, "program": program})
             for family in families or ():
                 _insert_row(tx, "alloc_spike_families", {"spike_id": spike_id, "family": family})
         return data
 
     def set_spike(self, *, spike_id=None, row=None, expected_version=UNSET, now=None,
-                  updated_by: str = "allocator", caller_conductor_session=None, **fields):
-        """Version-CAS update of one spike row."""
+                  caller=None, env=None, **fields):
+        """Version-CAS update of one spike row under I-3 attestation."""
+        _reject_unknown_keys(row, allowed=TABLE_COLUMNS["alloc_spikes"], where="set_spike")
+        _reject_unknown_keys(fields, allowed=TABLE_COLUMNS["alloc_spikes"], extra=("now",), where="set_spike")
         at = _at(fields.get("now", now))
         data = _content(row, fields)
         data.pop("version", None)
         key = spike_id or data.pop("spike_id", None)
         if not key:
             raise ValueError("set_spike needs a spike_id")
-        data.setdefault("updated_at", at)
-        data.setdefault("updated_by", updated_by)
         with self.store.write("alloc") as tx:
-            if caller_conductor_session:
-                covered = [r["program"] for r in tx.execute(
-                    "SELECT program FROM alloc_spike_programs WHERE spike_id=?", (key,)).fetchall()]
-                self._check_conductor_programs(tx, covered, caller_conductor_session)
+            covered = [
+                r["program"]
+                for r in tx.execute("SELECT program FROM alloc_spike_programs WHERE spike_id=?", (key,)).fetchall()
+            ]
+            allowed = (
+                ("role:primary", "role:allocator", f"program:{covered[0]}")
+                if len(covered) == 1
+                else ("role:primary", "role:allocator")
+            )
+            actor_sid, _seat = _authorize_alloc_act(tx, allowed_seats=allowed, caller=caller, env=env)
+            data["updated_at"] = at
+            data["updated_by"] = actor_sid
+            if data.get("cancelled_at") is not None:
+                data["cancelled_by"] = actor_sid
             _update_row(tx, "alloc_spikes", {"spike_id": key}, data, expected_version)
         return data
 
-    def create_ladder(self, *, row=None, rungs=(), now=None, updated_by: str = "allocator",
-                      caller_conductor_session=None, **fields):
-        """Insert one step-4 ladder and its ordered rungs."""
+    def create_ladder(self, *, row=None, rungs=(), now=None, caller=None, env=None, **fields):
+        """Insert one step-4 ladder and its ordered rungs under I-3 attestation and R14 uniqueness."""
+        from ..state import StateRefused
+
+        _reject_unknown_keys(row, allowed=TABLE_COLUMNS["alloc_ladders"], extra=("roles",), where="create_ladder")
+        _reject_unknown_keys(fields, allowed=TABLE_COLUMNS["alloc_ladders"], extra=("roles", "now"), where="create_ladder")
         at = _at(fields.get("now", now))
         data = _table_content("alloc_ladders", row, fields)
-        data.setdefault("updated_at", at)
-        data.setdefault("updated_by", updated_by)
+        if not data.get("ladder_id"):
+            raise ValueError("create_ladder needs a ladder_id")
+        scope_kind = data.get("scope_kind")
+        if scope_kind not in LADDER_SCOPE_KINDS:
+            raise ValueError(f"alloc_ladders.scope_kind must be one of {sorted(LADDER_SCOPE_KINDS)}, got {scope_kind!r}")
+        if scope_kind == "program":
+            data["scope_key"] = canonical_program(data.get("scope_key"))
+        if "enabled" not in data or data["enabled"] is None or isinstance(data["enabled"], bool) or data["enabled"] not in (0, 1):
+            raise ValueError("alloc_ladders.enabled is required and must be 0 or 1")
+        if "pinned" not in data or data["pinned"] is None:
+            data["pinned"] = 0
+        if "roles_json" not in data or not isinstance(data["roles_json"], (list, tuple)):
+            raise ValueError("alloc_ladders.roles_json must be a list of role names")
+        roles_list = [str(r).strip() for r in data["roles_json"]]
+        if any(not r for r in roles_list):
+            raise ValueError("alloc_ladders.roles_json entries must be non-empty strings")
+        data["roles_json"] = roles_list
         data.setdefault("version", 1)
+        normalized_rungs = [_normalize_rung_row(rung, ladder_id=data["ladder_id"]) for rung in (rungs or ())]
+
+        allowed = ("role:primary", f"program:{data['scope_key']}") if scope_kind == "program" else ("role:primary",)
         with self.store.write("alloc") as tx:
-            if data.get("scope_kind") == "program" and caller_conductor_session:
-                self._check_conductor_programs(tx, [data.get("scope_key")], caller_conductor_session)
+            actor_sid, _seat = _authorize_alloc_act(tx, allowed_seats=allowed, caller=caller, env=env)
+            if scope_kind == "program" and roles_list:
+                wanted_roles = {_normalize_role_key(r) for r in roles_list}
+                others = tx.execute(
+                    "SELECT ladder_id, roles_json FROM alloc_ladders WHERE scope_kind='program' AND scope_key=?",
+                    (data["scope_key"],),
+                ).fetchall()
+                for other in others:
+                    other_roles = {_normalize_role_key(r) for r in json.loads(other["roles_json"] or "[]")}
+                    overlap = sorted(wanted_roles & other_roles)
+                    if overlap:
+                        raise StateRefused(
+                            "ladder_role_taken",
+                            f"program {data['scope_key']} already has ladder {other['ladder_id']!r} covering role(s): {', '.join(overlap)}",
+                        )
+            data["updated_at"] = at
+            data["updated_by"] = actor_sid
             _insert_row(tx, "alloc_ladders", data)
-            for rung in rungs or ():
-                _insert_row(tx, "alloc_ladder_rungs", rung.to_row() if isinstance(rung, LadderRung) else dict(rung))
+            for rung_row in normalized_rungs:
+                _insert_row(tx, "alloc_ladder_rungs", rung_row)
         return data
 
     def set_ladder(self, *, ladder_id, row=None, expected_version=UNSET, now=None,
-                   updated_by: str = "allocator", caller_conductor_session=None, **fields):
-        """Version-CAS update of one ladder header."""
+                   caller=None, env=None, **fields):
+        """Version-CAS update of one ladder header under I-3 attestation and R14 uniqueness."""
+        from ..state import StateRefused
+
+        _reject_unknown_keys(row, allowed=TABLE_COLUMNS["alloc_ladders"], extra=("roles",), where="set_ladder")
+        _reject_unknown_keys(fields, allowed=TABLE_COLUMNS["alloc_ladders"], extra=("roles", "now"), where="set_ladder")
         at = _at(fields.get("now", now))
         data = _table_content("alloc_ladders", row, fields)
         data.pop("version", None)
         key = ladder_id or data.pop("ladder_id", None)
         if not key:
             raise ValueError("set_ladder needs a ladder_id")
-        data.setdefault("updated_at", at)
-        data.setdefault("updated_by", updated_by)
+        if "scope_kind" in data and data["scope_kind"] not in LADDER_SCOPE_KINDS:
+            raise ValueError(f"alloc_ladders.scope_kind invalid: {data['scope_kind']!r}")
+        if "enabled" in data and (data["enabled"] is None or isinstance(data["enabled"], bool) or data["enabled"] not in (0, 1)):
+            raise ValueError("alloc_ladders.enabled must be 0 or 1")
+        if "roles_json" in data:
+            if not isinstance(data["roles_json"], (list, tuple)):
+                raise ValueError("alloc_ladders.roles_json must be a list of role names")
+            roles_list = [str(r).strip() for r in data["roles_json"]]
+            if any(not r for r in roles_list):
+                raise ValueError("alloc_ladders.roles_json entries must be non-empty strings")
+            data["roles_json"] = roles_list
+
         with self.store.write("alloc") as tx:
-            if caller_conductor_session:
-                existing = tx.execute("SELECT scope_kind, scope_key FROM alloc_ladders WHERE ladder_id=?",
-                                      (key,)).fetchone()
-                if (existing is not None and existing["scope_kind"] == "program") or \
-                        data.get("scope_kind") == "program":
-                    self._check_conductor_programs(
-                        tx, [existing["scope_key"] if existing else None, data.get("scope_key")],
-                        caller_conductor_session)
+            existing = tx.execute("SELECT * FROM alloc_ladders WHERE ladder_id=?", (key,)).fetchone()
+            if existing is not None:
+                existing_kind, existing_key = existing["scope_kind"], existing["scope_key"]
+                target_kind = data.get("scope_kind", existing_kind)
+                if "scope_key" in data and target_kind == "program":
+                    data["scope_key"] = canonical_program(data["scope_key"])
+                target_key = data.get("scope_key", existing_key)
+                if target_kind == "program":
+                    target_key = canonical_program(target_key)
+                    if "scope_key" in data or target_kind != existing_kind:
+                        data["scope_key"] = target_key
+                if existing_kind == "program" and target_kind == "program" and existing_key == target_key:
+                    allowed = ("role:primary", f"program:{existing_key}")
+                else:
+                    allowed = ("role:primary",)
+            else:
+                allowed = ("role:primary",)
+            actor_sid, _seat = _authorize_alloc_act(tx, allowed_seats=allowed, caller=caller, env=env)
+            if existing is None:
+                raise ConflictError("alloc_ladders: stale version or missing row")
+            eff_kind = data.get("scope_kind", existing["scope_kind"])
+            eff_key = data.get("scope_key", existing["scope_key"])
+            eff_roles = data["roles_json"] if "roles_json" in data else json.loads(existing["roles_json"] or "[]")
+            if eff_kind == "program" and eff_roles:
+                wanted_roles = {_normalize_role_key(r) for r in eff_roles}
+                others = tx.execute(
+                    "SELECT ladder_id, roles_json FROM alloc_ladders WHERE scope_kind='program' AND scope_key=? AND ladder_id != ?",
+                    (eff_key, key),
+                ).fetchall()
+                for other in others:
+                    other_roles = {_normalize_role_key(r) for r in json.loads(other["roles_json"] or "[]")}
+                    overlap = sorted(wanted_roles & other_roles)
+                    if overlap:
+                        raise StateRefused(
+                            "ladder_role_taken",
+                            f"program {eff_key} already has ladder {other['ladder_id']!r} covering role(s): {', '.join(overlap)}",
+                        )
+            data["updated_at"] = at
+            data["updated_by"] = actor_sid
             _update_row(tx, "alloc_ladders", {"ladder_id": key}, data, expected_version)
         return data
 
-    def set_ladder_rungs(self, *, ladder_id, rungs, expected_version=UNSET, now=None,
-                         updated_by: str = "allocator", caller_conductor_session=None):
-        """Replace one ladder's rungs under version CAS."""
+    def set_ladder_rungs(self, *, ladder_id, rungs, expected_version=UNSET, now=None, caller=None, env=None):
+        """Replace one ladder's rungs under I-3 attestation and version CAS."""
         at = _at(now)
+        normalized_rungs = [_normalize_rung_row(rung, ladder_id=ladder_id) for rung in (rungs or ())]
         with self.store.write("alloc") as tx:
-            row = tx.execute("SELECT version, scope_kind, scope_key FROM alloc_ladders WHERE ladder_id=?",
-                             (ladder_id,)).fetchone()
+            row = tx.execute(
+                "SELECT version, scope_kind, scope_key FROM alloc_ladders WHERE ladder_id=?",
+                (ladder_id,),
+            ).fetchone()
+            allowed = (
+                ("role:primary", f"program:{row['scope_key']}")
+                if (row is not None and row["scope_kind"] == "program")
+                else ("role:primary",)
+            )
+            actor_sid, _seat = _authorize_alloc_act(tx, allowed_seats=allowed, caller=caller, env=env)
             if row is None:
                 raise ConflictError("unknown_ladder")
             if expected_version is not UNSET and row["version"] != expected_version:
                 raise ConflictError("stale_ladder_version")
-            if caller_conductor_session and row["scope_kind"] == "program":
-                self._check_conductor_programs(tx, [row["scope_key"]], caller_conductor_session)
             tx.execute("DELETE FROM alloc_ladder_rungs WHERE ladder_id=?", (ladder_id,))
-            for rung in rungs or ():
-                _insert_row(tx, "alloc_ladder_rungs", rung.to_row() if isinstance(rung, LadderRung) else dict(rung))
-            tx.execute("UPDATE alloc_ladders SET version=version+1, updated_at=?, updated_by=? "
-                       "WHERE ladder_id=?", (at, updated_by, ladder_id))
-        return {"ladder_id": ladder_id, "rungs": len(list(rungs or ()))}
+            for rung_row in normalized_rungs:
+                _insert_row(tx, "alloc_ladder_rungs", rung_row)
+            tx.execute(
+                "UPDATE alloc_ladders SET version=version+1, updated_at=?, updated_by=? WHERE ladder_id=?",
+                (at, actor_sid, ladder_id),
+            )
+        return {"ladder_id": ladder_id, "rungs": len(normalized_rungs)}
 
-    def remove_ladder(self, *, ladder_id, expected_version=UNSET, now=None, caller_conductor_session=None):
-        """Delete one ladder and its rungs under version CAS."""
+    def remove_ladder(self, *, ladder_id, expected_version=UNSET, now=None, caller=None, env=None):
+        """Delete one ladder and its rungs under I-3 attestation and version CAS."""
         _at(now)
         with self.store.write("alloc") as tx:
-            if caller_conductor_session:
-                row = tx.execute("SELECT scope_kind, scope_key FROM alloc_ladders WHERE ladder_id=?",
-                                 (ladder_id,)).fetchone()
-                if row is not None and row["scope_kind"] == "program":
-                    self._check_conductor_programs(tx, [row["scope_key"]], caller_conductor_session)
+            row = tx.execute(
+                "SELECT scope_kind, scope_key FROM alloc_ladders WHERE ladder_id=?",
+                (ladder_id,),
+            ).fetchone()
+            allowed = (
+                ("role:primary", f"program:{row['scope_key']}")
+                if (row is not None and row["scope_kind"] == "program")
+                else ("role:primary",)
+            )
+            _authorize_alloc_act(tx, allowed_seats=allowed, caller=caller, env=env)
             sql = "DELETE FROM alloc_ladders WHERE ladder_id=?"
             args = [ladder_id]
             if expected_version is not UNSET:

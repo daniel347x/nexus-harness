@@ -21,6 +21,7 @@ import oc_allocator_statements
 import oc_posture
 from engine.alloc.store import Allocator, ConductorRetiredError, ConflictError
 from engine.room import Room
+from engine.state import StateRefused, schema as state_schema
 from engine.store import Store, StoreError
 
 
@@ -55,10 +56,31 @@ class _ErrorRoom:
         return self._envelope
 
 
+def _seed_primary(store: Store, sid: str = "ses_primary") -> None:
+    state_schema.ensure(store)
+    Allocator(store)
+    with store.write("state") as tx:
+        tx.execute(
+            """
+            INSERT OR IGNORE INTO sessions
+                (id, engine, program, role, seat, holds_seat, covered_seq, close_on_done)
+            VALUES (?, 'opencode', NULL, 'manager', 'role:primary', 1, 0, 0)
+            """,
+            (sid,),
+        )
+
+
 @pytest.fixture(autouse=True)
 def _isolate_allocator_tests(tmp_path, monkeypatch):
-    """Keep all state paths and Workflowy clients strictly offline and test-private."""
+    """Keep all state paths and Workflowy clients strictly offline and test-private, with an attested primary session."""
     monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "xdg-state"))
+    monkeypatch.setenv("OC_ENGINE_DIR", str(tmp_path / "engine"))
+    monkeypatch.setenv("OPENCODE_SESSION_ID", "ses_primary")
+    store = Store.open()
+    try:
+        _seed_primary(store)
+    finally:
+        store.close()
     monkeypatch.setattr(oc_allocator_queue, "WorkflowyHTTP", _OfflineNoopWorkflowy)
     monkeypatch.setattr(oc_allocator_statements, "Workflowy", _OfflineNoopWorkflowy)
 
@@ -92,6 +114,7 @@ def test_ordinary_refused(capsys):
 
     store = Store.memory()
     try:
+        _seed_primary(store)
         alloc = Allocator(store)
         with pytest.raises(ValueError, match="ordinary"):
             alloc.create_queue_entry(
@@ -139,6 +162,7 @@ def test_unrecorded_input_refuses_the_act(capsys, monkeypatch):
 
     mem = Store.memory()
     try:
+        _seed_primary(mem)
         alloc = Allocator(mem)
         for missing_row in (
             {"queue_key": "[ap:AAA111]", "program": "[ap:AAA111]", "care": "strict"},
@@ -152,7 +176,7 @@ def test_unrecorded_input_refuses_the_act(capsys, monkeypatch):
                 alloc.create_queue_entry(row=missing_row)
         assert mem.read("SELECT * FROM alloc_queue") == []
 
-        # Kept Allocator mutators commit cleanly at B3 without deleted tx.event or _ensure_message_parent
+        # Kept Allocator mutators commit cleanly under I-3 attestation without retired fields or engine_events
         alloc.create_queue_entry(
             row={"queue_key": "[ap:BBB222]", "program": "[ap:BBB222]", "class": " IMPORTANT ", "care": " STRICT "}
         )
@@ -163,7 +187,6 @@ def test_unrecorded_input_refuses_the_act(capsys, monkeypatch):
                 "queue_key": "[ap:BBB222]",
                 "program": "[ap:BBB222]",
                 "state": "active",
-                "owner_kind": "dan",
                 "held_at": 1000.0,
                 "release_kind": "manual",
                 "reason_text": "paused",
@@ -288,11 +311,12 @@ def test_unrecorded_input_refuses_the_act(capsys, monkeypatch):
     with pytest.raises(RuntimeError, match="boom"):
         oc_allocator_statements._ladder_block(raw_ok, err_env)
 
-    # --- U6-P1: ladder_policy absent budget -> empty cash_routes, roles=None / ValueError ---
+    # --- U6-P1: ladder_policy drops retired cash_routes/no_chinese/company_facing, keeps roles=None / ValueError ---
     pol_absent = oc_allocator_compile.ladder_policy(
         {"seat_ladders": {"core": {"preferred": ["quick-neon-xhigh"]}}, "rules": {"cash_routes": ["quick-neon-xhigh"]}}
     )
-    assert pol_absent["cash_routes"] == frozenset()
+    assert "cash_routes" not in pol_absent
+    assert "no_chinese" not in pol_absent
     assert pol_absent["roles"] is None
     pol_none = oc_allocator_compile.ladder_policy({"seat_ladders": {}, "roles": None})
     assert pol_none["roles"] is None
@@ -410,18 +434,12 @@ def test_unrecorded_input_refuses_the_act(capsys, monkeypatch):
         with pytest.raises(ValueError, match="not found"):
             oc_allocator_queue._edit_spikes(None, ok_spikes_room, bad_idx, {}, remove=True, now=1000.0)
 
-    # --- U6-P2: _show unreadable queue -> exit 2; _verb_programs raises on Room error ---
+    # --- U6-P2: _show unreadable queue -> exit 2 ---
     with monkeypatch.context() as mp:
         mp.setattr(oc_posture, "read_queue_from_room", lambda: (None, "engine.sqlite3", "boom"))
         args = argparse.Namespace(program=None, json=False, verbose=False)
         assert oc_allocator_queue._show(args) == 2
         assert "boom" in capsys.readouterr().err
-
-    with monkeypatch.context() as mp:
-        mp.setattr(oc_allocator_queue, "_open_room", lambda: _ErrorRoom(err_env))
-        args = SimpleNamespace(command="spike", action="remove", number=1)
-        with pytest.raises(RuntimeError, match="boom"):
-            oc_allocator_queue._verb_programs(args)
 
     # --- U6-P1: _entry_line shows 'not recorded' rather than defaulting class/care/release_kind ---
     unrecorded_line = oc_allocator_queue._entry_line(
@@ -432,31 +450,20 @@ def test_unrecorded_input_refuses_the_act(capsys, monkeypatch):
 
     # --- U6-P2: oc_allocator_queue.edit propagates all refusals loudly ---
     for exc_to_raise in (
+        StateRefused("no_authority", "not holder"),
         ConductorRetiredError("retired"),
-        conductor_fence.ConductorHoldUnknown("[ap:AAA111]", "unknown hold"),
         RuntimeError("room boom"),
-        SystemExit(5),
     ):
         with monkeypatch.context() as mp:
             def _boom(*a, _e=exc_to_raise, **kw):
                 raise _e
 
             mp.setattr(oc_allocator_queue, "_open_alloc", lambda: (_DummyStore(), object(), object()))
-            mp.setattr(oc_allocator_queue, "_calling_conductor_session", lambda room: None)
             mp.setattr(oc_allocator_queue, "_edit_queue", _boom)
             with pytest.raises(type(exc_to_raise)):
                 asyncio.run(oc_allocator_queue.edit(None, "[ap:AAA111]", {"class": "important"}))
 
-    with monkeypatch.context() as mp:
-        def _deny_hold(programs):
-            raise SystemExit(5)
-
-        mp.setattr(oc_allocator_queue, "require_holds", _deny_hold)
-        with pytest.raises(SystemExit) as exc_info:
-            asyncio.run(oc_allocator_queue.edit(None, "[ap:AAA111]", {"class": "important"}))
-        assert exc_info.value.code == 5
-
-    # --- U6-P2: oc_allocator_statements.main flag / StoreError / sqlite3.Error / ConductorRetiredError ---
+    # --- U6-P2: oc_allocator_statements.main flag / StoreError / sqlite3.Error / StateRefused / ConductorRetiredError ---
     rc = oc_allocator_statements.main(["--bogus-flag"])
     assert isinstance(rc, int) and rc == 2
     capsys.readouterr()
@@ -465,6 +472,7 @@ def test_unrecorded_input_refuses_the_act(capsys, monkeypatch):
         (StoreError("store boom"), 2),
         (ConflictError("stale version"), 2),
         (sqlite3.OperationalError("db locked"), 2),
+        (StateRefused("no_authority", "not holder"), 5),
         (ConductorRetiredError("retired conductor"), 5),
     ):
         with monkeypatch.context() as mp:

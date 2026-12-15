@@ -321,7 +321,7 @@ def test_no_ddl_defaults_dead_queue_cols_or_company_facing_tier():
                     ddl_defaults.append((table, col["name"], col["dflt_value"]))
         assert ddl_defaults == [], f"Unexpected DDL DEFAULTs: {ddl_defaults}"
 
-        # alloc_queue: lines_fixed boolean, demand_lines, share; zero dead look cols / pinned_directive_id / source.
+        # alloc_queue: lines_fixed line count (>= 0), demand_lines, share; zero dead look cols / pinned_directive_id / source.
         q_cols = {col["name"] for col in store.read("PRAGMA table_info(alloc_queue)")}
         assert {"lines_fixed", "demand_lines", "share"} <= q_cols
         for dead in (
@@ -337,9 +337,19 @@ def test_no_ddl_defaults_dead_queue_cols_or_company_facing_tier():
                     "INSERT INTO alloc_queue("
                     "queue_key, program, words, note, class, care, state, unlined, lines_fixed, "
                     "audit_final, start_cmd_json, sort_order, version, updated_at, updated_by"
-                    ") VALUES ('q-bad-lf', '[ap:QBAD01]', '', '', 'important', 'flexible', 'active', 0, 2, "
+                    ") VALUES ('q-bad-lf', '[ap:QBAD01]', '', '', 'important', 'flexible', 'active', 0, -1, "
                     "0, '[]', 0, 1, 1.0, 'cc-1')"
                 )
+
+        with store.write("alloc") as tx:
+            tx.execute(
+                "INSERT INTO alloc_queue("
+                "queue_key, program, words, note, class, care, state, unlined, lines_fixed, "
+                "audit_final, start_cmd_json, sort_order, version, updated_at, updated_by"
+                ") VALUES ('q-ok-lf', '[ap:QOK001]', '', '', 'important', 'flexible', 'active', 0, 2, "
+                "0, '[]', 0, 1, 1.0, 'cc-1')"
+            )
+        assert store.read("SELECT lines_fixed FROM alloc_queue WHERE queue_key='q-ok-lf'")[0]["lines_fixed"] == 2
 
         # alloc_holds: owner_seat + created_by; zero owner_kind.
         h_cols = {col["name"] for col in store.read("PRAGMA table_info(alloc_holds)")}
@@ -396,9 +406,23 @@ def test_kept_mutators_write_no_alloc_look_state_or_engine_events():
         ):
             assert forbidden not in text, f"{rel} still contains {forbidden!r}"
 
+    from engine.state import schema as state_schema
+
     store = Store.memory()
     try:
+        state_schema.ensure(store)
         alloc = Allocator(store)
+        with store.write("state") as tx:
+            tx.execute(
+                "INSERT INTO programs (id, kind, title, lifecycle, excluded_families) "
+                "VALUES ('[ap:MUT001]', 'full', 'Mutator Test', 'open', '[]')"
+            )
+            tx.execute(
+                "INSERT INTO sessions "
+                "(id, engine, program, role, seat, holds_seat, covered_seq, close_requested_at, close_on_done) "
+                "VALUES ('ses_primary', 'opencode', NULL, 'manager', 'role:primary', 1, 0, NULL, 0)"
+            )
+        actor = {"caller": "ses_primary", "env": {}}
         alloc.create_queue_entry(
             row={
                 "queue_key": "[ap:MUT001]",
@@ -412,24 +436,24 @@ def test_kept_mutators_write_no_alloc_look_state_or_engine_events():
                 "audit_final": 0,
                 "start_cmd_json": [],
                 "sort_order": 0,
-            }
+            },
+            **actor,
         )
-        alloc.set_queue_entry(queue_key="[ap:MUT001]", row={"class": "critical"}, expected_version=1)
+        alloc.set_queue_entry(queue_key="[ap:MUT001]", row={"class": "critical"}, expected_version=1, **actor)
         alloc.create_hold(
             row={
                 "hold_id": "hold-mut-1",
                 "queue_key": "[ap:MUT001]",
                 "program": "[ap:MUT001]",
                 "state": "active",
-                "owner_seat": "role:primary",
-                "created_by": "cc-mgr-1",
                 "held_at": 100.0,
                 "release_kind": "manual",
                 "reason_text": "paused",
-            }
+            },
+            **actor,
         )
-        alloc.set_hold(hold_id="hold-mut-1", row={"reason_text": "still paused"}, expected_version=1)
-        alloc.lift_hold(hold_id="hold-mut-1", reason="done", expected_version=2, updated_by="cc-mgr-1")
+        alloc.set_hold(hold_id="hold-mut-1", row={"reason_text": "still paused"}, expected_version=1, **actor)
+        alloc.lift_hold(hold_id="hold-mut-1", reason="done", expected_version=2, **actor)
         alloc.create_spike(
             row={
                 "spike_id": "spk-mut-1",
@@ -442,8 +466,9 @@ def test_kept_mutators_write_no_alloc_look_state_or_engine_events():
             },
             programs=["[ap:MUT001]"],
             families=["claude"],
+            **actor,
         )
-        alloc.set_spike(spike_id="spk-mut-1", state="expired", expected_version=1)
+        alloc.set_spike(spike_id="spk-mut-1", state="expired", expected_version=1, **actor)
         alloc.create_ladder(
             row={
                 "ladder_id": "global:core",
@@ -453,9 +478,10 @@ def test_kept_mutators_write_no_alloc_look_state_or_engine_events():
                 "roles_json": ["implementer"],
                 "enabled": 1,
                 "pinned": 0,
-            }
+            },
+            **actor,
         )
-        alloc.set_ladder(ladder_id="global:core", row={"pinned": 1}, expected_version=1)
+        alloc.set_ladder(ladder_id="global:core", row={"pinned": 1}, expected_version=1, **actor)
         alloc.set_ladder_rungs(
             ladder_id="global:core",
             rungs=[
@@ -472,9 +498,10 @@ def test_kept_mutators_write_no_alloc_look_state_or_engine_events():
                 }
             ],
             expected_version=2,
+            **actor,
         )
-        alloc.remove_ladder(ladder_id="global:core", expected_version=3)
-        alloc.remove_queue_entry(queue_key="[ap:MUT001]", expected_version=2)
+        alloc.remove_ladder(ladder_id="global:core", expected_version=3, **actor)
+        alloc.remove_queue_entry(queue_key="[ap:MUT001]", expected_version=2, **actor)
 
         assert "alloc_look_state" not in _alloc_tables(store)
         assert store.read("SELECT name FROM sqlite_master WHERE type='table' AND name='engine_events'") == []

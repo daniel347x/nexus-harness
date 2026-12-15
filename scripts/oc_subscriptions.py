@@ -869,13 +869,12 @@ def _normalize_banked(rows: Any) -> list[dict] | None:
 #   id=oc-subscriptions@static_capabilities,
 #   slice_labels=opc-basic,opc-provider-billing,
 #   kind=ast,
-#   comment=Declare account coverage and selection semantics from config/allocator-providers.json (the row's static capabilities plus its billing_identity), adding only what a live reading can prove: Claude's extra-usage stop, a wallet on Ollama/Open Design/Kimi, Neon's manual native selection and host-only model family, and the ledger's own settings; Neon observations therefore retain manual native selection while its separate pooled host reader alone covers unattributed calls.,
+#   comment=Declare account coverage and selection semantics from config/allocator-providers.json (the row's static capabilities), adding only what a live reading can prove: Claude's extra-usage stop, a wallet on Ollama/Open Design/Kimi, Neon's manual native selection and host-only model family, and the ledger's own settings; Neon observations therefore retain manual native selection while its separate pooled host reader alone covers unattributed calls.,
 # ]
 def _static_capabilities(provider: str, account: Account, raw: dict | None = None) -> dict:
     """Static reader coverage from the provider catalog with only provider-supported dynamic account capabilities."""
     spec = _ap.provider_spec(provider)
     base = copy.deepcopy(spec["capabilities"])
-    base["billing_identity"] = bool(spec["billing_identity"])
     if provider not in ("claude", "chatgpt", "neon"):
         base["renew"] = _wake_renew(provider)
     if provider == "neon":

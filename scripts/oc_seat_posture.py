@@ -1,161 +1,188 @@
 #!/usr/bin/env python3
-"""The launch-time posture check for quick seats: belt and braces beside the forklift's allocator seed step.
+"""The one seat-choice seam on declared facts only (`choose_seat`, U6-P4, R10, R14).
 
-`oc.sh quick` (its Conductor and its fresh worker) and `oc.sh seat quick` (a fresh quick worker that is not a helper)
-read the allocator's posture (`oc_posture.py --json --no-view --no-queue`, about two seconds) before they start a
-seat. Every check prints one stamp line, so the launch receipt shows the reading was seen. A seat whose subscription
-family reads hot or wall gets one loud line naming the next seat on its role's ladder whose family is open
-(engine.sqlite3 behind Room.allocator_ladders, read live; an unreadable store is one warning and no ladder).
+Reads only declared inputs from the admitted build and the one engine store through Room:
+- durable program exclusions from `Room.program(program)` expanded via `engine.state.sessions` (one family rule);
+- temporary pool closures from `Room.allocator(program)` (`not_found` and null `closed_families` both apply zero
+  closures while staying distinct in Room; programless starts read no closure row);
+- ladders from `Room.allocator_ladders(resolved=False)` with R14 program-scoped precedence over global ladders;
+- exact model-to-family entries and provider routes from `config/allocator-providers.json`;
+- registered agent models strictly from `agent_catalog` (`config/agents.toml`) and RB-3 `native_quick_worker`
+  (zero `.md` frontmatter fallbacks);
+- static RB-3 engine routing via `oc_backend.backend_for(..., announce=False)` for `neon_allowed`.
 
-It warns and never refuses (Dan's headless rule): an unreadable posture or ladder is one line, and the launch goes on.
-Pool bands come from the posture's stored meter readings, including ledger estimates; OpenRouter cash has no band and
-is NOT open for warnings or step-downs unless the allocator's data names that cash route (with standing cash budget
-open) or the program's line in force names that seat.
-
-Standing agents use the same readings to pick, rather than merely suggest, a seat when no override was given.
-DeepSeek helpers use the four subscription pools on their ladder by room left: cold, on line, then hot, with ladder
-order breaking ties. A wall or a program closure skips that pool; the remaining ladder is the refusal fallback.
-
-A program's closed families bind (🎛️ Allocator lines [ap:1Z061L] §4 `closed:`): `closed_families` reads what the
-program's allocator line closes, and `step_down` gives the next open rung of a named ladder (`helpers` by default),
-enforcing `RULES['no_chinese']` for company-facing programs, skipping unnamed OpenRouter cash, and skipping Neon on
-standing/background ladders (`background_seat_policy`) even when a cached ladder still names it. The same `step_down`
-owns the by-room choice for DeepSeek subscription pools when given posture bands. A worker start (`oc.sh seat quick`,
-oc_seat.worker_seat) reads the same closed set once: its posture lines name a closed family and never suggest a closed,
-unnamed-cash, or forbidden standing/background Neon seat; a closed DeepSeek pool takes that by-room choice (including
-relay step-down implementers), and an explicit non-DeepSeek worker on a closed family steps down its role's ladder from
-the allocator's `roles:` map.
-
-Program closures and role defaults come only from Room.allocator. Unread authority refuses admission;
-posture bands and the ordinary ladders stay advisory, and the ladders come only from engine.sqlite3.
+No bands, no posture switch, no environment overrides, no cash routes, no swallowed failures.
 """
 from __future__ import annotations
 
-import json
-import os
-import re
-import subprocess
-import sys
-import time
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
+import math
 from pathlib import Path
+import re
+import sys
+from typing import Any
 
 HERE = Path(__file__).resolve().parent
-AGENTS = None
-POSTURE = HERE / "oc_posture.py"
-LADDERS_PAGE = "[ap:UM3CSW]"
-LADDERS_SOURCE = "engine.sqlite3"   # the typed ladders' one source name
-SHORT = ("hot", "wall")
-OPEN = ("cold", "on line")
-TIERS = ("preferred", "acceptable", "last_resort")
-POSTURE_TIMEOUT_S = 25
-ROLE_WORDS = {"conductor": "Conductor", "implementers": "worker"}
-HELPERS = "helpers"        # the seat ladders page's ladder for quick helpers and helper bases
+if str(HERE) not in sys.path:
+    sys.path.insert(0, str(HERE))
 
-sys.path.insert(0, str(HERE))
-
-from allocator_providers import (  # noqa: E402  the one typed provider registry
+from allocator_providers import (  # noqa: E402
+    ProviderDataError,
     call_families as _provider_call_families,
-    deepseek_pools,
     family_aliases,
+    load_provider_data,
     meter_families,
 )
+import oc_backend  # noqa: E402
+
+LADDERS_SOURCE = "engine.sqlite3"
+TIERS = ("preferred", "acceptable", "last_resort")
+HELPERS = "helpers"
 
 
-# @beacon[
-#   id=oc-seat-posture@disabled,
-#   slice_labels=opc-allocator,
-#   kind=ast,
-#   comment=Return True when env OC_SEAT_POSTURE is off/0/no/false, bypassing live posture checks in standing_seat, posture_lines, oc_seat.helper_seat and worker_seat's prose-writer branch.,
-# ]
-def disabled() -> bool:
-    """OC_SEAT_POSTURE=off skips the live check (the test suite sets it: no test reads the live usage database)."""
-    return os.environ.get("OC_SEAT_POSTURE", "").strip().lower() in ("off", "0", "no", "false")
+class SeatChoiceError(oc_backend.SeatError, RuntimeError):
+    """A loud seat-choice refusal carrying its machine-readable code and passed-over trail."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        code: str,
+        passed_over: Sequence[Mapping[str, Any]] = (),
+        exit_code: int = oc_backend.EXIT_ERROR,
+    ):
+        self.passed_over = tuple(dict(item) for item in passed_over)
+        super().__init__(
+            message,
+            exit_code,
+            code=code,
+            error={"code": code, "message": message, "extra": {"passed_over": list(self.passed_over)}},
+        )
+
+
+@dataclass(frozen=True)
+class SeatChoice:
+    """One resolved seat choice with its declared pool, pool meter summary, passed-over trail, ladder, and rung."""
+
+    agent: str | None
+    model: str
+    variant: str | None
+    pool: str | None
+    pool_read: dict[str, Any] | None
+    passed_over: tuple[dict[str, Any], ...]
+    ladder: str | None
+    rung: str | None
+
+
+@dataclass(frozen=True)
+class StandingSeat:
+    agent: str
+    detail: str
+
+
+@dataclass(frozen=True)
+class Closure:
+    """One answered Room allocator policy (temporary closures, role defaults, and line policy)."""
+
+    where: dict = field(default_factory=dict)
+    warning: str | None = None
+    seats: dict = field(default_factory=dict)
+    state: str = "active"
+    lines_cap: int | None = None
+    line_summary: str | None = None
+
+    @property
+    def families(self) -> frozenset:
+        return frozenset(self.where)
+
+
+@dataclass(frozen=True)
+class Rung:
+    agent: str
+    seat: str
+    family: str
+    passed: tuple = ()
+
+    def __getitem__(self, index):
+        return (self.agent, self.seat, self.family, self.passed)[index]
 
 
 def call_families() -> dict[str, str]:
-    """Provider id → subscription family, from the one typed provider registry (exact parity with it)."""
+    """Provider id -> subscription family, from the admitted build's provider table and RB-3 native workers."""
     return _provider_call_families()
 
 
-def seat_model(seat: str, agents: Path | None = AGENTS) -> str | None:
-    """A catalog seat or its quick twin, with an optional legacy fixture directory."""
+def family_of(model: str | None, families: Mapping[str, str] | None = None) -> str | None:
+    """Exact lookup of subscription pool for `<provider>/<model>[#variant]`."""
+    if not model or "/" not in model:
+        return None
+    mapping = call_families() if families is None else families
+    return mapping.get(model.split("/", 1)[0])
+
+
+# @beacon[
+#   id=oc-seat-posture@model_of_agent,
+#   slice_labels=opc-agents-prompts,opc-allocator,
+#   kind=ast,
+#   comment=Resolve an agent's provider/model#effort strictly from RB-3 native_quick_worker or agent_catalog (config/agents.toml) with zero .md frontmatter scraper fallback and zero alternate directory override.,
+# ]
+def model_of_agent(agent: str | None) -> str | None:
+    """Resolve an agent's model_ref strictly from native_quick_worker or agent_catalog (zero .md fallback)."""
+    if not agent or not isinstance(agent, str):
+        return None
+    native = oc_backend.native_quick_worker(agent)
+    if native:
+        return f"{native['backend']}/{native['model']}#{native['effort']}"
+    import agent_catalog
+
+    spec = agent_catalog.get_agent(agent)
+    return spec.model_ref if spec is not None else None
+
+
+def seat_model(seat: str) -> str | None:
+    """Resolve a catalog seat or its quick- twin strictly from agent_catalog and RB-3 native_quick_worker."""
     for name in (seat, f"quick-{seat}"):
-        model = model_of_agent(name, agents)
+        model = model_of_agent(name)
         if model:
             return model
     return None
 
 
-def family_of(model: str | None, families: dict[str, str]) -> str | None:
-    if not model or "/" not in model:
-        return None
-    return families.get(model.split("/", 1)[0])
-
-
 # @beacon[
-#   id=oc-seat-posture@read_bands,
-#   slice_labels=opc-allocator,opc-pool-choice,
-#   kind=ast,
-#   comment=Runs one posture reading as a subprocess (`--json --no-view --no-queue`) and returns {family: band} with the reading's UTC time; a failed, timed-out or unparseable run returns None with its reason, which a start treats as unknown rather than a wall.,
-# ]
-def read_bands(timeout: float = POSTURE_TIMEOUT_S) -> tuple[dict[str, str | None] | None, str | None, str | None]:
-    """(family → band, the reading's UTC time, None) from one posture run, or (None, None, why it failed)."""
-    try:
-        done = subprocess.run([sys.executable, "-X", "utf8", str(POSTURE), "--json", "--no-view", "--no-queue"],
-                              capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=timeout)
-        if done.returncode != 0:
-            detail = (done.stderr.strip() or done.stdout.strip() or f"exit {done.returncode}")
-            return None, None, detail.splitlines()[-1][:160]
-        report = json.loads(done.stdout)
-        bands = {row["family"]: row.get("band") for row in report.get("families") or [] if row.get("family")}
-        at = str(report.get("at") or "")
-    except subprocess.TimeoutExpired:
-        return None, None, f"no reading within {timeout:.0f} s"
-    except (OSError, ValueError, AttributeError, TypeError) as e:
-        return None, None, " ".join(str(e).split())[:160] or type(e).__name__
-    return bands, (at[11:16] + " UTC" if len(at) >= 16 else at or None), None
-
-
-def _read_ladders_answer() -> dict | None:
-    """One read-only Room.allocator_ladders(overlay_scope=None, resolved=True) answer, or None."""
-    from engine.room import Room
-    room = None
-    try:
-        room = Room.open()
-        return room.allocator_ladders(overlay_scope=None, resolved=True)
-    except Exception:  # noqa: BLE001 - an absent or unadmitted store is an unreadable ladder, never a refusal
-        return None
-    finally:
-        if room is not None:
-            try:
-                room.store.close()
-            except Exception:  # noqa: BLE001 - an already-closed reader closes nothing
-                pass
-
-
-# @beacon[
-#   id=oc-seat-posture@read_ladders,
+#   id=oc-seat-posture@role_ladder,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=One read-only Room.allocator_ladders(overlay_scope=None, resolved=True) call: the caller-scoped ordinary ladders, never the boom overlay and never a Workflowy page or a cached statements file, returned with the literal source engine.sqlite3; an unreadable or unadmitted store returns None so a start warns and goes on.,
+#   comment=Resolve one role name through a normalized role-to-ladder map (underscore/hyphen folded) returning the ladder name or None when unmapped; moved here from oc_allocator_compile.,
 # ]
-def read_ladders() -> tuple[dict | None, str]:
-    """(the ordinary resolved ladders, "engine.sqlite3"): engine.sqlite3 behind Room is the one authority."""
-    answer = _read_ladders_answer()
-    data = answer.get("data") if isinstance(answer, dict) else None
-    ladders = data.get("ladders") if isinstance(data, dict) else None
-    return (ladders if isinstance(ladders, dict) else None), LADDERS_SOURCE
-
-
-_DEFAULT_READ_LADDERS = read_ladders
-
-
-def _normalize_roles(roles) -> dict[str, str]:
-    """The compiler's normalized role-to-ladder map from the typed rows, in the compiler's own role spelling."""
+def role_ladder(role: str | None, roles: Mapping[str, str], ladders: Mapping[str, Any] | None = None) -> str | None:
+    """Resolve one role word through the normalized `roles` map (hyphen-folded too); None if unmapped."""
     from oc_allocator_compile import _role
+
+    if not role or not isinstance(roles, Mapping):
+        return None
+    key = _role(role)
+    folded = " ".join(key.replace("-", " ").split())
+    target = roles.get(key) or roles.get(folded)
+    if target is None:
+        for raw_key, candidate in roles.items():
+            rk = _role(raw_key)
+            if rk in (key, folded) or " ".join(rk.replace("-", " ").split()) == folded:
+                target = candidate
+                break
+    if not isinstance(target, str) or not target.strip():
+        return None
+    target = target.strip()
+    if ladders is not None and target not in ladders:
+        return None
+    return target
+
+
+def _normalize_roles(roles: Any) -> dict[str, str]:
+    from oc_allocator_compile import _role
+
     out: dict[str, str] = {}
-    for name, ladder in (roles.items() if isinstance(roles, dict) else ()):
+    for name, ladder in (roles.items() if isinstance(roles, Mapping) else ()):
         if not isinstance(ladder, str) or not ladder.strip():
             continue
         target = ladder.strip()
@@ -169,294 +196,80 @@ def _normalize_roles(roles) -> dict[str, str]:
     return out
 
 
+def _room_error_detail(answer: Any, default_code: str) -> tuple[str, str]:
+    if not isinstance(answer, Mapping):
+        return default_code, "malformed Room response"
+    err = answer.get("error")
+    if isinstance(err, Mapping):
+        code = str(err.get("code") or default_code)
+        msg = str(err.get("message") or code)
+        return code, msg
+    if err:
+        return default_code, str(err)
+    return default_code, str(answer.get("stale") or default_code)
+
+
+def _read_ladders_answer(*, room: Any = None, resolved: bool = True) -> dict[str, Any]:
+    """Read Room.allocator_ladders fail-closed; raises SeatChoiceError on any open/read/envelope error."""
+    owned = room is None
+    active_room = room
+    try:
+        if owned:
+            from engine.room import Room
+
+            active_room = Room.open()
+        answer = active_room.allocator_ladders(overlay_scope=None, resolved=resolved)
+    except SeatChoiceError:
+        raise
+    except Exception as exc:  # noqa: BLE001 - fail loudly with typed code
+        raise SeatChoiceError(f"ladder_unreadable: {exc}", code="ladder_unreadable") from exc
+    finally:
+        if owned and active_room is not None:
+            active_room.store.close()
+
+    if not isinstance(answer, Mapping) or answer.get("error") or answer.get("ok") is False:
+        code, msg = _room_error_detail(answer, "ladder_unreadable")
+        raise SeatChoiceError(f"ladder_unreadable ({code}): {msg}", code="ladder_unreadable")
+    return dict(answer)
+
+
+# @beacon[
+#   id=oc-seat-posture@read_ladders,
+#   slice_labels=opc-allocator,
+#   kind=ast,
+#   comment=Read resolved ordinary ladders strictly from engine.sqlite3 via Room.allocator_ladders; refuses loudly on any store or Room error with zero None fallback.,
+# ]
+def read_ladders(*, room: Any = None) -> tuple[dict, str]:
+    """Read the ordinary resolved ladders from engine.sqlite3 via Room; refuses loudly on failure."""
+    answer = _read_ladders_answer(room=room, resolved=True)
+    data = answer.get("data")
+    ladders = data.get("ladders") if isinstance(data, Mapping) else None
+    if not isinstance(ladders, dict):
+        raise SeatChoiceError("ladder_unreadable: Room returned no ladders mapping", code="ladder_unreadable")
+    return ladders, LADDERS_SOURCE
+
+
 # @beacon[
 #   id=oc-seat-posture@read_ladder_policy,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Reads the ordinary caller-scoped ladders once from engine.sqlite3 behind Room (overlay_scope=None, resolved=True) and compresses them into the ladders, the normalized roles map, RULES' no_chinese exclusion and the effective openrouter cash routes a start uses; an unreadable store returns None with its source, a test mock of read_ladders() stays delegated to the compiler, and no program's cached closure or statements.json copy is consulted.,
+#   comment=Read ordinary three-tier ladders and normalized role-to-ladder map from engine.sqlite3 via Room.allocator_ladders with zero retired policy keys; refuses loudly on any failure.,
 # ]
-def read_ladder_policy(agents: Path = AGENTS) -> tuple[dict | None, str]:
-    """(allocator ladder_policy dict, source): one typed read of engine.sqlite3, respecting test mocks of
-    read_ladders() so offline callers never need a store."""
-    from oc_allocator_compile import RULES, ladder_policy
-    if read_ladders is not _DEFAULT_READ_LADDERS:
-        block, source = read_ladders()
-        if not isinstance(block, dict):
-            return None, source
-        return ladder_policy(block, agents_dir=agents), source
-    answer = _read_ladders_answer()
-    data = answer.get("data") if isinstance(answer, dict) else None
-    if (not isinstance(answer, dict) or answer.get("error") or answer.get("ok") is False
-            or not isinstance(data, dict)):
-        return None, LADDERS_SOURCE
-    ladders = data.get("ladders") if isinstance(data.get("ladders"), dict) else {}
-    return ({"ladders": ladders, "roles": _normalize_roles(data.get("roles")),
-             "no_chinese": RULES["no_chinese"],
-             "cash_routes": _normalize_cash(data.get("cash_routes") or ())}, LADDERS_SOURCE)
+def read_ladder_policy(*, room: Any = None) -> tuple[dict, str]:
+    """Read ladders and normalized roles from engine.sqlite3 via Room; refuses loudly on failure."""
+    answer = _read_ladders_answer(room=room, resolved=True)
+    data = answer.get("data")
+    if not isinstance(data, Mapping) or not isinstance(data.get("ladders"), dict):
+        raise SeatChoiceError("ladder_unreadable: Room returned no ladder policy data", code="ladder_unreadable")
+    return {"ladders": data["ladders"], "roles": _normalize_roles(data.get("roles"))}, LADDERS_SOURCE
 
 
-def _normalize_cash(routes) -> frozenset[str]:
-    if not routes:
-        return frozenset()
-    out = set()
-    for entry in routes:
-        token = str(entry or "").strip()
-        if token:
-            out.add(token)
-            out.add(token.removeprefix("quick-"))
-    return frozenset(out)
-
-
-def _cash_allowed(seat: str, allowed_cash: frozenset[str]) -> bool:
-    return bool(allowed_cash) and (seat in allowed_cash or seat.removeprefix("quick-") in allowed_cash)
-
-
-def _neon_forbidden_ladder(ladder_name: str | None) -> bool:
-    """Whether `ladder_name` names a standing or background role forbidden from Neon by background_seat_policy."""
-    from background_seat_policy import background_role
-    name = str(ladder_name or "").strip()
-    if not name:
-        return False
-    return bool(background_role(role=name, row=name)
-                or (name.lower().endswith("s") and background_role(role=name[:-1])))
-
-
-def next_open(role: str, ladders: dict, bands: dict[str, str], families: dict[str, str], *,
-              short_family: str, agents: Path = AGENTS, closed=frozenset(),
-              cash_routes=frozenset(), company_facing: bool = False) -> tuple[str, str] | None:
-    """The first seat on `role`'s ladder, in tier order, whose family is open: not the short family, not hot or wall,
-    not closed for the program (`closed`: closed_families' set), not excluded by company-facing RULES['no_chinese'],
-    never OpenRouter cash unless named in `cash_routes`, and never Neon on a standing or background ladder even if a
-    cached ladder still names it. Quick Conductors never suggest Kimi or a quick-only native alias: their launch needs
-    a Conductor backend. A seat without a registered model or known family is skipped.
-    → (seat, its provider/model#level)."""
-    from background_seat_policy import is_neon
-    from oc_allocator_compile import is_chinese_model
-    from oc_backend import native_quick_worker
-    allowed_cash = _normalize_cash(cash_routes)
-    skip_neon = _neon_forbidden_ladder(role)
-    for seat in helper_rungs(ladders, company_facing=company_facing, ladder_name=role):
-        quick = str(seat) if str(seat).startswith("quick-") else f"quick-{seat}"
-        if role == "conductor" and native_quick_worker(quick):
-            continue
-        model = seat_model(str(seat), agents)
-        if skip_neon and is_neon(agent=quick, model=model):
-            continue
-        family = family_of(model, families)
-        if family is None or family == short_family or family in closed or bands.get(family) in SHORT:
-            continue
-        if company_facing and is_chinese_model(model):
-            continue
-        if family == "openrouter" and not _cash_allowed(str(seat), allowed_cash):
-            continue
-        if role == "conductor" and family == "kimi":
-            continue
-        return str(seat), model
-    return None
-
-
-@dataclass(frozen=True)
-class StandingSeat:
-    agent: str
-    detail: str
-
-
-# @beacon[
-#   id=oc-seat-posture@pick_standing,
-#   slice_labels=opc-allocator-agent,opc-allocator,
-#   kind=ast,
-#   comment=Pick a standing role's launchable quick file by tier and room while always excluding Neon aliases and models even in edited or cached ladders. Name skipped rungs; unknown families are not guessed and Kimi and all other non-Neon routes remain allowed.,
-# ]
-def pick_standing(role: str, ladders: dict, bands: dict[str, str | None], families: dict[str, str], *,
-                  agents: Path = AGENTS, native_standing=None) -> StandingSeat | None:
-    """Choose a standing holder; Neon is forbidden independently of host capability and posture."""
-    from background_seat_policy import is_neon
-    ladder = ladders.get(role)
-    if not isinstance(ladder, dict):
-        return None
-    checked = []
-    for tier in TIERS:
-        seats = ladder.get(tier) or []
-        # The compiler also accepts a single seat as a scalar.
-        if isinstance(seats, str):
-            seats = [seats]
-        if not isinstance(seats, list):
-            raise ValueError(f"the {tier} tier is not a seat list")
-        for seat in seats:
-            if not isinstance(seat, str):
-                raise ValueError(f"the {tier} tier has an unreadable seat name")
-            agent = seat if seat.startswith("quick-") else f"quick-{seat}"
-            try:
-                model = model_of_agent(agent, agents) if re.fullmatch(r"quick-[A-Za-z0-9-]+", agent) else None
-            except (OSError, UnicodeError):
-                model = None
-            if is_neon(agent=agent, model=model):
-                checked.append((seat, agent, None, "unknown", "Neon forbidden for standing or background work"))
-                continue
-            family = family_of(model, families)
-            band = bands.get(family)
-            if band not in OPEN + SHORT:
-                band = "unknown"
-            detail = f"{family} {band}" if family else "family unknown" if model else "no readable quick agent file"
-            checked.append((seat, agent, family, band, detail))
-            if family and band not in SHORT:
-                break
-        else:
-            continue
-        break
-
-    # Stable across equal bands. Unknown for a known family is not evidence that it is hot or at its wall.
-    usable = [i for i, row in enumerate(checked) if row[2]]
-    if not usable:
-        return None
-    order = {"cold": 0, "on line": 0, "unknown": 0, "hot": 1, "wall": 2}
-    index = min(usable, key=lambda i: order[checked[i][3]])
-    _, agent, _, band, detail = checked[index]
-    reason = {"hot": "; no cooler rung", "wall": "; every usable rung is at its wall, taking the first anyway",
-              "unknown": "; no band reading for this family, continuing"}.get(band, "")
-    skipped = ", ".join(f"{seat} ({why})" for i, (seat, _, _, _, why) in enumerate(checked) if i != index)
-    return StandingSeat(agent, f"{detail}{reason} · skipped: {skipped or 'none'}")
-
-
-# @beacon[
-#   id=oc-seat-posture@standing_seat,
-#   slice_labels=opc-allocator,opc-allocator-agent,
-#   kind=ast,
-#   comment=Choose a standing role's launchable non-Neon quick agent from read_bands() and read_ladders() via pick_standing; enforces background_seat_policy.check_launch on default, honours disabled(), and swallows any exception into default.,
-# ]
-def standing_seat(role: str, default: str, *, reading=None, ladder_read=None) -> StandingSeat:
-    """The standing choice; an unreadable reading keeps only a non-Neon fallback."""
-    from background_seat_policy import check_launch
-    check_launch(agent=default, model=model_of_agent(default), standing_role=role)
-    if disabled():
-        return StandingSeat(default, "posture check off")
-    try:
-        bands, at, error = read_bands() if reading is None else reading
-        if not bands:
-            raise ValueError(f"posture unreadable ({error or 'no family bands'})")
-        ladders, source = read_ladders() if ladder_read is None else ladder_read
-        pick = pick_standing(role, ladders or {}, bands, call_families())
-        if not pick:
-            raise ValueError(f"ladder {source} unreadable or has no usable rungs")
-        return StandingSeat(pick.agent, f"{pick.detail} · {source}, {at or 'now'}")
-    except Exception as exc:  # noqa: BLE001 — the selection is never an admission gate
-        detail = " ".join(str(exc).split())[:200] or type(exc).__name__
-        return StandingSeat(default, f"⚠️ {detail}; using the default")
-
-
-def suggestion(role: str, seat: str, model: str, *, flag: str, agents: Path = AGENTS) -> str:
-    """How to ask for that seat on the command at hand: a worker by its quick agent, a Conductor by model and level."""
-    if role == "conductor":
-        ref, _, level = model.partition("#")
-        return f"--model {ref}" + (f" --variant {level}" if level else "")
-    quick = seat if seat.startswith("quick-") else f"quick-{seat}"
-    return f"{flag} {quick}" if model_of_agent(quick, agents) else seat
-
-
-# @beacon[
-#   id=oc-seat-posture@posture_lines,
-#   slice_labels=opc-basic,opc-allocator-agent,opc-allocator,
-#   kind=ast,
-#   comment=Launch-time courtesy posture check for quick seats (skipped when disabled(), swallowing any exception into one warning line): stamp each seat's family/band and name the next open rung on hot, wall or closed_families while enforcing company-facing RULES['no_chinese'], cash_routes and standing/background Neon exclusion; warns only, never refuses.,
-# ]
-def posture_lines(seats: list[tuple[str, str, str | None]], *, flag: str = "--agent", bands=None, at=None,
-                  ladders=None, families=None, agents: Path = AGENTS, closure: Closure | None = None,
-                  cash_routes=None, company_facing: bool = False, ladders_source: str | None = None) -> list[str]:
-    """`seats` = [(role, label, provider/model[#level] or None)]. Returns the lines to print: one stamp line, then one
-    ⚠️ line per seat whose family reads hot or wall, or is closed for the program (`closure`: its closed_families, each
-    named with where it was read, whatever its band); nothing when disabled(). An alternative is never a family the
-    closure closes, never a Chinese model on a company-facing program, never OpenRouter cash unless named in the
-    allocator's cash_routes (with standing cash open) or on the program's line in force, and never Neon on a standing
-    or background ladder even if a cached ladder still names it; with none open, the line says no open seat was found.
-    Quick Conductor alternatives exclude Kimi and quick-only native aliases. An unreadable posture is one line, plus each
-    closed seat's. Never raises."""
-    if bands is None and disabled():
-        return []
-    try:
-        families = families if families is not None else call_families()
-        closure = closure or Closure()
-        why = None
-        if bands is None:
-            bands, at, why = read_bands()
-        parts, flagged = [], []
-        for role, label, model in seats:
-            family = family_of(model, families)
-            band = bands.get(family) if family and bands else None
-            parts.append(f"{label} {family or 'unmetered'} {band or ('unmetered' if family else 'unknown')}"
-                         if family else f"{label} family unknown")
-            if band in SHORT or family in closure.families:
-                flagged.append((role, label, family, band))
-        lines = ([f"🎛️ posture {at or 'now'} · " + " · ".join(parts)] if bands is not None else
-                 [f"🎛️ posture unreadable ({why}): seats not checked against the allocator's bands. "
-                  "Read `oc.sh posture` yourself if Claude or ChatGPT may be short."])
-        base_cash = frozenset()
-        if flagged and ladders is None:
-            policy, source = read_ladder_policy(agents=agents)
-            ladders = policy["ladders"] if policy else None
-            base_cash = policy["cash_routes"] if policy else frozenset()
-        else:
-            source = ladders_source or LADDERS_PAGE
-            if isinstance(ladders, dict) and ("seat_ladders" in ladders or "rules" in ladders or "pools" in ladders):
-                from oc_allocator_compile import ladder_policy
-                policy = ladder_policy(ladders, agents_dir=agents)
-                ladders = policy["ladders"]
-                base_cash = policy["cash_routes"]
-        allowed_cash = (_normalize_cash(cash_routes) if cash_routes is not None else base_cash) | closure.cash_seats()
-        for role, label, family, band in flagged:
-            pick = (next_open(role, ladders, bands or {}, families, short_family=family, agents=agents,
-                              closed=closure.families, cash_routes=allowed_cash,
-                              company_facing=company_facing) if ladders else None)
-            where = f"the {role} ladder {source}"
-            shut = f" (closed for this program: {', '.join(sorted(closure.families))})" if closure.families else ""
-            alt = (f"the next open seat on {where} is {pick[0]} ({suggestion(role, pick[0], pick[1], flag=flag, agents=agents)})"
-                   if pick else (f"no open seat found on {where}{shut}" if ladders else f"{where} is unreadable"))
-            state = (f"is CLOSED for this program ({', '.join(closure.where[family])})"
-                     + (f" and reads {band.upper()}" if band in SHORT else "")
-                     if family in closure.families else f"reads {band.upper()} on the allocator's posture")
-            lines.append(f"⚠️🎛️ the {label}'s subscription family {family} {state}: {alt}. Starting as asked (this "
-                         "warns, never refuses); relaunch with that seat unless this one is deliberate.")
-        return lines
-    except Exception as e:  # noqa: BLE001 — a launch is never stopped by its courtesy check
-        return [f"🎛️ posture check failed ({str(e)[:160] or type(e).__name__}): seats not checked."]
-
-
-# @beacon[
-#   id=oc-seat-posture@model_of_agent,
-#   slice_labels=opc-agents-prompts,
-#   kind=ast,
-#   comment=Resolve an agent's provider/model#effort from the native quick projection or agent_catalog, preserving an explicit legacy fixture directory without scraping the live Markdown tree; reused by posture step_down and oc_view_research._registered_quick.,
-# ]
-def model_of_agent(agent: str | None, agents: Path | None = None) -> str | None:
-    """A catalog or native model identity, with an explicit legacy fixture override."""
-    if not agent:
-        return None
-    from oc_backend import native_quick_worker
-    native = native_quick_worker(agent)
-    if native:
-        return f"{native['backend']}/{native['model']}#{native['effort']}"
-    import agent_catalog
-    if agents is None or Path(agents) == agent_catalog.DEFAULT_PATH:
-        spec = agent_catalog.get_agent(agent)
-        return spec.model_ref if spec is not None else None
-    f = Path(agents) / f"{agent}.md"
-    if not f.exists():
-        return None
-    text = f.read_text(encoding="utf-8")
-    front = text.split("\n---", 1)[0] if text.startswith("---") else text
-    return next((line.partition(":")[2].strip().strip("'\"") for line in front.splitlines()
-                 if line.startswith("model:")), None)
-
-
-# ---------------------------------------------------------------------------------------------- closed families
-
-def family_words(value) -> set[str]:
-    """The families a `closed:` value names (`go`, `Go, Claude`, `[go, glm]`, `none`): each word lower-cased and read as
-    its family (a family name, a provider or meter account name, or a registry alias); `none` names none."""
+def family_words(value: Any) -> set[str]:
+    """Normalize explicit family words through the provider registry's families, meters, and aliases."""
     calls, meters, aliases = _provider_call_families(), meter_families(), family_aliases()
-    names = {**calls, **meters, **aliases,
-             **{f: f for f in (*calls.values(), *meters.values())}}
+    names = {**calls, **meters, **aliases, **{f: f for f in (*calls.values(), *meters.values())}}
     words = value if isinstance(value, (list, tuple, set)) else re.split(r",|;|&|\band\b", str(value or ""))
-    found = set()
+    found: set[str] = set()
     for word in words:
         word = " ".join(str(word or "").strip().strip("[]'\"").lower().split())
         if word and word != "none":
@@ -464,214 +277,1197 @@ def family_words(value) -> set[str]:
     return found
 
 
-@dataclass(frozen=True)
-class Closure:
-    """One answered allocator overlay, including typed role defaults and line policy."""
-    where: dict = field(default_factory=dict)
-    warning: str | None = None
-    seats: dict = field(default_factory=dict)
-    extra_seats: frozenset = field(default_factory=frozenset)
-    state: str = "active"
-    lines_cap: int | None = None
-    line_summary: str | None = None
-
-    @property
-    def families(self) -> frozenset:
-        return frozenset(self.where)
-
-    def cash_seats(self) -> frozenset[str]:
-        """Seat names explicitly named on this program's allocator line in force (bare and quick- forms)."""
-        raw = list(self.extra_seats)
-        for value in (self.seats or {}).values():
-            if isinstance(value, str):
-                raw.append(value)
-            elif isinstance(value, (list, tuple, set, frozenset)):
-                raw.extend(str(item) for item in value if isinstance(item, str))
-        return _normalize_cash(raw)
-
-
-# @beacon[
-#   id=oc-seat-posture@neon_validation_closed,
-#   slice_labels=opc-allocator,opc-neon-usage,
-#   kind=ast,
-#   comment=Return a closure reason when the signed-in Neon account carries validation_required by calling oc_usage_neon.signed_in_validation_required() (reads private api-key-usage/neon-native-quota.json and antigravity.login_account()); invoked inside Room.allocator().,
-# ]
-def neon_validation_closed() -> str | None:
-    """Return a URL-free closure source when the signed-in Neon account carries validation_required."""
-    import oc_usage_neon
-    info = oc_usage_neon.signed_in_validation_required()
-    if not info:
-        return None
-    label = info.get("label") or "neon"
-    return f"Neon quota meter: {label} validation_required"
-
-
-# @beacon[
-#   id=oc-seat-posture@neon_gate_closed,
-#   slice_labels=opc-allocator,opc-neon-host,
-#   kind=ast,
-#   comment=Query the local Claude host's health IPC (connect_wait=False, 2 s deadline, OC_CLAUDE_HOST_SOCKET override) and return a reason when lifecycle.neon.gate.state is closed; swallows any exception into None so unreachable hosts never block selection.,
-# ]
-def neon_gate_closed() -> str | None:
-    """Return a short reason when the local host reports the H2 Neon start gate closed, else None.
-
-    A fast non-blocking health read (`connect_wait=False`, 2 s deadline): an unreachable or older host
-    leaves the gate unknown (None), never blocking or refusing non-Neon selection."""
-    try:
-        from claude_headless.client import Client, SOCKET_PATH
-        socket_path = Path(os.environ.get("OC_CLAUDE_HOST_SOCKET") or SOCKET_PATH)
-        health = Client(socket_path).request("health", connect_wait=False, deadline=time.monotonic() + 2.0)
-        gate = ((health.get("lifecycle") or {}).get("neon") or {}).get("gate") if isinstance(health, dict) else None
-        if isinstance(gate, dict) and gate.get("state") == "closed":
-            reason = str(gate.get("reason") or "closed").strip()
-            return f"Neon start gate closed ({reason})"
-    except Exception:  # noqa: BLE001 — unreachable or older host does not block selection
-        return None
-    return None
-
-
 # @beacon[
 #   id=oc-seat-posture@closed_families,
-#   slice_labels=opc-allocator,opc-session-lifecycle,opc-provider-billing,
+#   slice_labels=opc-allocator,opc-session-lifecycle,
 #   kind=ast,
-#   comment=Read Room.allocator(program) fail-closed (which combines SQLite policy/look closures with oc_seat_posture.neon_validation_closed() reading private neon-native-quota.json), returning Closure with source labels, role seats and line policy; raises RuntimeError on unreadable/unknown coverage with no Workflowy or last-known fallback.,
+#   comment=Read one program's temporary pool closures strictly from Room.allocator(program): programless returns empty without reading Room, not_found and null closed_families return empty Closure, and any other Room error refuses loudly.,
 # ]
-def closed_families(program: str | None) -> Closure:
-    """An answered Room allocator policy, or explicit failure before a launch can use it."""
-    from engine.room import Room
+def closed_families(program: str | None, *, room: Any = None) -> Closure:
+    """Read a program's temporary pool closures from Room.allocator(program); refuses loudly on errors."""
+    if program is None:
+        return Closure()
+    owned = room is None
+    active_room = room
     try:
-        room = Room.open()
-        try:
-            answer = room.allocator(program)
-        finally:
-            room.store.close()
-    except Exception as error:
-        raise RuntimeError(f"allocator authority unreadable: {error}") from error
+        if owned:
+            from engine.room import Room
+
+            active_room = Room.open()
+        answer = active_room.allocator(program)
+    except SeatChoiceError:
+        raise
+    except Exception as exc:  # noqa: BLE001 - fail loudly
+        raise SeatChoiceError(f"allocator authority unreadable: {exc}", code="allocator_unreadable") from exc
+    finally:
+        if owned and active_room is not None:
+            active_room.store.close()
+
+    if not isinstance(answer, Mapping):
+        raise SeatChoiceError("allocator authority unreadable: malformed response", code="allocator_unreadable")
+    err = answer.get("error")
+    if answer.get("ok") is False or err:
+        code, msg = _room_error_detail(answer, "allocator_unreadable")
+        if code == "not_found":
+            return Closure()
+        raise SeatChoiceError(f"allocator authority unreadable ({code}): {msg}", code=code)
     data = answer.get("data")
-    if (not answer.get("ok") or answer.get("error") or answer.get("coverage", {}).get("allocator") != "ok"
-            or not isinstance(data, dict)):
-        raise RuntimeError("allocator authority unreadable: "
-                           + str((answer.get("error") or {}).get("message") or answer.get("stale") or "unknown coverage"))
-    return Closure(data["closed_sources"], None, data["role_seats"], frozenset(data["extra_seats"]),
-                   data["state"], data["lines_cap"], data["line_summary"])
-
-
-@dataclass(frozen=True)
-class Rung:
-    agent: str               # the quick agent started there
-    seat: str                # the ladder's own name for it
-    family: str
-    passed: tuple = ()       # each rung passed over: "seat (why)"
-
-    def __getitem__(self, index):
-        """The ladder tuple's order (agent, seat, family, passed): a rung stays readable by index as well as by name."""
-        return (self.agent, self.seat, self.family, self.passed)[index]
+    if not isinstance(data, Mapping):
+        raise SeatChoiceError("allocator authority unreadable: missing policy data", code="allocator_unreadable")
+    raw_closed = data.get("closed_families")
+    if raw_closed is None:
+        where: dict[str, list[str]] = {}
+    elif isinstance(raw_closed, list):
+        where = {str(fam): ["policy"] for fam in raw_closed}
+    else:
+        raise SeatChoiceError(
+            "allocator authority unreadable: malformed closed_families", code="allocator_unreadable"
+        )
+    seats = dict(data["role_seats"]) if isinstance(data.get("role_seats"), Mapping) else {}
+    return Closure(
+        where=where,
+        warning=None,
+        seats=seats,
+        state=str(data.get("state") or "active"),
+        lines_cap=data.get("lines_cap"),
+        line_summary=data.get("line_summary"),
+    )
 
 
 # @beacon[
 #   id=oc-seat-posture@helper_rungs,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Flatten a named ladder's tiers (preferred, acceptable, last_resort) or its company_facing order into the ordered seat list scanned by next_open and step_down.,
+#   comment=Flatten one named ladder's three declared tiers (preferred, acceptable, last_resort) in order.,
 # ]
-def helper_rungs(ladders: dict, *, company_facing: bool = False, ladder_name: str = HELPERS) -> list[str]:
-    """The named ladder's seats in order (preferred, acceptable, last_resort); a company-facing program's from the
-    ladder's company_facing order, as the allocator's compile reads it. A tier may be a single seat, and a typed
-    resolved ladder carries that order as a flat list rather than a nested mapping."""
+def helper_rungs(ladders: Mapping[str, Any] | None, *, ladder_name: str = HELPERS) -> list[str]:
+    """The named ladder's seats in declared tier order (preferred, acceptable, last_resort)."""
     ladder = (ladders or {}).get(ladder_name)
-    if not isinstance(ladder, dict):
+    if not isinstance(ladder, Mapping):
         return []
-    if company_facing:
-        ordered = ladder.get("company_facing")
-        if isinstance(ordered, dict):
-            ladder = ordered
-        elif isinstance(ordered, (list, tuple)) and ordered:
-            return [seat.strip() for seat in ordered if isinstance(seat, str) and seat.strip()]
     seats: list[str] = []
     for tier in TIERS:
         listed = ladder.get(tier) or []
         listed = [listed] if isinstance(listed, str) else listed if isinstance(listed, (list, tuple)) else []
-        seats += [s.strip() for s in listed if isinstance(s, str) and s.strip()]
+        seats.extend(s.strip() for s in listed if isinstance(s, str) and s.strip())
     return seats
+
+
+# ------------------------------------------------------------------------------------ declared catalog & route helpers
+
+
+def _load_catalog(catalog: Mapping[str, Any] | None) -> Mapping[str, Any]:
+    if catalog is None:
+        try:
+            return load_provider_data()
+        except ProviderDataError as exc:
+            raise SeatChoiceError(f"catalog_unreadable: {exc}", code="catalog_unreadable") from exc
+    if not isinstance(catalog, Mapping):
+        raise SeatChoiceError("catalog_unreadable: catalog must be a mapping", code="catalog_unreadable")
+    return catalog
+
+
+def _provider_row_for_call_provider(call_provider: str | None, catalog: Mapping[str, Any]) -> Mapping[str, Any] | None:
+    if not call_provider:
+        return None
+    providers = catalog.get("providers")
+    if not isinstance(providers, Mapping):
+        return None
+    for row in providers.values():
+        if isinstance(row, Mapping) and row.get("call_provider") == call_provider:
+            return row
+    return None
+
+
+def _model_pool(bare_model: str | None, catalog: Mapping[str, Any]) -> str | None:
+    """Exact declared subscription_family for `<call_provider>/<model>` from catalog providers."""
+    if not bare_model or "/" not in bare_model:
+        return None
+    provider = bare_model.split("/", 1)[0]
+    row = _provider_row_for_call_provider(provider, catalog)
+    if row is None:
+        return None
+    pool = row.get("subscription_family")
+    return pool if isinstance(pool, str) and pool else None
+
+
+def _is_cash_route(bare_model: str | None, catalog: Mapping[str, Any]) -> bool:
+    """Exact cash predicate: provider entry's declared transport_route equals 'openrouter'."""
+    if not bare_model or "/" not in bare_model:
+        return False
+    provider = bare_model.split("/", 1)[0]
+    row = _provider_row_for_call_provider(provider, catalog)
+    return bool(row is not None and row.get("transport_route") == "openrouter")
+
+
+def _parse_model_spec(spec: str, variant: str | None = None) -> tuple[str, str | None]:
+    try:
+        parts = oc_backend.model_parts(spec)
+    except oc_backend.SeatError as exc:
+        raise SeatChoiceError(str(exc), code="invalid_model") from exc
+    bare_model = f"{parts['provider']}/{parts['model']}"
+    spec_variant = parts["variant"]
+    if variant and spec_variant and variant != spec_variant:
+        raise SeatChoiceError(
+            f"variant_conflict: model {spec!r} specifies {spec_variant!r} while variant is {variant!r}",
+            code="variant_conflict",
+        )
+    return bare_model, (variant or spec_variant)
+
+
+def _is_neon_backend(bare_model: str | None, agent: str | None = None) -> bool:
+    """Static RB-3 engine check (`oc_backend.backend_for(..., announce=False)`): True iff routed to antigravity."""
+    if agent:
+        native = oc_backend.native_quick_worker(agent)
+        if native:
+            return native.get("backend") == "antigravity"
+    if not bare_model:
+        return False
+    return oc_backend.backend_for(bare_model, announce=False) == "antigravity"
+
+
+def _normalize_refused(refused: Sequence[Any]) -> list[dict[str, Any]]:
+    entries: list[dict[str, Any]] = []
+    for item in refused or ():
+        if isinstance(item, Mapping):
+            entries.append(dict(item))
+        elif isinstance(item, str) and item.strip():
+            token = item.strip()
+            entries.append({"token": token, "reason": "refused"})
+        else:
+            raise SeatChoiceError(f"invalid refused entry: {item!r}", code="invalid_argument")
+    return entries
+
+
+def _match_refused(candidate: Mapping[str, Any], refused_entries: Sequence[Mapping[str, Any]]) -> dict[str, Any] | None:
+    """Match a candidate rung against explicit admission/refusal entries by exact identity."""
+    rung_id = candidate.get("rung_id")
+    agent = candidate.get("agent")
+    raw_agent = candidate.get("raw_agent")
+    model = candidate.get("model")
+    pool = candidate.get("pool")
+    for entry in refused_entries:
+        token = entry.get("token")
+        if token is not None:
+            if token in {x for x in (rung_id, agent, raw_agent, model, pool) if x}:
+                return dict(entry)
+            continue
+        matched = False
+        if "rung" in entry and entry["rung"] is not None:
+            if rung_id != entry["rung"]:
+                continue
+            matched = True
+        if "agent" in entry and entry["agent"] is not None:
+            if entry["agent"] not in (agent, raw_agent):
+                continue
+            matched = True
+        if "model" in entry and entry["model"] is not None:
+            if model != entry["model"]:
+                continue
+            matched = True
+        if "pool" in entry and entry["pool"] is not None:
+            if pool != entry["pool"]:
+                continue
+            matched = True
+        if matched:
+            return dict(entry)
+    return None
+
+
+def _select_ladder_row(
+    items: Sequence[Mapping[str, Any]],
+    *,
+    role: str | None,
+    program: str | None,
+) -> Mapping[str, Any]:
+    """Select one enabled ladder row: R14 program-scoped ladder first, else global ladder; refuse unmapped."""
+    from oc_allocator_compile import _role
+
+    if not role or not isinstance(role, str) or not role.strip():
+        raise SeatChoiceError(f"unmapped_role: role is empty ({role!r})", code="unmapped_role")
+
+    role_norm = _role(role)
+    role_folded = " ".join(role_norm.replace("-", " ").split())
+    enabled = [row for row in items if isinstance(row, Mapping) and row.get("enabled")]
+
+    def find_in_scope(scope_rows: Sequence[Mapping[str, Any]]) -> Mapping[str, Any] | None:
+        by_id: dict[str, Mapping[str, Any]] = {}
+        roles_map: dict[str, str] = {}
+        for row in scope_rows:
+            lid = str(row.get("ladder_id") or "")
+            if not lid:
+                continue
+            by_id[lid] = row
+            for rname in row.get("roles") or ():
+                if isinstance(rname, str) and rname.strip():
+                    roles_map[rname] = lid
+        matched_id = role_ladder(role, roles_map, by_id)
+        if matched_id is not None:
+            return by_id[matched_id]
+        for row in scope_rows:
+            lname = _role(row.get("ladder_name") or "")
+            if lname in (role_norm, role_folded) or " ".join(lname.replace("-", " ").split()) == role_folded:
+                return row
+        return None
+
+    if program is not None:
+        prog_rows = [
+            row for row in enabled if row.get("scope_kind") == "program" and row.get("scope_key") == program
+        ]
+        found = find_in_scope(prog_rows)
+        if found is not None:
+            return found
+
+    global_rows = [row for row in enabled if row.get("scope_kind") == "global" and row.get("scope_key") == "*"]
+    found = find_in_scope(global_rows)
+    if found is not None:
+        return found
+    raise SeatChoiceError(f"unmapped_role: no enabled ladder maps role {role!r}", code="unmapped_role")
+
+
+def _resolve_rung_candidate(
+    rung: Mapping[str, Any],
+    *,
+    catalog: Mapping[str, Any],
+    explicit_variant: str | None,
+) -> dict[str, Any]:
+    tier = str(rung.get("tier") or "")
+    ordinal = int(rung.get("ordinal", 0))
+    rung_id = f"{tier}:{ordinal}"
+    raw_agent = str(rung.get("agent") or "").strip()
+
+    chosen_agent = raw_agent
+    resolved_ref = model_of_agent(raw_agent) if raw_agent else None
+    if resolved_ref is None and raw_agent and not raw_agent.startswith("quick-"):
+        quick_name = f"quick-{raw_agent}"
+        quick_ref = model_of_agent(quick_name)
+        if quick_ref is not None:
+            chosen_agent = quick_name
+            resolved_ref = quick_ref
+
+    bare_model: str | None = None
+    rung_variant: str | None = None
+    rung_effort = str(rung.get("effort") or "").strip() or None
+    if resolved_ref is not None:
+        bare_model, agent_variant = _parse_model_spec(resolved_ref)
+        rung_variant = explicit_variant or rung_effort or agent_variant
+    else:
+        raw_model = str(rung.get("model") or "").strip()
+        if raw_model:
+            bare_model, model_variant = _parse_model_spec(raw_model)
+            rung_variant = explicit_variant or rung_effort or model_variant
+
+    pool = _model_pool(bare_model, catalog)
+    return {
+        "rung_id": rung_id,
+        "tier": tier,
+        "ordinal": ordinal,
+        "raw_agent": raw_agent,
+        "agent": chosen_agent,
+        "model": bare_model,
+        "variant": rung_variant,
+        "pool": pool,
+    }
+
+
+def _evaluate_candidate_rules(
+    cand: Mapping[str, Any],
+    *,
+    exclusions: Sequence[str],
+    closed_pools: frozenset[str],
+    neon_allowed: bool,
+    refused_entries: Sequence[Mapping[str, Any]],
+    catalog: Mapping[str, Any],
+) -> dict[str, Any] | None:
+    """Return a passed-over record dict if `cand` is disallowed, else None."""
+    from engine.state import sessions as state_sessions
+
+    base = {
+        "rung": cand.get("rung_id"),
+        "agent": cand.get("agent"),
+        "model": cand.get("model"),
+        "pool": cand.get("pool"),
+    }
+    matched_refusal = _match_refused(cand, refused_entries)
+    if matched_refusal is not None:
+        reason = str(matched_refusal.get("reason") or "refused")
+        detail = str(matched_refusal.get("error") or matched_refusal.get("detail") or reason)
+        entry = {**base, "reason": reason, "detail": detail}
+        if matched_refusal.get("session"):
+            entry["session"] = str(matched_refusal["session"])
+        return entry
+
+    bare_model = cand.get("model")
+    if not bare_model:
+        return {**base, "reason": "unknown_model", "detail": f"agent {cand.get('agent')!r} has no declared model"}
+
+    if not neon_allowed and _is_neon_backend(bare_model, cand.get("agent")):
+        return {
+            **base,
+            "reason": "neon_forbidden_for_background",
+            "detail": f"model {bare_model!r} routes to antigravity while neon_allowed is false",
+        }
+
+    if _is_cash_route(bare_model, catalog):
+        return {
+            **base,
+            "reason": "cash_route_closed",
+            "detail": f"model {bare_model!r} uses OpenRouter cash route",
+        }
+
+    admit = state_sessions.x11_admit_request(exclusions, requested_model=bare_model, catalog=catalog)
+    if not admit["proved"]:
+        models = catalog.get("models")
+        in_catalog = isinstance(models, Mapping) and bare_model in models
+        reason = "excluded_family" if in_catalog else "unknown_catalog_model"
+        return {**base, "reason": reason, "detail": str(admit.get("reason") or reason)}
+
+    pool = cand.get("pool")
+    if pool is not None and pool in closed_pools:
+        return {**base, "reason": "pool_closed", "detail": f"subscription pool {pool!r} is closed"}
+
+    return None
+
+
+# ------------------------------------------------------------------------------------ R5 pooled DeepSeek group
+
+
+def _finite_num(value: Any) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    number = float(value)
+    return number if math.isfinite(number) else None
+
+
+def _deepseek_pools(catalog: Mapping[str, Any]) -> frozenset[str]:
+    fams = catalog.get("subscription_families")
+    if not isinstance(fams, Mapping):
+        return frozenset()
+    return frozenset(
+        str(name)
+        for name, row in fams.items()
+        if isinstance(row, Mapping) and row.get("deepseek_pool") is True
+    )
+
+
+def _pool_meter_id(pool: str, catalog: Mapping[str, Any]) -> str | None:
+    providers = catalog.get("providers")
+    if not isinstance(providers, Mapping):
+        return None
+    for meter_id, row in providers.items():
+        if isinstance(row, Mapping) and row.get("subscription_family") == pool:
+            return str(meter_id)
+    return None
+
+
+def _pooled_model_key(bare_model: str | None, catalog: Mapping[str, Any]) -> tuple[str, str] | None:
+    if not bare_model or "/" not in bare_model:
+        return None
+    models = catalog.get("models")
+    entry = models.get(bare_model) if isinstance(models, Mapping) else None
+    family = entry.get("family") if isinstance(entry, Mapping) else None
+    if not isinstance(family, str) or not family:
+        return None
+    return family, bare_model.rsplit("/", 1)[-1]
+
+
+def _group_candidates(
+    candidates: Sequence[Mapping[str, Any]],
+    *,
+    catalog: Mapping[str, Any],
+) -> list[list[int]]:
+    """Partition ordered candidates into single rungs or consecutive R5 pooled groups (same tier, model, effort, distinct DeepSeek pools)."""
+    ds_pools = _deepseek_pools(catalog)
+    groups: list[list[int]] = []
+    idx = 0
+    total = len(candidates)
+    while idx < total:
+        first = candidates[idx]
+        first_pool = first.get("pool")
+        first_key = _pooled_model_key(first.get("model"), catalog)
+        if first_pool not in ds_pools or first_key is None:
+            groups.append([idx])
+            idx += 1
+            continue
+        group = [idx]
+        seen_pools = {first_pool}
+        nxt = idx + 1
+        while nxt < total:
+            cand = candidates[nxt]
+            cand_pool = cand.get("pool")
+            if (
+                cand.get("tier") == first.get("tier")
+                and cand_pool in ds_pools
+                and cand_pool not in seen_pools
+                and _pooled_model_key(cand.get("model"), catalog) == first_key
+                and cand.get("variant") == first.get("variant")
+            ):
+                group.append(nxt)
+                seen_pools.add(cand_pool)
+                nxt += 1
+            else:
+                break
+        groups.append(group)
+        idx = nxt
+    return groups
+
+
+def _read_pool_meter(pool: str, catalog: Mapping[str, Any]) -> tuple[dict[str, Any] | None, str | None]:
+    """One direct uncached provider read through oc_usage_api.read_provider; failures return (None, reason)."""
+    import oc_usage_api
+
+    meter_id = _pool_meter_id(pool, catalog)
+    if not meter_id:
+        return None, f"no meter declared for pool {pool!r}"
+    if meter_id not in oc_usage_api.PROVIDERS:
+        adapter = {
+            "opencode-go": "oc_usage_go",
+            "ollama": "oc_usage_ollama",
+            "commandcode": "oc_usage_cmdcode",
+            "opendesign": "oc_usage_opendesign",
+        }.get(meter_id)
+        if adapter is not None:
+            __import__(adapter)
+    try:
+        reading = oc_usage_api.read_provider(meter_id, force=True, wake=False)
+    except Exception as exc:  # noqa: BLE001 - refused/unreadable read becomes not known by name
+        return None, f"{type(exc).__name__}: {exc}"
+    if not isinstance(reading, Mapping):
+        return None, "provider meter returned non-mapping"
+    return dict(reading), None
+
+
+def _evaluate_go_reading(reading: Mapping[str, Any]) -> dict[str, Any]:
+    windows = reading.get("windows")
+    pdata = reading.get("provider_data")
+    statuses = pdata.get("window_statuses") if isinstance(pdata, Mapping) else None
+    if not isinstance(windows, list) or not isinstance(statuses, Mapping):
+        return {"standing": "not known", "reason": "go missing windows or window_statuses"}
+    by_id: dict[str, Mapping[str, Any]] = {}
+    for row in windows:
+        if not isinstance(row, Mapping) or not isinstance(row.get("id"), str) or row["id"] in by_id:
+            return {"standing": "not known", "reason": "go malformed or duplicate window"}
+        by_id[row["id"]] = row
+
+    required = ("5h", "weekly", "monthly")
+    percents: dict[str, float] = {}
+    win_statuses: dict[str, str] = {}
+    for wid in required:
+        row = by_id.get(wid)
+        if row is None:
+            return {"standing": "not known", "reason": f"go missing required window {wid}"}
+        status = statuses.get(wid)
+        if status not in ("ok", "rate-limited"):
+            return {"standing": "not known", "reason": f"go {wid} status missing or unrecognized ({status!r})"}
+        pct = _finite_num(row.get("percent_used"))
+        if pct is None or pct < 0.0 or pct > 100.0:
+            return {"standing": "not known", "reason": f"go {wid} percent missing or out of range"}
+        if "limit" in row and row["limit"] is not None:
+            lim = _finite_num(row["limit"])
+            if lim is None or lim <= 0.0:
+                return {"standing": "not known", "reason": f"go {wid} limit non-positive or invalid"}
+        if "remaining" in row and row["remaining"] is not None and _finite_num(row["remaining"]) is None:
+            return {"standing": "not known", "reason": f"go {wid} remaining invalid"}
+        percents[wid] = pct
+        win_statuses[wid] = status
+
+    for wid in required:
+        if win_statuses[wid] == "rate-limited":
+            return {"standing": "ineligible", "reason": f"go {wid} rate-limited", "flag": "rate-limited"}
+        rem = _finite_num(by_id[wid].get("remaining"))
+        if percents[wid] >= 100.0 or (rem is not None and rem <= 0.0):
+            return {"standing": "ineligible", "reason": f"go {wid} exhausted", "flag": "pool_exhausted"}
+
+    fracs = {wid: (100.0 - percents[wid]) / 100.0 for wid in required}
+    return {"standing": "eligible", "min_remaining_fraction": min(fracs.values()), "windows": fracs}
+
+
+def _evaluate_ollama_reading(reading: Mapping[str, Any]) -> dict[str, Any]:
+    pdata = reading.get("provider_data")
+    if pdata is not None and not isinstance(pdata, Mapping):
+        return {"standing": "not known", "reason": "ollama malformed provider_data"}
+    if isinstance(pdata, Mapping):
+        for key in ("session", "weekly"):
+            if key in pdata and not isinstance(pdata[key], Mapping):
+                return {"standing": "not known", "reason": f"ollama {key} is null or not an object"}
+        raw_inc = pdata.get("included")
+        if "included" in pdata:
+            if not isinstance(raw_inc, Mapping):
+                return {"standing": "not known", "reason": "ollama included is null or not an object"}
+            for key in ("session", "weekly"):
+                if key in raw_inc and not isinstance(raw_inc[key], Mapping):
+                    return {"standing": "not known", "reason": f"ollama included.{key} is null or not an object"}
+            if ("session" in raw_inc) != ("weekly" in raw_inc):
+                return {"standing": "not known", "reason": "ollama legacy answer missing paired session/weekly window"}
+            for key in ("session", "weekly"):
+                if key in raw_inc:
+                    rp = _finite_num(raw_inc[key].get("remaining_percent"))
+                    if rp is None or rp < 0.0 or rp > 100.0:
+                        return {"standing": "not known", "reason": f"ollama included.{key}.remaining_percent invalid"}
+            if "allowance_usd" in raw_inc or "balance_usd" in raw_inc:
+                al = _finite_num(raw_inc.get("allowance_usd"))
+                bal = _finite_num(raw_inc.get("balance_usd"))
+                if al is None or al <= 0.0 or bal is None or bal > al:
+                    return {"standing": "not known", "reason": "ollama included monthly allowance/balance invalid"}
+
+    windows = reading.get("windows")
+    if not isinstance(windows, list) or not windows:
+        return {"standing": "not known", "reason": "ollama returned no windows"}
+    by_id: dict[str, Mapping[str, Any]] = {}
+    for row in windows:
+        if not isinstance(row, Mapping) or not isinstance(row.get("id"), str) or row["id"] in by_id:
+            return {"standing": "not known", "reason": "ollama malformed, null, or duplicate window"}
+        by_id[row["id"]] = row
+
+    if ("5h" in by_id) != ("weekly" in by_id):
+        return {"standing": "not known", "reason": "ollama legacy answer missing paired session/weekly window"}
+
+    if isinstance(pdata, Mapping) and "allowance_usd" in pdata and pdata["allowance_usd"] is not None:
+        al_pd = _finite_num(pdata["allowance_usd"])
+        if al_pd is None or al_pd <= 0.0 or "monthly" not in by_id:
+            return {"standing": "not known", "reason": "ollama monthly allowance incomplete or non-positive"}
+
+    validated: list[tuple[str, float, float]] = []
+    for wid, row in by_id.items():
+        unit = row.get("unit")
+        if wid == "monthly" or unit == "usd":
+            allowance = _finite_num(row.get("limit"))
+            balance = _finite_num(row.get("remaining"))
+            if allowance is None or allowance <= 0.0 or balance is None:
+                return {"standing": "not known", "reason": "ollama monthly allowance_usd or balance_usd invalid"}
+            if balance > allowance:
+                return {"standing": "not known", "reason": "ollama balance_usd exceeds allowance_usd"}
+            validated.append((wid, balance, allowance))
+        elif wid in ("5h", "weekly") or unit == "percent":
+            if "limit" in row and row["limit"] is not None:
+                lim = _finite_num(row["limit"])
+                if lim is None or lim <= 0.0:
+                    return {"standing": "not known", "reason": f"ollama {wid} non-positive limit"}
+            rem = _finite_num(row.get("remaining"))
+            if rem is None or rem < 0.0 or rem > 100.0:
+                return {"standing": "not known", "reason": f"ollama {wid} remaining_percent invalid or out of range"}
+            validated.append((wid, rem, 100.0))
+        else:
+            return {"standing": "not known", "reason": f"ollama unrecognized window {wid!r}"}
+
+    for wid, rem, _lim in validated:
+        if rem <= 0.0:
+            return {"standing": "ineligible", "reason": f"ollama {wid} exhausted", "flag": "pool_exhausted"}
+
+    fracs = {wid: rem / lim for wid, rem, lim in validated}
+    return {"standing": "eligible", "min_remaining_fraction": min(fracs.values()), "windows": fracs}
+
+
+def _evaluate_cmdcode_reading(reading: Mapping[str, Any]) -> dict[str, Any]:
+    windows = reading.get("windows")
+    pdata = reading.get("provider_data")
+    statuses = pdata.get("window_statuses") if isinstance(pdata, Mapping) else None
+    if not isinstance(windows, list) or not isinstance(statuses, Mapping):
+        return {"standing": "not known", "reason": "cmdcode missing windows or window_statuses"}
+    by_id: dict[str, Mapping[str, Any]] = {}
+    for row in windows:
+        if not isinstance(row, Mapping) or not isinstance(row.get("id"), str) or row["id"] in by_id:
+            return {"standing": "not known", "reason": "cmdcode malformed or duplicate window"}
+        by_id[row["id"]] = row
+
+    for wid in ("5h", "weekly", "monthly"):
+        if wid not in by_id:
+            return {"standing": "not known", "reason": f"cmdcode missing required window {wid}"}
+
+    parsed_rolling: dict[str, tuple[float, float, float | None, str]] = {}
+    for wid in ("5h", "weekly"):
+        row = by_id[wid]
+        status = statuses.get(wid)
+        if status not in ("ok", "rate-limited"):
+            return {"standing": "not known", "reason": f"cmdcode {wid} status unrecognized ({status!r})"}
+        used = _finite_num(row.get("used"))
+        cap = _finite_num(row.get("limit"))
+        rem = _finite_num(row.get("remaining")) if row.get("remaining") is not None else None
+        if used is None or used < 0.0 or cap is None or cap <= 0.0:
+            return {"standing": "not known", "reason": f"cmdcode {wid} used or cap invalid"}
+        if row.get("remaining") is not None and (rem is None or rem > cap):
+            return {"standing": "not known", "reason": f"cmdcode {wid} remaining invalid"}
+        parsed_rolling[wid] = (used, cap, rem, status)
+
+    m_row = by_id["monthly"]
+    m_used = _finite_num(m_row.get("used"))
+    m_rem = _finite_num(m_row.get("remaining"))
+    m_lim = _finite_num(m_row.get("limit"))
+    if m_used is None or m_used < 0.0 or m_rem is None or m_lim is None or m_lim <= 0.0 or m_rem > m_lim:
+        return {"standing": "not known", "reason": "cmdcode monthly window invalid or non-positive limit"}
+
+    for wid, (used, cap, rem, status) in parsed_rolling.items():
+        if status == "rate-limited":
+            return {"standing": "ineligible", "reason": f"cmdcode {wid} exceeded", "flag": "exceeded"}
+        if used >= cap or (rem is not None and rem <= 0.0):
+            return {"standing": "ineligible", "reason": f"cmdcode {wid} exhausted", "flag": "pool_exhausted"}
+    if m_rem <= 0.0:
+        return {"standing": "ineligible", "reason": "cmdcode monthly credits exhausted", "flag": "pool_exhausted"}
+
+    fracs = {
+        "5h": (parsed_rolling["5h"][1] - parsed_rolling["5h"][0]) / parsed_rolling["5h"][1],
+        "weekly": (parsed_rolling["weekly"][1] - parsed_rolling["weekly"][0]) / parsed_rolling["weekly"][1],
+        "monthly": m_rem / m_lim,
+    }
+    return {"standing": "eligible", "min_remaining_fraction": min(fracs.values()), "windows": fracs}
+
+
+def _evaluate_opendesign_reading(reading: Mapping[str, Any]) -> dict[str, Any]:
+    pdata = reading.get("provider_data")
+    if not isinstance(pdata, Mapping):
+        return {"standing": "not known", "reason": "opendesign missing provider_data"}
+    if pdata.get("bound_to_opencode_key") is not True:
+        return {"standing": "not known", "reason": "no answer bound to OpenCode's key"}
+
+    funding_check = pdata.get("funding_check")
+    if funding_check not in ("available", "insufficient"):
+        return {"standing": "not known", "reason": f"opendesign fundingCheck is {funding_check!r}"}
+    model_covered = pdata.get("model_covered")
+    if type(model_covered) is not bool:
+        return {"standing": "not known", "reason": "opendesign modelCovered is null or invalid"}
+    eligible_flag = pdata.get("eligible")
+    if type(eligible_flag) is not bool:
+        return {"standing": "not known", "reason": "opendesign codingPlan.eligible missing or invalid"}
+    funding = pdata.get("funding")
+    if funding not in ("coding_plan", "wallet", "gateway"):
+        return {"standing": "not known", "reason": f"opendesign funding unrecognized ({funding!r})"}
+
+    windows = reading.get("windows")
+    if not isinstance(windows, list) or not windows:
+        return {"standing": "not known", "reason": "opendesign codingPlan.windows empty"}
+    validated: list[tuple[str, float, float]] = []
+    for idx, row in enumerate(windows):
+        if not isinstance(row, Mapping):
+            return {"standing": "not known", "reason": "opendesign malformed window"}
+        lim = _finite_num(row.get("limit"))
+        rem = _finite_num(row.get("remaining"))
+        if lim is None or lim <= 0.0 or rem is None or rem > lim:
+            return {"standing": "not known", "reason": "opendesign window limit or remaining invalid"}
+        validated.append((str(row.get("id") or f"w{idx}"), rem, lim))
+
+    if eligible_flag is not True:
+        return {"standing": "ineligible", "reason": "opendesign codingPlan not eligible", "flag": "eligible=false"}
+    if model_covered is False:
+        return {"standing": "ineligible", "reason": "opendesign model not covered", "flag": "modelCovered=false"}
+    if funding != "coding_plan":
+        return {"standing": "ineligible", "reason": f"opendesign funding is {funding}", "flag": f"funding={funding}"}
+    if funding_check == "insufficient":
+        return {"standing": "ineligible", "reason": "opendesign funding insufficient", "flag": "fundingCheck=insufficient"}
+    for wid, rem, _lim in validated:
+        if rem <= 0.0:
+            return {"standing": "ineligible", "reason": f"opendesign {wid} exhausted", "flag": "pool_exhausted"}
+
+    fracs = {wid: rem / lim for wid, rem, lim in validated}
+    return {"standing": "eligible", "min_remaining_fraction": min(fracs.values()), "windows": fracs}
+
+
+def _evaluate_pool_reading(pool: str, reading: Mapping[str, Any]) -> dict[str, Any]:
+    """Fail-closed R5 (iii)/(v) standing evaluation for one DeepSeek pool's usage reading."""
+    if not isinstance(reading, Mapping):
+        return {"standing": "not known", "reason": "malformed_reading"}
+    if reading.get("ok") is not True or reading.get("stale") is True or reading.get("status") != "ok":
+        detail = str(reading.get("error") or reading.get("status") or "reading_not_ok")
+        return {"standing": "not known", "reason": detail}
+    if pool == "go":
+        return _evaluate_go_reading(reading)
+    if pool == "ollama":
+        return _evaluate_ollama_reading(reading)
+    if pool == "cmdcode":
+        return _evaluate_cmdcode_reading(reading)
+    if pool == "opendesign":
+        return _evaluate_opendesign_reading(reading)
+    return {"standing": "not known", "reason": f"no fail-closed meter evaluator for pool {pool!r}"}
+
+
+def _evaluate_pooled_group(
+    group_indices: Sequence[int],
+    candidates: Sequence[Mapping[str, Any]],
+    *,
+    exclusions: Sequence[str],
+    closed_pools: frozenset[str],
+    neon_allowed: bool,
+    refused_entries: Sequence[Mapping[str, Any]],
+    catalog: Mapping[str, Any],
+    passed_over: list[dict[str, Any]],
+    pool_read_pools: dict[str, dict[str, Any]],
+    after_refusal_records: list[dict[str, Any]],
+) -> tuple[Mapping[str, Any] | None, dict[str, Any] | None]:
+    """Evaluate one R5 pooled group: one uncached read per candidate pool, fail-closed standing, max min-fraction."""
+    eligible: list[tuple[Mapping[str, Any], dict[str, Any]]] = []
+    for idx in group_indices:
+        cand = candidates[idx]
+        pool = str(cand.get("pool") or "")
+        fail = _evaluate_candidate_rules(
+            cand,
+            exclusions=exclusions,
+            closed_pools=closed_pools,
+            neon_allowed=neon_allowed,
+            refused_entries=refused_entries,
+            catalog=catalog,
+        )
+        if fail is not None:
+            passed_over.append(fail)
+            if fail.get("session") or fail.get("reason") in ("refused", "after_refusal", "pool_at_limit"):
+                rec: dict[str, Any] = {"standing": "refused", "reason": fail["reason"], "detail": fail["detail"]}
+                if fail.get("session"):
+                    rec["session"] = fail["session"]
+                    after_refusal_records.append(
+                        {"session": fail["session"], "pool": pool, "reason": fail["reason"], "detail": fail["detail"]}
+                    )
+                pool_read_pools[pool] = rec
+            elif fail.get("reason") == "pool_closed":
+                pool_read_pools[pool] = {"standing": "closed", "reason": "pool_closed"}
+            continue
+
+        reading, read_err = _read_pool_meter(pool, catalog)
+        if read_err is not None or reading is None:
+            standing: dict[str, Any] = {"standing": "not known", "reason": read_err or "unreadable"}
+        else:
+            standing = _evaluate_pool_reading(pool, reading)
+        pool_read_pools[pool] = standing
+        if standing["standing"] == "eligible":
+            eligible.append((cand, standing))
+        else:
+            reason_code = "not_known" if standing["standing"] == "not known" else str(standing.get("flag") or "pool_ineligible")
+            passed_over.append(
+                {
+                    "rung": cand.get("rung_id"),
+                    "agent": cand.get("agent"),
+                    "model": cand.get("model"),
+                    "pool": pool,
+                    "reason": reason_code,
+                    "detail": str(standing.get("reason") or reason_code),
+                }
+            )
+
+    if not eligible:
+        return None, None
+
+    winner_cand, winner_standing = max(eligible, key=lambda item: item[1]["min_remaining_fraction"])
+    winner_frac = winner_standing["min_remaining_fraction"]
+    for other_cand, other_standing in eligible:
+        if other_cand is winner_cand:
+            continue
+        other_frac = other_standing["min_remaining_fraction"]
+        why = "tie_ladder_order" if other_frac == winner_frac else "lower_remaining_fraction"
+        passed_over.append(
+            {
+                "rung": other_cand.get("rung_id"),
+                "agent": other_cand.get("agent"),
+                "model": other_cand.get("model"),
+                "pool": other_cand.get("pool"),
+                "reason": why,
+                "detail": f"min_remaining_fraction={other_frac:.4f} vs {winner_cand.get('pool')}={winner_frac:.4f}",
+            }
+        )
+
+    pool_read: dict[str, Any] = {
+        "pools": dict(pool_read_pools),
+        "chosen_pool": winner_cand.get("pool"),
+    }
+    if after_refusal_records:
+        pool_read["after_refusal"] = list(after_refusal_records)
+    return winner_cand, pool_read
+
+
+# @beacon[
+#   id=oc-seat-posture@choose_seat,
+#   slice_labels=opc-basic,opc-allocator,opc-pool-choice,
+#   kind=ast,
+#   comment=The one seat chooser on declared facts only (U6-P4, R5, R10, R14): reads Room.program exclusions (expanded via engine.state.sessions), Room.allocator pool closures (programless reads none), and Room.allocator_ladders (program-scoped R14 before global); evaluates R5 consecutive same-model same-effort DeepSeek pooled groups by one uncached oc_usage_api.read_provider per candidate pool failing closed (Open Design bound to OpenCode's key only) and picking largest min-remaining fraction with ladder-order ties; passes over excluded, unknown-while-excluded, closed-pool, cash, background-Neon (static RB-3 backend_for) and refused rungs, refuses explicit cash/excluded/closed/Neon models without swapping, and never uses bands or posture switches.,
+# ]
+def choose_seat(
+    role: str | None,
+    program: str | None,
+    agent: str | None,
+    model: str | None,
+    variant: str | None,
+    neon_allowed: bool,
+    refused: Sequence[Any] = (),
+    *,
+    room: Any = None,
+    catalog: Mapping[str, Any] | None = None,
+) -> SeatChoice:
+    """Choose one launchable seat from declared facts only; refuse by name when unreadable or exhausted."""
+    from engine.state import sessions as state_sessions
+
+    eff_catalog = _load_catalog(catalog)
+    refused_entries = _normalize_refused(refused)
+
+    owned_room = False
+    active_room = room
+    try:
+        exclusions: list[str] = []
+        closed_pools: frozenset[str] = frozenset()
+
+        if program is not None:
+            if active_room is None:
+                from engine.room import Room
+
+                active_room = Room.open()
+                owned_room = True
+            prog_ans = active_room.program(program, live=False)
+            if not isinstance(prog_ans, Mapping) or prog_ans.get("error") or prog_ans.get("ok") is False:
+                code, msg = _room_error_detail(prog_ans, "program_unreadable")
+                err_code = "program_not_found" if code == "not_found" else code
+                raise SeatChoiceError(f"{err_code}: {msg}", code=err_code)
+            prog_data = prog_ans.get("data")
+            if not isinstance(prog_data, Mapping):
+                raise SeatChoiceError("program_unreadable: missing program data", code="program_unreadable")
+            raw_excl = prog_data.get("excluded_families")
+            if raw_excl is None:
+                raise SeatChoiceError(
+                    f"not_recorded: excluded_families is not recorded for {program}",
+                    code="not_recorded",
+                )
+            _, excl_err = state_sessions._expand_exclusions(raw_excl, eff_catalog)
+            if excl_err is not None:
+                raise SeatChoiceError(
+                    f"{excl_err['code']}: {excl_err['reason']}",
+                    code=str(excl_err["code"]),
+                )
+            exclusions = list(raw_excl)
+
+            alloc_ans = active_room.allocator(program)
+            if not isinstance(alloc_ans, Mapping):
+                raise SeatChoiceError(
+                    "allocator_unreadable: malformed Room.allocator response", code="allocator_unreadable"
+                )
+            if alloc_ans.get("error") or alloc_ans.get("ok") is False:
+                code, msg = _room_error_detail(alloc_ans, "allocator_unreadable")
+                if code != "not_found":
+                    raise SeatChoiceError(f"allocator_unreadable ({code}): {msg}", code=code)
+            else:
+                alloc_data = alloc_ans.get("data")
+                if not isinstance(alloc_data, Mapping):
+                    raise SeatChoiceError(
+                        "allocator_unreadable: missing policy data", code="allocator_unreadable"
+                    )
+                raw_closed = alloc_data.get("closed_families")
+                if raw_closed is None:
+                    closed_pools = frozenset()
+                elif isinstance(raw_closed, list):
+                    closed_pools = frozenset(str(fam) for fam in raw_closed)
+                else:
+                    raise SeatChoiceError(
+                        "allocator_unreadable: malformed closed_families", code="allocator_unreadable"
+                    )
+
+        # Explicit --model: never swapped; admitted as asked or refused loudly by name.
+        if model is not None:
+            bare_model, eff_variant = _parse_model_spec(model, variant)
+            if not neon_allowed and _is_neon_backend(bare_model):
+                raise SeatChoiceError(
+                    f"neon_forbidden_for_background: explicit model {bare_model!r} routes to antigravity",
+                    code="neon_forbidden_for_background",
+                )
+            if _is_cash_route(bare_model, eff_catalog):
+                raise SeatChoiceError(
+                    f"cash_route_closed: explicit model {bare_model!r} uses OpenRouter cash route",
+                    code="cash_route_closed",
+                )
+            admit = state_sessions.x11_admit_request(exclusions, requested_model=bare_model, catalog=eff_catalog)
+            if not admit["proved"]:
+                raise SeatChoiceError(
+                    f"{admit['code']}: {admit['reason']}",
+                    code=str(admit["code"]),
+                )
+            pool = _model_pool(bare_model, eff_catalog)
+            if pool is not None and pool in closed_pools:
+                raise SeatChoiceError(
+                    f"pool_closed: explicit model {bare_model!r} belongs to closed pool {pool!r}",
+                    code="pool_closed",
+                )
+            return SeatChoice(
+                agent=agent,
+                model=bare_model,
+                variant=eff_variant,
+                pool=pool,
+                pool_read=None,
+                passed_over=(),
+                ladder=None,
+                rung=None,
+            )
+
+        # Explicit OpenRouter cash --agent is refused by name, never swapped.
+        requested_ref: str | None = None
+        if agent is not None:
+            requested_ref = model_of_agent(agent) or seat_model(agent)
+            if requested_ref is not None:
+                req_bare_pre, _ = _parse_model_spec(requested_ref, variant)
+                if _is_cash_route(req_bare_pre, eff_catalog):
+                    raise SeatChoiceError(
+                        f"cash_route_closed: explicit agent {agent!r} ({req_bare_pre}) uses OpenRouter cash route",
+                        code="cash_route_closed",
+                    )
+
+        # Ladder walk: read all ladders once in a snapshot, R14 program-scoped before global.
+        if active_room is None:
+            from engine.room import Room
+
+            active_room = Room.open()
+            owned_room = True
+        ladders_ans = _read_ladders_answer(room=active_room, resolved=False)
+        items = ladders_ans.get("items")
+        if not isinstance(items, list):
+            raise SeatChoiceError("ladder_unreadable: Room returned no ladders items", code="ladder_unreadable")
+        ladder_row = _select_ladder_row(items, role=role, program=program)
+        chosen_ladder_id = str(ladder_row["ladder_id"])
+
+        raw_rungs = [
+            r for r in (ladder_row.get("rungs") or ())
+            if isinstance(r, Mapping) and r.get("tier") in TIERS and not r.get("banned")
+        ]
+        raw_rungs.sort(key=lambda r: (TIERS.index(str(r["tier"])), int(r.get("ordinal", 0))))
+        candidates = [
+            _resolve_rung_candidate(r, catalog=eff_catalog, explicit_variant=variant)
+            for r in raw_rungs
+        ]
+
+        passed_over: list[dict[str, Any]] = []
+        pool_read_pools: dict[str, dict[str, Any]] = {}
+        after_refusal_records: list[dict[str, Any]] = []
+        groups = _group_candidates(candidates, catalog=eff_catalog)
+        index_to_group: dict[int, int] = {
+            cand_idx: group_idx for group_idx, group in enumerate(groups) for cand_idx in group
+        }
+        visited_groups: set[int] = set()
+
+        def _build_pool_read(chosen_pool: str | None) -> dict[str, Any] | None:
+            if not pool_read_pools and not after_refusal_records:
+                return None
+            out: dict[str, Any] = {"pools": dict(pool_read_pools), "chosen_pool": chosen_pool}
+            if after_refusal_records:
+                out["after_refusal"] = list(after_refusal_records)
+            return out
+
+        def _run_group(group_idx: int) -> SeatChoice | None:
+            visited_groups.add(group_idx)
+            group = groups[group_idx]
+            if len(group) >= 2:
+                winner, pool_read = _evaluate_pooled_group(
+                    group,
+                    candidates,
+                    exclusions=exclusions,
+                    closed_pools=closed_pools,
+                    neon_allowed=neon_allowed,
+                    refused_entries=refused_entries,
+                    catalog=eff_catalog,
+                    passed_over=passed_over,
+                    pool_read_pools=pool_read_pools,
+                    after_refusal_records=after_refusal_records,
+                )
+                if winner is not None:
+                    return SeatChoice(
+                        agent=winner["agent"],
+                        model=winner["model"],
+                        variant=winner["variant"],
+                        pool=winner["pool"],
+                        pool_read=pool_read,
+                        passed_over=tuple(passed_over),
+                        ladder=chosen_ladder_id,
+                        rung=winner["rung_id"],
+                    )
+                return None
+
+            cand = candidates[group[0]]
+            fail = _evaluate_candidate_rules(
+                cand,
+                exclusions=exclusions,
+                closed_pools=closed_pools,
+                neon_allowed=neon_allowed,
+                refused_entries=refused_entries,
+                catalog=eff_catalog,
+            )
+            if fail is None:
+                return SeatChoice(
+                    agent=cand["agent"],
+                    model=cand["model"],
+                    variant=cand["variant"],
+                    pool=cand["pool"],
+                    pool_read=_build_pool_read(None),
+                    passed_over=tuple(passed_over),
+                    ladder=chosen_ladder_id,
+                    rung=cand["rung_id"],
+                )
+            passed_over.append(fail)
+            if fail.get("session") and cand.get("pool"):
+                pool_key = str(cand["pool"])
+                pool_read_pools[pool_key] = {
+                    "standing": "refused",
+                    "reason": fail["reason"],
+                    "detail": fail["detail"],
+                    "session": fail["session"],
+                }
+                after_refusal_records.append(
+                    {
+                        "session": fail["session"],
+                        "pool": pool_key,
+                        "reason": fail["reason"],
+                        "detail": fail["detail"],
+                    }
+                )
+            return None
+
+        # Requested --agent: if it matches a ladder rung, evaluate its rung (or its whole R5 pooled group) first;
+        # otherwise test the explicit agent directly and fall through to the ladder walk if disallowed.
+        if agent is not None:
+            matched_idx = next(
+                (
+                    idx
+                    for idx, cand in enumerate(candidates)
+                    if agent in (cand["agent"], cand["raw_agent"]) or f"quick-{agent}" == cand["agent"]
+                ),
+                None,
+            )
+            if matched_idx is not None:
+                picked = _run_group(index_to_group[matched_idx])
+                if picked is not None:
+                    return picked
+            else:
+                req_bare: str | None = None
+                req_var: str | None = variant
+                if requested_ref is not None:
+                    req_bare, req_var = _parse_model_spec(requested_ref, variant)
+                req_cand = {
+                    "rung_id": None,
+                    "raw_agent": agent,
+                    "agent": agent,
+                    "model": req_bare,
+                    "variant": req_var,
+                    "pool": _model_pool(req_bare, eff_catalog),
+                }
+                fail = _evaluate_candidate_rules(
+                    req_cand,
+                    exclusions=exclusions,
+                    closed_pools=closed_pools,
+                    neon_allowed=neon_allowed,
+                    refused_entries=refused_entries,
+                    catalog=eff_catalog,
+                )
+                if fail is None:
+                    return SeatChoice(
+                        agent=req_cand["agent"],
+                        model=req_cand["model"],
+                        variant=req_cand["variant"],
+                        pool=req_cand["pool"],
+                        pool_read=None,
+                        passed_over=tuple(passed_over),
+                        ladder=None,
+                        rung=None,
+                    )
+                passed_over.append(fail)
+
+        for group_idx in range(len(groups)):
+            if group_idx in visited_groups:
+                continue
+            picked = _run_group(group_idx)
+            if picked is not None:
+                return picked
+
+        summary = "; ".join(
+            f"{entry.get('rung') or entry.get('agent')} ({entry.get('reason')}: {entry.get('detail')})"
+            for entry in passed_over
+        ) or "no rungs declared"
+        raise SeatChoiceError(
+            f"ladder_exhausted ({chosen_ladder_id}): {summary}",
+            code="ladder_exhausted",
+            passed_over=passed_over,
+        )
+    finally:
+        if owned_room and active_room is not None:
+            active_room.store.close()
+
+
+# @beacon[
+#   id=oc-seat-posture@standing_seat,
+#   slice_labels=opc-allocator,opc-allocator-agent,
+#   kind=ast,
+#   comment=Choose a standing role's launchable seat directly through choose_seat with zero band ranking, zero default fallback, zero posture switch, and zero swallowed errors.,
+# ]
+def standing_seat(
+    role: str,
+    *,
+    program: str | None = None,
+    neon_allowed: bool = False,
+    refused: Sequence[Any] = (),
+    room: Any = None,
+    catalog: Mapping[str, Any] | None = None,
+) -> StandingSeat:
+    """Choose a standing role's seat directly through the declared ladder walk (no bands, no default)."""
+    choice = choose_seat(
+        role,
+        program,
+        None,
+        None,
+        None,
+        neon_allowed,
+        refused=refused,
+        room=room,
+        catalog=catalog,
+    )
+    skipped = ", ".join(
+        f"{item.get('agent') or item.get('rung')} ({item.get('reason')})" for item in choice.passed_over
+    )
+    detail = f"{choice.ladder} {choice.rung} · pool {choice.pool or 'none'} · skipped: {skipped or 'none'}"
+    return StandingSeat(choice.agent or choice.model, detail)
 
 
 # @beacon[
 #   id=oc-seat-posture@step_down,
-#   slice_labels=opc-allocator,opc-provider-billing,opc-pool-choice,
+#   slice_labels=opc-allocator,opc-provider-billing,
 #   kind=ast,
-#   comment=Choose on a named ladder (helpers by default): with bands a DeepSeek subscription request takes the coldest open subscription pool, the pools named by allocator_providers.deepseek_pools() with ladder order breaking ties; wall and program-closed families are skipped. Otherwise walk the named ladder in refusal order, enforcing company-facing RULES['no_chinese'] exclusions (even without a company_facing sub-block), skipping OpenRouter cash unless named in cash_routes, and skipping Neon on standing/background ladders (background_seat_policy) or when forbid_neon is set (e.g. a background parent's helper) even from a cached ladder. Unknown bands never become walls; no usable rung returns None.,
+#   comment=Walk a named ladder's declared rungs in order skipping closed pools, OpenRouter cash routes, and Neon when forbid_neon is set (static RB-3 backend_for), with zero band ranking, zero retired tier branch, and zero error swallows.,
 # ]
-def step_down(agent: str, closed, ladders: dict, families: dict[str, str] | None = None, *,
-              company_facing: bool = False,
-              model: str | None = None, agents: Path = AGENTS, bands=None, ladder_name: str = HELPERS,
-              cash_routes=frozenset(), forbid_neon: bool = False) -> Rung | None:
-    """A named ladder's Rung, or None: by room among DeepSeek subscription pools when bands are supplied, otherwise the
-    existing refusal order. ``families`` defaults to allocator_providers.call_families(). Program closures always bind;
-    company-facing programs use their company_facing order when present and always exclude RULES['no_chinese'] models;
-    OpenRouter cash is skipped unless named in `cash_routes`; standing and background ladders
-    (`background_seat_policy`) and callers passing `forbid_neon=True` always skip Neon even when an old cached ladder
-    names it. A missing band is unknown, after measured room but before a wall, not an invented cold reading."""
-    from background_seat_policy import is_neon
-    from oc_allocator_compile import is_chinese_model
-
-    families = call_families() if families is None else families
+def step_down(
+    agent: str,
+    closed: Sequence[str] | frozenset[str] | set[str],
+    ladders: Mapping[str, Any],
+    families: Mapping[str, str] | None = None,
+    *,
+    model: str | None = None,
+    ladder_name: str = HELPERS,
+    forbid_neon: bool = False,
+) -> Rung | None:
+    """Walk one named ladder's declared rungs in order (no bands, no cash routes, no swallow)."""
+    eff_catalog = load_provider_data()
+    eff_families = call_families() if families is None else families
 
     def quick(seat: str) -> str:
         return seat if seat.startswith("quick-") else f"quick-{seat}"
 
-    def family(seat: str) -> tuple[str | None, str | None]:
-        name = quick(seat)
-        try:
-            found = model_of_agent(name, agents) if re.fullmatch(r"quick-[A-Za-z0-9-]+", name) else None
-        except (OSError, UnicodeError):
-            found = None
-        return found, family_of(found, families)
+    seats = helper_rungs(ladders, ladder_name=ladder_name)
+    checked: list[tuple[str, str | None, str | None]] = []
+    for seat in seats:
+        qname = quick(seat)
+        found = model_of_agent(qname) if re.fullmatch(r"quick-[A-Za-z0-9-]+", qname) else None
+        checked.append((seat, found, family_of(found, eff_families)))
 
-    seats = helper_rungs(ladders, company_facing=company_facing, ladder_name=ladder_name)
-    own = family_of(model or model_of_agent(agent, agents), families)
-    checked = [(seat, *family(seat)) for seat in seats]
+    own = family_of(model or model_of_agent(agent), eff_families)
     program_closed = set(closed)
-    blocked = set(program_closed)
-    allowed_cash = _normalize_cash(cash_routes)
-    skip_neon = forbid_neon or _neon_forbidden_ladder(ladder_name)
-    if bands is not None:
-        ds_pools = deepseek_pools()
-        blocked.update(fam for _, _, fam in checked if bands.get(fam) == "wall")
-        if own in ds_pools and not company_facing:
-            pools = [(seat, fam) for seat, _, fam in checked if fam in ds_pools and fam not in blocked]
-            if pools:
-                order = {"cold": 0, "on line": 1, "hot": 2}
-                seat, fam = min(pools, key=lambda row: order.get(bands.get(row[1]), 3))
-                passed = tuple(f"{other} ({other_fam} "
-                               f"{'wall' if bands.get(other_fam) == 'wall' else 'closed' if other_fam in blocked else bands.get(other_fam) or 'unknown'})"
-                               for other, _, other_fam in checked
-                               if other != seat and other_fam in ds_pools)
-                return Rung(quick(seat), seat, fam, passed)
     at = next((i for i, s in enumerate(seats) if agent in (s, quick(s))), None)
     if at is None and own:
         at = next((i for i, (_, _, fam) in enumerate(checked) if fam == own), None)
-    passed = []
-    for seat, found, fam in (checked[at + 1:] + checked[:at] if at is not None else checked):
-        if skip_neon and is_neon(agent=quick(seat), model=found):
-            passed.append(f"{seat} (Neon forbidden for standing or background work)")
-            continue
+
+    passed: list[str] = []
+    ordered = checked[at + 1 :] + checked[:at] if at is not None else checked
+    for seat, found, fam in ordered:
+        qname = quick(seat)
         if not found:
-            passed.append(f"{seat} (no quick agent file)")
+            passed.append(f"{seat} (no declared agent)")
+            continue
+        bare, _ = _parse_model_spec(found)
+        if forbid_neon and _is_neon_backend(bare, qname):
+            passed.append(f"{seat} (neon_forbidden_for_background)")
             continue
         if not fam:
-            passed.append(f"{seat} (family unknown)")
-            continue
-        if company_facing and is_chinese_model(found):
-            passed.append(f"{seat} ({fam} company-facing)")
+            passed.append(f"{seat} (pool unknown)")
             continue
         if fam in program_closed:
             passed.append(f"{seat} ({fam} closed)")
             continue
-        if fam in blocked:
-            passed.append(f"{seat} ({fam} wall)")
+        if _is_cash_route(bare, eff_catalog):
+            passed.append(f"{seat} (cash_route_closed)")
             continue
-        if fam == "openrouter" and not _cash_allowed(seat, allowed_cash):
-            passed.append(f"{seat} (openrouter cash not named)")
-            continue
-        return Rung(quick(seat), seat, fam, tuple(passed))
+        return Rung(qname, seat, fam, tuple(passed))
     return None

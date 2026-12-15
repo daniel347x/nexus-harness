@@ -31,10 +31,12 @@ def test_the_file_carries_the_contract_shape():
     assert data["seat_caps"] == {"kimi": 4}
     assert isinstance(data["rules"]["no_chinese"], list)
     assert data["families"] and all(set(row) == {"family", "keys"} and row["keys"] for row in data["families"])
+    assert isinstance(data["models"], dict) and data["models"]
     assert set(data["peak_clocks"]) == {"zai", "opencode-go"}
     assert data["go_peak_models"] == ["deepseek-v4.1-flash", "deepseek-v4-pro"]
     assert data["defaults"]["claude_reserve_points_a_day"] == 10
-    assert data["defaults"]["openrouter_dollars_a_day"] == 20
+    assert data["providers"]["kimi"]["capabilities"]["start_gate"] == "unclosed_sessions"
+    assert data["providers"]["kimi"]["capabilities"]["concurrency_limit"] == 4
     # the load is plain JSON, exactly as the file says (the loader adds nothing and converts nothing)
     assert data == json.loads(DATA.read_text(encoding="utf-8"))
     assert providers.load_provider_data() is providers.load_provider_data()
@@ -43,16 +45,11 @@ def test_the_file_carries_the_contract_shape():
 def test_the_allocator_reads_its_policy_from_the_file():
     data = providers.load_provider_data()
     assert al.RULES == {name: frozenset(families) for name, families in data["rules"].items()}
-    assert al.FAMILY_KEYS == tuple((row["family"], tuple(row["keys"])) for row in data["families"])
-    assert al.STANDING_SEAT_CAPS == data["seat_caps"]
 
 
 def test_legacy_allocator_and_usage_defaults_follow_the_data_aim():
     import usage_db_quota
     data = providers.defaults()
-    assert al.DEFAULT_AIM == {"low": 0.80, "target": data["landing_aim"],
-                              "high": data["landing_aim"], "hard": data["hard_cap"]}
-    assert al._validate_aim({}) == al.DEFAULT_AIM
     assert usage_db_quota.PACE_AIM_DEFAULT == 100 * data["landing_aim"]
     assert usage_db_quota.attach_pace.__kwdefaults__["aim"] == 100 * data["landing_aim"]
     assert usage_db_quota.pace_report.__defaults__[0] == 100 * data["landing_aim"]
@@ -60,16 +57,13 @@ def test_legacy_allocator_and_usage_defaults_follow_the_data_aim():
 
 def test_legacy_defaults_follow_changed_provider_data_without_an_import_cycle():
     code = f"""
-import json
 import sys
 sys.path.insert(0, {str(HERE)!r})
 import allocator_providers
 data = allocator_providers.load_provider_data()
 data["defaults"].update(landing_aim=0.91, hard_cap=0.99)
 allocator_providers.load_provider_data = lambda: data
-import oc_allocator
 import usage_db_quota
-assert oc_allocator._validate_aim({{}}) == {{"low": 0.80, "target": 0.91, "high": 0.91, "hard": 0.99}}
 assert usage_db_quota.PACE_AIM_DEFAULT == 91.0
 assert usage_db_quota.attach_pace.__kwdefaults__["aim"] == 91.0
 assert usage_db_quota.pace_report.__defaults__[0] == 91.0
@@ -92,45 +86,53 @@ def test_the_usage_database_reads_the_same_peak_table():
 
 
 def test_every_agent_model_resolves_to_a_maker_family_in_the_file():
+    import agent_catalog
+    import oc_backend
     families = {row["family"] for row in providers.load_provider_data()["families"]}
-    models = al._agent_models(al.Agents())
-    assert models, "no agent files were read"
-    unknown = {model: al.model_family(model) for model in models.values() if al.model_family(model) not in families}
+    specs = agent_catalog.load_catalog()
+    assert specs, "no agents were read from config/agents.toml"
+    unknown = {
+        name: spec.model
+        for name, spec in specs.items()
+        if spec.model is not None and (providers.model_entry(spec.model) or {}).get("family") not in families
+    }
     assert unknown == {}
+    native_unknown = {
+        alias: f"{row['backend']}/{row['model']}"
+        for alias, row in oc_backend.native_quick_workers().items()
+        if (providers.model_entry(f"{row['backend']}/{row['model']}") or {}).get("family") not in families
+    }
+    assert native_unknown == {}
 
 
 @pytest.mark.parametrize("model,family", [
-    ("k3.1-pro", "kimi"),                                    # Kimi's own route spelling, bare
     ("kimi-code-plan-global/k3.1-pro", "kimi"),
     ("openrouter/moonshotai/kimi-k3", "kimi"),
-    ("mimo-v2.6-flash", "mimo"),                             # Xiaomi
-    ("openrouter/minimax/minimax-m2", "minimax"),
-    ("stepfun-ai-step-plan/step-3", "stepfun"),
-    ("hunyuan-turbos", "hunyuan"),
-    # the makers that were already here keep their spellings
     ("openrouter/anthropic/claude-opus-5.5", "claude"),
+    ("anthropic/claude-opus-5-5", "claude"),
     ("openai/gpt-6.1-sol", "gpt"),
     ("opencode-go/deepseek-v4.1-flash", "deepseek"),
+    ("commandcode/deepseek/deepseek-v4.1-flash", "deepseek"),
     ("zai-coding-plan/glm-5.3-flash", "glm"),
     ("openrouter/qwen/qwen3.8-max-0902", "qwen"),
     ("xai/grok-4.7", "grok"),
     ("google/gemini-3.8-flash", "gemini"),
+    ("antigravity/gemini-4-neon", "gemini"),
 ])
 def test_real_model_spellings_map_to_their_maker(model, family):
-    assert al.model_family(model) == family
+    assert providers.model_entry(model) == {"family": family}
 
 
 def test_no_chinese_is_complete_over_the_makers_now_in_the_table():
-    """The company-facing exclusion (no Chinese model on any provider) names every Chinese maker."""
+    """The Sample Swarm exclusion (no Chinese model on any provider) names every Chinese maker."""
     chinese = {"deepseek", "glm", "kimi", "qwen", "mimo", "minimax", "stepfun", "hunyuan"}
     assert al.RULES["no_chinese"] == chinese
-    assert al.model_family("mimo-v2.6-flash") in al.RULES["no_chinese"]
-    assert al.model_family("anthropic/claude-opus-5-5") not in al.RULES["no_chinese"]
+    assert providers.model_entry("opencode-go/deepseek-v4.1-flash")["family"] in al.RULES["no_chinese"]
+    assert providers.model_entry("anthropic/claude-opus-5-5")["family"] not in al.RULES["no_chinese"]
 
 
 def test_defaults_and_conversions_carry_what_they_rest_on():
-    assert providers.defaults() == {"claude_reserve_points_a_day": 10, "openrouter_dollars_a_day": 20,
-                                    "landing_aim": 0.95, "hard_cap": 1.0}
+    assert providers.defaults() == {"claude_reserve_points_a_day": 10, "landing_aim": 0.95, "hard_cap": 1.0}
     kimi = providers.conversion("kimi", "five_hour_to_monthly")
     assert kimi["value"] == 16.3 and kimi["basis"] == "estimate" and "[ap:Q5YBZZ]" in kimi["source"]
     fable = providers.conversion("claude", "fable_to_weekly")
@@ -148,12 +150,18 @@ def test_policy_values_live_only_in_the_data_file():
 
 @pytest.mark.parametrize("mutation,where", [
     (lambda data: data.pop("families"), "families"),
+    (lambda data: data.pop("models"), "models"),
+    (lambda data: data["models"].update({"bare-no-slash": {"family": "claude"}}), "models.bare-no-slash"),
+    (lambda data: data["models"].update({"openai/gpt-6.1-sol#high": {"family": "gpt"}}), "models.openai/gpt-6.1-sol#high"),
+    (lambda data: data["models"].update({"openai/gpt-6.1-sol": {"family": "nonesuch"}}), "models.openai/gpt-6.1-sol.family"),
     (lambda data: data.update(schema="allocator-providers/99"), "schema"),
     (lambda data: data["families"][0].update(keys=[]), "families[0].keys"),
     (lambda data: data["rules"].update(no_chinese=["nonesuch"]), "rules.no_chinese"),
     (lambda data: data["peak_clocks"]["zai"].update(tz="Mars/Olympus"), "peak_clocks.zai.tz"),
     (lambda data: data["seat_caps"].update(kimi=4.5), "seat_caps"),
     (lambda data: data["conversions"]["kimi"].pop("source"), "conversions.kimi"),
+    (lambda data: data["providers"]["kimi"]["capabilities"].update(start_gate="invalid"), "providers.kimi.capabilities.start_gate"),
+    (lambda data: data["providers"]["kimi"]["capabilities"].update(concurrency_limit=None), "providers.kimi.capabilities.concurrency_limit"),
 ])
 def test_a_malformed_file_fails_loudly_and_names_the_field(tmp_path, mutation, where):
     data = json.loads(DATA.read_text(encoding="utf-8"))
@@ -218,12 +226,13 @@ def test_unified_refusal_table_covers_every_provider_kind_and_xai_spending_limit
 
 
 def test_unified_model_window_and_subscription_readers():
-    assert providers.model_family_known("claude-opus-5-5") == "claude"
-    assert providers.model_family_known("<synthetic>") is None
-    assert providers.agent_model_family("quick-astra-max") == "gpt"
-    assert providers.agent_model_family("conductor") is None
-    assert providers.ignition_family("openai/gpt-6.1-sol") == "GPT"
-    assert providers.ignition_family("claude-gpt-hybrid") is None
+    assert providers.model_entry("anthropic/claude-opus-5-5") == {"family": "claude"}
+    assert providers.model_entry("<synthetic>") is None
+    assert not hasattr(providers, "model_family_known")
+    assert not hasattr(providers, "model_family")
+    assert not hasattr(providers, "agent_model")
+    assert not hasattr(providers, "agent_model_family")
+    assert not hasattr(providers, "ignition_family")
     assert providers.model_service_tier("gpt-6.1-sol-fast") == "priority"
     assert providers.model_service_tier("gpt-6.1-sol", service_tier="priority") == "priority"
     assert providers.model_twin({"providerID": "openai", "id": "gpt-6.2-astra", "variant": "max"}) == {
@@ -244,6 +253,69 @@ def test_unified_model_window_and_subscription_readers():
     assert providers.is_claude_max_plan("maximum_trial") is False
     assert providers.is_claude_api_key_auth({"authMethod": "api_key"}) is True
     assert providers.is_claude_api_key_auth({"authMethod": "my_api_hotkey"}) is False
+
+
+def test_resolve_catalog_cost_exact_id_only_fast_variant_unpriced():
+    """resolve_catalog_cost never strips -fast to price against the base model; only exact model_id matches."""
+    catalog = {
+        "openai": {
+            "models": {
+                "gpt-6.1-sol": {"cost": {"input": 2.0, "output": 8.0}},
+            }
+        }
+    }
+    assert providers.resolve_catalog_cost("openai", "gpt-6.1-sol", catalog) == (
+        {"input": 2.0, "output": 8.0},
+        None,
+    )
+    assert providers.resolve_catalog_cost("openai", "gpt-6.1-sol-fast", catalog) == ({}, None)
+    assert providers.resolve_catalog_cost("openai", "gpt-6.1-sol-20260901", catalog) == ({}, None)
+
+    # An explicit -fast entry in the catalog IS matched by exact id (proxy_note is None).
+    catalog_with_fast = {
+        "openai": {
+            "models": {
+                "gpt-6.1-sol": {"cost": {"input": 2.0, "output": 8.0}},
+                "gpt-6.1-sol-fast": {"cost": {"input": 4.0, "output": 16.0}},
+            }
+        }
+    }
+    assert providers.resolve_catalog_cost("openai", "gpt-6.1-sol-fast", catalog_with_fast) == (
+        {"input": 4.0, "output": 16.0},
+        None,
+    )
+
+
+def test_pool_start_gate_exact_lookup_no_default(tmp_path):
+    """pool_start_gate returns declared concurrency_limit by exact subscription_family, None when ungated, and raises ProviderDataError on bad tables."""
+    assert providers.pool_start_gate("kimi") == 4
+    assert providers.pool_start_gate("go") is None
+    assert providers.pool_start_gate("claude") is None
+    assert providers.pool_start_gate("unknown-pool") is None
+    # No provider/call-id aliasing: only exact subscription_family matches.
+    assert providers.pool_start_gate("kimi-code-plan-global") is None
+
+    # Unreadable table refuses by ProviderDataError, never returning a default.
+    with pytest.raises(providers.ProviderDataError):
+        providers.pool_start_gate("kimi", path=tmp_path / "missing.json")
+    with pytest.raises(providers.ProviderDataError):
+        providers.pool_start_gate("kimi", path=tmp_path)
+
+    # Non-positive or missing concurrency_limit on a start_gate='unclosed_sessions' entry refuses by ProviderDataError.
+    for bad_limit in (None, 0, -1, True):
+        broken = json.loads(DATA.read_text(encoding="utf-8"))
+        broken["providers"]["kimi"]["capabilities"]["concurrency_limit"] = bad_limit
+        p = tmp_path / f"bad_limit_{bad_limit}.json"
+        p.write_text(json.dumps(broken), encoding="utf-8")
+        with pytest.raises(providers.ProviderDataError):
+            providers.pool_start_gate("kimi", path=p)
+
+    # Entry without start_gate returns None even if concurrency_limit is present.
+    ungated = json.loads(DATA.read_text(encoding="utf-8"))
+    ungated["providers"]["kimi"]["capabilities"].pop("start_gate", None)
+    p_ungated = tmp_path / "ungated.json"
+    p_ungated.write_text(json.dumps(ungated), encoding="utf-8")
+    assert providers.pool_start_gate("kimi", path=p_ungated) is None
 
 
 @pytest.mark.parametrize("window,expected", [

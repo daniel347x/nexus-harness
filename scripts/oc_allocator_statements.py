@@ -18,9 +18,16 @@ import sys
 import tempfile
 import time
 
-from oc_common import Workflowy, read_text_source
-from oc_allocator_compile import LANGUAGE, SeatCatalog, care_value, _jsonable
-from oc_allocator import AGENTS_DIR
+from oc_allocator_compile import LANGUAGE, SeatCatalog, care_value, read_text_source, _jsonable
+
+Workflowy = None
+
+
+def _workflowy_cls():
+    if Workflowy is not None:
+        return Workflowy
+    from oc_common import Workflowy as _cls
+    return _cls
 
 
 def _atomic_json(path, value):
@@ -74,8 +81,8 @@ def settings(ladders, queue, cockpit_node=None):
     result = {"ladders": ladders, "queue": queue}
     if cockpit_node is not None:
         result["cockpit_node"] = cockpit_node
-    print("allocator_statements: engine.sqlite3 is the ladder and queue authority; a cockpit node is named with "
-          "--cockpit-node or OC_ALLOCATOR_COCKPIT_NODE when publishing.", file=sys.stderr)
+    print("allocator_statements: engine.sqlite3 is the ladder and queue authority; name the cockpit node with "
+          "--cockpit-node when publishing.", file=sys.stderr)
     return result
 
 
@@ -260,50 +267,83 @@ async def read(wf=None, configured=None, *, now=None, out=None, room=None):
     return result
 
 
-async def _mirror_queue(wf) -> None:
-    """Publish the committed queue page after the write; a mirror failure never rolls SQLite back."""
+async def _mirror_queue(wf) -> dict | None:
+    """Publish the committed queue page strictly through Room after the commit; name any mirror failure in output."""
     if wf is None:
-        return
-    from engine.alloc.render import sync_queue_mirror
-    from engine.store import Store
-    store = None
+        return None
+    from engine.alloc.render import MIRROR_HANDLES, _push_note, _queue_generation, render_queue_mirror
+    from engine.room import Room
+    handle = MIRROR_HANDLES["queue"]
+    room = None
     try:
-        store = Store.reader()
-        await sync_queue_mirror(store, wf)
-    except Exception as error:  # noqa: BLE001 - a mirror failure is said, never a rollback
-        print(f"⚠️ allocator_statements: the queue page was not mirrored: {' '.join(str(error).split())[:200]}",
-              file=sys.stderr)
+        room = Room.open()
+        queue_rows = _items(room.allocator_queue(include_removed=False))
+        holds = _items(room.allocator_holds(active_only=True))
+        spikes = _items(room.allocator_spikes(active_only=False))
+        snapshot = {
+            "queue": queue_rows,
+            "holds": holds,
+            "blockers": {row["hold_id"]: list(row.get("blockers") or ()) for row in holds if row.get("hold_id")},
+            "spikes": spikes,
+            "spike_programs": {row["spike_id"]: list(row.get("programs") or ()) for row in spikes if row.get("spike_id")},
+            "spike_families": {row["spike_id"]: list(row.get("families") or ()) for row in spikes if row.get("spike_id")},
+        }
+        text = render_queue_mirror(snapshot)
+        generation = _queue_generation(snapshot)
+    except Exception as error:  # noqa: BLE001 — SQLite stays committed; name the mirror failure visibly
+        detail = " ".join(str(error).split())[:200] or type(error).__name__
+        print(f"⚠️ allocator_statements: the queue page was not mirrored: {detail}", file=sys.stderr)
+        return {"mirror_synced": False, "handle": handle, "error": detail}
     finally:
-        if store is not None:
-            try:
-                store.close()
-            except Exception:  # noqa: BLE001 - an already-closed reader closes nothing
-                pass
+        if room is not None:
+            room.store.close()
+    try:
+        await _push_note(wf, handle, text)
+    except Exception as error:  # noqa: BLE001 — SQLite stays committed; name the mirror failure visibly
+        detail = " ".join(str(error).split())[:200] or type(error).__name__
+        print(f"⚠️ allocator_statements: the queue page was not mirrored: {detail}", file=sys.stderr)
+        return {"mirror_synced": False, "handle": handle, "error": detail}
+    return {"mirror_synced": True, "handle": handle, "mirror_generation": generation}
 
 
-async def _mirror_ladders(wf) -> None:
-    """Publish the committed ladders page after the write; a mirror failure never rolls SQLite back."""
+async def _mirror_ladders(wf) -> dict | None:
+    """Publish the committed ladders page strictly through Room after the commit; name any mirror failure in output."""
     if wf is None:
-        return
-    from engine.alloc.render import sync_ladders_mirror
-    from engine.store import Store
-    store = None
+        return None
+    from engine.alloc.render import MIRROR_HANDLES, _ladder_generation, _push_note, render_ladders_mirror
+    from engine.room import Room
+    handle = MIRROR_HANDLES["ladders"]
+    room = None
     try:
-        store = Store.reader()
-        await sync_ladders_mirror(store, wf)
-    except Exception as error:  # noqa: BLE001 - a mirror failure is said, never a rollback
-        print(f"⚠️ allocator_statements: the ladders page was not mirrored: {' '.join(str(error).split())[:200]}",
-              file=sys.stderr)
+        room = Room.open()
+        raw = _items(room.allocator_ladders(resolved=False))
+        global_ladders = [
+            {**row, "roles_json": json.dumps(list(row.get("roles") or ()), ensure_ascii=False)}
+            for row in raw
+            if row.get("scope_kind") == "global"
+        ]
+        rungs = [rung for row in global_ladders for rung in (row.get("rungs") or ())]
+        snapshot = {"ladders": global_ladders, "rungs": rungs}
+        text = render_ladders_mirror(snapshot)
+        generation = _ladder_generation(snapshot)
+    except Exception as error:  # noqa: BLE001 — SQLite stays committed; name the mirror failure visibly
+        detail = " ".join(str(error).split())[:200] or type(error).__name__
+        print(f"⚠️ allocator_statements: the ladders page was not mirrored: {detail}", file=sys.stderr)
+        return {"mirror_synced": False, "handle": handle, "error": detail}
     finally:
-        if store is not None:
-            try:
-                store.close()
-            except Exception:  # noqa: BLE001 - an already-closed reader closes nothing
-                pass
+        if room is not None:
+            room.store.close()
+    try:
+        await _push_note(wf, handle, text)
+    except Exception as error:  # noqa: BLE001 — SQLite stays committed; name the mirror failure visibly
+        detail = " ".join(str(error).split())[:200] or type(error).__name__
+        print(f"⚠️ allocator_statements: the ladders page was not mirrored: {detail}", file=sys.stderr)
+        return {"mirror_synced": False, "handle": handle, "error": detail}
+    return {"mirror_synced": True, "handle": handle, "mirror_generation": generation}
 
 
-async def _write_queue(wf, program, updates: dict):
-    """One version-CAS queue-row write, then the queue mirror; → whether anything changed."""
+async def _write_queue(wf, program, updates: dict, *, caller=None, env=None):
+    """One I-3 fenced version-CAS queue-row write, then the Room queue mirror; → whether anything changed."""
     from engine.alloc import Allocator, canonical_program
     from engine.room import Room
     from engine.store import Store
@@ -317,21 +357,40 @@ async def _write_queue(wf, program, updates: dict):
             raise ValueError(f"{prog}: no allocator queue entry; add it with `oc.sh allocator_queue add {prog}`")
         if all(row.get(key) == value for key, value in updates.items()):
             return False
-        writer.set_queue_entry(queue_key=row["queue_key"], row=updates, expected_version=row["version"],
-                               updated_by="allocator_statements")
+        writer.set_queue_entry(
+            queue_key=row["queue_key"],
+            row=updates,
+            expected_version=row["version"],
+            caller=caller,
+            env=env,
+        )
     finally:
         store.close()
     await _mirror_queue(wf)
     return True
 
 
+def _parse_enabled_flag(raw) -> int:
+    if isinstance(raw, bool):
+        raise ValueError("enabled must be 0 or 1")
+    if isinstance(raw, int) and raw in (0, 1):
+        return raw
+    if isinstance(raw, str):
+        text = raw.strip().lower()
+        if text in ("1", "true"):
+            return 1
+        if text in ("0", "false"):
+            return 0
+    raise ValueError(f"enabled must be 0 or 1 (or true/false), got {raw!r}")
+
+
 # @beacon[
 #   id=oc-allocator-statements@pin,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Pins one program's ladder by writing the typed program-scoped alloc_ladders row's pinned column (0 when off) through Allocator.set_ladder or create_ladder with its version witness, then publishes the one-way ladders mirror after the commit; no note bytes are touched and off on an absent row changes nothing.,
+#   comment=Pins one program's ladder through one I-3 fenced Allocator.set_ladder or create_ladder act (requiring explicit enabled when creating a new row and writing zero source/no_chinese/default actor), then publishes the one-way Room ladders mirror after commit.,
 # ]
-async def pin(wf, program, ladder, *, off=False):
+async def pin(wf, program, ladder, *, off=False, enabled=None, roles=(), caller=None, env=None):
     from engine.alloc import Allocator, canonical_program
     from engine.room import Room
     from engine.store import Store
@@ -342,20 +401,41 @@ async def pin(wf, program, ladder, *, off=False):
     try:
         writer = Allocator(store)
         room = Room.over(store)
-        found = next((row for row in _items(room.allocator_ladders(program=prog, resolved=False))
-                      if row.get("ladder_id") == ladder_id), None)
+        found = next(
+            (row for row in _items(room.allocator_ladders(program=prog, resolved=False))
+             if row.get("ladder_id") == ladder_id),
+            None,
+        )
         if found is not None:
             if int(found.get("pinned") or 0) == pinned:
                 return False
-            writer.set_ladder(ladder_id=ladder_id, row={"pinned": pinned}, expected_version=found["version"],
-                              updated_by="allocator_statements")
+            writer.set_ladder(
+                ladder_id=ladder_id,
+                row={"pinned": pinned},
+                expected_version=found["version"],
+                caller=caller,
+                env=env,
+            )
         elif off:
             return False
         else:
-            writer.create_ladder(row={"ladder_id": ladder_id, "scope_kind": "program", "scope_key": prog,
-                                      "ladder_name": ladder, "roles_json": [], "pinned": pinned,
-                                      "no_chinese": 0, "enabled": 1, "source": "dan",
-                                      "updated_by": "allocator_statements"}, rungs=())
+            if enabled is None:
+                raise ValueError("pin requires explicit enabled (0 or 1) when creating a program ladder")
+            enabled_val = _parse_enabled_flag(enabled)
+            writer.create_ladder(
+                row={
+                    "ladder_id": ladder_id,
+                    "scope_kind": "program",
+                    "scope_key": prog,
+                    "ladder_name": ladder,
+                    "roles_json": list(roles or ()),
+                    "pinned": pinned,
+                    "enabled": enabled_val,
+                },
+                rungs=(),
+                caller=caller,
+                env=env,
+            )
     finally:
         store.close()
     await _mirror_ladders(wf)
@@ -366,20 +446,32 @@ async def pin(wf, program, ladder, *, off=False):
 #   id=oc-allocator-statements@hold,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Changes or removes only one program's typed alloc_queue lines_fixed value through Allocator.set_queue_entry with its version witness and publishes the one-way queue mirror after the commit; every other column and every hold is untouched.,
+#   comment=Changes or removes only one program's typed alloc_queue lines_fixed line count through an I-3 fenced Allocator.set_queue_entry act and publishes the one-way Room queue mirror after commit; every other column and every hold is untouched.,
 # ]
-async def hold(wf, program, lines):
-    value = None if str(lines) == "off" else int(lines)
-    return await _write_queue(wf, program, {"lines_fixed": value})
+async def hold(wf, program, lines, *, caller=None, env=None):
+    if str(lines) == "off":
+        value = None
+    else:
+        if isinstance(lines, (bool, float)):
+            raise ValueError(f"lines_fixed must be a non-negative integer or 'off', got {lines!r}")
+        if isinstance(lines, int):
+            value = lines
+        elif isinstance(lines, str) and lines.strip().isascii() and lines.strip().isdecimal():
+            value = int(lines.strip())
+        else:
+            raise ValueError(f"lines_fixed must be a non-negative integer or 'off', got {lines!r}")
+        if value < 0:
+            raise ValueError(f"lines_fixed must be a non-negative integer or 'off', got {lines!r}")
+    return await _write_queue(wf, program, {"lines_fixed": value}, caller=caller, env=env)
 
 
 # @beacon[
 #   id=oc-allocator-statements@set,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Changes only one program's typed alloc_queue class or care column through Allocator.set_queue_entry with its version witness, using the declared vocabulary to refuse 'ordinary' and invalid class/care values loudly, then publishes the one-way queue mirror after the commit.,
+#   comment=Changes only one program's typed alloc_queue class or care column through an I-3 fenced Allocator.set_queue_entry act, refusing 'ordinary' and invalid class/care values loudly, then publishes the one-way Room queue mirror after commit.,
 # ]
-async def set(wf, program, key, value):
+async def set(wf, program, key, value, *, caller=None, env=None):
     if key == "care":
         if value is None or isinstance(value, bool):
             raise ValueError("care: use strict, careful, flexible, open, or an importance from 1 to 10")
@@ -389,14 +481,14 @@ async def set(wf, program, key, value):
                 raise ValueError("care: use strict, careful, flexible, open, or an importance from 1 to 10")
             value = int(text) if text.isascii() and text.isdecimal() else text
         care, _ = care_value(value)
-        return await _write_queue(wf, program, {"care": care})
+        return await _write_queue(wf, program, {"care": care}, caller=caller, env=env)
     if key == "class":
         if not isinstance(value, str) or not value.strip():
             raise ValueError("class: use critical, important, or background; 'ordinary' is refused")
         klass = value.strip().lower()
         if klass not in LANGUAGE["classes"]:
             raise ValueError("class: use critical, important, or background; 'ordinary' is refused")
-        return await _write_queue(wf, program, {"class": klass})
+        return await _write_queue(wf, program, {"class": klass}, caller=caller, env=env)
     raise ValueError("set: choose class or care")
 
 
@@ -414,9 +506,9 @@ def _named_seat(rung: dict, targets: set[str], catalog) -> bool:
 #   id=oc-allocator-statements@never,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Removes a named seat from exactly the typed global ladders the requested page group or role names, matching the seat, its quick twin and every route SeatCatalog resolves for it, rewriting only those ladders' rungs through Allocator.set_ladder_rungs with their version witness and publishing the one-way ladders mirror after the commit.,
+#   comment=Removes a named seat from the typed global ladders naming target through I-3 fenced Allocator.set_ladder_rungs acts (admitting role:primary) and publishes the one-way Room ladders mirror after commit.,
 # ]
-async def never(wf, seat, target, configured=None, *, agents_dir=AGENTS_DIR):
+async def never(wf, seat, target, configured=None, *, agents_dir=None, caller=None, env=None):
     from engine.alloc import Allocator
     from engine.room import Room
     from engine.store import Store
@@ -438,8 +530,13 @@ async def never(wf, seat, target, configured=None, *, agents_dir=AGENTS_DIR):
             kept = [rung for rung in rungs if not _named_seat(rung, targets, catalog)]
             if len(kept) == len(rungs):
                 continue
-            writer.set_ladder_rungs(ladder_id=row["ladder_id"], rungs=kept, expected_version=row["version"],
-                                    updated_by="allocator_statements")
+            writer.set_ladder_rungs(
+                ladder_id=row["ladder_id"],
+                rungs=kept,
+                expected_version=row["version"],
+                caller=caller,
+                env=env,
+            )
             changed = True
     finally:
         store.close()
@@ -459,14 +556,13 @@ def _acknowledged(answer, handle):
 #   id=oc-allocator-statements@publish,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Publishes the supplied cockpit note (a file or - for stdin) in one note edit to the cockpit node the caller or OC_ALLOCATOR_COCKPIT_NODE names; it reads no settings file and refuses before opening a client when no cockpit node is set.,
+#   comment=Publishes the supplied cockpit note (a file or - for stdin) in one note edit to the explicit cockpit node named by the caller; reads no settings file or env var and refuses before opening a client when no cockpit node is supplied.,
 # ]
 async def publish(wf, file, configured=None):
     configured = _settings(configured)
-    handle = configured.get("cockpit_node") or os.environ.get("OC_ALLOCATOR_COCKPIT_NODE")
+    handle = configured.get("cockpit_node")
     if not handle:
-        raise ValueError("Allocator settings are missing cockpit_node; name it with --cockpit-node or "
-                         "OC_ALLOCATOR_COCKPIT_NODE.")
+        raise ValueError("Allocator publish requires an explicit --cockpit-node handle.")
     text = read_text_source(file, strip=False, allow_empty=True)
     await wf.read_note(handle)
     answer = await wf.call("node", "edit", {"node_handle": handle, "note": text, "diff": "none"})
@@ -487,16 +583,15 @@ async def _run(args):
         configured = _settings()
         if args.cockpit_node:
             configured = {**configured, "cockpit_node": args.cockpit_node}
-        if not (configured.get("cockpit_node") or os.environ.get("OC_ALLOCATOR_COCKPIT_NODE")):
-            raise ValueError("Allocator settings are missing cockpit_node; name it with --cockpit-node or "
-                             "OC_ALLOCATOR_COCKPIT_NODE.")
-    async with Workflowy() as wf:
+        if not configured.get("cockpit_node"):
+            raise ValueError("Allocator publish requires an explicit --cockpit-node handle.")
+    async with _workflowy_cls()() as wf:
         if args.verb == "publish":
             handle = await publish(wf, args.file, configured if args.cockpit_node else None)
             print(f"Cockpit published to {handle}.")
             return 0
         if args.verb == "pin":
-            changed = await pin(wf, args.program, args.ladder, off=args.off == "off")
+            changed = await pin(wf, args.program, args.ladder, off=args.off == "off", enabled=args.enabled)
         elif args.verb == "hold":
             changed = await hold(wf, args.program, args.lines)
         elif args.verb == "never":
@@ -513,7 +608,7 @@ async def _run(args):
 #   id=oc-allocator-statements@main,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=The slow-path statements command dispatches the Room-only read of engine.sqlite3 (no Workflowy client), the four exact-key corrections (each a version-CAS write plus its one-way mirror) and cockpit publication through the existing Workflowy client. Publication's file or stdin uses the shared literal reader and its cockpit node comes from --cockpit-node or OC_ALLOCATOR_COCKPIT_NODE; all verbs answer help without opening a client.,
+#   comment=The slow-path statements command dispatches the Room-only read of engine.sqlite3 (no Workflowy client), the four I-3 fenced corrections (pin, hold, set, never) plus their Room-only post-commit mirrors, and cockpit publication requiring explicit --cockpit-node; all verbs answer help without opening a client.,
 # ]
 def main(argv=None):
     """Dispatch the slow-path statement commands through the one shared client."""
@@ -529,6 +624,7 @@ def main(argv=None):
     pin_parser.add_argument("program")
     pin_parser.add_argument("ladder")
     pin_parser.add_argument("off", nargs="?", choices=["off"])
+    pin_parser.add_argument("--enabled", help="required (0 or 1) when creating a new program-scoped ladder")
     hold_parser = verbs.add_parser("hold", help="fix a program's lines, or remove its hold")
     hold_parser.add_argument("program")
     hold_parser.add_argument("lines", help="a whole line count, or off")
@@ -539,16 +635,16 @@ def main(argv=None):
     set_parser.add_argument("program")
     set_parser.add_argument("key", choices=["class", "care"])
     set_parser.add_argument("value")
-    publish_parser = verbs.add_parser("publish", help="publish a cockpit file to the configured cockpit node")
+    publish_parser = verbs.add_parser("publish", help="publish a cockpit file to the explicit cockpit node")
     publish_parser.add_argument("--file", required=True, help="the cockpit note: a UTF-8 file, or - for stdin")
-    publish_parser.add_argument("--cockpit-node", help="the cockpit node handle, when Dan names it here")
+    publish_parser.add_argument("--cockpit-node", required=True, help="the cockpit node handle")
     try:
         args = parser.parse_args(argv)
         return asyncio.run(_run(args))
     except SystemExit as exc:
         return 0 if exc.code is None else (int(exc.code) if isinstance(exc.code, int) else 1)
     except Exception as error:
-        if type(error).__name__ == "ConductorRetiredError":
+        if type(error).__name__ == "ConductorRetiredError" or getattr(error, "code", None) == "no_authority":
             print(str(error), file=sys.stderr)
             return 5
         print(f"allocator_statements: {error}", file=sys.stderr)

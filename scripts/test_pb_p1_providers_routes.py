@@ -3,7 +3,7 @@
 Contract: LOCKED UnitBrief [ap:98DI74] rev 4 (Provider & Billing Family: H06-H10).
 - AT-PB01: Single-edit propagation witness for one synthetic provider ("synth-pool")
   across allocator_providers, transport_routes, parse_account_filter, oc_running_accounts,
-  proxy route matching (PB-P4), and plugins/billing-identity.ts hook registration (PB-P5).
+  and proxy route matching (PB-P4).
 - AT-PB02: allocator-providers/2 v2 _REQUIRED shape guard (A2), fail-closed validation,
   oc_subscriptions.ADAPTERS 1:1 parity, config/subscriptions.schema.json parity, exact live
   RETRY_DEFAULTS in transport_routes.retry_defaults_dict(), and proxy_wire_contract/1.
@@ -76,18 +76,18 @@ EXPECTED_SUBSCRIPTION_FAMILIES = {
 }
 
 EXPECTED_PROVIDERS_TABLE = {
-    "claude": ("anthropic", "claude", "multi_login", False, None, "anthropic"),
-    "chatgpt": ("openai", "chatgpt", "multi_login", True, None, "openai"),
-    "grok": ("xai", "grok", "single_or_cred", True, None, "xai"),
-    "kimi": ("kimi-code-plan-global", "kimi", "single_account", False, "main", "kimi"),
-    "zai": ("zai-coding-plan", "glm", "single_account", False, "main", "zai"),
-    "opencode-go": ("opencode-go", "go", "single_or_cred", True, None, "go"),
-    "ollama": ("ollama-cloud", "ollama", "single_account", False, "main", "ollama"),
-    "commandcode": ("commandcode", "cmdcode", "single_account", False, "main", "cmdcode"),
-    "opendesign": ("opendesign", "opendesign", "single_account", False, "main", "opendesign"),
-    "openrouter": ("openrouter", "openrouter", "credential_key", True, None, "openrouter"),
-    "neon": ("antigravity", "neon", "multi_login", False, None, None),
-    "ledger": (None, None, "ledger_estimate", False, None, None),
+    "claude": ("anthropic", "claude", "multi_login", None, "anthropic"),
+    "chatgpt": ("openai", "chatgpt", "multi_login", None, "openai"),
+    "grok": ("xai", "grok", "single_or_cred", None, "xai"),
+    "kimi": ("kimi-code-plan-global", "kimi", "single_account", "main", "kimi"),
+    "zai": ("zai-coding-plan", "glm", "single_account", "main", "zai"),
+    "opencode-go": ("opencode-go", "go", "single_or_cred", None, "go"),
+    "ollama": ("ollama-cloud", "ollama", "single_account", "main", "ollama"),
+    "commandcode": ("commandcode", "cmdcode", "single_account", "main", "cmdcode"),
+    "opendesign": ("opendesign", "opendesign", "single_account", "main", "opendesign"),
+    "openrouter": ("openrouter", "openrouter", "credential_key", None, "openrouter"),
+    "neon": ("antigravity", "neon", "multi_login", None, None),
+    "ledger": (None, None, "ledger_estimate", None, None),
 }
 
 EXPECTED_LIVE_RETRY_DEFAULTS = {
@@ -146,7 +146,6 @@ def _make_synthetic_configs(tmp_path: Path) -> tuple[Path, Path]:
             "call_provider": "synth-pool",
             "subscription_family": "synth",
             "account_mode": "single_or_cred",
-            "billing_identity": True,
             "default_account": None,
             "transport_route": "synth",
             "source_label": "synthetic/v1/usage",
@@ -154,7 +153,6 @@ def _make_synthetic_configs(tmp_path: Path) -> tuple[Path, Path]:
         }
     )
     if isinstance(template_provider.get("capabilities"), dict):
-        template_provider["capabilities"]["billing_identity"] = True
         template_provider["capabilities"]["model_families"] = ["synth-pool/"]
     ap_mod["providers"]["synth-pool"] = template_provider
 
@@ -194,8 +192,6 @@ def test_at_pb01_single_edit_python_registries_and_running_accounts(tmp_path, mo
         spec = ap.provider_spec("synth-pool", path=ap_out)
         assert spec["call_provider"] == "synth-pool"
         assert spec["subscription_family"] == "synth"
-        assert spec["billing_identity"] is True
-        assert "synth-pool" in ap.billed_providers(path=ap_out)
         assert "synth" in ap.deepseek_pools(path=ap_out)
         assert ap.meter_families(path=ap_out)["synth-pool"] == "synth"
         assert ap.call_families(path=ap_out)["synth-pool"] == "synth"
@@ -276,42 +272,6 @@ def test_at_pb01_single_edit_proxy_route_propagation(tmp_path):
     assert json.loads(proc.stdout.strip()) == ["synth", "https://api.synth.invalid", "/v1/chat/completions"]
 
 
-def test_at_pb01_single_edit_billing_identity_ts_propagation(tmp_path):
-    """AT-PB01 (PB-P5 seam): synthetic billing_identity=true provider in allocator-providers.json
-    propagates into plugins/billing-identity.ts hook registration with zero TS edits (green once PB-P5 joins)."""
-    ap_out, tr_out = _make_synthetic_configs(tmp_path)
-
-    staged = tmp_path / "repo"
-    (staged / "config").mkdir(parents=True)
-    shutil.copy2(ap_out, staged / "config" / "allocator-providers.json")
-    shutil.copy2(tr_out, staged / "config" / "transport_routes.json")
-    shutil.copytree(REPO / "plugins", staged / "plugins")
-
-    plugin_url = (staged / "plugins" / "billing-identity.ts").as_uri()
-    js = (
-        f"import Plugin from {json.dumps(plugin_url)};\n"
-        "const hooks = [];\n"
-        "await Plugin.setup({\n"
-        "  session: { hook: async (name, _fn, filter) => { hooks.push({ name, filter }); } },\n"
-        "  integration: { connection: { active: async () => undefined } },\n"
-        "});\n"
-        "console.log(JSON.stringify(hooks));\n"
-    )
-    env = {**os.environ, "OC_BILLING_IDENTITY_ROOT": str(tmp_path / "billing")}
-    proc = subprocess.run(
-        ["node", "--input-type=module", "-e", js],
-        capture_output=True,
-        text=True,
-        env=env,
-        timeout=30,
-        check=False,
-    )
-    assert proc.returncode == 0, f"billing-identity.ts probe failed: {proc.stderr}\n{proc.stdout}"
-    hooks = json.loads(proc.stdout.strip())
-    providers = [h["filter"]["providerID"] for h in hooks if h.get("name") == "model.request"]
-    assert "synth-pool" in providers, f"synth-pool missing from billing-identity.ts hooks: {providers!r}"
-
-
 def test_at_pb02_v2_required_keys_shape_guard_and_fail_closed(tmp_path):
     """AT-PB02 (A2): all 13 _REQUIRED v1 keys intact, 12-row maker families list intact,
     no rules.cash_routes, additive v2 subscription_families/providers/account_display_order,
@@ -363,22 +323,19 @@ def test_at_pb02_v2_required_keys_shape_guard_and_fail_closed(tmp_path):
     assert set(data["subscription_families"]) == EXPECTED_SUBSCRIPTION_FAMILIES
     assert data["account_display_order"] == ["personal", "work", "third", "main", "default"]
     assert set(data["providers"]) == set(EXPECTED_PROVIDERS_TABLE)
-    for meter_id, (call_prov, sub_fam, mode, bill_id, def_acct, route_id) in EXPECTED_PROVIDERS_TABLE.items():
+    for meter_id, (call_prov, sub_fam, mode, def_acct, route_id) in EXPECTED_PROVIDERS_TABLE.items():
         row = data["providers"][meter_id]
         assert row["call_provider"] == call_prov, meter_id
         assert row["subscription_family"] == sub_fam, meter_id
         assert row["account_mode"] == mode, meter_id
-        assert row["billing_identity"] is bill_id, meter_id
+        assert "billing_identity" not in row, meter_id
         assert row["default_account"] == def_acct, meter_id
         assert row["transport_route"] == route_id, meter_id
     assert data["providers"]["opencode-go"]["refusal_default_account"] == "main"
 
     # Public typed API checks.
     assert set(ap.subscription_providers()) == set(EXPECTED_PROVIDERS_TABLE)
-    assert tuple(ap.billed_providers()) == ("openai", "xai", "opencode-go", "openrouter") or (
-        isinstance(ap.billed_providers(), tuple)
-        and set(ap.billed_providers()) == {"openai", "xai", "opencode-go", "openrouter"}
-    )
+    assert not hasattr(ap, "billed_providers")
     assert ap.single_account_map() == {
         "kimi-code-plan-global": "main",
         "zai-coding-plan": "main",
@@ -415,7 +372,7 @@ def test_at_pb02_v2_required_keys_shape_guard_and_fail_closed(tmp_path):
     assert set(desc["providers"]) == set(EXPECTED_PROVIDERS_TABLE)
     assert list(desc["account_display_order"]) == ["personal", "work", "third", "main", "default"]
 
-    # normalize_billing_account preserves bare labels and never overwrites billing_identity labels.
+    # normalize_billing_account preserves bare labels and credential ids.
     bp, lbl, kind = ap.normalize_billing_account("opencode-go", "go")
     assert bp == "opencode-go" and lbl == "go"
     bp, lbl, kind = ap.normalize_billing_account("opencode-go", "cred_abc123")
@@ -485,8 +442,8 @@ def test_at_pb02_v2_required_keys_shape_guard_and_fail_closed(tmp_path):
 
 
 def test_at_pb02_subscriptions_adapters_schema_parity_and_live_retry_defaults():
-    """AT-PB02: oc_subscriptions.ADAPTERS == subscription_providers(), billing_identity exposed,
-    1:1 subscriptions.schema.json parity, exact live RETRY_DEFAULTS, running_accounts all 11 plans."""
+    """AT-PB02: oc_subscriptions.ADAPTERS == subscription_providers(), 1:1 subscriptions.schema.json
+    parity, exact live RETRY_DEFAULTS, running_accounts all 11 plans."""
     import allocator_providers as ap
     import oc_running_accounts as run_acc
     import oc_subscriptions as subs
@@ -500,11 +457,10 @@ def test_at_pb02_subscriptions_adapters_schema_parity_and_live_retry_defaults():
     schema_providers = set(schema["$defs"]["account"]["properties"]["provider"]["enum"])
     assert schema_providers == expected_subs
 
-    # billing_identity boolean surfaced in static capabilities.
+    # billing_identity boolean removed from static capabilities (Unit 6 6e, DECISION [ap:PXPIVR] Q3).
     for meter_id in expected_subs:
         caps = subs._static_capabilities(meter_id, None)
-        assert isinstance(caps.get("billing_identity"), bool), f"{meter_id} missing boolean billing_identity"
-        assert caps["billing_identity"] is ap.provider_spec(meter_id)["billing_identity"]
+        assert "billing_identity" not in caps, f"{meter_id} must not expose billing_identity"
 
     # Exact live @6a25bb7b RETRY_DEFAULTS from transport_routes.retry_defaults_dict().
     assert tr.retry_defaults_dict() == EXPECTED_LIVE_RETRY_DEFAULTS

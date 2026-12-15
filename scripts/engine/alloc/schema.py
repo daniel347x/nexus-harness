@@ -373,7 +373,7 @@ STEP_4_BREAKING = (
         unlined INTEGER NOT NULL CHECK(unlined IN (0, 1)),
         lines_min INTEGER CHECK(lines_min IS NULL OR lines_min >= 0),
         lines_max INTEGER CHECK(lines_max IS NULL OR lines_max >= 0),
-        lines_fixed INTEGER CHECK(lines_fixed IS NULL OR lines_fixed IN (0, 1)),
+        lines_fixed INTEGER CHECK(lines_fixed IS NULL OR lines_fixed >= 0),
         demand_lines INTEGER CHECK(demand_lines IS NULL OR demand_lines >= 0),
         share REAL CHECK(share IS NULL OR (share > 0.0 AND share <= 1.0)),
         audit_level TEXT CHECK(audit_level IS NULL OR audit_level IN ('thorough','standard','light')),
