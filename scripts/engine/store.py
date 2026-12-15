@@ -63,7 +63,7 @@ SCHEMA_CODE_VERSIONS: dict[str, tuple[int, str]] = {
     "mark": (2, "kept"),
     "prog.records": (3, "kept"),
     "prog.boom": (2, "kept"),
-    "prog.cards": (1, "kept"),
+    "prog.cards": (2, "kept"),
     "prog.reports": (1, "kept"),
     "relay": (1, "kept"),
     "warm": (1, "kept"),
