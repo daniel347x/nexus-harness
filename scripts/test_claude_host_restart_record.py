@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import errno
 import fcntl
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -21,10 +22,13 @@ if _SCRIPTS not in sys.path:
     sys.path.insert(0, _SCRIPTS)
 
 import claude_host
+import oc_backend
 import oc_claude_restart
+import oc_client
 from claude_headless import host as host_mod, host_start, restart, restart_record
 from claude_headless.client import Client
 from claude_headless.store import KEPT_TABLES, Store
+from engine.room import Room
 from engine.state import schema as state_schema
 from engine.store import Store as EngineStore
 
@@ -599,3 +603,289 @@ def test_no_restart_control_flock_probe_or_sqlite_master() -> None:
         text = path.read_text(encoding="utf-8")
         match = forbidden.search(text)
         assert match is None, f"forbidden token {match.group(0)!r} found in {path.name}"
+
+
+class _RecordingCloseHost:
+    """In-memory host RPC transport double for tmp_path tests against real oc_seat.cmd_close."""
+
+    def __init__(self) -> None:
+        self.calls: list[tuple[str, dict[str, Any]]] = []
+
+    def call(self, method: str, **params: Any) -> dict[str, Any]:
+        self.calls.append((method, params))
+        return {"ok": True}
+
+
+def _seed_c4_session(
+    store: EngineStore,
+    *,
+    sid: str,
+    engine: str,
+    role: str = "worker",
+    seat: str | None = None,
+    holds_seat: int = 0,
+    covered_seq: int = 0,
+    binding_sha: str | None = None,
+    close_requested_at: float | None = None,
+    close_requested_by: str | None = None,
+) -> None:
+    with store.write("state") as tx:
+        tx.execute(
+            """
+            INSERT INTO sessions (
+                id, engine, program, program_kind, role, seat, holds_seat,
+                generation, binding_sha256, covered_seq, close_on_done, started_at,
+                close_requested_at, close_requested_by
+            ) VALUES (?, ?, NULL, 'freestanding', ?, ?, ?, 1, ?, ?, 0, 1000.0, ?, ?)
+            """,
+            (
+                sid,
+                engine,
+                role,
+                seat,
+                holds_seat,
+                binding_sha,
+                covered_seq,
+                close_requested_at,
+                close_requested_by,
+            ),
+        )
+
+
+def _seed_c4_message(
+    store: EngineStore,
+    *,
+    key: str,
+    kind: str = "steer",
+    sender: str | None,
+    to: str,
+    state: str,
+    passed_to: str,
+    passed_seq: int | None = None,
+) -> None:
+    with store.write("state") as tx:
+        tx.execute(
+            """
+            INSERT INTO messages (
+                key, kind, sender, "to", body, wake, delivery, created_at,
+                state, passed_to, claims, passed_seq
+            ) VALUES (?, ?, ?, ?, 'body', 'now', 'steer', 1001.0, ?, ?, 1, ?)
+            """,
+            (key, kind, sender, to, state, passed_to, passed_seq),
+        )
+
+
+def test_oc_claude_restart_close_covered_closes_only_covered_claude_host_sessions_via_real_cmd_close(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Standalone --close-covered closes open claude/antigravity sessions with owes_work=False via real oc_seat.cmd_close."""
+    eng = EngineStore.open(tmp_path / "engine.sqlite3")
+    state_schema.ensure(eng)
+    room = Room.over(eng)
+    binding_secret = "c4-caller-secret"
+    binding_sha = hashlib.sha256(binding_secret.encode("utf-8")).hexdigest()
+
+    try:
+        # Active caller session (claude, owes_work=True via uncovered passed message) -> kept.
+        _seed_c4_session(
+            eng,
+            sid="cc-caller",
+            engine="claude",
+            role="manager",
+            seat="role:primary",
+            holds_seat=1,
+            covered_seq=0,
+            binding_sha=binding_sha,
+        )
+        _seed_c4_message(
+            eng,
+            key="msg:caller-active",
+            sender="human",
+            to="cc-caller",
+            state="passed",
+            passed_to="cc-caller",
+            passed_seq=1,
+        )
+
+        # Covered claude worker (passed_seq=1 covered, plus uncovered job:oc-base-warm excluded by owes_work) -> closed.
+        _seed_c4_session(eng, sid="cc-covered-worker", engine="claude", covered_seq=1, binding_sha=binding_sha)
+        _seed_c4_message(
+            eng,
+            key="msg:covered-1",
+            sender="cc-caller",
+            to="cc-covered-worker",
+            state="passed",
+            passed_to="cc-covered-worker",
+            passed_seq=1,
+        )
+        _seed_c4_message(
+            eng,
+            key="msg:warm-2",
+            sender="job:oc-base-warm",
+            to="cc-covered-worker",
+            state="passed",
+            passed_to="cc-covered-worker",
+            passed_seq=2,
+        )
+
+        # Covered antigravity worker (no messages -> owes_work=False) -> closed.
+        _seed_c4_session(eng, sid="agy-covered-worker", engine="antigravity", covered_seq=0, binding_sha=binding_sha)
+
+        # Mismatched prefix: looks like OpenCode ('ses_') but recorded engine='claude' and covered -> closed.
+        _seed_c4_session(eng, sid="ses_mismatched_claude_id", engine="claude", covered_seq=2, binding_sha=binding_sha)
+        _seed_c4_message(
+            eng,
+            key="msg:mismatch-covered",
+            sender="cc-caller",
+            to="ses_mismatched_claude_id",
+            state="passed",
+            passed_to="ses_mismatched_claude_id",
+            passed_seq=2,
+        )
+
+        # Claude worker with in-flight passing message -> owes_work=True -> kept.
+        _seed_c4_session(eng, sid="cc-owes-passing", engine="claude", covered_seq=0, binding_sha=binding_sha)
+        _seed_c4_message(
+            eng,
+            key="msg:passing-1",
+            sender="cc-caller",
+            to="cc-owes-passing",
+            state="passing",
+            passed_to="cc-owes-passing",
+            passed_seq=None,
+        )
+
+        # Claude worker with uncovered NULL-sender carry -> owes_work=True -> kept.
+        _seed_c4_session(eng, sid="cc-owes-carry", engine="claude", covered_seq=0, binding_sha=binding_sha)
+        _seed_c4_message(
+            eng,
+            key="msg:carry-1",
+            kind="carry",
+            sender=None,
+            to="cc-owes-carry",
+            state="passed",
+            passed_to="cc-owes-carry",
+            passed_seq=1,
+        )
+
+        # Covered OpenCode sessions (ordinary and mismatched 'cc-' prefix) -> untouched by Claude-host restart act.
+        _seed_c4_session(eng, sid="ses_opencode_covered", engine="opencode", covered_seq=0)
+        _seed_c4_session(eng, sid="cc-mismatched-opencode-id", engine="opencode", covered_seq=0)
+
+        # Already-closed claude session -> not in Room.open_sessions(), untouched.
+        _seed_c4_session(
+            eng,
+            sid="cc-already-closed",
+            engine="claude",
+            covered_seq=0,
+            binding_sha=binding_sha,
+            close_requested_at=500.0,
+            close_requested_by="cc-caller",
+        )
+
+        monkeypatch.setattr(
+            restart,
+            "main",
+            lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("--close-covered must not call restart.main")),
+        )
+        monkeypatch.setattr(
+            oc_client,
+            "oc_interrupt",
+            lambda sid: (_ for _ in ()).throw(AssertionError(f"--close-covered must not interrupt OpenCode {sid}")),
+        )
+
+        host = _RecordingCloseHost()
+        caller_env = {
+            "CC_CONTEXT_EXECUTION_ID": "cc-caller",
+            "CC_CONTEXT_GENERATION": "1",
+            "CC_CONTEXT_BINDING": binding_secret,
+        }
+
+        rc = oc_claude_restart.main(
+            ["--close-covered", "--json"],
+            store=eng,
+            room=room,
+            host=host,
+            env=caller_env,
+        )
+        assert rc == 0
+        payload = json.loads(capsys.readouterr().out)
+        assert payload == {
+            "closed": ["agy-covered-worker", "cc-covered-worker", "ses_mismatched_claude_id"],
+            "kept": ["cc-caller", "cc-owes-carry", "cc-owes-passing"],
+        }
+        assert host.calls == [
+            ("stop_session", {"session": "agy-covered-worker", "engine": "antigravity"}),
+            ("stop_session", {"session": "cc-covered-worker", "engine": "claude"}),
+            ("stop_session", {"session": "ses_mismatched_claude_id", "engine": "claude"}),
+        ]
+
+        # Real store mutations committed by Unit 2's oc_seat.cmd_close -> sessions.request_close.
+        for closed_sid in ("agy-covered-worker", "cc-covered-worker", "ses_mismatched_claude_id"):
+            row = room.session(closed_sid, live=False)["data"]
+            assert row["close_requested_at"] is not None
+            assert row["close_requested_by"] == "cc-caller"
+        for still_open_sid in (
+            "cc-caller",
+            "cc-owes-carry",
+            "cc-owes-passing",
+            "ses_opencode_covered",
+            "cc-mismatched-opencode-id",
+        ):
+            assert room.session(still_open_sid, live=False)["data"]["close_requested_at"] is None
+        assert room.session("cc-already-closed", live=False)["data"]["close_requested_at"] == 500.0
+
+        # Second pass in plain text closes nothing and makes zero additional host calls.
+        host.calls.clear()
+        rc2 = oc_claude_restart.main(
+            ["--close-covered"],
+            store=eng,
+            room=room,
+            host=host,
+            env=caller_env,
+        )
+        assert rc2 == 0
+        assert host.calls == []
+        assert "close-covered: closed 0, kept 3" in capsys.readouterr().out
+    finally:
+        eng.close()
+
+
+def test_oc_claude_restart_close_covered_standalone_flags_and_missing_identity_refusal(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """--close-covered rejects restart/read-only combinations and surfaces real cmd_close no_identity refusals loudly."""
+    eng = EngineStore.open(tmp_path / "engine.sqlite3")
+    state_schema.ensure(eng)
+    room = Room.over(eng)
+    try:
+        _seed_c4_session(eng, sid="cc-covered-only", engine="claude", covered_seq=0)
+        host = _RecordingCloseHost()
+
+        for bad_argv in (
+            ["--close-covered", "--warm"],
+            ["--close-covered", "--compact-store"],
+            ["--close-covered", "--host-already-stopped"],
+            ["--close-covered", "--status", "op-1"],
+            ["--close-covered", "--operations"],
+            ["--close-covered", "--all"],
+            ["--close-covered", "--close-idle"],
+            ["--close-covered=yes"],
+        ):
+            with pytest.raises(SystemExit) as exc_info:
+                oc_claude_restart.main(bad_argv, store=eng, room=room, host=host, env={})
+            assert exc_info.value.code == 2
+        assert host.calls == []
+        assert room.session("cc-covered-only", live=False)["data"]["close_requested_at"] is None
+
+        # Without caller identity, real oc_seat.cmd_close refuses no_identity loudly and touches neither row nor host.
+        rc = oc_claude_restart.main(["--close-covered"], store=eng, room=room, host=host, env={})
+        assert rc == oc_backend.EXIT_ERROR
+        assert "no_identity" in capsys.readouterr().err
+        assert host.calls == []
+        assert room.session("cc-covered-only", live=False)["data"]["close_requested_at"] is None
+    finally:
+        eng.close()
