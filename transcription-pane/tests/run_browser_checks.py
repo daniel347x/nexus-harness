@@ -170,6 +170,7 @@ CDP_OBSERVER_MS['rounds-pane'] = 90000
 CDP_OBSERVER_MS['rounds-list'] = 90000
 CDP_OBSERVER_MS['rounds-tags'] = 90000
 CDP_OBSERVER_MS['view-tags'] = 90000
+CDP_OBSERVER_MS['tag-filter-and'] = 120000
 # U08 chain focus boots several actual editor documents and holds reads; the budget is collection room, not a product timeout.
 CDP_OBSERVER_MS['u08-chain-focus'] = 90000
 # Item-stars runs its full phone/desktop sequence with native focus/visibility; this is collection room, not a product timeout.

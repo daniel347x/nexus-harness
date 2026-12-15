@@ -5,6 +5,7 @@
 <script>
 (async () => {
   const checks = [], errors = [], observations = [];
+  window.conversationFixtureEvidence = {checks, errors, observations};
   const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
   const check = (name, passed, detail) => {
     checks.push({name, passed: !!passed, detail});
