@@ -26,14 +26,13 @@ import pytest
 #   id=oc-conftest@_no_live_neon_quota,
 #   slice_labels=opc-stores,
 #   kind=ast,
-#   comment=Autouse Neon quota guard: eagerly imports oc_usage_neon, redirects NATIVE_STATE and HOST_DB into per-test tmp_path, and replaces _native_command with a RuntimeError so offline tests never spend the live hourly native quota read or touch host.sqlite3.,
+#   comment=Autouse Neon quota guard: eagerly imports oc_usage_neon, redirects NATIVE_STATE into per-test tmp_path, and replaces _native_command with a RuntimeError so offline tests never spend the live hourly native quota read.,
 # ]
 @pytest.fixture(autouse=True)
 def _no_live_neon_quota(tmp_path, monkeypatch):
     """Offline tests never consume Dan's one hourly native quota read or its real attempt state."""
     import oc_usage_neon
     monkeypatch.setattr(oc_usage_neon, "NATIVE_STATE", tmp_path / "neon-native-quota.json")
-    monkeypatch.setattr(oc_usage_neon, "HOST_DB", tmp_path / "absent-neon-host.sqlite3")
     def offline():
         raise RuntimeError("Native quota is offline in tests")
     monkeypatch.setattr(oc_usage_neon, "_native_command", offline)

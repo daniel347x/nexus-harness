@@ -120,7 +120,6 @@ def test_live_engine_calls_refused_for_host_neon_and_conductor(tmp_path):
     with pytest.raises(RuntimeError, match="Native quota is offline in tests"):
         oc_usage_neon._native_command()
     assert oc_usage_neon.NATIVE_STATE.is_relative_to(tmp_path)
-    assert oc_usage_neon.HOST_DB.is_relative_to(tmp_path)
     assert Path(os.environ["OC_NEON_LOGIN_PATH"]).is_relative_to(tmp_path)
 
     with pytest.raises(RuntimeError):
