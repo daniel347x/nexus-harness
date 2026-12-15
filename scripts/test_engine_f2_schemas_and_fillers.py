@@ -1,6 +1,7 @@
 """Targeted tests for F2 core schemas, Store/cutover registration, X6/X12 fillers, and field_ownership.toml (Unit 7 7i-a)."""
 from __future__ import annotations
 
+import hashlib
 from pathlib import Path
 import sqlite3
 import sys
@@ -419,10 +420,10 @@ def test_load_extension_fillers_and_field_ownership_toml():
     assert f2_rows[0]["store_modules"] == ["purge"]
 
     actors = identity.load_non_session_actors(identity.DEFAULT_OWNERSHIP_CONFIG)
-    assert actors["oc-history-sweep.service"]["acts"] == frozenset({"own_failure", "notice", "purge_sweep"})
-    assert actors["oc-history-capture.service"]["acts"] == frozenset({"own_failure", "history_capture"})
-    assert actors["oc-engine-retention.service"]["acts"] == frozenset({"own_failure", "drop_body"})
-    assert actors["oc-archive-daily.service"]["acts"] == frozenset({"own_failure", "notice", "dev_artifacts_clean"})
+    assert set(actors["oc-history-sweep.service"]["acts"]) == {"own_failure", "notice", "purge_sweep"}
+    assert set(actors["oc-history-capture.service"]["acts"]) == {"own_failure", "history_capture"}
+    assert set(actors["oc-engine-retention.service"]["acts"]) == {"own_failure", "drop_body"}
+    assert set(actors["oc-archive-daily.service"]["acts"]) == {"own_failure", "notice", "dev_artifacts_clean"}
 
     f2_tables = {
         "purges": "engine.purge.purges",
@@ -463,7 +464,21 @@ def test_x6_inserts_purges_pending_via_real_closes_and_writes_zero_purge_uses():
     try:
         state_schema.ensure(store)
         ensure_purge(store)
-        _seed_session(store, "cc-primary", engine="claude", role="primary", seat="role:primary", holds_seat=1)
+        primary_binding = "bind-primary-x6"
+        primary_env = {
+            "CC_CONTEXT_SESSION": "cc-primary",
+            "CC_CONTEXT_GENERATION": "1",
+            "CC_CONTEXT_BINDING": primary_binding,
+        }
+        _seed_session(
+            store,
+            "cc-primary",
+            engine="claude",
+            role="primary",
+            seat="role:primary",
+            holds_seat=1,
+            binding_sha256=hashlib.sha256(primary_binding.encode("utf-8")).hexdigest(),
+        )
         _seed_session(store, "cc-worker", engine="claude", role="worker")
         _seed_session(store, "ses_oc1", engine="opencode", role="worker")
         _seed_session(store, "agy-with-cid", engine="antigravity", role="worker", engine_session_id="conv-abc")
@@ -478,8 +493,8 @@ def test_x6_inserts_purges_pending_via_real_closes_and_writes_zero_purge_uses():
 
         # Close via real sessions.request_close (attested primary caller) and close_failed_start.
         with store.write(close_write_modules()) as tx:
-            state_sessions.request_close(tx, session="cc-worker", caller="cc-primary", now=200.0)
-            state_sessions.request_close(tx, session="ses_oc1", caller="cc-primary", now=201.0)
+            state_sessions.request_close(tx, session="cc-worker", by="cc-primary", env=primary_env, now=200.0)
+            state_sessions.request_close(tx, session="ses_oc1", by="cc-primary", env=primary_env, now=201.0)
             state_sessions.close_failed_start(tx, session="agy-with-cid", now=202.0)
             state_sessions.close_failed_start(tx, session="agy-null-cid", now=203.0)
 
@@ -530,7 +545,21 @@ def test_x12_fences_strictly_on_deleting_and_readonly_inside_mark_tx():
                 "INSERT INTO programs(id, kind, lifecycle, started_at, started_by, excluded_families) "
                 "VALUES ('[ap:P20002]', 'full', 'sealed', 10.0, 'cc-primary', '[]')"
             )
-        _seed_session(store, "cc-primary", engine="claude", role="primary", seat="role:primary", holds_seat=1)
+        primary_binding = "bind-primary-x12"
+        primary_env = {
+            "CC_CONTEXT_SESSION": "cc-primary",
+            "CC_CONTEXT_GENERATION": "1",
+            "CC_CONTEXT_BINDING": primary_binding,
+        }
+        _seed_session(
+            store,
+            "cc-primary",
+            engine="claude",
+            role="primary",
+            seat="role:primary",
+            holds_seat=1,
+            binding_sha256=hashlib.sha256(primary_binding.encode("utf-8")).hexdigest(),
+        )
         _seed_session(store, "agy-owner-1", engine="antigravity", program="[ap:P20001]", engine_session_id="conv-shared")
         _seed_session(store, "agy-owner-2", engine="antigravity", program="[ap:P20002]", engine_session_id="conv-shared")
         _seed_session(store, "cc-other", engine="claude", program="[ap:P20002]")
@@ -586,7 +615,7 @@ def test_x12_fences_strictly_on_deleting_and_readonly_inside_mark_tx():
         # Real core programs.reopen and messages gone: ring invoke X12 and refuse purge_in_progress.
         with pytest.raises(StateRefused) as e_reopen:
             with store.write(reopen_write_modules()) as tx:
-                state_programs.reopen(tx, id="[ap:P20001]", caller="cc-primary")
+                state_programs.reopen(tx, id="[ap:P20001]", caller="cc-primary", env=primary_env)
         assert e_reopen.value.code == "purge_in_progress"
 
         with pytest.raises(StateRefused) as e_ring:
