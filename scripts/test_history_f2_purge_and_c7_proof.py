@@ -2789,3 +2789,141 @@ def test_wo10_run_dir_only_neon_sibling_deleting_recovery_sweep_and_explicit(env
     res_b3 = trim.purge_one(sib_b3, **env.sweep_kwargs())
     assert res_b3['ok'] is False and res_b3['reason'] == 'history_capture_not_recorded'
     assert env.room.purge(sib_b3)['data']['state'] == 'deleting'
+
+
+def test_wo11_precutover_neon_original_restores_when_purges_row_exists(env, tmp_path):
+    """WO-11 (F12): a Neon purges(state='purged') row with an existing pre-cutover antigravity-agy-*.tar.gz
+    original restores files-only cleanly (leaving purges.state='purged'), while post-C7 purged rows without
+    .tar.gz refuse antigravity_not_archived and active deleting rows refuse purge_not_purged:deleting."""
+
+    def _seed_precutover_neon_tar(host_uuid: str, native_cid: str) -> tuple[str, str, Path]:
+        ident = 'agy-' + host_uuid
+        key = 'antigravity:' + ident
+        meta = {'execution_id': ident, 'host_uuid': host_uuid, 'native_session_id': native_cid}
+        files = {
+            'agy-meta.json': json.dumps(meta).encode('utf-8'),
+            f'run/{host_uuid}/g000001/prompt.md': b'precutover-prompt',
+            f'native/brain/{native_cid}/note.txt': b'precutover-brain-bytes',
+            f'native/conversations/{native_cid}.db': b'precutover-db-bytes',
+        }
+        manifest = {
+            'format': 'session-history-original',
+            'format_version': 2,
+            'backend': 'antigravity',
+            'id': ident,
+            'key': key,
+            'witnesses': {key: {'kind': 'antigravity-v2', 'files': []}},
+            'files': [
+                {'name': name, 'bytes': len(data), 'sha256': hashlib.sha256(data).hexdigest()}
+                for name, data in files.items()
+            ],
+        }
+        archive_path = history.original_path(env.settings, {'key': key, 'created_at': CREATED_MS})
+        archive_path.parent.mkdir(parents=True, exist_ok=True)
+        with tarfile.open(archive_path, 'w:gz') as tar:
+            for name, data in [('manifest.json', json.dumps(manifest).encode('utf-8')), *files.items()]:
+                ti = tarfile.TarInfo(name)
+                ti.size = len(data)
+                tar.addfile(ti, io.BytesIO(data))
+        env.con.execute(
+            'INSERT INTO sessions ('
+            'key, unit_key, backend, id, native_uuid, program_core, parent_key, kind, title, '
+            'created_at, last_at, models_json, levels_json, turns, turn_facts_json, '
+            'source_json, raw_bytes, witness, body_sha256, body_bytes, archived_at, '
+            'pruned_at, restored_at, archive_version, is_subagent, agent_id, role, socket, cwd'
+            ') VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
+            (
+                key, 'session:' + key, 'antigravity', ident, native_cid, None, None, 'quick', key,
+                CREATED_MS, CREATED_MS, '[]', '[]', 0, '{}', '{}', 0, '{}', 'sha', 0, CREATED_MS,
+                CREATED_MS, None, history.ARCHIVE_VERSION, 0, None, None, None, None,
+            ),
+        )
+        env.con.commit()
+        return key, ident, archive_path
+
+    # A. Pre-cutover Neon session with BOTH purges(state='purged') AND verified .tar.gz -> files-only restore succeeds!
+    h1, c1 = _uuid(985), _uuid(986)
+    key1, sid1, _ = _seed_precutover_neon_tar(h1, c1)
+    env.insert_session(sid1, engine='antigravity', engine_session_id=c1, run_dir=None, run_scope='/engine-room.slice/agy-985.scope')
+    env.close_via_x6(sid1)
+    with env.store.write('purge') as tx:
+        tx.execute(
+            "UPDATE purges SET state='purged', members_json='[]', ended_at='2026-10-02T00:00:00Z' WHERE target=?",
+            (sid1,),
+        )
+    restore_root = tmp_path / 'wo11-restore-agy'
+    restore_host_state = tmp_path / 'wo11-restore-host'
+    res_ok = trim.restore_purged(
+        key1,
+        con=env.con,
+        settings=env.settings,
+        sources=history.Sources(projects=env.claude_projects, room=env.room),
+        host=_FakeHost(restore_host_state),
+        room=env.room,
+        store=env.store,
+        antigravity_root=restore_root,
+        env={'OPENCODE_SESSION_ID': env.caller_id},
+        require_caller=True,
+    )
+    item1 = res_ok['conversations'][0]
+    assert item1['outcome'] == 'restored', item1
+    assert item1['resumability'] == 'readable, not resumable'
+    assert (restore_host_state / 'antigravity' / h1 / 'g000001' / 'prompt.md').read_bytes() == b'precutover-prompt'
+    assert (restore_root / 'brain' / c1 / 'note.txt').read_bytes() == b'precutover-brain-bytes'
+    assert (restore_root / 'conversations' / f'{c1}.db').read_bytes() == b'precutover-db-bytes'
+    # Antigravity forbids 'restored': purges.state stays 'purged' and purges_restored stays empty.
+    assert res_ok['purges_restored'] == []
+    assert env.room.purge(sid1)['data']['state'] == 'purged'
+
+    # B. Post-C7 Neon session with purges(state='purged') and NO .tar.gz -> refuses antigravity_not_archived.
+    h2, c2 = _uuid(987), _uuid(988)
+    sid2 = 'agy-' + h2
+    env.insert_session(sid2, engine='antigravity', engine_session_id=c2, run_dir=None, run_scope='/engine-room.slice/agy-987.scope')
+    env.close_via_x6(sid2)
+    with env.store.write('purge') as tx:
+        tx.execute(
+            "UPDATE purges SET state='purged', members_json='[]', ended_at='2026-10-02T00:00:00Z' WHERE target=?",
+            (sid2,),
+        )
+    res_post = trim.restore_purged(
+        sid2,
+        con=env.con,
+        settings=env.settings,
+        sources=history.Sources(projects=env.claude_projects, room=env.room),
+        host=_FakeHost(restore_host_state),
+        room=env.room,
+        store=env.store,
+        antigravity_root=restore_root,
+        env={'OPENCODE_SESSION_ID': env.caller_id},
+        require_caller=True,
+    )
+    assert res_post['conversations'][0]['outcome'] == 'refused'
+    assert res_post['conversations'][0]['code'] == 'antigravity_not_archived'
+
+    # C. Active 'deleting' Neon row (even WITH a pre-cutover .tar.gz) -> refuses purge_not_purged:deleting, zero writes!
+    h3, c3 = _uuid(989), _uuid(990)
+    key3, sid3, _ = _seed_precutover_neon_tar(h3, c3)
+    env.insert_session(sid3, engine='antigravity', engine_session_id=c3, run_dir=None, run_scope='/engine-room.slice/agy-989.scope')
+    env.close_via_x6(sid3)
+    with env.store.write('purge') as tx:
+        tx.execute(
+            "UPDATE purges SET state='deleting', members_json='[]', started_at='2026-10-02T00:00:00Z', "
+            "started_by='job:oc-history-sweep' WHERE target=?",
+            (sid3,),
+        )
+    res_del = trim.restore_purged(
+        key3,
+        con=env.con,
+        settings=env.settings,
+        sources=history.Sources(projects=env.claude_projects, room=env.room),
+        host=_FakeHost(restore_host_state),
+        room=env.room,
+        store=env.store,
+        antigravity_root=restore_root,
+        env={'OPENCODE_SESSION_ID': env.caller_id},
+        require_caller=True,
+    )
+    assert res_del['conversations'][0]['outcome'] == 'refused'
+    assert res_del['conversations'][0]['code'] == 'purge_not_purged:deleting'
+    assert not (restore_root / 'brain' / c3).exists()
+    assert not (restore_host_state / 'antigravity' / h3).exists()

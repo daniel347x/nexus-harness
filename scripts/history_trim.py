@@ -4113,7 +4113,7 @@ def _lookup_purge_row_for_restore(room, target_id):
 #   id=history-trim@restore_purged,
 #   slice_labels=opc-history,opc-stores,opc-trim,
 #   kind=ast,
-#   comment=Post-C7 F2 and pre-cutover restore entry point (§3.9.6): attests I-3 caller when required, takes non-blocking history_lock, requires purges.state=='purged' and non-null archive_path for post-C7 Claude/OpenCode rows and commits purges(state='restored', restored_at, restored_by), refuses antigravity_not_archived on post-C7 Neon, and preserves files-only pre-cutover _restore_antigravity_original.,
+#   comment=Post-C7 F2 and pre-cutover restore entry point (§3.9.6): attests I-3 caller when required, takes non-blocking history_lock, refuses purge_not_purged on non-purged rows for every engine, commits purges(state='restored', restored_at, restored_by) for post-C7 Claude/OpenCode rows, dispatches purged Neon rows with an existing pre-cutover antigravity-agy-*.tar.gz to files-only _restore_antigravity_flow while leaving purges.state='purged', and refuses antigravity_not_archived otherwise.,
 # ]
 def restore_purged(
     key,
@@ -4181,20 +4181,6 @@ def restore_purged(
         purge_row = _lookup_purge_row_for_restore(reading, norm_target)
         if purge_row is not None:
             eng = purge_row['engine']
-            if eng == 'antigravity':
-                result['conversations'].append({
-                    'key': f'antigravity:{norm_target}',
-                    'backend': 'antigravity',
-                    'outcome': 'refused',
-                    'original': None,
-                    'code': 'antigravity_not_archived',
-                    'detail': ('antigravity_not_archived: Antigravity is purge-only and post-cutover '
-                               'sessions are not archived as raw bytes; read the reduced History with '
-                               'oc.sh history show or oc.sh search'),
-                    'differences': [],
-                    'not_imported': [],
-                })
-                return _log_restore(result, settings)
             if purge_row['state'] != 'purged':
                 result['conversations'].append({
                     'key': f'{eng}:{norm_target}',
@@ -4203,6 +4189,29 @@ def restore_purged(
                     'original': purge_row.get('archive_path'),
                     'code': f"purge_not_purged:{purge_row['state']}",
                     'detail': f"purge row {norm_target} is in state {purge_row['state']!r}, not 'purged'",
+                    'differences': [],
+                    'not_imported': [],
+                })
+                return _log_restore(result, settings)
+            if eng == 'antigravity':
+                hist_key = f"antigravity:{purge_row['target']}"
+                hist_row = con.execute('SELECT * FROM sessions WHERE key=?', (hist_key,)).fetchone()
+                if hist_row is not None:
+                    hist_row = dict(hist_row)
+                    orig_path = history.original_path(settings, hist_row)
+                    if orig_path.exists():
+                        return _restore_antigravity_flow(
+                            con, settings, sources, host, result, hist_row, reading, antigravity_root, _lock_held=True,
+                        )
+                result['conversations'].append({
+                    'key': hist_key,
+                    'backend': 'antigravity',
+                    'outcome': 'refused',
+                    'original': None,
+                    'code': 'antigravity_not_archived',
+                    'detail': ('antigravity_not_archived: Antigravity is purge-only and post-cutover '
+                               'sessions are not archived as raw bytes; read the reduced History with '
+                               'oc.sh history show or oc.sh search'),
                     'differences': [],
                     'not_imported': [],
                 })
