@@ -1,11 +1,11 @@
 """Core first-class state DDL for Destination 2 (`programs`, `sessions`, `messages`, `cutover`).
 
-Creates ONLY the four core tables (3 core domain tables + one-row `cutover`, 95 core fact columns +
-structural `cutover.id`), closed-set/form CHECK constraints, and 18 core secondary indexes (9 `sessions`
-+ 9 `messages`) settled on locked `packet-d33` rev 33 (`[ap:ZOOST3]`, §12.3 line 85, §2.1, §3.1, §5.1,
-§8) and P2's scoped LOCK `[ap:2ESIGD]` (B1-B6, B3 reconciliation). Zero silent defaults, zero foreign
-keys, zero triggers, zero piece-owned columns/tables/indexes, and zero `records` table (§4 lines 3, 13,
-21 held OPEN for Dan `[ap:4O92RO]`). No production caller invokes `ensure(store)` at P2.
+Step 1 creates the four core tables (95 core fact columns + structural `cutover.id`) and 18 core secondary
+indexes (9 `sessions` + 9 `messages`) settled on locked `packet-d33` rev 33 (`[ap:ZOOST3]`). Step 2
+(`2c-hooks`, `CH-F1-1` / `[ap:8F4HCI]`) adds the 7 locked nullable F1/F3 `sessions` columns (zero SQL
+defaults, `context_target` CHECK `(>0 AND <=1)`) and 2 partial indexes (`sessions_open_login_idx`,
+`sessions_open_pool_idx`) for 102 managed fact columns total. Zero SQL defaults, zero foreign keys, zero
+triggers, and zero `records` table (Dan `[ap:ERM79I]`).
 """
 from __future__ import annotations
 
@@ -17,7 +17,7 @@ SCHEMA_NAME: str = "state"
 #   id=engine.state.schema@STATE_SCHEMA,
 #   slice_labels=opc-data-map,opc-stores,
 #   kind=ast,
-#   comment=Core-only 4-table DDL (programs 21, sessions 41, messages 31, cutover 2+1; 95 managed fact cols + structural cutover.id; 4 PKs + 9+9 core indexes; zero defaults, no piece columns/tables/indexes, no records or archive tables).,
+#   comment=2-step state DDL (programs 21, sessions 48 = 41 core + 7 locked nullable F1/F3 cols incl. CH-F1-1 context_target CHECK, messages 31, cutover 2+1; 102 managed fact cols + structural cutover.id; 4 PKs + 11 sessions + 9 messages indexes; zero defaults, no unlocked F4 cols, no records table).,
 # ]
 STATE_SCHEMA: tuple[tuple[str, ...], ...] = (
     (
@@ -170,6 +170,18 @@ STATE_SCHEMA: tuple[tuple[str, ...], ...] = (
         "CREATE INDEX IF NOT EXISTS idx_sessions_started_at ON sessions(started_at)",
         "CREATE UNIQUE INDEX IF NOT EXISTS idx_sessions_open_label ON sessions(label) WHERE close_requested_at IS NULL",
     ),
+    # Step 2 (2c-hooks · CH-F1-1 & F1/F3 LOCK [ap:8F4HCI]): 7 locked nullable sessions cols (zero defaults) + 2 partial indexes.
+    (
+        "ALTER TABLE sessions ADD COLUMN row TEXT",
+        "ALTER TABLE sessions ADD COLUMN context_target REAL CHECK (context_target IS NULL OR (context_target > 0 AND context_target <= 1))",
+        "ALTER TABLE sessions ADD COLUMN login TEXT",
+        "ALTER TABLE sessions ADD COLUMN login_dir TEXT",
+        "ALTER TABLE sessions ADD COLUMN login_scope TEXT",
+        "CREATE INDEX IF NOT EXISTS sessions_open_login_idx ON sessions(login) WHERE close_requested_at IS NULL AND login IS NOT NULL",
+        "ALTER TABLE sessions ADD COLUMN pool TEXT",
+        "ALTER TABLE sessions ADD COLUMN pool_read TEXT",
+        "CREATE INDEX IF NOT EXISTS sessions_open_pool_idx ON sessions(engine, pool) WHERE close_requested_at IS NULL AND pool IS NOT NULL",
+    ),
 )
 
 
@@ -177,7 +189,7 @@ STATE_SCHEMA: tuple[tuple[str, ...], ...] = (
 #   id=engine.state.schema@ensure,
 #   slice_labels=opc-data-map,opc-stores,
 #   kind=ast,
-#   comment=Applies STATE_SCHEMA through Store.schema('state', ...) raising writer and reader floors to len(STATE_SCHEMA) (1) atomically inside one state transaction; no production caller invokes ensure() yet.,
+#   comment=Applies 2-step STATE_SCHEMA through Store.schema('state', ...) raising writer and reader floors to len(STATE_SCHEMA) (2) atomically inside one state transaction.,
 # ]
 def ensure(store: Store) -> int:
     """Install the core `state` schema and raise its writer/reader floors to `len(STATE_SCHEMA)`."""

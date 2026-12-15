@@ -23,7 +23,7 @@ PROGRAMS_21 = frozenset({
     "notes_ap", "skyview", "brief", "project_map",
 })
 
-SESSIONS_40 = frozenset({
+SESSIONS_47 = frozenset({
     "id", "engine", "program", "socket", "parent", "role", "model",
     "requested_model", "requested_ladder", "requested_rung",
     "generation", "pid", "pid_start", "boot_id", "spool", "read_offset",
@@ -33,6 +33,7 @@ SESSIONS_40 = frozenset({
     "started_at", "started_by_job", "close_requested_at", "close_requested_by",
     "engine_session_id", "program_kind", "transcript_path", "run_dir", "run_scope",
     "drained_generation", "close_on_done", "label", "excluded_families", "prompt_source",
+    "row", "context_target", "login", "login_dir", "login_scope", "pool", "pool_read",
 })
 
 MESSAGES_31 = frozenset({
@@ -474,7 +475,7 @@ def test_session_shows_first_match_projects_40_core_fields_incl_requested_and_st
         res = room.session("s-full-claude")
         assert res["ok"] is True
         data = res["data"]
-        assert SESSIONS_40 <= set(data.keys())
+        assert SESSIONS_47 <= set(data.keys())
         assert "binding_sha256" not in data
         assert data["requested_model"] == "claude-opus-4-6"
         assert data["requested_ladder"] == "frontier"
@@ -625,7 +626,7 @@ def test_session_projection_and_shows_without_owes_work(tmp_path: Path, monkeypa
         # Label lookup projects 40 cols without binding_sha256.
         lbl = room.session_by_label("lbl-busy")
         assert lbl["ok"] is True
-        assert set(lbl["data"].keys()) == SESSIONS_40
+        assert set(lbl["data"].keys()) == SESSIONS_47
         assert "binding_sha256" not in lbl["data"]
         assert lbl["data"]["requested_model"] == "opus"
         assert lbl["data"]["started_by_job"] == "job:oc-engine-daily"
@@ -639,7 +640,7 @@ def test_session_projection_and_shows_without_owes_work(tmp_path: Path, monkeypa
         by_id = {item["id"]: item for item in res["items"]}
 
         for item in by_id.values():
-            assert SESSIONS_40 <= set(item.keys())
+            assert SESSIONS_47 <= set(item.keys())
             assert "binding_sha256" not in item
 
         assert by_id["c-busy"]["shows"] == "running"
@@ -991,7 +992,7 @@ def test_session_by_prefix_unique_and_ambiguous():
 
         one = room.session_by_prefix("uniq-")
         assert one["ok"] is True
-        assert set(one["data"].keys()) == SESSIONS_40
+        assert set(one["data"].keys()) == SESSIONS_47
         assert "binding_sha256" not in one["data"]
         assert one["data"]["id"] == "uniq-alpha-1"
         assert one["data"]["engine"] == "antigravity"
@@ -1035,7 +1036,7 @@ def test_session_by_label_and_sessions_born_and_by_engine_session_id():
         # session_by_label: open only.
         lbl = room.session_by_label("my-label")
         assert lbl["ok"] is True and lbl["data"]["id"] == "s-l1"
-        assert set(lbl["data"].keys()) == SESSIONS_40 and "binding_sha256" not in lbl["data"]
+        assert set(lbl["data"].keys()) == SESSIONS_47 and "binding_sha256" not in lbl["data"]
         assert room.session_by_label("closed-label")["code"] == "not_found"
         assert room.session_by_label("   ")["code"] == "invalid_argument"
 

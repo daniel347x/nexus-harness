@@ -19,9 +19,21 @@ VALID_EXTENSION_INTERFACES: frozenset[str] = frozenset({
     "X13",
     "X14",
     "X15",
+    "X16",
+    "X17",
+    "X18",
+    "X19",
+    "X20",
+    "X21",
 })
 
-VALID_FILLER_STORE_MODULES: frozenset[str] = frozenset({"alloc", "desk"})
+VALID_FILLER_STORE_MODULES: frozenset[str] = frozenset({
+    "alloc",
+    "desk",
+    "purge",
+    "supervision",
+    "operations",
+})
 
 
 class StateRefused(Exception):
@@ -90,12 +102,40 @@ class BoundFillerContext:
             why=why,
         )
 
+    def send_ring(
+        self,
+        tx: Any,
+        *,
+        sender: str | None,
+        key: str,
+        to: str,
+        wake: str,
+        body: str,
+        supersedes: int | None = None,
+        now: float | None = None,
+    ) -> tuple[dict[str, Any], bool]:
+        """Insert a key-family-bound supervision ring (`kind='ring'`, `delivery='steer'`) to a reporting seat."""
+        from .messages import _send_ring_bound
+
+        return _send_ring_bound(
+            tx,
+            piece=self._piece,
+            key_prefixes=self._key_prefixes,
+            sender=sender,
+            key=key,
+            to=to,
+            wake=wake,
+            body=body,
+            supersedes=supersedes,
+            now=now,
+        )
+
 
 # @beacon[
 #   id=engine.state@CoreExtensions,
 #   slice_labels=opc-data-map,opc-program-core,opc-seat-lifecycle,
 #   kind=ast,
-#   comment=Immutable single-registry container built solely by engine.identity.load_extension_fillers() holding validated X1-X10 and X12-X15 bound hooks (X11 is core; no X16/X17), per-(piece, iface) store_modules in {alloc, desk}, and BoundFillerContext instances.,
+#   comment=Immutable single-registry container built solely by engine.identity.load_extension_fillers() holding validated X1-X10 and X12-X21 bound hooks (X11 is core), per-(piece, iface) store_modules in {alloc, desk, purge, supervision, operations}, and BoundFillerContext instances (return_waiting and CH-S send_ring).,
 # ]
 class CoreExtensions:
     """Immutable bound extension-filler registry constructed solely by load_extension_fillers()."""
@@ -181,17 +221,95 @@ def require_executable_filler(
     return hook
 
 
+def _write_modules_for(
+    interfaces: Iterable[str],
+    *,
+    exts: CoreExtensions | None = None,
+) -> str | tuple[str, ...]:
+    """Resolve Store.write module or static canonical tuple required by bound fillers across interfaces."""
+    from .. import store as engine_store
+    from ..identity import load_extension_fillers
+
+    ifaces = tuple(interfaces)
+    loaded = load_extension_fillers() if exts is None else exts
+    mods: set[str] = set()
+    for iface in ifaces:
+        for piece, _hook in loaded.hooks_for(iface):
+            mods.update(loaded.store_modules_for(piece, iface))
+    if not mods:
+        return "state"
+    comp = tuple(sorted(mods | {"state"}))
+    if comp not in engine_store.ALLOWED_MODULE_COMPOSITIONS:
+        raise StateRefused(
+            "invalid_store_composition",
+            f"bound fillers for {ifaces!r} require unadmitted Store.write composition {comp!r}",
+            details={"interfaces": list(ifaces), "composition": list(comp)},
+        )
+    return comp
+
+
+def check_tx_modules(
+    tx: Any,
+    exts: CoreExtensions,
+    interfaces: Iterable[str],
+) -> None:
+    """Verify tx.modules covers every bound filler's store_modules across interfaces, else missing_store_module."""
+    missing: set[str] = set()
+    tx_mods = getattr(tx, "modules", frozenset())
+    for iface in interfaces:
+        for piece, _hook in exts.hooks_for(iface):
+            req = exts.store_modules_for(piece, iface)
+            if not (req <= tx_mods):
+                missing.update(req - tx_mods)
+    if missing:
+        needed = sorted(missing)
+        raise StateRefused(
+            "missing_store_module",
+            f"transaction modules {sorted(tx_mods)!r} missing required filler store modules {needed!r}",
+            details={"missing_modules": needed, "tx_modules": sorted(tx_mods)},
+        )
+
+
 # @beacon[
 #   id=engine.state@seal_write_modules,
 #   slice_labels=opc-data-map,opc-program-core,opc-seat-lifecycle,
 #   kind=ast,
-#   comment=Single-registry selector for Store.write(...) on programs.seal and quick-lead done-stop: returns ('alloc', 'state') iff F3's X7 filler is bound with 'alloc' in store_modules, else 'state'.,
+#   comment=Single-registry multi-module selector for Store.write(...) across bound X6/X7 fillers (CH-W): returns 'state' or canonical sorted tuple in ALLOWED_MODULE_COMPOSITIONS; paired with stop/start/seat/close/resume/reopen_write_modules and check_tx_modules.,
 # ]
-def seal_write_modules() -> str | tuple[str, str]:
-    """Return ('alloc', 'state') iff F3's X7 filler is bound with 'alloc' in store_modules, else 'state'."""
-    from ..identity import load_extension_fillers
+def seal_write_modules() -> str | tuple[str, ...]:
+    """Return 'state' or the canonical sorted Store.write tuple needed by bound X6/X7 fillers."""
+    return _write_modules_for(("X6", "X7"))
 
-    exts = load_extension_fillers()
-    if exts.get_hook("F3", "X7") is not None and "alloc" in exts.store_modules_for("F3", "X7"):
-        return ("alloc", "state")
-    return "state"
+
+def stop_write_modules(*, kind: str, close: bool = False) -> str | tuple[str, ...]:
+    """Return 'state' or the canonical sorted Store.write tuple needed by bound X5 (+ X6/X7) fillers."""
+    if kind == "done":
+        return _write_modules_for(("X5", "X6", "X7"))
+    if close:
+        return _write_modules_for(("X5", "X6"))
+    return _write_modules_for(("X5",))
+
+
+def start_write_modules() -> str | tuple[str, ...]:
+    """Return 'state' or the canonical sorted Store.write tuple needed by bound X1/X12/X6 fillers."""
+    return _write_modules_for(("X1", "X12", "X6"))
+
+
+def seat_write_modules() -> str | tuple[str, ...]:
+    """Return 'state' or the canonical sorted Store.write tuple needed by bound X2/X12/X6 fillers."""
+    return _write_modules_for(("X2", "X12", "X6"))
+
+
+def close_write_modules() -> str | tuple[str, ...]:
+    """Return 'state' or the canonical sorted Store.write tuple needed by bound X6 fillers."""
+    return _write_modules_for(("X6",))
+
+
+def resume_write_modules() -> str | tuple[str, ...]:
+    """Return 'state' or the canonical sorted Store.write tuple needed by bound X1/X20 fillers."""
+    return _write_modules_for(("X1", "X20"))
+
+
+def reopen_write_modules() -> str | tuple[str, ...]:
+    """Return 'state' or the canonical sorted Store.write tuple needed by bound X12 fillers."""
+    return _write_modules_for(("X12",))

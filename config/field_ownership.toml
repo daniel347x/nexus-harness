@@ -71,11 +71,11 @@ acts = ["own_failure", "scheduled_start", "close"]
 # and locked packet-d33 rev 33 §12.3:85, §2.1, §3.1, §5.1, §8
 # (SHA256SUMS c406a21fee486fc943102933a928ca8926f40386d5a6caadfc31e3370ff809e6).
 #
-# 95 static plane = "managed" core fact rows (21 programs + 41 sessions +
-# 31 messages + 2 cutover). Structural key cutover.id carries no domain fact
-# and is intentionally excluded. Zero records table (§4 lines 3, 13, 21 held
-# OPEN for Dan [ap:4O92RO]). Read by ZERO runtime code; verified strictly at
-# test time against SQLite PRAGMA table_info.
+# 102 static plane = "managed" fact rows (21 programs + 48 sessions [41 core +
+# 7 locked F1/F3 cols from STATE_SCHEMA step 2] + 31 messages + 2 cutover).
+# Structural key cutover.id carries no domain fact and is intentionally
+# excluded. Zero records table (Dan [ap:ERM79I]). Read by ZERO runtime code;
+# verified strictly at test time against SQLite PRAGMA table_info.
 # ------------------------------------------------------------------------------
 
 # --- programs (21 rows) ---
@@ -940,3 +940,68 @@ table = "cutover"
 column = "recorded_at"
 owner_script = "C7 cutover act"
 moment = "once at C7 cutover alongside boot_id"
+
+# --- sessions F1/F3 additive locked columns (7 rows, STATE_SCHEMA step 2, CH-F1-1 / [ap:8F4HCI]) ---
+
+[[fields]]
+block = "engine.state.sessions"
+field = "row"
+plane = "managed"
+table = "sessions"
+column = "row"
+owner_script = "F1 X1(phase='record')"
+moment = "at Claude session start or resume inside sessions.start or next_generation state transaction (nullable, zero SQL default)"
+
+[[fields]]
+block = "engine.state.sessions"
+field = "context_target"
+plane = "managed"
+table = "sessions"
+column = "context_target"
+owner_script = "F1 X1(phase='record')"
+moment = "once at session birth inside sessions.start state transaction from launch --target / context_target (nullable REAL CHECK > 0 AND <= 1, zero SQL default, CH-F1-1)"
+
+[[fields]]
+block = "engine.state.sessions"
+field = "login"
+plane = "managed"
+table = "sessions"
+column = "login"
+owner_script = "F1 X1(phase='record')"
+moment = "at Claude session start or resume inside sessions.start or next_generation state transaction from preflight Room.login_selection (nullable, zero SQL default)"
+
+[[fields]]
+block = "engine.state.sessions"
+field = "login_dir"
+plane = "managed"
+table = "sessions"
+column = "login_dir"
+owner_script = "F1 X1(phase='record')"
+moment = "at Claude session start or resume inside sessions.start or next_generation state transaction alongside login (nullable, zero SQL default)"
+
+[[fields]]
+block = "engine.state.sessions"
+field = "login_scope"
+plane = "managed"
+table = "sessions"
+column = "login_scope"
+owner_script = "F1 X1(phase='record')"
+moment = "at Claude session start or resume inside sessions.start or next_generation state transaction alongside login (nullable, zero SQL default)"
+
+[[fields]]
+block = "engine.state.sessions"
+field = "pool"
+plane = "managed"
+table = "sessions"
+column = "pool"
+owner_script = "F3 X1(phase='record')"
+moment = "at session start or resume inside sessions.start or next_generation state transaction from allocator pool selection (nullable, zero SQL default)"
+
+[[fields]]
+block = "engine.state.sessions"
+field = "pool_read"
+plane = "managed"
+table = "sessions"
+column = "pool_read"
+owner_script = "F3 X1(phase='record')"
+moment = "at session start or resume inside sessions.start or next_generation state transaction recording pool-read evidence alongside pool (nullable, zero SQL default)"

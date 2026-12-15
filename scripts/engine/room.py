@@ -8,13 +8,18 @@ from __future__ import annotations
 
 import base64
 from collections import defaultdict
+from collections.abc import Iterable
+import ctypes
 from datetime import datetime, timezone
 from functools import wraps
 import json
 import math
+import os
 from pathlib import Path
 import re
+import selectors
 import sqlite3
+import struct
 import time
 from typing import Any, Mapping, Sequence
 
@@ -47,7 +52,133 @@ _INTERNAL_ERROR_CODES = frozenset({
     "blob_missing",
     "blob_corrupt",
     "question_sha_mismatch",
+    "corrupt_answer_chain",
 })
+_CANON_UUID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
+_ACTIVE_ARCHIVE_PHASES: tuple[str, ...] = ("in_progress", "not known")
+_ARCHIVE_OP_COLS = (
+    "id, program, kind, source_handle, target_handle, phase, actor, "
+    "owner_pid, owner_start, owner_boot, prepared_at, observed_at, "
+    "export_path, export_sha256, confirmation_json"
+)
+_ANSWER_CHAIN_MAX_HOPS = 100
+
+_IN_CLOEXEC = 0x00080000
+_IN_NONBLOCK = 0x00000800
+_IN_ATTRIB = 0x00000004
+_IN_CLOSE_WRITE = 0x00000008
+_IN_DELETE_SELF = 0x00000400
+_IN_MOVE_SELF = 0x00000800
+_IN_Q_OVERFLOW = 0x00004000
+_IN_IGNORED = 0x00008000
+_INOTIFY_EVENT_HDR = struct.Struct("iIII")
+_LIBC_INOTIFY: Any = None
+
+
+class RoomWatchError(StoreError):
+    """Raised loudly when Room.open_state_watch() cannot initialize or its store directory disappears/moves."""
+
+
+def _libc_inotify() -> Any:
+    global _LIBC_INOTIFY
+    if _LIBC_INOTIFY is None:
+        lib = ctypes.CDLL("libc.so.6", use_errno=True)
+        lib.inotify_init1.argtypes = [ctypes.c_int]
+        lib.inotify_init1.restype = ctypes.c_int
+        lib.inotify_add_watch.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_uint32]
+        lib.inotify_add_watch.restype = ctypes.c_int
+        _LIBC_INOTIFY = lib
+    return _LIBC_INOTIFY
+
+
+class _StateWatch:
+    """Kernel directory-scoped inotify handle for Room.open_state_watch() (simplified CH-F3-1; zero poll/R36C-1)."""
+
+    def __init__(self, fd: int, wd: int, store_dir: Path, *, wake_name: str, db_names: frozenset[str]) -> None:
+        self._fd = fd
+        self._wd = wd
+        self._store_dir = store_dir
+        self._wake_name = wake_name
+        self._db_names = db_names
+
+    def __enter__(self) -> "_StateWatch":
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        self.close()
+
+    def fileno(self) -> int:
+        if self._fd < 0:
+            raise RoomWatchError("state watch is closed")
+        return self._fd
+
+    def close(self) -> None:
+        if self._fd >= 0:
+            fd = self._fd
+            self._fd = -1
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+    def drain(self) -> bool:
+        """Drain queued inotify events non-blockingly; returns True iff a relevant wake occurred."""
+        if self._fd < 0:
+            raise RoomWatchError("state watch is closed")
+        woke = False
+        while True:
+            try:
+                buf = os.read(self._fd, 4096)
+            except BlockingIOError:
+                break
+            except OSError as err:
+                self.close()
+                raise RoomWatchError(f"inotify read failed on {self._store_dir}: {err}") from err
+            if not buf:
+                break
+            offset = 0
+            total = len(buf)
+            while offset + _INOTIFY_EVENT_HDR.size <= total:
+                _wd, mask, _cookie, name_len = _INOTIFY_EVENT_HDR.unpack_from(buf, offset)
+                offset += _INOTIFY_EVENT_HDR.size
+                raw_name = buf[offset : offset + name_len]
+                offset += name_len
+                if mask & (_IN_DELETE_SELF | _IN_MOVE_SELF | _IN_IGNORED):
+                    self.close()
+                    raise RoomWatchError(
+                        f"store directory {self._store_dir} was deleted, moved, or unwatched (mask=0x{mask:x})"
+                    )
+                if mask & _IN_Q_OVERFLOW:
+                    woke = True
+                    continue
+                name = os.fsdecode(raw_name.split(b"\x00", 1)[0]) if raw_name else ""
+                if name == self._wake_name and (mask & _IN_ATTRIB):
+                    woke = True
+                elif name in self._db_names and (mask & _IN_CLOSE_WRITE):
+                    woke = True
+        return woke
+
+    def wait(self, timeout: float | None = None) -> bool:
+        """Block via kernel selectors until a relevant state wake arrives (or optional timeout expires)."""
+        if self._fd < 0:
+            raise RoomWatchError("state watch is closed")
+        deadline = None if timeout is None else (time.monotonic() + float(timeout))
+        if self.drain():
+            return True
+        with selectors.DefaultSelector() as sel:
+            sel.register(self._fd, selectors.EVENT_READ)
+            while True:
+                if deadline is None:
+                    remaining = None
+                else:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        return False
+                events = sel.select(timeout=remaining)
+                if not events:
+                    return False
+                if self.drain():
+                    return True
 
 _ENGINES: tuple[str, ...] = ("claude", "opencode", "antigravity")
 _PROGRAM_LIFECYCLES: tuple[str, ...] = ("open", "sealed")
@@ -289,7 +420,7 @@ def _is_paused(paused_until: Any, now: float) -> bool:
 
 
 def _project_session_core(row: sqlite3.Row) -> dict[str, Any]:
-    """Project all 40 non-secret core columns of `sessions` (never `binding_sha256`)."""
+    """Project all 47 non-secret columns of `sessions` (40 core + 7 locked F1/F3; never `binding_sha256`)."""
     return {
         "id": row["id"],
         "engine": row["engine"],
@@ -331,6 +462,13 @@ def _project_session_core(row: sqlite3.Row) -> dict[str, Any]:
         "label": row["label"],
         "excluded_families": _decode_excluded_families(row["excluded_families"]),
         "prompt_source": row["prompt_source"],
+        "row": row["row"],
+        "context_target": row["context_target"],
+        "login": row["login"],
+        "login_dir": row["login_dir"],
+        "login_scope": row["login_scope"],
+        "pool": row["pool"],
+        "pool_read": row["pool_read"],
     }
 
 
@@ -778,7 +916,7 @@ def _project_report(row: sqlite3.Row) -> dict[str, Any]:
 #   id=engine-room@Room,
 #   slice_labels=opc-room-api,opc-data-map,opc-engine,
 #   kind=ast,
-#   comment=Strictly read-only query authority over core state tables (programs, sessions, messages, cutover), off-tx live display reads, and cleaned retained subsystems (alloc, desk rulings, marks, boom, relay, fork reports, prog cards/records/reports). Checks Store.check_reader_floors on every call (unlisted-schema StoreError propagates; StaleBuildError returns unknown_coverage), enforces index-bounded queries with zero table scans over sessions or messages, refuses unknown_coverage on absent tables with zero table-existence probes, reads no restore marker, and never writes or synthesizes defaults.,
+#   comment=Strictly read-only query authority over core state tables (47 non-secret sessions cols, programs, messages, cutover), core-hook readers (open_state_watch, active_archive_operations[_by_handles], program_archive, active_answer_for/answers_for, recovery_work, halt_recovery_session), off-tx live display reads, and cleaned retained subsystems. Checks Store.check_reader_floors on every call (unlisted-schema StoreError propagates; StaleBuildError returns unknown_coverage), enforces index-bounded queries with zero table scans, refuses unknown_coverage on absent tables with zero _has_table/sqlite_master probes, and never writes or synthesizes defaults.,
 # ]
 class Room:
     """One strictly read-only query path over engine.sqlite3 (I-4)."""
@@ -1227,11 +1365,11 @@ class Room:
     #   id=engine-room@Room.session,
     #   slice_labels=opc-room-api,opc-data-map,opc-seat-lifecycle,
     #   kind=ast,
-    #   comment=Read one session strictly by PK sessions(id): projects all 40 non-secret columns (excluding binding_sha256), three-value OS process verdict, owes_work via engine.state.sessions.owes_work, passing, waiting_rings, oldest_refused, live turn/idle_since/tokens (tx is None and live only), and first-match shows with overlays; absent row refuses not_found before calling owes_work.,
+    #   comment=Read one session strictly by PK sessions(id): projects all 47 non-secret columns (40 core + 7 locked F1/F3 cols, excluding binding_sha256), three-value OS process verdict, owes_work via engine.state.sessions.owes_work, passing, waiting_rings, oldest_refused, live turn/idle_since/tokens (tx is None and live only), and first-match shows with overlays; absent row refuses not_found before calling owes_work.,
     # ]
     @_query
     def session(self, session_id: str, *, tx: Any = None, live: bool = True) -> dict[str, Any]:
-        """One session strictly by PK sessions(id) with 40 core columns, owes_work, live display, and §3.3 shows."""
+        """One session strictly by PK sessions(id) with 47 non-secret columns, owes_work, live display, and §3.3 shows."""
         sid = _non_empty_str(session_id, "session_id")
         live_enabled = bool(live and tx is None)
 
@@ -1617,6 +1755,347 @@ class Room:
             return run(tx, tx)
         with self.store.read_snapshot() as snap:
             return run(snap, _SnapshotTx(snap))
+
+    # ------------------------------------------------------------------ 2c-hooks core-hook Room readers & state watch
+
+    # @beacon[
+    #   id=engine-room@Room.open_state_watch,
+    #   slice_labels=opc-room-api,opc-data-map,
+    #   kind=ast,
+    #   comment=Arm-before-read kernel directory inotify watch (simplified CH-F3-1; zero poll, zero R36C-1): refuses in-memory stores with RoomWatchError, ensures 0-byte state.wake, watches store_dir for state.wake IN_ATTRIB and db/wal IN_CLOSE_WRITE (catching SIGKILL after WAL commit), raises RoomWatchError on dir delete/move/unwatch, and holds zero SQLite transaction or lock.,
+    # ]
+    def open_state_watch(self) -> _StateWatch:
+        """Open a kernel directory-scoped inotify watch for file-backed store state commits."""
+        if self.store.path is None:
+            raise RoomWatchError("open_state_watch requires a file-backed store (in-memory stores are unsupported)")
+        store_dir = self.store.path.parent
+        wake_path = store_dir / "state.wake"
+        try:
+            init_fd = os.open(wake_path, os.O_CREAT | os.O_RDONLY | os.O_CLOEXEC, 0o644)
+            os.close(init_fd)
+        except OSError as err:
+            raise RoomWatchError(f"cannot ensure {wake_path}: {err}") from err
+
+        lib = _libc_inotify()
+        in_fd = int(lib.inotify_init1(_IN_CLOEXEC | _IN_NONBLOCK))
+        if in_fd < 0:
+            err_no = ctypes.get_errno()
+            raise RoomWatchError(f"inotify_init1 failed: {os.strerror(err_no)}")
+        mask = _IN_ATTRIB | _IN_CLOSE_WRITE | _IN_DELETE_SELF | _IN_MOVE_SELF
+        wd = int(lib.inotify_add_watch(in_fd, os.fsencode(store_dir), mask))
+        if wd < 0:
+            err_no = ctypes.get_errno()
+            try:
+                os.close(in_fd)
+            except OSError:
+                pass
+            raise RoomWatchError(f"inotify_add_watch({store_dir}) failed: {os.strerror(err_no)}")
+        db_name = self.store.path.name
+        return _StateWatch(
+            in_fd,
+            wd,
+            store_dir,
+            wake_name="state.wake",
+            db_names=frozenset({db_name, f"{db_name}-wal"}),
+        )
+
+    # @beacon[
+    #   id=engine-room@Room.active_archive_operations,
+    #   slice_labels=opc-room-api,opc-data-map,
+    #   kind=ast,
+    #   comment=B3 index-bounded active archive_operations reader (CH-A; limit 1..200, optional program [ap:CORE], phase, after_id): runs bounded per-phase index probes over archive_operations_active_phase / archive_operations_active_program with O(limit) visited work and no table-existence probe (absent table returns unknown_coverage).,
+    # ]
+    @_query
+    def active_archive_operations(
+        self,
+        *,
+        limit: int = 50,
+        program: str | None = None,
+        phase: str | None = None,
+        after_id: int = 0,
+        tx: Any = None,
+    ) -> dict[str, Any]:
+        """Bounded read of active ('in_progress', 'not known') rows in operations.archive_operations."""
+        lim = _limit(limit)
+        if lim > 200:
+            raise ValueError("limit must be between 1 and 200")
+        if isinstance(after_id, bool) or not isinstance(after_id, int) or after_id < 0:
+            raise ValueError("after_id must be a non-negative integer")
+        prog_id = _ap_handle(program) if program is not None else None
+        if phase is not None:
+            if not isinstance(phase, str) or phase not in _ACTIVE_ARCHIVE_PHASES:
+                raise ValueError(f"phase must be one of {_ACTIVE_ARCHIVE_PHASES}, got {phase!r}")
+            phases: tuple[str, ...] = (phase,)
+        else:
+            phases = _ACTIVE_ARCHIVE_PHASES
+
+        fetch_lim = lim + 1
+
+        def run(reader: Any) -> dict[str, Any]:
+            by_id: dict[int, dict[str, Any]] = {}
+            for ph in phases:
+                if prog_id is not None:
+                    rows = self._sql_read(
+                        f"SELECT {_ARCHIVE_OP_COLS} FROM archive_operations "
+                        "WHERE program = ? AND program IS NOT NULL "
+                        "AND phase = ? AND phase IN ('in_progress', 'not known') "
+                        "AND id > ? ORDER BY id ASC LIMIT ?",
+                        (prog_id, ph, after_id, fetch_lim),
+                        tx=reader,
+                    )
+                else:
+                    rows = self._sql_read(
+                        f"SELECT {_ARCHIVE_OP_COLS} FROM archive_operations "
+                        "WHERE phase = ? AND phase IN ('in_progress', 'not known') "
+                        "AND id > ? ORDER BY id ASC LIMIT ?",
+                        (ph, after_id, fetch_lim),
+                        tx=reader,
+                    )
+                for r in rows:
+                    by_id[int(r["id"])] = dict(r)
+            ordered = [by_id[mid] for mid in sorted(by_id)]
+            more = len(ordered) > lim
+            items = ordered[:lim]
+            next_cursor = _cursor("active_archive_operations", items[-1]["id"]) if (more and items) else None
+            return self._answer(items=items, more=more, cursor=next_cursor)
+
+        if tx is not None:
+            return run(tx)
+        with self.store.read_snapshot() as snap:
+            return run(snap)
+
+    # @beacon[
+    #   id=engine-room@Room.active_archive_operations_by_handles,
+    #   slice_labels=opc-room-api,opc-data-map,
+    #   kind=ast,
+    #   comment=Sole CH-A handle-set overlap reader over operations.archive_operations: validates every handle as a canonical lowercase 36-char full UUID (invalid_argument otherwise), queries archive_operations_active_source and archive_operations_active_target deduplicated by id ASC, with no table-existence probe (absent table returns unknown_coverage).,
+    # ]
+    @_query
+    def active_archive_operations_by_handles(
+        self,
+        handles: Iterable[str],
+        *,
+        tx: Any = None,
+    ) -> dict[str, Any]:
+        """Bounded overlap lookup of active archive_operations matching canonical lowercase 36-char UUIDs."""
+        if isinstance(handles, (str, bytes)) or not isinstance(handles, Iterable):
+            raise ValueError("handles must be a non-empty collection of canonical lowercase 36-char UUIDs")
+        valid: set[str] = set()
+        for item in handles:
+            if not isinstance(item, str) or not _CANON_UUID_RE.match(item):
+                raise ValueError(f"handle must be a canonical lowercase 36-char UUID, got {item!r}")
+            valid.add(item)
+        if not valid:
+            raise ValueError("handles must be non-empty")
+        unique_handles = sorted(valid)
+
+        def run(reader: Any) -> dict[str, Any]:
+            by_id: dict[int, dict[str, Any]] = {}
+            for start in range(0, len(unique_handles), 500):
+                chunk = unique_handles[start : start + 500]
+                placeholders = ",".join("?" for _ in chunk)
+                for r in self._sql_read(
+                    f"SELECT {_ARCHIVE_OP_COLS} FROM archive_operations "
+                    f"WHERE phase IN ('in_progress', 'not known') AND source_handle IN ({placeholders})",
+                    tuple(chunk),
+                    tx=reader,
+                ):
+                    by_id[int(r["id"])] = dict(r)
+                for r in self._sql_read(
+                    f"SELECT {_ARCHIVE_OP_COLS} FROM archive_operations "
+                    "WHERE target_handle IS NOT NULL AND phase IN ('in_progress', 'not known') "
+                    f"AND target_handle IN ({placeholders})",
+                    tuple(chunk),
+                    tx=reader,
+                ):
+                    by_id[int(r["id"])] = dict(r)
+            items = [by_id[mid] for mid in sorted(by_id)]
+            return self._answer(items=items)
+
+        if tx is not None:
+            return run(tx)
+        with self.store.read_snapshot() as snap:
+            return run(snap)
+
+    # @beacon[
+    #   id=engine-room@Room.program_archive,
+    #   slice_labels=opc-room-api,opc-data-map,
+    #   kind=ast,
+    #   comment=Single PK lookup on operations.program_archives(program) for CH-P X17: validates [ap:CORE], returns data or not_found, and fails closed unknown_coverage when program_archives table is absent (no table-existence probe).,
+    # ]
+    @_query
+    def program_archive(self, program: str, *, tx: Any = None) -> dict[str, Any]:
+        """Single PK lookup of one program's archive receipt in operations.program_archives."""
+        prog_id = _ap_handle(program)
+        rows = self._sql_read(
+            "SELECT program, archive_path, archive_sha256, observed_by, observed_at, basis "
+            "FROM program_archives WHERE program = ?",
+            (prog_id,),
+            tx=tx,
+        )
+        if not rows:
+            return self._answer(error=("not_found", f"no archive record for program {prog_id}"))
+        return self._answer(data=dict(rows[0]))
+
+    def _walk_answer_chain(
+        self,
+        reader: Any,
+        root_id: int,
+    ) -> tuple[list[dict[str, Any]] | None, tuple[str, str] | None]:
+        """Follow answer:<root_id> via idx_messages_key and idx_messages_supersedes with hard 100-hop cap."""
+        initial = self._sql_read(
+            "SELECT * FROM messages WHERE key = ?",
+            (f"answer:{root_id}",),
+            tx=reader,
+        )
+        if not initial:
+            return [], None
+        first_row = initial[0]
+        if first_row["kind"] != "answer" or first_row["reply_to"] != root_id:
+            return None, ("corrupt_answer_chain", f"initial key answer:{root_id} does not belong to ask M-{root_id}")
+
+        chain: list[dict[str, Any]] = [_project_message(first_row)]
+        current_id = int(first_row["id"])
+        seen_ids: set[int] = {current_id}
+        hops = 0
+
+        while True:
+            next_rows = self._sql_read(
+                "SELECT * FROM messages WHERE supersedes = ?",
+                (current_id,),
+                tx=reader,
+            )
+            if not next_rows:
+                break
+            if len(next_rows) > 1:
+                return None, (
+                    "corrupt_answer_chain",
+                    f"branching answer chain at M-{current_id} for ask M-{root_id}",
+                )
+            nxt = next_rows[0]
+            nxt_id = int(nxt["id"])
+            if nxt_id in seen_ids or nxt["kind"] != "answer" or nxt["reply_to"] != root_id:
+                return None, (
+                    "corrupt_answer_chain",
+                    f"corrupt answer link from M-{current_id} to M-{nxt_id} for ask M-{root_id}",
+                )
+            hops += 1
+            if hops > _ANSWER_CHAIN_MAX_HOPS:
+                return None, (
+                    "corrupt_answer_chain",
+                    f"answer chain for ask M-{root_id} exceeds {_ANSWER_CHAIN_MAX_HOPS} hops",
+                )
+            seen_ids.add(nxt_id)
+            chain.append(_project_message(nxt))
+            current_id = nxt_id
+        return chain, None
+
+    # @beacon[
+    #   id=engine-room@Room.active_answer_for,
+    #   slice_labels=opc-room-api,opc-data-map,
+    #   kind=ast,
+    #   comment=Walks answer:<root_id> via idx_messages_key and idx_messages_supersedes (100-hop hard cap; corrupt_answer_chain on branch/cycle/overflow) returning the latest active answer or not_found; paired with Room.answers_for.,
+    # ]
+    @_query
+    def active_answer_for(self, root_id: int | str, *, tx: Any = None) -> dict[str, Any]:
+        """Return the latest active answer in the revision chain for ask `root_id`, or not_found."""
+        rid = _parse_message_id(root_id)
+
+        def run(reader: Any) -> dict[str, Any]:
+            chain, err = self._walk_answer_chain(reader, rid)
+            if err is not None:
+                return self._answer(error=err)
+            assert chain is not None
+            if not chain:
+                return self._answer(error=("not_found", f"no answer for ask M-{rid}"))
+            return self._answer(data=chain[-1])
+
+        if tx is not None:
+            return run(tx)
+        with self.store.read_snapshot() as snap:
+            return run(snap)
+
+    @_query
+    def answers_for(
+        self,
+        root_id: int | str,
+        *,
+        limit: int = 100,
+        cursor: str | None = None,
+        tx: Any = None,
+    ) -> dict[str, Any]:
+        """Return the ordered answer revision chain for ask `root_id` (100-hop hard cap, paged)."""
+        rid = _parse_message_id(root_id)
+        lim = _limit(limit)
+        if lim > _ANSWER_CHAIN_MAX_HOPS:
+            raise ValueError(f"limit must be between 1 and {_ANSWER_CHAIN_MAX_HOPS}")
+        start = self._id_cursor("answers_for", cursor)
+        if start is None:
+            start = 0
+        elif start < 0:
+            raise ValueError("invalid cursor for this question")
+
+        def run(reader: Any) -> dict[str, Any]:
+            chain, err = self._walk_answer_chain(reader, rid)
+            if err is not None:
+                return self._answer(error=err)
+            assert chain is not None
+            page = chain[start : start + lim]
+            more = (start + lim) < len(chain)
+            next_cursor = _cursor("answers_for", start + lim) if (more and page) else None
+            return self._answer(items=page, more=more, cursor=next_cursor)
+
+        if tx is not None:
+            return run(tx)
+        with self.store.read_snapshot() as snap:
+            return run(snap)
+
+    @_query
+    def recovery_work(self, session_id: str, *, tx: Any = None) -> dict[str, Any]:
+        """Owed or due recovery work for one existing session, delegated directly to engine.state.sessions.recovery_work."""
+        from .state.sessions import recovery_work as _sessions_recovery_work
+
+        sid = _non_empty_str(session_id, "session_id")
+        now_val = float(self.clock())
+
+        def run(reader: Any, work_reader: Any) -> dict[str, Any]:
+            rows = self._sql_read("SELECT id FROM sessions WHERE id = ?", (sid,), tx=reader)
+            if not rows:
+                return self._answer(error=("not_found", f"session not found: {sid}"))
+            res = _sessions_recovery_work(work_reader, sid, now=now_val)
+            return self._answer(data={"session": sid, **res})
+
+        if tx is not None:
+            return run(tx, tx)
+        with self.store.read_snapshot() as snap:
+            return run(snap, _SnapshotTx(snap))
+
+    # @beacon[
+    #   id=engine-room@Room.halt_recovery_session,
+    #   slice_labels=opc-room-api,opc-data-map,
+    #   kind=ast,
+    #   comment=Single PK lookup on operations.halt_recovery_sessions(incident_id, session_id) for X-13 X21: validates non-empty strings, returns data or not_found, and fails closed unknown_coverage when halt_recovery_sessions table is absent (no table-existence probe).,
+    # ]
+    @_query
+    def halt_recovery_session(
+        self,
+        incident_id: str,
+        session_id: str,
+        *,
+        tx: Any = None,
+    ) -> dict[str, Any]:
+        """Single PK lookup of one halt-recovery registration in operations.halt_recovery_sessions."""
+        iid = _non_empty_str(incident_id, "incident_id")
+        sid = _non_empty_str(session_id, "session_id")
+        rows = self._sql_read(
+            "SELECT incident_id, session_id, granted_by, granted_at "
+            "FROM halt_recovery_sessions WHERE incident_id = ? AND session_id = ?",
+            (iid, sid),
+            tx=tx,
+        )
+        if not rows:
+            return self._answer(error=("not_found", f"halt recovery session not found: {iid}/{sid}"))
+        return self._answer(data=dict(rows[0]))
 
     # @beacon[
     #   id=engine-room@Room.cutover,

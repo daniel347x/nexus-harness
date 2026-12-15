@@ -8,3 +8,6 @@ manager_only = ["manager"]
 
 [fork_exclusions]
 excluded_from_cap_fork_sources = ["conductor"]
+
+[seat_cutoff]
+cutoff_s = 3600

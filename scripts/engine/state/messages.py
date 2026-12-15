@@ -1,12 +1,16 @@
 """Core single-owner writers for the `messages` table (Destination 2, I-5, Design §5 & §7)."""
 from __future__ import annotations
 
+from collections.abc import Sequence
+from datetime import datetime, timezone
+import math
 import time
 from typing import Any, Mapping
 
-from .. import identity
+from .. import identity, store as engine_store
 from ..identity import IdentityRefused
 from . import CoreExtensions, FillerLoadError, StateRefused, require_executable_filler
+from .process import read_process
 
 STANDING_SEATS: frozenset[str] = frozenset({
     "role:primary",
@@ -91,6 +95,7 @@ def _insert_message_impl(
     door: str | None = None,
     now: float | None = None,
     exts: CoreExtensions | None = None,
+    _allow_null_sender: bool = False,
 ) -> tuple[dict[str, Any], bool]:
     if not isinstance(key, str) or not key.strip():
         raise StateRefused("invalid_argument", "message key must be a non-empty string")
@@ -109,7 +114,7 @@ def _insert_message_impl(
     if not isinstance(to, str) or not to.strip():
         raise StateRefused("invalid_argument", "target address 'to' must be a non-empty string")
     if sender is None:
-        if kind != "carry":
+        if kind != "carry" and not _allow_null_sender:
             raise StateRefused("invalid_argument", "sender may be None only for carry messages")
     elif not isinstance(sender, str) or not sender.strip():
         raise StateRefused("invalid_argument", f"invalid sender: {sender!r}")
@@ -302,7 +307,7 @@ def insert_message(
 #   id=engine.state.messages@send_message,
 #   slice_labels=opc-data-map,opc-program-core,opc-seat-lifecycle,
 #   kind=ast,
-#   comment=Core message-send entry point (delegated to by engine.msg.store.Mail.send): attests session caller or kernel-attested unit + listed act (or system sender), maps verb-boundary delivery default, enforces one-answer rule on root ask key, and delegates to insert_message.,
+#   comment=Core message-send entry point (delegated to by engine.msg.store.Mail.send): attests session caller or kernel-attested unit + listed act (or system sender), maps verb-boundary delivery default, enforces X18 answer-obligation gate (Rule 7 F6 when desk kept, Rule 5 core holder check when absent) plus answer:<root>:rev<n> revision chains via supersedes_answer_id, and delegates to insert_message.,
 # ]
 def send_message(
     tx: Any,
@@ -316,6 +321,7 @@ def send_message(
     record: str | None = None,
     reply_to: int | None = None,
     supersedes: int | None = None,
+    supersedes_answer_id: int | None = None,
     wake: str | None = None,
     door: str | None = None,
     act: str | None = None,
@@ -324,11 +330,25 @@ def send_message(
     system_sender: str | None = None,
     now: float | None = None,
 ) -> tuple[dict[str, Any], bool]:
-    """Attest caller, resolve verb-boundary delivery & one-answer rule, and insert into `messages`."""
+    """Attest caller, resolve verb-boundary delivery & X18 answer rule/chains, and insert into `messages`."""
     from . import sessions
 
     if not isinstance(kind, str) or kind not in VALID_MESSAGE_KINDS:
         raise StateRefused("invalid_argument", f"invalid message kind: {kind!r}")
+
+    if supersedes_answer_id is not None:
+        if kind != "answer":
+            raise StateRefused("invalid_argument", "supersedes_answer_id is valid only for kind='answer'")
+        if isinstance(supersedes_answer_id, bool) or not isinstance(supersedes_answer_id, int) or supersedes_answer_id < 1:
+            raise StateRefused(
+                "invalid_argument",
+                f"supersedes_answer_id must be a positive integer, got {supersedes_answer_id!r}",
+            )
+        if supersedes is not None and supersedes != supersedes_answer_id:
+            raise StateRefused(
+                "invalid_argument",
+                f"supersedes ({supersedes!r}) conflicts with supersedes_answer_id ({supersedes_answer_id!r})",
+            )
 
     if system_sender is not None:
         if system_sender not in _SYSTEM_SENDERS:
@@ -366,6 +386,7 @@ def send_message(
             raise StateRefused("invalid_argument", f"invalid delivery: {delivery!r}")
         eff_delivery = delivery
 
+    loaded_exts: CoreExtensions | None = None
     if kind == "answer":
         if reply_to is None or isinstance(reply_to, bool) or not isinstance(reply_to, int):
             raise StateRefused("invalid_argument", "answer messages require integer reply_to")
@@ -377,7 +398,71 @@ def send_message(
             )
         if not root["sender"]:
             raise StateRefused("invalid_argument", f"ask M-{root['id']} has no recorded sender")
-        eff_key = f"answer:{root['id']}"
+
+        desk_entry = engine_store.SCHEMA_CODE_VERSIONS.get("desk")
+        if desk_entry is not None and desk_entry[1] == "kept":
+            loaded_exts = _load_extensions_requiring("F6", "X18")
+            for _piece, hook in loaded_exts.hooks_for("X18"):
+                hook(
+                    tx,
+                    caller=actual_sender,
+                    root=root,
+                    reply_to_id=reply_to,
+                    supersedes_answer_id=supersedes_answer_id,
+                )
+        else:
+            if actual_sender != root["to"] and not sessions.holds(tx, actual_sender, root["to"]):
+                raise StateRefused(
+                    "not_answer_holder",
+                    f"caller {actual_sender!r} is not holder of ask target {root['to']!r}",
+                )
+            loaded_exts = identity.load_extension_fillers()
+            for _piece, hook in loaded_exts.hooks_for("X18"):
+                hook(
+                    tx,
+                    caller=actual_sender,
+                    root=root,
+                    reply_to_id=reply_to,
+                    supersedes_answer_id=supersedes_answer_id,
+                )
+
+        base_key = f"answer:{root['id']}"
+        if supersedes_answer_id is None:
+            eff_key = base_key
+            eff_supersedes: int | None = None
+            eff_body = body
+        else:
+            prior = tx.execute("SELECT * FROM messages WHERE id = ?", (supersedes_answer_id,)).fetchone()
+            if prior is None:
+                raise StateRefused("not_found", f"prior answer M-{supersedes_answer_id} not found")
+            if prior["kind"] != "answer" or prior["reply_to"] != root["id"]:
+                raise StateRefused(
+                    "invalid_argument",
+                    f"M-{supersedes_answer_id} is not an answer to ask M-{root['id']}",
+                )
+            if is_superseded(tx, prior["id"]):
+                raise StateRefused(
+                    "answer_already_superseded",
+                    f"answer M-{prior['id']} is already superseded",
+                )
+            prior_key = prior["key"]
+            if prior_key == base_key:
+                rev_n = 2
+            elif isinstance(prior_key, str) and prior_key.startswith(f"{base_key}:rev"):
+                suffix = prior_key[len(f"{base_key}:rev") :]
+                if not suffix.isdigit() or str(int(suffix)) != suffix or int(suffix) < 2:
+                    raise StateRefused("invalid_argument", f"malformed prior answer revision key: {prior_key!r}")
+                rev_n = int(suffix) + 1
+            else:
+                raise StateRefused("invalid_argument", f"malformed prior answer key: {prior_key!r}")
+            eff_key = f"{base_key}:rev{rev_n}"
+            eff_supersedes = int(prior["id"])
+            prefix_marker = f"Replaces M-{prior['id']}"
+            if isinstance(body, str) and not body.startswith(prefix_marker):
+                eff_body = f"{prefix_marker}\n\n{body}"
+            else:
+                eff_body = body
+
         eff_to = root["sender"]
         eff_reply_to: int | None = root["id"]
     else:
@@ -388,21 +473,24 @@ def send_message(
         eff_key = key
         eff_to = to
         eff_reply_to = reply_to
+        eff_supersedes = supersedes
+        eff_body = body
 
-    return insert_message(
+    return _insert_message_impl(
         tx,
         key=eff_key,
         kind=kind,
         sender=actual_sender,
         to=eff_to,
-        body=body,
+        body=eff_body,
         delivery=eff_delivery,
         record=record,
         reply_to=eff_reply_to,
-        supersedes=supersedes,
+        supersedes=eff_supersedes,
         wake=wake,
         door=effective_door,
         now=now,
+        exts=loaded_exts,
     )
 
 
@@ -604,6 +692,194 @@ def _return_waiting_bound(
         (why, key),
     )
     return cur.rowcount == 1
+
+
+def _send_ring_bound(
+    tx: Any,
+    *,
+    piece: str,
+    key_prefixes: tuple[str, ...],
+    sender: str | None,
+    key: str,
+    to: str,
+    wake: str,
+    body: str,
+    supersedes: int | None = None,
+    now: float | None = None,
+) -> tuple[dict[str, Any], bool]:
+    """Internal CH-S ring writer exposed ONLY through BoundFillerContext.send_ring."""
+    if not isinstance(key, str) or not any(key.startswith(prefix) for prefix in key_prefixes):
+        raise StateRefused(
+            "key_family_not_owned",
+            f"piece {piece} does not own message key {key!r}",
+        )
+    if to not in ("role:inbox", "role:primary"):
+        raise StateRefused(
+            "invalid_argument",
+            f"BoundFillerContext.send_ring target must be 'role:inbox' or 'role:primary', got {to!r}",
+        )
+    if sender is None:
+        pass
+    elif isinstance(sender, str) and sender in _SYSTEM_SENDERS:
+        pass
+    elif isinstance(sender, str) and sender.startswith("job:"):
+        try:
+            actors = identity.load_non_session_actors()
+        except IdentityRefused as err:
+            raise StateRefused("invalid_argument", f"unverified job ring sender {sender!r}: {err.message}") from None
+        if not any(row["id"] == sender for row in actors.values()):
+            raise StateRefused("invalid_argument", f"unlisted job ring sender {sender!r}")
+    elif isinstance(sender, str) and sender.strip() and sender == sender.strip():
+        if tx.execute("SELECT 1 FROM sessions WHERE id = ?", (sender,)).fetchone() is None:
+            raise StateRefused("invalid_argument", f"unrecognized or forged ring sender {sender!r}")
+    else:
+        raise StateRefused("invalid_argument", f"invalid ring sender {sender!r}")
+
+    return _insert_message_impl(
+        tx,
+        key=key,
+        kind="ring",
+        sender=sender,
+        to=to,
+        body=body,
+        delivery="steer",
+        supersedes=supersedes,
+        wake=wake,
+        door=None,
+        now=now,
+        _allow_null_sender=True,
+    )
+
+
+def _parse_wake_at(raw: str) -> float | None:
+    if not raw:
+        return None
+    try:
+        numeric = float(raw)
+    except ValueError:
+        iso = raw[:-1] + "+00:00" if raw.endswith(("Z", "z")) else raw
+        try:
+            moment = datetime.fromisoformat(iso)
+        except ValueError:
+            return None
+        if moment.tzinfo is None:
+            moment = moment.replace(tzinfo=timezone.utc)
+        numeric = moment.timestamp()
+    return numeric if math.isfinite(numeric) else None
+
+
+def _wake_is_due(tx: Any, wake: str, now: float) -> bool:
+    if wake == "now":
+        return True
+    if wake.startswith("at:"):
+        due_at = _parse_wake_at(wake[3:].strip())
+        return due_at is not None and due_at <= now
+    if wake.startswith("covered:"):
+        raw_mid = wake[len("covered:") :].strip()
+        if not raw_mid.isdigit() or int(raw_mid) <= 0:
+            return False
+        target = tx.execute(
+            "SELECT state, passed_to, passed_seq FROM messages WHERE id = ?",
+            (int(raw_mid),),
+        ).fetchone()
+        if target is None:
+            return False
+        if target["state"] == "returned":
+            return True
+        if target["state"] == "passed" and target["passed_to"] is not None:
+            sess = tx.execute(
+                "SELECT covered_seq, close_requested_at FROM sessions WHERE id = ?",
+                (target["passed_to"],),
+            ).fetchone()
+            if sess is not None:
+                if sess["close_requested_at"] is not None:
+                    return True
+                if target["passed_seq"] is not None and sess["covered_seq"] >= target["passed_seq"]:
+                    return True
+        return False
+    if wake.startswith("gone:"):
+        target_sid = wake[len("gone:") :].strip()
+        if not target_sid:
+            return False
+        sess = tx.execute(
+            "SELECT engine, pid, pid_start, boot_id, close_requested_at FROM sessions WHERE id = ?",
+            (target_sid,),
+        ).fetchone()
+        if sess is None:
+            return False
+        if sess["close_requested_at"] is not None:
+            return True
+        if sess["engine"] in ("claude", "antigravity"):
+            return read_process(sess["pid"], sess["pid_start"], sess["boot_id"]) == "gone"
+        return False
+    return False
+
+
+# @beacon[
+#   id=engine.state.messages@first_due_waiting_message,
+#   slice_labels=opc-data-map,opc-program-core,opc-seat-lifecycle,
+#   kind=ast,
+#   comment=ONE shared core due-waiting-message admissibility evaluator (CH-R; consumed by sessions.recovery_work and later loop step 3): scans idx_messages_to_state_id across addresses ordered by id ASC, optionally excluding job:oc-base-warm while keeping NULL sender, checks open program: lifecycle, skips superseded roots, evaluates now/at/covered/gone wakes on core facts only (excluding recipient liveness), and returns lowest admissible id or None.,
+# ]
+def first_due_waiting_message(
+    tx: Any,
+    addresses: Sequence[str],
+    *,
+    now: float,
+    exclude_warm: bool = True,
+) -> int | None:
+    """Return the lowest admissible due waiting message id across `addresses`, or `None`."""
+    unique_addrs: list[str] = []
+    seen_addrs: set[str] = set()
+    for addr in addresses:
+        if isinstance(addr, str) and addr and addr not in seen_addrs:
+            seen_addrs.add(addr)
+            unique_addrs.append(addr)
+    if not unique_addrs:
+        return None
+
+    candidates: list[Any] = []
+    for addr in unique_addrs:
+        if exclude_warm:
+            rows = tx.execute(
+                """SELECT id, "to", wake, carry_of FROM messages
+                   WHERE "to" = ? AND state = 'waiting'
+                     AND (sender IS NULL OR sender != 'job:oc-base-warm')
+                   ORDER BY id ASC""",
+                (addr,),
+            ).fetchall()
+        else:
+            rows = tx.execute(
+                """SELECT id, "to", wake, carry_of FROM messages
+                   WHERE "to" = ? AND state = 'waiting'
+                   ORDER BY id ASC""",
+                (addr,),
+            ).fetchall()
+        candidates.extend(rows)
+
+    if not candidates:
+        return None
+    candidates.sort(key=lambda r: int(r["id"]))
+
+    prog_open_cache: dict[str, bool] = {}
+    ts = float(now)
+    for row in candidates:
+        to_addr = row["to"]
+        if isinstance(to_addr, str) and to_addr.startswith("program:"):
+            prog_id = to_addr[len("program:") :]
+            is_open = prog_open_cache.get(prog_id)
+            if is_open is None:
+                prow = tx.execute("SELECT lifecycle FROM programs WHERE id = ?", (prog_id,)).fetchone()
+                is_open = prow is not None and prow["lifecycle"] == "open"
+                prog_open_cache[prog_id] = is_open
+            if not is_open:
+                continue
+        root_id = int(row["carry_of"]) if row["carry_of"] is not None else int(row["id"])
+        if is_superseded(tx, root_id):
+            continue
+        if _wake_is_due(tx, row["wake"], ts):
+            return int(row["id"])
+    return None
 
 
 # @beacon[

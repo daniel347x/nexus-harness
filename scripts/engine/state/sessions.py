@@ -9,9 +9,16 @@ import sqlite3
 import time
 from typing import Any, Mapping, Sequence
 
-from .. import identity
+from .. import identity, store as engine_store
 from ..identity import IdentityRefused, _non_empty_session_vars
-from . import CoreExtensions, FillerLoadError, StateRefused, require_executable_filler, seal_write_modules
+from . import (
+    CoreExtensions,
+    FillerLoadError,
+    StateRefused,
+    check_tx_modules,
+    require_executable_filler,
+    stop_write_modules,
+)
 from .process import read_process
 
 _AP_ID_RE = re.compile(r"^\[ap:[A-Za-z0-9]{3,}\]$")
@@ -66,19 +73,32 @@ _CORE_SESSION_COLUMNS: frozenset[str] = frozenset({
 })
 
 
-def _load_extensions_requiring(piece: str, interface: str) -> CoreExtensions:
+def _operations_kept() -> bool:
+    entry = engine_store.SCHEMA_CODE_VERSIONS.get("operations")
+    return entry is not None and entry[1] == "kept"
+
+
+def _load_extensions_requiring_all(requirements: Sequence[tuple[str, str]]) -> CoreExtensions:
+    req_by_piece = {piece: iface for piece, iface in requirements}
     try:
         exts = identity.load_extension_fillers()
     except FillerLoadError as exc:
-        if exc.piece == piece:
+        if exc.piece in req_by_piece:
+            piece = exc.piece
+            iface = req_by_piece[piece]
             raise StateRefused(
                 f"required_piece_missing:{piece}",
-                f"required filler {piece} failed to load for {interface}: {exc.message}",
-                details={"piece": piece, "interface": interface},
+                f"required filler {piece} failed to load for {iface}: {exc.message}",
+                details={"piece": piece, "interface": iface},
             ) from None
         raise
-    require_executable_filler(piece, interface, registry=exts)
+    for piece, iface in requirements:
+        require_executable_filler(piece, iface, registry=exts)
     return exts
+
+
+def _load_extensions_requiring(piece: str, interface: str) -> CoreExtensions:
+    return _load_extensions_requiring_all(((piece, interface),))
 
 
 def _validate_ap_id(value: Any, *, field: str = "id") -> str:
@@ -524,7 +544,7 @@ def x11_prove_protected_seating(
 #   id=engine.state.sessions@pre_effect_start,
 #   slice_labels=opc-data-map,opc-program-core,opc-seat-lifecycle,
 #   kind=ast,
-#   comment=OpenCode pre-effect transaction before native load or fork: requires executable F1 X1 on manager_fork and runs bound X12 pre_effect and optional X1 pre_effect hooks.,
+#   comment=OpenCode pre-effect transaction before native load or fork: verifies X1/X12 tx.modules, requires executable F1 X1 on manager_fork and F8 X16 when operations kept with non-empty required_roots, and runs bound X16 archive fence beside X12 pre_effect before X1 hooks.,
 # ]
 def pre_effect_start(
     tx: Any,
@@ -536,7 +556,7 @@ def pre_effect_start(
     preflight: Mapping[str, Any] | None = None,
     now: float | None = None,
 ) -> dict[str, Any]:
-    """Commit pre-effect X12 purge fence / use row (and X1 pre_effect hooks) before OpenCode load/fork."""
+    """Commit pre-effect X16/X12 fences (and X1 pre_effect hooks) before OpenCode load/fork."""
     if engine != "opencode":
         raise StateRefused("invalid_argument", f"pre_effect_start is OpenCode-only, got engine={engine!r}")
     if not isinstance(start_key, str) or not start_key.strip():
@@ -546,12 +566,29 @@ def pre_effect_start(
 
     args_map = dict(start_args) if isinstance(start_args, Mapping) else {}
     role = args_map.get("role")
+    prog_val = args_map.get("program")
+    sock_val = args_map.get("socket")
+    required_roots = frozenset(h for h in (prog_val, sock_val) if h is not None)
+    reqs: list[tuple[str, str]] = []
     if role == "manager_fork":
-        exts = _load_extensions_requiring("F1", "X1")
-    else:
-        exts = identity.load_extension_fillers()
+        reqs.append(("F1", "X1"))
+    if required_roots and _operations_kept():
+        reqs.append(("F8", "X16"))
+    exts = _load_extensions_requiring_all(reqs)
+    check_tx_modules(tx, exts, ("X1", "X12"))
 
     ts = time.time() if now is None else float(now)
+    if required_roots:
+        for _piece, hook in exts.hooks_for("X16"):
+            hook(
+                tx,
+                act="sessions.pre_effect_start",
+                program=prog_val,
+                required_roots=required_roots,
+                preflight=preflight,
+                now=ts,
+            )
+
     for _piece, hook in exts.hooks_for("X12"):
         hook(
             tx,
@@ -597,7 +634,7 @@ def pre_effect_start(
 #   id=engine.state.sessions@start,
 #   slice_labels=opc-data-map,opc-program-core,opc-seat-lifecycle,
 #   kind=ast,
-#   comment=Core sessions.start writer (41 core cols only): validates row, attests caller_check or started_by_job, requires executable F1 X1 on Claude and manager_fork, runs core X11 plus bound X12 and X1, and handles OpenCode post_create_refusal_mode closed row + X6 + X12.,
+#   comment=Core sessions.start writer (41 core cols only; rejects 7 F1/F3 piece cols in core_row): validates row, attests caller_check or started_by_job, checks X1/X12/X6 tx.modules, requires F1 X1 on Claude/manager_fork and F8 X16 when operations kept with non-empty required_roots, runs core X11 plus bound X16/X12/X1 gates, and handles OpenCode post_create_refusal_mode closed row + X6 + X12.,
 # ]
 def start(
     tx: Any,
@@ -773,11 +810,15 @@ def start(
             raise StateRefused("invalid_argument", "listed-job start requires parent to be None")
         started_by_job = f"job:{bare_unit}"
 
-    # Rule 7: F1 X1 is required for Claude starts and manager_fork on every engine.
+    # Rule 7: F1 X1 for Claude/manager_fork; F8 X16 when operations kept and required_roots non-empty.
+    required_roots = frozenset(h for h in (program, socket_val) if h is not None)
+    start_reqs: list[tuple[str, str]] = []
     if engine == "claude" or role == "manager_fork":
-        exts = _load_extensions_requiring("F1", "X1")
-    else:
-        exts = identity.load_extension_fillers()
+        start_reqs.append(("F1", "X1"))
+    if required_roots and _operations_kept():
+        start_reqs.append(("F8", "X16"))
+    exts = _load_extensions_requiring_all(start_reqs)
+    check_tx_modules(tx, exts, ("X1", "X12", "X6"))
 
     label = core_row.get("label")
     if label is not None:
@@ -811,6 +852,17 @@ def start(
             )
             if not admit["proved"]:
                 raise StateRefused(admit["code"], admit["reason"])
+
+        if required_roots:
+            for _piece, hook in exts.hooks_for("X16"):
+                hook(
+                    tx,
+                    act="sessions.start",
+                    program=program,
+                    required_roots=required_roots,
+                    preflight=preflight,
+                    now=ts,
+                )
 
         if native_source is not None and engine in ("claude", "antigravity"):
             for _piece, hook in exts.hooks_for("X12"):
@@ -1074,6 +1126,9 @@ def _close_session_attested(
     exts: CoreExtensions | None = None,
     require_started_by_job: str | None = None,
 ) -> dict[str, Any]:
+    loaded_exts = identity.load_extension_fillers() if exts is None else exts
+    check_tx_modules(tx, loaded_exts, ("X6",))
+
     row = tx.execute(
         "SELECT close_requested_at FROM sessions WHERE id = ?",
         (session,),
@@ -1104,7 +1159,6 @@ def _close_session_attested(
         ).fetchone()
         return {"close_requested_at": existing["close_requested_at"], "changed": False}
 
-    loaded_exts = identity.load_extension_fillers() if exts is None else exts
     app_door = door if actor.startswith("app:") else None
     for _piece, hook in loaded_exts.hooks_for("X6"):
         hook(tx, session=session, closer=actor, door=app_door, now=ts)
@@ -1149,7 +1203,7 @@ def _holder_cannot_act(
 #   id=engine.state.sessions@seat,
 #   slice_labels=opc-data-map,opc-program-core,opc-seat-lifecycle,
 #   kind=ast,
-#   comment=Core seating CAS: checks all 5 authority cases in tx (via _holder_cannot_act: closed or absent True, OpenCode False, Claude/Antigravity read_process=='gone' only), program_mismatch, close_requested, core X11, and bound X12 session_fence; bounded O(log N) seat_number via idx_sessions_seat_seat_number; inserts first_input; carries only uncovered passed messages addressed to the seat (not direct-session passed messages) copying root sender, record, and delivery; emits gone: ring or OpenCode superseded return; optional handoff_close_outgoing -> X6; and bound X2.,
+#   comment=Core seating CAS: checks all 5 authority cases in tx (case 3 requires attested caller via check_caller so caller_actor is None strictly in case 4), program_mismatch, close_requested, core X11, X2/X12/X6 tx.modules, bound X16 archive fence (Rule 7 F8 when operations kept), and X12 session_fence; bounded O(log N) seat_number; inserts first_input; carries uncovered seat-addressed passed messages; emits gone: ring or OpenCode superseded return; optional handoff_close_outgoing -> X6; and bound X2 receiving caller=caller_actor.,
 # ]
 def seat(
     tx: Any,
@@ -1167,6 +1221,7 @@ def seat(
     handoff_close_outgoing: bool = False,
     protected_proof: Mapping[str, Any] | None = None,
     catalog: Mapping[str, Any] | None = None,
+    preflight: Mapping[str, Any] | None = None,
     now: float | None = None,
 ) -> dict[str, Any]:
     """Seat `session` into `seat` in one atomic CAS transaction (Design §3.5)."""
@@ -1220,9 +1275,14 @@ def seat(
             and expect_holder is None
             and tx.execute("SELECT 1 FROM programs WHERE id = ?", (birth_program,)).fetchone() is not None
         ):
+            has_caller_claim = caller is not None or bool(_non_empty_session_vars(os.environ if env is None else env))
+            if not has_caller_claim:
+                raise StateRefused(
+                    "no_authority",
+                    f"birth seating for {seat!r} requires an attested caller",
+                )
+            caller_actor = check_caller(tx, caller, env)["id"]
             case_num = 3
-            if caller is not None:
-                caller_actor = check_caller(tx, caller, env)["id"]
     elif attested_recovery:
         if seat in _RECOVERABLE_STANDING_SEATS:
             try:
@@ -1298,7 +1358,25 @@ def seat(
             )
 
     ts = time.time() if now is None else float(now)
-    exts = identity.load_extension_fillers()
+    required_roots = frozenset(
+        ({target_program} if (is_program_seat and target_program is not None) else set())
+        | ({new_row["socket"]} if new_row["socket"] is not None else set())
+    )
+    seat_reqs = [("F8", "X16")] if (required_roots and _operations_kept()) else []
+    exts = _load_extensions_requiring_all(seat_reqs)
+    check_tx_modules(tx, exts, ("X2", "X12", "X6"))
+
+    # X16 archive fence beside X12 before writes.
+    if required_roots:
+        for _piece, hook in exts.hooks_for("X16"):
+            hook(
+                tx,
+                act="sessions.seat",
+                program=target_program,
+                required_roots=required_roots,
+                preflight=preflight,
+                now=ts,
+            )
 
     # X12 purge fence before writes.
     for _piece, hook in exts.hooks_for("X12"):
@@ -1441,7 +1519,7 @@ def seat(
         )
 
     for _piece, hook in exts.hooks_for("X2"):
-        hook(tx, seat=seat, session=session, previous=expect_holder, case=case_num, now=ts)
+        hook(tx, seat=seat, session=session, previous=expect_holder, case=case_num, caller=caller_actor, now=ts)
 
     return {
         "seat_number": seat_number,
@@ -1456,7 +1534,7 @@ def seat(
 #   id=engine.state.sessions@stop,
 #   slice_labels=opc-data-map,opc-program-core,opc-seat-lifecycle,
 #   kind=ast,
-#   comment=Core stop verb: no-timeout level wait while covers is passing, Store.write(seal_write_modules()) on done, already-covered total no-op first (leaves stopped_at and hooks untouched), covered_seq CAS (pinned to generation on Claude and Antigravity), program set_stance, quick-lead auto-seal checking Room(tx.store).marks(kind='keep', tx=tx) before own close or close_on_done (X6), and owes_work -> X5.,
+#   comment=Core stop verb: no-timeout level wait while covers is passing, Store.write(stop_write_modules(kind=kind, close=close)) (CH-W), already-covered total no-op first, covered_seq CAS (pinned to generation on Claude/Neon), program set_stance, quick-lead auto-seal (X7 before X5) checking Room(tx.store).marks(kind='keep', tx=tx) before own close or close_on_done (X6), and owes_work -> X5.,
 # ]
 def stop(
     store: Any,
@@ -1492,7 +1570,7 @@ def stop(
             continue
         break
 
-    write_modules = seal_write_modules() if kind == "done" else "state"
+    write_modules = stop_write_modules(kind=kind, close=close)
     ts = time.time() if now is None else float(now)
 
     with store.write(write_modules) as tx:
@@ -1533,6 +1611,9 @@ def stop(
             return {"covered_seq": latest["covered_seq"], "changed": False}
 
         exts = identity.load_extension_fillers()
+        closing_self = bool(close or (kind == "done" and caller_row["close_on_done"] == 1))
+        stop_ifaces = ("X5", "X6", "X7") if kind == "done" else (("X5", "X6") if closing_self else ("X5",))
+        check_tx_modules(tx, exts, stop_ifaces)
         caller_seat = caller_row["seat"]
         held_program = (
             caller_seat[len("program:") :]
@@ -1585,7 +1666,6 @@ def stop(
                         exts=exts,
                     )
 
-        closing_self = bool(close or (kind == "done" and caller_row["close_on_done"] == 1))
         if closing_self:
             _close_session_attested(tx, session=caller, actor=caller, door=None, now=ts, exts=exts)
 
@@ -1608,7 +1688,7 @@ def stop(
 #   id=engine.state.sessions@request_close,
 #   slice_labels=opc-data-map,opc-program-core,opc-seat-lifecycle,
 #   kind=ast,
-#   comment=Core close writer: enforces 4 exact close actors (failed_start_by_host 'claude-host', attested app:* or listed job:* requiring sessions.started_by_job match with zero timeout or cutoff logic, or check_caller session), optional session-only expect_seat CAS, once-only close_requested_at and close_requested_by, and bound X6 without mutating messages (paired with no-timeout wait_for_no_passing).,
+#   comment=Core close writer: enforces failed_start_by_host 'claude-host', attested app:* or listed job:* (started_by_job match for 'close'), CH-CUT sole cutoff evaluator (seat_cutoff=True for attested job:oc-seat-cutoff act 'seat_cutoff_close' with seat_roles.seat_cutoff_seconds() >= 3600, Cohort A requiring F5 X19 + idx_messages_owes_work, Cohort B desk-run), or check_caller session + optional expect_seat CAS, once-only close_requested_at/by, and X6.,
 # ]
 def request_close(
     tx: Any,
@@ -1620,9 +1700,112 @@ def request_close(
     env: Mapping[str, Any] | None = None,
     failed_start_by_host: bool = False,
     attested_actor: bool = False,
+    seat_cutoff: bool = False,
     now: float | None = None,
 ) -> dict[str, Any]:
-    """Request close on `session` under one of the 4 exact core close actors + optional `expect_seat` CAS."""
+    """Request close on `session` under core close actors or CH-CUT (`seat_cutoff=True`) + optional `expect_seat`."""
+    if seat_cutoff:
+        if not attested_actor:
+            raise StateRefused("invalid_argument", "seat_cutoff=True requires attested_actor=True")
+        if failed_start_by_host:
+            raise StateRefused("invalid_argument", "seat_cutoff=True cannot combine with failed_start_by_host=True")
+        if expect_seat is not None:
+            raise StateRefused("invalid_argument", "seat_cutoff=True cannot combine with expect_seat")
+
+        try:
+            unit_kind, bare_unit = identity.attested_unit(environ=env)
+            actors = identity.load_non_session_actors()
+        except IdentityRefused as err:
+            raise StateRefused(err.code, err.message) from None
+        if (unit_kind, bare_unit) != ("job", "oc-seat-cutoff"):
+            raise StateRefused(
+                "no_authority",
+                f"only job:oc-seat-cutoff may invoke seat_cutoff close, got {unit_kind}:{bare_unit}",
+            )
+        actor_row = actors.get("oc-seat-cutoff.service")
+        if actor_row is None or "seat_cutoff_close" not in actor_row["acts"]:
+            raise StateRefused(
+                "act_not_listed",
+                "job:oc-seat-cutoff does not list act 'seat_cutoff_close' in config/field_ownership.toml",
+            )
+
+        import seat_roles
+
+        try:
+            cutoff_s = seat_roles.seat_cutoff_seconds()
+        except seat_roles.InvalidSeatRolesConfig as err:
+            raise StateRefused("seat_cutoff_unconfigured", str(err)) from None
+
+        target = tx.execute(
+            """SELECT id, role, seat, holds_seat, covered_seq, started_at, stopped_at, close_requested_at
+               FROM sessions WHERE id = ?""",
+            (session,),
+        ).fetchone()
+        if target is None:
+            raise StateRefused("no_session_row", f"session {session!r} has no row")
+        if target["close_requested_at"] is not None:
+            raise StateRefused("already_closed", f"session {session!r} already has close requested")
+
+        passing = tx.execute(
+            """SELECT 1 FROM messages
+               WHERE passed_to = ? AND state = 'passing'
+                 AND (sender IS NULL OR sender != 'job:oc-base-warm')
+               LIMIT 1""",
+            (session,),
+        ).fetchone()
+        if passing is not None:
+            raise StateRefused("passing_claim_in_flight", f"session {session!r} has a passing claim in flight")
+
+        ts = time.time() if now is None else float(now)
+        if target["holds_seat"] == 1 and target["seat"] in _RECOVERABLE_STANDING_SEATS:
+            exts = _load_extensions_requiring("F5", "X19")
+            check_tx_modules(tx, exts, ("X6",))
+            oldest = tx.execute(
+                """SELECT id, passed_at FROM messages
+                   WHERE passed_to = ? AND state = 'passed'
+                     AND (sender IS NULL OR sender != 'job:oc-base-warm')
+                     AND passed_seq > ?
+                   ORDER BY passed_seq ASC
+                   LIMIT 1""",
+                (session, target["covered_seq"]),
+            ).fetchone()
+            if oldest is None:
+                raise StateRefused("no_uncovered_work", f"session {session!r} has no uncovered passed work")
+            stamps = [float(v) for v in (oldest["passed_at"], target["stopped_at"]) if v is not None]
+            if not stamps:
+                raise StateRefused("cutoff_not_elapsed", f"session {session!r} has no recorded activity timestamp")
+            latest = max(stamps)
+            if (ts - latest) < cutoff_s:
+                raise StateRefused(
+                    "cutoff_not_elapsed",
+                    f"session {session!r} latest activity {latest} is within {cutoff_s}s of {ts}",
+                )
+            for _piece, hook in exts.hooks_for("X19"):
+                hook(tx, session_id=session, seat=target["seat"], now=ts, cutoff_s=cutoff_s)
+        elif target["role"] == "desk-run" and target["holds_seat"] == 0:
+            exts = identity.load_extension_fillers()
+            check_tx_modules(tx, exts, ("X6",))
+            if target["started_at"] is None or (ts - float(target["started_at"])) < cutoff_s:
+                raise StateRefused(
+                    "cutoff_not_elapsed",
+                    f"desk-run {session!r} started_at={target['started_at']!r} is within {cutoff_s}s of {ts}",
+                )
+        else:
+            raise StateRefused(
+                "not_in_cutoff_cohort",
+                f"session {session!r} (role={target['role']!r}, seat={target['seat']!r}, "
+                f"holds_seat={target['holds_seat']}) is not in CH-CUT Cohort A or B",
+            )
+
+        return _close_session_attested(
+            tx,
+            session=session,
+            actor="job:oc-seat-cutoff",
+            door=None,
+            now=ts,
+            exts=exts,
+        )
+
     require_started_by_job: str | None = None
     actor_door: str | None = None
 
@@ -1713,10 +1896,41 @@ def wait_for_no_passing(
 
 
 # @beacon[
+#   id=engine.state.sessions@recovery_work,
+#   slice_labels=opc-data-map,opc-program-core,opc-seat-lifecycle,
+#   kind=ast,
+#   comment=Single-source recovery work evaluator (CH-R; shared with Room.recovery_work and sessions.next_generation): checks owes_work first ('owed'), then messages.first_due_waiting_message over [session_id] plus held non-standing seat (program:[ap:P] or role:primary, excluding job:oc-base-warm while keeping NULL sender) returning {'status': 'owed'|'due'|'none', 'message_id': int|None}.,
+# ]
+def recovery_work(
+    tx: Any,
+    session_id: str,
+    *,
+    now: float | None = None,
+) -> dict[str, Any]:
+    """Evaluate whether `session_id` has owed or due recovery work on core facts only."""
+    from . import messages
+
+    row = tx.execute("SELECT id, seat, holds_seat FROM sessions WHERE id = ?", (session_id,)).fetchone()
+    if row is None:
+        raise StateRefused("no_session_row", f"session {session_id!r} has no row")
+    if owes_work(tx, session_id):
+        return {"status": "owed", "message_id": None}
+    addresses = [session_id]
+    seat_val = row["seat"]
+    if row["holds_seat"] == 1 and seat_val is not None and seat_val not in _RECOVERABLE_STANDING_SEATS:
+        addresses.append(seat_val)
+    ts = time.time() if now is None else float(now)
+    mid = messages.first_due_waiting_message(tx, addresses, now=ts, exclude_warm=True)
+    if mid is not None:
+        return {"status": "due", "message_id": mid}
+    return {"status": "none", "message_id": None}
+
+
+# @beacon[
 #   id=engine.state.sessions@next_generation,
 #   slice_labels=opc-data-map,opc-program-core,opc-seat-lifecycle,
 #   kind=ast,
-#   comment=Core host generation-advance CAS (leaves program and socket unchanged): requires executable F1 X1 on Claude, drain or boot_id unobserved-end proof, sessions.model default, core X11 admission, preserves g-1 spool/read_offset and live Neon run_scope, writes generation carries, and runs X1 resume hooks.,
+#   comment=Core host generation-advance CAS (leaves program and socket unchanged): enforces X1/X20 tx.modules, drain/boot proof, sessions.model default, core X11, passes caller=attested_peer into X1(phase='gate'|'record'), and when attested_peer=='job:oc-session-recover' forces live_replacement=False, excludes standing seats/non-open programs/no_recovery_work, and runs read-only required F5 X20 before UPDATE sessions (X1 record writes recovered_generations after UPDATE; manual resume skips X20).,
 # ]
 def next_generation(
     tx: Any,
@@ -1734,10 +1948,17 @@ def next_generation(
     preflight: Mapping[str, Any] | None = None,
     start_args: Mapping[str, Any] | None = None,
     catalog: Mapping[str, Any] | None = None,
+    attested_peer: str | None = None,
     now: float | None = None,
 ) -> dict[str, Any]:
     """Advance a Claude or Neon session to `expected_generation + 1` inside `tx`."""
     from . import messages
+
+    if attested_peer is not None and attested_peer != "job:oc-session-recover":
+        raise StateRefused(
+            "invalid_argument",
+            f"unsupported attested_peer for next_generation: {attested_peer!r}",
+        )
 
     row = tx.execute("SELECT * FROM sessions WHERE id = ?", (session,)).fetchone()
     if row is None:
@@ -1757,11 +1978,9 @@ def next_generation(
     if not isinstance(binding_sha256, str) or not binding_sha256.strip():
         raise StateRefused("invalid_argument", "binding_sha256 must be a non-empty string")
 
-    # Rule 7: F1 X1 required for every Claude resume.
-    if engine == "claude":
-        exts = _load_extensions_requiring("F1", "X1")
-    else:
-        exts = identity.load_extension_fillers()
+    is_recovery = attested_peer == "job:oc-session-recover"
+    if is_recovery:
+        live_replacement = False
 
     # Drain / unobserved-end kernel boot_id proof (Design §3.1:28, 37).
     effective_boot = boot_id if current_boot_id is None else current_boot_id
@@ -1775,11 +1994,46 @@ def next_generation(
             if cutover_row is not None and cutover_row["boot_id"]:
                 ended_on_later_boot = effective_boot != cutover_row["boot_id"]
 
-    if not live_replacement and not is_drained and not ended_on_later_boot:
-        raise StateRefused(
-            "generation_end_not_known",
-            f"generation {expected_generation} of {session!r} is neither drained nor proved ended on a later boot",
-        )
+    ts = time.time() if now is None else float(now)
+
+    # Rule 7: F1 X1 required for every Claude resume; F5 X20 required for recovery after core CH-R checks.
+    if is_recovery:
+        if not is_drained and not ended_on_later_boot:
+            raise StateRefused(
+                "generation_end_not_known",
+                f"generation {expected_generation} of {session!r} is neither drained nor proved ended on a later boot",
+            )
+        if row["seat"] in _RECOVERABLE_STANDING_SEATS:
+            raise StateRefused(
+                "standing_seat_excluded",
+                f"standing seat {row['seat']!r} is excluded from automatic session recovery",
+            )
+        if row["program"] is not None:
+            prog_row = tx.execute("SELECT lifecycle FROM programs WHERE id = ?", (row["program"],)).fetchone()
+            if prog_row is None or prog_row["lifecycle"] != "open":
+                lc = None if prog_row is None else prog_row["lifecycle"]
+                raise StateRefused(
+                    "program_not_open",
+                    f"program {row['program']} lifecycle is {lc!r}, not 'open'",
+                )
+        if recovery_work(tx, session, now=ts)["status"] == "none":
+            raise StateRefused("no_recovery_work", f"session {session!r} has no owed or due recovery work")
+        reqs: list[tuple[str, str]] = [("F5", "X20")]
+        if engine == "claude":
+            reqs.insert(0, ("F1", "X1"))
+        exts = _load_extensions_requiring_all(reqs)
+    else:
+        if engine == "claude":
+            exts = _load_extensions_requiring("F1", "X1")
+        else:
+            exts = identity.load_extension_fillers()
+        if not live_replacement and not is_drained and not ended_on_later_boot:
+            raise StateRefused(
+                "generation_end_not_known",
+                f"generation {expected_generation} of {session!r} is neither drained nor proved ended on a later boot",
+            )
+
+    check_tx_modules(tx, exts, ("X1", "X20"))
 
     # M3 (Design §3.1:10): resume without --model reads sessions.model (never requested_model).
     eff_req_model = requested_model
@@ -1805,7 +2059,6 @@ def next_generation(
             raise StateRefused(admit["code"], admit["reason"])
 
     new_gen = expected_generation + 1
-    ts = time.time() if now is None else float(now)
 
     for _piece, hook in exts.hooks_for("X1"):
         hook(
@@ -1823,13 +2076,22 @@ def next_generation(
             parent=row["parent"],
             program=row["program"],
             seat=row["seat"],
-            caller=None,
+            caller=attested_peer,
             start_args=start_args,
             native_source=None,
             preflight=preflight,
             start_key=None,
             now=ts,
         )
+
+    if is_recovery:
+        for _piece, hook in exts.hooks_for("X20"):
+            hook(
+                tx,
+                session=session,
+                expected_generation=expected_generation,
+                attested_peer=attested_peer,
+            )
 
     # Clear Neon run_scope ONLY when g-1 is already drained or proved ended on a later boot;
     # keep g-1's run_scope intact during live replacement on the same boot so g-1's drain reads it.
@@ -1899,7 +2161,7 @@ def next_generation(
             parent=row["parent"],
             program=row["program"],
             seat=row["seat"],
-            caller=None,
+            caller=attested_peer,
             start_args=start_args,
             native_source=None,
             preflight=preflight,
@@ -2184,7 +2446,7 @@ def record_drained(tx: Any, *, session: str, generation: int) -> bool:
 #   id=engine.state.sessions@declare_socket,
 #   slice_labels=opc-data-map,opc-program-core,opc-seat-lifecycle,
 #   kind=ast,
-#   comment=Declares sessions.socket once via CAS WHERE socket IS NULL after check_caller by self or a role:primary holder; validates the AP-ID and invokes no extension hook yet.,
+#   comment=Declares sessions.socket once via CAS WHERE socket IS NULL after check_caller by self or role:primary: short-circuits already-set socket as False before invoking bound X16 archive fence (Rule 7 F8 when operations kept; required_roots={socket} | {program}) and committing UPDATE.,
 # ]
 def declare_socket(
     tx: Any,
@@ -2193,17 +2455,36 @@ def declare_socket(
     socket: str,
     caller: str | None = None,
     env: Mapping[str, Any] | None = None,
+    preflight: Mapping[str, Any] | None = None,
+    now: float | None = None,
 ) -> bool:
     """Declare `sessions.socket` once via CAS `WHERE socket IS NULL` by self or `role:primary`."""
     caller_row = check_caller(tx, caller, env)
     valid_socket = _validate_ap_id(socket, field="socket")
-    if tx.execute("SELECT 1 FROM sessions WHERE id = ?", (session,)).fetchone() is None:
+    row = tx.execute("SELECT socket, program FROM sessions WHERE id = ?", (session,)).fetchone()
+    if row is None:
         raise StateRefused("no_session_row", f"session {session!r} has no row")
     if caller_row["id"] != session and not holds(tx, caller_row["id"], "role:primary"):
         raise StateRefused(
             "no_authority",
             f"caller {caller_row['id']} may not declare socket for {session!r}",
         )
+    if row["socket"] is not None:
+        return False
+
+    required_roots = frozenset({valid_socket} | ({row["program"]} if row["program"] is not None else set()))
+    exts = _load_extensions_requiring_all([("F8", "X16")] if _operations_kept() else [])
+    ts = time.time() if now is None else float(now)
+    for _piece, hook in exts.hooks_for("X16"):
+        hook(
+            tx,
+            act="sessions.declare_socket",
+            program=row["program"],
+            required_roots=required_roots,
+            preflight=preflight,
+            now=ts,
+        )
+
     cur = tx.execute(
         "UPDATE sessions SET socket = ? WHERE id = ? AND socket IS NULL",
         (valid_socket, session),
