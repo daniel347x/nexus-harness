@@ -2015,3 +2015,174 @@ def test_wo2_cli_and_sweep_purges_require_i13_or_i3_attestation_before_writes_or
     assert job_purged_row['state'] == 'purged'
     assert job_purged_row['started_by'] == 'job:oc-history-sweep'
     assert not c_job_tpath.exists()
+
+
+def test_wo5_fail_closed_topology_ownership_and_opencode_child_reads(env, tmp_path, monkeypatch):
+    """WO-5 (F3): corrupt Neon index, non-not_found Room errors, ancestor HTTP errors, and malformed
+    OpenCode children all raise PurgeHold with zero deletions."""
+    # 1. Corrupt conversation_summaries.db holds both _neon_discover_closure and _neon_is_descendant_of_owned.
+    corrupt_cid = _uuid(950)
+    corrupt_sid = 'agy-' + _uuid(951)
+    c_files = env.create_neon_native(corrupt_cid)
+    c_scope = '/engine-room.slice/agy-951-g1.scope'
+    env.set_scope_populated(c_scope, 0)
+    env.insert_session(
+        corrupt_sid, engine='antigravity', engine_session_id=corrupt_cid,
+        transcript_path=str(c_files['transcript']), run_scope=c_scope,
+    )
+    env.close_via_x6(corrupt_sid)
+
+    foreign_cid = _uuid(952)
+    f_files = env.create_neon_native(foreign_cid)
+
+    index_db = env.agy_root / 'conversation_summaries.db'
+    index_db.write_bytes(b'not-a-valid-sqlite-database')
+
+    # Rowed purge hits _neon_discover_closure -> holds with zero deletes.
+    res_rowed_corrupt = trim.purge_one(
+        corrupt_sid, **env.sweep_kwargs(env={'OPENCODE_SESSION_ID': env.caller_id}), require_caller=True,
+    )
+    assert res_rowed_corrupt['ok'] is False
+    assert res_rowed_corrupt['reason'].startswith('neon_index_unreadable:')
+    assert c_files['db'].exists()
+
+    # Foreign purge hits _neon_is_descendant_of_owned -> holds with zero deletes.
+    res_foreign_corrupt = trim.purge_one(
+        f'foreign:antigravity:{foreign_cid}',
+        **env.sweep_kwargs(env={'OPENCODE_SESSION_ID': env.caller_id}),
+        require_caller=True,
+    )
+    assert res_foreign_corrupt['ok'] is False
+    assert res_foreign_corrupt['reason'].startswith('neon_index_unreadable:')
+    assert f_files['db'].exists()
+
+    # Also prove missing-table OperationalError in a valid SQLite file raises PurgeHold (never breaks/returns False).
+    index_db.unlink()
+    con_bad = sqlite3.connect(index_db)
+    con_bad.execute('CREATE TABLE unrelated (x INTEGER)')
+    con_bad.commit()
+    con_bad.close()
+    with pytest.raises(trim.PurgeHold, match='neon_index_unreadable:'):
+        trim._neon_discover_closure(corrupt_cid, antigravity_root=env.agy_root, room=env.room)
+    with pytest.raises(trim.PurgeHold, match='neon_index_unreadable:'):
+        trim._neon_is_descendant_of_owned(foreign_cid, antigravity_root=env.agy_root, room=env.room)
+
+    # 2. Foreign OpenCode: non-not_found Room error on ancestor, HTTP error on ancestor,
+    # non-not_found Room error on descendant, and malformed children in both collect & recheck.
+    srv = _LocalOpenCodeServer(tmp_path / 'opencode-wo5')
+    srv.start(monkeypatch)
+    try:
+        anc_id = 'ses_wo5_anc'
+        f_root = 'ses_wo5_froot'
+        f_child = 'ses_wo5_fchild'
+        srv.put_session(_oc_info(anc_id), _oc_messages('anc'))
+        srv.put_session(_oc_info(f_root, parent_id=anc_id), _oc_messages('fr'))
+        srv.put_session(_oc_info(f_child, parent_id=f_root), _oc_messages('fc'))
+
+        class _RoomFailOn:
+            def __init__(self, inner, fail_sid):
+                self._inner = inner
+                self._fail_sid = fail_sid
+                self.store = inner.store
+
+            def session(self, sid, **kw):
+                if sid == self._fail_sid:
+                    return {'ok': False, 'error': {'code': 'store_unavailable', 'message': 'injected'}}
+                return self._inner.session(sid, **kw)
+
+            def __getattr__(self, name):
+                return getattr(self._inner, name)
+
+        # 2a. Non-not_found Room error during ancestor walk -> holds, zero deletes.
+        res_anc_room = trim.purge_one(
+            f'foreign:opencode:{f_root}',
+            **env.sweep_kwargs(room=_RoomFailOn(env.room, anc_id), opencode=oc_client,
+                               env={'OPENCODE_SESSION_ID': env.caller_id}),
+            require_caller=True,
+        )
+        assert res_anc_room['ok'] is False
+        assert res_anc_room['reason'] == f'room_unreadable:session:{anc_id}'
+        assert srv.delete_log == [] and srv.get_session_record(f_root) is not None
+
+        # 2b. HTTP error reading ancestor during foreign walk -> holds, zero deletes.
+        class _FailAncestorClient:
+            def oc_session(self, sid):
+                if sid == anc_id:
+                    raise oc_client.OpenCodeError(500, 'injected ancestor failure')
+                return oc_client.oc_session(sid)
+
+            def __getattr__(self, name):
+                return getattr(oc_client, name)
+
+        res_anc_http = trim.purge_one(
+            f'foreign:opencode:{f_root}',
+            **env.sweep_kwargs(opencode=_FailAncestorClient(),
+                               env={'OPENCODE_SESSION_ID': env.caller_id}),
+            require_caller=True,
+        )
+        assert res_anc_http['ok'] is False
+        assert res_anc_http['reason'].startswith(f'opencode_ancestor_unreadable:{anc_id}:')
+        assert srv.delete_log == []
+
+        # 2c. Non-not_found Room error on descendant ownership check -> holds, zero deletes.
+        res_desc_room = trim.purge_one(
+            f'foreign:opencode:{f_root}',
+            **env.sweep_kwargs(room=_RoomFailOn(env.room, f_child), opencode=oc_client,
+                               env={'OPENCODE_SESSION_ID': env.caller_id}),
+            require_caller=True,
+        )
+        assert res_desc_room['ok'] is False
+        assert res_desc_room['reason'] == f'room_unreadable:session:{f_child}'
+        assert srv.delete_log == []
+
+        # 2d. Non-not_found Room error in _verify_all_9_facts_in_tx for rowed OpenCode descendant -> holds.
+        r_parent = 'ses_wo5_rparent'
+        r_child = 'ses_wo5_rchild'
+        srv.put_session(_oc_info(r_parent), _oc_messages('rp'))
+        srv.put_session(_oc_info(r_child, parent_id=r_parent), _oc_messages('rc'))
+        env.insert_session(r_parent, engine='opencode')
+        env.close_via_x6(r_parent)
+        res_tx_room = trim.purge_one(
+            r_parent,
+            **env.sweep_kwargs(room=_RoomFailOn(env.room, r_child), opencode=oc_client,
+                               env={'OPENCODE_SESSION_ID': env.caller_id}),
+            require_caller=True,
+        )
+        assert res_tx_room['ok'] is False
+        assert res_tx_room['reason'] == f'room_unreadable:session:{r_child}'
+        assert srv.delete_log == [] and srv.get_session_record(r_parent) is not None
+
+        # 2e. Malformed OpenCode children in _opencode_collect_tree and _opencode_live_in_use_and_snapshot.
+        class _MalformedCollectClient:
+            def oc_children(self, sid):
+                return [{'id': f_child}, {'id': ''}] if sid == f_root else []
+
+            def __getattr__(self, name):
+                return getattr(oc_client, name)
+
+        with pytest.raises(trim.PurgeHold, match=f'opencode_children_malformed:{f_root}'):
+            trim._opencode_collect_tree(f_root, _MalformedCollectClient())
+
+        class _MalformedRecheckClient:
+            def __init__(self):
+                self.calls = 0
+
+            def oc_children(self, sid):
+                if sid == f_root:
+                    self.calls += 1
+                    if self.calls >= 2:
+                        return [{'id': f_child}, 'bad-entry']
+                return oc_client.oc_children(sid)
+
+            def __getattr__(self, name):
+                return getattr(oc_client, name)
+
+        mal_client = _MalformedRecheckClient()
+        pf, _, ch = trim._opencode_collect_tree(f_root, mal_client)
+        with pytest.raises(trim.PurgeHold, match=f'opencode_children_malformed:{f_root}'):
+            trim._opencode_live_in_use_and_snapshot(
+                f_root, pf, ch, client=mal_client, require_history_verified=False,
+            )
+        assert srv.delete_log == []
+    finally:
+        srv.stop()

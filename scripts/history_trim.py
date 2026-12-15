@@ -1399,6 +1399,18 @@ def _opencode_client(opencode=None, sources=None):
     return oc_client
 
 
+def _validate_opencode_children(sid, kids):
+    """Fail-closed validation of OpenCode GET /api/session?parentID=... child list."""
+    if not isinstance(kids, list):
+        raise PurgeHold(f'opencode_children_malformed:{sid}')
+    kid_ids = []
+    for item in kids:
+        if not isinstance(item, dict) or not isinstance(item.get('id'), str) or not item['id'].strip():
+            raise PurgeHold(f'opencode_children_malformed:{sid}')
+        kid_ids.append(item['id'])
+    return sorted(kid_ids)
+
+
 def _opencode_collect_tree(root_id, client):
     """Recursive descendant closure via GET /api/session?parentID=... (parent-first and leaves-first)."""
     parent_first = []
@@ -1414,9 +1426,7 @@ def _opencode_collect_tree(root_id, client):
             kids = client.oc_children(sid)
         except Exception as error:
             raise PurgeHold(f'opencode_children_unreadable:{sid}:{error}') from None
-        if not isinstance(kids, list):
-            raise PurgeHold(f'opencode_children_malformed:{sid}')
-        kid_ids = sorted(k['id'] for k in kids if isinstance(k, dict) and isinstance(k.get('id'), str))
+        kid_ids = _validate_opencode_children(sid, kids)
         children_by_id[sid] = kid_ids
         for kid in kid_ids:
             visit(kid)
@@ -1520,12 +1530,10 @@ def _opencode_live_in_use_and_snapshot(
     # 4. Verify children tree unchanged since collection
     for sid in parent_first:
         try:
-            kids_now = sorted(
-                k['id'] for k in client.oc_children(sid)
-                if isinstance(k, dict) and isinstance(k.get('id'), str)
-            )
+            kids_raw = client.oc_children(sid)
         except Exception as error:
             raise PurgeHold(f'opencode_children_unreadable:{sid}:{error}') from None
+        kids_now = _validate_opencode_children(sid, kids_raw)
         if kids_now != children_by_id[sid]:
             raise PurgeHold(f'opencode_children_changed:{sid}')
 
@@ -1626,7 +1634,10 @@ def _neon_discover_closure(c0, *, antigravity_root, room, tx=None):
     visited = {c0}
     if not index_db.is_file():
         return closure
-    con = sqlite3.connect(index_db.resolve().as_uri() + '?mode=ro', uri=True)
+    try:
+        con = sqlite3.connect(index_db.resolve().as_uri() + '?mode=ro', uri=True)
+    except sqlite3.Error as error:
+        raise PurgeHold(f'neon_index_unreadable:{error}') from None
     con.row_factory = sqlite3.Row
     try:
         queue = [c0]
@@ -1638,8 +1649,8 @@ def _neon_discover_closure(c0, *, antigravity_root, room, tx=None):
                     'WHERE parent_conversation_id = ? ORDER BY conversation_id ASC',
                     (parent,),
                 ).fetchall()
-            except sqlite3.OperationalError:
-                break
+            except sqlite3.Error as error:
+                raise PurgeHold(f'neon_index_unreadable:{error}') from None
             for row in rows:
                 cid = row['conversation_id']
                 if not isinstance(cid, str) or not cid or cid in visited:
@@ -2043,6 +2054,8 @@ def _verify_all_9_facts_in_tx(
                 raise PurgeHold(f'room_unreadable:purge_uses_active:{desc_id}')
             if du_ans.get('items'):
                 raise PurgeHold(f"descendant_active_purge_use:{desc_id}:{du_ans['items'][0]['use_id']}")
+        elif _room_error_code(desc_sess) != 'not_found':
+            raise PurgeHold(f'room_unreadable:session:{desc_id}')
 
     # Fact 9 (Antigravity reduced-History recorded fact)
     if engine == 'antigravity' and require_history_capture and not native_already_purged:
@@ -2573,7 +2586,10 @@ def _neon_is_descendant_of_owned(cid, *, antigravity_root, room):
     index_db = root / 'conversation_summaries.db'
     if not index_db.is_file():
         return False
-    con = sqlite3.connect(index_db.resolve().as_uri() + '?mode=ro', uri=True)
+    try:
+        con = sqlite3.connect(index_db.resolve().as_uri() + '?mode=ro', uri=True)
+    except sqlite3.Error as error:
+        raise PurgeHold(f'neon_index_unreadable:{error}') from None
     con.row_factory = sqlite3.Row
     try:
         cur = cid
@@ -2584,8 +2600,8 @@ def _neon_is_descendant_of_owned(cid, *, antigravity_root, room):
                     'SELECT parent_conversation_id FROM conversation_summaries WHERE conversation_id = ?',
                     (cur,),
                 ).fetchone()
-            except sqlite3.OperationalError:
-                return False
+            except sqlite3.Error as error:
+                raise PurgeHold(f'neon_index_unreadable:{error}') from None
             if row is None or not row['parent_conversation_id']:
                 return False
             parent = row['parent_conversation_id']
@@ -2800,17 +2816,23 @@ def _execute_foreign_purge(
             p_ans = room.session(cur_parent, live=False)
             if isinstance(p_ans, dict) and p_ans.get('ok') is True:
                 raise PurgeHold(f'target_is_descendant_of_owned:{cur_parent}')
+            if _room_error_code(p_ans) != 'not_found':
+                raise PurgeHold(f'room_unreadable:session:{cur_parent}')
             try:
                 pinfo = client.oc_session(cur_parent)
-                cur_parent = pinfo.get('parentID') if isinstance(pinfo, dict) else None
-            except Exception:
-                break
+            except Exception as error:
+                raise PurgeHold(f'opencode_ancestor_unreadable:{cur_parent}:{error}') from None
+            if not isinstance(pinfo, dict):
+                raise PurgeHold(f'opencode_ancestor_malformed:{cur_parent}')
+            cur_parent = pinfo.get('parentID')
 
         parent_first, leaves_first, children_by_id = _opencode_collect_tree(native_id, client)
         for desc_id in parent_first:
             s_ans = room.session(desc_id, live=False)
             if isinstance(s_ans, dict) and s_ans.get('ok') is True:
                 raise PurgeHold(f'descendant_is_owned:{desc_id}')
+            if _room_error_code(s_ans) != 'not_found':
+                raise PurgeHold(f'room_unreadable:session:{desc_id}')
 
         infos, msgs_by_id, updated_by_id = _opencode_live_in_use_and_snapshot(
             native_id, parent_first, children_by_id,
