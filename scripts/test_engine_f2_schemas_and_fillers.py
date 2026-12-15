@@ -398,12 +398,12 @@ def test_load_extension_fillers_and_field_ownership_toml():
     assert exts.store_modules_for("F2", "X6") == frozenset({"purge"})
     assert exts.store_modules_for("F2", "X12") == frozenset({"purge"})
 
-    # Every core write-module helper including X6 or X12 resolves to ("purge", "state", "supervision")
-    # with both F2 (purge: X6/X12) and F5 (supervision: X1/X2/X6) landed.
+    # Core write-module helpers covering X6 (F2 purge + F5 supervision) resolve to
+    # ("purge", "state", "supervision"); reopen_write_modules() covers X12 only (F2 purge).
     assert close_write_modules() == ("purge", "state", "supervision")
     assert start_write_modules() == ("purge", "state", "supervision")
     assert seat_write_modules() == ("purge", "state", "supervision")
-    assert reopen_write_modules() == ("purge", "state", "supervision")
+    assert reopen_write_modules() == ("purge", "state")
 
     # Factory itself returns strictly X6 and X12.
     ctx = exts.context_for("F2")
