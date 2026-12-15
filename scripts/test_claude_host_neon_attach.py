@@ -151,6 +151,7 @@ def test_expected_generation_live_replacement_stops_drains_without_close_request
     (cgroup_root / "engine-room.slice").mkdir(parents=True)
 
     # Child script that writes one final JSON frame on SIGTERM and clears its fake cgroup.events populated -> 0!
+    ready_flag = tmp_path / "neon_graceful.ready"
     script = tmp_path / "neon_graceful.py"
     script.write_text(
         "import json, pathlib, signal, sys, time\n"
@@ -161,6 +162,7 @@ def test_expected_generation_live_replacement_stops_drains_without_close_request
         "        cg_events.write_text('populated 0\\nfrozen 0\\n', encoding='utf-8')\n"
         "    sys.exit(0)\n"
         "signal.signal(signal.SIGTERM, on_term)\n"
+        f"pathlib.Path({str(ready_flag)!r}).write_text('ready', encoding='utf-8')\n"
         "while True:\n"
         "    time.sleep(0.05)\n",
         encoding="utf-8",
@@ -202,6 +204,12 @@ def test_expected_generation_live_replacement_stops_drains_without_close_request
             g1_spool = res1["spool"]
             with eng.write("state") as tx:
                 session_writers.confirm_model(tx, session=exec_id, generation=1, model="antigravity/gemini-4-neon")
+
+            deadline = asyncio.get_running_loop().time() + 5.0
+            while not ready_flag.exists():
+                if asyncio.get_running_loop().time() >= deadline:
+                    raise AssertionError("child never registered SIGTERM handler")
+                await asyncio.sleep(0.02)
 
             # Live replacement of expect_generation=1 stops & drains g=1 WITHOUT writing close_requested_at!
             res2 = await h.antigravity.resume(
