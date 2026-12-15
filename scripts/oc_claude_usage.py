@@ -1,53 +1,51 @@
 #!/usr/bin/env python3
-"""Recorded native Claude token usage by role (default: last 72 hours).
+"""Recorded native Claude token usage by role (default: last 72 hours), strictly from Room.
 
 Run: bash scripts/oc.sh claude_usage [--hours 72] [--json]
 Reproduce a window with --since/--until ISO timestamps (timezone required).
-Reads native JSONL and the host's recorded launch evidence, never OpenCode,
-credential files, host controls, or message text for display. No usage estimation.
 
-Usage is per API response, NOT per JSONL line or tool call. Claude repeats usage
-on content blocks; merge by provider message id, taking each counter's maximum
-(earlier blocks can have provisional output). Request ids count round trips.
-Timestamp = earliest block timestamp; a response is assigned whole to [since,
-until). Cache creation's TTL breakdown and output's thinking detail are subsets,
-not additional tokens. Result/cost-state aggregates are never added.
-
-A native fork's transcript carries the base's conversation above the fork message
-("You are a FORK (session cc-…) of cc-…"): those responses are the base's and stay
-with it, so a fork counts only the API responses it made itself, from its own first
-cache write. A labelled fork without the message splits at its own launch time, and
-one with neither keeps its file's rows, as before.
-
-Confirmed Max includes the host's admitted first-party annual OAuth route for an
-enrolled account, even when native OAuth omits the plan name. Unregistered native
-sessions remain unattributed and auth-unverified. Non-Max routes, OAuth tokens
-without a host enrollment witness, and non-Claude/synthetic models are excluded.
-OpenCode API routes and Refine API usage are absent from this native-only scope.
-These raw token shares are NOT Anthropic's undisclosed weekly-quota weights.
+Reads Claude sessions strictly from Room (`Room.open_sessions(engine='claude')` and
+`Room.sessions_overlapping(since, until)` / `Room.sessions_born(since, until)`), opening
+each session's recorded `transcript_path` through `claude_records` plus that one session's
+own sibling subagent transcripts (`<transcript without .jsonl>/subagents/agent-*.jsonl`
+and `.meta.json`, naming unreadable metadata `label not known`).
+Login comes strictly from `Room.session(S).login` (`not recorded` when null).
+Model family comes strictly from `allocator_providers.model_entry`.
+Zero directory scans, zero legacy host database reads, zero meta-rule imports,
+zero auth derivation, and zero swallows.
 """
 from __future__ import annotations
 
 import argparse
 from collections import Counter
-from contextlib import closing
 from datetime import datetime, timedelta, timezone
 import json
 import math
-import re
 from pathlib import Path
-import sqlite3
 import sys
+from typing import Any, Iterable, Mapping
+
+from allocator_providers import model_entry
+import claude_records
 
 UTC = timezone.utc
-FIELDS = ("cache_read_input_tokens", "cache_creation_input_tokens",
-          "input_tokens", "output_tokens")
-CATEGORIES = ("Manager sessions", "Manager native subagents", "Conductors",
-              "Workers / seats / helpers", "Unattributed")
+FIELDS: tuple[str, ...] = (
+    "cache_read_input_tokens",
+    "cache_creation_input_tokens",
+    "input_tokens",
+    "output_tokens",
+)
+CATEGORIES: tuple[str, ...] = (
+    "Manager sessions",
+    "Manager native subagents",
+    "Conductors",
+    "Workers / seats / helpers",
+    "Unattributed",
+)
 
 
-def timestamp(value):
-    if not isinstance(value, str):
+def timestamp(value: Any) -> datetime | None:
+    if not isinstance(value, str) or not value:
         return None
     try:
         dt = datetime.fromisoformat(value.replace("Z", "+00:00"))
@@ -56,339 +54,305 @@ def timestamp(value):
         return None
 
 
-def short_title(value):
+def short_title(value: Any) -> str:
     return " ".join(str(value or "").split())[:120]
 
 
-def fork_base(record):
-    """The cc id whose seat this host record was forked from (shared rules.fork_origin), else None."""
-    from engine.meta.rules import fork_origin
-    base = fork_origin(record)
-    return base.removeprefix("cc-") if isinstance(base, str) and base else None
-
-
-def _object(value):
-    return value if isinstance(value, dict) else {}
-
-
-def _recorded_account(account):
-    label = account.get("label")
-    return (isinstance(label, str) and bool(re.fullmatch(r"[a-z0-9-]+", label))
-            and bool(account.get("identity")) and "config_dir" in account
-            and type(account.get("epoch")) is int and account["epoch"] >= 0)
-
-
-# @beacon[
-#   id=oc-claude-usage@read_host,
-#   slice_labels=opc-basic,
-#   kind=ast,
-#   comment=Read host records and compact persisted generation billing witnesses through a read-only sessions query; cross-account resume windows never scan events or retained stdout or borrow today's account.,
-# ]
-def read_host(db_path, *, since=None):
-    """No Store import: its constructor migrates/writes the live database."""
-    records = {}
-    path = db_path.resolve()
-    with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as db:
-        db.execute("PRAGMA query_only=ON")
-        for sid, raw, prior_json in db.execute("SELECT sid, record, prior_generations_json FROM sessions"):
-            record = json.loads(raw)
-            native = record.get("native_uuid") or sid.removeprefix("cc-")
-            records[native] = record
-            generation = record.get("generation") or 1
-            record["_usage_prior"] = [
-                (entry["started_at"], entry["ended_at"], entry["auth_witness"])
-                for entry in json.loads(prior_json) if entry["generation"] < generation
-                and entry.get("auth_witness") and entry.get("started_at") is not None
-                and entry.get("ended_at") is not None]
-    return records
-
-
-# @beacon[
-#   id=oc-claude-usage@usage_generation,
-#   slice_labels=opc-basic,
-#   kind=ast,
-#   comment=Selects billing evidence at the response time. A resume never lends its new account or credential to earlier calls of the same session.,
-# ]
-def usage_generation(record, at):
-    """Bind a transcript response to the account and route of the generation that made it."""
-    start = record.get("context_generation_started_at")
-    if (record.get("generation") or 1) == 1 or (start is not None and at >= start):
-        return record
-    return next((witness for begin, end, witness in record.get("_usage_prior", ()) if begin <= at < end), {})
-
-
-# @beacon[
-#   id=oc-claude-usage@auth_kind,
-#   slice_labels=opc-basic,
-#   kind=ast,
-#   comment=Classifies Max usage from native monthly proof or the host's first-party annual credential binding and accepted initialization. A retained generation can prove its annual route with its own launch account and native token source. Unknown OAuth tokens do not count as Max.,
-# ]
-def auth_kind(record):
-    """Count a proven enrolled route without claiming that annual OAuth reported a native Max plan."""
-    auth = _object(record.get("auth"))
-    method = auth.get("authMethod")
-    first_party = auth.get("loggedIn") is True and auth.get("apiProvider") == "firstParty"
-    plan = auth.get("subscriptionType")
-    if record.get("financial_route_attention"):
-        return "non_max"
-    if (method == "claude.ai" and first_party and plan in ("max", "ultra")
-            and auth.get("apiKey") is not True):
-        return "confirmed_max"
-    if (auth.get("apiKey") is True or plan not in (None, "max", "ultra")
-            or auth.get("apiProvider") not in (None, "firstParty")):
-        return "non_max"
-    if method == "oauth_token":
-        account = _object(record.get("account"))
-        binding = _object(record.get("credential_binding"))
-        init = _object(record.get("annual_initialize"))
-        retained = (record.get("_retained_token_source") == "CLAUDE_CODE_OAUTH_TOKEN"
-                    and account.get("label") not in ("default", "unmapped"))
-        revision, expected = binding.get("revision"), auth.get("expected_identity")
-        admitted = (binding.get("mode") == "annual_oauth" and binding.get("label") == account.get("label")
-                    and "config_dir" in binding and binding["config_dir"] == account.get("config_dir")
-                    and isinstance(revision, str) and re.fullmatch(r"[0-9a-f]{32}", revision)
-                    and expected and binding.get("identity") in (None, expected) and init.get("accepted") is True
-                    and all(facts.get("native_identity") in ("unknown", "matches")
-                            and facts.get("max_plan") in ("unconfirmed", "confirmed") for facts in (auth, init)))
-        if first_party and auth.get("apiKey") is False and _recorded_account(account) and (admitted or retained):
-            return "confirmed_max"
-    if method not in (None, "claude.ai"):
-        return "non_max"  # Unbound tokens were outside the subscription ledger and remain so.
-    return "unverified"
-
-
-def empty_totals():
+def empty_totals() -> dict[str, int]:
     return {"sessions": 0, "round_trips": 0, **dict.fromkeys(FIELDS, 0), "total_tokens": 0}
 
 
-def classify(record, agent_id, agent_type):
-    role = record.get("role")
+def is_claude_model(model: Any) -> bool:
+    """Exact catalog lookup via `allocator_providers.model_entry` (no substring/prefix matching)."""
+    if not isinstance(model, str) or not model.strip():
+        return False
+    clean = model.strip()
+    entry = model_entry(clean)
+    if entry is None and "/" not in clean:
+        entry = model_entry(f"anthropic/{clean}")
+    return isinstance(entry, dict) and entry.get("family") == "claude"
+
+
+def classify(session: Mapping[str, Any], agent_id: str | None, agent_type: str | None) -> str:
+    role = str(session.get("role") or "").lower()
     if agent_id:
-        return (CATEGORIES[1] if role == "Manager" and
-                agent_type.startswith("manager-quick") else CATEGORIES[4])
-    if role == "Manager":
+        if role == "manager" and isinstance(agent_type, str) and agent_type.startswith("manager-quick"):
+            return CATEGORIES[1]
+        if role == "manager":
+            return CATEGORIES[1]
+        return CATEGORIES[4]
+    if role == "manager":
         return CATEGORIES[0]
     if role == "conductor":
         return CATEGORIES[2]
-    return CATEGORIES[3] if role in ("worker", "helper", "base") else CATEGORIES[4]
+    if role in ("worker", "helper", "base", "seat", "quick_worker", "manager_fork"):
+        return CATEGORIES[3]
+    return CATEGORIES[4]
+
+
+def _collect_room_claude_sessions(room: Any, since: datetime, until: datetime) -> list[dict[str, Any]]:
+    """Read Claude sessions overlapping [since, until) strictly from Room."""
+    by_id: dict[str, dict[str, Any]] = {}
+
+    ans_open = room.open_sessions(engine="claude", live=False)
+    if not isinstance(ans_open, dict) or ans_open.get("ok") is False or ans_open.get("error"):
+        raise RuntimeError(f"Room.open_sessions(engine='claude') failed: {(ans_open or {}).get('error')}")
+    for row in ans_open.get("items") or ():
+        if isinstance(row, Mapping) and row.get("id"):
+            by_id[str(row["id"])] = dict(row)
+
+    since_ts, until_ts = since.timestamp(), until.timestamp()
+    if hasattr(room, "sessions_overlapping"):
+        cursor: str | None = None
+        seen: set[str] = set()
+        while True:
+            page = room.sessions_overlapping(since_ts, until_ts, engine="claude", limit=200, cursor=cursor)
+            if not isinstance(page, dict) or page.get("ok") is False or page.get("error"):
+                raise RuntimeError(f"Room.sessions_overlapping failed: {(page or {}).get('error')}")
+            for row in page.get("items") or ():
+                if isinstance(row, Mapping) and row.get("id") and row.get("engine") == "claude":
+                    by_id.setdefault(str(row["id"]), dict(row))
+            if not page.get("has_more"):
+                break
+            nxt = page.get("next_cursor")
+            if not isinstance(nxt, str) or not nxt or nxt in seen:
+                raise RuntimeError("Room.sessions_overlapping cursor did not advance")
+            seen.add(nxt)
+            cursor = nxt
+    else:
+        cursor = None
+        seen = set()
+        while True:
+            page = room.sessions_born(since_ts, until_ts, limit=200, cursor=cursor)
+            if not isinstance(page, dict) or page.get("ok") is False or page.get("error"):
+                raise RuntimeError(f"Room.sessions_born failed: {(page or {}).get('error')}")
+            for row in page.get("items") or ():
+                if isinstance(row, Mapping) and row.get("id") and row.get("engine") == "claude":
+                    by_id.setdefault(str(row["id"]), dict(row))
+            if not page.get("has_more"):
+                break
+            nxt = page.get("next_cursor")
+            if not isinstance(nxt, str) or not nxt or nxt in seen:
+                raise RuntimeError("Room.sessions_born cursor did not advance")
+            seen.add(nxt)
+            cursor = nxt
+
+    return [by_id[sid] for sid in sorted(by_id)]
+
+
+def _extract_item_usage(item: Mapping[str, Any]) -> dict[str, int] | None:
+    usage = item.get("usage")
+    if not isinstance(usage, Mapping):
+        return None
+    out: dict[str, int] = {}
+    for k in FIELDS:
+        v = usage.get(k)
+        if type(v) is not int or v < 0:
+            return None
+        out[k] = v
+    return out
 
 
 # @beacon[
 #   id=oc-claude-usage@analyze,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Native per-response usage by session and role. Merges repeated blocks and keeps copied fork history with the base. Applies monthly or admitted annual account evidence to each response's own generation.,
+#   comment=Per-response Claude usage over Room sessions at each session's recorded transcript_path and its sibling subagents folder through claude_records, using Room.session.login and allocator_providers.model_entry.,
 # ]
-def analyze(projects, records, since, until, *, confirmed_only=False):
-    diagnostics = Counter()
-    responses, claims, titles, agent_meta = {}, {}, {}, {}
-    files = sorted(set(projects.glob("*/*.jsonl")) |
-                   set(projects.glob("*/*/subagents/*.jsonl")))
-    diagnostics["transcript_files"] = len(files)
-    # Each file is read only through its initial size: a busy writer cannot make
-    # the scan endless. Different files/host metadata are not an atomic snapshot.
-    for path in files:
-        child = path.parent.name == "subagents"
-        file_sid = path.parents[1].name if child else path.stem
-        file_agent = path.stem.removeprefix("agent-") if child else ""
-        if child:
-            try:
-                meta = json.loads(path.with_suffix(".meta.json").read_text(encoding="utf-8"))
-                agent_meta[(file_sid, file_agent)] = meta
-            except FileNotFoundError:
-                diagnostics["missing_agent_metadata"] += 1
-            except (OSError, ValueError):
-                diagnostics["unreadable_agent_metadata"] += 1
-        # A fork's transcript carries the base's conversation before the fork's typed launch boundary: those records
-        # are the base's API responses (shared rules.fork_origin / fork_boundary_epoch; never parsed from prompt text).
-        from engine.meta.rules import fork_boundary_epoch
-        record = records.get(file_sid) or {}
-        base = fork_base(record)
-        launched = fork_boundary_epoch(record) if base else None
-        seen = []
-        try:
-            with path.open("rb") as handle:
-                remaining = path.stat().st_size
-                line_number = 0
-                while remaining > 0:
-                    line_number += 1
-                    line = handle.readline(remaining)
-                    remaining -= len(line)
-                    if not line:
-                        break
-                    try:
-                        row = json.loads(line)
-                    except (ValueError, UnicodeDecodeError):
-                        diagnostics["malformed_json_lines"] += 1
-                        continue
-                    if not isinstance(row, dict):
-                        diagnostics["non_object_lines"] += 1
-                        continue
-                    sid = row.get("sessionId") or file_sid
-                    if row.get("type") == "custom-title":
-                        titles[sid] = short_title(row.get("customTitle"))
-                    if row.get("type") != "assistant":
-                        continue
-                    msg = row.get("message") or {}
-                    from allocator_providers import model_family_known
-                    model = msg.get("model") or ""
-                    if model_family_known(model) != "claude":
-                        diagnostics["non_claude_assistant_lines"] += 1
-                        continue
-                    at = timestamp(row.get("timestamp"))
-                    if at is None:
-                        diagnostics["assistant_lines_without_timestamp"] += 1
-                        continue
-                    agent = row.get("agentId") or file_agent
-                    if row.get("isSidechain") and not agent:
-                        # Never let an unidentifiable sidechain become Manager.
-                        agent = "unknown-sidechain"
-                    mid = msg.get("id") or row.get("requestId") or row.get("uuid")
-                    if not mid:
-                        diagnostics["assistant_lines_without_identity"] += 1
-                        continue
-                    usage = msg.get("usage")
-                    valid = (isinstance(usage, dict) and all(
-                        isinstance(usage.get(k), int) and not isinstance(usage[k], bool)
-                        and usage[k] >= 0 for k in FIELDS))
-                    seen.append((line_number, mid, sid, agent, at, row.get("requestId"),
-                                 {k: usage[k] for k in FIELDS} if valid else None))
-        except OSError:
-            diagnostics["unreadable_transcript_files"] += 1
-        for line_number, mid, sid, agent, at, request, counts in seen:
-            copied = None
-            if base and launched is not None and at.timestamp() < launched:
-                copied = base
-                diagnostics["copied_response_blocks"] += 1
-            claims.setdefault(mid, []).append((sid, agent, copied))
-            if mid not in responses:
-                responses[mid] = {"sid": sid, "agent": agent, "at": at,
-                                  "request": request or mid, "counts": counts}
+def analyze(
+    room_sessions: Iterable[Mapping[str, Any]],
+    since: datetime,
+    until: datetime,
+) -> dict[str, Any]:
+    """Analyze native Claude usage for supplied Room session rows over [since, until)."""
+    diagnostics: Counter[str] = Counter()
+    responses: dict[tuple[str, str], dict[str, Any]] = {}
+    session_meta: dict[str, Mapping[str, Any]] = {}
+    agent_labels: dict[tuple[str, str], dict[str, Any]] = {}
+    unreadable_agent_labels: list[str] = []
+
+    def _ingest_items(
+        sid: str,
+        session_row: Mapping[str, Any],
+        items: list[dict[str, Any]],
+        *,
+        is_subagent: bool,
+        subagent_meta: Mapping[str, Any] | None = None,
+    ) -> None:
+        for item in items:
+            if item.get("kind") != "assistant":
+                continue
+            model = item.get("model")
+            if not is_claude_model(model):
+                diagnostics["non_claude_assistant_items"] += 1
+                continue
+            at = timestamp(item.get("timestamp"))
+            if at is None:
+                diagnostics["assistant_items_without_timestamp"] += 1
+                continue
+            if not (since <= at < until):
+                continue
+            agent_id = item.get("agent_id") if is_subagent else None
+            if is_subagent and not agent_id:
+                agent_id = "not recorded"
+            mid = str(item.get("message_id") or item.get("id") or "")
+            if not mid:
+                diagnostics["assistant_items_without_identity"] += 1
+                continue
+            counts = _extract_item_usage(item)
+            if counts is None:
+                diagnostics["responses_without_valid_usage_in_window"] += 1
+            dedup_key = (sid, mid)
+            if dedup_key not in responses:
+                responses[dedup_key] = {
+                    "sid": sid,
+                    "agent": agent_id or "",
+                    "at": at,
+                    "counts": counts,
+                }
             else:
-                diagnostics["duplicate_response_blocks"] += 1
-                response = responses[mid]
-                response["at"] = min(response["at"], at)
-                if (sid, agent) != (response["sid"], response["agent"]):
-                    diagnostics["response_identity_conflicts"] += 1
-                if request:
-                    response["request"] = request
+                diagnostics["duplicate_response_items"] += 1
+                prev = responses[dedup_key]
+                prev["at"] = min(prev["at"], at)
                 if counts is not None:
-                    old = response["counts"] or dict.fromkeys(FIELDS, 0)
-                    response["counts"] = {k: max(old[k], counts[k]) for k in FIELDS}
-        if base and launched is not None:
-            diagnostics["fork_boundaries"] += 1
+                    old = prev["counts"] or dict.fromkeys(FIELDS, 0)
+                    prev["counts"] = {k: max(old[k], counts[k]) for k in FIELDS}
+            if is_subagent and subagent_meta is not None:
+                agent_labels[(sid, agent_id or "")] = dict(subagent_meta)
 
-    # A response belongs to the session that made the call: a row inside a session's own region wins over copies of
-    # it, and copies whose base's transcript is gone stay with that base, chasing fork-of-fork copies upward.
-    def owner(mid):
-        rows = claims[mid]
-        own = next((row for row in rows if row[2] is None), None)
-        if own:
-            return own[0], own[1]
-        seen, origin = set(), rows[0][2]
-        while origin not in seen:
-            seen.add(origin)
-            up = next((row[2] for row in rows if row[0] == origin and row[2]), None)
-            if up is None:
-                break
-            origin = up
-        return origin, ""
-    for mid, response in responses.items():
-        response["sid"], response["agent"] = owner(mid)
+    for srow in room_sessions:
+        if not isinstance(srow, Mapping) or not srow.get("id"):
+            continue
+        sid = str(srow["id"])
+        session_meta[sid] = srow
+        tpath = srow.get("transcript_path")
+        if not isinstance(tpath, str) or not tpath.strip():
+            diagnostics["copy_unavailable_sessions"] += 1
+            continue
+        try:
+            records = claude_records.read_records(tpath)
+        except claude_records.CopyUnavailableError:
+            diagnostics["copy_unavailable_sessions"] += 1
+            continue
+        diagnostics["transcript_files"] += 1
+        merged = claude_records.merge_answer(records, include_sidechain=False)
+        _ingest_items(sid, srow, merged, is_subagent=False)
 
-    sessions = {}
-    excluded, unverified, confirmed = empty_totals(), empty_totals(), empty_totals()
-    by_auth = {"confirmed_max": confirmed, "unverified": unverified}
-    scoped_sessions = {kind: set() for kind in by_auth}
-    scoped_requests = {kind: set() for kind in by_auth}
-    manager_confirmed = 0
-    for response in responses.values():
-        if not since <= response["at"] < until:
-            continue
-        sid, agent = response["sid"], response["agent"]
-        record = records.get(sid, {})
-        auth = auth_kind(usage_generation(record, response["at"].timestamp()))
-        if auth == "non_max" or (confirmed_only and auth != "confirmed_max"):
-            excluded["round_trips"] += 1
-            for k in FIELDS:
-                excluded[k] += (response["counts"] or {}).get(k, 0)
-            continue
-        meta = agent_meta.get((sid, agent), {})
-        agent_type = meta.get("agentType") or ""
+        for sub in claude_records.list_subagents(tpath):
+            if sub.get("status") != "ok":
+                diagnostics["unreadable_agent_metadata"] += 1
+                unreadable_agent_labels.append(str(sub.get("error") or sub.get("path")))
+            try:
+                sub_records = claude_records.read_records(sub["path"])
+            except claude_records.CopyUnavailableError:
+                diagnostics["copy_unavailable_subagents"] += 1
+                continue
+            diagnostics["subagent_transcript_files"] += 1
+            sub_merged = claude_records.merge_answer(sub_records, include_sidechain=True)
+            _ingest_items(sid, srow, sub_merged, is_subagent=True, subagent_meta=sub)
+
+    buckets: dict[tuple[str, str], dict[str, Any]] = {}
+    by_login: dict[str, dict[str, Any]] = {}
+    for resp in responses.values():
+        sid, agent = resp["sid"], resp["agent"]
+        srow = session_meta.get(sid, {})
+        login = srow.get("login")
+        login_label = login.strip() if isinstance(login, str) and login.strip() else "not recorded"
+        sub_info = agent_labels.get((sid, agent), {})
+        agent_type = sub_info.get("agent_type") if agent else None
         key = (sid, agent)
-        if key not in sessions:
-            labels = record.get("labels") or {}
-            sessions[key] = {"id": f"cc-{sid}" + (f"/agent-{agent}" if agent else ""),
-                "role": agent_type or ("native subagent" if agent else record.get("role") or "unknown"),
-                "program": record.get("program") or labels.get("program_core") or "",
-                "title": short_title(meta.get("description") if agent else
-                                     labels.get("title") or record.get("title") or titles.get(sid)),
-                "category": classify(record, agent, agent_type), "auth": auth,
-                **empty_totals(), "requests": set()}
-            sessions[key]["sessions"] = 1
-        item = sessions[key]
-        if item["auth"] != auth:
-            item["auth"] = "mixed"
-        item["requests"].add(response["request"])
-        scoped_sessions[auth].add(key)
-        scoped_requests[auth].add((key, response["request"]))
-        if response["counts"] is None:
-            diagnostics["responses_without_valid_usage_in_window"] += 1
+        if key not in buckets:
+            if agent:
+                title = short_title(sub_info.get("label") or "label not known")
+                role_text = agent_type or "label not known"
+                display_id = f"{sid}/agent-{agent}"
+            else:
+                title = short_title(srow.get("label") or "")
+                role_text = str(srow.get("role") or "not recorded")
+                display_id = sid
+            buckets[key] = {
+                "id": display_id,
+                "role": role_text,
+                "program": str(srow.get("program") or ""),
+                "login": login_label,
+                "title": title,
+                "category": classify(srow, agent or None, agent_type),
+                **empty_totals(),
+            }
+            buckets[key]["sessions"] = 1
+        item = buckets[key]
+        item["round_trips"] += 1
+        login_bucket = by_login.setdefault(login_label, empty_totals())
+        login_bucket["round_trips"] += 1
         for k in FIELDS:
-            count = (response["counts"] or {}).get(k, 0)
+            count = (resp["counts"] or {}).get(k, 0)
             item[k] += count
-            by_auth[auth][k] += count
-            if auth == "confirmed_max" and item["category"] == CATEGORIES[0]:
-                manager_confirmed += count
+            login_bucket[k] += count
 
     categories = {name: {"category": name, **empty_totals()} for name in CATEGORIES}
     total = empty_totals()
-    for item in sessions.values():
-        item["round_trips"] = len(item.pop("requests"))
+    login_sessions: dict[str, set[tuple[str, str]]] = {}
+    for key, item in buckets.items():
         item["total_tokens"] = sum(item[k] for k in FIELDS)
-        for destination in (categories[item["category"]], total):
+        login_sessions.setdefault(item["login"], set()).add(key)
+        for dest in (categories[item["category"]], total):
             for k in total:
-                destination[k] += item[k]
-    for auth, bucket in by_auth.items():
-        bucket.update(sessions=len(scoped_sessions[auth]), round_trips=len(scoped_requests[auth]))
-    for bucket in (confirmed, unverified, excluded):
+                dest[k] += item[k]
+    for login_label, bucket in by_login.items():
+        bucket["sessions"] = len(login_sessions.get(login_label, ()))
         bucket["total_tokens"] = sum(bucket[k] for k in FIELDS)
-    for item in [*categories.values(), *sessions.values()]:
+
+    for item in [*categories.values(), *buckets.values()]:
         item["share_percent"] = 100 * item["total_tokens"] / total["total_tokens"] if total["total_tokens"] else 0
         item["cache_read_share_percent"] = 100 * item[FIELDS[0]] / total[FIELDS[0]] if total[FIELDS[0]] else 0
+
     manager = categories[CATEGORIES[0]]
-    return {"since": since.isoformat(), "until": until.isoformat(),
-            "method": "native per-response usage; maximum counters across repeated blocks; a fork measures only its own responses",
-            "confirmed_only": confirmed_only, "categories": list(categories.values()),
-            "total": total, "confirmed_max": confirmed, "auth_unverified": unverified,
-            "excluded": excluded, "manager_share_percent": manager["share_percent"],
-            "manager_confirmed_max_share_percent": (100 * manager_confirmed / confirmed["total_tokens"]
-                                                     if confirmed["total_tokens"] else None),
-            "top_sessions": sorted(sessions.values(), key=lambda s: (-s["total_tokens"], s["id"]))[:10],
-            "diagnostics": dict(diagnostics)}
+    return {
+        "since": since.isoformat(),
+        "until": until.isoformat(),
+        "method": "Room Claude sessions at recorded transcript_path + sibling subagents through claude_records",
+        "categories": list(categories.values()),
+        "total": total,
+        "by_login": by_login,
+        "manager_share_percent": manager["share_percent"],
+        "top_sessions": sorted(buckets.values(), key=lambda s: (-s["total_tokens"], s["id"]))[:10],
+        "diagnostics": dict(diagnostics),
+        "unreadable_agent_labels": unreadable_agent_labels,
+    }
 
 
-def render(report):
-    lines = [f"Window UTC: [{report['since']}, {report['until']})",
-             "Recorded native Claude tokens (unweighted; not money or a quota formula).",
-             "Category | Sessions | Trips | Cache read | Cache write | Uncached input | Output | Total | Share | Read share"]
-    for row in [*report["categories"], {"category": "TOTAL", **report["total"],
-                                      "share_percent": 100, "cache_read_share_percent": 100}]:
-        values = [row["category"], *[f"{row[k]:,}" for k in ("sessions", "round_trips", *FIELDS, "total_tokens")],
-                  f"{row['share_percent']:.2f}%", f"{row['cache_read_share_percent']:.2f}%"]
+def render(report: Mapping[str, Any]) -> str:
+    lines = [
+        f"Window UTC: [{report['since']}, {report['until']})",
+        "Recorded native Claude tokens from Room sessions (unweighted; not money or a quota formula).",
+        "Category | Sessions | Trips | Cache read | Cache write | Uncached input | Output | Total | Share | Read share",
+    ]
+    for row in [
+        *report["categories"],
+        {"category": "TOTAL", **report["total"], "share_percent": 100, "cache_read_share_percent": 100},
+    ]:
+        values = [
+            row["category"],
+            *[f"{row[k]:,}" for k in ("sessions", "round_trips", *FIELDS, "total_tokens")],
+            f"{row['share_percent']:.2f}%",
+            f"{row['cache_read_share_percent']:.2f}%",
+        ]
         lines.append(" | ".join(values))
-    lines.append(f"Auth-unverified native usage: {report['auth_unverified']['total_tokens']:,} tokens; "
-                 f"excluded by scope: {report['excluded']['total_tokens']:,} tokens.")
-    share = report["manager_confirmed_max_share_percent"]
-    lines.append("Manager share among confirmed Max only: " + (f"{share:.2f}%" if share is not None else "unknown"))
+    if report.get("by_login"):
+        login_parts = [
+            f"{login}: {bucket['total_tokens']:,} tokens ({bucket['sessions']} sessions)"
+            for login, bucket in sorted(report["by_login"].items())
+        ]
+        lines.append("By Room login: " + "; ".join(login_parts))
     lines.append("Top 10 (native subagents are separate sessions):")
     for item in report["top_sessions"]:
-        lines.append(f"{item['total_tokens']:,} ({item['share_percent']:.2f}%) | {item['id']} | "
-                     f"{item['role']} | {item['program'] or '—'} | {item['title'] or '—'}")
+        lines.append(
+            f"{item['total_tokens']:,} ({item['share_percent']:.2f}%) | {item['id']} | "
+            f"{item['role']} | {item['login']} | {item['program'] or '—'} | {item['title'] or '—'}"
+        )
     lines.append("Diagnostics: " + json.dumps(report["diagnostics"], sort_keys=True))
-    lines.append("Coverage: local retained native responses only; excludes OpenCode/Refine API routes. "
-                 "Unknown auth stays visible. Missing/deleted/failed or auxiliary calls may be absent; "
-                 "live files are not one atomic snapshot. Token shares are not weekly-quota shares.")
+    if report.get("unreadable_agent_labels"):
+        lines.append("Unreadable subagent metadata (label not known): " + "; ".join(report["unreadable_agent_labels"]))
     return "\n".join(lines)
 
 
@@ -396,18 +360,17 @@ def render(report):
 #   id=oc-claude-usage@main,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Read-only native Claude usage by role and time window, with authenticated monthly and enrolled annual calls in the same confirmed totals. Forks get only their own responses; no credential files or host controls are read.,
+#   comment=Read-only native Claude usage by role and time window over Room sessions at each recorded transcript_path and its sibling subagents folder through claude_records; login from Room.session.login, model family from allocator_providers.model_entry.,
 # ]
-def main(argv=None):
-    parser = argparse.ArgumentParser(prog="oc.sh claude_usage", description=__doc__,
-                                     formatter_class=argparse.RawDescriptionHelpFormatter)
+def main(argv: list[str] | None = None, *, room: Any = None) -> int:
+    parser = argparse.ArgumentParser(
+        prog="oc.sh claude_usage",
+        description=__doc__,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
     parser.add_argument("--hours", type=float, default=72)
     parser.add_argument("--since", help="inclusive ISO timestamp with timezone; overrides --hours")
     parser.add_argument("--until", help="exclusive ISO timestamp with timezone; default now")
-    parser.add_argument("--projects-root", type=Path, default=Path.home() / ".claude/projects")
-    parser.add_argument("--host-db", type=Path, default=Path.home() /
-                        ".local/state/opencode-companion/claude-headless/host.sqlite3")
-    parser.add_argument("--confirmed-only", action="store_true", help="exclude auth-unverified native sessions too")
     parser.add_argument("--json", action="store_true")
     args = parser.parse_args(argv)
     if not math.isfinite(args.hours) or args.hours <= 0:
@@ -421,15 +384,17 @@ def main(argv=None):
         parser.error("--hours is too large")
     if since is None or since >= until:
         parser.error("--since requires an ISO timestamp with timezone earlier than --until")
-    if not args.projects_root.is_dir():
-        parser.error("native projects root does not exist")
+
+    from engine.room import Room
+
+    owned = room is None
+    active_room = Room.open() if owned else room
     try:
-        records = read_host(args.host_db, since=since.timestamp())
-        report = analyze(args.projects_root, records, since, until, confirmed_only=args.confirmed_only)
-    except (OSError, sqlite3.Error, ValueError):
-        # Database parse errors must never echo private record contents.
-        print("claude_usage: cannot read native transcripts/host metadata", file=sys.stderr)
-        return 1
+        room_sessions = _collect_room_claude_sessions(active_room, since, until)
+        report = analyze(room_sessions, since, until)
+    finally:
+        if owned:
+            active_room.store.close()
     print(json.dumps(report, indent=2) if args.json else render(report))
     return 0 if report["total"]["round_trips"] else 1
 

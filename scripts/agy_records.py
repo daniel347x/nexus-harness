@@ -1,11 +1,12 @@
 """Pure, stateless decoder for native Antigravity/Neon transcript_full.jsonl files.
 
-Opens only the caller-supplied regular transcript path and optional retained
-display root (results/<rid>/{manifest.json, original.bin}), validates strictly
+Opens only the caller-supplied regular transcript path, reads any live retained
+tool body solely through Unit 3's one read ``agy_result_codec.retained_body(run_dir,
+tool_call_id)`` keyed by the row's typed tool call id, validates strictly
 increasing step_index order, computes deterministic UUIDv5 row identities,
-reconstructs pre-cutover chunked tool results with SHA-256 verification, and
-never scans directories, reads ambient environment overrides, or queries state
-databases.
+reconstructs pre-cutover chunked tool results with chunk range/digest checks,
+and never scans directories, reads ambient environment overrides, inspects
+Unit 3's retained layout or delivery queue record, or queries state databases.
 """
 from __future__ import annotations
 
@@ -75,7 +76,7 @@ class AgyReadError(AgyRecordError):
 
 
 class AgyIntegrityError(AgyRecordError):
-    """Chunk reconstruction or retained manifest/original verification failed."""
+    """Chunk reconstruction or retained body UTF-8 verification failed."""
 
     def __init__(self, message: str, *, path: str | None = None, line: int | None = None) -> None:
         super().__init__("integrity_mismatch", message, path=path, line=line)
@@ -348,90 +349,27 @@ def read_transcript(path: str | Path | None) -> list[tuple[int, int, str, dict[s
     return entries
 
 
-def _parse_manifest(manifest_path: Path, rid: str) -> dict[str, Any]:
-    try:
-        raw = manifest_path.read_bytes()
-        manifest = json.loads(raw.decode("utf-8"))
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
-        raise AgyIntegrityError(
-            f"integrity_mismatch: unreadable retained manifest {manifest_path}: {exc}",
-            path=str(manifest_path),
-        ) from exc
-    if not isinstance(manifest, dict):
-        raise AgyIntegrityError(
-            f"integrity_mismatch: retained manifest is not an object: {manifest_path}",
-            path=str(manifest_path),
-        )
-    if manifest.get("result_id") != rid:
-        raise AgyIntegrityError(
-            f"integrity_mismatch: retained manifest result_id {manifest.get('result_id')!r} != {rid!r}",
-            path=str(manifest_path),
-        )
-    source_bytes = manifest.get("source_bytes")
-    source_sha = manifest.get("source_sha256")
-    if type(source_bytes) is not int or source_bytes < 0:
-        raise AgyIntegrityError(
-            f"integrity_mismatch: invalid source_bytes in {manifest_path}",
-            path=str(manifest_path),
-        )
-    if (
-        not isinstance(source_sha, str)
-        or len(source_sha) != 64
-        or not all(char in _HEX_CHARS for char in source_sha)
-    ):
-        raise AgyIntegrityError(
-            f"integrity_mismatch: invalid source_sha256 in {manifest_path}",
-            path=str(manifest_path),
-        )
-    return manifest
-
-
-def _read_retained_manifest(retained: Path | str | None, rid: str) -> dict[str, Any] | None:
-    if retained is None or not rid:
+def _read_retained_original(retained: Path | str | None, tool_call_id: str | None) -> tuple[str, int] | None:
+    """Read one live retained tool body exclusively through Unit 3's agy_result_codec.retained_body."""
+    if retained is None or not tool_call_id:
         return None
-    manifest_path = Path(retained) / "results" / rid / "manifest.json"
-    if not manifest_path.exists():
+    from claude_headless import agy_result_codec
+
+    raw = agy_result_codec.retained_body(retained, tool_call_id)
+    if raw is None:
         return None
-    return _parse_manifest(manifest_path, rid)
-
-
-def _read_retained_original(retained: Path | str | None, rid: str) -> tuple[str | None, dict[str, Any] | None]:
-    """Read and verify results/<rid>/{manifest.json, original.bin} when retained is supplied."""
-    if retained is None or not rid:
-        return None, None
-    directory = Path(retained) / "results" / rid
-    manifest_path = directory / "manifest.json"
-    original_path = directory / "original.bin"
-    has_manifest = manifest_path.exists()
-    has_original = original_path.exists()
-    if not has_manifest and not has_original:
-        return None, None
-    if not has_manifest or not has_original:
+    if not isinstance(raw, (bytes, bytearray)):
         raise AgyIntegrityError(
-            f"integrity_mismatch: incomplete retained entry under {directory}",
-            path=str(directory),
+            f"integrity_mismatch: retained_body for {tool_call_id} returned {type(raw).__name__}, expected bytes"
         )
-    manifest = _parse_manifest(manifest_path, rid)
+    raw_bytes = bytes(raw)
     try:
-        raw = original_path.read_bytes()
-    except OSError as exc:
-        raise AgyIntegrityError(
-            f"integrity_mismatch: unreadable retained original {original_path}: {exc}",
-            path=str(original_path),
-        ) from exc
-    if len(raw) != manifest["source_bytes"] or sha(raw) != manifest["source_sha256"]:
-        raise AgyIntegrityError(
-            f"integrity_mismatch: retained original length or SHA-256 mismatch at {original_path}",
-            path=str(original_path),
-        )
-    try:
-        text = raw.decode("utf-8")
+        text = raw_bytes.decode("utf-8")
     except UnicodeDecodeError as exc:
         raise AgyIntegrityError(
-            f"integrity_mismatch: retained original is not valid UTF-8 at {original_path}: {exc}",
-            path=str(original_path),
+            f"integrity_mismatch: retained body for {tool_call_id} is not valid UTF-8: {exc}"
         ) from exc
-    return text, manifest
+    return text, len(raw_bytes)
 
 
 def _tool_body(
@@ -448,27 +386,30 @@ def _tool_body(
     typed = native_row.get("tool_calls")
     calls = [call for call in typed if isinstance(call, dict)] if isinstance(typed, list) else []
     item = calls[min(block, len(calls) - 1)] if calls else {}
-    callid = item.get("id")
+    raw_callid = item.get("id")
+    if not raw_callid:
+        raw_callid = native_row.get("tool_call_id") or native_row.get("toolCallId")
+    callid = raw_callid if isinstance(raw_callid, str) and raw_callid else None
     name = item.get("name") or "unknown tool"
-    if not callid:
-        callid = native_row.get("tool_call_id") or native_row.get("toolCallId")
     committed = "\n".join(content_texts(native_row.get("content")))
     pointer = _RESULT_POINTER_RE.search(committed)
-    if not callid and pointer and chunks_by_result.get(pointer[1]):
-        callid = chunks_by_result[pointer[1]][0]["call"]
     if callid and planned and callid in planned:
         item = {**planned[callid], **item}
         name = item.get("name") or name
     args = item.get("args", item.get("input"))
     input_text = canonical(args) if "args" in item or "input" in item else None
-    candidates = [
-        candidate_rid
-        for candidate_rid, chunk_list in chunks_by_result.items()
-        if chunk_list
-        and chunk_list[0]["native"] == native_session_id
-        and chunk_list[0]["call"] == callid
-    ]
-    rid = pointer[1] if pointer else (candidates[0] if len(candidates) == 1 else None)
+    candidates = (
+        [
+            candidate_rid
+            for candidate_rid, chunk_list in chunks_by_result.items()
+            if chunk_list
+            and chunk_list[0]["native"] == native_session_id
+            and chunk_list[0]["call"] == callid
+        ]
+        if callid
+        else []
+    )
+    rid = candidates[0] if len(candidates) == 1 else (pointer[1] if pointer else None)
 
     output: str = committed
     output_source = "committed-step"
@@ -476,43 +417,32 @@ def _tool_body(
     preview_label: str | None = None
     output_bytes: int | None = None
 
-    if rid:
-        rid_chunks = chunks_by_result.get(rid) or []
-        resolved_from_chunks = False
-        if rid_chunks and not _is_consistent_partial_chunks(rid_chunks):
-            raw = _reconstruct(rid_chunks)
-            assert raw is not None
-            manifest = _read_retained_manifest(retained, rid)
-            if manifest is not None and (
-                len(raw) != manifest["source_bytes"] or sha(raw) != manifest["source_sha256"]
-            ):
-                raise AgyIntegrityError(
-                    f"integrity_mismatch: transcript chunks for {rid} disagree with retained manifest"
-                )
-            try:
-                output = raw.decode("utf-8")
-            except UnicodeDecodeError as exc:
-                raise AgyIntegrityError(
-                    f"integrity_mismatch: reconstructed transcript chunks for {rid} are not valid UTF-8: {exc}"
-                ) from exc
-            output_source = "transcript-chunks"
-            output_bytes = len(raw)
-            resolved_from_chunks = True
+    resolved_from_chunks = False
+    rid_chunks = chunks_by_result.get(rid) or [] if rid else []
+    if rid and rid_chunks and not _is_consistent_partial_chunks(rid_chunks):
+        raw = _reconstruct(rid_chunks)
+        assert raw is not None
+        try:
+            output = raw.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise AgyIntegrityError(
+                f"integrity_mismatch: reconstructed transcript chunks for {rid} are not valid UTF-8: {exc}"
+            ) from exc
+        output_source = "transcript-chunks"
+        output_bytes = len(raw)
+        resolved_from_chunks = True
 
-        if not resolved_from_chunks:
-            retained_text, retained_manifest = _read_retained_original(retained, rid)
-            if retained_text is not None:
-                output = retained_text
-                output_source = "retained-original"
-                output_bytes = retained_manifest["source_bytes"] if retained_manifest else len(
-                    retained_text.encode("utf-8")
-                )
-            else:
-                output = "tool output not known"
-                output_source = "not_known"
-                preview = committed
-                preview_label = "preview"
-                output_bytes = len(output.encode("utf-8"))
+    if not resolved_from_chunks:
+        retained_entry = _read_retained_original(retained, callid)
+        if retained_entry is not None:
+            output, output_bytes = retained_entry
+            output_source = "retained-original"
+        elif pointer is not None or bool(rid_chunks):
+            output = "tool output not known"
+            output_source = "not_known"
+            preview = committed
+            preview_label = "preview"
+            output_bytes = len(output.encode("utf-8"))
 
     if output_bytes is None:
         output_bytes = len(output.encode("utf-8"))
@@ -647,7 +577,7 @@ def _event_row(
 #   id=agy_records@read_conversation,
 #   slice_labels=opc-v2-reader,opc-usage-store,
 #   kind=ast,
-#   comment=The one Neon decoder: transcript_full.jsonl at its recorded path only; no scan, no environment override, no engine-state call.,
+#   comment=The one Neon decoder: transcript_full.jsonl at its recorded path only and live retained bodies solely through Unit 3 agy_result_codec.retained_body keyed by typed tool_call_id; no scan, no environment override, no engine-state call.,
 # ]
 def read_conversation(
     transcript_path: str | Path | None,
