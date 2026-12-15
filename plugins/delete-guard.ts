@@ -1,44 +1,62 @@
-/** The delete guard on OpenCode's shell tool (docs/delete-guard.md): the same check, switch and reviewer as the
- * Claude host's hook. A command holding a delete token, while the switch is not off, goes to the Python check
- * (`scripts/oc_delete_guard.py bridge`); its refusal is answered through the permission hook, so nothing in the
- * command runs. Every other call is untouched: one regular expression, no process, no file read. */
-import { spawn } from "node:child_process"
-import { readFile } from "node:fs/promises"
+/**
+ * Effect-native delete guard on OpenCode's shell tool.
+ *
+ * A shell command holding a delete token (`PREFILTER`), while the static switch in
+ * `config/delete-guard.json` is not `off`, gathers the session's own `parentID` chain nearest-first
+ * via `ctx.session.get` (cycle-checked, zero launch-metadata reads) and runs
+ * `scripts/oc_delete_guard.py bridge` through `plugins/index.ts`'s Effect-native `runScopedJSON`
+ * (zero local subprocess deadlines; fiber interruption kills `-pgid` and reaps uninterruptibly).
+ *
+ * Rejections fail directly in `execute.before` via `Tool.Error` on the call's own id (direct and
+ * nested `tool.call` invocations alike) in `enforce` mode — including on unreadable config,
+ * session-read failure, bridge failure, or malformed bridge response — while logging visibly in
+ * `shadow` and every mode without ever refusing in `shadow` or `off`.
+ */
+import { readFileSync } from "node:fs"
 import { homedir } from "node:os"
 import { join, posix } from "node:path"
+import { Effect } from "effect"
+import { Tool } from "@opencode/plugin/effect"
 import { sourceRoot } from "./source-context.ts"
 
-const BRIDGE_DEADLINE_MS = 15_000
 /** scripts/claude_headless/delete_guard.py's PREFILTER, character for character (test_delete_guard.mjs checks). */
 export const PREFILTER = /\brm\b|rmdir|-delete|rmtree|rimraf|\bclean\b|worktree\s+remove|--delete|Remove-Item|\brd\s|rmSync|fs\.rm/i
+
 const MODES = new Set(["off", "shadow", "enforce"])
-export const BRIDGE_FAILED = "Refused by the delete guard: this command holds a delete, and the guard's check could not " +
+
+export const BRIDGE_FAILED =
+  "Refused by the delete guard: this command holds a delete, and the guard's check could not " +
   "run (its bridge failed), so it is refused rather than allowed unread. Nothing in this command ran. Delete only " +
-  "inside your own scratch or worktree, or report it to whoever started you."
+  "inside your own scratch or worktree, or ask Desk via `oc.sh ask \"role:desk\"`."
 
-const record = (value: unknown): value is Record<string, any> => value !== null && typeof value === "object" && !Array.isArray(value)
-const unwrap = (value: any) => record(value) && "data" in value ? value.data : value
+const record = (value: unknown): value is Record<string, any> =>
+  value !== null && typeof value === "object" && !Array.isArray(value)
+const unwrap = (value: any) => (record(value) && "data" in value ? value.data : value)
+const errorText = (error: unknown): string => (error instanceof Error ? error.message : String(error))
 
-export function statePath(): string {
-  return process.env.DELETE_GUARD_STATE_DIR || join(homedir(), ".local/state/opencode-companion/delete-guard")
-}
-
-/** The live switch (state mode.json), else the repository default (config/delete-guard.json), else off: read on
- * every call that holds a delete token, so a mode change needs no restart. */
 // @beacon[
 //   id=delete-guard@readMode,
-//   slice_labels=opc-claude-seats,opc-runtime-code,opc-delete-guard,
+//   slice_labels=opc-claude-seats,opc-runtime-code,opc-delete-guard,opc-opencode-sessions,
 //   kind=ast,
-//   comment=Reads the live external delete-guard switch (state mode.json) falling back to startup-pinned sourceRoot()/config/delete-guard.json on every OpenCode shell call matching PREFILTER (stays pinned because live mode is external and to avoid duplicating published_source in TypeScript).,
+//   comment=Single isolated delete-guard mode reader (swappable to Room N-3 delete_guard_mode once built): reads mode solely from admitted sourceRoot()/config/delete-guard.json and throws visibly on any missing, unreadable, malformed, or invalid config (fail closed; zero sidecar override or silent fallback).,
 // ]
-export async function readMode(paths = [join(statePath(), "mode.json"), join(sourceRoot(), "config/delete-guard.json")]): Promise<string> {
-  for (const path of paths) {
-    try {
-      const value = JSON.parse(await readFile(path, "utf8"))
-      if (record(value) && MODES.has(value.mode)) return value.mode
-    } catch { /* unreadable or malformed: the next source */ }
+export function readMode(configPath: string = join(sourceRoot(), "config", "delete-guard.json")): string {
+  let raw: string
+  try {
+    raw = readFileSync(configPath, "utf8")
+  } catch (error: any) {
+    throw new Error(`cannot read ${configPath}: ${error?.code || errorText(error)}`)
   }
-  return "off"
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(raw)
+  } catch (error: any) {
+    throw new Error(`${configPath}: not valid JSON (${errorText(error)})`)
+  }
+  if (!record(parsed) || typeof parsed.mode !== "string" || !MODES.has(parsed.mode)) {
+    throw new Error(`${configPath}: mode must be one of off|shadow|enforce`)
+  }
+  return parsed.mode
 }
 
 /** The folder OpenCode starts a shell call in: its workdir (relative to the session folder; `~` is the home
@@ -55,85 +73,174 @@ export function startFolder(workdir: unknown, base: unknown): string | null {
   return workdir === undefined || workdir === null || workdir === "" ? root : folder(workdir, root)
 }
 
-export function processJSON(command: string, args: string[], input: any, timeout: number): Promise<any> {
-  return new Promise((resolve, reject) => {
-    const child = spawn(command, args, { stdio: ["pipe", "pipe", "pipe"] })
-    let output = "", error = ""
-    const timer = setTimeout(() => { child.kill(); reject(new Error("the delete guard's bridge exceeded its deadline")) }, timeout)
-    child.stdout.setEncoding("utf8").on("data", (text) => { output += text })
-    child.stderr.setEncoding("utf8").on("data", (text) => { error += text })
-    child.on("error", (failure) => { clearTimeout(timer); reject(failure) })
-    child.stdin.on("error", () => {})
-    child.on("close", (code) => {
-      clearTimeout(timer)
-      if (code !== 0) { reject(new Error(error || `the delete guard's bridge exited ${code}`)); return }
-      try { resolve(JSON.parse(output)) } catch (failure) { reject(failure) }
+function invokeScopedJSON(command: string, args: readonly string[], stdinPayload?: unknown): Effect.Effect<any, Error> {
+  return Effect.gen(function* () {
+    const mod = yield* Effect.tryPromise({
+      try: () => import("./index.ts"),
+      catch: (err) => (err instanceof Error ? err : new Error(String(err))),
     })
-    child.stdin.end(JSON.stringify(input))
+    return yield* mod.runScopedJSON(command, args, stdinPayload)
   })
 }
 
-export async function bridge(request: any): Promise<any> {
-  return processJSON("python3", [join(sourceRoot(), "scripts/oc_delete_guard.py"), "bridge"], request, BRIDGE_DEADLINE_MS)
+function asEffect<T>(thunk: () => Effect.Effect<T, unknown>): Effect.Effect<T, Error> {
+  return Effect.gen(function* () {
+    let eff: Effect.Effect<T, unknown>
+    try {
+      eff = thunk()
+    } catch (err) {
+      return yield* Effect.fail(err instanceof Error ? err : new Error(String(err)))
+    }
+    return yield* eff.pipe(
+      Effect.catch((err) => Effect.fail(err instanceof Error ? err : new Error(String(err)))),
+    )
+  })
+}
+
+/** Walk OpenCode's first-class `parentID` chain nearest-first via `ctx.session.get` (cycle-checked). */
+export function gatherSessionChain(
+  ctx: any,
+  sessionID: unknown,
+): Effect.Effect<{ chain: string[]; directory: string | null }, Error> {
+  return Effect.gen(function* () {
+    if (typeof sessionID !== "string" || !sessionID) {
+      return yield* Effect.fail(new Error("missing or non-string sessionID"))
+    }
+    if (!ctx?.session || typeof ctx.session.get !== "function") {
+      return yield* Effect.fail(new Error("ctx.session.get is unavailable"))
+    }
+    const seen = new Set<string>()
+    const chain: string[] = []
+    let current: string | undefined = sessionID
+    let directory: string | null = null
+    while (current) {
+      if (seen.has(current)) {
+        return yield* Effect.fail(new Error(`session parentID cycle at ${current}`))
+      }
+      seen.add(current)
+      chain.push(current)
+      const session = unwrap(yield* asEffect<any>(() => ctx.session.get({ sessionID: current })))
+      if (!record(session) || session.id !== current) {
+        return yield* Effect.fail(new Error(`ctx.session.get(${current}) returned malformed session`))
+      }
+      if (chain.length === 1) {
+        const locDir = record(session.location) && typeof session.location.directory === "string" ? session.location.directory : null
+        const rawDir = typeof session.directory === "string" ? session.directory : null
+        directory = locDir ?? rawDir
+      }
+      const parent = session.parentID
+      if (parent === undefined || parent === null || parent === "") break
+      if (typeof parent !== "string") {
+        return yield* Effect.fail(new Error(`session ${current} has non-string parentID`))
+      }
+      current = parent
+    }
+    return { chain, directory }
+  })
+}
+
+export function bridge(request: unknown, options: { run?: typeof invokeScopedJSON; scriptPath?: string } = {}): Effect.Effect<any, Error> {
+  const run = options.run ?? invokeScopedJSON
+  const scriptPath = options.scriptPath ?? join(sourceRoot(), "scripts", "oc_delete_guard.py")
+  return asEffect<any>(() => run("python3", [scriptPath, "bridge"], request))
 }
 
 // @beacon[
-//   id=delete-guard@setupDeleteGuard,
-//   slice_labels=opc-claude-seats,opc-delete-guard,
+//   id=delete-guard@effectDeleteGuard,
+//   slice_labels=opc-claude-seats,opc-delete-guard,opc-opencode-sessions,
 //   kind=ast,
-//   comment=The OpenCode side of the delete guard: on every shell call, a command with a delete token while the switch is not off goes through the shared Python check (bridge) with its start folder and session context; a refusal is answered deny by the permission hook with the guard's message. A failed bridge refuses in enforce (never allows a delete unread) and passes in shadow; a guard failure never breaks a step.,
+//   comment=Effect-native execute.before direct Tool.Error delete guard: checks PREFILTER on shell calls, reads static mode fail-closed from config/delete-guard.json, gathers OpenCode's first-class parentID chain via ctx.session.get, invokes scripts/oc_delete_guard.py bridge through runScopedJSON with zero local deadlines, rejects directly with Tool.Error in enforce mode on deny or any read/parse/bridge error, and logs visibly in shadow and every mode.,
 // ]
-export async function setupDeleteGuard(ctx: any, options: any = {}): Promise<() => void> {
-  const refused = new Map<string, string>()
-  const check = options.bridge ?? bridge
-  const mode = options.mode ?? readMode
-  const key = (session: unknown, call: unknown) => typeof session === "string" && typeof call === "string"
-    ? JSON.stringify([session, call]) : null
-  await ctx.tool.hook("execute.before", async (event: any) => {
-    try {
-      if (event?.tool !== "shell") return
-      const id = key(event.sessionID, event.id)
-      if (id === null) return
-      refused.delete(id)
-      const input = record(event.input) ? event.input : {}
-      const command = input.command ?? input.cmd
-      if (typeof command !== "string" || !PREFILTER.test(command)) return
-      const current = await mode()
-      if (current === "off") return
-      let session: any = {}
-      try { session = unwrap(await ctx.session.get({ sessionID: event.sessionID })) ?? {} } catch {}
-      const metadata = record(session?.metadata) ? session.metadata : {}
-      const cwd = startFolder(input.workdir ?? input.cwd, session?.directory ?? ctx.location?.directory)
-      const context: Record<string, unknown> = { title: session?.title }
-      for (const name of ["launcher", "row", "kind", "parent_seat", "role", "program", "socket", "agent"]) {
-        if (metadata[name] !== undefined) context[name] = metadata[name]
-      }
-      let answer: any
-      try {
-        answer = await check({ command, cwd, session: event.sessionID, backend: "opencode", context })
-      } catch {
-        answer = current === "enforce" ? { deny: true, message: BRIDGE_FAILED } : null
-      }
-      if (answer?.deny === true && typeof answer.message === "string") refused.set(id, answer.message)
-    } catch { /* A guard failure never breaks a step. */ }
+export function effectDeleteGuard(ctx: any, options: any = {}) {
+  const readCurrentMode: () => string = options.mode ?? (() => readMode(options.configPath))
+  const callBridge = options.bridge ?? ((request: unknown) => bridge(request, options))
+
+  return Effect.gen(function* () {
+    yield* ctx.tool.hook("execute.before", (event: any) =>
+      Effect.gen(function* () {
+        if (!event || event.tool !== "shell") return
+        const input = record(event.input) ? event.input : {}
+        const command = input.command ?? input.cmd
+        if (typeof command !== "string" || !PREFILTER.test(command)) return
+
+        let current: string
+        try {
+          current = readCurrentMode()
+        } catch (err) {
+          const reason = errorText(err)
+          console.warn(`delete-guard: cannot read mode (${reason}); failing closed`)
+          return yield* Effect.fail(
+            new Tool.Error({
+              message: `Refused by the delete guard: cannot read config/delete-guard.json (${reason}). Nothing in this command ran.`,
+            }),
+          )
+        }
+        if (!MODES.has(current)) {
+          const reason = `invalid mode ${JSON.stringify(current)}`
+          console.warn(`delete-guard: cannot read mode (${reason}); failing closed`)
+          return yield* Effect.fail(
+            new Tool.Error({
+              message: `Refused by the delete guard: cannot read config/delete-guard.json (${reason}). Nothing in this command ran.`,
+            }),
+          )
+        }
+        if (current === "off") return
+
+        const sessionResult = yield* gatherSessionChain(ctx, event.sessionID).pipe(
+          Effect.map((info) => ({ ok: true as const, info })),
+          Effect.catch((err) => Effect.succeed({ ok: false as const, reason: errorText(err) })),
+        )
+        if (!sessionResult.ok) {
+          console.warn(`delete-guard [${current}]: cannot read session chain (${sessionResult.reason})`)
+          if (current === "enforce") {
+            return yield* Effect.fail(
+              new Tool.Error({
+                message: `Refused by the delete guard: cannot verify session lineage (${sessionResult.reason}). Nothing in this command ran.`,
+              }),
+            )
+          }
+          return
+        }
+
+        const cwd = startFolder(input.workdir ?? input.cwd, sessionResult.info.directory ?? ctx.location?.directory)
+        const request = {
+          command,
+          cwd,
+          session: event.sessionID,
+          chain: sessionResult.info.chain,
+          backend: "opencode",
+        }
+
+        const bridgeResult = yield* asEffect<any>(() => callBridge(request)).pipe(
+          Effect.map((answer) => ({ ok: true as const, answer })),
+          Effect.catch((err) => Effect.succeed({ ok: false as const, reason: errorText(err) })),
+        )
+        if (!bridgeResult.ok || !record(bridgeResult.answer) || typeof bridgeResult.answer.deny !== "boolean") {
+          const reason = bridgeResult.ok ? "malformed bridge response" : bridgeResult.reason
+          console.warn(`delete-guard [${current}]: bridge failed (${reason})`)
+          if (current === "enforce") {
+            return yield* Effect.fail(new Tool.Error({ message: `${BRIDGE_FAILED} (${reason})` }))
+          }
+          return
+        }
+
+        const answer = bridgeResult.answer
+        if (answer.deny === true) {
+          const message = typeof answer.message === "string" && answer.message ? answer.message : BRIDGE_FAILED
+          console.warn(`delete-guard [${current}]: ${answer.outcome ?? "refused"}: ${message}`)
+          if (current === "enforce") {
+            return yield* Effect.fail(new Tool.Error({ message }))
+          }
+          return
+        }
+
+        if (typeof answer.outcome === "string" && answer.outcome !== "pass") {
+          console.warn(`delete-guard [${current}]: ${answer.outcome}`)
+        }
+      }),
+    )
   })
-  await ctx.permission.hook("evaluate", (event: any) => {
-    try {
-      if (event?.source?.type !== "tool") return
-      const id = key(event.sessionID, event.source.id)
-      if (id === null) return
-      const message = refused.get(id)
-      if (message === undefined) return
-      event.effect = "deny"
-      event.message = message
-    } catch { /* Leave the original permission evaluation alone. */ }
-  })
-  await ctx.tool.hook("execute.after", (event: any) => {
-    const id = key(event?.sessionID, event?.id)
-    if (id !== null) refused.delete(id)
-  })
-  return () => { refused.clear() }
 }
 
-const DeleteGuardPlugin = { id: "opencode-companion.delete-guard", setup: setupDeleteGuard }
+const DeleteGuardPlugin = { id: "opencode-companion.delete-guard", effect: effectDeleteGuard }
 export default DeleteGuardPlugin

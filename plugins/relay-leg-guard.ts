@@ -1,42 +1,96 @@
 /**
- * The opt-in C2 guard for relay implementation legs, never the relay's auditors.
+ * Effect-native C2 guard for relay implementation legs (never relay auditors or non-relay sessions).
  *
- * Root facts come from the one Room authority through the house launcher: `bash <root>/scripts/oc.sh
- * room relay roots --session <leg> --json`, bounded by ROOTS_DEADLINE_MS. Only `ok === true`,
- * `data.found === true` and a resolvable worktree are admitted; a null scratch is a valid absence.
- * When a positively scoped leg's roots cannot be verified, only the root-scoped destructive commands
- * (recursive rm, branch deletion) are refused with the locked cannot-verify texts. Non-relay,
- * auditor and unknown scopes spawn nothing, and no other rule triggers a roots lookup.
+ * Scope and root facts come from ONE first-class path per shell call (Desk D-642 (2), I-15):
+ *   1. Walk the session's own `parentID` chain nearest-first through OpenCode's in-process
+ *      `ctx.session.get` (cycle-checked, zero launch-metadata reads).
+ *   2. Make ONE `bash <oc.sh> room relay roots --chain <id1,id2,...> --json` call through
+ *      `plugins/index.ts`'s Effect-native `runScopedJSON` (zero local subprocess deadlines; fiber
+ *      interruption kills `-pgid` and reaps uninterruptibly).
+ *   3. `data.found === false` (`no_row` or non-relay role) is outside coverage, never "not ours".
+ *      `data.found === true` scopes the call inside `{ legID, socket, rootsFound, roots }`.
+ *      Any read failure, cycle, `unknown_coverage`, `not_known`, non-zero exit, or malformed answer
+ *      fails closed directly in `execute.before` with `Tool.Error` (direct and nested calls alike).
+ *
+ * Minimal direct `kill` ownership check (U3H-T1):
+ *   - Read-only `kill -0` / `-l` / `-L` / `--list` / `--table` and target `0` (own detached shell
+ *     process group, `core/src/shell.ts:1171`) stay allowed.
+ *   - Broadcast target `-1` is refused unconditionally (`Tool.Error`).
+ *   - Literal numeric PID (`pid > 0`) and literal numeric PGID (`-pgid`, `pgid > 0`) perform ONE
+ *     direct O(1) OS read on `/proc/<id>`: same UID (`lstatSync`), live group-leader proof
+ *     (`pgrp === pgid` parsed after the last `)` in `/proc/<pgid>/stat` for `-<pgid>`), and a
+ *     single valid `OPENCODE_SESSION_ID` (`ses_...`, `tool/plugin/shell.ts:571`) in
+ *     `/proc/<id>/environ`, resolved through `relayScope`. Only positively proven `own` (same leg
+ *     or same-socket attempt) is allowed; everything else fails closed (`Tool.Error`).
+ *
+ * Honest stated limits (U3H-T1, not hidden and never inferred):
+ *   (i)   The unseen microsecond PID-reuse interval between `execute.before` and bash executing
+ *         `kill` is an accepted stated limit under Dan [ap:H72OHQ] (no blanket raw-kill refusal
+ *         or custom kill-wrapper tool indirection is built solely for it).
+ *   (ii)  An identity-sanitizing child (cleared `OPENCODE_SESSION_ID`) or a leaderless orphan
+ *         process group (`ENOENT` or `pgrp !== pgid`) genuinely reads `unknown` and fails closed
+ *         without scanning `/proc`.
+ *   (iii) Dynamic shell targets (`kill $PID`, `kill -$PGID`, `kill $(...)`) are outside static
+ *         `execute.before` lexical inspection — a lexical coverage limit unchanged from the pin
+ *         `28dab6a91` (not labelled a deliberate bypass).
+ *   (iv)  Same-user forging of `OPENCODE_SESSION_ID` in a process environment remains Design
+ *         §6.5's same-user deliberate-bypass limit.
  */
-import { spawn } from "node:child_process"
-import { lstatSync, readlinkSync } from "node:fs"
+import { lstatSync, readFileSync, readlinkSync } from "node:fs"
 import { homedir } from "node:os"
-import { join, posix } from "node:path"
-import { CompanionSchemaError, loadLifecycleCommands, loadStampRows } from "./companion-schema.ts"
+import { posix } from "node:path"
+import { Effect } from "effect"
+import { Tool } from "@opencode/plugin/effect"
+import { loadLifecycleCommands } from "./companion-schema.ts"
 import { stableEntry } from "./source-context.ts"
 
 type RecordValue = Record<string, any>
-export type RelayScope =
-  | { status: "inside"; sessionID: string; legID: string; lineage: string[]; leg: RecordValue; session: RecordValue }
-  | { status: "outside" | "unknown" }
 
-const STAMP_ROWS = loadStampRows<{ rows?: Record<string, { relay_group?: string }> }>()
-const legRowSet = new Set<string>()
-const auditRowSet = new Set<string>()
-for (const [code, row] of Object.entries(STAMP_ROWS.rows ?? {})) {
-  if (row?.relay_group === "leg") legRowSet.add(code)
-  else if (row?.relay_group === "audit") auditRowSet.add(code)
+export type Roots = { worktree: string; scratch: string | null }
+
+export type RelayScope =
+  | {
+      status: "inside"
+      sessionID: string
+      legID: string
+      socket: string | null
+      chain: string[]
+      rootsFound: boolean
+      roots: Roots | null
+    }
+  | { status: "outside"; sessionID: string; chain: string[] }
+  | { status: "unknown"; code: string; reason: string }
+
+export type KillTarget =
+  | { kind: "pid"; id: number }
+  | { kind: "pgid"; id: number }
+  | { kind: "self_group" }
+  | { kind: "broadcast" }
+
+export type ProcReader = {
+  getuid: () => number
+  lstat: (path: string) => { uid: number }
+  readFile: (path: string) => Buffer | string
 }
-if (!legRowSet.size || !auditRowSet.size) {
-  throw new CompanionSchemaError("stamp_rows.json: missing relay_group leg/audit rows")
-}
+
+export type KillVerdict = { status: "own" } | { status: "refuse"; reason: string }
+
 const LIFECYCLE = loadLifecycleCommands()
 const SERVICE_VERBS = new Set(LIFECYCLE.service_verbs)
 const SHELL_INTERPRETERS = new Set(LIFECYCLE.shell_interpreters)
 const RESTART_SCRIPT_NAMES = new Set(LIFECYCLE.restart_script_names)
 const RESTART_SCRIPT_RE = new RegExp(LIFECYCLE.restart_script_pattern)
+const SESSION_ID_RE = /^ses_[A-Za-z0-9_-]+$/
+
 const record = (value: any): value is RecordValue => value !== null && typeof value === "object" && !Array.isArray(value)
-const unwrap = (value: any) => record(value) && "data" in value ? value.data : value
+const unwrap = (value: any) => (record(value) && "data" in value ? value.data : value)
+const errorText = (error: unknown): string => (error instanceof Error ? error.message : String(error))
+
+const defaultProcReader: ProcReader = {
+  getuid: () => (typeof process.getuid === "function" ? process.getuid() : -1),
+  lstat: (path) => lstatSync(path),
+  readFile: (path) => readFileSync(path),
+}
 
 type Word = { value: string; dynamic: boolean; quoted: boolean; glob: boolean }
 type Segment = { words: Word[]; cwd: string | null }
@@ -60,10 +114,15 @@ function commandText(command: string): string {
 
 /** POSIX literal words and C2's control separators; unknown expansion never becomes a fact. */
 function lex(command: string): Array<Word | string> {
-  const text = commandText(command), tokens: Array<Word | string> = []
-  let word: Word | undefined, quote = ""
-  const start = () => word ??= { value: "", dynamic: false, quoted: false, glob: false }
-  const finish = () => { if (word) tokens.push(word); word = undefined }
+  const text = commandText(command)
+  const tokens: Array<Word | string> = []
+  let word: Word | undefined
+  let quote = ""
+  const start = () => (word ??= { value: "", dynamic: false, quoted: false, glob: false })
+  const finish = () => {
+    if (word) tokens.push(word)
+    word = undefined
+  }
   for (let i = 0; i < text.length; i++) {
     const c = text[i]
     if (quote === "'") {
@@ -80,18 +139,32 @@ function lex(command: string): Array<Word | string> {
       continue
     }
     if (quote === '"') {
-      if (c === '"') { quote = ""; continue }
-      if (c === "`" || c === "$" && text[i + 1] === "(") throw new Doubt("Command expansion is not established")
+      if (c === '"') {
+        quote = ""
+        continue
+      }
+      if (c === "`" || (c === "$" && text[i + 1] === "(")) throw new Doubt("Command expansion is not established")
       if (c === "$") start().dynamic = true
       start().value += c
       continue
     }
-    if (c === "'" || c === '"') { start().quoted = true; quote = c; continue }
-    if (c === "`" || c === "$" && text[i + 1] === "(") throw new Doubt("Command expansion is not established")
+    if (c === "'" || c === '"') {
+      start().quoted = true
+      quote = c
+      continue
+    }
+    if (c === "`" || (c === "$" && text[i + 1] === "(")) throw new Doubt("Command expansion is not established")
     if (c === "$") start().dynamic = true
     if ("*?[".includes(c)) start().glob = true
-    if (" \t\r".includes(c)) { finish(); continue }
-    if (";&|()\n".includes(c)) { finish(); tokens.push(c); continue }
+    if (" \t\r".includes(c)) {
+      finish()
+      continue
+    }
+    if (";&|()\n".includes(c)) {
+      finish()
+      tokens.push(c)
+      continue
+    }
     if (c === "#" && !word) {
       while (i < text.length && text[i] !== "\n") i++
       if (i < text.length) tokens.push("\n")
@@ -115,29 +188,44 @@ export function resolvePath(value: unknown, cwd: string | null): string | null {
     path = cwd + "/" + path
   }
   let current = "/"
-  const parts = path.split("/"), links = new Set<string>()
-  try {
-    while (parts.length) {
-      const part = parts.shift()!
-      if (!part || part === ".") continue
-      if (part === "..") { current = posix.dirname(current); continue }
-      const next = posix.join(current, part)
-      try {
-        if (lstatSync(next).isSymbolicLink()) {
-          if (links.has(next)) return null
-          links.add(next)
-          const target = readlinkSync(next)
-          parts.unshift(...target.split("/"))
-          if (target.startsWith("/")) current = "/"
-          continue
-        }
-      } catch (error: any) {
-        if (!["ENOENT", "ENOTDIR"].includes(error?.code)) return null
-      }
-      current = next
+  const parts = path.split("/")
+  const links = new Set<string>()
+  while (parts.length) {
+    const part = parts.shift()!
+    if (!part || part === ".") continue
+    if (part === "..") {
+      current = posix.dirname(current)
+      continue
     }
-    return current
-  } catch { return null }
+    const next = posix.join(current, part)
+    let isLink = false
+    try {
+      isLink = lstatSync(next).isSymbolicLink()
+    } catch (error: any) {
+      if (["ENOENT", "ENOTDIR"].includes(error?.code)) {
+        current = next
+        continue
+      }
+      if (["EACCES", "EPERM", "ELOOP", "ENAMETOOLONG"].includes(error?.code)) return null
+      throw error
+    }
+    if (isLink) {
+      if (links.has(next)) return null
+      links.add(next)
+      let target: string
+      try {
+        target = readlinkSync(next)
+      } catch (error: any) {
+        if (["ENOENT", "ENOTDIR", "EINVAL", "EACCES", "EPERM", "ELOOP"].includes(error?.code)) return null
+        throw error
+      }
+      parts.unshift(...target.split("/"))
+      if (target.startsWith("/")) current = "/"
+      continue
+    }
+    current = next
+  }
+  return current
 }
 
 function under(path: string, roots: string[]): boolean {
@@ -146,22 +234,45 @@ function under(path: string, roots: string[]): boolean {
 
 /** The same wrapper and bash/sh -c boundaries as destructive_scan's shell_commands. */
 function segments(command: string, cwd: string | null = null): Segment[] {
-  const result: Segment[] = [], tokens = [...lex(command), ";"]
+  const result: Segment[] = []
+  const tokens = [...lex(command), ";"]
   const saved: Array<string | null> = []
-  let words: Word[] = [], previous = ";"
+  let words: Word[] = []
+  let previous = ";"
   for (const [index, token] of tokens.entries()) {
-    if (typeof token !== "string") { words.push(token); continue }
-    while (words.length && (!words[0].quoted && /^\w+=/.test(words[0].value)
-      || ["sudo", "command", "exec"].includes(words[0].value) && !words[0].dynamic)) words = words.slice(1)
+    if (typeof token !== "string") {
+      words.push(token)
+      continue
+    }
+    while (
+      words.length &&
+      ((!words[0].quoted && /^\w+=/.test(words[0].value)) ||
+        (["sudo", "command", "exec"].includes(words[0].value) && !words[0].dynamic))
+    ) {
+      words = words.slice(1)
+    }
     if (words.length) {
       const name = words[0].value.split("/").at(-1)
       if (name === "cd" && !words[0].dynamic && words[1]) {
-        cwd = words[1].dynamic || words[1].glob || ["&", "|"].includes(previous) || token === "&" && tokens[index + 1] !== "&"
-          ? null : resolvePath(words[1].value, cwd)
-      } else if (!words[0].dynamic && ["bash", "sh"].includes(name ?? "") && words.length >= 3
-        && words[1].value.startsWith("-") && words[1].value.replace(/^-+/, "").includes("c") && !words[2].dynamic) {
+        cwd =
+          words[1].dynamic ||
+          words[1].glob ||
+          ["&", "|"].includes(previous) ||
+          (token === "&" && tokens[index + 1] !== "&")
+            ? null
+            : resolvePath(words[1].value, cwd)
+      } else if (
+        !words[0].dynamic &&
+        ["bash", "sh"].includes(name ?? "") &&
+        words.length >= 3 &&
+        words[1].value.startsWith("-") &&
+        words[1].value.replace(/^-+/, "").includes("c") &&
+        !words[2].dynamic
+      ) {
         result.push(...segments(words[2].value, cwd))
-      } else result.push({ words, cwd })
+      } else {
+        result.push({ words, cwd })
+      }
     }
     words = []
     if (token === "(") saved.push(cwd)
@@ -173,9 +284,18 @@ function segments(command: string, cwd: string | null = null): Segment[] {
 
 function serviceRule(words: Word[]): string | null {
   if (words[0].dynamic) return null
-  const name = words[0].value.split("/").at(-1), args = words.slice(1)
-  if (name === "opencode" && args[0]?.value === LIFECYCLE.opencode_service_subcommand && !args[0].dynamic
-    && args[1] && !args[1].dynamic && SERVICE_VERBS.has(args[1].value)) return "service lifecycle"
+  const name = words[0].value.split("/").at(-1)
+  const args = words.slice(1)
+  if (
+    name === "opencode" &&
+    args[0]?.value === LIFECYCLE.opencode_service_subcommand &&
+    !args[0].dynamic &&
+    args[1] &&
+    !args[1].dynamic &&
+    SERVICE_VERBS.has(args[1].value)
+  ) {
+    return "service lifecycle"
+  }
   if (name === LIFECYCLE.systemctl_command) {
     const verb = args.find((word) => !word.value.startsWith("-"))
     if (verb && !verb.dynamic && SERVICE_VERBS.has(verb.value)) return "service lifecycle"
@@ -186,9 +306,13 @@ function serviceRule(words: Word[]): string | null {
     scripts.push(script)
     if (script === LIFECYCLE.launcher_script && args[1] && !args[1].dynamic) scripts.push(args[1].value)
   }
-  return scripts.some((script) => script !== undefined && (
-    RESTART_SCRIPT_NAMES.has(script.replace(/\.py$/, "").replace(/\.sh$/, ""))
-    || RESTART_SCRIPT_RE.test(script))) ? "restart script" : null
+  return scripts.some(
+    (script) =>
+      script !== undefined &&
+      (RESTART_SCRIPT_NAMES.has(script.replace(/\.py$/, "").replace(/\.sh$/, "")) || RESTART_SCRIPT_RE.test(script)),
+  )
+    ? "restart script"
+    : null
 }
 
 export function serviceRefusal(command: unknown): string | null {
@@ -198,43 +322,22 @@ export function serviceRefusal(command: unknown): string | null {
       const rule = serviceRule(segment.words)
       if (rule) return `relay leg guard (C2): ${rule} command refused in a relay leg`
     }
-  } catch { /* Unparsable input is not positive evidence. */ }
+  } catch (error) {
+    if (error instanceof Doubt) return null
+    throw error
+  }
   return null
 }
 
-export type Roots = { worktree: string; scratch: string | null }
-
-export const ROOTS_DEADLINE_MS = 5_000
-
-/** The exact launcher argument tail: the one Room.relay_roots question, session-scoped and JSON. */
-export function roomRootsCommand(legID: string): string[] {
-  return ["room", "relay", "roots", "--session", legID, "--json"]
+/** The exact I-15 launcher argument tail: chain-based Room.session_chain + Room.relay_roots in one call. */
+export function roomRootsCommand(chain: readonly string[]): string[] {
+  return ["room", "relay", "roots", "--chain", chain.join(","), "--json"]
 }
 
-/** Run one command to completion within `timeout`, resolving with its parsed JSON stdout. */
-export function processJSON(command: string, args: string[], timeout: number): Promise<any> {
-  return new Promise((resolve, reject) => {
-    const child = spawn(command, args, { stdio: ["ignore", "pipe", "pipe"] })
-    let output = ""
-    let error = ""
-    const timer = setTimeout(() => {
-      child.kill()
-      reject(new Error(`the relay roots check exceeded its ${Math.round(timeout / 1000)} s deadline`))
-    }, timeout)
-    child.stdout.setEncoding("utf8").on("data", (text: string) => { output += text })
-    child.stderr.setEncoding("utf8").on("data", (text: string) => { error += text })
-    child.on("error", (failure: Error) => { clearTimeout(timer); reject(failure) })
-    child.on("close", (code: number | null) => {
-      clearTimeout(timer)
-      if (code !== 0) { reject(new Error(error.trim() || `the relay roots launcher exited ${code}`)); return }
-      try { resolve(JSON.parse(output)) } catch (failure) { reject(failure as Error) }
-    })
-  })
-}
-
-/** One Room.relay_roots answer as roots: a true envelope, a found series and a resolvable worktree only. */
+/** Parse worktree and nullable scratch from a Room relay roots answer when roots_found is true. */
 export function roomRoots(answer: any): Roots | null {
   if (!record(answer) || answer.ok !== true || !record(answer.data) || answer.data.found !== true) return null
+  if (answer.data.roots_found === false) return null
   const worktree = resolvePath(answer.data.worktree, null)
   if (!worktree) return null
   if (answer.data.scratch === null) return { worktree, scratch: null }
@@ -242,115 +345,334 @@ export function roomRoots(answer: any): Roots | null {
   return scratch ? { worktree, scratch } : null
 }
 
-// @beacon[
-//   id=relay-leg-guard@relayRoots,
-//   slice_labels=opc-relay-series,opc-proxy-plugins,
-//   kind=ast,
-//   comment=Resolves one positively scoped relay leg's worktree and nullable scratch through a single bounded Room.relay_roots launcher call, admitting only ok, found and a resolvable worktree with no SQL, cache or legacy state-file fallback.,
-// ]
-/** Read-only root facts for one positively scoped leg, never a fallback source of session scope. */
-export async function relayRoots(scope: RelayScope, options: any = {}): Promise<Roots | null> {
-  if (scope.status !== "inside") return null
-  const ocSh = options.ocSh ?? stableEntry("scripts/oc.sh")
-  const run = options.run ?? processJSON
-  try {
-    const answer = await run("bash", [ocSh, ...roomRootsCommand(scope.legID)], options.deadlineMs ?? ROOTS_DEADLINE_MS)
-    return roomRoots(answer)
-  } catch {
-    return null
-  }
+function invokeScopedJSON(command: string, args: readonly string[]): Effect.Effect<any, Error> {
+  return Effect.gen(function* () {
+    const mod = yield* Effect.tryPromise({
+      try: () => import("./index.ts"),
+      catch: (err) => (err instanceof Error ? err : new Error(String(err))),
+    })
+    return yield* mod.runScopedJSON(command, args)
+  })
 }
 
-type ShellOwner = { id: string; pid: number; sessionID: string; started: number }
-
-/** Only native shell.created provenance is admitted; gaps and lifecycle ends invalidate it. */
-export class ShellOwners {
-  private running = new Map<number, ShellOwner>()
-
-  clear(): void { this.running.clear() }
-
-  accept(event: any): void {
-    if (event?.type === "server.connected") { this.clear(); return }
-    if (event?.type === "shell.exited" || event?.type === "shell.deleted") {
-      for (const [pid, value] of this.running) if (value.id === event.data?.id) this.running.delete(pid)
-      return
-    }
-    if (event?.type !== "shell.created") return
-    const info = event.data?.info, pid = info?.pid, sessionID = info?.metadata?.sessionID, started = info?.time?.started
-    if (!Number.isSafeInteger(pid) || pid <= 0 || typeof sessionID !== "string" || !sessionID.startsWith("ses_")
-      || typeof info.id !== "string" || info.status !== "running" || !Number.isFinite(started)) return
-    if ((this.running.get(pid)?.started ?? -Infinity) <= started) this.running.set(pid, { id: info.id, pid, sessionID, started })
-  }
-
-  get(pid: number, at: number): ShellOwner | undefined {
-    const owner = this.running.get(pid)
-    return owner && owner.started <= at ? owner : undefined
-  }
-}
-
-function watchShells(ctx: any, owners: ShellOwners): () => void {
-  const controller = new AbortController()
-  let stopped = false, iterator: AsyncIterator<any> | undefined
-  void (async () => {
+function asEffect<T>(thunk: () => Effect.Effect<T, unknown>): Effect.Effect<T, Error> {
+  return Effect.gen(function* () {
+    let eff: Effect.Effect<T, unknown>
     try {
-      iterator = ctx.event.subscribe({ types: ["shell.created", "shell.exited", "shell.deleted"], signal: controller.signal })[Symbol.asyncIterator]()
-      while (!stopped) {
-        const next = await iterator.next()
-        if (next.done || stopped) break
-        owners.accept(next.value)
+      eff = thunk()
+    } catch (err) {
+      return yield* Effect.fail(err instanceof Error ? err : new Error(String(err)))
+    }
+    return yield* eff.pipe(
+      Effect.catch((err) => Effect.fail(err instanceof Error ? err : new Error(String(err)))),
+    )
+  })
+}
+
+function readSessionEffect(ctx: any, sessionID: string): Effect.Effect<any, Error> {
+  return Effect.gen(function* () {
+    if (!ctx?.session || typeof ctx.session.get !== "function") {
+      return yield* Effect.fail(new Error("ctx.session.get is unavailable"))
+    }
+    const value = yield* asEffect<any>(() => ctx.session.get({ sessionID }))
+    return unwrap(value)
+  })
+}
+
+/** Walk OpenCode's first-class `parentID` chain nearest-first via `ctx.session.get` (cycle-checked). */
+export function gatherSessionChain(ctx: any, sessionID: unknown): Effect.Effect<string[], Error> {
+  return Effect.gen(function* () {
+    if (typeof sessionID !== "string" || !sessionID) {
+      return yield* Effect.fail(new Error("missing or non-string sessionID"))
+    }
+    const seen = new Set<string>()
+    const chain: string[] = []
+    let current: string | undefined = sessionID
+    while (current) {
+      if (seen.has(current)) {
+        return yield* Effect.fail(new Error(`session parentID cycle at ${current}`))
       }
-    } catch { /* No native provenance means no ownership-dependent refusal. */ }
-    finally { owners.clear() }
-  })()
-  return () => {
-    stopped = true
-    owners.clear()
-    controller.abort()
-    try { void Promise.resolve(iterator?.return?.()).catch(() => {}) } catch {}
+      seen.add(current)
+      chain.push(current)
+      const session = yield* readSessionEffect(ctx, current)
+      if (!record(session) || session.id !== current) {
+        return yield* Effect.fail(new Error(`ctx.session.get(${current}) returned malformed session`))
+      }
+      const parent = session.parentID
+      if (parent === undefined || parent === null || parent === "") break
+      if (typeof parent !== "string") {
+        return yield* Effect.fail(new Error(`session ${current} has non-string parentID`))
+      }
+      current = parent
+    }
+    return chain
+  })
+}
+
+/** Interpret one I-15 `oc.sh room relay roots --chain` JSON envelope. */
+export function parseRelayScopeAnswer(answer: unknown, sessionID: string, chain: string[]): RelayScope {
+  if (!record(answer)) {
+    return { status: "unknown", code: "malformed_answer", reason: "malformed_answer: Room returned a non-object" }
+  }
+  if (answer.ok !== true) {
+    const code =
+      (typeof answer.code === "string" && answer.code) ||
+      (record(answer.error) && typeof answer.error.code === "string" && answer.error.code) ||
+      "unknown_coverage"
+    const msg =
+      (typeof answer.message === "string" && answer.message) ||
+      (record(answer.error) && typeof answer.error.message === "string" && answer.error.message) ||
+      "Room relay roots check failed"
+    return { status: "unknown", code, reason: `${code}: ${msg}` }
+  }
+  const data = answer.data
+  if (!record(data) || typeof data.found !== "boolean") {
+    return { status: "unknown", code: "malformed_answer", reason: "malformed_answer: missing boolean data.found" }
+  }
+  if (data.found === false) {
+    return { status: "outside", sessionID, chain }
+  }
+  if (typeof data.leg !== "string" || !data.leg || typeof data.roots_found !== "boolean") {
+    return { status: "unknown", code: "malformed_answer", reason: "malformed_answer: missing leg or roots_found" }
+  }
+  const socket = typeof data.socket === "string" && data.socket.length > 0 ? data.socket : null
+  const roots = data.roots_found ? roomRoots(answer) : null
+  return {
+    status: "inside",
+    sessionID,
+    legID: data.leg,
+    socket,
+    chain,
+    rootsFound: data.roots_found,
+    roots,
   }
 }
 
-async function ownership(ctx: any, owners: ShellOwners, scope: RelayScope, pid: number, at: number): Promise<string> {
-  if (scope.status !== "inside") return "unknown"
-  const owner = owners.get(pid, at)
-  if (!owner) return "unknown"
-  if (scope.lineage.includes(owner.sessionID)) return "own"
-  const target = await relayScope(ctx, owner.sessionID)
-  if (target.status === "unknown") return "unknown"
-  if (target.status === "outside") return "other"
-  if (target.legID === scope.legID) return "own"
-  const socket = scope.leg.metadata?.socket, other = target.leg.metadata?.socket
-  // Same-socket own attempts belong to the same leg, as R2's session closure does.
-  return typeof socket === "string" && typeof other === "string" ? socket === other ? "own" : "other" : "unknown"
+// @beacon[
+//   id=relay-leg-guard@relayScope,
+//   slice_labels=opc-relay-series,opc-proxy-plugins,opc-opencode-sessions,
+//   kind=ast,
+//   comment=Desk D-642 (2) I-15 relay scope: walks OpenCode's first-class parentID chain via ctx.session.get and makes ONE runScopedJSON call to oc.sh room relay roots --chain <ids> --json, separating no_row/non-relay outside coverage from positively scoped relay legs (by role='relay-leg' only) and failing closed on unknown_coverage, cycles, or read errors.,
+// ]
+export function relayScope(ctx: any, sessionID: unknown, options: any = {}): Effect.Effect<RelayScope, never> {
+  return Effect.gen(function* () {
+    const chainResult = yield* gatherSessionChain(ctx, sessionID).pipe(
+      Effect.map((chain) => ({ ok: true as const, chain })),
+      Effect.catch((err) => Effect.succeed({ ok: false as const, reason: errorText(err) })),
+    )
+    if (!chainResult.ok) {
+      return { status: "unknown" as const, code: "session_get_failed", reason: `session_get_failed: ${chainResult.reason}` }
+    }
+    const ocSh = options.ocSh ?? stableEntry("scripts/oc.sh")
+    const run = options.run ?? invokeScopedJSON
+    const answerResult = yield* asEffect<unknown>(() => run("bash", [ocSh, ...roomRootsCommand(chainResult.chain)])).pipe(
+      Effect.map((answer: unknown) => ({ ok: true as const, answer })),
+      Effect.catch((err: unknown) => Effect.succeed({ ok: false as const, reason: errorText(err) })),
+    )
+    if (!answerResult.ok) {
+      return {
+        status: "unknown" as const,
+        code: "unknown_coverage",
+        reason: `unknown_coverage: ${answerResult.reason}`,
+      }
+    }
+    return parseRelayScopeAnswer(answerResult.answer, sessionID as string, chainResult.chain)
+  })
 }
 
-function killArguments(args: Word[]): { pids: number[]; readOnly: boolean } {
-  const pids: number[] = []
+function parseKillTarget(token: string): KillTarget | null {
+  if (token === "0" || token === "-0") return { kind: "self_group" }
+  if (token === "-1") return { kind: "broadcast" }
+  if (/^\d+$/.test(token)) {
+    const id = Number(token)
+    return Number.isSafeInteger(id) && id > 0 ? { kind: "pid", id } : null
+  }
+  if (/^-\d+$/.test(token)) {
+    const id = Number(token.slice(1))
+    return Number.isSafeInteger(id) && id > 1 ? { kind: "pgid", id } : null
+  }
+  return null
+}
+
+/** Parse POSIX `kill` arguments, distinguishing signal flags from literal PID, `-pgid`, `0`, and `-1` targets. */
+export function killArguments(args: Word[]): { targets: KillTarget[]; readOnly: boolean } {
+  const targets: KillTarget[] = []
   let signal: string | undefined
+  let afterDoubleDash = false
+  let signalSpecified = false
+  let seenTarget = false
+
   for (let i = 0; i < args.length; i++) {
     const word = args[i]
     if (word.dynamic) continue
-    if (["-l", "-L", "--list", "--table"].includes(word.value)) return { pids: [], readOnly: true }
-    if (["-s", "-n", "--signal"].includes(word.value) && args[i + 1]) {
-      const next = args[++i]
-      signal = next.dynamic ? undefined : next.value
-    } else if (word.value.startsWith("--signal=")) signal = word.value.slice("--signal=".length)
-    else if (word.value === "-0") signal = "0"
-    else if (/^\d+$/.test(word.value) && Number.isSafeInteger(Number(word.value))) pids.push(Number(word.value))
+    const value = word.value
+
+    if (!afterDoubleDash && value === "--") {
+      afterDoubleDash = true
+      continue
+    }
+
+    if (!afterDoubleDash && !seenTarget) {
+      if (["-l", "-L", "--list", "--table"].includes(value) || value.startsWith("--list=")) {
+        return { targets: [], readOnly: true }
+      }
+      if (["-s", "-n", "--signal"].includes(value)) {
+        const next = args[++i]
+        signal = next && !next.dynamic ? next.value : undefined
+        signalSpecified = true
+        continue
+      }
+      if (value.startsWith("--signal=")) {
+        signal = value.slice("--signal=".length)
+        signalSpecified = true
+        continue
+      }
+      if (!signalSpecified && (value === "-0" || /^-[A-Za-z][A-Za-z0-9+_-]*$/.test(value))) {
+        signal = value.slice(1)
+        signalSpecified = true
+        continue
+      }
+      if (!signalSpecified && /^-\d+$/.test(value) && i + 1 < args.length) {
+        signal = value.slice(1)
+        signalSpecified = true
+        continue
+      }
+    }
+
+    const parsed = parseKillTarget(value)
+    if (parsed) {
+      seenTarget = true
+      targets.push(parsed)
+    }
   }
-  return { pids, readOnly: signal === "0" }
+
+  const readOnly = signal === "0" || signal === "SIGNULL" || signal === "NULL"
+  return { targets, readOnly }
+}
+
+/**
+ * Direct O(1) `/proc/<id>` ownership read (U3H-T1): verifies same UID, verifies `pgrp === pgid`
+ * after the last `)` in `/proc/<pgid>/stat` for PGID targets, and extracts one single valid
+ * `OPENCODE_SESSION_ID` (`ses_...`) from `/proc/<id>/environ`. Never scans `/proc`.
+ */
+export function readProcSession(
+  target: { kind: "pid" | "pgid"; id: number },
+  proc: ProcReader = defaultProcReader,
+): { ok: true; sessionID: string } | { ok: false; reason: string } {
+  const myUid = proc.getuid()
+  if (!Number.isSafeInteger(myUid) || myUid < 0) {
+    return { ok: false, reason: "cannot determine current UID" }
+  }
+  let stat: { uid: number }
+  try {
+    stat = proc.lstat(`/proc/${target.id}`)
+  } catch (error: any) {
+    return { ok: false, reason: `cannot stat /proc/${target.id} (${error?.code ?? errorText(error)})` }
+  }
+  if (stat.uid !== myUid) {
+    return { ok: false, reason: `/proc/${target.id} UID ${stat.uid} does not match current UID ${myUid}` }
+  }
+
+  if (target.kind === "pgid") {
+    let statText: string
+    try {
+      const raw = proc.readFile(`/proc/${target.id}/stat`)
+      statText = Buffer.isBuffer(raw) ? raw.toString("utf8") : String(raw)
+    } catch (error: any) {
+      return { ok: false, reason: `cannot read /proc/${target.id}/stat (${error?.code ?? errorText(error)})` }
+    }
+    const closeParen = statText.lastIndexOf(")")
+    if (closeParen < 0) {
+      return { ok: false, reason: `/proc/${target.id}/stat missing closing ')'` }
+    }
+    const after = statText.slice(closeParen + 1).trim().split(/\s+/)
+    // After ')': [0]=state, [1]=ppid, [2]=pgrp
+    const pgrpText = after[2]
+    if (!pgrpText || !/^\d+$/.test(pgrpText) || Number(pgrpText) !== target.id) {
+      return { ok: false, reason: `/proc/${target.id}/stat pgrp ${pgrpText ?? "<missing>"} !== ${target.id}` }
+    }
+  }
+
+  let environText: string
+  try {
+    const raw = proc.readFile(`/proc/${target.id}/environ`)
+    environText = Buffer.isBuffer(raw) ? raw.toString("utf8") : String(raw)
+  } catch (error: any) {
+    return { ok: false, reason: `cannot read /proc/${target.id}/environ (${error?.code ?? errorText(error)})` }
+  }
+  const matches = environText.split("\0").filter((entry) => entry.startsWith("OPENCODE_SESSION_ID="))
+  if (matches.length === 0) {
+    return { ok: false, reason: `/proc/${target.id}/environ has no OPENCODE_SESSION_ID` }
+  }
+  if (matches.length > 1) {
+    return { ok: false, reason: `/proc/${target.id}/environ has duplicate OPENCODE_SESSION_ID` }
+  }
+  const sessionID = matches[0].slice("OPENCODE_SESSION_ID=".length)
+  if (!SESSION_ID_RE.test(sessionID)) {
+    return { ok: false, reason: `/proc/${target.id}/environ has invalid OPENCODE_SESSION_ID` }
+  }
+  return { ok: true, sessionID }
+}
+
+/** Judge one `kill` target against a positively scoped relay leg; allow ONLY positively proven `own`. */
+export function killOwnership(
+  ctx: any,
+  scope: Extract<RelayScope, { status: "inside" }>,
+  target: KillTarget,
+  options: any = {},
+): Effect.Effect<KillVerdict, never> {
+  if (target.kind === "self_group") return Effect.succeed({ status: "own" })
+  if (target.kind === "broadcast") {
+    return Effect.succeed({ status: "refuse", reason: "relay leg guard (C2): broadcast kill -1 refused in a relay leg" })
+  }
+  return Effect.gen(function* () {
+    const label = target.kind === "pgid" ? `-${target.id}` : String(target.id)
+    const procInfo = readProcSession(target, options.proc ?? defaultProcReader)
+    if (!procInfo.ok) {
+      return {
+        status: "refuse" as const,
+        reason: `relay leg guard (C2): cannot verify kill target ${label} (${procInfo.reason}); kill refused`,
+      }
+    }
+    const legIdx = scope.chain.indexOf(scope.legID)
+    const ownLineage = legIdx >= 0 ? scope.chain.slice(0, legIdx + 1) : [scope.sessionID]
+    if (ownLineage.includes(procInfo.sessionID)) {
+      return { status: "own" as const }
+    }
+    const targetScope = yield* relayScope(ctx, procInfo.sessionID, options)
+    if (targetScope.status === "inside") {
+      if (targetScope.legID === scope.legID) return { status: "own" as const }
+      if (scope.socket && targetScope.socket && scope.socket === targetScope.socket) return { status: "own" as const }
+      return {
+        status: "refuse" as const,
+        reason: `relay leg guard (C2): kill of target ${label} belonging to another relay leg (${targetScope.legID}) refused`,
+      }
+    }
+    if (targetScope.status === "outside") {
+      return {
+        status: "refuse" as const,
+        reason: `relay leg guard (C2): kill of target ${label} outside this leg's session family (${procInfo.sessionID}, no relay-leg row) refused`,
+      }
+    }
+    return {
+      status: "refuse" as const,
+      reason: `relay leg guard (C2): cannot verify owner of target ${label} (${targetScope.reason}); kill refused`,
+    }
+  })
 }
 
 function gitCommand(words: Word[], directory: string | null): { verb: string; rest: Word[]; repo: string | null } {
   const args = words.slice(1)
   let repo = directory
   while (args[0]?.value.startsWith("-") && !args[0].dynamic) {
-    const optionWord = args.shift()!, option = optionWord.value
+    const optionWord = args.shift()!
+    const option = optionWord.value
     if (option === "-C" && args[0]) {
       const path = args.shift()!
       repo = path.dynamic || path.glob ? null : resolvePath(path.value, repo)
-    } else if (option.startsWith("-C") && option.length > 2) repo = optionWord.glob ? null : resolvePath(option.slice(2), repo)
-    else if (["-c", "--git-dir", "--work-tree"].includes(option) && args[0]) {
+    } else if (option.startsWith("-C") && option.length > 2) {
+      repo = optionWord.glob ? null : resolvePath(option.slice(2), repo)
+    } else if (["-c", "--git-dir", "--work-tree"].includes(option) && args[0]) {
       const path = args.shift()!
       if (option === "--work-tree") repo = path.dynamic || path.glob ? null : resolvePath(path.value, repo)
     }
@@ -358,40 +680,46 @@ function gitCommand(words: Word[], directory: string | null): { verb: string; re
   return { verb: args[0] && !args[0].dynamic ? args.shift()!.value : "", rest: args, repo }
 }
 
-/** The named C2 predicates, with the Conductor-authorized real native starting directory. */
-export async function commandRefusal(input: unknown, nativeDirectory: unknown,
-  facts: { roots: () => Promise<Roots | null>; owner: (pid: number) => Promise<string> }): Promise<string | null> {
-  if (!record(input) || typeof (input.command ?? input.cmd) !== "string") return null
-  try {
+/** The named C2 predicates, evaluated inside an Effect fiber with pre-resolved Room roots and O(1) kill checks. */
+export function commandRefusal(
+  input: unknown,
+  nativeDirectory: unknown,
+  facts: { roots: Roots | null; checkKill: (target: KillTarget) => Effect.Effect<KillVerdict, never> },
+): Effect.Effect<string | null, Error> {
+  return Effect.gen(function* () {
+    if (!record(input) || typeof (input.command ?? input.cmd) !== "string") return null
     const native = resolvePath(nativeDirectory, null)
     const explicit = input.workdir ?? input.cwd
     const cwd = explicit === undefined || explicit === null || explicit === "" ? native : resolvePath(explicit, native)
-    let rootsRead = false, roots: Roots | null = null
-    const getRoots = async () => {
-      if (!rootsRead) {
-        rootsRead = true
-        try { roots = await facts.roots() } catch {}
-      }
-      return roots
+    let parsedSegments: Segment[]
+    try {
+      parsedSegments = segments(input.command ?? input.cmd, cwd)
+    } catch (error) {
+      if (error instanceof Doubt) return null
+      return yield* Effect.fail(error instanceof Error ? error : new Error(String(error)))
     }
-    for (const segment of segments(input.command ?? input.cmd, cwd)) {
+    for (const segment of parsedSegments) {
       const words = segment.words
       if (words[0].dynamic) continue
       const rule = serviceRule(words)
       if (rule) return `relay leg guard (C2): ${rule} command refused in a relay leg`
-      const name = words[0].value.split("/").at(-1), args = words.slice(1)
+      const name = words[0].value.split("/").at(-1)
+      const args = words.slice(1)
       if (name === "rm") {
-        const flags = args.filter((word) => !word.dynamic && word.value.startsWith("-") && !word.value.startsWith("--"))
-          .map((word) => word.value.slice(1)).join("")
+        const flags = args
+          .filter((word) => !word.dynamic && word.value.startsWith("-") && !word.value.startsWith("--"))
+          .map((word) => word.value.slice(1))
+          .join("")
         const has = (flag: string) => args.some((word) => !word.dynamic && word.value === flag)
-        // Recursive, with or without -f: with no terminal, rm -r never prompts and deletes as rm -rf does.
         if (flags.toLowerCase().includes("r") || has("--recursive")) {
-          const knownRoots = await getRoots()
+          const knownRoots = facts.roots
           if (!knownRoots) return "relay leg guard (C2): cannot verify worktree/scratch roots from Room; recursive rm refused"
           const allowed = knownRoots.scratch ? [knownRoots.worktree, knownRoots.scratch] : [knownRoots.worktree]
           for (const target of args.filter((word) => !word.dynamic && !word.glob && !word.value.startsWith("-"))) {
             const path = resolvePath(target.value, segment.cwd)
-            if (path && !under(path, allowed)) return "relay leg guard (C2): recursive rm outside the worktree and scratch roots refused"
+            if (path && !under(path, allowed)) {
+              return "relay leg guard (C2): recursive rm outside the worktree and scratch roots refused"
+            }
           }
         }
       }
@@ -399,98 +727,79 @@ export async function commandRefusal(input: unknown, nativeDirectory: unknown,
         const git = gitCommand(words, segment.cwd)
         const known = git.rest.filter((word) => !word.dynamic).map((word) => word.value)
         if (git.verb === "reset" && known.includes("--hard")) return "relay leg guard (C2): git reset --hard refused in a relay leg"
-        if (git.verb === "push" && known.some((arg) => ["-f", "--force"].includes(arg) || arg.startsWith("--force-with-lease") || arg.startsWith("+"))) {
+        if (
+          git.verb === "push" &&
+          known.some((arg) => ["-f", "--force"].includes(arg) || arg.startsWith("--force-with-lease") || arg.startsWith("+"))
+        ) {
           return "relay leg guard (C2): forced push refused in a relay leg"
         }
         if (["branch", "push"].includes(git.verb) && known.some((arg) => ["-d", "-D", "--delete"].includes(arg))) {
-          const knownRoots = await getRoots()
+          const knownRoots = facts.roots
           if (!knownRoots) return "relay leg guard (C2): cannot verify worktree root from Room; branch deletion refused"
-          if (git.repo && !under(git.repo, [knownRoots.worktree])) return "relay leg guard (C2): branch deletion outside the worktree refused"
+          if (git.repo && !under(git.repo, [knownRoots.worktree])) {
+            return "relay leg guard (C2): branch deletion outside the worktree refused"
+          }
         }
       }
       if (name === "kill") {
         const killed = killArguments(args)
-        if (!killed.readOnly) for (const pid of killed.pids) {
-          if (await facts.owner(pid) === "other") return "relay leg guard (C2): kill of a process outside this leg's session family refused"
+        if (!killed.readOnly) {
+          for (const target of killed.targets) {
+            const verdict = yield* facts.checkKill(target)
+            if (verdict.status !== "own") return verdict.reason
+          }
         }
       }
     }
-  } catch { /* Unparsable input or an owner read failure decides nothing; root-scoped refusals already returned. */ }
-  return null
-}
-
-/** The launch metadata is the only scope authority; a failed read never scopes a session in. */
-export async function relayScope(ctx: any, sessionID: unknown): Promise<RelayScope> {
-  if (typeof sessionID !== "string" || !sessionID.startsWith("ses_")) return { status: "outside" }
-  const seen = new Set<string>(), lineage: string[] = []
-  let current = sessionID, own: RecordValue | undefined
-  try {
-    while (current.startsWith("ses_") && !seen.has(current)) {
-      seen.add(current)
-      lineage.push(current)
-      const session = unwrap(await ctx.session.get({ sessionID: current }))
-      if (!record(session) || session.id !== current) return { status: "unknown" }
-      if (!own) own = session
-      if (session.metadata !== undefined && !record(session.metadata)) return { status: "unknown" }
-      const metadata = session.metadata ?? {}
-      if (metadata.launcher === "oc_relay" && auditRowSet.has(metadata.row)) return { status: "outside" }
-      if (metadata.launcher === "oc_relay" && legRowSet.has(metadata.row)) {
-        return { status: "inside", sessionID, legID: current, lineage, leg: session, session: own }
-      }
-      if (typeof metadata.parent_seat !== "string" || !metadata.parent_seat) return { status: "outside" }
-      if (metadata.parent_seat.startsWith("cc-")) return { status: "outside" }
-      current = metadata.parent_seat
-    }
-    return { status: "unknown" }
-  } catch {
-    return { status: "unknown" }
-  }
+    return null
+  })
 }
 
 // @beacon[
-//   id=relay-leg-guard@setupRelayLegGuard,
-//   slice_labels=opc-relay-series,opc-proxy-plugins,
+//   id=relay-leg-guard@effectRelayLegGuard,
+//   slice_labels=opc-relay-series,opc-proxy-plugins,opc-opencode-sessions,
 //   kind=ast,
-//   comment=Refuses named C2 commands only in metadata-identified relay legs and helpers using config/stamp_rows.json and config/lifecycle_commands.json, resolves roots from one bounded Room.relay_roots call failing recursive-rm and branch-delete closed when unreadable, and tracks kill-ownership in memory via ShellOwners/watchShells subscribing to OpenCode shell events.,
+//   comment=Effect-native execute.before direct Tool.Error relay-leg guard: resolves Desk D-642 (2) I-15 relay scope via parentID chain + ONE runScopedJSON oc.sh room relay roots --chain call (failing closed on unknown_coverage or read errors, no_row outside coverage), enforces C2 service/rm/git rules, and checks literal PID and -pgid kill targets via direct O(1) /proc/<id> UID, pgrp===pgid, and OPENCODE_SESSION_ID ownership (U3H-T1) with zero caches or local deadlines.,
 // ]
-export async function setupRelayLegGuard(ctx: any, options: any = {}): Promise<() => void> {
-  const refused = new Map<string, string>()
-  const owners = new ShellOwners(), stop = watchShells(ctx, owners)
-  const key = (session: unknown, call: unknown) => typeof session === "string" && typeof call === "string"
-    ? JSON.stringify([session, call]) : null
-  await ctx.tool.hook("execute.before", async (event: any) => {
-    try {
-      if (event?.tool !== "shell") return
-      const id = key(event.sessionID, event.id)
-      if (id === null) return
-      refused.delete(id)
-      const scope = await relayScope(ctx, event.sessionID)
-      if (scope.status !== "inside" || !record(event.input)) return
-      const at = Date.now()
-      const refusal = await commandRefusal(event.input, ctx.location?.directory, {
-        roots: () => (options.roots ?? relayRoots)(scope),
-        owner: (pid) => ownership(ctx, owners, scope, pid, at),
-      })
-      if (refusal) refused.set(id, refusal)
-    } catch { /* A guard read failure never becomes a refusal or a broken step. */ }
+export function effectRelayLegGuard(ctx: any, options: any = {}) {
+  return Effect.gen(function* () {
+    yield* ctx.tool.hook("execute.before", (event: any) =>
+      Effect.gen(function* () {
+        if (!event || event.tool !== "shell") return
+        if (typeof event.sessionID !== "string" || !event.sessionID) {
+          return yield* Effect.fail(new Tool.Error({ message: "relay leg guard (C2): shell call missing sessionID; refused" }))
+        }
+        const scope = yield* relayScope(ctx, event.sessionID, options)
+        if (scope.status === "outside") return
+        if (scope.status === "unknown") {
+          return yield* Effect.fail(
+            new Tool.Error({
+              message: `relay leg guard (C2): cannot verify relay scope (${scope.reason}); shell call refused`,
+            }),
+          )
+        }
+        if (!record(event.input)) return
+        const roots = options.roots !== undefined ? options.roots : scope.roots
+        const refusal = yield* commandRefusal(event.input, ctx.location?.directory, {
+          roots,
+          checkKill: (target) => killOwnership(ctx, scope, target, options),
+        }).pipe(
+          Effect.catch((error) =>
+            Effect.fail(
+              new Tool.Error({
+                message: `relay leg guard (C2): command inspection failed (${errorText(error)}); shell call refused`,
+                error,
+              }),
+            ),
+          ),
+        )
+        if (refusal) {
+          return yield* Effect.fail(new Tool.Error({ message: refusal }))
+        }
+      }),
+    )
   })
-  await ctx.permission.hook("evaluate", (event: any) => {
-    try {
-      if (event?.source?.type !== "tool") return
-      const id = key(event.sessionID, event.source.id)
-      if (id === null) return
-      const message = refused.get(id)
-      if (message === undefined) return
-      event.effect = "deny"
-      event.message = message
-    } catch { /* Leave the original permission evaluation alone. */ }
-  })
-  await ctx.tool.hook("execute.after", (event: any) => {
-    const id = key(event?.sessionID, event?.id)
-    if (id !== null) refused.delete(id)
-  })
-  return () => { refused.clear(); stop() }
 }
 
-const RelayLegGuardPlugin = { id: "opencode-companion.relay-leg-guard", setup: setupRelayLegGuard }
+const RelayLegGuardPlugin = { id: "opencode-companion.relay-leg-guard", effect: effectRelayLegGuard }
 export default RelayLegGuardPlugin

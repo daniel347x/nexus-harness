@@ -1,136 +1,409 @@
-// Offline promise-API hook tests. No server, model launch, process signal, Room launcher or destructive command.
+// Effect-native relay-leg guard tests (Desk D-642 (2) I-15 relayScope + U3H-T1 direct /proc kill check).
+// Runs strictly in tmpdir with zero live server, model launch, process signal, Room DB, or destructive command.
 import assert from "node:assert/strict"
-import test from "node:test"
-import { mkdtempSync, mkdirSync, rmSync, symlinkSync } from "node:fs"
+import test, { after } from "node:test"
+import { copyFileSync, mkdtempSync, mkdirSync, readdirSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs"
+import { registerHooks } from "node:module"
 import { tmpdir } from "node:os"
-import { join } from "node:path"
-import Plugin, {
-  commandRefusal, relayRoots, relayScope, resolvePath, ROOTS_DEADLINE_MS, roomRoots, roomRootsCommand,
-  serviceRefusal, ShellOwners, setupRelayLegGuard,
-} from "../plugins/relay-leg-guard.ts"
+import { dirname, join, resolve } from "node:path"
+import { fileURLToPath } from "node:url"
 
-const leg = (row = "IMPL.primary") => ({ id: "ses_leg", metadata: { launcher: "oc_relay", row, kind: "seat", stamp_v: 1 } })
-const helper = (id = "ses_helper", parent = "ses_leg") => ({ id, metadata: { kind: "helper", parent_seat: parent } })
-const worker = () => ({ id: "ses_worker", metadata: { launcher: "oc_seat.quick", row: "IMPL.primary", kind: "seat" } })
+const SCRIPTS = dirname(fileURLToPath(import.meta.url))
+const REPO = resolve(SCRIPTS, "..")
 
-function feed() {
-  const queued = []
-  let pending, closed = false
+// Minimal test-only Effect 4.1.0 & @opencode/plugin/effect runtime harness (shadows no repository module).
+const effectSource = `
+class FiberInterrupted extends Error { constructor() { super("interrupted"); this.name = "FiberInterrupted" } }
+function make(run) {
   return {
-    push(value) { if (pending) { const resolve = pending; pending = undefined; resolve({ value, done: false }) } else queued.push(value) },
-    close() { closed = true; pending?.({ done: true }); pending = undefined },
-    fail(error) { queued.push({ failure: error }); pending?.({ value: queued.shift(), done: false }); pending = undefined },
-    [Symbol.asyncIterator]() {
-      return {
-        next: async () => {
-          if (queued.length) return { value: queued.shift(), done: false }
-          if (closed) return { done: true }
-          return new Promise((resolve) => { pending = resolve })
+    _eff: true,
+    run,
+    pipe(...fns) { return fns.reduce((acc, fn) => fn(acc), this) },
+    *[Symbol.iterator]() { return yield this },
+  }
+}
+export const Effect = {
+  void: make(() => Promise.resolve(undefined)),
+  sync: (fn) => make(() => Promise.resolve().then(fn)),
+  succeed: (v) => make(() => Promise.resolve(v)),
+  fail: (e) => make(() => Promise.reject(e)),
+  promise: (fn) => make(() => Promise.resolve().then(fn)),
+  tryPromise: ({ try: fn, catch: onErr }) => make((rt) =>
+    Promise.resolve().then(() => fn(rt.signal)).catch((e) => Promise.reject(onErr ? onErr(e) : e)),
+  ),
+  map: (fn) => (eff) => make(async (rt) => fn(await eff.run(rt))),
+  flatMap: (fn) => (eff) => make(async (rt) => (await fn(await eff.run(rt))).run(rt)),
+  catch: (fn) => (eff) => make(async (rt) => {
+    try {
+      return await eff.run(rt)
+    } catch (err) {
+      if (err instanceof FiberInterrupted) throw err
+      return await fn(err).run(rt)
+    }
+  }),
+  uninterruptible: (eff) => make((rt) => eff.run({ ...rt, signal: new AbortController().signal, uninterruptible: true })),
+  callback: (register) => make((rt) => new Promise((resolve, reject) => {
+    let done = false
+    const finish = (eff) => {
+      if (done) return
+      done = true
+      rt.signal?.removeEventListener("abort", onAbort)
+      eff.run(rt).then(resolve, reject)
+    }
+    const onAbort = () => {
+      if (done) return
+      done = true
+      reject(new FiberInterrupted())
+    }
+    if (rt.signal?.aborted) { onAbort(); return }
+    rt.signal?.addEventListener("abort", onAbort, { once: true })
+    register(finish)
+  })),
+  acquireRelease: (acquire, release) => make(async (rt) => {
+    const resource = await acquire.run({ ...rt, signal: new AbortController().signal })
+    rt.finalizers.push(() => release(resource).run({ ...rt, signal: new AbortController().signal, finalizers: [] }))
+    return resource
+  }),
+  scoped: (eff) => make(async (rt) => {
+    const finalizers = []
+    try {
+      return await eff.run({ ...rt, finalizers })
+    } finally {
+      for (let i = finalizers.length - 1; i >= 0; i--) await finalizers[i]()
+    }
+  }),
+  gen: (fn) => make(async (rt) => {
+    const gen = fn()
+    let step = gen.next()
+    while (!step.done) {
+      if (rt.signal?.aborted && !rt.uninterruptible) throw new FiberInterrupted()
+      const yielded = step.value
+      const val = yielded && yielded._eff ? await yielded.run(rt) : await yielded
+      if (rt.signal?.aborted && !rt.uninterruptible) throw new FiberInterrupted()
+      step = gen.next(val)
+    }
+    return step.value
+  }),
+  runPromise: (eff, opts = {}) => eff.run({ signal: opts.signal ?? new AbortController().signal, finalizers: [] }),
+}
+`
+
+const pluginEffectSource = `
+export const Tool = {
+  Error: class ToolError extends Error {
+    constructor({ message, error } = {}) {
+      super(message)
+      this._tag = "Tool.Error"
+      this.name = "Tool.Error"
+      this.error = error
+    }
+  },
+}
+`
+
+const adapterSource = `
+import { Effect } from "effect"
+export function fromPromise(plugin) {
+  return {
+    id: plugin.id,
+    effect: (ctx) => Effect.acquireRelease(
+      Effect.promise(() => Promise.resolve(plugin.setup(ctx))),
+      (cleanup) => typeof cleanup === "function" ? Effect.promise(() => Promise.resolve(cleanup())) : Effect.void,
+    ),
+  }
+}
+`
+
+registerHooks({
+  resolve(specifier, context, nextResolve) {
+    if (specifier === "effect") return { shortCircuit: true, url: "virtual:effect" }
+    if (specifier === "@opencode/plugin/effect") return { shortCircuit: true, url: "virtual:plugin-effect" }
+    if (specifier === "@opencode/plugin/promise/adapter") return { shortCircuit: true, url: "virtual:plugin-adapter" }
+    return nextResolve(specifier, context)
+  },
+  load(url, context, nextLoad) {
+    if (url === "virtual:effect") return { shortCircuit: true, format: "module", source: effectSource }
+    if (url === "virtual:plugin-effect") return { shortCircuit: true, format: "module", source: pluginEffectSource }
+    if (url === "virtual:plugin-adapter") return { shortCircuit: true, format: "module", source: adapterSource }
+    return nextLoad(url, context)
+  },
+})
+
+function stageBoundSnapshot() {
+  const root = mkdtempSync(join(tmpdir(), "relay-leg-guard-snapshot-"))
+  mkdirSync(join(root, "plugins"), { recursive: true })
+  mkdirSync(join(root, "config"), { recursive: true })
+  for (const name of readdirSync(join(REPO, "plugins"))) {
+    const src = join(REPO, "plugins", name)
+    if (statSync(src).isFile()) copyFileSync(src, join(root, "plugins", name))
+  }
+  for (const name of readdirSync(join(REPO, "config"))) {
+    const src = join(REPO, "config", name)
+    if (statSync(src).isFile()) copyFileSync(src, join(root, "config", name))
+  }
+  symlinkSync(join(REPO, "scripts"), join(root, "scripts"))
+  writeFileSync(
+    join(root, ".published-source.json"),
+    JSON.stringify({
+      schema: 1,
+      repository: "opencode-companion",
+      remote: "origin",
+      branch: "main",
+      root: resolve(root),
+      checkout: REPO,
+      commit: "a".repeat(40),
+      tree: "b".repeat(40),
+      mode: "published",
+    }),
+    "utf8",
+  )
+  return root
+}
+
+const SNAPSHOT = stageBoundSnapshot()
+process.on("exit", () => rmSync(SNAPSHOT, { recursive: true, force: true }))
+after(() => rmSync(SNAPSHOT, { recursive: true, force: true }))
+
+const { Effect } = await import("effect")
+const { Tool } = await import("@opencode/plugin/effect")
+const mod = await import(join(SNAPSHOT, "plugins", "relay-leg-guard.ts"))
+const Plugin = mod.default
+const {
+  commandRefusal,
+  effectRelayLegGuard,
+  gatherSessionChain,
+  killArguments,
+  readProcSession,
+  relayScope,
+  resolvePath,
+  roomRoots,
+  roomRootsCommand,
+  serviceRefusal,
+} = mod
+
+const runEff = (eff) => Effect.runPromise(eff)
+
+function makeCtx(sessions, directory = "/work/tree") {
+  const reads = []
+  const hooks = {}
+  const forbiddenRegistrations = []
+  return {
+    reads,
+    hooks,
+    forbiddenRegistrations,
+    ctx: {
+      location: { directory },
+      session: {
+        get: ({ sessionID }) => {
+          reads.push(sessionID)
+          const value = sessions[sessionID]
+          if (value instanceof Error) return Effect.fail(value)
+          return Effect.succeed(value)
         },
-        return: async () => { this.close(); return { done: true } },
-      }
+      },
+      tool: {
+        hook: (name, callback) => {
+          hooks[name] = callback
+          return Effect.succeed({ dispose: Effect.void })
+        },
+      },
+      permission: {
+        hook: (name) => {
+          forbiddenRegistrations.push(`permission.${name}`)
+          return Effect.fail(new Error("permission.hook must never be registered"))
+        },
+      },
+      event: {
+        subscribe: () => {
+          forbiddenRegistrations.push("event.subscribe")
+          throw new Error("event.subscribe must never be called")
+        },
+      },
     },
   }
 }
 
-function context(sessions, wrapped = true, directory = "/work/tree") {
-  const reads = [], hooks = {}
-  const events = feed(), signals = []
-  return { reads, hooks, events, signals, ctx: {
-    location: { directory },
-    session: { get: async ({ sessionID }) => {
-      reads.push(sessionID)
-      const value = sessions[sessionID]
-      if (value instanceof Error) throw value
-      return wrapped ? { data: value } : value
-    } },
-    tool: { hook: async (name, callback) => { hooks[name] = callback } },
-    permission: { hook: async (name, callback) => { hooks["permission." + name] = callback } },
-    event: { subscribe: ({ signal, types }) => {
-      signals.push(signal)
-      assert.deepEqual(types, ["shell.created", "shell.exited", "shell.deleted"])
-      signal.addEventListener("abort", () => events.close(), { once: true })
-      return { async *[Symbol.asyncIterator]() {
-        for await (const event of events) {
-          if (event?.failure) throw event.failure
-          yield event
-        }
-      } }
-    } },
-  } }
-}
-
-/** A Room launcher stand-in: every call is recorded and the same answer is returned, or thrown. */
-function mockedRunner(answer) {
+function makeRoomRunner(handler) {
   const calls = []
-  const run = async (command, args, timeout) => {
-    calls.push({ command, args, timeout })
-    const value = typeof answer === "function" ? answer(command, args, timeout) : answer
-    if (value instanceof Error) throw value
-    return value
+  const run = (command, args) => {
+    calls.push({ command, args })
+    return Effect.gen(function* () {
+      const value = typeof handler === "function" ? handler(command, args) : handler
+      if (value instanceof Error) return yield* Effect.fail(value)
+      return value
+    })
   }
   return { calls, run }
 }
 
-test("one plain optional plugin export with the promise-API setup entry point", () => {
+function fakeProc(entries, myUid = 1000) {
+  return {
+    getuid: () => myUid,
+    lstat: (path) => {
+      const id = Number(path.split("/")[2])
+      const entry = entries[id]
+      if (!entry) {
+        const err = new Error(`ENOENT: ${path}`)
+        err.code = "ENOENT"
+        throw err
+      }
+      if (entry.lstatError) throw entry.lstatError
+      return { uid: entry.uid ?? myUid }
+    },
+    readFile: (path) => {
+      const parts = path.split("/")
+      const id = Number(parts[2])
+      const leaf = parts[3]
+      const entry = entries[id]
+      if (!entry) {
+        const err = new Error(`ENOENT: ${path}`)
+        err.code = "ENOENT"
+        throw err
+      }
+      if (leaf === "stat") {
+        if (entry.statError) throw entry.statError
+        if (entry.stat === undefined) {
+          const err = new Error(`ENOENT: ${path}`)
+          err.code = "ENOENT"
+          throw err
+        }
+        return entry.stat
+      }
+      if (leaf === "environ") {
+        if (entry.environError) throw entry.environError
+        if (entry.environ === undefined) {
+          const err = new Error(`ENOENT: ${path}`)
+          err.code = "ENOENT"
+          throw err
+        }
+        return Buffer.from(entry.environ, "utf8")
+      }
+      throw new Error(`unexpected proc path: ${path}`)
+    },
+  }
+}
+
+async function runBefore(hooks, sessionID, command, id = "call_1", extra = {}) {
+  const event = { tool: "shell", sessionID, id, messageID: "msg_1", input: { command, ...extra } }
+  const snapshot = structuredClone(event)
+  try {
+    await runEff(hooks["execute.before"](event))
+    assert.deepEqual(event, snapshot, "guard never mutates shell tool arguments")
+    return { allowed: true }
+  } catch (err) {
+    assert.ok(err instanceof Tool.Error, `expected Tool.Error, got ${err}`)
+    return { allowed: false, message: err.message, error: err }
+  }
+}
+
+const ROOTS = { worktree: "/work/tree", scratch: "/scratch/program" }
+const NO_SCRATCH = { worktree: "/work/tree", scratch: null }
+
+test("Effect-native plugin export registers only execute.before with zero permission/after/event hooks", async () => {
   assert.equal(Plugin.id, "opencode-companion.relay-leg-guard")
-  assert.equal(Plugin.setup, setupRelayLegGuard)
+  assert.equal(Plugin.effect, effectRelayLegGuard)
+  assert.equal(Plugin.setup, undefined)
+  assert.equal(mod.ShellOwners, undefined)
+  assert.equal(mod.ROOTS_DEADLINE_MS, undefined)
+
+  const f = makeCtx({})
+  await runEff(Plugin.effect(f.ctx))
+  assert.deepEqual(Object.keys(f.hooks), ["execute.before"])
+  assert.deepEqual(f.forbiddenRegistrations, [])
 })
 
-test("flat launch metadata scopes both implementation rows, raw and data-wrapped", async () => {
-  for (const row of ["IMPL.primary", "IMPL.step_up"]) for (const wrapped of [false, true]) {
-    const f = context({ ses_leg: leg(row) }, wrapped)
-    const scope = await relayScope(f.ctx, "ses_leg")
-    assert.equal(scope.status, "inside")
-    assert.equal(scope.legID, "ses_leg")
-    assert.equal(scope.leg.metadata.row, row)
-    assert.deepEqual(f.reads, ["ses_leg"])
+test("parentID chain gathered nearest-first via ctx.session.get makes ONE oc.sh room relay roots --chain call", async () => {
+  const f = makeCtx({
+    ses_child: { id: "ses_child", parentID: "ses_helper" },
+    ses_helper: { id: "ses_helper", parentID: "ses_leg" },
+    ses_leg: { id: "ses_leg" },
+  })
+  const runner = makeRoomRunner({
+    ok: true,
+    data: { found: true, leg: "ses_leg", socket: "[ap:LEG1]", roots_found: true, worktree: "/work/tree", scratch: "/scratch/program" },
+  })
+  const chain = await runEff(gatherSessionChain(f.ctx, "ses_child"))
+  assert.deepEqual(chain, ["ses_child", "ses_helper", "ses_leg"])
+  assert.deepEqual(roomRootsCommand(chain), ["room", "relay", "roots", "--chain", "ses_child,ses_helper,ses_leg", "--json"])
+
+  const scope = await runEff(relayScope(f.ctx, "ses_child", { ocSh: "/repo/scripts/oc.sh", run: runner.run }))
+  assert.equal(scope.status, "inside")
+  assert.equal(scope.legID, "ses_leg")
+  assert.equal(scope.socket, "[ap:LEG1]")
+  assert.deepEqual(scope.chain, ["ses_child", "ses_helper", "ses_leg"])
+  assert.deepEqual(scope.roots, ROOTS)
+  assert.deepEqual(runner.calls, [
+    { command: "bash", args: ["/repo/scripts/oc.sh", "room", "relay", "roots", "--chain", "ses_child,ses_helper,ses_leg", "--json"] },
+  ])
+})
+
+test("no_row (found: false) is outside coverage even if legacy session.metadata claims relay-leg; role is sole truth", async () => {
+  const f = makeCtx({
+    ses_fake: { id: "ses_fake", metadata: { launcher: "oc_relay", row: "IMPL.primary", kind: "seat" } },
+  })
+  const runner = makeRoomRunner({ ok: true, data: { found: false } })
+  await runEff(Plugin.effect(f.ctx, { ocSh: "/repo/scripts/oc.sh", run: runner.run }))
+
+  const res = await runBefore(f.hooks, "ses_fake", "opencode service restart")
+  assert.equal(res.allowed, true)
+  assert.equal(runner.calls.length, 1)
+})
+
+test("unknown_coverage, not_known, non-zero exit, malformed JSON, session.get error and cycle fail closed with Tool.Error", async () => {
+  const badRoomAnswers = [
+    { ok: false, code: "unknown_coverage", message: "engine store unavailable" },
+    { ok: false, error: { code: "not_known", message: "coverage unknown" } },
+    { ok: true, data: { found: "yes" } },
+    { ok: true, data: { found: true, leg: "", roots_found: false } },
+    new Error("bash failed: exited 5"),
+  ]
+  for (const answer of badRoomAnswers) {
+    const f = makeCtx({ ses_1: { id: "ses_1" } })
+    const runner = makeRoomRunner(answer)
+    await runEff(Plugin.effect(f.ctx, { ocSh: "/repo/scripts/oc.sh", run: runner.run }))
+    const res = await runBefore(f.hooks, "ses_1", "ls -la")
+    assert.equal(res.allowed, false, JSON.stringify(answer))
+    assert.match(res.message, /cannot verify relay scope/)
   }
-})
 
-test("the tool hook reads its own session and the transitive parent chain through session.get", async () => {
-  const f = context({ ses_leg: leg(), ses_helper: helper(), ses_child: helper("ses_child", "ses_helper") })
-  await Plugin.setup(f.ctx)
-  await f.hooks["execute.before"]({ tool: "shell", id: "call", sessionID: "ses_child", input: { command: "pwd" } })
-  assert.deepEqual(f.reads, ["ses_child", "ses_helper", "ses_leg"])
-  const scope = await relayScope(f.ctx, "ses_child")
-  assert.deepEqual(scope.lineage, ["ses_child", "ses_helper", "ses_leg"])
-})
-
-test("unstamped sessions, ordinary workers, relay auditors and auditors' helpers are outside", async () => {
-  const f = context({ ses_plain: { id: "ses_plain" }, ses_worker: worker(),
-    ses_finder: { id: "ses_finder", metadata: { launcher: "oc_relay", row: "AUDIT_IMPL.findings" } },
-    ses_ruler: { id: "ses_ruler", metadata: { launcher: "oc_relay", row: "AUDIT_IMPL.adjudicator" } },
-    ses_helper: helper("ses_helper", "ses_finder") })
-  for (const sid of ["ses_plain", "ses_worker", "ses_finder", "ses_ruler", "ses_helper"]) {
-    assert.equal((await relayScope(f.ctx, sid)).status, "outside")
-  }
-})
-
-test("a Claude parent stays outside without a relay-state or cross-backend scope lookup", async () => {
-  const f = context({ ses_helper: helper("ses_helper", "cc-parent") })
-  assert.equal((await relayScope(f.ctx, "ses_helper")).status, "outside")
-  assert.deepEqual(f.reads, ["ses_helper"])
-})
-
-test("missing or malformed metadata and a parent cycle are unknown, never inside", async () => {
   for (const sessions of [
-    { ses_leg: new Error("Metadata is unavailable") },
-    { ses_leg: { id: "ses_leg", metadata: "unreadable" } },
-    { ses_leg: { id: "a different session", metadata: leg().metadata } },
-    { ses_leg: helper("ses_leg", "ses_helper"), ses_helper: helper("ses_helper", "ses_leg") },
-  ]) assert.equal((await relayScope(context(sessions).ctx, "ses_leg")).status, "unknown")
+    { ses_1: new Error("session DB unavailable") },
+    { ses_1: { id: "wrong_id" } },
+    { ses_1: { id: "ses_1", parentID: "ses_2" }, ses_2: { id: "ses_2", parentID: "ses_1" } },
+  ]) {
+    const f = makeCtx(sessions)
+    const runner = makeRoomRunner({ ok: true, data: { found: false } })
+    await runEff(Plugin.effect(f.ctx, { ocSh: "/repo/scripts/oc.sh", run: runner.run }))
+    const res = await runBefore(f.hooks, "ses_1", "ls -la")
+    assert.equal(res.allowed, false)
+    assert.match(res.message, /cannot verify relay scope/)
+    assert.equal(runner.calls.length, 0)
+  }
 })
 
-test("unrelated tools do not cause metadata reads or argument mutation", async () => {
-  const f = context({})
-  await Plugin.setup(f.ctx)
-  const event = { tool: "read", id: "call", sessionID: "ses_leg", input: { filePath: "/work/file" } }
-  const original = structuredClone(event)
-  await f.hooks["execute.before"](event)
-  assert.deepEqual(event, original)
-  assert.deepEqual(f.reads, [])
-  await f.hooks["execute.before"](undefined)
+test("direct and nested execute.before calls reject on their own call id with zero cross-hook map", async () => {
+  const f = makeCtx({ ses_leg: { id: "ses_leg" } })
+  const runner = makeRoomRunner({
+    ok: true,
+    data: { found: true, leg: "ses_leg", socket: "[ap:LEG]", roots_found: true, worktree: "/work/tree", scratch: null },
+  })
+  await runEff(Plugin.effect(f.ctx, { ocSh: "/repo/scripts/oc.sh", run: runner.run }))
+
+  const direct = await runBefore(f.hooks, "ses_leg", "opencode service restart", "call_outer")
+  assert.equal(direct.allowed, false)
+  assert.match(direct.message, /service lifecycle command refused/)
+
+  // Nested tool.call runs execute.before on a distinct nested id without touching permission.evaluate.
+  const nested = await runBefore(f.hooks, "ses_leg", "rm -rf /outside", "call_nested_42")
+  assert.equal(nested.allowed, false)
+  assert.match(nested.message, /recursive rm outside the worktree and scratch roots refused/)
+
+  // Unrelated tools never read session or Room.
+  const readsBefore = f.reads.length
+  const callsBefore = runner.calls.length
+  await runEff(f.hooks["execute.before"]({ tool: "read", sessionID: "ses_leg", id: "call_read", input: { filePath: "/work/a" } }))
+  assert.equal(f.reads.length, readsBefore)
+  assert.equal(runner.calls.length, callsBefore)
 })
 
 const SERVICES = [
@@ -144,23 +417,14 @@ const SERVICES = [
 ]
 const READ_ONLY = [
   "opencode service status", "systemctl --user status example", "systemctl --user status start",
-  "kill -0 42", "kill -l", "kill --signal 0 42", "sudo pwd", "npm install example", "curl https://example.invalid",
+  "kill -0 42", "kill -l", "kill -L", "kill --list", "kill --table", "kill --signal 0 42",
+  "sudo pwd", "npm install example", "curl https://example.invalid",
   "echo 'opencode service restart'", "printf '%s' restart_oc_server.sh",
   "python3 - <<'PY'\nprint('opencode service restart')\nPY",
   "opencode service \"$ACTION\"", "systemctl '$ACTION' example", "echo 'unterminated",
 ]
 
-async function call(f, sessionID, command, id = "call", extra = {}) {
-  const event = { tool: "shell", sessionID, id, messageID: "msg", input: { command, ...extra } }
-  const before = structuredClone(event)
-  await f.hooks["execute.before"](event)
-  assert.deepEqual(event, before, "the guard never rewrites tool arguments")
-  const evaluation = { sessionID, source: { type: "tool", id, messageID: "msg" }, effect: "allow" }
-  await f.hooks["permission.evaluate"](evaluation)
-  return evaluation
-}
-
-test("service lifecycle and restart-script predicates mirror C2's named commands", () => {
+test("service lifecycle and restart-script predicates refuse named commands and allow read-only/unparsable", () => {
   for (const command of SERVICES) {
     const refusal = serviceRefusal(command)
     assert.match(refusal ?? "", /^relay leg guard \(C2\): /, command)
@@ -169,205 +433,57 @@ test("service lifecycle and restart-script predicates mirror C2's named commands
   for (const command of READ_ONLY) assert.equal(serviceRefusal(command), null, command)
 })
 
-test("each service command is refused only in a relay leg and its transitive helpers", async () => {
-  const f = context({ ses_leg: leg(), ses_helper: helper(), ses_child: helper("ses_child", "ses_helper"),
-    ses_plain: { id: "ses_plain" }, ses_worker: worker(),
-    ses_auditor: { id: "ses_auditor", metadata: { launcher: "oc_relay", row: "AUDIT_IMPL.findings" } },
-    ses_audit_helper: helper("ses_audit_helper", "ses_auditor"),
-    ses_missing: new Error("Metadata is unavailable") })
-  await Plugin.setup(f.ctx)
-  for (const command of SERVICES) for (const sid of Object.keys({
-    ses_leg: 1, ses_helper: 1, ses_child: 1, ses_plain: 0, ses_worker: 0, ses_auditor: 0, ses_audit_helper: 0, ses_missing: 0,
-  })) {
-    const evaluation = await call(f, sid, command)
-    assert.equal(evaluation.effect, ["ses_leg", "ses_helper", "ses_child"].includes(sid) ? "deny" : "allow", sid + ": " + command)
-    if (evaluation.effect === "deny") assert.match(evaluation.message, /^relay leg guard \(C2\): /)
-    else assert.equal(evaluation.message, undefined)
-  }
-})
-
-test("read-only and unparsable commands never change the original permission decision", async () => {
-  const f = context({ ses_leg: leg() })
-  await Plugin.setup(f.ctx)
-  for (const command of READ_ONLY) assert.equal((await call(f, "ses_leg", command)).effect, "allow", command)
-})
-
-test("a refusal belongs only to its own session and call and is forgotten after completion or cleanup", async () => {
-  const f = context({ ses_leg: leg() })
-  const cleanup = await Plugin.setup(f.ctx)
-  assert.equal((await call(f, "ses_leg", "opencode service restart", "one")).effect, "deny")
-  for (const evaluation of [
-    { sessionID: "ses_other", source: { type: "tool", id: "one" }, effect: "ask" },
-    { sessionID: "ses_leg", source: { type: "tool", id: "two" }, effect: "ask" },
-    { sessionID: "ses_leg", source: { type: "other", id: "one" }, effect: "ask" },
-  ]) {
-    await f.hooks["permission.evaluate"](evaluation)
-    assert.equal(evaluation.effect, "ask")
-  }
-  await f.hooks["execute.after"]({ sessionID: "ses_leg", id: "one" })
-  const ended = { sessionID: "ses_leg", source: { type: "tool", id: "one" }, effect: "ask" }
-  await f.hooks["permission.evaluate"](ended)
-  assert.equal(ended.effect, "ask")
-  await call(f, "ses_leg", "opencode service restart", "one")
-  cleanup()
-  await f.hooks["permission.evaluate"](ended)
-  assert.equal(ended.effect, "ask")
-})
-
-const ROOTS = { worktree: "/work/tree", scratch: "/scratch/program" }
-const NO_SCRATCH = { worktree: "/work/tree", scratch: null }
-const tick = () => new Promise((resolve) => setImmediate(resolve))
-const nativeShell = (pid, sessionID, id = "sh_" + pid, started = 1) => ({
-  type: "shell.created", data: { info: { id, status: "running", pid, metadata: { sessionID }, time: { started } } },
-})
-const ROOT_CASES = [
-  ["rm -rf ./temporary", false], ["rm -r -f /scratch/program/cache", false], ["rm --recursive --force /outside", true],
-  ["rm -rf ../../outside", true], ["rm -rf /work/tree-other", true], ["rm -r /outside", true], ["rm -R /outside", true], ["rm -r ./temporary", false], ["rm -f /outside", false],
-  ["git reset --hard HEAD", true], ["git reset --soft HEAD", false], ["git push --force origin topic", true],
-  ["git push --force-with-lease origin topic", true], ["git push origin +HEAD:topic", true], ["git push origin topic", false],
-  ["git -C /outside branch -D old", true], ["git -C/work/tree branch -D old", false], ["git branch -D old", false],
-  ["git --work-tree /outside branch -d old", true], ["git -C /outside push origin --delete old", true],
-  ["git push origin --delete old", false], ["cd /outside; rm -rf relative", true],
-  ["bash -c 'rm -rf /outside'", true], ["(cd /outside; pwd); rm -rf temporary", false],
-  ["false && cd /outside; rm -rf temporary", false], ["rm -rf \"$TARGET\"", false],
-  ["rm -rf /work/*", false], ["cd /work/*; rm -rf temporary", false],
-  ["git -C /work/* branch -D old", false], ["rm -rf '/outside/*'", true],
-  ["echo 'rm -rf /outside'", false], ["python3 - <<'PY'\nprint('rm -rf /outside')\nPY", false],
-  ["rm -rf 'unfinished", false],
-]
-
-test("room roots ask the house launcher once and admit only ok, found and a resolvable worktree", async () => {
-  const scope = await relayScope(context({ ses_leg: leg() }).ctx, "ses_leg")
-  assert.equal(scope.status, "inside")
+test("root and git predicates enforce worktree/scratch boundaries, nullable scratch, and unverified roots", async () => {
+  const allowAllKills = () => Effect.succeed({ status: "own" })
   const cases = [
-    [{ found: true, worktree: "/work/tree", scratch: "/scratch/program" }, { worktree: "/work/tree", scratch: "/scratch/program" }],
-    [{ found: true, worktree: "/work/tree", scratch: null }, { worktree: "/work/tree", scratch: null }],
-    [{ found: true, worktree: "E:\\work\\tree", scratch: "relative-scratch" },
-      { worktree: "/mnt/e/work/tree", scratch: "/mnt/e/work/tree/relative-scratch" }],
+    ["rm -rf ./temporary", false], ["rm -r -f /scratch/program/cache", false], ["rm --recursive --force /outside", true],
+    ["rm -rf ../../outside", true], ["rm -rf /work/tree-other", true], ["rm -r /outside", true], ["rm -R /outside", true],
+    ["rm -r ./temporary", false], ["rm -f /outside", false],
+    ["git reset --hard HEAD", true], ["git reset --soft HEAD", false], ["git push --force origin topic", true],
+    ["git push --force-with-lease origin topic", true], ["git push origin +HEAD:topic", true], ["git push origin topic", false],
+    ["git -C /outside branch -D old", true], ["git -C/work/tree branch -D old", false], ["git branch -D old", false],
+    ["git --work-tree /outside branch -d old", true], ["git -C /outside push origin --delete old", true],
+    ["git push origin --delete old", false], ["cd /outside; rm -rf relative", true],
+    ["bash -c 'rm -rf /outside'", true], ["(cd /outside; pwd); rm -rf temporary", false],
+    ["false && cd /outside; rm -rf temporary", false], ["rm -rf \"$TARGET\"", false],
+    ["rm -rf /work/*", false], ["rm -rf '/outside/*'", true],
+    ["echo 'rm -rf /outside'", false], ["rm -rf 'unfinished", false],
   ]
-  for (const [data, roots] of cases) {
-    const mocked = mockedRunner({ ok: true, data })
-    assert.deepEqual(await relayRoots(scope, { ocSh: "/repo/scripts/oc.sh", run: mocked.run }), roots)
-    assert.deepEqual(mocked.calls, [{
-      command: "bash",
-      args: ["/repo/scripts/oc.sh", "room", "relay", "roots", "--session", "ses_leg", "--json"],
-      timeout: ROOTS_DEADLINE_MS,
-    }])
+  for (const [command, denied] of cases) {
+    const res = await runEff(commandRefusal({ command }, "/work/tree", { roots: ROOTS, checkKill: allowAllKills }))
+    assert.equal(Boolean(res), denied, command)
   }
-  assert.deepEqual(roomRootsCommand("ses_x"), ["room", "relay", "roots", "--session", "ses_x", "--json"])
+
+  // Nullable scratch keeps worktree deletable and refuses scratch.
+  assert.equal(Boolean(await runEff(commandRefusal({ command: "rm -rf /scratch/program/cache" }, "/work/tree", { roots: NO_SCRATCH, checkKill: allowAllKills }))), true)
+  assert.equal(Boolean(await runEff(commandRefusal({ command: "rm -rf /work/tree/build" }, "/work/tree", { roots: NO_SCRATCH, checkKill: allowAllKills }))), false)
+
+  // Unverified roots (roots_found: false) refuse ONLY the two root-scoped rules with locked messages.
+  assert.equal(
+    await runEff(commandRefusal({ command: "rm -rf ./anything" }, "/work/tree", { roots: null, checkKill: allowAllKills })),
+    "relay leg guard (C2): cannot verify worktree/scratch roots from Room; recursive rm refused",
+  )
+  assert.equal(
+    await runEff(commandRefusal({ command: "git branch -D topic" }, "/work/tree", { roots: null, checkKill: allowAllKills })),
+    "relay leg guard (C2): cannot verify worktree root from Room; branch deletion refused",
+  )
+  assert.equal(
+    await runEff(commandRefusal({ command: "git push origin --delete topic" }, "/work/tree", { roots: null, checkKill: allowAllKills })),
+    "relay leg guard (C2): cannot verify worktree root from Room; branch deletion refused",
+  )
+  assert.equal(await runEff(commandRefusal({ command: "ls -la" }, "/work/tree", { roots: null, checkKill: allowAllKills })), null)
+  assert.equal(Boolean(await runEff(commandRefusal({ command: "git reset --hard" }, "/work/tree", { roots: null, checkKill: allowAllKills }))), true)
+
+  // Windows paths & relative scratch resolution via roomRoots.
+  assert.deepEqual(
+    roomRoots({ ok: true, data: { found: true, roots_found: true, worktree: "E:\\work\\tree", scratch: "rel-scratch" } }),
+    { worktree: "/mnt/e/work/tree", scratch: "/mnt/e/work/tree/rel-scratch" },
+  )
+  assert.equal(roomRoots({ ok: true, data: { found: true, roots_found: false, worktree: null, scratch: null } }), null)
 })
 
-test("a helper and a prior attempt still ask Room for their stamped leg session", async () => {
-  const f = context({ ses_leg: leg(), ses_helper: helper(), ses_attempt: { id: "ses_attempt", metadata: { ...leg().metadata } } })
-  const mocked = mockedRunner({ ok: true, data: { found: true, worktree: "/work/tree", scratch: null } })
-  for (const sid of ["ses_leg", "ses_helper", "ses_attempt"]) {
-    const scope = await relayScope(f.ctx, sid)
-    assert.deepEqual(await relayRoots(scope, { ocSh: "/repo/scripts/oc.sh", run: mocked.run }), NO_SCRATCH)
-  }
-  assert.equal(mocked.calls.length, 3)
-  assert.deepEqual(mocked.calls.map((item) => item.args[5]), ["ses_leg", "ses_leg", "ses_attempt"])
-  assert.equal(mocked.calls.every((item) => item.args[4] === "--session" && item.args[6] === "--json"), true)
-})
-
-test("missing, ambiguous, malformed, failed and over-deadline answers yield no roots", async () => {
-  const scope = await relayScope(context({ ses_leg: leg() }).ctx, "ses_leg")
-  const answers = [
-    { ok: true, data: { found: false, reason: "not_found" } },
-    { ok: true, data: { found: false, reason: "ambiguous" } },
-    { ok: true, data: { found: false } },
-    { ok: false, data: { found: true, worktree: "/work/tree", scratch: null } },
-    { ok: true, data: null },
-    { ok: true, data: { found: "true", worktree: "/work/tree", scratch: null } },
-    { ok: true, data: { found: true } },
-    { ok: true, data: { found: true, worktree: "", scratch: null } },
-    { ok: true, data: { found: true, worktree: 7, scratch: null } },
-    { ok: true, data: { found: true, worktree: "/work/tree", scratch: 7 } },
-    { ok: true, data: { found: true, worktree: "/work/tree" } },
-    { error: { code: "unknown_coverage", message: "the engine store is unavailable" } },
-  ]
-  for (const answer of answers) {
-    assert.equal(await relayRoots(scope, { ocSh: "/repo/scripts/oc.sh", run: mockedRunner(answer).run }), null)
-  }
-  for (const failure of [new Error("the relay roots check exceeded its 5 s deadline"),
-    new SyntaxError("Unexpected token < in JSON")]) {
-    assert.equal(await relayRoots(scope, { ocSh: "/repo/scripts/oc.sh", run: mockedRunner(failure).run }), null)
-  }
-  assert.deepEqual(roomRoots({ ok: true, data: { found: true, worktree: "/work/tree", scratch: null } }), NO_SCRATCH)
-})
-
-test("outside and unknown scopes never spawn the Room launcher", async () => {
-  for (const scope of [{ status: "outside" }, { status: "unknown" }]) {
-    const mocked = mockedRunner({ ok: true, data: { found: true, worktree: "/work/tree", scratch: null } })
-    assert.equal(await relayRoots(scope, { ocSh: "/repo/scripts/oc.sh", run: mocked.run }), null)
-    assert.deepEqual(mocked.calls, [])
-  }
-})
-
-test("root and git predicates match the named C2 operations, never a broader command vocabulary", async () => {
-  for (const [command, denied] of ROOT_CASES) {
-    const result = await commandRefusal({ command }, "/work/tree", { roots: async () => ROOTS, owner: async () => "unknown" })
-    assert.equal(Boolean(result), denied, command)
-    if (result) assert.equal(result.split("\n").length, 1)
-  }
-})
-
-test("nullable scratch keeps the worktree deletable and everything else refused", async () => {
-  const facts = { roots: async () => NO_SCRATCH, owner: async () => "unknown" }
-  for (const [command, denied] of [
-    ["rm -rf ./temporary", false], ["rm -rf /work/tree/build", false], ["rm -rf /scratch/program/cache", true],
-    ["rm -rf /outside", true], ["git branch -D old", false], ["git -C /work/tree branch -D old", false],
-    ["git -C /outside branch -D old", true], ["git -C /scratch/program push origin --delete old", true],
-    ["git push origin --delete old", false],
-  ]) assert.equal(Boolean(await commandRefusal({ command }, "/work/tree", facts)), denied, command)
-})
-
-test("the live starting directory and explicit relative workdir or cwd are actual native facts", async () => {
-  const f = context({ ses_leg: leg() }, true, "/work/quick")
-  await Plugin.setup(f.ctx, { roots: async () => ROOTS })
-  assert.equal((await call(f, "ses_leg", "rm -rf relative")).effect, "deny")
-  assert.equal((await call(f, "ses_leg", "rm -rf relative", "inside", { workdir: "../tree" })).effect, "allow")
-  assert.equal((await call(f, "ses_leg", "rm -rf relative", "cwd", { cwd: "/work/tree" })).effect, "allow")
-  assert.equal((await call(f, "ses_leg", "git branch -D old", "branch")).effect, "deny")
-  const facts = { roots: async () => ROOTS, owner: async () => "unknown" }
-  assert.equal(await commandRefusal({ command: "rm -rf relative" }, undefined, facts), null)
-  assert.ok(await commandRefusal({ command: "rm -rf /outside" }, undefined, facts))
-})
-
-test("unverified roots refuse only the two root-scoped rules with the locked texts", async () => {
-  for (const facts of [
-    { roots: async () => null, owner: async () => "unknown" },
-    { roots: async () => { throw new Error("The Room launcher failed") }, owner: async () => "unknown" },
-  ]) {
-    assert.equal(await commandRefusal({ command: "rm -rf ./anything" }, "/work/tree", facts),
-      "relay leg guard (C2): cannot verify worktree/scratch roots from Room; recursive rm refused")
-    assert.equal(await commandRefusal({ command: "git branch -D topic" }, "/work/tree", facts),
-      "relay leg guard (C2): cannot verify worktree root from Room; branch deletion refused")
-    assert.equal(await commandRefusal({ command: "git push origin --delete topic" }, "/work/tree", facts),
-      "relay leg guard (C2): cannot verify worktree root from Room; branch deletion refused")
-    for (const [command, denied] of [["ls -la", false], ["rm -f /outside", false], ["git reset --hard", true],
-      ["git push --force", true], ["opencode service restart", true], ["kill -9 42", false]]) {
-      assert.equal(Boolean(await commandRefusal({ command }, "/work/tree", facts)), denied, command)
-    }
-  }
-})
-
-test("only root-scoped destructive commands consult the roots authority", async () => {
-  let reads = 0
-  const facts = { roots: async () => { reads++; return ROOTS }, owner: async () => "unknown" }
-  for (const command of ["ls -la", "git reset --hard", "git push --force", "git push origin topic", "git branch old",
-    "opencode service restart", "bash scripts/claude_restart.sh", "kill -9 42", "kill -0 42", "rm -f /outside", "pwd"]) {
-    await commandRefusal({ command }, "/work/tree", facts)
-    assert.equal(reads, 0, command)
-  }
-  for (const command of ["rm -rf /outside", "rm -r ./temporary", "git branch -D old", "git push origin --delete old"]) {
-    await commandRefusal({ command }, "/work/tree", facts)
-    assert.equal(reads, 1, command)
-    reads = 0
-  }
-})
-
-test("path resolution handles Windows paths, symlinks before .. and uncertain links", async (t) => {
-  const root = mkdtempSync(join(tmpdir(), "relay-leg-guard-"))
+test("path resolution handles Windows paths, symlinks before .. and symlink loops", (t) => {
+  const root = mkdtempSync(join(tmpdir(), "relay-leg-guard-paths-"))
   t.after(() => rmSync(root, { recursive: true, force: true }))
   for (const folder of ["work", "external/nested", "scratch"]) mkdirSync(join(root, folder), { recursive: true })
   symlinkSync(join(root, "external/nested"), join(root, "work/link"))
@@ -375,125 +491,108 @@ test("path resolution handles Windows paths, symlinks before .. and uncertain li
   assert.equal(resolvePath("E:\\folder\\..\\target", null), "/mnt/e/target")
   assert.equal(resolvePath("link/../victim", join(root, "work")), join(root, "external/victim"))
   assert.equal(resolvePath("loop/file", join(root, "work")), null)
-  const options = { worktree: join(root, "work"), scratch: join(root, "scratch") }
-  assert.ok(await commandRefusal({ command: "rm -rf link/../victim" }, options.worktree, {
-    roots: async () => options, owner: async () => "unknown",
-  }))
-  assert.equal(await commandRefusal({ command: "rm -rf nested/temporary" }, options.worktree, {
-    roots: async () => options, owner: async () => "unknown",
-  }), null)
 })
 
-test("every path rule is refused in a leg and helper only, with no root lookup for ordinary or audit sessions", async () => {
-  const f = context({ ses_leg: leg(), ses_helper: helper(), ses_worker: worker(),
-    ses_auditor: { id: "ses_auditor", metadata: { launcher: "oc_relay", row: "AUDIT_IMPL.adjudicator" } },
-    ses_audit_helper: helper("ses_audit_helper", "ses_auditor"), ses_unknown: new Error("No metadata") })
-  const rootsFor = []
-  await Plugin.setup(f.ctx, { roots: async (scope) => { rootsFor.push(scope.legID); return ROOTS } })
-  for (const [command, denied] of ROOT_CASES) {
-    for (const sid of ["ses_leg", "ses_helper"]) assert.equal((await call(f, sid, command)).effect, denied ? "deny" : "allow", sid + ": " + command)
-    const before = rootsFor.length
-    for (const sid of ["ses_worker", "ses_auditor", "ses_audit_helper", "ses_unknown"]) assert.equal((await call(f, sid, command)).effect, "allow")
-    assert.equal(rootsFor.length, before, "a state read never scopes an outside session in")
+test("killArguments parses POSIX signals, PIDs, -pgid, 0, -1, and read-only forms", () => {
+  const words = (cmd) => cmd.split(" ").map((value) => ({ value, dynamic: value.includes("$"), quoted: false, glob: false }))
+  assert.deepEqual(killArguments(words("1234")), { targets: [{ kind: "pid", id: 1234 }], readOnly: false })
+  assert.deepEqual(killArguments(words("-TERM 1234")), { targets: [{ kind: "pid", id: 1234 }], readOnly: false })
+  assert.deepEqual(killArguments(words("-9 1234")), { targets: [{ kind: "pid", id: 1234 }], readOnly: false })
+  assert.deepEqual(killArguments(words("-- 1234")), { targets: [{ kind: "pid", id: 1234 }], readOnly: false })
+  assert.deepEqual(killArguments(words("-TERM -1234")), { targets: [{ kind: "pgid", id: 1234 }], readOnly: false })
+  assert.deepEqual(killArguments(words("-9 -1234")), { targets: [{ kind: "pgid", id: 1234 }], readOnly: false })
+  assert.deepEqual(killArguments(words("-- -1234")), { targets: [{ kind: "pgid", id: 1234 }], readOnly: false })
+  assert.deepEqual(killArguments(words("-s TERM -1234")), { targets: [{ kind: "pgid", id: 1234 }], readOnly: false })
+  assert.deepEqual(killArguments(words("-n 9 -1234")), { targets: [{ kind: "pgid", id: 1234 }], readOnly: false })
+  assert.deepEqual(killArguments(words("-9 -- -1234")), { targets: [{ kind: "pgid", id: 1234 }], readOnly: false })
+  assert.deepEqual(killArguments(words("-9 -1")), { targets: [{ kind: "broadcast" }], readOnly: false })
+  assert.deepEqual(killArguments(words("-- -1")), { targets: [{ kind: "broadcast" }], readOnly: false })
+  assert.deepEqual(killArguments(words("-TERM 0")), { targets: [{ kind: "self_group" }], readOnly: false })
+  assert.equal(killArguments(words("-0 1234")).readOnly, true)
+  assert.equal(killArguments(words("-l 15")).readOnly, true)
+  assert.equal(killArguments(words("-L")).readOnly, true)
+  assert.equal(killArguments(words("--list")).readOnly, true)
+  assert.equal(killArguments(words("--table")).readOnly, true)
+  assert.equal(killArguments(words("--signal=0 -1234")).readOnly, true)
+})
+
+test("U3H-T1 direct O(1) /proc/<id> kill ownership allows own PID & -pgid and fails closed on every other case", async () => {
+  const sessions = {
+    ses_conductor: { id: "ses_conductor" },
+    ses_leg: { id: "ses_leg", parentID: "ses_conductor" },
+    ses_helper: { id: "ses_helper", parentID: "ses_leg" },
+    ses_sibling: { id: "ses_sibling", parentID: "ses_leg" },
+    ses_attempt: { id: "ses_attempt" },
+    ses_other_leg: { id: "ses_other_leg" },
+    ses_unrowed: { id: "ses_unrowed" },
+    ses_unknown: new Error("session unavailable"),
   }
-})
-
-test("the live hook asks Room once per root-scoped command and never for other rules or outside sessions", async () => {
-  const f = context({ ses_leg: leg(), ses_helper: helper(), ses_worker: worker(),
-    ses_auditor: { id: "ses_auditor", metadata: { launcher: "oc_relay", row: "AUDIT_IMPL.adjudicator" } },
-    ses_audit_helper: helper("ses_audit_helper", "ses_auditor"), ses_unknown: new Error("No metadata") })
-  const mocked = mockedRunner({ ok: true, data: { found: true, worktree: "/work/tree", scratch: null } })
-  await Plugin.setup(f.ctx, { roots: (scope) => relayRoots(scope, { ocSh: "/repo/scripts/oc.sh", run: mocked.run }) })
-  for (const command of ["ls -la", "git reset --hard", "git push --force", "git push origin topic",
-    "opencode service restart", "kill -9 42", "rm -f /outside"]) {
-    for (const sid of ["ses_leg", "ses_helper", "ses_worker", "ses_auditor", "ses_audit_helper", "ses_unknown"]) {
-      await call(f, sid, command)
-    }
+  const f = makeCtx(sessions)
+  const roomByFirst = {
+    ses_helper: { ok: true, data: { found: true, leg: "ses_leg", socket: "[ap:LEG]", roots_found: true, worktree: "/work/tree", scratch: null } },
+    ses_leg: { ok: true, data: { found: true, leg: "ses_leg", socket: "[ap:LEG]", roots_found: true, worktree: "/work/tree", scratch: null } },
+    ses_sibling: { ok: true, data: { found: true, leg: "ses_leg", socket: "[ap:LEG]", roots_found: true, worktree: "/work/tree", scratch: null } },
+    ses_attempt: { ok: true, data: { found: true, leg: "ses_attempt", socket: "[ap:LEG]", roots_found: true, worktree: "/work/tree", scratch: null } },
+    ses_other_leg: { ok: true, data: { found: true, leg: "ses_other_leg", socket: "[ap:OTHER]", roots_found: true, worktree: "/work/other", scratch: null } },
+    ses_conductor: { ok: true, data: { found: false } },
+    ses_unrowed: { ok: true, data: { found: false } },
   }
-  assert.deepEqual(mocked.calls, [], "only root-scoped commands may read Room")
-  for (const sid of ["ses_worker", "ses_auditor", "ses_audit_helper", "ses_unknown"]) {
-    assert.equal((await call(f, sid, "rm -rf /outside")).effect, "allow", sid)
+  const runner = makeRoomRunner((_cmd, args) => {
+    const chainArg = args[args.indexOf("--chain") + 1]
+    const first = chainArg.split(",")[0]
+    return roomByFirst[first] ?? { ok: false, code: "unknown_coverage", message: "unexpected" }
+  })
+
+  const eacces = Object.assign(new Error("EACCES"), { code: "EACCES" })
+  const proc = fakeProc({
+    // Own PIDs and PGIDs (note parentheses in comm for 202!)
+    101: { uid: 1000, environ: "HOME=/home/u\0OPENCODE_SESSION_ID=ses_helper\0" },
+    102: { uid: 1000, environ: "OPENCODE_SESSION_ID=ses_leg\0" },
+    103: { uid: 1000, environ: "OPENCODE_SESSION_ID=ses_sibling\0" },
+    104: { uid: 1000, environ: "OPENCODE_SESSION_ID=ses_attempt\0" },
+    202: { uid: 1000, stat: "202 (bash (sub)) S 100 202 100 0 -1", environ: "OPENCODE_SESSION_ID=ses_sibling\0" },
+    // Disallowed owners & error cases
+    301: { uid: 1000, environ: "OPENCODE_SESSION_ID=ses_other_leg\0" },
+    302: { uid: 1000, environ: "OPENCODE_SESSION_ID=ses_unrowed\0" },
+    303: { uid: 1000, environ: "OPENCODE_SESSION_ID=ses_conductor\0" }, // ancestor outside leg!
+    304: { uid: 1000, environ: "OPENCODE_SESSION_ID=ses_unknown\0" },
+    305: { uid: 2000, environ: "OPENCODE_SESSION_ID=ses_helper\0" }, // UID mismatch
+    306: { uid: 1000, stat: "306 (worker) S 100 999 100 0 -1", environ: "OPENCODE_SESSION_ID=ses_helper\0" }, // pgrp !== pgid
+    307: { uid: 1000, environ: "PATH=/usr/bin\0" }, // missing OPENCODE_SESSION_ID
+    308: { uid: 1000, environ: "OPENCODE_SESSION_ID=ses_helper\0OPENCODE_SESSION_ID=ses_leg\0" }, // duplicate
+    309: { uid: 1000, environ: "OPENCODE_SESSION_ID=not_valid\0" }, // invalid session id
+    310: { uid: 1000, environError: eacces }, // unreadable /proc/<id>/environ
+    311: { uid: 1000, statError: eacces, environ: "OPENCODE_SESSION_ID=ses_helper\0" }, // unreadable /proc/<id>/stat
+  })
+
+  await runEff(Plugin.effect(f.ctx, { ocSh: "/repo/scripts/oc.sh", run: runner.run, proc }))
+
+  // Allowed: read-only, target 0, own PIDs, own PGID (even with parens in comm), dynamic lexical-limit targets.
+  for (const cmd of [
+    "kill -0 301", "kill -l", "kill -L", "kill --list", "kill --table", "kill --signal=0 -1",
+    "kill 0", "kill -TERM 0", "kill -9 0", "kill -- 0",
+    "kill 101", "kill -TERM 102", "kill -9 103", "kill -- 104",
+    "kill -TERM -202", "kill -9 -202", "kill -- -202", "kill -s TERM -202", "kill -9 -- -202",
+    "kill $PID", "kill -$PGID", "kill $(echo 1)",
+  ]) {
+    const res = await runBefore(f.hooks, "ses_helper", cmd)
+    assert.equal(res.allowed, true, `expected allow for: ${cmd} (got ${res.message})`)
   }
-  assert.deepEqual(mocked.calls, [], "outside sessions never read Room")
-  for (const sid of ["ses_leg", "ses_helper"]) assert.equal((await call(f, sid, "rm -rf /outside")).effect, "deny")
-  assert.equal(mocked.calls.length, 2)
-  assert.deepEqual(mocked.calls.map((item) => item.args[5]), ["ses_leg", "ses_leg"])
-})
 
-test("unverified roots deny only root-scoped commands through the live hooks and keep the refusal", async () => {
-  for (const answer of [new Error("The Room launcher failed"),
-    { ok: true, data: { found: false, reason: "ambiguous" } },
-    { ok: true, data: { found: false, reason: "not_found" } },
-    { ok: false, data: null }]) {
-    const f = context({ ses_leg: leg(), ses_helper: helper() })
-    const mocked = mockedRunner(answer)
-    await Plugin.setup(f.ctx, { roots: (scope) => relayRoots(scope, { ocSh: "/repo/scripts/oc.sh", run: mocked.run }) })
-    for (const sid of ["ses_leg", "ses_helper"]) {
-      const rm = await call(f, sid, "rm -rf ./temporary")
-      assert.equal(rm.effect, "deny", sid)
-      assert.equal(rm.message, "relay leg guard (C2): cannot verify worktree/scratch roots from Room; recursive rm refused")
-      const branch = await call(f, sid, "git branch -D topic")
-      assert.equal(branch.effect, "deny", sid)
-      assert.equal(branch.message, "relay leg guard (C2): cannot verify worktree root from Room; branch deletion refused")
-      const push = await call(f, sid, "git push origin --delete topic")
-      assert.equal(push.effect, "deny", sid)
-      assert.equal(push.message, "relay leg guard (C2): cannot verify worktree root from Room; branch deletion refused")
-      for (const [command, effect] of [["ls -la", "allow"], ["rm -f /outside", "allow"], ["git reset --hard", "deny"],
-        ["git push --force", "deny"], ["opencode service restart", "deny"], ["kill -9 42", "allow"]]) {
-        assert.equal((await call(f, sid, command)).effect, effect, sid + ": " + command)
-      }
-    }
+  // Refused: broadcast -1, other leg, no_row, ancestor conductor outside leg, unknown, UID mismatch,
+  // leaderless/ENOENT PGID, pgrp !== pgid, missing/duplicate/invalid env, unreadable /proc.
+  for (const cmd of [
+    "kill -9 -1", "kill -TERM -1", "kill -- -1", "kill -s KILL -1", "kill -1",
+    "kill 301", "kill -9 302", "kill 303", "kill 304", "kill 305",
+    "kill -9 -306", "kill 307", "kill 308", "kill 309", "kill 310",
+    "kill -TERM -311", "kill 99999", "kill -TERM -99999",
+  ]) {
+    const res = await runBefore(f.hooks, "ses_helper", cmd)
+    assert.equal(res.allowed, false, `expected Tool.Error refusal for: ${cmd}`)
+    assert.match(res.message, /^relay leg guard \(C2\): /)
   }
-})
 
-test("native PID ownership allows the leg, siblings and own attempts and refuses a positively external owner", async () => {
-  const current = leg()
-  current.metadata.socket = "[ap:LEG]"
-  const f = context({ ses_leg: current, ses_helper: helper(),
-    ses_sibling: helper("ses_sibling"), ses_worker: worker(),
-    ses_attempt: { id: "ses_attempt", metadata: { ...current.metadata } },
-    ses_other_leg: { id: "ses_other_leg", metadata: { ...current.metadata, socket: "[ap:OTHER]" } },
-    ses_unknown: new Error("The owner session cannot be read") })
-  await Plugin.setup(f.ctx, { roots: async () => ROOTS })
-  for (const [pid, sid] of [[11, "ses_leg"], [12, "ses_helper"], [13, "ses_sibling"], [14, "ses_attempt"],
-    [15, "ses_worker"], [16, "ses_other_leg"], [17, "ses_unknown"]]) f.events.push(nativeShell(pid, sid))
-  await tick()
-  for (const pid of [11, 12, 13, 14, 17, 99]) assert.equal((await call(f, "ses_helper", "kill " + pid)).effect, "allow")
-  for (const pid of [15, 16]) assert.equal((await call(f, "ses_helper", "kill -9 " + pid)).effect, "deny")
-  for (const command of ["kill -0 15", "kill --signal 0 15", "kill --signal=0 15", "kill -l 15", "pkill example", "killall example"]) {
-    assert.equal((await call(f, "ses_helper", command)).effect, "allow", command)
-  }
-  assert.equal((await call(f, "ses_worker", "kill 11")).effect, "allow")
-})
-
-test("native exit, deletion, reconnect, malformed provenance and a later PID reuse are not stale ownership", () => {
-  const owners = new ShellOwners()
-  owners.accept(nativeShell(10, "ses_worker", "sh_old", 1))
-  assert.equal(owners.get(10, 2).sessionID, "ses_worker")
-  owners.accept({ type: "shell.exited", data: { id: "sh_old" } })
-  assert.equal(owners.get(10, 2), undefined)
-  owners.accept(nativeShell(10, "ses_worker", "sh_old", 1))
-  owners.accept(nativeShell(10, "ses_leg", "sh_new", 3))
-  owners.accept({ type: "shell.deleted", data: { id: "sh_old" } })
-  assert.equal(owners.get(10, 4).sessionID, "ses_leg")
-  assert.equal(owners.get(10, 2), undefined)
-  owners.accept({ type: "server.connected" })
-  assert.equal(owners.get(10, 4), undefined)
-  owners.accept({ type: "shell.created", data: { info: { pid: 10, metadata: {}, time: { started: 1 } } } })
-  assert.equal(owners.get(10, 4), undefined)
-})
-
-test("event failure and plugin cleanup clear ownership without blocking any call or starting a retry", async () => {
-  const f = context({ ses_leg: leg(), ses_worker: worker() })
-  const cleanup = await Plugin.setup(f.ctx)
-  f.events.push(nativeShell(20, "ses_worker"))
-  await tick()
-  assert.equal((await call(f, "ses_leg", "kill 20")).effect, "deny")
-  f.events.fail(new Error("The native event stream failed"))
-  await tick()
-  assert.equal((await call(f, "ses_leg", "kill 20")).effect, "allow")
-  assert.equal((await call(f, "ses_leg", "opencode service restart")).effect, "deny")
-  cleanup()
-  assert.equal(f.signals.length, 1)
-  assert.equal(f.signals[0].aborted, true)
+  // Direct readProcSession sanity check on malformed stat.
+  const badStat = readProcSession({ kind: "pgid", id: 400 }, fakeProc({ 400: { uid: 1000, stat: "400 no-paren", environ: "OPENCODE_SESSION_ID=ses_helper\0" } }))
+  assert.equal(badStat.ok, false)
 })
