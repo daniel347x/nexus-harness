@@ -1,4 +1,4 @@
-"""Install the capture, Keep sweep and census systemd pairs through one table."""
+"""Install the capture, Keep sweep, daily archive and census systemd pairs through one table."""
 from pathlib import Path
 import grp
 import os
@@ -15,6 +15,7 @@ TIMER = 'oc-history-capture.timer'
 UNIT_PAIRS = (
     (SERVICE, TIMER),
     ('oc-history-sweep.service', 'oc-history-sweep.timer'),
+    ('oc-archive-daily.service', 'oc-archive-daily.timer'),
     ('oc-census.service', 'oc-census.timer'),
 )
 UNITS = tuple(name for pair in UNIT_PAIRS for name in pair)
@@ -37,11 +38,14 @@ def _render_units():
 
 
 def _unit_states(*names):
-    try:
-        done = subprocess.run(['systemctl', 'show', '--property=Id,LoadState,UnitFileState,ActiveState,NeedDaemonReload',
-                               *names], capture_output=True, text=True, timeout=5)
-    except (OSError, subprocess.TimeoutExpired):
-        return {}
+    done = subprocess.run(
+        ['systemctl', 'show', '--property=Id,LoadState,UnitFileState,ActiveState,NeedDaemonReload', *names],
+        capture_output=True,
+        text=True,
+    )
+    if done.returncode != 0:
+        detail = (done.stderr or done.stdout).strip() or f'exit {done.returncode}'
+        raise RuntimeError(f"systemctl show {' '.join(names)}: {detail}")
     rows = {}
     for block in done.stdout.strip().split('\n\n'):
         row = dict(line.split('=', 1) for line in block.splitlines() if '=' in line)
@@ -55,33 +59,36 @@ def _enabled_and_active(state):
 
 
 def timer_status():
-    state = _unit_states(TIMER).get(TIMER, {})
+    states = _unit_states(TIMER)
+    if TIMER not in states:
+        raise RuntimeError(f"systemctl show omitted {TIMER}")
+    state = states[TIMER]
     if state.get('LoadState') == 'not-found':
         return 'missing'
     if not state.get('UnitFileState'):
-        return 'unavailable'
+        raise RuntimeError(
+            f"systemctl show returned empty UnitFileState for {TIMER} (LoadState={state.get('LoadState')!r})"
+        )
     if state['UnitFileState'] != 'enabled':
         return state['UnitFileState']
     return 'enabled' if _enabled_and_active(state) else 'inactive'
 
 
 def _sudo(*command):
-    try:
-        done = subprocess.run(['sudo', '-n', *command], capture_output=True, text=True, timeout=120)
-    except subprocess.TimeoutExpired as error:
-        raise RuntimeError(f"sudo {' '.join(command)} timed out") from error
-    if done.returncode:
-        raise RuntimeError(f"sudo {' '.join(command)}: {(done.stderr or done.stdout).strip()}")
+    done = subprocess.run(['sudo', '-n', *command], capture_output=True, text=True)
+    if done.returncode != 0:
+        detail = (done.stderr or done.stdout).strip() or f'exit {done.returncode}'
+        raise RuntimeError(f"sudo {' '.join(command)}: {detail}")
 
 
 # @beacon[
 #   id=opc-history@install_capture_units,
 #   slice_labels=opc-history,opc-backup,
 #   kind=ast,
-#   comment=The shared installer renders the capture, daily Keep sweep and census unit pairs from one table for the installing user and canonical stable launcher. Compare exact bytes, install through sudo -n without following unit symlinks, reload once and enable each missing or inactive timer; a dry run only compares and a healthy repeat starts nothing.,
+#   comment=Shared systemd unit installer for oc-history-capture, oc-history-sweep, oc-archive-daily, and oc-census via published_source.stable_entry: compares exact bytes, installs via sudo -n without following symlinks, reloads once, enables missing/inactive timers, and fails loudly on any systemctl/sudo error with zero subprocess timeouts.,
 # ]
 def install_capture_units(*, dry_run=False):
-    """Install all three table rows without following unit symlinks; a dry run only compares."""
+    """Install all four table pairs without following unit symlinks; a dry run only compares."""
     if os.geteuid() == 0:
         raise RuntimeError('run as the user that History runs as, not as root; the installer uses sudo -n')
 
@@ -99,7 +106,7 @@ def install_capture_units(*, dry_run=False):
         for path in changes:
             print(f'would install {path}')
         if not changes:
-            print('History and census unit files unchanged')
+            print('History, archive and census unit files unchanged')
         return 0
 
     for path, text in changes.items():
@@ -110,10 +117,18 @@ def install_capture_units(*, dry_run=False):
             _sudo('install', '-T', '-m', '0644', staged.name, str(path))
         print(f'installed {path}')
 
-    states = {} if changes else _unit_states(*UNITS)
-    reload_needed = bool(changes) or any(state.get('LoadState') != 'loaded'
-                                         or state.get('NeedDaemonReload') == 'yes'
-                                         for state in (states.get(name, {}) for name in UNITS))
+    if changes:
+        states = {}
+        reload_needed = True
+    else:
+        states = _unit_states(*UNITS)
+        missing = [name for name in UNITS if name not in states]
+        if missing:
+            raise RuntimeError(f"systemctl show omitted {', '.join(missing)}")
+        reload_needed = any(
+            states[name].get('LoadState') != 'loaded' or states[name].get('NeedDaemonReload') == 'yes'
+            for name in UNITS
+        )
     if reload_needed:
         _sudo('systemctl', 'daemon-reload')
     for service, timer in UNIT_PAIRS:
