@@ -28,7 +28,6 @@ import threading
 import uuid
 
 import native_surface
-from proc_witness import proc_witness
 
 from .errors import (ADMISSION_MISSING, DURABILITY_UNAVAILABLE, EXECUTION_EXISTS, EXECUTION_NOT_FOUND,
                      FORK_UNAVAILABLE, INPUT_PENDING, INVALID_LIST_CURSOR, NATIVE_NOT_READY, OPERATION_FAILED,
@@ -247,6 +246,7 @@ def witness(pid):
 
     The reading is `scripts/proc_witness.py` (zombies in Z or X, absent PIDs and a foreign boot are none);
     `start_ticks` keeps its historical string spelling so every stored `process_witness` compares unchanged."""
+    from proc_witness import proc_witness
     proof = proc_witness(pid)
     if proof is None:
         return None
@@ -359,27 +359,24 @@ def _annual_fallback_warning(label):
 #   id=opc@subscription_preflight,
 #   slice_labels=opc-basic,opc-claude-seats,
 #   kind=ast,
-#   comment=Check native auth on the captured route. Stored OAuth keeps its Max and sign-in checks; annual OAuth checks the exact environment source and affirmative contradictions without consulting monthly health. No raw native diagnostics leave the annual check.,
+#   comment=Check native auth on the sanitized Max route (stored OAuth and verified monthly); refuses annual OAuth credentials by name (annual_login_refused).,
 # ]
 async def subscription_preflight(account=None, *, annual_credential=None, monthly_expected=None):
     """Read only native auth status; retain no email, account IDs, credentials or env values."""
-    from .launch import CLI, sanitize_environment, _with_annual_token, _without_annual_overrides
+    if annual_credential is not None:
+        raise ValueError("annual_login_refused: annual OAuth credentials are not admitted (annual token reads not known)")
+    from .launch import CLI, sanitize_environment
     sanitized = sanitize_environment(dict(os.environ))
     env = sanitized[0] if isinstance(sanitized, tuple) else sanitized
     from .accounts import selected_account, account_environment, login_health
     account = selected_account() if account is None else account
     env = account_environment(env, account)
-    annual = annual_credential is not None
-    if monthly_expected is not None:
-        env = _without_annual_overrides(env)
-    args = ('--debug-to-stderr', 'auth', 'status', '--json') if annual else ('auth', 'status', '--json')
-    process = await asyncio.create_subprocess_exec(CLI, *args,
-        env=_with_annual_token(env, annual_credential) if annual else env,
-        stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
+    process = await asyncio.create_subprocess_exec(CLI, 'auth', 'status', '--json',
+        env=env, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
     out, _ = await process.communicate()  # no host deadline
     try:
         raw = json.loads(out)
-        auth = _annual_auth(raw, process.returncode, annual_credential) if annual else safe_auth(raw)
+        auth = safe_auth(raw)
         if monthly_expected is not None:
             email = raw.get('email')
             auth['apiKey'] = bool(raw.get('apiKey')) or raw.get('apiKeySource') not in (None, 'none')
@@ -388,16 +385,13 @@ async def subscription_preflight(account=None, *, annual_credential=None, monthl
                     or subscription_problems(auth)):
                 raise RuntimeError('Native status did not verify the same account on the monthly fallback route.')
     except (ValueError, UnicodeError, AttributeError):
-        if annual:
-            raise RuntimeError('Native annual auth status is unavailable; no auth outcome was proved.') from None
         raise RuntimeError(f'native auth status unavailable (exit {process.returncode})') from None
-    if not annual:
-        login = login_health(account, raw)
-        if login['usable_for_new_work'] is False:
-            raise RuntimeError('Max-only launch refused: ' + login['warning'])
-        problems = subscription_problems(auth)
-        if problems:
-            raise RuntimeError('Max-only launch refused: ' + '; '.join(problems) + ' (observed: '
+    login = login_health(account, raw)
+    if login['usable_for_new_work'] is False:
+        raise RuntimeError('Max-only launch refused: ' + login['warning'])
+    problems = subscription_problems(auth)
+    if problems:
+        raise RuntimeError('Max-only launch refused: ' + '; '.join(problems) + ' (observed: '
                                + ', '.join(f'{key}={value!r}' for key, value in auth.items())
                                + f', exit {process.returncode})')
         auth['login'] = login
@@ -4614,7 +4608,7 @@ class Host:
                 spec = (self.launch_builder or build_launch)(run_dir, native_uuid=sid, cwd=cwd,
                     model=model, effort=effort, system_prompt=system_prompt, resume=resume and base is None,
                     workflowy_url=workflowy_url,
-                    **({'role': role, 'account': launch_account, **({'snapshot_source': old['run_dir']} if old else {}), **fork_kwargs}
+                    **({'role': role, 'account': launch_account, 'generation': generation, **({'snapshot_source': old['run_dir']} if old else {}), **fork_kwargs}
                        if not self.launch_builder else {}), **route_kwargs,
                     **({'write': group.write_private} if group is not None else {}))
                 laps.lap('builder')
@@ -4633,6 +4627,7 @@ class Host:
                 # the callback capability rotates each generation and never enters raw launch logs.
                 context_binding = secrets.token_urlsafe(32)
                 spec['env'].update(CC_CONTEXT_EXECUTION_ID='cc-' + sid,
+                    CC_CONTEXT_GENERATION=str(generation),
                     CC_CONTEXT_BINDING=context_binding, CC_CONTEXT_HOST_SOCKET=str(self.socket_path))
                 fork_fields = {}
                 if fork_proof is not None:
@@ -5361,6 +5356,36 @@ class Host:
                 live = (False, None, False, None)
             self.collector.note(record['execution_id'])
             return {'hold': entry, 'card': claude_card(record, live=live)}
+
+    # @beacon[
+    #   id=claude-headless@Host.stop_session,
+    #   slice_labels=opc-claude-host-sessions,opc-host-core,
+    #   kind=ast,
+    #   comment=I-8 pidfd-verified process and population stop delegating strictly to close_task.stop_generation without mutating host.sqlite3.,
+    # ]
+    async def stop_session(
+        self,
+        session_id: str,
+        generation: int,
+        *,
+        witness: dict | None,
+        run_scope: str | None = None,
+        recorded_boot_id: str | None = None,
+        reason: str = 'close',
+        **kwargs,
+    ) -> dict:
+        """Stop generation ``generation`` of ``session_id`` via verified pidfd + population stop."""
+        from . import close_task
+        return await close_task.stop_generation(
+            self,
+            session_id,
+            generation,
+            witness=witness,
+            run_scope=run_scope,
+            recorded_boot_id=recorded_boot_id,
+            reason=reason,
+            **kwargs,
+        )
 
     # @beacon[
     #   id=opc@Host.close_session,

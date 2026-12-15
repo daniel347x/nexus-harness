@@ -16,7 +16,7 @@ Max subscription with no terminal, no hidden prompt and no API fallback:
 - the maintained settings profile (:data:`PROFILE_PATH`) carries the one-hour deadline profile and
   is validated on every launch — it must keep ``autoCompactEnabled``, ``idleCompaction``,
   ``autoMemoryEnabled`` and ``fastMode`` false, must not carry the positive capacity-wait cap, and
-  must not contain variables barred by :func:`_is_removed_env` or an allow-list;
+  must not contain variables barred by :func:`is_route_variable` or ``HOME`` or an allow-list;
 - MCP is explicit and strict: Workflowy HTTP and the local launch-bound context stdio adapter,
   with one-hour per-server timeouts. Credentials/callback capabilities live only in child env;
 - the collector's execution-feature envelope (:func:`collector_envelope`) is computed from the
@@ -194,17 +194,9 @@ recorded (``request_env`` in ``launch.json``), and the fork's first call still r
 # ---------------------------------------------------------------------------------------------
 
 _ANNUAL_TOKEN_ENV = "CLAUDE_CODE_OAUTH_TOKEN"
-_ANNUAL_MCP_ENV = "CLAUDE_CODE_MCP_ALLOWLIST_ENV"
-_ANNUAL_ROUTE_OVERRIDES = frozenset({
-    'CLAUDE_CODE_API_KEY_FILE_DESCRIPTOR', 'CLAUDE_CODE_GATEWAY_TOKEN_FILE_DESCRIPTOR',
-    'CLAUDE_CODE_API_BASE_URL', 'CLAUDE_CODE_SESSION_ACCESS_TOKEN', 'CLAUDE_BG_AUTH_SNAPSHOT_PATH',
-    'CLAUDE_CODE_SUBSCRIPTION_TYPE', 'CLAUDE_CODE_ACCOUNT_UUID', 'CLAUDE_CODE_ORGANIZATION_UUID',
-    'CLAUDE_CODE_USER_EMAIL',
-})
 
-
-_REMOVED_ENV_NAMES = (
-    'CC_CONTEXT_EXECUTION_ID', 'CC_CONTEXT_BINDING', 'CC_CONTEXT_HOST_SOCKET',
+_ROUTE_VARIABLE_NAMES = frozenset({
+    'CC_CONTEXT_EXECUTION_ID', 'CC_CONTEXT_GENERATION', 'CC_CONTEXT_BINDING', 'CC_CONTEXT_HOST_SOCKET',
     REAL_SHELL, CLAUDE_ID, CLAUDE_PREVIOUS,
     # auth: each of these outranks (or replaces) the verified subscription login
     "ANTHROPIC_API_KEY",
@@ -232,35 +224,62 @@ _REMOVED_ENV_NAMES = (
     # turn / structured-try / budget caps: a session ends when its owner ends it
     "CLAUDE_CODE_MAX_TURNS",
     "MAX_STRUCTURED_OUTPUT_RETRIES",
-)
+    # former annual route overrides (Design §11.3 leg 1 / §8 item 55)
+    "CLAUDE_CODE_API_KEY_FILE_DESCRIPTOR",
+    "CLAUDE_CODE_GATEWAY_TOKEN_FILE_DESCRIPTOR",
+    "CLAUDE_CODE_API_BASE_URL",
+    "CLAUDE_CODE_SESSION_ACCESS_TOKEN",
+    "CLAUDE_BG_AUTH_SNAPSHOT_PATH",
+    "CLAUDE_CODE_SUBSCRIPTION_TYPE",
+    "CLAUDE_CODE_ACCOUNT_UUID",
+    "CLAUDE_CODE_ORGANIZATION_UUID",
+    "CLAUDE_CODE_USER_EMAIL",
+    # client cert / cert store overrides
+    "CLAUDE_CODE_CERT_STORE",
+    "CLAUDE_CODE_CLIENT_CERT",
+    "CLAUDE_CODE_CLIENT_KEY",
+    "CLAUDE_CODE_CLIENT_KEY_PASSPHRASE",
+    # Desk D-333 ten transport / proxy / TLS trust variables
+    "HTTPS_PROXY",
+    "https_proxy",
+    "HTTP_PROXY",
+    "http_proxy",
+    "ALL_PROXY",
+    "all_proxy",
+    "NODE_EXTRA_CA_CERTS",
+    "NODE_TLS_REJECT_UNAUTHORIZED",
+    "SSL_CERT_FILE",
+    "SSL_CERT_DIR",
+    # Desk D-339 code-loading and system trust-store variables
+    "BUN_INSPECT",
+    "BUN_INSPECT_PRELOAD",
+    "NODE_OPTIONS",
+    "NODE_USE_SYSTEM_CA",
+})
 
-_REMOVED_ENV_PREFIXES = (
-    # provider selection: Bedrock / Vertex / Foundry / Claude Platform on AWS / Mantle …
+_ROUTE_VARIABLE_PREFIXES = (
+    # provider selection, OAuth tokens, and dynamic-loader code-loading variables
+    "ANTHROPIC_",
     "CLAUDE_CODE_USE_",
-    "ANTHROPIC_",  # auth/provider/model remaps must not defeat the explicit native choices
-)
-
-_REMOVED_ENV_SUFFIXES = (
-    # every provider base-URL override (ANTHROPIC_BASE_URL above; VERTEX/BEDROCK/FOUNDRY here)
-    ("ANTHROPIC_", "_BASE_URL"),
+    "CLAUDE_CODE_OAUTH_",
+    "LD_",
 )
 
 
-def _is_removed_env(name: str) -> bool:
-    """True when ``name`` is one of the inherited variables a Max-only child must not carry."""
-    if name in _REMOVED_ENV_NAMES:
+def is_route_variable(name: str) -> bool:
+    """Single route-variable predicate (Design §11.3 leg 1, §8 item 55) applied across every launch path."""
+    if name in _ROUTE_VARIABLE_NAMES:
         return True
-    if name.startswith(_REMOVED_ENV_PREFIXES):
+    if name.startswith(_ROUTE_VARIABLE_PREFIXES):
         return True
-    return any(name.startswith(prefix) and name.endswith(suffix)
-               for prefix, suffix in _REMOVED_ENV_SUFFIXES)
+    return name.endswith("_BASE_URL")
 
 
 # @beacon[
 #   id=claude-headless@sanitize_environment,
 #   slice_labels=opc-basic,opc-runtime-compat,
 #   kind=ast,
-#   comment=Copies a host's environment for a Max-only Claude child through service_env.child_environment, dropping every name any runtime's inventory prefixes or session entries attribute to it (Claude's, Antigravity's and OpenCode's), then the Max-only removals outside every namespace (_REMOVED_ENV_NAMES and its prefixes). Every other inherited name is kept. Records dropped names only; independent launches, resumes and forks keep no parent notes binding.,
+#   comment=Copies a host's environment for a Max-only Claude child through service_env.child_environment (dropping every runtime inventory prefix and session name), then strips every name matched by the single route-variable predicate is_route_variable (Design §11.3 leg 1 / §8 item 55: auth, OAuth, cert, transport, LD_*, Bun/Node loader/trust, and *_BASE_URL). Records dropped names only.,
 # ]
 def sanitize_environment(environ: dict | None = None) -> tuple[dict[str, str], list[str]]:
     """Copy an independent subscription-only child's environment, not the caller's session context.
@@ -269,35 +288,18 @@ def sanitize_environment(environ: dict | None = None) -> tuple[dict[str, str], l
     sorted names that were dropped — names only, never values, so the pair is safe to record and
     report. The child rule is the inventory's (:func:`service_env.child_environment`): every name
     attributed to a runtime by its prefixes or an ``env`` session entry is dropped, a Claude, an
-    Antigravity or an OpenCode caller's alike, so a new session marker in a known namespace needs no
-    code change. What remains is then filtered by :func:`_is_removed_env`: auth/credential-directory/
-    provider/baseURL/minimal-mode/helper, memory adapter binding and inherited capacity/turn/budget
-    variables that fall outside every namespace. Unknown variables are kept. Parent-context removal is
-    inheritance-only: explicit profile values remain configured and collector-ineligible, not newly
-    forbidden by profile/resume validation. ``environ`` defaults to ``os.environ``; the input mapping
-    is never mutated.
+    Antigravity or an OpenCode caller's alike. What remains is then filtered by
+    :func:`is_route_variable` (Design §11.3 leg 1 / §8 item 55). ``environ`` defaults to
+    ``os.environ``; the input mapping is never mutated.
     """
     source = os.environ if environ is None else environ
     sanitized, dropped = service_env.child_environment(source)
     removed = list(dropped)
     for name in list(sanitized):
-        if _is_removed_env(name):
+        if is_route_variable(name):
             removed.append(name)
             del sanitized[name]
     return sanitized, sorted(removed)
-
-
-def _annual_route_override(name):
-    return name in _ANNUAL_ROUTE_OVERRIDES or name.startswith('CLAUDE_CODE_OAUTH_')
-
-
-def _without_annual_overrides(env):
-    return {name: value for name, value in env.items() if not _annual_route_override(name)}
-
-
-def _with_annual_token(env, credential):
-    """Set the worker's sole override after sanitization, in preflight and native spawn."""
-    return {**_without_annual_overrides(env), _ANNUAL_TOKEN_ENV: credential.token, _ANNUAL_MCP_ENV: '1'}
 
 
 # ---------------------------------------------------------------------------------------------
@@ -334,8 +336,8 @@ def _load_profile(raw: bytes, where: str | None = None, *, warnings: list | None
     for name, value in env.items():
         if not isinstance(name, str) or not isinstance(value, str) or not value:
             raise ValueError(f"profile env must map names to non-empty strings: {where}")
-        if _is_removed_env(name):
-            raise ValueError(f"profile env must not carry the sanitized variable {name}: {where}")
+        if is_route_variable(name) or name == "HOME":
+            raise ValueError(f"profile env must not carry route variable {name}: {where}")
     if "apiKeyHelper" in profile:
         raise ValueError(f"the maintained profile must not carry apiKeyHelper: {where}")
 
@@ -1045,7 +1047,7 @@ def command_memory_environment(env: dict[str, str], native_uuid: str, *, install
 #   id=claude-headless@build_launch,
 #   slice_labels=opc-basic,opc-runtime-code,opc-claude-host-sessions,opc-runtime-compat,opc-agents-prompts,
 #   kind=ast,
-#   comment=Builds fixed native launches from bound settings and role policy; validates model and effort dynamically through model_catalog via _validated_model and _validated_effort; resumes and forks retain primary snapshots while migrating both the Workflowy URL and the context-tool script path in mcp.json to the running host's own tree, Manager agents regenerate per generation, and forks retain base agent/request bytes and original source provenance. The child environment starts from the host's own os.environ through sanitize_environment (service_env.child_environment: every runtime's inventory names dropped, then the Max-only removals), then takes the profile env, the forced gates, the request environment, the chosen login and the Workflowy bearer.,
+#   comment=Builds fixed native launches from bound settings and role policy; applies the single route-variable predicate is_route_variable across every surviving path (fresh, resume, fork; verified monthly and stored OAuth), refuses annual credentials by name (annual_login_refused), and optionally emits CC_CONTEXT_GENERATION while keeping stored mcp.json snapshots byte-identical on resume/fork.,
 # ]
 def build_launch(
     run_dir: Path,
@@ -1064,6 +1066,7 @@ def build_launch(
     account: dict | None = None,
     annual_credential=None,
     verified_monthly: bool = False,
+    generation: int | None = None,
     write=None,
     quick_worker_agents_sha256: str | None = None,
 ) -> dict:
@@ -1076,8 +1079,8 @@ def build_launch(
     the Syncer's variant, the same write with its syncs left to the round its barrier before the
     spawn waits for (line R2, [ap:BQKQDF] 139). ``native_uuid`` is the
     preallocated session UUID (``--session-id``, or ``--resume`` when ``resume`` is true).
-    ``environ`` defaults to ``os.environ``. The native login folder and, when present, the
-    captured annual credential are applied separately, never serialized with the settings.
+    ``environ`` defaults to ``os.environ``. Annual OAuth credentials are refused by name
+    (``annual_login_refused``). The native login folder is applied separately, never serialized with the settings.
 
     ``fork_from`` (a base session's UUID) builds a **fork**: ``--resume BASE --fork-session
     --session-id NEW``, a new session that starts with the base's whole conversation and leaves
@@ -1121,6 +1124,11 @@ def build_launch(
     endpoint, unknown effort) and ``RuntimeError`` when the profile, the bearer token or the
     gateway cannot be resolved.
     """
+    if annual_credential is not None:
+        raise ValueError("annual_login_refused: annual OAuth credentials are not admitted (annual token reads not known)")
+    if generation is not None and (type(generation) is not int or generation < 1):
+        raise ValueError("generation must be a positive integer")
+
     run_dir = Path(run_dir)
     if not run_dir.is_absolute() or not run_dir.is_dir():
         raise ValueError(f"run_dir must be an existing absolute directory: {run_dir}")
@@ -1146,6 +1154,8 @@ def build_launch(
 
     base_environ = dict(os.environ) if environ is None else dict(environ)
     child_env, removed_env_names = sanitize_environment(base_environ)
+    if generation is not None:
+        child_env["CC_CONTEXT_GENERATION"] = str(generation)
     from .accounts import selected_account, account_environment
     account = selected_account() if account is None else dict(account)
 
@@ -1159,12 +1169,6 @@ def build_launch(
     profile_warnings = [] if source else None
     profile = _load_profile(raw_profile, where=str(source / 'settings.json') if source else None,
                             warnings=profile_warnings)
-    if ((annual_credential is not None or verified_monthly)
-            and any(_annual_route_override(name) or name == 'HOME' for name in profile['env'])) or (
-            annual_credential is not None and profile['env'].get(_ANNUAL_MCP_ENV, '1') != '1'):
-        # Native settings env outranks the process env. Never write different snapshot
-        # bytes or knowingly spawn on a substituted source or with exposed MCP credentials.
-        raise ValueError('The settings environment conflicts with the captured authentication route or MCP custody.')
     for name, value in profile["env"].items():
         child_env[name] = value
     for name, value in {**FORCED_LAUNCH_ENV, **UNRECOGNIZED_MODEL_ENV}.items():
@@ -1202,10 +1206,6 @@ def build_launch(
             saved_mcp, resolution['url'], context_script=context_mcp_script())['bytes']
     endpoint = resolution['url']
     child_env[BEARER_ENV] = _resolve_bearer(base_environ)
-    if annual_credential is not None:
-        child_env = _with_annual_token(child_env, annual_credential)
-    elif verified_monthly:
-        child_env = _without_annual_overrides(child_env)
     command_memory_environment(child_env, session_id)
 
     prompt_path = run_dir / "prompt.md"

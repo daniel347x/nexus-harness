@@ -34,6 +34,16 @@ def _strings(value, where: str) -> tuple[str, ...]:
     return tuple(value)
 
 
+def _posix_paths(value, where: str) -> tuple[str, ...]:
+    items = _strings(value, where)
+    if not items:
+        raise InventoryError(f"{where} must be a non-empty list of absolute POSIX paths")
+    for item in items:
+        if not item.strip() or item != item.strip() or not item.startswith("/"):
+            raise InventoryError(f"{where}: invalid absolute POSIX path {item!r}")
+    return items
+
+
 def _table(value, where: str) -> dict:
     if not isinstance(value, dict):
         raise InventoryError(f"{where} must be a table")
@@ -83,7 +93,10 @@ def _load(path: Path) -> dict:
         }
 
     path_table = _table(document["path"], "[path]")
+    if "base_posix_path" not in path_table:
+        raise InventoryError(f"{path.name}: missing [path] base_posix_path")
     path_config = {
+        "base_posix_path": _posix_paths(path_table["base_posix_path"], "[path] base_posix_path"),
         "wsl_system_tail": _strings(path_table.get("wsl_system_tail", []), "[path] wsl_system_tail"),
         "windows_user_tail": _strings(path_table.get("windows_user_tail", []), "[path] windows_user_tail"),
     }
@@ -170,7 +183,7 @@ def service(name: str) -> dict:
 
 
 def path_config() -> dict:
-    """The declared WSL-only PATH tails: `{"wsl_system_tail": (...), "windows_user_tail": (...)}`."""
+    """The declared base POSIX PATH and WSL-only PATH tails: `{"base_posix_path": (...), "wsl_system_tail": (...), "windows_user_tail": (...)}`."""
     return dict(_DATA["path"])
 
 
