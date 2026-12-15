@@ -2301,7 +2301,7 @@ class Handler(BaseHTTPRequestHandler):
         """True when a resolved commit tree was pruned (removed or lost its manifest) before file open."""
         if not repo_root.is_dir():
             return True
-        store = getattr(self.server, "source_store", None)
+        store = getattr(getattr(self, "server", None), "source_store", None)
         if store is not None and callable(getattr(store, "materialized_root", None)):
             store_root = getattr(store, "root", None)
             if store_root is not None:
@@ -2325,7 +2325,7 @@ class Handler(BaseHTTPRequestHandler):
         try:
             return target, target.read_bytes()
         except FileNotFoundError:
-            if not (self._tree_vanished(repository, commit, repo_root) or target.is_file()):
+            if not (Handler._tree_vanished(self, repository, commit, repo_root) or target.is_file()):
                 return False
         except IsADirectoryError:
             return False
@@ -2359,7 +2359,7 @@ class Handler(BaseHTTPRequestHandler):
                 file = (root / rel).resolve()
                 return file if root in file.parents else None
 
-            loaded = self._read_published_asset("workflowy-nexus-mcp-tools", commit, "nexus_source", locate)
+            loaded = Handler._read_published_asset(self, "workflowy-nexus-mcp-tools", commit, "nexus_source", locate)
             if loaded is None:
                 raise ToolError(404, f"NEXUS commit {commit} is not materialized")
             if loaded is False:
@@ -3476,7 +3476,7 @@ class Handler(BaseHTTPRequestHandler):
             return target
 
         try:
-            loaded = self._read_published_asset("opencode-companion", commit, "companion_source", locate)
+            loaded = Handler._read_published_asset(self, "opencode-companion", commit, "companion_source", locate)
         except OSError as error:
             raise ReaderError(503, "asset_read_failed", str(error)) from error
         if loaded is None:
