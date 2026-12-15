@@ -100,10 +100,6 @@ def start_seat(
                 "bash /mnt/e/__daniel347x/__Dan_Root/__repos/opencode-companion/scripts/oc.sh. "
                 "Your run folder is the working directory. Preserve normal word spacing in prose."
             )
-        elif backend == "claude":
-            from claude_headless.context import RUNTIME
-
-            system += "\n\n---\n\n" + RUNTIME
 
     def prompt(sid: str) -> str:
         body = first_message(sid) if callable(first_message) else first_message
