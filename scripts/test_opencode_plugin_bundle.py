@@ -1,6 +1,6 @@
 """Real-boundary OpenCode Effect-native directory plugin package, RPC readback, and upgrade tests.
 
-Launches a real throwaway ~/.opencode/bin/opencode (v2.5.1) serve process on isolated XDG dirs and
+Launches a real throwaway ~/.opencode/bin/opencode (v2.5.1) serve process on isolated HOME and XDG dirs and
 an ephemeral port to prove Effect-native directory plugin loading (`{ id, effect(ctx) }`) and live
 POST /api/rpc/opencode-companion.source/status attestation without retired plugins or
 mcp_fetch_wrapper_source, alongside runScopedJSON -pgid SIGKILL + reap interruption cleanup proofs.
@@ -86,6 +86,8 @@ def test_throwaway_opencode_loads_directory_package_and_rpc_reports_commit(tmp_p
     cfg_root = tmp_path / "oc-probe"
     oc_cfg = cfg_root / "config" / "opencode"
     oc_cfg.mkdir(parents=True)
+    fake_home = cfg_root / "home"
+    fake_home.mkdir(parents=True)
     # Minimal valid OpenCode config referencing ONLY the bound directory plugin package (no MCP network deps).
     (oc_cfg / "opencode.json").write_text(
         json.dumps({"plugins": [str(plugin_dir)]}, indent=2) + "\n",
@@ -96,6 +98,7 @@ def test_throwaway_opencode_loads_directory_package_and_rpc_reports_commit(tmp_p
     password = secrets.token_urlsafe(24)
     env = dict(
         os.environ,
+        HOME=str(fake_home),
         XDG_CONFIG_HOME=str(cfg_root / "config"),
         XDG_DATA_HOME=str(cfg_root / "data"),
         XDG_STATE_HOME=str(cfg_root / "state"),
@@ -179,7 +182,7 @@ import {{ registerHooks }} from "node:module"
 // Minimal test-only Effect 4.1.0 & @opencode/plugin runtime harness (shadows no repo module).
 const effectSource = `
 class FiberInterrupted extends Error {{ constructor() {{ super("interrupted"); this.name = "FiberInterrupted" }} }}
-function make(run) {{ return {{ _eff: true, run, *[Symbol.iterator]() {{ return yield this }} }} }}
+function make(run) {{ return {{ _eff: true, run, pipe(...fns) {{ return fns.reduce((acc, fn) => fn(acc), this) }}, *[Symbol.iterator]() {{ return yield this }} }} }}
 export const Effect = {{
   void: make(() => Promise.resolve(undefined)),
   sync: (fn) => make(() => Promise.resolve().then(fn)),
@@ -187,6 +190,13 @@ export const Effect = {{
   fail: (e) => make(() => Promise.reject(e)),
   promise: (fn) => make(() => Promise.resolve().then(fn)),
   tryPromise: ({{ try: fn, catch: onErr }}) => make((rt) => Promise.resolve().then(() => fn(rt.signal)).catch((e) => Promise.reject(onErr ? onErr(e) : e))),
+  map: (fn) => (eff) => make(async (rt) => fn(await eff.run(rt))),
+  catch: (fn) => (eff) => make(async (rt) => {{
+    try {{ return await eff.run(rt) }} catch (err) {{
+      if (err instanceof FiberInterrupted) throw err
+      return await fn(err).run(rt)
+    }}
+  }}),
   uninterruptible: (eff) => make((rt) => eff.run({{ ...rt, signal: new AbortController().signal, uninterruptible: true }})),
   callback: (register) => make((rt) => new Promise((resolve, reject) => {{
     let done = false
@@ -226,7 +236,8 @@ export const Effect = {{
     while (!step.done) {{
       if (rt.signal?.aborted && !rt.uninterruptible) throw new FiberInterrupted()
       const yielded = step.value
-      const val = yielded && yielded._eff ? await yielded.run(rt) : await yielded
+      if (!yielded || !yielded._eff) throw new TypeError("Effect.gen yielded a non-Effect value")
+      const val = await yielded.run(rt)
       if (rt.signal?.aborted && !rt.uninterruptible) throw new FiberInterrupted()
       step = gen.next(val)
     }}
@@ -249,11 +260,28 @@ export const Tool = {{
 `
 const adapterSource = `
 import {{ Effect }} from "effect"
+function adaptCtx(ctx) {{
+  const run = (fn) => (...args) => Effect.runPromise(fn(...args))
+  const runReg = (fn) => (...args) =>
+    Effect.runPromise(fn(...args)).then((reg) =>
+      reg && reg.dispose && reg.dispose._eff ? {{ ...reg, dispose: () => Effect.runPromise(reg.dispose) }} : reg,
+    )
+  return {{
+    ...ctx,
+    rpc: ctx.rpc && {{ ...ctx.rpc, register: runReg(ctx.rpc.register) }},
+    shell: ctx.shell && {{ ...ctx.shell, hook: runReg(ctx.shell.hook) }},
+    permission: ctx.permission && {{ ...ctx.permission, hook: runReg(ctx.permission.hook) }},
+    tool: ctx.tool && {{ ...ctx.tool, hook: runReg(ctx.tool.hook), transform: runReg(ctx.tool.transform) }},
+    mcp: ctx.mcp && {{ ...ctx.mcp, transform: run(ctx.mcp.transform) }},
+    session: ctx.session && {{ ...ctx.session, hook: runReg(ctx.session.hook) }},
+    model: ctx.model && {{ ...ctx.model, list: run(ctx.model.list) }},
+  }}
+}}
 export function fromPromise(plugin) {{
   return {{
     id: plugin.id,
     effect: (ctx) => Effect.acquireRelease(
-      Effect.promise(() => Promise.resolve(plugin.setup(ctx))),
+      Effect.tryPromise({{ try: () => Promise.resolve(plugin.setup(adaptCtx(ctx))), catch: (e) => e }}),
       (cleanup) => typeof cleanup === "function" ? Effect.promise(() => Promise.resolve(cleanup())) : Effect.void,
     ),
   }}
@@ -286,32 +314,53 @@ assert.equal(COMPANION_PLUGIN_IDS.includes("opencode-companion.billing-identity"
 assert.equal(COMPANION_PLUGIN_IDS.includes("opencode-companion.retired-conductor-guard"), false)
 
 // 1. Rollback: if a child setup fails, SOURCE_RPC never registers and earlier cleanups run in reverse.
+// fakeCtx matches real OpenCode v2.5.1's Effect-native Plugin.Context (fromPromise adapts Promise children).
 let rpcRegistered = false
 let toolHookCount = 0
 const fakeCtx = {{
   rpc: {{
-    register: (def) => {{
+    register: (def) => Effect.sync(() => {{
       if (def.id === SOURCE_RPC.id) rpcRegistered = true
-      return Promise.resolve({{ dispose: async () => {{}} }})
-    }},
+      return {{ events: {{ emit: async () => {{}} }}, dispose: Effect.void }}
+    }}),
   }},
-  shell: {{ hook: async () => () => {{}} }},
-  permission: {{ hook: async () => () => {{}} }},
+  shell: {{ hook: () => Effect.succeed({{ dispose: Effect.void }}) }},
+  permission: {{ hook: () => Effect.succeed({{ dispose: Effect.void }}) }},
   tool: {{
-    hook: async () => {{
+    hook: () => Effect.gen(function* () {{
       toolHookCount++
-      if (toolHookCount >= 2) throw new Error("synthetic child failure")
-      return () => {{}}
-    }},
-    transform: async () => () => {{}},
+      if (toolHookCount >= 2) return yield* Effect.fail(new Error("synthetic child failure"))
+      return {{ dispose: Effect.void }}
+    }}),
+    transform: () => Effect.succeed({{ dispose: Effect.void }}),
   }},
-  mcp: {{ transform: async () => {{}} }},
-  session: {{ hook: async () => () => {{}} }},
-  model: {{ list: async () => [] }},
+  mcp: {{ transform: () => Effect.void }},
+  session: {{ hook: () => Effect.succeed({{ dispose: Effect.void }}) }},
+  model: {{ list: () => Effect.succeed([]) }},
   event: {{ subscribe: () => ({{ [Symbol.asyncIterator]: () => ({{ next: async () => ({{ done: true, value: undefined }}) }}) }}) }},
 }}
 await assert.rejects(() => Effect.runPromise(Effect.scoped(Bundle.effect(fakeCtx))), /synthetic child failure/)
 assert.equal(rpcRegistered, false, "SOURCE_RPC must never register on partial bundle failure")
+
+// 1b. Happy path: all 10 plugins (Effect-native guards + Promise children via fromPromise) register cleanly.
+let happyRpcRegistered = false
+let happyToolHooks = 0
+const happyCtx = {{
+  ...fakeCtx,
+  rpc: {{
+    register: (def) => Effect.sync(() => {{
+      if (def.id === SOURCE_RPC.id) happyRpcRegistered = true
+      return {{ events: {{ emit: async () => {{}} }}, dispose: Effect.void }}
+    }}),
+  }},
+  tool: {{
+    hook: () => Effect.sync(() => {{ happyToolHooks++; return {{ dispose: Effect.void }} }}),
+    transform: () => Effect.succeed({{ dispose: Effect.void }}),
+  }},
+}}
+await Effect.runPromise(Effect.scoped(Bundle.effect(happyCtx)))
+assert.equal(happyRpcRegistered, true, "SOURCE_RPC must register when all 10 children succeed")
+assert.ok(happyToolHooks >= 5, "all tool-hooking plugins (Effect-native and Promise-adapted) must register")
 
 // 2. runScopedJSON: normal JSON success with stdin payload, and visible failures on non-zero / invalid JSON.
 const echoed = await Effect.runPromise(
@@ -361,11 +410,14 @@ for (const [label, pid] of [["shell_pid", pids.shell_pid], ["child_pid", pids.ch
 }}
 console.log("effect-bundle-and-pgid-ok")
 """
+    bundle_home = tmp_path / "bundle-home"
+    bundle_home.mkdir(parents=True)
     proc = subprocess.run(
         ["node", "--input-type=module", "-e", bundle_check],
         capture_output=True,
         text=True,
         check=False,
+        env=dict(os.environ, HOME=str(bundle_home)),
         timeout=25,
     )
     assert proc.returncode == 0, f"stdout={proc.stdout}\nstderr={proc.stderr}"

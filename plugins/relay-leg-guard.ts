@@ -355,26 +355,17 @@ function invokeScopedJSON(command: string, args: readonly string[]): Effect.Effe
   })
 }
 
-function asEffect<T>(valueOrThunk: () => any): Effect.Effect<T, Error> {
+function asEffect<T>(thunk: () => Effect.Effect<T, unknown>): Effect.Effect<T, Error> {
   return Effect.gen(function* () {
-    let raw: any
+    let eff: Effect.Effect<T, unknown>
     try {
-      raw = valueOrThunk()
+      eff = thunk()
     } catch (err) {
       return yield* Effect.fail(err instanceof Error ? err : new Error(String(err)))
     }
-    if (raw && typeof raw === "object" && typeof raw.then === "function") {
-      return yield* Effect.tryPromise({
-        try: () => raw as Promise<T>,
-        catch: (err) => (err instanceof Error ? err : new Error(String(err))),
-      })
-    }
-    if (raw && typeof raw === "object" && typeof raw.pipe === "function") {
-      return yield* (raw as Effect.Effect<T, unknown>).pipe(
-        Effect.catch((err) => Effect.fail(err instanceof Error ? err : new Error(String(err)))),
-      )
-    }
-    return raw as T
+    return yield* eff.pipe(
+      Effect.catch((err) => Effect.fail(err instanceof Error ? err : new Error(String(err)))),
+    )
   })
 }
 
@@ -764,17 +755,6 @@ export function commandRefusal(
   })
 }
 
-function registerToolHook(ctx: any, name: string, callback: any): Effect.Effect<any, Error> {
-  const raw = ctx.tool.hook(name, callback)
-  if (raw && typeof raw === "object" && typeof raw.then === "function") {
-    return Effect.tryPromise({
-      try: () => raw,
-      catch: (err) => (err instanceof Error ? err : new Error(String(err))),
-    })
-  }
-  return raw
-}
-
 // @beacon[
 //   id=relay-leg-guard@effectRelayLegGuard,
 //   slice_labels=opc-relay-series,opc-proxy-plugins,opc-opencode-sessions,
@@ -783,7 +763,7 @@ function registerToolHook(ctx: any, name: string, callback: any): Effect.Effect<
 // ]
 export function effectRelayLegGuard(ctx: any, options: any = {}) {
   return Effect.gen(function* () {
-    yield* registerToolHook(ctx, "execute.before", (event: any) =>
+    yield* ctx.tool.hook("execute.before", (event: any) =>
       Effect.gen(function* () {
         if (!event || event.tool !== "shell") return
         if (typeof event.sessionID !== "string" || !event.sessionID) {

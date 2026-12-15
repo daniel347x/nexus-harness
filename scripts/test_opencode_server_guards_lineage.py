@@ -318,7 +318,8 @@ export const Effect = {
     while (!step.done) {
       if (rt.signal?.aborted && !rt.uninterruptible) throw new FiberInterrupted()
       const yielded = step.value
-      const val = yielded && yielded._eff ? await yielded.run(rt) : await yielded
+      if (!yielded || !yielded._eff) throw new TypeError("Effect.gen yielded a non-Effect value")
+      const val = await yielded.run(rt)
       if (rt.signal?.aborted && !rt.uninterruptible) throw new FiberInterrupted()
       step = gen.next(val)
     }
@@ -784,6 +785,7 @@ def test_relay_leg_guard_no_shell_owners_watch_shells_or_roots_deadline() -> Non
         "stamp_rows",
         "session.metadata",
         "metadata.",
+        "registerToolHook",
     ):
         assert forbidden not in guard_src, f"forbidden token {forbidden!r} found in plugins/relay-leg-guard.ts"
     assert "loadStampRows" not in schema_src
@@ -873,6 +875,7 @@ def test_delete_guard_no_bridge_deadline_mode_json_or_state_dir_or_review_spawn(
         "execute.after",
         "session.metadata",
         "metadata.",
+        "registerToolHook",
     ):
         assert forbidden not in ts_src, f"forbidden token {forbidden!r} in plugins/delete-guard.ts"
 
@@ -982,7 +985,6 @@ function make(run) {
   }
 }
 export const Effect = {
-  isEffect: (value) => value !== null && typeof value === "object" && value._eff === true,
   void: make(() => Promise.resolve(undefined)),
   sync: (fn) => make(() => Promise.resolve().then(fn)),
   succeed: (v) => make(() => Promise.resolve(v)),
@@ -1052,13 +1054,27 @@ export const Effect = {
     while (!step.done) {
       if (rt.signal?.aborted && !rt.uninterruptible) throw new FiberInterrupted()
       const yielded = step.value
-      const val = yielded && yielded._eff ? await yielded.run(rt) : await yielded
+      if (!yielded || !yielded._eff) throw new TypeError("Effect.gen yielded a non-Effect value")
+      const val = await yielded.run(rt)
       if (rt.signal?.aborted && !rt.uninterruptible) throw new FiberInterrupted()
       step = gen.next(val)
     }
     return step.value
   }),
   runPromise: (eff, opts = {}) => eff.run({ signal: opts.signal ?? new AbortController().signal, finalizers: [] }),
+}
+`
+
+const pluginEffectSource = `
+export const Tool = {
+  Error: class ToolError extends Error {
+    constructor({ message, error } = {}) {
+      super(message)
+      this._tag = "Tool.Error"
+      this.name = "Tool.Error"
+      this.error = error
+    }
+  },
 }
 `
 
@@ -1078,11 +1094,13 @@ export function fromPromise(plugin) {
 registerHooks({
   resolve(specifier, context, nextResolve) {
     if (specifier === "effect") return { shortCircuit: true, url: "virtual:effect" }
+    if (specifier === "@opencode/plugin/effect") return { shortCircuit: true, url: "virtual:plugin-effect" }
     if (specifier === "@opencode/plugin/promise/adapter") return { shortCircuit: true, url: "virtual:plugin-adapter" }
     return nextResolve(specifier, context)
   },
   load(url, context, nextLoad) {
     if (url === "virtual:effect") return { shortCircuit: true, format: "module", source: effectSource }
+    if (url === "virtual:plugin-effect") return { shortCircuit: true, format: "module", source: pluginEffectSource }
     if (url === "virtual:plugin-adapter") return { shortCircuit: true, format: "module", source: adapterSource }
     return nextLoad(url, context)
   },
@@ -1191,8 +1209,8 @@ const ctx = {{
 }}
 await Effect.runPromise(mod.setupSafeguard(ctx, {{
   cleanup: false,
-  bridge: async () => ({{ results: [{{ triggered: true, glue: true, excerpt: "gluedtext" }}] }}),
-  alert: async (p) => {{ alerts.push(p) }},
+  bridge: () => Effect.succeed({{ results: [{{ triggered: true, glue: true, excerpt: "gluedtext" }}] }}),
+  alert: (p) => Effect.sync(() => {{ alerts.push(p) }}),
   warn: (m) => warns.push(m),
 }}))
 assert.equal(sessionHookCalls, 0)
@@ -1212,8 +1230,8 @@ await Effect.runPromise(mod.setupSafeguard({{
   tool: {{ hook: (_n, cb) => Effect.sync(() => {{ failBefore = cb }}) }},
 }}, {{
   cleanup: false,
-  bridge: async () => ({{ results: [{{ triggered: true, glue: true, excerpt: "gluedtext" }}] }}),
-  alert: async (p) => {{ failAlerts.push(p) }},
+  bridge: () => Effect.succeed({{ results: [{{ triggered: true, glue: true, excerpt: "gluedtext" }}] }}),
+  alert: (p) => Effect.sync(() => {{ failAlerts.push(p) }}),
   warn: (m) => failWarns.push(m),
 }}))
 await Effect.runPromise(failBefore({{ tool: "workflowy_node", input: {{ verb: "append_note", params: {{ text: "gluedtext" }} }}, sessionID: "ses_1", messageID: "msg_cur", id: "call_3", agent: "a" }}))
@@ -1244,7 +1262,7 @@ await Effect.runPromise(mod.setupSafeguard({{
 }}, {{
   cleanup: true,
   repairBoundMs: 25,
-  bridge: async () => ({{ results: [{{ triggered: true, glue: true, excerpt: "badglue" }}] }}),
+  bridge: () => Effect.succeed({{ results: [{{ triggered: true, glue: true, excerpt: "badglue" }}] }}),
   generate: (_prompt, signal) => {{
     seenSignal = signal
     return new Promise((_resolve, reject) => {{
@@ -1252,7 +1270,7 @@ await Effect.runPromise(mod.setupSafeguard({{
       signal.addEventListener("abort", () => {{ clearTimeout(keepAlive); reject(signal.reason) }}, {{ once: true }})
     }})
   }},
-  alert: async (p) => {{ alerts.push(p) }},
+  alert: (p) => Effect.sync(() => {{ alerts.push(p) }}),
   warn: (m) => warns.push(m),
 }}))
 const rawInput = {{ verb: "append_note", params: {{ text: "badglue" }} }}
@@ -1274,9 +1292,9 @@ await Effect.runPromise(mod.setupSafeguard({{
 }}, {{
   cleanup: true,
   repairBoundMs: 60_000,
-  bridge: async () => ({{ results: [{{ triggered: true, glue: true, excerpt: "badglue" }}] }}),
+  bridge: () => Effect.succeed({{ results: [{{ triggered: true, glue: true, excerpt: "badglue" }}] }}),
   generate: (_prompt, signal) => {{ intSignal = signal; return new Promise(() => {{}}) }},
-  alert: async (p) => {{ intAlerts.push(p) }},
+  alert: (p) => Effect.sync(() => {{ intAlerts.push(p) }}),
   warn: () => {{}},
 }}))
 const controller = new AbortController()
@@ -1309,20 +1327,23 @@ await Effect.runPromise(mod.setupSafeguard({{
   tool: {{ hook: (_n, cb) => Effect.sync(() => {{ beforeHook = cb }}) }},
 }}, {{
   cleanup: true,
-  bridge: async (req) => "full" in req
+  bridge: (req) => Effect.succeed("full" in req
     ? {{ results: req.full.map(([_a, b]) => ({{ valid: true, text: b }})) }}
-    : {{ results: req.texts.map((t) => ({{ triggered: true, glue: t.includes("GLUE"), excerpt: t }})) }},
+    : {{ results: req.texts.map((t) => ({{ triggered: true, glue: t.includes("GLUE"), excerpt: t }})) }}),
   generate: async (prompt) => {{
     trace.push("repair")
     const field = JSON.parse(prompt).field
     return {{ text: field.replace("GLUE", "GL UE").replace("SHORT", "SH ORT") }}
   }},
-  alert: async (payload) => {{
-    trace.push("alert:start")
-    await new Promise((r) => setTimeout(r, 15))
-    payloads.push(payload)
-    trace.push("alert:done")
-  }},
+  alert: (payload) => Effect.tryPromise({{
+    try: async () => {{
+      trace.push("alert:start")
+      await new Promise((r) => setTimeout(r, 15))
+      payloads.push(payload)
+      trace.push("alert:done")
+    }},
+    catch: (e) => e,
+  }}),
   warn: () => {{}},
 }}))
 
@@ -1358,11 +1379,11 @@ await Effect.runPromise(mod.setupSafeguard({{
   tool: {{ hook: (_n, cb) => Effect.sync(() => {{ beforeHook = cb }}) }},
 }}, {{
   cleanup: true,
-  bridge: async (req) => "full" in req
+  bridge: (req) => Effect.succeed("full" in req
     ? {{ results: req.full.map(([_a, b]) => ({{ valid: true, text: b }})) }}
-    : {{ results: req.texts.map((t) => ({{ triggered: true, glue: true, excerpt: t }})) }},
+    : {{ results: req.texts.map((t) => ({{ triggered: true, glue: true, excerpt: t }})) }}),
   generate: async () => {{ repairCalls++; return {{ text: "repaired text" }} }},
-  alert: async (p) => {{ alerts.push(p) }},
+  alert: (p) => Effect.sync(() => {{ alerts.push(p) }}),
   warn: () => {{}},
 }}))
 
@@ -1404,14 +1425,14 @@ await Effect.runPromise(mod.setupSafeguard({{
   }},
 }}, {{
   cleanup: true,
-  bridge: async (req) => "full" in req
+  bridge: (req) => Effect.succeed("full" in req
     ? {{ results: req.full.map(([_a, b]) => ({{ valid: true, text: b }})) }}
-    : {{ results: req.texts.map((t) => ({{ triggered: true, glue: true, excerpt: t }})) }},
+    : {{ results: req.texts.map((t) => ({{ triggered: true, glue: true, excerpt: t }})) }}),
   send: async (url, init) => {{
     requests.push({{ url, headers: init.headers, body: JSON.parse(init.body) }})
     return new Response(sse, {{ status: 200 }})
   }},
-  alert: async () => {{}},
+  alert: () => Effect.void,
   warn: () => {{}},
 }}))
 const ev = {{ tool: "workflowy_node", input: {{ verb: "append_note", params: {{ text: "repairedtext" }} }}, sessionID: "ses_hooked_abc", messageID: "msg_1", id: "call_1", agent: "a" }}
@@ -1442,6 +1463,9 @@ def test_runon_no_global_cache_invocation_owner_or_detached_alert(tmp_path: Path
         "https://api.openai.com",
         "runon-cleanup-",
         "void Promise.resolve().then",
+        "isEffectLike",
+        "toEffect",
+        "_eff",
     ):
         assert forbidden not in source, f"forbidden token {forbidden!r} found in plugins/runon-safeguard.ts"
 
@@ -1462,11 +1486,14 @@ await Effect.runPromise(mod.setupSafeguard({{
   }},
 }}, {{
   cleanup: false,
-  bridge: async () => ({{ results: [{{ triggered: true, glue: true, excerpt: "glue" }}] }}),
-  alert: async () => {{
-    await new Promise((r) => setTimeout(r, 20))
-    alertFinished = true
-  }},
+  bridge: () => Effect.succeed({{ results: [{{ triggered: true, glue: true, excerpt: "glue" }}] }}),
+  alert: () => Effect.tryPromise({{
+    try: async () => {{
+      await new Promise((r) => setTimeout(r, 20))
+      alertFinished = true
+    }},
+    catch: (e) => e,
+  }}),
   warn: () => {{}},
 }}))
 assert.deepEqual(toolHooks, ["execute.before"])

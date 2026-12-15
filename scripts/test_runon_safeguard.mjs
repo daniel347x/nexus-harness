@@ -26,7 +26,6 @@ function make(run) {
   }
 }
 export const Effect = {
-  isEffect: (value) => value !== null && typeof value === "object" && value._eff === true,
   void: make(() => Promise.resolve(undefined)),
   sync: (fn) => make(() => Promise.resolve().then(fn)),
   succeed: (v) => make(() => Promise.resolve(v)),
@@ -96,7 +95,8 @@ export const Effect = {
     while (!step.done) {
       if (rt.signal?.aborted && !rt.uninterruptible) throw new FiberInterrupted()
       const yielded = step.value
-      const val = yielded && yielded._eff ? await yielded.run(rt) : await yielded
+      if (!yielded || !yielded._eff) throw new TypeError("Effect.gen yielded a non-Effect value")
+      const val = await yielded.run(rt)
       if (rt.signal?.aborted && !rt.uninterruptible) throw new FiberInterrupted()
       step = gen.next(val)
     }
@@ -222,20 +222,26 @@ async function fixture(options = {}) {
         calls.push({ prompt, signal, sessionID })
         return options.generate ? options.generate(prompt, signal, sessionID) : { text: fixed }
       }
-  const bridge = options.bridge ?? (async (request) =>
-    "full" in request
-      ? (gated.push(request.full), {
-          results: request.full.map(([before, after]) =>
-            spacesOnly(before, after) ? { valid: true, text: after } : { valid: false, text: before }),
-        })
-      : {
-          results: request.texts.map((text) => ({
-            triggered: text.includes("scheduleddesktop"),
-            glue: options.glue ?? true,
-            excerpt: text,
-          })),
-        })
-  const alert = options.alert ?? (async (payload) => { alerts.push(payload) })
+  const asTestEffect = (fn) => (...args) =>
+    Effect.tryPromise({ try: () => Promise.resolve(fn(...args)), catch: (err) => err })
+  const bridge = options.bridge
+    ? asTestEffect(options.bridge)
+    : (request) =>
+        Effect.sync(() =>
+          "full" in request
+            ? (gated.push(request.full), {
+                results: request.full.map(([before, after]) =>
+                  spacesOnly(before, after) ? { valid: true, text: after } : { valid: false, text: before }),
+              })
+            : {
+                results: request.texts.map((text) => ({
+                  triggered: text.includes("scheduleddesktop"),
+                  glue: options.glue ?? true,
+                  excerpt: text,
+                })),
+              },
+        )
+  const alert = options.alert ? asTestEffect(options.alert) : (payload) => Effect.sync(() => { alerts.push(payload) })
   await Effect.runPromise(
     setupSafeguard(ctx, {
       cleanup: false,
@@ -382,8 +388,8 @@ test("reads model once from ctx.session.context by event.messageID, or 'not know
   const alerts = []
   await Effect.runPromise(setupSafeguard(failingCtx, {
     cleanup: false,
-    bridge: async () => ({ results: [{ triggered: true, glue: true, excerpt: original }] }),
-    alert: async (p) => { alerts.push(p) },
+    bridge: () => Effect.succeed({ results: [{ triggered: true, glue: true, excerpt: original }] }),
+    alert: (p) => Effect.sync(() => { alerts.push(p) }),
     warn: (m) => warns.push(m),
   }))
   await Effect.runPromise(failingCtx.hook(makeEvent(input("append_note", { text: original }))))
@@ -598,8 +604,8 @@ test("cleanupText routes through oc-payload-proxy OpenAI route carrying the hook
   const keyOnly = {
     integration: {
       connection: {
-        active: async () => ({ id: "a" }),
-        resolve: async () => ({ type: "key", key: "k" }),
+        active: () => Effect.succeed({ id: "a" }),
+        resolve: () => Effect.succeed({ type: "key", key: "k" }),
       },
     },
   }

@@ -83,26 +83,17 @@ function invokeScopedJSON(command: string, args: readonly string[], stdinPayload
   })
 }
 
-function asEffect<T>(valueOrThunk: () => any): Effect.Effect<T, Error> {
+function asEffect<T>(thunk: () => Effect.Effect<T, unknown>): Effect.Effect<T, Error> {
   return Effect.gen(function* () {
-    let raw: any
+    let eff: Effect.Effect<T, unknown>
     try {
-      raw = valueOrThunk()
+      eff = thunk()
     } catch (err) {
       return yield* Effect.fail(err instanceof Error ? err : new Error(String(err)))
     }
-    if (raw && typeof raw === "object" && typeof raw.then === "function") {
-      return yield* Effect.tryPromise({
-        try: () => raw as Promise<T>,
-        catch: (err) => (err instanceof Error ? err : new Error(String(err))),
-      })
-    }
-    if (raw && typeof raw === "object" && typeof raw.pipe === "function") {
-      return yield* (raw as Effect.Effect<T, unknown>).pipe(
-        Effect.catch((err) => Effect.fail(err instanceof Error ? err : new Error(String(err)))),
-      )
-    }
-    return raw as T
+    return yield* eff.pipe(
+      Effect.catch((err) => Effect.fail(err instanceof Error ? err : new Error(String(err)))),
+    )
   })
 }
 
@@ -154,17 +145,6 @@ export function bridge(request: unknown, options: { run?: typeof invokeScopedJSO
   return asEffect<any>(() => run("python3", [scriptPath, "bridge"], request))
 }
 
-function registerToolHook(ctx: any, name: string, callback: any): Effect.Effect<any, Error> {
-  const raw = ctx.tool.hook(name, callback)
-  if (raw && typeof raw === "object" && typeof raw.then === "function") {
-    return Effect.tryPromise({
-      try: () => raw,
-      catch: (err) => (err instanceof Error ? err : new Error(String(err))),
-    })
-  }
-  return raw
-}
-
 // @beacon[
 //   id=delete-guard@effectDeleteGuard,
 //   slice_labels=opc-claude-seats,opc-delete-guard,opc-opencode-sessions,
@@ -172,23 +152,22 @@ function registerToolHook(ctx: any, name: string, callback: any): Effect.Effect<
 //   comment=Effect-native execute.before direct Tool.Error delete guard: checks PREFILTER on shell calls, reads static mode fail-closed from config/delete-guard.json, gathers OpenCode's first-class parentID chain via ctx.session.get, invokes scripts/oc_delete_guard.py bridge through runScopedJSON with zero local deadlines, rejects directly with Tool.Error in enforce mode on deny or any read/parse/bridge error, and logs visibly in shadow and every mode.,
 // ]
 export function effectDeleteGuard(ctx: any, options: any = {}) {
-  const readCurrentMode = options.mode ?? (() => readMode(options.configPath))
+  const readCurrentMode: () => string = options.mode ?? (() => readMode(options.configPath))
   const callBridge = options.bridge ?? ((request: unknown) => bridge(request, options))
 
   return Effect.gen(function* () {
-    yield* registerToolHook(ctx, "execute.before", (event: any) =>
+    yield* ctx.tool.hook("execute.before", (event: any) =>
       Effect.gen(function* () {
         if (!event || event.tool !== "shell") return
         const input = record(event.input) ? event.input : {}
         const command = input.command ?? input.cmd
         if (typeof command !== "string" || !PREFILTER.test(command)) return
 
-        const modeResult = yield* asEffect<string>(() => readCurrentMode()).pipe(
-          Effect.map((mode) => ({ ok: true as const, mode })),
-          Effect.catch((err) => Effect.succeed({ ok: false as const, reason: errorText(err) })),
-        )
-        if (!modeResult.ok || !MODES.has(modeResult.mode)) {
-          const reason = modeResult.ok ? `invalid mode ${JSON.stringify(modeResult.mode)}` : modeResult.reason
+        let current: string
+        try {
+          current = readCurrentMode()
+        } catch (err) {
+          const reason = errorText(err)
           console.warn(`delete-guard: cannot read mode (${reason}); failing closed`)
           return yield* Effect.fail(
             new Tool.Error({
@@ -196,7 +175,15 @@ export function effectDeleteGuard(ctx: any, options: any = {}) {
             }),
           )
         }
-        const current = modeResult.mode
+        if (!MODES.has(current)) {
+          const reason = `invalid mode ${JSON.stringify(current)}`
+          console.warn(`delete-guard: cannot read mode (${reason}); failing closed`)
+          return yield* Effect.fail(
+            new Tool.Error({
+              message: `Refused by the delete guard: cannot read config/delete-guard.json (${reason}). Nothing in this command ran.`,
+            }),
+          )
+        }
         if (current === "off") return
 
         const sessionResult = yield* gatherSessionChain(ctx, event.sessionID).pipe(

@@ -45,27 +45,6 @@ function asError(error: unknown): Error {
   return error instanceof Error ? error : new Error(String(error))
 }
 
-function isEffectLike(value: unknown): value is Effect.Effect<any, any, any> {
-  if (typeof (Effect as any).isEffect === "function" && (Effect as any).isEffect(value)) return true
-  return value !== null && typeof value === "object" && (value as any)._eff === true
-}
-
-function toEffect<A>(thunk: () => A | Promise<A> | Effect.Effect<A, any, any>): Effect.Effect<A, Error> {
-  return Effect.gen(function* () {
-    let raw: any
-    try {
-      raw = thunk()
-    } catch (err) {
-      return yield* Effect.fail(asError(err))
-    }
-    if (isEffectLike(raw)) return yield* raw
-    return yield* Effect.tryPromise({
-      try: () => Promise.resolve(raw),
-      catch: asError,
-    })
-  })
-}
-
 function catchFailure<A>(
   effect: Effect.Effect<A, any, any>,
   onError: (error: Error) => A,
@@ -351,12 +330,23 @@ function resolveRepairTransport(
     if (typeof sessionID !== "string" || !sessionID.trim()) {
       return yield* Effect.fail(new Error("Missing hooked sessionID for run-on repair"))
     }
-    const connection = yield* toEffect(() => ctx.integration.connection.active(CLEANUP_MODEL.providerID))
-    const credential = connection ? yield* toEffect(() => ctx.integration.connection.resolve(connection)) : undefined
+    const connection = yield* ctx.integration.connection
+      .active(CLEANUP_MODEL.providerID)
+      .pipe(Effect.catch((err: unknown) => Effect.fail(asError(err))))
+    const credential = connection
+      ? yield* ctx.integration.connection
+          .resolve(connection)
+          .pipe(Effect.catch((err: unknown) => Effect.fail(asError(err))))
+      : undefined
     if (credential?.type !== "oauth" || !credential.access) {
       return yield* Effect.fail(new Error("The active ChatGPT-plan login is unavailable"))
     }
-    const url = yield* toEffect(() => proxyOpenAIResponsesUrl())
+    let url: string
+    try {
+      url = proxyOpenAIResponsesUrl()
+    } catch (err) {
+      return yield* Effect.fail(asError(err))
+    }
     return { url, accessToken: credential.access }
   })
 }
@@ -436,7 +426,7 @@ function readMessageModel(
   }
   return catchFailure(
     Effect.gen(function* () {
-      const raw = yield* toEffect(() => ctx.session.context({ sessionID }))
+      const raw = yield* ctx.session.context({ sessionID })
       const messages = Array.isArray(raw) ? raw : object(raw) && Array.isArray(raw.data) ? raw.data : undefined
       if (!messages) {
         warn("Run-on model lookup returned unexpected context shape; using not known")
@@ -462,16 +452,13 @@ export function setupSafeguard(ctx: any, options: any = {}): Effect.Effect<void,
   const tap = options.tap ?? TAP_ENABLED
   const cleanup = options.cleanup ?? CLEANUP_ENABLED
   const repairBoundMs: number = options.repairBoundMs ?? REPAIR_BOUND_MS
-  const detect = (request: any): Effect.Effect<any, Error> =>
-    options.bridge ? toEffect(() => options.bridge(request)) : bridge(request)
-  const notify = (payload: any): Effect.Effect<any, Error> =>
-    options.alert ? toEffect(() => options.alert(payload)) : alert(payload)
+  const detect: (request: any) => Effect.Effect<any, Error> = options.bridge ?? bridge
+  const notify: (payload: any) => Effect.Effect<any, Error> = options.alert ?? alert
   const warn: (message: string) => void = options.warn ?? ((message: string) => console.warn(message))
   const loadText = options.readText ?? readText
 
   return Effect.gen(function* () {
-    yield* toEffect(() =>
-      ctx.tool.hook("execute.before", (event: any) =>
+    yield* ctx.tool.hook("execute.before", (event: any) =>
         Effect.gen(function* () {
           if (!/^workflowy_(?:node|anchor)$/.test(event.tool)) return
           if (!tap && !cleanup) return
@@ -658,7 +645,6 @@ export function setupSafeguard(ctx: any, options: any = {}): Effect.Effect<void,
             )
           }
         }),
-      ),
     )
   })
 }
