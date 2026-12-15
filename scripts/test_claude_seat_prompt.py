@@ -324,7 +324,7 @@ KEPT_HEADINGS = (   # every heading outside the worker-only slots: all of them r
 )
 GUARDRAILS = (   # each guardrail's opening: all twelve stay, in order, none renumbered
     "**Read before you edit.**", "**Write only where you are allowed to.**", "**Complete, don't delete.**",
-    "**Tags, AP-IDs and `record_kind` go through parameters**", "**One heavy refresh at most.**",
+    "**Tags and AP-IDs go through parameters**", "**One heavy refresh at most.**",
     "**Never a mutation and its confirming read in the same parallel batch.**", "**Large outputs and long commands:**",
     "**Never loop `map.refresh`.**", "**A frozen page refuses writes.**", "**Known edges:**",
     "**Words never go inside a command's quotes:**",
@@ -448,14 +448,14 @@ def test_c2_conductor_prompts_lose_the_worker_only_doctrine_and_stay_under_26000
                  "## Context regime", "Measure, never estimate", "Targets, not walls", "200K tokens",
                  "Handoff module [ap:Q7LJJB] §0"):
         assert kept in text, kept
-    assert text.count("config/record_kinds.toml") == 1 and "config/record_kinds.toml" in guardrails
+    assert "record_kind" not in text
     assert r["warnings"] == [] and r["drifted"] == []
 
 
 def test_c2_worker_prompts_keep_every_worker_section_and_no_marker():
     """The cut is the Conductor's alone: a dispatched cast worker still reads all seven sections, word for word, with no
-    marker line at all (the slots are resolved in place), and no worker-only name is among its omitted slots. The one
-    record_kind rule lives in Guardrail 4 (the point.capture row points there)."""
+    marker line at all (the slots are resolved in place), and no worker-only name is among its omitted slots. The
+    doctrine never instructs a record kind: NEXUS creates carry only the arguments the tools define."""
     r = sp.compose_cast_worker_prompt("opus55", strict=True)
     text = r["text"]
     source = read(sp.CAST_SOURCE)
@@ -466,9 +466,7 @@ def test_c2_worker_prompts_keep_every_worker_section_and_no_marker():
     for slot in ("native_workflowy_tools", "native_grep_glob", "native_context", "native_oversized_output"):
         assert slot in r["slots_applied"]
     assert r["warnings"] == []
-    assert text.count("config/record_kinds.toml") == 1 and "Guardrail 4" in text
-    assert "config/record_kinds.toml" in text[text.index("### Guardrails (each has cost a real run)"):
-                                              text.index("## Workflowy tool file paths")]
+    assert "record_kind" not in text and "record_kind" not in source
     assert set(sp.compose_quick_worker_prompt("quick-opus55-high", strict=True)["slots_applied"]) == {
         "native_workdir", "native_workflowy_tools", "native_grep_glob", "native_helper_wait",
         "native_context", "native_oversized_output"}
@@ -513,4 +511,4 @@ def test_c2b_a_heading_edit_outside_the_slots_never_costs_a_guardrail(tmp_path, 
     doctrine = r["text"]
     for number, opening in enumerate(GUARDRAILS, 1):
         assert f"\n{number}. {opening}" in doctrine, (number, opening)
-    assert doctrine.count("config/record_kinds.toml") == 1
+    assert "record_kind" not in doctrine
