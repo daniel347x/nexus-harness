@@ -12,9 +12,10 @@ import re
 import time
 import uuid
 
+from .. import identity
 from ..store import Store
-from .addresses import (MarkConflictError, MarkMigrationPendingError, MarkNotFoundError,
-                        subject_for_note, to_wire, validate_subject)
+from .addresses import (MarkAddressKind, MarkConflictError, MarkMigrationPendingError, MarkNotFoundError,
+                        parse_mark_address, subject_for_note, to_wire, validate_subject)
 from .schema import ensure as ensure_schema
 
 NOTE_LIMIT = 16000
@@ -479,14 +480,14 @@ class MarkStore:
     #   id=opc-marks@MarkStore.set_mark,
     #   slice_labels=opc-marks,opc-engine,
     #   kind=ast,
-    #   comment=Sole SQLite mark mutator inside Store.write('mark') (or an enclosing MarkStore.batch): unchanged active values are no-ops; activates mark_marks(kind='keep') via two paths — direct kind='keep' (requiring an active star, else MarkNotFoundError) and kind='star' on a cleared row with meta.retained_keep=True (reactivating kind='keep' before updating star in the same transaction); no archive fence or X16 hook yet.,
+    #   comment=Sole SQLite mark mutator inside Store.write('mark') (or an enclosing MarkStore.batch): unchanged active values are no-ops; invokes bound X12 read-only (session_fence/program_fence) on session:/program: subjects inside Store.write('mark') before mutating mark_marks (refusing purge_in_progress when purges.state='deleting', zero new ALLOWED_MODULE_COMPOSITIONS); activates mark_marks(kind='keep') via direct kind='keep' (requiring an active star, else MarkNotFoundError) and kind='star' on a cleared row with meta.retained_keep=True.,
     # ]
     def set_mark(self, subject: str, kind: str, *, value: str = "", meta: dict | None = None,
                  expected_version: int | None = None, preserve_set_at: bool = True,
                  set_at: float | None = None, operation_id: str | None = None) -> MarkRow:
-        """Insert or reactivate a mark with its event; identical active values and CAS refusals write nothing."""
+        """Insert or reactivate a mark; fences session:/program: mutations read-only via X12."""
         self.require_migrated()
-        validate_subject(subject)
+        parsed = parse_mark_address(subject)
         if kind not in MARK_KINDS:
             raise ValueError(f"not a mark kind: {kind!r}")
         with self._store.write("mark") as tx:
@@ -518,6 +519,34 @@ class MarkStore:
                     and existing["value"] == value and existing_meta == stored_meta
                     and float(existing["set_at"]) == new_set_at):
                 return self._mark_row(existing)
+            if parsed.kind in (MarkAddressKind.SESSION, MarkAddressKind.PROGRAM):
+                exts = identity.load_extension_fillers()
+                if parsed.kind is MarkAddressKind.SESSION:
+                    for _piece, hook in exts.hooks_for("X12"):
+                        hook(
+                            tx,
+                            phase="session_fence",
+                            session=parsed.session_id,
+                            program=None,
+                            source=None,
+                            start_key=None,
+                            engine=None,
+                            outcome=None,
+                            now=now,
+                        )
+                else:
+                    for _piece, hook in exts.hooks_for("X12"):
+                        hook(
+                            tx,
+                            phase="program_fence",
+                            session=None,
+                            program=parsed.value,
+                            source=None,
+                            start_key=None,
+                            engine=None,
+                            outcome=None,
+                            now=now,
+                        )
             if (kind == "star" and existing is not None and existing["cleared_at"] is not None
                     and existing_meta.get("retained_keep") is True):
                 keep = tx.execute("SELECT * FROM mark_marks WHERE subject=? AND kind='keep'",
