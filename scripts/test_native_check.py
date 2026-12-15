@@ -369,7 +369,7 @@ def test_login_shape_found_is_one_item_and_an_exception_is_unavailable(tmp_path,
     assert nc.check_login_shape(tmp_path / "agy")["state"] == "unavailable"
 
 
-def test_the_twenty_first_verdict_evicts_the_oldest_and_its_names_file(tmp_path):
+def test_verdicts_are_not_auto_evicted_and_no_lock_file_is_created(tmp_path):
     state = tmp_path / "state"
     state.mkdir()
     for index in range(20):
@@ -380,15 +380,15 @@ def test_the_twenty_first_verdict_evicts_the_oldest_and_its_names_file(tmp_path)
     nc.run("claude", path, version="new", checks=("session_lists",), state_root=state,
            inventory=FixtureInventory())
     verdicts = sorted(p.name for p in state.glob("check-claude-*.json"))
-    assert len(verdicts) == 20
-    assert f"check-claude-{0:012x}.json" not in verdicts
-    assert not (state / f"names-claude-{0:012x}.txt").exists()
-    assert (state / f"names-claude-{1:012x}.txt").exists()
+    assert len(verdicts) == 21
+    assert f"check-claude-{0:012x}.json" in verdicts
+    assert (state / f"names-claude-{0:012x}.txt").exists()
+    assert not list(state.glob("*.lock"))
 
 
-def test_state_dir_defaults_to_xdg_state_home(tmp_path, monkeypatch):
+def test_state_dir_ignores_xdg_state_home_and_honors_explicit_state_root(tmp_path, monkeypatch):
     monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "xdg"))
-    assert nc.state_dir() == tmp_path / "xdg/opencode-companion/native-surface"
+    assert nc.state_dir() == nc.DEFAULT_STATE_ROOT
     assert nc.state_dir(tmp_path / "exact") == tmp_path / "exact"
 
 
