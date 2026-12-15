@@ -34,7 +34,6 @@ import time
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from memory import config, edges, labels, quote, refs, search, store
-from engine.desk import CutoverNotLive
 from oc_common import prose_flag
 
 PIECES = {"l2_sessions": "A2", "l3_nexus": "A2", "l3_history": "P1", "l45_files": "A2", "embed": "B",
@@ -55,7 +54,7 @@ def numbers(value):
 #   id=opc-memory@build_parser,
 #   slice_labels=opc-memory-time,
 #   kind=ast,
-#   comment=Declares current-memory reads (search defaults to 4 hits/level in text and config top in --json), explicit compact conversion or backup-copy proof, the explicit one-off prune-misfiled-l2 cleanup, and the one-time claims import-legacy importer; search keeps its event-since lower bound with no upper or as-of mode.,
+#   comment=Declares current-memory reads (search defaults to 4 hits/level in text and config top in --json), explicit compact conversion or backup-copy proof, explicit oc.sh mem prune retention across index/claims_runs/note_records, and the explicit one-off prune-misfiled-l2 operator cleanup; legacy claims import-legacy is deleted and search keeps its event-since lower bound with no upper or as-of mode.,
 # ]
 def build_parser():
     """Declare memory commands; compact is explicit and never an ingest action."""
@@ -128,6 +127,9 @@ def build_parser():
     p.add_argument("--copy", metavar="INDEX", help="prove conversion on this backup copy, without timer actions")
     p.add_argument("--output", metavar="INDEX", help="destination for --copy")
     p.add_argument("--json", action="store_true")
+    p = sub.add_parser("prune", help="prune aged index levels (2, 3, 5), claim runs, and note classification records")
+    p.add_argument("--dry-run", action="store_true", help="report eligible rows without deleting")
+    p.add_argument("--json", action="store_true")
     p = sub.add_parser("prune-misfiled-l2",
                        help="explicit one-off removal of misfiled program-cut Docks from level 2")
     p.add_argument("--copy", metavar="INDEX", help="run against this index copy without touching the live index")
@@ -148,8 +150,6 @@ def build_parser():
     for name in ("horizon", "finish"):
         q = commands.add_parser(name)
         q.add_argument("--run", required=name == "finish")
-    q = commands.add_parser("import-legacy")
-    q.add_argument("--dry-run", action="store_true")
     for q in commands.choices.values():
         q.add_argument("--json", action="store_true")
     p = sub.add_parser("claim")
@@ -199,10 +199,10 @@ def dispatch(module, name, args, cfg):
 #   id=opc-memory@cmd_ingest,
 #   slice_labels=opc-memory,
 #   kind=ast,
-#   comment=Updates sources under the non-blocking ingest lock and records vector cadence and retention; flushes each level's progress and best-effort trims freed glibc arenas between sources so L1 heap retention does not carry into L2 or L3. L5 requires the live Desk protocol or returns TEMPFAIL 75 without fallback. Successful L5 coverage also trims old terminal Desk scratch using DB run state; every attempt is logged.,
+#   comment=Updates sources under the non-blocking ingest lock with each level (1..6), app_notes, embed, observe_documents, and retention.prune isolated in its own try block so one failure is reported by name and never skips another level's ingest or prune; runs PRAGMA incremental_vacuum after a non-empty prune and logs every attempt.,
 # ]
 def cmd_ingest(args, cfg):
-    """Index sources with flushed progress and between-source heap trim; retain scratch cleanup and TEMPFAIL 75."""
+    """Index sources with per-level try isolation, heap trim, retention prune, and incremental_vacuum."""
     from memory import l1_history
     state = Path(cfg["state_dir"])
     state.mkdir(parents=True, exist_ok=True)
@@ -220,6 +220,7 @@ def cmd_ingest(args, cfg):
             explicit = args.levels is not None
             levels = args.levels or list(range(1, 7))
             failed, missing = False, []
+            errored_levels: set[int] = set()
             for level in levels:
                 if level == 6 and not (args.l6_dock or cfg.get("l6_docks")):
                     record["levels"]["6"] = {"documents": 0, "why": "no Docks named"}
@@ -237,64 +238,90 @@ def cmd_ingest(args, cfg):
                     continue
                 part = argparse.Namespace(**vars(args))
                 part.levels = [level]
-                history_result = None
-                if level == 3:
-                    history_fn = lazy("l3_history", "ingest")
-                    if history_fn:
-                        history_result = history_fn(part, cfg)
-                        store.trim_heap()
-                result = fn(part, cfg)
-                if isinstance(result, int):
-                    failed |= result != 0
-                    result = {"exit_code": result}
-                if history_result is not None:
-                    result = {**(result or {}), "history": history_result}
-                record["levels"][str(level)] = result or {}
-                print(f"ingest L{level}: " + json.dumps(result, ensure_ascii=False), flush=True)
-                store.trim_heap()
+                try:
+                    history_result = None
+                    if level == 3:
+                        history_fn = lazy("l3_history", "ingest")
+                        if history_fn:
+                            history_result = history_fn(part, cfg)
+                            store.trim_heap()
+                    result = fn(part, cfg)
+                    if isinstance(result, int):
+                        failed |= result != 0
+                        result = {"exit_code": result}
+                    if history_result is not None:
+                        result = {**(result or {}), "history": history_result}
+                    record["levels"][str(level)] = result or {}
+                    print(f"ingest L{level}: " + json.dumps(result, ensure_ascii=False), flush=True)
+                except Exception as error:
+                    err_text = f"{type(error).__name__}: {error}"
+                    record["levels"][str(level)] = {"error": err_text}
+                    failed = True
+                    errored_levels.add(level)
+                    print(f"ingest L{level} failed: {err_text}", file=sys.stderr, flush=True)
+                finally:
+                    store.trim_heap()
             if 1 in levels or 3 in levels:
                 fn = lazy("app_notes", "ingest")
                 if fn is not None:
-                    record["app_notes"] = fn(args, cfg)
-                    print("ingest App notes: " + json.dumps(record["app_notes"], ensure_ascii=False))
-            covered_levels = set(levels) | set(record.get("app_notes", {}).get("levels_changed", []))
-            if record["levels"].get("1", {}).get("companions_changed"):
+                    try:
+                        record["app_notes"] = fn(args, cfg)
+                        print("ingest App notes: " + json.dumps(record["app_notes"], ensure_ascii=False))
+                    except Exception as error:
+                        err_text = f"{type(error).__name__}: {error}"
+                        record["app_notes"] = {"error": err_text}
+                        failed = True
+                        print("ingest App notes failed: " + err_text, file=sys.stderr, flush=True)
+            covered_levels = set(levels) | set((record.get("app_notes") or {}).get("levels_changed", []))
+            if (record["levels"].get("1") or {}).get("companions_changed"):
                 covered_levels.add(3)
             if not args.no_embed:
                 fn = lazy("embed", "embed_pending")
                 if fn is None:
                     print("embed: not built yet (piece B) · keyword only")
                 else:
-                    embed_args = argparse.Namespace(**vars(args))
-                    embed_args.kinds, embed_args.provider, embed_args.limit, embed_args.probe = None, None, None, False
-                    embed_args.ingest = True
-                    embed_args.levels = sorted(covered_levels)
-                    embedded = fn(embed_args, cfg)
-                    record["embed"] = embedded
-                    if isinstance(embedded, dict):
-                        record["tokens"] = embedded.get("tokens", 0)
-                        record["dollars"] = embedded.get("dollars", 0)
-            from memory.embed import observe_documents
-            from memory.retention import prune as prune_expired
-            from memory.spaces import configured_space
-            observed_args = argparse.Namespace(levels=sorted(covered_levels))
-            observe_documents(args.store, observed_args, space=configured_space(cfg))
+                    try:
+                        embed_args = argparse.Namespace(**vars(args))
+                        embed_args.kinds, embed_args.provider, embed_args.limit, embed_args.probe = None, None, None, False
+                        embed_args.ingest = True
+                        embed_args.levels = sorted(covered_levels)
+                        embedded = fn(embed_args, cfg)
+                        record["embed"] = embedded
+                        if isinstance(embedded, dict):
+                            record["tokens"] = embedded.get("tokens", 0)
+                            record["dollars"] = embedded.get("dollars", 0)
+                    except Exception as error:
+                        err_text = f"{type(error).__name__}: {error}"
+                        record["embed"] = {"error": err_text}
+                        failed = True
+                        print("embed failed: " + err_text, file=sys.stderr, flush=True)
+            try:
+                from memory.embed import observe_documents
+                from memory.spaces import configured_space
+                observed_args = argparse.Namespace(levels=sorted(covered_levels))
+                observe_documents(args.store, observed_args, space=configured_space(cfg))
+            except Exception as error:
+                err_text = f"{type(error).__name__}: {error}"
+                record["observe_documents"] = {"error": err_text}
+                failed = True
+                print("observe_documents failed: " + err_text, file=sys.stderr, flush=True)
             if "retention_days" in cfg:
-                pruned = prune_expired(
-                    args.store, cfg, levels=sorted(covered_levels),
-                    trim_runs=(5 in covered_levels and 5 not in missing and not failed))
-                record["prune"] = pruned
-                if pruned["documents"]:
-                    print("prune: " + json.dumps(pruned, ensure_ascii=False))
+                try:
+                    from memory.retention import prune as prune_expired
+                    pruned = prune_expired(
+                        args.store, cfg, levels=sorted(covered_levels),
+                        trim_runs=(5 in covered_levels and 5 not in missing and 5 not in errored_levels))
+                    record["prune"] = pruned
+                    if pruned.get("documents"):
+                        args.store.execute("PRAGMA incremental_vacuum").fetchall()
+                        print("prune: " + json.dumps(pruned, ensure_ascii=False))
+                except Exception as error:
+                    err_text = f"{type(error).__name__}: {error}"
+                    record["prune"] = {"error": err_text}
+                    failed = True
+                    print("prune failed: " + err_text, file=sys.stderr, flush=True)
             record["missing_levels"] = missing
-            record["exit_code"] = int(failed or explicit and bool(missing))
-        except CutoverNotLive as error:
-            record.update(cutover_not_live=True, exit_code=75, error=str(error))
-            print("ingest temporarily unavailable: " + str(error), file=sys.stderr)
-        except Exception as error:
-            record["error"] = f"{type(error).__name__}: {error}"
-            record["exit_code"] = 1
-            print("ingest failed: " + record["error"], file=sys.stderr)
+            record["exit_code"] = int(failed or (explicit and bool(missing)))
         finally:
             record["seconds"] = round(time.monotonic() - started, 3)
             store.update_manifest(args.store, last_ingest_json=json.dumps(record))
@@ -302,6 +329,25 @@ def cmd_ingest(args, cfg):
             append_log(state, record)
         print(f"ingest finished in {record['seconds']:.3f} s")
         return record["exit_code"]
+
+
+def cmd_prune(args, cfg):
+    """Run retention across memory index (L2/L3/L5 only), claims runs, and note classification records."""
+    from memory import retention
+    result = retention.prune_all(args.store, cfg, dry_run=bool(args.dry_run))
+    if args.json:
+        print(json.dumps(result, ensure_ascii=False))
+    else:
+        idx = result.get("index") or {}
+        clm = result.get("claims_runs") or {}
+        notes = result.get("note_records") or {}
+        print(
+            f"prune{' (dry-run)' if args.dry_run else ''}: "
+            f"index docs={idx.get('documents', 0)}, "
+            f"claims_runs={clm.get('dropped', 0)}, "
+            f"note_records={notes.get('dropped', 0)}"
+        )
+    return 0
 
 
 def append_log(state, record):
@@ -353,21 +399,20 @@ def status_data(db, cfg):
     # Small state only: keep the most recent ingest and embed lines.
     last = []
     if log.is_file():
-        for line in log.read_text(encoding="utf-8").splitlines()[-10:]:
+        for line_no, line in enumerate(log.read_text(encoding="utf-8").splitlines()[-10:], 1):
+            if not line.strip():
+                continue
             try:
                 last.append(json.loads(line))
-            except ValueError:
-                pass
+            except ValueError as error:
+                last.append({"error": f"ingest_log_unreadable (tail line {line_no}): {error}"})
     timers = {"state": "not built yet (piece E)"}
     fn = lazy("units", "status")
     if fn:
         buffer = io.StringIO()
         with contextlib.redirect_stdout(buffer):
             result = fn(argparse.Namespace(store=db, json=True, status=True), cfg)
-        try:
-            timers = result if isinstance(result, dict) else json.loads(buffer.getvalue())
-        except ValueError:
-            timers = {"text": buffer.getvalue().strip(), "exit_code": result}
+        timers = result if isinstance(result, dict) else json.loads(buffer.getvalue())
     from memory import retention
     manifest = store.get_manifest(db)
     watermarks = store.get_all_watermarks(db)
@@ -806,10 +851,10 @@ def cmd_selftest(args, cfg):
 #   id=opc-memory@main,
 #   slice_labels=opc-memory,opc-desk-rulings,
 #   kind=ast,
-#   comment=Dispatches checkout-local memory commands without implicit conversion, mapping a hyphenated claims action such as import-legacy onto its underscore handler; ordinary reads still use open_index while compact and explicit L2 cleanup run before that open. Desk cutover unavailability maps to TEMPFAIL 75, never a fallback ruling read.,
+#   comment=Dispatches checkout-local memory commands without implicit schema migration; ordinary reads and prune use open_index while compact and explicit L2 cleanup run before that open.,
 # ]
 def main(argv=None):
-    """Dispatch explicit cleanup before index open and preserve the Desk's TEMPFAIL exit."""
+    """Dispatch memory CLI commands without implicit schema migration."""
     ap = build_parser()
     args = ap.parse_args(argv)
     if args.command == "search" and args.top is not None and args.top < 1:
@@ -878,9 +923,6 @@ def main(argv=None):
             action = next((name for name in ("install", "on", "off") if getattr(args, name)), "status")
             return dispatch("units", action, args, cfg)
         return globals()["cmd_" + args.command](args, cfg)
-    except CutoverNotLive as error:
-        print("Desk temporarily unavailable: " + str(error), file=sys.stderr)
-        return 75
     except ValueError as error:
         print(f"bad input: {error}", file=sys.stderr)
         return 2

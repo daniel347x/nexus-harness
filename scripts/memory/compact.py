@@ -34,12 +34,18 @@ BATCH_ROWS = 1000
 
 
 def reader(path, cfg=None):
-    db = sqlite3.connect(Path(path).resolve().as_uri() + "?mode=ro",
+    resolved = Path(path).resolve()
+    db = sqlite3.connect(resolved.as_uri() + "?mode=ro",
                          uri=True, factory=store.Index)
     db.row_factory = sqlite3.Row
     db.config, db.live_info = cfg or {}, {"on": False, "reason": "copy proof"}
     db.read_only = True
     db.execute("PRAGMA query_only = ON")
+    version = db.execute("PRAGMA user_version").fetchone()[0]
+    if version != store.SCHEMA_VERSION:
+        db.close()
+        raise store.MemorySchemaMismatch(
+            f"memory_schema_mismatch: {resolved} has PRAGMA user_version={version}; expected {store.SCHEMA_VERSION}")
     return db
 
 
@@ -119,7 +125,7 @@ def _doc_key_of(ref: str | None) -> str:
 
 def copy_rows(source, target, table, *, excluded_doc_ids=frozenset(), excluded_doc_keys=frozenset(),
               excluded_chunk_ids=frozenset()):
-    columns = [row["name"] for row in source.execute(f"PRAGMA table_info({table})")]
+    columns = store.TABLE_COLUMNS[table]
     sql = f"INSERT OR REPLACE INTO {table}({','.join(columns)}) VALUES(" + ",".join("?" for _ in columns) + ")"
     source_encoding = store.get_manifest(source)["vector_encoding"] if table == "vec" else None
     cursor = source.execute(f"SELECT * FROM {table}")
