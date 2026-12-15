@@ -73,20 +73,9 @@ ROW = "ANALYST.wallclock"             # clock pass birth row (F1 sessions.row)
 TOWER_ROW = "ANALYST.tower"           # Tower birth row: never occupies the clock-pass slot
 VETO_ROW = "ANALYST.veto"             # side-channel veto birth row: never occupies the clock-pass slot
 LADDER = "wallclock_optimizers"       # seat ladders entry for clock passes, Towers, and once-over
-DEFAULT_LADDER = {
-    "preferred": ["sol61-xhigh", "opus55-xhigh"],
-    "acceptable": ["sol61-max", "opus55-max"],
-    "last_resort": ["neon-xhigh"],
-}
-TIERS = ("preferred", "acceptable", "last_resort")
 MODES = ("clock", "tower", "veto")
 MANUAL = "[ap:3XGMY1]"
 VETO_LADDER = "side_channel_veto"
-DEFAULT_VETO_LADDER = {
-    "preferred": ["neon-xhigh"],
-    "acceptable": ["opus55-xhigh"],
-    "last_resort": [],
-}
 VETO_PAGE = "[ap:QBVKQP]"
 NEXT_RANGE_S = (3600, 12 * 3600)      # `done --next` accepts 1h-12h, or none
 ONCE_OVER_JOB = "job:oc-optimizer"    # listed timer-job actor in config/field_ownership.toml
@@ -95,7 +84,6 @@ ONCE_OVER_MIN_PROGRAMS = 2            # once-over runs only when at least two pr
 FLEET_KIND = "fleet-optimizer"
 FLEET_DOCTRINE = HERE.parent / "agents" / "memory" / f"{FLEET_KIND}.md"
 _DEFAULT_FLEET_DOCTRINE = FLEET_DOCTRINE
-BAND_RANK = {"cold": 0, "on line": 1, "unknown": 2, "hot": 3}
 SEAT_SCRIPT = stable_entry("scripts/oc_seat.sh", origin=__file__)
 AP_IN = re.compile(r"\[ap:([A-Z0-9]{6})\]")
 SID = re.compile(
@@ -758,84 +746,14 @@ def _since_default(program: str, *, room: Any = None) -> int | None:
 # --------------------------------------------------------------------------------------------- seat choice
 
 
-def ladder_rungs(
-    ladders: dict[str, Any] | None,
-    *,
-    name: str = LADDER,
-    default: dict[str, Any] | None = None,
-) -> tuple[list[tuple[str, str]], bool]:
-    """[(tier, seat)] of the named ladder in tier order, and whether it came from the stored ladders."""
-    ladder = (ladders or {}).get(name)
-    from_page = isinstance(ladder, dict)
-    rungs = []
-    for tier in TIERS:
-        listed = (ladder if from_page else (default or DEFAULT_LADDER)).get(tier) or []
-        listed = [listed] if isinstance(listed, str) else listed if isinstance(listed, (list, tuple)) else []
-        rungs += [(tier, s.strip()) for s in listed if isinstance(s, str) and s.strip()]
-    return rungs, from_page
-
-
-# @beacon[
-#   id=oc-optimizer@choose_seat,
-#   slice_labels=opc-basic,opc-allocator,
-#   kind=ast,
-#   comment=Choose a wall-clock optimizer (clock pass, Tower or once-over) or side-channel veto seat from registered quick agents or native quick aliases within each tier of its ladder by posture room; closed/excluded families and closed Neon gate are skipped, page order breaks ties, and no open rung returns None.,
-# ]
-def choose_seat(
-    ladders: dict[str, Any] | None,
-    bands: dict[str, str | None] | None,
-    closed: Any,
-    families: dict[str, str],
-    *,
-    agents: Path | None = None,
-    ladder: str = LADDER,
-    default: dict[str, Any] | None = None,
-) -> tuple[dict[str, Any] | None, list[str]]:
-    """Choose a registered file or native quick alias; return the seat and every rung passed over."""
-    from background_seat_policy import is_neon
-    from oc_seat_posture import AGENTS, family_of, model_of_agent, neon_gate_closed
-
-    agents = agents or AGENTS
-    rungs, _ = ladder_rungs(ladders, name=ladder, default=default)
-    closed_set, passed = set(closed or ()), []
-    gate_checked, gate_closed = False, None
-    for tier in TIERS:
-        open_ = []
-        for at, (rung_tier, seat) in enumerate(rungs):
-            if rung_tier != tier:
-                continue
-            agent = seat if seat.startswith("quick-") else f"quick-{seat}"
-            try:
-                model = model_of_agent(agent, agents) if re.fullmatch(r"quick-[A-Za-z0-9-]+", agent) else None
-            except (OSError, UnicodeError):
-                model = None
-            family = family_of(model, families)
-            band = (bands or {}).get(family) if family else None
-            band = band if band in BAND_RANK or band == "wall" else "unknown"
-            neon = is_neon(agent=agent, model=model)
-            if neon and not gate_checked:
-                gate_closed = neon_gate_closed()
-                gate_checked = True
-            why = (
-                "no quick agent file" if not model
-                else "family unknown" if not family
-                else f"{family} closed by the program's allocator line" if family in closed_set
-                else gate_closed if neon and gate_closed
-                else f"{family} at its wall" if band == "wall"
-                else None
-            )
-            if why:
-                passed.append(f"{seat} ({why})")
-            else:
-                open_.append((BAND_RANK[band], at, {
-                    "agent": agent, "seat": seat, "family": family, "band": band, "tier": tier,
-                }))
-        if open_:
-            open_.sort(key=lambda row: row[:2])
-            pick = open_[0][2]
-            passed += [f"{row[2]['seat']} ({row[2]['family']} {row[2]['band']})" for row in open_[1:]]
-            return pick, passed
-    return None, passed
+def _format_passed_over(passed_over: Sequence[Mapping[str, Any]]) -> list[str]:
+    out: list[str] = []
+    for entry in passed_over:
+        label = entry.get("rung") or entry.get("agent") or "rung"
+        reason = entry.get("reason") or "skipped"
+        detail = entry.get("detail")
+        out.append(f"{label} ({reason}: {detail})" if detail else f"{label} ({reason})")
+    return out
 
 
 # --------------------------------------------------------------------------------------------- prompts & sockets
@@ -1141,7 +1059,7 @@ def wait_line(sid: str) -> str:
 #   id=oc-optimizer@cmd_start,
 #   slice_labels=opc-optimizer-clock,opc-basic,
 #   kind=ast,
-#   comment=Start a clock pass, Tower, or veto seat via U2-P5 oc_seat.sh quick --row ANALYST.{wallclock|tower|veto} (never --keep-open): enforces I-3 caller hold (program:[ap:P] or role:primary), checks the clock-pass slot strictly via Room.open_sessions(program=P) row==ANALYST.wallclock minus Room.optimizer_program_summary released_open_sessions, records skip_clear over an active skip via record_pass_event, resolves socket parent from --socket or Room.program(P).notes_ap (refusing working_notes_not_recorded), and writes no start row.,
+#   comment=Start a clock pass, Tower, or veto seat via U2-P5 oc_seat.sh quick --row ANALYST.{wallclock|tower|veto} (never --keep-open): selects seat strictly through oc_seat_posture.choose_seat, enforces I-3 caller hold (program:[ap:P] or role:primary), checks the clock-pass slot via Room.open_sessions minus released_open_sessions, records skip_clear over an active skip, resolves socket parent from --socket or Room.program(P).notes_ap, and writes no start row.,
 # ]
 def cmd_start(
     program: str,
@@ -1157,6 +1075,7 @@ def cmd_start(
     env: Mapping[str, str] | None = None,
     caller: str | None = None,
     now: float | None = None,
+    catalog: Mapping[str, Any] | None = None,
 ) -> int:
     from engine.optimizer.store import record_pass_event
     from engine.state import StateRefused
@@ -1176,7 +1095,7 @@ def cmd_start(
     program = _handle(program)
     ts = _now() if now is None else float(now)
     row_name = TOWER_ROW if tower else VETO_ROW if veto else ROW
-    ladder_name, ladder_default = (VETO_LADDER, DEFAULT_VETO_LADDER) if veto else (LADDER, DEFAULT_LADDER)
+    ladder_name = VETO_LADDER if veto else LADDER
 
     active_store, active_room, owned = _open_store_and_room(store=store, room=room)
     try:
@@ -1230,31 +1149,38 @@ def cmd_start(
             print(f"❌ {program}'s allocator authority could not be read ({exc}); nothing started")
             return 1
 
-        from oc_seat_posture import call_families, read_bands, read_ladders
+        from oc_seat_posture import SeatChoiceError, choose_seat as posture_choose_seat
 
-        ladders, source = read_ladders()
-        bands, at, band_error = read_bands()
-        if agent:
-            from background_seat_policy import is_neon
-            from oc_seat_posture import neon_gate_closed
-
-            explicit = agent if agent.startswith("quick-") else f"quick-{agent}"
-            gate_closed = neon_gate_closed() if is_neon(agent=explicit) else None
-            if gate_closed:
-                print(
-                    f"⚠️ Explicit {'veto seat' if veto else 'optimizer'} {explicit} skipped: {gate_closed}; "
-                    "using the next open rung."
-                )
-                seat, passed = choose_seat(
-                    ladders, bands, closed, call_families(), ladder=ladder_name, default=ladder_default
-                )
-            else:
-                seat = {"agent": explicit, "seat": agent, "tier": "--agent"}
-                passed = []
-        else:
-            seat, passed = choose_seat(
-                ladders, bands, closed, call_families(), ladder=ladder_name, default=ladder_default
+        explicit = (agent if agent.startswith("quick-") else f"quick-{agent}") if agent else None
+        seat: dict[str, Any] | None = None
+        choice_error: str | None = None
+        passed: list[str] = []
+        try:
+            choice = posture_choose_seat(
+                ladder_name,
+                program,
+                explicit,
+                None,
+                None,
+                True,
+                room=active_room,
+                catalog=catalog,
             )
+        except SeatChoiceError as exc:
+            choice_error = f"{exc.code}: {exc}"
+            passed = _format_passed_over(exc.passed_over)
+        else:
+            passed = _format_passed_over(choice.passed_over)
+            if choice.agent:
+                seat = {
+                    "agent": choice.agent,
+                    "model": choice.model,
+                    "pool": choice.pool,
+                    "ladder": choice.ladder,
+                    "rung": choice.rung,
+                }
+            else:
+                choice_error = f"seat_agent_missing: choice for {ladder_name} resolved no agent name"
 
         last_done = summary.get("last_done") if isinstance(summary.get("last_done"), dict) else None
         resolved_hot = (
@@ -1276,30 +1202,18 @@ def cmd_start(
             else:
                 print("   last done: none")
 
-        posture = at or "unreadable"
-        if band_error:
-            posture += f" ({band_error})"
-        from_page = ladder_rungs(ladders, name=ladder_name, default=ladder_default)[1]
-        print(
-            f"   posture {posture} · ladder "
-            f"{ladder_name} from {source if from_page else 'the built-in default'} · allocator "
-            f"{_allocator_line(allocator, closed)}"
-        )
+        print(f"   ladder {ladder_name} · allocator {_allocator_line(allocator, closed)}")
         if not seat:
-            retry = (
-                "retry once `oc.sh posture` shows Neon's start gate or Claude open"
-                if veto
-                else "retry once `oc.sh posture` shows ChatGPT, Claude or Neon open"
-            )
+            detail = choice_error or "; ".join(passed) or "the ladder is empty"
             print(
-                f"⏳ no rung of {ladder_name} is open: {'; '.join(passed) or 'the ladder is empty'}. Nothing below "
-                f"frontier runs{'' if veto else ' this pass'}: {retry}, or name another frontier seat with --agent. "
+                f"⏳ no rung of {ladder_name} is open ({detail}). Nothing below "
+                f"frontier runs{'' if veto else ' this pass'}; or name another frontier seat with --agent. "
                 "Nothing started."
             )
             return 3
         print(
-            f"   seat: {seat['agent']} ({seat['tier']}"
-            + (f", {seat['family']} {seat['band']}" if seat.get("family") else "")
+            f"   seat: {seat['agent']} ({seat.get('rung') or seat.get('ladder') or '--agent'}"
+            + (f", pool {seat['pool']}" if seat.get("pool") else "")
             + ")"
             + (f" · passed over: {'; '.join(passed)}" if passed else "")
         )
@@ -1965,22 +1879,40 @@ def once_over_prompt(brief: str) -> str:
 
 
 def _once_over_seat(
-    ladders: dict[str, Any] | None = None,
-    bands: dict[str, str | None] | None = None,
-    families: dict[str, str] | None = None,
-    agents: Path | None = None,
-) -> tuple[dict[str, Any] | None, list[str], str]:
-    from oc_seat_posture import call_families, read_bands, read_ladders
+    *,
+    room: Any,
+    catalog: Mapping[str, Any] | None = None,
+    neon_allowed: bool = False,
+) -> tuple[dict[str, Any] | None, list[str], str | None]:
+    from oc_seat_posture import SeatChoiceError, choose_seat as posture_choose_seat
 
-    eff_ladders = read_ladders()[0] if ladders is None else ladders
-    at = None
-    if bands is None:
-        eff_bands, at, _error = read_bands()
-    else:
-        eff_bands = bands
-    eff_families = call_families() if families is None else families
-    seat, passed = choose_seat(eff_ladders, eff_bands, set(), eff_families, agents=agents)
-    return seat, passed, at or "now"
+    try:
+        choice = posture_choose_seat(
+            LADDER,
+            None,
+            None,
+            None,
+            None,
+            neon_allowed,
+            room=room,
+            catalog=catalog,
+        )
+    except SeatChoiceError as exc:
+        return None, _format_passed_over(exc.passed_over), f"{exc.code}: {exc}"
+    passed = _format_passed_over(choice.passed_over)
+    if not choice.agent:
+        return None, passed, f"seat_agent_missing: choice for {LADDER} resolved no agent name"
+    return (
+        {
+            "agent": choice.agent,
+            "model": choice.model,
+            "pool": choice.pool,
+            "ladder": choice.ladder,
+            "rung": choice.rung,
+        },
+        passed,
+        None,
+    )
 
 
 def _resolve_manager_dock(room: Any) -> tuple[str | None, str | None]:
@@ -2001,7 +1933,14 @@ def _resolve_manager_dock(room: Any) -> tuple[str | None, str | None]:
     return _handle(dock), None
 
 
-def _stop_closed_session(store: Any, session_id: str, engine: str, *, host: Any = None) -> None:
+def _stop_closed_session(
+    store: Any,
+    session_id: str,
+    engine: str,
+    *,
+    generation: int | None = None,
+    host: Any = None,
+) -> None:
     """Core I-8 close engine step after sessions.request_close (matching oc_seat.cmd_close)."""
     from engine.state import sessions as state_sessions
 
@@ -2010,11 +1949,22 @@ def _stop_closed_session(store: Any, session_id: str, engine: str, *, host: Any 
         import oc_client
 
         oc_client.oc_interrupt(session_id)
-    else:
+    elif engine == "claude":
+        if not isinstance(generation, int) or isinstance(generation, bool):
+            raise ValueError(f"generation_not_recorded: close_session for {session_id!r} requires exact generation")
         import oc_backend
 
         conn = host if host is not None else oc_backend.connect(require_seats=False, wait=True)
-        conn.call("stop_session", session=session_id, engine=engine)
+        conn.call("close_session", session_id=session_id, generation=generation)
+    elif engine == "antigravity":
+        if not isinstance(generation, int) or isinstance(generation, bool):
+            raise ValueError(f"generation_not_recorded: antigravity close for {session_id!r} requires exact generation")
+        import oc_backend
+
+        conn = host if host is not None else oc_backend.connect(require_seats=False, wait=True)
+        conn.call("antigravity", operation="close", session_id=session_id, generation=generation)
+    else:
+        raise ValueError(f"unsupported_engine: cannot close session {session_id!r} with engine {engine!r}")
 
 
 def _default_send_notice(
@@ -2042,7 +1992,7 @@ def _default_send_notice(
 #   id=oc-optimizer@cmd_once_over,
 #   slice_labels=opc-optimizer-clock,opc-basic,
 #   kind=ast,
-#   comment=oc.sh optimizer once-over [--dry-run] (ExecStart of oc-optimizer.service, attested job:oc-optimizer): reads Room.open_sessions() for started_by_job=='job:oc-optimizer' — exits 0 if open < 1h; if >= 1h (Dan [ap:MGS0KW]), executes listed-job sessions.request_close(..., attested_actor=True) + close engine step + one act-2 Mail.send notice keyed optimizer-timed-out:<sid> to role:primary (exiting non-zero on refusal); else requires >= 2 open Room.programs(), resolves socket parent from Room.seat('role:primary') holder's recorded socket (refusing primary_socket_not_recorded), and launches in-process via oc_seat.cmd_quick(..., attested_job_start=True) with parent=None, close_on_done=1, row=ANALYST.wallclock.,
+#   comment=oc.sh optimizer once-over [--dry-run] (ExecStart of oc-optimizer.service, attested job:oc-optimizer): reads Room.open_sessions() for started_by_job=='job:oc-optimizer' — exits 0 if open < 1h; if >= 1h (Dan [ap:MGS0KW]), executes listed-job sessions.request_close(..., attested_actor=True), reads exact closed generation from Room.session(sid, tx=tx, live=False) inside that transaction, stops the engine via oc_interrupt / close_session / antigravity(operation='close') with that generation, and sends one act-2 Mail.send notice keyed optimizer-timed-out:<sid> to role:primary; else requires >= 2 open Room.programs(), resolves role:primary's recorded socket, chooses seat through oc_seat_posture.choose_seat, and launches in-process via attested oc_seat.cmd_quick.,
 # ]
 def cmd_once_over(
     *,
@@ -2051,10 +2001,7 @@ def cmd_once_over(
     room: Any = None,
     env: Mapping[str, str] | None = None,
     now: float | None = None,
-    ladders: dict[str, Any] | None = None,
-    bands: dict[str, str | None] | None = None,
-    families: dict[str, str] | None = None,
-    agents: Path | None = None,
+    neon_allowed: bool = False,
     write: Any = None,
     quick_start: Any = None,
     close_engine: Any = None,
@@ -2095,14 +2042,29 @@ def cmd_once_over(
                     try:
                         with active_store.write("state") as tx:
                             state_sessions.request_close(tx, session=sid, attested_actor=True, env=env, now=ts)
+                            closed_ans = active_room.session(sid, tx=tx, live=False)
                     except StateRefused as exc:
                         print(f"❌ {exc.code}: {exc.message}")
                         return 2
+                    if (
+                        not isinstance(closed_ans, Mapping)
+                        or closed_ans.get("ok") is not True
+                        or not isinstance(closed_ans.get("data"), Mapping)
+                    ):
+                        err = closed_ans.get("error") if isinstance(closed_ans, Mapping) else {}
+                        code = (err or {}).get("code") or "no_session_row"
+                        msg = (err or {}).get("message") or f"session {sid!r} has no row after request_close"
+                        print(f"❌ {code}: {msg}")
+                        return 1
+                    generation = closed_ans["data"].get("generation")
+                    if engine in ("claude", "antigravity") and (not isinstance(generation, int) or isinstance(generation, bool)):
+                        print(f"❌ generation_not_recorded: closed session {sid!r} ({engine}) has no integer generation")
+                        return 1
                     try:
                         if close_engine is not None:
-                            close_engine(active_store, sid, engine)
+                            close_engine(active_store, sid, engine, generation=generation)
                         else:
-                            _stop_closed_session(active_store, sid, engine, host=host)
+                            _stop_closed_session(active_store, sid, engine, generation=generation, host=host)
                     except Exception as exc:  # noqa: BLE001 — close_requested_at is durable; surface stop error loudly
                         print(f"❌ close engine step failed for {sid} ({type(exc).__name__}: {exc})")
                         return 1
@@ -2147,12 +2109,10 @@ def cmd_once_over(
             print(f"❌ primary_socket_not_recorded: {dock_err}; nothing started.")
             return 1
 
-        seat, passed, posture = _once_over_seat(ladders=ladders, bands=bands, families=families, agents=agents)
+        seat, passed, seat_err = _once_over_seat(room=active_room, catalog=catalog, neon_allowed=neon_allowed)
         if not seat:
-            print(
-                f"⏳ once-over waiting: no rung of {LADDER} is open "
-                f"({'; '.join(passed) or 'ladder empty'}; posture {posture}). Nothing started."
-            )
+            detail = seat_err or "; ".join(passed) or "ladder empty"
+            print(f"⏳ once-over waiting: no rung of {LADDER} is open ({detail}). Nothing started.")
             return 0
 
         try:
@@ -2166,8 +2126,9 @@ def cmd_once_over(
         title = f"🌐 WALL-CLOCK ONCE-OVER · {time.strftime('%Y-%m-%d %H:%M UTC', time.gmtime(ts))} · {seat['agent']}"
         if dry_run:
             print(
-                f"🧪 dry run: would start once-over {seat['agent']} ({seat['tier']}, {seat['family']} {seat['band']}; "
-                f"posture {posture}) beneath {manager_dock} · {len(open_progs)} open programs"
+                f"🧪 dry run: would start once-over {seat['agent']} ({seat.get('rung') or seat.get('ladder') or LADDER}"
+                + (f", pool {seat['pool']}" if seat.get("pool") else "")
+                + f") beneath {manager_dock} · {len(open_progs)} open programs"
             )
             print(f"   socket (not written): {title}")
             print("   brief:\n" + "\n".join("     │ " + line for line in brief.splitlines()))

@@ -16,3 +16,4 @@ history = "what came in, what it settled, batched and relayed"
 
 [nexus]
 state_dir = "/mnt/c/Users/userx/AppData/Local/workflowy-mcp"
+broker_url = "http://172.18.176.1:8765/_nexus/refresh-activity"

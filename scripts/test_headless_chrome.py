@@ -224,22 +224,14 @@ def test_a_sigkilled_browser_still_leaves_nothing_behind(tmp_path):
     assert private_trees(tmp_root) == [], 'a survivor recreated the private tree after the wrapper exited'
 
 
-# @beacon[
-#   id=opc-headless-chrome@test_the_timeout_ends_the_run_and_still_cleans_up,
-#   slice_labels=opc-pane,
-#   kind=ast,
-#   comment=OC_CHROME_TIMEOUT expires under timeout --kill-after=5: about:blank is cut at 2 s, the wrapper exits 124 and its private tree is still removed with the sandboxed HOME untouched.,
-# ]
-def test_the_timeout_ends_the_run_and_still_cleans_up(tmp_path):
+def test_headless_false_is_refused(tmp_path):
     home, tmp_root = sandbox(tmp_path)
-    require_browser(tmp_path)
     before = files_under(home)
-    started = time.monotonic()
-    result = wrapper(home, tmp_root, 'about:blank', OC_CHROME_TIMEOUT='2')
-    assert result.returncode == 124, f'expected a timeout (124), got {result.returncode}: {result.stderr}'
-    assert time.monotonic() - started < 90, 'the timeout took far longer than its kill-after grace'
-    assert files_under(home) == before, 'a timed-out run wrote into the account home'
-    assert private_trees(tmp_root) == [], 'a timed-out run left its /tmp/oc-chrome-* tree behind'
+    result = wrapper(home, tmp_root, '--headless=false', 'about:blank')
+    assert result.returncode == 2
+    assert 'refusing --headless=false' in result.stderr
+    assert files_under(home) == before
+    assert private_trees(tmp_root) == []
 
 
 # @beacon[

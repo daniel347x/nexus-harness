@@ -92,7 +92,6 @@ import time
 from pathlib import Path
 
 import oc_client as c
-from oc_common import split_session_turns
 
 REPO = Path(__file__).resolve().parent.parent
 SEAT = REPO / "scripts" / "oc_seat.sh"
@@ -479,6 +478,8 @@ def expected_account(session: dict, messages: list[dict]) -> dict:
            "read": None, "write": None, "input": None, "total": None, "base_input": None,
            "new_input_cached": None, "base_input_coverage": None, "copied_assistants": None,
            "own_assistants": None}
+    from oc_common import split_session_turns
+
     try:
         own, copied = split_session_turns(session, messages)
     except (ValueError, TypeError, OverflowError) as e:
@@ -607,7 +608,6 @@ class Smoke:
         self.sockets = self.m["sockets"]
         self.markers = self.m["markers"]
         self.model = self.m["model_ref"]
-        self.cli_timeout = self.m["timeouts_s"]["cli"]
 
     # -- recording -------------------------------------------------------------------
 
@@ -628,22 +628,18 @@ class Smoke:
             return f"unavailable: {e}"
         return rel
 
-    def _transport(self, argv: list[str], timeout: float) -> tuple[int, str, str]:
+    def _transport(self, argv: list[str]) -> tuple[int, str, str]:
         """The one subprocess seam (patched by the inert tests): (exit, stdout, stderr)."""
         try:
-            proc = subprocess.run(argv, cwd=str(REPO), capture_output=True, text=True, timeout=timeout)
+            proc = subprocess.run(argv, cwd=str(REPO), capture_output=True, text=True)
             return proc.returncode, proc.stdout or "", proc.stderr or ""
-        except subprocess.TimeoutExpired as e:
-            out = (e.stdout.decode("utf-8", "replace") if isinstance(e.stdout, bytes) else e.stdout) or ""
-            err = (e.stderr.decode("utf-8", "replace") if isinstance(e.stderr, bytes) else e.stderr) or ""
-            return 124, out, err + f"\nTIMEOUT after {timeout}s"
         except OSError as e:
             return 125, "", f"cannot run {argv[0]}: {e}"
 
-    def cmd(self, name: str, args: list[str], *, timeout: float | None = None) -> dict:
+    def cmd(self, name: str, args: list[str]) -> dict:
         argv = ["bash", str(SEAT), *[str(a) for a in args]]
         t0 = self._clock()
-        code, out, err = self._transport(argv, timeout or self.cli_timeout)
+        code, out, err = self._transport(argv)
         rec = {"name": name, "argv": args, "exit": code, "duration_s": round(self._clock() - t0, 3),
                "started_at": _iso(t0), "stdout": out, "stderr": err}
         rec["log"] = self._write_log(name, rec, out, err)
@@ -983,8 +979,7 @@ class Smoke:
         return s
 
     def settle(self, label: str, sid: str) -> dict:
-        rec = self.cmd(f"wait-{label}", ["wait", sid, "--max", str(int(self.wait_max))],
-                       timeout=self.wait_max + self.cli_timeout)
+        rec = self.cmd(f"wait-{label}", ["wait", sid, "--max", str(int(self.wait_max))])
         last = (self.stdout_of(f"wait-{label}").strip().splitlines() or [""])[-1]
         self.check(f"{label}.wait_exit", rec["exit"] == 0,
                    f"`oc_seat wait {sid}` exit {rec['exit']}" + (f": {last}" if rec["exit"] else ""),
@@ -1056,6 +1051,8 @@ class Smoke:
         return observation
 
     def check_spend(self, job: str, session: dict, messages: list[dict]) -> None:
+        from oc_common import split_session_turns
+
         try:
             own, copied = split_session_turns(session, messages)
         except (ValueError, TypeError, OverflowError) as e:
@@ -1427,8 +1424,8 @@ class Smoke:
     def pin(self) -> dict:
         def git(*args) -> str:
             try:
-                out = subprocess.run(["git", *args], cwd=str(REPO), capture_output=True, text=True, timeout=30)
-            except (OSError, subprocess.TimeoutExpired) as e:
+                out = subprocess.run(["git", *args], cwd=str(REPO), capture_output=True, text=True)
+            except OSError as e:
                 return f"unavailable: {e}"
             return out.stdout.strip() if out.returncode == 0 else f"exit {out.returncode}: {out.stderr.strip()[:200]}"
         files = {rel: (_sha256(REPO / rel) if (REPO / rel).exists() else "missing")
@@ -1557,7 +1554,6 @@ def main(*, manifest, receipt_dir=None, state_dir=None, wait_max: float = 1800) 
     except SmokeError as e:
         print(f"error: {e}", flush=True)
         return 2
-    state = Path(state_dir).expanduser() if state_dir else Path(
-        os.environ.get("XDG_STATE_HOME") or Path.home() / ".local" / "state")
+    state = Path(state_dir).expanduser() if state_dir else Path.home() / ".local" / "state"
     receipt = Path(receipt_dir).expanduser() if receipt_dir else DEFAULT_RECEIPT_DIR
     return Smoke(m, receipt_dir=receipt, state_dir=state, wait_max=wait_max).run()

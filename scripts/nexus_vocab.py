@@ -177,33 +177,19 @@ def _read_config(path: Path) -> DockVocabulary:
     return _build_vocabulary(document.get("dock"), source="configured_snapshot", error=InvalidNexusVocabConfig)
 
 
-_cache: tuple[tuple[Path, int, int], DockVocabulary] | None = None
-
-
 # @beacon[
 #   id=nexus-vocab@load_dock_vocabulary,
 #   slice_labels=opc-archive,opc-export,
 #   kind=ast,
-#   comment=The one configured read of config/nexus_vocab.toml: validates schema version source and the four Dock fields behind a stat-keyed single-entry cache, so a live edit reloads and every caller shares one snapshot without a NEXUS call.,
+#   comment=The one configured read of config/nexus_vocab.toml: validates schema version, source, and the four Dock fields directly per call with zero stat/mtime cache.,
 # ]
 def load_dock_vocabulary(*, path: Path | None = None) -> DockVocabulary:
-    """The commit-pinned Dock vocabulary; reloads when the file's mtime or size changes."""
-    global _cache
+    """The commit-pinned Dock vocabulary, read directly from config/nexus_vocab.toml per call."""
     if path is None and Path(DEFAULT_PATH) == _DEFAULT_RAW:
         resolved = _DEFAULT_RESOLVED
     else:
         resolved = Path(path if path is not None else DEFAULT_PATH).resolve()
-    try:
-        stat = resolved.stat()
-    except OSError as exc:
-        raise InvalidNexusVocabConfig(f"{resolved} is unreadable: {exc}") from exc
-    key = (resolved, stat.st_mtime_ns, stat.st_size)
-    cached = _cache
-    if cached is not None and cached[0] == key:
-        return cached[1]
-    vocabulary = _read_config(resolved)
-    _cache = (key, vocabulary)
-    return vocabulary
+    return _read_config(resolved)
 
 
 def vocabulary_from_bases(bases: Iterable[str], *, base_vocab: DockVocabulary | None = None,
