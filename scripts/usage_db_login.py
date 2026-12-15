@@ -1,8 +1,10 @@
-"""The usage ledger's narrow projection of passive ChatGPT login observations."""
+"""First-class ChatGPT login observations from R11 proxy_exchanges and OpenCode message API."""
 from __future__ import annotations
 
-import json
-import re
+from datetime import datetime
+from typing import Any, Iterable
+
+from model_catalog import chatgpt_public_models
 
 BUILD_KEY = "chatgpt-login-evidence-v1"
 SCHEMA = (
@@ -12,21 +14,8 @@ SCHEMA = (
     """CREATE INDEX IF NOT EXISTS chatgpt_login_latest
          ON chatgpt_login_observations(category, credential_id, observed_at DESC, call_id DESC)""",
 )
-FAILURE_CATEGORIES = (
-    "authorization_without_http", "grant_rejected", "authentication_rejected", "entitlement_rejected",
-    "http_401", "http_403", "quota", "cancelled", "transport",
-)
 UNSCOPED_AUTH_CATEGORY = "authorization_provider_unknown"
-CREDENTIAL_ID = re.compile(r"[a-zA-Z0-9_.-]{1,128}")
-# Only configured or known ChatGPT model names may cross the status boundary, not arbitrary provider text;
-# that set lives in the one models catalog and is read live on every use.
-
-from allocator_providers import login_failure_category
-from model_catalog import chatgpt_public_models
-
-
-def _failure_category(error):
-    return login_failure_category(error)
+CATEGORY_NOT_KNOWN = "not known"
 
 
 def public_models() -> frozenset[str]:
@@ -34,8 +23,41 @@ def public_models() -> frozenset[str]:
     return chatgpt_public_models()
 
 
-def _record(db, call_id, credential_id, category, at, model):
-    db.execute("""INSERT INTO chatgpt_login_observations VALUES (?,?,?,?,?)
+def _public_model(value: Any, allowed: frozenset[str] | None = None) -> str | None:
+    if not isinstance(value, str):
+        return None
+    text = value.strip()
+    if not text:
+        return None
+    if text.startswith("openai/"):
+        text = text.removeprefix("openai/")
+    valid = chatgpt_public_models() if allowed is None else allowed
+    return text if text in valid else None
+
+
+def _parse_epoch(value: Any) -> float | None:
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        num = float(value)
+        return num / 1000.0 if abs(num) > 1e11 else num
+    if isinstance(value, str) and value.strip():
+        text = value.strip()
+        try:
+            return datetime.fromisoformat(text.replace("Z", "+00:00")).timestamp()
+        except ValueError:
+            try:
+                num = float(text)
+                return num / 1000.0 if abs(num) > 1e11 else num
+            except ValueError:
+                return None
+    return None
+
+
+def _record(db, call_id: str, credential_id: str | None, category: str, at: float, model: str | None) -> int:
+    valid_model = _public_model(model)
+    cur = db.execute(
+        """INSERT INTO chatgpt_login_observations VALUES (?,?,?,?,?)
         ON CONFLICT(call_id) DO UPDATE SET credential_id=excluded.credential_id, category=excluded.category,
         observed_at=excluded.observed_at, model=excluded.model
         WHERE chatgpt_login_observations.observed_at <= excluded.observed_at
@@ -43,53 +65,159 @@ def _record(db, call_id, credential_id, category, at, model):
              OR chatgpt_login_observations.category IS NOT excluded.category
              OR chatgpt_login_observations.observed_at IS NOT excluded.observed_at
              OR chatgpt_login_observations.model IS NOT excluded.model)""",
-               (call_id, credential_id, category, at, model if model in chatgpt_public_models() else None))
+        (call_id, credential_id, category, at, valid_model),
+    )
+    return int(cur.rowcount or 0)
 
 
-def record_native_login_failure(db, call, error, completed):
-    """Use the native failure clock, not the build clock or a refusal's nearby proxy timestamp."""
-    if call["provider"] == "openai" and error and type(completed) in (int, float):
-        category = _failure_category(error)
-        if category and call["timestamp"] <= completed / 1000:
-            _record(db, call["id"], None, category, completed / 1000, call["model"])
+def _proxy_category(row: dict[str, Any]) -> str | None:
+    """Map an R11 proxy_exchanges row's typed fields to a login observation category without prose regexes."""
+    state = row.get("state")
+    if state == "forwarded":
+        return None
+    if state == "completed":
+        status = row.get("http_status")
+        outcome = row.get("stream_outcome")
+        if isinstance(status, int) and not isinstance(status, bool):
+            if 200 <= status < 300:
+                if outcome == "normal_end":
+                    return "success"
+                if isinstance(outcome, str) and outcome and outcome != "unknown":
+                    return outcome
+                return CATEGORY_NOT_KNOWN
+            if status >= 400:
+                return f"http_{status}"
+        return CATEGORY_NOT_KNOWN
+    if state == "failed":
+        err_type = row.get("error_type")
+        if isinstance(err_type, str) and err_type.strip() and err_type.strip().lower() != "unknown":
+            return err_type.strip()
+        return CATEGORY_NOT_KNOWN
+    return CATEGORY_NOT_KNOWN
 
 
-def record_unscoped_authorizations(db, source, low, until):
-    """Refresh can fail before a step exists. The native idle row has no model or credential."""
-    for event_id, at in source.execute("""SELECT id, time_created FROM session_message
-        WHERE time_created>=? AND time_created<? AND type='idle'
-        AND json_extract(data,'$.outcome')='failed' AND json_extract(data,'$.error.type')='provider.auth'
-        AND json_extract(data,'$.error.status') IS NULL""", (int(low * 1000), int(until * 1000))):
-        _record(db, "opencode:" + event_id, None, UNSCOPED_AUTH_CATEGORY, at / 1000, None)
+def _unwrap_room_items(resp: Any, op: str) -> list[dict[str, Any]]:
+    if not isinstance(resp, dict):
+        raise RuntimeError(f"{op}: unexpected reply {resp!r}")
+    if resp.get("ok"):
+        return list(resp.get("items") or resp.get("data") or [])
+    err = resp.get("error") or {}
+    if isinstance(err, dict) and err.get("code") in ("not_found", "unknown_coverage"):
+        return []
+    if isinstance(err, dict):
+        raise RuntimeError(f"{op}: {err.get('code')}: {err.get('message')}")
+    raise RuntimeError(f"{op}: {err or resp}")
 
 
 # @beacon[
-#   id=usage-db-login@record_sampled_login_success,
-#   slice_labels=opc-basic,opc-agents-prompts,
+#   id=usage-db-login@ingest_proxy_login_observations,
+#   slice_labels=opc-basic,opc-usage-store,
 #   kind=ast,
-#   comment=Projects a completed native GPT step only when its model is in the live models catalog via model_catalog.chatgpt_public_models() and the billing window has one usable OAuth connection sample with no observed overlap. This is qualified success and never request ownership.,
+#   comment=Folds R11 Room.proxy_exchanges and Room.proxy_exchanges_by_account into chatgpt_login_observations strictly from declared proxy fields (wire_account_kind=='chatgpt_account_id', catalog-checked models, typed status/outcome/error_type with zero prose regexes) and advances BUILD_KEY only in the committing transaction.,
 # ]
-def record_sampled_login_success(db, call, window, overlaps):
-    """Reevaluate a success when an ambiguous attempt or delayed billing line surfaces."""
-    at = call["timestamp"] + call["duration_ms"] / 1000
-    if not call["timestamp"] <= at or call["model"] not in chatgpt_public_models():
-        return
-    # Exact duplicate hook facts are not independent attempts. Keep invalid or conflicting
-    # attempts in the window so they cannot silently promote the last usable sample.
-    samples = {tuple(row.get(key) if isinstance(row.get(key), (str, int)) else None
-                     for key in ("schema", "observed_at_ms", "pid", "provider", "model", "kind",
-                                 "connection", "method", "credential_id")) for row in window}
-    if len(samples) == 1 and not overlaps:
-        schema, sampled, _, provider, model_ref, kind, connection, method, credential = next(iter(samples))
-        expected = f"openai/{call['model']}"
-        if (schema == 1 and provider == "openai" and isinstance(model_ref, str)
-                and model_ref.split("#", 1)[0] == expected and kind == "primary"
-                and connection == "credential" and method == "oauth"
-                and isinstance(credential, str) and CREDENTIAL_ID.fullmatch(credential)
-                and 0 <= round(call["timestamp"] * 1000) - sampled <= 5000):
-            _record(db, call["id"], credential, "success", at, call["model"])
-            return
-    if samples or overlaps:
-        # A contradiction can invalidate a provisional success; an absent log alone does not erase history.
-        db.execute("""DELETE FROM chatgpt_login_observations
-                      WHERE call_id=? AND category='success' AND observed_at<=?""", (call["id"], at))
+def ingest_proxy_login_observations(
+    db,
+    room,
+    sessions: Iterable[str] = (),
+    *,
+    accounts: Iterable[str] = (),
+    until: float | None = None,
+) -> dict[str, Any]:
+    """Fold R11 proxy_exchanges rows into chatgpt_login_observations from declared wire fields only."""
+    from usage_db_store import state_get, state_put
+
+    if room is None:
+        return {"rows": 0, "changed": 0, "status": "Room unavailable"}
+
+    has_by_session = hasattr(room, "proxy_exchanges")
+    has_by_account = hasattr(room, "proxy_exchanges_by_account")
+    if not has_by_session and not has_by_account:
+        return {"rows": 0, "changed": 0, "status": "Room.proxy_exchanges unavailable (pending Unit 3/2 F3)"}
+
+    collected: dict[str, dict[str, Any]] = {}
+    if has_by_session:
+        for sid in sessions:
+            for row in _unwrap_room_items(room.proxy_exchanges(sid), f"Room.proxy_exchanges({sid})"):
+                eid = row.get("exchange_id")
+                if eid:
+                    collected[str(eid)] = row
+    if has_by_account:
+        for acct in accounts:
+            for row in _unwrap_room_items(
+                room.proxy_exchanges_by_account(acct),
+                f"Room.proxy_exchanges_by_account({acct})",
+            ):
+                eid = row.get("exchange_id")
+                if eid:
+                    collected[str(eid)] = row
+
+    allowed_models = chatgpt_public_models()
+    changed = 0
+    seen = 0
+    max_at: float | None = None
+    for eid in sorted(collected):
+        row = collected[eid]
+        if row.get("wire_account_kind") != "chatgpt_account_id":
+            continue
+        wire_account_id = row.get("wire_account_id")
+        if not isinstance(wire_account_id, str) or not wire_account_id.strip():
+            continue
+        category = _proxy_category(row)
+        if category is None:
+            continue
+        observed_at = _parse_epoch(row.get("ended_at"))
+        if observed_at is None:
+            observed_at = _parse_epoch(row.get("forwarded_at"))
+        if observed_at is None:
+            continue
+        model = _public_model(row.get("response_model"), allowed_models)
+        if model is None:
+            model = _public_model(row.get("requested_model"), allowed_models)
+        seen += 1
+        changed += _record(db, "proxy:" + eid, wire_account_id.strip(), category, observed_at, model)
+        max_at = observed_at if max_at is None else max(max_at, observed_at)
+
+    mark = float(until) if until is not None else max_at
+    if mark is not None:
+        prev = state_get(db, BUILD_KEY, 0.0)
+        prev_val = float(prev) if isinstance(prev, (int, float)) else 0.0
+        state_put(db, BUILD_KEY, max(mark, prev_val))
+
+    return {"rows": seen, "changed": changed}
+
+
+# @beacon[
+#   id=usage-db-login@record_unscoped_authorizations,
+#   slice_labels=opc-basic,opc-usage-store,
+#   kind=ast,
+#   comment=Records pre-HTTP OpenCode provider.auth failures (error.type=='provider.auth' with error.status IS NULL) from OpenCode message API records under credential_id=None (credential not known) with zero SQLite reads.,
+# ]
+def record_unscoped_authorizations(db, messages: Iterable[dict[str, Any]]) -> int:
+    """Record pre-HTTP provider.auth failures from OpenCode message API assistant/idle records."""
+    allowed_models = chatgpt_public_models()
+    changed = 0
+    for msg in messages:
+        if not isinstance(msg, dict):
+            continue
+        msg_type = msg.get("type")
+        if msg_type not in ("assistant", "idle"):
+            continue
+        if msg_type == "idle" and msg.get("outcome") is not None and msg.get("outcome") != "failed":
+            continue
+        err = msg.get("error")
+        if not isinstance(err, dict):
+            continue
+        if err.get("type") != "provider.auth" or err.get("status") is not None:
+            continue
+        msg_id = msg.get("id")
+        if not msg_id:
+            continue
+        time_obj = msg.get("time") if isinstance(msg.get("time"), dict) else {}
+        at = _parse_epoch(time_obj.get("created") if time_obj.get("created") is not None else msg.get("created_at"))
+        if at is None:
+            continue
+        model_obj = msg.get("model")
+        raw_model = model_obj.get("id") if isinstance(model_obj, dict) else model_obj
+        model = _public_model(raw_model, allowed_models)
+        changed += _record(db, "opencode:" + str(msg_id), None, UNSCOPED_AUTH_CATEGORY, at, model)
+    return changed

@@ -1,233 +1,146 @@
-"""Every session's program shape, line, kind and component: a deterministic, recomputable labelling over the ledger.
+"""Deterministic session line labelling strictly from Room's declared program, role, and program_kind.
 
-Rules `l1` (LINES_VERSION), from the ledger alone (sessions, programs, the read rows), never Workflowy, a model or a
-transcript, so the same ledger always gives the same labels (`usage_db lines` relabels; each build does too):
-
-  · program shape: `quick` (its Conductor was launched as a quick program and it stayed small: at most
-    QUICK_MAX_WORKERS non-helper workers, or first-to-last call within QUICK_MAX_HOURS); `full` (a full program, or a
-    quick one past both bounds, which keeps `launched_quick` = 1); `job`, `manager`, `session`, `unattributed` (the
-    ledger's program kinds of one-session work); `none` (no program).
-  · line: a quick program while it stays small, a job or a conversation is one line, the program itself. In a full
-    program (a quick one that grew included) a Conductor serves the whole program (WHOLE); a session whose start
-    stamped its line (engine.meta.vocab, `--line` or its socket's title at the start) takes the line Meta answers for
-    it (`session(s).line`: that stamp, or a later follow-up's), else the stamped one; a helper takes its parent's line;
-    a pre-pass base serves the whole program; any other session takes the unit its title names (`U18`, `W2-U03`), but
-    only a DECLARED unit, one that some non-helper session of the same program names alone (a helper's title is never
-    read, so a measuring helper's `U06-A6` is never a line), and never in a program launched quick (its titles name
-    other programs' units); in a program with waves a bare `U5` is its one wave's `W2-U05`, or unplaced when several
-    waves have one. Several declared units: SEVERAL, with `serves` listing them. Else the line Meta answers (its
-    socket's title, Meta's one parser); otherwise NULL (unplaced).
-  · kind: what the session does, from its row (launch stamp, else the taxonomy's read row), else its seat role, else
-    the Toolkit's socket words in a role-less title; the launcher's REMEDIATION marker makes it remediation; a helper
-    takes its parent's.
-  · component: the piece of its line the title names, leftmost first (`Chain 1 · r1`, `Fidelity audit 1`, `Audit 2`,
-    `Readiness 2`, `FINAL`, `PREFIX`), else for building and support work `Leg 3` or `stage 0`; a helper takes its
-    parent's; NULL when the title names none.
-
-Every label carries its basis, so a reader shows how much of a program each rule placed and how much is unplaced.
-Unit and component names are socket-naming conventions, not structure: a program that names its lines otherwise
-(`G1`, `line A`, `Step 3`) is placed by Meta's reading of its sockets' titles, or stamps its lines at each start.
-`label` reads only what it is handed; `label_lines` hands it Meta's lines (oc_meta.lines, one batch read of Meta's
-index). Writes only `session_lines`.
+Reads zero title heuristics, zero legacy metadata stores, and zero runtime schema probes.
+Absent Room facts read 'not recorded'.
 """
 from __future__ import annotations
 
 from collections import defaultdict
-import json
-import re
 import time
+from typing import Any
 
-from engine.meta import vocab
-import oc_stamp
+from usage_db_store import totals_source
 
-LINES_VERSION = "l1"
-QUICK_MAX_WORKERS = 6        # a quick program with more non-helper workers than this ...
-QUICK_MAX_HOURS = 12.0       # ... that also ran longer than this (first to last call) counts with the full programs
-WHOLE = "*"                  # serves the whole program: a full program's Conductor or pre-pass base
-SEVERAL = "+"                # serves several declared units, listed in `serves`
-COLUMNS = ("session_id", "program_root", "program_shape", "launched_quick", "line", "line_basis", "serves", "kind",
-           "kind_basis", "component", "component_basis", "rules", "leg_number")
-ONE_LINE_KINDS = {"job": "job: one line", "manager": "Manager conversation: one line",
-                  "session": "one-session program: one line", "lane": "lane: one line"}
-
-_PREFIX = re.compile(r"^\[ap:[A-Za-z0-9]+\]-\d+\s*")            # the launch title's `[ap:PROG]-NNN ` prefix
-_HANDLES = re.compile(r"\[ap:[A-Za-z0-9]+\]|\b[0-9a-f]{8}\b")    # socket handles and commit or UUID segments
-_PIECES = (   # (pattern, name) — the leftmost match names the component
-    (re.compile(r"\bChain\s+(\d+)(?:[\s·,]*(?:r|round\s*)(\d+)\b)?", re.I),
-     lambda m: f"Chain {int(m[1])}" + (f" · r{int(m[2])}" if m[2] else "")),
-    (re.compile(r"\bFidelity\s+audit\s+(\d+)", re.I), lambda m: f"Fidelity audit {int(m[1])}"),
-    (re.compile(r"\bAudit\s+(\d+)\b", re.I), lambda m: f"Audit {int(m[1])}"),
-    (re.compile(r"\bReadiness(?:\s+(\d+))?\b", re.I), lambda m: "Readiness" + (f" {int(m[1])}" if m[1] else "")),
-    (re.compile(r"\b(FINAL|PREFIX)\b"), lambda m: m[1]),
+LINES_VERSION = "l2"
+WHOLE = "*"
+NOT_RECORDED = "not recorded"
+COLUMNS = (
+    "session_id",
+    "program_root",
+    "line",
+    "line_basis",
+    "serves",
+    "kind",
+    "kind_basis",
+    "component",
+    "component_basis",
+    "rules",
+    "leg_number",
 )
-_LEG = re.compile(r"\bLeg\s*(\d+)\b", re.I)
-_STAGE0 = re.compile(r"\bstage\s+0\b", re.I)
-_LEG_KINDS = {"implementation", "remediation", "authoring", "sidecar"}
+ONE_LINE_KINDS = frozenset({"quick", "job", "manager", "session", "lane"})
 
 
-def _meta(row) -> dict:
-    try:
-        value = json.loads(row.get("metadata") or "{}")
-        return value if isinstance(value, dict) else {}
-    except (TypeError, ValueError):
-        return {}
+def _room_program_kind(room: Any, program_root: str) -> str:
+    if room is None or not hasattr(room, "program_kind"):
+        return NOT_RECORDED
+    resp = room.program_kind(program_root)
+    if not isinstance(resp, dict):
+        raise RuntimeError(f"Room.program_kind({program_root}): unexpected reply {resp!r}")
+    if resp.get("ok"):
+        data = resp.get("data") or {}
+        kind = data.get("kind") if isinstance(data, dict) else None
+        return str(kind) if isinstance(kind, str) and kind.strip() else NOT_RECORDED
+    err = resp.get("error") or {}
+    if isinstance(err, dict) and err.get("code") in ("no_program", "not_recorded", "not_found", "unknown_coverage"):
+        return NOT_RECORDED
+    if isinstance(err, dict):
+        raise RuntimeError(f"Room.program_kind({program_root}): {err.get('code')}: {err.get('message')}")
+    raise RuntimeError(f"Room.program_kind({program_root}): {err or resp}")
 
 
-def _detail(title) -> str:
-    """The launch title without its program prefix and without handles (so `[ap:U18ABC]` is never a unit)."""
-    return _HANDLES.sub(" ", _PREFIX.sub("", title or ""))
+def _program_kind_map(program_roots: set[str], room: Any) -> dict[str, str]:
+    kinds: dict[str, str] = {}
+    for pid in sorted(program_roots):
+        if pid.startswith("[ap:"):
+            kinds[pid] = _room_program_kind(room, pid)
+        else:
+            prefix, sep, _rest = pid.partition(":")
+            kinds[pid] = prefix if sep and prefix in ONE_LINE_KINDS else NOT_RECORDED
+    return kinds
 
 
-def component_named(title, kind) -> str | None:
-    """The piece of its line a title names: the leftmost chain round, fidelity audit, audit, readiness reading, FINAL
-    or PREFIX; else, for building and support work, its leg or stage 0; else None."""
-    text = _detail(title)
-    found = [(m.start(), i, name(m)) for i, (rx, name) in enumerate(_PIECES) for m in [rx.search(text)] if m]
-    if found:
-        return min(found)[2]
-    if kind in _LEG_KINDS:
-        if m := _LEG.search(text):
-            return f"Leg {int(m[1])}"
-        if _STAGE0.search(text):
-            return "stage 0"
-    return None
-
-
-def leg_number(row) -> int | None:
-    """A session's leg number when its own metadata or its title names a positive one."""
-    value = _meta(row).get("leg")
-    if isinstance(value, int) and not isinstance(value, bool) and value > 0:
-        return value
-    if isinstance(value, str) and value.strip().isdigit() and int(value) > 0:
-        return int(value)
-    match = _LEG.search(_detail(row.get("title")))
-    return int(match[1]) if match and int(match[1]) > 0 else None
-
-
-def kind_of(row_code, seat_role, title=None) -> tuple[str, str]:
-    """(kind, basis) of a session's own work from typed metadata only: its launch-stamp row through
-    ``oc_stamp.work_kind`` (the sole ``config/stamp_rows.json`` registry; ``IMPL.repair_chain`` is remediation),
-    else its seat role through the same registry; role-less titles stay unknown."""
-    return oc_stamp.work_kind(row_code=row_code, seat_role=seat_role)
-
-
-def program_shape(program_kind, rows) -> tuple[str, int]:
-    """(shape, launched_quick) of one program from all of its sessions' rows (each with `kind` already set)."""
-    if program_kind != "program":
-        return (program_kind or "none"), 0
-    launched_quick = int(any(_meta(r).get("quick_program") is True for r in rows if r["kind"] == "conductor"))
-    workers = sum(1 for r in rows if r["kind"] != "conductor" and not _is_helper(r))
-    firsts = [r["first_call"] for r in rows if r.get("first_call") is not None]
-    lasts = [r.get("last_call") or r["first_call"] for r in rows if r.get("first_call") is not None]
-    span_hours = (max(lasts) - min(firsts)) / 3600 if firsts else 0.0
-    small = workers <= QUICK_MAX_WORKERS or span_hours <= QUICK_MAX_HOURS
-    return ("quick" if launched_quick and small else "full"), launched_quick
-
-
-def _is_helper(row) -> bool:
-    code = row.get("row_code") or ""
-    return row.get("seat_role") == "helper" or code.upper().startswith(("HELPER", "MEASURE_HELPER"))
+def _is_helper(row: dict[str, Any]) -> bool:
+    role = (row.get("seat_role") or row.get("role") or "").strip().lower()
+    return role == "helper"
 
 
 # @beacon[
 #   id=usage-db-lines@label,
 #   slice_labels=opc-basic,opc-usage-store,
 #   kind=ast,
-#   comment=Pure rules l1: every session's program shape (quick stays quick while small: ≤6 workers or ≤12 h), line (a small quick program, a job, a lane or a conversation = one line; in a full program, a quick one that grew included, the Conductor serves the whole program, a session whose start stamped its line takes Meta's line for it, a helper its parent's, the pre-pass base the whole program, else Meta's line; never guessed from title unit tokens), kind (typed launch stamp row family, else seat role; never title words), component and leg_number (its metadata's positive leg, else a Leg N in its title), each with its basis; unplaced stays NULL.,
+#   comment=Pure v7 line labeller strictly from declared Room program, role, and program_kind (reading 'not recorded' when absent; zero title parsing or legacy metadata stores).,
 # ]
-def label(sessions, lines=None) -> list[dict]:
-    """One label dict (COLUMNS) per session dict, from `id, program_root, program_kind, seat_role, row_code,
-    parent_session, title, metadata, first_call, last_call`; `lines` is Meta's answer for each session's line
-    ({id: line}, oc_meta.lines), absent ids unanswered. Pure and deterministic: no clock, no I/O."""
+def label(sessions: list[dict[str, Any]], *, program_kinds: dict[str, str] | None = None) -> list[dict[str, Any]]:
+    """Compute session_lines rows strictly from declared program_root, role/seat_role, parent_session, and program_kind."""
     rows = {r["id"]: dict(r) for r in sessions}
-    for r in rows.values():
-        r["own_kind"], r["own_kind_basis"] = kind_of(r.get("row_code"), r.get("seat_role"), r.get("title"))
-        r["kind"] = r["own_kind"]
-        r["leg_number"] = leg_number(r)
-    programs = defaultdict(list)
-    for r in rows.values():
-        programs[r.get("program_root")].append(r)
+    kinds_map = dict(program_kinds or {})
 
-    def parent(r):
+    def parent_of(r: dict[str, Any]) -> dict[str, Any] | None:
+        if not _is_helper(r):
+            return None
         p = rows.get(r.get("parent_session"))
-        return p if p is not None and p.get("program_root") == r.get("program_root") and _is_helper(r) else None
+        return p if p is not None and p.get("program_root") == r.get("program_root") else None
 
-    def resolved_kind(r, seen=()):
-        p = parent(r)
-        if p is None or r["id"] in seen or len(seen) > 8:
-            return r["own_kind"], r["own_kind_basis"]
-        kind, _ = resolved_kind(p, seen + (r["id"],))
-        return (kind, "helper: its parent's kind") if kind not in ("unknown", "helper") else ("helper", "helper")
-
-    for r in rows.values():
-        r["kind"], r["kind_basis"] = resolved_kind(r)
-
-    out = {}
-    for program, members in programs.items():
-        program_kind = members[0].get("program_kind") if program is not None else None
-        shape, launched_quick = program_shape(program_kind, members) if program is not None else ("none", 0)
-        for r in members:
-            out[r["id"]] = {"session_id": r["id"], "program_root": program, "program_shape": shape,
-                            "launched_quick": launched_quick, "rules": LINES_VERSION, "kind": r["kind"],
-                            "kind_basis": r["kind_basis"], "serves": None, "leg_number": r["leg_number"]}
-            if shape in ("quick", *ONE_LINE_KINDS):
-                out[r["id"]].update(line=program, line_basis=ONE_LINE_KINDS.get(shape, "quick program: one line"))
-            elif shape != "full":
-                out[r["id"]].update(line=None, line_basis="no program")
-        if shape != "full":
-            continue
-
-        def line_of(r, seen=()):
-            got = out[r["id"]]
-            if "line" in got:
-                return got["line"]
-            p = parent(r)
-            said, stamped = (lines or {}).get(r["id"]), vocab.line_of(_meta(r))
-            if r["kind"] == "conductor" and not _is_helper(r):
-                got.update(line=WHOLE, line_basis="conductor: the whole program")
-            elif stamped:     # a fact its start wrote: Meta's answer for it (a later follow-up's line), else the stamp
-                got.update(line=said or stamped, line_basis="stamped: Meta's line" if said else "stamped at its start")
-            elif p is not None and r["id"] not in seen and len(seen) <= 8:
-                line = line_of(p, seen + (r["id"],))
-                got.update(line=line, serves=out[p["id"]]["serves"],
-                           line_basis="helper: its parent's line" if line else "helper: its parent is unplaced")
-            elif r["own_kind"] == "authoring" and (r.get("seat_role") == "pre-pass / base"
-                                                   or (r.get("row_code") or "").upper().startswith("PREPASS")):
-                got.update(line=WHOLE, line_basis="pre-pass base: the whole program")
-            elif said:
-                got.update(line=said, line_basis="Meta's line")
-            elif launched_quick:
-                got.update(line=None, line_basis="unplaced: launched quick, no line stamped")
-            else:
-                got.update(line=None, line_basis="unplaced: no line stamped")
-            return got["line"]
-
-        for r in members:
-            line_of(r)
-
-    def component_of(r, seen=()):
-        got = out[r["id"]]
-        if "component" in got:
-            return got["component"]
-        p = parent(r)
-        if p is not None and r["id"] not in seen and len(seen) <= 8:
-            name = component_of(p, seen + (r["id"],))
-            got.update(component=name, component_basis="helper: its parent's component" if name else None)
+    out: dict[str, dict[str, Any]] = {}
+    for sid, r in rows.items():
+        raw_role = (r.get("seat_role") or r.get("role") or "").strip()
+        if raw_role and raw_role != NOT_RECORDED:
+            kind, kind_basis = raw_role, "room:role"
         else:
-            name = component_named(r.get("title"), r["kind"])
-            got.update(component=name, component_basis="title" if name else None)
-        return got["component"]
+            kind, kind_basis = NOT_RECORDED, NOT_RECORDED
+        out[sid] = {
+            "session_id": sid,
+            "program_root": r.get("program_root"),
+            "line": None,
+            "line_basis": None,
+            "serves": None,
+            "kind": kind,
+            "kind_basis": kind_basis,
+            "component": None,
+            "component_basis": None,
+            "rules": LINES_VERSION,
+            "leg_number": None,
+        }
+
+    def resolve_line(r: dict[str, Any], seen: tuple[str, ...] = ()) -> str | None:
+        got = out[r["id"]]
+        if got["line_basis"] is not None:
+            return got["line"]
+        program = r.get("program_root")
+        if not program:
+            got["line"] = None
+            got["line_basis"] = "no program"
+            return None
+        pkind = r.get("program_kind") or kinds_map.get(program) or NOT_RECORDED
+        if pkind in ONE_LINE_KINDS:
+            got["line"] = program
+            got["line_basis"] = f"room:program_kind={pkind}"
+            return got["line"]
+        role = (r.get("seat_role") or r.get("role") or "").strip().lower()
+        if role == "conductor":
+            got["line"] = WHOLE
+            got["line_basis"] = "room:conductor"
+            return got["line"]
+        p = parent_of(r)
+        if p is not None and r["id"] not in seen and len(seen) <= 8:
+            parent_line = resolve_line(p, seen + (r["id"],))
+            got["line"] = parent_line
+            got["line_basis"] = "room:parent" if parent_line is not None else NOT_RECORDED
+            return got["line"]
+        got["line"] = None
+        got["line_basis"] = NOT_RECORDED
+        return None
 
     for r in rows.values():
-        component_of(r)
+        resolve_line(r)
+
     return [{k: out[sid].get(k) for k in COLUMNS} for sid in sorted(out)]
 
 
 SESSIONS_SQL = """
-    SELECT s.id, s.program_root, p.kind AS program_kind, s.seat_role, coalesce(s.stamp_row, r.code) AS row_code,
-           s.parent_session, s.title, s.metadata, s.first_call, s.last_call
-    FROM sessions s LEFT JOIN programs p ON p.id = s.program_root
-    LEFT JOIN session_rows_read r ON r.session_id = s.id
+    SELECT id, program_root, seat_role, parent_session
+    FROM sessions
+    ORDER BY id
 """
 
 
@@ -235,31 +148,38 @@ SESSIONS_SQL = """
 #   id=usage-db-lines@label_lines,
 #   slice_labels=opc-basic,opc-usage-store,
 #   kind=ast,
-#   comment=Relabels every session into session_lines under rules l1 (label), each full program's sessions with Meta's lines (oc_meta.lines: one batch read of Meta's index; Meta unreadable, none, said in the receipt): writes only rows whose labels changed over the columns the table actually has (leg_number on a v6 store), removes rows of sessions gone from the ledger, stamps labelled_at on a change; dry_run computes without writing. Returns the compact receipt (sessions, changed, removed, rules, Meta's lines, sessions per line basis). Each build runs it, never fatally; usage_db lines runs it by hand.,
+#   comment=Relabels every session into v7 session_lines strictly from Room's declared program, role, and Room.program_kind (never title heuristics, Meta index, or runtime schema probes).,
 # ]
-def label_lines(db, *, dry_run: bool = False, meta=None) -> dict:
-    """Label every session and store what changed; the receipt counts sessions per line basis. ``meta``: the Meta
-    to ask (default: the live one, read-only)."""
-    import oc_meta
+def label_lines(db, *, room=None, dry_run: bool = False) -> dict[str, Any]:
+    """Label every session from Room's declared fields and store changed rows into v7 session_lines."""
     sessions = [dict(r) for r in db.execute(SESSIONS_SQL)]
-    lines = oc_meta.lines([r["id"] for r in sessions if r.get("program_kind") == "program"], meta=meta)
-    labels = label(sessions, lines)
-    receipt = {"rules": LINES_VERSION, "sessions": len(labels), "changed": 0, "removed": 0, "meta_lines": len(lines),
-               "line_basis": dict(sorted(_count(labels, "line_basis").items(), key=lambda kv: -kv[1]))}
+    program_roots = {r["program_root"] for r in sessions if r.get("program_root")}
+    program_kinds = _program_kind_map(program_roots, room)
+    labels = label(sessions, program_kinds=program_kinds)
+    receipt: dict[str, Any] = {
+        "rules": LINES_VERSION,
+        "sessions": len(labels),
+        "changed": 0,
+        "removed": 0,
+        "line_basis": dict(sorted(_count(labels, "line_basis").items(), key=lambda kv: -kv[1])),
+    }
     if dry_run:
         receipt["dry_run"] = True
         return receipt
-    stored = tuple(name for name in COLUMNS
-                   if name in {r[1] for r in db.execute("PRAGMA table_info(session_lines)")})
-    have = {r[0]: tuple(r[1:]) for r in db.execute(f"SELECT {', '.join(stored)} FROM session_lines")}
+    have = {r[0]: tuple(r[1:]) for r in db.execute(f"SELECT {', '.join(COLUMNS)} FROM session_lines")}
     now = time.time()
-    keep = set()
+    keep: set[str] = set()
+    placeholders = ", ".join("?" for _ in COLUMNS)
+    col_sql = ", ".join(COLUMNS)
     for row in labels:
-        keep.add(row["session_id"])
-        values = tuple(row[k] for k in stored)
-        if have.get(row["session_id"]) != values[1:]:
-            db.execute(f"INSERT OR REPLACE INTO session_lines ({', '.join(stored)}, labelled_at) "
-                       f"VALUES ({', '.join('?' for _ in stored)}, ?)", values + (now,))
+        sid = row["session_id"]
+        keep.add(sid)
+        values = tuple(row[k] for k in COLUMNS)
+        if have.get(sid) != values[1:]:
+            db.execute(
+                f"INSERT OR REPLACE INTO session_lines ({col_sql}, labelled_at) VALUES ({placeholders}, ?)",
+                values + (now,),
+            )
             receipt["changed"] += 1
     for gone in set(have) - keep:
         db.execute("DELETE FROM session_lines WHERE session_id=?", (gone,))
@@ -267,21 +187,21 @@ def label_lines(db, *, dry_run: bool = False, meta=None) -> dict:
     return receipt
 
 
-def _count(labels, key) -> dict:
-    counts: dict = defaultdict(int)
+def _count(labels: list[dict[str, Any]], key: str) -> dict[Any, int]:
+    counts: dict[Any, int] = defaultdict(int)
     for row in labels:
         counts[row[key]] += 1
     return dict(counts)
 
 
 COVERAGE_SQL = """
-    SELECT l.program_root, l.program_shape, l.line, l.line_basis, l.kind, l.component, count(DISTINCT l.session_id) AS sessions,
+    SELECT l.program_root, l.line, l.line_basis, l.kind, l.component, count(DISTINCT l.session_id) AS sessions,
            sum(coalesce(c.input_uncached, 0) + coalesce(c.cache_read, 0) + coalesce(c.cache_write, 0)
                + coalesce(c.output, 0) + coalesce(c.reasoning, 0)) AS tokens,
            min(coalesce(c.model_start, c.timestamp)) AS first_at, max(coalesce(c.model_end, c.timestamp)) AS last_at
     FROM session_lines l JOIN {source} c ON c.session_id = l.session_id
     {where}
-    GROUP BY 1, 2, 3, 4, 5, 6
+    GROUP BY 1, 2, 3, 4, 5
 """
 
 
@@ -289,102 +209,133 @@ COVERAGE_SQL = """
 #   id=usage-db-lines@coverage,
 #   slice_labels=opc-basic,opc-usage-store,
 #   kind=ast,
-#   comment=Reads retained line detail and daily historical totals without losing program tokens. Past the 30-day detail horizon line and component attribution is explicitly coarse; current stored labels still describe the retained suffix. Read-only.,
+#   comment=Reads retained line detail and folded daily historical totals over the declared v7 schema (zero schema probes), pairing each program_root with Room.program_kind when available or 'not recorded'.,
 # ]
-def coverage(db, program: str | None = None) -> dict:
+def coverage(db, program: str | None = None, *, room=None) -> dict[str, Any]:
     """Token shares with exact program totals and explicitly coarse retired line detail."""
     where, params = ("WHERE l.program_root = ?", (program,)) if program else ("", ())
-    from usage_db_store import totals_source
     source = totals_source(db)
     rows = [dict(r) for r in db.execute(COVERAGE_SQL.format(where=where, source=source), params)]
-    historical = []
-    if db.execute("SELECT 1 FROM sqlite_master WHERE name='daily' AND type='table'").fetchone():
-        historical = [dict(r) for r in db.execute("""
-            SELECT d.folded_program_root AS program_root,coalesce(p.kind,'none') AS program_shape,NULL AS line,
-                   'past 30 days: daily totals' AS line_basis,'unknown' AS kind,NULL AS component,0 AS sessions,
+    historical = [
+        dict(r)
+        for r in db.execute(
+            f"""
+            SELECT d.folded_program_root AS program_root, NULL AS line,
+                   'past 30 days: daily totals' AS line_basis, 'not recorded' AS kind, NULL AS component,
+                   0 AS sessions,
                    sum(d.input_uncached+d.cache_read+d.cache_write+d.output+d.reasoning) AS tokens,
-                   min(coalesce(d.first_at,d.first_call)) AS first_at,max(coalesce(d.last_at,d.last_call)) AS last_at
-            FROM """ + source + """ d LEFT JOIN programs p ON p.id=d.folded_program_root
-            WHERE d.folded=1 AND d.call_count>0""" + (" AND d.folded_program_root=?" if program else "") +
-            " GROUP BY d.folded_program_root,p.kind",
-            params)]
-        # A program's shape remains a current session label, not its kind word.
-        for row in historical:
-            shape = db.execute("SELECT program_shape FROM session_lines WHERE program_root=? LIMIT 1",
-                               (row["program_root"],)).fetchone()
-            if shape:
-                row["program_shape"] = shape[0]
-        rows += historical
+                   min(coalesce(d.first_at,d.first_call)) AS first_at,
+                   max(coalesce(d.last_at,d.last_call)) AS last_at
+            FROM {source} d
+            WHERE d.folded=1 AND d.call_count>0"""
+            + (" AND d.folded_program_root=?" if program else "")
+            + " GROUP BY d.folded_program_root",
+            params,
+        )
+    ]
+    rows += historical
+    program_roots = {r["program_root"] for r in rows if r.get("program_root")}
+    program_kinds = _program_kind_map(program_roots, room)
+    for r in rows:
+        pid = r.get("program_root")
+        r["program_kind"] = program_kinds.get(pid, NOT_RECORDED) if pid else "none"
+
     total = sum(r["tokens"] or 0 for r in rows) or 1
 
-    def share(key, subset):
-        acc: dict = defaultdict(lambda: [0, 0])
+    def share(key: str, subset: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        acc: dict[Any, list[int]] = defaultdict(lambda: [0, 0])
         for r in subset:
             acc[r[key]][0] += r["sessions"]
             acc[r[key]][1] += r["tokens"] or 0
         part = sum(v[1] for v in acc.values()) or 1
-        return [{key: k, "sessions": v[0], "tokens": v[1], "share": round(v[1] / part, 4)}
-                for k, v in sorted(acc.items(), key=lambda kv: -kv[1][1])]
+        return [
+            {key: k, "sessions": v[0], "tokens": v[1], "share": round(v[1] / part, 4)}
+            for k, v in sorted(acc.items(), key=lambda kv: -kv[1][1])
+        ]
 
-    result = {"rules": LINES_VERSION, "program": program, "tokens": total if rows else 0,
-              "shapes": share("program_shape", rows),
-              "full_line_basis": share("line_basis", [r for r in rows if r["program_shape"] == "full"])}
+    result: dict[str, Any] = {
+        "rules": LINES_VERSION,
+        "program": program,
+        "tokens": total if rows else 0,
+        "program_kinds": share("program_kind", rows),
+        "line_basis": share("line_basis", rows),
+    }
     if historical:
         result["history_note"] = "past 30 days: daily totals"
     if program:
-        lines: dict = {}
+        lines: dict[Any, dict[str, Any]] = {}
         for r in rows:
-            entry = lines.setdefault(r["line"], {"line": r["line"], "sessions": 0, "tokens": 0, "first_at": None,
-                                                 "last_at": None, "components": []})
+            entry = lines.setdefault(
+                r["line"],
+                {"line": r["line"], "sessions": 0, "tokens": 0, "first_at": None, "last_at": None, "components": []},
+            )
             entry["sessions"] += r["sessions"]
             entry["tokens"] += r["tokens"] or 0
-            entry["first_at"] = min(x for x in (entry["first_at"], r["first_at"]) if x is not None)
-            entry["last_at"] = max(x for x in (entry["last_at"], r["last_at"]) if x is not None)
-            # One component per kind and name, whichever rule placed each of its sessions (a helper and its parent).
-            part = entry.setdefault("parts", {}).setdefault((r["kind"], r["component"]), {
-                "kind": r["kind"], "component": r["component"], "sessions": 0, "tokens": 0, "first_at": r["first_at"],
-                "last_at": r["last_at"]})
+            if r["first_at"] is not None:
+                entry["first_at"] = r["first_at"] if entry["first_at"] is None else min(entry["first_at"], r["first_at"])
+            if r["last_at"] is not None:
+                entry["last_at"] = r["last_at"] if entry["last_at"] is None else max(entry["last_at"], r["last_at"])
+            part = entry.setdefault("parts", {}).setdefault(
+                (r["kind"], r["component"]),
+                {
+                    "kind": r["kind"],
+                    "component": r["component"],
+                    "sessions": 0,
+                    "tokens": 0,
+                    "first_at": r["first_at"],
+                    "last_at": r["last_at"],
+                },
+            )
             part["sessions"] += r["sessions"]
             part["tokens"] += r["tokens"] or 0
-            part["first_at"] = min(part["first_at"], r["first_at"])
-            part["last_at"] = max(part["last_at"], r["last_at"])
+            if r["first_at"] is not None:
+                part["first_at"] = r["first_at"] if part["first_at"] is None else min(part["first_at"], r["first_at"])
+            if r["last_at"] is not None:
+                part["last_at"] = r["last_at"] if part["last_at"] is None else max(part["last_at"], r["last_at"])
         for entry in lines.values():
             entry["components"] = sorted(entry.pop("parts").values(), key=lambda c: c["first_at"] or 0)
         result["lines"] = sorted(lines.values(), key=lambda e: e["first_at"] or 0)
     return result
 
 
-def _sessions(n) -> str:
+def _sessions(n: int) -> str:
     return f"{n:,} session" + ("" if n == 1 else "s")
 
 
-def _clock(at) -> str:
+def _clock(at: float | None) -> str:
     return time.strftime("%m-%d %H:%MZ", time.gmtime(at)) if at else "-"
 
 
-def render_coverage(result: dict, receipt: dict | None = None) -> str:
+def render_coverage(result: dict[str, Any], receipt: dict[str, Any] | None = None) -> str:
     """Markdown of coverage() (and the labelling receipt when given)."""
     out = []
     if receipt:
-        out.append(f"Lines {receipt['rules']}: {receipt['sessions']:,} sessions labelled, {receipt['changed']:,} changed"
-                   + (" (dry run, nothing written)" if receipt.get("dry_run") else "") + ".")
+        out.append(
+            f"Lines {receipt['rules']}: {receipt['sessions']:,} sessions labelled, {receipt['changed']:,} changed"
+            + (" (dry run, nothing written)" if receipt.get("dry_run") else "")
+            + "."
+        )
     out.append("")
-    out.append("| Program shape | Sessions | Tokens (M) | Share |")
+    out.append("| Program kind | Sessions | Tokens (M) | Share |")
     out.append("|---|---:|---:|---:|")
-    for r in result["shapes"]:
-        out.append(f"| {r['program_shape']} | {r['sessions']:,} | {r['tokens'] / 1e6:,.1f} | {100 * r['share']:.1f}% |")
-    if result["full_line_basis"]:
+    for r in result["program_kinds"]:
+        out.append(f"| {r['program_kind']} | {r['sessions']:,} | {r['tokens'] / 1e6:,.1f} | {100 * r['share']:.1f}% |")
+    if result["line_basis"]:
         out.append("")
-        out.append("| Full programs: line basis | Sessions | Tokens (M) | Share |")
+        out.append("| Line basis | Sessions | Tokens (M) | Share |")
         out.append("|---|---:|---:|---:|")
-        for r in result["full_line_basis"]:
+        for r in result["line_basis"]:
             out.append(f"| {r['line_basis']} | {r['sessions']:,} | {r['tokens'] / 1e6:,.1f} | {100 * r['share']:.1f}% |")
     for entry in result.get("lines", []):
         out.append("")
-        name = {WHOLE: "program-wide", SEVERAL: "several units", None: "unplaced"}.get(entry["line"], entry["line"])
-        out.append(f"**{name}**: {_sessions(entry['sessions'])}, {entry['tokens'] / 1e6:,.1f} M tokens, "
-                   f"{_clock(entry['first_at'])} → {_clock(entry['last_at'])}")
+        name = {WHOLE: "program-wide", None: "unplaced"}.get(entry["line"], entry["line"])
+        out.append(
+            f"**{name}**: {_sessions(entry['sessions'])}, {entry['tokens'] / 1e6:,.1f} M tokens, "
+            f"{_clock(entry['first_at'])} -> {_clock(entry['last_at'])}"
+        )
         for c in entry["components"]:
-            out.append(f"- {c['kind']} · {c['component'] or '(no component named)'}: {_sessions(c['sessions'])}, "
-                       f"{c['tokens'] / 1e6:,.1f} M, {_clock(c['first_at'])} → {_clock(c['last_at'])}")
+            out.append(
+                f"- {c['kind']} · {c['component'] or '(no component)'}: {_sessions(c['sessions'])}, "
+                f"{c['tokens'] / 1e6:,.1f} M, {_clock(c['first_at'])} -> {_clock(c['last_at'])}"
+            )
     return "\n".join(out).strip() + "\n"

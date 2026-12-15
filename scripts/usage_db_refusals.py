@@ -1,50 +1,25 @@
-"""The refusal log: every provider refusal as one event row in the usage ledger.
+"""First-class refusal ledger ingest from F4 Room.refusals and R11 Room.proxy_exchanges.
 
-A refusal is the truest signal a pool gives: a used-up window, a concurrency cap nobody
-published, a provider's risk control. One row per refusal event, loaded incrementally with a
-cursor per source:
-
-- ``ingest_proxy_log``: the payload proxy's request log (``requests.jsonl`` and its one rotated
-  copy). Every 429/402/401/403 on any route, and every body-read refusal on the kimi, zai and go
-  routes — whether the proxy recovered by retrying (``retried`` carries the attempts and total
-  wait) or passed the refusal through. Timestamps come from the record's ``observed_at_ms`` (UTC
-  epoch ms); the ``ts`` string is local time and only a fallback.
-- ``ingest_error_parts``: OpenCode's stored error parts, the same ``session_message`` errors that
-  feed ``calls.error_code``. The refusals that reached OpenCode, with the provider's own code read
-  from the stored response body.
-- ``ingest_guard_journal``: ``oc_backend.quota_guard``'s journal (``seat-refusals.jsonl``) — a
-  Claude launch refused for Max quota (exit 6) or the seat cap (exit 7). Rows before the journal
-  existed do not exist anywhere; the guard printed its refusal and left no trace.
-
-A refusal both the proxy and OpenCode saw is one row: the later source folds into the earlier
-one (matched by session, provider and a 10 s window), keeping the proxy's retry evidence and the
-error part's provider code. ``seat_failed`` is re-derived on every build from the calls table:
-1 when the session made no further call (a call within 5 s of the refusal is the refused call
-itself), 0 when it did, NULL when the session is unknown to the retained sources. Source stores
-are never opened writable; a kind is never guessed from a body no source kept.
+Local start/admission/dispatch refusals arrive via keyset-paged Room.refusals(since_id=..., limit=200)
+over F4 refusals_events. Upstream proxied HTTP/stream refusals arrive strictly from R11
+Room.proxy_exchanges(session) for unsettled sessions. No log files, timestamp match windows,
+default account guesses, or derived seat-failure heuristics exist here.
 """
 from __future__ import annotations
 
 from collections import Counter
 from datetime import datetime
-import hashlib
-import json
-import os
-from pathlib import Path
-import re
-import time
+from typing import Any, Iterable
 
 import allocator_providers as provider_table
 import transport_routes
-from oc_backend import GUARD_JOURNAL
 from usage_db_store import state_get, state_put, upsert_refusal
 
-PROXY_LOG = (Path(os.environ.get("XDG_STATE_HOME", Path.home() / ".local" / "state"))
-             / "opencode-payload-proxy" / "requests.jsonl")
-PROXY_LOG_SCHEMA = 2          # the request-log record schema this loader reads; a greater one resets the cursor
-MATCH_WINDOW_S = 10.0         # a refusal the proxy and OpenCode both saw: same session within this many seconds
+REFUSALS_CURSOR_KEY = "refusals:last_id"
+REFUSALS_UNTIL_KEY = "refusals:until"
+UPSTREAM_REFUSAL_STATUSES = frozenset({401, 402, 403, 429, 502, 503, 529})
 
-# The proxy's route names → the provider id stored on calls, and back, from the one transport route table.
+# The proxy's route names -> the provider id stored on calls, and back, from the one transport route table.
 ROUTE_PROVIDER = transport_routes.route_providers()
 PROVIDER_ROUTE = {v: k for k, v in ROUTE_PROVIDER.items()}
 
@@ -70,291 +45,179 @@ def provider_code_of(body, provider=None):
     return provider_table.extract_provider_code(body, provider=provider)
 
 
-def _log_timestamp(line):
-    """One request-log line's UTC epoch seconds: ``observed_at_ms`` when it has one, else the local-time ``ts``."""
-    at = line.get("observed_at_ms")
-    if isinstance(at, (int, float)) and at > 0:
-        return at / 1000
-    try:
-        return datetime.strptime(line["ts"], "%Y%m%dT%H%M%S%f").astimezone().timestamp()
-    except (KeyError, ValueError, TypeError):
+def _parse_epoch(value: Any) -> float | None:
+    if isinstance(value, bool):
         return None
-
-
-def _proxy_refusal(line):
-    """Whether one request-log line is a refusal event, and its coarse evidence: any route's final
-    429/402/401/403, or a body kind the proxy read on the kimi/zai/go routes (a recovered transient
-    429 included: the pool said no and the proxy's retries are the row's evidence). Returns the
-    coarse kind — None when there was none, ``"status"`` when only the final status refused — or
-    ``False`` when the line is no refusal event at all."""
-    coarse = None
-    for field in ("kimi_429", "zai_429"):
-        if line.get(field):
-            coarse = line[field]
-    if line.get("go_refusal"):
-        coarse = line["go_refusal"]
-    if coarse:
-        return coarse
-    if line.get("status") in (429, 401, 402, 403):
-        return "status"
-    return False
-
-
-def _fold_into(db, row_id, updates, add_source):
-    """Fold one observing source's evidence into the row another source already wrote."""
-    row = db.execute("SELECT * FROM refusals WHERE id=?", (row_id,)).fetchone()
-    if row is None:
-        return False
-    merged = {k: v for k, v in updates.items() if row[k] is None or k in ("kind", "detail")}
-    merged["source"] = row["source"] if add_source in row["source"] else row["source"] + "+" + add_source
-    upsert_refusal(db, {**dict(row), **merged})
-    return True
-
-
-def _match_row(db, session_id, provider, at, source_pattern):
-    """The one refusal row another source already wrote for this event: same session and provider,
-    within the match window; nearest in time."""
-    return db.execute("""SELECT * FROM refusals WHERE session_id=? AND provider=? AND source LIKE ?
-        AND timestamp BETWEEN ? AND ? ORDER BY ABS(timestamp-?) LIMIT 1""",
-                      (session_id, provider, source_pattern, at - MATCH_WINDOW_S, at + MATCH_WINDOW_S, at)).fetchone()
-
-
-# @beacon[
-#   id=usage-db-refusals@ingest_proxy_log,
-#   slice_labels=opc-basic,opc-usage-store,
-#   kind=ast,
-#   comment=Streams the payload proxy's request log from byte cursors across its one rotated copy (a renamed file already read as current is not re-read; a greater record schema resets the cursor), stages every new refusal event from its observed_at_ms with the account its provider table's refusal default names, and folds into an OpenCode error-part row when one saw the same event first.,
-# ]
-def ingest_proxy_log(db, path, since, until):
-    if not path.exists():
-        return {"status": "The proxy request log is unavailable"}
-    key = "refusals-proxy:" + str(path)
-    stat = path.stat()
-    old = state_get(db, key, {})
-    cursor = old.get("offset", 0)
-    if old.get("inode") != stat.st_ino or cursor > stat.st_size or since < old.get("since", since):
-        cursor = 0
-    diagnostics = Counter()
-    rotated = path.with_suffix(".jsonl.1")
-    if rotated.exists():
-        rstat = rotated.stat()
-        # A rotation renames the file we already read as current: only an inode we have never
-        # seen is unread content. The single rotated slot keeps ~40 MB in all.
-        if rstat.st_ino not in (old.get("rot_inode"), old.get("inode")):
-            _consume_proxy_log(db, rotated, 0, rstat.st_size, since, diagnostics, "rotated_lines")
-        old["rot_inode"] = rstat.st_ino
-    cursor = _consume_proxy_log(db, path, cursor, stat.st_size, since, diagnostics)
-    state = {"offset": cursor, "inode": stat.st_ino, "rot_inode": old.get("rot_inode"),
-             "since": min(since, old.get("since", since)), "schema": diagnostics.get("max_schema", old.get("schema", PROXY_LOG_SCHEMA))}
-    if diagnostics["max_schema"] > old.get("schema", PROXY_LOG_SCHEMA):
-        state["offset"] = 0     # a greater record schema appeared: re-read from the top; upserts dedupe
-    state_put(db, key, state)
-    return dict(diagnostics)
-
-
-def _consume_proxy_log(db, path, cursor, size, since, diagnostics, counter="lines"):
-    """Read complete request-log lines from ``cursor``, write their refusal events, return the new cursor."""
-    with path.open("rb") as stream:
-        stream.seek(cursor)
-        while stream.tell() < size:
-            begin = stream.tell()
-            line = stream.readline(size - begin)
-            if not line.endswith(b"\n"):
-                stream.seek(begin)
-                break
-            diagnostics[counter] += 1
+    if isinstance(value, (int, float)):
+        num = float(value)
+        return num / 1000.0 if abs(num) > 1e11 else num
+    if isinstance(value, str) and value.strip():
+        text = value.strip()
+        try:
+            return datetime.fromisoformat(text.replace("Z", "+00:00")).timestamp()
+        except ValueError:
             try:
-                row = json.loads(line)
-                if not isinstance(row, dict):
-                    raise ValueError
+                num = float(text)
+                return num / 1000.0 if abs(num) > 1e11 else num
             except ValueError:
-                diagnostics["malformed_lines"] += 1
+                return None
+    return None
+
+
+def _unwrap_room_page(resp: Any, op: str) -> tuple[list[dict[str, Any]], bool]:
+    if not isinstance(resp, dict):
+        raise RuntimeError(f"{op}: unexpected reply {resp!r}")
+    if resp.get("ok"):
+        items = list(resp.get("items") or resp.get("data") or [])
+        has_more = resp.get("has_more") if "has_more" in resp else resp.get("more")
+        return items, bool(has_more)
+    err = resp.get("error") or {}
+    if isinstance(err, dict) and err.get("code") in ("not_found", "unknown_coverage"):
+        return [], False
+    if isinstance(err, dict):
+        raise RuntimeError(f"{op}: {err.get('code')}: {err.get('message')}")
+    raise RuntimeError(f"{op}: {err or resp}")
+
+
+def _ingest_room_refusals(db, room, *, limit: int = 200) -> dict[str, Any]:
+    if room is None or not hasattr(room, "refusals"):
+        return {"status": "Room.refusals unavailable (pending Unit 2 2f4)", "events": 0, "pages": 0}
+    cursor_id = int(state_get(db, REFUSALS_CURSOR_KEY, 0) or 0)
+    max_id = cursor_id
+    counts = Counter()
+    while True:
+        items, more = _unwrap_room_page(room.refusals(since_id=max_id, limit=limit), "Room.refusals")
+        counts["pages"] += 1
+        page_max = max_id
+        for row in items:
+            eid = int(row["id"])
+            if eid <= max_id:
                 continue
-            schema = row.get("schema", PROXY_LOG_SCHEMA)
-            diagnostics["max_schema"] = max(diagnostics.get("max_schema", 0), schema)
-            coarse = _proxy_refusal(row)
-            if coarse is False:
+            at = _parse_epoch(row.get("at"))
+            if at is None:
                 continue
-            at = _log_timestamp(row)
-            if at is None or at < since:
+            provider = row.get("provider") or row.get("pool") or row.get("engine")
+            code = row.get("code")
+            act = row.get("act")
+            detail = str(row.get("detail") or code or "")[:300]
+            upsert_refusal(
+                db,
+                {
+                    "id": f"room:{eid}",
+                    "timestamp": at,
+                    "provider": provider,
+                    "account": row.get("login"),
+                    "route": None,
+                    "http_status": None,
+                    "provider_code": code,
+                    "kind": code or act or "refusal",
+                    "session_id": row.get("session"),
+                    "model": row.get("model"),
+                    "retried": None,
+                    "retry_attempts": None,
+                    "retry_wait_s": None,
+                    "seat_failed": None,
+                    "source": "room_refusals",
+                    "reason": act,
+                    "detail": detail,
+                },
+            )
+            counts["events"] += 1
+            if eid > page_max:
+                page_max = eid
+        max_id = page_max
+        if not more or not items:
+            break
+    if max_id > cursor_id:
+        state_put(db, REFUSALS_CURSOR_KEY, max_id)
+    return {"events": counts["events"], "pages": counts["pages"], "since_id": max_id}
+
+
+def _ingest_proxy_exchanges_refusals(db, room, sessions: Iterable[str]) -> dict[str, Any]:
+    if room is None or not hasattr(room, "proxy_exchanges"):
+        return {"status": "Room.proxy_exchanges unavailable (pending Unit 3/2 F3)", "events": 0}
+    counts = Counter()
+    for sid in sessions:
+        items, _more = _unwrap_room_page(room.proxy_exchanges(sid), f"Room.proxy_exchanges({sid})")
+        for row in items:
+            eid = row.get("exchange_id")
+            if not eid:
+                continue
+            status = row.get("http_status")
+            state = row.get("state")
+            is_http_refusal = isinstance(status, int) and not isinstance(status, bool) and status in UPSTREAM_REFUSAL_STATUSES
+            if not is_http_refusal and state != "failed":
+                continue
+            at = _parse_epoch(row.get("ended_at"))
+            if at is None:
+                at = _parse_epoch(row.get("forwarded_at"))
+            if at is None:
                 continue
             route = row.get("route")
             provider = ROUTE_PROVIDER.get(route, route)
-            history = row.get("retries") or []
-            first_status = next((h.get("status") for h in history if isinstance(h.get("status"), int)), None)
-            http_status = first_status or row.get("status")
-            kind = classify_refusal(provider, http_status, row.get("refusal_code"), None,
-                                    None if coarse == "status" else coarse)
-            fields = {"timestamp": at, "provider": provider,
-                      "account": provider_table.single_account_map(include_refusal_defaults=True).get(provider),
-                      "route": route or None, "http_status": http_status, "provider_code": row.get("refusal_code"),
-                      "kind": kind, "session_id": row.get("session") or None, "model": row.get("model"),
-                      "retried": int(bool(history)), "retry_attempts": len(history) or None,
-                      "retry_wait_s": round(sum(h.get("wait_s") or 0 for h in history), 1) or None,
-                      "source": "proxy", "reason": None if coarse == "status" else coarse,
-                      "detail": (f"{route or 'unknown route'} "
-                                 + (f"body kind {coarse}" if coarse != "status" else f"final status {http_status}")
-                                 + (", client hung up" if row.get("client_gone") else ""))[:300]}
-            if row.get("exchange_id"):
-                fields["id"] = "proxy:" + str(row["exchange_id"])
+            err_type = row.get("error_type")
+            if is_http_refusal and status in (401, 402, 403, 429):
+                kind = classify_refusal(provider, status, err_type, "")
+            elif is_http_refusal:
+                kind = f"http_{status}"
             else:
-                fields["id"] = "proxy:" + hashlib.sha256(line).hexdigest()
-            previous = (_match_row(db, fields["session_id"], provider, at, "opencode%")
-                        if fields["session_id"] else None)
-            if previous is not None:
-                # OpenCode stored this event first (its error part carries the code): fold in, keep its row.
-                _fold_into(db, previous["id"], {"retried": fields["retried"], "retry_attempts": fields["retry_attempts"],
-                                                "retry_wait_s": fields["retry_wait_s"], "route": fields["route"],
-                                                "provider_code": fields["provider_code"], "reason": coarse}, "proxy")
-                diagnostics["folded_into_opencode"] += 1
-                continue
-            upsert_refusal(db, fields)
-            diagnostics["events"] += 1
-        return stream.tell()
-
-
-# @beacon[
-#   id=usage-db-refusals@ingest_error_parts,
-#   slice_labels=opc-basic,opc-usage-store,
-#   kind=ast,
-#   comment=Scans OpenCode's stored error parts over the creation-time window with the shared overlap cursor (resetting coverage when refusal rules change), keeps only provider refusals (429/401/402/403 or a known typed refusal code or marker; transport, aborts and plain 5xx are not refusals), reads the provider's own code from the stored body, and folds idempotently into the proxy's row when it saw the same event first.,
-# ]
-def ingest_error_parts(db, source_path, since, until):
-    from usage_db_sources import open_source
-    if not Path(source_path).exists():
-        return {"status": "The OpenCode source database is unavailable"}
-    key = "refusals-errors:" + str(source_path)
-    rules = provider_table.refusal_rules_fingerprint()
-    raw_previous = state_get(db, key, {})
-    previous = raw_previous if raw_previous.get("rules") == rules else {}
-    low = max(since, previous.get("until", since) - 300) if previous.get("since", since + 1) <= since else since
-    diagnostics = Counter()
-    source = open_source(source_path)
-    try:
-        rows = source.execute("""SELECT id, session_id, time_created,
-            json_extract(data,'$.model.providerID') AS provider, json_extract(data,'$.model.id') AS model,
-            json_extract(data,'$.error.status') AS status, json_extract(data,'$.error.type') AS error_type,
-            json_extract(data,'$.error.message') AS message,
-            substr(coalesce(json_extract(data,'$.error.response.body'),''),1,4000) AS body
-            FROM session_message WHERE type='assistant' AND json_extract(data,'$.finish')='error'
-            AND time_created>=? AND time_created<?""", (int(low * 1000), int(until * 1000))).fetchall()
-    finally:
-        source.close()
-    for row in rows:
-        status = row["status"]
-        provider = row["provider"]
-        if (status is not None and not isinstance(status, int)) or not is_refusal_error(
-                row["error_type"], status, row["body"], provider=provider):
-            continue
-        at = row["time_created"] / 1000
-        if at < since:
-            continue
-        code = provider_code_of(row["body"], provider=provider)
-        kind = classify_refusal(provider, status, code, row["body"])
-        fields = {"id": "opencode:" + row["id"], "timestamp": at, "provider": provider,
-                  "account": provider_table.single_account_map(include_refusal_defaults=True).get(provider),
-                  "route": PROVIDER_ROUTE.get(provider),
-                  "http_status": status, "provider_code": code, "kind": kind,
-                  "session_id": row["session_id"], "model": row["model"],
-                  "retried": None, "retry_attempts": None, "retry_wait_s": None, "source": "opencode",
-                  "reason": row["error_type"], "detail": (row["message"] or row["error_type"] or "")[:300]}
-        match = _match_row(db, fields["session_id"], provider, at, "proxy%") if fields["session_id"] else None
-        if match is not None:
-            # The proxy logged this event first (its retries are the evidence): fold in, keep its row.
-            if not match["detail"]:
-                detail = fields["detail"]
-            elif fields["detail"] and fields["detail"] not in match["detail"]:
-                detail = (match["detail"] + " · " + fields["detail"])[:300]
-            else:
-                detail = match["detail"]
-            _fold_into(db, match["id"], {"provider_code": code, "kind": kind, "http_status": status,
-                                         "model": fields["model"], "detail": detail},
-                       "opencode")
-            diagnostics["folded_into_proxy"] += 1
-            continue
-        upsert_refusal(db, fields)
-        diagnostics["events"] += 1
-    state_put(db, key, {"since": min(since, previous.get("since", since)),
-                        "until": max(until, previous.get("until", until)),
-                        "rules": rules})
-    return dict(diagnostics)
-
-
-# @beacon[
-#   id=usage-db-refusals@ingest_guard_journal,
-#   slice_labels=opc-basic,opc-usage-store,
-#   kind=ast,
-#   comment=Streams oc_backend.quota_guard's refusal journal from a byte cursor, one claude_guard row per refused launch (exit 6 quota, exit 7 seat cap) with the captured account label and the guard's reason; the journal keeps no session because no seat was started.,
-# ]
-def ingest_guard_journal(db, path, since, until):
-    if not path.exists():
-        return {"status": "The Claude quota guard has refused no launch since the journal began"}
-    key = "refusals-guard:" + str(path)
-    stat = path.stat()
-    old = state_get(db, key, {})
-    cursor = old.get("offset", 0)
-    if old.get("inode") != stat.st_ino or cursor > stat.st_size or since < old.get("since", since):
-        cursor = 0
-    diagnostics = Counter()
-    with path.open("rb") as stream:
-        stream.seek(cursor)
-        while stream.tell() < stat.st_size:
-            begin = stream.tell()
-            line = stream.readline(stat.st_size - begin)
-            if not line.endswith(b"\n"):
-                stream.seek(begin)
-                break
-            try:
-                row = json.loads(line)
-                at = row["ts"]
-                if not isinstance(at, (int, float)):
-                    raise ValueError
-            except (ValueError, KeyError, TypeError):
-                diagnostics["malformed_lines"] += 1
-                continue
-            if at < since:
-                continue
-            upsert_refusal(db, {"id": "guard:" + hashlib.sha256(line).hexdigest(), "timestamp": at,
-                                "provider": "anthropic", "account": row.get("account"), "route": None,
-                                "http_status": None, "provider_code": None, "kind": "claude_guard",
-                                "session_id": None, "model": None, "retried": None, "retry_attempts": None,
-                                "retry_wait_s": None, "seat_failed": None, "source": "claude_guard",
-                                "reason": row.get("reason"),
-                                "detail": (str(row.get("detail") or "")[:300])})
-            diagnostics["events"] += 1
-        cursor = stream.tell()
-    state_put(db, key, {"offset": cursor, "inode": stat.st_ino, "since": min(since, old.get("since", since))})
-    return dict(diagnostics)
-
-
-# @beacon[
-#   id=usage-db-refusals@refresh_seat_failed,
-#   slice_labels=opc-basic,
-#   kind=ast,
-#   comment=Re-derives seat_failed for every session-bearing refusal from the retained calls: 1 when the session made no further call, 0 when it did, NULL when the session is unknown; runs on every build so a later call that arrived after the refusal was loaded is seen.,
-# ]
-def refresh_seat_failed(db):
-    """Whether the seat then failed: derived, never logged — the session's own calls are the
-    evidence. A call within 5 s of the refusal is the refused call itself, not a later one."""
-    db.execute("""UPDATE refusals SET seat_failed = CASE
-        WHEN NOT EXISTS (SELECT 1 FROM calls c WHERE c.session_id = refusals.session_id) THEN NULL
-        WHEN EXISTS (SELECT 1 FROM calls c WHERE c.session_id = refusals.session_id
-                     AND c.timestamp > refusals.timestamp + 5) THEN 0
-        ELSE 1 END
-        WHERE session_id IS NOT NULL""")
+                kind = err_type or "failed"
+            account = row.get("wire_account_id") if isinstance(row.get("wire_account_id"), str) and row.get("wire_account_id") else None
+            model = row.get("response_model") or row.get("requested_model")
+            reason = err_type or row.get("stream_outcome") or (f"http_{status}" if is_http_refusal else state)
+            detail_parts = [str(route or "unknown route")]
+            if state:
+                detail_parts.append(str(state))
+            if is_http_refusal:
+                detail_parts.append(f"status={status}")
+            if err_type:
+                detail_parts.append(str(err_type))
+            upsert_refusal(
+                db,
+                {
+                    "id": f"proxy:{eid}",
+                    "timestamp": at,
+                    "provider": provider,
+                    "account": account,
+                    "route": route or None,
+                    "http_status": status if isinstance(status, int) and not isinstance(status, bool) else None,
+                    "provider_code": err_type,
+                    "kind": kind,
+                    "session_id": row.get("session_id") or sid,
+                    "model": model,
+                    "retried": None,
+                    "retry_attempts": None,
+                    "retry_wait_s": None,
+                    "seat_failed": None,
+                    "source": "proxy_exchanges",
+                    "reason": reason,
+                    "detail": " ".join(detail_parts)[:300],
+                },
+            )
+            counts["events"] += 1
+    return {"events": counts["events"]}
 
 
 # @beacon[
 #   id=usage-db-refusals@ingest_refusals,
 #   slice_labels=opc-basic,opc-usage-store,
 #   kind=ast,
-#   comment=The build's refusal pass: the proxy request log, the guard journal and OpenCode's error parts, one event row per refusal with cursors per source, then the seat-failed refresh; each source's status is reported on the receipt.,
+#   comment=Ingests local start/admission/dispatch refusals via keyset-paged Room.refusals(since_id=...) and upstream proxied HTTP/stream refusals via R11 Room.proxy_exchanges(session) for unsettled sessions, advancing since_id and refusals:until only in the committing transaction with zero log scans, match windows, or default accounts.,
 # ]
-def ingest_refusals(db, proxy_log, guard_journal, source_path, since, until):
-    receipt = {"proxy": ingest_proxy_log(db, Path(proxy_log), since, until),
-               "guard": ingest_guard_journal(db, Path(guard_journal), since, until),
-               "opencode_errors": ingest_error_parts(db, source_path, since, until)}
-    refresh_seat_failed(db)
-    receipt["total"] = db.execute("SELECT count(*) FROM refusals WHERE timestamp>=? AND timestamp<?",
-                                  (since, until)).fetchone()[0]
-    return receipt
+def ingest_refusals(
+    db,
+    room,
+    sessions: Iterable[str] = (),
+    *,
+    until: float | None = None,
+    limit: int = 200,
+) -> dict[str, Any]:
+    """Ingest structured Room.refusals and R11 proxy_exchanges refusal rows into the ledger."""
+    room_receipt = _ingest_room_refusals(db, room, limit=limit)
+    proxy_receipt = _ingest_proxy_exchanges_refusals(db, room, sessions)
+    if until is not None:
+        prev = state_get(db, REFUSALS_UNTIL_KEY, 0.0)
+        prev_val = float(prev) if isinstance(prev, (int, float)) else 0.0
+        state_put(db, REFUSALS_UNTIL_KEY, max(float(until), prev_val))
+    total = int(room_receipt.get("events", 0)) + int(proxy_receipt.get("events", 0))
+    return {"room": room_receipt, "proxy": proxy_receipt, "events": total}
