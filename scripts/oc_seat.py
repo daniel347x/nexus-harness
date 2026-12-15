@@ -1011,6 +1011,57 @@ def _start_engine_session(
     return new_id
 
 
+def _attest_app_dan_door(
+    env: Mapping[str, Any] | None,
+    *,
+    required_act: str,
+    door: str | None,
+) -> str:
+    """Attest an `app:*` unit listing `required_act` in config/field_ownership.toml under Dan door 1 or 2."""
+    from engine.app.pairings import is_dan_door
+
+    try:
+        unit_kind, bare_unit = identity.attested_unit(environ=env)
+        actors = identity.load_non_session_actors()
+    except IdentityRefused as err:
+        raise oc_backend.SeatError(f"❌ {err.code}: {err.message}", oc_backend.EXIT_ERROR, code=err.code) from None
+    if unit_kind != "app":
+        raise oc_backend.SeatError(
+            f"❌ no_authority: only an attested app unit may perform {required_act!r}, got {unit_kind}:{bare_unit}",
+            oc_backend.EXIT_ERROR,
+            code="no_authority",
+        )
+    actor_row = actors.get(f"{bare_unit}.service")
+    if actor_row is None or required_act not in actor_row["acts"]:
+        raise oc_backend.SeatError(
+            f"❌ act_not_listed: app:{bare_unit} does not list {required_act!r}",
+            oc_backend.EXIT_ERROR,
+            code="act_not_listed",
+        )
+    if not is_dan_door(door):
+        raise oc_backend.SeatError(
+            f"❌ dan_door_required: app:{bare_unit} {required_act!r} requires Dan door 1 or 2, got {door!r}",
+            oc_backend.EXIT_ERROR,
+            code="dan_door_required",
+        )
+    return f"app:{bare_unit}"
+
+
+def _stop_session_engine(engine: str, sid: str, generation: int | None, *, host: Any = None) -> None:
+    """Stop one session's live engine after `close_requested_at` is durable."""
+    if engine == "opencode":
+        try:
+            oc_client.oc_interrupt(sid)
+        except Exception:  # noqa: BLE001 — close_requested_at is already durable
+            pass
+    elif engine == "claude":
+        conn = host if host is not None else oc_backend.connect(require_seats=False, wait=True)
+        conn.call("close_session", session_id=sid, generation=generation)
+    elif engine == "antigravity":
+        conn = host if host is not None else oc_backend.connect(require_seats=False, wait=True)
+        conn.call("antigravity", operation="close", session_id=sid, generation=generation)
+
+
 def dispatch_two_tx(
     *,
     store: Store,
@@ -1039,6 +1090,9 @@ def dispatch_two_tx(
     no_wait: bool = False,
     env: Mapping[str, Any] | None = None,
     attested_job_start: bool = False,
+    attested_app_start: bool = False,
+    app_act: str | None = None,
+    door: str | None = None,
     catalog: Mapping[str, Any] | None = None,
     host: Any = None,
     fork_base: str | None = None,
@@ -1060,6 +1114,18 @@ def dispatch_two_tx(
             oc_backend.EXIT_ERROR,
             code="invalid_argument",
         )
+    if attested_job_start and attested_app_start:
+        raise oc_backend.SeatError(
+            "❌ invalid_argument: attested_job_start and attested_app_start are mutually exclusive",
+            oc_backend.EXIT_ERROR,
+            code="invalid_argument",
+        )
+    if attested_app_start and (parent is not None or standing_role is not None):
+        raise oc_backend.SeatError(
+            "❌ invalid_argument: attested_app_start requires parent=None and standing_role=None",
+            oc_backend.EXIT_ERROR,
+            code="invalid_argument",
+        )
 
     # Pre-Tx-1 key deduplication: an existing M1 key starts nothing and returns that M1.
     existing = room.message_by_key(m1_key)
@@ -1073,9 +1139,10 @@ def dispatch_two_tx(
             "deduped": True,
         }
 
-    # Resolve caller identity (I-3 session caller or listed-job act-5 start).
+    # Resolve caller identity (I-3 session caller, listed-job act-5 start, or Dan-door App start).
     caller_id: str | None = None
     job_sender: str | None = None
+    app_sender: str | None = None
     if attested_job_start:
         if parent is not None:
             raise oc_backend.SeatError(
@@ -1096,14 +1163,22 @@ def dispatch_two_tx(
                 code="act_not_listed",
             )
         job_sender = f"job:{bare_unit}"
+    elif attested_app_start:
+        app_sender = _attest_app_dan_door(env, required_act=app_act or "mail", door=door)
     else:
         try:
             caller_id = identity.session_identity(env)
         except IdentityRefused as err:
             raise oc_backend.SeatError(f"❌ {err.code}: {err.message}", oc_backend.EXIT_ERROR, code=err.code) from None
 
-    eff_parent = None if attested_job_start else (parent if parent is not None else caller_id)
-    if not attested_job_start and parent is not None and caller_id is not None and parent != caller_id:
+    eff_parent = None if (attested_job_start or attested_app_start) else (parent if parent is not None else caller_id)
+    if (
+        not attested_job_start
+        and not attested_app_start
+        and parent is not None
+        and caller_id is not None
+        and parent != caller_id
+    ):
         raise oc_backend.SeatError(
             f"❌ parent_not_caller: --parent-seat {parent!r} does not equal caller {caller_id!r}",
             oc_backend.EXIT_ERROR,
@@ -1207,7 +1282,7 @@ def dispatch_two_tx(
 
     # Tx 2: insert M1 (or seat case 2 with M1 for standing_role) + dispatcher I-10 ring + registered X8 hooks.
     ring_id: int | None = None
-    sender_actor = job_sender if attested_job_start else caller_id
+    sender_actor = job_sender if attested_job_start else (app_sender if attested_app_start else caller_id)
     eff_body = body(sid) if callable(body) else body
     x8_results: dict[str, Any] = {}
     try:
@@ -1236,7 +1311,23 @@ def dispatch_two_tx(
                 )
                 m1_id = int(seat_res["seat_input"])
             else:
-                if attested_job_start:
+                if attested_app_start:
+                    msg_row, _created = state_messages.send_message(
+                        tx,
+                        kind="steer",
+                        body=eff_body,
+                        key=m1_key,
+                        to=sid,
+                        delivery=delivery,
+                        record=socket,
+                        door=door,
+                        author_kind="app_notice",
+                        act="mail",
+                        env=env,
+                        attested_actor=True,
+                        now=now,
+                    )
+                elif attested_job_start:
                     msg_row, _created = state_messages.send_message(
                         tx,
                         kind="steer",
@@ -1264,7 +1355,7 @@ def dispatch_two_tx(
                         now=now,
                     )
                 m1_id = int(msg_row["id"])
-                if caller_id is not None and not attested_job_start:
+                if caller_id is not None and not attested_job_start and not attested_app_start:
                     eff_ring_to = ring_to if ring_to is not None else caller_id
                     eff_ring_key = ring_key if ring_key is not None else f"ring:{eff_ring_to}:{m1_id}"
                     ring_row, _rc = state_messages.send_message(
@@ -1297,9 +1388,22 @@ def dispatch_two_tx(
                             x8_results[piece] = hook_res
     except StateRefused as exc:
         close_note = ""
+        close_gen: int | None = None
         try:
             with store.write(close_write_modules()) as close_tx:
-                if attested_job_start:
+                if attested_app_start:
+                    state_sessions.request_close(
+                        close_tx,
+                        session=sid,
+                        env=env,
+                        attested_actor=True,
+                        door=door,
+                        now=now,
+                    )
+                    closed_ans = room.session(sid, tx=close_tx, live=False)
+                    if isinstance(closed_ans, dict) and closed_ans.get("ok") is True:
+                        close_gen = (closed_ans.get("data") or {}).get("generation")
+                elif attested_job_start:
                     state_sessions.request_close(
                         close_tx,
                         session=sid,
@@ -1315,9 +1419,14 @@ def dispatch_two_tx(
                         env=env,
                         now=now,
                     )
-        except StateRefused as close_exc:
-            if close_exc.code != "already_closed":
-                close_note = f" (close of {sid} refused: {close_exc.code}: {close_exc.message})"
+            if attested_app_start:
+                _stop_session_engine(engine, sid, close_gen, host=host)
+        except (StateRefused, oc_backend.SeatError) as close_exc:
+            if getattr(close_exc, "code", None) != "already_closed":
+                msg_txt = getattr(close_exc, "message", str(close_exc))
+                close_note = f" (close of {sid} refused: {getattr(close_exc, 'code', 'error')}: {msg_txt})"
+        except Exception as stop_exc:  # noqa: BLE001 — preserve original Tx 2 refusal
+            close_note = f" (engine stop of {sid} failed: {stop_exc})"
         raise oc_backend.SeatError(
             f"❌ {exc.code}: {exc.message}{close_note}",
             oc_backend.EXIT_ERROR,
@@ -1334,6 +1443,237 @@ def dispatch_two_tx(
     }
     if x8_results:
         result["x8"] = x8_results
+    if not no_wait:
+        result["delivery"] = await_first_input_delivery(room, m1_id, sid)
+    return result
+
+
+# @beacon[
+#   id=oc-seat@launch_manager_session,
+#   slice_labels=opc-seat-lifecycle,opc-pane,
+#   kind=ast,
+#   comment=ONE admitted Manager seating API across claude, opencode, and antigravity: dedupes M1 key, attests app:oc-manager-app act 'new_manager' under Dan door 1/2 (or CLI bootstrap sender='engine'), checks Room.seat('role:primary') before any engine launch (refusing primary_already_seated on live holder), validates model/effort, starts role='manager' via _start_engine_session, seats via Core I-6 case 4 sessions.seat with clean rollback close on refusal, and optionally awaits M1 delivery.,
+# ]
+def launch_manager_session(
+    *,
+    store: Store,
+    room: Room,
+    engine: str,
+    body: str | Callable[[str], str],
+    m1_key: str,
+    model: str | None = None,
+    requested_model: str | None = None,
+    variant: str | None = None,
+    cwd: str | None = None,
+    system_prompt: str | None = None,
+    socket: str | None = None,
+    title: str | None = None,
+    agent: str | None = None,
+    number: int | None = None,
+    delivery: str = "steer",
+    no_wait: bool = False,
+    attested_app_start: bool = False,
+    door: str | None = None,
+    env: Mapping[str, Any] | None = None,
+    catalog: Mapping[str, Any] | None = None,
+    host: Any = None,
+    now: float | None = None,
+) -> dict[str, Any]:
+    """Start and seat `role:primary` across Claude, OpenCode, or Antigravity via Core I-6 case 4."""
+    from engine.state import close_write_modules, seat_write_modules
+
+    if delivery not in ("steer", "queue"):
+        raise oc_backend.SeatError(
+            f"❌ invalid_argument: delivery must be 'steer' or 'queue', got {delivery!r}",
+            oc_backend.EXIT_ERROR,
+            code="invalid_argument",
+        )
+    if engine not in ("claude", "opencode", "antigravity"):
+        raise oc_backend.SeatError(
+            f"❌ invalid_argument: engine must be 'claude', 'opencode', or 'antigravity', got {engine!r}",
+            oc_backend.EXIT_ERROR,
+            code="invalid_argument",
+        )
+
+    # Pre-Tx-1 M1 key deduplication.
+    existing = room.message_by_key(m1_key)
+    if isinstance(existing, dict) and existing.get("ok") is True and isinstance(existing.get("data"), dict):
+        row_data = existing["data"]
+        return {
+            "session": row_data["to"],
+            "seat": "role:primary",
+            "message_id": row_data["id"],
+            "key": m1_key,
+            "deduped": True,
+        }
+
+    # Attestation: Dan door 1/2 App press or CLI cold bootstrap.
+    if attested_app_start:
+        sender_actor = _attest_app_dan_door(env, required_act="new_manager", door=door)
+        first_input_door: str | None = door
+        first_input_author_kind: str | None = "app_notice"
+    else:
+        sender_actor = "engine"
+        first_input_door = None
+        first_input_author_kind = None
+
+    # Pre-start Room.seat("role:primary") check BEFORE any engine launch.
+    seat_ans = room.seat("role:primary")
+    if not isinstance(seat_ans, dict) or seat_ans.get("ok") is not True:
+        err = (seat_ans or {}).get("error") if isinstance(seat_ans, dict) else {}
+        code = (err or {}).get("code") or "unknown_coverage"
+        msg = (err or {}).get("message") or "failed to read role:primary seat"
+        raise oc_backend.SeatError(f"❌ {code}: {msg}", oc_backend.EXIT_ERROR, code=code)
+    seat_data = seat_ans.get("data") or {}
+    expect_holder: str | None = None
+    expect_holder_generation: int | None = None
+    if seat_data.get("status") == "held":
+        holder_id = seat_data["holder"]
+        holder_data = _require_room_session(room, holder_id, live=True)
+        can_replace = (
+            holder_data.get("close_requested_at") is not None
+            or (
+                holder_data.get("engine") in ("claude", "antigravity")
+                and holder_data.get("process") == "gone"
+            )
+        )
+        if not can_replace:
+            raise oc_backend.SeatError(
+                f"❌ primary_already_seated: role:primary is held by live session {holder_id!r}",
+                oc_backend.EXIT_ERROR,
+                code="primary_already_seated",
+            )
+        expect_holder = holder_id
+        expect_holder_generation = holder_data.get("generation")
+
+    # Pre-effect model/effort/tx2 validation before spawning any process.
+    if variant is not None and (not isinstance(variant, str) or variant not in VARIANTS):
+        raise oc_backend.SeatError(
+            f"❌ invalid_argument: variant must be one of {VARIANTS}, got {variant!r}",
+            oc_backend.EXIT_ERROR,
+            code="invalid_argument",
+        )
+    if engine in ("claude", "antigravity"):
+        raw_model = model if model is not None else requested_model
+        eff_model = oc_backend.canonical_model_id(engine, raw_model) if raw_model is not None else None
+        eff_requested_model = eff_model
+        eff_cwd = cwd
+        eff_system_prompt = system_prompt
+    else:
+        eff_model = None
+        eff_requested_model = requested_model if requested_model is not None else model
+        eff_cwd = None
+        eff_system_prompt = None
+
+    try:
+        tx2_modules = seat_write_modules()
+    except StateRefused as exc:
+        raise oc_backend.SeatError(f"❌ {exc.code}: {exc.message}", oc_backend.EXIT_ERROR, code=exc.code) from None
+
+    # Tx 1: start role="manager" on the target engine.
+    sid = _start_engine_session(
+        store=store,
+        engine=engine,
+        role="manager",
+        program=None,
+        socket=socket,
+        parent=None,
+        model=eff_model,
+        requested_model=eff_requested_model,
+        requested_ladder=None,
+        requested_rung=None,
+        variant=variant,
+        title=title,
+        agent=agent,
+        row=None,
+        target=None,
+        seat="role:primary",
+        excluded_families=None,
+        auto_resume_on_mail=1 if engine in ("claude", "antigravity") else 0,
+        close_on_done=0,
+        caller_id=None,
+        env=env,
+        attested_job_start=False,
+        catalog=catalog,
+        host=host,
+        cwd=eff_cwd,
+        system_prompt=eff_system_prompt,
+    )
+
+    # Tx 2: Core I-6 case 4 seating with M1 first_input.
+    eff_body = body(sid) if callable(body) else body
+    try:
+        with store.write(tx2_modules) as tx:
+            seat_res = state_sessions.seat(
+                tx,
+                seat="role:primary",
+                session=sid,
+                expect_holder=expect_holder,
+                expect_holder_generation=expect_holder_generation,
+                first_input={
+                    "key": m1_key,
+                    "kind": "steer",
+                    "sender": sender_actor,
+                    "body": eff_body,
+                    "delivery": delivery,
+                    "record": socket,
+                    "door": first_input_door,
+                    "author_kind": first_input_author_kind,
+                },
+                caller=None,
+                env={},
+                number=number,
+                catalog=catalog,
+                now=now,
+            )
+    except StateRefused as exc:
+        close_note = ""
+        try:
+            if attested_app_start:
+                close_session(
+                    sid,
+                    store=store,
+                    room=room,
+                    host=host,
+                    env=env,
+                    attested_actor=True,
+                    door=door,
+                )
+            else:
+                close_gen: int | None = None
+                with store.write(close_write_modules()) as close_tx:
+                    state_sessions.close_failed_start(
+                        close_tx,
+                        session=sid,
+                        before_process_ran=False,
+                        now=now,
+                    )
+                    closed_ans = room.session(sid, tx=close_tx, live=False)
+                    if isinstance(closed_ans, dict) and closed_ans.get("ok") is True:
+                        close_gen = (closed_ans.get("data") or {}).get("generation")
+                _stop_session_engine(engine, sid, close_gen, host=host)
+        except (StateRefused, oc_backend.SeatError) as close_exc:
+            if getattr(close_exc, "code", None) != "already_closed":
+                msg_txt = getattr(close_exc, "message", str(close_exc))
+                close_note = f" (close of {sid} refused: {getattr(close_exc, 'code', 'error')}: {msg_txt})"
+        except Exception as stop_exc:  # noqa: BLE001 — preserve original Tx 2 refusal
+            close_note = f" (engine stop of {sid} failed: {stop_exc})"
+        raise oc_backend.SeatError(
+            f"❌ {exc.code}: {exc.message}{close_note}",
+            oc_backend.EXIT_ERROR,
+            code=exc.code,
+        ) from None
+
+    m1_id = int(seat_res["seat_input"])
+    result: dict[str, Any] = {
+        "session": sid,
+        "seat": "role:primary",
+        "seat_number": seat_res["seat_number"],
+        "message_id": m1_id,
+        "key": m1_key,
+        "engine": engine,
+        "deduped": False,
+    }
     if not no_wait:
         result["delivery"] = await_first_input_delivery(room, m1_id, sid)
     return result
@@ -2731,10 +3071,75 @@ def cmd_resume(
 
 
 # @beacon[
+#   id=oc-seat@close_session,
+#   slice_labels=opc-seat-lifecycle,opc-pane,
+#   kind=ast,
+#   comment=ONE close owner across all three engines: enforces Dan door 1 or 2 when an attested app:* unit closes (dan_door_required), delegates to Core I-8 sessions.request_close (with attested_actor and door) + wait_for_no_passing, and stops the recorded engine (oc_interrupt, host close_session, or host antigravity close).,
+# ]
+def close_session(
+    sid: str,
+    *,
+    store: Store | None = None,
+    room: Room | None = None,
+    host: Any = None,
+    env: Mapping[str, Any] | None = None,
+    attested_actor: bool = False,
+    door: str | None = None,
+) -> dict[str, Any]:
+    """Close session `sid` through Core I-8 (`request_close`, `wait_for_no_passing`, ONE engine stop)."""
+    from engine.app.pairings import is_dan_door
+
+    target_store, target_room, owned = _open_store_and_room(store=store, room=room)
+    try:
+        sess = _require_room_session(target_room, sid, live=False)
+        engine = sess["engine"]
+        try:
+            with target_store.write(close_write_modules()) as tx:
+                if attested_actor:
+                    try:
+                        unit_kind, bare_unit = identity.attested_unit(environ=env)
+                    except IdentityRefused as err:
+                        raise StateRefused(err.code, err.message) from None
+                    if unit_kind == "app" and not is_dan_door(door):
+                        raise oc_backend.SeatError(
+                            f"❌ dan_door_required: app:{bare_unit} close requires Dan door 1 or 2, got {door!r}",
+                            oc_backend.EXIT_ERROR,
+                            code="dan_door_required",
+                        )
+                close_res = state_sessions.request_close(
+                    tx,
+                    session=sid,
+                    attested_actor=attested_actor,
+                    door=door,
+                    env=env,
+                )
+                closed_ans = target_room.session(sid, tx=tx, live=False)
+        except StateRefused as exc:
+            raise oc_backend.SeatError(f"❌ {exc.code}: {exc.message}", oc_backend.EXIT_ERROR, code=exc.code) from None
+        if not isinstance(closed_ans, dict) or closed_ans.get("ok") is not True:
+            err = (closed_ans or {}).get("error") if isinstance(closed_ans, dict) else {}
+            code = (err or {}).get("code") or "no_session_row"
+            msg = (err or {}).get("message") or f"session {sid!r} has no row"
+            raise oc_backend.SeatError(f"❌ {code}: {msg}", oc_backend.EXIT_ERROR, code=code)
+        generation = closed_ans["data"]["generation"]
+        state_sessions.wait_for_no_passing(target_store, session=sid)
+        _stop_session_engine(engine, sid, generation, host=host)
+        return {
+            "session": sid,
+            "engine": engine,
+            "generation": generation,
+            "changed": close_res["changed"],
+            "close_requested_at": close_res["close_requested_at"],
+        }
+    finally:
+        _close_if_owned(target_store, owned)
+
+
+# @beacon[
 #   id=oc-seat@cmd_close,
 #   slice_labels=opc-seat-lifecycle,
 #   kind=ast,
-#   comment=Close a session via Core I-8 (sessions.request_close + wait_for_no_passing) and stop its engine using Room.session(S)['engine'] (oc_interrupt for opencode, host close_session for claude, host antigravity close for antigravity with session_id and closed generation); zero idle gate and zero prefix inference.,
+#   comment=CLI close verb delegating directly to close_session with optional attested_actor and door (serving session callers, job:oc-mem-claims, and app:oc-manager-app through ONE close owner).,
 # ]
 def cmd_close(
     a: argparse.Namespace,
@@ -2743,40 +3148,21 @@ def cmd_close(
     room: Room | None = None,
     host: Any = None,
     env: Mapping[str, Any] | None = None,
+    attested_actor: bool = False,
+    door: str | None = None,
 ) -> int:
-    """Close session S through I-8 (`request_close`, `wait_for_no_passing`, engine stop)."""
-    target_store, target_room, owned = _open_store_and_room(store=store, room=room)
-    try:
-        sess = _require_room_session(target_room, a.sid, live=False)
-        engine = sess["engine"]
-        try:
-            with target_store.write(close_write_modules()) as tx:
-                state_sessions.request_close(tx, session=a.sid, env=env)
-                closed_ans = target_room.session(a.sid, tx=tx, live=False)
-        except StateRefused as exc:
-            raise oc_backend.SeatError(f"❌ {exc.code}: {exc.message}", oc_backend.EXIT_ERROR, code=exc.code) from None
-        if not isinstance(closed_ans, dict) or closed_ans.get("ok") is not True:
-            err = (closed_ans or {}).get("error") if isinstance(closed_ans, dict) else {}
-            code = (err or {}).get("code") or "no_session_row"
-            msg = (err or {}).get("message") or f"session {a.sid!r} has no row"
-            raise oc_backend.SeatError(f"❌ {code}: {msg}", oc_backend.EXIT_ERROR, code=code)
-        generation = closed_ans["data"]["generation"]
-        state_sessions.wait_for_no_passing(target_store, session=a.sid)
-        if engine == "opencode":
-            try:
-                oc_client.oc_interrupt(a.sid)
-            except Exception:  # noqa: BLE001 — close_requested_at is already durable
-                pass
-        elif engine == "claude":
-            conn = host if host is not None else oc_backend.connect(require_seats=False, wait=True)
-            conn.call("close_session", session_id=a.sid, generation=generation)
-        elif engine == "antigravity":
-            conn = host if host is not None else oc_backend.connect(require_seats=False, wait=True)
-            conn.call("antigravity", operation="close", session_id=a.sid, generation=generation)
-        print(f"closed {a.sid} ({engine})")
-        return 0
-    finally:
-        _close_if_owned(target_store, owned)
+    """Close session S through I-8 (`close_session`)."""
+    res = close_session(
+        a.sid,
+        store=store,
+        room=room,
+        host=host,
+        env=env,
+        attested_actor=attested_actor,
+        door=door,
+    )
+    print(f"closed {a.sid} ({res['engine']})")
+    return 0
 
 
 # @beacon[

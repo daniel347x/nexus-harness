@@ -99,7 +99,7 @@ acts = ["own_failure", "scheduled_start", "close"]
 id = "job:oc-mem-claims"
 kind = "job"
 unit = "oc-mem-claims.service"
-acts = ["own_failure", "scheduled_start", "close"]
+acts = ["own_failure", "notice", "scheduled_start", "close"]
 
 # Optimizer declarations and ownership: F4 LOCK [ap:Q3ACVR], §3.14.5 and §3.14.9.
 [[non_session_actors]]
@@ -156,6 +156,12 @@ id = "job:oc-login-watch"
 kind = "job"
 unit = "oc-login-watch.service"
 acts = ["own_failure", "notice", "login_resume", "use_account"]
+
+[[non_session_actors]]
+id = "job:oc-mem-ingest"
+kind = "job"
+unit = "oc-mem-ingest.service"
+acts = ["own_failure"]
 
 [[units]]
 unit = "oc-optimizer.service"
