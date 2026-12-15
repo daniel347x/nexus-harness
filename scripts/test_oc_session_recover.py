@@ -73,7 +73,6 @@ def _seed_session(
     boot_id: str | None = "boot-now",
     close_requested_at: float | None = None,
     covered_seq: int = 0,
-    auto_resume_on_mail: int | None = None,
 ) -> None:
     with eng.write("state") as tx:
         tx.execute(
@@ -105,8 +104,6 @@ def _seed_session(
                 close_requested_at,
             ),
         )
-        if auto_resume_on_mail is not None:
-            tx.execute("UPDATE sessions SET auto_resume_on_mail = ? WHERE id = ?", (auto_resume_on_mail, sid))
 
 
 def _bind_attested_job_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, cfg_path: Path | None = None) -> None:
@@ -287,8 +284,16 @@ def test_never_resumes_manager_closed_or_sealed(tmp_path: Path, monkeypatch: pyt
             holds_seat=1,
             pid=9203,
             pid_start=32,
-            auto_resume_on_mail=oc_seat.auto_resume_default("manager", engine="claude"),
         )
+        # F5 supervision module owns auto_resume_on_mail (not yet merged on base; test-named double per [ap:VT71R3]).
+        with eng.write("supervision") as tx:
+            tx.execute(
+                "CREATE TABLE session_supervision(session_id TEXT PRIMARY KEY, auto_resume_on_mail INTEGER NOT NULL)"
+            )
+            tx.execute(
+                "INSERT INTO session_supervision(session_id, auto_resume_on_mail) VALUES ('cc-mgr', ?)",
+                (oc_seat.auto_resume_default("manager", engine="claude"),),
+            )
         with eng.write("state") as tx:
             for sid in ("cc-closed", "cc-sealed", "cc-mgr"):
                 tx.execute(
@@ -297,9 +302,12 @@ def test_never_resumes_manager_closed_or_sealed(tmp_path: Path, monkeypatch: pyt
                     (f"m-{sid}", sid),
                 )
 
-        # Simulate X20 checking sessions.auto_resume_on_mail == 1 in core.
+        # Simulate X20 checking F5 supervision auto_resume_on_mail == 1 in core.
         def x20_enforcing_client(method: str, params: dict[str, Any]) -> Any:
-            row = eng.read("SELECT auto_resume_on_mail FROM sessions WHERE id = ?", (params["execution_id"],))[0]
+            row = eng.read(
+                "SELECT auto_resume_on_mail FROM session_supervision WHERE session_id = ?",
+                (params["execution_id"],),
+            )[0]
             if row["auto_resume_on_mail"] != 1:
                 raise host_client.HostError("auto_resume_on_mail is not 1", code="auto_resume_not_enabled")
             return {"execution_id": params["execution_id"], "generation": params["expect_generation"] + 1}
@@ -449,10 +457,17 @@ def test_end_to_end_three_field_host_resume_with_f5_x20_double(
     mod_name = "_test_k2_e2e_f5"
     mod = types.ModuleType(mod_name)
 
+    with eng.write("supervision") as tx:
+        tx.execute(
+            "CREATE TABLE session_supervision(session_id TEXT PRIMARY KEY, auto_resume_on_mail INTEGER NOT NULL)"
+        )
+
     def _x20(tx: Any, *, session: str, expected_generation: int, attested_peer: str) -> None:
         x20_seen.append({"session": session, "expected_generation": expected_generation, "attested_peer": attested_peer})
-        row = tx.execute("SELECT auto_resume_on_mail FROM sessions WHERE id = ?", (session,)).fetchone()
-        if row["auto_resume_on_mail"] != 1:
+        row = tx.execute(
+            "SELECT auto_resume_on_mail FROM session_supervision WHERE session_id = ?", (session,)
+        ).fetchone()
+        if row is None or row["auto_resume_on_mail"] != 1:
             raise StateRefused("auto_resume_not_enabled", "auto_resume_on_mail != 1")
 
     mod.make_f1 = lambda ctx: {"X1": lambda tx, **kw: None}
@@ -462,7 +477,7 @@ def test_end_to_end_three_field_host_resume_with_f5_x20_double(
     cfg.write_text(
         "message_key_families = []\n\n"
         f'[[extension_fillers]]\npiece = "F1"\nfactory = "{mod_name}:make_f1"\ninterfaces = ["X1"]\nstore_modules = []\n\n'
-        f'[[extension_fillers]]\npiece = "F5"\nfactory = "{mod_name}:make_f5"\ninterfaces = ["X20"]\nstore_modules = []\n\n'
+        f'[[extension_fillers]]\npiece = "F5"\nfactory = "{mod_name}:make_f5"\ninterfaces = ["X20"]\nstore_modules = ["supervision"]\n\n'
         "[[non_session_actors]]\n"
         'id = "job:oc-session-recover"\n'
         'kind = "job"\n'
@@ -525,14 +540,20 @@ def test_end_to_end_three_field_host_resume_with_f5_x20_double(
                 exec_w = res_w["execution_id"]
                 with eng.write("state") as tx:
                     session_writers.confirm_model(tx, session=exec_w, generation=1, model="anthropic/claude-opus-4-6")
-                    tx.execute("UPDATE sessions SET auto_resume_on_mail = 1 WHERE id = ?", (exec_w,))
                     tx.execute(
                         "INSERT INTO messages(key, kind, sender, \"to\", body, wake, delivery, created_at, state, claims) "
                         "VALUES ('e2e-due-w', 'steer', 'job:oc-boom', ?, 'go', 'now', 'steer', 100.0, 'waiting', 0)",
                         (exec_w,),
                     )
+                with eng.write("supervision") as tx:
+                    tx.execute(
+                        "INSERT INTO session_supervision(session_id, auto_resume_on_mail) VALUES (?, ?)",
+                        (exec_w, oc_seat.auto_resume_default("worker", engine="claude")),
+                    )
+                sess_w1 = h.sessions.get(uid_w)
                 await h.stop_session(exec_w, 1, stop_grace_s=1.0, kill_grace_s=1.0)
-                await asyncio.wait_for(h.sessions[uid_w].drained_event.wait(), timeout=5.0)
+                if sess_w1 is not None:
+                    await asyncio.wait_for(sess_w1.drained_event.wait(), timeout=5.0)
 
                 # Run oc_session_recover.run_once in a worker thread so the asyncio Host server serves the real Unix socket!
                 buf = io.StringIO()
@@ -548,8 +569,10 @@ def test_end_to_end_three_field_host_resume_with_f5_x20_double(
                 assert eng.read("SELECT generation FROM sessions WHERE id = ?", (exec_w,))[0]["generation"] == 2
 
                 # Clean up g=2.
+                sess_w2 = h.sessions.get(uid_w)
                 await h.stop_session(exec_w, 2, stop_grace_s=1.0, kill_grace_s=1.0)
-                await asyncio.wait_for(h.sessions[uid_w].drained_event.wait(), timeout=5.0)
+                if sess_w2 is not None:
+                    await asyncio.wait_for(sess_w2.drained_event.wait(), timeout=5.0)
             finally:
                 server.close()
                 await server.wait_closed()

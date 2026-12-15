@@ -707,13 +707,12 @@ class NativeSession:
                                     phase="send",
                                     session=self.execution_id,
                                     generation=self.generation,
-                                    message_id=message_id,
-                                    native_id=native_id,
-                                    witness=witness,
                                     reply=getattr(self, "initialize_reply", None),
                                 )
                     except StateRefused as exc:
                         return (exc.code, exc.message)
+                    except Exception as exc:  # noqa: BLE001 — fail closed without wedging writer task
+                        return ("x4_error", str(exc))
             return None
 
         fut: asyncio.Future[dict[str, Any]] = asyncio.get_running_loop().create_future()

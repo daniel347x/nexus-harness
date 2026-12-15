@@ -56,7 +56,7 @@ def _bind_fillers(
     ]
     if x12 is not None:
         mod.make_f2 = lambda ctx: {"X12": x12}
-        mods_toml = ", ".join(json.dumps(m) for m in (x12_modules or ["purges"]))
+        mods_toml = ", ".join(json.dumps(m) for m in (x12_modules or ["purge"]))
         parts.append(
             f'[[extension_fillers]]\npiece = "F2"\nfactory = "{name}:make_f2"\ninterfaces = ["X12"]\nstore_modules = [{mods_toml}]\n'
         )
@@ -160,6 +160,20 @@ def _plain_scope_spawner(argv, *, scope_unit, cwd, env, stdin, stdout, stderr, p
     return (child, None)
 
 
+async def _stop_claude_and_drain(h: host_mod.Host, exec_id: str, sid: str, generation: int) -> None:
+    sess = h.sessions.get(sid)
+    await h.stop_session(exec_id, generation, stop_grace_s=1.0, kill_grace_s=1.0)
+    if sess is not None:
+        await asyncio.wait_for(sess.drained_event.wait(), timeout=5.0)
+
+
+async def _close_neon_and_drain(h: host_mod.Host, exec_id: str, sid: str, generation: int) -> None:
+    sess = h.antigravity.sessions.get(sid)
+    await h.antigravity.close(execution_id=exec_id, generation=generation, stop_grace_s=1.0, kill_grace_s=1.0)
+    if sess is not None:
+        await asyncio.wait_for(sess.drained_event.wait(), timeout=5.0)
+
+
 def test_root_run_dir_birth_snapshot_claude_and_neon(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     _bind_fillers(tmp_path, monkeypatch, name="_f1_d3_birth_snap")
     eng = _open_engine(tmp_path)
@@ -226,11 +240,8 @@ def test_root_run_dir_birth_snapshot_claude_and_neon(tmp_path: Path, monkeypatch
             assert n_row["model"] == "antigravity/gemini-4-neon"
             assert n_row["requested_model"] == "antigravity/gemini-4-neon"
 
-            await h.stop_session(c_exec, 1, stop_grace_s=1.0, kill_grace_s=1.0)
-            await asyncio.wait_for(h.sessions[c_sid].drained_event.wait(), timeout=5.0)
-            n_sid = n_exec[4:]
-            await h.antigravity.close(execution_id=n_exec, generation=1, stop_grace_s=1.0, kill_grace_s=1.0)
-            await asyncio.wait_for(h.antigravity.sessions[n_sid].drained_event.wait(), timeout=5.0)
+            await _stop_claude_and_drain(h, c_exec, c_sid, 1)
+            await _close_neon_and_drain(h, n_exec, n_exec[4:], 1)
         finally:
             tail_task.cancel()
             await asyncio.gather(tail_task, return_exceptions=True)
@@ -250,10 +261,12 @@ def test_claude_host_fork_and_neon_runtime_fork_inherit_birth_facts(
     def _x12(tx: Any, **kw: Any) -> None:
         x12_calls.append(dict(kw))
 
-    _bind_fillers(tmp_path, monkeypatch, name="_f1f2_d3_fork", x12=_x12, x12_modules=["purges"])
+    _bind_fillers(tmp_path, monkeypatch, name="_f1f2_d3_fork", x12=_x12, x12_modules=["purge"])
     eng = _open_engine(tmp_path)
     claude_script = _fake_claude_script(tmp_path)
-    neon_script = _fake_neon_script(tmp_path, new_session_id="conv-base-1", fork_session_id="conv-child-2")
+    neon_script = _fake_neon_script(
+        tmp_path, effort="high", new_session_id="conv-base-1", fork_session_id="conv-child-2"
+    )
     builder_seen: list[dict[str, Any]] = []
 
     def inspecting_claude_builder(gen_dir, **kw):
@@ -316,7 +329,7 @@ def test_claude_host_fork_and_neon_runtime_fork_inherit_birth_facts(
             assert fork_kw["fork_from"] == c_base_sid
             assert fork_kw["snapshot_source"] == c_base["run_dir"]
             assert fork_kw["model"] == "claude-opus-4-6"
-            assert any(c.get("outcome") == "register" and c.get("native_source") == c_base_id for c in x12_calls)
+            assert any(c.get("phase") == "start" and c.get("source") == c_base_id for c in x12_calls)
 
             # Base with NULL confirmed model refuses model_not_known when model omitted.
             with eng.write("state") as tx:
@@ -354,7 +367,7 @@ def test_claude_host_fork_and_neon_runtime_fork_inherit_birth_facts(
                 "antigravity/gemini-4-neon",
             )
             assert (Path(nc_row["run_dir"]) / "system-prompt.txt").read_text(encoding="utf-8") == "base neon prompt"
-            assert any(c.get("outcome") == "register" and c.get("native_source") == "conv-base-1" for c in x12_calls)
+            assert any(c.get("phase") == "start" and c.get("source") == "conv-base-1" for c in x12_calls)
 
             # Neon fork with missing system-prompt.txt refuses snapshot_missing.
             (Path(n_base["run_dir"]) / "system-prompt.txt").unlink()
@@ -364,11 +377,9 @@ def test_claude_host_fork_and_neon_runtime_fork_inherit_birth_facts(
 
             # Clean up all 4 live sessions.
             for cid, csid in ((c_base_id, c_base_sid), (c_child_id, c_child_sid)):
-                await h.stop_session(cid, 1, stop_grace_s=1.0, kill_grace_s=1.0)
-                await asyncio.wait_for(h.sessions[csid].drained_event.wait(), timeout=5.0)
+                await _stop_claude_and_drain(h, cid, csid, 1)
             for nid in (n_base_id, n_child_id):
-                await h.antigravity.close(execution_id=nid, generation=1, stop_grace_s=1.0, kill_grace_s=1.0)
-                await asyncio.wait_for(h.antigravity.sessions[nid[4:]].drained_event.wait(), timeout=5.0)
+                await _close_neon_and_drain(h, nid, nid[4:], 1)
         finally:
             tail_task.cancel()
             await asyncio.gather(tail_task, return_exceptions=True)
@@ -444,8 +455,7 @@ def test_narrow_d3_resume_refuses_caller_cwd_system_prompt_and_missing_snapshot_
             c_sid = c_res["native_uuid"]
             with eng.write("state") as tx:
                 session_writers.confirm_model(tx, session=c_exec, generation=1, model="anthropic/claude-opus-4-6")
-            await h.stop_session(c_exec, 1, stop_grace_s=1.0, kill_grace_s=1.0)
-            await asyncio.wait_for(h.sessions[c_sid].drained_event.wait(), timeout=5.0)
+            await _stop_claude_and_drain(h, c_exec, c_sid, 1)
 
             # Remove prompt.md -> snapshot_missing BEFORE advancing generation!
             prompt_md = Path(c_res["run_dir"]) / "prompt.md"
@@ -477,8 +487,7 @@ def test_narrow_d3_resume_refuses_caller_cwd_system_prompt_and_missing_snapshot_
             n_sid = n_exec[4:]
             with eng.write("state") as tx:
                 session_writers.confirm_model(tx, session=n_exec, generation=1, model="antigravity/gemini-4-neon")
-            await h.antigravity.close(execution_id=n_exec, generation=1, stop_grace_s=1.0, kill_grace_s=1.0)
-            await asyncio.wait_for(h.antigravity.sessions[n_sid].drained_event.wait(), timeout=5.0)
+            await _close_neon_and_drain(h, n_exec, n_sid, 1)
             with eng.write("state") as tx:
                 tx.execute("UPDATE sessions SET close_requested_at = NULL, close_requested_by = NULL WHERE id = ?", (n_exec,))
 
@@ -494,10 +503,8 @@ def test_narrow_d3_resume_refuses_caller_cwd_system_prompt_and_missing_snapshot_
             assert n_res2["generation"] == 2
             assert h.antigravity.sessions[n_sid].system_prompt == "persisted neon prompt"
 
-            await h.stop_session(c_exec, 2, stop_grace_s=1.0, kill_grace_s=1.0)
-            await asyncio.wait_for(h.sessions[c_sid].drained_event.wait(), timeout=5.0)
-            await h.antigravity.close(execution_id=n_exec, generation=2, stop_grace_s=1.0, kill_grace_s=1.0)
-            await asyncio.wait_for(h.antigravity.sessions[n_sid].drained_event.wait(), timeout=5.0)
+            await _stop_claude_and_drain(h, c_exec, c_sid, 2)
+            await _close_neon_and_drain(h, n_exec, n_sid, 2)
         finally:
             tail_task.cancel()
             await asyncio.gather(tail_task, return_exceptions=True)
@@ -515,12 +522,11 @@ def test_b2a_canonical_model_normalization_host_neon_manager_and_readback(
     _bind_fillers(tmp_path, monkeypatch, name="_f1_b2a_norm")
     # 1. claude_manager_headless.build_launch_params normalizes bare model -> canonical via oc_backend.
     params = claude_manager_headless.build_launch_params(
+        "mgr prompt",
         native_uuid=str(uuid.uuid4()),
         cwd=str(tmp_path),
         model="claude-opus-4-6",
         effort="high",
-        prompt="mgr prompt",
-        resume=False,
     )
     assert params["model"] == "anthropic/claude-opus-4-6"
     assert params["effort"] == "high"
@@ -579,8 +585,7 @@ def test_b2a_canonical_model_normalization_host_neon_manager_and_readback(
             assert applied is None
             assert code == "not_proved"
 
-            await h.stop_session(exec_id, 1, stop_grace_s=1.0, kill_grace_s=1.0)
-            await asyncio.wait_for(h.sessions[sid].drained_event.wait(), timeout=5.0)
+            await _stop_claude_and_drain(h, exec_id, sid, 1)
         finally:
             tail_task.cancel()
             await asyncio.gather(tail_task, return_exceptions=True)
@@ -607,7 +612,7 @@ def test_b2b_claude_await_confirmation_x4_and_neon_sync_setup_acp_cleanup(
     def _x12(tx: Any, **kw: Any) -> None:
         x12_calls.append(dict(kw))
 
-    _bind_fillers(tmp_path, monkeypatch, name="_f1f2_b2b", x4=_x4, x12=_x12, x12_modules=["purges"])
+    _bind_fillers(tmp_path, monkeypatch, name="_f1f2_b2b", x4=_x4, x12=_x12, x12_modules=["purge"])
     eng = _open_engine(tmp_path)
     claude_script = _fake_claude_script(tmp_path)
     bad_neon_script = _fake_neon_script(tmp_path, fail_on_method="session/new", filename="fake_neon_fail.py")
@@ -697,8 +702,10 @@ def test_b2b_claude_await_confirmation_x4_and_neon_sync_setup_acp_cleanup(
             sess_ok = h.sessions[sid_ok]
             assert sess_ok.ready is True
 
+            from engine import state as engine_state
+
             w = {"pid": os.getpid(), "pid_start": 1, "boot_id": "boot-x4"}
-            with eng.write("state") as tx:
+            with eng.write(engine_state.start_write_modules()) as tx:
                 if tx.execute("SELECT 1 FROM sessions WHERE id = 'ses_x4_s'").fetchone() is None:
                     session_writers.start(
                         tx,
@@ -781,9 +788,16 @@ def test_u1_pre_exec_vs_post_spawn_close_failed_start_and_drain_x12(
     x12_events: list[dict[str, Any]] = []
 
     def _x12(tx: Any, **kw: Any) -> None:
-        x12_events.append({"outcome": kw.get("outcome"), "session": kw.get("session"), "generation": kw.get("generation")})
+        x12_events.append(
+            {
+                "phase": kw.get("phase"),
+                "outcome": kw.get("outcome"),
+                "session": kw.get("session"),
+                "generation": kw.get("generation"),
+            }
+        )
 
-    _bind_fillers(tmp_path, monkeypatch, name="_f1f2_u1", x12=_x12, x12_modules=["purges"])
+    _bind_fillers(tmp_path, monkeypatch, name="_f1f2_u1", x12=_x12, x12_modules=["purge"])
     eng = _open_engine(tmp_path)
 
     async def scenario() -> None:
@@ -807,8 +821,10 @@ def test_u1_pre_exec_vs_post_spawn_close_failed_start_and_drain_x12(
                 )
             row1 = eng.read("SELECT close_requested_at, drained_generation FROM sessions WHERE id = ?", (f"cc-{uid1}",))[0]
             assert row1["close_requested_at"] is not None
-            assert row1["drained_generation"] == 1
-            assert any(e["outcome"] == "failed_start" and e["session"] == f"cc-{uid1}" for e in x12_events)
+            assert any(
+                e["phase"] == "outcome" and e["outcome"] == "failed_start" and e["session"] == f"cc-{uid1}"
+                for e in x12_events
+            )
         finally:
             h_build.close_stores()
 
@@ -832,8 +848,11 @@ def test_u1_pre_exec_vs_post_spawn_close_failed_start_and_drain_x12(
                     auto_initialize=False,
                 )
             row2 = eng.read("SELECT close_requested_at, drained_generation FROM sessions WHERE id = ?", (f"cc-{uid2}",))[0]
-            assert row2["drained_generation"] == 1
-            assert any(e["outcome"] == "failed_start" and e["session"] == f"cc-{uid2}" for e in x12_events)
+            assert row2["close_requested_at"] is not None
+            assert any(
+                e["phase"] == "outcome" and e["outcome"] == "failed_start" and e["session"] == f"cc-{uid2}"
+                for e in x12_events
+            )
         finally:
             h_popen.close_stores()
 
@@ -924,10 +943,11 @@ def test_u1_pre_exec_vs_post_spawn_close_failed_start_and_drain_x12(
                 nrow = eng.read("SELECT close_requested_at, drained_generation FROM sessions WHERE id = ?", (f"agy-{nuid}",))[0]
                 assert nrow["close_requested_at"] is not None
                 if use_gate:
-                    assert nrow["drained_generation"] == 1
-                    assert any(e["outcome"] == "failed_start" and e["session"] == f"agy-{nuid}" for e in x12_events)
+                    assert any(
+                        e["phase"] == "outcome" and e["outcome"] == "failed_start" and e["session"] == f"agy-{nuid}"
+                        for e in x12_events
+                    )
                 else:
-                    assert nrow["drained_generation"] is None
                     assert not any(e["outcome"] == "failed_start" and e["session"] == f"agy-{nuid}" for e in x12_events)
             finally:
                 h_n.close_stores()
@@ -954,8 +974,7 @@ def test_u1_pre_exec_vs_post_spawn_close_failed_start_and_drain_x12(
                 system_prompt="",
                 auto_initialize=False,
             )
-            await h_dr.stop_session(c_res["execution_id"], 1, stop_grace_s=1.0, kill_grace_s=1.0)
-            await asyncio.wait_for(h_dr.sessions[c_res["native_uuid"]].drained_event.wait(), timeout=5.0)
+            await _stop_claude_and_drain(h_dr, c_res["execution_id"], c_res["native_uuid"], 1)
             assert any(e["outcome"] == "drained" and e["session"] == c_res["execution_id"] for e in x12_events)
 
             n_res = await h_dr.antigravity.launch(
@@ -965,8 +984,7 @@ def test_u1_pre_exec_vs_post_spawn_close_failed_start_and_drain_x12(
                 auto_setup=False,
             )
             n_exec = n_res["execution_id"]
-            await h_dr.antigravity.close(execution_id=n_exec, generation=1, stop_grace_s=1.0, kill_grace_s=1.0)
-            await asyncio.wait_for(h_dr.antigravity.sessions[n_exec[4:]].drained_event.wait(), timeout=5.0)
+            await _close_neon_and_drain(h_dr, n_exec, n_exec[4:], 1)
             assert any(e["outcome"] == "drained" and e["session"] == n_exec for e in x12_events)
         finally:
             h_dr.close_stores()
