@@ -543,16 +543,19 @@ def _no_live_workflowy_daemon(monkeypatch):
 #   id=oc-conftest@_no_live_conductor_resolution,
 #   slice_labels=opc-stores,
 #   kind=ast,
-#   comment=Autouse live-resolver guard: eagerly imports claude_headless.observer_recovery and replaces async resolve_current_conductor with a RuntimeError refusal so tests never query live Workflowy or OpenCode for a current Conductor.,
+#   comment=Autouse live-resolver guard: registers _guard_module_on_import("claude_headless.observer_recovery", ...) to replace async resolve_current_conductor with a RuntimeError refusal on import or reload so tests never query live Workflowy or OpenCode for a current Conductor without eagerly importing observer_recovery.,
 # ]
 @pytest.fixture(autouse=True)
 def _no_live_conductor_resolution(monkeypatch):
     """The host's default current-Conductor resolver reads live Workflowy and OpenCode (a post-switch Conductor
     notice, a report's route). Tests inject their own; one that reaches the default here fails as unresolved."""
-    from claude_headless import observer_recovery
     async def refuse(program):
         raise RuntimeError("tests inject the current-Conductor resolver; the live one is never called")
-    monkeypatch.setattr(observer_recovery, "resolve_current_conductor", refuse)
+    with _guard_module_on_import(
+        "claude_headless.observer_recovery",
+        lambda mod: monkeypatch.setattr(mod, "resolve_current_conductor", refuse),
+    ):
+        yield
 
 
 @pytest.fixture(autouse=True)

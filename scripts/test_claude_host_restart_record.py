@@ -1,0 +1,601 @@
+"""Unit 3 3h+3i tests: restart_record sole SQL owner, simple restart lifecycle, CLI allowlist, zero removed machinery."""
+from __future__ import annotations
+
+import asyncio
+import errno
+import fcntl
+import json
+import os
+from pathlib import Path
+import re
+import signal
+import sqlite3
+import sys
+import threading
+from typing import Any
+
+import pytest
+
+_SCRIPTS = str(Path(__file__).resolve().parent)
+if _SCRIPTS not in sys.path:
+    sys.path.insert(0, _SCRIPTS)
+
+import claude_host
+import oc_claude_restart
+from claude_headless import host as host_mod, host_start, restart, restart_record
+from claude_headless.client import Client
+from claude_headless.store import KEPT_TABLES, Store
+from engine.state import schema as state_schema
+from engine.store import Store as EngineStore
+
+
+def _fake_spawn_writing_ready(
+    *,
+    child_pid: int = 42424,
+    write_payload: dict[str, Any] | None = None,
+    close_without_writing: bool = False,
+    records: list[dict[str, Any]] | None = None,
+):
+    """Build an injected spawn_fn that spawns no real process and drives the real OS ready pipe."""
+
+    def _spawn(*, operation_id: str, ready_fd: int, root: Path, socket_path: Path) -> int:
+        if records is not None:
+            records.append(
+                {
+                    "operation_id": operation_id,
+                    "ready_fd": ready_fd,
+                    "root": str(root),
+                    "socket_path": str(socket_path),
+                }
+            )
+        dup_fd = os.dup(ready_fd)
+
+        def _writer() -> None:
+            try:
+                if not close_without_writing:
+                    payload = (
+                        dict(write_payload)
+                        if write_payload is not None
+                        else {
+                            "host_pid": child_pid,
+                            "process_witness": {"pid": child_pid, "pid_start": 9001, "boot_id": "boot-new"},
+                            "operation_id": operation_id,
+                        }
+                    )
+                    os.write(dup_fd, (json.dumps(payload) + "\n").encode("utf-8"))
+            finally:
+                os.close(dup_fd)
+
+        threading.Thread(target=_writer, daemon=True).start()
+        return child_pid
+
+    return _spawn
+
+
+def test_restart_record_writes_and_reads_in_order(tmp_path: Path) -> None:
+    root = tmp_path / "host"
+    assert restart_record.read_operations(root) == []
+    assert restart_record.read_operations(root, "op-missing") is None
+    assert restart_record.read_receipt(root, "op-missing") is None
+
+    db_path = restart_record.ensure_schema(root)
+    assert db_path == root / "host.sqlite3"
+    assert db_path.exists()
+
+    old_w = {"pid": 1111, "pid_start": 2222, "boot_id": "boot-a"}
+    new_w = {"pid": 3333, "pid_start": 4444, "boot_id": "boot-a"}
+
+    with Store(root) as store:
+        rec = restart_record.RestartRecord(store)
+        row = rec.create(
+            operation_id="op-1",
+            kind="warm",
+            target_commit="a" * 40,
+            old_host_witness=old_w,
+            now=100.0,
+        )
+        assert row["phase"] == "planned"
+        assert row["kind"] == "warm"
+        assert row["old_host_pid"] == 1111
+        assert row["old_host_drained"] == 0
+
+        row = rec.set_phase("op-1", "stopping_old", now=101.0)
+        assert row["phase"] == "stopping_old"
+        assert row["updated_at"] == 101.0
+
+        assert rec.mark_drained("op-1", old_host_witness=old_w, streams=[("cc-1", 1), ("agy-2", 3)], now=102.0) is True
+        row = rec.set_phase("op-1", "old_stopped", now=103.0)
+        assert row["phase"] == "old_stopped"
+        assert row["old_host_drained"] == 1
+
+        sw = rec.record_successor_witness("op-1", new_w, now=104.0)
+        assert sw == {"operation_id": "op-1", "second_successor": False, "old_host_drained": 1}
+
+        row = rec.set_phase("op-1", "completed", now=105.0)
+        assert row["phase"] == "completed"
+        assert row["new_host_pid"] == 3333
+        assert rec.drained_streams("op-1") == [("agy-2", 3), ("cc-1", 1)]
+
+        rec.create(operation_id="op-2", kind="start", target_commit="b" * 40, now=200.0)
+        rec.record_error("op-2", "ready_pipe_eof", now=201.0)
+        listed = rec.list(limit=1)
+        assert [r["operation_id"] for r in listed] == ["op-2"]
+        assert listed[0]["phase"] == "failed_uncertain"
+        assert listed[0]["error"] == "ready_pipe_eof"
+
+        all_rows = rec.list()
+        assert [r["operation_id"] for r in all_rows] == ["op-2", "op-1"]
+
+    ro_rows = restart_record.read_operations(root)
+    assert isinstance(ro_rows, list)
+    assert [r["operation_id"] for r in ro_rows] == ["op-2", "op-1"]
+    receipt = restart_record.read_receipt(root, "op-1", public=True)
+    assert receipt is not None
+    assert receipt["operation_id"] == "op-1"
+    assert receipt["phase"] == "completed"
+    assert receipt["old_host_drained"] is True
+    assert receipt["drained_streams"] == [
+        {"session_id": "agy-2", "generation": 3},
+        {"session_id": "cc-1", "generation": 1},
+    ]
+    assert "--status" in receipt["commands"]["status"]
+    assert "recover" not in receipt["commands"]
+    text = restart_record.warm_outcome_text(receipt)
+    assert "Warm restart completed" in text
+    assert "op-1" in text
+    assert restart_record.public_value({"stdout": "secret", "msg": "at /home/dan/x"}) == {
+        "msg": "at [private path]"
+    }
+
+
+def test_crashed_restart_is_rerun_as_new_operation(tmp_path: Path) -> None:
+    """An earlier row left at any non-terminal phase never blocks or alters starting a new operation."""
+    root = tmp_path / "host"
+    restart_record.ensure_schema(root)
+    with Store(root) as store:
+        for idx, phase in enumerate(("planned", "stopping_old", "old_stopped", "compacting", "starting_new"), start=1):
+            op_id = f"crashed-{idx}"
+            restart_record.create_operation(
+                store,
+                operation_id=op_id,
+                kind="warm",
+                target_commit="1" * 40,
+                now=10.0 + idx,
+            )
+            if phase != "planned":
+                restart_record.set_phase(store, op_id, phase, now=20.0 + idx)
+
+    report = restart.start_host(
+        root=root,
+        socket_path=tmp_path / "host.sock",
+        operation_id="rerun-fresh",
+        target_commit="2" * 40,
+        spawn_fn=_fake_spawn_writing_ready(child_pid=70001),
+        capture_witness_fn=lambda pid: {"pid": pid, "pid_start": 7001, "boot_id": "boot-rerun"},
+    )
+    assert report["operation_id"] == "rerun-fresh"
+    assert report["phase"] == "completed"
+    earlier = restart_record.read_operations(root, "crashed-5")
+    assert earlier is not None and earlier["phase"] == "starting_new"
+
+
+def test_cold_start_initializes_restart_operations_inside_restart_lock(tmp_path: Path) -> None:
+    """Cold start on a fresh state root creates host.sqlite3 restart tables only while holding restart.lock."""
+    root = tmp_path / "fresh-host"
+    assert not (root / "host.sqlite3").exists()
+
+    def _verify_lock_held(phase: str) -> None:
+        if phase == "planned":
+            lock_fd = os.open(root / "restart.lock", os.O_RDWR)
+            try:
+                with pytest.raises(BlockingIOError):
+                    fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            finally:
+                os.close(lock_fd)
+
+    report = restart.start_host(
+        root=root,
+        socket_path=tmp_path / "fresh.sock",
+        operation_id="op-cold",
+        target_commit="c" * 40,
+        spawn_fn=_fake_spawn_writing_ready(child_pid=51001),
+        capture_witness_fn=lambda pid: {"pid": pid, "pid_start": 5101, "boot_id": "boot-cold"},
+        phase_hook=_verify_lock_held,
+    )
+    assert report["phase"] == "completed"
+    assert (root / "host.sqlite3").exists()
+    with sqlite3.connect(root / "host.sqlite3") as conn:
+        tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
+    assert set(KEPT_TABLES).issubset(tables)
+    row = restart_record.read_operations(root, "op-cold")
+    assert row is not None and row["kind"] == "start" and row["phase"] == "completed"
+
+
+def test_concurrent_restart_start_and_compact_excluded_by_restart_lock(tmp_path: Path) -> None:
+    """Holding restart.lock excludes start, warm restart, compact, and host_start.start_admission."""
+    root = tmp_path / "host"
+    restart_record.ensure_schema(root)
+
+    with restart_record.restart_lock(root):
+        for fn in (
+            lambda: restart.start_host(root=root, socket_path=tmp_path / "h.sock", target_commit="a" * 40),
+            lambda: restart.warm_restart(root=root, socket_path=tmp_path / "h.sock", target_commit="a" * 40),
+            lambda: restart.compact_store(
+                root=root,
+                socket_path=tmp_path / "h.sock",
+                host_already_stopped=True,
+                target_commit="a" * 40,
+            ),
+        ):
+            with pytest.raises(restart.RestartRefused) as exc_info:
+                fn()
+            assert exc_info.value.code == "restart_in_progress"
+
+        with pytest.raises(restart_record.RestartLockHeld):
+            with host_start.start_admission(root):
+                pass
+
+
+def test_phase_transitions_in_order(tmp_path: Path) -> None:
+    """Warm, compact, and compact+warm write their exact phase sequences in order (no recovery half)."""
+    root = tmp_path / "host"
+    old_w = {"pid": 12001, "pid_start": 1201, "boot_id": "boot-p"}
+    fake_r, fake_w = os.pipe()
+    os.close(fake_w)
+    os.close(fake_r)
+
+    def _open_fake_pidfd(pid: int, pid_start: int, boot_id: str) -> tuple[str, int | None]:
+        r_fd, w_fd = os.pipe()
+        os.close(w_fd)
+        return ("alive", r_fd)
+
+    # 1. Warm restart: planned -> stopping_old -> old_stopped -> starting_new -> completed
+    warm_phases: list[str] = []
+    warm_res = restart.warm_restart(
+        root=root,
+        socket_path=tmp_path / "w.sock",
+        operation_id="op-warm-phases",
+        target_commit="1" * 40,
+        health_fn=lambda: {"host_pid": 12001, "process_witness": old_w},
+        open_pidfd_fn=_open_fake_pidfd,
+        signal_pidfd_fn=lambda fd, sig: None,
+        wait_pidfd_fn=lambda fd: None,
+        read_process_fn=lambda pid, start, boot: "gone",
+        spawn_fn=_fake_spawn_writing_ready(child_pid=12002),
+        capture_witness_fn=lambda pid: {"pid": pid, "pid_start": 1202, "boot_id": "boot-p"},
+        notice_fn=lambda msg: None,
+        phase_hook=warm_phases.append,
+    )
+    assert warm_phases == ["planned", "stopping_old", "old_stopped", "starting_new", "completed"]
+    assert warm_res["phase"] == "completed"
+
+    # 2. Compact offline only (already stopped): planned -> old_stopped -> compacting -> completed
+    compact_phases: list[str] = []
+    compact_res = restart.compact_store(
+        root=root,
+        socket_path=tmp_path / "w.sock",
+        operation_id="op-compact-only",
+        warm=False,
+        host_already_stopped=True,
+        target_commit="2" * 40,
+        health_fn=lambda: (_ for _ in ()).throw(FileNotFoundError(errno.ENOENT, "no socket")),
+        phase_hook=compact_phases.append,
+    )
+    assert compact_phases == ["planned", "old_stopped", "compacting", "completed"]
+    assert compact_res["phase"] == "completed"
+    assert compact_res["compaction"] == {"integrity_ok": True}
+
+    # 3. Compact + warm: planned -> stopping_old -> old_stopped -> compacting -> starting_new -> completed
+    cw_phases: list[str] = []
+    cw_res = restart.compact_store(
+        root=root,
+        socket_path=tmp_path / "w.sock",
+        operation_id="op-compact-warm",
+        warm=True,
+        target_commit="3" * 40,
+        health_fn=lambda: {"host_pid": 12001, "process_witness": old_w},
+        open_pidfd_fn=_open_fake_pidfd,
+        signal_pidfd_fn=lambda fd, sig: None,
+        wait_pidfd_fn=lambda fd: None,
+        read_process_fn=lambda pid, start, boot: "gone",
+        spawn_fn=_fake_spawn_writing_ready(child_pid=12003),
+        capture_witness_fn=lambda pid: {"pid": pid, "pid_start": 1203, "boot_id": "boot-p"},
+        notice_fn=lambda msg: None,
+        phase_hook=cw_phases.append,
+    )
+    assert cw_phases == ["planned", "stopping_old", "old_stopped", "compacting", "starting_new", "completed"]
+    assert cw_res["phase"] == "completed"
+    assert cw_res["warm_after_compact"] is True
+
+
+def test_ready_epipe_keeps_serving(tmp_path: Path) -> None:
+    """When the driver closes its ready-pipe read end before Host.serve binds, EPIPE is logged and Host keeps serving."""
+    eng = EngineStore.open(tmp_path / "engine.sqlite3")
+    state_schema.ensure(eng)
+    sock = tmp_path / "epipe.sock"
+    r_fd, w_fd = os.pipe()
+    os.close(r_fd)  # Guarantee EPIPE when Host._write_ready_pipe writes to w_fd.
+
+    h = host_mod.Host(
+        root=tmp_path / "host",
+        socket_path=sock,
+        engine_store=eng,
+        operation_id="op-epipe",
+        ready_fd=w_fd,
+    )
+
+    async def scenario() -> None:
+        serve_task = asyncio.create_task(h.serve())
+        # Yield briefly for asyncio.start_unix_server + _write_ready_pipe to run on the local loop.
+        while h.server is None or h.ready_fd is not None:
+            await asyncio.sleep(0.01)
+            if serve_task.done():
+                serve_task.result()
+        assert not serve_task.done()
+        health = await asyncio.to_thread(Client(sock).call, "health")
+        assert health["host_pid"] == os.getpid()
+        assert health["operation_id"] == "op-epipe"
+        serve_task.cancel()
+        await asyncio.gather(serve_task, return_exceptions=True)
+
+    try:
+        asyncio.run(scenario())
+    finally:
+        h.close_stores()
+        eng.close()
+
+
+def test_plain_start_is_kind_start_with_witness(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+    """claude_host.py start executes kind='start', commits new_host witness before ready read, and prints envelope."""
+    root = tmp_path / "host"
+    sock = tmp_path / "host.sock"
+    committed_before_ready: list[dict[str, Any] | None] = []
+
+    def _spawn_checking_commit(*, operation_id: str, ready_fd: int, root: Path, socket_path: Path) -> int:
+        dup_fd = os.dup(ready_fd)
+
+        def _writer() -> None:
+            # Wait briefly only in test thread until the driver commits record_successor_witness,
+            # verifying the row carries new_host_* before ready completes.
+            while True:
+                row = restart_record.read_operations(root, operation_id)
+                if isinstance(row, dict) and row.get("new_host_pid") == 61001:
+                    committed_before_ready.append(row)
+                    break
+            try:
+                payload = {
+                    "host_pid": 61001,
+                    "process_witness": {"pid": 61001, "pid_start": 6101, "boot_id": "boot-start"},
+                    "operation_id": operation_id,
+                }
+                os.write(dup_fd, (json.dumps(payload) + "\n").encode("utf-8"))
+            finally:
+                os.close(dup_fd)
+
+        threading.Thread(target=_writer, daemon=True).start()
+        return 61001
+
+    monkeypatch.setattr(restart, "_default_spawn_host", _spawn_checking_commit)
+    monkeypatch.setattr(
+        restart,
+        "_capture_witness",
+        lambda pid: {"pid": pid, "pid_start": 6101, "boot_id": "boot-start"},
+    )
+    monkeypatch.setattr(restart, "_resolve_target_commit", lambda target_commit=None, **kw: "d" * 40)
+
+    rc = claude_host.main(["--state-root", str(root), "--socket-path", str(sock), "--operation-id", "op-plain", "start"])
+    assert rc == 0
+    out = json.loads(capsys.readouterr().out)
+    assert out["operation_id"] == "op-plain"
+    assert out["kind"] == "start"
+    assert out["phase"] == "completed"
+    assert out["new_host"] == {"pid": 61001, "pid_start": 6101, "boot_id": "boot-start"}
+    assert len(committed_before_ready) == 1
+    assert not (root / "host-start-receipt.json").exists()
+
+
+def test_pidfd_stop_and_ready_pipe_no_sleep_poll_or_receipt(tmp_path: Path) -> None:
+    """Warm restart stops old host strictly via verified pidfd + SIGTERM + pidfd exit + I-9 gone and reads one ready line."""
+    root = tmp_path / "host"
+    old_w = {"pid": 31001, "pid_start": 3101, "boot_id": "boot-w"}
+    events: list[str] = []
+    notices: list[str] = []
+
+    def _health() -> dict[str, Any]:
+        events.append("health")
+        return {"host_pid": 31001, "process_witness": old_w}
+
+    def _open_pidfd(pid: int, pid_start: int, boot_id: str) -> tuple[str, int | None]:
+        events.append(f"open_pidfd:{pid}:{pid_start}:{boot_id}")
+        r_fd, w_fd = os.pipe()
+        os.close(w_fd)
+        return ("alive", r_fd)
+
+    def _sig(fd: int, sig: int) -> None:
+        events.append(f"sig:{sig}")
+
+    def _wait(fd: int) -> None:
+        events.append("wait_pidfd")
+
+    def _read_proc(pid: int, pid_start: int, boot_id: str) -> str:
+        events.append(f"i9:{pid}")
+        return "gone"
+
+    report = restart.warm_restart(
+        root=root,
+        socket_path=tmp_path / "w.sock",
+        operation_id="op-warm-clean",
+        target_commit="e" * 40,
+        health_fn=_health,
+        open_pidfd_fn=_open_pidfd,
+        signal_pidfd_fn=_sig,
+        wait_pidfd_fn=_wait,
+        read_process_fn=_read_proc,
+        spawn_fn=_fake_spawn_writing_ready(child_pid=31002),
+        capture_witness_fn=lambda pid: {"pid": pid, "pid_start": 3102, "boot_id": "boot-w"},
+        notice_fn=notices.append,
+    )
+    assert report["phase"] == "completed"
+    assert events == [
+        "health",
+        "open_pidfd:31001:3101:boot-w",
+        f"sig:{int(signal.SIGTERM)}",
+        "wait_pidfd",
+        "i9:31001",
+    ]
+    assert len(notices) == 1 and "health" in notices[0]
+    assert not (root / "host-start-receipt.json").exists()
+
+    # EOF on ready pipe commits failed_uncertain with error.
+    with pytest.raises(restart.RestartError) as exc_info:
+        restart.start_host(
+            root=root,
+            socket_path=tmp_path / "w.sock",
+            operation_id="op-eof",
+            target_commit="e" * 40,
+            spawn_fn=_fake_spawn_writing_ready(child_pid=31003, close_without_writing=True),
+            capture_witness_fn=lambda pid: {"pid": pid, "pid_start": 3103, "boot_id": "boot-w"},
+        )
+    assert exc_info.value.code == "ready_pipe_eof"
+    failed_row = restart_record.read_operations(root, "op-eof")
+    assert failed_row is not None and failed_row["phase"] == "failed_uncertain"
+    assert "ready_pipe_eof" in str(failed_row["error"])
+
+
+def test_compact_store_host_stopped_only_no_sessions_scan(tmp_path: Path) -> None:
+    """Offline compaction refuses when host.lock is held, refuses ENOENT without --host-already-stopped, and compacts host.sqlite3 alone."""
+    root = tmp_path / "host"
+    restart_record.ensure_schema(root)
+
+    # Without --host-already-stopped, ENOENT refuses no_running_host touching nothing.
+    with pytest.raises(restart.RestartRefused) as exc_no_host:
+        restart.compact_store(
+            root=root,
+            socket_path=tmp_path / "missing.sock",
+            operation_id="op-no-host",
+            host_already_stopped=False,
+            target_commit="f" * 40,
+            health_fn=lambda: (_ for _ in ()).throw(FileNotFoundError(errno.ENOENT, "missing")),
+        )
+    assert exc_no_host.value.code == "no_running_host"
+    assert restart_record.read_operations(root, "op-no-host") is None
+
+    # Transport error refuses health_unreachable touching nothing.
+    with pytest.raises(restart.RestartRefused) as exc_unreach:
+        restart.warm_restart(
+            root=root,
+            socket_path=tmp_path / "bad.sock",
+            operation_id="op-unreach",
+            target_commit="f" * 40,
+            health_fn=lambda: (_ for _ in ()).throw(ConnectionResetError("reset")),
+        )
+    assert exc_unreach.value.code == "health_unreachable"
+    assert restart_record.read_operations(root, "op-unreach") is None
+
+    # Held host.lock refuses host_lock_held even with --host-already-stopped.
+    hlock = os.open(root / "host.lock", os.O_RDWR | os.O_CREAT, 0o600)
+    fcntl.flock(hlock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    try:
+        with pytest.raises(restart.RestartRefused) as exc_locked:
+            restart.compact_store(
+                root=root,
+                socket_path=tmp_path / "missing.sock",
+                operation_id="op-host-locked",
+                host_already_stopped=True,
+                target_commit="f" * 40,
+                health_fn=lambda: (_ for _ in ()).throw(ConnectionRefusedError(errno.ECONNREFUSED, "refused")),
+            )
+        assert exc_locked.value.code == "host_lock_held"
+    finally:
+        os.close(hlock)
+
+    # Once host.lock is free, compaction succeeds without touching engine.sqlite3 or any sessions table.
+    res = restart.compact_store(
+        root=root,
+        socket_path=tmp_path / "missing.sock",
+        operation_id="op-compact-ok",
+        host_already_stopped=True,
+        target_commit="f" * 40,
+        health_fn=lambda: (_ for _ in ()).throw(FileNotFoundError(errno.ENOENT, "missing")),
+    )
+    assert res["phase"] == "completed"
+    assert res["compaction"] == {"integrity_ok": True}
+    assert not (root / "engine.sqlite3").exists()
+
+
+def test_oc_claude_restart_no_detached_worker_or_launch_manager(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    """oc_claude_restart.py runs synchronously, supports --operations/--status, and rejects deleted flags."""
+    root = tmp_path / "host"
+    restart_record.ensure_schema(root)
+    with Store(root) as store:
+        restart_record.create_operation(store, operation_id="op-sync", kind="warm", target_commit="a" * 40, now=50.0)
+        restart_record.set_phase(store, "op-sync", "completed", now=51.0)
+
+    assert oc_claude_restart.main(["--state-root", str(root), "--operations", "--json"]) == 0
+    listed = json.loads(capsys.readouterr().out)
+    assert listed["total"] == 1
+    assert listed["operations"][0]["operation_id"] == "op-sync"
+
+    assert oc_claude_restart.main(["--state-root", str(root), "--status", "op-sync"]) == 0
+    status_out = json.loads(capsys.readouterr().out)
+    assert status_out["operation_id"] == "op-sync"
+    assert status_out["phase"] == "completed"
+
+    for removed_flag in ("--launch-manager", "--_worker", "--close-idle", "--recover", "--abort", "--stop-successor"):
+        with pytest.raises(SystemExit) as exc_info:
+            oc_claude_restart.main([removed_flag])
+        assert exc_info.value.code == 2
+
+
+def test_claude_host_call_allowlist_and_direct_route_refused() -> None:
+    """claude_host.py call forwards allowlisted operator verbs and refuses direct session routes with direct_route_refused."""
+    seen: list[tuple[str, dict[str, Any]]] = []
+
+    class _FakeClient:
+        def __init__(self, _sock: Any) -> None:
+            pass
+
+        def call(self, method: str, **params: Any) -> dict[str, Any]:
+            seen.append((method, params))
+            return {"ok": True, "method": method}
+
+    assert claude_host.cmd_call("health", {}, client_factory=_FakeClient)["method"] == "health"
+    assert claude_host.cmd_call("drain", {"sessions": []}, client_factory=_FakeClient)["method"] == "drain"
+    assert claude_host.cmd_call("antigravity", {"operation": "quota_read"}, client_factory=_FakeClient)["method"] == "antigravity"
+    assert [m for m, _ in seen] == ["health", "drain", "antigravity"]
+
+    for forbidden in ("launch", "resume", "send", "close_session", "sync_switch", "interrupt_all", "quota"):
+        with pytest.raises(ValueError) as exc_info:
+            claude_host.cmd_call(forbidden, {}, client_factory=_FakeClient)
+        assert getattr(exc_info.value, "code", None) == "direct_route_refused"
+
+    for forbidden_neon in ("launch", "fork", "resume", "load", "send", "close"):
+        with pytest.raises(ValueError) as exc_info:
+            claude_host.cmd_call("antigravity", {"operation": forbidden_neon}, client_factory=_FakeClient)
+        assert getattr(exc_info.value, "code", None) == "direct_route_refused"
+
+
+def test_no_restart_control_flock_probe_or_sqlite_master() -> None:
+    """restart_state.py is deleted and no C1/C2 production file contains forbidden removed machinery tokens."""
+    scripts_dir = Path(__file__).resolve().parent
+    assert not (scripts_dir / "claude_headless" / "restart_state.py").exists()
+
+    forbidden = re.compile(
+        r"RestartControl|poll_until|host-start-receipt|restart_state|lock_free|sqlite_master"
+        r"|time\.sleep\(|timeout=|--recover|--abort|--stop-successor|not_started_by_a_driver"
+        r"|go_fd|unfinished_restart_operation|DEFAULT_POLL_SECONDS|START_TIMEOUT_SECONDS"
+        r"|list_all|import .*witness|--launch-manager|_worker|oc_restart|selector_snapshot"
+        r"|selection_truth|record_kind"
+    )
+    checked_files = (
+        scripts_dir / "claude_headless" / "restart_record.py",
+        scripts_dir / "claude_headless" / "restart.py",
+        scripts_dir / "claude_headless" / "host_start.py",
+        scripts_dir / "claude_host.py",
+        scripts_dir / "oc_claude_restart.py",
+        scripts_dir / "claude_restart.sh",
+    )
+    for path in checked_files:
+        text = path.read_text(encoding="utf-8")
+        match = forbidden.search(text)
+        assert match is None, f"forbidden token {match.group(0)!r} found in {path.name}"

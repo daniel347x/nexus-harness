@@ -36,60 +36,6 @@ def report(host: Any, session_id: str | None, outcome: str) -> None:
     host.warm[outcome].append(session_id)
 
 
-def adopted_drained_streams(
-    host_store: Any,
-    operation_id: str | None,
-    *,
-    host_witness: Mapping[str, Any] | None = None,
-) -> tuple[bool, frozenset[tuple[str, int]]]:
-    """Return ``(drain_valid, frozenset((session_id, generation)))`` from host.sqlite3 restart tables.
-
-    Input streams are writable ONLY when:
-    1. ``operation_id`` names an existing ``restart_operations`` row;
-    2. ``kind in ('warm', 'account')`` or ``(kind == 'compact' and warm_after_compact == 1)``;
-    3. ``old_host_drained == 1``;
-    4. if ``host_witness`` is given and ``new_host_*`` is populated on the row, this host's exact
-       whole witness matches ``(new_host_pid, new_host_pid_start, new_host_boot_id)``; and
-    5. ``(session_id, generation)`` is explicitly listed in ``restart_drained_streams`` for that operation.
-    """
-    if not isinstance(operation_id, str) or not operation_id.strip():
-        return (False, frozenset())
-    db = getattr(host_store, "db", None)
-    if db is None:
-        return (False, frozenset())
-    try:
-        row = db.execute(
-            """SELECT kind, warm_after_compact, old_host_drained,
-                      new_host_pid, new_host_pid_start, new_host_boot_id
-               FROM restart_operations
-               WHERE operation_id = ?""",
-            (operation_id,),
-        ).fetchone()
-    except sqlite3.Error:
-        return (False, frozenset())
-    if row is None:
-        return (False, frozenset())
-    kind = row["kind"]
-    warm_ok = kind in ("warm", "account") or (kind == "compact" and row["warm_after_compact"] == 1)
-    if not warm_ok or row["old_host_drained"] != 1:
-        return (False, frozenset())
-    if host_witness is not None and row["new_host_pid"] is not None:
-        if (
-            row["new_host_pid"] != host_witness.get("pid")
-            or row["new_host_pid_start"] != host_witness.get("pid_start")
-            or row["new_host_boot_id"] != host_witness.get("boot_id")
-        ):
-            return (False, frozenset())
-    try:
-        stream_rows = db.execute(
-            "SELECT session_id, generation FROM restart_drained_streams WHERE operation_id = ?",
-            (operation_id,),
-        ).fetchall()
-    except sqlite3.Error:
-        return (False, frozenset())
-    streams = frozenset((str(r["session_id"]), int(r["generation"])) for r in stream_rows)
-    return (True, streams)
-
 
 def adopt_all(
     host: Any,
@@ -101,6 +47,8 @@ def adopt_all(
     engine_store = getattr(host, "engine_store", None)
     if engine_store is None:
         return {k: list(v) for k, v in host.warm.items()}
+    from .restart_record import adopted_drained_streams
+
     drain_valid, drained_streams = adopted_drained_streams(
         host.store,
         getattr(host, "start_operation", None),
