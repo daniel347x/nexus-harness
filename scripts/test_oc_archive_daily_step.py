@@ -1,0 +1,371 @@
+"""Unit 7 checkpoint 7c+7d tests for U7-P5 / U7-P14 oc_archive_daily and systemd units."""
+from __future__ import annotations
+
+import asyncio
+from datetime import datetime, timezone
+import json
+import os
+from pathlib import Path
+import subprocess
+from typing import Any
+
+import pytest
+
+from engine.mark import schema as mark_schema
+from engine.room import Room
+from engine.state import schema as state_schema
+from engine.store import Store
+import oc_archive_daily as D
+
+
+def run(coro):
+    return asyncio.run(coro)
+
+
+def _open_store(tmp_path: Path) -> Store:
+    store = Store.open(tmp_path / "engine.sqlite3")
+    state_schema.ensure(store)
+    mark_schema.ensure(store)
+    return store
+
+
+def _seed_program(
+    store: Store,
+    pid: str,
+    *,
+    kind: str = "full",
+    title: str = "Prog",
+    lifecycle: str = "open",
+    sealed_at: float | None = None,
+) -> None:
+    with store.write("state") as tx:
+        tx.execute(
+            """INSERT INTO programs (
+                id, kind, title, started_at, started_by, excluded_families,
+                paused_until, stance, stance_note, stance_until, stance_at, stance_by,
+                lifecycle, sealed_at, sealed_by, pause_why, pause_ref,
+                notes_ap, skyview, brief, project_map
+            ) VALUES (
+                ?, ?, ?, 100.0, 'ses_init', NULL,
+                NULL, NULL, NULL, NULL, NULL, NULL,
+                ?, ?, NULL, NULL, NULL,
+                NULL, NULL, NULL, NULL
+            )""",
+            (pid, kind, title, lifecycle, sealed_at),
+        )
+
+
+def _seed_open_session(
+    store: Store,
+    sid: str,
+    *,
+    engine: str,
+    program: str,
+    socket: str,
+) -> None:
+    with store.write("state") as tx:
+        tx.execute(
+            """INSERT INTO sessions (
+                id, engine, program, socket, parent, role,
+                model, requested_model, requested_ladder, requested_rung,
+                generation, pid, pid_start, boot_id, binding_sha256,
+                spool, read_offset, seat, seat_number, holds_seat, seat_input,
+                covered_seq, stop_kind, stopped_at,
+                context_tokens, context_window, context_at,
+                started_at, started_by_job, close_requested_at, close_requested_by,
+                engine_session_id, program_kind, transcript_path, run_dir, run_scope,
+                drained_generation, close_on_done, label, excluded_families, prompt_source
+            ) VALUES (
+                ?, ?, ?, ?, NULL, 'worker',
+                'm', NULL, NULL, NULL,
+                NULL, NULL, NULL, NULL, NULL,
+                NULL, NULL, NULL, NULL, 0, NULL,
+                0, NULL, NULL,
+                NULL, NULL, NULL,
+                100.0, NULL, NULL, NULL,
+                NULL, 'program', NULL, NULL, NULL,
+                NULL, 0, NULL, NULL, NULL
+            )""",
+            (sid, engine, program, socket),
+        )
+
+
+class FakeWF:
+    def __init__(self, handlers: dict[tuple[str, str], Any]) -> None:
+        self.handlers = handlers
+        self.calls: list[tuple[str, str, dict[str, Any]]] = []
+
+    async def call(self, family: str, verb: str, params: dict[str, Any]) -> str:
+        self.calls.append((family, verb, dict(params)))
+        spec = self.handlers.get((family, verb))
+        if callable(spec):
+            spec = spec(params)
+        return json.dumps(spec if spec is not None else {"success": True})
+
+
+class FakeMail:
+    def __init__(self) -> None:
+        self.sent: list[dict[str, Any]] = []
+
+    def send(self, **kwargs):
+        self.sent.append(dict(kwargs))
+        return {"id": len(self.sent), "key": kwargs["key"]}, True
+
+
+def test_dry_run_default_and_apply_runs_cut_then_due_sealed_then_clean(tmp_path: Path) -> None:
+    store = _open_store(tmp_path)
+    try:
+        now = 1_800_000_000.0
+        _seed_program(store, "[ap:OPEN01]", title="OpenProg", lifecycle="open")
+        _seed_program(store, "[ap:SEAL01]", kind="quick", title="DueSealed", lifecycle="sealed", sealed_at=now - 3 * 86400)
+        _seed_program(store, "[ap:YONG01]", kind="quick", title="TooYoung", lifecycle="sealed", sealed_at=now - 100.0)
+        room = Room.over(store)
+
+        wf = FakeWF({
+            ("node", "freeze.status"): {
+                "success": True,
+                "register": {"readable": True},
+                "enclosing_frozen_roots": [],
+                "pins": [],
+                "registered_without_mark": [],
+                "frozen_roots": [{"root": "u-frz-1"}],
+            },
+            ("node", "ancestors"): lambda p: {
+                "success": True,
+                "rows": [{"id": "u-prog-open"}, {"id": p["node_handle"]}],
+            },
+            ("node", "freeze.verify"): {"success": True, "results": [{"root": "u-frz-1", "answer": "equal"}]},
+            ("node", "scry"): {
+                "success": True,
+                "root": {"id": "u-prog-open", "name": "[ap:OPEN01] OpenProg", "note": "", "parent_id": "u-ms"},
+            },
+        })
+
+        steps: list[str] = []
+
+        async def fake_cut(wf_, prog, pages, **kwargs):
+            steps.append(f"cut:{prog}")
+            return {"dock": "u-cut-dock", "moved": list(pages)}
+
+        async def fake_export_cut(wf_, dock, **kwargs):
+            steps.append(f"export_cut:{dock}")
+            return {"outcome": "archived", "dock": dock}
+
+        async def fake_export_sealed(wf_, prog, *, apply=False, **kwargs):
+            steps.append(f"sealed:{prog}:apply={apply}")
+            return {"program": prog, "outcome": "archived" if apply else "would_archive", "file": "sealed.json"}
+
+        def fake_clean(prog, *, apply=False):
+            steps.append(f"clean:{prog}:apply={apply}")
+            err = RuntimeError("dev_roots_pending_design_rev: waiting on F2")
+            err.code = "dev_roots_pending_design_rev"  # type: ignore[attr-defined]
+            raise err
+
+        mail = FakeMail()
+        ledger = tmp_path / "cuts.jsonl"
+        daily_dir = tmp_path / "daily"
+
+        # Dry run default: executes zero cut/export mutations and sends zero Mail!
+        dry = run(D.run_daily(
+            wf,
+            apply=False,
+            room=room,
+            mail=mail,
+            ledger=ledger,
+            daily_dir=daily_dir,
+            now_fn=lambda: now,
+            cut_fn=fake_cut,
+            export_cut_fn=fake_export_cut,
+            export_sealed_fn=fake_export_sealed,
+            clean_dev_fn=fake_clean,
+        ))
+        assert dry["apply"] is False
+        assert dry["cuts"][0]["outcome"] == "would_cut"
+        assert [s["program"] for s in dry["sealed"]] == ["[ap:SEAL01]"]  # YONG01 not yet due
+        assert dry["dev_clean"][0]["code"] == "dev_roots_pending_design_rev"
+        assert mail.sent == []
+
+        # Apply mode: runs cut -> export_cut -> due sealed -> clean -> Mail.send receipt.
+        steps.clear()
+        applied = run(D.run_daily(
+            wf,
+            apply=True,
+            room=room,
+            mail=mail,
+            ledger=ledger,
+            daily_dir=daily_dir,
+            now_fn=lambda: now + 10.0,
+            cut_fn=fake_cut,
+            export_cut_fn=fake_export_cut,
+            export_sealed_fn=fake_export_sealed,
+            clean_dev_fn=fake_clean,
+            attested_actor="job:oc-archive-daily",
+        ))
+        assert applied["apply"] is True
+        assert steps == [
+            "cut:[ap:OPEN01]",
+            "export_cut:u-cut-dock",
+            "sealed:[ap:SEAL01]:apply=True",
+            "clean:[ap:SEAL01]:apply=True",
+        ]
+        assert len(mail.sent) == 1
+        assert mail.sent[0]["to"] == "role:inbox"
+        assert mail.sent[0]["act"] == "notice"
+        assert mail.sent[0]["attested_actor"] is True
+        assert mail.sent[0]["key"].startswith("archive-daily:")
+    finally:
+        store.close()
+
+
+def test_receipt_names_each_held_root_with_its_open_session_and_judges_nothing(tmp_path: Path) -> None:
+    store = _open_store(tmp_path)
+    try:
+        _seed_program(store, "[ap:OPEN02]", title="OpenCodeProg", lifecycle="open")
+        # OpenCode session has process == "not known" in Room.open_sessions -> MUST still hold!
+        _seed_open_session(
+            store,
+            "ses_oc_live_1",
+            engine="opencode",
+            program="[ap:OPEN02]",
+            socket="[ap:SOCK01]",
+        )
+        room = Room.over(store)
+
+        wf = FakeWF({
+            ("node", "freeze.status"): {
+                "success": True,
+                "register": {"readable": True},
+                "enclosing_frozen_roots": [],
+                "pins": [],
+                "registered_without_mark": [],
+                "frozen_roots": [{"root": "u-frz-held"}],
+            },
+            ("node", "ancestors"): lambda p: {
+                "success": True,
+                "rows": (
+                    [{"id": "u-prog"}, {"id": "u-frz-held"}, {"id": "u-sock-1"}]
+                    if p["node_handle"] == "[ap:SOCK01]"
+                    else [{"id": "u-prog"}, {"id": "u-frz-held"}]
+                ),
+            },
+        })
+        mail = FakeMail()
+        res = run(D.run_daily(
+            wf,
+            apply=True,
+            room=room,
+            mail=mail,
+            ledger=tmp_path / "cuts.jsonl",
+            daily_dir=tmp_path / "daily",
+            now_fn=lambda: 1_800_000_100.0,
+            attested_actor="job:oc-archive-daily",
+        ))
+        assert res["cuts"][0]["outcome"] == "held"
+        held = res["cuts"][0]["held_roots"]
+        assert len(held) == 1
+        assert held[0]["root"] == "u-frz-held"
+        assert held[0]["reason"] == "open_session"
+        assert held[0]["session_id"] == "ses_oc_live_1"
+        assert held[0]["socket"] == "[ap:SOCK01]"
+        assert held[0]["process"] == "not known"
+
+        body = mail.sent[0]["body"]
+        assert "u-frz-held" in body
+        assert "ses_oc_live_1" in body
+        assert "[ap:SOCK01]" in body
+        assert "not known" in body
+        assert "stuck" not in body.lower()
+    finally:
+        store.close()
+
+
+def test_status_prints_systemd_facts_only() -> None:
+    sample = (
+        "Id=oc-archive-daily.timer\n"
+        "ActiveState=active\n"
+        "SubState=waiting\n"
+        "Result=success\n"
+        "NextElapseUSecRealtime=Wed 2026-12-16 19:00:00 UTC\n"
+        "LastTriggerUSec=Tue 2026-12-15 19:00:00 UTC\n\n"
+        "Id=oc-archive-daily.service\n"
+        "ActiveState=inactive\n"
+        "SubState=dead\n"
+        "Result=success\n"
+        "NextElapseUSecRealtime=\n"
+        "LastTriggerUSec=\n"
+    )
+    seen_cmds: list[list[str]] = []
+
+    def fake_run(cmd, **kwargs):
+        assert "timeout" not in kwargs
+        seen_cmds.append(list(cmd))
+        return subprocess.CompletedProcess(cmd, 0, stdout=sample, stderr="")
+
+    facts = D.systemd_status(runner=fake_run)
+    assert len(seen_cmds) == 1
+    assert seen_cmds[0][:2] == ["systemctl", "show"]
+    assert facts["oc-archive-daily.timer"]["ActiveState"] == "active"
+    assert facts["oc-archive-daily.service"]["Result"] == "success"
+    text = D.format_systemd_status(facts)
+    assert "oc-archive-daily.timer:" in text
+    assert "oc-archive-daily.service:" in text
+
+
+def test_no_freeze_sweep_no_ripeness_no_ledger_pending_scan() -> None:
+    source = Path(D.__file__).read_text(encoding="utf-8")
+    for forbidden in (
+        "oc_freeze_sweep",
+        "oc_archive_schedule",
+        "oc_archive_alerts",
+        "pending_cuts",
+        "pause_fact",
+        "slot.json",
+        "holds.json",
+        "st_mtime",
+        "oc_archive_cut.lock",
+        "fcntl",
+    ):
+        assert forbidden not in source, f"forbidden token {forbidden!r} found in oc_archive_daily.py"
+
+    # Also verify systemd unit templates match U7-P5 / U7-P14 / F5+F8.
+    unit_dir = Path(D.__file__).resolve().parent / "systemd"
+    svc = (unit_dir / "oc-archive-daily.service").read_text(encoding="utf-8")
+    assert "Type=exec" in svc
+    assert "ExecStart=/bin/bash \"@OC_SH@\" archive_daily --apply" in svc
+    assert "ExecStopPost=/bin/bash \"@OC_SH@\" engine stopped" in svc
+    assert "RuntimeMaxSec=72000" in svc
+    assert "# deadline basis:" in svc
+    assert "ExitType=" not in svc
+
+
+def test_daily_reports_count_retention_no_mtime_heuristic(tmp_path: Path) -> None:
+    folder = tmp_path / "daily"
+    folder.mkdir()
+    # Create 4 published reports whose mtimes are deliberately inverted relative to filename order.
+    names = [
+        "daily-20261210T190000Z.json",
+        "daily-20261211T190000Z.json",
+        "daily-20261212T190000Z.json",
+        "daily-20261213T190000Z.json",
+    ]
+    for idx, name in enumerate(names):
+        p = folder / name
+        p.write_text("{}", encoding="utf-8")
+        # Give OLDER filename a NEWER mtime to prove retention ignores st_mtime!
+        inverted_ts = 1_700_000_000 + (len(names) - idx) * 1000
+        os.utime(p, (inverted_ts, inverted_ts))
+    unrelated = folder / "keep-me-forever.json"
+    unrelated.write_text("{}", encoding="utf-8")
+
+    started = datetime(2026, 12, 14, 19, 0, 0, tzinfo=timezone.utc)
+    written, pruned = D.write_daily_report(started, {"ok": True}, folder=folder, keep=3)
+    assert written.name == "daily-20261214T190000Z.json"
+    assert pruned == ["daily-20261210T190000Z.json", "daily-20261211T190000Z.json"]
+
+    remaining = sorted(p.name for p in folder.iterdir())
+    assert remaining == [
+        "daily-20261212T190000Z.json",
+        "daily-20261213T190000Z.json",
+        "daily-20261214T190000Z.json",
+        "keep-me-forever.json",
+    ]
