@@ -1563,7 +1563,7 @@ def stop(
             if prog is not None and prog["kind"] == "quick" and prog["lifecycle"] in ("open", None):
                 from ..room import Room
 
-                marks_res = Room(tx.store).marks(kind="keep", subject=held_program, tx=tx)
+                marks_res = Room(tx.store).marks(kind="keep", subject=f"program:{held_program}", tx=tx)
                 if not isinstance(marks_res, Mapping) or not marks_res.get("ok"):
                     code = marks_res.get("code", "unknown_coverage") if isinstance(marks_res, Mapping) else "unknown_coverage"
                     message = (

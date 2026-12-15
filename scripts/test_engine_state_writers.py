@@ -1,11 +1,6 @@
 """Unit 2 checkpoint 2c core writer tests (`programs.py`, `sessions.py`, `messages.py`).
 
 Private temporary / in-memory SQLite stores only; zero live-store touches.
-
-Honestly pending tests (omitted here; never faked or skipped):
-- `test_stop_close_on_done_and_quick_lead_done_seals_unless_keep_mark`: pending parallel `2b`
-  merge (`Room.marks(..., tx=None)`). Non-quick-lead `close_on_done = 1` is proved green here
-  in `test_stop_close_on_done_closes_non_quick_lead_in_same_tx`.
 """
 from __future__ import annotations
 
@@ -1651,7 +1646,7 @@ def test_stop_already_covered_input_is_total_noop(tmp_path, monkeypatch):
 
 
 def test_stop_close_on_done_closes_non_quick_lead_in_same_tx(tmp_path, monkeypatch):
-    """Runnable proof of close_on_done=1 without touching Room.marks (quick-lead seal stays pending 2b)."""
+    """Runnable proof of close_on_done=1 without touching Room.marks (non-quick-lead path)."""
     mod_name = "_test_2c_w_close_on_done"
     x6_calls: list[dict[str, Any]] = []
     x5_calls: list[dict[str, Any]] = []
@@ -1696,6 +1691,247 @@ def test_stop_close_on_done_closes_non_quick_lead_in_same_tx(tmp_path, monkeypat
         assert x5_calls[-1]["close"] is True
     finally:
         store.close()
+
+
+def test_stop_close_on_done_and_quick_lead_done_seals_unless_keep_mark(tmp_path, monkeypatch):
+    """2b+2c integration proof: close_on_done=1 + quick-lead --done seals via Room.marks(..., tx=tx) unless keep mark."""
+    from engine.mark import schema as mark_schema
+    from engine.mark.addresses import validate_subject
+
+    mod_name = "_test_2bc_stop_quick_seal"
+    x5_calls: list[dict[str, Any]] = []
+    x6_calls: list[dict[str, Any]] = []
+    x7_calls: list[dict[str, Any]] = []
+
+    def make_f3(ctx: Any) -> dict[str, Any]:
+        def x7_hook(tx: Any, **kw: Any) -> None:
+            assert tx.modules == frozenset({"alloc", "state"})
+            tx.execute("INSERT INTO alloc_quick_seal_log(program) VALUES (?)", (kw["program"],))
+            x7_calls.append(kw)
+
+        return {"X7": x7_hook}
+
+    _reg_mod(
+        monkeypatch,
+        mod_name,
+        {
+            "make_f2": lambda ctx: {"X6": lambda tx, **kw: x6_calls.append(kw)},
+            "make_f3": make_f3,
+            "make_f5": lambda ctx: {"X5": lambda tx, **kw: x5_calls.append(kw)},
+        },
+    )
+    cfg = _write_ownership_toml(
+        tmp_path,
+        fillers_toml=(
+            f'[[extension_fillers]]\npiece = "F2"\nfactory = "{mod_name}:make_f2"\ninterfaces = ["X6"]\n\n'
+            f'[[extension_fillers]]\npiece = "F3"\nfactory = "{mod_name}:make_f3"\ninterfaces = ["X7"]\nstore_modules = ["alloc"]\n\n'
+            f'[[extension_fillers]]\npiece = "F5"\nfactory = "{mod_name}:make_f5"\ninterfaces = ["X5"]\n'
+        ),
+    )
+    monkeypatch.setattr(identity, "DEFAULT_OWNERSHIP_CONFIG", cfg)
+
+    store = _open_store()
+    try:
+        mark_schema.ensure(store)
+        store.schema(
+            "alloc",
+            (("CREATE TABLE IF NOT EXISTS alloc_quick_seal_log (program TEXT NOT NULL)",),),
+        )
+
+        with store.write("state") as tx:
+            _seed_session(tx, "ses_mgr", role="manager", seat="role:primary", seat_number=1, holds_seat=1)
+
+            # 1. Non-quick-lead session with close_on_done=1: partial keeps open, done closes in same tx.
+            _seed_session(tx, "ses_w_cod", role="worker", close_on_done=1)
+            mw1, _ = messages.insert_message(tx, key="k-qs-w1", kind="steer", sender="ses_mgr", to="ses_w_cod", body="1", delivery="steer")
+            mw2, _ = messages.insert_message(tx, key="k-qs-w2", kind="steer", sender="ses_mgr", to="ses_w_cod", body="2", delivery="steer")
+            _mark_passed(tx, mw1["id"], passed_to="ses_w_cod", passed_seq=1)
+            _mark_passed(tx, mw2["id"], passed_to="ses_w_cod", passed_seq=2)
+
+            # 2. Quick program [ap:QS0001] with NO keep mark (lead has close_on_done=1 + open worker + waiting messages).
+            programs.birth(tx, id="[ap:QS0001]", kind="quick", started_by="ses_mgr", excluded_families=[], env={}, now=100.0)
+            _seed_session(
+                tx,
+                "ses_q1_lead",
+                role="conductor",
+                program="[ap:QS0001]",
+                seat="program:[ap:QS0001]",
+                seat_number=1,
+                holds_seat=1,
+                close_on_done=1,
+            )
+            _seed_session(tx, "ses_q1_worker", role="worker", program="[ap:QS0001]")
+            mq1_done, _ = messages.insert_message(tx, key="k-q1-1", kind="steer", sender="ses_mgr", to="ses_q1_lead", body="go", delivery="steer")
+            _mark_passed(tx, mq1_done["id"], passed_to="ses_q1_lead", passed_seq=1)
+            mq1_wait_prog, _ = messages.insert_message(tx, key="k-q1-wait-p", kind="steer", sender="ses_mgr", to="program:[ap:QS0001]", body="later", delivery="steer")
+            mq1_wait_worker, _ = messages.insert_message(tx, key="k-q1-wait-w", kind="steer", sender="ses_mgr", to="ses_q1_worker", body="task", delivery="steer")
+
+            # 3. Quick program [ap:QS0002] with a CLEARED keep mark (must still seal on --done).
+            programs.birth(tx, id="[ap:QS0002]", kind="quick", started_by="ses_mgr", excluded_families=[], env={}, now=100.0)
+            _seed_session(
+                tx,
+                "ses_q2_lead",
+                role="conductor",
+                program="[ap:QS0002]",
+                seat="program:[ap:QS0002]",
+                seat_number=1,
+                holds_seat=1,
+            )
+            mq2_done, _ = messages.insert_message(tx, key="k-q2-1", kind="steer", sender="ses_mgr", to="ses_q2_lead", body="go", delivery="steer")
+            _mark_passed(tx, mq2_done["id"], passed_to="ses_q2_lead", passed_seq=1)
+
+            # 4. Quick program [ap:QS0003] WITH an active canonical keep mark (must NOT seal on --done).
+            programs.birth(tx, id="[ap:QS0003]", kind="quick", started_by="ses_mgr", excluded_families=[], env={}, now=100.0)
+            _seed_session(
+                tx,
+                "ses_q3_lead",
+                role="conductor",
+                program="[ap:QS0003]",
+                seat="program:[ap:QS0003]",
+                seat_number=1,
+                holds_seat=1,
+                close_on_done=1,
+            )
+            mq3_done, _ = messages.insert_message(tx, key="k-q3-1", kind="steer", sender="ses_mgr", to="ses_q3_lead", body="go", delivery="steer")
+            _mark_passed(tx, mq3_done["id"], passed_to="ses_q3_lead", passed_seq=1)
+            mq3_wait_prog, _ = messages.insert_message(tx, key="k-q3-wait-p", kind="steer", sender="ses_mgr", to="program:[ap:QS0003]", body="keep-waiting", delivery="steer")
+
+            # 5. Full program [ap:FS0004] with NO keep mark (must NOT seal on --done).
+            programs.birth(tx, id="[ap:FS0004]", kind="full", started_by="ses_mgr", excluded_families=[], env={}, now=100.0)
+            _seed_session(
+                tx,
+                "ses_f4_lead",
+                role="conductor",
+                program="[ap:FS0004]",
+                seat="program:[ap:FS0004]",
+                seat_number=1,
+                holds_seat=1,
+            )
+            mf4_done, _ = messages.insert_message(tx, key="k-f4-1", kind="steer", sender="ses_mgr", to="ses_f4_lead", body="go", delivery="steer")
+            _mark_passed(tx, mf4_done["id"], passed_to="ses_f4_lead", passed_seq=1)
+
+        # Write canonical program keep marks directly into mark_marks (validated by engine.mark.addresses.validate_subject,
+        # which admits only program:[ap:CORE] and refuses bare [ap:CORE]).
+        subj_q2 = validate_subject("program:[ap:QS0002]")
+        subj_q3 = validate_subject("program:[ap:QS0003]")
+        with store.write("mark") as tx:
+            tx.execute(
+                "INSERT INTO mark_marks(subject, kind, value, meta_json, set_at, cleared_at) "
+                "VALUES (?, 'star', '', '{}', 100.0, NULL)",
+                (subj_q2,),
+            )
+            tx.execute(
+                "INSERT INTO mark_marks(subject, kind, value, meta_json, set_at, cleared_at) "
+                "VALUES (?, 'keep', '', '{}', 100.0, 105.0)",
+                (subj_q2,),
+            )
+            tx.execute(
+                "INSERT INTO mark_marks(subject, kind, value, meta_json, set_at, cleared_at) "
+                "VALUES (?, 'star', '', '{}', 100.0, NULL)",
+                (subj_q3,),
+            )
+            tx.execute(
+                "INSERT INTO mark_marks(subject, kind, value, meta_json, set_at, cleared_at) "
+                "VALUES (?, 'keep', '', '{}', 100.0, NULL)",
+                (subj_q3,),
+            )
+
+        # Scenario 1: close_on_done=1 non-quick worker.
+        sessions.stop(store, caller="ses_w_cod", covers=mw1["id"], kind="partial", env={}, now=110.0)
+        assert store.read("SELECT close_requested_at FROM sessions WHERE id = 'ses_w_cod'")[0]["close_requested_at"] is None
+        assert x6_calls == []
+        sessions.stop(store, caller="ses_w_cod", covers=mw2["id"], kind="done", env={}, now=120.0)
+        assert store.read("SELECT close_requested_at, close_requested_by FROM sessions WHERE id = 'ses_w_cod'")[0]["close_requested_at"] == 120.0
+        assert [c["session"] for c in x6_calls] == ["ses_w_cod"]
+        assert x5_calls[-1]["close"] is True
+
+        # Scenario 2: quick lead --done without keep mark seals [ap:QS0001] atomically with alloc+state,
+        # closes lead & worker once each (no duplicate X6 despite close_on_done=1), returns waiting msgs, invokes X7.
+        x6_calls.clear()
+        x7_calls.clear()
+        res_q1 = sessions.stop(store, caller="ses_q1_lead", covers=mq1_done["id"], kind="done", env={}, now=200.0)
+        assert res_q1 == {"covered_seq": 1, "changed": True}
+        p1 = store.read("SELECT lifecycle, sealed_at, sealed_by, stance FROM programs WHERE id = '[ap:QS0001]'")[0]
+        assert p1["lifecycle"] == "sealed"
+        assert p1["sealed_at"] == 200.0
+        assert p1["sealed_by"] == "ses_q1_lead"
+        assert p1["stance"] == "done"
+        lead1 = store.read("SELECT holds_seat, close_requested_at, close_requested_by FROM sessions WHERE id = 'ses_q1_lead'")[0]
+        worker1 = store.read("SELECT close_requested_at, close_requested_by FROM sessions WHERE id = 'ses_q1_worker'")[0]
+        assert lead1["holds_seat"] == 0 and lead1["close_requested_at"] == 200.0 and lead1["close_requested_by"] == "ses_q1_lead"
+        assert worker1["close_requested_at"] == 200.0 and worker1["close_requested_by"] == "ses_q1_lead"
+        assert sorted(c["session"] for c in x6_calls) == ["ses_q1_lead", "ses_q1_worker"]
+        assert len(x7_calls) == 1 and x7_calls[0]["program"] == "[ap:QS0001]"
+        assert [r["program"] for r in store.read("SELECT program FROM alloc_quick_seal_log")] == ["[ap:QS0001]"]
+        for mid in (mq1_wait_prog["id"], mq1_wait_worker["id"]):
+            mrow = store.read("SELECT state, returned_why FROM messages WHERE id = ?", (mid,))[0]
+            assert mrow["state"] == "returned" and mrow["returned_why"] == "sealed"
+
+        # Scenario 3: quick lead --done with a CLEARED keep mark still seals [ap:QS0002].
+        x7_calls.clear()
+        res_q2 = sessions.stop(store, caller="ses_q2_lead", covers=mq2_done["id"], kind="done", env={}, now=250.0)
+        assert res_q2 == {"covered_seq": 1, "changed": True}
+        p2 = store.read("SELECT lifecycle, sealed_by FROM programs WHERE id = '[ap:QS0002]'")[0]
+        assert p2["lifecycle"] == "sealed" and p2["sealed_by"] == "ses_q2_lead"
+        assert len(x7_calls) == 1 and x7_calls[0]["program"] == "[ap:QS0002]"
+
+        # Scenario 4: quick lead --done WITH active keep mark does NOT seal [ap:QS0003],
+        # preserves tenure and waiting program messages, records stance='done', and honors close_on_done=1 for lead.
+        x6_calls.clear()
+        x7_calls.clear()
+        res_q3 = sessions.stop(store, caller="ses_q3_lead", covers=mq3_done["id"], kind="done", env={}, now=300.0)
+        assert res_q3 == {"covered_seq": 1, "changed": True}
+        p3 = store.read("SELECT lifecycle, sealed_at, sealed_by, stance FROM programs WHERE id = '[ap:QS0003]'")[0]
+        assert p3["lifecycle"] == "open"
+        assert p3["sealed_at"] is None and p3["sealed_by"] is None
+        assert p3["stance"] == "done"
+        lead3 = store.read("SELECT holds_seat, close_requested_at, close_requested_by FROM sessions WHERE id = 'ses_q3_lead'")[0]
+        assert lead3["holds_seat"] == 1
+        assert lead3["close_requested_at"] == 300.0 and lead3["close_requested_by"] == "ses_q3_lead"
+        assert [c["session"] for c in x6_calls] == ["ses_q3_lead"]
+        assert x7_calls == []
+        m3w = store.read("SELECT state, returned_why FROM messages WHERE id = ?", (mq3_wait_prog["id"],))[0]
+        assert m3w["state"] == "waiting" and m3w["returned_why"] is None
+
+        # Scenario 5: full-program lead --done without keep mark does NOT seal [ap:FS0004].
+        x6_calls.clear()
+        x7_calls.clear()
+        res_f4 = sessions.stop(store, caller="ses_f4_lead", covers=mf4_done["id"], kind="done", env={}, now=350.0)
+        assert res_f4 == {"covered_seq": 1, "changed": True}
+        p4 = store.read("SELECT lifecycle, sealed_at, stance FROM programs WHERE id = '[ap:FS0004]'")[0]
+        assert p4["lifecycle"] == "open" and p4["sealed_at"] is None and p4["stance"] == "done"
+        assert store.read("SELECT holds_seat, close_requested_at FROM sessions WHERE id = 'ses_f4_lead'")[0]["holds_seat"] == 1
+        assert x6_calls == [] and x7_calls == []
+    finally:
+        store.close()
+
+    # Scenario 6: absent mark_marks table fails closed with unknown_coverage (never seals around unreadable marks).
+    bare = _open_store()
+    try:
+        with bare.write("state") as tx:
+            _seed_session(tx, "ses_mgr_b", role="manager", seat="role:primary", seat_number=1, holds_seat=1)
+            programs.birth(tx, id="[ap:QS0005]", kind="quick", started_by="ses_mgr_b", excluded_families=[], env={}, now=100.0)
+            _seed_session(
+                tx,
+                "ses_q5_lead",
+                role="conductor",
+                program="[ap:QS0005]",
+                seat="program:[ap:QS0005]",
+                seat_number=1,
+                holds_seat=1,
+            )
+            mq5, _ = messages.insert_message(tx, key="k-q5-1", kind="steer", sender="ses_mgr_b", to="ses_q5_lead", body="go", delivery="steer")
+            _mark_passed(tx, mq5["id"], passed_to="ses_q5_lead", passed_seq=1)
+
+        with pytest.raises(StateRefused) as exc:
+            sessions.stop(bare, caller="ses_q5_lead", covers=mq5["id"], kind="done", env={}, now=400.0)
+        assert exc.value.code == "unknown_coverage"
+        # Full rollback: cover, stance, and lifecycle all remain untouched.
+        assert bare.read("SELECT covered_seq, close_requested_at FROM sessions WHERE id = 'ses_q5_lead'")[0]["covered_seq"] == 0
+        p5 = bare.read("SELECT lifecycle, stance FROM programs WHERE id = '[ap:QS0005]'")[0]
+        assert p5["lifecycle"] == "open" and p5["stance"] is None
+    finally:
+        bare.close()
 
 
 def test_stop_passes_owes_work_to_x5_with_null_sender_carries_and_excluding_warm(tmp_path, monkeypatch):

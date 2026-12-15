@@ -1,9 +1,8 @@
-"""Unit 2 checkpoint 2c tests for `programs.kind` declaring and promotion acts (Design §2.1.1 & §2.1.4).
+"""Unit 2 checkpoint 2c tests for `programs.kind` declaring, promotion, and typed Room refusals (Design §2.1.1, §2.1.3 & §2.1.4).
 
 Private temporary / in-memory SQLite stores only; zero live-store touches.
 
 Honestly pending tests (omitted here; never faked or skipped):
-- `test_typed_refusals`: pending parallel `2b` merge (`Room.program_kind`).
 - `test_seeded_needs_equal_recorded_kind`: pending `2e`/`2f`.
 - `test_no_room_answer_carries_a_copy`: pending `2e`/`2f`.
 """
@@ -14,6 +13,7 @@ from typing import Any
 
 import pytest
 
+from engine.room import Room
 from engine.state import StateRefused, programs, schema, sessions
 from engine.store import StaleBuildError, Store, WriteRefused
 
@@ -85,6 +85,87 @@ def _seed_null_kind_program(tx: Any, prog_id: str) -> None:
         ) VALUES (?, NULL, 'Carried program', 100.0, 'ses_mgr', '[]', 'open')""",
         (prog_id,),
     )
+
+
+def test_typed_refusals():
+    """Design §2.1.3: Room.program_kind returns two distinct typed refusals (no_program vs not_recorded) and never defaults."""
+    store = _open_store()
+    try:
+        room = Room.over(store)
+        with store.write("state") as tx:
+            _seed_session(tx, "ses_mgr", role="manager", seat="role:primary", holds_seat=1)
+            _seed_null_kind_program(tx, "[ap:KND001]")
+            _seed_session(
+                tx,
+                "ses_lead_null",
+                role="conductor",
+                program="[ap:KND001]",
+                seat="program:[ap:KND001]",
+                holds_seat=1,
+            )
+            programs.birth(
+                tx,
+                id="[ap:KND002]",
+                kind="full",
+                started_by="ses_mgr",
+                excluded_families=[],
+                env={},
+                now=100.0,
+            )
+
+        # 1. Absent program row -> typed refusal `no_program` (never defaults to full/quick).
+        absent = room.program_kind("[ap:NOPE99]")
+        assert absent["ok"] is False
+        assert absent["code"] == "no_program"
+        assert absent["error"]["code"] == "no_program"
+        assert "no program row" in absent["message"]
+
+        # 2. Existing row with kind IS NULL -> distinct typed refusal `not_recorded` naming the declaring act.
+        unrecorded = room.program_kind("[ap:KND001]")
+        assert unrecorded["ok"] is False
+        assert unrecorded["code"] == "not_recorded"
+        assert unrecorded["error"]["code"] == "not_recorded"
+        assert unrecorded["code"] != absent["code"]
+        assert "oc.sh room program-meta set [ap:KND001] --kind quick|full" in unrecorded["message"]
+
+        # 3. Malformed / non-AP handles refuse `invalid_argument`.
+        for bad in ("3f3754e2", "11111111-2222-3333-4444-555555555555", "KND001", ""):
+            bad_res = room.program_kind(bad)
+            assert bad_res["ok"] is False and bad_res["code"] == "invalid_argument"
+
+        # 4. Born full program answers ok=True with canonical uppercase handle.
+        born_full = room.program_kind("[ap:knd002]")
+        assert born_full["ok"] is True
+        assert born_full["data"] == {"program": "[ap:KND002]", "kind": "full"}
+
+        # 5. Promotion on null-kind row refuses `not_recorded`; once declared quick, Room.program_kind
+        # reads quick (both in-tx and post-commit) and after promotion reads full.
+        with store.write("state") as tx:
+            with pytest.raises(StateRefused) as exc:
+                programs.promote(tx, id="[ap:KND001]", caller="ses_lead_null", env={})
+            assert exc.value.code == "not_recorded"
+            assert room.program_kind("[ap:KND001]", tx=tx)["code"] == "not_recorded"
+
+            programs.declare_kind(tx, id="[ap:KND001]", kind="quick", caller="ses_mgr", env={})
+            in_tx_quick = room.program_kind("[ap:KND001]", tx=tx)
+            assert in_tx_quick["ok"] is True
+            assert in_tx_quick["data"] == {"program": "[ap:KND001]", "kind": "quick"}
+
+        after_declare = room.program_kind("[ap:KND001]")
+        assert after_declare["ok"] is True
+        assert after_declare["data"] == {"program": "[ap:KND001]", "kind": "quick"}
+
+        with store.write("state") as tx:
+            programs.promote(tx, id="[ap:KND001]", caller="ses_lead_null", env={})
+            in_tx_full = room.program_kind("[ap:KND001]", tx=tx)
+            assert in_tx_full["ok"] is True
+            assert in_tx_full["data"] == {"program": "[ap:KND001]", "kind": "full"}
+
+        after_promote = room.program_kind("[ap:KND001]")
+        assert after_promote["ok"] is True
+        assert after_promote["data"] == {"program": "[ap:KND001]", "kind": "full"}
+    finally:
+        store.close()
 
 
 def test_declare_only_from_null_by_primary(tmp_path):
