@@ -628,6 +628,87 @@ def test_neon_scoped_spawn_no_busctl_timeout_job_removed_and_static_slice(tmp_pa
             os.close(fd)
 
 
+@pytest.mark.parametrize("wait_fails", [False, True], ids=["reaped", "wait-error"])
+def test_job_removed_monitor_reap_has_no_deadline_or_error_swallow(tmp_path, wait_fails):
+    job_path = "/org/freedesktop/systemd1/job/4242"
+    signal_path = tmp_path / "job-removed.jsonl"
+    signal_path.write_text(
+        json.dumps({"payload": {"data": [4242, job_path, "test.scope", "done"]}}) + "\n",
+        encoding="utf-8",
+    )
+    events = []
+    wait_error = OSError("monitor wait failed")
+
+    def wait():
+        events.append("wait")
+        if wait_fails:
+            raise wait_error
+        return 0
+
+    with signal_path.open(encoding="utf-8") as output:
+        monitor = types.SimpleNamespace(
+            stdout=output,
+            terminate=lambda: events.append("terminate"),
+            wait=wait,
+        )
+        if wait_fails:
+            with pytest.raises(OSError, match="monitor wait failed") as caught:
+                antigravity.wait_job_removed(job_path, monitor_popen=lambda *a, **kw: monitor)
+            assert caught.value is wait_error
+        else:
+            assert antigravity.wait_job_removed(job_path, monitor_popen=lambda *a, **kw: monitor) == "done"
+    assert events == ["terminate", "wait"]
+
+
+@pytest.mark.parametrize("wait_fails", [False, True], ids=["reaped", "wait-error"])
+def test_failed_scoped_spawn_reap_has_no_deadline_or_error_swallow(tmp_path, wait_fails):
+    events = []
+    wait_error = OSError("child wait failed")
+
+    def wait():
+        events.append("wait")
+        if wait_fails:
+            raise wait_error
+        return -9
+
+    child = types.SimpleNamespace(
+        pid=4242,
+        poll=lambda: None,
+        kill=lambda: events.append("kill"),
+        wait=wait,
+    )
+
+    def popen(argv, **kwargs):
+        events.append("spawn")
+        assert kwargs["cwd"] == tmp_path
+        return child
+
+    def failed_busctl(argv, **kwargs):
+        events.append("busctl")
+        return subprocess.CompletedProcess(argv, 1, stdout="", stderr="AccessDenied")
+
+    expected_error = OSError if wait_fails else RuntimeError
+    expected_message = "child wait failed" if wait_fails else "StartTransientUnit failed"
+    with pytest.raises(expected_error, match=expected_message) as caught:
+        antigravity.spawn_in_transient_scope(
+            ["agy", "acp"],
+            scope_unit=antigravity.neon_scope_unit_name("test-session", 1),
+            cwd=tmp_path,
+            env={},
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            proc=tmp_path / "proc",
+            busctl_runner=failed_busctl,
+            popen_factory=popen,
+        )
+    if wait_fails:
+        assert caught.value is wait_error
+        assert isinstance(caught.value.__context__, RuntimeError)
+        assert "StartTransientUnit failed" in str(caught.value.__context__)
+    assert events == ["spawn", "busctl", "kill", "wait"]
+
+
 def test_pid_recorded_for_closed_session_ends_it(tmp_path, monkeypatch):
     _bind_f1_x1(tmp_path, monkeypatch, "_f1_closed_spawn")
     eng = _open_engine(tmp_path)

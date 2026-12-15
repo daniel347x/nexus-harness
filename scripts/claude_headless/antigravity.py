@@ -442,7 +442,7 @@ def wait_job_removed(
     *,
     monitor_popen: Callable[..., Any] | None = None,
 ) -> str:
-    """Wait on systemd's ``JobRemoved`` D-Bus signal for ``job_path`` with zero polling or sleep."""
+    """Wait on ``JobRemoved`` without polling; terminate and reap our monitor without a deadline."""
     argv = [
         "/usr/bin/busctl",
         "--system",
@@ -479,20 +479,14 @@ def wait_job_removed(
             proc.terminate()
         except OSError:
             pass
-        try:
-            proc.wait(timeout=5)
-        except Exception:
-            try:
-                proc.kill()
-            except OSError:
-                pass
+        proc.wait()
 
 
 # @beacon[
 #   id=opc-neon-host@spawn_in_transient_scope,
 #   slice_labels=opc-neon-host,opc-session-lifecycle,
 #   kind=ast,
-#   comment=Spawn one Neon child gated before exec, move it into a transient systemd scope directly under static engine-room.slice via busctl StartTransientUnit with zero --timeout flag, wait only on JobRemoved, attest /proc/<pid>/cgroup, and fail closed with zero unscoped fallback.,
+#   comment=Spawn one Neon child gated before exec in a transient scope under static engine-room.slice via busctl StartTransientUnit, wait on JobRemoved with no local deadline, attest /proc/<pid>/cgroup, and kill and reap a failed child without a timer or unscoped fallback.,
 # ]
 def spawn_in_transient_scope(
     argv: list[str],
@@ -511,7 +505,7 @@ def spawn_in_transient_scope(
     popen_factory: Callable[..., Any] | None = None,
     use_exec_gate: bool = True,
 ) -> tuple[subprocess.Popen[Any], str | None]:
-    """Place forked unprivileged Neon child into static ``engine-room.slice/<scope_unit>`` before exec."""
+    """Place Neon child in its static-parent scope before exec; kill and reap failed starts without a deadline."""
     gate_r: int | None = None
     gate_w: int | None = None
     child: subprocess.Popen[Any] | None = None
@@ -587,10 +581,7 @@ def spawn_in_transient_scope(
                 child.kill()
             except OSError:
                 pass
-            try:
-                child.wait(timeout=5)
-            except Exception:
-                pass
+            child.wait()
         raise
 
 
