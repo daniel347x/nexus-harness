@@ -2,7 +2,14 @@
 <html lang="en">
 <head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <script src="/app-metadata.js"></script>
-<title>Managers and stored history · Manager App</title><link rel="stylesheet" href="/sessions.css"><link rel="stylesheet" href="/read-aloud.css"><link rel="stylesheet" href="/note-editor.css"><link rel="stylesheet" href="/model-picker.css"><link rel="stylesheet" href="/v2/v2-widgets.css"></head>
+<title>Managers and stored history · Manager App</title><link rel="stylesheet" href="/sessions.css"><link rel="stylesheet" href="/read-aloud.css"><link rel="stylesheet" href="/note-editor.css"><link rel="stylesheet" href="/model-picker.css"><link rel="stylesheet" href="/v2/v2-widgets.css"><style>
+#target-status { margin:0 2px 4px; font-size:var(--fs-micro); color:var(--text-2); overflow-wrap:anywhere; }
+#target-status[hidden] { display:none; }
+#target-status[data-error="true"] { color:var(--error-text); }
+#claude-new-models-note { display:block; margin-top:2px; font-size:var(--fs-micro); color:var(--text-2); }
+#claude-new-models-note[data-error="true"] { color:var(--error-text); }
+#claude-new-models-note:empty { display:none; }
+</style></head>
 <body>
 <header><h1>Managers and stored history</h1><a href="/" target="pane-editor">Open the existing editor</a>
 <p>In the integrated pane, selecting a validated OpenCode Manager or live/reconnectable Claude Manager targets Send/Refine automatically. Workers and subagents stay read-only. Browsing never launches/resumes a process; Inspect never changes the target.</p></header>
@@ -18,7 +25,7 @@
 <!-- Runtime, model and thinking: one set of controls, shown in whichever box is open (＋ New Manager or ↳ Sub-session). -->
 <div id="claude-new-choices-slot" class="manager-choices-slot"><div id="manager-new-choices">
 <label>runtime <select id="manager-new-runtime"><option value="claude">Native Claude</option><option value="antigravity">Neon (Antigravity)</option><option value="opencode">OpenCode (GPT and other models)</option></select></label>
-<label>model <input id="claude-new-model" type="text" list="claude-new-models" value="claude-opus-5-5" maxlength="128" spellcheck="false" title="Any Claude model the host accepts: claude-‹family›-N (e.g. claude-opus-5-5, or a newer release) or a family alias (opus, fable). Paid-context/provider routes are refused by the host."><datalist id="claude-new-models"><option value="claude-opus-5-5">Opus 5.5</option><option value="claude-fable-5-1">Fable 5.1</option><option value="claude-fable-5-2">Fable 5.2</option><option value="claude-sonnet-5-5">Sonnet 5.5</option><option value="claude-haiku-5-5">Haiku 5.5</option></datalist></label>
+<label>model <input id="claude-new-model" type="text" list="claude-new-models" maxlength="128" spellcheck="false" title="Model id from the app model catalog (/api/app/metadata); paid-context/provider routes are refused by the host."><datalist id="claude-new-models"></datalist><span id="claude-new-models-note" class="new-manager-hint" role="status"></span></label>
 <label>thinking <select id="claude-new-effort"><option value="high">high</option><option value="xhigh" selected>xhigh</option><option value="max">max</option><option value="medium">medium</option><option value="low">low</option></select></label>
 <div id="opencode-new-settings" hidden><label>persona <select id="opencode-new-agent"></select></label><div class="oc-model-picker"><label for="opencode-new-model">model</label><select id="opencode-new-model"></select></div><label>thinking <select id="opencode-new-variant"><option value="">Default</option></select></label></div>
 </div></div>
@@ -48,6 +55,7 @@
 </div>
 </section>
 <p id="sessions-notice" role="status" hidden></p>
+<div id="target-status" role="status" hidden></div>
 <div id="quota-bar" class="quota-bar" role="button" tabindex="0" aria-label="Subscription allotments used (Claude, ChatGPT); activate to read the providers now" title="Subscription allotments used · click to read the providers now"></div>
 <!-- 🎛️ 📥 Standing agents (standing-agents.js): the allocator and inbox agents' status, conversations and history. -->
 <link rel="stylesheet" href="/standing-agents.css"><section id="standing-agents" class="standing-agents" aria-label="Standing agents"></section>
@@ -85,6 +93,6 @@
 <script src="/page-source.js"></script>
 <script src="/view-frame.js"></script>
 <!-- U59 loads A4 for native long-source admission, not a live View opener. -->
-<script src="/vendor/marked.umd.js"></script><script src="/vendor/purify.min.js"></script><script src="/message-markdown.js"></script><script src="/tool-reading.js"></script><script src="/refine-defaults.js"></script><script src="/refine-core.js"></script><script src="/refine-settings.js"></script><script src="/context-service.js"></script><script src="/edit-records.js"></script><script src="/note-editor.js"></script><script src="/manager-order.js"></script><script src="/read-aloud-doc.js"></script><script src="/read-aloud.js"></script><script src="/v2/markdown.js"></script><script src="/v2/v2-marks-client.js"></script><script src="/v2/v2-programs-pane.js"></script><script src="/v2/v2-conversation-core.js"></script><script src="/v2/v2-rounds-pane.js"></script><script src="/sessions.js"></script><script src="/sessions-quota.js"></script><script src="/standing-agents.js"></script><script src="/handle-links.js"></script>
+<script src="/vendor/marked.umd.js"></script><script src="/vendor/purify.min.js"></script><script src="/message-markdown.js"></script><script src="/tool-reading.js"></script><script src="/refine-defaults.js"></script><script src="/refine-core.js"></script><script src="/refine-settings.js"></script><script src="/context-service.js"></script><script src="/edit-records.js"></script><script src="/note-editor.js"></script><script src="/manager-order.js"></script><script src="/read-aloud-doc.js"></script><script src="/read-aloud.js"></script><script src="/sessions.js"></script><script src="/sessions-quota.js"></script><script src="/standing-agents.js"></script><script src="/handle-links.js"></script>
 </template>
 </body></html>

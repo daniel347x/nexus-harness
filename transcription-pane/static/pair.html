@@ -1,0 +1,27 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Pair Device · Manager App</title>
+  <link rel="stylesheet" href="/pairing.css">
+</head>
+<body class="opc-pair-page">
+  <main class="opc-pair-shell">
+    <header class="opc-pair-card">
+      <h1>Pair this device with Manager App</h1>
+      <p class="opc-pair-note">Request a one-time code below, approve it from a Cloudflare Access session on <code>/pair-approve</code>, then press Finish here once.</p>
+      <nav class="opc-pair-links">
+        <a href="/">Desktop App</a>
+        <a href="/m">Phone App (/m)</a>
+        <a href="/pair-approve">Approve a code (Cloudflare Access)</a>
+      </nav>
+    </header>
+    <div id="pair-host"></div>
+  </main>
+  <script src="/pairing.js"></script>
+  <script>
+    globalThis.opcPairing.mountPairing(document.getElementById('pair-host'), { mode: 'device' });
+  </script>
+</body>
+</html>
