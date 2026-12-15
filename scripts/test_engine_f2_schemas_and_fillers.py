@@ -620,12 +620,13 @@ def test_x12_fences_strictly_on_deleting_and_readonly_inside_mark_tx():
 
         with pytest.raises(StateRefused) as e_ring:
             with store.write(("purge", "state")) as tx:
-                state_messages.send(
+                state_messages.insert_message(
                     tx,
                     sender="cc-primary",
                     to="cc-other",
                     kind="ring",
                     key="ring-purge-test",
+                    delivery="steer",
                     wake="gone:agy-owner-2",
                     body="watch",
                     now=210.0,
