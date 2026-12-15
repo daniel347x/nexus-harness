@@ -378,14 +378,41 @@ def test_s10_5_report_landed_in_linux_served_at_once_by_phone_links_and_memory_c
     cfg_mem = mem_config.load(user_path=user_mem)
     assert Path(cfg_mem["nexus_data"]).resolve() == l_path.resolve()
 
-    # Land HTML report directly into Linux copy via Exporter.commit_artifact.
+    # Land HTML report directly into Linux copy via Exporter.commit_artifact (with valid root & unit manifests).
+    import oc_export_manifest as M
+
     settings = E.load_settings()
     assert settings.repository == l_path
-    report_dir = l_path / "programs/2026/12/07--AAA111--demo/artifacts/RPT901"
+    repo_l = Repo(l_path)
+    unit_folder = "programs/2026/12/07--AAA111--demo"
+    unit_manifest = {
+        "schema": M.UNIT_SCHEMA,
+        "unit_kind": "program",
+        "program_profile": "full",
+        "layout_mode": "chapters",
+        "folder": unit_folder,
+        "unit_core": "AAA111",
+        "unit_id": "[ap:AAA111]",
+        "node_uuid": "00000001-0000-4000-8000-000000000001",
+        "card_path": f"{unit_folder}/CARD.md",
+        "title": "demo",
+        "created_day_ny": "2026-12-07",
+        "updated_at": "2026-12-07T00:00:00Z",
+        "records": [],
+        "docks": [],
+        "artifacts": [],
+    }
+    index_manifest = M.upsert_index_entry(M.empty_index_manifest("2026-12-07T00:00:00Z"), unit_manifest)
+    with repo_l.foreground():
+        M.atomic_write_manifest(repo_l, f"{unit_folder}/manifest.json", unit_manifest)
+        M.atomic_write_manifest(repo_l, "manifest.json", index_manifest)
+        repo_l.add([f"{unit_folder}/manifest.json", "manifest.json"])
+        repo_l.commit("AAA111 · seed manifests\n")
+
+    report_dir = l_path / f"{unit_folder}/artifacts/RPT901"
     report_dir.mkdir(parents=True)
     html_body = "<!doctype html><title>Linux Report</title><p>[ap:RPT901]</p>"
     (report_dir / "index.html").write_text(html_body, encoding="utf-8")
-    repo_l = Repo(l_path)
     ex = E.Exporter(repo_l, None, settings, log=lambda *a: None)
     with repo_l.foreground():
         sha = ex.commit_artifact(report_dir, title="Linux Report", reason="oc.sh html land")

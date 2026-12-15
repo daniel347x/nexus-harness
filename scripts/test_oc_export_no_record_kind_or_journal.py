@@ -417,4 +417,4 @@ def test_conftest_private_export_settings_redirects_defaults_under_tmp_path(tmp_
     assert sp == tmp_path / "no-export" / "export.json"
     assert stp == tmp_path / "no-export" / "status.json"
     assert E.load_settings().configured is False
-    assert asyncio.run(E.checkpoint("PROG01", reason="no export configured")) is None
+    assert asyncio.run(E.checkpoint(None, "[ap:PROG01]", reason="no export configured")) is None
