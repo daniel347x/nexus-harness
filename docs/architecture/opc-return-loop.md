@@ -1,12 +1,16 @@
 # The Conductor's return loop: custody, lanes 1 and 2, the queue and clock starts
 
-**Beacon tags:** `opc-engine`, `opc-basic`, `opc-claude-seats`.
+**Beacon tags:** `opc-engine`, `opc-basic`, `opc-claude-seats`; warm path also spans `opc-host-store`, `opc-room-api`, `opc-data-map`, and `opc-engine-check`.
 **Scope:** how a program that has adopted the return loop hands its Conductor's
 waits to the Switchboard, how each completed return is routed (a rule the
 Conductor armed, or the current Conductor with its queue), the quiet-note and
-question-digest queue, scheduled starts and the warmth of armed waits. The fork
+question-digest queue, scheduled starts, and the prompt-cache warmer (below). The fork
 lane behind the lane-3 slot has its own page: [the fork lane](opc-fork-lane.md).
 Operator reference: [conductor-return-loop.md](../conductor-return-loop.md).
+
+**Committed Before source identities (warm seam):**
+- **Staging Before (`origin/d2/part2` `931c3d0f13b0b5c550c9d0c8dea4a684da59b72b`, tree `de4f65e394d2be1010aa687025abc9daaee22e75`):** post-Unit-3-`3f` (`199b4aded`) rebuilt prompt-cache warmer on `engine.sqlite3` (`warm_bases` + `Room` + `Mail.send` + `/etc/systemd/system/oc-base-warm.{service,timer}`), unported Claude host recency adapter (`scripts/claude_headless/host.py` vs core `sessions.record_output` awaiting Unit 3 leg 3b), and surviving legacy Switchboard callers (`return_lanes.reconcile_warmth` / `_warm`, `conductor_forks._phase_execute` / `_settle_returns`, planned deletion in Unit 4 `U4-P6`). Store/Room seam and `Room.warm_bases` reader are drawn in [opc-data-map.md](opc-data-map.md) (lines 989–1014, 1095–1119); timer inventory drift is noted in [opc-engine-check.md](opc-engine-check.md) (§§3–4).
+- **Production Before (`origin/main` `8aeb5de559eeba719d48e4bca9aad075ad2ed636`, tree `eaf3f3bdd331878267e40aad27767eba49770305`):** pre-`3f` per-base JSON files under `state_root()`, `oc_base_warm.{retain_wait,release_wait}`, direct Claude host IPC, user systemd timer (`systemctl --user`), and active Switchboard `reconcile_warmth` claims.
 
 These are source facts at the paths below, not an attestation of the code loaded
 by resident services.
@@ -65,7 +69,7 @@ sequenceDiagram
         L->>L: each page rule's target page planned once, _plan_page: its operation, input digest and jobs
         L->>L: each target commits only the starts whose after names it, after at rules stored once each as schedule items
         L->>L: each start's commitment stores seat_kind, parent_seat, model_pinned, pinned_model (zero argv sniff)
-        L->>W: reconcile_warmth: one watch:ID claim per open watch
+        L->>W: _warm -> reconcile_warmth (Production Before: watch:ID claims; Staging 931c3d0f1: removed helpers, AttributeError swallowed, U4-P6 deletes)
         L-->>S: receipts naming every target or the clock holder, armed or adopted; empty custody when there are no obligations
         S-->>C: Wait owner: Switchboard, waits.watches listed
     else not adopted, or custody not acknowledged for every target
@@ -275,31 +279,99 @@ holder closes once none of its items is waiting.
 
 Sources: `scripts/engine/switchboard/return_lanes.py:ReturnLanes._schedule_authored_clock,ReturnLanes.schedule,ReturnLanes.clock,ReturnLanes.fire_start,ReturnLanes.rearmed,ReturnLanes._tell,ReturnLanes._scheduled_commitment,ReturnLanes._mark_scheduled,ReturnLanes._reflect_scheduled,ReturnLanes._scheduling_failed,_finish_delivery,due_items,return_clock_due`.
 
-## Warmth: keeping the base from a cold wake
+## Warmth: prompt-cache warmer (committed Before at `d2/part2` `931c3d0f1`)
+
+At **Staging Before (`origin/d2/part2` `931c3d0f13b0b5c550c9d0c8dea4a684da59b72b`, tree `de4f65e394d2be1010aa687025abc9daaee22e75`)**,
+the warm seam has three distinct pieces that must not be conflated: (A) the rebuilt post-`3f` (`199b4aded`)
+prompt-cache warmer on `engine.sqlite3` + `Room` + `Mail.send` + `/etc/systemd/system/oc-base-warm.{service,timer}`,
+(B) the unported Claude host recency observation vs core `sessions.record_output` (Unit 3 leg 3b), and
+(C) surviving legacy Switchboard callers (planned deletion in Unit 4 `U4-P6`, still on disk) plus unported
+legacy user-timer / backup inventories. The Store authorization seam and `Room.warm_bases` / `Room.seat_holders` /
+`Room.session_owes_work` readers are already drawn accurately in [opc-data-map.md](opc-data-map.md) (lines 989–1014, 1095–1119).
+
+### A. Rebuilt post-3f warmer on the one store (`d2/part2` `931c3d0f1`)
 
 ```mermaid
 flowchart LR
-    ARM["after ReturnLanes.arm"] --> RW["reconcile_warmth(sb, program)"]
-    CHILD["end of every route child: _warm"] --> RW
-    FORKS["the fork lane, after its page runs and its returns settle: _warm"] --> RW
-    RW --> CUR["acting_conductor: the current Conductor's base"]
-    CUR -- "native Claude cc-" --> RET["oc_base_warm.retain_wait: one watch:ID claim per open deliver-mode return watch"]
-    CUR -- "OpenCode or Antigravity" --> NA["not applicable: native Claude sender"]
-    CUR -- "UNKNOWN" --> NOMOVE["nothing moves"]
-    RW --> REL["release_wait: claims on any other base, or for a closed watch"]
-    RET --> TICK["oc_base_warm.tick_one: the only sender, one idle-only ping after 50 quiet minutes on the base's own clock"]
+    subgraph Writers["Writes to warm_bases · Store.write('warm') + I-3 check_caller (scripts/oc_base_warm.py)"]
+        ARM["arm(S, max_age=28800) (:117-154)<br/>Room.session(S, live=False) open Claude<br/>upsert max_age, until=now+max_age, set_by<br/>clears released_at &amp; released_by (sole re-entry)"]
+        REL["release(S) (:163-194)<br/>Room.session(S, live=False) Claude (open or closed)<br/>INSERT (S, NULL, NULL, NULL, ts, caller) (:181-187)<br/>or ON CONFLICT update released_at &amp; released_by only<br/>(release-only row legal; survives register_start)"]
+        REG["register_start(...) (:203-267)<br/>called by oc_claude.start (:1306-1310) in try/except<br/>triggers on labels.pre_pass (eid) OR non-manager fork (fork_from)<br/>ignores host/program/owner; no_identity prints notice &amp; no-ops<br/>CAS upsert WHERE released_at IS NULL keeping prior max_age"]
+    end
+
+    subgraph Store["engine.sqlite3 · warm module v1 (scripts/engine/warm/schema.py:14-25; store.py:46,69)"]
+        WB[("warm_bases (PK: session; 0 secondary indexes)<br/>max_age, until, set_by, released_at, released_by all nullable<br/>4 coupled CHECKs: (until IS NULL)=(set_by IS NULL),<br/>until IS NULL OR max_age IS NOT NULL,<br/>(released_at IS NULL)=(released_by IS NULL),<br/>until IS NOT NULL OR released_at IS NOT NULL<br/>(zero SQL defaults, zero FKs, zero triggers)")]
+        CORE[("core tables: sessions · programs · messages<br/>idx_sessions_seat_held (holds_seat=1)<br/>idx_messages_owes_work excludes sender='job:oc-base-warm'<br/>(sessions.owes_work &amp; Room.session_owes_work)")]
+    end
+
+    subgraph Tick["Timer &amp; Room-Only Evaluation (scripts/oc_base_warm.py:270-536, 596-641)"]
+        UNIT["install() (:596-641) -> /etc/systemd/system/oc-base-warm.{service,timer}<br/>Type=oneshot · explicit User=/HOME=/PATH= (pwd + native_surface)<br/>ExecStart=/bin/bash stable_entry(oc.sh) base_warm tick<br/>default oneshot start (NO TimeoutStartSec= / no start deadline)<br/>timer: OnBootSec=60, OnUnitActiveSec=60, AccuracySec=5<br/>off: systemctl disable --now oc-base-warm.timer (rows stay)"]
+        CAND["_candidate_sessions(room) (:487-494)<br/>Room.warm_bases() (ALL rows, unpaged, session ASC)<br/>UNION Claude Room.seat_holders(prefix='program:')<br/>(does NOT scan Room.open_sessions)"]
+        EVAL["_evaluate_session(room, S, now) (:289-425)<br/>reads Room.warm_bases(S), Room.session(S, live=False),<br/>Room.program(P, live=False) [sealed stops; absent/None keeps+logs],<br/>waiting rings on held program: seat, and job:oc-base-warm msgs<br/>stops on: not_found | non-Claude | close_requested | sealed | released_at<br/>retained iff: until &gt; now OR waiting rings &gt; 0<br/>due iff: retained AND no waiting/passing warm msg<br/>AND (newest_warm is None OR now - newest_warm.created_at &gt;= 3000s)<br/>(does NOT read sessions.context_at at 931c3d0f1)"]
+        SEND["tick_one (:434-484) -> Mail.send(kind='notice', delivery='queue',<br/>wake='now', key='warm:&lt;S&gt;:&lt;prev_id&gt;', attested_actor=True,<br/>act='warm_prompt', zero supersedes, zero host IPC)<br/>actor job:oc-base-warm in config/field_ownership.toml:50-54"]
+    end
+
+    ARM & REL & REG --> WB
+    UNIT --> CAND
+    WB -->|"Room.warm_bases()"| CAND
+    CORE -->|"Room.seat_holders('program:')"| CAND
+    CAND --> EVAL
+    WB & CORE -->|"Room reads (opc-data-map.md:1095-1119)"| EVAL
+    EVAL -->|"due=True"| SEND
+    SEND -->|"INSERT messages (delivery='queue'; excluded from owes_work)"| CORE
 ```
 
-While an adopted program's watches are armed, its native Claude Conductor's base
-stays eligible for the existing warmer, so the lane-2 wake that eventually reaches
-it can read a warm cache instead of a cold one. Retention is measured, never
-guaranteed. Warmth is maintenance, never a gate: a failure of `_warm` changes no
-route. Claims move to a successor at the next arming, routed return or fork-lane
-settlement; the keeper's pass never runs the reconciler.
+- **No private files or host IPC in rebuilt `oc_base_warm.py`:** `state_root()`, per-base JSON files and file locks, `retain_wait`, `release_wait`, `NOT_APPLICABLE`, and direct host `state`/`receipt`/Send calls are all removed from `scripts/oc_base_warm.py` at `931c3d0f1`.
+- **Release preserves waiting-ring bases cleanly:** a Claude Conductor retained purely by waiting rings on its held `program:` seat may have no row in `warm_bases`; `release()` (`:181–187`) inserts a legal release-only row (`max_age=NULL, until=NULL, set_by=NULL, released_at=ts, released_by=caller`) permitted by `WARM_SCHEMA` v1 (`schema.py:14–25`), which stops warming across future `register_start` calls until an explicit `arm`.
+- **Warm notices never make a session owe work:** `scripts/engine/msg/vocab.py:145–147` and `scripts/engine/state/messages.py:362–363` default `delivery='queue'` for `sender == 'job:oc-base-warm'`, and both `idx_messages_owes_work` (`scripts/engine/state/schema.py:160`) and `sessions.owes_work` (`scripts/engine/state/sessions.py:233–255`, shared with `Room.session_owes_work`) exclude `sender == 'job:oc-base-warm'`.
 
-Sources: `scripts/engine/switchboard/return_lanes.py:reconcile_warmth,_wait_claims,_warm`;
+### B. Unported host recency adapter and surviving legacy callers (`d2/part2` `931c3d0f1`)
+
+```mermaid
+flowchart LR
+    subgraph HostSeam["1. Unported Host Recency Adapter (Unit 3 leg 3b owns connecting)"]
+        HPROJ["claude_headless/host.py:1934-1943<br/>NativeSession.project: primary non-synthetic assistant<br/>with stop_reason &amp; input_tokens(usage) is not None<br/>preserves measured_at on duplicate message.id else time.time()"]
+        HCALL["host.py:826-831 NativeSession.completed_call<br/>self.update(last_completed_model_call=call)<br/>(and fork_first_call once on forks)<br/>STILL writes legacy host record only"]
+        CREC["engine/state/sessions.py:1993-2039 record_output<br/>accepts context_at under two-case generation/spool CAS<br/>writes sessions.context_at (projected by Room.session :319)<br/>forwards to X13 · ZERO production callers at 931c3d0f1"]
+        HPROJ --> HCALL
+        HCALL -. "NOT connected at 931c3d0f1<br/>(Unit 3 leg 3b)" .-> CREC
+    end
+
+    subgraph LegacySB["2. Surviving Legacy Switchboard Callers (planned deletion: Unit 4 U4-P6)"]
+        SBARM["return_lanes.py:802 ReturnLanes.arm"]
+        SBRA["return_lanes.py:2573 route_action"]
+        SBF1["conductor_forks.py:1094 ForkLane._phase_execute"]
+        SBF2["conductor_forks.py:1182 ForkLane._settle_returns"]
+        WARMWRAP["return_lanes.py:709-715 _warm()<br/>try: reconcile_warmth(...)<br/>except Exception: pass (swallows failure)"]
+        RECON["return_lanes.py:638-700 _wait_claims + reconcile_warmth<br/>calls ABSENT oc_base_warm.{state_root, release_wait,<br/>NOT_APPLICABLE, retain_wait} (removed in Unit 3 3f)"]
+        SBARM & SBRA & SBF1 & SBF2 --> WARMWRAP --> RECON
+        RECON -. "AttributeError swallowed by _warm<br/>(obsolete; deleted in U4-P6, not repaired)" .-> WARMWRAP
+    end
+
+    subgraph LegacyInv["3. Unported Legacy Inventories at 931c3d0f1"]
+        ENGJ["oc_engine.py:441 JOBS<br/>still lists oc-base-warm with user=True<br/>(diverges from /etc/systemd/system unit)"]
+        TW["oc_tripwire.py:103 DEFAULT_TIMERS['user']<br/>still lists 'oc-base-warm'"]
+        BKP["config/backup.json:51<br/>still lists 'base-warm' allowlist entry"]
+    end
+```
+
+- **Production Before (`origin/main` `8aeb5de55`):** on `origin/main`, `scripts/oc_base_warm.py` still stores per-base JSON files under `state_root()`, exposes `retain_wait`/`release_wait`, polls/sends directly to the Claude host via idle-only Send, and installs a **user** systemd timer (`systemctl --user`), with `return_lanes.reconcile_warmth` actively maintaining `watch:ID` claims.
+- **Not built at `931c3d0f1` (unimplemented After — strictly excluded from Before):**
+  - Reading `sessions.context_at` in `oc_base_warm.py` to skip warm sends on recent model calls (F7 rev 38 candidate; host-to-core `sessions.record_output` wiring also belongs to Unit 3 leg 3b).
+  - Any secondary index on `warm_bases` (e.g. `idx_warm_bases_active_until`) or bounded/paged `Room.warm_bases` / `Room.open_sessions` reader signatures.
+  - Any start deadline / `TimeoutStartSec=` on `oc-base-warm.service` (`oc_base_warm.py:618–627` preserves systemd's default oneshot start behavior).
+  - Deletion of `scripts/engine/switchboard/{return_lanes,conductor_forks}.py` (owned by Unit 4 `U4-P6`, still present at `931c3d0f1`).
+
+Sources: `scripts/engine/warm/schema.py:WARM_SCHEMA,ensure`; `scripts/engine/store.py:MODULES,_EXACT_MODULE_TABLES,SCHEMA_CODE_VERSIONS`;
+`scripts/oc_base_warm.py:arm,release,register_start,program_stop,_evaluate_session,tick_one,_candidate_sessions,tick,status,install,main`;
+`scripts/engine/room.py:Room.warm_bases,Room.seat_holders,Room.session,Room.program,Room.messages,Room.session_owes_work`;
+`scripts/engine/state/schema.py:idx_messages_owes_work`; `scripts/engine/state/sessions.py:owes_work,record_output`;
+`scripts/engine/state/messages.py:send_message`; `scripts/engine/msg/vocab.py`; `scripts/engine/msg/store.py:Mail.send`;
+`config/field_ownership.toml` (`job:oc-base-warm`); `scripts/oc_claude.py:start`;
+`scripts/claude_headless/host.py:NativeSession.completed_call,NativeSession.project`;
+`scripts/engine/switchboard/return_lanes.py:_wait_claims,reconcile_warmth,_warm,ReturnLanes.arm,route_action`;
 `scripts/engine/switchboard/conductor_forks.py:ForkLane._phase_execute,ForkLane._settle_returns`;
-`scripts/oc_base_warm.py:retain_wait,release_wait,tick_one,INTERVAL`.
+`scripts/oc_engine.py:JOBS`; `scripts/oc_tripwire.py:DEFAULT_TIMERS`; `config/backup.json`.
 
 ## W2-B inbox batch reply separation & return mirror
 
