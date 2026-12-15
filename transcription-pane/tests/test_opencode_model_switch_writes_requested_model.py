@@ -188,11 +188,11 @@ def test_every_refusal_happens_before_the_engine_call(store, app, monkeypatch):
     dan = app(access_verifier=verifier())
     status, reply = dan.call("POST", "/api/opencode/model",
                              {"targetRef": "ses_missing", "model": REQUESTED}, headers=dan_door())
-    assert (status, reply["status"]) == (409, "no_session_row")
+    assert (status, reply["status"]) == (404, "no_session_row")
     status, reply = dan.call("POST", "/api/opencode/model",
                              {"targetRef": "cc-01234567-89ab-cdef-0123-456789abcdef", "model": REQUESTED},
                              headers=dan_door())
-    assert (status, reply["status"]) == (409, "invalid_argument")
+    assert (status, reply["status"]) == (400, "invalid_argument")
 
     with store.write("state") as tx:
         tx.execute("UPDATE sessions SET close_requested_at = 1.0, requested_model = 'previous-model' "

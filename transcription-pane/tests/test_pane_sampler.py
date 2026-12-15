@@ -243,7 +243,7 @@ class PaneSamplerTests(unittest.TestCase):
         sampler = self.sampler()
         handler = object.__new__(server.Handler)
         handler.path, handler.command, handler.headers = '/api/usage?view=week', 'GET', {'X-Pane-Tab': 'cost'}
-        handler._cloudflare_bound = lambda: False
+        handler.client_address = ('127.0.0.1', 0)
         handler._dispatch = lambda: None
 
         def per_request(n, owner):

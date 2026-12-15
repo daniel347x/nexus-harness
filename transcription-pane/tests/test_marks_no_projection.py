@@ -19,6 +19,7 @@ from bookmarks import Bookmarks  # noqa: E402
 from round_reads import RoundReads  # noqa: E402
 from session_notes import SessionNotes  # noqa: E402
 from showcase import Showcase  # noqa: E402
+import view_roots  # noqa: E402
 from view_roots import ViewRoots  # noqa: E402
 
 PANE = Path(__file__).resolve().parents[1]
@@ -64,9 +65,9 @@ def test_every_pin_store_answers_the_rows_another_instance_wrote(store):
     roots.apply({'schemaVersion': 1, 'op': 'visit', 'root_kind': 'node', 'root_ref': '[ap:9VKC60]'})
     assert Bookmarks().get('program:ABC123') == {'pinned_at': 12.5}
     assert Showcase().all() == {'program:ABC123': {'pinned_at': 34.5}}
-    note = SessionNotes().all()['session:' + SESSION]
+    note = SessionNotes().all()['session:cc-11111111-2222-4333-8444-555555555555']
     assert (note['pinned_at'], note['note']) == (56.5, 'why it mattered')
-    assert RoundReads().read(SESSION)['reads'] == {'item:' + SESSION + '@msg_a': {'read': True, 'at': 78.5}}
+    assert RoundReads().read(SESSION)['reads'] == {'item:cc-11111111-2222-4333-8444-555555555555@msg_a': {'read': True, 'at': 78.5}}
     assert [card['root_ref'] for card in ViewRoots().read()['roots']] == ['[ap:9VKC60]']
 
 

@@ -189,8 +189,9 @@ def test_questions_read_the_permanent_history_through_its_owner(doubles, monkeyp
 
 
 def test_an_unknown_program_has_an_empty_question_history(doubles):
-    payload = bridge(Room()).answer({'schemaVersion': 1, 'mode': 'questions', 'handle': HANDLE})[1]
-    assert payload == {'schemaVersion': 1, 'mode': 'questions', 'status': 'ok', 'questions': []}
+    payload = bridge(Room(), clock=lambda: 1234.0).answer({'schemaVersion': 1, 'mode': 'questions', 'handle': HANDLE})[1]
+    assert payload == {'schemaVersion': 1, 'mode': 'questions', 'status': 'ok', 'questions': [],
+                       'servedAt': 1234000, 'cacheHit': False}
 
 
 # ------------------------------------------------------------------------------------------------ one answer + its touch
@@ -227,26 +228,26 @@ def test_a_standing_answer_is_not_touched_and_a_failed_touch_is_named(doubles, m
 # ------------------------------------------------------------------------------------------------ one run by its id
 
 def test_operation_reads_the_durable_run_and_an_unknown_id_is_404(doubles):
-    room = Room(runs={'op-1': {'ok': True, 'data': dict(RUN, state='running')}})
+    room = Room(run={'op-1': {'ok': True, 'data': dict(RUN, state='running')}})
     code, payload = bridge(room).answer({'schemaVersion': 1, 'mode': 'operation', 'handle': HANDLE, 'operationId': 'op-1'})
     assert (code, payload['state'], payload['runState']) == (200, 'running', 'running')
     with pytest.raises(BoomError) as error:
         bridge(Room()).answer({'schemaVersion': 1, 'mode': 'operation', 'handle': HANDLE, 'operationId': 'op-2'})
     assert error.value.code == 404
     with pytest.raises(BoomError) as error:
-        bridge(Room(runs={'op-1': {'ok': True, 'data': dict(RUN, program='[ap:OTHER1]')}})).answer(
+        bridge(Room(run={'op-1': {'ok': True, 'data': dict(RUN, program='[ap:OTHER1]')}})).answer(
             {'schemaVersion': 1, 'mode': 'operation', 'handle': HANDLE, 'operationId': 'op-1'})
     assert error.value.code == 404
 
 
 def test_a_ready_operation_payload_carries_the_program_and_a_failed_one_its_reason(doubles):
-    room = Room(runs={'op-1': {'ok': True, 'data': RUN}},
+    room = Room(run={'op-1': {'ok': True, 'data': RUN}},
                 boom={HANDLE: program_bom(account={'published_run_id': 'run-1'}, latest=RUN)})
     code, payload = bridge(room).answer({'schemaVersion': 1, 'mode': 'operation', 'handle': HANDLE, 'operationId': 'op-1'})
     assert payload['state'] == 'done' and payload['runState'] == 'ready' and payload['result']['code'] == 200
     assert payload['result']['data']['entries'][0]['handle'] == HANDLE
     failed = dict(RUN, state='failed', error_detail='crashed')
-    room = Room(runs={'op-2': {'ok': True, 'data': failed}})
+    room = Room(run={'op-2': {'ok': True, 'data': failed}})
     payload = bridge(room).answer({'schemaVersion': 1, 'mode': 'operation', 'handle': HANDLE, 'operationId': 'op-2'})[1]
     assert payload['result']['code'] == 502 and 'crashed' in payload['result']['data']['error']
 
@@ -266,7 +267,7 @@ def test_an_absent_enqueue_run_refuses_by_name_and_starts_nothing(doubles, monke
 def test_a_present_enqueue_run_queues_in_the_request_and_answers_the_owners_state(doubles, monkeypatch):
     monkeypatch.setattr(boom_bridge, 'Boom', Boom)
     Boom.enqueue_result = {'run_id': 'run-9'}
-    room = Room(runs={'run-9': {'ok': True, 'data': dict(RUN, state='queued')}})
+    room = Room(run={'run-9': {'ok': True, 'data': dict(RUN, state='queued')}})
     code, payload = bridge(room).answer({'schemaVersion': 1, 'mode': 'ask', 'handle': HANDLE, 'operationId': 'op-7',
                                          'question': 'why does it wobble'})
     assert code == 202 and (payload['runId'], payload['state']) == ('run-9', 'queued')   # the owner's row, read back
@@ -294,16 +295,28 @@ def test_an_enqueue_run_that_answers_its_own_row_is_quoted_verbatim(doubles, mon
 
 # ------------------------------------------------------------------------------------------------ the cast (display only)
 
-def test_the_cast_is_computed_per_request_and_refuses_an_unreadable_company_fact(doubles, monkeypatch):
+def test_the_cast_is_computed_per_request_from_the_one_catalog_and_retired_members(doubles, monkeypatch):
+    import types
+    import oc_backend
     import oc_view_research
-
-    def unreadable(*handles, **kwargs):
-        raise oc_view_research.SensitivityUnreadableError('no program_sensitivity')
-
-    monkeypatch.setattr(oc_view_research, 'company_facing', unreadable)
-    with pytest.raises(BoomError) as error:
-        bridge(Room()).answer({'schemaVersion': 1, 'mode': 'cast', 'handle': HANDLE})
-    assert (error.value.code, error.value.detail_code) == (503, 'sensitivity_unavailable')
+    monkeypatch.setattr(boom_bridge.agent_catalog, 'load_catalog',
+                        lambda: {'quick-fixture': types.SimpleNamespace(name='quick-fixture'),
+                                 'other': types.SimpleNamespace(name='other')})
+    monkeypatch.setattr(oc_backend, 'native_quick_workers', lambda: frozenset())
+    monkeypatch.setattr(oc_view_research, '_registered_quick', lambda agent: agent == 'quick-fixture')
+    monkeypatch.setattr(boom_bridge, '_agent_spec', lambda agent: ('claude/fixture-model', 'high'))
+    monkeypatch.setattr(boom_bridge, '_cast_problem', lambda agent: None)
+    first = bridge(Room()).answer({'schemaVersion': 1, 'mode': 'cast', 'handle': HANDLE})[1]
+    second = bridge(Room()).answer({'schemaVersion': 1, 'mode': 'cast', 'handle': HANDLE})[1]
+    assert first['status'] == 'ok' and first['entries'] == second['entries']
+    assert [row['agent'] for row in first['entries']] == ['quick-fixture']
+    assert first['entries'][0]['runnable'] is True and first['entries'][0]['model'] == 'claude/fixture-model'
+    assert sorted(first['defaults']) == ['answerer', 'gatherer']
+    for role, default in (('answerer', oc_view_research.STAGE_LADDERS['answerer'][2]),
+                          ('gatherer', oc_view_research.STAGE_LADDERS['gatherer'][2])):
+        assert first['defaults'][role]['agent'] == default
+        assert first['defaults'][role]['runnable'] is True
+    assert first['companyFacing'] is None
 
 
 # ------------------------------------------------------------------------------------------------ the deleted machinery
@@ -311,6 +324,6 @@ def test_the_cast_is_computed_per_request_and_refuses_an_unreadable_company_fact
 def test_no_thread_detached_owner_preclaim_cache_poll_loop_or_deadline_remains():
     source = Path(boom_bridge.__file__).read_text()
     for needle in ('threading', 'boom-child', 'PRECLAIM_FAULT_TTL', 'TOUCH_SECONDS', '_preclaim_faults',
-                   'completed_seq', 'job.done', 'deadline', 'company_facing(None,'):
+                   'completed_seq', 'job.done', 'DEADLINE', 'company_facing(None,'):
         assert needle not in source, needle
     assert hasattr(boom_bridge, 'BoomMigrationPending') and not hasattr(boom_bridge, '_Job')

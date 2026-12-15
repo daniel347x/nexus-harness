@@ -162,15 +162,19 @@ def test_a_payload_without_a_selected_label_is_unusable():
 def test_use_calls_unit_threes_commit_selection_directly_and_lazily(monkeypatch):
     import claude_headless.accounts as core
     calls = []
+    store = FakeStore()
     monkeypatch.setattr(claude_accounts, 'resolve_account',
                         lambda label: {'label': label, 'config_dir': '/f', 'identity': 'id'})
     monkeypatch.setattr(claude_accounts, 'selected_account',
                         lambda: {'label': 'other', 'config_dir': '/o', 'identity': 'oid', 'epoch': 1})
+    monkeypatch.setattr(claude_accounts.Store, 'open', lambda: store)
     monkeypatch.setattr(core, 'commit_selection',
-                        lambda account, **kw: calls.append((account, kw)) or {**account, 'epoch': 2})
+                        lambda target, expected_version, **kw: calls.append((target, expected_version, kw))
+                        or {**target, 'epoch': 2})
     answer = claude_accounts.AccountSwitch().use('work')
-    assert calls == [({'label': 'work', 'config_dir': '/f', 'identity': 'id'},
-                      {'selection_kind': 'default_only'})]
+    assert calls == [({'label': 'work', 'config_dir': '/f', 'identity': 'id'}, 1,
+                      {'store': store, 'selected_by': 'app:oc-manager-app'})]
+    assert store.closed is True
     assert answer['selected']['epoch'] == 2 and answer['changed'] is True
 
 
@@ -238,11 +242,11 @@ def test_switch_runs_unit_threes_command_and_answers_the_host_operation_record(m
         return SimpleNamespace(returncode=0, stdout='warm restart ready', stderr='')
 
     reader = owner(run=run)
-    record = {'id': 'op-1', 'phase': 'ready', 'account': 'work'}
+    record = {'id': 'op-00001', 'phase': 'ready', 'account': 'work'}
     monkeypatch.setattr(reader, 'operation_record', lambda operation_id: record)
-    body, code = reader.switch('work', 'op-1', 'personal')
+    body, code = reader.switch('work', 'op-00001', 'personal')
     assert code == 200 and body['operation'] == record and body['exitCode'] == 0
-    assert seen == [('work', 'op-1', 'personal')]
+    assert seen == [('work', 'op-00001', 'personal')]
 
 
 def test_a_command_that_refuses_before_any_operation_records_nothing_and_is_named(monkeypatch):
@@ -252,7 +256,7 @@ def test_a_command_that_refuses_before_any_operation_records_nothing_and_is_name
     reader = owner(run=run)
     monkeypatch.setattr(reader, 'operation_record', lambda operation_id: None)
     with pytest.raises(claude_accounts.AccountError) as caught:
-        reader.switch('work', 'op-1')
+        reader.switch('work', 'op-00001')
     assert caught.value.code == 502 and 'usage: claude_restart' in str(caught.value)
 
 
@@ -262,11 +266,11 @@ def test_an_exit_zero_without_a_recorded_operation_reads_not_known(monkeypatch):
 
     reader = owner(run=run)
     monkeypatch.setattr(reader, 'operation_record', lambda operation_id: None)
-    body, code = reader.switch('work', 'op-1')
-    assert code == 200 and body['operation'] == {'id': 'op-1', 'phase': 'not known'}
+    body, code = reader.switch('work', 'op-00001')
+    assert code == 200 and body['operation'] == {'id': 'op-00001', 'phase': 'not known'}
 
 
-@pytest.mark.parametrize('account,operation_id', [('', 'op-1'), ('Work', 'op-1'),
+@pytest.mark.parametrize('account,operation_id', [('', 'op-00001'), ('Work', 'op-00001'),
                                                   ('work', 'short'), ('work', 'with space'), ('work', None)])
 def test_switch_validates_its_inputs_before_running_anything(account, operation_id):
     with pytest.raises(claude_accounts.AccountError) as caught:
@@ -277,10 +281,10 @@ def test_switch_validates_its_inputs_before_running_anything(account, operation_
 def test_operation_reports_the_recorded_operation_or_none(monkeypatch):
     reader = owner()
     monkeypatch.setattr(reader, 'operation_record', lambda operation_id: {'id': operation_id, 'phase': 'ready'})
-    assert reader.operation('op-1') == {'schemaVersion': 1, 'backend': 'claude-accounts',
-                                        'status': 'operation', 'operation': {'id': 'op-1', 'phase': 'ready'}}
+    assert reader.operation('op-00001') == {'schemaVersion': 1, 'backend': 'claude-accounts',
+                                        'status': 'operation', 'operation': {'id': 'op-00001', 'phase': 'ready'}}
     monkeypatch.setattr(reader, 'operation_record', lambda operation_id: None)
-    assert reader.operation('op-1')['status'] == 'none'
+    assert reader.operation('op-00001')['status'] == 'none'
 
 
 def test_the_module_has_no_private_switch_store_or_pid_witness():

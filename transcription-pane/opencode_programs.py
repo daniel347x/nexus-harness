@@ -143,7 +143,7 @@ def _freestanding(metadata):
 #   id=opc-pane@opencode_row,
 #   slice_labels=opc-pane,opc-programs,
 #   kind=ast,
-#   comment=One pure OpenCode attribution/display row before live inclusion or windowing: typed launch metadata alone (no title parsing), genuine Managers through oc_running, and plain children through parentID in by_id; only parked warm bases (metadata kind warm) return None. Each of the tree's three facts (program, conductorN, parent) takes Meta/Room's answer where present, else the stamp's own reading and parentID. A Room Conductor (never a fork) carries kind conductor and conductorN; a Conductor fork carries conductorFork. Titles stay whole and typed model providerID travels beside display model; busy is the caller's live augmentation.,
+#   comment=One pure OpenCode attribution/display row before live inclusion or windowing: typed launch metadata alone (no title parsing), genuine Managers through oc_running, and plain children through parentID in by_id; only parked warm bases (metadata kind warm) return None. Each of the tree's three facts (program, conductorN, parent) takes Room's answer where present, else the stamp's own reading and parentID. A Room Conductor (never a fork) carries kind conductor and conductorN; a Conductor fork carries conductorFork. Titles stay whole and typed model providerID travels beside display model; busy is the caller's live augmentation.,
 # ]
 def opencode_row(info, by_id, placed=None) -> dict | None:
     """Build one display row with its whole stored title, without a live-view filter, clock read or busy state.
@@ -151,11 +151,10 @@ def opencode_row(info, by_id, placed=None) -> dict | None:
     Titles keep their existing whitespace cleanup and id fallback, never a character crop, and are never parsed for
     program, kind or Conductor number. Plain children inherit only their parent's program, not its other launch labels.
     An absent/cyclic ancestor chain is unattributed.
-    ``placed`` ({program, conductor_n, parent}: Meta's answer, wired by server.main) gives each of the tree's three facts
-    where it has a well-formed value; each it leaves empty (or no answer at all) is the stamp's, ``parent`` by Meta's
-    own rule (``rules.started_by``), so a session Meta indexes but cannot place keeps its stamp's place.
+    ``placed`` ({program, conductor_n, parent}: Room's answer) gives each of the tree's three facts where it has
+    a well-formed value; each it leaves empty (or no answer at all) falls back to the session's own recorded launch
+    metadata (``launched_by``, ``parent_seat``, ``parentID``, ``conductor_sid``).
     """
-    from engine.meta.rules import started_by  # Meta's one "who started it" rule
     from oc_running import is_manager_session  # the scripts' one Manager authority; title/folder never decides
     s, seen, inherited, row = info, {info["id"]}, False, None
     while True:
@@ -217,7 +216,11 @@ def opencode_row(info, by_id, placed=None) -> dict | None:
         parent = info.get("parentID")
     else:
         own = info.get("metadata") if isinstance(info.get("metadata"), dict) else {}
-        parent = started_by(info, own.get("launched_by"))
+        parent = next(
+            (v for v in (own.get("launched_by"), own.get("parent_seat"), info.get("parentID"), own.get("conductor_sid"))
+             if _identity(v)),
+            None,
+        )
     if placed:   # Meta's or Room's answer, field by field where it has a value (spec VXED27 §5 M13); else the stamp's stays
         core, n = _core(placed.get("program")), _number(placed.get("conductor_n"))
         if core:

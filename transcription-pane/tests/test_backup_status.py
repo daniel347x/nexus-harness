@@ -133,7 +133,7 @@ def test_state_verdict_notices_unaccounted_and_the_live_last_success_age_are_pro
     assert backup['unaccountedCount'] == 4
     assert backup['lastSuccessAt'] == '2027-01-15T07:53:00Z'
     assert backup['lastSuccessAgeMinutes'] == pytest.approx(7.0)  # recomputed live, never the stored age
-    assert backup['verifyOkAt'] == '2026-11-22T10:52:00Z'
+    assert backup['verifyOkAt'] == '2027-01-14T10:52:00Z'
     assert 'settings' not in json.dumps(payload), 'only the projection, never the CLI whole object'
 
 

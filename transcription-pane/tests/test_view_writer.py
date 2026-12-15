@@ -207,7 +207,8 @@ def row(sid, engine='opencode', socket=None, label=None, started=1000.0):
 
 
 def test_room_answers_every_identity_without_an_engine_prefix_or_title_rule():
-    room = FakeRoom(sessions={SID: row(SID, 'opencode', '[ap:SOCKET]', 'worker', 1_700_000_000.0)},
+    room = FakeRoom(sessions={SID: row(SID, 'opencode', '[ap:SOCKET]', 'worker', 1_700_000_000.0),
+                              CC: row(CC, 'claude', '[ap:PROG01]', 'lead', 1_700_000_100.0)},
                     sockets={'[ap:SOCKET]': [SID]},
                     programs={'[ap:PROG01]': {'id': '[ap:PROG01]', 'title': '[ap:PROG01] Program'}},
                     seats={'program:[ap:PROG01]': CC})
@@ -241,7 +242,7 @@ def test_a_history_copy_is_the_recorded_archived_flag_not_a_live_error():
     turn, position = sources.turn(candidate, None)
     descriptor = turn['session']['descriptor']
     assert descriptor == {'backend': 'history', 'identity': 'history:opencode:' + SID, 'key': 'opencode:' + SID,
-                          'sessionRef': 'h_1', 'scopeRef': 'h_2', 'scopeLabel': 'main'}
+                          'sessionRef': 'h_1', 'scopeRef': 'h_2', 'scopeLabel': 'main', 'title': SID}
     assert (turn['seq'], turn['uuid'], position) == (3, 'row-3', 'newest-row')
     assert turn['readOnly']
 
@@ -327,15 +328,20 @@ def test_claude_turns_use_the_host_facade_refs_and_one_events_page():
     facade.events.assert_called_once_with(sessionRef='opaque-session', scopeRef='opaque-scope')
 
 
-def test_a_writer_route_accepts_only_its_candidate_and_call_selection_and_keeps_the_origin_guard():
+def test_a_writer_route_accepts_only_its_candidate_and_call_selection_and_keeps_the_dan_door_guard():
     from test_glimpse_routes import RouteTests
+    from test_app_door import access_token, verifier
     routes = RouteTests()
     routes.setUp()
-    routes.httpd.glimpse_client_factory = Client
+    routes.httpd.access_verifier = verifier()
+    # Class A POST routes require a Dan door (Cloudflare Access here), never bare loopback.
+    dan_door = lambda: {'Cf-Access-Jwt-Assertion': access_token()}  # noqa: E731
+    routes.httpd.glimpse_client_factory = lambda: Client(chain('Root', '[ap:G47T06] Report', '[ap:3OXL1Q] leaf'))
     routes.httpd.view_writer_sources = lambda: Sources({'[ap:G47T06]': [seat(), seat(CC)]},
                                                        {SID: [{'key': 'k', 'call': 'c', 'writtenAt': 30}]})
     try:
-        request = lambda data, **kwargs: routes.request('/api/glimpse/writer', data=data, **kwargs)
+        request = lambda data, **kwargs: routes.request('/api/glimpse/writer', data=data,
+                                                         headers={**dan_door(), **kwargs.get('headers', {})})
         code, _, result = request({'handle': '[ap:3OXL1Q]'})
         assert code == 200 and result['ambiguous'] and result['turn'] is None
         code, _, result = request({'handle': '[ap:3OXL1Q]', 'candidate': SID, 'call': 'k'})
@@ -343,6 +349,8 @@ def test_a_writer_route_accepts_only_its_candidate_and_call_selection_and_keeps_
         for data in [{'handle': '[ap:3OXL1Q]', 'call': 'k'}, {'handle': '[ap:3OXL1Q]', 'candidate': None},
                      {'handle': '[ap:3OXL1Q]', 'candidate': ''}, {'handle': '[ap:3OXL1Q]', 'extra': True}]:
             assert request(data)[0] == 400
-        assert request({'handle': '[ap:3OXL1Q]'}, headers={'Origin': 'https://not-the-app.example'})[0] == 403
+        bare = routes.request('/api/glimpse/writer', data={'handle': '[ap:3OXL1Q]'},
+                              headers={'Origin': 'https://not-the-app.example'})
+        assert bare[0] == 403 and bare[2]['status'] == 'dan_door_required'
     finally:
         routes.tearDown()

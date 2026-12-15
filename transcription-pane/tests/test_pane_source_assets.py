@@ -101,7 +101,6 @@ def _build_pane_snapshots(tmp_path: Path):
 
 def _start_server(store, companion_source: dict, nexus_source: dict):
     httpd = server.ThreadingHTTPServer(("127.0.0.1", 0), server.Handler)
-    httpd.remote_origin_policy = server.RemoteOriginPolicy(None, None, None)
     httpd.source_store = store
     httpd.companion_source = companion_source
     httpd.nexus_source = nexus_source
@@ -431,11 +430,8 @@ def test_pane_quiet_ready_verifies_expected_commits(tmp_path: Path) -> None:
     try:
         with patch.object(pane_quiet, "PANE", f"http://127.0.0.1:{port}"):
             assert pane_quiet.main(["--ready", "--expect-companion", c2.commit, "--expect-nexus", n2.commit]) == 0
-            # Fast-fail timeout check for mismatched commit.
-            ticks = iter([0.0, 0.5, 20.0])
-            with patch.object(pane_quiet.time, "monotonic", side_effect=lambda: next(ticks, 20.0)), \
-                 patch.object(pane_quiet.time, "sleep", lambda _s: None):
-                assert pane_quiet.main(["--ready", "--expect-companion", c1.commit, "--expect-nexus", n2.commit]) == 1
+            # One source read, no retry: a mismatched commit fails fast by name.
+            assert pane_quiet.main(["--ready", "--expect-companion", c1.commit, "--expect-nexus", n2.commit]) == 1
     finally:
         httpd.shutdown()
         httpd.server_close()

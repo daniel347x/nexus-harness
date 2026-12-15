@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import threading
 import unittest
+import unittest.mock
 import uuid
 from pathlib import Path
 import sys
@@ -145,12 +146,24 @@ class ReconnectTests(unittest.TestCase):
         for overrides in ({'engine': 'opencode'}, {'role': 'Conductor'}):
             self.assertTrue(claude_live.ClaudeFacade._reconnect_blockers(row(**overrides)), overrides)
 
-    def test_the_default_resume_names_the_absent_producer(self):
+    def test_the_default_resume_is_the_admitted_oc_seat_producer(self):
         rooms = Rooms(**{SESSION: row()})
         subject = facade(rooms)
         authority = subject.target_authority(executionId=SESSION)
-        with self.assertRaises(ImportError):
-            subject.reconnect(authority['targetRef'], SESSION, 3, door=DOOR)
+        import oc_seat
+        calls = []
+
+        def resume(session, **kwargs):
+            calls.append((session, kwargs))
+            rooms.rows[session]['generation'] = 4
+            return {'session': session, 'generation': 4}
+
+        with unittest.mock.patch.object(oc_seat, 'resume_session', resume):
+            reply = subject.reconnect(authority['targetRef'], SESSION, 3, door=DOOR)
+        self.assertEqual(calls, [(SESSION, {'expect_generation': 3, 'live_replacement': False,
+                                            'attested_actor': True, 'door': DOOR})])
+        self.assertEqual((reply['previousGeneration'], reply['generation'], reply['lifecycle']),
+                         (3, 4, 'sleeping'))
 
 
 class ControlTests(unittest.TestCase):

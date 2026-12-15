@@ -27,7 +27,7 @@ MIDTURN = 28
 
 def _write(tmp_path: Path, rows: list[dict]) -> Path:
     folder = tmp_path / "projects" / "-home-dan"
-    folder.mkdir(parents=True)
+    folder.mkdir(parents=True, exist_ok=True)
     path = folder / (UUID + ".jsonl")
     path.write_text("\n".join(json.dumps(row) for row in rows) + "\n", encoding="utf-8")
     return path

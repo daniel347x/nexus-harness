@@ -64,11 +64,12 @@ import dictation
 from engine.app import pairings
 from engine.mark import MarkStore
 from engine.mark import MarkMigrationPendingError
+from engine.mark.addresses import MarkAddressError, to_canonical
 from engine.room import Room
 from engine.state import StateRefused, close_write_modules, reopen_write_modules
 from engine.state import sessions, programs
 from engine.store import Store, StaleBuildError
-from glimpse_client import GlimpseClient, GlimpseError
+from glimpse_client import GlimpseClient, GlimpseError, unavailable_refresh_activity
 from claude_live import HistoryRequestGone
 from history_archive import HistoryArchive, encode_answer
 import item_keys
@@ -1364,6 +1365,9 @@ class Handler(BaseHTTPRequestHandler):
             finally:
                 if kind == 'item-favorites':
                     marks.bind_item_capture(None)
+        except MarkMigrationPendingError as error:
+            return self._json(503, {'schemaVersion': 1, 'status': 'mark_migration_pending', 'error': str(error)},
+                              headers={'Retry-After': '5'})
         except marks.MarkError as error:
             body = {'schemaVersion': 1, 'status': error.status, 'error': str(error)}
             extra = getattr(error, 'payload', None)
@@ -1496,9 +1500,17 @@ class Handler(BaseHTTPRequestHandler):
                 if mode not in ("whole", "budgeted") or not re.fullmatch(r"[0-9]{1,7}", budget):
                     return fail(400, "schema", "historyMode whole|budgeted and an integer budgetBytes")
                 budget = int(budget)
-                sid = q.get("id") or q.get("targetRef")
-                if not sid or "before" not in q:
-                    return fail(400, "schema", "context needs an exact session and before message")
+                req_backend = q.get("backend")
+                if req_backend == "claude":
+                    if set(q) - {"backend", "targetRef", "before", "historyMode", "budgetBytes"} or "targetRef" not in q or "before" not in q:
+                        return fail(400, "schema", "context needs backend=claude&targetRef or backend=opencode&id, and before")
+                    sid = q["targetRef"]
+                elif req_backend == "opencode":
+                    if set(q) - {"backend", "id", "before", "historyMode", "budgetBytes"} or "id" not in q or "before" not in q:
+                        return fail(400, "schema", "context needs backend=claude&targetRef or backend=opencode&id, and before")
+                    sid = q["id"]
+                else:
+                    return fail(400, "schema", "context needs backend=claude&targetRef or backend=opencode&id, and before")
                 backend, address, facts = self._source(sid)
                 context_key = (address[0] if backend == "history" else facts["engine"] + ":" + facts["id"])
                 key = item_keys.message_key(context_key, q["before"])
@@ -1941,7 +1953,10 @@ class Handler(BaseHTTPRequestHandler):
             factory = getattr(self.server, "glimpse_client_factory", GlimpseClient)
             glimpse_override = getattr(self.server, "glimpse", None)
             if path == "/api/glimpse/refresh-activity":
-                response = factory().read_refresh_activity()
+                try:
+                    response = factory().read_refresh_activity()
+                except (GlimpseError, OSError, ValueError, TypeError):
+                    response = unavailable_refresh_activity()
                 return self._glimpse_json(200, response)
             now = lambda: datetime.datetime.now(datetime.timezone.utc).isoformat().replace("+00:00", "Z")
             if path.endswith("catalog"):
@@ -1989,6 +2004,13 @@ class Handler(BaseHTTPRequestHandler):
             if path.endswith("cache-refresh"):
                 if data != {}:
                     raise ToolError(400, "cache-refresh requires an empty JSON object")
+                monotonic = time.monotonic()
+                last = getattr(self.server, "glimpse_refresh_attempt", None)
+                if last is not None and monotonic - last < 30:
+                    return self._glimpse_json(429, {"schemaVersion": 1, "status": "throttled",
+                                                    "error": "Cache refresh was attempted within the last 30 seconds",
+                                                    "retryAfterSeconds": math.ceil(30 - (monotonic - last))})
+                self.server.glimpse_refresh_attempt = monotonic
                 attempted = now()
                 try:
                     factory().call("system", "cache.refresh", {})
@@ -2071,7 +2093,18 @@ class Handler(BaseHTTPRequestHandler):
                     params = {"render_spec": value, "as_markdown": True, **options}
             try:
                 client = factory()
-                reply = client.call(family, verb, params)
+                try:
+                    reply = client.call(family, verb, params)
+                except GlimpseError as error:
+                    fault = getattr(error, "error", None) or {}
+                    extra = fault.get("extra") if isinstance(fault, dict) else None
+                    forbidden = extra.get("parameters") if isinstance(extra, dict) else None
+                    if not ("include_rows" in params and isinstance(fault, dict)
+                            and fault.get("code") == "forbidden_parameter"
+                            and isinstance(forbidden, list) and "include_rows" in forbidden):
+                        raise
+                    params = {key: item for key, item in params.items() if key != "include_rows"}
+                    reply = client.call(family, verb, params)
             except GlimpseError as error:
                 from workflowy_invocation import tool_error_code
                 message = str(error)
@@ -2264,6 +2297,50 @@ class Handler(BaseHTTPRequestHandler):
         return resolved if resolved.is_dir() else None
 
 
+    def _tree_vanished(self, repository: str, commit: str, repo_root: pathlib.Path) -> bool:
+        """True when a resolved commit tree was pruned (removed or lost its manifest) before file open."""
+        if not repo_root.is_dir():
+            return True
+        store = getattr(self.server, "source_store", None)
+        if store is not None and callable(getattr(store, "materialized_root", None)):
+            store_root = getattr(store, "root", None)
+            if store_root is not None:
+                try:
+                    resolved_store = pathlib.Path(store_root).resolve()
+                    if resolved_store in repo_root.parents:
+                        return store.materialized_root(repository, commit) is None
+                except OSError:
+                    pass
+        return False
+
+
+    def _read_published_asset(self, repository: str, commit: str, pinned_attr: str, locate):
+        """Resolve and read one commit-addressed asset; rematerialize once if its tree vanished mid-open."""
+        repo_root = self._resolve_commit_root(repository, commit, pinned_attr)
+        if repo_root is None:
+            return None
+        target = locate(repo_root)
+        if target is None:
+            return False
+        try:
+            return target, target.read_bytes()
+        except FileNotFoundError:
+            if not (self._tree_vanished(repository, commit, repo_root) or target.is_file()):
+                return False
+        except IsADirectoryError:
+            return False
+        repo_root = self._resolve_commit_root(repository, commit, pinned_attr)
+        if repo_root is None:
+            return None
+        target = locate(repo_root)
+        if target is None:
+            return False
+        try:
+            return target, target.read_bytes()
+        except (FileNotFoundError, IsADirectoryError):
+            return False
+
+
     def _nexus_md_file(self, path):
         try:
             self._request_door()
@@ -2276,25 +2353,22 @@ class Handler(BaseHTTPRequestHandler):
             font = re.fullmatch(r"katex/fonts/[^/\\%]+", rel)
             if rel not in NEXUS_MD_FILES and not font:
                 raise ToolError(404, "NEXUS file not allowlisted")
-            for attempt in range(1):
-                repo_root = self._resolve_commit_root("workflowy-nexus-mcp-tools", commit, "nexus_source")
-                if repo_root is None:
-                    raise ToolError(404, f"NEXUS commit {commit} is not materialized")
+
+            def locate(repo_root):
                 root = (repo_root / "workflowy-glimpse-cache").resolve()
                 file = (root / rel).resolve()
-                if root not in file.parents:
-                    raise ToolError(404, "NEXUS file outside configured renderer root")
-                try:
-                    data = file.read_bytes()
-                except FileNotFoundError:
-                    raise ToolError(404, f"Missing NEXUS asset {rel} in commit {commit}")
-                except IsADirectoryError:
-                    raise ToolError(404, f"Missing NEXUS asset {rel} in commit {commit}")
-                ctype = mimetypes.guess_type(file.name)[0] or "application/octet-stream"
-                if ctype.startswith("text/") or ctype.endswith("javascript"):
-                    ctype += "; charset=utf-8"
-                return self._send(200, data, ctype, cache_control=IMMUTABLE_CACHE_CONTROL)
-            raise ToolError(404, f"Missing NEXUS asset {rel} in commit {commit}")
+                return file if root in file.parents else None
+
+            loaded = self._read_published_asset("workflowy-nexus-mcp-tools", commit, "nexus_source", locate)
+            if loaded is None:
+                raise ToolError(404, f"NEXUS commit {commit} is not materialized")
+            if loaded is False:
+                raise ToolError(404, f"Missing NEXUS asset {rel} in commit {commit}")
+            file, data = loaded
+            ctype = mimetypes.guess_type(file.name)[0] or "application/octet-stream"
+            if ctype.startswith("text/") or ctype.endswith("javascript"):
+                ctype += "; charset=utf-8"
+            return self._send(200, data, ctype, cache_control=IMMUTABLE_CACHE_CONTROL)
         except ReaderError as error:
             return self._glimpse_json(error.code, {"schemaVersion": 1, "status": error.status, "error": str(error)})
         except ToolError as error:
@@ -2529,15 +2603,18 @@ class Handler(BaseHTTPRequestHandler):
             "nexus_source": getattr(self.server, "nexus_source", None)}
         store = getattr(self.server, "source_store", None)
         if store is not None and callable(getattr(store, "latest_published", None)):
-            plan = self._page_source_plan()
-            payload["page_source"] = {
-                "served_companion_commit": plan["served_companion"]["commit"],
-                "latest_companion_commit": plan["latest_companion"]["commit"],
-                "served_nexus_commit": plan["served_nexus"]["commit"],
-                "latest_nexus_commit": plan["latest_nexus"]["commit"],
-                "restart_required": plan["restart_required"],
-                "changed_server_files": list(plan["changed_server_files"]),
-            }
+            try:
+                plan = self._page_source_plan()
+                payload["page_source"] = {
+                    "served_companion_commit": plan["served_companion"]["commit"],
+                    "latest_companion_commit": plan["latest_companion"]["commit"],
+                    "served_nexus_commit": plan["served_nexus"]["commit"],
+                    "latest_nexus_commit": plan["latest_nexus"]["commit"],
+                    "restart_required": plan["restart_required"],
+                    "changed_server_files": list(plan["changed_server_files"]),
+                }
+            except published_source.SourceError as error:
+                payload["page_source"] = {"error": str(error), "code": error.code}
         return self._json(200, payload)
 
     # @beacon[
@@ -2605,7 +2682,7 @@ class Handler(BaseHTTPRequestHandler):
             segments = args.get("reply_segments") if pairings.is_dan_door(door) else None
             owner = getattr(self.server, "mail", None) or Mail(store)
             row, created = owner.send(kind="steer", to=target, key=key, body=submitted,
-                delivery=args.get("delivery", "steer"), door=door, attested_actor=True,
+                delivery=args.get("delivery", "steer"), door=door, attested_actor=True, act="mail",
                 original_text=original,
                 reply_segments_json=json.dumps(segments, ensure_ascii=False) if segments is not None else None,
                 author_kind="dan_app" if pairings.is_dan_door(door) else "author_not_recorded")
@@ -2751,9 +2828,13 @@ class Handler(BaseHTTPRequestHandler):
         try:
             if self.command == "POST":
                 args = self._json_args(query)
-                key = args.get("key")
-                if not isinstance(key, str):
+                raw_key = args.get("key")
+                if not isinstance(raw_key, str):
                     raise ReaderError(400, "schema", "pin key required")
+                try:
+                    key = to_canonical(raw_key)
+                except MarkAddressError as error:
+                    raise ReaderError(400, "schema", str(error)) from error
                 if "mark" in args:
                     if args["mark"] not in ("keep", None):
                         raise ReaderError(400, "schema", "mark must be keep or null")
@@ -2775,7 +2856,128 @@ class Handler(BaseHTTPRequestHandler):
         finally:
             store.close()
 
+    def _history_copy(self, session):
+        """The archived row's recorded role and known program, from HistoryArchive.sessions(keys=). None when absent."""
+        found = getattr(self.server, "history_archive", _history_archive).sessions(keys=[session])
+        rows = [r for r in (found.get("claude") or []) + (found.get("opencode") or [])
+                if isinstance(r, dict) and (r.get("archived") or {}).get("key") == session]
+        if not rows:
+            return None
+        row = rows[0]
+        lineage = row.get("lineage") if isinstance(row.get("lineage"), dict) else {}
+        program = row.get("program") if isinstance(row.get("program"), str) else lineage.get("program")
+        if not (isinstance(program, str) and len(program) == 6 and program.isalnum() and program == program.upper()):
+            program = None
+
+        def recorded(name):
+            value = row.get(name)
+            return value if isinstance(value, str) and value else None
+
+        return {"key": session, "sessionRef": row.get("sessionRef"),
+                "scopeRef": ((row.get("scopes") or [{}])[0]).get("scopeRef"),
+                "fileEpoch": recorded("fileEpoch"), "title": row.get("title"), "program": program,
+                "role": recorded("role"), "displayRole": recorded("displayRole"),
+                "roleSource": recorded("roleSource"), "kind": recorded("kind"),
+                "ocRole": recorded("ocRole"),
+                "archivedBackend": "opencode" if session.startswith("opencode:") else "claude"}
+
+    @staticmethod
+    def _known_program(value):
+        if not isinstance(value, str):
+            return None
+        text = value.strip()
+        if re.fullmatch(r"[A-Z0-9]{6}", text):
+            return text
+        prefixed = re.fullmatch(r"program:([A-Z0-9]{6})", text)
+        if prefixed:
+            return prefixed.group(1)
+        bracket = re.fullmatch(r"\[ap:([A-Z0-9]{6})\]", text)
+        return bracket.group(1) if bracket else None
+
+    @staticmethod
+    def _binding_identity(session):
+        if not item_keys.SESSION.fullmatch(session):
+            return None
+        if session.startswith("opencode:"):
+            return {"kind": "opencode", "id": session.split(":", 1)[1]}
+        if session.startswith("antigravity:agy-"):
+            uid = session[len("antigravity:agy-"):]
+            return {"kind": "antigravity", "uuid": uid, "execution": "agy-" + uid, "agent": None}
+        uuid, _, agent = session[len("claude:cc-"):].partition("/agent-")
+        return {"kind": "claude", "uuid": uuid, "execution": "cc-" + uuid, "agent": agent or None}
+
+    def _binding_reply(self, code, outcome, descriptor=None, binding=None, error=None, status=None):
+        return self._json(code, {"schemaVersion": 1, "backend": "conversation", "outcome": outcome,
+                                 "descriptor": descriptor, "binding": binding, "error": error,
+                                 "status": status or outcome})
+
+    def _binding_descriptor(self, projection, session, scope, leaf, role, provenance, program, title, is_main):
+        role = role if isinstance(role, str) and role else "unknown"
+        return {"viewId": projection + ":" + session + ":" + (scope or "") + ":" + (leaf or ""),
+                "sessionKey": session,
+                "roleFacts": {"role": role, "provenance": provenance, "isManager": role.lower() == "manager", "isMain": bool(is_main)},
+                "program": self._known_program(program), "title": title if isinstance(title, str) else None,
+                "label": title if isinstance(title, str) else None}
+
+    def _binding_history(self, session, scope, leaf, file_epoch):
+        copy = self._history_copy(session)
+        if copy is None:
+            return self._binding_reply(404, "missing", error="no archived conversation for that key", status="missing")
+        if file_epoch and copy.get("fileEpoch") and file_epoch != copy["fileEpoch"]:
+            return self._binding_reply(409, "changedBinding", error="epoch does not match this archived conversation", status="stale-epoch")
+        descriptor = self._binding_descriptor("history", session, scope, leaf, copy.get("role"), copy.get("roleSource"),
+                                              copy.get("program"), copy.get("title"), scope in (None, "main"))
+        binding = {"projection": "history", "sessionKey": session, "sessionRef": copy.get("sessionRef"),
+                   "scopeRef": copy.get("scopeRef"), "fileEpoch": copy.get("fileEpoch"), "leaf": leaf}
+        return self._binding_reply(200, "ok", descriptor, binding)
+
     def _conversation_binding(self, query):
+        if self.command != "GET":
+            return self._binding_reply(405, "unavailable", error="read-only binding route", status="method")
+        try:
+            parsed = parse_qs(query, strict_parsing=True, keep_blank_values=False, max_num_fields=8)
+        except ValueError:
+            return self._binding_reply(400, "unavailable", error="binding query is malformed", status="schema")
+        if "projection" in parsed or "sessionKey" in parsed:
+            try:
+                if (set(parsed) - {"projection", "sessionKey", "scope", "leaf", "fileEpoch"}
+                        or any(len(v) != 1 or not v[0] or len(v[0]) > 512 for v in parsed.values())
+                        or "projection" not in parsed or "sessionKey" not in parsed):
+                    raise ReaderError(400, "schema", "binding takes projection, sessionKey, and optional scope, leaf, fileEpoch")
+                projection, session = parsed["projection"][0], parsed["sessionKey"][0]
+                scope = parsed.get("scope", [None])[0]
+                leaf = parsed.get("leaf", [None])[0]
+                file_epoch = parsed.get("fileEpoch", [None])[0]
+                if projection not in ("host", "native", "opencode", "history"):
+                    raise ReaderError(400, "schema", "projection must be host, native, opencode or history")
+                identity = self._binding_identity(session)
+                if (identity is None
+                        or (projection == "opencode" and identity["kind"] != "opencode")
+                        or (projection == "native" and identity["kind"] != "claude")
+                        or (projection == "host" and identity["kind"] not in ("claude", "antigravity"))):
+                    raise ReaderError(400, "schema", "projection does not match that session key")
+                if projection == "history":
+                    return self._binding_history(session, scope, leaf, file_epoch)
+                sid = identity["id"] if identity["kind"] == "opencode" else identity["execution"]
+                with request_room(self) as room:
+                    ans = room.session(sid)
+                if not ans.get("ok"):
+                    if ans.get("code") == "not_found":
+                        return self._binding_reply(404, "missing", error="no live conversation for that identity", status="missing")
+                    raise ReaderError(503, ans.get("code") or "unavailable", ans.get("message") or "room read failed")
+                row = ans["data"]
+                semantic = scope or ("agent:" + identity["agent"] if identity.get("agent") else "main")
+                descriptor = self._binding_descriptor(
+                    projection, session, semantic, leaf, row.get("role"), "room",
+                    row.get("program"), row.get("title") or sid, semantic == "main")
+                binding = {"projection": projection, "sessionKey": session, "sessionRef": sid,
+                           "scopeRef": semantic, "fileEpoch": None, "leaf": leaf}
+                return self._binding_reply(200, "ok", descriptor, binding)
+            except ReaderError as error:
+                outcome = ("missing" if error.code == 404 or error.status == "missing" else
+                           "changedBinding" if error.code == 409 or error.status in ("stale", "stale-epoch", "changed-index")
+                           else "unavailable")
+                return self._binding_reply(error.code, outcome, error=str(error), status=error.status)
         args = self._query(query)
         sid = args.get("session") or args.get("id")
         if not sid:
@@ -2813,9 +3015,55 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json(200, pane_program_cards.program_card(room, args["core"]))
             return self._json(200, pane_program_cards.snapshot(room))
 
+    def _history_connected(self):
+        """Nonblocking viewer-only poll/peek at any descriptor; never consumes bytes or cancels native work."""
+        try:
+            readable = select.POLLIN | select.POLLRDNORM | select.POLLRDBAND | select.POLLHUP | select.POLLERR
+            poller = select.poll()
+            poller.register(self.connection, readable | select.POLLPRI)
+            events = poller.poll(0)
+            ready = events[0][1] if events else 0
+            if ready & (select.POLLNVAL | select.POLLPRI):
+                return False
+            return not (ready & readable) or self.connection.recv(1, socket.MSG_PEEK) != b""
+        except (OSError, ValueError):
+            return False
+
+    @contextmanager
+    def _observation(self, reader):
+        """Bind this thread's connected-viewer peek without taking reader.lock."""
+        if not self._history_connected():
+            raise HistoryRequestGone()
+        operation = getattr(reader, "_operation", None)
+        previous = getattr(operation, "start_check", None) if operation is not None else None
+        if operation is not None:
+            operation.start_check = self._history_connected
+        try:
+            yield
+        finally:
+            if operation is not None:
+                operation.start_check = previous
+
     def _history_route(self, path, query):
-        owner = getattr(self.server, "history_archive", _history_archive)
-        return self._send(200, encode_answer(owner.route(path, query)))
+        try:
+            if self.command != "GET":
+                raise ReaderError(405, "method", "read-only History route")
+            owner = getattr(self.server, "history_archive", _history_archive)
+            try:
+                with self._observation(owner):
+                    answer = owner.route(path, query)
+                if not self._history_connected():
+                    raise HistoryRequestGone()
+            except HistoryRequestGone:
+                self.close_connection = True
+                return
+            body = encode_answer(answer)
+            if path == "/api/history/events" and len(body) > TOOL_PART_LIMIT:
+                raise ReaderError(413, "response-limit", "History events exceed 8 MiB; not cropped")
+            return self._send(200, body)
+        except ReaderError as error:
+            return self._json(error.code, {"schemaVersion": 1, "backend": "history",
+                                           "status": error.status, "error": str(error)})
 
     def _source(self, session):
         """Choose this request's conversation copy once from Room and verified History facts."""
@@ -3156,15 +3404,18 @@ class Handler(BaseHTTPRequestHandler):
         else:
             args = self._query(query)
         if path == "/api/opencode/programs":
+            override = getattr(self.server, "opencode_programs", None)
+            if override is not None:
+                return self._json(200, override.programs())
             from opencode_programs import OpenCodePrograms
             with request_room(self) as room:
                 rows = room_items(room, "open_sessions", engine="opencode")
             return self._json(200, OpenCodePrograms().programs(
                 view=args.get("view", "all"), open_ids=[row["id"] for row in rows]))
+        sid = args.get("id") or args.get("session")
         if path == "/api/opencode/glance":
             from opencode_programs import OpenCodePrograms
             return self._json(200, OpenCodePrograms().glance(sid))
-        sid = args.get("id") or args.get("session")
         if path == "/api/opencode/events":
             backend, address, facts = self._source(sid)
             return self._json(200, self._item_read_page(backend, address))
@@ -3208,23 +3459,40 @@ class Handler(BaseHTTPRequestHandler):
         commit, separator, rel = path.removeprefix("/src/companion/").partition("/")
         if not separator or not re.fullmatch(r"[0-9a-f]{40}", commit) or not rel:
             raise ReaderError(404, "not_found", "companion asset not found")
-        repo_root = self._resolve_commit_root("opencode-companion", commit, "companion_source")
-        if repo_root is None:
-            raise ReaderError(404, "not_found", "companion snapshot not found")
+        is_shared = rel in ("tool-record-text.js", "tool-preview-core.js")
         is_v2 = rel.startswith("v2/")
         asset_rel = rel.removeprefix("v2/") if is_v2 else rel
-        package = "manager-v2" if is_v2 and asset_rel != "tag-filter.js" else "transcription-pane"
-        base_root = (repo_root / package / "static").resolve()
-        target = (base_root / asset_rel).resolve()
-        if base_root not in target.parents or target.suffix.lower() == ".html":
-            raise ReaderError(404, "not_found", "companion asset not found")
+
+        def locate(repo_root):
+            if is_shared:
+                base_root = (repo_root / "chrome-extension" / "codenomad-session-watcher").resolve()
+                target = (base_root / rel).resolve()
+                return target if base_root in target.parents else None
+            package = "manager-v2" if is_v2 and asset_rel != "tag-filter.js" else "transcription-pane"
+            base_root = (repo_root / package / "static").resolve()
+            target = (base_root / asset_rel).resolve()
+            if base_root not in target.parents or target.suffix.lower() == ".html":
+                return None
+            return target
+
         try:
-            data = target.read_bytes()
-        except FileNotFoundError as error:
-            raise ReaderError(404, "not_found", "companion asset not found") from error
+            loaded = self._read_published_asset("opencode-companion", commit, "companion_source", locate)
         except OSError as error:
             raise ReaderError(503, "asset_read_failed", str(error)) from error
-        ctype = mimetypes.guess_type(target.name)[0] or "application/octet-stream"
+        if loaded is None:
+            raise ReaderError(404, "not_found", f"companion commit {commit} not found")
+        if loaded is False:
+            raise ReaderError(404, "not_found", "companion asset not found")
+        target, data = loaded
+        if is_shared:
+            ctype = "text/javascript; charset=utf-8"
+        else:
+            ctype = mimetypes.guess_type(target.name)[0]
+            if ctype is None and target.suffix.lower() == ".webmanifest":
+                ctype = "application/manifest+json"
+            ctype = ctype or "application/octet-stream"
+            if ctype.startswith("text/") or ctype.endswith("javascript"):
+                ctype += "; charset=utf-8"
         return self._send(200, data, ctype, cache_control=IMMUTABLE_CACHE_CONTROL)
 
     def _serve_html(self, parsed):
@@ -3232,24 +3500,37 @@ class Handler(BaseHTTPRequestHandler):
             raise ReaderError(405, "method", "page is GET only")
         relative = parsed.path.lstrip("/")
         if relative not in HTML_ROUTE_MAP:
-            # Unpinned direct static modules use the same process snapshot.
-            target = (STATIC / relative).resolve()
-            if STATIC.resolve() in target.parents and target.is_file() and target.suffix.lower() != ".html":
-                return self._send(200, target.read_bytes(),
-                    mimetypes.guess_type(target.name)[0] or "application/octet-stream")
             raise ReaderError(404, "not_found", "page not found")
+        html_name = HTML_ROUTE_MAP[relative]
         store = getattr(self.server, "source_store", None)
         if store is not None:
-            plan = self._page_source_plan(parsed.query)
+            try:
+                plan = self._page_source_plan(parsed.query)
+            except published_source.SourceError as error:
+                return self._json(503, {"error": str(error), "code": error.code})
             companion, nexus, extra = plan["served_companion"], plan["served_nexus"], plan["extra_meta"]
+            base = (pathlib.Path(companion["root"]) / "transcription-pane" / "static").resolve()
         else:
             companion = getattr(self.server, "companion_source", None)
             nexus = getattr(self.server, "nexus_source", None)
             extra = None
-        base = pathlib.Path(companion["root"]) / "transcription-pane" / "static" if companion else STATIC
-        document = (base / HTML_ROUTE_MAP[relative]).read_bytes()
-        return self._send(200, published_source.asset_document(document, companion, nexus, extra_meta=extra),
-                          "text/html; charset=utf-8")
+            base = STATIC.resolve()
+            if isinstance(companion, dict) and companion.get("root"):
+                candidate = (pathlib.Path(companion["root"]) / "transcription-pane" / "static").resolve()
+                if (candidate / html_name).is_file():
+                    base = candidate
+        target = (base / html_name).resolve()
+        if base not in target.parents or not target.is_file():
+            return self._json(404, {"error": "not found"})
+        try:
+            document = target.read_bytes()
+        except FileNotFoundError:
+            return self._json(404, {"error": "not found"})
+        try:
+            stamped = published_source.asset_document(document, companion, nexus, extra_meta=extra)
+        except ValueError as error:
+            return self._json(503, {"error": str(error)})
+        return self._send(200, stamped, "text/html; charset=utf-8")
 
     def _dispatch(self):
         parsed = urlsplit(self.path)
@@ -3317,21 +3598,28 @@ class Handler(BaseHTTPRequestHandler):
     #   id=opc-pane@Handler._route,
     #   slice_labels=opc-pane,opc-app-surface,
     #   kind=ast,
-    #   comment=The single HTTP entry verifies the credential door and exact write class, counts in-flight mutations, dispatches V2 in process, and reports every read or producer failure by name.,
+    #   comment=The single HTTP entry verifies the credential door and exact write class, counts in-flight mutations, records per-request wall/CPU timing to pane_sampler, dispatches V2 in process, and reports every read or producer failure by name.,
     # ]
     def _route(self):
+        started = time.monotonic()
+        cpu = time.thread_time()
+        self._reply_status = None
+        self._reply_bytes = 0
         self._verified_door = None
         self._conversation_sources = {}
         path = urlsplit(self.path).path
         counted = False
         try:
             self._request_door()
-            if self.command in ("POST", "PUT", "PATCH", "DELETE"):
+            if self.command in ("POST", "PUT", "PATCH", "DELETE") and not path.startswith("/api/history/"):
                 self._admit_write(path)
                 counted = path in MUTATION_PATHS or path.startswith("/api/marks/")
             if counted:
                 _activity.begin(path)
             return self._dispatch()
+        except MarkMigrationPendingError as error:
+            return self._json(503, {"schemaVersion": 1, "status": "mark_migration_pending", "error": str(error)},
+                              headers={"Retry-After": "5"})
         except (ReaderError, ToolError) as error:
             return self._json(error.code, {"schemaVersion": 1, "ok": False,
                 "status": getattr(error, "status", "request"), "error": str(error)})
@@ -3353,8 +3641,19 @@ class Handler(BaseHTTPRequestHandler):
         finally:
             if counted:
                 _activity.end(path)
+            sampler = getattr(getattr(self, "server", None), "pane_sampler", None)
+            if sampler is not None:
+                sampler.record(path, self.command, self._reply_status, time.monotonic() - started,
+                               time.thread_time() - cpu, self._reply_bytes,
+                               self.headers.get("X-Pane-Tab") or self.headers.get("X-Four-Tab"),
+                               threading.active_count())
 
     def do_OPTIONS(self):
+        path = urlsplit(self.path).path
+        if path.startswith("/api/history/"):
+            return self._json(403, {"schemaVersion": 1, "backend": "history",
+                                    "status": "preflight_not_admitted",
+                                    "error": "History routes grant no cross-origin preflight"})
         return self._json(403, {"status": "preflight_not_admitted", "error": "no cross-origin preflight"})
 
     do_GET = do_POST = do_PUT = do_PATCH = do_DELETE = do_HEAD = _route

@@ -137,12 +137,12 @@ def test_v2_marks_post_on_loopback_is_refused_by_the_dan_door(app):
 def test_neon_sessions_shows_rows_os_list_and_safe_to_sign_in_conjunction(app):
     _ensure_store()
     _write("INSERT INTO sessions (id, engine, role, holds_seat, covered_seq, close_on_done, pid, pid_start, "
-           "boot_id) VALUES (?, 'antigravity', 'worker', 0, 0, 0, 424242, 99, 'b')", (NEON_ALIVE,))
+           "boot_id) VALUES (?, 'antigravity', 'worker', 0, 0, 0, 424242, 99, 'old-boot')", (NEON_ALIVE,))
     _write("INSERT INTO sessions (id, engine, role, holds_seat, covered_seq, close_on_done) "
            "VALUES (?, 'antigravity', 'worker', 0, 0, 0)", (NEON_GONE,))
     httpd, base = app
 
-    # One live OS process for our user, whatever its witness: the AND passes only when both sides are empty.
+    # One live OS process for our user, whatever its witness: the AND passes only when both sides are clear.
     witness = {"startTicks": 1, "bootId": "b"}
     httpd.antigravity_processes = lambda: [{"pid": 515151, "executable": "/usr/bin/antigravity", **witness}]
     status, payload = _get(base, "/api/neon/sessions")
@@ -150,9 +150,14 @@ def test_neon_sessions_shows_rows_os_list_and_safe_to_sign_in_conjunction(app):
     assert [row["id"] for row in payload["sessions"]] == [NEON_ALIVE, NEON_GONE]
     assert any(row["pid"] == 515151 for row in payload["processes"])
 
+    # With processes empty but NEON_GONE lacking an OS witness (process == 'not known'), safeToSignIn stays False.
     httpd.antigravity_processes = lambda: []
-    _write("UPDATE sessions SET pid = NULL, pid_start = NULL, boot_id = NULL WHERE id = ?", (NEON_ALIVE,))
+    status, payload = _get(base, "/api/neon/sessions")
+    assert status == 200 and payload["safeToSignIn"] is False
+
+    # Once every open Neon row carries a gone OS witness and no OS Antigravity process exists, safeToSignIn is True.
+    _write("UPDATE sessions SET pid = 424243, pid_start = 99, boot_id = 'old-boot' WHERE id = ?", (NEON_GONE,))
     status, payload = _get(base, "/api/neon/sessions")
     assert status == 200
-    assert payload["sessions"][0]["process"] != "alive"
+    assert all(row["process"] == "gone" for row in payload["sessions"])
     assert payload["safeToSignIn"] is True

@@ -135,12 +135,15 @@ def test_every_status_request_reads_the_core_and_the_engine_again():
     reader.status()
     reader.status()
     assert engine.calls == 2
-    assert [call for call in room.calls if call[0] == 'seat'] == [('seat', 'role:inbox'), ('seat', 'role:inbox')]
+    assert [call for call in room.calls if call[0] == 'seat'] == [
+        ('seat', 'role:inbox'), ('seat', 'role:allocator'),
+        ('seat', 'role:inbox'), ('seat', 'role:allocator')]
 
 
-def test_an_empty_standing_role_declaration_is_refused_by_name(monkeypatch):
-    import usage_db_sources
-    monkeypatch.setattr(usage_db_sources, 'standing_roles', lambda: {})
+def test_an_empty_standing_role_declaration_is_refused_by_name(tmp_path, monkeypatch):
+    empty = tmp_path / 'standing_roles.toml'
+    empty.write_text('[role.primary]\nadopt = "manager-sessions"\n', encoding='utf-8')
+    monkeypatch.setenv('OC_STANDING_ROLES', str(empty))
     with pytest.raises(standing_agents.StandingError, match='declared no held standing roles'):
         standing_agents.standing_roles()
 

@@ -1263,10 +1263,10 @@ class ClaudeFacade:
         """Keep identity and one intent together on the control lane."""
         if action not in ('interrupt', 'apply_effort', 'resume_model'):
             raise ReaderError(400, 'schema', 'Manager control is interrupt, apply_effort or resume_model')
-        is_agy = state.get('engine') == 'antigravity'
         state, result = self._manager_identity(targetRef, executionId, generation,
                                                mutation=action in ('interrupt', 'apply_effort'),
                                                action='control')
+        is_agy = state.get('engine') == 'antigravity'
         if action == 'resume_model':
             # A model change is a new generation through U2-P5's one admitted resume, never an
             # in-place mutation of the running conversation.
@@ -1312,8 +1312,10 @@ class ClaudeFacade:
         if not self._has_live(targetRef):
             raise ReaderError(409, 'stale', 'host handle expired; reselect before reconnect')
         kind, (execution, expected) = self._get_target(targetRef)
-        if execution != executionId or type(generation) is not int or generation < 1 or expected != generation:
+        if execution != executionId or type(generation) is not int or generation < 1:
             raise ReaderError(409, 'target-mismatch', 'exact registered execution and expected generation required')
+        if expected != generation:
+            raise ReaderError(409, 'stale-generation', 'generation changed; reselect before reconnect')
         row = self._record(execution)
         current = row.get('generation')
         if type(current) is not int or current != generation:

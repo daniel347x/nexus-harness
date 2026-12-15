@@ -17,10 +17,12 @@ by a caller's clock.
 """
 from __future__ import annotations
 
+import os
 from pathlib import Path
 import subprocess
 import sys
 import time
+import tomllib
 
 REPO = Path(__file__).resolve().parents[1]
 OC_SH = REPO / 'scripts' / 'oc.sh'
@@ -41,9 +43,11 @@ from engine.room import Room  # noqa: E402
 class StandingError(Exception):
     """A refused request (its query) or an unreadable core answer, with the HTTP code the route answers."""
 
-    def __init__(self, code, message):
-        super().__init__(message)
+    def __init__(self, code, *messages):
+        text = messages[-1] if messages else ''
+        super().__init__(text)
         self.code = code
+        self.kind = messages[0] if len(messages) > 1 else None
 
 
 def open_room():
@@ -51,15 +55,23 @@ def open_room():
     return Room.open()
 
 
-def standing_roles():
-    """The held standing roles declared by config/standing_roles.toml, newest declaration first-class.
+def standing_roles(path=None):
+    """The held standing roles declared by config/standing_roles.toml (OC_STANDING_ROLES aware).
 
-    One source (``usage_db_sources.standing_roles``, the same reading the allocator and Tokens use): a role
-    added to the file appears here with no code edit. An empty answer is refused by name, never shown as
-    "no standing roles".
+    A role added to the file appears here with no code edit. An unreadable or empty declaration is
+    refused by name, never shown as "no standing roles".
     """
-    from usage_db_sources import standing_roles as declared
-    roles = tuple(sorted(declared()))
+    raw_path = path if path is not None else (os.environ.get('OC_STANDING_ROLES') or (REPO / 'config' / 'standing_roles.toml'))
+    try:
+        data = tomllib.loads(Path(raw_path).read_text(encoding='utf-8'))
+    except (OSError, ValueError) as error:
+        raise StandingError(503, 'unavailable',
+                            f'config/standing_roles.toml could not be read: {error}') from None
+    table = data.get('role') if isinstance(data, dict) else None
+    roles = tuple(sorted(
+        name for name, entry in (table.items() if isinstance(table, dict) else ())
+        if isinstance(entry, dict) and not entry.get('adopt') and not entry.get('elect')
+    ))
     if not roles:
         raise StandingError(503, 'unavailable',
                             'config/standing_roles.toml declared no held standing roles; no role is shown')
@@ -143,7 +155,7 @@ def _role_reading(room, name):
 #   id=opc-pane@StandingAgents,
 #   slice_labels=opc-pane,opc-allocator-agent,opc-app-surface,
 #   kind=ast,
-#   comment=GET /api/standing-agents and its inbox log's owner, read fresh per request: every held role (config/standing_roles.toml via usage_db_sources.standing_roles, never a hardcoded pair) through Room.seat + Room.session (covering while an open holder holds the seat with a live process; stopped when none, closing or gone; unknown when its process cannot be read), the engine loop through systemctl show oc-engine, and the inbox history through Room.messages for role:inbox. Zero cache, TTL, worker thread, child status read or private event log; an unreadable core or declaration answers by name.,
+#   comment=GET /api/standing-agents and its inbox log's owner, read fresh per request: every held role from config/standing_roles.toml (OC_STANDING_ROLES aware, never a hardcoded pair) through Room.seat + Room.session (covering while an open holder holds the seat with a live process; stopped when none, closing or gone; unknown when its process cannot be read), the engine loop through systemctl show oc-engine, and the inbox history through Room.messages for role:inbox. Zero cache, TTL, worker thread, child status read or private event log; an unreadable core or declaration answers by name.,
 # ]
 class StandingAgents:
     def __init__(self, *, room=None, roles=None, clock=None, engine=None):

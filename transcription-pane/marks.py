@@ -598,6 +598,10 @@ class LegacyKind(Kind):
     def envelope(self, revision, entries):
         return {'schemaVersion': 1, 'kind': self.name, 'revision': revision, 'entries': json.loads(json.dumps(entries))}
 
+    def apply_changes(self, changes):
+        """Run the store's own batch for checked changes; a store that needs caller attestation overrides this."""
+        return self.store.apply_batch(changes)
+
     def write(self, shard, body):
         """One promised batch: every key validates first, then one store batch callback applies
         them all and publishes once under the store's existing locks. A published batch answers
@@ -615,7 +619,7 @@ class LegacyKind(Kind):
             raise MarkError(404, 'missing', str(error)) from None
         except ValueError as error:
             raise MarkError(400, 'schema', str(error)) from None
-        batch = self.store.apply_batch(changes)
+        batch = self.apply_changes(changes)
         if 'read_failure' in batch:
             detail = batch['read_failure'] or 'not a JSON object'
             raise MarkError(502, 'read-failure', f'{self.name} cannot be read: {detail}')
@@ -699,7 +703,7 @@ def star_entries(marks):
 #   id=opc-marks@StarsKind,
 #   slice_labels=opc-pane,opc-marks,opc-history,
 #   kind=ast,
-#   comment=Program and session stars kind over mark_marks(kind='star'|'keep') behind POST /api/marks/stars: every read opens one request-scoped MarkStore.reader() read (star_entries) of the store's own active stars, their active Keep rows and the stars revision counter, with no process-wide snapshot; writes delegate through inherited PinsKind to SessionPins.apply_batch (one outer MarkStore.batch transaction) with no post-write refresh. Empty object stars (restoring a retained program entry including retained_keep), {mark: 'keep' | null} sets or clears Keep on an active star only, and null unstars (retaining programs, deleting sessions).,
+#   comment=Program and session stars kind over mark_marks(kind='star'|'keep') behind POST /api/marks/stars: every read opens one request-scoped MarkStore.reader() read (star_entries) of the store's own active stars, their active Keep rows and the stars revision counter, with no process-wide snapshot; writes delegate through inherited PinsKind to SessionPins.apply_batch as the attested App unit (one outer MarkStore.batch transaction) with no post-write refresh. Empty object stars (restoring a retained program entry including retained_keep), {mark: 'keep' | null} sets or clears Keep on an active star only, and null unstars (retaining programs, deleting sessions).,
 # ]
 class StarsKind(PinsKind):
     """Program/session stars with pure class descriptors, Keep and retained-on-unstar program lineage."""
@@ -711,6 +715,10 @@ class StarsKind(PinsKind):
     what = 'Star'
     ops = ('set', 'keep', 'clear')
     storage_key = 'stars'
+
+    def apply_changes(self, changes):
+        """App star writes run as the attested oc-manager-app unit: the verified Dan door authorised the caller."""
+        return self.store.apply_batch(changes, attested_actor=True)
 
     def read(self, shard, rev, *, uncached=False):
         """The stars document from one request-scoped read; a matching rev is answered unchanged."""

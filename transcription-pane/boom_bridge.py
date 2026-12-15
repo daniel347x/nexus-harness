@@ -393,7 +393,7 @@ class BoomBridge:
         except StaleBuildError as error:
             raise BoomError(503, f'the Boom answer was read, but Boom.touch could not run: {error}',
                             detail_code='store_unavailable') from None
-        except (BoomAnswerError, StoreError, sqlite3.Error, OSError) as error:
+        except (BoomAnswerError, StoreError, sqlite3.Error, OSError, RuntimeError) as error:
             raise BoomError(502, f'the Boom answer was read, but Boom.touch failed: {type(error).__name__}: {error}',
                             detail_code='store_unavailable') from None
 
@@ -456,7 +456,9 @@ class BoomBridge:
         if not isinstance(run_id, str) or not run_id:
             raise BoomError(502, 'Boom.enqueue_run answered without a run id', detail_code='boom_enqueue_unavailable')
         if not isinstance(row.get('state'), str) or not row.get('state'):
-            row = dict(self._read_optional('boom_run', run_id) or {})   # the owner's own run row, never an assumption
+            found = self._read_optional('boom_run', run_id) or {}
+            data = found.get('data') if isinstance(found, dict) else None
+            row = dict(data) if isinstance(data, dict) else {}   # the owner's own run row, never an assumption
         state = row.get('state') if isinstance(row.get('state'), str) and row.get('state') else 'not known'
         return 202, self._served({'schemaVersion': SCHEMA, 'status': 'ok', 'mode': mode, 'handle': handle,
                                   'operationId': operation, 'runId': run_id, 'state': state}, False)
@@ -466,7 +468,7 @@ class BoomBridge:
     def _cast(self, handle):
         """Display the static cast and declared defaults; the run owner alone applies program policy."""
         import oc_backend
-        from oc_view_research import BOOM_ROLES, _registered_quick, non_chinese_agent
+        from oc_view_research import STAGE_LADDERS, _registered_quick
         candidates = [spec.name for spec in agent_catalog.load_catalog().values() if spec.name.startswith('quick-')]
         for agent in sorted(oc_backend.native_quick_workers()):
             if agent not in candidates:
@@ -479,20 +481,18 @@ class BoomBridge:
                 model, level = _agent_spec(agent)
             except SystemExit:
                 continue
-            allowed = non_chinese_agent(agent)
             problem = _cast_problem(agent)
-            entries.append({'agent': agent, 'model': model, 'level': level, 'nonChinese': allowed,
+            entries.append({'agent': agent, 'model': model, 'level': level, 'nonChinese': None,
                             'runnable': problem is None, 'reason': problem})
         entries.sort(key=lambda row: (row['model'], row['level'] or '', row['agent']))
         defaults = {}
         for role in ('answerer', 'gatherer'):
-            agent = BOOM_ROLES[role][3]
+            agent = STAGE_LADDERS[role][2]
             problem = _cast_problem(agent)
             row = {'agent': agent, 'model': None, 'level': None, 'nonChinese': None,
                    'runnable': problem is None, 'reason': problem}
             if problem is None:
                 row['model'], row['level'] = _agent_spec(agent)
-                row['nonChinese'] = non_chinese_agent(agent)
             defaults[role] = row
         return {'schemaVersion': SCHEMA, 'mode': 'cast', 'status': 'ok', 'handle': handle,
                  'companyFacing': None, 'entries': entries, 'defaults': defaults}

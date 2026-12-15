@@ -10,7 +10,7 @@ from pathlib import Path
 import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from _mark_store_fixture import scenario, seed_mark  # noqa: E402  (also sets the pane and scripts paths)
+from _mark_store_fixture import T0, scenario, seed_mark  # noqa: E402  (also sets the pane and scripts paths)
 
 import marks  # noqa: E402
 from bookmarks import Bookmarks  # noqa: E402
@@ -28,14 +28,16 @@ def store(tmp_path, monkeypatch):
 
 def test_stars_kind_answers_the_store_rows_with_no_hub(store):
     """The stars document is the store's own active star and Keep rows under its own stars counter."""
-    seed_mark(store, PROGRAM, 'star')
-    seed_mark(store, PROGRAM, 'keep')
-    seed_mark(store, SESSION, 'star')
+    from engine.mark.addresses import to_canonical
+
+    seed_mark(store, to_canonical(PROGRAM), 'star')
+    seed_mark(store, to_canonical(PROGRAM), 'keep')
+    seed_mark(store, to_canonical(SESSION), 'star')
     kind = marks.StarsKind(SessionPins())
     reply = kind.read(None, None)
     assert reply == {'schemaVersion': 1, 'kind': 'stars', 'revision': '0',
-                     'entries': {PROGRAM: {'pinned_at': 1000.0, 'mark': 'keep'},
-                                 SESSION: {'pinned_at': 1000.0}}}
+                     'entries': {PROGRAM: {'pinned_at': T0, 'mark': 'keep'},
+                                 to_canonical(SESSION): {'pinned_at': T0}}}
     assert marks.StarsKind(SessionPins()).read(None, '0')['unchanged'] is True
     assert kind.read(None, 'stale')['entries'] == reply['entries']
 

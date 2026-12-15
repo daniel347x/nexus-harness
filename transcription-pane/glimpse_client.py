@@ -380,7 +380,8 @@ class GlimpseClient:
         _view_timing_event("client construction start")
         try:
             self.url = mcp_url() if url is None else url
-            self._secret = token() if token is None else token
+            reader = globals()["token"]
+            self._secret = reader() if token is None else token
         except GlimpseError:
             raise
         except _ENDPOINT_ERRORS as error:

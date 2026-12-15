@@ -110,12 +110,31 @@ def admitted_start(*, system, user, model, effort, output_tokens=None, gone=None
 #   id=note-writer@_parse_writer_result,
 #   slice_labels=opc-pane,opc-boom,
 #   kind=ast,
-#   comment=Recognizes one typed WriterResult in a reply's text: schema_version 1 with a valid note_parts list (kind, authorship_source, text, source_refs). Returns only the typed fields, or None for ordinary prose, so the writer's own text and route evidence stay exactly as they were.,
+#   comment=Recognizes one typed WriterResult in a reply's text (the JSON object whole or trailing after prose): schema_version 1 with a valid note_parts list (kind, authorship_source, text, source_refs). Returns only the typed fields, or None for ordinary prose, so the writer's own text and route evidence stay exactly as they were.,
 # ]
-def _parse_writer_result(text):
-    """The typed fields of one WriterResult reply, or None; never rewrites the reply's own text."""
+def _typed_payload(text):
+    """Parse one JSON object from a reply's text: whole text or the last complete object after prose."""
     try:
-        parsed = json.loads(text.strip())
+        return json.loads(text.strip())
+    except (ValueError, TypeError, RecursionError):
+        pass
+    decoder = json.JSONDecoder()
+    for index in range(len(text) - 1, -1, -1):
+        if text[index] != '{':
+            continue
+        try:
+            parsed, end = decoder.raw_decode(text, index)
+        except (ValueError, RecursionError):
+            continue
+        if isinstance(parsed, dict) and not text[end:].strip():
+            return parsed
+    return None
+
+
+def _parse_writer_result(text):
+    """The typed fields of one WriterResult reply (whole or trailing JSON after prose), or None; never rewrites the reply's own text."""
+    try:
+        parsed = _typed_payload(text)
     except (ValueError, TypeError, RecursionError):
         return None
     if not isinstance(parsed, dict) or parsed.get('schema_version') != 1 or type(parsed.get('schema_version')) is not int:
@@ -144,14 +163,14 @@ def _usage(value):
 #   id=opc-pane@note_writer.write,
 #   slice_labels=opc-pane,opc-boom,
 #   kind=ast,
-#   comment=Validates efforts, the optional positive-int output_tokens and the Claude reply model ids through the shared models catalog, then dispatches through the injectable admitted Claude start or the OpenCode stateless text route. Preserve the exact system and user strings, the page's gone cancellation and plain WriterError failures; never substitute a tool-enabled turn, a child process or a second transport.,
+#   comment=Validates efforts, the optional positive-int output_tokens (a signed 64-bit integer) and the Claude reply model ids through the shared models catalog, then dispatches through the injectable admitted Claude start or the OpenCode stateless text route. Preserve the exact system and user strings, the page's gone cancellation and plain WriterError failures; never substitute a tool-enabled turn, a child process or a second transport.,
 # ]
 def write(system, user, model, effort, *, gone=None, output_tokens=None, start=None, clock=time.monotonic):
     """Run on the selected route and return truthful route evidence or a safe WriterError."""
     efforts = model_catalog.canonical_efforts()
     if effort not in efforts:
         raise WriterError(400, 'schema', 'thinking must be one of ' + ', '.join(efforts), detail_code='writer_invalid_request')
-    if output_tokens is not None and (type(output_tokens) is not int or output_tokens <= 0):
+    if output_tokens is not None and (type(output_tokens) is not int or not 0 < output_tokens < 2**63):
         raise WriterError(400, 'schema', 'output tokens must be a positive integer',
                           detail_code='writer_invalid_request')
     try:

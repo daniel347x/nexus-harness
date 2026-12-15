@@ -73,7 +73,7 @@ def program(core: str, *, clock=time.time) -> dict:
 #   id=opc-pane@sessions,
 #   slice_labels=opc-pane,opc-host-callers,
 #   kind=ast,
-#   comment=GET /api/telemetry?sid=… computed at the request through oc_telemetry's own per-session pane computation: each session's entry exactly as that reader recorded it, and one problems row per session the ledger could not answer. No live marker reclassified from timestamps. One unreadable session never loses its group; a failed inventory answers 503 by name.,
+#   comment=GET /api/telemetry?sid=… computed at the request through oc_telemetry's own per-session pane computation: each session's entry exactly as that reader recorded it, and one problems row per session the ledger could not answer (when every requested session fails, the ledger refusal answers 503 by name). No live marker reclassified from timestamps. One unreadable session never loses its group; a failed inventory answers 503 by name.,
 # ]
 def sessions(sids: list[str], *, clock=time.time) -> dict:
     """Sessions outside any program, read and computed for this request."""
@@ -82,18 +82,21 @@ def sessions(sids: list[str], *, clock=time.time) -> dict:
         inventory = telemetry.Inventory()
     except LEDGER_ERRORS as error:
         raise _unavailable(error) from None
-    entries, problems = {}, []
+    entries, problems, failures = {}, [], []
     try:
         for sid in sids:
             try:
                 entry = telemetry.pane_session(inventory, sid)
             except (sqlite3.Error, OSError, RuntimeError) as error:
                 problems.append({"sid": sid, "error": (str(error) or type(error).__name__)[:200]})
+                failures.append(error)
                 continue
             if entry is not None:
                 entries[sid] = entry
     finally:
         if inventory.con is not None:
             inventory.con.close()
+    if failures and not entries:
+        raise _unavailable(failures[-1]) from None
     return {"schemaVersion": SCHEMA, "backend": "telemetry", "program": None, "asOf": clock(), "computedAt": clock(),
             "status": "complete", "problems": problems, "sessions": entries}

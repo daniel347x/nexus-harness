@@ -57,8 +57,10 @@ def test_annual_enrollment_is_refused_by_name():
     {'account': '../third'}, {'flowId': 'short'}, {'flowId': 'has space'}, {'extra': 1},
 ])
 def test_an_invalid_request_is_refused_before_any_flow(change):
+    body = request('start')
+    body.update(change)
     with pytest.raises(claude_renewal.ReaderError) as caught:
-        claude_renewal.LoginRenewals(monthly=flow_that()[0]).request(request('start', **change))
+        claude_renewal.LoginRenewals(monthly=flow_that()[0]).request(body)
     assert caught.value.code == 400
 
 

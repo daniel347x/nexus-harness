@@ -32,4 +32,4 @@ def test_the_deleted_writer_sources_name_is_replaced_by_a_named_room_adapter():
     import view_writer
     assert hasattr(view_writer, 'RoomWriterSources') and not hasattr(view_writer, 'WriterSources')
     assert 'class RoomWriterSources' in SOURCE
-    assert 'self._copies' not in SOURCE, 'no cached owner state on the adapter' 
+    assert 'self._copies' not in SOURCE, 'no cached owner state on the adapter'

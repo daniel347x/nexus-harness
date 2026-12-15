@@ -106,8 +106,8 @@ def test_note_context_takes_one_source_and_never_falls_back() -> None:
         raise claude_reader.ReaderError(502, "read-failure", "the copy could not be read")
 
     try:
-        note_context.build("item:claude:cc-x@m/1", {"availability": "full"}, {"kind": "call"},
-                           ("claude", ["cc-x"]), failing_read_page, "whole", 50 * 1024)
+        note_context.build(f"item:claude:cc-{UUID}@m/1", {"availability": "full"}, {"kind": "call"},
+                           ("claude", ["cc-" + UUID]), failing_read_page, "whole", 50 * 1024)
     except claude_reader.ReaderError as error:
         assert error.status == "read-failure"
     else:

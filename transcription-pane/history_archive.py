@@ -49,6 +49,7 @@ from claude_reader import ReaderError, folder_role  # noqa: E402
 from opencode_conversation import encoded, text_bytes  # noqa: E402
 from opencode_programs import GLANCE_MESSAGES, SESSION_ID, glance_messages, opencode_row  # noqa: E402
 
+TABLES = ('meta', 'sessions', 'bodies', 'units')   # §3.3; later schema versions only add (§3.7)
 PAGE_UNITS, MAX_UNITS = 24, 100
 MAX_KEYS = 80
 PARAM_LIMIT = 4096
@@ -70,9 +71,12 @@ ROUTES = {'/api/history/programs': ('before', 'limit'), '/api/history/sessions':
           '/api/history/glance': ('key',), '/api/history/events': ('key', 'fileEpoch', 'fromSeq', 'cursor'),
           '/api/history/trimmed': ()}
 UNIT_COLUMNS = 'unit_key, kind, program_core, first_at, last_at, sessions, cost_usd, sealed_at'
-SESSION_COLUMNS = ('key, unit_key, backend, id, native_uuid, parent_key, kind, title, chosen_name, cwd, created_at, '
-                   'last_at, models_json, turn_facts_json, telemetry_json, source_json, body_sha256, archived_at, '
-                   'pruned_at, role, is_subagent, agent_id, manager_ordinal, manager_sub_ordinal')
+SESSION_STORED_COLUMNS = ('key', 'unit_key', 'backend', 'id', 'native_uuid', 'program_core', 'parent_key', 'kind',
+                           'title', 'chosen_name', 'socket', 'cwd', 'created_at', 'last_at', 'models_json',
+                           'turn_facts_json', 'telemetry_json', 'source_json', 'body_sha256', 'archived_at',
+                           'pruned_at', 'role')
+SESSION_TYPED_COLUMNS = ('is_subagent', 'agent_id', 'manager_ordinal', 'manager_sub_ordinal')
+SESSION_COLUMNS = ', '.join(SESSION_STORED_COLUMNS + SESSION_TYPED_COLUMNS)
 _DECODER = json.JSONDecoder()
 
 
@@ -482,14 +486,32 @@ class _Rows:
         source = source if isinstance(source, dict) else {}
         created = _seconds(m['created_at'])
         agent = SUBAGENT_ID.fullmatch(m['id']) if m['kind'] == 'subagent' else None
-        if m['kind'] != 'subagent' and source.get('native') is not True and isinstance(source.get('execution_id'), str):
-            # A host session: ClaudeFacade.sessions' row, its record fields from the same builder.
-            fields = host_row_fields(source)
+        parent_key = m['parent_key'] if isinstance(m['parent_key'], str) else None
+        parent_id = parent_key.split(':', 1)[1] if parent_key and ':' in parent_key else None
+        stored_role = _column(m, 'role')
+        labels = source.get('labels') if isinstance(source.get('labels'), dict) else {}
+        is_host = (m['kind'] != 'subagent' and source.get('native') is not True
+                   and (isinstance(source.get('execution_id'), str) or stored_role is not None
+                        or _column(m, 'socket') is not None or m['backend'] == 'antigravity'))
+        if is_host:
+            # A host session: build the one Room display input from the archive's stored columns (plus any
+            # fields an older §3 source_json still carries), then let host_row_fields project the live shape.
+            record = {'id': m['id'], 'engine': m['backend'], 'native_uuid': m['native_uuid'],
+                      'role': stored_role or source.get('role'),
+                      'program': f"[ap:{m['program_core']}]" if m['program_core'] else source.get('program'),
+                      'parent': parent_id or source.get('parent'),
+                      'title': m['title'] or source.get('title') or labels.get('title') or m['native_uuid'] or m['id'],
+                      'socket': _column(m, 'socket') or source.get('socket'),
+                      'generation': source.get('generation'), 'model': source.get('model'),
+                      'started_at': created}
+            fields = host_row_fields(record)
+            state = source.get('state', 'unknown')
             row = {'storeRef': fixed['storeRef'], 'sessionRef': fixed['sessionRef'], 'targetRef': None,
-                   'uuid': fields['uuid'], 'title': fields['title'], 'cwd': fields['cwd'],
-                   'status': source.get('state', 'unknown'), 'fileEpoch': fixed['fileEpoch'], 'scopes': fixed['scopes'],
+                   'uuid': fields['uuid'], 'title': fields['title'],
+                   'cwd': m['cwd'] or source.get('cwd') or 'unknown',
+                   'status': state, 'fileEpoch': fixed['fileEpoch'], 'scopes': fixed['scopes'],
                    'source': 'host', 'role': fields['role'], 'executionId': fields['executionId'],
-                   'generation': fields['generation'], 'createdAt': created, 'state': source.get('state', 'unknown'),
+                   'generation': fields['generation'], 'createdAt': created, 'state': state,
                    'liveState': None, 'capabilities': fixed['capabilities'], 'lifecycle': 'ended'}
             if m['backend'] == 'antigravity':
                 row['backend'] = 'antigravity'
@@ -507,22 +529,27 @@ class _Rows:
                    'fileEpoch': fixed['fileEpoch'], 'scopes': fixed['scopes'], 'capabilities': fixed['capabilities'],
                    'source': 'native'}
             if agent:
-                row.update(parentUuid=source.get('parentUuid') or agent.group(1), agentId=source.get('agentId') or agent.group(2),
+                parent_uuid = (source.get('parentUuid') or source.get('parent_uuid')
+                               or (parent_id[3:] if isinstance(parent_id, str) and parent_id.startswith('cc-') else None)
+                               or agent.group(1))
+                row.update(parentUuid=parent_uuid,
+                           agentId=source.get('agentId') or source.get('agent_id') or _column(m, 'agent_id') or agent.group(2),
                            agentType=source.get('agentType'), description=source.get('description'), role='subagent')
             else:
                 row['role'] = 'history'
             row.update(executionId=None, generation=None, state='unmanaged-history', createdAt=created, liveState=None,
                        lifecycle='ended', successor=None, lastContext=None)
         # Stored canonical v3 columns win over stale source_json or host labels: the archive is the authority.
-        if m['role']:
-            row['role'] = m['role']
-        if m['manager_ordinal'] is not None:
+        # A §3 archive that predates those added columns has no value to win with, so its source_json stands.
+        if stored_role:
+            row['role'] = stored_role
+        if _column(m, 'manager_ordinal') is not None:
             from manager_session_ids import ManagerSessionId, format_short_stamp
             row['managerSession'] = format_short_stamp(
-                ManagerSessionId(m['manager_ordinal'], m['manager_sub_ordinal'] or ''))
-        if m['is_subagent']:
-            row['role'] = m['role'] or 'subagent'
-            row['agentId'] = m['agent_id'] or (agent.group(2) if agent else source.get('agentId'))
+                ManagerSessionId(m['manager_ordinal'], _column(m, 'manager_sub_ordinal') or ''))
+        if _column(m, 'is_subagent'):
+            row['role'] = stored_role or 'subagent'
+            row['agentId'] = _column(m, 'agent_id') or (agent.group(2) if agent else source.get('agentId'))
         claude_launch.apply_names([row], {row['uuid']: m['chosen_name']} if m['chosen_name'] else {})
         if row['source'] == 'native' and not agent and 'displayRole' not in row:
             role = folder_role(row['cwd'], bool(row.get('sessionLabel')))
@@ -540,9 +567,14 @@ def _unit(u) -> dict:
             'costUsd': u['cost_usd'], 'telemetry': None}
 
 
-def _members(db, unit_keys):
+def _column(row, name, default=None):
+    """One stored archive column, or `default` when this archive's schema predates it (§3.7 adds columns)."""
+    return row[name] if name in row.keys() else default
+
+
+def _members(db, unit_keys, columns=SESSION_COLUMNS):
     marks = ','.join('?' * len(unit_keys))
-    return db.execute(f'SELECT {SESSION_COLUMNS} FROM sessions WHERE unit_key IN ({marks}) '
+    return db.execute(f'SELECT {columns} FROM sessions WHERE unit_key IN ({marks}) '
                       'ORDER BY created_at DESC, key DESC', list(unit_keys)).fetchall()
 
 
@@ -603,6 +635,7 @@ class HistoryArchive:
         self._operation = _OperationState()
         self.connection = None
         self.opened = None                     # (path, st_dev, st_ino) of the file the connection reads
+        self._session_columns = SESSION_COLUMNS
         self.stats = {'opens': 0, 'bodies': 0}
 
     # @beacon[
@@ -652,15 +685,17 @@ class HistoryArchive:
                 self.connection.close()
             except sqlite3.Error as error:
                 self.connection, self.opened = None, None
+                self._session_columns = SESSION_COLUMNS
                 raise ReaderError(503, 'unavailable',
                                   'the History archive connection could not be closed: ' + str(error)[:160]) from None
         self.connection, self.opened = None, None
+        self._session_columns = SESSION_COLUMNS
 
     def _open(self):
         """The read-only connection to the configured archive, (re)opened when the file changed; None when absent.
 
-        No schema probe: a missing table or column fails by name from the first statement, through the one
-        `_read` error path. The archive's own writer owns its schema.
+        The archive's own declared tables must exist; later schema versions only add columns (§3.7), so the session
+        columns read are the stored names this archive actually carries.
         """
         path = self._settings().archive_path
         try:
@@ -683,6 +718,18 @@ class HistoryArchive:
         except sqlite3.Error as error:
             raise ReaderError(503, 'unavailable', 'the History archive cannot be read: ' + str(error)[:160]) from None
         connection.row_factory = sqlite3.Row
+        try:
+            names = {row[0] for row in connection.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
+            missing = [name for name in TABLES if name not in names]
+            if missing:
+                connection.close()
+                raise ReaderError(503, 'unavailable', 'the History archive lacks its tables: ' + ', '.join(missing))
+            available = {row['name'] for row in connection.execute('PRAGMA table_info(sessions)')}
+        except sqlite3.Error as error:
+            connection.close()
+            raise ReaderError(503, 'unavailable', 'the History archive cannot be read: ' + str(error)[:160]) from None
+        self._session_columns = ', '.join(name for name in SESSION_STORED_COLUMNS + SESSION_TYPED_COLUMNS
+                                          if name in available)
         self.connection, self.opened = connection, identity
         self.stats['opens'] += 1
         return connection
@@ -722,10 +769,9 @@ class HistoryArchive:
         except (zlib.error, ValueError, TypeError, RecursionError):
             raise ReaderError(503, 'unavailable', 'this archived conversation cannot be read') from None
 
-    @staticmethod
-    def _session(db, key):
+    def _session(self, db, key):
         """The session's stored row and its body; 404 missing when the archive has no such key."""
-        member = db.execute(f'SELECT {SESSION_COLUMNS} FROM sessions WHERE key = ?', (key,)).fetchone()
+        member = db.execute(f'SELECT {self._session_columns} FROM sessions WHERE key = ?', (key,)).fetchone()
         if member is None:
             raise ReaderError(404, 'missing', 'no archived session has this key')
         body = db.execute('SELECT codec, body FROM bodies WHERE key = ?', (key,)).fetchone()
@@ -778,9 +824,9 @@ class HistoryArchive:
             if db is None:
                 return None
             if SESSION_KEY.fullmatch(session_id):
-                rows = db.execute(f'SELECT {SESSION_COLUMNS} FROM sessions WHERE key = ?', (session_id,)).fetchall()
+                rows = db.execute(f'SELECT {self._session_columns} FROM sessions WHERE key = ?', (session_id,)).fetchall()
             else:
-                rows = db.execute(f'SELECT {SESSION_COLUMNS} FROM sessions WHERE id = ?', (session_id,)).fetchall()
+                rows = db.execute(f'SELECT {self._session_columns} FROM sessions WHERE id = ?', (session_id,)).fetchall()
         if not rows:
             return None
         if len(rows) != 1:
@@ -813,7 +859,7 @@ class HistoryArchive:
                 examine, more = batch[:scan], len(batch) > scan
                 if not examine:
                     break
-                members = _members(db, [u['unit_key'] for u in examine])
+                members = _members(db, [u['unit_key'] for u in examine], self._session_columns)
                 rows, grouped = _Rows(db, members), {}
                 for m in members:
                     grouped.setdefault(m['unit_key'], []).append(m)
@@ -869,15 +915,15 @@ class HistoryArchive:
             if db is None:
                 return _answer('empty', claude=[], opencode=[], missing=[])
             if unit is not None:
-                wanted = context = _members(db, [unit])
+                wanted = context = _members(db, [unit], self._session_columns)
                 missing = [] if wanted or db.execute('SELECT 1 FROM units WHERE unit_key = ?', (unit,)).fetchone() else [unit]
             else:
                 marks = ','.join('?' * len(keys))
                 found = {m['key']: m for m in db.execute(
-                    f'SELECT {SESSION_COLUMNS} FROM sessions WHERE key IN ({marks})', keys).fetchall()}
+                    f'SELECT {self._session_columns} FROM sessions WHERE key IN ({marks})', keys).fetchall()}
                 wanted = [found[k] for k in keys if k in found]
                 missing = [k for k in keys if k not in found]
-                context = _members(db, sorted({m['unit_key'] for m in wanted})) if wanted else []
+                context = _members(db, sorted({m['unit_key'] for m in wanted}), self._session_columns) if wanted else []
             rows, drawn = _Rows(db, context), {'claude': [], 'opencode': []}
             for m in wanted:
                 backend, row = rows.row(m)
@@ -1007,4 +1053,4 @@ class HistoryArchive:
                 'events': events, 'hasMore': more, 'nextCursor': next_cursor, 'deltaCursor': None, 'rowsAhead': 0,
                 'leafRef': None, 'targetRef': None, 'indexLimit': None, 'branches': [], 'traces': [],
                 'summaryUpdates': [], 'subagentActivity': [], 'diagnostics': [], 'eventUpdates': [], 'status': status,
-                'change': 'snapshot', 'sessionInfo': info}
+                'change': 'snapshot', 'busy': False, 'runningCalls': [], 'observedAt': None, 'sessionInfo': info}

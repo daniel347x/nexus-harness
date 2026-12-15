@@ -141,17 +141,38 @@ class RoomWriterSources:
         with Store.reader() as store:
             yield Room.over(store)
 
-    def _read(self, method, *args, **kwargs):
-        """One Room read's data; a typed refusal is raised by name, never answered as 'nothing found'."""
-        with self._room() as room:
+    @staticmethod
+    def _room_call(room, method, *args, **kwargs):
+        """Invoke one declared Room read method, never an open-ended attribute lookup."""
+        readers = {
+            'open_sessions': lambda: room.open_sessions(*args, **kwargs),
+            'program': lambda: room.program(*args, **kwargs),
+            'seat': lambda: room.seat(*args, **kwargs),
+            'session': lambda: room.session(*args, **kwargs),
+        }
+        try:
+            reader = readers[method]
+        except KeyError:
+            raise ValueError(f'unknown Room read {method!r}') from None
+        return reader()
+
+    def _read(self, method, *args, room=None, **kwargs):
+        """One Room read's data or envelope; a typed refusal is raised by name, never answered as 'nothing found'."""
+        if room is None:
+            with self._room() as opened:
+                try:
+                    answer = self._room_call(opened, method, *args, **kwargs)
+                except (StoreError, OSError) as error:
+                    raise RuntimeError(f'the Engine Room store is unavailable ({type(error).__name__}: {error})') from None
+        else:
             try:
-                answer = getattr(room, method)(*args, **kwargs)
+                answer = self._room_call(room, method, *args, **kwargs)
             except (StoreError, OSError) as error:
                 raise RuntimeError(f'the Engine Room store is unavailable ({type(error).__name__}: {error})') from None
         if not isinstance(answer, dict) or not answer.get('ok'):
             raise RuntimeError(((answer or {}).get('message') or 'the Engine Room refused the read')
                                + f" [{(answer or {}).get('code') or 'room_error'}]")
-        return answer.get('data')
+        return answer['data'] if 'data' in answer else answer
 
     def _read_optional(self, method, *args, **kwargs):
         """One Room read's data, or None for Room's own not_found; every other refusal is raised by name."""
@@ -182,8 +203,7 @@ class RoomWriterSources:
         found = set()
         with self._room() as room:
             for handle in handles:
-                answer = room.program(handle, live=False)
-                if isinstance(answer, dict) and answer.get('ok'):
+                if self._read_optional('program', handle, live=False, room=room) is not None:
                     found.add(handle)
         return found
 
@@ -268,7 +288,7 @@ class RoomWriterSources:
                     if file_epoch is not None and file_epoch != epoch:
                         raise ReaderError(409, 'stale-epoch', 'the conversation changed; find the writer again')
                     position = 0 if start is None else int(start)
-                    return {'rows': rows[position:], 'fileEpoch': epoch, 'has_more': False}
+                    return {'events': rows[position:], 'fileEpoch': epoch, 'hasMore': False, 'status': 'complete'}
 
                 located = locate_item(write['key'], backend, [sid], read_page)
                 if located['seq'] is not None:

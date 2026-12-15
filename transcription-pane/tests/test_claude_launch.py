@@ -85,11 +85,11 @@ class NewManagerTests(unittest.TestCase):
         self.assertEqual(first['executionId'], second['executionId'])
         self.assertEqual([call['native_uuid'] for call in runner.calls], [native, native])
 
-    def test_the_absent_u2_p5_start_is_refused_by_name_and_launches_nothing(self):
+    def test_the_default_start_requires_attested_app_and_dan_door(self):
         with self.assertRaises(ReaderError) as caught:
             launch(None, start=None)
-        self.assertEqual((caught.exception.code, caught.exception.status), (503, 'unavailable'))
-        self.assertIn("U2-P5's manager start", str(caught.exception))
+        self.assertEqual(caught.exception.code, 403)
+        self.assertIn(caught.exception.status, ('not_attested', 'dan_door_required'))
 
     def test_schema_refusals_before_any_launch(self):
         runner = Runner()
@@ -129,8 +129,10 @@ class NewManagerTests(unittest.TestCase):
 class RecordTests(unittest.TestCase):
     def test_next_manager_session_reads_room_seat_number_and_typed_stamps(self):
         def held(number):
-            return lambda: {'ok': True, 'data': {'seat': 'role:primary', 'status': 'held',
-                                                'holder': {'seat_number': number}}}
+            return lambda: {'ok': True, 'data': {
+                'seat': 'role:primary', 'status': 'held',
+                'holder': 'cc-11111111-1111-4111-8111-111111111111',
+                'seat_number': number}}
         self.assertEqual(claude_launch.next_manager_session(room=held(9)), 10)
         self.assertEqual(claude_launch.next_manager_session(('12', '7-a'), room=held(None)), 13)
         self.assertEqual(claude_launch.next_manager_session(room=held(None)), 1)
@@ -146,7 +148,7 @@ class RecordTests(unittest.TestCase):
         native = '11111111-1111-4111-8111-111111111111'
         self.assertEqual(names._to_subject('cc-' + native), 'session:cc-' + native)
         self.assertEqual(names._to_subject('agy-' + native), 'session:agy-' + native)
-        self.assertEqual(names._to_subject('ses_abc'), 'session:ses_abc')
+        self.assertEqual(names._to_subject('ses_abcdefgh'), 'session:ses_abcdefgh')
         self.assertEqual(names._to_subject('session:cc-' + native), 'session:cc-' + native)
         for bare in (native, native.upper(), 'not-an-id', ''):
             with self.subTest(bare=bare), self.assertRaises(ValueError):
