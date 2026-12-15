@@ -1,0 +1,1230 @@
+"""Targeted tests for Unit 4 4c U4-P10 & U4-P17 (`oc_engine.py`, units, stop-pass, alert, stopped, infra-watch)."""
+from __future__ import annotations
+
+import errno
+import hashlib
+import json
+from pathlib import Path
+import signal
+import socket
+import subprocess
+from typing import Any
+
+import pytest
+
+import oc_engine
+from engine import identity
+from engine.msg.worker import pass_one, settle_one
+from engine.state import CoreExtensions
+from engine.state import messages as state_messages
+from engine.state import schema as state_schema
+from engine.store import Store
+
+
+def _open_store(tmp_path: Path) -> Store:
+    store = Store.open(tmp_path / "engine.sqlite3")
+    state_schema.ensure(store)
+    return store
+
+
+def _seed_session(
+    tx: Any,
+    sid: str,
+    *,
+    engine: str = "claude",
+    role: str = "worker",
+    seat: str | None = None,
+    holds_seat: int = 0,
+    generation: int | None = 1,
+    pid: int | None = 5001,
+    pid_start: int | None = 7001,
+    boot_id: str | None = "boot-test-1",
+    binding: str | None = None,
+) -> None:
+    if engine == "opencode":
+        generation = None
+        pid = None
+        pid_start = None
+        boot_id = None
+    b_sha = hashlib.sha256(binding.encode("utf-8")).hexdigest() if binding else None
+    tx.execute(
+        """INSERT INTO sessions (
+            id, engine, program, socket, parent, role,
+            model, requested_model, requested_ladder, requested_rung,
+            generation, pid, pid_start, boot_id, binding_sha256, spool, read_offset,
+            seat, seat_number, holds_seat, seat_input,
+            covered_seq, stop_kind, stopped_at,
+            context_tokens, context_window, context_at,
+            started_at, started_by_job, close_requested_at, close_requested_by,
+            engine_session_id, program_kind, transcript_path, run_dir, run_scope,
+            drained_generation, close_on_done, label, excluded_families, prompt_source
+        ) VALUES (
+            ?, ?, NULL, NULL, NULL, ?,
+            'anthropic/claude-opus-5-5', 'anthropic/claude-opus-5-5', NULL, NULL,
+            ?, ?, ?, ?, ?, NULL, NULL,
+            ?, NULL, ?, NULL,
+            0, NULL, NULL,
+            NULL, NULL, NULL,
+            1000.0, NULL, NULL, NULL,
+            NULL, 'freestanding', NULL, NULL, NULL,
+            NULL, 0, NULL, NULL, NULL
+        )""",
+        (sid, engine, role, generation, pid, pid_start, boot_id, b_sha, seat, holds_seat),
+    )
+
+
+def _seed_passing_msg(
+    tx: Any,
+    *,
+    key: str,
+    to: str,
+    claim_pid: int = 4444,
+    claim_start: int = 88888,
+    claim_boot: str = "boot-test-1",
+    claims: int = 1,
+    marked_at: float | None = 1005.0,
+    native_id: str = "nid-pass-1",
+) -> int:
+    row, _ = state_messages.insert_message(
+        tx,
+        key=key,
+        kind="steer",
+        sender="cc-primary",
+        to=to,
+        body="work",
+        delivery="steer",
+        wake="now",
+        now=1000.0,
+    )
+    mid = int(row["id"])
+    tx.execute(
+        """UPDATE messages
+              SET state = 'passing', claims = ?, passed_to = ?, generation = 1,
+                  native_id = ?, claim_pid = ?, claim_start = ?, claim_boot = ?, marked_at = ?
+            WHERE id = ?""",
+        (claims, to, native_id, claim_pid, claim_start, claim_boot, marked_at, mid),
+    )
+    return mid
+
+
+def _make_cgroup_files(tmp_path: Path, unit_name: str) -> tuple[Path, Path]:
+    ns = tmp_path / "ns_cgroup"
+    ns.symlink_to(identity.INIT_CGROUP_NS)
+    cg = tmp_path / "cgroup"
+    cg.write_text(f"0::/system.slice/{unit_name}\n", encoding="utf-8")
+    return cg, ns
+
+
+def _make_proc(tmp_path: Path, pid: int, start_ticks: int, *, state_char: str = "S", boot_id: str = "boot-test-1") -> tuple[Path, Path]:
+    proc_root = tmp_path / "proc"
+    pdir = proc_root / str(pid)
+    pdir.mkdir(parents=True, exist_ok=True)
+    # 20 fields after ') ': field[0]=state, field[19]=starttime (field 22 overall).
+    tail = [state_char] + ["0"] * 18 + [str(start_ticks)]
+    (pdir / "stat").write_text(f"{pid} (python3) " + " ".join(tail) + "\n", encoding="utf-8")
+    boot_path = tmp_path / "boot_id"
+    boot_path.write_text(boot_id + "\n", encoding="utf-8")
+    return proc_root, boot_path
+
+
+class _RecordingNotices:
+    """Test-named collaborator double for F5 UnitNotices (shadows no real repository module)."""
+
+    def __init__(self, *, next_id: int = 700) -> None:
+        self.observed: list[dict[str, Any]] = []
+        self.finals: list[dict[str, Any]] = []
+        self.stopped_calls: list[dict[str, Any]] = []
+        self.completed_calls: list[dict[str, Any]] = []
+        self._next_id = next_id
+
+    def observe(self, _tx: Any, fact: dict[str, Any]) -> dict[str, Any]:
+        self.observed.append(dict(fact))
+        mid = self._next_id
+        self._next_id += 1
+        return {"published": True, "message_id": mid}
+
+    def final_failure(self, _tx: Any, fact: dict[str, Any]) -> dict[str, Any]:
+        self.finals.append(dict(fact))
+        mid = self._next_id
+        self._next_id += 1
+        return {"published": True, "message_id": mid}
+
+    def stopped(self, _tx: Any, fact: dict[str, Any]) -> dict[str, Any]:
+        self.stopped_calls.append(dict(fact))
+        mid = self._next_id
+        self._next_id += 1
+        return {"published": True, "message_id": mid}
+
+    def completed_run(self, _tx: Any, fact: dict[str, Any]) -> dict[str, Any]:
+        self.completed_calls.append(dict(fact))
+        mid = self._next_id
+        self._next_id += 1
+        return {"published": True, "message_id": mid}
+
+
+# ---------------------------------------------------------------------------------------------- install & unit templates
+
+def test_install_writes_only_declared_engine_units(tmp_path: Path) -> None:
+    assert oc_engine.UNITS == (
+        "oc-engine.service",
+        "oc-engine-alert.service",
+        "oc-infra-watch.service",
+        "oc-infra-watch.timer",
+        "oc-engine-daily.service",
+        "oc-engine-daily.timer",
+    )
+    cmds = oc_engine.install_commands(unit_dir=tmp_path)
+    joined = [" ".join(c) for c in cmds]
+    # Zero sudoers preflight, zero oc-engine-check, zero oc-mail-*, zero oc-desk-sweep.
+    assert not any("sudo -n -l" in line for line in joined)
+    assert not any("oc-engine-check" in line for line in joined)
+    assert not any("oc-mail-" in line for line in joined)
+    assert not any("oc-desk-sweep" in line for line in joined)
+    written_targets = [Path(c[3]).name for c in cmds if len(c) > 3 and c[2] == "tee"]
+    assert written_targets == list(oc_engine.UNITS)
+    assert ["sudo", "-n", "systemctl", "daemon-reload"] in cmds
+    assert ["sudo", "-n", "systemctl", "enable", "oc-engine.service"] in cmds
+    assert ["sudo", "-n", "systemctl", "enable", "--now", "oc-infra-watch.timer"] in cmds
+    assert ["sudo", "-n", "systemctl", "enable", "--now", "oc-engine-daily.timer"] in cmds
+
+
+def test_unit_text_type_notify_watchdogsec_3600_restart_always_onfailure_and_explicit_start_stop_abort_deadlines() -> None:
+    text = oc_engine.unit_text("oc-engine.service", user="daniel347x", home="/home/daniel347x", uid=1000)
+    assert "Type=notify" in text
+    assert "NotifyAccess=main" in text
+    assert "WatchdogSec=3600" in text
+    assert "TimeoutStartSec=3600" in text
+    assert "TimeoutStopSec=3600" in text
+    assert "TimeoutAbortSec=3600" in text
+    assert "Restart=always" in text
+    assert "RestartSec=10" in text
+    assert "RestartPreventExitStatus=75" in text
+    assert "OnFailure=oc-engine-alert.service" in text
+    assert "ExecStopPost=/bin/bash" in text
+    assert "engine stopped" in text
+    assert "Environment=XDG_RUNTIME_DIR=/run/user/1000" in text
+    assert "[ap:GFLHZS]" in text
+
+
+def test_timer_job_units_carry_per_run_deadline_with_measured_basis_and_own_hook() -> None:
+    for unit_name in ("oc-engine-daily.service", "oc-infra-watch.service"):
+        text = oc_engine.unit_text(unit_name, user="daniel347x", home="/home/daniel347x", uid=1000)
+        assert "Type=oneshot" in text
+        assert "TimeoutStartSec=3600" in text
+        assert "TimeoutStopSec=3600" in text
+        assert "ExecStopPost=/bin/bash" in text
+        assert "engine stopped" in text
+        assert "[ap:ERSQ0A]" in text
+
+
+def test_infra_watch_unit_carries_its_one_hour_floor_beside_its_basis() -> None:
+    text = oc_engine.unit_text("oc-infra-watch.service", user="daniel347x", home="/home/daniel347x", uid=1000)
+    assert "TimeoutStartSec=3600" in text
+    assert "TimeoutStopSec=3600" in text
+    assert "Desk D-504" in text
+    assert "zero prior healthy" in text
+    timer_text = oc_engine.unit_text("oc-infra-watch.timer", user="daniel347x", home="/home/daniel347x", uid=1000)
+    assert "OnCalendar=*:0/5" in timer_text
+
+
+def test_alert_and_watch_units_carry_xdg_runtime_dir_written_at_install() -> None:
+    for name in ("oc-engine.service", "oc-engine-alert.service", "oc-infra-watch.service", "oc-engine-daily.service"):
+        raw = (oc_engine.HERE / "systemd" / name).read_text(encoding="utf-8")
+        assert "Environment=XDG_RUNTIME_DIR=/run/user/@UID@" in raw
+        rendered = oc_engine.unit_text(name, user="daniel347x", home="/home/daniel347x", uid=1042)
+        assert "Environment=XDG_RUNTIME_DIR=/run/user/1042" in rendered
+    alert_raw = (oc_engine.HERE / "systemd" / "oc-engine-alert.service").read_text(encoding="utf-8")
+    assert "TimeoutStartSec=" not in alert_raw
+
+
+# ---------------------------------------------------------------------------------------------- alert & launch failure
+
+def test_failed_pass_launch_exits_nonzero_so_its_unit_reads_failed(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    store = _open_store(tmp_path)
+    try:
+        monkeypatch.setattr(identity, "attested_unit", lambda **_kw: ("job", "oc-engine-alert"))
+
+        def _refuse_launch(cmd: list[str]) -> subprocess.CompletedProcess[str]:
+            return subprocess.CompletedProcess(cmd, 1, "", "systemd-run refused")
+
+        res = oc_engine.alert(
+            store,
+            env={
+                "MONITOR_UNIT": "oc-engine.service",
+                "MONITOR_INVOCATION_ID": "inv-fail-launch-1",
+                "MONITOR_SERVICE_RESULT": "watchdog",
+                "MONITOR_EXIT_CODE": "killed",
+                "MONITOR_EXIT_STATUS": "6",
+            },
+            launch_unit=_refuse_launch,
+            halt_lock_path=tmp_path / "no-halt.lock",
+        )
+        assert res["ok"] is False
+        assert res["code"] != 0
+        # The durable Mail row is still committed even though the launch failed (W1 Tolerated).
+        assert store.read("SELECT id FROM messages WHERE key = ?", (res["key"],))
+    finally:
+        store.close()
+
+
+def test_engine_alert_keys_by_monitor_invocation_id_from_its_environment(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    store = _open_store(tmp_path)
+    try:
+        monkeypatch.setattr(identity, "attested_unit", lambda **_kw: ("job", "oc-engine-alert"))
+        launched: list[list[str]] = []
+        res = oc_engine.alert(
+            store,
+            env={
+                "MONITOR_UNIT": "oc-engine.service",
+                "MONITOR_INVOCATION_ID": "abc123def456",
+                "MONITOR_SERVICE_RESULT": "watchdog",
+                "MONITOR_EXIT_CODE": "killed",
+                "MONITOR_EXIT_STATUS": "6",
+                "INVOCATION_ID": "own-inv-999",
+            },
+            launch_unit=lambda cmd: launched.append(cmd) or subprocess.CompletedProcess(cmd, 0, "", ""),
+            halt_lock_path=tmp_path / "no-halt.lock",
+        )
+        assert res["ok"] is True
+        assert res["code"] == 0
+        assert res["key"] == "unit-final:system:oc-engine.service:abc123def456"
+        row = store.read("SELECT sender, \"to\", kind, body FROM messages WHERE id = ?", (res["message_id"],))[0]
+        assert row["sender"] == "job:oc-engine-alert"
+        assert row["to"] == "role:primary"
+        assert "abc123def456" in row["body"]
+        assert "watchdog" in row["body"]
+    finally:
+        store.close()
+
+
+def test_engine_alert_never_reads_systemctl_show_for_failed_run(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    store = _open_store(tmp_path)
+    try:
+        monkeypatch.setattr(identity, "attested_unit", lambda **_kw: ("job", "oc-engine-alert"))
+        monkeypatch.setattr(oc_engine, "unit_state", lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("alert must never call systemctl show")))
+        res = oc_engine.alert(
+            store,
+            env={
+                "MONITOR_UNIT": "oc-engine.service",
+                "MONITOR_INVOCATION_ID": "inv-no-show",
+                "MONITOR_SERVICE_RESULT": "exit-code",
+            },
+            launch_unit=lambda cmd: subprocess.CompletedProcess(cmd, 0, "", ""),
+            halt_lock_path=tmp_path / "no-halt.lock",
+        )
+        assert res["ok"] is True
+    finally:
+        store.close()
+
+
+def test_engine_alert_without_monitor_vars_says_failed_run_not_known(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    store = _open_store(tmp_path)
+    try:
+        monkeypatch.setattr(identity, "attested_unit", lambda **_kw: ("job", "oc-engine-alert"))
+        # Missing own INVOCATION_ID too -> loud failure, never a timestamp key.
+        missing_both = oc_engine.alert(store, env={}, launch_unit=lambda cmd: subprocess.CompletedProcess(cmd, 0, "", ""))
+        assert missing_both["ok"] is False
+        assert missing_both["code"] != 0
+        assert missing_both["error"] == "missing_own_invocation_id"
+
+        # With own INVOCATION_ID but no MONITOR_* vars -> truthful not known under unit-final-unknown:<own_inv>.
+        res = oc_engine.alert(
+            store,
+            env={"INVOCATION_ID": "alert-self-inv-1"},
+            launch_unit=lambda cmd: subprocess.CompletedProcess(cmd, 0, "", ""),
+            halt_lock_path=tmp_path / "no-halt.lock",
+        )
+        assert res["ok"] is True
+        assert res["key"] == "unit-final-unknown:alert-self-inv-1"
+        assert "not known" in res["body"]
+        assert "alert-self-inv-1" not in res["body"]
+    finally:
+        store.close()
+
+
+def test_engine_alert_launches_its_notices_own_pass_unit(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    store = _open_store(tmp_path)
+    try:
+        monkeypatch.setattr(identity, "attested_unit", lambda **_kw: ("job", "oc-engine-alert"))
+        launched: list[list[str]] = []
+        res = oc_engine.alert(
+            store,
+            env={"MONITOR_UNIT": "oc-engine.service", "MONITOR_INVOCATION_ID": "inv-launch-pass"},
+            launch_unit=lambda cmd: launched.append(cmd) or subprocess.CompletedProcess(cmd, 0, "", ""),
+            halt_lock_path=tmp_path / "no-halt.lock",
+        )
+        assert len(launched) == 1
+        assert f"oc-pass-{res['message_id']}-1" in launched[0]
+        assert "pass-one" in launched[0]
+        assert str(res["message_id"]) in launched[0]
+    finally:
+        store.close()
+
+
+# ---------------------------------------------------------------------------------------------- stopped (ExecStopPost)
+
+def test_engine_stopped_hook_offers_non_success_through_d4_22_and_launches_its_own_pass(tmp_path: Path) -> None:
+    """Live UnitNotices persistence check — named expected-red owned by next checkpoint 4c-f5 (scripts/engine/supervision/)."""
+    store = _open_store(tmp_path)
+    cg, ns = _make_cgroup_files(tmp_path, "oc-engine.service")
+    try:
+        launched: list[list[str]] = []
+        res = oc_engine.stopped(
+            store,
+            env={
+                "SERVICE_RESULT": "watchdog",
+                "EXIT_CODE": "2",
+                "EXIT_STATUS": "6",
+                "INVOCATION_ID": "inv-stop-1",
+            },
+            cgroup_file=cg,
+            ns_link=ns,
+            launch_unit=lambda cmd: launched.append(cmd) or subprocess.CompletedProcess(cmd, 0, "", ""),
+            halt_lock_path=tmp_path / "no-halt.lock",
+        )
+        assert res["ok"] is True
+        assert res["action"] == "fault"
+        assert len(launched) == 1
+    finally:
+        store.close()
+
+
+def test_timer_job_all_clear_written_by_its_own_exit_zero_stop_report_never_state_reads(tmp_path: Path) -> None:
+    """Live UnitNotices persistence check — named expected-red owned by next checkpoint 4c-f5 (scripts/engine/supervision/)."""
+    store = _open_store(tmp_path)
+    cg, ns = _make_cgroup_files(tmp_path, "oc-engine-daily.service")
+    try:
+        res = oc_engine.stopped(
+            store,
+            env={
+                "SERVICE_RESULT": "success",
+                "EXIT_CODE": "exited",
+                "EXIT_STATUS": "0",
+                "INVOCATION_ID": "inv-daily-ok-1",
+            },
+            cgroup_file=cg,
+            ns_link=ns,
+        )
+        assert res["ok"] is True
+        assert res["action"] == "all_clear"
+    finally:
+        store.close()
+
+
+def test_stopped_non_success_and_exit_zero_behavior_with_collaborator_double(tmp_path: Path) -> None:
+    """Verifies stopped() unconditionally publishes non-success (no boot_id), launches pass for oc-engine, and clears timer jobs on exit 0."""
+    store = _open_store(tmp_path)
+    cg_engine, ns = _make_cgroup_files(tmp_path, "oc-engine.service")
+    cg_daily = tmp_path / "cgroup_daily"
+    cg_daily.write_text("0::/system.slice/oc-engine-daily.service\n", encoding="utf-8")
+    notices = _RecordingNotices(next_id=801)
+    launched: list[list[str]] = []
+    try:
+        r1 = oc_engine.stopped(
+            store,
+            env={"SERVICE_RESULT": "watchdog", "EXIT_CODE": "2", "EXIT_STATUS": "6", "INVOCATION_ID": "inv-e1"},
+            cgroup_file=cg_engine,
+            ns_link=ns,
+            unit_notices=notices,
+            launch_unit=lambda cmd: launched.append(cmd) or subprocess.CompletedProcess(cmd, 0, "", ""),
+            halt_lock_path=tmp_path / "no-halt.lock",
+        )
+        assert r1["ok"] is True and r1["action"] == "fault"
+        assert notices.stopped_calls[0]["exit_code"] == "killed"
+        assert notices.stopped_calls[0]["exit_status"] == 6
+        assert "boot_id" not in notices.stopped_calls[0]
+        assert len(launched) == 1 and "oc-pass-801-1" in launched[0]
+
+        # Timer job clean exit 0 writes all_clear; watchdog daemon exit 0 does NOT.
+        r_eng_ok = oc_engine.stopped(
+            store,
+            env={"SERVICE_RESULT": "success", "EXIT_CODE": "exited", "EXIT_STATUS": "0", "INVOCATION_ID": "inv-e2"},
+            cgroup_file=cg_engine,
+            ns_link=ns,
+            unit_notices=notices,
+        )
+        assert r_eng_ok["action"] == "noop"
+        assert notices.completed_calls == []
+
+        r_daily_ok = oc_engine.stopped(
+            store,
+            env={"SERVICE_RESULT": "success", "EXIT_CODE": "exited", "EXIT_STATUS": "0", "INVOCATION_ID": "inv-d1"},
+            cgroup_file=cg_daily,
+            ns_link=ns,
+            unit_notices=notices,
+        )
+        assert r_daily_ok["action"] == "all_clear"
+        assert len(notices.completed_calls) == 1
+        assert "boot_id" not in notices.completed_calls[0]
+    finally:
+        store.close()
+
+
+def test_signal_kill_or_no_main_process_stop_never_writes_an_all_clear(tmp_path: Path) -> None:
+    store = _open_store(tmp_path)
+    cg, ns = _make_cgroup_files(tmp_path, "oc-engine-daily.service")
+    notices = _RecordingNotices()
+    try:
+        for env in (
+            {"SERVICE_RESULT": "success", "EXIT_CODE": "killed", "EXIT_STATUS": "15", "INVOCATION_ID": "inv-sig"},
+            {"SERVICE_RESULT": "success", "INVOCATION_ID": "inv-no-main"},
+        ):
+            res = oc_engine.stopped(store, env=env, cgroup_file=cg, ns_link=ns, unit_notices=notices)
+            assert res["action"] == "noop"
+        assert notices.completed_calls == []
+    finally:
+        store.close()
+
+
+# ---------------------------------------------------------------------------------------------- infra-watch
+
+def test_infra_watch_reads_declared_list_only_each_on_its_owners_manager(tmp_path: Path) -> None:
+    store = _open_store(tmp_path)
+    notices = _RecordingNotices()
+    seen: list[tuple[str, bool]] = []
+    try:
+        def _reader(name: str, is_user: bool) -> dict[str, Any]:
+            seen.append((name, is_user))
+            return {
+                "ok": True,
+                "unit": name,
+                "manager": "user" if is_user else "system",
+                "load_state": "loaded",
+                "unit_file_state": "enabled",
+                "active_state": "active",
+                "sub_state": "running",
+                "result": "success",
+                "invocation_id": "inv-ok",
+            }
+
+        res = oc_engine.infra_watch(store, read_unit=_reader, unit_notices=notices)
+        assert res["ok"] is True
+        expected = [(u.name, u.manager == "user") for u in oc_engine.WATCHED_UNITS]
+        assert seen == expected
+        assert ("oc-phone-links.service", True) in seen
+        assert ("usage-db-sample.timer", True) in seen
+        assert ("usage-db-backup.service", True) in seen
+        assert ("oc-engine.service", False) in seen
+    finally:
+        store.close()
+
+
+def test_infra_watch_reads_no_unit_of_its_own(tmp_path: Path) -> None:
+    names = {u.name for u in oc_engine.WATCHED_UNITS}
+    assert "oc-infra-watch.service" not in names
+    assert "oc-infra-watch.timer" not in names
+    store = _open_store(tmp_path)
+    try:
+        with pytest.raises(ValueError, match="never read its own unit"):
+            oc_engine.infra_watch(
+                store,
+                units=(oc_engine.WatchedUnit("oc-infra-watch.service", "system", "timer_service"),),
+                unit_notices=_RecordingNotices(),
+            )
+    finally:
+        store.close()
+
+
+def test_infra_watch_transitional_states_shown_never_judged(tmp_path: Path) -> None:
+    store = _open_store(tmp_path)
+    notices = _RecordingNotices()
+    try:
+        units = (oc_engine.WatchedUnit("oc-payload-proxy.service", "system", "continuous_service"),)
+        for tstate in ("activating", "deactivating", "reloading"):
+            res = oc_engine.infra_watch(
+                store,
+                units=units,
+                read_unit=lambda name, _u, _s=tstate: {
+                    "ok": True, "unit": name, "manager": "system", "load_state": "loaded",
+                    "active_state": _s, "sub_state": _s, "result": "success", "invocation_id": "inv-t",
+                },
+                unit_notices=notices,
+            )
+            assert res["observations"][0]["action"] == "transitional"
+        assert notices.observed == []
+        assert notices.finals == []
+    finally:
+        store.close()
+
+
+def test_infra_watch_timer_oneshot_inactive_between_runs_not_reported(tmp_path: Path) -> None:
+    store = _open_store(tmp_path)
+    notices = _RecordingNotices()
+    try:
+        units = (oc_engine.WatchedUnit("oc-export.service", "system", "timer_service"),)
+        res = oc_engine.infra_watch(
+            store,
+            units=units,
+            read_unit=lambda name, _u: {
+                "ok": True, "unit": name, "manager": "system", "load_state": "loaded",
+                "active_state": "inactive", "sub_state": "dead", "result": "success", "invocation_id": "inv-1",
+            },
+            unit_notices=notices,
+        )
+        assert res["observations"][0]["action"] == "noop"
+        assert notices.observed == []
+    finally:
+        store.close()
+
+
+def test_infra_watch_killed_run_told_from_result_timeout(tmp_path: Path) -> None:
+    store = _open_store(tmp_path)
+    notices = _RecordingNotices()
+    try:
+        units = (oc_engine.WatchedUnit("oc-export.service", "system", "timer_service"),)
+        oc_engine.infra_watch(
+            store,
+            units=units,
+            read_unit=lambda name, _u: {
+                "ok": True, "unit": name, "manager": "system", "load_state": "loaded",
+                "active_state": "failed", "sub_state": "failed", "result": "timeout", "invocation_id": "inv-to",
+            },
+            unit_notices=notices,
+        )
+        assert len(notices.observed) == 1
+        assert notices.observed[0]["service_result"] == "timeout"
+        assert notices.observed[0]["detail"] == "killed at its deadline"
+    finally:
+        store.close()
+
+
+def test_infra_watch_timer_finding_names_the_unit_whose_state_it_read(tmp_path: Path) -> None:
+    store = _open_store(tmp_path)
+    notices = _RecordingNotices()
+    try:
+        units = (
+            oc_engine.WatchedUnit("oc-export.timer", "system", "timer"),
+            oc_engine.WatchedUnit("oc-export.service", "system", "timer_service"),
+        )
+        oc_engine.infra_watch(
+            store,
+            units=units,
+            read_unit=lambda name, _u: {
+                "ok": True, "unit": name, "manager": "system", "load_state": "loaded",
+                "active_state": "inactive" if name.endswith(".timer") else "failed",
+                "sub_state": "dead" if name.endswith(".timer") else "failed",
+                "result": "success" if name.endswith(".timer") else "exit-code",
+                "invocation_id": "inv-pair",
+            },
+            unit_notices=notices,
+        )
+        assert [f["unit"] for f in notices.observed] == ["oc-export.timer", "oc-export.service"]
+        assert notices.observed[0]["reason"] == "timer_inactive"
+        assert notices.observed[1]["reason"] == "execution_failed"
+    finally:
+        store.close()
+
+
+def test_infra_watch_missing_distinct_from_failed(tmp_path: Path) -> None:
+    store = _open_store(tmp_path)
+    notices = _RecordingNotices()
+    try:
+        units = (
+            oc_engine.WatchedUnit("oc-export.service", "system", "timer_service"),
+            oc_engine.WatchedUnit("oc-vitals.service", "system", "timer_service"),
+        )
+        oc_engine.infra_watch(
+            store,
+            units=units,
+            read_unit=lambda name, _u: {
+                "ok": True, "unit": name, "manager": "system",
+                "load_state": "not-found" if name == "oc-export.service" else "loaded",
+                "active_state": "inactive" if name == "oc-export.service" else "failed",
+                "sub_state": "dead" if name == "oc-export.service" else "failed",
+                "result": "exit-code",
+                "invocation_id": None,
+            },
+            unit_notices=notices,
+        )
+        assert notices.observed[0]["reason"] == "unit_missing"
+        assert notices.observed[1]["reason"] == "execution_failed"
+    finally:
+        store.close()
+
+
+def test_infra_watch_failed_read_is_its_own_act1_failure_never_a_state(tmp_path: Path) -> None:
+    store = _open_store(tmp_path)
+    notices = _RecordingNotices()
+    try:
+        units = (oc_engine.WatchedUnit("oc-payload-proxy.service", "system", "continuous_service"),)
+        res = oc_engine.infra_watch(
+            store,
+            units=units,
+            read_unit=lambda name, _u: {"ok": False, "unit": name, "manager": "system", "error": "dbus refused"},
+            unit_notices=notices,
+        )
+        assert res["observations"][0]["action"] == "read_unavailable"
+        assert notices.observed[0]["reason"] == "read_unavailable"
+        assert notices.observed[0]["active_state"] is None
+        assert "dbus refused" in notices.observed[0]["error_code"]
+    finally:
+        store.close()
+
+
+def test_infra_watch_empty_invocation_recorded_absent(tmp_path: Path) -> None:
+    store = _open_store(tmp_path)
+    notices = _RecordingNotices()
+    try:
+        def _run_show(cmd: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
+            return subprocess.CompletedProcess(
+                cmd,
+                0,
+                "LoadState=loaded\nUnitFileState=enabled\nActiveState=failed\nSubState=failed\nResult=exit-code\nInvocationID=\n",
+                "",
+            )
+
+        obs = oc_engine.unit_state("oc-export.service", properties=oc_engine.INFRA_WATCH_PROPERTIES, run=_run_show)
+        assert obs["invocation_id"] is None
+        oc_engine.infra_watch(
+            store,
+            units=(oc_engine.WatchedUnit("oc-export.service", "system", "timer_service"),),
+            read_unit=lambda _n, _u: obs,
+            unit_notices=notices,
+        )
+        assert notices.observed[0]["invocation_id"] is None
+        assert "boot_id" not in notices.observed[0]
+    finally:
+        store.close()
+
+
+def test_timer_job_service_activating_or_inactive_opens_and_closes_nothing(tmp_path: Path) -> None:
+    store = _open_store(tmp_path)
+    notices = _RecordingNotices()
+    try:
+        units = (oc_engine.WatchedUnit("oc-export.service", "system", "timer_service"),)
+        for state in ("activating", "inactive"):
+            oc_engine.infra_watch(
+                store,
+                units=units,
+                read_unit=lambda name, _u, _s=state: {
+                    "ok": True, "unit": name, "manager": "system", "load_state": "loaded",
+                    "active_state": _s, "sub_state": "start" if _s == "activating" else "dead",
+                    "result": "success", "invocation_id": "inv-x",
+                },
+                unit_notices=notices,
+            )
+        assert notices.observed == []
+    finally:
+        store.close()
+
+
+def test_reset_failed_or_post_reboot_result_success_never_clears_a_fault(tmp_path: Path) -> None:
+    store = _open_store(tmp_path)
+    notices = _RecordingNotices()
+    try:
+        units = (oc_engine.WatchedUnit("oc-vitals.service", "system", "timer_service"),)
+        oc_engine.infra_watch(
+            store,
+            units=units,
+            read_unit=lambda name, _u: {
+                "ok": True, "unit": name, "manager": "system", "load_state": "loaded",
+                "active_state": "inactive", "sub_state": "dead", "result": "success", "invocation_id": None,
+            },
+            unit_notices=notices,
+        )
+        assert notices.observed == []
+    finally:
+        store.close()
+
+
+def test_infra_watch_systemctl_reads_carry_no_timeout_of_their_own() -> None:
+    captured_kwargs: list[dict[str, Any]] = []
+
+    def _run(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        captured_kwargs.append(dict(kwargs))
+        return subprocess.CompletedProcess(
+            cmd, 0, "LoadState=loaded\nActiveState=active\nSubState=running\nResult=success\nInvocationID=inv1\n", ""
+        )
+
+    oc_engine.unit_state("oc-engine.service", properties=oc_engine.INFRA_WATCH_PROPERTIES, run=_run)
+    assert len(captured_kwargs) == 1
+    assert "timeout" not in captured_kwargs[0]
+
+
+def test_infra_watch_writes_no_all_clear_from_active_or_watchdog_timestamp_for_any_watchdog_supervised_daemon(
+    tmp_path: Path,
+) -> None:
+    store = _open_store(tmp_path)
+    notices = _RecordingNotices()
+    try:
+        units = tuple(u for u in oc_engine.WATCHED_UNITS if u.kind == "continuous_watchdog")
+        assert {u.name for u in units} == {"oc-engine.service", "oc-tripwire.service", "oc-memory-cap-watch.service"}
+        res = oc_engine.infra_watch(
+            store,
+            units=units,
+            read_unit=lambda name, _u: {
+                "ok": True, "unit": name, "manager": "system", "load_state": "loaded",
+                "active_state": "active", "sub_state": "running", "result": "success", "invocation_id": "inv-wd",
+            },
+            unit_notices=notices,
+        )
+        assert all(obs["action"] == "noop" for obs in res["observations"])
+        assert notices.observed == []
+    finally:
+        store.close()
+
+
+def test_infra_watch_emits_active_all_clear_only_for_non_watchdog_continuous_services_and_timers(
+    tmp_path: Path,
+) -> None:
+    store = _open_store(tmp_path)
+    notices = _RecordingNotices()
+    try:
+        units = (
+            oc_engine.WatchedUnit("oc-engine.service", "system", "continuous_watchdog"),
+            oc_engine.WatchedUnit("oc-payload-proxy.service", "system", "continuous_service"),
+            oc_engine.WatchedUnit("oc-export.timer", "system", "timer"),
+            oc_engine.WatchedUnit("oc-export.service", "system", "timer_service"),
+        )
+        oc_engine.infra_watch(
+            store,
+            units=units,
+            read_unit=lambda name, _u: {
+                "ok": True, "unit": name, "manager": "system", "load_state": "loaded",
+                "active_state": "active", "sub_state": "running", "result": "success", "invocation_id": "inv-ac",
+            },
+            unit_notices=notices,
+        )
+        assert [f["unit"] for f in notices.observed] == ["oc-payload-proxy.service", "oc-export.timer"]
+        assert all(f["meaning"] == "all_clear" for f in notices.observed)
+    finally:
+        store.close()
+
+
+def test_infra_watch_engine_notice_launches_its_own_pass_unit(tmp_path: Path) -> None:
+    store = _open_store(tmp_path)
+    notices = _RecordingNotices(next_id=900)
+    launched: list[list[str]] = []
+    try:
+        units = (oc_engine.WatchedUnit("oc-engine.service", "system", "continuous_watchdog"),)
+        res = oc_engine.infra_watch(
+            store,
+            units=units,
+            read_unit=lambda name, _u: {
+                "ok": True, "unit": name, "manager": "system", "load_state": "loaded",
+                "active_state": "failed", "sub_state": "failed", "result": "watchdog", "invocation_id": "inv-eng-fail",
+            },
+            unit_notices=notices,
+            launch_unit=lambda cmd: launched.append(cmd) or subprocess.CompletedProcess(cmd, 0, "", ""),
+            halt_lock_path=tmp_path / "no-halt.lock",
+        )
+        assert res["ok"] is True
+        # Both current-head fault (900) and final_failure (901) for oc-engine.service launch their own pass units.
+        assert len(launched) == 2
+        assert "oc-pass-900-1" in launched[0]
+        assert "oc-pass-901-1" in launched[1]
+    finally:
+        store.close()
+
+
+# ---------------------------------------------------------------------------------------------- stop-pass
+
+def test_stop_pass_admits_only_primary_holder_or_its_close(tmp_path: Path) -> None:
+    store = _open_store(tmp_path)
+    proc_root, boot_path = _make_proc(tmp_path, 4444, 88888, boot_id="boot-test-1")
+    try:
+        with store.write("state") as tx:
+            _seed_session(tx, "cc-primary", role="manager", seat="role:primary", holds_seat=1, binding="b-prim")
+            _seed_session(tx, "cc-worker", role="worker", binding="b-work")
+            mid = _seed_passing_msg(tx, key="k-sp1", to="cc-worker", claim_pid=4444, claim_start=88888)
+
+        signals_sent: list[tuple[int, int]] = []
+        # Non-primary worker is refused not_admitted and signals nothing.
+        r_denied = oc_engine.stop_pass(
+            store,
+            mid,
+            env={"CC_CONTEXT_EXECUTION_ID": "cc-worker", "CC_CONTEXT_GENERATION": "1", "CC_CONTEXT_BINDING": "b-work"},
+            proc=proc_root,
+            boot_id_path=boot_path,
+            pidfd_open=lambda _p: 99,
+            pidfd_send_signal=lambda fd, sig: signals_sent.append((fd, sig)),
+            close_fd=lambda _fd: None,
+            read_unit_state=lambda u: {"unit": u, "active_state": "active", "sub_state": "running"},
+        )
+        assert r_denied["outcome"] == "not_admitted"
+        assert signals_sent == []
+
+        # Primary holder is admitted and sends SIGKILL to the bound pidfd.
+        r_ok = oc_engine.stop_pass(
+            store,
+            mid,
+            env={"CC_CONTEXT_EXECUTION_ID": "cc-primary", "CC_CONTEXT_GENERATION": "1", "CC_CONTEXT_BINDING": "b-prim"},
+            proc=proc_root,
+            boot_id_path=boot_path,
+            pidfd_open=lambda _p: 99,
+            pidfd_send_signal=lambda fd, sig: signals_sent.append((fd, sig)),
+            close_fd=lambda _fd: None,
+            read_unit_state=lambda u: {"unit": u, "active_state": "active", "sub_state": "running"},
+        )
+        assert r_ok["ok"] is True
+        assert r_ok["outcome"] == "signalled"
+        assert signals_sent == [(99, signal.SIGKILL)]
+    finally:
+        store.close()
+
+
+def test_stop_pass_refuses_not_passing_and_claim_changed(tmp_path: Path) -> None:
+    store = _open_store(tmp_path)
+    proc_root, boot_path = _make_proc(tmp_path, 4444, 88888, boot_id="boot-test-1")
+    try:
+        with store.write("state") as tx:
+            _seed_session(tx, "cc-primary", role="manager", seat="role:primary", holds_seat=1, binding="b-prim")
+            _seed_session(tx, "cc-worker", role="worker")
+            row_wait, _ = state_messages.insert_message(
+                tx, key="k-wait", kind="steer", sender="cc-primary", to="cc-worker", body="hi", delivery="steer", now=1000.0
+            )
+            mid_wait = int(row_wait["id"])
+            mid_pass = _seed_passing_msg(tx, key="k-chg", to="cc-worker", claim_pid=4444, claim_start=88888)
+
+        r_np = oc_engine.stop_pass(store, mid_wait, env={})
+        assert r_np["outcome"] == "not_passing"
+
+        # Mutate the claim witness right when pidfd_open runs (before BEGIN IMMEDIATE) -> claim_changed.
+        signals_sent: list[Any] = []
+
+        def _mutating_open(_pid: int) -> int:
+            with store.write("state") as tx:
+                tx.execute("UPDATE messages SET claim_pid = 5555, claims = 2 WHERE id = ?", (mid_pass,))
+            return 77
+
+        r_chg = oc_engine.stop_pass(
+            store,
+            mid_pass,
+            env={"CC_CONTEXT_EXECUTION_ID": "cc-primary", "CC_CONTEXT_GENERATION": "1", "CC_CONTEXT_BINDING": "b-prim"},
+            proc=proc_root,
+            boot_id_path=boot_path,
+            pidfd_open=_mutating_open,
+            pidfd_send_signal=lambda fd, sig: signals_sent.append((fd, sig)),
+            close_fd=lambda _fd: None,
+            read_unit_state=lambda u: {"unit": u, "active_state": "active", "sub_state": "running"},
+        )
+        assert r_chg["outcome"] == "claim_changed"
+        assert signals_sent == []
+    finally:
+        store.close()
+
+
+def test_stop_pass_witness_gone_only_on_positive_os_answers(tmp_path: Path) -> None:
+    store = _open_store(tmp_path)
+    try:
+        with store.write("state") as tx:
+            _seed_session(tx, "cc-primary", role="manager", seat="role:primary", holds_seat=1, binding="b-prim")
+            _seed_session(tx, "cc-worker", role="worker")
+            mid = _seed_passing_msg(tx, key="k-gone", to="cc-worker", claim_pid=4444, claim_start=88888, claim_boot="boot-old")
+
+        # 1. Boot id differs -> positive witness_gone.
+        proc_root, boot_path = _make_proc(tmp_path, 4444, 88888, boot_id="boot-new")
+        r_boot = oc_engine.stop_pass(
+            store, mid, proc=proc_root, boot_id_path=boot_path,
+            read_unit_state=lambda u: {"unit": u, "active_state": "inactive", "sub_state": "dead"},
+        )
+        assert r_boot["outcome"] == "witness_gone"
+
+        # 2. pidfd_open ESRCH -> positive witness_gone.
+        boot_path.write_text("boot-old\n", encoding="utf-8")
+        r_esrch = oc_engine.stop_pass(
+            store, mid, proc=proc_root, boot_id_path=boot_path,
+            pidfd_open=lambda _p: (_ for _ in ()).throw(OSError(errno.ESRCH, "no such process")),
+            read_unit_state=lambda u: {"unit": u, "active_state": "inactive", "sub_state": "dead"},
+        )
+        assert r_esrch["outcome"] == "witness_gone"
+
+        # 3. Different start ticks -> positive witness_gone.
+        proc_root2, _ = _make_proc(tmp_path / "p2", 4444, 99999, boot_id="boot-old")
+        r_start = oc_engine.stop_pass(
+            store, mid, proc=proc_root2, boot_id_path=boot_path,
+            pidfd_open=lambda _p: 88, close_fd=lambda _fd: None,
+            read_unit_state=lambda u: {"unit": u, "active_state": "inactive", "sub_state": "dead"},
+        )
+        assert r_start["outcome"] == "witness_gone"
+    finally:
+        store.close()
+
+
+def test_stop_pass_unreadable_or_refused_read_is_witness_not_known_signalling_nothing(tmp_path: Path) -> None:
+    store = _open_store(tmp_path)
+    try:
+        with store.write("state") as tx:
+            _seed_session(tx, "cc-primary", role="manager", seat="role:primary", holds_seat=1, binding="b-prim")
+            _seed_session(tx, "cc-worker", role="worker")
+            mid = _seed_passing_msg(tx, key="k-unk-w", to="cc-worker", claim_pid=4444, claim_start=88888)
+
+        signals_sent: list[Any] = []
+        # Missing boot_id file -> witness_not_known.
+        r1 = oc_engine.stop_pass(
+            store, mid, boot_id_path=tmp_path / "no-boot-id",
+            pidfd_send_signal=lambda fd, sig: signals_sent.append((fd, sig)),
+            read_unit_state=lambda u: {"unit": u, "active_state": "active", "sub_state": "running"},
+        )
+        assert r1["outcome"] == "witness_not_known"
+
+        # pidfd_open EPERM -> witness_not_known (never witness_gone!).
+        proc_root, boot_path = _make_proc(tmp_path, 4444, 88888, boot_id="boot-test-1")
+        r2 = oc_engine.stop_pass(
+            store, mid, proc=proc_root, boot_id_path=boot_path,
+            pidfd_open=lambda _p: (_ for _ in ()).throw(OSError(errno.EPERM, "perm denied")),
+            pidfd_send_signal=lambda fd, sig: signals_sent.append((fd, sig)),
+            read_unit_state=lambda u: {"unit": u, "active_state": "active", "sub_state": "running"},
+        )
+        assert r2["outcome"] == "witness_not_known"
+        assert "EPERM" in (r2["error"] or "")
+        assert signals_sent == []
+    finally:
+        store.close()
+
+
+def test_stop_pass_kernel_refused_signal_reports_signal_refused(tmp_path: Path) -> None:
+    store = _open_store(tmp_path)
+    proc_root, boot_path = _make_proc(tmp_path, 4444, 88888, boot_id="boot-test-1")
+    try:
+        with store.write("state") as tx:
+            _seed_session(tx, "cc-primary", role="manager", seat="role:primary", holds_seat=1, binding="b-prim")
+            _seed_session(tx, "cc-worker", role="worker")
+            mid = _seed_passing_msg(tx, key="k-sigref", to="cc-worker", claim_pid=4444, claim_start=88888)
+
+        res = oc_engine.stop_pass(
+            store,
+            mid,
+            env={"CC_CONTEXT_EXECUTION_ID": "cc-primary", "CC_CONTEXT_GENERATION": "1", "CC_CONTEXT_BINDING": "b-prim"},
+            proc=proc_root,
+            boot_id_path=boot_path,
+            pidfd_open=lambda _p: 55,
+            pidfd_send_signal=lambda _fd, _sig: (_ for _ in ()).throw(OSError(errno.EPERM, "signal refused")),
+            close_fd=lambda _fd: None,
+            read_unit_state=lambda u: {"unit": u, "active_state": "active", "sub_state": "running"},
+        )
+        assert res["ok"] is False
+        assert res["outcome"] == "signal_refused"
+        assert "EPERM" in (res["error"] or "")
+    finally:
+        store.close()
+
+
+def test_stop_pass_admits_and_signals_in_one_write_transaction_writing_nothing(tmp_path: Path) -> None:
+    store = _open_store(tmp_path)
+    proc_root, boot_path = _make_proc(tmp_path, 4444, 88888, boot_id="boot-test-1")
+    try:
+        with store.write("state") as tx:
+            _seed_session(tx, "cc-primary", role="manager", seat="role:primary", holds_seat=1, binding="b-prim")
+            _seed_session(tx, "cc-worker", role="worker")
+            mid = _seed_passing_msg(tx, key="k-one-tx", to="cc-worker", claim_pid=4444, claim_start=88888)
+
+        before_row = dict(store.read("SELECT * FROM messages WHERE id = ?", (mid,))[0])
+        in_tx_when_signalled: list[bool] = []
+
+        def _send(_fd: int, _sig: int) -> None:
+            in_tx_when_signalled.append(store._tx is not None)
+
+        res = oc_engine.stop_pass(
+            store,
+            mid,
+            env={"CC_CONTEXT_EXECUTION_ID": "cc-primary", "CC_CONTEXT_GENERATION": "1", "CC_CONTEXT_BINDING": "b-prim"},
+            proc=proc_root,
+            boot_id_path=boot_path,
+            pidfd_open=lambda _p: 66,
+            pidfd_send_signal=_send,
+            close_fd=lambda _fd: None,
+            read_unit_state=lambda u: {"unit": u, "active_state": "active", "sub_state": "running"},
+        )
+        assert res["ok"] is True
+        assert in_tx_when_signalled == [True]
+        after_row = dict(store.read("SELECT * FROM messages WHERE id = ?", (mid,))[0])
+        assert after_row == before_row
+    finally:
+        store.close()
+
+
+def test_stop_pass_signals_only_the_pidfd_bound_witness_never_a_new_claim_under_the_same_unit_name(
+    tmp_path: Path,
+) -> None:
+    store = _open_store(tmp_path)
+    proc_root, boot_path = _make_proc(tmp_path, 4444, 88888, boot_id="boot-test-1")
+    try:
+        with store.write("state") as tx:
+            _seed_session(tx, "cc-primary", role="manager", seat="role:primary", holds_seat=1, binding="b-prim")
+            _seed_session(tx, "cc-worker", role="worker")
+            mid = _seed_passing_msg(tx, key="k-pidfd", to="cc-worker", claim_pid=4444, claim_start=88888)
+
+        closed_fds: list[int] = []
+        signalled_fds: list[tuple[int, int]] = []
+        res = oc_engine.stop_pass(
+            store,
+            mid,
+            env={"CC_CONTEXT_EXECUTION_ID": "cc-primary", "CC_CONTEXT_GENERATION": "1", "CC_CONTEXT_BINDING": "b-prim"},
+            proc=proc_root,
+            boot_id_path=boot_path,
+            pidfd_open=lambda pid: 1000 + pid,
+            pidfd_send_signal=lambda fd, sig: signalled_fds.append((fd, sig)),
+            close_fd=closed_fds.append,
+            read_unit_state=lambda u: {"unit": u, "active_state": "active", "sub_state": "running"},
+        )
+        assert res["ok"] is True
+        assert signalled_fds == [(5444, signal.SIGKILL)]
+        assert closed_fds == [5444]
+    finally:
+        store.close()
+
+
+def test_stop_pass_prints_unit_state_and_i9_reading_deciding_nothing_from_the_unit(tmp_path: Path) -> None:
+    store = _open_store(tmp_path)
+    proc_root, boot_path = _make_proc(tmp_path, 4444, 88888, boot_id="boot-test-1")
+    try:
+        with store.write("state") as tx:
+            _seed_session(tx, "cc-primary", role="manager", seat="role:primary", holds_seat=1, binding="b-prim")
+            _seed_session(tx, "cc-worker", role="worker")
+            mid = _seed_passing_msg(tx, key="k-disp", to="cc-worker", claim_pid=4444, claim_start=88888)
+
+        # Even if display unit says inactive/dead, stop_pass decides purely from the pidfd witness.
+        res = oc_engine.stop_pass(
+            store,
+            mid,
+            env={"CC_CONTEXT_EXECUTION_ID": "cc-primary", "CC_CONTEXT_GENERATION": "1", "CC_CONTEXT_BINDING": "b-prim"},
+            proc=proc_root,
+            boot_id_path=boot_path,
+            pidfd_open=lambda _p: 42,
+            pidfd_send_signal=lambda _fd, _sig: None,
+            close_fd=lambda _fd: None,
+            read_unit_state=lambda u: {"unit": u, "active_state": "inactive", "sub_state": "dead"},
+        )
+        assert res["outcome"] == "signalled"
+        assert res["unit"]["active_state"] == "inactive"
+        assert res["i9_process"] == "alive"
+    finally:
+        store.close()
+
+
+# ---------------------------------------------------------------------------------------------- restart, status, pass/settle
+
+def test_restart_no_block_prints_systemds_reading_and_keeps_no_clock(tmp_path: Path) -> None:
+    seen_cmds: list[tuple[list[str], dict[str, Any]]] = []
+
+    def _run(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        seen_cmds.append((list(cmd), dict(kwargs)))
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    res = oc_engine.restart(
+        run=_run,
+        take_capture=lambda _why: {"outcome": "captured", "pid": 123, "path": str(tmp_path), "python": {}},
+        read_unit=lambda _n, _u: {
+            "ok": True, "unit": "oc-engine.service", "active_state": "activating",
+            "sub_state": "start", "result": "success", "main_pid": 456, "invocation_id": "inv-r1",
+        },
+    )
+    assert len(seen_cmds) == 1
+    assert seen_cmds[0][0] == ["sudo", "-n", "systemctl", "restart", "--no-block", "oc-engine.service"]
+    assert "timeout" not in seen_cmds[0][1]
+    assert res["restart"]["ok"] is True
+    assert res["restart"]["unit"]["active_state"] == "activating"
+    assert res["restart"]["ready_note"] == "activating (not yet ready)"
+    words = oc_engine.restart_words(res)
+    assert "activating" in words
+    assert "inv-r1" in words
+
+
+def test_status_shows_active_sub_result_nrestarts_invocation_and_probe_timeout_not_known(
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def _fake_connect(*_a: Any, **_kw: Any) -> Any:
+        raise socket.timeout("timed out")
+
+    monkeypatch.setattr(socket, "create_connection", _fake_connect)
+    rc = oc_engine.status(
+        as_json=True,
+        read_unit=lambda name, is_user: {
+            "ok": True,
+            "unit": name,
+            "manager": "user" if is_user else "system",
+            "load_state": "loaded",
+            "active_state": "active",
+            "sub_state": "running",
+            "result": "success",
+            "n_restarts": 2,
+            "invocation_id": "inv-status-1",
+            "main_pid": 777,
+        },
+    )
+    assert rc == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert "heartbeat" not in payload
+    assert "fresh" not in payload
+    assert payload["unit"]["active_state"] == "active"
+    assert payload["unit"]["sub_state"] == "running"
+    assert payload["unit"]["result"] == "success"
+    assert payload["unit"]["n_restarts"] == 2
+    assert payload["unit"]["invocation_id"] == "inv-status-1"
+    assert all(p["state"] == "not known" for p in payload["probes"])
+
+
+def test_pass_one_writes_only_as_engine(tmp_path: Path) -> None:
+    store = _open_store(tmp_path)
+    try:
+        with store.write("state") as tx:
+            _seed_session(tx, "cc-primary", role="manager")
+            _seed_session(tx, "cc-worker", engine="claude")
+            row, _ = state_messages.insert_message(
+                tx, key="k-po-e", kind="steer", sender="cc-primary", to="cc-worker", body="go", delivery="steer", now=1000.0
+            )
+            mid = int(row["id"])
+
+        res = pass_one(
+            store,
+            mid,
+            halt_lock_path=tmp_path / "no-halt.lock",
+            host_send=lambda _eng, _p: {"status": "stdin_ended_mid_frame", "detail": "eof"},
+            read_proc=lambda *_a, **_kw: "alive",
+            capture_self_witness=lambda _pid: {"pid": 3001, "pid_start": 4001, "boot_id": "boot-test-1"},
+            exts=CoreExtensions(hooks={}, store_modules={}, contexts={}, pieces=()),
+            clock=lambda: 1010.0,
+        )
+        assert res["outcome"] == "not known"
+        notices = store.read("SELECT sender FROM messages WHERE kind = 'notice'")
+        assert len(notices) == 1
+        assert notices[0]["sender"] == "engine"
+    finally:
+        store.close()
+
+
+def test_settle_one_records_once(tmp_path: Path) -> None:
+    store = _open_store(tmp_path)
+    try:
+        with store.write("state") as tx:
+            _seed_session(tx, "cc-primary", role="manager")
+            _seed_session(tx, "ses_oc1", engine="opencode")
+            mid = _seed_passing_msg(
+                tx, key="k-so-1", to="ses_oc1", claim_pid=9111, claim_start=9222, native_id="oc-nid-1"
+            )
+
+        r1 = settle_one(
+            store,
+            mid,
+            opencode_inbox=lambda _sid: [{"id": "oc-nid-1"}],
+            read_proc=lambda *_a, **_kw: "gone",
+            clock=lambda: 1020.0,
+        )
+        r2 = settle_one(
+            store,
+            mid,
+            opencode_inbox=lambda _sid: [{"id": "oc-nid-1"}],
+            read_proc=lambda *_a, **_kw: "gone",
+            clock=lambda: 1025.0,
+        )
+        assert r1["settled"] is True and r1["outcome"] == "passed"
+        assert r2["settled"] is False and r2["outcome"] == "not_marked_passing"
+    finally:
+        store.close()

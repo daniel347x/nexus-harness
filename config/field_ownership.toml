@@ -72,6 +72,18 @@ kind = "job"
 unit = "oc-optimizer.service"
 acts = ["own_failure", "notice", "scheduled_start", "close"]
 
+[[non_session_actors]]
+id = "job:oc-engine-alert"
+kind = "job"
+unit = "oc-engine-alert.service"
+acts = ["own_failure", "notice"]
+
+[[non_session_actors]]
+id = "job:oc-infra-watch"
+kind = "job"
+unit = "oc-infra-watch.service"
+acts = ["own_failure", "notice"]
+
 [[units]]
 unit = "oc-optimizer.service"
 owner_unit = "unit9"

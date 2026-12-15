@@ -108,7 +108,7 @@ _EXACT_MODULE_TABLES: dict[str, frozenset[str]] = {
 #   id=engine-store@SCHEMA_CODE_VERSIONS,
 #   slice_labels=opc-engine,opc-data-map,
 #   kind=ast,
-#   comment=One static literal code-version table mapping every admitted engine_schema name to (version, 'kept' | 'retired') with 13 kept (engine:11, state:2, alloc:3 kept for 6c, desk:3, prog.records:3, optimizer:1; no unbuilt feature schemas) + 23 retired (including desk.w4e_fixture and mark.w4e_fixture), no lazy import and no default 0; enforces StoreError (unlisted name) vs StaleBuildError (floor exceeded) at Store.open, inside Store.write's outermost BEGIN IMMEDIATE, and in Store.check_reader_floors.,
+#   comment=One static literal code-version table mapping every admitted engine_schema name to (version, 'kept' | 'retired') with 14 kept (engine:11, state:2, alloc:4, desk:3, prog.records:3, optimizer:1, supervision:1) + 23 retired (including desk.w4e_fixture and mark.w4e_fixture), no lazy import and no default 0; enforces StoreError (unlisted name) vs StaleBuildError (floor exceeded) at Store.open, inside Store.write's outermost BEGIN IMMEDIATE, and in Store.check_reader_floors.,
 # ]
 SCHEMA_CODE_VERSIONS: dict[str, tuple[int, str]] = {
     # Kept schemas at Unit 2 2f4-opt (13 literal entries; unbuilt feature schemas land with their owning units)
@@ -125,6 +125,7 @@ SCHEMA_CODE_VERSIONS: dict[str, tuple[int, str]] = {
     "relay": (1, "kept"),
     "warm": (1, "kept"),
     "optimizer": (1, "kept"),
+    "supervision": (1, "kept"),
     # Retired schemas admitted at pin versions until cutover step 7c (23 literal entries; includes w4e fixtures)
     "seats.tenures": (3, "retired"),
     "seats.duties": (1, "retired"),

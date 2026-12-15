@@ -1,0 +1,19 @@
+[Unit]
+Description=Engine final-failure alert (opencode-companion oc.sh engine alert): OnFailure escalation for oc-engine.service
+Documentation=file:@REPO@/docs/REFERENCE.md
+After=local-fs.target
+
+[Service]
+# Destination 2 final-failure report for oc-engine.service (U4-P10 duty 1, Design §3.15.3 / §3.15.4):
+# - Reads MONITOR_* environment variables only (zero systemctl show queries).
+# - No start deadline imposed (U4-P18: no approved timeout exception covers alert).
+# - User manager XDG_RUNTIME_DIR written at install for explicit user pass-unit launch.
+Type=oneshot
+User=@USER@
+Group=@USER@
+Environment=HOME=@HOME@
+Environment=XDG_RUNTIME_DIR=/run/user/@UID@
+Environment=PYTHONDONTWRITEBYTECODE=1
+ExecStart=/bin/bash "@OC_SH@" engine alert
+Nice=5
+ProtectSystem=full
