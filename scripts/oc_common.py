@@ -37,7 +37,6 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from oc_client import (  # noqa: E402  — the one OpenCode client
     OPENCODE_BASE,
     OpenCodeError,
-    confirm_prompt,
     model_ref_str,
     msg_cost,
     msg_created,
@@ -87,7 +86,7 @@ __all__ = [
     "AP_RE", "OPENCODE_BASE", "Workflowy", "WorkflowyHTTP", "cached_children", "cached_note", "ago", "extract_yaml_block", "oc_get", "oc_sessions", "oc_status",
     "oc_request", "oc_call", "oc_messages", "oc_recent_messages", "oc_inbox", "oc_session", "oc_children",
     "oc_create_session", "oc_update_session", "oc_switch_model",
-    "oc_prompt", "oc_wait", "oc_interrupt", "oc_fork", "oc_delete", "OpenCodeError", "confirm_prompt",
+    "oc_prompt", "oc_wait", "oc_interrupt", "oc_fork", "oc_delete", "OpenCodeError",
     "msg_type", "msg_text", "msg_tools", "msg_cost", "msg_tokens", "msg_created", "who",
     "parse_model_ref", "model_ref_str",
     "split_session_turns", "sessions_by_id", "children_of", "resolve_sid_prefix",
@@ -100,7 +99,7 @@ __all__ = [
     "CONFIG_PATH", "IGNITION_ROOT", "load_config", "save_config", "note_json", "find_yaml_key",
     "MANAGER_SESSIONS_DOCK", "CONFIG_SOURCE", "newest_session_index", "newest_session_row", "judge_manager_session",
     "SUB_SESSIONS_CONTAINER", "sub_session_pages",
-    "newest_manager_session", "verify_manager_session", "current_conductor",
+    "newest_manager_session", "verify_manager_session",
     "parse_session_id", "format_session_id", "normalize_session_id",
 ]
 
@@ -401,22 +400,6 @@ def policy_maps(policy: dict) -> list[str]:
         if handle not in ("", "null") and handle not in maps:
             maps.append(handle)
     return maps
-
-
-# The current-Conductor rule lives in Meta's rules (spec [ap:VXED27] §5 C1, R9: engine.meta.rules.conductor_now):
-# current_conductor stays exported here, because oc_ask, oc_seat and the Claude host (observer_recovery) import it.
-from engine.meta.rules import current_conductor as _meta_current_conductor  # noqa: E402
-
-
-# @beacon[
-#   id=oc-common@current_conductor,
-#   slice_labels=opc-basic,opc-claude-seats,opc-addressing,opc-data-questions,
-#   kind=ast,
-#   comment=Resolve a program's current Conductor across OpenCode, Claude, and Antigravity (R9) by delegating directly to engine.meta.rules.current_conductor (Meta acting_conductor); inline agy- shim deleted.,
-# ]
-async def current_conductor(program: str, *, workflowy=None, meta=None) -> tuple[str, int] | None:
-    """Resolve the program's current Conductor across OpenCode, Claude, and Antigravity (R9) via Meta."""
-    return await _meta_current_conductor(program, workflowy=workflowy, meta=meta)
 
 
 def pick_workers(parent_sid: str, sessions: list[dict], which: str, status: dict[str, str]) -> list[dict]:
