@@ -20,7 +20,7 @@ _SCRIPTS = str(Path(__file__).resolve().parent)
 if _SCRIPTS not in sys.path:
     sys.path.insert(0, _SCRIPTS)
 
-from claude_headless import adoption, channels, host as host_mod
+from claude_headless import adoption, channels, host as host_mod, restart_record
 from engine import identity
 from engine.state import messages, process as proc_mod, schema as state_schema, sessions as session_writers
 from engine.store import Store as EngineStore
@@ -546,12 +546,12 @@ def test_drained_marked_on_own_operation_row_only(tmp_path):
         _seed_restart_op(h.store, operation_id="op-other", old_witness=other_w)
 
         # Wrong witness on op-other marks 0 rows.
-        assert host_mod.mark_drained(h.store, "op-other", old_host_witness=own_w, streams=[("cc-x", 1)]) is False
+        assert restart_record.mark_drained(h.store, "op-other", old_host_witness=own_w, streams=[("cc-x", 1)]) is False
         assert h.store.db.execute("SELECT old_host_drained FROM restart_operations WHERE operation_id = 'op-other'").fetchone()[0] == 0
         assert h.store.db.execute("SELECT COUNT(*) FROM restart_drained_streams WHERE operation_id = 'op-other'").fetchone()[0] == 0
 
         # Own witness on op-own marks strictly op-own and inserts its streams.
-        assert host_mod.mark_drained(h.store, "op-own", old_host_witness=own_w, streams=[("cc-x", 1)]) is True
+        assert restart_record.mark_drained(h.store, "op-own", old_host_witness=own_w, streams=[("cc-x", 1)]) is True
         assert h.store.db.execute("SELECT old_host_drained FROM restart_operations WHERE operation_id = 'op-own'").fetchone()[0] == 1
         assert h.store.db.execute("SELECT old_host_drained FROM restart_operations WHERE operation_id = 'op-other'").fetchone()[0] == 0
     finally:
@@ -618,18 +618,18 @@ def test_second_successor_witness_returns_drained_to_zero(tmp_path):
 
         # First successor keeps old_host_drained = 1.
         w1 = {"pid": 10001, "pid_start": 111, "boot_id": "boot-1"}
-        r1 = host_mod.record_successor_witness(h.store, "op-2nd", w1)
+        r1 = restart_record.record_successor_witness(h.store, "op-2nd", w1)
         assert r1["second_successor"] is False
         assert r1["old_host_drained"] == 1
-        valid1, streams1 = adoption.adopted_drained_streams(h.store, "op-2nd", host_witness=w1)
+        valid1, streams1 = restart_record.adopted_drained_streams(h.store, "op-2nd", host_witness=w1)
         assert valid1 is True and streams1 == frozenset({("cc-a", 1)})
 
         # Second successor returns old_host_drained to 0 in the same transaction.
         w2 = {"pid": 10002, "pid_start": 222, "boot_id": "boot-1"}
-        r2 = host_mod.record_successor_witness(h.store, "op-2nd", w2)
+        r2 = restart_record.record_successor_witness(h.store, "op-2nd", w2)
         assert r2["second_successor"] is True
         assert r2["old_host_drained"] == 0
-        valid2, streams2 = adoption.adopted_drained_streams(h.store, "op-2nd", host_witness=w2)
+        valid2, streams2 = restart_record.adopted_drained_streams(h.store, "op-2nd", host_witness=w2)
         assert valid2 is False and streams2 == frozenset()
     finally:
         h.close_stores()
@@ -647,10 +647,10 @@ def test_unrecorded_child_keeps_the_drain_record(tmp_path):
         # Before any successor witness is recorded (an unrecorded child died before go),
         # recording the first recorded successor keeps old_host_drained == 1.
         w1 = {"pid": 20001, "pid_start": 333, "boot_id": "boot-1"}
-        r1 = host_mod.record_successor_witness(h.store, "op-unrec", w1)
+        r1 = restart_record.record_successor_witness(h.store, "op-unrec", w1)
         assert r1["second_successor"] is False
         assert r1["old_host_drained"] == 1
-        valid, streams = adoption.adopted_drained_streams(h.store, "op-unrec", host_witness=w1)
+        valid, streams = restart_record.adopted_drained_streams(h.store, "op-unrec", host_witness=w1)
         assert valid is True and streams == frozenset({("cc-u", 1)})
     finally:
         h.close_stores()
@@ -663,8 +663,8 @@ def test_stop_successor_returns_drained_to_zero(tmp_path):
     try:
         _seed_restart_op(h.store, operation_id="op-stop-succ", old_witness=h.own_witness, old_host_drained=1)
         w1 = {"pid": 30001, "pid_start": 444, "boot_id": "boot-1"}
-        host_mod.record_successor_witness(h.store, "op-stop-succ", w1)
-        res = host_mod.stop_successor_reset(h.store, "op-stop-succ")
+        restart_record.record_successor_witness(h.store, "op-stop-succ", w1)
+        res = restart_record.stop_successor_reset(h.store, "op-stop-succ")
         assert res["phase"] == "old_stopped"
         assert res["old_host_drained"] == 0
         row = h.store.db.execute(
@@ -756,7 +756,7 @@ def test_successor_writes_only_to_named_streams(tmp_path, monkeypatch):
         await h1.launch(native_uuid=uid_b, cwd=str(tmp_path), model="claude-opus-4-6", auto_initialize=False)
         # Mark ONLY exec_a in restart_drained_streams (omitting exec_b).
         _seed_restart_op(h1.store, operation_id="op-named", old_witness=h1.own_witness, old_host_drained=0)
-        assert host_mod.mark_drained(h1.store, "op-named", old_host_witness=h1.own_witness, streams=[(exec_a, 1)]) is True
+        assert restart_record.mark_drained(h1.store, "op-named", old_host_witness=h1.own_witness, streams=[(exec_a, 1)]) is True
         for s in list(h1.sessions.values()):
             for t in s.tasks:
                 t.cancel()
@@ -806,7 +806,7 @@ def test_mark_drained_takes_no_restart_lock_and_error_leaves_zero(tmp_path):
     fcntl.flock(rlock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
     try:
         _seed_restart_op(h.store, operation_id="op-nolock", old_witness=h.own_witness)
-        assert host_mod.mark_drained(h.store, "op-nolock", old_host_witness=h.own_witness, streams=[("cc-1", 1)]) is True
+        assert restart_record.mark_drained(h.store, "op-nolock", old_host_witness=h.own_witness, streams=[("cc-1", 1)]) is True
         assert h.store.db.execute("SELECT old_host_drained FROM restart_operations WHERE operation_id = 'op-nolock'").fetchone()[0] == 1
 
         # A SQLite write error (e.g., locked database / failing transaction) logs and leaves old_host_drained = 0.
@@ -816,7 +816,7 @@ def test_mark_drained_takes_no_restart_lock_and_error_leaves_zero(tmp_path):
             def transaction(self):
                 raise sqlite3.OperationalError("database is locked")
 
-        assert host_mod.mark_drained(_BrokenStore(), "op-err", old_host_witness=h.own_witness, streams=[("cc-1", 1)]) is False  # type: ignore[arg-type]
+        assert restart_record.mark_drained(_BrokenStore(), "op-err", old_host_witness=h.own_witness, streams=[("cc-1", 1)]) is False  # type: ignore[arg-type]
         assert h.store.db.execute("SELECT old_host_drained FROM restart_operations WHERE operation_id = 'op-err'").fetchone()[0] == 0
     finally:
         os.close(rlock_fd)
