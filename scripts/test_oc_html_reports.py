@@ -225,12 +225,41 @@ def test_land_no_read_landing_probe_or_git_none_tag(world):
 
 
 def test_opted_out_program_not_committed(world):
-    """Named expected-red: Unit 2 F4 must supply programs.export_opt_out through Room.program."""
+    """Named expected-red: Unit 2 F4 must supply programs.export_opt_out (O27)."""
+    store, repo, wf = world
     opened(world, program=P)
-    _, repo, _ = world
-    html_file(repo)
-    # This reaches the exact locked field through a real Room/store, with no placeholder or shim.
-    landed(world)
+    folder = html_file(repo)
+    with store.write("state") as tx:
+        tx.execute("UPDATE programs SET export_opt_out = 1 WHERE id = ?", (P,))
+    before_revs = subprocess.run(
+        ["git", "-C", str(repo.path), "rev-list", "--all"],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout
+    out = asyncio.run(
+        H.land_report(
+            wf,
+            R,
+            by=S,
+            store=store,
+            repo=repo,
+            no_commit=False,
+            cards_sync=no_card_write,
+        )
+    )
+    after_revs = subprocess.run(
+        ["git", "-C", str(repo.path), "rev-list", "--all"],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout
+    assert "commit   none" in out
+    assert after_revs == before_revs
+    lead_path = folder / "lead.json"
+    assert lead_path.is_file()
+    lead_data = json.loads(lead_path.read_text(encoding="utf-8"))
+    assert lead_data["markdown"] == "The lead."
 
 
 def test_reports_mutators_check_caller_in_transaction(world, monkeypatch):
