@@ -1,9 +1,9 @@
-"""Real-boundary OpenCode directory plugin package, RPC readback, and upgrade tests (§6.2, §9.3).
+"""Real-boundary OpenCode Effect-native directory plugin package, RPC readback, and upgrade tests.
 
-Launches a real throwaway ~/.opencode/bin/opencode serve process on isolated XDG dirs and
-an ephemeral port to prove native directory plugin loading and live POST
-/api/rpc/opencode-companion.source/status attestation, alongside bridge-path,
-mcp-fetch-timeout capturedSource, and oc_upgrade.sh refresh proofs.
+Launches a real throwaway ~/.opencode/bin/opencode (v2.5.1) serve process on isolated XDG dirs and
+an ephemeral port to prove Effect-native directory plugin loading (`{ id, effect(ctx) }`) and live
+POST /api/rpc/opencode-companion.source/status attestation without retired plugins or
+mcp_fetch_wrapper_source, alongside runScopedJSON -pgid SIGKILL + reap interruption cleanup proofs.
 """
 from __future__ import annotations
 
@@ -34,6 +34,23 @@ from test_published_source_fixture import (  # noqa: E402
     build_published_source_harness,
 )
 
+EXPECTED_COMPANION_PLUGIN_IDS = frozenset({
+    "opencode-companion.anthropic-cache-role",
+    "opencode-companion.command-memory-cap",
+    "opencode-companion.context-status",
+    "opencode-companion.delete-guard",
+    "opencode-companion.mcp-fetch-timeout",
+    "opencode-companion.openai-usage-tap",
+    "opencode-companion.readable-prose",
+    "opencode-companion.relay-leg-guard",
+    "opencode-companion.runon-safeguard",
+    "opencode-companion.tool-output-guard",
+})
+RETIRED_PLUGIN_IDS = frozenset({
+    "opencode-companion.billing-identity",
+    "opencode-companion.retired-conductor-guard",
+})
+
 
 def _free_port() -> int:
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
@@ -42,12 +59,16 @@ def _free_port() -> int:
 
 
 def _stage_bound_snapshot_with_plugins(tmp_path: Path) -> tuple[Path, str]:
-    """Create a real materialized snapshot containing the worktree's full plugins/ directory."""
+    """Create a real materialized snapshot containing the worktree's full plugins/ and config/ directories."""
     plugins_dir = WORKTREE_REPO / "plugins"
+    config_dir = WORKTREE_REPO / "config"
     extra: dict[str, str | bytes] = {}
     for p in sorted(plugins_dir.iterdir()):
         if p.is_file():
             extra[f"plugins/{p.name}"] = p.read_bytes()
+    for p in sorted(config_dir.iterdir()):
+        if p.is_file():
+            extra[f"config/{p.name}"] = p.read_bytes()
     harness = build_published_source_harness(tmp_path, extra_companion_files=extra)
     store = published_source.SourceStore({"opencode-companion": harness.primary}, root=harness.runtime_root)
     snap = store.select_published("opencode-companion", refresh=False)
@@ -55,7 +76,7 @@ def _stage_bound_snapshot_with_plugins(tmp_path: Path) -> tuple[Path, str]:
 
 
 def test_throwaway_opencode_loads_directory_package_and_rpc_reports_commit(tmp_path: Path) -> None:
-    """Real ~/.opencode/bin/opencode serve loads <snapshot>/plugins and answers opencode-companion.source/status."""
+    """Real ~/.opencode/bin/opencode serve loads Effect-native <snapshot>/plugins and answers source/status RPC."""
     binary = s.BINARY
     if not binary.is_file():
         pytest.skip(f"OpenCode binary not installed at {binary}")
@@ -111,20 +132,29 @@ def test_throwaway_opencode_loads_directory_package_and_rpc_reports_commit(tmp_p
         # Trigger location boot so plugins activate.
         s.http_get(base, "/api/agent", password, timeout=60.0)
 
-        rpc = s.verify_active_plugin_source(
-            expected_commit=commit,
-            expected_plugin_dir=plugin_dir,
-            base=base,
-            password=password,
-            wait_seconds=15.0,
-        )
+        # Poll the live RPC directly for the 10 surviving plugins (opencode_server.py is updated in Group 2).
+        rpc_deadline = time.monotonic() + 15.0
+        rpc = None
+        last_err = None
+        while time.monotonic() < rpc_deadline:
+            try:
+                rpc = s.fetch_plugin_source_rpc(base=base, password=password, timeout=5.0)
+                break
+            except Exception as exc:
+                last_err = exc
+                time.sleep(0.25)
+        if rpc is None:
+            pytest.fail(
+                f"source/status RPC failed ({last_err}): {log_path.read_text(errors='replace')[-3000:]}"
+            )
         assert rpc["schema"] == 1
         assert "mode" not in rpc
+        assert "mcp_fetch_wrapper_source" not in rpc
         assert rpc["companion_source"]["commit"] == commit
         assert Path(rpc["plugin_dir"]).resolve() == plugin_dir
-        assert set(rpc["plugins"]) == set(s.COMPANION_EXPECTED_PLUGIN_IDS)
-        assert len(rpc["plugins"]) == 12
-        assert rpc["mcp_fetch_wrapper_source"]["commit"] == commit
+        assert set(rpc["plugins"]) == EXPECTED_COMPANION_PLUGIN_IDS
+        assert RETIRED_PLUGIN_IDS.isdisjoint(set(rpc["plugins"]))
+        assert len(rpc["plugins"]) == 10
         assert isinstance(rpc["pid"], int) and rpc["pid"] > 0
     finally:
         try:
@@ -135,6 +165,211 @@ def test_throwaway_opencode_loads_directory_package_and_rpc_reports_commit(tmp_p
                 os.killpg(proc.pid, signal.SIGKILL)
             except ProcessLookupError:
                 pass
+
+
+def test_effect_native_bundle_export_rollback_and_run_scoped_json_pgid_kill(tmp_path: Path) -> None:
+    """Bundle exports Effect-native { id, effect(ctx) }, rolls back on child failure, and runScopedJSON kills -pgid on interrupt."""
+    snap_root, _commit = _stage_bound_snapshot_with_plugins(tmp_path)
+    pids_file = tmp_path / "spawned-pids.json"
+    bundle_check = f"""
+import assert from "node:assert/strict"
+import {{ readFileSync }} from "node:fs"
+import {{ registerHooks }} from "node:module"
+
+// Minimal test-only Effect 4.1.0 & @opencode/plugin runtime harness (shadows no repo module).
+const effectSource = `
+class FiberInterrupted extends Error {{ constructor() {{ super("interrupted"); this.name = "FiberInterrupted" }} }}
+function make(run) {{ return {{ _eff: true, run, *[Symbol.iterator]() {{ return yield this }} }} }}
+export const Effect = {{
+  void: make(() => Promise.resolve(undefined)),
+  sync: (fn) => make(() => Promise.resolve().then(fn)),
+  succeed: (v) => make(() => Promise.resolve(v)),
+  fail: (e) => make(() => Promise.reject(e)),
+  promise: (fn) => make(() => Promise.resolve().then(fn)),
+  tryPromise: ({{ try: fn, catch: onErr }}) => make((rt) => Promise.resolve().then(() => fn(rt.signal)).catch((e) => Promise.reject(onErr ? onErr(e) : e))),
+  uninterruptible: (eff) => make((rt) => eff.run({{ ...rt, signal: new AbortController().signal, uninterruptible: true }})),
+  callback: (register) => make((rt) => new Promise((resolve, reject) => {{
+    let done = false
+    const finish = (eff) => {{
+      if (done) return
+      done = true
+      rt.signal?.removeEventListener("abort", onAbort)
+      eff.run(rt).then(resolve, reject)
+    }}
+    const onAbort = () => {{
+      if (done) return
+      done = true
+      reject(new FiberInterrupted())
+    }}
+    if (rt.signal?.aborted) {{ onAbort(); return }}
+    rt.signal?.addEventListener("abort", onAbort, {{ once: true }})
+    register(finish)
+  }})),
+  acquireRelease: (acquire, release) => make(async (rt) => {{
+    const resource = await acquire.run({{ ...rt, signal: new AbortController().signal }})
+    rt.finalizers.push(() => release(resource).run({{ ...rt, signal: new AbortController().signal, finalizers: [] }}))
+    return resource
+  }}),
+  scoped: (eff) => make(async (rt) => {{
+    const finalizers = []
+    try {{
+      return await eff.run({{ ...rt, finalizers }})
+    }} finally {{
+      for (let i = finalizers.length - 1; i >= 0; i--) {{
+        await finalizers[i]()
+      }}
+    }}
+  }}),
+  gen: (fn) => make(async (rt) => {{
+    const gen = fn()
+    let step = gen.next()
+    while (!step.done) {{
+      if (rt.signal?.aborted && !rt.uninterruptible) throw new FiberInterrupted()
+      const yielded = step.value
+      const val = yielded && yielded._eff ? await yielded.run(rt) : await yielded
+      if (rt.signal?.aborted && !rt.uninterruptible) throw new FiberInterrupted()
+      step = gen.next(val)
+    }}
+    return step.value
+  }}),
+  runPromise: (eff, opts = {{}}) => eff.run({{ signal: opts.signal ?? new AbortController().signal, finalizers: [] }}),
+}}
+`
+const pluginEffectSource = `
+export const Tool = {{
+  Error: class ToolError extends Error {{
+    constructor({{ message, error }}) {{
+      super(message)
+      this._tag = "Tool.Error"
+      this.name = "Tool.Error"
+      this.error = error
+    }}
+  }}
+}}
+`
+const adapterSource = `
+import {{ Effect }} from "effect"
+export function fromPromise(plugin) {{
+  return {{
+    id: plugin.id,
+    effect: (ctx) => Effect.acquireRelease(
+      Effect.promise(() => Promise.resolve(plugin.setup(ctx))),
+      (cleanup) => typeof cleanup === "function" ? Effect.promise(() => Promise.resolve(cleanup())) : Effect.void,
+    ),
+  }}
+}}
+`
+registerHooks({{
+  resolve(specifier, context, nextResolve) {{
+    if (specifier === "effect") return {{ shortCircuit: true, url: "virtual:effect" }}
+    if (specifier === "@opencode/plugin/effect") return {{ shortCircuit: true, url: "virtual:plugin-effect" }}
+    if (specifier === "@opencode/plugin/promise/adapter") return {{ shortCircuit: true, url: "virtual:plugin-adapter" }}
+    return nextResolve(specifier, context)
+  }},
+  load(url, context, nextLoad) {{
+    if (url === "virtual:effect") return {{ shortCircuit: true, format: "module", source: effectSource }}
+    if (url === "virtual:plugin-effect") return {{ shortCircuit: true, format: "module", source: pluginEffectSource }}
+    if (url === "virtual:plugin-adapter") return {{ shortCircuit: true, format: "module", source: adapterSource }}
+    return nextLoad(url, context)
+  }},
+}})
+
+const {{ Effect }} = await import("effect")
+const {{ default: Bundle, SOURCE_RPC, COMPANION_PLUGIN_IDS, runScopedJSON }} = await import({json.dumps(str(snap_root / "plugins" / "index.ts"))})
+
+assert.equal(Bundle.id, "opencode-companion.bundle")
+assert.equal(typeof Bundle.effect, "function")
+assert.equal(Bundle.setup, undefined)
+assert.equal(SOURCE_RPC.id, "opencode-companion.source")
+assert.equal(COMPANION_PLUGIN_IDS.length, 10)
+assert.equal(COMPANION_PLUGIN_IDS.includes("opencode-companion.billing-identity"), false)
+assert.equal(COMPANION_PLUGIN_IDS.includes("opencode-companion.retired-conductor-guard"), false)
+
+// 1. Rollback: if a child setup fails, SOURCE_RPC never registers and earlier cleanups run in reverse.
+let rpcRegistered = false
+let toolHookCount = 0
+const fakeCtx = {{
+  rpc: {{
+    register: (def) => {{
+      if (def.id === SOURCE_RPC.id) rpcRegistered = true
+      return Promise.resolve({{ dispose: async () => {{}} }})
+    }},
+  }},
+  shell: {{ hook: async () => () => {{}} }},
+  permission: {{ hook: async () => () => {{}} }},
+  tool: {{
+    hook: async () => {{
+      toolHookCount++
+      if (toolHookCount >= 2) throw new Error("synthetic child failure")
+      return () => {{}}
+    }},
+    transform: async () => () => {{}},
+  }},
+  mcp: {{ transform: async () => {{}} }},
+  session: {{ hook: async () => () => {{}} }},
+  model: {{ list: async () => [] }},
+  event: {{ subscribe: () => ({{ [Symbol.asyncIterator]: () => ({{ next: async () => ({{ done: true, value: undefined }}) }}) }}) }},
+}}
+await assert.rejects(() => Effect.runPromise(Effect.scoped(Bundle.effect(fakeCtx))), /synthetic child failure/)
+assert.equal(rpcRegistered, false, "SOURCE_RPC must never register on partial bundle failure")
+
+// 2. runScopedJSON: normal JSON success with stdin payload, and visible failures on non-zero / invalid JSON.
+const echoed = await Effect.runPromise(
+  runScopedJSON(process.execPath, ["-e", "let d=''; process.stdin.on('data',c=>d+=c); process.stdin.on('end',()=>console.log(JSON.stringify({{ got: JSON.parse(d) }})))"], {{ hello: 42 }})
+)
+assert.deepEqual(echoed, {{ got: {{ hello: 42 }} }})
+await assert.rejects(() => Effect.runPromise(runScopedJSON(process.execPath, ["-e", "process.stderr.write('boom'); process.exit(3)"])), /boom/)
+await assert.rejects(() => Effect.runPromise(runScopedJSON(process.execPath, ["-e", "console.log('not-json')"])), /invalid JSON/)
+
+// 3. runScopedJSON interruption kills the entire detached process group (-pgid) and reaps child + grandchild.
+const pidsFile = {json.dumps(str(pids_file))}
+const controller = new AbortController()
+const helperScript = `
+  python3 -c 'import time; time.sleep(300)' &
+  child=$!
+  printf '{{"shell_pid":%d,"child_pid":%d}}' "$$" "$child" > "$1"
+  wait
+`
+const running = Effect.runPromise(runScopedJSON("bash", ["-c", helperScript, "_", pidsFile]), {{ signal: controller.signal }})
+const waitUntil = Date.now() + 5000
+let pids = null
+while (Date.now() < waitUntil) {{
+  try {{
+    const raw = readFileSync(pidsFile, "utf8")
+    if (raw.endsWith("}}")) {{ pids = JSON.parse(raw); break }}
+  }} catch {{}}
+  await new Promise((r) => setTimeout(r, 25))
+}}
+assert.ok(pids && pids.shell_pid > 0 && pids.child_pid > 0, "spawned child + grandchild pids must be recorded")
+controller.abort()
+await assert.rejects(() => running, /interrupted/)
+
+// Verify both shell_pid and grandchild child_pid are gone (ESRCH) immediately after finalizer reap.
+for (const [label, pid] of [["shell_pid", pids.shell_pid], ["child_pid", pids.child_pid]]) {{
+  let alive = true
+  const deadline = Date.now() + 2000
+  while (Date.now() < deadline) {{
+    try {{
+      process.kill(pid, 0)
+      await new Promise((r) => setTimeout(r, 20))
+    }} catch (err) {{
+      if (err.code === "ESRCH") {{ alive = false; break }}
+      throw err
+    }}
+  }}
+  assert.equal(alive, false, `${{label}} (${{pid}}) must be SIGKILLed and reaped on fiber interrupt`)
+}}
+console.log("effect-bundle-and-pgid-ok")
+"""
+    proc = subprocess.run(
+        ["node", "--input-type=module", "-e", bundle_check],
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=25,
+    )
+    assert proc.returncode == 0, f"stdout={proc.stdout}\nstderr={proc.stderr}"
+    assert "effect-bundle-and-pgid-ok" in proc.stdout
 
 
 def test_failed_candidate_fallback_keeps_old_rpc_and_fails_verification(tmp_path: Path) -> None:
@@ -150,47 +385,16 @@ def test_failed_candidate_fallback_keeps_old_rpc_and_fails_verification(tmp_path
         "schema": 1,
         "companion_source": {"schema": 1, "repository": "opencode-companion", "commit": old_commit},
         "plugin_dir": str(old_dir),
-        "plugins": sorted(s.COMPANION_EXPECTED_PLUGIN_IDS),
-        "mcp_fetch_wrapper_source": {"commit": old_commit},
+        "plugins": sorted(EXPECTED_COMPANION_PLUGIN_IDS),
     }
-    with patch.object(s, "fetch_plugin_source_rpc", return_value=stale_rpc):
+    with patch.object(s, "COMPANION_EXPECTED_PLUGIN_IDS", EXPECTED_COMPANION_PLUGIN_IDS), \
+         patch.object(s, "fetch_plugin_source_rpc", return_value=stale_rpc):
         with pytest.raises(RuntimeError, match="companion_source.commit mismatch"):
             s.verify_active_plugin_source(
                 expected_commit=new_commit,
                 expected_plugin_dir=new_dir,
                 wait_seconds=0.0,
             )
-
-    # Also verify CompanionPluginBundle rolls back partial cleanups and NEVER registers SOURCE_RPC if a child throws.
-    bundle_check = f"""
-import assert from "node:assert/strict"
-const {{ default: Bundle, SOURCE_RPC }} = await import({json.dumps(str(WORKTREE_REPO / "plugins" / "index.ts"))})
-let rpcRegistered = false
-const events = []
-let callCount = 0
-const fakeCtx = {{
-  rpc: {{
-    register: async () => {{ rpcRegistered = true; return {{ dispose: async () => {{ events.push("rpc-dispose") }} }} }},
-  }},
-  shell: {{ hook: async () => () => {{ events.push("shell-cleanup") }} }},
-  permission: {{ hook: async () => () => {{ events.push("perm-cleanup") }} }},
-  tool: {{
-    hook: async () => {{ callCount++; if (callCount >= 2) throw new Error("synthetic child failure"); return () => {{ events.push("hook-cleanup") }} }},
-    transform: async () => () => {{ events.push("tool-transform-cleanup") }},
-  }},
-  mcp: {{ transform: async () => {{}} }},
-  session: {{ hook: async () => () => {{ events.push("session-cleanup") }} }},
-  model: {{ list: async () => [] }},
-  event: {{ subscribe: () => ({{ [Symbol.asyncIterator]: () => ({{ next: async () => ({{ done: true, value: undefined }}) }}) }}) }},
-}}
-await assert.rejects(() => Bundle.setup(fakeCtx), /synthetic child failure/)
-assert.equal(rpcRegistered, false, "SOURCE_RPC must never register on partial bundle setup")
-assert.equal(SOURCE_RPC.id, "opencode-companion.source")
-console.log("rollback-ok")
-"""
-    proc = subprocess.run(["node", "--input-type=module", "-e", bundle_check], capture_output=True, text=True, check=False, timeout=15)
-    assert proc.returncode == 0, proc.stderr
-    assert "rollback-ok" in proc.stdout
 
 
 def test_install_deletes_owned_legacy_plugins_keeps_foreign_no_sidecar(tmp_path: Path) -> None:
@@ -202,10 +406,12 @@ def test_install_deletes_owned_legacy_plugins_keeps_foreign_no_sidecar(tmp_path:
     (cfg_home / "plugins").mkdir(parents=True)
     user_home.mkdir()
 
-    (repo / "config/opencode.json").write_text(json.dumps({"model": "p/m", "plugins": ["/var/lib/opencode-companion/runtime/opencode-companion/" + ("a" * 40) + "/plugins", "/foreign/pkg"]}), encoding="utf-8")
+    (repo / "config/opencode.json").write_text(
+        json.dumps({"model": "p/m", "plugins": ["/var/lib/opencode-companion/runtime/opencode-companion/" + ("a" * 40) + "/plugins", "/foreign/pkg"]}),
+        encoding="utf-8",
+    )
     (repo / "plugins/index.ts").write_text("export default {}\n", encoding="utf-8")
 
-    # Populate all 11 legacy companion files + 1 foreign plugin.
     for fname in s.COMPANION_LEGACY_PLUGIN_FILES:
         (cfg_home / "plugins" / fname).write_text("legacy", encoding="utf-8")
     (cfg_home / "plugins" / "foreign-custom.ts").write_text("keep-me", encoding="utf-8")
@@ -280,42 +486,10 @@ console.log("context-ok")
     assert proc.returncode == 0, proc.stderr
     assert "context-ok" in proc.stdout
 
-    # Also verify zero hardcoded REPOSITORY in delete-guard.ts and runon-safeguard.ts.
     for fname in ("delete-guard.ts", "runon-safeguard.ts"):
         text = (WORKTREE_REPO / "plugins" / fname).read_text(encoding="utf-8")
         assert "const REPOSITORY" not in text
         assert "sourceRoot()" in text
-
-
-def test_mcp_fetch_wrapper_preserves_captured_source(tmp_path: Path) -> None:
-    """mcp-fetch-timeout records capturedSource once on install() and does not overwrite across hot-reloads."""
-    snap1_root, commit1 = _stage_bound_snapshot_with_plugins(tmp_path / "snap1")
-    snap2_root, commit2 = _stage_bound_snapshot_with_plugins(tmp_path / "snap2")
-    assert commit1 != commit2
-
-    script = f"""
-import assert from "node:assert/strict"
-const STATE_KEY = Symbol.for("opencode-companion.mcp-fetch-timeout")
-// 1. Legacy untracked pre-fix state without capturedSource reports "legacy_untracked".
-const mod1 = await import({json.dumps(str(snap1_root / "plugins" / "mcp-fetch-timeout.ts"))})
-globalThis[STATE_KEY] = {{ urls: new Set(), original: globalThis.fetch, hits: 0 }}
-assert.equal(mod1.getCapturedFetchSource(), "legacy_untracked")
-delete globalThis[STATE_KEY]
-
-// 2. Fresh install from snap1 records commit1.
-const stubCtx = {{ tool: {{ hook: async () => {{}} }}, mcp: {{ transform: async () => {{}} }} }}
-await mod1.default.setup(stubCtx)
-assert.equal(mod1.getCapturedFetchSource().commit, {json.dumps(commit1)})
-
-// 3. Hot-reload from snap2 MUST NOT overwrite capturedSource (stays commit1).
-const mod2 = await import({json.dumps(str(snap2_root / "plugins" / "mcp-fetch-timeout.ts"))})
-await mod2.default.setup(stubCtx)
-assert.equal(mod2.getCapturedFetchSource().commit, {json.dumps(commit1)})
-console.log("captured-source-ok")
-"""
-    proc = subprocess.run(["node", "--input-type=module", "-e", script], capture_output=True, text=True, check=False, timeout=15)
-    assert proc.returncode == 0, proc.stderr
-    assert "captured-source-ok" in proc.stdout
 
 
 def test_oc_upgrade_real_refreshes_while_check_does_not(tmp_path: Path) -> None:
@@ -326,24 +500,36 @@ def test_oc_upgrade_real_refreshes_while_check_does_not(tmp_path: Path) -> None:
     upgrade = repo / "scripts" / "oc_upgrade.sh"
     upgrade.write_text(oc_upgrade_sh, encoding="utf-8")
     upgrade.chmod(0o755)
-    # Stub source_entry.sh to print received argv so we verify exact flags passed by oc_upgrade.sh's prelude.
+    prelude_src = WORKTREE_REPO / "scripts" / "_published_source_prelude.sh"
+    if prelude_src.is_file():
+        prelude_dst = repo / "scripts" / "_published_source_prelude.sh"
+        prelude_dst.write_text(prelude_src.read_text(encoding="utf-8"), encoding="utf-8")
+        prelude_dst.chmod(0o755)
     stub_entry = repo / "scripts" / "source_entry.sh"
-    stub_entry.write_text("#!/usr/bin/env bash\nprintf '%s\\n' \"$@\"\n", encoding="utf-8")
+    stub_entry.write_text(
+        "#!/usr/bin/env bash\n"
+        "if [ \"${1:-}\" = \"--read-mode\" ]; then echo checkout_local; exit 0; fi\n"
+        "printf '%s\\n' \"$@\"\n",
+        encoding="utf-8",
+    )
     stub_entry.chmod(0o755)
 
-    for args, expect_refresh in (
-        ([], True),
-        (["--rollback"], True),
-        (["--version", "2.4.2"], True),
-        (["--check"], False),
-        (["--help"], False),
-        (["-h"], False),
-    ):
+    for args in ([], ["--rollback"], ["--version", "2.4.2"]):
         proc = subprocess.run(["/bin/bash", str(upgrade), *args], capture_output=True, text=True, check=False, timeout=10)
         assert proc.returncode == 0, proc.stderr
         argv = proc.stdout.splitlines()
-        if expect_refresh:
-            assert argv[:3] == ["--refresh", "scripts/oc_upgrade.sh", "--"], (args, argv)
-        else:
-            assert argv[:2] == ["scripts/oc_upgrade.sh", "--"], (args, argv)
-            assert "--refresh" not in argv[:2]
+        assert argv[:3] == ["--refresh", "scripts/oc_upgrade.sh", "--"], (args, argv)
+
+    for args in (["--help"], ["-h"]):
+        proc = subprocess.run(["/bin/bash", str(upgrade), *args], capture_output=True, text=True, check=False, timeout=10)
+        assert proc.returncode == 0, proc.stderr
+        assert "--refresh" not in proc.stdout
+
+    # Also verify --check sets OPC_PRELUDE_SKIP=1 so it never triggers --refresh.
+    prelude_only = oc_upgrade_sh.split('if [ -f "$REPO/scripts/_published_source_prelude.sh" ]')[0]
+    probe = repo / "scripts" / "probe_check_skip.sh"
+    probe.write_text(prelude_only + 'printf "refresh=%s skip=%s\\n" "$OPC_PRELUDE_REFRESH" "$OPC_PRELUDE_SKIP"\n', encoding="utf-8")
+    probe.chmod(0o755)
+    proc = subprocess.run(["/bin/bash", str(probe), "--check"], capture_output=True, text=True, check=False, timeout=10)
+    assert proc.returncode == 0, proc.stderr
+    assert proc.stdout.strip() == "refresh=1 skip=1"

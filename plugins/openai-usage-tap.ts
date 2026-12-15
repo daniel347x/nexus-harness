@@ -3,22 +3,9 @@
  *
  * Plan calls use the payload proxy's /openai/v1 route. Its existing relay is the
  * sole response reader and the off-path accounting owner of openai-usage.jsonl.
- * This stable filename/ID replaces the old body tap through the normal overlay.
- * No HTTP-body hook or adapter is installed here. Direct provider calls still
- * work, without a proxy usage witness. Missing usage is unknown, never zero.
- *
- * One UUID per prepared model.request and the actual process observer provenance
- * travel in private headers consumed by that local proxy. The hook has no I/O.
- * Every header name, the observe schema version and the route identity come from
- * config/proxy_wire_contract.json through companion-schema.ts, and the transport route
- * table is validated at module load: a config this plugin cannot read refuses it.
- * One reference-owned global subscriber selects IDs, enums and clocks BEFORE serialization;
- * its generation-owned serialized writer never holds up a model or publisher.
- * Intake admits selected scalars independently of pending identity lookups, so
- * disposing a subscriber scope first admits its received backlog through an
- * exact ephemeral in-process handoff marker, never a quiet/count/time guess.
- * Native item/call/response IDs permit exact joins; no latest-step/time guess.
- * Activation reaches the next prepared call, not an already wrapped old body.
+ * Writes display-only native scalar streams to fixed `~/.local/state/opencode-companion/stream-native/<nativeEpoch>/<generation>.jsonl`
+ * (zero ambient env overrides; explicit parameter for unit tests only).
+ * Emits only what the hook delivers or "not known" (zero hot-load ctx.session.get recovery lookup, zero silent catches).
  */
 import { createHash, randomUUID } from "node:crypto"
 import { appendFile, mkdir, readFile } from "node:fs/promises"
@@ -46,9 +33,7 @@ const EPOCH = Symbol.for("opencode-companion.stream-native.epoch")
 const OBSERVER = Symbol.for("opencode-companion.stream-native.observer")
 const globalState = globalThis as any
 const nativeEpoch: string = globalState[EPOCH] ?? (globalState[EPOCH] = randomUUID())
-const NATIVE_ROOT = process.env.OC_STREAM_NATIVE_ROOT || join(
-  process.env.XDG_STATE_HOME || join(homedir(), ".local", "state"), "opencode-companion", "stream-native",
-)
+export const DEFAULT_NATIVE_ROOT = join(homedir(), ".local", "state", "opencode-companion", "stream-native")
 const EXECUTION_ENDS = new Set(["session.execution.succeeded", "session.execution.failed", "session.execution.interrupted"])
 const SELECTED = new Set([
   "session.step.started", "session.step.streamed", "session.step.ended", "session.step.failed",
@@ -61,11 +46,20 @@ const SELECTED = new Set([
 const HANDOFF_RPC = {
   id: "opencode-companion.stream-native-observer",
   methods: {},
-  events: { handoff: { schema: {
-    type: "object", properties: {
-      native_epoch: { type: "string" }, plugin_generation: { type: "string" }, boundary_id: { type: "string" },
-    }, required: ["native_epoch", "plugin_generation", "boundary_id"], additionalProperties: false,
-  } } },
+  events: {
+    handoff: {
+      schema: {
+        type: "object",
+        properties: {
+          native_epoch: { type: "string" },
+          plugin_generation: { type: "string" },
+          boundary_id: { type: "string" },
+        },
+        required: ["native_epoch", "plugin_generation", "boundary_id"],
+        additionalProperties: false,
+      },
+    },
+  },
 } as const
 const HANDOFF_TYPE = `rpc.${HANDOFF_RPC.id}.handoff`
 
@@ -75,18 +69,15 @@ function scalarID(value: unknown): string | undefined {
 
 function modelRef(model: any): string | undefined {
   return scalarID(model?.providerID) && scalarID(model?.id)
-    ? `${model.providerID}/${model.id}${scalarID(model.variant) ? "#" + model.variant : ""}` : undefined
+    ? `${model.providerID}/${model.id}${scalarID(model.variant) ? "#" + model.variant : ""}`
+    : undefined
 }
 
 function proxyRoute(baseURL: unknown): boolean {
   if (!isProxyUrl(baseURL)) return false
-  try {
-    const target = new URL(baseURL as string)
-    const routePrefix = `/${OBSERVE_ROUTE_ID}/`
-    return OBSERVE_PATH_PREFIX.startsWith(routePrefix) && (target.pathname + "/").startsWith(routePrefix)
-  } catch {
-    return false
-  }
+  const target = new URL(baseURL as string)
+  const routePrefix = `/${OBSERVE_ROUTE_ID}/`
+  return OBSERVE_PATH_PREFIX.startsWith(routePrefix) && (target.pathname + "/").startsWith(routePrefix)
 }
 
 /** Scalar selection is the boundary: never serialize event.data/state wholesale. */
@@ -95,28 +86,39 @@ function nativeScalars(event: any): Record<string, unknown> | undefined {
   const data = event?.data
   if (!scalarID(event.id) || !scalarID(data?.sessionID) || !Number.isFinite(event.created)) return
   const row: Record<string, unknown> = {
-    type: event.type, event_id: event.id, created: event.created, session_id: data.sessionID,
+    type: event.type,
+    event_id: event.id,
+    created: event.created,
+    session_id: data.sessionID,
   }
   for (const [key, value] of [
-    ["assistant_message_id", data.assistantMessageID], ["aggregate_id", event.durable?.aggregateID],
-    ["agent", data.agent], ["model", modelRef(data.model)],
-  ]) if (scalarID(value)) row[key as string] = value
+    ["assistant_message_id", data.assistantMessageID],
+    ["aggregate_id", event.durable?.aggregateID],
+    ["agent", data.agent],
+    ["model", modelRef(data.model)],
+  ]) {
+    if (scalarID(value)) row[key as string] = value
+  }
   if (Number.isInteger(event.durable?.seq)) row.aggregate_seq = event.durable.seq
   if (event.type.startsWith("session.tool.") && scalarID(data.id)) row.provider_call_id = data.id
-  // The native publisher has already selected its provider metadata namespace: `native` since
-  // OpenCode 2.2 (earlier: the content events' `state`, the step events' `providerState`).
   const itemID = (data.native ?? data.state)?.itemId
-  if (["session.reasoning.started", "session.reasoning.ended", "session.text.ended", "session.tool.called"].includes(event.type) && scalarID(itemID))
+  if (
+    ["session.reasoning.started", "session.reasoning.ended", "session.text.ended", "session.tool.called"].includes(event.type) &&
+    scalarID(itemID)
+  ) {
     row.item_id = itemID
+  }
   const responseID = (data.native ?? data.providerState)?.responseId
-  if (["session.step.ended", "session.step.failed"].includes(event.type) && scalarID(responseID))
+  if (["session.step.ended", "session.step.failed"].includes(event.type) && scalarID(responseID)) {
     row.response_id = responseID
+  }
   if (event.type === "session.retry.scheduled") {
     if (Number.isFinite(data.attempt)) row.retry_attempt = data.attempt
     if (Number.isFinite(data.at)) row.retry_at = data.at
   }
-  if (event.type === "session.execution.interrupted" && ["user", "superseded", "inactivity", "shutdown"].includes(data.reason))
+  if (event.type === "session.execution.interrupted" && ["user", "superseded", "inactivity", "shutdown"].includes(data.reason)) {
     row.interrupted_reason = data.reason
+  }
   return row
 }
 
@@ -124,23 +126,21 @@ function nativeScalars(event: any): Record<string, unknown> | undefined {
 //   id=opc-stream@nativeAdmission,
 //   slice_labels=opc-basic,opc-proxy-plugins,
 //   kind=ast,
-//   comment=Selects only scalar identity sequence attribution and native facts before asynchronous observation; no raw event body is carried behind a pending session lookup.,
+//   comment=Selects only scalar identity sequence attribution and native facts delivered by the event bus; zero raw event bodies and zero session recovery lookups.,
 // ]
 function nativeAdmission(event: any) {
   const sessionID = scalarID(event?.data?.sessionID)
   if (!sessionID) return
   const stepStarted = event.type === "session.step.started"
-  const location = event.location
   return {
-    eventID: scalarID(event.id), sessionID,
+    eventID: scalarID(event.id),
+    sessionID,
     assistantMessageID: scalarID(event.data?.assistantMessageID),
     aggregateID: scalarID(event.durable?.aggregateID),
     aggregateSeq: Number.isInteger(event.durable?.seq) ? event.durable.seq : undefined,
-    stepStarted, openai: stepStarted && event.data?.model?.providerID === "openai",
+    stepStarted,
+    openai: stepStarted && event.data?.model?.providerID === "openai",
     executionEnd: EXECUTION_ENDS.has(event.type),
-    location: typeof location?.directory === "string" &&
-      (location.workspaceID === undefined || typeof location.workspaceID === "string")
-      ? { directory: location.directory, workspaceID: location.workspaceID } : undefined,
     fact: nativeScalars(event),
   }
 }
@@ -149,10 +149,10 @@ function nativeAdmission(event: any) {
 //   id=opc-stream@subscribeNative,
 //   slice_labels=opc-basic,opc-proxy-plugins,
 //   kind=ast,
-//   comment=One process observer drains scalar intake independently of identity lookup and consumes an exact ephemeral bus fence before scope return; received backlog and overlap dedup retain one writer provenance through retirement.,
+//   comment=One process observer drains scalar intake to fixed stream-native root (explicit test root only), emits only hook-delivered facts without hot-load ctx.session.get recovery lookups, and surfaces every writer or subscriber error visibly.,
 // ]
-function subscribeNative(generation: string, pluginHash: string) {
-  const directory = join(NATIVE_ROOT, nativeEpoch)
+function subscribeNative(generation: string, pluginHash: string, nativeRoot: string = DEFAULT_NATIVE_ROOT) {
+  const directory = join(nativeRoot, nativeEpoch)
   const file = join(directory, generation + ".jsonl")
   const owners = new Map<object, any>()
   const knownSessions = new Set<string>()
@@ -173,8 +173,17 @@ function subscribeNative(generation: string, pluginHash: string) {
 
   const emit = (fact: Record<string, unknown>) => {
     if (writerFailed) return
-    pending.push({ schema: 2, source: "native", native_epoch: nativeEpoch, plugin_generation: generation,
-      plugin_hash: pluginHash, pid: process.pid, observation_seq: ++sequence, observed_at_ms: Date.now(), ...fact })
+    pending.push({
+      schema: 2,
+      source: "native",
+      native_epoch: nativeEpoch,
+      plugin_generation: generation,
+      plugin_hash: pluginHash,
+      pid: process.pid,
+      observation_seq: ++sequence,
+      observed_at_ms: Date.now(),
+      ...fact,
+    })
     if (!writing) void drain()
   }
   const drain = async () => {
@@ -185,24 +194,29 @@ function subscribeNative(generation: string, pluginHash: string) {
         const fact = pending.shift()!
         await appendFile(file, JSON.stringify(fact) + "\n")
       }
-    } catch {
+    } catch (error: any) {
       writerFailed = true
       state = "writer_error"
       pending.length = 0
-      // If disk itself failed, this remaining surface carries only fixed codes/IDs.
-      console.error(JSON.stringify({ schema: 2, source: "native", native_epoch: nativeEpoch,
-        plugin_generation: generation, coverage_code: "native_writer_error", observed_at_ms: Date.now() }))
+      console.error(
+        JSON.stringify({
+          schema: 2,
+          source: "native",
+          native_epoch: nativeEpoch,
+          plugin_generation: generation,
+          coverage_code: "native_writer_error",
+          error: error?.message ?? String(error),
+          observed_at_ms: Date.now(),
+        }),
+      )
     } finally {
       writing = false
     }
   }
 
-  const observe = async (admission: NonNullable<ReturnType<typeof nativeAdmission>>, admittedContext: any) => {
+  const observe = async (admission: NonNullable<ReturnType<typeof nativeAdmission>>) => {
     const id = admission.eventID
     if (id && overlap?.has(id)) return
-    // Retain the handoff fence until the successor crosses the retired
-    // stream's delivered IDs. A slow replacement must not lose its dedup
-    // merely because the old iterator finished first. Bus order is preserved.
     if (!retiring.size) overlap = undefined
     if (id) overlap?.add(id)
     processingID = id
@@ -217,58 +231,62 @@ function subscribeNative(generation: string, pluginHash: string) {
       const seq = admission.aggregateSeq
       if (aggregate && seq !== undefined) {
         const previous = aggregateSeqs.get(aggregate)
-        if (knownSessions.has(sid) && previous !== undefined && seq !== previous + 1)
-          emit({ type: "observation.generation.gap", coverage_code: "native_event_gap",
-            aggregate_id: aggregate, previous_seq: previous, aggregate_seq: seq })
+        if (knownSessions.has(sid) && previous !== undefined && seq !== previous + 1) {
+          emit({
+            type: "observation.generation.gap",
+            coverage_code: "native_event_gap",
+            aggregate_id: aggregate,
+            previous_seq: previous,
+            aggregate_seq: seq,
+          })
+        }
         aggregateSeqs.set(aggregate, seq)
       }
-      // After a hot-load gap, an execution end can still resolve earlier facts.
-      // Only scalar session identity/model is consulted, off the publisher path.
-      if (admission.executionEnd && !knownSessions.has(sid)) {
-        try {
-          // Use a currently attached context, preferring exact structural
-          // location identity. No path/string normalization or time affinity.
-          const contexts = [...owners.values()].map(owner => owner.context)
-          const selected = contexts.find(c => admission.location && c.location?.directory === admission.location.directory &&
-            c.location?.workspaceID === admission.location.workspaceID) ?? contexts[0] ?? admittedContext
-          const result = await selected.session.get({ sessionID: sid })
-          const session = result?.data ?? result
-          if (session?.model?.providerID === "openai") knownSessions.add(sid)
-        } catch {
-          emit({ type: "observation.generation.gap", coverage_code: "native_session_identity_unavailable" })
-        }
-      }
+      // Emit only facts established directly by observed hook/step events; no hot-load ctx.session.get recovery lookup.
       if (admission.executionEnd ? !knownSessions.has(sid) : steps.get(key) !== true) return
       if (admission.fact) emit(admission.fact)
     } finally {
       processingID = undefined
     }
   }
+
   const subscribe = (token: object, context: any, publisher: any, after = Promise.resolve()) => {
     const controller = new AbortController()
     const eventBus = context.event ?? context.events
     if (typeof eventBus?.subscribe !== "function") throw new Error("openai observation event subscription unavailable")
     const rawSub = eventBus.subscribe({ signal: controller.signal })
-    // OpenCode's live bus answers synchronously with an async iterable; a Promise-shaped double is awaited on
-    // first next()/return() instead of here, so a scope that closes immediately still sees its own iterator.
-    const iterator = rawSub && typeof rawSub[Symbol.asyncIterator] === "function"
-      ? rawSub[Symbol.asyncIterator]()
-      : (() => {
-          let resolved: Promise<any> | undefined
-          const get = () => (resolved ??= Promise.resolve(rawSub))
-          return {
-            async next() { return (await get()).next() },
-            async return(value?: any) {
-              const target = await get()
-              return typeof target?.return === "function" ? target.return(value) : { done: true, value }
-            },
-          }
-        })()
+    const iterator =
+      rawSub && typeof rawSub[Symbol.asyncIterator] === "function"
+        ? rawSub[Symbol.asyncIterator]()
+        : (() => {
+            let resolved: Promise<any> | undefined
+            const get = () => (resolved ??= Promise.resolve(rawSub))
+            return {
+              async next() {
+                return (await get()).next()
+              },
+              async return(value?: any) {
+                const target = await get()
+                return typeof target?.return === "function" ? target.return(value) : { done: true, value }
+              },
+            }
+          })()
     let intakeEnded!: () => void
-    const intakeDone = new Promise<void>(resolve => { intakeEnded = resolve })
-    const current = { token, publisher, controller, iterator, retired: false, done: Promise.resolve(),
-      intakeDone, ended: false, boundary: undefined as { id: string, reached: () => void } | undefined,
-      closing: undefined as Promise<void> | undefined }
+    const intakeDone = new Promise<void>((resolve) => {
+      intakeEnded = resolve
+    })
+    const current = {
+      token,
+      publisher,
+      controller,
+      iterator,
+      retired: false,
+      done: Promise.resolve(),
+      intakeDone,
+      ended: false,
+      boundary: undefined as { id: string; reached: () => void } | undefined,
+      closing: undefined as Promise<void> | undefined,
+    }
     feeds.add(current)
     const loop = (async () => {
       let admitted = Promise.resolve()
@@ -278,31 +296,34 @@ function subscribeNative(generation: string, pluginHash: string) {
           const item = await iterator.next()
           if (item.done) break
           const event = item.value
-          if (event?.type === HANDOFF_TYPE && current.boundary &&
-              event.data?.native_epoch === nativeEpoch && event.data?.plugin_generation === generation &&
-              event.data?.boundary_id === current.boundary.id) {
-            // FIFO receipt positively covers every earlier item in this old
-            // subscription, including items not selected at cleanup entry.
+          if (
+            event?.type === HANDOFF_TYPE &&
+            current.boundary &&
+            event.data?.native_epoch === nativeEpoch &&
+            event.data?.plugin_generation === generation &&
+            event.data?.boundary_id === current.boundary.id
+          ) {
             await queued
             current.retired = true
             current.boundary.reached()
             break
           }
-          // Keep taking the volatile subscription while identity enrichment waits.
-          // Only selected scalars enter the existing shared processing chain; a
-          // scope transfer cannot discard a distinct ending behind an old lookup.
           const admission = nativeAdmission(event)
           if (!admission) continue
-          // A successor can receive newer facts before the old feed has read
-          // its prefix. Commit its selected admissions only after that prefix's
-          // positive boundary, without pausing either subscription's intake.
           queued = queued.then(() => {
-            processing = processing.then(() => observe(admission, context)).catch(() => {
-              if (!stopped) {
-                state = "subscriber_error"
-                emit({ type: "observation.generation.error", coverage_code: "native_subscriber_error" })
-              }
-            })
+            processing = processing
+              .then(() => observe(admission))
+              .catch((error: any) => {
+                if (!stopped) {
+                  state = "subscriber_error"
+                  console.error(`openai-usage-tap: observe failed: ${error?.message ?? error}`)
+                  emit({
+                    type: "observation.generation.error",
+                    coverage_code: "native_subscriber_error",
+                    error: error?.message ?? String(error),
+                  })
+                }
+              })
             admitted = processing
           })
         }
@@ -310,17 +331,19 @@ function subscribeNative(generation: string, pluginHash: string) {
           state = "subscriber_error"
           emit({ type: "observation.generation.error", coverage_code: "native_subscriber_ended" })
         }
-      } catch {
+      } catch (error: any) {
         if (!stopped && !current.retired) {
           state = "subscriber_error"
-          emit({ type: "observation.generation.error", coverage_code: "native_subscriber_error" })
+          console.error(`openai-usage-tap: native subscriber failed: ${error?.message ?? error}`)
+          emit({
+            type: "observation.generation.error",
+            coverage_code: "native_subscriber_error",
+            error: error?.message ?? String(error),
+          })
         }
       } finally {
         current.ended = true
         intakeEnded()
-        // This feed's admitted scalars, not its iterator, own their lifetime now.
-        // Keep its overlap fence until they cross serialized processing, even if
-        // intake fails; setup cleanup joins neither this lookup nor the writer.
         await queued
         await admitted
       }
@@ -332,11 +355,12 @@ function subscribeNative(generation: string, pluginHash: string) {
     void loop
     return current
   }
+
   // @beacon[
   //   id=opc-stream@closeNativeFeed,
   //   slice_labels=opc-basic,
   //   kind=ast,
-  //   comment=Before returning a scoped iterator publish and consume its exact ephemeral FIFO fence so all received backlog becomes scalar admission; waits on neither identity enrichment nor model work or writer I/O.,
+  //   comment=Before returning a scoped iterator publish and consume its exact ephemeral FIFO fence so all received backlog becomes scalar admission; logs any handoff or iterator close error visibly.,
   // ]
   const closeNativeFeed = (current: ReturnType<typeof subscribe>) => {
     if (current.closing) return current.closing
@@ -344,31 +368,46 @@ function subscribeNative(generation: string, pluginHash: string) {
       try {
         if (!current.ended) {
           const id = randomUUID()
-          const reached = new Promise<void>(resolve => { current.boundary = { id, reached: resolve } })
+          const reached = new Promise<void>((resolve) => {
+            current.boundary = { id, reached: resolve }
+          })
           const emitHandoff = current.publisher?.events?.emit ?? current.publisher?.emit
           if (typeof emitHandoff !== "function") throw new Error("openai observation handoff publisher unavailable")
           await emitHandoff.call(current.publisher?.events ?? current.publisher, "handoff", {
-            native_epoch: nativeEpoch, plugin_generation: generation, boundary_id: id,
+            native_epoch: nativeEpoch,
+            plugin_generation: generation,
+            boundary_id: id,
           })
-          // A genuine ended/failed iterator is already qualified by its feed;
-          // a live one must positively consume our marker, never infer emptiness.
           await Promise.race([reached, current.intakeDone])
         }
-      } catch {
+      } catch (error: any) {
         state = "subscriber_error"
-        emit({ type: "observation.generation.error", coverage_code: "native_subscriber_error" })
+        console.error(`openai-usage-tap: handoff fence failed: ${error?.message ?? error}`)
+        emit({
+          type: "observation.generation.error",
+          coverage_code: "native_subscriber_error",
+          error: error?.message ?? String(error),
+        })
       } finally {
         current.retired = true
         current.controller.abort()
-        try { await current.iterator.return?.() } catch { /* observer resources only */ }
+        try {
+          await current.iterator.return?.()
+        } catch (error: any) {
+          console.error(`openai-usage-tap: iterator.return failed during feed close: ${error?.message ?? error}`)
+        }
       }
     })()
     return current.closing
   }
+
   const observer = {
-    generation, pluginHash,
+    generation,
+    pluginHash,
     state: () => state,
-    known: (sid: string) => { if (scalarID(sid)) knownSessions.add(sid) },
+    known: (sid: string) => {
+      if (scalarID(sid)) knownSessions.add(sid)
+    },
     attach(context: any, publisher: any) {
       const token = {}
       owners.set(token, { context, publisher })
@@ -376,45 +415,97 @@ function subscribeNative(generation: string, pluginHash: string) {
         try {
           feed = subscribe(token, context, publisher)
           emit({ type: "observation.generation.started" })
-        } catch {
+        } catch (error: any) {
           owners.delete(token)
           if (globalState[OBSERVER] === observer) delete globalState[OBSERVER]
-          throw new Error("openai observation native subscription failed")
+          throw new Error(`openai observation native subscription failed: ${error?.message ?? error}`, { cause: error })
         }
       }
       return async () => {
         if (!owners.delete(token)) return
         if (owners.size) {
           if (feed.token !== token) return
-          // Promise-plugin scopes close their own iterators on unload. Attach
-          // the successor BEFORE releasing this scope, carrying one writer and
-          // exact shared step/session/sequence state, not a second observer.
           const old = feed
           retiring.add(old)
           overlap ??= new Set<string>()
           if (processingID) overlap.add(processingID)
           const [next, owner] = owners.entries().next().value!
           let release!: () => void
-          const prefix = new Promise<void>(resolve => { release = resolve })
-          try { feed = subscribe(next, owner.context, owner.publisher, prefix) } catch {
+          const prefix = new Promise<void>((resolve) => {
+            release = resolve
+          })
+          try {
+            feed = subscribe(next, owner.context, owner.publisher, prefix)
+          } catch (error: any) {
             state = "subscriber_error"
-            emit({ type: "observation.generation.error", coverage_code: "native_subscriber_error" })
+            console.error(`openai-usage-tap: successor subscription failed: ${error?.message ?? error}`)
+            emit({
+              type: "observation.generation.error",
+              coverage_code: "native_subscriber_error",
+              error: error?.message ?? String(error),
+            })
           }
-          try { await closeNativeFeed(old) } finally { release() }
+          try {
+            await closeNativeFeed(old)
+          } finally {
+            release()
+          }
           return
         }
         if (globalState[OBSERVER] === observer) delete globalState[OBSERVER]
         await closeNativeFeed(feed)
         stopped = true
         state = writerFailed ? "writer_error" : "retired"
-        // Final observer retirement follows admitted scalar processing without
-        // making setup disposal (or any model callback) join the writer/lookup.
-        void Promise.all([...feeds].map(f => f.done)).then(() => emit({ type: "observation.generation.retired" }))
-        // No writer join, body/finalizer wait, or native-work cancellation.
+        void Promise.all([...feeds].map((f) => f.done)).then(() => emit({ type: "observation.generation.retired" }))
       }
-    }
+    },
   }
   return observer
+}
+
+export async function setupOpenAIUsageTap(ctx: any, options: { nativeRoot?: string } = {}) {
+  const pluginHash = createHash("sha256").update(await readFile(new URL(import.meta.url))).digest("hex")
+  const publisher = await ctx.rpc.register(HANDOFF_RPC, {})
+  const native =
+    globalState[OBSERVER] ??
+    (globalState[OBSERVER] = subscribeNative(randomUUID(), pluginHash, options.nativeRoot ?? DEFAULT_NATIVE_ROOT))
+  let cleanup: () => Promise<void>
+  try {
+    cleanup = native.attach(ctx, publisher)
+  } catch (error: any) {
+    await publisher.dispose()
+    throw new Error(`openai observation native subscription failed: ${error?.message ?? error}`, { cause: error })
+  }
+  try {
+    await ctx.session.hook(
+      "model.request",
+      (event: any) => {
+        if (event.model?.providerID !== OBSERVE_ROUTE_ID || !proxyRoute(event.baseURL)) return
+        const headers = event.headers ?? (event.headers = {})
+        Object.assign(headers, {
+          "x-oc-observe-schema": OBSERVE_SCHEMA,
+          "x-oc-observe-call-id": randomUUID(),
+          "x-oc-observe-native-epoch": nativeEpoch,
+          "x-oc-observe-plugin-generation": native.generation,
+          "x-oc-observe-plugin-hash": native.pluginHash,
+          "x-oc-observe-kind": scalarID(event.kind) ?? "not known",
+          "x-oc-observe-agent": scalarID(event.agent) ?? "not known",
+          "x-oc-observe-model": modelRef(event.model) ?? "not known",
+          "x-oc-observe-native-state": native.state(),
+        })
+        native.known(event.sessionID)
+      },
+      { providerID: OBSERVE_ROUTE_ID },
+    )
+  } catch (error: any) {
+    await cleanup()
+    await publisher.dispose()
+    throw new Error(`openai observation model.request registration failed: ${error?.message ?? error}`, { cause: error })
+  }
+  return async () => {
+    await cleanup()
+    await publisher.dispose()
+  }
 }
 
 // @beacon[
@@ -422,44 +513,11 @@ function subscribeNative(generation: string, pluginHash: string) {
 //   role=OpenAIUsageTapPlugin,
 //   slice_labels=opc-basic,opc-proxy-plugins,
 //   kind=ast,
-//   comment=Each location owns a synchronous metadata hook whose header names and schema version come from the wire contract and an event-only lifecycle publisher for the shared observer; the route identity is validated at load, actual generation/hash/state remain truthful and no model callback emits or waits on the private drain fence.,
+//   comment=Each location owns a synchronous metadata hook whose header names and schema version come from the wire contract and an event-only lifecycle publisher for the shared observer writing to fixed stream-native root; emits only hook-delivered facts or "not known" with zero ambient env overrides, zero hot-load session.get recovery lookup, and zero silent catches.,
 // ]
 const OpenAIUsageTapPlugin = {
   id: "opencode-companion.openai-usage-tap",
-  async setup(ctx: any) {
-    let pluginHash = "unknown"
-    try { pluginHash = createHash("sha256").update(await readFile(new URL(import.meta.url))).digest("hex") } catch { /* coverage stays unknown */ }
-    // Acquire while setup's scope is open; cleanup must not acquire a resource
-    // from an already-closing scope. This publisher outlives our cleanup fence.
-    const publisher = await ctx.rpc.register(HANDOFF_RPC, {})
-    const native = globalState[OBSERVER] ?? (globalState[OBSERVER] = subscribeNative(randomUUID(), pluginHash))
-    let cleanup: () => Promise<void>
-    try { cleanup = native.attach(ctx, publisher) } catch {
-      await publisher.dispose()
-      throw new Error("openai observation native subscription failed")
-    }
-    try {
-      await ctx.session.hook("model.request", (event: any) => {
-        try {
-          if (event.model?.providerID !== OBSERVE_ROUTE_ID || !proxyRoute(event.baseURL)) return
-          const headers = event.headers ?? (event.headers = {})
-          Object.assign(headers, {
-            "x-oc-observe-schema": OBSERVE_SCHEMA, "x-oc-observe-call-id": randomUUID(),
-            "x-oc-observe-native-epoch": nativeEpoch, "x-oc-observe-plugin-generation": native.generation,
-            "x-oc-observe-plugin-hash": native.pluginHash, "x-oc-observe-kind": event.kind,
-            "x-oc-observe-agent": event.agent, "x-oc-observe-model": modelRef(event.model),
-            "x-oc-observe-native-state": native.state(),
-          })
-          native.known(event.sessionID)
-        } catch { /* request remains usable even when metadata is unavailable */ }
-      }, { providerID: OBSERVE_ROUTE_ID })
-    } catch {
-      await cleanup()
-      await publisher.dispose()
-      throw new Error("openai observation model.request registration failed")
-    }
-    return async () => { await cleanup(); await publisher.dispose() }
-  },
+  setup: (ctx: any) => setupOpenAIUsageTap(ctx),
 }
 
 export function getObserverSource(): { generation: string; plugin_hash: string } | null {

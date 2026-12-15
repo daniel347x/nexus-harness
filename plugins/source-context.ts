@@ -1,8 +1,8 @@
 /**
  * source-context.ts — bound published-source identity and path helpers for companion plugins.
  *
- * Reads ../.published-source.json relative to import.meta.url once at module load.
- * Never falls back to Git or a hardcoded primary-checkout path when running inside a bound snapshot.
+ * Reads ../.published-source.json relative to import.meta.url once at module load and refuses
+ * loudly on missing, unreadable, or malformed manifests (zero fallback to PARENT_ROOT or Git).
  */
 import { readFileSync, realpathSync } from "node:fs"
 import { dirname, join, resolve } from "node:path"
@@ -21,64 +21,101 @@ export interface SourceIdentity {
 }
 
 const HEX40 = /^[0-9a-f]{40}$/
+const PLUGIN_DIR = realpathSync(dirname(fileURLToPath(import.meta.url)))
+const PARENT_ROOT = realpathSync(resolve(PLUGIN_DIR, ".."))
 
-function resolveReal(target: string): string {
+// @beacon[
+//   id=opc-plugin@loadSourceIdentity,
+//   slice_labels=opc-opencode-sessions,opc-runtime-code,
+//   kind=ast,
+//   comment=Reads and validates ../.published-source.json once at module load, throwing loudly on any missing, unreadable, malformed, or root-mismatched manifest with zero fallback to PARENT_ROOT.,
+// ]
+export function loadSourceIdentity(
+  manifestPath: string = join(PARENT_ROOT, ".published-source.json"),
+  expectedRoot: string = PARENT_ROOT,
+): SourceIdentity {
+  let raw: string
   try {
-    return realpathSync(target)
-  } catch {
-    return resolve(target)
+    raw = readFileSync(manifestPath, "utf8")
+  } catch (error: any) {
+    throw new Error(
+      `source-context: cannot read published-source manifest ${manifestPath}: ${error?.code || error?.message || String(error)}`,
+      { cause: error },
+    )
+  }
+  let data: any
+  try {
+    data = JSON.parse(raw)
+  } catch (error: any) {
+    throw new Error(
+      `source-context: malformed JSON in published-source manifest ${manifestPath}: ${error?.message || String(error)}`,
+      { cause: error },
+    )
+  }
+  if (!data || typeof data !== "object" || Array.isArray(data)) {
+    throw new Error(`source-context: manifest ${manifestPath} must be a JSON object`)
+  }
+  if (data.schema !== 1) {
+    throw new Error(`source-context: manifest ${manifestPath} schema must be 1, got ${JSON.stringify(data.schema)}`)
+  }
+  if (data.remote !== "origin" || data.branch !== "main") {
+    throw new Error(
+      `source-context: manifest ${manifestPath} must declare remote="origin" and branch="main", got remote=${JSON.stringify(data.remote)} branch=${JSON.stringify(data.branch)}`,
+    )
+  }
+  if (typeof data.repository !== "string" || !data.repository) {
+    throw new Error(`source-context: manifest ${manifestPath} repository must be a non-empty string`)
+  }
+  if (typeof data.commit !== "string" || !HEX40.test(data.commit)) {
+    throw new Error(`source-context: manifest ${manifestPath} commit must be a 40-hex SHA`)
+  }
+  if (typeof data.tree !== "string" || !HEX40.test(data.tree)) {
+    throw new Error(`source-context: manifest ${manifestPath} tree must be a 40-hex SHA`)
+  }
+  if (typeof data.root !== "string" || !data.root) {
+    throw new Error(`source-context: manifest ${manifestPath} root must be a non-empty string`)
+  }
+  if (typeof data.checkout !== "string" || !data.checkout) {
+    throw new Error(`source-context: manifest ${manifestPath} checkout must be a non-empty string`)
+  }
+  const resolvedDataRoot = realpathSync(data.root)
+  const resolvedExpectedRoot = realpathSync(expectedRoot)
+  if (resolvedDataRoot !== resolvedExpectedRoot) {
+    throw new Error(
+      `source-context: manifest ${manifestPath} root ${resolvedDataRoot} does not match expected root ${resolvedExpectedRoot}`,
+    )
+  }
+  const mode: "published" | "checkout_local" = data.mode === undefined ? "published" : data.mode
+  if (mode !== "published" && mode !== "checkout_local") {
+    throw new Error(`source-context: manifest ${manifestPath} mode must be "published" or "checkout_local", got ${JSON.stringify(mode)}`)
+  }
+  return {
+    schema: 1,
+    repository: data.repository,
+    remote: data.remote,
+    branch: data.branch,
+    commit: data.commit,
+    tree: data.tree,
+    root: data.root,
+    checkout: data.checkout,
+    mode,
   }
 }
 
-const PLUGIN_DIR = resolveReal(dirname(fileURLToPath(import.meta.url)))
-const PARENT_ROOT = resolveReal(resolve(PLUGIN_DIR, ".."))
-
-function loadIdentity(): SourceIdentity | null {
-  const manifestPath = join(PARENT_ROOT, ".published-source.json")
-  try {
-    const data = JSON.parse(readFileSync(manifestPath, "utf8"))
-    if (!data || typeof data !== "object" || Array.isArray(data)) return null
-    if (data.schema !== 1 || data.remote !== "origin" || data.branch !== "main") return null
-    if (typeof data.repository !== "string" || !data.repository) return null
-    if (typeof data.commit !== "string" || !HEX40.test(data.commit)) return null
-    if (typeof data.tree !== "string" || !HEX40.test(data.tree)) return null
-    if (typeof data.root !== "string" || !data.root) return null
-    if (typeof data.checkout !== "string" || !data.checkout) return null
-    if (resolveReal(data.root) !== PARENT_ROOT) return null
-    const mode: "published" | "checkout_local" =
-      data.mode === undefined ? "published" : data.mode
-    if (mode !== "published" && mode !== "checkout_local") return null
-    return {
-      schema: 1,
-      repository: data.repository,
-      remote: data.remote,
-      branch: data.branch,
-      commit: data.commit,
-      tree: data.tree,
-      root: data.root,
-      checkout: data.checkout,
-      mode,
-    }
-  } catch {
-    return null
-  }
-}
-
-const IDENTITY: SourceIdentity | null = loadIdentity()
+const IDENTITY: SourceIdentity = loadSourceIdentity()
 
 export function pluginDir(): string {
   return PLUGIN_DIR
 }
 
-export function sourceIdentity(): SourceIdentity | null {
-  return IDENTITY ? { ...IDENTITY } : null
+export function sourceIdentity(): SourceIdentity {
+  return { ...IDENTITY }
 }
 
 export function sourceRoot(): string {
-  return IDENTITY ? IDENTITY.root : PARENT_ROOT
+  return IDENTITY.root
 }
 
 export function stableEntry(rel: string): string {
-  const base = IDENTITY ? IDENTITY.checkout : sourceRoot()
-  return rel ? join(base, rel) : base
+  return rel ? join(IDENTITY.checkout, rel) : IDENTITY.checkout
 }

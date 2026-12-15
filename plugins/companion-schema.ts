@@ -8,8 +8,7 @@
  * Bun and Node v24 both run this file as-is (native TypeScript type stripping), so it imports node:fs and node:path
  * only: no npm dependency, no build step. It is a library, not a plugin — plugins/index.ts never registers it.
  *
- * The source root is plugins/source-context.ts's sourceRoot(): the bound published snapshot when there is one, the
- * checkout containing this file otherwise.
+ * The source root is plugins/source-context.ts's sourceRoot(): the bound published snapshot manifest.
  */
 import { readFileSync } from "node:fs"
 import { join } from "node:path"
@@ -38,9 +37,9 @@ export function resetSchemaCache(): void {
  */
 // @beacon[
 //   id=companion-schema@loadSchema,
-//   slice_labels=opc-basic,opc-proxy-plugins,opc-runtime-code,
+//   slice_labels=opc-basic,opc-proxy-plugins,opc-runtime-code,opc-opencode-sessions,
 //   kind=ast,
-//   comment=The one fail-closed config reader every plugin loader uses: reads config/<file> under the bound source root, throws CompanionSchemaError on a missing file, corrupt JSON, a non-object or a wrong schema id, caches per (root, file), then applies the loader's own deeper shape check and returns the typed object.,
+//   comment=The one fail-closed config reader every plugin loader uses: reads config/<file> under the bound source root, throws CompanionSchemaError on a missing file, corrupt JSON, a non-object or a wrong schema id, caches per (root, file), then applies the loader's own deeper shape check and returns the typed object; carries zero ambient proxy overrides and zero silent catches.,
 // ]
 export function loadSchema<T>(
   file: string,
@@ -99,36 +98,31 @@ function requireStringArray(data: any, key: string, path: string): string[] {
   return value as string[]
 }
 
+function optionalStringArray(data: any, key: string, path: string): string[] {
+  const value = data[key]
+  if (value === undefined) return []
+  if (!Array.isArray(value) || !value.every((item) => typeof item === "string" && item)) {
+    throw new CompanionSchemaError(`${path}: ${key} must be a list of strings`)
+  }
+  return value as string[]
+}
+
 // ------------------------------------------------------------------------------------ allocator providers
 
 export interface AllocatorProvider extends Record<string, any> {
-  billing_identity?: boolean
   call_provider?: string
 }
 
 export interface AllocatorProviders extends Record<string, any> {
   schema: string
   providers: Record<string, AllocatorProvider>
-  billedProviders?: () => string[]
 }
 
-/** The providers whose subscription is billed through the allocator (billing_identity) on the provider they call. */
-export function billedProviders(): string[] {
-  const data = loadAllocatorProviders()
-  return Object.values(data.providers)
-    .filter((row) => row && row.billing_identity && row.call_provider)
-    .map((row) => row.call_provider as string)
-}
-
-/** config/allocator-providers.json ("allocator-providers/2"), with `billedProviders()` attached for one-line reads. */
+/** config/allocator-providers.json ("allocator-providers/2"). */
 export function loadAllocatorProviders(): AllocatorProviders {
-  const data = loadSchema<AllocatorProviders>("allocator-providers.json", "allocator-providers/2", "schema", (d, p) => {
+  return loadSchema<AllocatorProviders>("allocator-providers.json", "allocator-providers/2", "schema", (d, p) => {
     requireObject(d, "providers", p)
   })
-  if (typeof data.billedProviders !== "function") {
-    Object.defineProperty(data, "billedProviders", { value: () => billedProviders(), enumerable: false })
-  }
-  return data
 }
 
 // ------------------------------------------------------------------------------------ transport routes
@@ -159,6 +153,12 @@ export interface TransportRoutes extends Record<string, any> {
 export function loadTransportRoutes(): TransportRoutes {
   return loadSchema<TransportRoutes>("transport_routes.json", "transport-routes/1", "schema", (d, p) => {
     if (!Array.isArray(d.routes) || !d.routes.length) throw new CompanionSchemaError(`${p}: routes must be a non-empty list`)
+    const origin = requireString(d, "proxy_origin", p)
+    try {
+      new URL(origin)
+    } catch (err: any) {
+      throw new CompanionSchemaError(`${p}: proxy_origin is not a valid URL (${err?.message || String(err)})`)
+    }
     requireStringArray(d, "proxy_hosts", p)
     if (typeof d.proxy_port !== "number" || !Number.isInteger(d.proxy_port) || d.proxy_port <= 0) {
       throw new CompanionSchemaError(`${p}: proxy_port must be a positive whole port number`)
@@ -168,35 +168,27 @@ export function loadTransportRoutes(): TransportRoutes {
   })
 }
 
-/** Whether `url` points at this proxy: its scheme, one of its hosts and its port (the env override wins, as the tap). */
+/** Whether `url` points at the configured local payload proxy: scheme, configured host, and configured port only. */
 export function isProxyUrl(url: unknown): boolean {
   if (typeof url !== "string" || !url) return false
   const routes = loadTransportRoutes()
-  let target: URL
-  let configured: URL
-  try {
-    target = new URL(url)
-    configured = new URL(
-      process.env.OPENCODE_PROBE_PROXY_URL || process.env.OC_PROXY_URL ||
-        `http://127.0.0.1:${process.env.OC_PROXY_PORT || String(routes.proxy_port)}`,
-    )
-  } catch {
-    return false
-  }
+  const target = new URL(url)
+  const configured = new URL(routes.proxy_origin)
   if (target.protocol !== "http:") return false
   const hosts = [...(routes.proxy_hosts || []), "::1"]
   const host = target.hostname || ""
   if (!hosts.includes(host) && !hosts.includes(host.replace(/^\[|\]$/g, ""))) return false
   const port = target.port || "80"
-  return port === configured.port || (target.port === "" && Number(configured.port) === 80)
+  const configuredPort = configured.port || String(routes.proxy_port)
+  return port === configuredPort || (target.port === "" && Number(configuredPort) === 80)
 }
 
 // ------------------------------------------------------------------------------------ proxy wire contract
 
 export interface ProxyWireContract extends Record<string, any> {
   schema: string
-  lifetime_class_header: string
-  legacy_strip_headers: string[]
+  agent_header?: string
+  legacy_strip_headers?: string[]
   private_header_prefixes: string[]
   anthropic_cache_ttl: { default: string; valid_ttls: string[]; overrides: Record<string, string> }
   observe: {
@@ -213,8 +205,7 @@ export interface ProxyWireContract extends Record<string, any> {
 /** config/proxy_wire_contract.json ("proxy-wire-contract/1"): the private headers, TTL dispatch and observe wire. */
 export function loadProxyWireContract(): ProxyWireContract {
   return loadSchema<ProxyWireContract>("proxy_wire_contract.json", "proxy-wire-contract/1", "schema", (d, p) => {
-    requireString(d, "lifetime_class_header", p)
-    requireStringArray(d, "legacy_strip_headers", p)
+    optionalStringArray(d, "legacy_strip_headers", p)
     requireStringArray(d, "private_header_prefixes", p)
     const ttl = requireObject(d, "anthropic_cache_ttl", p)
     requireString(ttl, "default", p)
@@ -227,38 +218,17 @@ export function loadProxyWireContract(): ProxyWireContract {
     requireStringArray(observe, "headers", p)
     requireStringArray(observe, "kinds", p)
     requireStringArray(observe, "native_states", p)
+    requireString(observe, "route_id", p)
+    requireString(observe, "path_prefix", p)
   })
-}
-
-// ------------------------------------------------------------------------------------ session metadata
-
-export interface SessionMetadataSchema extends Record<string, any> {
-  schema: string
-  lifetime_classes: string[]
-  unstamped_agent_lifetime_class: Record<string, string>
-  retired_conductor_mutating_verbs: Record<string, string[]>
-  program_handle_pattern: string
-}
-
-/** config/session_metadata.schema.json ("session-metadata/1"): lifetime classes, unstamped agents, mutating verbs. */
-export function loadSessionMetadataSchema(): SessionMetadataSchema {
-  return loadSchema<SessionMetadataSchema>("session_metadata.schema.json", "session-metadata/1", "schema", (d, p) => {
-    requireStringArray(d, "lifetime_classes", p)
-    requireObject(d, "unstamped_agent_lifetime_class", p)
-    const verbs = requireObject(d, "retired_conductor_mutating_verbs", p)
-    for (const family of Object.keys(verbs)) requireStringArray(verbs, family, p)
-    requireString(d, "program_handle_pattern", p)
-  })
-}
-
-// ------------------------------------------------------------------------------------ stamp rows
-
-/** config/stamp_rows.json ("schema_version": 1): read lazily, because only the accounts piece ships the file. */
-export function loadStampRows<T = Record<string, any>>(): T {
-  return loadSchema<T>("stamp_rows.json", 1, "schema_version")
 }
 
 // ------------------------------------------------------------------------------------ context profiles
+
+/** Temporary bridge export for C1 only; removed in C2 with relay-leg-guard.ts's rebuild. */
+export function loadStampRows<T = Record<string, any>>(): T {
+  return loadSchema<T>("stamp_rows.json", 1, "schema_version")
+}
 
 export interface ContextProfiles extends Record<string, any> {
   schema: string
