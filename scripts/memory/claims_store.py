@@ -1,9 +1,7 @@
 """Sole durable SQLite authority for level-four claims and claim-writer runs (§3.3).
 
-``claims.sqlite3`` replaces editable ``nexus-data/memory/claims/*.md`` and
-each legacy per-run JSON file under ``claims/runs/CW-*`` as the authority. The topic Markdown is a strictly
-one-way S10 render of these rows; this module never reads it back except in the
-one-time, strict, all-or-nothing legacy importer.
+``claims.sqlite3`` is the sole authority for claims and claim-writer runs. The
+topic Markdown is a strictly one-way S10 render of these rows.
 
 Every durable row change bumps ``mem_claims_meta.seq`` and stamps the row's
 ``updated_seq``, so an incremental reader (``changed_since``) can replay the
@@ -18,7 +16,6 @@ from datetime import datetime, timedelta, timezone
 import json
 import os
 from pathlib import Path
-import re
 import sqlite3
 import sys
 import time
@@ -28,19 +25,25 @@ import uuid
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from anchor_ids import parse_handle
-from memory import formats, vocab
+from memory import vocab
 from memory import ids as memory_ids
-from oc_export_git import Repo
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 DB_MODE = 0o600
 BUSY_TIMEOUT_MS = 15000
 RESTORE_MARKER_NAME = "claims-restore-marker.json"
+DAY_MS = 86_400_000
+CLAIM_RUN_STATES = frozenset({"starting", "running", "finished", "failed", "timed_out"})
+
+
+class RunNotRunningError(ValueError):
+    """Raised when a write or finish targets a claim-writer run whose state is not 'running'."""
+
 
 _DDL = (
     """CREATE TABLE IF NOT EXISTS mem_claims_meta(
   id INTEGER PRIMARY KEY CHECK(id = 1),
-  schema_version INTEGER NOT NULL CHECK(schema_version = 1),
+  schema_version INTEGER NOT NULL CHECK(schema_version = 2),
   store_id TEXT NOT NULL,
   seq INTEGER NOT NULL DEFAULT 0 CHECK(seq >= 0),
   imported_from_git_sha TEXT,
@@ -94,7 +97,7 @@ _DDL = (
 )""",
     """CREATE TABLE IF NOT EXISTS mem_claim_runs(
   run_id TEXT PRIMARY KEY,
-  state TEXT NOT NULL CHECK(state IN ('starting','running','finished','failed')),
+  state TEXT NOT NULL CHECK(state IN ('starting','running','finished','failed','timed_out')),
   started_at_ms INTEGER NOT NULL,
   finished_at_ms INTEGER,
   session_id TEXT,
@@ -102,6 +105,7 @@ _DDL = (
   summary_json TEXT NOT NULL DEFAULT '{}' CHECK(json_valid(summary_json)),
   error TEXT
 )""",
+    "CREATE INDEX IF NOT EXISTS mem_claim_runs_state_started ON mem_claim_runs(state, started_at_ms)",
     """CREATE TABLE IF NOT EXISTS mem_claim_run_days(
   run_id TEXT NOT NULL REFERENCES mem_claim_runs(run_id) ON DELETE CASCADE,
   day TEXT NOT NULL CHECK(length(day) = 10),
@@ -119,7 +123,6 @@ _DDL = (
 )""",
 )
 
-_TOPIC_FILE = re.compile(r"memory/claims/[^/]+\.md")
 _S10_ACTIONS = frozenset({"render_topics", "render_horizon", "import_sync"})
 _RUN_SUMMARY_EXCLUDED = frozenset(
     {"run", "state", "started_at", "finished_at", "session", "seat", "error"})
@@ -138,10 +141,10 @@ def _utc_iso() -> str:
 #   id=opc-memory@ClaimsStore,
 #   slice_labels=opc-memory,opc-stores,
 #   kind=ast,
-#   comment=Sole durable SQLite authority (claims.sqlite3, 0600, WAL, synchronous=FULL, FK=ON) for L4 claims, quotes, program links, supersedes, CW runs, and one-way S10 render ledger, plus an atomic two-pass legacy Git importer, a restore-marker store_id rotation taken inside the schema transaction, and the incremental changed_since reader.,
+#   comment=Sole durable SQLite authority (claims.sqlite3, schema v2, 0600, WAL, synchronous=FULL, FK=ON) for L4 claims, quotes, program links, supersedes, CW runs (including timed_out and indexed state/started_at queries, CAS running/finish transitions, and U9H-3 retention prune_runs), one-way S10 render ledger, restore-marker store_id rotation, and incremental changed_since reader.,
 # ]
 class ClaimsStore:
-    """One ``claims.sqlite3``: schema, strict legacy importer, claim and run CRUD."""
+    """One ``claims.sqlite3``: schema v2, claim and run CRUD, bounded run queries, and U9H-3 retention."""
 
     def __init__(self, path: Path | str):
         self.path = Path(path).expanduser()
@@ -166,21 +169,82 @@ class ClaimsStore:
 
     def _init_schema(self) -> None:
         restored = self._unconsumed_restore_marker()
-        with self._write():
-            for statement in _DDL:
-                self.db.execute(statement)
-            self.db.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
-            self.db.execute(
-                "INSERT OR IGNORE INTO mem_claims_meta(id, schema_version, store_id, seq) "
-                "VALUES(1, ?, ?, 0)", (SCHEMA_VERSION, uuid.uuid4().hex))
-            if restored is not None:
+        version = self.db.execute("PRAGMA user_version").fetchone()[0]
+        page_count = self.db.execute("PRAGMA page_count").fetchone()[0]
+        if version == 0 and page_count == 0:
+            self.db.execute("PRAGMA auto_vacuum=INCREMENTAL")
+            with self._write():
+                for statement in _DDL:
+                    self.db.execute(statement)
+                self.db.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
+                self.db.execute(
+                    "INSERT OR IGNORE INTO mem_claims_meta(id, schema_version, store_id, seq) "
+                    "VALUES(1, ?, ?, 0)", (SCHEMA_VERSION, uuid.uuid4().hex))
+        elif version == 1:
+            self._upgrade_v1_to_v2()
+        elif version != SCHEMA_VERSION:
+            self.db.close()
+            raise RuntimeError(
+                f"claims_schema_mismatch: {self.path} has PRAGMA user_version={version}; expected {SCHEMA_VERSION}")
+        if restored is not None:
+            with self._write():
                 # The marker names a database vault just linked in place: a fresh identity
                 # makes every reader reconcile in full instead of trusting a sequence the
                 # restored copy may already have reached.
                 self.db.execute(
                     "UPDATE mem_claims_meta SET store_id=? WHERE id=1", (uuid.uuid4().hex,))
-        if restored is not None:
             self._consume_restore_marker(restored)
+
+    def _upgrade_v1_to_v2(self) -> None:
+        """One-time atomic upgrade from schema v1 to v2 (widened mem_claim_runs CHECK + state index)."""
+        self.db.execute("PRAGMA foreign_keys=OFF")
+        try:
+            with self._write():
+                self.db.execute(
+                    """CREATE TABLE mem_claims_meta_v2(
+                      id INTEGER PRIMARY KEY CHECK(id = 1),
+                      schema_version INTEGER NOT NULL CHECK(schema_version = 2),
+                      store_id TEXT NOT NULL,
+                      seq INTEGER NOT NULL DEFAULT 0 CHECK(seq >= 0),
+                      imported_from_git_sha TEXT,
+                      imported_at_ms INTEGER
+                    )""")
+                self.db.execute(
+                    """INSERT INTO mem_claims_meta_v2(id, schema_version, store_id, seq,
+                                                      imported_from_git_sha, imported_at_ms)
+                       SELECT id, 2, store_id, seq, imported_from_git_sha, imported_at_ms
+                       FROM mem_claims_meta""")
+                self.db.execute("DROP TABLE mem_claims_meta")
+                self.db.execute("ALTER TABLE mem_claims_meta_v2 RENAME TO mem_claims_meta")
+
+                self.db.execute(
+                    """CREATE TABLE mem_claim_runs_v2(
+                      run_id TEXT PRIMARY KEY,
+                      state TEXT NOT NULL CHECK(state IN ('starting','running','finished','failed','timed_out')),
+                      started_at_ms INTEGER NOT NULL,
+                      finished_at_ms INTEGER,
+                      session_id TEXT,
+                      seat TEXT,
+                      summary_json TEXT NOT NULL DEFAULT '{}' CHECK(json_valid(summary_json)),
+                      error TEXT
+                    )""")
+                self.db.execute(
+                    """INSERT INTO mem_claim_runs_v2(run_id, state, started_at_ms, finished_at_ms,
+                                                     session_id, seat, summary_json, error)
+                       SELECT run_id, state, started_at_ms, finished_at_ms,
+                              session_id, seat, summary_json, error
+                       FROM mem_claim_runs""")
+                self.db.execute("DROP TABLE mem_claim_runs")
+                self.db.execute("ALTER TABLE mem_claim_runs_v2 RENAME TO mem_claim_runs")
+                self.db.execute(
+                    "CREATE INDEX IF NOT EXISTS mem_claim_runs_state_started "
+                    "ON mem_claim_runs(state, started_at_ms)")
+                self.db.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
+        finally:
+            self.db.execute("PRAGMA foreign_keys=ON")
+        broken = self.db.execute("PRAGMA foreign_key_check").fetchall()
+        if broken:
+            raise RuntimeError(f"claims v1->v2 upgrade foreign key check failed: {len(broken)} violation(s)")
 
     def _restore_marker_path(self) -> Path:
         """The restore marker vault writes beside the database before it links a copy in."""
@@ -244,222 +308,6 @@ class ClaimsStore:
         seq = int(row["seq"]) + 1
         self.db.execute("UPDATE mem_claims_meta SET seq=? WHERE id=1", (seq,))
         return seq
-
-    # ------------------------------------------------------------------ strict legacy import
-
-    def import_from_git(self, repo: Repo, state_dir: Path | str, *,
-                        dry_run: bool = False) -> dict:
-        """Import committed topic Markdown and the legacy per-run JSON once, atomically and strictly."""
-        head_sha = repo.head()
-        if not dry_run and head_sha and self.meta()["imported_from_git_sha"] == head_sha:
-            return {"already_imported": True, "dry_run": False, "git_sha": head_sha,
-                    "topics": 0, "claims": 0, "runs": 0}
-        book = vocab.load_vocab()
-        now_ms = _now_ms()
-        topics: list[tuple[str, str]] = []
-        staged_claims: list[dict] = []
-        staged_runs: list[dict] = []
-        for rel in sorted(path for path in repo.ls_files("memory/claims/")
-                          if _TOPIC_FILE.fullmatch(path)):
-            text = repo.show(rel)
-            if text is None:
-                raise ValueError(f"{rel}:1: committed topic file is missing from HEAD")
-            parsed = formats.parse_topic_file(text, strict=True, source=rel)
-            slug = Path(rel).stem
-            title = str(parsed.get("title") or "").strip() or slug
-            topics.append((slug, title))
-            for claim in parsed["claims"]:
-                staged_claims.append(self._stage_legacy_claim(
-                    rel, slug, claim, book, now_ms))
-        runs_root = Path(state_dir).expanduser() / "claims/runs"
-        if runs_root.is_dir():
-            for run_path in sorted(runs_root.glob("CW-*/run.json")):
-                staged_runs.append(self._stage_legacy_run(run_path, book, now_ms))
-        self._validate_superseded_claims(staged_claims)
-        if dry_run:
-            return {"already_imported": False, "dry_run": True, "git_sha": head_sha,
-                    "topics": len(topics), "claims": len(staged_claims), "runs": len(staged_runs)}
-        with self._write():
-            seen_topics: set[str] = set()
-            for slug, title in topics:
-                self.db.execute(
-                    "INSERT OR IGNORE INTO mem_claim_topics(slug, title, updated_at_ms) "
-                    "VALUES(?,?,?)", (slug, title, now_ms))
-                seen_topics.add(slug)
-            # First pass: every claim row (and its quotes and program links) before any
-            # supersession edge, so a claim may supersede one staged by a later topic file.
-            for staged in staged_claims:
-                claim = staged["claim"]
-                seq = self._bump_seq()
-                self.db.execute(
-                    "INSERT INTO mem_claims(claim_id, topic_slug, heading, body, kind, scope, "
-                    "state, said_at, holds_until, last_confirmed_at, revoked_at, revoked_reason, "
-                    "unverified, version, updated_seq, created_at_ms, updated_at_ms) "
-                    "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                    (claim["id"], claim["topic"], claim["heading"], claim["body"],
-                     claim["kind"], claim["scope"], claim["state"], claim["said_at"],
-                     claim["holds_until"], claim["last_confirmed_at"], claim["revoked_at"],
-                     claim["revoked_reason"], claim["unverified"], 1, seq, now_ms, now_ms))
-                for order, quote in enumerate(claim["quotes"]):
-                    self.db.execute(
-                        "INSERT INTO mem_claim_quotes(claim_id, ord, ref, quote_text) "
-                        "VALUES(?,?,?,?)", (claim["id"], order, quote["ref"], quote["text"]))
-                for program in claim["programs"]:
-                    self.db.execute(
-                        "INSERT INTO mem_claim_programs(claim_id, program_ap) VALUES(?,?)",
-                        (claim["id"], program))
-            # Second pass: supersession edges, now that every superseded claim exists.
-            for staged in staged_claims:
-                claim = staged["claim"]
-                for superseded in claim["supersedes"]:
-                    self.db.execute(
-                        "INSERT INTO mem_claim_supersedes(claim_id, superseded_claim_id) "
-                        "VALUES(?,?)", (claim["id"], superseded))
-            for run in staged_runs:
-                self.db.execute(
-                    "INSERT INTO mem_claim_runs(run_id, state, started_at_ms, finished_at_ms, "
-                    "session_id, seat, summary_json, error) VALUES(?,?,?,?,?,?,?,?)",
-                    (run["run_id"], run["state"], run["started_at_ms"], run["finished_at_ms"],
-                     run["session_id"], run["seat"], run["summary_json"], run["error"]))
-                for day in run["days"]:
-                    self.db.execute(
-                        "INSERT INTO mem_claim_run_days(run_id, day, turn_count, digest_sha) "
-                        "VALUES(?,?,?,?)",
-                        (run["run_id"], day["day"], day["turn_count"], day["digest_sha"]))
-            self.db.execute(
-                "UPDATE mem_claims_meta SET seq=?, imported_from_git_sha=?, imported_at_ms=? "
-                "WHERE id=1", (self.meta()["seq"], head_sha, now_ms))
-        return {"already_imported": False, "dry_run": False, "git_sha": head_sha,
-                "topics": len(topics), "claims": len(staged_claims), "runs": len(staged_runs)}
-
-    def _stage_legacy_claim(self, rel: str, slug: str, claim: dict,
-                            book: vocab.MemoryVocab, now_ms: int) -> dict:
-        """Validate one parsed legacy claim completely before any row is written, keeping its source line."""
-        line = claim.get("_line", 1)
-
-        def fail(detail: str) -> None:
-            raise ValueError(f"{rel}:{line}: {detail}")
-
-        try:
-            cid = memory_ids.parse_id(claim.get("id"), expected_kind="CLM").canonical
-        except ValueError as error:
-            fail(f"invalid claim id: {claim.get('id')!r} ({error})")
-        kind = self._validated(claim.get("kind"), book.claim_kinds, "claim kind", fail)
-        scope = self._validated(claim.get("scope"), book.claim_scopes, "claim scope", fail)
-        state = self._validated(claim.get("state"), book.claim_states, "claim state", fail)
-        programs: list[str] = []
-        for value in claim.get("programs") or []:
-            try:
-                handle = parse_handle(value)
-            except ValueError:
-                fail(f"invalid program handle: {value!r}")
-            if handle.kind != "ap":
-                fail(f"program must be an [ap:CORE] handle, not {value!r}")
-            programs.append(handle.canonical)
-        heading = claim.get("heading")
-        if not isinstance(heading, str) or not heading.strip():
-            fail("claim heading must be a non-empty string")
-        quotes = []
-        for item in claim.get("quotes") or []:
-            if not isinstance(item, dict):
-                fail("claim quotation must be a mapping")
-            ref, text = item.get("ref"), item.get("text")
-            if not isinstance(ref, str) or not ref.strip():
-                fail("claim quotation needs a non-empty ref")
-            if not isinstance(text, str) or not text.strip():
-                fail("claim quotation needs non-empty text")
-            quotes.append({"ref": ref, "text": text})
-        body = claim.get("body")
-        if not isinstance(body, str) or not body.strip():
-            body = "\n\n".join(quote["text"] for quote in quotes) or heading
-        said_at = claim.get("said_at")
-        if not isinstance(said_at, str) or not said_at.strip():
-            fail("claim said_at must be a non-empty ISO-8601 string")
-        revoked = claim.get("revoked")
-        revoked_at = (revoked.get("at") if isinstance(revoked, dict) else None) \
-            or claim.get("revoked_at")
-        revoked_reason = (revoked.get("reason") if isinstance(revoked, dict) else None) \
-            or claim.get("revoked_reason")
-        if state == "revoked" and not revoked_at:
-            fail("revoked claim missing revoked_at")
-        if state != "revoked":
-            revoked_at = None
-            revoked_reason = None
-        supersedes: list[str] = []
-        for value in claim.get("supersedes") or []:
-            try:
-                superseded = memory_ids.parse_id(value, expected_kind="CLM").canonical
-            except ValueError as error:
-                fail(f"invalid supersedes id: {value!r} ({error})")
-            if superseded == cid:
-                fail("a claim cannot supersede itself")
-            supersedes.append(superseded)
-        topic = claim.get("topic")
-        if isinstance(topic, str) and topic and topic != slug:
-            fail(f"claim topic {topic!r} does not match its file {slug!r}")
-        return {"rel": rel, "line": line, "claim": {
-            "id": cid, "topic": slug, "heading": heading.strip(), "body": body.strip(),
-            "kind": kind, "scope": scope, "state": state, "said_at": said_at,
-            "holds_until": claim.get("holds_until") or None,
-            "last_confirmed_at": claim.get("confirmed_at") or claim.get("last_confirmed_at"),
-            "revoked_at": revoked_at, "revoked_reason": revoked_reason,
-            "unverified": int(bool(claim.get("unverified"))),
-            "programs": programs, "quotes": quotes, "supersedes": supersedes,
-        }}
-
-    @staticmethod
-    def _validate_superseded_claims(staged_claims: list[dict]) -> None:
-        """Every supersession must name a claim this import stages, checked before any write."""
-        staged_ids = {staged["claim"]["id"] for staged in staged_claims}
-        for staged in staged_claims:
-            for superseded in staged["claim"]["supersedes"]:
-                if superseded not in staged_ids:
-                    raise ValueError(
-                        f"{staged['rel']}:{staged['line']}: "
-                        f"unknown superseded claim id: {superseded!r}")
-
-    @staticmethod
-    def _validated(value, allowed: frozenset[str], field: str, fail) -> str:
-        try:
-            return vocab.validate_enum(value, allowed, field)
-        except ValueError as error:
-            fail(f"invalid {field}: {value!r}")
-            raise  # unreachable; fail always raises
-
-    def _stage_legacy_run(self, run_path: Path, book: vocab.MemoryVocab,
-                          now_ms: int) -> dict:
-        try:
-            data = json.loads(run_path.read_text(encoding="utf-8"))
-        except (OSError, ValueError) as error:
-            raise ValueError(f"{run_path}: invalid JSON: {error}") from error
-        if not isinstance(data, dict):
-            raise ValueError(f"{run_path}: invalid JSON: a run record must be an object")
-        try:
-            run_id = memory_ids.parse_id(data.get("run"), expected_kind="CW").canonical
-        except ValueError as error:
-            raise ValueError(f"{run_path}: invalid run id {data.get('run')!r}") from error
-        try:
-            state = vocab.validate_enum(data.get("state"), book.claim_run_states, "claim run state")
-        except ValueError as error:
-            raise ValueError(f"{run_path}: invalid claim run state: {data.get('state')!r}") from error
-        summary = {key: value for key, value in data.items() if key not in _RUN_SUMMARY_EXCLUDED}
-        days = []
-        for entry in data.get("digests") or []:
-            if not isinstance(entry, dict):
-                raise ValueError(f"{run_path}: invalid digest entry {entry!r}")
-            day = entry.get("day")
-            if not isinstance(day, str) or len(day) != 10:
-                raise ValueError(f"{run_path}: invalid digest day {day!r}")
-            days.append({"day": day, "turn_count": int(entry.get("turns") or 0),
-                         "digest_sha": entry.get("digest_sha")})
-        return {
-            "run_id": run_id, "state": state,
-            "started_at_ms": int(data.get("started_at") or now_ms),
-            "finished_at_ms": int(data["finished_at"]) if data.get("finished_at") is not None else None,
-            "session_id": data.get("session"), "seat": data.get("seat"),
-            "summary_json": json.dumps(summary, ensure_ascii=False), "error": data.get("error"),
-            "days": days,
-        }
 
     # ------------------------------------------------------------------ claims
 
@@ -706,7 +554,7 @@ class ClaimsStore:
                    session_id: str | None = None, seat: str | None = None,
                    summary: dict | None = None, error: str | None = None) -> dict:
         run_id = memory_ids.parse_id(run_id, expected_kind="CW").canonical
-        state = vocab.validate_enum(state, vocab.load_vocab().claim_run_states, "claim run state")
+        state = vocab.validate_enum(state, CLAIM_RUN_STATES, "claim run state")
         with self._write():
             self.db.execute(
                 "INSERT INTO mem_claim_runs(run_id, state, started_at_ms, finished_at_ms, "
@@ -734,8 +582,7 @@ class ClaimsStore:
         if row is None:
             raise ValueError(f"claim-writer run not found: {run_id}")
         if state is not None:
-            state = vocab.validate_enum(
-                state, vocab.load_vocab().claim_run_states, "claim run state")
+            state = vocab.validate_enum(state, CLAIM_RUN_STATES, "claim run state")
         merged = None
         if summary is not None:
             merged = json.loads(row["summary_json"] or "{}")
@@ -784,6 +631,196 @@ class ClaimsStore:
             args.append(int(limit))
         return [run for run in (self.get_run(row["run_id"])
                                 for row in self.db.execute(sql, args)) if run]
+
+    def has_finished_since(self, since_ms: int) -> bool:
+        """Bounded 1-row check for whether any run finished on or after since_ms."""
+        row = self.db.execute(
+            "SELECT 1 FROM mem_claim_runs WHERE state='finished' AND finished_at_ms >= ? LIMIT 1",
+            (int(since_ms),),
+        ).fetchone()
+        return row is not None
+
+    def newest_finished(self) -> dict | None:
+        """Bounded 1-row lookup of the newest finished run (the sole window anchor)."""
+        row = self.db.execute(
+            "SELECT run_id FROM mem_claim_runs WHERE state='finished' "
+            "ORDER BY started_at_ms DESC, run_id DESC LIMIT 1",
+        ).fetchone()
+        return self.get_run(row["run_id"]) if row is not None else None
+
+    def active_or_awaiting_drain(self) -> list[dict]:
+        """Bounded lookup of active running runs and timed_out runs still awaiting drain."""
+        rows = self.db.execute(
+            "SELECT run_id FROM mem_claim_runs "
+            "WHERE (state='running' OR (state='timed_out' AND finished_at_ms IS NULL)) "
+            "AND session_id IS NOT NULL "
+            "ORDER BY started_at_ms DESC, run_id DESC",
+        ).fetchall()
+        return [run for run in (self.get_run(row["run_id"]) for row in rows) if run]
+
+    def interrupted_starting(self) -> list[dict]:
+        """Bounded lookup of starting rows whose launcher exited before session writeback."""
+        rows = self.db.execute(
+            "SELECT run_id FROM mem_claim_runs "
+            "WHERE state='starting' AND session_id IS NULL "
+            "ORDER BY started_at_ms ASC, run_id ASC",
+        ).fetchall()
+        return [run for run in (self.get_run(row["run_id"]) for row in rows) if run]
+
+    def mark_running_if_starting(self, run_id: str, session_id: str) -> dict:
+        """Monotone CAS: starting -> running + session_id; preserves early finish without regressing state."""
+        with self._write():
+            cur = self.db.execute(
+                "UPDATE mem_claim_runs SET state='running', session_id=? "
+                "WHERE run_id=? AND state='starting'",
+                (session_id, run_id),
+            )
+            if cur.rowcount == 0:
+                exists = self.db.execute(
+                    "SELECT 1 FROM mem_claim_runs WHERE run_id=?", (run_id,)
+                ).fetchone()
+                if exists is None:
+                    raise ValueError(f"claim-writer run not found: {run_id}")
+                self.db.execute(
+                    "UPDATE mem_claim_runs SET session_id=? "
+                    "WHERE run_id=? AND session_id IS NULL",
+                    (session_id, run_id),
+                )
+        return self.get_run(run_id)
+
+    def mark_timed_out(self, run_id: str, *, error: str) -> dict:
+        """Mark a running run timed_out with finished_at_ms=NULL (awaiting drain)."""
+        with self._write():
+            cur = self.db.execute(
+                "UPDATE mem_claim_runs SET state='timed_out', finished_at_ms=NULL, error=? "
+                "WHERE run_id=? AND state='running'",
+                (error, run_id),
+            )
+            if cur.rowcount == 0:
+                row = self.db.execute(
+                    "SELECT state FROM mem_claim_runs WHERE run_id=?", (run_id,)
+                ).fetchone()
+                if row is None:
+                    raise ValueError(f"claim-writer run not found: {run_id}")
+                raise RunNotRunningError(f"run_not_running: {run_id} is in state {row['state']!r}")
+        return self.get_run(run_id)
+
+    def mark_failed_null_session(self, run_id: str, *, finished_at_ms: int, error: str) -> dict:
+        """Mark a run failed with session_id=NULL explicitly."""
+        with self._write():
+            cur = self.db.execute(
+                "UPDATE mem_claim_runs SET state='failed', session_id=NULL, "
+                "finished_at_ms=?, error=? WHERE run_id=?",
+                (int(finished_at_ms), error, run_id),
+            )
+            if cur.rowcount == 0:
+                raise ValueError(f"claim-writer run not found: {run_id}")
+        return self.get_run(run_id)
+
+    def require_running(self, run_id: str) -> dict:
+        """Refuse with RunNotRunningError unless run_id exists and has state='running'."""
+        run = self.get_run(run_id)
+        if run is None:
+            raise ValueError(f"claim-writer run not found: {run_id}")
+        if run["state"] != "running":
+            raise RunNotRunningError(f"run_not_running: {run_id} is in state {run['state']!r}")
+        return run
+
+    def finish_run(self, run_id: str, finished_at_ms: int) -> dict:
+        """Strict CAS running -> finished; refuses run_not_running after cutoff or failure."""
+        with self._write():
+            cur = self.db.execute(
+                "UPDATE mem_claim_runs SET state='finished', finished_at_ms=? "
+                "WHERE run_id=? AND state='running'",
+                (int(finished_at_ms), run_id),
+            )
+            if cur.rowcount == 0:
+                row = self.db.execute(
+                    "SELECT state FROM mem_claim_runs WHERE run_id=?", (run_id,)
+                ).fetchone()
+                if row is None:
+                    raise ValueError(f"claim-writer run not found: {run_id}")
+                raise RunNotRunningError(f"run_not_running: {run_id} is in state {row['state']!r}")
+        return self.get_run(run_id)
+
+    def prune_runs(
+        self,
+        *,
+        keep_days: int | float | None,
+        now_ms: int | None = None,
+        room: Any = None,
+        dry_run: bool = False,
+    ) -> dict[str, Any]:
+        """Prune aged mem_claim_runs rows under U9H-3's exact end-fact predicate (zero code default)."""
+        total = int(self.db.execute("SELECT count(*) FROM mem_claim_runs").fetchone()[0])
+        if keep_days is None:
+            return {
+                "dropped": 0,
+                "run_ids": [],
+                "kept": total,
+                "dry_run": dry_run,
+                "why": "claims_run_retention_days not configured",
+            }
+        if isinstance(keep_days, bool) or not isinstance(keep_days, (int, float)) or keep_days <= 0:
+            raise ValueError(f"claims_run_retention_days must be a positive number or null, got {keep_days!r}")
+        now = _now_ms() if now_ms is None else int(now_ms)
+        cutoff = now - int(keep_days * DAY_MS)
+        newest_fin = self.newest_finished()
+        anchor_id = newest_fin["run_id"] if newest_fin is not None else None
+        rows = self.db.execute(
+            "SELECT run_id, state, started_at_ms, finished_at_ms, session_id "
+            "FROM mem_claim_runs "
+            "WHERE COALESCE(finished_at_ms, started_at_ms) < ? "
+            "ORDER BY started_at_ms ASC, run_id ASC",
+            (cutoff,),
+        ).fetchall()
+        eligible: list[str] = []
+        retained_awaiting_drain: list[str] = []
+        for row in rows:
+            rid = row["run_id"]
+            st = row["state"]
+            if rid == anchor_id or st in ("starting", "running"):
+                continue
+            if st == "timed_out" and row["finished_at_ms"] is None:
+                sid = row["session_id"]
+                if sid is None:
+                    eligible.append(rid)
+                    continue
+                if room is None:
+                    retained_awaiting_drain.append(rid)
+                    continue
+                try:
+                    ans = room.session(sid, live=True)
+                except Exception:
+                    retained_awaiting_drain.append(rid)
+                    continue
+                if not isinstance(ans, dict) or ans.get("ok") is not True or not isinstance(ans.get("data"), dict):
+                    retained_awaiting_drain.append(rid)
+                    continue
+                sdata = ans["data"]
+                engine = sdata.get("engine")
+                if engine in ("claude", "antigravity") and sdata.get("process") == "gone":
+                    eligible.append(rid)
+                elif engine == "opencode" and sdata.get("close_requested_at") is not None:
+                    eligible.append(rid)
+                else:
+                    retained_awaiting_drain.append(rid)
+                continue
+            eligible.append(rid)
+        if eligible and not dry_run:
+            with self._write():
+                self.db.executemany(
+                    "DELETE FROM mem_claim_runs WHERE run_id=?",
+                    [(rid,) for rid in eligible],
+                )
+            self.db.execute("PRAGMA incremental_vacuum").fetchall()
+        return {
+            "dropped": len(eligible),
+            "run_ids": eligible,
+            "kept": total - len(eligible),
+            "retained_awaiting_drain": retained_awaiting_drain,
+            "dry_run": dry_run,
+        }
 
     # ------------------------------------------------------------------ S10 ledger & reader
 
