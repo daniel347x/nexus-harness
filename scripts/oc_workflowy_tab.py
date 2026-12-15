@@ -20,25 +20,11 @@ import os
 import re
 import subprocess
 import sys
-import time
 from dataclasses import dataclass
 from pathlib import Path, PureWindowsPath
 
-from oc_common import WorkflowyHTTP
-
 WORKFLOWY_URL = "https://workflowy.com/"
-
-
-class TabClient(WorkflowyHTTP):
-    """Use the existing CLI transport with this command's registration deadline."""
-    deadline: float | None = None
-
-    def _post(self, body):
-        remaining = 180 if self.deadline is None else max(0.1, self.deadline - time.monotonic())
-        self._http.timeout = remaining
-        if self._http.sock is not None:
-            self._http.sock.settimeout(remaining)
-        return super()._post(body)
+WorkflowyHTTP = None
 
 
 @dataclass(frozen=True)
@@ -156,7 +142,7 @@ def open_tab(profile: Profile, url: str = WORKFLOWY_URL) -> None:
     encoded = base64.b64encode(command.encode("utf-16-le")).decode("ascii")
     try:
         subprocess.run(["powershell.exe", "-NoProfile", "-NonInteractive", "-EncodedCommand", encoded],
-                       check=True, capture_output=True, timeout=30)
+                       check=True, capture_output=True)
     except (OSError, subprocess.SubprocessError) as error:
         raise RuntimeError(f"one Chrome launch attempted in {profile.directory}; dispatcher failed, outcome unknown; no retry") from error
 
@@ -238,9 +224,9 @@ async def replace_tab(wf, *, present=has_tabs, url: str = WORKFLOWY_URL) -> dict
 #   id=oc-workflowy-tab@recover,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Manager-only zero-endpoint recovery through replace_tab (any endpoint counts, the plain home URL): resolve one enabled personal NEXUS Chrome profile; recheck the broker before one explicit-profile launch; wait up to three minutes for that browser connection to register an endpoint; never retry a launch or alter existing tabs. Check mode reads both broker and profile evidence without opening a tab.,
+#   comment=Manager-only zero-endpoint recovery through replace_tab (any endpoint counts, the plain home URL): resolve one enabled personal NEXUS Chrome profile; recheck the broker before one explicit-profile launch; perform one broker_status readback with zero wall-clock deadline or sleep polling; never retry a launch or alter existing tabs. Check mode reads both broker and profile evidence without opening a tab.,
 # ]
-async def recover(wf, *, check: bool = False, wait_seconds: float = 180) -> str:
+async def recover(wf, *, check: bool = False) -> str:
     if check:
         status = await broker_status(wf)
         profile = resolve_profile(chrome_roots())
@@ -254,19 +240,15 @@ async def recover(wf, *, check: bool = False, wait_seconds: float = 180) -> str:
         return "Workflowy tab reconnected during profile discovery; opened nothing."
     profile, connection_ids = attempt["profile"], attempt["connections"]
     label = f"{profile.directory} ({profile.name}, {profile.email})"
-    deadline = time.monotonic() + wait_seconds
-    wf.deadline = deadline
-    while True:
-        try:
-            status = await asyncio.wait_for(broker_status(wf), timeout=max(0.1, deadline - time.monotonic()))
-        except Exception as error:
-            raise RuntimeError(f"one tab launch attempted in Chrome {label}; registration check failed; do not retry blindly") from error
-        if any(not connection_ids or e.get("connection_id") in connection_ids for e in status["endpoints"]):
-            return f"Opened one Workflowy tab in Chrome {label}; broker endpoint registered."
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            raise RuntimeError(f"one tab launch attempted in Chrome {label}; no matching broker endpoint after {wait_seconds:g} seconds; no retry")
-        await asyncio.sleep(min(2, remaining))
+    try:
+        status = await broker_status(wf)
+    except Exception as error:
+        raise RuntimeError(f"one tab launch attempted in Chrome {label}; registration check failed; do not retry blindly") from error
+    if any(not connection_ids or e.get("connection_id") in connection_ids for e in status["endpoints"]):
+        return f"Opened one Workflowy tab in Chrome {label}; broker endpoint registered."
+    raise RuntimeError(
+        f"one tab launch attempted in Chrome {label}; no matching broker endpoint on readback; no retry"
+    )
 
 
 def main() -> int:
@@ -275,7 +257,11 @@ def main() -> int:
     args = parser.parse_args()
 
     async def run():
-        async with TabClient() as wf:
+        client_cls = WorkflowyHTTP
+        if client_cls is None:
+            from oc_common import WorkflowyHTTP as client_cls
+
+        async with client_cls() as wf:
             return await recover(wf, check=args.check)
 
     try:

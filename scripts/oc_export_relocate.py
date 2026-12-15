@@ -639,13 +639,7 @@ def publish_view(
 # ============================================================================= locking & /proc holder scan
 
 def relocate_lock_path() -> Path:
-    """~/.local/state/opencode-companion/export/relocate.lock, or isolated beside OC_EXPORT_SETTINGS."""
-    if os.environ.get("OC_EXPORT_RELOCATE_LOCK"):
-        return Path(os.environ["OC_EXPORT_RELOCATE_LOCK"])
-    if os.environ.get("OC_EXPORT_STATUS"):
-        return Path(os.environ["OC_EXPORT_STATUS"]).parent / "relocate.lock"
-    if os.environ.get("OC_EXPORT_SETTINGS"):
-        return Path(os.environ["OC_EXPORT_SETTINGS"]).parent / "relocate.lock"
+    """~/.local/state/opencode-companion/export/relocate.lock (tests pass explicit path= to acquire_relocate_lock)."""
     return Path.home() / ".local/state/opencode-companion/export/relocate.lock"
 
 

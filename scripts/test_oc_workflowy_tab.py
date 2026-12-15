@@ -148,22 +148,6 @@ def test_check_mode_still_resolves_profile_when_a_tab_is_connected(recovery):
     assert "endpoint connected" in result and "Default" in result and not recovery
 
 
-def test_slow_registration_waits_without_another_launch(recovery, monkeypatch):
-    now = [0.0]
-    monkeypatch.setattr(tab.time, "monotonic", lambda: now[0])
-
-    async def sleep(delay):
-        now[0] += delay
-
-    class SlowBroker:
-        async def call(self, *args):
-            return json.dumps(status(endpoints=now[0] >= 95))
-
-    monkeypatch.setattr(tab.asyncio, "sleep", sleep)
-    result = asyncio.run(tab.recover(SlowBroker()))
-    assert "registered" in result and 95 <= now[0] < 180 and len(recovery) == 1
-
-
 def test_endpoint_reappearing_during_discovery_is_noop(recovery):
     result = asyncio.run(tab.recover(Broker(status(), status(endpoints=True))))
     assert "reconnected" in result and not recovery
@@ -184,7 +168,7 @@ def test_previously_disconnected_extension_can_register(recovery):
 @pytest.mark.parametrize("after", [status(), status(endpoints=True, connection="chrome-other")])
 def test_no_matching_registration_stops_after_one_attempt(recovery, after):
     with pytest.raises(RuntimeError, match="no retry"):
-        asyncio.run(tab.recover(Broker(status(), status(), after), wait_seconds=0))
+        asyncio.run(tab.recover(Broker(status(), status(), after)))
     assert len(recovery) == 1
 
 
@@ -216,7 +200,7 @@ def test_launch_pins_executable_user_data_and_profile_with_one_url(monkeypatch):
     assert '"--profile-directory=Profile 2"' in command
     assert '"--user-data-dir=C:\\Users\\test user\\AppData\\Local\\Google\\Chrome\\User Data"' in command
     assert command.count(tab.WORKFLOWY_URL) == command.count("--new-tab") == 1
-    assert "--new-window" not in command and kwargs["check"] is True and kwargs["timeout"] == 30
+    assert "--new-window" not in command and kwargs["check"] is True and "timeout" not in kwargs
 
 
 # ---------------------------------------------------------------------------------------------- the workspace seam
@@ -342,7 +326,7 @@ def test_main_success_prints_one_line(monkeypatch, capsys):
         assert kwargs == {"check": True}
         return "Read-only check completed; opened nothing."
 
-    monkeypatch.setattr(tab, "TabClient", Client)
+    monkeypatch.setattr(tab, "WorkflowyHTTP", Client)
     monkeypatch.setattr(tab, "recover", recover)
     monkeypatch.setattr(tab.sys, "argv", ["oc_workflowy_tab.py", "--check"])
     assert tab.main() == 0

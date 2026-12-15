@@ -43,13 +43,6 @@ has its own independent default, so no flag combinations ever need thinking abou
   `--tab NAME` chooses the target tab (default SHELVES, Dan's dedicated shelves tab).
 
 Read-only, observation-only — like the boom. Never sends anything anywhere.
-
-@beacon[
-  id=oc_shelves@main,
-  slice_labels=opc-basic,
-  kind=ast,
-  comment=THE shelves command: bare prints the shelf table without fetching Workflowy; positional KEY or --shelf KEY inventories one shelf (capped via oc_common.cap_list, --all for every child); --all inventories every shelf; --modal pushes full shelves to the Markdown modal.,
-]
 """
 from __future__ import annotations
 
@@ -60,17 +53,13 @@ import sys
 from typing import Any
 
 for _stream in (sys.stdout, sys.stderr):  # Windows consoles default to cp1252 (Manager-Session-021 lesson)
-    try:
+    if hasattr(_stream, "reconfigure"):
         _stream.reconfigure(encoding="utf-8", errors="replace")
-    except Exception:  # noqa: BLE001
-        pass
 
 sys.path.insert(0, str(__import__("pathlib").Path(__file__).resolve().parent))
-from oc_common import cap_list  # noqa: E402
-from oc_view import (  # noqa: E402  — the boom is the reference plumbing
-    AP_RE,
-    Workflowy,
-)
+
+AP_RE = re.compile(r"\[ap:([A-Za-z0-9]+)\]")
+Workflowy: Any = None
 
 # (key, label, handle) — the handle may be an [ap:CORE], a full UUID or a unique prefix; the
 # daemon resolves all three. Keys are what --shelf matches (fuzzy, case-insensitive), together
@@ -161,8 +150,10 @@ def print_shelf_list(out=print) -> None:
         out(f"  {k:<12} {label} · {handle}")
 
 
-async def run_shelf(wf: Workflowy, key: str, label: str, handle: str, *, limit: int,
+async def run_shelf(wf: Any, key: str, label: str, handle: str, *, limit: int,
                     show_all: bool, full: bool, cap_flag: str = "--all") -> None:
+    from oc_common import cap_list
+
     try:
         kids = await wf.children(handle)
     except Exception as e:  # noqa: BLE001
@@ -205,7 +196,7 @@ async def run_shelf(wf: Workflowy, key: str, label: str, handle: str, *, limit: 
         print(f"  {cap}")
 
 
-async def push_modal(wf: Workflowy, shelves: list[tuple[str, str, str]], tab: str, preview: bool) -> str:
+async def push_modal(wf: Any, shelves: list[tuple[str, str, str]], tab: str, preview: bool) -> str:
     """Push the selected shelves into the Markdown modal — FULL content by default: a LIVE render of the
     shelf subtrees themselves (the same push_to_modal path the boom uses), so what Dan reads is the ground
     truth with nothing clipped. preview=True shrinks it to names only (headings-only; the never-used option).
@@ -236,8 +227,12 @@ async def main_async(args: argparse.Namespace) -> None:
     if args.list or (not target and not args.all and not args.full and not args.modal):
         print_shelf_list()
         return
+    wf_cls = Workflowy
+    if wf_cls is None:
+        from oc_view import Workflowy as wf_cls
+
     shelves = pick_shelves(target)
-    async with Workflowy() as wf:
+    async with wf_cls() as wf:
         if target or args.all or args.full:
             expand_children = bool(args.all) if target else False
             for i, (key, label, handle) in enumerate(shelves):
@@ -253,6 +248,12 @@ async def main_async(args: argparse.Namespace) -> None:
             print(await push_modal(wf, shelves, args.tab, args.modal_preview))
 
 
+# @beacon[
+#   id=oc_shelves@main,
+#   slice_labels=opc-basic,
+#   kind=ast,
+#   comment=THE shelves command: bare prints the shelf table without fetching Workflowy; positional KEY or --shelf KEY inventories one shelf (capped via oc_common.cap_list, --all for every child); --all inventories every shelf; --modal pushes full shelves to the Markdown modal.,
+# ]
 def main(argv: list[str] | None = None) -> None:
     p = argparse.ArgumentParser(description="Inventory the Program Conductor Toolkit / Manager Sessions shelves (read-only).")
     p.add_argument("shelf_pos", nargs="?", metavar="KEY",
