@@ -1,6 +1,6 @@
 {
   "schema": "proxy-wire-contract/1",
-  "lifetime_class_header": "x-oc-lifetime-class",
+  "agent_header": "x-oc-agent",
   "legacy_strip_headers": ["x-oc-agent"],
   "private_header_prefixes": ["x-oc-observe-"],
   "anthropic_cache_ttl": {
