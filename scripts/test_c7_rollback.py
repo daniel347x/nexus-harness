@@ -10,11 +10,15 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import signal
+import socket
 import sqlite3
 import stat
+import struct
 import subprocess
 import sys
 import tarfile
+import threading
 
 import pytest
 
@@ -541,3 +545,622 @@ def test_c1_refuses_malformed_memory_cap_symlink_and_missing_sudoers(tmp_path: P
     proc2 = _run_manifest_writer(fx2)
     assert proc2.returncode != 0
     assert "sudoers" in proc2.stderr
+
+
+# ---------------------------------------------------------------------------
+# C2 helpers and tests (scripts/c7_rollback.sh)
+# ---------------------------------------------------------------------------
+
+EXACT_POWERSHELL_STEP11 = (
+    'wsl.exe -d Ubuntu -u root -- bash -c "sed \'s/@USER@/daniel347x/\' '
+    "/mnt/e/__daniel347x/__Dan_Root/__repos/opencode-companion/scripts/sudoers/92-oc-mail-workers "
+    "> /etc/sudoers.d/92-oc-mail-workers.tmp && visudo -cf /etc/sudoers.d/92-oc-mail-workers.tmp "
+    "&& install -o root -g root -m 0440 /etc/sudoers.d/92-oc-mail-workers.tmp "
+    '/etc/sudoers.d/92-oc-mail-workers && rm /etc/sudoers.d/92-oc-mail-workers.tmp"'
+)
+
+
+def _proc_start_ticks(pid: int) -> int:
+    text = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8")
+    end = text.rfind(")")
+    return int(text[end + 2 :].split()[19])
+
+
+def _kernel_boot_id() -> str:
+    return Path("/proc/sys/kernel/random/boot_id").read_text(encoding="utf-8").strip()
+
+
+def _start_mock_host_ipc_server(sock_path: Path, health_payload: dict) -> tuple[socket.socket, list[dict], threading.Thread]:
+    sock_path.parent.mkdir(parents=True, exist_ok=True)
+    if sock_path.exists():
+        sock_path.unlink()
+    srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    srv.bind(str(sock_path))
+    srv.listen(4)
+    seen: list[dict] = []
+
+    def _serve() -> None:
+        try:
+            conn, _ = srv.accept()
+        except OSError:
+            return
+        with conn:
+            hdr = bytearray()
+            while len(hdr) < 8:
+                chunk = conn.recv(8 - len(hdr))
+                if not chunk:
+                    return
+                hdr.extend(chunk)
+            length = struct.unpack("!Q", bytes(hdr))[0]
+            body = bytearray()
+            while len(body) < length:
+                chunk = conn.recv(length - len(body))
+                if not chunk:
+                    return
+                body.extend(chunk)
+            seen.append(json.loads(body.decode("utf-8")))
+            reply = json.dumps({"ok": True, "result": health_payload}, separators=(",", ":")).encode("utf-8")
+            conn.sendall(struct.pack("!Q", len(reply)) + reply)
+
+    thread = threading.Thread(target=_serve, daemon=True)
+    thread.start()
+    return srv, seen, thread
+
+
+def _install_recording_pre_c7_repo_scripts(
+    companion_repo: Path,
+    runtime_root: Path,
+    log_path: Path,
+    mgr_pid: int,
+    *,
+    exec_id: str = "cc-11111111-2222-3333-4444-555555555555",
+) -> str:
+    """Commit recording stub pre-C7 scripts into the temp companion repo and push origin/main."""
+
+    def _write_script(rel: str, body: str) -> None:
+        dest = companion_repo / rel
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_text(body, encoding="utf-8")
+        dest.chmod(0o755)
+
+    recorder_py = (
+        f"import json, sys; open({str(log_path)!r}, 'a', encoding='utf-8').write("
+        "json.dumps({'script': sys.argv[1], 'args': sys.argv[2:], 'stdin': sys.stdin.read()}) + '\\n')"
+    )
+
+    _write_script(
+        "scripts/source_entry.sh",
+        "#!/usr/bin/env bash\nset -euo pipefail\n"
+        f'{sys.executable} -c {recorder_py!r} "source_entry.sh" "$@" </dev/null\n'
+        'commit="$(git -C "$(cd -- "$(dirname -- "$0")/.." && pwd)" rev-parse --verify refs/remotes/origin/main^{commit})"\n'
+        f'snap="{runtime_root}/opencode-companion/$commit"\n'
+        'mkdir -p "$snap"\n'
+        f'{sys.executable} -c \'import json, sys; open(sys.argv[1], "w").write(json.dumps({{"schema":1,"repository":"opencode-companion","commit":sys.argv[2],"mode":"published"}}))\' "$snap/.published-source.json" "$commit"\n'
+        'if [ "${@: -1}" = "--read-mode" ]; then echo published; exit 0; fi\n'
+        'exit 0\n',
+    )
+    _write_script(
+        "scripts/oc.sh",
+        "#!/usr/bin/env bash\nset -euo pipefail\n"
+        f'{sys.executable} -c {recorder_py!r} "oc.sh" "$@" </dev/null\n',
+    )
+    _write_script(
+        "scripts/restart_oc_server.sh",
+        "#!/usr/bin/env bash\nset -euo pipefail\n"
+        f'{sys.executable} -c {recorder_py!r} "restart_oc_server.sh" "$@" </dev/null\n',
+    )
+    _write_script(
+        "scripts/_stub_claude_host.py",
+        "import json, os, sys\n"
+        "cmd, sub, commit = sys.argv[1], sys.argv[2], sys.argv[3]\n"
+        "stdin_data = sys.stdin.read() if cmd == 'call' else ''\n"
+        f"with open({str(log_path)!r}, 'a', encoding='utf-8') as fh:\n"
+        "    fh.write(json.dumps({'script': 'claude_host.sh', 'args': [a for a in (cmd, sub) if a], 'stdin': stdin_data}) + '\\n')\n"
+        "if cmd == 'start':\n"
+        "    print(json.dumps({'status': 'start_requested', 'host_pid': os.getpid()}))\n"
+        "elif cmd == 'call' and sub == 'state':\n"
+        "    req = json.loads(stdin_data)\n"
+        f"    print(json.dumps({{'execution_id': req['execution_id'], 'role': 'Manager', 'pid': {mgr_pid}}}))\n"
+        "elif cmd == 'call' and sub == 'health':\n"
+        "    print(json.dumps({'host_pid': os.getpid(), 'source': {'commit': commit, 'mode': 'published'}}))\n",
+    )
+    _write_script(
+        "scripts/claude_host.sh",
+        "#!/usr/bin/env bash\nset -euo pipefail\n"
+        'HERE="$(cd -- "$(dirname -- "$0")" && pwd)"\n'
+        'COMMIT="$(git -C "$HERE/.." rev-parse HEAD)"\n'
+        f'exec {sys.executable} "$HERE/_stub_claude_host.py" "$1" "${{2:-}}" "$COMMIT"\n',
+    )
+    _write_script(
+        "scripts/claude_manager_headless.sh",
+        "#!/usr/bin/env bash\nset -euo pipefail\n"
+        f'{sys.executable} -c {recorder_py!r} "claude_manager_headless.sh" "$@" </dev/null\n'
+        f'printf \'{{"status":"launch_requested","record":{{"execution_id":"{exec_id}","role":"Manager"}}}}\\n\'\n',
+    )
+    for rel in (
+        "proxy/oc_payload_proxy.sh",
+        "transcription-pane/start.sh",
+        "manager-v2/start.sh",
+    ):
+        _write_script(
+            rel,
+            "#!/usr/bin/env bash\nset -euo pipefail\n"
+            f'{sys.executable} -c {recorder_py!r} {rel!r} "$@" </dev/null\n',
+        )
+
+    _git(companion_repo, "add", ".")
+    _git(companion_repo, "commit", "-m", "add pre-C7 recording stub launchers")
+    _git(companion_repo, "push", "origin", "main")
+    return _git(companion_repo, "rev-parse", "HEAD")
+
+
+def _make_path_stubs(
+    stub_dir: Path,
+    log_path: Path,
+    *,
+    pane_commit: str,
+    fail_sudo_mode: str | None = None,
+) -> dict[str, str]:
+    """Create isolated PATH stubs for sudo, systemctl, opencode, curl under tmp_path."""
+    stub_dir.mkdir(parents=True, exist_ok=True)
+
+    # sudo stub: records call, enforces optional preflight failure, executes safe temp-dir commands
+    # (install, rm, test, cat) directly on tmp_path without root, and routes visudo/systemctl to stubs.
+    sudo_stub = stub_dir / "sudo"
+    sudo_stub.write_text(
+        f"#!{sys.executable}\n"
+        "import json, os, shutil, subprocess, sys\n"
+        "from pathlib import Path\n"
+        "args = sys.argv[1:]\n"
+        f"with open({str(log_path)!r}, 'a', encoding='utf-8') as fh:\n"
+        "    fh.write(json.dumps({'script': 'sudo', 'args': args}) + '\\n')\n"
+        "if args and args[0] == '-n':\n"
+        "    args = args[1:]\n"
+        f"fail_mode = {fail_sudo_mode!r}\n"
+        "if fail_mode == 'all':\n"
+        "    print('sudo: a password is required', file=sys.stderr)\n"
+        "    raise SystemExit(1)\n"
+        "if fail_mode == 'sudoers' and any('sudoers' in a or a == 'visudo' for a in args):\n"
+        "    print('sudo: sorry, not allowed to write sudoers', file=sys.stderr)\n"
+        "    raise SystemExit(1)\n"
+        "cmd = args[0]\n"
+        "if cmd == 'test':\n"
+        "    flag, target = args[1], Path(args[2])\n"
+        "    ok = target.is_dir() if flag == '-d' else os.access(target, os.W_OK)\n"
+        "    raise SystemExit(0 if ok else 1)\n"
+        "if cmd == 'visudo':\n"
+        "    # args: ['visudo', '-cf', path]\n"
+        "    p = Path(args[2])\n"
+        "    if not p.is_file() or 'SYNTAX_ERROR' in p.read_text(encoding='utf-8'):\n"
+        "        print('visudo: syntax error', file=sys.stderr)\n"
+        "        raise SystemExit(1)\n"
+        "    print(f'{p}: parsed OK')\n"
+        "    raise SystemExit(0)\n"
+        "if cmd == 'install':\n"
+        "    if '-d' in args:\n"
+        "        Path(args[-1]).mkdir(parents=True, exist_ok=True)\n"
+        "        raise SystemExit(0)\n"
+        "    src, dst = Path(args[-2]), Path(args[-1])\n"
+        "    dst.parent.mkdir(parents=True, exist_ok=True)\n"
+        "    if dst.exists() or dst.is_symlink():\n"
+        "        dst.unlink()\n"
+        "    shutil.copyfile(src, dst)\n"
+        "    if '-m' in args:\n"
+        "        mode = int(args[args.index('-m') + 1], 8)\n"
+        "        os.chmod(dst, mode)\n"
+        "    raise SystemExit(0)\n"
+        "if cmd == 'rm':\n"
+        "    target = Path(args[-1])\n"
+        "    if target.exists() or target.is_symlink():\n"
+        "        target.unlink()\n"
+        "    raise SystemExit(0)\n"
+        "if cmd == 'cat':\n"
+        "    sys.stdout.buffer.write(Path(args[1]).read_bytes())\n"
+        "    raise SystemExit(0)\n"
+        "if cmd == 'systemctl':\n"
+        "    raise SystemExit(subprocess.call(['systemctl', *args[1:]]))\n"
+        "raise SystemExit(0)\n",
+        encoding="utf-8",
+    )
+    sudo_stub.chmod(0o755)
+
+    for bin_name in ("systemctl", "opencode"):
+        b = stub_dir / bin_name
+        b.write_text(
+            f"#!{sys.executable}\n"
+            "import json, sys\n"
+            f"with open({str(log_path)!r}, 'a', encoding='utf-8') as fh:\n"
+            f"    fh.write(json.dumps({{'script': {bin_name!r}, 'args': sys.argv[1:]}}) + '\\n')\n"
+            "raise SystemExit(0)\n",
+            encoding="utf-8",
+        )
+        b.chmod(0o755)
+
+    curl_stub = stub_dir / "curl"
+    curl_stub.write_text(
+        f"#!{sys.executable}\n"
+        "import json, sys\n"
+        f"with open({str(log_path)!r}, 'a', encoding='utf-8') as fh:\n"
+        "    fh.write(json.dumps({'script': 'curl', 'args': sys.argv[1:]}) + '\\n')\n"
+        f"print(json.dumps({{'quiet': True, 'companion_source': {{'commit': {pane_commit!r}}}}}))\n"
+        "raise SystemExit(0)\n",
+        encoding="utf-8",
+    )
+    curl_stub.chmod(0o755)
+
+    env = dict(os.environ)
+    env["PATH"] = f"{stub_dir}:{env.get('PATH', '')}"
+    return env
+
+
+def _apply_simulated_c7_mutations(fx: dict) -> dict:
+    """Apply simulated C7 mutations across temp copy repos, SQLite stores, config, sudoers, units, and state dirs."""
+    # Create untouched d2/part2 branch on companion_repo to verify rollback leaves it untouched
+    _git(fx["companion_repo"], "branch", "d2/part2", fx["companion_sha"])
+    (fx["companion_repo"] / "README.md").write_text("post-C7 D2 companion\n", encoding="utf-8")
+    _git(fx["companion_repo"], "add", "README.md")
+    _git(fx["companion_repo"], "commit", "-m", "simulated C7 step 6 merge into main")
+    _git(fx["companion_repo"], "push", "origin", "main")
+    post_comp_sha = _git(fx["companion_repo"], "rev-parse", "HEAD")
+
+    (fx["quick_worker_repo"] / "AGENTS.md").write_text("post-C7 quick-worker AGENTS\n", encoding="utf-8")
+    _git(fx["quick_worker_repo"], "add", "AGENTS.md")
+    _git(fx["quick_worker_repo"], "commit", "-m", "simulated C7 step 6 quick-worker update")
+    _git(fx["quick_worker_repo"], "push", "origin", "master")
+    post_qw_sha = _git(fx["quick_worker_repo"], "rev-parse", "HEAD")
+
+    # Mutate live SQLite targets + plant post-C7 -wal and -shm sidecars
+    state_root = fx["home_dir"] / ".local/state/opencode-companion"
+    _make_sqlite_db(state_root / "engine/engine.sqlite3", "d2_new_table", [(99, "post-c7-engine")])
+    (state_root / "engine/engine.sqlite3-wal").write_bytes(b"post-c7-wal")
+    (state_root / "engine/engine.sqlite3-shm").write_bytes(b"post-c7-shm")
+    _make_sqlite_db(state_root / "claude-headless/host.sqlite3", "restart_operations", [(99, "post-c7-host")])
+    (state_root / "claude-headless/host.sqlite3-wal").write_bytes(b"post-c7-wal")
+    # Simulate retired v2 and chatgpt-switch removed at Step 3
+    for removed in (
+        state_root / "manager-v2/v2.sqlite3",
+        state_root / "transcription-pane/chatgpt-switch.sqlite3",
+    ):
+        if removed.exists():
+            removed.unlink()
+
+    # Mutate .oc_config.json, packages/, sudoers, OpenCode files, state dirs
+    (fx["companion_repo"] / "scripts/.oc_config.json").write_text('{"claude_max_seats": 999}\n', encoding="utf-8")
+    (fx["companion_repo"] / "packages/seatbases.json").write_text('{"base":"post-c7"}\n', encoding="utf-8")
+    (fx["companion_repo"] / "packages/extra-d2.txt").write_text("d2 extra\n", encoding="utf-8")
+    fx["sudoers_file"].unlink()
+    (fx["home_dir"] / ".config/opencode/opencode.json").write_text('{"model":"post-c7"}\n', encoding="utf-8")
+    (fx["home_dir"] / "AGENTS.md").write_text("post-C7 home AGENTS\n", encoding="utf-8")
+    (fx["home_dir"] / ".local/share/opencode-companion/quick-worker/AGENTS.md").write_text(
+        "post-C7 managed AGENTS\n", encoding="utf-8"
+    )
+    (state_root / "allocator/marker.txt").write_text("post-c7-mutated\n", encoding="utf-8")
+    (state_root / "allocator/d2-extra.txt").write_text("should-be-removed\n", encoding="utf-8")
+    (state_root / "neon-close").mkdir(parents=True, exist_ok=True)
+    (state_root / "neon-close/post-c7.txt").write_text("created-after-c7\n", encoding="utf-8")
+
+    # Mutate pre-C7 units, delete retired pre-C7 units, add NEW D2 units + journald-oc-oom.conf
+    (fx["sys_dir"] / "oc-engine.service").write_text("[Unit]\nDescription=post-c7 D2 engine\n", encoding="utf-8")
+    (fx["sys_dir"] / "oc-mail-claude.service").unlink()
+    (fx["sys_dir"] / "oc-desk-sweep.timer").unlink()
+    (fx["user_dir"] / "oc-strands.timer").unlink()
+    (fx["journald_dir"] / "journald-oc-oom.conf").write_text("[Journal]\nRateLimitBurst=0\n", encoding="utf-8")
+    for new_unit in (
+        "oc-manager-app.service",
+        "oc-boom.timer",
+        "oc-context-line.timer",
+        "oc-seat-cutoff.timer",
+        "engine-room.slice",
+        "usage-db-sample.timer",
+    ):
+        (fx["sys_dir"] / new_unit).write_text(f"[Unit]\nDescription=D2 {new_unit}\n", encoding="utf-8")
+
+    return {"post_comp_sha": post_comp_sha, "post_qw_sha": post_qw_sha}
+
+
+def test_c2_upfront_sha256_mismatch_refuses_without_mutating_targets(tmp_path: Path):
+    fx = _build_c1_fixture(tmp_path)
+    proc_m = _run_manifest_writer(fx, rollback_script=ROLLBACK_SCRIPT)
+    assert proc_m.returncode == 0, proc_m.stderr
+    mut = _apply_simulated_c7_mutations(fx)
+
+    # Corrupt staged oc_config backup after manifest creation
+    manifest_path = fx["out_dir"] / "manifest.json"
+    staged_script = fx["out_dir"] / "c7_rollback.sh"
+    (fx["out_dir"] / "files/oc_config.json").write_text('{"tampered": true}\n', encoding="utf-8")
+
+    trace_path = tmp_path / "trace.jsonl"
+    proc = subprocess.run(
+        ["bash", str(staged_script), "--manifest", str(manifest_path), "--dry-run-trace", str(trace_path)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode != 0
+    assert proc.stdout.splitlines()[0] == EXPECTED_STATED_LOSS
+    assert "SHA-256 mismatch" in proc.stderr
+    # Zero copy targets mutated
+    assert _git(fx["companion_repo"], "rev-parse", "HEAD") == mut["post_comp_sha"]
+    assert _git(fx["quick_worker_repo"], "rev-parse", "HEAD") == mut["post_qw_sha"]
+    assert (fx["sys_dir"] / "oc-manager-app.service").is_file()
+    assert not fx["sudoers_file"].exists()
+
+
+def test_c2_upfront_sudo_preflight_failure_prints_exact_powershell_command_without_mutating(tmp_path: Path):
+    fx = _build_c1_fixture(tmp_path)
+    proc_m = _run_manifest_writer(fx, rollback_script=ROLLBACK_SCRIPT)
+    assert proc_m.returncode == 0, proc_m.stderr
+    mut = _apply_simulated_c7_mutations(fx)
+
+    log_path = tmp_path / "stub.jsonl"
+    env = _make_path_stubs(
+        tmp_path / "bin",
+        log_path,
+        pane_commit=fx["companion_sha"],
+        fail_sudo_mode="sudoers",
+    )
+    staged_script = fx["out_dir"] / "c7_rollback.sh"
+    manifest_path = fx["out_dir"] / "manifest.json"
+    proc = subprocess.run(
+        [
+            "bash",
+            str(staged_script),
+            "--manifest",
+            str(manifest_path),
+            "--host-socket",
+            str(tmp_path / "absent.sock"),
+        ],
+        capture_output=True,
+        text=True,
+        env=env,
+        check=False,
+    )
+    assert proc.returncode != 0
+    assert proc.stdout.splitlines()[0] == EXPECTED_STATED_LOSS
+    assert EXACT_POWERSHELL_STEP11 in proc.stderr
+    assert str((fx["out_dir"] / "files/92-oc-mail-workers").resolve()) in proc.stderr
+    # Zero targets mutated before preflight stopped
+    assert _git(fx["companion_repo"], "rev-parse", "HEAD") == mut["post_comp_sha"]
+    assert (fx["sys_dir"] / "oc-manager-app.service").is_file()
+    assert not fx["sudoers_file"].exists()
+
+
+@pytest.mark.parametrize("witness_key", ["pid_start", "start_ticks"])
+def test_c2_real_pidfd_stop_accepts_d2_and_pre_c7_witness_shapes(tmp_path: Path, witness_key: str):
+    fx = _build_c1_fixture(tmp_path)
+    log_path = tmp_path / "live.jsonl"
+    mgr_proc = subprocess.Popen([sys.executable, "-c", "import signal; signal.pause()"])
+    host_proc = subprocess.Popen([sys.executable, "-c", "import signal; signal.pause()"])
+    srv = None
+    try:
+        fx["companion_sha"] = _install_recording_pre_c7_repo_scripts(
+            fx["companion_repo"], fx["runtime_root"], log_path, mgr_proc.pid
+        )
+        proc_m = _run_manifest_writer(fx, rollback_script=ROLLBACK_SCRIPT)
+        assert proc_m.returncode == 0, proc_m.stderr
+        _apply_simulated_c7_mutations(fx)
+
+        ticks = _proc_start_ticks(host_proc.pid)
+        witness_val = ticks if witness_key == "pid_start" else str(ticks)
+        health_payload = {
+            "host_pid": host_proc.pid,
+            "process_witness": {
+                "pid": host_proc.pid,
+                witness_key: witness_val,
+                "boot_id": _kernel_boot_id(),
+            },
+        }
+        sock_path = tmp_path / "host.sock"
+        srv, seen, thread = _start_mock_host_ipc_server(sock_path, health_payload)
+        env = _make_path_stubs(tmp_path / "bin", log_path, pane_commit=fx["companion_sha"])
+
+        proc = subprocess.run(
+            [
+                "bash",
+                str(fx["out_dir"] / "c7_rollback.sh"),
+                "--manifest",
+                str(fx["out_dir"] / "manifest.json"),
+                "--host-socket",
+                str(sock_path),
+            ],
+            capture_output=True,
+            text=True,
+            env=env,
+            check=False,
+        )
+        assert proc.returncode == 0, proc.stderr
+        thread.join(timeout=5)
+        assert seen == [{"method": "health", "params": {}, "caller": "c7_rollback"}]
+        # Real throwaway host subprocess terminated by SIGTERM via pidfd!
+        rc = host_proc.wait(timeout=5)
+        assert rc == -signal.SIGTERM
+    finally:
+        if srv is not None:
+            srv.close()
+        for p in (host_proc, mgr_proc):
+            if p.poll() is None:
+                p.terminate()
+                p.wait(timeout=5)
+
+
+def test_c2_pidfd_stop_refuses_mismatched_ticks_without_signalling_process(tmp_path: Path):
+    fx = _build_c1_fixture(tmp_path)
+    log_path = tmp_path / "live.jsonl"
+    victim = subprocess.Popen([sys.executable, "-c", "import signal; signal.pause()"])
+    srv = None
+    try:
+        fx["companion_sha"] = _install_recording_pre_c7_repo_scripts(
+            fx["companion_repo"], fx["runtime_root"], log_path, victim.pid
+        )
+        proc_m = _run_manifest_writer(fx, rollback_script=ROLLBACK_SCRIPT)
+        assert proc_m.returncode == 0, proc_m.stderr
+        _apply_simulated_c7_mutations(fx)
+
+        real_ticks = _proc_start_ticks(victim.pid)
+        health_payload = {
+            "host_pid": victim.pid,
+            "process_witness": {
+                "pid": victim.pid,
+                "pid_start": real_ticks + 999999,
+                "boot_id": _kernel_boot_id(),
+            },
+        }
+        sock_path = tmp_path / "host.sock"
+        srv, _, thread = _start_mock_host_ipc_server(sock_path, health_payload)
+        env = _make_path_stubs(tmp_path / "bin", log_path, pane_commit=fx["companion_sha"])
+
+        proc = subprocess.run(
+            [
+                "bash",
+                str(fx["out_dir"] / "c7_rollback.sh"),
+                "--manifest",
+                str(fx["out_dir"] / "manifest.json"),
+                "--host-socket",
+                str(sock_path),
+            ],
+            capture_output=True,
+            text=True,
+            env=env,
+            check=False,
+        )
+        thread.join(timeout=5)
+        assert proc.returncode != 0
+        assert "witness mismatch" in proc.stderr
+        # Victim process MUST still be alive — never signalled on witness mismatch!
+        assert victim.poll() is None
+    finally:
+        if srv is not None:
+            srv.close()
+        if victim.poll() is None:
+            victim.terminate()
+            victim.wait(timeout=5)
+
+
+def test_c2_offline_mode_updates_local_refs_omits_refresh_and_uses_source_entry_restart(tmp_path: Path):
+    fx = _build_c1_fixture(tmp_path)
+    log_path = tmp_path / "offline.jsonl"
+    mgr_proc = subprocess.Popen([sys.executable, "-c", "import signal; signal.pause()"])
+    try:
+        fx["companion_sha"] = _install_recording_pre_c7_repo_scripts(
+            fx["companion_repo"], fx["runtime_root"], log_path, mgr_proc.pid
+        )
+        proc_m = _run_manifest_writer(fx, rollback_script=ROLLBACK_SCRIPT)
+        assert proc_m.returncode == 0, proc_m.stderr
+        mut = _apply_simulated_c7_mutations(fx)
+        env = _make_path_stubs(tmp_path / "bin", log_path, pane_commit=fx["companion_sha"])
+
+        proc = subprocess.run(
+            [
+                "bash",
+                str(fx["out_dir"] / "c7_rollback.sh"),
+                "--manifest",
+                str(fx["out_dir"] / "manifest.json"),
+                "--offline",
+                "--host-socket",
+                str(tmp_path / "absent.sock"),
+            ],
+            capture_output=True,
+            text=True,
+            env=env,
+            check=False,
+        )
+        assert proc.returncode == 0, proc.stderr
+        assert "--offline mode active" in proc.stderr
+        # Local main and refs/remotes/origin/main updated to pre-C7, while bare remote stayed on post-C7!
+        assert _git(fx["companion_repo"], "rev-parse", "HEAD") == fx["companion_sha"]
+        assert _git(fx["companion_repo"], "rev-parse", "refs/remotes/origin/main") == fx["companion_sha"]
+        assert _git(fx["companion_origin"], "rev-parse", "refs/heads/main") == mut["post_comp_sha"]
+        assert _git(fx["quick_worker_repo"], "rev-parse", "HEAD") == fx["quick_worker_sha"]
+        assert _git(fx["quick_worker_repo"], "rev-parse", "refs/remotes/origin/master") == fx["quick_worker_sha"]
+        assert _git(fx["quick_worker_origin"], "rev-parse", "refs/heads/master") == mut["post_qw_sha"]
+
+        events = [json.loads(line) for line in log_path.read_text(encoding="utf-8").splitlines() if line.strip()]
+        se_calls = [e["args"] for e in events if e["script"] == "source_entry.sh"]
+        assert ["scripts/source_entry.sh", "--", "--read-mode"] in se_calls
+        assert all("--refresh" not in args for args in se_calls)
+        # Conductor -044 D3: --offline step (d) enters restart_oc_server.sh via source_entry.sh without --refresh
+        assert ["scripts/restart_oc_server.sh"] in se_calls
+        assert not any(e["script"] == "restart_oc_server.sh" for e in events)
+    finally:
+        if mgr_proc.poll() is None:
+            mgr_proc.terminate()
+            mgr_proc.wait(timeout=5)
+
+
+def test_c2_live_orchestration_order_launch_before_health_10c_notice_and_rerun(tmp_path: Path):
+    fx = _build_c1_fixture(tmp_path)
+    log_path = tmp_path / "orch.jsonl"
+    mgr_proc = subprocess.Popen([sys.executable, "-c", "import signal; signal.pause()"])
+    try:
+        fx["companion_sha"] = _install_recording_pre_c7_repo_scripts(
+            fx["companion_repo"], fx["runtime_root"], log_path, mgr_proc.pid
+        )
+        proc_m = _run_manifest_writer(fx, rollback_script=ROLLBACK_SCRIPT)
+        assert proc_m.returncode == 0, proc_m.stderr
+        _apply_simulated_c7_mutations(fx)
+
+        # Simulate 10c_manifest.json existing on disk (rollback after step 9)
+        fx["manifest_10c"].parent.mkdir(parents=True, exist_ok=True)
+        fx["manifest_10c"].write_text('{"entries": []}\n', encoding="utf-8")
+
+        env = _make_path_stubs(tmp_path / "bin", log_path, pane_commit=fx["companion_sha"])
+        cmd = [
+            "bash",
+            str(fx["out_dir"] / "c7_rollback.sh"),
+            "--manifest",
+            str(fx["out_dir"] / "manifest.json"),
+            "--host-socket",
+            str(tmp_path / "absent.sock"),
+        ]
+        proc = subprocess.run(cmd, capture_output=True, text=True, env=env, check=False)
+        assert proc.returncode == 0, proc.stderr
+        assert proc.stdout.splitlines()[0] == EXPECTED_STATED_LOSS
+        assert (
+            f"Rolled back to pre-C7 commit {fx['companion_sha']}; "
+            "fresh pre-C7 Manager execution_id=cc-11111111-2222-3333-4444-555555555555"
+        ) in proc.stdout
+        assert str(fx["manifest_10c"].resolve()) in proc.stdout
+
+        events = [json.loads(line) for line in log_path.read_text(encoding="utf-8").splitlines() if line.strip()]
+        keys = [(e["script"], tuple(e["args"])) for e in events]
+
+        # Verify step (b) online refresh used --refresh and pushed bare origins back to pre-C7
+        assert ("source_entry.sh", ("--refresh", "scripts/source_entry.sh", "--", "--read-mode")) in keys
+        assert _git(fx["companion_origin"], "rev-parse", "refs/heads/main") == fx["companion_sha"]
+        assert _git(fx["quick_worker_origin"], "rev-parse", "refs/heads/master") == fx["quick_worker_sha"]
+
+        # Verify step (d) enabled ONLY enabled_state == "enabled" units (skipping static/disabled)
+        sys_enabled = [
+            e["args"][2]
+            for e in events
+            if e["script"] == "systemctl" and len(e["args"]) == 3 and e["args"][:2] == ["enable", "--now"]
+        ]
+        assert "oc-desk-sweep.timer" in sys_enabled
+        assert "oc-tripwire.service" in sys_enabled
+        assert "oc-mail-claude.service" not in sys_enabled  # static
+        assert "oc-engine.service" not in sys_enabled  # started explicitly after engine install
+        user_enabled = [
+            e["args"][3]
+            for e in events
+            if e["script"] == "systemctl" and len(e["args"]) == 4 and e["args"][:3] == ["--user", "enable", "--now"]
+        ]
+        assert "oc-strands.timer" in user_enabled
+        assert "oc-phone-links.service" in user_enabled
+        assert "oc-base-warm.timer" not in user_enabled  # disabled
+
+        # Verify step (e) exact readback order per veto [ap:NLQ0K4]: launch BEFORE state BEFORE health BEFORE pane-quiet
+        idx_launch = keys.index(("claude_manager_headless.sh", ("launch", "--model", "claude-opus-5-5", "--effort", "high")))
+        idx_state = keys.index(("claude_host.sh", ("call", "state")))
+        idx_health = keys.index(("claude_host.sh", ("call", "health")))
+        idx_curl = keys.index(("curl", ("-sf", "http://127.0.0.1:9911/api/pane-quiet")))
+        assert idx_launch < idx_state < idx_health < idx_curl
+        assert json.loads(events[idx_state]["stdin"]) == {"execution_id": "cc-11111111-2222-3333-4444-555555555555"}
+
+        # Verify clean re-runnability when already on pre-C7 commit (no friction/refusal on rerun)
+        proc2 = subprocess.run(cmd, capture_output=True, text=True, env=env, check=False)
+        assert proc2.returncode == 0, proc2.stderr
+    finally:
+        if mgr_proc.poll() is None:
+            mgr_proc.terminate()
+            mgr_proc.wait(timeout=5)
+
