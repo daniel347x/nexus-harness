@@ -26,12 +26,14 @@ HERE = Path(__file__).resolve().parent
 if str(HERE) not in sys.path:
     sys.path.insert(0, str(HERE))
 
+import background_seat_policy  # noqa: E402
 import gpt62_launch_guard  # noqa: E402
 import oc_backend  # noqa: E402
 import oc_client  # noqa: E402
 import oc_launch  # noqa: E402
 import oc_receipt  # noqa: E402
 import oc_seat  # noqa: E402
+import oc_seat_posture  # noqa: E402
 from conductor_fence import require_conductor_hold  # noqa: E402
 from engine.room import Room  # noqa: E402
 from engine.store import Store  # noqa: E402
@@ -757,27 +759,42 @@ def _run_quick(
                     before=a.before,
                 )
             else:
-                assert worker_backend is not None
-                choice = oc_seat.choose_seat(
-                    role="worker",
-                    program=root,
-                    agent=a.worker,
+                try:
+                    neon_allowed = background_seat_policy.neon_allowed(
+                        own=background_seat_policy.Classification(row=a.row, launcher="oc_quick.worker"),
+                    )
+                except background_seat_policy.BackgroundSeatError as exc:
+                    raise oc_backend.SeatError(
+                        f"❌ {exc}",
+                        oc_backend.EXIT_ERROR,
+                        code=exc.code,
+                    ) from exc
+                choice = oc_seat_posture.choose_seat(
+                    "worker",
+                    root,
+                    a.worker,
+                    None,
+                    None,
+                    neon_allowed,
                     room=target_room,
                     catalog=catalog,
                 )
+                chosen_engine = oc_seat._route_once(choice.agent, choice.model)
                 worker_res = oc_seat.dispatch_two_tx(
                     store=target_store,
                     room=target_room,
-                    engine=worker_backend,
+                    engine=chosen_engine,
                     role="worker",
                     program=root,
                     socket=job,
                     body=f"Your socket is {job}: read it in full and follow it.",
                     m1_key=f"quick-worker:{root}:{job}",
-                    agent=choice["agent"],
-                    model=choice["model"],
-                    requested_model=choice["requested_model"],
-                    variant=choice["variant"],
+                    agent=choice.agent,
+                    model=choice.model,
+                    requested_model=choice.model,
+                    requested_ladder=choice.ladder,
+                    requested_rung=choice.rung,
+                    variant=choice.variant,
                     title=a.title,
                     row=a.row,
                     no_wait=a.no_wait,

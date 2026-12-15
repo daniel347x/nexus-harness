@@ -29,11 +29,14 @@ if str(HERE) not in sys.path:
     sys.path.insert(0, str(HERE))
 
 import agent_catalog  # noqa: E402
+import allocator_providers  # noqa: E402
+import background_seat_policy  # noqa: E402
 import gpt62_launch_guard  # noqa: E402
 import model_catalog  # noqa: E402
 import oc_backend  # noqa: E402
 import oc_client  # noqa: E402
 import oc_receipt  # noqa: E402
+import oc_seat_posture  # noqa: E402
 import seat_roles  # noqa: E402
 import session_ids  # noqa: E402
 from engine import identity  # noqa: E402
@@ -433,223 +436,23 @@ def await_first_input_delivery(
 
 # ------------------------------------------------------------------------------------ seat choice & admission
 
-def _expand_exclusions(
-    exclusions: Sequence[str] | None,
-    catalog: Mapping[str, Any] | None,
-) -> set[str]:
-    """Expand program exclusions against catalog rules; fail closed on missing catalog or unknown rule."""
-    if not exclusions:
-        return set()
-    if not isinstance(catalog, Mapping):
-        raise oc_backend.SeatError(
-            "❌ not_proved: provider catalog is missing; cannot expand program exclusions",
-            oc_backend.EXIT_ERROR,
-            code="not_proved",
-        )
-    rules = catalog.get("rules")
-    if not isinstance(rules, Mapping):
-        rules = {}
-    expanded: set[str] = set()
-    for entry in exclusions:
-        if isinstance(entry, str) and entry.startswith("rule:"):
-            rule_name = entry[len("rule:") :]
-            if rule_name not in rules or not isinstance(rules[rule_name], list):
-                raise oc_backend.SeatError(
-                    f"❌ not_proved: exclusion rule {entry!r} is not declared in catalog rules",
-                    oc_backend.EXIT_ERROR,
-                    code="not_proved",
-                )
-            for fam in rules[rule_name]:
-                expanded.add(str(fam))
-        else:
-            expanded.add(str(entry))
-    return expanded
+
+def _normalize_standing_role_cli(raw: str | None) -> str | None:
+    """Normalize CLI --standing-role at the parser boundary to exact Design §3.5 'role:<name>'."""
+    if raw is None:
+        return None
+    text = str(raw).strip().lower()
+    if not text:
+        return None
+    return text if text.startswith("role:") else f"role:{text}"
 
 
-def _catalog_family(model: str, catalog: Mapping[str, Any] | None) -> str:
-    """Exact catalog lookup of model family; unknown model or missing catalog fails closed."""
-    if not isinstance(catalog, Mapping) or not isinstance(catalog.get("models"), Mapping):
-        raise oc_backend.SeatError(
-            f"❌ not_proved: provider catalog lacks exact models table for {model!r}",
-            oc_backend.EXIT_ERROR,
-            code="not_proved",
-        )
-    entry = catalog["models"].get(model)
-    if not isinstance(entry, Mapping) or not isinstance(entry.get("family"), str) or not entry["family"].strip():
-        raise oc_backend.SeatError(
-            f"❌ not_proved: model {model!r} is absent from provider catalog or lacks family",
-            oc_backend.EXIT_ERROR,
-            code="not_proved",
-        )
-    return entry["family"].strip()
-
-
-def _closed_families_for_program(room: Room, program: str | None) -> set[str]:
-    """Read closed families from Room.allocator(program) when alloc tables exist; empty when programless."""
-    if not program:
-        return set()
-    ans = room.allocator(program)
-    if not isinstance(ans, dict) or ans.get("ok") is not True:
-        return set()
-    data = ans.get("data") or {}
-    closed = data.get("closed_families") or ()
-    return {str(f) for f in closed if f}
-
-
-def choose_seat(
-    *,
-    role: str,
-    program: str | None = None,
-    agent: str | None = None,
-    model: str | None = None,
-    variant: str | None = None,
-    ladder: str | None = None,
-    rungs: Sequence[Mapping[str, Any] | str] | None = None,
-    closed_families: Sequence[str] | None = None,
-    room: Room | None = None,
-    catalog: Mapping[str, Any] | None = None,
-) -> dict[str, Any]:
-    """First-class seat choice: passes over excluded/closed ladder rungs, refuses explicit excluded/closed --model."""
-    eff_catalog = load_provider_catalog() if catalog is None else catalog
-    exclusions: list[str] = []
-    eff_closed: set[str] = set(closed_families or ())
-
-    if room is not None and program is not None:
-        prog = _require_room_program(room, program)
-        if prog.get("excluded_families") is None:
-            raise oc_backend.SeatError(
-                f"❌ not_recorded: excluded_families for program {program} is not recorded",
-                oc_backend.EXIT_ERROR,
-                code="not_recorded",
-            )
-        exclusions = list(prog["excluded_families"])
-        if closed_families is None:
-            eff_closed = _closed_families_for_program(room, program)
-
-    # Explicit --model: never swapped; refused loudly if excluded or closed.
-    if model is not None:
-        if exclusions:
-            admit = state_sessions.x11_admit_request(exclusions, requested_model=model, catalog=eff_catalog)
-            if not admit["proved"]:
-                raise oc_backend.SeatError(
-                    f"❌ {admit['code']}: {admit['reason']}",
-                    oc_backend.EXIT_ERROR,
-                    code=admit["code"],
-                )
-        if eff_closed:
-            fam = _catalog_family(model, eff_catalog)
-            if fam in eff_closed:
-                raise oc_backend.SeatError(
-                    f"❌ family_closed: explicit model {model!r} belongs to closed family {fam!r}",
-                    oc_backend.EXIT_ERROR,
-                    code="family_closed",
-                )
-        return {
-            "agent": agent,
-            "model": model,
-            "variant": variant,
-            "requested_model": model,
-            "requested_ladder": None,
-            "requested_rung": None,
-        }
-
-    # Ladder walk (explicit rungs or catalog ladder): skip excluded & closed rungs, fail on unknown family.
-    effective_rungs: list[dict[str, Any]] = []
-    if rungs is not None:
-        for idx, item in enumerate(rungs):
-            if isinstance(item, str):
-                effective_rungs.append({"rung": f"r{idx + 1}", "model": item, "agent": agent, "variant": variant})
-            elif isinstance(item, Mapping):
-                effective_rungs.append(dict(item))
-    elif ladder is not None:
-        if not isinstance(eff_catalog, Mapping) or not isinstance(eff_catalog.get("ladders"), Mapping):
-            raise oc_backend.SeatError(
-                f"❌ not_proved: ladder {ladder!r} unreadable (catalog has no ladders)",
-                oc_backend.EXIT_ERROR,
-                code="not_proved",
-            )
-        raw_rungs = eff_catalog["ladders"].get(ladder)
-        if not isinstance(raw_rungs, list) or not raw_rungs:
-            raise oc_backend.SeatError(
-                f"❌ not_proved: ladder {ladder!r} is missing or empty in catalog",
-                oc_backend.EXIT_ERROR,
-                code="not_proved",
-            )
-        for idx, item in enumerate(raw_rungs):
-            if isinstance(item, str):
-                effective_rungs.append({"rung": f"r{idx + 1}", "model": item, "agent": agent, "variant": variant})
-            elif isinstance(item, Mapping):
-                effective_rungs.append(dict(item))
-
-    if effective_rungs:
-        expanded_exclusions = _expand_exclusions(exclusions, eff_catalog)
-        for rung_entry in effective_rungs:
-            r_model = rung_entry.get("model")
-            if not isinstance(r_model, str) or not r_model.strip():
-                raise oc_backend.SeatError(
-                    f"❌ invalid_ladder_rung: rung {rung_entry!r} has no model",
-                    oc_backend.EXIT_ERROR,
-                    code="invalid_ladder_rung",
-                )
-            fam = _catalog_family(r_model, eff_catalog)
-            if fam in expanded_exclusions or fam in eff_closed:
-                continue
-            return {
-                "agent": rung_entry.get("agent") or agent,
-                "model": r_model,
-                "variant": rung_entry.get("variant") or variant,
-                "requested_model": r_model,
-                "requested_ladder": ladder,
-                "requested_rung": str(rung_entry.get("rung") or r_model),
-            }
-        raise oc_backend.SeatError(
-            f"❌ no_admitted_rung: every rung in ladder {ladder or role!r} is excluded or closed",
-            oc_backend.EXIT_ERROR,
-            code="no_admitted_rung",
-        )
-
-    # Agent-only selection (from agent_catalog or native quick alias).
-    if not agent:
-        raise oc_backend.SeatError("❌ give --agent or --model", oc_backend.EXIT_ERROR, code="missing_model")
-    native = oc_backend.native_quick_worker(agent)
-    if native is not None:
-        resolved_model = f"{native['backend']}/{native['model']}"
-        resolved_variant = variant or native.get("effort")
-    else:
-        fm = oc_backend.agent_front_matter(agent)
-        if not fm["model"]:
-            raise oc_backend.SeatError(
-                f"❌ agent {agent!r} has no model line; pass --model",
-                oc_backend.EXIT_ERROR,
-                code="missing_model",
-            )
-        parts = oc_backend.model_parts(fm["model"])
-        resolved_model = f"{parts['provider']}/{parts['model']}"
-        resolved_variant = variant or parts["variant"]
-    if exclusions:
-        admit = state_sessions.x11_admit_request(exclusions, requested_model=resolved_model, catalog=eff_catalog)
-        if not admit["proved"]:
-            raise oc_backend.SeatError(
-                f"❌ {admit['code']}: {admit['reason']}",
-                oc_backend.EXIT_ERROR,
-                code=admit["code"],
-            )
-    if eff_closed:
-        fam = _catalog_family(resolved_model, eff_catalog)
-        if fam in eff_closed:
-            raise oc_backend.SeatError(
-                f"❌ family_closed: agent {agent!r} model {resolved_model!r} belongs to closed family {fam!r}",
-                oc_backend.EXIT_ERROR,
-                code="family_closed",
-            )
-    return {
-        "agent": agent,
-        "model": resolved_model,
-        "variant": resolved_variant,
-        "requested_model": resolved_model,
-        "requested_ladder": None,
-        "requested_rung": None,
-    }
+def _check_neon_allowed(**kwargs: Any) -> bool:
+    """Evaluate background_seat_policy.neon_allowed, mapping BackgroundSeatError to SeatError."""
+    try:
+        return background_seat_policy.neon_allowed(**kwargs)
+    except background_seat_policy.BackgroundSeatError as exc:
+        raise oc_backend.SeatError(f"❌ {exc}", oc_backend.EXIT_ERROR, code=exc.code) from exc
 
 
 # @beacon[
@@ -1923,7 +1726,7 @@ def _read_manifest_block(handle: str) -> str:
 #   id=oc-seat@cmd_create,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Create a seat base (role=base) via single backend_for call and Core sessions.start + M1 manifest prompt; zero seat-base map file or sb- handles, prints the base's session id.,
+#   comment=Create a seat base (role=base) via oc_seat_posture.choose_seat + background_seat_policy.neon_allowed, single backend_for call, and Core sessions.start + M1 manifest prompt (recording requested_model/requested_ladder/requested_rung); zero seat-base map file or sb- handles, prints the base's session id.,
 # ]
 def cmd_create(
     a: argparse.Namespace,
@@ -1939,21 +1742,25 @@ def cmd_create(
     target_store, target_room, owned = _open_store_and_room(store=store, room=room)
     try:
         eff_catalog = load_provider_catalog() if catalog is None else catalog
-        choice = choose_seat(
-            role="base",
-            program=a.program,
-            agent=a.agent,
-            model=a.model,
-            variant=a.variant,
+        neon_allowed = _check_neon_allowed(
+            own=background_seat_policy.Classification(launcher="oc_seat.create"),
+        )
+        choice = oc_seat_posture.choose_seat(
+            "base",
+            a.program,
+            a.agent,
+            a.model,
+            a.variant,
+            neon_allowed,
             room=target_room,
             catalog=eff_catalog,
         )
-        engine = _route_once(choice["agent"], choice["model"])
+        engine = _route_once(choice.agent, choice.model)
         _validate_engine_launch_choice(
             engine,
-            agent=choice["agent"],
-            model=choice["model"],
-            variant=choice["variant"],
+            agent=choice.agent,
+            model=choice.model,
+            variant=choice.variant,
             allow_gpt62=bool(getattr(a, "allow_gpt62", False)),
         )
         manifest = manifest_text if manifest_text is not None else _read_manifest_block(a.manifest_ap)
@@ -1968,11 +1775,13 @@ def cmd_create(
             body=body,
             m1_key=f"create:{a.program}:{a.manifest_ap}:{uuid.uuid4().hex[:8]}",
             delivery="steer",
-            model=choice["model"],
-            requested_model=choice["requested_model"],
-            variant=choice["variant"],
+            model=choice.model,
+            requested_model=choice.model,
+            requested_ladder=choice.ladder,
+            requested_rung=choice.rung,
+            variant=choice.variant,
             title=f"base ({a.role}) · {a.program}",
-            agent=choice["agent"],
+            agent=choice.agent,
             no_auto_resume=True,
             close_on_done=0,
             no_wait=True,
@@ -2126,7 +1935,7 @@ def cmd_fork(
 #   id=oc-seat@cmd_dispatch,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Dispatch a fresh program worker or lead seat in two transactions (sessions.start then M1 + dispatcher I-10 ring), with single RB-3 backend_for call, Core X11 admission across all three engines, listed-job act-5 support, and Desk D-648 pt 2 delivery watch.,
+#   comment=Dispatch a fresh program worker or lead seat in two transactions (sessions.start then M1 + dispatcher I-10 ring) via oc_seat_posture.choose_seat + background_seat_policy.neon_allowed (recording requested_model/requested_ladder/requested_rung), single RB-3 backend_for call, Core X11 admission across all three engines, listed-job act-5 support, and Desk D-648 pt 2 delivery watch.,
 # ]
 def cmd_dispatch(
     a: argparse.Namespace,
@@ -2143,22 +1952,29 @@ def cmd_dispatch(
     try:
         eff_catalog = load_provider_catalog() if catalog is None else catalog
         role = "seat" if getattr(a, "lead", False) else "worker"
-        choice = choose_seat(
-            role=role,
-            program=a.program,
-            agent=a.agent,
-            model=getattr(a, "model", None),
-            variant=getattr(a, "variant", None),
+        neon_allowed = _check_neon_allowed(
+            own=background_seat_policy.Classification(
+                row=getattr(a, "row", None),
+                launcher="oc_seat.dispatch",
+            ),
+        )
+        choice = oc_seat_posture.choose_seat(
+            role,
+            a.program,
+            a.agent,
+            getattr(a, "model", None),
+            getattr(a, "variant", None),
+            neon_allowed,
             ladder=getattr(a, "ladder", None),
             room=target_room,
             catalog=eff_catalog,
         )
-        engine = _route_once(choice["agent"], choice["model"])
+        engine = _route_once(choice.agent, choice.model)
         _validate_engine_launch_choice(
             engine,
-            agent=choice["agent"],
-            model=choice["model"],
-            variant=choice["variant"],
+            agent=choice.agent,
+            model=choice.model,
+            variant=choice.variant,
             allow_gpt62=bool(getattr(a, "allow_gpt62", False)),
         )
         body = f"Dispatch ({role}) for program {a.program} · socket {a.socket}"
@@ -2173,13 +1989,13 @@ def cmd_dispatch(
             body=body,
             m1_key=m1_key,
             delivery="queue" if getattr(a, "queue", False) else "steer",
-            model=choice["model"],
-            requested_model=choice["requested_model"],
-            requested_ladder=choice["requested_ladder"],
-            requested_rung=choice["requested_rung"],
-            variant=choice["variant"],
+            model=choice.model,
+            requested_model=choice.model,
+            requested_ladder=choice.ladder,
+            requested_rung=choice.rung,
+            variant=choice.variant,
             title=getattr(a, "title", None),
-            agent=choice["agent"],
+            agent=choice.agent,
             row=getattr(a, "row", None),
             target=getattr(a, "target", None),
             no_auto_resume=bool(getattr(a, "no_auto_resume", False)),
@@ -2200,7 +2016,7 @@ def cmd_dispatch(
 #   id=oc-seat@cmd_quick,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Start a quick worker/helper, standing role, OpenCode --fork-from/--before fork, or Manager --fork-self under single backend_for routing, first-class seat choice, Core X11 admission, LOCKED R9/R22 self-fork, and Desk D-648 pt 2 delivery watch.,
+#   comment=Start a quick worker/helper, standing role, OpenCode --fork-from/--before fork, or Manager --fork-self via the one chooser oc_seat_posture.choose_seat + background_seat_policy.neon_allowed (one-hop parent seat/row inheritance, D-2 rung pin, R4 freestanding exclusions), single backend_for routing, Core X11 admission, LOCKED R9/R22 self-fork, and Desk D-648 pt 2 delivery watch.,
 # ]
 def cmd_quick(
     a: argparse.Namespace,
@@ -2245,11 +2061,17 @@ def cmd_quick(
         parent_seat = getattr(a, "parent_seat", None)
         is_helper = bool(getattr(a, "helper", False)) or bool(parent_seat)
         standing_role = getattr(a, "standing_role", None)
+        norm_standing = _normalize_standing_role_cli(standing_role)
+        chooser_role = (
+            norm_standing[len("role:") :]
+            if norm_standing is not None
+            else ("helper" if is_helper else "worker")
+        )
         role = standing_role if standing_role else ("helper" if is_helper else "worker")
 
         program = getattr(a, "program", None)
-        if program is None and parent_seat:
-            parent_row = _require_room_session(target_room, parent_seat, live=False)
+        parent_row = _require_room_session(target_room, parent_seat, live=False) if parent_seat else None
+        if program is None and parent_row is not None:
             program = parent_row.get("program")
 
         freestanding_exclusions = ["rule:no_chinese"] if (program is None and getattr(a, "no_chinese", False)) else None
@@ -2304,22 +2126,33 @@ def cmd_quick(
             print(f"{res['session']} M-{res['message_id']}")
             return 0
 
-        choice = choose_seat(
-            role=role,
-            program=program,
-            agent=getattr(a, "agent", None),
-            model=getattr(a, "model", None),
-            variant=getattr(a, "variant", None),
+        neon_allowed = _check_neon_allowed(
+            own=background_seat_policy.Classification(
+                standing_role=norm_standing,
+                row=getattr(a, "row", None),
+                launcher="oc_seat.quick",
+            ),
+            parent_seat=parent_row.get("seat") if parent_row else None,
+            parent_row=parent_row.get("row") if parent_row else None,
+        )
+        choice = oc_seat_posture.choose_seat(
+            chooser_role,
+            program,
+            getattr(a, "agent", None),
+            getattr(a, "model", None),
+            getattr(a, "variant", None),
+            neon_allowed,
             ladder=getattr(a, "ladder", None),
+            exclusions=freestanding_exclusions,
             room=target_room,
             catalog=eff_catalog,
         )
-        engine = _route_once(choice["agent"], choice["model"])
+        engine = _route_once(choice.agent, choice.model)
         _validate_engine_launch_choice(
             engine,
-            agent=choice["agent"],
-            model=choice["model"],
-            variant=choice["variant"],
+            agent=choice.agent,
+            model=choice.model,
+            variant=choice.variant,
             allow_gpt62=bool(getattr(a, "allow_gpt62", False)),
         )
         maps_note = ""
@@ -2340,13 +2173,13 @@ def cmd_quick(
             m1_key=m1_key,
             delivery="queue" if getattr(a, "queue", False) else "steer",
             parent=parent_seat,
-            model=choice["model"],
-            requested_model=choice["requested_model"],
-            requested_ladder=choice["requested_ladder"],
-            requested_rung=choice["requested_rung"],
-            variant=choice["variant"],
+            model=choice.model,
+            requested_model=choice.model,
+            requested_ladder=choice.ladder,
+            requested_rung=choice.rung,
+            variant=choice.variant,
             title=getattr(a, "title", None),
-            agent=choice["agent"],
+            agent=choice.agent,
             row=getattr(a, "row", None),
             target=getattr(a, "target", None),
             standing_role=standing_role,
@@ -2444,8 +2277,19 @@ def cmd_resume(
                         code=admit["code"],
                     )
         else:
-            # Programless start/resume: judged on engine + catalog entry only (no exclusions read).
-            _catalog_family(eff_model, eff_catalog)
+            # Programless start/resume: judged on engine + exact catalog entry only (no exclusions read).
+            models_tbl = eff_catalog.get("models") if isinstance(eff_catalog, Mapping) else None
+            entry = (
+                models_tbl.get(eff_model)
+                if isinstance(models_tbl, Mapping)
+                else allocator_providers.model_entry(eff_model)
+            )
+            if not isinstance(entry, Mapping) or not isinstance(entry.get("family"), str) or not entry["family"].strip():
+                raise oc_backend.SeatError(
+                    f"❌ not_proved: model {eff_model!r} is absent from provider catalog or lacks family",
+                    oc_backend.EXIT_ERROR,
+                    code="not_proved",
+                )
 
         conn = host if host is not None else oc_backend.connect(require_seats=(engine == "claude"), wait=True)
         reply = conn.call(

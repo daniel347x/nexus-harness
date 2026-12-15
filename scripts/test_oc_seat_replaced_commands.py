@@ -9,9 +9,12 @@ from pathlib import Path
 
 import pytest
 
+import allocator_providers
 import oc_backend
 import oc_client
 import oc_seat
+import oc_seat_posture
+from engine.alloc.store import Allocator
 from engine.room import Room
 from engine.state import programs as state_programs, schema as state_schema
 from engine.store import Store
@@ -27,19 +30,13 @@ CATALOG = {
         "openai/gpt-6-luna": {"family": "openai"},
         "antigravity/gemini-4-neon": {"family": "google"},
     },
-    "ladders": {
-        "helpers": [
-            {"rung": "r1-ds", "model": "deepseek/deepseek-v4.1", "agent": "quick-ds41go-flash"},
-            {"rung": "r2-glm", "model": "zai/glm-5.3", "agent": "quick-glm53sub-flash-high"},
-            {"rung": "r3-haiku", "model": "anthropic/claude-haiku-5-5", "agent": "quick-haiku55-high", "variant": "high"},
-        ],
-    },
 }
 
 
 def _make_store_and_room(tmp_path: Path) -> tuple[Store, Room]:
     store = Store.open(tmp_path / "engine.sqlite3")
     state_schema.ensure(store)
+    Allocator(store)
     return store, Room.over(store)
 
 
@@ -442,64 +439,160 @@ def test_self_fork_no_transcript_search(tmp_path):
         store.close()
 
 
-def test_seat_choice_passes_over_excluded_rungs(tmp_path):
+def test_c5_second_chooser_deleted_and_dispatch_pins_ladder_rung(tmp_path, capsys):
+    """C5 + D-2: oc_seat deletes its duplicate chooser and cmd_dispatch pins requested_model/ladder/rung from oc_seat_posture.choose_seat."""
+    for deleted in ("choose_seat", "_catalog_family", "_closed_families_for_program", "_expand_exclusions"):
+        assert not hasattr(oc_seat, deleted), f"deleted symbol {deleted} still on oc_seat"
+
     store, room = _make_store_and_room(tmp_path)
     try:
         _seed_program(store, "[ap:PRG204]", excluded=["rule:no_chinese"])
-        choice = oc_seat.choose_seat(
-            role="helper",
+        _seed_session(
+            store,
+            sid="cc-cond-204",
+            engine="claude",
+            role="conductor",
             program="[ap:PRG204]",
-            ladder="helpers",
-            room=room,
-            catalog=CATALOG,
+            model="anthropic/claude-opus-5-5",
+            seat="program:[ap:PRG204]",
+            holds_seat=1,
         )
-        # r1-ds (deepseek) and r2-glm (zai) are excluded by rule:no_chinese -> lands on r3-haiku (anthropic)
-        assert choice["model"] == "anthropic/claude-haiku-5-5"
-        assert choice["requested_ladder"] == "helpers"
-        assert choice["requested_rung"] == "r3-haiku"
-
-        # Also skips closed_families cleanly
-        choice_open = oc_seat.choose_seat(
-            role="helper",
-            program=None,
-            ladder="helpers",
-            closed_families=["deepseek"],
-            room=room,
-            catalog=CATALOG,
+        alloc = Allocator(store)
+        alloc.create_ladder(
+            row={
+                "ladder_id": "global-workers-c5",
+                "scope_kind": "global",
+                "scope_key": "*",
+                "ladder_name": "workers",
+                "roles": ["worker"],
+                "enabled": 1,
+                "pinned": 0,
+            },
+            rungs=[
+                {"tier": "preferred", "ordinal": 0, "agent": "quick-ds41go-flash"},
+                {"tier": "acceptable", "ordinal": 0, "agent": "quick-haiku55-high", "effort": "high"},
+            ],
+            caller="ses_birth_mgr",
+            env={},
         )
-        assert choice_open["model"] == "zai/glm-5.3"
-        assert choice_open["requested_rung"] == "r2-glm"
+        host = _FakeHost("cc-disp-204", store=store)
+        real_catalog = allocator_providers.load_provider_data()
+        args = argparse.Namespace(
+            program="[ap:PRG204]",
+            socket="[ap:SOCK204]",
+            agent=None,
+            model=None,
+            variant=None,
+            ladder="workers",
+            lead=False,
+            title="dispatch test",
+            row="IMPL.primary",
+            target=None,
+            no_auto_resume=False,
+            queue=False,
+            no_wait=True,
+            key="disp:204",
+            allow_gpt62=False,
+        )
+        rc = oc_seat.cmd_dispatch(
+            args,
+            store=store,
+            room=room,
+            host=host,
+            catalog=real_catalog,
+            env={"CC_CONTEXT_EXECUTION_ID": "cc-cond-204", "CC_CONTEXT_GENERATION": "1", "CC_CONTEXT_BINDING": "test-secret"},
+        )
+        assert rc == 0
+        assert len(host.calls) == 1
+        method, params = host.calls[0]
+        assert method == "start_session"
+        assert params["model"] == "anthropic/claude-haiku-5-5"
+        assert params["requested_model"] == "anthropic/claude-haiku-5-5"
+        assert params["requested_ladder"] == "global-workers-c5"
+        assert params["requested_rung"] == "acceptable:0"
     finally:
         store.close()
 
 
-def test_explicit_model_excluded_refused_not_swapped(tmp_path):
+def test_c5_quick_inherits_background_parent_blocks_neon_and_honors_freestanding_no_chinese(tmp_path):
+    """C5 + R7 + R4: cmd_quick passes one-hop parent seat/row into neon_allowed even with explicit program, and passes freestanding --no-chinese."""
     store, room = _make_store_and_room(tmp_path)
     try:
-        _seed_program(store, "[ap:PRG205]", excluded=["rule:no_chinese"])
-        # Explicit excluded --model refuses loudly instead of silently swapping to another rung.
-        with pytest.raises(oc_backend.SeatError) as exc_info:
-            oc_seat.choose_seat(
-                role="helper",
-                program="[ap:PRG205]",
-                model="deepseek/deepseek-v4.1",
-                ladder="helpers",
-                room=room,
-                catalog=CATALOG,
-            )
-        assert exc_info.value.code == "not_proved"
+        _seed_program(store, "[ap:PRG205]", excluded=[])
+        _seed_session(
+            store,
+            sid="cc-bg-parent-205",
+            engine="claude",
+            role="allocator",
+            program=None,
+            model="anthropic/claude-opus-5-5",
+            seat="role:allocator",
+            holds_seat=1,
+        )
+        real_catalog = allocator_providers.load_provider_data()
+        host = _FakeHost("agy-never-205", store=store)
 
-        # Explicit closed-family --model also refuses loudly instead of swapping.
-        with pytest.raises(oc_backend.SeatError) as closed_exc:
-            oc_seat.choose_seat(
-                role="helper",
-                program=None,
-                model="anthropic/claude-haiku-5-5",
-                closed_families=["anthropic"],
-                room=room,
-                catalog=CATALOG,
-            )
-        assert closed_exc.value.code == "family_closed"
+        # Explicit Neon model under a background parent (role:allocator) refuses even when program is explicitly supplied.
+        bg_args = argparse.Namespace(
+            fork_self=False,
+            socket="[ap:SOCK205]",
+            program="[ap:PRG205]",
+            parent_seat="cc-bg-parent-205",
+            helper=True,
+            standing_role=None,
+            agent="quick-neon-xhigh",
+            model="antigravity/gemini-4-neon",
+            variant="xhigh",
+            ladder=None,
+            no_chinese=False,
+            fork_from=None,
+            before=None,
+            map=None,
+            no_map=True,
+            title="neon child of allocator",
+            row="HELPER.quick",
+            target=None,
+            no_auto_resume=False,
+            queue=False,
+            no_wait=True,
+            key="q:bg:205",
+            allow_gpt62=False,
+        )
+        with pytest.raises(oc_backend.SeatError) as exc_neon:
+            oc_seat.cmd_quick(bg_args, store=store, room=room, host=host, catalog=real_catalog)
+        assert exc_neon.value.code == "neon_forbidden_for_background"
+        assert host.calls == []
+
+        # Freestanding --no-chinese with explicit Chinese model refuses not_proved (never swapped).
+        free_args = argparse.Namespace(
+            fork_self=False,
+            socket="[ap:SOCK205B]",
+            program=None,
+            parent_seat=None,
+            helper=False,
+            standing_role=None,
+            agent=None,
+            model="opencode-go/deepseek-v4.1-flash",
+            variant=None,
+            ladder=None,
+            no_chinese=True,
+            fork_from=None,
+            before=None,
+            map=None,
+            no_map=True,
+            title="freestanding no-chinese",
+            row="IMPL.primary",
+            target=None,
+            no_auto_resume=False,
+            queue=False,
+            no_wait=True,
+            key="q:free:205",
+            allow_gpt62=False,
+        )
+        with pytest.raises(oc_backend.SeatError) as exc_free:
+            oc_seat.cmd_quick(free_args, store=store, room=room, host=host, catalog=real_catalog)
+        assert exc_free.value.code == "not_proved"
+        assert host.calls == []
     finally:
         store.close()
 
