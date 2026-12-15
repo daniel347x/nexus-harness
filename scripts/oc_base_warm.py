@@ -1,408 +1,644 @@
-"""Owned native Claude fork bases: a 50-minute cache read, never blanket session warming.
+"""Owned native Claude fork-base cache warming on the one store (`warm_bases` + Room + Mail.send).
 
-The one-time OpenCode park remains oc_pack.warm; OpenCode's recurring warmer stays off.
-This sender uses the existing native owner, idle-only Send, quota admission and exact receipts.
-It never starts/resumes a native process, changes a program record or decides a program's work.
-U2's return loop retains armed waits here beside the fork-use lifecycle: an explicit claim keeps
-one base eligible while it exists (retain_wait/release_wait); tick_one stays the only sender.
+Rebuilt for Destination 2 Unit 3 checkpoint 3f (U3-P12, Design §5.8 locked rev 18 steps 1-2):
+- Retention records live strictly in `engine.sqlite3` (`warm_bases` under `Store.write("warm")`),
+  written by I-3 attested callers in `arm`, `release`, and `register_start`.
+- Every read (`tick_one`, `tick`, `status`, `program_stop`) goes strictly through `Room`.
+- `tick_one` sends one keyed notice through `Mail.send` (`sender='job:oc-base-warm'`,
+  `delivery='queue'`, `wake='now'`, `act='warm_prompt'`, zero supersedes) with no host calls,
+  no private files or locks, and no idle/parent-login/quota gates.
+- `install` writes a system unit under `/etc/systemd/system` with explicit `User=`,
+  `Environment=HOME=...`, and `Environment=PATH=...` (derived from OS passwd + `native_surface`)
+  and carries systemd's default oneshot start behavior (no start deadline).
 """
 from __future__ import annotations
 
 import argparse
-from contextlib import contextmanager
-import fcntl
+from collections.abc import Mapping, Sequence
 import json
 import math
 import os
 from pathlib import Path
+import pwd
 import subprocess
+import sys
 import time
-import uuid
+from typing import Any
 
-import oc_backend
-import oc_claude
-from oc_common import cap_line
-from published_source import stable_entry
+_SCRIPTS = Path(__file__).resolve().parent
+if str(_SCRIPTS) not in sys.path:
+    sys.path.insert(0, str(_SCRIPTS))
+
+import native_surface  # noqa: E402
+from published_source import stable_entry  # noqa: E402
+from engine import identity  # noqa: E402
+from engine.msg.store import Mail  # noqa: E402
+from engine.room import Room  # noqa: E402
+from engine.state import StateRefused  # noqa: E402
+from engine.state import sessions as state_sessions  # noqa: E402
+from engine.store import Store, StoreError  # noqa: E402
+from engine.warm.schema import ensure as ensure_warm  # noqa: E402
 
 INTERVAL = 50 * 60
 MAX_AGE = 8 * 60 * 60
-PROMPT = (
-    "This is a cache maintenance request for this fork base, not a worker return or a new job. "
-    "Do not continue any previous task, read or write any record, use tools, start work or change a wait. "
-    "Reply with exactly: OK"
-)
 UNIT = "oc-base-warm"
-NOT_APPLICABLE = "not applicable: native Claude sender"
+SENDER = "job:oc-base-warm"
+PROMPT = (
+    "Cache maintenance from job:oc-base-warm: if this is your only input, "
+    "reply OK and end your turn; otherwise ignore this line."
+)
+SYSTEMD_UNIT_DIR = Path("/etc/systemd/system")
 
 
-def state_root():
-    return Path(os.environ.get("OC_BASE_WARM_DIR", str(
-        Path.home() / ".local/state/opencode-companion/base-warm")))
+def _require_session_id(session_id: Any) -> str:
+    if not isinstance(session_id, str) or not session_id.strip() or any(ch.isspace() for ch in session_id):
+        raise ValueError(f"session id must be a non-empty string without whitespace, got {session_id!r}")
+    return session_id
 
 
-def _key(eid):
-    raw = eid.removeprefix("cc-")
-    if str(uuid.UUID(raw)) != raw:
-        raise ValueError("A full native Claude session id is required.")
-    return raw
+def _require_max_age(max_age: Any) -> float:
+    if isinstance(max_age, bool) or not isinstance(max_age, (int, float)):
+        raise ValueError(f"max_age must be a finite positive number of seconds, got {max_age!r}")
+    value = float(max_age)
+    if not math.isfinite(value) or value <= 0:
+        raise ValueError(f"max_age must be a finite positive number of seconds, got {max_age!r}")
+    return value
 
 
-def _read(path):
-    try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-    except FileNotFoundError:
-        return {}
-    if not isinstance(data, dict):
-        raise ValueError(f"Expected an object in {path}.")
-    return data
+def _require_now(now: Any) -> float:
+    if now is None:
+        return time.time()
+    if isinstance(now, bool) or not isinstance(now, (int, float)):
+        raise ValueError(f"now must be a finite number, got {now!r}")
+    value = float(now)
+    if not math.isfinite(value):
+        raise ValueError(f"now must be a finite number, got {now!r}")
+    return value
 
 
-def _write(path, data):
-    path.parent.mkdir(parents=True, exist_ok=True)
-    temporary = path.with_name(path.name + "." + str(uuid.uuid4()) + ".tmp")
-    try:
-        with temporary.open("x", encoding="utf-8") as target:
-            os.chmod(temporary, 0o600)
-            json.dump(data, target, ensure_ascii=False, indent=2)
-            target.write("\n")
-            target.flush()
-            os.fsync(target.fileno())
-        os.replace(temporary, path)
-    finally:
-        temporary.unlink(missing_ok=True)
+def _room_ok(answer: dict[str, Any], *, context: str) -> dict[str, Any]:
+    if not answer.get("ok"):
+        err = answer.get("error") or {}
+        code = err.get("code") or answer.get("code") or "unknown_coverage"
+        msg = err.get("message") or answer.get("message") or f"{context} failed"
+        raise StateRefused(code, f"{context}: {msg}")
+    return answer
 
 
-@contextmanager
-def _locked(root, key, *, blocking=True):
-    root.mkdir(parents=True, exist_ok=True)
-    with (root / (key + ".lock")).open("a") as lock:
-        try:
-            fcntl.flock(lock, fcntl.LOCK_EX | (0 if blocking else fcntl.LOCK_NB))
-        except BlockingIOError:
-            yield False
-            return
-        try:
-            yield True
-        finally:
-            fcntl.flock(lock, fcntl.LOCK_UN)
+def _require_claude_session(room: Room, session_id: str, *, tx: Any, require_open: bool) -> dict[str, Any]:
+    sid = _require_session_id(session_id)
+    ans = room.session(sid, tx=tx, live=False)
+    if not ans.get("ok"):
+        err = ans.get("error") or {}
+        raise StateRefused(err.get("code") or "unknown_coverage", err.get("message") or f"session {sid!r} unavailable")
+    row = ans["data"]
+    if row.get("engine") != "claude":
+        raise StateRefused(
+            "wrong_engine",
+            f"base_warm accepts only Claude sessions; {sid} has engine {row.get('engine')!r}",
+        )
+    if require_open and row.get("close_requested_at") is not None:
+        raise StateRefused("close_requested", f"session {sid} has close_requested_at recorded")
+    return row
 
 
-def _call_time(record):
-    value = (record.get("last_completed_model_call") or {}).get("measured_at")
-    return float(value) if type(value) in (int, float) and math.isfinite(value) else 0.0
+def _read_warm_row(room: Room, session_id: str, *, tx: Any = None) -> dict[str, Any] | None:
+    ans = _room_ok(room.warm_bases(session=session_id, tx=tx), context=f"Room.warm_bases({session_id})")
+    items = ans["items"]
+    return items[0] if items else None
 
 
 # @beacon[
 #   id=oc-base-warm@arm,
-#   slice_labels=opc-claude-seats,
+#   slice_labels=opc-host-store,opc-claude-seats,
 #   kind=ast,
-#   comment=Retain one explicitly intended native fork base with its owner, host, program and maximum age. Real fork use renews the eight-hour horizon; timer pings never do. An explicit release stays off until an explicit arm, with no program-record write or process start.,
+#   comment=Explicitly arm one open Claude session in warm_bases under Store.write('warm') with I-3 check_caller: sets max_age, until=now+max_age, and set_by, clearing released_at and released_by.,
 # ]
-def arm(eid, *, host, program=None, owner=None, fork=None, root=None, now=None,
-        max_age=MAX_AGE, automatic=False):
-    """Register a future fork source, not every finished worker. No model call or timer installation."""
-    root = state_root() if root is None else Path(root)
-    now = time.time() if now is None else now
-    if type(max_age) not in (int, float) or not math.isfinite(max_age) or max_age <= 0:
-        raise ValueError("Maximum age must be a positive number of seconds.")
-    key = _key(eid)
-    with _locked(root, key):
-        path = root / (key + ".json")
-        old = _read(path)
-        if automatic and old.get("released_by_owner") is True:
-            return old
-        if automatic and old.get("max_age"):
-            max_age = old["max_age"]
-        row = {**old, "base": "cc-" + key, "socket": str(host.socket_path),
-               "program": program or old.get("program"), "owner": owner or old.get("owner"),
-               "active": True, "released_by_owner": False, "reason": "retained for future forks", "used_at": now,
-               "expires_at": now + max_age, "max_age": max_age, "interval": INTERVAL}
-        if fork:
-            row["last_fork"] = fork
-        # Registration is not proof of a cache hit. First actual call evidence replaces this initial clock.
-        row.setdefault("registered_at", now)
-        _write(path, row)
-        return row
-
-
-# @beacon[
-#   id=oc-base-warm@register_start,
-#   slice_labels=opc-claude-seats,
-#   kind=ast,
-#   comment=The existing native start owner's optional enrollment hook after an acknowledged start: a new pre-pass or the source of a seat or Conductor fork, never every worker or a Manager. Only the explicitly installed host is enrolled; failures warn without failing the real job.,
-# ]
-def register_start(host, eid, *, fork_from=None, labels=None, program=None, owner=None, out=print):
-    """Connect oc_claude.start to the one owned-base timer, only after explicit installation."""
-    labels = labels or {}
-    if not labels.get("pre_pass") and (not fork_from or labels.get("fork_source") == "manager"):
-        return
+def arm(
+    session_id: str,
+    *,
+    max_age: float = MAX_AGE,
+    store: Store | None = None,
+    env: Mapping[str, Any] | None = None,
+    now: float | None = None,
+) -> dict[str, Any]:
+    """Arm one open Claude session in `warm_bases`, clearing any earlier release."""
+    sid = _require_session_id(session_id)
+    age = _require_max_age(max_age)
+    ts = _require_now(now)
+    owned = store is None
+    active_store = Store.open() if owned else store
     try:
-        config = _read(state_root() / "config.json")
-        if not config.get("enabled") or config.get("socket") != str(host.socket_path):
-            return
-        row = arm(fork_from or eid, host=host, program=program, owner=owner,
-                  fork=eid if fork_from else None, automatic=True)
-        if row.get("active"):
-            out(f"♨️ fork base retained: {row['base']} · every 50 min · "
-                "release with oc.sh base_warm release " + row["base"])
-    except Exception as error:
-        out(f"⚠️ fork base warmth was not armed: {error}")
+        ensure_warm(active_store)
+        room = Room.over(active_store)
+        with active_store.write("warm") as tx:
+            caller = state_sessions.check_caller(tx, None, env)
+            _require_claude_session(room, sid, tx=tx, require_open=True)
+            until = ts + age
+            tx.execute(
+                """INSERT INTO warm_bases (session, max_age, until, set_by, released_at, released_by)
+                   VALUES (?, ?, ?, ?, NULL, NULL)
+                   ON CONFLICT(session) DO UPDATE SET
+                       max_age = excluded.max_age,
+                       until = excluded.until,
+                       set_by = excluded.set_by,
+                       released_at = NULL,
+                       released_by = NULL""",
+                (sid, age, until, caller["id"]),
+            )
+            row = _read_warm_row(room, sid, tx=tx)
+            assert row is not None
+            return row
+    finally:
+        if owned:
+            active_store.close()
 
 
 # @beacon[
 #   id=oc-base-warm@release,
-#   slice_labels=opc-claude-seats,
+#   slice_labels=opc-host-store,opc-claude-seats,
 #   kind=ast,
-#   comment=The owner's durable off for one retained base: preserve receipts, send nothing and keep automatic enrollment from undoing the release. An explicit arm is the only re-entry.,
+#   comment=Durably release one Claude session in warm_bases under Store.write('warm') with I-3 check_caller: records released_at and released_by, surviving register_start until an explicit arm.,
 # ]
-def release(eid, *, root=None, now=None):
-    """Owner release is local and durable, not deletion or a message to the base."""
-    root = state_root() if root is None else Path(root)
-    key = _key(eid)
-    with _locked(root, key):
-        path = root / (key + ".json")
-        row = {**_read(path), "base": "cc-" + key, "active": False, "released_by_owner": True,
-               "reason": "released by owner", "stopped_at": time.time() if now is None else now}
-        _write(path, row)
-        return row
+def release(
+    session_id: str,
+    *,
+    store: Store | None = None,
+    env: Mapping[str, Any] | None = None,
+    now: float | None = None,
+) -> dict[str, Any]:
+    """Durably mark one Claude session released in `warm_bases` until an explicit `arm`."""
+    sid = _require_session_id(session_id)
+    ts = _require_now(now)
+    owned = store is None
+    active_store = Store.open() if owned else store
+    try:
+        ensure_warm(active_store)
+        room = Room.over(active_store)
+        with active_store.write("warm") as tx:
+            caller = state_sessions.check_caller(tx, None, env)
+            _require_claude_session(room, sid, tx=tx, require_open=False)
+            tx.execute(
+                """INSERT INTO warm_bases (session, max_age, until, set_by, released_at, released_by)
+                   VALUES (?, NULL, NULL, NULL, ?, ?)
+                   ON CONFLICT(session) DO UPDATE SET
+                       released_at = excluded.released_at,
+                       released_by = excluded.released_by""",
+                (sid, ts, caller["id"]),
+            )
+            row = _read_warm_row(room, sid, tx=tx)
+            assert row is not None
+            return row
+    finally:
+        if owned:
+            active_store.close()
 
 
 # @beacon[
-#   id=oc-base-warm@retain_wait,
-#   slice_labels=opc-claude-seats,
+#   id=oc-base-warm@register_start,
+#   slice_labels=opc-host-store,opc-claude-seats,
 #   kind=ast,
-#   comment=U2's explicit armed-wait claim for one native base, keyed by the engine watch identity with program, owner address and armed time in the same per-base file and lock. Idempotent; it renews no fork-use horizon and never undoes an owner release (an explicit arm is the only re-entry). OpenCode owners are reported not applicable, never enrolled.,
+#   comment=Post-start warm_bases writer for pre-pass starts (new session) and non-Manager forks (source session): checks I-3 caller identity (no_identity prints a notice and writes nothing; other refusals propagate), validates open Claude target via Room, and applies a CAS upsert WHERE released_at IS NULL preserving prior max_age.,
 # ]
-def retain_wait(eid, *, wait_id, host, program, owner, root=None, now=None):
-    """Record one explicit watch claim; no model call, no scan, no timer change."""
-    if str(eid).startswith("ses"):
-        return {"base": eid, "wait_id": wait_id, "maintenance": NOT_APPLICABLE}
-    if not isinstance(wait_id, str) or not wait_id:
-        raise ValueError("A non-empty engine watch identity is required.")
-    root = state_root() if root is None else Path(root)
-    now = time.time() if now is None else now
-    key = _key(eid)
-    with _locked(root, key):
-        path = root / (key + ".json")
-        old = _read(path)
-        waits = dict(old.get("waits") or {})
-        if wait_id not in waits:
-            waits[wait_id] = {"program": program, "owner": owner, "armed_at": now}
-        row = {**old, "base": "cc-" + key, "socket": str(host.socket_path),
-               "program": program or old.get("program"), "owner": owner or old.get("owner"),
-               "waits": waits, "interval": INTERVAL}
-        if old.get("released_by_owner") is not True:
-            # A live claim keeps this exact base eligible even past an exhausted fork-use
-            # horizon; the owner-release, program-terminal and ended-base stops still apply.
-            row["active"] = True
-            row["reason"] = "retained for an armed wait"
-            # A wait-only record has no invented eight-hour expiry; real call evidence
-            # replaces this initial clock, exactly as for fork retention.
-            row.setdefault("registered_at", now)
-        _write(path, row)
-        return row
-
-
-# @beacon[
-#   id=oc-base-warm@release_wait,
-#   slice_labels=opc-claude-seats,
-#   kind=ast,
-#   comment=Remove one explicit wait claim idempotently under the same per-base lock. Releasing the last claim stops a wait-only record with no fork-use horizon, never an independently fork-retained base; receipts, horizons and the sticky owner release are untouched. OpenCode owners are reported not applicable.,
-# ]
-def release_wait(eid, *, wait_id, root=None, now=None):
-    """Drop one watch claim; no send, no fork-use change, no deletion."""
-    if str(eid).startswith("ses"):
-        return {"base": eid, "wait_id": wait_id, "maintenance": NOT_APPLICABLE}
-    if not isinstance(wait_id, str) or not wait_id:
-        raise ValueError("A non-empty engine watch identity is required.")
-    root = state_root() if root is None else Path(root)
-    now = time.time() if now is None else now
-    key = _key(eid)
-    with _locked(root, key):
-        path = root / (key + ".json")
-        row = _read(path)
-        waits = row.get("waits") or {}
-        if wait_id not in waits:
-            return {**row, "base": "cc-" + key}  # Idempotent: no claim, no write.
-        row["waits"] = {name: claim for name, claim in waits.items() if name != wait_id}
-        if row.get("active"):
-            if row["waits"]:
-                row["reason"] = "wait claim released"
-            elif "expires_at" in row:
-                # The fork-use lifecycle keeps this base; only the claim is gone.
-                row["reason"] = "last wait claim released"
-            else:
-                row.update(active=False, stopped_at=now, reason="last wait claim released")
-        _write(path, row)
-        return row
-
-
-def program_stop(program):
-    """Read the existing card and seal owners; never rewrite or migrate their records."""
-    if not program:
+def register_start(
+    host: Any,
+    eid: str,
+    *,
+    fork_from: str | None = None,
+    labels: Mapping[str, Any] | None = None,
+    program: str | None = None,
+    owner: str | None = None,
+    out=print,
+    store: Store | None = None,
+    env: Mapping[str, Any] | None = None,
+    now: float | None = None,
+) -> dict[str, Any] | None:
+    """Record a warm horizon in `warm_bases` after a pre-pass or non-Manager fork start."""
+    del host, program, owner  # Accepted for caller signature compatibility; never polled or copied.
+    if labels is not None and not isinstance(labels, Mapping):
+        raise ValueError(f"labels must be a mapping or None, got {type(labels).__name__}")
+    labels_map = labels or {}
+    is_pre_pass = bool(labels_map.get("pre_pass"))
+    is_non_mgr_fork = bool(fork_from) and labels_map.get("fork_source") != "manager"
+    if not is_pre_pass and not is_non_mgr_fork:
         return None
-    from program_cards import ProgramCards, core_of
-    from oc_seal_ledger import read
-    if core_of(program) in read():
-        return "program is sealed"
-    card = ProgramCards().load(program) or {}
-    resumed = card.get("resumed_at") or 0
-    result = card.get("result") or {}
-    if result.get("state") in ("done", "halted") and (result.get("at") or 0) >= resumed:
-        return "program is " + result["state"]
-    seen = card.get("state_seen") or {}
-    if seen.get("value") in ("done", "halted") and (seen.get("at") or 0) >= resumed:
-        return "program is " + seen["value"]
-    return None
+
+    target = _require_session_id(fork_from if is_non_mgr_fork else eid)
+    ts = _require_now(now)
+    check_env = os.environ if env is None else env
+
+    try:
+        identity.session_identity(check_env)
+    except identity.IdentityRefused as err:
+        if err.code == "no_identity":
+            out(f"warm base not recorded for {target}: caller has no session identity (no_identity)")
+            return None
+        raise StateRefused(err.code, err.message) from None
+
+    owned = store is None
+    active_store = Store.open() if owned else store
+    try:
+        ensure_warm(active_store)
+        room = Room.over(active_store)
+        with active_store.write("warm") as tx:
+            caller = state_sessions.check_caller(tx, None, check_env)
+            _require_claude_session(room, target, tx=tx, require_open=True)
+            default_age = float(MAX_AGE)
+            tx.execute(
+                """INSERT INTO warm_bases (session, max_age, until, set_by, released_at, released_by)
+                   VALUES (?, ?, ?, ?, NULL, NULL)
+                   ON CONFLICT(session) DO UPDATE SET
+                       until = ? + COALESCE(warm_bases.max_age, ?),
+                       max_age = COALESCE(warm_bases.max_age, ?),
+                       set_by = excluded.set_by
+                   WHERE warm_bases.released_at IS NULL""",
+                (target, default_age, ts + default_age, caller["id"], ts, default_age, default_age),
+            )
+            row = _read_warm_row(room, target, tx=tx)
+            assert row is not None
+        if row.get("released_at") is None:
+            out(
+                f"♨️ fork base retained: {target} · every 50 min · "
+                f"release with oc.sh base_warm release {target}"
+            )
+        return row
+    finally:
+        if owned:
+            active_store.close()
+
+
+def program_stop(program: str | None, *, room: Room) -> tuple[bool, str | None]:
+    """Read `Room.program`'s `lifecycle` only: `sealed` stops warming; not recorded keeps it and says so."""
+    if not program:
+        return False, None
+    ans = room.program(program, live=False)
+    if ans.get("ok"):
+        lifecycle = ans["data"].get("lifecycle")
+        if lifecycle == "sealed":
+            return True, "program is sealed"
+        if lifecycle is None:
+            return False, "program lifecycle not recorded; kept"
+        return False, None
+    err = ans.get("error") or {}
+    code = err.get("code") or ans.get("code")
+    if code == "not_found":
+        return False, "program not recorded; kept"
+    raise StateRefused(code or "unknown_coverage", err.get("message") or f"Room.program({program!r}) failed")
+
+
+def _evaluate_session(room: Room, session_id: str, *, now: float) -> dict[str, Any]:
+    """Evaluate retention and due state for `session_id` strictly via Room (Design §5.8 rev 18 steps 1-2)."""
+    sid = _require_session_id(session_id)
+    wb = _read_warm_row(room, sid)
+    s_ans = room.session(sid, live=False)
+    if not s_ans.get("ok"):
+        err = s_ans.get("error") or {}
+        code = err.get("code") or s_ans.get("code")
+        if code == "not_found":
+            return {
+                "session": sid,
+                "program": None,
+                "has_warm_row": wb is not None,
+                "retained": False,
+                "due": False,
+                "reason": "session not found",
+                "due_reason": "session not found",
+                "program_note": None,
+                "waits": 0,
+                "until": wb["until"] if wb is not None else None,
+                "max_age": wb["max_age"] if wb is not None else None,
+                "set_by": wb["set_by"] if wb is not None else None,
+                "released_at": wb["released_at"] if wb is not None else None,
+                "released_by": wb["released_by"] if wb is not None else None,
+                "last_warm_at": None,
+                "last_warm_id": 0,
+                "last_warm_state": None,
+            }
+        raise StateRefused(code or "unknown_coverage", err.get("message") or f"Room.session({sid!r}) failed")
+
+    sess = s_ans["data"]
+    program = sess.get("program")
+    if sess.get("engine") != "claude":
+        reason = f"not a Claude session ({sess.get('engine')})"
+        return {
+            "session": sid,
+            "program": program,
+            "has_warm_row": wb is not None,
+            "retained": False,
+            "due": False,
+            "reason": reason,
+            "due_reason": reason,
+            "program_note": None,
+            "waits": 0,
+            "until": wb["until"] if wb is not None else None,
+            "max_age": wb["max_age"] if wb is not None else None,
+            "set_by": wb["set_by"] if wb is not None else None,
+            "released_at": wb["released_at"] if wb is not None else None,
+            "released_by": wb["released_by"] if wb is not None else None,
+            "last_warm_at": None,
+            "last_warm_id": 0,
+            "last_warm_state": None,
+        }
+
+    seat = sess.get("seat")
+    if sess.get("holds_seat") and isinstance(seat, str) and seat.startswith("program:"):
+        rings_ans = _room_ok(
+            room.messages(to=seat, kind="ring", state="waiting"),
+            context=f"Room.messages(to={seat}, kind='ring', state='waiting')",
+        )
+        waits_count = len(rings_ans["items"])
+    else:
+        waits_count = 0
+
+    w_wait = _room_ok(
+        room.messages(to=sid, sender=SENDER, state="waiting"),
+        context=f"Room.messages(to={sid}, sender={SENDER}, state='waiting')",
+    )["items"]
+    w_pass = _room_ok(
+        room.messages(to=sid, sender=SENDER, state="passing"),
+        context=f"Room.messages(to={sid}, sender={SENDER}, state='passing')",
+    )["items"]
+    w_newest_items = _room_ok(
+        room.messages(to=sid, sender=SENDER, newest=True),
+        context=f"Room.messages(to={sid}, sender={SENDER}, newest=True)",
+    )["items"]
+    newest_warm = w_newest_items[0] if w_newest_items else None
+    prev_id = int(newest_warm["id"]) if newest_warm is not None else 0
+    last_warm_at = float(newest_warm["created_at"]) if newest_warm is not None else None
+    last_warm_state = newest_warm["state"] if newest_warm is not None else None
+
+    program_stopped, program_note = program_stop(program, room=room)
+    horizon_active = wb is not None and wb.get("until") is not None and float(wb["until"]) > now
+
+    if sess.get("close_requested_at") is not None:
+        retained = False
+        reason = "close requested"
+    elif program_stopped:
+        retained = False
+        reason = program_note or "program is sealed"
+    elif wb is not None and wb.get("released_at") is not None:
+        retained = False
+        reason = "released"
+    elif horizon_active or waits_count > 0:
+        retained = True
+        if horizon_active and waits_count > 0:
+            reason = "retained for horizon and waiting ring"
+        elif horizon_active:
+            reason = "retained for horizon"
+        else:
+            reason = "retained for waiting ring"
+    else:
+        retained = False
+        reason = "horizon expired" if (wb is not None and wb.get("until") is not None) else "not retained"
+
+    if not retained:
+        due = False
+        due_reason = reason
+    elif w_wait or w_pass:
+        due = False
+        due_reason = "warm message already waiting or passing"
+    elif last_warm_at is not None and (now - last_warm_at) < INTERVAL:
+        due = False
+        due_reason = "warm prompt created within 50m"
+    else:
+        due = True
+        due_reason = "due"
+
+    return {
+        "session": sid,
+        "program": program,
+        "has_warm_row": wb is not None,
+        "retained": retained,
+        "due": due,
+        "reason": reason,
+        "due_reason": due_reason,
+        "program_note": program_note,
+        "waits": waits_count,
+        "until": wb["until"] if wb is not None else None,
+        "max_age": wb["max_age"] if wb is not None else None,
+        "set_by": wb["set_by"] if wb is not None else None,
+        "released_at": wb["released_at"] if wb is not None else None,
+        "released_by": wb["released_by"] if wb is not None else None,
+        "last_warm_at": last_warm_at,
+        "last_warm_id": prev_id,
+        "last_warm_state": last_warm_state,
+    }
 
 
 # @beacon[
 #   id=oc-base-warm@tick_one,
-#   slice_labels=opc-claude-seats,
+#   slice_labels=opc-host-store,opc-claude-seats,
 #   kind=ast,
-#   comment=One deterministic due check under the base lock: stop on owner release, program stop, base end or fork-use age; a live armed-wait claim overrides only that age, never the release or program stops; use the base's own call clock, never infer renewal from sibling reads; reuse capture_fork_account for login and route eligibility and the existing live idle-only Send for one tiny input. Persisted UUIDs are query-only after uncertainty and actual ping usage remains visible.,
+#   comment=Evaluate one Claude session strictly through Room (warm_bases, waiting rings on held program: seat, program lifecycle, warm messages) under locked rev 18 steps 1-2, and when due send one keyed Mail.send notice (sender=job:oc-base-warm, delivery='queue', wake='now', key='warm:<S>:<prev_id>', attested_actor=True, act='warm_prompt') with zero supersedes and zero host calls.,
 # ]
-def tick_one(eid, *, root=None, now=None, host=None, stopped=program_stop, out=print):
-    """At most one tiny input. Never resume a process or turn an observation gap into a replay."""
-    root = state_root() if root is None else Path(root)
-    now = time.time() if now is None else now
-    key = _key(eid)
-    with _locked(root, key, blocking=False) as acquired:
-        if not acquired:
-            return {"base": eid, "reason": "another check owns this base"}
-        path = root / (key + ".json")
-        row = _read(path)
-        if not row.get("active"):
-            return row
+def tick_one(
+    session_id: str,
+    *,
+    store: Store | None = None,
+    env: Mapping[str, Any] | None = None,
+    now: float | None = None,
+    out=print,
+) -> dict[str, Any]:
+    """Evaluate one session via Room and queue at most one keyed warm notice via `Mail.send`."""
+    sid = _require_session_id(session_id)
+    ts = _require_now(now)
+    owned = store is None
+    active_store = Store.open() if owned else store
+    try:
+        room = Room.over(active_store)
+        info = _evaluate_session(room, sid, now=ts)
+        if info["program_note"] and info["retained"]:
+            out(f"{sid} · {info['program_note']}")
+        if not info["due"]:
+            return {
+                **info,
+                "sent": False,
+                "created": False,
+                "message_id": None,
+                "message_key": None,
+            }
 
-        def save(reason, *, stop=False):
-            row["reason"] = reason
-            row["checked_at"] = now
-            if stop:
-                row.update(active=False, stopped_at=now)
-            _write(path, row)
-            return row
+        key = f"warm:{sid}:{info['last_warm_id']}"
+        msg, created = Mail(active_store).send(
+            kind="notice",
+            body=PROMPT,
+            key=key,
+            to=sid,
+            delivery="queue",
+            wake="now",
+            attested_actor=True,
+            act="warm_prompt",
+            env=env,
+            now=ts,
+        )
+        return {
+            **info,
+            "sent": True,
+            "created": created,
+            "message_id": msg["id"],
+            "message_key": msg["key"],
+            "reason": "warm prompt queued" if created else "warm prompt already keyed",
+        }
+    finally:
+        if owned:
+            active_store.close()
 
-        # U2 §6.9 aggregation: an explicitly retained live armed wait keeps this exact base
-        # eligible while its claim exists; otherwise its original fork-use lifecycle decides.
-        if not (row.get("waits") or {}):
-            horizon = row.get("expires_at")
-            if horizon is None:
-                return save("no armed wait or fork-use horizon remains", stop=True)
-            if now >= horizon:
-                return save("maximum age reached", stop=True)
+
+def _candidate_sessions(room: Room) -> list[str]:
+    wb_rows = _room_ok(room.warm_bases(), context="Room.warm_bases()")["items"]
+    seat_rows = _room_ok(room.seat_holders(prefix="program:"), context="Room.seat_holders(program:)")["items"]
+    ids = {row["session"] for row in wb_rows}
+    for holder in seat_rows:
+        if holder.get("engine") == "claude":
+            ids.add(holder["holder"])
+    return sorted(ids)
+
+
+def tick(
+    *,
+    store: Store | None = None,
+    env: Mapping[str, Any] | None = None,
+    now: float | None = None,
+    out=print,
+) -> list[dict[str, Any]]:
+    """Run one deterministic warm pass over all `warm_bases` rows and Claude `program:` seat holders."""
+    ts = _require_now(now)
+    owned = store is None
+    active_store = Store.open() if owned else store
+    try:
+        room = Room.over(active_store)
+        results: list[dict[str, Any]] = []
+        for sid in _candidate_sessions(room):
+            row = tick_one(sid, store=active_store, env=env, now=ts, out=out)
+            results.append(row)
+            out(f"{row['session']} · {row['reason']}")
+        return results
+    finally:
+        if owned:
+            active_store.close()
+
+
+def status(*, store: Store | None = None, now: float | None = None) -> list[dict[str, Any]]:
+    """Read current retained and stored `warm_bases` rows strictly through Room."""
+    ts = _require_now(now)
+    owned = store is None
+    active_store = Store.reader() if owned else store
+    try:
+        room = Room.over(active_store)
+        rows: list[dict[str, Any]] = []
+        for sid in _candidate_sessions(room):
+            info = _evaluate_session(room, sid, now=ts)
+            if info["has_warm_row"] or info["retained"]:
+                rows.append(info)
+        return rows
+    finally:
+        if owned:
+            active_store.close()
+
+
+def _resolve_unit_identity(
+    *,
+    user: str | None = None,
+    home: str | None = None,
+    base_posix_path: Sequence[str] | None = None,
+) -> tuple[str, str, str]:
+    """Resolve `User=`, `HOME=`, and `PATH=` fail-closed from OS passwd and `native_surface.path_config()`."""
+    pw_entry = None
+    if user is None or home is None:
         try:
-            if reason := stopped(row.get("program")):
-                return save(reason, stop=True)
-            host = host or oc_backend.connect(row["socket"], wait=False)
-            if not oc_claude.host_sends_only_if_idle(host):
-                return save("host needs idle-only Send support")
-            record = host.call("state", execution_id=row["base"], wait=False)
-            if record.get("archived") or record.get("owner") == "gone":
-                return save("base has ended or was archived", stop=True)
-            if record.get("pending_recovery") or record.get("quota_halt"):
-                return save("base has recovery or quota attention", stop=True)
-            pending = row.get("pending")
-            if pending:
-                receipt = host.call("receipt", execution_id=row["base"], message_uuid=pending["message_uuid"], wait=False)
-                if not receipt:
-                    return save("ping outcome is unknown; nothing repeated")
-                if receipt.get("status") in ("uncertain", "withheld"):
-                    return save("ping delivery needs attention; nothing repeated", stop=True)
-                if not receipt.get("completed"):
-                    return save("ping is still being answered")
-                call = record.get("last_completed_model_call") or {}
-                if _call_time(record) >= pending["at"]:
-                    usage = call.get("usage") or {}
-                    row["last_ping"] = {**pending, "completed_at": _call_time(record), "usage": usage}
-                row.pop("pending")
-            # Recent sibling reads did not reliably prevent cold starts in the measured fleet.
-            # Refresh this exact base on its own clock instead of guessing at compatible cache entries.
-            last_read = _call_time(record) or row["registered_at"]
-            row["cache_at"] = last_read
-            if now - last_read < row["interval"]:
-                return save("cache read is recent")
-            if (record.get("owner") != "host" or record.get("state") != "ready"
-                    or record.get("primary_turn_open") is not False
-                    or record.get("pending_message_uuids") or record.get("native_wake_pending")
-                    or record.get("native_retry_active") or record.get("setting_control_pending")
-                    or record.get("settings_mismatch")):
-                return save("base is not idle and ready; nothing sent")
-            # The fork's one rule also owns relabels, usable credential routes and the Conductor exception.
-            from claude_headless.accounts import capture_fork_account
-            _, decision = capture_fork_account(
-                record, record.get("actual_model") or (record.get("controls_effective") or {}).get("model")
-                or record.get("requested_model"), for_launch=True)
-            if decision.get("source") != "parent":
-                return save("parent affinity is unavailable; nothing sent: " + decision.get("reason", "unknown"))
-            oc_claude.quota_guard(host, role=record.get("role"), exclude=row["base"], out=out,
-                                  account=record.get("account"), credential_binding=record.get("credential_binding"))
-            pending = {"message_uuid": str(uuid.uuid4()), "at": now, "generation": record["generation"]}
-            row["pending"] = pending
-            save("ping intent saved")
-            try:
-                receipt = oc_claude.deliver(
-                    host, row["base"], record["generation"], PROMPT, budget=0, only_if_idle=True,
-                    message_uuid=pending["message_uuid"], out=out,
-                    stamp={"v": 1, "kind": "notice", "sender": UNIT, "sender_kind": "script"})
-            except oc_backend.SeatBusy:
-                row.pop("pending")
-                return save("base became busy; nothing sent")
-            except oc_backend.SeatError as error:
-                # The UUID stays pending even if this caller cannot confirm the result.
-                return save(f"ping needs receipt reconciliation: {error}")
-            row["pending"]["accepted"] = bool(receipt.get("durable") or receipt.get("acknowledged"))
-            return save("cache maintenance input accepted")
-        except Exception as error:
-            return save(f"warmth observation unavailable: {error}")
+            pw_entry = pwd.getpwuid(os.getuid())
+        except (KeyError, OSError) as exc:
+            raise RuntimeError(f"cannot read OS passwd entry for uid {os.getuid()}: {exc}") from exc
 
+    eff_user = pw_entry.pw_name if user is None else user
+    if not isinstance(eff_user, str) or not eff_user.strip() or any(ch.isspace() for ch in eff_user):
+        raise ValueError(f"invalid systemd unit user: {eff_user!r}")
 
-def tick(*, root=None, now=None, out=print):
-    root = state_root() if root is None else Path(root)
-    if not _read(root / "config.json").get("enabled"):
-        return []
-    rows = []
-    for path in sorted(root.glob("*.json")):
-        if path.name == "config.json":
-            continue
-        row = tick_one("cc-" + path.stem, root=root, now=now, out=out)
-        rows.append(row)
-        if row:
-            out(f"{row['base']} · {row.get('reason', 'not armed')}")
-    return rows
+    eff_home = pw_entry.pw_dir if home is None else home
+    if (
+        not isinstance(eff_home, str)
+        or not eff_home.strip()
+        or eff_home != eff_home.strip()
+        or not eff_home.startswith("/")
+        or any(ch in ("\n", "\r") for ch in eff_home)
+    ):
+        raise ValueError(f"invalid systemd unit HOME: {eff_home!r}")
+
+    if base_posix_path is None:
+        raw_posix = native_surface.path_config()["base_posix_path"]
+    else:
+        raw_posix = tuple(base_posix_path)
+    if not raw_posix:
+        raise ValueError("base_posix_path must be a non-empty sequence of absolute POSIX paths")
+    for entry in raw_posix:
+        if (
+            not isinstance(entry, str)
+            or not entry.strip()
+            or entry != entry.strip()
+            or not entry.startswith("/")
+            or any(ch in ("\n", "\r", os.pathsep) for ch in entry)
+        ):
+            raise ValueError(f"invalid POSIX PATH entry: {entry!r}")
+
+    ordered: list[str] = []
+    for part in (f"{eff_home}/.local/bin", f"{eff_home}/.opencode/bin", *raw_posix):
+        if part not in ordered:
+            ordered.append(part)
+    return eff_user, eff_home, os.pathsep.join(ordered)
 
 
 # @beacon[
 #   id=oc-base-warm@install,
-#   slice_labels=opc-claude-seats,
+#   slice_labels=opc-host-store,opc-claude-seats,
 #   kind=ast,
-#   comment=Explicitly commission one user timer for owned native fork bases, or turn it off without deleting its records. The timer checks each minute, does no model scheduling by inference and enrolls no old sessions; OpenCode warming and all native process owners remain unchanged.,
+#   comment=Install or disable the oc-base-warm system unit under /etc/systemd/system with explicit User=, Environment=HOME=..., Environment=PATH=... (derived from OS passwd + native_surface base_posix_path) and systemd default oneshot start behavior (no start deadline); disabling leaves warm_bases rows untouched.,
 # ]
-def install(*, root=None, socket_path=None, enabled=True, run=subprocess.run, unit_dir=None):
-    """New user timer only; no host, OpenCode or proxy restart, and no inventory or old-program migration."""
-    root = state_root() if root is None else Path(root)
-    socket_path = str(socket_path or oc_backend.host_socket())
-    unit_dir = Path.home() / ".config/systemd/user" if unit_dir is None else Path(unit_dir)
-    unit_dir.mkdir(parents=True, exist_ok=True)
-    if enabled:
-        launcher = stable_entry("scripts/oc.sh", origin=__file__)
-        service = (
-            "[Unit]\nDescription=Keep explicitly retained Claude fork bases warm\n\n[Service]\nType=oneshot\n"
-            f"ExecStart=/bin/bash {json.dumps(str(launcher))} base_warm --root {json.dumps(str(root))} tick\n"
-            "TimeoutStartSec=240\n"
-        )
-        timer = (
-            "[Unit]\nDescription=Check retained Claude fork bases once a minute\n\n"
-            "[Timer]\nOnBootSec=60\nOnUnitActiveSec=60\nAccuracySec=5\n\n[Install]\nWantedBy=timers.target\n"
-        )
-        (unit_dir / (UNIT + ".service")).write_text(service, encoding="utf-8")
-        (unit_dir / (UNIT + ".timer")).write_text(timer, encoding="utf-8")
-        _write(root / "config.json", {"enabled": True, "socket": socket_path})
-        run(["systemctl", "--user", "daemon-reload"], check=True, timeout=20)
-        run(["systemctl", "--user", "enable", "--now", UNIT + ".timer"], check=True, timeout=20)
-    else:
-        _write(root / "config.json", {"enabled": False, "socket": socket_path})
-        run(["systemctl", "--user", "disable", "--now", UNIT + ".timer"], check=True, timeout=20)
+def install(
+    *,
+    enabled: bool = True,
+    run=subprocess.run,
+    unit_dir: Path | None = None,
+    user: str | None = None,
+    home: str | None = None,
+    base_posix_path: Sequence[str] | None = None,
+) -> None:
+    """Install and enable, or disable, the `oc-base-warm` system timer without touching `warm_bases` rows."""
+    if not enabled:
+        run(["systemctl", "disable", "--now", UNIT + ".timer"], check=True)
+        return
+
+    eff_user, eff_home, eff_path = _resolve_unit_identity(
+        user=user,
+        home=home,
+        base_posix_path=base_posix_path,
+    )
+    target_dir = SYSTEMD_UNIT_DIR if unit_dir is None else Path(unit_dir)
+    target_dir.mkdir(parents=True, exist_ok=True)
+    launcher = stable_entry("scripts/oc.sh", origin=__file__)
+    service = (
+        "[Unit]\n"
+        "Description=Keep explicitly retained Claude fork bases warm\n\n"
+        "[Service]\n"
+        "Type=oneshot\n"
+        f"User={eff_user}\n"
+        f"Environment=HOME={eff_home}\n"
+        f"Environment=PATH={eff_path}\n"
+        f"ExecStart=/bin/bash {json.dumps(str(launcher))} base_warm tick\n"
+    )
+    timer = (
+        "[Unit]\n"
+        "Description=Check retained Claude fork bases once a minute\n\n"
+        "[Timer]\n"
+        "OnBootSec=60\n"
+        "OnUnitActiveSec=60\n"
+        "AccuracySec=5\n\n"
+        "[Install]\n"
+        "WantedBy=timers.target\n"
+    )
+    (target_dir / (UNIT + ".service")).write_text(service, encoding="utf-8")
+    (target_dir / (UNIT + ".timer")).write_text(timer, encoding="utf-8")
+    run(["systemctl", "daemon-reload"], check=True)
+    run(["systemctl", "enable", "--now", UNIT + ".timer"], check=True)
 
 
 def _fmt_duration(seconds: float) -> str:
@@ -416,100 +652,133 @@ def _fmt_duration(seconds: float) -> str:
     return f"{hours}h{rem:02d}m" if rem else f"{hours}h"
 
 
-def format_status(rows: list[dict], *, show_all: bool = False, now: float | None = None) -> str:
-    """Compact human/agent status table of armed bases plus cap_line for historical ones."""
-    now = time.time() if now is None else now
-    config = next((r for r in rows if "enabled" in r and "base" not in r), None)
-    bases = [r for r in rows if "base" in r]
-    active = sorted((r for r in bases if r.get("active")), key=lambda r: r.get("base", ""))
-    inactive = sorted(
-        (r for r in bases if not r.get("active")),
-        key=lambda r: -(r.get("stopped_at") or r.get("checked_at") or r.get("used_at") or 0),
-    )
-    timer_state = ("not installed" if config is None else
-                   "enabled" if config.get("enabled") else "disabled")
-    lines = [f"Base warm timer: {timer_state} · {len(active)} armed · {len(inactive)} historical"]
+def format_status(rows: Sequence[Mapping[str, Any]], *, show_all: bool = False, now: float | None = None) -> str:
+    """Render retained and (with `--all`) unretained/released `warm_bases` rows read through Room."""
+    ts = _require_now(now)
+    active = sorted((r for r in rows if r.get("retained")), key=lambda r: str(r.get("session", "")))
+    inactive = sorted((r for r in rows if not r.get("retained")), key=lambda r: str(r.get("session", "")))
+    lines = [f"Base warm: {len(active)} retained · {len(inactive)} unretained"]
     if not active:
-        lines.append("No armed fork bases.")
+        lines.append("No retained fork bases.")
     for row in active:
-        parts = [row["base"], row.get("program") or "-"]
-        waits = row.get("waits") or {}
-        if waits:
-            parts.append(f"{len(waits)} wait" + ("s" if len(waits) != 1 else ""))
-        elif row.get("owner"):
-            parts.append(str(row["owner"]))
-        if row.get("pending"):
-            parts.append("⚠️ pending ping")
-        parts.append(row.get("reason") or "armed")
-        cache_at = row.get("cache_at")
-        if isinstance(cache_at, (int, float)) and math.isfinite(cache_at):
-            parts.append(f"cache {_fmt_duration(now - cache_at)} ago")
-        expires_at = row.get("expires_at")
-        if isinstance(expires_at, (int, float)) and math.isfinite(expires_at):
-            rem = expires_at - now
+        parts = [str(row["session"]), str(row.get("program") or "-")]
+        parts.append("retained=yes")
+        parts.append("due=yes" if row.get("due") else f"due=no ({row.get('due_reason') or 'not due'})")
+        waits = int(row.get("waits") or 0)
+        parts.append(f"{waits} wait" + ("s" if waits != 1 else ""))
+        last_warm_at = row.get("last_warm_at")
+        if isinstance(last_warm_at, (int, float)) and math.isfinite(last_warm_at):
+            parts.append(f"cache {_fmt_duration(ts - last_warm_at)} ago")
+        else:
+            parts.append("cache never")
+        until = row.get("until")
+        if isinstance(until, (int, float)) and math.isfinite(until):
+            rem = until - ts
             parts.append(f"expires in {_fmt_duration(rem)}" if rem > 0 else "expired")
-        elif waits:
+        elif waits > 0:
             parts.append("wait-retained")
+        if row.get("program_note"):
+            parts.append(str(row["program_note"]))
         lines.append("  " + " · ".join(parts))
+
     if show_all:
         if inactive:
-            lines.append(f"Historical ({len(inactive)}):")
+            lines.append(f"Unretained / released ({len(inactive)}):")
             for row in inactive:
-                stopped = row.get("stopped_at") or row.get("checked_at") or row.get("used_at")
-                when = (time.strftime("%Y-%m-%d %H:%MZ", time.gmtime(stopped))
-                        if isinstance(stopped, (int, float)) and math.isfinite(stopped) else "?")
-                lines.append(f"  {row['base']} · {row.get('program') or '-'} · stopped {when} · "
-                             f"{row.get('reason') or 'stopped'}")
+                parts = [
+                    str(row["session"]),
+                    str(row.get("program") or "-"),
+                    "retained=no",
+                    str(row.get("reason") or "not retained"),
+                ]
+                released_at = row.get("released_at")
+                if isinstance(released_at, (int, float)) and math.isfinite(released_at):
+                    when = time.strftime("%Y-%m-%d %H:%MZ", time.gmtime(released_at))
+                    by = row.get("released_by") or "not recorded"
+                    parts.append(f"released {when} by {by}")
+                last_warm_at = row.get("last_warm_at")
+                if isinstance(last_warm_at, (int, float)) and math.isfinite(last_warm_at):
+                    parts.append(f"cache {_fmt_duration(ts - last_warm_at)} ago")
+                else:
+                    parts.append("cache never")
+                if row.get("program_note"):
+                    parts.append(str(row["program_note"]))
+                lines.append("  " + " · ".join(parts))
     elif inactive:
-        lines.append(cap_line(len(inactive), flag="--all", noun="historical"))
+        lines.append(f"+{len(inactive)} more unretained · --all")
     return "\n".join(lines)
+
+
+def _build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(prog="oc.sh base_warm", description=__doc__)
+    sub = parser.add_subparsers(dest="command", required=True)
+    sub.add_parser("install", help="Install and enable the oc-base-warm system timer.")
+    sub.add_parser("off", help="Disable the oc-base-warm system timer without altering warm_bases rows.")
+    add = sub.add_parser("arm", help="Explicitly retain one open Claude session in warm_bases.")
+    add.add_argument("session")
+    add.add_argument(
+        "--max-age",
+        type=float,
+        default=MAX_AGE,
+        help="Seconds before explicit re-arming is needed; default 28800.",
+    )
+    remove = sub.add_parser("release", help="Durably release one Claude session until an explicit arm.")
+    remove.add_argument("session")
+    st = sub.add_parser("status", help="Show retained bases and unretained count via Room (--all, --json).")
+    st.add_argument("--all", action="store_true", help="also list released and unretained warm_bases rows")
+    st.add_argument("--json", action="store_true", help="emit structured JSON array")
+    sub.add_parser("tick", help="Run one deterministic warm check via Room and Mail.send.")
+    return parser
 
 
 # @beacon[
 #   id=oc-base-warm@main,
-#   slice_labels=opc-claude-seats,
+#   slice_labels=opc-host-store,opc-claude-seats,
 #   kind=ast,
-#   comment=The owned native fork-base controls: explicitly install or disable the minute timer, arm or release one source, inspect local receipts (status prints a compact table of armed bases plus a shared cap_line for historical ones; --all lists historical bases; --json emits the raw JSON array) or run a due check. Installation enrolls no old sessions and never enables OpenCode warming.,
+#   comment=CLI for oc.sh base_warm on the one store: install/off manage the oc-base-warm system timer (rows stay), arm/release write warm_bases under I-3, status reads Room, and tick sends keyed warm prompts through Mail.send as job:oc-base-warm.,
 # ]
-def main(argv=None):
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--root", type=Path, default=state_root(), help="Local owned-base state directory.")
-    sub = parser.add_subparsers(dest="command", required=True)
-    sub.add_parser("install", help="Enable the native owned-base timer; no existing base is enrolled.")
-    sub.add_parser("off", help="Disable the timer without deleting its state.")
-    add = sub.add_parser("arm", help="Explicitly retain one native base for future forks.")
-    add.add_argument("base")
-    add.add_argument("--program")
-    add.add_argument("--owner")
-    add.add_argument("--max-age", type=float, default=MAX_AGE, help="Seconds before explicit re-arming is needed; default 28800.")
-    remove = sub.add_parser("release", help="Stop one base; automatic starts do not undo an owner release.")
-    remove.add_argument("base")
-    st = sub.add_parser("status", help="Show armed bases and historical count (--all, --json); make no model calls.")
-    st.add_argument("--all", action="store_true", help="also list historical stopped bases")
-    st.add_argument("--json", action="store_true", help="emit raw JSON array of local state files")
-    sub.add_parser("tick", help="Run one deterministic due check, normally from the timer.")
+def main(
+    argv: Sequence[str] | None = None,
+    *,
+    store: Store | None = None,
+    env: Mapping[str, Any] | None = None,
+    now: float | None = None,
+    run=subprocess.run,
+    unit_dir: Path | None = None,
+) -> int:
+    parser = _build_parser()
     args = parser.parse_args(argv)
-    if args.command in ("install", "off"):
-        install(root=args.root, enabled=args.command == "install")
-        print("Native fork base timer " + ("enabled." if args.command == "install" else "disabled."))
-    elif args.command == "arm":
-        host = oc_backend.connect(wait=False)
-        eid = oc_backend.resolve_claude_id(args.base, host)
-        record = host.call("state", execution_id=eid, wait=False)
-        print(json.dumps(arm(eid, host=host, program=args.program or record.get("program"),
-                             owner=args.owner or record.get("owning_conductor"), root=args.root,
-                             max_age=args.max_age), indent=2))
-    elif args.command == "release":
-        print(json.dumps(release(args.base, root=args.root), indent=2))
-    elif args.command == "status":
-        rows = [_read(path) for path in sorted(args.root.glob("*.json"))]
-        if args.json:
-            print(json.dumps(rows, indent=2))
+    try:
+        if args.command == "install":
+            install(enabled=True, run=run, unit_dir=unit_dir)
+            print("Native fork base timer enabled.")
+        elif args.command == "off":
+            install(enabled=False, run=run, unit_dir=unit_dir)
+            print("Native fork base timer disabled.")
+        elif args.command == "arm":
+            row = arm(args.session, max_age=args.max_age, store=store, env=env, now=now)
+            print(json.dumps(row, indent=2))
+        elif args.command == "release":
+            row = release(args.session, store=store, env=env, now=now)
+            print(json.dumps(row, indent=2))
+        elif args.command == "status":
+            rows = status(store=store, now=now)
+            if args.json:
+                print(json.dumps(rows, indent=2))
+            else:
+                print(format_status(rows, show_all=bool(args.all), now=now))
         else:
-            print(format_status(rows, show_all=bool(args.all)))
-    else:
-        tick(root=args.root)
-    return 0
+            tick(store=store, env=env, now=now)
+        return 0
+    except ValueError as err:
+        print(f"error (invalid_argument): {err}", file=sys.stderr)
+        return 2
+    except (StateRefused, identity.IdentityRefused) as err:
+        print(f"error ({err.code}): {err.message}", file=sys.stderr)
+        return 1
+    except (StoreError, RuntimeError, subprocess.SubprocessError, OSError) as err:
+        print(f"error: {err}", file=sys.stderr)
+        return 1
 
 
 if __name__ == "__main__":
