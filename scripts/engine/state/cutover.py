@@ -24,6 +24,7 @@ from ..desk import schema as desk_schema
 from ..dev_roots import schema as dev_roots_schema
 from ..login import schema as login_schema
 from ..mark import schema as mark_schema
+from ..operations import schema as operations_schema
 from ..optimizer import schema as optimizer_schema
 from ..prog import cards as prog_cards, reports as prog_reports, schema as prog_schema
 from ..prog.boom import Boom
@@ -61,6 +62,7 @@ KEPT_SCHEMA_ENSURERS: tuple[tuple[str, Callable[[Store], Any]], ...] = (
     ("login", login_schema.ensure),
     ("app", app_schema.ensure),
     ("refusals", refusals_schema.ensure),
+    ("operations", operations_schema.ensure),
 )
 
 BATON_TABLES: tuple[str, ...] = (
