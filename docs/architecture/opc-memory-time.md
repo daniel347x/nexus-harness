@@ -1,84 +1,38 @@
-# Memory event dates and current reads
+# Memory event dates and `--event-since` search reads
 
-Beacon tags: `opc-memory-time` (this focused slice), `opc-memory` (parent topic).
+**Beacon tags:** `opc-memory-time`, `opc-memory`.
+**Related diagrams:** [memory stores](opc-memory.md) (`opc-memory`), [Desk rulings](opc-desk-rulings.md) (`opc-desk-rulings`), [trim and History](opc-trim.md) (`opc-history`).
+**Status:** Drafted against locked Destination 2 contracts at `d2/part2 @ 51fe65433` (tree `2d81d715f86ea29a8df7520d7019a8fa7fcab99d`): Unit 9 LOCK `[ap:NDZTU4]` (`memory/**`) and Dan `[ap:ERM79I]`. Pending `10d` final source-edge check against merged `d2/part2` tip.
 
-## Current read architecture
+The memory index stores the latest ingested text of each source alongside its recorded event timestamp. `--event-since` admits candidates strictly from recorded event timestamps carried by `archive.sqlite3`, `Room`, and native engine records — never from filesystem `st_mtime`, epoch-0 fallbacks, or scraped record-kind labels.
 
-The memory is a mutable index of the latest ingested source text, not a store
-of past versions. Search's only date selector, `--event-since`, admits candidate
-hits by their stored `event_ts` lower bound. There is no upper event-date bound
-or historical as-of mode.
+## 1. Authoritative event-date sources and `--event-since` query path
 
 ```mermaid
-flowchart TD
-    sources["History, Workflowy pages, nexus-data, App notes"]
-    ingest["Existing source readers assign event_ts and current text"]
-    index["Existing replacement index: one ingested version per document"]
-    cli["mem search: event_since only; no upper bound or as-of mode"]
-    dates["Existing date_bound: lower date, offset or relative duration"]
-    retrieval["Current FTS and meaning: at most 200 candidates per list"]
-    filter["passes: inclusive event_since; undated notes stay included; other filters unchanged"]
-    fusion["RRF on up to 50 passing candidates per list"]
-    expansion["Named context and canonical substitution reuse passes"]
-    scoring["Copy collapse and boost; recency and validity from search clock"]
-    live["Current recent Manager transcripts"]
-    livefilter["Keyword-match transient hits; apply passes"]
-    merge["Merge live hits after indexed scoring; select level blocks"]
-    enrich["Current context, climbs, carry links and freshness; no temporal snapshot"]
-    output["Labelled current-source answers, ages and index footer"]
-    direct["show and walk remain separate current reads"]
-    sources --> ingest --> index --> retrieval --> filter --> fusion
-    cli --> dates --> filter
-    fusion --> expansion --> scoring --> merge --> enrich --> output
-    live --> livefilter --> merge
-    dates --> livefilter
-    index --> enrich
-    index --> direct
+flowchart LR
+    subgraph SRC["Authoritative Recorded Event-Date Sources (Zero st_mtime / Epoch-0 Fallbacks)"]
+        S_ARCH["archive.sqlite3 (read-only)<br/>reduced History turn timestamps<br/>(NULL / 'unknown' when source omitted a timestamp)"]
+        S_ROOM["Room (I-4, engine.sqlite3)<br/>sessions.started_at · messages.created_at ·<br/>desk_rulings / desk_fates recorded timestamps"]
+        S_NAT["Pure native readers (Unit 9)<br/>claude_records · opencode_records · agy_records<br/>native turn timestamps only"]
+    end
+
+    subgraph STORE["Memory Index & Claims Stores · scripts/memory/**"]
+        ING["oc_mem.py ingest (per-level)<br/>stores recorded event_at verbatim;<br/>missing date stays NULL (never coerced to mtime or 1970-01)"]
+        IDX[("index.sqlite3 + claims.sqlite3<br/>event_at column per document / claim")]
+    end
+
+    subgraph READ["Current Read Path (Zero require_live / CutoverNotLive)"]
+        Q["oc.sh mem search --event-since <ISO-date><br/>filters strictly on recorded event_at >= cutoff<br/>(unrecorded event_at rows never fabricated into range)"]
+    end
+
+    S_ARCH --> ING
+    S_ROOM --> ING
+    S_NAT --> ING
+    ING --> IDX --> Q
 ```
 
-`search.search` owns retrieval and filtering. `date_bound` and `passes` are its
-helpers. `attach_context` and `climb` enrich selected hits from the current
-index. `oc_mem.build_parser`, `cmd_show` and `walk_data` own the CLI's separate
-read surfaces. `l1_history.live_turns` shares `make_doc` with archived turns.
+## 2. Invariants and retired fallbacks
 
-## What the stored date means
-
-| Source | `event_ts` assigned at ingest | Not a historical availability date |
-|---|---|---|
-| L1 History turn | Turn `ts`, with session creation as the existing fallback | Later backfill and context/classification changes are not rolled back |
-| L1 App words / L3 App summary | Note's `noted` date | Legacy undated notes carry `date_unknown`; edited notes retain current text |
-| L2 Manager page / L6 Dock page | Root page creation | Descendant modification maximum is stored separately as `modified_ts` |
-| L3 program record | Exported creation date, including program creation for a book record; modification time when creation is absent | The current Git blob supplies the text |
-| L3 HTML report | File's latest commit time | No version selection |
-| L3 Manager stream page | Page/subtree modification time | No per-line date |
-| L3 assistant turn / Reply context | Native message / replying turn timestamp | Current ingested message or generated context |
-| L4 claim | `said_at` | Not the claim's `written.at` composition time |
-| L5 ruling | `written.at` | Current ruling state and evidence edges can change later |
-
-`store.upsert_doc` replaces a changed document; `ingested_ts` is the last
-replacement, not a first-seen ledger. No index version history is retained.
-
-## Selection and current context
-
-- `--event-since` is inclusive. A date-only value starts at Eastern midnight.
-  There is no upper selector or compatibility alias. Relative values
-  (`14d`, `6h`, `2w`) are measured from the search clock.
-- Naive timestamps are interpreted as America/New_York. A UTC instant must carry
-  `Z` or an explicit offset.
-- Parsing is lazy: a malformed lower bound fails when a candidate reaches
-  `passes`, but an empty candidate set can finish without parsing it.
-- Candidate limits precede the lower filter. Many older matches can crowd newer
-  matches out before filtering; the result is not exhaustive.
-- Named source expansion and canonical-copy substitution use `passes`, as do
-  transient live hits. Live hits enter after indexed copy and recency scoring,
-  not through the ordinary RRF lists. Evidence climbs, incoming carry links, freshness
-  signposts and copy counts do not share the event lower bound.
-- `show` and `walk` accept no date bounds. `show` may also resolve a named source
-  through current History. Search's footer is the current index watermark;
-  recency, stale claims and displayed ages use the real search clock.
-
-A historical replay needs a separately selected, frozen memory source and an
-explicit account of its actual capture time, missing versions and every live
-source it can read. A frozen index alone does not make History resolution or
-live transcripts historical. Neither the event selector nor `--history`
-supplies a historical-availability contract.
+- **No fabricated timestamps:** absent source timestamps stay `NULL` rather than falling back to file `st_mtime`, `now`, or epoch `0`.
+- **Zero cutover or record-kind gates (`[ap:ERM79I]`):** `require_live`, `CutoverNotLive`, `labels.kind_of_title`, and `_stored_kind` are deleted whole.
+- **Bounded retention (`oc.sh mem prune`):** prunes strictly on recorded timestamps (zero file-time prune fallback; `timed_out` claim runs are prunable once ended).

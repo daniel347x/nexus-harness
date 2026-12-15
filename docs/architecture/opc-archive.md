@@ -1,179 +1,65 @@
-# Workflowy archiving: the freeze, the cut, the daily run and its schedule
+# Workflowy archiving: loud writer freeze, cross-store fences, cut, daily step, and carry-forward
 
-**Beacon tags:** `opc-archive` (this page), with `opc-workflowy-size` for the nightly
-size check the schedule starts ([diagram](opc-workflowy-size.md)) and `opc-history`
-for the conversation side of a seal ([diagram](opc-host-store.md), *Retention and
-permanent copies*).
-**Scope:** how a program's finished Workflowy records leave the live document today:
-the `#frozen` / `#pinned` marks, the freeze sweep, the cut of a running full program,
-the seal-and-archive of whole programs, `carry_forward` for old Manager Sessions, and
-the daily system timer that runs them. The NEXUS daemon (separate repository) owns
-the freeze register, the activity journal, `node.export`, `node.delete`'s
-`verified_export` check and the archive files it loads into memory; this page shows
-only the companion side and the daemon verbs it calls.
+**Beacon tags:** `opc-archive`, `opc-workflowy-size`, `opc-history`.
+**Related diagrams:** [Workflowy size](opc-workflowy-size.md) (`opc-workflowy-size`), [trim and History](opc-trim.md) (`opc-history`, `opc-trim`), [program cards and reports](opc-cards-reports.md) (`opc-cards-reports`), [nexus-data export](opc-export.md) (`opc-export`).
+**Status:** Drafted against locked Destination 2 contracts at `d2/part2 @ 51fe65433` (tree `2d81d715f86ea29a8df7520d7019a8fa7fcab99d`): Unit 7 LOCK `[ap:Z2IMWS]` (`7a` built, `7b` guarded), F2 LOCK `[ap:ZY46P7]`, `CH-A`/`CH-P` LOCK `[ap:6VNECX]` (`X16`, `X17`), F5+F8 LOCK `[ap:TH5013]`, NEXUS `node.delete.verified_export` v1, and Dan `[ap:ERM79I]`. Pending `10d` final source-edge check against merged `d2/part2` tip.
 
-Procedure and rules for people: the Engine Room's archiving pages (*Archiving a live
-program*; *Release, Keep and Seal*). Numbers live in `config/session-history.json`
-(the work-day window, the release grace, the day zone) and in the code (`--min-mib`
-1 MiB per cut, two quiet days before a done quick program seals itself).
+Finished Workflowy records leave the live document through explicit acts and one kept daily system timer (`oc-archive-daily.{service,timer}`, `pause`-class in the tripwire unit registry with a literal deadline under Dan `[ap:ERSQ0A]`). Writers freeze their own completed pages loudly at the act (`O19`); no heuristic freeze sweep runs. Every archival delete requires both a live `node.delete.verified_export` v1 capability check on NEXUS and the cross-store `CH-A` (`X16`) / `CH-P` (`X17`) fences in `engine.sqlite3`.
 
-Every reader and writer here is on the two locked W7 seams: **Seam 2** (`Room`, the
-read-only control-plane API: `programs`, `program`, `policy`, `sessions`, `session`,
-`tenures`, `holder`, `marks`, `closes`, `health`) and **Seam 1** (`Mail.send`, the one
-durable mailbox). No archiving path reads `quick_policy`, `.oc_config.json`,
-`SessionPins` or a private runtime list, and no notice writes a `.admitted`,
-`.dispatched` or `.seen` sidecar.
-
-> **Committed Before vs. unimplemented After (`d2/part2` `b39b91edf`, tree `42aef8e7a5ab37686349bfc4be84aaceb4177b3e`):**
-> The four Mermaid diagrams below accurately describe the **existing legacy Workflowy archiving implementation**
-> (`oc_archive_schedule`, `oc_archive_daily`, `oc_archive_cut`, `oc_archive_sealed`, `oc_carry_forward`,
-> `oc_freeze`, `oc_freeze.socket_overlap`, and `oc_freeze_sweep`), alongside Unit 7 7a's read-only storage and cache
-> census `oc.sh archive measure` (`scripts/oc_archive.py`: `measure`, `measure_trimming`, `main`) and cleaned
-> `scripts/oc_archive_inventory.py`. Keep marks read by `oc_archive_sealed.keep_marks` and
-> `oc_carry_forward._room_marks` come from `Room.marks` (whose committed Keep/Star/Undo write seam is drawn in
-> [data map](opc-data-map.md) §1a). **F8's proposed archive tables (`archive_operations`, `archived_programs`, etc.)
-> and core hooks `X16` (archive fence) / `X17` (post-archive reopen gate) are NOT built at `b39b91edf`** and are kept
-> strictly distinct as unimplemented After; see [data map](opc-data-map.md) for the committed `Store`,
-> `engine.state`, and `CoreExtensions` Before.
-
-## The daily run, end to end
+## 1. Archiving workflow, fail-closed export, and NEXUS `verified_export` delete gate
 
 ```mermaid
 flowchart TD
-    Timer["oc-archive-daily.timer (system unit)<br/>19:00 UTC, installed only by<br/>archive_schedule --install (Dan's switch)"]
-    Retry["retry_pending_notices(folder)<br/>every --apply tick, whatever the slot says:<br/>a still-owed archive-notice/1 commits to Mail.send"]
-    Slot["oc_archive_schedule.scheduled_run<br/>claims one UTC slot in slot.json;<br/>missed slots are reported, never caught up"]
-    Size["start_size_check → oc.sh wfsize --scheduled<br/>separate child, never waited on<br/>(see opc-workflowy-size.md)"]
-    Daily["oc.sh archive_daily --apply --sweep-apply --json<br/>(run_archive → oc_archive_daily.main,<br/>under the cut lock oc_archive_cut.lock;<br/>W6-Ops-IPC --receipt-file preserved)"]
-    Discover["discover: Room.programs(include_sealed=False, limit=500)<br/>never a kind filter; only valid quick programs skip"]
-    One["one_program, per full program:<br/>Room.policy(fresh=True) + Room.program (Dan's pause)"]
-    Batch["oc_archive_sealed.archive_batch<br/>seal quiet done quick programs (Room.marks kind='keep'),<br/>stage sealed program roots"]
-    Export["export_pending<br/>export → refresh → freeze.verify → delete"]
-    Receipt["archive-daily-receipt/1<br/>+ cuts.jsonl ledger"]
-    Notice["report_issues / standing_holds<br/>one archive-notice/1 under the permanent<br/>notices/.notices.lock, committed through commit_notice_to_mail<br/>→ Mail.send (sender='archive', author_kind='system_notice');<br/>clean runs stay silent"]
+    Caller["Callers (I-3 check_caller + holds | I-13 job:oc-archive-daily)<br/>oc.sh freeze | unfreeze | pin | unpin | release · loud writer freeze_node / pin_node (O19)<br/>oc.sh archive_cut (+ --move-root-to | export | ledger-repair)<br/>oc.sh archive_sealed (sealed only, never seals; C7 step 10.1b --seed-c7)<br/>oc.sh archive_daily (pause-class timer, literal deadline [ap:ERSQ0A]; freezes nothing)<br/>oc.sh carry_forward (open + keep maximal roots + --handles; retry requires --handles)<br/>oc.sh archive measure · oc.sh sessions (recorded-handle snapshots)"]
+    Room["Room (I-4, engine.sqlite3)<br/>Room.program · Room.programs · Room.session · Room.seat<br/>Room.marks(keep | star) · Room.reports<br/>Room.active_archive_operations · Room.program_archive"]
+    NexusLock["NEXUS daemon lock register (Design §1 (c))<br/>non-dedup cache.refresh -> node.ancestors · node.freeze.status · node.freeze.verify<br/>all pre-checks BEFORE dock.create & move"]
+    Scry["oc_archive_cut.scry_source + ScryArtifacts<br/>own temp dir + reply keystone_backup_path ONLY<br/>(cuts.jsonl loud failures; zero powershell / listdir diffing)"]
+    Move["node.move<br/>archive_cut: require_frozen_root=True, refuse_pinned_descendants=True<br/>carry_forward: refuse_pinned_descendants=False (preserves #pinned carries)"]
+    Confirm["Retry confirmation (non-dedup cache.refresh -> read_root)<br/>archived is True ONLY -> already_archived (+ cuts.jsonl receipt)<br/>unreadable / not_found -> REFUSE source_not_found"]
+    Export["Fail-closed export chain<br/>cache.refresh -> node.export (-retry-N, never unlinking kept export)<br/>-> witness cache.refresh -> comparable() -> check_frozen -> oc_export.checkpoint"]
+    DelGate{"HARD DELETE PREREQUISITES (ALL 3 ARCHIVAL ROUTES):<br/>1) NEXUS system.ping capabilities['node.delete.verified_export']<br/>   version >= 1, unconditional == true (read live at the act)<br/>2) CH-A reservation recorded in operations.archive_operations"}
+    Refuse["REFUSE ArchiveRefused<br/>nexus_unconditional_verified_export_required |<br/>frozen_target | pinned_target | freeze_register_mismatch | export_mismatch<br/>(zero deletion; live root & verified export kept)"]
+    Delete["oc_freeze.archive_delete(export=required)<br/>NEXUS node.delete(verified_export=file)<br/>(uncertain reply keeps export file on disk, exit 1)<br/>records operations.program_archives on whole-program archive"]
 
-    Timer --> Retry --> Slot
-    Slot --> Size
-    Slot --> Daily
-    Daily --> Discover --> One
-    One --> Batch
-    Batch --> Export
-    Export --> Receipt --> Notice
+    Caller --> Room
+    Caller --> NexusLock
+    Caller --> Scry
+    NexusLock --> Move
+    Caller --> Confirm
+    Room --> Export
+    NexusLock --> Export
+    Export --> DelGate
+    DelGate -- "unmet / refused" --> Refuse
+    DelGate -- "verified" --> Delete
 ```
 
-`archive_daily` without `--apply` is a dry run that moves nothing; `--apply` never
-implies `--sweep-apply`; the scheduled slot passes both. `oc.sh archive_schedule
---status` (`oc_archive_alerts.status`) reads the timer, the last slot and the held
-programs from local files plus the notice's embedded `delivery` state only.
-
-## One full program: plan, cut, then sweep
-
-```mermaid
-flowchart TD
-    Read["oc_archive_cut.read_program<br/>one complete tab-free scry of the subtree<br/>+ the Conductor registry (naming only)"]
-    Quick{"Room.policy says quick?"}
-    QuickOut["never cut or swept:<br/>it leaves whole when sealed"]
-    Facts["oc_archive_cut.read_facts<br/>oc_freeze.program_facts on Room: freeze.status register,<br/>activity journal → work_days, release;<br/>live_sessions → live_sockets + typed hold_codes; freeze.verify"]
-    Plan["oc_archive_cut.plan_cut (pure)<br/>frozen roots without a frozen ancestor;<br/>ripeness per root, typed HoldCode records"]
-    Hold{"a fact unreadable or held?"}
-    Held["program held: named in the notice<br/>(nothing moves; recheck_kept_codes kept)"]
-    Ripe["ripe: frozen, uncontested, W work days<br/>(or a release past its grace), verify equal,<br/>no pin inside, no live socket at, in or above"]
-    Apply["oc_archive_cut.apply_cut<br/>per root: read_move_evidence recheck,<br/>then one node.move into the<br/>'earlier record' Dock beside the root"]
-    Ledger["cuts.jsonl 'cut' event<br/>(pending until exported and deleted)"]
-    Sweep["run_sweep → oc_freeze_sweep.sweep<br/>rules S1–S5 over the same inventory;<br/>gate() holds pins, control records,<br/>live sockets, the work-day window"]
-    Freeze["node.freeze of ungated outermost matches<br/>(only with --sweep-apply)"]
-
-    Read --> Quick
-    Quick -- yes --> QuickOut
-    Quick -- no --> Facts --> Plan --> Hold
-    Hold -- yes --> Held --> Sweep
-    Hold -- no --> Ripe --> Apply --> Ledger --> Sweep
-    Sweep --> Freeze
-```
-
-The cut reads facts only (the register, the journal, the live sessions, the
-inventory); it never reads a note or a title to decide what may leave. `read_facts`
-goes through `Room` only: `oc_freeze.live_sessions` reads all three runtimes' sessions
-and assessments from `Room`, keeps the typed `host_unreachable` / `live_sessions_unclear`
-hold codes, and applies the unconditional `CF-20` durability cut-holds (including
-`incident_unpersisted`, projected into `assessment.diagnostics.codes` by
-`card_writer.claude_card`) before any `ended`/`gone` verdict. `oc_archive_inventory`
-decodes the daemon snapshot exclusively through `nexus_adapter` (`parse_inventory_snapshot`
-for a pre-W7 `--inventory-out`, `parse_snapshot_v1` for the live cache), and
-`record_kinds.program_root_tag()` supplies the program-root tag. The sweep runs after the
-cut so this run's new freezes are never seen by this run's plan: nothing frozen today
-can ripen today. A page is frozen in three other ways besides the sweep: the act that
-finishes it (an acceptance, a recorded steer or Q&A through `oc_freeze.mark_quietly`, a
-closed Conductor-sessions part), `oc.sh freeze`, or Dan typing the tag.
-
-The cut, the daily run's inventory and the freeze sweep ask one module what a Dock is:
-`scripts/nexus_vocab.py` reads the configured `config/nexus_vocab.toml` snapshot and
-classifies a trailing tag as Dock identity only when it is a bare base or an active
-`--local`/`--fav` variant — `--deprecated` and unknown postfixes are not Dock identity —
-with zero per-node NEXUS RPCs.
-
-## The archive step: export, witness, verify, delete
-
-```mermaid
-sequenceDiagram
-    participant D as archive_daily.export_pending
-    participant S as archive_sealed (stage / commit_staged)
-    participant W as NEXUS daemon
-    participant G as nexus-data (oc_export.checkpoint)
-    participant L as ManagerLibrary\workflowy\
-    S->>W: node.export sealed program root (private temp file, then os.link)
-    W->>L: verified JSON file (records compared with the pre-export read)
-    D->>W: system.cache.refresh (only when a cut Dock holds frozen roots)
-    D->>W: node.export earlier-record Dock (output_file)
-    W->>L: verified JSON file (node_count checked against the ledger)
-    D->>W: system.cache.refresh (the one witness refresh of the batch)
-    D->>W: node.freeze.verify every frozen root (check_frozen)
-    S->>W: re-read subtree, compare with the export, check_sealed, check_frozen
-    D->>G: oc_freeze.archive_delete → checkpoint commits what is leaving
-    D->>W: node.delete (verified_export = the file, when frozen roots inside)
-    W-->>D: deleted, or refused (export_mismatch / frozen_target): nothing deleted
-    D->>W: system.archives.list (file state: dormant, then active)
-```
-
-A changed or unknown verify answer, a refresh that joined an earlier download, a short
-export or a failed Git checkpoint keeps the material live and is reported; a kept
-verified export is never overwritten (the next try writes `-retry-N`). Every verified
-archive file is decoded through `nexus_adapter.read_archive_export` (strict
-`{archive, nodes}` shape, unique string ids, UTF-8 BOM tolerated), never by a local
-whole-document parser.
-
-## Whole programs and old Manager Sessions
+## 2. Cross-store archive fences (`CH-A` `X16` and `CH-P` `X17`)
 
 ```mermaid
 flowchart LR
-    Seal["oc.sh seal / the App's Seal<br/>(oc_seal: Program Seal note + seal ledger)"]
-    SelfSeal["archive_batch: done quick program,<br/>quiet 2 days, no Room Keep mark, not paused<br/>→ self_seal"]
-    Stage["stage: export the sealed root<br/>to the Library (nexus_adapter.decode)"]
-    Commit["commit_staged after the witness refresh:<br/>verify, then archive_delete"]
-    Carry["oc.sh carry_forward (by hand)<br/>Room.holder('primary') + Room.tenures('primary')<br/>→ Planner → move_forward live work<br/>→ archive_block → archive_delete"]
-    Archive["ManagerLibrary\workflowy\*.json<br/>loaded into the daemon's memory"]
+    subgraph FENCE["ENGINE_SCHEMA step 11 (min_writer_version = 11 fences older engine <= 10 builds)"]
+        ACT["Conflicting writers:<br/>programs.birth · sessions.start · sessions.seat<br/>sessions.declare_socket · programs.reopen<br/>MarkStore.set_mark (program: keep / restoring star)"]
+        FAST{"Room.active_archive_operations<br/>(limit=1, tx=tx) empty?"}
+        OK_FAST["Pass with ZERO NEXUS preflight<br/>(offline fast path)"]
+        PRE["Preflight canonical lowercase 36-char UUID ancestry<br/>outside transaction -> X16 checks<br/>Room.active_archive_operations_by_handles(handles, tx)"]
+        X16{"UUID overlap with<br/>active archive_operations?"}
+        REF16["REFUSE archive_in_progress<br/>(or archive_preflight_unavailable)"]
+        X17{"programs.reopen / follow-up:<br/>Room.program_archive(P, tx)<br/>exists? (CH-P X17)"}
+        REF17["REFUSE program_archived<br/>(start new quick program citing archived handle)"]
+        COMMIT["Commit act"]
+    end
 
-    Seal --> Stage
-    SelfSeal --> Stage --> Commit --> Archive
-    Carry --> Archive
+    ACT --> FAST
+    FAST -- "yes (common case)" --> X17
+    FAST -- "no (reservation active)" --> PRE --> X16
+    X16 -- "yes" --> REF16
+    X16 -- "no" --> X17
+    X17 -- "yes" --> REF17
+    X17 -- "no" --> COMMIT
+    OK_FAST -. "no active reservations" .-> FAST
 ```
 
-A quick program is never cut: it leaves whole once sealed. A full program's root stays
-live while its ripe frozen pages leave; it leaves whole only when sealed. A Keep is read
-strictly from `Room.marks(kind="keep")` — never from `oc_pins.SessionPins` — and an
-unreadable or unmigrated store fails closed instead of sealing around a Keep it cannot
-see. `carry_forward` is not in the timer: a Manager runs it, dry run first. It names the
-current primary's record Dock through `Room.holder("primary")` and
-`Room.tenures("primary")`, takes each root's live blockers from
-`oc_freeze.live_sessions` on `Room`, and decodes the block's witness export through
-`nexus_adapter`; it moves live work into one container and archives the rest into one
-verified file.
+## 3. Retained modules and retired scripts
 
-## What grows, and what is unbounded today
-
-- The live Workflowy tree shrinks only by these paths; a program whose facts cannot be
-  read (for example a live session's socket that resolves to no node) is held whole.
-- Every archive file stays loaded in the daemon's memory (the warm tier); nothing here
-  moves old files to a cold tier.
-- The local receipts (`cuts.jsonl`, `daily/daily-*.json`, `daily/schedule/`, the
-  `archive-notice/1` files and their evidence) are kept; no code in this area thins them.
+- **Kept/rebuilt modules:** `oc_freeze.py` (loud `freeze_node`/`pin_node`, `archive_delete`), `oc_archive_cut.py` (`apply_cut`, `export_cut_dock`, `ledger_repair`, `cuts.jsonl` loud failures), `oc_archive_sealed.py` (`export_sealed_root`, `--seed-c7`), `oc_archive_daily.py` (`oc-archive-daily.{service,timer}`, `pause`-class, daily/carry count retention `§3.9.7`), `oc_carry_forward.py`, `oc_archive_inventory.py`, `oc_archive.py` (`measure_cache`, `measure_trimming`), `oc_seal_status.py`, `oc_pins.py`, `oc_sessions.py`, `oc_dev_artifacts.py`.
+- **Deleted whole:** `oc_freeze_sweep.py`, `oc_archive_schedule.py`, `oc_archive_alerts.py`, `oc_registry.py`, `oc_binding.py`, `oc_freeze.activity` (zero Workflowy write-log reading and zero record-kind metadata per Dan `[ap:ERM79I]`).
