@@ -730,11 +730,26 @@ def test_field_rows_name_each_column_once():
     with DEFAULT_OWNERSHIP_CONFIG.open("rb") as fh:
         data = tomllib.load(fh)
 
-    # P1's actors stay intact; F4 adds the optimizer job with its declared close act.
+    # P1's 9 B4 jobs + F4's optimizer + Unit 4 4b+4c's engine-alert & infra-watch (12 landed actors).
+    expected_actors = {
+        "oc-boom.service": ("job:oc-boom", ["own_failure", "notice"]),
+        "oc-allocator-loop.service": ("job:oc-allocator-loop", ["own_failure"]),
+        "oc-memory-cap-watch.service": ("job:oc-memory-cap-watch", ["own_failure", "notice"]),
+        "oc-tripwire.service": ("job:oc-tripwire", ["own_failure", "notice"]),
+        "usage-db-build.service": ("job:usage-db-build", ["own_failure", "notice"]),
+        "oc-upgrade-watch.service": ("job:oc-upgrade-watch", ["own_failure", "notice"]),
+        "oc-base-warm.service": ("job:oc-base-warm", ["own_failure", "warm_prompt"]),
+        "oc-engine-daily.service": ("job:oc-engine-daily", ["own_failure", "scheduled_start", "close"]),
+        "oc-mem-claims.service": ("job:oc-mem-claims", ["own_failure", "scheduled_start", "close"]),
+        "oc-optimizer.service": ("job:oc-optimizer", ["own_failure", "notice", "scheduled_start", "close"]),
+        "oc-engine-alert.service": ("job:oc-engine-alert", ["own_failure", "notice"]),
+        "oc-infra-watch.service": ("job:oc-infra-watch", ["own_failure", "notice"]),
+    }
     raw_actors = data.get("non_session_actors")
-    assert isinstance(raw_actors, list) and len(raw_actors) == 10
+    assert isinstance(raw_actors, list) and len(raw_actors) == 12
     loaded_actors = load_non_session_actors(DEFAULT_OWNERSHIP_CONFIG)
-    assert len(loaded_actors) == 10
+    assert len(loaded_actors) == 12
+    assert {u: (row["id"], row["acts"]) for u, row in loaded_actors.items()} == expected_actors
     assert {u for u, row in loaded_actors.items() if "close" in row["acts"]} == {
         "oc-engine-daily.service", "oc-mem-claims.service", "oc-optimizer.service",
     }

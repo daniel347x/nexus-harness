@@ -77,7 +77,7 @@ def test_job_and_app_attested_by_system_unit_cgroup(tmp_path):
         "job", "oc-boom",
     )
 
-    # 2. Production config lists the 9 B4 jobs plus F4's optimizer (app stays excluded per CQ-1=(a)).
+    # 2. Production config lists the 9 B4 jobs + F4's optimizer + Unit 4 4b+4c's engine-alert & infra-watch (app stays excluded per CQ-1=(a)).
     raw_prod = tomllib.load(DEFAULT_OWNERSHIP_CONFIG.open("rb"))
     expected_jobs = {
         "oc-boom": ["own_failure", "notice"],
@@ -90,9 +90,11 @@ def test_job_and_app_attested_by_system_unit_cgroup(tmp_path):
         "oc-engine-daily": ["own_failure", "scheduled_start", "close"],
         "oc-mem-claims": ["own_failure", "scheduled_start", "close"],
         "oc-optimizer": ["own_failure", "notice", "scheduled_start", "close"],
+        "oc-engine-alert": ["own_failure", "notice"],
+        "oc-infra-watch": ["own_failure", "notice"],
     }
     actors = load_non_session_actors()
-    assert len(raw_prod["non_session_actors"]) == 10
+    assert len(raw_prod["non_session_actors"]) == 12
     assert set(actors.keys()) == {f"{u}.service" for u in expected_jobs}
     for bare, acts in expected_jobs.items():
         cg = _make_cgroup(tmp_path, f"0::/system.slice/{bare}.service\n", name=f"cg_{bare}")
