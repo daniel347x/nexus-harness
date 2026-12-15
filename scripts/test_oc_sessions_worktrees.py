@@ -101,3 +101,43 @@ def test_parse_worktree_list():
     assert [w["worktree"] for w in ws] == ["/r/p", "/r/p-wt", "/r/p-x"]
     assert ws[1]["branch"] is None and "detached" in ws[1] and ws[1]["locked"] == "busy"
     assert ws[2]["branch"] == "exp/x" and "prunable" in ws[2]
+
+
+def test_worktree_rows_reads_room_dev_roots(repos, tmp_path):
+    import os
+    from engine.dev_roots import schema as dev_roots_schema
+    from engine.room import Room
+    from engine.state import schema as state_schema
+    from engine.store import Store
+
+    root, wt = repos
+    store = Store.open(tmp_path / "wt-room.sqlite3")
+    try:
+        state_schema.ensure(store)
+        dev_roots_schema.ensure(store)
+        with store.write("dev_roots") as tx:
+            tx.execute(
+                "INSERT INTO dev_roots(root_path, program, kind, repo_path, state, created_by, created_at) "
+                "VALUES (?, '[ap:PROG01]', 'worktree', ?, 'active', 'ses_owner', '2026-12-15T00:00:00Z')",
+                (os.path.realpath(wt["dirty"]), os.path.realpath(root / "proj")),
+            )
+            tx.execute(
+                "INSERT INTO dev_roots(root_path, program, kind, repo_path, state, created_by, created_at, removed_at, removed_by) "
+                "VALUES (?, '[ap:PROG02]', 'worktree', ?, 'removed', 'ses_old', '2026-12-15T00:00:00Z', '2026-12-15T01:00:00Z', 'ses_old')",
+                (os.path.realpath(wt["landed"]), os.path.realpath(root / "proj")),
+            )
+
+        rows = S.worktree_rows(repos=("proj",), root=str(root), room=Room.over(store))
+        r = by_branch(rows)
+        assert r["dirty"]["owner"] == "[ap:PROG01] · by ses_owner"
+        assert r["landed"]["owner"] == "not recorded"  # removed row is not active ownership
+        assert r["unique"]["owner"] == "not recorded"
+
+        class _FailRoom:
+            def dev_roots(self, **_kwargs):
+                return {"ok": False, "code": "unknown_coverage", "error": {"message": "missing table"}}
+
+        with pytest.raises(S.SessionsReadError, match="Room.dev_roots"):
+            S.worktree_rows(repos=("proj",), root=str(root), room=_FailRoom())
+    finally:
+        store.close()

@@ -1,59 +1,121 @@
-"""Unit 7 checkpoint 7e tests for U7-P11 rebuilt oc_dev_artifacts."""
+"""Unit 7 checkpoint 7i-c tests for U7-P11 rebuilt oc_dev_artifacts over dev_roots (Design §3.9.10)."""
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 
 import pytest
 
+from engine.dev_roots import schema as dev_roots_schema
+from engine.mark import schema as mark_schema
+from engine.state import schema as state_schema
+from engine.store import Store
 import oc_dev_artifacts as D
 
 
-def test_verbs_refuse_dev_roots_pending_design_rev(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
-    victim = tmp_path / "scratch-root"
-    victim.mkdir()
-    marker = victim / "keep.txt"
-    marker.write_text("still here", encoding="utf-8")
+def _seed_cli_store(eng_dir: Path) -> None:
+    store = Store.open(eng_dir / "engine.sqlite3")
+    try:
+        state_schema.ensure(store)
+        mark_schema.ensure(store)
+        dev_roots_schema.ensure(store)
+        with store.write("state") as tx:
+            tx.execute(
+                """INSERT INTO programs (
+                    id, kind, title, started_at, started_by, excluded_families,
+                    paused_until, stance, stance_note, stance_until, stance_at, stance_by,
+                    lifecycle, sealed_at, sealed_by, pause_why, pause_ref,
+                    notes_ap, skyview, brief, project_map
+                ) VALUES (
+                    '[ap:PROG01]', 'full', 'Demo', 100.0, 'ses_cli', NULL,
+                    NULL, NULL, NULL, NULL, NULL, NULL,
+                    'sealed', 101.0, 'ses_cli', NULL, NULL,
+                    NULL, NULL, NULL, NULL
+                )"""
+            )
+            tx.execute(
+                """INSERT INTO sessions (
+                    id, engine, program, socket, parent, role,
+                    model, requested_model, requested_ladder, requested_rung,
+                    generation, pid, pid_start, boot_id, binding_sha256,
+                    spool, read_offset, seat, seat_number, holds_seat, seat_input,
+                    covered_seq, stop_kind, stopped_at,
+                    context_tokens, context_window, context_at,
+                    started_at, started_by_job, close_requested_at, close_requested_by,
+                    engine_session_id, program_kind, transcript_path, run_dir, run_scope,
+                    drained_generation, close_on_done, label, excluded_families, prompt_source
+                ) VALUES (
+                    'ses_cli', 'opencode', '[ap:PROG01]', NULL, NULL, 'worker',
+                    'm', NULL, NULL, NULL,
+                    NULL, NULL, NULL, NULL, NULL,
+                    NULL, NULL, NULL, NULL, 0, NULL,
+                    0, NULL, NULL,
+                    NULL, NULL, NULL,
+                    100.0, NULL, NULL, NULL,
+                    NULL, 'program', NULL, NULL, NULL,
+                    NULL, 0, NULL, NULL, NULL
+                )"""
+            )
+    finally:
+        store.close()
 
-    with pytest.raises(D.DevRootsPendingError) as err_add:
-        D.add("[ap:PROG01]", str(victim), kind="scratch", apply=True)
-    assert err_add.value.code == "dev_roots_pending_design_rev"
 
-    with pytest.raises(D.DevRootsPendingError) as err_clean_prog:
-        D.clean("[ap:PROG01]", apply=True)
-    assert err_clean_prog.value.code == "dev_roots_pending_design_rev"
+def test_dev_artifacts_cli_add_list_clean_over_isolated_store(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    eng_dir = tmp_path / "eng"
+    eng_dir.mkdir()
+    _seed_cli_store(eng_dir)
 
-    with pytest.raises(D.DevRootsPendingError) as err_clean_path:
-        D.clean(path=str(victim), apply=True)
-    assert err_clean_path.value.code == "dev_roots_pending_design_rev"
+    repos_root = tmp_path / "repos"
+    scratch_root = repos_root / "oc-scratch"
+    victim = scratch_root / "scratch-root"
+    victim.mkdir(parents=True)
+    (victim / "keep.txt").write_text("temp", encoding="utf-8")
+    fake_proc = tmp_path / "fake-proc"
+    fake_proc.mkdir()
 
-    rc_add = D.main(["add", "[ap:PROG01]", str(victim), "--apply"])
-    assert rc_add == 1
-    out_add = json.loads(capsys.readouterr().err)
-    assert out_add["ok"] is False
-    assert out_add["code"] == "dev_roots_pending_design_rev"
-    assert out_add["verb"] == "add"
+    monkeypatch.setenv("OC_ENGINE_DIR", str(eng_dir))
+    monkeypatch.setenv("OPENCODE_SESSION_ID", "ses_cli")
+    monkeypatch.setattr(D, "_default_repos_root", lambda: os.path.realpath(repos_root))
+    monkeypatch.setattr(D, "_default_scratch_root", lambda: os.path.realpath(scratch_root))
+    real_proc = D.check_proc_in_use
+    monkeypatch.setattr(D, "check_proc_in_use", lambda rp, **kw: real_proc(rp, proc_root=fake_proc, self_pid=9999))
 
-    rc_clean = D.main(["clean", "[ap:PROG01]", "--apply"])
-    assert rc_clean == 1
-    out_clean = json.loads(capsys.readouterr().err)
-    assert out_clean["ok"] is False
-    assert out_clean["code"] == "dev_roots_pending_design_rev"
-    assert out_clean["verb"] == "clean"
+    assert D.main(["add", "--program", "[ap:PROG01]", "--kind", "scratch", "--path", str(victim)]) == 0
+    out_add = json.loads(capsys.readouterr().out)
+    assert out_add["ok"] is True
+    assert out_add["state"] == "active"
+    assert out_add["root_path"] == os.path.realpath(victim)
 
-    rc_clean_path = D.main(["clean", "--path", str(victim), "--apply"])
-    assert rc_clean_path == 1
-    out_path = json.loads(capsys.readouterr().err)
-    assert out_path["ok"] is False
-    assert out_path["code"] == "dev_roots_pending_design_rev"
+    assert D.main(["list", "--program", "[ap:PROG01]"]) == 0
+    out_list = json.loads(capsys.readouterr().out)
+    assert len(out_list["items"]) == 1
+    assert out_list["items"][0]["root_path"] == os.path.realpath(victim)
 
-    # Nothing on disk was touched or removed.
+    # Dry run keeps directory on disk.
+    assert D.main(["clean", "[ap:PROG01]"]) == 0
+    out_dry = json.loads(capsys.readouterr().out)
+    assert out_dry["apply"] is False
+    assert len(out_dry["would_remove"]) == 1
     assert victim.exists()
-    assert marker.read_text(encoding="utf-8") == "still here"
+
+    # Apply removes scratch directory and updates dev_roots state='removed'.
+    assert D.main(["clean", "[ap:PROG01]", "--apply"]) == 0
+    out_apply = json.loads(capsys.readouterr().out)
+    assert out_apply["apply"] is True
+    assert len(out_apply["removed"]) == 1
+    assert not victim.exists()
 
 
-def test_no_prose_title_or_calendar_body_remains() -> None:
+def test_no_pending_stub_or_legacy_prose_body_remains() -> None:
     for removed in (
+        "PENDING_CODE",
+        "PENDING_MESSAGE",
+        "DevRootsPendingError",
         "LIST_NAME",
         "REPOS_ROOT",
         "development_list",
@@ -72,13 +134,15 @@ def test_no_prose_title_or_calendar_body_remains() -> None:
         "local_path",
         "git",
     ):
-        assert not hasattr(D, removed), f"oc_dev_artifacts must not keep vetoed symbol {removed}"
+        assert not hasattr(D, removed), f"oc_dev_artifacts must not keep retired symbol {removed}"
 
     source = Path(D.__file__).read_text(encoding="utf-8")
     for forbidden in (
+        "dev_roots_pending_design_rev",
+        "DevRootsPendingError",
+        "record_kind",
         "timeout=",
-        "shutil.rmtree",
-        "subprocess",
+        "time.sleep",
         "date.fromisoformat",
         "project_maps_location",
         "oc_seal_status",
