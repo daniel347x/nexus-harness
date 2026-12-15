@@ -1443,7 +1443,7 @@ class ProgramCards:
     #   id=program-cards@ProgramCards.stop,
     #   slice_labels=opc-basic,opc-pane,opc-desk-delivery,
     #   kind=ast,
-    #   comment=Verify a bound Conductor's Room hold, then record a turn-end stop episode in prog_records through ProgRecords.record_stop, which keeps the exact episode anchor, mixed-anchor refusal, idempotent counting and the matching open waits' anchor update in the same prog transaction. No program flock and no JSON write; the engine watch stays the caller and Workflowy is untouched.,
+    #   comment=Records a turn-end stop episode in prog_records via ProgRecords.record_stop after verifying a bound Conductor Room hold (production Before, origin/main 2e344e4ea; no flock, JSON, or Workflowy write). Inactive on staging d2/part2 where engine.meta.rules is deleted and ProgRecords is narrowed to the 7 EXTENDED_KINDS.,
     # ]
     def stop(self, root, *, at, identity, since, by, close=None):
         """Local-only (§6.5): the record after the stop (the shared display view), or None when the program has no card
@@ -1479,7 +1479,7 @@ class ProgramCards:
     #   id=program-cards@ProgramCards.scheduled_wait,
     #   slice_labels=opc-basic,opc-pane,opc-desk-delivery,
     #   kind=ast,
-    #   comment=Schedule or clear the program's one-shot scheduled wait by delegating strictly to typed_wait(wait_kind='scheduled_event'): --until sets it and --clear ends it, so the wait row and its prog-wait wake commit in ONE atomic ("prog","msg") transaction inside ProgRecords, with no program flock and no JSON write.,
+    #   comment=Schedules or clears a program's one-shot scheduled_event wait by delegating to typed_wait (production Before, origin/main 2e344e4ea: atomic ("prog","msg") wait and prog-wait wake in ProgRecords). Inactive on staging d2/part2 where ProgRecords wait writers and engine.meta.rules/Seats are removed.,
     # ]
     def scheduled_wait(self, root, *, until=None, why=None, clear=False, by=None):
         """Local-only: set (``until``, epoch seconds) or clear this program's scheduled-event wait. → the card record
@@ -1490,7 +1490,7 @@ class ProgramCards:
     #   id=program-cards@ProgramCards.typed_wait,
     #   slice_labels=opc-basic,opc-pane,opc-desk-delivery,
     #   kind=ast,
-    #   comment=Verify a bound Conductor's Room hold, then write one typed wait in prog_records: a Docket decision through ProgRecords.upsert_decision_wait (immutable conversion provenance, exact restatements write nothing, an ended wait is never reopened) or, with wait_kind='scheduled_event'/--until/--clear, the scheduled wait and its prog-wait wake in ONE ("prog","msg") transaction. No program flock, no JSON write, Workflowy untouched.,
+    #   comment=Writes one typed wait in prog_records after verifying a bound Conductor Room hold in production Before (origin/main 2e344e4ea): Docket decision via ProgRecords.upsert_decision_wait or scheduled_event wait + prog-wait wake in one ("prog","msg") transaction. Inactive on staging d2/part2 where engine.meta.rules, Seats, and ProgRecords wait writers are removed.,
     # ]
     def typed_wait(self, root, *, decision=None, ref=None, since=None, by=None, from_key=None, ended=None,
                    wait_kind='decision', until=None, reason=None, why=None, clear=False, wait_id=None):

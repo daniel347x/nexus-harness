@@ -4,22 +4,58 @@
 writers, the Mail mirror, readers, and the Level-5 search cache derived from it), beside
 `opc-memory` ([memory stores](opc-memory.md), [Desk start & commands](opc-desk.md)),
 `opc-export` ([nexus-data lock](opc-export.md)), and `opc-desk-delivery`.
-**Drawn from:** `erd/post-flip-train-s1` at `ef083cd7` (2026-12-10), carrying the `main`
-baseline at `d1010077` (post-D-4 cutover): Desk rulings live in the engine's one SQLite
-store (`engine.sqlite3`, module `desk`), and the retired Git ruling files are read-only
-history under `nexus-data/memory/archive/rulings-pre-db/` (with
-`desk-modes-pre-db.yaml`).
+**Committed source identity (Production Before vs. Staging — read before citing):**
+- **Production Before (the running architecture drawn in the three diagrams below):** `origin/main` at
+  `2e344e4ea961fde37764cc54e2d5cafd426c46a8` (tree `c6eb9bb15657e89505a3ffd689638ef7a72792d5`), verified directly from
+  `git show 2e344e4ea:<path>` (post-D-4 Desk cutover, post-W2-C Mail cutover, W3-A Docket wiring, and P4 typed Grill Me
+  proxy tables): Desk rulings live in the engine's one SQLite store (`engine.sqlite3`, module `desk`), and the retired
+  Git ruling files are read-only history under `nexus-data/memory/archive/rulings-pre-db/` (with
+  `desk-modes-pre-db.yaml`).
+- **Staging build (`d2/part2` / `origin/d2/int-w3` at `6faeb5fc4c69891d85d6eaa115f0852c9766d44d`, tree
+  `00f586742e12c329da53db7191d108b72cd18013`):** the staging line keeps `desk` schema v3 and rebuilt `Room.rulings`,
+  while deliberately deleting `engine/seats/batch.py`, `engine/seats.Seats`, `engine/meta/*`, `Room.desk_cards`,
+  `Room.mail_health`, and `ProgRecords.seal`, and rebuilding `engine.msg.Mail` over core `state.messages`. The diagrams
+  below draw the **Production Before (`2e344e4ea`)**, never the inactive staging build (`6faeb5fc4`); see §0 for the
+  exact staging boundary.
 **Scope:** where Desk rulings and card notices are written, queued, delivered, and read
-after D-4: the `desk_*` tables and their `engine.desk` API (`scripts/engine/desk/`), the
-Level-5 search cache derived from them (`index.sqlite3`, 730-day window), every live caller
-in `oc_desk.py`, `l45_files.py` and the App's `DeskHistory`, and the Mail delivery seam. The
+in Production Before (`2e344e4ea`): the `desk_*` tables and their `engine.desk` API (`scripts/engine/desk/`), the
+Level-5 search cache derived from them (`index.sqlite3`, 730-day window), every caller
+in `oc_desk.py`, `l45_files.py`, `oc_engine.py`, `Room`, and the App's `DeskHistory`, and the Mail delivery seam. The
 pre-cutover design history and its deletion tests live in the program record ([ap:TE5SN4])
 and the cleared design [ap:3TBSI8] rev 9.
 
-## What the cutover changed
+## 0. Staging status on `d2/part2` (`origin/d2/int-w3` at `6faeb5fc4`)
+
+Do not read the Production Before diagrams below as running on `d2/part2` (`6faeb5fc4`). On the staging line:
+- **Kept / rebuilt and active:** `engine.store.SCHEMA_CODE_VERSIONS` keeps `"desk": (3, "kept")` (while marking
+  `seats.queue`, `msg`, `dk`, `meta.*`, and `sb.*` as `retired`); `scripts/engine/desk/schema.py` and pure
+  `ruling_to_dict` stay intact; `Room.rulings` (`scripts/engine/room.py:2351`, rebuilt in Unit 2 2b) reads
+  `desk_rulings` and its four child tables directly in one read-only snapshot via `ruling_to_dict(..., delivery=None)`
+  without instantiating `Desk` or querying retired `msg_messages`.
+- **Deleted on staging:** `scripts/engine/seats/*` except `__init__.py` and `forks.py` (Unit 8 8c, `b39b91edf` —
+  specifically `batch.py` / `batch.confirm_offer`, `watch.py`, `queue.py`, `policy.py`, `Seats`); all 19 files of
+  `scripts/engine/meta/*` (Unit 8 8c); `Room.desk_cards` and `Room.mail_health` (Unit 2 2b; `Room.cards` now serves
+  `prog_cards` only); `ProgRecords.seal` (Unit 5; core `engine.state.programs.seal` owns program seal on `d2/part2`).
+- **Rebuilt incompatibly ahead of F6/U8-P8:** `scripts/engine/msg/store.py` (`Mail`) was rebuilt by Unit 4 4a
+  (`4c62de795`) over `Store.write("state")` (`Mail(store, *, clock=time.time)`) with no `Mail.ensure`, `Seats` arg,
+  `desk_mirror`, `require_live`, or `return_for_seal`.
+- **Deliberately inactive / unported on staging (left for their owning F6 / U8-P8 units):**
+  - `scripts/oc_desk.py`: top-level `from engine.seats import Seats` (`:42`) fails on import; `_open_live_desk` (`:335`),
+    `_open_docket_and_mail` (`:346`), and `cmd_wake` (`:819`) invoke legacy `Mail`/`Seats`; `cmd_run` imports deleted
+    `engine.seats.batch` (`:470`, `:503`, `:510`); proxy wait imports deleted `engine.meta.opencode.outcome` (`:1737`).
+  - `scripts/engine/desk/store.py`: `Desk.reader()` avoids `seats` imports, but lazy imports `from ..seats import watch`
+    (`:216`), `from ..seats import Seats` (`:482`), and `from ..seats.batch import confirm_offer` (`:766`) plus legacy
+    `("desk","msg")` / `("desk","dk","msg")` writes are inactive until ported.
+  - `scripts/engine/desk/sweep.py`: `seats_batches` query (`:50–62`) and `from ..meta import index` (`:87`) are inactive.
+  - `scripts/oc_engine.py` (`desk_health_reading:965`): calls removed `Room.mail_health`.
+  - `scripts/memory/seats.py` (`start_seat:112,153`): imports deleted `engine.meta.vocab`.
+  - `scripts/engine/dk/store.py`: legacy Docket (`dk` marked `retired` in `SCHEMA_CODE_VERSIONS`).
+
+## 1. Production Before summary (`origin/main` `2e344e4ea`)
 
 - **One authority.** `desk_*` tables in the engine SQLite database own rulings, runs,
-  delivery rows, modes, counters, fates, and the immutable `desk_seq_log` witness. No Desk
+  modes, counters, fates, typed Grill Me proxy rounds/answers, and the immutable `desk_seq_log` witness (retired
+  `desk_deliveries` is in `RETIRED_TABLES`, with Mail's `msg_messages` owning deliveries). No Desk
   command reads or writes the retired Git ruling store, and the pre-cutover local ruling
   cache is gone.
 - **No nexus-data writer path for Desk.** Rulings no longer commit through
@@ -51,13 +87,13 @@ and the cleared design [ap:3TBSI8] rev 9.
   skipped, `dan`/`desk`/non-canonical senders to `manager`), and `Docket.close_for_seal`
   supersedes exactly the program-bound `outcome IN ('settled','going-ahead','decided','returned')`
   rulings 1:1, leaving open `to-dan`/`to-manager` cards untouched and stranding no `'pending'`.
-- **Invariants kept.** `Store.write(module)` single-module-per-transaction isolation and
+- **Invariants kept (at `2e344e4ea`).** `Store.write(module | tuple)` declared-module transaction isolation and
   `Store.read_snapshot()`; Program Core (`meta_*`) strictly read-only; `ProgramCards` the
   sole local card writer; no blind resend, and a pending Mail row a fate supersedes is
   withdrawn, never re-sent; zero Desk I/O on the 5 s `Keeper.run_pass` or read-only
   `oc-engine-check.timer`.
 
-### Store architecture (1 authority + 1 derived search cache)
+### Store architecture — Production Before (`origin/main` `2e344e4ea`; not running on `d2/part2` `6faeb5fc4`)
 
 ```mermaid
 flowchart TB
@@ -71,7 +107,7 @@ flowchart TB
         SWEEP["oc-desk-sweep.timer (1 min, watched by oc-engine-check JOBS)<br/>fast indexed scan only -> offer-acceptance transfer + spawns detached units:<br/>oc-desk-explain · abandoned-run check"]
     end
 
-    subgraph SHARED["Engine Room shared SQLite DB (WSL ext4, WAL, synchronous=FULL, Group A online backup)"]
+    subgraph SHARED["Engine Room shared SQLite DB (WSL ext4, WAL, synchronous=FULL, Group N online backup)"]
         SEATS[("seats_* (module 'seats')<br/>seats_batches: batch.confirm_offer latch on typed desk_state / offer_token / offer_accepted_at_ms;<br/>seats.prune_queue retains accepted offer until desk_runs.offer_accepted_at_ms set")]
         subgraph DESKMOD["desk_* slice (module 'desk', scripts/engine/desk/)"]
             HOT[("Hot operational tables<br/>desk_rulings (PK ruling_id, partial UNIQUE live_item(run_id,item_ref),<br/>partial idx open_cards & settled, UNIQUE updated_seq,<br/>nullable FK decision_id -> Docket)<br/>desk_seq_log (immutable PK seq -> chain_hash witness)<br/>desk_runs (offer_accepted_at_ms, partial idx pending_acceptance) · desk_run_items<br/>desk_proxy_rounds · desk_proxy_answers (P4 typed Grill Me; UNIQUE round_id)<br/>desk_deliveries DROPPED at W2-C (its Mail rows are msg_messages)<br/>desk_modes · desk_counters (cutover_state) · desk_import_errors")]
@@ -126,10 +162,10 @@ flowchart TB
     L5ING -.->|"structured notes & evidence"| COLD
     L5ING -->|"under ingest.lock"| IDX
     MEM -.->|"open_reader (RO)"| IDX
-    META -.->|"future Docket reads"| HOT
+    META -.->|"Docket / Program Core reads"| HOT
 ```
 
-### Write and read sequence
+### Write and read sequence — Production Before (`origin/main` `2e344e4ea`)
 
 ```mermaid
 sequenceDiagram
@@ -162,7 +198,7 @@ sequenceDiagram
     I->>API: Store.read_snapshot(): verify (store_id, desk_seq_log[l5_seq].chain_hash) -> SELECT WHERE updated_seq > l5_desk_seq ORDER BY updated_seq LIMIT B
 ```
 
-### Moot settlement and seal convergence (one ruling identity)
+### Moot settlement and seal convergence — Production Before (`origin/main` `2e344e4ea`)
 
 Every path that ends a ruling's life writes the same `desk_rulings.delivery_state` in the same transaction as its
 Mail row and its Docket fate; nothing is left for a sweeper to reconcile, and a repeat is a no-op.
@@ -193,22 +229,22 @@ flowchart LR
 
 ## The curated slice (`opc-desk-rulings`)
 
-Forty-six symbols carry `opc-desk-rulings` (43 production entry points plus 3 acceptance-test
-entry points), kept alongside `opc-memory` / `opc-export` / `opc-desk-delivery` /
-`opc-engine` where already present.
+- **Production Before (`origin/main` `2e344e4ea`):** **47 blocks across 14 files** (44 production entry points across 13 files plus 3 acceptance-test entry points in `scripts/test_pre_d4_lg58_lg59_acceptance.py`, excluded from live source-map renders by `.nexusignore`).
+- **Staging (`d2/part2` / `origin/d2/int-w3` `6faeb5fc4`):** **46 blocks across 14 files** (43 production entry points + 3 acceptance-test entry points): `engine/room.py` removed `Room.desk_cards` and dropped `opc-desk-rulings` from `Room.cards` (keeping rebuilt `Room.rulings`), while `oc_desk.py` gained `_open_live_desk`.
 
-| File | Symbols |
-|---|---|
-| `scripts/engine/desk/store.py` | `Desk`, `ruling_to_dict`, `message_key`, `delivery_valid`, `project_delivery_state`, `mirror_mail`, `claim_proxy_round`, `record_proxy_answers` |
-| `scripts/engine/desk/schema.py` | `ensure` |
-| `scripts/engine/desk/sweep.py` | `sweep` |
-| `scripts/oc_desk.py` | `cmd_run`, `cmd_rule`, `cmd_finish`, `cmd_cards`, `cmd_settled`, `cmd_history`, `_report_view`, `_ExplainCard`, `cmd_explain`, `cmd_mode`, `cmd_fate`, `ingest_level5`, `proxy_context`, `main` |
-| `scripts/memory/l45_files.py` | `ruling_document`, `_rebuild_rulings`, `ingest_rulings` |
-| `scripts/memory/formats.py` | `render_ruling`, `parse_ruling_file` |
-| `scripts/memory/retention.py` | `prune`, `trim_desk_runs` |
-| `scripts/memory/store.py` | `open_index`, `open_reader`, `Index.commit` |
-| `scripts/memory/claims.py` | `read_topics`, `cmd_claim_add` |
-| `scripts/oc_mem.py` | `status_data`, `main` |
-| `scripts/oc_engine.py` | `desk_health_reading` |
-| `transcription-pane/desk_history.py` | `DeskHistory` |
-| `scripts/test_pre_d4_lg58_lg59_acceptance.py` | `test_lg58_locks_hold_run_lock_exclusively_and_release`, `test_lg58_real_four_lock_acquisition_order`, `test_lg59_program_bar_preserves_custom_mode_without_yaml` |
+| File | Symbols (`2e344e4ea` Production Before) | Staging status at `6faeb5fc4` |
+|---|---|---|
+| `scripts/engine/desk/store.py` | `message_key`, `_ruling_id_from_mail`, `delivery_valid`, `project_delivery_state`, `mirror_mail`, `ruling_to_dict`, `Desk`, `claim_proxy_round`, `record_proxy_answers` (9) | Unchanged; write/Mail/offer paths inactive until ported (§0) |
+| `scripts/engine/desk/schema.py` | `ensure` (1) | Active (`desk:3` kept) |
+| `scripts/engine/desk/sweep.py` | `sweep` (1) | Unchanged; inactive (`seats_batches` & deleted `engine.meta.index`) |
+| `scripts/engine/room.py` | `Room.desk_cards`, `Room.rulings`, `Room.cards` (3) | Rebuilt: only `Room.rulings` remains (`desk_cards` removed; `cards` dropped tag) (1) |
+| `scripts/oc_desk.py` | `cmd_run`, `ingest_level5`, `cmd_rule`, `cmd_finish`, `cmd_wake`, `cmd_cards`, `cmd_settled`, `cmd_history`, `_report_view`, `_ExplainCard`, `cmd_explain`, `cmd_mode`, `cmd_fate`, `proxy_context`, `main` (15) | + `_open_live_desk` (16 total); inactive on import (`:42` `Seats`, `:470` `batch`, legacy `Mail`) |
+| `scripts/memory/l45_files.py` | `ruling_document`, `_rebuild_rulings`, `ingest_rulings` (3) | Unchanged (reads `Desk.reader()`) |
+| `scripts/memory/formats.py` | `render_ruling`, `parse_ruling_file` (2) | Unchanged (pure) |
+| `scripts/memory/retention.py` | `prune`, `trim_desk_runs` (2) | Unchanged (reads `Desk.reader()`) |
+| `scripts/memory/store.py` | `Index.commit`, `open_index`, `open_reader` (3) | Unchanged |
+| `scripts/memory/claims.py` | `cmd_claim_add` (1) | Unchanged |
+| `scripts/oc_mem.py` | `status_data`, `main` (2) | Unchanged |
+| `scripts/oc_engine.py` | `desk_health_reading` (1) | Inactive (calls removed `Room.mail_health`) |
+| `transcription-pane/desk_history.py` | `DeskHistory` (1) | Unchanged (subprocesses `oc.sh desk`) |
+| `scripts/test_pre_d4_lg58_lg59_acceptance.py` | `test_lg58_locks_hold_run_lock_exclusively_and_release`, `test_lg58_real_four_lock_acquisition_order`, `test_lg59_program_bar_preserves_custom_mode_without_yaml` (3) | Unchanged (test file; excluded from live source map) |

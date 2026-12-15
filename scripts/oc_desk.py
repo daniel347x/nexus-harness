@@ -312,7 +312,7 @@ def caller_allowed(run=None, *, caller_details=None, categories=("desk", "manage
 #   id=opc-memory@_open_live_desk,
 #   slice_labels=opc-memory,opc-desk-rulings,
 #   kind=ast,
-#   comment=Context manager opening the one live Desk authority (Desk.reader or writable Desk.open with Mail and desk_mirror=mirror_mail), enforcing require_live() so pre-cutover stores fail closed with exit 75.,
+#   comment=Context manager opening the live Desk authority (Desk.reader or writable Desk.open with legacy Mail(store, Seats(store), desk_mirror=mirror_mail)) and enforcing require_live() (exit 75 pre-cutover); reflects production Before (origin/main 2e344e4ea) and is inactive on staging d2/part2 (top-level Seats import deleted and Mail rebuilt on core state.messages).,
 # ]
 @contextlib.contextmanager
 def _open_live_desk(cfg, *, read_only: bool = False, desk=None):
@@ -400,7 +400,7 @@ def _desk_run_record(row: dict, run_items, reply_lines, *, none_accepted: bool =
 #   id=opc-memory@desk_run,
 #   slice_labels=opc-memory,opc-desk-delivery,opc-desk-rulings,
 #   kind=ast,
-#   comment=Starts one Desk batch on engine.desk inside the exact live gate: loads modes and the conversation feed, allocates the Desk label in the database, creates the run and every item payload, opens or reuses one Docket D- decision per accepted item in the same write, preallocates offered-run session and first-input ids, runs offer CAS (offering to claimed to accepted or released) on the engine store, and keeps only drafts/rounds scratch on disk (never run.json or cards.json). Every --json exit prints one canonical desk-run/1 record, and a late launcher receipt records its session without moving a run that already left starting.,
+#   comment=Starts one Desk batch on engine.desk inside the live gate (production Before, origin/main 2e344e4ea): loads modes and conversation feed, allocates the Desk label, creates the run/item rows and Docket D- decisions, preallocates offered-run session/first-input ids, runs offer CAS via engine.seats.batch.{claim_offer,release_offer,accept_offer}, keeps only drafts/rounds scratch on disk, and emits one desk-run/1 JSON record. Inactive on staging d2/part2 where engine/seats/batch.py and Seats are deleted.,
 # ]
 def cmd_run(args, cfg, *, start_seat=None, caller_details=None, conversation=None,
             engine_store=None, new_execution_id=None, desk=None):
@@ -606,7 +606,7 @@ def ingest_level5(cfg, *, spawn=None, argv=None):
 #   id=opc-memory@desk_rule,
 #   slice_labels=opc-memory,opc-desk-delivery,opc-desk-rulings,
 #   kind=ast,
-#   comment=Issues one Desk ruling straight into engine.desk inside the exact live gate: a delivering outcome fails closed on a Mail authority that is not live before anything is validated or written, then validates the draft, reads the run and its accepted item payload from the database, evaluates quotes through the read-only memory reader, and lets Desk.commit_ruling bind the Docket decision, allocate the DR id, compose the voice message with docket revision header, fence/supersede pending instructions, update card decider and enqueue the kind='ruling' Mail row atomically in one transaction (a withdrawn offer exits 1). Starts one detached level-5 ingest only when a new ruling was created.,
+#   comment=Issues one Desk ruling straight into engine.desk inside the live gate (production Before, origin/main 2e344e4ea): fails closed if legacy Mail is not live, validates the draft, evaluates quotes via read-only memory index, checks batch.confirm_offer, commits ruling + Docket decision + kind='ruling' Mail row atomically in one (desk, dk, msg) transaction (withdrawn offer exits 1), and spawns detached level-5 ingest on new issue. Inactive on staging d2/part2 where engine/seats/batch.py and Seats are deleted and Mail is rebuilt on core state.messages.,
 # ]
 def cmd_rule(args, cfg, *, caller_details=None, steer_fn=None, ingest=None, spawn=None, db=None,
              attention=None, engine_store=None, seats=None, look_fn=None, standing_fn=None, desk=None):
@@ -718,7 +718,7 @@ def cmd_rule(args, cfg, *, caller_details=None, steer_fn=None, ingest=None, spaw
 #   id=opc-memory@desk_finish,
 #   slice_labels=opc-memory,opc-desk-delivery,opc-desk-rulings,
 #   kind=ast,
-#   comment=Finishes one Desk run in engine.desk inside the exact live gate: reads the run and its rulings from the database, refuses while any accepted item still lacks a ruling (exit 1), enrolls explain when a card or shown ruling matches desk_reports.for, and lets Desk.finish_run commit the run's transition and its one kind='ruling' card notice atomically inside the single (desk, msg) transaction, after failing closed on a Mail authority that is not live, before spawning detached explain --write-report unless the crunch file pauses automatic reports (the run stays enrolled and owed). An already-finished run is an idempotent retry: no gate, no run rewrite, and Mail.send's key returns the existing notice instead of a second row.,
+#   comment=Finishes one Desk run in engine.desk inside the live gate (production Before, origin/main 2e344e4ea): refuses unruled accepted items (exit 1), enrolls explain for qualifying cards/shown rulings, commits the run transition and kind='ruling' card notice atomically in one (desk, msg) transaction via legacy Mail (idempotent if already finished), and spawns detached explain --write-report unless config/claude-crunch.json pauses automatic reports (absent at 2e344e4ea). Inactive on staging d2/part2 where batch.confirm_offer and Seats are deleted and Mail is rebuilt on core state.messages.,
 # ]
 def cmd_finish(args, cfg, *, caller_details=None, steer_fn=None, spawn=None, engine_store=None,
                seats=None, look_fn=None, standing_fn=None, desk=None):
@@ -811,7 +811,7 @@ def _finish_line(run, *, items=0, cards=0, shown=0, paused=False, notice_state=N
 #   id=opc-memory@desk_wake,
 #   slice_labels=opc-memory,opc-desk-delivery,opc-desk-rulings,
 #   kind=ast,
-#   comment=Schedules one Desk wake entirely in the mailbox: parses --at as an ISO-8601 UTC instant, reads the body from --file (stdin for -), normalizes a bare [ap:…] target to its program address and enqueues one kind='wake' message with not_before so the worker delivers it then; writes no shell file, timer or second delivery store.,
+#   comment=Schedules one Desk wake in the legacy mailbox (production Before, origin/main 2e344e4ea): parses --at ISO-8601 UTC, reads body from --file, normalizes bare [ap:...] targets, and enqueues one kind='wake' row with not_before via Mail(opened, Seats(opened), desk_mirror=mirror_mail) without shell files or timers. Inactive on staging d2/part2 where Seats is deleted and Mail is rebuilt on core state.messages.,
 # ]
 def cmd_wake(args, cfg):
     """Enqueue one not-before Desk wake in the mailbox; never writes a shell file."""
@@ -1401,7 +1401,7 @@ def cmd_mode(args, cfg, *, caller_details=None, desk=None):
 #   id=opc-memory@desk_fate,
 #   slice_labels=opc-memory,opc-desk-rulings,
 #   kind=ast,
-#   comment=Handles desk close, confirm, overrule and wipe: validates the DR id, then delegates the attested fate to Desk.record_fate with Docket and Mail wired so fate witness, ruling authority, docket.on_desk_fate mirror and withdrawal of superseded pending instructions commit in one transaction; a Desk caller may not override a Manager, Dan or legacy fate (exit 1).,
+#   comment=Handles desk close, confirm, overrule and wipe (production Before, origin/main 2e344e4ea): validates DR id and delegates attested fate to Desk.record_fate with Docket and legacy Mail wired so fate witness, ruling authority, docket.on_desk_fate mirror and withdrawal of superseded pending instructions commit in one transaction (Desk cannot override Manager/Dan/legacy fate, exit 1). Inactive on staging d2/part2 where oc_desk.py fails import on deleted Seats and dk/msg are retired.,
 # ]
 def cmd_fate(args, cfg, *, caller_details=None, desk=None):
     """Change only this command's fate fields through the Desk's attested authority."""
@@ -1783,7 +1783,7 @@ def _wait_for_proxy_turn_input(session: str, native_mid: str, *, deadline: float
 #   id=opc-memory@desk_ask_proxy,
 #   slice_labels=opc-memory,
 #   kind=ast,
-#   comment=Start or collect the run's Grill Me proxy from the typed desk_proxy_rounds and desk_proxy_answers rows through the existing memory launcher and backend-neutral wait owner: an exclusive claim commits the durable prompt text and the pre-minted native input identity before any host contact, a first round becomes dispatched only on a verified exact first-input receipt (a create-to-send kill is finished by oc_seat.finish_first_input and re-verified, an uncertain or unreadable receipt never resends), a collect on an already dispatched first round skips the claim and the launch and collects, a later round commits its rows and its one steer message in the same desk+msg transaction and its collect waits for that message's delivery and native input completion (OpenCode's own closing idle witness) so only that round's final non-empty reply is recorded, and collect records the answers idempotently with zero writes on a repeat while every round scratch file stays display only.,
+#   comment=Starts or collects Grill Me proxy rounds from typed desk_proxy_rounds and desk_proxy_answers (production Before, origin/main 2e344e4ea): commits durable prompt text and pre-minted input id before host contact, dispatches round 1 only on verified exact first-input receipt, commits later rounds with their steer message in one (desk, msg) transaction, waits on delivery and native completion (OpenCode via engine.meta.opencode.outcome), and records answers idempotently. Inactive on staging d2/part2 where Seats, engine.meta, and legacy Mail are deleted or rebuilt.,
 # ]
 def cmd_ask_proxy(args, cfg, *, caller_details=None, start_seat=None, follow_up=None, wait=None,
                   db=None, live_turns=None, desk=None):
@@ -2147,7 +2147,7 @@ def build_parser():
 #   id=opc-memory@desk_main,
 #   slice_labels=opc-memory,opc-desk-rulings,
 #   kind=ast,
-#   comment=Dispatches every live Desk handler onto engine.desk, plus the additive offline import-legacy with optional Step 4 Manager transition witnesses and the protocol-gated sweep. Keeps existing exits and maps both a Desk that is not live (CutoverNotLive) and a Mail authority that is not live (MailNotLive) to 75, a stale breaking-epoch build (StaleBuildError) to structured JSON {"ok": false, "error": {"code": "stale_build"}} and exit 75, and CutoverBlocked to 1; no legacy Git or Store 3 read precedes a command's own work.,
+#   comment=Dispatches all Desk CLI handlers onto engine.desk plus offline import-legacy and protocol-gated sweep (production Before, origin/main 2e344e4ea), mapping CutoverNotLive/MailNotLive/StaleBuildError to exit 75 and CutoverBlocked to 1 with zero pre-command Git or legacy cache reads. Inactive on staging d2/part2 due to top-level from engine.seats import Seats and unported legacy Mail/batch imports.,
 # ]
 def main(argv=None):
     from engine.desk import CutoverNotLive, CutoverBlocked

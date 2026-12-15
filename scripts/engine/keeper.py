@@ -263,7 +263,7 @@ class _PieceSlot:
 #   id=engine@Keeper,
 #   slice_labels=opc-engine,opc-host-callers,opc-desk-delivery,opc-mail,
 #   kind=ast,
-#   comment=Run serial typed keeper passes and bounded recovery, Meta feeds, closes, duties, Mail, allocator, Docket and Boom. Inject independent Desk, outgoing return and ingress Mail mirrors; native sends and starts remain detached. Preserve round-robin retention, two-row mirror repair, capture-context legs and heartbeat errors. A stale build closes the store and exits 75 without retry.,
+#   comment=Runs serial typed keeper passes in production Before (origin/main 2e344e4ea): bounded recovery, Meta feeds, closes, standing duties (incl. inbox batch and detached Desk offers), Mail, allocator, Docket, Boom, and round-robin housekeeping, injecting Desk, return, and ingress Mail mirrors and exiting 75 on StaleBuildError. Inactive on staging d2/part2 where engine.meta and legacy engine.seats modules (all except forks) are deleted.,
 # ]
 class Keeper:
     """One keeper over one store. ``world`` (tests) passes each step its doubles: ``ready() → None | why``,

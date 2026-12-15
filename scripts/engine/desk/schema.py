@@ -290,7 +290,7 @@ DESK_SCHEMA = ((
 #   id=engine-desk@schema,
 #   slice_labels=opc-desk-rulings,opc-engine,opc-memory,
 #   kind=ast,
-#   comment=Creates the Desk tables and indexed read and delivery seams in the shared store, then in step 2 rebuilds desk_rulings in place (same column order) to drop the desk_deliveries foreign key on delivery_key and admit the Mail states held and returned, copying every row through a side table and recreating all nine indexes, and in step 3 adds the typed Grill Me proxy rounds and answers with their four indexes (one round row per question, one answer row per round, both integer-millisecond timestamped and closed by CHECK); W2-C then rebuilds desk_runs through Store.rebuild_table_drop_fk to drop its own obsolete desk_deliveries foreign key, preserving every row, column name, UNIQUE constraint and index shape. Seeds pre-cutover protocol counters and one permanent store identity. A current Store.reader is a no-op. Phase 2 may replace the sequence witness only before phase4_moving; live history is append-only with zero D-1 pruning.,
+#   comment=Applies the kept desk schema v3 in engine.sqlite3: creates core Desk tables and indexes, rebuilds desk_rulings (step 2) to drop the obsolete desk_deliveries FK and admit Mail states held/returned, adds typed Grill Me desk_proxy_rounds and desk_proxy_answers with 4 indexes (step 3), rebuilds desk_runs via Store.rebuild_table_drop_fk to drop its obsolete desk_deliveries FK, and seeds protocol counters and permanent store_id (no-op on current Store.reader; append-only history, zero pruning).,
 # ]
 def ensure(store: Store) -> None:
     """Apply the schema steps, retire the obsolete desk_deliveries foreign keys, and seed defaults without altering
