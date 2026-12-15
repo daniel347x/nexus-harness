@@ -5248,7 +5248,7 @@ class Room:
     #   id=engine-room@Room.dev_roots,
     #   slice_labels=opc-room-api,opc-trim,opc-engine-stores,
     #   kind=ast,
-    #   comment=Bounded reader over F2 dev_roots by PK root_path or dev_roots_program_state_idx (program required when root_path is omitted; refuses unbounded calls; cap 500).,
+    #   comment=Keyset-paginated reader over F2 dev_roots by PK root_path or dev_roots_program_state_idx (program required when root_path is omitted; refuses unbounded calls and invalid cursors; cap 500).,
     # ]
     @_query
     def dev_roots(
@@ -5258,15 +5258,18 @@ class Room:
         state: str | None = None,
         root_path: str | None = None,
         limit: int = 200,
+        cursor: str | None = None,
         tx: Any = None,
     ) -> dict[str, Any]:
-        """Read owned `dev_roots` rows by PK `root_path` or indexed `program` (+ optional `state`); refuses unbounded calls."""
+        """Page owned `dev_roots` rows by PK `root_path` or indexed `program` (+ optional `state`); refuses unbounded calls."""
         lim = self._f2_limit(limit)
         if state is not None and state not in self._F2_DEV_ROOT_STATES:
             raise ValueError("state must be 'active' or 'removed'")
         if root_path is None and program is None:
             raise ValueError("dev_roots requires either root_path or program")
         if root_path is not None:
+            if cursor is not None:
+                raise ValueError("invalid cursor for this question")
             rp = _non_empty_str(root_path, "root_path")
             clauses = ["root_path = ?"]
             args: list[Any] = [rp]
@@ -5281,10 +5284,40 @@ class Room:
                 args,
                 tx=tx,
             )
-            return self._answer(items=[self._project_dev_root(r) for r in rows], more=False)
+            return self._answer(items=[self._project_dev_root(r) for r in rows], more=False, cursor=None)
 
         pid = _ap_handle(program)
-        if state is not None:
+        after = _uncursor("dev_roots", cursor)
+        if after is not None:
+            if not (
+                isinstance(after, list)
+                and len(after) == 2
+                and isinstance(after[0], str)
+                and after[0] in self._F2_DEV_ROOT_STATES
+                and isinstance(after[1], str)
+                and bool(after[1])
+            ):
+                raise ValueError("invalid cursor for this question")
+            if state is not None and after[0] != state:
+                raise ValueError("invalid cursor for this question")
+            after_state, after_root_path = after[0], after[1]
+            if state is not None:
+                rows = self._sql_read(
+                    "SELECT * FROM dev_roots INDEXED BY dev_roots_program_state_idx "
+                    "WHERE program = ? AND state = ? AND root_path > ? "
+                    "ORDER BY root_path ASC LIMIT ?",
+                    (pid, state, after_root_path, lim + 1),
+                    tx=tx,
+                )
+            else:
+                rows = self._sql_read(
+                    "SELECT * FROM dev_roots INDEXED BY dev_roots_program_state_idx "
+                    "WHERE program = ? AND (state, root_path) > (?, ?) "
+                    "ORDER BY state ASC, root_path ASC LIMIT ?",
+                    (pid, after_state, after_root_path, lim + 1),
+                    tx=tx,
+                )
+        elif state is not None:
             rows = self._sql_read(
                 "SELECT * FROM dev_roots INDEXED BY dev_roots_program_state_idx "
                 "WHERE program = ? AND state = ? ORDER BY root_path ASC LIMIT ?",
@@ -5300,13 +5333,16 @@ class Room:
             )
         more = len(rows) > lim
         items = [self._project_dev_root(r) for r in rows[:lim]]
-        return self._answer(items=items, more=more)
+        next_cursor = (
+            _cursor("dev_roots", [items[-1]["state"], items[-1]["root_path"]]) if (more and items) else None
+        )
+        return self._answer(items=items, more=more, cursor=next_cursor)
 
     # @beacon[
     #   id=engine-room@Room.snapshots,
     #   slice_labels=opc-room-api,opc-trim,opc-engine-stores,
     #   kind=ast,
-    #   comment=Bounded indexed lookup over F2 snapshots_scope_idx by (dock, mode, scope_key), newest created_at first (cap 500).,
+    #   comment=Keyset-paginated indexed lookup over F2 snapshots_scope_idx by (dock, mode, scope_key), newest created_at first with handle ASC tie-break (refuses invalid cursors; cap 500).,
     # ]
     @_query
     def snapshots(
@@ -5316,25 +5352,50 @@ class Room:
         scope_key: str = "",
         *,
         limit: int = 100,
+        cursor: str | None = None,
         tx: Any = None,
     ) -> dict[str, Any]:
-        """Read `snapshots` rows for `(dock, mode, scope_key)` via `snapshots_scope_idx`."""
+        """Page `snapshots` rows for `(dock, mode, scope_key)` via `snapshots_scope_idx`."""
         d = _non_empty_str(dock, "dock")
         if mode not in self._F2_SNAPSHOT_MODES:
             raise ValueError("mode must be 'program', 'shelves', or 'scoped'")
         if not isinstance(scope_key, str):
             raise ValueError("scope_key must be a string")
         lim = self._f2_limit(limit)
-        rows = self._sql_read(
-            "SELECT * FROM snapshots INDEXED BY snapshots_scope_idx "
-            "WHERE dock = ? AND mode = ? AND scope_key = ? "
-            "ORDER BY created_at DESC, handle ASC LIMIT ?",
-            (d, mode, scope_key, lim + 1),
-            tx=tx,
-        )
+        after = _uncursor("snapshots", cursor)
+        if after is not None:
+            if not (
+                isinstance(after, list)
+                and len(after) == 2
+                and isinstance(after[0], str)
+                and bool(after[0])
+                and isinstance(after[1], str)
+                and bool(after[1])
+            ):
+                raise ValueError("invalid cursor for this question")
+            after_created, after_handle = after[0], after[1]
+            rows = self._sql_read(
+                "SELECT * FROM snapshots INDEXED BY snapshots_scope_idx "
+                "WHERE dock = ? AND mode = ? AND scope_key = ? "
+                "AND (created_at < ? OR (created_at = ? AND handle > ?)) "
+                "ORDER BY created_at DESC, handle ASC LIMIT ?",
+                (d, mode, scope_key, after_created, after_created, after_handle, lim + 1),
+                tx=tx,
+            )
+        else:
+            rows = self._sql_read(
+                "SELECT * FROM snapshots INDEXED BY snapshots_scope_idx "
+                "WHERE dock = ? AND mode = ? AND scope_key = ? "
+                "ORDER BY created_at DESC, handle ASC LIMIT ?",
+                (d, mode, scope_key, lim + 1),
+                tx=tx,
+            )
         more = len(rows) > lim
         items = [self._project_snapshot(r) for r in rows[:lim]]
-        return self._answer(items=items, more=more)
+        next_cursor = (
+            _cursor("snapshots", [items[-1]["created_at"], items[-1]["handle"]]) if (more and items) else None
+        )
+        return self._answer(items=items, more=more, cursor=next_cursor)
 
     # @beacon[
     #   id=engine-room@Room.snapshot,

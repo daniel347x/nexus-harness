@@ -628,3 +628,127 @@ def test_proc_check_other_uid_cwd_vs_cmdline_and_clean_eacces_hold(
         assert sc.exists()
     finally:
         store.close()
+
+
+def test_dev_artifacts_list_and_clean_paginate_past_first_page(tmp_path: Path) -> None:
+    world = _make_repo_world(tmp_path)
+    store = _open_store(tmp_path)
+    try:
+        _seed_program(store, "[ap:PAGE01]", lifecycle="sealed", sealed_at=100.0)
+        _seed_program(store, "[ap:BIG001]", lifecycle="sealed", sealed_at=100.0)
+        _seed_session(store, "ses_pg", program="[ap:PAGE01]")
+        env = {"OPENCODE_SESSION_ID": "ses_pg"}
+
+        # Seed 5 active roots on [ap:PAGE01]: 2 held outside-scratch roots sorting BEFORE 3 eligible scratch roots,
+        # so page 1 (limit=2) is 100% held and pages 2-3 carry the eligible removals.
+        held_roots: list[Path] = []
+        for idx in range(2):
+            p = tmp_path / f"00-held-{idx}"
+            p.mkdir()
+            DA.add(
+                "[ap:PAGE01]",
+                str(p),
+                kind="scratch",
+                store=store,
+                env=env,
+                repos_root=world["repos_root"],
+                scratch_root=world["scratch_root"],
+            )
+            held_roots.append(p)
+
+        eligible_roots: list[Path] = []
+        for idx in range(3):
+            p = world["scratch_root"] / f"zz-elig-{idx}"
+            p.mkdir()
+            (p / "f.txt").write_text("temp\n", encoding="utf-8")
+            DA.add(
+                "[ap:PAGE01]",
+                str(p),
+                kind="scratch",
+                store=store,
+                env=env,
+                repos_root=world["repos_root"],
+                scratch_root=world["scratch_root"],
+            )
+            eligible_roots.append(p)
+
+        # list_roots with limit=2 pages all 5 rows for both --program and unfiltered listing.
+        listed_prog = DA.list_roots(program="[ap:PAGE01]", limit=2, store=store)
+        assert len(listed_prog["items"]) == 5
+        listed_all = DA.list_roots(limit=2, store=store)
+        assert len(listed_all["items"]) == 5
+
+        # Real Room wrapped strictly to set page size=2 proves _clean_program pages past held page 1.
+        real_room = Room.over(store)
+
+        class _SmallPageRoom:
+            def __init__(self, inner: Room) -> None:
+                self._inner = inner
+                self.dev_roots_calls: list[dict[str, Any]] = []
+
+            def dev_roots(self, **kwargs: Any) -> dict[str, Any]:
+                self.dev_roots_calls.append(dict(kwargs))
+                kwargs = dict(kwargs)
+                kwargs["limit"] = 2
+                return self._inner.dev_roots(**kwargs)
+
+            def __getattr__(self, name: str) -> Any:
+                return getattr(self._inner, name)
+
+        paged_room = _SmallPageRoom(real_room)
+        cleaned = DA.clean(
+            "[ap:PAGE01]",
+            apply=True,
+            store=store,
+            room=paged_room,
+            env=env,
+            repos_root=world["repos_root"],
+            scratch_root=world["scratch_root"],
+            proc_root=world["proc_root"],
+            self_pid=9999,
+        )
+        assert len(paged_room.dev_roots_calls) == 3  # 5 rows / limit 2 = 3 real keyset pages
+        assert {r["root_path"] for r in cleaned["removed"]} == {os.path.realpath(p) for p in eligible_roots}
+        assert all(not p.exists() for p in eligible_roots)
+        assert all(p.exists() for p in held_roots)
+        assert cleaned["held_by_reason"] == {"outside_scratch_root": 2}
+
+        # Default limit=200 on unwrapped real Room.over(store): 205 ENOENT active rows all transition to removed.
+        with store.write("dev_roots") as tx:
+            for idx in range(205):
+                absent = world["scratch_root"] / f"absent-{idx:03d}"
+                tx.execute(
+                    "INSERT INTO dev_roots(root_path, program, kind, repo_path, state, created_by, created_at) "
+                    "VALUES (?, '[ap:BIG001]', 'scratch', NULL, 'active', 'ses_pg', '2026-12-15T00:00:00Z')",
+                    (os.path.realpath(absent),),
+                )
+        cleaned_big = DA.clean(
+            "[ap:BIG001]",
+            apply=True,
+            store=store,
+            env=env,
+            repos_root=world["repos_root"],
+            scratch_root=world["scratch_root"],
+            proc_root=world["proc_root"],
+            self_pid=9999,
+        )
+        assert len(cleaned_big["removed"]) == 205
+        assert cleaned_big["held"] == []
+        assert real_room.dev_roots(program="[ap:BIG001]", state="active")["items"] == []
+
+        # Missing or non-advancing next_cursor raises DevArtifactsRefused loudly.
+        class _MissingCursorRoom:
+            def dev_roots(self, **_kwargs: Any) -> dict[str, Any]:
+                return {"ok": True, "error": None, "items": [{"root_path": "/a"}], "has_more": True, "next_cursor": None}
+
+        with pytest.raises(DA.DevArtifactsRefused, match="missing or non-advancing next_cursor"):
+            DA._room_dev_roots_checked(_MissingCursorRoom(), program="[ap:PAGE01]")
+
+        class _StuckCursorRoom:
+            def dev_roots(self, **_kwargs: Any) -> dict[str, Any]:
+                return {"ok": True, "error": None, "items": [{"root_path": "/a"}], "has_more": True, "next_cursor": "same"}
+
+        with pytest.raises(DA.DevArtifactsRefused, match="missing or non-advancing next_cursor"):
+            DA._room_dev_roots_checked(_StuckCursorRoom(), program="[ap:PAGE01]")
+    finally:
+        store.close()

@@ -621,13 +621,39 @@ def check_proc_in_use(
 
 
 def _room_dev_roots_checked(room: Any, **kwargs: Any) -> list[dict[str, Any]]:
-    ans = room.dev_roots(**kwargs)
-    if not isinstance(ans, dict) or ans.get("ok") is not True or ans.get("error"):
-        err = ans.get("error") if isinstance(ans, dict) and isinstance(ans.get("error"), dict) else {}
-        code = (ans.get("code") if isinstance(ans, dict) else None) or err.get("code") or "room_unavailable"
-        msg = (ans.get("message") if isinstance(ans, dict) else None) or err.get("message") or str(ans)
-        raise DevArtifactsRefused(str(code), f"Room.dev_roots failed: {msg}")
-    return list(ans.get("items") or ())
+    items: list[dict[str, Any]] = []
+    call_kwargs = dict(kwargs)
+    cursor: str | None = call_kwargs.pop("cursor", None)
+    seen_cursors: set[str] = set()
+    if cursor is not None:
+        seen_cursors.add(cursor)
+    while True:
+        req = dict(call_kwargs)
+        if cursor is not None:
+            req["cursor"] = cursor
+        ans = room.dev_roots(**req)
+        if not isinstance(ans, dict) or ans.get("ok") is not True or ans.get("error"):
+            err = ans.get("error") if isinstance(ans, dict) and isinstance(ans.get("error"), dict) else {}
+            code = (ans.get("code") if isinstance(ans, dict) else None) or err.get("code") or "room_unavailable"
+            msg = (ans.get("message") if isinstance(ans, dict) else None) or err.get("message") or str(ans)
+            raise DevArtifactsRefused(str(code), f"Room.dev_roots failed: {msg}")
+        raw_items = ans.get("items")
+        if raw_items is not None and not isinstance(raw_items, list):
+            raise DevArtifactsRefused(
+                "room_unavailable",
+                f"Room.dev_roots returned non-list items: {type(raw_items).__name__}",
+            )
+        items.extend(raw_items or ())
+        if not ans.get("has_more"):
+            return items
+        nxt = ans.get("next_cursor")
+        if not isinstance(nxt, str) or not nxt or nxt in seen_cursors:
+            raise DevArtifactsRefused(
+                "room_unavailable",
+                "Room.dev_roots signalled has_more with missing or non-advancing next_cursor",
+            )
+        seen_cursors.add(nxt)
+        cursor = nxt
 
 
 def _room_all_program_ids(room: Any) -> list[str]:
@@ -821,7 +847,7 @@ def add(
 #   id=oc_dev_artifacts@list_roots,
 #   slice_labels=opc-trim,opc-engine-stores,
 #   kind=ast,
-#   comment=Pure read-only development-root listing strictly via Room.dev_roots (and paginated Room.programs when --program and --path are omitted so unbounded Room.dev_roots is never called).,
+#   comment=Pure read-only development-root listing strictly via keyset-paginated Room.dev_roots (and paginated Room.programs when --program and --path are omitted so unbounded Room.dev_roots is never called).,
 # ]
 def list_roots(
     *,
@@ -1324,7 +1350,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_list.add_argument("--program", default=None, help="Filter to one program handle ([ap:CORE]).")
     p_list.add_argument("--state", default=None, choices=("active", "removed"), help="Filter by state.")
     p_list.add_argument("--path", default=None, help="Look up one canonical root_path.")
-    p_list.add_argument("--limit", type=int, default=200, help="Bounded row limit (<= 500).")
+    p_list.add_argument("--limit", type=int, default=200, help="Page size for Room.dev_roots pagination (<= 500).")
 
     p_clean = sub.add_parser("clean", help="Clean development roots for a sealed program or explicit --path.")
     p_clean.add_argument("target", nargs="?", default=None, help="Program handle ([ap:CORE]).")
