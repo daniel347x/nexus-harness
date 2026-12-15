@@ -8,9 +8,9 @@ a script: change policy by changing the file, and every reader follows on its ne
 
 Version 2 adds the provider and billing catalog beside that policy: ``subscription_families`` (one row per billing
 family: display names, its primary window, peak bump, DeepSeek pool and rate meter), ``providers`` (one row per built-in
-meter: the OpenCode call provider it reads, its subscription family, account mode, billing identity, default account,
+meter: the OpenCode call provider it reads, its subscription family, account mode, default account,
 transport route, source label, allowed provider data, switch reason, credential kind, settings keys and static
-capabilities) and ``account_display_order``. A route's own facts moved to ``config/transport_routes.json``, so
+capabilities), ``models`` (exact ``<provider>/<model>`` to maker-family catalog), and ``account_display_order``. A route's own facts moved to ``config/transport_routes.json``, so
 ``refusals.route_providers`` is retired and this module delegates it to :mod:`transport_routes`.
 
 This module uses only the Python standard library so both ``proxy/oc_payload_proxy.py`` and ``scripts/`` import it
@@ -29,14 +29,11 @@ import time
 from typing import Any
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-import agent_catalog
-
 DATA_PATH = Path(__file__).resolve().parent.parent / "config" / "allocator-providers.json"
-AGENTS_DIR = agent_catalog.DEFAULT_PATH
 SCHEMA = "allocator-providers/2"
 _METADATA = ("basis", "source")   # a conversion row's keys that are not conversions
 _REQUIRED = (
-    "schema", "seat_caps", "rules", "families", "family_display", "model_variants",
+    "schema", "seat_caps", "rules", "families", "models", "family_display", "model_variants",
     "model_twins", "claude_subscription", "peak_clocks", "go_peak_models",
     "defaults", "conversions", "refusals",
 )
@@ -114,6 +111,28 @@ def _validate(data, source: Path) -> None:
         if row["family"] in names:
             fail(f"{where}.family", f"{row['family']!r} appears twice")
         names.append(row["family"])
+
+    models_catalog = data["models"]
+    if not isinstance(models_catalog, dict) or not models_catalog:
+        fail("models", "must be a non-empty object of '<provider>/<model>' to {family}")
+    for model_id, entry in models_catalog.items():
+        where = f"models.{model_id}"
+        if (
+            not isinstance(model_id, str)
+            or not model_id
+            or model_id != model_id.strip()
+            or "#" in model_id
+            or "/" not in model_id
+        ):
+            fail(where, "key must be '<provider>/<model>' with no #variant")
+        provider_part, _, rest_part = model_id.partition("/")
+        if not provider_part or not rest_part:
+            fail(where, "key must be '<provider>/<model>' with non-empty provider and model")
+        if not isinstance(entry, dict):
+            fail(where, "must be an object with a declared family")
+        fam = entry.get("family")
+        if not isinstance(fam, str) or fam not in names:
+            fail(f"{where}.family", f"{fam!r} is not a family in families")
 
     family_display = data["family_display"]
     if not isinstance(family_display, dict) or not family_display:
@@ -307,8 +326,7 @@ def _validate_providers(providers, families, fail) -> None:
     if not isinstance(providers, dict) or not providers:
         fail("providers", "must be a non-empty object of meter id to its row")
     capabilities_keys = ("quota_kind", "read_usage", "renew", "switch_modes", "running_account_semantics",
-                         "switch_spends_quota", "at_limit", "concurrency_limit", "model_families",
-                         "billing_identity")
+                         "switch_spends_quota", "at_limit", "concurrency_limit", "model_families")
     for meter_id, row in providers.items():
         where = f"providers.{meter_id}"
         if not isinstance(row, dict):
@@ -321,8 +339,6 @@ def _validate_providers(providers, families, fail) -> None:
             fail(f"{where}.subscription_family", "must be null or a family in subscription_families")
         if row.get("account_mode") not in _ACCOUNT_MODES:
             fail(f"{where}.account_mode", f"must be one of {', '.join(_ACCOUNT_MODES)}")
-        if not isinstance(row.get("billing_identity"), bool):
-            fail(f"{where}.billing_identity", "must be true or false")
         for key in ("default_account", "transport_route", "switch_unsupported_reason", "refusal_default_account"):
             if row.get(key) is not None and not isinstance(row[key], str):
                 fail(f"{where}.{key}", "must be a string or null")
@@ -344,8 +360,6 @@ def _validate_providers(providers, families, fail) -> None:
                 fail(f"{where}.capabilities.{key}", "missing")
         if not isinstance(caps["read_usage"], bool):
             fail(f"{where}.capabilities.read_usage", "must be true or false")
-        if not isinstance(caps["billing_identity"], bool):
-            fail(f"{where}.capabilities.billing_identity", "must be true or false")
         modes = caps["switch_modes"]
         if not isinstance(modes, list) or not all(isinstance(m, str) and m for m in modes):
             fail(f"{where}.capabilities.switch_modes", "must be a list of switch mode names")
@@ -355,13 +369,22 @@ def _validate_providers(providers, families, fail) -> None:
         limit = caps["concurrency_limit"]
         if limit is not None and (type(limit) is not int or limit < 1):
             fail(f"{where}.capabilities.concurrency_limit", "must be a positive whole number or null")
+        start_gate = caps.get("start_gate")
+        if start_gate is not None:
+            if start_gate != "unclosed_sessions":
+                fail(f"{where}.capabilities.start_gate", "must be 'unclosed_sessions' or null")
+            if type(limit) is not int or limit < 1:
+                fail(
+                    f"{where}.capabilities.concurrency_limit",
+                    "start_gate='unclosed_sessions' requires a positive whole number concurrency_limit",
+                )
 
 
 # @beacon[
 #   id=allocator-providers@load_provider_data,
 #   slice_labels=opc-allocator,opc-runtime-code,opc-provider-billing,
 #   kind=ast,
-#   comment=Reads and shape-checks the one provider-policy data file (config/allocator-providers.json, cached per process via lru_cache): maker families, display names, model variants and twins, Claude subscription tokens, rules, seat caps, peak clocks, defaults, conversions, the unified provider refusal table, and the v2 subscription_families, providers and account_display_order catalog behind every billing, account and route reader.,
+#   comment=Reads and shape-checks the one provider-policy data file (config/allocator-providers.json, cached per process via lru_cache): maker families, the exact models catalog, display names, model variants and twins, Claude subscription tokens, rules, seat caps, peak clocks, defaults, conversions, the unified provider refusal table, and the v2 subscription_families, providers (including optional capabilities.start_gate) and account_display_order catalog behind every billing, account and route reader.,
 # ]
 @lru_cache(maxsize=8)
 def load_provider_data(path: str | Path | None = None) -> dict:
@@ -371,6 +394,8 @@ def load_provider_data(path: str | Path | None = None) -> dict:
         data = json.loads(source.read_text(encoding="utf-8"))
     except FileNotFoundError:
         raise ProviderDataError(f"{source}: no provider data file") from None
+    except OSError as exc:
+        raise ProviderDataError(f"{source}: cannot read provider data file ({exc})") from None
     except ValueError as exc:
         raise ProviderDataError(f"{source}: not JSON ({exc})") from None
     _validate(data, source)
@@ -417,10 +442,32 @@ def provider_spec(meter_or_call_id: str, *, path: str | Path | None = None) -> d
     return copy.deepcopy(row)
 
 
-def billed_providers(*, path: str | Path | None = None) -> tuple[str, ...]:
-    """The OpenCode call providers whose credential is a billing identity, in catalog order."""
-    return tuple(row["call_provider"] for row in load_provider_data(path)["providers"].values()
-                 if row["billing_identity"] and row.get("call_provider"))
+# @beacon[
+#   id=allocator-providers@pool_start_gate,
+#   slice_labels=opc-basic,opc-allocator,opc-pool-choice,
+#   kind=ast,
+#   comment=Exact lookup of the provider entry whose subscription_family matches pool and whose capabilities declare start_gate='unclosed_sessions', returning its positive integer concurrency_limit or None when ungated; raises ProviderDataError on an unreadable table or missing/non-positive limit with zero default.,
+# ]
+def pool_start_gate(pool: str, *, path: str | Path | None = None) -> int | None:
+    """Return the declared unclosed_sessions concurrency limit for `pool` (provider subscription_family), or None."""
+    data = load_provider_data(path)
+    if not isinstance(pool, str) or not pool:
+        return None
+    for meter_id, row in data["providers"].items():
+        if not isinstance(row, dict) or row.get("subscription_family") != pool:
+            continue
+        caps = row.get("capabilities")
+        if not isinstance(caps, dict):
+            continue
+        if caps.get("start_gate") == "unclosed_sessions":
+            limit = caps.get("concurrency_limit")
+            if type(limit) is not int or limit < 1:
+                raise ProviderDataError(
+                    f"providers.{meter_id}.capabilities.concurrency_limit: "
+                    f"start_gate='unclosed_sessions' requires a positive integer limit, got {limit!r}"
+                )
+            return limit
+    return None
 
 
 def single_account_map(*, include_refusal_defaults: bool = False,
@@ -450,11 +497,8 @@ def call_families(*, include_native: bool = True, path: str | Path | None = None
               for row in load_provider_data(path)["providers"].values()
               if row.get("call_provider") and row["subscription_family"]}
     if include_native:
-        try:
-            import oc_backend
-            native = oc_backend.native_quick_workers()
-        except Exception:  # noqa: BLE001 - the native aliases are additive evidence, never a hard dependency
-            native = {}
+        import oc_backend
+        native = oc_backend.native_quick_workers()
         for row in (native or {}).values():
             if isinstance(row, dict) and row.get("backend") and row.get("family"):
                 result[row["backend"]] = row["family"]
@@ -561,7 +605,7 @@ def _billing_account_kind(label: str, spec: dict | None) -> str:
         if mode == "credential_key":
             return "credential_key"
         if mode == "single_or_cred":
-            return "credential_key" if spec["billing_identity"] else "single_account"
+            return "credential_key"
     return "legacy_raw"
 
 
@@ -1132,92 +1176,21 @@ def is_auth_error_code(provider: str, code: str | None) -> bool:
     return bool(entry and entry.get("auth_needed") is True)
 
 
-# ---------------------------------------------------------------------------- unified model-family & variant readers
-
-def model_family_known(model: str | None) -> str | None:
-    """The model's maker family from config/allocator-providers.json, or None when unrecognized."""
-    if not model or not isinstance(model, str):
-        return None
-    name = model.split("#", 1)[0].strip().lower()
-    if not name:
-        return None
-    last = name.rsplit("/", 1)[-1]
-    families = load_provider_data()["families"]
-    for text in (last, name):
-        for row in families:
-            if any(key in text for key in row["keys"]):
-                return row["family"]
-    return None
-
+# ---------------------------------------------------------------------------- declared model catalog & variant readers
 
 # @beacon[
-#   id=allocator-providers@model_family,
+#   id=allocator-providers@model_entry,
 #   slice_labels=opc-basic,opc-allocator,opc-provider-billing,
 #   kind=ast,
-#   comment=Single model-family reader backed by config/allocator-providers.json: maps any model ref or id to its maker family (or None via model_family_known when not in the table).,
+#   comment=Exact lookup of one declared model entry in config/allocator-providers.json's models table by exact <provider>/<model> id, returning a copy or None for an unknown id; decides nothing and performs zero substring or prefix matching.,
 # ]
-def model_family(model: str) -> str:
-    """The model's maker family (claude, gpt, deepseek, glm, kimi, qwen, grok, gemini, ...), whatever route it takes."""
-    known = model_family_known(model)
-    if known is not None:
-        return known
-    name = model.split("#", 1)[0].lower()
-    parts = name.split("/")
-    return parts[-2] if len(parts) > 1 else parts[-1]
-
-
-# @beacon[
-#   id=allocator-providers@agent_model,
-#   slice_labels=opc-agents-prompts,
-#   kind=ast,
-#   comment=Read the declared model dynamically from agent_catalog for live allocator family lookups; an explicit legacy fixture directory reads only its model frontmatter line without caching live catalog values.,
-# ]
-def agent_model(agent: str, agents_dir: str | Path | None = None) -> str | None:
-    """Read a catalog model, preserving an explicit legacy-directory fixture override."""
-    if not agent or not isinstance(agent, str):
+def model_entry(model_id: str | None, *, path: str | Path | None = None) -> dict[str, Any] | None:
+    """Return a copy of the declared catalog entry for exact `model_id`, or None when unknown."""
+    data = load_provider_data(path)
+    if not isinstance(model_id, str) or not model_id:
         return None
-    directory = Path(agents_dir) if agents_dir is not None else AGENTS_DIR
-    if (agents_dir is None or directory == AGENTS_DIR or not directory.is_dir()
-            or directory == DATA_PATH.parent.parent / "agents" / "agent"):
-        spec = agent_catalog.get_agent(agent)
-        return spec.model if spec is not None else None
-    path = directory / f"{agent}.md"
-    try:
-        text = path.read_text(encoding="utf-8")
-    except OSError:
-        return None
-    front = text
-    if text.startswith("---"):
-        end = text.find("\n---", 3)
-        front = text[3:end] if end > 0 else text
-    for line in front.splitlines():
-        if line.startswith("model:"):
-            value = line.partition(":")[2].strip().strip("'\"")
-            return value.split("#", 1)[0] or None
-    return None
-
-
-def agent_model_family(agent: str | None, *, agents_dir: str | Path | None = None) -> str | None:
-    """The maker family of an agent's catalog model or explicit legacy fixture, or None."""
-    if not agent:
-        return None
-    model = agent_model(agent, agents_dir)
-    return model_family_known(model) if model else None
-
-
-def ignition_family(model_id: str | None) -> str | None:
-    """The single display family name for a Conductor ignition stamp, or None when zero or multiple families match."""
-    if not model_id or not isinstance(model_id, str):
-        return None
-    data = load_provider_data()
-    display = data["family_display"]
-    low = model_id.split("#", 1)[0].lower()
-    hits = [
-        display[row["family"]]
-        for row in data["families"]
-        if row["family"] in display and any(key in low for key in row["keys"])
-    ]
-    return hits[0] if len(hits) == 1 else None
+    entry = data["models"].get(model_id)
+    return copy.deepcopy(entry) if isinstance(entry, dict) else None
 
 
 def resolve_pool_group(table: list, model: str):
@@ -1274,24 +1247,18 @@ def model_twin(ref: dict) -> dict | None:
     return {**ref, "id": openrouter_prefix + cfg["fallback_prefix"] + rest + suffix}
 
 
+# @beacon[
+#   id=allocator-providers@resolve_catalog_cost,
+#   slice_labels=opc-allocator,opc-provider-billing,
+#   kind=ast,
+#   comment=Exact catalog[provider]["models"][model_id]["cost"] lookup by exact model_id only (no variant stripping, dated-family proxy, or Claude prefix loop); unpriced models return ({}, None).,
+# ]
 def resolve_catalog_cost(provider: str, model_id: str, catalog: dict) -> tuple[dict, str | None]:
-    """Resolve one model's published cost entry from the catalog: exact base, dated family proxy, or provider prefix."""
-    base, _ = strip_model_variant(model_id)
+    """Resolve one model's published cost entry from the catalog by exact model_id only."""
     catalog_models = catalog.get(provider, {}).get("models", {})
-    cost = catalog_models.get(base, {}).get("cost") or {}
+    cost = catalog_models.get(model_id, {}).get("cost") or {}
     if cost:
         return cost, None
-    if "-" in base and base.rsplit("-", 1)[-1].isdigit():
-        family = base.rsplit("-", 1)[0]
-        cost = catalog_models.get(family, {}).get("cost") or {}
-        if cost:
-            return cost, "; dated model uses its undated family as a proxy"
-    if model_family_known(f"{provider}/{base}") == "claude":
-        for name, item in catalog_models.items():
-            if base.startswith(name):
-                cost = item.get("cost") or {}
-                if cost:
-                    return cost, None
     return {}, None
 
 

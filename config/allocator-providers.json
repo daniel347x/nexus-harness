@@ -29,6 +29,51 @@
     {"family": "stepfun", "keys": ["stepfun", "step-"]},
     {"family": "hunyuan", "keys": ["hunyuan", "tencent"]}
   ],
+  "models": {
+    "anthropic/claude-fable-5-1": {"family": "claude"},
+    "anthropic/claude-fable-5-2": {"family": "claude"},
+    "anthropic/claude-haiku-5-5": {"family": "claude"},
+    "anthropic/claude-opus-5": {"family": "claude"},
+    "anthropic/claude-opus-5-5": {"family": "claude"},
+    "anthropic/claude-sonnet-5-5": {"family": "claude"},
+    "antigravity/gemini-4-neon": {"family": "gemini"},
+    "commandcode/deepseek/deepseek-v4.1-flash": {"family": "deepseek"},
+    "google/gemini-3.8-flash": {"family": "gemini"},
+    "kimi-code-plan-global/k3.1-pro": {"family": "kimi"},
+    "moonshotai/kimi-k3": {"family": "kimi"},
+    "ollama-cloud/deepseek-v4.1-flash": {"family": "deepseek"},
+    "openai/gpt-6-astra": {"family": "gpt"},
+    "openai/gpt-6-luna": {"family": "gpt"},
+    "openai/gpt-6-sol": {"family": "gpt"},
+    "openai/gpt-6.1-sol": {"family": "gpt"},
+    "openai/gpt-6.1-sol-fast": {"family": "gpt"},
+    "openai/gpt-6.2-astra": {"family": "gpt"},
+    "openai/gpt-6.2-sol": {"family": "gpt"},
+    "openai/gpt-6.2-sol-fast": {"family": "gpt"},
+    "opencode-go/deepseek-v4-pro": {"family": "deepseek"},
+    "opencode-go/deepseek-v4.1-flash": {"family": "deepseek"},
+    "opendesign/deepseek-v4.1-flash": {"family": "deepseek"},
+    "openrouter/anthropic/claude-fable-5.1": {"family": "claude"},
+    "openrouter/anthropic/claude-opus-5": {"family": "claude"},
+    "openrouter/anthropic/claude-opus-5.5": {"family": "claude"},
+    "openrouter/deepseek/deepseek-v4.1-flash-1017": {"family": "deepseek"},
+    "openrouter/google/gemini-3.8-flash": {"family": "gemini"},
+    "openrouter/moonshotai/kimi-k3": {"family": "kimi"},
+    "openrouter/openai/gpt-6-astra": {"family": "gpt"},
+    "openrouter/openai/gpt-6.1-sol": {"family": "gpt"},
+    "openrouter/openai/gpt-6.2-astra": {"family": "gpt"},
+    "openrouter/openai/gpt-6.2-sol": {"family": "gpt"},
+    "openrouter/qwen/qwen3.8-max-0902": {"family": "qwen"},
+    "openrouter/x-ai/grok-4.6": {"family": "grok"},
+    "openrouter/x-ai/grok-4.7": {"family": "grok"},
+    "openrouter/z-ai/glm-5.3-flashx": {"family": "glm"},
+    "openrouter/z-ai/glm-5.3-prime": {"family": "glm"},
+    "xai/grok-4.6": {"family": "grok"},
+    "xai/grok-4.7": {"family": "grok"},
+    "zai-coding-plan/glm-5.3": {"family": "glm"},
+    "zai-coding-plan/glm-5.3-flash": {"family": "glm"},
+    "zai-coding-plan/glm-5.4": {"family": "glm"}
+  },
   "family_display": {
     "deepseek": "DeepSeek",
     "gemini": "Gemini",
@@ -425,7 +470,6 @@
       "call_provider": "anthropic",
       "subscription_family": "claude",
       "account_mode": "multi_login",
-      "billing_identity": false,
       "default_account": null,
       "transport_route": "anthropic",
       "refusal_default_account": null,
@@ -462,15 +506,13 @@
         "concurrency_limit": null,
         "model_families": [
           "anthropic/"
-        ],
-        "billing_identity": false
+        ]
       }
     },
     "chatgpt": {
       "call_provider": "openai",
       "subscription_family": "chatgpt",
       "account_mode": "multi_login",
-      "billing_identity": true,
       "default_account": null,
       "transport_route": "openai",
       "refusal_default_account": null,
@@ -498,15 +540,13 @@
         "concurrency_limit": null,
         "model_families": [
           "openai/"
-        ],
-        "billing_identity": true
+        ]
       }
     },
     "kimi": {
       "call_provider": "kimi-code-plan-global",
       "subscription_family": "kimi",
       "account_mode": "single_account",
-      "billing_identity": false,
       "default_account": "main",
       "transport_route": "kimi",
       "refusal_default_account": "main",
@@ -531,17 +571,16 @@
         "switch_spends_quota": null,
         "at_limit": "stop",
         "concurrency_limit": 4,
+        "start_gate": "unclosed_sessions",
         "model_families": [
           "kimi-code-plan-global/"
-        ],
-        "billing_identity": false
+        ]
       }
     },
     "zai": {
       "call_provider": "zai-coding-plan",
       "subscription_family": "glm",
       "account_mode": "single_account",
-      "billing_identity": false,
       "default_account": "main",
       "transport_route": "zai",
       "refusal_default_account": "main",
@@ -565,15 +604,13 @@
         "concurrency_limit": null,
         "model_families": [
           "zai-coding-plan/"
-        ],
-        "billing_identity": false
+        ]
       }
     },
     "grok": {
       "call_provider": "xai",
       "subscription_family": "grok",
       "account_mode": "single_or_cred",
-      "billing_identity": true,
       "default_account": null,
       "transport_route": "xai",
       "refusal_default_account": null,
@@ -601,15 +638,13 @@
         "concurrency_limit": null,
         "model_families": [
           "xai/"
-        ],
-        "billing_identity": true
+        ]
       }
     },
     "openrouter": {
       "call_provider": "openrouter",
       "subscription_family": "openrouter",
       "account_mode": "credential_key",
-      "billing_identity": true,
       "default_account": null,
       "transport_route": "openrouter",
       "refusal_default_account": null,
@@ -634,15 +669,13 @@
         "concurrency_limit": null,
         "model_families": [
           "openrouter/"
-        ],
-        "billing_identity": true
+        ]
       }
     },
     "ollama": {
       "call_provider": "ollama-cloud",
       "subscription_family": "ollama",
       "account_mode": "single_account",
-      "billing_identity": false,
       "default_account": "main",
       "transport_route": "ollama",
       "refusal_default_account": "main",
@@ -666,15 +699,13 @@
         "concurrency_limit": 10,
         "model_families": [
           "ollama-cloud/"
-        ],
-        "billing_identity": false
+        ]
       }
     },
     "opendesign": {
       "call_provider": "opendesign",
       "subscription_family": "opendesign",
       "account_mode": "single_account",
-      "billing_identity": false,
       "default_account": "main",
       "transport_route": "opendesign",
       "refusal_default_account": "main",
@@ -703,15 +734,13 @@
         "concurrency_limit": 50,
         "model_families": [
           "opendesign/"
-        ],
-        "billing_identity": false
+        ]
       }
     },
     "opencode-go": {
       "call_provider": "opencode-go",
       "subscription_family": "go",
       "account_mode": "single_or_cred",
-      "billing_identity": true,
       "default_account": null,
       "transport_route": "go",
       "refusal_default_account": "main",
@@ -733,15 +762,13 @@
         "concurrency_limit": null,
         "model_families": [
           "opencode-go/"
-        ],
-        "billing_identity": true
+        ]
       }
     },
     "commandcode": {
       "call_provider": "commandcode",
       "subscription_family": "cmdcode",
       "account_mode": "single_account",
-      "billing_identity": false,
       "default_account": "main",
       "transport_route": "cmdcode",
       "refusal_default_account": "main",
@@ -768,15 +795,13 @@
         "concurrency_limit": null,
         "model_families": [
           "commandcode/"
-        ],
-        "billing_identity": false
+        ]
       }
     },
     "neon": {
       "call_provider": "antigravity",
       "subscription_family": "neon",
       "account_mode": "multi_login",
-      "billing_identity": false,
       "default_account": null,
       "transport_route": null,
       "refusal_default_account": null,
@@ -839,15 +864,13 @@
         "concurrency_limit": null,
         "model_families": [
           "antigravity/"
-        ],
-        "billing_identity": false
+        ]
       }
     },
     "ledger": {
       "call_provider": null,
       "subscription_family": null,
       "account_mode": "ledger_estimate",
-      "billing_identity": false,
       "default_account": null,
       "transport_route": null,
       "refusal_default_account": null,
@@ -875,8 +898,7 @@
         "switch_spends_quota": null,
         "at_limit": "stop",
         "concurrency_limit": null,
-        "model_families": [],
-        "billing_identity": false
+        "model_families": []
       }
     }
   }

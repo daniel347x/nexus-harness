@@ -4,8 +4,7 @@ Contract: LOCKED UnitBrief [ap:98DI74] rev 4 §3 & §5 (Folds 3-8 + Grok A1):
 - AT-PB11: anthropic-cache-role.ts stamps x-oc-lifetime-class from session.metadata.lifetime_class
   (manager_fork job on agent 'manager' -> 'job', manager-quick -> 'manager', NEVER caches 'base'
   or absent metadata so warm-base promotion flips on the very next turn, direct URLs untouched,
-  x-oc-agent NEVER emitted, fail-open on session.get error); billing-identity.ts hooks equal
-  allocator_providers.billed_providers() with zero secret leakage.
+  x-oc-agent NEVER emitted, fail-open on session.get error).
 - AT-PB12: companion-schema.ts fail-closed CompanionSchemaError, session_metadata.schema.json
   lifetime_classes == list(session_card.LIFETIME_CLASSES), plugins/index.ts exact 12 expected IDs,
   all 8 plugins & Python readers (oc_common, claude_headless/context, oc_prose_probe,
@@ -130,58 +129,6 @@ def test_at_pb11_anthropic_cache_role_lifetime_class_and_no_base_caching():
     assert "x-oc-lifetime-class" not in res["err"], "session.get error must fail open with no header"
     for key in ("fork", "quick", "warm1", "warm2", "warm3", "un1", "un2", "direct", "err"):
         assert "x-oc-agent" not in res[key], f"x-oc-agent must never be emitted (seen in {key}: {res[key]})"
-
-
-def test_at_pb11_billing_identity_hooks_match_billed_providers_and_no_secret_leak(tmp_path):
-    """AT-PB11: plugins/billing-identity.ts registers hooks from allocator_providers.billed_providers()
-    with zero secret leakage."""
-    import allocator_providers as ap
-
-    expected = list(ap.billed_providers())
-    assert set(expected) == {"openai", "xai", "opencode-go", "openrouter"}
-
-    plugin_url = (REPO / "plugins" / "billing-identity.ts").as_uri()
-    billing_root = tmp_path / "billing"
-    js = (
-        f"import Plugin from {json.dumps(plugin_url)};\n"
-        "import { readdir, readFile } from 'node:fs/promises';\n"
-        "import { join } from 'node:path';\n"
-        "const hooks = [];\n"
-        "await Plugin.setup({\n"
-        "  session: { hook: async (name, fn, filter) => { hooks.push({ name, fn, filter }); } },\n"
-        "  integration: { connection: { active: async () => ({\n"
-        "    type: 'credential', id: 'cred_safe01', method: 'oauth',\n"
-        "    label: 'SECRET_LABEL@example.com', status: { message: 'SECRET_TOKEN_XYZ' },\n"
-        "  }) } },\n"
-        "});\n"
-        "const oai = hooks.find(h => h.filter?.providerID === 'openai');\n"
-        "await oai.fn({ sessionID: 'ses_b1', agent: 'quick-sol62-high', kind: 'primary',\n"
-        "  model: { providerID: 'openai', id: 'gpt-6.2-sol' }, headers: { Authorization: 'Bearer SECRET_HDR' } });\n"
-        "const root = process.env.OC_BILLING_IDENTITY_ROOT;\n"
-        "let text = '';\n"
-        "for (let i = 0; i < 100; i++) {\n"
-        "  try {\n"
-        "    const files = (await readdir(root)).filter(f => f.endsWith('.jsonl'));\n"
-        "    if (files.length) { text = await readFile(join(root, files[0]), 'utf8'); if (text.trim()) break; }\n"
-        "  } catch {}\n"
-        "  await new Promise(r => setTimeout(r, 20));\n"
-        "}\n"
-        "console.log(JSON.stringify({ providers: hooks.map(h => h.filter?.providerID), text }));\n"
-    )
-    proc = subprocess.run(
-        ["node", "--input-type=module", "-e", js],
-        capture_output=True,
-        text=True,
-        env={**os.environ, "OC_BILLING_IDENTITY_ROOT": str(billing_root)},
-        timeout=30,
-        check=False,
-    )
-    assert proc.returncode == 0, f"billing-identity.ts probe failed: {proc.stderr}\n{proc.stdout}"
-    data = json.loads(proc.stdout.strip())
-    assert data["providers"] == expected
-    assert "cred_safe01" in data["text"]
-    for secret in ("SECRET_LABEL", "SECRET_TOKEN_XYZ", "SECRET_HDR", "example.com"):
-        assert secret not in data["text"], f"secret {secret!r} leaked into billing-identity JSONL"
 
 
 def test_at_pb12_companion_schema_fail_closed_session_card_and_exact_12_plugins(tmp_path):
