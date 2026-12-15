@@ -1,125 +1,510 @@
 #!/usr/bin/env python3
-"""Carry an authored return through the fenced bookkeeping owner, then observe its explicitly named work."""
+"""oc.sh step — small, page-blind, journal-free keyed dispatch act (U2-P11, Design §10.1).
+
+    oc.sh step "[ap:P]" --return "[ap:R]" --jobs-file F [--dry-run] [--json]
+
+Reads no Workflowy page (never reads ``--return``), imports no ``conductor_bookkeeping``,
+Workflowy client, or ``engine.prog``, writes no journal/continuation/page/stop, and waits
+for nothing. Validates caller identity (I-3) and ``program:[ap:P]`` seat hold, deduplicates
+each job by its M1 key ``step:[ap:R]:<key>`` via ``Room.message_by_key`` before start, and
+dispatches each unstarted job through ``oc_seat.dispatch_two_tx`` (``ring_to="program:[ap:P]"``,
+``no_wait=True``, ``return_ap`` in M1's body).
+"""
 from __future__ import annotations
 
 import argparse
-import asyncio
+from collections.abc import Mapping, Sequence
 import json
+import math
+import os
+from pathlib import Path
+import re
 import sys
+from typing import Any
 
-from conductor_bookkeeping import BookkeepingError, BookkeepingRuntime, execute_step, pack_finished, plan_step
-from engine.store import ProgNotMigrated
+HERE = Path(__file__).resolve().parent
+if str(HERE) not in sys.path:
+    sys.path.insert(0, str(HERE))
 
-
-def parser():
-    command = argparse.ArgumentParser(description=__doc__)
-    command.add_argument("page", nargs="?", help="The one authored return page, by AP-ID or UUID")
-    command.add_argument("--pack", action="store_true", help="Run the daily bookkeeping cut and Library pack without a return page")
-    command.add_argument("--max", dest="max_s", type=int, help="Pass this many seconds unchanged to each existing wait owner")
-    command.add_argument("--dry-run", action="store_true", help="Print the read-only plan; write and start nothing")
-    command.add_argument("--json", action="store_true", help="Print the same plan or receipt as JSON")
-    return command
-
-
-def exit_code(receipt):
-    if receipt.get("kind") == "pack":
-        return 0 if receipt["ok"] else 4
-    if receipt.get("kind") == "step" and "outcome" not in receipt:
-        return 0
-    return {"completed": 0, "still running": 3, "unknown": 3, "failed": 4,
-            "observation unknown": 5, "in progress": 3}.get(receipt.get("outcome"), 3)
+import anchor_ids  # noqa: E402
+import background_seat_policy  # noqa: E402
+import oc_backend  # noqa: E402
+import oc_seat  # noqa: E402
+import oc_seat_posture  # noqa: E402
+from engine import identity  # noqa: E402
+from engine.identity import IdentityRefused  # noqa: E402
+from engine.room import Room  # noqa: E402
+from engine.state import StateRefused, sessions as state_sessions  # noqa: E402
+from engine.store import StaleBuildError, Store, StoreError  # noqa: E402
 
 
-async def run(args, *, runtime=None):
-    """Delegate mutations to execute_step, whose program hold fence runs before its journal or effects."""
-    if args.pack:
-        return await asyncio.to_thread(pack_finished, dry_run=args.dry_run,
-                                       directory=getattr(runtime, "journal_directory", None))
-    async def carry(owner):
-        operation = plan_step if args.dry_run else execute_step
-        return await operation(args.page, runtime=owner, max_s=args.max_s)
-    if runtime is not None:
-        return await carry(runtime)
-    # SealClient is the existing oc_common.WorkflowyHTTP client: fresh connection per request
-    # and no SDK SSE cap, so the complete archive-inclusive inventory reads above the 16 MiB
-    # reply limit and the client survives idle gaps across the wait
-    # (the oc_archive_daily.daily and oc_view_run.owner precedents).
-    from oc_seal import SealClient as Workflowy
-    async with Workflowy() as wf:
-        runtime = BookkeepingRuntime(wf)
-        runtime.engine_authority = True
-        return await carry(runtime)
+_STRICT_AP_RE = re.compile(r"\[ap:[A-Za-z0-9]{3,}\]", re.ASCII)
+
+ALLOWED_JOB_FIELDS: frozenset[str] = frozenset({
+    "key",
+    "agent",
+    "socket",
+    "lead",
+    "model",
+    "ladder",
+    "variant",
+    "cwd",
+    "target",
+    "title",
+    "no_auto_resume",
+    "keep_open",
+    "queue",
+    "row",
+    "allow_gpt62",
+    "body",
+})
+
+_BOOL_FIELDS: tuple[str, ...] = ("lead", "no_auto_resume", "keep_open", "queue", "allow_gpt62")
+_NONEMPTY_STR_FIELDS: tuple[str, ...] = ("model", "ladder", "variant", "cwd", "title", "row")
 
 
-def render(receipt):
-    if receipt.get("kind") == "pack":
-        state = "dry run" if receipt["dry_run"] else "completed" if receipt["ok"] else "failed"
-        lines = [f"Conductor bookkeeping pack: {state}",
-                 f"Inputs cut: {receipt['cut']} · folders packed: {receipt['packed']} · abandoned: {receipt['abandoned']}",
-                 f"Skipped locked operations: {receipt['skipped_locked']}",
-                 f"Unreadable seal holds: {receipt['held_unreadable_seal']}"]
-        lines += [f"Library pack: {item['path']}" for item in receipt["archives"]]
-        if receipt["error"]:
-            lines.append(receipt["error"])
-        return "\n".join(lines)
-    if "outcome" not in receipt:
-        return "Dry run: no effects.\n" + json.dumps(receipt, ensure_ascii=False, indent=2)
-    lines = [f"Conductor step: {receipt['outcome']} · {receipt['operation']}",
-             f"Receipt: {receipt['produce'].get('receipt') or 'Publication is pending.'}",
-             f"Journal: {receipt['journal']}"]
-    for key, value in receipt.get("starts", {}).items():
-        lines.append(f"Job {key}: {value['status']} · {value.get('target') or 'Native identity is not established.'}")
-    for value in receipt.get("waits", {}).get("observed", []):
-        lines += [f"Wait {value['target']}: raw exit {value['raw_exit']} · bound {value['max_s']} seconds",
-                  value.get("output", "")]
-        if value["raw_exit"] != 0:
-            lines.append("Re-arm: " + value["rearm"])
-    for value in receipt.get("waits", {}).get("remaining", []):
-        lines.append("Remaining wait: " + value["rearm"])
-    owner = receipt.get("wait_owner") or receipt.get("waits", {}).get("owner")
-    if owner:
-        lines.append(f"Wait owner: {owner}")
-    if receipt.get("state_bytes_after") is not None:
-        lines.append(f"State bytes after: {receipt['state_bytes_after']} · {receipt['state_bytes_basis']} · {receipt['state_handle']}")
-    inventory = receipt.get("tidy_inventory")
-    if inventory:
-        lines += ["Tidy inventory:", *inventory["lines"], json.dumps({"inventory": inventory["inventory"]}, ensure_ascii=False)]
-    observations = receipt.get("observations", {})
-    lines += [f"Return observations: {observations.get('path', 'The path is not yet available.')}",
-              "Emitted or updated ids: " + (", ".join(observations.get("ids", [])) or "None established.")]
-    lines += observations.get("limitations", [])
-    for key, value in receipt.get("pending", {}).items():
-        lines.append(f"Unfinished effect {key}: {value['message']}")
-    lines.append(receipt["next"])
+class StepArgumentError(ValueError):
+    """Input, handle, or jobs-file validation refusal (CLI exit 2)."""
+
+    def __init__(self, message: str, *, code: str = "invalid_argument") -> None:
+        super().__init__(message)
+        self.code = code
+        self.message = message
+
+
+class _SnapshotCursor:
+    """Minimal read-only cursor adapting ReadSnapshot.read for check_caller/holds."""
+
+    def __init__(self, rows: list[Any]) -> None:
+        self._rows = rows
+
+    def fetchone(self) -> Any:
+        return self._rows[0] if self._rows else None
+
+
+class _SnapshotTx:
+    """Minimal read-only Tx adapter over Store.read_snapshot() for check_caller/holds."""
+
+    def __init__(self, snap: Any) -> None:
+        self._snap = snap
+
+    def execute(self, sql: str, args: Sequence[Any] = ()) -> _SnapshotCursor:
+        return _SnapshotCursor(list(self._snap.read(sql, args)))
+
+
+def _strict_ap(raw: Any, label: str) -> str:
+    """Validate and normalize an exact ``[ap:CORE]`` handle; reject bare cores or junk."""
+    if not isinstance(raw, str) or not _STRICT_AP_RE.fullmatch(raw.strip()):
+        raise StepArgumentError(
+            f"{label} must be an exact [ap:CORE] handle, got {raw!r}",
+            code="invalid_argument",
+        )
+    canon = anchor_ids.canonical_ap(raw)
+    if canon is None:
+        raise StepArgumentError(
+            f"{label} must be an exact [ap:CORE] handle, got {raw!r}",
+            code="invalid_argument",
+        )
+    return canon
+
+
+def validate_jobs(jobs: Any) -> list[dict[str, Any]]:
+    """Validate every job entry before job 0 starts; fail closed on unknown fields or duplicate keys."""
+    if not isinstance(jobs, list):
+        raise StepArgumentError("jobs file must hold a JSON list of job objects", code="invalid_jobs_file")
+    seen_keys: set[str] = set()
+    normalized: list[dict[str, Any]] = []
+    for idx, entry in enumerate(jobs):
+        if not isinstance(entry, Mapping):
+            raise StepArgumentError(f"job[{idx}] must be a JSON object", code="invalid_argument")
+        unknown = sorted(set(entry.keys()) - ALLOWED_JOB_FIELDS)
+        if unknown:
+            raise StepArgumentError(
+                f"job[{idx}] contains unknown field(s): {', '.join(unknown)}",
+                code="invalid_argument",
+            )
+        raw_key = entry.get("key")
+        if not isinstance(raw_key, str) or not raw_key.strip():
+            raise StepArgumentError(f"job[{idx}].key must be a non-empty string", code="invalid_argument")
+        job_key = raw_key.strip()
+        if job_key in seen_keys:
+            raise StepArgumentError(f"duplicate job key: {job_key!r}", code="duplicate_job_key")
+        seen_keys.add(job_key)
+
+        raw_agent = entry.get("agent")
+        if not isinstance(raw_agent, str) or not raw_agent.strip():
+            raise StepArgumentError(f"job[{idx}].agent must be a non-empty string", code="invalid_argument")
+        agent = raw_agent.strip()
+        socket = _strict_ap(entry.get("socket"), f"job[{idx}].socket")
+
+        item: dict[str, Any] = {"key": job_key, "agent": agent, "socket": socket}
+        for field in _BOOL_FIELDS:
+            val = entry.get(field)
+            if val is None:
+                item[field] = False
+            elif isinstance(val, bool):
+                item[field] = val
+            else:
+                raise StepArgumentError(
+                    f"job[{idx}].{field} must be a boolean, got {val!r}",
+                    code="invalid_argument",
+                )
+        for field in _NONEMPTY_STR_FIELDS:
+            val = entry.get(field)
+            if val is None:
+                item[field] = None
+            elif isinstance(val, str) and val.strip():
+                item[field] = val.strip()
+            else:
+                raise StepArgumentError(
+                    f"job[{idx}].{field} must be a non-empty string or null, got {val!r}",
+                    code="invalid_argument",
+                )
+        raw_target = entry.get("target")
+        if raw_target is None:
+            item["target"] = None
+        elif isinstance(raw_target, bool) or not isinstance(raw_target, (int, float)) or not math.isfinite(raw_target):
+            raise StepArgumentError(
+                f"job[{idx}].target must be a finite number or null, got {raw_target!r}",
+                code="invalid_argument",
+            )
+        else:
+            item["target"] = float(raw_target)
+
+        raw_body = entry.get("body")
+        if raw_body is None:
+            item["body"] = None
+        elif isinstance(raw_body, str):
+            item["body"] = raw_body
+        else:
+            raise StepArgumentError(
+                f"job[{idx}].body must be a string or null, got {raw_body!r}",
+                code="invalid_argument",
+            )
+        normalized.append(item)
+    return normalized
+
+
+def load_jobs_file(path: str | Path) -> list[dict[str, Any]]:
+    """Read and validate a local UTF-8 JSON jobs file (never a Workflowy read)."""
+    target = Path(path)
+    try:
+        raw = json.loads(target.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, ValueError) as exc:
+        raise StepArgumentError(f"cannot read jobs file {path!r}: {exc}", code="invalid_jobs_file") from None
+    return validate_jobs(raw)
+
+
+def _verify_caller_holds_program(
+    store: Store,
+    program: str,
+    *,
+    caller_id: str | None = None,
+    env: Mapping[str, Any] | None = None,
+) -> str:
+    """Attest caller strictly via I-3 and verify ``program:[ap:P]`` seat hold in one read snapshot."""
+    check_env = os.environ if env is None else env
+    sid = identity.session_identity(check_env) if caller_id is None else caller_id
+    seat_addr = f"program:{program}"
+    with store.read_snapshot() as snap:
+        rx = _SnapshotTx(snap)
+        state_sessions.check_caller(rx, sid, check_env)
+        if not state_sessions.holds(rx, sid, seat_addr):
+            raise StateRefused("not_holder", f"caller {sid} does not hold {seat_addr}")
+    return sid
+
+
+def _build_m1_body(
+    *,
+    role: str,
+    program: str,
+    return_ap: str,
+    socket: str,
+    job_key: str,
+    custom_body: str | None,
+) -> str:
+    """Ensure M1's body always names ``return_ap`` (U2-P11)."""
+    if custom_body is not None:
+        if return_ap in custom_body:
+            return custom_body
+        return f"Return: {return_ap}\n{custom_body}"
+    return f"Step dispatch ({role}) for program {program} · return {return_ap} · socket {socket} · key {job_key}"
+
+
+def run_step(
+    program: str,
+    *,
+    return_ap: str,
+    jobs: Sequence[Mapping[str, Any]],
+    dry_run: bool = False,
+    store: Store | None = None,
+    room: Room | None = None,
+    host: Any = None,
+    catalog: Mapping[str, Any] | None = None,
+    env: Mapping[str, Any] | None = None,
+    now: float | None = None,
+) -> dict[str, Any]:
+    """Keyed, journal-free, page-blind step dispatch over built ``oc_seat.dispatch_two_tx``."""
+    canon_program = _strict_ap(program, "program")
+    canon_return = _strict_ap(return_ap, "--return")
+    validated_jobs = validate_jobs(list(jobs) if not isinstance(jobs, list) else jobs)
+
+    target_store, target_room, owned = oc_seat._open_store_and_room(store=store, room=room)
+    try:
+        caller_id = _verify_caller_holds_program(target_store, canon_program, env=env)
+        eff_catalog = None if dry_run else (oc_seat.load_provider_catalog() if catalog is None else catalog)
+        results: list[dict[str, Any]] = []
+
+        for job in validated_jobs:
+            job_key = job["key"]
+            m1_key = f"step:{canon_return}:{job_key}"
+            role = "seat" if job["lead"] else "worker"
+
+            # Pre-start key lookup: an existing M1 key starts nothing and answers already_started.
+            existing = target_room.message_by_key(m1_key)
+            if not isinstance(existing, dict):
+                results.append({
+                    "key": job_key,
+                    "m1_key": m1_key,
+                    "status": "refused",
+                    "code": "unknown_coverage",
+                    "message": f"malformed Room.message_by_key response for {m1_key!r}",
+                })
+                continue
+            if existing.get("ok") is True and isinstance(existing.get("data"), dict):
+                row_data = existing["data"]
+                results.append({
+                    "key": job_key,
+                    "m1_key": m1_key,
+                    "status": "already_started",
+                    "message_id": row_data["id"],
+                    "session": row_data["to"],
+                })
+                continue
+            err_info = existing.get("error") if isinstance(existing.get("error"), dict) else {}
+            if err_info.get("code") != "not_found":
+                results.append({
+                    "key": job_key,
+                    "m1_key": m1_key,
+                    "status": "refused",
+                    "code": err_info.get("code") or "unknown_coverage",
+                    "message": err_info.get("message") or f"Room.message_by_key({m1_key!r}) failed",
+                })
+                continue
+
+            if dry_run:
+                results.append({
+                    "key": job_key,
+                    "m1_key": m1_key,
+                    "status": "would_start",
+                    "agent": job["agent"],
+                    "socket": job["socket"],
+                    "role": role,
+                })
+                continue
+
+            # Re-verify caller identity + program seat hold immediately before each non-deduped start.
+            try:
+                _verify_caller_holds_program(target_store, canon_program, caller_id=caller_id, env=env)
+            except (IdentityRefused, StateRefused) as err:
+                results.append({
+                    "key": job_key,
+                    "m1_key": m1_key,
+                    "status": "refused",
+                    "code": err.code,
+                    "message": err.message,
+                })
+                break
+
+            # Exact oc_seat.cmd_dispatch path -> oc_seat.dispatch_two_tx (no_wait=True, ring to program:[ap:P]).
+            try:
+                neon_allowed = oc_seat._check_neon_allowed(
+                    own=background_seat_policy.Classification(
+                        row=job["row"],
+                        launcher="oc_seat.dispatch",
+                    ),
+                )
+                choice = oc_seat_posture.choose_seat(
+                    role,
+                    canon_program,
+                    job["agent"],
+                    job["model"],
+                    job["variant"],
+                    neon_allowed,
+                    ladder=job["ladder"],
+                    room=target_room,
+                    catalog=eff_catalog,
+                )
+                engine = oc_seat._route_once(choice.agent, choice.model)
+                validated = oc_seat._validate_engine_launch_choice(
+                    engine,
+                    agent=choice.agent,
+                    model=choice.model,
+                    variant=choice.variant,
+                    allow_gpt62=job["allow_gpt62"],
+                )
+                eff_model = validated["canonical_model"] if engine in ("claude", "antigravity") else choice.model
+                eff_req_model = validated["canonical_model"]
+                eff_effort = validated["effort"] if engine in ("claude", "antigravity") else choice.variant
+                eff_agent = validated.get("agent") or choice.agent
+                eff_cwd = (
+                    (job["cwd"] or str(oc_seat.CAST_CWD))
+                    if engine == "claude"
+                    else (job["cwd"] if engine == "antigravity" else None)
+                )
+                eff_prompt = oc_seat._compose_system_prompt(engine, mode="cast", agent=eff_agent)
+                body = _build_m1_body(
+                    role=role,
+                    program=canon_program,
+                    return_ap=canon_return,
+                    socket=job["socket"],
+                    job_key=job_key,
+                    custom_body=job["body"],
+                )
+                res = oc_seat.dispatch_two_tx(
+                    store=target_store,
+                    room=target_room,
+                    engine=engine,
+                    role=role,
+                    program=canon_program,
+                    socket=job["socket"],
+                    body=body,
+                    m1_key=m1_key,
+                    delivery="queue" if job["queue"] else "steer",
+                    model=eff_model,
+                    requested_model=eff_req_model,
+                    requested_ladder=choice.ladder,
+                    requested_rung=choice.rung,
+                    variant=eff_effort,
+                    title=job["title"],
+                    agent=eff_agent,
+                    row=job["row"],
+                    target=job["target"],
+                    no_auto_resume=job["no_auto_resume"],
+                    close_on_done=0 if (job["lead"] or job["keep_open"]) else 1,
+                    no_wait=True,
+                    env=env,
+                    catalog=eff_catalog,
+                    host=host,
+                    ring_to=f"program:{canon_program}",
+                    now=now,
+                    cwd=eff_cwd,
+                    system_prompt=eff_prompt,
+                )
+            except (oc_backend.SeatError, StateRefused, IdentityRefused) as err:
+                results.append({
+                    "key": job_key,
+                    "m1_key": m1_key,
+                    "status": "refused",
+                    "code": getattr(err, "code", None) or "error",
+                    "message": getattr(err, "message", str(err)),
+                })
+                continue
+
+            results.append({
+                "key": job_key,
+                "m1_key": m1_key,
+                "status": "already_started" if res.get("deduped") else "started",
+                "message_id": res["message_id"],
+                "session": res["session"],
+                "ring_id": res.get("ring_id"),
+            })
+
+        return {
+            "program": canon_program,
+            "return": canon_return,
+            "caller": caller_id,
+            "dry_run": bool(dry_run),
+            "jobs": results,
+        }
+    finally:
+        oc_seat._close_if_owned(target_store, owned)
+
+
+def parser() -> argparse.ArgumentParser:
+    cmd = argparse.ArgumentParser(
+        prog="oc.sh step",
+        description="Dispatch keyed jobs for a program return via oc_seat.dispatch_two_tx (no journal, no page read, no wait).",
+    )
+    cmd.add_argument("program", help="Program root handle ([ap:P])")
+    cmd.add_argument("--return", dest="return_ap", required=True, help="Return page handle ([ap:R]; never read)")
+    cmd.add_argument("--jobs-file", dest="jobs_file", required=True, help="Local UTF-8 JSON file listing jobs")
+    cmd.add_argument("--dry-run", action="store_true", help="Check keys and print what would start; start nothing")
+    cmd.add_argument("--json", action="store_true", help="Print the step answer as JSON")
+    return cmd
+
+
+def render(answer: Mapping[str, Any]) -> str:
+    mode = " (dry run)" if answer.get("dry_run") else ""
+    lines = [f"step {answer['program']} return {answer['return']}{mode}:"]
+    for item in answer.get("jobs", ()):
+        status = item["status"]
+        if status in ("started", "already_started"):
+            ring = f" ring=M-{item['ring_id']}" if item.get("ring_id") is not None else ""
+            lines.append(f"  {item['key']}: {status} M-{item['message_id']} {item['session']}{ring}")
+        elif status == "would_start":
+            lines.append(f"  {item['key']}: would_start {item['role']} {item['agent']} {item['socket']}")
+        else:
+            lines.append(f"  {item['key']}: refused ({item.get('code', 'error')}): {item.get('message', '')}")
     return "\n".join(lines)
 
 
 # @beacon[
 #   id=oc-step@main,
-#   slice_labels=opc-basic,
+#   slice_labels=opc-basic,opc-program-core,opc-seat-lifecycle,
 #   kind=ast,
-#   comment=Execute through the bookkeeping owner's Conductor hold fence, or replay its stored final receipt; before cutover ProgNotMigrated prints bookkeeping_migration_pending and exits 75, and a retired writer's exit 5 propagates unchanged. Dry runs remain read-only and --pack remains the existing programless daily cut. Preserve native wait outcomes and exact re-arms without deciding the next job.,
+#   comment=Small journal-free, page-blind keyed step CLI (U2-P11): validates I-3 caller identity and program:[ap:P] seat hold, checks Room.message_by_key(step:[ap:R]:<key>) before start, and dispatches each unstarted job via oc_seat.dispatch_two_tx (ring_to=program:[ap:P], no_wait=True) without reading Workflowy or waiting.,
 # ]
-def main(argv=None):
-    """Adapt authored steps and the daily store pass to the shared engine."""
-    command = parser()
-    args = command.parse_args(argv)
-    if not args.pack and not args.page:
-        command.error("the following arguments are required: page (unless --pack is given)")
+def main(
+    argv: Sequence[str] | None = None,
+    *,
+    store: Store | None = None,
+    room: Room | None = None,
+    host: Any = None,
+    catalog: Mapping[str, Any] | None = None,
+    env: Mapping[str, Any] | None = None,
+    now: float | None = None,
+) -> int:
+    cmd = parser()
+    args = cmd.parse_args(argv)
     try:
-        receipt = asyncio.run(run(args))
-    except ProgNotMigrated as error:
-        value = {"outcome": "failed", "step": "check", "code": "bookkeeping_migration_pending",
-                 "message": str(error)}
-        print(json.dumps(value, ensure_ascii=False) if args.json
-              else f"step: bookkeeping_migration_pending: {error}", file=sys.stderr)
-        return 75
-    except BookkeepingError as error:
-        value = {"outcome": error.outcome, "step": error.step, "code": error.code, "message": str(error)}
-        print(json.dumps(value, ensure_ascii=False) if args.json else f"step: {error.step}: {error}", file=sys.stderr)
-        return 2 if error.step == "check" else 3 if error.outcome == "unknown" else 4
-    print(json.dumps(receipt, ensure_ascii=False, indent=2) if args.json else render(receipt))
-    return exit_code(receipt)
+        canon_program = _strict_ap(args.program, "program")
+        canon_return = _strict_ap(args.return_ap, "--return")
+        jobs = load_jobs_file(args.jobs_file)
+    except StepArgumentError as err:
+        payload = {"code": err.code, "message": err.message}
+        print(
+            json.dumps(payload, ensure_ascii=False) if args.json else f"step: {err.code}: {err.message}",
+            file=sys.stderr,
+        )
+        return 2
+    try:
+        answer = run_step(
+            canon_program,
+            return_ap=canon_return,
+            jobs=jobs,
+            dry_run=bool(args.dry_run),
+            store=store,
+            room=room,
+            host=host,
+            catalog=catalog,
+            env=env,
+            now=now,
+        )
+    except (IdentityRefused, StateRefused, oc_backend.SeatError, StaleBuildError, StoreError) as err:
+        code = getattr(err, "code", None) or "store_error"
+        message = getattr(err, "message", str(err))
+        payload = {"code": code, "message": message}
+        print(
+            json.dumps(payload, ensure_ascii=False) if args.json else f"step: {code}: {message}",
+            file=sys.stderr,
+        )
+        return oc_backend.EXIT_ERROR
+
+    print(json.dumps(answer, ensure_ascii=False, indent=2) if args.json else render(answer))
+    if any(item.get("status") == "refused" for item in answer["jobs"]):
+        return oc_backend.EXIT_ERROR
+    return 0
 
 
 if __name__ == "__main__":
