@@ -88,6 +88,7 @@ IMPLEMENTED_VERBS: tuple[str, ...] = (
     "get_settings",
     "health",
     "interrupt",
+    "interrupt_all",
     "launch",
     "resume",
     "send",
@@ -1997,10 +1998,70 @@ class Host:
         }
 
     # @beacon[
+    #   id=claude-headless@Host.interrupt_all,
+    #   slice_labels=opc-host-core,opc-claude-seats,
+    #   kind=ast,
+    #   comment=Emergency tripwire interrupt_all(reason) attested strictly via SO_PEERPIDFD attested_peer_unit (job:oc-tripwire, required_act='interrupt_all', zero authority string or SO_PEERCRED pid fallback); iterates only live open NativeSession stdin handles sending native interrupt (cancel_queued=True) and returns {ok, interrupted, errors}.,
+    # ]
+    async def interrupt_all(
+        self,
+        *,
+        reason: str = "",
+        peer_sock: Any = None,
+        ownership_config_path: str | os.PathLike[str] | None = None,
+    ) -> dict[str, Any]:
+        """Interrupt every live open Claude NativeSession on this host for attested job:oc-tripwire (U3-P18/U8-P9)."""
+        from engine import identity as engine_identity
+
+        if peer_sock is None:
+            raise SendBusy("caller_refused", "interrupt_all requires SO_PEERPIDFD-attested job:oc-tripwire peer socket")
+        try:
+            kind, unit = engine_identity.attested_peer_unit(
+                peer_sock,
+                required_act="interrupt_all",
+                config_path=ownership_config_path,
+            )
+        except engine_identity.IdentityRefused as exc:
+            raise SendBusy("caller_refused", f"interrupt_all peer attestation failed: {exc.code}: {exc.message}") from None
+        actor = f"{kind}:{unit}"
+        if actor != "job:oc-tripwire":
+            raise SendBusy("caller_refused", f"interrupt_all peer {actor!r} is not admitted")
+
+        _ = reason
+        interrupted: list[str] = []
+        errors: list[dict[str, Any]] = []
+        for sess in sorted(self.sessions.values(), key=lambda s: s.execution_id):
+            if sess.process is None or sess.process.returncode is not None:
+                continue
+            if not sess.input_stream_known:
+                errors.append(
+                    {
+                        "execution_id": sess.execution_id,
+                        "generation": sess.generation,
+                        "code": "input_stream_not_known",
+                        "message": "cannot send interrupt on unknown input stream",
+                    }
+                )
+                continue
+            try:
+                await sess.run_control("interrupt", {"cancel_queued": True})
+                interrupted.append(sess.execution_id)
+            except Exception as exc:  # noqa: BLE001 — record per-session error and keep interrupting remaining sessions
+                errors.append(
+                    {
+                        "execution_id": sess.execution_id,
+                        "generation": sess.generation,
+                        "code": getattr(exc, "code", type(exc).__name__),
+                        "message": str(exc),
+                    }
+                )
+        return {"ok": len(errors) == 0, "interrupted": interrupted, "errors": errors}
+
+    # @beacon[
     #   id=opc@Host.dispatch,
     #   slice_labels=opc-basic,opc-host-core,opc-neon-host,
     #   kind=ast,
-    #   comment=Dispatch strictly surviving host verbs (health, launch, resume, send, close_session, in-the-act controls excluding set_model, antigravity, drain, use_account, account_status); serves health and I-8 close_session/antigravity close during host exit while refusing all other verbs host_exiting, and answers every cut verb unknown_method.,
+    #   comment=Dispatch strictly surviving host verbs (health, launch, resume, send, close_session, in-the-act controls excluding set_model, interrupt_all, antigravity, drain, use_account, account_status); serves health and I-8 close_session/antigravity close during host exit while refusing all other verbs host_exiting, and answers every cut verb unknown_method.,
     # ]
     async def dispatch(self, packet: Mapping[str, Any], *, peer_sock: Any = None) -> Any:
         """Route framed IPC calls strictly to kept verbs; cut verbs answer unknown_method."""
@@ -2026,6 +2087,8 @@ class Host:
             return self.use_account(peer_sock=peer_sock, **params)
         if method == "account_status":
             return self.account_status(**params)
+        if method == "interrupt_all":
+            return await self.interrupt_all(peer_sock=peer_sock, **params)
         if method == "antigravity":
             return await self.antigravity.dispatch(**params)
         if method == "drain":

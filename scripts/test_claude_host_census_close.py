@@ -101,6 +101,11 @@ def test_stop_uses_pidfd_verified_against_start_ticks(tmp_path: Path, monkeypatc
         from claude_headless import host as host_mod
 
         fake_host = object.__new__(host_mod.Host)
+        fake_host.sessions = {}
+        fake_host.engine_store = None
+        fake_host.proc = Path("/proc")
+        fake_host.boot_id_path = Path("/proc/sys/kernel/random/boot_id")
+        fake_host.cgroup_root = Path("/sys/fs/cgroup")
         res = asyncio.run(
             host_mod.Host.stop_session(
                 fake_host,

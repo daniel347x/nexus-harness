@@ -2,7 +2,6 @@
 import asyncio
 import errno
 import json
-import math
 import os
 import socket
 import struct
@@ -10,8 +9,7 @@ import sys
 import time
 from pathlib import Path
 
-from .errors import (EXECUTION_NOT_FOUND, INVALID_LIST_CURSOR, OPERATION_FAILED, QUESTIONS_NOT_READY,
-                     QUESTION_REFUSED, READER_UNAVAILABLE, UNKNOWN_METHOD, decode_error, error_code, error_object,
+from .errors import (INVALID_LIST_CURSOR, OPERATION_FAILED, READER_UNAVAILABLE, decode_error, error_code, error_object,
                      is_reader_unavailable_reply)
 from .host import SOCKET_PATH
 from .wire import IPC_LIMIT, read_packet, write_packet
@@ -76,10 +74,11 @@ def reader_wait_notice(path, waited):
 #   comment=One connect-only wait shared by CLI and pane: ENOENT/ECONNREFUSED may wait without an elapsed cutoff; observers try once. Returns a connected socket and gap evidence or HostNotSent; never writes bytes or starts a host.,
 # ]
 def caller_label():
-    """The caller label this process's packets carry (P1 [ap:NQ6Z23] §5.1): ``OC_HOST_CALLER``, else the entry
-    script's stem (``oc_seat``, ``hook``, ``context_mcp``, …); None when neither names one. It only names the caller in
-    the host's counters: the host checks it, and it refuses nothing."""
-    return os.environ.get('OC_HOST_CALLER') or (Path(sys.argv[0]).stem if sys.argv and sys.argv[0] else None) or None
+    """The caller label this process's packets carry: the entry script's stem, or None when absent.
+
+    It only names the caller in the host's counters: the host never trusts it as authority and reads no ambient env.
+    """
+    return (Path(sys.argv[0]).stem if sys.argv and sys.argv[0] else None) or None
 
 
 def host_packet(method, params):
@@ -240,7 +239,7 @@ class Client:
     #   id=opc@Client.request,
     #   slice_labels=opc-claude-restart,opc-claude-seats,opc-host-core,
     #   kind=ast,
-    #   comment=One packet after connect, carrying this process's caller label (OC_HOST_CALLER or entry script stem); a required call (connect_wait) refused with the exact ReaderUnavailable envelope, which read nothing, retries under connect-wait backoff (0.25 s to 2 s apart, notice from 5 s, caller deadline); an observer makes one attempt. Never resends after a possible write.,
+    #   comment=One packet after connect carrying the entry script stem caller label; a required call (connect_wait) refused ReaderUnavailable retries under connect-wait backoff, while observers make one attempt and never resend after a possible write.,
     # ]
     def request(self, method, *, connect_wait=False, deadline=None, on_reconnect=None, **params):
         """One packet after connect. A gap callback may refresh capabilities before that packet.
@@ -327,297 +326,3 @@ def required_call(client, method, **params):
     if isinstance(client, Client):
         return client.request(method, connect_wait=True, **params)
     return client.call(method, **params)
-
-
-# ---------------------------------------------------------------------------------------------- the six questions
-# Contract rev 1 [ap:HHYXMF] §4 and §10. K0: each helper answers the old way, through v1 (`state`, `list` by
-# list_all, `recoveries`, `receipt`), in its question's answer shape, with `version: None` and `fallback: True`
-# (an old host has no change number: a caller following `changes` treats such an answer as a full resync). Line B adds
-# the fast path (the question itself, asked first: ruling 55). The parameters follow §4's refusal rule: an unlisted
-# parameter, a missing required one or a malformed value is refused (QuestionRefused).
-
-QUESTION_FIELDS = ('card', 'summary', 'record')
-INVENTORY_KEYS = ('role', 'program', 'socket', 'parent', 'launched_by', 'title', 'ids', 'prefix', 'window', 'all',
-                  'fault')  # fault: item 51's key, no value (item 66)
-CHANGE_KEYS = ('role', 'program', 'socket', 'parent', 'ids')
-SESSION_INCLUDES = ('recovery', 'last_receipt', 'synthetic')
-_FALLBACK = {'version': None, 'fallback': True}
-QUESTIONS = ('session', 'live', 'inventory', 'changes', 'quota', 'seat_facts')
-_OLD_HOST = object()
-
-
-# @beacon[
-#   id=opc@client._ask,
-#   slice_labels=opc-claude-restart,opc-claude-seats,
-#   kind=ast,
-#   comment=The question helpers' fast path (ruling 55): ask the question verb first, no health call and no cache; only a host answering unknown_method or questions_not_ready (item 24) sends the helper to its old way (list_all, version None, fallback True). question_refused is raised as QuestionRefused, ReaderUnavailable as it came; store and version pass through unchanged.,
-# ]
-def _ask(call, question, **params):
-    """The question itself, first (§4, ruling 55): its answer unchanged, or ``_OLD_HOST`` on a host answering
-    ``unknown_method`` or ``questions_not_ready`` (item 24). ``question_refused`` is raised as QuestionRefused;
-    anything else (ReaderUnavailable included) is raised as it came, never turned into the old way."""
-    try:
-        return call(question, **{key: value for key, value in params.items() if value is not None})
-    except Exception as error:
-        if not isinstance(error, ReaderUnavailable):
-            code = error_code(error)
-            if code in (UNKNOWN_METHOD, QUESTIONS_NOT_READY):
-                return _OLD_HOST
-            if code == QUESTION_REFUSED:
-                from .catalog import QuestionRefused
-                msg = (getattr(error, 'error', None) or {}).get('message') or str(error)
-                raise QuestionRefused(msg) from None
-        raise
-
-
-def _refuse(message):
-    from .catalog import QuestionRefused
-    raise QuestionRefused(message)
-
-
-def _fields(fields):
-    if fields not in QUESTION_FIELDS:
-        _refuse(f"fields must be one of {', '.join(QUESTION_FIELDS)}")
-    return fields
-
-
-def _eid(value):
-    if not isinstance(value, str) or not value.strip():
-        _refuse('a session id (cc-… or the exact uuid) is required')
-    value = value.strip()
-    return value if value.startswith('cc-') else 'cc-' + value
-
-
-def _card(record):
-    from .catalog import rules
-    return rules.card_of(record)
-
-
-def _selected(call, fields, keep=None, newest=None, **selection):
-    """One v1 selection through list_all, kept by ``keep`` (a rule over the fetched row), ``newest`` the N most recently
-    active (by ``rules.recency`` of the fetched record, which is the card's own ``recency`` column; ties by id, as the
-    question orders them), rendered as ``fields`` last: a card body carries only one of the stamps recency reads."""
-    rows = list_all(call, **({**selection, 'summary': True} if fields == 'summary' else selection))
-    if keep is not None:
-        rows = [row for row in rows if keep(row)]
-    if newest is not None:
-        from .catalog import rules
-        rows = sorted(rows, key=lambda row: (-(rules.recency(row) or 0), str(row.get('native_uuid') or '')))[:newest]
-    return rows if fields != 'card' else [_card(row) for row in rows]
-
-
-def _page(rows):
-    return {'rows': sorted(rows, key=lambda row: str(row.get('execution_id') or row.get('id') or '')),
-            'cursor': None, 'has_more': False, **_FALLBACK}
-
-
-def _label(row, key):
-    labels = row.get('labels') if isinstance(row.get('labels'), dict) else {}
-    return labels.get(key)
-
-
-# @beacon[
-#   id=opc@ask_session,
-#   slice_labels=opc-claude-seats,
-#   kind=ast,
-#   comment=The session question for callers (contract rev 1 §4): one session's row as card, summary or record, with its pending recovery, last receipt and newest background result on request and a model's measured window; K0 answers through state, recoveries, receipt and list_all (version None, fallback True); line B adds the fast path.,
-# ]
-def ask_session(call, id, *, fields='card', include=(), window_for=None):
-    """``session``: ``{row, version, [recovery], [last_receipt], [synthetic], [window]}``; an unknown id is row None."""
-    answer = _ask(call, 'session', id=id, fields=fields, include=list(include) if include else None,
-                  window_for=window_for)
-    if answer is not _OLD_HOST:
-        return answer
-    eid, fields = _eid(id), _fields(fields)
-    include = tuple(include or ())
-    if set(include) - set(SESSION_INCLUDES):
-        _refuse(f"include takes only {', '.join(SESSION_INCLUDES)}")
-    if window_for is not None and (not isinstance(window_for, str) or not window_for.strip()):
-        _refuse('window_for names a model')
-    try:
-        record = call('state', execution_id=eid)
-    except Exception as error:
-        if (isinstance(error, (HostReplyLost, ReaderUnavailable)) or getattr(error, 'lost', False)
-                or error_code(error) != EXECUTION_NOT_FOUND):
-            raise
-        record = None
-    answer = {'row': None, **_FALLBACK}
-    if record is not None:
-        if fields == 'record':
-            answer['row'] = record
-        elif fields == 'summary':
-            answer['row'] = next(iter(list_all(call, execution_ids=[eid], summary=True)), None)
-        else:
-            answer['row'] = _card(record)
-    if 'recovery' in include:
-        rid = (record or {}).get('pending_recovery')
-        answer['recovery'] = next((r for r in call('recoveries', execution_id=eid) or []
-                                   if r.get('recovery_id') == rid), None) if rid else None
-    if 'last_receipt' in include:
-        mid = (record or {}).get('last_input_uuid')
-        answer['last_receipt'] = call('receipt', execution_id=eid, message_uuid=mid) if mid else None
-    if 'synthetic' in include:
-        answer['synthetic'] = (record or {}).get('last_synthetic_result')
-    if window_for is not None:
-        from .controls import compare_model
-        answer['window'] = None
-        for row in [record or {}] + list_all(call, all=True):
-            found = next((window for name, window in ((row or {}).get('context_windows') or {}).items()
-                          if type(window) is int and window > 0 and compare_model(window_for, name) == 'match'), None)
-            if found is not None:
-                answer['window'] = found
-                break
-    return answer
-
-
-def ask_live(call, *, fields='card', role=None, cursor=None, limit=None):
-    """``live``: every live record (v1 ``live: true``), optionally of one ``role``, as one page."""
-    answer = _ask(call, 'live', fields=fields, role=role, cursor=cursor, limit=limit)
-    if answer is not _OLD_HOST:
-        return answer
-    fields = _fields(fields)
-    if role is not None and (not isinstance(role, str) or not role):
-        _refuse('role is a launch role name')
-    if cursor is not None:
-        _refuse('this host answers live in one page: no cursor to continue')
-    if limit is not None and (type(limit) is not int or limit < 1):
-        _refuse('limit is a positive integer')
-    return _page(_selected(call, fields, live=True, **({'role': role} if role else {})))
-
-
-def ask_inventory(call, by, value=None, *, fields='card', cursor=None, limit=None, newest=None, purpose=None):
-    """``inventory``: the sessions one key selects (§4), as one page (``newest: N``: the N most recently active)."""
-    answer = _ask(call, 'inventory', by=by, value=value, fields=fields, cursor=cursor, limit=limit, newest=newest,
-                  purpose=purpose)
-    if answer is not _OLD_HOST:
-        return answer
-    from .catalog import rules
-    fields = _fields(fields)
-    if by not in INVENTORY_KEYS:
-        _refuse(f"inventory is by exactly one of {', '.join(INVENTORY_KEYS)}")
-    if cursor is not None:
-        _refuse('this host answers an inventory in one page: no cursor to continue')
-    if limit is not None and (type(limit) is not int or limit < 1):
-        _refuse('limit is a positive integer')
-    if newest is not None and (type(newest) is not int or not 1 <= newest <= 500):
-        _refuse('newest is an integer 1..500')
-    if by == 'fault':  # an older host keeps no fault key: only a host that answers the question selects by it
-        _refuse('inventory by fault needs a host that answers the inventory question')
-    if by == 'all':
-        if purpose != 'maintenance' or value is not None:
-            _refuse("inventory by all is the maintenance export: purpose 'maintenance', no value")
-    elif purpose is not None:
-        _refuse('purpose belongs to inventory by all')
-    if by in ('role', 'program', 'socket', 'parent', 'launched_by', 'title') and (not isinstance(value, str) or not value):
-        _refuse(f'inventory by {by} needs a text value')
-    if by == 'ids' and not (isinstance(value, list) and 0 < len(value) <= 500 and all(isinstance(v, str) for v in value)):
-        _refuse('inventory by ids takes a list of 1..500 ids')
-    if by == 'prefix' and not (isinstance(value, str) and len(value) >= 8
-                               and all(c in '0123456789abcdef' for c in value.lower())):
-        _refuse('inventory by prefix takes 8 or more hex digits')
-    if by == 'window' and not (type(value) in (int, float) and value > 0):
-        _refuse('inventory by window takes seconds back, above 0')
-    if by == 'role':
-        rows = _selected(call, fields, newest=newest, all=True, role=value)
-    elif by == 'program':
-        rows = _selected(call, fields, newest=newest, programs=[value])
-    elif by == 'socket':
-        rows = _selected(call, fields, newest=newest, all=True, socket=value)
-    elif by == 'ids':
-        rows = _selected(call, fields, newest=newest, execution_ids=[_eid(v) for v in value])
-    elif by == 'prefix':
-        rows = _selected(call, fields, lambda row: str(row.get('native_uuid') or '').startswith(value.lower()),
-                         newest=newest, all=True)
-    elif by == 'window':
-        cutoff = time.time() - value
-        rows = _selected(call, fields, lambda row: not row.get('archived') and (rules.recency(row) or 0) >= cutoff,
-                         newest=newest, window_days=value / 86400)
-    elif by == 'all':
-        rows = _selected(call, fields, newest=newest, all=True)
-    else:
-        rows = _selected(call, fields, (lambda row: row.get('parent') == value) if by == 'parent'
-                         else (lambda row: _label(row, by) == value), newest=newest, all=True)
-    if newest is not None:  # already the N most recently active, in that order (_selected)
-        return {'rows': rows, 'cursor': None, 'has_more': False, **_FALLBACK}
-    return _page(rows)
-
-
-def ask_changes(call, since, *, fields='card', limit=None, **key):
-    """``changes``: an old host keeps no change number, so every selected session is answered (a full resync)."""
-    answer = _ask(call, 'changes', since=since, fields=fields, limit=limit, **key)
-    if answer is not _OLD_HOST:
-        return answer
-    fields = _fields(fields)
-    if type(since) is not int or since < 0:
-        _refuse('since is a card version (an integer from an earlier answer, 0 at first)')
-    if set(key) - set(CHANGE_KEYS) or len(key) > 1:
-        _refuse(f"changes takes at most one of {', '.join(CHANGE_KEYS)}")
-    if limit is not None and (type(limit) is not int or limit < 1):
-        _refuse('limit is a positive integer')
-    if not key:
-        rows = _selected(call, fields, all=True)
-    else:
-        (by, value), = key.items()
-        rows = ask_inventory(call, by, value, fields=fields)['rows']
-    return {'rows': rows, 'has_more': False, **_FALLBACK}
-
-
-def ask_quota(call, *, identity=None, annual=None):
-    """``quota``: on an old host, the records today's quota readers read (the default window, full records) as the
-    candidates, and the annual lane in §4's shape from the same records (``_annual_lane``); the choosing rule stays
-    where it is (oc_backend.quota_snapshot, its annual lane), fed these."""
-    answer = _ask(call, 'quota', identity=identity, annual=annual)
-    if answer is not _OLD_HOST:
-        return answer
-    if identity is not None and not isinstance(identity, str):
-        _refuse('identity is an account identity')
-    if annual is not None and not (isinstance(annual, dict) and set(annual) == {'label', 'revision'}):
-        _refuse('annual is {label, revision}')
-    records = list_all(call)
-    return {'stored': records, 'annual': _annual_lane(records, annual) if annual is not None else None, **_FALLBACK}
-
-
-def _annual_lane(records, annual):
-    """§4's annual answer for ``{label, revision}``, from an old host's records by the cards' own derivation
-    (``rules.quota_group``, ``cards.quota_columns``: one copy of each): ``bindings``, the distinct credential bindings
-    of that lane's candidates; ``any_ready``, whether one carries its own frame or is live and ready; ``frames``, the 4
-    newest own-generation frames (full records, in id order, as the question orders them)."""
-    from .catalog import rules
-    from .catalog.cards import quota_columns
-    mine = []
-    for row in records:
-        key = rules.quota_group(row)
-        group = json.loads(key) if key else {}
-        lane = group.get('annual')
-        if (isinstance(lane, dict) and lane.get('label') == annual['label']
-                and lane.get('revision') == annual['revision'] and (group.get('account') or {}).get('label') == annual['label']):
-            mine.append((row, lane, quota_columns(row, key)))
-    own = [(at, -math.inf if seq is None else seq, row) for row, _, (at, seq, ok) in mine if ok and math.isfinite(at)]
-    newest = sorted(own, key=lambda item: item[:2], reverse=True)[:4]
-    return {'bindings': [json.loads(text) for text in sorted({json.dumps(lane, sort_keys=True) for _, lane, _ in mine})],
-            'any_ready': bool(newest) or any(ok for _, _, (_, _, ok) in mine)
-            or any(rules.is_live(row) and row.get('state') == 'ready' for row, _, _ in mine),
-            'frames': sorted((row for _, _, row in newest), key=lambda row: str(row.get('native_uuid') or ''))}
-
-
-def ask_seat_facts(call, socket, *, title=None):
-    """``seat_facts``: what a seat start asks (§4, §5), the way it asks today: busy non-Manager sessions on the
-    socket and the busy seat count from the default window, a title clash at any age (at most 4), and the quota."""
-    answer = _ask(call, 'seat_facts', socket=socket, title=title)
-    if answer is not _OLD_HOST:
-        return answer
-    from .catalog import rules
-    if not isinstance(socket, str) or not socket.strip():
-        _refuse('seat_facts needs a socket')
-    if title is not None and (not isinstance(title, str) or not title):
-        _refuse('title is text')
-    records = list_all(call)
-    on_socket = {row.get('execution_id') for row in list_all(call, socket=socket)}
-    busy = [row for row in records if rules.is_busy(row)]
-    answer = {'busy_on_socket': [_card(row) for row in busy
-                                 if row.get('execution_id') in on_socket and row.get('role') != 'Manager'],
-              'seats_busy': sum(1 for row in busy if row.get('role') in ('worker', 'helper', 'base')),
-              'title_taken': [_card(row) for row in list_all(call, all=True) if _label(row, 'title') == title][:4]
-              if title is not None else [],
-              'quota': ask_quota(call), **_FALLBACK}
-    return answer

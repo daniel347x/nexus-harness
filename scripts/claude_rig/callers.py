@@ -27,7 +27,7 @@ changed. Each row's source:
 - ``seat_start``: ``oc_seat.start_quick_claude`` (C1 [ap:P8HB3H] [ap:USP9M4]). ``SocketRunNumber`` →
   ``oc_claude.sessions_on_socket``: ``inventory by socket`` as cards, every page; ``guard_socket`` →
   ``oc_claude.busy_on_socket``: ``seat_facts`` on the socket. Neither refuses a start (the number is decoration, an
-  unreadable guard is UNKNOWN). Then ``oc_claude.start`` → ``oc_backend.quota_guard``: the ``quota`` question
+  unreadable guard is UNKNOWN). Then ``oc_claude.start``: the ``quota`` question
   (``quota_rows``) and the cap's population (``busy_sessions``: v1 ``list live`` as summaries, every page; the
   ``live`` question drops kept tombstones, [ap:BQKQDF] item 40, so no converted caller asks it). Each of the three
   opens its own connection: three ``health``.
@@ -88,8 +88,25 @@ import threading
 import time
 from pathlib import Path
 
-from claude_headless.catalog import rules
 from claude_headless.client import Client, HostError
+
+
+def _row_program(row):
+    if not isinstance(row, dict):
+        return None
+    prog = row.get('program') or (row.get('labels') or {}).get('program')
+    return str(prog) if isinstance(prog, str) and prog else None
+
+
+def _row_in_window(row, cutoff):
+    if not isinstance(row, dict):
+        return False
+    ts = row.get('updated_at') or row.get('last_input_at') or row.get('created_at') or 0
+    return isinstance(ts, (int, float)) and ts >= cutoff
+
+
+def _row_is_busy(row):
+    return isinstance(row, dict) and bool(row.get('pending_message_uuids') or row.get('state') == 'busy')
 
 
 def pct(values, fraction):
@@ -255,11 +272,11 @@ class HeldMirror:
         widest = max(self.windows, default=None)
         cutoff = None if widest is None else now - widest * 86400
         for execution, row in list(self.rows.items()):
-            if not (rules.program_of(row) in self.programs or (cutoff is not None and rules.in_window(row, cutoff))):
+            if not (_row_program(row) in self.programs or (cutoff is not None and _row_in_window(row, cutoff))):
                 del self.rows[execution]
 
     def window(self, callers, client, kind, days):
-        """``HeldRead.window``: the held rows a window of ``days`` selects (``rules.in_window``); a window wider than
+        """``HeldRead.window``: the held rows a window of ``days`` selects; a window wider than
         any held is read whole through v1 first, once."""
         with self.lock:
             if not any(have >= days for have in self.windows):
@@ -269,7 +286,7 @@ class HeldMirror:
             self.windows[days] = now
             cutoff = now - days * 86400
             return [self.rows[execution] for execution in sorted(self.rows)
-                    if rules.in_window(self.rows[execution], cutoff)]
+                    if _row_in_window(self.rows[execution], cutoff)]
 
     def members(self, callers, client, kind, cores):
         """``HeldRead.programs``: cores not yet held are read whole through v1 first, once (the members themselves
@@ -465,9 +482,9 @@ class Callers:
         self.note(kind, 'request:programs', began, True)
 
     def cores(self, rows):
-        """The program cores a Programs answer shows (``rules.program_of``), at most 30; the stand-ins' own when the
+        """The program cores a Programs answer shows, at most 30; the stand-ins' own when the
         window shows none."""
-        return (sorted({core for core in map(rules.program_of, rows) if core}) or self.programs)[:30]
+        return (sorted({core for core in map(_row_program, rows) if core}) or self.programs)[:30]
 
     def app_managers(self, client, rng, mine, streamer, state):
         self.walk(client, 'app_managers', 'managers', summary=True, role='Manager')
@@ -493,7 +510,7 @@ class Callers:
         if record.get('pending_recovery'):
             self.call(client, 'wait_loop', 'recoveries', execution_id=mine[0])
         mid = record.get('last_input_uuid')
-        if mid and not rules.is_busy(record):
+        if mid and not _row_is_busy(record):
             self.call(client, 'wait_loop', 'receipt', execution_id=mine[0], message_uuid=mid)
         state['polls'] += 1
         if state['polls'] % QUOTA_EVERY == 0:
@@ -502,7 +519,7 @@ class Callers:
     def seat_start(self, client, rng, mine, streamer, state):
         """``oc_seat.start_quick_claude``: the run number (``sessions_on_socket``: ``inventory by socket`` as cards,
         every page) and the socket guard (``busy_on_socket``: ``seat_facts``), each through its own connection and
-        neither refusing; then ``oc_claude.start``'s connection and ``quota_guard``: the ``quota`` question and the
+        neither refusing; then ``oc_claude.start``'s connection: the ``quota`` question and the
         cap's population (``busy_sessions``: v1 ``list live`` as summaries, every page)."""
         socket = self.sockets[rng.randrange(len(self.sockets))]
         for work in (lambda: self.walk(client, 'seat_start', 'socket_cards', 'inventory', by='socket', value=socket,

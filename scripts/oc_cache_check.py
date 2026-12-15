@@ -31,8 +31,6 @@ import argparse
 import sys
 
 import oc_client as c
-from engine.meta import vocab
-from oc_pack import fork_session
 
 
 def assistant_tokens(sid):
@@ -49,7 +47,7 @@ def cached(t):
 #   role=main,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Run the existing cache proof with registered probe birth metadata and fork_session instead of raw native forks; preserve model pins turn and fork measurements exact cleanup and the opt-in finished-feature journey through the existing seat owners.,
+#   comment=Run the throwaway OpenCode prompt-cache check without metadata stamps using pure oc_create_session/oc_fork/oc_wait and guarded probe_delete teardown, plus the opt-in --feature-smoke journey.,
 # ]
 def main() -> int:
     ap = argparse.ArgumentParser(description="Live check: does the ChatGPT plan's prompt cache work through OpenCode?")
@@ -73,10 +71,10 @@ def main() -> int:
                                      state_dir=args.state_dir, wait_max=args.wait_max)
 
     created: list[str] = []
+    children: list[str] = []
     judged = hits = 0
     try:
-        _, session = c.oc_create_session(title="oc_cache_check", model=c.parse_model_ref(args.model),
-                                         metadata=vocab.opencode(vocab.Start("probe")))
+        _, session = c.oc_create_session(title="oc_cache_check", model=c.parse_model_ref(args.model))
         sid = session["id"]
         created.append(sid)
         print(f"session {sid} · {args.model} · {args.turns} turns, then {args.forks} fork(s)", flush=True)
@@ -92,8 +90,13 @@ def main() -> int:
             hits += read > 0
             print(f"  turn {i}: cached {read} of {total} ({pct:.0f}%)  {'HIT' if read else 'MISS'}", flush=True)
         for k in range(1, args.forks + 1):
-            fid = fork_session(sid, f"oc_cache_check fork {k}", metadata=vocab.opencode(vocab.Start("probe")))
+            code, forked = c.oc_fork(sid)
+            if code >= 400 or not isinstance(forked, dict) or not forked.get("id"):
+                raise RuntimeError(f"fork {k} failed: HTTP {code} {forked!r}")
+            fid = forked["id"]
+            c.oc_update_session(fid, title=f"oc_cache_check fork {k}")
             created.append(fid)
+            children.append(fid)
             c.oc_prompt(fid, f"Reply with the single word: fork{k}.")
             c.oc_wait(fid, timeout=180)
             read, total, pct = cached(assistant_tokens(fid)[-1])
@@ -110,9 +113,9 @@ def main() -> int:
         else:
             for x in reversed(created):
                 try:
-                    c.oc_delete(x)
-                except Exception:
-                    pass
+                    c.probe_delete(x, owned_children=children if x == created[0] else ())
+                except Exception as exc:
+                    print(f"cleanup error deleting {x}: {type(exc).__name__}: {exc}", file=sys.stderr, flush=True)
     passed = judged > 0 and hits == judged
     print(f"{'✅' if passed else '❌'} {hits} of {judged} judged turns read from the prompt cache", flush=True)
     return 0 if passed else 1
