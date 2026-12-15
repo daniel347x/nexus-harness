@@ -1,0 +1,10 @@
+[Unit]
+Description=Allocator keep timer: every 15 minutes (opencode-companion oc.sh allocator keep)
+
+[Timer]
+OnCalendar=*:00/15
+Persistent=true
+AccuracySec=15s
+
+[Install]
+WantedBy=timers.target

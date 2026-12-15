@@ -590,7 +590,7 @@ def _read_entry(program) -> tuple[dict | None, dict | None]:
 #   id=oc-allocator-queue@lifecycle,
 #   slice_labels=opc-allocator-agent,opc-allocator,
 #   kind=ast,
-#   comment=Best-effort lifecycle overlay updates against engine.sqlite3: full launches ensure an entry, explicit queue flags carry supplied words, resumes lift only resume releases, a keep-hold resume re-dates that hold's held_at instead, and seals or quick done remove entries. The current entry and its one active hold are read from Room, never a Workflowy note. Automatic output is factual; prose repair hints teach a quoted heredoc.,
+#   comment=Best-effort lifecycle overlay updates against engine.sqlite3: never auto-creates a queue row when no explicit queue flags were supplied, applies explicit queue flags carrying supplied words, lifts only resume releases on resume (re-dating held_at on keep-hold), and removes entries on seal or quick done. The current entry and its one active hold are read from Room, never a Workflowy note.,
 # ]
 async def lifecycle(wf, program, args=None, *, words=None, ensure=False, resume=False, remove=False,
                     fact=None, page=QUEUE_PAGE, show_rules=False):
@@ -602,7 +602,7 @@ async def lifecycle(wf, program, args=None, *, words=None, ensure=False, resume=
         if remove:
             changed = await edit(wf, program, page=page, remove=True)
         else:
-            if ensure or changes:
+            if changes:
                 if not entry and words:
                     changes.setdefault("words", words)
                 if "hold" in changes:
@@ -631,9 +631,6 @@ async def lifecycle(wf, program, args=None, *, words=None, ensure=False, resume=
                 option = "--why-file -" if hold is not None else "--note-file -"
                 print(f'  Change it: oc.sh allocator_queue {command} "{program}" {option} <<\'EOF\'   '
                       "# the literal words, then EOF alone on its own line")
-            if ensure and not changes.get("note") and not (entry or {}).get("note"):
-                warn(f"{program}: no queue note; add Dan’s words with "
-                     f"oc.sh allocator_queue set \"{program}\" --note-file - <<'EOF'   # the literal words, then EOF alone on its own line")
         if remove and fact and changed:
             print(f"🎛️ {program}: {fact}, {iso(time.time())}")
     except Exception as error:

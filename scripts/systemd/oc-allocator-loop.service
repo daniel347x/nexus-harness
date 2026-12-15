@@ -1,0 +1,17 @@
+[Unit]
+Description=Allocator keep: bounded hold release, spike schedule transitions, and 90-day retention (opencode-companion oc.sh allocator keep)
+After=local-fs.target
+
+[Service]
+Type=oneshot
+User=@USER@
+Group=@USER@
+Environment=HOME=@HOME@
+Environment=PYTHONDONTWRITEBYTECODE=1
+Environment=XDG_RUNTIME_DIR=/run/user/@UID@
+ExecStart=/bin/bash "@OC_SH@" allocator keep
+ExecStopPost=/bin/bash "@OC_SH@" engine stopped
+# deadline basis: Dan's approved background-job hung-run floor [ap:ERSQ0A] (max(3600s, 2x longest healthy run), re-measured pre-C7 on integration runs)
+TimeoutStartSec=3600
+Nice=10
+ProtectSystem=full
