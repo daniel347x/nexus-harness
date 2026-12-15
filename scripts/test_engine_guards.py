@@ -3307,7 +3307,7 @@ def test_w4b_retired_program_store_guard_keeps_only_the_contract_exclusions(w4b_
     (w4b_tree / "scripts/fixtures").mkdir()
     (w4b_tree / "scripts/fixtures/legacy.py").write_text("PATH = 'seal-queue.json'\n", encoding="utf-8")
     assert retired_program_stores(w4b_tree) == []
-    report = w4b_tree / "scripts/preload_rewrite"
+    report = w4b_tree / "scripts/notes_doc"
     report.mkdir()
     (report / "s1_reports.py").write_text(
         "L = ['- Seal text: the seal index `app-marks/program-seals.jsonl` is retired.']\n", encoding="utf-8")
