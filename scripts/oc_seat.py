@@ -104,7 +104,6 @@ DEFAULT_CATALOG_PATH = REPO / "config" / "allocator-providers.json"
 VARIANTS: tuple[str, ...] = model_catalog.canonical_efforts()
 QUICK_DIR = Path.home() / ".local" / "share" / "opencode-companion" / "quick-worker"
 CAST_CWD = Path.home()
-_VALID_DAN_DOORS = frozenset({"door1", "door2", "cloudflare_access", "paired_device"})
 
 _AUTO_RESUME_ROLES = frozenset({
     "conductor",
@@ -3079,7 +3078,7 @@ def cmd_quick(
 #   id=oc-seat@resume_session,
 #   slice_labels=opc-basic,opc-claude-seats,opc-seat-lifecycle,
 #   kind=ast,
-#   comment=ONE admitted generation-resume act (D-3 & B2): enforces 3-caller authority (role:primary/program:P session hold, attested app:oc-manager-app act 'resume' under Dan door 1/2, or attested job:oc-login-watch act 'login_resume' on Claude non-Manager), normalizes model via oc_backend without forcing --variant, runs D-2 requested_model X11 or exact allocator_providers.model_entry catalog check, and calls host resume (Claude) or antigravity(operation='resume') (Neon) with zero cwd/system_prompt/default effort.,
+#   comment=ONE admitted generation-resume act (D-3 & B2): enforces 3-caller authority (role:primary/program:P session hold, attested app:oc-manager-app act 'resume' via F4 is_dan_door refusing dan_door_required on missing/loopback/legacy doors, or attested job:oc-login-watch act 'login_resume' on Claude non-Manager), normalizes model via oc_backend without forcing --variant, runs D-2 requested_model X11 or exact allocator_providers.model_entry catalog check, records post-rollback refusals into refusals_events, and calls host resume (Claude) or antigravity(operation='resume') (Neon) with zero cwd/system_prompt/default effort.,
 # ]
 def resume_session(
     sid: str,
@@ -3165,12 +3164,13 @@ def resume_session(
             caller_actor = f"{unit_kind}:{bare_unit}"
             actor_row = actors.get(f"{bare_unit}.service")
             if unit_kind == "app" and bare_unit == "oc-manager-app":
-                if actor_row is None or "resume" not in actor_row["acts"]:
-                    detail = "app:oc-manager-app does not list 'resume'"
+                try:
+                    _attest_app_dan_door(env, required_act="resume", door=door)
+                except oc_backend.SeatError as err:
                     _record_seat_refusal(
                         target_store,
                         act="resume",
-                        code="act_not_listed",
+                        code=err.code,
                         engine=engine,
                         model=eff_model,
                         pool=eff_pool,
@@ -3178,33 +3178,9 @@ def resume_session(
                         program=program,
                         session=sid,
                         caller=caller_actor,
-                        detail=detail,
+                        detail=str(err),
                     )
-                    raise oc_backend.SeatError(
-                        f"❌ act_not_listed: {detail}",
-                        oc_backend.EXIT_ERROR,
-                        code="act_not_listed",
-                    )
-                if not isinstance(door, str) or door not in _VALID_DAN_DOORS:
-                    detail = f"app:oc-manager-app resume requires Dan door 1 or 2, got {door!r}"
-                    _record_seat_refusal(
-                        target_store,
-                        act="resume",
-                        code="door_required",
-                        engine=engine,
-                        model=eff_model,
-                        pool=eff_pool,
-                        login=eff_login,
-                        program=program,
-                        session=sid,
-                        caller=caller_actor,
-                        detail=detail,
-                    )
-                    raise oc_backend.SeatError(
-                        f"❌ door_required: {detail}",
-                        oc_backend.EXIT_ERROR,
-                        code="door_required",
-                    )
+                    raise
             elif unit_kind == "job" and bare_unit == "oc-login-watch":
                 if actor_row is None or "login_resume" not in actor_row["acts"]:
                     detail = "job:oc-login-watch does not list 'login_resume'"
