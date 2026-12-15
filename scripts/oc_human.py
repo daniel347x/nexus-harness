@@ -4,7 +4,7 @@ fork's result page prints its For the human child's text instead.
 
 Destination 2 (U9-P1): resolves programs strictly from Room.programs() / Room.program(), and fork result
 pages strictly from Room.open_sessions(role='manager_fork'), Room.sessions_born(...), Room.reports(),
-and History (labelled historical). Zero Workflowy #prog-root scans, zero sift disk caches, zero swallows,
+and History (labelled historical). Zero Workflowy program-root tag scans, zero sift disk caches, zero swallows,
 and zero per-call timeouts.
 """
 from __future__ import annotations
@@ -22,7 +22,16 @@ from typing import Any
 import urllib.error
 import urllib.request
 
-from oc_view import WorkflowyHTTP, push_modal
+def _open_wf():
+    from oc_view import WorkflowyHTTP
+
+    return WorkflowyHTTP()
+
+
+def _call_push_modal(wf, roots, tags, tab, mode, *, sort_by):
+    from oc_view import push_modal
+
+    return push_modal(wf, roots, tags, tab, mode, sort_by=sort_by)
 
 
 TAGS = ["prog-human", "fog-dan"]
@@ -361,7 +370,7 @@ def push_view(p: Program, value: dict) -> None:
 #   id=opc-human@run,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Resolve one program strictly from Room.programs()/Room.program(), print its unnamed PROGRAMS parcel (modified asc), publish it to shared View Recent roots and optionally push the modal; fork result pages resolve strictly from Room.open_sessions(role='manager_fork'), Room.sessions_born, Room.reports, and labelled History with zero #prog-root scans, zero sift caches, and zero swallows.,
+#   comment=Resolve one program strictly from Room.programs()/Room.program(), print its unnamed PROGRAMS parcel (modified asc), publish it to shared View Recent roots and optionally push the modal; fork result pages resolve strictly from Room.open_sessions(role='manager_fork'), Room.sessions_born, Room.reports, and labelled History with zero program-root tag scans, zero sift caches, and zero swallows.,
 # ]
 async def run(args, *, room: Any = None, history_db: Path | None = None) -> int:
     """Publish one program's human accounts; stdout is the parcel alone, diagnostics go to stderr. A fork's result
@@ -371,7 +380,7 @@ async def run(args, *, room: Any = None, history_db: Path | None = None) -> int:
     owned_room = room is None
     active_room = Room.open() if owned_room else room
     try:
-        async with WorkflowyHTTP() as wf:
+        async with _open_wf() as wf:
             query = args.program.strip()
             matches = lookup_programs(active_room, query)
             pages: list[ForkPage] = []
@@ -425,7 +434,7 @@ async def run(args, *, room: Any = None, history_db: Path | None = None) -> int:
                     errors.append("View push failed: " + str(error))
             if args.modal:
                 try:
-                    note = await push_modal(wf, [resolved_prog.uuid], list(TAGS), args.tab, "tags", sort_by="modified")
+                    note = await _call_push_modal(wf, [resolved_prog.uuid], list(TAGS), args.tab, "tags", sort_by="modified")
                     print(note, file=sys.stderr)
                 except Exception as error:
                     errors.append("Modal push failed: " + str(error))
@@ -443,7 +452,7 @@ def parser() -> argparse.ArgumentParser:
         epilog="Prints an unnamed PROGRAMS parcel: prog-human + fog-dan, full slice postfix policy, modified asc. "
         "Suppression above the selected root (and on the root itself) does not hide its pages. "
         "View publishes to shared Recent roots; it does not switch an already-open document. "
-        "Program lookup reads Room.programs() / Room.program() (zero Workflowy #prog-root scan). "
+        "Program lookup reads Room.programs() / Room.program() (zero Workflowy program-root tag scan). "
         "A Manager fork's result page resolves from Room (open_sessions, sessions_born, reports) and labelled "
         "History, printing its For the human child's text instead.",
     )

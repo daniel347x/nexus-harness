@@ -23,8 +23,13 @@ import time
 from typing import Any
 
 import mark_files
-from oc_view import WorkflowyHTTP
 from published_source import latest_published_root
+
+
+def _open_wf():
+    from oc_view import WorkflowyHTTP
+
+    return WorkflowyHTTP()
 
 
 PACKET_CAP = 200_000
@@ -226,7 +231,7 @@ async def _collect(jobs: dict[int, Read]) -> dict[int, _Result]:
     results: dict[int, _Result] = {}
     needs_wf = any(read.kind in ("note", "peek") for read in jobs.values())
     async with AsyncExitStack() as stack:
-        wf = await stack.enter_async_context(WorkflowyHTTP()) if needs_wf else None
+        wf = await stack.enter_async_context(_open_wf()) if needs_wf else None
 
         async def one(key: int, read: Read) -> None:
             started = time.monotonic()

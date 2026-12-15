@@ -112,8 +112,8 @@ def _cap_list(items, limit: int | None, *, flag: str = "--all", noun: str = ""):
 
 def _room_programs_by_ap(room: Any = None) -> dict[str, dict[str, Any]]:
     """Read every program row from Room.programs(include_sealed=True, live=False), keyed by uppercase AP core."""
+    import anchor_ids
     from engine.room import Room
-    import oc_archive_inventory
 
     owned = room is None
     active = Room.open() if owned else room
@@ -135,10 +135,10 @@ def _room_programs_by_ap(room: Any = None) -> dict[str, dict[str, Any]]:
                 pid = row.get("id")
                 if not isinstance(pid, str):
                     raise RuntimeError(f"Room.programs returned malformed program id: {pid!r}")
-                match = oc_archive_inventory.leading_ap(pid)
+                match = anchor_ids.leading_ap(pid)
                 if match is None:
                     raise RuntimeError(f"Room.programs returned non-AP program id: {pid!r}")
-                core = match.group(1).upper()
+                core = match[1].upper()
                 kind_val = row.get("kind")
                 if kind_val is None and hasattr(active, "program_kind"):
                     pk_ans = active.program_kind(pid)
@@ -171,7 +171,7 @@ def _room_programs_by_ap(room: Any = None) -> dict[str, dict[str, Any]]:
 # ]
 def measure_records(nodes, *, room: Any = None):
     """Linear byte accounting using Room.programs() for program roots; no tag/note scrapes or runtime probes."""
-    import oc_archive_inventory
+    import anchor_ids
 
     room_progs = _room_programs_by_ap(room=room)
     rows = {row["id"]: row for row in nodes}
@@ -184,8 +184,8 @@ def measure_records(nodes, *, room: Any = None):
         if not isinstance(name, str) or not isinstance(note, str):
             raise ValueError(f"Node {key} has a non-text name or note")
         sizes[key] = len(name.encode("utf-8")) + len(note.encode("utf-8"))
-        match = oc_archive_inventory.leading_ap(plain(name))
-        core = match.group(1).upper() if match is not None else None
+        match = anchor_ids.leading_ap(plain(name))
+        core = match[1].upper() if match is not None else None
         if core is not None and core in room_progs:
             facts = room_progs[core]
             programs[key] = {
@@ -246,11 +246,10 @@ def measure_records(nodes, *, room: Any = None):
 # ]
 def manager_session_blocks(rows, sizes):
     """A disjoint display-only block inventory beneath Manager Sessions."""
-    import manager_session_ids
-    from oc_archive_inventory import title as archive_title
-
     if MANAGER_SESSIONS_DOCK not in rows:
         return []
+    import manager_session_ids
+    from oc_archive_inventory import title as archive_title
     owners: dict[str, str | None] = {MANAGER_SESSIONS_DOCK: None}
     for key in rows:
         chain, active, current = [], set(), key

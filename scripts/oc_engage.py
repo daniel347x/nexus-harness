@@ -368,7 +368,7 @@ def state_of(look: Mapping[str, Any], conductor: Mapping[str, Any]) -> dict[str,
 #   id=oc-engage@moves_of,
 #   slice_labels=opc-engage,
 #   kind=ast,
-#   comment=Evaluate the nine engagement moves strictly from Room lifecycle, Conductor liveness, stored context room, and worker askability; never emits --no-chinese.,
+#   comment=Evaluate the nine engagement moves strictly from Room lifecycle, Conductor liveness, stored context room, and worker askability; never emits legacy Chinese-exclusion flags.,
 # ]
 def moves_of(card: Mapping[str, Any]) -> list[dict[str, Any]]:
     P = f'"{card["handle"]}"'

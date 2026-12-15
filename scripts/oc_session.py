@@ -4,7 +4,7 @@
 Destination 2 (U9-P1):
 - Watch holder and primary manager session are read from Room.seat('role:watch') / Room.seat('role:primary')
   and caller identity from I-3 engine.identity.session_identity().
-- Zero free-string --actor, zero tag/title Ledger discovery, and zero legacy seat/doorbell helpers.
+- Zero free-string actor override, zero tag/title Ledger discovery, and zero legacy seat/doorbell helpers.
 - A program's Ledger handle is read strictly from Room.program(P).get('ledger') (never by tag or title scan).
   Programs whose ledger is null/absent are listed as `not recorded` naming
   `oc.sh room program-meta set [ap:P] --ledger [ap:L]`, and curate/bundle refuse loudly naming that act.
@@ -29,7 +29,18 @@ from manager_session_ids import (  # noqa: E402
 )
 import oc_ledger  # noqa: E402  — the one Ledger reader and Curation-line writer, shared with the boom
 from oc_ledger import _ledger_text  # noqa: E402
-from oc_view import Workflowy, WorkflowyHTTP  # noqa: E402
+
+
+def _open_wf():
+    from oc_view import Workflowy
+
+    return Workflowy()
+
+
+def _open_wf_http():
+    from oc_view import WorkflowyHTTP
+
+    return WorkflowyHTTP()
 
 MANAGER_SESSIONS_DOCK = "adee3c89-5cf4-4c77-8887-a7c08b28f5cf"
 SUB_SESSIONS_CONTAINER = "1a58a7e3-7783-412d-a275-3a794527ed72"
@@ -310,7 +321,7 @@ class Ctx:
 
 
 async def cmd_setup(ctx: Ctx, a: argparse.Namespace) -> int:
-    async with Workflowy() as wf:
+    async with _open_wf() as wf:
         c = await ctx.find_container(wf, required=False)
         if c:
             print(f"✅ container exists: {c}")
@@ -452,7 +463,7 @@ async def watch_tenure(action: str, sid: str, page: str, *, room: Any = None, en
 # ]
 async def cmd_sub(ctx: Ctx, a: argparse.Namespace) -> int:
     kind = SUB_KINDS.get(getattr(a, "kind", None) or "")
-    async with Workflowy() as wf:
+    async with _open_wf() as wf:
         container = await ctx.find_container(wf)
         if a.parent_dock:
             parent_uuid, parent_name = a.parent_dock, None
@@ -571,7 +582,7 @@ async def cmd_sub(ctx: Ctx, a: argparse.Namespace) -> int:
 
 
 async def cmd_list(ctx: Ctx, a: argparse.Namespace) -> int:
-    async with Workflowy() as wf:
+    async with _open_wf() as wf:
         pages = await ctx.pages(wf, include_completed=a.all)
     if not pages:
         print("(no sub-session pages" + ("" if a.all else " live or closed; --all shows folded ones") + ")")
@@ -590,7 +601,7 @@ async def cmd_list(ctx: Ctx, a: argparse.Namespace) -> int:
 #   comment=`resume NNN-x`: a NEW chat taking over an existing sub-session confirms it exists and is valid (page found and live, sub-Dock present and named for it), then prints its handles, stamp and uncurated-tail count. Read-only: never creates, never flips an emoji.,
 # ]
 async def cmd_resume(ctx: Ctx, a: argparse.Namespace) -> int:
-    async with Workflowy() as wf:
+    async with _open_wf() as wf:
         p = await ctx.page(wf, a.id)
         sid = p["id"]
         try:
@@ -648,7 +659,7 @@ def _tail_items(txt: str) -> int:
 
 
 async def cmd_tail(ctx: Ctx, a: argparse.Namespace) -> int:
-    async with Workflowy() as wf:
+    async with _open_wf() as wf:
         p = await ctx.page(wf, a.id)
         txt = await _tail_text(wf, ctx, p["sub_dock"])
     n = _tail_items(txt)
@@ -658,7 +669,7 @@ async def cmd_tail(ctx: Ctx, a: argparse.Namespace) -> int:
 
 
 async def cmd_checkpoint(ctx: Ctx, a: argparse.Namespace) -> int:
-    async with Workflowy() as wf:
+    async with _open_wf() as wf:
         p = await ctx.page(wf, a.id)
         ack = await jcall(
             wf,
@@ -684,7 +695,7 @@ async def cmd_checkpoint(ctx: Ctx, a: argparse.Namespace) -> int:
 async def cmd_close(ctx: Ctx, a: argparse.Namespace) -> int:
     inbox = ""
     carried: list[str] = []
-    async with Workflowy() as wf:
+    async with _open_wf() as wf:
         p = await ctx.page(wf, a.id)
         if p["state"] != LIVE and not a.force:
             raise SystemExit(f"❌ {p['id']} is '{p['state']}', not 🟢 live (--force to close anyway)")
@@ -720,7 +731,7 @@ async def cmd_fold(ctx: Ctx, a: argparse.Namespace) -> int:
             "❌ fold completes the page, so merge first: carry its live Residue pointers into Residue and "
             "its Board rows into the Board, then re-run with --merged"
         )
-    async with Workflowy() as wf:
+    async with _open_wf() as wf:
         p = await ctx.page(wf, a.id)
         if p["completed"]:
             print(f"(already folded: {p['id']})")
@@ -851,7 +862,7 @@ async def cmd_ledgers(ctx: Ctx, a: argparse.Namespace, *, room: Any = None) -> i
 
     notes_by_prog: dict[str, tuple[str, str]] = {}
     if with_ledger:
-        async with WorkflowyHTTP() as wf:
+        async with _open_wf_http() as wf:
             fetched = await asyncio.gather(*(cached_note(wf, f["ledger"]) for f in with_ledger))
             for f, result in zip(with_ledger, fetched):
                 notes_by_prog[f["program"]] = result
@@ -913,7 +924,7 @@ def _primary_manager_stamp(*, room: Any = None) -> str | None:
 
 
 async def _ledger_actor(a: argparse.Namespace, *, room: Any = None) -> str | None:
-    """Stamp from explicit --session NNN[-x], else Room.seat('role:primary') (zero free-string --actor)."""
+    """Stamp from explicit --session NNN[-x], else Room.seat('role:primary') (zero free-string actor override)."""
     if getattr(a, "session", None) is not None:
         return f"Manager-Session-{normalize_session_id(a.session)}"
     raw = _primary_manager_stamp(room=room)
@@ -957,7 +968,7 @@ async def _append_curation(
 #   id=oc-session@ledgers_write,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=curate and bundle strictly over Room.program(P).get('ledger'): refuses loudly naming `oc.sh room program-meta set [ap:P] --ledger [ap:L]` when unrecorded; uses --session or Room.seat('role:primary') with zero --actor and zero record_kind.,
+#   comment=curate and bundle strictly over Room.program(P).get('ledger'): refuses loudly naming `oc.sh room program-meta set [ap:P] --ledger [ap:L]` when unrecorded; uses --session or Room.seat('role:primary') with zero free-string actor override.,
 # ]
 async def ledgers_write(a: argparse.Namespace, *, room: Any = None) -> int:
     act = a.action
@@ -979,7 +990,7 @@ async def ledgers_write(a: argparse.Namespace, *, room: Any = None) -> int:
         )
         return 1
 
-    async with (shared if shared is not None else WorkflowyHTTP()) as wf:
+    async with (shared if shared is not None else _open_wf_http()) as wf:
         reads = shared if shared is not None else _LedgerReads(wf, room=room)
         name, note = await reads.note(ledger_handle)
         program = prog_row["program"]
@@ -1060,7 +1071,7 @@ class _LedgerReads:
 async def ledgers_batch(a: argparse.Namespace, *, room: Any = None) -> int:
     if not a.commands:
         return 0
-    async with WorkflowyHTTP() as wf:
+    async with _open_wf_http() as wf:
         reads = _LedgerReads(wf, room=room)
         for command in a.commands:
             command._ledger_reads = reads
@@ -1083,7 +1094,7 @@ _LEDGERS_FORMS = """Ledger curation (strictly over Room programs.ledger; zero ta
 _LEDGERS_RULES = """A program's Ledger is read strictly from Room.program(P).get('ledger'). When unrecorded,
 views list the program as `not recorded` naming `oc.sh room program-meta set [ap:P] --ledger [ap:L]`,
 and curate/bundle refuse loudly naming that declaring act. Actor comes from --session NNN[-x] or
-Room.seat('role:primary') (no free-string --actor).
+Room.seat('role:primary') (no free-string actor override).
 """
 
 
@@ -1091,7 +1102,7 @@ Room.seat('role:primary') (no free-string --actor).
 #   id=oc-session@main,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Manager sub-session mechanics and Room-backed Ledger commands: views/items, curate/bundle, and file-ordered batch strictly from Room.program(P).get('ledger') with zero tag/title discovery and zero free-string --actor.,
+#   comment=Manager sub-session mechanics and Room-backed Ledger commands: views/items, curate/bundle, and file-ordered batch strictly from Room.program(P).get('ledger') with zero tag/title discovery and zero free-string actor override.,
 # ]
 def main(argv: list[str] | None = None) -> int:
     for s in (sys.stdout, sys.stderr):
