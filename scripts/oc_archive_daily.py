@@ -26,6 +26,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import tomllib
 from typing import Any, Callable, Mapping, Sequence
 
 import oc_archive_cut as cut
@@ -34,13 +35,15 @@ import oc_freeze
 import oc_seal_status as status
 
 __all__ = [
+    "DEFAULT_ARCHIVE_CONFIG_PATH",
     "DEFAULT_DAILY_REPORTS_KEEP",
-    "DEFAULT_SEALED_RETENTION_SECONDS",
     "DailyArchiveRefused",
+    "VALID_PROGRAM_KINDS",
     "attest_daily_job",
     "format_receipt_body",
     "main",
     "prune_daily_reports",
+    "read_sealed_retention_window",
     "report_dir",
     "run_daily",
     "systemd_status",
@@ -48,10 +51,8 @@ __all__ = [
 ]
 
 DEFAULT_DAILY_REPORTS_KEEP = 30
-DEFAULT_SEALED_RETENTION_SECONDS: dict[str, int] = {
-    "full": 7 * 86400,
-    "quick": 2 * 86400,
-}
+DEFAULT_ARCHIVE_CONFIG_PATH = Path(__file__).resolve().parent.parent / "config" / "archive.toml"
+VALID_PROGRAM_KINDS: frozenset[str] = frozenset({"full", "quick"})
 _SYSTEMD_PROPERTIES = (
     "Id",
     "ActiveState",
@@ -204,13 +205,71 @@ def _default_dev_clean(program_handle: str, *, apply: bool = False) -> dict[str,
     return oc_dev_artifacts.clean(program_handle, apply=apply)
 
 
-def _retention_window(kind: str | None, overrides: Mapping[str, float] | None) -> float:
-    table = dict(DEFAULT_SEALED_RETENTION_SECONDS)
-    if overrides:
-        table.update(overrides)
-    if kind in table:
-        return float(table[kind])
-    return float(table["full"])
+def read_sealed_retention_window(
+    kind: Any,
+    *,
+    archive_config: str | Path | None = None,
+) -> tuple[float | None, str | None, str | None]:
+    """Read archive_sealed_after_days[kind] from config/archive.toml at the act (zero code default)."""
+    if kind is None or not isinstance(kind, str) or kind not in VALID_PROGRAM_KINDS:
+        return (
+            None,
+            "program_kind_not_recorded",
+            f"program kind is not recorded or unknown: {kind!r}",
+        )
+
+    cfg_path = Path(archive_config) if archive_config is not None else DEFAULT_ARCHIVE_CONFIG_PATH
+    try:
+        raw_text = cfg_path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return (
+            None,
+            f"sealed_retention_not_recorded:{kind}",
+            f"archive retention config missing: {cfg_path}",
+        )
+    except OSError as error:
+        return (
+            None,
+            f"sealed_retention_malformed:{kind}",
+            f"archive retention config unreadable ({cfg_path}): {error}",
+        )
+
+    try:
+        parsed = tomllib.loads(raw_text)
+    except (tomllib.TOMLDecodeError, ValueError) as error:
+        return (
+            None,
+            f"sealed_retention_malformed:{kind}",
+            f"archive retention config malformed ({cfg_path}): {error}",
+        )
+
+    table = parsed.get("archive_sealed_after_days")
+    if table is None:
+        return (
+            None,
+            f"sealed_retention_not_recorded:{kind}",
+            f"[archive_sealed_after_days] table missing in {cfg_path}",
+        )
+    if not isinstance(table, dict):
+        return (
+            None,
+            f"sealed_retention_malformed:{kind}",
+            f"[archive_sealed_after_days] is not a table in {cfg_path}",
+        )
+    if kind not in table:
+        return (
+            None,
+            f"sealed_retention_not_recorded:{kind}",
+            f"archive_sealed_after_days[{kind!r}] not recorded in {cfg_path}",
+        )
+    raw_days = table[kind]
+    if type(raw_days) is not int or raw_days <= 0:
+        return (
+            None,
+            f"sealed_retention_malformed:{kind}",
+            f"archive_sealed_after_days[{kind!r}] must be a positive integer in {cfg_path}, got {raw_days!r}",
+        )
+    return float(raw_days * 86400), None, None
 
 
 def format_receipt_body(report: Mapping[str, Any]) -> str:
@@ -244,10 +303,11 @@ def format_receipt_body(report: Mapping[str, Any]) -> str:
                 extra = f" detail={held.get('detail')}"
             lines.append(f"    held root {held.get('root')}: {reason}{extra}")
     sealed_rows = report.get("sealed") or []
-    lines.append(f"sealed ({len(sealed_rows)} due program(s)):")
+    lines.append(f"sealed ({len(sealed_rows)} program(s)):")
     for item in sealed_rows:
         lines.append(
             f"  {item.get('program')}: outcome={item.get('outcome')}"
+            + (f" reason={item['reason']}" if item.get("reason") else "")
             + (f" file={item['file']}" if item.get("file") else "")
             + (f" detail={item['detail']}" if item.get("detail") else "")
         )
@@ -560,7 +620,7 @@ async def _plan_and_cut_open_program(
 #   id=oc-archive-daily@run_daily,
 #   slice_labels=opc-archive,opc-trim,
 #   kind=ast,
-#   comment=Execute one daily archive step (open-program cuts -> due sealed archives -> direct oc_dev_artifacts.clean propagation with zero pending stub catch -> one Mail.send receipt to role:inbox -> filename-order report retention).,
+#   comment=Execute one daily archive step (open-program cuts -> due sealed archives reading archive_sealed_after_days[kind] from config/archive.toml at the act with zero code defaults and holding unrecorded/malformed kinds -> direct oc_dev_artifacts.clean propagation -> one Mail.send receipt to role:inbox -> filename-order report retention).,
 # ]
 async def run_daily(
     wf: Any,
@@ -573,7 +633,7 @@ async def run_daily(
     library_dir: str | Path | None = None,
     daily_dir: str | Path | None = None,
     keep_reports: int = DEFAULT_DAILY_REPORTS_KEEP,
-    retention_seconds: Mapping[str, float] | None = None,
+    archive_config: str | Path | None = None,
     now_fn: Callable[[], float] = time.time,
     cut_fn: Callable[..., Any] | None = None,
     export_cut_fn: Callable[..., Any] | None = None,
@@ -665,7 +725,18 @@ async def run_daily(
             sealed_at = prow.get("sealed_at")
             if not isinstance(sealed_at, (int, float)) or isinstance(sealed_at, bool):
                 continue
-            window = _retention_window(prow.get("kind"), retention_seconds)
+            window, hold_reason, hold_detail = read_sealed_retention_window(
+                prow.get("kind"),
+                archive_config=archive_config,
+            )
+            if hold_reason is not None or window is None:
+                report["sealed"].append({
+                    "program": prog_handle,
+                    "outcome": "held",
+                    "reason": hold_reason or f"sealed_retention_not_recorded:{prow.get('kind')}",
+                    "detail": hold_detail or "",
+                })
+                continue
             if (started_ts - float(sealed_at)) < window:
                 continue
 
@@ -679,11 +750,15 @@ async def run_daily(
                     actor=actor or "job:oc-archive-daily",
                 )
             except (sealed.SealedArchiveRefused, sealed.Hold, cut.CutRefused, oc_freeze.ArchiveRefused) as error:
-                report["sealed"].append({
+                held_entry: dict[str, Any] = {
                     "program": prog_handle,
                     "outcome": "held",
                     "detail": str(error)[:300],
-                })
+                }
+                err_code = getattr(error, "code", None)
+                if err_code:
+                    held_entry["reason"] = str(err_code)
+                report["sealed"].append(held_entry)
                 continue
 
             report["sealed"].append(sealed_res)
@@ -747,7 +822,7 @@ async def run_daily(
 #   id=oc-archive-daily@main,
 #   slice_labels=opc-basic,opc-archive,
 #   kind=ast,
-#   comment=CLI entrypoint for oc.sh archive_daily ([--apply] | --status): dry run by default, --apply attests job:oc-archive-daily and runs open-program cuts (holding every Room.open_sessions socket including OpenCode not known), due sealed program archiving, dev_artifacts clean, one Mail.send receipt to role:inbox, and filename-order report retention; --status prints systemd's own facts for oc-archive-daily.{timer,service} only.,
+#   comment=CLI entrypoint for oc.sh archive_daily ([--apply] | --status): dry run by default, --apply attests job:oc-archive-daily and runs open-program cuts (holding every Room.open_sessions socket including OpenCode not known), due sealed program archiving from config/archive.toml with zero code defaults, dev_artifacts clean, one Mail.send receipt to role:inbox, and filename-order report retention; --status prints systemd's own facts for oc-archive-daily.{timer,service} only.,
 # ]
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
@@ -761,6 +836,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--ledger", type=Path, default=None, help="explicit cuts.jsonl path")
     parser.add_argument("--library-dir", type=Path, default=None, help="explicit ManagerLibrary directory")
     parser.add_argument("--daily-dir", type=Path, default=None, help="explicit archive/daily report directory")
+    parser.add_argument("--archive-config", type=Path, default=None, help="explicit archive.toml path")
     parser.add_argument("--keep-reports", type=int, default=DEFAULT_DAILY_REPORTS_KEEP, help="daily reports to retain")
     args = parser.parse_args(argv)
 
@@ -780,6 +856,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                     ledger=args.ledger,
                     library_dir=args.library_dir,
                     daily_dir=args.daily_dir,
+                    archive_config=args.archive_config,
                     keep_reports=args.keep_reports,
                 )
 

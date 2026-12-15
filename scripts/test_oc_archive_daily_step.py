@@ -29,11 +29,17 @@ def _open_store(tmp_path: Path) -> Store:
     return store
 
 
+def _write_archive_config(tmp_path: Path, body: str, name: str = "archive.toml") -> Path:
+    path = tmp_path / name
+    path.write_text(body, encoding="utf-8")
+    return path
+
+
 def _seed_program(
     store: Store,
     pid: str,
     *,
-    kind: str = "full",
+    kind: str | None = "full",
     title: str = "Prog",
     lifecycle: str = "open",
     sealed_at: float | None = None,
@@ -171,6 +177,10 @@ def test_dry_run_default_and_apply_runs_cut_then_due_sealed_then_clean(tmp_path:
         mail = FakeMail()
         ledger = tmp_path / "cuts.jsonl"
         daily_dir = tmp_path / "daily"
+        archive_cfg = _write_archive_config(
+            tmp_path,
+            "[archive_sealed_after_days]\nfull = 7\nquick = 2\n",
+        )
 
         # Dry run default: executes zero cut/export mutations and sends zero Mail!
         dry = run(D.run_daily(
@@ -180,6 +190,7 @@ def test_dry_run_default_and_apply_runs_cut_then_due_sealed_then_clean(tmp_path:
             mail=mail,
             ledger=ledger,
             daily_dir=daily_dir,
+            archive_config=archive_cfg,
             now_fn=lambda: now,
             cut_fn=fake_cut,
             export_cut_fn=fake_export_cut,
@@ -202,6 +213,7 @@ def test_dry_run_default_and_apply_runs_cut_then_due_sealed_then_clean(tmp_path:
             mail=mail,
             ledger=ledger,
             daily_dir=daily_dir,
+            archive_config=archive_cfg,
             now_fn=lambda: now + 10.0,
             cut_fn=fake_cut,
             export_cut_fn=fake_export_cut,
@@ -247,6 +259,10 @@ def test_dev_clean_failures_propagate_loudly(tmp_path: Path) -> None:
             raise error
 
         mail = FakeMail()
+        archive_cfg = _write_archive_config(
+            tmp_path,
+            "[archive_sealed_after_days]\nquick = 2\n",
+        )
         with pytest.raises(RuntimeError) as raised:
             run(D.run_daily(
                 FakeWF({}),
@@ -255,6 +271,7 @@ def test_dev_clean_failures_propagate_loudly(tmp_path: Path) -> None:
                 mail=mail,
                 ledger=tmp_path / "cuts.jsonl",
                 daily_dir=tmp_path / "daily",
+                archive_config=archive_cfg,
                 now_fn=lambda: now,
                 export_sealed_fn=fake_export_sealed,
                 clean_dev_fn=fake_clean,
@@ -375,6 +392,7 @@ def test_no_freeze_sweep_no_ripeness_no_ledger_pending_scan() -> None:
         "fcntl",
         "dev_roots_pending_design_rev",
         "ledger-repair",
+        "DEFAULT_SEALED_RETENTION_SECONDS",
     ):
         assert forbidden not in source, f"forbidden token {forbidden!r} found in oc_archive_daily.py"
 
@@ -420,3 +438,132 @@ def test_daily_reports_count_retention_no_mtime_heuristic(tmp_path: Path) -> Non
         "daily-20261214T190000Z.json",
         "keep-me-forever.json",
     ]
+
+
+def test_sealed_retention_no_code_default_and_no_kind_coercion(tmp_path: Path) -> None:
+    """WO-14 (F6): config/archive.toml has no values; missing/unknown kind, missing table/key/file,
+    and malformed values hold cleanly with zero archival; declared exact-kind horizon archives on time."""
+    import tomllib
+
+    # Repository config/archive.toml must parse and contain an empty [archive_sealed_after_days] table.
+    assert D.DEFAULT_ARCHIVE_CONFIG_PATH.is_file()
+    repo_parsed = tomllib.loads(D.DEFAULT_ARCHIVE_CONFIG_PATH.read_text(encoding="utf-8"))
+    assert repo_parsed == {"archive_sealed_after_days": {}}
+    assert not hasattr(D, "DEFAULT_SEALED_RETENTION_SECONDS")
+
+    store = _open_store(tmp_path)
+    try:
+        now = 1_800_000_000.0
+        _seed_program(store, "[ap:NOKD01]", kind=None, title="KindNull", lifecycle="sealed", sealed_at=now - 30 * 86400)
+        _seed_program(store, "[ap:FULL01]", kind="full", title="FullSealed", lifecycle="sealed", sealed_at=now - 5 * 86400)
+        _seed_program(store, "[ap:QCK001]", kind="quick", title="QuickSealed", lifecycle="sealed", sealed_at=now - 4 * 86400)
+        room = Room.over(store)
+
+        archived_calls: list[str] = []
+
+        async def fake_export_sealed(wf, prog, *, apply=False, **kwargs):
+            archived_calls.append(prog)
+            return {"program": prog, "outcome": "archived" if apply else "would_archive", "file": f"{prog}.json"}
+
+        def fake_clean(prog, *, apply=False):
+            return {"ok": True, "program": prog, "apply": apply}
+
+        # 1) Default repo config/archive.toml (no values): every sealed program holds with zero exports.
+        mail_empty = FakeMail()
+        res_repo = run(D.run_daily(
+            FakeWF({}),
+            apply=True,
+            room=room,
+            mail=mail_empty,
+            ledger=tmp_path / "cuts.jsonl",
+            daily_dir=tmp_path / "daily-repo",
+            now_fn=lambda: now,
+            export_sealed_fn=fake_export_sealed,
+            clean_dev_fn=fake_clean,
+            attested_actor="job:oc-archive-daily",
+        ))
+        assert archived_calls == []
+        by_prog = {row["program"]: row for row in res_repo["sealed"]}
+        assert by_prog["[ap:NOKD01]"]["outcome"] == "held"
+        assert by_prog["[ap:NOKD01]"]["reason"] == "program_kind_not_recorded"
+        assert by_prog["[ap:FULL01]"]["outcome"] == "held"
+        assert by_prog["[ap:FULL01]"]["reason"] == "sealed_retention_not_recorded:full"
+        assert by_prog["[ap:QCK001]"]["outcome"] == "held"
+        assert by_prog["[ap:QCK001]"]["reason"] == "sealed_retention_not_recorded:quick"
+        body_repo = mail_empty.sent[0]["body"]
+        assert "program_kind_not_recorded" in body_repo
+        assert "sealed_retention_not_recorded:full" in body_repo
+        assert "sealed_retention_not_recorded:quick" in body_repo
+
+        # 2) Missing config file & missing table hold by name; unknown kind holds program_kind_not_recorded.
+        assert D.read_sealed_retention_window("other", archive_config=tmp_path / "missing.toml")[:2] == (
+            None,
+            "program_kind_not_recorded",
+        )
+        assert D.read_sealed_retention_window("quick", archive_config=tmp_path / "missing.toml")[:2] == (
+            None,
+            "sealed_retention_not_recorded:quick",
+        )
+        no_table_cfg = _write_archive_config(tmp_path, "# empty\n", name="no-table.toml")
+        assert D.read_sealed_retention_window("full", archive_config=no_table_cfg)[:2] == (
+            None,
+            "sealed_retention_not_recorded:full",
+        )
+
+        # 3) Malformed values (0, negative, bool, float, string) hold by name with zero archival.
+        for bad_literal in ("0", "-3", "true", "2.5", '"7"'):
+            bad_cfg = _write_archive_config(
+                tmp_path,
+                f"[archive_sealed_after_days]\nfull = {bad_literal}\n",
+                name="bad.toml",
+            )
+            win, reason, _detail = D.read_sealed_retention_window("full", archive_config=bad_cfg)
+            assert win is None and reason == "sealed_retention_malformed:full"
+
+        # 4) Declared horizon for 'full' only: full archives strictly when elapsed, quick holds unrecorded,
+        #    kind=None still holds program_kind_not_recorded (never coerced to full), and edits take effect live.
+        live_cfg = _write_archive_config(
+            tmp_path,
+            "[archive_sealed_after_days]\nfull = 6\n",
+            name="live.toml",
+        )
+        # At 5 days < 6 days: FULL01 is not yet due; NOKD01 & QCK001 hold.
+        res_not_due = run(D.run_daily(
+            FakeWF({}),
+            apply=False,
+            room=room,
+            ledger=tmp_path / "cuts.jsonl",
+            daily_dir=tmp_path / "daily-live-1",
+            archive_config=live_cfg,
+            now_fn=lambda: now,
+            export_sealed_fn=fake_export_sealed,
+            clean_dev_fn=fake_clean,
+        ))
+        assert archived_calls == []
+        by_prog_1 = {row["program"]: row for row in res_not_due["sealed"]}
+        assert "[ap:FULL01]" not in by_prog_1
+        assert by_prog_1["[ap:NOKD01]"]["reason"] == "program_kind_not_recorded"
+        assert by_prog_1["[ap:QCK001]"]["reason"] == "sealed_retention_not_recorded:quick"
+
+        # Rewrite the same file at the act (never cached at import): full = 5 -> FULL01 archives, NOKD01/QCK001 hold.
+        live_cfg.write_text("[archive_sealed_after_days]\nfull = 5\n", encoding="utf-8")
+        res_due = run(D.run_daily(
+            FakeWF({}),
+            apply=True,
+            room=room,
+            mail=FakeMail(),
+            ledger=tmp_path / "cuts.jsonl",
+            daily_dir=tmp_path / "daily-live-2",
+            archive_config=live_cfg,
+            now_fn=lambda: now,
+            export_sealed_fn=fake_export_sealed,
+            clean_dev_fn=fake_clean,
+            attested_actor="job:oc-archive-daily",
+        ))
+        assert archived_calls == ["[ap:FULL01]"]
+        by_prog_2 = {row["program"]: row for row in res_due["sealed"]}
+        assert by_prog_2["[ap:FULL01]"]["outcome"] == "archived"
+        assert by_prog_2["[ap:NOKD01]"]["reason"] == "program_kind_not_recorded"
+        assert by_prog_2["[ap:QCK001]"]["reason"] == "sealed_retention_not_recorded:quick"
+    finally:
+        store.close()
