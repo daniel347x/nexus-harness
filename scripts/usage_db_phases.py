@@ -1,9 +1,10 @@
 """Stamp each usage-ledger call with its job phase and its own activity.
 
 Phase is forward-only inside a job segment: the latest boundary already crossed,
-never what the call itself did. Activity is that call. A follow-up job is its own
-segment. Implementer eligibility uses the launch stamp when present, otherwise
-the legacy role. The boundaries and categories come from oc_telemetry.
+never what the call itself did. Activity is that call. Session metadata and
+program_kind come strictly from Room (`sessions.role`, `Room.program_kind(P)`),
+and conversation steps come strictly from rebuilt `oc_telemetry` over `Room` +
+`claude_records`/`agy_records`/`opencode_records`.
 
 A boundary that cannot be determined is absent. The call then stays in the last
 phase that was determined, or NULL when the role has no phase reading or the
@@ -12,11 +13,20 @@ session cannot be read. Nothing here guesses a phase.
 from __future__ import annotations
 
 import re
-import sqlite3
 import time
 
-from oc_stamp import ROWS
-from oc_telemetry import HOST_DB, OC_DB, Inventory, analyze_session, classify, load_steps, norm_handle, own_steps, segment_bounds
+import agy_records
+import claude_records
+import opencode_records
+from oc_telemetry import (
+    Inventory,
+    analyze_session,
+    call_category,
+    load_steps,
+    norm_handle,
+    own_steps,
+    segment_bounds,
+)
 
 ACTIVITY = {
     "src-read": "source read", "src-read?": "source read", "src-read-unknown": "source read?",
@@ -55,20 +65,23 @@ SHARE_CAP = 40
 
 
 def family_of(seat_role, stamp_row=None, stamp_v=None):
-    """Implementer is decided by the launch row when stamped; other families retain their legacy rule."""
-    if stamp_row in ROWS and stamp_row.split(".", 1)[0] == "IMPL":
+    """Map Room sessions.role (or Room sessions.row prefix) to a phase family; absent/not recorded returns None."""
+    del stamp_v
+    if isinstance(stamp_row, str) and stamp_row.strip().upper().startswith("IMPL."):
         return "implementer"
-    role = (seat_role or "").strip().lower()
+    role = (seat_role or "").strip().lower().replace("_", " ").replace("-", " ")
+    if not role or role in ("not recorded", "not known", "unknown"):
+        return None
     if role == "implementer":
-        return "implementer" if stamp_v is None and stamp_row is None else None
+        return "implementer"
     if role == "conductor":
         return "conductor"
     if role in ("adjudicator", "adjudicator / verdict") or "auditor" in role:
         return "auditor"
-    if role in ("recon", "pre-pass / base"):
-        return "recon"  # a pre-pass is a reading job: loading, reading, its Result
-    if role in ("spec author", "prompt author", "pre-pass fork"):
-        return "author"  # a pre-pass fork writes from inherited reading (prompt, spec, consolidation)
+    if role in ("recon", "pre pass / base"):
+        return "recon"
+    if role in ("spec author", "prompt author", "pre pass fork"):
+        return "author"
     return None
 
 
@@ -237,28 +250,32 @@ def group_key(row):
 
 
 def _session_dict(inv, row):
-    if row["backend"] not in ("opencode", "claude") or "/agent-" in row["id"]:
+    if row["backend"] not in ("opencode", "claude", "antigravity") or "/agent-" in row["id"]:
         return None
-    found = inv.get(row["id"])
-    if found is None and row["backend"] == "opencode":
-        found = {"sid": row["id"], "backend": "opencode", "title": row["title"] or "",
-                 "agent": row["agent"] or "", "created": 0}
+    found = inv.get(row["id"], live=False)
     if found is None:
         return None
     found = dict(found)
     if row["socket"] and not found.get("socket"):
         found["socket"] = row["socket"]
-    found["seat_role"] = row["seat_role"]
+    if row["seat_role"] and row["seat_role"] != "not recorded" and not found.get("seat_role"):
+        found["seat_role"] = row["seat_role"]
+        found["role"] = row["seat_role"]
     found["stamp_v"] = row["stamp_v"]
-    found["stamp_row"] = row["stamp_row"]
-    found["program_root"] = row["program_root"] if "program_root" in row.keys() else None
+    found["stamp_row"] = row["stamp_row"] or found.get("row")
+    program_root = row["program_root"] if "program_root" in row.keys() else found.get("program")
+    found["program_root"] = program_root
+    if program_root:
+        found["program_kind"] = inv.program_kind(program_root)
+    else:
+        found["program_kind"] = "not recorded"
     return found
 
 
 def _unavailable(row):
     if "/agent-" in row["id"]:
         return "native subagent transcript is sidechain; not classified"
-    if row["backend"] not in ("opencode", "claude"):
+    if row["backend"] not in ("opencode", "claude", "antigravity"):
         return "no session transcript for this source"
     return None
 
@@ -272,12 +289,23 @@ def _write_stamps(db, sid, by_call):
     return len(updates)
 
 
+def _call_mid(row, prefix: str) -> str:
+    mid = row["message_id"] if "message_id" in row.keys() else None
+    if isinstance(mid, str) and mid:
+        return mid
+    cid = row["id"]
+    if cid.startswith(prefix):
+        return cid[len(prefix):]
+    return ""
+
+
 def _stamp_conductor(db, session, steps, shared):
-    """One Conductor sequence, timestamp order, not telemetry's implementer boundaries."""
+    """One Conductor sequence, timestamp order, using deterministic call_category (zero title heuristics)."""
     sid = session["sid"]
     analyze_session(session, steps, shared)
     activity = {}
-    prefix = "claude:" if session.get("backend") == "claude" else "opencode:"
+    engine = session.get("engine") or session.get("backend")
+    prefix = f"{engine}:"
     known = {}
     for step in steps:
         if step.get("k") != "assistant" or not step.get("id"):
@@ -286,7 +314,7 @@ def _stamp_conductor(db, session, steps, shared):
         known[message_id] = step.get("calls") or []
         if not step.get("calls"):
             activity[message_id] = "prose"
-    ctx = {"socket": norm_handle(session.get("socket") or ""), "own": set(), "helpers": set(), "titles": {}}
+    ctx = {"socket": norm_handle(session.get("socket") or ""), "own": set(), "helpers": set()}
     if ctx["socket"]:
         ctx["own"].add(ctx["socket"])
     for step in steps:
@@ -294,13 +322,16 @@ def _stamp_conductor(db, session, steps, shared):
             continue
         items = []
         for call in step["calls"]:
-            cat, _note = classify(call, ctx)
+            cat, _note = call_category(call, ctx)
             items.append({"cat": cat, "weight": (call.get("out_len") or 0) + (call.get("in_len") or 0)})
         activity[str(step["id"])] = activity_of(items)
-    rows = db.execute("SELECT id, timestamp, context_tokens FROM calls WHERE session_id=? ORDER BY timestamp, id", (sid,))
+    rows = db.execute(
+        "SELECT id, message_id, timestamp, context_tokens FROM calls WHERE session_id=? ORDER BY timestamp, id",
+        (sid,),
+    )
     ordered = []
     for row in rows:
-        message_id = row["id"][len(prefix):] if row["id"].startswith(prefix) else ""
+        message_id = _call_mid(row, prefix)
         ordered.append({"id": row["id"], "context": row["context_tokens"], "mid": message_id,
                         "tools": known.get(message_id, []), "known": message_id in known})
     numbers, flag, loaded, kind = conductor_phases(ordered, session.get("program_root"))
@@ -313,16 +344,15 @@ def _stamp_conductor(db, session, steps, shared):
 
 
 def worker_stamps(session, steps, shared, family):
-    """Project one worker history to exact ledger call IDs, without writing."""
+    """Project one worker history to message-id-keyed phase/activity tuples, without writing."""
     sid = session["sid"]
-    prefix = "claude:" if session.get("backend") == "claude" else "opencode:"
     names = PHASE_NAMES.get(family)
     owned = own_steps(session, steps)
     analysis = analyze_session(session, steps, shared)
-    bounds = segment_bounds(owned)
+    bounds = segment_bounds(owned, session.get("messages"))
     if len(bounds) != len(analysis["segments"]):
         return {}
-    by_id = {}
+    by_mid = {}
     for segment, (start, end) in zip(analysis["segments"], bounds):
         cuts = None
         if family == "implementer":
@@ -337,18 +367,28 @@ def worker_stamps(session, steps, shared, family):
             if step.get("k") != "assistant" or not step.get("id"):
                 continue
             number = phase_at(step["i"], cuts) if cuts else None
-            by_id[prefix + str(step["id"])] = (names[number] if number else None, number,
-                                              activity_of(tools.get(step["id"])), segment_id)
-    return by_id
+            by_mid[str(step["id"])] = (names[number] if number else None, number,
+                                       activity_of(tools.get(step["id"])), segment_id)
+    return by_mid
 
 
 def _stamp_loaded(db, session, steps, shared):
-    """Stamp one loaded session from telemetry's segments. Unmatched calls are left as they are."""
-    family = family_of(session.get("seat_role"), session.get("stamp_row"), session.get("stamp_v"))
+    """Stamp one loaded session from telemetry's segments onto ledger calls by message_id."""
+    family = family_of(session.get("role") or session.get("seat_role"), session.get("stamp_row"), session.get("stamp_v"))
     if family == "conductor":
         return _stamp_conductor(db, session, steps, shared)
-    stamps = worker_stamps(session, steps, shared, family)
-    return _write_stamps(db, session["sid"], stamps) if stamps else 0
+    by_mid = worker_stamps(session, steps, shared, family)
+    if not by_mid:
+        return 0
+    sid = session["sid"]
+    engine = session.get("engine") or session.get("backend")
+    prefix = f"{engine}:"
+    by_call = {}
+    for row in db.execute("SELECT id, message_id FROM calls WHERE session_id=?", (sid,)):
+        mid = _call_mid(row, prefix)
+        if mid in by_mid:
+            by_call[row["id"]] = by_mid[mid]
+    return _write_stamps(db, sid, by_call) if by_call else 0
 
 
 def _groups(rows, wanted):
@@ -372,10 +412,10 @@ def _groups(rows, wanted):
 #   id=usage-db-phases@stamp_phases,
 #   slice_labels=opc-basic,opc-usage-store,
 #   kind=ast,
-#   comment=Stamps phase and activity from telemetry's classifier, including worktrees and implementers identified by launch row. Conductor phases use the first ACT; unreadable history is left alone.,
+#   comment=Stamps phase and activity onto usage.sqlite calls strictly from Room session roles, Room.program_kind (not recorded when absent), and rebuilt oc_telemetry over engine decoders.,
 # ]
-def stamp_phases(db, since=None, until=None, opencode_db=None, host_db=None, progress=None):
-    """Stamp calls in the window (both bounds optional: all loaded calls). Quiet. Does not guess."""
+def stamp_phases(db, since=None, until=None, *, room=None, request=None, progress=None):
+    """Stamp calls in the window strictly via Room + rebuilt oc_telemetry. Quiet. Does not guess."""
     started = time.time()
     where, params = [], []
     if since is not None:
@@ -390,22 +430,26 @@ def stamp_phases(db, since=None, until=None, opencode_db=None, host_db=None, pro
         "SELECT id, backend, seat_role, stamp_v, stamp_row, socket, title, agent, first_call, program_root FROM sessions "
         "WHERE id IN (SELECT DISTINCT session_id FROM calls)")]
     groups = _groups(rows, wanted)
-    inv = Inventory(opencode_db or OC_DB, host_db or HOST_DB)
+    inv = Inventory(room=room, request=request)
     receipt = {"sessions": 0, "stamped": 0, "unavailable": 0, "calls_updated": 0, "reasons": {}}
     ordered = sorted(groups.items(), key=lambda item: min((row["first_call"] or 0) for row in item[1]))
+    read_errors = (
+        RuntimeError, OSError, UnicodeError, ValueError,
+        claude_records.ClaudeRecordError, agy_records.AgyRecordError, opencode_records.OpenCodeReadError,
+    )
     try:
         for number, (_key, members) in enumerate(ordered, 1):
             if progress and number % 100 == 0:
                 progress(number, len(ordered))
             members.sort(key=lambda row: ((row["first_call"] or 0), row["id"]))
-            shared = {"own": set(), "helpers": set(), "titles": {}}
+            shared = {"own": set(), "helpers": set()}
             for row in members:
                 if row["id"] not in wanted and len(members) == 1:
                     continue
                 reason = _unavailable(row)
                 session = None if reason else _session_dict(inv, row)
                 if session is None and not reason:
-                    reason = "session not in local records"
+                    reason = "session not in Room"
                 if reason:
                     if row["id"] in wanted:
                         receipt["sessions"] += 1
@@ -413,8 +457,8 @@ def stamp_phases(db, since=None, until=None, opencode_db=None, host_db=None, pro
                         receipt["reasons"][reason] = receipt["reasons"].get(reason, 0) + 1
                     continue
                 try:
-                    steps, _how = load_steps(inv, session, True)
-                except (RuntimeError, OSError, sqlite3.Error, UnicodeError, ValueError) as error:
+                    steps, _how = load_steps(inv, session, False)
+                except read_errors as error:
                     if row["id"] in wanted:
                         receipt["sessions"] += 1
                         receipt["unavailable"] += 1
@@ -430,8 +474,7 @@ def stamp_phases(db, since=None, until=None, opencode_db=None, host_db=None, pro
             if number % 25 == 0:
                 db.commit()
     finally:
-        if inv.con is not None:
-            inv.con.close()
+        inv.close()
     db.commit()
     receipt["seconds"] = round(time.time() - started, 1)
     return receipt

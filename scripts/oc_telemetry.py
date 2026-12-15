@@ -1,108 +1,41 @@
 #!/usr/bin/env python3
-"""oc_telemetry.py — job-context phases, or measured OpenCode and Antigravity stream and tool windows.
+"""oc_telemetry.py — job-context phases and OpenCode/Antigravity stream/tool windows.
 
-    oc.sh telemetry --sid SID                 one session (ses_… prefix, or cc- / agy- + ≥8 hex), cut-down line per job segment
-    oc.sh telemetry "[ap:PROG]"               every implementer job of a program, one line per job segment
-        --role IMPLEMENTER                    the only role this build classifies (the default); any other role is
-                                              listed as "role not supported yet", never guessed
-        --full [--all]                        the on-demand report: boundaries (message index, time, occupancy), phase
-                                              table, growth by activity, largest items, helpers, every flag (newest 10
-                                              segments by default; --all for every segment)
-        --json                                the same data for a machine (one record per job segment + a roll-up)
-        --no-cache                            read every message again and leave the cache alone
-    oc.sh telemetry --sid SID --phases         stream/tool timing for ANY role on OpenCode or Antigravity (Claude phases
-                                              unavailable; not job-context phases)
-    oc.sh telemetry "[ap:PROG]" --phases       per session, total and by role; --role filters without asserting a role
-        --since ISO --until ISO                select steps by request start, inclusive/exclusive; keep whole steps
-        --full [--all]                        also show step pins (newest 25 per single session, or newest 10 steps for
-                                              the newest 10 sessions of a program; --all for every step)
-    oc.sh telemetry --pane-batch --json        the App's child: requests and last signatures on stdin; one JSON line per key
-
-The cut-down line:
-    N07 · ses_eac38000a · Sol Fast · Leg 6 · start-up 50.3 KT · edit@57.2 KT · report@427 KT · end 481 KT · 0/0/96/13 min · ⚑2
-start-up = occupancy at the first source read; edit@ = at the first real edit; report@ = at the first write to the
-worker's own socket subtree after its last file edit; end = at the last response; the four minutes are the phases
-loading / source recon / implementation / finalization; ⚑ = review flags (a boundary resting on a heuristic: read them
-with --full). A follow-up job in the same session shows `carried` (the context it arrived with, never start-up).
-Context is in KT (kilo-tokens); bytes in KB.
-
---phases uses stored event timestamps ([ap:H8JUSO] §2), not token-rate estimates. Reasoning and execution use
-interval unions; writing runs from last reasoning end (else first tool start) to last arguments-complete (ran).
-Pure seat-wait calls are helper waits, not own-tool execution; matching background shellID completions attribute
-only gaps with no step to helpers, otherwise gaps stay idle. Active shares exclude helpers/idle; other is inside-step
-text, tails and unknown time. Missing clocks are flagged; streamed is NOT a text
-item's first byte. Multiple calls without reasoning cannot separate buffered writing from the observed wait.
-Tools can execute while later calls stream, so phase shares are non-exclusive and overlap is shown separately.
-Program/role totals sum session time; elapsed is shown separately. Native Claude host-stream phases are retired:
-every Claude run reports `phases unavailable`, never invented item starts or windows. Antigravity runs use the host's
-own hook clocks where retained; the model's wait, thinking and writing stay in other. Blocking tools split into
-tests/map refreshes/other. Background tests and refreshes have separate concurrent clocks,
-with explicit task joins and job polls split back into blocking tools; unmatched/mixed/unfinished runs stay flagged.
-
-Context at a boundary = input + cache read + cache write of the model response that issues the boundary call, exact on
-both backends. `#N` is the message index `oc.sh peek --sid … --at N` takes. The rules are the feasibility study's
-([ap:9J9VCU]), all deterministic: a source read is any read of repository source (not only beacon.snippet); docs,
-scratch and receipts are not source; tool edits outrank shell parsing; report writes are recognised by their TARGET
-(the socket's subtree, the leg's job root, register / human-account nodes), never by keywords; finalization starts at
-the first own write after the last file edit, the gap before it shown separately; follow-up messages split jobs.
-
-Read-only and local: OpenCode's database (mode=ro), the host's database (mode=ro: Claude's sessions and stream events,
-and Neon's Antigravity execution and hook records) and the native Claude transcripts. No Workflowy call at all: roles come from the session title, the socket's own title or its
-`session_role:` line (read from the worker's own history), and children an earlier leg created come from that leg's
-own records. Parsed messages are cached per session under ~/.local/state/opencode-companion/telemetry/
-(OC_TELEMETRY_DIR overrides), keyed by the last message seq (OpenCode) or transcript byte offset (Claude), so a
-repeat call reads only new messages.
-Silent startup/idle GC drops superseded/removed-source parses and seven-day idle entries on a shared six-hour
-throttle. Cache hits refresh their use clock at most hourly; recent and in-flight entries are spared.
-
-The Transcription Pane's batch child uses the same rules (pane_program / pane_session, below): these
-records for implementer jobs, and for every other session its context at each job segment's first and last response
-and wall clock; GPT and helper runs also carry their --phases totals (pane_stream_phases), while Claude runs report
-phases unavailable.
+Built strictly on Room + claude_records + agy_records + opencode_records:
+- Session inventory, membership, role, program_kind, and live status come solely from Room.
+- Conversations come solely from the three engine decoders (zero local caches, zero legacy DBs,
+  zero folder scans, zero prefix guesses).
+- Missing facts read honestly as "not recorded" / "copy unavailable" or fail loudly by name.
 """
 from __future__ import annotations
 
 import argparse
 import ast
-from contextlib import closing, contextmanager
 import functools
-import gzip
 import json
 import os
 import posixpath
 import re
 import shlex
-import sqlite3
-import stat
 import statistics
 import sys
-import tempfile
-import tomllib
 import time
-import warnings
-if os.name != "nt":  # Windows CLI entry re-executes in WSL before using the cache.
-    import fcntl
+import tomllib
 from datetime import datetime, timedelta, timezone
 from functools import partial
 from pathlib import Path, PurePosixPath
+from typing import Any, Iterable
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from oc_claude_usage import read_host  # noqa: E402  — the host database, read-only, without the Store's migrations
-from oc_claude_view import transcript_path, queued_message  # noqa: E402 — shared delivery recognition and path
-from oc_search import DB as OC_DB  # noqa: E402  — OpenCode's database
-from oc_search import to_wsl_path  # noqa: E402
-from opencode_parts import has_parts, message_parts, parts_signature, with_parts  # noqa: E402 — 2.4.2's split parts
+import agy_records  # noqa: E402
+import claude_records  # noqa: E402
+import model_catalog  # noqa: E402
+import opencode_records  # noqa: E402
 
-HOST_DB =Path.home() / ".local/state/opencode-companion/claude-headless/host.sqlite3"
-CACHE_DIR = Path(os.environ.get("OC_TELEMETRY_DIR") or Path.home() / ".local/state/opencode-companion/telemetry")
-EXTRACT_VERSION = 20          # file-tool cwd, named worktrees, shell exit status and the widened test runners
-CACHE_IDLE_SECONDS = 7 * 24 * 3600   # regenerable parses, not conversation retention
-CACHE_SWEEP_SECONDS = 6 * 3600
-CACHE_TOUCH_SECONDS = 3600           # also spares newly published/in-use entries from a sweep
 SCHEMA = "oc-telemetry/1"     # the --json schema; additive changes keep the name
-RECENT_MS = 15 * 60 * 1000    # a session active this recently may still be running: its numbers are "so far"
 CMD_CAP = 64_000              # shell command characters kept (classification parses the whole command)
+SUPPORTED_TELEMETRY_ROLES = frozenset({"IMPLEMENTER"})
 
 # ---------------------------------------------------------------------------------------------- formatting
 
@@ -143,8 +76,10 @@ def iso_to_ms(text: str) -> int:
 
 
 def short_sid(sid: str) -> str:
-    """ses_ + 9 characters, or cc- + 8 hex: what oc.sh peek --sid accepts back."""
-    return sid[:13] if sid.startswith("ses_") else sid[:11]
+    """Short display form of a session id (syntax formatting only; never used to infer engine)."""
+    if len(sid) > 11 and sid[3:4] == "_":
+        return sid[:13]
+    return sid[:11]
 
 
 MODEL_LABELS = ((r"sol\d*-fast", "Sol Fast"), (r"sol", "Sol"), (r"astra", "Astra"), (r"opus", "Opus"),
@@ -455,75 +390,12 @@ def part_facts(call: dict) -> dict:
     return out
 
 
-def oc_rows(con: sqlite3.Connection, sid: str, after_seq: int | None = None, after_updated: int | None = None,
-            after_part: int | None = None):
-    sql = "select seq, id, type, time_created, time_updated, data from session_message where session_id=?"
-    args: list = [sid]
-    if after_seq is not None:
-        sql += " and (seq > ? or time_updated > ?"
-        args += [after_seq, after_updated or 0]
-        if after_part is not None:   # a split part (OpenCode 2.4.2) added or rewritten under an unchanged message row
-            sql += " or id in (select message_id from session_part where session_id=? and time_updated >= ?)"
-            args += [sid, after_part]
-        sql += ")"
-    return con.execute(sql + " order by seq, time_created, id", args).fetchall()
-
-
-def oc_data(con: sqlite3.Connection, mid: str, mtype: str, data: str, split: bool) -> dict:
-    """One stored row's data, an assistant row's split parts (OpenCode 2.4.2's session_part) back in its content."""
-    value = json.loads(data)
-    return with_parts(mtype, value, message_parts(con, mid)) if split and mtype == "assistant" else value
-
-
-def load_opencode(con: sqlite3.Connection, sid: str, cached: dict | None) -> tuple[dict, str]:
-    """(state, how) for one OpenCode session; state['steps'] in message order (index = oc_peek's #N).
-
-    The cache keeps (row count, last seq, last time_updated), plus (part count, last part update) for a session with
-    OpenCode 2.4.2's split parts, read back into each assistant row's content. A repeat call reads only rows added (seq
-    above) or rewritten (time_updated above, e.g. a response that was still streaming, or a part of it); a deleted or
-    reordered row or part rebuilds from scratch."""
-    count, max_seq, max_tu = con.execute("select count(*), coalesce(max(seq), -1), coalesce(max(time_updated), 0) "
-                                         "from session_message where session_id=?", (sid,)).fetchone()
-    split = has_parts(con)
-    parts = list(parts_signature(con, sid) or ()) or None if split else None
-    if cached and cached.get("backend") == "opencode" and cached.get("count") == count \
-            and cached.get("max_seq") == max_seq and cached.get("max_tu") == max_tu and cached.get("parts") == parts:
-        return cached, "cached"
-    steps, how = [], "read"
-    before = cached.get("parts") or [0, 0] if cached else [0, 0]
-    if cached and cached.get("backend") == "opencode" and cached.get("count", 0) <= count \
-            and before[0] <= (parts or [0])[0]:
-        steps = list(cached["steps"])
-        where = {s["id"]: n for n, s in enumerate(steps)}
-        rows = oc_rows(con, sid, cached["max_seq"], cached["max_tu"], before[1] if parts else None)
-        for seq, mid, mtype, created, _tu, data in rows:
-            n = where.get(mid)
-            if n is None and seq <= cached["max_seq"]:
-                steps = []  # an unknown row inside the cached range: rebuild
-                break
-            st = oc_step(n if n is not None else len(steps), mid, mtype, created, oc_data(con, mid, mtype, data, split))
-            if n is None:
-                where[mid] = len(steps)
-                steps.append(st)
-            else:
-                steps[n] = st
-        how = f"+{len(rows)} rows"
-        if len(steps) != count:
-            steps = []
-    if not steps and count:
-        steps = [oc_step(n, mid, mtype, created, oc_data(con, mid, mtype, data, split))
-                 for n, (_seq, mid, mtype, created, _tu, data) in enumerate(oc_rows(con, sid))]
-        how = "read"
-    state = {"backend": "opencode", "count": count, "max_seq": max_seq, "max_tu": max_tu, "steps": steps}
-    if parts:
-        state["parts"] = parts
-    return state, how
-
-
-# ---------------------------------------------------------------------------------------------- loading: Claude Code
+# ---------------------------------------------------------------------------------------------- loading: engine decoders
 
 
 def stamp_ms(stamp) -> int:
+    if isinstance(stamp, (int, float)) and not isinstance(stamp, bool):
+        return int(stamp * 1000) if abs(stamp) < 1e11 else int(stamp)
     if not isinstance(stamp, str):
         return 0
     try:
@@ -541,141 +413,20 @@ def result_text(content) -> str:
     return ""
 
 
-class ClaudeParser:
-    """Native transcript records → compact steps, incrementally, with exactly oc_claude_view.transcript_messages'
-    message boundaries (so #N is oc_peek's index): one assistant step per model response (blocks merged by message id,
-    usage counters taken at their maximum), tool results completing their calls, prompts/steers as user, task
-    notifications as synthetic, including delivered attachments through queued_message; meta and sidechain skipped.
-    Its state (steps, open responses, calls still
-    awaiting a result) survives in the cache, so a repeat call parses only the bytes appended since."""
-
-    def __init__(self, state: dict | None = None):
-        st = state or {}
-        self.steps: list[dict] = st.get("steps", [])
-        self.mids: dict[str, int] = st.get("mids", {})
-        self.pending: dict[str, list[int]] = st.get("pending", {})
-        self.usage: dict[str, list[int]] = st.get("usage", {})
-
-    def feed(self, r) -> None:
-        if not isinstance(r, dict) or r.get("isSidechain") or r.get("isMeta"):
-            return
-        kind, at = r.get("type"), stamp_ms(r.get("timestamp"))
-        msg = r.get("message") if isinstance(r.get("message"), dict) else {}
-        content = msg.get("content")
-        if kind == "assistant":
-            mid = str(msg.get("id") or r.get("uuid") or len(self.steps))
-            pos = self.mids.get(mid)
-            if pos is None:
-                pos = self.mids[mid] = len(self.steps)
-                self.steps.append({"i": pos, "id": mid, "k": "assistant", "t": at, "occ": 0, "calls": []})
-            step = self.steps[pos]
-            for b in content if isinstance(content, list) else []:
-                if isinstance(b, dict) and b.get("type") == "tool_use":
-                    call = compact_call(b.get("name"), b.get("input"))
-                    # Do not place a file edit or learn a checkout from a live call still waiting for its result.
-                    call.update(out_len=0, ok=call["tool"] not in FILE_EDIT and call["tool"] not in SHELL)
-                    step["calls"].append(call)
-                    if b.get("id"):
-                        self.pending[b["id"]] = [pos, len(step["calls"]) - 1]
-            u = msg.get("usage")
-            if isinstance(u, dict):
-                seen = self.usage.setdefault(mid, [0, 0, 0])
-                for n, key in enumerate(("input_tokens", "cache_read_input_tokens", "cache_creation_input_tokens")):
-                    v = u.get(key)
-                    if isinstance(v, int) and not isinstance(v, bool):
-                        seen[n] = max(seen[n], v)
-                step["occ"] = sum(seen)
-        elif kind == "user":
-            blocks = content if isinstance(content, list) else []
-            results = [b for b in blocks if isinstance(b, dict) and b.get("type") == "tool_result"]
-            for b in results:
-                where = self.pending.pop(b.get("tool_use_id"), None)
-                if where is not None:
-                    finish_call(self.steps[where[0]]["calls"][where[1]], result_text(b.get("content")),
-                                not b.get("is_error"))
-            if results:
-                return
-            text = content if isinstance(content, str) else result_text(blocks)
-            origin = r.get("origin") if isinstance(r.get("origin"), dict) else {}
-            notice = origin.get("kind") == "task-notification" or r.get("turnOrigin") == "task_notification"
-            self.steps.append({"i": len(self.steps), "k": "synthetic" if notice else "user", "t": at,
-                               "text": (text or "")[:2000]})
-        else:
-            queued = queued_message(r)
-            if queued:
-                self.steps.append({"i": len(self.steps),
-                                   "k": "synthetic" if queued['origin'] == 'task-notification' else "user",
-                                   "t": at, "text": queued['text'][:2000]})
-
-    def state(self) -> dict:
-        return {"steps": self.steps, "mids": self.mids, "pending": self.pending, "usage": self.usage}
-
-
-def load_claude(path: Path, cached: dict | None) -> tuple[dict, str]:
-    """(state, how) for one transcript. The cache keeps the byte offset after the last complete line read; only bytes
-    after it are parsed. A transcript that shrank or was replaced (another inode) is parsed from the start."""
-    st = os.stat(path)
-    ident = [str(path), st.st_ino]
-    ok = cached and cached.get("backend") == "claude" and cached.get("ident") == ident \
-        and cached.get("offset", 0) <= st.st_size
-    if ok and cached["offset"] == st.st_size:
-        return cached, "cached"
-    parser = ClaudeParser(cached if ok else None)
-    offset = cached["offset"] if ok else 0
-    start = offset
-    with open(path, "rb") as f:
-        f.seek(offset)
-        remaining = st.st_size - offset
-        while remaining > 0:
-            line = f.readline(remaining)
-            if not line or not line.endswith(b"\n"):
-                break  # the newest line may be mid-write: read it next time
-            remaining -= len(line)
-            offset += len(line)
-            try:
-                parser.feed(json.loads(line))
-            except ValueError:
-                continue
-    how = "read" if not ok else f"+{offset - start:,} B"
-    return {"backend": "claude", "ident": ident, "offset": offset, **parser.state()}, how
-
-
-# ---------------------------------------------------------------------------------------------- loading: Antigravity
-#
-# A Neon (Antigravity) worker runs inside the same host as the Claude seats. Which Neon sessions belong to a program or
-# a socket is Program Core's answer, as for the other two backends (oc_meta.members / on_sockets), and a listed
-# session's launch facts (program, socket, parent, launch labels with the stamp row and title) are its stored card
-# through Program Core's own Antigravity reader (Inventory._agy_card). Only its step timeline is read here from the host
-# event pointers and each generation's hooks.bin, read-only, never through the host's code:
-# Program Core keeps no hook bodies. That timeline is every native hook the agent loop fired (SessionStart,
-# PreInvocation/PostInvocation around each model invocation, PreToolUse/PostToolUse around each tool with its name,
-# arguments and result), each timed by the host's own `native hook` event. One invocation becomes one OpenCode-shaped
-# step: its tools run from PreToolUse to PostToolUse; the model's own time inside the invocation (its wait, thinking and
-# writing) has no separate clock and stays `other`.
-
-AGY_PREFIX = "agy-"
-AGY_STEPS_VERSION = 6                        # 5: each invocation's clock.checkpoints; 6: shared transcript rows + native-file cache identity
-AGY_TOOLS ={"run_command": "bash", "read_file": "read", "view_file": "read", "write_file": "write",
+AGY_TOOLS = {"run_command": "bash", "read_file": "read", "view_file": "read", "write_file": "write",
              "edit_file": "edit", "list_dir": "list", "grep_search": "grep", "find_by_name": "glob"}
-AGY_RESULT_DATA = "BEGIN TOOL RESULT DATA"   # a large tool result delivered in parts as user-role data, not a human turn
+AGY_RESULT_DATA = "BEGIN TOOL RESULT DATA"
 AGY_EXIT_RX = re.compile(r"Command exited with code (-?\d+)")
 AGY_PHASE_FLAGS = {
-    "agy_model_unsplit": "Antigravity hook clocks bound the model invocation, not its wait, thinking or writing: the model's own time stays in other",
-    "agy_hooks_partial": "the hooks.bin timeline is partial: missing, short or mismatched hook bytes are counted; the retained steps are only the readable evidence",
-    "agy_events_unavailable": "stored Antigravity events were unavailable during enrichment: hook timings remain, context growth and retained output sizes are unknown",
-    "agy_usage_not_offered": "the running host does not offer antigravity_events_usage yet: context growth stays unknown until the host warm-restarts",
-    "agy_usage_unavailable": "stored Antigravity planner rows lacked integer token usage: context growth stays unknown",
-    "agy_usage_partial": "some Antigravity invocations had ambiguous or missing planner usage: those steps keep unknown occupancy",
-    "agy_usage_unmatched": "no Antigravity invocation could be unambiguously paired to stored planner usage: context growth stays unknown",
+    "agy_model_unsplit": "Antigravity transcript rows carry creation timestamps without split wait/thinking/writing clocks: model time stays in other",
+    "agy_usage_unavailable": "Antigravity planner rows lacked integer token usage: context growth stays unknown",
 }
-AGY_PHASE_NOTE = ("Antigravity: a step is one native model invocation, bounded by the host's PreInvocation/PostInvocation "
-                  "hook clocks; tools run PreToolUse→PostToolUse. The model's own time (wait, thinking, writing) has no "
-                  "separate clock and stays in other.")
+AGY_PHASE_NOTE = ("Antigravity: steps are decoded from transcript_full.jsonl via agy_records; "
+                  "model wait, thinking, writing and missing completion clocks are never guessed.")
 
 
 def agy_call(tool_call: dict) -> tuple[str, dict]:
-    """A native tool call (name, args) in the shape compact_call reads: run_command → bash {command}, read/write/edit
-    → {file_path}, the eager MCP names (mcp_workflowy_node) and the lazy call_mcp_tool route → mcp__server__tool."""
+    """Normalize a native Antigravity tool call (name, args) into compact_call shape."""
     name = str(tool_call.get("name") or "")
     args = tool_call.get("args") if isinstance(tool_call.get("args"), dict) else {}
     args = {k: v for k, v in args.items() if k != "toolSummary"}
@@ -700,940 +451,491 @@ def agy_call(tool_call: dict) -> tuple[str, dict]:
     return name, args
 
 
-def _probe_agy_usage_state(host=None) -> str:
-    """Probe the running host's `antigravity_events_usage` capability once: 'usage' | 'no_usage' | 'offline' (A5)."""
-    try:
-        import oc_agy
-        conn = host if host is not None else oc_agy.connect(wait=False)
-        return "usage" if oc_agy.supports_events_usage(conn) else "no_usage"
-    except Exception:  # noqa: BLE001 — offline or older host without Antigravity interface
-        return "offline"
-
-
-# The typed execution row names only the latest run_dir. Every event generation
-# below it has its own file; both the reader and its probe use this inventory.
-def _agy_hook_inventory(con, s, path):
-    from claude_headless.agy_control import decode
-    host = (s.get("record") or {}).get("host_uuid") or s["sid"].removeprefix(AGY_PREFIX)
-    row = con.execute("select * from agy_sessions where host_uuid=?", (host,)).fetchone()
-    try:
-        record = decode("execution", row) if row else {}
-    except (ValueError, TypeError, KeyError):
-        record = {}
-    record = record if isinstance(record, dict) else {}
-    root = Path(record["run_dir"]).parent if record.get("run_dir") else None
-    head = con.execute("select coalesce(max(seq), 0), count(*) from agy_events where host_uuid=? "
-                       "and kind='native hook'", (host,)).fetchone()
-    files, signature = {}, []
-    for (generation,) in con.execute("select distinct generation from agy_events where host_uuid=? "
-                                     "and kind='native hook' order by generation", (host,)):
-        file = root / f"generation-{generation}" / "hooks.bin" if root is not None else None
-        files[generation] = file
-        try:
-            st = file.stat() if file is not None else None
-        except OSError:
-            st = None
-        signature.append([generation, str(file) if file is not None else None,
-                          *([st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns] if st else [None] * 4)])
-    try:
-        b_row = con.execute("select order_epoch from agy_backfill where host_uuid=?", (host,)).fetchone()
-        order_epoch = b_row[0] if b_row else None
-    except sqlite3.OperationalError:
-        order_epoch = None
-    try:
-        v_row = con.execute("select records_version from agy_versions where host_uuid=?", (host,)).fetchone()
-        records_version = v_row[0] if v_row else None
-    except sqlite3.OperationalError:
-        records_version = None
-    record_signature = json.dumps({key: record.get(key) for key in ("run_dir", "forgotten")}, sort_keys=True)
-    return {"host": host, "record": record, "head": head, "files": files, "file_signature": signature,
-            "record_signature": record_signature, "order_epoch": order_epoch, "records_version": records_version}
-
-
-def _agy_transcript_identity(execution_id: str, record: dict | None) -> list | None:
-    """Cheap ``(path, inode, size, mtime_ns)`` per resolved native transcript; None when it cannot be resolved.
-
-    Native files append before any publisher catches up, so the disk timeline's own file identity is the cache's
-    change signal. The complete-prefix frontier (`offset` + `prefix_sha256`) is recorded beside it once read.
-    """
-    from adapters.agy_transcript import resolve_sources
-    try:
-        _, sources = resolve_sources(execution_id, record=record or {})
-    except (OSError, ValueError, TypeError):
-        return None
-    identity = []
-    for source in sources:
-        try:
-            st = Path(source["path"]).stat()
-        except OSError:
-            return None
-        identity.append([source["path"], int(st.st_ino), int(st.st_size), int(st.st_mtime_ns)])
-    return identity
-
-
-def _enrich_agy_steps(steps: list[dict], rows: list[dict], *, usage_offered: bool) -> None:
-    """Enrich hooks.bin steps with stored `events` v2 outputBytes and planner usage by exact identity (A1).
-
-    Tool output sizes (`out_len`) upgrade ONLY on exact 4-tuple (generation, native_session_id, stepIdx, toolCall.id);
-    a retained original or a complete transcript-chunk reconstruction is authoritative for the size, and any larger
-    observed committed output wins.
-    Planner occupancy (`occ = input_tokens + cache_read_tokens`) pairs ONLY when exact count == 1 unclaimed committed
-    DONE PLANNER_RESPONSE/MODEL row lies in the hook-bounded native interval with zero CHECKPOINT or non-DONE
-    PLANNER_RESPONSE collisions and (for tool-calling invocations) zero PLANNER_RESPONSE rows in (S_min, S_max].
-    Never guesses from equal counts and never fabricates 0.
-    Every invocation also gets `clock.checkpoints`: how many native CHECKPOINT steps (Antigravity's own compactions)
-    its conversation had accumulated by that invocation's end, so a job segment's compactions are the counter's rise.
-    """
-    generic_by_key: dict[tuple[int, str, int, str], dict] = {}
-    rows_by_conv: dict[tuple[int, str], list[dict]] = {}
-    for row in rows or ():
-        if not isinstance(row, dict):
-            continue
-        gen = row.get("generation")
-        conv = row.get("native_session_id")
-        sidx = row.get("step_index")
-        if type(gen) is not int or not isinstance(conv, str) or not conv or type(sidx) is not int:
-            continue
-        rows_by_conv.setdefault((gen, conv), []).append(row)
-        if (row.get("native_type"), row.get("native_source")) == ("GENERIC", "MODEL"):
-            for gcall in row.get("calls") or ():
-                if isinstance(gcall, dict) and isinstance(gcall.get("nativeCallId"), str) and gcall["nativeCallId"]:
-                    generic_by_key[(gen, conv, sidx, gcall["nativeCallId"])] = gcall
-    for conv_rows in rows_by_conv.values():
-        conv_rows.sort(key=lambda r: (r["step_index"], r.get("seq", 0)))
-
-    assistant_steps = [st for st in steps if st.get("k") == "assistant"]
-    by_conv: dict[tuple[int, str], list[tuple[dict, dict, list[int]]]] = {}
-    for st in assistant_steps:
-        meta = st.get("_agy_hook")
-        if not isinstance(meta, dict):
-            continue
-        gen = meta.get("generation")
-        matched_generic_steps: list[int] = []
-        for cm in meta.get("calls") or ():
-            conv = cm.get("native_session_id") or meta.get("native_session_id")
-            sidx = cm.get("step_idx")
-            cid = cm.get("call_id")
-            if type(gen) is int and isinstance(conv, str) and conv and type(sidx) is int and isinstance(cid, str) and cid:
-                gcall = generic_by_key.get((gen, conv, sidx, cid))
-                if gcall is not None:
-                    matched_generic_steps.append(sidx)
-                    out_bytes = gcall.get("outputBytes")
-                    out_source = gcall.get("outputSource")
-                    if type(out_bytes) is int and out_bytes >= 0:
-                        if out_source in ("retained-original", "transcript-chunks") or out_bytes > (cm["call"].get("out_len") or 0):
-                            cm["call"]["out_len"] = out_bytes
-        conv = meta.get("native_session_id")
-        if type(gen) is int and isinstance(conv, str) and conv:
-            by_conv.setdefault((gen, conv), []).append((st, meta, matched_generic_steps))
-
-    missing_usage_seen = False
-    checkpoints_so_far = 0      # conversations are met in step order: each one's count continues the last one's
-    for conv_key, entries in by_conv.items():
-        conv_rows = rows_by_conv.get(conv_key, [])
-        planners = [r for r in conv_rows if (r.get("native_type"), r.get("native_source")) == ("PLANNER_RESPONSE", "MODEL")]
-        checkpoints = {r["step_index"] for r in conv_rows if r.get("native_type") == "CHECKPOINT"}
-        claimed: set[int] = set()
-        prev_bound = -1
-
-        def _unique_done_planner(lo: int, hi: int | None):
-            if any(cp >= lo and (hi is None or cp < hi) for cp in checkpoints):
-                return "ambiguous", None, None
-            in_window = [p for p in planners
-                         if p["step_index"] >= lo and (hi is None or p["step_index"] < hi)
-                         and p["step_index"] not in claimed]
-            if len(in_window) != 1:
-                return "ambiguous", None, None
-            p = in_window[0]
-            if p.get("native_status") != "DONE":
-                return "ambiguous", None, None
-            claimed.add(p["step_index"])
-            usage = p.get("usage")
-            if (isinstance(usage, dict)
-                    and type(usage.get("input_tokens")) is int and usage["input_tokens"] >= 0
-                    and type(usage.get("cache_read_tokens")) is int and usage["cache_read_tokens"] >= 0):
-                return "ok", p, usage["input_tokens"] + usage["cache_read_tokens"]
-            return "no_usage", p, None
-
-        n_entries = len(entries)
-        # A checkpoint belongs to the invocation whose native window holds it: everything from an invocation's own
-        # initial_num_steps up to the next invocation's. An invocation without that number shares its successor's count.
-        ordered, after, ahead = sorted(checkpoints), [len(checkpoints)] * n_entries, len(checkpoints)
-        for back in range(n_entries - 1, -1, -1):
-            after[back] = ahead           # walking back: `ahead` is still the count before this entry's successor
-            own_init = entries[back][1].get("initial_num_steps")
-            if type(own_init) is int and own_init >= 0:
-                ahead = min(ahead, sum(1 for cp in ordered if cp < own_init))
-        for pos, (st, _meta, _matched) in enumerate(entries):
-            st.setdefault("clock", {})["checkpoints"] = checkpoints_so_far + after[pos]
-        checkpoints_so_far += len(checkpoints)
-        for idx, (st, meta, matched_steps) in enumerate(entries):
-            init_steps = meta.get("initial_num_steps")
-            has_calls = bool(meta.get("calls"))
-            s_min = min(matched_steps) if matched_steps else None
-            s_max = max(matched_steps) if matched_steps else None
-            if type(init_steps) is not int or init_steps < 0:
-                if s_max is not None:
-                    prev_bound = max(prev_bound, s_max)
-                continue
-            low = max(init_steps, prev_bound + 1)
-            if has_calls:
-                if s_min is None or s_max is None:
-                    continue
-                if any(s_min < p["step_index"] <= s_max for p in planners):
-                    prev_bound = max(prev_bound, s_max)
-                    continue
-                status, _p, occ = _unique_done_planner(low, s_min)
-                if status == "ok" and occ is not None:
-                    st["occ"] = occ
-                elif status == "no_usage":
-                    missing_usage_seen = True
-                prev_bound = max(prev_bound, s_max)
-            else:
-                high_cands = []
-                if idx + 1 < n_entries:
-                    _nst, nmeta, nmatched = entries[idx + 1]
-                    ninit = nmeta.get("initial_num_steps")
-                    if type(ninit) is int and ninit >= 0:
-                        high_cands.append(ninit)
-                    if nmatched:
-                        high_cands.append(min(nmatched))
-                high = min(high_cands) if high_cands else None
-                status, p, occ = _unique_done_planner(low, high)
-                if status == "ok" and occ is not None:
-                    st["occ"] = occ
-                    prev_bound = max(prev_bound, p["step_index"])
-                elif status == "no_usage" and p is not None:
-                    missing_usage_seen = True
-                    prev_bound = max(prev_bound, p["step_index"])
-
-    if assistant_steps:
-        paired_occ = sum(1 for st in assistant_steps if st.get("occ") is not None)
-        if paired_occ < len(assistant_steps):
-            if not usage_offered:
-                flag = "agy_usage_not_offered"
-            elif paired_occ == 0 and missing_usage_seen:
-                flag = "agy_usage_unavailable"
-            elif paired_occ == 0:
-                flag = "agy_usage_unmatched"
-            else:
-                flag = "agy_usage_partial"
-            for st in assistant_steps:
-                if st.get("occ") is None:
-                    flags = st["clock"].setdefault("flags", [])
-                    if flag not in flags:
-                        flags.append(flag)
-
-
-# @beacon[
-#   id=oc-telemetry@agy_steps,
-#   slice_labels=opc-basic,
-#   kind=ast,
-#   comment=Read every Neon generation's hook payloads from its own hooks.bin by the retained native-hook event's offset and bytes and enrich them from ONE shared scripts/adapters/agy_transcript.read_session disk read (no host IPC, no stored body copies): exact 4-tuple GENERIC outputBytes upgrades retained-original and reconstructed transcript-chunk sizes, A1 hook-bounded interval pairing attaches committed DONE PLANNER_RESPONSE occupancy (occ) without equal-count guessing, and each invocation's clock.checkpoints counts the native CHECKPOINT compactions so far. The disk cache is keyed on the native transcript's own file identity and complete-prefix frontier plus the hook head and record signature (A5), so a native append invalidates a cached timeline before any host record or card catches up; transient order_pending/epoch_changed/absent-transcript/torn-read degradations keep hooks.bin timings with agy_events_unavailable and never poison disk cache.,
-# ]
-def agy_steps(s: dict, use_cache: bool = True, *, events_reader=None, usage_state: str | None = None) -> tuple[list[dict], str | None]:
-    """One hooks.bin path for open and closed generations, enriched from the shared transcript adapter (A1, A5).
-
-    The stored execution record supplies the execution root; the transcript's own rows supply exact retained-original
-    and reconstructed-chunk `outputBytes`, optional committed `DONE` planner `usage`, and the native CHECKPOINT count
-    each invocation's `clock.checkpoints` carries. `events_reader` is the tests' row-injection seam; `usage_state` is
-    accepted from older callers and no longer probes the host. Transiently degraded reads (`order_pending`,
-    `epoch_changed`, transcript absent or torn) keep hooks.bin timings with `agy_events_unavailable` and are never
-    persisted to disk cache.
-
-    The disk cache is keyed on the native transcript's own file identity (path, inode, size, mtime_ns) and its complete
-    prefix frontier (`offset` + `prefix_sha256`), so an append invalidates it before any host record or card catches up.
-    The torn-tail reuse path additionally requires every non-transcript identity component (hook head, hooks.bin
-    signature, record signature) to be unchanged, so a hook-only append can never serve stale timings.
-    """
-    path = Path(s["host_db"]) if s.get("host_db") else HOST_DB
-    if not path.exists():
-        return [], "no host database"
-    coverage = dict.fromkeys(("expected", "read", "missing", "short", "mismatch"), 0)
-    with closing(sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=3)) as con:
-        con.execute("begin")
-        inventory = _agy_hook_inventory(con, s, path)
-        if inventory["record"].get("forgotten"):
-            return [], "conversation was trimmed; read its History copy"
-        cache_key = s["sid"] + "-agy-steps"
-        transcript = _agy_transcript_identity(s["sid"], inventory["record"])
-        prefix = [AGY_STEPS_VERSION, str(path), *inventory["head"], inventory["record_signature"],
-                  inventory["file_signature"], transcript]
-        cached = cache_get(cache_key) if use_cache else None
-        cached_identity = cached.get("host_ident") if isinstance(cached, dict) else None
-        if cached_identity is not None and cached_identity[:len(prefix)] == prefix:
-            return cached["steps"], cached.get("reason")
-        hooks, streams = [], {}
-        try:
-            for seq, generation, at, text in con.execute(
-                    "select seq, generation, time, body from agy_events where host_uuid=? "
-                    "and kind='native hook' order by seq", (inventory["host"],)):
-                coverage["expected"] += 1
-                try:
-                    pointer = json.loads(text)
-                    offset, size = pointer["offset"], pointer["bytes"]
-                    if (type(offset) is not int or offset < 0 or type(size) is not int or size <= 0
-                            or not isinstance(pointer["event"], str) or not isinstance(pointer["callback_id"], str)):
-                        raise ValueError("invalid native hook pointer")
-                    stamp = int(at * 1000)
-                except (ValueError, TypeError, KeyError, OverflowError):
-                    coverage["mismatch"] += 1
-                    continue
-                if generation not in streams:
-                    file = inventory["files"].get(generation)
-                    try:
-                        streams[generation] = file.open("rb") if file is not None else None
-                    except OSError:
-                        streams[generation] = None
-                stream = streams[generation]
-                if stream is None:
-                    coverage["missing"] += 1
-                    continue
-                try:
-                    stream.seek(offset)
-                    raw = stream.read(size)
-                except OSError:
-                    coverage["missing"] += 1
-                    continue
-                if len(raw) != size:
-                    coverage["short"] += 1
-                    continue
-                try:
-                    payload = json.loads(raw)
-                    if not isinstance(payload, dict) or (
-                            "hookEventName" in payload and payload["hookEventName"] != pointer["event"]):
-                        raise ValueError("hook payload does not match its event")
-                except (ValueError, UnicodeError):
-                    coverage["mismatch"] += 1
-                    continue
-                hooks.append((stamp, seq, {"event": pointer["event"], "callback_id": pointer["callback_id"],
-                                          "generation": generation, "payload": payload}))
-                coverage["read"] += 1
-        finally:
-            for stream in streams.values():
-                if stream is not None:
-                    stream.close()
-    hooks.sort(key=lambda h: (h[0], h[1]))
-    steps = agy_hook_steps(hooks, keep_meta=True)
-    coverage["state"] = "complete" if coverage["read"] == coverage["expected"] else "partial"
-    for step in steps:
-        if step["k"] == "assistant":
-            step["clock"]["hook_coverage"] = dict(coverage)
-            if coverage["state"] == "partial":
-                step["clock"].setdefault("flags", []).append("agy_hooks_partial")
-    reason = None
-    transient_degraded = False
-    witness = None
-    if not any(st["k"] == "assistant" for st in steps):
-        reason = ("no native hook records for this session" if not coverage["expected"] else
-                  f"hooks.bin timeline unavailable: {coverage['read']} of {coverage['expected']} hooks read "
-                  f"({coverage['missing']} missing, {coverage['short']} short, {coverage['mismatch']} mismatched); "
-                  "no readable model invocation")
-    else:
-        from claude_headless.errors import EVENT_NOT_RETAINED, EXECUTION_NOT_FOUND, ORDER_PENDING
-        from oc_backend import EXIT_NO_HOST, SeatError
-        events_rows = None
-        usage_offered = usage_state != "no_usage"
-        try:
-            if events_reader is not None:
-                page = events_reader(s["sid"])
-                events_rows = page["rows"] if isinstance(page, dict) and isinstance(page.get("rows"), list) else page
-            else:
-                from adapters.agy_transcript import read_session
-                page = read_session(s["sid"], record=inventory["record"])
-                events_rows = page.get("rows") if isinstance(page, dict) else None
-                witness = page.get("witness") if isinstance(page, dict) else None
-                usage_offered = True      # the transcript's own planner rows carry the token usage
-                if not isinstance(events_rows, list):
-                    transient_degraded = True
-        except SeatError as error:
-            if error.code == EVENT_NOT_RETAINED:
-                for st in steps:
-                    st.pop("_agy_hook", None)
-                return [], "conversation was trimmed; read its History copy"
-            if error.code in (ORDER_PENDING, "epoch_changed", "incomplete_prefix", "malformed_page") or error.exit_code == EXIT_NO_HOST:
-                transient_degraded = True
-            elif error.code != EXECUTION_NOT_FOUND:
-                transient_degraded = True
-        except (OSError, ValueError, TypeError):
-            transient_degraded = True
-        if isinstance(events_rows, list):
-            if (cached is not None and cached.get("witness") == witness
-                    and cached_identity[:len(prefix) - 1] == prefix[:-1]):
-                # Same complete transcript prefix AND same hook/record side: a torn tail, not new conversation.
-                if use_cache:
-                    cache_put(cache_key, {**cached, "host_ident": [*prefix, witness]})
-                for st in steps:
-                    st.pop("_agy_hook", None)
-                return cached["steps"], cached.get("reason")
-            _enrich_agy_steps(steps, events_rows, usage_offered=usage_offered)
-        else:
-            for st in steps:
-                if st.get("k") == "assistant":
-                    flags = st["clock"].setdefault("flags", [])
-                    if "agy_events_unavailable" not in flags:
-                        flags.append("agy_events_unavailable")
-    for st in steps:
-        st.pop("_agy_hook", None)
-    if use_cache and not transient_degraded:
-        cache_put(cache_key, {"backend": "antigravity", "host_ident": [*prefix, witness], "witness": witness,
-                              "steps": steps, "reason": reason, "hook_coverage": coverage})
-    return steps, reason
-
-
-def agy_hook_steps(hooks: list[tuple[int, int, dict]], *, keep_meta: bool = False) -> list[dict]:
-    """Ordered (ms, n, hook record) → compact steps (pure; agy_steps reads the records). A tool hook outside an open
-    invocation opens one at its own clock; a Pre without its Post stays incomplete (no duration guessed). A non-daemon
-    run_command that outlives its launching invocation (PostInvocation before PostToolUse) is a native background task:
-    its part carries background_job (plus background_test/background_refresh when applicable) with completed=None, and
-    its later PostToolUse emits a synthetic wake at the host completion clock for background_work.
-    With keep_meta=True, retains in-memory per-invocation (conversationId, initialNumSteps) and per-call
-    (stepIdx, toolCall.id) under `_agy_hook` for deterministic A1 enrichment (stripped before returning/caching)."""
-    steps: list[dict] = []
-    open_step, by_call, last_input = None, {}, None
-    for at, _n, hook in hooks:
-        event, payload = hook.get("event"), hook.get("payload") if isinstance(hook.get("payload"), dict) else {}
-        if event in ("SessionStart", "PreInvocation"):
-            text = payload.get("lastUserInput") if isinstance(payload.get("lastUserInput"), str) else ""
-            if text and text != last_input and not text.startswith(AGY_RESULT_DATA):
-                steps.append({"i": len(steps), "id": hook.get("callback_id"), "k": "user", "t": at, "text": text[:2000]})
-            last_input = text or last_input
-        if event == "PreInvocation" or (event == "PreToolUse" and open_step is None):
-            open_step = {"i": len(steps), "id": hook.get("callback_id"), "k": "assistant", "t": at, "calls": [],
-                         "clock": {"backend": "antigravity", "generation": hook.get("generation"), "created": at,
-                                   "completed": None, "invocation": payload.get("invocationNum"), "parts": []}}
-            if keep_meta:
-                conv_id = payload.get("conversationId") if isinstance(payload.get("conversationId"), str) and payload.get("conversationId") else None
-                init_steps = payload.get("initialNumSteps") if type(payload.get("initialNumSteps")) is int and payload.get("initialNumSteps") >= 0 else None
-                open_step["_agy_hook"] = {"generation": hook.get("generation"), "native_session_id": conv_id,
-                                          "initial_num_steps": init_steps, "calls": []}
-            steps.append(open_step)
-        if event == "PreToolUse":
-            tool_call = payload.get("toolCall") if isinstance(payload.get("toolCall"), dict) else {}
-            name, inp = agy_call(tool_call)
-            call = compact_call(name, inp)
-            part = {"type": "tool", "ran": at, "completed": None}
-            open_step["calls"].append(call)
-            open_step["clock"]["parts"].append(part)
-            args = tool_call.get("args") if isinstance(tool_call.get("args"), dict) else {}
-            tid = tool_call.get("id")
-            call_meta = None
-            if keep_meta and "_agy_hook" in open_step:
-                c_conv = payload.get("conversationId") if isinstance(payload.get("conversationId"), str) and payload.get("conversationId") else None
-                sidx = payload.get("stepIdx") if type(payload.get("stepIdx")) is int and payload.get("stepIdx") >= 0 else None
-                call_meta = {"call": call, "step_idx": sidx,
-                             "call_id": tid if isinstance(tid, str) and tid else None,
-                             "native_session_id": c_conv}
-                open_step["_agy_hook"]["calls"].append(call_meta)
-                if open_step["_agy_hook"]["native_session_id"] is None and c_conv:
-                    open_step["_agy_hook"]["native_session_id"] = c_conv
-            if tid is not None:
-                by_call[tid] = (call, part, open_step, bool(args.get("IsDaemon")), call_meta)
-        elif event == "PostToolUse":
-            tool_call = payload.get("toolCall") if isinstance(payload.get("toolCall"), dict) else {}
-            tid = tool_call.get("id")
-            call, part, launch_step, is_daemon, call_meta = by_call.pop(tid, (None, None, None, False, None))
-            if call is None:
-                continue
-            if call_meta is not None:
-                if call_meta["step_idx"] is None and type(payload.get("stepIdx")) is int and payload.get("stepIdx") >= 0:
-                    call_meta["step_idx"] = payload["stepIdx"]
-                if call_meta["native_session_id"] is None and isinstance(payload.get("conversationId"), str) and payload.get("conversationId"):
-                    call_meta["native_session_id"] = payload["conversationId"]
-            out = payload.get("result") if isinstance(payload.get("result"), str) else ""
-            exit_code = AGY_EXIT_RX.search(out[:2000]) if call["tool"] in SHELL else None
-            exit_num = int(exit_code.group(1)) if exit_code else None
-            if exit_num is not None and exit_num != 0:
-                call["shell_exit"] = exit_num
-            finish_call(call, out, not payload.get("error"))
-            launch_clock = (launch_step.get("clock") or {}) if launch_step else {}
-            launch_end = launch_clock.get("completed")
-            if call["tool"] in SHELL and tid and launch_end is not None and at >= launch_end and not is_daemon:
-                gen = launch_clock.get("generation")
-                job = f"{gen}:{tid}"
-                call["background_job"] = job
-                if call.get("test_work") and not call.get("background_test"):
-                    call["background_test"] = True
-                if call.get("refresh_work") and not call.get("background_refresh"):
-                    call["background_refresh"] = True
-                part.update(part_facts(call))
-                state = "failed" if payload.get("error") or (exit_num is not None and exit_num != 0) else "completed"
-                steps.append({"i": len(steps), "id": hook.get("callback_id"), "k": "synthetic", "t": at,
-                              "generation": gen, "wake": {"shellID": job, "state": state, "exit": exit_num}})
-            else:
-                part["completed"] = at
-                part.update(part_facts(call))
-        elif event == "PostInvocation" and open_step is not None:
-            open_step["clock"]["completed"] = at
-            open_step = None
-    for tid, (call, _part, launch_step, is_daemon, _call_meta) in by_call.items():
-        launch_clock = (launch_step.get("clock") or {}) if launch_step else {}
-        if (call["tool"] in SHELL and tid and launch_clock.get("completed") is not None and not is_daemon
-                and (call.get("test_work") or call.get("refresh_work"))):
-            call["background_job"] = f"{launch_clock.get('generation')}:{tid}"
-            if call.get("test_work") and not call.get("background_test"):
-                call["background_test"] = True
-            if call.get("refresh_work") and not call.get("background_refresh"):
-                call["background_refresh"] = True
-    for step in steps:   # a call whose Post never came still carries its input facts (tests, waits) on its part
-        for call, part in zip(step.get("calls") or [], (step.get("clock") or {}).get("parts") or []):
-            if part.get("completed") is None:
-                part.update(part_facts(call))
+def _opencode_messages_to_steps(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    steps: list[dict[str, Any]] = []
+    for pos, msg in enumerate(messages):
+        clock = msg.get("time") if isinstance(msg.get("time"), dict) else {}
+        created = clock.get("created") or 0
+        steps.append(oc_step(pos, str(msg.get("id") or pos), str(msg.get("type") or ""), int(created), msg))
     return steps
 
 
-# ---------------------------------------------------------------------------------------------- cache
+def _claude_items_to_steps(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Project claude_records.read_conversation items into compact telemetry steps."""
+    steps: list[dict[str, Any]] = []
+    for item in items:
+        kind = item.get("kind")
+        at = stamp_ms(item.get("timestamp"))
+        item_id = str(item.get("id") or len(steps))
+        if kind == "assistant":
+            calls = []
+            for tc in item.get("tool_calls") or ():
+                if not isinstance(tc, dict):
+                    continue
+                call = compact_call(tc.get("name"), tc.get("input"))
+                if tc.get("status") in ("completed", "error"):
+                    finish_call(call, str(tc.get("result") or ""), not tc.get("is_error"))
+                else:
+                    call.update(out_len=0, ok=call["tool"] not in FILE_EDIT and call["tool"] not in SHELL)
+                calls.append(call)
+            usage = item.get("usage") if isinstance(item.get("usage"), dict) else {}
+            occ = sum(
+                v
+                for v in (
+                    usage.get("input_tokens"),
+                    usage.get("cache_read_input_tokens"),
+                    usage.get("cache_creation_input_tokens"),
+                )
+                if isinstance(v, int) and not isinstance(v, bool)
+            )
+            steps.append({"i": len(steps), "id": item_id, "k": "assistant", "t": at, "occ": occ, "calls": calls})
+        elif kind in ("user", "task-notification", "synthetic"):
+            step_kind = "synthetic" if kind in ("task-notification", "synthetic") else "user"
+            text = str(item.get("text") or "")
+            steps.append({"i": len(steps), "id": item_id, "k": step_kind, "t": at, "text": text[:2000]})
+    return steps
 
 
-def cache_path(sid: str) -> Path:
-    return CACHE_DIR / f"{re.sub(r'[^0-9A-Za-z_-]', '_', sid)}.json.gz"
+def _agy_rows_to_steps(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Project agy_records.read_conversation rows into compact telemetry steps."""
+    generic_by_call_id: dict[str, dict[str, Any]] = {}
+    for row in rows:
+        if (row.get("native_type"), row.get("native_source")) == ("GENERIC", "MODEL"):
+            bodies = row.get("_tool_bodies") or ()
+            calls = row.get("calls") or ()
+            for idx, gcall in enumerate(calls):
+                if not isinstance(gcall, dict):
+                    continue
+                cid = gcall.get("nativeCallId")
+                if not isinstance(cid, str) or not cid:
+                    continue
+                body = bodies[idx] if idx < len(bodies) and isinstance(bodies[idx], dict) else {}
+                generic_by_call_id[cid] = {"call": gcall, "body": body}
+
+    steps: list[dict[str, Any]] = []
+    checkpoints = 0
+    for row in rows:
+        ntype = row.get("native_type")
+        nsource = row.get("native_source")
+        at = row.get("created_at_ms") or 0
+        row_id = str(row.get("uuid") or row.get("step_index") or len(steps))
+        if ntype == "CHECKPOINT":
+            checkpoints += 1
+            continue
+        if row.get("kind") == "user" and not row.get("result_frame"):
+            text = str(row.get("text") or "")
+            if text and not text.startswith(AGY_RESULT_DATA):
+                steps.append({"i": len(steps), "id": row_id, "k": "user", "t": at, "text": text[:2000]})
+            continue
+        if (ntype, nsource) == ("PLANNER_RESPONSE", "MODEL"):
+            usage = row.get("usage") if isinstance(row.get("usage"), dict) else None
+            occ = None
+            if (
+                usage is not None
+                and type(usage.get("input_tokens")) is int
+                and type(usage.get("cache_read_tokens")) is int
+            ):
+                occ = usage["input_tokens"] + usage["cache_read_tokens"]
+            calls = []
+            parts = []
+            for tc in row.get("tool_calls") or ():
+                if not isinstance(tc, dict):
+                    continue
+                name, inp = agy_call(tc)
+                call = compact_call(name, inp)
+                matched = generic_by_call_id.get(str(tc.get("id") or ""))
+                if matched is not None:
+                    gcall = matched["call"]
+                    body = matched["body"]
+                    out_text = str(body.get("output") or gcall.get("outputPreview") or "")
+                    exit_code = AGY_EXIT_RX.search(out_text[:2000]) if call["tool"] in SHELL else None
+                    if exit_code:
+                        code_num = int(exit_code.group(1))
+                        if code_num != 0:
+                            call["shell_exit"] = code_num
+                    finish_call(call, out_text, not gcall.get("isError"))
+                    out_bytes = gcall.get("outputBytes")
+                    if type(out_bytes) is int and out_bytes > (call.get("out_len") or 0):
+                        call["out_len"] = out_bytes
+                else:
+                    call.update(out_len=0, ok=call["tool"] not in FILE_EDIT and call["tool"] not in SHELL)
+                calls.append(call)
+                part = {"type": "tool", "ran": at, "completed": None}
+                part.update(part_facts(call))
+                parts.append(part)
+            clock: dict[str, Any] = {
+                "backend": "antigravity",
+                "created": at or None,
+                "completed": None,
+                "checkpoints": checkpoints,
+                "parts": parts,
+            }
+            if occ is None:
+                clock["flags"] = ["agy_usage_unavailable"]
+            steps.append(
+                {
+                    "i": len(steps),
+                    "id": row_id,
+                    "k": "assistant",
+                    "t": at,
+                    "occ": occ,
+                    "calls": calls,
+                    "clock": clock,
+                }
+            )
+    return steps
 
 
-@contextmanager
-def cache_lock(exclusive=False):
-    """Shared reads/publication; a collector never waits for an in-flight cache operation."""
-    CACHE_DIR.mkdir(parents=True, exist_ok=True)
-    with (CACHE_DIR / ".cache.lock").open("a+b") as lock:
-        fcntl.flock(lock, (fcntl.LOCK_EX | fcntl.LOCK_NB) if exclusive else fcntl.LOCK_SH)
-        yield
+# ---------------------------------------------------------------------------------------------- Room inventory
+
+_ROW_CODE_ROLES = {
+    "IMPL": "IMPLEMENTER",
+    "CONDUCTOR": "CONDUCTOR",
+    "MANAGER": "MANAGER",
+    "HELPER": "HELPER",
+    "PROMPT_AUTHOR": "PROMPT AUTHOR",
+    "SPEC_AUTHOR": "SPEC AUTHOR",
+    "AUDITOR": "AUDITOR",
+    "ADJUDICATOR": "ADJUDICATOR",
+    "RECON": "RECON",
+    "OPTIMIZER": "WALL-CLOCK OPTIMIZER",
+}
 
 
-def cache_get(sid: str) -> dict | None:
-    """Read a complete current parse and refresh its hourly use clock while collectors are excluded."""
-    try:
-        with cache_lock(), cache_path(sid).open("rb") as raw:
-            # Touch the opened inode, never a replacement another process just published.
-            st = os.fstat(raw.fileno())
-            now = time.time()
-            if now - st.st_mtime >= CACHE_TOUCH_SECONDS:
-                try:
-                    os.utime(raw.fileno(), (st.st_atime, now))
-                except OSError:
-                    pass  # a read-only cache is still useful
-            with gzip.GzipFile(fileobj=raw) as f:
-                d = json.load(f)
-    except (OSError, ValueError, EOFError):
+def normalize_role(value: str | None) -> str | None:
+    if not isinstance(value, str) or not value.strip():
         return None
-    return d if isinstance(d, dict) and d.get("v") == EXTRACT_VERSION else None
-
-
-def cache_put(sid: str, state: dict) -> None:
-    """Publish one gzip atomically under the shared cache lock; every failed write cleans its temp."""
-    tmp = None
-    try:
-        with cache_lock():
-            fd, tmp = tempfile.mkstemp(dir=CACHE_DIR, prefix=".tmp_", suffix=".gz")
-            payload = {k: v for k, v in state.items() if k != "v"}
-            with os.fdopen(fd, "wb") as raw, gzip.GzipFile(fileobj=raw, mode="wb", compresslevel=1) as f:
-                # Version first makes future sweeps a tiny header read, even for a large parse.
-                f.write(json.dumps({"v": EXTRACT_VERSION, **payload}, separators=(",", ":")).encode())
-            os.replace(tmp, cache_path(sid))
-    except OSError:
-        pass  # a cache that cannot be written only costs speed
-    finally:
-        if tmp is not None:
-            try:
-                Path(tmp).unlink(missing_ok=True)
-            except OSError:
-                pass
-
-
-def cache_version(path: Path) -> int | None:
-    """Read new headers cheaply; stream legacy version-last JSON without retaining its body."""
-    try:
-        with gzip.open(path, "rb") as f:
-            tail = f.read(128)
-            head = re.match(rb'\{"v":\s*(\d+)[,}]', tail)
-            if head:
-                return int(head[1])
-            while chunk := f.read(1024 * 1024):
-                tail = (tail + chunk)[-128:]
-            legacy = re.search(rb'[,\{]\s*"v":\s*(\d+)\s*}\s*$', tail)
-            return int(legacy[1]) if legacy else None
-    except (OSError, ValueError, EOFError):
+    cleaned = value.strip()
+    if cleaned.lower() in ("not recorded", "not known", "unknown"):
         return None
+    return cleaned.upper().replace("_", " ").replace("-", " ")
 
 
-def cache_sources(oc_db: Path, host_db: Path) -> dict:
-    """Complete local source metadata only; a failed inventory is unknown, never an empty one."""
-    sources = {"opencode": None, "claude": None}
-    try:
-        with closing(sqlite3.connect(oc_db.resolve().as_uri() + "?mode=ro", uri=True)) as con:
-            columns = {r[1] for r in con.execute("pragma table_info(session_v2)")}
-            where = " where coalesce(time_archived,0)=0" if "time_archived" in columns else ""
-            sources["opencode"] = {r[0] for r in con.execute("select id from session_v2" + where)}
-    except (OSError, sqlite3.Error):
-        pass
-    try:
-        records = read_host(host_db)
-        sources["claude"] = {"cc-" + sid.removeprefix("cc-"): r for sid, r in records.items()}
-    except (OSError, sqlite3.Error, ValueError, TypeError, AttributeError):
-        pass
-    return sources
+def _row_code_to_role(row_code: str | None) -> str | None:
+    if not isinstance(row_code, str) or not row_code.strip():
+        return None
+    head = row_code.strip().split(".", 1)[0].upper()
+    return _ROW_CODE_ROLES.get(head)
 
 
-def cache_source_removed(sid: str, sources: dict) -> bool:
-    if sid.startswith("ses_") and sources["opencode"] is not None:
-        return sid not in sources["opencode"]
-    if sid.startswith("cc-") and sources["claude"] is not None:
-        record = sources["claude"].get(sid)
-        if record is not None:
-            return bool(record.get("archived"))
-        # A native transcript can remain authoritative without a host record.
-        return transcript_path(sid) is None
+def session_is_live(s: dict[str, Any]) -> bool:
+    """Strictly derive live state from Room.session fields (process, close_requested_at, shows, turn)."""
+    if s.get("close_requested_at") is not None:
+        return False
+    proc = s.get("process")
+    if proc == "gone":
+        return False
+    if proc == "alive":
+        return True
+    if s.get("turn") == "running" or s.get("shows") == "running":
+        return True
     return False
 
 
+def _open_room():
+    from engine.room import Room
+
+    return Room.open()
+
+
+def _close_room(room: Any) -> None:
+    if room is None:
+        return
+    if hasattr(room, "close"):
+        room.close()
+    elif hasattr(room, "store") and hasattr(room.store, "close"):
+        room.store.close()
+
+
+def _room_error(resp: Any, op: str) -> RuntimeError:
+    if isinstance(resp, dict):
+        err = resp.get("error")
+        if isinstance(err, dict):
+            return RuntimeError(f"{op}: {err.get('code')}: {err.get('message')}")
+        return RuntimeError(f"{op}: {err or resp}")
+    return RuntimeError(f"{op}: unexpected reply {resp!r}")
+
+
+def _unwrap_room_items(resp: Any, op: str) -> list[dict[str, Any]]:
+    if not isinstance(resp, dict):
+        raise RuntimeError(f"{op}: unexpected reply {resp!r}")
+    if not resp.get("ok"):
+        raise _room_error(resp, op)
+    items = resp["items"]
+    if not isinstance(items, list):
+        raise RuntimeError(f"{op}: malformed items {type(items).__name__}")
+    return list(items)
+
+
+def _unwrap_room_page(resp: Any, op: str) -> tuple[list[dict[str, Any]], bool, str | None]:
+    if not isinstance(resp, dict):
+        raise RuntimeError(f"{op}: unexpected reply {resp!r}")
+    if not resp.get("ok"):
+        raise _room_error(resp, op)
+    items = resp["items"]
+    if not isinstance(items, list):
+        raise RuntimeError(f"{op}: malformed items {type(items).__name__}")
+    has_more = resp["has_more"]
+    next_cursor = resp["next_cursor"]
+    return list(items), bool(has_more), next_cursor
+
+
 # @beacon[
-#   id=oc-telemetry@cache_sweep,
-#   slice_labels=opc-basic,opc-pane,opc-stores,
+#   id=oc-telemetry@Inventory,
+#   slice_labels=opc-basic,opc-room-api,opc-usage-store,
 #   kind=ast,
-#   comment=Silent six-hour cross-process cache GC: removes superseded parses and removed or archived sources plus seven-day idle entries and abandoned temps; recent hits/publications and concurrent reads/writes are spared. Only regenerable telemetry is unlinked.,
+#   comment=Stateless Room-only session inventory for oc_telemetry and usage_db_phases: reads sessions, programs, program_kind, and messages solely via Room with zero legacy DBs, metadata sidecars, or prefix guessing.,
 # ]
-def cache_sweep(force=False, now=None) -> dict:
-    """One startup/idle sweep shared by CLI and pane; no host writes, per-file logs or user settings."""
-    now = time.time() if now is None else now
-    result = {"removed": 0, "bytes": 0}
-    if not CACHE_DIR.is_dir():
-        return result
-    try:
-        with os.fdopen(os.open(CACHE_DIR / ".sweep.lock", os.O_RDWR | os.O_CREAT, 0o600), "r+b") as lease:
-            fcntl.flock(lease, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            lease.seek(0)
-            stamp = lease.read().decode("ascii", errors="replace").split()
-            try:
-                recent = len(stamp) == 2 and stamp[0] == str(EXTRACT_VERSION) \
-                    and 0 <= now - float(stamp[1]) < CACHE_SWEEP_SECONDS
-            except ValueError:
-                recent = False
-            if not force and recent:
-                return result
-            lease.seek(0)
-            lease.write(f"{EXTRACT_VERSION} {now}".encode())
-            lease.truncate()
-            lease.flush()
-            sources = cache_sources(OC_DB, HOST_DB)
-            from itertools import chain
-            for path in chain(CACHE_DIR.glob("*.json.gz"), CACHE_DIR.glob(".tmp_*.gz")):
-                try:
-                    st = path.stat()
-                    idle = now - st.st_mtime
-                    if idle < CACHE_TOUCH_SECONDS:
-                        continue
-                    temporary = path.name.startswith(".tmp_")
-                    sid = path.name.removesuffix(".json.gz").removesuffix("-claude-phases")
-                    remove = idle >= CACHE_IDLE_SECONDS or (not temporary and cache_source_removed(sid, sources))
-                    if not remove and not temporary:
-                        version = cache_version(path)
-                        remove = version is not None and version < EXTRACT_VERSION
-                    if remove:
-                        with cache_lock(exclusive=True):
-                            fresh = path.stat()
-                            if (fresh.st_ino, fresh.st_size, fresh.st_mtime_ns) != \
-                                    (st.st_ino, st.st_size, st.st_mtime_ns):
-                                continue
-                            path.unlink()
-                            result["removed"] += 1
-                            result["bytes"] += st.st_size
-                except (OSError, ValueError):
-                    continue  # replaced, touched, busy or already gone; a later sweep takes it
-    except (OSError, ValueError):
-        pass  # cache housekeeping cannot fail a telemetry read
-    return result
-
-
-# ---------------------------------------------------------------------------------------------- sessions and roles
-
-# Typed role/fork readers from Meta and oc_stamp (never title or prompt prose).
-from engine.meta import vocab as _meta_vocab  # noqa: E402
-from engine.meta.rules import (fork_boundary_epoch, fork_origin, label_role as role_of_label)  # noqa: E402
-import oc_stamp  # noqa: E402
-
-
-def _row_to_role(row: str | None) -> str | None:
-    """Canonical telemetry role name from a typed launch-stamp codebook row, or None (oc_stamp's registry projection)."""
-    return oc_stamp.telemetry_role(row)
-
-
-def _stamp_leg(source) -> int | None:
-    stamp = oc_stamp.read_launch_stamp(source) or {}
-    leg = stamp.get("leg")
-    return leg if isinstance(leg, int) and not isinstance(leg, bool) and leg >= 1 else None
-
-
-def open_ro(path: Path) -> sqlite3.Connection | None:
-    if not path.exists():
-        return None
-    return sqlite3.connect(f"file:{path}?mode=ro", uri=True)
-
-
 class Inventory:
-    """Every session of all three backends, from metadata only (no history read): OpenCode's and Claude's from the local
-    records (OpenCode's database, the host's Claude records), Neon (Antigravity) ones from Program Core."""
+    """First-class Room-backed session inventory across Claude, OpenCode, and Antigravity."""
 
-    def __init__(self, oc_db: Path = OC_DB, host_db: Path = HOST_DB):
-        self.con = open_ro(oc_db)
-        self.host_db = host_db
-        self.meta = None              # the Meta program(), by_socket() and the Neon cards ask (None: the live one)
-        self.unread: set[str] = set()   # programs or sockets Meta could not answer whole: their sessions a lower bound
-        self.host = {}
-        if host_db.exists():
-            try:
-                self.host = {r["execution_id"]: r for r in read_host(host_db).values() if r.get("execution_id")}
-            except (OSError, sqlite3.Error, ValueError):
-                self.host = {}
-        self._agy_reader = None       # Program Core's own Antigravity reader (Meta.feeds['antigravity']), on first use
-        self._agy_usage_state: str | None = None
+    def __init__(self, room=None, *, request=None):
+        self._owns_room = room is None
+        self.room = _open_room() if room is None else room
+        self.request = request
+        self.unread: set[str] = set()
 
-    def agy_events_usage_state(self) -> str:
-        """Probe host health ONCE per Inventory: 'usage' | 'no_usage' | 'offline' (A5, zero per-session IPC)."""
-        if self._agy_usage_state is None:
-            self._agy_usage_state = _probe_agy_usage_state()
-        return self._agy_usage_state
+    def close(self) -> None:
+        if self._owns_room and self.room is not None:
+            _close_room(self.room)
+            self.room = None
 
-    def _oc_columns(self) -> set[str]:
-        if self.con is None:
-            return set()
-        if not hasattr(self, "_oc_cols"):
-            try:
-                self._oc_cols = {r[1] for r in self.con.execute("pragma table_info(session_v2)")}
-            except sqlite3.Error:
-                self._oc_cols = set()
-        return self._oc_cols
+    def __enter__(self) -> "Inventory":
+        return self
 
-    def _oc(self, where: str, args: list) -> list[dict]:
-        if self.con is None:
-            return []
-        has_fork_col = "fork_session_id" in self._oc_columns()
-        cols = "id, title, agent, metadata, parent_id, time_created, time_updated, directory" + (
-            ", fork_session_id" if has_fork_col else "")
-        out = []
-        for row_vals in self.con.execute(f"select {cols} from session_v2 " + where, args):
-            sid, title, agent, md, parent, created, updated, cwd = row_vals[:8]
-            fork_sid = row_vals[8] if has_fork_col else None
-            try:
-                meta = json.loads(md) if md else {}
-            except ValueError:
-                meta = {}
-            meta = meta if isinstance(meta, dict) else {}
-            out.append({"sid": sid, "backend": "opencode", "title": title or "", "agent": agent or meta.get("agent") or "",
-                        "model": meta.get("model") or "", "program": meta.get("program"), "socket": meta.get("socket"),
-                        "kind": meta.get("kind"), "seat_role": meta.get("seat_role"),
-                        "line": _meta_vocab.line_of(meta), "leg": _stamp_leg(meta),
-                        "parent": parent or meta.get("parent_seat"),
-                        "created": created or 0, "updated": updated or 0, "cwd": cwd or "",
-                        "forked_from": fork_origin({"metadata": meta, "fork_session_id": fork_sid}),
-                        "row": meta.get("row") if meta.get("stamp_v") else None})
+    def __exit__(self, _exc_type, _exc, _tb) -> None:
+        self.close()
+
+    def _session_row(self, data: dict[str, Any], *, program_kind: str | None = None) -> dict[str, Any]:
+        sid = data["id"]
+        engine = data.get("engine")
+        started_at = data.get("started_at")
+        stopped_at = data.get("stopped_at")
+        created_ms = int(float(started_at) * 1000) if isinstance(started_at, (int, float)) else 0
+        updated_ms = int(float(stopped_at) * 1000) if isinstance(stopped_at, (int, float)) else created_ms
+        role = data.get("role")
+        prog = data.get("program")
+        resolved_kind = program_kind if program_kind is not None else data.get("program_kind")
+        if resolved_kind is None and prog:
+            resolved_kind = self.program_kind(prog)
+        return {
+            "sid": sid,
+            "id": sid,
+            "engine": engine,
+            "backend": engine,
+            "title": data.get("label") or sid,
+            "agent": data.get("agent") or "",
+            "model": data.get("model") or data.get("requested_model") or "",
+            "requested_model": data.get("requested_model") or "",
+            "program": prog,
+            "program_kind": resolved_kind or "not recorded",
+            "socket": data.get("socket"),
+            "role": role,
+            "seat_role": role,
+            "row": data.get("row"),
+            "parent": data.get("parent"),
+            "created": created_ms,
+            "updated": updated_ms,
+            "cwd": "",
+            "transcript_path": data.get("transcript_path"),
+            "engine_session_id": data.get("engine_session_id"),
+            "run_dir": data.get("run_dir"),
+            "close_requested_at": data.get("close_requested_at"),
+            "process": data.get("process"),
+            "shows": data.get("shows"),
+            "turn": data.get("turn"),
+            "live": session_is_live(data),
+        }
+
+    def program_kind(self, prog: str) -> str:
+        """Read programs.kind strictly via Room.program_kind; returns 'not recorded' when absent."""
+        if not prog or not hasattr(self.room, "program_kind"):
+            return "not recorded"
+        handle = f"[ap:{prog}]" if re.fullmatch(r"[0-9A-Z]{6}", prog.strip()) else norm_handle(prog)
+        resp = self.room.program_kind(handle)
+        if not isinstance(resp, dict):
+            raise RuntimeError(f"Room.program_kind({handle}): unexpected reply {resp!r}")
+        if resp.get("ok"):
+            data = resp["data"]
+            if not isinstance(data, dict):
+                raise RuntimeError(f"Room.program_kind({handle}): malformed data {type(data).__name__}")
+            return data.get("kind") or "not recorded"
+        err = resp.get("error") or {}
+        if isinstance(err, dict) and err.get("code") in ("not_recorded", "no_program", "not_found"):
+            return "not recorded"
+        raise _room_error(resp, f"Room.program_kind({handle})")
+
+    def programs(self) -> list[dict[str, Any]]:
+        """Page all programs through Room.programs."""
+        out: list[dict[str, Any]] = []
+        cursor: str | None = None
+        while True:
+            items, has_more, next_cursor = _unwrap_room_page(
+                self.room.programs(include_sealed=True, limit=200, cursor=cursor),
+                "Room.programs",
+            )
+            out.extend(items)
+            if not has_more:
+                break
+            if not next_cursor:
+                raise RuntimeError("Room.programs: has_more=True without next_cursor")
+            cursor = next_cursor
         return out
 
-    def _cc(self, r: dict) -> dict:
-        labels = r.get("labels") if isinstance(r.get("labels"), dict) else {}
-        return {"sid": r["execution_id"], "backend": "claude", "title": labels.get("title") or "",
-                "agent": r.get("agent") or "", "model": r.get("requested_model") or "", "program": r.get("program"),
-                "socket": r.get("socket"), "kind": labels.get("kind") or r.get("role"),
-                "seat_role": labels.get("seat_role"), "line": _meta_vocab.line_of(r), "leg": _stamp_leg(r),
-                "host_role": r.get("role"), "parent": r.get("parent") or labels.get("parent_seat"),
-                "forked_from": fork_origin(r),
-                "created": int((r.get("first_launched_at") or 0) * 1000),
-                "updated": int((r.get("last_activity_at") or 0) * 1000), "cwd": r.get("cwd") or "",
-                "record": r, "host_db": str(self.host_db), "row": labels.get("row") if labels.get("stamp_v") else None}
+    def all_sessions(self, *, since: float = 0.0, until: float | None = None) -> list[dict[str, Any]]:
+        """Page sessions strictly via Room.sessions_born using Room._answer's has_more/next_cursor."""
+        end_ts = float(time.time() + 86400.0) if until is None else float(until)
+        out: list[dict[str, Any]] = []
+        cursor: str | None = None
+        while True:
+            items, has_more, next_cursor = _unwrap_room_page(
+                self.room.sessions_born(float(since), end_ts, limit=200, cursor=cursor),
+                "Room.sessions_born",
+            )
+            out.extend(items)
+            if not has_more:
+                break
+            if not next_cursor:
+                raise RuntimeError("Room.sessions_born: has_more=True without next_cursor")
+            cursor = next_cursor
+        return out
 
-    def _agy(self, card: dict) -> dict:
-        """A Neon (Antigravity) session as an Inventory row, from its stored card (Program Core's reader, _agy_card):
-        its launch labels carry the title, kind and stamp row; a card names no working directory."""
-        labels = card.get("labels") if isinstance(card.get("labels"), dict) else {}
-        return {"sid": card.get("execution_id") or card.get("id"), "backend": "antigravity",
-                "title": labels.get("title") or "", "agent": card.get("agent") or "", "model": card.get("model") or "",
-                "program": card.get("program"), "socket": card.get("socket"),
-                "kind": labels.get("kind") or card.get("role"),
-                "seat_role": labels.get("seat_role"), "line": _meta_vocab.line_of(card), "leg": _stamp_leg(card),
-                "host_role": card.get("role"), "parent": card.get("parent") or labels.get("parent_seat"),
-                "forked_from": fork_origin(card),
-                "created": int((card.get("created") or 0) * 1000),
-                "updated": int((card.get("recency") or 0) * 1000), "cwd": "",
-                "record": card, "host_db": str(self.host_db), "row": labels.get("row") if labels.get("stamp_v") else None}
-
-    def _agy_bare(self, sid: str) -> dict:
-        """A Neon session known by its exact id alone (its card unread now): where its hooks are, every label unknown."""
-        return {"sid": sid, "backend": "antigravity", "title": "", "agent": "", "model": "", "program": None,
-                "socket": None, "kind": None, "seat_role": None, "line": None, "leg": None, "host_role": None,
-                "parent": None, "forked_from": None, "created": 0, "updated": 0, "cwd": "", "record": {},
-                "host_db": str(self.host_db), "row": None}
-
-    # @beacon[
-    #   id=oc-telemetry@Inventory._agy_card,
-    #   slice_labels=opc-basic,opc-engine,opc-room-api,
-    #   kind=ast,
-    #   comment=Read exact-ID Neon launch metadata through the existing Meta Antigravity feed, never as an independent membership or lifecycle authority. Room owns selection and canonical links; unread native metadata remains explicit and exact readable copies remain available.,
-    # ]
-    def _agy_card(self, sid: str) -> dict | None:
-        """Read launch metadata only; canonical presence, links and state come from Room."""
-        if self._agy_reader is None:
-            import oc_meta
-            self._agy_reader = (self.meta or oc_meta.open_meta()).feeds["antigravity"]
-        return self._agy_reader.session(sid)
-
-    def _agy_rows(self, ids) -> tuple[list[dict], bool]:
-        """(rows, whole) for these listed agy- ids, each from its stored card. The first card that cannot be read stops
-        the batch (the reader is down for all of them): not whole, a lower bound. One the host no longer holds is
-        absent, as its hooks are."""
-        rows = []
-        for sid in ids:
-            try:
-                card = self._agy_card(sid)
-            except Exception:  # noqa: BLE001 — Program Core's reader cannot answer now: unread, never none
-                return rows, False
-            if card is not None:
-                rows.append(self._agy(card))
-        return rows, True
-
-    # @beacon[
-    #   id=oc-telemetry@Inventory.program,
-    #   slice_labels=opc-basic,opc-engine,opc-room-api,
-    #   kind=ast,
-    #   comment=Use fully paged Room program membership through oc_meta.members, then join exact-ID native metadata with canonical parent, program, socket and state. Preserve native model, agent, stamp and accounting fields, and qualify incomplete acquisitions as lower bounds.,
-    # ]
-    def program(self, prog: str) -> list[dict]:
-        """Canonical program members with lossless native launch metadata and explicit lower-bound coverage."""
-        import oc_meta
-        found, unread = oc_meta.members([prog], meta=self.meta)
-        rows, whole = self._by_ids(found)
-        if unread or not whole:
-            self.unread.add(prog)
-        return self._room_links(rows)
-
-    def _by_ids(self, found) -> tuple[list[dict], bool]:
-        """(the sessions Program Core named, each read here by id, oldest first: OpenCode's from its database, a hundred
-        ids a read; Claude's from the host's records; Neon's from its stored card, _agy_rows; whole: every card read)."""
-        ids = sorted(s for s in found if not str(s).startswith(("cc-", AGY_PREFIX)))
-        out = []
-        for start in range(0, len(ids), 100):
-            part = ids[start:start + 100]
-            out += self._oc(f"where id in ({','.join('?' * len(part))})", part)
-        out += [self._cc(self.host[sid]) for sid in sorted(found) if sid in self.host]
-        agy, whole = self._agy_rows(sorted(s for s in found if str(s).startswith(AGY_PREFIX)))
-        rows = sorted(out + agy, key=lambda s: (s["created"], s["sid"]))
-        return rows, whole
-
-    def _room_links(self, rows):
-        """Join canonical session links and state without discarding readable metadata on unknown coverage."""
-        import oc_meta
-        try:
-            with oc_meta.open_room(meta=self.meta) as room:
-                for row in rows:
-                    answer = room.session(row["sid"])
-                    data = answer.get("data") or {}
-                    row["state"] = data.get("state") or "unknown"
-                    row["phase"] = data.get("phase") or "unknown"
-                    for key in ("parent", "program", "socket"):
-                        if key in data:
-                            row[key] = data[key]
-        except Exception:  # noqa: BLE001 — retain native copy metadata, not a fabricated lifecycle
-            for row in rows:
-                row["state"], row["phase"] = "unknown", "unknown"
-        return rows
-
-    def resolve(self, handle: str) -> dict:
-        h = handle.strip().strip("`'\"")
-        if h.startswith(AGY_PREFIX):   # an exact id as given; a prefix by the host's own resolver (exact or unique)
-            import oc_agy
-            try:
-                sid = oc_agy.exact_id(h)
-                if sid is None:
-                    import oc_backend
-                    sid = oc_agy.resolve_id(h, oc_backend.connect(require_seats=False, wait=False))
-            except Exception as error:  # noqa: BLE001 — refused (too short, none, ambiguous) or the host unreachable
-                raise SystemExit(f"❌ {handle!r}: {str(error).removeprefix('❌').strip()}") from None
-            s = self.get(sid)
-            if s is None:
-                raise SystemExit(f"❌ {handle!r}: the host holds no Antigravity session {sid}")
-            return s
-        if h.startswith("cc-") or re.fullmatch(r"[0-9a-f]{8}-[0-9a-f-]{27}", h):
-            body = (h[3:] if h.startswith("cc-") else h).lower().replace("-", "")
-            if len(body) < 8:
-                raise SystemExit(f"❌ {handle!r}: a Claude id needs cc- plus at least 8 hex characters")
-            hits = [r for sid, r in self.host.items() if sid[3:].replace("-", "").startswith(body)]
-            if len(hits) != 1:
-                raise SystemExit(f"❌ {handle!r}: {'no' if not hits else len(hits)} Claude session(s) on the host "
-                                 "match (copy the id from the tool output)")
-            return self._cc(hits[0])
-        hits = self._oc("where id like ?", [h + "%"])
-        if len(hits) != 1:
-            raise SystemExit(f"❌ {handle!r}: {'no' if not hits else len(hits)} OpenCode session(s) match")
-        return hits[0]
+    def messages_for(self, sid: str) -> list[dict[str, Any]]:
+        """Read delivered Room messages for one session via Room.messages(passed_to=sid)."""
+        if not hasattr(self.room, "messages"):
+            return []
+        out: list[dict[str, Any]] = []
+        cursor: str | None = None
+        while True:
+            items, has_more, next_cursor = _unwrap_room_page(
+                self.room.messages(passed_to=sid, limit=200, cursor=cursor),
+                f"Room.messages(passed_to={sid})",
+            )
+            out.extend(items)
+            if not has_more:
+                break
+            if not next_cursor:
+                raise RuntimeError(f"Room.messages(passed_to={sid}): has_more=True without next_cursor")
+            cursor = next_cursor
+        return out
 
     # @beacon[
     #   id=oc-telemetry@Inventory.get,
-    #   slice_labels=opc-room-api,opc-engine,
+    #   slice_labels=opc-room-api,opc-basic,
     #   kind=ast,
-    #   comment=Acquire canonical exact-session presence and links through Room before joining native telemetry metadata. Unknown lifecycle does not forbid a readable copy; missing Neon metadata retains the exact bare id and explicit unknown fields.,
+    #   comment=Read one session strictly via Room.session(sid, live=live) with zero prefix guessing or fallback stores; not_found returns None and Room errors raise loudly.,
     # ]
-    def get(self, sid: str) -> dict | None:
-        """Canonical exact-session evidence joined to native metadata, never a prefix or lossy copy conversion."""
-        import oc_meta
-        try:
-            with oc_meta.open_room(meta=self.meta) as room:
-                answer = room.session(sid)
-        except Exception:  # noqa: BLE001 — native metadata can remain readable without canonical coverage
-            answer = {"data": None, "error": {"code": "unknown_coverage"}}
-        if sid.startswith("cc-"):
-            row = self._cc(self.host[sid]) if sid in self.host else None
-        elif sid.startswith(AGY_PREFIX):
-            try:
-                card = self._agy_card(sid)
-            except Exception:  # noqa: BLE001 — Program Core's reader cannot answer now: the id alone, never a guess
-                row = self._agy_bare(sid)
-            else:
-                row = self._agy(card) if card is not None else None
-        else:
-            hits = self._oc("where id = ?", [sid])
-            row = hits[0] if hits else None
-        if row is None:
+    def get(self, sid: str, *, live: bool = True) -> dict[str, Any] | None:
+        resp = self.room.session(sid, live=live)
+        if not isinstance(resp, dict):
+            raise RuntimeError(f"Room.session({sid}): unexpected reply {resp!r}")
+        if resp.get("ok"):
+            return self._session_row(resp["data"])
+        err = resp.get("error") or {}
+        if isinstance(err, dict) and err.get("code") == "not_found":
             return None
-        data = answer.get("data") or {}
-        row.update(state=data.get("state") or "unknown", phase=data.get("phase") or "unknown")
-        for key in ("parent", "program", "socket"):
-            if key in data:
-                row[key] = data[key]
-        return row
+        raise _room_error(resp, f"Room.session({sid})")
+
+    def resolve(self, handle: str) -> dict[str, Any]:
+        h = handle.strip().strip("`'\"")
+        found = self.get(h, live=True)
+        if found is not None:
+            return found
+        if hasattr(self.room, "session_by_prefix"):
+            resp = self.room.session_by_prefix(h)
+            if not isinstance(resp, dict):
+                raise RuntimeError(f"Room.session_by_prefix({h}): unexpected reply {resp!r}")
+            if resp.get("ok"):
+                sid = resp["data"]["id"]
+                full = self.get(sid, live=True)
+                return full if full is not None else self._session_row(resp["data"])
+            err = resp.get("error") or {}
+            if isinstance(err, dict) and err.get("code") in ("not_found", "ambiguous_prefix"):
+                raise SystemExit(f"❌ {handle!r}: {err.get('message') or err.get('code')}")
+            raise _room_error(resp, f"Room.session_by_prefix({h})")
+        raise SystemExit(f"❌ {handle!r}: no session found in Room")
+
+    # @beacon[
+    #   id=oc-telemetry@Inventory.program,
+    #   slice_labels=opc-basic,opc-room-api,
+    #   kind=ast,
+    #   comment=List all sessions of a program strictly through Room (open_sessions plus sessions_born) enriched with Room.program_kind; zero legacy DB or sidecar reads.,
+    # ]
+    def program(self, prog: str) -> list[dict[str, Any]]:
+        handle = f"[ap:{prog}]" if re.fullmatch(r"[0-9A-Z]{6}", prog.strip()) else norm_handle(prog)
+        pkind = self.program_kind(handle)
+        by_id: dict[str, dict[str, Any]] = {}
+        if hasattr(self.room, "open_sessions"):
+            for item in _unwrap_room_items(
+                self.room.open_sessions(program=handle, live=True),
+                f"Room.open_sessions(program={handle})",
+            ):
+                by_id[item["id"]] = self._session_row(item, program_kind=pkind)
+        if hasattr(self.room, "sessions_born"):
+            for item in self.all_sessions():
+                if norm_handle(item.get("program")) == handle and item["id"] not in by_id:
+                    by_id[item["id"]] = self._session_row(item, program_kind=pkind)
+        return sorted(by_id.values(), key=lambda s: (s["created"], s["sid"]))
 
     # @beacon[
     #   id=oc-telemetry@Inventory.by_socket,
-    #   slice_labels=opc-basic,opc-engine,opc-room-api,
+    #   slice_labels=opc-basic,opc-room-api,
     #   kind=ast,
-    #   comment=Use fully paged Room socket membership through oc_meta.on_sockets before exact-ID native metadata joins. Canonical parent and ownership links win, while unread collection or missing metadata remains a qualified lower bound.,
+    #   comment=List sessions on one or more socket handles strictly through Room (open_sessions plus sessions_born) with zero sidecar or fallback scans.,
     # ]
-    def by_socket(self, sockets: set[str]) -> list[dict]:
-        """All canonical socket members with native launch metadata and canonical links."""
-        import oc_meta
-        found, unread = oc_meta.on_sockets(sorted(sockets), meta=self.meta)
-        self.unread.update(h for part in unread for h in part)
-        rows, whole = self._by_ids(found)
-        if not whole:
-            self.unread.update(s for s in sockets if s)
-        return self._room_links(rows)
+    def by_socket(self, sockets: set[str]) -> list[dict[str, Any]]:
+        wanted = {norm_handle(sock) for sock in sockets if sock}
+        if not wanted:
+            return []
+        by_id: dict[str, dict[str, Any]] = {}
+        if hasattr(self.room, "open_sessions"):
+            for sock in sorted(wanted):
+                if not sock.startswith("[ap:"):
+                    continue
+                for item in _unwrap_room_items(
+                    self.room.open_sessions(socket=sock, live=True),
+                    f"Room.open_sessions(socket={sock})",
+                ):
+                    by_id[item["id"]] = self._session_row(item)
+        if hasattr(self.room, "sessions_born"):
+            for item in self.all_sessions():
+                if norm_handle(item.get("socket")) in wanted and item["id"] not in by_id:
+                    by_id[item["id"]] = self._session_row(item)
+        return sorted(by_id.values(), key=lambda s: (s["created"], s["sid"]))
 
 
-def load_steps(inv: Inventory, s: dict, use_cache: bool = True) -> tuple[list[dict], str]:
-    """A session's compact steps, from the cache plus whatever is new; (steps, how) where how says what was read."""
-    if s["backend"] == "antigravity":   # the host's hook records + shared transcript rows (agy_steps)
-        steps, reason = agy_steps(s, use_cache)
-        if reason:
-            raise RuntimeError(f"{s['sid']}: {reason}")
-        return steps, "read"
-    cached = cache_get(s["sid"]) if use_cache else None
-    if s["backend"] == "opencode":
-        if inv.con is None:
-            raise RuntimeError(f"OpenCode's database is not at {OC_DB}")
-        state, how = load_opencode(inv.con, s["sid"], cached)
-    else:
-        path = transcript_path(s["sid"], s.get("record"))
-        if path is None:
-            raise RuntimeError(f"{s['sid']}: native transcript not found")
-        state, how = load_claude(path, cached)
-    if use_cache and how != "cached":
-        cache_put(s["sid"], state)
-    return state["steps"], how
+# @beacon[
+#   id=oc-telemetry@load_steps,
+#   slice_labels=opc-basic,opc-usage-store,
+#   kind=ast,
+#   comment=Stateless conversation loader dispatching strictly on Room engine to claude_records, agy_records, or opencode_records (zero local cache, zero legacy DBs, zero prefix guessing).,
+# ]
+def load_steps(inv: Inventory, s: dict, use_cache: bool = False) -> tuple[list[dict], str]:
+    """Read compact steps strictly from the session's engine decoder; never caches and never guesses engine."""
+    del use_cache
+    engine = s.get("engine") or s.get("backend")
+    if engine == "opencode":
+        conv = opencode_records.read_conversation(s["sid"], request=getattr(inv, "request", None))
+        return _opencode_messages_to_steps(conv["messages"]), "read"
+    if engine == "claude":
+        tp = s.get("transcript_path")
+        if not tp:
+            raise claude_records.CopyUnavailableError(f"copy unavailable: {s['sid']} has no transcript_path")
+        conv = claude_records.read_conversation(tp)
+        return _claude_items_to_steps(conv["items"]), "read"
+    if engine == "antigravity":
+        tp = s.get("transcript_path")
+        if not tp:
+            raise agy_records.CopyUnavailableError(f"copy unavailable: {s['sid']} has no transcript_path")
+        conv = agy_records.read_conversation(
+            tp,
+            engine_session_id=s.get("engine_session_id") or s["sid"],
+            host_session_id=s["sid"],
+            retained=s.get("run_dir"),
+            include_tool_bodies=True,
+        )
+        return _agy_rows_to_steps(conv["rows"]), "read"
+    raise ValueError(f"{s.get('sid')}: unknown session engine {engine!r}")
 
 
 # ---------------------------------------------------------------------------------------------- the rules
@@ -2206,7 +1508,7 @@ def shell_kind(cmd: str, workdir: str, shown_paths: tuple[str, ...] = (), checko
 
 def base_category(c: dict, checkouts=None, cwd: str = "") -> tuple[str, str]:
     """One call before Workflowy target attribution: src-read · src-read? · src-read-unknown · src-edit · src-edit? · doc-read · wf-read ·
-    wf-mut (resolved by target in classify) · test · probe · scratch · delegate · ctx · other."""
+    wf-mut (resolved by exact handle match in call_category) · test · probe · scratch · delegate · ctx · other."""
     tool = c["tool"]
     if tool == "context_status":
         return "ctx", ""
@@ -2258,23 +1560,8 @@ def base_category(c: dict, checkouts=None, cwd: str = "") -> tuple[str, str]:
     return "other", tool
 
 
-HELPER_RX = re.compile(r"HELPER|Helper|^You are a quick helper")
-OWN_TITLE_RX = re.compile(r"\] (?:⚖️|⚡ QUICK ·)|PARTIAL · RESULT|· DISPATCHED|For the human")
-REGISTER_TITLE_RX = re.compile(r"\] [^\n]{0,40}(?:SymbolRegister|Ledger-bound)")
-
-
-# @beacon[
-#   id=oc-telemetry@classify,
-#   slice_labels=opc-basic,opc-usage-store,
-#   kind=ast,
-#   comment=Classifies file tools and parsed shell commands against the session's checkouts; docs and scratch stay separate. Own-subtree mutations are reports and helper sockets are delegation.,
-# ]
-def classify(c: dict, ctx: dict, checkouts=None, cwd: str = "") -> tuple[str, str]:
-    """One call's category in its context: a Workflowy mutation is report writing when its target is the worker's own
-    (the socket, the leg's job root, what they created, a node titled as a socket / leg / human account / register),
-    delegation when it is a helper's socket, and real work otherwise; a read of a helper's socket is its result.
-    Source reads exclude listings/empty results; parsed shell/Python output and observed code paths stay heuristic
-    or uncertain, never confused with test-runner diagnostics."""
+def call_category(c: dict, ctx: dict, checkouts=None, cwd: str = "") -> tuple[str, str]:
+    """Deterministic tool categorization using exact socket/own handles only (zero title or prose heuristics)."""
     cat, note = base_category(c, checkouts, cwd)
     h = c.get("h", {})
     if c["tool"].startswith("wf.") and c.get("verb") in ("read", "point.read", "search") \
@@ -2284,40 +1571,20 @@ def classify(c: dict, ctx: dict, checkouts=None, cwd: str = "") -> tuple[str, st
         return cat, note
     verb = c["verb"]
     handle = h.get("node_handle") or h.get("parent_handle") or h.get("handle") or ""
-    title = ctx["titles"].get(handle) or c.get("dname", "")
-    where = f"{c['tool'][3:]}.{verb} {handle}"
-    if verb == "point.capture" and HELPER_RX.search(c.get("cname", "") + "\n" + c.get("chead", "")):
+    where = f"{c['tool'][3:]}.{verb} {handle}".strip()
+    if handle in ctx["helpers"]:
         return "delegate", "helper socket"
-    if handle in ctx["helpers"] or HELPER_RX.search(title[:120]):
-        return "delegate", "helper socket note"
-    if REGISTER_TITLE_RX.search(title):
-        return "report", f"{where} (register)"
-    if handle in ctx["own"] or OWN_TITLE_RX.search(title):
+    if handle and handle in ctx["own"]:
         return "report", f"{where} (own)"
-    return "wf-work", f"{where} {title[:50]}".strip()
+    return "wf-work", where
 
 
-def learn(c: dict, cat: str, ctx: dict) -> None:
-    """What a call teaches about targets: the title of a node read, the job root a socket names, and the nodes created
-    (a capture under an own node is own; a helper socket is a helper)."""
-    h = c.get("h", {})
-    if c["tool"] == "wf.node" and c.get("verb") == "read":
-        hh = h.get("node_handle", "")
-        if hh and c.get("head"):
-            ctx["titles"].setdefault(hh, c["head"])
-        if hh and hh == ctx["socket"] and c.get("head"):
-            if c.get("job"):
-                ctx["own"].add(c["job"])
-                ctx.setdefault("job_root", c["job"])
-            if c.get("srole"):
-                ctx.setdefault("srole", c["srole"])
-            ctx.setdefault("socket_head", c.get("head", ""))
+def _record_own_capture(c: dict, ctx: dict) -> None:
+    """Track handles explicitly captured directly beneath an already-known own socket handle."""
     if c["tool"] == "wf.anchor" and c.get("verb") == "point.capture":
-        for hh in c.get("created", []):
-            ctx["titles"][hh] = "] " + c.get("cname", "")
-            if cat == "delegate":
-                ctx["helpers"].add(hh)
-            elif h.get("parent_handle") in ctx["own"]:
+        parent = (c.get("h") or {}).get("parent_handle") or ""
+        if parent and parent in ctx["own"]:
+            for hh in c.get("created", []):
                 ctx["own"].add(hh)
 
 
@@ -2327,32 +1594,21 @@ def learn(c: dict, cat: str, ctx: dict) -> None:
 #   id=oc-telemetry@own_steps,
 #   slice_labels=opc-basic,opc-pane,
 #   kind=ast,
-#   comment=Exclude copied fork history before segmenting or learning roles and report targets using typed fork provenance and launch/creation timestamps only (never prompt wording); preserve full-transcript message indexes.,
+#   comment=Exclude copied fork history before segmenting using explicit fork_created_at or typed forked_from+created timestamps only (zero prompt parsing or legacy metadata); preserve full-transcript message indexes.,
 # ]
 def own_steps(s: dict, steps: list[dict]) -> list[dict]:
-    """Only this session's work, with original oc.sh peek indexes intact (including fork-of-fork histories).
-
-    Uses typed fork provenance (`fork_origin`, `kind == 'fork'`, or non-warm `seat_base`) and the session's
-    launch/creation timestamp (`created` or `fork_boundary_epoch`); prompt wording is never parsed.
-    Missing provenance or timestamps leave the steps unchanged, never suppressing a telemetry line.
-    """
-    record = s.get("record") or {}
-    labels = record.get("labels") or {}
-    fork = (bool(fork_origin(s)) or bool(fork_origin(record)) or s.get("kind") == "fork"
-            or (s.get("kind") != "warm" and bool(labels.get("seat_base"))))
-    if not fork:
-        return steps
-    created = s.get("created") or 0
-    if not created:
-        epoch = fork_boundary_epoch(record) or fork_boundary_epoch(s)
-        if epoch is not None:
-            created = int(epoch * 1000)
-    if created > 0:
-        return [step for step in steps if not step.get("t") or step["t"] >= created]
+    """Only this session's work, preserving original message indexes, strictly from explicit fork fields."""
+    fork_at = s.get("fork_created_at")
+    if isinstance(fork_at, (int, float)) and not isinstance(fork_at, bool) and fork_at > 0:
+        cutoff = int(fork_at * 1000) if fork_at < 1e11 else int(fork_at)
+        return [step for step in steps if not step.get("t") or step["t"] >= cutoff]
+    if s.get("forked_from"):
+        created = s.get("created") or 0
+        if created > 0:
+            return [step for step in steps if not step.get("t") or step["t"] >= created]
     return steps
 
 
-FOLLOWUP_RX = re.compile(r"FOLLOW-UP from your conductor|this is a new job|^You are a QUICK WORKER", re.I)
 GROUP = {"wf-read": "workflowy_reads", "doc-read": "workflowy_reads", "ctx": "workflowy_reads",
          "src-read": "source_reads", "src-read?": "source_reads", "src-edit": "edits", "src-edit?": "edits",
          "wf-work": "edits", "test": "tests_shell", "probe": "tests_shell", "scratch": "tests_shell",
@@ -2367,20 +1623,23 @@ REVIEW = "flag"   # a boundary resting on a heuristic or the finalization gray z
 NOTE = "note"     # a fact worth knowing about the segment; never changes a boundary
 
 
-# @beacon[
-#   id=oc-telemetry@segment_bounds,
-#   slice_labels=opc-usage-store,
-#   kind=ast,
-#   comment=Split session steps into (start, end) job segments at step 0 and every later user turn whose text matches FOLLOWUP_RX.,
-# ]
-def segment_bounds(steps: list[dict]) -> list[tuple[int, int]]:
-    """[(start, end)) positions of job segments: the first prompt and each follow-up job's message (none before the
-    first stored message: a session just created has no job yet)."""
+def segment_bounds(steps: list[dict], messages: Iterable[dict[str, Any]] | None = None) -> list[tuple[int, int]]:
+    """[(start, end)) positions of job segments strictly from Room messages and session boundaries (zero prose regex)."""
     if not steps:
         return []
-    starts = [n for n, s in enumerate(steps) if s["k"] == "user" and (n == 0 or FOLLOWUP_RX.search(s.get("text", "")))]
-    if not starts or starts[0] != 0:
-        starts = [0] + starts
+    boundary_ids: set[str] = set()
+    if messages:
+        for msg in messages:
+            if not isinstance(msg, dict):
+                continue
+            native_id = msg.get("native_id")
+            if isinstance(native_id, str) and native_id and (msg.get("kind") == "carry" or msg.get("segment_boundary")):
+                boundary_ids.add(native_id)
+    starts = [0]
+    if boundary_ids:
+        for n, st in enumerate(steps):
+            if n > 0 and st.get("k") == "user" and st.get("id") in boundary_ids:
+                starts.append(n)
     return list(zip(starts, starts[1:] + [len(steps)]))
 
 
@@ -2418,8 +1677,8 @@ def analyze_segment(steps: list[dict], a: int, b: int, ctx: dict, sid: str, chec
         if s["k"] == "user" and s is not steps[a]:
             seg["flags"].append((NOTE, "steer", f"user message inside the job at #{s['i']} (a steer, not a new job)"))
         for c in s.get("calls", []):
-            cat, note = classify(c, ctx, checkouts, cwd)
-            learn(c, cat, ctx)
+            cat, note = call_category(c, ctx, checkouts, cwd)
+            _record_own_capture(c, ctx)
             seg["categories"][cat] = seg["categories"].get(cat, 0) + 1
             rec = (s["i"], s["t"], s.get("occ") or 0, cat, note, c.get("desc", c["tool"]), c)
             calls.append(rec)
@@ -2543,7 +1802,7 @@ def socket_of(steps: list[dict], meta_socket: str | None) -> str:
 
 
 def analyze_session(s: dict, steps: list[dict], shared: dict | None = None) -> dict:
-    """Analyze own history using session-local checkout facts and shared Workflowy targets from earlier legs."""
+    """Analyze own history using session-local checkout facts and shared exact handles."""
     steps = own_steps(s, steps)
     ctx = new_ctx(socket_of(steps, s.get("socket")))
     cwd = job_path(s.get("cwd") or "")
@@ -2551,9 +1810,8 @@ def analyze_session(s: dict, steps: list[dict], shared: dict | None = None) -> d
     if shared:
         ctx["own"] |= shared["own"]
         ctx["helpers"] |= shared["helpers"]
-        ctx["titles"].update(shared["titles"])
     segs = []
-    for n, (a, b) in enumerate(segment_bounds(steps)):
+    for n, (a, b) in enumerate(segment_bounds(steps, s.get("messages"))):
         seg = analyze_segment(steps, a, b, ctx, s["sid"], checkouts, cwd)
         seg["index"] = n
         seg["phases"] = phases(seg)
@@ -2561,55 +1819,49 @@ def analyze_session(s: dict, steps: list[dict], shared: dict | None = None) -> d
     if shared is not None:
         shared["own"] |= ctx["own"]
         shared["helpers"] |= ctx["helpers"]
-        shared["titles"].update(ctx["titles"])
     return {"ctx": ctx, "segments": segs}
 
 
-def session_role(s: dict, ctx: dict) -> tuple[str | None, str]:
-    """(role, source) from typed session/socket metadata only: agent/host_role/kind, socket `session_role:`,
-    typed `seat_role`, or launch-stamp codebook `row`. Session and socket titles are never parsed for roles."""
-    if s.get("agent") == "conductor" or s.get("host_role") == "conductor" or s.get("kind") == "conductor":
-        return "CONDUCTOR", "agent"
-    if s.get("kind") == "helper" or s.get("host_role") == "helper":
-        return "HELPER", "metadata"
+def session_role(s: dict, ctx: dict | None = None) -> tuple[str | None, str]:
+    """(role, source) strictly from Room sessions.role / sessions.row (never title or prose)."""
+    del ctx
+    raw_role = s.get("role") or s.get("seat_role")
+    role = normalize_role(raw_role)
+    if role:
+        return role, "room"
     if s.get("row"):
-        r = _row_to_role(s["row"])
-        if r:
-            return r, "launch stamp"
-    if ctx.get("srole"):
-        r = role_of_label(ctx["srole"])
-        if r:
-            return r, "socket session_role"
-    if s.get("seat_role"):
-        r = role_of_label(s["seat_role"])
-        if r:
-            return r, "seat_role"
+        mapped = _row_code_to_role(s["row"])
+        if mapped:
+            return mapped, "room row"
     return None, ""
 
 
 def job_label(leg: int | None = None) -> str:
-    """A session's first job from its typed launch stamp `leg` (`Leg N`), else `'fresh'`."""
+    """A session's first job from its typed leg number (`Leg N`), else `'fresh'`."""
     if isinstance(leg, int) and not isinstance(leg, bool) and leg >= 1:
         return f"Leg {leg}"
     return "fresh"
 
 
-def records(s: dict, analysis: dict, role: str, role_src: str, unit: str | None, now_ms: int) -> list[dict]:
-    """The JSON records (one per job segment) for one analysed session."""
+def records(s: dict, analysis: dict, role: str, role_src: str, unit: str | None, now_ms: int | None = None) -> list[dict]:
+    """The JSON records (one per job segment) for one analysed session; live comes strictly from Room."""
+    del now_ms
     ctx = analysis["ctx"]
     label = job_label(s.get("leg"))
     out = []
-    last_t = max((seg["t_end"] or 0) for seg in analysis["segments"]) if analysis["segments"] else 0
+    is_live = session_is_live(s)
     for seg in analysis["segments"]:
         bd = seg["boundaries"]
         b1, b2, b3, prep = (bd["first_source_read"], bd["first_edit"], bd["first_report_write"], bd["prep_start"])
         flags = [{"code": code, "text": text} for kind, code, text in seg["flags"] if kind == REVIEW]
         notes = [{"code": code, "text": text} for kind, code, text in seg["flags"] if kind == NOTE]
-        live = seg is analysis["segments"][-1] and now_ms - last_t < RECENT_MS
+        live = seg is analysis["segments"][-1] and is_live
         rec = {
             "key": f"{s['sid']}#{seg['index']}", "sid": s["sid"], "sid_short": short_sid(s["sid"]),
-            "backend": s["backend"], "program": s.get("program"), "unit": unit, "role": role, "role_source": role_src,
-            "agent": s.get("agent"), "model": s.get("model"), "model_label": model_label(s.get("agent", "")),
+            "backend": s.get("engine") or s.get("backend"), "program": s.get("program"),
+            "program_kind": s.get("program_kind") or "not recorded",
+            "unit": unit, "role": role, "role_source": role_src,
+            "agent": s.get("agent"), "model": s.get("model"), "model_label": model_label(s.get("agent") or s.get("model") or ""),
             "title": s.get("title"), "socket": ctx["socket"] or None, "job_root": ctx.get("job_root") or ctx["socket"] or None,
             "segment": seg["index"], "kind": "follow_up" if seg["follow_up"] else "fresh",
             "label": f"+{seg['index']} follow-up" if seg["follow_up"] else label, "live": live,
@@ -2639,12 +1891,8 @@ def family_key(analysis: dict) -> str:
 
 
 def classify_all(loaded: list[tuple[dict, list[dict]]], target_ids: set[str], now_ms: int | None = None) -> dict:
-    """Classify the target sessions with their job families' shared knowledge. `loaded` = (session, steps) pairs,
-    oldest first; sessions of one job (same job root) are analysed in that order, so a leg sees the nodes earlier legs
-    created and the titles they read. Non-target sessions only complete families (never reported)."""
-    now_ms = now_ms if now_ms is not None else int(time.time() * 1000)
-    supported = oc_stamp.telemetry_supported_roles()
-    # first pass: each session alone, for its socket and job root
+    """Classify the target sessions strictly from Room roles and exact handles."""
+    supported = SUPPORTED_TELEMETRY_ROLES
     solo = {s["sid"]: analyze_session(s, steps) for s, steps in loaded}
     families: dict[str, list] = {}
     for s, steps in loaded:
@@ -2653,41 +1901,40 @@ def classify_all(loaded: list[tuple[dict, list[dict]]], target_ids: set[str], no
     for members in families.values():
         if not any(s["sid"] in target_ids for s, _ in members):
             continue
-        shared = {"own": set(), "helpers": set(), "titles": {}}
-        family_unit = family_role = None
+        shared = {"own": set(), "helpers": set()}
+        family_unit = None
         for s, steps in members:
             analysis = analyze_session(s, steps, shared)
             role, src = session_role(s, analysis["ctx"])
-            if role is None and family_role and s["sid"] in target_ids:
-                role, src = family_role, "job root"
-            if role and family_role is None and src != "job root":
-                family_role = role
             unit = s.get("line") or family_unit
             family_unit = family_unit or unit
             if s["sid"] not in target_ids:
                 continue
             forced = s.get("force_role")
             if role not in supported and not forced:
-                unsupported.append({"sid": s["sid"], "sid_short": short_sid(s["sid"]), "role": role or "unknown",
+                unsupported.append({"sid": s["sid"], "sid_short": short_sid(s["sid"]), "role": role or "not recorded",
                                     "role_source": src or None, "title": s.get("title")})
                 continue
             if forced and role not in supported:
-                role, src = forced, f"--role (recorded: {role or 'unknown'})"
+                role, src = forced, f"--role (recorded: {role or 'not recorded'})"
             recs.extend(records(s, analysis, role, src, unit, now_ms))
     recs.sort(key=lambda r: (r["start"]["t"] or 0, r["sid"], r["segment"]))
     return {"segments": recs, "unsupported": unsupported}
 
 
-def run(inv: Inventory, targets: list[dict], use_cache: bool, extra: list[dict] | None = None,
+def run(inv: Inventory, targets: list[dict], use_cache: bool = False, extra: list[dict] | None = None,
         preloaded: dict | None = None) -> dict:
-    """Load the targets (and `extra` sessions that may complete their job families), then classify_all.
-    `preloaded` = {sid: (steps, how)} already read by the caller."""
+    """Load the targets (and `extra` sessions) via engine decoders, then classify_all."""
     t0 = time.perf_counter()
     loaded, how, problems = [], {"cached": 0, "read": 0, "incremental": 0}, []
+    read_errors = (
+        RuntimeError, OSError, ValueError,
+        claude_records.ClaudeRecordError, agy_records.AgyRecordError, opencode_records.OpenCodeReadError,
+    )
     for s in sorted(targets + (extra or []), key=lambda x: (x["created"], x["sid"])):
         try:
             steps, h = (preloaded or {}).get(s["sid"]) or load_steps(inv, s, use_cache)
-        except (RuntimeError, OSError, sqlite3.Error) as e:
+        except read_errors as e:
             if s in targets:
                 problems.append({"sid": s["sid"], "error": str(e)[:200]})
             continue
@@ -2701,18 +1948,12 @@ def run(inv: Inventory, targets: list[dict], use_cache: bool, extra: list[dict] 
             "sessions": {"loaded": len(loaded), **how}}
 
 
-def sid_run(inv: Inventory, s: dict, use_cache: bool = True, first: tuple | None = None) -> dict:
-    """run() for one session, with the earlier sessions of its job family: the same socket or job root, and earlier
-    legs of its program (they may sit on other leg sockets). `first` = its (steps, how), if already read."""
+def sid_run(inv: Inventory, s: dict, use_cache: bool = False, first: tuple | None = None) -> dict:
+    """run() for one session with earlier sessions on the same Room socket."""
     first = first or load_steps(inv, s, use_cache)
     ctx = analyze_session(s, first[0])["ctx"]
     sockets = {x for x in (ctx["socket"], ctx.get("job_root")) if x}
     extra = [x for x in inv.by_socket(sockets) if x["sid"] != s["sid"] and x["created"] < s["created"]]
-    if s.get("program"):
-        extra += [x for x in program_targets(inv, s["program"])[0]
-                  if x["sid"] != s["sid"] and x["created"] < s["created"]
-                  and ((s.get("line") and x.get("line") == s.get("line")) or x.get("leg") is not None)
-                  and x not in extra]
     return run(inv, [s], use_cache, extra, preloaded={s["sid"]: first})
 
 
@@ -2829,60 +2070,11 @@ def unsupported_lines(items: list[dict]) -> list[str]:
 
 # ---------------------------------------------------------------------------------------------- the pane's program views
 #
-# The library entry of the Transcription Pane's program views (transcription-pane/pane_telemetry.py, in-process): the
-# CLI's own records for implementer jobs, and for every other session only what any role's records state exactly:
-# context at each job segment's first and last model response and its wall clock, never a phase split the rules
-# cannot place for that role. Each segment's row text comes in two lengths, formatted here as the CLI formats it.
-
-
-# @beacon[
-#   id=oc-telemetry@probe,
-#   slice_labels=opc-basic,
-#   kind=ast,
-#   comment=Probe source changes without message bodies: OpenCode row/part clocks, Claude transcript identity with an unavailable-phase marker, and Neon hook signatures, tombstone, AGY_STEPS_VERSION, usage capability, order_epoch, records_version and native transcript file identity. Claude never opens the host database for retired phase timing; Neon appends or source damage invalidate both caches.,
-# ]
-def probe(inv: Inventory, s: dict) -> tuple | None:
-    """A session's change signature without reading a message: OpenCode (rows, last seq, last update, then parts and
-    last part update when it has OpenCode 2.4.2's split parts), Claude (transcript inode/size only, with an explicit
-    unavailable-phase marker that invalidates old native phase caches); Antigravity (its
-    native-hook event head, each generation's hooks.bin identity, stored tombstone, AGY_STEPS_VERSION, host
-    antigravity_events_usage capability, order_epoch, records_version and each native transcript's file identity).
-    None when the backend's source is missing."""
-    try:
-        if s["backend"] == "antigravity":
-            host = Path(s["host_db"]) if s.get("host_db") else None
-            if host is None or not host.exists():
-                return None
-            usage_state = inv.agy_events_usage_state()
-            with closing(sqlite3.connect(f"file:{host}?mode=ro", uri=True)) as con:
-                con.execute("begin")
-                inventory = _agy_hook_inventory(con, s, host)
-            transcript = _agy_transcript_identity(s["sid"], inventory["record"])
-            return (str(host), *inventory["head"], inventory["record_signature"],
-                    tuple(tuple(file) for file in inventory["file_signature"]),
-                    AGY_STEPS_VERSION, usage_state, inventory["order_epoch"], inventory["records_version"],
-                    tuple(map(tuple, transcript)) if transcript else None) if (
-                        inventory["head"][1] or inventory["record"].get("forgotten")) else None
-        if s["backend"] == "opencode":
-            if inv.con is None:
-                return None
-            rows = tuple(inv.con.execute("select count(*), coalesce(max(seq), -1), coalesce(max(time_updated), 0) "
-                                         "from session_message where session_id=?", (s["sid"],)).fetchone())
-            parts = parts_signature(inv.con, s["sid"]) if has_parts(inv.con) else None
-            return rows + tuple(parts) if parts else rows
-        path = transcript_path(s["sid"], s.get("record"))
-        st = os.stat(path) if path is not None else None
-        return (st.st_ino, st.st_size, "phases unavailable") if st else None
-    except (OSError, sqlite3.Error):
-        return None
+# Per-request program views over Room + engine decoders (zero cache, zero activity heuristic, zero swallows).
 
 
 def segment_checkpoints(steps: list[dict], a: int, b: int) -> tuple[int, list[dict]]:
-    """(native CHECKPOINTs inside the job segment steps[a:b], that segment's model responses from before the first of
-    them). A CHECKPOINT is Antigravity's own compaction: _enrich_agy_steps leaves each invocation's running count in
-    clock.checkpoints, so the segment's count is that counter's rise from the last assistant step before it to the
-    last one inside it. No step carrying the counter (every other backend, or events that were unavailable) reads as
-    zero compactions, and every response counts as preceding them."""
+    """(native CHECKPOINTs inside steps[a:b], model responses before the first of them)."""
     def counter(position: int) -> int | None:
         step = steps[position]
         value = step.get("clock").get("checkpoints") if step["k"] == "assistant" and isinstance(step.get("clock"), dict) else None
@@ -2903,14 +2095,11 @@ def segment_checkpoints(steps: list[dict], a: int, b: int) -> tuple[int, list[di
 
 
 def basic_records(s: dict, steps: list[dict]) -> list[dict]:
-    """Role-free facts per job segment, for a session the rules do not classify: context at its first and last model
-    response and its wall clock, from its fork point when forked (same segment split; no boundaries or phases); also
-    the segment's peak (`peak`: its largest response before the first compaction inside it) and how many native
-    compactions fell inside it (`compactions`), which the pane's row line shows when either matters."""
+    """Role-free facts per job segment, strictly from Room messages and engine records."""
     steps = own_steps(s, steps)
     out = []
-    label = job_label(s.get("title", ""))
-    for n, (a, b) in enumerate(segment_bounds(steps) if steps else []):
+    label = job_label(s.get("leg"))
+    for n, (a, b) in enumerate(segment_bounds(steps, s.get("messages")) if steps else []):
         occs = [x for x in steps[a:b] if x["k"] == "assistant" and x.get("occ")]
         t0 = steps[a]["t"]
         compactions, pre = segment_checkpoints(steps, a, b)
@@ -2926,17 +2115,7 @@ def basic_records(s: dict, steps: list[dict]) -> list[dict]:
 
 
 def pane_chain(r: dict, live: bool = False) -> str:
-    """An implementer run's row text (the pane's alone; the CLI line is cut_line): the four moments start-up → edit →
-    report → end (KT), and column k always carries phase k's minutes in brackets (loading · reading the code · making
-    the changes · writing the report), even when the moment that would close it is still a dash: a phase whose closing
-    moment never came runs on to the next one that did (phases()), and its minutes stay in its own column, so a live
-    run shows "343 (0) → 376 (3) → — (8 min) → 419 KT" (editing, eight minutes so far). The last bracket carries
-    "min"; then ⚑. A follow-up run reads the same: its own moments, its first bracket the time from the follow-up's
-    arrival to its first source read (no carried context).
-
-    live (the run is still going): the latest context is not an end yet, it is growing inside the running phase, so it
-    moves into that phase's column, wholly in parentheses with the phase's minutes so far, and the end column is a
-    dash: "343 (0) → 376 (3) → (419 KT, 8 min) → —". The running phase is the one after the last moment reached."""
+    """An implementer run's row text: start-up → edit → report → end (KT) with phase minutes."""
     def n(tokens):
         return kt(tokens).removesuffix(" KT")
     bd, ph = r["boundaries"], r["phases"]
@@ -2958,18 +2137,11 @@ def pane_chain(r: dict, live: bool = False) -> str:
     return f"{' → '.join(parts)} ⚑{len(r['flags'])}"
 
 
-PEAK_PERCENT = 115   # a run's peak is shown between its first and last context only when it exceeds this percentage of the
-                      # last figure (compared as integers: exactly 115% is still an ordinary run)
+PEAK_PERCENT = 115
 
 
 def pane_texts(r: dict) -> tuple[str | None, str | None]:
-    """(full, short) text of one run (job segment), without the pane's 'so far' or resume mark. full: an implementer's
-    CLI fields (the labelled long form of the row's detail); short: the row's own line, the boundary chain with each
-    stretch's minutes beside the moment it ended at (pane_chain). Any other role, both: context at the run's first →
-    last response and its wall clock, byte for byte as before for an ordinary run; a run that peaked above PEAK_PERCENT
-    of where it ended, or that Antigravity compacted (clock.checkpoints rose), shows that peak between the two, ⚡
-    marking the recorded compactions: `context 36.5 → peak 509 ⚡ → 121 KT · 18 min` (a run compacted before any
-    response of its own was recorded shows the ⚡ alone). (None, None) before the first model response."""
+    """(full, short) text of one run (job segment)."""
     def n(tokens):
         return kt(tokens).removesuffix(" KT")
     if "boundaries" in r:
@@ -2979,7 +2151,7 @@ def pane_texts(r: dict) -> tuple[str | None, str | None]:
     dur = (r["end"]["t"] - r["start"]["t"]) if r["end"]["t"] and r["start"]["t"] else None
     peak, compactions = (r.get("peak") or {}).get("tokens"), r.get("compactions") or 0
     middle = ""
-    if peak is not None and peak > r["start"]["tokens"]:      # a peak that is the first figure is already shown
+    if peak is not None and peak > r["start"]["tokens"]:
         if compactions:
             middle = f" → peak {n(peak)} ⚡"
         elif r["end"]["tokens"] is not None and peak * 100 > r["end"]["tokens"] * PEAK_PERCENT:
@@ -2992,47 +2164,36 @@ def pane_texts(r: dict) -> tuple[str | None, str | None]:
 
 def pane_entry(s: dict, role: str | None, role_src: str | None, recs: list[dict], phases: bool,
                steps: list[dict] | None = None) -> dict:
-    """One session for the pane: its role, whether its phases were classified, and per run (job segment: the fresh
-    start, then each follow-up, oldest first) the row line (short), the long form (full), the CLI-style line (label
-    first) and every ⚑ flag and note text. GPT and helper runs get the --phases window calculation; Claude runs
-    report phases unavailable. A role-free run also carries peakTokens (its largest response before any compaction
-    inside it) and compactions (the native CHECKPOINTs inside it)."""
+    """One session for the pane; live state comes strictly from Room.session (process/close_requested_at/shows)."""
+    engine = s.get("engine") or s.get("backend")
     stream = pane_stream_phases(s, steps) if steps is not None and (
-        is_gpt(s) or s.get("backend") == "claude" or role == "HELPER" or listed_role(s) == "HELPER") else None
+        is_gpt(s) or engine == "claude" or role == "HELPER" or listed_role(s) == "HELPER") else None
+    is_live = session_is_live(s)
     segs = []
-    for r in recs:
+    for idx, r in enumerate(recs):
         full, short = pane_texts(r)
         short_live = pane_chain(r, live=True) if "boundaries" in r and short is not None else short
+        seg_live = is_live and idx == len(recs) - 1
+        shown_short = short_live if seg_live and short_live else short
         segs.append({"key": r["key"], "segment": r["segment"], "kind": r["kind"], "label": r["label"],
                      "tStart": r["start"]["t"] or None, "tEnd": r["end"]["t"] or None,
-                     "startTokens": r["start"]["tokens"], "endTokens": r["end"]["tokens"], "full": full, "short": short,
+                     "startTokens": r["start"]["tokens"], "endTokens": r["end"]["tokens"], "full": full,
+                     "short": shown_short,
                      "peakTokens": (r.get("peak") or {}).get("tokens"), "compactions": r.get("compactions") or 0,
                      "shortLive": short_live, "shortDone": short,
                      "line": None if full is None else full if full.startswith(r["label"]) else f"{r['label']} · {full}",
                      "flags": [f["text"] for f in r.get("flags", [])], "notes": [f["text"] for f in r.get("notes", [])],
-                     "live": False})
+                     "live": seg_live})
         if stream is not None:
             segs[-1]["stream"] = stream.get(r["segment"])
-    return {"sid": s["sid"], "backend": s["backend"], "role": role or "unknown", "roleSource": role_src or None,
+    return {"sid": s["sid"], "backend": engine, "role": role or "not recorded", "roleSource": role_src or None,
+            "program_kind": s.get("program_kind") or "not recorded",
             "phases": phases, "streamPhases": stream is not None, "unit": recs[0].get("unit") if recs else None,
-            "lastT": max((x["tEnd"] or 0 for x in segs), default=0) or None, "segments": segs}
-
-
-def mark_live(entry: dict, now_ms: int) -> dict:
-    """A copy whose last segment is live when the session was active within RECENT_MS (its numbers are 'so far'); the
-    live segment's row line is its live form (the latest context in the running phase's column, pane_chain)."""
-    live = bool(entry.get("lastT")) and now_ms - entry["lastT"] < RECENT_MS
-    segs = entry["segments"]
-    out = []
-    for n, x in enumerate(segs):
-        now = live and n == len(segs) - 1
-        short = x.get("shortLive") if now and x.get("shortLive") else x.get("shortDone", x.get("short"))
-        out.append({**x, "live": now, "short": short})
-    return {**entry, "segments": out}
+            "lastT": max((x["tEnd"] or 0 for x in segs), default=0) or None, "live": is_live, "segments": segs}
 
 
 def entries_of(res: dict, sessions: dict[str, dict], steps: dict[str, list[dict]]) -> dict[str, dict]:
-    """run()'s outcome → pane entries: implementer records as classified; an unsupported target gets role-free facts."""
+    """run()'s outcome → pane entries: implementer records as classified; other roles get role-free facts."""
     out: dict[str, list] = {}
     for r in res["segments"]:
         out.setdefault(r["sid"], []).append(r)
@@ -3047,130 +2208,102 @@ def entries_of(res: dict, sessions: dict[str, dict], steps: dict[str, list[dict]
 
 
 def unread_problem(inv: Inventory, prog: str) -> list[dict]:
-    """``[{sid, error}]`` naming a program whose members Meta could not answer whole (``Inventory.unread``), else []."""
     if prog not in getattr(inv, "unread", ()):
         return []
-    return [{"sid": prog, "error": "Meta could not read every source: this program's sessions are a lower bound"}]
-
-
-def program_signature(inv: Inventory, prog: str) -> tuple:
-    """The program's sessions and each one's probe: an equal signature means nothing in the program changed."""
-    return tuple(sorted((s["sid"], probe(inv, s)) for s in inv.program(prog)))
+    return [{"sid": prog, "error": "Room could not answer this program whole"}]
 
 
 # @beacon[
 #   id=oc-telemetry@pane_program,
 #   slice_labels=opc-basic,opc-pane,
 #   kind=ast,
-#   comment=The batch child's program views: implementer jobs use the CLI's own context fields; other roles get per-run context/wall. GPT and helper runs carry shared phase_measure totals; Claude runs report phases unavailable. Memo probes include native event heads so live partials invalidate promptly. Its sessions are Meta's members (Inventory.program); the implementer target set is oc_stamp.telemetry_supported_roles() read live per call, never a frozen set; a program Meta could not answer whole opens problems with one lower-bound line.,
+#   comment=Stateless per-request program telemetry view strictly over Room members and engine decoders (zero cache, zero memo, zero activity heuristic).,
 # ]
-def pane_program(inv: Inventory, prog: str, use_cache: bool = True, memo: dict | None = None) -> dict:
-    """Every session of a program for the pane's rows: {program, sessions: {sid: entry}, rollup, problems, timing_ms}."""
+def pane_program(inv: Inventory, prog: str, use_cache: bool = False, memo: dict | None = None) -> dict:
+    """Every session of a program strictly from Room + engine decoders."""
+    del use_cache, memo
     t0 = time.perf_counter()
-    memo = {} if memo is None else memo
     members = inv.program(prog)
-    supported = oc_stamp.telemetry_supported_roles()
+    supported = SUPPORTED_TELEMETRY_ROLES
     targets = [s for s in members if listed_role(s) in (None, *supported)]
     pre, problems = {}, unread_problem(inv, prog)
+    read_errors = (
+        RuntimeError, OSError, ValueError,
+        claude_records.ClaudeRecordError, agy_records.AgyRecordError, opencode_records.OpenCodeReadError,
+    )
     for s in targets:
         try:
-            pre[s["sid"]] = load_steps(inv, s, use_cache)
-        except (RuntimeError, OSError, sqlite3.Error) as e:
+            pre[s["sid"]] = load_steps(inv, s, False)
+        except read_errors as e:
             problems.append({"sid": s["sid"], "error": str(e)[:200]})
-    res = run(inv, [s for s in targets if s["sid"] in pre], use_cache, preloaded=pre)
+    res = run(inv, [s for s in targets if s["sid"] in pre], False, preloaded=pre)
     entries = entries_of(res, {s["sid"]: s for s in targets}, {sid: st for sid, (st, _how) in pre.items()})
     for s in members:
         if s["sid"] in entries or s["sid"] in pre:
             continue
-        sig = probe(inv, s)
-        hit = memo.get(s["sid"])
-        if sig is not None and hit and hit[0] == sig:
-            entries[s["sid"]] = hit[1]
-            continue
         try:
-            steps, _how = load_steps(inv, s, use_cache)
-        except (RuntimeError, OSError, sqlite3.Error) as e:
+            steps, _how = load_steps(inv, s, False)
+        except read_errors as e:
             problems.append({"sid": s["sid"], "error": str(e)[:200]})
             continue
-        entries[s["sid"]] = pane_entry(s, listed_role(s), "listed", basic_records(s, steps), False, steps)
-        memo[s["sid"]] = (sig, entries[s["sid"]])
+        entries[s["sid"]] = pane_entry(s, listed_role(s), "room", basic_records(s, steps), False, steps)
     return {"program": prog, "sessions": entries, "rollup": rollup(res["segments"]), "problems": problems,
             "timing_ms": round(1000 * (time.perf_counter() - t0), 1)}
 
 
-def pane_session(inv: Inventory, sid: str, use_cache: bool = True) -> dict | None:
-    """One session outside any program (a freestanding quick worker or helper) as `oc.sh telemetry --sid` classifies
-    it, else role-free facts; None when the local records do not know it."""
-    supported = oc_stamp.telemetry_supported_roles()
-    s = inv.get(sid)
+def pane_session(inv: Inventory, sid: str, use_cache: bool = False) -> dict | None:
+    """One session strictly from Room + engine decoders; None when Room has no row."""
+    del use_cache
+    s = inv.get(sid, live=True)
     if s is None:
         return None
-    first = load_steps(inv, s, use_cache)
+    first = load_steps(inv, s, False)
     role = listed_role(s)
-    if role is not None and role not in supported:
-        return pane_entry(s, role, "listed", basic_records(s, first[0]), False, first[0])
-    return entries_of(sid_run(inv, s, use_cache, first), {sid: s}, {sid: first[0]}).get(sid)
+    if role is not None and role not in SUPPORTED_TELEMETRY_ROLES:
+        return pane_entry(s, role, "room", basic_records(s, first[0]), False, first[0])
+    return entries_of(sid_run(inv, s, False, first), {sid: s}, {sid: first[0]}).get(sid)
 
 
 # @beacon[
 #   id=oc-telemetry@pane_batch,
 #   slice_labels=opc-pane,opc-host-callers,
 #   kind=ast,
-#   comment=The App's one batch child entry: one inventory, program and session-group signatures, unchanged-key skips and the existing pane computations. Flush one JSON line per finished key before the next begins; run the existing throttled cache sweep only after all requested keys, and close the inventory's read-only connection.,
+#   comment=Stateless JSON-lines batch entry over one Room Inventory per request with zero local cache, zero memo signatures, and explicit per-session read errors.,
 # ]
-def pane_batch(requests: list[dict]) -> int:
-    """stdin requests carry {key: ["p", program] | ["s", ids], signature}; stdout is JSON lines.
-
-    A changed key carries {key, signature, answer: {computedAt, sessions, problems, rollup?}}; an unchanged key
-    carries {key, signature, unchanged: true}; a failed key carries {key, error}. Signatures are JSON values, so
-    the App can return one verbatim on the next run without interpreting or probing it.
-    """
-    inv, basic = Inventory(), {}
+def pane_batch(requests: list[dict], *, room=None, request=None) -> int:
+    """Process telemetry batch requests directly over Room without caches or silent swallows."""
+    inv = Inventory(room=room, request=request)
+    read_errors = (
+        RuntimeError, OSError, ValueError,
+        claude_records.ClaudeRecordError, agy_records.AgyRecordError, opencode_records.OpenCodeReadError,
+    )
 
     def emit(row):
         print(json.dumps(row, ensure_ascii=False), flush=True)
 
     try:
-        for request in requests:
-            key = request["key"]
-            try:
-                kind, name = key
-                if kind == "p":
-                    raw_signature = program_signature(inv, name)
-                elif kind == "s":
-                    raw_signature = [(sid, probe(inv, session) if (session := inv.get(sid)) else None)
-                                     for sid in name]
-                else:
-                    raise ValueError("Unknown telemetry batch key")
-                signature = json.loads(json.dumps(raw_signature))
-                if signature is not None and signature == request.get("signature"):
-                    emit({"key": key, "signature": signature, "unchanged": True})
-                    continue
-                if kind == "p":
-                    result = pane_program(inv, name, True, basic)
-                    answer = {"sessions": result["sessions"], "rollup": result["rollup"],
-                              "problems": result["problems"]}
-                else:
-                    sessions, problems = {}, []
-                    for sid in name:
-                        try:
-                            entry = pane_session(inv, sid)
-                            if entry is not None:
-                                sessions[sid] = entry
-                        except Exception as error:  # noqa: BLE001 — one unreadable session does not lose its group
-                            problems.append({"sid": sid, "error": str(error) or type(error).__name__})
-                    answer = {"sessions": sessions, "problems": problems}
-                answer["computedAt"] = time.time()
-                emit({"key": key, "signature": signature, "answer": answer})
-            except Exception as error:  # noqa: BLE001 — finish the other keys and retain this one's last App memo
-                emit({"key": key, "error": str(error) or type(error).__name__})
+        for req in requests:
+            key = req["key"]
+            kind, name = key
+            if kind == "p":
+                result = pane_program(inv, name, False)
+                answer = {"sessions": result["sessions"], "rollup": result["rollup"],
+                          "problems": result["problems"], "computedAt": time.time()}
+            elif kind == "s":
+                sessions, problems = {}, []
+                for sid in name:
+                    try:
+                        entry = pane_session(inv, sid, False)
+                        if entry is not None:
+                            sessions[sid] = entry
+                    except read_errors as error:
+                        problems.append({"sid": sid, "error": str(error) or type(error).__name__})
+                answer = {"sessions": sessions, "problems": problems, "computedAt": time.time()}
+            else:
+                raise ValueError(f"Unknown telemetry batch key: {kind!r}")
+            emit({"key": key, "answer": answer})
     finally:
-        if inv.con is not None:
-            inv.con.close()
-        try:
-            cache_sweep()
-        except Exception:  # noqa: BLE001 — optional housekeeping must not invalidate finished answers
-            pass
+        inv.close()
     return 0
 
 
@@ -3981,13 +3114,14 @@ def phase_sum(rows: list[dict]) -> dict:
 
 
 def phase_program_targets(inv: Inventory, prog: str) -> list[dict]:
-    """Program Core's members (Neon helpers among them by their parent link) plus the OpenCode and Claude descendants
-    the local records link to them: helper suites count on the helper, not its parent."""
+    """Program members from Room plus transitive child/helper sessions linked by Room parent."""
     members = {s["sid"]: s for s in inv.program(prog)}
-    children = {}
-    for s in inv._oc("", []) + [inv._cc(r) for r in getattr(inv, "host", {}).values()]:
-        if s.get("parent"):
-            children.setdefault(s["parent"], []).append(s)
+    children: dict[str, list[dict]] = {}
+    if hasattr(inv, "all_sessions") and hasattr(getattr(inv, "room", None), "sessions_born"):
+        for item in inv.all_sessions():
+            parent = item.get("parent")
+            if parent:
+                children.setdefault(parent, []).append(inv._session_row(item))
     pending = list(members)
     while pending:
         for s in children.get(pending.pop(), []):
@@ -4001,47 +3135,48 @@ def phase_program_targets(inv: Inventory, prog: str) -> list[dict]:
 #   id=oc-telemetry@phase_run,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Role-independent CLI phase_measure totals including helpers for OpenCode and Antigravity (agy_steps host hook records): blocking tests/refresh/other, separate concurrent test/refresh clocks, test-side model time, and unchanged model/helper/wall accounting, per session and role, each session with its stamp row, socket and socket title (what the optimizer's is_primary reads); calls=True (the wall-clock optimizer's digest) also keeps each selected step's compact tool calls. Claude sessions report phases unavailable without any host-stream read; hookless Neon sessions remain explicitly unavailable.,
+#   comment=Role-independent CLI phase_measure totals over Room targets and engine decoders (opencode_records, agy_records; Claude reports phases unavailable). Roles and program_kind come strictly from Room (not recorded when absent); calls=True preserves step_calls for oc_optimizer.digest.,
 # ]
-def phase_run(inv: Inventory, targets: list[dict], use_cache: bool = True, since: int | None = None,
+def phase_run(inv: Inventory, targets: list[dict], use_cache: bool = False, since: int | None = None,
               until: int | None = None, role: str | None = None, calls: bool = False) -> dict:
-    """Every role, read-only: OpenCode keeps peek indexes; Antigravity keeps hook clocks.
-    Claude sessions are always unsupported with reason ``phases unavailable`` (native stream phases are retired).
-    ``calls`` (the optimizer's digest) keeps each selected step's compact tool calls as ``step_calls``."""
+    """Every role, read-only over Room + engine decoders; Claude reports phases unavailable."""
     sessions, unsupported, problems = [], [], []
+    read_errors = (
+        RuntimeError, OSError, ValueError, TypeError, AttributeError, KeyError,
+        claude_records.ClaudeRecordError, agy_records.AgyRecordError, opencode_records.OpenCodeReadError,
+    )
     for s in targets:
+        engine = s.get("engine") or s.get("backend")
+        if engine == "claude":
+            unsupported.append({"sid": s["sid"], "reason": "phases unavailable"})
+            continue
         try:
-            if s["backend"] == "claude":
-                unsupported.append({"sid": s["sid"], "reason": "phases unavailable"})
-                continue
-            if s["backend"] == "antigravity":
-                own, reason = agy_steps(s, use_cache)   # hooks + shared transcript rows
-                if reason:
-                    unsupported.append({"sid": s["sid"], "reason": reason})
-                    continue
-                loaded = own
-            else:
-                loaded, _how = load_steps(inv, s, use_cache)
-                own = own_steps(s, loaded)
-        except (RuntimeError, OSError, sqlite3.Error, ValueError, TypeError, AttributeError, KeyError) as e:
+            loaded, _how = load_steps(inv, s, use_cache)
+            own = own_steps(s, loaded)
+        except (claude_records.CopyUnavailableError, agy_records.CopyUnavailableError) as e:
+            unsupported.append({"sid": s["sid"], "reason": str(e)[:200]})
+            continue
+        except read_errors as e:
             problems.append({"sid": s["sid"], "error": str(e)[:200]})
             continue
         ctx = analyze_session(s, loaded)["ctx"]
         found_role, source = session_role(s, ctx)
-        found_role = found_role or "UNKNOWN"
+        found_role = found_role or "not recorded"
         if role and found_role != role:
             continue
         selected = phase_window(own, since, until)
         if not selected:
             continue
         measured, summary = phase_measure(own, since, until)
-        sessions.append({"sid": s["sid"], "title": s["title"], "role": found_role, "role_source": source or None,
+        sessions.append({"sid": s["sid"], "title": s.get("title") or s["sid"], "role": found_role,
+                         "role_source": source or None,
+                         "program_kind": s.get("program_kind") or "not recorded",
                          "row": s.get("row"), "socket": ctx.get("socket") or None,
-                         "socket_title": (ctx.get("socket_head") or "").split("\n", 1)[0] or None,
+                         "socket_title": None,
                          **({"backend": "antigravity", "method": AGY_PHASE_NOTE}
-                             if s["backend"] == "antigravity" else {}),
-                          **summary, "step_details": [{k: v for k, v in r.items() if not k.startswith("_")} for r in measured],
-                          **({"step_calls": [step.get("calls") or [] for step in phase_window(own, since, until)]} if calls else {})})
+                             if engine == "antigravity" else {}),
+                         **summary, "step_details": [{k: v for k, v in r.items() if not k.startswith("_")} for r in measured],
+                         **({"step_calls": [step.get("calls") or [] for step in phase_window(own, since, until)]} if calls else {})})
     starts = [r["start"] for r in sessions if r["start"] is not None]
     ends = [r["end"] for r in sessions if r["end"] is not None]
     return {"sessions": sessions, "total": phase_sum(sessions),
@@ -4216,14 +3351,20 @@ PANE_OTHER_SHOWN = 0.05      # idle/other join the row's phase line only from th
 
 
 def is_gpt(s: dict) -> bool:
-    """An OpenCode session on a GPT model: its recorded model (via the shared model-family reader), else its agent file's model."""
-    if s.get("backend") != "opencode":
+    """An OpenCode session on a GPT model, decided strictly from model_catalog (no heuristics or allocator_providers)."""
+    if (s.get("engine") or s.get("backend")) != "opencode":
         return False
-    from allocator_providers import agent_model_family, model_family_known
-    model = s.get("model") or ""
-    if model:
-        return model_family_known(model) == "gpt"
-    return agent_model_family(s.get("agent")) == "gpt"
+    raw = str(s.get("model") or s.get("requested_model") or "").strip()
+    if not raw:
+        return False
+    base = raw.split("#", 1)[0].strip()
+    rules = model_catalog.gpt_readable_prose_match()
+    provider_id = str(rules.get("provider_id") or "openai")
+    allowed = set(rules.get("model_ids") or ()) | set(model_catalog.chatgpt_public_models())
+    if base.startswith(provider_id + "/"):
+        bare = base[len(provider_id) + 1 :]
+        return bare in allowed
+    return base in allowed
 
 
 def pane_minutes(ms: int) -> str:
@@ -4307,25 +3448,18 @@ def claude_pane_phases(s: dict, steps: list[dict]) -> dict[int, dict | None]:
 
 
 def listed_role(s: dict) -> str | None:
-    """The role a session's typed metadata or launch stamp states (no history read; never title)."""
-    if s.get("agent") == "conductor" or s.get("host_role") == "conductor" or s.get("kind") == "conductor":
-        return "CONDUCTOR"
-    if s.get("kind") == "helper" or s.get("host_role") == "helper":
-        return "HELPER"
-    if s.get("seat_role"):
-        r = role_of_label(s["seat_role"])
-        if r:
-            return r
+    """The role strictly from Room session fields (sessions.role / sessions.row; never titles)."""
+    role = normalize_role(s.get("role") or s.get("seat_role"))
+    if role:
+        return role
     if s.get("row"):
-        return _row_to_role(s["row"])
+        return _row_code_to_role(s["row"])
     return None
 
 
 def program_targets(inv: Inventory, prog: str) -> tuple[list[dict], list[dict]]:
-    """(targets, skipped): every worker session of the program that may be an implementer job. Conductors, helpers
-    and non-implementer roles recognised from typed metadata or launch stamps are skipped without reading; sessions
-    without a typed role are read, since a leg's role may be in its socket."""
-    supported = oc_stamp.telemetry_supported_roles()
+    """(targets, skipped): Room program sessions eligible for implementer classification."""
+    supported = SUPPORTED_TELEMETRY_ROLES
     targets, skipped = [], []
     for s in inv.program(prog):
         role = listed_role(s)
@@ -4333,18 +3467,15 @@ def program_targets(inv: Inventory, prog: str) -> tuple[list[dict], list[dict]]:
             targets.append(s)
         else:
             skipped.append({"sid": s["sid"], "sid_short": short_sid(s["sid"]), "role": role,
-                            "role_source": "metadata", "title": s["title"]})
+                            "role_source": "room", "title": s.get("title")})
     return targets, skipped
 
 
-def view_lines(prog: str, limit: int = 6) -> list[str]:
-    """The newest implementer rows of a program for `oc.sh view "[ap:PROG]"` (cached, read-only); never raises."""
-    try:
-        prog = f"[ap:{prog}]" if re.fullmatch(r"[0-9A-Z]{6}", prog.strip()) else prog.strip()
-        inv = Inventory()
-        recs = run(inv, program_targets(inv, prog)[0], True)["segments"]
-    except Exception as e:  # noqa: BLE001 — telemetry must never break the boom
-        return [f"  telemetry: unavailable ({str(e)[:120]})"]
+def view_lines(prog: str, limit: int = 6, *, room=None, request=None) -> list[str]:
+    """The newest implementer rows of a program strictly from Room + engine decoders."""
+    prog = f"[ap:{prog}]" if re.fullmatch(r"[0-9A-Z]{6}", prog.strip()) else prog.strip()
+    with Inventory(room=room, request=request) as inv:
+        recs = run(inv, program_targets(inv, prog)[0], False)["segments"]
     if not recs:
         return []
     shown = recs[-limit:]
@@ -4357,13 +3488,13 @@ def view_lines(prog: str, limit: int = 6) -> list[str]:
 #   id=oc-telemetry@main,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Implementer context telemetry or every-role --phases from read-only records, plus the additive --pane-batch --json entry that streams the App's program and session-group answers from one child inventory. The --role gate is oc_stamp.is_telemetry_supported (the live registry, never a frozen set). Text --full bounds segments/steps via oc_common.cap_list (--all uncaps); --json schemas, cached CLI reads, throttled GC and exit codes stay unchanged.,
+#   comment=CLI entry for implementer job-context telemetry, every-role --phases, and --pane-batch --json strictly over Room and claude_records/agy_records/opencode_records with zero local cache and zero swallows.,
 # ]
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(prog="oc.sh telemetry", description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("program", nargs="?", help='program root handle, e.g. "[ap:Z362II]"')
-    ap.add_argument("--sid", help="one session: ses_… (unique prefix) or cc-… (≥8 hex)")
+    ap.add_argument("--sid", help="one session id or unique Room prefix")
     ap.add_argument("--phases", action="store_true", help="stream/tool windows for any role on OpenCode or Antigravity; Claude reports phases unavailable (not job-context phases)")
     ap.add_argument("--since", help="with --phases: ISO timestamp, request start >= this (offset recommended)")
     ap.add_argument("--until", help="with --phases: ISO timestamp, request start < this; whole steps retained")
@@ -4373,36 +3504,20 @@ def main(argv: list[str] | None = None) -> int:
     out.add_argument("--full", action="store_true", help="the full report per job segment (or step pins with --phases; bounded by default, --all uncaps)")
     out.add_argument("--json", action="store_true", help="machine-readable records")
     ap.add_argument("--all", action="store_true", help="with --full: show every segment/step without capping")
-    ap.add_argument("--no-cache", action="store_true", help="read every message again; leave the cache alone")
-    ap.add_argument("--sweep-cache", action="store_true", help="silently collect disposable telemetry cache entries")
+    ap.add_argument("--no-cache", action="store_true", help="accepted for compatibility (telemetry is always live and uncached)")
     ap.add_argument("--pane-batch", action="store_true", help="the App's batch child; JSON requests on stdin and JSON lines on stdout")
     args = ap.parse_args(argv)
     if args.pane_batch and (not args.json or args.program or args.sid or args.phases or args.role
-                            or args.no_cache or args.sweep_cache or args.all):
+                            or args.no_cache or args.all):
         ap.error("--pane-batch is used with --json alone")
-    if not args.pane_batch and not args.sweep_cache and bool(args.program) == bool(args.sid):
+    if not args.pane_batch and bool(args.program) == bool(args.sid):
         ap.error("give a program handle or --sid (one of them)")
-    if args.sweep_cache and (args.program or args.sid or args.no_cache):
-        ap.error("--sweep-cache is used alone")
     if not args.phases and (args.since or args.until):
         ap.error("--since/--until require --phases")
-    if os.name == "nt" and not os.environ.get("OC_TELEMETRY_IN_WSL"):
-        # the records live inside WSL: run this same script there, with the same arguments (as oc_search does)
-        import subprocess
-        cmd = ["wsl.exe", "-e", "python3", to_wsl_path(Path(__file__)), *(argv if argv is not None else sys.argv[1:])]
-        return subprocess.run(cmd, env=dict(os.environ, OC_TELEMETRY_IN_WSL="1")).returncode
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8", errors="replace")
     if args.pane_batch:
-        try:
-            return pane_batch(json.load(sys.stdin)["requests"])
-        except Exception as error:  # noqa: BLE001 — an unreadable batch is a failed child, not an empty success
-            print(str(error) or type(error).__name__, file=sys.stderr)
-            return 1
-    if not args.no_cache:
-        cache_sweep(force=args.sweep_cache)
-    if args.sweep_cache:
-        return 0
+        return pane_batch(json.load(sys.stdin)["requests"])
     if args.phases:
         try:
             since = iso_to_ms(args.since) if args.since else None
@@ -4412,12 +3527,16 @@ def main(argv: list[str] | None = None) -> int:
         if since is not None and until is not None and until <= since:
             ap.error("--until must be after --since")
         inv = Inventory()
-        prog = norm_handle(args.program) if args.program else None
-        if prog and re.fullmatch(r"[0-9A-Z]{6}", prog):
-            prog = f"[ap:{prog}]"
-        targets = [inv.resolve(args.sid)] if args.sid else phase_program_targets(inv, prog)
-        role_filter = args.role.strip().upper().replace("_", " ") if args.role else None
-        res = phase_run(inv, targets, not args.no_cache, since, until, role_filter)
+        try:
+            prog = norm_handle(args.program) if args.program else None
+            if prog and re.fullmatch(r"[0-9A-Z]{6}", prog):
+                prog = f"[ap:{prog}]"
+            targets = [inv.resolve(args.sid)] if args.sid else phase_program_targets(inv, prog)
+            role_filter = args.role.strip().upper().replace("_", " ") if args.role else None
+            res = phase_run(inv, targets, False, since, until, role_filter)
+        finally:
+            if hasattr(inv, "close"):
+                inv.close()
         scope = {"sid": targets[0]["sid"] if args.sid else None, "program": prog, "role": role_filter,
                  "since": since, "until": until, "selection": "request start >= since and < until; whole steps"}
         if args.json:
@@ -4429,26 +3548,30 @@ def main(argv: list[str] | None = None) -> int:
             print("\n".join(phase_report(res, args.full, show_all=args.all)))
         return 0 if res["total"]["completed"] and not res["problems"] else 1
     role = (args.role or "IMPLEMENTER").strip().upper()
-    if not oc_stamp.is_telemetry_supported(role):
+    if role not in SUPPORTED_TELEMETRY_ROLES:
         print(f"role {role}: not supported yet (this build classifies implementers only)")
         return 2
     t0 = time.perf_counter()
     inv = Inventory()
-    if args.sid:
-        s = inv.resolve(args.sid)
-        if args.role:
-            s["force_role"] = role
-        res = sid_run(inv, s, not args.no_cache)
-        scope = {"sid": s["sid"], "program": s.get("program"), "role": role}
-        skipped = []
-    else:
-        prog = args.program.strip()
-        if re.fullmatch(r"[0-9A-Z]{6}", prog):
-            prog = f"[ap:{prog}]"
-        targets, skipped = program_targets(inv, prog)
-        res = run(inv, targets, not args.no_cache)
-        res["problems"] = unread_problem(inv, prog) + list(res.get("problems") or [])
-        scope = {"sid": None, "program": prog, "role": role}
+    try:
+        if args.sid:
+            s = inv.resolve(args.sid)
+            if args.role:
+                s["force_role"] = role
+            res = sid_run(inv, s, False)
+            scope = {"sid": s["sid"], "program": s.get("program"), "role": role}
+            skipped = []
+        else:
+            prog = args.program.strip()
+            if re.fullmatch(r"[0-9A-Z]{6}", prog):
+                prog = f"[ap:{prog}]"
+            targets, skipped = program_targets(inv, prog)
+            res = run(inv, targets, False)
+            res["problems"] = unread_problem(inv, prog) + list(res.get("problems") or [])
+            scope = {"sid": None, "program": prog, "role": role}
+    finally:
+        if hasattr(inv, "close"):
+            inv.close()
     res["unsupported"] = skipped + res["unsupported"]
     res["timing_ms"]["total"] = round(1000 * (time.perf_counter() - t0), 1)
     recs = res["segments"]
