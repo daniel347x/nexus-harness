@@ -1,21 +1,66 @@
 # The Desk: its start from the engine, its ruling, fate and finish paths
 
 **Beacon tags:** `opc-desk-delivery` (the engine's side: the inbox batch, its offer to the Desk, the keeper's pass),
-`opc-memory` (the Desk's commands in `scripts/oc_desk.py`), with `opc-engine` for the keeper and its store, and
-`opc-mail` for the mailbox every ruling is committed to (the Desk itself takes no `writer.lock` since the D-4 cutover;
-the exporter's own turn on it: [opc-export](opc-export.md)). The memory's stores: [opc-memory](opc-memory.md).
-**Drawn from:** committed `erd/post-flip-train-s1` at `ef083cd7` (2026-12-10), carrying the `main` baseline at
-`d1010077` (post-D-4 cutover, M1's read-only index open included), plus W2-B's Desk cutover:
-`Desk.commit_ruling`/`Desk.finish_run` write their Desk rows and the ruling's `msg_messages` row in ONE
-`("desk", "msg")` transaction, and every migrated sender stays fail-closed (`exit 75`) behind
-`msg_counters.cutover_state` until W2-C.
-This is the architecture as it is, faults included; it draws no planned fix.
+`opc-memory` (the Desk's commands in `scripts/oc_desk.py`, `scripts/memory/desk_records.py`, `scripts/memory/seats.py`,
+`scripts/memory/manager_turns.py`), `opc-desk-rulings` ([ruling store & read paths](opc-desk-rulings.md)), with
+`opc-engine` for the keeper and its store, and `opc-mail` for the mailbox every ruling is committed to (the Desk itself
+takes no `writer.lock` since the D-4 cutover; the exporter's own turn on it: [opc-export](opc-export.md)). The memory's
+stores: [opc-memory](opc-memory.md).
+**Committed source identity (Production Before vs. Staging — read before citing):**
+- **Production Before (the running architecture drawn in the four diagrams below):** `origin/main` at
+  `2e344e4ea961fde37764cc54e2d5cafd426c46a8` (tree `c6eb9bb15657e89505a3ffd689638ef7a72792d5`), verified directly from
+  `git show 2e344e4ea:<path>` (post-D-4 Desk cutover, post-W2-C Mail cutover with `desk_deliveries` in `RETIRED_TABLES`,
+  W3-A Docket wiring, P4 typed Grill Me proxy tables, M1 read-only index open, and `config/claude-crunch.json` absent).
+- **Staging build (deliberately deleted or inactive paths on `d2/part2` / `origin/d2/int-w3` at
+  `6faeb5fc4c69891d85d6eaa115f0852c9766d44d`, tree `00f586742e12c329da53db7191d108b72cd18013`):** the staging line is a
+  partly migrated build and **does NOT run the inbox-batch or `engine.seats.batch` Desk-offer flow drawn below**.
+  Section 0 lists every deleted module and intentionally unported import on `d2/part2` so no specification or audit mixes
+  the running production Before (`2e344e4ea`) with the inactive staging build (`6faeb5fc4`).
+This document draws the architecture as it is on `origin/main` (`2e344e4ea`), faults included, plus the exact staging
+boundary on `d2/part2` (`6faeb5fc4`); it draws no unimplemented After.
 **Scope:** how a batch of inbox items reaches a Desk seat (the engine's Desk start), what the Desk's commands write
 and read (`desk rule`, `desk close` and the other fates, `desk finish`, `desk cards --open`, `desk settled`,
-`desk history`, `desk wake`, `desk explain`), where their writes queue, and the engine's retention, which runs in the
-same keeper pass. How the Desk rules: `docs/memory.md`, *The Desk acts as the Manager*.
+`desk history`, `desk wake`, `desk explain`, `desk ask-proxy`, `desk conversation`), where their writes queue, and the
+engine's retention, which runs in the same keeper pass. How the Desk rules: `docs/memory.md`, *The Desk acts as the
+Manager*.
 
-## What makes a Mail-bound inbox item visible
+## 0. Staging boundary on `d2/part2` (`origin/d2/int-w3` at `6faeb5fc4`): deliberately deleted and inactive paths
+
+On the Destination 2 staging line (`b39b91edf` and after, verified at `6faeb5fc4`), earlier units deliberately deleted
+legacy engine modules and rebuilt `Mail`, `oc_steer`, `ProgRecords`, `Store`, and `Room` ahead of the Desk/F6 unit.
+**Nothing in the `engine.seats.batch` or legacy inbox-delivery pipeline runs on `6faeb5fc4`.**
+
+```mermaid
+flowchart TB
+    subgraph PROD["Production Before · origin/main 2e344e4ea (running; drawn in §§1-5 below)"]
+        direction LR
+        P_STEER["oc_steer.run_inbox + oc_inbox_agent<br/>engine.seats.{queue,policy,batch,offer_wrapper}"]
+        P_KEEP["engine.keeper.Keeper + engine.meta.*<br/>switchboard/watches.py"]
+        P_DESK["oc_desk.py + engine.desk.{store,sweep}<br/>legacy engine.msg.Mail + engine.dk.Docket"]
+        P_STEER --> P_KEEP --> P_DESK
+    end
+    subgraph STAGE["Staging line · d2/part2 6faeb5fc4 (partial migration; NOT running Desk delivery)"]
+        direction TB
+        S_DEL["DELETED by Unit 8 8c (b39b91edf) &amp; Unit 4/5:<br/>scripts/engine/seats/* except __init__.py &amp; forks.py<br/>(batch.py, policy.py, queue.py, offer_wrapper.py, watch.py, health.py, ...)<br/>scripts/engine/meta/* (all 19 files incl. rules.py, index.py, vocab.py, opencode.py)<br/>oc_steer.run_inbox · ProgRecords.{seal,record_stop,scheduled_wait} · Room.{desk_cards,mail_health}"]
+        S_REBUILT["REBUILT / KEPT on 6faeb5fc4:<br/>engine.store (desk:3 kept; seats.queue/msg/dk/meta.*/sb.* retired;<br/>module 'seats' restricted to seats_fork_reports &amp; seats_fork_programs)<br/>engine.msg.Mail + oc_steer.py (rebuilt on core state.messages)<br/>Room.rulings (direct RO desk_rulings + 4 child tables, delivery=None)<br/>engine.desk.schema (desk:3) + pure ruling_to_dict"]
+        S_INACT["DELIBERATELY INACTIVE / UNPORTED (left for owning F6 / U8-P8 units):<br/>oc_desk.py (:42 from engine.seats import Seats; :335/:346/:819 legacy Mail/Seats;<br/>:470/:503/:510 from engine.seats import batch; :1737 engine.meta.opencode)<br/>engine/desk/store.py (:216 seats.watch; :482 Seats; :766 seats.batch.confirm_offer)<br/>engine/desk/sweep.py (:50-62 seats_batches; :87 engine.meta.index)<br/>engine/keeper.py · oc_inbox_agent.py · switchboard/watches.py<br/>program_cards.{stop,scheduled_wait,typed_wait} · oc_card.wait · oc_engine.desk_health_reading · memory/seats.start_seat"]
+    end
+    PROD -.-|"separated by committed source identity;<br/>never conflate as one baseline"| STAGE
+```
+
+| Seam path | Production Before (`origin/main` `2e344e4ea`) | Staging (`d2/part2` `6faeb5fc4`) | Owning change / disposition |
+|---|---|---|---|
+| `scripts/engine/seats/batch.py`, `policy.py`, `queue.py`, `offer_wrapper.py`, `watch.py`, `health.py`, `address.py`, `tenures.py`, `duties.py`, `handover.py`, `recover.py`, `roles.py`, `clock.py`, `mirror.py`, `migrate.py`, `forks_migrate.py`, `tenures_backfill.py` | Present and running (inbox queue, delivery table, Desk offers, `confirm_offer`) | **Deleted** (`scripts/engine/seats/` holds only `__init__.py` and `forks.py`) | Deleted by Unit 8 8c (`fb807528b`, merged `b39b91edf`) |
+| `scripts/engine/meta/*` (all 19 files: `rules.py`, `index.py`, `holds.py`, `opencode.py`, `records.py`, `vocab.py`, …) | Present and running (`open_waits`, `milestone_verdict`, `rebuild_reading`, `index.session`, `opencode.outcome`, `vocab.get_kind`) | **Deleted** | Deleted by Unit 8 8c (`fb807528b`, merged `b39b91edf`) |
+| `scripts/oc_steer.py` (`run_inbox`) & `scripts/engine/msg/store.py` (`Mail`) | `run_inbox` enqueues into `seats+msg`; `Mail(store, Seats(store), desk_mirror=mirror_mail)` over `msg_messages` | **Rebuilt** (`run_inbox` deleted; `oc_steer` sends directly via rebuilt `Mail(store, *, clock=...)` on core `state.messages`, no `ensure`/`Seats`/`desk_mirror`/`require_live`) | Unit 4 4a (`9596efd87`, merged `4c62de795`) |
+| `scripts/engine/store.py` (`SCHEMA_CODE_VERSIONS`, `_EXACT_MODULE_TABLES`, `ENGINE_SCHEMA` step 10) | Admits `seats_*`, `meta_*`, `sb_*`, `msg_*`, `dk_*`, `engine_once`/`engine_heartbeat`/`engine_events` | `desk:3` **kept**; `seats.queue`/`seats.tenures`/`seats.waits`/`meta.*`/`sb.*`/`msg`/`strand`/`dk`/`prog.bookkeeping`/`prog.rows` marked `retired`; `seats` writes restricted to `{seats_fork_reports, seats_fork_programs}`; step 10 drops cut `engine_*` tables | Unit 2 (`b8eda16c1`, `1c9d6cf80`) |
+| `scripts/engine/prog/store.py` (`ProgRecords`) | Owns `seal` (`prog+seats+msg+dk+desk`), `record_stop`, `upsert_decision_wait`, `schedule_wait` | Narrowed to 7 `EXTENDED_KINDS` (`seal`, stop, and wait writers removed; `prog/{bookkeeping,rows,*_migrate}.py` deleted) | Unit 5 (`74db4398c`, `de0a444ee`) |
+| `scripts/engine/room.py` (`desk_cards`, `rulings`, `cards`, `mail_health`) | `Room.desk_cards`, `Room.rulings` (via `Desk`), `Room.cards` (with Desk compatibility), `Room.mail_health` | `desk_cards` and `mail_health` **removed**; `cards` reads `prog_cards` only; `Room.rulings` **rebuilt** as direct RO `desk_rulings` + 4 child tables (`delivery=None`) | Unit 2 2b (`16eec8310`, merged `1c9d6cf80`) |
+| `scripts/oc_desk.py` | Running CLI for all `oc.sh desk` commands | **Inactive / unported** on staging: top-level `from engine.seats import Seats` (`:42`) fails on import; `_open_live_desk` (`:335`), `_open_docket_and_mail` (`:346`), `cmd_wake` (`:819`) call legacy `Mail`/`Seats`; `cmd_run` imports deleted `engine.seats.batch` (`:470`, `:503`, `:510`); proxy OpenCode wait imports deleted `engine.meta.opencode.outcome` (`:1737`) | Left for owning F6 / U8-P8 unit |
+| `scripts/engine/desk/store.py` & `scripts/engine/desk/sweep.py` | Running Desk authority and 1-minute sweep | **Partially inactive / unported**: `Desk.reader()`/`ruling_to_dict` avoid `seats` imports, but `store.py` has lazy imports of deleted `seats.watch` (`:216`), `Seats` (`:482`), and `seats.batch.confirm_offer` (`:766`) plus legacy `msg_messages`/`("desk","msg")` writes; `sweep.py` reads `seats_batches` (`:50–62`) and imports deleted `engine.meta.index` (`:87`) | Left for owning F6 / U8-P8 unit |
+| `scripts/engine/keeper.py`, `scripts/oc_inbox_agent.py`, `scripts/engine/switchboard/watches.py`, `scripts/program_cards.py` (`stop`/`scheduled_wait`/`typed_wait`), `scripts/oc_card.py` (`wait`), `scripts/oc_engine.py` (`desk_health_reading`), `scripts/memory/seats.py` (`start_seat`), `scripts/engine/dk/store.py` | Running on `origin/main` `2e344e4ea` | **Inactive / unported** on staging: import deleted `engine.seats.*` / `engine.meta.*` (`keeper.py:91–99,305–306`; `oc_inbox_agent.py:117`; `watches.py:48–52`; `program_cards.py:1457,1512,1546`; `memory/seats.py:112,153`), call removed `Room.mail_health` (`oc_engine.py:965`), or target retired `dk`/`msg` schemas | Left for their owning Destination 2 units |
+
+## 1. What makes a Mail-bound inbox item visible (Production Before · `origin/main` `2e344e4ea`)
 
 Inbox steers reserve only their display number before external record capture, then commit the item and its Mail
 row together through `queue.commit_inbox_enqueue`. The item remains `sending`, bound by integer
@@ -40,7 +85,7 @@ The three mirrors are independent and declared upfront, not an `if/elif` choice.
 Local synchronous check-in / relay / alert / ring items retain guarded `oc_inbox_agent.arrived`; Mail never calls it.
 Desk and Docket closure only match a DR `about` on ruling-kind or Desk-sent Mail, never a user's inbox reference.
 
-## The inbox's side: who covers, what is classed how, and the batch window (at `28dab6a91`)
+## 2. The inbox's side: who covers, what is classed how, and the batch window (Production Before · `origin/main` `2e344e4ea`)
 
 The sections above and below start where an item is already in the queue or a batch is already composed. What puts a message there, and what the inbox seat does with it before the engine's Desk start:
 
@@ -73,7 +118,7 @@ flowchart TD
 - **Items that never ride Mail.** A check-in, a pending relay, an alert or a ring is admitted by `oc_inbox_agent.admit` through `queue.admit` as a local synchronous item. A ring's class is the delivery table's for its event and program: at once (an urgent item the keeper sends to the primary on its next pass; a question ring is offered to the Desk first), batch (held), or log only (journalled).
 - **The window.** `_compose` opens a window when items wait without one, and composes at its due time or at once when an item is `urgent`; an item unseen for twice the nudge duty's interval is held as unseen. The 20-minute and 10-minute rules are the inbox's own overdue reading (`oc_inbox_agent.status`).
 
-## The engine's Desk start: detached child, reconciled across passes (P3 E3.1)
+## 3. The engine's Desk start: detached child, reconciled across passes (Production Before · `origin/main` `2e344e4ea`)
 
 The keeper (`engine.keeper.Keeper`) runs one serial pass every 5 s for every program: intents, Meta, holds, the
 Switchboard, recovery, the standing seats' duties, and hourly housekeeping. The inbox role's batch duty
@@ -135,11 +180,11 @@ sequenceDiagram
 - **No `writer.lock` or run-folder scan at Desk start:** `oc_desk.main` runs zero repair preamble; `cmd_run` never
   reads older run folders and never touches `writer.lock`.
 
-## The engine's retention, in the same pass
+## 4. The engine's retention, in the same pass (Production Before · `origin/main` `2e344e4ea`)
 
-`Keeper._housekeeping` (`scripts/engine/keeper.py:798–831, :966–975`) runs at most one ready retention step or hourly piece per keeper pass in round-robin (`_build_housekeeping_slots`). At `28dab6a91`, the slot registry holds **9 stepped `_RetentionSlot`s** — `seats:recoveries` (7 days), `meta:sessions` (30 days, expression index on `COALESCE(recency, created, 0)`), settled `engine:once` (7 days), `engine:events` (30 days), `mail:retention`, `prog:boom_runs` (30 days), `prog:bookkeeping_items` (90 days), `prog:bookkeeping_journals` (90 days, queuing at most one detached `oc.sh room bookkeeping reclaim` child tracked via `bookkeeping-reclaim.json`), and `alloc:retention` (limit 50, queuing at most one detached `oc.sh room allocator reclaim-artifacts` child) — plus **`6 + len(queue_roles)` isolated `_PieceSlot`s**: each queue-bearing role's `seats:queue:<role>` (`queue.edit` prune), `seats:policy` (`policy.prune`), `seats:offers` (`Seats.prune_offers` / `batch.prune_offer_folders`), `switchboard` (`Switchboard.housekeeping`), `meta:history` (`Meta.housekeeping_history`), `meta:kinds` (`Meta.housekeeping_kinds_step`, 500-row `ap`-ordered batches over the hourly snapshot), and `prog:boom_blobs` (`Boom.sweep_idle_blobs`, queuing detached `oc.sh boom reclaim`). **There is no Marks slot in `_build_housekeeping_slots`** (`engine/mark` has no age-based keeper retention). Each stepped rule deletes at most 500 rows chosen from at most 2,000 bare-index entries in `(age, rowid)` order inside one `BEGIN IMMEDIATE … COMMIT`, resumes after its last examined key, restarts from the oldest key only on exhaustion, and sleeps one hour after a zero-delete cycle.
+`Keeper._housekeeping` (`scripts/engine/keeper.py:798–831, :966–975` on `origin/main` `2e344e4ea`; inactive on `d2/part2` `6faeb5fc4` where `engine/meta/*`, `engine/seats/*` except `forks`, and `prog/{bookkeeping,rows}` are deleted) runs at most one ready retention step or hourly piece per keeper pass in round-robin (`_build_housekeeping_slots`). At `2e344e4ea`, the slot registry holds **9 stepped `_RetentionSlot`s** — `seats:recoveries` (7 days), `meta:sessions` (30 days, expression index on `COALESCE(recency, created, 0)`), settled `engine:once` (7 days), `engine:events` (30 days), `mail:retention`, `prog:boom_runs` (30 days), `prog:bookkeeping_items` (90 days), `prog:bookkeeping_journals` (90 days, queuing at most one detached `oc.sh room bookkeeping reclaim` child tracked via `bookkeeping-reclaim.json`), and `alloc:retention` (limit 50, queuing at most one detached `oc.sh room allocator reclaim-artifacts` child) — plus **`6 + len(queue_roles)` isolated `_PieceSlot`s**: each queue-bearing role's `seats:queue:<role>` (`queue.edit` prune), `seats:policy` (`policy.prune`), `seats:offers` (`Seats.prune_offers` / `batch.prune_offer_folders`), `switchboard` (`Switchboard.housekeeping`), `meta:history` (`Meta.housekeeping_history`), `meta:kinds` (`Meta.housekeeping_kinds_step`, 500-row `ap`-ordered batches over the hourly snapshot), and `prog:boom_blobs` (`Boom.sweep_idle_blobs`, queuing detached `oc.sh boom reclaim`). **There is no Marks slot in `_build_housekeeping_slots`** (`engine/mark` has no age-based keeper retention). Each stepped rule deletes at most 500 rows chosen from at most 2,000 bare-index entries in `(age, rowid)` order inside one `BEGIN IMMEDIATE … COMMIT`, resumes after its last examined key, restarts from the oldest key only on exhaustion, and sleeps one hour after a zero-delete cycle.
 
-## The Desk seat's commands
+## 5. The Desk seat's commands (Production Before · `origin/main` `2e344e4ea`)
 
 ```mermaid
 flowchart TB
@@ -190,7 +235,7 @@ work.
 | `desk cards --open`, `desk settled --since`, `desk history --since`/`--id`, `desk conversation` | `Desk.reader` (read-only), the partial indexes `desk_rulings_open_cards` and `desk_rulings_settled`, and `_report_view` for history's JSON | read-only | none | N/A |
 | `desk wake --at` | the body file; `Mail.require_live()` | one `msg_messages` row `kind='wake'` with `not_before` | its own `not_before` | nothing is sent before it; no shell file, timer or second store is written |
 | `desk explain DR-…` | the ruling through the same `Desk.reader` read as `desk history --id` | read-only | none | a missing id prints `· no such ruling` and exits 1; no caller gate, report configuration or writer is consulted |
-| `desk explain --write-report [DR-…]` | the enrolled runs (`desk_runs.explain_*`) or the named rulings, the ruling's report | `desk_rulings.report_*` and its `desk_seq_log` witness | the report model's turn | `desk_reports_auto: false` leaves every enrolled run owed; named ids still run |
+| `desk explain --write-report [DR-…]` | the enrolled runs (`desk_runs.explain_*`) or the named rulings, the ruling's report, `claude_crunch.policy()` (`config/claude-crunch.json` absent at `2e344e4ea`, so automatic reports are enabled unless restored) | `desk_rulings.report_*` and its `desk_seq_log` witness | the report model's turn | `desk_reports_auto: false` leaves every enrolled run owed; named ids still run |
 | `desk run` | modes, Dan's recent turns; CAS `offering(T) → claimed(T)` when offered | the run row, `batch.json`/`conversation.md` and the seat's drafts scratch, CAS `claimed(T) → accepted(T) \| released(T)` | the seat's start (`message_uuid=first_input_uuid`) | lost claim → exit 1, no seat started, the run row `withdrawn`; `SeatError` → exit 3, `released`, recorded on the run |
 
 **Where the Desk's writes queue: the Mail mailbox.** A delivering ruling, a card notice and a wake are each one
@@ -203,27 +248,35 @@ row, re-resolves the recipient and pins the holder inside its own `BEGIN IMMEDIA
 the row leaves it `held`/`returned`; a fate supersedes an unsent row rather than re-sending it. Nothing writes
 `requests/active/` or `open-cards.json`, and the retired `desk_deliveries` rows are never claimed, retried or spawned.
 
-**W2-B: the ruling's delivery is a mailbox row, not a seam.** `Desk.commit_ruling` and `Desk.finish_run` commit the
+**Post-W2-C production state (`origin/main` `2e344e4ea`):** `Desk.commit_ruling` and `Desk.finish_run` commit the
 Desk rows and the ruling's `msg_messages` row (`kind='ruling'`, `when='now'` by default, `--when idle` the explicit
-opt-in, `key='desk:…'`, `wake_landed=0`) in ONE atomic `("desk", "msg")` transaction, and the delivery state the Desk
-prints is read back from `engine.desk.{message_key, delivery_valid, project_delivery_state, mirror_mail}` (the
-`round(s*1000)` sequence witness and `desk_seq_log`, including `'held'` and `'returned'`). The retired owners are
-`DeliverySeam` and `engine/desk/delivery.py`, `oc_desk.cmd_deliver`, `Desk.resolve_legacy_delivery` and the sweep's
-delivery loop; the offer-transfer, explain-run and abandoned-run sweep work stays, and `desk_deliveries` is dropped
-at W2-C. A deferred Desk wake is now a row — `oc.sh desk wake --at <ISO-UTC>` sets `not_before` — never a
-`desk-wakes/*.sh` file.
+opt-in, `key='desk:…'`, `wake_landed=0`) in ONE atomic `("desk", "msg")` (or `("desk", "dk", "msg")`) transaction, and
+the delivery state the Desk prints is read back from `engine.desk.{message_key, delivery_valid, project_delivery_state,
+mirror_mail}` (the `round(s*1000)` sequence witness and `desk_seq_log`, including `'held'` and `'returned'`).
+`DeliverySeam`, `engine/desk/delivery.py`, `engine/desk/migrate.py`, `oc_desk.cmd_deliver`,
+`Desk.resolve_legacy_delivery`, and the sweep's delivery loop are retired; `desk_deliveries` is in `RETIRED_TABLES`
+with `desk_rulings` and `desk_runs` foreign keys cleaned up; the offer-transfer, explain-run, and abandoned-run sweep
+work stays. A deferred Desk wake is a row — `oc.sh desk wake --at <ISO-UTC>` sets `not_before` — never a
+`desk-wakes/*.sh` file. *(On staging `d2/part2` `6faeb5fc4`, `Mail` is rebuilt on core `state.messages` and legacy
+`msg` is marked `retired` in `SCHEMA_CODE_VERSIONS`; see §0.)*
 
-## Where it is fragile today
+## Where it is fragile in Production Before (`origin/main` `2e344e4ea`)
 
-- **Meta's hourly snapshot read still stalls one pass:** while E3.2 bounds every retention and record-carrier write transaction to <= 500 rows per pass, the once-hourly `records.read_snapshot` read of the ~260 MiB Workflowy JSON snapshot off `/mnt/c` still runs inside one keeper pass (~5–7 s).
+- **Meta's hourly snapshot read still stalls one pass:** while E3.2 bounds every retention and record-carrier write transaction to <= 500 rows per pass, the once-hourly `records.read_snapshot` read of the ~260 MiB Workflowy JSON snapshot off `/mnt/c` still runs inside one keeper pass (~5–7 s). *(On `d2/part2` `6faeb5fc4`, `engine/meta/*` is deleted and `Keeper` is inactive; see §0.)*
 
-Code: `scripts/engine/keeper.py` (`Keeper`, `Keeper.run_pass`, `Keeper._housekeeping`),
+Code (Production Before at `origin/main` `2e344e4ea`; items marked `[deleted on d2/part2]` or `[inactive on d2/part2]`
+follow §0 at `6faeb5fc4`): `scripts/engine/keeper.py` (`Keeper`, `Keeper.run_pass`, `Keeper._housekeeping`) `[inactive on d2/part2]`,
 `scripts/engine/seats/batch.py` (`advance`, `_send`, `offer_to_desk`, `_offer`, `_desk`, `reconcile_offers`,
 `confirm_offer`, `claim_offer`, `accept_offer`, `release_offer`, `prune_offer_folders`, `DESK_TIMEOUT`,
-`DESK_CLAIM`), `scripts/engine/seats/offer_wrapper.py`, `scripts/engine/seats/__init__.py` (`Seats.housekeeping`,
-`Seats.prune_offers`), `scripts/engine/meta/index.py` (`prune`), `scripts/oc_desk.py` (`main`, `cmd_run`,
-`cmd_status`, `cmd_rule`, `cmd_fate`, `cmd_finish`, `cmd_wake`, `cmd_cards`, `cmd_settled`, `cmd_history`,
-`cmd_explain`, `cmd_conversation`, `cmd_mode`, `cmd_ask_proxy`, `cmd_sweep`, `cmd_import_legacy`, `ingest_level5`),
-`scripts/engine/desk/` (`Desk`, `sweep`, `delivery_valid`, `project_delivery_state`, `mirror_mail`, `message_key`),
-`scripts/engine/msg/` (`Mail`, `MailWorker`), `scripts/memory/l45_files.py`, `scripts/memory/retention.py`
-(`trim_desk_runs`).
+`DESK_CLAIM`) `[deleted on d2/part2]`, `scripts/engine/seats/offer_wrapper.py` `[deleted on d2/part2]`,
+`scripts/engine/seats/policy.py` `[deleted on d2/part2]`, `scripts/engine/seats/queue.py` `[deleted on d2/part2]`,
+`scripts/engine/seats/__init__.py` (`Seats.housekeeping`, `Seats.prune_offers` `[deleted on d2/part2; exports forks only]`),
+`scripts/engine/meta/index.py` & `scripts/engine/meta/rules.py` `[deleted on d2/part2]`,
+`scripts/oc_steer.py` (`run_inbox` `[deleted on d2/part2]`),
+`scripts/oc_inbox_agent.py` `[inactive on d2/part2]`,
+`scripts/oc_desk.py` (`main`, `cmd_run`, `cmd_status`, `cmd_rule`, `cmd_fate`, `cmd_finish`, `cmd_wake`, `cmd_cards`,
+`cmd_settled`, `cmd_history`, `cmd_explain`, `cmd_conversation`, `cmd_mode`, `cmd_ask_proxy`, `cmd_sweep`,
+`cmd_import_legacy`, `ingest_level5`) `[inactive on d2/part2]`,
+`scripts/engine/desk/` (`Desk`, `sweep`, `delivery_valid`, `project_delivery_state`, `mirror_mail`, `message_key`) `[partially inactive on d2/part2; schema desk:3 kept]`,
+`scripts/engine/msg/` (`Mail` `[rebuilt on d2/part2 over core state.messages]`, `MailWorker`),
+`scripts/memory/l45_files.py`, `scripts/memory/retention.py` (`trim_desk_runs`).
