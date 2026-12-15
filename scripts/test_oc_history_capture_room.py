@@ -256,6 +256,19 @@ def test_normalize_role_none_stays_none_for_subagent_kind():
         h.normalize_role('invented role')
 
 
+def test_unreadable_optional_subagent_metadata_does_not_drop_conversation_bytes(world):
+    transcript(world)
+    child = jsonl(world.projects / 'project' / NATIVE / 'subagents/agent-native.jsonl',
+                  [prompt('The native conversation still exists')])
+    child.with_suffix('.meta.json').write_text('{')
+    result = copy(world)
+    assert result['archived'] == 2 and result['failed'] == 0
+    stored, turns = h.stored_turns(world.con, CC + '/agent-native')
+    assert turns[0]['text'] == 'The native conversation still exists'
+    assert json.loads(stored['notes_json'])['metadata_error']
+    assert result['facts_error'][0]['source'] == 'optional Claude metadata'
+
+
 def test_opencode_session_chain_unrowed_child_copies_no_role_socket_or_cwd(world):
     child = 'ses_child12345678'
     world.client.infos = [info(child, SID), info()]

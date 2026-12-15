@@ -1,5 +1,6 @@
 """Exercise the real unit renderers and installer with a fake systemd and a temporary unit directory."""
 import json
+import re
 import stat
 import subprocess
 from types import SimpleNamespace
@@ -195,16 +196,34 @@ def test_history_status_reports_timer_separately_from_last_capture(systemd, monk
     check('disabled')
 
 
-def test_render_census_unit_includes_s11_source_prune_step(systemd, tmp_path):
-    rendered = units._render_units()
-    census_service = rendered['oc-census.service']
-    canonical = units.stable_entry('scripts/oc.sh', origin=units.__file__)
-    exec_lines = [line for line in census_service.splitlines() if line.startswith('ExecStart=')]
-    assert exec_lines[0] == f'ExecStart=-/usr/bin/timeout 1800 /bin/bash "{canonical}" step --pack'
-    assert exec_lines[1] == f'ExecStart=-/usr/bin/timeout 600 /bin/bash "{canonical}" source prune --worktrees'
-    assert exec_lines[2] == f'ExecStart=/bin/bash "{canonical}" census'
-    assert 'source prune --e-worktrees' in exec_lines[3]
-    assert '/var/lib/opencode-companion/runtime' not in census_service
+def test_units_declare_type_and_one_literal_deadline_with_basis():
+    for name, kind, key, floor in (
+        ('oc-history-capture.service', 'oneshot', 'TimeoutStartSec', 3600),
+        ('oc-history-sweep.service', 'oneshot', 'TimeoutStartSec', 14400),
+        ('oc-archive-daily.service', 'exec', 'RuntimeMaxSec', 72000),
+    ):
+        lines = (units.HERE / 'systemd' / name).read_text().splitlines()
+        assert f'Type={kind}' in lines
+        values = [line for line in lines if line.startswith(key + '=')]
+        assert len(values) == 1
+        value = values[0].split('=', 1)[1]
+        assert re.fullmatch(r'[0-9]+', value) and int(value) >= floor
+        assert lines[lines.index(values[0]) - 1].startswith('# deadline basis:')
+        assert 'INVOCATION_ID=' in lines[lines.index(values[0]) - 1]
+        assert [line for line in lines if line.startswith('TimeoutStopSec=')] == [
+            'TimeoutStopSec=' + value]
+        assert lines.count('ExecStopPost=/bin/bash "@OC_SH@" engine stopped') == 1
+        assert not any(line.startswith('RuntimeMaxSec=') for line in lines) if kind == 'oneshot' else (
+            not any(line.startswith('TimeoutStartSec=') for line in lines))
+
+
+def test_no_other_timeout_key_wrapper_or_exittype():
+    forbidden = re.compile(
+        r'^(TimeoutSec|JobTimeoutSec|JobRunningTimeoutSec|WatchdogSec|ExitType|OnFailure)=|/usr/bin/timeout',
+        re.M)
+    for name in ('oc-history-capture', 'oc-history-sweep', 'oc-archive-daily'):
+        for suffix in ('.service', '.timer'):
+            assert forbidden.search((units.HERE / 'systemd' / (name + suffix)).read_text()) is None
 
 
 def test_systemctl_and_sudo_have_no_subprocess_timeout_and_fail_loudly(tmp_path, monkeypatch):

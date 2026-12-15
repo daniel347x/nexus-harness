@@ -23,6 +23,7 @@ import os
 from pathlib import Path
 import re
 import sqlite3
+import stat
 import sys
 import tarfile
 import tempfile
@@ -630,31 +631,47 @@ class Sources:
     #   id=opc-history@Sources.transcripts,
     #   slice_labels=opc-history,opc-engine-stores,
     #   kind=ast,
-    #   comment=Discover native Claude transcript bytes and internal subagent archive geometry only; meta descriptions and tool links are display data, never managed attribution or lifecycle.,
+    #   comment=Enumerate native Claude byte paths with loud directory read failures; optional metadata errors remain explicit display facts without blocking conversation capture, and internal geometry supplies archival keys only, never managed attribution or lifecycle.,
     # ]
     def transcripts(self, *, refresh=False):
         found = {}
-        for path in sorted(self.projects.glob('*/*.jsonl')):
-            try:
-                native = str(uuid.UUID(path.stem))
-            except ValueError:
+        for project in sorted(self.projects.iterdir()):
+            if not stat.S_ISDIR(project.stat().st_mode):
                 continue
-            key = 'claude:cc-' + native
-            found[key] = Transcript(key, path, native)
-        for path in sorted(self.projects.glob('*/*/subagents/agent-*.jsonl')):
-            try:
-                native = str(uuid.UUID(path.parent.parent.name))
-            except ValueError:
-                continue
-            parent, labels = 'claude:cc-' + native, {}
-            try:
-                labels = json.loads(path.with_suffix('.meta.json').read_text(encoding='utf-8'))
-            except FileNotFoundError:
-                pass
-            if not isinstance(labels, dict):
-                raise ValueError(f'{path}: subagent metadata is not an object')
-            key = parent + '/' + path.stem
-            found[key] = Transcript(key, path, native, parent, labels)
+            for entry in sorted(project.iterdir()):
+                mode = entry.stat().st_mode
+                if stat.S_ISREG(mode) and entry.suffix == '.jsonl':
+                    try:
+                        native = str(uuid.UUID(entry.stem))
+                    except ValueError:
+                        continue
+                    key = 'claude:cc-' + native
+                    found[key] = Transcript(key, entry, native)
+                elif stat.S_ISDIR(mode):
+                    try:
+                        native = str(uuid.UUID(entry.name))
+                    except ValueError:
+                        continue
+                    try:
+                        children = sorted((entry / 'subagents').iterdir())
+                    except FileNotFoundError:
+                        continue
+                    for path in children:
+                        if not path.name.startswith('agent-') or path.suffix != '.jsonl':
+                            continue
+                        if not stat.S_ISREG(path.stat().st_mode):
+                            continue
+                        parent, labels = 'claude:cc-' + native, {}
+                        try:
+                            labels = json.loads(path.with_suffix('.meta.json').read_text(encoding='utf-8'))
+                        except FileNotFoundError:
+                            pass
+                        except (OSError, ValueError) as error:
+                            labels = {'metadata_error': f'{type(error).__name__}: {error}'}
+                        if not isinstance(labels, dict):
+                            labels = {'metadata_error': 'subagent metadata is not an object'}
+                        key = parent + '/' + path.stem
+                        found[key] = Transcript(key, path, native, parent, labels)
         return found
 
     def child_links(self):
@@ -713,20 +730,22 @@ def _opened_room(room=None):
 #   id=opc-history@compact_facts,
 #   slice_labels=opc-history,
 #   kind=ast,
-#   comment=Read optional compact facts through usage_db_turns or an explicitly injected reader without host receipts; unexpected failures are explicit facts_error entries while the native conversation body still archives.,
+#   comment=Read optional compact facts from native or validated original transcript bytes through usage_db_turns or an injected reader without host receipts; unexpected failures are explicit facts_error entries while conversation body capture stays independent.,
 # ]
 def compact_facts(backend, key, *, path=None, record=None, info=None,
-                  messages=None, sources=None, errors=None, facts_reader=None):
+                  messages=None, sources=None, errors=None, facts_reader=None,
+                  transcript_bytes=None, source='live'):
     try:
         if facts_reader is None:
             import usage_db_turns as facts_reader
         sid = key.split(':', 1)[1]
         if backend == 'claude':
-            with Path(path).open('rb') as stream:
+            stream = io.BytesIO(transcript_bytes) if transcript_bytes is not None else Path(path).open('rb')
+            with stream:
                 result = facts_reader.claude_facts(
-                    stream, sid, subagent='/agent-' in sid)
+                    stream, sid, subagent='/agent-' in sid, source=source)
         elif backend == 'opencode':
-            result = facts_reader.opencode_facts(sid, info, messages)
+            result = facts_reader.opencode_facts(sid, info, messages, source=source)
         else:
             return None
         result.pop('warnings', None)
@@ -744,6 +763,41 @@ def _facts_row(key, facts):
             'body': zlib.compress(raw, 6), 'sha256': hashlib.sha256(raw).hexdigest()}
 
 
+def _original_facts(con, row, settings, errors):
+    """Recover optional facts from the exact validated Claude or OpenCode original."""
+    if row['backend'] not in ('claude', 'opencode'):
+        return None
+    main = row
+    if row['backend'] == 'claude' and row['parent_key'] is not None:
+        main = con.execute('SELECT * FROM sessions WHERE key=?', (row['parent_key'],)).fetchone()
+        if main is None:
+            raise ValueError('the original parent is not archived')
+    original = read_original(original_path(settings, main))
+    if row['backend'] == 'opencode':
+        if opencode_witness(original['info'], original['messages']) != row['witness']:
+            raise ValueError('the original witness differs from the archived capture')
+        return compact_facts('opencode', row['key'], info=original['info'],
+            messages=original['messages'], source='original', errors=errors)
+    witness = original['manifest']['witnesses'][row['key']]
+    if witness != json.loads(row['witness']):
+        raise ValueError('the original witness differs from the archived capture')
+    ref = session_ids.parse_session_id(row['id'])
+    suffix = (ref.native_id + '/subagents/agent-' + ref.agent_id + '.jsonl'
+              if ref.agent_id is not None else ref.native_id + '.jsonl')
+    names = [name for name in original['transcripts']
+             if '/'.join(name.split('/')[2:]) == suffix]
+    if len(names) != 1:
+        raise ValueError('the original does not identify exactly one transcript')
+    return compact_facts('claude', row['key'], transcript_bytes=original['members'][names[0]],
+                         source='original', errors=errors)
+
+
+# @beacon[
+#   id=opc-history@backfill_facts,
+#   slice_labels=opc-history,
+#   kind=ast,
+#   comment=Explicitly fill missing optional facts from a matching native witness or the exact validated Claude or OpenCode original; report source errors, preserve bodies and legacy authorship, and mark the affected backup period stale in the same transaction.,
+# ]
 def backfill_facts(con, settings, *, sources=None, batch=20, limit=None):
     """Explicit optional-facts backfill; no live attribution or speaker backfill."""
     sources = Sources() if sources is None else sources
@@ -753,22 +807,24 @@ def backfill_facts(con, settings, *, sources=None, batch=20, limit=None):
     report = {'written': 0, 'facts_error': [], 'no_source': []}
     for row in rows:
         try:
-            if sources.live_witness(row) != row['witness']:
-                report['no_source'].append(row['key'])
-                continue
-            if row['backend'] == 'claude':
-                transcript = sources.transcripts()[row['key']]
-                facts = compact_facts('claude', row['key'], path=transcript.path,
-                                      errors=report['facts_error'])
-            elif row['backend'] == 'opencode':
-                info = sources.opencode_session(row['id'])
-                messages = sources.opencode_messages(row['id'])
-                facts = compact_facts('opencode', row['key'], info=info,
-                                      messages=messages, errors=report['facts_error'])
-            else:
-                report['no_source'].append(row['key'])
-                continue
+            facts = None
+            try:
+                if sources.live_witness(row) == row['witness']:
+                    if row['backend'] == 'claude':
+                        transcript = sources.transcripts()[row['key']]
+                        facts = compact_facts('claude', row['key'], path=transcript.path,
+                                              errors=report['facts_error'])
+                    elif row['backend'] == 'opencode':
+                        info = sources.opencode_session(row['id'])
+                        messages = sources.opencode_messages(row['id'])
+                        facts = compact_facts('opencode', row['key'], info=info,
+                                              messages=messages, errors=report['facts_error'])
+            except Exception as error:
+                report['facts_error'].append({'key': row['key'], 'source': 'live', 'error': str(error)})
             if facts is None:
+                facts = _original_facts(con, row, settings, report['facts_error'])
+            if facts is None:
+                report['no_source'].append(row['key'])
                 continue
             con.execute('BEGIN IMMEDIATE')
             try:
@@ -952,7 +1008,7 @@ def _archive_row(key, backend, ident, core, reduced, **fields):
 #   id=opc-history@archive,
 #   slice_labels=opc-history,
 #   kind=ast,
-#   comment=Copy native conversation bytes with Room-only managed attribution and exact name marks; internal children receive grouping only. Explicit Neon keys use recorded transcript_path, while the complete Neon inventory remains an unresolved checkpoint 7i source, never an open-only or guessed scan.,
+#   comment=Copy native conversation bytes with Room-only attribution and exact name marks; optional display metadata errors do not block bytes, internal children receive grouping only, and explicit Neon keys use recorded transcript_path while checkpoint 7i still owns complete Neon inventory.,
 # ]
 def archive(con, selection, *, sources=None, room=None, settings=None):
     settings = oc_history_settings.load() if settings is None else settings
@@ -1021,6 +1077,10 @@ def archive(con, selection, *, sources=None, room=None, settings=None):
                     continue
                 reduced = reduce_claude(transcript.path, subagent=subagent,
                     children=links.get(key), native_uuid=transcript.native_uuid)
+                if subagent and transcript.labels.get('metadata_error') is not None:
+                    reduced.notes['metadata_error'] = transcript.labels['metadata_error']
+                    report['facts_error'].append({'key': key, 'source': 'optional Claude metadata',
+                                                  'error': transcript.labels['metadata_error']})
                 reduced.compact = compact_facts('claude', key, path=transcript.path,
                                                 errors=report['facts_error'])
                 source = ({'kind': 'claude_subagent', 'parent_uuid': transcript.native_uuid,
@@ -1218,15 +1278,53 @@ def capture(con, settings=None, *, sources=None, room=None):
         return result
 
 
+def _summary_text(value, length):
+    """Keep the existing diagnostic projection separate from full result evidence."""
+    if not isinstance(value, str):
+        value = '' if value is None else '<' + type(value).__name__ + '>'
+    return ''.join('\ufffd' if 0xD800 <= ord(char) <= 0xDFFF else char for char in value[:length])
+
+
+def _summary_failures(items):
+    projected = []
+    for item in items[:20]:
+        if isinstance(item, dict):
+            reason = item.get('reason', item.get('error', item.get('detail', item.get('source'))))
+            identities = [item[name] for name in ('key', 'id', 'source', 'period', 'feature') if name in item]
+        else:
+            reason, identities = item, []
+        projected.append({'reason': _summary_text(reason, 200), 'ids_count': len(identities),
+                          'ids': [_summary_text(value, 48) for value in identities[:3]]})
+    return projected
+
+
 def capture_summary(result):
-    return {key: result[key] for key in (
-        'state', 'archived', 'unchanged', 'skipped', 'failed', 'incomplete',
-        'deferred', 'source_counts', 'failures', 'facts_error', 'unresolved',
+    summary = {key: result[key] for key in (
+        'state', 'archived', 'unchanged', 'skipped', 'failed', 'source_counts',
         'duration_seconds') if key in result}
+    for name in ('incomplete', 'deferred'):
+        items = result.get(name, [])
+        summary[name] = len(items)
+        summary[name + '_ids'] = [_summary_text(value, 48) for value in items[:3]]
+    for name in ('failures', 'source_failures', 'facts_error', 'unresolved'):
+        items = result.get(name, [])
+        summary[name] = _summary_failures(items)
+        summary[name + '_count'] = len(items)
+    return summary
 
 
+# @beacon[
+#   id=opc-history@sweep_summary,
+#   slice_labels=opc-history,
+#   kind=ast,
+#   comment=Project the existing bounded diagnostic counts and failure samples without mutating full sweep evidence or exit truth; no plan, host inventory or growing success payload reaches stdout.,
+# ]
 def sweep_summary(result):
-    return {**capture_summary(result), 'exports': result['exports']}
+    exports = result['exports']
+    return {**capture_summary(result), 'exports': {
+        'exported': len(exports['exported']),
+        'failures': _summary_failures(exports['failures']),
+        'failures_count': len(exports['failures'])}}
 
 
 def _write_trim_status(con, settings, result=None, *, error=None):
@@ -1274,6 +1372,12 @@ def sweep(con, settings=None, *, sources=None, room=None):
             raise
 
 
+# @beacon[
+#   id=opc-history@history_log,
+#   slice_labels=opc-history,
+#   kind=ast,
+#   comment=Append a permanent History operation receipt in the configured archive directory and report write errors loudly; no rotating diagnostic or conversation-retention rule touches these receipts.,
+# ]
 def history_log(message, settings=None):
     settings = oc_history_settings.load() if settings is None else settings
     path = Path(settings.archive_path).parent / 'history-operations.log'
@@ -1978,24 +2082,24 @@ def parser():
 #   id=opc-history@main,
 #   slice_labels=opc-history,
 #   kind=ast,
-#   comment=Dispatch only rebuilt History verbs; capture and sweep use native bytes plus Room, purge and prune delegate to the pending-design refusal, and older-original restore remains concrete without host reactivation.,
+#   comment=Dispatch rebuilt History verbs; prune and purge delegate before settings are read so every live deletion reaches the named pending-design refusal, capture uses native bytes plus Room, and older-original restore never reactivates the host.,
 # ]
 def main(argv=None):
     args = parser().parse_args(argv)
     try:
         if args.verb == 'install-capture':
             return history_capture_units.install_capture_units(dry_run=args.dry_run)
+        if args.verb in ('prune', 'purge'):
+            import history_trim
+            dry = args.dry_run if args.verb == 'prune' else not args.apply
+            result = (history_trim.trim_one(args.key, dry_run=dry)
+                      if args.key is not None else history_trim.run(dry_run=dry))
+            print(compact(result))
+            return int(bool(result['failures']))
         settings = oc_history_settings.load()
         if args.verb == 'status':
             print(compact({**status(settings), 'capture_timer': history_capture_units.timer_status()}))
             return 0
-        if args.verb in ('prune', 'purge'):
-            import history_trim
-            dry = args.dry_run if args.verb == 'prune' else not args.apply
-            result = (history_trim.trim_one(args.key, settings=settings, dry_run=dry)
-                      if args.key is not None else history_trim.run(settings=settings, dry_run=dry))
-            print(compact(result))
-            return int(bool(result['failures']))
         if args.verb == 'restore':
             import history_trim
             result = history_trim.restore(args.key, settings=settings)

@@ -204,9 +204,10 @@ def _eligibility_hold(row, facts, *, con, settings, sources, exports, verify, au
                     'recorded transcript_path is not known; subagent transcripts cannot be verified', row['key'])
         subagents = Path(transcript).with_suffix('') / 'subagents'
         try:
-            if subagents.exists() and not subagents.is_dir():
-                return 'history_unverified', 'recorded subagents path is not a directory: ' + str(subagents), row['key']
-            children = sorted(subagents.glob('agent-*.jsonl')) if subagents.is_dir() else []
+            children = sorted(path for path in subagents.iterdir()
+                              if path.name.startswith('agent-') and path.suffix == '.jsonl')
+        except FileNotFoundError:
+            children = []
         except OSError as error:
             return 'history_unverified', 'subagent transcripts are unreadable: ' + str(error), row['key']
         for child in children:
@@ -464,18 +465,18 @@ def _pending_trim_result(**extra):
 #   id=history-trim@run,
 #   slice_labels=opc-history,opc-stores,opc-trim,
 #   kind=ast,
-#   comment=The trim door: dry_run=True runs plan read-only with no plan-file publication or rotation; live runs return trim_pending_design_rev in failures with zero deleted, originals or store writes before any effect,
+#   comment=The trim door: dry_run=True runs plan read-only with no plan-file publication or rotation; live runs return trim_pending_design_rev before configuration reads, originals, locks or store writes,
 # ]
 def run(con=None, settings=None, *, sources=None, host=None, dry_run=False, print_report=True,
         programs=None, automatic=False, key=None, room=None, exports=None, verified=None,
         opencode_sessions=None):
     """Run the read-only plan on dry_run; refuse every live deletion before any write."""
-    settings = settings or oc_history_settings.load()
     if not dry_run:
         result = _pending_trim_result()
         if print_report:
             print('history prune: ' + TRIM_PENDING_CODE + ': ' + TRIM_PENDING_REASON)
         return result
+    settings = settings or oc_history_settings.load()
     owned = con is None
     if owned:
         con = history.open_archive(settings.archive_path, readonly=True)
@@ -629,7 +630,7 @@ def _commit_restored(con, settings, result, verified_keys, *, owns_children):
 #   id=history-trim@restore,
 #   slice_labels=opc-history,opc-trim,
 #   kind=ast,
-#   comment=Restore one archived key by its archived backend column: read and validate every original first, take maintenance and full restored-key closure locks non-blocking before any filesystem or import effect, then run the concrete Claude, OpenCode or pre-cutover Antigravity restore and heal interrupted restoration through _mark_restored plus export publication; antigravity-native keys refuse antigravity_native_restore_removed with zero host verbs,
+#   comment=Admit restore through non-blocking maintenance before archive preparation, dispatch by the archived backend column, validate every original and lock the exact key closure before target effects, then restore concrete Claude, OpenCode or old Antigravity originals and heal publication; native-only Neon restore refuses by its named code,
 # ]
 def restore(key, *, con=None, settings=None, sources=None, host=None, room=None,
             import_session=None, antigravity_root=None):
@@ -647,33 +648,34 @@ def restore(key, *, con=None, settings=None, sources=None, host=None, room=None,
                        'remain readable offline through oc_history.read_original'),
             'differences': [], 'not_imported': []})
         return _log_restore(result, settings)
-    owned = con is None
-    if owned:
-        history.seed_missing(settings)
-        con = history.open_archive(settings.archive_path)
-    try:
+    with history.history_lock(settings, 'restore', blocking=False):
+        owned = con is None
+        if owned:
+            history.seed_missing(settings)
+            con = history.open_archive(settings.archive_path)
         try:
-            key = result['key'] = history._restore_key(key, con=con)
-        except Exception as error:
-            result['conversations'].append(_failed_item(key, None, str(error)))
+            try:
+                key = result['key'] = history._restore_key(key, con=con)
+            except Exception as error:
+                result['conversations'].append(_failed_item(key, None, str(error)))
+                return _log_restore(result, settings)
+            row = con.execute('SELECT * FROM sessions WHERE key=?', (key,)).fetchone()
+            if row is None:
+                result['conversations'].append(_failed_item(key, None, 'History has no row for ' + key))
+                return _log_restore(result, settings)
+            row = dict(row)
+            backend = row['backend']
+            if backend == 'claude':
+                return _restore_claude_flow(con, settings, sources, host, result, row)
+            if backend == 'opencode':
+                return _restore_opencode_flow(con, settings, sources, result, row, import_session)
+            if backend == 'antigravity':
+                return _restore_antigravity_flow(con, settings, sources, host, result, row, room, antigravity_root)
+            result['conversations'].append(_failed_item(key, backend, 'unsupported archived backend: ' + str(backend)))
             return _log_restore(result, settings)
-        row = con.execute('SELECT * FROM sessions WHERE key=?', (key,)).fetchone()
-        if row is None:
-            result['conversations'].append(_failed_item(key, None, 'History has no row for ' + key))
-            return _log_restore(result, settings)
-        row = dict(row)
-        backend = row['backend']
-        if backend == 'claude':
-            return _restore_claude_flow(con, settings, sources, host, result, row)
-        if backend == 'opencode':
-            return _restore_opencode_flow(con, settings, sources, result, row, import_session)
-        if backend == 'antigravity':
-            return _restore_antigravity_flow(con, settings, sources, host, result, row, room, antigravity_root)
-        result['conversations'].append(_failed_item(key, backend, 'unsupported archived backend: ' + str(backend)))
-        return _log_restore(result, settings)
-    finally:
-        if owned and con is not None:
-            con.close()
+        finally:
+            if owned and con is not None:
+                con.close()
 
 
 def _restore_claude_flow(con, settings, sources, host, result, row):
@@ -773,7 +775,7 @@ def _restore_antigravity_flow(con, settings, sources, host, result, row, room, a
 #   id=history-trim@_restore_claude_original,
 #   slice_labels=opc-history,opc-trim,
 #   kind=ast,
-#   comment=Restore one Claude original files-only by no-replace links after prechecking every target: exact SHA-256 or transcript prefix growth is equal and any differing target is a conflict writing nothing; Host.health.state_root is read only when run members exist, with zero host state or reinstate calls, and the native resume hint comes from the historical record only,
+#   comment=Restore one Claude original files-only by no-replace links after prechecking every target; exact SHA-256 or transcript prefix growth is equal, Host.health is read only for run members, and the historical manual resume hint never claims an observed resumption or reinstates a host row,
 # ]
 def _restore_claude_original(original, sources, host, item):
     """Plan all Claude targets, precheck, link no-replace, re-verify; return witness keys."""
@@ -832,7 +834,8 @@ def _restore_claude_original(original, sources, host, item):
     else:
         item.update(outcome='restored' if written else 'already-restored', run_folder=False,
                     detail=('restored without its run folder (gone before it was trimmed): the transcript is back '
-                            'and native resume works as ' + hint + '; the launch prompt went with the run folder'))
+                            'with the historical manual resume hint ' + hint
+                            + '; the launch prompt went with the run folder'))
     return list(manifest['witnesses'])
 
 
