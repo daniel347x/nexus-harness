@@ -20,6 +20,12 @@ import urllib.parse
 import pytest
 
 
+# @beacon[
+#   id=oc-conftest@_no_live_neon_quota,
+#   slice_labels=opc-stores,
+#   kind=ast,
+#   comment=Autouse Neon quota guard: eagerly imports oc_usage_neon, redirects NATIVE_STATE and HOST_DB into per-test tmp_path, and replaces _native_command with a RuntimeError so offline tests never spend the live hourly native quota read or touch host.sqlite3.,
+# ]
 @pytest.fixture(autouse=True)
 def _no_live_neon_quota(tmp_path, monkeypatch):
     """Offline tests never consume Dan's one hourly native quota read or its real attempt state."""
@@ -125,7 +131,7 @@ def _sqlite_file(database) -> Path | None:
 #   id=oc-conftest@_refuse_live_engine_store,
 #   slice_labels=opc-stores,
 #   kind=ast,
-#   comment=The test session's audit hook on sqlite3.connect: a connection to the account's live engine.sqlite3 (the store module's canonical path, by any path, URI or OC_ENGINE_DIR) raises LiveEngineStoreRefused before SQLite opens it and is recorded, so _no_live_engine_store_open fails that test at teardown even if the refusal was swallowed. Refuses, never redirects.,
+#   comment=Process-wide CPython sqlite3.connect audit hook installed once by pytest_configure: normalizes path, bytes, PathLike, or file URI targets via _sqlite_file, records any open of the OS account's canonical live engine.sqlite3 in _LIVE_ENGINE_STORE_OPENS, and raises LiveEngineStoreRefused before SQLite opens it so _no_live_engine_store_open or pytest_sessionfinish fails the test or run even if swallowed. Refuses, never redirects.,
 # ]
 def _refuse_live_engine_store(event, args):
     """The audit hook: refuse and record a connection to the live engine store; every other event passes."""
@@ -159,6 +165,12 @@ def _fail_on_live_engine_store_opens(before: int) -> None:
                     "a test opens only a store it created (OC_ENGINE_DIR or a private path)", pytrace=False)
 
 
+# @beacon[
+#   id=oc-conftest@pytest_configure,
+#   slice_labels=opc-stores,
+#   kind=ast,
+#   comment=Pytest configuration entry point: installs the irremovable sqlite3.connect live-engine-store audit hook once via _install_live_engine_store_guard against engine.store._canonical_live_path(), registers the exclusive and slow markers, and isolates each pytest-xdist worker's TMPDIR and tempfile.tempdir beneath the runner's temp root.,
+# ]
 def pytest_configure(config):
     """Register the `exclusive` marker; give each xdist worker its own TMPDIR beneath the runner's private one, so a
     fixed name under tempfile.gettempdir() (a lock, a staged file) is never shared between workers. Install the live
@@ -175,6 +187,12 @@ def pytest_configure(config):
         tempfile.tempdir = None
 
 
+# @beacon[
+#   id=oc-conftest@pytest_collection_modifyitems,
+#   slice_labels=opc-stores,
+#   kind=ast,
+#   comment=tryfirst collection hook that applies pytest.mark.exclusive to every collected item matching EXCLUSIVE by relative filename or filename::function before -m filtering, keeping timing, performance-budget, and real-process proofs out of run_tests.sh --parallel pass 1.,
+# ]
 @pytest.hookimpl(tryfirst=True)
 def pytest_collection_modifyitems(config, items):
     """Mark `exclusive` every test that EXCLUSIVE names by file or by function, before `-m` selects (hence tryfirst)."""
@@ -189,6 +207,12 @@ def pytest_collection_modifyitems(config, items):
             item.add_marker(pytest.mark.exclusive)
 
 
+# @beacon[
+#   id=oc-conftest@_no_live_card_queue_child,
+#   slice_labels=opc-stores,
+#   kind=ast,
+#   comment=Autouse detached-spawn guard: eagerly imports oc_allocator_queue (transitively importing oc_common, oc_view, oc_claude_view, and oc_posture) and replaces card_done with a no-op so quick-card writes never spawn detached oc.sh allocator_queue remove children.,
+# ]
 @pytest.fixture(autouse=True)
 def _no_live_card_queue_child(monkeypatch):
     """A done card must never start the real detached queue writer from an offline test."""
@@ -208,6 +232,12 @@ def _private_memory_state_dir(tmp_path, monkeypatch):
     monkeypatch.setenv("OC_MEMORY_STATE_DIR", str(tmp_path / "memory-state"))
 
 
+# @beacon[
+#   id=oc-conftest@_scratch_history_settings,
+#   slice_labels=opc-stores,
+#   kind=ast,
+#   comment=Autouse History and Manager Library isolation: eagerly imports oc_history_settings, writes a per-test JSON config in a separate tmp_path_factory folder pointing library_dir, lock_dir, archive_path, and export_dir under tmp_path, sets OC_SESSION_HISTORY_CONFIG, and patches DEFAULTS for library_dir and lock_dir.,
+# ]
 @pytest.fixture(autouse=True)
 def _scratch_history_settings(tmp_path, tmp_path_factory, monkeypatch):
     """Isolate marks/locks without adding the guard's config to a test's output directory."""
@@ -228,6 +258,12 @@ def _no_claude_host_socket(tmp_path_factory):
     return str(tmp_path_factory.mktemp("no-claude-host") / "host.sock")
 
 
+# @beacon[
+#   id=oc-conftest@_no_live_claude_host,
+#   slice_labels=opc-stores,
+#   kind=ast,
+#   comment=Autouse Claude host daemon guard: points OC_CLAUDE_HOST_SOCKET at a session-private nonexistent socket path from _no_claude_host_socket and clears OC_CLAUDE_BACKEND so tests never reach the live Claude headless host.,
+# ]
 @pytest.fixture(autouse=True)
 def _no_live_claude_host(_no_claude_host_socket, monkeypatch):
     monkeypatch.setenv("OC_CLAUDE_HOST_SOCKET", _no_claude_host_socket)
@@ -254,6 +290,12 @@ def _no_live_doorbell_registry(tmp_path, monkeypatch):
     monkeypatch.setenv("OC_DOORBELL_DIR", str(tmp_path / "doorbells"))
 
 
+# @beacon[
+#   id=oc-conftest@_private_standing_agent_state,
+#   slice_labels=opc-stores,
+#   kind=ast,
+#   comment=Autouse standing-agent state isolation: eagerly imports oc_allocator_agent and oc_inbox_agent and redirects both modules' STATE_DIR paths into per-test tmp_path subdirectories.,
+# ]
 @pytest.fixture(autouse=True)
 def _private_standing_agent_state(tmp_path, monkeypatch):
     """Steering and status tests read and write only private inbox and allocator registrations."""
@@ -263,6 +305,12 @@ def _private_standing_agent_state(tmp_path, monkeypatch):
     monkeypatch.setattr(oc_inbox_agent, "STATE_DIR", tmp_path / "inbox-agent")
 
 
+# @beacon[
+#   id=oc-conftest@_private_engine_store,
+#   slice_labels=opc-stores,
+#   kind=ast,
+#   comment=Autouse engine store, send-refusal, and inbox _SEATS guard: eagerly imports oc_inbox_agent, points OC_ENGINE_DIR at tmp_path/engine, clears OC_STANDING_ROLES, sets OC_ENGINE_SENDS=off so Door refuses live sends and host lifecycle calls, swaps oc_inbox_agent._SEATS to a per-test dict, and closes every opened store and clears the dict at teardown to prevent FD exhaustion past select()'s 1023 limit.,
+# ]
 @pytest.fixture(autouse=True)
 def _private_engine_store(tmp_path, monkeypatch):
     """No test may open the live engine store or read another declarations file: Store.open() finds its folder here
@@ -285,6 +333,12 @@ def _private_engine_store(tmp_path, monkeypatch):
     opened.clear()
 
 
+# @beacon[
+#   id=oc-conftest@_no_live_engine_store_open,
+#   slice_labels=opc-stores,
+#   kind=ast,
+#   comment=Autouse teardown companion to _refuse_live_engine_store: snapshots _LIVE_ENGINE_STORE_OPENS length before each test and consumes new entries via _fail_on_live_engine_store_opens at teardown, failing the test even when code under test swallowed LiveEngineStoreRefused.,
+# ]
 @pytest.fixture(autouse=True)
 def _no_live_engine_store_open():
     """A test that tried to open the live engine store fails, even if what it ran swallowed the refusal."""
@@ -293,6 +347,12 @@ def _no_live_engine_store_open():
     _fail_on_live_engine_store_opens(before)
 
 
+# @beacon[
+#   id=oc-conftest@pytest_sessionfinish,
+#   slice_labels=opc-stores,
+#   kind=ast,
+#   comment=Session-exit backstop for _refuse_live_engine_store: if any live engine.sqlite3 open was refused outside a test (during collection or a session hook) and remains in _LIVE_ENGINE_STORE_OPENS, prints it to stderr and sets session.exitstatus to TESTS_FAILED.,
+# ]
 def pytest_sessionfinish(session, exitstatus):
     """A refused open outside any test (collection, a session hook) fails the run as well."""
     if _LIVE_ENGINE_STORE_OPENS:
@@ -369,6 +429,12 @@ def _no_live_quota_usage(monkeypatch):
     monkeypatch.setattr(oc_backend, "_quota_usage", lambda account, now: {"ok": False})
 
 
+# @beacon[
+#   id=oc-conftest@_no_live_workflowy_daemon,
+#   slice_labels=opc-stores,
+#   kind=ast,
+#   comment=Autouse Workflowy daemon guard: eagerly imports oc_common and oc_view (transitively importing oc_claude_view) and patches _mcp_url on both modules (because oc_common binds _mcp_url directly from oc_view) to require WORKFLOWY_MCP_URL or raise RuntimeError immediately before dialing the live daemon.,
+# ]
 @pytest.fixture(autouse=True)
 def _no_live_workflowy_daemon(monkeypatch):
     """The default Workflowy clients find the LIVE daemon by themselves (the broker token file, OpenCode's MCP config);
@@ -386,6 +452,12 @@ def _no_live_workflowy_daemon(monkeypatch):
     monkeypatch.setattr(oc_common, "_mcp_url", fixture_only)
 
 
+# @beacon[
+#   id=oc-conftest@_no_live_conductor_resolution,
+#   slice_labels=opc-stores,
+#   kind=ast,
+#   comment=Autouse live-resolver guard: eagerly imports claude_headless.observer_recovery and replaces async resolve_current_conductor with a RuntimeError refusal so tests never query live Workflowy or OpenCode for a current Conductor.,
+# ]
 @pytest.fixture(autouse=True)
 def _no_live_conductor_resolution(monkeypatch):
     """The host's default current-Conductor resolver reads live Workflowy and OpenCode (a post-switch Conductor
@@ -396,6 +468,12 @@ def _no_live_conductor_resolution(monkeypatch):
     monkeypatch.setattr(observer_recovery, "resolve_current_conductor", refuse)
 
 
+# @beacon[
+#   id=oc-conftest@_no_live_switchboard_verb,
+#   slice_labels=opc-stores,
+#   kind=ast,
+#   comment=Autouse switchboard subprocess guard: eagerly imports oc_switchboard and installs a RuntimeError refusal on VERB so oc_switchboard.run_verb never spawns bash oc.sh switchboard onto the live engine store.,
+# ]
 @pytest.fixture(autouse=True)
 def _no_live_switchboard_verb(monkeypatch):
     """An outside script reaches the engine store only through ``oc_switchboard.run_verb``: a child ``oc.sh
@@ -414,6 +492,12 @@ def _private_base_warm_dir(tmp_path, monkeypatch):
     monkeypatch.setenv("OC_BASE_WARM_DIR", str(tmp_path / "base-warm"))
 
 
+# @beacon[
+#   id=oc-conftest@_no_live_meter_wake,
+#   slice_labels=opc-stores,
+#   kind=ast,
+#   comment=Autouse meter-wake spawn guard: eagerly imports oc_usage_wake, redirects WAKE_DIR to tmp_path/meter-wake, and replaces _SPAWN with a no-op so stale meter readings never start detached wake children.,
+# ]
 @pytest.fixture(autouse=True)
 def _no_live_meter_wake(tmp_path, monkeypatch):
     """A stale meter's reading starts a detached wake (a model call through the live OpenCode, a systemd unit, a
