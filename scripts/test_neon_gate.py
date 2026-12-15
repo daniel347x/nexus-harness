@@ -42,7 +42,7 @@ if _SCRIPTS not in sys.path:
 
 import background_seat_policy  # noqa: E402
 from background_seat_policy import BackgroundSeatError, Classification  # noqa: E402
-from claude_headless import antigravity, host as host_mod  # noqa: E402
+from claude_headless import antigravity, channels, host as host_mod  # noqa: E402
 from claude_headless.client import Client, HostError  # noqa: E402
 from engine.desk import schema as desk_schema  # noqa: E402
 from engine.login import schema as login_schema  # noqa: E402
@@ -600,7 +600,7 @@ def test_fail_closed_launch_fork_resume_load_and_open_success(tmp_path: Path) ->
         return _plain_scope_spawner(argv, **kw)
 
     def _builder(**kw):
-        return {"argv": [sys.executable, str(script)], "env": dict(os.environ), "mcp_servers": []}
+        return {"argv": [sys.executable, "-u", str(script)], "env": dict(os.environ), "mcp_servers": []}
 
     # (a) Unensured store -> unknown_coverage, zero session row created, zero spawn.
     (tmp_path / "m").mkdir()
@@ -661,69 +661,74 @@ def test_fail_closed_launch_fork_resume_load_and_open_success(tmp_path: Path) ->
         set_gate(eng, state="open", expected_version=0, env=mgr_env)
 
         async def _run_open_then_closed() -> None:
-            launched = await h.antigravity.launch(
-                model="antigravity/gemini-4-neon",
-                effort="xhigh",
-                system_prompt="root prompt",
-            )
-            root_id = launched["execution_id"]
-            assert launched["generation"] == 1
-            assert launched["model"] == "antigravity/gemini-4-neon"
-
-            forked = await h.antigravity.fork(source_execution_id=root_id)
-            fork_id = forked["execution_id"]
-            assert forked["generation"] == 1
-            assert forked["engine_session_id"] == "conv-ng-fork"
-
-            # Stop root gen 1 cleanly so resume gen 1 -> gen 2 runs on open gate.
-            root_sess = h.antigravity.sessions[root_id.removeprefix("agy-")]
-            await h.antigravity.close(session_id=root_id)
-            await root_sess.drained_event.wait()
-
-            resumed = await h.antigravity.resume(execution_id=root_id, expect_generation=1)
-            assert resumed["generation"] == 2
-
-            # Drain root gen 2 and fork gen 1 cleanly, then CLOSE the gate.
-            root_sess_2 = h.antigravity.sessions[root_id.removeprefix("agy-")]
-            fork_sess = h.antigravity.sessions[fork_id.removeprefix("agy-")]
-            await h.antigravity.close(session_id=root_id)
-            await h.antigravity.close(session_id=fork_id)
-            await root_sess_2.drained_event.wait()
-            await fork_sess.drained_event.wait()
-
-            set_gate(eng, state="closed", expected_version=1, env=mgr_env)
-            before_spawns = spawn_count
-            before_sessions = [(r["id"], r["generation"]) for r in eng.read("SELECT id, generation FROM sessions ORDER BY id")]
-
-            # launch refused neon_gate_closed.
-            with pytest.raises(StateRefused) as exc_l:
-                await h.antigravity.launch(
+            tail_task = asyncio.create_task(channels.tail_tick(h))
+            try:
+                launched = await h.antigravity.launch(
                     model="antigravity/gemini-4-neon",
                     effort="xhigh",
-                    system_prompt="blocked",
+                    system_prompt="root prompt",
                 )
-            assert exc_l.value.code == "neon_gate_closed"
+                root_id = launched["execution_id"]
+                assert launched["generation"] == 1
+                assert launched["model"] == "antigravity/gemini-4-neon"
 
-            # fork refused neon_gate_closed.
-            with pytest.raises(StateRefused) as exc_f:
-                await h.antigravity.fork(source_execution_id=root_id)
-            assert exc_f.value.code == "neon_gate_closed"
+                forked = await h.antigravity.fork(source_execution_id=root_id)
+                fork_id = forked["execution_id"]
+                assert forked["generation"] == 1
+                assert forked["engine_session_id"] == "conv-ng-fork"
 
-            # resume refused neon_gate_closed.
-            with pytest.raises(StateRefused) as exc_r:
-                await h.antigravity.resume(execution_id=root_id, expect_generation=2)
-            assert exc_r.value.code == "neon_gate_closed"
+                # Stop root gen 1 cleanly so resume gen 1 -> gen 2 runs on open gate.
+                root_sess = h.antigravity.sessions[root_id.removeprefix("agy-")]
+                await h.antigravity.close(session_id=root_id)
+                await root_sess.drained_event.wait()
 
-            # load refused neon_gate_closed.
-            with pytest.raises(StateRefused) as exc_ld:
-                await h.antigravity.load(execution_id=root_id, expect_generation=2)
-            assert exc_ld.value.code == "neon_gate_closed"
+                resumed = await h.antigravity.resume(execution_id=root_id, expect_generation=1)
+                assert resumed["generation"] == 2
 
-            # Zero new session row, generation unadvanced, zero child spawned, gate still v2 closed.
-            after_sessions = [(r["id"], r["generation"]) for r in eng.read("SELECT id, generation FROM sessions ORDER BY id")]
-            assert after_sessions == before_sessions
-            assert spawn_count == before_spawns
-            assert Room.over(eng).neon_gate()["data"]["version"] == 2
+                # Drain root gen 2 and fork gen 1 cleanly, then CLOSE the gate.
+                root_sess_2 = h.antigravity.sessions[root_id.removeprefix("agy-")]
+                fork_sess = h.antigravity.sessions[fork_id.removeprefix("agy-")]
+                await h.antigravity.close(session_id=root_id)
+                await h.antigravity.close(session_id=fork_id)
+                await root_sess_2.drained_event.wait()
+                await fork_sess.drained_event.wait()
+
+                set_gate(eng, state="closed", expected_version=1, env=mgr_env)
+                before_spawns = spawn_count
+                before_sessions = [(r["id"], r["generation"]) for r in eng.read("SELECT id, generation FROM sessions ORDER BY id")]
+
+                # launch refused neon_gate_closed.
+                with pytest.raises(StateRefused) as exc_l:
+                    await h.antigravity.launch(
+                        model="antigravity/gemini-4-neon",
+                        effort="xhigh",
+                        system_prompt="blocked",
+                    )
+                assert exc_l.value.code == "neon_gate_closed"
+
+                # fork refused neon_gate_closed.
+                with pytest.raises(StateRefused) as exc_f:
+                    await h.antigravity.fork(source_execution_id=root_id)
+                assert exc_f.value.code == "neon_gate_closed"
+
+                # resume refused neon_gate_closed.
+                with pytest.raises(StateRefused) as exc_r:
+                    await h.antigravity.resume(execution_id=root_id, expect_generation=2)
+                assert exc_r.value.code == "neon_gate_closed"
+
+                # load refused neon_gate_closed.
+                with pytest.raises(StateRefused) as exc_ld:
+                    await h.antigravity.load(execution_id=root_id, expect_generation=2)
+                assert exc_ld.value.code == "neon_gate_closed"
+
+                # Zero new session row, generation unadvanced, zero child spawned, gate still v2 closed.
+                after_sessions = [(r["id"], r["generation"]) for r in eng.read("SELECT id, generation FROM sessions ORDER BY id")]
+                assert after_sessions == before_sessions
+                assert spawn_count == before_spawns
+                assert Room.over(eng).neon_gate()["data"]["version"] == 2
+            finally:
+                tail_task.cancel()
+                await asyncio.gather(tail_task, return_exceptions=True)
 
         asyncio.run(_run_open_then_closed())
     finally:

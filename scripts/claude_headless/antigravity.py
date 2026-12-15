@@ -2701,9 +2701,10 @@ class Runtime:
         else:
             eff_expected = expected_version
 
+        target_state = "open" if action == "open" else "closed"
         saved = neon_gate_store.set_gate(
             self.host.engine_store,
-            state=action,
+            state=target_state,
             expected_version=eff_expected,
             caller=caller,
             env=env,
