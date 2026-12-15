@@ -1326,6 +1326,43 @@ class Room:
         return self._answer(items=items)
 
     # @beacon[
+    #   id=engine-room@Room.warm_bases,
+    #   slice_labels=opc-room-api,opc-data-map,
+    #   kind=ast,
+    #   comment=Read warm_bases rows (all ordered by session ASC, or one exact session PK lookup); refuses invalid_argument on blank session and unknown_coverage when warm_bases table is absent, with zero _has_table probe or fallback.,
+    # ]
+    @_query
+    def warm_bases(self, *, session: str | None = None, tx: Any = None) -> dict[str, Any]:
+        """All `warm_bases` rows ordered by session ASC, or the single row for `session`."""
+        if session is not None:
+            sid = _non_empty_str(session, "session")
+            rows = self._sql_read(
+                "SELECT session, max_age, until, set_by, released_at, released_by "
+                "FROM warm_bases WHERE session = ?",
+                (sid,),
+                tx=tx,
+            )
+        else:
+            rows = self._sql_read(
+                "SELECT session, max_age, until, set_by, released_at, released_by "
+                "FROM warm_bases ORDER BY session ASC",
+                (),
+                tx=tx,
+            )
+        items = [
+            {
+                "session": row["session"],
+                "max_age": row["max_age"],
+                "until": row["until"],
+                "set_by": row["set_by"],
+                "released_at": row["released_at"],
+                "released_by": row["released_by"],
+            }
+            for row in rows
+        ]
+        return self._answer(items=items)
+
+    # @beacon[
     #   id=engine-room@Room.open_sessions,
     #   slice_labels=opc-room-api,opc-data-map,
     #   kind=ast,
