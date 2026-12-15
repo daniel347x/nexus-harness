@@ -2576,6 +2576,8 @@ deleted active pill back. Actual local Refine jobs, recordings and unsaved words
 storage sync; a stored `refining` mark alone holds nothing and is repaired on reload and sync, with the
 words kept. An old deletion's Restore slot has no draft id, so reload cannot identify a previously
 deleted draft from similar words, colour or time. Independently changed words are not that deletion.
+After a failed version write or readback, Delete also settles the draft's own memory-only edit tuples
+through that same recovery hand-off, so publishing the replacement empty draft cannot save them back.
 
 ### The banner on an older Manager (desktop and phone)
 

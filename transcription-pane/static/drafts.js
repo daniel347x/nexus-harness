@@ -37,7 +37,7 @@
   //   id=opc-pane@createDrafts,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Per-device main drafts over the shared immutable edit owner: current words and one Undo or parked alternate per draft. Verified successors retire their own superseded revisions; exact journal snapshots and independent foreign words stay. Load claims own versions without republishing and repairs orphaned Refine marks on reload and storage sync. Sync respects a removed durable draft instead of rewriting an idle tab's copy; actual local Refine jobs recording holds and unsaved words keep their owner. Delete ends identical copies of the same draft id without treating similar words as a draft identity. Legacy originals recovery receipt settlement colours and the one deleted slot retain their existing owners.,
+  //   comment=Per-device main drafts over the shared immutable edit owner: current words and one Undo or parked alternate per draft. Verified successors retire their own superseded revisions; exact journal snapshots and independent foreign words stay. Load claims own versions without republishing and repairs orphaned Refine marks on reload and storage sync. Sync respects a removed durable draft instead of rewriting an idle tab's copy; actual local Refine jobs recording holds and unsaved words keep their owner. Delete settles its own memory-only tuples and captured physical versions after the existing recovery hand-off, before a replacement blank can flush them back. Identical copies use the same draft id, never similar words as identity. Legacy originals recovery receipt settlement colours and the one deleted slot retain their existing owners.,
   // ]
   function create({ prefix, storage = root.localStorage, page = 'page', now = () => Date.now(), tabId = null,
     random = () => root.crypto.randomUUID(), later = (fn, ms) => root.setTimeout(fn, ms),
@@ -601,10 +601,14 @@
       remove(id, { keep = true, release } = {}) {
         const d = drafts.get(id); if (!d) return null;
         const line = settlementLine(d, id, true);
-        const older = line.filter(entry => !d.witness || entry.witness.key !== d.witness.key);
+        // A failed publish can leave the facade's old witness while this owner holds a newer unverified tuple.
+        // End those identities too, before making the empty draft can publish and flush their protected words.
+        const memory = edits().read({ includeResolved: true, targetKind: 'main', key: id }).filter(entry =>
+          entry.record.owner === ownerId() && !entry.witness && entry.outcome === 'memoryOnly');
+        const older = [...line.filter(entry => !d.witness || entry.witness.key !== d.witness.key), ...memory];
         if (unreadableVersion()) throw new Error('browser storage would not delete the draft');
         if (older.length) {
-          const words = line.flatMap(entry => protectedWords(entry.record));
+          const words = [...line, ...memory].flatMap(entry => protectedWords(entry.record));
           // A verified holder is required before an older original goes. No holder offered: leave those versions
           // stored (today's single-version delete still removes the current one). A holder that does not stick
           // keeps every version.
@@ -613,7 +617,8 @@
           if (held && (typeof release === 'function' || !words.length)) {
             for (const entry of older) {
               const gone = edits().clear(entry.record.id, entry.witness, { released: true }) || removeExact(entry.witness);
-              if (!gone && !positivelyGone(entry.witness.key, entry.witness.value)) throw new Error('browser storage would not delete the draft');
+              const absent = entry.witness ? positivelyGone(entry.witness.key, entry.witness.value) : !edits().read(entry.record.id);
+              if (!gone && !absent) throw new Error('browser storage would not delete the draft');
             }
           }
         }
