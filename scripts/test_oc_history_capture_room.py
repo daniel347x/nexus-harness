@@ -28,9 +28,9 @@ PROGRAM = '[ap:ABC123]'
 AT = 1790858096789
 
 
-def answer(data=None, *, items=None, more=False, cursor=None):
+def answer(data=None, *, items=None, has_more=False, next_cursor=None):
     return {'ok': True, 'error': None, 'data': data,
-            'items': [] if items is None else items, 'more': more, 'cursor': cursor}
+            'items': [] if items is None else items, 'has_more': has_more, 'next_cursor': next_cursor}
 
 
 def not_found():
@@ -61,7 +61,7 @@ class Room:
     def marks(self, *, kind, limit, cursor):
         self.calls.append(('marks', kind, cursor))
         if cursor is None and len(self.names) > 1:
-            return answer(items=self.names[:1], more=True, cursor='second page')
+            return answer(items=self.names[:1], has_more=True, next_cursor='second page')
         return answer(items=self.names[1:] if cursor is not None else self.names)
 
     def open_sessions(self, *, engine=None, live=True, **kwargs):
@@ -77,7 +77,7 @@ class Room:
         page_size = 1 if len(self.active_purges) > 1 else max(1, limit)
         chunk = self.active_purges[idx:idx + page_size]
         more = idx + page_size < len(self.active_purges)
-        return answer(items=chunk, more=more, cursor=str(idx + page_size) if more else None)
+        return answer(items=chunk, has_more=more, next_cursor=str(idx + page_size) if more else None)
 
     def history_capture(self, sid):
         self.calls.append(('history_capture', sid))
@@ -833,6 +833,63 @@ def test_optional_fact_errors_are_explicit_and_body_capture_continues(world, mon
 def test_usage_facts_owner_import_is_pending_unit9():
     import usage_db_turns
     assert not hasattr(usage_db_turns, 'host_receipts')
+
+
+def test_real_room_multipage_pagination_for_names_and_purges_active(tmp_path):
+    """Prove _room_names, _neon_inventory_from_room, _page_active_rowed_purges, and _program_mark_kinds
+    traverse real Room._answer(has_more, next_cursor) pages on a tmp_path Store without truncation."""
+    import history_trim as trim
+    from engine.mark import schema as mark_schema
+    from engine.purge import ensure as ensure_purge
+    from engine.room import Room as RealRoom
+    from engine.state import schema as state_schema
+    from engine.store import Store
+
+    store = Store.open()
+    try:
+        state_schema.ensure(store)
+        mark_schema.ensure(store)
+        ensure_purge(store)
+        # Seed 105 name marks (> limit=100) and 205 closed Neon sessions + active purges (> limit=200).
+        with store.write('mark') as tx:
+            for i in range(105):
+                tx.execute(
+                    "INSERT INTO mark_marks (subject, kind, value, set_at) VALUES (?, 'name', ?, 100.0)",
+                    (f'session:ses_named_{i:03d}', f'Title {i:03d}'),
+                )
+            tx.execute(
+                "INSERT INTO mark_marks (subject, kind, value, set_at) VALUES ('program:[ap:PROG99]', 'keep', '1', 100.0)"
+            )
+        with store.write(('purge', 'state')) as tx:
+            for i in range(205):
+                sid = f'agy-{i:08x}-2222-4333-8444-555555555555'
+                tx.execute(
+                    'INSERT INTO sessions (id, engine, role, generation, holds_seat, covered_seq, '
+                    'started_at, close_requested_at, program_kind, close_on_done) '
+                    "VALUES (?, 'antigravity', 'worker', 1, 0, 0, 100.0, 200.0, 'freestanding', 0)",
+                    (sid,),
+                )
+                tx.execute(
+                    "INSERT INTO purges (target, engine, engine_session_id, state, plan_count) "
+                    "VALUES (?, 'antigravity', NULL, 'pending', 0)",
+                    (sid,),
+                )
+        real_room = RealRoom.over(store)
+
+        names = h._room_names(real_room)
+        assert len(names) == 105 and names['ses_named_104'] == 'Title 104'
+
+        neon_inv = h._neon_inventory_from_room(real_room)
+        assert len(neon_inv) == 205
+
+        active_rowed = trim._page_active_rowed_purges(real_room)
+        assert len(active_rowed) == 205
+
+        failures = []
+        prog_marks = trim._program_mark_kinds(real_room, '[ap:PROG99]', failures)
+        assert failures == [] and prog_marks == {'keep'}
+    finally:
+        store.close()
 
 
 REAL_COMPACT_FACTS = h.compact_facts

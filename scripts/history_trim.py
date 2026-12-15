@@ -498,12 +498,12 @@ def _program_mark_kinds(room, handle, failures):
                 return None
             if items:
                 kinds.add(kind)
-            if not page['more']:
+            if not page['has_more']:
                 break
-            next_cursor = page['cursor']
+            next_cursor = page['next_cursor']
             if not isinstance(next_cursor, str) or not next_cursor or next_cursor == cursor:
                 failures.append({'source': 'room-marks', 'subject': subject, 'kind': kind,
-                                 'reason': 'Room.marks more without an advancing cursor'})
+                                 'reason': 'Room.marks has_more without an advancing next_cursor'})
                 return None
             cursor = next_cursor
     return kinds
@@ -2873,11 +2873,11 @@ def _page_active_rowed_purges(room, *, tx=None):
             target = row.get('target')
             if isinstance(target, str) and not target.startswith('foreign:'):
                 items.append(row)
-        if not page.get('more'):
+        if not page['has_more']:
             break
-        next_cursor = page.get('cursor')
+        next_cursor = page['next_cursor']
         if not isinstance(next_cursor, str) or not next_cursor or next_cursor == cursor:
-            raise RuntimeError('Room.purges_active returned more without an advancing cursor')
+            raise RuntimeError('Room.purges_active returned has_more without an advancing next_cursor')
         cursor = next_cursor
     return items
 

@@ -192,7 +192,7 @@ class FakeRoom:
             return pages
         index = 0 if cursor is None else int(cursor)
         if index >= len(pages):
-            return {'ok': True, 'items': [], 'more': False, 'cursor': None, 'error': None}
+            return {'ok': True, 'items': [], 'has_more': False, 'next_cursor': None, 'error': None}
         return copy.deepcopy(pages[index])
 
 
@@ -318,17 +318,17 @@ def test_clause5_three_program_answers_bare_none_holds(tmp_path):
                 del answer['data']['program_scope']
             facts_by_id[sid] = answer
         clean_star = [
-            {'ok': True, 'items': [], 'more': True, 'cursor': '1', 'error': None},
-            {'ok': True, 'items': [], 'more': False, 'cursor': None, 'error': None},
+            {'ok': True, 'items': [], 'has_more': True, 'next_cursor': '1', 'error': None},
+            {'ok': True, 'items': [], 'has_more': False, 'next_cursor': None, 'error': None},
         ]
-        clean_keep = [{'ok': True, 'items': [], 'more': False, 'cursor': None, 'error': None}]
+        clean_keep = [{'ok': True, 'items': [], 'has_more': False, 'next_cursor': None, 'error': None}]
         pages = {
             ('star', 'program:[ap:PROG01]'): clean_star,
             ('keep', 'program:[ap:PROG01]'): clean_keep,
             ('star', 'program:[ap:PROG04]'): [
-                {'ok': True, 'items': [], 'more': True, 'cursor': '1', 'error': None},
+                {'ok': True, 'items': [], 'has_more': True, 'next_cursor': '1', 'error': None},
                 {'ok': True, 'items': [{'id': 7, 'kind': 'star', 'subject': 'program:[ap:PROG04]'}],
-                 'more': False, 'cursor': None, 'error': None}],
+                 'has_more': False, 'next_cursor': None, 'error': None}],
         }
         room = FakeRoom(facts_by_id, pages)
         sources = history.Sources(projects=projects)

@@ -752,11 +752,11 @@ def _neon_inventory_from_room(reading):
             if target in by_id:
                 continue
             by_id[target] = _room_data(reading.session(target, live=False))
-        if not page.get('more'):
+        if not page['has_more']:
             break
-        next_cursor = page.get('cursor')
+        next_cursor = page['next_cursor']
         if not isinstance(next_cursor, str) or not next_cursor or next_cursor == cursor:
-            raise RuntimeError('Room.purges_active returned more without an advancing cursor')
+            raise RuntimeError('Room.purges_active returned has_more without an advancing next_cursor')
         cursor = next_cursor
     return [(sid, by_id[sid]) for sid in sorted(by_id)]
 
@@ -1319,9 +1319,9 @@ def _room_names(room):
             subject = row['subject']
             if subject.startswith('session:'):
                 names[subject[len('session:'):]] = row['value']
-        if not page['more']:
+        if not page['has_more']:
             return names
-        cursor = page['cursor']
+        cursor = page['next_cursor']
 
 
 def _opencode_chain(info, by_id):
