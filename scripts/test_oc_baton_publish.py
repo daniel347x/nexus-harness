@@ -18,7 +18,6 @@ import yaml
 from engine.state import schema as state_schema
 from engine.store import Store
 import oc_baton_publish
-import oc_view
 from workflowy_invocation import WorkflowyToolError
 
 # Exact DDL of the 7 retired baton tables (prog.bookkeeping + prog.rows) for private tmp_path test fixtures.
@@ -300,8 +299,10 @@ class FakeWorkflowy:
         if handle in self.fail_read_handles:
             raise self.fail_read_handles[handle]
         if handle in self.corrupt_read_handles:
-            return f"Title {handle}", self.corrupt_read_handles[handle]
-        return f"Title {handle}", self.notes[handle]
+            raw = self.corrupt_read_handles[handle]
+            return f"Title {handle}", raw(self.notes[handle]) if callable(raw) else raw
+        note = self.notes[handle]
+        return f"Title {handle}", ("\n" + note) if note else ""
 
 
 # ------------------------------------------------------------------------------ 11 locked test IDs
@@ -677,6 +678,27 @@ def test_readback_mismatch_refusal_or_error_keeps_rows_names_and_continues(tmp_p
     assert summary["remaining_rows"] == 4
 
 
+def test_readback_extra_leading_newline_fails_mismatch_without_deleting(tmp_path):
+    db_path = tmp_path / "engine.sqlite3"
+    _create_post_7a_db(db_path)
+    _seed_program_baton(db_path, "[ap:NL0001]", state_handle="[ap:HNL001]", next_step="exact byte check")
+    act_rec = tmp_path / "c7-20261215T050650Z.jsonl"
+
+    # Stored note with an extra genuine leading "\n" arrives framed as "\n\n" + expected;
+    # unframing drops at most one "\n", leaving a 1-byte mismatch that must NOT delete rows.
+    fake = FakeWorkflowy(corrupt_read_handles={"[ap:HNL001]": lambda note: "\n\n" + note})
+    rc = oc_baton_publish.main(
+        ["--apply", "--db", str(db_path), "--activation-record", str(act_rec), "--json"],
+        client_factory=lambda: fake,
+    )
+    assert rc == 1
+    assert _table_counts(db_path)["prog_conductor_state"] == 1
+    summary = _read_jsonl(act_rec)[-1]
+    assert summary["failed"] == ["[ap:NL0001]"]
+    assert summary["published"] == []
+    assert summary["remaining_rows"] == 1
+
+
 def test_page_shared_keeps_all_naming_programs_and_continues(tmp_path, capsys):
     db_path = tmp_path / "engine.sqlite3"
     _create_post_7a_db(db_path)
@@ -834,6 +856,8 @@ def test_dry_run_read_only_and_cli_flag_validation(tmp_path, capsys, monkeypatch
         conn.close()
 
     before_bytes = pre_db.read_bytes()
+    import oc_view
+
     monkeypatch.setattr(oc_view, "Workflowy", lambda: (_ for _ in ()).throw(AssertionError("dry-run must not open Workflowy")))
     rc_dry = oc_baton_publish.main(["--db", str(pre_db), "--json"])
     assert rc_dry == 0

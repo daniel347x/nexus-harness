@@ -35,7 +35,7 @@ class ReportPages:
             return json.dumps(dict(success=True, detail=dict(ap_id=R)))
         page = params["node_handle"]
         if verb == "read":
-            return "[name: not editable] Test page\n" + self.notes[page]
+            return "[name: not editable] Test page\n\n" + self.notes[page]
         if verb == "edit":
             if "note" in params:
                 self.notes[page] = params["note"]
@@ -206,7 +206,8 @@ def test_words_read_by_named_handle_only(world):
     _, _, wf = world
     wf.notes["[ap:WORDS1]"] = "Dan's supplied words."
     opened(world, words=["[ap:WORDS1]"])
-    assert "Dan's supplied words." in wf.notes[R]
+    assert "### [ap:WORDS1]\n\nDan's supplied words." in wf.notes[R]
+    assert "### [ap:WORDS1]\n\n\n" not in wf.notes[R]
     assert [p["node_handle"] for _, v, p in wf.calls if v == "read"] == ["[ap:WORDS1]"]
     assert not hasattr(H, "gather_words")
 

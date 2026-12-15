@@ -383,7 +383,7 @@ def test_board_row_removed_by_edit_note_including_last_line() -> None:
     }
 
     def handle_read(params: dict[str, Any]) -> str:
-        return f"{BOARD} Board\n{notes[params['node_handle']]}"
+        return f"[name: not editable] {BOARD} Board\n\n{notes[params['node_handle']]}"
 
     def handle_edit(params: dict[str, Any]) -> dict[str, Any]:
         h = params["node_handle"]
@@ -404,8 +404,8 @@ def test_board_row_removed_by_edit_note_including_last_line() -> None:
     assert "row removed" in msg_last
     assert notes[BOARD] == "## Board\n- [ap:OTH002] Other"
 
-    # 3. Sole line removes row verbatim.
-    notes[BOARD] = f"- {PROG} Sole Row"
+    # 3. Sole line removes row verbatim against live "\n\n"-framed node.read (zero search_missed).
+    notes[BOARD] = f"- {PROG} Only Program"
     msg_sole = asyncio.run(oc_seal.strip_board_row(wf, BOARD, "SEAL01"))
     assert "row removed" in msg_sole
     assert notes[BOARD] == ""
@@ -417,9 +417,23 @@ def test_board_row_removed_by_edit_note_including_last_line() -> None:
     assert len(wf.calls) == before_calls + 1  # only node.read, zero node.edit
 
 
+def test_read_note_unframes_single_presentation_newline() -> None:
+    cases = [
+        ("[name: not editable] Title\n\nExact body\nLine 2", "Exact body\nLine 2"),
+        ("[name: not editable] Title\n\n\nGenuine leading newline", "\nGenuine leading newline"),
+        ("⚠️⚠️⚠️ ARCHIVED NODE\n[name: not editable] Title\n\nArchived body", "Archived body"),
+        ("[name: not editable] Title", ""),
+        ("[name: not editable] Title\n", ""),
+        ("[name: not editable] Title\n\n", ""),
+    ]
+    for raw, expected in cases:
+        wf = _FakeWorkflowy({("node", "read"): raw})
+        assert asyncio.run(oc_seal.read_note(wf, BOARD)) == expected
+
+
 def test_board_row_ambiguous_refused_writes_nothing() -> None:
     wf = _FakeWorkflowy({
-        ("node", "read"): f"{BOARD} Board\n- {PROG} First copy\n- {PROG} Duplicate copy",
+        ("node", "read"): f"[name: not editable] {BOARD} Board\n\n- {PROG} First copy\n- {PROG} Duplicate copy",
     })
     with pytest.raises(oc_seal.Refusal) as exc:
         asyncio.run(oc_seal.strip_board_row(wf, BOARD, "SEAL01"))

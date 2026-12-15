@@ -208,11 +208,16 @@ def client():
     return cls()
 
 
+def unframe_note_read(text: str) -> str:
+    """Drop at most one leading presentation newline kept by split_node_read / Workflowy.read_note."""
+    return text[1:] if text.startswith("\n") else text
+
+
 # @beacon[
 #   id=oc_seal@read_note,
 #   slice_labels=opc-basic,opc-cards-reports,
 #   kind=ast,
-#   comment=Stateless single node.read returning exact note bytes for content-preserving writes (board row, report head, human line); raises Refusal by declared NEXUS code or Refusal('uncertain') on lost/unreadable reply with zero swallows.,
+#   comment=Stateless single node.read returning exact note bytes for content-preserving writes (board row, report head, human line), dropping at most one leading presentation newline via unframe_note_read; raises Refusal by declared NEXUS code or Refusal('uncertain') on lost/unreadable reply with zero swallows.,
 # ]
 async def read_note(wf: Any, handle: str) -> str:
     """Read one node's exact note text via node.read; raises Refusal by declared code or uncertain."""
@@ -235,7 +240,7 @@ async def read_note(wf: Any, handle: str) -> str:
         msg = err.get("message") if isinstance(err, dict) and err.get("message") else json.dumps(err or j.get("error"), ensure_ascii=False)[:240]
         raise Refusal(code, f"node.read refused for {handle} ({code}): {msg}")
     _archived, _name, note = split_node_read(txt)
-    return note
+    return unframe_note_read(note)
 
 
 # @beacon[
