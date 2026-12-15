@@ -210,12 +210,20 @@ def test_on_import_guard_propagates_real_import_errors_without_swallowing(tmp_pa
 
 def test_real_converted_fixtures_enforce_guards_and_teardown_on_standins(tmp_path, monkeypatch):
     assert "oc_allocator_queue" not in conftest._ACTIVE_IMPORT_GUARDS
+    assert len(conftest._ACTIVE_IMPORT_GUARDS.get("oc_archive_cut", ())) == 1
     assert len(conftest._ACTIVE_IMPORT_GUARDS.get("oc_inbox_agent", ())) == 2
     assert len(conftest._ACTIVE_IMPORT_GUARDS.get("oc_view", ())) == 1
     assert len(conftest._ACTIVE_IMPORT_GUARDS.get("oc_common", ())) == 1
 
     def fail_if_called(*args, **kwargs):
         raise AssertionError("sentinel must be replaced by conftest guard")
+
+    cut_cb = conftest._ACTIVE_IMPORT_GUARDS["oc_archive_cut"][0]
+    standin_cut = types.SimpleNamespace(DEFAULT_LEDGER_PATH=tmp_path / "live-cuts-sentinel.jsonl")
+    cut_cb(standin_cut)
+    assert standin_cut.DEFAULT_LEDGER_PATH == tmp_path / "archive" / "cuts.jsonl"
+    with pytest.raises(AttributeError):
+        cut_cb(types.SimpleNamespace())
 
     orig_seats = {"live": object()}
     standin_inbox = types.SimpleNamespace(STATE_DIR=tmp_path / "live-sentinel", _SEATS=orig_seats)
@@ -271,6 +279,7 @@ def test_real_converted_fixtures_enforce_guards_and_teardown_on_standins(tmp_pat
                 with pytest.raises(sqlite3.ProgrammingError):
                     state["s2"].db.execute("SELECT 1")
                 assert state["opened_ref"] == {}
+                assert state["standin_cut"].DEFAULT_LEDGER_PATH is state["orig_ledger_path"]
                 assert state["standin_inbox"].STATE_DIR is state["orig_state_dir"]
                 assert state["standin_inbox"]._SEATS is state["orig_seats"]
                 assert state["standin_view"]._mcp_url is state["orig_view_url"]
@@ -281,15 +290,18 @@ def test_real_converted_fixtures_enforce_guards_and_teardown_on_standins(tmp_pat
             def test_real_fixture_teardown_closes_stores_and_restores_standins(teardown_observer):
                 assert Path(conftest.__file__).resolve() == Path(os.environ["PYTHONPATH"]).resolve() / "conftest.py"
 
+                orig_ledger_path = object()
                 orig_state_dir = object()
                 orig_seats = {"sentinel": object()}
                 orig_view_url = object()
                 orig_common_url = object()
 
+                standin_cut = types.SimpleNamespace(DEFAULT_LEDGER_PATH=orig_ledger_path)
                 standin_inbox = types.SimpleNamespace(STATE_DIR=orig_state_dir, _SEATS=orig_seats)
                 standin_view = types.SimpleNamespace(_mcp_url=orig_view_url)
                 standin_common = types.SimpleNamespace(_mcp_url=orig_common_url)
 
+                conftest._ACTIVE_IMPORT_GUARDS["oc_archive_cut"][0](standin_cut)
                 for cb in list(conftest._ACTIVE_IMPORT_GUARDS["oc_inbox_agent"]):
                     cb(standin_inbox)
                 conftest._ACTIVE_IMPORT_GUARDS["oc_view"][0](standin_view)
@@ -306,9 +318,11 @@ def test_real_converted_fixtures_enforce_guards_and_teardown_on_standins(tmp_pat
                     s1=s1,
                     s2=s2,
                     opened_ref=standin_inbox._SEATS,
+                    standin_cut=standin_cut,
                     standin_inbox=standin_inbox,
                     standin_view=standin_view,
                     standin_common=standin_common,
+                    orig_ledger_path=orig_ledger_path,
                     orig_state_dir=orig_state_dir,
                     orig_seats=orig_seats,
                     orig_view_url=orig_view_url,
@@ -343,6 +357,7 @@ def test_real_converted_fixtures_enforce_guards_and_teardown_on_standins(tmp_pat
 def test_guarded_modules_stay_unimported_when_unused_in_fresh_pytest_process(tmp_path):
     assert isinstance(sys.meta_path[0], conftest._ModuleImportGuard)
     assert "oc_allocator_queue" not in conftest._ACTIVE_IMPORT_GUARDS
+    assert len(conftest._ACTIVE_IMPORT_GUARDS.get("oc_archive_cut", ())) == 1
     assert len(conftest._ACTIVE_IMPORT_GUARDS.get("oc_inbox_agent", ())) == 2
     assert len(conftest._ACTIVE_IMPORT_GUARDS.get("oc_view", ())) == 1
     assert len(conftest._ACTIVE_IMPORT_GUARDS.get("oc_common", ())) == 1
@@ -362,10 +377,11 @@ def test_guarded_modules_stay_unimported_when_unused_in_fresh_pytest_process(tmp
                 assert Path(conftest.__file__).resolve() == Path(os.environ["PYTHONPATH"]).resolve() / "conftest.py"
                 assert isinstance(sys.meta_path[0], conftest._ModuleImportGuard)
                 assert "oc_allocator_queue" not in conftest._ACTIVE_IMPORT_GUARDS
+                assert len(conftest._ACTIVE_IMPORT_GUARDS.get("oc_archive_cut", ())) == 1
                 assert len(conftest._ACTIVE_IMPORT_GUARDS.get("oc_inbox_agent", ())) == 2
                 assert len(conftest._ACTIVE_IMPORT_GUARDS.get("oc_view", ())) == 1
                 assert len(conftest._ACTIVE_IMPORT_GUARDS.get("oc_common", ())) == 1
-                for name in ("oc_allocator_queue", "oc_inbox_agent", "oc_view", "oc_common"):
+                for name in ("oc_allocator_queue", "oc_archive_cut", "oc_inbox_agent", "oc_view", "oc_common"):
                     assert name not in sys.modules, f"{name} was eagerly imported"
             """
         ),
@@ -391,3 +407,19 @@ def test_guarded_modules_stay_unimported_when_unused_in_fresh_pytest_process(tmp
         text=True,
     )
     assert result.returncode == 0, f"unused-module subprocess failed:\nstdout:\n{result.stdout}\nstderr:\n{result.stderr}"
+
+
+def test_private_archive_cut_ledger_isolates_default_path_under_tmp_path(tmp_path):
+    """With no explicit ledger path, oc_archive_cut resolves DEFAULT_LEDGER_PATH strictly under tmp_path."""
+    import oc_archive_cut
+
+    expected = tmp_path / "archive" / "cuts.jsonl"
+    live_default = Path.home() / ".local" / "state" / "opencode-companion" / "archive" / "cuts.jsonl"
+    assert "OC_ARCHIVE_LEDGER" not in os.environ
+    assert oc_archive_cut.DEFAULT_LEDGER_PATH == expected
+    assert oc_archive_cut.ledger_path() == expected
+    assert oc_archive_cut.ledger_path() != live_default
+    assert oc_archive_cut.ledger_read() == []
+    oc_archive_cut.ledger_append({"cut_id": "conftest-guard-proof"})
+    assert expected.is_file()
+    assert oc_archive_cut.ledger_read() == [{"cut_id": "conftest-guard-proof"}]

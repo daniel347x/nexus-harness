@@ -484,7 +484,11 @@ def _private_first_input_records(tmp_path, monkeypatch):
 @pytest.fixture(autouse=True)
 def _private_archive_cut_ledger(tmp_path, monkeypatch):
     """No test may append a cut to the live cut ledger: archive_daily would try to archive it."""
-    monkeypatch.setenv("OC_ARCHIVE_LEDGER", str(tmp_path / "archive" / "cuts.jsonl"))
+    with _guard_module_on_import(
+        "oc_archive_cut",
+        lambda mod: monkeypatch.setattr(mod, "DEFAULT_LEDGER_PATH", tmp_path / "archive" / "cuts.jsonl"),
+    ):
+        yield
 
 
 @pytest.fixture(autouse=True)
