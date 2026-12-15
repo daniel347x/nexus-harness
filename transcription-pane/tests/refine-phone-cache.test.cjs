@@ -7,7 +7,7 @@ const vm = require('node:vm');
 const __u13Reader = fs.readFileSync(path.join(__dirname, '../static/conversation-reader.js'), 'utf8');
 const __u29Model = (fs.existsSync(path.join(__dirname, '../static/conversation.js')) ? fs.readFileSync(path.join(__dirname, '../static/conversation.js'), 'utf8') : '');
 const __u23Selection = (fs.existsSync(path.join(__dirname, '../static/conversation-selection.js')) ? fs.readFileSync(path.join(__dirname, '../static/conversation-selection.js'), 'utf8') : '');
-const { pane, messageEvents, streamResponse, contentText } = require('./pane-fixture.cjs');
+const { pane } = require('./pane-fixture.cjs');
 const read = name => fs.readFileSync(path.join(__dirname, '../static', name), 'utf8');
 const contextAsset = path.join(__dirname,'../static/context-service.js');
 const contextSource = fs.existsSync(contextAsset) ? fs.readFileSync(contextAsset,'utf8') : '';
@@ -36,8 +36,8 @@ function phoneFixture({hold=false,opencode=false}={}) {
   let text='[USER]\nQuestion 😀\n\n---\n\n[ASSISTANT]\nAnswer', boundaries, eventsMode='match', leafUuid=null, releaseProvider=null,
     releasePin=null,contextError=null,contextUnavailable=false,timerId=0,ocReads=0;
   const json = (data, status=200) => ({ok:status<400, status, text:async()=>JSON.stringify(data),json:async()=>data});
-  const provider = () => streamResponse(messageEvents({stop_reason:'end_turn',content:[{type:'text',text:'clean'}],
-    usage:{cache_read_input_tokens:31000,cache_creation_input_tokens:1400,cache_creation:{ephemeral_1h_input_tokens:1400}}}));
+  const provider = () => ({ok:true,status:200,json:async()=>({schemaVersion:1,text:'clean',
+    usage:{cache_read_input_tokens:31000,cache_creation_input_tokens:1400}})});
   const ctx = {URL,TextEncoder,TextDecoder,AbortController,DOMException,URLSearchParams,crypto:require('node:crypto').webcrypto,
     document:{getElementById:el,addEventListener(){},removeEventListener(){},hidden:false,
       querySelector:()=>null,querySelectorAll:()=>[],createElement:()=>el('created-'+elements.size),
@@ -83,7 +83,7 @@ function phoneFixture({hold=false,opencode=false}={}) {
         return json({schemaVersion:1,backend:'opencode',target:ocTarget,historyMode:q.get('historyMode'),text:history,
           bytes:Buffer.byteLength(history),historyBoundaries:[{id:'u1',end:history.length}],users:1,contextHash:'hash '+ocReads});
       }
-      assert.equal(url,'https://api.anthropic.com/v1/messages'); bodies.push(JSON.parse(options.body));
+      assert.equal(url,'/api/note-writer'); bodies.push(JSON.parse(options.body));
       if(!hold) return provider();
       return new Promise(resolve=>{ releaseProvider=()=>resolve(provider()); });
     }};
@@ -127,15 +127,16 @@ function phoneFixture({hold=false,opencode=false}={}) {
   };
 }
 
-test('phone defaults to whole history and shows the API cache counts on its completion line', async()=>{
+test('phone defaults to whole history and shows the subscription cache counts on its completion line', async()=>{
   const f=phoneFixture(); await f.refine();
   assert.equal(f.requests[0].get('historyMode'),'whole');assert.equal(f.requests[0].has('budgetBytes'),false);
   // The phone's current completion line for a finished Refine is m.js's Last Refine line
-  // (recordLastRefine -> #m-last-refine); the cache counters themselves are unchanged.
+  // (recordLastRefine -> #m-last-refine); the native subscription counters arrive on the same line.
   assert.match(f.el('m-last-refine').textContent,/cache: read 31K · wrote 1\.4K/);
-  assert.equal(f.bodies[0].system[0].cache_control.ttl,'1h');
-  assert.equal(f.bodies[0].messages[0].content.at(-1).cache_control,undefined);
-  assert.match(contentText(f.bodies[0].messages[0].content),/<chat-history>[\s\S]*Question 😀[\s\S]*<transcription>/);
+  assert.equal(typeof f.bodies[0].system,'string');assert.match(f.bodies[0].system,/RAW VOICE-DICTATED/);
+  assert.match(f.bodies[0].user,/<chat-history>[\s\S]*Question 😀[\s\S]*<transcription>/);
+  assert.equal(Object.hasOwn(f.bodies[0],'messages'),false,'no Anthropic message blocks go to the subscription route');
+  assert.equal(Object.hasOwn(f.bodies[0],'max_tokens'),false);
 });
 
 test('phone snapshot failure leaves Refine usable and keeps Undo until storage recovers',async()=>{
@@ -163,9 +164,9 @@ test('phone budgeted choice is explicit and malformed cache hints cannot block u
   const history='[USER]\nHistory 🦊';f.setHistory(history,[{id:'bad',end:1.5}]);
   await f.refine('dictation');
   assert.equal(f.requests[0].get('historyMode'),'budgeted');assert.equal(f.requests[0].get('budgetBytes'),'51200');
-  assert.ok(contentText(f.bodies[0].messages[0].content).includes(history));
+  assert.ok(f.bodies[0].user.includes(history));
   f.setHistory(history,'not a boundary list');await f.refine('more dictation');
-  assert.ok(contentText(f.bodies[1].messages[0].content).includes(history));
+  assert.ok(f.bodies[1].user.includes(history));
 });
 
 const kept = (f, raw) => {
@@ -215,7 +216,7 @@ test('a global bindManager generation change leaves Refine on its original pill 
   assert.equal(f.target.generation,1);
   assert.equal(f.urls.filter(u=>u.startsWith('/api/claude/events?')).every(u=>
     new URL(u,'http://fixture').searchParams.get('targetRef')===f.target.targetRef),true);
-  assert.match(contentText(f.bodies[0].messages[0].content),/Question 😀/);
+  assert.match(f.bodies[0].user,/Question 😀/);
   assert.equal(f.pill().text,'clean');
   assert.equal(f.pill().undo,raw);
   assert.equal(f.words().saved,'clean');
@@ -309,7 +310,7 @@ test('selection away and back leaves Refine on its original unchanged pill and c
   held.release();
   await held.composer.settled();
   assert.equal(held.requests[0].get('targetRef'),held.target.targetRef);
-  assert.match(contentText(held.bodies[0].messages[0].content),/Question 😀/);
+  assert.match(held.bodies[0].user,/Question 😀/);
   assert.equal(held.pill().text,'clean');
   assert.equal(held.pill().undo,raw);
   assert.equal(held.composer.state().pills[fresh].text,'New words in the box while Refine finishes.');
@@ -334,7 +335,7 @@ test('a global generation change leaves RA&S on its captured pill; the existing 
   const outcome=await pending;
   await f.composer.settled();
   assert.equal(f.requests[0].get('targetRef'),f.target.targetRef);
-  assert.match(contentText(f.bodies[0].messages[0].content),/Question 😀/);
+  assert.match(f.bodies[0].user,/Question 😀/);
   assert.equal(f.pill().phase,'failed');
   assert.equal(f.pill().text,'clean');
   assert.equal(f.words().saved,'clean');
@@ -396,7 +397,7 @@ test('a Manager-list refresh rebinding the fresh row while the provider is held 
 test('U32: the phone resolves its Refine model and parts through the one resolver', async()=>{
   const f=phoneFixture(); await f.refine();
   assert.equal(f.bodies[0].model,'claude-opus-5-5','a fresh origin takes the shared default, as before');
-  assert.match(f.bodies[0].system[0].text,/RAW VOICE-DICTATED/,'the four parts resolve as on the desktop');
+  assert.match(f.bodies[0].system,/RAW VOICE-DICTATED/,'the four parts resolve as on the desktop');
   f.store.set('refine_anthropic_model','claude-my-own-tuned'); await f.refine();
   assert.equal(f.bodies[1].model,'claude-my-own-tuned','a saved model id is an explicit override, catalogue or not');
   f.store.delete('refine_anthropic_model'); f.store.set('refine_anthropic_models_list','["claude-haiku-4-5"]');
@@ -409,12 +410,12 @@ test('U32: stored valid phone settings reach the request, an invalid one runs th
   f.store.set('refine_think_level','high');
   f.store.set('pane_refine_output_tokens','16384');
   await f.refine('stored settings');
-  assert.equal(f.bodies[0].output_config.effort,'high');
-  assert.equal(f.bodies[0].max_tokens,16384);
+  assert.equal(f.bodies[0].effort,'high');
+  assert.equal(f.bodies[0].outputTokens,16384);
   const bad=phoneFixture();
   bad.store.set('refine_think_level','nope');
   await bad.refine('invalid thinking');
-  assert.equal(bad.bodies[0].output_config.effort,'medium');
+  assert.equal(bad.bodies[0].effort,'medium');
   assert.match(bad.el('m-status').textContent,/invalid saved settings/);
 });
 
@@ -431,8 +432,8 @@ test('U32: a settings change while the phone job is held does not change that jo
   await f.composer.settled();
   assert.equal(f.pill().text,'clean');
   assert.equal(f.bodies[0].model,'claude-opus-5-5');
-  assert.equal(f.bodies[0].output_config.effort,'high');
-  assert.equal(f.bodies[0].max_tokens,16384);
+  assert.equal(f.bodies[0].effort,'high');
+  assert.equal(f.bodies[0].outputTokens,16384);
 });
 
 test('U32: a saved phone history budget is the resolver\'s, and a fresh one stays 51200', async()=>{
@@ -524,7 +525,7 @@ for(const mode of ['whole','budgeted']) test(`U31-P9 desktop and phone use the s
     return {ok:true,status:200,text:async()=>JSON.stringify({...t,status:'stored',targetRevision:0,text,
       bytes:Buffer.byteLength(text),turns:2,users:1,readAt:10,historyMode:q.get('historyMode'),historyBoundaries:ends})};};
   const ctx=await d.api.buildContext(d.api.freezeRefineTarget());
-  const user=contentText(f.bodies[0].messages[0].content);
+  const user=f.bodies[0].user;
   assert.equal(user.match(/<chat-history>\n([\s\S]*?)\n<\/chat-history>/)?.[1],ctx.text);
   const q=new URL(calls[0],'http://fixture').searchParams;
   assert.equal(q.get('historyMode'),f.requests[0].get('historyMode'));
@@ -535,7 +536,7 @@ test('U31-P9 repeated phone jobs read new chat',async()=>{
   const f=phoneFixture();await f.refine('first words');
   f.setHistory('[USER]\nNew chat arrived',[{id:'new',end:24}]);await f.refine('second words');
   assert.equal(f.requests.length,2);
-  assert.match(contentText(f.bodies[1].messages[0].content),/New chat arrived/);
+  assert.match(f.bodies[1].user,/New chat arrived/);
   assert.equal(f.words().undo,'second words');
 });
 test('U31-P9 history choice comes from the resolver policy',async()=>{
@@ -601,7 +602,7 @@ test('U31-P9 replacing the global OpenCode witness leaves Refine on its captured
   const contextUrl=new URL(held.urls.find(u=>u.startsWith('/api/opencode/context?')),'http://fixture');
   assert.equal(contextUrl.searchParams.get('id'),held.target.sessionId);
   assert.equal(contextUrl.searchParams.get('witness'),held.target.witness);
-  assert.match(contentText(held.bodies[0].messages[0].content),/OpenCode history 1/);
+  assert.match(held.bodies[0].user,/OpenCode history 1/);
   assert.equal(held.words().text,'clean');
   assert.equal(held.words().undo,raw);
   assert.equal(held.ctx.phone.state.target.witness,'b'.repeat(64));

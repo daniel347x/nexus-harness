@@ -178,7 +178,7 @@ test('Claude Manager Send the host withheld or cannot vouch for: off the box, sa
 });
 
 function opencode() {
-  const f = page(pane({ manualTimers: true, response: { content: [{ type: 'text', text: 'Refined fixture' }], stop_reason: 'end_turn' } }));
+  const f = page(pane({ manualTimers: true, response: { schemaVersion: 1, text: 'Refined fixture' } }));
   const provider = f.ctx.fetch, sid = 'ses_managerAAAA', records = new Map(), calls = [], server = { defer: false, release: null };
   const state = { schemaVersion: 1, backend: 'opencode', sessionId: sid, target: { backend: 'opencode', sessionId: sid, witness: 'a'.repeat(64) },
     title: 'Manager A', agent: 'manager', model: { providerID: 'openai', id: 'gpt-fixture', variant: 'high' }, busy: false,
@@ -186,7 +186,7 @@ function opencode() {
   const response = data => { const raw = JSON.stringify(data); return { ok: true, status: 200, json: async () => JSON.parse(raw), text: async () => raw }; };
   let serial = 0;
   f.ctx.fetch = async (url, opts = {}) => {
-    if (url.startsWith('https://')) return provider(url, opts);
+    if (url === '/api/note-writer' || url.startsWith('https://')) return provider(url, opts);
     const u = new URL(url, 'http://fixture'), body = opts.body && JSON.parse(opts.body); calls.push({ path: u.pathname, body });
     if (u.pathname === '/api/opencode/manager') return response(state);
     if (u.pathname === '/api/opencode/manager-models' || u.pathname === '/api/opencode/launch-defaults')
@@ -230,13 +230,13 @@ test('OpenCode Manager RA&S: quiet Refine and Send notes, the box on its way unt
 });
 
 test('Refine: its progress and a clean result are quiet; a failure and a cancel are not', async () => {
-  const failed = page(pane({ response: { error: { type: 'overloaded_error', message: 'fixture provider down' } } }));
+  const failed = page(pane({ response: { schemaVersion: 1, error: 'fixture provider down' } }));
   failed.api.state.target = { id: 'ses_offline', title: 'Offline Manager', agent: 'manager' };
   vm.runInContext('refreshContext = async () => ({text:"[USER]\\nEarlier.", bytes:16, turns:1});', failed.ctx);
   failed.type('Fail me'); await failed.api.refine();
   assert.match(failed.writes.at(-1).text, /^refine failed/); assert.equal(failed.writes.at(-1).quiet, false);
   assert.ok(failed.writes.slice(0, -1).every(w => w.quiet), 'its progress notes before were quiet');
-  const cleaned = { stop_reason: 'end_turn', content: [{ type: 'text', text: 'Cleaned.' }] };
+  const cleaned = { schemaVersion: 1, text: 'Cleaned.' };
   const ok = page(pane({ response: cleaned }));
   ok.api.state.target = { id: 'ses_offline', title: 'Offline Manager', agent: 'manager' };
   vm.runInContext('refreshContext = async () => ({text:"[USER]\\nEarlier.", bytes:16, turns:1});', ok.ctx);
@@ -246,7 +246,7 @@ test('Refine: its progress and a clean result are quiet; a failure and a cancel 
   cancelled.api.state.target = { id: 'ses_offline', title: 'Offline Manager', agent: 'manager' };
   vm.runInContext('refreshContext = async () => ({text:"[USER]\\nEarlier.", bytes:16, turns:1});', cancelled.ctx);
   const fetch = cancelled.ctx.fetch;
-  cancelled.ctx.fetch = async (url, options) => { if (url.startsWith('https://')) await vm.runInContext('refine()', cancelled.ctx); return fetch(url, options); };
+  cancelled.ctx.fetch = async (url, options) => { if (url === '/api/note-writer' || url.startsWith('https://')) await vm.runInContext('refine()', cancelled.ctx); return fetch(url, options); };
   cancelled.type('Cancel me'); await cancelled.api.refine();
   assert.match(cancelled.writes.at(-1).text, /refine canceled/); assert.equal(cancelled.writes.at(-1).quiet, false);
 });
@@ -269,7 +269,7 @@ const offline = f => {
 };
 
 test('Refine at max thinking: the reminder beneath a clean refined note is quiet with it; beneath a caveat or an error it toasts', async () => {
-  const cleaned = { stop_reason: 'end_turn', content: [{ type: 'text', text: 'Cleaned.' }] };
+  const cleaned = { schemaVersion: 1, text: 'Cleaned.' };
   const ok = costly(offline(page(pane({ response: cleaned }))), 'max');
   ok.type('Refine me'); await ok.api.refine();
   assert.deepEqual(ok.reminded.map(r => [r.text, r.cls, r.quiet]), [['Reminder: you are currently set to max', 'think-warn', true]],
@@ -282,7 +282,7 @@ test('Refine at max thinking: the reminder beneath a clean refined note is quiet
   assert.match(caveat.el('status').textContent, /clipboard unavailable.*Reminder: you are currently set to extra high$/);
   assert.equal(caveat.el('status').dataset.toast, '', 'a caveat toasts, its reminder with it'); assert.equal(caveat.reminded[0].quiet, false);
   let edited;
-  edited = costly(offline(page(pane({ response: cleaned, fetchHook: (ctx, url) => { if (url.startsWith('https://')) edited.type('Edited meanwhile'); } }))), 'max');
+  edited = costly(offline(page(pane({ response: cleaned, fetchHook: (ctx, url) => { if (url === '/api/note-writer' || url.startsWith('https://')) edited.type('Edited meanwhile'); } }))), 'max');
   edited.type('Refine me'); await edited.api.refine();
   assert.match(edited.writes.at(-1).text, /^input changed meanwhile/); assert.match(edited.writes.at(-1).kind, /err/);
   assert.deepEqual(edited.reminded.map(r => [r.under.slice(0, 22), r.quiet]), [['input changed meanwhil', false]], 'beneath the error, in its toast');

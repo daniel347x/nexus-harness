@@ -3,7 +3,6 @@
 // product exports, substituted composer or live provider.
 const vm = require('node:vm');
 const {element, read} = require('./dictation-scopes-fixture.cjs');
-const {messageEvents, streamResponse} = require('./pane-fixture.cjs');
 const tick = () => new Promise(resolve => setImmediate(resolve));
 function deferred() {
   let resolve;
@@ -53,11 +52,11 @@ function phone({providerText = 'Clean words.', holdProvider = false, holdSend = 
         return json({...target, schemaVersion: 1, receipt: {execution_id: body.executionId, generation: body.generation, message_uuid: body.messageUuid,
           original: body.original, submitted: body.submitted, durable: true, acknowledged: true}});
       }
-      if (url !== 'https://api.anthropic.com/v1/messages') throw new Error('Unexpected closed IO: ' + url);
+      if (url !== '/api/note-writer') throw new Error('Unexpected closed IO: ' + url);
       providers.push(JSON.parse(options.body));
       if (holdProvider) await providerHold.promise;
-      if (refuseProvider) return json({error: {message: 'Inert provider refusal'}}, 400);
-      return streamResponse(messageEvents({stop_reason: 'end_turn', content: [{type: 'text', text: providerText}]}));
+      if (refuseProvider) return json({schemaVersion: 1, error: 'Inert provider refusal'}, 400);
+      return json({schemaVersion: 1, text: providerText});
     }};
   vm.createContext(ctx);
   vm.runInContext(['conversation-reader.js', 'refine-defaults.js', 'refine-core.js', 'refine-settings.js',

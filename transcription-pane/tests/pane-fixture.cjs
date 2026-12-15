@@ -1,4 +1,4 @@
-// Offline VM and provider-stream fixtures. Fake API key string; never any external fetch.
+// Offline VM and provider JSON fixtures. Fake API key string; never any external fetch.
 const fs = require('node:fs');
 const path = require('node:path');
 const vm = require('node:vm');
@@ -25,40 +25,6 @@ function appMetadata() {
   return appMetadataSeam;
 }
 const contentText = content => typeof content === 'string' ? content : content.map(block => block.text).join('');
-const sseFrame = e => `event: ${e.type}\ndata: ${JSON.stringify(e)}\n\n`;
-function messageEvents(response) {
-  const j = response || {};
-  if (j.error) return [{ type: 'error', error: j.error }];
-  const events = [{ type: 'message_start', message: {
-    ...j, id: 'msg_offline', type: 'message', role: 'assistant', content: [], stop_reason: null,
-    usage: { input_tokens: 100, output_tokens: 1, ...j.usage },
-  } }];
-  for (const [index, content_block] of (j.content || []).entries()) {
-    events.push({ type: 'content_block_start', index, content_block }, { type: 'content_block_stop', index });
-  }
-  events.push({ type: 'message_delta', delta: { stop_reason: j.stop_reason }, usage: { output_tokens: 10 } }, { type: 'message_stop' });
-  return events;
-}
-function streamResponse(input, { sizes = [4096], chunks, readHook, failAt = -1, onCancel } = {}) {
-  const raw = typeof input === 'string' ? input : input.map(sseFrame).join('');
-  if (!chunks) {
-    const bytes = new TextEncoder().encode(raw); chunks = [];
-    for (let offset = 0, i = 0; offset < bytes.length; i++) {
-      const size = sizes[i % sizes.length]; chunks.push(bytes.subarray(offset, offset + size)); offset += size;
-    }
-  }
-  let index = 0;
-  const body = new ReadableStream({
-    async pull(controller) {
-      if (readHook) await readHook(index);
-      if (index === failAt) { controller.error(new Error('offline network read failure')); return; }
-      if (index >= chunks.length) { controller.close(); return; }
-      controller.enqueue(chunks[index++]);
-    },
-    cancel() { if (onCancel) onCancel(); },
-  });
-  return { ok: true, headers: new Headers({ 'Content-Type': 'text/event-stream; charset=utf-8' }), body };
-}
 
 // U31 T6(b): the plain-session context route's reply (/api/opencode/context?id=…&historyMode=…, P2).
 // A fixture states the settled prose it serves; the route-shaped fields follow from it: UTF-8 bytes and
@@ -124,9 +90,9 @@ function pane({ provider = 'anthropic', response, clipboardFails = false, storag
         const spec = plainSessions.get(sid);
         return { ok: true, json: async () => plainSessionReply(sid, query.get('historyMode') || 'whole', spec) };
       }
-      if (!url.startsWith('https://')) throw new Error('unexpected offline request ' + url);
+      if (url !== '/api/note-writer' && !url.startsWith('https://')) throw new Error('unexpected offline request ' + url);
       if (responseHook) return responseHook(ctx, url, options);
-      return provider === 'anthropic' ? streamResponse(messageEvents(response)) : { ok: true, json: async () => response };
+      return { ok: true, json: async () => response };
     },
   };
   ctx.window = ctx;
@@ -142,7 +108,7 @@ function pane({ provider = 'anthropic', response, clipboardFails = false, storag
   vm.runInContext(ocManager, ctx);
   if (coreHook) coreHook(ctx);
   vm.runInContext(reader, ctx);
-  vm.runInContext(app.replace(/main\(\);\s*$/, '') + '\nthis.api = {state, K, refine, send, retainOriginal, readOriginals, responseText, callWithRetry, callOnce, readAnthropicStream, showRecovery, saveDraft, buildContext, getOutputTokens, refineOutputPolicy, renderOutputSettings, wireSettings, freezeRefineTarget, sameRefineTarget, revalidateRefineTarget, draftChanged, invalidateTarget, renderTarget, refreshContext, wire, validatedClaudeTarget, setBackend, pollWatcher, renderClaudeLayout, sendClaude, pollClaudeManager, controlClaude, initializeClaudeJournal, saveClaudeJournal, renderClaudeManager, isClaudeManager, reconnectableManager, sleepingManagerText, endedManagerText, validateReconnect, awaitReconnectedManager, blockClaudeTarget, reselectCurrentManager, acceptClaudeTarget, initializeTargetState, hostSessionMatches, openNewManager, launchNewManager, adoptLaunchedManager, renderNewManager, restoreLaunch, handleTargetMessage, claudeBusy, claudeSteerBlock, paintDetailsSummary, pendingConversationSend, stuckClaudeSend, releaseClaudeSend, exportClearClaudeJournal, replayExclusions, copyText, status, resolveStatus};', ctx);
+  vm.runInContext(app.replace(/main\(\);\s*$/, '') + '\nthis.api = {state, K, refine, send, retainOriginal, readOriginals, responseText, callWithRetry, callOnce, showRecovery, saveDraft, buildContext, getOutputTokens, refineOutputPolicy, renderOutputSettings, wireSettings, freezeRefineTarget, sameRefineTarget, revalidateRefineTarget, draftChanged, invalidateTarget, renderTarget, refreshContext, wire, validatedClaudeTarget, setBackend, pollWatcher, renderClaudeLayout, sendClaude, pollClaudeManager, controlClaude, initializeClaudeJournal, saveClaudeJournal, renderClaudeManager, isClaudeManager, reconnectableManager, sleepingManagerText, endedManagerText, validateReconnect, awaitReconnectedManager, blockClaudeTarget, reselectCurrentManager, acceptClaudeTarget, initializeTargetState, hostSessionMatches, openNewManager, launchNewManager, adoptLaunchedManager, renderNewManager, restoreLaunch, handleTargetMessage, claudeBusy, claudeSteerBlock, paintDetailsSummary, pendingConversationSend, stuckClaudeSend, releaseClaudeSend, exportClearClaudeJournal, replayExclusions, copyText, status, resolveStatus};', ctx);
   vm.runInContext('Object.assign(this.api,{openCodeManagerApi,acceptOpenCodeManager,sendOpenCodeManager,controlOpenCodeManager,pollOpenCodeManager,applyOpenCodeSendReceipt,launchOpenCodeManager,adoptOpenCodeLaunch,newManagerRuntime,selectedOpenCodeModel,fillOpenCodeModels,loadOpenCodeManagerCatalog,syncComposerCardWatch,applyClaudeCard,hasPendingClaudeWork})',ctx);
   return { ctx, api: ctx.api, box: el('transcript'), el, requests, copies, heldDialogs, storage,
     // U31 T6(b): what the plain-session context route answers for one OpenCode session (prose only; the reply is route-shaped).
@@ -152,4 +118,4 @@ function pane({ provider = 'anthropic', response, clipboardFails = false, storag
     fireTimers: async () => { for (const fn of pendingTimers.splice(0)) fn(); await new Promise((resolve) => setImmediate(resolve)); },
     pendingTimers: () => pendingTimers.length };
 }
-module.exports = { pane, sseFrame, messageEvents, streamResponse, contentText };
+module.exports = { pane, contentText };

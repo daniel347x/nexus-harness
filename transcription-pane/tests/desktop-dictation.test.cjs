@@ -4,9 +4,9 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
 const vm = require('node:vm');
-const { pane, streamResponse, messageEvents } = require('./pane-fixture.cjs');
+const { pane } = require('./pane-fixture.cjs');
 const read = name => fs.readFileSync(path.join(__dirname, '../static', name), 'utf8');
-const answer = text => streamResponse(messageEvents({ stop_reason: 'end_turn', content: [{ type: 'text', text }] }));
+const answer = text => ({ ok: true, json: async () => ({ schemaVersion: 1, text }) });
 function fixture({ output = 'Clean words.', hold = false } = {}) {
   let release;
   const f = pane({ coreHook: ctx => vm.runInContext(read('dictation-flow.js'), ctx),
@@ -18,7 +18,7 @@ function fixture({ output = 'Clean words.', hold = false } = {}) {
   f.type = text => { f.box.value = text; f.api.draftChanged(); };
   f.id = () => f.run('drafts.activeId()');
   f.draft = id => f.run(`drafts.get(${JSON.stringify(id)})`);
-  f.provider = () => f.requests.find(([url]) => url.startsWith('https://'))?.[1];
+  f.provider = () => f.requests.find(([url]) => url === '/api/note-writer' || url.startsWith('https://'))?.[1];
   f.release = () => release?.();
   return f;
 }

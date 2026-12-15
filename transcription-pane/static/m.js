@@ -238,13 +238,13 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
   //   id=opc-pane@phoneComposerPorts,
   //   slice_labels=opc-pane,opc-composer,
   //   kind=ast,
-   //   comment=Bind shared composer jobs to the existing phone settings context pin provider and structure engines. Each job keeps its captured context and signal; completion records provider counters and the thinking reminder without hiding a snapshot failure. A successful zero-edit explicit structure response keeps the existing nothing-to-change feedback only while its captured words and job still match; a background pass between chunks stays quiet. No words work list recorder or Send slot lives here.,
+    //   comment=Bind phone composer Refine and structure to existing settings context pins and the shared inference owner. Claude uses Max without a browser key; routers retain their keys. Captured context cancellation counters thinking feedback and zero-edit presentation stay unchanged, including quiet background passes between chunks. No words work list recorder or Send slot lives here.,
   // ]
   function phoneComposerPorts() {
     const ports=opcPhoneComposer.create({
       resolve:phoneResolved,target:capturedManager,noContext,
       refineTarget:context=>context.to?.launch ? context.to.manager : context.to || capturedManager(),
-      key:p=>{const key=setting('refine_'+p+'_api_key','').trim();if (!key) throw new Error('Enter or import your Refine key. Reading and Send need no key.');return key;},
+      key:p=>{if (p==='anthropic') return '';const key=setting('refine_'+p+'_api_key','').trim();if (!key) throw new Error('Enter your Refine provider key. Reading and Send need no key.');return key;},
       context:(target,settings,context)=>refineContext(target,state.selectionRevision,context.signal,settings.budget*1024),
       validatePin:(target,history,context)=>revalidatePhonePin(target,hostContextPin(history),context.signal),
       parts:shapedParts,boundaries:history=>history ? historyBoundaries(history) : [],
@@ -417,13 +417,12 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
     const resolved=phoneResolved(), p=resolved.provider, apiKey=setting('refine_'+p+'_api_key','').trim(),
       t=binding ? binding.target : state.target;
     if (!resolved.model) throw new Error('Structure pass unavailable: no model and no catalog (/api/app/metadata) · Retry the catalog in Refine setup');
-    if (!apiKey) throw new Error('no Refine key on this phone');
+    if (p!=='anthropic' && !apiKey) throw new Error('no Refine key on this phone');
     const omit=noContext() || !t || (!isHost(t) && !ocReady(t));
     const ctx=omit ? null : await refineContext(t,state.selectionRevision,signal,resolved.budget*1024).catch(()=>null);
     const request=opcStructure.request({ parts:shapedParts(resolved), history:ctx ? ctx.text : '', historyBoundaries:ctx ? historyBoundaries(ctx) : [], draft:text });
     return opcRefineCore.callWithRetry({provider:p,model:resolved.model,apiKey,thinking:resolved.thinking,outputTokens:resolved.outputTokens,
-      system:request.system,user:request.user,anthropicUser:request.anthropicUser,routerCache:true,
-      cacheKey:'structure:'+(!ctx ? 'no-context' : backendOf(t) === 'opencode' ? 'opencode:'+t.sessionId : 'claude:'+(t.executionId||t.uuid)),signal});
+      system:request.system,user:request.user,anthropicUser:request.anthropicUser,routerCache:true,signal});
   }
   // Text reads are always by core pill id, never by a mirror or the currently painted textarea.
   function draftText(id) { return composer.state().pills[id || mainPill()]?.text ?? null; }
@@ -2115,7 +2114,10 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
   }
   function showSetup() {
     paintProviderChoices();
-    const p=provider(); $('provider').value=p || ''; $('model').value=model(p) || ''; $('key').value=setting('refine_'+p+'_api_key','');
+    const p=provider(); $('provider').value=p || ''; $('model').value=model(p) || '';
+    $('key').disabled=p==='anthropic';
+    $('key').value=p==='anthropic' ? '' : setting('refine_'+p+'_api_key','');
+    $('key').placeholder=p==='anthropic' ? 'Claude Max · no API key' : '';
     paintThinking();
     paintModelCatalogHint($('setup'));
     $('no-context').checked=noContext();

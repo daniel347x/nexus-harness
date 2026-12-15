@@ -457,7 +457,7 @@
   //   id=opc-pane@noteComposerPorts,
   //   slice_labels=opc-pane,opc-composer,
   //   kind=ast,
-  //   comment=Register each note's context Refine final structure writer and Save ports on the page composer. Refine and structure clicks await opcModelDescriptors.ready() before resolving the model, cap and saved thinking level verbatim, leaving a missing selection to callOnce's visible /api/app/metadata refusal instead of a fabricated 'medium'. The writer awaits the same answer and refuses a missing saved model or thinking by name before /api/note-writer. The pill alone owns base Undo words and retained operation id; its meta also carries the server-typed note_parts with the exact text they concatenate to, so Save submits structured parts (capture.parts) only while the words are still those bytes. A reply without typed parts is saved as a plain note, with no authorship inferred here. Refine keeps its context cost and thinking feedback; the ordinary writer releases its provider screen hold before the picker. Save calls the existing saver, distinguishes unreceived lost replies from decided refusals, and runs afterSave only on acknowledgement. No local settlement journal recorder lane or idle structure pass.,
+  //   comment=Register note Refine structure writer and Save on the page composer. Claude cleanup needs no browser key and shares the subscription writer; routers retain keys. Model thinking output allowance prompts context feedback and cancellation retain their owners. The pill keeps base Undo words retained id and exact typed note_parts; Save forwards parts only while text still matches, distinguishes lost replies and runs afterSave only on acknowledgement. No new words store recorder or idle pass.,
   // ]
   function register(open) {
     const c = composer();
@@ -467,7 +467,7 @@
       await catalogReady();
       if (context.signal.aborted) throw cancelled();
       const core = globalThis.opcRefineCore, settings = refineSettings(), region = context.job.region;
-      if (!settings.apiKey) throw new Error('Refine isn’t set up on this device yet: enter your Refine key in ' + config.setup + '. Your note is unchanged.');
+      if (settings.provider !== 'anthropic' && !settings.apiKey) throw new Error('Refine isn’t set up on this device yet: enter your Refine key in ' + config.setup + '. Your note is unchanged.');
       if (!structure && !region.transcription.trim()) throw new Error(region.sinceBreak ? 'Nothing after the last break line; your note is unchanged.' : 'The selection is empty; your note is unchanged.');
       let data = null;
       const what = region?.sinceBreak ? 'the part after the last break line (---, ... or …)' : region?.usingSelection ? 'the selection' : 'the whole note';
@@ -490,7 +490,7 @@
         thinking: settings.thinking,
         outputTokens: settings.outputTokens,
         system: request.system, user: request.user, anthropicUser: request.anthropicUser, routerCache: true,
-        cacheKey: (structure ? 'structure:' : '') + (session && history ? 'note:' + session : 'note'), signal: context.signal });
+        signal: context.signal });
       const paid = spent(result);
       if (context.signal.aborted) throw cancelled();
       if (structure) {

@@ -12,7 +12,6 @@
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
 const { Storage, UUID, OC_ID, phoneServer, phoneRules } = require('./u23-phone-fixture.cjs');
-const {streamResponse, messageEvents} = require('./pane-fixture.cjs');
 
 const SEARCH_MANAGER = 'Manager-Session-';
 
@@ -193,7 +192,7 @@ test('U23-P9 · read-only browsing keeps an actual background Refine then Send o
   const provider = new Promise(resolve => { releaseProvider = resolve; });
   const ordinary = server.handle;
   server.handle = async (url, options = {}) => {
-    if (String(url) === 'https://api.anthropic.com/v1/messages') {
+    if (String(url) === '/api/note-writer') {
       providerAsked = true;
       return provider;
     }
@@ -233,8 +232,7 @@ test('U23-P9 · read-only browsing keeps an actual background Refine then Send o
   const heldPill = saved.pills.find(pill => pill.id === draftId);
   assert.equal(heldPill.text, raw, 'the one snapshot keeps the exact words before delivery');
   assert.equal(heldPill.to.executionId, a.executionId, 'the one snapshot keeps the captured destination');
-  releaseProvider(streamResponse(messageEvents({stop_reason:'end_turn',
-    content:[{type:'text', text:'The complete refined response Ω'}]})));
+  releaseProvider({ok:true,status:200,json:async()=>({schemaVersion:1,text:'The complete refined response Ω'})});
   await running;
   await c.settled();
   const posts = server.requests.filter(request =>

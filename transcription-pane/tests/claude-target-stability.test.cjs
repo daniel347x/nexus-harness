@@ -3,7 +3,7 @@ const fs=require('node:fs'),path=require('node:path'),vm=require('node:vm')
 const __u13Reader = fs.readFileSync(path.join(__dirname, '../static/conversation-reader.js'), 'utf8');
 const __u29Model = (fs.existsSync(path.join(__dirname, '../static/conversation.js')) ? fs.readFileSync(path.join(__dirname, '../static/conversation.js'), 'utf8') : '');
 const __u23Selection = (fs.existsSync(path.join(__dirname, '../static/conversation-selection.js')) ? fs.readFileSync(path.join(__dirname, '../static/conversation-selection.js'), 'utf8') : '');
-const {pane,messageEvents,streamResponse}=require('./pane-fixture.cjs');
+const {pane}=require('./pane-fixture.cjs');
 const ref=c=>c.repeat(32),uuid='11111111-1111-4111-8111-111111111111';
 const target=()=>({schemaVersion:1,backend:'claude',targetRef:ref('T'),storeRef:ref('S'),sessionRef:ref('J'),scopeRef:ref('M'),
   leafRef:ref('L'),fileEpoch:ref('E'),uuid,leafUuid:null,source:'host',scope:'main',title:'Manager',executionId:'cc-'+uuid,
@@ -203,8 +203,8 @@ async function parityPhone(events){
         assert.equal(q.get('fileEpoch'),context.fileEpoch);
         return events();
       }
-      assert.equal(url,'https://api.anthropic.com/v1/messages');
-      return streamResponse(messageEvents({stop_reason:'end_turn',content:[{type:'text',text:'clean'}]}));
+      assert.equal(url,'/api/note-writer');
+      return {ok:true,json:async()=>({schemaVersion:1,text:'clean'})};
     }};
   vm.createContext(ctx);
   const read=name=>fs.readFileSync(path.join(__dirname,'../static',name),'utf8');

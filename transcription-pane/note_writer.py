@@ -272,11 +272,13 @@ def _parse_writer_result(text):
 #   id=opc-pane@note_writer.write,
 #   slice_labels=opc-pane,opc-boom,
 #   kind=ast,
-#   comment=Validates efforts and Claude reply model ids through the shared models catalog, then dispatches through the captured Claude print route or crunch-gated public OpenCode stateless text route. The latter has no tools MCP or session history and reports usage and cancellation honestly; never substitute a tool-enabled turn. Cold-404 replay and stable WriterError.detail_code remain unchanged.,
+#   comment=Shared sealed writer for notes Read Aloud and Refine: preserve exact system and user strings on the captured Claude login, with optional Refine output allowance passed through CLAUDE_CODE_MAX_OUTPUT_TOKENS to the same print call. Existing callers omit it. Model catalog account selection cancellation plain failures and the crunch-gated explicit OpenCode route remain unchanged; no writer-level retry or API fallback.,
 # ]
 def write(system, user, model, effort, *, gone=None, limit=TIME_LIMIT, cli=None, workdir=None, select=None,
-          gate=None, base_env=None, clock=time.monotonic, route=None):
-    """Run on the selected route and return truthful route evidence or a safe WriterError."""
+          gate=None, base_env=None, clock=time.monotonic, route=None, output_tokens=None):
+    """Run the exact prompt on the selected route, optionally preserving Refine's native output allowance."""
+    if output_tokens is not None and (type(output_tokens) is not int or output_tokens <= 0):
+        raise WriterError(400, 'schema', 'output tokens must be a positive integer', detail_code='writer_invalid_request')
     efforts = model_catalog.canonical_efforts()
     if effort not in efforts:
         raise WriterError(400, 'schema', 'thinking must be one of ' + ', '.join(efforts), detail_code='writer_invalid_request')
@@ -305,6 +307,8 @@ def write(system, user, model, effort, *, gone=None, limit=TIME_LIMIT, cli=None,
         env = environment(account, base_env)
     except (TypeError, ValueError):
         raise WriterError(503, 'cli', 'Claude Code could not prepare the selected route', detail_code='claude_cli_failed') from None
+    if output_tokens is not None:
+        env['CLAUDE_CODE_MAX_OUTPUT_TOKENS'] = str(output_tokens)
     command = argv(model, effort, system, cli)
     annual_auth = None
     if route.annual is not None:

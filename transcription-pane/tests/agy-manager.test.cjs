@@ -127,8 +127,8 @@ test('context-service, phone-composer, conversation-selection and item-stars acc
   });
   await assert.rejects(badSvc.readConversation({backend: 'antigravity', target, targetRevision: 1}, {mode: 'budgeted', budgetBytes: 8192}), /mismatch/);
 
-  // phone-composer refine port validates native pin and passes cacheKey antigravity:agy-...
-  const seenCacheKeys = [];
+  // phone-composer refine port validates the native pin and hands no browser cache key (native caching owns placement)
+  const seenCalls = [];
   let pinChecks = 0;
   const adapter = phoneComposer.create({
     resolve: () => ({provider: 'anthropic', model: 'm', thinking: 'low', outputTokens: 1024}),
@@ -140,12 +140,13 @@ test('context-service, phone-composer, conversation-selection and item-stars acc
     parts: () => ({}),
     boundaries: () => [],
     refineRequest: () => ({system: 's', user: 'u'}),
-    call: async (opts) => { seenCacheKeys.push(opts.cacheKey); return {text: 'refined words'}; },
+    call: async (opts) => { seenCalls.push(opts); return {text: 'refined words'}; },
   }, {refine: {doubtedWords: () => '', unmarkDoubted: t => t}});
   const refined = await adapter.refine({to: target, job: {passage: 'raw', region: 'raw'}, signal: new AbortController().signal});
   assert.equal(refined, 'refined words');
   assert.equal(pinChecks, 2);
-  assert.deepEqual(seenCacheKeys, ['antigravity:' + AGY_EXEC]);
+  assert.equal(seenCalls.length, 1);
+  assert.equal(Object.hasOwn(seenCalls[0], 'cacheKey'), false, 'the subscription route places its own cache breakpoint');
 
   // item-stars starReadingKey parses item:antigravity:agy-<uuid>@<row_uuid> and rejects wrong prefix
   const rowUuid = '33333333-4444-4555-8666-777777777777';

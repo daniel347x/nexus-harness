@@ -4,7 +4,7 @@ const path = require('node:path');
 const test = require('node:test');
 const vm = require('node:vm');
 const __u13Reader = fs.readFileSync(path.join(__dirname, '../static/conversation-reader.js'), 'utf8');
-const {pane, streamResponse, messageEvents} = require('./pane-fixture.cjs');
+const {pane} = require('./pane-fixture.cjs');
 const app = fs.readFileSync(path.join(__dirname, '../static/app.js'), 'utf8');
 const start = app.indexOf('async function resolveTarget() {');
 const end = app.indexOf('\nfunction renderTarget()', start);
@@ -190,7 +190,7 @@ test('target change during actual pending OpenCode provider response invalidates
   assert.ok(release);
   f.ctx.targetAPI.setBackend('claude'); f.ctx.targetAPI.setBackend('opencode');
   // Deliberately ignore AbortSignal: revision guard must still stop stale output.
-  release(streamResponse(messageEvents({content:[{type:'text',text:'late replacement'}],stop_reason:'end_turn'})));
+  release({ok:true,json:async()=>({schemaVersion:1,text:'late replacement'})});
   await pending;
   assert.equal(f.box.value,'original full'); assert.equal(f.api.readOriginals()[0].text,'original full');
   assert.equal(f.copies.includes('late replacement'),false);

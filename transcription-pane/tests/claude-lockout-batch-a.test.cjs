@@ -66,13 +66,13 @@ test('Send ACK for 600K text stores receipt by reference and cannot expand into 
   assert.ok(saved.length<before+2000);assert.ok(saved.length*2<4*1024*1024);assert.equal(f.api.readOriginals()[0].text.length,600000);
 });
 test('explicit no-context Refine never validates a stale existing target',async()=>{
-  const f=pane({response:{content:[{type:'text',text:'refined'}],stop_reason:'end_turn'}});f.api.state.backend='claude';f.api.state.claudeTarget=target();f.storage.set(f.api.K.nativeNoContext,'true');f.box.value='original';
-  await f.api.refine();assert.equal(f.box.value,'refined');assert.ok(f.requests.every(([url])=>url.startsWith('https://')));
+  const f=pane({response:{schemaVersion:1,text:'refined'}});f.api.state.backend='claude';f.api.state.claudeTarget=target();f.storage.set(f.api.K.nativeNoContext,'true');f.box.value='original';
+  await f.api.refine();assert.equal(f.box.value,'refined');assert.ok(f.requests.every(([url])=>url==='/api/note-writer'||url.startsWith('https://')));
 });
 test('ended Manager supplies fully witnessed archived Refine context but Send stays refused with its named replacement',async()=>{
-  const f=pane({response:{content:[{type:'text',text:'cleaned with old context'}],stop_reason:'end_turn'}}),t={...target(),lifecycle:'ended',archived:true,capabilities:{nativeInput:false,controls:false},successor:{title:'New Manager',executionId:'cc-'+b}};
+  const f=pane({response:{schemaVersion:1,text:'cleaned with old context'}}),t={...target(),lifecycle:'ended',archived:true,capabilities:{nativeInput:false,controls:false},successor:{title:'New Manager',executionId:'cc-'+b}};
   f.api.state.backend='claude';f.api.state.claudeTarget=t;f.box.value='original';const provider=f.ctx.fetch,calls=[];
-  f.ctx.fetch=async(url,options)=>{calls.push(url);if(url.startsWith('https://'))return provider(url,options);
+  f.ctx.fetch=async(url,options)=>{calls.push(url);if(url==='/api/note-writer'||url.startsWith('https://'))return provider(url,options);
     if(url.startsWith('/api/claude/context?'))return response({...t,status:'stored',contextIdentity:ref('C'),targetRevision:0,text:'[ASSISTANT]\narchived prose',bytes:26,turns:1,users:0,readAt:100});
     if(/^\/api\/claude\/(events|target)\?/.test(url))return response(env({...t,contextIdentity:ref('C')}));throw new Error('must not contact native writer: '+url);};
   await f.api.send();assert.equal(calls.length,0);assert.equal(f.box.value,'original');assert.match(f.el('status').textContent,/This Manager has ended.*live Manager is New Manager.*Send to it reconnects the conversation/);

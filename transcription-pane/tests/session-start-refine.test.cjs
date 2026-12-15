@@ -35,7 +35,7 @@ test('one composition rule for both pages: nothing added is the opening exactly;
 });
 
 function desktop({fail = false} = {}) {
-  const f = pane({response: fail ? {error: {type: 'overloaded_error', message: 'fixture overloaded'}} : {content: [{type: 'text', text: 'Check the overnight test run.'}], stop_reason: 'end_turn'}});
+  const f = pane({response: fail ? {schemaVersion:1, error:'fixture overloaded'} : {schemaVersion:1, text:'Check the overnight test run.'}});
   vm.runInContext(ORDER, f.ctx);
   vm.runInContext('Object.assign(this.api,{openNewSub,launchNewSub,refineAdded,refineAddedAndSend,swapAdded,launchNewManagerBox,wireNewManager})', f.ctx);
   f.storage.set('pane_claude_no_context_v1', 'true');  // the explicit no-context choice: no host context read here
@@ -46,7 +46,7 @@ function desktop({fail = false} = {}) {
   f.el('claude-sessions-frame').contentWindow = {postMessage() {}, opcManagerOrder: f.ctx.opcManagerOrder, opcSidebar: {managerNames: () => [['Manager-Session-219']]}};
   const hostFetch = f.ctx.fetch;
   f.ctx.fetch = async (url, options) => {
-    if (url.startsWith('https://')) return hostFetch(url, options);
+    if (url === '/api/note-writer' || url.startsWith('https://')) return hostFetch(url, options);
     const body = options?.body && JSON.parse(options.body);
     const info = () => ({schemaVersion:1,backend:'claude',targetRef:ref('N'),storeRef:ref('s'),sessionRef:ref('a'),scopeRef:ref('b'),leafRef:ref('c'),fileEpoch:ref('d'),
       uuid:server.launched,leafUuid:null,scope:'main',title:server.name,source:'host',executionId:'cc-'+server.launched,generation:1,role:'Manager',lifecycle:'live',capabilities:{nativeInput:true,controls:true,reconnect:true}});
@@ -64,7 +64,7 @@ function desktop({fail = false} = {}) {
     if (url.startsWith('/api/claude/state?')) return response({error:'not needed'}, 409);
     return hostFetch(url, options);
   };
-  return {f, server, provider: () => f.requests.filter(([u]) => u.startsWith('https://')).map(([, b]) => JSON.stringify(b))};
+  return {f, server, provider: () => f.requests.filter(([u]) => u === '/api/note-writer' || u.startsWith('https://')).map(([, b]) => JSON.stringify(b))};
 }
 
 test('desktop added boxes: dictated regions use shared doubt and preserve the earlier words; structure mode never writes JSON into the box', async () => {

@@ -7,7 +7,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const vm = require('node:vm');
 const __u13Reader = fs.readFileSync(path.join(__dirname, '../static/conversation-reader.js'), 'utf8');
-const {pane, streamResponse, messageEvents} = require('./pane-fixture.cjs');
+const {pane} = require('./pane-fixture.cjs');
 const U41 = require('./u41-target-fixture.cjs');
 const app = fs.readFileSync(path.join(__dirname, '../static/app.js'), 'utf8');
 function owner(name) {
@@ -129,7 +129,7 @@ for (const covering of ['reply', 'item note', 'session note', 'new focus', 'none
   test('Refine completion preserves ' + covering + ' while still applying its result', async () => {
     const pending = hold();
     let entered = false, focuses = 0;
-    const f = pane({responseHook: async () => { entered = true; await pending.promise; return streamResponse(messageEvents({stop_reason: 'end_turn', content: [{type: 'text', text: 'Cleaned words.'}]})); }});
+    const f = pane({responseHook: async () => { entered = true; await pending.promise; return {ok: true, json: async () => ({schemaVersion: 1, text: 'Cleaned words.'})}; }});
     f.box.value = 'Original words'; f.box.selectionEnd = f.box.value.length;
     f.ctx.document.activeElement = f.box; f.box.focus = () => focuses++;
     const done = f.api.refine();

@@ -2,8 +2,8 @@
  * and played in a pop-over player. Shared by the desktop conversation viewer (sessions.js) and the phone page (m.js);
  * load refine-defaults.js and refine-core.js first.
  *
- * The rewrite is Refine's own call (opcRefineCore: the same provider, model, key, thinking, retry and Anthropic prompt
- * caching), with the read-aloud prompt parts (refine-defaults.js READ_ALOUD_*) and the conversation's prose BEFORE the
+ * The rewrite is Refine's own call (opcRefineCore: Claude Max without a browser key, shared bounded retry and unchanged
+ * router caching), with the read-aloud prompt parts (refine-defaults.js READ_ALOUD_*) and the conversation's prose BEFORE the
  * clicked message as its chat history (the server's Refine context readers, cut at that message). The pane server
  * keeps the result keyed to conversation + message, makes paragraph-sized tap/synthesis parts and synthesizes each
  * part once through ElevenLabs (the key never reaches the page); the player plays part by part and prefetches the
@@ -588,7 +588,7 @@
     if (e && (e.userCanceled || e.name === 'AbortError')) return 'Cancelled · ' + lost + '.';
     if (e && e.wasAbort) return 'The rewrite ran past its time limit and was stopped; ' + lost + '. Try again, or lower ' +
       (s.readAloudThinking ? 'the rewrite thinking in 🔊 Read Aloud settings.' : 'Refine\'s thinking level.');
-    if (e && (e.status === 401 || e.status === 403)) return providerLabel(s.provider) + ' rejected the Refine API key (HTTP ' + e.status + '). Check it in ⚙ Refine settings.';
+    if (s.provider !== 'anthropic' && e && (e.status === 401 || e.status === 403)) return providerLabel(s.provider) + ' rejected the Refine API key (HTTP ' + e.status + '). Check it in ⚙ Refine settings.';
     if (e && e.status === 429) return providerLabel(s.provider) + ' is rate-limiting (HTTP 429) even after retries; try again in a minute.';
     return 'The rewrite failed: ' + ((e && e.message) || String(e));
   }
@@ -616,7 +616,7 @@
   //   id=opc-pane@readAloudRewrite,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=One listening job outlives its player with captured native context frozen prompts short-first passes bounded frames and coherent full-item deltas; it waits for opcModelDescriptors.ready() before resolving the saved rewrite choice, so a click during loading uses the catalog it names and an unanswered one only keeps explicit saved values. Hidden-page suspension does not spend its caller-owned per-pass deadline; visible stalls and explicit cancellation still stop it. Shared provider retry caching and lease stay unchanged. Failed passes keep last-good words; deliberately aborted jobs are never reused Regenerate replaces the held job and only its current owner deletes the key.,
+  //   comment=One listening job keeps captured context frozen prompts short-first passes bounded frames and coherent saved deltas. Claude shares Refine's Max route without a browser key; all providers retain the existing bounded retry. Catalog loading caller deadlines hidden-page suspension cancellation leases and saved-prefix recovery stay with their owners; Regenerate replaces only this job.,
   // ]
   function rewrite(spec, { noContext = false, replace = false } = {}) {
     spec = captureSpec(spec);
@@ -636,8 +636,8 @@
         await catalogReady();
         if (job.controller.signal.aborted) throw plain('cancelled');
         const s = withChoice(settingsFor(spec), await rewriteChoice());
-        if (!s.apiKey && s.readAloudModel) throw plain('No ' + providerLabel(s.provider) + ' API key in this browser for Read Aloud\'s rewrite model (' + s.model + '): add that provider\'s key in ⚙ Refine settings (the editor) or Refine setup (the phone), or set 🔊 Read Aloud back to Refine\'s model.');
-        if (!s.apiKey) throw plain('No Refine API key in this browser. Read Aloud rewrites with Refine\'s provider: add the key in ⚙ Refine settings (the editor) or Refine setup (the phone), then try again.');
+        if (s.provider !== 'anthropic' && !s.apiKey && s.readAloudModel) throw plain('No ' + providerLabel(s.provider) + ' API key in this browser for Read Aloud\'s rewrite model (' + s.model + '): add that provider\'s key in ⚙ Refine settings (the editor) or Refine setup (the phone), or set 🔊 Read Aloud back to Refine\'s model.');
+        if (s.provider !== 'anthropic' && !s.apiKey) throw plain('No Refine API key in this browser. Read Aloud rewrites with Refine\'s provider: add the key in ⚙ Refine settings (the editor) or Refine setup (the phone), then try again.');
         let ctx = null, contextNote = noContext ? 'without the conversation (your choice)' : spec.contextQuery ? '' : (spec.contextNote || 'no conversation context for this view');
         if (!noContext && spec.contextQuery) {
           progress('context', 'Reading the conversation before this message…');
@@ -699,7 +699,7 @@
             result = await opcRefineCore.callWithRetry({ provider: s.provider, model: s.model, apiKey: s.apiKey, thinking: s.thinking,
               ...(Number.isInteger(s.outputTokens) ? { outputTokens: s.outputTokens } : {}),
               system: req.system, user: req.user, anthropicUser: req.anthropicUser, routerCache: true,
-              cacheKey: 'read-aloud:' + spec.backend + ':' + spec.conversation, signal: job.controller.signal, deadline: deadline.read });
+              signal: job.controller.signal, deadline: deadline.read });
           } catch (e) { throw plain(label + providerError(e, s, !!reply), { cancelled: !!(e && e.userCanceled) }); }
           finally { deadline.dispose(); }
           const text = continueHeadings(String(result.text || '').replace(/\s+$/, ''), spoken.join('\n\n'));
@@ -1276,7 +1276,7 @@
   //   id=opc-pane@readAloudSettingsPanel,
   //   slice_labels=opc-pane,opc-agents-prompts,
   //   kind=ast,
-  //   comment=One phone/desktop/player settings section with a named account-backed voice dropdown and rewrite provider/model/thinking selectors read live from opcRefineResolver.PROVIDERS/DEFAULT_MODELS and opcRefineCore.THINK_LEVELS, so a catalog that settles after first paint repopulates them and an explicit saved provider, model or thinking stays visible while metadata is loading or failed. A catalog status line and Retry name /api/app/metadata; shared successful settings updates, opening loads persisted choices and automatically reads an uncached account catalogue, refresh failure keeps the chosen voice and last-good list. Serialized voice saves affect future generation and cues without interrupting current speech; no speech generation or credential read is introduced.,
+  //   comment=One phone desktop and player settings section with catalog-backed rewrite model and thinking plus named voices. The hint distinguishes Claude Max from keyed routers; saved choices metadata Retry shared voice updates and uncached catalog loading retain their existing owners. Voice saves affect future generation and cues without interrupting current speech; no speech generation or credential read is introduced.,
   // ]
   function settingsPanel(host, { doc = host.ownerDocument || document, open: startOpen = false } = {}) {
     voicePreferenceUpdates();
@@ -1319,7 +1319,7 @@
       label('Rewrite model'), line(rewriteSel),
       label('Rewrite thinking'), line(thinkSel),
       catalogRow,
-      element(doc, 'p', 'Both Same as Refine by default, each chosen on its own. Another model uses that provider\'s Refine API key in this browser; the thinking level is Refine\'s scale, applied to whichever model rewrites; history stays Refine\'s.', 'ra-set-hint'),
+      element(doc, 'p', 'Both Same as Refine by default, each chosen on its own. Claude uses your Max login selected for new work; other providers use their Refine API key in this browser. Thinking and history follow Refine.', 'ra-set-hint'),
       label('ElevenLabs API key'), line(keyNow), line(keyIn, keySave, keyTest),
       label('Voice'), line(voiceSel, voiceLoad), voiceStatus, configLocation,
       label('Speech model'), line(modelSel),

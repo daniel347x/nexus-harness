@@ -6,7 +6,7 @@ const { pane, contentText } = require('./pane-fixture.cjs');
 
 function fixture(provider = 'anthropic') {
   return pane({ provider, response: provider === 'anthropic'
-    ? { stop_reason: 'end_turn', content: [{ type: 'text', text: 'Cleaned selection.' }] }
+    ? { schemaVersion: 1, text: 'Cleaned selection.' }
     : { choices: [{ finish_reason: 'stop', message: { content: 'Cleaned selection.' } }] } });
 }
 function select(f, before, target, after) {
@@ -18,15 +18,19 @@ function withHistory(f, text) {
   f.ctx.offlineHistory = text;
   vm.runInContext('refreshContext = async () => ({text:offlineHistory, bytes:utf8len(offlineHistory), turns:2});', f.ctx);
 }
+const providerBodies = f => f.requests.filter(([url]) => url === '/api/note-writer' || url.startsWith('https://'));
 function request(f) {
-  const calls = f.requests.filter(([url]) => url.startsWith('https://'));
+  const calls = providerBodies(f);
   assert.equal(calls.length, 1, f.el('status').textContent);
-  return contentText(calls[0][1].messages.at(-1).content); // Anthropic sends text blocks; routed providers send a string
+  const body = calls[0][1];
+  // The subscription route sends the exact user string; routed providers send text blocks.
+  return body.messages ? contentText(body.messages.at(-1).content) : body.user;
 }
 function systemPrompt(f) {
-  const calls = f.requests.filter(([url]) => url.startsWith('https://'));
+  const calls = providerBodies(f);
   assert.equal(calls.length, 1, f.el('status').textContent);
-  return contentText(calls[0][1].system);
+  const body = calls[0][1];
+  return body.messages ? contentText(body.messages[0].content) : body.system;
 }
 function block(user, tag) {
   return user.match(new RegExp(`<${tag}>\n([\\s\\S]*?)\n</${tag}>`))?.[1] ?? null;
@@ -176,7 +180,7 @@ test('Claude main-path context still validates its frozen identity; the draft bl
   const context = {...t, status:'stored', targetRevision:0, contextIdentity:ref('C'), text, bytes:Buffer.byteLength(text), turns:1, users:1, readAt:10};
   const originalFetch = f.ctx.fetch, reads = [];
   f.ctx.fetch = async (url, options) => {
-    if (url.startsWith('https://')) return originalFetch(url, options);
+    if (url === '/api/note-writer' || url.startsWith('https://')) return originalFetch(url, options);
     reads.push(url);
     const data = url.startsWith('/api/claude/context?') ? context :
       {...t, contextIdentity:ref('C'), status:'complete', targetInfo:{...t, contextIdentity:ref('C')}};
@@ -217,7 +221,7 @@ test('actual button, restored button and Alt+R / Alt+Shift+R use the same select
       let prevented = false;
       keydown({key:entry, altKey:true, shiftKey:entry === 'R', ctrlKey:false, target:f.box, preventDefault(){prevented=true;}});
       // The click first awaits descriptor readiness, before the existing Refine controller is installed.
-      for (let i = 0; i < 100 && (!f.requests.some(([url]) => url.startsWith('https://')) || f.api.state.refineAbort); i++)
+      for (let i = 0; i < 100 && (!f.requests.some(([url]) => url === '/api/note-writer' || url.startsWith('https://')) || f.api.state.refineAbort); i++)
         await new Promise(resolve => setImmediate(resolve));
       assert.equal(prevented, true); assert.equal(f.api.state.refineAbort, null);
     }

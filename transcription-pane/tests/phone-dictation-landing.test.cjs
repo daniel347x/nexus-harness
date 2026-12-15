@@ -5,7 +5,6 @@
 // without a parked copy; a deleted pill keeps its stamped chunk in the one bin.
 const test = require('node:test'), assert = require('node:assert/strict');
 const fs = require('node:fs'), path = require('node:path'), vm = require('node:vm');
-const { messageEvents, streamResponse } = require('./pane-fixture.cjs');
 const read = name => fs.readFileSync(path.join(__dirname, '../static', name), 'utf8');
 const tick = () => new Promise(resolve => setImmediate(resolve));
 async function until(check) {
@@ -50,10 +49,10 @@ function fixture() {
         const info = { ...target, ...pin, leafUuid: null, schemaVersion: 1, backend: 'claude' };
         return json({ ...info, status: 'complete', events: [], targetInfo: info });
       }
-      assert.equal(url, 'https://api.anthropic.com/v1/messages');
+      assert.equal(url, '/api/note-writer');
       calls.push(JSON.parse(options.body));
       const next = answers.shift() || { text: 'Refined.' };
-      const respond = () => streamResponse(messageEvents({ stop_reason: 'end_turn', content: [{ type: 'text', text: next.text }] }));
+      const respond = () => ({ ok: true, status: 200, json: async () => ({ schemaVersion: 1, text: next.text }) });
       return next.hold ? new Promise(resolve => held.push(() => resolve(respond()))) : respond();
     } };
   vm.createContext(ctx);
@@ -86,7 +85,7 @@ function fixture() {
     },
   };
 }
-const userText = call => call.messages.map(m => (Array.isArray(m.content) ? m.content.map(c => c.text || '').join('') : String(m.content))).join('\n');
+const userText = call => call.messages ? call.messages.map(m => (Array.isArray(m.content) ? m.content.map(c => c.text || '').join('') : String(m.content))).join('\n') : String(call.user ?? '');
 
 test('typed and Wispr words stay in place while each next chunk appends and refines at the end', async () => {
   const f = fixture();

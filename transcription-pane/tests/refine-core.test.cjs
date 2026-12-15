@@ -4,13 +4,13 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
 const vm = require('node:vm');
-const { pane, messageEvents, streamResponse, contentText } = require('./pane-fixture.cjs');
+const { pane, contentText } = require('./pane-fixture.cjs');
 const defaults = fs.readFileSync(path.join(__dirname, '../static/refine-defaults.js'), 'utf8');
 const source = fs.readFileSync(path.join(__dirname, '../static/refine-core.js'), 'utf8');
 const resolver = fs.readFileSync(path.join(__dirname, '../static/refine-settings.js'), 'utf8');
 const catalog = JSON.parse(fs.readFileSync(path.join(__dirname, '../../config/models.json'), 'utf8'));
 const goodJSON = text => ({ choices: [{ finish_reason: 'stop', message: { content: text } }], usage: { cost: 0.012 } });
-const goodAnthropic = text => ({ stop_reason: 'end_turn', content: [{ type: 'text', text }] });
+const goodAnthropic = text => ({ schemaVersion: 1, text });
 
 function standalone() {
   const effects = [];
@@ -37,8 +37,8 @@ test('standalone defaults/core import publishes one frozen global with no page, 
   const f = standalone();
   assert.deepEqual(f.addedGlobals, ['opcRefineCore']);
   assert.equal(Object.isFrozen(f.core), true);
-  assert.deepEqual(Object.keys(f.core).sort(), ['buildRequest', 'noteContext', 'callOnce', 'callWithRetry', 'estimateAnthropicCost', 'passage',
-    'incompleteResponse', 'readAnthropicStream', 'refineOutputPolicy', 'replyContext', 'responseText', 'THINK_LEVELS', 'thinkClampFor', 'thinkingReminder',
+  assert.deepEqual(Object.keys(f.core).sort(), ['buildRequest', 'noteContext', 'callOnce', 'callWithRetry', 'passage',
+    'incompleteResponse', 'refineOutputPolicy', 'replyContext', 'responseText', 'THINK_LEVELS', 'thinkClampFor', 'thinkingReminder',
     'thinkingWarning', 'thinkingChanged', 'watchThinkingWarning', 'cacheSummary', 'doubtedWords', 'unmarkDoubted', 'isTransportProvider'].sort());
   assert.deepEqual(f.effects, []);
 });
@@ -201,21 +201,20 @@ test('standalone fake-fetch calls complete all providers without deadlines or pa
       outputTokens: f.core.refineOutputPolicy(provider, model).defaultTokens,
       fetch: async (url, options) => {
         calls.push({ url, options, body: JSON.parse(options.body) });
-        return provider === 'anthropic' ? streamResponse(messageEvents(goodAnthropic('clean 😀')), { sizes: [1, 7, 31] })
+        return provider === 'anthropic' ? { ok: true, json: async () => goodAnthropic('clean 😀') }
           : { ok: true, json: async () => goodJSON('clean 😀') };
       } }));
     assert.equal(calls.length, 1); assert.equal(result.text, 'clean 😀');
     const { url, options, body } = calls[0];
     assert.equal(options.method, 'POST'); assert.equal(body.model, model);
-    assert.equal(contentText(body.messages.at(-1).content), request.user);
     if (provider === 'anthropic') {
-      assert.equal(url, 'https://api.anthropic.com/v1/messages');
-      assert.equal(body.max_tokens, 128000); assert.equal(body.stream, true); assert.equal(contentText(body.system), request.system);
-      assert.deepEqual(body.system[0].cache_control, { type: 'ephemeral', ttl: '1h' });
-      assert.equal(body.thinking.type, 'adaptive'); assert.equal(body.output_config.effort, 'medium');
-      assert.equal(options.headers['anthropic-dangerous-direct-browser-access'], 'true');
-      assert.equal(result.estimated, true); assert.equal(result.cost, (100 * 4 + 10 * 20) / 1e6);
+      assert.equal(url, '/api/note-writer');
+      assert.deepEqual(body, { schemaVersion: 1, system: request.system, user: request.user, model, effort: 'medium', outputTokens: 128000 });
+      assert.deepEqual({ ...options.headers }, { 'Content-Type': 'application/json' });
+      assert.equal(options.credentials, 'same-origin');
+      assert.equal(result.estimated, false); assert.equal(result.cost, null);
     } else {
+      assert.equal(contentText(body.messages.at(-1).content), request.user);
       assert.equal(url, provider === 'openrouter' ? 'https://openrouter.ai/api/v1/chat/completions' : 'https://api.deepinfra.com/v1/openai/chat/completions');
       assert.equal(body.max_tokens, 8192); assert.equal(body.messages[0].content, request.system);
       assert.equal(options.headers.Authorization, 'Bearer offline-fixture-not-a-key');
@@ -251,11 +250,14 @@ test('real production refine calls exported core assembly and provider path with
     assert.equal(call.anthropicUser, request.anthropicUser);
     assert.equal(call.system, 'effective PC system'); assert.equal(call.thinking, 'high'); assert.equal(call.outputTokens, 12345);
     assert.equal(typeof call.deadline, 'function');
-    const wire = f.requests.find(([url]) => url.startsWith('https://'))[1];
-    assert.equal(contentText(wire.messages.at(-1).content), request.user);
-    assert.equal(contentText(provider === 'anthropic' ? wire.system : wire.messages[0].content), request.system);
-    if (provider === 'anthropic') assert.ok(wire.messages[0].content.some(block => block.cache_control));
-    assert.equal(wire.max_tokens, 12345); assert.equal(f.box.value, 'before clean after');
+    const wire = f.requests.find(([url]) => url === '/api/note-writer' || url.startsWith('https://'))[1];
+    if (provider === 'anthropic') {
+      assert.equal(wire.user, request.user); assert.equal(wire.system, request.system); assert.equal(wire.outputTokens, 12345);
+    } else {
+      assert.equal(contentText(wire.messages.at(-1).content), request.user); assert.equal(contentText(wire.messages[0].content), request.system);
+      assert.equal(wire.max_tokens, 12345);
+    }
+    assert.equal(f.box.value, 'before clean after');
     assert.equal(f.api.readOriginals()[0].text, 'before TargetTerm after');
   }
 });
@@ -266,7 +268,7 @@ test('an answer that writes out its own instructions is refused on every provide
   for (const provider of ['anthropic', 'openrouter']) {
     const model = provider === 'anthropic' ? 'claude-opus-5-5' : 'offline-model';
     const answer = text => settings({ provider, model, system, fetch: async () => provider === 'anthropic'
-      ? streamResponse(messageEvents(goodAnthropic(text))) : { ok: true, json: async () => goodJSON(text) } });
+      ? { ok: true, json: async () => goodAnthropic(text) } : { ok: true, json: async () => goodJSON(text) } });
     for (const text of ['<thinking_mode>auto</thinking_mode>\n\n' + system + '\n\nthe cleaned words', 'Dan words.\n\n' + system,
       '<thinking_mode>\nreasoning\n</thinking_mode>\nthe cleaned words']) {
       let calls = 0;
@@ -347,39 +349,74 @@ test('shared retry policy preserves network/transient backoff and never retries 
   assert.equal(calls, 1); assert.deepEqual(f.effects, []);
 });
 
-test('overlapping standalone Anthropic calls keep their buffers, text and costs independent', async () => {
+test('overlapping subscription calls keep their text independent without inventing API charges', async () => {
   const f = standalone();
   const run = text => f.core.callWithRetry(settings({ provider: 'anthropic', model: 'claude-opus-5-5',
-    fetch: async () => streamResponse(messageEvents(goodAnthropic(text)), { sizes: [1, 3, 11] }) }));
+    fetch: async () => ({ ok: true, json: async () => goodAnthropic(text) }) }));
   const results = await Promise.all([run('first 你好'), run('second 😀')]);
   assert.deepEqual(results.map(r => r.text), ['first 你好', 'second 😀']);
   assert.equal(results[0].cost, results[1].cost); assert.deepEqual(f.effects, []);
 });
 
-test('xhigh and max reach every provider under the API names; fixed-budget and 4.6 Claude models get a level they accept', async () => {
+test('model and effort reach the shared subscription writer; routers keep their API reasoning fields', async () => {
   const f = standalone();
   assert.deepEqual([...f.core.THINK_LEVELS], ['low', 'medium', 'high', 'xhigh', 'max']);
   const sent = async (provider, model, thinking) => {
     let body; await f.core.callOnce(settings({ provider, model, thinking, fetch: async (_url, options) => {
       body = JSON.parse(options.body);
-      return provider === 'anthropic' ? streamResponse(messageEvents(goodAnthropic('clean'))) : { ok: true, json: async () => goodJSON('clean') };
+      return { ok: true, json: async () => provider === 'anthropic' ? goodAnthropic('clean') : goodJSON('clean') };
     } }));
     return body;
   };
   for (const lvl of ['xhigh', 'max']) {
     const b = await sent('anthropic', 'claude-opus-5-5', lvl);
-    assert.equal(b.thinking.type, 'adaptive'); assert.equal(b.output_config.effort, lvl); assert.equal(b.max_tokens, 8192);
+    assert.equal(b.effort, lvl); assert.equal(b.outputTokens, 8192);
     assert.equal((await sent('openrouter', 'anthropic/claude-opus-5.5', lvl)).reasoning.effort, lvl);
     for (const model of ['deepseek-ai/DeepSeek-V4', 'Qwen/Qwen4-235B', 'zai-org/GLM-5.3', 'moonshotai/Kimi-K3']) {
       assert.equal((await sent('deepinfra', model, lvl)).reasoning_effort, lvl);
     }
   }
-  assert.equal((await sent('anthropic', 'claude-opus-4-6', 'xhigh')).output_config.effort, 'high');
-  assert.equal((await sent('anthropic', 'claude-sonnet-4-6', 'max')).output_config.effort, 'max');
-  const fixed = await sent('anthropic', 'claude-sonnet-4-5', 'max');
-  assert.deepEqual(fixed.thinking, { type: 'enabled', budget_tokens: 49152 }); assert.equal(fixed.max_tokens, 8192 + 49152);
-  assert.equal((await sent('anthropic', 'claude-sonnet-4-5', 'xhigh')).thinking.budget_tokens, 32768);
+  assert.equal((await sent('anthropic', 'claude-opus-4-6', 'xhigh')).effort, 'high');
+  assert.equal((await sent('anthropic', 'claude-sonnet-4-6', 'max')).effort, 'max');
+  assert.equal((await sent('anthropic', 'claude-sonnet-4-5', 'xhigh')).effort, 'xhigh');
   assert.deepEqual(f.effects, []);
+});
+
+test('Claude needs no key, keeps the existing bounded retry and never falls back to the API', async () => {
+  const { core } = standalone();
+  for (const failure of [null, 401, 403, 409, 429, 502, 503, 504, 'malformed', 'empty']) {
+    let calls = 0;
+    const urls = [], delays = [];
+    await assert.rejects(core.callWithRetry(settings({ provider: 'anthropic', model: 'claude-opus-5-5', apiKey: '',
+      setTimeout: (fn, ms) => { delays.push(ms); fn(); },
+      fetch: async url => {
+        calls++; urls.push(url);
+        if (failure === null) throw new TypeError('host unavailable');
+        if (failure === 'malformed') return { ok: true, json: async () => { throw new SyntaxError('bad JSON'); } };
+        if (failure === 'empty') return { ok: true, json: async () => ({ schemaVersion: 1, text: '' }) };
+        return { ok: false, status: failure, json: async () => ({ schemaVersion: 1, error: 'subscription failed' }) };
+      } })));
+    const expected = failure === null ? [500, 1000] : [429, 502, 503, 504].includes(failure) ? [500, 1000, 2000, 4000, 8000] : [];
+    assert.deepEqual(delays, expected); assert.equal(calls, expected.length + 1);
+    assert.ok(urls.every(url => url === '/api/note-writer'));
+  }
+  const f = pane({ response: goodAnthropic('cleaned') });
+  f.storage.delete('refine_anthropic_api_key'); f.box.value = 'all my original words';
+  await f.api.refine();
+  assert.equal(f.box.value, 'cleaned');
+  assert.equal(f.api.readOriginals()[0].text, 'all my original words');
+  for (const status of [401, 403, 429, 502, 503, 504]) {
+    const p = pane({ manualTimers: true, responseHook: async () => ({ ok: false, status, json: async () => ({ error: 'subscription unavailable' }) }) });
+    p.storage.delete('refine_anthropic_api_key'); p.box.value = 'all my original words';
+    let done = false;
+    const pending = p.api.refine().then(() => { done = true; });
+    for (let i = 0; i < 100 && !done; i++) await p.fireTimers();
+    await pending;
+    assert.equal(p.box.value, 'all my original words'); assert.equal(p.requests.length, status === 401 || status === 403 ? 1 : 6);
+    assert.equal(p.api.readOriginals()[0].text, 'all my original words');
+    assert.match(p.el('status').textContent, /subscription unavailable/);
+    assert.doesNotMatch(p.el('status').textContent, /API key rejected/);
+  }
 });
 
 test('the costly-thinking reminder: xhigh and max name themselves, high and below say nothing', () => {

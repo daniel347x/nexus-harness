@@ -2,7 +2,7 @@
 (() => {
   'use strict';
   const ENDPOINT = {
-    anthropic: 'https://api.anthropic.com/v1/messages',
+    anthropic: '/api/note-writer',
     openrouter: 'https://openrouter.ai/api/v1/chat/completions',
     deepinfra: 'https://api.deepinfra.com/v1/openai/chat/completions',
   };
@@ -11,9 +11,6 @@
   const emptyLevels = Object.freeze([]);
   function isTransportProvider(p) { return Object.hasOwn(ENDPOINT, p); }
   const ANTHROPIC_CACHE = Object.freeze({ type: 'ephemeral', ttl: '1h' });
-  const CACHE_LIFETIME_MS = 60 * 60 * 1000;
-  // One placement hint per logical target; never retains prompt text or an API key.
-  const cacheMemo = new Map();
 
   // @beacon[
   //   id=opc-pane@refineOutputPolicy,
@@ -193,75 +190,6 @@
     return { original, usingSelection: true, sinceBreak: true, start: from, end: to, transcription: original.slice(from, to) };
   }
 
-  // The provider verifies real prefix identity. This small checksum is only a placement hint:
-  // an edited/cropped/repartitioned prefix must not inherit an old breakpoint by array index.
-  function prefixFingerprint(blocks, end = blocks.length - 1) {
-    let a = 2166136261, b = 2246822519;
-    for (let i = 0; i <= end; i++) {
-      const text = blocks[i].text, framed = text.length + ':' + text;
-      for (let j = 0; j < framed.length; j++) {
-        const code = framed.charCodeAt(j);
-        a = Math.imul(a ^ code, 16777619); b = Math.imul(b ^ code, 3266489917);
-      }
-    }
-    return (a >>> 0).toString(36) + ':' + (b >>> 0).toString(36) + ':' + (end + 1);
-  }
-
-  // @beacon[
-  //   id=opc-pane@anthropicRefinePrompt,
-  //   slice_labels=opc-pane,
-  //   kind=ast,
-  //   comment=One-hour system/current-history breakpoints plus an unexpired matching previous-end memo; three markers maximum and all prompt text is sent on a miss; the memo contains no prose or credentials.,
-  // ]
-  function anthropicPrompt({ system, user, anthropicUser, cacheKey, model, thinking }, at) {
-    const blocks = (anthropicUser || [{ type: 'text', text: user }]).map(block => ({ ...block,
-      ...(block.cache_control ? { cache_control: { ...ANTHROPIC_CACHE } } : {}) }));
-    const end = blocks.reduce((last, block, index) => block.cache_control ? index : last, -1);
-    const key = typeof cacheKey === 'string' && cacheKey ? cacheKey : null;
-    const scope = JSON.stringify([model, thinking, prefixFingerprint([{ text: system || '' }])]);
-    const previous = key && cacheMemo.get(key);
-    if (end >= 0 && previous && previous.scope === scope && at - previous.at < CACHE_LIFETIME_MS &&
-        previous.end < end && prefixFingerprint(blocks, previous.end) === previous.fingerprint) {
-      blocks[previous.end].cache_control = { ...ANTHROPIC_CACHE };
-    }
-    const memo = key && end >= 0 ? { key, scope, end, at, fingerprint: prefixFingerprint(blocks, end) } : null;
-    return { system: system?.trim() ? [{ type: 'text', text: system, cache_control: { ...ANTHROPIC_CACHE } }] : system,
-      messages: [{ role: 'user', content: blocks }], memo };
-  }
-
-  function anthropicRates(model, usage) {
-    const m = String(model || '').toLowerCase().replace(/-\d{8}$/, '');
-    const pricing = models()?.refine.anthropic_display_pricing;
-    if (!pricing) return null;
-    const tier = Object.hasOwn(pricing.tiered, m) ? pricing.tiered[m] : null;
-    if (tier) {
-      const writes = usage.cache_creation_input_tokens ?? ((usage.cache_creation?.ephemeral_5m_input_tokens || 0)
-        + (usage.cache_creation?.ephemeral_1h_input_tokens || 0));
-      return (usage.input_tokens || 0) + (usage.cache_read_input_tokens || 0) + writes > tier.threshold_tokens
-        ? tier.over : tier.base;
-    }
-    return Object.hasOwn(pricing.exact, m) ? pricing.exact[m] : null;
-  }
-
-  // @beacon[
-  //   id=opc-pane@estimateAnthropicRefineCost,
-  //   slice_labels=opc-pane,opc-agents-prompts,
-  //   kind=ast,
-  //   comment=Direct-model UI cost estimate from live exact and tiered display pricing with separate five-minute and one-hour cache writes; unavailable metadata and unlisted custom models remain unpriced rather than blocked.,
-  // ]
-  function estimateAnthropicCost(model, usage) {
-    if (!usage) return null;
-    const rates = anthropicRates(model, usage);
-    if (!rates) return null;
-    const [inPer, outPer, readPer] = rates;
-    const writes5m = usage.cache_creation?.ephemeral_5m_input_tokens || 0;
-    const writes1h = usage.cache_creation?.ephemeral_1h_input_tokens || 0;
-    const unspecified = Math.max(0, (usage.cache_creation_input_tokens || 0) - writes5m - writes1h);
-    return ((usage.input_tokens || 0) * inPer + (usage.output_tokens || 0) * outPer
-      + (usage.cache_read_input_tokens || 0) * readPer
-      + (writes5m * 1.25 + (writes1h + unspecified) * 2) * inPer) / 1e6;
-  }
-
   // @beacon[
   //   id=opc-pane@refineCacheSummary,
   //   slice_labels=opc-pane,
@@ -299,13 +227,9 @@
     if (j.status && j.status !== 'completed') throw incompleteResponse('status ' + j.status);
     if (j.incomplete_details) throw incompleteResponse('incomplete response');
     if (p === 'anthropic') {
-      if (j.stop_reason !== 'end_turn') throw incompleteResponse('stop_reason ' + (j.stop_reason || 'missing'));
-      if (!Array.isArray(j.content) || j.content.some((b) => b?.type === 'refusal' || (b?.type !== 'text' && b?.type !== 'thinking' && b?.type !== 'redacted_thinking'))) {
-        throw incompleteResponse('refusal/unsupported content');
-      }
-      const text = j.content.filter((b) => b?.type === 'text').map((b) => b.text).join('');
-      if (j.content.some((b) => b?.type === 'text' && typeof b.text !== 'string') || !text.trim()) throw incompleteResponse('empty/invalid text');
-      return text;
+      // note_writer accepts only a completed native call and returns its text, never a partial stream.
+      if (j.schemaVersion !== 1 || typeof j.text !== 'string' || !j.text.trim()) throw incompleteResponse('empty/invalid subscription reply');
+      return j.text;
     }
     const c = j.choices?.[0];
     if (c?.finish_reason !== 'stop') throw incompleteResponse('finish_reason ' + (c?.finish_reason || 'missing'));
@@ -318,135 +242,13 @@
   }
 
   // @beacon[
-  //   id=opc-pane@readAnthropicStream,
-  //   slice_labels=opc-pane,
-  //   kind=ast,
-  //   comment=Shared per-call Anthropic SSE buffer by block index; merge cumulative usage including cache-TTL buckets and require terminal message_stop/end_turn; malformed partial error or aborted streams never permit paid continuation.,
-  // ]
-  async function readAnthropicStream(resp, ctrl) {
-    if (resp.headers?.get('Content-Type')?.toLowerCase().split(';')[0].trim() !== 'text/event-stream' || !resp.body?.getReader) {
-      throw incompleteResponse('Anthropic streaming response unavailable');
-    }
-    let reader;
-    try { reader = resp.body.getReader(); } catch (err) { throw incompleteResponse('unreadable Anthropic stream'); }
-    const decoder = new TextDecoder('utf-8', { fatal: true });
-    const blocks = new Map();
-    let message = null, terminal = false, finalDelta = false;
-    let line = '', afterCR = false, eventName = '', data = [];
-    const checkAbort = () => { if (ctrl.signal.aborted) throw new DOMException('Aborted', 'AbortError'); };
-    const mergeUsage = (usage, initial = false) => {
-      if (!usage || typeof usage !== 'object' || !Number.isInteger(usage.output_tokens) || usage.output_tokens < 0 ||
-          (initial && (!Number.isInteger(usage.input_tokens) || usage.input_tokens < 0))) throw incompleteResponse('missing/invalid stream usage');
-      for (const k of ['input_tokens', 'output_tokens', 'cache_creation_input_tokens', 'cache_read_input_tokens']) {
-        if (usage[k] !== undefined && (!Number.isInteger(usage[k]) || usage[k] < 0)) throw incompleteResponse('invalid stream token usage');
-      }
-      for (const k of ['ephemeral_5m_input_tokens', 'ephemeral_1h_input_tokens']) {
-        const value = usage.cache_creation?.[k];
-        if (value !== undefined && (!Number.isInteger(value) || value < 0)) throw incompleteResponse('invalid stream cache usage');
-      }
-      const creation = { ...message.usage.cache_creation, ...usage.cache_creation };
-      message.usage = { ...message.usage, ...usage }; // cumulative counters overwrite, never add deltas
-      if (Object.keys(creation).length) message.usage.cache_creation = creation;
-    };
-    const dispatch = () => {
-      const name = eventName, raw = data.join('\n'); eventName = ''; data = [];
-      if (name === 'ping') return;
-      // Anthropic documents future event types; ignore unknown event names, not known malformed events.
-      if (name && !['message_start', 'content_block_start', 'content_block_delta', 'content_block_stop', 'message_delta', 'message_stop', 'error', 'message'].includes(name)) return;
-      if (!raw) { if (name) throw incompleteResponse('empty stream event'); return; }
-      let e;
-      try { e = JSON.parse(raw); } catch (err) { throw incompleteResponse('malformed stream JSON'); }
-      if (!e || typeof e.type !== 'string' || (name && name !== 'message' && name !== e.type)) throw incompleteResponse('stream event type mismatch');
-      if (e.type === 'error') throw incompleteResponse('stream error ' + (e.error?.type || 'unknown'));
-      if (e.type === 'ping') return;
-      if (!['message_start', 'content_block_start', 'content_block_delta', 'content_block_stop', 'message_delta', 'message_stop'].includes(e.type)) return;
-      if (terminal) throw incompleteResponse('event after message_stop');
-      if (e.type === 'message_start') {
-        if (message || !e.message || e.message.role !== 'assistant' || !Array.isArray(e.message.content) || e.message.content.length) throw incompleteResponse('invalid/duplicate message_start');
-        message = { ...e.message, content: [], usage: {} }; mergeUsage(e.message.usage, true); return;
-      }
-      if (!message) throw incompleteResponse('stream event before message_start');
-      if (e.type === 'message_delta') {
-        if ([...blocks.values()].some((b) => !b.stopped) || !e.delta || typeof e.delta !== 'object') throw incompleteResponse('premature/invalid message_delta');
-        Object.assign(message, e.delta); mergeUsage(e.usage);
-        if (e.delta.stop_reason != null) {
-          if (finalDelta) throw incompleteResponse('duplicate terminal message_delta');
-          finalDelta = true;
-          if (e.delta.stop_reason !== 'end_turn') throw incompleteResponse('stop_reason ' + e.delta.stop_reason);
-        }
-        return;
-      }
-      if (e.type === 'message_stop') {
-        if (!finalDelta || message.stop_reason !== 'end_turn' || [...blocks.values()].some((b) => !b.stopped)) throw incompleteResponse('message_stop without complete output');
-        terminal = true; return;
-      }
-      if (finalDelta || !Number.isInteger(e.index) || e.index < 0) throw incompleteResponse('invalid stream block order/index');
-      if (e.type === 'content_block_start') {
-        const block = e.content_block;
-        if (blocks.has(e.index) || !block || !['text', 'thinking', 'redacted_thinking'].includes(block.type) ||
-            (block.type === 'text' && typeof block.text !== 'string')) throw incompleteResponse('invalid/unsupported/refusal stream block');
-        // Keep text only. Thinking/signatures are validated but never accumulated into the textarea.
-        blocks.set(e.index, { type: block.type, text: block.type === 'text' ? [block.text] : [], stopped: false }); return;
-      }
-      const block = blocks.get(e.index);
-      if (!block || block.stopped) throw incompleteResponse('delta/stop for absent or closed block');
-      if (e.type === 'content_block_stop') { block.stopped = true; return; }
-      const delta = e.delta;
-      if (block.type === 'text' && delta?.type === 'text_delta' && typeof delta.text === 'string') block.text.push(delta.text);
-      else if (block.type === 'text' && delta?.type === 'citations_delta' && delta.citation) { /* not transcription text */ }
-      else if (block.type === 'thinking' && ((delta?.type === 'thinking_delta' && typeof delta.thinking === 'string') ||
-          (delta?.type === 'signature_delta' && typeof delta.signature === 'string'))) { /* deliberately not retained */ }
-      else throw incompleteResponse('unsupported/invalid stream delta');
-    };
-    const onLine = (value) => {
-      if (!value) { dispatch(); return; }
-      if (value.startsWith(':')) return;
-      const colon = value.indexOf(':'), field = colon < 0 ? value : value.slice(0, colon);
-      let v = colon < 0 ? '' : value.slice(colon + 1); if (v.startsWith(' ')) v = v.slice(1);
-      if (field === 'event') eventName = v; else if (field === 'data') data.push(v);
-    };
-    const decodeLines = (text) => {
-      for (const ch of text) {
-        if (afterCR) { afterCR = false; if (ch === '\n') continue; }
-        if (ch === '\r' || ch === '\n') { onLine(line); line = ''; afterCR = ch === '\r'; }
-        else line += ch;
-      }
-    };
-    const cancel = () => { reader.cancel().catch(() => {}); };
-    ctrl.signal.addEventListener('abort', cancel, { once: true });
-    try {
-      checkAbort();
-      for (;;) {
-        const chunk = await reader.read(); checkAbort();
-        if (chunk.done) { decodeLines(decoder.decode()); break; }
-        decodeLines(decoder.decode(chunk.value, { stream: true }));
-      }
-      if (line || eventName || data.length) throw incompleteResponse('unterminated SSE frame/EOF');
-      if (!terminal) throw incompleteResponse('stream EOF before message_stop');
-      const ordered = [...blocks.entries()].sort(([a], [b]) => a - b);
-      if (ordered.some(([index], i) => index !== i)) throw incompleteResponse('missing stream block');
-      message.content = ordered.map(([, b]) => ({ type: b.type, ...(b.type === 'text' ? { text: b.text.join('') } : {}) }));
-      return message;
-    } catch (err) {
-      if (ctrl.signal.aborted) throw new DOMException('Aborted', 'AbortError');
-      if (err.noRetry) throw err;
-      // Once streaming starts, EOF/read/UTF-8 failure is not permission for a second paid generation.
-      throw incompleteResponse('stream interrupted/invalid encoding');
-    } finally {
-      ctrl.signal.removeEventListener('abort', cancel);
-      try { await reader.cancel(); } catch (err) { /* already closed/errored */ }
-      reader.releaseLock();
-    }
-  }
-
-  // @beacon[
   //   id=opc-pane@callOnce,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Shared provider call with terminal buffering and measured cache counts; requires explicit model and thinking when metadata is absent, omits unset router max_tokens and refuses unset Anthropic caps before transport. Existing cache placement streaming deadlines and caller-owned thinking remain intact.,
+  //   comment=Claude Refine sends the assembled system and user text through /api/note-writer on the login selected for new work, with the chosen model effort and output allowance; no browser Claude key or API fallback. Routers keep their existing bodies and billing. Completed text checks cancellation caller deadlines measured cache counts and the existing bounded caller retry retain their owners.,
   // ]
   async function callOnce(options, dependencies = {}) {
-    const { provider: p, model, apiKey, system, user, anthropicUser, cacheKey,
+    const { provider: p, model, apiKey, system, user, anthropicUser,
       thinking: lvl = models()?.claude_max.note_writer.default.effort ?? null, routerCache = false,
       outputTokens = refineOutputPolicy(p, model)?.defaultTokens ?? null,
       controller: ctrl = new AbortController(), signal, deadline, now = () => Date.now(),
@@ -454,9 +256,8 @@
       setInterval: startInterval = (...args) => globalThis.setInterval(...args),
       clearInterval: stopInterval = (...args) => globalThis.clearInterval(...args) } = options;
     if (!isTransportProvider(p) || typeof model !== 'string' || !model.trim() ||
-        typeof lvl !== 'string' || !lvl.trim() || (p === 'anthropic' && !Number.isInteger(outputTokens))) {
-      const error = new Error('GET /api/app/metadata unavailable or selection incomplete; select a provider, model and thinking'
-        + (p === 'anthropic' ? ', and save pane_refine_output_tokens (max_tokens)' : '') + '. Retry the model catalog.');
+        typeof lvl !== 'string' || !lvl.trim()) {
+      const error = new Error('GET /api/app/metadata unavailable or selection incomplete; select a provider, model and thinking. Retry the model catalog.');
       error.noRetry = true;
       throw error;
     }
@@ -497,41 +298,22 @@
           ...(details ? { cache: { read: Number.isInteger(details.cached_tokens) ? details.cached_tokens : null,
             write: Number.isInteger(details.cache_write_tokens) ? details.cache_write_tokens : null } } : {}) };
       }
-      const prompt = anthropicPrompt({ system, user, anthropicUser, cacheKey, model, thinking: lvl }, now());
-      const b = { model, max_tokens: outputTokens, stream: true, system: prompt.system, messages: prompt.messages };
-      const m = String(model).toLowerCase();
-      if (/claude-3|claude-(opus|sonnet|haiku)-4-[0-5](?![0-9])/.test(m)) {
-        const budget = { low: 4096, medium: 10240, high: 20480, xhigh: 32768, max: 49152 }[lvl] || 10240;
-        b.thinking = { type: 'enabled', budget_tokens: budget };
-        b.max_tokens += budget; // reserve the selected text allowance separately from fixed thinking
-      } else {
-        b.thinking = { type: 'adaptive' };
-        // Opus/Sonnet 4.6 accept max but not xhigh: step down to high rather than draw a 400.
-        b.output_config = { effort: lvl === 'xhigh' && /claude-(opus|sonnet)-4-6(?![0-9])/.test(m) ? 'high' : lvl };
-      }
+      const effort = lvl === 'xhigh' && /claude-(opus|sonnet)-4-6(?![0-9])/.test(model) ? 'high' : lvl;
       const resp = await transport(ENDPOINT.anthropic, {
-        method: 'POST', signal: ctrl.signal,
-        headers: { 'x-api-key': apiKey, 'anthropic-version': '2023-06-01', 'anthropic-dangerous-direct-browser-access': 'true', 'Content-Type': 'application/json' },
-        body: JSON.stringify(b),
+        method: 'POST', cache: 'no-store', credentials: 'same-origin', signal: ctrl.signal,
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ schemaVersion: 1, system, user, model, effort,
+          ...(Number.isInteger(outputTokens) ? { outputTokens } : {}) }),
       });
+      const j = await resp.json().catch(() => null);
       if (!resp.ok) {
-        const j = await resp.json().catch(() => null);
-        const e = new Error((j && j.error && (j.error.message || j.error.type)) || 'HTTP ' + resp.status); e.status = resp.status; throw e;
+        const e = new Error(j?.error || 'HTTP ' + resp.status); e.status = resp.status; throw e;
       }
-      const j = await readAnthropicStream(resp, ctrl);
       if (ctrl.signal.aborted) throw new DOMException('Aborted', 'AbortError');
       const txt = responseText(p, j);
       if (instructionEcho(txt, system)) throw incompleteResponse('it wrote out its own instructions');
-      // A failed stream leaves the last successful hint intact. Completion ordering cannot
-      // replace a newer call's hint with an older overlapping call's end.
-      if (prompt.memo && (!cacheMemo.has(prompt.memo.key) || cacheMemo.get(prompt.memo.key).at <= prompt.memo.at)) {
-        const { key, ...memo } = prompt.memo; cacheMemo.set(key, memo);
-      }
-      const usage = j.usage;
-      const writes = usage.cache_creation_input_tokens ?? (usage.cache_creation
-        ? (usage.cache_creation.ephemeral_5m_input_tokens || 0) + (usage.cache_creation.ephemeral_1h_input_tokens || 0) : null);
-      return { text: txt, cost: estimateAnthropicCost(model, usage), estimated: true,
-        cache: { read: usage.cache_read_input_tokens ?? null, write: writes } };
+      return { text: txt, cost: null, estimated: false,
+        cache: { read: j.usage?.cache_read_input_tokens ?? null, write: j.usage?.cache_creation_input_tokens ?? null } };
     } catch (err) {
       if (err && err.name === 'AbortError') {
         const e = new Error(ctrl.reason_ === 'user' ? 'Refine canceled.' : 'Refine timed out.');
@@ -548,7 +330,7 @@
   //   id=opc-pane@retryRefineRequest,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=The single existing Refine retry policy: bounded pre-stream network and HTTP transient backoff; never retry semantic or started-stream failure or cancellation and never escalate output or switch models.,
+  //   comment=The existing bounded network and HTTP transient backoff wraps subscription and router requests alike. Semantic failure cancellation retry bounds and caller deadlines stay unchanged; never escalate output switch models or fall back to an API route.,
   // ]
   async function callWithRetry(options) {
     const delays = [500, 1000, 2000, 4000, 8000];
@@ -596,6 +378,5 @@
   globalThis.opcRefineCore = Object.freeze({ buildRequest, noteContext, replyContext, passage, callOnce, callWithRetry, doubtedWords, unmarkDoubted,
     refineOutputPolicy, thinkClampFor, isTransportProvider,
     get THINK_LEVELS() { return models()?.efforts.canonical ?? emptyLevels; },
-    thinkingReminder, thinkingWarning, thinkingChanged, watchThinkingWarning, responseText, incompleteResponse,
-    readAnthropicStream, estimateAnthropicCost, cacheSummary });
+    thinkingReminder, thinkingWarning, thinkingChanged, watchThinkingWarning, responseText, incompleteResponse, cacheSummary });
 })();

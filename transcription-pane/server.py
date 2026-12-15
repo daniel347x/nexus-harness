@@ -4611,10 +4611,10 @@ class Handler(BaseHTTPRequestHandler):
     #   id=opc-pane@Handler._note_writer_route,
     #   slice_labels=opc-pane,
     #   kind=ast,
-    #   comment=POST /api/note-writer behind the /m origin guard, same-origin JSON only, exactly {schemaVersion 1, system, user, model, effort} within 8 MiB: Claude writes the note, ONE sealed one-shot Claude Code call on Dan's Max subscription (note_writer.write: the login selected for new work under the switch gate, no session persistence, no tools or MCP, never an API key), answering {schemaVersion 1, text, model, effort, account, seconds, usage, route} or {status, error} in plain words (409 a switch in progress, 504 past the time limit, 502 a CLI or route failure). The page going away (its Cancel, a closed window) ends the request's connection, and _client_gone then stops the call. Counted in MUTATION_PATHS, so start.sh restart waits for it. Tests inject server.note_writer.,
+    #   comment=POST /api/note-writer is the shared sealed subscription call for notes Read Aloud and Refine on the Claude login selected for new work. Same-origin JSON takes schemaVersion 1 system user model effort and optional outputTokens within the existing 8 MiB body. Refine's allowance reaches the same native print call; omitted allowance preserves existing writers. Cancellation and plain failures remain unchanged, no API fallback or second inference route. MUTATION_PATHS holds the guarded restart until completion.,
     # ]
     def _note_writer_route(self, query):
-        """Claude writes the note: the page's prompt through one sealed subscription call; never writes a store."""
+        """Run the page's exact prompt through the shared sealed subscription writer; never write a store."""
         try:
             self._claude_origin()
             if self.command != 'POST':
@@ -4622,12 +4622,15 @@ class Handler(BaseHTTPRequestHandler):
             if query or self.headers.get('Content-Type', '').split(';', 1)[0].strip().lower() != 'application/json':
                 raise ReaderError(403, 'origin', 'same-origin JSON note-writer request only')
             args = self._bounded_json(note_writer.BODY_LIMIT)
-            if (not isinstance(args, dict) or set(args) != {'schemaVersion', 'system', 'user', 'model', 'effort'}
+            required = {'schemaVersion', 'system', 'user', 'model', 'effort'}
+            if (not isinstance(args, dict) or not required <= set(args) or set(args) - required - {'outputTokens'}
                     or type(args['schemaVersion']) is not int or args['schemaVersion'] != 1
-                    or not all(isinstance(args[k], str) for k in ('system', 'user', 'model', 'effort'))):
-                raise ReaderError(400, 'schema', 'the note writer takes exactly schemaVersion 1, system, user, model and effort')
+                    or not all(isinstance(args[k], str) for k in ('system', 'user', 'model', 'effort'))
+                    or ('outputTokens' in args and (type(args['outputTokens']) is not int or args['outputTokens'] <= 0))):
+                raise ReaderError(400, 'schema', 'the note writer takes schemaVersion 1, system, user, model and effort, with optional positive integer outputTokens')
             write = getattr(self.server, 'note_writer', None) or note_writer.write
-            reply = write(args['system'], args['user'], args['model'], args['effort'], gone=self._client_gone)
+            allowance = {'output_tokens': args['outputTokens']} if 'outputTokens' in args else {}
+            reply = write(args['system'], args['user'], args['model'], args['effort'], gone=self._client_gone, **allowance)
             return self._json(200, {'schemaVersion': 1, **reply})
         except note_writer.WriterError as error:
             if error.status == 'gone':

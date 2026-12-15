@@ -1,11 +1,11 @@
 // Offline page for the real note-editor and Reply dictation scopes: a small fake DOM, one virtual clock for the page, the
 // structured lanes and the recorder, a fake microphone/audio worklet, and the pane server's own routes (dictation, note
-// context, note writer). Provider calls are inert local streams; no live key and never a network request. Test fixture only.
+// context, one sealed note-writer route for Refine, structure and the note writer). Provider calls are inert local JSON;
+// no live key and never a network request. Test fixture only.
 const fs = require('node:fs');
 const path = require('node:path');
 const vm = require('node:vm');
 const { webcrypto } = require('node:crypto');
-const { streamResponse, messageEvents } = require('./pane-fixture.cjs');
 
 const read = name => fs.readFileSync(path.join(__dirname, '../static', name), 'utf8');
 const flush = () => new Promise(resolve => setImmediate(resolve));
@@ -119,36 +119,45 @@ function page(options = {}) {
     state.tracks.push(track);
     return { getTracks: () => [track], getAudioTracks: () => [track] };
   } };
-  const answer = text => streamResponse(messageEvents({ stop_reason: 'end_turn', content: [{ type: 'text', text }] }));
-  const userText = body => (body.messages || []).map(m => typeof m.content === 'string' ? m.content : (m.content || []).map(b => b.text || '').join('')).join('\n');
+  const userText = body => (body.messages || []).map(m => typeof m.content === 'string' ? m.content : (m.content || []).map(b => b.text || '').join('')).join('\n')
+    || String(body.user ?? '');
+  // The shared subscription writer serves Refine, the structure pass and the note writer on one route; the request
+  // itself decides which: the structure preamble, Refine's saved output allowance, or an ordinary note-writing prompt.
+  const kindOf = body => userText(body).includes('STRUCTURE MODE') ? 'structure'
+    : Object.hasOwn(body, 'outputTokens') ? 'refine' : 'writer';
+  const runKind = async (kind, said) => {
+    if (kind === 'structure') {
+      state.events.push('structure entered');
+      await options.beforeStructure?.();
+      const ops = typeof state.structureOps === 'function' ? state.structureOps(said) : state.structureOps;
+      state.events.push('structure finished'); return JSON.stringify(ops || []);
+    }
+    await options.beforeRefine?.(said);
+    state.events.push('refine');
+    return typeof state.refineText === 'function' ? state.refineText(said) : state.refineText;
+  };
+  // A keyed router still answers in its own choices envelope; Claude's Max route answers the writer's JSON.
+  const envelope = (routed, text) => routed ? { choices: [{ finish_reason: 'stop', message: { content: text } }] } : { schemaVersion: 1, text };
   const fetch = async (url, init = {}) => {
     const u = String(url), text = String(init.body || '');
     state.fetches.push({ url: u, body: text });
     if (u.startsWith('/api/item-stars/note-context')) return { ok: true, status: 200, json: async () => ({ schemaVersion: 1, ...(options.kind ? { kind: options.kind } : {}),
       history: state.history, item: state.item, after: state.after, historyBytes: state.history.length, afterBytes: state.after.length }) };
-    if (u.startsWith('/api/note-writer')) {
-      const body = JSON.parse(text); state.writers.push(body); state.events.push('writer');
-      await options.beforeWriter?.(body);
-      return { ok: true, status: 200, json: async () => ({ schemaVersion: 1,
-        text: typeof options.writerText === 'function' ? options.writerText(body) : options.writerText ?? WRITER }) };
+    if (u.startsWith('/api/note-writer') || u.startsWith('https://')) {
+      const routed = u.startsWith('https://');
+      const body = JSON.parse(text), said = userText(body), kind = kindOf(body);
+      if (kind === 'writer') {
+        state.writers.push(body); state.events.push('writer');
+        await options.beforeWriter?.(body);
+        return { ok: true, status: 200, json: async () => ({ schemaVersion: 1,
+          text: typeof options.writerText === 'function' ? options.writerText(body) : options.writerText ?? WRITER }) };
+      }
+      state.bodies.push({ kind, text: said, body });
+      return { ok: true, status: 200, json: async () => envelope(routed, await runKind(kind, said)) };
     }
     if (u.startsWith('/api/dictation')) {
       const next = state.dictation.shift() || { text: 'Dictated words.', doubted: null };
       return { ok: true, status: 200, json: async () => ({ text: next.text, doubted: next.doubted ?? null, seconds: 0.5, saved: null }) };
-    }
-    if (/anthropic\.com/.test(u)) {
-      let body = {}; try { body = JSON.parse(text); } catch (_) { body = {}; }
-      const said = userText(body), kind = said.includes('STRUCTURE MODE') ? 'structure' : 'refine';
-      state.bodies.push({ kind, text: said, body });
-      if (kind === 'structure') {
-        state.events.push('structure entered');
-        await options.beforeStructure?.();
-        const ops = typeof state.structureOps === 'function' ? state.structureOps(said) : state.structureOps;
-        state.events.push('structure finished'); return answer(JSON.stringify(ops || []));
-      }
-      await options.beforeRefine?.(said);
-      state.events.push('refine');
-      return answer(typeof state.refineText === 'function' ? state.refineText(said) : state.refineText);
     }
     throw new Error('unexpected fetch ' + u);
   };

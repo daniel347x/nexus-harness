@@ -224,12 +224,10 @@ function withDrafts(f) {
 }
 
 function backgroundStructure(f) {
-  const {messageEvents, streamResponse} = require('./pane-fixture.cjs');
   const provider = deferred(), entered = deferred(), fetch = f.ctx.fetch;
-  const emptyPass = () => streamResponse(messageEvents({
-    stop_reason:'end_turn', content:[{type:'text', text:'[]'}]}));
+  const emptyPass = () => ({ok:true,json:async()=>({schemaVersion:1,text:'[]'})});
   f.ctx.fetch = async (input, options) => {
-    if (String(input) === 'https://api.anthropic.com/v1/messages') {
+    if (String(input) === '/api/note-writer') {
       entered.resolve(); return provider.promise;
     }
     return fetch(input, options);

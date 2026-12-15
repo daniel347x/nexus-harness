@@ -13,7 +13,7 @@ const vm = require('node:vm');
 const __u13Reader = fs.readFileSync(path.join(__dirname, '../static/conversation-reader.js'), 'utf8');
 const __u29Model = (fs.existsSync(path.join(__dirname, '../static/conversation.js')) ? fs.readFileSync(path.join(__dirname, '../static/conversation.js'), 'utf8') : '');
 const __u23Selection = (fs.existsSync(path.join(__dirname, '../static/conversation-selection.js')) ? fs.readFileSync(path.join(__dirname, '../static/conversation-selection.js'), 'utf8') : '');
-const { pane, streamResponse, messageEvents } = require('./pane-fixture.cjs');
+const { pane } = require('./pane-fixture.cjs');
 const read = name => fs.readFileSync(path.join(__dirname, '../static', name), 'utf8');
 // The shared context service's real bytes, loaded right after the resolver when the asset exists and nothing before it.
 const CONTEXT_SERVICE = (() => { const file = path.join(__dirname, '../static/context-service.js'); return fs.existsSync(file) ? fs.readFileSync(file, 'utf8') : ''; })();
@@ -69,9 +69,10 @@ function desktop() {
       const t = byRef(q.get('targetRef'));
       return json(env(t, {receipt:receipts.get(q.get('messageUuid')) || null}));
     }
-    if (url.startsWith('https://')) {
-      const user = JSON.stringify(JSON.parse(options.body).messages);
-      return new Promise(resolve => gates.push({user, release: text => resolve(streamResponse(messageEvents({stop_reason:'end_turn', content:[{type:'text', text}]})))}));
+    if (url === '/api/note-writer' || url.startsWith('https://')) {
+      const sent = JSON.parse(options.body);
+      const user = sent.messages ? JSON.stringify(sent.messages) : String(sent.user ?? '');
+      return new Promise(resolve => gates.push({user, release: text => resolve(json({schemaVersion:1, text}))}));
     }
     throw new Error('unexpected offline request ' + url);
   };
@@ -249,10 +250,11 @@ function phone() {
         return json(env(t, {receipt}));
       }
       if (url.startsWith('/api/claude/receipt?')) return json(env(byRef(q.get('targetRef')), {receipt:receipts.get(q.get('messageUuid')) || null}));
-      if (url.startsWith('https://')) {
-        const user = JSON.stringify(JSON.parse(options.body).messages);
+      if (url === '/api/note-writer' || url.startsWith('https://')) {
+        const sent = JSON.parse(options.body);
+        const user = sent.messages ? JSON.stringify(sent.messages) : String(sent.user ?? '');
         return new Promise((resolve, reject) => {
-          gates.push({user, release: text => resolve(streamResponse(messageEvents({ stop_reason: 'end_turn', content: [{ type: 'text', text }] })))});
+          gates.push({user, release: text => resolve(json({schemaVersion:1, text}))});
           // The real provider transport aborts with Cancel; the inert model rejects the one held call and posts nothing.
           const abort = () => reject(Object.assign(new DOMException('Aborted', 'AbortError')));
           if (options.signal?.aborted) abort(); else options.signal?.addEventListener('abort', abort, { once: true });

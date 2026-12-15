@@ -1,5 +1,5 @@
 // 🧱 The background structure pass in the Edit Note window (note-editor.js noteStructure) and the Reply view (reply.js
-// replyStructure), Leg 15, through the actual modules on a small fake page (an inert provider stream, the note-context and
+// replyStructure), Leg 15, through the actual modules on a small fake page (an inert note-writer reply, the note-context and
 // note-writer routes stubbed, a fake clock for the lanes): a pass about 9 s after a region Refine that applied, none after a
 // whole-box Refine; the request (the box's own context, its conflicting mode block left out, STRUCTURE MODE last and
 // cached); Save or Send waiting in the bar under the box, with Save now / Send now and ✕ Cancel; ↶; the wording guard.
@@ -9,7 +9,6 @@ const fs = require('node:fs');
 const path = require('node:path');
 const vm = require('node:vm');
 const { webcrypto } = require('node:crypto');
-const { streamResponse, messageEvents } = require('./pane-fixture.cjs');
 const read = name => fs.readFileSync(path.join(__dirname, '../static', name), 'utf8');
 const settle = async (n = 60) => { for (let i = 0; i < n; i++) await new Promise(setImmediate); };
 
@@ -88,16 +87,16 @@ function page({ ops = HEADING, hold = false } = {}) {
   document.querySelector = sel => document.body.querySelector(sel);
   const localStorage = { getItem: k => store.has(k) ? store.get(k) : null, setItem: (k, v) => store.set(k, String(v)), removeItem: k => store.delete(k),
     key: i => [...store.keys()][i] ?? null, get length() { return store.size; } };
-  const answer = text => streamResponse(messageEvents({ stop_reason: 'end_turn', content: [{ type: 'text', text }] }));
+  const answer = text => ({ ok: true, status: 200, json: async () => ({ schemaVersion: 1, text }) });
   const fetch = async (url, init = {}) => {
     const u = String(url);
     if (u.startsWith('/api/item-stars/note-context')) return { ok: true, status: 200,
       json: async () => ({ schemaVersion: 1, history: HISTORY, item: ITEM, after: AFTER, historyBytes: HISTORY.length, afterBytes: AFTER.length }) };
-    if (u.startsWith('/api/note-writer')) return { ok: true, status: 200, json: async () => ({ schemaVersion: 1, text: '### The keyboard\nThe assistant says the keyboard button stays big while idle.' }) };
-    if (/anthropic\.com/.test(u)) {
-      const body = String(init.body || '');
-      if (body.includes('STRUCTURE MODE')) { calls.structure++; calls.bodies.push(body); if (hold) await new Promise(r => held.push(r)); return answer(JSON.stringify(ops)); }
-      calls.refine++; return answer('Cleaned middle.');
+    if (u.startsWith('/api/note-writer')) {
+      const body = JSON.parse(String(init.body || '{}')), said = String(body.user ?? '');
+      if (said.includes('STRUCTURE MODE')) { calls.structure++; calls.bodies.push(said); if (hold) await new Promise(r => held.push(r)); return answer(JSON.stringify(ops)); }
+      if (Object.hasOwn(body, 'outputTokens')) { calls.refine++; return answer('Cleaned middle.'); }
+      return answer('### The keyboard\nThe assistant says the keyboard button stays big while idle.');
     }
     throw new Error('unexpected fetch ' + u);
   };

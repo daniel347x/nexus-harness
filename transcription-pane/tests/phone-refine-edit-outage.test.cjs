@@ -8,7 +8,6 @@ const fs = require('node:fs'), path = require('node:path'), vm = require('node:v
 const __u13Reader = fs.readFileSync(path.join(__dirname, '../static/conversation-reader.js'), 'utf8');
 const __u29Model = (fs.existsSync(path.join(__dirname, '../static/conversation.js')) ? fs.readFileSync(path.join(__dirname, '../static/conversation.js'), 'utf8') : '');
 const __u23Selection = (fs.existsSync(path.join(__dirname, '../static/conversation-selection.js')) ? fs.readFileSync(path.join(__dirname, '../static/conversation-selection.js'), 'utf8') : '');
-const { messageEvents, streamResponse } = require('./pane-fixture.cjs');
 const read = name => fs.readFileSync(path.join(__dirname, '../static', name), 'utf8');
 // The shared context service's real bytes, loaded right after the resolver when the asset exists and nothing before it.
 const CONTEXT_SERVICE = (() => { const file = path.join(__dirname, '../static/context-service.js'); return fs.existsSync(file) ? fs.readFileSync(file, 'utf8') : ''; })();
@@ -37,7 +36,7 @@ function fixture(eventsMode) {
   const target = { source: 'host', role: 'Manager', scope: 'main', uuid: '11111111-1111-4111-8111-111111111111',
     executionId: 'cc-11111111-1111-4111-8111-111111111111', generation: 1, targetRef: 'offline-target', backend: 'claude' };
   const urls = []; let release = null;
-  const json = (data, status = 200) => ({ ok: status < 400, status, text: async () => JSON.stringify(data) });
+  const json = (data, status = 200) => ({ ok: status < 400, status, text: async () => JSON.stringify(data), json: async () => data });
   const ctx = { TextEncoder, TextDecoder, AbortController, DOMException, URLSearchParams, crypto: require('node:crypto').webcrypto,
     document: { getElementById: el, addEventListener() {}, removeEventListener() {}, hidden: false, querySelector: () => null,
       querySelectorAll: () => [], createElement: () => el('created-' + elements.size) },
@@ -55,9 +54,8 @@ function fixture(eventsMode) {
         const info = { ...target, ...pin, leafUuid: null, schemaVersion: 1, backend: 'claude' };
         return json({ ...info, status: 'complete', events: [], targetInfo: info });
       }
-      assert.equal(url, 'https://api.anthropic.com/v1/messages');
-      return new Promise(resolve => { release = () => resolve(streamResponse(messageEvents({ stop_reason: 'end_turn',
-        content: [{ type: 'text', text: 'clean' }] }))); });
+      assert.equal(url, '/api/note-writer');
+      return new Promise(resolve => { release = () => resolve(json({ schemaVersion: 1, text: 'clean' })); });
     } };
   vm.createContext(ctx);
   vm.runInContext(__u29Model + '\n' + __u13Reader + '\n' + read('edit-records.js') + '\n' + read('drafts.js') + '\n' + read('refine-defaults.js') + '\n' + read('refine-core.js') + '\n' +
@@ -74,7 +72,7 @@ function fixture(eventsMode) {
 }
 
 async function untilProvider(f) {
-  for (let i = 0; i < 200; i++) { if (f.urls.some(u => u.startsWith('https://api.anthropic.com'))) return; await new Promise(r => setImmediate(r)); }
+  for (let i = 0; i < 200; i++) { if (f.urls.some(u => u.startsWith('/api/note-writer'))) return; await new Promise(r => setImmediate(r)); }
   throw new Error('provider was not called');
 }
 

@@ -1,5 +1,5 @@
-// The ⋯ menu under the dictation box and its two shortcuts, through the actual app.js (offline VM; inert provider stream
-// and /api/send): ⋯ opens and closes as RA&S's menu does (one of the two at a time), 📄 Paste MD hands the box to
+// The ⋯ menu under the dictation box and its two shortcuts, through the actual app.js (offline VM; inert note-writer
+// reply and /api/send): ⋯ opens and closes as RA&S's menu does (one of the two at a time), 📄 Paste MD hands the box to
 // paste-markdown.js, Ctrl+M opens the Teams break for the box from anywhere on the page, and Ctrl+Alt+Shift+R is RA&S's
 // "Refine, then Send" exactly as its menu item (not Alt+Shift+R, which a Chrome extension can hold before the page). The
 // real menu, clipboard and converter run in paste-markdown.html.
@@ -11,7 +11,7 @@ const vm = require('node:vm');
 const { pane } = require('./pane-fixture.cjs');
 
 function fixture({ modules = true } = {}) {
-  const f = pane({ response: { stop_reason: 'end_turn', content: [{ type: 'text', text: 'Cleaned whole.' }] } });
+  const f = pane({ response: { schemaVersion: 1, text: 'Cleaned whole.' } });
   f.api.state.target = { id: 'ses_offline', title: 'Offline Manager', agent: 'manager' };
   vm.runInContext('refreshContext = async () => ({text:"[USER]\\nEarlier.", bytes:16, turns:1});', f.ctx);
   // The page's modules, as stand-ins that record what the page asks of them.
@@ -33,7 +33,7 @@ function fixture({ modules = true } = {}) {
 }
 const key = (f, k, mods = {}) => f.fire('keydown', { key: k, ctrlKey: false, altKey: false, shiftKey: false, metaKey: false, ...mods });
 const sends = f => f.requests.filter(([url]) => url === '/api/send').map(([, body]) => body);
-const calls = f => f.requests.filter(([url]) => url.startsWith('https://'));
+const calls = f => f.requests.filter(([url]) => url === '/api/note-writer' || url.startsWith('https://'));
 const moreOpen = f => f.el('more-menu').hidden === false;
 const rasOpen = f => f.el('ras-menu').hidden === false;
 const settle = () => new Promise(setImmediate);

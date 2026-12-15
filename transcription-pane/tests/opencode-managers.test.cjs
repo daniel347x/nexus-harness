@@ -5,14 +5,14 @@ const A='ses_managerAAAA',B='ses_managerBBBB',W='ses_workerCCCCC';
 const model={providerID:'openai',id:'gpt-fixture',variant:'high'};
 const tick=async()=>{for(let i=0;i<8;i++)await new Promise(r=>setImmediate(r))};
 function setup({storage,lose=false,missing=false,defer=false}={}) {
-  const f=pane({storage,response:{content:[{type:'text',text:'Refined fixture'}],stop_reason:'end_turn'}}), provider=f.ctx.fetch;
+  const f=pane({storage,response:{schemaVersion:1,text:'Refined fixture'}}), provider=f.ctx.fetch;
   const calls=[],records=new Map(),states=new Map([A,B].map((sid,i)=>[sid,{schemaVersion:1,backend:'opencode',sessionId:sid,
     target:{backend:'opencode',sessionId:sid,witness:(i?'b':'a').repeat(64)},title:'Manager '+sid,agent:'manager',model:{...model},busy:true,
     capabilities:{send:true,control:true,context:true},context:{usedTokens:1234,window:872000,basis:'input + cache read + cache write + output + reasoning',measuredAt:1000}}]));
   const server={calls,records,states,lose,missing,defer,release:null}; let serial=0;
   const response=(data,status=200)=>{const raw=JSON.stringify(data);return {ok:status<400,status,json:async()=>JSON.parse(raw),text:async()=>raw}};
   f.ctx.fetch=async(url,opts={})=>{
-    if(url.startsWith('https://'))return provider(url,opts);
+    if(url==='/api/note-writer'||url.startsWith('https://'))return provider(url,opts);
     const u=new URL(url,'http://fixture'),path=u.pathname,q=u.searchParams,body=opts.body&&JSON.parse(opts.body);
     calls.push({url,path,body});
     if(path==='/api/opencode/manager')return response(states.get(q.get('id')) || {error:'not a Manager'},states.has(q.get('id'))?200:409);

@@ -2,21 +2,29 @@
 const assert = require('node:assert/strict');
 const test = require('node:test');
 const vm = require('node:vm');
-const { pane, contentText } = require('./pane-fixture.cjs');
+const { pane } = require('./pane-fixture.cjs');
 const original = 'Start\n\n' + 'brain dump with detail '.repeat(10000) + '\nTAIL: 你好 👩🏽‍💻 e\u0301';
-function anth(reason = 'end_turn') { return { stop_reason: reason, content: [{ type: 'text', text: 'cleaned' }] }; }
+// The subscription writer answers only a completed native call with its text; anything partial is not a reply.
+function anth() { return { schemaVersion: 1, text: 'cleaned' }; }
 function chat(reason = 'stop') { return { choices: [{ finish_reason: reason, message: { content: 'cleaned' } }] }; }
+const userText = body => body.messages ? body.messages.at(-1).content : body.user;
 
 test('every provider rejects limit/incomplete/refusal/unknown/missing statuses without retry or overwrite', async () => {
   for (const provider of ['anthropic', 'openrouter', 'deepinfra']) {
-    const reasons = provider === 'anthropic' ? ['max_tokens', 'refusal', 'pause_turn', 'tool_use', 'stop_sequence', 'cancelled', 'unexpected', null] : ['length', 'max_tokens', 'content_filter', 'tool_calls', 'cancelled', 'error', 'unexpected', null];
-    const bad = reasons.map(r => provider === 'anthropic' ? anth(r) : chat(r));
+    const reasons = provider === 'anthropic' ? null : ['length', 'max_tokens', 'content_filter', 'tool_calls', 'cancelled', 'error', 'unexpected', null];
+    // The subscription route accepts exactly one completed call shape: schemaVersion 1 and non-empty text.
+    const bad = provider === 'anthropic'
+      ? [{ schemaVersion: 1 }, { schemaVersion: 1, text: '  ' }, { schemaVersion: 1, text: 5 }, { schemaVersion: 2, text: 'cleaned' },
+        { text: 'cleaned' }]
+      : reasons.map(r => chat(r));
     bad.push({ ...(provider === 'anthropic' ? anth() : chat()), status: 'incomplete' });
     bad.push({ ...(provider === 'anthropic' ? anth() : chat()), incomplete_details: { reason: 'max_output_tokens' } });
-    bad.push({ ...(provider === 'anthropic' ? anth() : chat()), error: { message: 'provider failed' } });
-    bad.push(provider === 'anthropic' ? { stop_reason: 'end_turn', content: [{ type: 'refusal' }] } : { choices: [{ finish_reason: 'stop', message: { content: 'partial', refusal: 'refused' } }] });
-    bad.push(provider === 'anthropic' ? { stop_reason: 'end_turn', content: [{ type: 'text', text: '  ' }] } : { choices: [{ finish_reason: 'stop', message: { content: '  ' } }] });
-    if (provider !== 'anthropic') bad.push({ choices: [{ finish_reason: 'stop', native_finish_reason: 'max_tokens', message: { content: 'partial' } }] });
+    bad.push({ ...(provider === 'anthropic' ? anth() : chat()), error: provider === 'anthropic' ? 'provider failed' : { message: 'provider failed' } });
+    if (provider !== 'anthropic') {
+      bad.push({ choices: [{ finish_reason: 'stop', message: { content: 'partial', refusal: 'refused' } }] });
+      bad.push({ choices: [{ finish_reason: 'stop', message: { content: '  ' } }] });
+      bad.push({ choices: [{ finish_reason: 'stop', native_finish_reason: 'max_tokens', message: { content: 'partial' } }] });
+    }
     for (const response of bad) {
       const p = pane({ provider, response }); p.box.value = original;
       await p.api.refine();
@@ -29,29 +37,28 @@ test('every provider rejects limit/incomplete/refusal/unknown/missing statuses w
   }
 });
 
-test('normal multi-block Anthropic success retains full selection original even when clipboard rejects', async () => {
-  const p = pane({ clipboardFails: true, response: { stop_reason: 'end_turn', content: [
-    { type: 'thinking', thinking: 'private' }, { type: 'text', text: 'one\n' }, { type: 'text', text: 'two' },
-  ] } });
+test('normal subscription success applies its exact text and retains the full selection original when clipboard rejects', async () => {
+  const p = pane({ clipboardFails: true, response: { schemaVersion: 1, text: 'one\ntwo' } });
   p.box.value = 'prefix ORIGINAL suffix'; p.box.selectionStart = 7; p.box.selectionEnd = 15;
   await p.api.refine();
   assert.equal(p.box.value, 'prefix one\ntwo suffix');
   assert.equal(p.api.readOriginals()[0].text, 'prefix ORIGINAL suffix');
   assert.match(p.el('status').textContent, /refined ✓.*original in recovery.*clipboard unavailable/);
   // Selection only is the target; unselected body is not folded into transcription.
-  assert.match(contentText(p.requests[0][1].messages[0].content), /ORIGINAL/);
-  assert.doesNotMatch(contentText(p.requests[0][1].messages[0].content), /prefix ORIGINAL suffix/);
+  assert.match(userText(p.requests[0][1]), /ORIGINAL/);
+  assert.doesNotMatch(userText(p.requests[0][1]), /prefix ORIGINAL suffix/);
 });
 
-test('normal provider output applies; explicit overrides and generic/fixed-thinking budgets are preserved', async () => {
+test('normal provider output applies; the saved allowance reaches the same writer while routers keep max_tokens', async () => {
   for (const provider of ['anthropic', 'openrouter', 'deepinfra']) {
     const p = pane({ provider, response: provider === 'anthropic' ? anth() : chat() });
     p.storage.set('pane_refine_output_tokens', '16384'); p.box.value = 'original';
-    await p.api.refine(); assert.equal(p.box.value, 'cleaned'); assert.equal(p.requests[0][1].max_tokens, 16384);
+    await p.api.refine(); assert.equal(p.box.value, 'cleaned');
+    assert.equal(p.requests[0][1][provider === 'anthropic' ? 'outputTokens' : 'max_tokens'], 16384);
   }
   const p = pane({ response: anth() }); p.box.value = 'original';
   p.storage.set('refine_anthropic_model', 'claude-haiku-4-5');
-  await p.api.refine(); assert.equal(p.requests[0][1].max_tokens, 8192 + 10240);
+  await p.api.refine(); assert.equal(p.requests[0][1].outputTokens, 8192); assert.equal(p.requests[0][1].model, 'claude-haiku-4-5');
 });
 
 test('PC max/xhigh thinking reaches the request with a longer initial deadline; an unknown stored level falls back to medium', async () => {
@@ -60,7 +67,7 @@ test('PC max/xhigh thinking reaches the request with a longer initial deadline; 
     const p = pane({ response: anth(), fetchHook: ctx => { left = ctx.api.state.refineTimeoutEnd - Date.now(); } });
     p.storage.set('refine_think_level', lvl); p.box.value = 'original';
     await p.api.refine(); assert.equal(p.box.value, 'cleaned');
-    assert.equal(p.requests[0][1].output_config.effort, sentAs);
+    assert.equal(p.requests[0][1].effort, sentAs);
     assert.ok(left > ms - 10000 && left <= ms, lvl + ' deadline ' + left);
   }
 });
@@ -166,7 +173,7 @@ test('separate context budget never truncates target; tool calls excluded from R
   // U31 T6(b): the same conversation through P2's plain-session route, settled prose only and inside the 50 KiB budget.
   p.plainContext('ses_fixture', '[USER]\n' + '你好 👩🏽‍💻 context '.repeat(1000) + '\n\n---\n\n[ASSISTANT]\nprose');
   await p.api.refine();
-  const user = contentText(p.requests.find(r => String(r[0]).startsWith('https://'))[1].messages[0].content);
+  const user = userText(p.requests.find(r => r[0] === '/api/note-writer' || String(r[0]).startsWith('https://'))[1]);
   assert.ok(user.includes(original)); assert.ok(user.includes('prose')); assert.ok(!user.includes('NEVER_INCLUDE_TOOL_INPUT'));
   assert.ok(p.api.state.ctx.bytes <= 50 * 1024);
 });

@@ -1,5 +1,5 @@
 // Adapter checks for the whole-conversation Refine context: the shared history-mode setting, OpenCode pagination
-// to exhaustion, Claude historyMode/boundaries, the Anthropic text-block and cache-key hand-off, and the measured
+// to exhaustion, Claude historyMode/boundaries, the exact user-text and history-boundary hand-off, and the measured
 // cache readout. Offline VM doubles only: no key, provider, host or real network.
 const test = require('node:test');
 const assert = require('node:assert/strict');
@@ -214,7 +214,7 @@ function contractCore() {
   } };
 }
 
-test('desktop Refine hands the core the same Anthropic text blocks, the request boundaries and a per-target cache key', async () => {
+test('desktop Refine hands the core the exact user text and request boundaries; the subscription route owns native caching', async () => {
   const probe = contractCore(), f = pane({coreHook:probe.coreHook});
   const specs = alternating(2, i => 'prose ' + i);
   opencodeHistory(f, specs);
@@ -225,13 +225,13 @@ test('desktop Refine hands the core the same Anthropic text blocks, the request 
   const built = probe.seen.build.at(-1), call = probe.seen.call.at(-1);
   const expected = expectedHistory(specs);
   assert.equal(json(built.historyBoundaries), json(boundariesFor(expected.blocks, specs.map(m => m.id))));
-  assert.equal(contentText(call.anthropicUser), call.user, 'the wire blocks carry the exact same user text');
+  assert.equal(contentText(call.anthropicUser), call.user, 'the shared blocks carry the exact same user text');
   assert.equal(call.anthropicUser.at(-1).type, 'text');
-  assert.equal(call.cacheKey, 'opencode:ses_cache');
+  assert.equal(Object.hasOwn(call, 'cacheKey'), false, 'the browser no longer places a cache breakpoint');
   assert.equal(probe.seen.call.length, 1);
 });
 
-test('the cache key is stable across a host generation resume and distinct for deliberate no-context', async () => {
+test('no browser cache key is handed across a host generation resume or for deliberate no-context', async () => {
   const keys = [];
   for (const generation of [1, 7]) {
     const t = hostTarget({generation}), text = '[USER]\nfirst prose';
@@ -245,15 +245,16 @@ test('the cache key is stable across a host generation resume and distinct for d
     f.box.value = 'raw words';
     await f.api.refine();
     assert.equal(f.box.value, 'cleaned', 'generation ' + generation);
-    keys.push(probe.seen.call.at(-1).cacheKey);
+    assert.equal(Object.hasOwn(probe.seen.call.at(-1), 'cacheKey'), false);
+    keys.push(probe.seen.call.at(-1).user);
   }
-  assert.equal(json(keys), json(['claude:cc-' + uuid, 'claude:cc-' + uuid]));
+  assert.equal(json(keys), json([keys[0], keys[0]]), 'the same conversation gives the same subscription prompt');
 
   const probe = contractCore(), g = pane({coreHook:probe.coreHook});
   g.api.state.backend = 'claude'; g.storage.set('pane_claude_no_context_v1', 'true');
   g.box.value = 'raw words';
   await g.api.refine();
-  assert.equal(probe.seen.call.at(-1).cacheKey, 'no-context');
+  assert.equal(Object.hasOwn(probe.seen.call.at(-1), 'cacheKey'), false);
   assert.equal(probe.seen.call.at(-1).anthropicUser.length, 1, 'no conversation prose is present');
 });
 

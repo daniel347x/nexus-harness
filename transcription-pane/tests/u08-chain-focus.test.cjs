@@ -7,7 +7,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const vm = require('node:vm');
 const __u13Reader = fs.readFileSync(path.join(__dirname, '../static/conversation-reader.js'), 'utf8');
-const {pane, streamResponse, messageEvents} = require('./pane-fixture.cjs');
+const {pane} = require('./pane-fixture.cjs');
 const app = fs.readFileSync(path.join(__dirname, '../static/app.js'), 'utf8');
 
 function hold() {
@@ -126,7 +126,7 @@ test('RA&S passes Refine\'s captured focus into Send so a newer field is not rec
   const f = pane({responseHook: async () => {
     entered = true;
     await pending.promise;
-    return streamResponse(messageEvents({stop_reason: 'end_turn', content: [{type: 'text', text: 'Cleaned words.'}]}));
+    return {ok: true, json: async () => ({schemaVersion: 1, text: 'Cleaned words.'})};
   }});
   f.box.value = 'Original words';
   f.box.selectionEnd = f.box.value.length;

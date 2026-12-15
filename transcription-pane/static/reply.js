@@ -226,7 +226,7 @@
   //   id=opc-pane@replyComposerPorts,
   //   slice_labels=opc-pane,opc-composer,
   //   kind=ast,
-    //   comment=Register Reply Refine structure writer and direct delivery on the page core. Refine, structure and writer clicks await opcModelDescriptors.ready() before resolving settings, pass the saved thinking level verbatim (refusing a missing one through callOnce's visible /api/app/metadata message), and the writer additionally refuses a missing saved model or thinking by name before /api/note-writer. Keep source wording emoji feedback and billed work. Actual job completion reports stopped or failed work on the existing status owner even when Reply is closed; user Cancel stays neutral. Writer completion never acknowledges Send. Captured pills signals source accounting retained ids and exact host acknowledgement keep their owners; no text store recorder lane or queue lives here.,
+    //   comment=Register Reply Refine structure writer and delivery on the page core. Claude cleanup needs no browser key and uses the same subscription writer as block writing; routers retain keys. Saved model thinking prompts context source accounting emoji feedback cancellation and actual completion reporting keep their owners, even with Reply closed. Writer completion never acknowledges Send; no second words store or queue lives here.,
   // ]
   function register(r) {
     const c = composer(), E = engine();
@@ -249,7 +249,7 @@
       finishAction: p => ({ write: p.role === 'instruction' }),
       async refine(context) {
         const core = globalThis.opcRefineCore, settings = E.refineSettings(), region = context.job.region;
-        if (!settings.apiKey) throw new Error('Refine isn’t set up on this device yet: enter your Refine key in ' + config.setup + '.');
+        if (settings.provider !== 'anthropic' && !settings.apiKey) throw new Error('Refine isn’t set up on this device yet: enter your Refine key in ' + config.setup + '.');
         if (!region.transcription.trim()) throw new Error(region.sinceBreak ? 'Nothing after the last break line; your text is unchanged.' : 'The selection is empty; your text is unchanged.');
         const what = region.sinceBreak ? 'the part after the last break line (---, ... or …)' : region.usingSelection ? 'the selection' : 'the whole text';
         said(r, 'Refining ' + what + '… reading its conversation');
@@ -265,7 +265,7 @@
         const result = await core.callWithRetry({ provider: settings.provider, model: settings.model, apiKey: settings.apiKey,
           thinking: settings.thinking,
           outputTokens: settings.outputTokens,
-          system: request.system, user: request.user, anthropicUser: request.anthropicUser, routerCache: true, cacheKey: 'reply:' + r.key, signal: context.signal });
+          system: request.system, user: request.user, anthropicUser: request.anthropicUser, routerCache: true, signal: context.signal });
         const paid = E.spent(result);
         // Presentation observes the real job boundary. A dropped or cancelled
         // answer must not be called applied, and this listener owns no words.
@@ -278,14 +278,14 @@
       },
       async structure(context) {
         const core = globalThis.opcRefineCore, settings = E.refineSettings(), turn = await readTurn(r, settings, context.signal);
-        if (!settings.apiKey) throw new Error('no Refine key on this device');
+        if (settings.provider !== 'anthropic' && !settings.apiKey) throw new Error('no Refine key on this device');
         const between = core.replyContext({ turn: turn.item, after: turn.after, call: turn.kind === 'call' }).between.slice(0, -1);
         const request = opcStructure.request({ core, parts: E.refineParts(), history: turn.history, historyBoundaries: turn.historyBoundaries || [], draft: context.text, between });
         lastStructureRequest = request;
         const result = await core.callWithRetry({ provider: settings.provider, model: settings.model, apiKey: settings.apiKey,
           thinking: settings.thinking,
           outputTokens: settings.outputTokens,
-          system: request.system, user: request.user, anthropicUser: request.anthropicUser, routerCache: true, cacheKey: 'structure:reply:' + r.key, signal: context.signal });
+          system: request.system, user: request.user, anthropicUser: request.anthropicUser, routerCache: true, signal: context.signal });
         E.spent(result);
         const ops=opcStructure.parseOps(result.text);
         if (!ops) throw new Error('The structure pass returned no usable operations; words stay.');

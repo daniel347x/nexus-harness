@@ -1,7 +1,8 @@
 // The grand total under the Refine tab (refine_total_cost, shown in #cost-info) counts every billed Refine on the desktop:
 // the main box's through showCost, the Reply view's and the note windows' through note-editor.js spent onto app.js
-// opcRefineTotal (a session note's window in the sessions frame reaches it as its parent's; the phone keeps none). Also the
-// windows' shared Refine key. Offline VMs; the actual pages run the same in note-editor.html, reply.html and reply-desktop.html.
+// opcRefineTotal (a session note's window in the sessions frame reaches it as its parent's; the phone keeps none). A
+// Claude Max subscription Refine reports no API charge, so it adds nothing. Also the windows' shared Refine key. Offline
+// VMs; the actual pages run the same in note-editor.html, reply.html and reply-desktop.html.
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
@@ -11,7 +12,7 @@ const { pane } = require('./pane-fixture.cjs');
 const read = file => fs.readFileSync(path.join(__dirname, '../static', file), 'utf8');
 
 test('opcRefineTotal.add puts a window\'s cost on the total and repaints the line, keeping the main box\'s last call', async () => {
-  const f = pane({ response: { stop_reason: 'end_turn', content: [{ type: 'text', text: 'Cleaned.' }] } });
+  const f = pane({ response: { schemaVersion: 1, text: 'Cleaned.' } });
   f.storage.set('refine_total_cost', '1.5');
   vm.runInContext('opcRefineTotal.add(0.25)', f.ctx);
   assert.equal(f.storage.get('refine_total_cost'), '1.75');
@@ -21,8 +22,8 @@ test('opcRefineTotal.add puts a window\'s cost on the total and repaints the lin
   f.box.value = 'raw words';
   await f.api.refine();
   const line = f.el('cost-info').textContent, total = parseFloat(f.storage.get('refine_total_cost'));
-  assert.match(line, /^last: ~\$\d\.\d{4,5} · \d+\.\ds · cache: read — · wrote —   total: \$\d+\.\d\d$/, 'the main box\'s own line, as before');
-  assert.ok(total > 1.75, 'the main box still counts its own call');
+  assert.match(line, /^last: — · \d+\.\ds · cache: read — · wrote —   total: \$1\.75$/, 'a subscription Refine has no API charge to add');
+  assert.equal(total, 1.75, 'the Max subscription call leaves the dollar total alone');
   vm.runInContext('opcRefineTotal.add(0.5)', f.ctx);
   assert.equal(parseFloat(f.storage.get('refine_total_cost')), total + 0.5);
   assert.equal(f.el('cost-info').textContent, line.replace(/total: \$[\d.]+$/, 'total: $' + (total + 0.5).toFixed(2)));

@@ -1,4 +1,4 @@
-// Desktop RA&S through the actual app.js (offline VM; inert provider stream and /api/send): a click on RA&S opens its two
+// Desktop RA&S through the actual app.js (offline VM; inert note-writer reply and /api/send): a click on RA&S opens its two
 // choices; Refine, then Send refines the selection or everything, After ---, then Send the selection, else the text after
 // the last break line, else everything; only an applied result goes on to the ordinary send() of the whole box. The phone's
 // RA&S is the refine-and-send browser suite.
@@ -9,8 +9,8 @@ const path = require('node:path');
 const vm = require('node:vm');
 const { pane } = require('./pane-fixture.cjs');
 
-function fixture(response = { stop_reason: 'end_turn', content: [{ type: 'text', text: 'Cleaned whole.' }] }) {
-  const f = pane({ response });
+function fixture(response = { schemaVersion: 1, text: 'Cleaned whole.' }, extra = {}) {
+  const f = pane({ response, ...extra });
   f.api.state.target = { id: 'ses_offline', title: 'Offline Manager', agent: 'manager' };
   vm.runInContext('refreshContext = async () => ({text:"[USER]\\nEarlier.", bytes:16, turns:1});', f.ctx);
   // The page's document listeners (a tap outside RA&S's menu, Escape), kept so a test can fire them.
@@ -22,7 +22,7 @@ function fixture(response = { stop_reason: 'end_turn', content: [{ type: 'text',
   return f;
 }
 const sends = f => f.requests.filter(([url]) => url === '/api/send').map(([, body]) => body);
-const calls = f => f.requests.filter(([url]) => url.startsWith('https://'));
+const calls = f => f.requests.filter(([url]) => url === '/api/note-writer' || url.startsWith('https://'));
 // RA&S, then one of its choices ('refine' or 'break'), through the actual handlers wire() set.
 const press = (f, passage = 'refine') => { f.el('refine-send-btn').onclick(); return f.el(passage === 'break' ? 'ras-break' : 'ras-refine').onclick(); };
 const menuOpen = f => f.el('ras-menu').hidden === false;
@@ -30,7 +30,7 @@ const statusText = f => f.el('status').textContent;
 // The provider call, with something happening while it is out (the box edited, a cancel, the target changed).
 function during(f, act) {
   const fetch = f.ctx.fetch;
-  f.ctx.fetch = async (url, options) => { if (url.startsWith('https://')) await act(); return fetch(url, options); };
+  f.ctx.fetch = async (url, options) => { if (url === '/api/note-writer' || url.startsWith('https://')) await act(); return fetch(url, options); };
 }
 
 test('RA&S sits beside 📤 Send, a menu button over its two choices', () => {
@@ -62,7 +62,7 @@ test('Refine, then Send refines everything, then sends exactly the refined box o
 
 test('a selection is refined alone and the whole box is sent, by either choice', async () => {
   for (const passage of ['refine', 'break']) {
-    const f = fixture({ stop_reason: 'end_turn', content: [{ type: 'text', text: 'Cleaned middle.' }] });
+    const f = fixture({ schemaVersion: 1, text: 'Cleaned middle.' });
     f.box.value = 'Keep this. RAW MIDDLE. Keep that.\n\n---\n\ntail'; f.box.setSelectionRange(11, 22);
     await press(f, passage);
     assert.deepEqual(sends(f).map(body => body.text), ['Keep this. Cleaned middle. Keep that.\n\n---\n\ntail']);
@@ -70,7 +70,7 @@ test('a selection is refined alone and the whole box is sent, by either choice',
 });
 
 test('After ---, then Send refines only the text after the last break line and sends the whole box once', async () => {
-  const f = fixture({ stop_reason: 'end_turn', content: [{ type: 'text', text: 'Cleaned tail.' }] });
+  const f = fixture({ schemaVersion: 1, text: 'Cleaned tail.' });
   f.box.value = 'Part one, done.\n---\n...\n\nraw tail words\n```\n---\n```\n';
   await press(f, 'break');
   assert.equal(calls(f).length, 1); assert.equal(menuOpen(f), false);
@@ -112,7 +112,8 @@ test('a click on RA&S while a Refine runs cancels it, as before, and opens no me
 });
 
 test('a failed Refine sends nothing, keeps the text and says so', async () => {
-  const f = fixture({ error: { type: 'overloaded_error', message: 'fixture provider down' } }); f.box.value = 'Fail me';
+  const f = fixture(undefined, { responseHook: async () => ({ ok: true,
+    json: async () => ({ schemaVersion: 1, error: 'fixture provider down' }) }) }); f.box.value = 'Fail me';
   await press(f);
   assert.equal(sends(f).length, 0); assert.equal(f.box.value, 'Fail me');
   assert.match(statusText(f), /^refine failed: .* · Refine & Send: nothing sent$/);

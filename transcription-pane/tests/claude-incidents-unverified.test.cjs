@@ -40,7 +40,7 @@ function setup({provider}={}) {
       if(server.resolveStatus!==200)return response({error:'that incident is no longer open for this Manager'},server.resolveStatus);
       return response(env({status:'resolved',incidentId:body.incidentId,disposition:body.disposition}));
     }
-    if(provider&&url.startsWith('https://'))return f.providerResponse(url,options);
+    if(provider&&(url==='/api/note-writer'||url.startsWith('https://')))return f.providerResponse(url,options);
     throw new Error('unexpected '+url);
   };
   return Object.assign(f,{t,server});
@@ -162,12 +162,11 @@ test('a failed send still releases its lease',async()=>{
 });
 
 test('refine is wrapped by paneActivity: an active lease before the provider call, a release after',async()=>{
-  const {streamResponse,messageEvents}=require('./pane-fixture.cjs');
   const f=setup({provider:'anthropic'});f.api.state.backend='opencode';
-  f.providerResponse=()=>streamResponse(messageEvents({content:[{type:'text',text:'cleaned'}],stop_reason:'end_turn'}));
+  f.providerResponse=()=>({ok:true,json:async()=>({schemaVersion:1,text:'cleaned'})});
   f.storage.set('refine_anthropic_model','claude-opus-5-5');f.box.value='original brain dump';
   await f.api.refine();
-  const order=f.server.calls.map(c=>c.url.startsWith('https://')?'provider':c.url.split('?')[0]);
+  const order=f.server.calls.map(c=>(c.url==='/api/note-writer'||c.url.startsWith('https://'))?'provider':c.url.split('?')[0]);
   const provider=order.indexOf('provider');
   assert.ok(provider>0,'the refine reached its provider: '+order.join(','));
   assert.ok(order.indexOf('/api/pane-activity')<provider&&order.lastIndexOf('/api/pane-activity')>provider,order.join(','));

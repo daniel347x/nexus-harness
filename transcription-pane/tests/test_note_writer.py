@@ -49,7 +49,8 @@ if 'auth' in sys.argv and 'status' in sys.argv:
     sys.exit(0)
 data = sys.stdin.buffer.read().decode('utf-8')
 keep = ('CLAUDE_CONFIG_DIR', 'ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TOKEN', 'CLAUDECODE',
-        'CLAUDE_CODE_SESSION_ID', 'DISABLE_AUTOUPDATER', 'CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC', 'KEEP_ME')
+        'CLAUDE_CODE_SESSION_ID', 'DISABLE_AUTOUPDATER', 'CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC',
+        'CLAUDE_CODE_MAX_OUTPUT_TOKENS', 'KEEP_ME')
 facts = {'argv': sys.argv, 'cwd': os.getcwd(), 'env': {k: os.environ.get(k) for k in keep}, 'stdin': data,
          'annual': annual == expected, 'stored': annual is None,
          'override': any(k in os.environ for k in ('CLAUDE_CODE_USER_EMAIL', 'CLAUDE_CODE_OAUTH_REFRESH_TOKEN')),
@@ -201,6 +202,16 @@ class Writer(unittest.TestCase):
     def test_the_default_login_unsets_the_config_folder(self):
         self.run_writer(select=lambda: {'label': 'default', 'config_dir': None, 'identity': 'y', 'epoch': 0})
         self.assertIsNone(self.facts()['env']['CLAUDE_CONFIG_DIR'], 'the default login: CLAUDE_CONFIG_DIR unset, never inherited')
+
+    def test_refine_preserves_the_output_allowance_on_the_same_native_call(self):
+        self.run_writer(output_tokens=128000, user='Exact conversation 😀 and dictated text.')
+        self.assertEqual(self.facts()['env']['CLAUDE_CODE_MAX_OUTPUT_TOKENS'], '128000')
+        self.assertEqual(self.facts()['stdin'], 'Exact conversation 😀 and dictated text.')
+        self.assertEqual(self.selects, 1)
+        for invalid in (True, 0, -1, '8192'):
+            with self.assertRaises(note_writer.WriterError):
+                self.run_writer(output_tokens=invalid)
+        self.assertEqual(self.selects, 1, 'bad allowances never start another call')
 
     def test_an_api_key_route_is_stopped_and_refused(self):
         started = time.monotonic()
@@ -359,8 +370,8 @@ class Route(unittest.TestCase):
         self.calls, self.answer = [], None
         test = self
 
-        def write(system, user, model, effort, *, gone):
-            test.calls.append((system, user, model, effort))
+        def write(system, user, model, effort, *, gone, **options):
+            test.calls.append((system, user, model, effort, options) if options else (system, user, model, effort))
             if callable(test.answer):
                 return test.answer(gone)
             if isinstance(test.answer, Exception):
@@ -394,6 +405,15 @@ class Route(unittest.TestCase):
         self.assertEqual(reply, {'schemaVersion': 1, 'text': '<<<NOTE-BLOCK>>>\nA block.', 'model': 'claude-opus-5-5',
                                  'effort': 'medium', 'account': 'work', 'seconds': 1.5})
         self.assertEqual(self.calls, [('S', 'U', 'claude-opus-5-5', 'medium')])
+
+    def test_refine_uses_the_same_route_with_whole_context_and_optional_output_allowance(self):
+        user = '[USER]\nConversation 😀\n\n<transcription>\nAll the original words\n</transcription>'
+        status, reply = self.post(self.good(user=user, outputTokens=128000))
+        self.assertEqual(status, 200)
+        self.assertEqual(self.calls, [('S', user, 'claude-opus-5-5', 'medium', {'output_tokens': 128000})])
+        for invalid in (True, 0, -1, '8192', None):
+            self.assertEqual(self.post(self.good(outputTokens=invalid))[0], 400)
+        self.assertEqual(len(self.calls), 1)
 
     def test_refusals(self):
         self.assertEqual(self.post(self.good(extra='x'))[0], 400)
