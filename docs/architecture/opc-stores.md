@@ -14,10 +14,15 @@ Neon's nothing reaches, is in [the trim](opc-trim.md).
 **Store-seam baseline & tag-to-diagram pointers:** the engine Store schema, version, and
 ownership seam below is drawn from committed `d2/part2` at
 `075bed7ddebd05bf6a65d8e3f07fefa5e48645fa` (tree
-`74b39b38d62aebe579f1790960c3d12909b82ed5`, P1 merged). Pointers: `opc-stores` →
-`docs/architecture/opc-stores.md`; `opc-data-map` → `docs/architecture/opc-data-map.md`;
-`opc-engine` Store entries (`scripts/engine/store.py`) → covered across both diagrams.
-Other rows and sections retain their prior baseline until their owning units replace them.
+`74b39b38d62aebe579f1790960c3d12909b82ed5`, P1 merged). The pytest test-isolation seam
+(`scripts/conftest.py`) is drawn in *Test-suite isolation seam* below from committed
+`d2/int-w3` at `6faeb5fc4c69891d85d6eaa115f0852c9766d44d` (tree
+`00f586742e12c329da53db7191d108b72cd18013`; `scripts/conftest.py` blob
+`44497c839b5576cd4a99d2a080341e223a33af28`, byte-identical to 2g-a `f8dfe21a0`). Pointers:
+`opc-stores` → `docs/architecture/opc-stores.md` (including `scripts/conftest.py` test
+isolation); `opc-data-map` → `docs/architecture/opc-data-map.md`; `opc-engine` Store
+entries (`scripts/engine/store.py`) → covered across both diagrams. Other rows and sections
+retain their prior baseline until their owning units replace them.
 
 **Scope:** one view of every store that grows with use: what writes it, what reads it,
 what (if anything) ever deletes from it, which unit runs that, and its backup group.
@@ -297,3 +302,141 @@ a legacy `last-success.json`/`library-*.json` fallback); release events come fro
 `archive-daily-receipt/1`; and the repository path follows `backup.catalog`'s strict
 `~/.config/opencode-companion/export.json` rule (`default_source` only when that file is
 absent, any existing broken file failing closed).
+
+## Test-suite isolation seam (`scripts/conftest.py`, at `d2/int-w3` `6faeb5fc4`)
+
+Drawn strictly from committed `d2/int-w3` `6faeb5fc4c69891d85d6eaa115f0852c9766d44d` (tree
+`00f586742e12c329da53db7191d108b72cd18013`; `scripts/conftest.py` blob
+`44497c839b5576cd4a99d2a080341e223a33af28`, byte-identical to Unit 2 2g-a `f8dfe21a0`, where
+`_no_live_meta` was retired). This is the committed **Before** seam: all 25 autouse fixtures
+execute eagerly on every test setup in `scripts/`, and no deferred `sys.meta_path` import
+guard exists at this commit.
+
+### Session hooks, SQLite audit-hook owner, protections, and fixture cleanup
+
+```mermaid
+flowchart TD
+    subgraph RUNNER["Runner &amp; Pytest Session Hooks (scripts/run_tests.sh + scripts/conftest.py)"]
+        SH["scripts/run_tests.sh<br/>OC_TEST_ISOLATION=1 · OC_ENGINE_DIR=$run/engine-isolated<br/>TMPDIR=$run/tmp · unset PYTHONPATH AGY_SCRIPTS"]
+        CFG["pytest_configure (:162)<br/>1) _install_live_engine_store_guard() once per process<br/>2) register exclusive &amp; slow markers<br/>3) xdist: isolate TMPDIR/&lt;worker&gt; &amp; reset tempfile.tempdir"]
+        COL["pytest_collection_modifyitems (:179, tryfirst=True)<br/>marks EXCLUSIVE (:48, 29 entries; 2 name deleted tests)<br/>with @pytest.mark.exclusive for --parallel pass 2"]
+        SH --> CFG --> COL
+    end
+
+    subgraph AUDIT["Live Engine Store Audit-Hook Owner (process-wide, irremovable)"]
+        INST["_install_live_engine_store_guard (:143)<br/>reads engine.store._canonical_live_path() once<br/>binds _LIVE_ENGINE_STORE · calls sys.addaudithook"]
+        HOOK["_refuse_live_engine_store (:130)<br/>intercepts CPython 'sqlite3.connect' before open<br/>_sqlite_file (:104) normalizes str/bytes/PathLike/file: URI<br/>(ignores '', ':memory:', mode=memory)<br/>target == _LIVE_ENGINE_STORE -&gt; append _LIVE_ENGINE_STORE_OPENS<br/>raise LiveEngineStoreRefused (refuses, never redirects)"]
+        F1["Store.open F1 admission (scripts/engine/store.py:453)<br/>refuses canonical live path in tests before sqlite3.connect;<br/>audit hook additionally catches Store.reader() &amp; ad-hoc connect()"]
+        INST --> HOOK
+        F1 -.->|"complements"| HOOK
+    end
+
+    subgraph PROTECT["Per-Test Autouse Protections (25 autouse fixtures + 1 session socket fixture)"]
+        ENGSTORE["_private_engine_store (:267) [broken eager import: oc_inbox_agent]<br/>OC_ENGINE_DIR=tmp_path/engine · delenv OC_STANDING_ROLES (raising=False)<br/>OC_ENGINE_SENDS='off' -&gt; Door._adapter uses _Off (refuses cc-/ses_/agy- sends &amp; host lifecycle)<br/>patches oc_inbox_agent._SEATS = opened (per-test dict)"]
+        STAND["_private_standing_agent_state (:258) [broken eager import: oc_inbox_agent]<br/>oc_allocator_agent.STATE_DIR = tmp_path/allocator-agent<br/>oc_inbox_agent.STATE_DIR = tmp_path/inbox-agent"]
+        SPAWN["Spawn &amp; detached-child protections<br/>_no_live_card_queue_child (:193) [broken eager import: oc_allocator_queue]<br/>  -&gt; inert oc_allocator_queue.card_done (stops program_cards.py:1396 detached Popen)<br/>_no_live_switchboard_verb (:400) -&gt; refuses oc_switchboard.VERB (stops run_verb subprocess)<br/>_no_live_meter_wake (:418) -&gt; private oc_usage_wake.WAKE_DIR + inert _SPAWN"]
+        WFY["_no_live_workflowy_daemon (:373) [broken eager imports: oc_common, oc_view]<br/>patches BOTH oc_view._mcp_url &amp; oc_common._mcp_url -&gt; fixture_only()<br/>(oc_common.py:68-73 binds _mcp_url directly from oc_view)<br/>requires WORKFLOWY_MCP_URL else raises RuntimeError before dialing daemon"]
+        DAEMON["Host, quota, resolver, History &amp; doorbell protections<br/>_no_live_claude_host (:232) + _no_claude_host_socket (:227, session):<br/>  OC_CLAUDE_HOST_SOCKET=nonexistent sock · delenv OC_CLAUDE_BACKEND (raising=False)<br/>_no_live_neon_quota (:24): NATIVE_STATE, HOST_DB, offline _native_command<br/>_no_live_account_selection (:354) &amp; _no_live_quota_usage (:366): oc_backend offline<br/>_no_live_conductor_resolution (:390): refuses observer_recovery.resolve_current_conductor<br/>_scratch_history_settings (:212): tmp_path_factory JSON, OC_SESSION_HISTORY_CONFIG, DEFAULTS<br/>_no_live_doorbell_registry (:250) -&gt; _clear_caller_session_env (:237, service_env delenv) + OC_DOORBELL_DIR<br/>_no_live_crunch_policy (:319): claude_crunch._read = {}"]
+        ENVONLY["Env-only private-state &amp; switch-off fixtures (10 fixtures)<br/>OC_NEON_LOGIN_PATH · OC_STREAM_NATIVE_ROOT · OC_MEMORY_STATE_DIR<br/>OC_ALLOCATOR_STATE · OC_SEAT_POSTURE='off' · OC_STATUS_PAGE='off' + delenv OC_DELIVERY_TABLE<br/>OC_FIRST_INPUT_DIR · OC_ARCHIVE_LEDGER · OC_EXPORT_SETTINGS · OC_BASE_WARM_DIR"]
+    end
+
+    subgraph CLEANUP["Per-Test Teardown &amp; Session-Finish Cleanup"]
+        SEATS_TD["_private_engine_store teardown (:283-285)<br/>plain loop: for seats in opened.values(): seats.store.close(); opened.clear()<br/>(prevents FD leaks past select() 1023; no per-store exception isolation)"]
+        OPEN_TD["_no_live_engine_store_open (:289)<br/>records before=len(_LIVE_ENGINE_STORE_OPENS) at setup;<br/>teardown calls _fail_on_live_engine_store_opens(before) -&gt; pytest.fail even if swallowed"]
+        MP_TD["pytest monkeypatch teardown<br/>restores all patched attrs, oc_history_settings.DEFAULTS,<br/>and env vars (incl. 4 retained delenv(..., raising=False) sites: :234,:246,:278,:332)"]
+        SFIN["pytest_sessionfinish (:296)<br/>any unconsumed _LIVE_ENGINE_STORE_OPENS (collection / session hook)<br/>prints to stderr and forces session.exitstatus = TESTS_FAILED"]
+    end
+
+    CFG --> INST
+    COL --> ENGSTORE & STAND & SPAWN & WFY & DAEMON & ENVONLY
+    ENGSTORE --> SEATS_TD
+    HOOK -.->|"records refusals"| OPEN_TD
+    HOOK -.->|"unconsumed refusals"| SFIN
+    SEATS_TD --> MP_TD
+    OPEN_TD --> SFIN
+```
+
+### Eager fixture import graph (at `d2/int-w3` `6faeb5fc4`)
+
+Every test collected under `scripts/` triggers all 25 autouse fixtures during setup. Across
+`pytest_configure` and 13 autouse fixtures, `scripts/conftest.py` eagerly imports 14 local
+modules. Ten resolve cleanly at `6faeb5fc4`; four fail unconditionally because transitive
+top-level imports still reference deleted `engine.meta` or `engine.seats.batch` modules,
+blocking ordinary test setup across the suite before any test body executes.
+
+```mermaid
+flowchart LR
+    subgraph OK_FIX["Fixtures &amp; Hooks Whose Eager Imports Resolve Cleanly (10 local modules)"]
+        F_CFG["pytest_configure -&gt; engine.store"]
+        F_NEON["_no_live_neon_quota -&gt; oc_usage_neon"]
+        F_HIST["_scratch_history_settings -&gt; oc_history_settings"]
+        F_DB["_no_live_doorbell_registry -&gt; service_env"]
+        F_CR["_no_live_crunch_policy -&gt; claude_crunch"]
+        F_BE["_no_live_account_selection / _no_live_quota_usage -&gt; oc_backend"]
+        F_OR["_no_live_conductor_resolution -&gt; claude_headless.observer_recovery"]
+        F_SB["_no_live_switchboard_verb -&gt; oc_switchboard"]
+        F_WK["_no_live_meter_wake -&gt; oc_usage_wake"]
+        F_AA["_private_standing_agent_state -&gt; oc_allocator_agent (OK half)"]
+    end
+
+    subgraph BRK_FIX["Four Autouse Fixtures Blocked by Eager Top-Level Imports at 6faeb5fc4"]
+        FX1["_no_live_card_queue_child (:193)<br/>patches oc_allocator_queue.card_done"]
+        FX2["_private_standing_agent_state (:258)<br/>patches oc_inbox_agent.STATE_DIR"]
+        FX3["_private_engine_store (:267)<br/>patches oc_inbox_agent._SEATS + teardown close"]
+        FX4["_no_live_workflowy_daemon (:373)<br/>patches oc_view._mcp_url &amp; oc_common._mcp_url"]
+    end
+
+    subgraph MODS["Eagerly Imported Modules &amp; Transitive Chains"]
+        M_AQ["oc_allocator_queue.py<br/>(:26 oc_common · :27 oc_posture)"]
+        M_POS["oc_posture.py<br/>(:40-41 engine.meta · :42 oc_common)"]
+        M_INB["oc_inbox_agent.py<br/>(:117,118,120 engine.seats.batch · :119 engine.meta.rules)"]
+        M_COM["oc_common.py<br/>(:68-73 from oc_view import ..., _mcp_url)"]
+        M_VIEW["oc_view.py<br/>(:244-245 oc_claude_view)"]
+        M_CV["oc_claude_view.py<br/>(:64 from engine.meta import rules)"]
+    end
+
+    subgraph DEL["Deleted Modules at 6faeb5fc4 (Honest Red Edges)"]
+        D_META["engine.meta / engine.meta.rules<br/>(Unit 9 via oc_claude_view;<br/>Unit 6 via oc_posture;<br/>Unit 8 / L4 via oc_inbox_agent)"]
+        D_BATCH["engine.seats.batch<br/>(Unit 8 / L4 via oc_inbox_agent)"]
+    end
+
+    FX1 -->|"import oc_allocator_queue"| M_AQ
+    M_AQ -->|":26"| M_COM
+    M_AQ -->|":27"| M_POS
+    M_POS -->|":42"| M_COM
+    M_POS -->|":40-41"| D_META
+
+    FX2 -->|"import oc_inbox_agent"| M_INB
+    FX3 -->|"import oc_inbox_agent"| M_INB
+    M_INB -->|":117,118,120"| D_BATCH
+    M_INB -->|":119"| D_META
+
+    FX4 -->|"import oc_common"| M_COM
+    FX4 -->|"import oc_view"| M_VIEW
+    M_COM -->|":68-73"| M_VIEW
+    M_VIEW -->|":244-245"| M_CV
+    M_CV -->|":64"| D_META
+```
+
+- **Audit-hook and teardown facts (`:96–176, :288–301`):** `_LIVE_ENGINE_STORE` is bound once
+  per process from `engine.store._canonical_live_path()` (OS account `pw_dir`, independent of
+  `HOME`/`XDG`). `sys.addaudithook(_refuse_live_engine_store)` cannot be removed once installed.
+  Every refused open is appended to `_LIVE_ENGINE_STORE_OPENS` before raising
+  `LiveEngineStoreRefused`; `_no_live_engine_store_open` consumes its per-test slice and calls
+  `pytest.fail` even if code under test catches the exception, and `pytest_sessionfinish` fails
+  the run if any refusal occurred outside a test.
+- **Four changed fixture interfaces (`:193–196, :258–263, :267–285, :373–386`):** none of the
+  four target modules (`oc_allocator_queue`, `oc_inbox_agent`, `oc_view`, `oc_common`) invokes
+  the guarded live operations at module import time. Because `oc_common.py:68–73` binds
+  `_mcp_url` directly from `oc_view`, `_no_live_workflowy_daemon` patches both modules. Because
+  `oc_inbox_agent.seats()` caches one `Seats` instance per store path in `_SEATS` for the life
+  of the process, `_private_engine_store` swaps `_SEATS` to a per-test `dict` and closes each
+  `seats.store` at teardown to avoid exhausting `select()`'s 1023-FD ceiling. All four
+  `monkeypatch.delenv(..., raising=False)` calls sit in retained env-clearing guards
+  (`:234` `OC_CLAUDE_BACKEND`, `:246` inherited caller session env, `:278` `OC_STANDING_ROLES`,
+  `:332` `OC_DELIVERY_TABLE`).
+- **Sibling isolation surfaces outside `scripts/conftest.py` (unmodified here):**
+  `transcription-pane/tests/conftest.py` carries its own `_private_engine_store` (also eagerly
+  importing `oc_inbox_agent`), `no_live_neon_quota_reads`, `no_live_crunch_policy`, and
+  `owned_claude_list_followers` (under `.nexusignore`'d `tests/`); `scripts/claude_rig/host_main.py`
+  mirrors live-path cutoffs for scratch scale-rig host runs.
