@@ -339,7 +339,10 @@ def test_timer_at(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
 
         # 4. Malformed --at values refuse loudly
         for bad in ("", "50m", "+0m", "-5m", "+m", "+5x", "tomorrow", "2026-12-15", "0", "-100"):
-            rc_bad = oc_ring.main(["--at", bad], store=store, env=_env_oc("ses_alloc"), now=now_ts)
+            with pytest.raises(StateRefused) as bad_exc:
+                oc_ring.parse_ring_time(bad, now=now_ts)
+            assert bad_exc.value.code == "invalid_argument"
+            rc_bad = oc_ring.main([f"--at={bad}"], store=store, env=_env_oc("ses_alloc"), now=now_ts)
             assert rc_bad in (oc_ring.EXIT_CLI_REFUSED, oc_ring.EXIT_ATTENTION)
             assert "REFUSED:" in capsys.readouterr().err
     finally:
@@ -581,7 +584,7 @@ def test_ring_cli_validation_and_zero_raw_sender_bypass(
         # Zero raw-sender bypass: passing caller= without attesting env MUST refuse.
         with pytest.raises(StateRefused) as no_env_exc:
             oc_ring.ring_on(store, m_id, caller="ses_w", env={})
-        assert no_env_exc.value.code == "no_caller_identity"
+        assert no_env_exc.value.code == "no_identity"
 
         with pytest.raises(StateRefused) as mismatch_exc:
             oc_ring.ring_at(store, "+5m", caller="cc_c", env=_env_oc("ses_w"), now=1000.0)

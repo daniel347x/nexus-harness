@@ -295,10 +295,10 @@ def test_beat_rejects_session_flag_and_uses_i3(
         assert rc_non == 4
         assert "not_inbox_holder" in capsys.readouterr().err
 
-        # Missing I-3 env -> exit 4 with no_caller_identity.
+        # Missing I-3 env -> exit 4 with no_identity.
         rc_noenv = oc_inbox_agent.main(["beat"], store=store, env={})
         assert rc_noenv == 4
-        assert "no_caller_identity" in capsys.readouterr().err
+        assert "no_identity" in capsys.readouterr().err
     finally:
         store.close()
 
@@ -530,19 +530,25 @@ def _start_fake_workflowy_server(
     captured_calls: list[dict[str, Any]],
 ) -> tuple[ThreadingHTTPServer, str]:
     class _Handler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
         def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
             return
 
         def do_DELETE(self) -> None:  # noqa: N802
             self.send_response(200)
+            self.send_header("Content-Length", "0")
             self.end_headers()
 
         def do_POST(self) -> None:  # noqa: N802
             auth = self.headers.get("Authorization")
             if auth != f"Bearer {expected_token}":
+                err_raw = b'{"error":"unauthorized"}'
                 self.send_response(401)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(err_raw)))
                 self.end_headers()
-                self.wfile.write(b'{"error":"unauthorized"}')
+                self.wfile.write(err_raw)
                 return
             length = int(self.headers.get("Content-Length", "0"))
             body = json.loads(self.rfile.read(length).decode("utf-8"))
@@ -568,6 +574,7 @@ def _start_fake_workflowy_server(
                 return
             if method == "notifications/initialized":
                 self.send_response(202)
+                self.send_header("Content-Length", "0")
                 self.end_headers()
                 return
             if method == "tools/call":
@@ -589,6 +596,7 @@ def _start_fake_workflowy_server(
                 self.wfile.write(raw)
                 return
             self.send_response(404)
+            self.send_header("Content-Length", "0")
             self.end_headers()
 
     server = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
