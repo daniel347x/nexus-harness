@@ -21,21 +21,21 @@ import oc_backend  # noqa: E402
 
 
 def test_family_by_exact_catalog_entry():
-    """Model maker family comes from exact <provider>/<model> catalog lookup with zero substring fallback."""
-    assert providers.model_entry("anthropic/claude-opus-5-5") == {"family": "claude"}
-    assert providers.model_entry("openai/gpt-6.1-sol") == {"family": "gpt"}
-    assert providers.model_entry("opencode-go/deepseek-v4.1-flash") == {"family": "deepseek"}
-    assert providers.model_entry("antigravity/gemini-4-neon") == {"family": "gemini"}
-    assert providers.model_entry("kimi-code-plan-global/k3.1-pro") == {"family": "kimi"}
-    assert providers.model_entry("zai-coding-plan/glm-5.3-flash") == {"family": "glm"}
-    assert providers.model_entry("xai/grok-4.7") == {"family": "grok"}
-    assert providers.model_entry("commandcode/deepseek/deepseek-v4.1-flash") == {"family": "deepseek"}
+    """Model maker family and declared window come from exact <provider>/<model> catalog lookup with zero substring fallback."""
+    assert providers.model_entry("anthropic/claude-opus-5-5") == {"family": "claude", "window": 1000000}
+    assert providers.model_entry("openai/gpt-6.1-sol") == {"family": "gpt", "window": 872000}
+    assert providers.model_entry("opencode-go/deepseek-v4.1-flash") == {"family": "deepseek", "window": 1000000}
+    assert providers.model_entry("antigravity/gemini-4-neon") == {"family": "gemini", "window": 1048576}
+    assert providers.model_entry("kimi-code-plan-global/k3.1-pro") == {"family": "kimi", "window": 1048576}
+    assert providers.model_entry("zai-coding-plan/glm-5.3-flash") == {"family": "glm", "window": 1000000}
+    assert providers.model_entry("xai/grok-4.7") == {"family": "grok", "window": 500000}
+    assert providers.model_entry("commandcode/deepseek/deepseek-v4.1-flash") == {"family": "deepseek", "window": 1000000}
 
     # Returned dict is a defensive copy, never a live reference into the cached table.
     entry = providers.model_entry("anthropic/claude-opus-5-5")
     assert entry is not None
     entry["family"] = "mutated"
-    assert providers.model_entry("anthropic/claude-opus-5-5") == {"family": "claude"}
+    assert providers.model_entry("anthropic/claude-opus-5-5") == {"family": "claude", "window": 1000000}
 
     # Bare ids, #variant-suffixed refs, unknown providers, and prefix/substring cousins do not match.
     for non_exact in (
