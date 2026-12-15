@@ -19,8 +19,6 @@ VALID_EXTENSION_INTERFACES: frozenset[str] = frozenset({
     "X13",
     "X14",
     "X15",
-    "X16",
-    "X17",
     "X18",
     "X19",
     "X20",
@@ -135,7 +133,7 @@ class BoundFillerContext:
 #   id=engine.state@CoreExtensions,
 #   slice_labels=opc-data-map,opc-program-core,opc-seat-lifecycle,
 #   kind=ast,
-#   comment=Immutable single-registry container built solely by engine.identity.load_extension_fillers() holding validated X1-X10 and X12-X21 bound hooks (X11 is core), per-(piece, iface) store_modules in {alloc, desk, purge, supervision, operations}, and BoundFillerContext instances (return_waiting and CH-S send_ring).,
+#   comment=Immutable single-registry container built solely by engine.identity.load_extension_fillers() holding validated X1-X10, X12-X15 and X18-X21 bound hooks (X11 is core), per-(piece, iface) store_modules in {alloc, desk, purge, supervision, operations}, and BoundFillerContext instances (return_waiting and CH-S send_ring).,
 # ]
 class CoreExtensions:
     """Immutable bound extension-filler registry constructed solely by load_extension_fillers()."""

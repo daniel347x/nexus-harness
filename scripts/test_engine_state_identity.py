@@ -281,13 +281,11 @@ def test_load_extension_fillers_builds_bound_registry_and_rejects_broken_declare
     mod.make_raising = make_raising
     monkeypatch.setitem(sys.modules, mod_name, mod)
 
-    # Valid TOML builds immutable CoreExtensions preserving non-2c interfaces (X3), X16-X21, 5 filler store_modules, and key prefixes.
-    assert {"X16", "X17", "X18", "X19", "X20", "X21"} <= VALID_EXTENSION_INTERFACES
+    # Valid TOML builds immutable CoreExtensions preserving non-2c interfaces (X3), X18-X21, 5 filler store_modules, and key prefixes.
+    assert {"X18", "X19", "X20", "X21"} <= VALID_EXTENSION_INTERFACES
     assert "X11" not in VALID_EXTENSION_INTERFACES
     assert VALID_FILLER_STORE_MODULES == frozenset({"alloc", "desk", "purge", "supervision", "operations"})
     mod.make_f8 = lambda ctx: {
-        "X16": lambda tx, **kw: None,
-        "X17": lambda tx, **kw: None,
         "X21": lambda tx, **kw: None,
     }
     mod.make_f6 = lambda ctx: {"X18": lambda tx, **kw: None}
@@ -326,7 +324,7 @@ def test_load_extension_fillers_builds_bound_registry_and_rejects_broken_declare
         f'[[extension_fillers]]\n'
         f'piece = "F8"\n'
         f'factory = "{mod_name}:make_f8"\n'
-        f'interfaces = ["X16", "X17", "X21"]\n'
+        f'interfaces = ["X21"]\n'
         f'store_modules = ["operations"]\n\n'
         f'[[message_key_families]]\n'
         f'piece = "F5"\n'
@@ -337,15 +335,13 @@ def test_load_extension_fillers_builds_bound_registry_and_rejects_broken_declare
     exts = load_extension_fillers()
     assert exts.pieces == frozenset({"F1", "F2", "F3", "F5", "F6", "F8"})
     assert exts.get_hook("F1", "X3") is not None
-    assert exts.get_hook("F8", "X16") is not None
-    assert exts.get_hook("F8", "X17") is not None
     assert exts.get_hook("F6", "X18") is not None
     assert exts.get_hook("F5", "X19") is not None
     assert exts.get_hook("F5", "X20") is not None
     assert exts.get_hook("F8", "X21") is not None
     assert exts.store_modules_for("F2", "X12") == frozenset({"purge"})
     assert exts.store_modules_for("F5", "X19") == frozenset({"supervision"})
-    assert exts.store_modules_for("F8", "X16") == frozenset({"operations"})
+    assert exts.store_modules_for("F8", "X21") == frozenset({"operations"})
     assert len(exts.hooks_for("X1")) == 1
     assert exts.store_modules_for("F3", "X7") == frozenset({"alloc"})
     assert exts.context_for("F5").key_prefixes == ("deadline:",)

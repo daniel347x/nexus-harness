@@ -1,18 +1,17 @@
-"""The allocator's SQLite authority: breaking step 4 (13 kept tables, zero DDL defaults, floors 4/4).
+"""The allocator's SQLite authority: breaking step 4 (11 kept tables, zero DDL defaults, floors 4/4).
 
 Steps 1–3 (W1-F2 + W6) remain intact at indices 0..2 so pre-C7 stores upgrade cleanly through breaking
 step 4 (index 3), which drops the 6 cut look tables, clears and recreates all 11 kept tables with zero
-DDL DEFAULT clauses and zero ``REFERENCES msg_messages(id)``, creates ``alloc_global_closures`` and
-F3's ``alloc_session_background``, and raises ``alloc``'s writer and reader floors to 4.
+DDL DEFAULT clauses and zero ``REFERENCES msg_messages(id)``, and raises ``alloc``'s writer and reader
+floors to 4.
 """
 from __future__ import annotations
 
 SCHEMA_NAME = "alloc"
-ALLOC_CORE_TABLES = ("alloc_program_policy", "alloc_global_closures")
+ALLOC_CORE_TABLES = ("alloc_program_policy",)
 
 ALLOC_TABLES = (
     "alloc_program_policy",
-    "alloc_global_closures",
     "alloc_queue",
     "alloc_holds",
     "alloc_hold_blockers",
@@ -23,7 +22,6 @@ ALLOC_TABLES = (
     "alloc_ladder_rungs",
     "alloc_directives",
     "alloc_directive_seats",
-    "alloc_session_background",
 )
 
 # Legacy steps 1–2 (W1-F2) kept intact at indices 0..1 so pre-C7 stores upgrade through step 4.
@@ -329,9 +327,8 @@ W6_STATEMENTS = (
     "CREATE INDEX IF NOT EXISTS alloc_idx_notices_look ON alloc_notices (look_id)",
 )
 
-# Breaking step 4 (U6-P6 + F3 alloc_session_background): drop the 6 look tables, clear and recreate
-# all 11 kept tables with zero DDL DEFAULTs and zero REFERENCES msg_messages(id), and create
-# alloc_global_closures + alloc_session_background atomically inside Store.schema(..., 4, 4).
+# Breaking step 4 (U6-P6): drop the 6 look tables and clear and recreate all 11 kept tables
+# with zero DDL DEFAULTs and zero REFERENCES msg_messages(id) atomically inside Store.schema(..., 4, 4).
 STEP_4_BREAKING = (
     # Drop the 6 cut look tables (children before parents).
     "DROP TABLE IF EXISTS alloc_actuations",
@@ -352,8 +349,6 @@ STEP_4_BREAKING = (
     "DROP TABLE IF EXISTS alloc_holds",
     "DROP TABLE IF EXISTS alloc_queue",
     "DROP TABLE IF EXISTS alloc_program_policy",
-    "DROP TABLE IF EXISTS alloc_global_closures",
-    "DROP TABLE IF EXISTS alloc_session_background",
     # 1 · alloc_program_policy (sole writer: commit_directive_and_notify; zero source/extra_seats/defaults)
     """CREATE TABLE alloc_program_policy (
         program TEXT PRIMARY KEY CHECK(length(program)=11 AND substr(program,1,4)='[ap:' AND substr(program,11,1)=']'),
@@ -424,7 +419,7 @@ STEP_4_BREAKING = (
         PRIMARY KEY (hold_id, blocker_program)
     )""",
     "CREATE INDEX alloc_idx_hold_blockers_prog ON alloc_hold_blockers (blocker_program)",
-    # 5 · alloc_spikes (drops first_spend_at and 'started'; adds paired started_at/started_by; zero defaults)
+    # 5 · alloc_spikes (drops first_spend_at and 'started'; zero defaults)
     """CREATE TABLE alloc_spikes (
         spike_id TEXT PRIMARY KEY,
         label TEXT NOT NULL,
@@ -432,15 +427,12 @@ STEP_4_BREAKING = (
         release_by REAL NOT NULL CHECK(release_by > starts_at),
         pace REAL NOT NULL CHECK(pace > 0.0 AND pace <= 1.0),
         state TEXT NOT NULL CHECK(state IN ('pending','late','expired')),
-        started_at REAL,
-        started_by TEXT,
         cancelled_at REAL,
         cancelled_by TEXT,
         note TEXT NOT NULL,
         version INTEGER NOT NULL CHECK(version >= 1),
         updated_at REAL NOT NULL,
-        updated_by TEXT NOT NULL,
-        CHECK((started_at IS NULL) = (started_by IS NULL))
+        updated_by TEXT NOT NULL
     )""",
     "CREATE INDEX alloc_idx_spikes_state_times ON alloc_spikes (state, starts_at, release_by)",
     # 6 · alloc_spike_programs
@@ -488,7 +480,6 @@ STEP_4_BREAKING = (
     """CREATE TABLE alloc_directives (
         directive_id TEXT PRIMARY KEY,
         directive_version INTEGER NOT NULL CHECK(directive_version >= 1),
-        payload_sha256 TEXT NOT NULL CHECK(length(payload_sha256) = 64),
         program TEXT NOT NULL CHECK(length(program)=11 AND substr(program,1,4)='[ap:' AND substr(program,11,1)=']'),
         verb TEXT NOT NULL CHECK(verb IN ('run','pause','halt','stop')),
         disposition TEXT NOT NULL CHECK(disposition IN ('effective','superseded')),
@@ -527,19 +518,6 @@ STEP_4_BREAKING = (
         slot_count INTEGER NOT NULL CHECK(slot_count >= 1),
         PRIMARY KEY (directive_id, role_or_ladder, rank_order)
     )""",
-    # 12 · alloc_global_closures (singleton global pool-closures row)
-    """CREATE TABLE alloc_global_closures (
-        id INTEGER PRIMARY KEY CHECK(id = 1),
-        closed_families TEXT CHECK(closed_families IS NULL OR (json_valid(closed_families) AND json_type(closed_families)='array')),
-        version INTEGER NOT NULL CHECK(version >= 1),
-        updated_by TEXT NOT NULL,
-        updated_at REAL NOT NULL
-    )""",
-    # 13 · alloc_session_background (F3 R7 session background classification, FK to core sessions)
-    """CREATE TABLE alloc_session_background (
-        session_id TEXT PRIMARY KEY REFERENCES sessions(id),
-        classification TEXT NOT NULL CHECK(classification IN ('background', 'foreground', 'not_recorded'))
-    )""",
 )
 
 SCHEMA = (
@@ -555,9 +533,6 @@ TABLE_COLUMNS = {
         "program", "state", "closed_families", "role_seats", "line_summary", "lines_cap",
         "updated_by", "updated_at", "version",
     ),
-    "alloc_global_closures": (
-        "id", "closed_families", "version", "updated_by", "updated_at",
-    ),
     "alloc_queue": (
         "queue_key", "program", "words", "note", "class", "care", "state", "unlined",
         "lines_min", "lines_max", "lines_fixed", "demand_lines", "share", "audit_level",
@@ -571,8 +546,8 @@ TABLE_COLUMNS = {
     ),
     "alloc_hold_blockers": ("hold_id", "blocker_program"),
     "alloc_spikes": (
-        "spike_id", "label", "starts_at", "release_by", "pace", "state", "started_at",
-        "started_by", "cancelled_at", "cancelled_by", "note", "version", "updated_at",
+        "spike_id", "label", "starts_at", "release_by", "pace", "state",
+        "cancelled_at", "cancelled_by", "note", "version", "updated_at",
         "updated_by",
     ),
     "alloc_spike_programs": ("spike_id", "program"),
@@ -586,7 +561,7 @@ TABLE_COLUMNS = {
         "route_pool", "banned",
     ),
     "alloc_directives": (
-        "directive_id", "directive_version", "payload_sha256", "program", "verb",
+        "directive_id", "directive_version", "program", "verb",
         "disposition", "supersedes_directive_id", "message_id", "has_lines", "lines",
         "lines_held_by_dan", "has_audit_level", "audit_level", "has_seats",
         "has_closed_families", "closed_families_json", "has_wait", "wait_until",
@@ -596,18 +571,15 @@ TABLE_COLUMNS = {
     "alloc_directive_seats": (
         "directive_id", "role_or_ladder", "rank_order", "agent", "account", "slot_count",
     ),
-    "alloc_session_background": ("session_id", "classification"),
 }
 JSON_COLUMNS = {
     "alloc_program_policy": ("closed_families", "role_seats"),
-    "alloc_global_closures": ("closed_families",),
     "alloc_queue": ("start_cmd_json",),
     "alloc_ladders": ("roles_json",),
     "alloc_directives": ("closed_families_json",),
 }
 KEY_COLUMNS = {
     "alloc_program_policy": ("program",),
-    "alloc_global_closures": ("id",),
     "alloc_queue": ("queue_key",),
     "alloc_holds": ("hold_id",),
     "alloc_hold_blockers": ("hold_id", "blocker_program"),
@@ -618,11 +590,9 @@ KEY_COLUMNS = {
     "alloc_ladder_rungs": ("ladder_id", "tier", "ordinal"),
     "alloc_directives": ("directive_id",),
     "alloc_directive_seats": ("directive_id", "role_or_ladder", "rank_order"),
-    "alloc_session_background": ("session_id",),
 }
 VERSIONED_TABLES = frozenset({
     "alloc_program_policy",
-    "alloc_global_closures",
     "alloc_queue",
     "alloc_holds",
     "alloc_spikes",
@@ -635,7 +605,7 @@ def _table_names(store):
 
 
 def present_core(store):
-    """True when both core step-4 tables exist (alloc_program_policy and alloc_global_closures)."""
+    """True when the core step-4 table exists (alloc_program_policy)."""
     return set(ALLOC_CORE_TABLES) <= _table_names(store)
 
 
@@ -643,7 +613,7 @@ present = present_core
 
 
 def present_extended(store):
-    """True when all 13 kept step-4 ``alloc_*`` tables exist."""
+    """True when all 11 kept step-4 ``alloc_*`` tables exist."""
     return set(ALLOC_TABLES) <= _table_names(store)
 
 
@@ -656,9 +626,9 @@ def missing_tables(store):
 #   id=engine-alloc@ensure,
 #   slice_labels=opc-allocator,opc-engine,
 #   kind=ast,
-#   comment=Writer-only initialization of the allocator's SQLite authority: turn on foreign keys and apply breaking step 4 via Store.schema(SCHEMA_NAME, SCHEMA, min_writer_version=4, min_reader_version=4), dropping the 6 look tables, clearing and recreating all 11 kept tables with zero DDL DEFAULTs, creating alloc_global_closures and alloc_session_background, and raising writer/reader floors to 4; readers never call it.,
+#   comment=Writer-only initialization of the allocator's SQLite authority: turn on foreign keys and apply breaking step 4 via Store.schema(SCHEMA_NAME, SCHEMA, min_writer_version=4, min_reader_version=4), dropping the 6 look tables, clearing and recreating all 11 kept tables with zero DDL DEFAULTs, and raising writer/reader floors to 4; readers never call it.,
 # ]
 def ensure(store):
-    """Bring an ``alloc`` store to breaking step 4 (13 kept tables, floors 4/4); idempotent and writer-only."""
+    """Bring an ``alloc`` store to breaking step 4 (11 kept tables, floors 4/4); idempotent and writer-only."""
     store.enable_foreign_keys()
     store.schema(SCHEMA_NAME, SCHEMA, min_writer_version=4, min_reader_version=4)

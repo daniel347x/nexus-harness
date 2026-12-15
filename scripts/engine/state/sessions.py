@@ -9,7 +9,7 @@ import sqlite3
 import time
 from typing import Any, Mapping, Sequence
 
-from .. import identity, store as engine_store
+from .. import identity
 from ..identity import IdentityRefused, _non_empty_session_vars
 from . import (
     CoreExtensions,
@@ -71,11 +71,6 @@ _CORE_SESSION_COLUMNS: frozenset[str] = frozenset({
     "excluded_families",
     "prompt_source",
 })
-
-
-def _operations_kept() -> bool:
-    entry = engine_store.SCHEMA_CODE_VERSIONS.get("operations")
-    return entry is not None and entry[1] == "kept"
 
 
 def _load_extensions_requiring_all(requirements: Sequence[tuple[str, str]]) -> CoreExtensions:
@@ -544,7 +539,7 @@ def x11_prove_protected_seating(
 #   id=engine.state.sessions@pre_effect_start,
 #   slice_labels=opc-data-map,opc-program-core,opc-seat-lifecycle,
 #   kind=ast,
-#   comment=OpenCode pre-effect transaction before native load or fork: verifies X1/X12 tx.modules, requires executable F1 X1 on manager_fork and F8 X16 when operations kept with non-empty required_roots, and runs bound X16 archive fence beside X12 pre_effect before X1 hooks.,
+#   comment=OpenCode pre-effect transaction before native load or fork: verifies X1/X12 tx.modules, requires executable F1 X1 on manager_fork, and runs bound X12 pre_effect before X1 hooks.,
 # ]
 def pre_effect_start(
     tx: Any,
@@ -556,7 +551,7 @@ def pre_effect_start(
     preflight: Mapping[str, Any] | None = None,
     now: float | None = None,
 ) -> dict[str, Any]:
-    """Commit pre-effect X16/X12 fences (and X1 pre_effect hooks) before OpenCode load/fork."""
+    """Commit pre-effect X12 fence (and X1 pre_effect hooks) before OpenCode load/fork."""
     if engine != "opencode":
         raise StateRefused("invalid_argument", f"pre_effect_start is OpenCode-only, got engine={engine!r}")
     if not isinstance(start_key, str) or not start_key.strip():
@@ -566,28 +561,13 @@ def pre_effect_start(
 
     args_map = dict(start_args) if isinstance(start_args, Mapping) else {}
     role = args_map.get("role")
-    prog_val = args_map.get("program")
-    sock_val = args_map.get("socket")
-    required_roots = frozenset(h for h in (prog_val, sock_val) if h is not None)
     reqs: list[tuple[str, str]] = []
     if role == "manager_fork":
         reqs.append(("F1", "X1"))
-    if required_roots and _operations_kept():
-        reqs.append(("F8", "X16"))
     exts = _load_extensions_requiring_all(reqs)
     check_tx_modules(tx, exts, ("X1", "X12"))
 
     ts = time.time() if now is None else float(now)
-    if required_roots:
-        for _piece, hook in exts.hooks_for("X16"):
-            hook(
-                tx,
-                act="sessions.pre_effect_start",
-                program=prog_val,
-                required_roots=required_roots,
-                preflight=preflight,
-                now=ts,
-            )
 
     for _piece, hook in exts.hooks_for("X12"):
         hook(
@@ -634,7 +614,7 @@ def pre_effect_start(
 #   id=engine.state.sessions@start,
 #   slice_labels=opc-data-map,opc-program-core,opc-seat-lifecycle,
 #   kind=ast,
-#   comment=Core sessions.start writer (41 core cols only; rejects 7 F1/F3 piece cols in core_row): validates row, attests caller_check or started_by_job, checks X1/X12/X6 tx.modules, requires F1 X1 on Claude/manager_fork and F8 X16 when operations kept with non-empty required_roots, runs core X11 plus bound X16/X12/X1 gates, and handles OpenCode post_create_refusal_mode closed row + X6 + X12.,
+#   comment=Core sessions.start writer (41 core cols only; rejects 7 F1/F3 piece cols in core_row): validates row, attests caller_check or started_by_job, checks X1/X12/X6 tx.modules, requires F1 X1 on Claude/manager_fork, runs core X11 plus bound X12/X1 gates, and handles OpenCode post_create_refusal_mode closed row + X6 + X12.,
 # ]
 def start(
     tx: Any,
@@ -810,13 +790,10 @@ def start(
             raise StateRefused("invalid_argument", "listed-job start requires parent to be None")
         started_by_job = f"job:{bare_unit}"
 
-    # Rule 7: F1 X1 for Claude/manager_fork; F8 X16 when operations kept and required_roots non-empty.
-    required_roots = frozenset(h for h in (program, socket_val) if h is not None)
+    # Rule 7: F1 X1 for Claude/manager_fork.
     start_reqs: list[tuple[str, str]] = []
     if engine == "claude" or role == "manager_fork":
         start_reqs.append(("F1", "X1"))
-    if required_roots and _operations_kept():
-        start_reqs.append(("F8", "X16"))
     exts = _load_extensions_requiring_all(start_reqs)
     check_tx_modules(tx, exts, ("X1", "X12", "X6"))
 
@@ -852,17 +829,6 @@ def start(
             )
             if not admit["proved"]:
                 raise StateRefused(admit["code"], admit["reason"])
-
-        if required_roots:
-            for _piece, hook in exts.hooks_for("X16"):
-                hook(
-                    tx,
-                    act="sessions.start",
-                    program=program,
-                    required_roots=required_roots,
-                    preflight=preflight,
-                    now=ts,
-                )
 
         if native_source is not None and engine in ("claude", "antigravity"):
             for _piece, hook in exts.hooks_for("X12"):
@@ -1203,7 +1169,7 @@ def _holder_cannot_act(
 #   id=engine.state.sessions@seat,
 #   slice_labels=opc-data-map,opc-program-core,opc-seat-lifecycle,
 #   kind=ast,
-#   comment=Core seating CAS: checks all 5 authority cases in tx (case 3 requires attested caller via check_caller so caller_actor is None strictly in case 4), program_mismatch, close_requested, core X11, X2/X12/X6 tx.modules, bound X16 archive fence (Rule 7 F8 when operations kept), and X12 session_fence; bounded O(log N) seat_number; inserts first_input; carries uncovered seat-addressed passed messages; emits gone: ring or OpenCode superseded return; optional handoff_close_outgoing -> X6; and bound X2 receiving caller=caller_actor.,
+#   comment=Core seating CAS: checks all 5 authority cases in tx (case 3 requires attested caller via check_caller so caller_actor is None strictly in case 4), program_mismatch, close_requested, core X11, X2/X12/X6 tx.modules, and X12 session_fence; bounded O(log N) seat_number; inserts first_input; carries uncovered seat-addressed passed messages; emits gone: ring or OpenCode superseded return; optional handoff_close_outgoing -> X6; and bound X2 receiving caller=caller_actor.,
 # ]
 def seat(
     tx: Any,
@@ -1221,7 +1187,6 @@ def seat(
     handoff_close_outgoing: bool = False,
     protected_proof: Mapping[str, Any] | None = None,
     catalog: Mapping[str, Any] | None = None,
-    preflight: Mapping[str, Any] | None = None,
     now: float | None = None,
 ) -> dict[str, Any]:
     """Seat `session` into `seat` in one atomic CAS transaction (Design §3.5)."""
@@ -1358,25 +1323,8 @@ def seat(
             )
 
     ts = time.time() if now is None else float(now)
-    required_roots = frozenset(
-        ({target_program} if (is_program_seat and target_program is not None) else set())
-        | ({new_row["socket"]} if new_row["socket"] is not None else set())
-    )
-    seat_reqs = [("F8", "X16")] if (required_roots and _operations_kept()) else []
-    exts = _load_extensions_requiring_all(seat_reqs)
+    exts = identity.load_extension_fillers()
     check_tx_modules(tx, exts, ("X2", "X12", "X6"))
-
-    # X16 archive fence beside X12 before writes.
-    if required_roots:
-        for _piece, hook in exts.hooks_for("X16"):
-            hook(
-                tx,
-                act="sessions.seat",
-                program=target_program,
-                required_roots=required_roots,
-                preflight=preflight,
-                now=ts,
-            )
 
     # X12 purge fence before writes.
     for _piece, hook in exts.hooks_for("X12"):
@@ -2446,7 +2394,7 @@ def record_drained(tx: Any, *, session: str, generation: int) -> bool:
 #   id=engine.state.sessions@declare_socket,
 #   slice_labels=opc-data-map,opc-program-core,opc-seat-lifecycle,
 #   kind=ast,
-#   comment=Declares sessions.socket once via CAS WHERE socket IS NULL after check_caller by self or role:primary: short-circuits already-set socket as False before invoking bound X16 archive fence (Rule 7 F8 when operations kept; required_roots={socket} | {program}) and committing UPDATE.,
+#   comment=Declares sessions.socket once via CAS WHERE socket IS NULL after check_caller by self or a role:primary holder; validates the AP-ID and invokes no extension hook.,
 # ]
 def declare_socket(
     tx: Any,
@@ -2455,36 +2403,17 @@ def declare_socket(
     socket: str,
     caller: str | None = None,
     env: Mapping[str, Any] | None = None,
-    preflight: Mapping[str, Any] | None = None,
-    now: float | None = None,
 ) -> bool:
     """Declare `sessions.socket` once via CAS `WHERE socket IS NULL` by self or `role:primary`."""
     caller_row = check_caller(tx, caller, env)
     valid_socket = _validate_ap_id(socket, field="socket")
-    row = tx.execute("SELECT socket, program FROM sessions WHERE id = ?", (session,)).fetchone()
-    if row is None:
+    if tx.execute("SELECT 1 FROM sessions WHERE id = ?", (session,)).fetchone() is None:
         raise StateRefused("no_session_row", f"session {session!r} has no row")
     if caller_row["id"] != session and not holds(tx, caller_row["id"], "role:primary"):
         raise StateRefused(
             "no_authority",
             f"caller {caller_row['id']} may not declare socket for {session!r}",
         )
-    if row["socket"] is not None:
-        return False
-
-    required_roots = frozenset({valid_socket} | ({row["program"]} if row["program"] is not None else set()))
-    exts = _load_extensions_requiring_all([("F8", "X16")] if _operations_kept() else [])
-    ts = time.time() if now is None else float(now)
-    for _piece, hook in exts.hooks_for("X16"):
-        hook(
-            tx,
-            act="sessions.declare_socket",
-            program=row["program"],
-            required_roots=required_roots,
-            preflight=preflight,
-            now=ts,
-        )
-
     cur = tx.execute(
         "UPDATE sessions SET socket = ? WHERE id = ? AND socket IS NULL",
         (valid_socket, session),
