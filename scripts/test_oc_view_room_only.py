@@ -194,6 +194,7 @@ def test_no_host_store_read() -> None:
         "oc_view_answer.py",
         "oc_view_find.py",
         "oc_view_research.py",
+        "oc_view_run.py",
     ]
     forbidden = ("host.sqlite3", "opencode.db", "session_card", "seat_turn", "oc_meta", "oc_binding", "oc_seal_ledger")
     for name in c3_files:
