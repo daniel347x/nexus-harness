@@ -17,10 +17,12 @@ import os
 import posixpath
 import re
 import shlex
+import stat
 import statistics
 import sys
 import time
 import tomllib
+import warnings
 from datetime import datetime, timedelta, timezone
 from functools import partial
 from pathlib import Path, PurePosixPath
@@ -801,22 +803,25 @@ class Inventory:
         return out
 
     def messages_for(self, sid: str) -> list[dict[str, Any]]:
-        """Read delivered Room messages for one session via Room.messages(passed_to=sid)."""
+        """Read passed and in-flight Room messages for one session via Room.messages(passed_to=sid, state=...)."""
         if not hasattr(self.room, "messages"):
             return []
         out: list[dict[str, Any]] = []
-        cursor: str | None = None
-        while True:
-            items, has_more, next_cursor = _unwrap_room_page(
-                self.room.messages(passed_to=sid, limit=200, cursor=cursor),
-                f"Room.messages(passed_to={sid})",
-            )
-            out.extend(items)
-            if not has_more:
-                break
-            if not next_cursor:
-                raise RuntimeError(f"Room.messages(passed_to={sid}): has_more=True without next_cursor")
-            cursor = next_cursor
+        for state in ("passed", "passing"):
+            cursor: str | None = None
+            while True:
+                items, has_more, next_cursor = _unwrap_room_page(
+                    self.room.messages(passed_to=sid, state=state, limit=200, cursor=cursor),
+                    f"Room.messages(passed_to={sid}, state={state})",
+                )
+                out.extend(items)
+                if not has_more:
+                    break
+                if not next_cursor:
+                    raise RuntimeError(
+                        f"Room.messages(passed_to={sid}, state={state}): has_more=True without next_cursor"
+                    )
+                cursor = next_cursor
         return out
 
     # @beacon[
@@ -1827,12 +1832,14 @@ def session_role(s: dict, ctx: dict | None = None) -> tuple[str | None, str]:
     del ctx
     raw_role = s.get("role") or s.get("seat_role")
     role = normalize_role(raw_role)
-    if role:
+    if role and role not in ("WORKER", "SEAT"):
         return role, "room"
     if s.get("row"):
         mapped = _row_code_to_role(s["row"])
         if mapped:
             return mapped, "room row"
+    if role:
+        return role, "room"
     return None, ""
 
 
@@ -3185,11 +3192,41 @@ def phase_run(inv: Inventory, targets: list[dict], use_cache: bool = False, sinc
             "unsupported": unsupported, "problems": problems}
 
 
+def _cap_line(omitted: int, *, flag: str = "--all", noun: str = "") -> str | None:
+    if isinstance(omitted, bool):
+        raise ValueError(f"omitted must be an int, not bool (got {omitted!r})")
+    if omitted <= 0:
+        return None
+    noun_text = (noun or "").strip()
+    flag_text = (flag or "").strip()
+    head = f"+{omitted} more {noun_text}" if noun_text else f"+{omitted} more"
+    return f"{head} · {flag_text}" if flag_text else head
+
+
+def _cap_list(
+    items: Iterable[Any],
+    limit: int | None,
+    *,
+    flag: str = "--all",
+    noun: str = "",
+    tail: bool = False,
+) -> tuple[list[Any], str | None]:
+    rows = list(items)
+    if limit is None:
+        return rows, None
+    if isinstance(limit, bool) or limit < 0:
+        raise ValueError(f"limit must be >= 0 or None (got {limit!r})")
+    if len(rows) <= limit:
+        return rows, None
+    shown = [] if limit == 0 else (rows[-limit:] if tail else rows[:limit])
+    return shown, _cap_line(len(rows) - len(shown), flag=flag, noun=noun)
+
+
 # @beacon[
 #   id=oc-telemetry@phase_report,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Format --phases text report: phase table, session/role rows, and optional --full step pins bounded via oc_common.cap_list/cap_line (newest 25 steps for one session; newest 10 steps across newest 10 sessions for a program; newest 10 unavailable; --all uncaps).,
+#   comment=Format --phases text report: phase table, session/role rows, and optional --full step pins bounded via local cap helpers (newest 25 steps for one session; newest 10 steps across newest 10 sessions for a program; newest 10 unavailable; --all uncaps).,
 # ]
 def phase_report(res: dict, full: bool = False, *, show_all: bool = False) -> list[str]:
     """Blocking phases and separate concurrent background test clocks; session/role rows and optional step pins."""
@@ -3265,7 +3302,6 @@ def phase_report(res: dict, full: bool = False, *, show_all: bool = False) -> li
     omitted_step_sessions = 0
     step_cap: int | None = None
     if full:
-        from oc_common import cap_line, cap_list
         multi = len(res["sessions"]) > 1
         if not show_all and multi and len(res["sessions"]) > DEFAULT_PROGRAM_FULL_SESSIONS:
             expanded_sids = {s["sid"] for s in res["sessions"][-DEFAULT_PROGRAM_FULL_SESSIONS:]}
@@ -3274,7 +3310,7 @@ def phase_report(res: dict, full: bool = False, *, show_all: bool = False) -> li
     for s in res["sessions"]:
         lines.append(f"{s['sid']} · {s['role']} · {minutes(s['wall_ms'], 1)} / {minutes(s['active_ms'], 1)} · {values(s)} · {counts(s)}")
         if full and (expanded_sids is None or s["sid"] in expanded_sids):
-            shown_steps, more_steps = cap_list(
+            shown_steps, more_steps = _cap_list(
                 s["step_details"], step_cap, flag="--all", noun="earlier steps", tail=True
             )
             if more_steps:
@@ -3285,7 +3321,7 @@ def phase_report(res: dict, full: bool = False, *, show_all: bool = False) -> li
                              f"{minutes(step['wall_ms'], 2)} min · {values(step)}"
                              + (" · ⚑ " + ", ".join(step["flags"]) if step["flags"] else ""))
     if full and omitted_step_sessions:
-        more_sess = cap_line(omitted_step_sessions, flag="--all", noun="earlier sessions without step pins")
+        more_sess = _cap_line(omitted_step_sessions, flag="--all", noun="earlier sessions without step pins")
         if more_sess:
             lines.append(more_sess)
     lines.append("By role (summed session time):")
@@ -3297,7 +3333,7 @@ def phase_report(res: dict, full: bool = False, *, show_all: bool = False) -> li
     if res["unsupported"]:
         lines.append(f"Unavailable: {len(res['unsupported'])} session(s) report phases unavailable (--full lists them).")
         if full:
-            shown_unavail, more_unavail = cap_list(
+            shown_unavail, more_unavail = _cap_list(
                 res["unsupported"], None if show_all else DEFAULT_FULL_UNAVAILABLE,
                 flag="--all", noun="unavailable",
             )
@@ -3385,7 +3421,7 @@ def pane_stream_phases(s: dict, steps: list[dict]) -> dict[int, dict | None]:
         return claude_pane_phases(s, steps)
     own = own_steps(s, steps)
     out: dict[int, dict | None] = {}
-    for n, (a, b) in enumerate(segment_bounds(own)):
+    for n, (a, b) in enumerate(segment_bounds(own, s.get("messages"))):
         since = (own[a]["t"] or None) if n else None
         until = (own[b]["t"] or None) if b < len(own) else None
         _measured, tot = phase_measure(own, since, until)
@@ -3436,7 +3472,7 @@ def pane_stream_phases(s: dict, steps: list[dict]) -> dict[int, dict | None]:
 # ]
 def claude_pane_phases(s: dict, steps: list[dict]) -> dict[int, dict | None]:
     """Every Claude run segment is explicitly unavailable; native host-stream phases are retired, never guessed."""
-    bounds = segment_bounds(own_steps(s, steps))
+    bounds = segment_bounds(own_steps(s, steps), s.get("messages"))
     if not bounds:
         return {}
     missing = {"available": False, "backend": "claude", "line": "phases unavailable", "full": "phases unavailable",
@@ -3450,11 +3486,13 @@ def claude_pane_phases(s: dict, steps: list[dict]) -> dict[int, dict | None]:
 def listed_role(s: dict) -> str | None:
     """The role strictly from Room session fields (sessions.role / sessions.row; never titles)."""
     role = normalize_role(s.get("role") or s.get("seat_role"))
-    if role:
+    if role and role not in ("WORKER", "SEAT"):
         return role
     if s.get("row"):
-        return _row_code_to_role(s["row"])
-    return None
+        mapped = _row_code_to_role(s["row"])
+        if mapped:
+            return mapped
+    return role
 
 
 def program_targets(inv: Inventory, prog: str) -> tuple[list[dict], list[dict]]:
@@ -3591,8 +3629,7 @@ def main(argv: list[str] | None = None) -> int:
             print(f"{short_sid(p['sid'])} · unreadable: {p['error']}")
         return 1
     if args.full:
-        from oc_common import cap_list
-        shown_recs, more_recs = cap_list(
+        shown_recs, more_recs = _cap_list(
             recs, None if args.all else DEFAULT_FULL_SEGMENTS,
             flag="--all", noun="earlier segments", tail=True,
         )

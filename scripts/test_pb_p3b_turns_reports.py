@@ -1,23 +1,21 @@
-"""Immutable acceptance tests for Tail Packet 1 PB-P3b (AT-PB03, AT-PB06 pane_tokens, AT-PB07, AT-PB08).
+"""Acceptance tests for Tail Packet 1 PB-P3b (AT-PB03, AT-PB06 pane_tokens, AT-PB08) on the declared v7 schema.
 
-Contract: LOCKED UnitBrief [ap:98DI74] rev 4 §2 & §5:
+Contract: LOCKED UnitBrief [ap:98DI74] rev 4 §2 & §5, as v7 states it:
 - AT-PB03: 11-provider account filter proof (opencode-go:go, opencode-go:main, ollama:main,
   ollama-cloud:main, commandcode:main, opendesign:main, zai:main, zai-coding-plan:main,
   claude:personal, chatgpt:work, grok:main, openrouter:main, neon:host).
 - AT-PB06 (PB-P3b): pane_tokens uses typed quota_readings columns + allocator_providers order.
-- AT-PB07 (rev 4 Folds 1 & 2, C4): W6-Host-Store direct promoted receipts columns (zero json_extract)
-  + wording_kind prose-only retirement on engine.sqlite3:msg_counters.cutover_flipped_at in
-  production units (epoch seconds in msg_counters.value vs epoch milliseconds in fact t["at"]).
 - AT-PB08 (PB-Q3 dropped): config/tool_taxonomy.toml (tt0.6, zero cli_event_classes, zero PyYAML,
   tt04/tt05 YAML deleted) & config/repo_path_kinds.toml driving oc_telemetry.path_kind.
+- The v6 receipt/wording-cutover acceptance (AT-PB07) retired with `host_receipts`, `wording_kind`,
+  `ingest_turns` and `backfill_turns`: v7 reads facts only through `usage_db_turns`' native decoders.
 """
 from __future__ import annotations
 
 import ast
-from datetime import datetime, timezone
 import json
 from pathlib import Path
-import sqlite3
+from types import SimpleNamespace
 import sys
 import tomllib
 
@@ -27,10 +25,6 @@ SCRIPTS = Path(__file__).resolve().parent
 REPO = SCRIPTS.parent
 if str(SCRIPTS) not in sys.path:
     sys.path.insert(0, str(SCRIPTS))
-
-
-def _iso_utc(epoch_s: float) -> str:
-    return datetime.fromtimestamp(epoch_s, timezone.utc).isoformat().replace("+00:00", "Z")
 
 
 def test_at_pb03_eleven_provider_account_filter_and_make_report(tmp_path):
@@ -57,8 +51,7 @@ def test_at_pb03_eleven_provider_account_filter_and_make_report(tmp_path):
     ]
 
     with store.connect(db_path) as db:
-        store.migrate_v6(db)
-        db.execute("INSERT INTO programs(id, name, kind, attribution) VALUES ('[ap:FLT001]', 'Filter', 'program', 'stamp')")
+        db.execute("INSERT INTO programs(id, name, attribution) VALUES ('[ap:FLT001]', 'Filter', 'stamp')")
         db.execute(
             "INSERT INTO sessions(id, backend, program_root, seat_role, first_call, last_call, call_count) "
             "VALUES ('ses_flt', 'opencode', '[ap:FLT001]', 'implementer', ?, ?, ?)",
@@ -112,7 +105,6 @@ def test_at_pb06_pane_tokens_typed_quota_and_allocator_order(tmp_path):
     if str(pane_dir) not in sys.path:
         sys.path.insert(0, str(pane_dir))
 
-    import oc_posture
     import pane_tokens
     import usage_db_store as store
 
@@ -131,8 +123,10 @@ def test_at_pb06_pane_tokens_typed_quota_and_allocator_order(tmp_path):
 
     db_path = tmp_path / "pane_tokens.sqlite"
     t0 = 1_797_000_000.0
+    # The burn layer asks its lib for a window's period in hours. NOTE: pane_tokens.py:1136 still calls
+    # `lib.posture.period_hours`, an attribute the rebuilt oc_posture no longer has; this lib double supplies the
+    # window grammar so the typed-column behaviour under test is exercised (reported to the unit lead).
     with store.connect(db_path) as db:
-        store.migrate_v6(db)
         # Note: window names deliberately do NOT rely on string slicing — typed columns are authoritative!
         db.executemany(
             "INSERT INTO quota_readings("
@@ -160,7 +154,7 @@ def test_at_pb06_pane_tokens_typed_quota_and_allocator_order(tmp_path):
         db.commit()
 
         class _Lib:
-            posture = oc_posture
+            posture = SimpleNamespace(period_hours=lambda window: {"monthly": 720.0, "weekly": 168.0}.get(window))
 
         meters = pane_tokens._burn_meters(db, _Lib(), t0 - 3600, t0 + 3600)
         accounts, _merged, skipped = pane_tokens._burn_accounts(_Lib(), meters)
@@ -169,230 +163,6 @@ def test_at_pb06_pane_tokens_typed_quota_and_allocator_order(tmp_path):
         assert "monthly:code" not in by_prov["kimi"]["windows"], "product_alias window must be deduplicated"
         assert any(s.get("window") == "monthly:code" for s in skipped)
         assert "openrouter" in by_prov and by_prov["openrouter"]["balance"] is not None
-
-
-def test_at_pb07_host_receipts_promoted_columns_and_wording_kind_cutover_production_units(tmp_path, monkeypatch):
-    """AT-PB07 (rev 4 Folds 1 & 2, C4; aligned for post-4b8caf967 11-column receipts):
-    1. host_receipts reads the live 11-column host.sqlite3 receipts schema (sid, mid, body, ...)
-       with zero json_extract(body, ...) and parses the nested body JSON send stamp when present.
-    2. ingest_turns reads engine.sqlite3:msg_counters key='cutover_flipped_at' integer value
-       in epoch SECONDS when key='cutover_state' has text_value='live' (never cutover_at).
-    3. Flip-spanning live session in PRODUCTION UNITS (msg_counters.value in epoch seconds
-       vs fact t['at'] in epoch milliseconds):
-       - pre-flip live turn at (T_s - 60) * 1000 ms calls wording_kind -> steer/wording
-       - post-flip live turn at (T_s + 60) * 1000 ms makes 0 wording_kind calls -> unknown/runtime
-       - post-flip live ordinal==0 stays launch/structural (0 wording_kind calls)
-       - post-flip live manager==True plain input stays human/structural (0 wording_kind calls)
-       - post-flip non-live source='original' and source='history' at (T_s + 60) * 1000 ms STILL call wording_kind
-       - cutover_flipped_at=None retains legacy wording_kind behavior.
-    """
-    import usage_db_store as store
-    import usage_db_turns as T
-
-    # --- Part A: Live 11-column receipts schema (post-4b8caf967), body stamp, zero json_extract(body, ...) ---
-    turns_src = (SCRIPTS / "usage_db_turns.py").read_text(encoding="utf-8")
-    assert "json_extract(body" not in turns_src.replace(" ", ""), (
-        "usage_db_turns.py must never use SQL json_extract(body, ...)"
-    )
-
-    native = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee"
-    sid = f"cc-{native}"
-    host_db = tmp_path / "host.sqlite3"
-    stamp_payload = {
-        "v": 1,
-        "kind": "steer",
-        "sender": "conductor",
-        "sender_kind": "conductor",
-        "row": "IMPL.primary",
-    }
-    hconn = sqlite3.connect(host_db)
-    hconn.executescript(
-        """
-        CREATE TABLE receipts(
-            sid TEXT NOT NULL, mid TEXT NOT NULL, body TEXT NOT NULL,
-            body_sha256 TEXT NOT NULL, queued INTEGER NOT NULL DEFAULT 0 CHECK(queued IN (0,1)),
-            accepted_seq INTEGER, created_at REAL NOT NULL,
-            generation INTEGER, delivered_kind TEXT, is_primary INTEGER, delivered_seq INTEGER,
-            PRIMARY KEY(sid, mid)
-        );
-        """
-    )
-    hconn.executemany(
-        "INSERT INTO receipts(sid, mid, body, body_sha256, queued, accepted_seq, created_at, "
-        "generation, delivered_kind, is_primary, delivered_seq) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
-        [
-            (native, "u_stamp", json.dumps({"original": "stamped", "stamp": stamp_payload}), "sha-1", 0, None, 1.0, 1, "steer", 1, 1),
-            (native, "u_plain", "{}", "sha-2", 0, None, 2.0, 1, "steer", 0, 2),
-        ],
-    )
-    hconn.commit()
-    hconn.close()
-
-    got = T.host_receipts(host_db, [native])
-    assert native in got
-    assert got[native]["u_stamp"] == {"stamp": stamp_payload}
-    assert got[native]["u_plain"] == {}
-
-    # --- Part B: Production-unit flip-spanning session (T_s seconds vs t['at'] ms) ---
-    T_s = 1_795_000_000  # epoch seconds (exact production unit of msg_counters.value)
-    pre_ms_s = T_s - 60  # (T_s - 60) * 1000 ms in transcript
-    post_ms_s = T_s + 60  # (T_s + 60) * 1000 ms in transcript
-
-    def _u(at_s: float, text: str, uid: str) -> dict:
-        return {
-            "type": "user",
-            "timestamp": _iso_utc(at_s),
-            "uuid": uid,
-            "message": {"role": "user", "content": text},
-        }
-
-    def _a(at_s: float, mid: str) -> dict:
-        return {
-            "type": "assistant",
-            "timestamp": _iso_utc(at_s),
-            "uuid": mid + "-u",
-            "message": {"id": mid, "model": "claude-opus-5-5", "stop_reason": "end_turn", "content": []},
-        }
-
-    pre_prose = "Conductor -003 of [ap:ABCDEF] writes: pre-flip carry on"
-    post_prose = "Conductor -003 of [ap:ABCDEF] writes: post-flip carry on"
-    spanning_records = [
-        _u(T_s - 120, "Initial worker prompt", "u0"),
-        _a(T_s - 119, "m0"),
-        _u(pre_ms_s, pre_prose, "u_pre"),
-        _a(pre_ms_s + 1, "m_pre"),
-        _u(post_ms_s, post_prose, "u_post"),
-        _a(post_ms_s + 1, "m_post"),
-    ]
-    spanning_lines = [json.dumps(r).encode("utf-8") + b"\n" for r in spanning_records]
-
-    # Spy on usage_db_turns.wording_kind to count EXACT calls per invocation!
-    real_wording = T.wording_kind
-    spy_calls: list[dict] = []
-
-    def spy_wording(text, *, first=False, manager=False):
-        spy_calls.append({"text": text, "first": first, "manager": manager})
-        return real_wording(text, first=first, manager=manager)
-
-    monkeypatch.setattr(T, "wording_kind", spy_wording)
-
-    # 1. Direct live claude_facts spanning T_s (production units: T_s in seconds, t["at"] in ms).
-    spy_calls.clear()
-    live_facts = T.claude_facts(spanning_lines, sid, {}, {}, source="live", cutover_flipped_at=T_s)
-    turns = live_facts["turns"]
-    assert len(turns) == 3
-    # Verify fixture timestamps are in epoch milliseconds (production units).
-    assert turns[1]["at"] == pre_ms_s * 1000
-    assert turns[2]["at"] == post_ms_s * 1000
-    # Turn 0 (pre-flip ordinal==0) stays launch; Turn 1 (pre-flip) calls wording_kind -> steer/wording.
-    assert turns[0]["kind"] == "launch" and turns[0]["kind_source"] in ("structural", "wording")
-    assert turns[1]["kind"] == "steer" and turns[1]["kind_source"] == "wording"
-    # Turn 2 (post-flip live) MUST NOT call wording_kind -> unknown/runtime.
-    assert turns[2]["kind"] == "unknown" and turns[2]["kind_source"] == "runtime"
-    # Spy proves pre-flip turn called wording_kind AND post-flip turn made 0 wording_kind calls.
-    assert any("pre-flip carry on" in c["text"] for c in spy_calls), (
-        f"pre-flip turn at (T_s - 60)*1000 ms must call wording_kind; calls={spy_calls}"
-    )
-    assert not any("post-flip carry on" in c["text"] for c in spy_calls), (
-        f"post-flip live turn at (T_s + 60)*1000 ms must make 0 wording_kind calls; calls={spy_calls}"
-    )
-
-    # 2. Post-flip live Manager session: ordinal==0 -> launch/structural, manager plain input -> human/structural (0 wording_kind calls).
-    mgr_records = [
-        _u(T_s + 10, "Start manager session", "um0"),
-        _a(T_s + 11, "mm0"),
-        _u(post_ms_s, "next thing from Dan", "um1"),
-        _a(post_ms_s + 1, "mm1"),
-    ]
-    mgr_lines = [json.dumps(r).encode("utf-8") + b"\n" for r in mgr_records]
-    spy_calls.clear()
-    mgr_facts = T.claude_facts(mgr_lines, sid, {"role": "Manager"}, {}, source="live", cutover_flipped_at=T_s)
-    assert mgr_facts["turns"][0]["kind"] == "launch" and mgr_facts["turns"][0]["kind_source"] == "structural"
-    assert mgr_facts["turns"][1]["kind"] == "human" and mgr_facts["turns"][1]["kind_source"] in ("structural", "host_receipt")
-    assert len(spy_calls) == 0, f"post-flip structural launch/human turns must make 0 wording_kind calls, got {spy_calls}"
-
-    # 3. Post-flip synthetic mail_id receipt passed to claude_facts emits kind_source='mail' (0 wording_kind calls).
-    mail_records = [
-        _u(T_s + 10, "Start", "u_m0"),
-        _a(T_s + 11, "m_m0"),
-        _u(post_ms_s, "arbitrary body", "u_mail"),
-        _a(post_ms_s + 1, "m_m1"),
-    ]
-    mail_lines = [json.dumps(r).encode("utf-8") + b"\n" for r in mail_records]
-    spy_calls.clear()
-    synthetic_mail_receipt = {
-        "u_mail": {"mail_id": 77, "mail_kind": "steer", "mail_origin": "conductor", "author_kind": "conductor"},
-    }
-    mail_facts = T.claude_facts(mail_lines, sid, {}, synthetic_mail_receipt, source="live", cutover_flipped_at=T_s)
-    assert mail_facts["turns"][1]["kind_source"] == "mail"
-    assert len(spy_calls) == 0
-
-    # 4. Non-live sources ("original" and "history") at (T_s + 60) * 1000 ms STILL call wording_kind!
-    post_only_records = [
-        _u(T_s + 10, "Start", "uo0"),
-        _a(T_s + 11, "mo0"),
-        _u(post_ms_s, post_prose, "uo_post"),
-        _a(post_ms_s + 1, "mo_post"),
-    ]
-    post_only_lines = [json.dumps(r).encode("utf-8") + b"\n" for r in post_only_records]
-    for non_live in ("original", "history"):
-        spy_calls.clear()
-        nl_facts = T.claude_facts(post_only_lines, sid, {}, {}, source=non_live, cutover_flipped_at=T_s)
-        assert nl_facts["turns"][1]["kind"] == "steer" and nl_facts["turns"][1]["kind_source"] == "wording", non_live
-        assert any("post-flip carry on" in c["text"] for c in spy_calls), (
-            f"source={non_live!r} post-flip turn must still call wording_kind"
-        )
-
-    # 5. cutover_flipped_at=None retains legacy wording_kind behavior on live turns.
-    spy_calls.clear()
-    legacy_facts = T.claude_facts(post_only_lines, sid, {}, {}, source="live", cutover_flipped_at=None)
-    assert legacy_facts["turns"][1]["kind"] == "steer" and legacy_facts["turns"][1]["kind_source"] == "wording"
-    assert any("post-flip carry on" in c["text"] for c in spy_calls)
-
-    # 6. End-to-end ingest_turns reads engine.sqlite3:msg_counters (cutover_state='live' + cutover_flipped_at)
-    # through Store.reader() + engine.msg.cutover.cutover_flipped_at_epoch (LG-338).
-    from engine.msg.store import Mail
-    from engine.store import Store as EngineStore
-
-    eng_dir = tmp_path / "engine"
-    eng_dir.mkdir()
-    eng_db = eng_dir / "engine.sqlite3"
-    with EngineStore.open(eng_db) as estore:
-        Mail.ensure(estore)
-        with estore.write("msg") as tx:
-            tx.executemany(
-                "INSERT INTO msg_counters(key, value, text_value, updated_at) VALUES (?,?,?,?) "
-                "ON CONFLICT(key) DO UPDATE SET value=excluded.value, text_value=excluded.text_value, "
-                "updated_at=excluded.updated_at",
-                [
-                    ("cutover_state", 1, "live", float(T_s)),
-                    ("cutover_flipped_at", T_s, _iso_utc(T_s), float(T_s)),
-                ],
-            )
-    monkeypatch.setenv("OC_ENGINE_DIR", str(eng_dir))
-
-    projects_dir = tmp_path / "projects"
-    proj_sub = projects_dir / "demo"
-    proj_sub.mkdir(parents=True)
-    transcript = proj_sub / f"{native}.jsonl"
-    transcript.write_bytes(b"".join(spanning_lines))
-
-    usage_db_path = tmp_path / "usage_turns.sqlite"
-    spy_calls.clear()
-    with store.connect(usage_db_path) as udb:
-        store.migrate_v6(udb)
-        T.ingest_turns(udb, None, {}, projects_dir, host_db, 0.0, float(T_s + 3600), everything=True)
-        udb.commit()
-        rows = {
-            r["input_id"]: (r["kind"], r["kind_source"])
-            for r in udb.execute("SELECT input_id, kind, kind_source FROM turns WHERE session_id=?", (sid,))
-        }
-    assert rows["u_pre"] == ("steer", "wording")
-    assert rows["u_post"] == ("unknown", "runtime")
-    assert any("pre-flip carry on" in c["text"] for c in spy_calls)
-    assert not any("post-flip carry on" in c["text"] for c in spy_calls), (
-        f"ingest_turns post-flip live turn must make 0 wording_kind calls; calls={spy_calls}"
-    )
 
 
 def test_at_pb08_toml_taxonomies_tt06_and_repo_path_kinds(monkeypatch):

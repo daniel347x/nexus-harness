@@ -39,12 +39,25 @@ def _moment(value: Any) -> float | None:
     return None
 
 
+def _neon_transcript_map() -> dict[str, tuple[str, str | None]]:
+    """Expand model_catalog.antigravity_models() into exact transcript_model -> (base_model, effort)."""
+    mapping: dict[str, tuple[str, str | None]] = {}
+    for model_id, spec in model_catalog.antigravity_models().items():
+        if spec.get("include_bare_transcript_model"):
+            mapping[model_id] = (model_id, None)
+        fmt = spec["transcript_model_format"]
+        for effort in spec.get("efforts") or ():
+            mapping[fmt.format(model=model_id, effort=effort)] = (model_id, effort)
+    return mapping
+
+
 def _extract_neon_call(
     row: dict[str, Any],
     native: str,
     *,
     include_checkpoints: bool = True,
     allowed_models: frozenset[str] | None = None,
+    model_map: dict[str, tuple[str, str | None]] | None = None,
 ) -> dict[str, Any] | None:
     """Validate and extract one Neon PLANNER_RESPONSE/MODEL or CHECKPOINT/SYSTEM usage row."""
     checkpoint = row.get("type") == "CHECKPOINT" and row.get("source") == "SYSTEM"
@@ -75,12 +88,19 @@ def _extract_neon_call(
         or any(type(n) is not int or n < 0 for n in counts)
     ):
         raise NeonRecordError("Neon invocation has missing or invalid identity, timestamp or token counts")
+    base_model: str | None = None
+    effort: str | None = None
+    if not checkpoint:
+        raw_model = row["model"]
+        resolved_map = _neon_transcript_map() if model_map is None else model_map
+        base_model, effort = resolved_map.get(raw_model, (raw_model, None))
     out: dict[str, Any] = {
         "native": native,
         "step": step,
         "at": stamp,
         "tokens": counts,
-        "model": None if checkpoint else row["model"],
+        "model": base_model,
+        "effort": effort,
     }
     if checkpoint:
         out["kind"] = "checkpoint"
@@ -274,6 +294,7 @@ def _read_incremental_neon(
 def ingest_neon(db, room, *, allowed_models: frozenset[str] | None = None) -> dict:
     """Ingest all unsettled Antigravity sessions in ingest_sessions from their Room-recorded transcript_path."""
     models = model_catalog.neon_transcript_models() if allowed_models is None else allowed_models
+    model_map = _neon_transcript_map()
     rows = db.execute(
         """SELECT session_id, transcript_path, engine_session_id, dev, ino, byte_offset, last_step_index
            FROM ingest_sessions
@@ -305,7 +326,13 @@ def ingest_neon(db, room, *, allowed_models: frozenset[str] | None = None) -> di
                 warnings.append(replace_warn)
             extracted = []
             for raw in new_rows:
-                call = _extract_neon_call(raw, native, include_checkpoints=True, allowed_models=models)
+                call = _extract_neon_call(
+                    raw,
+                    native,
+                    include_checkpoints=True,
+                    allowed_models=models,
+                    model_map=model_map,
+                )
                 if call is not None:
                     extracted.append(call)
             with db:
@@ -334,7 +361,7 @@ def ingest_neon(db, room, *, allowed_models: frozenset[str] | None = None) -> di
                             "step_index": call["step"],
                             "provider": "antigravity",
                             "model": None if checkpoint else call["model"],
-                            "thinking_level": None,
+                            "thinking_level": None if checkpoint else call.get("effort"),
                             "input_uncached": fresh,
                             "cache_read": cached,
                             "cache_write": 0,

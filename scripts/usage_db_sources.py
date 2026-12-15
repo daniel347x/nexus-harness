@@ -212,13 +212,13 @@ def standing_roles(*, path: Path | None = None) -> dict[str, dict[str, Any]]:
     """Read held standing role declarations directly from config/standing_roles.toml (loud on unreadable TOML)."""
     target = STANDING_ROLES_PATH if path is None else Path(path)
     raw = tomllib.loads(target.read_text(encoding="utf-8"))
-    roles = raw.get("roles")
+    roles = raw.get("role")
     if not isinstance(roles, dict):
-        raise ValueError(f"{target}: missing [roles] table")
+        raise ValueError(f"{target}: missing [role] table")
     return {
         name: dict(entry)
         for name, entry in roles.items()
-        if isinstance(entry, dict) and entry.get("how") == "held"
+        if isinstance(entry, dict) and "adopt" not in entry and "elect" not in entry
     }
 
 
