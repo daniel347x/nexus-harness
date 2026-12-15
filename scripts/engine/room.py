@@ -908,7 +908,7 @@ def _project_report(row: sqlite3.Row) -> dict[str, Any]:
 #   id=engine-room@Room,
 #   slice_labels=opc-room-api,opc-data-map,opc-engine,
 #   kind=ast,
-#   comment=Strictly read-only query authority over core state tables (47 non-secret sessions cols, programs, messages, cutover), core-hook readers (open_state_watch, active_answer_for/answers_for, recovery_work, halt_recovery_session), off-tx live display reads, and cleaned retained subsystems. Checks Store.check_reader_floors on every call (unlisted-schema StoreError propagates; StaleBuildError returns unknown_coverage), enforces index-bounded queries with zero table scans, refuses unknown_coverage on absent tables with zero _has_table/sqlite_master probes, and never writes or synthesizes defaults.,
+#   comment=Strictly read-only query authority over core state tables (47 non-secret sessions cols, programs, messages, cutover), core-hook readers (open_state_watch, active_answer_for/answers_for, recovery_work, halt_recovery_session), Desk v4 bounded readers (8 F6 operational + 6 kept Desk readers), off-tx live display reads, and cleaned retained subsystems. Checks Store.check_reader_floors on every call (unlisted-schema StoreError propagates; StaleBuildError returns unknown_coverage), enforces index-bounded queries with zero table scans, refuses unknown_coverage on absent tables with zero _has_table/sqlite_master probes, and never writes or synthesizes defaults.,
 # ]
 class Room:
     """One strictly read-only query path over engine.sqlite3 (I-4)."""
@@ -2742,13 +2742,56 @@ class Room:
         rows = [{**row, "seats": seats.get(row["directive_id"], [])} for row in rows]
         return self._answer(items=rows)
 
-    # ------------------------------------------------------------------ Retained: Desk rulings
+    # ------------------------------------------------------------------ Retained: Desk v4 (F6 + kept readers)
+
+    @staticmethod
+    def _desk_limit(value: Any, *, max_limit: int = 500) -> int:
+        lim = _limit(value)
+        if lim > max_limit:
+            raise ValueError(f"limit must be at most {max_limit}")
+        return lim
+
+    def _hydrate_desk_rulings(self, reader: Any, rows: Sequence[sqlite3.Row]) -> list[dict[str, Any]]:
+        items: list[dict[str, Any]] = []
+        for start in range(0, len(rows), 200):
+            chunk = rows[start : start + 200]
+            ids = [r["ruling_id"] for r in chunk]
+            marks = ",".join("?" for _ in ids)
+            children: dict[str, dict[str, list[dict[str, Any]]]] = {}
+            for table, order in (
+                ("desk_ruling_bodies", "ruling_id"),
+                ("desk_ruling_notes", "ruling_id, note_n"),
+                ("desk_ruling_evidence", "ruling_id, seq"),
+                ("desk_ruling_fates", "ruling_id, fate_seq"),
+            ):
+                grouped: dict[str, list[dict[str, Any]]] = defaultdict(list)
+                for crow in self._sql_read(
+                    f"SELECT * FROM {table} WHERE ruling_id IN ({marks}) ORDER BY {order}",
+                    ids,
+                    tx=reader,
+                ):
+                    grouped[crow["ruling_id"]].append(dict(crow))
+                children[table] = grouped
+            for rrow in chunk:
+                rid = rrow["ruling_id"]
+                bodies = children["desk_ruling_bodies"][rid]
+                items.append(
+                    ruling_to_dict(
+                        rrow,
+                        bodies[0] if bodies else None,
+                        children["desk_ruling_notes"][rid],
+                        children["desk_ruling_evidence"][rid],
+                        children["desk_ruling_fates"][rid],
+                        None,
+                    )
+                )
+        return items
 
     # @beacon[
     #   id=engine-room@Room.rulings,
     #   slice_labels=opc-room-api,opc-desk-rulings,
     #   kind=ast,
-    #   comment=Read desk_rulings and its four child tables directly inside one read-only snapshot and hydrate via pure ruling_to_dict(..., delivery=None) without instantiating Desk or reading retired mailbox tables; absent Desk tables refuse unknown_coverage.,
+    #   comment=Read desk_rulings and its four child tables directly inside one read-only snapshot and hydrate via pure ruling_to_dict without instantiating Desk or reading retired mailbox tables; absent Desk tables refuse unknown_coverage.,
     # ]
     @_query
     def rulings(
@@ -2793,44 +2836,470 @@ class Room:
         with self.store.read_snapshot() as snap:
             rows = snap.read(sql, (*args, limit + 1))
             more, page = len(rows) > limit, rows[:limit]
-            items: list[dict[str, Any]] = []
-            for start in range(0, len(page), 200):
-                chunk = page[start:start + 200]
-                ids = [r["ruling_id"] for r in chunk]
-                marks = ",".join("?" for _ in ids)
-                children: dict[str, dict[str, list[dict[str, Any]]]] = {}
-                for table, order in (
-                    ("desk_ruling_bodies", "ruling_id"),
-                    ("desk_ruling_notes", "ruling_id, note_n"),
-                    ("desk_ruling_evidence", "ruling_id, seq"),
-                    ("desk_ruling_fates", "ruling_id, fate_seq"),
-                ):
-                    grouped: dict[str, list[dict[str, Any]]] = defaultdict(list)
-                    for crow in snap.read(f"SELECT * FROM {table} WHERE ruling_id IN ({marks}) ORDER BY {order}", ids):
-                        grouped[crow["ruling_id"]].append(dict(crow))
-                    children[table] = grouped
-                for rrow in chunk:
-                    rid = rrow["ruling_id"]
-                    bodies = children["desk_ruling_bodies"][rid]
-                    item = ruling_to_dict(
-                        rrow,
-                        bodies[0] if bodies else None,
-                        children["desk_ruling_notes"][rid],
-                        children["desk_ruling_evidence"][rid],
-                        children["desk_ruling_fates"][rid],
-                        None,
-                    )
-                    sent = item.get("sent")
-                    if isinstance(sent, dict) and "receipt" in sent:
-                        receipt = sent.pop("receipt")
-                        sent["receiptChars"] = len(receipt) if isinstance(receipt, str) else 0
-                    items.append(item)
+            items = self._hydrate_desk_rulings(snap, page)
 
         return self._answer(
             data={"count": len(items), "since": since, "program": page_key, "outcome": outcome, "state": state},
             items=items,
             more=more,
             cursor=_cursor("rulings", [int(page[-1]["written_at_ms"]), page[-1]["ruling_id"]]) if more else None,
+        )
+
+    @_query
+    def desk_relay_for_root(self, root_id: int | str, *, tx: Any = None) -> dict[str, Any]:
+        """Latest desk_relays custody row for root_id via desk_relays_root (0..1)."""
+        rid = _parse_message_id(root_id)
+        rows = self._sql_read(
+            "SELECT * FROM desk_relays INDEXED BY desk_relays_root "
+            "WHERE root_message_id = ? ORDER BY seq DESC LIMIT 1",
+            (rid,),
+            tx=tx,
+        )
+        return self._answer(data=dict(rows[0]) if rows else None)
+
+    @_query
+    def desk_relays_for_message(
+        self,
+        relay_msg_id: int | str,
+        *,
+        limit: int = 200,
+        cursor: str | None = None,
+        tx: Any = None,
+    ) -> dict[str, Any]:
+        """Paged desk_relays rows delivered by relay_msg_id via desk_relays_relay_msg (id ASC)."""
+        mid = _parse_message_id(relay_msg_id)
+        lim = self._desk_limit(limit)
+        after_id = self._id_cursor("desk_relays_for_message", cursor)
+        clauses = ["relay_message_id = ?"]
+        args: list[Any] = [mid]
+        if after_id is not None:
+            clauses.append("id > ?")
+            args.append(after_id)
+        rows = self._sql_read(
+            f"SELECT * FROM desk_relays INDEXED BY desk_relays_relay_msg "
+            f"WHERE {' AND '.join(clauses)} ORDER BY id ASC LIMIT ?",
+            (*args, lim + 1),
+            tx=tx,
+        )
+        more, page = len(rows) > lim, rows[:lim]
+        return self._answer(
+            items=[dict(r) for r in page],
+            more=more,
+            cursor=_cursor("desk_relays_for_message", int(page[-1]["id"])) if more else None,
+        )
+
+    @_query
+    def desk_run(self, run_id: str, *, tx: Any = None) -> dict[str, Any]:
+        """One desk_runs row by PK (0..1)."""
+        rid = _non_empty_str(run_id, "run_id")
+        rows = self._sql_read("SELECT * FROM desk_runs WHERE run_id = ?", (rid,), tx=tx)
+        return self._answer(data=dict(rows[0]) if rows else None)
+
+    @_query
+    def desk_open_runs(
+        self,
+        *,
+        limit: int = 200,
+        cursor: str | None = None,
+        tx: Any = None,
+    ) -> dict[str, Any]:
+        """Paged open desk_runs via desk_runs_open ((started_at ASC, run_id ASC))."""
+        lim = self._desk_limit(limit)
+        after = _uncursor("desk_open_runs", cursor)
+        if after is not None and not (
+            isinstance(after, list)
+            and len(after) == 2
+            and not isinstance(after[0], bool)
+            and isinstance(after[0], (int, float))
+            and math.isfinite(float(after[0]))
+            and isinstance(after[1], str)
+        ):
+            raise ValueError("invalid cursor for this question")
+        clauses = ["state = 'open'"]
+        args: list[Any] = []
+        if after is not None:
+            clauses.append("(started_at > ? OR (started_at = ? AND run_id > ?))")
+            args.extend((float(after[0]), float(after[0]), after[1]))
+        rows = self._sql_read(
+            f"SELECT * FROM desk_runs INDEXED BY desk_runs_open "
+            f"WHERE {' AND '.join(clauses)} ORDER BY started_at ASC, run_id ASC LIMIT ?",
+            (*args, lim + 1),
+            tx=tx,
+        )
+        more, page = len(rows) > lim, rows[:lim]
+        return self._answer(
+            items=[dict(r) for r in page],
+            more=more,
+            cursor=_cursor("desk_open_runs", [float(page[-1]["started_at"]), page[-1]["run_id"]]) if more else None,
+        )
+
+    @_query
+    def desk_run_items(
+        self,
+        run_id: str,
+        *,
+        limit: int = 200,
+        cursor: str | None = None,
+        tx: Any = None,
+    ) -> dict[str, Any]:
+        """Paged desk_run_items for run_id via PK (root_message_id ASC)."""
+        rid = _non_empty_str(run_id, "run_id")
+        lim = self._desk_limit(limit)
+        after_root = self._id_cursor("desk_run_items", cursor)
+        clauses = ["run_id = ?"]
+        args: list[Any] = [rid]
+        if after_root is not None:
+            clauses.append("root_message_id > ?")
+            args.append(after_root)
+        rows = self._sql_read(
+            f"SELECT * FROM desk_run_items WHERE {' AND '.join(clauses)} "
+            f"ORDER BY root_message_id ASC LIMIT ?",
+            (*args, lim + 1),
+            tx=tx,
+        )
+        more, page = len(rows) > lim, rows[:lim]
+        return self._answer(
+            items=[dict(r) for r in page],
+            more=more,
+            cursor=_cursor("desk_run_items", int(page[-1]["root_message_id"])) if more else None,
+        )
+
+    @_query
+    def desk_open_item_for_root(self, root_id: int | str, *, tx: Any = None) -> dict[str, Any]:
+        """Sole open desk_run_items row for root_id via UNIQUE desk_run_items_open_root (0..1)."""
+        rid = _parse_message_id(root_id)
+        rows = self._sql_read(
+            "SELECT * FROM desk_run_items INDEXED BY desk_run_items_open_root "
+            "WHERE root_message_id = ? AND state = 'open' LIMIT 1",
+            (rid,),
+            tx=tx,
+        )
+        return self._answer(data=dict(rows[0]) if rows else None)
+
+    @_query
+    def desk_items_for_source(
+        self,
+        source_id: int | str,
+        *,
+        state: str | None = None,
+        limit: int = 200,
+        cursor: str | None = None,
+        tx: Any = None,
+    ) -> dict[str, Any]:
+        """Paged desk_run_items for source_id via immutable keyset desk_run_items_source."""
+        sid = _parse_message_id(source_id)
+        lim = self._desk_limit(limit)
+        if state is not None and state not in ("open", "done", "released"):
+            raise ValueError(f"invalid desk_run_items state: {state!r}")
+        after = _uncursor("desk_items_for_source", cursor)
+        if after is not None and not (
+            isinstance(after, list) and len(after) == 2 and type(after[0]) is int and isinstance(after[1], str)
+        ):
+            raise ValueError("invalid cursor for this question")
+        clauses = ["source_message_id = ?"]
+        args: list[Any] = [sid]
+        if state is not None:
+            clauses.append("state = ?")
+            args.append(state)
+        if after is not None:
+            clauses.append("(root_message_id > ? OR (root_message_id = ? AND run_id > ?))")
+            args.extend((after[0], after[0], after[1]))
+        rows = self._sql_read(
+            f"SELECT * FROM desk_run_items INDEXED BY desk_run_items_source "
+            f"WHERE {' AND '.join(clauses)} ORDER BY root_message_id ASC, run_id ASC LIMIT ?",
+            (*args, lim + 1),
+            tx=tx,
+        )
+        more, page = len(rows) > lim, rows[:lim]
+        return self._answer(
+            items=[dict(r) for r in page],
+            more=more,
+            cursor=_cursor("desk_items_for_source", [int(page[-1]["root_message_id"]), page[-1]["run_id"]]) if more else None,
+        )
+
+    @_query
+    def desk_explanations_active(
+        self,
+        *,
+        limit: int = 200,
+        cursor: str | None = None,
+        tx: Any = None,
+    ) -> dict[str, Any]:
+        """Paged rulings with report_ap IS NULL via desk_rulings_explain_owed (immutable keyset ASC)."""
+        lim = self._desk_limit(limit)
+        after = _uncursor("desk_explanations_active", cursor)
+        if after is not None and not (
+            isinstance(after, list) and len(after) == 2 and type(after[0]) is int and isinstance(after[1], str)
+        ):
+            raise ValueError("invalid cursor for this question")
+        clauses = ["report_ap IS NULL"]
+        args: list[Any] = []
+        if after is not None:
+            clauses.append("(written_at_ms > ? OR (written_at_ms = ? AND ruling_id > ?))")
+            args.extend((after[0], after[0], after[1]))
+        rows = self._sql_read(
+            f"SELECT * FROM desk_rulings INDEXED BY desk_rulings_explain_owed "
+            f"WHERE {' AND '.join(clauses)} ORDER BY written_at_ms ASC, ruling_id ASC LIMIT ?",
+            (*args, lim + 1),
+            tx=tx,
+        )
+        more, page = len(rows) > lim, rows[:lim]
+        return self._answer(
+            items=[dict(r) for r in page],
+            more=more,
+            cursor=_cursor("desk_explanations_active", [int(page[-1]["written_at_ms"]), page[-1]["ruling_id"]]) if more else None,
+        )
+
+    @_query
+    def desk_ruling(self, ruling_id: str, *, tx: Any = None) -> dict[str, Any]:
+        """Single hydrated Desk ruling by PK ruling_id (0..1)."""
+        rid = _non_empty_str(ruling_id, "ruling_id")
+
+        def run(reader: Any) -> dict[str, Any]:
+            rows = self._sql_read("SELECT r.* FROM desk_rulings r WHERE r.ruling_id = ?", (rid,), tx=reader)
+            if not rows:
+                return self._answer(data=None)
+            return self._answer(data=self._hydrate_desk_rulings(reader, rows)[0])
+
+        if tx is not None:
+            return run(tx)
+        with self.store.read_snapshot() as snap:
+            return run(snap)
+
+    @_query
+    def desk_seq_witness(self, seq: int, *, tx: Any = None) -> dict[str, Any]:
+        """Immutable sequence witness {store_id, ruling_seq, chain_hash, head_chain_hash}."""
+        if type(seq) is not int or seq < 0:
+            raise ValueError("seq must be a non-negative integer")
+
+        def run(reader: Any) -> dict[str, Any]:
+            counters = {
+                r["key"]: r
+                for r in self._sql_read(
+                    "SELECT key, value, text_value FROM desk_counters "
+                    "WHERE key IN ('ruling_seq', 'ruling_chain_hash', 'store_id')",
+                    tx=reader,
+                )
+            }
+            wrows = self._sql_read("SELECT chain_hash FROM desk_seq_log WHERE seq = ?", (seq,), tx=reader)
+            chain_hash = wrows[0]["chain_hash"] if wrows else ("0" * 64 if seq == 0 else None)
+            store_id = counters["store_id"]["text_value"] if "store_id" in counters else None
+            ruling_seq = int(counters["ruling_seq"]["value"]) if "ruling_seq" in counters else 0
+            head_chain = counters["ruling_chain_hash"]["text_value"] if "ruling_chain_hash" in counters else None
+            return self._answer(
+                data={
+                    "store_id": store_id,
+                    "ruling_seq": ruling_seq,
+                    "chain_hash": chain_hash,
+                    "head_chain_hash": head_chain,
+                }
+            )
+
+        if tx is not None:
+            return run(tx)
+        with self.store.read_snapshot() as snap:
+            return run(snap)
+
+    @_query
+    def desk_settled_since(
+        self,
+        since_ms: int,
+        *,
+        limit: int = 200,
+        cursor: str | None = None,
+        tx: Any = None,
+    ) -> dict[str, Any]:
+        """Paged hydrated settled/going-ahead/decided rulings via desk_rulings_settled."""
+        if type(since_ms) is not int:
+            raise ValueError("since_ms must be an integer")
+        lim = self._desk_limit(limit)
+        after = _uncursor("desk_settled_since", cursor)
+        if after is not None and not (
+            isinstance(after, list) and len(after) == 2 and type(after[0]) is int and isinstance(after[1], str)
+        ):
+            raise ValueError("invalid cursor for this question")
+        clauses = [
+            "r.outcome IN ('settled','going-ahead','decided')",
+            "r.state != 'wiped'",
+            "r.written_at_ms >= ?",
+        ]
+        args: list[Any] = [since_ms]
+        if after is not None:
+            clauses.append("(r.written_at_ms < ? OR (r.written_at_ms = ? AND r.ruling_id < ?))")
+            args.extend((after[0], after[0], after[1]))
+        sql = (
+            f"SELECT r.* FROM desk_rulings r INDEXED BY desk_rulings_settled "
+            f"WHERE {' AND '.join(clauses)} ORDER BY r.written_at_ms DESC, r.ruling_id DESC LIMIT ?"
+        )
+
+        def run(reader: Any) -> dict[str, Any]:
+            rows = self._sql_read(sql, (*args, lim + 1), tx=reader)
+            more, page = len(rows) > lim, rows[:lim]
+            items = self._hydrate_desk_rulings(reader, page)
+            return self._answer(
+                items=items,
+                more=more,
+                cursor=_cursor("desk_settled_since", [int(page[-1]["written_at_ms"]), page[-1]["ruling_id"]]) if more else None,
+            )
+
+        if tx is not None:
+            return run(tx)
+        with self.store.read_snapshot() as snap:
+            return run(snap)
+
+    @_query
+    def desk_history(
+        self,
+        *,
+        since_ms: int | None = None,
+        ruling_id: str | None = None,
+        limit: int = 200,
+        cursor: str | None = None,
+        tx: Any = None,
+    ) -> dict[str, Any]:
+        """Single-id or cursor-paged hydrated Desk history via desk_rulings_written_at."""
+        lim = self._desk_limit(limit)
+        if ruling_id is not None:
+            rid = _non_empty_str(ruling_id, "ruling_id")
+            if cursor is not None:
+                raise ValueError("cursor cannot be combined with ruling_id")
+
+            def run_one(reader: Any) -> dict[str, Any]:
+                rows = self._sql_read("SELECT r.* FROM desk_rulings r WHERE r.ruling_id = ?", (rid,), tx=reader)
+                items = self._hydrate_desk_rulings(reader, rows)
+                return self._answer(items=items, more=False, cursor=None)
+
+            if tx is not None:
+                return run_one(tx)
+            with self.store.read_snapshot() as snap:
+                return run_one(snap)
+
+        if since_ms is not None and type(since_ms) is not int:
+            raise ValueError("since_ms must be an integer")
+        after = _uncursor("desk_history", cursor)
+        if after is not None and not (
+            isinstance(after, list) and len(after) == 2 and type(after[0]) is int and isinstance(after[1], str)
+        ):
+            raise ValueError("invalid cursor for this question")
+        clauses: list[str] = []
+        args: list[Any] = []
+        if since_ms is not None:
+            clauses.append("r.written_at_ms >= ?")
+            args.append(since_ms)
+        if after is not None:
+            clauses.append("(r.written_at_ms < ? OR (r.written_at_ms = ? AND r.ruling_id < ?))")
+            args.extend((after[0], after[0], after[1]))
+        where_sql = f" WHERE {' AND '.join(clauses)}" if clauses else ""
+        sql = (
+            f"SELECT r.* FROM desk_rulings r INDEXED BY desk_rulings_written_at{where_sql} "
+            f"ORDER BY r.written_at_ms DESC, r.ruling_id DESC LIMIT ?"
+        )
+
+        def run_many(reader: Any) -> dict[str, Any]:
+            rows = self._sql_read(sql, (*args, lim + 1), tx=reader)
+            more, page = len(rows) > lim, rows[:lim]
+            items = self._hydrate_desk_rulings(reader, page)
+            return self._answer(
+                items=items,
+                more=more,
+                cursor=_cursor("desk_history", [int(page[-1]["written_at_ms"]), page[-1]["ruling_id"]]) if more else None,
+            )
+
+        if tx is not None:
+            return run_many(tx)
+        with self.store.read_snapshot() as snap:
+            return run_many(snap)
+
+    @_query
+    def desk_changes_since(
+        self,
+        after_seq: int,
+        *,
+        limit: int = 200,
+        tx: Any = None,
+    ) -> dict[str, Any]:
+        """Incremental Desk ruling changes via UNIQUE desk_rulings_updated_seq."""
+        if type(after_seq) is not int or after_seq < 0:
+            raise ValueError("after_seq must be a non-negative integer")
+        lim = self._desk_limit(limit)
+
+        def run(reader: Any) -> dict[str, Any]:
+            rows = self._sql_read(
+                "SELECT r.* FROM desk_rulings r INDEXED BY desk_rulings_updated_seq "
+                "WHERE r.updated_seq > ? ORDER BY r.updated_seq ASC LIMIT ?",
+                (after_seq, lim + 1),
+                tx=reader,
+            )
+            more, page = len(rows) > lim, rows[:lim]
+            counters = {
+                r["key"]: r
+                for r in self._sql_read(
+                    "SELECT key, value, text_value FROM desk_counters WHERE key IN ('ruling_seq', 'store_id')",
+                    tx=reader,
+                )
+            }
+            head_seq = int(counters["ruling_seq"]["value"]) if "ruling_seq" in counters else 0
+            end_seq = int(page[-1]["updated_seq"]) if page else head_seq
+            wrows = self._sql_read("SELECT chain_hash FROM desk_seq_log WHERE seq = ?", (end_seq,), tx=reader)
+            chain_hash = wrows[0]["chain_hash"] if wrows else ("0" * 64 if end_seq == 0 else None)
+            store_id = counters["store_id"]["text_value"] if "store_id" in counters else None
+            items = self._hydrate_desk_rulings(reader, page)
+            return self._answer(
+                data={
+                    "items": items,
+                    "end_seq": end_seq,
+                    "chain_hash": chain_hash,
+                    "store_id": store_id,
+                    "has_more": more,
+                },
+                items=items,
+                more=more,
+                cursor=None,
+            )
+
+        if tx is not None:
+            return run(tx)
+        with self.store.read_snapshot() as snap:
+            return run(snap)
+
+    @_query
+    def desk_modes(
+        self,
+        *,
+        limit: int = 200,
+        cursor: str | None = None,
+        tx: Any = None,
+    ) -> dict[str, Any]:
+        """Paged desk_modes rows via PK scope ASC."""
+        lim = self._desk_limit(limit)
+        after_scope = self._text_cursor("desk_modes", cursor)
+        clauses: list[str] = []
+        args: list[Any] = []
+        if after_scope is not None:
+            clauses.append("scope > ?")
+            args.append(after_scope)
+        where_sql = f" WHERE {' AND '.join(clauses)}" if clauses else ""
+        rows = self._sql_read(
+            f"SELECT scope, bar_json, grill_mode, set_by, set_at_ms FROM desk_modes{where_sql} "
+            f"ORDER BY scope ASC LIMIT ?",
+            (*args, lim + 1),
+            tx=tx,
+        )
+        more, page = len(rows) > lim, rows[:lim]
+        items = [
+            {
+                "scope": r["scope"],
+                "bar": json.loads(r["bar_json"]),
+                "grill_mode": r["grill_mode"],
+                "set_by": r["set_by"],
+                "set_at_ms": int(r["set_at_ms"]),
+            }
+            for r in page
+        ]
+        return self._answer(
+            items=items,
+            more=more,
+            cursor=_cursor("desk_modes", page[-1]["scope"]) if more else None,
         )
 
     # ------------------------------------------------------------------ Retained: Marks

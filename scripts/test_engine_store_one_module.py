@@ -84,7 +84,7 @@ def test_write_takes_one_module():
         # Real kept schemas install cleanly, including exact-table 'seats' with FORKS_SCHEMA indexes.
         assert store.schema("seats.forks", FORKS_SCHEMA) == 1
         assert store.schema("mark", MARK_SCHEMA) == 2
-        assert store.schema("desk", DESK_SCHEMA) == 3
+        assert store.schema("desk", DESK_SCHEMA) == 4
         assert store.schema("relay", RELAY_SCHEMA) == 1
 
         # Exact-table ownership on 'seats': seats_fork_reports / seats_fork_programs allowed; seats_other refused.
@@ -586,7 +586,7 @@ def test_two_static_pairs_admitted_any_other_set_refused():
     store = Store.memory()
     try:
         assert ensure_state(store) == 2
-        assert store.schema("desk", DESK_SCHEMA) == 3
+        assert store.schema("desk", DESK_SCHEMA) == 4
         assert store.schema("alloc", ALLOC_SCHEMA) == 4
         assert store.schema("mark", MARK_SCHEMA) == 2
 

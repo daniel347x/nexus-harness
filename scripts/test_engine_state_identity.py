@@ -237,11 +237,14 @@ def test_load_extension_fillers_builds_bound_registry_and_rejects_broken_declare
     assert rw_params == {"self", "tx", "key", "why"}
     assert not ({"piece", "config_path", "extensions"} & rw_params)
 
-    # Production config/field_ownership.toml starts empty at core.
+    # Production config/field_ownership.toml registers F6 (X8, X14, X18 on desk).
     prod_exts = load_extension_fillers()
     assert isinstance(prod_exts, CoreExtensions)
-    assert prod_exts.pieces == frozenset()
+    assert prod_exts.pieces == frozenset({"F6"})
     assert prod_exts.hooks_for("X1") == ()
+    assert len(prod_exts.hooks_for("X8")) == 1
+    assert len(prod_exts.hooks_for("X14")) == 1
+    assert len(prod_exts.hooks_for("X18")) == 1
     assert seal_write_modules() == "state"
     with pytest.raises(StateRefused) as exc_info:
         require_executable_filler("F1", "X1")

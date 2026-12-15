@@ -1,20 +1,39 @@
-"""Desk's additive foundation plus its one Mail bridge. W2-C P3 retires the historical migrate exports."""
-from .schema import DESK_SCHEMA, PROTOCOL_VERSION, SCHEMA_NAME, ensure
+"""Desk v4 authority facade, breaking schema, and F6 extension fillers (Destination 2, U8-P8)."""
+from .fillers import (
+    ALLOWED_SCHEDULED_SEATS,
+    REQUIRED_SCHEDULED_SEATS,
+    build_f6_fillers,
+    x8_start_run,
+    x14_scheduled_wake,
+    x18_answer_custodian,
+)
+from .schema import DESK_SCHEMA, DeskMigrationBlocked, SCHEMA_NAME, ensure
 from .store import (
-    Desk, OfferWithdrawn, DeliveryFenced, CutoverNotLive, CutoverBlocked,
-    ruling_to_dict, canonical_l5_payload_sha256, seq_chain_hash,
-    delivery_alert, delivery_valid, message_key, mirror_mail, process_alive, project_delivery_state,
+    CARDS_OR_SHOWN_SQL,
+    FATE_STATES,
+    Desk,
+    DeskError,
+    canonical_l5_payload_sha256,
+    ruling_to_dict,
+    seq_chain_hash,
 )
 
 __all__ = [
-    "Desk", "OfferWithdrawn", "DeliveryFenced", "CutoverNotLive", "CutoverBlocked",
-    "DESK_SCHEMA", "PROTOCOL_VERSION", "SCHEMA_NAME", "ensure", "ruling_to_dict",
-    "canonical_l5_payload_sha256", "seq_chain_hash",
-    "delivery_alert", "delivery_valid", "message_key", "mirror_mail", "process_alive", "project_delivery_state",
-]
-
-from .sweep import sweep, SweepReport
-
-__all__ += [
-    "sweep", "SweepReport",
+    "ALLOWED_SCHEDULED_SEATS",
+    "CARDS_OR_SHOWN_SQL",
+    "DESK_SCHEMA",
+    "Desk",
+    "DeskError",
+    "DeskMigrationBlocked",
+    "FATE_STATES",
+    "REQUIRED_SCHEDULED_SEATS",
+    "SCHEMA_NAME",
+    "build_f6_fillers",
+    "canonical_l5_payload_sha256",
+    "ensure",
+    "ruling_to_dict",
+    "seq_chain_hash",
+    "x8_start_run",
+    "x14_scheduled_wake",
+    "x18_answer_custodian",
 ]

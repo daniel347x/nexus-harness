@@ -1,430 +1,577 @@
-"""Desk's normalized ruling authority and indexed snapshot reads, live on the Desk's command paths since D-4.
+"""Desk v4 ruling, run, and custody authority over engine.sqlite3 (Destination 2, F6 rev 37c / U8-P8).
 
-Desk tables are written directly as module desk; dk and msg rows only through the injected Docket and Mail
-seams inside the same declared transaction. A delivering ruling or a card notice commits its desk rows and its one
-Mail outbox message together, and ``mirror_mail`` projects the settlement back onto ``desk_rulings``: no delivery
-seam runs after that commit. Offer acceptance crosses the Seats ownership seam before, never inside,
-a desk transaction. The sequence witness has no pruning here: import Phase 2 may rebuild it before
-phase4_moving; thereafter it is append-only, including after the exact (1, live) protocol flip.
+Every Desk state mutation runs inside one Store.write(("desk", "state")) (or "desk") transaction
+using core state.sessions, state.messages, bounded Room readers, and U2-P5 oc_seat.dispatch_two_tx.
+Zero legacy Mail mirroring, zero Docket/Seats imports, zero table-census probes, zero timeouts.
 """
 from __future__ import annotations
 
 from collections import defaultdict
-from contextlib import contextmanager
 from datetime import datetime, timezone
 import hashlib
 import json
 import re
 import secrets
-import sqlite3
 import time
 from typing import Any, Callable, Mapping, Sequence
 
-from ..store import Store, StoreError
-from .schema import DESK_SCHEMA, PROTOCOL_VERSION, ensure
+from anchor_ids import parse_handle as parse_ap_handle
 from memory import ids  # the one Desk/Memory id codec (stdlib-only)
 
-FATE_STATES = {"close": "answered", "confirm": "confirmed", "overrule": "overruled", "wipe": "wiped"}
-MAX_AUTO_RETRIES = 3   # the sweep's own retry ceiling (imported by desk/sweep.py)
-# A proxy round may become 'dispatched' only on one of these verified first-input receipt states. The proxy's
-# native owner reports 'delivered'/'pending' on OpenCode and 'acknowledged'/'accepted' on Claude; anything else
-# (missing, uncertain, withheld, session_exists) is not proof that the durable prompt reached the session.
-VERIFIED_PROXY_RECEIPT_STATES = frozenset({"delivered", "pending", "acknowledged", "accepted"})
-_MEMORY_ID_PREFIXES = ("DR-", "CLM-", "DK-", "CW-")
+from .. import identity
+from ..state import StateRefused, messages as state_messages, sessions as state_sessions
+from ..store import Store, StoreError
+from .fillers import (
+    _exhaust_relays_for_message,
+    _is_ring_root,
+    _parse_msg_id,
+    x18_answer_custodian,
+)
+from .schema import DESK_SCHEMA, DeskMigrationBlocked, ensure
+
+FATE_STATES: dict[str, str] = {
+    "close": "answered",
+    "confirm": "confirmed",
+    "overrule": "overruled",
+    "wipe": "wiped",
+}
+VALID_DELIVERS: frozenset[str] = frozenset({"answer", "to-program", "to-manager", "recorded"})
+VALID_OUTCOMES: frozenset[str] = frozenset({
+    "settled",
+    "going-ahead",
+    "decided",
+    "to-dan",
+    "to-manager",
+    "parked",
+    "returned",
+})
+VALID_GRILL_MODES: frozenset[str] = frozenset({"auto", "required", "off"})
 
 CARDS_OR_SHOWN_SQL = """SELECT 1 FROM desk_rulings WHERE run_id = ? AND (
     (outcome = 'to-dan' AND state = 'active') OR
     (show_dan = 1 AND outcome NOT IN ('to-dan','to-manager') AND state IN ('active','confirmed'))) LIMIT 1"""
 PARENT_SQL = "SELECT r.* FROM desk_rulings r"
-OPEN_CARDS_SQL = (PARENT_SQL + " INDEXED BY desk_rulings_open_cards"
-                  " WHERE r.outcome IN ('to-dan','to-manager') AND r.state = 'active'"
-                  " ORDER BY r.written_at_ms, r.ruling_id")
-SETTLED_SQL = (PARENT_SQL + " INDEXED BY desk_rulings_settled"
-               " WHERE r.outcome IN ('settled','going-ahead','decided') AND r.state != 'wiped'"
-               " AND r.written_at_ms >= ? ORDER BY r.written_at_ms DESC, r.ruling_id DESC")
+OPEN_CARDS_SQL = (
+    PARENT_SQL
+    + " INDEXED BY desk_rulings_open_cards"
+    + " WHERE r.outcome IN ('to-dan','to-manager') AND r.state = 'active'"
+    + " ORDER BY r.written_at_ms, r.ruling_id"
+)
+SETTLED_SQL = (
+    PARENT_SQL
+    + " INDEXED BY desk_rulings_settled"
+    + " WHERE r.outcome IN ('settled','going-ahead','decided') AND r.state != 'wiped'"
+    + " AND r.written_at_ms >= ? ORDER BY r.written_at_ms DESC, r.ruling_id DESC"
+)
 BY_ID_SQL = PARENT_SQL + " WHERE r.ruling_id = ?"
 RUN_SQL = PARENT_SQL + " INDEXED BY desk_rulings_run WHERE r.run_id = ? ORDER BY r.item_ref"
-CHANGES_SQL = PARENT_SQL + " WHERE r.updated_seq > ? ORDER BY r.updated_seq LIMIT ?"
-ELIGIBLE_SQL = (PARENT_SQL + " INDEXED BY desk_rulings_updated_at WHERE r.updated_at_ms >= ?"
-                " AND (r.updated_at_ms, r.ruling_id) > (?,?) ORDER BY r.updated_at_ms, r.ruling_id LIMIT ?")
+CHANGES_SQL = PARENT_SQL + " INDEXED BY desk_rulings_updated_seq WHERE r.updated_seq > ? ORDER BY r.updated_seq LIMIT ?"
+ELIGIBLE_SQL = (
+    PARENT_SQL
+    + " INDEXED BY desk_rulings_updated_at WHERE r.updated_at_ms >= ?"
+    + " AND (r.updated_at_ms, r.ruling_id) > (?,?) ORDER BY r.updated_at_ms, r.ruling_id LIMIT ?"
+)
 
-
-class OfferWithdrawn(StoreError):
-    """The run has no durable proof that its offered items still belong to the Desk."""
-
-
-class DeliveryFenced(Exception):
-    """The pre-dispatch attempt or per-kind validity CAS no longer owns this delivery."""
-
-
-class CutoverNotLive(RuntimeError):
-    """The exact Desk protocol is not live; CLI callers map this to TEMPFAIL (75)."""
-
-
-class CutoverBlocked(RuntimeError):
-    """The offline importer cannot proceed under its named cutover preconditions."""
+_AP_RE = re.compile(r"^\[ap:[A-Z0-9]{4,}\]$")
 
 
 class DeskError(StoreError):
     """Base domain error for Desk operations."""
 
-
-class DeskProxyInFlight(DeskError):
-    """A Desk proxy round is already claimed by a live process or already dispatched."""
-
-
-def _now(now_ms=None) -> int:
-    return int(time.time() * 1000) if now_ms is None else int(now_ms)
+    def __init__(self, message: str, *, code: str = "desk_error") -> None:
+        self.code = code
+        self.message = message
+        super().__init__(f"{code}: {message}")
 
 
-def _json(value) -> str:
+def _now_s(now: float | None = None) -> float:
+    return time.time() if now is None else float(now)
+
+
+def _now_ms(now_ms: int | None = None, *, now: float | None = None) -> int:
+    if now_ms is not None:
+        return int(now_ms)
+    if now is not None:
+        return int(round(float(now) * 1000))
+    return int(time.time() * 1000)
+
+
+def _json(value: Any) -> str:
     return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
 
 
-def _load(text, default=None):
+def _load(text: str | None, default: Any = None) -> Any:
     return json.loads(text) if text is not None else default
 
 
-def _iso(ms):
-    return (datetime.fromtimestamp(ms / 1000, timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
-            if ms is not None else None)
+def _iso(ms: int | None) -> str | None:
+    if ms is None:
+        return None
+    return (
+        datetime.fromtimestamp(ms / 1000, timezone.utc)
+        .isoformat(timespec="seconds")
+        .replace("+00:00", "Z")
+    )
 
 
-def _ms(value):
-    if value is None or isinstance(value, (int, float)):
-        return int(value) if value is not None else None
-    return int(datetime.fromisoformat(value.replace("Z", "+00:00")).timestamp() * 1000)
-
-
-_AP_RE = re.compile(r"^\[ap:[A-Z0-9]{4,}\]$")
-
-
-def _program_of(*values) -> str | None:
-    """The first bracketed [ap:CORE] program handle among the candidates, else None."""
-    for value in values:
-        text = str(value or "").strip()
-        if _AP_RE.fullmatch(text):
-            return text
-    return None
-
-
-def _canonical_asker(item) -> str:
-    """One decision's asker from a batch item's reply address, a bare AP or session id, else its program or the Manager."""
-    from ..msg.vocab import InvalidRecipient, parse_recipient
-    for candidate in (item.get("reply_address"), item.get("reply")):
-        text = str(candidate or "").strip()
-        if not text:
-            continue
-        if _AP_RE.fullmatch(text):
-            text = "program:" + text
-        elif text.startswith(("cc-", "agy-", "ses_")):
-            text = "session:" + text
-        try:
-            return parse_recipient(text)
-        except InvalidRecipient:
-            continue
-    program = _program_of(item.get("program"), item.get("program_ap"))
-    return "program:" + program if program else "manager"
-
-
-def _canonical_recipient(address) -> str:
-    """A Desk delivery target as a canonical Mail recipient (a bare AP handle names its program)."""
-    from ..msg.vocab import parse_recipient
-    text = str(address or "").strip()
-    if _AP_RE.fullmatch(text):
-        text = "program:" + text
-    return parse_recipient(text)
-
-
-def _delivery_text(delivery: dict, ruling_id: str) -> str:
-    """The raw ruling body a delivery carries, composed with the allocated ruling id."""
-    builder = delivery.get("message_builder")
-    if callable(builder):
-        return builder(ruling_id)
-    text = delivery.get("message_text")
-    if callable(text):
-        return text(ruling_id)
-    if not isinstance(text, str):
-        raise ValueError("a delivery needs message_builder or message_text")
-    return text
-
-
-def _normalize_evidence_refs(raw) -> str:
-    """Validate the closed evidence array one proxy answer carries → its canonical JSON text.
-
-    A JSON array text, a list or a tuple is admitted; each item is a non-empty string. An ``[ap:…]`` handle, a
-    Desk/Memory id and a session id are parsed by their one codec, so a malformed one is refused before the row
-    is written; a citation or chunk pointer (``h:…``, ``…¶N``) is stored as written."""
-    if raw is None:
-        return "[]"
-    if isinstance(raw, str):
-        raw = json.loads(raw)
-    if isinstance(raw, tuple):
-        raw = list(raw)
-    if not isinstance(raw, list):
-        raise ValueError("evidence_refs must be a JSON array of strings")
-    items = []
-    for value in raw:
-        if isinstance(value, Mapping):
-            raise ValueError(f"an evidence ref is one string, not {type(value).__name__}")
-        text = "" if value is None else str(value).strip()
-        if not text:
-            continue
-        if text.startswith("[ap:"):
-            from anchor_ids import parse_handle
-            parse_handle(text)
-        elif text.startswith(_MEMORY_ID_PREFIXES):
-            ids.parse_id(text)
-        elif text.startswith(("ses_", "cc-", "agy-")):
-            from session_ids import parse_session_id
-            parse_session_id(text)
-        items.append(text)
-    return _json(items)
-
-
-def _insert(tx, table: str, row: dict):
+def _insert(tx: Any, table: str, row: Mapping[str, Any]) -> Any:
     keys = list(row)
-    return tx.execute(f"INSERT INTO {table} ({','.join(keys)}) VALUES ({','.join('?' for _ in keys)})",
-                      tuple(row[k] for k in keys))
+    return tx.execute(
+        f"INSERT INTO {table} ({','.join(keys)}) VALUES ({','.join('?' for _ in keys)})",
+        tuple(row[k] for k in keys),
+    )
 
 
-def canonical_l5_payload_sha256(row, latest_fate=None) -> str:
-    """Hash only the cleared L5 source fields, with deterministic UTF-8 JSON and the latest durable fate."""
-    row = dict(row)
-    payload = {k: row.get(k) for k in (
-        "ruling_id", "outcome", "state", "authority_rev", "authority_actor", "delivery_state",
-        "report_id", "report_folder", "report_error", "updated_at_ms")}
+def _query_rows(reader: Any, sql: str, args: Sequence[Any] = ()) -> list[Any]:
+    if hasattr(reader, "read"):
+        return list(reader.read(sql, args))
+    return list(reader.execute(sql, args).fetchall())
+
+
+def _counter_tx(tx: Any, key: str, at_ms: int) -> int:
+    tx.execute(
+        "INSERT INTO desk_counters VALUES (?,1,NULL,?) ON CONFLICT(key) DO UPDATE"
+        " SET value=value+1, updated_at_ms=excluded.updated_at_ms",
+        (key, at_ms),
+    )
+    return int(tx.execute("SELECT value FROM desk_counters WHERE key=?", (key,)).fetchone()[0])
+
+
+def canonical_l5_payload_sha256(row: Mapping[str, Any], latest_fate: Any = None) -> str:
+    """Hash only the cleared v4 L5 source fields, with deterministic UTF-8 JSON and the latest durable fate."""
+    row_dict = dict(row)
+    payload = {
+        k: row_dict.get(k)
+        for k in (
+            "ruling_id",
+            "outcome",
+            "state",
+            "authority_rev",
+            "authority_actor",
+            "root_message_id",
+            "deliver",
+            "answer_message_id",
+            "found_answer_id",
+            "revises",
+            "ruling_message_id",
+            "report_ap",
+            "updated_at_ms",
+        )
+    }
     payload["latest_fate"] = latest_fate
     return hashlib.sha256(_json(payload).encode("utf-8")).hexdigest()
 
 
-def seq_chain_hash(prev_chain_hash: str, seq: int, ruling_id: str, payload_sha256: str,
-                   *, nonce: str | None = None) -> str:
-    """The 128-bit random nonce distinguishes divergent restores even with identical visible source fields."""
+def seq_chain_hash(
+    prev_chain_hash: str,
+    seq: int,
+    ruling_id: str,
+    payload_sha256: str,
+    *,
+    nonce: str | None = None,
+) -> str:
+    """128-bit random nonce distinguishes divergent restores even with identical visible source fields."""
     nonce = secrets.token_hex(16) if nonce is None else nonce
-    return hashlib.sha256(f"{prev_chain_hash}|{seq}|{ruling_id}|{nonce}|{payload_sha256}".encode("utf-8")).hexdigest()
+    return hashlib.sha256(
+        f"{prev_chain_hash}|{seq}|{ruling_id}|{nonce}|{payload_sha256}".encode("utf-8")
+    ).hexdigest()
 
 
-def process_alive(pid, start_ticks) -> bool:
-    """Reuse the writer's PID plus Linux start-tick witness, including stopped processes."""
-    from oc_export_git import proc_alive
-    return proc_alive(int(pid or 0), str(start_ticks or ""))
-
-
-def standing_call(store, verb, payload, at):
-    """Use the standing queue owner locally; raising an item does not perform transport or wake a model."""
-    from ..seats import watch
-    if verb == "raise":
-        for item in payload:
-            watch.raise_item(store, item, source="census")
-    else:
-        for key in payload:
-            reason = key.split(":", 2)[1].replace("-", "_")
-            watch.clear_item(store, [key, 1, reason], at=at / 1000)
-    return True
-
-
-def delivery_alert(store, key, reason, detail, at, standing_fn=None, *, clear=False):
-    """One durable cause per key. Alert bookkeeping never advances a ruling's source witness."""
-    marker = "alert:" + key
-    with store.read_snapshot() as snap:
-        previous = snap.read("SELECT value FROM desk_counters WHERE key=?", (marker,))
-    if not clear and previous and previous[0][0]:
-        return
-    verb = "clear" if clear else "raise"
-    payload = [key] if clear else [{"key": [key, 1, reason], "reason": reason, "raised_at": at / 1000,
-                                    "detail": detail}]
-    sent = (standing_fn(verb, payload) if standing_fn is not None else standing_call(store, verb, payload, at))
-    if sent is not False:
-        with store.write("desk") as tx:
-            tx.execute("INSERT INTO desk_counters VALUES (?,?,NULL,?) ON CONFLICT(key) DO UPDATE"
-                       " SET value=excluded.value, updated_at_ms=excluded.updated_at_ms",
-                       (marker, 0 if clear else 1, at))
-
-
-# @beacon[
-#   id=engine-desk@message_key,
-#   slice_labels=opc-desk-delivery,opc-desk-rulings,opc-engine,
-#   kind=ast,
-#   comment=The one mailbox key for a Desk delivery key: exactly one 'desk:' prefix whatever the caller passes, so a ruling, a card notice and a wake each keep one idempotent Mail row.,
-# ]
-def message_key(delivery_key: str) -> str:
-    """The Mail key for a Desk delivery key; never doubles the prefix."""
-    text = str(delivery_key)
-    return text if text.startswith("desk:") else f"desk:{text}"
-
-
-# @beacon[
-#   id=engine-desk@_ruling_id_from_mail,
-#   slice_labels=opc-desk-delivery,opc-desk-rulings,opc-engine,
-#   kind=ast,
-#   comment=Resolves the Mail-to-Desk ruling id in production Before (origin/main 2e344e4ea): a DR-... about is the ruling id, a Docket D-n carrier resolves through its desk:ruling:<DR-...> key, and any other message names no ruling. Inactive on staging d2/part2 where legacy Mail mirroring is retired.,
-# ]
-def _ruling_id_from_mail(about: str | None, key: str | None) -> str | None:
-    """The Desk ruling a Mail row settles, for both a legacy ``DR-…`` about and a W3-A ``D-n`` carrier key."""
-    if isinstance(about, str) and about.startswith("DR-"):
-        return about
-    if isinstance(key, str) and key.startswith("desk:ruling:"):
-        return key.removeprefix("desk:ruling:")
-    return None
-
-
-# @beacon[
-#   id=engine-desk@delivery_valid,
-#   slice_labels=opc-desk-delivery,opc-desk-rulings,opc-engine,
-#   kind=ast,
-#   comment=Closed three-kind Desk delivery-validity check inside a caller transaction (production Before, origin/main 2e344e4ea): run:<id> needs a finished run with a live card or shown ruling; DR-... needs an active Manager pass-up or active/confirmed settled, going-ahead, decided, or returned ruling; everything else is False. Inactive on staging d2/part2 where legacy Mail mirroring is retired.,
-# ]
-def delivery_valid(tx, about: str) -> bool:
-    """Whether a Desk ``about`` identity still admits delivery, in exactly three kinds."""
-    if isinstance(about, str) and about.startswith("run:"):
-        run_id = about[4:]
-        if not tx.execute("SELECT 1 FROM desk_runs WHERE run_id=? AND state='finished'", (run_id,)).fetchone():
-            return False
-        return tx.execute(CARDS_OR_SHOWN_SQL, (run_id,)).fetchone() is not None
-    ruling_id = _ruling_id_from_mail(about, None)
-    if ruling_id is not None:
-        row = tx.execute("SELECT outcome, state FROM desk_rulings WHERE ruling_id=?", (ruling_id,)).fetchone()
-        if row is None:
-            return False
-        if row["outcome"] == "to-manager":
-            return row["state"] == "active"
-        if row["outcome"] in ("settled", "going-ahead", "decided", "returned"):
-            return row["state"] in ("active", "confirmed")
-    return False
-
-
-# @beacon[
-#   id=engine-desk@project_delivery_state,
-#   slice_labels=opc-desk-delivery,opc-desk-rulings,opc-engine,
-#   kind=ast,
-#   comment=Projects a legacy Mail row and latest attempt into Desk delivery_state (production Before, origin/main 2e344e4ea): pending, claimed, delivered/logged/queued by positive consumption only, uncertain, superseded on withdrawal, held, or returned. Inactive on staging d2/part2 where Mail is rebuilt on core state.messages.,
-# ]
-def project_delivery_state(message: Mapping[str, Any], attempt: Mapping[str, Any] | None = None) -> str:
-    """Project one Mail row (and its attempt) onto the Desk's delivery_state vocabulary."""
-    state = message.get("state")
-    if state == "pending":
-        return "pending"
-    if state in ("delivering", "sending"):
-        return "dispatched" if (attempt and attempt.get("write_started_at") is not None) else "claimed"
-    if state == "delivered":
-        if message.get("why") == "log_only":
-            return "logged"
-        if message.get("consumed_state") == "consumed":
-            return "delivered"
-        return "queued"
-    if state == "uncertain":
-        return "uncertain"
-    if state == "withdrawn":
-        return "superseded"
-    if state == "held":
-        return "held"
-    if state == "returned":
-        return "returned"
-    return str(state or "pending")
-
-
-def _counter_tx(tx, key: str, at: int) -> int:
-    tx.execute("INSERT INTO desk_counters VALUES (?,1,NULL,?) ON CONFLICT(key) DO UPDATE"
-               " SET value=value+1, updated_at_ms=excluded.updated_at_ms", (key, at))
-    return tx.execute("SELECT value FROM desk_counters WHERE key=?", (key,)).fetchone()[0]
-
-
-def _advance_ruling_tx(tx, ruling_id: str, at: int) -> None:
+def _advance_ruling_tx(tx: Any, ruling_id: str, at_ms: int) -> int:
     """Source mutation and its witness commit together. No UPDATE or DELETE of earlier witnesses."""
-    seq = _counter_tx(tx, "ruling_seq", at)
-    tx.execute("UPDATE desk_rulings SET updated_seq=?, updated_at_ms=MAX(updated_at_ms,?) WHERE ruling_id=?",
-               (seq, at, ruling_id))
+    seq = _counter_tx(tx, "ruling_seq", at_ms)
+    tx.execute(
+        "UPDATE desk_rulings SET updated_seq=?, updated_at_ms=MAX(updated_at_ms,?) WHERE ruling_id=?",
+        (seq, at_ms, ruling_id),
+    )
     row = tx.execute("SELECT * FROM desk_rulings WHERE ruling_id=?", (ruling_id,)).fetchone()
-    fate = tx.execute("SELECT * FROM desk_ruling_fates WHERE ruling_id=? ORDER BY fate_seq DESC LIMIT 1",
-                      (ruling_id,)).fetchone()
-    prev = tx.execute("SELECT text_value FROM desk_counters WHERE key='ruling_chain_hash'").fetchone()[0]
-    chain = seq_chain_hash(prev, seq, ruling_id, canonical_l5_payload_sha256(row, tuple(fate) if fate else None))
+    fate = tx.execute(
+        "SELECT * FROM desk_ruling_fates WHERE ruling_id=? ORDER BY fate_seq DESC LIMIT 1",
+        (ruling_id,),
+    ).fetchone()
+    prev_row = tx.execute(
+        "SELECT text_value FROM desk_counters WHERE key='ruling_chain_hash'"
+    ).fetchone()
+    prev = prev_row[0] if prev_row is not None and prev_row[0] is not None else ("0" * 64)
+    chain = seq_chain_hash(
+        prev,
+        seq,
+        ruling_id,
+        canonical_l5_payload_sha256(row, tuple(fate) if fate else None),
+    )
     tx.execute("INSERT INTO desk_seq_log VALUES (?,?)", (seq, chain))
-    tx.execute("UPDATE desk_counters SET text_value=?, updated_at_ms=? WHERE key='ruling_chain_hash'", (chain, at))
+    tx.execute(
+        "UPDATE desk_counters SET text_value=?, updated_at_ms=? WHERE key='ruling_chain_hash'",
+        (chain, at_ms),
+    )
     tx.execute("UPDATE desk_counters SET text_value=? WHERE key='ruling_seq'", (chain,))
+    return seq
 
 
-# @beacon[
-#   id=engine-desk@mirror_mail,
-#   slice_labels=opc-desk-delivery,opc-desk-rulings,opc-engine,
-#   kind=ast,
-#   comment=Desk half of legacy Mail settlement run inside Mail's transaction (production Before, origin/main 2e344e4ea): updates desk_rulings.delivery_state and advances the millisecond sequence witness for DR-... or D-n desk:ruling:<DR-...> rows; card notices and non-Desk rows are no-ops. Inactive on staging d2/part2 where rebuilt Mail carries no desk_mirror.,
-# ]
-def mirror_mail(tx, message: Mapping[str, Any], attempt: Mapping[str, Any] | None = None) -> None:
-    """Mirror one settled ruling message onto desk_rulings inside the settlement's own transaction."""
-    ruling_id = _ruling_id_from_mail(message.get("about"), message.get("key"))
-    if ruling_id is None:
-        return
-    if tx.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='desk_rulings'").fetchone() is None:
-        return
-    if tx.execute("SELECT 1 FROM desk_rulings WHERE ruling_id=?", (ruling_id,)).fetchone() is None:
-        return
-    projected = project_delivery_state(message, attempt)
-    stamp = (message.get("settled_at") or message.get("delivered_at") or message.get("updated_at")
-             or time.time())
-    at_ms = round(float(stamp) * 1000)
-    tx.execute("UPDATE desk_rulings SET delivery_state=? WHERE ruling_id=?", (projected, ruling_id))
-    _advance_ruling_tx(tx, ruling_id, at_ms)
+def _next_relay_seq(tx: Any, root_id: int) -> int:
+    row = tx.execute(
+        "SELECT COALESCE(MAX(seq), 0) + 1 FROM desk_relays WHERE root_message_id = ?",
+        (root_id,),
+    ).fetchone()
+    return int(row[0])
 
 
-def _attempt_receipt(attempt: Mapping[str, Any] | None) -> str | None:
-    """Extract readable receipt text from a latest msg_attempts row's evidence column, or None when absent."""
-    if not attempt:
+def _insert_relay(
+    tx: Any,
+    *,
+    root_id: int,
+    source_id: int,
+    relay_msg_id: int,
+    from_seat: str,
+    to_seat: str,
+    transfer_kind: str,
+    relayed_by: str,
+    relayed_at: float,
+    run_id: str | None = None,
+) -> dict[str, Any]:
+    seq = _next_relay_seq(tx, root_id)
+    cur = tx.execute(
+        """INSERT INTO desk_relays (
+            root_message_id, source_message_id, relay_message_id,
+            from_seat, to_seat, transfer_kind, relayed_by, relayed_at, run_id, seq
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+        (
+            root_id,
+            source_id,
+            relay_msg_id,
+            from_seat,
+            to_seat,
+            transfer_kind,
+            relayed_by,
+            relayed_at,
+            run_id,
+            seq,
+        ),
+    )
+    return {
+        "id": int(cur.lastrowid),
+        "root_message_id": root_id,
+        "source_message_id": source_id,
+        "relay_message_id": relay_msg_id,
+        "from_seat": from_seat,
+        "to_seat": to_seat,
+        "transfer_kind": transfer_kind,
+        "relayed_by": relayed_by,
+        "relayed_at": relayed_at,
+        "run_id": run_id,
+        "seq": seq,
+    }
+
+
+def _room_ok(res: Mapping[str, Any]) -> dict[str, Any]:
+    if not res.get("ok"):
+        raise StateRefused(str(res.get("code") or "room_error"), str(res.get("message") or "Room read failed"))
+    return dict(res)
+
+
+def _room_over(store: Store) -> Any:
+    from ..room import Room
+
+    return Room.over(store)
+
+
+def _active_answer_in_tx(room: Any, root_id: int, *, tx: Any) -> dict[str, Any] | None:
+    """Resolve active answer for root_id via Room.active_answer_for + Room.messages(supersedes=...) (CQ-2)."""
+    ans = room.active_answer_for(root_id, tx=tx)
+    if not ans["ok"]:
+        if ans.get("code") == "not_found":
+            return None
+        raise StateRefused(str(ans["code"]), str(ans["message"]))
+    cur = ans.get("data")
+    if cur is None:
         return None
-    raw = attempt.get("evidence")
-    if raw is None:
+    visited: set[int] = {int(cur["id"])}
+    while True:
+        sup = _room_ok(room.messages(supersedes=int(cur["id"]), tx=tx))
+        items = sup.get("items") or []
+        if not items:
+            break
+        fresh = [item for item in items if int(item["id"]) not in visited]
+        if not fresh:
+            break
+        non_returned = [item for item in fresh if item.get("state") != "returned"]
+        nxt = non_returned[-1] if non_returned else fresh[-1]
+        visited.add(int(nxt["id"]))
+        cur = nxt
+    if cur.get("state") == "returned":
         return None
-    text = str(raw)
-    if not text.strip():
-        return None
-    try:
-        parsed = json.loads(text)
-    except ValueError:
-        return text
-    if isinstance(parsed, Mapping):
-        for key in ("receipt_text", "receipt"):
-            value = parsed.get(key)
-            if isinstance(value, str) and value:
-                return value
-    return text
+    return cur
+
+
+def _root_row_via_room(room: Any, mid: int, *, reader: Any) -> dict[str, Any]:
+    """Return root message row for `mid` using bounded Room.message lookups (follows carry_of at most once)."""
+    m_row = _room_ok(room.message(mid, tx=reader))["data"]
+    carry_of = m_row.get("carry_of")
+    if carry_of is None:
+        return m_row
+    return _room_ok(room.message(int(carry_of), tx=reader))["data"]
+
+
+def _normalize_ruling_components(
+    payload: Mapping[str, Any],
+    *,
+    root_id: int,
+    item_ref: str,
+    deliver: str,
+    found_answer_id: int | None,
+    revises: str | None,
+    grill: Mapping[str, Any] | None,
+) -> dict[str, Any]:
+    """Build normalized persisted ruling fields for canonical insert and exact-match idempotency checks."""
+    p = dict(payload)
+    item_meta_in = p.get("item") if isinstance(p.get("item"), Mapping) else {}
+    raw_prog = p.get("program_ap")
+    if raw_prog is None:
+        raw_prog = item_meta_in.get("program")
+    if raw_prog is None:
+        raw_prog = p.get("program")
+    program_ap = str(raw_prog).strip() if isinstance(raw_prog, str) and raw_prog.strip() else None
+    inbox_n = p.get("inbox_n")
+    if inbox_n is None:
+        inbox_n = item_meta_in.get("inbox_n")
+
+    show_dan = None if p.get("show_dan") is None else int(bool(p["show_dan"]))
+    undoable = None if p.get("undoable") is None else int(bool(p["undoable"]))
+    bar_met = None if p.get("bar_met") is None else int(bool(p["bar_met"]))
+    attention = p.get("attention")
+    if attention is not None:
+        if isinstance(attention, bool) or not isinstance(attention, int) or attention not in (1, 2, 3):
+            raise StateRefused("invalid_argument", f"attention must be 1, 2, or 3, got {attention!r}")
+    bar_json = _json(p["bar"]) if p.get("bar") is not None else None
+
+    eff_grill = dict(grill) if grill is not None else (
+        dict(p["grill"]) if isinstance(p.get("grill"), Mapping) else None
+    )
+    grill_json = _json(eff_grill) if eff_grill is not None else None
+
+    waiting_json = _json(p.get("waiting") if p.get("waiting") is not None else {})
+    gate1_json = _json(p.get("gate1") if p.get("gate1") is not None else {})
+    see_also_json = _json(p.get("see_also") if p.get("see_also") is not None else [])
+    canonical_item = dict(item_meta_in) if item_meta_in else {
+        "ref": item_ref,
+        "root_message_id": root_id,
+        "inbox_n": inbox_n,
+        "program": program_ap,
+    }
+    item_meta_json = _json(canonical_item)
+
+    known = {
+        "id",
+        "state",
+        "outcome",
+        "item",
+        "written",
+        "bar",
+        "bar_met",
+        "undoable",
+        "show_dan",
+        "attention",
+        "title",
+        "question",
+        "ruling",
+        "recommend",
+        "waiting",
+        "gate1",
+        "grill",
+        "see_also",
+        "notes",
+        "rests_on",
+        "program",
+        "program_ap",
+        "inbox_n",
+        "root_message_id",
+        "deliver",
+        "answer_message_id",
+        "found_answer_id",
+        "revises",
+        "ruling_message_id",
+        "report_ap",
+        "pre_c7_report",
+        "legacy_imported",
+        "sent",
+        "fate",
+    }
+    extra = {k: v for k, v in p.items() if k not in known}
+    extra_json = _json(extra)
+
+    notes_rows: list[dict[str, Any]] = []
+    for index, raw_note in enumerate(p.get("notes") or (), 1):
+        n = dict(raw_note)
+        notes_rows.append({
+            "note_n": int(n.get("n", index)),
+            "basis": str(n["basis"]),
+            "load_bearing": int(bool(n.get("load_bearing", False))),
+            "level": n.get("level"),
+            "q": n.get("q"),
+            "a": n.get("a"),
+            "quote": n.get("quote"),
+            "ref": n.get("ref"),
+            "date_text": n.get("date_text"),
+            "pointer": n.get("pointer"),
+            "checked_at": n.get("checked_at"),
+        })
+
+    evidence_rows: list[dict[str, Any]] = []
+    for index, raw_ev in enumerate(p.get("rests_on") or (), 1):
+        e = dict(raw_ev)
+        evidence_rows.append({
+            "seq": index,
+            "ref": e.get("ref"),
+            "level": e.get("level"),
+            "effective_level": e.get("effective_level"),
+            "climbs_to": e.get("climbs_to"),
+            "said_at": e.get("said_at"),
+            "age_days": e.get("age_days"),
+            "current": None if e.get("current") is None else int(bool(e["current"])),
+            "verified": None if e.get("verified") is None else int(bool(e["verified"])),
+        })
+
+    return {
+        "item_ref": item_ref,
+        "inbox_n": inbox_n,
+        "program_ap": program_ap,
+        "outcome": p["outcome"],
+        "deliver": deliver,
+        "bar_json": bar_json,
+        "bar_met": bar_met,
+        "undoable": undoable,
+        "show_dan": show_dan,
+        "attention": attention,
+        "found_answer_id": found_answer_id,
+        "revises": revises,
+        "grill_json": grill_json,
+        "title": p.get("title"),
+        "question": p.get("question"),
+        "ruling_text": p.get("ruling"),
+        "recommend": p.get("recommend"),
+        "waiting_json": waiting_json,
+        "gate1_json": gate1_json,
+        "see_also_json": see_also_json,
+        "item_meta_json": item_meta_json,
+        "extra_json": extra_json,
+        "notes": notes_rows,
+        "evidence": evidence_rows,
+    }
+
+
+def _ruling_canonical_fingerprint(
+    row: Mapping[str, Any],
+    body: Mapping[str, Any] | None,
+    notes: Sequence[Mapping[str, Any]],
+    evidence: Sequence[Mapping[str, Any]],
+    msg_body: str | None,
+) -> dict[str, Any]:
+    b = dict(body or {})
+    return {
+        "deliver": row.get("deliver"),
+        "outcome": row.get("outcome"),
+        "program_ap": row.get("program_ap"),
+        "show_dan": row.get("show_dan"),
+        "attention": row.get("attention"),
+        "undoable": row.get("undoable"),
+        "bar_json": row.get("bar_json"),
+        "bar_met": row.get("bar_met"),
+        "revises": row.get("revises"),
+        "found_answer_id": row.get("found_answer_id"),
+        "grill_json": row.get("grill_json"),
+        "title": b.get("title"),
+        "question": b.get("question"),
+        "ruling_text": b.get("ruling_text"),
+        "recommend": b.get("recommend"),
+        "waiting_json": b.get("waiting_json"),
+        "gate1_json": b.get("gate1_json"),
+        "see_also_json": b.get("see_also_json"),
+        "notes": [
+            {k: n.get(k) for k in ("note_n", "basis", "load_bearing", "level", "q", "a", "quote", "ref", "date_text", "pointer", "checked_at")}
+            for n in notes
+        ],
+        "evidence": [
+            {k: e.get(k) for k in ("seq", "ref", "level", "effective_level", "climbs_to", "said_at", "age_days", "current", "verified")}
+            for e in evidence
+        ],
+        "msg_body": msg_body,
+    }
 
 
 # @beacon[
 #   id=engine-desk@ruling_to_dict,
 #   slice_labels=opc-desk-rulings,opc-engine,opc-memory,
 #   kind=ast,
-#   comment=Projects normalized hot and cold rows into the legacy Desk history ruling shape: item and written identity; notes and evidence; current sent receipt and report; accumulated fate fields and preserved extra keys. No database reads or secondary authority.,
+#   comment=Projects normalized Desk v4 ruling rows and child tables into the ruling dictionary (root_message_id, deliver, answer/found/ruling message ids, revises, report_ap, grill, read-only pre_c7_report; zero delivery_state or level default). No database reads or secondary authority.,
 # ]
-def ruling_to_dict(row, bodies, notes, evidence, fates, delivery) -> dict:
-    """Legacy YAML/JSON shape consumed by desk history and the Manager App, without SQL metadata keys."""
+def ruling_to_dict(
+    row: Mapping[str, Any],
+    bodies: Mapping[str, Any] | None,
+    notes: Sequence[Mapping[str, Any]],
+    evidence: Sequence[Mapping[str, Any]],
+    fates: Sequence[Mapping[str, Any]],
+    message: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Desk v4 ruling dictionary projected strictly from stored rows (no delivery_state, no default level)."""
     r, b = dict(row), dict(bodies or {})
     out = _load(b.get("extra_json"), {})
     out.update(id=r["ruling_id"], state=r["state"], outcome=r["outcome"])
-    out.setdefault("level", 5)
-    for key, col in (("title", "title"), ("question", "question"), ("ruling", "ruling_text"),
-                     ("recommend", "recommend")):
+    for key, col in (
+        ("title", "title"),
+        ("question", "question"),
+        ("ruling", "ruling_text"),
+        ("recommend", "recommend"),
+    ):
         out[key] = b.get(col)
-    for key, col, default in (("waiting", "waiting_json", {}), ("gate1", "gate1_json", {}),
-                              ("grill", "grill_json", {}), ("see_also", "see_also_json", [])):
+    for key, col, default in (
+        ("waiting", "waiting_json", {}),
+        ("gate1", "gate1_json", {}),
+        ("see_also", "see_also_json", []),
+    ):
         out[key] = _load(b.get(col), default)
-    out["item"] = _load(b.get("item_meta_json"), {
-        "ref": r["item_ref"], "inbox_n": r.get("inbox_n"), "program": r.get("program_ap")})
-    out["written"] = {"by": r.get("written_by"), "desk": r.get("desk_label"), "run": r["run_id"],
-                      "at": _iso(r["written_at_ms"])}
+    grill_raw = r.get("grill_json") if r.get("grill_json") is not None else b.get("grill_json")
+    out["grill"] = _load(grill_raw, {})
+    out["item"] = _load(
+        b.get("item_meta_json"),
+        {"ref": r["item_ref"], "inbox_n": r.get("inbox_n"), "program": r.get("program_ap")},
+    )
+    out["written"] = {
+        "by": r.get("written_by"),
+        "desk": r.get("desk_label"),
+        "run": r["run_id"],
+        "at": _iso(r["written_at_ms"]),
+    }
     out["bar"] = _load(r.get("bar_json"), None)
     for key in ("bar_met", "undoable", "show_dan"):
         if r.get(key) is not None:
             out[key] = bool(r[key])
     if r.get("attention") is not None:
         out["attention"] = r["attention"]
+    out["root_message_id"] = r.get("root_message_id")
+    out["deliver"] = r.get("deliver")
+    out["answer_message_id"] = r.get("answer_message_id")
+    out["found_answer_id"] = r.get("found_answer_id")
+    out["revises"] = r.get("revises")
+    out["ruling_message_id"] = r.get("ruling_message_id")
+    out["report_ap"] = r.get("report_ap")
+    out["legacy_imported"] = bool(r.get("legacy_imported"))
+    if r.get("pre_c7_report") is not None:
+        out["pre_c7_report"] = _load(r.get("pre_c7_report"), None)
     out["notes"] = []
     for raw in notes:
         n = dict(raw)
-        note = {"n": n["note_n"], "basis": n["basis"], "load_bearing": bool(n["load_bearing"]),
-                "q": n.get("q"), "a": n.get("a")}
-        note.update({k: n[k] for k in ("level", "quote", "ref", "date_text", "pointer", "checked_at")
-                     if n.get(k) is not None})
+        note = {
+            "n": n["note_n"],
+            "basis": n["basis"],
+            "load_bearing": bool(n["load_bearing"]),
+            "q": n.get("q"),
+            "a": n.get("a"),
+        }
+        note.update({
+            k: n[k]
+            for k in ("level", "quote", "ref", "date_text", "pointer", "checked_at")
+            if n.get(k) is not None
+        })
         out["notes"].append(note)
     out["rests_on"] = []
     for raw in evidence:
@@ -436,28 +583,34 @@ def ruling_to_dict(row, bodies, notes, evidence, fates, delivery) -> dict:
             if key in piece:
                 piece[key] = bool(piece[key])
         out["rests_on"].append(piece)
-    fate = {"answered_by": None, "confirmed_by": None, "overruled_by": None, "wiped": None, "note": None,
-            **out.get("fate", {})}
+    fate = {
+        "answered_by": None,
+        "confirmed_by": None,
+        "overruled_by": None,
+        "wiped": None,
+        "note": None,
+        **out.get("fate", {}),
+    }
     for raw in fates:
         f = dict(raw)
-        key = {"close": "answered_by", "confirm": "confirmed_by", "overrule": "overruled_by", "wipe": "wiped"}[f["command"]]
+        key = {
+            "close": "answered_by",
+            "confirm": "confirmed_by",
+            "overrule": "overruled_by",
+            "wipe": "wiped",
+        }[f["command"]]
         fate[key] = f.get("by_turn") or _iso(f["at_ms"])
         fate["note"] = f.get("note")
     out["fate"] = fate
-    sent = {"at": _iso(r["written_at_ms"]), "to": None, "label": None, "via": "desk-voice",
-            **out.get("sent", {}), "state": r["delivery_state"]}
-    if delivery is not None:
-        d = dict(delivery)
-        sent.update(state=d["state"], to=d["target_address"], label=d.get("voice_label"))
-        if d.get("settled_at_ms") is not None:
-            sent["at"] = _iso(d["settled_at_ms"])
-        if d.get("receipt_text") is not None:
-            sent["receipt"] = d["receipt_text"]
-    out["sent"] = sent
-    if any(r.get(k) is not None for k in ("report_id", "report_folder", "report_opened_at_ms", "report_writer", "report_error")):
-        out["report"] = {"id": r.get("report_id"), "folder": r.get("report_folder"),
-                         "opened_at": _iso(r.get("report_opened_at_ms")), "writer": r.get("report_writer"),
-                         "error": r.get("report_error")}
+    if message is not None:
+        m = dict(message)
+        out["sent"] = {
+            "message_id": m.get("id"),
+            "key": m.get("key"),
+            "kind": m.get("kind"),
+            "to": m.get("to"),
+            "state": m.get("state"),
+        }
     return out
 
 
@@ -465,980 +618,1735 @@ def ruling_to_dict(row, bodies, notes, evidence, fates, delivery) -> dict:
 #   id=engine-desk@Desk,
 #   slice_labels=opc-desk-rulings,opc-engine,opc-memory,opc-data-map,
 #   kind=ast,
-#   comment=Desk facade over module desk in engine.sqlite3 (production Before, origin/main 2e344e4ea): indexed read_snapshot hydration (projecting legacy msg_messages/msg_attempts when present), durable offer-transfer checks via batch.confirm_offer, atomic (desk, dk, msg) ruling issuance and (desk, msg) run finish with Mail mirroring and Docket binding, caller-attested fate precedence with Mail withdrawal and docket.on_desk_fate, and immutable nonce-chained desk_seq_log witnesses. On staging d2/part2, Desk.reader() and schema v3 stay usable read-only, while _mail() (deleted Seats + legacy Mail), _confirm_offer() (deleted seats.batch), standing_call() (deleted seats.watch), and legacy (desk, msg)/(desk, dk, msg) writes are inactive pending port.,
+#   comment=Desk v4 facade over module ('desk', 'state') in engine.sqlite3: starts runs strictly via U2-P5 oc_seat.dispatch_two_tx (X8), commits rulings atomically with declared delivery/X18/desk_relays custody transfer and CQ-2 steer revisions, finishes/closes runs with surviving card notices and I-8 session closes, records attested fates preserving [ap:CRWY2E] card-close independence, manages primary/inbox relays and report_ap, computes _is_ring_root dispatcher cover bounds, and serves kept indexed readers.,
 # ]
 class Desk:
-    """Normalized Desk state. Reads return legacy ruling dictionaries; raw delivery rows retain SQL column names."""
+    """Desk v4 state authority over engine.sqlite3 (`("desk", "state")`, Room, Mail, sessions, U2-P5)."""
 
-    def __init__(self, store: Store, *, mail=None):
+    def __init__(self, store: Store, *, ensure_schema: bool = True) -> None:
         self.store = store
-        self.mail = mail
-        ensure(store)
-
-    def _mail(self):
-        """The Mail this Desk writes through: the injected one, else the store's own Desk-mirrored Mail on first use."""
-        if self.mail is None:
-            from ..msg import Mail
-            from ..seats import Seats
-            self.mail = Mail(self.store, Seats(self.store), desk_mirror=mirror_mail)
-        return self.mail
+        if ensure_schema:
+            ensure(store)
 
     @classmethod
-    def open(cls, path=None) -> "Desk":
+    def open(cls, path: Any = None) -> "Desk":
         store = Store.open(path)
         try:
-            return cls(store)
+            return cls(store, ensure_schema=True)
         except BaseException:
             store.close()
             raise
 
     @classmethod
-    def reader(cls, path=None) -> "Desk":
+    def reader(cls, path: Any = None) -> "Desk":
         store = Store.reader(path)
         try:
-            return cls(store)
+            return cls(store, ensure_schema=False)
         except BaseException:
             store.close()
             raise
 
-    def close(self):
+    def close(self) -> None:
         self.store.close()
 
-    def __enter__(self):
+    def __enter__(self) -> "Desk":
         return self
 
-    def __exit__(self, *exc):
+    def __exit__(self, *exc: Any) -> None:
         self.close()
 
-    def cutover_status(self) -> tuple[int, str]:
-        with self.store.read_snapshot() as snap:
-            row = snap.read("SELECT value, text_value FROM desk_counters WHERE key='cutover_state'")[0]
-            return row["value"], row["text_value"]
-
-    def is_live(self) -> bool:
-        return self.cutover_status() == (PROTOCOL_VERSION, "live")
-
-    def require_live(self) -> None:
-        if not self.is_live():
-            raise CutoverNotLive("Desk protocol 1 is not live (temporary failure, exit 75)")
-
-    def _hydrate(self, snap, rows) -> list[dict]:
-        """All child PK lookups share the parent's snapshot; fixed-size IN batches avoid SQLite variable limits.
-
-        Each ruling's Mail delivery is read in that same snapshot: its one ``msg_messages`` row by
-        ``message_key(delivery_key)`` and that message's latest ``msg_attempts`` row, projected into ``sent`` by
-        ``ruling_to_dict``. A store that never admitted the mailbox tables simply yields no delivery (and keeps the
-        five-field ``sent``); a ruling with no ``delivery_key`` never looks."""
-        out = []
+    def _hydrate(self, reader: Any, rows: Sequence[Any]) -> list[dict[str, Any]]:
+        """Hydrate ruling rows with child tables and linked core message rows strictly via Room.message."""
+        room = _room_over(self.store)
+        out: list[dict[str, Any]] = []
         for start in range(0, len(rows), 200):
-            page = rows[start:start + 200]
-            ids = [r["ruling_id"] for r in page]
-            marks = ",".join("?" for _ in ids)
-            children = {}
-            for table, order in (("desk_ruling_bodies", "ruling_id"), ("desk_ruling_notes", "ruling_id, note_n"),
-                                 ("desk_ruling_evidence", "ruling_id, seq"), ("desk_ruling_fates", "ruling_id, fate_seq")):
-                grouped = defaultdict(list)
-                for row in snap.read(f"SELECT * FROM {table} WHERE ruling_id IN ({marks}) ORDER BY {order}", ids):
-                    grouped[row["ruling_id"]].append(dict(row))
+            page = rows[start : start + 200]
+            rids = [r["ruling_id"] for r in page]
+            marks = ",".join("?" for _ in rids)
+            children: dict[str, dict[str, list[dict[str, Any]]]] = {}
+            for table, order in (
+                ("desk_ruling_bodies", "ruling_id"),
+                ("desk_ruling_notes", "ruling_id, note_n"),
+                ("desk_ruling_evidence", "ruling_id, seq"),
+                ("desk_ruling_fates", "ruling_id, fate_seq"),
+            ):
+                grouped: dict[str, list[dict[str, Any]]] = defaultdict(list)
+                for crow in _query_rows(
+                    reader,
+                    f"SELECT * FROM {table} WHERE ruling_id IN ({marks}) ORDER BY {order}",
+                    rids,
+                ):
+                    grouped[crow["ruling_id"]].append(dict(crow))
                 children[table] = grouped
-            dkeys = list(dict.fromkeys(message_key(r["delivery_key"]) for r in page if r["delivery_key"]))
-            msg_by_key: dict[str, dict] = {}
-            attempt_by_msg: dict[int, dict] = {}
-            if dkeys:
-                m_marks = ",".join("?" for _ in dkeys)
-                try:
-                    m_rows = snap.read(f"SELECT * FROM msg_messages WHERE key IN ({m_marks})", dkeys)
-                except sqlite3.OperationalError:   # the mailbox tables are not there yet: the ruling stands alone
-                    m_rows = []
-                msg_by_key = {str(m["key"]): dict(m) for m in m_rows}
-                mids = [int(m["id"]) for m in m_rows]
-                if mids:
-                    a_marks = ",".join("?" for _ in mids)
-                    try:
-                        a_rows = snap.read(
-                            f"SELECT * FROM msg_attempts WHERE message IN ({a_marks}) ORDER BY message, n DESC",
-                            mids)
-                    except sqlite3.OperationalError:
-                        a_rows = []
-                    for a in a_rows:
-                        mid = int(a["message"])
-                        if mid not in attempt_by_msg:
-                            attempt_by_msg[mid] = dict(a)
             for row in page:
                 rid = row["ruling_id"]
-                body = children["desk_ruling_bodies"][rid]
-                body_row = body[0] if body else None
-                delivery = None
-                if row["delivery_key"]:
-                    msg = msg_by_key.get(message_key(row["delivery_key"]))
-                    if msg is not None:
-                        attempt = attempt_by_msg.get(int(msg["id"]))
-                        extra = _load(body_row.get("extra_json"), {}) if body_row else {}
-                        extra_sent = (extra.get("sent") if isinstance(extra, dict)
-                                      and isinstance(extra.get("sent"), dict) else {})
-                        label = (extra_sent.get("label") if extra_sent.get("label") is not None
-                                 else row["desk_label"])
-                        receipt_text = _attempt_receipt(attempt)
-                        if receipt_text is None:
-                            receipt_text = extra_sent.get("receipt")
-                        settled_s = (msg["settled_at"] if msg["settled_at"] is not None
-                                     else msg["delivered_at"])
-                        delivery = {"state": row["delivery_state"],
-                                    "target_address": msg["recipient"] or msg["delivered_to"],
-                                    "voice_label": label,
-                                    "settled_at_ms": (round(float(settled_s) * 1000)
-                                                      if settled_s is not None else None),
-                                    "receipt_text": receipt_text}
-                result = ruling_to_dict(row, body_row, children["desk_ruling_notes"][rid],
-                                        children["desk_ruling_evidence"][rid], children["desk_ruling_fates"][rid],
-                                        delivery)
-                out.append(result)
+                body_list = children["desk_ruling_bodies"][rid]
+                body_row = body_list[0] if body_list else None
+                linked_msg = None
+                msg_id = row["answer_message_id"] if row["answer_message_id"] is not None else row["ruling_message_id"]
+                if msg_id is not None:
+                    m_res = room.message(int(msg_id), tx=reader)
+                    if m_res.get("ok"):
+                        linked_msg = m_res["data"]
+                out.append(
+                    ruling_to_dict(
+                        row,
+                        body_row,
+                        children["desk_ruling_notes"][rid],
+                        children["desk_ruling_evidence"][rid],
+                        children["desk_ruling_fates"][rid],
+                        linked_msg,
+                    )
+                )
         return out
 
-    def _read(self, sql, args=()):
+    def _read(self, sql: str, args: Sequence[Any] = ()) -> list[dict[str, Any]]:
         with self.store.read_snapshot() as snap:
             return self._hydrate(snap, snap.read(sql, args))
 
-    def open_cards(self, *, include_all_cards: bool = False) -> list[dict]:
+    # ------------------------------------------------------------------ Kept Desk readers
+
+    def open_cards(self, *, include_all_cards: bool = False) -> list[dict[str, Any]]:
         if include_all_cards:
-            return self._read(PARENT_SQL + " WHERE r.outcome IN ('to-dan','to-manager') AND r.state != 'wiped'"
-                              " ORDER BY r.written_at_ms, r.ruling_id")
+            return self._read(
+                PARENT_SQL
+                + " WHERE r.outcome IN ('to-dan','to-manager') AND r.state != 'wiped'"
+                + " ORDER BY r.written_at_ms, r.ruling_id"
+            )
         return self._read(OPEN_CARDS_SQL)
 
-    def settled_since(self, since_ms: int) -> list[dict]:
+    def settled_since(self, since_ms: int) -> list[dict[str, Any]]:
         return self._read(SETTLED_SQL, (since_ms,))
 
-    def history(self, *, since_ms: int | None = None, ruling_id: str | None = None) -> list[dict]:
+    def history(self, *, since_ms: int | None = None, ruling_id: str | None = None) -> list[dict[str, Any]]:
         if ruling_id is not None:
             row = self.ruling_by_id(ruling_id)
             return [row] if row is not None else []
         sql = PARENT_SQL + " INDEXED BY desk_rulings_written_at"
-        return self._read(sql + (" WHERE written_at_ms >= ?" if since_ms is not None else "")
-                          + " ORDER BY written_at_ms DESC, ruling_id DESC", (since_ms,) if since_ms is not None else ())
+        return self._read(
+            sql
+            + (" WHERE written_at_ms >= ?" if since_ms is not None else "")
+            + " ORDER BY written_at_ms DESC, ruling_id DESC",
+            (since_ms,) if since_ms is not None else (),
+        )
 
-    def ruling_by_id(self, ruling_id: str) -> dict | None:
+    def ruling_by_id(self, ruling_id: str) -> dict[str, Any] | None:
         rows = self._read(BY_ID_SQL, (ruling_id,))
         return rows[0] if rows else None
 
-    def run_rulings(self, run_id: str) -> list[dict]:
+    def run_rulings(self, run_id: str) -> list[dict[str, Any]]:
         return self._read(RUN_SQL, (run_id,))
 
-    def fates_for(self, ruling_id: str) -> list[dict]:
+    def fates_for(self, ruling_id: str) -> list[dict[str, Any]]:
         with self.store.read_snapshot() as snap:
-            return [dict(r) for r in snap.read(
-                "SELECT * FROM desk_ruling_fates WHERE ruling_id=? ORDER BY fate_seq", (ruling_id,))]
+            return [
+                dict(r)
+                for r in snap.read(
+                    "SELECT * FROM desk_ruling_fates WHERE ruling_id=? ORDER BY fate_seq",
+                    (ruling_id,),
+                )
+            ]
 
-    def changes_since(self, after_seq: int, *, limit: int = 200) -> tuple[list[dict], int, str | None, str]:
+    def changes_since(
+        self,
+        after_seq: int,
+        *,
+        limit: int = 200,
+    ) -> tuple[list[dict[str, Any]], int, str | None, str]:
         with self.store.read_snapshot() as snap:
             rows = snap.read(CHANGES_SQL, (after_seq, limit))
-            counters = {r["key"]: r for r in snap.read(
-                "SELECT * FROM desk_counters WHERE key IN ('ruling_seq','store_id')")}
-            end = rows[-1]["updated_seq"] if rows else counters["ruling_seq"]["value"]
+            counters = {
+                r["key"]: r
+                for r in snap.read(
+                    "SELECT * FROM desk_counters WHERE key IN ('ruling_seq','store_id')"
+                )
+            }
+            end = int(rows[-1]["updated_seq"]) if rows else int(counters["ruling_seq"]["value"])
             witness = snap.read("SELECT chain_hash FROM desk_seq_log WHERE seq=?", (end,))
             chain = witness[0][0] if witness else ("0" * 64 if end == 0 else None)
-            return self._hydrate(snap, rows), end, chain, counters["store_id"]["text_value"]
+            return self._hydrate(snap, rows), end, chain, str(counters["store_id"]["text_value"])
 
-    def eligible_page(self, cutoff_ms: int, *, after_ms: int = 0, after_id: str = "", limit: int = 200) -> list[dict]:
+    def eligible_page(
+        self,
+        cutoff_ms: int,
+        *,
+        after_ms: int = 0,
+        after_id: str = "",
+        limit: int = 200,
+    ) -> list[dict[str, Any]]:
         """Caller supplies the L5 cutoff (730 days in D-3); no local age policy and no witness pruning."""
         return self._read(ELIGIBLE_SQL, (cutoff_ms, after_ms, after_id, limit))
 
     def seq_witness(self, seq: int) -> tuple[str, int, str | None, str | None]:
         with self.store.read_snapshot() as snap:
-            counters = {r["key"]: r for r in snap.read(
-                "SELECT * FROM desk_counters WHERE key IN ('ruling_seq','ruling_chain_hash','store_id')")}
+            counters = {
+                r["key"]: r
+                for r in snap.read(
+                    "SELECT * FROM desk_counters WHERE key IN ('ruling_seq','ruling_chain_hash','store_id')"
+                )
+            }
             row = snap.read("SELECT chain_hash FROM desk_seq_log WHERE seq=?", (seq,))
-            return (counters["store_id"]["text_value"], counters["ruling_seq"]["value"],
-                    row[0][0] if row else ("0" * 64 if seq == 0 else None),
-                    counters["ruling_chain_hash"]["text_value"])
-
-    def _counter(self, tx, key: str, at: int) -> int:
-        return _counter_tx(tx, key, at)
-
-    def _advance_ruling(self, tx, ruling_id: str, at: int) -> None:
-        """Source mutation and its witness commit together. No UPDATE or DELETE of earlier witnesses."""
-        _advance_ruling_tx(tx, ruling_id, at)
+            return (
+                str(counters["store_id"]["text_value"]),
+                int(counters["ruling_seq"]["value"]),
+                row[0][0] if row else ("0" * 64 if seq == 0 else None),
+                counters["ruling_chain_hash"]["text_value"],
+            )
 
     def allocate_desk_label(self, now_ms: int | None = None) -> str:
         with self.store.write("desk") as tx:
-            return f"Desk-{self._counter(tx, 'desk_label', _now(now_ms)):03d}"
+            return f"Desk-{_counter_tx(tx, 'desk_label', _now_ms(now_ms)):03d}"
 
-    def create_run(self, run_id: str, desk_label: str | None = None, batch_id: str | None = None,
-                   items: Sequence[dict] = (), *, state: str = "starting", desk_session: str | None = None,
-                   proxy_session: str | None = None, proxy_round: int = 0, proxy_round_completed: int = 0,
-                   offer: dict | None = None, offer_role: str | None = None, offer_batch: str | None = None,
-                   offer_token: str | None = None, offer_accepted_at_ms: int | None = None,
-                   first_input_uuid: str | None = None, creator_pid: int | None = None,
-                   creator_start_ticks: str | None = None, mode_by_program: dict | None = None,
-                   why: str | None = None, now_ms: int | None = None, docket=None) -> dict:
-        at, offer = _now(now_ms), offer or {}
-
-        @contextmanager
-        def _tx():
-            if docket is not None:
-                with self.store.write(("desk", "dk")) as tx:
-                    yield tx
-            else:
-                with self.store.write("desk") as tx:
-                    yield tx
-
-        with _tx() as tx:
-            _insert(tx, "desk_runs", dict(run_id=run_id, desk_label=desk_label, batch_id=batch_id, state=state,
-                desk_session=desk_session, proxy_session=proxy_session, proxy_round=proxy_round,
-                proxy_round_completed=proxy_round_completed, offer_role=offer_role or offer.get("role"),
-                offer_batch=offer_batch or offer.get("batch"), offer_token=offer_token or offer.get("token"),
-                offer_accepted_at_ms=offer_accepted_at_ms, first_input_uuid=first_input_uuid,
-                creator_pid=creator_pid, creator_start_ticks=creator_start_ticks, started_at_ms=at, why=why,
-                mode_by_program_json=_json(mode_by_program) if mode_by_program is not None else None))
-            for item in items:
-                did = item.get("decision_id")
-                if docket is not None and int(item.get("accepted", True)) == 1 and did is None:
-                    item_ref = item.get("ref", item.get("item_ref"))
-                    message_id = item.get("message_id")
-                    message_id = message_id if isinstance(message_id, int) else None
-                    opened = docket.open(
-                        asker=_canonical_asker(item),
-                        decider="desk",
-                        program=_program_of(item.get("program"), item.get("program_ap")),
-                        message=message_id,
-                        key=f"run:{run_id}:{item_ref}" if message_id is None else None,
-                        refs=[{"kind": "run", "ref": run_id}],
-                        now=at / 1000.0,
-                        tx=tx,
-                    )
-                    did = opened["id"]
-                _insert(tx, "desk_run_items", dict(run_id=run_id, item_ref=item.get("ref", item.get("item_ref")),
-                    inbox_n=item.get("inbox_n"), program_ap=item.get("program", item.get("program_ap")),
-                    sender=item.get("sender", item.get("from")), reply_address=item.get("reply_address"),
-                    asked_at_ms=_ms(item.get("at", item.get("asked_at_ms"))), decision_id=did,
-                    accepted=int(item.get("accepted", True)),
-                    unaccepted_why=item.get("unaccepted_why", item.get("why")),
-                    item_payload_json=_json(item)))
-            return dict(tx.execute("SELECT * FROM desk_runs WHERE run_id=?", (run_id,)).fetchone())
-
-    def update_run_state(self, run_id: str, state: str, *, desk_session: str | None = None,
-                         why: str | None = None, offer_accepted_at_ms: int | None = None,
-                         only_from: Sequence[str] | None = None,
-                         now_ms: int | None = None) -> dict:
-        """Set a run's state; ``only_from`` makes that state transition monotonic (a late launcher receipt never reopens)."""
-        with self.store.write("desk") as tx:
-            if only_from is None:
-                tx.execute("UPDATE desk_runs SET state=?, desk_session=COALESCE(?,desk_session), why=COALESCE(?,why),"
-                           " offer_accepted_at_ms=COALESCE(offer_accepted_at_ms,?) WHERE run_id=?",
-                           (state, desk_session, why, offer_accepted_at_ms, run_id))
-            else:
-                allowed = tuple(only_from)
-                if allowed:
-                    state_sql = "CASE WHEN state IN (" + ",".join("?" for _ in allowed) + ") THEN ? ELSE state END"
-                    args = (*allowed, state, desk_session, why, offer_accepted_at_ms, run_id)
-                else:
-                    state_sql, args = "state", (desk_session, why, offer_accepted_at_ms, run_id)
-                tx.execute(f"UPDATE desk_runs SET state={state_sql}, desk_session=COALESCE(?,desk_session),"
-                           " why=COALESCE(?,why), offer_accepted_at_ms=COALESCE(offer_accepted_at_ms,?)"
-                           " WHERE run_id=?", args)
-            return self._run_row(tx, run_id)
-
-    def _run_row(self, tx, run_id):
-        row = tx.execute("SELECT * FROM desk_runs WHERE run_id=?", (run_id,)).fetchone()
-        if row is None:
-            raise ValueError(f"Desk run not found: {run_id}")
-        return dict(row)
-
-    def stamp_offer_accepted(self, run_id: str, *, now_ms: int | None = None) -> bool:
-        with self.store.write("desk") as tx:
-            return bool(tx.execute("UPDATE desk_runs SET offer_accepted_at_ms=COALESCE(offer_accepted_at_ms,?),"
-                " state=CASE WHEN state='starting' THEN 'running' ELSE state END"
-                " WHERE run_id=? AND state IN ('starting','running')",
-                (_now(now_ms), run_id)).rowcount)
-
-    def confirm_offer_for_run(self, run_id: str, *, confirm_fn: Callable | None = None,
-                              now_ms: int | None = None) -> str:
-        """Transfer Seats' exact offer proof durably; never nest seats inside a desk write."""
+    def get_modes(self) -> dict[str, Any]:
         with self.store.read_snapshot() as snap:
-            rows = snap.read("SELECT * FROM desk_runs WHERE run_id=?", (run_id,))
-            if not rows:
-                raise ValueError(f"Desk run not found: {run_id}")
-            run = dict(rows[0])
-        if run["state"] == "withdrawn":
-            raise OfferWithdrawn(f"Desk offer withdrawn: {run_id}")
-        if run["offer_token"] is None or run["offer_accepted_at_ms"] is not None:
-            return "ok"
-        if confirm_fn is None:
-            from ..seats.batch import confirm_offer
-            confirm_fn = confirm_offer
-        result = confirm_fn(self.store, {"role": run["offer_role"], "batch": run["offer_batch"],
-                                        "token": run["offer_token"], "run": run_id})
-        if result == "ok":
-            if not self.stamp_offer_accepted(run_id, now_ms=now_ms):
-                with self.store.read_snapshot() as snap:
-                    current = snap.read("SELECT state FROM desk_runs WHERE run_id=?", (run_id,))[0][0]
-                if current == "withdrawn":
-                    raise OfferWithdrawn(f"Desk offer withdrawn: {run_id}")
-            return "ok"
-        if result == "withdrawn":
-            with self.store.write("desk") as tx:
-                tx.execute("UPDATE desk_runs SET state='withdrawn' WHERE run_id=? AND state IN ('starting','running')",
-                           (run_id,))
-            raise OfferWithdrawn(f"Desk offer withdrawn: {run_id}")
-        raise ValueError(f"unexpected offer confirmation outcome: {result!r}")
+            rows = snap.read("SELECT scope, bar_json, grill_mode, set_by, set_at_ms FROM desk_modes ORDER BY scope")
+            modes = {
+                r["scope"]: {"bar": _load(r["bar_json"]), "grill": r["grill_mode"]}
+                for r in rows
+            }
+            return {"default": modes.pop("default", None), "programs": modes}
 
-    def _issuance_gate(self, tx, run_id):
-        run = self._run_row(tx, run_id)
-        if run["state"] == "withdrawn" or (run["offer_token"] is not None and run["offer_accepted_at_ms"] is None):
-            raise OfferWithdrawn(f"Desk offer has no durable acceptance: {run_id}")
-        if run["state"] not in ("starting", "running"):
-            raise ValueError(f"Desk run {run_id} is {run['state']}, not active")
-        if run["state"] == "starting":
-            tx.execute("UPDATE desk_runs SET state='running' WHERE run_id=?", (run_id,))
-        return run
+    def set_mode(
+        self,
+        scope: str,
+        *,
+        bar: Sequence[int],
+        grill_mode: str,
+        caller: str | None = None,
+        env: Mapping[str, Any] | None = None,
+        now_ms: int | None = None,
+    ) -> dict[str, Any]:
+        if not isinstance(scope, str) or not scope.strip():
+            raise StateRefused("invalid_argument", "mode scope must be non-empty")
+        bar_list = [int(n) for n in bar]
+        if not bar_list or any(n < 1 or n > 6 for n in bar_list):
+            raise StateRefused("invalid_argument", f"bar must contain levels 1..6, got {bar!r}")
+        if grill_mode not in VALID_GRILL_MODES:
+            raise StateRefused(
+                "invalid_argument",
+                f"grill_mode must be one of {sorted(VALID_GRILL_MODES)}, got {grill_mode!r}",
+            )
+        at_ms = _now_ms(now_ms)
+        with self.store.write(("desk", "state")) as tx:
+            caller_row = state_sessions.check_caller(tx, caller, env)
+            cid = caller_row["id"]
+            if not (
+                state_sessions.holds(tx, cid, "role:primary")
+                or state_sessions.holds(tx, cid, "role:desk")
+            ):
+                raise StateRefused(
+                    "no_authority",
+                    f"caller {cid!r} holds neither role:primary nor role:desk for set_mode",
+                )
+            tx.execute(
+                """INSERT INTO desk_modes (scope, bar_json, grill_mode, set_by, set_at_ms)
+                   VALUES (?, ?, ?, ?, ?)
+                   ON CONFLICT(scope) DO UPDATE SET
+                     bar_json = excluded.bar_json,
+                     grill_mode = excluded.grill_mode,
+                     set_by = excluded.set_by,
+                     set_at_ms = excluded.set_at_ms""",
+                (scope.strip(), _json(bar_list), grill_mode, cid, at_ms),
+            )
+            return {"scope": scope.strip(), "bar": bar_list, "grill": grill_mode, "set_by": cid, "set_at_ms": at_ms}
 
-    def _existing(self, snap, run_id, item_ref):
-        rows = snap.read("SELECT ruling_id FROM desk_run_items WHERE run_id=? AND item_ref=?", (run_id, item_ref))
-        if not rows or rows[0][0] is None:
-            return None
-        rid = rows[0][0]
-        ruling = self._hydrate(snap, snap.read(BY_ID_SQL, (rid,)))[0]
-        message = None
-        delivery_key = snap.read("SELECT delivery_key FROM desk_rulings WHERE ruling_id=?", (rid,))[0][0]
-        if delivery_key:
+    # ------------------------------------------------------------------ Run start via U2-P5 (CQ-3 / X8)
+
+    # @beacon[
+    #   id=engine-desk@Desk.start_run,
+    #   slice_labels=opc-desk-rulings,opc-engine,opc-data-map,
+    #   kind=ast,
+    #   comment=Starts one Desk batch run strictly through U2-P5 oc_seat.dispatch_two_tx (zero Desk-local Tx1/Tx2): Pre-Tx1 validates passed role:desk messages rejecting ring roots (_is_ring_root), exhausts desk_relays, skips done pairs (returning all_items_already_done), checks item_claimed, collects prior_released_run_id, and delegates Tx1+Tx2 (M1, covered:M1 ring to role:desk, F6 X8 hook) to dispatch_two_tx.,
+    # ]
+    def start_run(
+        self,
+        caller: str | None,
+        from_messages: Sequence[int | str],
+        *,
+        run_id: str | None = None,
+        desk_label: str | None = None,
+        mode_by_program: Mapping[str, Any] | None = None,
+        engine: str = "opencode",
+        socket: str | None = None,
+        requested_model: str | None = None,
+        requested_ladder: str | None = None,
+        requested_rung: str | None = None,
+        variant: str | None = None,
+        title: str | None = None,
+        agent: str | None = None,
+        target: float | None = None,
+        compose_m1_fn: Callable[..., str] | None = None,
+        m1_body: str | None = None,
+        host: Any = None,
+        catalog: Mapping[str, Any] | None = None,
+        no_wait: bool = True,
+        env: Mapping[str, Any] | None = None,
+        now: float | None = None,
+    ) -> dict[str, Any]:
+        """Validate batch items via Room, then start one fresh `desk-run` session via U2-P5 `dispatch_two_tx`."""
+        if not from_messages:
+            raise StateRefused("invalid_argument", "from_messages must be non-empty")
+
+        ts = _now_s(now)
+        room = _room_over(self.store)
+
+        if caller is not None:
+            caller_id = caller
+        else:
             try:
-                found = snap.read("SELECT * FROM msg_messages WHERE key=?", (message_key(delivery_key),))
-                message = dict(found[0]) if found else None
-            except Exception:  # noqa: BLE001 — the mailbox table is not there yet: the ruling stands alone
-                message = None
-        return ruling, message, False
+                caller_id = identity.session_identity(env)
+            except identity.IdentityRefused as err:
+                raise StateRefused(err.code, err.message) from None
 
-    def commit_ruling(self, run_id: str, item_ref: str, ruling_payload: dict, *, delivery: dict | None = None,
-                      confirm_fn: Callable | None = None, now_ms: int | None = None,
-                      docket=None, mail=None) -> tuple[dict, dict | None, bool]:
-        """Existing item wins before either offer or active-run gates, including a finished run's retry.
-
-        A delivering outcome needs a live Mail authority before anything is written; the Desk rows and the one outbox
-        message then commit together in a single ("desk","msg") transaction, so there is never a ruling without its
-        message, nor a message without its ruling. With a docket wired the write set widens to ("desk","dk","msg"): a
-        run item with no decision opens one inside the same transaction, an instructing ruling carries the docket
-        revision header and binds ``about=decision_id``, a fenced revision withdraws as ``fenced``, superseded pending
-        instructions are withdrawn with the supersedes notice in that transaction, and a card's decider is updated."""
+        # Pre-Tx1 Room check (Design §5.4.4).
         with self.store.read_snapshot() as snap:
-            existing = self._existing(snap, run_id, item_ref)
-            if existing is not None:
-                return existing
-        at = _now(now_ms)
-        outcome = ruling_payload["outcome"]
-        kind = ("ruling_to_program" if outcome in ("settled", "going-ahead", "decided", "returned")
-                else "ruling_to_manager" if outcome == "to-manager" else None)
-        if kind is not None and delivery is None:
-            raise ValueError(f"{outcome} requires a delivery payload")
-        mail = mail if mail is not None else (self._mail() if kind is not None else None)
-        if mail is not None:
-            mail.require_live()
-
-        @contextmanager
-        def _tx():
-            if docket is not None and mail is not None:
-                with self.store.write(("desk", "dk", "msg")) as opened:
-                    yield opened
-            elif docket is not None:
-                with self.store.write(("desk", "dk")) as opened:
-                    yield opened
-            elif mail is not None:
-                with self.store.write(("desk", "msg")) as opened:
-                    yield opened
-            else:
-                with self.store.write("desk") as opened:
-                    yield opened
-
-        self.confirm_offer_for_run(run_id, confirm_fn=confirm_fn, now_ms=at)
-        with _tx() as tx:
-            with self.store.read_snapshot() as snap:
-                existing = self._existing(snap, run_id, item_ref)
-                if existing is not None:
-                    return existing
-            run = self._issuance_gate(tx, run_id)
-            item = tx.execute("SELECT * FROM desk_run_items WHERE run_id=? AND item_ref=?", (run_id, item_ref)).fetchone()
-            if item is None or item["accepted"] != 1:
-                raise ValueError(f"accepted Desk item not found: {run_id} / {item_ref}")
-            item_meta = _load(item["item_payload_json"], {})
-            did = item["decision_id"]
-            if docket is not None and did is None:
-                message_id = item_meta.get("message_id")
-                message_id = message_id if isinstance(message_id, int) else None
-                asker_item = {**item_meta,
-                              "reply_address": item["reply_address"] or item_meta.get("reply_address"),
-                              "program": item["program_ap"] or item_meta.get("program"),
-                              "program_ap": item["program_ap"] or item_meta.get("program_ap")}
-                opened = docket.open(
-                    asker=_canonical_asker(asker_item),
-                    decider="desk",
-                    program=_program_of(item["program_ap"], item_meta.get("program")),
-                    message=message_id,
-                    key=f"run:{run_id}:{item_ref}",
-                    refs=[{"kind": "run", "ref": run_id}],
-                    now=at / 1000.0,
-                    tx=tx,
-                )
-                did = opened["id"]
-                tx.execute("UPDATE desk_run_items SET decision_id=? WHERE run_id=? AND item_ref=?",
-                           (did, run_id, item_ref))
-            day = datetime.fromtimestamp(at / 1000, timezone.utc).strftime("%Y%m%d")
-            rid = ids.format_id("DR", day, self._counter(tx, 'DR-' + day, at))
-            seq = tx.execute("SELECT value FROM desk_counters WHERE key='ruling_seq'").fetchone()[0] + 1
-            p = ruling_payload
-            _insert(tx, "desk_rulings", dict(ruling_id=rid, run_id=run_id, item_ref=item_ref,
-                inbox_n=item["inbox_n"], program_ap=item["program_ap"], outcome=outcome, state="active",
-                bar_json=_json(p.get("bar")), bar_met=p.get("bar_met"), undoable=p.get("undoable"),
-                show_dan=p.get("show_dan"), attention=p.get("attention"), desk_label=run["desk_label"],
-                written_by=(p.get("written") or {}).get("by") or ("desk " + (run["desk_session"] or "")),
-                written_at_ms=at, written_day=f"{day[:4]}-{day[4:6]}-{day[6:]}",
-                decision_id=did, updated_seq=seq, updated_at_ms=at))
-            known = {"id", "state", "outcome", "item", "written", "bar", "bar_met", "undoable", "show_dan", "attention",
-                     "title", "question", "ruling", "recommend", "waiting", "gate1", "grill", "see_also", "notes", "rests_on"}
-            canonical_item = {"ref": item_ref, "inbox_n": item["inbox_n"], "program": item["program_ap"],
-                              "from": item["sender"], "asked_at": item_meta.get("at")}
-            extra = {k: v for k, v in p.items() if k not in known}
-            if kind is not None and delivery is not None and delivery.get("voice_label") is not None:
-                if delivery["voice_label"] != run["desk_label"]:
-                    # A caller-composed voice label the run did not name is the delivery's own truth; keep it for the
-                    # history projection without touching the caller's payload.
-                    sent_extra = dict(extra.get("sent") or {}) if isinstance(extra.get("sent"), dict) else {}
-                    sent_extra.setdefault("label", delivery["voice_label"])
-                    extra["sent"] = sent_extra
-            _insert(tx, "desk_ruling_bodies", dict(ruling_id=rid, title=p.get("title"), question=p.get("question"),
-                ruling_text=p.get("ruling"), recommend=p.get("recommend"), waiting_json=_json(p.get("waiting", {})),
-                gate1_json=_json(p.get("gate1", {})), grill_json=_json(p.get("grill", {})),
-                see_also_json=_json(p.get("see_also", [])),
-                item_meta_json=_json(p["item"] if isinstance(p.get("item"), dict) else canonical_item),
-                extra_json=_json(extra)))
-            for index, note in enumerate(p.get("notes", []), 1):
-                _insert(tx, "desk_ruling_notes", dict(ruling_id=rid, note_n=note.get("n", index),
-                    basis=note["basis"], load_bearing=int(note.get("load_bearing", False)),
-                    **{k: note.get(k) for k in ("level", "q", "a", "quote", "ref", "date_text", "pointer", "checked_at")}))
-            for index, evidence in enumerate(p.get("rests_on", []), 1):
-                _insert(tx, "desk_ruling_evidence", dict(ruling_id=rid, seq=index,
-                    **{k: evidence.get(k) for k in ("ref", "level", "effective_level", "climbs_to", "said_at",
-                                                   "age_days", "current", "verified")}))
-            tx.execute("UPDATE desk_run_items SET ruling_id=? WHERE run_id=? AND item_ref=?", (rid, run_id, item_ref))
-            msg = None
-            if kind is not None:
-                if docket is not None and outcome in ("settled", "going-ahead", "decided"):
-                    prep = docket.on_desk_ruling(tx, did, ruling_id=rid, outcome=outcome, now=at / 1000.0)
-                    dkey = "ruling:" + rid
-                    program = _program_of(delivery.get("fallback_program"), item["program_ap"])
-                    recipient = _canonical_recipient(delivery["target_address"])
-                    msg = mail.send(
-                        key=message_key(dkey), kind="ruling", when=delivery.get("when") or "now",
-                        sender="desk", recipient=recipient, program=program,
-                        body=prep["header"] + _delivery_text(delivery, rid), authority="desk",
-                        sender_actor="desk", sender_class="standing_role", author_kind="desk_ruling",
-                        about=did, about_rev=prep["about_rev"], policy_kinds=("ruling",),
-                        wake_landed=False, tx=tx,
+            expanded_by_root: dict[int, int] = {}
+            expanded_order: list[tuple[int, int]] = []
+            for raw_mid in from_messages:
+                mid = _parse_msg_id(raw_mid)
+                m_row = _room_ok(room.message(mid, tx=snap))["data"]
+                if m_row["to"] != "role:desk" or m_row["state"] != "passed":
+                    raise StateRefused(
+                        "invalid_batch_item",
+                        f"message M-{mid} has to={m_row['to']!r}, state={m_row['state']!r}; expected to='role:desk', state='passed'",
                     )
-                    if prep["fenced"]:
-                        mail.withdraw(msg["id"], by="engine", why="fenced", auto=True, tx=tx)
-                        tx.execute("UPDATE desk_rulings SET delivery_key=?, delivery_state='superseded' "
-                                   "WHERE ruling_id=?", (dkey, rid))
-                    else:
-                        for old_id in prep["withdraw_ids"]:
-                            mail.withdraw(int(old_id), by="desk",
-                                          why=f"superseded by {did} rev {prep['about_rev']}",
-                                          auto=True, tx=tx)
-                        if prep["emit_supersedes"]:
-                            mail.send(
-                                key=f"supersedes:{did}:r{prep['about_rev']}", kind="notice", when="now",
-                                sender="desk", recipient=recipient, program=program,
-                                body=(f"Decision {did}: revision {prep['about_rev']} from desk supersedes "
-                                      f"earlier revision(s). Check `oc.sh room decision {did}` and act only on "
-                                      f"revision {prep['about_rev']}."),
-                                authority="desk", sender_actor="desk", sender_class="standing_role",
-                                author_kind="system_notice", about=did, about_rev=prep["about_rev"],
-                                policy_kinds=("ruling", "notice"), wake_landed=False, tx=tx,
-                            )
-                        tx.execute("UPDATE desk_rulings SET delivery_key=?, delivery_state='pending' "
-                                   "WHERE ruling_id=?", (dkey, rid))
-                else:
-                    if docket is not None and outcome in ("to-dan", "to-manager"):
-                        docket.on_desk_card(tx, did, outcome=outcome, now=at / 1000.0)
-                    target = "role:primary" if kind == "ruling_to_manager" else delivery["target_address"]
-                    msg = mail.send(key=message_key("ruling:" + rid), kind="ruling",
-                                    when=delivery.get("when") or "now", sender="desk", recipient=target,
-                                    program=delivery.get("fallback_program") or item["program_ap"],
-                                    body=_delivery_text(delivery, rid), authority="desk", sender_actor="desk",
-                                    sender_class="standing_role", author_kind="desk_ruling", about=rid,
-                                    wake_landed=False, tx=tx)
-                    tx.execute("UPDATE desk_rulings SET delivery_key=?, delivery_state='pending' WHERE ruling_id=?",
-                               ("ruling:" + rid, rid))
-            elif docket is not None and outcome in ("to-dan", "to-manager"):
-                # W3-A: a card to Dan or the Manager names that decider on its decision (no delivery of its own here).
-                docket.on_desk_card(tx, did, outcome=outcome, now=at / 1000.0)
-            self._advance_ruling(tx, rid, at)
-            with self.store.read_snapshot() as snap:
-                return self._hydrate(snap, snap.read(BY_ID_SQL, (rid,)))[0], msg, True
-    def record_fate(self, ruling_id: str, command: str, *, note: str | None = None, by_turn: str | None = None,
-                    caller_details: Callable | None = None, actor_kind: str | None = None,
-                    actor_ref: str | None = None, now_ms: int | None = None, tx=None, docket=None,
-                    mail=None) -> dict:
-        """Apply an attested fate and ruling-only Mail partition atomically; a user's inbox about reference is not it."""
-        new_state, at = FATE_STATES[command], _now(now_ms)
-        if actor_kind is None:
-            if caller_details is None:
-                from memory.seats import caller_details as read_caller
-                caller_details = read_caller
-            caller = caller_details()
-            actor_kind = {"desk": "desk", "manager": "manager", "terminal": "dan"}.get(caller.get("category"))
-            identity = caller.get("identity") or {}
-            actor_ref = actor_ref or identity.get("conversation") or identity.get("session")
-        if actor_kind not in ("desk", "manager", "dan"):
-            raise PermissionError("Desk fates require an attested desk, manager or terminal caller")
-        active_mail = mail if mail is not None else getattr(self, "mail", None)
-
-        @contextmanager
-        def _tx():
-            if tx is not None:
-                yield tx
-                return
-            if docket is not None and active_mail is not None:
-                with self.store.write(("desk", "dk", "msg")) as inner:
-                    yield inner
-                return
-            if active_mail is not None:
-                with self.store.write(("desk", "msg")) as inner:
-                    yield inner
-                return
-            if docket is not None:
-                with self.store.write(("desk", "dk")) as inner:
-                    yield inner
-                return
-            with self.store.write("desk") as inner:
-                yield inner
-
-        with _tx() as cur_tx:
-            row = cur_tx.execute("SELECT * FROM desk_rulings WHERE ruling_id=?", (ruling_id,)).fetchone()
-            if row is None:
-                raise ValueError(f"ruling not found: {ruling_id}")
-            if actor_kind == "desk" and row["authority_actor"] in ("manager", "dan", "legacy_fate"):
-                raise PermissionError("the Desk cannot override a Manager, Dan or legacy fate")
-            if actor_kind == "manager" and row["authority_actor"] == "dan":
-                raise PermissionError("the Manager cannot override a Dan ruling")
-            fate_seq = cur_tx.execute("SELECT COALESCE(MAX(fate_seq),0)+1 FROM desk_ruling_fates WHERE ruling_id=?",
-                                      (ruling_id,)).fetchone()[0]
-            _insert(cur_tx, "desk_ruling_fates", dict(ruling_id=ruling_id, fate_seq=fate_seq, command=command,
-                new_state=new_state, actor_kind=actor_kind, actor_ref=actor_ref, by_turn=by_turn, note=note, at_ms=at))
-            cur_tx.execute("UPDATE desk_rulings SET state=?, authority_rev=authority_rev+1, authority_actor=? WHERE ruling_id=?",
-                       (new_state, actor_kind, ruling_id))
-            if not delivery_valid(cur_tx, ruling_id):
-                # The fate invalidated this ruling's delivery: supersede its own projection and withdraw EVERY pending or
-                # held Mail row that still carries the ruling, whether or not a docket or decision is attached.
-                cur_tx.execute("UPDATE desk_rulings SET delivery_state='superseded' WHERE ruling_id=?"
-                           " AND delivery_state IN ('pending','claimed','failed','held')", (ruling_id,))
-                if active_mail is not None and "msg" in cur_tx.modules:
-                    # Clause 3 catches only a Desk-sent W3-A carrier addressed to the decision; a Manager/Dan
-                    # instruction pending for that decision is another authority's delivery and is never withdrawn here.
-                    for pending in cur_tx.execute(
-                            "SELECT id FROM msg_messages WHERE state IN ('pending','held') AND ("
-                            " key = 'desk:' || ? OR (about = ? AND (kind = 'ruling' OR sender = 'desk'))"
-                            " OR (? IS NOT NULL AND about = ? AND kind = 'ruling' AND sender = 'desk'))",
-                            (row["delivery_key"], ruling_id, row["decision_id"], row["decision_id"])).fetchall():
-                        active_mail.withdraw(int(pending["id"]), by=actor_kind,
-                                             why=f"ruling {ruling_id} {command}", auto=True, tx=cur_tx,
-                                             mirror_desk=False)
-            if docket is not None and row["decision_id"] is not None:
-                docket.on_desk_fate(cur_tx, row["decision_id"], ruling_id=ruling_id, command=command,
-                                    new_state=new_state, actor_kind=actor_kind, now=at / 1000.0)
-            self._advance_ruling(cur_tx, ruling_id, at)
-            with self.store.read_snapshot() as snap:
-                return self._hydrate(snap, snap.read(BY_ID_SQL, (ruling_id,)))[0]
-
-    def finish_run(self, run_id: str, *, enroll_explain: bool = False, card_notice_payload: dict | None = None,
-                   confirm_fn: Callable | None = None, now_ms: int | None = None) -> tuple[dict, dict | None]:
-        """Finish all accepted items and, while cards or shown information still hold, enqueue the one card notice.
-
-        A notice needs a live Mail authority before anything is written, and the run's transition and that notice then
-        commit in one ("desk","msg") transaction. An already-finished run is an idempotent retry: no offer check, no
-        issuance gate, no run rewrite, and Mail.send's key returns the existing notice instead of a second row."""
-        at = _now(now_ms)
-        mail = None
-        if card_notice_payload is not None:
-            mail = self._mail()
-            mail.require_live()
-        with self.store.read_snapshot() as snap:
-            rows = snap.read("SELECT state FROM desk_runs WHERE run_id=?", (run_id,))
-            already_finished = bool(rows and rows[0]["state"] == "finished")
-        if not already_finished:
-            self.confirm_offer_for_run(run_id, confirm_fn=confirm_fn, now_ms=at)
-        with self.store.write(("desk", "msg")) as tx:
-            run = self._run_row(tx, run_id)
-            if run["state"] != "finished":
-                self._issuance_gate(tx, run_id)
-                if tx.execute("SELECT 1 FROM desk_run_items WHERE run_id=? AND accepted=1 AND ruling_id IS NULL LIMIT 1",
-                              (run_id,)).fetchone():
-                    raise ValueError(f"Desk run {run_id} still has accepted items without rulings")
-                tx.execute("UPDATE desk_runs SET state='finished', finished_at_ms=?,"
-                           " explain_enrolled_at_ms=CASE WHEN ? THEN COALESCE(explain_enrolled_at_ms,?)"
-                           " ELSE explain_enrolled_at_ms END WHERE run_id=?", (at, enroll_explain, at, run_id))
-            notice = None
-            if card_notice_payload is not None and tx.execute(CARDS_OR_SHOWN_SQL, (run_id,)).fetchone():
-                key = "notice:" + run_id
-                notice = mail.send(key=message_key(key), kind="ruling",
-                                   when=card_notice_payload.get("when") or "now", sender="desk",
-                                   recipient=card_notice_payload.get("target_address") or "role:primary",
-                                   program=None, body=card_notice_payload["message_text"],
-                                   authority="desk", sender_actor="desk", sender_class="standing_role",
-                                   author_kind="desk_ruling", about=f"run:{run_id}", wake_landed=False, tx=tx)
-                tx.execute("UPDATE desk_runs SET card_notice_delivery_key=? WHERE run_id=?", (key, run_id))
-            return self._run_row(tx, run_id), notice
-
-    def update_report(self, ruling_id: str, *, report_id: str | None = None, report_folder: str | None = None,
-                      report_opened_at_ms: int | None = None, report_writer: str | None = None,
-                      report_error: str | None = None, mark_run_done: bool = False, now_ms: int | None = None) -> dict:
-        at = _now(now_ms)
-        with self.store.write("desk") as tx:
-            if not tx.execute("SELECT 1 FROM desk_rulings WHERE ruling_id=?", (ruling_id,)).fetchone():
-                raise ValueError(f"ruling not found: {ruling_id}")
-            tx.execute("UPDATE desk_rulings SET report_id=COALESCE(?,report_id), report_folder=COALESCE(?,report_folder),"
-                       " report_opened_at_ms=COALESCE(?,report_opened_at_ms), report_writer=COALESCE(?,report_writer),"
-                       " report_error=? WHERE ruling_id=?",
-                       (report_id, report_folder, report_opened_at_ms, report_writer, report_error, ruling_id))
-            self._advance_ruling(tx, ruling_id, at)
-            if mark_run_done:
-                run_id = tx.execute("SELECT run_id FROM desk_rulings WHERE ruling_id=?", (ruling_id,)).fetchone()[0]
-                pending = tx.execute("SELECT 1 FROM desk_rulings WHERE run_id=? AND outcome='to-dan' AND state='active'"
-                                     " AND report_id IS NULL LIMIT 1", (run_id,)).fetchone()
-                if pending is None:
-                    tx.execute("UPDATE desk_runs SET explain_done_at_ms=? WHERE run_id=?", (at, run_id))
-            with self.store.read_snapshot() as snap:
-                return self._hydrate(snap, snap.read(BY_ID_SQL, (ruling_id,)))[0]
-
-    def set_mode(self, scope: str, *, bar: Sequence[int], grill_mode: str, set_by: str | None = None,
-                 now_ms: int | None = None) -> dict:
-        with self.store.write("desk") as tx:
-            tx.execute("INSERT INTO desk_modes VALUES (?,?,?,?,?) ON CONFLICT(scope) DO UPDATE SET"
-                       " bar_json=excluded.bar_json, grill_mode=excluded.grill_mode, set_by=excluded.set_by,"
-                       " updated_at_ms=excluded.updated_at_ms", (scope, _json(list(bar)), grill_mode, set_by, _now(now_ms)))
-            return {"bar": list(bar), "grill": grill_mode}
-
-    def get_modes(self) -> dict:
-        with self.store.read_snapshot() as snap:
-            rows = snap.read("SELECT * FROM desk_modes")
-            modes = {r["scope"]: {"bar": _load(r["bar_json"]), "grill": r["grill_mode"]} for r in rows}
-            return {"default": modes.pop("default"), "programs": modes}
-
-    def attach_decision(self, ruling_id: str, decision_id: str, *, now_ms: int | None = None, tx=None) -> bool:
-        @contextmanager
-        def _tx():
-            if tx is not None:
-                yield tx
-                return
-            with self.store.write("desk") as inner:
-                yield inner
-
-        with _tx() as cur_tx:
-            row = cur_tx.execute("SELECT decision_id FROM desk_rulings WHERE ruling_id=?", (ruling_id,)).fetchone()
-            if row is None:
-                raise ValueError(f"ruling not found: {ruling_id}")
-            if row[0] is not None and row[0] != decision_id:
-                raise ValueError(f"ruling {ruling_id} is already bound to another decision")
-            if row[0] == decision_id:
-                return False
-            cur_tx.execute("UPDATE desk_rulings SET decision_id=? WHERE ruling_id=?"
-                           " AND (decision_id IS NULL OR decision_id=?)", (decision_id, ruling_id, decision_id))
-            cur_tx.execute("UPDATE desk_run_items SET decision_id=? WHERE ruling_id=?", (decision_id, ruling_id))
-            return True
-
-    def legacy_open_deliveries(self) -> list[dict]:
-        """The pre-cutover Desk deliveries still open, now read from the mailbox; ``[]`` before its table exists."""
-        with self.store.read_snapshot() as snap:
-            if not snap.read("SELECT 1 FROM sqlite_master WHERE type='table' AND name='msg_messages'"):
-                return []
-            return [dict(r) for r in snap.read(
-                "SELECT * FROM msg_messages WHERE sender='desk' AND legacy=1"
-                " AND state IN ('pending','delivering','uncertain','held') ORDER BY state, created_at")]
-
-    # ---------------------------------------------------------------- typed Grill Me proxy rounds
-
-    @staticmethod
-    def _proxy_rows(tx, run_id: str, round_num: int) -> list[dict]:
-        return [dict(r) for r in tx.execute(
-            "SELECT * FROM desk_proxy_rounds WHERE run_id=? AND round_num=? ORDER BY question_num",
-            (run_id, round_num)).fetchall()]
-
-    @staticmethod
-    def _proxy_summary(run_id: str, round_num: int, rows: list[dict], **extra) -> dict:
-        first = rows[0]
-        return {"run_id": run_id, "round_num": round_num, "state": first["state"],
-                "proxy_session": first["proxy_session"], "round_input_uuid": first["round_input_uuid"],
-                "first_prompt_text": first["first_prompt_text"], "mail_key": first["mail_key"], "rows": rows,
-                **extra}
-
-    # @beacon[
-    #   id=engine-desk@claim_proxy_round,
-    #   slice_labels=opc-desk-rulings,opc-memory,opc-engine,
-    #   kind=ast,
-    #   comment=Claims one Grill Me proxy round before host contact in one BEGIN IMMEDIATE: round 1 writes durable prompt text, pre-minted native input id, and claimant witness as claiming; later rounds with a mail body commit round rows and the legacy steer message in one (desk, msg) transaction (inactive on staging d2/part2 where legacy Mail is rebuilt on core state.messages); retries reclaim proved-dead witnesses or rotate proved-gone sessions and refuse DeskProxyInFlight while a live or unprovable claimant holds it.,
-    # ]
-    def claim_proxy_round(
-        self, run_id: str, round_num: int, questions: Sequence[Mapping[str, Any]], *,
-        proxy_session: str, round_input_uuid: str, claimant: Mapping[str, Any],
-        first_prompt_text: str | None = None, asked_at_ms: int | None = None,
-        mail_body: str | None = None, replace_gone_session: str | None = None,
-    ) -> dict:
-        """Claim a proxy round for this caller, or recover the claim of one that died.
-
-        Round 1 writes ``state='claiming'`` with the durable prompt and input identity; the caller launches only
-        after the claim commits and marks it dispatched on a verified receipt. A later round with ``mail_body``
-        commits its rows and the steer message together, already dispatched, so a crash cannot send twice. An
-        existing claim is reclaimed only when its recorded witness is proved dead; a live or unprovable one raises
-        ``DeskProxyInFlight`` with zero writes. ``replace_gone_session`` rotates the session of a round the host
-        positively proved never received its prompt."""
-        round_num = int(round_num)
-        if round_num < 1:
-            raise ValueError("a proxy round number is at least 1")
-        prepared = []
-        for question in questions or ():
-            qnum = int(question["n"] if "n" in question else question["question_num"])
-            qtext = str(question["q"] if "q" in question else question["question_text"]).strip()
-            if qnum < 1 or not qtext:
-                raise ValueError("each proxy question needs a number of at least 1 and a question")
-            prepared.append({"qnum": qnum, "qtext": qtext, "item_ref": question.get("item_ref"),
-                             "ruling_id": question.get("ruling_id"),
-                             "round_id": str(question.get("round_id") or f"{run_id}:r{round_num}:q{qnum}")})
-        if not prepared:
-            raise ValueError("a proxy round needs at least one question")
-        if not str(proxy_session or "").strip() or not str(round_input_uuid or "").strip():
-            raise ValueError("a proxy round needs its session and first-input identities")
-        if not (isinstance(claimant, Mapping) and type(claimant.get("pid")) is int and claimant["pid"] > 0
-                and type(claimant.get("start_ticks")) is int):
-            raise ValueError("a proxy claim needs the claimant's pid and start ticks")
-        at = _now(asked_at_ms)
-        pid, ticks, boot = int(claimant["pid"]), int(claimant["start_ticks"]), claimant.get("boot_id")
-
-        if round_num > 1 and mail_body is not None:
-            # Zero-gap outbox: the round rows and its one steer message commit together, or neither does.
-            mail = self._mail()
-            mail.require_live()
-            mail_key = f"desk:proxy:{run_id}:r{round_num}"
-            with self.store.write(("desk", "msg")) as tx:
-                run = self._run_row(tx, run_id)
-                if self._proxy_rows(tx, run_id, round_num):
-                    raise DeskProxyInFlight(
-                        f"Desk proxy round {run_id} r{round_num} is already in flight")
-                session = run["proxy_session"] or proxy_session
-                for item in prepared:
-                    _insert(tx, "desk_proxy_rounds", dict(
-                        round_id=item["round_id"], run_id=run_id, round_num=round_num,
-                        ruling_id=item["ruling_id"], item_ref=item["item_ref"], question_num=item["qnum"],
-                        question_text=item["qtext"], state="dispatched", proxy_session=session,
-                        round_input_uuid=round_input_uuid, first_prompt_text=None, mail_key=mail_key,
-                        claim_pid=pid, claim_start_ticks=ticks, claim_boot_id=boot, asked_at_ms=at,
-                        dispatched_at_ms=at))
-                tx.execute("UPDATE desk_runs SET proxy_round=MAX(proxy_round,?) WHERE run_id=?",
-                           (round_num, run_id))
-                message = mail.send(
-                    key=mail_key, kind="steer", when="now", sender="desk",
-                    recipient=f"session:{session}", body=mail_body,
-                    authority="desk", sender_actor="desk", sender_class="standing_role",
-                    author_kind="agent_steer", about=f"run:{run_id}",
-                    policy_kinds=("steer",), wake_landed=False, tx=tx,
+                r_row = _root_row_via_room(room, mid, reader=snap)
+                if r_row["kind"] == "ring":
+                    raise StateRefused(
+                        "ring_not_batch_item",
+                        f"message M-{mid} (root M-{r_row['id']}) is ring-rooted and cannot enter a Desk batch",
+                    )
+                source_id = int(r_row["id"])
+                relays = _exhaust_relays_for_message(room, source_id, tx=snap)
+                pairs = (
+                    [(int(rel["root_message_id"]), source_id) for rel in relays]
+                    if relays
+                    else [(source_id, source_id)]
                 )
-                rows = self._proxy_rows(tx, run_id, round_num)
-                return self._proxy_summary(run_id, round_num, rows, reclaimed=False, rotated=False,
-                                           message=message)
+                for root_id, src_id in pairs:
+                    prev_src = expanded_by_root.get(root_id)
+                    if prev_src is not None:
+                        if prev_src != src_id:
+                            raise StateRefused(
+                                "duplicate_root",
+                                f"root M-{root_id} expanded from multiple sources: M-{prev_src} and M-{src_id}",
+                            )
+                        continue
+                    expanded_by_root[root_id] = src_id
+                    expanded_order.append((root_id, src_id))
 
-        with self.store.write("desk") as tx:
-            self._run_row(tx, run_id)
-            existing = self._proxy_rows(tx, run_id, round_num)
-            if not existing:
-                if replace_gone_session is not None:
-                    raise ValueError(f"cannot rotate absent proxy round {run_id} r{round_num}")
-                for item in prepared:
-                    _insert(tx, "desk_proxy_rounds", dict(
-                        round_id=item["round_id"], run_id=run_id, round_num=round_num,
-                        ruling_id=item["ruling_id"], item_ref=item["item_ref"], question_num=item["qnum"],
-                        question_text=item["qtext"], state="claiming", proxy_session=proxy_session,
-                        round_input_uuid=round_input_uuid, first_prompt_text=first_prompt_text, mail_key=None,
-                        claim_pid=pid, claim_start_ticks=ticks, claim_boot_id=boot, asked_at_ms=at))
-                if round_num == 1:
-                    tx.execute("UPDATE desk_runs SET proxy_session=?, proxy_round=MAX(proxy_round,?)"
-                               " WHERE run_id=?", (proxy_session, round_num, run_id))
+            unclaimed: list[tuple[int, int]] = []
+            skipped_done: list[tuple[int, int]] = []
+            for root_id, src_id in expanded_order:
+                done_rows = snap.read(
+                    "SELECT 1 FROM desk_run_items INDEXED BY desk_run_items_root_source "
+                    "WHERE root_message_id = ? AND source_message_id = ? AND state = 'done' LIMIT 1",
+                    (root_id, src_id),
+                )
+                if done_rows:
+                    skipped_done.append((root_id, src_id))
                 else:
-                    tx.execute("UPDATE desk_runs SET proxy_session=COALESCE(proxy_session,?),"
-                               " proxy_round=MAX(proxy_round,?) WHERE run_id=?",
-                               (proxy_session, round_num, run_id))
-                rows = self._proxy_rows(tx, run_id, round_num)
-                return self._proxy_summary(run_id, round_num, rows, reclaimed=False, rotated=False,
-                                           message=None)
-            first_row = existing[0]
-            if first_row["state"] != "claiming":
-                raise DeskProxyInFlight(
-                    f"Desk proxy round {run_id} r{round_num} is {first_row['state']}")
-            from proc_witness import witness_matches
-            recorded = {"pid": first_row["claim_pid"], "start_ticks": first_row["claim_start_ticks"],
-                        "boot_id": first_row["claim_boot_id"]}
-            same_claimant = (first_row["claim_pid"] == pid and first_row["claim_start_ticks"] == ticks
-                             and first_row["claim_boot_id"] == boot)
-            alive = witness_matches(recorded)
-            if replace_gone_session is not None:
-                if first_row["proxy_session"] != replace_gone_session or not (same_claimant or alive is False):
-                    raise DeskProxyInFlight(
-                        f"Desk proxy round {run_id} r{round_num} cannot rotate session "
-                        f"{first_row['proxy_session']}")
-                tx.execute("UPDATE desk_proxy_rounds SET proxy_session=?, round_input_uuid=?, claim_pid=?,"
-                           " claim_start_ticks=?, claim_boot_id=? WHERE run_id=? AND round_num=?",
-                           (proxy_session, round_input_uuid, pid, ticks, boot, run_id, round_num))
-                tx.execute("UPDATE desk_runs SET proxy_session=? WHERE run_id=?", (proxy_session, run_id))
-                rows = self._proxy_rows(tx, run_id, round_num)
-                return self._proxy_summary(run_id, round_num, rows, reclaimed=False, rotated=True,
-                                           message=None)
-            if alive is not False:
-                raise DeskProxyInFlight(
-                    f"Desk proxy round {run_id} r{round_num} is claimed by live pid {first_row['claim_pid']}")
-            tx.execute("UPDATE desk_proxy_rounds SET claim_pid=?, claim_start_ticks=?, claim_boot_id=?"
-                       " WHERE run_id=? AND round_num=?", (pid, ticks, boot, run_id, round_num))
-            rows = self._proxy_rows(tx, run_id, round_num)
-            return self._proxy_summary(run_id, round_num, rows, reclaimed=True, rotated=False, message=None)
+                    unclaimed.append((root_id, src_id))
 
-    def mark_proxy_dispatched(
-        self, run_id: str, round_num: int, *, proxy_session: str,
-        round_input_uuid: str, input_receipt_state: str, dispatched_at_ms: int | None = None,
-    ) -> dict:
-        """Move a claimed round to ``dispatched`` on a verified first-input receipt, never on session existence.
+            if not unclaimed:
+                return {
+                    "status": "all_items_already_done",
+                    "run_id": None,
+                    "desk_label": None,
+                    "desk_session": None,
+                    "m1_message_id": None,
+                    "ring_message_id": None,
+                    "items": [],
+                    "skipped_done": [
+                        {"root_message_id": r, "source_message_id": s} for r, s in skipped_done
+                    ],
+                    "deduped": False,
+                }
 
-        ``input_receipt_state`` must be one of ``VERIFIED_PROXY_RECEIPT_STATES``; anything else is refused before
-        a transaction opens. The transition is idempotent for an already-dispatched round and refused for any
-        other state."""
-        if input_receipt_state not in VERIFIED_PROXY_RECEIPT_STATES:
-            raise ValueError(f"mark_proxy_dispatched requires verified input_receipt_state in "
-                             f"{sorted(VERIFIED_PROXY_RECEIPT_STATES)}, got {input_receipt_state!r}")
-        with self.store.write("desk") as tx:
-            rows = self._proxy_rows(tx, run_id, int(round_num))
-            if not rows:
-                raise ValueError(f"Desk proxy round not found: {run_id} r{round_num}")
-            for row in rows:
-                if row["proxy_session"] != proxy_session or row["round_input_uuid"] != round_input_uuid:
-                    raise ValueError(
-                        f"Desk proxy round {run_id} r{round_num} does not belong to {proxy_session} {round_input_uuid}")
-            if all(row["state"] == "dispatched" for row in rows):
-                return self._proxy_summary(run_id, int(round_num), rows,
-                                           input_receipt_state=input_receipt_state, dispatched_at_ms=None)
-            if any(row["state"] != "claiming" for row in rows):
-                raise ValueError(f"Desk proxy round {run_id} r{round_num} is {rows[0]['state']}")
-            at = _now(dispatched_at_ms)
-            tx.execute("UPDATE desk_proxy_rounds SET state='dispatched', dispatched_at_ms=?"
-                       " WHERE run_id=? AND round_num=? AND state='claiming'", (at, run_id, int(round_num)))
-            rows = self._proxy_rows(tx, run_id, int(round_num))
-            return self._proxy_summary(run_id, int(round_num), rows,
-                                       input_receipt_state=input_receipt_state, dispatched_at_ms=at)
+            expected_items: list[tuple[int, int, str | None]] = []
+            item_dicts: list[dict[str, Any]] = []
+            for root_id, src_id in unclaimed:
+                open_item = _room_ok(room.desk_open_item_for_root(root_id, tx=snap))["data"]
+                if open_item is not None:
+                    raise StateRefused(
+                        "item_claimed",
+                        f"root M-{root_id} is already open in Desk run {open_item['run_id']}",
+                        details={"root_message_id": root_id, "run_id": open_item["run_id"]},
+                    )
+                rel_rows = snap.read(
+                    "SELECT run_id FROM desk_run_items INDEXED BY desk_run_items_root_released "
+                    "WHERE root_message_id = ? AND state = 'released' ORDER BY run_id DESC LIMIT 1",
+                    (root_id,),
+                )
+                prior_released = rel_rows[0]["run_id"] if rel_rows else None
+                expected_items.append((root_id, src_id, prior_released))
+                item_dicts.append({
+                    "root_message_id": root_id,
+                    "source_message_id": src_id,
+                    "prior_released_run_id": prior_released,
+                })
 
-    @staticmethod
-    def _proxy_answers(source, run_id: str, round_num: int) -> list[dict]:
-        sql = ("SELECT a.*, r.question_num, r.round_num, r.run_id, r.ruling_id, r.item_ref"
-               " FROM desk_proxy_answers a JOIN desk_proxy_rounds r ON r.round_id=a.round_id"
-               " WHERE r.run_id=? AND r.round_num=? ORDER BY r.question_num")
-        rows = (source.read(sql, (run_id, round_num)) if hasattr(source, "read")
-                else source.execute(sql, (run_id, round_num)).fetchall())
-        return [dict(r) for r in rows]
+            if run_id is None:
+                candidate = ids.format_run_id("DK", datetime.fromtimestamp(ts, timezone.utc))
+                while snap.read("SELECT 1 FROM desk_runs WHERE run_id = ?", (candidate,)):
+                    minted = ids.parse_id(candidate, expected_kind="DK")
+                    bumped = (
+                        datetime.strptime(minted.day + minted.seq_str, "%Y%m%d%H%M%S")
+                        .replace(tzinfo=timezone.utc)
+                        .timestamp()
+                        + 1
+                    )
+                    candidate = ids.format_run_id("DK", datetime.fromtimestamp(bumped, timezone.utc))
+                eff_run_id = candidate
+            else:
+                eff_run_id = str(run_id).strip()
+                if not eff_run_id:
+                    raise StateRefused("invalid_argument", "run_id must be non-empty")
+
+        eff_label = desk_label if desk_label is not None else self.allocate_desk_label(int(round(ts * 1000)))
+
+        if compose_m1_fn is not None:
+            def _build_m1(sid: str) -> str:
+                return compose_m1_fn(
+                    run_id=eff_run_id,
+                    desk_label=eff_label,
+                    desk_session=sid,
+                    items=item_dicts,
+                )
+            body_arg: str | Callable[[str], str] = _build_m1
+        elif m1_body is not None:
+            body_arg = m1_body
+        else:
+            lines = [f"Desk run {eff_run_id} ({eff_label})"]
+            for it in item_dicts:
+                line = f"- root M-{it['root_message_id']} (source M-{it['source_message_id']})"
+                if it["prior_released_run_id"] is not None:
+                    line += f" [prior_released_run_id={it['prior_released_run_id']}]"
+                lines.append(line)
+            body_arg = "\n".join(lines)
+
+        import oc_backend
+        import oc_seat
+
+        try:
+            disp = oc_seat.dispatch_two_tx(
+                store=self.store,
+                room=room,
+                engine=engine,
+                role="desk-run",
+                program=None,
+                socket=socket,
+                body=body_arg,
+                m1_key=f"desk-run:{eff_run_id}",
+                delivery="steer",
+                parent=caller_id,
+                requested_model=requested_model,
+                requested_ladder=requested_ladder,
+                requested_rung=requested_rung,
+                variant=variant,
+                title=title or f"{eff_label} {eff_run_id}",
+                agent=agent,
+                target=target,
+                no_wait=no_wait,
+                env=env,
+                catalog=catalog,
+                host=host,
+                ring_to="role:desk",
+                ring_key=f"desk-run-ring:{eff_run_id}",
+                dispatch_args={
+                    "run_id": eff_run_id,
+                    "from_messages": list(from_messages),
+                    "expected_items": expected_items,
+                    "desk_label": eff_label,
+                    "mode_by_program": dict(mode_by_program) if mode_by_program is not None else None,
+                },
+                now=ts,
+            )
+        except oc_backend.SeatError as err:
+            raise StateRefused(err.code or "dispatch_failed", str(err)) from None
+
+        return {
+            "status": "deduped" if disp.get("deduped") else "started",
+            "run_id": eff_run_id,
+            "desk_label": eff_label,
+            "desk_session": disp["session"],
+            "m1_message_id": disp["message_id"],
+            "ring_message_id": disp.get("ring_id"),
+            "items": item_dicts,
+            "skipped_done": [
+                {"root_message_id": r, "source_message_id": s} for r, s in skipped_done
+            ],
+            "deduped": bool(disp.get("deduped")),
+        }
+
+    # ------------------------------------------------------------------ Ruling commit
 
     # @beacon[
-    #   id=engine-desk@record_proxy_answers,
-    #   slice_labels=opc-desk-rulings,opc-memory,opc-engine,
+    #   id=engine-desk@Desk.commit_ruling,
+    #   slice_labels=opc-desk-rulings,opc-engine,opc-data-map,
     #   kind=ast,
-    #   comment=Commits one round of Grill Me proxy answers in one desk transaction: one answer row per round question (status, basis, level, load-bearing and verified flags, evidence array, why and needs-fact), the round rows answered with their completion time, and desk_runs.proxy_round_completed advanced; an already answered round returns its committed rows with zero writes so a repeated collect never rewrites history.,
+    #   comment=Commits one Desk v4 ruling and its declared delivery atomically in one ('desk','state') transaction: attests caller==desk_session, performs exact-match idempotent retry first, executes answer (X18 + CQ-2 steer revision)/recorded/to-manager/to-program (atomic desk_relays custody transfer on asks, refusing target_program_sealed), writes ruling + child rows + desk_seq_log witness, and marks desk_run_items.exit='ruled'.,
     # ]
-    def record_proxy_answers(
-        self, run_id: str, round_num: int, answers: Sequence[Mapping[str, Any]], *,
-        answered_at_ms: int | None = None,
-    ) -> list[dict]:
-        """Record every answer of one round and complete it; a repeat returns the committed rows unwritten."""
-        round_num = int(round_num)
+    def commit_ruling(
+        self,
+        run_id: str,
+        root_message_id: int | str,
+        ruling_payload: Mapping[str, Any],
+        *,
+        deliver: str,
+        answer_found: int | str | None = None,
+        revises: str | None = None,
+        grill: Mapping[str, Any] | None = None,
+        message_text: str | None = None,
+        message_builder: Callable[[str], str] | None = None,
+        caller: str | None = None,
+        env: Mapping[str, Any] | None = None,
+        now: float | None = None,
+    ) -> tuple[dict[str, Any], dict[str, Any] | None, bool]:
+        """Commit one ruling and its declared delivery atomically in one `("desk", "state")` transaction."""
+        root_id = _parse_msg_id(root_message_id)
+        if deliver not in VALID_DELIVERS:
+            raise StateRefused(
+                "invalid_argument",
+                f"deliver must be one of {sorted(VALID_DELIVERS)}, got {deliver!r}",
+            )
+        outcome = ruling_payload.get("outcome")
+        if outcome not in VALID_OUTCOMES:
+            raise StateRefused(
+                "invalid_argument",
+                f"outcome must be one of {sorted(VALID_OUTCOMES)}, got {outcome!r}",
+            )
+        found_ans_id = _parse_msg_id(answer_found) if answer_found is not None else None
+        eff_revises = revises.strip().upper() if isinstance(revises, str) and revises.strip() else None
+        raw_item_ref = ruling_payload.get("item")
+        if isinstance(raw_item_ref, Mapping):
+            item_ref = str(raw_item_ref.get("ref") or f"M-{root_id}")
+        elif isinstance(raw_item_ref, str) and raw_item_ref.strip():
+            item_ref = raw_item_ref.strip()
+        else:
+            item_ref = f"M-{root_id}"
 
-        def completed(tx) -> bool:
-            run = self._run_row(tx, run_id)
-            rows = self._proxy_rows(tx, run_id, round_num)
-            return (int(run["proxy_round_completed"] or 0) >= round_num and bool(rows)
-                    and all(row["state"] == "answered" for row in rows))
+        norm = _normalize_ruling_components(
+            ruling_payload,
+            root_id=root_id,
+            item_ref=item_ref,
+            deliver=deliver,
+            found_answer_id=found_ans_id,
+            revises=eff_revises,
+            grill=grill,
+        )
 
-        with self.store.read_snapshot() as snap:
-            run = dict(snap.read("SELECT * FROM desk_runs WHERE run_id=?", (run_id,))[0])
-            rows = [dict(r) for r in snap.read(
-                "SELECT * FROM desk_proxy_rounds WHERE run_id=? AND round_num=? ORDER BY question_num",
-                (run_id, round_num))]
-            if (int(run["proxy_round_completed"] or 0) >= round_num and rows
-                    and all(row["state"] == "answered" for row in rows)):
-                return self._proxy_answers(snap, run_id, round_num)
-        by_number = {}
-        for answer in answers or ():
-            number = answer.get("n", answer.get("question_num"))
-            by_number[str(number)] = answer
-        at = _now(answered_at_ms)
+        ts = _now_s(now)
+        at_ms = _now_ms(now=ts)
+        room = _room_over(self.store)
+
+        with self.store.write(("desk", "state")) as tx:
+            caller_row = state_sessions.check_caller(tx, caller, env)
+            caller_id = caller_row["id"]
+
+            run_row = tx.execute("SELECT * FROM desk_runs WHERE run_id = ?", (run_id,)).fetchone()
+            if run_row is None:
+                raise StateRefused("run_not_found", f"Desk run not found: {run_id}")
+            if run_row["desk_session"] != caller_id:
+                raise StateRefused(
+                    "not_run_session",
+                    f"caller {caller_id!r} is not desk_session {run_row['desk_session']!r} for run {run_id}",
+                )
+
+            # Idempotent retry check FIRST (Design §5.4.4).
+            existing = tx.execute(
+                "SELECT * FROM desk_rulings WHERE run_id = ? AND root_message_id = ? AND legacy_imported = 0",
+                (run_id, root_id),
+            ).fetchone()
+            if existing is not None:
+                if existing["written_by"] != caller_id:
+                    raise StateRefused(
+                        "ruling_payload_mismatch",
+                        f"existing ruling {existing['ruling_id']} was written by {existing['written_by']!r}, not {caller_id!r}",
+                    )
+                ex_rid = existing["ruling_id"]
+                ex_body = tx.execute("SELECT * FROM desk_ruling_bodies WHERE ruling_id = ?", (ex_rid,)).fetchone()
+                ex_notes = tx.execute(
+                    "SELECT * FROM desk_ruling_notes WHERE ruling_id = ? ORDER BY note_n",
+                    (ex_rid,),
+                ).fetchall()
+                ex_ev = tx.execute(
+                    "SELECT * FROM desk_ruling_evidence WHERE ruling_id = ? ORDER BY seq",
+                    (ex_rid,),
+                ).fetchall()
+                linked_mid = (
+                    existing["answer_message_id"]
+                    if existing["answer_message_id"] is not None
+                    else existing["ruling_message_id"]
+                )
+                ex_msg = _room_ok(room.message(int(linked_mid), tx=tx))["data"] if linked_mid is not None else None
+                ex_msg_body = ex_msg["body"] if ex_msg is not None else None
+
+                if deliver == "recorded":
+                    expected_msg_body = None
+                elif callable(message_builder):
+                    expected_msg_body = message_builder(ex_rid)
+                elif message_text is not None:
+                    expected_msg_body = message_text
+                else:
+                    expected_msg_body = str(norm["ruling_text"] or "")
+
+                stored_fp = _ruling_canonical_fingerprint(
+                    dict(existing),
+                    dict(ex_body) if ex_body is not None else None,
+                    [dict(n) for n in ex_notes],
+                    [dict(e) for e in ex_ev],
+                    ex_msg_body,
+                )
+                req_fp = {
+                    "deliver": norm["deliver"],
+                    "outcome": norm["outcome"],
+                    "program_ap": norm["program_ap"],
+                    "show_dan": norm["show_dan"],
+                    "attention": norm["attention"],
+                    "undoable": norm["undoable"],
+                    "bar_json": norm["bar_json"],
+                    "bar_met": norm["bar_met"],
+                    "revises": norm["revises"],
+                    "found_answer_id": norm["found_answer_id"],
+                    "grill_json": norm["grill_json"],
+                    "title": norm["title"],
+                    "question": norm["question"],
+                    "ruling_text": norm["ruling_text"],
+                    "recommend": norm["recommend"],
+                    "waiting_json": norm["waiting_json"],
+                    "gate1_json": norm["gate1_json"],
+                    "see_also_json": norm["see_also_json"],
+                    "notes": norm["notes"],
+                    "evidence": norm["evidence"],
+                    "msg_body": expected_msg_body,
+                }
+                if stored_fp != req_fp:
+                    raise StateRefused(
+                        "ruling_payload_mismatch",
+                        f"retry payload for ({run_id}, M-{root_id}) differs from committed ruling {ex_rid}",
+                    )
+                hydrated = self._hydrate(tx, [existing])[0]
+                return hydrated, ex_msg, False
+
+            if run_row["state"] != "open":
+                raise StateRefused("run_not_open", f"Desk run {run_id} is {run_row['state']!r}, not 'open'")
+
+            item = tx.execute(
+                "SELECT * FROM desk_run_items WHERE run_id = ? AND root_message_id = ?",
+                (run_id, root_id),
+            ).fetchone()
+            if item is None:
+                raise StateRefused("item_not_in_run", f"root M-{root_id} is not an item of run {run_id}")
+            if item["state"] != "open" or item["exit"] is not None:
+                raise StateRefused(
+                    "item_already_exited",
+                    f"root M-{root_id} in run {run_id} already has state={item['state']!r}, exit={item['exit']!r}",
+                )
+
+            root = _room_ok(room.message(root_id, tx=tx))["data"]
+
+            prior_ruling = None
+            if eff_revises is not None:
+                prior_ruling = tx.execute(
+                    "SELECT * FROM desk_rulings WHERE ruling_id = ?",
+                    (eff_revises,),
+                ).fetchone()
+                if prior_ruling is None:
+                    raise StateRefused("revises_not_found", f"prior ruling {eff_revises} not found")
+                if prior_ruling["root_message_id"] != root_id:
+                    raise StateRefused(
+                        "revises_root_mismatch",
+                        f"prior ruling {eff_revises} is for root M-{prior_ruling['root_message_id']}, not M-{root_id}",
+                    )
+
+            # Validate deliver preconditions BEFORE allocating ruling_id / ruling_seq.
+            is_cq2_answer_revision = False
+            if deliver == "answer":
+                if root["kind"] != "ask":
+                    raise StateRefused(
+                        "not_an_ask",
+                        f"deliver='answer' requires an ask root; M-{root_id} has kind {root['kind']!r}",
+                    )
+                active_ans = _active_answer_in_tx(room, root_id, tx=tx)
+                if eff_revises is None:
+                    if active_ans is not None:
+                        raise StateRefused(
+                            "already_answered",
+                            f"ask M-{root_id} already has active answer M-{active_ans['id']}",
+                            details={"active_answer_id": int(active_ans["id"])},
+                        )
+                else:
+                    if prior_ruling["answer_message_id"] is None:
+                        if active_ans is not None:
+                            raise StateRefused(
+                                "already_answered",
+                                f"ask M-{root_id} already has active answer M-{active_ans['id']}",
+                                details={"active_answer_id": int(active_ans["id"])},
+                            )
+                    else:
+                        if active_ans is None or int(active_ans["id"]) != int(prior_ruling["answer_message_id"]):
+                            raise StateRefused(
+                                "not_own_answer",
+                                f"active answer for M-{root_id} does not match prior ruling {eff_revises} answer M-{prior_ruling['answer_message_id']}",
+                            )
+                        is_cq2_answer_revision = True
+            elif deliver == "recorded":
+                if root["kind"] == "ask":
+                    active_ans = _active_answer_in_tx(room, root_id, tx=tx)
+                    if active_ans is None:
+                        raise StateRefused(
+                            "answer_not_found",
+                            f"deliver='recorded' on ask M-{root_id} requires an active answer in Room",
+                        )
+                    if found_ans_id is None:
+                        raise StateRefused(
+                            "answer_found_required",
+                            f"deliver='recorded' on ask M-{root_id} requires answer_found=M-{active_ans['id']}",
+                            details={"active_answer_id": int(active_ans["id"])},
+                        )
+                    if found_ans_id != int(active_ans["id"]):
+                        raise StateRefused(
+                            "answer_mismatch",
+                            f"answer_found M-{found_ans_id} does not match active answer M-{active_ans['id']}",
+                            details={"active_answer_id": int(active_ans["id"])},
+                        )
+            elif deliver == "to-program":
+                prog_ap = norm["program_ap"]
+                if not prog_ap or _AP_RE.fullmatch(prog_ap) is None:
+                    raise StateRefused(
+                        "invalid_argument",
+                        f"deliver='to-program' requires a valid [ap:...] program_ap, got {prog_ap!r}",
+                    )
+                prog_res = _room_ok(room.program(prog_ap, tx=tx))["data"]
+                if prog_res.get("lifecycle") == "sealed":
+                    raise StateRefused(
+                        "target_program_sealed",
+                        f"cannot deliver ruling to sealed program {prog_ap}",
+                    )
+
+            day = datetime.fromtimestamp(at_ms / 1000, timezone.utc).strftime("%Y%m%d")
+            rid = ids.format_id("DR", day, _counter_tx(tx, "DR-" + day, at_ms))
+
+            if deliver == "recorded":
+                msg_body = None
+            elif callable(message_builder):
+                msg_body = message_builder(rid)
+            elif message_text is not None:
+                msg_body = message_text
+            else:
+                msg_body = str(norm["ruling_text"] or "")
+
+            sent_msg: dict[str, Any] | None = None
+            answer_message_id: int | None = None
+            ruling_message_id: int | None = None
+            stored_found_answer_id: int | None = found_ans_id if (deliver == "recorded" and root["kind"] == "ask") else None
+
+            if deliver == "answer":
+                if is_cq2_answer_revision:
+                    # Enforce X18 custody before sending CQ-2 superseding revision steer.
+                    x18_answer_custodian(tx, caller=caller_id, root=root, reply_to_id=root_id)
+                    sent_msg, _created = state_messages.send_message(
+                        tx,
+                        kind="steer",
+                        key=f"desk:ruling:{rid}",
+                        to=root["sender"],
+                        delivery="steer",
+                        reply_to=root_id,
+                        supersedes=int(prior_ruling["answer_message_id"]),
+                        body=msg_body,
+                        sender=caller_id,
+                        env=env,
+                        now=ts,
+                    )
+                    answer_message_id = int(sent_msg["id"])
+                else:
+                    sent_msg, created = state_messages.send_message(
+                        tx,
+                        kind="answer",
+                        reply_to=root_id,
+                        body=msg_body,
+                        delivery="steer",
+                        sender=caller_id,
+                        env=env,
+                        now=ts,
+                    )
+                    if not created:
+                        raise StateRefused(
+                            "already_answered",
+                            f"ask M-{root_id} already has active answer M-{sent_msg['id']}",
+                            details={"active_answer_id": int(sent_msg["id"])},
+                        )
+                    answer_message_id = int(sent_msg["id"])
+            elif deliver == "to-manager":
+                sup_id = (
+                    int(prior_ruling["ruling_message_id"])
+                    if (prior_ruling is not None and prior_ruling["ruling_message_id"] is not None)
+                    else None
+                )
+                sent_msg, _created = state_messages.send_message(
+                    tx,
+                    kind="notice",
+                    key=f"desk:ruling:{rid}",
+                    to="role:primary",
+                    delivery="steer",
+                    supersedes=sup_id,
+                    body=msg_body,
+                    sender=caller_id,
+                    env=env,
+                    now=ts,
+                )
+                ruling_message_id = int(sent_msg["id"])
+                if root["kind"] == "ask":
+                    _insert_relay(
+                        tx,
+                        root_id=root_id,
+                        source_id=int(item["source_message_id"]),
+                        relay_msg_id=ruling_message_id,
+                        from_seat="role:desk",
+                        to_seat="role:primary",
+                        transfer_kind="ruling_to_manager",
+                        relayed_by=caller_id,
+                        relayed_at=ts,
+                        run_id=run_id,
+                    )
+            elif deliver == "to-program":
+                sup_id = (
+                    int(prior_ruling["ruling_message_id"])
+                    if (prior_ruling is not None and prior_ruling["ruling_message_id"] is not None)
+                    else None
+                )
+                target_seat = f"program:{norm['program_ap']}"
+                sent_msg, _created = state_messages.send_message(
+                    tx,
+                    kind="steer",
+                    key=f"desk:ruling:{rid}",
+                    to=target_seat,
+                    delivery="steer",
+                    supersedes=sup_id,
+                    body=msg_body,
+                    sender=caller_id,
+                    env=env,
+                    now=ts,
+                )
+                ruling_message_id = int(sent_msg["id"])
+                if root["kind"] == "ask":
+                    _insert_relay(
+                        tx,
+                        root_id=root_id,
+                        source_id=int(item["source_message_id"]),
+                        relay_msg_id=ruling_message_id,
+                        from_seat="role:desk",
+                        to_seat=target_seat,
+                        transfer_kind="ruling_to_program",
+                        relayed_by=caller_id,
+                        relayed_at=ts,
+                        run_id=run_id,
+                    )
+
+            provisional_seq = (
+                int(tx.execute("SELECT value FROM desk_counters WHERE key='ruling_seq'").fetchone()[0]) + 1
+            )
+            _insert(
+                tx,
+                "desk_rulings",
+                {
+                    "ruling_id": rid,
+                    "run_id": run_id,
+                    "item_ref": norm["item_ref"],
+                    "inbox_n": norm["inbox_n"],
+                    "program_ap": norm["program_ap"],
+                    "outcome": norm["outcome"],
+                    "state": "active",
+                    "authority_rev": 1,
+                    "authority_actor": "desk",
+                    "bar_json": norm["bar_json"],
+                    "bar_met": norm["bar_met"],
+                    "undoable": norm["undoable"],
+                    "show_dan": norm["show_dan"],
+                    "attention": norm["attention"],
+                    "desk_label": run_row["desk_label"],
+                    "written_by": caller_id,
+                    "written_at_ms": at_ms,
+                    "written_day": f"{day[:4]}-{day[4:6]}-{day[6:]}",
+                    "root_message_id": root_id,
+                    "deliver": deliver,
+                    "answer_message_id": answer_message_id,
+                    "found_answer_id": stored_found_answer_id,
+                    "revises": eff_revises,
+                    "ruling_message_id": ruling_message_id,
+                    "report_ap": None,
+                    "grill_json": norm["grill_json"],
+                    "pre_c7_report": None,
+                    "legacy_imported": 0,
+                    "updated_seq": provisional_seq,
+                    "updated_at_ms": at_ms,
+                },
+            )
+            _insert(
+                tx,
+                "desk_ruling_bodies",
+                {
+                    "ruling_id": rid,
+                    "title": norm["title"],
+                    "question": norm["question"],
+                    "ruling_text": norm["ruling_text"],
+                    "recommend": norm["recommend"],
+                    "waiting_json": norm["waiting_json"],
+                    "gate1_json": norm["gate1_json"],
+                    "grill_json": norm["grill_json"] or "{}",
+                    "see_also_json": norm["see_also_json"],
+                    "item_meta_json": norm["item_meta_json"],
+                    "extra_json": norm["extra_json"],
+                },
+            )
+            for note in norm["notes"]:
+                _insert(tx, "desk_ruling_notes", {"ruling_id": rid, **note})
+            for ev in norm["evidence"]:
+                _insert(tx, "desk_ruling_evidence", {"ruling_id": rid, **ev})
+
+            tx.execute(
+                "UPDATE desk_run_items SET exit = 'ruled', ruling_id = ? WHERE run_id = ? AND root_message_id = ?",
+                (rid, run_id, root_id),
+            )
+            _advance_ruling_tx(tx, rid, at_ms)
+            inserted = tx.execute(BY_ID_SQL, (rid,)).fetchall()
+            return self._hydrate(tx, inserted)[0], sent_msg, True
+
+    # ------------------------------------------------------------------ Run finish & close
+
+    def finish_run(
+        self,
+        run_id: str,
+        *,
+        escalate: Sequence[int | str] = (),
+        for_dan: Sequence[str] = (),
+        card_notice_text: str | None = None,
+        escalate_body: str | None = None,
+        caller: str | None = None,
+        env: Mapping[str, Any] | None = None,
+        now: float | None = None,
+    ) -> tuple[dict[str, Any], dict[str, Any] | None, dict[str, Any] | None, bool]:
+        """Finish one Desk run atomically in `("desk", "state")`: escalations + relays, unexited check, done, cards notice."""
+        esc_ids = sorted({_parse_msg_id(m) for m in escalate})
+        for_dan_list = [str(x).strip() for x in for_dan if str(x).strip()]
+        ts = _now_s(now)
+        room = _room_over(self.store)
+
+        with self.store.write(("desk", "state")) as tx:
+            caller_row = state_sessions.check_caller(tx, caller, env)
+            caller_id = caller_row["id"]
+
+            run_row = tx.execute("SELECT * FROM desk_runs WHERE run_id = ?", (run_id,)).fetchone()
+            if run_row is None:
+                raise StateRefused("run_not_found", f"Desk run not found: {run_id}")
+            if run_row["desk_session"] != caller_id:
+                raise StateRefused(
+                    "not_run_session",
+                    f"caller {caller_id!r} is not desk_session {run_row['desk_session']!r} for run {run_id}",
+                )
+
+            if run_row["state"] == "finished":
+                recorded_esc = [
+                    int(r["root_message_id"])
+                    for r in tx.execute(
+                        "SELECT root_message_id FROM desk_run_items "
+                        "WHERE run_id = ? AND exit = 'escalated' ORDER BY root_message_id",
+                        (run_id,),
+                    ).fetchall()
+                ]
+                recorded_for_dan = _load(run_row["for_dan_json"], [])
+                if recorded_esc != esc_ids or recorded_for_dan != for_dan_list:
+                    raise StateRefused(
+                        "finish_payload_mismatch",
+                        f"retry finish_run for {run_id} disagrees with recorded finish",
+                    )
+                esc_msg = (
+                    _room_ok(room.message(int(run_row["escalate_message_id"]), tx=tx))["data"]
+                    if run_row["escalate_message_id"] is not None
+                    else None
+                )
+                card_msg = (
+                    _room_ok(room.message(int(run_row["card_notice_message_id"]), tx=tx))["data"]
+                    if run_row["card_notice_message_id"] is not None
+                    else None
+                )
+                return dict(run_row), esc_msg, card_msg, False
+
+            if run_row["state"] != "open":
+                raise StateRefused("run_not_open", f"Desk run {run_id} is {run_row['state']!r}, not 'open'")
+
+            # Step (1): mark escalated items and send escalation steer + desk_relays(transfer_kind='escalate').
+            esc_msg: dict[str, Any] | None = None
+            esc_items: list[Any] = []
+            for eid in esc_ids:
+                item = tx.execute(
+                    "SELECT * FROM desk_run_items WHERE run_id = ? AND root_message_id = ?",
+                    (run_id, eid),
+                ).fetchone()
+                if item is None or item["state"] != "open" or item["exit"] is not None:
+                    raise StateRefused(
+                        "not_open",
+                        f"escalate root M-{eid} is not an open unexited item of run {run_id}",
+                    )
+                tx.execute(
+                    "UPDATE desk_run_items SET exit = 'escalated' WHERE run_id = ? AND root_message_id = ?",
+                    (run_id, eid),
+                )
+                esc_items.append(item)
+
+            if esc_ids:
+                if escalate_body is not None:
+                    esc_text = escalate_body
+                else:
+                    parts = [
+                        f"Desk run {run_id} escalated roots: {', '.join(f'M-{eid}' for eid in esc_ids)}"
+                    ]
+                    if for_dan_list:
+                        parts.append(f"For Dan: {', '.join(for_dan_list)}")
+                    esc_text = "\n".join(parts)
+                esc_msg, _ = state_messages.send_message(
+                    tx,
+                    kind="steer",
+                    key=f"desk-escalate:{run_id}",
+                    to="role:primary",
+                    delivery="steer",
+                    wake="now",
+                    body=esc_text,
+                    sender=caller_id,
+                    env=env,
+                    now=ts,
+                )
+                for item in esc_items:
+                    _insert_relay(
+                        tx,
+                        root_id=int(item["root_message_id"]),
+                        source_id=int(item["source_message_id"]),
+                        relay_msg_id=int(esc_msg["id"]),
+                        from_seat="role:desk",
+                        to_seat="role:primary",
+                        transfer_kind="escalate",
+                        relayed_by=caller_id,
+                        relayed_at=ts,
+                        run_id=run_id,
+                    )
+
+            # Step (2): refuse unexited_items and roll back everything (including step 1).
+            unexited = tx.execute(
+                "SELECT root_message_id FROM desk_run_items WHERE run_id = ? AND exit IS NULL ORDER BY root_message_id",
+                (run_id,),
+            ).fetchall()
+            if unexited:
+                roots = [int(r["root_message_id"]) for r in unexited]
+                raise StateRefused(
+                    "unexited_items",
+                    f"Desk run {run_id} still has unexited items: {', '.join(f'M-{r}' for r in roots)}",
+                    details={"roots": roots},
+                )
+
+            # Step (3): mark run finished and all items done.
+            for_dan_json = _json(for_dan_list) if for_dan_list else None
+            tx.execute(
+                """UPDATE desk_runs
+                   SET state = 'finished', finished_at = ?, escalate_message_id = ?, for_dan_json = ?
+                   WHERE run_id = ?""",
+                (ts, int(esc_msg["id"]) if esc_msg is not None else None, for_dan_json, run_id),
+            )
+            tx.execute("UPDATE desk_run_items SET state = 'done' WHERE run_id = ?", (run_id,))
+
+            # Step (4): send desk-cards:<run_id> notice to role:primary when CARDS_OR_SHOWN_SQL matches.
+            card_msg: dict[str, Any] | None = None
+            if tx.execute(CARDS_OR_SHOWN_SQL, (run_id,)).fetchone() is not None:
+                c_body = (
+                    card_notice_text
+                    if card_notice_text is not None
+                    else f"Desk run {run_id} has cards or show_dan rulings for Dan."
+                )
+                card_msg, _ = state_messages.send_message(
+                    tx,
+                    kind="notice",
+                    key=f"desk-cards:{run_id}",
+                    to="role:primary",
+                    delivery="steer",
+                    wake="now",
+                    body=c_body,
+                    sender=caller_id,
+                    env=env,
+                    now=ts,
+                )
+                tx.execute(
+                    "UPDATE desk_runs SET card_notice_message_id = ? WHERE run_id = ?",
+                    (int(card_msg["id"]), run_id),
+                )
+
+            updated = dict(tx.execute("SELECT * FROM desk_runs WHERE run_id = ?", (run_id,)).fetchone())
+            return updated, esc_msg, card_msg, True
+
+    # @beacon[
+    #   id=engine-desk@Desk.close_run,
+    #   slice_labels=opc-desk-rulings,opc-engine,opc-data-map,
+    #   kind=ast,
+    #   comment=Closes an open Desk run as superseded in one ('desk','state') transaction: admits role:desk or role:primary, splits exit IS NOT NULL->done and exit IS NULL->released, sends surviving desk-cards:<run_id> notice (T37-4), closes W via core sessions.request_close (I-8), and sends desk-run-timeout:<run_id> when reason=='timed_out'.,
+    # ]
+    def close_run(
+        self,
+        run_id: str,
+        *,
+        reason: str,
+        card_notice_text: str | None = None,
+        caller: str | None = None,
+        env: Mapping[str, Any] | None = None,
+        now: float | None = None,
+    ) -> dict[str, Any]:
+        """Close an open Desk run (`superseded`), preserving ruled items + cards notice and releasing unexited items."""
+        if not isinstance(reason, str) or not reason.strip():
+            raise StateRefused("invalid_argument", "close_run requires a non-empty reason")
+        eff_reason = reason.strip()
+        ts = _now_s(now)
+
+        with self.store.write(("desk", "state")) as tx:
+            caller_row = state_sessions.check_caller(tx, caller, env)
+            caller_id = caller_row["id"]
+            if not (
+                state_sessions.holds(tx, caller_id, "role:desk")
+                or state_sessions.holds(tx, caller_id, "role:primary")
+            ):
+                raise StateRefused(
+                    "no_authority",
+                    f"caller {caller_id!r} holds neither role:desk nor role:primary for close_run",
+                )
+
+            run_row = tx.execute("SELECT * FROM desk_runs WHERE run_id = ?", (run_id,)).fetchone()
+            if run_row is None:
+                raise StateRefused("run_not_found", f"Desk run not found: {run_id}")
+            if run_row["state"] != "open":
+                raise StateRefused("run_not_open", f"Desk run {run_id} is {run_row['state']!r}, not 'open'")
+
+            tx.execute(
+                "UPDATE desk_runs SET state = 'superseded', finished_at = ?, why = ? WHERE run_id = ?",
+                (ts, eff_reason, run_id),
+            )
+            tx.execute(
+                """UPDATE desk_run_items
+                   SET state = CASE WHEN exit IS NOT NULL THEN 'done' ELSE 'released' END
+                   WHERE run_id = ?""",
+                (run_id,),
+            )
+
+            done_count = int(
+                tx.execute(
+                    "SELECT COUNT(*) FROM desk_run_items WHERE run_id = ? AND state = 'done'",
+                    (run_id,),
+                ).fetchone()[0]
+            )
+            released_roots = [
+                int(r["root_message_id"])
+                for r in tx.execute(
+                    "SELECT root_message_id FROM desk_run_items WHERE run_id = ? AND state = 'released' "
+                    "ORDER BY root_message_id",
+                    (run_id,),
+                ).fetchall()
+            ]
+
+            # Surviving cards notice (T37-4).
+            card_msg: dict[str, Any] | None = None
+            if tx.execute(CARDS_OR_SHOWN_SQL, (run_id,)).fetchone() is not None:
+                c_body = (
+                    card_notice_text
+                    if card_notice_text is not None
+                    else f"Desk run {run_id} (closed: {eff_reason}) has surviving cards or show_dan rulings for Dan."
+                )
+                card_msg, _ = state_messages.send_message(
+                    tx,
+                    kind="notice",
+                    key=f"desk-cards:{run_id}",
+                    to="role:primary",
+                    delivery="steer",
+                    wake="now",
+                    body=c_body,
+                    sender=caller_id,
+                    env=env,
+                    now=ts,
+                )
+                tx.execute(
+                    "UPDATE desk_runs SET card_notice_message_id = ? WHERE run_id = ?",
+                    (int(card_msg["id"]), run_id),
+                )
+
+            # Request W's close via core I-8 (idempotent if packet-sw1-b already closed W).
+            if run_row["desk_session"]:
+                state_sessions.request_close(
+                    tx,
+                    session=run_row["desk_session"],
+                    by=caller_id,
+                    expect_seat=None,
+                    env=env,
+                    now=ts,
+                )
+
+            # Timeout disposition notice to role:primary.
+            timeout_msg: dict[str, Any] | None = None
+            if eff_reason == "timed_out":
+                rel_str = ", ".join(f"M-{r}" for r in released_roots) if released_roots else "none"
+                t_body = (
+                    f"Desk run {run_id} (session {run_row['desk_session']}) timed_out: "
+                    f"{done_count} done, released roots: {rel_str}"
+                )
+                timeout_msg, _ = state_messages.send_message(
+                    tx,
+                    kind="notice",
+                    key=f"desk-run-timeout:{run_id}",
+                    to="role:primary",
+                    delivery="steer",
+                    wake="now",
+                    body=t_body,
+                    sender=caller_id,
+                    env=env,
+                    now=ts,
+                )
+
+            updated = dict(tx.execute("SELECT * FROM desk_runs WHERE run_id = ?", (run_id,)).fetchone())
+            return {
+                "run": updated,
+                "done_count": done_count,
+                "released_roots": released_roots,
+                "card_notice": card_msg,
+                "timeout_notice": timeout_msg,
+            }
+
+    # ------------------------------------------------------------------ Fate recording ([ap:CRWY2E])
+
+    def record_fate(
+        self,
+        ruling_id: str,
+        command: str,
+        *,
+        note: str | None = None,
+        by_turn: str | None = None,
+        caller: str | None = None,
+        actor_kind: str | None = None,
+        env: Mapping[str, Any] | None = None,
+        now: float | None = None,
+    ) -> dict[str, Any]:
+        """Record an attested ruling fate in one `("desk", "state")` tx; `close`/`confirm` never touch messages."""
+        if command not in FATE_STATES:
+            raise StateRefused(
+                "invalid_argument",
+                f"fate command must be one of {sorted(FATE_STATES)}, got {command!r}",
+            )
+        new_state = FATE_STATES[command]
+        ts = _now_s(now)
+        at_ms = _now_ms(now=ts)
+        room = _room_over(self.store)
+
+        with self.store.write(("desk", "state")) as tx:
+            caller_row = state_sessions.check_caller(tx, caller, env)
+            caller_id = caller_row["id"]
+
+            row = tx.execute("SELECT * FROM desk_rulings WHERE ruling_id = ?", (ruling_id,)).fetchone()
+            if row is None:
+                raise StateRefused("not_found", f"ruling not found: {ruling_id}")
+            run_row = tx.execute("SELECT * FROM desk_runs WHERE run_id = ?", (row["run_id"],)).fetchone()
+
+            if state_sessions.holds(tx, caller_id, "role:primary"):
+                if actor_kind is not None and actor_kind not in ("manager", "dan"):
+                    raise StateRefused("no_authority", f"role:primary cannot record fate as actor_kind={actor_kind!r}")
+                eff_actor = actor_kind or "manager"
+            elif state_sessions.holds(tx, caller_id, "role:desk") or (
+                run_row is not None
+                and run_row["state"] == "open"
+                and run_row["desk_session"] == caller_id
+            ):
+                if actor_kind is not None and actor_kind != "desk":
+                    raise StateRefused("no_authority", f"Desk caller cannot record fate as actor_kind={actor_kind!r}")
+                eff_actor = "desk"
+            else:
+                raise StateRefused(
+                    "no_authority",
+                    f"caller {caller_id!r} holds neither role:primary, role:desk, nor open run session for {ruling_id}",
+                )
+
+            # Hierarchy check.
+            if eff_actor == "desk" and row["authority_actor"] in ("manager", "dan", "legacy_fate"):
+                raise StateRefused(
+                    "no_authority",
+                    f"Desk cannot override {row['authority_actor']!r} authority on {ruling_id}",
+                )
+            if eff_actor == "manager" and row["authority_actor"] == "dan":
+                raise StateRefused(
+                    "no_authority",
+                    f"Manager cannot override Dan authority on {ruling_id}",
+                )
+
+            # Exact-repeat idempotence.
+            latest_fate = tx.execute(
+                "SELECT * FROM desk_ruling_fates WHERE ruling_id = ? ORDER BY fate_seq DESC LIMIT 1",
+                (ruling_id,),
+            ).fetchone()
+            if (
+                latest_fate is not None
+                and row["state"] == new_state
+                and latest_fate["command"] == command
+                and latest_fate["actor_kind"] == eff_actor
+                and latest_fate["note"] == note
+                and latest_fate["by_turn"] == by_turn
+            ):
+                return self._hydrate(tx, [row])[0]
+
+            fate_seq = int(
+                tx.execute(
+                    "SELECT COALESCE(MAX(fate_seq), 0) + 1 FROM desk_ruling_fates WHERE ruling_id = ?",
+                    (ruling_id,),
+                ).fetchone()[0]
+            )
+            new_rev = int(row["authority_rev"]) + 1
+            _insert(
+                tx,
+                "desk_ruling_fates",
+                {
+                    "ruling_id": ruling_id,
+                    "fate_seq": fate_seq,
+                    "command": command,
+                    "new_state": new_state,
+                    "actor_kind": eff_actor,
+                    "actor_ref": caller_id,
+                    "by_turn": by_turn,
+                    "note": note,
+                    "at_ms": at_ms,
+                },
+            )
+            tx.execute(
+                "UPDATE desk_rulings SET state = ?, authority_rev = ?, authority_actor = ? WHERE ruling_id = ?",
+                (new_state, new_rev, eff_actor, ruling_id),
+            )
+
+            # [ap:CRWY2E]: close/confirm NEVER withdraw or supersede ruling_message_id / answer_message_id.
+            # overrule/wipe carrying ruling_message_id send a superseding notice via core messages.send_message (§5.7).
+            if command in ("overrule", "wipe") and row["ruling_message_id"] is not None:
+                prior_mid = int(row["ruling_message_id"])
+                prior_msg = _room_ok(room.message(prior_mid, tx=tx))["data"]
+                fate_body = f"Ruling {ruling_id} {new_state} by {eff_actor}" + (f": {note}" if note else "")
+                state_messages.send_message(
+                    tx,
+                    kind="notice",
+                    key=f"desk:fate:{ruling_id}:{new_rev}",
+                    to=prior_msg["to"],
+                    delivery="steer",
+                    supersedes=prior_mid,
+                    body=fate_body,
+                    sender=caller_id,
+                    env=env,
+                    now=ts,
+                )
+
+            _advance_ruling_tx(tx, ruling_id, at_ms)
+            updated = tx.execute(BY_ID_SQL, (ruling_id,)).fetchall()
+            return self._hydrate(tx, updated)[0]
+
+    # ------------------------------------------------------------------ Cross-seat relays
+
+    def relay_from_primary(
+        self,
+        items: Sequence[int | str],
+        *,
+        key: str,
+        revises: str | None = None,
+        body: str | None = None,
+        caller: str | None = None,
+        env: Mapping[str, Any] | None = None,
+        now: float | None = None,
+    ) -> dict[str, Any]:
+        """Primary-to-Desk relay / revision transfer in one `("desk", "state")` tx (Design §5.4.3)."""
+        if not isinstance(key, str) or not key.strip():
+            raise StateRefused("invalid_argument", "relay key must be non-empty")
+        if not items:
+            raise StateRefused("invalid_argument", "relay items must be non-empty")
+        norm_key = key.strip()
+        full_key = f"primary-relay:role:desk:{norm_key}"
+        eff_revises = revises.strip().upper() if isinstance(revises, str) and revises.strip() else None
+        ts = _now_s(now)
+        room = _room_over(self.store)
+
+        with self.store.write(("desk", "state")) as tx:
+            caller_row = state_sessions.check_caller(tx, caller, env)
+            caller_id = caller_row["id"]
+            if not state_sessions.holds(tx, caller_id, "role:primary"):
+                raise StateRefused("not_primary_holder", f"caller {caller_id!r} does not hold role:primary")
+
+            # Resolve inputs -> (root_id, source_id) pairs.
+            expanded_by_root: dict[int, int] = {}
+            pairs: list[tuple[int, int]] = []
+            for raw_mid in items:
+                mid = _parse_msg_id(raw_mid)
+                _room_ok(room.message(mid, tx=tx))
+                m_root = state_messages.root_of(tx, mid)
+                if _is_ring_root(tx, m_root):
+                    raise StateRefused(
+                        "ring_not_relayable",
+                        f"message M-{mid} (root M-{m_root['id']}) is ring-rooted and cannot be relayed",
+                    )
+                src_id = int(m_root["id"])
+                relays = (
+                    _exhaust_relays_for_message(room, src_id, tx=tx)
+                    if m_root["to"] == "role:primary"
+                    else []
+                )
+                sub_pairs = (
+                    [(int(rel["root_message_id"]), src_id) for rel in relays]
+                    if relays
+                    else [(src_id, src_id)]
+                )
+                for root_id, source_id in sub_pairs:
+                    prev = expanded_by_root.get(root_id)
+                    if prev is not None:
+                        if prev != source_id:
+                            raise StateRefused(
+                                "duplicate_root",
+                                f"root M-{root_id} resolved from multiple sources M-{prev} and M-{source_id}",
+                            )
+                        continue
+                    expanded_by_root[root_id] = source_id
+                    pairs.append((root_id, source_id))
+
+            if eff_revises is not None and len(pairs) != 1:
+                raise StateRefused(
+                    "revises_requires_single_root",
+                    f"--revises {eff_revises} requires exactly one unique root, got {len(pairs)}",
+                )
+
+            eff_body = (
+                body
+                if body is not None
+                else f"Primary relay to role:desk: {', '.join(f'M-{r}' for r, _ in pairs)}"
+                + (f" (revises {eff_revises})" if eff_revises else "")
+            )
+            sorted_pairs = sorted(pairs)
+
+            # Key-first idempotence check BEFORE custody mutations.
+            existing_res = room.message_by_key(full_key, tx=tx)
+            if existing_res["ok"]:
+                existing_msg = existing_res["data"]
+                ex_relays = _exhaust_relays_for_message(room, int(existing_msg["id"]), tx=tx)
+                ex_pairs = sorted((int(r["root_message_id"]), int(r["source_message_id"])) for r in ex_relays)
+                expected_kind_set = {r["transfer_kind"] for r in ex_relays}
+                req_kind = "primary_revision" if (eff_revises and ex_relays and ex_relays[0]["from_seat"] == "role:desk") else "primary_relay"
+                if (
+                    existing_msg["to"] != "role:desk"
+                    or existing_msg["body"] != eff_body
+                    or ex_pairs != sorted_pairs
+                    or (len(expected_kind_set) == 1 and req_kind not in expected_kind_set and eff_revises is None)
+                ):
+                    raise StateRefused(
+                        "relay_key_mismatch",
+                        f"key {full_key!r} already committed with different targets or body",
+                    )
+                return {
+                    "relay_message_id": int(existing_msg["id"]),
+                    "roots": [r for r, _ in pairs],
+                    "created": False,
+                }
+            if existing_res.get("code") != "not_found":
+                raise StateRefused(str(existing_res["code"]), str(existing_res["message"]))
+
+            # Validate ownership, open claims, and current custody per root.
+            prior_ruling = None
+            if eff_revises is not None:
+                prior_ruling = tx.execute(
+                    "SELECT * FROM desk_rulings WHERE ruling_id = ?",
+                    (eff_revises,),
+                ).fetchone()
+                if prior_ruling is None:
+                    raise StateRefused("revises_not_found", f"prior ruling {eff_revises} not found")
+
+            validated: list[tuple[int, int, str, str]] = []
+            for root_id, source_id in pairs:
+                root = _room_ok(room.message(root_id, tx=tx))["data"]
+                open_item = _room_ok(room.desk_open_item_for_root(root_id, tx=tx))["data"]
+                if open_item is not None:
+                    raise StateRefused(
+                        "item_claimed",
+                        f"root M-{root_id} is currently open in Desk run {open_item['run_id']}",
+                        details={"root_message_id": root_id, "run_id": open_item["run_id"]},
+                    )
+                latest = _room_ok(room.desk_relay_for_root(root_id, tx=tx))["data"]
+                custodian = root["to"] if latest is None else latest["to_seat"]
+
+                if custodian == "role:primary":
+                    if latest is None and not (root["to"] == "role:primary" and root["state"] == "passed"):
+                        raise StateRefused(
+                            "not_relayable_by_primary",
+                            f"root M-{root_id} at role:primary has state={root['state']!r}, expected 'passed'",
+                        )
+                    if prior_ruling is not None and prior_ruling["root_message_id"] != root_id:
+                        raise StateRefused(
+                            "revises_root_mismatch",
+                            f"prior ruling {eff_revises} is for M-{prior_ruling['root_message_id']}, not M-{root_id}",
+                        )
+                    validated.append((root_id, source_id, "role:primary", "primary_relay"))
+                elif custodian == "role:desk" and prior_ruling is not None:
+                    if prior_ruling["root_message_id"] != root_id:
+                        raise StateRefused(
+                            "revises_root_mismatch",
+                            f"prior ruling {eff_revises} is for M-{prior_ruling['root_message_id']}, not M-{root_id}",
+                        )
+                    prior_run = _room_ok(room.desk_run(prior_ruling["run_id"], tx=tx))["data"]
+                    if prior_run is None or prior_run["state"] == "open":
+                        raise StateRefused(
+                            "not_relayable_by_primary",
+                            f"prior ruling {eff_revises} run {prior_ruling['run_id']} is still open",
+                        )
+                    validated.append((root_id, source_id, "role:desk", "primary_revision"))
+                else:
+                    raise StateRefused(
+                        "not_relayable_by_primary",
+                        f"root M-{root_id} has custodian {custodian!r} and cannot be relayed by role:primary",
+                    )
+
+            relay_msg, _ = state_messages.send_message(
+                tx,
+                kind="steer",
+                delivery="queue",
+                key=full_key,
+                to="role:desk",
+                wake=None,
+                body=eff_body,
+                sender=caller_id,
+                env=env,
+                now=ts,
+            )
+            relay_mid = int(relay_msg["id"])
+            for root_id, source_id, from_seat, transfer_kind in validated:
+                _insert_relay(
+                    tx,
+                    root_id=root_id,
+                    source_id=source_id,
+                    relay_msg_id=relay_mid,
+                    from_seat=from_seat,
+                    to_seat="role:desk",
+                    transfer_kind=transfer_kind,
+                    relayed_by=caller_id,
+                    relayed_at=ts,
+                    run_id=None,
+                )
+            return {
+                "relay_message_id": relay_mid,
+                "roots": [r for r, _, _, _ in validated],
+                "created": True,
+            }
+
+    def record_inbox_relay(
+        self,
+        to_seat: str,
+        items: Sequence[int | str],
+        *,
+        key: str,
+        body: str | None = None,
+        caller: str | None = None,
+        env: Mapping[str, Any] | None = None,
+        now: float | None = None,
+    ) -> dict[str, Any]:
+        """Inbox-to-Desk/Primary relay in one `("desk", "state")` tx (Design §5.4.3)."""
+        if to_seat not in ("role:desk", "role:primary"):
+            raise StateRefused(
+                "invalid_argument",
+                f"inbox relay target must be 'role:desk' or 'role:primary', got {to_seat!r}",
+            )
+        if not isinstance(key, str) or not key.strip():
+            raise StateRefused("invalid_argument", "relay key must be non-empty")
+        if not items:
+            raise StateRefused("invalid_argument", "relay items must be non-empty")
+        full_key = f"inbox-relay:{to_seat}:{key.strip()}"
+        ts = _now_s(now)
+        room = _room_over(self.store)
+
+        with self.store.write(("desk", "state")) as tx:
+            caller_row = state_sessions.check_caller(tx, caller, env)
+            caller_id = caller_row["id"]
+            if not state_sessions.holds(tx, caller_id, "role:inbox"):
+                raise StateRefused("not_inbox_holder", f"caller {caller_id!r} does not hold role:inbox")
+
+            resolved: list[tuple[int, int]] = []
+            seen_roots: dict[int, int] = {}
+            for raw_mid in items:
+                mid = _parse_msg_id(raw_mid)
+                m_row = _room_ok(room.message(mid, tx=tx))["data"]
+                if m_row["to"] != "role:inbox" or m_row["state"] != "passed" or m_row["passed_to"] != caller_id:
+                    raise StateRefused(
+                        "invalid_relay_item",
+                        f"message M-{mid} must be passed to role:inbox holder {caller_id!r}",
+                    )
+                root = state_messages.root_of(tx, mid)
+                if _is_ring_root(tx, root):
+                    raise StateRefused(
+                        "ring_not_relayable",
+                        f"message M-{mid} (root M-{root['id']}) is ring-rooted and cannot be relayed",
+                    )
+                rid = int(root["id"])
+                if rid in seen_roots:
+                    if seen_roots[rid] != mid:
+                        raise StateRefused("duplicate_root", f"root M-{rid} listed twice with different sources")
+                    continue
+                seen_roots[rid] = mid
+                resolved.append((rid, mid))
+
+            eff_body = (
+                body
+                if body is not None
+                else f"Inbox relay to {to_seat}: {', '.join(f'M-{r}' for r, _ in resolved)}"
+            )
+
+            # Key-first idempotence check.
+            existing_res = room.message_by_key(full_key, tx=tx)
+            if existing_res["ok"]:
+                existing_msg = existing_res["data"]
+                ex_relays = _exhaust_relays_for_message(room, int(existing_msg["id"]), tx=tx)
+                ex_pairs = sorted((int(r["root_message_id"]), int(r["source_message_id"])) for r in ex_relays)
+                if (
+                    existing_msg["to"] != to_seat
+                    or existing_msg["body"] != eff_body
+                    or ex_pairs != sorted(resolved)
+                ):
+                    raise StateRefused(
+                        "relay_key_mismatch",
+                        f"key {full_key!r} already committed with different targets or body",
+                    )
+                return {
+                    "relay_message_id": int(existing_msg["id"]),
+                    "roots": [r for r, _ in resolved],
+                    "created": False,
+                }
+            if existing_res.get("code") != "not_found":
+                raise StateRefused(str(existing_res["code"]), str(existing_res["message"]))
+
+            for root_id, _src_id in resolved:
+                active_ans = _active_answer_in_tx(room, root_id, tx=tx)
+                if active_ans is not None:
+                    raise StateRefused(
+                        "already_answered",
+                        f"root M-{root_id} already answered by M-{active_ans['id']}",
+                        details={"active_answer_id": int(active_ans["id"])},
+                    )
+                existing_rel = _room_ok(room.desk_relay_for_root(root_id, tx=tx))["data"]
+                if existing_rel is not None:
+                    raise StateRefused(
+                        "already_relayed",
+                        f"root M-{root_id} already relayed by M-{existing_rel['relay_message_id']}",
+                        details={"relay_message_id": int(existing_rel["relay_message_id"])},
+                    )
+
+            relay_msg, _ = state_messages.send_message(
+                tx,
+                kind="steer",
+                delivery="queue",
+                key=full_key,
+                to=to_seat,
+                wake=None,
+                body=eff_body,
+                sender=caller_id,
+                env=env,
+                now=ts,
+            )
+            relay_mid = int(relay_msg["id"])
+            for root_id, src_id in resolved:
+                _insert_relay(
+                    tx,
+                    root_id=root_id,
+                    source_id=src_id,
+                    relay_msg_id=relay_mid,
+                    from_seat="role:inbox",
+                    to_seat=to_seat,
+                    transfer_kind="inbox_relay",
+                    relayed_by=caller_id,
+                    relayed_at=ts,
+                    run_id=None,
+                )
+            return {
+                "relay_message_id": relay_mid,
+                "roots": [r for r, _ in resolved],
+                "created": True,
+            }
+
+    # ------------------------------------------------------------------ Report AP & Dispatcher cover bound
+
+    def record_report_ap(
+        self,
+        ruling_id: str,
+        report_ap: str,
+        *,
+        now_ms: int | None = None,
+    ) -> dict[str, Any]:
+        """Sole writer of `desk_rulings.report_ap`; never touches `pre_c7_report`, advances `ruling_seq`."""
+        try:
+            parsed = parse_ap_handle(report_ap)
+        except Exception as err:
+            raise StateRefused("invalid_argument", f"invalid report_ap handle {report_ap!r}: {err}") from None
+        if parsed.kind != "ap":
+            raise StateRefused(
+                "invalid_argument",
+                f"report_ap must be an Anchor Point handle, got {report_ap!r} ({parsed.kind})",
+            )
+        norm_ap = parsed.canonical
+        at_ms = _now_ms(now_ms)
         with self.store.write("desk") as tx:
-            if completed(tx):
-                return self._proxy_answers(tx, run_id, round_num)
-            for row in self._proxy_rows(tx, run_id, round_num):
-                answer = by_number.get(str(row["question_num"]), {})
-                status = str(answer.get("status") or "none")
-                if status not in ("answered", "below-bar", "none"):
-                    raise ValueError(f"proxy answer status {status!r} is not one of answered, below-bar, none")
-                basis = answer.get("basis")
-                if basis is not None and basis not in ("quoted", "fact", "inferred", "none"):
-                    raise ValueError(f"proxy answer basis {basis!r} is not one of quoted, fact, inferred, none")
-                level = answer.get("level") if answer.get("level") is not None else answer.get("effective_level")
-                if "evidence_refs_json" in answer:
-                    refs = _normalize_evidence_refs(answer["evidence_refs_json"])
-                else:
-                    raw = answer.get("evidence_refs")
-                    if raw is None:
-                        raw = [ref for ref in [answer.get("ref")] + list(answer.get("leads") or []) if ref]
-                    refs = _normalize_evidence_refs(raw)
-                answer_text = answer["answer_text"] if "answer_text" in answer and answer["answer_text"] is not None \
-                    else (answer.get("answer") or "")
-                _insert(tx, "desk_proxy_answers", dict(
-                    round_id=row["round_id"], status=status, basis=basis,
-                    level=int(level) if level is not None else None,
-                    load_bearing=1 if answer.get("load_bearing") else 0,
-                    verified=1 if answer.get("verified") else 0,
-                    answer_text=str(answer_text),
-                    quote_text=answer.get("quote_text") if "quote_text" in answer else answer.get("quote"),
-                    pointer=answer.get("pointer"), date_text=answer.get("date_text"),
-                    checked_at=answer.get("checked_at"), evidence_refs_json=refs,
-                    why=answer.get("why"), needs_fact=answer.get("needs_fact"), answered_at_ms=at))
-            tx.execute("UPDATE desk_proxy_rounds SET state='answered', completed_at_ms=?"
-                       " WHERE run_id=? AND round_num=?", (at, run_id, round_num))
-            tx.execute("UPDATE desk_runs SET proxy_round_completed=MAX(proxy_round_completed,?) WHERE run_id=?",
-                       (round_num, run_id))
-            return self._proxy_answers(tx, run_id, round_num)
+            row = tx.execute("SELECT * FROM desk_rulings WHERE ruling_id = ?", (ruling_id,)).fetchone()
+            if row is None:
+                raise StateRefused("not_found", f"ruling not found: {ruling_id}")
+            if row["report_ap"] is not None:
+                if row["report_ap"] == norm_ap:
+                    return self._hydrate(tx, [row])[0]
+                raise StateRefused(
+                    "report_ap_already_set",
+                    f"ruling {ruling_id} already has report_ap {row['report_ap']!r}",
+                )
+            tx.execute(
+                "UPDATE desk_rulings SET report_ap = ? WHERE ruling_id = ?",
+                (norm_ap, ruling_id),
+            )
+            _advance_ruling_tx(tx, ruling_id, at_ms)
+            updated = tx.execute(BY_ID_SQL, (ruling_id,)).fetchall()
+            return self._hydrate(tx, updated)[0]
 
-    def proxy_rounds(self, run_id: str, *, ruling_id: str | None = None) -> list[dict]:
-        """The run's typed proxy rounds in question order, each with its committed answer row or ``None``."""
-        sql = ("SELECT r.*, a.answer_id, a.status AS answer_status, a.basis AS answer_basis,"
-               " a.level AS answer_level, a.load_bearing AS answer_load_bearing,"
-               " a.verified AS answer_verified, a.answer_text, a.quote_text, a.pointer, a.date_text,"
-               " a.checked_at, a.evidence_refs_json, a.why, a.needs_fact, a.answered_at_ms"
-               " FROM desk_proxy_rounds r LEFT JOIN desk_proxy_answers a ON a.round_id=r.round_id"
-               " WHERE r.run_id=?")
-        args = [run_id]
-        if ruling_id is not None:
-            sql += " AND r.ruling_id=?"
-            args.append(ruling_id)
-        sql += " ORDER BY r.round_num, r.question_num"
+    def dispatcher_cover_bound(self, desk_session: str, *, tx: Any = None) -> int:
+        """Newest passed_seq below which every non-ring-rooted role:desk message has all expanded items done (R37b-5)."""
+        room = _room_over(self.store)
+
+        def _compute(reader: Any) -> int:
+            rows = _query_rows(
+                reader,
+                "SELECT * FROM messages WHERE passed_to = ? AND state = 'passed' "
+                "AND passed_seq IS NOT NULL ORDER BY passed_seq ASC",
+                (desk_session,),
+            )
+            bound = 0
+            for row in rows:
+                root = _root_row_via_room(room, int(row["id"]), reader=reader)
+                if root["kind"] == "ring":
+                    bound = int(row["passed_seq"])
+                    continue
+                source_id = int(root["id"])
+                relays = _exhaust_relays_for_message(room, source_id, tx=reader)
+                pairs = (
+                    [(int(rel["root_message_id"]), source_id) for rel in relays]
+                    if relays
+                    else [(source_id, source_id)]
+                )
+                all_done = True
+                for root_id, src_id in pairs:
+                    done_rows = _query_rows(
+                        reader,
+                        "SELECT 1 FROM desk_run_items INDEXED BY desk_run_items_root_source "
+                        "WHERE root_message_id = ? AND source_message_id = ? AND state = 'done' LIMIT 1",
+                        (root_id, src_id),
+                    )
+                    if not done_rows:
+                        all_done = False
+                        break
+                if not all_done:
+                    break
+                bound = int(row["passed_seq"])
+            return bound
+
+        if tx is not None:
+            return _compute(tx)
         with self.store.read_snapshot() as snap:
-            out = []
-            for row in snap.read(sql, tuple(args)):
-                row = dict(row)
-                answer = None
-                if row.pop("answer_id") is not None:
-                    answer = {"round_id": row["round_id"], "answered_at_ms": row.pop("answered_at_ms"),
-                              "status": row.pop("answer_status"), "basis": row.pop("answer_basis"),
-                              "level": row.pop("answer_level"), "load_bearing": row.pop("answer_load_bearing"),
-                              "verified": row.pop("answer_verified"), "answer_text": row.pop("answer_text"),
-                              "quote_text": row.pop("quote_text"), "pointer": row.pop("pointer"),
-                              "date_text": row.pop("date_text"), "checked_at": row.pop("checked_at"),
-                              "evidence_refs_json": row.pop("evidence_refs_json"), "why": row.pop("why"),
-                              "needs_fact": row.pop("needs_fact")}
-                else:
-                    for key in ("answered_at_ms", "answer_status", "answer_basis", "answer_level",
-                                "answer_load_bearing", "answer_verified", "answer_text", "quote_text",
-                                "pointer", "date_text", "checked_at", "evidence_refs_json", "why",
-                                "needs_fact"):
-                        row.pop(key, None)
-                row["answer"] = answer
-                out.append(row)
-            return out
-
+            return _compute(snap)

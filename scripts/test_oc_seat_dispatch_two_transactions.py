@@ -392,3 +392,128 @@ def test_first_input_delivery_watch_reports_passed_without_timer():
         assert "NOT resent" in str(exc_w.value)
     finally:
         store.close()
+
+
+def test_dispatch_two_tx_invokes_x8_with_filler_modules_and_ring_target(monkeypatch):
+    """CQ-3 U2-P5 carry: Tx2 opens registered X8 filler store_modules, sets ring_to/ring_key, and invokes X8 atomically."""
+    from engine.desk import schema as desk_schema
+
+    store, room = _setup_store()
+    try:
+        desk_schema.ensure(store)
+        with store.write("state") as tx:
+            tx.execute(
+                """INSERT INTO sessions (id, engine, role, program_kind, seat, holds_seat, close_on_done, covered_seq, started_at)
+                   VALUES ('ses_desk_disp', 'opencode', 'desk', 'freestanding', 'role:desk', 1, 0, 0, 100.0)"""
+            )
+            tx.execute(
+                """INSERT INTO messages (id, key, kind, sender, "to", body, delivery, wake, state, passed_to, passed_seq, claims, created_at)
+                   VALUES (50, 'ask:50', 'ask', 'ses_disp_caller', 'role:desk', 'Q?', 'queue', 'now', 'passed', 'ses_desk_disp', 1, 1, 100.0)"""
+            )
+
+        monkeypatch.setattr(oc_client, "oc_create_session", lambda **kw: {"id": "ses_desk_run_1"})
+        env = {"OPENCODE_SESSION_ID": "ses_desk_disp"}
+
+        res = oc_seat.dispatch_two_tx(
+            store=store,
+            room=room,
+            engine="opencode",
+            role="desk-run",
+            program=None,
+            socket="[ap:DGIFE2]",
+            body=lambda sid: f"Desk run session {sid}",
+            m1_key="desk-run:DK-20261215-000001",
+            ring_to="role:desk",
+            ring_key="desk-run-ring:DK-20261215-000001",
+            dispatch_args={
+                "run_id": "DK-20261215-000001",
+                "from_messages": [50],
+                "expected_items": [(50, 50, None)],
+                "desk_label": "Desk-001",
+            },
+            requested_model="openai/gpt-6-sol",
+            no_wait=True,
+            env=env,
+            catalog=_CATALOG,
+            now=200.0,
+        )
+        assert res["deduped"] is False
+        assert res["session"] == "ses_desk_run_1"
+        assert res["x8"]["F6"]["run_id"] == "DK-20261215-000001"
+
+        m1 = room.message(res["message_id"])["data"]
+        assert m1["to"] == "ses_desk_run_1"
+        assert m1["body"] == "Desk run session ses_desk_run_1"
+
+        ring = room.message(res["ring_id"])["data"]
+        assert ring["to"] == "role:desk"
+        assert ring["key"] == "desk-run-ring:DK-20261215-000001"
+        assert ring["wake"] == f"covered:{res['message_id']}"
+
+        run_row = room.desk_run("DK-20261215-000001")["data"]
+        assert run_row["state"] == "open"
+        assert run_row["desk_session"] == "ses_desk_run_1"
+        assert run_row["m1_message_id"] == res["message_id"]
+        assert room.desk_open_item_for_root(50)["data"]["run_id"] == "DK-20261215-000001"
+    finally:
+        store.close()
+
+
+def test_dispatch_two_tx_refusal_rolls_back_tx2_and_closes_session_via_i8(monkeypatch):
+    """CQ-3 U2-P5 carry: any Tx2 StateRefused (e.g. X8 batch_changed_before_dispatch) rolls back Tx2 and closes W via I-8."""
+    from engine.desk import schema as desk_schema
+
+    store, room = _setup_store()
+    try:
+        desk_schema.ensure(store)
+        with store.write("state") as tx:
+            tx.execute(
+                """INSERT INTO sessions (id, engine, role, program_kind, seat, holds_seat, close_on_done, covered_seq, started_at)
+                   VALUES ('ses_desk_disp', 'opencode', 'desk', 'freestanding', 'role:desk', 1, 0, 0, 100.0)"""
+            )
+            tx.execute(
+                """INSERT INTO messages (id, key, kind, sender, "to", body, delivery, wake, state, passed_to, passed_seq, claims, created_at)
+                   VALUES (60, 'ask:60', 'ask', 'ses_disp_caller', 'role:desk', 'Q?', 'queue', 'now', 'passed', 'ses_desk_disp', 1, 1, 100.0)"""
+            )
+
+        monkeypatch.setattr(oc_client, "oc_create_session", lambda **kw: {"id": "ses_desk_run_refused"})
+        env = {"OPENCODE_SESSION_ID": "ses_desk_disp"}
+
+        with pytest.raises(oc_backend.SeatError) as exc:
+            oc_seat.dispatch_two_tx(
+                store=store,
+                room=room,
+                engine="opencode",
+                role="desk-run",
+                program=None,
+                socket="[ap:DGIFE2]",
+                body="Desk run",
+                m1_key="desk-run:DK-20261215-000002",
+                ring_to="role:desk",
+                ring_key="desk-run-ring:DK-20261215-000002",
+                dispatch_args={
+                    "run_id": "DK-20261215-000002",
+                    "from_messages": [60],
+                    # Stale expected_items forces X8 batch_changed_before_dispatch inside Tx2.
+                    "expected_items": [(999, 999, None)],
+                    "desk_label": "Desk-002",
+                },
+                requested_model="openai/gpt-6-sol",
+                no_wait=True,
+                env=env,
+                catalog=_CATALOG,
+                now=250.0,
+            )
+        assert exc.value.code == "batch_changed_before_dispatch"
+
+        # Tx2 rolled back completely: no M1, no ring, no desk_runs row.
+        assert room.message_by_key("desk-run:DK-20261215-000002")["code"] == "not_found"
+        assert room.message_by_key("desk-run-ring:DK-20261215-000002")["code"] == "not_found"
+        assert room.desk_run("DK-20261215-000002")["data"] is None
+
+        # W was closed by core sessions.request_close (I-8) naming the dispatcher caller.
+        w_row = room.session("ses_desk_run_refused", live=False)["data"]
+        assert w_row["close_requested_at"] == 250.0
+        assert w_row["close_requested_by"] == "ses_desk_disp"
+    finally:
+        store.close()

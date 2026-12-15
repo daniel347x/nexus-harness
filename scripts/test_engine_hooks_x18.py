@@ -53,7 +53,7 @@ def test_x18_rule7_required_while_desk_kept_and_broken_filler_refuses(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """With 'desk' statically kept, missing or broken F6 X18 refuses required_piece_missing:F6 immediately."""
-    assert store_mod.SCHEMA_CODE_VERSIONS.get("desk") == (3, "kept")
+    assert store_mod.SCHEMA_CODE_VERSIONS.get("desk") == (4, "kept")
 
     store = Store.memory()
     state_schema.ensure(store)
@@ -65,7 +65,9 @@ def test_x18_rule7_required_while_desk_kept_and_broken_filler_refuses(
                 tx, kind="ask", key="ask-r7", to="ses_target", body="q?", sender="ses_asker", env={}, now=100.0
             )
 
-            # Default production config has extension_fillers = [] -> immediate Rule 7 refusal.
+            # Explicit empty extension_fillers config -> immediate Rule 7 refusal.
+            empty_cfg = _write_ownership(tmp_path, name="empty_f6.toml", fillers_toml="extension_fillers = []\n")
+            monkeypatch.setattr(identity, "DEFAULT_OWNERSHIP_CONFIG", empty_cfg)
             with pytest.raises(StateRefused) as exc:
                 messages.send_message(
                     tx, kind="answer", body="a", reply_to=ask["id"], sender="ses_target", env={}, now=105.0

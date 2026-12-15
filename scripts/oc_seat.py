@@ -1080,7 +1080,7 @@ def dispatch_two_tx(
     role: str,
     program: str | None,
     socket: str | None,
-    body: str,
+    body: str | Callable[[str], str],
     m1_key: str,
     delivery: str = "steer",
     parent: str | None = None,
@@ -1105,8 +1105,14 @@ def dispatch_two_tx(
     fork_base: str | None = None,
     before: str | None = None,
     override_context: bool = False,
+    ring_to: str | None = None,
+    ring_key: str | None = None,
+    dispatch_args: Mapping[str, Any] | None = None,
+    now: float | None = None,
 ) -> dict[str, Any]:
-    """Two-transaction dispatch: check M1 key → Tx 1 session row → Tx 2 M1 + I-10 ring → optional delivery watch."""
+    """Two-transaction dispatch: check M1 key → Tx 1 session row → Tx 2 M1 + ring + X8 fillers → optional watch."""
+    from engine.state import _write_modules_for, close_write_modules, seat_write_modules
+
     if delivery not in ("steer", "queue"):
         raise oc_backend.SeatError(
             f"❌ invalid_argument: delivery must be 'steer' or 'queue', got {delivery!r}",
@@ -1207,6 +1213,16 @@ def dispatch_two_tx(
             )
 
     seat_addr = f"role:{standing_role}" if standing_role else None
+    loaded_exts = None
+    try:
+        if seat_addr is not None:
+            tx2_modules = seat_write_modules()
+        else:
+            loaded_exts = identity.load_extension_fillers()
+            tx2_modules = _write_modules_for(("X8",), exts=loaded_exts)
+    except StateRefused as exc:
+        raise oc_backend.SeatError(f"❌ {exc.code}: {exc.message}", oc_backend.EXIT_ERROR, code=exc.code) from None
+
     auto_resume = auto_resume_default(
         role,
         engine=engine,
@@ -1246,11 +1262,13 @@ def dispatch_two_tx(
         override_context=override_context,
     )
 
-    # Tx 2: insert M1 (or seat case 2 with M1 for standing_role) + dispatcher I-10 ring together.
+    # Tx 2: insert M1 (or seat case 2 with M1 for standing_role) + dispatcher I-10 ring + registered X8 hooks.
     ring_id: int | None = None
     sender_actor = job_sender if attested_job_start else caller_id
+    eff_body = body(sid) if callable(body) else body
+    x8_results: dict[str, Any] = {}
     try:
-        with store.write("state") as tx:
+        with store.write(tx2_modules) as tx:
             if seat_addr is not None:
                 holder_ans = room.seat(seat_addr, tx=tx)
                 cur_holder = (holder_ans.get("data") or {}).get("holder") if holder_ans.get("ok") else None
@@ -1263,7 +1281,7 @@ def dispatch_two_tx(
                         "key": m1_key,
                         "kind": "steer",
                         "sender": sender_actor,
-                        "body": body,
+                        "body": eff_body,
                         "delivery": delivery,
                         "record": socket,
                     },
@@ -1271,6 +1289,7 @@ def dispatch_two_tx(
                     env=env,
                     number=1 if cur_holder is None else None,
                     catalog=catalog,
+                    now=now,
                 )
                 m1_id = int(seat_res["seat_input"])
             else:
@@ -1278,7 +1297,7 @@ def dispatch_two_tx(
                     msg_row, _created = state_messages.send_message(
                         tx,
                         kind="steer",
-                        body=body,
+                        body=eff_body,
                         key=m1_key,
                         to=sid,
                         delivery=delivery,
@@ -1286,36 +1305,81 @@ def dispatch_two_tx(
                         act="scheduled_start",
                         env=env,
                         attested_actor=True,
+                        now=now,
                     )
                 else:
                     msg_row, _created = state_messages.send_message(
                         tx,
                         kind="steer",
-                        body=body,
+                        body=eff_body,
                         key=m1_key,
                         to=sid,
                         delivery=delivery,
                         sender=caller_id,
                         record=socket,
                         env=env,
+                        now=now,
                     )
                 m1_id = int(msg_row["id"])
                 if caller_id is not None and not attested_job_start:
+                    eff_ring_to = ring_to if ring_to is not None else caller_id
+                    eff_ring_key = ring_key if ring_key is not None else f"ring:{eff_ring_to}:{m1_id}"
                     ring_row, _rc = state_messages.send_message(
                         tx,
                         kind="ring",
                         body=f"session {sid} finished M-{m1_id}",
-                        key=f"ring:{caller_id}:{m1_id}",
-                        to=caller_id,
+                        key=eff_ring_key,
+                        to=eff_ring_to,
                         delivery="steer",
                         sender=caller_id,
                         record=socket,
                         wake=f"covered:{m1_id}",
                         env=env,
+                        now=now,
                     )
                     ring_id = int(ring_row["id"])
+                if loaded_exts is not None:
+                    for piece, hook in loaded_exts.hooks_for("X8"):
+                        hook_res = hook(
+                            tx,
+                            caller=sender_actor,
+                            session_id=sid,
+                            m1_message_id=m1_id,
+                            role=role,
+                            ring_message_id=ring_id,
+                            dispatch_args=dispatch_args,
+                            now=now,
+                        )
+                        if hook_res is not None:
+                            x8_results[piece] = hook_res
     except StateRefused as exc:
-        raise oc_backend.SeatError(f"❌ {exc.code}: {exc.message}", oc_backend.EXIT_ERROR, code=exc.code) from None
+        close_note = ""
+        try:
+            with store.write(close_write_modules()) as close_tx:
+                if attested_job_start:
+                    state_sessions.request_close(
+                        close_tx,
+                        session=sid,
+                        env=env,
+                        attested_actor=True,
+                        now=now,
+                    )
+                else:
+                    state_sessions.request_close(
+                        close_tx,
+                        session=sid,
+                        by=caller_id,
+                        env=env,
+                        now=now,
+                    )
+        except StateRefused as close_exc:
+            if close_exc.code != "already_closed":
+                close_note = f" (close of {sid} refused: {close_exc.code}: {close_exc.message})"
+        raise oc_backend.SeatError(
+            f"❌ {exc.code}: {exc.message}{close_note}",
+            oc_backend.EXIT_ERROR,
+            code=exc.code,
+        ) from None
 
     result: dict[str, Any] = {
         "session": sid,
@@ -1325,6 +1389,8 @@ def dispatch_two_tx(
         "deduped": False,
         "engine": engine,
     }
+    if x8_results:
+        result["x8"] = x8_results
     if not no_wait:
         result["delivery"] = await_first_input_delivery(room, m1_id, sid)
     return result

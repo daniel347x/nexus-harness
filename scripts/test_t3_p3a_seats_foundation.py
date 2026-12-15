@@ -136,8 +136,8 @@ def test_at_t3_06_seat_roles_bare_python3_I_stdlib_and_api():
             sys.executable, "-I", "-c",
             f"import sys; sys.path.insert(0, {str(SCRIPTS)!r}); "
             "import seat_roles; "
-            "assert seat_roles.SEAT_ROLES == ('worker', 'helper', 'base'); "
-            "assert seat_roles.LAUNCH_ROLES == ('conductor', 'worker', 'helper', 'base'); "
+            "assert seat_roles.SEAT_ROLES == ('worker', 'helper', 'base', 'desk-run', 'desk-explain', 'desk-grill'); "
+            "assert seat_roles.LAUNCH_ROLES == ('conductor', 'worker', 'helper', 'base', 'desk-run', 'desk-explain', 'desk-grill'); "
             "assert not any(m == 'engine' or m.startswith('engine.') for m in sys.modules); "
             "assert seat_roles.default_fork_doorbell() == 'auto'; "
             "assert set(seat_roles.fork_doorbells()) == {'auto', 'launch', 'program'}; "
@@ -151,9 +151,9 @@ def test_at_t3_06_seat_roles_bare_python3_I_stdlib_and_api():
     assert proc.returncode == 0, f"Bare python3 -I seat_roles check failed: {proc.stderr}"
 
     seat_roles = importlib.import_module("seat_roles")
-    assert seat_roles.all_seat_roles() == ("manager", "conductor", "worker", "helper", "base", "standing")
-    assert seat_roles.concurrency_capped_roles() == ("worker", "helper", "base")
-    assert seat_roles.launchable_roles() == ("conductor", "worker", "helper", "base")
+    assert seat_roles.all_seat_roles() == ("manager", "conductor", "worker", "helper", "base", "standing", "desk-run", "desk-explain", "desk-grill")
+    assert seat_roles.concurrency_capped_roles() == ("worker", "helper", "base", "desk-run", "desk-explain", "desk-grill")
+    assert seat_roles.launchable_roles() == ("conductor", "worker", "helper", "base", "desk-run", "desk-explain", "desk-grill")
     assert set(seat_roles.launch_modes()) == {"quick", "conductor", "dispatch", "fork", "forklift", "base", "standing"}
     assert set(seat_roles.fork_kinds()) == {"quick_fork", "forklift"}
     assert set(seat_roles.route_kinds()) == {"steered", "waiting", "ask_dan", "launched", "boom", "done"}
