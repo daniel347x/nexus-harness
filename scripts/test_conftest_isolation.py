@@ -211,11 +211,11 @@ def test_on_import_guard_propagates_real_import_errors_without_swallowing(tmp_pa
 def test_real_converted_fixtures_enforce_guards_and_teardown_on_standins(tmp_path, monkeypatch):
     assert "oc_allocator_queue" not in conftest._ACTIVE_IMPORT_GUARDS
     assert "oc_view" not in conftest._ACTIVE_IMPORT_GUARDS
+    assert "oc_common" not in conftest._ACTIVE_IMPORT_GUARDS
     assert len(conftest._ACTIVE_IMPORT_GUARDS.get("oc_archive_cut", ())) == 1
     assert len(conftest._ACTIVE_IMPORT_GUARDS.get("oc_export", ())) == 1
     assert len(conftest._ACTIVE_IMPORT_GUARDS.get("oc_inbox_agent", ())) == 2
     assert len(conftest._ACTIVE_IMPORT_GUARDS.get("workflowy_endpoint", ())) == 1
-    assert len(conftest._ACTIVE_IMPORT_GUARDS.get("oc_common", ())) == 1
 
     def fail_if_called(*args, **kwargs):
         raise AssertionError("sentinel must be replaced by conftest guard")
@@ -261,19 +261,6 @@ def test_real_converted_fixtures_enforce_guards_and_teardown_on_standins(tmp_pat
     with pytest.raises(AttributeError):
         endpoint_cb(types.SimpleNamespace())
 
-    wfy_cb = conftest._ACTIVE_IMPORT_GUARDS["oc_common"][0]
-    standin = types.SimpleNamespace(_mcp_url=fail_if_called)
-    wfy_cb(standin)
-    assert standin._mcp_url is not fail_if_called
-    monkeypatch.delenv("WORKFLOWY_MCP_URL", raising=False)
-    with pytest.raises(RuntimeError, match="tests never reach the live Workflowy daemon"):
-        standin._mcp_url()
-    monkeypatch.setenv("WORKFLOWY_MCP_URL", "http://127.0.0.1:18766/mcp")
-    assert standin._mcp_url() == "http://127.0.0.1:18766/mcp"
-    monkeypatch.delenv("WORKFLOWY_MCP_URL", raising=False)
-    with pytest.raises(AttributeError):
-        wfy_cb(types.SimpleNamespace())
-
     probe_file = tmp_path / "test_teardown_lifecycle_probe.py"
     probe_file.write_text(
         textwrap.dedent(
@@ -304,7 +291,6 @@ def test_real_converted_fixtures_enforce_guards_and_teardown_on_standins(tmp_pat
                 assert state["standin_inbox"].STATE_DIR is state["orig_state_dir"]
                 assert state["standin_inbox"]._SEATS is state["orig_seats"]
                 assert state["standin_endpoint"].DEFAULT_OPENCODE_CONFIG is state["orig_endpoint_cfg"]
-                assert state["standin_common"]._mcp_url is state["orig_common_url"]
                 assert conftest._ACTIVE_IMPORT_GUARDS == {}
 
 
@@ -317,7 +303,6 @@ def test_real_converted_fixtures_enforce_guards_and_teardown_on_standins(tmp_pat
                 orig_state_dir = object()
                 orig_seats = {"sentinel": object()}
                 orig_endpoint_cfg = object()
-                orig_common_url = object()
 
                 standin_cut = types.SimpleNamespace(DEFAULT_LEDGER_PATH=orig_ledger_path)
                 standin_export = types.SimpleNamespace(
@@ -326,14 +311,12 @@ def test_real_converted_fixtures_enforce_guards_and_teardown_on_standins(tmp_pat
                 )
                 standin_inbox = types.SimpleNamespace(STATE_DIR=orig_state_dir, _SEATS=orig_seats)
                 standin_endpoint = types.SimpleNamespace(DEFAULT_OPENCODE_CONFIG=orig_endpoint_cfg)
-                standin_common = types.SimpleNamespace(_mcp_url=orig_common_url)
 
                 conftest._ACTIVE_IMPORT_GUARDS["oc_archive_cut"][0](standin_cut)
                 conftest._ACTIVE_IMPORT_GUARDS["oc_export"][0](standin_export)
                 for cb in list(conftest._ACTIVE_IMPORT_GUARDS["oc_inbox_agent"]):
                     cb(standin_inbox)
                 conftest._ACTIVE_IMPORT_GUARDS["workflowy_endpoint"][0](standin_endpoint)
-                conftest._ACTIVE_IMPORT_GUARDS["oc_common"][0](standin_common)
 
                 s1 = Store.memory()
                 s2 = Store.memory()
@@ -350,14 +333,12 @@ def test_real_converted_fixtures_enforce_guards_and_teardown_on_standins(tmp_pat
                     standin_export=standin_export,
                     standin_inbox=standin_inbox,
                     standin_endpoint=standin_endpoint,
-                    standin_common=standin_common,
                     orig_ledger_path=orig_ledger_path,
                     orig_export_settings=orig_export_settings,
                     orig_export_status=orig_export_status,
                     orig_state_dir=orig_state_dir,
                     orig_seats=orig_seats,
                     orig_endpoint_cfg=orig_endpoint_cfg,
-                    orig_common_url=orig_common_url,
                 )
             """
         ),
@@ -389,11 +370,11 @@ def test_guarded_modules_stay_unimported_when_unused_in_fresh_pytest_process(tmp
     assert isinstance(sys.meta_path[0], conftest._ModuleImportGuard)
     assert "oc_allocator_queue" not in conftest._ACTIVE_IMPORT_GUARDS
     assert "oc_view" not in conftest._ACTIVE_IMPORT_GUARDS
+    assert "oc_common" not in conftest._ACTIVE_IMPORT_GUARDS
     assert len(conftest._ACTIVE_IMPORT_GUARDS.get("oc_archive_cut", ())) == 1
     assert len(conftest._ACTIVE_IMPORT_GUARDS.get("oc_export", ())) == 1
     assert len(conftest._ACTIVE_IMPORT_GUARDS.get("oc_inbox_agent", ())) == 2
     assert len(conftest._ACTIVE_IMPORT_GUARDS.get("workflowy_endpoint", ())) == 1
-    assert len(conftest._ACTIVE_IMPORT_GUARDS.get("oc_common", ())) == 1
 
     probe_file = tmp_path / "test_unused_modules_probe.py"
     probe_file.write_text(
@@ -411,11 +392,11 @@ def test_guarded_modules_stay_unimported_when_unused_in_fresh_pytest_process(tmp
                 assert isinstance(sys.meta_path[0], conftest._ModuleImportGuard)
                 assert "oc_allocator_queue" not in conftest._ACTIVE_IMPORT_GUARDS
                 assert "oc_view" not in conftest._ACTIVE_IMPORT_GUARDS
+                assert "oc_common" not in conftest._ACTIVE_IMPORT_GUARDS
                 assert len(conftest._ACTIVE_IMPORT_GUARDS.get("oc_archive_cut", ())) == 1
                 assert len(conftest._ACTIVE_IMPORT_GUARDS.get("oc_export", ())) == 1
                 assert len(conftest._ACTIVE_IMPORT_GUARDS.get("oc_inbox_agent", ())) == 2
                 assert len(conftest._ACTIVE_IMPORT_GUARDS.get("workflowy_endpoint", ())) == 1
-                assert len(conftest._ACTIVE_IMPORT_GUARDS.get("oc_common", ())) == 1
                 for name in ("oc_allocator_queue", "oc_archive_cut", "oc_export", "oc_inbox_agent", "workflowy_endpoint", "oc_common"):
                     assert name not in sys.modules, f"{name} was eagerly imported"
             """

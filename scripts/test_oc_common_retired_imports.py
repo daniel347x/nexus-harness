@@ -63,3 +63,63 @@ def test_common_imports_with_ordinary_conftest():
     assert oc_common.AP_RE is oc_view.AP_RE
     assert not hasattr(oc_common, "confirm_prompt")
     assert not hasattr(oc_common, "current_conductor")
+    assert not hasattr(oc_common, "_mcp_url")
+    assert not hasattr(oc_common, "CANCEL_GRACE")
+
+
+def test_mcp_url_and_cancel_grace_are_gone_from_oc_common():
+    tree = ast.parse(Path(__file__).with_name("oc_common.py").read_text(encoding="utf-8"))
+    retired = {"_mcp_url", "CANCEL_GRACE", "_shut", "_abandon", "_deadline"}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.alias):
+            assert node.name not in retired
+            assert node.asname not in retired
+        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            assert node.name not in retired
+        elif isinstance(node, ast.Name):
+            assert node.id not in retired
+        elif isinstance(node, ast.Attribute):
+            assert node.attr not in retired
+
+    import oc_common
+
+    for name in ("_mcp_url", "_token", "_dial_host", "_token_candidates", "CANCEL_GRACE", "_shut"):
+        assert not hasattr(oc_common, name)
+    assert not hasattr(oc_common.WorkflowyHTTP, "_shut")
+    assert not hasattr(oc_common.WorkflowyHTTP, "_abandon")
+
+
+def test_workflowy_http_fails_closed_under_conftest_and_reads_declared_endpoint(tmp_path):
+    import asyncio
+    import json
+    import pytest
+    import oc_common
+    import workflowy_endpoint
+
+    # Under ordinary conftest.py, workflowy_endpoint.DEFAULT_OPENCODE_CONFIG points at a non-existent tmp_path.
+    with pytest.raises(workflowy_endpoint.WorkflowyEndpointError) as exc_info:
+        asyncio.run(oc_common.WorkflowyHTTP()._open_once())
+    assert exc_info.value.code == "workflowy_endpoint_not_declared"
+
+    # Pointing config_path at an explicit tmp_path opencode.json + token file resolves strictly via workflowy_endpoint.
+    tok_file = tmp_path / "broker_token"
+    tok_file.write_text("tok-c3-proof\n", encoding="utf-8")
+    cfg_file = tmp_path / "opencode.json"
+    cfg_file.write_text(
+        json.dumps(
+            {
+                "mcp": {
+                    "servers": {
+                        "workflowy": {
+                            "url": "http://127.0.0.1:19876/mcp",
+                            "headers": {"Authorization": f"Bearer {{file:{tok_file}}}"},
+                        }
+                    }
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    client = oc_common.WorkflowyHTTP(config_path=cfg_file)
+    assert client._config_path == cfg_file
+    assert workflowy_endpoint.endpoint(client._config_path) == ("http://127.0.0.1:19876/mcp", "tok-c3-proof")
