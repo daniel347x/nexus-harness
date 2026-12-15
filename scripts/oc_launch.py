@@ -257,9 +257,14 @@ def _close_unseated_session(
     host: Any = None,
 ) -> None:
     """Close a freshly started Conductor session via Core I-8 when seating fails."""
+    generation: int | None = None
     try:
+        room = Room.over(store)
         with store.write("state") as tx:
             state_sessions.request_close(tx, session=session_id, by=caller_id, env=env)
+            closed_ans = room.session(session_id, tx=tx, live=False)
+            if isinstance(closed_ans, dict) and closed_ans.get("ok") is True:
+                generation = closed_ans["data"]["generation"]
         state_sessions.wait_for_no_passing(store, session=session_id)
     except (StateRefused, StoreError):
         pass
@@ -268,10 +273,16 @@ def _close_unseated_session(
             oc_client.oc_interrupt(session_id)
         except Exception:  # noqa: BLE001 — best-effort cleanup after refused seating
             pass
-    else:
+    elif engine == "claude" and generation is not None and not isinstance(generation, bool):
         try:
             conn = host if host is not None else oc_backend.connect(require_seats=False, wait=True)
-            conn.call("stop_session", session=session_id, engine=engine)
+            conn.call("close_session", session_id=session_id, generation=generation)
+        except Exception:  # noqa: BLE001 — best-effort cleanup after refused seating
+            pass
+    elif engine == "antigravity" and generation is not None and not isinstance(generation, bool):
+        try:
+            conn = host if host is not None else oc_backend.connect(require_seats=False, wait=True)
+            conn.call("antigravity", operation="close", session_id=session_id, generation=generation)
         except Exception:  # noqa: BLE001 — best-effort cleanup after refused seating
             pass
 

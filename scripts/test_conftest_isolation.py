@@ -17,8 +17,10 @@ import types
 import pytest
 
 import conftest
-from engine import door as engine_door
 from engine import store as stores
+from engine.msg import worker as msg_worker
+from claude_headless import client as claude_client
+from claude_headless import host as claude_host
 import oc_allocator_agent
 import oc_backend
 import oc_usage_neon
@@ -79,27 +81,20 @@ def test_live_engine_store_openers_refused_and_private_dir_active(tmp_path, monk
         assert memory_store.read("SELECT 1")[0][0] == 1
 
 
-def test_live_engine_sends_and_actuators_refused_against_memory_store():
+def test_live_engine_sends_and_actuators_refused_against_memory_store(_no_claude_host_socket):
     assert os.environ["OC_ENGINE_SENDS"] == "off"
-    store = stores.Store.memory()
-    try:
-        door = engine_door.Door(store)
-        for sid in ("cc-test", "ses_test", "agy-test"):
-            adapter = door._adapter(sid)
-            send_result = adapter.send(sid, "hi", message_id="m1", stamp=None, when="now")
-            assert isinstance(send_result, engine_door.Native)
-            assert send_result.state == "refused"
-            assert "OC_ENGINE_SENDS=off" in send_result.detail
+    private_socket = Path(_no_claude_host_socket)
+    assert claude_host.SOCKET_PATH == private_socket
+    assert oc_backend.host_socket() == private_socket
+    assert not private_socket.exists()
 
-            prepared_result = adapter.send_prepared(sid, "hi", message_id="m1", when="now")
-            assert isinstance(prepared_result, engine_door.Native)
-            assert prepared_result.state == "refused"
-            assert "OC_ENGINE_SENDS=off" in prepared_result.detail
+    with stores.Store.memory() as store:
+        assert store.read("SELECT 1")[0][0] == 1
 
-        assert door.lifecycle_health() == {"error": "actuators_off"}
-        assert engine_door._host_lifecycle("health")["code"] == "actuators_off"
-    finally:
-        store.close()
+    with pytest.raises(claude_client.HostNotSent):
+        msg_worker._default_host_send("claude", {"execution_id": "cc-test", "generation": 1})
+    with pytest.raises(claude_client.HostNotSent):
+        msg_worker._default_host_send("antigravity", {"execution_id": "agy-test", "generation": 1})
 
 
 def test_live_spawn_guards_isolate_meter_wake(tmp_path):

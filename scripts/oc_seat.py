@@ -1659,7 +1659,7 @@ def _start_self_fork(
             m1_key = f"self-fork:{caller_id}:{uuid.uuid4().hex}"
 
         if engine == "opencode":
-            return _run_opencode_self_fork(
+            out = _run_opencode_self_fork(
                 store=target_store,
                 room=target_room,
                 caller_row=caller_row,
@@ -1674,6 +1674,8 @@ def _start_self_fork(
                 catalog=eff_catalog,
                 f3_active=f3_active,
             )
+            out.setdefault("program", caller_row.get("program"))
+            return out
 
         # Claude & Neon: read host-written context_tokens/context_window from Room.session(parent), enforce R9.
         c_toks = caller_row.get("context_tokens")
@@ -1706,7 +1708,7 @@ def _start_self_fork(
                 oc_backend.EXIT_ERROR,
                 code="model_not_known",
             )
-        return dispatch_two_tx(
+        out = dispatch_two_tx(
             store=target_store,
             room=target_room,
             engine=engine,
@@ -1732,6 +1734,8 @@ def _start_self_fork(
             fork_base=caller_id,
             override_context=override_context,
         )
+        out.setdefault("program", caller_row.get("program"))
+        return out
     finally:
         _close_if_owned(target_store, owned)
 
@@ -1868,6 +1872,7 @@ def cmd_create(
     catalog: Mapping[str, Any] | None = None,
     env: Mapping[str, Any] | None = None,
     manifest_text: str | None = None,
+    receipt: dict[str, Any] | None = None,
 ) -> int:
     """Start a seat base (`role='base'`) and print its session id."""
     target_store, target_room, owned = _open_store_and_room(store=store, room=room)
@@ -1914,6 +1919,15 @@ def cmd_create(
             catalog=eff_catalog,
             host=host,
         )
+        if receipt is not None:
+            receipt.update({
+                "session": res["session"],
+                "socket": a.manifest_ap,
+                "agent": choice["agent"],
+                "root": a.program,
+                "allocation": "adopted" if res.get("deduped") else "created",
+                "ignited": True,
+            })
         print(res["session"])
         return 0
     finally:
@@ -1935,6 +1949,7 @@ def cmd_fork_self(
     config_path: Path | None = None,
     catalog: Mapping[str, Any] | None = None,
     env: Mapping[str, Any] | None = None,
+    receipt: dict[str, Any] | None = None,
 ) -> int:
     """Run Conductor self-fork (`fork --self`)."""
     res = start_conductor_self_fork(
@@ -1952,6 +1967,15 @@ def cmd_fork_self(
         config_path=config_path,
         catalog=catalog,
     )
+    if receipt is not None:
+        receipt.update({
+            "session": res["session"],
+            "socket": None,
+            "agent": None,
+            "root": res.get("program"),
+            "allocation": "adopted" if res.get("deduped") else "created",
+            "ignited": True,
+        })
     print(f"{res['session']} M-{res['message_id']}")
     return 0
 
@@ -1960,7 +1984,7 @@ def cmd_fork_self(
 #   id=oc-seat@cmd_fork,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Fork an existing base session (--base S) using Room.session(S)['engine'] with zero backend_for call and one source per field, or delegate --self to cmd_fork_self; runs Core X11 admission across all three engines.,
+#   comment=Fork an existing base session (--base S) using Room.session(S)['engine'] with zero backend_for call and one source per field, or delegate --self to cmd_fork_self; sets close_on_done=0 when --keep-open else 1 on --base forks and fills Contract C receipt directly.,
 # ]
 def cmd_fork(
     a: argparse.Namespace,
@@ -1971,10 +1995,20 @@ def cmd_fork(
     config_path: Path | None = None,
     catalog: Mapping[str, Any] | None = None,
     env: Mapping[str, Any] | None = None,
+    receipt: dict[str, Any] | None = None,
 ) -> int:
     """Fork a base session (`--base S`) or self-fork a Conductor (`--self`)."""
     if getattr(a, "fork_self", False):
-        return cmd_fork_self(a, store=store, room=room, host=host, config_path=config_path, catalog=catalog, env=env)
+        return cmd_fork_self(
+            a,
+            store=store,
+            room=room,
+            host=host,
+            config_path=config_path,
+            catalog=catalog,
+            env=env,
+            receipt=receipt,
+        )
 
     base_id = getattr(a, "base", None)
     if not base_id:
@@ -2043,13 +2077,22 @@ def cmd_fork(
             row=getattr(a, "row", None),
             target=getattr(a, "target", None),
             no_auto_resume=bool(getattr(a, "no_auto_resume", False)),
-            close_on_done=0,
+            close_on_done=0 if getattr(a, "keep_open", False) else 1,
             no_wait=bool(getattr(a, "no_wait", False)),
             env=env,
             catalog=eff_catalog,
             host=host,
             fork_base=base_id,
         )
+        if receipt is not None:
+            receipt.update({
+                "session": res["session"],
+                "socket": socket,
+                "agent": None,
+                "root": program,
+                "allocation": "adopted" if res.get("deduped") else "created",
+                "ignited": True,
+            })
         print(f"{res['session']} M-{res['message_id']}")
         return 0
     finally:
@@ -2060,7 +2103,7 @@ def cmd_fork(
 #   id=oc-seat@cmd_dispatch,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Dispatch a fresh program worker or lead seat in two transactions (sessions.start then M1 + dispatcher I-10 ring), with single RB-3 backend_for call, Core X11 admission across all three engines, listed-job act-5 support, and Desk D-648 pt 2 delivery watch.,
+#   comment=Dispatch a fresh program worker or lead seat in two transactions (sessions.start then M1 + dispatcher I-10 ring), setting close_on_done=0 for --lead/--keep-open else 1, populating Contract C receipt directly, with single RB-3 backend_for call, Core X11 admission, listed-job act-5 support, and Desk D-648 pt 2 delivery watch.,
 # ]
 def cmd_dispatch(
     a: argparse.Namespace,
@@ -2071,6 +2114,7 @@ def cmd_dispatch(
     catalog: Mapping[str, Any] | None = None,
     env: Mapping[str, Any] | None = None,
     attested_job_start: bool = False,
+    receipt: dict[str, Any] | None = None,
 ) -> int:
     """Dispatch a fresh program worker or lead seat in two transactions."""
     target_store, target_room, owned = _open_store_and_room(store=store, room=room)
@@ -2117,13 +2161,22 @@ def cmd_dispatch(
             row=getattr(a, "row", None),
             target=getattr(a, "target", None),
             no_auto_resume=bool(getattr(a, "no_auto_resume", False)),
-            close_on_done=1 if attested_job_start else 0,
+            close_on_done=0 if (getattr(a, "lead", False) or getattr(a, "keep_open", False)) else 1,
             no_wait=bool(getattr(a, "no_wait", False)),
             env=env,
             attested_job_start=attested_job_start,
             catalog=eff_catalog,
             host=host,
         )
+        if receipt is not None:
+            receipt.update({
+                "session": res["session"],
+                "socket": a.socket,
+                "agent": choice["agent"],
+                "root": a.program,
+                "allocation": "adopted" if res.get("deduped") else "created",
+                "ignited": True,
+            })
         print(f"{res['session']} M-{res['message_id']}")
         return 0
     finally:
@@ -2134,7 +2187,7 @@ def cmd_dispatch(
 #   id=oc-seat@cmd_quick,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Start a quick worker/helper, standing role, OpenCode --fork-from/--before fork, or Manager --fork-self under single backend_for routing, first-class seat choice, Core X11 admission, LOCKED R9/R22 self-fork, and Desk D-648 pt 2 delivery watch.,
+#   comment=Start a quick worker/helper, standing role, OpenCode --fork-from/--before fork, or Manager --fork-self under single backend_for routing, first-class seat choice, Core X11 admission, close_on_done=0 for --fork-self/--standing-role/--keep-open else 1, Contract C receipt population, LOCKED R9/R22 self-fork, and Desk D-648 pt 2 delivery watch.,
 # ]
 def cmd_quick(
     a: argparse.Namespace,
@@ -2146,6 +2199,7 @@ def cmd_quick(
     catalog: Mapping[str, Any] | None = None,
     env: Mapping[str, Any] | None = None,
     attested_job_start: bool = False,
+    receipt: dict[str, Any] | None = None,
 ) -> int:
     """Start a quick worker/helper, standing role, or Manager self-fork."""
     if getattr(a, "fork_self", False):
@@ -2167,6 +2221,15 @@ def cmd_quick(
             config_path=config_path,
             catalog=catalog,
         )
+        if receipt is not None:
+            receipt.update({
+                "session": res["session"],
+                "socket": None,
+                "agent": None,
+                "root": res.get("program"),
+                "allocation": "adopted" if res.get("deduped") else "created",
+                "ignited": True,
+            })
         print(f"{res['session']} M-{res['message_id']}")
         return 0
 
@@ -2226,7 +2289,7 @@ def cmd_quick(
                 target=getattr(a, "target", None),
                 excluded_families=freestanding_exclusions,
                 no_auto_resume=bool(getattr(a, "no_auto_resume", False)),
-                close_on_done=0,
+                close_on_done=0 if (standing_role or getattr(a, "keep_open", False)) else 1,
                 no_wait=bool(getattr(a, "no_wait", False)),
                 env=env,
                 attested_job_start=attested_job_start,
@@ -2235,6 +2298,15 @@ def cmd_quick(
                 fork_base=fork_from,
                 before=before,
             )
+            if receipt is not None:
+                receipt.update({
+                    "session": res["session"],
+                    "socket": a.socket,
+                    "agent": None,
+                    "root": program,
+                    "allocation": "adopted" if res.get("deduped") else "created",
+                    "ignited": True,
+                })
             print(f"{res['session']} M-{res['message_id']}")
             return 0
 
@@ -2286,13 +2358,22 @@ def cmd_quick(
             standing_role=standing_role,
             excluded_families=freestanding_exclusions,
             no_auto_resume=bool(getattr(a, "no_auto_resume", False)),
-            close_on_done=1 if attested_job_start else 0,
+            close_on_done=0 if (standing_role or getattr(a, "keep_open", False)) else 1,
             no_wait=bool(getattr(a, "no_wait", False)),
             env=env,
             attested_job_start=attested_job_start,
             catalog=eff_catalog,
             host=host,
         )
+        if receipt is not None:
+            receipt.update({
+                "session": res["session"],
+                "socket": a.socket,
+                "agent": choice["agent"],
+                "root": program,
+                "allocation": "adopted" if res.get("deduped") else "created",
+                "ignited": True,
+            })
         print(f"{res['session']} M-{res['message_id']}")
         return 0
     finally:
@@ -2303,7 +2384,7 @@ def cmd_quick(
 #   id=oc-seat@cmd_resume,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Generation resume on Room.session(S)['engine']: verifies I-3 caller holds role:primary or program:P, runs Core X11 admission (programless judged on engine+catalog), and calls host next-generation with NO input (no --socket, no direct send).,
+#   comment=Generation resume on Room.session(S)['engine']: verifies I-3 caller holds role:primary or program:P, runs Core X11 admission (programless judged on engine+catalog), calls host next-generation with NO input (no --socket, no direct send), and fills Contract C receipt directly.,
 # ]
 def cmd_resume(
     a: argparse.Namespace,
@@ -2313,6 +2394,7 @@ def cmd_resume(
     host: Any = None,
     catalog: Mapping[str, Any] | None = None,
     env: Mapping[str, Any] | None = None,
+    receipt: dict[str, Any] | None = None,
 ) -> int:
     """Start next generation for session S with NO input."""
     target_store, target_room, owned = _open_store_and_room(store=store, room=room)
@@ -2392,6 +2474,13 @@ def cmd_resume(
             expected_generation=sess.get("generation"),
         )
         new_gen = (reply or {}).get("generation")
+        if receipt is not None:
+            receipt.update({
+                "session": a.sid,
+                "socket": None,
+                "agent": None,
+                "root": program,
+            })
         print(f"{a.sid} generation={new_gen}")
         return 0
     except StateRefused as exc:
@@ -2916,6 +3005,7 @@ def build_parser() -> argparse.ArgumentParser:
     prose_flag(f, "--title", help="fork title")
     f.add_argument("--no-wait", action="store_true", help="return after committing M1 without waiting for delivery")
     f.add_argument("--no-auto-resume", action="store_true", help="set auto_resume_on_mail=0")
+    f.add_argument("--keep-open", action="store_true", help="keep session open after --done stop (close_on_done=0)")
     f.add_argument("--queue", action="store_true", help="deliver M1 with delivery='queue' instead of 'steer'")
     f.add_argument("--variant", choices=VARIANTS, help="thinking level")
     f.add_argument("--target", type=float, help="context target fraction")
@@ -2947,6 +3037,7 @@ def build_parser() -> argparse.ArgumentParser:
     prose_flag(q, "--title", help="session title")
     q.add_argument("--no-wait", action="store_true", help="return after committing M1 without waiting for delivery")
     q.add_argument("--no-auto-resume", action="store_true", help="set auto_resume_on_mail=0")
+    q.add_argument("--keep-open", action="store_true", help="keep session open after --done stop (close_on_done=0)")
     q.add_argument("--queue", action="store_true", help="deliver M1 with delivery='queue' instead of 'steer'")
     q.add_argument("--row", help="cast/codebook row")
     q.add_argument("--standing-role", help="seat new session into role:<R> (caller must hold role:primary)")
@@ -2967,6 +3058,7 @@ def build_parser() -> argparse.ArgumentParser:
     prose_flag(d, "--title", help="session title")
     d.add_argument("--no-wait", action="store_true", help="return after committing M1 without waiting for delivery")
     d.add_argument("--no-auto-resume", action="store_true", help="set auto_resume_on_mail=0")
+    d.add_argument("--keep-open", action="store_true", help="keep session open after --done stop (close_on_done=0)")
     d.add_argument("--queue", action="store_true", help="deliver M1 with delivery='queue' instead of 'steer'")
     d.add_argument("--row", help="cast/codebook row")
     d.add_argument("--allow-gpt62", action="store_true", help=gpt62_launch_guard.OVERRIDE_HELP)
@@ -3055,7 +3147,7 @@ parser = build_parser
 #   id=oc-seat@main,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=CLI entry point for Destination 2 oc_seat: parses commands, dispatches to Core/Room-backed verbs, emits optional Contract C JSON receipts, and reports StaleBuildError as exit 75.,
+#   comment=CLI entry point for Destination 2 oc_seat: parses commands, dispatches to Core/Room-backed verbs with explicit receipt out-dict (leaving row=None), emits optional Contract C JSON receipts from start/resume results directly, and reports StaleBuildError as exit 75.,
 # ]
 def main(argv: list[str] | None = None) -> int:
     """Run one oc_seat command."""
@@ -3064,7 +3156,10 @@ def main(argv: list[str] | None = None) -> int:
     want_json = bool(getattr(a, "json", False)) and a.cmd in ("quick", "dispatch", "fork", "create", "resume")
     rec: dict[str, Any] = {}
     try:
-        rc = a.fn(a)
+        if a.cmd in ("quick", "dispatch", "fork", "create", "resume"):
+            rc = a.fn(a, receipt=rec)
+        else:
+            rc = a.fn(a)
         if want_json:
             outcome = "ok" if rc == 0 else ("unknown" if rc == oc_backend.EXIT_UNKNOWN else "failed")
             err = None if rc == 0 else oc_receipt.make_error("operation_failed", f"exit {rc}")
