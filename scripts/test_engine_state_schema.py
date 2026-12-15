@@ -64,9 +64,9 @@ def test_three_tables_and_their_indexes():
     store = Store.memory()
     try:
         assert SCHEMA_NAME == "state"
-        assert len(STATE_SCHEMA) == 3
-        assert ensure(store) == 3
-        assert ensure(store) == 3  # idempotent
+        assert len(STATE_SCHEMA) == 4
+        assert ensure(store) == 4
+        assert ensure(store) == 4  # idempotent
 
         schema_row = store.read(
             "SELECT name, version, updated_at, min_writer_version, min_reader_version "
@@ -78,7 +78,7 @@ def test_three_tables_and_their_indexes():
             schema_row[0]["version"],
             schema_row[0]["min_writer_version"],
             schema_row[0]["min_reader_version"],
-        ) == ("state", 3, 3, 3)
+        ) == ("state", 4, 4, 4)
         assert schema_row[0]["updated_at"] > 0
 
         created_tables = set(store.tables()) - {"engine_schema"}
@@ -94,7 +94,7 @@ def test_three_tables_and_their_indexes():
                 "id", "kind", "title", "started_at", "started_by", "excluded_families",
                 "paused_until", "stance", "stance_note", "stance_until", "stance_at",
                 "stance_by", "lifecycle", "sealed_at", "sealed_by", "pause_why",
-                "pause_ref", "notes_ap", "skyview", "brief", "project_map",
+                "pause_ref", "notes_ap", "skyview", "brief", "project_map", "export_opt_out",
             ],
             "sessions": [
                 "id", "engine", "program", "socket", "parent", "role", "model",
@@ -120,7 +120,7 @@ def test_three_tables_and_their_indexes():
             "cutover": ["id", "boot_id", "recorded_at"],
         }
         assert (len(expected_columns["programs"]), len(expected_columns["sessions"]),
-                len(expected_columns["messages"]), len(expected_columns["cutover"])) == (21, 50, 31, 3)
+                len(expected_columns["messages"]), len(expected_columns["cutover"])) == (22, 50, 31, 3)
 
         for table, want_cols in expected_columns.items():
             info = store.read(f"PRAGMA table_info({table})")
@@ -195,7 +195,7 @@ def test_three_tables_and_their_indexes():
             )
             for r in sess_idx_rows
         }
-        assert len(sess_indexes) == 11
+        assert len(sess_indexes) == 12
         assert sess_indexes == {
             "idx_sessions_seat_held": (1, 1, ["seat"]),
             "idx_sessions_seat_seat_number": (0, 1, ["seat", "seat_number"]),
@@ -208,6 +208,7 @@ def test_three_tables_and_their_indexes():
             "idx_sessions_open_label": (1, 1, ["label"]),
             "sessions_open_login_idx": (0, 1, ["login"]),
             "sessions_open_pool_idx": (0, 1, ["engine", "pool"]),
+            "idx_sessions_program_close_requested": (0, 1, ["program"]),
         }
         assert [r for r in store.read("PRAGMA index_list(programs)") if r["origin"] == "c"] == []
         assert store.read("PRAGMA index_list(cutover)") == []
@@ -227,10 +228,13 @@ def test_three_tables_and_their_indexes():
                 tx.execute("INSERT INTO programs(id, stance) VALUES (?, ?)", (f"[ap:PS000{idx}]", stance))
             for idx, lc in enumerate((None, "open", "sealed")):
                 tx.execute("INSERT INTO programs(id, lifecycle) VALUES (?, ?)", (f"[ap:PL000{idx}]", lc))
+            for idx, opt in enumerate((None, 0, 1)):
+                tx.execute("INSERT INTO programs(id, export_opt_out) VALUES (?, ?)", (f"[ap:PO000{idx}]", opt))
         for sql, args in (
             ("INSERT INTO programs(id, kind) VALUES ('[ap:BADK01]', 'other')", ()),
             ("INSERT INTO programs(id, stance) VALUES ('[ap:BADS01]', 'running')", ()),
             ("INSERT INTO programs(id, lifecycle) VALUES ('[ap:BADL01]', 'closed')", ()),
+            ("INSERT INTO programs(id, export_opt_out) VALUES ('[ap:BADO01]', 2)", ()),
         ):
             with pytest.raises(sqlite3.IntegrityError):
                 with store.write("state") as tx:
@@ -461,7 +465,7 @@ def test_old_build_refused_by_floors(tmp_path: Path, monkeypatch: pytest.MonkeyP
     try:
         raw = sqlite3.connect(path_a)
         raw.execute(
-            "UPDATE engine_schema SET version=4, min_writer_version=4, min_reader_version=4 WHERE name='state'"
+            "UPDATE engine_schema SET version=5, min_writer_version=5, min_reader_version=5 WHERE name='state'"
         )
         raw.commit()
         raw.close()
@@ -469,7 +473,7 @@ def test_old_build_refused_by_floors(tmp_path: Path, monkeypatch: pytest.MonkeyP
         with pytest.raises(StaleBuildError) as open_exc:
             Store.open(path_a)
         assert open_exc.value.schema_name == "state"
-        assert open_exc.value.disk_floor == 4 and open_exc.value.code_version == 3
+        assert open_exc.value.disk_floor == 5 and open_exc.value.code_version == 4
 
         with pytest.raises(StaleBuildError) as reader_exc:
             Store.reader(path_a, raise_on_stale=True)
@@ -743,7 +747,7 @@ def test_field_rows_name_each_column_once():
     fields = data.get("fields")
     assert isinstance(fields, list), "config/field_ownership.toml must define [[fields]] rows"
     fields = [row for row in fields if row["block"].startswith("engine.state.")]
-    assert len(fields) == 104
+    assert len(fields) == 105
 
     required_keys = ("block", "field", "plane", "table", "column", "owner_script", "moment")
     seen: list[tuple[str, str]] = []
@@ -762,7 +766,7 @@ def test_field_rows_name_each_column_once():
         by_table[row["table"]] = by_table.get(row["table"], 0) + 1
         by_pair[pair] = row
 
-    assert by_table == {"programs": 21, "sessions": 50, "messages": 31, "cutover": 2}
+    assert by_table == {"programs": 22, "sessions": 50, "messages": 31, "cutover": 2}
     assert len(seen) == len(set(seen)), "duplicate (table, column) entries in [[fields]]"
     seen_set = set(seen)
     assert ("cutover", "id") not in seen_set

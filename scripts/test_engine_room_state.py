@@ -20,7 +20,7 @@ PROGRAMS_21 = frozenset({
     "id", "kind", "title", "started_at", "started_by", "excluded_families",
     "paused_until", "stance", "stance_note", "stance_until", "stance_at", "stance_by",
     "lifecycle", "sealed_at", "sealed_by", "pause_why", "pause_ref",
-    "notes_ap", "skyview", "brief", "project_map",
+    "notes_ap", "skyview", "brief", "project_map", "export_opt_out",
 })
 
 SESSIONS_47 = frozenset({
@@ -1464,6 +1464,10 @@ def test_every_core_read_uses_an_index_never_table_scan(monkeypatch: pytest.Monk
             started_at=60.0,
         )
         _insert_session(
+            store, "oc-closed", engine="opencode", role="worker", program="[ap:IDX001]",
+            started_at=65.0, close_requested_at=75.0, close_requested_by="c-1",
+        )
+        _insert_session(
             store, "n-1", engine="antigravity", role="worker", generation=1, started_at=70.0,
         )
         with store.write("state") as tx:
@@ -1503,6 +1507,8 @@ def test_every_core_read_uses_an_index_never_table_scan(monkeypatch: pytest.Monk
             room.open_sessions(socket="[ap:SOC901]", live=False)
             room.open_sessions(program="[ap:IDX001]", live=False)
             room.open_sessions(prompt_source="dispatch", live=False)
+            room.sessions(program="[ap:IDX001]", close_requested=True, live=False)
+            room.sessions(program="[ap:IDX001]", close_requested=False, live=False)
             room.session_by_prefix("c-")
             room.session_by_label("lbl-idx")
             sb1 = room.sessions_born(0.0, 100.0, limit=1)
@@ -1633,7 +1639,7 @@ def test_deleted_room_methods_close_mail_health_turns_and_dropped_alloc_gone():
         "allocator_report", "allocator_loop_state", "allocator_actuations",
         "allocator_notices", "allocator_price_runs", "allocator_artifacts", "_allocator_extended",
         "me", "resolve", "holder", "tenures", "tenure",
-        "sessions", "sessions_by_id", "program_reach", "socket",
+        "sessions_by_id", "program_reach", "socket",
         "session_evidence", "active_conductor_blocker",
         "holds", "hold", "release_hold", "closes",
         "policy", "program_sensitivity", "leg",
@@ -1644,6 +1650,14 @@ def test_deleted_room_methods_close_mail_health_turns_and_dropped_alloc_gone():
     )
     for attr in deleted_attrs:
         assert not hasattr(Room, attr), f"retired Room.{attr} must be deleted"
+
+    # Unit 5 B7 Room.sessions is strictly program-bounded (unbounded call must fail).
+    store = _make_state_store()
+    try:
+        with pytest.raises(TypeError):
+            Room.over(store).sessions()  # type: ignore[call-arg]
+    finally:
+        store.close()
 
     assert ROOM_ERROR_CODES == (
         "invalid_argument",

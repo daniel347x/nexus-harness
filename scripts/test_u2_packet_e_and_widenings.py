@@ -1,4 +1,4 @@
-"""Focused acceptance tests for Unit 2 repairs (C1a, C1) and packet-e producer (C2: D-2, D-3, B2, U1/CQ-7i-2)."""
+"""Focused acceptance tests for Unit 2 repairs (C1a, C1), packet-e producer (C2), and Unit 5 / F4 widenings (C3)."""
 from __future__ import annotations
 
 import argparse
@@ -658,5 +658,334 @@ def test_resume_session_three_caller_authority_and_narrow_wire(tmp_path, monkeyp
             "resume",
             {"execution_id": "cc-w-1", "expect_generation": 2, "expect_login": "dan2"},
         )
+    finally:
+        store.close()
+
+
+# ------------------------------------------------------------------ C3 · Unit 5 seal/stop widenings & F4 export_opt_out
+
+
+def test_c3_programs_seal_locked_seal_answer_and_idempotent_repeat():
+    """C3 Unit 5 B2 [ap:Q1O3A5]: programs.seal returns exact SealAnswer (sorted M-<n> returned, (sid, gen) closed, tenures_ended, already_sealed)."""
+    from engine.state import messages
+
+    store, _room = _open_store()
+    try:
+        with store.write("state") as tx:
+            tx.execute(
+                """INSERT INTO sessions (
+                    id, engine, role, model, generation, boot_id, binding_sha256, run_dir, cwd, effort,
+                    seat, seat_number, holds_seat, covered_seq, program_kind, close_on_done, started_at
+                ) VALUES (
+                    'cc-mgr-s', 'claude', 'manager', 'anthropic/claude-opus-5-5', 1, 'boot-1', ?, '/tmp/r', '/tmp/cwd', 'high',
+                    'role:primary', 1, 1, 0, 'freestanding', 0, 100.0
+                )""",
+                (_sha256("sec-s"),),
+            )
+            programs.birth(
+                tx, id="[ap:SEAL91]", kind="full", title="Seal Answer",
+                started_by="cc-mgr-s", excluded_families=[],
+                env={"CC_CONTEXT_EXECUTION_ID": "cc-mgr-s", "CC_CONTEXT_GENERATION": "1", "CC_CONTEXT_BINDING": "sec-s"},
+                now=100.0,
+            )
+            tx.execute(
+                """INSERT INTO sessions (
+                    id, engine, program, role, model, generation, boot_id, binding_sha256, run_dir, cwd, effort,
+                    seat, seat_number, holds_seat, covered_seq, program_kind, close_on_done, started_at
+                ) VALUES
+                    ('cc-lead-s', 'claude', '[ap:SEAL91]', 'conductor', 'anthropic/claude-opus-5-5', 3, 'boot-1', ?, '/tmp/r', '/tmp/cwd', 'high',
+                     'program:[ap:SEAL91]', 1, 1, 0, 'program', 0, 101.0),
+                    ('ses-wrk-s', 'opencode', '[ap:SEAL91]', 'worker', NULL, NULL, NULL, NULL, NULL, NULL, NULL,
+                     NULL, NULL, 0, 0, 'program', 1, 102.0),
+                    ('ses-old-s', 'opencode', '[ap:SEAL91]', 'worker', NULL, NULL, NULL, NULL, NULL, NULL, NULL,
+                     NULL, NULL, 0, 0, 'program', 1, 103.0)""",
+                (_sha256("sec-l"),),
+            )
+            tx.execute("UPDATE sessions SET close_requested_at = 104.0, close_requested_by = 'cc-mgr-s' WHERE id = 'ses-old-s'")
+
+            m_gone, _ = messages.insert_message(
+                tx, key="gone:program:[ap:SEAL91]:cc-lead-s", kind="ring", sender="cc-mgr-s",
+                to="role:primary", body="gone", wake="gone:cc-lead-s", delivery="steer", now=105.0,
+            )
+            m_seat, _ = messages.insert_message(
+                tx, key="k-seat-wait", kind="steer", sender="cc-mgr-s",
+                to="program:[ap:SEAL91]", body="seat", delivery="steer", now=106.0,
+            )
+            m_sess, _ = messages.insert_message(
+                tx, key="k-sess-wait", kind="ask", sender="cc-mgr-s",
+                to="ses-wrk-s", body="sess", delivery="queue", now=107.0,
+            )
+
+            mgr_env = {"CC_CONTEXT_EXECUTION_ID": "cc-mgr-s", "CC_CONTEXT_GENERATION": "1", "CC_CONTEXT_BINDING": "sec-s"}
+            ans = programs.seal(tx, id="[ap:SEAL91]", caller="cc-mgr-s", env=mgr_env, now=200.0)
+            assert ans == {
+                "id": "[ap:SEAL91]",
+                "sealed": True,
+                "already_sealed": False,
+                "returned": [f"M-{mid}" for mid in sorted((m_gone["id"], m_seat["id"], m_sess["id"]))],
+                "closed": [("cc-lead-s", 3), ("ses-wrk-s", None)],
+                "tenures_ended": ["program:[ap:SEAL91]"],
+            }
+
+            repeat = programs.seal(tx, id="[ap:SEAL91]", caller="cc-mgr-s", env=mgr_env, now=210.0)
+            assert repeat == {
+                "id": "[ap:SEAL91]",
+                "sealed": False,
+                "already_sealed": True,
+                "returned": [],
+                "closed": [],
+                "tenures_ended": [],
+            }
+    finally:
+        store.close()
+
+
+def test_c3_sessions_stop_locked_shape_done_notice_paused_lifecycle_and_x5_order(tmp_path, monkeypatch):
+    """C3 Unit 5 B8/D1/D3 & Conductor -046 [ap:Q8P3XA]: locked {covered_seq, changed, closes, seal}, --done inbox notice, lifecycle=='open' + paused_until gate, single-consumer pairs, X7+X6 before X5."""
+    from engine.mark import schema as mark_schema
+    from engine.state import messages
+
+    events: list[tuple[str, Any]] = []
+    mod_name = "_test_c3_stop_order"
+
+    def make_hooks(ctx: Any) -> dict[str, Any]:
+        return {
+            "X6": lambda tx, **kw: events.append(("X6", kw["session"])),
+            "X7": lambda tx, **kw: events.append(("X7", kw["program"])),
+            "X5": lambda tx, **kw: events.append((
+                "X5",
+                tx.execute(
+                    "SELECT holds_seat, close_requested_at FROM sessions WHERE id = ?",
+                    (kw["caller"],),
+                ).fetchone()["close_requested_at"] is not None,
+                tx.execute(
+                    "SELECT holds_seat FROM sessions WHERE id = ?",
+                    (kw["caller"],),
+                ).fetchone()["holds_seat"],
+            )),
+        }
+
+    _register_filler_module(monkeypatch, mod_name, {"make_hooks": make_hooks})
+    cfg = tmp_path / "c3_stop.toml"
+    cfg.write_text(
+        'message_key_families = []\n\n'
+        f'[[extension_fillers]]\npiece = "F5"\nfactory = "{mod_name}:make_hooks"\ninterfaces = ["X5", "X6", "X7"]\n',
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(identity, "DEFAULT_OWNERSHIP_CONFIG", cfg)
+
+    store, _room = _open_store()
+    mark_schema.ensure(store)
+    try:
+        with store.write("state") as tx:
+            tx.execute(
+                """INSERT INTO sessions (
+                    id, engine, role, seat, seat_number, holds_seat, covered_seq, program_kind, close_on_done, started_at
+                ) VALUES ('ses_mgr_st', 'opencode', 'manager', 'role:primary', 1, 1, 0, 'freestanding', 0, 100.0)"""
+            )
+            # 1. Quick program with lifecycle IS NULL -> must NOT auto-seal on --done.
+            tx.execute(
+                "INSERT INTO programs(id, kind, lifecycle, excluded_families) VALUES ('[ap:QNUL01]', 'quick', NULL, '[]')"
+            )
+            tx.execute(
+                """INSERT INTO sessions (
+                    id, engine, program, role, seat, seat_number, holds_seat, covered_seq, program_kind, close_on_done, started_at
+                ) VALUES ('ses_qnul', 'opencode', '[ap:QNUL01]', 'conductor', 'program:[ap:QNUL01]', 1, 1, 0, 'program', 0, 100.0)"""
+            )
+            m_nul, _ = messages.insert_message(
+                tx, key="k-qnul", kind="steer", sender="ses_mgr_st", to="program:[ap:QNUL01]", body="go", delivery="steer", now=100.0
+            )
+            tx.execute("UPDATE messages SET state='passed', passed_to='ses_qnul', passed_seq=1, passed_at=101.0 WHERE id=?", (m_nul["id"],))
+
+            # 2. Quick program paused in the future -> must NOT auto-seal on --done.
+            tx.execute(
+                "INSERT INTO programs(id, kind, lifecycle, paused_until, excluded_families) VALUES ('[ap:QPAU01]', 'quick', 'open', '500.0', '[]')"
+            )
+            tx.execute(
+                """INSERT INTO sessions (
+                    id, engine, program, role, seat, seat_number, holds_seat, covered_seq, program_kind, close_on_done, started_at
+                ) VALUES ('ses_qpau', 'opencode', '[ap:QPAU01]', 'conductor', 'program:[ap:QPAU01]', 1, 1, 0, 'program', 0, 100.0)"""
+            )
+            m_pau, _ = messages.insert_message(
+                tx, key="k-qpau", kind="steer", sender="ses_mgr_st", to="program:[ap:QPAU01]", body="go", delivery="steer", now=100.0
+            )
+            tx.execute("UPDATE messages SET state='passed', passed_to='ses_qpau', passed_seq=1, passed_at=101.0 WHERE id=?", (m_pau["id"],))
+
+            # 3. Quick program whose paused_until is PAST -> MUST auto-seal, emit inbox notice, single-consumer pairs, X7+X6 before X5.
+            tx.execute(
+                "INSERT INTO programs(id, kind, lifecycle, paused_until, excluded_families) VALUES ('[ap:QOK001]', 'quick', 'open', '150.0', '[]')"
+            )
+            tx.execute(
+                """INSERT INTO sessions (
+                    id, engine, program, role, generation, boot_id, binding_sha256, run_dir, cwd, effort,
+                    seat, seat_number, holds_seat, covered_seq, program_kind, close_on_done, started_at
+                ) VALUES
+                    ('cc-qok-lead', 'claude', '[ap:QOK001]', 'conductor', 2, 'boot-1', ?, '/tmp/r', '/tmp/cwd', 'high',
+                     'program:[ap:QOK001]', 1, 1, 0, 'program', 1, 100.0),
+                    ('cc-qok-wrk', 'claude', '[ap:QOK001]', 'worker', 1, 'boot-1', ?, '/tmp/r', '/tmp/cwd', 'high',
+                     NULL, NULL, 0, 0, 'program', 1, 101.0)""",
+                (_sha256("sec-qok-l"), _sha256("sec-qok-w")),
+            )
+            m_ok, _ = messages.insert_message(
+                tx, key="k-qok", kind="steer", sender="ses_mgr_st", to="program:[ap:QOK001]", body="go", delivery="steer", now=100.0
+            )
+            tx.execute("UPDATE messages SET state='passed', passed_to='cc-qok-lead', passed_seq=1, passed_at=101.0 WHERE id=?", (m_ok["id"],))
+
+        # Case 1: lifecycle IS NULL -> no seal, still sends ONE role:inbox finish notice.
+        r_nul = sessions.stop(store, caller="ses_qnul", covers=m_nul["id"], kind="done", env={}, now=200.0)
+        assert r_nul == {"covered_seq": 1, "changed": True, "closes": [], "seal": None}
+        assert store.read("SELECT lifecycle FROM programs WHERE id='[ap:QNUL01]'")[0]["lifecycle"] is None
+        notices_nul = store.read("SELECT key, kind, delivery, \"to\", state FROM messages WHERE key = 'stop-done:[ap:QNUL01]:ses_qnul:1'")
+        assert len(notices_nul) == 1
+        assert (notices_nul[0]["kind"], notices_nul[0]["delivery"], notices_nul[0]["to"], notices_nul[0]["state"]) == ("notice", "queue", "role:inbox", "waiting")
+
+        # Already-covered repeat returns locked no-op shape with zero duplicate notice.
+        r_nul_dup = sessions.stop(store, caller="ses_qnul", covers=m_nul["id"], kind="done", env={}, now=205.0)
+        assert r_nul_dup == {"covered_seq": 1, "changed": False, "closes": [], "seal": None}
+
+        # Case 2: future paused_until -> no seal.
+        r_pau = sessions.stop(store, caller="ses_qpau", covers=m_pau["id"], kind="done", env={}, now=200.0)
+        assert r_pau == {"covered_seq": 1, "changed": True, "closes": [], "seal": None}
+        assert store.read("SELECT lifecycle FROM programs WHERE id='[ap:QPAU01]'")[0]["lifecycle"] == "open"
+
+        # Case 3: past paused_until -> auto-seals, single-consumer pairs, inbox notice stays waiting, X7+X6 before X5.
+        events.clear()
+        lead_env = {"CC_CONTEXT_EXECUTION_ID": "cc-qok-lead", "CC_CONTEXT_GENERATION": "2", "CC_CONTEXT_BINDING": "sec-qok-l"}
+        r_ok = sessions.stop(store, caller="cc-qok-lead", covers=m_ok["id"], kind="done", close=True, env=lead_env, now=200.0)
+        assert r_ok["covered_seq"] == 1
+        assert r_ok["changed"] is True
+        assert r_ok["closes"] == []
+        assert r_ok["seal"] == {
+            "id": "[ap:QOK001]",
+            "sealed": True,
+            "already_sealed": False,
+            "returned": [],
+            "closed": [("cc-qok-lead", 2), ("cc-qok-wrk", 1)],
+            "tenures_ended": ["program:[ap:QOK001]"],
+        }
+        # Finish notice to role:inbox stays waiting (not returned by seal).
+        notices_ok = store.read("SELECT state FROM messages WHERE key = 'stop-done:[ap:QOK001]:cc-qok-lead:1'")
+        assert len(notices_ok) == 1 and notices_ok[0]["state"] == "waiting"
+        # Confirmed order (Conductor -046 [ap:Q8P3XA]): X6+X7 run before X5, and X5 observes closed=True and holds_seat=0.
+        assert ("X7", "[ap:QOK001]") in events
+        x5_idx = next(i for i, e in enumerate(events) if e[0] == "X5")
+        x7_idx = events.index(("X7", "[ap:QOK001]"))
+        assert x7_idx < x5_idx
+        assert events[x5_idx] == ("X5", True, 0)
+    finally:
+        store.close()
+
+
+def test_c3_room_sessions_bounded_keyset_pagination_and_index():
+    """C3 Unit 5 B7 [ap:Q1O3A5]: Room.sessions(program=P, close_requested=True|False) uses partial index, keyset cursor, limit 1..500, projects process."""
+    store, room = _open_store()
+    try:
+        with store.write("state") as tx:
+            tx.execute("INSERT INTO programs(id, kind, lifecycle, excluded_families) VALUES ('[ap:RMS001]', 'full', 'sealed', '[]')")
+            tx.execute("INSERT INTO programs(id, kind, lifecycle, excluded_families) VALUES ('[ap:RMS002]', 'full', 'open', '[]')")
+            for sid, prog, closed_at in (
+                ("s-c1", "[ap:RMS001]", 100.0),
+                ("s-c2", "[ap:RMS001]", 101.0),
+                ("s-c3", "[ap:RMS001]", 102.0),
+                ("s-open", "[ap:RMS001]", None),
+                ("s-other", "[ap:RMS002]", 103.0),
+            ):
+                tx.execute(
+                    """INSERT INTO sessions (
+                        id, engine, program, role, holds_seat, covered_seq, program_kind, close_on_done,
+                        close_requested_at, close_requested_by, started_at
+                    ) VALUES (?, 'opencode', ?, 'worker', 0, 0, 'program', 0, ?, ?, 50.0)""",
+                    (sid, prog, closed_at, "ses_mgr" if closed_at is not None else None),
+                )
+
+        # Validation: bad handle, non-bool close_requested, limit out of 1..500
+        assert room.sessions(program="bad-handle")["code"] == "invalid_argument"
+        assert room.sessions(program="[ap:RMS001]", close_requested="yes")["code"] == "invalid_argument"  # type: ignore[arg-type]
+        assert room.sessions(program="[ap:RMS001]", limit=0)["code"] == "invalid_argument"
+        assert room.sessions(program="[ap:RMS001]", limit=501)["code"] == "invalid_argument"
+
+        # Keyset pagination over close_requested=True
+        p1 = room.sessions(program="[ap:rms001]", close_requested=True, limit=2, live=False)
+        assert p1["ok"] is True
+        assert [r["id"] for r in p1["items"]] == ["s-c1", "s-c2"]
+        assert p1["has_more"] is True
+        assert p1["next_cursor"] is not None
+        assert all("process" in r for r in p1["items"])
+
+        p2 = room.sessions(program="[ap:RMS001]", close_requested=True, limit=2, cursor=p1["next_cursor"], live=False)
+        assert p2["ok"] is True
+        assert [r["id"] for r in p2["items"]] == ["s-c3"]
+        assert p2["has_more"] is False
+        assert p2["next_cursor"] is None
+
+        # close_requested=False returns only open rows of that program
+        p_open = room.sessions(program="[ap:RMS001]", close_requested=False, live=False)
+        assert p_open["ok"] is True
+        assert [r["id"] for r in p_open["items"]] == ["s-open"]
+
+        # Verify SQLite uses idx_sessions_program_close_requested (zero SCAN sessions)
+        plan_closed = [
+            r[3]
+            for r in store.read(
+                "EXPLAIN QUERY PLAN SELECT * FROM sessions INDEXED BY idx_sessions_program_close_requested "
+                "WHERE program = '[ap:RMS001]' AND close_requested_at IS NOT NULL ORDER BY id ASC LIMIT 201"
+            )
+        ]
+        assert any("idx_sessions_program_close_requested" in p for p in plan_closed)
+        assert all("SCAN sessions" not in p for p in plan_closed)
+    finally:
+        store.close()
+
+
+def test_c3_programs_export_opt_out_writer_and_room_projection():
+    """C3 F4 LOCK [ap:Q3ACVR] §3.14.6: programs.set_export_opt_out hold checks, strict bool, and Room.program/Room.programs projection."""
+    store, room = _open_store()
+    try:
+        with store.write("state") as tx:
+            tx.execute(
+                """INSERT INTO sessions (
+                    id, engine, role, seat, seat_number, holds_seat, covered_seq, program_kind, close_on_done, started_at
+                ) VALUES
+                    ('ses_mgr_e', 'opencode', 'manager', 'role:primary', 1, 1, 0, 'freestanding', 0, 100.0),
+                    ('ses_lead_e', 'opencode', 'conductor', 'program:[ap:EXP001]', 1, 1, 0, 'program', 0, 100.0),
+                    ('ses_wrk_e', 'opencode', 'worker', NULL, NULL, 0, 0, 'program', 1, 100.0)"""
+            )
+            programs.birth(
+                tx, id="[ap:EXP001]", kind="full", title="Export Test",
+                started_by="ses_mgr_e", excluded_families=[], env={}, now=100.0,
+            )
+
+            # NULL at birth in Room.program and Room.programs
+            assert room.program("[ap:EXP001]", tx=tx, live=False)["data"]["export_opt_out"] is None
+            listed0 = [p for p in room.programs(tx=tx, live=False)["items"] if p["id"] == "[ap:EXP001]"]
+            assert len(listed0) == 1 and listed0[0]["export_opt_out"] is None
+
+            # Non-bool opt_out refuses invalid_argument
+            for bad_val in (1, 0, None, "true"):
+                with pytest.raises(StateRefused) as exc_bad:
+                    programs.set_export_opt_out(tx, id="[ap:EXP001]", opt_out=bad_val, caller="ses_mgr_e", env={})  # type: ignore[arg-type]
+                assert exc_bad.value.code == "invalid_argument"
+
+            # Unseated worker refuses no_authority
+            with pytest.raises(StateRefused) as exc_auth:
+                programs.set_export_opt_out(tx, id="[ap:EXP001]", opt_out=True, caller="ses_wrk_e", env={})
+            assert exc_auth.value.code == "no_authority"
+
+            # Absent program refuses not_found
+            with pytest.raises(StateRefused) as exc_nf:
+                programs.set_export_opt_out(tx, id="[ap:NOPE01]", opt_out=True, caller="ses_mgr_e", env={})
+            assert exc_nf.value.code == "not_found"
+
+            # Program lead sets opt_out=True -> 1
+            r1 = programs.set_export_opt_out(tx, id="[ap:EXP001]", opt_out=True, caller="ses_lead_e", env={})
+            assert r1 == {"id": "[ap:EXP001]", "export_opt_out": 1}
+            assert room.program("[ap:EXP001]", tx=tx, live=False)["data"]["export_opt_out"] == 1
+            assert room.programs(tx=tx, live=False)["items"][0]["export_opt_out"] == 1
+
+            # Primary manager clears opt_out=False -> 0
+            r2 = programs.set_export_opt_out(tx, id="[ap:EXP001]", opt_out=False, caller="ses_mgr_e", env={})
+            assert r2 == {"id": "[ap:EXP001]", "export_opt_out": 0}
+            assert room.program("[ap:EXP001]", tx=tx, live=False)["data"]["export_opt_out"] == 0
+            assert room.programs(tx=tx, live=False)["items"][0]["export_opt_out"] == 0
     finally:
         store.close()

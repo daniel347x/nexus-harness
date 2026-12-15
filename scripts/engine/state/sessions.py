@@ -1471,7 +1471,7 @@ def seat(
 #   id=engine.state.sessions@stop,
 #   slice_labels=opc-data-map,opc-program-core,opc-seat-lifecycle,
 #   kind=ast,
-#   comment=Core stop verb: no-timeout level wait while covers is passing, Store.write(stop_write_modules(kind=kind, close=close)) (CH-W), already-covered total no-op first, covered_seq CAS (pinned to generation on Claude/Neon), program set_stance, quick-lead auto-seal (X7 before X5) checking Room(tx.store).marks(kind='keep', tx=tx) before own close or close_on_done (X6), and owes_work -> X5.,
+#   comment=Core stop verb returning locked {covered_seq, changed, closes, seal}: no-timeout level wait while covers is passing, Store.write(stop_write_modules) (CH-W), already-covered total no-op first, check_caller + held_program once before cover CAS, program set_stance + --done role:inbox notice, quick-lead auto-seal strictly when lifecycle=='open', unpaused, and zero keep marks (X6+X7 before X5 per F5 R35b-2 & F8 CH-W), own close/close_on_done (X6), owes_work -> X5, and single-consumer closed pairs.,
 # ]
 def stop(
     store: Any,
@@ -1487,8 +1487,8 @@ def stop(
     now: float | None = None,
     poll_interval: float = 0.02,
 ) -> dict[str, Any]:
-    """Record a session stop covering `covers` inside one transaction (Design §3.1:41-52)."""
-    from . import programs
+    """Record a session stop covering `covers` inside one transaction (Design §3.1:41-52, Unit 5 B8, F5 R35b-2, F8 CH-W)."""
+    from . import messages, programs
 
     if not isinstance(kind, str) or kind not in _VALID_STOP_KINDS:
         raise StateRefused("invalid_argument", f"invalid stop kind: {kind!r}")
@@ -1511,6 +1511,7 @@ def stop(
     ts = time.time() if now is None else float(now)
 
     with store.write(write_modules) as tx:
+        # 1. check_caller and held_program once first, already-covered no-op, then cover CAS.
         caller_row = check_caller(tx, caller, env)
         msg = tx.execute(
             "SELECT id, state, passed_to, passed_seq FROM messages WHERE id = ?",
@@ -1527,7 +1528,21 @@ def stop(
 
         # Already-covered TOTAL NO-OP FIRST (Design §3.1:45, T2BC-3): zero writes, zero hook calls.
         if caller_row["covered_seq"] >= msg["passed_seq"]:
-            return {"covered_seq": caller_row["covered_seq"], "changed": False}
+            return {
+                "covered_seq": caller_row["covered_seq"],
+                "changed": False,
+                "closes": [],
+                "seal": None,
+            }
+
+        caller_seat = caller_row["seat"]
+        held_program = (
+            caller_seat[len("program:") :]
+            if isinstance(caller_seat, str)
+            and caller_seat.startswith("program:")
+            and holds(tx, caller, caller_seat)
+            else None
+        )
 
         if caller_row["engine"] in ("claude", "antigravity"):
             cur = tx.execute(
@@ -1545,21 +1560,19 @@ def stop(
             )
         if cur.rowcount == 0:
             latest = tx.execute("SELECT covered_seq FROM sessions WHERE id = ?", (caller,)).fetchone()
-            return {"covered_seq": latest["covered_seq"], "changed": False}
+            return {
+                "covered_seq": latest["covered_seq"],
+                "changed": False,
+                "closes": [],
+                "seal": None,
+            }
 
         exts = identity.load_extension_fillers()
         closing_self = bool(close or (kind == "done" and caller_row["close_on_done"] == 1))
         stop_ifaces = ("X5", "X6", "X7") if kind == "done" else (("X5", "X6") if closing_self else ("X5",))
         check_tx_modules(tx, exts, stop_ifaces)
-        caller_seat = caller_row["seat"]
-        held_program = (
-            caller_seat[len("program:") :]
-            if isinstance(caller_seat, str)
-            and caller_seat.startswith("program:")
-            and holds(tx, caller, caller_seat)
-            else None
-        )
 
+        # 2. Lead stance + --done finish notice to role:inbox (Design §5.4, Unit 5 B8).
         if held_program is not None:
             programs.set_stance(
                 tx,
@@ -1571,16 +1584,33 @@ def stop(
                 env=env,
                 now=ts,
             )
+            if kind == "done":
+                messages.insert_message(
+                    tx,
+                    key=f"stop-done:{held_program}:{caller}:{msg['passed_seq']}",
+                    kind="notice",
+                    sender=caller,
+                    to="role:inbox",
+                    body=f"Program {held_program} lead {caller} declared --done (covers M-{covers})",
+                    delivery="queue",
+                    now=ts,
+                )
 
-        # Quick-lead --done seal BEFORE own close/close_on_done (Design §3.1:52, §2.1:27).
+        # 3. Quick-lead --done seal BEFORE own close and X5 (Design §3.1:52, F5 R35b-2, F8 CH-W, Unit 5 B8/D1).
+        seal_answer: dict[str, Any] | None = None
         if kind == "done" and held_program is not None:
             prog = tx.execute(
-                "SELECT kind, lifecycle FROM programs WHERE id = ?",
+                "SELECT kind, lifecycle, paused_until FROM programs WHERE id = ?",
                 (held_program,),
             ).fetchone()
-            if prog is not None and prog["kind"] == "quick" and prog["lifecycle"] in ("open", None):
-                from ..room import Room
+            from ..room import Room, _is_paused
 
+            if (
+                prog is not None
+                and prog["kind"] == "quick"
+                and prog["lifecycle"] == "open"
+                and not _is_paused(prog["paused_until"], ts)
+            ):
                 marks_res = Room(tx.store).marks(kind="keep", subject=f"program:{held_program}", tx=tx)
                 if not isinstance(marks_res, Mapping) or not marks_res.get("ok"):
                     code = marks_res.get("code", "unknown_coverage") if isinstance(marks_res, Mapping) else "unknown_coverage"
@@ -1594,7 +1624,7 @@ def stop(
                 if keep_items is None:
                     keep_items = marks_res.get("data") or []
                 if not keep_items:
-                    programs._seal_attested(
+                    seal_answer = programs._seal_attested(
                         tx,
                         id=held_program,
                         actor=caller,
@@ -1603,9 +1633,12 @@ def stop(
                         exts=exts,
                     )
 
+        # 4. Own close (--close or close_on_done=1 at --done); no-op if quick-lead seal already closed caller.
+        own_close: dict[str, Any] | None = None
         if closing_self:
-            _close_session_attested(tx, session=caller, actor=caller, door=None, now=ts, exts=exts)
+            own_close = _close_session_attested(tx, session=caller, actor=caller, door=None, now=ts, exts=exts)
 
+        # 5. X5 last so F5 R35b-2 sees close_requested_at and F8 CH-W sees holds_seat == 0 on sealing stops.
         still_owes = owes_work(tx, caller)
         for _piece, hook in exts.hooks_for("X5"):
             hook(
@@ -1618,7 +1651,24 @@ def stop(
                 now=ts,
             )
 
-        return {"covered_seq": msg["passed_seq"], "changed": True}
+        # 6. Single-consumer closed pairs (HNG-U5C-3): closes vs seal["closed"] are strictly disjoint.
+        if seal_answer is not None and seal_answer["sealed"]:
+            closes: list[tuple[str, int | None]] = []
+            seal_out: dict[str, Any] | None = seal_answer
+        else:
+            seal_out = None
+            closes = (
+                [(caller, caller_row["generation"])]
+                if (closing_self and own_close is not None and own_close["changed"])
+                else []
+            )
+
+        return {
+            "covered_seq": msg["passed_seq"],
+            "changed": True,
+            "closes": closes,
+            "seal": seal_out,
+        }
 
 
 # @beacon[
