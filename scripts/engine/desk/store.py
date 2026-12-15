@@ -2277,9 +2277,15 @@ class Desk:
     ) -> dict[str, Any]:
         """Sole writer of `desk_rulings.report_ap`; never touches `pre_c7_report`, advances `ruling_seq`."""
         try:
-            norm_ap = parse_ap_handle(report_ap)
+            parsed = parse_ap_handle(report_ap)
         except Exception as err:
             raise StateRefused("invalid_argument", f"invalid report_ap handle {report_ap!r}: {err}") from None
+        if parsed.kind != "ap":
+            raise StateRefused(
+                "invalid_argument",
+                f"report_ap must be an Anchor Point handle, got {report_ap!r} ({parsed.kind})",
+            )
+        norm_ap = parsed.canonical
         at_ms = _now_ms(now_ms)
         with self.store.write("desk") as tx:
             row = tx.execute("SELECT * FROM desk_rulings WHERE ruling_id = ?", (ruling_id,)).fetchone()
