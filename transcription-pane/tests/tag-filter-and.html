@@ -1,0 +1,243 @@
+<!doctype html><meta charset="utf-8">
+<title>One shared OR, AND and NOT tag filter in View and Rounds</title>
+<style>body{margin:0}iframe{display:block;border:0;height:760px}pre{white-space:pre-wrap}</style>
+<pre id="results">running…</pre>
+<script>
+(async () => {
+  const checks = [], errors = [], observations = [];
+  const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
+  const check = (name, passed, detail) => {
+    checks.push({name, passed: !!passed, detail});
+    if (!passed) throw Error(name);
+  };
+  const until = async (fn, name) => {
+    for (let n = 0; n < 1000; n++) { if (fn()) return; await sleep(5); }
+    throw Error(name + ' did not settle');
+  };
+  const settle = async w => { for (let n = 0; n < 3; n++) await new Promise(resolve => w.requestAnimationFrame(resolve)); };
+  const source = async path => { const r = await fetch(path); if (!r.ok) throw Error(path); return r.text(); };
+  const base = '/transcription-pane/static/', v2 = '/manager-v2/static/';
+  const ids = ['alpha001', 'beta0002', 'gamma003'];
+  const names = ['Alpha', 'Beta', 'Gamma'];
+  const defs = ids.map((tag_id, n) => ({tag_id, name: names[n], color: ['blue', 'green', 'red'][n]}));
+  const tags = n => ids.filter((id, bit) => n & (1 << bit));
+  const allRows = [0, 1, 2, 3, 4, 5, 6, 7];
+  const cases = [
+    ['All', [], allRows],
+    ['OR alone', [[0, 'or']], [1, 3, 5, 7]],
+    ['several OR tags', [[0, 'or'], [1, 'or']], [1, 2, 3, 5, 6, 7]],
+    ['NOT alone', [[2, 'not']], [0, 1, 2, 3]],
+    ['several NOT tags', [[1, 'not'], [2, 'not']], [0, 1]],
+    ['AND alone without OR', [[0, 'and']], [1, 3, 5, 7]],
+    ['only AND tags', [[0, 'and'], [1, 'and']], [3, 7]],
+    ['OR and AND', [[0, 'or'], [1, 'and']], [3, 7]],
+    ['several OR tags and AND', [[0, 'or'], [1, 'or'], [2, 'and']], [5, 6, 7]],
+    ['OR, AND and NOT', [[0, 'or'], [1, 'and'], [2, 'not']], [3]],
+    ['AND and NOT without OR', [[0, 'and'], [1, 'and'], [2, 'not']], [3]],
+  ];
+  const metadata = await (await fetch('v2-tag-close-metadata.json')).json();
+  const {createTagFilter} = await import(base + 'tag-filter.js');
+  // Independent expected sets across every per-tag mode and every possible item.
+  let truthTable = true;
+  for (let n = 0; n < 64; n++) {
+    const modes = ids.map((id, bit) => (n >> (2 * bit)) & 3);
+    const selection = ids.flatMap((id, bit) => modes[bit] ? [(modes[bit] === 2 ? '+' : modes[bit] === 3 ? '!' : '') + id] : []);
+    const f = createTagFilter(selection);
+    for (const row of allRows) {
+      const has = bit => !!(row & (1 << bit));
+      const expected = (!modes.includes(1) || modes.some((mode, bit) => mode === 1 && has(bit))) &&
+        modes.every((mode, bit) => mode !== 2 || has(bit)) && modes.every((mode, bit) => mode !== 3 || !has(bit));
+      truthTable &&= f.matches(tags(row)) === expected;
+    }
+  }
+  check('The shared predicate matches all 512 Boolean selection and item combinations', truthTable);
+  const legacy = createTagFilter(['alpha001', '!gamma003', '-']);
+  check('The core retains legacy OR, NOT and Untagged tokens unchanged',
+    JSON.stringify([...legacy.selection]) === '["alpha001","!gamma003","-"]' &&
+    allRows.filter(n => legacy.matches(tags(n))).join() === '0,1,3');
+  legacy.choose('alpha001', 'and'); legacy.choose('gamma003', 'and');
+  legacy.prune(new Map([['alpha001', {}]]));
+  check('Changing modes replaces the old token and definition deletion prunes AND tokens',
+    JSON.stringify([...legacy.selection]) === '["-","+alpha001"]');
+
+  async function attachFrame(html, phone) {
+    const frame = document.createElement('iframe');
+    frame.style.width = (phone ? 390 : 1100) + 'px';
+    document.body.insertBefore(frame, document.getElementById('results'));
+    const ready = new Promise(resolve => frame.onload = resolve); frame.srcdoc = html; await ready;
+    return {frame, w: frame.contentWindow, d: frame.contentDocument};
+  }
+  async function loadScript(d, path) {
+    const node = d.createElement('script'); node.src = path;
+    const ready = new Promise((resolve, reject) => { node.onload = resolve; node.onerror = reject; });
+    d.body.append(node); await ready;
+  }
+  function fakeStorage(w, mem) {
+    Object.defineProperty(w, 'localStorage', {value: {
+      getItem: key => mem.get(key) ?? null, setItem: (key, value) => mem.set(key, String(value)),
+      removeItem: key => mem.delete(key),
+    }});
+  }
+  async function exercise(h, label, phone) {
+    const {w, d, chip, rowNumbers, memory, preferenceKey} = h;
+    const seen = () => rowNumbers().sort((a, b) => a - b).join();
+    check(label + ': a stored pre-change OR and NOT selection still loads', seen() === '1,3',
+      memory.get(preferenceKey));
+    const all = async () => { chip('').click(); await settle(w); };
+    const pick = async (bit, mode) => {
+      const button = chip(ids[bit]);
+      button.scrollIntoView({block: 'nearest', inline: 'nearest'});
+      if (mode === 'or') button.click();
+      else {
+        if (phone) {
+          button.dispatchEvent(new w.PointerEvent('pointerdown', {bubbles: true, pointerType: 'touch', button: 0}));
+          await sleep(530);
+          check(label + ': a hold waits for the lift', !d.querySelector('.opc-tag-filter-menu:popover-open'));
+          button.dispatchEvent(new w.PointerEvent('pointerup', {bubbles: true, cancelable: true, pointerType: 'touch', button: 0}));
+          button.click(); // The follow-up click must not make an OR selection.
+        } else button.dispatchEvent(new w.MouseEvent('contextmenu', {bubbles: true, cancelable: true}));
+        const menu = d.querySelector('.opc-tag-filter-menu:popover-open');
+        check(label + ': the second gesture offers AND beside NOT',
+          !!menu?.querySelector('[data-filter-mode="and"]') && !!menu?.querySelector('[data-filter-mode="not"]'));
+        const r = menu.getBoundingClientRect();
+        check(label + ': the filter menu fits the viewport', r.left >= 0 && r.right <= w.innerWidth && r.top >= 0 && r.bottom <= w.innerHeight);
+        menu.querySelector('[data-filter-mode="' + mode + '"]').click();
+      }
+      await settle(w);
+    };
+    for (const [name, picks, expected] of cases) {
+      await all();
+      for (const [bit, mode] of picks) await pick(bit, mode);
+      check(label + ': ' + name, seen() === expected.join(), {expected, actual: seen()});
+      for (const [bit, mode] of picks) {
+        const button = chip(ids[bit]);
+        check(label + ': ' + names[bit] + ' has a distinct ' + mode + ' state',
+          button.dataset.required === String(mode === 'and') && button.dataset.excluded === String(mode === 'not'));
+      }
+    }
+    await all(); await pick(0, 'and'); await pick(0, 'and');
+    check(label + ': choosing AND again clears it', seen() === allRows.join() && memory.get(preferenceKey) === '[]');
+    await pick(0, 'not'); await pick(0, 'not');
+    check(label + ': choosing NOT again clears it', seen() === allRows.join());
+    await pick(0, 'and'); await pick(0, 'or');
+    check(label + ': a normal click changes AND to the existing OR mode',
+      memory.get(preferenceKey) === '["alpha001"]' && seen() === '1,3,5,7');
+    await all(); await pick(0, 'and'); await pick(1, 'and'); await pick(2, 'not');
+    check(label + ': AND is remembered only as browser selection tokens',
+      memory.get(preferenceKey) === '["+alpha001","+beta0002","!gamma003"]' && seen() === '3');
+    observations.push({host: label, selection: memory.get(preferenceKey), visibleRows: seen()});
+  }
+  async function rounds(phone, scope) {
+    const label = (phone ? 'Phone /m' : 'Desktop') + ' Rounds ' + scope;
+    let page = await source(base + (phone ? 'm.html' : 'sessions.html'));
+    page = page.replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi, '').replace(/<link\b[^>]*>/gi, '');
+    const css = await source(base + (phone ? 'm.css' : 'sessions.css')) + await source(v2 + 'v2-widgets.css');
+    page = page.replace('</head>', '<style>' + css + '</style></head>');
+    if (!phone) page = page.replace('<body>', '<body class="embedded">')
+      .replace('<html lang="en">', '<html lang="en" class="rounds-on hide-sidebar hide-conversation">');
+    const h = await attachFrame(page, phone), {w, d} = h;
+    const memory = new Map([['v2_rounds_tags', '["alpha001","!gamma003"]']]);
+    fakeStorage(w, memory);
+    if (phone) d.getElementById('m-rounds').hidden = false;
+    w.addEventListener('error', e => errors.push(e.message));
+    w.addEventListener('unhandledrejection', e => errors.push(String(e.reason)));
+    await loadScript(d, v2 + 'v2-marks-client.js');
+    await loadScript(d, v2 + 'v2-rounds-pane.js');
+    const sid = 'ses_tag_boolean_fixture', items = allRows.map(n => ({
+      subject: 'turn:' + sid + '@message-' + n, item_key: 'turn:' + sid + '@message-' + n,
+      session_id: sid, session_name: 'Fixture Manager', role: 'assistant', seq: n,
+      runtime: 'opencode', ts: 1797340000000 + n, excerpt: 'Fixture row ' + n, tags: tags(n),
+      starred: true, read: true,
+    }));
+    let posts = 0;
+    const client = w.opcV2Marks.createMarksClient({doc: d, fetchImpl: async (url, init = {}) => {
+      if (init.method === 'POST') { posts++; throw Error('No mark write is allowed'); }
+      return new w.Response(JSON.stringify({ok: true, scope, session_id: sid, rev: 1, unread_count: 0, tag_defs: defs, items}));
+    }});
+    const host = d.getElementById(phone ? 'm-rounds-host' : 'v2-rounds-host');
+    let pane;
+    const mount = () => w.opcV2Rounds.mountV2Rounds(host, {marksClient: client, sessionId: sid, defaultScope: scope});
+    try {
+      pane = mount();
+      h.chip = id => d.querySelector('.v2-rounds-tags-bar [data-tag="' + id + '"]');
+      h.rowNumbers = () => [...pane.listEl.children].map(node => Number(node.dataset.subject?.split('-').at(-1)));
+      Object.assign(h, {memory, preferenceKey: 'v2_rounds_tags'});
+      await until(() => h.chip(ids[0]) && pane.listEl.children.length === 2, label + ' first filtered paint');
+      await exercise(h, label, phone);
+      pane.destroy(); pane = mount();
+      await until(() => pane.listEl.children.length === 1 && h.chip(ids[0])?.dataset.required === 'true', label + ' remount');
+      check(label + ': remount keeps the AND selection and no filter action writes marks',
+        h.rowNumbers().join() === '3' && posts === 0);
+    } finally { pane?.destroy(); h.frame.remove(); }
+  }
+  async function view(phone) {
+    const label = (phone ? 'Phone /m' : 'Desktop') + ' View Saved', device = phone ? 'phone' : 'desktop';
+    const memory = new Map([['pane_view_tags_v1:' + device, '["alpha001","!gamma003"]']]);
+    const viewId = n => 'vw_' + n.toString(16).padStart(16, '0');
+    const saved = Object.fromEntries(allRows.map(n => ['view:' + viewId(n), {
+      root_kind: 'node', root_ref: '[ap:ROOT' + n + ']', renderSpec: {node: '[ap:ROOT' + n + ']'},
+      rootTitle: 'Fixture row ' + n, rootDescription: 'Invented saved view', saved: 100 + n, note: 'Kept note ' + n,
+    }]));
+    const entries = Object.fromEntries(defs.map(def => ['tag:' + def.tag_id, {name: def.name, color: def.color, created: 1}]));
+    for (const n of allRows) entries['view:' + viewId(n)] = {tags: tags(n)};
+    const fx = window.booleanViewFixture = {memory, metadata, saved, entries, requests: []};
+    const mock = `
+      const fx = parent.booleanViewFixture, mem = fx.memory;
+      window.opcAppMetadata = {...fx.metadata, get: () => fx.metadata, ready: async () => fx.metadata};
+      Object.defineProperty(window, 'localStorage', {value: {getItem: k => mem.get(k) ?? null,
+        setItem: (k, v) => mem.set(k, String(v)), removeItem: k => mem.delete(k)}});
+      const realFetch = fetch.bind(window);
+      window.fetch = async (url, init = {}) => {
+        const u = new URL(String(url), parent.location.href);
+        if (!u.pathname.startsWith('/api/')) return realFetch(url, init);
+        fx.requests.push({path: u.pathname, method: init.method || 'GET'});
+        if (init.method && init.method !== 'GET') throw Error('No mark write is allowed');
+        let data;
+        if (u.pathname === '/api/glimpse/catalog') data = {schemaVersion: 1, docks: [], groups: [], errors: []};
+        else if (u.pathname === '/api/marks/view-roots') data = {schemaVersion: 1, kind: 'view-roots', revision: '1', entries: {}};
+        else if (u.pathname === '/api/marks/view-saved') data = {schemaVersion: 1, kind: 'view-saved', revision: '1', entries: fx.saved};
+        else if (u.pathname === '/api/marks/item-tags') data = {schemaVersion: 1, kind: 'item-tags', revision: '1', entries: fx.entries};
+        else throw Error('No live transport: ' + u.pathname);
+        return new Response(JSON.stringify(data));
+      };`;
+    let page = await source(base + 'glimpse.html');
+    page = page.replace(/(src|href)="\/([^"]+\.(?:js|css))"/g,
+      (_, attr, file) => attr + '="' + (file.startsWith('nexus-md/') ? '/' : base) + file + '"')
+      .replace('<head>', '<head><script>' + mock.replace(/<\/script/gi, '<\\/script') + '<' + '/script>');
+    const frame = document.createElement('iframe');
+    frame.id = phone ? 'm-glimpse-frame' : 'desktop-view-frame';
+    frame.style.width = (phone ? 390 : 1100) + 'px';
+    document.body.insertBefore(frame, document.getElementById('results'));
+    const ready = new Promise(resolve => frame.onload = resolve); frame.srcdoc = page; await ready;
+    const w = frame.contentWindow, d = frame.contentDocument;
+    try {
+      await until(() => w.opcGlimpseView?.history() && w.opcMarks.kind('view-saved').available, label + ' ready');
+      const history = w.opcGlimpseView.history(); history.openRoots('saved');
+      const h = {w, d, frame, memory, preferenceKey: 'pane_view_tags_v1:' + device,
+        chip: id => d.querySelector('.opc-tags-bar .opc-tag-chip[data-tag="' + id + '"]'),
+        rowNumbers: () => [...d.querySelectorAll('#g-roots-list [data-saved="true"]')].map(node => parseInt(node.dataset.key.slice(3), 16))};
+      await until(() => w.opcItemTags?.usable() && h.chip(ids[0]) && h.rowNumbers().length === 2, label + ' first filtered paint');
+      const before = JSON.stringify(saved);
+      await exercise(h, label, phone);
+      history.closeRoots(); history.openRoots('saved'); await settle(w);
+      check(label + ': reopening keeps AND and no selection token leaves the browser',
+        h.rowNumbers().join() === '3' && JSON.stringify(saved) === before &&
+        fx.requests.every(row => row.method === 'GET'));
+    } finally { frame.remove(); delete window.booleanViewFixture; }
+  }
+  for (const phone of [false, true]) {
+    for (const scope of ['conversation', 'all']) {
+      try { await rounds(phone, scope); } catch (error) { checks.push({name: 'Rounds fixture completion', passed: false, detail: String(error.stack || error)}); }
+    }
+    try { await view(phone); } catch (error) { checks.push({name: 'View fixture completion', passed: false, detail: String(error.stack || error)}); }
+  }
+  check('No unexpected page errors occurred', errors.length === 0, errors);
+  const result = {passed: checks.filter(row => row.passed).length, failed: checks.filter(row => !row.passed).length,
+    checks, observations, limitations: 'Actual desktop, /m and View markup with the real shared modules, isolated storage and inert transport. Phone-width headless Chrome is not physical iPhone or WebKit acceptance.'};
+  document.getElementById('results').textContent = JSON.stringify(result, null, 2);
+  document.body.dataset.testPassed = String(result.failed === 0);
+})().catch(error => {
+  document.getElementById('results').textContent = JSON.stringify({failed: 1, checks: [{name: 'Fixture startup', passed: false, detail: String(error.stack || error)}]});
+  document.body.dataset.testPassed = 'false';
+});
+</script>

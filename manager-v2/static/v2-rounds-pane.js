@@ -1,6 +1,6 @@
 /* Manager App v2 direct-mount unified Rounds + Starred pane.
  * Mounts directly into desktop #rounds-pane, standalone :9912, and (in Track 2) phone /m #m-rounds.
- * Preserves V1's exact Desk-stamped turn filter (⚖️ + on-demand Room.decision), multi-select OR + right-click/500 ms hold NOT tags,
+ * Preserves V1's exact Desk-stamped turn filter (⚖️ + on-demand Room.decision), shared OR/AND/NOT tag filtering,
  * page-local note folds with 6-line collapsed summary, All-scope unstar confirmation + dim-in-place, on-demand saved body expansion
  * via GET /api/v2/notes/turn/<id>, and Conversation-only read dots + Mark all read with 10 s inline Undo.
  */
@@ -8,7 +8,7 @@
   'use strict';
 
   const UNTAGGED_KEY = '__untagged__';
-  const HOLD_NOT_MS = 500;
+  const filterReady = import(new URL('tag-filter.js', document.currentScript?.src || new URL('/v2/v2-rounds-pane.js', document.baseURI)));
   const UNDO_MS = 10000;
 
   function loadStoredJson(key, fallback) {
@@ -96,7 +96,7 @@
   //   id=opc-v2@mountV2Rounds,
   //   slice_labels=opc-v2,opc-v2-rounds,
   //   kind=ast,
-  //   comment=Direct-mount unified V2 Rounds and Starred pane controller: mounts scoped .v2-rounds-mount with This conv vs All scopes, Manager-session vs Date sort, ★/📝/⚖️ Desk-turn filter + on-demand Room.decision(ruling_id) disclosure, multi-select OR + right-click/500 ms hold NOT tag chips, page-local note folds with 6-line summary, All-scope unstar confirmation + dim-in-place, on-demand saved body expansion via GET /api/v2/notes/turn/<id>, Conversation-only read dots + Mark all read with 10 s inline Undo, and calm HTTP 503 degradation.,
+  //   comment=Direct-mount unified V2 Rounds and Starred pane controller: mounts scoped .v2-rounds-mount with This conv vs All scopes, Manager-session vs Date sort, ★/📝/⚖️ Desk-turn filter + on-demand Room.decision(ruling_id) disclosure, dynamically loaded shared OR/AND/NOT filter and chip gestures, page-local note folds with 6-line summary, All-scope unstar confirmation + dim-in-place, on-demand saved body expansion via GET /api/v2/notes/turn/<id>, Conversation-only read dots + Mark all read with 10 s inline Undo, and calm HTTP 503 degradation.,
   // ]
   function mountV2Rounds(hostEl, options = {}) {
     if (!hostEl) throw new Error('mountV2Rounds requires a host element');
@@ -120,6 +120,7 @@
     })();
 
     const storedTags = loadStoredJson('v2_rounds_tags', []);
+    let tagFilter = null;
     const state = {
       sessionId: options.sessionId ? M.extractId(options.sessionId) : null,
       scope: initialScope,
@@ -128,7 +129,6 @@
       filterNote: false,
       filterDesk: false,
       search: '',
-      tagSel: new Set(Array.isArray(storedTags) ? storedTags : []),
       notesCollapsedAll: false,
       noteFoldOverrides: new Map(), // subject -> boolean (true = collapsed)
       dimmedUnstarred: new Map(), // subject -> item snapshot kept dimmed in All scope until scope/filter changes
@@ -241,7 +241,7 @@
     const tagsBar = doc.createElement('div');
     tagsBar.className = 'v2-rounds-tags-bar';
     tagsBar.setAttribute('role', 'group');
-    tagsBar.setAttribute('aria-label', 'Tag filter (click to multi-select; right-click or 500 ms hold for NOT)');
+    tagsBar.setAttribute('aria-label', 'Tag filter (click for OR; right-click or press and hold for AND or NOT)');
     tagsBar.hidden = true;
 
     const metaRow = doc.createElement('div');
@@ -327,105 +327,17 @@
     }
 
     function saveTagSel() {
-      saveStoredJson('v2_rounds_tags', [...state.tagSel]);
+      saveStoredJson('v2_rounds_tags', [...tagFilter.selection]);
     }
 
     function pruneDeletedTagSel() {
-      const defs = marksClient.getTagDefsMap();
-      let changed = false;
-      for (const tok of [...state.tagSel]) {
-        if (tok === UNTAGGED_KEY) continue;
-        const raw = tok.startsWith('!') ? tok.slice(1) : tok;
-        if (!defs.has(raw)) {
-          state.tagSel.delete(tok);
-          changed = true;
-        }
-      }
-      if (changed) saveTagSel();
+      if (tagFilter.prune(marksClient.getTagDefsMap())) saveTagSel();
     }
 
-    function matchesTagFilter(tags) {
-      const sel = state.tagSel;
-      if (!sel.size) return true;
-      const set = new Set(Array.isArray(tags) ? tags : []);
-      const pos = [];
-      let wantUntagged = false;
-      for (const tok of sel) {
-        if (tok.startsWith('!')) {
-          if (set.has(tok.slice(1))) return false;
-        } else if (tok === UNTAGGED_KEY) {
-          wantUntagged = true;
-        } else {
-          pos.push(tok);
-        }
-      }
-      if (!pos.length && !wantUntagged) return true;
-      if (wantUntagged && set.size === 0) return true;
-      for (const id of pos) {
-        if (set.has(id)) return true;
-      }
-      return false;
-    }
-
-    function wireTagChip(btn, id) {
-      let hold = null;
-      let swallow = false;
-      const cancel = () => {
-        if (hold) win.clearTimeout(hold.timer);
-        hold = null;
-      };
-      const toggleNot = () => {
-        if (!id || id === UNTAGGED_KEY) return;
-        const notTok = '!' + id;
-        state.tagSel.delete(id);
-        if (!state.tagSel.delete(notTok)) state.tagSel.add(notTok);
-        clearDimmedUnstarred();
-        saveTagSel();
-        render({ forceDom: true });
-      };
-      btn.addEventListener('click', e => {
-        if (swallow) {
-          swallow = false;
-          e.preventDefault();
-          e.stopPropagation();
-          return;
-        }
-        if (id === '') {
-          state.tagSel.clear();
-        } else {
-          state.tagSel.delete('!' + id);
-          if (!state.tagSel.delete(id)) state.tagSel.add(id);
-        }
-        clearDimmedUnstarred();
-        saveTagSel();
-        render({ forceDom: true });
-      });
-      if (!id || id === UNTAGGED_KEY) return;
-      btn.addEventListener('contextmenu', e => {
-        e.preventDefault();
-        cancel();
-        toggleNot();
-      });
-      btn.addEventListener('pointerdown', e => {
-        swallow = false;
-        if (e.button === 2) return;
-        cancel();
-        hold = { x: e.clientX, y: e.clientY, ready: false };
-        hold.timer = win.setTimeout(() => { if (hold) hold.ready = true; }, HOLD_NOT_MS);
-      });
-      btn.addEventListener('pointermove', e => {
-        if (hold && Math.hypot(e.clientX - hold.x, e.clientY - hold.y) > 10) cancel();
-      });
-      btn.addEventListener('pointercancel', cancel);
-      btn.addEventListener('pointerup', e => {
-        const ready = hold && hold.ready;
-        cancel();
-        if (ready) {
-          swallow = true;
-          e.preventDefault();
-          toggleNot();
-        }
-      });
+    function tagFilterChanged() {
+      clearDimmedUnstarred();
+      saveTagSel();
+      render({ forceDom: true });
     }
 
     function renderTagBar(poolItems) {
@@ -454,17 +366,20 @@
       const mkChip = (id, label, color, count, baseTitle) => {
         const btn = doc.createElement('button');
         btn.type = 'button';
-        const excluded = !!id && state.tagSel.has('!' + id);
-        const active = id === '' ? state.tagSel.size === 0 : state.tagSel.has(id);
+        const mode = tagFilter.modeOf(id), excluded = mode === 'not', required = mode === 'and';
+        const active = id === '' ? tagFilter.selection.size === 0 : !!mode;
         btn.className = `v2-tag-chip${color ? ' v2-tag-' + color : ''}`;
         btn.dataset.tag = id;
         btn.dataset.excluded = String(excluded);
+        btn.dataset.required = String(required);
         btn.setAttribute('aria-pressed', excluded ? 'mixed' : String(active));
-        btn.textContent = (excluded ? '− ' : '') + label + (count !== '' ? ` · ${count}` : '');
+        btn.textContent = (excluded ? '− NOT ' : required ? '+ AND ' : '') + label + (count !== '' ? ` · ${count}` : '');
+        btn.setAttribute('aria-label', (excluded ? 'NOT ' : required ? 'AND ' : '') + label + (count !== '' ? ` · ${count}` : ''));
         btn.title = excluded
-          ? `NOT "${label}": hiding all items with this tag. Click to include; right-click or hold to clear.`
-          : baseTitle + (id && id !== UNTAGGED_KEY ? ' · Right-click or 500 ms press & hold for NOT.' : '');
-        wireTagChip(btn, id);
+          ? `NOT "${label}": hiding all items with this tag. Click to make it OR; choose NOT again to clear.`
+          : required ? `AND "${label}": required alongside every other AND tag. Click to make it OR; choose AND again to clear.`
+          : baseTitle + (id && id !== UNTAGGED_KEY ? ' · Right-click or press and hold for + AND or − NOT.' : '');
+        tagFilter.wire(btn, id, {name: () => label, changed: tagFilterChanged});
         frag.append(btn);
       };
       mkChip('', 'All', '', '', 'Show items with any tags');
@@ -636,6 +551,7 @@
     }
 
     function render({ forceDom = false } = {}) {
+      if (!tagFilter || state.destroyed) return;
       btnConv.classList.toggle('active', state.scope === 'conversation');
       btnConv.setAttribute('aria-checked', String(state.scope === 'conversation'));
       btnAll.classList.toggle('active', state.scope === 'all');
@@ -690,7 +606,7 @@
       });
 
       renderTagBar(pool);
-      let items = pool.filter(it => matchesTagFilter(it.tags));
+      let items = pool.filter(it => tagFilter.matches(it.tags));
       if (state.scope === 'all') {
         items = sortAllItems(items, state.sortMode);
       }
@@ -1141,6 +1057,11 @@
       if (!state.destroyed && state.visible && !doc.hidden) void poll(false);
     }, pollIntervalMs);
 
+    filterReady.then(({createTagFilter}) => {
+      if (state.destroyed) return;
+      tagFilter = createTagFilter(Array.isArray(storedTags) ? storedTags : [], {untagged: UNTAGGED_KEY});
+      if (state.data) render({ forceDom: true });
+    }).catch(error => { if (!state.destroyed) setBanner('Tag filter could not load: ' + error.message); });
     if (state.visible) void poll(true);
 
     return {
@@ -1170,6 +1091,7 @@
       }),
       destroy() {
         state.destroyed = true;
+        tagFilter?.dispose();
         clearUndoOffer();
         win.clearInterval(timer);
         unsubMarks();

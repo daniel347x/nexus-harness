@@ -903,6 +903,12 @@
   font-weight: 700;
 }
 
+.v2-rounds-mount .v2-tag-chip[data-required="true"] {
+  border: 2px solid #78dfb3;
+  background: #163e32;
+  color: #a5f1d0;
+  font-weight: 650;
+}
 .v2-rounds-mount .v2-tag-chip[data-excluded="true"] {
   background: rgba(255, 107, 97, 0.22) !important;
   border-color: #ff6b61 !important;

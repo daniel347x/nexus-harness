@@ -71,6 +71,7 @@ SUITES += ('v2-tag-close',)
 SUITES += ('desktop-draft-delete',)
 FIXTURE_ALIASES['desktop-draft-delete-baseline'] = 'desktop-draft-delete.html?baseline=1'
 EVIDENCE_SUITES += ('desktop-draft-delete-baseline',)
+SUITES += ('tag-filter-and',)
 MEASUREMENT_SUITES['rounds-tags-scale'] = 'rounds-tags.html?scale=1'
 MEASUREMENT_SUITES['view-tags-scale-3000'] = 'view-tags.html?scale=3000'
 SUITES += ('phone-first-dictated-send',)
@@ -269,6 +270,9 @@ class NexusMdAlias:
     lightbox fixture's images at /files/mnt/z/lightbox-fixture/… (test-only: the pane's real /files/ route is server.py's)."""
     def translate_path(self, path):
         clean = urlsplit(path).path
+        # The V2 asset route serves the same source file as View, not a copied filter.
+        if clean in ('/tag-filter.js', '/v2/tag-filter.js', '/manager-v2/static/tag-filter.js'):
+            return str(Path(__file__).resolve().parents[1] / 'static' / 'tag-filter.js')
         if clean.startswith('/nexus-md/'):
             root = nexus_md_root()
             target = (root / unquote(clean[len('/nexus-md/'):])).resolve()
@@ -351,7 +355,7 @@ def write_provenance(receipt, args, repo, runner):
 #   id=opc-pane-tests@run_browser_checks.main,
 #   slice_labels=opc-pane,
 #   kind=ast,
-#   comment=Runs actual markup on ephemeral HTTP with isolated profiles and receipts. Layout and native dialog checks use real frames where required. phone-running, phone-storage and phone-journal select focused paths in the existing phone Manager fixture; the storage baseline is opt-in evidence only. Class-restoration controls are opt-in evidence only. Each opt-in desktop scale case selects one size and records a collection timeout as a non-run. Observer budgets are not product thresholds. The Starred hide witness counts geometry reads of folded note bodies on desktop hide/show and phone leave/return. U23's seven query-isolated suites are aliases onto existing fixtures that build that fixture's real frames and run only their piece's checks. The v2-tag-close fixture gets the real declarative App metadata and trusted input for current Rounds and legacy Saved editors. Browser and node are one explicit pair (Windows chrome.exe and node.exe by default; a Linux pair by absolute --chrome/--node or OC_BROWSER_CHROME/OC_BROWSER_NODE paths and never PATH) and provenance.json in the receipt names the pair and the served asset trees.,
+#   comment=Runs actual markup on ephemeral HTTP with isolated profiles and receipts. Layout and native dialog checks use real frames where required. phone-running, phone-storage and phone-journal select focused paths in the existing phone Manager fixture; the storage baseline is opt-in evidence only. Class-restoration controls are opt-in evidence only. Each opt-in desktop scale case selects one size and records a collection timeout as a non-run. Observer budgets are not product thresholds. The Starred hide witness counts geometry reads of folded note bodies on desktop hide/show and phone leave/return. U23's seven query-isolated suites are aliases onto existing fixtures that build that fixture's real frames and run only their piece's checks. The v2-tag-close and tag-filter-and fixtures get the real declarative App metadata for current Rounds and Saved views. Browser and node are one explicit pair (Windows chrome.exe and node.exe by default; a Linux pair by absolute --chrome/--node or OC_BROWSER_CHROME/OC_BROWSER_NODE paths and never PATH) and provenance.json in the receipt names the pair and the served asset trees.,
 # ]
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
@@ -365,7 +369,7 @@ def main():
     native = browser_pair(parser, args)
     suites = tuple(args.suite or SUITES)
     repo = Path(__file__).resolve().parents[2]
-    if 'v2-tag-close' in suites:
+    if 'v2-tag-close' in suites or 'tag-filter-and' in suites:
         # This new fixture uses the server's real descriptors, not a second marks schema or a live API.
         metadata = subprocess.check_output(
             [sys.executable, '-c', 'import json, app_metadata; print(json.dumps(app_metadata.build_metadata()))'],
@@ -470,6 +474,7 @@ def main():
 SUITES += ('u28-desktop-routes', 'u28-desktop-traces', 'view-writer')
 CDP_DRIVERS.update(dict.fromkeys(('u28-desktop-routes',), 'run_sidebar_click_browser.cjs'))
 CDP_DRIVERS['v2-tag-close'] = 'run_sidebar_click_browser.cjs'
+CDP_DRIVERS['tag-filter-and'] = 'run_tap_browser.cjs'
 CDP_SUITES += ('u28-desktop-traces',)
 CDP_OBSERVER_MS.update(dict.fromkeys(('u28-desktop-routes', 'u28-desktop-traces'), 240000))
 
