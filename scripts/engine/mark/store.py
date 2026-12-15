@@ -14,7 +14,7 @@ import uuid
 
 from ..store import Store
 from .addresses import (MarkConflictError, MarkMigrationPendingError, MarkNotFoundError,
-                        backend_of_sid, subject_for_note, to_wire, validate_subject)
+                        subject_for_note, to_wire, validate_subject)
 from .schema import ensure as ensure_schema
 
 NOTE_LIMIT = 16000
@@ -192,7 +192,7 @@ def _mark_revision(kind: str, subject: str) -> tuple[str, str | None]:
         return ("item-favorites" if subject.startswith("turn:") else "stars"), None
     if kind == "read":
         sid = subject[len("turn:"):].split("@", 1)[0]
-        return "round-reads", f"{backend_of_sid(sid)}:{sid}"
+        return "round-reads", sid
     return {"showcase": ("showcase", None), "bookmark": ("bookmarks", None), "tag": ("item-tags", None),
             "name": ("session-names", None), "model": ("model-choices", None)}[kind]
 
