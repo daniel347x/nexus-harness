@@ -1,5 +1,5 @@
 [Unit]
-Description=History daily sweep, independent of the Manager App
+Description=Daily reduced History capture and period images, independent of the Manager App
 
 [Timer]
 OnCalendar=daily

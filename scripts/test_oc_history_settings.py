@@ -7,6 +7,7 @@ from unittest.mock import patch
 import pytest
 
 import oc_history_settings as settings
+REPOSITORY_CONFIG = settings.CONFIG_PATH
 
 
 KEPT_KEYS = {
@@ -72,7 +73,7 @@ def expanded_defaults(home):
 
 def test_defaults_and_repository_file_have_exact_13_kept_keys(tmp_path, monkeypatch):
     monkeypatch.setenv('HOME', str(tmp_path))
-    repository = json.loads(settings.CONFIG_PATH.read_text(encoding='utf-8'))
+    repository = json.loads(REPOSITORY_CONFIG.read_text(encoding='utf-8'))
     assert set(repository) == KEPT_KEYS
     assert set(settings.DEFAULTS) == KEPT_KEYS
     assert len(repository) == 13
@@ -87,7 +88,7 @@ def test_defaults_and_repository_file_have_exact_13_kept_keys(tmp_path, monkeypa
         'lock_dir': '~/.local/state/opencode-companion/transcription-pane',
     }
 
-    loaded = settings.load()
+    loaded = settings.load(path=REPOSITORY_CONFIG)
     loaded_dict = asdict(loaded)
     assert set(loaded_dict) == KEPT_KEYS
     assert loaded_dict == {

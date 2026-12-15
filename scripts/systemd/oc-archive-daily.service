@@ -12,5 +12,6 @@ ExecStart=/bin/bash "@OC_SH@" archive_daily --apply
 ExecStopPost=/bin/bash "@OC_SH@" engine stopped
 # deadline basis: journal 2026-12-11T19:00:00Z..2026-12-14T22:44:38Z, 3 healthy runs, longest 23315s (INVOCATION_ID=398a56c2442648ab98464bdf2a8e57c6), 2x=46680s < floor 72000s
 RuntimeMaxSec=72000
+TimeoutStopSec=72000
 Nice=10
 ProtectSystem=full

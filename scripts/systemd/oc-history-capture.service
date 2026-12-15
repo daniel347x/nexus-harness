@@ -1,5 +1,5 @@
 [Unit]
-Description=History capture: every conversation changed since its last capture, open ones included (opencode-companion oc.sh history capture, plan [ap:UT4IK9] §3.4)
+Description=Reduced History capture of changed native conversations (opencode-companion)
 After=local-fs.target
 
 [Service]
@@ -8,9 +8,11 @@ User=@USER@
 Group=@USER@
 Environment=HOME=@HOME@
 Environment=PYTHONDONTWRITEBYTECODE=1
-# Seconds when little changed. It skips itself (exit 0) while the daily sweep or a trim holds History's run lock.
 ExecStart=/bin/bash "@OC_SH@" history capture
-TimeoutStartSec=840
+ExecStopPost=/bin/bash "@OC_SH@" engine stopped
+# deadline basis: journal 2026-12-11T00:58:17Z..2026-12-15T13:35:30Z, native MESSAGE_ID and JOB_RESULT=done, 391 healthy runs, longest monotonic 743.920307s (INVOCATION_ID=6161af2495bf4b05b77f1957dcd242e9), rounded 2x=1500s < floor 3600s
+TimeoutStartSec=3600
+TimeoutStopSec=3600
 Nice=10
 IOSchedulingClass=idle
 ProtectSystem=full

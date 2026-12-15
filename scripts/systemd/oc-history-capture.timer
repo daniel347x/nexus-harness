@@ -1,5 +1,5 @@
 [Unit]
-Description=History capture: every 15 minutes, five minutes before each 15-minute backup (opencode-companion oc.sh history capture)
+Description=Reduced History capture every 15 minutes before the native backup (opencode-companion)
 
 [Timer]
 # :10 :25 :40 :55, so wsl-backup-15m (:00 :15 :30 :45) copies a current History database (its group D).
