@@ -13,11 +13,13 @@ import pytest
 from engine.keeper import Keeper
 from engine.msg.store import Mail
 from engine.msg.worker import compose_delivered_text
+from engine.room import Room
 from engine.state import CoreExtensions, StateRefused
 from engine.state import messages as state_messages
 from engine.state import schema as state_schema
 from engine.state import sessions as state_sessions
 from engine.store import StaleBuildError, Store
+from engine.supervision import UnitNotices, schema as supervision_schema
 
 _CATALOG: dict[str, Any] = {
     "models": {
@@ -35,6 +37,7 @@ _CATALOG: dict[str, Any] = {
 def _open_store(tmp_path: Path) -> Store:
     store = Store.open(tmp_path / "engine.sqlite3")
     state_schema.ensure(store)
+    supervision_schema.ensure(store)
     return store
 
 
@@ -845,5 +848,89 @@ def test_stale_build_error_exits_75(tmp_path: Path, monkeypatch: pytest.MonkeyPa
         with pytest.raises(SystemExit) as exc:
             keeper.run(passes=1, sleep=lambda _s: None)
         assert exc.value.code == 75
+    finally:
+        store.close()
+
+
+def test_keeper_clears_open_engine_fault_on_first_clean_pass_only(tmp_path: Path) -> None:
+    store = _open_store(tmp_path)
+    try:
+        with store.write(("state", "supervision")) as tx:
+            r_fault = UnitNotices.stopped(
+                tx,
+                {
+                    "manager": "system",
+                    "unit": "oc-engine.service",
+                    "meaning": "fault",
+                    "reason": "execution_failed",
+                    "source": "stop",
+                    "sender": "engine",
+                    "invocation_id": "inv-keep-1",
+                    "service_result": "watchdog",
+                    "exit_code": "killed",
+                    "exit_status": 6,
+                    "observed_at": 1000.0,
+                },
+            )
+        notified: list[str] = []
+        keeper = Keeper(
+            store,
+            clock=lambda: 1100.0,
+            notify=notified.append,
+            halt_lock_path=tmp_path / "no-halt.lock",
+            launch_unit=lambda _cmd: None,
+            read_proc=lambda *_a, **_kw: "alive",
+            exts=_empty_exts(),
+            catalog=_CATALOG,
+        )
+        keeper.run(passes=2, sleep=lambda _s: None)
+        assert notified == ["READY=1", "WATCHDOG=1", "WATCHDOG=1"]
+        head = Room(store).unit_notice("system", "oc-engine.service")["data"]
+        assert head["meaning"] == "all_clear"
+        assert head["source"] == "completed_pass"
+        assert head["reason"] == "completed_pass"
+        clear_msgs = store.read("SELECT id, supersedes FROM messages WHERE key LIKE 'unit-notice:system:oc-engine.service:clear:%'")
+        assert len(clear_msgs) == 1
+        assert clear_msgs[0]["supersedes"] == r_fault["message_id"]
+    finally:
+        store.close()
+
+
+def test_keeper_does_not_clear_open_engine_fault_on_error_pass(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    store = _open_store(tmp_path)
+    try:
+        with store.write(("state", "supervision")) as tx:
+            r_fault = UnitNotices.stopped(
+                tx,
+                {
+                    "manager": "system",
+                    "unit": "oc-engine.service",
+                    "meaning": "fault",
+                    "reason": "execution_failed",
+                    "source": "stop",
+                    "sender": "engine",
+                    "invocation_id": "inv-keep-err",
+                    "service_result": "watchdog",
+                    "exit_code": "killed",
+                    "exit_status": 6,
+                    "observed_at": 1000.0,
+                },
+            )
+        mail = Mail(store, clock=lambda: 1100.0)
+        monkeypatch.setattr(
+            mail,
+            "step",
+            lambda **_kw: {"settled": [], "returned": [], "picked": [], "launched": [], "settlers_launched": [], "errors": ["injected-err"]},
+        )
+        notified: list[str] = []
+        keeper = Keeper(store, mail=mail, clock=lambda: 1100.0, notify=notified.append)
+        keeper.run(passes=1, sleep=lambda _s: None)
+        assert notified == ["READY=1"]
+        head = Room(store).unit_notice("system", "oc-engine.service")["data"]
+        assert head["meaning"] == "fault"
+        assert head["message_id"] == r_fault["message_id"]
     finally:
         store.close()

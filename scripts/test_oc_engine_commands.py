@@ -19,11 +19,13 @@ from engine.state import CoreExtensions
 from engine.state import messages as state_messages
 from engine.state import schema as state_schema
 from engine.store import Store
+from engine.supervision import schema as supervision_schema
 
 
 def _open_store(tmp_path: Path) -> Store:
     store = Store.open(tmp_path / "engine.sqlite3")
     state_schema.ensure(store)
+    supervision_schema.ensure(store)
     return store
 
 
@@ -516,7 +518,7 @@ def test_infra_watch_reads_declared_list_only_each_on_its_owners_manager(tmp_pat
         assert res["ok"] is True
         expected = [(u.name, u.manager == "user") for u in oc_engine.WATCHED_UNITS]
         assert seen == expected
-        assert ("oc-phone-links.service", True) in seen
+        assert ("oc-phone-links.service", False) in seen
         assert ("usage-db-sample.timer", True) in seen
         assert ("usage-db-backup.service", True) in seen
         assert ("oc-engine.service", False) in seen
