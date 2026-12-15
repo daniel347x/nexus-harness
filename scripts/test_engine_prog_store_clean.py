@@ -1,8 +1,4 @@
-"""Unit 5 checkpoints 5d and 5h tests: prog.records Step 3, pure-syntax oc_records_check, and clean ProgRecords.
-
-Pending later Unit 5 checkpoint (not stubbed here):
-- ``::test_cards_step2_drops_kind_running_and_digest`` (checkpoint 5c)
-"""
+"""Unit 5 retained store checks: records step 3, cards step 2, syntax checks and clean ProgRecords."""
 from __future__ import annotations
 
 import inspect
@@ -541,7 +537,7 @@ def test_no_mail_or_has_table_in_prog_store(tmp_path):
         assert versions == {
             "prog.records": 3,
             "prog.boom": 2,
-            "prog.cards": 1,
+            "prog.cards": 2,
             "prog.reports": 1,
         }
         # Idempotent re-call hits Store.schema's WO-2 no-op fast path.
@@ -572,4 +568,41 @@ def test_no_mail_or_has_table_in_prog_store(tmp_path):
         else:
             rec_v3 = ProgRecords(fresh).put_typed_record("[ap:P5H003]", "tether", "r1", bodies["tether"])
             assert rec_v3.version == 1
+
+
+def test_cards_step2_drops_kind_running_and_digest(tmp_path):
+    from engine.prog import cards
+    with Store.open(tmp_path / "cards.sqlite3") as store:
+        # Reconstruct the shipped v1 table shape for a genuine upgrade, not a production fallback.
+        v1 = list(cards.CARDS_SCHEMA[0])
+        v1[0] = v1[0].replace("purpose_text TEXT", "kind TEXT NOT NULL, purpose_text TEXT")
+        v1[0] = v1[0].replace("('done','halted')", "('done','halted','running')")
+        v1[0] = v1[0].replace("updated_at REAL NOT NULL", "last_rendered_sha256 TEXT, updated_at REAL NOT NULL")
+        store.schema(cards.SCHEMA_NAME, (tuple(v1) + ("CREATE TABLE prog_cards_meta(key TEXT, value TEXT)",),))
+        with store.write("prog") as tx:
+            for core, state in (("OLD001", "running"), ("OLD002", "halted"), ("OLD003", "done")):
+                tx.execute("INSERT INTO prog_cards(program, kind, card_ap, purpose_text, result_state, "
+                           "last_rendered_sha256, updated_at, version) VALUES (?, 'quick', '[ap:PAGE01]', "
+                           "'Keep the prose', ?, 'obsolete', 123.0, 7)", (f"[ap:{core}]", state))
+            tx.execute("INSERT INTO prog_owed VALUES ('[ap:OLD001]', 'item', 'decision', 'Keep Owed', "
+                       "'open', 'batch', NULL, 1.0, 2.0, 3)")
+            tx.execute("INSERT INTO prog_owed_owners VALUES ('[ap:OLD001]', 'item', 'dan')")
+        assert cards.ensure(store) == 2
+        columns = {r["name"] for r in store.read("PRAGMA table_info(prog_cards)")}
+        assert "kind" not in columns and "last_rendered_sha256" not in columns
+        assert store.read("SELECT name FROM sqlite_master WHERE name = 'prog_cards_meta'") == []
+        assert tuple(store.read("SELECT version, min_writer_version, min_reader_version "
+                                "FROM engine_schema WHERE name = 'prog.cards'")[0]) == (2, 2, 2)
+        rows = store.read("SELECT * FROM prog_cards ORDER BY program")
+        assert [r["result_state"] for r in rows] == [None, "halted", "done"]
+        assert all(r["purpose_text"] == "Keep the prose" and r["version"] == 7 and r["card_ap"] == "[ap:PAGE01]"
+                   for r in rows)
+        assert store.read("SELECT * FROM prog_owed")[0]["version"] == 3
+        assert store.read("SELECT * FROM prog_owed_owners")[0]["actor"] == "dan"
+        with sqlite3.connect(tmp_path / "cards.sqlite3") as raw:
+            assert raw.execute("PRAGMA foreign_key_check").fetchall() == []
+        assert not any("RENAME" in statement for step in cards.CARDS_SCHEMA for statement in step)
+        with pytest.raises(sqlite3.IntegrityError):
+            with store.write("prog") as tx:
+                tx.execute("UPDATE prog_cards SET result_state = 'running'")
 
