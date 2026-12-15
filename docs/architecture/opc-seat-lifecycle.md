@@ -1,10 +1,43 @@
 # Seat lifecycle architecture
 
 - **Beacon slice tag:** `opc-seat-lifecycle`
-- **Contract:** P3 `[ap:Y1I5DT]` rev 2.5, W1; build records `[ap:BP7FXY]`, `[ap:1NTTH4]`, and `[ap:BQENZD]` (P3 W1+W2 landed on `main` after `card1` went live in all three stores alongside H2 and E2.1).
-- **Scope:** How callers learn a seat's lifecycle, occupancy, or send-admission state across all three backends — Claude Code (`cc-`), OpenCode (`ses_`), and Antigravity/Neon (`agy-`) — converging on one deep lifecycle module (`scripts/seat_turn.py`) and one non-blocking CLI (`oc.sh seat state ‹id› [--json]`), while keeping writer-exclusion occupancy (`oc_agy.socket_occupied`) and send-admission gating (`antigravity.idle_blocker` / `oc_steer.agy_gate`) cleanly separated as distinct invariants.
+- **Current committed Before (`d2/part2` `b39b91edf`, tree `42aef8e7a5ab37686349bfc4be84aaceb4177b3e`):** Unit 2 2b/2c built the first-class `sessions` state writers (`scripts/engine/state/sessions.py`), three-value OS process oracle (`scripts/engine/state/process.py`), static extension registry (`CoreExtensions` / `load_extension_fillers` for `X1–X10, X12–X15`; `X11` core; **no `X16`/`X17` or F8 tables yet**), and read-only `Room` I-4 (`scripts/engine/room.py`); Unit 8 8c deleted `scripts/engine/meta/*` and legacy `scripts/engine/seats/*` (keeping only `seats/__init__.py` and `seats/forks.py`). See §0 below for this committed Before; §1–§4 retain the pre-cutover `seat_turn` / `session_card` / host `card/1` baseline (noting `subgraph META` in §1 and `engine/meta/*` entries in §4 are deleted on `d2/part2`).
+- **Prior contract baseline (§1–§4):** P3 `[ap:Y1I5DT]` rev 2.5, W1; build records `[ap:BP7FXY]`, `[ap:1NTTH4]`, and `[ap:BQENZD]` (P3 W1+W2 landed on `main` after `card1` went live in all three stores alongside H2 and E2.1).
+- **Scope:** How callers learn and mutate a seat's lifecycle, occupancy, or send-admission state across all three backends — Claude Code (`cc-`), OpenCode (`ses_`), and Antigravity/Neon (`agy-`) — covering both the committed `d2/part2` core state-writer/Room/OS-process seam (§0) and the surviving `seat_turn.py` / `session_card.py` / host `card/1` seam (§1–§4).
 
-## Key
+---
+
+## 0. Current committed Before (`d2/part2` `b39b91edf`): `engine.state.sessions`, `read_process`, `CoreExtensions`, and `Room` I-4
+
+At `b39b91edf`, core session birth, seating, stop, close, generation advance, spawn/output commit, and socket declaration live in `scripts/engine/state/sessions.py` over `engine.sqlite3`'s 41-column `sessions` table (9 secondary indexes; `STATE_SCHEMA` in `scripts/engine/state/schema.py`), backed by `scripts/engine/state/process.py` (`read_process`: `alive | gone | not known` over `/proc/<pid>/stat` + kernel `boot_id`), `CoreExtensions` (`VALID_EXTENSION_INTERFACES = X1..X10, X12..X15`, `extension_fillers = []` in `config/field_ownership.toml`), and strictly read-only `Room` I-4 (`scripts/engine/room.py`). `sessions.next_generation` advances generation only and does not alter `program` or `socket`; `sessions.stop` checks Keep in-transaction via `Room(tx.store).marks(kind="keep", subject=f"program:{held_program}", tx=tx)` before quick-lead auto-seal; `sessions.declare_socket` writes `socket` once (`WHERE socket IS NULL`) with no extension hook yet. **No `X16` archive fence, `X17` reopen gate, or F8 archive table exists at `b39b91edf`** (unimplemented After; full Store/state/Keep details in [data map](opc-data-map.md)).
+
+```mermaid
+flowchart LR
+    subgraph STATE_WR["scripts/engine/state/sessions.py (@ b39b91edf · NO X16/X17)"]
+        PRE["pre_effect_start (OpenCode)<br/>F1/X1 on manager_fork · X12(pre_effect) · X1"]
+        START["start (41 core cols)<br/>F1/X1 on Claude &amp; manager_fork · core X11 ·<br/>X12(start/outcome) · X1(gate/record) ·<br/>post_create_refusal_mode → closed row + X6 + X12"]
+        SEAT["seat (5 authority cases, CAS)<br/>core X11 protected · X12(session_fence) ·<br/>first_input · carries · gone: ring · optional X6 · X2"]
+        STOP["stop (no-timeout level wait on passing covers)<br/>seal_write_modules() on done · already-covered no-op first ·<br/>CAS covered_seq · set_stance · quick-lead Room.marks(keep, tx=tx) → seal ·<br/>close/close_on_done → X6 · owes_work → X5"]
+        CLOSE["request_close (4 actors, expect_seat CAS) /<br/>close_failed_start ('claude-host') → X6"]
+        NGEN["next_generation (Claude/Neon CAS; program/socket unchanged)<br/>F1/X1 on Claude · drain/boot_id proof · X11 · carries · X1"]
+        HOST_WR["record_process (never writes boot_id) ·<br/>clear_run_scope_after_drain · record_output (X13) ·<br/>confirm_model · clear_model · declare_socket (CAS NULL; no hook)"]
+    end
+
+    subgraph ORACLE_D2["OS Process Oracle &amp; Read-Only Room I-4 (@ b39b91edf)"]
+        PROC["engine.state.process.read_process<br/>/proc/&lt;pid&gt;/stat + boot_id → alive | gone | not known"]
+        ROOM["Room (scripts/engine/room.py · Store.reader)<br/>session · seat · seat_holders · open_sessions ·<br/>session_by_{prefix,label} · sessions_born · session_chain ·<br/>session_owes_work (delegates to state.sessions.owes_work) · trim_facts"]
+        DB[("engine.sqlite3<br/>sessions (41 cols, 9 idx) · programs · messages · cutover")]
+    end
+
+    PRE & START & SEAT & STOP & CLOSE & NGEN & HOST_WR --> DB
+    DB --> ROOM
+    PROC --> ROOM
+    PROC -.->|"_holder_cannot_act"| SEAT
+```
+
+---
+
+## Key (pre-cutover `seat_turn` / `card/1` seam retained below)
 
 - **Single orthogonal oracle (`scripts/session_card.py`):** `assess` keeps lifecycle, work, process presence, strict settlement and collection separate. `seat_turn.TurnEnd` and its headline consume that reading and the sole imported `LIVE_PHASES`; a non-live turn never implies settled. `ended_class` / `return_phase` give return consumers the same ended/live/unknown vocabulary.
 - **Primary CLI (`oc.sh seat state ‹id› [--json]`):** Non-blocking stored-card verdict across Claude, OpenCode, and Antigravity (exit `0` for known phases including `gone`, `5` for `unknown`, `1` for `HandleError`). `read_state` reaches `turn_end`, then `session_card.phase` and the predicates; no caller-side backend phase adapter remains. It observes existing execution and does not start or stop it; Neon reads stored evidence without reconciliation or writes. `oc.sh seat info` calls `seat_turn.read_state` once, prints its canonical lifecycle headline after any independent OpenCode proxy observations, and delegates secondary diagnostics with `turn=turn`.

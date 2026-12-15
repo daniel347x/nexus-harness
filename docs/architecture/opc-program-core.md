@@ -7,15 +7,75 @@ Core records about a session (its lifetime class, its claims, its close and its
 forgetting). Native execution and reaping remain separate: see
 [seat lifecycle](opc-seat-lifecycle.md).
 
-Grounded against committed companion `erd/post-flip-train-s1` at `ef083cd7` (2026-12-10): the
-`origin/main` `a0cbe1d4` baseline plus the W3-A, W4-A, W4-B and W4-C train, including the
-lifecycle projection, orthogonal assessment, fail-closed `Room.holds`, read-only `Room` facade,
-`opc-room-api` caller migrations, NEXUS birth metadata, `seats_tenures` as the one tenure
-authority, and the landed W1-F3 policy and launch-blocker readers. These are source facts, not
-an attestation of the code loaded by resident services. The [data map](opc-data-map.md)
-reflects the same `ef083cd7` baseline.
+**Current committed Before (`d2/part2` `b39b91edff412b8e1b95f8e52ec2e11e3cdbdae4`, tree
+`42aef8e7a5ab37686349bfc4be84aaceb4177b3e`):** Unit 2 2b/2c, Unit 5, and Unit 8 8c replaced the legacy `Meta` /
+`seats_tenures` / `prog.bookkeeping` core layer on `d2/part2`:
+- **Deleted on `d2/part2`:** `scripts/engine/meta/*` (entire package deleted by Unit 8 8c), legacy
+  `scripts/engine/seats/*` (all modules deleted except `seats/__init__.py` and `seats/forks.py`),
+  `scripts/engine/prog/bookkeeping.py`, `scripts/engine/prog/bookkeeping_migrate.py`, `scripts/engine/prog/rows.py`,
+  and `scripts/engine/prog/migrate.py`. `scripts/engine/prog/store.py` (`ProgRecords`, `prog.records` v3) now owns only
+  the seven retained `EXTENDED_KINDS` in single-module `Store.write("prog")` transactions.
+- **Built and committed at `b39b91edf`:** `scripts/engine/state/schema.py` (`STATE_SCHEMA`: 4 core tables `programs`,
+  `sessions`, `messages`, `cutover`; 95 core managed fact cols + structural `cutover.id`; 18 secondary indexes;
+  `SCHEMA_CODE_VERSIONS["state"] = (1, "kept")`), `scripts/engine/identity.py` (`session_identity`, `attested_unit`,
+  `load_extension_fillers`) & `scripts/engine/state/__init__.py` (`CoreExtensions`, `BoundFillerContext`,
+  `require_executable_filler`, `seal_write_modules` over `config/field_ownership.toml` with `extension_fillers = []`
+  and `VALID_EXTENSION_INTERFACES = X1..X10, X12..X15`; `X11` is core), Unit 2 2c core writers in
+  `scripts/engine/state/{programs,sessions,messages}.py`, three-value OS process oracle
+  `scripts/engine/state/process.py`, and Unit 2 2b strictly read-only `Room` I-4 (`scripts/engine/room.py`).
+- **Unimplemented After (not built at `b39b91edf`):** F8 archive tables (`archive_operations`, `archived_programs`,
+  etc.) and core hooks `X16` / `X17` do not exist yet. In `programs.reopen`, `lifecycle == 'open'` currently returns a
+  no-op before `X12(phase='program_fence')`, and `Store._enforce_writer_floors` inside outermost `Store.write` checks
+  all row names against `SCHEMA_CODE_VERSIONS` plus positive `min_writer_version` for `"engine"` and `wanted` modules
+  only (see [data map](opc-data-map.md)).
 
-## The independent facts
+## Current committed Before (`d2/part2` `b39b91edf`): core state writers, `CoreExtensions`, and `Room` I-4
+
+```mermaid
+flowchart TD
+    subgraph ID_REG["Identity &amp; Static Extension Registry (b39b91edf)"]
+        TOML["config/field_ownership.toml<br/>9 non_session_actors (job:* only)<br/>95 static plane='managed' [[fields]] rows<br/>extension_fillers = [] · message_key_families = []"]
+        IDENT["engine.identity<br/>session_identity · attested_unit · load_extension_fillers()"]
+        EXT["engine.state.CoreExtensions (immutable)<br/>VALID_EXTENSION_INTERFACES = X1..X10, X12..X15 (X11 core; NO X16/X17)<br/>BoundFillerContext.return_waiting · seal_write_modules()"]
+        TOML --> IDENT --> EXT
+    end
+
+    subgraph CORE_WR["Core Single-Owner Writers (scripts/engine/state/ · NO X16/X17)"]
+        PRG_W["programs.py:<br/>birth · declare_kind · promote · set_exclusions · set_pause ·<br/>declare_notes_ap · set_pointers · set_stance ·<br/>seal (seal_write_modules, X6, X7) ·<br/>reopen (open no-op BEFORE X12 program_fence; no X17)"]
+        SES_W["sessions.py:<br/>check_caller · holds · owes_work · core X11 ·<br/>pre_effect_start (F1/X1, X12) · start (F1/X1, X11, X12, refusal→X6/X12) ·<br/>seat (5 cases, X11, X12, X6, X2) · stop (Room.marks(keep, tx=tx), X6, X5) ·<br/>request_close (X6) · next_generation (F1/X1, X11; program/socket unchanged) ·<br/>record_process · record_output (X13) · declare_socket (CAS NULL; no hook)"]
+        MSG_W["messages.py:<br/>insert_message (X12 ring fence, X14 wake/record, sealed→returned) ·<br/>send_message (called by Mail.send) · carry · notice ·<br/>mark_restored · drop_body · withdraw_waiting · resolve_not_known (F1/X15)"]
+    end
+
+    subgraph STORE["engine.sqlite3 (Store.py: 12 kept incl. state:1 &amp; prog.records:3 + 21 retired)"]
+        S_TAB[("Core state tables (STATE_SCHEMA; zero F8 tables)<br/>programs (21) · sessions (41, 9 idx) · messages (31, 9 idx) · cutover (id=1)")]
+        P_TAB[("Kept subsystems:<br/>prog_records (7 EXTENDED_KINDS) · prog_{boom,cards,reports} ·<br/>mark_* · alloc_* · desk_* · relay_* · seats_fork_* · warm_bases")]
+    end
+
+    subgraph READ["Room I-4 Read-Only Authority (scripts/engine/room.py)"]
+        ROOM["Room (Store.reader · check_reader_floors on every @_query)<br/>program · program_kind · programs · session · seat · seat_holders ·<br/>open_sessions · session_by_{prefix,label} · sessions_born · session_chain ·<br/>session_owes_work (delegates to state.sessions.owes_work) ·<br/>message* · rings · cutover · trim_facts · marks(tx=)"]
+        PROC["engine.state.process.read_process (alive | gone | not known)"]
+        PROC -.-> ROOM
+    end
+
+    IDENT --> PRG_W & SES_W & MSG_W
+    EXT --> PRG_W & SES_W & MSG_W
+    PRG_W & SES_W & MSG_W -->|"Store.write('state' | ('alloc','state'))"| S_TAB
+    S_TAB & P_TAB --> ROOM
+    P_TAB -.->|"in-tx Keep check (stop)"| SES_W
+```
+
+---
+
+## Historical pre-Destination-2 baseline (`ef083cd7`) — retained for non-migrated surfaces
+
+*Historical note:* everything below this line was grounded against committed companion `erd/post-flip-train-s1` at
+`ef083cd7` (2026-12-10: `origin/main` `a0cbe1d4` plus W3-A, W4-A, W4-B, W4-C, and W1-F3). On `d2/part2` at
+`b39b91edf`, `scripts/engine/meta/*`, legacy `scripts/engine/seats/*` (`tenures`, `watch`, `address`, `mirror`, etc.),
+and `prog/bookkeeping.py` / `prog/rows.py` have been **deleted** (replaced by `engine/state/*` and `Room` I-4 drawn
+above). Keep the sections below strictly as historical reference for unmigrated scripts and record-kind background;
+never read them as current `engine/state` reality.
+
+### The independent facts (historical `ef083cd7`)
 
 ```mermaid
 flowchart TD
