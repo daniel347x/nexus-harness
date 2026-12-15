@@ -534,7 +534,7 @@ def test_two_static_pairs_admitted_any_other_set_refused():
     try:
         assert ensure_state(store) == 1
         assert store.schema("desk", DESK_SCHEMA) == 3
-        assert store.schema("alloc", ALLOC_SCHEMA) == 3
+        assert store.schema("alloc", ALLOC_SCHEMA) == 4
         assert store.schema("mark", MARK_SCHEMA) == 2
 
         # 1. ("desk", "state") writes desk_counters + messages atomically, admits subset nesting,
@@ -571,8 +571,8 @@ def test_two_static_pairs_admitted_any_other_set_refused():
         #    and refuses mark_meta with WriteRefused rolling back both tables.
         with store.write(("alloc", "state")) as tx:
             tx.execute(
-                "INSERT INTO alloc_program_policy(program, source, updated_by, updated_at) "
-                "VALUES ('[ap:PAIR01]', 'seed', 'cc-1', 1.0)"
+                "INSERT INTO alloc_program_policy(program, state, updated_by, updated_at, version) "
+                "VALUES ('[ap:PAIR01]', 'active', 'cc-1', 1.0, 1)"
             )
             tx.execute(
                 'INSERT INTO messages(key, kind, "to", wake, delivery, created_at, state, claims) '
@@ -580,8 +580,8 @@ def test_two_static_pairs_admitted_any_other_set_refused():
             )
             with store.write("alloc") as inner_alloc:
                 inner_alloc.execute(
-                    "INSERT INTO alloc_program_policy(program, source, updated_by, updated_at) "
-                    "VALUES ('[ap:PAIR02]', 'seed', 'cc-1', 2.0)"
+                    "INSERT INTO alloc_program_policy(program, state, updated_by, updated_at, version) "
+                    "VALUES ('[ap:PAIR02]', 'active', 'cc-1', 2.0, 1)"
                 )
             with store.write("state") as inner_state:
                 inner_state.execute(
@@ -599,8 +599,8 @@ def test_two_static_pairs_admitted_any_other_set_refused():
         with pytest.raises(WriteRefused):
             with store.write(("alloc", "state")) as tx:
                 tx.execute(
-                    "INSERT INTO alloc_program_policy(program, source, updated_by, updated_at) "
-                    "VALUES ('[ap:PAIRRB]', 'seed', 'cc-1', 3.0)"
+                    "INSERT INTO alloc_program_policy(program, state, updated_by, updated_at, version) "
+                    "VALUES ('[ap:PAIRRB]', 'active', 'cc-1', 3.0, 1)"
                 )
                 tx.execute(
                     'INSERT INTO messages(key, kind, "to", wake, delivery, created_at, state, claims) '

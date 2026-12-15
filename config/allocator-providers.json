@@ -77,7 +77,6 @@
   ],
   "defaults": {
     "claude_reserve_points_a_day": 10,
-    "openrouter_dollars_a_day": 20,
     "landing_aim": 0.95,
     "hard_cap": 1.0
   },

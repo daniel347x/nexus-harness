@@ -201,21 +201,20 @@ def test_no_no_chinese_projected(tmp_path: Path, monkeypatch: pytest.MonkeyPatch
         with store.write("alloc") as tx:
             tx.execute(
                 "INSERT INTO alloc_ladders("
-                "ladder_id, scope_kind, scope_key, ladder_name, roles_json, enabled, pinned, no_chinese, "
-                "version, updated_at, updated_by, source"
-                ") VALUES ('lad-1', 'global', '*', 'implementer', '[\"worker\"]', 1, 0, 1, 1, ?, 'mgr', 'seed')",
+                "ladder_id, scope_kind, scope_key, ladder_name, roles_json, enabled, pinned, "
+                "version, updated_at, updated_by"
+                ") VALUES ('lad-1', 'global', '*', 'implementer', '[\"worker\"]', 1, 0, 1, ?, 'mgr')",
                 (now,),
             )
             tx.executemany(
                 "INSERT INTO alloc_ladder_rungs("
-                "ladder_id, tier, ordinal, agent, model, effort, account, route_pool, cash_route_ok, banned"
-                ") VALUES ('lad-1', ?, ?, ?, 'm', 'high', '', '', ?, ?)",
+                "ladder_id, tier, ordinal, agent, model, effort, account, route_pool, banned"
+                ") VALUES ('lad-1', ?, ?, ?, 'm', 'high', '', '', ?)",
                 [
-                    ("preferred", 0, "ag-pref", 1, 0),
-                    ("preferred", 1, "ag-banned", 0, 1),
-                    ("acceptable", 0, "ag-acc", 0, 0),
-                    ("last_resort", 0, "ag-last", 1, 0),
-                    ("company_facing", 0, "ag-cf", 0, 0),
+                    ("preferred", 0, "ag-pref", 0),
+                    ("preferred", 1, "ag-banned", 1),
+                    ("acceptable", 0, "ag-acc", 0),
+                    ("last_resort", 0, "ag-last", 0),
                 ],
             )
         prog_uuid = "22222222-3333-4444-5555-666666666666"
@@ -376,10 +375,10 @@ def test_allocator_requires_program_and_null_fields():
         with store.write("alloc") as tx:
             tx.execute(
                 "INSERT INTO alloc_program_policy("
-                "program, state, closed_families, role_seats, extra_seats, line_summary, lines_cap, "
-                "source, updated_by, updated_at, version"
-                ") VALUES ('[ap:ALC001]', 'active', '[\"deepseek\"]', '{\"worker\": 2}', '[\"legacy\"]', "
-                "NULL, NULL, 'seed', 'mgr', ?, 3)",
+                "program, state, closed_families, role_seats, line_summary, lines_cap, "
+                "updated_by, updated_at, version"
+                ") VALUES ('[ap:ALC001]', 'active', '[\"deepseek\"]', '{\"worker\": 2}', "
+                "NULL, NULL, 'mgr', ?, 3)",
                 (now,),
             )
 
@@ -417,15 +416,18 @@ def test_allocator_holds_owner_seat_created_by():
         now = time.time()
         with store.write("alloc") as tx:
             tx.execute(
-                "INSERT INTO alloc_queue(queue_key, program, updated_at, updated_by, source) "
-                "VALUES ('q-1', '[ap:HLD001]', ?, 'mgr', 'seed')",
+                "INSERT INTO alloc_queue("
+                "queue_key, program, words, note, class, care, state, unlined, audit_final, "
+                "start_cmd_json, sort_order, version, updated_at, updated_by"
+                ") VALUES ('q-1', '[ap:HLD001]', '', '', 'important', 'flexible', 'active', 0, 0, '[]', 0, 1, ?, 'mgr')",
                 (now,),
             )
             tx.execute(
                 "INSERT INTO alloc_holds("
-                "hold_id, queue_key, program, state, owner_kind, held_at, release_kind, "
-                "reason_text, updated_at, updated_by"
-                ") VALUES ('h-1', 'q-1', '[ap:HLD001]', 'active', 'manager', ?, 'manual', 'wait', ?, 'mgr')",
+                "hold_id, queue_key, program, state, owner_seat, created_by, held_at, release_kind, "
+                "reason_text, version, updated_at, updated_by"
+                ") VALUES ('h-1', 'q-1', '[ap:HLD001]', 'active', 'role:primary', 'sess-mgr-1', ?, 'manual', "
+                "'wait', 1, ?, 'mgr')",
                 (now, now),
             )
             tx.execute(
@@ -437,23 +439,9 @@ def test_allocator_holds_owner_seat_created_by():
         assert res["ok"] is True and len(res["items"]) == 1
         item = res["items"][0]
         assert "owner_kind" not in item
-        assert item["owner_seat"] is None
-        assert item["created_by"] is None
+        assert item["owner_seat"] == "role:primary"
+        assert item["created_by"] == "sess-mgr-1"
         assert item["blockers"] == ["[ap:BLK001]"]
-
-        # When U6-P6's owner_seat / created_by columns exist, project stored values verbatim while stripping owner_kind.
-        with store.write("alloc") as tx:
-            tx.execute("ALTER TABLE alloc_holds ADD COLUMN owner_seat TEXT")
-            tx.execute("ALTER TABLE alloc_holds ADD COLUMN created_by TEXT")
-            tx.execute(
-                "UPDATE alloc_holds SET owner_seat = 'role:primary', created_by = 'sess-mgr-1' WHERE hold_id = 'h-1'"
-            )
-        res2 = room.allocator_holds(program="[ap:HLD001]")
-        assert res2["ok"] is True
-        item2 = res2["items"][0]
-        assert "owner_kind" not in item2
-        assert item2["owner_seat"] == "role:primary"
-        assert item2["created_by"] == "sess-mgr-1"
     finally:
         store.close()
 

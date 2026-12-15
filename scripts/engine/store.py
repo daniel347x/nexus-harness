@@ -59,7 +59,7 @@ SCHEMA_CODE_VERSIONS: dict[str, tuple[int, str]] = {
     "state": (1, "kept"),
     "seats.forks": (1, "kept"),
     "desk": (3, "kept"),
-    "alloc": (3, "kept"),
+    "alloc": (4, "kept"),
     "mark": (2, "kept"),
     "prog.records": (3, "kept"),
     "prog.boom": (2, "kept"),
