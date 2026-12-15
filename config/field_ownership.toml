@@ -8,8 +8,14 @@
 # blocking C7 hold routed to Units 3 and 9 (never a cut) because its current
 # entrypoints spawn claude_host.py serve and claude -p inside its own cgroup.
 
-extension_fillers = []
 message_key_families = []
+
+# F6 Desk-flow extension filler (LOCK [ap:HFMW0X], Design §5.4 rev 37c, zero message_key_families).
+[[extension_fillers]]
+piece = "F6"
+factory = "engine.desk.fillers:build_f6_fillers"
+interfaces = ["X8", "X14", "X18"]
+store_modules = ["desk"]
 
 [[non_session_actors]]
 id = "job:oc-boom"
@@ -1101,3 +1107,677 @@ table = "sessions"
 column = "pool_read"
 owner_script = "F3 X1(phase='record')"
 moment = "at session start or resume inside sessions.start or next_generation state transaction recording pool-read evidence alongside pool (nullable, zero SQL default)"
+
+# ------------------------------------------------------------------------------
+# F6 Desk-flow managed table ownership rows (LOCK [ap:HFMW0X], Design §5.4 rev 37c, U8-P8).
+# Module "desk" v4 tables: desk_relays, desk_runs, desk_run_items, desk_rulings,
+# desk_ruling_bodies, desk_ruling_notes, desk_ruling_evidence, desk_ruling_fates,
+# desk_modes, desk_counters, desk_seq_log. Zero core tables/columns/indexes added.
+# ------------------------------------------------------------------------------
+
+# --- desk_relays ---
+
+[[fields]]
+block = "engine.desk.desk_relays"
+field = "id"
+plane = "managed"
+table = "desk_relays"
+column = "id"
+owner_script = "engine.desk.store.Desk.{record_inbox_relay,commit_ruling,finish_run,relay_from_primary}"
+moment = "assigned on insert in atomic (desk, state) custody transfer transaction"
+
+[[fields]]
+block = "engine.desk.desk_relays"
+field = "root_message_id"
+plane = "managed"
+table = "desk_relays"
+column = "root_message_id"
+owner_script = "engine.desk.store.Desk.{record_inbox_relay,commit_ruling,finish_run,relay_from_primary}"
+moment = "at custody transfer insert from root_of(source)"
+
+[[fields]]
+block = "engine.desk.desk_relays"
+field = "source_message_id"
+plane = "managed"
+table = "desk_relays"
+column = "source_message_id"
+owner_script = "engine.desk.store.Desk.{record_inbox_relay,commit_ruling,finish_run,relay_from_primary}"
+moment = "at custody transfer insert naming the delivered message being relayed or transferred"
+
+[[fields]]
+block = "engine.desk.desk_relays"
+field = "relay_message_id"
+plane = "managed"
+table = "desk_relays"
+column = "relay_message_id"
+owner_script = "engine.desk.store.Desk.{record_inbox_relay,commit_ruling,finish_run,relay_from_primary}"
+moment = "at custody transfer insert from the Mail.send row committed in the same (desk, state) transaction"
+
+[[fields]]
+block = "engine.desk.desk_relays"
+field = "from_seat"
+plane = "managed"
+table = "desk_relays"
+column = "from_seat"
+owner_script = "engine.desk.store.Desk.{record_inbox_relay,commit_ruling,finish_run,relay_from_primary}"
+moment = "at custody transfer insert naming the prior custodian seat"
+
+[[fields]]
+block = "engine.desk.desk_relays"
+field = "to_seat"
+plane = "managed"
+table = "desk_relays"
+column = "to_seat"
+owner_script = "engine.desk.store.Desk.{record_inbox_relay,commit_ruling,finish_run,relay_from_primary}"
+moment = "at custody transfer insert naming the new custodian seat"
+
+[[fields]]
+block = "engine.desk.desk_relays"
+field = "transfer_kind"
+plane = "managed"
+table = "desk_relays"
+column = "transfer_kind"
+owner_script = "engine.desk.store.Desk.{record_inbox_relay,commit_ruling,finish_run,relay_from_primary}"
+moment = "at custody transfer insert from closed six-value set (inbox_relay, escalate, ruling_to_manager, ruling_to_program, primary_relay, primary_revision)"
+
+[[fields]]
+block = "engine.desk.desk_relays"
+field = "relayed_by"
+plane = "managed"
+table = "desk_relays"
+column = "relayed_by"
+owner_script = "engine.desk.store.Desk.{record_inbox_relay,commit_ruling,finish_run,relay_from_primary}"
+moment = "at custody transfer insert from attested I-3 caller session id"
+
+[[fields]]
+block = "engine.desk.desk_relays"
+field = "relayed_at"
+plane = "managed"
+table = "desk_relays"
+column = "relayed_at"
+owner_script = "engine.desk.store.Desk.{record_inbox_relay,commit_ruling,finish_run,relay_from_primary}"
+moment = "at custody transfer insert as epoch seconds"
+
+[[fields]]
+block = "engine.desk.desk_relays"
+field = "run_id"
+plane = "managed"
+table = "desk_relays"
+column = "run_id"
+owner_script = "engine.desk.store.Desk.{commit_ruling,finish_run}"
+moment = "set for Desk-run transfers (ruling_to_manager, ruling_to_program, escalate); null for inbox_relay/primary_relay/primary_revision"
+
+[[fields]]
+block = "engine.desk.desk_relays"
+field = "seq"
+plane = "managed"
+table = "desk_relays"
+column = "seq"
+owner_script = "engine.desk.store.Desk.{record_inbox_relay,commit_ruling,finish_run,relay_from_primary}"
+moment = "at custody transfer insert as COALESCE(MAX(seq), 0) + 1 per root_message_id"
+
+# --- desk_runs ---
+
+[[fields]]
+block = "engine.desk.desk_runs"
+field = "run_id"
+plane = "managed"
+table = "desk_runs"
+column = "run_id"
+owner_script = "F6 X8 (engine.desk.fillers.x8_start_run)"
+moment = "at U2-P5 Tx2 Desk run start (or carried at v4 migration)"
+
+[[fields]]
+block = "engine.desk.desk_runs"
+field = "desk_label"
+plane = "managed"
+table = "desk_runs"
+column = "desk_label"
+owner_script = "F6 X8 (engine.desk.fillers.x8_start_run)"
+moment = "at U2-P5 Tx2 Desk run start from allocated Desk-NNN counter"
+
+[[fields]]
+block = "engine.desk.desk_runs"
+field = "desk_session"
+plane = "managed"
+table = "desk_runs"
+column = "desk_session"
+owner_script = "F6 X8 (engine.desk.fillers.x8_start_run)"
+moment = "at U2-P5 Tx2 Desk run start naming the fresh desk-run session W"
+
+[[fields]]
+block = "engine.desk.desk_runs"
+field = "dispatcher"
+plane = "managed"
+table = "desk_runs"
+column = "dispatcher"
+owner_script = "F6 X8 (engine.desk.fillers.x8_start_run)"
+moment = "at U2-P5 Tx2 Desk run start from attested role:desk/role:primary caller"
+
+[[fields]]
+block = "engine.desk.desk_runs"
+field = "state"
+plane = "managed"
+table = "desk_runs"
+column = "state"
+owner_script = "F6 X8; engine.desk.store.Desk.{finish_run,close_run}"
+moment = "open at X8 start; finished at finish_run; superseded at close_run"
+
+[[fields]]
+block = "engine.desk.desk_runs"
+field = "m1_message_id"
+plane = "managed"
+table = "desk_runs"
+column = "m1_message_id"
+owner_script = "F6 X8 (engine.desk.fillers.x8_start_run)"
+moment = "at U2-P5 Tx2 Desk run start from the M1 message id inserted in the same tx"
+
+[[fields]]
+block = "engine.desk.desk_runs"
+field = "escalate_message_id"
+plane = "managed"
+table = "desk_runs"
+column = "escalate_message_id"
+owner_script = "engine.desk.store.Desk.finish_run"
+moment = "at finish_run when escalations or for_dan items send desk-escalate:<run_id>"
+
+[[fields]]
+block = "engine.desk.desk_runs"
+field = "card_notice_message_id"
+plane = "managed"
+table = "desk_runs"
+column = "card_notice_message_id"
+owner_script = "engine.desk.store.Desk.{finish_run,close_run}"
+moment = "at finish_run or close_run when CARDS_OR_SHOWN_SQL matches and desk-cards:<run_id> is sent"
+
+[[fields]]
+block = "engine.desk.desk_runs"
+field = "for_dan_json"
+plane = "managed"
+table = "desk_runs"
+column = "for_dan_json"
+owner_script = "engine.desk.store.Desk.finish_run"
+moment = "at finish_run from declared --for-dan ids"
+
+[[fields]]
+block = "engine.desk.desk_runs"
+field = "started_at"
+plane = "managed"
+table = "desk_runs"
+column = "started_at"
+owner_script = "F6 X8 (engine.desk.fillers.x8_start_run)"
+moment = "at U2-P5 Tx2 Desk run start as epoch seconds"
+
+[[fields]]
+block = "engine.desk.desk_runs"
+field = "finished_at"
+plane = "managed"
+table = "desk_runs"
+column = "finished_at"
+owner_script = "engine.desk.store.Desk.{finish_run,close_run}"
+moment = "at finish_run or close_run as epoch seconds"
+
+[[fields]]
+block = "engine.desk.desk_runs"
+field = "why"
+plane = "managed"
+table = "desk_runs"
+column = "why"
+owner_script = "engine.desk.store.Desk.close_run"
+moment = "at close_run recording timed_out or superseded (or pre_c7 migration reason)"
+
+[[fields]]
+block = "engine.desk.desk_runs"
+field = "mode_by_program_json"
+plane = "managed"
+table = "desk_runs"
+column = "mode_by_program_json"
+owner_script = "F6 X8 (engine.desk.fillers.x8_start_run)"
+moment = "at U2-P5 Tx2 Desk run start recording snapshot of program modes"
+
+[[fields]]
+block = "engine.desk.desk_runs"
+field = "legacy_imported"
+plane = "managed"
+table = "desk_runs"
+column = "legacy_imported"
+owner_script = "F6 X8; engine.desk.schema"
+moment = "0 for live v4 runs; 1 for pre-C7 terminal history migrated by schema step 4"
+
+# --- desk_run_items ---
+
+[[fields]]
+block = "engine.desk.desk_run_items"
+field = "run_id"
+plane = "managed"
+table = "desk_run_items"
+column = "run_id"
+owner_script = "F6 X8 (engine.desk.fillers.x8_start_run)"
+moment = "at U2-P5 Tx2 Desk run start"
+
+[[fields]]
+block = "engine.desk.desk_run_items"
+field = "root_message_id"
+plane = "managed"
+table = "desk_run_items"
+column = "root_message_id"
+owner_script = "F6 X8 (engine.desk.fillers.x8_start_run)"
+moment = "at U2-P5 Tx2 Desk run start (unique while state='open')"
+
+[[fields]]
+block = "engine.desk.desk_run_items"
+field = "source_message_id"
+plane = "managed"
+table = "desk_run_items"
+column = "source_message_id"
+owner_script = "F6 X8 (engine.desk.fillers.x8_start_run)"
+moment = "at U2-P5 Tx2 Desk run start naming root_of(M-i) delivered to role:desk"
+
+[[fields]]
+block = "engine.desk.desk_run_items"
+field = "state"
+plane = "managed"
+table = "desk_run_items"
+column = "state"
+owner_script = "F6 X8; engine.desk.store.Desk.{finish_run,close_run}"
+moment = "open at X8 start; done at finish_run or close_run (when exited); released at close_run (when unexited)"
+
+[[fields]]
+block = "engine.desk.desk_run_items"
+field = "exit"
+plane = "managed"
+table = "desk_run_items"
+column = "exit"
+owner_script = "engine.desk.store.Desk.{commit_ruling,finish_run}"
+moment = "null at start; ruled at commit_ruling; escalated at finish_run"
+
+[[fields]]
+block = "engine.desk.desk_run_items"
+field = "ruling_id"
+plane = "managed"
+table = "desk_run_items"
+column = "ruling_id"
+owner_script = "engine.desk.store.Desk.commit_ruling"
+moment = "at commit_ruling binding the item to its committed DR ruling id"
+
+[[fields]]
+block = "engine.desk.desk_run_items"
+field = "prior_released_run_id"
+plane = "managed"
+table = "desk_run_items"
+column = "prior_released_run_id"
+owner_script = "F6 X8 (engine.desk.fillers.x8_start_run)"
+moment = "at U2-P5 Tx2 Desk run start from desk_run_items_root_released"
+
+# --- desk_rulings ---
+
+[[fields]]
+block = "engine.desk.desk_rulings"
+field = "ruling_id"
+plane = "managed"
+table = "desk_rulings"
+column = "ruling_id"
+owner_script = "engine.desk.store.Desk.commit_ruling"
+moment = "allocated at commit_ruling after delivery succeeds"
+
+[[fields]]
+block = "engine.desk.desk_rulings"
+field = "run_id"
+plane = "managed"
+table = "desk_rulings"
+column = "run_id"
+owner_script = "engine.desk.store.Desk.commit_ruling"
+moment = "at commit_ruling"
+
+[[fields]]
+block = "engine.desk.desk_rulings"
+field = "item_ref"
+plane = "managed"
+table = "desk_rulings"
+column = "item_ref"
+owner_script = "engine.desk.store.Desk.commit_ruling"
+moment = "at commit_ruling"
+
+[[fields]]
+block = "engine.desk.desk_rulings"
+field = "inbox_n"
+plane = "managed"
+table = "desk_rulings"
+column = "inbox_n"
+owner_script = "engine.desk.store.Desk.commit_ruling"
+moment = "at commit_ruling (nullable)"
+
+[[fields]]
+block = "engine.desk.desk_rulings"
+field = "program_ap"
+plane = "managed"
+table = "desk_rulings"
+column = "program_ap"
+owner_script = "engine.desk.store.Desk.commit_ruling"
+moment = "at commit_ruling"
+
+[[fields]]
+block = "engine.desk.desk_rulings"
+field = "outcome"
+plane = "managed"
+table = "desk_rulings"
+column = "outcome"
+owner_script = "engine.desk.store.Desk.commit_ruling"
+moment = "at commit_ruling"
+
+[[fields]]
+block = "engine.desk.desk_rulings"
+field = "state"
+plane = "managed"
+table = "desk_rulings"
+column = "state"
+owner_script = "engine.desk.store.Desk.{commit_ruling,record_fate}"
+moment = "active at commit_ruling; answered/confirmed/overruled/wiped at record_fate"
+
+[[fields]]
+block = "engine.desk.desk_rulings"
+field = "authority_rev"
+plane = "managed"
+table = "desk_rulings"
+column = "authority_rev"
+owner_script = "engine.desk.store.Desk.{commit_ruling,record_fate}"
+moment = "1 at commit_ruling; incremented at record_fate"
+
+[[fields]]
+block = "engine.desk.desk_rulings"
+field = "authority_actor"
+plane = "managed"
+table = "desk_rulings"
+column = "authority_actor"
+owner_script = "engine.desk.store.Desk.{commit_ruling,record_fate}"
+moment = "explicitly written at commit_ruling and record_fate (no SQL default)"
+
+[[fields]]
+block = "engine.desk.desk_rulings"
+field = "bar_json"
+plane = "managed"
+table = "desk_rulings"
+column = "bar_json"
+owner_script = "engine.desk.store.Desk.commit_ruling"
+moment = "at commit_ruling"
+
+[[fields]]
+block = "engine.desk.desk_rulings"
+field = "bar_met"
+plane = "managed"
+table = "desk_rulings"
+column = "bar_met"
+owner_script = "engine.desk.store.Desk.commit_ruling"
+moment = "at commit_ruling"
+
+[[fields]]
+block = "engine.desk.desk_rulings"
+field = "undoable"
+plane = "managed"
+table = "desk_rulings"
+column = "undoable"
+owner_script = "engine.desk.store.Desk.commit_ruling"
+moment = "at commit_ruling"
+
+[[fields]]
+block = "engine.desk.desk_rulings"
+field = "show_dan"
+plane = "managed"
+table = "desk_rulings"
+column = "show_dan"
+owner_script = "engine.desk.store.Desk.commit_ruling"
+moment = "at commit_ruling"
+
+[[fields]]
+block = "engine.desk.desk_rulings"
+field = "attention"
+plane = "managed"
+table = "desk_rulings"
+column = "attention"
+owner_script = "engine.desk.store.Desk.commit_ruling"
+moment = "at commit_ruling"
+
+[[fields]]
+block = "engine.desk.desk_rulings"
+field = "desk_label"
+plane = "managed"
+table = "desk_rulings"
+column = "desk_label"
+owner_script = "engine.desk.store.Desk.commit_ruling"
+moment = "at commit_ruling"
+
+[[fields]]
+block = "engine.desk.desk_rulings"
+field = "written_by"
+plane = "managed"
+table = "desk_rulings"
+column = "written_by"
+owner_script = "engine.desk.store.Desk.commit_ruling"
+moment = "at commit_ruling from attested desk-run caller session id"
+
+[[fields]]
+block = "engine.desk.desk_rulings"
+field = "written_at_ms"
+plane = "managed"
+table = "desk_rulings"
+column = "written_at_ms"
+owner_script = "engine.desk.store.Desk.commit_ruling"
+moment = "at commit_ruling in epoch milliseconds"
+
+[[fields]]
+block = "engine.desk.desk_rulings"
+field = "written_day"
+plane = "managed"
+table = "desk_rulings"
+column = "written_day"
+owner_script = "engine.desk.store.Desk.commit_ruling"
+moment = "at commit_ruling as UTC YYYY-MM-DD"
+
+[[fields]]
+block = "engine.desk.desk_rulings"
+field = "root_message_id"
+plane = "managed"
+table = "desk_rulings"
+column = "root_message_id"
+owner_script = "engine.desk.store.Desk.commit_ruling"
+moment = "at commit_ruling naming the claimed item's root message id"
+
+[[fields]]
+block = "engine.desk.desk_rulings"
+field = "deliver"
+plane = "managed"
+table = "desk_rulings"
+column = "deliver"
+owner_script = "engine.desk.store.Desk.commit_ruling"
+moment = "at commit_ruling from explicit --deliver (answer, to-program, to-manager, recorded)"
+
+[[fields]]
+block = "engine.desk.desk_rulings"
+field = "answer_message_id"
+plane = "managed"
+table = "desk_rulings"
+column = "answer_message_id"
+owner_script = "engine.desk.store.Desk.commit_ruling"
+moment = "at commit_ruling when deliver='answer' commits its answer/revision message"
+
+[[fields]]
+block = "engine.desk.desk_rulings"
+field = "found_answer_id"
+plane = "managed"
+table = "desk_rulings"
+column = "found_answer_id"
+owner_script = "engine.desk.store.Desk.commit_ruling"
+moment = "at commit_ruling when deliver='recorded' on an ask names verified --answer-found"
+
+[[fields]]
+block = "engine.desk.desk_rulings"
+field = "revises"
+plane = "managed"
+table = "desk_rulings"
+column = "revises"
+owner_script = "engine.desk.store.Desk.commit_ruling"
+moment = "at commit_ruling when --revises DR-prior is supplied"
+
+[[fields]]
+block = "engine.desk.desk_rulings"
+field = "ruling_message_id"
+plane = "managed"
+table = "desk_rulings"
+column = "ruling_message_id"
+owner_script = "engine.desk.store.Desk.commit_ruling"
+moment = "at commit_ruling when deliver='to-program' or 'to-manager' sends its steer/notice message"
+
+[[fields]]
+block = "engine.desk.desk_rulings"
+field = "report_ap"
+plane = "managed"
+table = "desk_rulings"
+column = "report_ap"
+owner_script = "engine.desk.store.Desk.record_report_ap"
+moment = "sole writer at oc.sh desk explain --write-report after point.capture returns handle"
+
+[[fields]]
+block = "engine.desk.desk_rulings"
+field = "grill_json"
+plane = "managed"
+table = "desk_rulings"
+column = "grill_json"
+owner_script = "engine.desk.store.Desk.commit_ruling"
+moment = "at commit_ruling recording {used, proxy_session, rounds}"
+
+[[fields]]
+block = "engine.desk.desk_rulings"
+field = "pre_c7_report"
+plane = "managed"
+table = "desk_rulings"
+column = "pre_c7_report"
+owner_script = "engine.desk.schema"
+moment = "populated once read-only at schema step 4 from pre-C7 report columns; never written post-C7"
+
+[[fields]]
+block = "engine.desk.desk_rulings"
+field = "legacy_imported"
+plane = "managed"
+table = "desk_rulings"
+column = "legacy_imported"
+owner_script = "engine.desk.store.Desk.commit_ruling; engine.desk.schema"
+moment = "0 for live v4 rulings; 1 for pre-C7 migrated rulings"
+
+[[fields]]
+block = "engine.desk.desk_rulings"
+field = "updated_seq"
+plane = "managed"
+table = "desk_rulings"
+column = "updated_seq"
+owner_script = "engine.desk.store.Desk.{commit_ruling,record_fate,record_report_ap}"
+moment = "monotonically assigned from desk_counters.ruling_seq on every ruling mutation"
+
+[[fields]]
+block = "engine.desk.desk_rulings"
+field = "updated_at_ms"
+plane = "managed"
+table = "desk_rulings"
+column = "updated_at_ms"
+owner_script = "engine.desk.store.Desk.{commit_ruling,record_fate,record_report_ap}"
+moment = "epoch milliseconds updated alongside updated_seq"
+
+# --- desk_ruling_bodies / notes / evidence / fates / modes / counters / seq_log ---
+
+[[fields]]
+block = "engine.desk.desk_ruling_bodies"
+field = "ruling_id"
+plane = "managed"
+table = "desk_ruling_bodies"
+column = "ruling_id"
+owner_script = "engine.desk.store.Desk.commit_ruling"
+moment = "at commit_ruling alongside desk_rulings body fields"
+
+[[fields]]
+block = "engine.desk.desk_ruling_notes"
+field = "ruling_id"
+plane = "managed"
+table = "desk_ruling_notes"
+column = "ruling_id"
+owner_script = "engine.desk.store.Desk.commit_ruling"
+moment = "at commit_ruling alongside normalized ruling notes"
+
+[[fields]]
+block = "engine.desk.desk_ruling_evidence"
+field = "ruling_id"
+plane = "managed"
+table = "desk_ruling_evidence"
+column = "ruling_id"
+owner_script = "engine.desk.store.Desk.commit_ruling"
+moment = "at commit_ruling alongside normalized ruling evidence rows"
+
+[[fields]]
+block = "engine.desk.desk_ruling_fates"
+field = "ruling_id"
+plane = "managed"
+table = "desk_ruling_fates"
+column = "ruling_id"
+owner_script = "engine.desk.store.Desk.record_fate"
+moment = "at record_fate appending immutable fate audit rows"
+
+[[fields]]
+block = "engine.desk.desk_modes"
+field = "scope"
+plane = "managed"
+table = "desk_modes"
+column = "scope"
+owner_script = "engine.desk.store.Desk.set_mode"
+moment = "at attested role:primary/role:desk set_mode (no 'schema' seed row)"
+
+[[fields]]
+block = "engine.desk.desk_modes"
+field = "bar_json"
+plane = "managed"
+table = "desk_modes"
+column = "bar_json"
+owner_script = "engine.desk.store.Desk.set_mode"
+moment = "at attested set_mode"
+
+[[fields]]
+block = "engine.desk.desk_modes"
+field = "grill_mode"
+plane = "managed"
+table = "desk_modes"
+column = "grill_mode"
+owner_script = "engine.desk.store.Desk.set_mode"
+moment = "at attested set_mode (auto, required, off)"
+
+[[fields]]
+block = "engine.desk.desk_modes"
+field = "set_by"
+plane = "managed"
+table = "desk_modes"
+column = "set_by"
+owner_script = "engine.desk.store.Desk.set_mode"
+moment = "at attested set_mode from caller session id"
+
+[[fields]]
+block = "engine.desk.desk_modes"
+field = "set_at_ms"
+plane = "managed"
+table = "desk_modes"
+column = "set_at_ms"
+owner_script = "engine.desk.store.Desk.set_mode"
+moment = "at attested set_mode in epoch milliseconds"
+
+[[fields]]
+block = "engine.desk.desk_counters"
+field = "key"
+plane = "managed"
+table = "desk_counters"
+column = "key"
+owner_script = "engine.desk.schema.ensure; engine.desk.store.Desk"
+moment = "seeded/updated for store_id, ruling_seq, ruling_chain_hash, desk_label, and DR-* counters"
+
+[[fields]]
+block = "engine.desk.desk_seq_log"
+field = "seq"
+plane = "managed"
+table = "desk_seq_log"
+column = "seq"
+owner_script = "engine.desk.store.Desk.{commit_ruling,record_fate,record_report_ap}"
+moment = "append-only witness log paired with ruling_chain_hash"

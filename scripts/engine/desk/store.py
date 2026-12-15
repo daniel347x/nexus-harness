@@ -21,7 +21,7 @@ import time
 from typing import Any, Callable, Mapping, Sequence
 
 from ..store import Store, StoreError
-from .schema import DESK_SCHEMA, PROTOCOL_VERSION, ensure
+from .schema import DESK_SCHEMA, DeskMigrationBlocked, ensure
 from memory import ids  # the one Desk/Memory id codec (stdlib-only)
 
 FATE_STATES = {"close": "answered", "confirm": "confirmed", "overrule": "overruled", "wipe": "wiped"}
@@ -189,11 +189,12 @@ def _insert(tx, table: str, row: dict):
 
 
 def canonical_l5_payload_sha256(row, latest_fate=None) -> str:
-    """Hash only the cleared L5 source fields, with deterministic UTF-8 JSON and the latest durable fate."""
+    """Hash only the cleared v4 L5 source fields, with deterministic UTF-8 JSON and the latest durable fate."""
     row = dict(row)
     payload = {k: row.get(k) for k in (
-        "ruling_id", "outcome", "state", "authority_rev", "authority_actor", "delivery_state",
-        "report_id", "report_folder", "report_error", "updated_at_ms")}
+        "ruling_id", "outcome", "state", "authority_rev", "authority_actor",
+        "root_message_id", "deliver", "answer_message_id", "found_answer_id",
+        "revises", "ruling_message_id", "report_ap", "updated_at_ms")}
     payload["latest_fate"] = latest_fate
     return hashlib.sha256(_json(payload).encode("utf-8")).hexdigest()
 
@@ -394,20 +395,21 @@ def _attempt_receipt(attempt: Mapping[str, Any] | None) -> str | None:
 #   id=engine-desk@ruling_to_dict,
 #   slice_labels=opc-desk-rulings,opc-engine,opc-memory,
 #   kind=ast,
-#   comment=Projects normalized hot and cold rows into the legacy Desk history ruling shape: item and written identity; notes and evidence; current sent receipt and report; accumulated fate fields and preserved extra keys. No database reads or secondary authority.,
+#   comment=Projects normalized Desk v4 ruling rows and child tables into the ruling dictionary (root_message_id, deliver, answer/found/ruling message ids, revises, report_ap, grill, read-only pre_c7_report; zero delivery_state or level default). No database reads or secondary authority.,
 # ]
-def ruling_to_dict(row, bodies, notes, evidence, fates, delivery) -> dict:
-    """Legacy YAML/JSON shape consumed by desk history and the Manager App, without SQL metadata keys."""
+def ruling_to_dict(row, bodies, notes, evidence, fates, message=None) -> dict:
+    """Desk v4 ruling dictionary projected strictly from stored rows (no delivery_state, no default level)."""
     r, b = dict(row), dict(bodies or {})
     out = _load(b.get("extra_json"), {})
     out.update(id=r["ruling_id"], state=r["state"], outcome=r["outcome"])
-    out.setdefault("level", 5)
     for key, col in (("title", "title"), ("question", "question"), ("ruling", "ruling_text"),
                      ("recommend", "recommend")):
         out[key] = b.get(col)
     for key, col, default in (("waiting", "waiting_json", {}), ("gate1", "gate1_json", {}),
-                              ("grill", "grill_json", {}), ("see_also", "see_also_json", [])):
+                              ("see_also", "see_also_json", [])):
         out[key] = _load(b.get(col), default)
+    grill_raw = r.get("grill_json") if r.get("grill_json") is not None else b.get("grill_json")
+    out["grill"] = _load(grill_raw, {})
     out["item"] = _load(b.get("item_meta_json"), {
         "ref": r["item_ref"], "inbox_n": r.get("inbox_n"), "program": r.get("program_ap")})
     out["written"] = {"by": r.get("written_by"), "desk": r.get("desk_label"), "run": r["run_id"],
@@ -418,6 +420,16 @@ def ruling_to_dict(row, bodies, notes, evidence, fates, delivery) -> dict:
             out[key] = bool(r[key])
     if r.get("attention") is not None:
         out["attention"] = r["attention"]
+    out["root_message_id"] = r.get("root_message_id")
+    out["deliver"] = r.get("deliver")
+    out["answer_message_id"] = r.get("answer_message_id")
+    out["found_answer_id"] = r.get("found_answer_id")
+    out["revises"] = r.get("revises")
+    out["ruling_message_id"] = r.get("ruling_message_id")
+    out["report_ap"] = r.get("report_ap")
+    out["legacy_imported"] = bool(r.get("legacy_imported"))
+    if r.get("pre_c7_report") is not None:
+        out["pre_c7_report"] = _load(r.get("pre_c7_report"), None)
     out["notes"] = []
     for raw in notes:
         n = dict(raw)
@@ -444,20 +456,15 @@ def ruling_to_dict(row, bodies, notes, evidence, fates, delivery) -> dict:
         fate[key] = f.get("by_turn") or _iso(f["at_ms"])
         fate["note"] = f.get("note")
     out["fate"] = fate
-    sent = {"at": _iso(r["written_at_ms"]), "to": None, "label": None, "via": "desk-voice",
-            **out.get("sent", {}), "state": r["delivery_state"]}
-    if delivery is not None:
-        d = dict(delivery)
-        sent.update(state=d["state"], to=d["target_address"], label=d.get("voice_label"))
-        if d.get("settled_at_ms") is not None:
-            sent["at"] = _iso(d["settled_at_ms"])
-        if d.get("receipt_text") is not None:
-            sent["receipt"] = d["receipt_text"]
-    out["sent"] = sent
-    if any(r.get(k) is not None for k in ("report_id", "report_folder", "report_opened_at_ms", "report_writer", "report_error")):
-        out["report"] = {"id": r.get("report_id"), "folder": r.get("report_folder"),
-                         "opened_at": _iso(r.get("report_opened_at_ms")), "writer": r.get("report_writer"),
-                         "error": r.get("report_error")}
+    if message is not None:
+        m = dict(message)
+        out["sent"] = {
+            "message_id": m.get("id"),
+            "key": m.get("key"),
+            "kind": m.get("kind"),
+            "to": m.get("to"),
+            "state": m.get("state"),
+        }
     return out
 
 
