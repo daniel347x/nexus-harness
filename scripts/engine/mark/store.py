@@ -322,7 +322,7 @@ def read_note_versions(store, subject_kind: str, subject_id: str) -> dict:
 #   id=opc-marks@MarkStore,
 #   slice_labels=opc-marks,opc-engine,
 #   kind=ast,
-#   comment=Sole mark_* writer and shared-Store reader over Store.write('mark') and batch(fn) outer transactions (zero network or filesystem I/O): CAS versions, keep/star and retained_keep invariants, C8 note history, blob-free note indexes with bounded capture metadata, and opaque views; writer open initializes schema and once-only compact capture metadata, zero schema writes on readers. Still carries pre-port tx.event and last_tx_event_id calls predating Store's removal of engine_events.,
+#   comment=Sole mark_* writer and shared-Store reader over Store.write('mark') and batch(fn) outer transactions (zero network or filesystem I/O): CAS versions, keep/star and retained_keep invariants, C8 note history, blob-free note indexes with bounded capture metadata, and opaque views; writer open initializes schema and once-only compact capture metadata, zero schema writes on readers. Dead tx.event calls removed (engine_events retired); MarkStore.last_event_id still awaits its Unit 8 8b and Unit 9 owners.,
 # ]
 class MarkStore:
     """Marks, notes and views on one supplied Store; sharing it never opens a second connection."""
@@ -430,7 +430,6 @@ class MarkStore:
             tx.execute("INSERT INTO mark_meta(key, value, updated_at) VALUES (?,?,?) "
                        "ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at",
                        (key, value, now))
-            tx.event("mark.meta_changed", at=now, subject=f"meta:{key}", entity_id=key, action="set")
 
     def revision(self, kind: str, *, shard: str | None = None) -> str:
         """The monotonic revision counter of one HTTP kind (optionally one session shard), '0' before any bump."""
@@ -530,8 +529,6 @@ class MarkStore:
                     self._log_mark_history(tx, f"{subject}|keep", "set", keep_version, operation_id,
                                            {"subject": subject, "kind": "keep", "value": "",
                                             "restored_from": "retained_keep"}, now)
-                    tx.event("mark.changed", at=now, subject=f"keep:{subject}",
-                             mark_kind="keep", entity_id=subject, action="set")
                 if not (meta and "retained_keep" in meta):
                     stored_meta.pop("retained_keep", None)
             if existing is None:
@@ -553,8 +550,6 @@ class MarkStore:
                                     "set_at": new_set_at, "meta": stored_meta}, now)
             revision_kind, shard = _mark_revision(kind, subject)
             self._bump_rev(tx, now, revision_kind, shard)
-            tx.event("mark.changed", at=now, subject=f"{kind}:{subject}",
-                     mark_kind=kind, entity_id=subject, action="set")
             return self._mark_row(tx.execute("SELECT * FROM mark_marks WHERE id=?", (row_id,)).fetchone())
 
     def clear_mark(self, subject: str, kind: str, *, value: str = "", expected_version: int | None = None,
@@ -588,8 +583,6 @@ class MarkStore:
                     self._log_mark_history(tx, f"{subject}|keep", "clear", keep_version, operation_id,
                                            {"subject": subject, "kind": "keep", "value": "", "retained": retain},
                                            now)
-                    tx.event("mark.changed", at=now, subject=f"keep:{subject}",
-                             mark_kind="keep", entity_id=subject, action="clear")
                     if retain:
                         stored_meta["retained_keep"] = True
             new_version = int(existing["version"]) + 1
@@ -600,8 +593,6 @@ class MarkStore:
                                    {"subject": subject, "kind": kind, "value": value, "retained": retain}, now)
             revision_kind, shard = _mark_revision(kind, subject)
             self._bump_rev(tx, now, revision_kind, shard)
-            tx.event("mark.changed", at=now, subject=f"{kind}:{subject}",
-                     mark_kind=kind, entity_id=subject, action="clear")
             return self._mark_row(tx.execute("SELECT * FROM mark_marks WHERE id=?", (existing["id"],)).fetchone())
 
     def get_mark(self, subject: str, kind: str, *, value: str = "",
@@ -694,8 +685,6 @@ class MarkStore:
                        "payload_json, recorded_at) VALUES ('tag_def',?,'set',?,NULL,?,?)",
                        (tag_id, new_version, _dump({"tag_id": tag_id, "name": name, "color": color}), now))
             self._bump_rev(tx, now, "item-tags")
-            tx.event("mark.tag_def_changed", at=now, subject=f"tag_def:{tag_id}",
-                     entity_id=tag_id, action="put")
             return self._tag_row(tx.execute("SELECT * FROM mark_tag_defs WHERE tag_id=?", (tag_id,)).fetchone())
 
     def delete_tag_def(self, tag_id: str, *, expected_version: int | None = None) -> int:
@@ -718,8 +707,6 @@ class MarkStore:
                 tx.execute("INSERT INTO mark_history(entity_kind, entity_id, action, version, operation_id, "
                            "payload_json, recorded_at) VALUES ('tag_def',?,'clear',?,NULL,?,?)",
                            (tag_id, new_version, _dump({"tag_id": tag_id}), now))
-                tx.event("mark.tag_def_changed", at=now, subject=f"tag_def:{tag_id}",
-                         entity_id=tag_id, action="delete")
             assignments = tx.execute("SELECT * FROM mark_marks WHERE kind='tag' AND value=? "
                                      "AND cleared_at IS NULL", (tag_id,)).fetchall()
             for assignment in assignments:
@@ -910,8 +897,6 @@ class MarkStore:
             if not (existing is not None and outcome == "displaced" and retry is True):
                 self._replace_note_parts(tx, note_id, checked_parts, final_text, submitted)
             revision = self._bump_rev(tx, now, subject_kind)
-            tx.event("mark.note_changed", at=now, subject=entity_id,
-                     subject_kind=subject_kind, entity_id=subject_id, action="put")
             row = tx.execute("SELECT * FROM mark_notes WHERE id=?", (note_id,)).fetchone()
             part_rows = tx.execute("SELECT * FROM mark_note_parts WHERE note_id=? ORDER BY seq",
                                    (note_id,)).fetchall()
@@ -941,8 +926,6 @@ class MarkStore:
                        "WHERE id=?", (now, existing["id"]))
             tx.execute("DELETE FROM mark_note_parts WHERE note_id=?", (existing["id"],))
             self._bump_rev(tx, now, subject_kind)
-            tx.event("mark.note_changed", at=now, subject=entity_id,
-                     subject_kind=subject_kind, entity_id=subject_id, action="delete")
             return self._note_row(tx.execute("SELECT * FROM mark_notes WHERE id=?", (existing["id"],)).fetchone())
 
     def note_versions(self, subject_kind: str, subject_id: str) -> dict:
@@ -1053,8 +1036,6 @@ class MarkStore:
             self._log_view_history(tx, view_id, "set", version, None,
                                    {"root_kind": root_kind, "root_ref": root_ref}, now)
             self._bump_rev(tx, now, "view-roots")
-            tx.event("mark.view_changed", at=now, subject=f"view:{view_id}", entity_id=view_id,
-                     saved=bool(existing["saved"]) if existing is not None else False, action="open")
             return self._view_row(tx.execute("SELECT * FROM mark_views WHERE view_id=?", (view_id,)).fetchone())
 
     def save_view(self, *, view_id: str | None = None, root_kind: str | None = None, root_ref: str | None = None,
@@ -1103,8 +1084,6 @@ class MarkStore:
                                    {"root_kind": existing["root_kind"] if existing is not None else root_kind,
                                     "root_ref": existing["root_ref"] if existing is not None else root_ref}, now)
             self._bump_rev(tx, now, "view-saved")
-            tx.event("mark.view_changed", at=now, subject=f"view:{view_id}", entity_id=view_id,
-                     saved=True, action="save")
             return self._view_row(tx.execute("SELECT * FROM mark_views WHERE view_id=?", (view_id,)).fetchone())
 
     def forget_view(self, view_id: str, *, remove_recent: bool = False,
@@ -1136,8 +1115,6 @@ class MarkStore:
                                "version=version+1 WHERE id=?", (now, note["id"]))
                     tx.execute("DELETE FROM mark_note_parts WHERE note_id=?", (note["id"],))
                     self._bump_rev(tx, now, "view_recent")
-                    tx.event("mark.note_changed", at=now, subject=f"view_recent:{view_id}",
-                             subject_kind="view_recent", entity_id=view_id, action="delete")
             else:
                 tx.execute("UPDATE mark_views SET saved=0, updated_at=?, version=? WHERE view_id=?",
                            (now, version, view_id))
@@ -1147,8 +1124,6 @@ class MarkStore:
             self._bump_rev(tx, now, "view-saved")
             if remove_recent:
                 self._bump_rev(tx, now, "view-roots")
-            tx.event("mark.view_changed", at=now, subject=f"view:{view_id}", entity_id=view_id,
-                     saved=False, action="forget")
             return self._view_row(tx.execute("SELECT * FROM mark_views WHERE view_id=?", (view_id,)).fetchone())
 
     def get_view(self, view_id: str) -> ViewRow | None:
