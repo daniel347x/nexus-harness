@@ -1919,8 +1919,9 @@ records: watches, commitments, the death and hang signals, and the rules in `con
   in-memory carrier map dropped when the cycle finishes (inferred kinds past 500 rows step the same way). The step also reads NEXUS journal `births`: a
   historical line whose explicit `record_kind` is readable becomes a `source: birth` row, replacing `inferred` or
   `backfill`, never `retype` or another birth. An unlisted word is stored as `unknown` with the word retained in
-  `rule`; a derivative copies its source's stored kind. Companion creators no longer send `record_kind` or `refs`
-  to NEXUS, so a new birth is kindless: nothing is stored for it and inference runs. `kindless [--since TIME]
+  `rule`; a derivative copies its source's stored kind. NEXUS no longer accepts or journals `record_kind`, birth
+  `refs` or `derived_from` — a stale argument is refused as removed / omitted — so a new birth carries node and AP
+  identity only: nothing is stored for it and inference runs. `kindless [--since TIME]
   [--json]` lists those kindless program births from the journal, grouped by creator; TIME is epoch seconds or ISO
   time. It is a historical and creator-side diagnostic, not a lever on NEXUS policy. Typing failures are reported
   without stopping the pass.

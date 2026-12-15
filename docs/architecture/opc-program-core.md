@@ -10,7 +10,7 @@ forgetting). Native execution and reaping remain separate: see
 Grounded against committed companion `erd/post-flip-train-s1` at `ef083cd7` (2026-12-10): the
 `origin/main` `a0cbe1d4` baseline plus the W3-A, W4-A, W4-B and W4-C train, including the
 lifecycle projection, orthogonal assessment, fail-closed `Room.holds`, read-only `Room` facade,
-`opc-room-api` caller migrations, NEXUS birth metadata, `seats_tenures` as the one tenure
+`opc-room-api` caller migrations, NEXUS birth metadata (since removed), `seats_tenures` as the one tenure
 authority, and the landed W1-F3 policy and launch-blocker readers. These are source facts, not
 an attestation of the code loaded by resident services. The [data map](opc-data-map.md)
 reflects the same `ef083cd7` baseline.
@@ -203,7 +203,7 @@ W6-Host-Store owns adoption by History pruning; this query alone does not prune.
 | A landing's `execution_id` / `message_uuid` header | The landing author; result boundary line from `oc_landing.result_boundary` | `rules.landing_attribution`, `_judge_landing`, `_reattribute` | Typed header lines after the heading, outside fences | Which episode a landing belongs to (`attributed: named`) |
 | Socket wait's two unchanged reads | `oc_socket_wait.watch` observations | ID-less socket doorbell | Repeated note text equality | Observational quiet, not a transactional completion acknowledgement |
 | `gate_record.artifact` and status | Artifact author | Bookkeeping `_Tree.record_row`; historical kind inference | Parsed record; anchored title fallback when absent | Artifact class / authored status, not a native turn-end receipt |
-| `record_kind` and `refs` | Historical NEXUS journal births only (companion creators send neither) | Program Core `birth_rows` when an older line carries them | Typed arguments; shape checked by NEXUS | Creation / identity metadata from before the standalone-NEXUS cut; new companion births are kindless and inference runs |
+| `record_kind`, `refs` and `derived_from` | Historical NEXUS journal births only; NEXUS no longer accepts or journals any of them | Program Core `birth_rows` when an older line carries them | Typed journal fields from before the standalone-NEXUS cut | Historical creation / identity metadata; new births carry node and AP identity only and inference runs |
 | Stored AP kind and provenance | Program Core `meta_records`, `meta_retypes` | `meta kind`, `meta kinds`, memory labels, `_read_children`, `_socket_legs` | Typed database row; may originate in text inference | A stored judgment, with `source` distinguishing birth, inference, backfill or retype; `socket` makes a root child a leg |
 | Native phase, ownership and resumability | Runtime protocol / process evidence through existing adapters; OpenCode through `opencode.observe` | `seat_turn`; Meta feeds and session views | Typed projection of runtime evidence | Current execution state, distinct from socket landing |
 | `meta_legs.status`, marker, human pointer, `noted`, `landed_at` | `Meta._read_socket` then `Meta.step` transaction | `Meta.socket`, `Meta.program`, Switchboard | Database projection of heading text | A committed observation when indexed |
@@ -646,10 +646,11 @@ sequenceDiagram
     participant M as Program Core
     participant D as Engine SQLite
     C->>N: Create (no record_kind, no refs)
+    Note over C,N: NEXUS refuses birth metadata; older journal lines may still carry kind, refs or derivation
     N->>N: Apply the create
     N->>W: Create node with name and note
     W-->>N: Acknowledged node identity
-    N->>J: Best-effort accepted births with AP, node and derivation only
+    N->>J: Best-effort accepted births with node and AP identity only
     Note over N,J: Journal append is not an atomic fsynced transaction with Workflowy
     N-->>C: Creation acknowledgement
     M->>J: Read later whole journal lines
@@ -661,15 +662,19 @@ sequenceDiagram
 ```
 
 `config/record_kinds.toml` is the companion vocabulary: nineteen program record
-words plus `page` and `unknown`; Docket entry words are separate. Companion
-creators pass no `record_kind` and no `refs` to a NEXUS create: kinds live in
-Workflowy tags, the export manifests and Program Core's stored rows, so NEXUS
-stays standalone Workflowy tooling with no companion vocabulary knowledge. The
-historical birth envelope inside an older activity line may still be
-`{node, ap, record_kind, refs, derived_from}`; operation `kind` remains the write
-kind, and `assign_id` can emit a birth for an existing node. A kindless birth is
-the normal case now: `birth_rows` stores nothing for it and inference over tags,
-title and gate facts runs as before.
+words plus `page` and `unknown`; Docket entry words are separate. NEXUS accepts
+none of it: `record_kind`, birth `refs` and `derived_from` are removed from its
+create surface, and a stale top-level or nested argument is refused as removed /
+omitted rather than ignored. Companion creators pass none of them, and kinds
+live in Workflowy tags, the export manifests and Program Core's stored rows, so
+NEXUS stays standalone Workflowy tooling with no companion vocabulary knowledge.
+An older activity line may still carry the historical birth envelope
+`{node, ap, record_kind, refs, derived_from}`; `birth_rows` reads it for
+historical classification only. Operation `kind` remains the write kind, and
+`assign_id` can emit a birth for an existing node. A kindless birth is the normal
+case now: `birth_rows` stores nothing for it and inference over tags, title and
+gate facts runs as before. Rows whose stored kind came from inference or an older
+birth line are typed judgments, not authoritative received creation metadata.
 
 NEXUS does not store the kind as a node field and provides no stored-kind getter
 through ordinary node / Anchor Point reads. Its `node.activity` reader can return
@@ -703,14 +708,15 @@ production script's create payloads. Kinds the companion still needs are
 computed and stored on its side: inferred or retyped rows in `engine.meta.records`,
 the export manifests' `record_kind`, and the vocabulary tags on the nodes.
 A recipe's optional `next.record_kind` remains accepted as authored companion
-data but is never forwarded. Birth identity no longer affects a socket's kind
+data but is never forwarded (NEXUS would refuse it). Birth identity no longer affects a socket's kind
 when a Result is appended, and never added a Result completion receipt.
 <!-- record-kind-creator-census:end -->
 
-NEXUS sources, relative to `workflowy-nexus-mcp-tools`:
-`src/workflowy_mcp/freeze_state.py:validate_birth_metadata,record_birth,_frame_line,journal_append,read_activity`;
-`src/workflowy_mcp/client/api_client_etch.py` at the acknowledged create;
-`server.py` at capture, dock create, etch, extract, assign ID and derivative promote.
+NEXUS sources, relative to `workflowy-nexus-mcp-tools`: `src/workflowy_mcp/freeze_state.py:journal_append,read_activity`
+records accepted writes for `node.activity`; the former birth-metadata helpers
+(`validate_birth_metadata`, `record_birth`) and their create-surface arguments are
+removed. `src/workflowy_mcp/client/api_client_etch.py` acknowledges the create;
+`server.py` serves capture, dock create, etch, extract, assign ID and promote.
 Companion sources:
 `scripts/engine/meta/kinds.py:load_kinds,classify`;
 `scripts/engine/meta/records.py:birth_rows,put,record,retype,backfill_kinds,reconcile_carriers,kinds_of`.

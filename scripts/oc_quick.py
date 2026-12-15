@@ -518,7 +518,7 @@ async def check(a, job_text: str) -> dict:
 #   id=oc-quick@create_home,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Create a quick or full program root without an automatic star, then capture the verbatim job as a socket or spec and the optional shape Brief; kinds travel only in the program's own tags. Return root and job handles, with the Brief handle on the launch namespace for row 001 and its ignition; the birth card follows the acknowledged canonical root note in write_root. Stars and Keep remain Dan's choices.,
+#   comment=Create a quick or full program root without an automatic star, then capture the verbatim job as a socket or spec and the optional shape Brief; no kind argument reaches NEXUS, only the companion's own tags. Return root and job handles, with the Brief handle on the launch namespace for row 001 and its ignition; the birth card follows the acknowledged canonical root note in write_root. Stars and Keep remain Dan's choices.,
 # ]
 async def create_home(a, job_text: str) -> tuple[str, str, str]:
     """Create an unstarred root, job and optional full Brief → (root AP-ID, root uuid, job AP-ID).

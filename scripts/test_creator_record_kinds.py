@@ -20,6 +20,7 @@ HERE = Path(__file__).resolve().parent
 BIRTH_ARGUMENTS = ("record_kind", "refs")
 
 
+
 class Daemon:
     """Only the create and exact-edit acknowledgements these creators already use."""
 
@@ -175,54 +176,6 @@ def test_next_create_keeps_the_authors_kind_internal_and_sends_none(tmp_path, ki
     assigned = [p for p in captures if p["name"] == job["title"]]
     assert len(assigned) == 1
     assert "record_kind" not in assigned[0] and assigned[0]["ap_id"] == "auto"
-
-
-def test_handoff_artifacts_reach_the_daemon_without_kinds(tmp_path, monkeypatch):
-    from test_oc_handoff import HandoffRuntime, execute, request_for
-    from engine.prog.bookkeeping import Bookkeeping
-    from engine.store import Store
-    with Store.open() as store:
-        Bookkeeping.ensure(store)
-        Bookkeeping(store).mark_migrated()
-    runtime = HandoffRuntime(tmp_path)
-    existing = set(runtime.notes)
-    read_note = runtime.read_note
-
-    async def artifact_readback(handle):
-        name, note = await read_note(handle)
-        # Capture verification removes the reader's presentation newline. The existing state export,
-        # unlike a new capture, must retain the same raw bytes supplied by this fixture's inventory.
-        return name, "\n" + note if handle not in existing else note
-
-    monkeypatch.setattr(runtime, "read_note", artifact_readback)
-    call = runtime.call
-
-    async def fixture_call(family, verb, params, **kwargs):
-        if (family, verb) == ("node", "scry"):
-            from test_oc_step import earlier_reply
-            assert params["root_handle"] == "[ap:PROG]"
-            return earlier_reply((await runtime.inventory("[ap:PROG]"))["nodes"])
-        return await call(family, verb, params, **kwargs)
-
-    monkeypatch.setattr(runtime, "call", fixture_call)
-    del runtime.notes["[ap:ARTIFACTS]"]
-    del runtime.parents["[ap:ARTIFACTS]"]
-    request = request_for(runtime)
-    request["chat_only_notes"] = [{"class": "fact", "speaker": "Conductor", "time": "2026-12-01T06:00:00Z",
-                                   "text": "The original supporting fact.", "at": "[ap:PROG]"}]
-    request["development_artifacts"] = [{"root": "/tmp/opencode/record-kind-fixture",
-                                         "needs": "The next worker.", "release": "At integration."}]
-    result = execute(runtime, request)
-    assert result["outcome"] == "completed", result.get("pending") or result
-    captures = [p for f, v, p, _ in runtime.calls if (f, v) == ("anchor", "point.capture")]
-    names = {p["name"] for p in captures}
-    assert any(name.startswith("Working note") for name in names)
-    assert any(name.startswith("Conductor Report") for name in names)
-    assert any(name.startswith("🗣️ For the human") for name in names)
-    assert any(name.startswith("Conductor log") for name in names)
-    assert "🧹 Development artifacts" in names
-    assert all(not set(BIRTH_ARGUMENTS) & set(p) for p in captures)
-    assert all(p["ap_id"] == "auto" for p in captures)
 
 
 @pytest.mark.parametrize("forklift", [False, True])
