@@ -2927,3 +2927,68 @@ def test_wo11_precutover_neon_original_restores_when_purges_row_exists(env, tmp_
     assert res_del['conversations'][0]['code'] == 'purge_not_purged:deleting'
     assert not (restore_root / 'brain' / c3).exists()
     assert not (restore_host_state / 'antigravity' / h3).exists()
+
+
+def test_wo12_clockless_originals_land_in_unknown_and_claude_cwd_none_not_slash(env, tmp_path, monkeypatch):
+    """WO-12 (F14): clockless Claude and OpenCode originals land in full-originals/unknown/ with zero
+    now_ms() synthesis; unrecorded Claude cwd stores None (never '/') in host-record.json with clean hint."""
+    # A. Clockless Claude purge (no History row -> created_at=None, no cwd in Room.trim_facts).
+    c_uuid = _uuid(991)
+    c_sid = 'cc-' + c_uuid
+    c_tpath = _write_jsonl(env.claude_projects / 'wo12' / f'{c_uuid}.jsonl', _claude_records('wo12 claude'))
+    env.insert_session(c_sid, engine='claude', transcript_path=str(c_tpath), run_dir=None)
+    env.close_via_x6(c_sid)
+
+    res_c = trim.purge_one(c_sid, **env.sweep_kwargs())
+    assert res_c['ok'] is True and res_c['outcome'] == 'purged'
+    c_apath = Path(res_c['archive_path'])
+    assert c_apath.parent.name == 'unknown', c_apath
+    assert c_apath.name == f'claude-{c_sid}.tar.gz'
+
+    parsed_c = history.read_original(c_apath)
+    assert parsed_c['record']['cwd'] is None
+
+    # Restore Claude original with cwd=None -> clean hint without 'from None', 'from /', or 'cd /'.
+    rest_c = trim.restore_purged(
+        c_sid,
+        con=env.con,
+        settings=env.settings,
+        sources=history.Sources(projects=env.claude_projects, room=env.room),
+        room=env.room,
+        store=env.store,
+        env={'OPENCODE_SESSION_ID': env.caller_id},
+        require_caller=True,
+    )
+    c_item = rest_c['conversations'][0]
+    assert c_item['outcome'] == 'restored', c_item
+    assert c_item['cwd'] is None
+    assert f'claude --resume {c_uuid}' in c_item['detail']
+    assert 'from None' not in c_item['detail']
+    assert 'from /' not in c_item['detail']
+    assert 'cd /' not in c_item['detail']
+
+    # B. Clockless OpenCode purge (no History row AND native info.time omits 'created' -> unknown/).
+    srv = _LocalOpenCodeServer(tmp_path / 'opencode-wo12')
+    srv.start(monkeypatch)
+    try:
+        oc_id = 'ses_wo12_clockless'
+        oc_info = {
+            'id': oc_id,
+            'parentID': None,
+            'title': 'Clockless OpenCode',
+            'location': {'directory': '/synthetic/opencode'},
+            'time': {'updated': CREATED_MS + 1000},
+        }
+        oc_msgs = _oc_messages('w12')
+        srv.put_session(oc_info, oc_msgs)
+        env.insert_session(oc_id, engine='opencode')
+        env.close_via_x6(oc_id)
+
+        oc_sources = history.Sources(projects=env.claude_projects, opencode=oc_client, room=env.room)
+        res_o = trim.purge_one(oc_id, **env.sweep_kwargs(sources=oc_sources, opencode=oc_client))
+        assert res_o['ok'] is True and res_o['outcome'] == 'purged'
+        o_apath = Path(res_o['archive_path'])
+        assert o_apath.parent.name == 'unknown', o_apath
+        assert o_apath.name == f'opencode-{oc_id}.tar.gz'
+    finally:
+        srv.stop()

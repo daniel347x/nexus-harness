@@ -1280,9 +1280,9 @@ def _build_claude_original(target, facts, file_specs, *, con, settings):
     if con is not None:
         row = con.execute('SELECT created_at FROM sessions WHERE key=?', (key,)).fetchone()
         if row is not None:
-            created_at = row['created_at']
-    if created_at is None:
-        created_at = history.now_ms()
+            raw_created = row['created_at']
+            if type(raw_created) is int and raw_created > 0:
+                created_at = raw_created
 
     now_sec = int(datetime.now(timezone.utc).timestamp())
     tar_members = []
@@ -1325,11 +1325,13 @@ def _build_claude_original(target, facts, file_specs, *, con, settings):
     if key not in witnesses:
         witnesses[key] = {'kind': 'claude-no-transcript'}
 
+    raw_cwd = facts.get('cwd')
+    cwd = raw_cwd if isinstance(raw_cwd, str) and raw_cwd else None
     record = {
         'native_uuid': native,
         'execution_id': target,
         'generation': facts.get('generation') or 1,
-        'cwd': facts.get('cwd') or '/',
+        'cwd': cwd,
     }
     rec_bytes = _original_json(record)
     tar_members.append(('host-record.json', rec_bytes, now_sec))
@@ -1547,10 +1549,14 @@ def _build_opencode_original(sid, info, messages, *, con, settings):
     if con is not None:
         row = con.execute('SELECT created_at FROM sessions WHERE key=?', (key,)).fetchone()
         if row is not None:
-            created_at = row['created_at']
+            raw_created = row['created_at']
+            if type(raw_created) is int and raw_created > 0:
+                created_at = raw_created
     if created_at is None:
         times = info.get('time') or {}
-        created_at = times.get('created') if isinstance(times.get('created'), int) else history.now_ms()
+        native_created = times.get('created')
+        if type(native_created) is int and native_created > 0:
+            created_at = native_created
     now_sec = int(datetime.now(timezone.utc).timestamp())
     info_bytes = _original_json(info)
     msgs_bytes = _original_json(messages)
@@ -4572,7 +4578,11 @@ def _restore_claude_original(original, sources, host, item):
     item['files_written'] = written
     item['cwd'] = record['cwd']
     item['native_uuid'] = record['native_uuid']
-    hint = f"claude --resume {record['native_uuid']} from {record['cwd']}"
+    hint = (
+        f"claude --resume {record['native_uuid']} from {record['cwd']}"
+        if record['cwd']
+        else f"claude --resume {record['native_uuid']}"
+    )
     if original['run_folder']:
         item.update(outcome='restored' if written else 'already-restored',
                     detail='files are back; native resume hint from the historical record: ' + hint)

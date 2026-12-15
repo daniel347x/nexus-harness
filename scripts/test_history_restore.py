@@ -133,3 +133,14 @@ def test_oc_import_session_uses_the_native_transfer_shape(monkeypatch):
     assert oc_client.oc_import_session(info, messages, '/native directory') == (200, {})
     assert calls == [('POST', '/api/experimental/session/import', {
         'info': info, 'messages': messages, 'location': {'directory': '/native directory'}})]
+
+
+def test_read_original_accepts_unrecorded_null_claude_cwd(tmp_path):
+    def set_null_cwd(_manifest, files):
+        rec = json.loads(files['host-record.json'].decode('utf-8'))
+        rec['cwd'] = None
+        files['host-record.json'] = json.dumps(rec).encode('utf-8')
+
+    path = original_file(tmp_path, 'claude', mutate=set_null_cwd)
+    parsed = history.read_original(path)
+    assert parsed['record']['cwd'] is None

@@ -2560,7 +2560,7 @@ def _neon_read_original(manifest, members, mtimes, names, damaged, missing, vers
 #   id=opc-history@read_original,
 #   slice_labels=opc-history,opc-trim,
 #   kind=ast,
-#   comment=Decode existing full originals entirely before extraction: validate regular unique relative members, manifest identities and exact size and SHA-256 for Claude, OpenCode and legacy Neon archives; native-only Neon originals remain offline-readable with no restore route.,
+#   comment=Decode existing full originals entirely before extraction: validate regular unique relative members, manifest identities, nullable unrecorded Claude cwd, and exact size and SHA-256 for Claude, OpenCode and legacy Neon archives; native-only Neon originals remain offline-readable with no restore route.,
 # ]
 def read_original(path):
     path = Path(path)
@@ -2645,8 +2645,12 @@ def read_original(path):
                         len(parts) == 3 and parts[2] == native + '.jsonl' or len(parts) >= 4 and parts[2] == native)):
                 damaged('invalid Claude member ' + name)
         record = json.loads(members['host-record.json'])
-        if not isinstance(record, dict) or any(record.get(name) is None for name in (
-            'native_uuid', 'execution_id', 'generation', 'cwd')):
+        if (
+            not isinstance(record, dict)
+            or any(record.get(name) is None for name in ('native_uuid', 'execution_id', 'generation'))
+            or 'cwd' not in record
+            or (record['cwd'] is not None and not isinstance(record['cwd'], str))
+        ):
             missing('Claude historical byte locator')
         if record['native_uuid'] != native or record['execution_id'] != ident:
             damaged('Claude record identity mismatch')
