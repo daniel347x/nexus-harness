@@ -764,6 +764,17 @@ export function commandRefusal(
   })
 }
 
+function registerToolHook(ctx: any, name: string, callback: any): Effect.Effect<any, Error> {
+  const raw = ctx.tool.hook(name, callback)
+  if (raw && typeof raw === "object" && typeof raw.then === "function") {
+    return Effect.tryPromise({
+      try: () => raw,
+      catch: (err) => (err instanceof Error ? err : new Error(String(err))),
+    })
+  }
+  return raw
+}
+
 // @beacon[
 //   id=relay-leg-guard@effectRelayLegGuard,
 //   slice_labels=opc-relay-series,opc-proxy-plugins,opc-opencode-sessions,
@@ -772,7 +783,7 @@ export function commandRefusal(
 // ]
 export function effectRelayLegGuard(ctx: any, options: any = {}) {
   return Effect.gen(function* () {
-    yield* ctx.tool.hook("execute.before", (event: any) =>
+    yield* registerToolHook(ctx, "execute.before", (event: any) =>
       Effect.gen(function* () {
         if (!event || event.tool !== "shell") return
         if (typeof event.sessionID !== "string" || !event.sessionID) {

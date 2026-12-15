@@ -789,3 +789,175 @@ def test_relay_leg_guard_no_shell_owners_watch_shells_or_roots_deadline() -> Non
     assert "loadStampRows" not in schema_src
     assert "stamp_rows" not in schema_src
 
+
+# ----------------------------------------------------------------------------
+# C3: plugins/delete-guard.ts + scripts/claude_headless/delete_guard*.py
+# ----------------------------------------------------------------------------
+
+
+def test_delete_guard_backup_decision_admits_and_fails_closed_no_swallow(tmp_path: Path, monkeypatch) -> None:
+    """delete_guard.py admits approved backup.decisions targets on code='default' and fails closed (zero swallow) on store errors."""
+    from backup import catalog as backup_catalog
+    from backup import decisions as backup_decisions
+    from claude_headless import delete_guard as guard
+
+    monkeypatch.setattr(guard, "TMP_ROOTS", ())
+    cfg_path = tmp_path / "delete-guard.json"
+    cfg_path.write_text((WORKTREE_REPO / "config" / "delete-guard.json").read_text(encoding="utf-8"), encoding="utf-8")
+    home = tmp_path / "home"
+    (home / ".config").mkdir(parents=True)
+    for name in ("vault-local", "vault-library", "state", "decisions"):
+        (tmp_path / name).mkdir()
+    raw = json.loads((WORKTREE_REPO / "config" / "backup.json").read_text(encoding="utf-8"))
+    raw.update(
+        home=str(home),
+        local_root=str(tmp_path / "vault-local"),
+        library_root=str(tmp_path / "vault-library"),
+        state_dir=str(tmp_path / "state"),
+        decisions_dir=str(tmp_path / "decisions"),
+    )
+    bcfg = tmp_path / "backup.json"
+    bcfg.write_text(json.dumps(raw), encoding="utf-8")
+    cat = backup_catalog.load_catalog(bcfg, decisions_dir=tmp_path / "decisions")
+    target = home / ".config" / "google-chrome-for-testing-headless" / "scoped_dir123"
+    (target / "Default").mkdir(parents=True)
+    (target / "Default" / "Preferences").write_text("{}", encoding="utf-8")
+
+    # 1. Unapproved non-vault delete refuses and points to oc.sh ask "role:desk".
+    env = guard.Env(home=str(home), repos=guard.REPOS)
+    unapproved = guard.check(f"rm -rf {target}", "/tmp", session="ses_1", backend="opencode", env=env,
+                             config_path=cfg_path, decisions_dir=tmp_path / "decisions")
+    assert unapproved is not None and unapproved.deny is True
+    assert unapproved.record["outcome"] == "refused"
+    assert 'oc.sh ask "role:desk"' in unapproved.message
+
+    # 2. Approved Unit 8 backup.decisions record admits cleanly (and works via host.py's dict + session_id signature too).
+    req = backup_decisions.DecisionRequest("delete", [str(target)], "dan", "[ap:OJIWMN]", "C3 seam test")
+    rec = backup_decisions.create_decision(req, cat, tmp_path / "decisions")
+    admitted = guard.check({"command": f"rm -rf {target}"}, "/tmp", session_id="cc-host-1", env=env,
+                           config_path=cfg_path, decisions_dir=tmp_path / "decisions")
+    assert admitted is not None and admitted.deny is False
+    assert admitted.record["outcome"] == "allowed_by_decision"
+    assert admitted.record["decisions"] == [rec.decision_id]
+
+    # 3. Broken backup.decisions store NEVER swallows to ordinary refusal: explicit fail-closed DENY naming the error.
+    def broken_load(*_a, **_k):
+        raise RuntimeError("decisions ledger corrupted")
+
+    monkeypatch.setattr(backup_decisions, "load_active", broken_load)
+    failed = guard.check(f"rm -rf {target}", "/tmp", session="ses_1", backend="opencode", env=env,
+                         config_path=cfg_path, decisions_dir=tmp_path / "decisions")
+    assert failed is not None and failed.deny is True
+    assert failed.record["outcome"] == "guard_decision_error"
+    assert "RuntimeError" in failed.message and "decisions ledger corrupted" in failed.message
+
+    # 4. Unreadable config/delete-guard.json fails closed to DENY (never falls back to off).
+    bad_cfg = guard.check(f"rm -rf {target}", "/tmp", session="ses_1", backend="opencode", env=env,
+                          config_path=tmp_path / "missing-delete-guard.json", decisions_dir=tmp_path / "decisions")
+    assert bad_cfg is not None and bad_cfg.deny is True
+    assert bad_cfg.record["outcome"] == "guard_config_error"
+
+
+def test_delete_guard_no_bridge_deadline_mode_json_or_state_dir_or_review_spawn(tmp_path: Path) -> None:
+    """delete-guard.ts and delete_guard*.py drop deadlines, mode.json, state_dir, review spawn, and cross-hook maps; plugin rejects directly via Tool.Error."""
+    ts_src = (WORKTREE_REPO / "plugins" / "delete-guard.ts").read_text(encoding="utf-8")
+    py_src = (WORKTREE_REPO / "scripts" / "claude_headless" / "delete_guard.py").read_text(encoding="utf-8")
+    sh_src = (WORKTREE_REPO / "scripts" / "claude_headless" / "delete_guard_shell.py").read_text(encoding="utf-8")
+
+    for forbidden in (
+        "BRIDGE_DEADLINE_MS",
+        "DELETE_GUARD_STATE_DIR",
+        "mode.json",
+        "permission.hook(",
+        "const refused = new Map",
+        "execute.after",
+        "session.metadata",
+        "metadata.",
+    ):
+        assert forbidden not in ts_src, f"forbidden token {forbidden!r} in plugins/delete-guard.ts"
+
+    for forbidden in (
+        "DELETE_GUARD_STATE_DIR",
+        "mode.json",
+        "set_mode",
+        "spawn_review",
+        "delete_guard_review",
+        "review_path",
+        "recent_reviews",
+        "delete_guard wait",
+        "except Exception",
+    ):
+        assert forbidden not in py_src, f"forbidden token {forbidden!r} in delete_guard.py"
+
+    assert "except Exception" not in sh_src
+
+    # Prove plugins/delete-guard.ts rejects directly in Effect-native execute.before on direct & nested calls
+    # through plugins/index.ts's real runScopedJSON calling real claude_headless.delete_guard.check
+    # (scripts/oc_delete_guard.py itself is Unit 8 8h's pending seam on this base).
+    view = _stage_bound_view(tmp_path)
+    bridge_script = tmp_path / "test_delete_bridge.py"
+    bridge_script.write_text(
+        "import json, sys\n"
+        f"sys.path.insert(0, {json.dumps(str(SCRIPTS_DIR))})\n"
+        "from claude_headless import delete_guard as guard\n"
+        "req = json.loads(sys.stdin.read() or '{}')\n"
+        "dec = guard.check(req.get('command'), req.get('cwd'), session=req.get('session'),\n"
+        "                  backend=req.get('backend') or 'opencode')\n"
+        "print(json.dumps({'deny': bool(dec and dec.deny), 'message': dec.message if dec else None,\n"
+        "                  'outcome': dec.record.get('outcome') if dec else 'pass'}))\n",
+        encoding="utf-8",
+    )
+    script = _EFFECT_NODE_PRELUDE + f"""
+const mod = await import({json.dumps(str(view / "plugins" / "delete-guard.ts"))})
+assert.equal(mod.default.id, "opencode-companion.delete-guard")
+assert.equal(typeof mod.default.effect, "function")
+assert.equal(mod.default.setup, undefined)
+
+const hooks = {{}}
+const ctx = {{
+  location: {{ directory: "/work/tree" }},
+  session: {{
+    get: ({{ sessionID }}) => Effect.succeed(
+      sessionID === "ses_leaf" ? {{ id: "ses_leaf", parentID: "ses_root", location: {{ directory: "/work/tree" }} }} : {{ id: "ses_root" }}
+    ),
+  }},
+  tool: {{ hook: (name, cb) => {{ hooks[name] = cb; return Effect.succeed({{ dispose: Effect.void }}) }} }},
+}}
+await Effect.runPromise(mod.default.effect(ctx, {{ scriptPath: {json.dumps(str(bridge_script))} }}))
+assert.deepEqual(Object.keys(hooks), ["execute.before"])
+
+// Direct and nested execute.before calls against real delete_guard.check reject directly with Tool.Error (policy refusal).
+for (const callId of ["call_direct", "call_nested"]) {{
+  let caught
+  try {{
+    await Effect.runPromise(hooks["execute.before"]({{
+      tool: "shell", sessionID: "ses_leaf", id: callId, messageID: "m1", input: {{ command: 'rm -rf "$HOME"' }},
+    }}))
+  }} catch (e) {{ caught = e }}
+  assert.ok(caught instanceof Tool.Error, `expected Tool.Error for ${{callId}}`)
+  assert.match(caught.message, /your home folder/)
+  assert.match(caught.message, /oc\\.sh ask "role:desk"/)
+}}
+
+// Bridge failure (broken script) fails closed with Tool.Error naming BRIDGE_FAILED.
+const hooksFail = {{}}
+const ctxFail = {{
+  ...ctx,
+  tool: {{ hook: (name, cb) => {{ hooksFail[name] = cb; return Effect.succeed({{ dispose: Effect.void }}) }} }},
+}}
+await Effect.runPromise(mod.default.effect(ctxFail, {{ scriptPath: {json.dumps(str(tmp_path / "missing_bridge.py"))} }}))
+let caughtFail
+try {{
+  await Effect.runPromise(hooksFail["execute.before"]({{
+    tool: "shell", sessionID: "ses_leaf", id: "call_fail", messageID: "m1", input: {{ command: 'rm -rf "$HOME"' }},
+  }}))
+}} catch (e) {{ caughtFail = e }}
+assert.ok(caughtFail instanceof Tool.Error)
+assert.match(caughtFail.message, /bridge failed/)
+console.log("delete-guard-effect-bridge-ok")
+"""
+    proc = _run_node(script)
+    assert proc.returncode == 0, f"stdout={proc.stdout}\nstderr={proc.stderr}"
+    assert "delete-guard-effect-bridge-ok" in proc.stdout
+
+
