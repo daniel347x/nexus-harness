@@ -11,7 +11,9 @@ from typing import Any
 
 import pytest
 
+from engine.dev_roots import schema as dev_roots_schema
 from engine.room import Room
+from engine.snapshots import schema as snapshots_schema
 from engine.state import schema as state_schema
 from engine.store import Store
 import oc_sessions as S
@@ -24,6 +26,8 @@ def run(coro):
 def _open_store(tmp_path: Path) -> Store:
     store = Store.open(tmp_path / "engine.sqlite3")
     state_schema.ensure(store)
+    dev_roots_schema.ensure(store)
+    snapshots_schema.ensure(store)
     return store
 
 
@@ -216,93 +220,138 @@ def test_shelf_rows_refuses_failed_or_malformed_peek_never_empty_list() -> None:
     assert rows == [{"uuid": "u-1", "name": "Item 1"}]
 
 
-def test_write_snapshot_and_shelves_require_success_true_no_or_empty_coercion() -> None:
-    for bad in (None, "", "bad json", "[]", json.dumps({}), json.dumps({"success": False}), json.dumps({"success": True, "error": "err"})):
+def test_write_snapshot_and_shelves_require_success_true_no_or_empty_coercion(tmp_path: Path) -> None:
+    store = _open_store(tmp_path)
+    try:
+        _seed_session(store, "ses_snap", engine="opencode", program=None)
+        env = {"OPENCODE_SESSION_ID": "ses_snap"}
+
+        for bad in (None, "", "bad json", "[]", json.dumps({}), json.dumps({"success": False}), json.dumps({"success": True, "error": "err"})):
+            with pytest.raises(S.WorkflowyReplyError):
+                S._require_wf_ok(bad, "anchor.point.capture")
+
+        # Unattested caller refused before writing snapshots or calling NEXUS.
+        wf_never = FakeWF(lambda *_a: (_ for _ in ()).throw(AssertionError("NEXUS must not be called")))
+        with pytest.raises(S.SessionsReadError, match="no_identity"):
+            run(S.write_snapshot({"name": "Snap"}, "dock1234", dry_run=False, wf=wf_never, store=store, env={}))
+
+        # write_snapshot refuses empty / non-JSON / missing-success capture replies, leaving Tolerated null root_uuid.
+        for idx, bad_cap in enumerate(("", "{}", json.dumps({"success": False, "error": "nope"}), json.dumps({"success": True}))):
+            wf = FakeWF(lambda _f, _v, _p, payload=bad_cap: payload)
+            h = f"[ap:BAD00{idx}]"
+            with pytest.raises(S.WorkflowyReplyError):
+                run(S.write_snapshot({"name": "Snap"}, "dock1234", dry_run=False, wf=wf, store=store, env=env, handle_fn=lambda x=h: x))
+            recorded = Room.over(store).snapshot(h)
+            assert recorded["ok"] is True
+            assert recorded["data"]["root_uuid"] is None
+            assert recorded["data"]["etched_at"] is None
+
+        def modal_fail(family: str, verb: str, _params: dict[str, Any]) -> str:
+            if (family, verb) == ("anchor", "point.capture"):
+                return json.dumps({"success": True, "detail": {"uuid": "u-snap-1"}})
+            return ""  # malformed glimpse.run reply must fail loudly
+
         with pytest.raises(S.WorkflowyReplyError):
-            S._require_wf_ok(bad, "node.etch")
+            run(S.write_snapshot({"name": "Snap"}, "dock1234", dry_run=False, modal_tab="Tab1", wf=FakeWF(modal_fail), store=store, env=env))
 
-    # write_snapshot refuses empty / non-JSON / missing-success etch replies and failed modal push.
-    for bad_etch in ("", "{}", json.dumps({"success": False, "error": "nope"}), json.dumps({"success": True})):
-        wf = FakeWF(lambda _f, _v, _p, payload=bad_etch: payload)
+        # write_shelves_snapshot refuses empty / malformed capture replies too, keeping Tolerated null root_uuid row.
+        shelf_args = argparse.Namespace(shelf=None, recent=0, dock="dock1234", dry_run=False)
+        wf_bad_cap = FakeWF(lambda _f, _v, _p: "{}")
         with pytest.raises(S.WorkflowyReplyError):
-            run(S.write_snapshot({"name": "Snap"}, "dock1234", dry_run=False, wf=wf))
-
-    def modal_fail(family: str, verb: str, _params: dict[str, Any]) -> str:
-        if (family, verb) == ("node", "etch"):
-            return json.dumps({"success": True, "root_node_ids": ["u-snap-1"]})
-        return ""  # malformed glimpse.run reply must fail loudly
-
-    with pytest.raises(S.WorkflowyReplyError):
-        run(S.write_snapshot({"name": "Snap"}, "dock1234", dry_run=False, modal_tab="Tab1", wf=FakeWF(modal_fail)))
-
-    # write_shelves_snapshot refuses empty / malformed etch replies too.
-    shelf_args = argparse.Namespace(shelf=None, recent=0, dock="dock1234", dry_run=False)
-    wf_bad_etch = FakeWF(lambda _f, _v, _p: "{}")
-    with pytest.raises(S.WorkflowyReplyError):
-        run(S.write_shelves_snapshot(shelf_args, wf=wf_bad_etch, shelves=[("k", "Shelf", "[ap:SHLF01]")], subshelves={}, clean_name_fn=str))
-
-    source = Path(S.__file__).read_text(encoding="utf-8")
-    assert re.search(r"note_json\([^)]*\)\s*or\s*\{\}", source) is None
-    assert re.search(r"""get\(\s*["']success["']\s*\)\s*is\s*False""", source) is None
-
-
-def test_shelves_promote_refuses_empty_results_and_no_section_id_root_fallback() -> None:
-    # Case 1: shelf root promote returns empty results -> must abort subshelves & items (NEVER destination=root_id!).
-    args = argparse.Namespace(shelf=None, recent=2, dock="dock1234", dry_run=False)
-
-    def empty_shelf_promote(family: str, verb: str, _params: dict[str, Any]) -> str:
-        if (family, verb) == ("node", "etch"):
-            return json.dumps({"success": True, "root_node_ids": ["u-root-1"]})
-        if (family, verb) == ("anchor", "dock.peek"):
-            return json.dumps({"success": True, "rows": [{"uuid": "u-item-1", "name": "Item 1"}]})
-        if (family, verb) == ("anchor", "point.promote"):
-            return json.dumps({"success": True, "detail": {"results": []}})
-        raise AssertionError(f"unexpected call {family}.{verb}")
-
-    wf1 = FakeWF(empty_shelf_promote)
-    rc1 = run(
-        S.write_shelves_snapshot(
-            args,
-            wf=wf1,
-            shelves=[("k", "Shelf", "[ap:SHLF01]")],
-            subshelves={"k": [("sk", "Sub", "[ap:SUB001]")]},
-            clean_name_fn=str,
-        )
-    )
-    assert rc1 == 1
-    promote_calls = [p for f, v, p in wf1.calls if (f, v) == ("anchor", "point.promote")]
-    assert len(promote_calls) == 1  # aborted before subshelf and before items!
-
-    # Case 2: shelf root promote succeeds, batch item promote returns empty results -> must return exit 1.
-    def short_batch_promote(family: str, verb: str, params: dict[str, Any]) -> str:
-        if (family, verb) == ("node", "etch"):
-            return json.dumps({"success": True, "root_node_ids": ["u-root-2"]})
-        if (family, verb) == ("anchor", "dock.peek"):
-            return json.dumps(
-                {"success": True, "rows": [{"uuid": "u-item-1", "name": "One"}, {"uuid": "u-item-2", "name": "Two"}]}
-            )
-        if (family, verb) == ("anchor", "point.promote"):
-            items = params["items"]
-            if len(items) == 1 and items[0]["handle"] == "[ap:SHLF01]":
-                return json.dumps(
-                    {"success": True, "detail": {"results": [{"status": "promoted", "copy": {"uuid": "u-sec-1"}}]}}
+            run(
+                S.write_shelves_snapshot(
+                    shelf_args,
+                    wf=wf_bad_cap,
+                    shelves=[("k", "Shelf", "[ap:SHLF01]")],
+                    subshelves={},
+                    clean_name_fn=str,
+                    store=store,
+                    env=env,
+                    handle_fn=lambda: "[ap:SHBAD1]",
                 )
-            return json.dumps({"success": True, "detail": {"results": []}})
-        raise AssertionError(f"unexpected call {family}.{verb}")
+            )
+        sh_row = Room.over(store).snapshot("[ap:SHBAD1]")
+        assert sh_row["ok"] is True and sh_row["data"]["root_uuid"] is None
 
-    wf2 = FakeWF(short_batch_promote)
-    rc2 = run(
-        S.write_shelves_snapshot(
-            args,
-            wf=wf2,
-            shelves=[("k", "Shelf", "[ap:SHLF01]")],
-            subshelves={},
-            clean_name_fn=str,
+        source = Path(S.__file__).read_text(encoding="utf-8")
+        assert re.search(r"note_json\([^)]*\)\s*or\s*\{\}", source) is None
+        assert re.search(r"""get\(\s*["']success["']\s*\)\s*is\s*False""", source) is None
+    finally:
+        store.close()
+
+
+def test_shelves_promote_refuses_empty_results_and_no_section_id_root_fallback(tmp_path: Path) -> None:
+    store = _open_store(tmp_path)
+    try:
+        _seed_session(store, "ses_shelf", engine="opencode", program=None)
+        env = {"OPENCODE_SESSION_ID": "ses_shelf"}
+        args = argparse.Namespace(shelf=None, recent=2, dock="dock1234", dry_run=False)
+
+        # Case 1: shelf root promote returns empty results -> must abort subshelves & items (NEVER destination=root_id!).
+        def empty_shelf_promote(family: str, verb: str, _params: dict[str, Any]) -> str:
+            if (family, verb) == ("anchor", "point.capture"):
+                return json.dumps({"success": True, "detail": {"uuid": "u-root-1"}})
+            if (family, verb) == ("anchor", "dock.peek"):
+                return json.dumps({"success": True, "rows": [{"uuid": "u-item-1", "name": "Item 1"}]})
+            if (family, verb) == ("anchor", "point.promote"):
+                return json.dumps({"success": True, "detail": {"results": []}})
+            raise AssertionError(f"unexpected call {family}.{verb}")
+
+        wf1 = FakeWF(empty_shelf_promote)
+        rc1 = run(
+            S.write_shelves_snapshot(
+                args,
+                wf=wf1,
+                shelves=[("k", "Shelf", "[ap:SHLF01]")],
+                subshelves={"k": [("sk", "Sub", "[ap:SUB001]")]},
+                clean_name_fn=str,
+                store=store,
+                env=env,
+                handle_fn=lambda: "[ap:SHFL01]",
+            )
         )
-    )
-    assert rc2 == 1
-    batch_call = [p for f, v, p in wf2.calls if (f, v) == ("anchor", "point.promote")][-1]
-    assert all(item["destination"] == "u-sec-1" for item in batch_call["items"])
+        assert rc1 == 1
+        promote_calls = [p for f, v, p in wf1.calls if (f, v) == ("anchor", "point.promote")]
+        assert len(promote_calls) == 1  # aborted before subshelf and before items!
+        row1 = Room.over(store).snapshot("[ap:SHFL01]")["data"]
+        assert row1["root_uuid"] == "u-root-1"
+        assert row1["etched_at"] is None  # partial failure does not mark etched_at
+
+        # Case 2: shelf root promote succeeds, batch item promote returns empty results -> must return exit 1.
+        def short_batch_promote(family: str, verb: str, params: dict[str, Any]) -> str:
+            if (family, verb) == ("anchor", "point.capture"):
+                return json.dumps({"success": True, "detail": {"uuid": "u-root-2"}})
+            if (family, verb) == ("anchor", "dock.peek"):
+                return json.dumps(
+                    {"success": True, "rows": [{"uuid": "u-item-1", "name": "One"}, {"uuid": "u-item-2", "name": "Two"}]}
+                )
+            if (family, verb) == ("anchor", "point.promote"):
+                items = params["items"]
+                if len(items) == 1 and items[0]["handle"] == "[ap:SHLF01]":
+                    return json.dumps(
+                        {"success": True, "detail": {"results": [{"status": "promoted", "copy": {"uuid": "u-sec-1"}}]}}
+                    )
+                return json.dumps({"success": True, "detail": {"results": []}})
+            raise AssertionError(f"unexpected call {family}.{verb}")
+
+        wf2 = FakeWF(short_batch_promote)
+        rc2 = run(
+            S.write_shelves_snapshot(
+                args,
+                wf=wf2,
+                shelves=[("k", "Shelf", "[ap:SHLF01]")],
+                subshelves={},
+                clean_name_fn=str,
+                store=store,
+                env=env,
+                handle_fn=lambda: "[ap:SHFL02]",
+            )
+        )
+        assert rc2 == 1
+        batch_call = [p for f, v, p in wf2.calls if (f, v) == ("anchor", "point.promote")][-1]
+        assert all(item["destination"] == "u-sec-1" for item in batch_call["items"])
+    finally:
+        store.close()
 
 
 def test_no_legacy_attach_reports_prompt_scrape_or_worktree_owner(tmp_path: Path) -> None:
@@ -354,38 +403,99 @@ def test_no_legacy_attach_reports_prompt_scrape_or_worktree_owner(tmp_path: Path
     assert rows_rec[0]["owner"] == "[ap:PROG01] · by ses_cond1"
 
 
-def test_write_snapshot_and_shelves_no_title_prefix_delete_and_etch_only_until_design_locks() -> None:
-    def happy_wf(family: str, verb: str, params: dict[str, Any]) -> str:
-        assert verb != "delete", "etch-only snapshot writer must NEVER call node.delete"
-        assert verb != "children", "etch-only snapshot writer must NEVER scan children by title prefix"
-        if (family, verb) == ("node", "etch"):
-            return json.dumps({"success": True, "root_node_ids": ["u-new-1"]})
-        if (family, verb) == ("anchor", "dock.peek"):
-            return json.dumps({"success": True, "rows": []})
-        if (family, verb) == ("anchor", "point.promote"):
-            return json.dumps({"success": True, "detail": {"results": [{"status": "promoted", "copy": {"uuid": "u-sec-1"}}]}})
-        raise AssertionError(f"unexpected call {family}.{verb}")
+def test_write_snapshot_and_shelves_etch_only_via_snapshots_store(tmp_path: Path) -> None:
+    store = _open_store(tmp_path)
+    try:
+        _seed_session(store, "ses_snap", engine="opencode", program=None)
+        env = {"OPENCODE_SESSION_ID": "ses_snap"}
+        room = Room.over(store)
 
-    wf_prog = FakeWF(happy_wf)
-    assert run(S.write_snapshot({"name": "Snap"}, "dock1234", dry_run=False, wf=wf_prog)) == 0
-    assert [(f, v) for f, v, _ in wf_prog.calls] == [("node", "etch")]
+        def happy_wf(family: str, verb: str, params: dict[str, Any]) -> str:
+            assert verb != "delete", "etch-only snapshot writer must NEVER call node.delete"
+            assert verb != "children", "etch-only snapshot writer must NEVER scan children by title prefix"
+            assert "record_kind" not in params
+            if (family, verb) == ("anchor", "point.capture"):
+                # Row MUST already be committed in snapshots with root_uuid=None BEFORE NEXUS capture!
+                pre = room.snapshot(params["ap_id"])
+                assert pre["ok"] is True
+                assert pre["data"]["root_uuid"] is None
+                assert pre["data"]["etched_at"] is None
+                return json.dumps({"success": True, "detail": {"uuid": f"u-for-{params['ap_id']}", "ap_id": params["ap_id"]}})
+            if (family, verb) == ("anchor", "dock.peek"):
+                return json.dumps({"success": True, "rows": []})
+            if (family, verb) == ("anchor", "point.promote"):
+                return json.dumps({"success": True, "detail": {"results": [{"status": "promoted", "copy": {"uuid": "u-sec-1"}}]}})
+            raise AssertionError(f"unexpected call {family}.{verb}")
 
-    wf_shelves = FakeWF(happy_wf)
-    shelf_args = argparse.Namespace(shelf=None, recent=0, dock="dock1234", dry_run=False)
-    assert run(S.write_shelves_snapshot(shelf_args, wf=wf_shelves, shelves=[("k", "Shelf", "[ap:SHLF01]")], subshelves={}, clean_name_fn=str)) == 0
-    assert all(v not in ("delete", "children") for _f, v, _p in wf_shelves.calls)
+        # 1. Program snapshot + handle collision check (first handle already exists -> retries and picks second).
+        candidates = iter(["[ap:SNAP01]", "[ap:SNAP01]", "[ap:SNAP02]"])
+        wf_prog = FakeWF(happy_wf)
+        assert run(S.write_snapshot({"name": "Snap 1"}, "dock1234", dry_run=False, wf=wf_prog, store=store, env=env, handle_fn=lambda: next(candidates))) == 0
+        assert [(f, v) for f, v, _ in wf_prog.calls] == [("anchor", "point.capture")]
+        assert wf_prog.calls[0][2]["ap_id"] == "[ap:SNAP01]"
+        assert wf_prog.calls[0][2]["nodes"] == [{"name": "Snap 1"}]
 
-    source = Path(S.__file__).read_text(encoding="utf-8")
-    for forbidden in (
-        "_is_snapshot_of_mode",
-        "SNAPSHOT_PREFIX",
-        "SHELF_SNAPSHOT_PREFIX",
-        "PROGRAM_SNAPSHOT_PREFIX",
-        "wf.children",
-        '"delete"',
-        "'delete'",
-    ):
-        assert forbidden not in source, f"forbidden token {forbidden!r} found in oc_sessions.py"
+        # Second snapshot collides on [ap:SNAP01] and cleanly allocates [ap:SNAP02] without deleting SNAP01!
+        wf_prog2 = FakeWF(happy_wf)
+        assert run(
+            S.write_snapshot(
+                {"name": "Scoped Snap"},
+                "dock1234",
+                dry_run=False,
+                mode="scoped",
+                programs=["[ap:BBB002]", "[ap:AAA001]"],
+                wf=wf_prog2,
+                store=store,
+                env=env,
+                handle_fn=lambda: next(candidates),
+            )
+        ) == 0
+        assert wf_prog2.calls[0][2]["ap_id"] == "[ap:SNAP02]"
+
+        snap1 = room.snapshot("[ap:SNAP01]")["data"]
+        assert snap1["mode"] == "program" and snap1["scope_key"] == ""
+        assert snap1["root_uuid"] == "u-for-[ap:SNAP01]" and snap1["etched_at"] is not None
+        assert snap1["created_by"] == "ses_snap"
+
+        scoped_list = room.snapshots("dock1234", "scoped", "[ap:AAA001],[ap:BBB002]")["items"]
+        assert [s["handle"] for s in scoped_list] == ["[ap:SNAP02]"]
+
+        # 2. Shelves snapshot uses content+name+ap_id and records root_uuid + etched_at on clean completion.
+        wf_shelves = FakeWF(happy_wf)
+        shelf_args = argparse.Namespace(shelf=None, recent=0, dock="dock1234", dry_run=False)
+        assert run(
+            S.write_shelves_snapshot(
+                shelf_args,
+                wf=wf_shelves,
+                shelves=[("k", "Shelf", "[ap:SHLF01]")],
+                subshelves={},
+                clean_name_fn=str,
+                store=store,
+                env=env,
+                handle_fn=lambda: "[ap:SHAP01]",
+            )
+        ) == 0
+        assert all(v not in ("delete", "children") for _f, v, _p in wf_shelves.calls)
+        cap_call = wf_shelves.calls[0][2]
+        assert cap_call["ap_id"] == "[ap:SHAP01]" and "name" in cap_call and "content" in cap_call
+        sh_rec = room.snapshot("[ap:SHAP01]")["data"]
+        assert sh_rec["mode"] == "shelves" and sh_rec["root_uuid"] == "u-for-[ap:SHAP01]" and sh_rec["etched_at"] is not None
+
+        source = Path(S.__file__).read_text(encoding="utf-8")
+        for forbidden in (
+            "_is_snapshot_of_mode",
+            "SNAPSHOT_PREFIX",
+            "SHELF_SNAPSHOT_PREFIX",
+            "PROGRAM_SNAPSHOT_PREFIX",
+            "wf.children",
+            '"delete"',
+            "'delete'",
+            "trim_pending_design_rev",
+            "record_kind",
+        ):
+            assert forbidden not in source, f"forbidden token {forbidden!r} found in oc_sessions.py"
+    finally:
+        store.close()
 
 
 def test_no_delete_door_and_persist_flags_gone() -> None:

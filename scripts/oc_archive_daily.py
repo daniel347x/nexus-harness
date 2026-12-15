@@ -9,7 +9,7 @@ Runs strictly in order:
   1. Open/halted programs' registered frozen roots not overlapping any Room.open_sessions(program=P)
      socket (every close_requested_at IS NULL session holds, including OpenCode process='not known').
   2. Due sealed programs (Room lifecycle=='sealed', no active Room.marks(kind='keep'), past sealed_at retention).
-  3. oc_dev_artifacts.clean for each archived sealed program (recording dev_roots_pending_design_rev until F2 locks).
+  3. oc_dev_artifacts.clean for each archived sealed program (first-class dev_roots cleanup under Design F2 §3.9.10).
   4. One Mail.send receipt to role:inbox reporting exact facts and judging nothing.
   5. Count-based retention over archive/daily/daily-*.json reports by deterministic filename order.
 """
@@ -222,7 +222,7 @@ def format_receipt_body(report: Mapping[str, Any]) -> str:
     if ledger_hold:
         lines.append(
             f"ledger_hold: {ledger_hold['code']} at offset {ledger_hold.get('offset')} "
-            f"(line {ledger_hold.get('line')}): run oc.sh archive_cut ledger-repair"
+            f"(line {ledger_hold.get('line')}): operator must inspect or truncate damaged ledger before cutting"
         )
     cuts = report.get("cuts") or []
     lines.append(f"cuts ({len(cuts)} program(s)):")
@@ -556,6 +556,12 @@ async def _plan_and_cut_open_program(
     return row
 
 
+# @beacon[
+#   id=oc-archive-daily@run_daily,
+#   slice_labels=opc-archive,opc-trim,
+#   kind=ast,
+#   comment=Execute one daily archive step (open-program cuts -> due sealed archives -> direct oc_dev_artifacts.clean propagation with zero pending stub catch -> one Mail.send receipt to role:inbox -> filename-order report retention).,
+# ]
 async def run_daily(
     wf: Any,
     *,
@@ -684,24 +690,12 @@ async def run_daily(
 
             # Step 3: dev_artifacts clean for each archived (or would-archive) sealed program.
             if sealed_res.get("outcome") in ("archived", "would_archive"):
-                try:
-                    clean_res = active_clean_dev(prog_handle, apply=apply)
-                    report["dev_clean"].append({
-                        "program": prog_handle,
-                        "status": "cleaned" if apply else "would_clean",
-                        "result": clean_res,
-                    })
-                except Exception as error:  # noqa: BLE001 — handle ONLY dev_roots_pending_design_rev cleanly
-                    code = getattr(error, "code", None)
-                    if code == "dev_roots_pending_design_rev":
-                        report["dev_clean"].append({
-                            "program": prog_handle,
-                            "status": "pending_design_rev",
-                            "code": "dev_roots_pending_design_rev",
-                            "detail": str(error)[:200],
-                        })
-                    else:
-                        raise
+                clean_res = active_clean_dev(prog_handle, apply=apply)
+                report["dev_clean"].append({
+                    "program": prog_handle,
+                    "status": "cleaned" if apply else "would_clean",
+                    "result": clean_res,
+                })
     finally:
         if opened_room is not None:
             opened_room.store.close()

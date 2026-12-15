@@ -157,9 +157,16 @@ def test_dry_run_default_and_apply_runs_cut_then_due_sealed_then_clean(tmp_path:
 
         def fake_clean(prog, *, apply=False):
             steps.append(f"clean:{prog}:apply={apply}")
-            err = RuntimeError("dev_roots_pending_design_rev: waiting on F2")
-            err.code = "dev_roots_pending_design_rev"  # type: ignore[attr-defined]
-            raise err
+            return {
+                "ok": True,
+                "mode": "program",
+                "program": prog,
+                "apply": apply,
+                "removed": [] if not apply else [{"root_path": "/tmp/sc-1", "kind": "scratch"}],
+                "would_remove": [{"root_path": "/tmp/sc-1", "kind": "scratch"}] if not apply else [],
+                "held": [],
+                "held_by_reason": {},
+            }
 
         mail = FakeMail()
         ledger = tmp_path / "cuts.jsonl"
@@ -182,7 +189,8 @@ def test_dry_run_default_and_apply_runs_cut_then_due_sealed_then_clean(tmp_path:
         assert dry["apply"] is False
         assert dry["cuts"][0]["outcome"] == "would_cut"
         assert [s["program"] for s in dry["sealed"]] == ["[ap:SEAL01]"]  # YONG01 not yet due
-        assert dry["dev_clean"][0]["code"] == "dev_roots_pending_design_rev"
+        assert dry["dev_clean"][0]["status"] == "would_clean"
+        assert dry["dev_clean"][0]["result"]["would_remove"][0]["root_path"] == "/tmp/sc-1"
         assert mail.sent == []
 
         # Apply mode: runs cut -> export_cut -> due sealed -> clean -> Mail.send receipt.
@@ -202,6 +210,7 @@ def test_dry_run_default_and_apply_runs_cut_then_due_sealed_then_clean(tmp_path:
             attested_actor="job:oc-archive-daily",
         ))
         assert applied["apply"] is True
+        assert applied["dev_clean"][0]["status"] == "cleaned"
         assert steps == [
             "cut:[ap:OPEN01]",
             "export_cut:u-cut-dock",
@@ -217,7 +226,7 @@ def test_dry_run_default_and_apply_runs_cut_then_due_sealed_then_clean(tmp_path:
         store.close()
 
 
-def test_dev_clean_message_without_pending_code_is_reraised(tmp_path: Path) -> None:
+def test_dev_clean_failures_propagate_loudly(tmp_path: Path) -> None:
     store = _open_store(tmp_path)
     try:
         now = 1_800_000_000.0
@@ -228,8 +237,8 @@ def test_dev_clean_message_without_pending_code_is_reraised(tmp_path: Path) -> N
             lifecycle="sealed",
             sealed_at=now - 3 * 86400,
         )
-        error = RuntimeError("Unexpected cleanup failure mentioning dev_roots_pending_design_rev")
-        assert not hasattr(error, "code")
+        error = RuntimeError("dev_artifacts clean failure must propagate loudly")
+        error.code = "room_unavailable"  # type: ignore[attr-defined]
 
         async def fake_export_sealed(wf, prog, **kwargs):
             return {"program": prog, "outcome": "archived"}
@@ -364,6 +373,8 @@ def test_no_freeze_sweep_no_ripeness_no_ledger_pending_scan() -> None:
         "st_mtime",
         "oc_archive_cut.lock",
         "fcntl",
+        "dev_roots_pending_design_rev",
+        "ledger-repair",
     ):
         assert forbidden not in source, f"forbidden token {forbidden!r} found in oc_archive_daily.py"
 
