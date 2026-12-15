@@ -158,6 +158,38 @@ def _setup_app_cgroup(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, includ
 # ----------------------------------------------------------------------------- executable green tests
 
 
+def test_opencode_stop_http_error_surfaces(monkeypatch: pytest.MonkeyPatch) -> None:
+    import oc_client
+
+    body = {"_tag": "Conflict", "message": "stop refused"}
+    calls: list[str] = []
+
+    def interrupt(sid: str) -> tuple[int, Any]:
+        calls.append(sid)
+        return 409, body
+
+    class StopRoom:
+        def session(self, sid: str, *, live: bool) -> dict[str, Any]:
+            assert (sid, live) == ("ses_worker", False)
+            return {"ok": True, "data": {"engine": "opencode"}}
+
+    monkeypatch.setattr(oc_client, "oc_interrupt", interrupt)
+    room = StopRoom()
+    pairs = [("ses_worker", 1)]
+    message = f"OpenCode engine stop failed for ses_worker (HTTP 409): {body}"
+
+    with pytest.raises(RuntimeError) as cohort_error:
+        oc_seal.stop_cohort(None, pairs, caller="ses_caller", room=room)
+    assert str(cohort_error.value) == message
+
+    wf = _FakeWorkflowy()
+    with pytest.raises(RuntimeError) as seal_error:
+        asyncio.run(oc_seal.finish({"closed": pairs}, program=PROG, caller="ses_caller", wf=wf, room=room))
+    assert str(seal_error.value) == message
+    assert calls == ["ses_worker", "ses_worker"]
+    assert wf.calls == []
+
+
 def test_finish_stops_only_the_cohort_own_last(tmp_path: Path) -> None:
     store = _open_store(tmp_path)
     try:

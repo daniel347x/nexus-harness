@@ -382,7 +382,7 @@ def stop_session_engine(
     engine_stop: Callable[[str, int | None], Any] | None = None,
     room: Any = None,
 ) -> None:
-    """Run I-8 engine stop for one closed (session_id, generation) pair: wait_for_no_passing, then stop."""
+    """Run I-8 engine stop for one closed pair; raise on a non-success OpenCode response."""
     if store is not None:
         sessions.wait_for_no_passing(store, session=session_id)
     if engine_stop is not None:
@@ -398,7 +398,9 @@ def stop_session_engine(
     if engine == "opencode":
         from oc_client import oc_interrupt
 
-        oc_interrupt(session_id)
+        status, body = oc_interrupt(session_id)
+        if not 200 <= status < 300:
+            raise RuntimeError(f"OpenCode engine stop failed for {session_id} (HTTP {status}): {body}")
         return
     from claude_headless import host
 
