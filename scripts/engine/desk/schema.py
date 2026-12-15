@@ -2,7 +2,7 @@
 
 Steps 1-3 remain verbatim so fresh stores and existing v3 pre-C7 stores step cleanly into step 4.
 Step 4 drops retired pre-C7 tables (`desk_proxy_answers`, `desk_proxy_rounds`, `desk_deliveries`,
-`desk_import_errors`) and obsolete counters (`cutover_state`, `cutover_phase`, `sweep_heartbeat`),
+`desk_import_errors`) and the three retired cutover/sweep counters in `desk_counters`,
 creates `desk_relays` with bounded `desk_*` indexes, rebuilds `desk_runs`, `desk_run_items`,
 `desk_rulings` (preserving pre-C7 history with `legacy_imported = 1` and read-only `pre_c7_report`
 JSON, dropping `DEFAULT 'desk'` and legacy delivery/report columns), and `desk_modes` (`set_at_ms`,
@@ -482,7 +482,7 @@ DESK_SCHEMA = ((
 #   id=engine-desk@schema,
 #   slice_labels=opc-desk-rulings,opc-engine,opc-memory,
 #   kind=ast,
-#   comment=Applies breaking Desk schema v4 (floors 4/4) in engine.sqlite3: refuses pre-C7 open runs via DeskMigrationBlocked (checked through PRAGMA table_info with zero sqlite_master probe), creates desk_relays, rebuilds desk_runs/desk_run_items/desk_rulings/desk_modes with desk_* indexes and read-only pre_c7_report history, drops retired tables/counters/'schema' mode, and seeds store_id/ruling_seq/ruling_chain_hash on writable stores.,
+#   comment=Applies breaking Desk schema v4 (floors 4/4) in engine.sqlite3: refuses pre-C7 open runs via DeskMigrationBlocked (checked through PRAGMA table_info with zero catalog-table probe), creates desk_relays, rebuilds desk_runs/desk_run_items/desk_rulings/desk_modes with desk_* indexes and read-only pre_c7_report history, drops retired tables/counters/'schema' mode, and seeds store_id/ruling_seq/ruling_chain_hash on writable stores.,
 # ]
 def ensure(store: Store) -> int:
     """Apply Desk schema v4 (floors 4/4) on a writable store and seed core witness counters."""

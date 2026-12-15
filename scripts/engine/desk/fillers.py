@@ -2,7 +2,7 @@
 
 Registered in config/field_ownership.toml under piece = "F6" (store_modules = ["desk"], zero
 message_key_families). All reads inside X18 and X8 go through bounded Room readers and core
-state primitives; no sqlite_master probe, no hardcoded schedule fallback, no second classifier.
+state primitives; no catalog-table probe, no hardcoded schedule fallback, no second classifier.
 """
 from __future__ import annotations
 
@@ -13,7 +13,6 @@ import time
 from typing import Any, Callable, Mapping, Sequence
 
 import seat_roles
-from ..room import Room
 from ..state import BoundFillerContext, FillerLoadError, StateRefused, messages, sessions
 
 REQUIRED_SCHEDULED_SEATS: frozenset[str] = frozenset({"role:inbox", "role:desk"})
@@ -80,7 +79,7 @@ def _parse_msg_id(value: Any) -> int:
     return mid
 
 
-def _exhaust_relays_for_message(room: Room, relay_msg_id: int, *, tx: Any) -> list[dict[str, Any]]:
+def _exhaust_relays_for_message(room: Any, relay_msg_id: int, *, tx: Any) -> list[dict[str, Any]]:
     rows: list[dict[str, Any]] = []
     cursor: str | None = None
     while True:
@@ -146,6 +145,8 @@ def x18_answer_custodian(
     reply_to_id: int,
 ) -> None:
     """Enforce single-custodian answer ownership for `kind='answer'` (Design §5.4.3 / CH-F6-1)."""
+    from ..room import Room
+
     del reply_to_id
     room = Room.over(tx.store)
     root_id = int(root["id"])
@@ -290,6 +291,8 @@ def x8_start_run(
             "no_authority",
             f"caller {caller!r} holds neither role:desk nor role:primary for Desk run start",
         )
+    from ..room import Room
+
     room = Room.over(tx.store)
     w_res = room.session(session_id, tx=tx, live=False)
     if not w_res["ok"]:
