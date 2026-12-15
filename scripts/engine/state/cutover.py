@@ -30,12 +30,13 @@ from ..relay import schema as relay_schema
 from ..seats import forks as seats_forks
 from ..snapshots import schema as snapshots_schema
 from ..store import SCHEMA_CODE_VERSIONS, Store
+from ..supervision import schema as supervision_schema
 from ..warm import schema as warm_schema
 from . import cohort, schema as state_schema
 from .cohort import CutoverRefused
 from .process import BOOT_ID_PATH, _read_boot_id
 
-# All 12 kept schemas built through Unit 2 2f4-opt in SCHEMA_CODE_VERSIONS order (excluding 'engine',
+# All 13 kept schemas built through Unit 4 4c-f5 in SCHEMA_CODE_VERSIONS order (excluding 'engine',
 # which Store.open applies). Later locked schemas register here in the merge that lands their DDL.
 KEPT_SCHEMA_ENSURERS: tuple[tuple[str, Callable[[Store], Any]], ...] = (
     ("state", state_schema.ensure),
@@ -50,6 +51,7 @@ KEPT_SCHEMA_ENSURERS: tuple[tuple[str, Callable[[Store], Any]], ...] = (
     ("relay", relay_schema.ensure),
     ("warm", warm_schema.ensure),
     ("optimizer", optimizer_schema.ensure),
+    ("supervision", supervision_schema.ensure),
     ("purge", purge_schema.ensure),
     ("dev_roots", dev_roots_schema.ensure),
     ("snapshots", snapshots_schema.ensure),

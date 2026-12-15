@@ -908,7 +908,7 @@ def _project_report(row: sqlite3.Row) -> dict[str, Any]:
 #   id=engine-room@Room,
 #   slice_labels=opc-room-api,opc-data-map,opc-engine,
 #   kind=ast,
-#   comment=Strictly read-only query authority over core state tables (47 non-secret sessions cols, programs, messages, cutover), core-hook readers (open_state_watch, active_answer_for/answers_for, recovery_work, halt_recovery_session), Desk v4 bounded readers (8 F6 operational + 6 kept Desk readers), off-tx live display reads, and cleaned retained subsystems. Checks Store.check_reader_floors on every call (unlisted-schema StoreError propagates; StaleBuildError returns unknown_coverage), enforces index-bounded queries with zero table scans, refuses unknown_coverage on absent tables with zero _has_table/sqlite_master probes, and never writes or synthesizes defaults.,
+#   comment=Strictly read-only query authority over core state tables (47 non-secret sessions cols, programs, messages, cutover), core-hook readers (open_state_watch, active_answer_for/answers_for, recovery_work, halt_recovery_session), Desk v4 bounded readers (8 F6 operational + 6 kept Desk readers), F5 supervision readers (deadline, auto_resume_intent, recovered_generation, unit_notice), off-tx live display reads, and cleaned retained subsystems. Checks Store.check_reader_floors on every call (unlisted-schema StoreError propagates; StaleBuildError returns unknown_coverage), enforces index-bounded queries with zero table scans, refuses unknown_coverage on absent tables with zero _has_table/sqlite_master probes, and never writes or synthesizes defaults.,
 # ]
 class Room:
     """One strictly read-only query path over engine.sqlite3 (I-4)."""
@@ -5032,3 +5032,110 @@ class Room:
         if not rows:
             return self._answer(error=("not_found", f"snapshot not found: {h}"))
         return self._answer(data=self._project_snapshot(rows[0]))
+
+    # ------------------------------------------------------------------ Supervision readers (F5)
+
+    @_query
+    def deadline(self, session: str, *, tx: Any = None) -> dict[str, Any]:
+        """Single PK lookup on session_supervision(session) + PK lookup of messages(deadline_id)."""
+        sid = _non_empty_str(session, "session")
+
+        def run(reader: Any) -> dict[str, Any]:
+            rows = self._sql_read(
+                "SELECT session, deadline_n, deadline_id, base_gone_id, auto_resume_on_mail, last_checkin_at "
+                "FROM session_supervision WHERE session = ?",
+                (sid,),
+                tx=reader,
+            )
+            if not rows:
+                return self._answer(error=("not_found", f"session supervision row not found: {sid}"))
+            sup = rows[0]
+            deadline_id = sup["deadline_id"]
+            msg_data: dict[str, Any] | None = None
+            if deadline_id is not None:
+                msg_rows = self._sql_read(
+                    "SELECT * FROM messages WHERE id = ?",
+                    (int(deadline_id),),
+                    tx=reader,
+                )
+                if msg_rows:
+                    msg_data = _project_message(msg_rows[0])
+            return self._answer(
+                data={
+                    "session": sup["session"],
+                    "deadline_n": int(sup["deadline_n"]),
+                    "deadline_id": int(deadline_id) if deadline_id is not None else None,
+                    "base_gone_id": int(sup["base_gone_id"]) if sup["base_gone_id"] is not None else None,
+                    "auto_resume_on_mail": (
+                        int(sup["auto_resume_on_mail"]) if sup["auto_resume_on_mail"] is not None else None
+                    ),
+                    "last_checkin_at": (
+                        float(sup["last_checkin_at"]) if sup["last_checkin_at"] is not None else None
+                    ),
+                    "message": msg_data,
+                }
+            )
+
+        if tx is not None:
+            return run(tx)
+        with self.store.read_snapshot() as snap:
+            return run(snap)
+
+    @_query
+    def auto_resume_intent(self, session: str, *, tx: Any = None) -> dict[str, Any]:
+        """Single PK lookup of recorded auto_resume_on_mail intent on session_supervision(session)."""
+        sid = _non_empty_str(session, "session")
+        rows = self._sql_read(
+            "SELECT session, auto_resume_on_mail FROM session_supervision WHERE session = ?",
+            (sid,),
+            tx=tx,
+        )
+        if not rows:
+            return self._answer(error=("not_found", f"session supervision row not found: {sid}"))
+        val = rows[0]["auto_resume_on_mail"]
+        return self._answer(
+            data={
+                "session": rows[0]["session"],
+                "auto_resume_on_mail": int(val) if val is not None else None,
+            }
+        )
+
+    @_query
+    def recovered_generation(self, session: str, generation: int, *, tx: Any = None) -> dict[str, Any]:
+        """Single PK lookup on recovered_generations(session, generation)."""
+        sid = _non_empty_str(session, "session")
+        if isinstance(generation, bool) or not isinstance(generation, int) or generation < 1:
+            raise ValueError("generation must be a positive integer")
+        rows = self._sql_read(
+            "SELECT session, generation, source_generation "
+            "FROM recovered_generations WHERE session = ? AND generation = ?",
+            (sid, generation),
+            tx=tx,
+        )
+        if not rows:
+            return self._answer(error=("not_found", f"recovered generation not found: {sid}@{generation}"))
+        row = rows[0]
+        return self._answer(
+            data={
+                "session": row["session"],
+                "generation": int(row["generation"]),
+                "source_generation": int(row["source_generation"]),
+            }
+        )
+
+    @_query
+    def unit_notice(self, manager: str, unit: str, *, tx: Any = None) -> dict[str, Any]:
+        """Single PK lookup on unit_notices(manager, unit)."""
+        mgr = _non_empty_str(manager, "manager")
+        unit_name = _non_empty_str(unit, "unit")
+        rows = self._sql_read(
+            "SELECT manager, unit, message_id, meaning, reason, source, "
+            "invocation_id, service_result, exit_code, exit_status, "
+            "active_state, sub_state, error_code, native_facts_json, observed_at "
+            "FROM unit_notices WHERE manager = ? AND unit = ?",
+            (mgr, unit_name),
+            tx=tx,
+        )
+        if not rows:
+            return self._answer(error=("not_found", f"unit notice not found: {mgr}/{unit_name}"))
+        return self._answer(data=dict(rows[0]))

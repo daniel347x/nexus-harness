@@ -15,3 +15,19 @@ cutoff_s = 3600
 [scheduled_seats]
 "role:inbox" = 300
 "role:desk" = 300
+
+[check_in_s]
+manager = 7200
+manager_fork = 3600
+conductor = 3600
+conductor_fork = 3600
+worker = 3600
+helper = 1800
+seat = 3600
+base = 3600
+standing = 1800
+desk-run = 3600
+desk-grill = 3600
+desk-explain = 3600
+relay-leg = 3600
+relay-auditor = 3600

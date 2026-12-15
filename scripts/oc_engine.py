@@ -68,6 +68,8 @@ INFRA_WATCH_PROPERTIES: tuple[str, ...] = (
     "SubState",
     "Result",
     "InvocationID",
+    "ExecMainCode",
+    "ExecMainStatus",
 )
 TRANSITIONAL_STATES = frozenset({"activating", "deactivating", "reloading"})
 SELF_INFRA_UNITS = frozenset({f"{INFRA_WATCH}.service", f"{INFRA_WATCH}.timer"})
@@ -133,7 +135,7 @@ WATCHED_UNITS: tuple[WatchedUnit, ...] = (
     # Continuous non-watchdog services (all-clear admitted on ActiveState=active).
     WatchedUnit("oc-payload-proxy.service", "system", "continuous_service"),
     WatchedUnit("oc-manager-app.service", "system", "continuous_service"),
-    WatchedUnit("oc-phone-links.service", "user", "continuous_service"),
+    WatchedUnit("oc-phone-links.service", "system", "continuous_service"),
     WatchedUnit("cloudflared.service", "system", "continuous_service"),
     # Timer-driven pairs (each .timer and .service watched explicitly on its owner manager).
     *(
@@ -215,7 +217,7 @@ def install_commands(unit_dir: Path = UNIT_DIR) -> list[list[str]]:
 #   id=oc-engine@unit_state,
 #   slice_labels=opc-engine,opc-engine-check,
 #   kind=ast,
-#   comment=Read live systemd unit properties via systemctl show on the unit's owner manager (system or --user, inheriting installed XDG_RUNTIME_DIR with zero code fallback and zero built-in timeout): returns exact LoadState, UnitFileState, ActiveState, SubState, Result, NRestarts, InvocationID (empty -> None), and MainPID, or ok=False with error on read failure.,
+#   comment=Read live systemd unit properties via systemctl show on the unit's owner manager (system or --user, inheriting installed XDG_RUNTIME_DIR with zero code fallback and zero built-in timeout): returns exact LoadState, UnitFileState, ActiveState, SubState, Result, NRestarts, InvocationID (empty -> None), MainPID, ExecMainCode, and ExecMainStatus (absent/0 -> None), or ok=False with error on read failure.,
 # ]
 def unit_state(
     name: str = f"{UNIT}.service",
@@ -259,6 +261,14 @@ def unit_state(
     restarts_raw = seen.get("NRestarts", "")
     main_raw = seen.get("MainPID", "")
     inv_raw = seen.get("InvocationID", "")
+    exec_code_raw = seen.get("ExecMainCode", "")
+    exec_status_raw = seen.get("ExecMainStatus", "")
+    exec_main_code = exec_code_raw if (exec_code_raw and exec_code_raw != "0") else None
+    exec_main_status = (
+        exec_status_raw
+        if (exec_status_raw and not (exec_status_raw == "0" and exec_main_code is None))
+        else None
+    )
     return {
         "ok": True,
         "unit": name,
@@ -271,6 +281,8 @@ def unit_state(
         "n_restarts": int(restarts_raw) if restarts_raw.isdigit() else None,
         "invocation_id": inv_raw if inv_raw else None,
         "main_pid": int(main_raw) if main_raw.isdigit() and int(main_raw) > 0 else None,
+        "exec_main_code": exec_main_code,
+        "exec_main_status": exec_main_status,
         "command": cmd,
     }
 
@@ -775,8 +787,8 @@ def _classify_watched_unit(
         "sender": "job:oc-infra-watch",
         "invocation_id": obs.get("invocation_id"),
         "service_result": obs.get("result"),
-        "exit_code": None,
-        "exit_status": None,
+        "exit_code": _normalize_exit_code(obs.get("exec_main_code")),
+        "exit_status": _normalize_exit_status(obs.get("exec_main_status")),
         "active_state": obs.get("active_state"),
         "sub_state": obs.get("sub_state"),
         "error_code": None,
@@ -791,6 +803,8 @@ def _classify_watched_unit(
             "reason": "read_unavailable",
             "invocation_id": None,
             "service_result": None,
+            "exit_code": None,
+            "exit_status": None,
             "active_state": None,
             "sub_state": None,
             "error_code": str(obs.get("error") or "systemctl_read_failed"),
@@ -1287,7 +1301,7 @@ def daily(
         return {"state": "delegated", "code": 0, "command": cmd, "reason": f"started {DAILY}.service"}
 
     from engine.msg.store import Mail
-    from engine.state import process as state_process, sessions as state_sessions
+    from engine.state import close_write_modules, process as state_process, sessions as state_sessions
     from engine.store import Store
 
     proc_oracle = state_process.read_process if read_proc is None else read_proc
@@ -1312,7 +1326,7 @@ def daily(
                 age_s = ts - started_at
                 if age_s >= DAILY_CUTOFF_S:
                     # Dan's 1-hour no-data-loss cutoff ([ap:MGS0KW], D4-6): close via attested job:oc-engine-daily.
-                    with target_store.write("state") as tx:
+                    with target_store.write(close_write_modules()) as tx:
                         state_sessions.request_close(
                             tx,
                             session=sid,
