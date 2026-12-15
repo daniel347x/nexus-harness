@@ -817,9 +817,9 @@ def test_oc_claude_restart_close_covered_closes_only_covered_claude_host_session
             "kept": ["cc-caller", "cc-owes-carry", "cc-owes-passing"],
         }
         assert host.calls == [
-            ("stop_session", {"session": "agy-covered-worker", "engine": "antigravity"}),
-            ("stop_session", {"session": "cc-covered-worker", "engine": "claude"}),
-            ("stop_session", {"session": "ses_mismatched_claude_id", "engine": "claude"}),
+            ("antigravity", {"operation": "close", "session_id": "agy-covered-worker", "generation": 1}),
+            ("close_session", {"session_id": "cc-covered-worker", "generation": 1}),
+            ("close_session", {"session_id": "ses_mismatched_claude_id", "generation": 1}),
         ]
 
         # Real store mutations committed by Unit 2's oc_seat.cmd_close -> sessions.request_close.

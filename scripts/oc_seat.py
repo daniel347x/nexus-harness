@@ -2404,7 +2404,7 @@ def cmd_resume(
 #   id=oc-seat@cmd_close,
 #   slice_labels=opc-seat-lifecycle,
 #   kind=ast,
-#   comment=Close a session via Core I-8 (sessions.request_close + wait_for_no_passing) and stop its engine using Room.session(S)['engine']; zero idle gate and zero prefix inference.,
+#   comment=Close a session via Core I-8 (sessions.request_close + wait_for_no_passing) and stop its engine using Room.session(S)['engine'] (oc_interrupt for opencode, host close_session for claude, host antigravity close for antigravity with session_id and closed generation); zero idle gate and zero prefix inference.,
 # ]
 def cmd_close(
     a: argparse.Namespace,
@@ -2422,17 +2422,27 @@ def cmd_close(
         try:
             with target_store.write("state") as tx:
                 state_sessions.request_close(tx, session=a.sid, env=env)
+                closed_ans = target_room.session(a.sid, tx=tx, live=False)
         except StateRefused as exc:
             raise oc_backend.SeatError(f"❌ {exc.code}: {exc.message}", oc_backend.EXIT_ERROR, code=exc.code) from None
+        if not isinstance(closed_ans, dict) or closed_ans.get("ok") is not True:
+            err = (closed_ans or {}).get("error") if isinstance(closed_ans, dict) else {}
+            code = (err or {}).get("code") or "no_session_row"
+            msg = (err or {}).get("message") or f"session {a.sid!r} has no row"
+            raise oc_backend.SeatError(f"❌ {code}: {msg}", oc_backend.EXIT_ERROR, code=code)
+        generation = closed_ans["data"]["generation"]
         state_sessions.wait_for_no_passing(target_store, session=a.sid)
         if engine == "opencode":
             try:
                 oc_client.oc_interrupt(a.sid)
             except Exception:  # noqa: BLE001 — close_requested_at is already durable
                 pass
-        else:
+        elif engine == "claude":
             conn = host if host is not None else oc_backend.connect(require_seats=False, wait=True)
-            conn.call("stop_session", session=a.sid, engine=engine)
+            conn.call("close_session", session_id=a.sid, generation=generation)
+        elif engine == "antigravity":
+            conn = host if host is not None else oc_backend.connect(require_seats=False, wait=True)
+            conn.call("antigravity", operation="close", session_id=a.sid, generation=generation)
         print(f"closed {a.sid} ({engine})")
         return 0
     finally:

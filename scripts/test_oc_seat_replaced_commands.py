@@ -80,6 +80,7 @@ def _seed_session(
     requested_model: str | None = None,
     seat: str | None = None,
     holds_seat: int = 0,
+    generation: int = 1,
     context_tokens: int | None = None,
     context_window: int | None = None,
 ) -> None:
@@ -90,7 +91,7 @@ def _seed_session(
                 id, engine, program, program_kind, socket, parent, role,
                 model, requested_model, seat, holds_seat, generation, binding_sha256,
                 context_tokens, context_window, covered_seq, close_on_done, started_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, 0, 0, 1000.0)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, 1000.0)
             """,
             (
                 sid,
@@ -104,6 +105,7 @@ def _seed_session(
                 requested_model or model,
                 seat,
                 holds_seat,
+                generation,
                 _BIND_SHA if engine in ("claude", "antigravity") else None,
                 context_tokens,
                 context_window,
@@ -326,7 +328,8 @@ def test_cancel_and_close_from_rows_engine(tmp_path, monkeypatch):
     try:
         # Deliberately mismatch ID syntax vs row engine to prove Row.engine wins (never ID syntax).
         _seed_session(store, sid="cc-actually-opencode", engine="opencode", role="worker")
-        _seed_session(store, sid="ses_actually_claude", engine="claude", role="worker", model="anthropic/claude-opus-5-5")
+        _seed_session(store, sid="ses_actually_claude", engine="claude", role="worker", model="anthropic/claude-opus-5-5", generation=3)
+        _seed_session(store, sid="cc-actually-neon", engine="antigravity", role="worker", model="antigravity/gemini-4-neon", generation=2)
         _seed_session(store, sid="cc-caller-close", engine="claude", role="manager", seat="role:primary", holds_seat=1)
 
         interrupted: list[str] = []
@@ -372,8 +375,19 @@ def test_cancel_and_close_from_rows_engine(tmp_path, monkeypatch):
             host=host,
             env=env,
         ) == 0
-        assert host.calls == [("stop_session", {"session": "ses_actually_claude", "engine": "claude"})]
+        assert host.calls == [("close_session", {"session_id": "ses_actually_claude", "generation": 3})]
         assert room.session("ses_actually_claude", live=False)["data"]["close_requested_at"] is not None
+
+        host.calls.clear()
+        assert oc_seat.cmd_close(
+            argparse.Namespace(sid="cc-actually-neon"),
+            store=store,
+            room=room,
+            host=host,
+            env=env,
+        ) == 0
+        assert host.calls == [("antigravity", {"operation": "close", "session_id": "cc-actually-neon", "generation": 2})]
+        assert room.session("cc-actually-neon", live=False)["data"]["close_requested_at"] is not None
     finally:
         store.close()
 
