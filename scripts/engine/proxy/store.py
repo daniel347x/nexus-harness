@@ -143,7 +143,7 @@ def read_proxy_retention_days(*, config_path: str | Path | None = None) -> int:
 #   id=engine.proxy.store@ProxyStore,
 #   slice_labels=opc-data-map,opc-stores,opc-proxy-plugins,
 #   kind=ast,
-#   comment=Single-module Store.write('proxy') owner of proxy_exchanges: INSERTs one 'forwarded' row per upstream attempt (never INSERT OR REPLACE), CAS-transitions to 'completed' or 'failed', and prunes aged rows via fail-closed proxy_exchange_retention_days.,
+#   comment=Single-module Store.write('proxy') owner of proxy_exchanges: INSERTs one 'forwarded' row per upstream attempt (strict plain INSERT, never overwriting an existing row), CAS-transitions to 'completed' or 'failed', and prunes aged rows via fail-closed proxy_exchange_retention_days.,
 # ]
 class ProxyStore:
     """Sole writer for ``proxy_exchanges`` inside single-module ``Store.write("proxy")`` transactions."""
@@ -160,7 +160,7 @@ class ProxyStore:
         wire_account_kind: str | None = None,
         forwarded_at: float | int | str | None = None,
     ) -> dict[str, Any]:
-        """Insert one new per-attempt ``'forwarded'`` row before upstream connect (never ``INSERT OR REPLACE``)."""
+        """Insert one new per-attempt ``'forwarded'`` row before upstream connect (strict plain INSERT, never overwriting)."""
         eid = _require_non_empty_str("exchange_id", exchange_id)
         sid = _validate_session_id(session_id)
         route_val = _require_non_empty_str("route", route)
