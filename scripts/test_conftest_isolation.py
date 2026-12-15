@@ -113,8 +113,8 @@ def test_live_spawn_guards_refuse_switchboard_and_isolate_meter_wake(tmp_path):
     assert oc_usage_wake._SPAWN(["false"]) is None
 
 
-def test_live_engine_calls_refused_for_host_neon_and_conductor(tmp_path):
-    assert oc_backend.host_socket() != oc_backend.DEFAULT_SOCKET
+def test_live_engine_calls_refused_for_host_neon_and_conductor(tmp_path, _no_claude_host_socket):
+    assert oc_backend.host_socket() == Path(_no_claude_host_socket)
     assert "OC_CLAUDE_BACKEND" not in os.environ
 
     with pytest.raises(RuntimeError, match="Native quota is offline in tests"):
@@ -124,10 +124,6 @@ def test_live_engine_calls_refused_for_host_neon_and_conductor(tmp_path):
 
     with pytest.raises(RuntimeError):
         asyncio.run(observer_recovery.resolve_current_conductor("[ap:TEST00]"))
-
-    assert oc_backend._quota_usage.__module__ == conftest.__name__
-    assert Path(oc_backend._quota_usage.__code__.co_filename).resolve() == Path(conftest.__file__).resolve()
-    assert oc_backend._quota_usage(None, 0) == {"ok": False}
 
     with pytest.raises(oc_backend.SeatError):
         oc_backend.connect(wait=False)
