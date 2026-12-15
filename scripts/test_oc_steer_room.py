@@ -1,4 +1,4 @@
-"""Unit 4 checkpoint 4a tests for Mail.send (U4-P1) and oc_steer.py (U4-P7)."""
+"""Unit 4 checkpoint 4a + 4e tests for Mail.send (U4-P1) and oc_steer.py (U4-P7 + U4-P9)."""
 from __future__ import annotations
 
 import hashlib
@@ -41,12 +41,18 @@ def _open_store(tmp_path: Path) -> Store:
     return store
 
 
-def _seed_program(store: Store, prog_id: str, *, lifecycle: str = "open") -> None:
+def _seed_program(
+    store: Store,
+    prog_id: str,
+    *,
+    lifecycle: str = "open",
+    notes_ap: str | None = None,
+) -> None:
     with store.write("state") as tx:
         tx.execute(
-            """INSERT INTO programs (id, kind, title, started_at, started_by, excluded_families, lifecycle)
-               VALUES (?, 'full', 'Test Program', 1000.0, 'ses_seed', '[]', ?)""",
-            (prog_id, lifecycle),
+            """INSERT INTO programs (id, kind, title, started_at, started_by, excluded_families, lifecycle, notes_ap)
+               VALUES (?, 'full', 'Test Program', 1000.0, 'ses_seed', '[]', ?, ?)""",
+            (prog_id, lifecycle, notes_ap),
         )
 
 
@@ -720,20 +726,37 @@ def test_key_deduplicates_retries_same_caller(tmp_path: Path) -> None:
         caller_env = _seed_session(store, "ses_retry_1", socket="[ap:SOCK01]")
         f = _write_text(tmp_path, "retry.md", "Idempotent body.")
         captures: list[tuple[str, str]] = []
+        freezes: list[tuple[str, str, str]] = []
 
         def fake_capture(parent: str, title: str, body: str) -> str:
             captures.append((parent, title))
             return "[ap:REC101]"
 
+        def fake_freeze(record_ap: str, basis_ref: str, by: str) -> None:
+            freezes.append((record_ap, basis_ref, by))
+
         cli = ["--manager", "inbox", "--writes", "--key", "op-1", "--record", "--file", str(f)]
-        rc1 = oc_steer.run(oc_steer.build_parser().parse_args(cli), store=store, env=caller_env, capture=fake_capture)
-        rc2 = oc_steer.run(oc_steer.build_parser().parse_args(cli), store=store, env=caller_env, capture=fake_capture)
+        rc1 = oc_steer.run(
+            oc_steer.build_parser().parse_args(cli),
+            store=store,
+            env=caller_env,
+            capture=fake_capture,
+            freeze=fake_freeze,
+        )
+        rc2 = oc_steer.run(
+            oc_steer.build_parser().parse_args(cli),
+            store=store,
+            env=caller_env,
+            capture=fake_capture,
+            freeze=fake_freeze,
+        )
         assert rc1 == 0
         assert rc2 == 0
         assert len(captures) == 1
         assert store.read("SELECT COUNT(*) AS n FROM messages")[0]["n"] == 1
         row = Room.over(store).message_by_key("steer:ses_retry_1:op-1")["data"]
         assert row["record"] == "[ap:REC101]"
+        assert freezes == [("[ap:REC101]", f"M-{row['id']}", "ses_retry_1")]
     finally:
         store.close()
 
@@ -1130,6 +1153,7 @@ def test_steer_caller_session_room_error_surfaces_by_name_never_guesses_sender(
             assert err_code in err
             assert err_msg in err
             assert "no_caller_socket" not in err
+            assert "socket_not_recorded" not in err
             monkeypatch.setattr(Room, "session", real_session)
 
         assert captures == []
@@ -1210,5 +1234,559 @@ def test_steer_record_capture_surfaces_runtime_error_and_does_not_swallow_bugs(
                 capture=lambda _p, _t, _b: (_ for _ in ()).throw(AssertionError("unexpected capture bug")),
             )
         assert store.read("SELECT COUNT(*) AS n FROM messages")[0]["n"] == 0
+    finally:
+        store.close()
+
+
+# ----------------------------------------------------------------------------- U4-P9 (4e): recorded-steer homes & loud freeze
+
+
+def test_record_program_target_uses_working_notes_and_refuses_null(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    store = _open_store(tmp_path)
+    try:
+        caller_env = _seed_session(store, "ses_prog_caller", socket="[ap:CALL01]")
+        _seed_program(store, "[ap:PRG001]", notes_ap="[ap:WN0001]")
+        _seed_program(store, "[ap:PRG002]", notes_ap=None)
+        f = _write_text(tmp_path, "prog_rec.md", "Program steer body.")
+        captures: list[tuple[str, str]] = []
+        freezes: list[tuple[str, str, str]] = []
+
+        def fake_capture(parent: str, title: str, body: str) -> str:
+            captures.append((parent, title))
+            return "[ap:REC201]"
+
+        def fake_freeze(record_ap: str, basis_ref: str, by: str) -> None:
+            freezes.append((record_ap, basis_ref, by))
+
+        # Recorded notes_ap -> captures under notes_ap, commits, freezes loudly.
+        args_ok = oc_steer.build_parser().parse_args(
+            ["[ap:PRG001]", "--writes", "--record", "--key", "p-ok", "--file", str(f)]
+        )
+        rc_ok = oc_steer.run(args_ok, store=store, env=caller_env, capture=fake_capture, freeze=fake_freeze)
+        assert rc_ok == 0
+        assert len(captures) == 1 and captures[0][0] == "[ap:WN0001]"
+        row = Room.over(store).message_by_key("steer:ses_prog_caller:p-ok")["data"]
+        assert row["to"] == "program:[ap:PRG001]"
+        assert row["record"] == "[ap:REC201]"
+        assert freezes == [("[ap:REC201]", f"M-{row['id']}", "ses_prog_caller")]
+
+        # Null notes_ap -> refuses working_notes_not_recorded even when caller has a socket.
+        capsys.readouterr()
+        args_null = oc_steer.build_parser().parse_args(
+            ["[ap:PRG002]", "--writes", "--record", "--key", "p-null", "--file", str(f)]
+        )
+        rc_null = oc_steer.run(args_null, store=store, env=caller_env, capture=fake_capture, freeze=fake_freeze)
+        err_null = capsys.readouterr().err
+        assert rc_null == oc_steer.EXIT_ATTENTION
+        assert "working_notes_not_recorded" in err_null
+        assert "[ap:PRG002]" in err_null
+        assert len(captures) == 1
+        assert len(freezes) == 1
+        assert store.read("SELECT COUNT(*) AS n FROM messages")[0]["n"] == 1
+
+        # Missing program row -> surfaces Room's not_found loudly (never coerced to working_notes_not_recorded).
+        capsys.readouterr()
+        args_missing = oc_steer.build_parser().parse_args(
+            ["[ap:PRG999]", "--writes", "--record", "--key", "p-miss", "--file", str(f)]
+        )
+        rc_missing = oc_steer.run(args_missing, store=store, env=caller_env, capture=fake_capture, freeze=fake_freeze)
+        err_missing = capsys.readouterr().err
+        assert rc_missing == oc_steer.EXIT_ATTENTION
+        assert "not_found" in err_missing
+        assert "working_notes_not_recorded" not in err_missing
+
+        # Non-not_found Room error -> surfaces loudly, never coerced and never falls through.
+        real_program = Room.program
+
+        def _fail_program(self: Room, handle: str, **kwargs: object) -> dict[str, object]:
+            return {"ok": False, "code": "unknown_coverage", "message": "programs table unreadable"}
+
+        monkeypatch.setattr(Room, "program", _fail_program)
+        capsys.readouterr()
+        rc_err = oc_steer.run(
+            oc_steer.build_parser().parse_args(
+                ["[ap:PRG001]", "--writes", "--record", "--key", "p-err", "--file", str(f)]
+            ),
+            store=store,
+            env=caller_env,
+            capture=fake_capture,
+            freeze=fake_freeze,
+        )
+        monkeypatch.setattr(Room, "program", real_program)
+        err_room = capsys.readouterr().err
+        assert rc_err == oc_steer.EXIT_ATTENTION
+        assert "unknown_coverage" in err_room
+        assert "programs table unreadable" in err_room
+        assert "working_notes_not_recorded" not in err_room
+        assert len(captures) == 1
+        assert len(freezes) == 1
+        assert store.read("SELECT COUNT(*) AS n FROM messages")[0]["n"] == 1
+    finally:
+        store.close()
+
+
+def test_record_sid_target_files_under_target_socket_and_refuses_null_naming_target(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    store = _open_store(tmp_path)
+    try:
+        caller_env = _seed_session(store, "ses_sid_caller", socket="[ap:CSOCK1]")
+        _seed_session(store, "ses_target_ok", socket="[ap:TS0001]")
+        _seed_session(store, "ses_target_null", socket=None)
+        f = _write_text(tmp_path, "sid_rec.md", "Direct session steer.")
+        captures: list[tuple[str, str]] = []
+        freezes: list[tuple[str, str, str]] = []
+
+        def fake_capture(parent: str, title: str, body: str) -> str:
+            captures.append((parent, title))
+            return "[ap:REC301]"
+
+        def fake_freeze(record_ap: str, basis_ref: str, by: str) -> None:
+            freezes.append((record_ap, basis_ref, by))
+
+        # Target socket recorded -> files under target's socket, NOT caller's socket.
+        rc_ok = oc_steer.run(
+            oc_steer.build_parser().parse_args(
+                ["--sid", "ses_target_ok", "--writes", "--record", "--key", "s-ok", "--file", str(f)]
+            ),
+            store=store,
+            env=caller_env,
+            capture=fake_capture,
+            freeze=fake_freeze,
+        )
+        assert rc_ok == 0
+        assert len(captures) == 1 and captures[0][0] == "[ap:TS0001]"
+        row = Room.over(store).message_by_key("steer:ses_sid_caller:s-ok")["data"]
+        assert row["to"] == "ses_target_ok"
+        assert row["record"] == "[ap:REC301]"
+        assert freezes == [("[ap:REC301]", f"M-{row['id']}", "ses_sid_caller")]
+
+        # Target socket null while caller HAS a socket -> refuses socket_not_recorded naming target.
+        capsys.readouterr()
+        rc_null = oc_steer.run(
+            oc_steer.build_parser().parse_args(
+                ["--sid", "ses_target_null", "--writes", "--record", "--key", "s-null", "--file", str(f)]
+            ),
+            store=store,
+            env=caller_env,
+            capture=fake_capture,
+            freeze=fake_freeze,
+        )
+        err_null = capsys.readouterr().err
+        assert rc_null == oc_steer.EXIT_ATTENTION
+        assert "socket_not_recorded" in err_null
+        assert "ses_target_null" in err_null
+        assert len(captures) == 1
+        assert len(freezes) == 1
+        assert store.read("SELECT COUNT(*) AS n FROM messages")[0]["n"] == 1
+    finally:
+        store.close()
+
+
+def test_record_seat_target_files_under_caller_socket_and_refuses_null(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    store = _open_store(tmp_path)
+    try:
+        env_ok = _seed_session(store, "ses_seat_ok", socket="[ap:MSOCK1]")
+        env_null = _seed_session(store, "ses_seat_null", socket=None)
+        f = _write_text(tmp_path, "seat_rec.md", "Seat steer body.")
+        captures: list[tuple[str, str]] = []
+        freezes: list[tuple[str, str, str]] = []
+
+        def fake_capture(parent: str, title: str, body: str) -> str:
+            captures.append((parent, title))
+            return "[ap:REC401]"
+
+        def fake_freeze(record_ap: str, basis_ref: str, by: str) -> None:
+            freezes.append((record_ap, basis_ref, by))
+
+        rc_ok = oc_steer.run(
+            oc_steer.build_parser().parse_args(
+                ["--manager", "inbox", "--writes", "--record", "--key", "m-ok", "--file", str(f)]
+            ),
+            store=store,
+            env=env_ok,
+            capture=fake_capture,
+            freeze=fake_freeze,
+        )
+        assert rc_ok == 0
+        assert len(captures) == 1 and captures[0][0] == "[ap:MSOCK1]"
+        row = Room.over(store).message_by_key("steer:ses_seat_ok:m-ok")["data"]
+        assert row["to"] == "role:inbox"
+        assert row["record"] == "[ap:REC401]"
+        assert freezes == [("[ap:REC401]", f"M-{row['id']}", "ses_seat_ok")]
+
+        capsys.readouterr()
+        rc_null = oc_steer.run(
+            oc_steer.build_parser().parse_args(
+                ["--manager", "inbox", "--writes", "--record", "--key", "m-null", "--file", str(f)]
+            ),
+            store=store,
+            env=env_null,
+            capture=fake_capture,
+            freeze=fake_freeze,
+        )
+        err_null = capsys.readouterr().err
+        assert rc_null == oc_steer.EXIT_ATTENTION
+        assert "socket_not_recorded" in err_null
+        assert "ses_seat_null" in err_null
+        assert len(captures) == 1
+        assert len(freezes) == 1
+        assert store.read("SELECT COUNT(*) AS n FROM messages")[0]["n"] == 1
+    finally:
+        store.close()
+
+
+def test_record_home_never_falls_through_to_another(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    store = _open_store(tmp_path)
+    try:
+        _seed_program(store, "[ap:PN0001]", notes_ap=None)
+        _seed_program(store, "[ap:PN0002]", notes_ap="[ap:WN0002]")
+        caller_with_sock = _seed_session(store, "ses_with_sock", socket="[ap:CS0001]", program="[ap:PN0002]")
+        caller_no_sock = _seed_session(store, "ses_no_sock", socket=None, program="[ap:PN0002]")
+        _seed_session(store, "ses_t_none", socket=None, program="[ap:PN0002]")
+        f = _write_text(tmp_path, "nofall.md", "Zero fallthrough body.")
+        captures: list[tuple[str, str]] = []
+        freezes: list[tuple[str, str, str]] = []
+        counter = [0]
+
+        def fake_capture(parent: str, title: str, body: str) -> str:
+            counter[0] += 1
+            captures.append((parent, title))
+            return f"[ap:EXR00{counter[0]}]"
+
+        def fake_freeze(record_ap: str, basis_ref: str, by: str) -> None:
+            freezes.append((record_ap, basis_ref, by))
+
+        # 1. Program target with null notes_ap never falls back to caller's socket.
+        capsys.readouterr()
+        assert oc_steer.run(
+            oc_steer.build_parser().parse_args(["[ap:PN0001]", "--writes", "--record", "--file", str(f)]),
+            store=store,
+            env=caller_with_sock,
+            capture=fake_capture,
+            freeze=fake_freeze,
+        ) == oc_steer.EXIT_ATTENTION
+        assert "working_notes_not_recorded" in capsys.readouterr().err
+
+        # 2. --sid target with null target socket never falls back to caller's socket or program notes_ap.
+        capsys.readouterr()
+        assert oc_steer.run(
+            oc_steer.build_parser().parse_args(["--sid", "ses_t_none", "--writes", "--record", "--file", str(f)]),
+            store=store,
+            env=caller_with_sock,
+            capture=fake_capture,
+            freeze=fake_freeze,
+        ) == oc_steer.EXIT_ATTENTION
+        err_sid = capsys.readouterr().err
+        assert "socket_not_recorded" in err_sid and "ses_t_none" in err_sid
+
+        # 3. Seat target with null caller socket never falls back to program notes_ap.
+        capsys.readouterr()
+        assert oc_steer.run(
+            oc_steer.build_parser().parse_args(["--manager", "primary", "--writes", "--record", "--file", str(f)]),
+            store=store,
+            env=caller_no_sock,
+            capture=fake_capture,
+            freeze=fake_freeze,
+        ) == oc_steer.EXIT_ATTENTION
+        err_seat = capsys.readouterr().err
+        assert "socket_not_recorded" in err_seat and "ses_no_sock" in err_seat
+
+        assert captures == []
+        assert freezes == []
+        assert store.read("SELECT COUNT(*) AS n FROM messages")[0]["n"] == 0
+
+        # Explicit --socket [ap:EX0001] overrides for every target kind.
+        for cli, env_use in (
+            (["[ap:PN0001]", "--writes", "--record", "--socket", "[ap:EX0001]", "--file", str(f)], caller_with_sock),
+            (
+                ["--sid", "ses_t_none", "--writes", "--record", "--socket", "[ap:EX0001]", "--file", str(f)],
+                caller_with_sock,
+            ),
+            (
+                ["--manager", "primary", "--writes", "--record", "--socket", "[ap:EX0001]", "--file", str(f)],
+                caller_no_sock,
+            ),
+        ):
+            assert oc_steer.run(
+                oc_steer.build_parser().parse_args(cli),
+                store=store,
+                env=env_use,
+                capture=fake_capture,
+                freeze=fake_freeze,
+            ) == 0
+
+        assert [p for p, _ in captures] == ["[ap:EX0001]", "[ap:EX0001]", "[ap:EX0001]"]
+        assert len(freezes) == 3
+        assert store.read("SELECT COUNT(*) AS n FROM messages")[0]["n"] == 3
+    finally:
+        store.close()
+
+
+def test_record_freezes_loudly_and_exits_6_on_freeze_refusal(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    import oc_common
+    import oc_freeze
+
+    store = _open_store(tmp_path)
+    try:
+        caller_env = _seed_session(store, "ses_frz_caller", socket="[ap:FSOCK1]")
+        f = _write_text(tmp_path, "frz.md", "Freeze refusal check.")
+
+        # 1. RuntimeError freeze refusal -> EXIT_FREEZE_FAILED (6), stderr prints M-<id>, record handle, and error;
+        #    committed Mail.send row stays committed (never rolled back, never swallowed).
+        capsys.readouterr()
+        args1 = oc_steer.build_parser().parse_args(
+            ["--manager", "inbox", "--writes", "--record", "--key", "frz-1", "--file", str(f)]
+        )
+        rc1 = oc_steer.run(
+            args1,
+            store=store,
+            env=caller_env,
+            capture=lambda _p, _t, _b: "[ap:REC601]",
+            freeze=lambda _ap, _ref, _by: (_ for _ in ()).throw(RuntimeError("frozen_target / refused")),
+        )
+        err1 = capsys.readouterr().err
+        assert rc1 == oc_steer.EXIT_FREEZE_FAILED == 6
+        row1 = Room.over(store).message_by_key("steer:ses_frz_caller:frz-1")["data"]
+        assert row1["record"] == "[ap:REC601]"
+        assert f"M-{row1['id']}" in err1
+        assert "[ap:REC601]" in err1
+        assert "frozen_target / refused" in err1
+
+        # 2. OSError freeze failure -> also EXIT_FREEZE_FAILED (6), printed loudly, row stays committed.
+        capsys.readouterr()
+        args2 = oc_steer.build_parser().parse_args(
+            ["--manager", "inbox", "--writes", "--record", "--key", "frz-2", "--file", str(f)]
+        )
+        rc2 = oc_steer.run(
+            args2,
+            store=store,
+            env=caller_env,
+            capture=lambda _p, _t, _b: "[ap:REC602]",
+            freeze=lambda _ap, _ref, _by: (_ for _ in ()).throw(OSError("daemon socket closed")),
+        )
+        err2 = capsys.readouterr().err
+        assert rc2 == oc_steer.EXIT_FREEZE_FAILED == 6
+        row2 = Room.over(store).message_by_key("steer:ses_frz_caller:frz-2")["data"]
+        assert f"M-{row2['id']}" in err2
+        assert "[ap:REC602]" in err2
+        assert "daemon socket closed" in err2
+
+        # 3. Programming bug (TypeError) must propagate rather than be swallowed as EXIT_FREEZE_FAILED.
+        args3 = oc_steer.build_parser().parse_args(
+            ["--manager", "inbox", "--writes", "--record", "--key", "frz-3", "--file", str(f)]
+        )
+        with pytest.raises(TypeError, match="freeze programming bug"):
+            oc_steer.run(
+                args3,
+                store=store,
+                env=caller_env,
+                capture=lambda _p, _t, _b: "[ap:REC603]",
+                freeze=lambda _ap, _ref, _by: (_ for _ in ()).throw(TypeError("freeze programming bug")),
+            )
+
+        # 4. _freeze_workflowy_steer live helper against fake async Workflowy client (never touches live Workflowy).
+        calls: list[tuple[str, str, dict[str, object]]] = []
+        canned_reply: list[dict[str, object]] = []
+
+        class _FakeWorkflowy:
+            async def __aenter__(self) -> "_FakeWorkflowy":
+                return self
+
+            async def __aexit__(self, *_exc: object) -> bool:
+                return False
+
+            async def call(self, family: str, verb: str, params: dict[str, object]) -> str:
+                calls.append((family, verb, dict(params)))
+                return json.dumps(canned_reply[0])
+
+        monkeypatch.setattr(oc_common, "Workflowy", _FakeWorkflowy)
+
+        # 4a. NEXUS make_mutation_ack success reply passes cleanly with exact params (zero record_kind).
+        canned_reply[:] = [
+            {
+                "success": True,
+                "operation": "node.freeze",
+                "changed": True,
+                "warnings": [],
+                "detail": {"success": True, "frozen": [{"handle": "[ap:REC604]", "root": "u1"}], "refused": []},
+            }
+        ]
+        oc_steer._freeze_workflowy_steer("[ap:REC604]", "M-42", "ses_frz_caller")
+        assert calls == [
+            (
+                "node",
+                "freeze",
+                {
+                    "handles": ["[ap:REC604]"],
+                    "basis": "steer",
+                    "basis_ref": "M-42",
+                    "by": "ses_frz_caller",
+                },
+            )
+        ]
+        assert "record_kind" not in calls[0][2]
+
+        # 4b. Daemon detail.refused reply raises RuntimeError.
+        canned_reply[:] = [
+            {
+                "success": False,
+                "operation": "node.freeze",
+                "changed": False,
+                "warnings": [],
+                "detail": {
+                    "success": False,
+                    "frozen": [],
+                    "refused": [{"handle": "[ap:REC604]", "reason": "pinned"}],
+                },
+            }
+        ]
+        with pytest.raises(RuntimeError, match="node.freeze refused"):
+            oc_steer._freeze_workflowy_steer("[ap:REC604]", "M-42", "ses_frz_caller")
+
+        # 4c. Malformed shapes (missing detail, missing detail["refused"], non-list detail["refused"]) fail loudly.
+        for bad_reply in (
+            {"success": True},
+            {"success": True, "detail": {"frozen": [{"handle": "[ap:REC604]"}]}},
+            {"success": True, "detail": {"frozen": [], "refused": None}},
+        ):
+            canned_reply[:] = [bad_reply]
+            with pytest.raises(RuntimeError, match="node.freeze refused"):
+                oc_steer._freeze_workflowy_steer("[ap:REC604]", "M-42", "ses_frz_caller")
+
+        # 4d. Daemon error reply raises RuntimeError.
+        canned_reply[:] = [{"success": False, "error": {"code": "frozen_target", "message": "already frozen"}}]
+        with pytest.raises(RuntimeError, match="node.freeze refused"):
+            oc_steer._freeze_workflowy_steer("[ap:REC604]", "M-42", "ses_frz_caller")
+
+        # 4e. Daemon unknown_operation raises FreezeUnavailable and exits EXIT_FREEZE_FAILED (6) through oc_steer.run.
+        canned_reply[:] = [{"success": False, "error": {"code": "unknown_operation", "message": "unknown"}}]
+        with pytest.raises(oc_freeze.FreezeUnavailable):
+            oc_steer._freeze_workflowy_steer("[ap:REC604]", "M-42", "ses_frz_caller")
+
+        capsys.readouterr()
+        args4 = oc_steer.build_parser().parse_args(
+            ["--manager", "inbox", "--writes", "--record", "--key", "frz-4", "--file", str(f)]
+        )
+        rc4 = oc_steer.run(
+            args4,
+            store=store,
+            env=caller_env,
+            capture=lambda _p, _t, _b: "[ap:REC605]",
+            freeze=None,
+        )
+        err4 = capsys.readouterr().err
+        assert rc4 == oc_steer.EXIT_FREEZE_FAILED == 6
+        row4 = Room.over(store).message_by_key("steer:ses_frz_caller:frz-4")["data"]
+        assert f"M-{row4['id']}" in err4
+        assert "[ap:REC605]" in err4
+        assert "no node.freeze yet" in err4
+    finally:
+        store.close()
+
+
+def test_key_precheck_skips_second_capture_window_b_and_window_c_prints_orphan(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    store = _open_store(tmp_path)
+    try:
+        caller_env = _seed_session(store, "ses_win_caller", socket="[ap:WSOCK1]")
+        f = _write_text(tmp_path, "win.md", "Window B and C body.")
+
+        # Window B: sequential same-key retry hits pre-check, skipping both capture and freeze.
+        wb_captures: list[str] = []
+        wb_freezes: list[tuple[str, str, str]] = []
+
+        def wb_capture(parent: str, title: str, body: str) -> str:
+            wb_captures.append(parent)
+            return "[ap:RECWB1]"
+
+        def wb_freeze(record_ap: str, basis_ref: str, by: str) -> None:
+            wb_freezes.append((record_ap, basis_ref, by))
+
+        cli_b = ["--manager", "inbox", "--writes", "--record", "--key", "wk-b", "--file", str(f)]
+        capsys.readouterr()
+        rc_b1 = oc_steer.run(
+            oc_steer.build_parser().parse_args(cli_b),
+            store=store,
+            env=caller_env,
+            capture=wb_capture,
+            freeze=wb_freeze,
+        )
+        out_b1 = capsys.readouterr().out
+        rc_b2 = oc_steer.run(
+            oc_steer.build_parser().parse_args(cli_b),
+            store=store,
+            env=caller_env,
+            capture=wb_capture,
+            freeze=wb_freeze,
+        )
+        out_b2 = capsys.readouterr().out
+        row_b = Room.over(store).message_by_key("steer:ses_win_caller:wk-b")["data"]
+        assert rc_b1 == 0 and rc_b2 == 0
+        assert wb_captures == ["[ap:WSOCK1]"]
+        assert wb_freezes == [("[ap:RECWB1]", f"M-{row_b['id']}", "ses_win_caller")]
+        assert f"M-{row_b['id']}" in out_b1 and "[ap:RECWB1]" in out_b1
+        assert f"M-{row_b['id']}" in out_b2 and "[ap:RECWB1]" in out_b2
+
+        # Window C: concurrent winner commits same full_key after pre-check and before Mail.send;
+        #           loser receives created=False, SKIPS freeze, and prints winning M-<id> + orphan handle.
+        wc_freezes: list[tuple[str, str, str]] = []
+        winner_id: list[int] = []
+
+        def wc_capture_with_concurrent_winner(parent: str, title: str, body: str) -> str:
+            win_row, win_created = Mail(store).send(
+                kind="steer",
+                body="Winner body",
+                key="steer:ses_win_caller:wk-c",
+                to="role:inbox",
+                delivery="steer",
+                record="[ap:WIN001]",
+                wake="now",
+                env=caller_env,
+            )
+            assert win_created is True
+            winner_id.append(int(win_row["id"]))
+            return "[ap:ORP002]"
+
+        def wc_freeze(record_ap: str, basis_ref: str, by: str) -> None:
+            wc_freezes.append((record_ap, basis_ref, by))
+
+        capsys.readouterr()
+        cli_c = ["--manager", "inbox", "--writes", "--record", "--key", "wk-c", "--file", str(f)]
+        rc_c = oc_steer.run(
+            oc_steer.build_parser().parse_args(cli_c),
+            store=store,
+            env=caller_env,
+            capture=wc_capture_with_concurrent_winner,
+            freeze=wc_freeze,
+        )
+        out_c = capsys.readouterr().out
+        assert rc_c == 0
+        assert wc_freezes == []
+        assert len(winner_id) == 1
+        assert f"M-{winner_id[0]}" in out_c
+        assert "[ap:WIN001]" in out_c
+        assert "[ap:ORP002]" in out_c
+        assert "not frozen" in out_c
+        row_c = Room.over(store).message_by_key("steer:ses_win_caller:wk-c")["data"]
+        assert row_c["id"] == winner_id[0]
+        assert row_c["record"] == "[ap:WIN001]"
     finally:
         store.close()

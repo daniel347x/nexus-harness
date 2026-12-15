@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
-"""oc_steer.py — send one keyed steer or ask through Mail.send (U4-P1 + U4-P7).
+"""oc_steer.py — send one keyed steer or ask through Mail.send (U4-P1 + U4-P7 + U4-P9).
 
 Every steer commits one keyed row to Unit 2's core `messages` table via Mail.send with caller
 attested strictly through I-3, target chosen strictly by argument (zero classifier, zero
 fallback, zero self-send refusal), --asks defaulting to delivery='queue', --queue accepted on
-every engine, zero shell-command reply strings, and a bounded read-only state observer for
---wait / --deliver-wait.
+every engine, zero shell-command reply strings, --record filed under --socket or the one locked
+home per target kind (Room.program(P).notes_ap / target socket / caller socket) and frozen loudly
+at the act via node.freeze (EXIT_FREEZE_FAILED=6 on refusal/failure, skipped on Window C
+created=False), and a bounded read-only state observer for --wait / --deliver-wait.
 """
 from __future__ import annotations
 
@@ -84,6 +86,7 @@ RELAY_CLOSE = (
 OBSERVE_POLL_S = 0.05
 EXIT_CLI_REFUSED = 2
 EXIT_ATTENTION = 4
+EXIT_FREEZE_FAILED = 6
 
 _LOGICAL_MANAGER_RE = re.compile(r"^\d+(?:-[a-z])?$", re.I)
 
@@ -267,6 +270,27 @@ def _capture_workflowy_steer(parent_ap: str, title: str, body: str) -> str:
     if not cites:
         raise RuntimeError(f"Workflowy capture did not return an Anchor Point handle ({raw!r})")
     return cites[0]
+
+
+def _freeze_workflowy_steer(record_ap: str, basis_ref: str, by: str) -> None:
+    from oc_common import Workflowy
+    import oc_freeze
+
+    async def _do() -> dict[str, Any]:
+        async with Workflowy() as wf:
+            return await oc_freeze.freeze(wf, [record_ap], basis="steer", basis_ref=basis_ref, by=by)
+
+    reply = asyncio.run(_do())
+    detail = reply.get("detail")
+    if (
+        oc_freeze.error_code(reply)
+        or reply.get("success") is not True
+        or not isinstance(detail, dict)
+        or "refused" not in detail
+        or not isinstance(detail["refused"], list)
+        or detail["refused"]
+    ):
+        raise RuntimeError(f"node.freeze refused {record_ap}: {reply}")
 
 
 def observe_message(
@@ -483,6 +507,7 @@ def _run_impl(
     store: Store | None = None,
     env: Mapping[str, Any] | None = None,
     capture: Callable[[str, str, str], str] | None = None,
+    freeze: Callable[[str, str, str], Any] | None = None,
     clock: Callable[[], float] = time.monotonic,
     sleep: Callable[[float], Any] = time.sleep,
     out: Callable[[str], Any] = print,
@@ -690,27 +715,37 @@ def _run_impl(
             out(message)
             return 0
 
-        # 7. Optional --record capture (no legacy kind tag; zero home fallback).
+        # 7. Optional --record capture (no legacy kind tag; zero home fallback; D4-11).
         record_ap: str | None = None
         if getattr(args, "record", False):
             if explicit_socket_ap is not None:
                 parent_ap = explicit_socket_ap
             elif target_sess is not None:
-                parent_ap = target_sess.get("socket")
+                raw_parent = target_sess.get("socket")
+                parent_ap = raw_parent.strip() if isinstance(raw_parent, str) else ""
                 if not parent_ap:
-                    _err(f"REFUSED: no_target_socket: target {to} has no recorded socket; pass --socket [ap:X]")
+                    _err(f"REFUSED: socket_not_recorded: target {to} has no recorded socket; pass --socket [ap:X]")
                     return EXIT_ATTENTION
             elif to in vocab.STANDING_SEATS:
-                parent_ap = caller_sess.get("socket") if caller_sess is not None else None
+                raw_parent = caller_sess.get("socket") if caller_sess is not None else None
+                parent_ap = raw_parent.strip() if isinstance(raw_parent, str) else ""
                 if not parent_ap:
-                    _err(f"REFUSED: no_caller_socket: caller {caller_id} has no recorded socket; pass --socket [ap:X]")
+                    _err(f"REFUSED: socket_not_recorded: caller {caller_id} has no recorded socket; pass --socket [ap:X]")
                     return EXIT_ATTENTION
             else:
-                _err(
-                    "REFUSED: pending_d4_11: program target --record without --socket requires D4-11 "
-                    "programs.working_notes; pass --socket [ap:X]"
-                )
-                return EXIT_CLI_REFUSED
+                program_ap = to.removeprefix("program:")
+                p_ans = room.program(program_ap, live=False)
+                if not p_ans.get("ok"):
+                    _err(f"REFUSED: {p_ans.get('code')}: {p_ans.get('message')}")
+                    return EXIT_ATTENTION
+                raw_parent = (p_ans.get("data") or {}).get("notes_ap")
+                parent_ap = raw_parent.strip() if isinstance(raw_parent, str) else ""
+                if not parent_ap:
+                    _err(
+                        f"REFUSED: working_notes_not_recorded: program {program_ap} has no recorded working notes "
+                        f"(notes_ap); pass --socket [ap:X]"
+                    )
+                    return EXIT_ATTENTION
 
             first_line = " ".join(raw_text.splitlines()[0].split())[:60].rstrip()
             title = f"📨 Steer · {first_line}"
@@ -726,9 +761,9 @@ def _run_impl(
                 _err(f"REFUSED: capture_failed: {exc}")
                 return EXIT_ATTENTION
 
-        # 8. Single Mail.send commit.
+        # 8. Single Mail.send commit + loud writer-at-the-act freeze (D4-17).
         try:
-            row, _created = Mail(cur_store).send(
+            row, created = Mail(cur_store).send(
                 kind=kind,
                 body=message,
                 key=full_key,
@@ -745,6 +780,20 @@ def _run_impl(
             _err(f"REFUSED: {exc}")
             return EXIT_ATTENTION
 
+        if record_ap is not None:
+            if not created:
+                out(f"{_format_receipt(row)} · deduplicated; orphan record {record_ap} not frozen")
+                return _observe_if_requested(args, room, int(row["id"]), clock=clock, sleep=sleep, out=out)
+            basis_ref = f"M-{row['id']}"
+            try:
+                if freeze is not None:
+                    freeze(record_ap, basis_ref, caller_id)
+                else:
+                    _freeze_workflowy_steer(record_ap, basis_ref, caller_id)
+            except (RuntimeError, OSError) as exc:
+                _err(f"FREEZE_FAILED: M-{row['id']} committed, record {record_ap} NOT frozen: {exc}")
+                return EXIT_FREEZE_FAILED
+
         out(_format_receipt(row))
         return _observe_if_requested(args, room, int(row["id"]), clock=clock, sleep=sleep, out=out)
     finally:
@@ -756,7 +805,7 @@ def _run_impl(
 #   id=oc_steer@run,
 #   slice_labels=opc-basic,opc-mail,opc-addressing,
 #   kind=ast,
-#   comment=Single 4a oc.sh steer execution path: rejects pending flags visibly, resolves caller by I-3, pre-checks Room.message_by_key before capture, resolves target strictly by argument with zero self-send refusal, commits one Mail.send row (delivery='queue' for --asks or --queue on every engine), and runs the read-only state observer if requested.,
+#   comment=Single 4a+U4-P9 oc.sh steer execution path: rejects pending flags visibly, resolves caller by I-3, pre-checks Room.message_by_key before capture, resolves target strictly by argument, files --record under --socket or one locked home per target kind (Room.program(P).notes_ap / target socket / caller socket) with zero fallthrough, commits one Mail.send row (delivery='queue' for --asks or --queue on every engine), freezes newly committed (created=True) records loudly via node.freeze (EXIT_FREEZE_FAILED=6 on refusal/failure; skipped with orphan handle printed on created=False Window C), and runs the read-only state observer if requested.,
 # ]
 def run(
     args: argparse.Namespace,
@@ -764,18 +813,19 @@ def run(
     store: Store | None = None,
     env: Mapping[str, Any] | None = None,
     capture: Callable[[str, str, str], str] | None = None,
+    freeze: Callable[[str, str, str], Any] | None = None,
     clock: Callable[[], float] = time.monotonic,
     sleep: Callable[[float], Any] = time.sleep,
 ) -> int:
-    """Run one 4a oc.sh steer command and return its CLI exit code."""
-    return _run_impl(args, store=store, env=env, capture=capture, clock=clock, sleep=sleep)
+    """Run one 4a+U4-P9 oc.sh steer command and return its CLI exit code."""
+    return _run_impl(args, store=store, env=env, capture=capture, freeze=freeze, clock=clock, sleep=sleep)
 
 
 # @beacon[
 #   id=oc_steer@run_manager,
 #   slice_labels=opc-basic,opc-manager,opc-addressing,
 #   kind=ast,
-#   comment=Async compatibility wrapper retained for oc_claude_accounts.py: forwards directly through the rebuilt 4a Mail.send path with zero legacy manager_state/steer_rule or self-send refusal.,
+#   comment=Async compatibility wrapper retained for oc_claude_accounts.py: forwards directly through the rebuilt 4a+U4-P9 Mail.send path with zero legacy manager_state/steer_rule or self-send refusal.,
 # ]
 async def run_manager(
     args: argparse.Namespace,
@@ -788,10 +838,11 @@ async def run_manager(
     store: Store | None = None,
     env: Mapping[str, Any] | None = None,
     capture: Callable[[str, str, str], str] | None = None,
+    freeze: Callable[[str, str, str], Any] | None = None,
     clock: Callable[[], float] = time.monotonic,
     sleep: Callable[[float], Any] = time.sleep,
 ) -> int:
-    """Async compatibility entrypoint forwarding Manager steers through the 4a Mail.send path."""
+    """Async compatibility entrypoint forwarding Manager steers through the 4a+U4-P9 Mail.send path."""
     _ = (who, stamp, state)
     forwarded = argparse.Namespace(**vars(args))
     forwarded.manager = handle
@@ -801,6 +852,7 @@ async def run_manager(
         store=store,
         env=env,
         capture=capture,
+        freeze=freeze,
         clock=clock,
         sleep=sleep,
     )
