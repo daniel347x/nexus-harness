@@ -518,6 +518,11 @@ def parser():
     cutover_import.add_argument("--guard-receipt-file")
     cutover_import.add_argument("--out")
     verbs.add_parser("mail-cutover-status", parents=[common])
+    cutover_cmd = verbs.add_parser("cutover", parents=[common])
+    cutover_cmd.add_argument("--apply", action="store_true")
+    cutover_cmd.add_argument("--activation-record", dest="activation_record")
+    cutover_cmd.add_argument("--backups-dir", dest="backups_dir")
+    cutover_cmd.add_argument("--host-db", dest="host_db")
     verbs.add_parser("active-refs", parents=[common])
 
     # Tail Packet 3: the shared read facade and explicit writers over the established domain stores.
@@ -3511,11 +3516,29 @@ def _allocator_write(args) -> bool:
     return action in writes.get(target, ())
 
 
+def _format_cutover(answer: dict) -> str:
+    """Concise text summary for one-time C7 ``oc.sh room cutover --apply``."""
+    if not answer.get("ok"):
+        err = answer.get("error") or {}
+        return f"cutover refused · {err.get('code') or 'error'}: {err.get('message') or 'cutover failed'}"
+    data = answer.get("data") or {}
+    r7a = data.get("7a") or {}
+    r7b = data.get("7b") or {}
+    r7c = data.get("7c") or {}
+    b_status = r7b.get("status") or f"published={len(r7b.get('published') or ())}"
+    return (
+        f"cutover applied · 7a kept={len(r7a.get('kept_schemas') or ())} · 7b {b_status}"
+        f" · 7c programs={r7c.get('programs_carried', 0)} sessions={r7c.get('sessions_carried', 0)}"
+        f" messages={r7c.get('messages_carried', 0)} dropped={len(r7c.get('dropped_tables') or ())}"
+        f" schemas_deleted={len(r7c.get('deleted_schema_rows') or ())}"
+    )
+
+
 # @beacon[
 #   id=oc-room@main,
 #   slice_labels=opc-room-api,opc-basic,opc-mail,
 #   kind=ast,
-#   comment=Route read-only Room questions and explicit tenure, handover, Mail, batch, Docket, program-record, typed migration, Boom, Mark, close, allocator and Tail Packet 3 commands with --db pinning and typed exits. Parse before legacy imports; isolate chain-based I-15 relay roots through Room's two readers and close before return. Preserve named I-4/I-15 failures: unknown_coverage/not_known exit 5 and escaping StaleBuildError exits 75. Strict readers serve queries and dry runs; directive commit pre-flights before Room open and commits atomically; migration failures exit 75, missing rows exit 4 and conflicts/refusals exit 5 without YAML/JSON/prose authority fallback.,
+#   comment=Route read-only Room questions and explicit tenure, handover, Mail, batch, Docket, program-record, typed migration, Boom, Mark, close, allocator, Tail Packet 3, and one-time C7 cutover --apply commands with --db pinning and typed exits. Parse before legacy imports; isolate chain-based I-15 relay roots and C7 cutover --apply ahead of legacy imports and close readers before return. Preserve named I-4/I-15 failures: unknown_coverage/not_known exit 5 and escaping StaleBuildError exits 75. Strict readers serve queries and dry runs; directive commit pre-flights before Room open and commits atomically; migration failures exit 75, missing rows exit 4 and conflicts/refusals exit 5 without YAML/JSON/prose authority fallback.,
 # ]
 def main(argv=None):
     """Select a reader or explicit command store (``--db`` pins every verb to that explicit engine store), dispatch once
@@ -3552,6 +3575,40 @@ def main(argv=None):
                 room.store.close()
         print(json.dumps(answer, ensure_ascii=False) if as_json else present(answer, verb))
         return exit_code(answer, verb)
+    if verb == "cutover":
+        from engine.state.cohort import CutoverRefused
+        from engine.state.cutover import apply as cutover_apply, default_host_db_path
+        from engine.store import default_path as default_engine_db_path
+        from oc_baton_publish import BatonPublishRefused
+        try:
+            if not getattr(args, "apply", False):
+                raise CutoverRefused("apply_required", "cutover requires --apply (no dry-run mode)")
+            db_arg = getattr(args, "db", None)
+            host_arg = getattr(args, "host_db", None)
+            act_arg = getattr(args, "activation_record", None)
+            bkp_arg = getattr(args, "backups_dir", None)
+            summary = cutover_apply(
+                db_path=Path(db_arg).expanduser() if db_arg else default_engine_db_path(),
+                host_db_path=Path(host_arg).expanduser() if host_arg else default_host_db_path(),
+                activation_record=Path(act_arg).expanduser() if act_arg else None,
+                backups_dir=Path(bkp_arg).expanduser() if bkp_arg else None,
+            )
+            answer = {"ok": True, "as_of": time.time(), "data": summary, "error": None}
+        except StaleBuildError as error:
+            answer = _i15_error("stale_build", str(error))
+        except (CutoverRefused, BatonPublishRefused) as error:
+            answer = _i15_error(error.code, error.message)
+        except (ValueError, OSError, sqlite3.Error, StoreError) as error:
+            answer = _i15_error("cutover_failed", str(error))
+        print(json.dumps(answer, ensure_ascii=False) if as_json else _format_cutover(answer))
+        if answer.get("ok"):
+            return 0
+        err_code = (answer.get("error") or {}).get("code")
+        if err_code == "stale_build":
+            return 75
+        if err_code == "invalid_argument":
+            return 2
+        return 5
 
     from engine.mark import MarkConflictError, MarkMigrationPendingError, MarkNotFoundError, MarkParityError
     from engine.alloc import ConflictError
