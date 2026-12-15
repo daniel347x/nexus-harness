@@ -1,4 +1,4 @@
-"""P2 tests for core state DDL, constraints, indexes, Store ownership, B1 floors, and field ownership rows."""
+"""P2/B3 tests for locked packet-d33 core state DDL, constraints, indexes, Store ownership, B1 floors, and 95 ownership rows."""
 from __future__ import annotations
 
 import os
@@ -49,6 +49,7 @@ def _insert_message(tx, key: str, **overrides) -> None:
         "kind": "steer",
         "to": "cc-1",
         "wake": "now",
+        "delivery": "steer",
         "created_at": 1.0,
         "state": "waiting",
         "claims": 0,
@@ -83,7 +84,7 @@ def test_three_tables_and_their_indexes():
         created_tables = set(store.tables()) - {"engine_schema"}
         assert created_tables == {"programs", "sessions", "messages", "cutover"}
         for piece_table in (
-            "warm_bases", "login_selection", "purges", "dev_roots", "snapshots",
+            "records", "warm_bases", "login_selection", "purges", "dev_roots", "snapshots",
             "neon_gate", "opencode_restart_requests",
         ):
             assert piece_table not in created_tables
@@ -101,23 +102,23 @@ def test_three_tables_and_their_indexes():
                 "pid", "pid_start", "boot_id", "binding_sha256", "spool", "read_offset",
                 "seat", "seat_number", "holds_seat", "seat_input", "covered_seq",
                 "stop_kind", "stopped_at", "context_tokens", "context_window",
-                "context_at", "started_at", "close_requested_at", "close_requested_by",
-                "engine_session_id", "program_kind", "transcript_path", "run_dir",
-                "run_scope", "drained_generation", "close_on_done", "label",
-                "excluded_families", "prompt_source",
+                "context_at", "started_at", "started_by_job", "close_requested_at",
+                "close_requested_by", "engine_session_id", "program_kind",
+                "transcript_path", "run_dir", "run_scope", "drained_generation",
+                "close_on_done", "label", "excluded_families", "prompt_source",
             ],
             "messages": [
                 "id", "key", "kind", "sender", "to", "body", "record", "reply_to",
-                "supersedes", "carry_of", "wake", "created_at", "state", "passed_to",
-                "native_id", "generation", "claim_pid", "claim_start", "claim_boot",
-                "claims", "rang_on", "marked_at", "passed_at", "passed_seq",
-                "replied_at", "reply_error", "refused_at", "refused_why",
+                "supersedes", "carry_of", "wake", "delivery", "created_at", "state",
+                "passed_to", "native_id", "generation", "claim_pid", "claim_start",
+                "claim_boot", "claims", "rang_on", "marked_at", "passed_at",
+                "passed_seq", "replied_at", "reply_error", "refused_at", "refused_why",
                 "returned_why", "body_dropped_at",
             ],
             "cutover": ["id", "boot_id", "recorded_at"],
         }
         assert (len(expected_columns["programs"]), len(expected_columns["sessions"]),
-                len(expected_columns["messages"]), len(expected_columns["cutover"])) == (21, 40, 30, 3)
+                len(expected_columns["messages"]), len(expected_columns["cutover"])) == (21, 41, 31, 3)
 
         for table, want_cols in expected_columns.items():
             info = store.read(f"PRAGMA table_info({table})")
@@ -126,9 +127,29 @@ def test_three_tables_and_their_indexes():
             assert [r["name"] for r in info if r["pk"] > 0] == ["id"]
             assert [r["name"] for r in info if r["dflt_value"] is not None] == [], f"{table} has defaults"
             assert store.read(f"PRAGMA foreign_key_list({table})") == [], f"{table} has foreign keys"
+            table_sql = store.table_sql(table)
+            assert table_sql is not None
+            assert "DEFAULT" not in table_sql.upper(), f"{table} SQL contains DEFAULT"
+            assert "FOREIGN KEY" not in table_sql.upper(), f"{table} SQL contains FOREIGN KEY"
+            assert "REFERENCES" not in table_sql.upper(), f"{table} SQL contains REFERENCES"
+
+        # Zero triggers in core DDL (immutability of started_by_job is a writer rule).
+        assert store.read("SELECT name FROM sqlite_master WHERE type = 'trigger'") == []
 
         prog_info = {r["name"]: r for r in store.read("PRAGMA table_info(programs)")}
         assert [name for name, r in prog_info.items() if r["notnull"]] == ["id"]
+
+        sess_info = {r["name"]: r for r in store.read("PRAGMA table_info(sessions)")}
+        sbj = sess_info["started_by_job"]
+        assert sbj["type"] == "TEXT" and sbj["notnull"] == 0 and sbj["dflt_value"] is None and sbj["pk"] == 0
+
+        msg_info = {r["name"]: r for r in store.read("PRAGMA table_info(messages)")}
+        dlv = msg_info["delivery"]
+        assert dlv["type"] == "TEXT" and dlv["notnull"] == 1 and dlv["dflt_value"] is None and dlv["pk"] == 0
+        messages_sql = store.table_sql("messages")
+        assert messages_sql is not None
+        assert "CHECK (delivery IN ('steer', 'queue'))" in messages_sql
+        assert "DEFAULT" not in messages_sql.upper()
 
         for forbidden_col in (
             "row", "login", "login_dir", "login_scope", "pool", "pool_read",
@@ -139,9 +160,10 @@ def test_three_tables_and_their_indexes():
         assert "sealed_door" not in expected_columns["programs"]
         assert "door" not in expected_columns["messages"]
 
-        # Exact named indexes on messages (8, zero sqlite_autoindex_*) and sessions (8).
+        # Exact named indexes on messages (9, zero sqlite_autoindex_*) and sessions (9).
         msg_idx_rows = store.read("PRAGMA index_list(messages)")
         assert not any(r["name"].startswith("sqlite_autoindex_") for r in msg_idx_rows)
+        assert all(r["origin"] == "c" for r in msg_idx_rows)
         msg_indexes = {
             r["name"]: (
                 r["unique"],
@@ -150,6 +172,7 @@ def test_three_tables_and_their_indexes():
             )
             for r in msg_idx_rows
         }
+        assert len(msg_indexes) == 9
         assert msg_indexes == {
             "idx_messages_key": (1, 0, ["key"]),
             "idx_messages_passing_passed_to": (1, 1, ["passed_to"]),
@@ -157,6 +180,7 @@ def test_three_tables_and_their_indexes():
             "idx_messages_state": (0, 0, ["state"]),
             "idx_messages_carry_of": (0, 0, ["carry_of"]),
             "idx_messages_passed_to_state": (0, 0, ["passed_to", "state"]),
+            "idx_messages_owes_work": (0, 1, ["passed_to", "passed_seq"]),
             "idx_messages_to_state_id": (0, 0, ["to", "state", "id"]),
             "idx_messages_drop_body": (0, 1, ["id"]),
         }
@@ -170,8 +194,10 @@ def test_three_tables_and_their_indexes():
             )
             for r in sess_idx_rows
         }
+        assert len(sess_indexes) == 9
         assert sess_indexes == {
             "idx_sessions_seat_held": (1, 1, ["seat"]),
+            "idx_sessions_seat_seat_number": (0, 1, ["seat", "seat_number"]),
             "idx_sessions_engine_session_id": (0, 0, ["engine_session_id"]),
             "idx_sessions_open_engine_role": (0, 1, ["engine", "role"]),
             "idx_sessions_open_parent_role": (0, 1, ["parent", "role"]),
@@ -220,6 +246,28 @@ def test_three_tables_and_their_indexes():
             for idx, pk in enumerate((None, "program", "freestanding")):
                 _insert_session(tx, f"s-pk-{idx}", program_kind=pk)
             _insert_session(tx, "s-flags-1", holds_seat=1, seat="role:primary", close_on_done=1)
+            # started_by_job: nullable (omitted -> NULL), accepts listed job:‹unit› values and explicit None.
+            _insert_session(tx, "s-sbj-omitted")
+            _insert_session(tx, "s-sbj-none", started_by_job=None)
+            for idx, job in enumerate((
+                "job:oc-engine-daily",
+                "job:oc-mem-claims",
+                "job:oc-optimizer",
+                "job:oc-standing-recover",
+            )):
+                _insert_session(tx, f"s-sbj-{idx}", started_by_job=job)
+
+        assert store.read("SELECT started_by_job FROM sessions WHERE id = 's-sbj-omitted'")[0]["started_by_job"] is None
+        assert store.read("SELECT started_by_job FROM sessions WHERE id = 's-sbj-none'")[0]["started_by_job"] is None
+        assert [
+            store.read(f"SELECT started_by_job FROM sessions WHERE id = 's-sbj-{idx}'")[0]["started_by_job"]
+            for idx in range(4)
+        ] == [
+            "job:oc-engine-daily",
+            "job:oc-mem-claims",
+            "job:oc-optimizer",
+            "job:oc-standing-recover",
+        ]
 
         for bad_overrides in (
             {"engine": "gpt"},
@@ -241,9 +289,11 @@ def test_three_tables_and_their_indexes():
                 with store.write("state") as tx:
                     _insert_session(tx, "s-bad", **bad_overrides)
 
-        # Valid and invalid CHECKs on messages (nullable sender/body; no 'excluded' in returned_why).
+        # Valid and invalid CHECKs on messages (nullable sender/body; delivery NOT NULL CHECK; no 'excluded' in returned_why).
         with store.write("state") as tx:
             _insert_message(tx, "m-nulls", sender=None, body=None)
+            for dlv_val in ("steer", "queue"):
+                _insert_message(tx, f"m-dlv-{dlv_val}", delivery=dlv_val)
             for kind in ("steer", "ask", "answer", "ring", "notice", "carry"):
                 _insert_message(tx, f"m-kind-{kind}", kind=kind)
             for idx, wake in enumerate(("now", "at:1700000000", "covered:42", "gone:cc-1")):
@@ -259,6 +309,9 @@ def test_three_tables_and_their_indexes():
             for idx, rw in enumerate((None, "sealed", "session_closed", "superseded", "dropped", "covered", "retired")):
                 _insert_message(tx, f"m-rw-{idx}", returned_why=rw)
 
+        assert store.read("SELECT delivery FROM messages WHERE key = 'm-dlv-steer'")[0]["delivery"] == "steer"
+        assert store.read("SELECT delivery FROM messages WHERE key = 'm-dlv-queue'")[0]["delivery"] == "queue"
+
         for bad_overrides in (
             {"kind": "other"},
             {"wake": "batch"},
@@ -266,6 +319,11 @@ def test_three_tables_and_their_indexes():
             {"wake": "at:   "},
             {"wake": "covered:"},
             {"wake": "gone:"},
+            {"delivery": None},
+            {"delivery": ""},
+            {"delivery": "later"},
+            {"delivery": "STEER"},
+            {"delivery": "queue "},
             {"state": "pending"},
             {"rang_on": "covered:bogus"},
             {"rang_on": "covered:"},
@@ -276,6 +334,14 @@ def test_three_tables_and_their_indexes():
             with pytest.raises(sqlite3.IntegrityError):
                 with store.write("state") as tx:
                     _insert_message(tx, "m-bad", **bad_overrides)
+
+        # Omitting delivery altogether must fail (NOT NULL with zero SQL DEFAULT).
+        with pytest.raises(sqlite3.IntegrityError):
+            with store.write("state") as tx:
+                tx.execute(
+                    'INSERT INTO messages(key, kind, "to", wake, created_at, state, claims) '
+                    "VALUES ('m-no-delivery', 'steer', 'cc-1', 'now', 1.0, 'waiting', 0)"
+                )
     finally:
         store.close()
 
@@ -340,8 +406,8 @@ def test_only_state_writes_the_three_tables():
             "VALUES ('cc-bad', 'claude', 'worker', 0, 0, 0)",
             "UPDATE sessions SET label = 'x'",
             "DELETE FROM sessions",
-            'INSERT INTO messages(key, kind, "to", wake, created_at, state, claims) '
-            "VALUES ('k-bad', 'steer', 'cc-1', 'now', 1.0, 'waiting', 0)",
+            'INSERT INTO messages(key, kind, "to", wake, delivery, created_at, state, claims) '
+            "VALUES ('k-bad', 'steer', 'cc-1', 'now', 'steer', 1.0, 'waiting', 0)",
             "UPDATE messages SET state = 'returned'",
             "DELETE FROM messages",
             "UPDATE cutover SET boot_id = 'bad'",
@@ -542,26 +608,132 @@ def test_partial_indexes_on_open_rows():
         assert len(master) == 1
         assert master[0]["tbl_name"] == "messages"
         assert "ON messages(id) WHERE body IS NOT NULL AND state IN ('passed', 'returned')" in master[0]["sql"]
+
+        # 7. B3 new partial index idx_sessions_seat_seat_number: metadata, exact SQL, non-unique + predicate sanity, EQP.
+        seat_num_rows = [
+            r for r in store.read("PRAGMA index_list(sessions)") if r["name"] == "idx_sessions_seat_seat_number"
+        ]
+        assert len(seat_num_rows) == 1
+        assert seat_num_rows[0]["unique"] == 0 and seat_num_rows[0]["partial"] == 1 and seat_num_rows[0]["origin"] == "c"
+        assert [r["name"] for r in store.read("PRAGMA index_info(idx_sessions_seat_seat_number)")] == [
+            "seat", "seat_number",
+        ]
+        seat_num_master = store.read(
+            "SELECT type, tbl_name, sql FROM sqlite_master "
+            "WHERE type = 'index' AND name = 'idx_sessions_seat_seat_number'"
+        )
+        assert len(seat_num_master) == 1
+        assert seat_num_master[0]["tbl_name"] == "sessions"
+        assert (
+            seat_num_master[0]["sql"]
+            == "CREATE INDEX idx_sessions_seat_seat_number ON sessions(seat, seat_number) WHERE seat IS NOT NULL"
+        )
+        with store.write("state") as tx:
+            # Non-unique duplicate (seat, seat_number) allowed; seat=None excluded by partial predicate.
+            _insert_session(tx, "s-sn-1", seat="program:[ap:T9Z3NQ]", seat_number=1, holds_seat=0)
+            _insert_session(tx, "s-sn-2", seat="program:[ap:T9Z3NQ]", seat_number=1, holds_seat=0)
+            _insert_session(tx, "s-sn-3", seat="program:[ap:T9Z3NQ]", seat_number=3, holds_seat=0)
+            _insert_session(tx, "s-sn-null", seat=None, seat_number=999, holds_seat=0)
+        assert (
+            store.read("SELECT MAX(seat_number) AS m FROM sessions WHERE seat = ?", ("program:[ap:T9Z3NQ]",))[0]["m"]
+            == 3
+        )
+        assert (
+            store.read(
+                "SELECT seat_number FROM sessions WHERE seat = ? ORDER BY seat_number DESC LIMIT 1",
+                ("program:[ap:T9Z3NQ]",),
+            )[0]["seat_number"]
+            == 3
+        )
+        eqp_seat_max = " ".join(
+            r["detail"]
+            for r in store.read(
+                "EXPLAIN QUERY PLAN SELECT MAX(seat_number) FROM sessions WHERE seat = ?",
+                ("program:[ap:T9Z3NQ]",),
+            )
+        )
+        assert "idx_sessions_seat_seat_number" in eqp_seat_max
+        eqp_seat_order = " ".join(
+            r["detail"]
+            for r in store.read(
+                "EXPLAIN QUERY PLAN SELECT seat_number FROM sessions WHERE seat = ? ORDER BY seat_number DESC LIMIT 1",
+                ("program:[ap:T9Z3NQ]",),
+            )
+        )
+        assert "idx_sessions_seat_seat_number" in eqp_seat_order
+
+        # 8. B3 new partial index idx_messages_owes_work: metadata, exact SQL, non-unique + predicate sanity, EQP.
+        owes_rows = [r for r in store.read("PRAGMA index_list(messages)") if r["name"] == "idx_messages_owes_work"]
+        assert len(owes_rows) == 1
+        assert owes_rows[0]["unique"] == 0 and owes_rows[0]["partial"] == 1 and owes_rows[0]["origin"] == "c"
+        assert [r["name"] for r in store.read("PRAGMA index_info(idx_messages_owes_work)")] == [
+            "passed_to", "passed_seq",
+        ]
+        owes_master = store.read(
+            "SELECT type, tbl_name, sql FROM sqlite_master "
+            "WHERE type = 'index' AND name = 'idx_messages_owes_work'"
+        )
+        assert len(owes_master) == 1
+        assert owes_master[0]["tbl_name"] == "messages"
+        assert (
+            owes_master[0]["sql"]
+            == "CREATE INDEX idx_messages_owes_work ON messages(passed_to, passed_seq) "
+            "WHERE state = 'passed' AND (sender IS NULL OR sender != 'job:oc-base-warm')"
+        )
+        with store.write("state") as tx:
+            # Warm prompt excluded from owes_work; carried (sender IS NULL) and ordinary rows included; non-unique.
+            _insert_message(
+                tx, "m-owes-warm", sender="job:oc-base-warm", delivery="queue",
+                state="passed", passed_to="cc-warm-only", passed_seq=10,
+            )
+            _insert_message(
+                tx, "m-owes-null-1", sender=None, state="passed", passed_to="cc-owed", passed_seq=5,
+            )
+            _insert_message(
+                tx, "m-owes-user-dup", sender="cc-mgr", state="passed", passed_to="cc-owed", passed_seq=5,
+            )
+            _insert_message(
+                tx, "m-owes-warm-owed", sender="job:oc-base-warm", delivery="queue",
+                state="passed", passed_to="cc-owed", passed_seq=99,
+            )
+        owes_sql = (
+            "SELECT 1 FROM messages WHERE passed_to = ? AND state = 'passed' "
+            "AND (sender IS NULL OR sender != 'job:oc-base-warm') AND passed_seq > ? LIMIT 1"
+        )
+        assert store.read(owes_sql, ("cc-warm-only", 0)) == []
+        assert len(store.read(owes_sql, ("cc-owed", 4))) == 1
+        assert store.read(owes_sql, ("cc-owed", 5)) == []
+        eqp_owes = " ".join(
+            r["detail"]
+            for r in store.read(f"EXPLAIN QUERY PLAN {owes_sql}", ("cc-owed", 4))
+        )
+        assert "idx_messages_owes_work" in eqp_owes
     finally:
         store.close()
 
 
 def test_field_rows_name_each_column_once():
+    raw_text = DEFAULT_OWNERSHIP_CONFIG.read_text(encoding="utf-8")
+    assert "MOVING" not in raw_text
     with DEFAULT_OWNERSHIP_CONFIG.open("rb") as fh:
         data = tomllib.load(fh)
 
-    # P1's 9 non_session_actors stay intact and load_non_session_actors() still parses cleanly.
+    # P1's 9 non_session_actors stay intact and load_non_session_actors() still parses cleanly;
+    # Units 4/8/9 own "close" entries per packet-d33 §12.6:271, so none carry "close" at B3.
     raw_actors = data.get("non_session_actors")
     assert isinstance(raw_actors, list) and len(raw_actors) == 9
     loaded_actors = load_non_session_actors(DEFAULT_OWNERSHIP_CONFIG)
     assert len(loaded_actors) == 9
+    assert all("close" not in row["acts"] for row in loaded_actors.values())
 
     fields = data.get("fields")
     assert isinstance(fields, list), "config/field_ownership.toml must define [[fields]] rows"
-    assert len(fields) == 93
+    assert len(fields) == 95
 
     required_keys = ("block", "field", "plane", "table", "column", "owner_script", "moment")
     seen: list[tuple[str, str]] = []
+    by_table: dict[str, int] = {}
+    by_pair: dict[tuple[str, str], dict[str, str]] = {}
     for row in fields:
         assert set(required_keys).issubset(row.keys()), f"missing required keys in {row!r}"
         for key in required_keys:
@@ -570,10 +742,27 @@ def test_field_rows_name_each_column_once():
         assert row["plane"] == "managed"
         assert row["field"] == row["column"]
         assert row["block"] == f"engine.state.{row['table']}"
-        seen.append((row["table"], row["column"]))
+        pair = (row["table"], row["column"])
+        seen.append(pair)
+        by_table[row["table"]] = by_table.get(row["table"], 0) + 1
+        by_pair[pair] = row
 
+    assert by_table == {"programs": 21, "sessions": 41, "messages": 31, "cutover": 2}
     assert len(seen) == len(set(seen)), "duplicate (table, column) entries in [[fields]]"
-    assert ("cutover", "id") not in set(seen)
+    seen_set = set(seen)
+    assert ("cutover", "id") not in seen_set
+    assert ("sessions", "started_by_job") in seen_set
+    assert ("messages", "delivery") in seen_set
+
+    run_scope_row = by_pair[("sessions", "run_scope")]
+    assert "MOVING" not in run_scope_row["moment"] and "MOVING" not in run_scope_row["owner_script"]
+    assert "close_requested_at IS NULL" in run_scope_row["moment"]
+
+    close_by_row = by_pair[("sessions", "close_requested_by")]
+    assert "attested listed job:‹unit›" in close_by_row["moment"]
+    assert '"close"' in close_by_row["moment"]
+    assert "started_by_job" in close_by_row["moment"]
+    assert "WHERE close_requested_at IS NULL AND started_by_job = 'job:‹unit›'" in close_by_row["moment"]
 
     store = Store.memory()
     try:
@@ -583,6 +772,6 @@ def test_field_rows_name_each_column_once():
             for col in store.read(f"PRAGMA table_info({table})"):
                 created_columns.add((table, col["name"]))
         assert ("cutover", "id") in created_columns
-        assert set(seen) == created_columns - {("cutover", "id")}
+        assert seen_set == created_columns - {("cutover", "id")}
     finally:
         store.close()

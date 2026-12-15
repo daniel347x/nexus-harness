@@ -1,9 +1,11 @@
 """Core first-class state DDL for Destination 2 (`programs`, `sessions`, `messages`, `cutover`).
 
-Creates ONLY the four core tables, closed-set/form CHECK constraints, and core indexes settled on
-`packet-d29` (§12.3 line 85, §2.1, §3.1, §5.1, §8 lines 161-165) and P2's scoped LOCK `[ap:2ESIGD]`
-(B1-B6). Zero silent defaults, zero foreign keys, zero piece-owned columns/tables/indexes, and zero
-placeholder columns for design rev 30's moving items. No production caller invokes `ensure(store)` at P2.
+Creates ONLY the four core tables (3 core domain tables + one-row `cutover`, 95 core fact columns +
+structural `cutover.id`), closed-set/form CHECK constraints, and 18 core secondary indexes (9 `sessions`
++ 9 `messages`) settled on locked `packet-d33` rev 33 (`[ap:ZOOST3]`, §12.3 line 85, §2.1, §3.1, §5.1,
+§8) and P2's scoped LOCK `[ap:2ESIGD]` (B1-B6, B3 reconciliation). Zero silent defaults, zero foreign
+keys, zero triggers, zero piece-owned columns/tables/indexes, and zero `records` table (§4 lines 3, 13,
+21 held OPEN for Dan `[ap:4O92RO]`). No production caller invokes `ensure(store)` at P2.
 """
 from __future__ import annotations
 
@@ -15,7 +17,7 @@ SCHEMA_NAME: str = "state"
 #   id=engine.state.schema@STATE_SCHEMA,
 #   slice_labels=opc-data-map,opc-stores,
 #   kind=ast,
-#   comment=Core-only 4-table DDL (programs 21, sessions 40, messages 30, cutover 2+1), closed-set/form CHECKs, zero defaults, 4 PKs + 8+8 core indexes, no piece columns/tables/indexes.,
+#   comment=Core-only 4-table DDL (programs 21, sessions 41, messages 31, cutover 2+1; 95 fact cols + structural cutover.id; 4 PKs + 9+9 core indexes; zero defaults, no piece columns/tables/indexes, no records table).,
 # ]
 STATE_SCHEMA: tuple[tuple[str, ...], ...] = (
     (
@@ -83,6 +85,7 @@ STATE_SCHEMA: tuple[tuple[str, ...], ...] = (
             context_window INTEGER,
             context_at REAL,
             started_at REAL,
+            started_by_job TEXT,
             close_requested_at REAL,
             close_requested_by TEXT,
             engine_session_id TEXT,
@@ -113,6 +116,7 @@ STATE_SCHEMA: tuple[tuple[str, ...], ...] = (
                 OR (substr(wake, 1, 8) = 'covered:' AND length(trim(substr(wake, 9))) > 0)
                 OR (substr(wake, 1, 5) = 'gone:' AND length(trim(substr(wake, 6))) > 0)
             ),
+            delivery TEXT NOT NULL CHECK (delivery IN ('steer', 'queue')),
             created_at REAL NOT NULL,
             state TEXT NOT NULL CHECK (state IN ('waiting', 'passing', 'passed', 'not known', 'returned')),
             passed_to TEXT,
@@ -153,9 +157,11 @@ STATE_SCHEMA: tuple[tuple[str, ...], ...] = (
         "CREATE INDEX IF NOT EXISTS idx_messages_state ON messages(state)",
         "CREATE INDEX IF NOT EXISTS idx_messages_carry_of ON messages(carry_of)",
         "CREATE INDEX IF NOT EXISTS idx_messages_passed_to_state ON messages(passed_to, state)",
+        "CREATE INDEX IF NOT EXISTS idx_messages_owes_work ON messages(passed_to, passed_seq) WHERE state = 'passed' AND (sender IS NULL OR sender != 'job:oc-base-warm')",
         'CREATE INDEX IF NOT EXISTS idx_messages_to_state_id ON messages("to", state, id)',
         "CREATE INDEX IF NOT EXISTS idx_messages_drop_body ON messages(id) WHERE body IS NOT NULL AND state IN ('passed', 'returned')",
         "CREATE UNIQUE INDEX IF NOT EXISTS idx_sessions_seat_held ON sessions(seat) WHERE holds_seat = 1",
+        "CREATE INDEX IF NOT EXISTS idx_sessions_seat_seat_number ON sessions(seat, seat_number) WHERE seat IS NOT NULL",
         "CREATE INDEX IF NOT EXISTS idx_sessions_engine_session_id ON sessions(engine_session_id)",
         "CREATE INDEX IF NOT EXISTS idx_sessions_open_engine_role ON sessions(engine, role) WHERE close_requested_at IS NULL",
         "CREATE INDEX IF NOT EXISTS idx_sessions_open_parent_role ON sessions(parent, role) WHERE close_requested_at IS NULL",

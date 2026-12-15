@@ -63,17 +63,16 @@ unit = "oc-mem-claims.service"
 acts = ["own_failure", "scheduled_start"]
 
 # ------------------------------------------------------------------------------
-# Destination 2 I-13 core managed field ownership rows (P2).
-# Governed by P2 scoped LOCK [ap:2ESIGD] (B1-B6), frozen packet-u2f-p2b
-# (3c4c3d5cd396163bf4f1fbfc3a1fe3cfc1e47c0fe57a9ba5a2ab0422cf4794ab), and
-# frozen packet-d29 §2.1, §3.1, §5.1, §8 lines 161-165
-# (5f0dd1705343f898f5c26c0b90d28ef67f07af434355dccba790e0ced1e3a2aa).
+# Destination 2 I-13 core managed field ownership rows (P2 B3 reconciliation).
+# Governed by Core LOCK [ap:ZOOST3], P2 scoped LOCK [ap:2ESIGD] (B1-B6, B3),
+# and locked packet-d33 rev 33 §12.3:85, §2.1, §3.1, §5.1, §8
+# (SHA256SUMS c406a21fee486fc943102933a928ca8926f40386d5a6caadfc31e3370ff809e6).
 #
-# 93 static plane = "managed" core fact rows (21 programs + 40 sessions +
-# 30 messages + 2 cutover). Structural key cutover.id carries no domain fact
-# and is intentionally excluded. sessions.run_scope is MOVING: reconcile to
-# accepted rev 30 before reliance (B3). Read by ZERO runtime code; verified
-# strictly at test time against SQLite PRAGMA table_info.
+# 95 static plane = "managed" core fact rows (21 programs + 41 sessions +
+# 31 messages + 2 cutover). Structural key cutover.id carries no domain fact
+# and is intentionally excluded. Zero records table (§4 lines 3, 13, 21 held
+# OPEN for Dan [ap:4O92RO]). Read by ZERO runtime code; verified strictly at
+# test time against SQLite PRAGMA table_info.
 # ------------------------------------------------------------------------------
 
 # --- programs (21 rows) ---
@@ -267,7 +266,7 @@ column = "project_map"
 owner_script = "oc_launch.seed_program_birth; oc_quick.seed_program_birth; oc_room._program_meta_set"
 moment = "at birth from --project-map; updated by lead or role:primary (display only)"
 
-# --- sessions (40 rows) ---
+# --- sessions (41 rows) ---
 
 [[fields]]
 block = "engine.state.sessions"
@@ -330,7 +329,7 @@ plane = "managed"
 table = "sessions"
 column = "model"
 owner_script = "claude_headless.host"
-moment = "null at generation write; once per generation CAS from engine readback (Claude get_settings applied.model, Neon set_config_option currentValue); nulled on engine mismatch or unsupported Claude protected route; always null on OpenCode"
+moment = "null at generation write; once per generation CAS WHERE generation = g AND model IS NULL from engine readback (Claude get_settings applied.model, nulled on mismatch or unsupported protected route; Neon immutable setup receipt from set_config_option currentValue required equal to request by ensure_choices — later config_option_update writes nothing and holds nothing, failed/mismatched setup leaves null, refuses readiness and closes failed new start as claude-host); Claude/Neon resume without --model requests current generation's sessions.model (never requested_model); always null on OpenCode"
 
 [[fields]]
 block = "engine.state.sessions"
@@ -339,7 +338,7 @@ plane = "managed"
 table = "sessions"
 column = "requested_model"
 owner_script = "claude_headless.host; oc_seat; oc_launch.main; opencode_managers; transcription-pane/server.py; C7 transfer"
-moment = "at generation write (Claude/Neon) or birth/OpenCode model-call 2xx reply (null on error/lost reply) from our act's requested catalog id"
+moment = "Claude/Neon: in generation-write transaction before spawn from start args; OpenCode birth (POST /session): resolved catalog id (--model else agent_model(agent) else ladder) in row transaction after create; later OpenCode model-naming acts (fork post-fork switch, oc_seat.cmd_resume, App opencode_managers.py:522, App server.py:2844, C7 transfer): two transactions without switch witness/clock — Tx1 (BEGIN IMMEDIATE before POST /api/session/:id/model) checks engine='opencode', close_requested_at IS NULL, X11 admission and sets requested_model/requested_ladder/requested_rung null, Tx2 writes requested_model on 2xx reply and leaves null on any other outcome or crash between"
 
 [[fields]]
 block = "engine.state.sessions"
@@ -347,8 +346,8 @@ field = "requested_ladder"
 plane = "managed"
 table = "sessions"
 column = "requested_ladder"
-owner_script = "claude_headless.host; oc_seat; oc_launch.main"
-moment = "at start transaction from the ladder walked by our start act (null when model named directly)"
+owner_script = "claude_headless.host; oc_seat; oc_launch.main; opencode_managers; transcription-pane/server.py; C7 transfer"
+moment = "Claude/Neon: in generation-write transaction before spawn from ladder walked by start act (null when model named directly); OpenCode birth: in row transaction when a ladder chose it; later OpenCode model-naming acts: cleared null in Tx1 before POST /api/session/:id/model and written in Tx2 on 2xx reply if applicable (null on error/crash or direct model)"
 
 [[fields]]
 block = "engine.state.sessions"
@@ -356,8 +355,8 @@ field = "requested_rung"
 plane = "managed"
 table = "sessions"
 column = "requested_rung"
-owner_script = "claude_headless.host; oc_seat; oc_launch.main"
-moment = "at start transaction from the rung chosen by our start act (null when model named directly or rung left to provider)"
+owner_script = "claude_headless.host; oc_seat; oc_launch.main; opencode_managers; transcription-pane/server.py; C7 transfer"
+moment = "Claude/Neon: in generation-write transaction before spawn from rung chosen by start act (null when model named directly or rung left to provider); OpenCode birth: in row transaction when a ladder chose the rung; later OpenCode model-naming acts: cleared null in Tx1 before POST /api/session/:id/model and written in Tx2 on 2xx reply if applicable (null on error/crash or direct model)"
 
 [[fields]]
 block = "engine.state.sessions"
@@ -366,7 +365,7 @@ plane = "managed"
 table = "sessions"
 column = "generation"
 owner_script = "claude_headless.host"
-moment = "incremented before spawning each new Claude/Neon process (null for OpenCode)"
+moment = "incremented before spawning each new Claude/Neon process in generation-write transaction, resetting pid, pid_start, and model null, leaving spool/read_offset untouched as g - 1's, and on Neon clearing run_scope null only once previous generation ended (in generation-write if already drained or ended on a later boot_id, else after drained_generation = g - 1 with close_requested_at IS NULL before spawning g); null for OpenCode"
 
 [[fields]]
 block = "engine.state.sessions"
@@ -411,7 +410,7 @@ plane = "managed"
 table = "sessions"
 column = "spool"
 owner_script = "claude_headless.host"
-moment = "at spawn of Claude/Neon generation (null for OpenCode)"
+moment = "remains g - 1's through generation-write transaction; g's spawn writes g's new spool and initializes read_offset = 0 in that same transaction (null for OpenCode)"
 
 [[fields]]
 block = "engine.state.sessions"
@@ -420,7 +419,7 @@ plane = "managed"
 table = "sessions"
 column = "read_offset"
 owner_script = "claude_headless.host"
-moment = "advanced in same transaction as usage report or Neon reply read from spool (null for OpenCode)"
+moment = "remains g - 1's through generation-write transaction; initialized to 0 in g's spawn transaction with g's new spool; advanced in same transaction as usage report or Neon reply strictly under §3.1's two-case output-commit fence (active k: WHERE generation = k AND pid IS NOT NULL AND (drained_generation IS NULL OR drained_generation < k) AND spool = s; pre-spawn drain k = g - 1: WHERE generation = g AND pid IS NULL AND (drained_generation IS NULL OR drained_generation < g - 1) AND spool = s); null for OpenCode"
 
 [[fields]]
 block = "engine.state.sessions"
@@ -523,12 +522,21 @@ moment = "at session birth"
 
 [[fields]]
 block = "engine.state.sessions"
+field = "started_by_job"
+plane = "managed"
+table = "sessions"
+column = "started_by_job"
+owner_script = "claude_headless.launch; oc_seat; oc_launch.main"
+moment = "at session birth, immutable: written only when the start act's caller is attested as a listed system unit job:‹unit›; null otherwise and for carried rows at C7 (never duplicates parent)"
+
+[[fields]]
+block = "engine.state.sessions"
 field = "close_requested_at"
 plane = "managed"
 table = "sessions"
 column = "close_requested_at"
-owner_script = "oc_seat close; oc_seal.main; oc_card.main; oc_handoff; claude_headless.host; app:oc-manager-app"
-moment = "once WHERE close_requested_at IS NULL when close is requested"
+owner_script = "oc_seat close; oc_seal.main; oc_card.main; oc_handoff; claude_headless.host; app:oc-manager-app; attested listed job:‹unit› close (\"close\" listed)"
+moment = "once WHERE close_requested_at IS NULL when close is requested (for attested listed job:‹unit› listing \"close\" in config/field_ownership.toml, admitted strictly WHERE close_requested_at IS NULL AND started_by_job = 'job:‹unit›' for its [ap:MGS0KW] cutoff)"
 
 [[fields]]
 block = "engine.state.sessions"
@@ -536,8 +544,8 @@ field = "close_requested_by"
 plane = "managed"
 table = "sessions"
 column = "close_requested_by"
-owner_script = "oc_seat close; oc_seal.main; oc_card.main; oc_handoff; claude_headless.host; app:oc-manager-app"
-moment = "with close_requested_at from attested caller, claude-host on failed start, or app:oc-manager-app"
+owner_script = "oc_seat close; oc_seal.main; oc_card.main; oc_handoff; claude_headless.host; app:oc-manager-app; attested listed job:‹unit› close (\"close\" listed)"
+moment = "with close_requested_at from attested session caller, claude-host on failed start, app:oc-manager-app, or attested listed job:‹unit› listing \"close\" in config/field_ownership.toml (WHERE close_requested_at IS NULL AND started_by_job = 'job:‹unit›')"
 
 [[fields]]
 block = "engine.state.sessions"
@@ -575,7 +583,6 @@ column = "run_dir"
 owner_script = "claude_headless.host; C7 transfer"
 moment = "once CAS WHERE run_dir IS NULL at first spawn (or copied 1:1 from host record at C7)"
 
-# MOVING: reconcile to accepted rev 30 before reliance (B3)
 [[fields]]
 block = "engine.state.sessions"
 field = "run_scope"
@@ -583,7 +590,7 @@ plane = "managed"
 table = "sessions"
 column = "run_scope"
 owner_script = "claude_headless.host"
-moment = "at Neon generation spawn via CAS on generation (packet-d29 §3.1; MOVING: reconcile to accepted rev 30 before reliance)"
+moment = "cleared null once previous generation ended and before spawning g (in generation-write transaction when drained_generation = g - 1 or g - 1 ended on a later boot_id; during live same-boot replacement, left intact through generation-write and cleared after drained_generation reaches g - 1 by CAS WHERE generation = g AND pid IS NULL AND drained_generation = g - 1 AND close_requested_at IS NULL before spawning g); written once after kernel attestation of entry (/proc/<pid>/cgroup path, pid_start, boot_id, cgroup.events present) via CAS WHERE generation = g AND pid IS NULL AND run_scope IS NULL; null = not attested"
 
 [[fields]]
 block = "engine.state.sessions"
@@ -592,7 +599,7 @@ plane = "managed"
 table = "sessions"
 column = "drained_generation"
 owner_script = "claude_headless.host"
-moment = "CAS WHERE drained_generation IS NULL OR drained_generation < g in host end-of-process act after reap/gone, EOF, final offset, lock close, and Neon pgid/scope empty"
+moment = "CAS WHERE drained_generation IS NULL OR drained_generation < g in host end-of-process act after reap/gone, EOF, final read_offset/context_* and coupled Neon replies (pre-spawn drain of replaced live k = g - 1 commits final output strictly under WHERE generation = g AND pid IS NULL AND (drained_generation IS NULL OR drained_generation < g - 1) AND spool = <g - 1's spool> before drained_generation = g - 1 commits), lock close, and Neon pgid/scope empty"
 
 [[fields]]
 block = "engine.state.sessions"
@@ -630,7 +637,7 @@ column = "prompt_source"
 owner_script = "claude_headless.launch; oc_seat; oc_launch.main"
 moment = "at start/fork/resume act that composes a prompt (CAS on generation)"
 
-# --- messages (30 rows) ---
+# --- messages (31 rows) ---
 
 [[fields]]
 block = "engine.state.messages"
@@ -733,6 +740,15 @@ moment = "at message insert"
 
 [[fields]]
 block = "engine.state.messages"
+field = "delivery"
+plane = "managed"
+table = "messages"
+column = "delivery"
+owner_script = "Mail.send (sending script)"
+moment = "at message insert (immutable): 'steer' for steer, answer, ring, ordinary notice; 'queue' for ask and warm prompt (job:oc-base-warm); 'queue' with --queue on steer/ask; copied from root on carry rows"
+
+[[fields]]
+block = "engine.state.messages"
 field = "created_at"
 plane = "managed"
 table = "messages"
@@ -746,8 +762,8 @@ field = "state"
 plane = "managed"
 table = "messages"
 column = "state"
-owner_script = "Mail.send; pass process; engine loop; OpenCode settler; drop/seal/return_waiting; oc_room mail resolve"
-moment = "waiting (or returned if sealed) at insert; passing on claim; passed/not known/waiting on outcome or loop settle; returned on seal/drop/return_waiting; resolved from not known by resolve verb"
+owner_script = "Mail.send; pass process; engine loop; OpenCode settler; drop/seal/return_waiting; seating transaction; oc_room mail resolve"
+moment = "waiting (or returned if sealed) at insert; passing on claim; passed/not known/waiting on outcome or loop settle; returned on seal/drop/return_waiting/seating; not known resolved only by sender or a person via oc.sh room mail resolve enforcing core's Neon hold and calling resolve gate §12 X15 in its BEGIN IMMEDIATE transaction before dropping or resending"
 
 [[fields]]
 block = "engine.state.messages"
@@ -855,7 +871,7 @@ plane = "managed"
 table = "messages"
 column = "replied_at"
 owner_script = "claude_headless.host"
-moment = "on Neon when reading prompt reply on spool in read_offset transaction"
+moment = "on Neon when reading prompt reply on spool in read_offset transaction under §3.1's active or pre-spawn drain output-commit fence (case (a): WHERE generation = k AND pid IS NOT NULL AND (drained_generation IS NULL OR drained_generation < k) AND spool = s; case (b): WHERE generation = g AND pid IS NULL AND (drained_generation IS NULL OR drained_generation < g - 1) AND spool = s; Neon replies pinned by WHERE native_id = <rpc id> AND generation = k)"
 
 [[fields]]
 block = "engine.state.messages"
@@ -864,7 +880,7 @@ plane = "managed"
 table = "messages"
 column = "reply_error"
 owner_script = "claude_headless.host"
-moment = "on Neon when reading prompt error reply on spool in read_offset transaction"
+moment = "on Neon when reading prompt error reply on spool in read_offset transaction under §3.1's active or pre-spawn drain output-commit fence (case (a): WHERE generation = k AND pid IS NOT NULL AND (drained_generation IS NULL OR drained_generation < k) AND spool = s; case (b): WHERE generation = g AND pid IS NULL AND (drained_generation IS NULL OR drained_generation < g - 1) AND spool = s; Neon replies pinned by WHERE native_id = <rpc id> AND generation = k)"
 
 [[fields]]
 block = "engine.state.messages"
@@ -890,8 +906,8 @@ field = "returned_why"
 plane = "managed"
 table = "messages"
 column = "returned_why"
-owner_script = "oc_seal.main; Mail.send; engine loop; drop verb; C7 cutover; Mail.return_waiting"
-moment = "when state transitions to returned (sealed, session_closed, superseded, dropped, covered, retired; never excluded)"
+owner_script = "oc_seal.main; Mail.send; engine loop; seating transaction; drop verb; C7 cutover; Mail.return_waiting"
+moment = "when state transitions to returned (sealed, session_closed, superseded — including seating transaction returning an outgoing Claude/Neon holder's waiting gone: ring when an OpenCode successor takes the seat — dropped, covered, retired; never excluded)"
 
 [[fields]]
 block = "engine.state.messages"

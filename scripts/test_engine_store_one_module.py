@@ -542,15 +542,15 @@ def test_two_static_pairs_admitted_any_other_set_refused():
         with store.write(("desk", "state")) as tx:
             tx.execute("INSERT INTO desk_counters(key, value, updated_at_ms) VALUES ('pair-d', 1, 1000)")
             tx.execute(
-                'INSERT INTO messages(key, kind, "to", wake, created_at, state, claims) '
-                "VALUES ('m-desk-1', 'steer', 'cc-1', 'now', 1.0, 'waiting', 0)"
+                'INSERT INTO messages(key, kind, "to", wake, delivery, created_at, state, claims) '
+                "VALUES ('m-desk-1', 'steer', 'cc-1', 'now', 'steer', 1.0, 'waiting', 0)"
             )
             with store.write("desk") as inner_desk:
                 inner_desk.execute("INSERT INTO desk_counters(key, value, updated_at_ms) VALUES ('pair-d2', 2, 1001)")
             with store.write("state") as inner_state:
                 inner_state.execute(
-                    'INSERT INTO messages(key, kind, "to", wake, created_at, state, claims) '
-                    "VALUES ('m-desk-2', 'steer', 'cc-1', 'now', 2.0, 'waiting', 0)"
+                    'INSERT INTO messages(key, kind, "to", wake, delivery, created_at, state, claims) '
+                    "VALUES ('m-desk-2', 'steer', 'cc-1', 'now', 'steer', 2.0, 'waiting', 0)"
                 )
         assert sorted(r["key"] for r in store.read("SELECT key FROM desk_counters")) == ["pair-d", "pair-d2"]
         assert sorted(r["key"] for r in store.read("SELECT key FROM messages")) == ["m-desk-1", "m-desk-2"]
@@ -559,8 +559,8 @@ def test_two_static_pairs_admitted_any_other_set_refused():
             with store.write(("desk", "state")) as tx:
                 tx.execute("INSERT INTO desk_counters(key, value, updated_at_ms) VALUES ('pair-d-rb', 9, 1002)")
                 tx.execute(
-                    'INSERT INTO messages(key, kind, "to", wake, created_at, state, claims) '
-                    "VALUES ('m-desk-rb', 'steer', 'cc-1', 'now', 3.0, 'waiting', 0)"
+                    'INSERT INTO messages(key, kind, "to", wake, delivery, created_at, state, claims) '
+                    "VALUES ('m-desk-rb', 'steer', 'cc-1', 'now', 'steer', 3.0, 'waiting', 0)"
                 )
                 tx.execute("INSERT INTO mark_meta(key, value, updated_at) VALUES ('bad', '1', 1.0)")
         assert store.read("SELECT * FROM desk_counters WHERE key='pair-d-rb'") == []
@@ -575,8 +575,8 @@ def test_two_static_pairs_admitted_any_other_set_refused():
                 "VALUES ('[ap:PAIR01]', 'seed', 'cc-1', 1.0)"
             )
             tx.execute(
-                'INSERT INTO messages(key, kind, "to", wake, created_at, state, claims) '
-                "VALUES ('m-alloc-1', 'steer', 'cc-1', 'now', 4.0, 'waiting', 0)"
+                'INSERT INTO messages(key, kind, "to", wake, delivery, created_at, state, claims) '
+                "VALUES ('m-alloc-1', 'steer', 'cc-1', 'now', 'steer', 4.0, 'waiting', 0)"
             )
             with store.write("alloc") as inner_alloc:
                 inner_alloc.execute(
@@ -585,8 +585,8 @@ def test_two_static_pairs_admitted_any_other_set_refused():
                 )
             with store.write("state") as inner_state:
                 inner_state.execute(
-                    'INSERT INTO messages(key, kind, "to", wake, created_at, state, claims) '
-                    "VALUES ('m-alloc-2', 'steer', 'cc-1', 'now', 5.0, 'waiting', 0)"
+                    'INSERT INTO messages(key, kind, "to", wake, delivery, created_at, state, claims) '
+                    "VALUES ('m-alloc-2', 'steer', 'cc-1', 'now', 'steer', 5.0, 'waiting', 0)"
                 )
         assert sorted(r["program"] for r in store.read("SELECT program FROM alloc_program_policy")) == [
             "[ap:PAIR01]",
@@ -603,8 +603,8 @@ def test_two_static_pairs_admitted_any_other_set_refused():
                     "VALUES ('[ap:PAIRRB]', 'seed', 'cc-1', 3.0)"
                 )
                 tx.execute(
-                    'INSERT INTO messages(key, kind, "to", wake, created_at, state, claims) '
-                    "VALUES ('m-alloc-rb', 'steer', 'cc-1', 'now', 6.0, 'waiting', 0)"
+                    'INSERT INTO messages(key, kind, "to", wake, delivery, created_at, state, claims) '
+                    "VALUES ('m-alloc-rb', 'steer', 'cc-1', 'now', 'steer', 6.0, 'waiting', 0)"
                 )
                 tx.execute("INSERT INTO mark_meta(key, value, updated_at) VALUES ('bad', '1', 1.0)")
         assert store.read("SELECT * FROM alloc_program_policy WHERE program='[ap:PAIRRB]'") == []
