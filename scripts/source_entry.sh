@@ -262,7 +262,9 @@ if [ ! -f "$_TARGET/.published-source.json" ]; then
       --repo "$_CANONICAL" \
       --name opencode-companion \
       --commit "$_COMMIT" \
-      --root "$_RUNTIME_ROOT" >/dev/null
+      --root "$_RUNTIME_ROOT" \
+      --process-module-fd 3 \
+      3< <(git -C "$_CANONICAL" show "$_COMMIT:scripts/engine/state/process.py") >/dev/null
 fi
 
 if [ -n "$_REFRESH_REPO" ]; then
