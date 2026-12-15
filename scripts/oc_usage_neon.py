@@ -1,33 +1,26 @@
-"""Neon account observations and pooled history on the existing subscription-reader seam.
+"""Neon account observations on the subscription-reader seam.
 
 One durable hourly owner invokes the official current-login quota command. Its
 observations retain public attribution and original clocks, never credentials.
-The separate pooled diagnostic reads exact host-recorded transcript references
-and the shared pure transcript adapter's committed native prefixes. Unrecognized history is unknown, never zero.
+Pooled host-DB/transcript history and meter wake machinery are retired (U6-P11):
+account=="host" returns honest not known; read a named account's live quota_read.
 Direct script execution shares this provider's module identity with later imports.
 """
 from __future__ import annotations
 
 import argparse
 import copy
-from contextlib import closing
 from datetime import datetime, timezone
 import hashlib
 import json
 import math
-import os
 from pathlib import Path
-import sqlite3
-import threading
 import time
-from urllib.parse import quote
 
-from adapters import agy_transcript
 import oc_usage_api as api
 import model_catalog
 
-HOST_DB = Path.home() / ".local/state/opencode-companion/claude-headless/host.sqlite3"
-SOURCE = "estimated · native transcripts referenced by the host, corroborated by host invocation rows"
+SOURCE = "native agy usage · live host quota_read"
 # Provisional Ultra $200 calibration, not a provider allowance: [ap:XFNFQR], [ap:5SXHJJ].
 WINDOWS = (("5h", "rolling_5h", 18000, 330.0), ("weekly", "weekly", 604800, 1139.0))
 PRICES = (3.0, 0.15, 15.0)  # USD per million fresh input, cache read, output (thinking included).
@@ -47,10 +40,6 @@ NOTES = [
     "count; an in-flight call, an unfinished trailing line, or a call stamped slightly after the clock is pending.",
     "Native compaction records are not planner invocations and are excluded; their quota debit is not calibrated.",
 ]
-# Scalar usage inputs only. These memos never hold transcript text or lifecycle decisions.
-_NATIVE_SCALARS = {}
-_NATIVE_LOCK = threading.Lock()
-_TRANSCRIPT_PREFIXES = {}
 
 
 ERROR_INFO_TYPES = frozenset({"type.googleapis.com/google.rpc.ErrorInfo", "google.rpc.ErrorInfo"})
@@ -781,395 +770,6 @@ def _moment(value):
 
 
 # @beacon[
-#   id=oc-usage-neon@_call,
-#   slice_labels=opc-agents-prompts,
-#   kind=ast,
-#   comment=Extracts Neon transcript invocation identity, timestamp and disjoint token counts while validating non-checkpoint model names dynamically against model_catalog.neon_transcript_models.,
-# ]
-def _call(row, native, *, include_checkpoints=False):
-    """Extract only invocation identity, time and disjoint counts; never retain content."""
-    checkpoint = row.get("type") == "CHECKPOINT" and row.get("source") == "SYSTEM"
-    if checkpoint and not include_checkpoints:
-        return None
-    if not checkpoint and (row.get("type") != "PLANNER_RESPONSE" or row.get("source") != "MODEL"):
-        return None
-    status = row.get("status")
-    if status == "RUNNING":
-        return None
-    if any(row.get(key) is True for key in ("partial", "truncated", "content_truncated", "is_truncated")):
-        raise api.ProviderError("Neon invocation explicitly reports incomplete data")
-    errored = not checkpoint and status == "ERROR"
-    if ((status != "DONE" and not errored)
-            or (not checkpoint and row.get("model") not in model_catalog.neon_transcript_models())):
-        raise api.ProviderError("Neon invocation has an unknown completion or model")
-    step, stamp = row.get("step_index"), _moment(row.get("created_at"))
-    counts = [row.get(key) for key in ("input_tokens", "cache_read_tokens", "output_tokens")]
-    if (not isinstance(native, str) or not native or type(step) is not int or step < 0 or stamp is None
-            or any(type(n) is not int or n < 0 for n in counts)):
-        raise api.ProviderError("Neon invocation has missing or invalid identity, timestamp or token counts")
-    return {"native": native, "step": step, "at": stamp, "tokens": counts,
-            "model": None if checkpoint else row["model"],
-            **({"kind": "checkpoint"} if checkpoint else {}),
-            **({"status": "ERROR"} if errored else {})}
-
-
-def _merge(calls, row):
-    key = row["native"], row["step"]
-    if key in calls and calls[key] != row:
-        raise api.ProviderError("Neon invocation observations disagree; estimate is unknown")
-    calls[key] = row
-
-
-# @beacon[
-#   id=oc-usage-neon@_transcript,
-#   slice_labels=opc-neon-usage,
-#   kind=ast,
-#   comment=Decode exact scalar usage through the shared pure transcript adapter: an unchanged complete prefix reuses its parse, growth decodes only the appended suffix after the previous prefix SHA-256 verifies, and replacements, rewrites and truncations replay from zero. Unfinished trailing rows stay pending; only scalar counts and in-memory prefix witnesses survive.,
-# ]
-def _transcript(path, native, cached, *, include_checkpoints=False):
-    """Read exact scalar usage through the one shared adapter; decode only a verified suffix."""
-    path = Path(path)
-    stat = path.stat()
-    signature = [stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns]
-    old = cached.get(str(path)) or {}
-    if (old.get("signature") == signature and old.get("native") == native
-            and (not include_checkpoints or "checkpoints" in old)):
-        return old, True
-    prefix_key = (str(path), native, include_checkpoints)
-    previous = _TRANSCRIPT_PREFIXES.get(prefix_key)
-    offset, previous_inode = 0, None
-    if (previous is not None and previous[0] == old.get("signature")
-            and old.get("native") == native and signature[:2] == previous[0][:2]
-            and stat.st_size > previous[0][2]
-            and (not include_checkpoints or "checkpoints" in old)
-            and _verified_prefix(path, previous[1], previous[2])):
-        offset, previous_inode = previous[1], previous[3]
-    try:
-        snapshot = agy_transcript.read_transcript(path, byte_offset=offset, prev_inode=previous_inode)
-    except ValueError as error:
-        raise api.ProviderError(f"Neon transcript is unknown: {error}") from None
-    calls, checkpoints = {}, {}
-    if offset:
-        calls = {(call["native"], call["step"]): call for call in old["calls"]}
-        checkpoints = {(call["native"], call["step"]): call for call in old.get("checkpoints", [])}
-    for _, _, row in snapshot["entries"]:
-        if (not isinstance(row, dict) or row.get("type") not in
-                {"USER_INPUT", "SYSTEM_MESSAGE", "GENERIC", "CHECKPOINT", "PLANNER_RESPONSE", "ERROR_MESSAGE"}
-                or not isinstance(row.get("source"), str)
-                or (row["type"] == "PLANNER_RESPONSE" and row["source"] != "MODEL")
-                or (row["type"] == "ERROR_MESSAGE" and row["source"] != "SYSTEM")):
-            raise api.ProviderError("Neon transcript format is unknown")
-        if row["type"] == "ERROR_MESSAGE" and any(
-                row.get(key) is not None for key in ("input_tokens", "cache_read_tokens", "output_tokens")):
-            raise api.ProviderError("Neon transcript contains a token-bearing error message")
-        if row["type"] not in {"PLANNER_RESPONSE", "CHECKPOINT"} and any(
-                row.get(key) not in (None, 0) for key in ("input_tokens", "cache_read_tokens", "output_tokens")):
-            raise api.ProviderError("Neon transcript contains an unrecognized usage-bearing record")
-        call = _call(row, native, include_checkpoints=include_checkpoints)
-        if call is not None:
-            _merge(checkpoints if call.get("kind") == "checkpoint" else calls, call)
-    signature = [snapshot["source_identity"][0], snapshot["file_identity"][0],
-                 snapshot["file_identity"][1], snapshot["file_identity"][2]]
-    _TRANSCRIPT_PREFIXES[prefix_key] = (signature, snapshot["offset"], snapshot["prefix_sha256"], snapshot["inode"])
-    return {"signature": signature, "native": native, "calls": list(calls.values()),
-             **({"checkpoints": list(checkpoints.values())} if include_checkpoints else {})}, False
-
-
-def _verified_prefix(path, length, digest):
-    """Return whether the first ``length`` bytes still hash to the recorded complete prefix."""
-    try:
-        with Path(path).open("rb") as stream:
-            raw = stream.read(length)
-    except OSError:
-        return False
-    return len(raw) == length and hashlib.sha256(raw).hexdigest() == digest
-
-
-def _candidate_source(source):
-    """One source row with a committed absolute frontier and no already-typed continuity failure."""
-    path, offset = source.get("path"), source.get("offset")
-    if not isinstance(path, str) or not Path(path).is_absolute():
-        return False
-    if type(offset) is not int or offset < 0:
-        return False
-    if source.get("continuity_lost") is True or source.get("prefix_ok") is False:
-        return False
-    return source.get("ok") is not False or source.get("pending") is True
-
-
-def _verify_source_snapshot(source, snapshot):
-    """Return an unknown-usage reason when the supplied source witnesses disagree with the read prefix."""
-    expected_identity = source.get("file_identity")
-    if expected_identity is not None and expected_identity != snapshot["source_identity"]:
-        return "Neon source file identity changed or was replaced; usage is unknown"
-    expected_prefix = source.get("prefix_sha256")
-    if isinstance(expected_prefix, str) and expected_prefix != snapshot["prefix_sha256"]:
-        return "Neon source prefix checksum changed; usage is unknown"
-    expected_tail = source.get("tail_sha256")
-    if isinstance(expected_tail, str) and expected_tail != snapshot["tail_sha256"]:
-        return "Neon source tail checksum changed; usage is unknown"
-    if not isinstance(expected_prefix, str) and not isinstance(expected_tail, str) and snapshot["offset"] > 0:
-        return "Neon source prefix has no verification witness; usage is unknown"
-    return None
-
-
-def _source_scalars(source_path, native, source, include_checkpoints):
-    """Project one committed source prefix through the shared adapter and verify every supplied witness."""
-    try:
-        target = Path(source_path)
-        stat = target.stat()
-        frontier = source["offset"]
-        expected = (tuple(source["file_identity"]) if isinstance(source.get("file_identity"), (list, tuple))
-                    else source.get("file_identity"),
-                    source.get("prefix_sha256"), source.get("tail_sha256"), native, include_checkpoints)
-        key = (str(target.resolve()), stat.st_dev, stat.st_ino, stat.st_size,
-               stat.st_mtime_ns, frontier, *expected)
-        with _NATIVE_LOCK:
-            cached = _NATIVE_SCALARS.get(key)
-        if cached is not None:
-            return cached
-        try:
-            snapshot = agy_transcript.read_transcript(target, through=frontier)
-        except (OSError, ValueError) as error:
-            failure = f"Neon source prefix is unavailable: {type(error).__name__}: {error}"
-            result = ([], failure)
-        else:
-            failure = _verify_source_snapshot(source, snapshot)
-            if failure is not None:
-                result = ([], failure)
-            else:
-                calls = {}
-                try:
-                    for _, _, row in snapshot["entries"]:
-                        call = _call(row, native, include_checkpoints=include_checkpoints)
-                        if call is not None:
-                            _merge(calls, call)
-                except api.ProviderError as error:
-                    result = ([], str(error))
-                else:
-                    result = (list(calls.values()), None)
-        with _NATIVE_LOCK:
-            if len(_NATIVE_SCALARS) > 1024:
-                _NATIVE_SCALARS.clear()
-            _NATIVE_SCALARS[key] = result
-        return result
-    except OSError as error:
-        return [], f"Neon source is unavailable: {type(error).__name__}: {error}"
-
-
-# @beacon[
-#   id=oc-usage-neon@_native_rows,
-#   slice_labels=opc-neon-usage,
-#   kind=ast,
-#   comment=Project typed agy_sources frontiers through the shared transcript adapter, verifying file identity, prefix and tail witnesses and memoizing by actual identity, size, mtime and frontier; resolve native ownership only from agy_sessions, with no legacy table, trigger or body-row read.,
-# ]
-def _native_rows(db, path, include_checkpoints):
-    """Read host source metadata, then verified adapter rows for each committed prefix."""
-    from claude_headless import agy_control
-    executions = dict(db.execute('SELECT host_uuid,native_session_id FROM agy_sessions '
-                                 'WHERE native_session_id IS NOT NULL'))
-    sources = []
-    columns = agy_control.COLUMNS['source']
-    for typed in db.execute(f"SELECT {','.join(columns)} FROM agy_sources"):
-        try:
-            values = dict(zip(columns, typed))
-            row = agy_control.decode('source', values)
-            row.setdefault('generation', values['generation'])
-        except (TypeError, ValueError):
-            continue
-        sources.append((values['host_uuid'], row))
-    rows = []
-    for host, source in sources:
-        native = source.get("native_session_id")
-        native = native if isinstance(native, str) and native else executions.get(host)
-        generation = source.get("generation")
-        if not isinstance(native, str) or not native or type(generation) is not int or generation < 1:
-            continue
-        if not _candidate_source(source):
-            continue
-        calls, failure = _source_scalars(source["path"], native, source, include_checkpoints)
-        if failure is not None:
-            rows.append((host, native, None, generation, None, failure))
-            continue
-        for call in calls:
-            rows.append((host, native, call["step"], generation, call, None))
-    return rows
-
-
-# @beacon[
-#   id=oc-usage-neon@read_calls,
-#   slice_labels=opc-basic,opc-neon-usage,opc-session-lifecycle,
-#   kind=ast,
-#   comment=Read exact usage from typed Neon sessions, write-intent Sends and source witnesses plus the shared adapter's verified complete-line prefixes; no body-table SQL or fallback remains, and partial recovery never becomes a strict quota estimate.,
-# ]
-def read_calls(path, cache, *, partial=False, include_executions=False, include_checkpoints=False):
-    """Read one exact usage snapshot incrementally; preserve strict and partial source semantics."""
-    from claude_headless import agy_context, agy_control
-
-    calls, stored, sources, seen_sources = {}, {}, [], set()
-    executions, possible_generations, classified_by_host = {}, {}, {}
-    errors, rejected = [], set()
-
-    def issue(host, error):
-        if not partial:
-            raise error
-        errors.append({"host": host, "reason": api._safe_error(error)})
-
-    with closing(sqlite3.connect(f"file:{quote(str(path))}?mode=ro", uri=True, timeout=3)) as db:
-        db.execute("BEGIN")
-        for host, *values in db.execute(
-                'SELECT host_uuid,native_session_id,native_tier_name,execution_id,model,effort,agent,program,'
-                'socket,parent,labels_json,first_launched_at FROM agy_sessions'):
-            fields = ("native", "tier", "execution_id", "model", "effort", "agent", "program",
-                      "socket", "parent", "labels", "first_launched_at")
-            values[-2] = json.loads(values[-2])
-            executions[host] = dict(zip(fields, values))
-        for host, gen in db.execute(
-                "SELECT DISTINCT host_uuid,generation FROM agy_sends "
-                "WHERE write_intent=1 AND status != 'not admitted'"):
-            possible_generations.setdefault(host, set()).add(gen)
-        columns = agy_control.COLUMNS['source']
-        for typed in db.execute(f"SELECT {','.join(columns)} FROM agy_sources"):
-            values = dict(zip(columns, typed))
-            host = values['host_uuid']
-            try:
-                row = agy_control.decode('source', values)
-                row.setdefault('generation', values['generation'])
-            except (TypeError, ValueError):
-                issue(host, api.ProviderError("A host-observed Neon source record is corrupt: invalid JSON"))
-                continue
-            status = agy_context.classify_source(
-                row, execution_native=(executions.get(host) or {}).get("native"))
-            if status.cohort == "corrupt":
-                issue(host, api.ProviderError(f"A host-observed Neon source record is corrupt: {status.reason}"))
-                continue
-            host_sources = classified_by_host.setdefault(host, {})
-            if status.generation in host_sources:
-                issue(host, api.ProviderError(
-                    "Duplicate Neon source records exist for the same generation; usage is unknown"))
-                continue
-            host_sources[status.generation] = status
-            if status.cohort == "observed":
-                source_key = (host, executions[host]["native"], status.path)
-                if source_key not in seen_sources:
-                    seen_sources.add(source_key)
-                    sources.append(source_key)
-        for host, native, step, gen, call, error_text in _native_rows(db, path, include_checkpoints):
-            try:
-                if host not in executions or native != executions[host]["native"]:
-                    raise api.ProviderError("Neon invocation and execution identities disagree")
-                possible_generations.setdefault(host, set()).add(gen)
-                if error_text is not None:
-                    raise api.ProviderError(error_text)
-                if call is not None:
-                    _merge(stored, {**call, "tokens": list(call["tokens"])})
-            except api.ProviderError as error:
-                if native and type(step) is int and (native, step) in stored:
-                    rejected.add((native, step))
-                issue(host, error)
-    for host, gens in possible_generations.items():
-        host_sources = classified_by_host.get(host) or {}
-        ordered_gens = sorted(
-            gens,
-            key=lambda g: (0, 0) if g is None else ((1, g) if type(g) is int else (2, 0)),
-        )
-        for gen in ordered_gens:
-            if gen is None:
-                has_observed = any(st.cohort == "observed" for st in host_sources.values())
-                has_lost = any(st.continuity_lost for st in host_sources.values())
-                if has_lost:
-                    issue(host, api.ProviderError(
-                        "Neon transcript continuity was lost on a generation with submitted input; usage is unknown"))
-                elif not has_observed:
-                    issue(host, api.ProviderError(
-                        "A possibly submitted Neon execution has no recorded transcript; usage is unknown"))
-            elif type(gen) is int and gen >= 1:
-                gen_status = host_sources.get(gen)
-                if gen_status is not None and gen_status.continuity_lost:
-                    issue(host, api.ProviderError(
-                        "Neon transcript continuity was lost on a generation with submitted input; usage is unknown"))
-                    continue
-                covered = any(
-                    g_obs >= gen and st.cohort == "observed"
-                    and not any(
-                        host_sources[gx].continuity_lost
-                        for gx in host_sources
-                        if gen <= gx <= g_obs
-                    )
-                    for g_obs, st in host_sources.items()
-                )
-                if not covered:
-                    issue(host, api.ProviderError(
-                        "A possibly submitted Neon generation has no intact post-input transcript observation; "
-                        "usage is unknown"))
-            else:
-                issue(host, api.ProviderError(
-                    "A possibly submitted Neon generation is invalid; usage is unknown"))
-    files, hits = {}, 0
-    for host, native, source in sources:
-        try:
-            parsed, hit = _transcript(source, native, cache, include_checkpoints=include_checkpoints)
-            files[source] = parsed
-            hits += int(hit)
-            for call in parsed["calls"] + (parsed.get("checkpoints", []) if include_checkpoints else []):
-                try:
-                    _merge(calls, call)
-                except api.ProviderError as error:
-                    rejected.add((call["native"], call["step"]))
-                    issue(host, error)
-        except (OSError, ValueError, api.ProviderError) as error:
-            issue(host, error)
-    host_only = 0
-    for key, value in stored.items():
-        if key not in calls:
-            issue(value["native"], api.ProviderError(
-                "A retained Neon invocation has no matching complete transcript row; history is partial"))
-            calls[key] = value
-            host_only += 1
-        elif calls[key] != value:
-            rejected.add(key)
-            issue(value["native"], api.ProviderError("Neon transcript and host invocation counts disagree; usage is unknown"))
-    for key in rejected:
-        calls.pop(key, None)
-    evidence = {
-        "files": files, "cache_hits": hits, "host_invocations": len(stored),
-        "native_invocations": len(calls), "plan_tiers": sorted({e["tier"] for e in executions.values() if e["tier"]}),
-    }
-    if partial:
-        evidence.update(source_errors=errors, host_only_invocations=host_only, conflicting_invocations=len(rejected))
-    if include_executions:
-        evidence["executions"] = executions
-    return sorted(calls.values(), key=lambda c: c["at"]), evidence
-
-
-# @beacon[
-#   id=oc-usage-neon@read_history,
-#   slice_labels=opc-basic,opc-neon-usage,
-#   kind=ast,
-#   comment=Recheck usage source identities while reusing unchanged native scalar projections and verified transcript prefixes; save the existing scalar cache only when its files changed. Strict estimates and partial ledger recovery retain their distinct source-error semantics.,
-# ]
-def read_history(*, path=None, cache_dir=api._CACHE_DEFAULT, force=False, partial=False,
-                 include_executions=False, include_checkpoints=False):
-    """Read incremental scalar history; unchanged files cause no scalar-cache rewrite or native command."""
-    directory = api.STATE_DIR if cache_dir is api._CACHE_DEFAULT else Path(cache_dir)
-    cache_path = directory / "neon-native-scalars.json"
-    with api._locked(cache_path):
-        try:
-            cache = json.loads(cache_path.read_text())
-            cache = cache.get("files", {}) if cache.get("schema") == 1 and not force else {}
-        except (OSError, ValueError, AttributeError):
-            cache = {}
-        calls, evidence = read_calls(path or HOST_DB, cache, partial=partial, include_executions=include_executions,
-                                    include_checkpoints=include_checkpoints)
-        if cache != evidence["files"]:
-            try:
-                api._save(cache_path, {"schema": 1, "files": evidence["files"]})
-            except OSError:
-                evidence["cache_error"] = "The local scalar cache could not be saved; this read is not cached."
-        return calls, evidence
-
-
-# @beacon[
 #   id=oc-usage-neon@calibrate_reading,
 #   slice_labels=opc-neon-usage,opc-agents-prompts,
 #   kind=ast,
@@ -1244,12 +844,14 @@ def _calibration(directory, account="host"):
 #   id=oc-usage-neon@import_manual_reading,
 #   slice_labels=opc-basic,opc-neon-usage,
 #   kind=ast,
-#   comment=Import dated Gemini Models evidence into the existing observation document; named accounts retain independent hand readings while the host path alone fits pooled allowances, with no native quota invocation.,
+#   comment=Import dated Gemini Models evidence for a named account into the existing observation document without invoking native quota; refuses pooled account=='host' because pooled Neon transcript history is retired (U6-P11).,
 # ]
 def import_manual_reading(payload, *, account="host", cache_dir=api._CACHE_DEFAULT, path=None):
-    """Save explicit hand evidence without spending the native hourly read."""
-    calls = read_history(path=path, cache_dir=cache_dir)[0] if account == "host" else None
-    result = calibrate_reading(payload, calls)
+    """Save explicit hand evidence for a named account; pooled host history is retired (U6-P11)."""
+    del path
+    if account == "host":
+        raise api.ProviderError("Pooled Neon transcript history is retired (U6-P11)")
+    result = calibrate_reading(payload, None)
     directory = api.STATE_DIR if cache_dir is api._CACHE_DEFAULT else Path(cache_dir)
     target = directory / CALIBRATION_FILE
     with api._locked(target):
@@ -1257,12 +859,8 @@ def import_manual_reading(payload, *, account="host", cache_dir=api._CACHE_DEFAU
             saved = json.loads(target.read_text())
         except FileNotFoundError:
             saved = {"schemaVersion": 1}
-        if account == "host":
-            result["accounts"] = saved.get("accounts") or {}
-            api._save(target, result)
-        else:
-            saved.setdefault("accounts", {})[account] = payload
-            api._save(target, saved)
+        saved.setdefault("accounts", {})[account] = payload
+        api._save(target, saved)
     return result
 
 
@@ -1381,21 +979,31 @@ def parse_neon(calls, now, calibration=None):
 #   id=oc-usage-neon@read_neon,
 #   slice_labels=opc-neon-usage,opc-session-lifecycle,
 #   kind=ast,
-#   comment=Read one persisted native or hand account observation by immutable identity hash, projecting signed-out accounts without live readings and surfacing typed validation_required (with local-only validation_url), or the separate pooled host estimate.,
+#   comment=Read one persisted native or hand account observation by immutable identity hash, surfacing typed validation_required (with local-only validation_url), and return honest not known (measurement='unknown', observation_state='missing') on account=='host' because pooled transcript history is retired (U6-P11).,
 # ]
 def _read_neon(*, now=None, cache_dir=api._CACHE_DEFAULT, path=None, force=False,
                account="host", identity=None, login_account=None, **_):
-    """Read one account's cached evidence; only refresh_native_quota and first_read_for_open own host reads."""
+    """Read one account's observation; pooled host history is retired (U6-P11) and returns not known."""
+    del path, force
     account = account or "host"
     raw_identity = identity or _.get("credential_id")
     acct_id = identity_hash(raw_identity)
     spec = api.PROVIDERS["neon"]
     stamp = api._account(label=account, identity=acct_id, active=None,
-                         binding="Pooled host history; not a known login" if account == "host" else
+                         binding="Pooled host history retired (U6-P11); read a named account" if account == "host" else
                          "Native verified identity" if acct_id else "Operator label; native identity unknown")
     try:
         current = time.time() if now is None else now
         directory = api.STATE_DIR if cache_dir is api._CACHE_DEFAULT else Path(cache_dir)
+        if account == "host":
+            reading = api._base_reading(
+                spec,
+                stamp,
+                "Neon pooled host transcript history is retired (U6-P11); read a named account's live quota_read",
+            )
+            reading["estimated"] = False
+            reading["provider_data"].update(measurement="unknown", observation_state="missing")
+            return reading
         state = native_state(cache_dir)
         if account != "host":
             accounts_map = state.get("accounts") or {}
@@ -1494,22 +1102,9 @@ def _read_neon(*, now=None, cache_dir=api._CACHE_DEFAULT, path=None, force=False
             reading["source"] = ("native agy usage · cached account observation" if measurement == "native"
                                  else "manual · hand-imported account observation")
             return project_neon_reading(reading, current, signed_in=signed_in)
-        calls, evidence = read_history(path=path, cache_dir=cache_dir, force=force)
-        current = time.time() if now is None else now
-        parsed = parse_neon(calls, current, _calibration(directory))
-        parsed["provider_data"].update(next_read_at=state.get("next_read_at"), last_read_error=state.get("error"),
-                                       last_read_status=state.get("last_read_status"),
-                                       last_skipped_at=state.get("last_skipped_at"),
-                                       last_skip_reason=state.get("last_skip_reason"))
-        parsed["provider_data"].update({key: value for key, value in evidence.items() if key != "files"})
-        reading = api._success(spec, stamp, parsed, current)
-        reading["estimated"] = True
-        if evidence.get("cache_error"):
-            reading["notes"].append(evidence["cache_error"])
-        return reading
     except Exception as error:  # one failed local source never becomes fresh room or an old estimate
         reading = api._base_reading(spec, stamp, f"Neon reading unknown: {api._safe_error(error)}")
-        reading["estimated"], reading["notes"] = account == "host", list(NOTES) if account == "host" else []
+        reading["estimated"], reading["notes"] = False, []
         reading["provider_data"].update(measurement="unknown", observation_state="missing")
         return reading
 
@@ -1593,118 +1188,9 @@ def neon_usage(**kwargs):
     return api.read_provider("neon", **kwargs)
 
 
-def wake_due(reading, now):
-    """Explicit-only wake: passive 5-minute sampler and ordinary usage calls stay strictly hourly."""
-    return None
-
-
-def _persist_wake_reading(label: str, identity: str, *, now=None, cache_dir=api._CACHE_DEFAULT,
-                          login_account=None, db=None) -> int:
-    """Best-effort persist a freshly woken Neon reading into usage.sqlite (CLI path only, never inside host)."""
-    if (db is None and not os.environ.get("OC_USAGE_DB")
-            and (cache_dir is not api._CACHE_DEFAULT or NATIVE_STATE != api.STATE_DIR / "neon-native-quota.json")):
-        return 0
-    try:
-        import oc_subscriptions as subs
-        import usage_db_quota as quota
-        target_db = quota.default_db() if db is None else db
-        reading = _read_neon(account=label, identity=identity, now=now,
-                             cache_dir=cache_dir, login_account=login_account)
-        if not reading.get("ok"):
-            return 0
-        acct = subs.Account("neon", label, f"neon:{label}", True, None,
-                            ({"kind": "local", "id": identity},), {}, "discovered")
-        normalized = subs.conform(reading, acct)
-        sampled_at = time.time() if now is None else now
-        return quota.import_reading(target_db, normalized, source="oc.sh usage --wake neon",
-                                    sampled_at=sampled_at)
-    except Exception:  # noqa: BLE001 — SQLite busy or unavailable must never fail a wake
-        return 0
-
-
-# @beacon[
-#   id=oc-usage-neon@wake_run,
-#   slice_labels=opc-neon-usage,opc-session-lifecycle,
-#   kind=ast,
-#   comment=Explicit-only governed Neon wake behind oc.sh usage --wake neon[:label]: validate target against active antigravity.login_account() (refusing signed-out accounts, host, unattributed or unknown login without spawning agy), invoke refresh_native_quota(force=True) through host quota_read under the 4-minute anti-storm floor, map every outcome honestly, and best-effort persist fresh ok observations immediately into usage.sqlite.,
-# ]
-def wake_run(target, *, now=None, cache_dir=api._CACHE_DEFAULT, host=None,
-             login_account=None, run=None, min_wake_interval: float = MIN_WAKE_INTERVAL,
-             persist_db: bool = True, db=None) -> dict:
-    """Run one explicit governed quota_read for the active signed-in Neon login."""
-    read_login = login_account or _login_account
-    active_id, active_label, active_ref = _login_account_parts(read_login())
-    raw_label = target.get("label") if isinstance(target, dict) else None
-    requested = raw_label.strip().removeprefix("neon:") if isinstance(raw_label, str) else ""
-    if requested not in ("", "main", "active"):
-        if requested == "host":
-            hint = f"wake {active_ref} or omit the label" if active_id else "wake the active signed-in Neon account"
-            return {"ok": False, "detail": f"neon:host is a pooled token estimate, not a native login; {hint}"}
-        if requested == "unattributed":
-            hint = f"wake {active_ref} or omit the label" if active_id else "wake the active signed-in Neon account"
-            return {"ok": False, "detail": f"neon:unattributed is a legacy unattributed entry; {hint}"}
-        if active_id is None:
-            return {"ok": False, "detail": f"cannot wake neon:{requested}; active signed-in Neon login is unknown"}
-        if requested != active_label:
-            return {"ok": False, "detail": f"neon:{requested} is signed out; only the active signed-in account ({active_ref}) can be read"}
-    elif active_id is None:
-        return {"ok": False, "detail": "active signed-in Neon login is unknown; sign in before waking the meter"}
-
-    state = refresh_native_quota(
-        now=now, cache_dir=cache_dir, run=run, login_account=read_login, host=host,
-        force=True, min_wake_interval=min_wake_interval,
-    )
-    if state.get("wake_throttled"):
-        mins = max(1, int(round(min_wake_interval / 60)))
-        acct_entry = (state.get("accounts") or {}).get(active_id)
-        has_fresh_ok = (
-            state.get("last_read_status") == "ok"
-            and isinstance(acct_entry, dict)
-            and bool(acct_entry.get("windows"))
-            and not isinstance(acct_entry.get("validation_required"), dict)
-        )
-        if has_fresh_ok:
-            return {"ok": True, "detail": f"reading is already fresh (<{mins}m old)"}
-        clock = time.time() if now is None else now
-        retry_at = state.get("wake_retry_at")
-        wait_s = max(1, int(math.ceil(retry_at - clock))) if isinstance(retry_at, (int, float)) else int(min_wake_interval)
-        reason = state.get("error") or state.get("last_read_status") or "recent attempt"
-        return {"ok": False, "detail": f"wake throttled (<{mins}m anti-storm floor; retry in {wait_s}s): {reason}"}
-
-    if state.get("error") == "The saved native quota state is unreadable":
-        return {"ok": False, "detail": state["error"]}
-
-    status = state.get("last_read_status")
-    if status == "ok":
-        acct_id = state.get("last_observed_account") or active_id
-        acct_entry = (state.get("accounts") or {}).get(acct_id) or {}
-        acct_label = acct_entry.get("label") or active_label
-        if persist_db and acct_id and acct_label:
-            _persist_wake_reading(acct_label, acct_id, now=now, cache_dir=cache_dir,
-                                  login_account=read_login, db=db)
-        return {"ok": True, "detail": f"fresh native quota reading recorded for neon:{acct_label}"}
-    if status == "skipped":
-        reason = state.get("last_skip_reason") or "skipped"
-        if reason == "neon_gate_closed":
-            return {"ok": False, "detail": "Neon start gate is closed; open the gate before waking the meter"}
-        return {"ok": False, "detail": f"native quota read skipped ({reason})"}
-    if status == "validation_required":
-        return {"ok": False,
-                "detail": f"Google requires account verification for {active_ref} (VALIDATION_REQUIRED); see oc.sh usage --provider neon"}
-    return {"ok": False, "detail": state.get("error") or f"native quota read {status or 'failed'}"}
-
-
 api.register_provider({
     "id": "neon",
     "read": _read_neon, "render": render_neon, "source": SOURCE,
-    "wake": {
-        "what": "one governed host quota_read for the active Neon login",
-        "due": wake_due,
-        "run": wake_run,
-        "ttl": 60,
-        "cooldown": 60,
-        "scope": "provider",
-    },
     "capabilities": {
         "quota_kind": "windows", "read_usage": True, "renew": "none", "switch_modes": [],
         "running_account_semantics": "unknown", "switch_spends_quota": None, "at_limit": "unknown",

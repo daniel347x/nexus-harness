@@ -2,10 +2,10 @@
 
 Use ``oc.sh allocator_statements read | settings | pin | never | hold | set | publish``.
 ``publish --file PATH`` publishes a cockpit note (``-`` reads stdin), so a $ or backtick in it stays literal.
-``engine.sqlite3`` is the one authority: ``read`` composes ``allocator-statements/1`` from the typed queue, its
-holds, the global ladders and the loop state, and every correction commits SQLite behind ``engine.alloc.Allocator``
-first and publishes the one-way ladder or queue mirror strictly after that commit. A program's own notes are still
-read here, because its cast, demand and registry history live on its root.
+``engine.sqlite3`` is the one authority: ``read`` composes ``allocator-statements/1`` strictly from Room
+(the typed queue, active holds, global ladders, and per-program Room program/seat/session facts), and every
+correction commits SQLite behind ``engine.alloc.Allocator`` first and publishes the one-way ladder or queue
+mirror strictly after that commit.
 """
 from __future__ import annotations
 
@@ -18,15 +18,9 @@ import sys
 import tempfile
 import time
 
-import yaml
-from yaml.nodes import MappingNode, SequenceNode
-from yaml.tokens import FlowEntryToken
-from yaml.events import AliasEvent, MappingStartEvent, MappingEndEvent, SequenceStartEvent, SequenceEndEvent, ScalarEvent
-import oc_registry
-
-from oc_common import Workflowy, extract_yaml_block, read_text_source
+from oc_common import Workflowy, read_text_source
 from oc_allocator_compile import LANGUAGE, SeatCatalog, care_value, _jsonable
-from oc_allocator import AGENTS_DIR, READ_TIMEOUT, _launch
+from oc_allocator import AGENTS_DIR
 
 
 def _atomic_json(path, value):
@@ -85,112 +79,98 @@ def settings(ladders, queue, cockpit_node=None):
     return result
 
 
-def _required(note, key, where):
-    block = extract_yaml_block(note, key)
-    if block is None:
-        raise ValueError(f"{where}: no readable {key} block")
-    return block
-
-
-def _tenure_row(item: dict) -> dict:
-    """One tenure in the shape the registry-shaped readers consume: Room's projection plus report, execution and
-    the legacy opencode_session_id an older reader matches an OpenCode base session by."""
-    row = dict(item)
-    row["report"] = item.get("report_ap")
-    session = item.get("session")
-    row["execution"] = {"backend": item.get("backend"), "id": session,
-                        "model": item.get("model"), "variant": item.get("variant")}
-    row["opencode_session_id"] = session if str(session or "").lower().startswith("ses_") else None
-    return row
-
-
-def _room_tenures(program: str) -> list[dict]:
-    """Every tenure of one program, newest first, drained fail-closed through oc_common.all_tenures."""
-    from engine.room import Room
-    from oc_common import all_tenures
-    room = Room.open()
-    try:
-        return [_tenure_row(item) for item in all_tenures(room, program, index_only=True)]
-    finally:
-        room.store.close()
+def _error_code(answer) -> str | None:
+    if not isinstance(answer, dict):
+        return None
+    error = answer.get("error")
+    if isinstance(error, dict) and error.get("code"):
+        return str(error["code"])
+    code = answer.get("code")
+    return str(code) if code else None
 
 
 # @beacon[
 #   id=oc-allocator-statements@program,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Reads each program root's live Workflowy note via wf.read_note(root) (extracting title plus an unused program_interface YAML block), Room.tenures (index_only=True, newest first) and Room.policy(root) (kind, cast/worker, demand, conductor_model); if no tenure recorded a Conductor model, falls back to the last Conductor row in the awaited running observation (from oc.sh view --running --json, whose errors _run swallows into {}).,
+#   comment=Reads one program strictly from Room (Room.program, Room.seat('program:<root>'), and Room.session(holder, live=False)) with zero Workflowy or running-session reads; projects conductor_model from Room.session.model (or 'not known') alongside conductor_request (requested_model, requested_ladder, requested_rung) labelled as our act's request, refusing loudly on unexpected Room errors.,
 # ]
-async def _program(wf, root, running=None):
-    """Read cast, demand and the program's tenures; keep model precedence.
-
-    Demand is carried verbatim, including unreadable values, for the compiler.
-    No section adds no key. The living program_interface supplies only its
-    existing seed pointer and sessions, never a demand home. History is
-    Room.tenures, and the observed running row is the only other source of the
-    Conductor model. An awaitable running observation is joined only after the
-    note and tenure reads finish.
-    """
-    title, note = await wf.read_note(root)
-    interface = (extract_yaml_block(note, "program_interface") or {}).get("program_interface") or {}
-    sessions = _room_tenures(root)
-    from engine.room import Room
-
-    def read_policy():
+def _program(root: str, *, room=None) -> dict:
+    """Read one program's Room row, held program seat, and Conductor session facts."""
+    owned = room is None
+    if owned:
+        from engine.room import Room
         room = Room.open()
-        try:
-            return room.policy(root)
-        finally:
+    try:
+        prog_ans = room.program(root, live=False)
+        if not isinstance(prog_ans, dict):
+            raise RuntimeError(f"allocator Room read failed: {_answer_error(prog_ans)}")
+        program_found = True
+        prog_data: dict = {}
+        if prog_ans.get("error") or prog_ans.get("ok") is False:
+            if _error_code(prog_ans) == "not_found":
+                program_found = False
+            else:
+                raise RuntimeError(f"allocator Room read failed: {_answer_error(prog_ans)}")
+        elif isinstance(prog_ans.get("data"), dict):
+            prog_data = prog_ans["data"]
+
+        seat_ans = room.seat(f"program:{root}")
+        if not isinstance(seat_ans, dict) or seat_ans.get("error") or seat_ans.get("ok") is False:
+            raise RuntimeError(f"allocator Room read failed: {_answer_error(seat_ans)}")
+        seat_data = seat_ans.get("data") if isinstance(seat_ans.get("data"), dict) else {}
+        seat_status = seat_data.get("status")
+        if seat_status not in ("held", "no_holder"):
+            raise RuntimeError(f"allocator Room read failed: unexpected seat status {seat_status!r} for program:{root}")
+
+        holder = seat_data.get("holder") if seat_status == "held" else None
+        conductor_session = None
+        conductor_model = "not known"
+        conductor_request = None
+        conductor_request_basis = None
+        if seat_status == "held" and isinstance(holder, str) and holder.strip():
+            conductor_session = holder
+            sess_ans = room.session(holder, live=False)
+            if not isinstance(sess_ans, dict):
+                raise RuntimeError(f"allocator Room read failed: {_answer_error(sess_ans)}")
+            if sess_ans.get("error") or sess_ans.get("ok") is False:
+                if _error_code(sess_ans) != "not_found":
+                    raise RuntimeError(f"allocator Room read failed: {_answer_error(sess_ans)}")
+            else:
+                sdata = sess_ans.get("data") if isinstance(sess_ans.get("data"), dict) else {}
+                raw_model = sdata.get("model")
+                conductor_model = raw_model.strip() if isinstance(raw_model, str) and raw_model.strip() else "not known"
+                conductor_request = {
+                    "requested_model": sdata.get("requested_model"),
+                    "requested_ladder": sdata.get("requested_ladder"),
+                    "requested_rung": sdata.get("requested_rung"),
+                }
+                conductor_request_basis = "our act's request"
+
+        return {
+            "program": root,
+            "program_found": program_found,
+            "title": prog_data.get("title") if program_found else "not known",
+            "kind": prog_data.get("kind") if program_found else "not known",
+            "lifecycle": prog_data.get("lifecycle") if program_found else "not known",
+            "paused_until": prog_data.get("paused_until") if program_found else None,
+            "shows": prog_data.get("shows") if program_found else "not known",
+            "excluded_families": prog_data.get("excluded_families") if program_found else None,
+            "seat_status": seat_status,
+            "conductor_session": conductor_session,
+            "conductor_model": conductor_model,
+            "conductor_request": conductor_request,
+            "conductor_request_basis": conductor_request_basis,
+        }
+    finally:
+        if owned:
             room.store.close()
-    pol_ans = await asyncio.to_thread(read_policy)
-    pdata = (pol_ans.get("data") or {}) if isinstance(pol_ans, dict) else {}
-    policy = pdata.get("policy") if isinstance(pdata.get("policy"), dict) else {}
-    is_quick = pdata.get("kind") == "quick"
-    result = {"title": title, "policy": policy, "policy_present": bool(policy), "cast": [],
-              "conductor_model": policy.get("conductor_model")}
-    if is_quick:
-        worker = policy.get("worker")
-        if worker:
-            result["cast"].append({"role": "quick worker", **(worker if isinstance(worker, dict) else {"agent": worker})})
-    else:
-        result["cast"] = policy.get("cast") or []
-    for session in sessions:
-        model = session.get("model") or (session.get("execution") or {}).get("model")
-        variant = session.get("variant") or (session.get("execution") or {}).get("variant")
-        if model:
-            result["conductor_model"] = model
-            if variant:
-                result["conductor_model"] += f"#{variant}"
-            break
-    if asyncio.isfuture(running) or asyncio.iscoroutine(running):
-        running = await running
-    current = [row for row in (running or {}).get("sessions", [])
-               if row.get("program") == root and str(row.get("role", "")).casefold() == "conductor"]
-    if current and not result["conductor_model"]:
-        model = current[-1].get("model")
-        if isinstance(model, dict):
-            provider = model.get("providerID")
-            identifier = model.get("id") or model.get("modelID")
-            variant = model.get("variant")
-            readable = all(isinstance(value, str) and value.strip() and value not in ("?", "None", "unknown")
-                           for value in (provider, identifier))
-            model = f"{provider}/{identifier}" if readable else None
-            if model and variant:
-                model += f"#{variant}"
-        result["conductor_model"] = model
-    result["running_sessions"] = [row for row in (running or {}).get("sessions", []) if row.get("program") == root]
-    if result["conductor_model"] or current:
-        # Preserve the observed role even when its identity cannot be compared.
-        result["cast"].append({"role": "Conductor", "model": result["conductor_model"]})
-    return result
 
 
-def _ladder_block(raw: dict, resolved: dict, loop: dict) -> dict:
-    """One seat-ladders/1 block from the typed rows: every enabled global ladder with its ordered tiers, the
-    caller-scoped roles map (None when unrecorded), the open cash routes and the standing OpenRouter budget."""
-    for ans in (resolved, loop):
-        if not isinstance(ans, dict) or ans.get("error") or ans.get("ok") is False:
-            raise RuntimeError(f"allocator Room read failed: {_answer_error(ans)}")
+def _ladder_block(raw: dict, resolved: dict) -> dict:
+    """One seat-ladders/1 block from the typed Room rows: enabled global ladders and caller-scoped roles."""
+    if not isinstance(resolved, dict) or resolved.get("error") or resolved.get("ok") is False:
+        raise RuntimeError(f"allocator Room read failed: {_answer_error(resolved)}")
     seat_ladders: dict[str, dict] = {}
     for row in _items(raw):
         if row.get("scope_kind") != "global" or not row.get("enabled"):
@@ -209,12 +189,7 @@ def _ladder_block(raw: dict, resolved: dict, loop: dict) -> dict:
         raise ValueError("roles must be a mapping")
     else:
         roles = dict(data["roles"])
-    block = {"seat_ladders": seat_ladders, "roles": roles,
-             "rules": {"cash_routes": list(data.get("cash_routes") or ())}}
-    look = loop.get("data", {}).get("look") if isinstance(loop.get("data"), dict) else None
-    if isinstance(look, dict) and look.get("openrouter_dollars_a_day") is not None:
-        block["pools"] = {"openrouter_dollars_a_day": look["openrouter_dollars_a_day"]}
-    return block
+    return {"seat_ladders": seat_ladders, "roles": roles}
 
 
 def _queue_entries(queue_answer: dict, holds_answer: dict) -> list[dict]:
@@ -247,39 +222,36 @@ def require_cap_unit(cap) -> str:
 #   id=oc-allocator-statements@read,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Composes allocator-statements/1 from five Room reads of engine.sqlite3 (queue, active holds, raw/resolved global ladders, loop state) plus per-root _program (which calls live Workflowy wf.read_note(root), Room.tenures, Room.policy and falls back to oc.sh view --running --json for conductor_model); raises on a failed Room read and writes disk only when --out is given.,
+#   comment=Composes allocator-statements/1 strictly from Room (queue, active holds, raw/resolved global ladders, and per-root _program via Room.program/seat/session) with zero Workflowy reads and zero running-session fallback; raises loudly on any Room error and writes disk only when --out is given.,
 # ]
-async def read(wf, configured=None, *, now=None, out=None, running=None):
-    """§6.5.1 from the typed engine, with no last-good side file and no page grammar.
-
-    ``wf`` is injected for tests; the command alone opens the shared client, and only a program root's own
-    cast, demand and registry history are read from it. A declared StageConfiguration handle is read directly,
-    never found by title. Extra YAML scalar types are recorded as JSON data rather than rejected. Unreadable
-    demand never fails a read.
-    """
+async def read(wf=None, configured=None, *, now=None, out=None, room=None):
+    """Compose allocator-statements/1 strictly from Room (`engine.sqlite3`), writing disk only when `out` is given."""
+    del wf
     configured = _settings(configured)
-    from engine.room import Room
-    room = Room.open()
+    owned = room is None
+    if owned:
+        from engine.room import Room
+        room = Room.open()
     try:
         queue_answer = room.allocator_queue()
         holds_answer = room.allocator_holds(active_only=True)
         raw_ladders = room.allocator_ladders(overlay_scope=None, resolved=False)
         resolved = room.allocator_ladders(overlay_scope=None, resolved=True)
-        loop = room.allocator_loop_state()
+        for answer in (queue_answer, holds_answer, raw_ladders, resolved):
+            if not isinstance(answer, dict) or answer.get("error") or answer.get("ok") is False:
+                raise RuntimeError(f"the typed allocator is unreadable: {_answer_error(answer)}")
+        entries = _queue_entries(queue_answer, holds_answer)
+        programs = {}
+        for entry in entries:
+            root = entry.get("program")
+            if root and root not in programs:
+                programs[root] = _program(root, room=room)
     finally:
-        room.store.close()
-    for answer in (queue_answer, holds_answer, raw_ladders, resolved, loop):
-        if not isinstance(answer, dict) or answer.get("error") or answer.get("ok") is False:
-            raise RuntimeError(f"the typed allocator is unreadable: {_answer_error(answer)}")
-    entries = _queue_entries(queue_answer, holds_answer)
-    programs = {}
-    for entry in entries:
-        root = entry.get("program")
-        if root and root not in programs:
-            programs[root] = await _program(wf, root, running)
+        if owned:
+            room.store.close()
     result = _jsonable({
         "schema": "allocator-statements/1", "read_at": time.time() if now is None else now,
-        "ladders": {"handle": "engine.sqlite3", "block": _ladder_block(raw_ladders, resolved, loop)},
+        "ladders": {"handle": "engine.sqlite3", "block": _ladder_block(raw_ladders, resolved)},
         "queue": {"handle": configured.get("queue") or "engine.sqlite3", "entries": entries},
         "programs": programs, "errors": [],
     })
@@ -503,9 +475,13 @@ async def publish(wf, file, configured=None):
 
 
 async def _run(args):
-    """Run one command; overlap the fresh running read with the note I/O the program roots still need."""
+    """Run one command; `read` and `settings` never open a Workflowy client."""
     if args.verb == "settings":
         settings(args.ladders, args.queue, args.cockpit_node)
+        return 0
+    if args.verb == "read":
+        result = await read(out=args.out)
+        print(json.dumps(result, ensure_ascii=False, sort_keys=True))
         return 0
     if args.verb == "publish":
         configured = _settings()
@@ -518,17 +494,6 @@ async def _run(args):
         if args.verb == "publish":
             handle = await publish(wf, args.file, configured if args.cockpit_node else None)
             print(f"Cockpit published to {handle}.")
-            return 0
-        if args.verb == "read":
-            async def observe_running():
-                try:
-                    return await asyncio.to_thread(_launch, ["view", "--running", "--json"], READ_TIMEOUT)
-                except (ValueError, RuntimeError):
-                    return {}
-            running = asyncio.create_task(observe_running())
-            result = await read(wf, out=args.out, running=running)
-            await running
-            print(json.dumps(result, ensure_ascii=False, sort_keys=True))
             return 0
         if args.verb == "pin":
             changed = await pin(wf, args.program, args.ladder, off=args.off == "off")
@@ -548,7 +513,7 @@ async def _run(args):
 #   id=oc-allocator-statements@main,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=The slow-path statements command dispatches the typed read of engine.sqlite3, the four exact-key corrections (each a version-CAS write plus its one-way mirror) and cockpit publication through the existing Workflowy client. Publication's file or stdin uses the shared literal reader and its cockpit node comes from --cockpit-node or OC_ALLOCATOR_COCKPIT_NODE; all verbs answer help without opening a client.,
+#   comment=The slow-path statements command dispatches the Room-only read of engine.sqlite3 (no Workflowy client), the four exact-key corrections (each a version-CAS write plus its one-way mirror) and cockpit publication through the existing Workflowy client. Publication's file or stdin uses the shared literal reader and its cockpit node comes from --cockpit-node or OC_ALLOCATOR_COCKPIT_NODE; all verbs answer help without opening a client.,
 # ]
 def main(argv=None):
     """Dispatch the slow-path statement commands through the one shared client."""

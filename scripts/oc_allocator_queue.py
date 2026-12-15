@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Dan's allocator overlay: show, add, set, hold, lift, remove, move, spike and check.
+"""Dan's allocator overlay: show, add, set, hold, lift, remove, move and spike.
 
 `engine.sqlite3` is the one authority, behind `engine.alloc.Allocator` for every write and behind `Room` for
 every read. A mutation commits in SQLite first and a one-way post-commit mirror publishes the queue page
@@ -524,7 +524,7 @@ def queue_flags(parser, *, keep=False):
 #   id=oc-allocator-queue@require_holds,
 #   slice_labels=opc-allocator-agent,opc-addressing,
 #   kind=ast,
-#   comment=The program fence before one allocator-overlay edit: each program a mutating verb changes (add, set, hold, lift, remove, move, both spike forms) is checked through conductor_fence.require_conductor_hold before any store opens, so a retired Conductor edits nobody's overlay and commits nothing. Reads (show, check) never ask, and every non-Conductor caller passes.,
+#   comment=The program fence before one allocator-overlay edit: each program a mutating verb changes (add, set, hold, lift, remove, move, both spike forms) is checked through conductor_fence.require_conductor_hold before any store opens, so a retired Conductor edits nobody's overlay and commits nothing. Reads (show) never ask, and every non-Conductor caller passes.,
 # ]
 def require_holds(programs) -> None:
     """Refuse a retired Conductor before an overlay edit names any program it no longer holds."""
@@ -640,54 +640,6 @@ async def lifecycle(wf, program, args=None, *, words=None, ensure=False, resume=
         warn(f"{program}: {error}; lifecycle continues")
 
 
-def cited_session(text):
-    return max([int(n) for n in re.findall(r"(?:Manager-Session-|Dan,\s*)(\d+)", str(text or ""))] or [0])
-
-
-# @beacon[
-#   id=oc-allocator-queue@check,
-#   slice_labels=opc-allocator-agent,opc-allocator,
-#   kind=ast,
-#   comment=Read every recorded Dan rules steer in each listed program and prompt when its session is newer than the newest session the committed queue note cites: the note is read from engine.sqlite3 for every program the typed queue holds (a caller's stale copy is never trusted), all matches are paged through, and nothing is edited.,
-# ]
-async def check(wf, entries):
-    """A session-number heuristic, not an automatic rewrite of Dan's words."""
-    live: dict[str, str] = {}
-    try:
-        room = _open_room()
-        try:
-            for row in _items(room.allocator_queue()):
-                if row.get("program"):
-                    live[row["program"]] = str(row.get("note") or "")
-        finally:
-            room.store.close()
-    except Exception as error:  # noqa: BLE001 - an unreadable store keeps the caller's own note
-        warn(f"the committed queue is unreadable: {' '.join(str(error).split())[:160]}")
-    findings = []
-    for entry in entries or [{"program": program, "note": note} for program, note in live.items()]:
-        handle = entry.get("program")
-        if not handle:
-            continue
-        newest, offset = 0, 0
-        try:
-            while True:
-                text = await wf.call("node", "search", {"root_handle": handle, "name_filter": "*📨 Steer*",
-                                    "query": "Dan rules:", "context_lines": 0, "match_width": 0,
-                                    "include_completed": True, "max_matches": 200, "offset": offset})
-                newest = max(newest, cited_session(text))
-                more = re.search(r"next_offset[\"']?\s*[:=]\s*(\d+)", text)
-                if not more or int(more.group(1)) <= offset:
-                    break
-                offset = int(more.group(1))
-            cited = cited_session(live[handle] if handle in live else entry.get("note"))
-            if newest > cited:
-                findings.append(f"{handle}: note cites session {cited or 'none'}; "
-                                f"newest Dan rules steer cites session {newest}. Reread the note against that ruling.")
-        except Exception as error:
-            warn(f"{handle} note check unavailable: {error}")
-    return findings
-
-
 # ----------------------------------------------------------------------------- output
 
 
@@ -767,7 +719,11 @@ def _render_mirror(queue: dict) -> str:
 def _show(args) -> int:
     """Read the committed queue and print it; a read never opens a mirror client."""
     from oc_posture import read_queue_from_room
-    queue, source, error = read_queue_from_room()
+    try:
+        queue, source, error = read_queue_from_room()
+    except Exception as exc:  # noqa: BLE001 - surface Room failure loudly with exit 2
+        print(f"allocator_queue: {exc}", file=sys.stderr)
+        return 2
     if queue is None:
         print(f"allocator_queue: {error or 'the allocator queue is unreadable'}", file=sys.stderr)
         return 2
@@ -801,7 +757,6 @@ def parser():
     show.add_argument("--json", action="store_true")
     show.add_argument("-v", "--verbose", action="store_true",
                       help="print the whole queue page YAML including complete notes and holds")
-    sub.add_parser("check")
     sub.add_parser("normalize", help="a no-op: holds already carry their typed reason in engine.sqlite3")
     for name in ("add", "set", "hold", "lift", "remove", "move"):
         child = sub.add_parser(name)
@@ -834,7 +789,7 @@ def parser():
 
 def _verb_programs(args) -> list:
     """The programs one mutating verb names, for the Conductor fence before anything opens."""
-    if args.command in ("show", "check", "normalize"):
+    if args.command in ("show", "normalize"):
         return []
     if args.command == "spike":
         if args.action == "add":
@@ -863,14 +818,7 @@ async def run(args):
     except Exception as error:  # noqa: BLE001 - the typed write commits whether or not the mirror can
         warn(f"the page mirror is unavailable ({error}); the typed write still commits")
     try:
-        if args.command == "check":
-            from oc_posture import read_queue_from_room
-            queue, _, error = read_queue_from_room()
-            if error:
-                warn(error)
-            print("\n".join(await check(wf, (queue or {}).get("entries") or []))
-                  or "No notes lag a recorded Dan rules session.")
-        elif args.command == "spike":
+        if args.command == "spike":
             values = {k: v for k, v in vars(args).items()
                       if k in ("from", "pace", "release_by", "why", "on") and v is not None}
             if args.action == "add":
@@ -903,7 +851,7 @@ async def run(args):
 #   id=oc-allocator-queue@main,
 #   slice_labels=opc-allocator-agent,
 #   kind=ast,
-#   comment=Run the allocator overlay verbs through oc.sh: read-only show (exiting 2 on unreadable queue) and check never open a writer, and every mutation commits engine.sqlite3 first and then publishes the one-way queue mirror. A Conductor that no longer holds a program is refused with exit 5 before any write or inside the transaction. Invalid flags, missing required inputs, Room errors, and all other failures print to stderr and exit non-zero (2).,
+#   comment=Run the allocator overlay verbs through oc.sh: read-only show (exiting 2 on unreadable queue) never opens a writer, and every mutation commits engine.sqlite3 first and then publishes the one-way queue mirror. A Conductor that no longer holds a program is refused with exit 5 before any write or inside the transaction. Invalid flags, missing required inputs, Room errors, and all other failures print to stderr and exit non-zero (2).,
 # ]
 def main(argv=None):
     try:

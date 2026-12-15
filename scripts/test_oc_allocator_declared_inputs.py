@@ -277,18 +277,16 @@ def test_unrecorded_input_refuses_the_act(capsys, monkeypatch):
     # --- U6-P1: _ladder_block roles=None, non-dict ValueError, error envelopes ---
     raw_ok = {"ok": True, "data": {"items": []}}
     err_env = {"ok": False, "error": {"code": "unknown_coverage", "message": "boom"}}
-    blk_absent = oc_allocator_statements._ladder_block(raw_ok, {"ok": True, "data": {}}, {})
+    blk_absent = oc_allocator_statements._ladder_block(raw_ok, {"ok": True, "data": {}})
     assert blk_absent["roles"] is None
-    blk_none = oc_allocator_statements._ladder_block(raw_ok, {"ok": True, "data": {"roles": None}}, {})
+    blk_none = oc_allocator_statements._ladder_block(raw_ok, {"ok": True, "data": {"roles": None}})
     assert blk_none["roles"] is None
     with pytest.raises(ValueError, match="roles must be a mapping"):
-        oc_allocator_statements._ladder_block(raw_ok, {"ok": True, "data": {"roles": ["bad"]}}, {})
+        oc_allocator_statements._ladder_block(raw_ok, {"ok": True, "data": {"roles": ["bad"]}})
     with pytest.raises(RuntimeError, match="boom"):
-        oc_allocator_statements._ladder_block(err_env, {"ok": True, "data": {}}, {})
+        oc_allocator_statements._ladder_block(err_env, {"ok": True, "data": {}})
     with pytest.raises(RuntimeError, match="boom"):
-        oc_allocator_statements._ladder_block(raw_ok, err_env, {})
-    with pytest.raises(RuntimeError, match="boom"):
-        oc_allocator_statements._ladder_block(raw_ok, {"ok": True, "data": {}}, err_env)
+        oc_allocator_statements._ladder_block(raw_ok, err_env)
 
     # --- U6-P1: ladder_policy absent budget -> empty cash_routes, roles=None / ValueError ---
     pol_absent = oc_allocator_compile.ladder_policy(
