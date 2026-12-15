@@ -390,7 +390,12 @@ def _capture_workflowy_log(
     *,
     config_path: Path | str | None = None,
 ) -> str:
+    import workflowy_endpoint
     from oc_view import WorkflowyHTTP
+
+    # Fail closed immediately on undeclared/unreadable endpoint or token before entering
+    # WorkflowyHTTP.__aenter__ (whose connect_with_retry treats chained FileNotFoundError as transport loss).
+    workflowy_endpoint.endpoint(config_path)
 
     async def _do() -> str:
         async with WorkflowyHTTP(config_path=config_path) as wf:

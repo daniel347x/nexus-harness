@@ -37,7 +37,7 @@ def _env_oc(sid: str) -> dict[str, str]:
 
 def _env_claude(sid: str, *, generation: int = 1, binding: str = "bind-secret") -> dict[str, str]:
     return {
-        "CLAUDE_SESSION_ID": sid,
+        "CC_CONTEXT_EXECUTION_ID": sid,
         "CC_CONTEXT_GENERATION": str(generation),
         "CC_CONTEXT_BINDING": binding,
     }
