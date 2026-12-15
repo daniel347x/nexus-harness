@@ -58,15 +58,16 @@ class Busy(RuntimeError):
 def proc_start_time(pid: int) -> str | None:
     """The shared process witness's start tick as a string (the form stored in wait marks and claims), or None for
     an absent, exited or zombie process. ``oc_export_relocate`` keeps reading a synthetic /proc with its own read."""
-    from proc_witness import proc_witness
-    seen = proc_witness(int(pid)) if isinstance(pid, int) else None
-    return str(seen["start_ticks"]) if seen else None
+    from engine.state.process import capture_witness
+    seen = capture_witness(pid)
+    return str(seen["pid_start"]) if seen else None
 
 
 def proc_boot_id() -> str | None:
     """This boot's id, recorded beside a new start tick so a start tick reused after a reboot cannot match."""
-    from proc_witness import boot_id
-    return boot_id()
+    from engine.state.process import capture_witness
+    seen = capture_witness(os.getpid())
+    return seen["boot_id"] if seen else None
 
 
 def proc_alive(pid: int, start_time: str, boot_id: str | None = None) -> bool:
