@@ -10,7 +10,13 @@ Environment=HOME=@HOME@
 Environment=PYTHONDONTWRITEBYTECODE=1
 # Three minutes after History's capture (:10 :25 :40 :55). Skips itself (exit 0) while another ingest runs.
 ExecStart=/bin/bash "@OC_SH@" mem ingest
-TimeoutStartSec=840
+ExecStopPost=/bin/bash "@OC_SH@" engine stopped
+# Hung-run limit: measured 2026-12-15 from systemd system journal 2026-12-11T00:58:17Z..2026-12-15T11:09:42Z
+# (353 healthy runs 2026-12-11T01:13:00Z..2026-12-15T11:00:20Z, longest 275.065 s at 2026-12-13T23:13:02Z
+# inv c2a973673af3; max(3600, ceil(2 * 275.065)) = 3600 s).
+# Approval: Dan [ap:ERSQ0A]; Manager-Session-417 M-6065/M-6069; Desk D-460/D-481/D-504.
+TimeoutStartSec=3600
+TimeoutStopSec=3600
 Nice=10
 IOSchedulingClass=idle
 ProtectSystem=full

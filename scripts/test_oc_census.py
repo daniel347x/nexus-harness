@@ -144,8 +144,6 @@ def test_daily_records_use_the_locked_paths_and_fields(census, tmp_path):
         "history/trim-status.json": {"at": census.stamp(NOW - 37 * 3600), "ok": True,
                                    "last_trim_at": census.stamp(NOW - 40 * DAY), "last_sweep_at": census.stamp(NOW)},
         "usage-horizon/status.json": {"at": census.stamp(NOW), "ok": False, "error": "fixture fold failed"},
-        "conductor-bookkeeping/pack-status.json": {"at": census.stamp(NOW), "ok": True,
-                                                 "held_unreadable_seal": 3, "skipped_locked": 2},
     }
     for name, data in records.items():
         path = state / name
@@ -153,14 +151,11 @@ def test_daily_records_use_the_locked_paths_and_fields(census, tmp_path):
         path.write_text(json.dumps(data))
     config = census.load_table()
     selected = {**config, "roots": [], "lines": [r for r in config["lines"]
-                if r["id"] in {"history:trim", "usage:horizon", "bookkeeping:cut"}]}
+                if r["id"] in {"history:trim", "usage:horizon"}]}
     result = census.measure(selected, home=tmp_path, now=NOW, sources={})
     report = census.judge(selected, result, now=NOW)
-    by_id = {r["id"]: r for r in report["lines"]}
     assert {i["key"][0]: i["reason"] for i in report["items"]} == {
         "history:trim": "rule_stale", "usage:horizon": "rule_failed"}
-    assert by_id["bookkeeping:cut"]["record"]["held_unreadable_seal"] == 3
-    assert by_id["bookkeeping:cut"]["record"]["skipped_locked"] == 2
 
 
 def test_absent_activation_sources_are_reported_without_a_fabricated_clock(census, tmp_path):
@@ -340,13 +335,17 @@ def test_backup_unaccounted_reads_health_json_and_crosses_only_above_the_line(ce
     detail = census.judge(config, data, now=NOW)["items"][0]["detail"]
     assert detail["unaccounted_paths"] == [f"/p{i}" for i in range(12)]
 
-    # Missing or unreadable is unknown, never a false clear.
+    # Missing is absent/unknown; corrupt JSON records named source_error, never a false clear.
     health.unlink()
     missing = census.judge(config, census.measure(config, home=tmp_path, now=NOW), now=NOW)
     assert missing["lines"][0]["judgment"] == "unknown" and missing["items"] == []
+    assert "source_error" not in missing["lines"][0]
     health.write_text("{not json")
-    unreadable = census.judge(config, census.measure(config, home=tmp_path, now=NOW), now=NOW)
+    unreadable_measured = census.measure(config, home=tmp_path, now=NOW)
+    assert "backup_health" in unreadable_measured["source_errors"]
+    unreadable = census.judge(config, unreadable_measured, now=NOW)
     assert unreadable["lines"][0]["judgment"] == "unknown" and unreadable["items"] == []
+    assert "json_unreadable" in unreadable["lines"][0]["source_error"]
 
 
 def test_scan_unaccounted_entries_flow_into_census_detail_without_key_drift(census, tmp_path):
@@ -472,35 +471,35 @@ def test_backup_library_unit_is_discovered_and_judged_without_a_duration_line(ce
     assert reasons(census.judge(table(line), data, now=NOW)) == {"unit_failed"}
     line = row()
     report = census.judge(table(line), readings(census, line, 101), now=NOW)
-    calls = []
+    sent = []
 
-    def run(argv, **kwargs):
-        calls.append((argv, kwargs))
-        return subprocess.CompletedProcess(argv, 0, "[]", "")
+    def fake_send(**kwargs):
+        sent.append(kwargs)
+        return ({"id": len(sent), "key": kwargs["key"]}, True)
 
-    monkeypatch.setattr(census.subprocess, "run", run)
-    census.publish_items(report, available=False)
-    assert calls == [] and report["intake"]["mode"] == "report only"
-    following = census.judge(table(line), readings(census, line, 101), previous=report, now=NOW + 60)
-    census.publish_items(following, available=True, previous=report)
-    assert len(calls) == 1 and calls[0][0][-5:] == ["standing", "item", "raise", "--json", "-"]
-    assert json.loads(calls[0][1]["input"])[0]["key"] == [line["id"], 1, "over_line"]
-    again = census.judge(table(line), readings(census, line, 101), previous=following, now=NOW + 120)
-    census.publish_items(again, available=True, previous=following)
-    assert len(calls) == 1
-    clear = census.judge(table(line), readings(census, line, 0), previous=again, now=NOW + 180)
-    census.publish_items(clear, available=True, previous=again)
-    assert calls[-1][0][-5:] == ["standing", "item", "clear", "--json", "-"]
-    assert json.loads(calls[-1][1]["input"]) == [[line["id"], 1, "over_line"]]
+    census.publish_items(report, send_notice=fake_send)
+    assert len(sent) == 1 and sent[0]["to"] == "role:inbox" and sent[0]["kind"] == "notice"
+    assert sent[0]["attested_actor"] is True and sent[0]["act"] == "notice"
+    assert json.loads(sent[0]["body"])["item"]["key"] == [line["id"], 1, "over_line"]
+    again = census.judge(table(line), readings(census, line, 101), previous=report, now=NOW + 60)
+    census.publish_items(again, previous=report, send_notice=fake_send)
+    assert len(sent) == 1
+    clear = census.judge(table(line), readings(census, line, 0), previous=again, now=NOW + 120)
+    census.publish_items(clear, previous=again, send_notice=fake_send)
+    assert len(sent) == 2 and json.loads(sent[-1]["body"])["action"] == "clear"
+    assert json.loads(sent[-1]["body"])["key"] == [line["id"], 1, "over_line"]
 
 
-def test_failed_intake_remains_retryable_in_the_same_report_not_a_second_queue(census, monkeypatch):
+def test_failed_intake_raises_loudly_and_keeps_unpublished_keys_retryable(census):
     line = row()
     report = census.judge(table(line), readings(census, line, 101), now=NOW)
-    monkeypatch.setattr(census.subprocess, "run", lambda argv, **kwargs:
-                        subprocess.CompletedProcess(argv, 1, "", "fixture store unavailable"))
-    census.publish_items(report, available=True)
-    assert report["intake"]["published_keys"] == [] and report["intake"]["error"]
+
+    def broken_send(**_kwargs):
+        raise RuntimeError("fixture store unavailable")
+
+    with pytest.raises(RuntimeError, match="fixture store unavailable"):
+        census.publish_items(report, send_notice=broken_send)
+    assert report["intake"]["published_keys"] == []
 
 
 def test_report_prune_keeps_sixty_days_and_status_goes_stale(census, tmp_path):
@@ -569,20 +568,19 @@ def test_locked_table_has_every_explicit_line_and_the_right_lines():
     assert len(config["roots"]) == 10 and config["revision"] == "P4-2.10-w7"
     assert "~/oc-worktrees" in config["roots"]
     assert "/var/lib/opencode-companion/runtime" in config["roots"]
-    expected = {"store:host", "store:host-wal", "store:host:neon", "store:rows", "store:rows-wal",
-                "store:claude-live", "store:opencode", "store:opencode-side", "store:neon", "store:usage",
-                "store:tap", "store:bookkeeping", "store:memory-index", "store:memory-vectors",
-                "store:memory-state", "memory:trim", "store:view-summaries", "store:view-questions",
-                "store:telemetry-cache", "store:memory-cap", "store:engine", "store:history",
-                "history:trim", "usage:horizon", "bookkeeping:cut", "backup:{unit}", "backup:store", "backup:disk",
+    expected = {"store:claude-live", "store:opencode", "store:opencode-side", "store:neon", "store:usage",
+                "store:tap", "store:memory-index", "store:memory-vectors",
+                "store:memory-state", "store:memory-claims", "memory:trim", "store:view-summaries",
+                "store:view-questions", "store:memory-cap", "store:engine", "store:history",
+                "history:trim", "usage:horizon", "backup:{unit}", "backup:store", "backup:disk",
                 "backup:unaccounted", "store:backup-decisions",
-                "memory:available", "memory:past-grace", "memory:host", "memory:opencode", "memory:app",
+                "memory:available", "memory:host", "memory:opencode", "memory:app",
                 "memory:keeper", "memory:proxy", "pty", "loop", "workflowy", "workflowy:finished",
                 "workflowy:manager-sessions", "workflowy:held", "map:behind", "store:neon-index",
                 "store:first-inputs", "store:nexus-data", "nexus:write", "nexus:view",
                 "store:runtime-source", "runtime:prune", "scratch:oc-scratch", "scratch:worktrees", "scratch:c-tmp",
                 "store:workflowy-daemon", "store:claude-side", "log:journal"}
-    assert expected <= set(lines)
+    assert expected == set(lines)
     assert lines["pty"]["line"] == 4 * (1 << 30)
     assert lines["store:view-questions"]["line"] == 2_000_000_000
     assert lines["store:memory-index"]["line"] == 42_000_000_000
@@ -597,6 +595,7 @@ def test_locked_table_has_every_explicit_line_and_the_right_lines():
     assert lines["store:runtime-source"]["rule"] == "runtime:prune"
     assert lines["runtime:prune"]["source"]["type"] == "runtime_prune"
     assert lines["store:workflowy-daemon"]["line"] == 6_000_000_000
+    assert lines["store:workflowy-daemon"]["source"]["type"] == "workflowy_daemon_dir"
     assert lines["store:claude-side"]["line"] == 1_000_000_000
     for line in lines.values():
         assert {"id", "kind", "way", "line", "judged_from", "owner", "basis"} <= line.keys()
@@ -674,20 +673,28 @@ def test_workflowy_census_reads_the_existing_inventory_and_archive_files(census,
     daily = state / "archive/daily"
     daily.mkdir(parents=True)
     (daily / "daily-20261207T190000Z.json").write_text(json.dumps({
-        "programs": [{"program": "[ap:FULL01]", "freeze_facts": {"release": None}},
-                     {"program": "[ap:REL001]", "freeze_facts": {"release": {"at": census.stamp(NOW)}}}]}))
-    schedule = daily / "schedule"
-    schedule.mkdir()
-    (schedule / "holds.json").write_text(json.dumps(workflowy_sources()["workflowy_holds"]))
-    # Only status and primary selection are substituted; the sizes, Release and held clocks come from their files.
+        "schema": "archive-daily-receipt/1",
+        "programs": [
+            {
+                "program": "[ap:FULL01]",
+                "outcome": "held",
+                "first_held": NOW - (3 * DAY + 1),
+                "freeze_facts": {"release": None},
+                "hold_records": [{"kind": "contested", "detail": "A fixture archive hold"}],
+            },
+            {"program": "[ap:REL001]", "freeze_facts": {"release": {"at": census.stamp(NOW)}}, "hold_records": []},
+        ],
+    }))
     sources = {key: value for key, value in workflowy_sources().items()
                if key in {"workflowy_statuses", "primary_manager"}}
     for line in workflowy_lines["lines"]:
         line["source"]["path"] = str(folder / "status.json")
-    # With explicit fixture sources, local file readers still run through the named loader here.
+        if "daily_path" in line["source"]:
+            line["source"]["daily_path"] = str(daily)
+    receipt = census._latest_archive_daily_receipt(daily)
     sources["workflowy_inventory"] = census._workflowy_inventory(folder / "status.json")
-    sources["workflowy_releases"] = census._workflowy_releases(daily)
-    sources["workflowy_holds"] = census._json(schedule / "holds.json")
+    sources["workflowy_releases"] = census._receipt_releases(receipt)
+    sources["workflowy_holds"] = census._receipt_holds(receipt)
     data = census.measure(workflowy_lines, home=tmp_path, now=NOW, sources=sources)
     assert {item["key"][0] for item in census.judge(workflowy_lines, data, now=NOW)["items"]} == {
         "workflowy:finished", "workflowy:manager-sessions", "workflowy:held"}
@@ -706,17 +713,17 @@ def test_managers_reads_the_stored_census_only(census, tmp_path, monkeypatch):
     assert oc_managers.public(state)["stores"] == value
 
 
-def test_census_units_run_pack_then_census_then_the_separate_sunday_step():
+def test_census_units_run_prune_then_census_then_the_separate_sunday_step():
     service = (ROOT / "scripts/systemd/oc-census.service").read_text()
     timer = (ROOT / "scripts/systemd/oc-census.timer").read_text()
     commands = [line for line in service.splitlines() if line.startswith("ExecStart=")]
-    assert commands[0] == 'ExecStart=-/usr/bin/timeout 1800 /bin/bash "@OC_SH@" step --pack'
-    assert commands[1] == 'ExecStart=-/usr/bin/timeout 600 /bin/bash "@OC_SH@" source prune --worktrees'
-    assert commands[2] == 'ExecStart=/bin/bash "@OC_SH@" census'
-    assert len(commands) == 4
-    assert "source prune --e-worktrees" in commands[3]
-    assert "--tables store:host:neon" in commands[3] and "--weekly" in commands[3]
-    assert "%%u" in commands[3] and "7" in commands[3]
+    assert commands[0] == 'ExecStart=/bin/bash "@OC_SH@" source prune --apply --json'
+    assert commands[1] == 'ExecStart=/bin/bash "@OC_SH@" census'
+    assert len(commands) == 3
+    assert "census --tables || rc=$$?" in commands[2] and "census --weekly || rc=$$?" in commands[2]
+    assert "%%u" in commands[2] and "7" in commands[2]
+    assert 'ExecStopPost=/bin/bash "@OC_SH@" engine stopped' in service
+    assert "TimeoutStartSec=13475" in service and "TimeoutStopSec=13475" in service
     assert "IOSchedulingClass=idle" in service and "Type=oneshot" in service
     assert "OnCalendar=*-*-* 19:30:00 UTC\n" in timer and "Persistent=true" in timer
 
@@ -728,13 +735,13 @@ def test_census_pair_joins_the_existing_watch_lists():
     assert "oc-census" in oc_tripwire.DEFAULT_TIMERS["system"]
 
 
-def test_report_only_never_probes_intake_or_writes_reports(census, tmp_path, monkeypatch, capsys):
+def test_report_only_never_publishes_notices_or_writes_reports(census, tmp_path, monkeypatch, capsys):
     line = row()
     monkeypatch.setattr(census, "load_table", lambda: table(line))
     monkeypatch.setattr(census, "report_dir", lambda: tmp_path / "absent-reports")
     monkeypatch.setattr(census, "idle_io", lambda: "idle")
     monkeypatch.setattr(census, "measure", lambda *a, **k: readings(census, line, 101))
-    monkeypatch.setattr(census, "intake_available", lambda: pytest.fail("report only probed intake"))
+    monkeypatch.setattr(census, "publish_items", lambda *a, **k: pytest.fail("report only published notices"))
     monkeypatch.setattr(census, "save_report", lambda *a, **k: pytest.fail("report only wrote a report"))
     assert census.main(["--report-only", "--json"]) == 0
     report = json.loads(capsys.readouterr().out)
@@ -747,7 +754,7 @@ def test_main_and_status_share_the_same_saved_values(census, tmp_path, monkeypat
     monkeypatch.setattr(census, "load_table", lambda: table(line))
     monkeypatch.setattr(census, "report_dir", lambda: tmp_path)
     monkeypatch.setattr(census, "idle_io", lambda: "idle")
-    monkeypatch.setattr(census, "intake_available", lambda: False)
+    monkeypatch.setattr(census, "publish_items", lambda report, **k: report.setdefault("intake", {"mode": "mail", "published_keys": [], "sent": []}))
     monkeypatch.setattr(census, "measure", lambda *a, **k: readings(census, line, 101))
     assert census.main(["--json"]) == 0
     measured_report = json.loads(capsys.readouterr().out)
@@ -801,15 +808,12 @@ def test_sqlite_sidecars_share_the_sqlite_lines_class(census, tmp_path):
     assert all(entry["classes"] == ["store:opencode"] for entry in data["entries"])
 
 
-def test_h1_loop_activation_uses_the_running_hosts_observer_health(census, tmp_path):
-    line = row(id="loop")
-    line.update(kind="status", source={"type": "vitals_loop"}, way="alarm",
-                judged_from={"activation": "H1", "after_days": 0},
-                line={"stall_ms": 2000, "lag_p99_ms": 500, "hourly_busy_pct": 20})
-    sources = {"vitals": [sample(NOW, lag=2000)], "health": {"antigravity": {"observer": {"worker": "running"}}}}
-    data = census.measure(table(line), home=tmp_path, sources=sources, now=NOW)
-    assert data["activations"]["H1"] == census.stamp(NOW)
-    assert reasons(census.judge(table(line), data, now=NOW)) == {"over_line"}
+def test_loop_judges_immediately_without_h1_activation_latch(census, tmp_path):
+    config = census.load_table()
+    config = {**config, "roots": [], "lines": [r for r in config["lines"] if r["id"] == "loop"]}
+    data = census.measure(config, home=tmp_path, sources={"vitals": [sample(NOW, lag=2000)]}, now=NOW)
+    assert "H1" not in data["activations"]
+    assert reasons(census.judge(config, data, now=NOW)) == {"over_line"}
 
 
 def test_quiet_repository_does_not_make_an_old_map_mark_stale(census, tmp_path, monkeypatch):
@@ -820,14 +824,6 @@ def test_quiet_repository_does_not_make_an_old_map_mark_stale(census, tmp_path, 
     record = {"at": census.stamp(NOW - 100 * DAY), "ok": True, "refreshed_through": "same"}
     reading = census.map_reading(record, tmp_path, NOW)
     assert reading["value"] == 0 and reading["oldest_unrefreshed"] is None
-
-
-def test_old_host_antigravity_count_is_not_an_h1_activation_record(census, tmp_path):
-    config = census.load_table()
-    config = {**config, "roots": [], "lines": [r for r in config["lines"] if r["id"] == "loop"]}
-    data = census.measure(config, home=tmp_path, now=NOW, sources={"health": {"antigravity": 3}, "vitals": []})
-    assert "H1" not in data["activations"]
-    assert census.judge(config, data, now=NOW)["lines"][0]["judgment"] == "pending activation"
 
 
 def test_claude_live_includes_bare_uuid_run_folders_but_not_neon(census, tmp_path):
@@ -886,109 +882,26 @@ def test_after_arrival_is_only_an_explicit_true_on_the_limits_line(census, arriv
         assert detail["after_arrival"] is True
 
 
-def test_publisher_uses_the_real_e27_cli_on_a_fixture_watch_queue(census, tmp_path, monkeypatch):
-    import io
-    from contextlib import redirect_stdout, redirect_stderr
-    import oc_standing
-    from engine.seats import Seats, queue
-
-    # Point HOME and XDG_STATE_HOME at a fixture home under tmp_path; conftest's
-    # _private_engine_store also isolates Seats.open() beneath tmp_path.
-    monkeypatch.setenv("HOME", str(tmp_path))
-    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / ".local/state"))
-    with Seats.open().store as store:
-        assert store.path is not None and store.path.is_relative_to(tmp_path.resolve())
-    calls = []
-
-    def run(argv, **kwargs):
-        assert argv[:3] == ["/bin/bash", str(census.HERE / "oc.sh"), "standing"]
-        calls.append(argv[3:])
-        monkeypatch.setattr("sys.stdin", io.StringIO(kwargs.get("input", "")))
-        out, err = io.StringIO(), io.StringIO()
-        with redirect_stdout(out), redirect_stderr(err):
-            try:
-                code = oc_standing.main(argv[3:])
-            except SystemExit as exit:
-                code = exit.code
-        return subprocess.CompletedProcess(argv, code, out.getvalue(), err.getvalue())
-
-    monkeypatch.setattr(census.subprocess, "run", run)
-    normal = row(id="store:normal")
-    arrived = {**row(id="store:arrived"), "after_arrival": True}
-    workflowy = row(id="workflowy:held")
-    config = table(normal, arrived, workflowy)
-    inputs = measured(*[{**line, "value": 101} for line in config["lines"]])
-    first = census.judge(config, inputs, now=NOW)
-    assert census.intake_available() is True
-    census.publish_items(first, available=True)
-    assert first["intake"]["error"] is None and len(first["intake"]["published_keys"]) == 3
-    with Seats.open().store as store:
-        opened = {r["item"]["key"][0]: r for r in queue.open_items(queue.read(store, "watch"))}
-    assert opened["store:normal"]["default"] == {"how": "steer", "target": "[ap:2250HK]"}
-    assert opened["store:arrived"]["default"] == {"how": "dan"}
-    assert opened["workflowy:held"]["default"] == {"how": "dan"}
-    assert all(r["source"] == "census" for r in opened.values())
-    second = census.judge(config, inputs, previous=first, now=NOW + 60)
-    census.publish_items(second, available=True, previous=first)
-    assert len(calls) == 2  # capability probe and one batch, no duplicate intake
-    cleared_inputs = measured(*[{**line, "value": 0 if line["id"] == "store:normal" else 101}
-                                for line in config["lines"]])
-    cleared = census.judge(config, cleared_inputs, previous=second, now=NOW + 120)
-    census.publish_items(cleared, available=True, previous=second)
-    assert calls[-1] == ["item", "clear", "--json", "-"]
-    with Seats.open().store as store:
-        assert len(queue.open_items(queue.read(store, "watch"))) == 2
-
-
-@pytest.mark.parametrize("published, present, activated", [
-    ({}, False, False),
-    ({"snapshots": True}, False, False),
-    ({"snapshots": False}, True, False),
-    ({"snapshots": False}, False, True),
-])
-def test_s3_clock_needs_published_snapshots_off_and_absent_store(census, tmp_path, published, present, activated):
-    snapshot = tmp_path / ".local/share/opencode/snapshot"
-    if present:
-        snapshot.mkdir(parents=True)
-    config = census.load_table()
-    config = {**config, "roots": [], "lines": [r for r in config["lines"] if r["id"] == "store:opencode-side"]}
-    data = census.measure(config, home=tmp_path, sources={"opencode_config": published}, now=NOW)
-    report = census.judge(config, data, now=NOW)
-    assert ("S3" in data["activations"]) == activated
-    if activated:
-        assert data["activations"]["S3"] == census.stamp(NOW)
-        assert report["lines"][0]["judged_at"] == census.stamp(NOW + 14 * DAY)
-        assert report["lines"][0]["judgment"] == "not yet judged"
-    else:
-        assert report["lines"][0]["judgment"] == "pending activation"
-    assert report["items"] == []
-
-
-@pytest.mark.parametrize("implemented, activated", [(["forget"], False), (["forget", "forget_neon"], True)])
-def test_n1_clock_comes_only_from_the_running_hosts_forget_neon_capability(census, tmp_path, implemented, activated):
-    config = census.load_table()
-    config = {**config, "roots": [], "lines": [r for r in config["lines"] if r["id"] == "store:neon"]}
-    data = census.measure(config, home=tmp_path, sources={"health": {"implemented": implemented}}, now=NOW)
-    assert ("N1" in data["activations"]) == activated
-    report = census.judge(config, data, now=NOW)
-    assert report["lines"][0]["judgment"] == ("not yet judged" if activated else "pending activation")
-    if activated:
-        assert data["activations"]["N1"] == census.stamp(NOW)
-        assert report["lines"][0]["judged_at"] == census.stamp(NOW + 7 * DAY)
-    assert report["items"] == []
-
-
-def test_activation_clocks_are_kept_in_the_existing_daily_report(census, tmp_path):
+def test_activation_clocks_from_daily_records_are_kept_in_the_existing_daily_report(census, tmp_path):
     config = census.load_table()
     config = {**config, "roots": [], "lines": [r for r in config["lines"]
-                if r["id"] in {"store:opencode-side", "store:neon"}]}
-    sources = {"opencode_config": {"snapshots": False}, "health": {"implemented": ["forget_neon"]}}
-    inputs = census.measure(config, home=tmp_path, sources=sources, now=NOW)
+                if r["id"] in {"history:trim", "usage:horizon"}]}
+    state = tmp_path / ".local/state/opencode-companion"
+    (state / "history").mkdir(parents=True)
+    (state / "usage-horizon").mkdir(parents=True)
+    (state / "history/trim-status.json").write_text(json.dumps({
+        "at": census.stamp(NOW), "ok": True, "last_trim_at": census.stamp(NOW - DAY)}))
+    (state / "usage-horizon/status.json").write_text(json.dumps({"at": census.stamp(NOW), "ok": True}))
+    inputs = census.measure(config, home=tmp_path, sources={}, now=NOW)
     report = census.judge(config, inputs, now=NOW)
-    assert report["activations"] == {"S3": census.stamp(NOW), "N1": census.stamp(NOW)}
+    assert report["activations"] == {
+        "S1": census.stamp(NOW),
+        "S1:first_trim": census.stamp(NOW - DAY),
+        "S4": census.stamp(NOW),
+    }
     folder = tmp_path / "reports"
     census.save_report(report, folder)
-    next_day = census.measure(config, home=tmp_path, sources=sources,
+    next_day = census.measure(config, home=tmp_path, sources={},
                               previous=census._latest(folder), now=NOW + DAY)
     assert next_day["activations"] == report["activations"]
 
@@ -1042,7 +955,7 @@ def test_hardlinks_in_runtime_source_are_deduplicated_once(census, tmp_path):
     assert all(entry["classes"] == ["store:runtime-source"] for entry in data["entries"])
 
 
-def test_store_neon_index_reads_header_saved_count_and_native_health_without_opening_sqlite(
+def test_store_neon_index_reads_header_and_saved_count_without_opening_sqlite(
         census, tmp_path, monkeypatch):
     agy = tmp_path / ".gemini/antigravity-cli"
     convs = agy / "conversations"
@@ -1063,28 +976,24 @@ def test_store_neon_index_reads_header_saved_count_and_native_health_without_ope
     monkeypatch.setattr(sqlite3, "connect", lambda *a, **k: pytest.fail("census opened conversation_summaries.db"))
     config = census.load_table()
     selected = {**config, "roots": [str(agy)], "lines": [r for r in config["lines"] if r["id"] == "store:neon-index"]}
-    native = {"method": "clean", "index_orphans": 2, "last_index_prune_at": census.stamp(NOW)}
-    data = census.measure(selected, home=tmp_path, now=NOW,
-                          sources={"health": {"implemented": ["forget_neon"],
-                                              "antigravity": {"native": native}}})
+    data = census.measure(selected, home=tmp_path, now=NOW, sources={})
     reading = next(r for r in data["lines"] if r["id"] == "store:neon-index")
     assert reading["live_bytes"] == (pages - free) * page_size
     assert reading["file_bytes"] == db_path.stat().st_size
     assert reading["wal_bytes"] == 4096
     assert reading["page_count"] == pages and reading["live_pages"] == pages - free
     assert reading["freelist_count"] == free and reading["saved_conversations"] == 3
-    assert reading["native"] == native
+    assert "native" not in reading
     by_name = {e["name"]: e["classes"] for e in data["entries"]}
     assert by_name["conversation_summaries.db"] == ["store:neon-index"]
     assert by_name["conversation_summaries.db-wal"] == ["store:neon-index"]
-    # Before N1 + 7d it is reported, not judged; past 7d with a low threshold it raises with full detail.
-    assert census.judge(selected, data, now=NOW)["lines"][0]["judgment"] == "not yet judged"
+    assert census.judge(selected, data, now=NOW)["lines"][0]["judgment"] == "clear"
     low_data = {**data, "lines": [{**r, "line": 1} if r["id"] == "store:neon-index" else r for r in data["lines"]]}
-    crossed = census.judge(selected, low_data, now=NOW + 8 * DAY)
+    crossed = census.judge(selected, low_data, now=NOW)
     assert reasons(crossed) == {"over_line"}
     detail = crossed["items"][0]["detail"]
     assert detail["saved_conversations"] == 3 and detail["wal_bytes"] == 4096
-    assert detail["live_pages"] == pages - free and detail["native"] == native
+    assert detail["live_pages"] == pages - free
 
 
 def test_census_never_calls_antigravity_cli_list():
@@ -1299,177 +1208,93 @@ def test_per_line_walk_ceiling_walks_past_default_and_reads_whole(census, tmp_pa
     assert {i["key"][0] for i in report["items"]} == {"store:other", "store:overflow"}
 
 
-def test_runtime_prune_status_line_raises_stale_failed_and_unknown_worktrees(census, tmp_path):
-    """P4 §4.1–§4.3 & §11d: runtime:prune reads runtime-prune/status.json, activates S11, raises rule_stale (>36h),
-    rule_failed (ok=False), and over_line when worktrees_unknown > 0 persists for a week (naming largest folders)."""
-    status_path = tmp_path / ".local/state/opencode-companion/runtime-prune/status.json"
+def test_runtime_prune_status_line_uses_explicit_record_with_no_s11_or_backward_inference(census, tmp_path):
+    """runtime:prune judges from now with no S11 latch, no runtime-prune/status.json read, and no backward inference."""
     config = census.load_table()
     selected = {**config, "roots": [], "lines": [r for r in config["lines"]
                 if r["id"] in {"runtime:prune", "store:runtime-source"}]}
 
-    # 1. Before any status record: both pending activation.
-    pending = census.judge(selected, census.measure(selected, home=tmp_path, sources={}, now=NOW), now=NOW)
-    assert {r["id"]: r["judgment"] for r in pending["lines"]} == {
-        "store:runtime-source": "pending activation",
-        "runtime:prune": "pending activation",
-    }
+    # 1. Without a supplied prune record: runtime:prune reads 'not recorded', store:runtime-source judges from now.
+    absent = census.judge(selected, census.measure(selected, home=tmp_path, sources={}, now=NOW), now=NOW)
+    by_absent = {r["id"]: r for r in absent["lines"]}
+    assert by_absent["runtime:prune"]["judgment"] == "unknown"
+    assert by_absent["runtime:prune"]["worktrees_unknown_since"] == "not recorded"
+    assert by_absent["store:runtime-source"]["judgment"] == "clear"
 
-    # 2. Fresh ok record with unknown worktrees -> S11 activates; runtime:prune clear on day 0 and day 6;
-    #    raises over_line on day 7 with largest_folders in detail.
-    status_path.parent.mkdir(parents=True)
+    # 2. Supplied record with explicit worktrees_unknown_since >= 7 days raises over_line naming largest folders.
     largest = [{"name": "plain-big", "path": "/home/u/oc-worktrees/plain-big", "bytes": 50_000_000, "reason": "not a git worktree"}]
-    status_path.write_text(json.dumps({
-        "at": census.stamp(NOW), "ok": True, "trees": 10, "kept_resolved": 5, "kept_running": 2,
-        "kept_config": 1, "waiting": None, "pruned": 2, "blobs_removed": 4, "staging_removed": 0,
-        "worktrees_removed": 1, "worktrees_kept": 2, "worktrees_unknown": 1,
+    rec = {
+        "at": census.stamp(NOW), "ok": True, "worktrees_unknown": 1,
+        "worktrees_unknown_since": census.stamp(NOW - 7 * DAY),
         "worktrees_unknown_largest": largest, "error": "",
-    }))
-    day0 = census.judge(selected, census.measure(selected, home=tmp_path, sources={}, now=NOW), now=NOW)
-    assert day0["activations"]["S11"] == census.stamp(NOW)
-    d0 = {r["id"]: r for r in day0["lines"]}
-    assert d0["runtime:prune"]["judgment"] == "clear"
-    assert d0["store:runtime-source"]["judgment"] == "not yet judged"
-    assert not day0["items"]
-
-    # Day 6: still under 7 days -> clear.
-    day6_now = NOW + 6 * DAY
-    status_path.write_text(json.dumps({
-        "at": census.stamp(day6_now), "ok": True, "trees": 10, "kept_resolved": 5, "kept_running": 2,
-        "kept_config": 1, "waiting": None, "pruned": 0, "blobs_removed": 0, "staging_removed": 0,
-        "worktrees_removed": 0, "worktrees_kept": 2, "worktrees_unknown": 1,
-        "worktrees_unknown_largest": largest, "error": "",
-    }))
-    day6 = census.judge(selected, census.measure(selected, home=tmp_path, sources={}, previous=day0, now=day6_now),
-                        previous=day0, now=day6_now)
-    assert not day6["items"]
-
-    # Day 7: worktrees_unknown persisted >= 7 days -> raises over_line naming largest folder.
-    day7_now = NOW + 7 * DAY
-    status_path.write_text(json.dumps({
-        "at": census.stamp(day7_now), "ok": True, "trees": 10, "kept_resolved": 5, "kept_running": 2,
-        "kept_config": 1, "waiting": None, "pruned": 0, "blobs_removed": 0, "staging_removed": 0,
-        "worktrees_removed": 0, "worktrees_kept": 2, "worktrees_unknown": 1,
-        "worktrees_unknown_largest": largest, "error": "",
-    }))
-    day7 = census.judge(selected, census.measure(selected, home=tmp_path, sources={}, previous=day6, now=day7_now),
-                        previous=day6, now=day7_now)
+    }
+    day7 = census.judge(selected, census.measure(selected, home=tmp_path, sources={"runtime_prune": rec}, now=NOW), now=NOW)
     assert {(i["key"][0], i["reason"]) for i in day7["items"]} == {("runtime:prune", "over_line")}
     assert day7["items"][0]["detail"]["largest_folders"] == largest
     assert day7["items"][0]["detail"]["worktrees_unknown"] == 1
 
     # 3. Stale (>36 h) raises rule_stale, and ok=False raises rule_failed.
-    status_path.write_text(json.dumps({
-        "at": census.stamp(day7_now - 37 * 3600), "ok": False, "trees": 0, "kept_resolved": 0,
-        "kept_running": 0, "kept_config": 0, "waiting": None, "pruned": 0, "blobs_removed": 0,
-        "staging_removed": 0, "worktrees_removed": 0, "worktrees_kept": 0, "worktrees_unknown": 0,
-        "error": "fixture prune failure",
-    }))
-    bad = census.judge(selected, census.measure(selected, home=tmp_path, sources={}, previous=day7, now=day7_now),
-                       previous=day7, now=day7_now)
+    bad_rec = {"at": census.stamp(NOW - 37 * 3600), "ok": False, "worktrees_unknown": 0, "error": "fixture prune failure"}
+    bad = census.judge(selected, census.measure(selected, home=tmp_path, sources={"runtime_prune": bad_rec}, now=NOW), now=NOW)
     prune_reasons = {i["reason"] for i in bad["items"] if i["key"][0] == "runtime:prune"}
     assert prune_reasons == {"rule_stale", "rule_failed"}
 
 
-
-# --------------------------------------------------------------------------- W7-Backup-Archive WO-1
-# A real Store + Meta + Room behind oc_meta.open_room: the live coverage omits "index" and reports
-# program status "UNKNOWN" in capitals, which must fail closed instead of clearing an open alarm.
-
-def _real_room(store, now):
-    """The contextmanager oc_meta.open_room returns: one real Room over the fixture's in-memory store."""
-    from contextlib import contextmanager
-    from engine.meta import Meta
-    from engine.room import Room
-
-    @contextmanager
-    def open_room(*args, **kwargs):
-        yield Room.over(store, meta=Meta(store, feeds={}, clock=lambda: now), clock=lambda: now)
-
-    return open_room
+def _seed_core_programs(store, rows):
+    with store.write("state") as tx:
+        for r in rows:
+            tx.execute(
+                "INSERT INTO programs (id, kind, title, started_at, started_by, excluded_families, lifecycle, stance) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                (r["id"], r.get("kind"), r.get("title", "Fixture"), NOW, "cc-lead", "[]", r.get("lifecycle"), r.get("stance")),
+            )
 
 
-def _real_programs(store, now, **kwargs):
-    from engine.meta import Meta
-    from engine.room import Room
-    room = Room.over(store, meta=Meta(store, feeds={}, clock=lambda: now), clock=lambda: now)
-    return room.programs(**kwargs)
+def test_workflowy_finished_core_room_retains_open_alarm_when_program_state_unknown(census, tmp_path):
+    """measure() + judge() over core Room.over(store) keep the open over_line alarm when a program's lifecycle/kind is null."""
+    from engine.state import schema as state_schema
+    from engine.store import Store
 
+    store = Store.open(tmp_path / "engine.sqlite3")
+    state_schema.ensure(store)
+    try:
+        _seed_core_programs(store, [
+            {"id": "[ap:W7DN01]", "kind": "full", "lifecycle": "open", "stance": "done"},
+            {"id": "[ap:W7UK01]", "kind": "full", "lifecycle": None, "stance": None},
+        ])
+        states = census._room_program_states(store=store)
+        assert states["W7DN01"]["finished"] is True and states["W7DN01"]["unknown"] is False
+        assert states["W7UK01"]["unknown"] is True and states["W7UK01"]["finished"] is False
 
-def test_workflowy_statuses_healthy_live_store_without_index_and_uppercase_unknown(census, monkeypatch):
-    """A healthy Room.programs omits "index" and reports a statusless program as "UNKNOWN": the census reads
-    both programs and marks only the unknown one, instead of failing the whole read or clearing the alarm."""
-    from fixtures.w1_fixtures import make_meta_store
-    import oc_meta
-    store = make_meta_store(
-        programs=[{"handle": "[ap:W7DN01]", "kind": "full", "status": "done", "records": {}},
-                  {"handle": "[ap:W7UK01]", "kind": "full", "status": None, "records": {}}],
-        now=NOW, heartbeat_at=NOW)
-    ans = _real_programs(store, NOW, include_sealed=True, limit=500)
-    assert "index" not in ans["coverage"]
-    by_handle = {item["program"]: item for item in ans["items"]}
-    assert by_handle["[ap:W7UK01]"]["status"] == "UNKNOWN"
-    monkeypatch.setattr(oc_meta, "open_room", _real_room(store, NOW))
-    result = census._workflowy_statuses({"programs": [{"handle": "[ap:W7DN01]"}, {"handle": "[ap:W7UK01]"}]})
-    assert result is not None
-    assert result["W7DN01"] == {"kind": "full", "finished": True, "sealed": False, "unknown": False}
-    assert result["W7UK01"]["unknown"] is True
-    assert result["W7UK01"]["finished"] is False
-
-
-def test_workflowy_finished_uppercase_unknown_retains_the_open_alarm_end_to_end(census, monkeypatch, tmp_path):
-    """measure() + judge() over a real Room keep the open over_line alarm on workflowy:finished: the unknown
-    program is named, the reading stays None and the previous item is neither cleared nor replaced."""
-    from fixtures.w1_fixtures import make_meta_store
-    import oc_meta
-    config = census.load_table()
-    [line] = [dict(row) for row in config["lines"] if row["id"] == "workflowy:finished"]
-    state = tmp_path / "state"
-    folder = state / "workflowy-size"
-    (folder / "reports").mkdir(parents=True)
-    report_path = folder / "reports/2026-12-11.json"
-    report_path.write_text(json.dumps({
-        "programs": [{"handle": "[ap:W7DN01]", "id": "W7DN01", "title": "Fixture done", "bytes": 100_000},
-                     {"handle": "[ap:W7UK01]", "id": "W7UK01", "title": "Fixture unknown", "bytes": 4_000_001}],
-        "manager_sessions": []}), encoding="utf-8")
-    (folder / "status.json").write_text(json.dumps({"checked_at": census.stamp(NOW), "report": str(report_path)}))
-    daily = state / "archive/daily"
-    daily.mkdir(parents=True)
-    (daily / "daily-20261211T190000Z.json").write_text(json.dumps({
-        "schema": "archive-daily-receipt/1",
-        "programs": [{"program": "[ap:W7UK01]", "freeze_facts": {"release": None}}]}), encoding="utf-8")
-    line["source"] = {**line["source"], "path": str(folder / "status.json"), "daily_path": str(daily)}
-    finished_cfg = {**config, "roots": [], "lines": [line]}
-    previous = census.judge(finished_cfg, {
-        "lines": [{**line, "value": 4_000_001, "matches": [{"handle": "[ap:W7UK01]", "bytes": 4_000_001}],
-                   "measured_at": census.stamp(NOW)}], "activations": {}}, now=NOW)
-    assert previous["items"][0]["reason"] == "over_line"
-    store = make_meta_store(
-        programs=[{"handle": "[ap:W7DN01]", "kind": "full", "status": "done", "records": {}},
-                  {"handle": "[ap:W7UK01]", "kind": "full", "status": None, "records": {}}],
-        now=NOW + 1, heartbeat_at=NOW + 1)
-    monkeypatch.setattr(oc_meta, "open_room", _real_room(store, NOW + 1))
-    measured_now = census.measure(finished_cfg, home=tmp_path, now=NOW + 1, sources=None, previous=previous)
-    report = census.judge(finished_cfg, measured_now, previous=previous, now=NOW + 1)
-    [reading] = report["lines"]
-    assert reading["value"] is None
-    assert reading["judgment"] == "unknown"
-    assert reading["unknown"] == ["[ap:W7UK01]"]
-    assert reading["missing"] == "some program states are unknown"
-    assert report["items"] == previous["items"] and report["cleared"] == []
-
-
-@pytest.mark.parametrize("degraded", ["silent", "stale"])
-def test_workflowy_statuses_degraded_workflowy_coverage_fails_closed(census, monkeypatch, degraded):
-    """Room coverage workflowy silent or stale must return None: no program facts are claimed from a feed
-    that is not reading."""
-    from fixtures.w1_fixtures import make_meta_store
-    import oc_meta
-    programs = [{"handle": "[ap:W7DN01]", "kind": "full", "status": "done", "records": {}}]
-    if degraded == "silent":
-        store = make_meta_store(programs=programs, silent_feeds=("workflowy",), now=NOW, heartbeat_at=NOW)
-    else:
-        store = make_meta_store(programs=programs, now=NOW, heartbeat_at=NOW - 3600.0)
-    ans = _real_programs(store, NOW, include_sealed=True, limit=500)
-    assert ans["coverage"]["workflowy"] == degraded
-    monkeypatch.setattr(oc_meta, "open_room", _real_room(store, NOW))
-    assert census._workflowy_statuses({"programs": [{"handle": "[ap:W7DN01]"}]}) is None
+        config = census.load_table()
+        [line] = [dict(r) for r in config["lines"] if r["id"] == "workflowy:finished"]
+        state = tmp_path / "state"
+        folder = state / "workflowy-size"
+        (folder / "reports").mkdir(parents=True)
+        report_path = folder / "reports/2026-12-11.json"
+        report_path.write_text(json.dumps({
+            "programs": [{"handle": "[ap:W7DN01]", "id": "W7DN01", "title": "Fixture done", "bytes": 100_000},
+                         {"handle": "[ap:W7UK01]", "id": "W7UK01", "title": "Fixture unknown", "bytes": 4_000_001}],
+            "manager_sessions": []}), encoding="utf-8")
+        (folder / "status.json").write_text(json.dumps({"checked_at": census.stamp(NOW), "report": str(report_path)}))
+        daily = state / "archive/daily"
+        daily.mkdir(parents=True)
+        (daily / "daily-20261211T190000Z.json").write_text(json.dumps({
+            "schema": "archive-daily-receipt/1",
+            "programs": [{"program": "[ap:W7UK01]", "freeze_facts": {"release": None}}]}), encoding="utf-8")
+        line["source"] = {**line["source"], "path": str(folder / "status.json"), "daily_path": str(daily)}
+        finished_cfg = {**config, "roots": [], "lines": [line]}
+        previous = census.judge(finished_cfg, {
+            "lines": [{**line, "value": 4_000_001, "matches": [{"handle": "[ap:W7UK01]", "bytes": 4_000_001}],
+                       "measured_at": census.stamp(NOW)}], "activations": {}}, now=NOW)
+        assert previous["items"][0]["reason"] == "over_line"
+        measured_now = census.measure(finished_cfg, home=tmp_path, now=NOW + 1, sources=None, previous=previous, store=store)
+        report = census.judge(finished_cfg, measured_now, previous=previous, now=NOW + 1)
+        [reading] = report["lines"]
+        assert reading["value"] is None
+        assert reading["judgment"] == "unknown"
+        assert reading["unknown"] == ["[ap:W7UK01]"]
+        assert reading["missing"] == "some program states are unknown"
+        assert report["items"] == previous["items"] and report["cleared"] == []
+    finally:
+        store.close()

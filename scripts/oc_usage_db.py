@@ -39,8 +39,8 @@ import time
 from usage_db_store import (DEFAULT_DB, connect, fold_skip_counts, migrate_v6, state_get, state_put,
                             update_session_bounds)
 from usage_db_login import BUILD_KEY
-from usage_db_sources import (OC_DB, HOST_DB, TAP, BILLING, NOT_PERSISTED, open_source, classify_sessions,
-                              ingest_opencode, ingest_tap, ingest_billing, retire_tap_files, retire_legacy_tap)
+from usage_db_sources import (OC_DB, HOST_DB, TAP, NOT_PERSISTED, open_source, classify_sessions,
+                              ingest_opencode, ingest_tap, retire_tap_files, retire_legacy_tap)
 from usage_db_refusals import GUARD_JOURNAL, PROXY_LOG, ingest_refusals
 from usage_db_prices import seed_prices, price_calls
 from usage_db_neon import ingest_neon
@@ -105,9 +105,6 @@ def build(db, args, since, until):
                 entry["failure_code"] = "sqlite_locked"
             receipt["turns"] = entry
     receipt["tap"] = ingest_tap(db, args.tap, since, until)
-    # OpenAI/xAI/Go/OpenRouter bill whichever credential was active at the request: only the
-    # billing-identity hook's own record of that step names it. Never infer an account from now.
-    receipt["billing"] = ingest_billing(db, args.billing, since, until)
     receipt["refusals"] = ingest_refusals(db, args.proxy_log, args.guard_journal, args.opencode_db, since, until)
     receipt["phases"] = stamp_phases(db, since, until, args.opencode_db, args.host_db)
     # Single subscription routes identify their pool, from the one provider table (never a provider list here).
@@ -199,7 +196,10 @@ def backup(db, source, dest_dir, keep_days=14):
             "kept": len(copies) - len(removed), "removed": removed, "seconds": round(time.time() - started, 1)}
 
 
-UNIT_DIR = Path.home() / ".config/systemd/user"
+UNIT_DIR = Path("/etc/systemd/system")
+SYSTEM_USER = "daniel347x"
+SYSTEM_HOME = "/home/daniel347x"
+HUNG_RUN_ATTRIBUTION = "Dan [ap:ERSQ0A]; Manager-Session-417 M-6065/M-6069; Desk D-460/D-481/D-504"
 
 
 def _rate_text(value):
@@ -261,37 +261,86 @@ def render_pace(rows):
     return "\n".join(lines)
 
 
-TIMERS = {  # unit: (what it does, oc.sh arguments, [Timer] lines, start timeout seconds)
-    "usage-db-sample": ("one quota reading of every subscription", "usage_db sample",
-                        "OnBootSec=3min\nOnUnitActiveSec=5min\nAccuracySec=30s", 240),
-    "usage-db-build": ("load new model calls from every session", "usage_db build --since 2h",
-                       "OnBootSec=5min\nOnUnitActiveSec=15min\nAccuracySec=1min", 900),
-    "usage-db-backup": ("daily compressed backup into the Manager Library", "usage_db backup",
-                        "OnCalendar=*-*-* 04:30:00\nPersistent=true\nAccuracySec=5min", 3600),
+TIMERS = {  # unit: (what it does, oc.sh arguments, [Timer] lines, hung-run literal seconds, measurement basis)
+    "usage-db-sample": (
+        "one quota reading of every subscription",
+        "usage_db sample",
+        "OnBootSec=3min\nOnUnitActiveSec=5min\nAccuracySec=30s",
+        3600,
+        "measured 2026-12-15 from systemd user journal 2026-12-11T00:58:21Z..2026-12-15T11:09:42Z "
+        "(0 system runs; 1204 healthy user runs 2026-12-11T01:01:56Z..2026-12-15T11:07:57Z, "
+        "longest 84.471 s at 2026-12-11T19:40:49Z inv 98c453a7493f; max(3600, ceil(2 * 84.471)) = 3600 s)",
+    ),
+    "usage-db-build": (
+        "load new model calls from every session",
+        "usage_db build --since 2h",
+        "OnBootSec=5min\nOnUnitActiveSec=15min\nAccuracySec=1min",
+        3600,
+        "measured 2026-12-15 from systemd user journal 2026-12-11T00:58:21Z..2026-12-15T11:09:42Z "
+        "(0 system runs; 407 healthy user runs 2026-12-11T01:09:01Z..2026-12-15T10:56:33Z, "
+        "longest 169.103 s at 2026-12-11T20:10:04Z inv 7f7cdfa81438; max(3600, ceil(2 * 169.103)) = 3600 s)",
+    ),
+    "usage-db-backup": (
+        "daily compressed backup into the Manager Library",
+        "usage_db backup",
+        "OnCalendar=*-*-* 04:30:00\nPersistent=true\nAccuracySec=5min",
+        3600,
+        "measured 2026-12-15 from systemd user journal 2026-12-11T00:58:21Z..2026-12-15T11:09:42Z "
+        "(0 system runs; 5 healthy user runs 2026-12-11T09:30:01Z..2026-12-15T09:30:53Z, "
+        "longest 54.072 s at 2026-12-12T09:30:02Z inv 5fd99faa4231; max(3600, ceil(2 * 54.072)) = 3600 s)",
+    ),
 }
+
+
+def render_timer_units(unit, launcher, *, user=SYSTEM_USER, home=SYSTEM_HOME) -> tuple[str, str]:
+    """Render system .service and .timer unit text for one TIMERS entry under the one hung-run rule."""
+    what, command, schedule, limit_s, basis = TIMERS[unit]
+    service = (
+        f"[Unit]\n"
+        f"Description=Usage database: {what} (opencode-companion)\n"
+        f"After=local-fs.target\n\n"
+        f"[Service]\n"
+        f"Type=oneshot\n"
+        f"User={user}\n"
+        f"Group={user}\n"
+        f"Environment=HOME={home}\n"
+        f"Environment=PYTHONDONTWRITEBYTECODE=1\n"
+        f"ExecStart=/bin/bash {launcher} {command}\n"
+        f"ExecStopPost=/bin/bash {launcher} engine stopped\n"
+        f"# Hung-run limit: {basis}.\n"
+        f"# Approval: {HUNG_RUN_ATTRIBUTION}.\n"
+        f"TimeoutStartSec={limit_s}\n"
+        f"TimeoutStopSec={limit_s}\n"
+    )
+    timer = (
+        f"[Unit]\n"
+        f"Description=Usage database: {what}\n\n"
+        f"[Timer]\n"
+        f"{schedule}\n\n"
+        f"[Install]\n"
+        f"WantedBy=timers.target\n"
+    )
+    return service, timer
 
 
 # @beacon[
 #   id=usage-db@timers,
 #   slice_labels=opc-basic,opc-stores,opc-usage-store,
 #   kind=ast,
-#   comment=Installs, removes or shows the three systemd user timers that keep the usage database filling and backed up: a quota reading every 5 minutes, a call load every 15, a backup daily at 04:30 (caught up after a missed day).,
+#   comment=Installs, removes or shows the three systemd system timers (User=daniel347x, ExecStopPost= engine stopped, measured TimeoutStartSec==TimeoutStopSec >= 3600 s) that keep the usage database filling and backed up: quota reading every 5 min, call load every 15 min, backup daily at 04:30.,
 # ]
-def timers(action):
+def timers(action, *, unit_dir=UNIT_DIR, runner=None):
     import subprocess
     launcher = stable_entry("scripts/oc.sh", origin=__file__)
     names = [f"{unit}.timer" for unit in TIMERS]
-    run = lambda *cmd: subprocess.run(["systemctl", "--user", *cmd], capture_output=True, text=True, timeout=60)
+    target_dir = Path(unit_dir)
+    run = runner or (lambda *cmd: subprocess.run(["systemctl", *cmd], capture_output=True, text=True))
     if action == "install":
-        UNIT_DIR.mkdir(parents=True, exist_ok=True)
-        for unit, (what, command, schedule, timeout) in TIMERS.items():
-            (UNIT_DIR / f"{unit}.service").write_text(
-                f"[Unit]\nDescription=Usage database: {what} (opencode-companion)\n\n"
-                f"[Service]\nType=oneshot\nExecStart=/bin/bash {launcher} {command}\nTimeoutStartSec={timeout}\n",
-                encoding="utf-8")
-            (UNIT_DIR / f"{unit}.timer").write_text(
-                f"[Unit]\nDescription=Usage database: {what}\n\n[Timer]\n{schedule}\n\n"
-                "[Install]\nWantedBy=timers.target\n", encoding="utf-8")
+        target_dir.mkdir(parents=True, exist_ok=True)
+        for unit in TIMERS:
+            service_text, timer_text = render_timer_units(unit, launcher)
+            (target_dir / f"{unit}.service").write_text(service_text, encoding="utf-8")
+            (target_dir / f"{unit}.timer").write_text(timer_text, encoding="utf-8")
         for cmd in (["daemon-reload"], ["enable", "--now", *names]):
             done = run(*cmd)
             if done.returncode != 0:
@@ -301,7 +350,7 @@ def timers(action):
         run("disable", "--now", *names)
         for unit in TIMERS:
             for suffix in ("service", "timer"):
-                (UNIT_DIR / f"{unit}.{suffix}").unlink(missing_ok=True)
+                (target_dir / f"{unit}.{suffix}").unlink(missing_ok=True)
         run("daemon-reload")
         print("removed the usage database timers; the database and its backups stay")
         return 0
@@ -325,7 +374,7 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--db", type=Path, default=Path(os.environ.get("OC_USAGE_DB", DEFAULT_DB)))
     sub = parser.add_subparsers(dest="command", required=True)
-    command = sub.add_parser("timers", help="the systemd user timers that keep the database filling and backed up")
+    command = sub.add_parser("timers", help="the systemd system timers that keep the database filling and backed up")
     group = command.add_mutually_exclusive_group()
     group.add_argument("--install", action="store_true", help="write and start the three timers (safe to rerun)")
     group.add_argument("--uninstall", action="store_true", help="stop and remove them; the data stays")
@@ -368,8 +417,6 @@ def main(argv=None):
             command.add_argument("--no-history", action="store_true", help="skip the full originals and History")
         if name == "build":
             command.add_argument("--tap", type=Path, default=TAP)
-            command.add_argument("--billing", type=Path, default=BILLING,
-                                 help="billing-identity day files (the plugin's per-request credential records)")
             command.add_argument("--proxy-log", type=Path, default=PROXY_LOG,
                                  help="the payload proxy's request log (requests.jsonl and its rotation)")
             command.add_argument("--guard-journal", type=Path, default=GUARD_JOURNAL,
