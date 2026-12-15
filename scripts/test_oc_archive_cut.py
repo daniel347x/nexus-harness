@@ -48,13 +48,13 @@ class ArchiveCut(unittest.TestCase):
                         rows = [{"uuid": "earlier", "name": A.EARLIER_WORKING}]
                     return json.dumps({"success": True, "rows": rows})
                 if verb == "dock.create":
-                    assert params["record_kind"] == "scope"
+                    assert "record_kind" not in params
                     detail = {"root_node_ids": ["dock"]}
                 if verb == "point.assign_id":
-                    assert params["record_kind"] == "scope" and params["ap_id"] == "auto"
+                    assert "record_kind" not in params and params["ap_id"] == "auto"
                     detail = {"ap_id": "[ap:DOCK]"}
                 if verb == "etch":
-                    assert params["record_kind"] == "note" and params["nodes"][0]["ap_id"] == "auto"
+                    assert "record_kind" not in params and params["nodes"][0]["ap_id"] == "auto"
                     detail = {"root_node_ids": ["earlier"]}
                 if verb == "move" and self.fail and params["parent_handle"] == "earlier":
                     return json.dumps({"success": False, "error": "test failure"})

@@ -699,7 +699,7 @@ class CountingWorkflowy:
             title = params.get("name") or params.get("topic")
             note = params.get("content", params.get("description", ""))
             if verb == "dock.create":
-                assert params["record_kind"] == "scope" and params.get("local") is True
+                assert "record_kind" not in params and params.get("local") is True
                 title += " #wfy-ns--local"
             for tag in params.get("tags") or ():
                 title += " #" + tag.lstrip("#")

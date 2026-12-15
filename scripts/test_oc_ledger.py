@@ -440,7 +440,7 @@ def test_bundle_with_parent_captures_then_appends_the_promotion_citing_the_ack(w
     code, wf, out, _ = write(capsys, action="bundle", groups=["N08"], parent="[ap:DOCK01]", actor="T")
     assert code == 0
     assert wf.calls[0] == ("anchor.point.capture", {
-        "parent_handle": "[ap:DOCK01]", "ap_id": "auto", "record_kind": "note",
+        "parent_handle": "[ap:DOCK01]", "ap_id": "auto",
         "name": "Ledger items · 🧪 Test program · BR-01, BR-02, BR-03",
         "content": "← [ap:PROG01] BR-01, BR-02, BR-03\n\n- **BR-01** · HARDENING · summary 1 · held: until N08\n"
                    "- **BR-02** · HARDENING · summary 2 · held: until N08\n"

@@ -2131,17 +2131,17 @@ class Runtime:
     def children(self, handle) -> list[dict]:
         return asyncio.run(self._children(handle))
 
-    async def _capture(self, parent, name, note, *, record_kind="note"):
+    async def _capture(self, parent, name, note):
         from oc_common import WorkflowyHTTP
         from oc_seal import capture
         async with WorkflowyHTTP() as wf:
-            handle, error = await capture(wf, parent, name, note, record_kind=record_kind)
+            handle, error = await capture(wf, parent, name, note)
         if error:
             raise RuntimeError(error)
         return handle
 
-    def capture(self, parent, name, note, *, record_kind="note") -> str:
-        return asyncio.run(self._capture(parent, name, note, record_kind=record_kind))
+    def capture(self, parent, name, note) -> str:
+        return asyncio.run(self._capture(parent, name, note))
 
     async def _append(self, handle, text, separator):
         from oc_common import WorkflowyHTTP
@@ -2176,7 +2176,7 @@ class Runtime:
         async with WorkflowyHTTP() as wf:
             reply = await wf.call("anchor", "dock.create",
                                   {"parent_handle": parent, "topic": topic, "description": description,
-                                   "local": True, "ap_id": "auto", "record_kind": "note"})
+                                   "local": True, "ap_id": "auto"})
         value = json.loads(reply) if isinstance(reply, str) else reply
         if not isinstance(value, dict) or value.get("success") is False or value.get("error"):
             raise RuntimeError(f"Evidence Dock creation was not acknowledged: {str(reply)[:300]}")
@@ -3762,7 +3762,7 @@ def write_report(store: RelayRun, runtime: Runtime, outcome: dict) -> str:
             _, existing = runtime.read(child["uuid"])
             if existing.strip() == note.strip():
                 return child["uuid"]
-    return runtime.capture(state["series"], title, note, record_kind="report")
+    return runtime.capture(state["series"], title, note)
 
 
 def evaluation_pointers(leg: dict) -> list:
@@ -4035,7 +4035,7 @@ def publish_compact_report(store: RelayRun, runtime: Runtime, state: dict, outco
                 prior = relay_identity(existing, "series_report") or {}
                 if (prior.get("report") or {}).get("key") == key:
                     raise RuntimeError(f"Summary publication conflict: {key} has a different body")
-    return runtime.capture(state["series"], title, note, record_kind="report")
+    return runtime.capture(state["series"], title, note)
 
 
 def evaluation_check_selection(runtime: Runtime, state: dict, leg: dict, number: int) -> dict:
@@ -4877,7 +4877,7 @@ def prepare_next(store: RelayRun, runtime: Runtime) -> int | None:
                     break
             except FormError:
                 pass
-    socket = socket or runtime.capture(state["series"], title, note, record_kind="socket")
+    socket = socket or runtime.capture(state["series"], title, note)
     leg = {"leg": h["leg"], "socket": socket, "header": h, "session": None, "phase": "prepared",
            "agent": None, "start": None, "end": None, "checks": []}
     store.writer.open_leg(

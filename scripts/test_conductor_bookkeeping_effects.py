@@ -831,7 +831,7 @@ def test_full_step_commits_rows_before_human_mirrors_and_keeps_w4d_ownership(tmp
     env.wf.rows[PAGE]["note"] = page(run)
     call, observed = env.wf.call, []
     async def boundary(family, verb, params, **kwargs):
-        if verb == "point.capture" and params.get("record_kind") == "human":
+        if verb == "point.capture" and "prog-human" in (params.get("tags") or ()):
             assert RowsStore.get_row(env.store, P, OLD)["version"] == 1
             assert RowsStore.get_ledger_item(env.store, P, "owed-1")["status"] == "open"
             observed.append("SQLite facts preceded the human projection.")

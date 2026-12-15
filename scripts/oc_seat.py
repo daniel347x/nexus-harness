@@ -3283,8 +3283,7 @@ def fork_receipt(*, title: str, sid: str, forklift: bool, session: str) -> str |
             tags = [RESULT_TAG, FORKLIFT_TAG if forklift else FORK_RESULT_TAG]
             reply = note_json(await wf.call("anchor", "point.capture", {
                 "parent_handle": dock, "name": fork_receipt_name(title, forklift),
-                "content": fork_receipt_stub(title, sid, forklift), "ap_id": "auto", "tags": tags,
-                "record_kind": "socket"})) or {}
+                "content": fork_receipt_stub(title, sid, forklift), "ap_id": "auto", "tags": tags})) or {}
             ap = (reply.get("detail") or {}).get("ap_id") or reply.get("ap_id")
             if reply.get("success") is False or not re.fullmatch(r"\[ap:[A-Z0-9]+\]", str(ap or "")):
                 raise RuntimeError(f"the capture returned no AP-ID: {json.dumps(reply)[:160]}")
@@ -3449,7 +3448,7 @@ def cmd_report(a: argparse.Namespace) -> int:
             if not no_human and not child:
                 ack = _wf_ack(await wf.call("anchor", "point.capture", {
                     "parent_handle": receipt, "name": f"🗣️ For the human · {title}", "tags": ["prog-human"],
-                    "ap_id": "auto", "content": f"{human}\n\nFull record → {receipt}", "record_kind": "human",
+                    "ap_id": "auto", "content": f"{human}\n\nFull record → {receipt}",
                 }))
                 ap = (ack.get("detail") or {}).get("ap_id") or ack.get("ap_id")
                 from engine.seats.forks import _ap

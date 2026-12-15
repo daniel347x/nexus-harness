@@ -830,7 +830,7 @@ async def ledgers_write(a: argparse.Namespace) -> int:
             prog_name = _ledger_text(re.sub(r"\s+#\S+", "", bare(led["program"])), 60)
             title = a.name or f"Ledger items · {prog_name} · {_ledger_text(', '.join(i['id'] for i in chosen), 60)}"
             ack = await jcall(wf, "anchor", "point.capture", {
-                "parent_handle": a.parent, "name": title, "content": markdown, "ap_id": "auto", "record_kind": "note"})
+                "parent_handle": a.parent, "name": title, "content": markdown, "ap_id": "auto"})
             ap = (ack.get("detail") or {}).get("ap_id")
             created = (ap if ap.startswith("[ap:") else f"[ap:{ap}]") if ap else new_uuid(ack)
             print(f"✅ created {created} under {a.parent}: {title}")

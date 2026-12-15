@@ -1089,7 +1089,6 @@ async def _create_history_dock(wf: Any, program: str) -> str | None:
             "description": _HISTORY_DESCRIPTION,
             "local": True,
             "ap_id": "auto",
-            "record_kind": "scope",
         })
     except Exception as error:
         if _is_archived_error(error):

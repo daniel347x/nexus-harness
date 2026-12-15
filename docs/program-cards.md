@@ -14,7 +14,7 @@ implements a second parser, group rule or pin store.
 ## Card and ownership
 
 One **plain node** is the program root's first child. New cards pass
-`ap_id: 'auto'` and `record_kind: 'card'` at creation; existing AP-less cards remain usable. The ordinary title is
+`ap_id: 'auto'` at creation, with `prog-card` supplied through the tags parameter and no kind argument sent to NEXUS; existing AP-less cards remain usable. The ordinary title is
 `📇 Card · ‹root title without ⚡ QUICK PROGRAM · or PROGRAM ·›`, with `prog-card`
 passed through the **tags parameter**. Discovery checks exact trailing tags on
 all direct children, including completed/suppressed children. With duplicates,

@@ -31,7 +31,7 @@ class NodeWF:
     async def call(self, family, verb, params, **kw):
         self.calls.append((family, verb, copy.deepcopy(params)))
         if verb == "point.capture" and str(params.get("name") or "").startswith(C.ANSWER_TITLE):
-            assert params["record_kind"] == "qa" and params["ap_id"] == "auto"
+            assert "record_kind" not in params and params["ap_id"] == "auto"
             if self.fail_capture:
                 raise RuntimeError("Fixture capture refused")
             handle = f"[ap:ANS{len(self.notes) + 1:03d}]"
@@ -39,7 +39,7 @@ class NodeWF:
             self.parents[handle] = params["parent_handle"]
             return json.dumps({"success": True, "detail": {"ap_id": handle}})
         if verb == "point.capture":
-            assert params["record_kind"] == "log" and params["ap_id"] == "auto"
+            assert "record_kind" not in params and params["ap_id"] == "auto"
             return json.dumps({"success": True, "detail": {"ap_id": "[ap:MARKER]"}})
         if (family, verb) == ("node", "read") and params.get("output_file"):
             note = self.notes[params["node_handle"]]

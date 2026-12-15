@@ -266,7 +266,7 @@ Duplicate YAML keys and unknown envelope keys are malformed input.
 (a list, never embedded in the title). A full create has the one complete
 `dispatch` in `next.dispatch`. A quick create takes its prompt from *For the next
 seat*. A fan-out uses matching `### Job · KEY` subsections there.
-`create` may supply `record_kind` (a word from `config/record_kinds.toml`); the script forwards it unchanged at birth, defaulting to `socket` when omitted.
+`create` may carry `record_kind` (a word from `config/record_kinds.toml`) in an older recipe; it is companion-authored data only and is never forwarded to NEXUS.
 
 Every descriptor may supply `carry: {threads: [id, ...], rules: [...], owed: [...]}`.
 Ids must be live after this page's requested updates and retirements. Omitted or

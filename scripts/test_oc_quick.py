@@ -275,16 +275,16 @@ def full_launch(tmp_path, monkeypatch):
         if verb == "dock.create":
             events.append("root")
             assert params == {"name": "PROGRAM · full test", "parent_handle": "[ap:DOCK01]", "local": True,
-                              "extra_tags": oc_quick.ROOT_TAGS, "record_kind": "program"}
+                              "extra_tags": oc_quick.ROOT_TAGS}
             return {"detail": {"root_node_ids": ["root-uuid"]}}
         if verb == "point.assign_id":
-            assert params["ap_id"] == "auto" and params["record_kind"] == "program"
+            assert params["ap_id"] == "auto" and "record_kind" not in params
             events.append("ap")
             return {"ap_id": "[ap:ROOT01]"}
         if verb == "point.capture":
             captures.append(params)
             which = "job" if len(captures) == 1 else "brief"
-            assert params["ap_id"] == "auto" and params["record_kind"] == ("spec" if which == "job" else "brief")
+            assert params["ap_id"] == "auto" and "record_kind" not in params
             events.append(which)
             return {"ap_id": "[ap:JOB001]" if which == "job" else "[ap:BRIEF1]"}
         assert (family, verb) == ("node", "edit")
@@ -348,11 +348,11 @@ def test_full_launch_writes_records_in_order_and_starts_only_the_init_conductor(
     assert f.events == ["caller", "root", "ap", "job"] + (
         ["brief"] if with_brief else []) + ["queue", "root note", "card", "conductor"]
     assert f.captures[0] == {"parent_handle": "root-uuid", "name": "📋 Job · full test", "content": f.job.read_text(),
-                             "ap_id": "auto", "tags": ["prog-spec--expand"], "record_kind": "spec"}
+                             "ap_id": "auto", "tags": ["prog-spec--expand"]}
     if with_brief:
         assert f.captures[1] == {"parent_handle": "root-uuid",
             "name": "📨 Brief · full test · shape · for -001 · rev 1", "content": f.brief.read_text(),
-            "ap_id": "auto", "tags": ["prog-brief--expand"], "record_kind": "brief"}
+            "ap_id": "auto", "tags": ["prog-brief--expand"]}
     cmd = f.commands[0]
     assert cmd[cmd.index("--name") + 1] == "full test" and "--quick" not in cmd and "--seeded" in cmd
     assert ("--brief" in cmd) == with_brief
@@ -427,8 +427,10 @@ def birth_launch(tmp_path, monkeypatch, _private_engine_store):
                 answer = {"root": dict(root), "children": [dict(row) for row in children],
                           "export_root_children_status": "complete"}
             elif (family, verb) == ("anchor", "point.capture"):
-                kind = params["record_kind"]
-                assert params["ap_id"] == "auto"
+                tags = [str(tag) for tag in params.get("tags") or ()]
+                kind = ("card" if "prog-card" in tags else
+                        "brief" if any(tag.startswith("prog-brief") for tag in tags) else "job")
+                assert params["ap_id"] == "auto" and "record_kind" not in params
                 events.append(kind)
                 if kind == "card" and failure in ("card", "unknown card"):
                     code = "upstream_outcome_unknown" if failure == "unknown card" else "injected"

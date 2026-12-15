@@ -1134,10 +1134,10 @@ def _capture_detail(parent: str, sid: str, name: str, body: str) -> tuple[str, s
                 if p.kind in (p.POSITIONAL_ONLY, p.POSITIONAL_OR_KEYWORD) and p.default is p.empty]
     if len(required) <= 2:
         reply = asyncio.run(oc_steer.record_steer(parent, sid or "", name=name, body=body, worker_socket=parent,
-                                                  is_worker=True, record_kind="qa"))
+                                                  is_worker=True))
     else:
         reply = asyncio.run(oc_steer.record_steer(parent, "", None, sid or "", "", "", "", worker_socket=parent,
-                                                  is_worker=True, name=name, body=body, record_kind="qa"))
+                                                  is_worker=True, name=name, body=body))
     j = note_json(reply)
     if j and j.get("success") is False:
         raise RuntimeError(reply[:160])

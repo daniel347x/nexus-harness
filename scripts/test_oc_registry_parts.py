@@ -120,7 +120,7 @@ class PartsWorkflowy:
         if verb in ("edit", "append_note") and handle in self.frozen:
             return json.dumps({"success": False, "error": {"code": "frozen_target", "message": f"{handle} is frozen"}})
         if verb == "point.capture":
-            assert params["record_kind"] == "log" and params["ap_id"] == "auto"
+            assert "record_kind" not in params and params["ap_id"] == "auto"
             new = f"[ap:ARCH{len([h for h in self.notes if h.startswith('[ap:ARCH')]) + 1:02d}]"
             assert new not in self.notes and family == "anchor" and not params.get("tags")
             self.notes[new], self.names[new] = params["content"], f"{new} {params['name']}"

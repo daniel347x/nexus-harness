@@ -748,7 +748,7 @@ class PartsRuntime(RecordingRuntime):
         self.writes, self.cut, self.lost_ack = [], cut, lost_ack
         self.part_counts = {}
 
-    def capture(self, parent, name, note, *, record_kind="note"):
+    def capture(self, parent, name, note):
         self.writes.append(("capture", name, len(json.dumps(note))))
         return super().capture(parent, name, note)
 

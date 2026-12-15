@@ -60,8 +60,7 @@ async def capture(parent: str, text: str, label: str) -> str:
     from oc_common import WorkflowyHTTP, note_json
     async with WorkflowyHTTP() as wf:
         response = note_json(await wf.call("anchor", "point.capture", {
-            "parent_handle": parent, "name": f"🚨 Run-on tap {label.lower()}", "content": text, "ap_id": "auto",
-            "record_kind": "note"}))
+            "parent_handle": parent, "name": f"🚨 Run-on tap {label.lower()}", "content": text, "ap_id": "auto"}))
     if not response or response.get("success") is not True:
         raise RuntimeError("The tap alert capture was not acknowledged")
     detail = response.get("detail") or response

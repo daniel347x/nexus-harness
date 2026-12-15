@@ -685,7 +685,7 @@ def test_one_clean_seat_answers_from_its_file_and_leaves_the_owner_receipt(tmp_p
     [(params, handle)] = boom.wf.captured
     assert (params["parent_handle"], handle) == ("[ap:MGRDOCK]", "[ap:CAPT0]")
     assert params["name"] == "🧰 Boom answer · Gapless handoff" and params["ap_id"] == "auto"
-    assert params["record_kind"] == "socket"
+    assert "record_kind" not in params
     assert params["content"] == (tmp_path / "run" / "answer-brief.md").read_text(encoding="utf-8")
 
     # The run receipt the owner stores: one row, its files and typed end, and the answer's identities.
@@ -765,7 +765,7 @@ def test_a_blank_answer_file_gets_one_nudge_on_the_same_seat_and_that_turn_is_us
     params, handle = boom.wf.captured[1]
     assert (params["parent_handle"], handle) == ("[ap:CAPT0]", "[ap:CAPT1]")
     assert params["name"] == "🧰 Boom answer · finish the deliverable"
-    assert params["ap_id"] == "auto" and params["record_kind"] == "socket"
+    assert params["ap_id"] == "auto" and "record_kind" not in params
     assert f"Your answerer deliverable at {tmp_path / 'run' / 'answer.md'} is missing or unusable" in params["content"]
     assert "The answer file is blank." in params["content"] and "Write it now." in params["content"]
     assert boom.run["answerCompletionSocket"] == "[ap:CAPT1]"

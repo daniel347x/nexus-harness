@@ -1375,9 +1375,9 @@ def _gathering_action(run, prepared, items):
 
 
 async def _capture_socket(wf, parent, name, content):
-    """Capture one boom socket (gatherer, answerer, finder, nudge or trim) with record_kind socket and ap_id auto."""
+    """Capture one boom socket (gatherer, answerer, finder, nudge or trim) with ap_id auto."""
     reply = await wf.call("anchor", "point.capture", {"parent_handle": parent, "name": name,
-                                                    "content": content, "ap_id": "auto", "record_kind": "socket"})
+                                                    "content": content, "ap_id": "auto"})
     data = json.loads(reply) if isinstance(reply, str) else reply
     handle = (data.get("detail") or {}).get("ap_id") or data.get("ap_id")
     if data.get("success") is False or not re.fullmatch(r"\[ap:[A-Za-z0-9]+\]", str(handle or "")):
@@ -1586,7 +1586,7 @@ def _existing_inputs(run: dict) -> dict:
 #   id=oc-view-research@gather_research,
 #   slice_labels=opc-basic,opc-boom,
 #   kind=ast,
-#   comment=Gather through the shared boom seat lifecycle in both modes. Claim and adopt each ladder seat (each socket captured as record_kind socket); require the owner's manifest render to contain usable evidence, nudge once on a clean missing hand-off and fall back once on failure. A second seat has its own socket manifest and dossier. Return rendered evidence usage and typed incomplete provenance; words never decide success.,
+#   comment=Gather through the shared boom seat lifecycle in both modes. Claim and adopt each ladder seat (each socket captured under its own AP); require the owner's manifest render to contain usable evidence, nudge once on a clean missing hand-off and fall back once on failure. A second seat has its own socket manifest and dossier. Return rendered evidence usage and typed incomplete provenance; words never decide success.,
 # ]
 async def gather_research(run: dict, bundle: dict, *, base=None, packet=None, wf=None, progress=None,
                           target=None) -> dict:

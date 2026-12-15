@@ -634,8 +634,7 @@ async def open_report(wf, *, about: str, name: str, trigger: str, brief: str, hu
     if not typed:                                # identity before the row: the AP is minted, nothing semantic rendered
         try:
             reply = await _call(wf, 'anchor', 'point.capture', {
-                'parent_handle': parent, 'name': TITLE.rstrip(' ·'), 'tags': [TAG], 'ap_id': 'auto',
-                'record_kind': 'human', 'content': FIRST.strip()})
+                'parent_handle': parent, 'name': TITLE.rstrip(' ·'), 'tags': [TAG], 'ap_id': 'auto', 'content': FIRST.strip()})
         except Exception as error:  # noqa: BLE001 — never retried blindly: read back first
             raise Refused(f'the report page capture under {parent} failed or its outcome is unknown ({error}): read '
                           'that page\'s children before running open again; a page already made is taken up with '
