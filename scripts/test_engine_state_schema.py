@@ -408,7 +408,7 @@ def test_only_state_writes_the_three_tables():
         other_modules = [m for m in MODULES if m != "state"]
         assert other_modules == [
             "engine", "seats", "desk", "alloc", "mark", "prog", "relay", "warm",
-            "optimizer", "purge", "supervision", "operations",
+            "optimizer", "purge", "supervision", "operations", "dev_roots", "snapshots",
         ]
         refused_writes = (
             "INSERT INTO programs(id) VALUES ('[ap:P99999]')",
@@ -730,7 +730,7 @@ def test_field_rows_name_each_column_once():
     with DEFAULT_OWNERSHIP_CONFIG.open("rb") as fh:
         data = tomllib.load(fh)
 
-    # P1's 9 B4 jobs + F4's optimizer + Unit 4 4b+4c's engine-alert & infra-watch (12 landed actors).
+    # P1's 9 B4 jobs + F4's optimizer + Unit 4 4b+4c's engine-alert & infra-watch + Unit 7 7i-a's 4 F2 jobs + Unit 4 4c-f5's phone-links (17 landed actors).
     expected_actors = {
         "oc-boom.service": ("job:oc-boom", ["own_failure", "notice"]),
         "oc-allocator-loop.service": ("job:oc-allocator-loop", ["own_failure"]),
@@ -744,11 +744,16 @@ def test_field_rows_name_each_column_once():
         "oc-optimizer.service": ("job:oc-optimizer", ["own_failure", "notice", "scheduled_start", "close"]),
         "oc-engine-alert.service": ("job:oc-engine-alert", ["own_failure", "notice"]),
         "oc-infra-watch.service": ("job:oc-infra-watch", ["own_failure", "notice"]),
+        "oc-history-sweep.service": ("job:oc-history-sweep", ["own_failure", "notice", "purge_sweep"]),
+        "oc-history-capture.service": ("job:oc-history-capture", ["own_failure", "history_capture"]),
+        "oc-engine-retention.service": ("job:oc-engine-retention", ["own_failure", "drop_body"]),
+        "oc-archive-daily.service": ("job:oc-archive-daily", ["own_failure", "notice", "dev_artifacts_clean"]),
+        "oc-phone-links.service": ("job:oc-phone-links", ["own_failure"]),
     }
     raw_actors = data.get("non_session_actors")
-    assert isinstance(raw_actors, list) and len(raw_actors) == 12
+    assert isinstance(raw_actors, list) and len(raw_actors) == 17
     loaded_actors = load_non_session_actors(DEFAULT_OWNERSHIP_CONFIG)
-    assert len(loaded_actors) == 12
+    assert len(loaded_actors) == 17
     assert {u: (row["id"], row["acts"]) for u, row in loaded_actors.items()} == expected_actors
     assert {u for u, row in loaded_actors.items() if "close" in row["acts"]} == {
         "oc-engine-daily.service", "oc-mem-claims.service", "oc-optimizer.service",

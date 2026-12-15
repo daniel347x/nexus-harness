@@ -13,6 +13,7 @@ import pytest
 from engine.keeper import Keeper
 from engine.msg.store import Mail
 from engine.msg.worker import compose_delivered_text
+from engine.purge import schema as purge_schema
 from engine.room import Room
 from engine.state import CoreExtensions, StateRefused
 from engine.state import messages as state_messages
@@ -38,6 +39,7 @@ def _open_store(tmp_path: Path) -> Store:
     store = Store.open(tmp_path / "engine.sqlite3")
     state_schema.ensure(store)
     supervision_schema.ensure(store)
+    purge_schema.ensure(store)
     return store
 
 
