@@ -761,11 +761,20 @@ def _neon_inventory_from_room(reading):
     return [(sid, by_id[sid]) for sid in sorted(by_id)]
 
 
+def _writable_store(candidate):
+    """Return True strictly when candidate is a writable Store (never read_only=True)."""
+    return (
+        candidate is not None
+        and hasattr(candidate, 'write')
+        and not getattr(candidate, 'read_only', False)
+    )
+
+
 # @beacon[
 #   id=opc-history@capture_neon,
 #   slice_labels=opc-history,opc-trim,opc-engine-stores,
 #   kind=ast,
-#   comment=Sole writer of archive.sqlite3 and history_captures for Antigravity/Neon: checks before/after fstat, hashes live bytes, decodes via pure agy_records, commits archive.sqlite3 and verifies readback first, then commits history_captures(status='captured') in Store.write('purge'); ordinary live capture takes history_lock(blocking=False) with zero F_OFD_SETLK, while final purge capture runs under caller-held history_lock and F_OFD_SETLK.,
+#   comment=Sole writer of archive.sqlite3 and history_captures for Antigravity/Neon: checks before/after fstat, hashes live bytes, decodes via pure agy_records, commits archive.sqlite3 and verifies readback first, then commits history_captures(status='captured') via a writable Store (opening dedicated Store.open() closed via ExitStack when reading.store is read-only); ordinary live capture takes history_lock(blocking=False) with zero F_OFD_SETLK, while final purge capture runs under caller-held history_lock and F_OFD_SETLK.,
 # ]
 def capture_neon(
     session_id,
@@ -894,14 +903,16 @@ def capture_neon(
                 f"{key}: archive readback body_sha256 mismatch ({stored_row['body_sha256']} != {expected_body_sha256})",
             )
 
-        engine_store = store
+        engine_store = store if _writable_store(store) else None
         if engine_store is None and reading is not None:
             candidate = getattr(reading, 'store', None)
-            if candidate is not None and hasattr(candidate, 'write'):
+            if _writable_store(candidate):
                 engine_store = candidate
-        if engine_store is None and room is None:
+        if engine_store is None and (room is None or getattr(reading, 'store', None) is not None):
             from engine.store import Store
-            owned_store = Store.open()
+            source_store = store if store is not None else getattr(reading, 'store', None)
+            store_path = getattr(source_store, 'path', None)
+            owned_store = Store.open(store_path) if store_path is not None else Store.open()
             stack.callback(owned_store.close)
             engine_store = owned_store
 
@@ -1497,78 +1508,85 @@ def archive(con, selection, *, sources=None, room=None, settings=None, engine_st
                 except Exception as error:
                     report['source_counts']['antigravity'] += 1
                     failure(key, error)
-        effective_store = engine_store
-        if effective_store is None:
-            candidate_store = getattr(reading, 'store', None)
-            if candidate_store is not None and hasattr(candidate_store, 'write'):
-                effective_store = candidate_store
-        for sid, managed in neon_candidates:
-            key = 'antigravity:' + sid
-            found.add(key)
-            report['source_counts']['antigravity'] += 1
-            core = _program_core(managed['program']) if managed is not None else None
-            if selection.program is not None and core != selection.program:
-                continue
-            tpath = managed.get('transcript_path')
-            if not isinstance(tpath, str) or not tpath.strip():
-                if wanted is not None:
-                    failure(key, NeonCaptureError('capture_source_missing', f'{sid}: transcript_path is not recorded'))
-                continue
-            try:
-                if selection.dry_run:
-                    _, source_size, source_sha256, _ = _read_and_hash_neon_source(tpath, allow_incomplete=True)
-                    decode_native = managed['engine_session_id'] or session_ids.parse_agy_id(sid)
-                    reduced = reduce_antigravity(tpath, engine_session_id=decode_native, host_session_id=sid)
-                    previous = old.get(key)
-                    if previous is not None and previous['witness'] == reduced.witness:
-                        report['unchanged'] += 1
-                    else:
-                        report['written'].append(key)
-                        report['archived'] += 1
+        with ExitStack() as neon_stack:
+            effective_store = engine_store if _writable_store(engine_store) else None
+            if effective_store is None:
+                candidate_store = getattr(reading, 'store', None)
+                if _writable_store(candidate_store):
+                    effective_store = candidate_store
+            for sid, managed in neon_candidates:
+                key = 'antigravity:' + sid
+                found.add(key)
+                report['source_counts']['antigravity'] += 1
+                core = _program_core(managed['program']) if managed is not None else None
+                if selection.program is not None and core != selection.program:
                     continue
-                existing_hc = None
-                if hasattr(reading, 'history_capture'):
-                    hc_ans = reading.history_capture(sid)
-                    if isinstance(hc_ans, dict) and hc_ans.get('ok') is True:
-                        existing_hc = hc_ans.get('data')
-                previous = old.get(key)
-                if previous is not None and existing_hc is not None and existing_hc.get('status') == 'captured':
-                    _, live_size, live_sha256, _ = _read_and_hash_neon_source(tpath, allow_incomplete=True)
-                    if (
-                        existing_hc.get('source_path') == tpath
-                        and existing_hc.get('source_size') == live_size
-                        and existing_hc.get('source_sha256') == live_sha256
-                        and existing_hc.get('archive_key') == key
-                        and existing_hc.get('body_sha256') == previous['body_sha256']
-                    ):
-                        report['unchanged'] += 1
+                tpath = managed.get('transcript_path')
+                if not isinstance(tpath, str) or not tpath.strip():
+                    if wanted is not None:
+                        failure(key, NeonCaptureError('capture_source_missing', f'{sid}: transcript_path is not recorded'))
+                    continue
+                try:
+                    if selection.dry_run:
+                        _, source_size, source_sha256, _ = _read_and_hash_neon_source(tpath, allow_incomplete=True)
+                        decode_native = managed['engine_session_id'] or session_ids.parse_agy_id(sid)
+                        reduced = reduce_antigravity(tpath, engine_session_id=decode_native, host_session_id=sid)
+                        previous = old.get(key)
+                        if previous is not None and previous['witness'] == reduced.witness:
+                            report['unchanged'] += 1
+                        else:
+                            report['written'].append(key)
+                            report['archived'] += 1
                         continue
-                cap = capture_neon(
-                    sid,
-                    source_path=tpath,
-                    engine_session_id=managed.get('engine_session_id'),
-                    con=con,
-                    settings=settings,
-                    room=reading,
-                    store=effective_store,
-                    caller=recorded_by,
-                    under_purge_lock=False,
-                    _session_locked=False,
-                    _acquire_lock=False,
-                    session_row=managed,
-                    chosen_name=names.get(sid),
-                    allow_incomplete=True,
-                )
-                if cap['written']:
-                    report['archived'] += 1
-                    report['written'].append(key)
-                else:
-                    report['unchanged'] += 1
-            except HistoryBusy:
-                report['deferred'].append(key)
-                report['skipped'] += 1
-            except Exception as error:
-                failure(key, error)
+                    existing_hc = None
+                    if hasattr(reading, 'history_capture'):
+                        hc_ans = reading.history_capture(sid)
+                        if isinstance(hc_ans, dict) and hc_ans.get('ok') is True:
+                            existing_hc = hc_ans.get('data')
+                    previous = old.get(key)
+                    if previous is not None and existing_hc is not None and existing_hc.get('status') == 'captured':
+                        _, live_size, live_sha256, _ = _read_and_hash_neon_source(tpath, allow_incomplete=True)
+                        if (
+                            existing_hc.get('source_path') == tpath
+                            and existing_hc.get('source_size') == live_size
+                            and existing_hc.get('source_sha256') == live_sha256
+                            and existing_hc.get('archive_key') == key
+                            and existing_hc.get('body_sha256') == previous['body_sha256']
+                        ):
+                            report['unchanged'] += 1
+                            continue
+                    if effective_store is None and getattr(reading, 'store', None) is not None:
+                        from engine.store import Store
+                        store_path = getattr(reading.store, 'path', None)
+                        owned_store = Store.open(store_path) if store_path is not None else Store.open()
+                        neon_stack.callback(owned_store.close)
+                        effective_store = owned_store
+                    cap = capture_neon(
+                        sid,
+                        source_path=tpath,
+                        engine_session_id=managed.get('engine_session_id'),
+                        con=con,
+                        settings=settings,
+                        room=reading,
+                        store=effective_store,
+                        caller=recorded_by,
+                        under_purge_lock=False,
+                        _session_locked=False,
+                        _acquire_lock=False,
+                        session_row=managed,
+                        chosen_name=names.get(sid),
+                        allow_incomplete=True,
+                    )
+                    if cap['written']:
+                        report['archived'] += 1
+                        report['written'].append(key)
+                    else:
+                        report['unchanged'] += 1
+                except HistoryBusy:
+                    report['deferred'].append(key)
+                    report['skipped'] += 1
+                except Exception as error:
+                    failure(key, error)
         for key in sorted((wanted or set()) - found):
             failure(key, FileNotFoundError('no native byte source for ' + key))
     report['duration_seconds'] = time.perf_counter() - start

@@ -213,12 +213,21 @@ def _room_error_code(answer):
     return None
 
 
+def _writable_store(candidate):
+    """Return True strictly when candidate is a writable Store (never read_only=True)."""
+    return (
+        candidate is not None
+        and hasattr(candidate, 'write')
+        and not getattr(candidate, 'read_only', False)
+    )
+
+
 def _open_store_and_room(stack, *, room=None, store=None):
     """Resolve (engine_store, reading_room), closing anything opened here via ExitStack."""
-    engine_store = store
+    engine_store = store if _writable_store(store) else None
     if engine_store is None and room is not None:
         candidate = getattr(room, 'store', None)
-        if candidate is not None and hasattr(candidate, 'write'):
+        if _writable_store(candidate):
             engine_store = candidate
     reading = room
     if reading is None:
@@ -227,18 +236,21 @@ def _open_store_and_room(stack, *, room=None, store=None):
             reading = Room.over(engine_store)
         else:
             from engine.store import Store
-            owned_store = Store.open()
+            store_path = getattr(store, 'path', None) if store is not None else None
+            owned_store = Store.open(store_path) if store_path is not None else Store.open()
             stack.callback(owned_store.close)
             engine_store = owned_store
             reading = Room.over(owned_store)
     return engine_store, reading
 
 
-def _ensure_store(stack, engine_store):
-    if engine_store is not None:
+def _ensure_store(stack, engine_store, *, room=None):
+    if _writable_store(engine_store):
         return engine_store
     from engine.store import Store
-    owned = Store.open()
+    source_store = engine_store if engine_store is not None else getattr(room, 'store', None)
+    store_path = getattr(source_store, 'path', None)
+    owned = Store.open(store_path) if store_path is not None else Store.open()
     stack.callback(owned.close)
     return owned
 
@@ -2948,7 +2960,7 @@ def sweep_purges(
         if not initial_active:
             return result
 
-        engine_store = _ensure_store(stack, engine_store)
+        engine_store = _ensure_store(stack, engine_store, room=reading)
         if con is None:
             history.seed_missing(settings)
             con = history.open_archive(settings.archive_path)
@@ -3178,7 +3190,7 @@ def purge_one(
 
     with ExitStack() as stack:
         engine_store, reading = _open_store_and_room(stack, room=room, store=store)
-        engine_store = _ensure_store(stack, engine_store)
+        engine_store = _ensure_store(stack, engine_store, room=reading)
         if require_caller:
             caller_id = _attested_session_caller(engine_store, caller=caller, env=env)
         else:
@@ -3304,7 +3316,7 @@ def replan_purge(target, *, room=None, store=None, caller=None, env=None, requir
     norm_target = _normalize_target(target)
     with ExitStack() as stack:
         engine_store, reading = _open_store_and_room(stack, room=room, store=store)
-        engine_store = _ensure_store(stack, engine_store)
+        engine_store = _ensure_store(stack, engine_store, room=reading)
         if require_caller:
             _attested_session_caller(engine_store, caller=caller, env=env)
         with engine_store.write('purge') as tx:
@@ -3738,10 +3750,10 @@ def restore_purged(
         return _log_restore(result, settings)
 
     with ExitStack() as stack:
-        engine_store = store
+        engine_store = store if _writable_store(store) else None
         if engine_store is None and room is not None:
             candidate = getattr(room, 'store', None)
-            if candidate is not None and hasattr(candidate, 'write'):
+            if _writable_store(candidate):
                 engine_store = candidate
         reading = room
         if reading is None and engine_store is not None:
@@ -3749,7 +3761,7 @@ def restore_purged(
             reading = Room.over(engine_store)
 
         if require_caller:
-            engine_store = _ensure_store(stack, engine_store)
+            engine_store = _ensure_store(stack, engine_store, room=reading)
             if reading is None:
                 from engine.room import Room
                 reading = Room.over(engine_store)
@@ -3808,6 +3820,7 @@ def restore_purged(
                     'not_imported': [],
                 })
                 return _log_restore(result, settings)
+            engine_store = _ensure_store(stack, engine_store, room=reading)
             return _restore_from_f2_purge(
                 purge_row,
                 con=con,

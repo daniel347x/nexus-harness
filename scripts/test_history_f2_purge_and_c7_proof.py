@@ -1808,3 +1808,53 @@ def test_compact_month_guard_cli_batch_modes_and_sweep_blocking_attestation(env,
     observed_flock_modes.clear()
     history.sweep(env.con, env.settings, **sweep_extra)
     assert observed_flock_modes and all((m & fcntl.LOCK_NB) != 0 for m in observed_flock_modes[:2])
+
+
+def test_wo1_readonly_room_open_without_store_succeeds_in_purge_one_and_sweep_purges(env, tmp_path):
+    """WO-1 (F24): passing real Room.open() (read_only=True) with store=None to sweep_purges
+    and purge_one opens a dedicated writable Store instead of raising WriteRefused."""
+    from engine.room import Room as RealRoom
+
+    # 1. Seed a closed Claude session for sweep_purges (plan + purge) using real Room.open().
+    native_sw = _uuid(901)
+    sid_sw = 'cc-' + native_sw
+    tpath_sw = _write_jsonl(env.claude_projects / 'wo1-sw' / f'{native_sw}.jsonl', _claude_records('wo1 sw'))
+    env.insert_session(sid_sw, engine='claude', transcript_path=str(tpath_sw), run_dir=None)
+    env.close_via_x6(sid_sw)
+
+    # 2. Seed a second closed Claude session for explicit purge_one using real Room.open().
+    native_one = _uuid(902)
+    sid_one = 'cc-' + native_one
+    tpath_one = _write_jsonl(env.claude_projects / 'wo1-one' / f'{native_one}.jsonl', _claude_records('wo1 one'))
+    env.insert_session(sid_one, engine='claude', transcript_path=str(tpath_one), run_dir=None)
+    env.close_via_x6(sid_one)
+
+    ro_room = RealRoom.open()
+    try:
+        assert getattr(ro_room.store, 'read_only', False) is True
+        # Explicit purge_one with read-only Room.open() and store=None
+        res_one = trim.purge_one(
+            sid_one,
+            **env.sweep_kwargs(
+                room=ro_room,
+                store=None,
+                env={'OPENCODE_SESSION_ID': env.caller_id},
+            ),
+            require_caller=True,
+        )
+        assert res_one['ok'] is True and res_one['outcome'] == 'purged'
+        assert not tpath_one.exists()
+
+        # Automatic sweep_purges with read-only Room.open() and store=None
+        sw1 = trim.sweep_purges(**env.sweep_kwargs(room=ro_room, store=None))
+        assert sw1['failures'] == []
+        assert [p['target'] for p in sw1['planned']] == [sid_sw]
+        assert sw1['notice_key'] is not None
+        env.mark_notice(sw1['notice_key'], 'passed')
+
+        sw2 = trim.sweep_purges(**env.sweep_kwargs(room=ro_room, store=None))
+        assert sw2['failures'] == []
+        assert [p['target'] for p in sw2['purged']] == [sid_sw]
+        assert not tpath_sw.exists()
+    finally:
+        ro_room.store.close()
