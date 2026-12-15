@@ -311,9 +311,9 @@ def next_manager_session(stamped=(), *, room=None):
     if not answer.get('ok'):
         raise ReaderError(503, 'read-failure',
                           f"Room.seat('role:primary') answered {answer.get('code') or 'no envelope'}")
-    holder = (answer.get('data') or {}).get('holder')
-    if isinstance(holder, dict) and type(holder.get('seat_number')) is int:
-        numbers.append(int(holder['seat_number']))
+    data = answer.get('data') or {}
+    if isinstance(data, dict) and type(data.get('seat_number')) is int:
+        numbers.append(int(data['seat_number']))
     for value in stamped:
         text = str(value).strip() if value is not None else ''
         if re.fullmatch(r'[0-9]{1,6}', text):
@@ -372,19 +372,17 @@ def _validated_choices(model, effort, backend='claude'):
 #   id=opc-pane@launch_new_manager,
 #   slice_labels=opc-pane,opc-manager,opc-host-callers,opc-agents-prompts,
 #   kind=ast,
-#   comment=One New Manager as a thin attested wrapper over U2-P5's I-6 case-4 manager start: it validates the browser UUID, name, model and typed number and stamps the display name, then calls the injected start act with exactly those facts. The legacy manager launcher, host client and host start are gone; when U2-P5's start entry is absent the wrapper refuses by name and launches nothing.,
+#   comment=One New Manager as a thin attested wrapper over F4's oc_seat.launch_manager_session (U2-P5 / I-6 case 4): validates the browser UUID, name, model, effort and optional typed number, stamps the display name, and delegates directly to oc_seat.launch_manager_session (or an injected start callable in unit tests), mapping SeatError cleanly.,
 # ]
 def launch_new_manager(*, native_uuid, name, model, effort, names, manager_session=None,
-                       backend='claude', start=None, first_input=None):
-    """One fresh Manager through U2-P5's I-6 case-4 start; nothing is sent.
+                       backend='claude', start=None, first_input=None, door=None,
+                       store=None, room=None, host=None, env=None, catalog=None):
+    """One fresh Manager through F4's published `oc_seat.launch_manager_session` (I-6 case 4).
 
-    ``start`` is U2-P5's manager-start act, injected by its owner: it receives
-    ``native_uuid``, ``name``, ``model``, ``effort``, ``manager_session`` and ``first_input`` and
-    returns the act's own answer (``session``, ``seat``, ``seat_number``, ``record`` with its
-    ``native_uuid``/``generation``/``state``, and ``warnings``). That Python entry does not exist
-    on this base (Wave 18 Unit 2), so the default refuses by name rather than retaining
-    ``claude_manager_headless.run_launch`` or starting a host: a repeated or lost-reply press is
-    keyed by the browser's UUID at that same act, never by a second launch path here.
+    When ``start`` is injected (unit tests), calls it directly with ``native_uuid``, ``name``,
+    ``model``, ``effort``, ``manager_session`` and ``first_input``. Otherwise delegates to
+    ``oc_seat.launch_manager_session`` with ``m1_key=f'app:new-manager:{native_uuid}'``,
+    ``no_wait=True``, ``attested_app_start=True`` and the caller's verified Dan ``door``.
     """
     if not isinstance(native_uuid, str) or not native_uuid:
         raise ReaderError(400, 'schema', 'a canonical native UUID is required')
@@ -404,17 +402,57 @@ def launch_new_manager(*, native_uuid, name, model, effort, names, manager_sessi
             raise ReaderError(400, 'schema', 'managerSession must be a Manager-Session number (e.g. 364 or 364-a)')
     model, effort = _validated_choices(model, effort, backend=backend)
     sid = ('agy-' if backend == 'antigravity' else 'cc-') + native_uuid
-    if start is None:
-        raise ReaderError(503, 'unavailable',
-                          "U2-P5's manager start (I-6 case 4) has no Python entry at this base; "
-                          'nothing was launched')
+
+    def _default_start(**_kwargs):
+        import oc_backend
+        import oc_seat
+        from engine.room import Room
+        from engine.store import Store
+
+        owned = store is None
+        target_store = Store.open() if owned else store
+        try:
+            target_room = room if room is not None else Room.over(target_store)
+            number = int(stamped_session) if stamped_session and stamped_session.isdigit() else None
+            body = first_input if isinstance(first_input, str) and first_input else FirstMessages().get()['manager']
+            try:
+                return oc_seat.launch_manager_session(
+                    store=target_store,
+                    room=target_room,
+                    engine=backend,
+                    body=body,
+                    m1_key=f'app:new-manager:{native_uuid}',
+                    model=model,
+                    variant=effort,
+                    title=clean,
+                    number=number,
+                    no_wait=True,
+                    attested_app_start=True,
+                    door=door,
+                    env=env,
+                    catalog=catalog,
+                    host=host,
+                )
+            except oc_backend.SeatError as err:
+                code = getattr(err, 'code', None) or 'refused'
+                http_code = (
+                    403 if code in ('dan_door_required', 'door_required', 'not_attested', 'no_authority', 'act_not_listed')
+                    else 400 if code in ('invalid_argument', 'invalid_door')
+                    else 409
+                )
+                raise ReaderError(http_code, code, str(err)) from err
+        finally:
+            if owned:
+                target_store.close()
+
+    runner = start if start is not None else _default_start
     if stamped_session is not None:
         names.set(sid, clean, manager_session=stamped_session)
     else:
         names.set(sid, clean)  # the row shows its name from its very first appearance
     try:
-        result = start(native_uuid=native_uuid, name=clean, model=model, effort=effort,
-                       manager_session=stamped_session, first_input=first_input)
+        result = runner(native_uuid=native_uuid, name=clean, model=model, effort=effort,
+                        manager_session=stamped_session, first_input=first_input)
     except ReaderError:
         raise
     except (RuntimeError, ValueError) as error:
@@ -426,7 +464,9 @@ def launch_new_manager(*, native_uuid, name, model, effort, names, manager_sessi
     record_uuid = record.get('native_uuid') if isinstance(record, dict) else None
     if not isinstance(result, dict) or record_uuid not in (None, native_uuid):
         raise ReaderError(502, 'reply-mismatch', 'the start answered a different session; re-read the session list')
-    return {'executionId': result.get('session') or sid, 'uuid': native_uuid, 'name': clean,
+    session_id = result.get('session') or sid
+    return {'executionId': session_id, 'sid': session_id, 'session_id': session_id,
+            'session': session_id, 'uuid': native_uuid, 'name': clean,
             'generation': record.get('generation') if isinstance(record, dict) else None,
             'state': record.get('state') if isinstance(record, dict) else None,
             'seat': result.get('seat'), 'seatNumber': result.get('seat_number'),

@@ -28,9 +28,33 @@ if str(SCRIPTS) not in sys.path:
     sys.path.insert(0, str(SCRIPTS))
 
 from claude_headless.accounts import (  # noqa: E402
-    account_labels, resolve_account, selected_account, valid_label,
+    enrolled_entries, read_registry, resolve_account, valid_label,
 )
 from engine.room import Room  # noqa: E402
+from engine.state import StateRefused  # noqa: E402
+from engine.store import Store  # noqa: E402
+
+
+def account_labels():
+    """Enrolled Claude account labels from the one enrollment registry."""
+    return [entry['label'] for entry in enrolled_entries(read_registry(allow_missing=True))]
+
+
+def selected_account():
+    """Current Claude new-work login selection row from Room.login_selection(), or {}."""
+    room = Room.open()
+    try:
+        answer = room.login_selection()
+    finally:
+        room.store.close()
+    if not isinstance(answer, dict) or answer.get('ok') is not True:
+        error = answer.get('error') if isinstance(answer, dict) else None
+        message = (error.get('message') if isinstance(error, dict) else None) or (
+            answer.get('message') if isinstance(answer, dict) else None
+        )
+        raise AccountError(503, 'unavailable', f'Room.login_selection() answered: {message or "no reading"}')
+    data = answer.get('data')
+    return dict(data) if isinstance(data, dict) else {}
 
 SCHEMA_VERSION = 1
 BACKEND = 'claude-accounts'
@@ -127,13 +151,16 @@ def public_status(payload):
     if not isinstance(selected, dict):
         selected = {}
     health = payload.get('logins') if isinstance(payload.get('logins'), dict) else {}
-    overall = health.get('status') if health.get('status') in LOGIN_OVERALL else 'unknown'
+    raw_overall = health.get('enrollment_status') if 'enrollment_status' in health else health.get('status')
+    overall = raw_overall if raw_overall in LOGIN_OVERALL else 'unknown'
     health_rows = {}
     for row in health.get('accounts') or []:
         if isinstance(row, dict) and _label(row.get('label')) is not None:
             health_rows[row['label']] = row
     signins = {}
-    for row in (payload.get('signins') or {}).get('signins') or []:
+    signins_payload = payload.get('signins') if isinstance(payload.get('signins'), dict) else {}
+    signin_items = signins_payload.get('items') if 'items' in signins_payload else signins_payload.get('signins')
+    for row in signin_items or []:
         if isinstance(row, dict) and _label(row.get('label')) is not None:
             signins[row['label']] = row.get('signed_in_at')
     source = payload.get('accounts') or []
@@ -175,7 +202,11 @@ def public_status(payload):
         matching['identity']['email'] = email[:200]
     epoch = _epoch_of(selected.get('epoch'))
     if epoch is None:
+        epoch = _epoch_of(selected.get('version'))
+    if epoch is None:
         epoch = _epoch_of(payload.get('epoch'))
+    if epoch is None:
+        epoch = _epoch_of(payload.get('version'))
     identity = _public_identity(selected.get('identity')) or _public_identity(selected)
     if matching and matching['identity']:
         identity = {**matching['identity'], **identity}   # the folder's plan fills in for the selector's email
@@ -213,12 +244,10 @@ def _core_status():
 
 
 def _commit_default(label):
-    """Choose the new-work default through Unit 3's one selector writer, read lazily at the press.
+    """Choose the new-work default through Unit 3's sole F1 selector writer (`commit_selection`).
 
-    The act is ``claude_headless.accounts.commit_selection`` itself (the sole selector writer); this
-    module reads the selector once to answer ``changed`` truthfully, then calls that writer with the
-    core's own ``default_only`` kind. A checkout without the writer refuses by name instead of using a
-    private selector path or another accounts helper.
+    Reads the current `login_selection` row once to obtain `expected_version` and report `changed`
+    truthfully, then invokes `claude_headless.accounts.commit_selection` inside `Store.write('login')`.
     """
     from claude_headless import accounts as core
     commit = getattr(core, 'commit_selection', None)
@@ -228,10 +257,23 @@ def _commit_default(label):
                            '(Unit 3 expected); the new-work default was not changed')
     account = resolve_account(label)
     current = selected_account()
-    if all(current.get(key) == account.get(key) for key in ('label', 'config_dir', 'identity')):
+    compare_keys = tuple(k for k in ('label', 'config_dir', 'identity', 'scope') if k in account)
+    if current and all(current.get(key) == account.get(key) for key in compare_keys):
         return {'changed': False, 'account': current}
-    committed = commit(account, selection_kind='default_only')
-    return {'changed': True, 'account': committed}
+    raw_version = current.get('version') if isinstance(current, dict) else None
+    if raw_version is None and isinstance(current, dict):
+        raw_version = current.get('epoch')
+    expected_version = int(raw_version) if type(raw_version) is int and raw_version >= 0 else 0
+    store = Store.open()
+    try:
+        committed = commit(account, expected_version, store=store, selected_by='app:oc-manager-app')
+    except StateRefused as error:
+        raise AccountError(409, error.code, str(error)) from None
+    finally:
+        store.close()
+    saved = committed.get('selection') if isinstance(committed, dict) and isinstance(committed.get('selection'), dict) else committed
+    changed = bool(committed.get('changed', True)) if isinstance(committed, dict) else True
+    return {'changed': changed, 'account': saved}
 
 
 class AccountSwitch:
@@ -292,7 +334,7 @@ class AccountSwitch:
     #   id=opc-pane@AccountSwitch.use,
     #   slice_labels=opc-pane,
     #   kind=ast,
-    #   comment=One default-only selection through Unit 3's one selector writer, commit_selection, imported and called lazily at the press with the core's own default_only kind; a checkout without that writer refuses 503 by name. This module only reads the selector to answer changed truthfully; running generations and live owners keep their login, and no restart is requested or waited for.,
+    #   comment=One default-only selection through Unit 3's sole F1 selector writer (claude_headless.accounts.commit_selection via Store.write('login')), passing expected_version from Room.login_selection() and selected_by='app:oc-manager-app'; running generations keep their login and no restart is requested.,
     # ]
     def use(self, label):
         """Choose the new-work default through the one core act; no restart follows."""
@@ -300,6 +342,8 @@ class AccountSwitch:
             raise AccountError(400, 'schema', 'the account label must be a short lowercase name')
         try:
             result = self.use_selection(label)
+        except StateRefused as error:
+            raise AccountError(409, error.code, str(error)) from None
         except ValueError as error:
             raise AccountError(409, 'conflict', str(error)) from None
         except RuntimeError as error:
@@ -308,7 +352,10 @@ class AccountSwitch:
         if not isinstance(account, dict) or _label(account.get('label')) is None:
             raise AccountError(503, 'unavailable', 'the selection answered without its chosen account')
         identity = _public_identity(account.get('identity')) or _public_identity(account)
-        selected_public = {'label': account['label'], 'epoch': _epoch_of(account.get('epoch')),
+        epoch = _epoch_of(account.get('epoch'))
+        if epoch is None:
+            epoch = _epoch_of(account.get('version'))
+        selected_public = {'label': account['label'], 'epoch': epoch,
                            'identity': identity}
         return {'schemaVersion': SCHEMA_VERSION, 'backend': BACKEND, 'status': 'ready', 'available': True,
                 'selected': selected_public, 'default_for_new_work': selected_public,

@@ -61,6 +61,7 @@ from claude_reader import ClaudeReader, ReaderError, envelope
 from cloudflare_access import AccessDenied, AccessVerifier
 import desk_history
 import dictation
+from engine.app import pairings
 from engine.mark import MarkStore
 from engine.mark import MarkMigrationPendingError
 from engine.room import Room
@@ -81,7 +82,8 @@ import note_context
 import view_writer
 import note_saves
 import note_writer
-from oc_client import OPENCODE_BASE, auth_header
+from oc_client import auth_header
+import transport_routes
 from opencode_conversation import OpenCodeConversation
 import pane_program_cards
 from pane_sampler import PaneSampler
@@ -152,6 +154,36 @@ def room_error_code(answer):
     return answer.get("code") or (error.get("code") if isinstance(error, dict) else None)
 
 
+def _state_refused_status(code):
+    """Map core/F4 refusal codes to exact HTTP status codes without swallowing or widening."""
+    if code in ("cloudflare_access_required", "dan_door_required", "door_required",
+                "not_attested", "no_authority", "act_not_listed"):
+        return 403
+    if code in ("pairing_code_unknown", "not_found", "no_session_row"):
+        return 404
+    if code in ("invalid_argument", "invalid_door"):
+        return 400
+    return 409
+
+
+def _seat_error_to_reader(error):
+    """Translate an oc_backend.SeatError into a named ReaderError preserving its exact code."""
+    code = getattr(error, "code", None) or "seat_error"
+    if code in ("cloudflare_access_required", "dan_door_required", "door_required",
+                "not_attested", "no_authority", "act_not_listed"):
+        http_code = 403
+    elif code in ("not_found", "no_session_row"):
+        http_code = 404
+    elif code in ("invalid_argument", "invalid_door"):
+        http_code = 400
+    elif code in ("primary_already_seated", "number_required", "number_refused",
+                  "stale_holder", "stale_generation", "close_requested", "already_closed"):
+        http_code = 409
+    else:
+        http_code = 502
+    return ReaderError(http_code, code, str(error))
+
+
 def room_value(answer, *, missing="not_found"):
     """Unwrap one Room response, refusing unavailable coverage without a default."""
     if not isinstance(answer, dict) or answer.get("ok") is not True:
@@ -160,8 +192,8 @@ def room_value(answer, *, missing="not_found"):
         code = code or (answer.get("code") if isinstance(answer, dict) else None)
         message = error.get("message") if isinstance(error, dict) else None
         message = message or (answer.get("message") if isinstance(answer, dict) else None)
-        raise ReaderError(404 if code in ("not_found", "no_session_row") else 503,
-                          code or "unknown_coverage", message or "Room coverage not known")
+        status = 404 if code in ("not_found", "no_session_row") else 400 if code == "invalid_argument" else 503
+        raise ReaderError(status, code or "unknown_coverage", message or "Room coverage not known")
     if isinstance(answer.get("items"), list):
         return answer["items"]
     if "data" in answer:
@@ -170,10 +202,28 @@ def room_value(answer, *, missing="not_found"):
 
 
 @contextmanager
-def request_room(handler=None):
-    injected = getattr(getattr(handler, "server", None), "room", None)
+def request_store(handler=None):
+    injected = getattr(getattr(handler, "server", None), "store", None)
     if injected is not None:
         yield injected
+        return
+    store = Store.open()
+    try:
+        yield store
+    finally:
+        store.close()
+
+
+@contextmanager
+def request_room(handler=None):
+    server_obj = getattr(handler, "server", None)
+    injected = getattr(server_obj, "room", None)
+    if injected is not None:
+        yield injected
+        return
+    injected_store = getattr(server_obj, "store", None)
+    if injected_store is not None:
+        yield Room.over(injected_store)
         return
     room = Room.open()
     try:
@@ -928,7 +978,7 @@ def _view_root_metadata(factory):
 
 
 def opencode_json(method, path, body=None):
-    request = urllib.request.Request(OPENCODE_BASE + path,
+    request = urllib.request.Request(transport_routes.opencode_base() + path,
         data=json.dumps(body).encode() if body is not None else None,
         headers={"Authorization": auth_header(), "Content-Type": "application/json"}, method=method)
     with urllib.request.urlopen(request) as response:
@@ -2403,7 +2453,7 @@ class Handler(BaseHTTPRequestHandler):
     #   id=opc-pane@door,
     #   slice_labels=opc-pane,opc-app-surface,
     #   kind=ast,
-    #   comment=Resolves a request's identity only from a verified Cloudflare RS256 token or a paired cookie read through Room; bare loopback proves no person.,
+    #   comment=Resolves a request's identity strictly through F4's engine.app.pairings validators from a verified Cloudflare RS256 token or a paired cookie verified via Room.app_pairing_by_credential and verify_credential_secret; bare loopback proves no person.,
     # ]
     def _request_door(self):
         verified = getattr(self, "_verified_door", None)
@@ -2419,9 +2469,10 @@ class Handler(BaseHTTPRequestHandler):
             except AccessDenied as error:
                 raise ReaderError(403, "access_denied", str(error)) from error
             email = claims.get("email")
-            if not isinstance(email, str) or not email:
+            candidate = ("cloudflare_access:" + email) if isinstance(email, str) else ""
+            if not pairings.is_cloudflare_door(candidate):
                 raise ReaderError(403, "access_denied", "verified email not recorded")
-            verified = "cloudflare_access:" + email
+            verified = candidate
         else:
             cookie = SimpleCookie()
             try:
@@ -2432,9 +2483,10 @@ class Handler(BaseHTTPRequestHandler):
                 credential_id, separator, secret = cookie[PAIRING_COOKIE].value.partition(".")
                 if not separator or not credential_id or not secret:
                     raise ReaderError(403, "pairing_invalid", "paired credential malformed")
+                candidate = "paired:" + credential_id
+                if not pairings.is_paired_door(candidate):
+                    raise ReaderError(403, "pairing_invalid", "paired credential malformed")
                 with request_room(self) as room:
-                    if not hasattr(room, "app_pairing_by_credential"):
-                        raise ReaderError(503, "pairing_producer_not_available", "Room.app_pairing_by_credential not available")
                     answer = room.app_pairing_by_credential(credential_id)
                     if not isinstance(answer, dict) or answer.get("ok") is not True:
                         if room_error_code(answer) == "not_found":
@@ -2445,15 +2497,16 @@ class Handler(BaseHTTPRequestHandler):
                     raise ReaderError(403, "pairing_invalid", "paired credential not recorded")
                 if row["state"] == "revoked":
                     raise ReaderError(403, "pairing_revoked", "paired credential revoked")
-                expected = row["credential_sha256"]
-                digest = hashlib.sha256(secret.encode("utf-8")).hexdigest()
-                if row["state"] != "issued" or not isinstance(expected, str) or not hmac.compare_digest(digest, expected):
+                expected = row.get("credential_sha256")
+                if row["state"] != "issued" or not pairings.verify_credential_secret(expected, secret):
                     raise ReaderError(403, "pairing_invalid", "paired credential refused")
-                verified = "paired:" + credential_id
+                verified = candidate
             elif self.client_address[0] == "127.0.0.1":
                 verified = "loopback"
             else:
                 raise ReaderError(403, "verified_door_required", "no verified request door")
+        if not pairings.is_any_door(verified):
+            raise ReaderError(403, "verified_door_required", "no verified request door")
         self._verified_door = verified
         return verified
 
@@ -2462,9 +2515,9 @@ class Handler(BaseHTTPRequestHandler):
         if category is None:
             raise ReaderError(404, "not_found", "write route not found")
         door = self._request_door()
-        if path == "/api/pairing/approve" and not door.startswith("cloudflare_access:"):
+        if path == "/api/pairing/approve" and not pairings.is_cloudflare_door(door):
             raise ReaderError(403, "cloudflare_access_required", "pairing approval requires Cloudflare Access")
-        if category in ("A", "C") and door == "loopback":
+        if category in ("A", "C") and not pairings.is_dan_door(door):
             raise ReaderError(403, "dan_door_required", "this act requires a Dan door")
         return door
 
@@ -2534,31 +2587,35 @@ class Handler(BaseHTTPRequestHandler):
             with request_room(self) as room:
                 row = room_value(room.session(sid))
             if row["close_requested_at"] is None and row["process"] == "gone" and row["engine"] in ("claude", "antigravity"):
+                import oc_backend
                 import oc_seat
-                if not hasattr(oc_seat, "resume_session"):
-                    raise ReaderError(503, "resume_producer_not_available", "oc_seat.resume_session not available")
-                oc_seat.resume_session(sid, expect_generation=row["generation"], live_replacement=False,
-                                       attested_actor=True, door=door)
+                resumer = getattr(self.server, "resume_session", None) or oc_seat.resume_session
+                with request_store(self) as resume_store:
+                    resume_room = getattr(self.server, "room", None) or Room.over(resume_store)
+                    try:
+                        resumer(sid, expect_generation=row["generation"], live_replacement=False,
+                                attested_actor=True, door=door, store=resume_store, room=resume_room,
+                                host=getattr(self.server, "host", None),
+                                env=getattr(self.server, "attestation_env", None))
+                    except oc_backend.SeatError as error:
+                        raise _seat_error_to_reader(error) from error
         from engine.msg.store import Mail
-        store = Store.open()
-        try:
-            original = args.get("original") if door != "loopback" else None
-            segments = args.get("reply_segments") if door != "loopback" else None
+        with request_store(self) as store:
+            original = args.get("original") if pairings.is_dan_door(door) else None
+            segments = args.get("reply_segments") if pairings.is_dan_door(door) else None
             owner = getattr(self.server, "mail", None) or Mail(store)
             row, created = owner.send(kind="steer", to=target, key=key, body=submitted,
                 delivery=args.get("delivery", "steer"), door=door, attested_actor=True,
                 original_text=original,
                 reply_segments_json=json.dumps(segments, ensure_ascii=False) if segments is not None else None,
-                author_kind="dan_app" if door != "loopback" else "author_not_recorded")
+                author_kind="dan_app" if pairings.is_dan_door(door) else "author_not_recorded")
             return self._json(200, {"schemaVersion": 1, "message": row, "created": created, "door": door})
-        finally:
-            store.close()
 
     # @beacon[
     #   id=opc-pane@close_press,
     #   slice_labels=opc-pane,opc-app-surface,
     #   kind=ast,
-    #   comment=Dan's explicit close records the core close request with its verified door, then stops that row's engine; an already closed row answers with its recorded close.,
+    #   comment=Dan's explicit close delegates strictly to F4's ONE close owner (oc_seat.close_session) with its verified Dan door and own-process attestation; an already closed row answers with its recorded close.,
     # ]
     def _close_press(self, query):
         door = self._admit_write("/api/session/close")
@@ -2570,26 +2627,19 @@ class Handler(BaseHTTPRequestHandler):
             row = room_value(room.session(sid))
         if row["close_requested_at"] is not None:
             return self._json(200, {"status": "already_closed", "session": row})
-        store = Store.open()
-        try:
-            with store.write(close_write_modules()) as tx:
-                result = sessions.request_close(tx, session=sid, attested_actor=True, by=None, door=door)
-            sessions.wait_for_no_passing(store, session=sid)
-            if row["engine"] == "opencode":
-                transport = getattr(self.server, "opencode_json", opencode_json)
-                transport("POST", "/api/session/" + quote(sid, safe="") + "/interrupt")
-            else:
-                import oc_backend
-                host = oc_backend.connect(require_seats=False, wait=False)
-                if row["engine"] == "claude":
-                    host.call("close_session", session_id=sid, generation=row["generation"])
-                elif row["engine"] == "antigravity":
-                    host.call("antigravity", operation="close", session_id=sid, generation=row["generation"])
-                else:
-                    raise ReaderError(409, "engine_not_known", "session engine not known")
-            return self._json(200, {"schemaVersion": 1, "status": "close_requested", **result})
-        finally:
-            store.close()
+        import oc_backend
+        import oc_seat
+        closer = getattr(self.server, "close_session", None) or oc_seat.close_session
+        with request_store(self) as store:
+            room = getattr(self.server, "room", None) or Room.over(store)
+            try:
+                result = closer(sid, store=store, room=room,
+                                host=getattr(self.server, "host", None),
+                                env=getattr(self.server, "attestation_env", None),
+                                attested_actor=True, door=door)
+            except oc_backend.SeatError as error:
+                raise _seat_error_to_reader(error) from error
+        return self._json(200, {"schemaVersion": 1, "status": "close_requested", **result})
 
     def _program_seal_route(self, query):
         if self.command == "GET":
@@ -2648,11 +2698,51 @@ class Handler(BaseHTTPRequestHandler):
         finally:
             store.close()
 
+    # @beacon[
+    #   id=opc-pane@pairing_route,
+    #   slice_labels=opc-pane,opc-app-surface,
+    #   kind=ast,
+    #   comment=Delegates POST /api/pairing/{request,approve,finish,revoke} directly to F4 engine.app.pairings transitions, keeps GET /api/pairing/requests 404 (Desk D-447 no-picker), and hands the raw credential ONCE solely via an HttpOnly SameSite=Strict cookie (never in JSON body).,
+    # ]
     def _pairing_route(self, path, query):
-        self._admit_write(path)
-        # Unit 2 owns these transitions. Its signatures were not recorded at this base;
-        # the Conductor explicitly held this adapter for that producer rather than guessing.
-        raise ReaderError(503, "pairing_producer_not_available", "Unit 2 pairing transition adapter is not recorded")
+        if path not in ("/api/pairing/request", "/api/pairing/approve", "/api/pairing/finish", "/api/pairing/revoke"):
+            raise ReaderError(404, "not_found", "pairing route not found")
+        if self.command != "POST":
+            raise ReaderError(405, "method", "pairing transitions are POST only")
+        door = self._admit_write(path)
+        args = self._json_args(query)
+        env = getattr(self.server, "attestation_env", None)
+        with request_store(self) as store:
+            try:
+                if path == "/api/pairing/request":
+                    label = args.get("device_label") if "device_label" in args else args.get("deviceLabel")
+                    res = pairings.request_pairing(store, device_label=label, door=door, env=env)
+                    return self._json(200, {"schemaVersion": 1, **res})
+                if path == "/api/pairing/approve":
+                    res = pairings.approve_pairing(store, code=args.get("code"), door=door, env=env)
+                    return self._json(200, {"schemaVersion": 1, **res})
+                if path == "/api/pairing/finish":
+                    pid = args.get("pairing_id") if "pairing_id" in args else args.get("id")
+                    res = pairings.finish_pairing(store, code=args.get("code"), pairing_id=pid, door=door, env=env)
+                    cookie_parts = [f"{PAIRING_COOKIE}={res['cookie_value']}", "Path=/", "HttpOnly", "SameSite=Strict"]
+                    forwarded_proto = (self.headers.get("X-Forwarded-Proto") or "").strip().lower()
+                    if pairings.is_cloudflare_door(door) or forwarded_proto == "https":
+                        cookie_parts.append("Secure")
+                    body = {
+                        "schemaVersion": 1,
+                        "id": res["id"],
+                        "device_label": res["device_label"],
+                        "state": res["state"],
+                        "credential_id": res["credential_id"],
+                        "issued_at": res["issued_at"],
+                        "approved_by": res["approved_by"],
+                    }
+                    return self._json(200, body, headers={"Set-Cookie": "; ".join(cookie_parts)})
+                pid = args.get("id") if "id" in args else args.get("pairing_id")
+                res = pairings.revoke_pairing(store, pairing_id=pid, door=door, env=env)
+                return self._json(200, {"schemaVersion": 1, **res})
+            except StateRefused as error:
+                raise ReaderError(_state_refused_status(error.code), error.code, error.message) from error
 
     def _pins_route(self, query):
         if query:
@@ -2872,17 +2962,77 @@ class Handler(BaseHTTPRequestHandler):
                 mode, budget, args.get("subject") == "whole", whole_conversation=args.get("surroundings") == "whole")
         return self._note_context_reply(key, reply)
 
+    # @beacon[
+    #   id=opc-pane@launch_manager_route,
+    #   slice_labels=opc-pane,opc-app-surface,opc-manager,
+    #   kind=ast,
+    #   comment=POST /api/launch-manager delegates directly to F4's oc_seat.launch_manager_session across claude, opencode, and antigravity (I-6 case 4) with operationId dedupe key app:new-manager:<id>, returning sid and session_id beside session for 9h wire parity.,
+    # ]
     def _launch_manager_route(self, query):
         door = self._admit_write("/api/launch-manager")
         args = self._json_args(query)
-        if not isinstance(args.get("operationId"), str) or not args["operationId"]:
+        operation_id = args.get("operationId")
+        if not isinstance(operation_id, str) or not operation_id.strip():
             raise ReaderError(400, "schema", "operationId required")
+        engine = args.get("engine") or "claude"
+        if engine not in ("claude", "opencode", "antigravity"):
+            raise ReaderError(400, "schema", "engine must be claude, opencode, or antigravity")
+        variant = args.get("effort") if "effort" in args else args.get("variant")
+        raw_number = args.get("number") if "number" in args else args.get("managerSession")
+        number = None
+        if raw_number is not None:
+            if isinstance(raw_number, bool):
+                raise ReaderError(400, "schema", "number must be a positive integer")
+            if isinstance(raw_number, int):
+                number = raw_number
+            elif isinstance(raw_number, str) and raw_number.strip().isdigit():
+                number = int(raw_number.strip())
+            else:
+                raise ReaderError(400, "schema", "number must be a positive integer")
+            if number <= 0:
+                raise ReaderError(400, "schema", "number must be a positive integer")
         start = getattr(self.server, "manager_start", None)
-        if start is None:
-            raise ReaderError(503, "manager_start_producer_not_available", "U2-P5 App start and I-6 case 4 adapter not recorded")
-        result = start(operation_id=args["operationId"], engine=args.get("engine"), model=args.get("model"),
-                       effort=args.get("effort"), attested_actor=True, door=door)
-        return self._json(200, {"schemaVersion": 1, **result})
+        if start is not None:
+            result = start(operation_id=operation_id, engine=engine, model=args.get("model"),
+                           effort=variant, number=number, attested_actor=True, door=door)
+        else:
+            import oc_backend
+            import oc_seat
+            body = args.get("body") or args.get("opening") or _first_messages.get()["manager"]
+            with request_store(self) as store:
+                room = getattr(self.server, "room", None) or Room.over(store)
+                try:
+                    result = oc_seat.launch_manager_session(
+                        store=store,
+                        room=room,
+                        engine=engine,
+                        body=body,
+                        m1_key=f"app:new-manager:{operation_id}",
+                        model=args.get("model"),
+                        requested_model=args.get("requestedModel"),
+                        variant=variant,
+                        cwd=args.get("cwd"),
+                        system_prompt=args.get("systemPrompt"),
+                        socket=args.get("socket"),
+                        title=args.get("name") or args.get("title"),
+                        agent=args.get("agent"),
+                        number=number,
+                        delivery=args.get("delivery") or "steer",
+                        no_wait=True,
+                        attested_app_start=True,
+                        door=door,
+                        env=getattr(self.server, "attestation_env", None),
+                        catalog=getattr(self.server, "catalog", None),
+                        host=getattr(self.server, "host", None),
+                    )
+                except oc_backend.SeatError as error:
+                    raise _seat_error_to_reader(error) from error
+        sid = result.get("session") if isinstance(result, dict) else None
+        reply = {"schemaVersion": 1, **(result if isinstance(result, dict) else {})}
+        if isinstance(sid, str) and sid:
+            reply.setdefault("sid", sid)
+            reply.setdefault("session_id", sid)
+        return self._json(200, reply)
 
     def _claude_route(self, path, query):
         if path in ("/api/claude/control", "/api/claude/reconnect"):
@@ -2903,12 +3053,19 @@ class Handler(BaseHTTPRequestHandler):
                     raise ReaderError(409, "wrong_engine", "resume is Claude or Antigravity only")
                 if path.endswith("reconnect") and row["process"] != "gone":
                     raise ReaderError(409, "process_" + row["process"].replace(" ", "_"), "process is not recorded gone")
+                import oc_backend
                 import oc_seat
-                if not hasattr(oc_seat, "resume_session"):
-                    raise ReaderError(503, "resume_producer_not_available", "oc_seat.resume_session not available")
+                resumer = getattr(self.server, "resume_session", None) or oc_seat.resume_session
                 options = {"model": args["model"]} if operation == "resume_model" else {}
-                result = oc_seat.resume_session(sid, expect_generation=generation, live_replacement=False,
-                    attested_actor=True, door=door, **options)
+                with request_store(self) as store:
+                    resume_room = getattr(self.server, "room", None) or Room.over(store)
+                    try:
+                        result = resumer(sid, expect_generation=generation, live_replacement=False,
+                                         attested_actor=True, door=door, store=store, room=resume_room,
+                                         host=getattr(self.server, "host", None),
+                                         env=getattr(self.server, "attestation_env", None), **options)
+                    except oc_backend.SeatError as error:
+                        raise _seat_error_to_reader(error) from error
             elif operation in ("interrupt", "apply_effort"):
                 if row["engine"] == "opencode":
                     if operation != "interrupt":
@@ -2947,8 +3104,18 @@ class Handler(BaseHTTPRequestHandler):
                 if "since" in args or "until" in args:
                     if not hasattr(room, "sessions_overlapping"):
                         raise ReaderError(503, "sessions_overlapping_not_available", "Room.sessions_overlapping not available")
-                    rows = room_items(room, "sessions_overlapping", since=float(args["since"]),
-                                      until=float(args["until"]), engine="claude")
+                    def _opt_float(name):
+                        if name not in args:
+                            return None
+                        try:
+                            val = float(args[name])
+                        except (TypeError, ValueError) as error:
+                            raise ReaderError(400, "schema", f"{name} must be a finite number") from error
+                        if not math.isfinite(val):
+                            raise ReaderError(400, "schema", f"{name} must be a finite number")
+                        return val
+                    rows = room_items(room, "sessions_overlapping",
+                                      since=_opt_float("since"), until=_opt_float("until"), engine="claude")
                 else:
                     rows = room_items(room, "open_sessions", engine="claude")
             return self._json(200, {"schemaVersion": 1, "sessions": rows})
@@ -3169,7 +3336,8 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(error.code, {"schemaVersion": 1, "ok": False,
                 "status": getattr(error, "status", "request"), "error": str(error)})
         except StateRefused as error:
-            return self._json(409, {"schemaVersion": 1, "ok": False, "status": error.code, "error": str(error)})
+            return self._json(_state_refused_status(error.code),
+                              {"schemaVersion": 1, "ok": False, "status": error.code, "error": str(error)})
         except StaleBuildError as error:
             return self._json(503, {"schemaVersion": 1, "ok": False, "status": "stale_build", "error": str(error)})
         except (claude_records.ClaudeRecordError, agy_records.AgyRecordError) as error:
