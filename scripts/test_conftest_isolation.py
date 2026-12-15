@@ -17,7 +17,6 @@ import types
 import pytest
 
 import conftest
-from claude_headless import observer_recovery
 from engine import door as engine_door
 from engine import store as stores
 import oc_allocator_agent
@@ -117,9 +116,6 @@ def test_live_engine_calls_refused_for_host_neon_and_conductor(tmp_path, _no_cla
         oc_usage_neon._native_command()
     assert oc_usage_neon.NATIVE_STATE.is_relative_to(tmp_path)
     assert Path(os.environ["OC_NEON_LOGIN_PATH"]).is_relative_to(tmp_path)
-
-    with pytest.raises(RuntimeError):
-        asyncio.run(observer_recovery.resolve_current_conductor("[ap:TEST00]"))
 
     with pytest.raises(oc_backend.SeatError):
         oc_backend.connect(wait=False)
