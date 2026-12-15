@@ -1495,6 +1495,10 @@ def test_every_core_read_uses_an_index_never_table_scan(monkeypatch: pytest.Monk
         )
         _insert_message(store, key="idx-m4", kind="carry", to="c-1", carry_of=m1, state="not known")
         _insert_message(store, key="idx-m5", kind="steer", to="oc-1", supersedes=m1, state="returned", returned_why="dropped")
+        from engine.refusals import schema as refusals_schema
+        from engine.refusals.store import record_refusal
+        refusals_schema.ensure(store)
+        record_refusal(store, act="dispatch", code="x11_refused", engine="claude", at=120.0)
 
         room = Room.over(store)
         traced: list[str] = []
@@ -1512,6 +1516,8 @@ def test_every_core_read_uses_an_index_never_table_scan(monkeypatch: pytest.Monk
             room.app_pairing("pair-idx-1")
             room.app_pairing_by_credential("cred-idx-1")
             room.app_pairings()
+            room.refusals(since_id=0, limit=10)
+            room.refusals(since_id=0, since_at=100.0, limit=10)
             room.open_sessions(live=False)
             room.open_sessions(engine="claude", live=False)
             room.open_sessions(role="worker", live=False)
@@ -1573,7 +1579,7 @@ def test_every_core_read_uses_an_index_never_table_scan(monkeypatch: pytest.Monk
             s
             for s in traced
             if s.lstrip().upper().startswith("SELECT")
-            and any(tbl in s for tbl in ("sessions", "messages", "programs", "cutover", "app_pairings"))
+            and any(tbl in s for tbl in ("sessions", "messages", "programs", "cutover", "app_pairings", "refusals_events"))
             and "engine_schema" not in s
         ]
         assert len(core_selects) >= 35
@@ -1585,6 +1591,7 @@ def test_every_core_read_uses_an_index_never_table_scan(monkeypatch: pytest.Monk
                 assert "SCAN programs" not in plan, f"table scan on programs for: {sql} -> {plans}"
                 assert "SCAN cutover" not in plan, f"table scan on cutover for: {sql} -> {plans}"
                 assert "SCAN app_pairings" not in plan, f"table scan on app_pairings for: {sql} -> {plans}"
+                assert "SCAN refusals_events" not in plan, f"table scan on refusals_events for: {sql} -> {plans}"
     finally:
         store.close()
 

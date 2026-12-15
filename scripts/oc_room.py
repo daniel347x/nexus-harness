@@ -3640,11 +3640,7 @@ def main(argv=None):
     from engine.msg import (CutoverBlocked, InvalidEnvelope, InvalidRecipient, InvalidTransition, MailNotLive,
                             UnauthorizedAction)
     from engine.prog import ProgConflict, ProgNotFound
-    from engine.prog.cards import CardsNotMigrated
-    from engine.prog.cards_migrate import UnparseableOwedItem
     from engine.seats.forks import SeatsConflict, SeatsInvalidForkReport
-    from engine.seats.forks_migrate import ForkSourceUnavailable, ForkStillRunning, UnparseableForkReceipt
-    from engine.seats.tenures import TenureConflict, TenureNotFound
     from engine.relay.store import (RelayConflict, RelayInvalidRecord, RelayNotFound, RelayNotMigrated, RelayOwnerAlive)
     from engine.store import ProgNotMigrated
     from actors_vocab import InvalidActorsConfig
@@ -3665,19 +3661,14 @@ def main(argv=None):
         return int(exc.code) if isinstance(exc.code, int) else 1
     except StaleBuildError as error:
         answer = _failure("stale_build", str(error), coverage={"store": "stale_build"})
-    except CardsNotMigrated as error:
-        answer = _failure("cards_migration_pending", str(error), coverage={"prog": "migration_pending"})
     except RelayNotMigrated as error:
         answer = _failure("relay_migration_pending", str(error), coverage={"relay": "migration_pending"})
     except RelayNotFound as error:
         answer = _failure("not_found", str(error))
-    except (RelayConflict, RelayOwnerAlive, SeatsConflict, ForkStillRunning) as error:
+    except (RelayConflict, RelayOwnerAlive, SeatsConflict) as error:
         answer = _failure("conflict", str(error))
-    except (RelayInvalidRecord, SeatsInvalidForkReport, UnparseableOwedItem,
-            UnparseableForkReceipt, InvalidActorsConfig) as error:
+    except (RelayInvalidRecord, SeatsInvalidForkReport, InvalidActorsConfig) as error:
         answer = _failure("invalid_argument", str(error))
-    except ForkSourceUnavailable as error:
-        answer = _failure("unknown_coverage", str(error))
     except ProgNotMigrated as error:
         answer = _failure("prog_migration_pending", str(error), coverage={"prog": "migration_pending"})
     except ProgNotFound as error:
@@ -3696,16 +3687,10 @@ def main(argv=None):
         answer = _failure("mark_parity_error", str(error))
     except MailNotLive as error:
         answer = _failure("mail_not_live", str(error))
-    except CutoverBlocked as error:
-        answer = _failure("cutover_blocked", str(error))
     except (ValueError, InvalidRecipient, InvalidEnvelope) as error:
         answer = _failure("invalid_argument", str(error))
     except UnauthorizedAction as error:
         answer = _failure("unauthorized", str(error))
-    except TenureNotFound as error:
-        answer = _failure("not_found", str(error))
-    except TenureConflict as error:
-        answer = _failure("conflict", str(error))
     except (ConflictError, InvalidTransition) as error:
         answer = _failure("conflict", str(error))
     except (OSError, RuntimeError, sqlite3.Error, StoreError) as error:
