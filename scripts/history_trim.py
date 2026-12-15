@@ -2336,6 +2336,32 @@ def _commit_purged(store, target, *, why=None, now_iso=None):
         )
 
 
+def _is_neon_run_dir_only_members(members, *, run_dir, antigravity_root=None):
+    """True iff members has zero native .db/brain/annotations/conversations paths (only run_dir or empty)."""
+    if not isinstance(members, list):
+        return False
+    root = Path(antigravity_root) if antigravity_root is not None else ANTIGRAVITY_ROOT
+    native_roots = (root / 'brain', root / 'annotations', root / 'conversations')
+    expected_run_dir = os.path.normpath(str(run_dir)) if isinstance(run_dir, str) and run_dir else None
+    for item in members:
+        if not isinstance(item, str) or not item:
+            return False
+        if item.endswith(('.db', '.db-wal', '.db-shm', '.pbtxt')):
+            return False
+        p = Path(item)
+        if any(part in ('brain', 'annotations') for part in p.parts):
+            return False
+        for nr in native_roots:
+            try:
+                p.relative_to(nr)
+                return False
+            except ValueError:
+                pass
+        if expected_run_dir is None or os.path.normpath(item) != expected_run_dir:
+            return False
+    return True
+
+
 def _recover_deleting_rowed(
     prow,
     *,
@@ -2416,6 +2442,28 @@ def _recover_deleting_rowed(
         )
         if qhold:
             raise PurgeHold(qhold)
+        prow_esid = prow.get('engine_session_id')
+        sess_esid = facts.get('engine_session_id')
+        if prow_esid is not None and sess_esid is not None and prow_esid != sess_esid:
+            raise PurgeHold(f'purge_engine_session_id_mismatch:{target}:{prow_esid}!={sess_esid}')
+        esid = prow_esid or sess_esid
+        if esid and _is_neon_run_dir_only_members(
+            members, run_dir=facts.get('run_dir'), antigravity_root=antigravity_root,
+        ):
+            pn_ans = room.purges_by_native('antigravity', esid)
+            if not isinstance(pn_ans, dict) or pn_ans.get('ok') is not True:
+                raise PurgeHold('room_unreadable:purges_by_native')
+            prior_purged = next(
+                (p['target'] for p in pn_ans.get('items', ()) if p['target'] != target and p['state'] == 'purged'),
+                None,
+            )
+            if prior_purged is not None:
+                already_absent = _neon_unlink_ordered(members)
+                why_parts = [f'native_already_purged_by:{prior_purged}']
+                if already_absent:
+                    why_parts.append('already_absent:' + str(len(already_absent)))
+                _commit_purged(store, target, why=';'.join(why_parts), now_iso=now_iso)
+                return {'target': target, 'engine': engine, 'outcome': 'purged', 'already_absent': already_absent}
         db_paths = [p for p in members if isinstance(p, str) and p.endswith('.db')]
         with _neon_ofd_locks(db_paths):
             # Re-verify history_captures + archive.sqlite3 readback on rowed Neon target (§3.9.6:7)

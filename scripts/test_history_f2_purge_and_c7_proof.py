@@ -2700,3 +2700,92 @@ def test_wo9_late_neon_engine_session_id_copied_once_from_null_into_purges_and_x
     assert res_bad['ok'] is False and res_bad['reason'].startswith('purge_engine_session_id_mismatch:')
     assert env.room.purge(sid_bad)['data']['engine_session_id'] == c_old
     assert files_bad['db'].exists()
+
+
+def test_wo10_run_dir_only_neon_sibling_deleting_recovery_sweep_and_explicit(env, monkeypatch):
+    """WO-10 (F11): interrupted run-dir-only Neon sibling recovery (no history_captures row)
+    completes cleanly in both Step-1 sweep_purges and explicit purge_one, while a deleting row
+    with native paths still demands history_captures."""
+    c0 = _uuid(980)
+    sib_a = 'agy-' + _uuid(981)
+    sib_b1 = 'agy-' + _uuid(982)
+    sib_b2 = 'agy-' + _uuid(983)
+    sib_b3 = 'agy-' + _uuid(984)
+
+    files_c0 = env.create_neon_native(c0)
+    rd_a = env.host_state / 'antigravity' / _uuid(981)
+    rd_b1 = env.host_state / 'antigravity' / _uuid(982)
+    rd_b2 = env.host_state / 'antigravity' / _uuid(983)
+    for rd in (rd_a, rd_b1, rd_b2):
+        (rd / 'g000001').mkdir(parents=True, exist_ok=True)
+        (rd / 'g000001' / 'stdout.bin').write_bytes(b'neon-run')
+
+    for sid, tpath, rd, idx in (
+        (sib_a, str(files_c0['transcript']), str(rd_a), 981),
+        (sib_b1, None, str(rd_b1), 982),
+        (sib_b2, None, str(rd_b2), 983),
+        (sib_b3, None, None, 984),
+    ):
+        scope = f'/engine-room.slice/agy-{idx}-g1.scope'
+        env.set_scope_populated(scope, 0)
+        env.insert_session(
+            sid, engine='antigravity', engine_session_id=c0,
+            transcript_path=tpath, run_dir=rd, run_scope=scope,
+        )
+        env.close_via_x6(sid)
+
+    # Sibling A purges shared native C0 cleanly.
+    res_a = trim.purge_one(sib_a, **env.sweep_kwargs())
+    assert res_a['ok'] is True and res_a['outcome'] == 'purged'
+    assert env.room.purge(sib_a)['data']['state'] == 'purged'
+    assert not files_c0['db'].exists()
+
+    # Simulate crash right after Sibling B1's native_already_purged 'deleting' commit (zero history_captures for B1).
+    real_unlink = trim._neon_unlink_ordered
+
+    def _crash_after_deleting(ordered_paths):
+        raise RuntimeError('simulated_crash_after_deleting_tombstone')
+
+    monkeypatch.setattr(trim, '_neon_unlink_ordered', _crash_after_deleting)
+    with pytest.raises(RuntimeError, match='simulated_crash_after_deleting_tombstone'):
+        trim.purge_one(sib_b1, **env.sweep_kwargs())
+    monkeypatch.setattr(trim, '_neon_unlink_ordered', real_unlink)
+
+    assert env.room.purge(sib_b1)['data']['state'] == 'deleting'
+    assert env.room.history_capture(sib_b1)['ok'] is False
+    assert rd_b1.exists()
+
+    # Step-1 sweep_purges recovery finishes B1 cleanly to 'purged' and deletes rd_b1.
+    sw_rec = trim.sweep_purges(**env.sweep_kwargs())
+    assert [r['target'] for r in sw_rec['recovered']] == [sib_b1]
+    assert sw_rec['failures'] == []
+    b1_row = env.room.purge(sib_b1)['data']
+    assert b1_row['state'] == 'purged'
+    assert b1_row['why'] == f'native_already_purged_by:{sib_a}'
+    assert not rd_b1.exists()
+
+    # Sibling B2: simulate crash after rd_b2 was already removed -> explicit purge_one(B2) finishes cleanly.
+    monkeypatch.setattr(trim, '_neon_unlink_ordered', _crash_after_deleting)
+    with pytest.raises(RuntimeError, match='simulated_crash_after_deleting_tombstone'):
+        trim.purge_one(sib_b2, **env.sweep_kwargs())
+    monkeypatch.setattr(trim, '_neon_unlink_ordered', real_unlink)
+    trim._safe_unlink_path(str(rd_b2))
+    assert env.room.purge(sib_b2)['data']['state'] == 'deleting'
+    assert env.room.history_capture(sib_b2)['ok'] is False
+
+    res_b2 = trim.purge_one(sib_b2, **env.sweep_kwargs())
+    assert res_b2['ok'] is True and res_b2['outcome'] == 'purged'
+    b2_row = env.room.purge(sib_b2)['data']
+    assert b2_row['state'] == 'purged'
+    assert b2_row['why'] == f'native_already_purged_by:{sib_a};already_absent:1'
+
+    # Negative: deleting row whose members still contain a native .db path MUST still demand history_captures!
+    with env.store.write('purge') as tx:
+        tx.execute(
+            "UPDATE purges SET state='deleting', members_json=?, started_at='2026-10-02T00:00:00Z', "
+            "started_by='job:oc-history-sweep' WHERE target=?",
+            (trim._canonical_json([str(files_c0['db'])]), sib_b3),
+        )
+    res_b3 = trim.purge_one(sib_b3, **env.sweep_kwargs())
+    assert res_b3['ok'] is False and res_b3['reason'] == 'history_capture_not_recorded'
+    assert env.room.purge(sib_b3)['data']['state'] == 'deleting'
