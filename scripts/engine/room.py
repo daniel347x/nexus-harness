@@ -1329,7 +1329,7 @@ class Room:
     #   id=engine-room@Room.warm_bases,
     #   slice_labels=opc-room-api,opc-data-map,
     #   kind=ast,
-    #   comment=Read warm_bases rows (all ordered by session ASC, or one exact session PK lookup); refuses invalid_argument on blank session and unknown_coverage when warm_bases table is absent, with zero _has_table probe or fallback.,
+    #   comment=Read warm_bases rows (all rows unpaged ordered by session ASC with no limit, cursor, or horizon filter, or one exact session PK lookup); refuses invalid_argument on blank session and unknown_coverage when warm_bases table is absent, with zero _has_table probe or fallback.,
     # ]
     @_query
     def warm_bases(self, *, session: str | None = None, tx: Any = None) -> dict[str, Any]:

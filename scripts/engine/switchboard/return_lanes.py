@@ -657,7 +657,7 @@ def _wait_claims(warmer, core: str) -> dict:
 #   id=engine-sb@return_reconcile_warmth,
 #   slice_labels=opc-engine,opc-claude-seats,
 #   kind=ast,
-#   comment=The one warmth reconciler for an adopted program's armed waits (contract YTGG90 §6.9): its open deliver-mode return watches are retained as wait claims (watch:ID) on the base of its current native Claude Conductor (acting_conductor on the indexed view), through oc_base_warm.retain_wait; claims on any other base, or for a closed watch, are released through release_wait. UNKNOWN moves nothing; no live Conductor releases all; an OpenCode or Antigravity Conductor is not applicable. Called (through _warm, never failing its caller) after ReturnLanes.arm, at the end of a route child and by the fork lane after its page's execution and settlement, never in the keeper's pass; retain_wait never reactivates an owner-released base (an explicit arm is the only re-entry).,
+#   comment=Surviving legacy Switchboard warmth reconciler (slated for deletion; live only on origin/main where oc_base_warm still exposes state_root/retain_wait/release_wait/NOT_APPLICABLE): called through _warm after ReturnLanes.arm, at the end of route_action, and from ForkLane._phase_execute/_settle_returns; against rebuilt engine.sqlite3 oc_base_warm.py those helpers are absent and _warm swallows the resulting AttributeError.,
 # ]
 def reconcile_warmth(sb, program: str, *, now: float | None = None) -> dict:
     """One program's wait claims made to match its open deliver-mode return watches on its current native Claude

@@ -31,7 +31,7 @@ WARM_SCHEMA: tuple[tuple[str, ...], ...] = (
 #   id=engine-warm@schema,
 #   slice_labels=opc-host-store,opc-session-lifecycle,
 #   kind=ast,
-#   comment=Applies the kept warm module schema (SCHEMA_NAME='warm', WARM_SCHEMA v1) creating warm_bases in engine.sqlite3 under Store.write('warm') with zero SQL defaults and zero baton tables; idempotent and a no-op on a current Store.reader.,
+#   comment=Applies the kept warm module schema (SCHEMA_NAME='warm', WARM_SCHEMA v1) creating warm_bases in engine.sqlite3 under Store.write('warm'): primary key session only (zero secondary indexes), nullable max_age/until/set_by/released_at/released_by with four coupled CHECK constraints permitting a release-only row, zero SQL defaults, zero foreign keys or triggers; idempotent and a no-op on a current Store.reader.,
 # ]
 def ensure(store: Store) -> int:
     """Apply `WARM_SCHEMA` to `store` under module `'warm'` and return the installed version."""

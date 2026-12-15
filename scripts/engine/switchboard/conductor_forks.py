@@ -683,7 +683,7 @@ class ForkLane:
     #   id=engine-sb@ForkLane.step_action,
     #   slice_labels=opc-engine,
     #   kind=ast,
-    #   comment=The handling action's chain (contract 1AJIEE §§6.4–6.6), one durable phase at a time in U2's child: packet, arm and proof, P2's door, one bounded observation of the fork, its registered return page (`sb_actions.return_page_ap` via `fork-register-page`) read from the action row, U1's execute_step once, one keyed digest delta, the episodes settled (U2's warmth reconciler releasing a closed watch's claim and retaining the page's new ones) and the named or fork_batch wake; the packet is P4's packet_material against the base's recorded inventory; a queued action waits behind its program's head. Definite failures retry once, then go to the base; unknowns keep their identity.,
+    #   comment=The handling action's chain, one durable phase at a time in the detached route child: packet, arm and proof, return fork door, bounded observation of the fork, its registered return page (sb_actions.return_page_ap via fork-register-page) read from the action row, execute_step once, one keyed digest delta, episode settlement (legacy lanes._warm calls at _phase_execute/_settle_returns invoke return_lanes.reconcile_warmth against absent oc_base_warm helpers and swallow the error; slated for deletion, live only on origin/main), and the named or fork_batch wake; the packet is packet_material against the base's recorded inventory; a queued action waits behind its program's head. Definite failures retry once, then go to the base; unknowns keep their identity.,
     # ]
     def step_action(self, row: dict, act, *, now=None) -> str:
         row = _row(self.store, row["id"]) or row
