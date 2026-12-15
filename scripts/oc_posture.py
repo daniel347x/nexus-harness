@@ -909,7 +909,7 @@ def render(report: dict, *, show_all: bool = False) -> str:
         lifecycle = program.get("lifecycle") or "not recorded"
         shows = program.get("shows") or "not recorded"
         paused = program.get("paused")
-        pause_tag = "paused" if paused is True else "pause unknown" if paused == "unknown" else "unpaused"
+        pause_tag = "paused" if paused is True else "unpaused" if paused is False else "pause unknown"
         tags.append(f"lifecycle {lifecycle} · shows {shows} · {pause_tag}")
         hold = program.get("hold")
         if isinstance(hold, dict):
@@ -918,7 +918,7 @@ def render(report: dict, *, show_all: bool = False) -> str:
             rel = hold.get("release_kind") or "not recorded"
             owner_seat = hold.get("owner_seat") or "not recorded"
             created_by = hold.get("created_by") or "not recorded"
-            hold_bits = [f"held ({hold.get('state') or 'active'}): {reason_text}", f"release {rel}",
+            hold_bits = [f"held ({hold.get('state') or 'not recorded'}): {reason_text}", f"release {rel}",
                          f"owner_seat {owner_seat}", f"created_by {created_by}"]
             if hold.get("release_at") is not None:
                 hold_bits.append(f"release_at {iso(hold['release_at']) if isinstance(hold['release_at'], (int, float)) else hold['release_at']}")

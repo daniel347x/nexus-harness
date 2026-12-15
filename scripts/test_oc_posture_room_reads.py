@@ -738,3 +738,120 @@ def test_allocator_queue_check_and_steer_scraping_deleted(monkeypatch, capsys):
     rc = qmod._show(argparse.Namespace(program=None, json=False, verbose=False))
     assert rc == 2
     assert "store closed" in capsys.readouterr().err
+
+
+def test_render_missing_hold_state_and_non_bool_paused_not_guessed():
+    """render() never defaults missing hold state to 'active' or non-boolean paused to 'unpaused'."""
+    report = {
+        "schema": "oc-posture/1",
+        "at": "2026-12-15T00:00:00Z",
+        "replay": False,
+        "providers": [],
+        "selected": {"claude": "not known", "chatgpt": "not known"},
+        "spikes": [],
+        "programs": [
+            {
+                "program": "[ap:H_NONE]",
+                "rank": 1,
+                "words": "HoldNoneState",
+                "listed": True,
+                "class": "important",
+                "care": "strict",
+                "unlined": False,
+                "lifecycle": "open",
+                "shows": "idle",
+                "paused": None,
+                "held": True,
+                "hold": {
+                    "state": None,
+                    "reason": "waiting",
+                    "release_kind": "manual",
+                    "owner_seat": "role:primary",
+                    "created_by": "cc-1",
+                    "blockers": [],
+                },
+                "spend": None,
+            },
+            {
+                "program": "[ap:H_MISS]",
+                "rank": 2,
+                "words": "HoldMissingState",
+                "listed": True,
+                "class": "important",
+                "care": "strict",
+                "unlined": False,
+                "lifecycle": "open",
+                "shows": "idle",
+                "paused": "corrupt",
+                "held": True,
+                "hold": {
+                    "reason": "still waiting",
+                    "release_kind": "manual",
+                    "owner_seat": "role:primary",
+                    "created_by": "cc-1",
+                    "blockers": [],
+                },
+                "spend": None,
+            },
+            {
+                "program": "[ap:P_TRUE]",
+                "rank": 3,
+                "words": "PausedTrue",
+                "listed": True,
+                "class": "important",
+                "care": "strict",
+                "unlined": False,
+                "lifecycle": "open",
+                "shows": "paused",
+                "paused": True,
+                "held": False,
+                "hold": None,
+                "spend": None,
+            },
+            {
+                "program": "[ap:P_FALSE]",
+                "rank": 4,
+                "words": "PausedFalse",
+                "listed": True,
+                "class": "important",
+                "care": "strict",
+                "unlined": False,
+                "lifecycle": "open",
+                "shows": "running",
+                "paused": False,
+                "held": False,
+                "hold": None,
+                "spend": None,
+            },
+        ],
+        "holds": [],
+        "outside_programs": {},
+        "usd_by_family_h6": {},
+        "drift": [],
+        "queue": {"source": "engine.sqlite3", "entries": 4},
+        "warnings": [],
+    }
+    text = oc_posture.render(report, show_all=True)
+    lines = text.splitlines()
+    h_none = next(line for line in lines if "[ap:H_NONE]" in line)
+    h_miss = next(line for line in lines if "[ap:H_MISS]" in line)
+    p_true = next(line for line in lines if "[ap:P_TRUE]" in line)
+    p_false = next(line for line in lines if "[ap:P_FALSE]" in line)
+
+    assert "held (not recorded): waiting" in h_none
+    assert "held (active)" not in h_none
+    assert "pause unknown" in h_none
+    assert "unpaused" not in h_none
+
+    assert "held (not recorded): still waiting" in h_miss
+    assert "held (active)" not in h_miss
+    assert "pause unknown" in h_miss
+    assert "unpaused" not in h_miss
+
+    assert " · paused · " in p_true
+    assert "unpaused" not in p_true
+    assert "pause unknown" not in p_true
+
+    assert " · unpaused · " in p_false
+    assert " · paused · " not in p_false
+    assert "pause unknown" not in p_false
