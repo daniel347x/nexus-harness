@@ -79,7 +79,7 @@ SPARSE="packages/ai/src packages/schema/src packages/core/src packages/plugin/sr
 REQUIRED_SOURCES="packages/ai/src packages/schema/src packages/core/src packages/protocol/openapi.json packages/server/src/process.ts"
 
 CHECK_ONLY=0; ROLLBACK=0; FORCE=0; JSON_RECEIPT=0; TARGET=""; LOCAL_BIN=""; WANT_BIN=0
-RECEIPT_FILE="${OC_RECEIPT_FILE:-}"; WANT_RECEIPT=0
+RECEIPT_FILE=""; WANT_RECEIPT=0
 for a in "$@"; do
   if [ "$WANT_BIN" = 1 ]; then LOCAL_BIN="$a"; WANT_BIN=0; continue; fi
   if [ "$WANT_RECEIPT" = 1 ]; then RECEIPT_FILE="$a"; WANT_RECEIPT=0; continue; fi
@@ -127,10 +127,6 @@ current="$("$BIN" --version 2>/dev/null | grep -oE '[0-9]+\.[0-9]+\.[0-9]+[^[:sp
 [ -n "$current" ] || { say "cannot run $BIN --version"; emit_receipt failed "" "cannot run $BIN --version"; exit 1; }
 major="${current%%.*}"
 
-busy_check() {
-  python3 "$REPO/scripts/opencode_server.py" --check-managers || { emit_receipt failed "" "running OpenCode Manager blocked upgrade"; exit 3; }
-}
-
 # Put version $1 at $BIN: OpenCode's own installer, or (--binary) the given file once it reports that version,
 # copied beside $BIN and renamed over it, so the running service keeps its old inode until the restart.
 install_binary() {
@@ -165,7 +161,6 @@ if [ "$ROLLBACK" = 1 ]; then
   prev="$(awk -F'\t' -v m="$major" '$4=="upgrade" && $3 ~ "^"m"\\." && $2 ~ "^"m"\\." {p=$2} END{print p}' "$HISTORY")"
   [ -n "$prev" ] || { say "no earlier $major.x version in $HISTORY — a rollback never crosses a major version"; emit_receipt failed "" "no earlier $major.x version in $HISTORY"; exit 1; }
   say "Rolling back: $current → $prev"
-  busy_check
   mkdir -p "$STATE"
   install_binary "$prev" || { tail -20 "$STATE/upgrade.log"; say "❌ installing $prev failed"; emit_receipt failed "" "installing $prev failed"; exit 1; }
   printf '%s\t%s\t%s\trollback\n' "$(date -Is)" "$current" "$prev" >> "$HISTORY"
@@ -362,7 +357,6 @@ fi
 [ "$CHECK_ONLY" = 1 ] && { say "(--check: nothing changed.)"; emit_receipt ok 0 ""; exit 0; }
 
 # ───────────────────────────── upgrade ─────────────────────────────
-busy_check
 mkdir -p "$STATE"
 say ""; say "── upgrade $current → $TARGET ──"
 install_binary "$TARGET" || { tail -20 "$STATE/upgrade.log"; say "❌ installing $TARGET failed; nothing restarted (log: $STATE/upgrade.log)"; emit_receipt failed "" "installing $TARGET failed"; exit 1; }

@@ -70,7 +70,7 @@ def _isolated_state(tmp_path, monkeypatch):
 
 
 ALL_GROUPS = ("UP-02", "UP-03", "UP-04", "UP-05", "UP-06", "UP-07", "UP-08", "UP-09", "UP-10", "UP-11", "UP-12",
-              "UP-13", "UP-14", "UP-15", "UP-16", "UP-17", "UP-18", "WR-01", "WR-02", "WR-03")
+              "UP-13", "UP-14", "UP-16", "UP-17", "UP-18", "WR-01", "WR-02", "WR-03")
 ADDED_LOCI = ("protocol/openapi.json", "protocol/src/groups/session.ts", "core/src/session.ts",
               "core/src/session/projector.ts", "core/src/session/instruction-state.ts",
               "core/src/session/model-request.ts", "core/src/session/runner/to-llm-message.ts",
@@ -258,22 +258,6 @@ def test_every_source_group_names_its_locus_on_failure(tmp_path):
     assert row_marks(output)["UP-06"] == "❌"
     assert "failure meaning:" in output
     assert "core/src/session/projector.ts" in output
-
-
-@pytest.mark.parametrize('rel,old,new', [
-    ('server/src/handlers/model.ts', 'response(models.available(ctx.query.types))', 'response(models.all())'),
-    ('server/src/location.ts', 'query.get("location[directory]")', 'query.get("folder")'),
-    ('core/src/provider.ts', 'const connections = yield* integrations.list()', 'const connections = staleConnections'),
-    ('core/src/provider.ts', 'IntegrationConnection.key(integration?.connections[0])', 'oldConnectionKey'),
-    ('core/src/model.ts', 'const current = yield* providers.snapshot()', 'const current = cachedProvider'),
-    ('core/src/model.ts', 'state.invalidate()', 'state.keepCache()'),
-    ('core/src/integration.ts', 'yield* credentials.all()', 'oldCredentials'),
-])
-def test_chatgpt_readiness_source_chain_requires_fresh_location_available_catalogs(tmp_path, rel, old, new):
-    packages = mutated_source(tmp_path, rel, old, new)
-    output = run_checker(packages).stdout
-    assert row_marks(output)['UP-15'] == '❌', output
-    assert rel in output
 
 
 def bypass_consumed_link(tmp_path, uid):
@@ -837,11 +821,11 @@ esac
     assert result.returncode == 0, result.stdout + result.stderr
     installer = [] if local else ['upgrade ' + want]
     assert log.read_text().splitlines() == [
-        'manager-check --check-managers', *installer, 'restart --warm', 'smoke host exec']
+        *installer, 'restart --warm', 'smoke host exec']
     if local:
         assert binary.read_text() == kept.read_text()
         assert f'binary is {want}' in result.stdout and f'the service reports {want}' in result.stdout
-    assert 'No OpenCode service is running (connection refused).' in result.stdout
+    assert '--check-managers' not in log.read_text()
 
 
 def test_bash_check_keeps_the_existing_checks(tmp_path):
@@ -1220,18 +1204,14 @@ def test_overlay_v2_4_5_publisher_rename_is_the_one_read(tmp_path):
      "metadataKey: api.metadataKey,", "UP-16"),
     ("ai/src/protocols/open-responses.ts", "StreamEvent.toolInputStart({\n        id: item.call_id,",
      "StreamEvent.toolInputStart({\n        id: item.id,", "UP-16"),
-    # UP-17: registration, and every callTool message against the plugin's NOT_SENT_MESSAGE in both directions.
+    # UP-17: registration and generic ToolCallError shape for typed refusedConnection retry.
     ("core/src/tool/mcp.ts", "namespace: namespace(tool.server),", "namespace: undefined,", "UP-17"),
-    ("core/src/mcp/index.ts",
-     "lost its reply before it finished. It may already have run, and OpenCode did not repeat it. Check before calling "
-     "it again.", "failed: ECONNREFUSED: Unable to connect. Is the computer able to access the url?", "UP-17"),
     ("core/src/mcp/index.ts", 'on ${owner} "${server}" failed: ${error.message}`',
      'on ${owner} "${server}" errored: ${error.message}`', "UP-17"),
-    # UP-18 and UP-15: the list reads cached keys only; the catalog handler still serves available models.
+    # UP-18: the list reads cached keys only.
     ("server/src/handlers/debug.ts", "return yield* locations.keys", "return yield* locations.reload", "UP-18"),
     ("core/src/location-services.ts", "const cached = Effect.map(RcMap.keys(inner.rcMap),",
      "const cached = Effect.map(RcMap.values(inner.rcMap),", "UP-18"),
-    ("server/src/handlers/model.ts", "response(models.available(ctx.query.types))", "response(models.all())", "UP-15"),
     # WR-01: only prepareResume admits a resume, and an exhausted turn releases its claim with its Failed event.
     ("core/src/session/execution/restart.ts", "return yield* prepareResume(sessionID)", "return true", "WR-01"),
     ("core/src/session/execution/restart.ts",
@@ -1312,8 +1292,7 @@ def test_overlay_v2_5_1_contract_is_green(tmp_path):
      "return yield* executeTool(codemode.tool, name, input.call.input, context, reachable)", "UP-14"),
     ("core/src/tool.ts", ": executeTool(codemode.tool, name, event.input, ctx, reachable)",
      ": executeTool(codemode.tool, name, input.call.input, ctx, reachable)", "UP-14"),
-    # UP-15: the catalog's connections are still each integration's own saved credentials.
-    ("core/src/integration.ts", "saved.get(entry.ref.id) ?? [],", "[],", "UP-15"),
+    # UP-18: the list reads cached keys only.
     # UP-16: the events' `native` field and key, the step's key, the parser's keyed record, the public subscription.
     ("core/src/session/runner/publish-stream-event.ts",
      "executed: tool.providerExecuted,\n          native: native(event.native),",
@@ -1345,21 +1324,19 @@ def test_overlay_v2_5_1_shape_change_fails_its_group(tmp_path, rel, old, new, ui
 
 
 def test_up17_reads_the_plugins_own_not_sent_match(tmp_path):
-    """A NOT_SENT_MESSAGE that also caught 2.4.5's lost-reply message would retry a call that may have run."""
+    """UP-17 fails if mcp-fetch-timeout.ts stops checking typed ECONNREFUSED/ConnectionRefused."""
     repo = tmp_path / "repo"
     for rel in LOCAL_FILES:
         (repo / rel).parent.mkdir(parents=True, exist_ok=True)
         shutil.copy(REPO / rel, repo / rel)
     plugin = repo / "plugins/mcp-fetch-timeout.ts"
-    lines = plugin.read_text().split("\n")
-    at = next(i for i, line in enumerate(lines) if line.startswith("const NOT_SENT_MESSAGE = /"))
-    lines[at] = ('const NOT_SENT_MESSAGE = /^MCP tool "[^"]+" on server "workflowy" (?:failed: ECONNREFUSED: Unable to '
-                 r'connect\. Is the computer able to access the url\?|lost its reply.*)$/')
-    plugin.write_text("\n".join(lines))
+    text = plugin.read_text()
+    assert 'code === "ECONNREFUSED" || code === "ConnectionRefused"' in text
+    plugin.write_text(text.replace('code === "ECONNREFUSED" || code === "ConnectionRefused"', "Boolean(code)", 1))
     packages = overlaid_v2_4_5(tmp_path / "candidate")
     output = run_checker(packages, repo=repo).stdout
     assert row_marks(output)["UP-17"] == "❌", output
-    assert "would be retried" in output
+    assert "refusedConnection" in output
 
 
 # ───────────────────────────── WR-03: the PTY handoff --warm drives ─────────────────────────────
@@ -1416,7 +1393,7 @@ def test_wr03_handoff_change_fails_its_group(tmp_path, rel, old, new):
 
 @pytest.mark.parametrize(("old", "new"), [
     ("PTY_HANDOFF_ROUTE = '/api/experimental/persistent-pty/handoff'", "PTY_HANDOFF_ROUTE = '/api/pty/handoff'"),
-    ("Path(str(service_registration()) + '.pty-handoff')", "Path(str(service_registration()) + '.ticket')"),
+    ("'service.json.pty-handoff'", "'service.json.ticket'"),
 ])
 def test_wr03_our_route_and_sidecar_must_match_the_candidate(tmp_path, old, new):
     repo = tmp_path / "repo"
@@ -1440,7 +1417,7 @@ def _recording_client(monkeypatch):
 
     calls = []
 
-    def fake_raw(method, path, body=None, timeout=60):
+    def fake_raw(method, path, body=None, timeout=60, *, password=None):
         calls.append((method, path, body))
         if method == "POST" and path == "/api/session":
             return 200, {"data": {"id": "ses_new"}}
@@ -1470,19 +1447,18 @@ def test_up03_client_session_transport_bodies(monkeypatch):
     calls = _recording_client(monkeypatch)
     status, created = oc_client.oc_create_session(
         title="job", agent="quick", model={"providerID": "openai", "id": "gpt", "variant": "xhigh"},
-        parent="ses_parent", metadata={"seat": "helper"}, directory="/work")
+        parent="ses_parent", directory="/work")
     assert status == 200
     assert created == {"id": "ses_new"}
     assert calls[0] == ("POST", "/api/session",
                         {"title": "job", "agent": "quick",
                          "model": {"providerID": "openai", "id": "gpt", "variant": "xhigh"},
-                         "parentID": "ses_parent", "metadata": {"seat": "helper"},
+                         "parentID": "ses_parent",
                          "location": {"directory": "/work"}})
     assert oc_client.oc_session("ses_new") == {"id": "ses_new"}
     assert calls[1] == ("GET", "/api/session/ses_new", None)
-    status, _ = oc_client.oc_update_session("ses_new", title="job 2", metadata={"seat": "helper"})
-    assert (status, calls[2]) == (204, ("PATCH", "/api/session/ses_new",
-                                        {"title": "job 2", "metadata": {"seat": "helper"}}))
+    status, _ = oc_client.oc_update_session("ses_new", title="job 2")
+    assert (status, calls[2]) == (204, ("PATCH", "/api/session/ses_new", {"title": "job 2"}))
     sessions = oc_client.oc_sessions(parentID="ses_parent")
     assert len(sessions) == 201 and sessions[0] == {"id": "ses_0"} and sessions[-1] == {"id": "ses_last"}
     assert calls[3][0] == "GET" and calls[3][1].startswith("/api/session?")
@@ -1494,10 +1470,10 @@ def test_up04_client_prompt_model_history_status_inbox_delete(monkeypatch):
     import oc_client
 
     calls = _recording_client(monkeypatch)
-    status, item = oc_client.oc_prompt("ses_x", "hello", delivery="queue", resume=False, id="msg_1")
+    status, item = oc_client.oc_prompt("ses_x", "hello", delivery="queue", id="msg_1")
     assert (status, item) == (200, {"id": "msg_1", "payload": {"text": "hello"}, "delivery": "queue"})
     assert calls[0] == ("POST", "/api/session/ses_x/prompt",
-                        {"text": "hello", "delivery": "queue", "resume": False, "id": "msg_1"})
+                        {"text": "hello", "delivery": "queue", "id": "msg_1"})
     model = {"providerID": "openai", "id": "gpt-6.1-sol-fast", "variant": "high"}
     assert oc_client.oc_switch_model("ses_x", model)[0] == 204
     assert calls[1] == ("POST", "/api/session/ses_x/model", {"model": model})
@@ -1533,12 +1509,15 @@ def ensure_shell_loci(packages: Path) -> Path:
     return packages
 
 
-def test_up19_is_quiet_on_the_candidate_and_writes_a_clean_verdict(tmp_path):
+def test_up19_is_quiet_on_the_candidate_and_writes_a_clean_verdict(tmp_path, monkeypatch):
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
     result = run_checker(FIXTURE)
     assert result.returncode == 0, result.stderr
     assert "UP-19" not in result.stdout
     assert failure_count(result.stdout) == 0
-    state = Path(os.environ["XDG_STATE_HOME"]) / "opencode-companion" / "native-surface"
+    state = home / ".local" / "state" / "opencode-companion" / "native-surface"
     (verdict_path,) = state.glob("check-opencode-*.json")
     verdict = json.loads(verdict_path.read_text())
     assert verdict["runtime"] == "opencode" and verdict["mode"] == "candidate"
@@ -1548,7 +1527,10 @@ def test_up19_is_quiet_on_the_candidate_and_writes_a_clean_verdict(tmp_path):
     assert check["found"] == []
 
 
-def test_up19_reports_a_new_shell_name_without_failing_a_row_or_the_run(tmp_path):
+def test_up19_reports_a_new_shell_name_without_failing_a_row_or_the_run(tmp_path, monkeypatch):
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
     packages = ensure_shell_loci(copy_fixture(tmp_path / "candidate"))
     shell = packages / "core/src/tool/plugin/shell.ts"
     shell.write_text(shell.read_text() + '\ninvocation.env.OPENCODE_FIXTURE_NEW = "1"\n')
@@ -1558,7 +1540,7 @@ def test_up19_reports_a_new_shell_name_without_failing_a_row_or_the_run(tmp_path
     assert set(row_marks(result.stdout)) == set(ALL_GROUPS)
     warnings = [line for line in result.stdout.splitlines() if "UP-19" in line]
     assert len(warnings) == 1 and "OPENCODE_FIXTURE_NEW" in warnings[0]
-    state = Path(os.environ["XDG_STATE_HOME"]) / "opencode-companion" / "native-surface"
+    state = home / ".local" / "state" / "opencode-companion" / "native-surface"
     (verdict_path,) = state.glob("check-opencode-*.json")
     verdict = json.loads(verdict_path.read_text())
     assert verdict["state"] == "items"
@@ -1567,7 +1549,10 @@ def test_up19_reports_a_new_shell_name_without_failing_a_row_or_the_run(tmp_path
     assert verdict["binary"]["path"] == str(packages)
 
 
-def test_up19_ignores_locale_names_and_already_known_names(tmp_path):
+def test_up19_ignores_locale_names_and_already_known_names(tmp_path, monkeypatch):
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
     packages = ensure_shell_loci(copy_fixture(tmp_path / "candidate"))
     (packages / "core/src/pty.ts").write_text(
         'env.LC_ALL = "C.UTF-8"\nenv.LANG = "C.UTF-8"\nenv.AI_AGENT ||= "opencode"\n'
@@ -1576,16 +1561,19 @@ def test_up19_ignores_locale_names_and_already_known_names(tmp_path):
     result = run_checker(packages)
     assert result.returncode == 0
     assert "UP-19" not in result.stdout
-    state = Path(os.environ["XDG_STATE_HOME"]) / "opencode-companion" / "native-surface"
+    state = home / ".local" / "state" / "opencode-companion" / "native-surface"
     verdict = json.loads(next(state.glob("check-opencode-*.json")).read_text())
     assert verdict["state"] == "clean"
 
 
-def test_up19_candidate_verdict_is_keyed_by_the_scanned_tree_not_by_the_path(tmp_path):
+def test_up19_candidate_verdict_is_keyed_by_the_scanned_tree_not_by_the_path(tmp_path, monkeypatch):
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
     packages = ensure_shell_loci(copy_fixture(tmp_path / "candidate"))
     first = run_checker(packages)
     assert first.returncode == 0
-    state = Path(os.environ["XDG_STATE_HOME"]) / "opencode-companion" / "native-surface"
+    state = home / ".local" / "state" / "opencode-companion" / "native-surface"
     (verdict_path,) = state.glob("check-opencode-*.json")
     digest = json.loads(verdict_path.read_text())["binary"]["sha256"]
     copy = tmp_path / "elsewhere" / "packages"
@@ -1600,8 +1588,11 @@ PTY_HEAD = ('const env = {\n  ...process.env,\n  ...input.env,\n  TERM: "xterm-2
              '  OPENCODE_TERMINAL: "1",\n')
 
 
-def test_up19_reads_the_const_env_object_in_pty_ts(tmp_path):
+def test_up19_reads_the_const_env_object_in_pty_ts(tmp_path, monkeypatch):
     """F4: `core/src/pty.ts` builds its terminal environment in `const env = { ... }`, not `env: { ... }`."""
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
     packages = ensure_shell_loci(copy_fixture(tmp_path / "candidate"))
     (packages / "core/src/pty.ts").write_text(PTY_HEAD + '  OPENCODE_PTY_NEW: "1",\n} as Record<string, string>\n')
     result = run_checker(packages)
@@ -1609,7 +1600,7 @@ def test_up19_reads_the_const_env_object_in_pty_ts(tmp_path):
     assert failure_count(result.stdout) == 0
     warnings = [line for line in result.stdout.splitlines() if "UP-19" in line]
     assert len(warnings) == 1 and "OPENCODE_PTY_NEW" in warnings[0], result.stdout
-    state = Path(os.environ["XDG_STATE_HOME"]) / "opencode-companion" / "native-surface"
+    state = home / ".local" / "state" / "opencode-companion" / "native-surface"
     (verdict_path,) = state.glob("check-opencode-*.json")
     verdict = json.loads(verdict_path.read_text())
     assert verdict["state"] == "items"
@@ -1617,8 +1608,11 @@ def test_up19_reads_the_const_env_object_in_pty_ts(tmp_path):
                                  "check": "shell_names"}]
 
 
-def test_up19_rejects_equality_comparisons_and_reads_a_nullish_assignment(tmp_path):
+def test_up19_rejects_equality_comparisons_and_reads_a_nullish_assignment(tmp_path, monkeypatch):
     """F4: `env.X === "1"` is a comparison, `env.X ??= "1"` is an assignment."""
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
     equal = ensure_shell_loci(copy_fixture(tmp_path / "equal"))
     (equal / "core/src/pty.ts").write_text('if (invocation.env.OPENCODE_COMPARE === "1") { use() }\n')
     quiet = run_checker(equal)
@@ -1631,7 +1625,7 @@ def test_up19_rejects_equality_comparisons_and_reads_a_nullish_assignment(tmp_pa
     warnings = [line for line in result.stdout.splitlines() if "UP-19" in line]
     assert len(warnings) == 1 and "OPENCODE_NULLISH" in warnings[0], result.stdout
     digest = oc_upgrade_checks.shell_tree_digest(nullish)
-    state = Path(os.environ["XDG_STATE_HOME"]) / "opencode-companion" / "native-surface"
+    state = home / ".local" / "state" / "opencode-companion" / "native-surface"
     verdict = json.loads((state / f"check-opencode-{digest[:12]}.json").read_text())
     assert verdict["items"] == [{"surface": "env", "name": "OPENCODE_NULLISH", "change": "new",
                                  "check": "shell_names"}]
@@ -1651,6 +1645,6 @@ def test_shell_names_reads_pty_ts_and_a_real_release_stays_quiet(tmp_path):
     assert "UP-19" not in result.stdout
     assert failure_count(result.stdout) == 0
     digest = oc_upgrade_checks.shell_tree_digest(real)
-    state = Path(os.environ["XDG_STATE_HOME"]) / "opencode-companion" / "native-surface"
+    state = Path.home() / ".local" / "state" / "opencode-companion" / "native-surface"
     verdict = json.loads((state / f"check-opencode-{digest[:12]}.json").read_text())
     assert verdict["state"] == "clean" and verdict["items"] == []

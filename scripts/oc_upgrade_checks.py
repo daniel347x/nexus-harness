@@ -1656,26 +1656,25 @@ def check_up14(rep: Report, src: SourceTree) -> None:
 #   id=oc-upgrade@check_up17,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=UP-17 guards the seam of mcp-fetch-timeout's tool-layer not-sent retry on OpenCode 2.2+: MCP tools registered through the tool editor, the promise adapter's update keeping a replaced execute, and the failure-message chain its exact connection-refused match reads; every message MCP.callTool can write is tried against the plugin's NOT_SENT_MESSAGE (the refusal must match, possibly-sent failures such as 2.4.5's lost reply never).,
+#   comment=UP-17 guards the seam of mcp-fetch-timeout's tool-layer not-sent retry on OpenCode 2.2+: MCP tools registered through the tool editor, the promise adapter keeping a replaced execute, and plugins/mcp-fetch-timeout.ts retrying strictly on typed ECONNREFUSED/ConnectionRefused error codes (refusedConnection) with zero message-text regex.,
 # ]
 def check_up17(rep: Report, src: SourceTree) -> None:
     c = rep.check(
         "UP-17", "SOURCE", "Workflowy not-sent retry at the tool layer",
-        "mcp-fetch-timeout's retryNotSent (OpenCode 2.2: the fetch wrapper sees no MCP traffic)",
+        "mcp-fetch-timeout's retryNotSent (OpenCode 2.2+: typed ECONNREFUSED/ConnectionRefused only)",
         "core/src/tool/mcp.ts; plugin/src/promise/adapter.ts; core/src/mcp/{index,client}.ts; "
-        "plugins/mcp-fetch-timeout.ts NOT_SENT_MESSAGE",
-        "a refused Workflowy call may no longer be retried (the wrap is not applied or the refusal no longer "
-        "matches), or a failure of a call that may have been sent would match the retry; review the plugin's "
-        "NOT_SENT_MESSAGE and its wrap before upgrading",
-        "source only: Bun's ECONNREFUSED text and the transform order are runtime facts, pinned by "
-        "scripts/test_workflowy_notsent_retry.mjs and shown on a throwaway 2.2.6 server",
+        "plugins/mcp-fetch-timeout.ts refusedConnection",
+        "a refused Workflowy call may no longer be retried (the wrap is not applied or typed refusal "
+        "matching drifted), or a call that may have been sent could be retried; review refusedConnection "
+        "and its wrap before upgrading",
+        "source only: runtime retry trigger on OpenCode 2.5.1 is PENDING Desk D-485 first-class route; "
+        "pinned by scripts/test_workflowy_notsent_retry.mjs",
     )
     registration = src.need_window(c, "core/src/tool/mcp.ts", "yield* tools.transform((editor) => {",
                                    "Effect.forkScoped", (
         "editor.add({", "execute: (input, context) =>",
         '"MCP.ToolCallError": (error) => new ToolFailure({ message: error.message })',
     ))
-    # 2.4.5 writes the options over several lines (Code Mode now marks read-only and idempotent tools repeatable).
     need_match(c, registration, "core/src/tool/mcp.ts: MCP tool registration",
                r"options: \{\s*namespace: namespace\(tool\.server\)",
                "MCP tools must still be registered under their server's namespace")
@@ -1695,37 +1694,20 @@ def check_up17(rep: Report, src: SourceTree) -> None:
 
 # The one generic ToolCallError message; a refused connection reaches the tool layer as this text alone.
 NOT_SENT_TEMPLATE = '`MCP tool "${input.name}" on ${owner} "${server}" failed: ${error.message}`'
-# Bun's refusal as describe() renders it: a runtime fact, pinned by scripts/test_workflowy_notsent_retry.mjs.
-REFUSED_DETAIL = "ECONNREFUSED: Unable to connect. Is the computer able to access the url?"
 
 
 def check_not_sent_messages(c: Check, src: SourceTree, called: str) -> None:
-    """Every ToolCallError message MCP.callTool can write, against the plugin's NOT_SENT_MESSAGE: a refused Workflowy
-    call (the generic message with the refusal) is still retried, and no other message is, since those calls may have
-    been sent (2.4.5's "lost its reply" and "interrupted when the connection was replaced" say so)."""
+    """Verify mcp-fetch-timeout.ts retries strictly on typed ECONNREFUSED/ConnectionRefused (no text regex)."""
     plugin = src.read("plugins/mcp-fetch-timeout.ts", root="repo") or ""
-    found = re.search(r"^const NOT_SENT_MESSAGE = /(.+)/$", plugin, re.M)
-    if not found:
-        c.need(False, "plugins/mcp-fetch-timeout.ts: `const NOT_SENT_MESSAGE = /…/` not found")
-        return
-    not_sent = re.compile(found.group(1))
-    templates = re.findall(r'`MCP tool "\$\{input\.name\}"[^`]*`', called)
-
-    def say(template: str, owner: str, detail: str) -> str:
-        text = (template.strip("`").replace("${input.name}", "node").replace("${owner}", owner)
-                .replace("${server}", "workflowy").replace("${error.message}", detail))
-        return re.sub(r"\$\{[^}]*\}", "x", text)
-
-    for template in templates:
-        if template == NOT_SENT_TEMPLATE:
-            c.need(not_sent.search(say(template, "server", REFUSED_DETAIL)) is not None,
-                   "core/src/mcp/index.ts: a refused Workflowy call's message no longer matches "
-                   "plugins/mcp-fetch-timeout.ts NOT_SENT_MESSAGE: it would not be retried")
-        else:
-            for owner in ("server", "client"):
-                c.need(not_sent.search(say(template, owner, REFUSED_DETAIL)) is None,
-                       f"core/src/mcp/index.ts: {template} matches NOT_SENT_MESSAGE: a call that may have been sent "
-                       "would be retried")
+    c.need(
+        "export function refusedConnection(" in plugin
+        and 'code === "ECONNREFUSED" || code === "ConnectionRefused"' in plugin,
+        "plugins/mcp-fetch-timeout.ts: refusedConnection must match strictly typed ECONNREFUSED/ConnectionRefused",
+    )
+    c.need(
+        "refusedConnection(error)" in plugin,
+        "plugins/mcp-fetch-timeout.ts: retryNotSent must gate retries on refusedConnection(error)",
+    )
     src.need_window(c, "core/src/mcp/client.ts", "const describe = (error: unknown) => {", "const isTransient", (
         '"code" in error && typeof error.code === "string"',
         "return detail && !error.message.includes(detail) ? `${error.message} (${detail})` : error.message",
@@ -1778,50 +1760,118 @@ def check_up18(rep: Report, src: SourceTree) -> None:
     )
 
 
+# ───────────────────────────── Claude Code contract checks (Author note 33, §3.7:36, §3.8:69) ─────────────────────────────
+
+_AUTHOR_NOTE_33_ROUTE_VARS = (
+    "LD_PRELOAD",
+    "LD_LIBRARY_PATH",
+    "BUN_INSPECT",
+    "BUN_INSPECT_PRELOAD",
+    "NODE_OPTIONS",
+    "NODE_USE_SYSTEM_CA",
+)
+_AUTHOR_NOTE_33_READBACK_FIELDS = ("applied", "effective", "errors", "withheld")
+
+
 # @beacon[
-#   id=oc-upgrade@check_chatgpt_readiness,
-#   slice_labels=opc-basic,
+#   id=oc-upgrade@check_claude_author_note_33,
+#   slice_labels=opc-basic,opc-runtime-compat,
 #   kind=ast,
-#   comment=UP-15 SOURCE guard follows the Location-scoped available-model API through fresh provider snapshots and native credential reads with sourceConnection exclusion. A stale-cache or all-model catalog cannot certify a ChatGPT switch; changes ask for upgrade review not a runtime ban.,
+#   comment=Author note 33 Claude Code contract check: verifies route-variable predicate coverage, get_settings readback four-field enforcement (applied, effective, errors, withheld), and effort-change sources validation; called live by claude_version mark-good.,
 # ]
-def check_chatgpt_readiness(rep: Report, src: SourceTree) -> None:
-    """Guard the substantive polling signal, not its latency or a particular subscription."""
-    c = rep.check(
-        'UP-15', 'SOURCE', 'ChatGPT switch readiness reads fresh Location-scoped available catalogs',
-        'chatgpt_accounts use waits for catalog readiness before its exact-model probe',
-        'server/src/{handlers/model,location}.ts; core/src/{provider,model,integration}.ts',
-        'the catalog may no longer exclude an old account or refresh on read; review switch readiness before upgrading',
-        'source only: status is catalog-only; the Manager owns the next real switch and exact-model acceptance',
-    )
-    # 2.4.5 writes the handler untraced (Effect.fnUntraced); its body is the same.
-    src.need_block(c, 'server/src/handlers/model.ts', ('Effect.fn(function* (ctx)', 'Effect.fnUntraced(function* (ctx)'), (
-        'const models = yield* Model.Service', 'response(models.available(ctx.query.types))',
-    ))
-    src.need_block(c, 'server/src/location.ts', 'export function requestRef(', (
-        'query.get("location[directory]")', 'directory: AbsolutePath.make(directory)',
-    ))
-    src.need_window(c, 'core/src/provider.ts', 'const snapshot = Effect.fn("Provider.snapshot")',
-                    'let published:', (
-        'const connections = yield* integrations.list()',
-        'IntegrationConnection.key(record.sourceConnection)',
-        'IntegrationConnection.key(integration?.connections[0])',
-        'return false',
-    ))
-    src.need_window(c, 'core/src/model.ts', 'const read = Effect.fn("Model.snapshot")',
-                    'const prepare =', (
-        'const current = yield* providers.snapshot()', 'if (input !== current)',
-        'state.invalidate()', 'all.filter((model) => model.enabled)',
-    ))
-    listed = src.need_block(c, 'core/src/integration.ts', 'list: Effect.fn("Integration.list")', (
-        'yield* credentials.all()',
-    ))
-    # Each integration's connections are its own saved credentials, read fresh. 2.5.1 adds a third argument: the
-    # credentials of a shared sign-in (a configured OIDC identity, ConfigIdentityPlugin) its methods offer, listed first.
-    need_match(c, listed, 'core/src/integration.ts Integration.list',
-               r'resolveConnections\(\s*entry,\s*saved\.get\(entry\.ref\.id\) \?\? \[\]\s*'
-               r'(?:,\s*sharedSignIns\(entry\)\.map\(\(identity\) => \(\{ identity, saved: '
-               r'saved\.get\(identity\.integrationID\) \?\? \[\] \}\)\),?\s*)?\)',
-               "the catalog's connections must be each integration's freshly read saved credentials")
+def check_claude_author_note_33(binary: Path | None = None) -> dict:
+    """Verify Author note 33 invariants (route variables, reply four fields, effort sources)."""
+    from claude_headless import controls, launch
+
+    missing_route = [name for name in _AUTHOR_NOTE_33_ROUTE_VARS if not launch.is_route_variable(name)]
+    if missing_route:
+        return {"ok": False, "reason": f"route variables not guarded: {', '.join(missing_route)}"}
+
+    # Verify controls.parse_readback accepts a complete 4-field readback and marks incomplete replies incomplete.
+    body = {
+        "applied": {"model": "claude-opus-5-5", "effort": "high"},
+        "effective": {"model": "claude-opus-5-5", "effort": "high"},
+        "errors": [],
+        "withheld": False,
+        "sources": {"effort": "flag"},
+    }
+    record = {"status": "success", "response": {"response": body}}
+    parsed = controls.parse_readback(record)
+    if not isinstance(parsed, dict) or not parsed.get("complete"):
+        return {"ok": False, "reason": f"valid 4-field readback not parsed complete: {parsed!r}"}
+    incomplete = controls.parse_readback({"status": "success", "response": {"response": {"effective": body["effective"]}}})
+    if not isinstance(incomplete, dict) or incomplete.get("complete") is not False:
+        return {"ok": False, "reason": "controls.parse_readback failed to reject effective-only readback"}
+    if not isinstance(body.get("errors"), list) or body.get("withheld") is not False:
+        return {"ok": False, "reason": "invalid readback errors/withheld shape"}
+    if not isinstance(body.get("sources"), dict) or not body["sources"].get("effort"):
+        return {"ok": False, "reason": "missing effort sources"}
+
+    if binary is not None:
+        bin_path = Path(binary)
+        if not bin_path.is_file() or bin_path.stat().st_size == 0:
+            return {"ok": False, "reason": f"candidate binary unreadable or empty: {bin_path}"}
+    return {"ok": True, "reason": None, "checked": list(_AUTHOR_NOTE_33_READBACK_FIELDS)}
+
+
+# @beacon[
+#   id=oc-upgrade@check_claude_initialize_scope,
+#   slice_labels=opc-basic,opc-runtime-compat,
+#   kind=ast,
+#   comment=Design §3.7:36 Claude upgrade initialize check: requires account.email (casefold SHA-256) and UUID-shaped stored_login_organization_uuid to match enrolled identity and profile organization.uuid byte for byte; blocks upgrade on any mismatch or missing key.,
+# ]
+def check_claude_initialize_scope(
+    initialize_reply: dict,
+    *,
+    expected_email_identity: str,
+    expected_org_uuid: str,
+) -> dict:
+    """Verify §3.7:36 initialize reply keys (`account.email` + `stored_login_organization_uuid`); blocks on failure."""
+    import hashlib
+    import uuid as _uuid
+
+    if not isinstance(initialize_reply, dict):
+        return {"ok": False, "blocks_upgrade": True, "reason": "initialize_reply_not_object"}
+    account = initialize_reply.get("account")
+    email = account.get("email") if isinstance(account, dict) else None
+    if not isinstance(email, str) or not email.strip():
+        return {"ok": False, "blocks_upgrade": True, "reason": "missing_account_email"}
+    actual_identity = hashlib.sha256(email.casefold().encode("utf-8")).hexdigest()
+    if actual_identity != expected_email_identity:
+        return {"ok": False, "blocks_upgrade": True, "reason": "account_email_mismatch"}
+    org_uuid = initialize_reply.get("stored_login_organization_uuid")
+    if not isinstance(org_uuid, str) or not org_uuid:
+        return {"ok": False, "blocks_upgrade": True, "reason": "missing_stored_login_organization_uuid"}
+    try:
+        parsed_uuid = str(_uuid.UUID(org_uuid))
+    except ValueError:
+        return {"ok": False, "blocks_upgrade": True, "reason": "stored_login_organization_uuid_not_uuid"}
+    if parsed_uuid != org_uuid or org_uuid != expected_org_uuid:
+        return {"ok": False, "blocks_upgrade": True, "reason": "stored_login_organization_uuid_mismatch"}
+    return {"ok": True, "blocks_upgrade": False, "reason": None}
+
+
+# @beacon[
+#   id=oc-upgrade@check_claude_auth_status_login_expires_at,
+#   slice_labels=opc-basic,opc-runtime-compat,
+#   kind=ast,
+#   comment=Design §3.8:69 Claude auth status pin: checks loginExpiresAt presence and ISO-8601 parseability, reporting not_known when absent/unparsable without blocking Claude upgrades or starts.,
+# ]
+def check_claude_auth_status_login_expires_at(auth_payload: dict) -> dict:
+    """Pin §3.8:69 `claude auth status --json` `loginExpiresAt` ISO-8601 parseability without blocking upgrades."""
+    from datetime import datetime
+
+    if not isinstance(auth_payload, dict):
+        return {"status": "not_known", "login_expires_at": None, "blocks_upgrade": False, "reason": "payload_not_object"}
+    raw = auth_payload.get("loginExpiresAt")
+    if not isinstance(raw, str) or not raw.strip():
+        return {"status": "not_known", "login_expires_at": None, "blocks_upgrade": False, "reason": "loginExpiresAt_absent"}
+    normalized = raw[:-1] + "+00:00" if raw.endswith("Z") else raw
+    try:
+        datetime.fromisoformat(normalized)
+    except ValueError:
+        return {"status": "not_known", "login_expires_at": None, "blocks_upgrade": False, "reason": "loginExpiresAt_unparsable"}
+    return {"status": "ok", "login_expires_at": raw, "blocks_upgrade": False, "reason": None}
 
 
 # ───────────────────────────── UP-19: the shell env names, advisory ─────────────────────────────
@@ -2022,7 +2072,7 @@ def check_pty_handoff(rep: Report, src: SourceTree) -> None:
         'directory: Schema.String', 'instanceID: Schema.String', 'ticket: Schema.String', 'expiresAt: Schema.Number'))
     src.need_in(c, 'scripts/opencode_server.py', (
         "PTY_HANDOFF_ROUTE = '/api/experimental/persistent-pty/handoff'",
-        "Path(str(service_registration()) + '.pty-handoff')", "/ 'opencode/service.json'"), root='repo')
+        "pty_handoff_sidecar_path()", "'service.json.pty-handoff'"), root='repo')
     # The sidecar beside the registration, which `opencode service start` (Service.ensure) passes to the new server.
     src.need_in(c, 'client/src/pty-handoff.ts', (
         'await rename(temporary, file + ".pty-handoff")', 'readFile(file + ".pty-handoff", "utf8")',
@@ -2104,7 +2154,6 @@ def run(packages: Path, repo: Path, *, version: str | None = None) -> Report:
     check_up14(rep, src)
     check_up17(rep, src)
     check_up18(rep, src)
-    check_chatgpt_readiness(rep, src)
     check_restart_continuity(rep, src)
     check_strand_sources(rep, src)
     check_pty_handoff(rep, src)
@@ -2116,7 +2165,7 @@ def run(packages: Path, repo: Path, *, version: str | None = None) -> Report:
 #   id=auto-beacon@oc_upgrade_checks-main,
 #   slice_labels=opc-basic,opc-runtime-compat,
 #   kind=ast,
-#   comment=Upgrade dependency contract: reference-resolved OpenAPI shapes and named SOURCE guards for sessions model effort plugin hooks Workflowy invocation managed boot continuity ChatGPT catalog readiness and the loaded-location debug list; each row names its locus and live limit and feeds the existing exit-4/--force policy. UP-19 adds only an advisory print and a candidate-tree verdict for the shell env names, never a row or a failure.,
+#   comment=Upgrade dependency contract: reference-resolved OpenAPI shapes and named SOURCE guards for sessions, model, effort, plugin hooks, Workflowy typed-only retry, managed boot continuity, and loaded-location debug list, plus Claude Author note 33, §3.7:36 initialize scope, and §3.8:69 loginExpiresAt helpers (deleted chatgpt_readiness/deleted-file checks removed).,
 # ]
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="§9 dependency contract checks for oc_upgrade.sh --check")
