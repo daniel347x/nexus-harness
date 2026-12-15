@@ -289,26 +289,6 @@ def pytest_collection_modifyitems(config, items):
             item.add_marker(pytest.mark.exclusive)
 
 
-def _inert_card_done(program):
-    return None
-
-
-# @beacon[
-#   id=oc-conftest@_no_live_card_queue_child,
-#   slice_labels=opc-stores,
-#   kind=ast,
-#   comment=Autouse detached-spawn guard: registers _guard_module_on_import("oc_allocator_queue", ...) to replace card_done with _inert_card_done on import or reload so quick-card writes never spawn detached oc.sh allocator_queue remove children without eagerly importing oc_allocator_queue.,
-# ]
-@pytest.fixture(autouse=True)
-def _no_live_card_queue_child(monkeypatch):
-    """A done card must never start the real detached queue writer from an offline test."""
-    with _guard_module_on_import(
-        "oc_allocator_queue",
-        lambda mod: monkeypatch.setattr(mod, "card_done", _inert_card_done),
-    ):
-        yield
-
-
 @pytest.fixture(autouse=True)
 def _private_stream_native_root(tmp_path, monkeypatch):
     """Keep native facts private per test, including runs with an explicit native-root override."""

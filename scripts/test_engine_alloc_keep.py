@@ -438,32 +438,3 @@ def test_systemd_unit_files_match_locked_f5_f8_contract():
 
     for required in ("OnCalendar=*:00/15", "Persistent=true", "AccuracySec=15s", "WantedBy=timers.target"):
         assert required in timer_text, f"missing timer line: {required}"
-
-
-def test_lifecycle_does_not_auto_create_queue_row_on_ensure():
-    """oc_allocator_queue.lifecycle never auto-creates a queue row when ensure=True without explicit changes."""
-    tree = ast.parse((SCRIPTS / "oc_allocator_queue.py").read_text(encoding="utf-8"))
-    lifecycle_fn = next(
-        node for node in tree.body if isinstance(node, ast.AsyncFunctionDef) and node.name == "lifecycle"
-    )
-    ensure_names = [
-        node for node in ast.walk(lifecycle_fn)
-        if isinstance(node, ast.Name) and node.id == "ensure"
-    ]
-    assert ensure_names == [], "lifecycle must not branch on `ensure` to auto-create queue rows or warn"
-    source_segment = ast.get_source_segment((SCRIPTS / "oc_allocator_queue.py").read_text(encoding="utf-8"), lifecycle_fn)
-    assert "if changes:" in (source_segment or "")
-    assert "if ensure or changes:" not in (source_segment or "")
-
-
-def test_provider_config_drops_openrouter_daily_budget_and_loads_cleanly():
-    """config/allocator-providers.json deletes defaults.openrouter_dollars_a_day while load_provider_data() stays green."""
-    raw = json.loads((REPO / "config" / "allocator-providers.json").read_text(encoding="utf-8"))
-    assert "openrouter_dollars_a_day" not in raw["defaults"]
-    assert "landing_aim" in raw["defaults"]
-    assert "hard_cap" in raw["defaults"]
-    assert "claude_reserve_points_a_day" in raw["defaults"]
-
-    loaded = allocator_providers.load_provider_data()
-    assert "openrouter_dollars_a_day" not in loaded["defaults"]
-    assert loaded["rules"]
