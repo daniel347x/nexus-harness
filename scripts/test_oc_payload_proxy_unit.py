@@ -258,3 +258,250 @@ def test_no_listener_broker_socket():
     assert not hasattr(proxy, "listener_address")
     for token in ("ListenerBroker", "receive_listener", "SO_PEERCRED", "features.json", "lifetime_class"):
         assert token not in source
+
+
+def test_stream_observation_no_live_socket_reads_supervisor_record(tmp_path):
+    """Observation reads whole atomically-replaced epoch snapshots listed by current supervisor.json + I-9 read_process, with zero live socket or lock files."""
+    import stream_observation as obs
+    from engine.state.process import capture_witness
+
+    obs_source = (ROOT / "proxy" / "stream_observation.py").read_text(encoding="utf-8")
+    for deleted in ("_serve_live", "_sync_live_epochs", "live_observation_address", "SO_PEERCRED", "_readable", "stream-snapshots.lock", "observation-readers.lock"):
+        assert deleted not in obs_source, f"forbidden token {deleted!r} still in stream_observation.py"
+    assert not hasattr(obs, "live_observation_address")
+    assert not hasattr(obs.ObservationStore, "_serve_live")
+    assert not hasattr(obs.ObservationStore, "_sync_live_epochs")
+
+    state_dir = tmp_path / "proxy-state"
+    usage_dir = tmp_path / "usage"
+    worker_a = obs.ObservationStore(state_dir, usage_dir=usage_dir, current_invocation_id="inv-live-1")
+    assert worker_a.process_witness == capture_witness(os.getpid())
+    witness_a = worker_a.process_witness
+    assert witness_a is not None and {"pid", "pid_start", "boot_id"} <= set(witness_a)
+
+    # Open an in-flight stream on worker A and publish its whole atomic epoch snapshot.
+    rw = worker_a.open_exchange(
+        headers={},
+        session="ses_drain_live",
+        route="openai",
+        model="gpt-5",
+        original_body=b"{}",
+        started_at_ms=1_700_000_000_000,
+        path="/openai/v1/responses",
+    )
+    rw.attempt(1)
+    worker_a._persist()
+
+    snap_file = state_dir / "stream-epochs" / f"{worker_a.epoch}.json"
+    assert snap_file.is_file()
+    snap_data = json.loads(snap_file.read_text(encoding="utf-8"))
+    assert snap_data["writer"]["witness"] == witness_a
+    assert snap_data["writer"]["pid_start"] == witness_a["pid_start"]
+    assert snap_data["writer"]["boot_id"] == witness_a["boot_id"]
+    assert not (state_dir / "stream-snapshots.lock").exists()
+    assert not (worker_a.native_root / ".observation-readers.lock").exists()
+
+    # Write supervisor.json naming worker A as draining under systemd invocation inv-live-1.
+    proxy.write_supervisor_record(state_dir, {
+        "schema": "proxy-supervisor/1",
+        "invocation_id": "inv-live-1",
+        "reload_seq": 1,
+        "workers": [
+            {
+                "epoch": worker_a.epoch,
+                "witness": witness_a,
+                "commit": "abc1234",
+                "started_for": "start",
+                "state": "draining",
+            },
+        ],
+    })
+
+    view = obs.read_live_epochs(
+        state_dir,
+        current_invocation_id="inv-live-1",
+        process_reader=lambda pid, start, boot: "alive" if (pid, start, boot) == (witness_a["pid"], witness_a["pid_start"], witness_a["boot_id"]) else "gone",
+    )
+    assert view["status"] == "current"
+    assert len(view["workers"]) == 1
+    assert view["workers"][0]["recorded_state"] == "draining"
+    assert view["workers"][0]["liveness"] == "alive"
+    assert view["workers"][0]["live"] is True
+    assert worker_a.epoch in view["epochs"]
+    assert len(view["streams"]) == 1
+    assert view["streams"][0]["session_id"] == "ses_drain_live"
+    assert view["streams"][0]["worker_recorded_state"] == "draining"
+    assert view["streams"][0]["worker_liveness"] == "alive"
+
+    # Peer ObservationStore sees the draining worker's stream via supervisor.json + I-9 without any socket.
+    worker_b = obs.ObservationStore(
+        state_dir,
+        usage_dir=usage_dir,
+        current_invocation_id="inv-live-1",
+        process_reader=lambda pid, start, boot: "alive" if pid == witness_a["pid"] else "gone",
+    )
+    worker_b._sync_epochs()
+    assert worker_b.health["supervisor_record"] == "current"
+    peer_streams = worker_b.snapshot("ses_drain_live")["streams"]
+    assert len(peer_streams) == 1
+    assert peer_streams[0]["worker_recorded_state"] == "draining"
+    assert peer_streams[0]["worker_liveness"] == "alive"
+    worker_a.finish()
+    worker_b.finish()
+
+
+def test_stream_observation_stale_record_or_gone_worker_never_shown_live(tmp_path):
+    """A mismatched/missing InvocationID yields record_not_current; gone or not-known workers never display live."""
+    import stream_observation as obs
+
+    state_dir = tmp_path / "proxy-state"
+    usage_dir = tmp_path / "usage"
+    worker = obs.ObservationStore(state_dir, usage_dir=usage_dir)
+    rw = worker.open_exchange(
+        headers={},
+        session="ses_stale",
+        route="openai",
+        model="gpt-5",
+        original_body=b"{}",
+        started_at_ms=1_700_000_000_000,
+        path="/openai/v1/responses",
+    )
+    rw.attempt(1)
+    worker._persist()
+    witness = {"pid": 999999, "pid_start": 4242, "boot_id": "boot-a"}
+    proxy.write_supervisor_record(state_dir, {
+        "schema": "proxy-supervisor/1",
+        "invocation_id": "inv-old",
+        "reload_seq": 0,
+        "workers": [
+            {
+                "epoch": worker.epoch,
+                "witness": witness,
+                "commit": "deadbeef",
+                "started_for": "start",
+                "state": "accepting",
+            },
+        ],
+    })
+
+    # 1. Mismatched systemd InvocationID -> record_not_current, zero live workers/streams.
+    stale = obs.read_live_epochs(
+        state_dir,
+        current_invocation_id="inv-new",
+        process_reader=lambda *_a: "alive",
+    )
+    assert stale["status"] == "record_not_current"
+    assert stale["workers"] == []
+    assert stale["epochs"] == {}
+    assert stale["streams"] == []
+
+    # 2. Missing systemd InvocationID (unit inactive / crashed supervisor) -> record_not_current.
+    inactive = obs.read_live_epochs(
+        state_dir,
+        invocation_reader=lambda: None,
+        process_reader=lambda *_a: "alive",
+    )
+    assert inactive["status"] == "record_not_current"
+    assert inactive["streams"] == []
+
+    # Peer store also clears live views when supervisor.json is not current.
+    peer = obs.ObservationStore(state_dir, usage_dir=usage_dir, current_invocation_id="inv-new", process_reader=lambda *_a: "alive")
+    peer._sync_epochs()
+    assert peer.health["supervisor_record"] == "record_not_current"
+    assert peer.snapshot("ses_stale")["streams"] == []
+
+    # 3. Matching InvocationID, I-9 read_process returns "gone" -> live display ended.
+    gone_view = obs.read_live_epochs(
+        state_dir,
+        current_invocation_id="inv-old",
+        process_reader=lambda *_a: "gone",
+    )
+    assert gone_view["status"] == "current"
+    assert len(gone_view["workers"]) == 1
+    assert gone_view["workers"][0]["recorded_state"] == "accepting"
+    assert gone_view["workers"][0]["liveness"] == "gone"
+    assert gone_view["workers"][0]["live"] is False
+    assert gone_view["streams"] == []
+
+    # 4. Matching InvocationID, I-9 read_process returns "not known" -> shown visibly beside recorded_state, never live.
+    unknown_view = obs.read_live_epochs(
+        state_dir,
+        current_invocation_id="inv-old",
+        process_reader=lambda *_a: "not known",
+    )
+    assert unknown_view["status"] == "current"
+    assert len(unknown_view["workers"]) == 1
+    assert unknown_view["workers"][0]["recorded_state"] == "accepting"
+    assert unknown_view["workers"][0]["liveness"] == "not known"
+    assert unknown_view["workers"][0]["live"] is False
+    assert unknown_view["streams"] == []
+
+    worker.finish()
+    peer.finish()
+
+
+def test_stream_observation_no_mtime_cursor_or_collect_before_restart(tmp_path):
+    """Cursors use (st_dev, st_ino) + offset against st_size with zero mtime_ns, collect_before_restart, or legacy liveness helpers."""
+    import stream_observation as obs
+
+    obs_source = (ROOT / "proxy" / "stream_observation.py").read_text(encoding="utf-8")
+    for forbidden in (
+        "mtime_ns",
+        "collect_before_restart",
+        "retention_main",
+        "snapshot_owner_alive",
+        "process_is_alive",
+        "process_start_ticks",
+        "OC_STREAM_NATIVE_ROOT",
+        "XDG_STATE_HOME",
+        "except Exception",
+        "os.kill",
+    ):
+        assert forbidden not in obs_source, f"forbidden token {forbidden!r} still in stream_observation.py"
+    assert not hasattr(obs.ObservationStore, "collect_before_restart")
+    assert not hasattr(obs, "snapshot_owner_alive")
+    assert not hasattr(obs, "retention_main")
+
+    state_dir = tmp_path / "proxy-state"
+    native_root = tmp_path / "stream-native"
+    epoch_dir = native_root / "11111111-1111-4111-8111-111111111111"
+    epoch_dir.mkdir(parents=True)
+    native_file = epoch_dir / "22222222-2222-4222-8222-222222222222.jsonl"
+    line1 = json.dumps({
+        "schema": 2,
+        "type": "session.step.started",
+        "native_epoch": epoch_dir.name,
+        "plugin_generation": native_file.stem,
+        "observation_seq": 1,
+        "event_id": "evt-1",
+        "session_id": "ses_cursor",
+        "assistant_message_id": "msg-1",
+        "aggregate_seq": 1,
+        "created": 1_700_000_000_000,
+        "observed_at_ms": 1_700_000_000_000,
+    }) + "\n"
+    native_file.write_text(line1, encoding="utf-8")
+
+    store = obs.ObservationStore(state_dir, native_root=native_root)
+    store._tail_native()
+    store._persist()
+
+    assert native_file in store.native_files
+    cursor = store.native_files[native_file]
+    st = native_file.stat()
+    assert cursor["identity"] == (st.st_dev, st.st_ino)
+    assert cursor["offset"] == st.st_size
+    assert "mtime_ns" not in cursor
+
+    snap = json.loads((state_dir / "stream-epochs" / f"{store.epoch}.json").read_text(encoding="utf-8"))
+    files_ck = snap["native_checkpoint"]["files"]
+    assert len(files_ck) == 1
+    assert files_ck[0]["identity"] == [st.st_dev, st.st_ino]
+    assert files_ck[0]["offset"] == st.st_size
+    assert "mtime_ns" not in files_ck[0]
+
+    # Truncating the file (st_size < offset) is detected by offset vs st_size without mtime_ns.
+    native_file.write_text("", encoding="utf-8")
+    store._tail_native()
+    assert "native_file_replaced" in store.native_files[native_file]["coverage"]
+    store.finish()

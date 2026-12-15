@@ -996,7 +996,9 @@ def test_usage_log_independent_of_summary_switch_original_effort_and_no_usage_in
     relay._forward()
     while not store.jobs.empty():
         store._consume(*store.jobs.get())
-    usage = json.loads((tmp_path / "usage" / "openai-usage.jsonl").read_text())
+    usage_files = sorted((tmp_path / "usage").glob("openai-usage-*.jsonl"))
+    assert len(usage_files) == 1
+    usage = json.loads(usage_files[0].read_text())
     assert usage["schema"] == 2 and usage["exchange_id"] == records[0]["exchange_id"]
     assert usage["status"] == 200 and usage["time"].endswith("Z") and usage["reasoning"] == {"effort": "medium"}
     assert records[0]["effort_after"] == "xhigh" and records[0]["effort_before"] == "medium"
@@ -1095,38 +1097,6 @@ def test_worker_failure_reports_content_free_type_location_and_clock(monkeypatch
     for _ in range(100):
         store.offer("chunk", (("failed", 1), b"ephemeral"))
     assert store.jobs.qsize() == 0
-
-
-def test_retention_reader_lease_never_holds_up_relay_or_physical_status(monkeypatch, tmp_path):
-    import fcntl
-    store = proxy.ObservationStore(tmp_path / "proxy")
-    store.native_root.mkdir(parents=True)
-    lease = (store.native_root / ".observation-readers.lock").open("a+b")
-    original = fcntl.flock
-    original(lease, fcntl.LOCK_EX)
-    entered, returned = threading.Event(), threading.Event()
-    def observed_lock(file, operation):
-        if operation == fcntl.LOCK_SH:
-            entered.set()
-        return original(file, operation)
-    monkeypatch.setattr(fcntl, "flock", observed_lock)
-    store.start()
-    assert entered.wait(5), "hold the actual worker at the collector's exclusion lease"
-    relay, upstream, _ = memory_relay(monkeypatch, store)
-    writer = relay.wfile
-    def forward():
-        relay._forward(); returned.set()
-    thread = threading.Thread(target=forward)
-    thread.start()
-    try:
-        assert returned.wait(5), "neither completion nor status may join a cleanup/reader lease"
-        fact = store.snapshot("ses_memory")["streams"][0]
-        assert fact["relay_phase"] == "normal_end" and fact["upstream_eof"] and fact["terminator_flushed"]
-        assert fact["unresolved"] and store.health["worker_state"] == "starting"
-        assert writer.writes[-1] == b"0\r\n\r\n" and upstream.closed
-    finally:
-        store.stop(); lease.close(); thread.join(5); store.worker.join(5)
-    assert not thread.is_alive() and not store.worker.is_alive()
 
 
 def test_normal_observer_start_tick_and_stop_print_nothing(monkeypatch, tmp_path, capsys):
