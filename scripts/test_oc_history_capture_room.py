@@ -642,7 +642,8 @@ def test_compact_month_refuses_open_or_non_purged_owners_and_admits_once_all_pur
         real_room = RealRoom.over(store)
 
         h.capture_neon(sid_a, source_path=tpath, engine_session_id=ENGINE_NATIVE,
-                       con=world.con, settings=world.settings, room=real_room, store=store)
+                       con=world.con, settings=world.settings, room=real_room, store=store,
+                       env={'OPENCODE_SESSION_ID': caller_sid})
         key_a = 'antigravity:' + sid_a
         # 1. Refused before export exists.
         res_unexported = h.compact_month('2026-10', con=world.con, settings=world.settings,
@@ -905,11 +906,13 @@ def test_wo1_default_capture_and_sweep_open_writable_store_when_room_is_readonly
     state_schema.ensure(store)
     mark_schema.ensure(store)
     ensure_purge(store)
+    caller_sid = 'ses_wo1_caller_open'
     sid = 'agy-' + NATIVE
     key = 'antigravity:' + sid
     tpath = jsonl(tmp_path / 'brain' / ENGINE_NATIVE / 'transcript_full.jsonl', [
         {'step_index': 1, 'type': 'USER_INPUT', 'source': 'USER_EXPLICIT',
          'created_at': '2026-10-01T12:34:56.789Z', 'content': 'Default path turn 1'}])
+    _seed_store_session(store, caller_sid, engine='opencode', close_requested_at=None)
     _seed_store_session(
         store, sid, engine='antigravity', engine_session_id=ENGINE_NATIVE,
         transcript_path=str(tpath), close_requested_at=None,
@@ -923,8 +926,12 @@ def test_wo1_default_capture_and_sweep_open_writable_store_when_room_is_readonly
     finally:
         ro_check.store.close()
 
+    caller_env = {'OPENCODE_SESSION_ID': caller_sid}
     default_sources = h.Sources(world.projects, opencode=world.client)
-    cap_res = h.capture(world.con, world.settings, sources=default_sources, room=None, engine_store=None)
+    cap_res = h.capture(
+        world.con, world.settings, sources=default_sources, room=None, engine_store=None,
+        require_caller=True, env=caller_env,
+    )
     assert cap_res['failed'] == 0, cap_res['failures']
     assert cap_res['archived'] == 1
     assert cap_res['state'] == 'ok'
@@ -934,6 +941,7 @@ def test_wo1_default_capture_and_sweep_open_writable_store_when_room_is_readonly
         hc1 = ro_after_cap.history_capture(sid)
         assert hc1['ok'] is True
         assert hc1['data']['status'] == 'captured'
+        assert hc1['data']['recorded_by'] == caller_sid
         assert hc1['data']['archive_key'] == key
         assert hc1['data']['source_sha256'] == hashlib.sha256(tpath.read_bytes()).hexdigest()
         assert hc1['data']['body_sha256'] == row(world, key)['body_sha256']
@@ -947,7 +955,8 @@ def test_wo1_default_capture_and_sweep_open_writable_store_when_room_is_readonly
             'created_at': '2026-10-01T12:35:00Z', 'content': 'Default path turn 2', 'status': 'DONE',
         }) + '\n').encode())
     sweep_res = h.sweep(
-        world.con, world.settings, sources=default_sources, room=None, engine_store=None, blocking=False,
+        world.con, world.settings, sources=default_sources, room=None, engine_store=None,
+        blocking=False, require_caller=True, env=caller_env,
     )
     assert sweep_res['failed'] == 0, sweep_res['failures']
     assert sweep_res['state'] == 'ok'

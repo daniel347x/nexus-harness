@@ -566,12 +566,20 @@ def test_antigravity_purge_only_writes_no_original_and_waits_for_unit7_reduced_h
                     (ident,),
                 )
                 tx.execute(
+                    "INSERT INTO sessions ("
+                    "id, engine, role, generation, holds_seat, covered_seq, started_at, close_on_done"
+                    ") VALUES ('ses_wo2_trim_caller', 'opencode', 'worker', 1, 0, 0, 100.0, 0)"
+                )
+                tx.execute(
                     "INSERT INTO purges (target, engine, engine_session_id, state, plan_count) "
                     "VALUES (?, 'antigravity', NULL, 'pending', 0)",
                     (ident,),
                 )
             real_room = RealRoom.over(store)
-            live = H.run(con=con, settings=settings, dry_run=False, print_report=False, room=real_room, store=store)
+            live = H.run(
+                con=con, settings=settings, dry_run=False, print_report=False,
+                room=real_room, store=store, env={'OPENCODE_SESSION_ID': 'ses_wo2_trim_caller'},
+            )
             assert live['deleted'] == []
             assert live['originals'] == []
             assert ('agy-' + _uuid(7), 'engine_session_id_not_recorded') in live['waiting']

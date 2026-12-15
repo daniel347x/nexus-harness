@@ -172,12 +172,14 @@ def _attested_session_caller(store, caller=None, env=None):
 
 def is_attested_sweep_unit(env=None):
     """Return True strictly when kernel cgroup-v2 attests job:oc-history-sweep (blocking=True)."""
-    from engine.identity import IdentityRefused, attested_unit
+    from engine.identity import IdentityRefused, attested_unit, load_non_session_actors
     try:
         kind, bare = attested_unit(environ=env)
+        actors = load_non_session_actors()
     except IdentityRefused:
         return False
-    return kind == 'job' and bare == 'oc-history-sweep'
+    row = actors.get(f'{bare}.service') or {}
+    return kind == 'job' and bare == 'oc-history-sweep' and 'purge_sweep' in (row.get('acts') or ())
 
 
 def _program_handle(value):
@@ -2894,8 +2896,8 @@ def _page_active_rowed_purges(room, *, tx=None):
     return items
 
 
-def _format_plan_notice_body(planned_entries, held_entries):
-    lines = ['History sweep purge plan (job:oc-history-sweep):', '']
+def _format_plan_notice_body(planned_entries, held_entries, *, actor='job:oc-history-sweep'):
+    lines = [f'History sweep purge plan ({actor}):', '']
     lines.append(f'Planned for purge on next sweep ({len(planned_entries)}):')
     for target, program, engine, plan_count in planned_entries:
         prog_label = program or 'freestanding'
@@ -2912,7 +2914,7 @@ def _format_plan_notice_body(planned_entries, held_entries):
 #   id=history-trim@sweep_purges,
 #   slice_labels=opc-history,opc-stores,opc-trim,
 #   kind=ast,
-#   comment=Simplified F2 3-step automatic purge sweep (§3.9.4, skipping foreign:*): (1) finish rowed deleting crash recovery, (2) act on prior-planned rows checking plan_notice_key ('passed'/'returned'/'waiting') with W_this_run tracking, and (3) evaluate ONLY the planning predicate over pending/withdrawn rows and commit planned + content-keyed Mail.send notice to role:inbox in ONE ('purge','state') BEGIN IMMEDIATE transaction.,
+#   comment=Simplified F2 3-step automatic purge sweep (§3.9.4, skipping foreign:*): attests I-13 job:oc-history-sweep (purge_sweep) or aligned I-3 session caller BEFORE Step 1 recovery and Step 2 deletions (never fabricating a job actor), (1) finishes rowed deleting crash recovery, (2) acts on prior-planned rows checking plan_notice_key ('passed'/'returned'/'waiting') with W_this_run tracking, and (3) evaluates ONLY the planning predicate over pending/withdrawn rows and commits planned + content-keyed Mail.send notice to role:inbox in ONE ('purge','state') BEGIN IMMEDIATE transaction.,
 # ]
 def sweep_purges(
     *,
@@ -2929,7 +2931,9 @@ def sweep_purges(
     tmp_root=None,
     boot_id_path=None,
     cgroup_root=None,
+    caller=None,
     env=None,
+    require_caller=False,
     now=None,
     _lock_held=False,
     blocking=None,
@@ -2951,8 +2955,26 @@ def sweep_purges(
     }
 
     with ExitStack() as stack:
+        caller_id = caller
+        if require_caller:
+            caller_id = history.attest_history_caller(
+                'oc-history-sweep',
+                'purge_sweep',
+                store=store,
+                room=room,
+                env=env,
+                caller=caller_id,
+            )
+
         if not _lock_held:
-            eff_blocking = is_attested_sweep_unit(env=env) if blocking is None else bool(blocking)
+            if blocking is None:
+                eff_blocking = (
+                    caller_id == 'job:oc-history-sweep'
+                    if caller_id is not None
+                    else is_attested_sweep_unit(env=env)
+                )
+            else:
+                eff_blocking = bool(blocking)
             stack.enter_context(history.history_lock(settings, 'sweep', blocking=eff_blocking))
 
         engine_store, reading = _open_store_and_room(stack, room=room, store=store)
@@ -2961,6 +2983,14 @@ def sweep_purges(
             return result
 
         engine_store = _ensure_store(stack, engine_store, room=reading)
+        if caller_id is None:
+            caller_id = history.attest_history_caller(
+                'oc-history-sweep',
+                'purge_sweep',
+                store=engine_store,
+                room=reading,
+                env=env,
+            )
         if con is None:
             history.seed_missing(settings)
             con = history.open_archive(settings.archive_path)
@@ -3043,7 +3073,7 @@ def sweep_purges(
                         target,
                         expected_states=('planned',),
                         automatic=True,
-                        caller='job:oc-history-sweep',
+                        caller=caller_id,
                         con=con,
                         settings=settings,
                         sources=sources,
@@ -3124,19 +3154,32 @@ def sweep_purges(
                             "WHERE target=? AND state IN ('pending', 'withdrawn')",
                             (now_iso, notice_key, t),
                         )
-                    body = _format_plan_notice_body(planned_entries, held_sorted)
-                    mail.send(
-                        kind='notice',
-                        to='role:inbox',
-                        key=notice_key,
-                        body=body,
-                        delivery='steer',
-                        wake='now',
-                        attested_actor=True,
-                        act='notice',
-                        env=env,
-                        tx=tx,
-                    )
+                    body = _format_plan_notice_body(planned_entries, held_sorted, actor=caller_id)
+                    if caller_id == 'job:oc-history-sweep':
+                        mail.send(
+                            kind='notice',
+                            to='role:inbox',
+                            key=notice_key,
+                            body=body,
+                            delivery='steer',
+                            wake='now',
+                            attested_actor=True,
+                            act='notice',
+                            env=env,
+                            tx=tx,
+                        )
+                    else:
+                        mail.send(
+                            kind='notice',
+                            to='role:inbox',
+                            key=notice_key,
+                            body=body,
+                            delivery='steer',
+                            wake='now',
+                            attested_actor=False,
+                            env=env,
+                            tx=tx,
+                        )
                     result['notice_key'] = notice_key
                     result['planned'] = [
                         {'target': t, 'program': prog, 'engine': eng, 'plan_count': pc + 1}
@@ -3498,7 +3541,8 @@ def run(con=None, settings=None, *, sources=None, host=None, dry_run=False, prin
             con=con, settings=settings, sources=sources, exports=exports,
             room=room, store=store, opencode=opencode, antigravity_root=antigravity_root,
             proc_root=proc_root, claude_sessions_dir=claude_sessions_dir, tmp_root=tmp_root,
-            boot_id_path=boot_id_path, cgroup_root=cgroup_root, env=env,
+            boot_id_path=boot_id_path, cgroup_root=cgroup_root,
+            caller=caller, env=env, require_caller=require_caller,
         )
         return {
             'plan': None, 'dry_run': False,

@@ -993,6 +993,7 @@ def test_antigravity_c7_purge_only_round_trip_with_child_live_open_capture_and_r
     holder = sqlite3.connect(str(files_c0['db']), isolation_level=None)
     holder.execute('BEGIN EXCLUSIVE')
     try:
+        env.set_attested_unit('oc-history-capture.service')
         cap = history.archive(
             env.con,
             history.Selection(),
@@ -1000,7 +1001,9 @@ def test_antigravity_c7_purge_only_round_trip_with_child_live_open_capture_and_r
             room=env.room,
             settings=env.settings,
             engine_store=env.store,
+            require_caller=True,
         )
+        env.set_attested_unit('oc-history-sweep.service')
         assert cap['failed'] == 0
         assert f'antigravity:{sid}' in cap['written']
         hc1 = env.room.history_capture(sid)['data']
@@ -1649,7 +1652,8 @@ def test_crash_recovery_in_deleting_claude_antigravity_and_opencode(env, tmp_pat
                        transcript_path=str(a_files['transcript']), run_dir=str(a_rd), run_scope=a_scope)
     env.close_via_x6(a_sid)
     history.capture_neon(a_sid, source_path=a_files['transcript'], engine_session_id=a_cid,
-                         con=env.con, settings=env.settings, room=env.room, store=env.store)
+                         con=env.con, settings=env.settings, room=env.room, store=env.store,
+                         caller='job:oc-history-sweep')
     _, a_members = trim._neon_closure_members([a_cid], antigravity_root=env.agy_root, run_dir=str(a_rd))
     # Simulate crash after unlinking run_dir and brain, leaving ann, wal, shm, db!
     trim._safe_unlink_path(str(a_rd))
@@ -1715,7 +1719,8 @@ def test_compact_month_guard_cli_batch_modes_and_sweep_blocking_attestation(env,
                        transcript_path=str(n_files['transcript']), run_scope=n_scope, close_requested_at=None)
 
     history.capture_neon(n_sid, source_path=n_files['transcript'], engine_session_id=c_cid,
-                         con=env.con, settings=env.settings, room=env.room, store=env.store)
+                         con=env.con, settings=env.settings, room=env.room, store=env.store,
+                         caller='job:oc-history-sweep')
     assert history.export_archive(env.con, env.settings)['failures'] == []
 
     # Open session -> compact-month refuses.
@@ -1803,11 +1808,17 @@ def test_compact_month_guard_cli_batch_modes_and_sweep_blocking_attestation(env,
     history.sweep(env.con, env.settings, **sweep_extra)
     assert observed_flock_modes and all((m & fcntl.LOCK_NB) == 0 for m in observed_flock_modes[:2])
 
-    # Unattested caller -> non-blocking (LOCK_NB set).
+    # Attested interactive session -> non-blocking (LOCK_NB set).
     env.set_attested_unit(None)
     observed_flock_modes.clear()
-    history.sweep(env.con, env.settings, **sweep_extra)
+    interactive_extra = {**sweep_extra, 'env': {'OPENCODE_SESSION_ID': env.caller_id}, 'require_caller': True}
+    history.sweep(env.con, env.settings, **interactive_extra)
     assert observed_flock_modes and all((m & fcntl.LOCK_NB) != 0 for m in observed_flock_modes[:2])
+
+    # Unattested caller -> refused loudly before acquiring lock or writing.
+    from engine.identity import IdentityRefused
+    with pytest.raises(IdentityRefused):
+        history.sweep(env.con, env.settings, **{**sweep_extra, 'env': {}, 'require_caller': True})
 
 
 def test_wo1_readonly_room_open_without_store_succeeds_in_purge_one_and_sweep_purges(env, tmp_path):
@@ -1858,3 +1869,149 @@ def test_wo1_readonly_room_open_without_store_succeeds_in_purge_one_and_sweep_pu
         assert not tpath_sw.exists()
     finally:
         ro_room.store.close()
+
+
+def test_wo2_cli_and_sweep_purges_require_i13_or_i3_attestation_before_writes_or_deletes(
+    env, tmp_path, monkeypatch, capsys
+):
+    """WO-2 (F1): unattested CLI capture/archive/sweep/prune and wrong units refuse loudly (exit 1)
+    with zero history_captures writes, zero purges transitions, and zero deletions; attested I-13
+    units record job:oc-history-* and attested I-3 sessions record their session id."""
+    from engine.identity import IdentityRefused
+
+    _orig_sources = history.Sources
+    monkeypatch.setattr(history, 'Sources', lambda *a, **kw: _orig_sources(
+        env.claude_projects, opencode=_EmptyOpenCode(), room=kw.get('room')))
+    monkeypatch.setattr(history, 'compact_facts', lambda *a, **kw: None)
+    _orig_live_in_use = trim._claude_live_in_use
+    monkeypatch.setattr(
+        trim,
+        '_claude_live_in_use',
+        lambda *a, **kw: _orig_live_in_use(
+            *a,
+            **{
+                **kw,
+                'proc_root': kw.get('proc_root') or env.proc_root,
+                'claude_sessions_dir': kw.get('claude_sessions_dir') or env.claude_sessions_dir,
+                'tmp_root': kw.get('tmp_root') or env.tmp_root,
+            },
+        ),
+    )
+
+    # Seed one open Neon session (for capture/archive) and two closed Claude sessions:
+    # one already 'planned' with 'passed' notice (Step 2) and one in 'deleting' (Step 1 recovery).
+    neon_cid = _uuid(910)
+    neon_sid = 'agy-' + _uuid(911)
+    neon_files = env.create_neon_native(neon_cid)
+    env.insert_session(
+        neon_sid, engine='antigravity', engine_session_id=neon_cid,
+        transcript_path=str(neon_files['transcript']), close_requested_at=None,
+    )
+
+    c_planned_native = _uuid(912)
+    c_planned_sid = 'cc-' + c_planned_native
+    c_planned_tpath = _write_jsonl(
+        env.claude_projects / 'wo2-p' / f'{c_planned_native}.jsonl', _claude_records('wo2 planned'))
+    env.insert_session(c_planned_sid, engine='claude', transcript_path=str(c_planned_tpath), run_dir=None)
+    env.close_via_x6(c_planned_sid)
+
+    # Plan c_planned_sid under attested sweep unit, then mark its notice passed.
+    sw_plan = trim.sweep_purges(**env.sweep_kwargs())
+    assert [p['target'] for p in sw_plan['planned']] == [c_planned_sid]
+    env.mark_notice(sw_plan['notice_key'], 'passed')
+
+    # Also seed a second closed Claude session left in 'deleting' for Step 1 recovery.
+    c_del_native = _uuid(913)
+    c_del_sid = 'cc-' + c_del_native
+    c_del_tpath = _write_jsonl(
+        env.claude_projects / 'wo2-d' / f'{c_del_native}.jsonl', _claude_records('wo2 deleting'))
+    env.insert_session(c_del_sid, engine='claude', transcript_path=str(c_del_tpath), run_dir=None)
+    env.close_via_x6(c_del_sid)
+    del_specs, del_dirs = trim._collect_claude_files(str(c_del_tpath), None, native_uuid=c_del_native)
+    del_apath, del_asha, del_entries = trim._build_claude_original(
+        c_del_sid, {'generation': 1}, del_specs, con=env.con, settings=env.settings)
+    with env.store.write('purge') as tx:
+        tx.execute(
+            "UPDATE purges SET state='deleting', archive_path=?, archive_sha256=?, members_json=?, "
+            "started_at='2026-10-01T12:00:00Z', started_by='job:oc-history-sweep' WHERE target=?",
+            (str(del_apath), del_asha, trim._canonical_json([e['path'] for e in del_entries] + del_dirs), c_del_sid),
+        )
+
+    # 1. Unattested terminal -> ALL four mutating CLIs + direct sweep_purges refuse with ZERO effects.
+    env.set_attested_unit(None)
+    for argv in (['capture'], ['archive'], ['sweep'], ['prune']):
+        assert history.main(argv) == 1, f'unattested {argv} should fail'
+        assert capsys.readouterr().err.strip()
+    with pytest.raises(IdentityRefused):
+        trim.sweep_purges(**env.sweep_kwargs(env={}))
+
+    # 2. Wrong systemd unit -> refused loudly with ZERO effects.
+    env.set_attested_unit('oc-archive-daily.service')
+    for argv in (['capture'], ['archive'], ['sweep'], ['prune']):
+        assert history.main(argv) == 1, f'wrong unit {argv} should fail'
+        assert capsys.readouterr().err.strip()
+    env.set_attested_unit('oc-history-sweep.service')
+    assert history.main(['capture']) == 1
+    assert history.main(['archive']) == 1
+    capsys.readouterr()
+    env.set_attested_unit('oc-history-capture.service')
+    assert history.main(['sweep']) == 1
+    assert history.main(['prune']) == 1
+    capsys.readouterr()
+
+    # Confirm ZERO history_captures writes, ZERO purges transitions, ZERO deletions happened.
+    assert env.room.history_capture(neon_sid)['ok'] is False
+    assert env.room.purge(c_planned_sid)['data']['state'] == 'planned'
+    assert env.room.purge(c_del_sid)['data']['state'] == 'deleting'
+    assert c_planned_tpath.exists() and c_del_tpath.exists()
+
+    # 3. Attested I-13 job:oc-history-capture records recorded_by='job:oc-history-capture'.
+    env.set_attested_unit('oc-history-capture.service')
+    assert history.main(['capture']) == 0
+    capsys.readouterr()
+    hc_job = env.room.history_capture(neon_sid)
+    assert hc_job['ok'] is True and hc_job['data']['recorded_by'] == 'job:oc-history-capture'
+
+    # 4. Attested I-3 interactive session on archive/capture records its exact session id.
+    env.set_attested_unit(None)
+    monkeypatch.setenv('OPENCODE_SESSION_ID', env.caller_id)
+    with neon_files['transcript'].open('ab') as fh:
+        fh.write((json.dumps({
+            'step_index': 3, 'type': 'USER_INPUT', 'source': 'USER_EXPLICIT',
+            'created_at': '2026-10-01T12:01:00Z', 'content': 'Interactive turn',
+        }) + '\n').encode())
+    assert history.main(['archive']) == 0
+    capsys.readouterr()
+    hc_sess = env.room.history_capture(neon_sid)
+    assert hc_sess['ok'] is True and hc_sess['data']['recorded_by'] == env.caller_id
+
+    # 5. Attested I-3 interactive session on keyless prune executes Step 1 + Step 2 recording its session id.
+    assert history.main(['prune']) == 0
+    capsys.readouterr()
+    assert env.room.purge(c_del_sid)['data']['state'] == 'purged'
+    assert not c_del_tpath.exists()
+    p_planned = env.room.purge(c_planned_sid)['data']
+    assert p_planned['state'] == 'purged'
+    assert p_planned['started_by'] == env.caller_id
+    assert not c_planned_tpath.exists()
+
+    # 6. Attested I-13 job:oc-history-sweep on sweep records job:oc-history-sweep in purges.started_by.
+    monkeypatch.delenv('OPENCODE_SESSION_ID', raising=False)
+    env.set_attested_unit('oc-history-sweep.service')
+    c_job_native = _uuid(914)
+    c_job_sid = 'cc-' + c_job_native
+    c_job_tpath = _write_jsonl(
+        env.claude_projects / 'wo2-job' / f'{c_job_native}.jsonl', _claude_records('wo2 job sweep'))
+    env.insert_session(c_job_sid, engine='claude', transcript_path=str(c_job_tpath), run_dir=None)
+    env.close_via_x6(c_job_sid)
+    assert history.main(['sweep']) == 0
+    capsys.readouterr()
+    job_plan_row = env.room.purge(c_job_sid)['data']
+    assert job_plan_row['state'] == 'planned'
+    env.mark_notice(job_plan_row['plan_notice_key'], 'passed')
+    assert history.main(['sweep']) == 0
+    capsys.readouterr()
+    job_purged_row = env.room.purge(c_job_sid)['data']
+    assert job_purged_row['state'] == 'purged'
+    assert job_purged_row['started_by'] == 'job:oc-history-sweep'
+    assert not c_job_tpath.exists()
