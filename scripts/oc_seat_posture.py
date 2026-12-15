@@ -17,6 +17,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
+import math
 from pathlib import Path
 import re
 import sys
@@ -628,11 +629,452 @@ def _evaluate_candidate_rules(
     return None
 
 
+# ------------------------------------------------------------------------------------ R5 pooled DeepSeek group
+
+
+def _finite_num(value: Any) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    number = float(value)
+    return number if math.isfinite(number) else None
+
+
+def _deepseek_pools(catalog: Mapping[str, Any]) -> frozenset[str]:
+    fams = catalog.get("subscription_families")
+    if not isinstance(fams, Mapping):
+        return frozenset()
+    return frozenset(
+        str(name)
+        for name, row in fams.items()
+        if isinstance(row, Mapping) and row.get("deepseek_pool") is True
+    )
+
+
+def _pool_meter_id(pool: str, catalog: Mapping[str, Any]) -> str | None:
+    providers = catalog.get("providers")
+    if not isinstance(providers, Mapping):
+        return None
+    for meter_id, row in providers.items():
+        if isinstance(row, Mapping) and row.get("subscription_family") == pool:
+            return str(meter_id)
+    return None
+
+
+def _pooled_model_key(bare_model: str | None, catalog: Mapping[str, Any]) -> tuple[str, str] | None:
+    if not bare_model or "/" not in bare_model:
+        return None
+    models = catalog.get("models")
+    entry = models.get(bare_model) if isinstance(models, Mapping) else None
+    family = entry.get("family") if isinstance(entry, Mapping) else None
+    if not isinstance(family, str) or not family:
+        return None
+    return family, bare_model.rsplit("/", 1)[-1]
+
+
+def _group_candidates(
+    candidates: Sequence[Mapping[str, Any]],
+    *,
+    catalog: Mapping[str, Any],
+) -> list[list[int]]:
+    """Partition ordered candidates into single rungs or consecutive R5 pooled groups (same tier, model, effort, distinct DeepSeek pools)."""
+    ds_pools = _deepseek_pools(catalog)
+    groups: list[list[int]] = []
+    idx = 0
+    total = len(candidates)
+    while idx < total:
+        first = candidates[idx]
+        first_pool = first.get("pool")
+        first_key = _pooled_model_key(first.get("model"), catalog)
+        if first_pool not in ds_pools or first_key is None:
+            groups.append([idx])
+            idx += 1
+            continue
+        group = [idx]
+        seen_pools = {first_pool}
+        nxt = idx + 1
+        while nxt < total:
+            cand = candidates[nxt]
+            cand_pool = cand.get("pool")
+            if (
+                cand.get("tier") == first.get("tier")
+                and cand_pool in ds_pools
+                and cand_pool not in seen_pools
+                and _pooled_model_key(cand.get("model"), catalog) == first_key
+                and cand.get("variant") == first.get("variant")
+            ):
+                group.append(nxt)
+                seen_pools.add(cand_pool)
+                nxt += 1
+            else:
+                break
+        groups.append(group)
+        idx = nxt
+    return groups
+
+
+def _read_pool_meter(pool: str, catalog: Mapping[str, Any]) -> tuple[dict[str, Any] | None, str | None]:
+    """One direct uncached provider read through oc_usage_api.read_provider; failures return (None, reason)."""
+    import oc_usage_api
+
+    meter_id = _pool_meter_id(pool, catalog)
+    if not meter_id:
+        return None, f"no meter declared for pool {pool!r}"
+    if meter_id not in oc_usage_api.PROVIDERS:
+        adapter = {
+            "opencode-go": "oc_usage_go",
+            "ollama": "oc_usage_ollama",
+            "commandcode": "oc_usage_cmdcode",
+            "opendesign": "oc_usage_opendesign",
+        }.get(meter_id)
+        if adapter is not None:
+            __import__(adapter)
+    try:
+        reading = oc_usage_api.read_provider(meter_id, force=True, wake=False)
+    except Exception as exc:  # noqa: BLE001 - refused/unreadable read becomes not known by name
+        return None, f"{type(exc).__name__}: {exc}"
+    if not isinstance(reading, Mapping):
+        return None, "provider meter returned non-mapping"
+    return dict(reading), None
+
+
+def _evaluate_go_reading(reading: Mapping[str, Any]) -> dict[str, Any]:
+    windows = reading.get("windows")
+    pdata = reading.get("provider_data")
+    statuses = pdata.get("window_statuses") if isinstance(pdata, Mapping) else None
+    if not isinstance(windows, list) or not isinstance(statuses, Mapping):
+        return {"standing": "not known", "reason": "go missing windows or window_statuses"}
+    by_id: dict[str, Mapping[str, Any]] = {}
+    for row in windows:
+        if not isinstance(row, Mapping) or not isinstance(row.get("id"), str) or row["id"] in by_id:
+            return {"standing": "not known", "reason": "go malformed or duplicate window"}
+        by_id[row["id"]] = row
+
+    required = ("5h", "weekly", "monthly")
+    percents: dict[str, float] = {}
+    win_statuses: dict[str, str] = {}
+    for wid in required:
+        row = by_id.get(wid)
+        if row is None:
+            return {"standing": "not known", "reason": f"go missing required window {wid}"}
+        status = statuses.get(wid)
+        if status not in ("ok", "rate-limited"):
+            return {"standing": "not known", "reason": f"go {wid} status missing or unrecognized ({status!r})"}
+        pct = _finite_num(row.get("percent_used"))
+        if pct is None or pct < 0.0 or pct > 100.0:
+            return {"standing": "not known", "reason": f"go {wid} percent missing or out of range"}
+        if "limit" in row and row["limit"] is not None:
+            lim = _finite_num(row["limit"])
+            if lim is None or lim <= 0.0:
+                return {"standing": "not known", "reason": f"go {wid} limit non-positive or invalid"}
+        if "remaining" in row and row["remaining"] is not None and _finite_num(row["remaining"]) is None:
+            return {"standing": "not known", "reason": f"go {wid} remaining invalid"}
+        percents[wid] = pct
+        win_statuses[wid] = status
+
+    for wid in required:
+        if win_statuses[wid] == "rate-limited":
+            return {"standing": "ineligible", "reason": f"go {wid} rate-limited", "flag": "rate-limited"}
+        rem = _finite_num(by_id[wid].get("remaining"))
+        if percents[wid] >= 100.0 or (rem is not None and rem <= 0.0):
+            return {"standing": "ineligible", "reason": f"go {wid} exhausted", "flag": "pool_exhausted"}
+
+    fracs = {wid: (100.0 - percents[wid]) / 100.0 for wid in required}
+    return {"standing": "eligible", "min_remaining_fraction": min(fracs.values()), "windows": fracs}
+
+
+def _evaluate_ollama_reading(reading: Mapping[str, Any]) -> dict[str, Any]:
+    pdata = reading.get("provider_data")
+    if pdata is not None and not isinstance(pdata, Mapping):
+        return {"standing": "not known", "reason": "ollama malformed provider_data"}
+    if isinstance(pdata, Mapping):
+        for key in ("session", "weekly"):
+            if key in pdata and not isinstance(pdata[key], Mapping):
+                return {"standing": "not known", "reason": f"ollama {key} is null or not an object"}
+        raw_inc = pdata.get("included")
+        if "included" in pdata:
+            if not isinstance(raw_inc, Mapping):
+                return {"standing": "not known", "reason": "ollama included is null or not an object"}
+            for key in ("session", "weekly"):
+                if key in raw_inc and not isinstance(raw_inc[key], Mapping):
+                    return {"standing": "not known", "reason": f"ollama included.{key} is null or not an object"}
+            if ("session" in raw_inc) != ("weekly" in raw_inc):
+                return {"standing": "not known", "reason": "ollama legacy answer missing paired session/weekly window"}
+            for key in ("session", "weekly"):
+                if key in raw_inc:
+                    rp = _finite_num(raw_inc[key].get("remaining_percent"))
+                    if rp is None or rp < 0.0 or rp > 100.0:
+                        return {"standing": "not known", "reason": f"ollama included.{key}.remaining_percent invalid"}
+            if "allowance_usd" in raw_inc or "balance_usd" in raw_inc:
+                al = _finite_num(raw_inc.get("allowance_usd"))
+                bal = _finite_num(raw_inc.get("balance_usd"))
+                if al is None or al <= 0.0 or bal is None or bal > al:
+                    return {"standing": "not known", "reason": "ollama included monthly allowance/balance invalid"}
+
+    windows = reading.get("windows")
+    if not isinstance(windows, list) or not windows:
+        return {"standing": "not known", "reason": "ollama returned no windows"}
+    by_id: dict[str, Mapping[str, Any]] = {}
+    for row in windows:
+        if not isinstance(row, Mapping) or not isinstance(row.get("id"), str) or row["id"] in by_id:
+            return {"standing": "not known", "reason": "ollama malformed, null, or duplicate window"}
+        by_id[row["id"]] = row
+
+    if ("5h" in by_id) != ("weekly" in by_id):
+        return {"standing": "not known", "reason": "ollama legacy answer missing paired session/weekly window"}
+
+    if isinstance(pdata, Mapping) and "allowance_usd" in pdata and pdata["allowance_usd"] is not None:
+        al_pd = _finite_num(pdata["allowance_usd"])
+        if al_pd is None or al_pd <= 0.0 or "monthly" not in by_id:
+            return {"standing": "not known", "reason": "ollama monthly allowance incomplete or non-positive"}
+
+    validated: list[tuple[str, float, float]] = []
+    for wid, row in by_id.items():
+        unit = row.get("unit")
+        if wid == "monthly" or unit == "usd":
+            allowance = _finite_num(row.get("limit"))
+            balance = _finite_num(row.get("remaining"))
+            if allowance is None or allowance <= 0.0 or balance is None:
+                return {"standing": "not known", "reason": "ollama monthly allowance_usd or balance_usd invalid"}
+            if balance > allowance:
+                return {"standing": "not known", "reason": "ollama balance_usd exceeds allowance_usd"}
+            validated.append((wid, balance, allowance))
+        elif wid in ("5h", "weekly") or unit == "percent":
+            if "limit" in row and row["limit"] is not None:
+                lim = _finite_num(row["limit"])
+                if lim is None or lim <= 0.0:
+                    return {"standing": "not known", "reason": f"ollama {wid} non-positive limit"}
+            rem = _finite_num(row.get("remaining"))
+            if rem is None or rem < 0.0 or rem > 100.0:
+                return {"standing": "not known", "reason": f"ollama {wid} remaining_percent invalid or out of range"}
+            validated.append((wid, rem, 100.0))
+        else:
+            return {"standing": "not known", "reason": f"ollama unrecognized window {wid!r}"}
+
+    for wid, rem, _lim in validated:
+        if rem <= 0.0:
+            return {"standing": "ineligible", "reason": f"ollama {wid} exhausted", "flag": "pool_exhausted"}
+
+    fracs = {wid: rem / lim for wid, rem, lim in validated}
+    return {"standing": "eligible", "min_remaining_fraction": min(fracs.values()), "windows": fracs}
+
+
+def _evaluate_cmdcode_reading(reading: Mapping[str, Any]) -> dict[str, Any]:
+    windows = reading.get("windows")
+    pdata = reading.get("provider_data")
+    statuses = pdata.get("window_statuses") if isinstance(pdata, Mapping) else None
+    if not isinstance(windows, list) or not isinstance(statuses, Mapping):
+        return {"standing": "not known", "reason": "cmdcode missing windows or window_statuses"}
+    by_id: dict[str, Mapping[str, Any]] = {}
+    for row in windows:
+        if not isinstance(row, Mapping) or not isinstance(row.get("id"), str) or row["id"] in by_id:
+            return {"standing": "not known", "reason": "cmdcode malformed or duplicate window"}
+        by_id[row["id"]] = row
+
+    for wid in ("5h", "weekly", "monthly"):
+        if wid not in by_id:
+            return {"standing": "not known", "reason": f"cmdcode missing required window {wid}"}
+
+    parsed_rolling: dict[str, tuple[float, float, float | None, str]] = {}
+    for wid in ("5h", "weekly"):
+        row = by_id[wid]
+        status = statuses.get(wid)
+        if status not in ("ok", "rate-limited"):
+            return {"standing": "not known", "reason": f"cmdcode {wid} status unrecognized ({status!r})"}
+        used = _finite_num(row.get("used"))
+        cap = _finite_num(row.get("limit"))
+        rem = _finite_num(row.get("remaining")) if row.get("remaining") is not None else None
+        if used is None or used < 0.0 or cap is None or cap <= 0.0:
+            return {"standing": "not known", "reason": f"cmdcode {wid} used or cap invalid"}
+        if row.get("remaining") is not None and (rem is None or rem > cap):
+            return {"standing": "not known", "reason": f"cmdcode {wid} remaining invalid"}
+        parsed_rolling[wid] = (used, cap, rem, status)
+
+    m_row = by_id["monthly"]
+    m_used = _finite_num(m_row.get("used"))
+    m_rem = _finite_num(m_row.get("remaining"))
+    m_lim = _finite_num(m_row.get("limit"))
+    if m_used is None or m_used < 0.0 or m_rem is None or m_lim is None or m_lim <= 0.0 or m_rem > m_lim:
+        return {"standing": "not known", "reason": "cmdcode monthly window invalid or non-positive limit"}
+
+    for wid, (used, cap, rem, status) in parsed_rolling.items():
+        if status == "rate-limited":
+            return {"standing": "ineligible", "reason": f"cmdcode {wid} exceeded", "flag": "exceeded"}
+        if used >= cap or (rem is not None and rem <= 0.0):
+            return {"standing": "ineligible", "reason": f"cmdcode {wid} exhausted", "flag": "pool_exhausted"}
+    if m_rem <= 0.0:
+        return {"standing": "ineligible", "reason": "cmdcode monthly credits exhausted", "flag": "pool_exhausted"}
+
+    fracs = {
+        "5h": (parsed_rolling["5h"][1] - parsed_rolling["5h"][0]) / parsed_rolling["5h"][1],
+        "weekly": (parsed_rolling["weekly"][1] - parsed_rolling["weekly"][0]) / parsed_rolling["weekly"][1],
+        "monthly": m_rem / m_lim,
+    }
+    return {"standing": "eligible", "min_remaining_fraction": min(fracs.values()), "windows": fracs}
+
+
+def _evaluate_opendesign_reading(reading: Mapping[str, Any]) -> dict[str, Any]:
+    pdata = reading.get("provider_data")
+    if not isinstance(pdata, Mapping):
+        return {"standing": "not known", "reason": "opendesign missing provider_data"}
+    if pdata.get("bound_to_opencode_key") is not True:
+        return {"standing": "not known", "reason": "no answer bound to OpenCode's key"}
+
+    funding_check = pdata.get("funding_check")
+    if funding_check not in ("available", "insufficient"):
+        return {"standing": "not known", "reason": f"opendesign fundingCheck is {funding_check!r}"}
+    model_covered = pdata.get("model_covered")
+    if type(model_covered) is not bool:
+        return {"standing": "not known", "reason": "opendesign modelCovered is null or invalid"}
+    eligible_flag = pdata.get("eligible")
+    if type(eligible_flag) is not bool:
+        return {"standing": "not known", "reason": "opendesign codingPlan.eligible missing or invalid"}
+    funding = pdata.get("funding")
+    if funding not in ("coding_plan", "wallet", "gateway"):
+        return {"standing": "not known", "reason": f"opendesign funding unrecognized ({funding!r})"}
+
+    windows = reading.get("windows")
+    if not isinstance(windows, list) or not windows:
+        return {"standing": "not known", "reason": "opendesign codingPlan.windows empty"}
+    validated: list[tuple[str, float, float]] = []
+    for idx, row in enumerate(windows):
+        if not isinstance(row, Mapping):
+            return {"standing": "not known", "reason": "opendesign malformed window"}
+        lim = _finite_num(row.get("limit"))
+        rem = _finite_num(row.get("remaining"))
+        if lim is None or lim <= 0.0 or rem is None or rem > lim:
+            return {"standing": "not known", "reason": "opendesign window limit or remaining invalid"}
+        validated.append((str(row.get("id") or f"w{idx}"), rem, lim))
+
+    if eligible_flag is not True:
+        return {"standing": "ineligible", "reason": "opendesign codingPlan not eligible", "flag": "eligible=false"}
+    if model_covered is False:
+        return {"standing": "ineligible", "reason": "opendesign model not covered", "flag": "modelCovered=false"}
+    if funding != "coding_plan":
+        return {"standing": "ineligible", "reason": f"opendesign funding is {funding}", "flag": f"funding={funding}"}
+    if funding_check == "insufficient":
+        return {"standing": "ineligible", "reason": "opendesign funding insufficient", "flag": "fundingCheck=insufficient"}
+    for wid, rem, _lim in validated:
+        if rem <= 0.0:
+            return {"standing": "ineligible", "reason": f"opendesign {wid} exhausted", "flag": "pool_exhausted"}
+
+    fracs = {wid: rem / lim for wid, rem, lim in validated}
+    return {"standing": "eligible", "min_remaining_fraction": min(fracs.values()), "windows": fracs}
+
+
+def _evaluate_pool_reading(pool: str, reading: Mapping[str, Any]) -> dict[str, Any]:
+    """Fail-closed R5 (iii)/(v) standing evaluation for one DeepSeek pool's usage reading."""
+    if not isinstance(reading, Mapping):
+        return {"standing": "not known", "reason": "malformed_reading"}
+    if reading.get("ok") is not True or reading.get("stale") is True or reading.get("status") != "ok":
+        detail = str(reading.get("error") or reading.get("status") or "reading_not_ok")
+        return {"standing": "not known", "reason": detail}
+    if pool == "go":
+        return _evaluate_go_reading(reading)
+    if pool == "ollama":
+        return _evaluate_ollama_reading(reading)
+    if pool == "cmdcode":
+        return _evaluate_cmdcode_reading(reading)
+    if pool == "opendesign":
+        return _evaluate_opendesign_reading(reading)
+    return {"standing": "not known", "reason": f"no fail-closed meter evaluator for pool {pool!r}"}
+
+
+def _evaluate_pooled_group(
+    group_indices: Sequence[int],
+    candidates: Sequence[Mapping[str, Any]],
+    *,
+    exclusions: Sequence[str],
+    closed_pools: frozenset[str],
+    neon_allowed: bool,
+    refused_entries: Sequence[Mapping[str, Any]],
+    catalog: Mapping[str, Any],
+    passed_over: list[dict[str, Any]],
+    pool_read_pools: dict[str, dict[str, Any]],
+    after_refusal_records: list[dict[str, Any]],
+) -> tuple[Mapping[str, Any] | None, dict[str, Any] | None]:
+    """Evaluate one R5 pooled group: one uncached read per candidate pool, fail-closed standing, max min-fraction."""
+    eligible: list[tuple[Mapping[str, Any], dict[str, Any]]] = []
+    for idx in group_indices:
+        cand = candidates[idx]
+        pool = str(cand.get("pool") or "")
+        fail = _evaluate_candidate_rules(
+            cand,
+            exclusions=exclusions,
+            closed_pools=closed_pools,
+            neon_allowed=neon_allowed,
+            refused_entries=refused_entries,
+            catalog=catalog,
+        )
+        if fail is not None:
+            passed_over.append(fail)
+            if fail.get("session") or fail.get("reason") in ("refused", "after_refusal", "pool_at_limit"):
+                rec: dict[str, Any] = {"standing": "refused", "reason": fail["reason"], "detail": fail["detail"]}
+                if fail.get("session"):
+                    rec["session"] = fail["session"]
+                    after_refusal_records.append(
+                        {"session": fail["session"], "pool": pool, "reason": fail["reason"], "detail": fail["detail"]}
+                    )
+                pool_read_pools[pool] = rec
+            elif fail.get("reason") == "pool_closed":
+                pool_read_pools[pool] = {"standing": "closed", "reason": "pool_closed"}
+            continue
+
+        reading, read_err = _read_pool_meter(pool, catalog)
+        if read_err is not None or reading is None:
+            standing: dict[str, Any] = {"standing": "not known", "reason": read_err or "unreadable"}
+        else:
+            standing = _evaluate_pool_reading(pool, reading)
+        pool_read_pools[pool] = standing
+        if standing["standing"] == "eligible":
+            eligible.append((cand, standing))
+        else:
+            reason_code = "not_known" if standing["standing"] == "not known" else str(standing.get("flag") or "pool_ineligible")
+            passed_over.append(
+                {
+                    "rung": cand.get("rung_id"),
+                    "agent": cand.get("agent"),
+                    "model": cand.get("model"),
+                    "pool": pool,
+                    "reason": reason_code,
+                    "detail": str(standing.get("reason") or reason_code),
+                }
+            )
+
+    if not eligible:
+        return None, None
+
+    winner_cand, winner_standing = max(eligible, key=lambda item: item[1]["min_remaining_fraction"])
+    winner_frac = winner_standing["min_remaining_fraction"]
+    for other_cand, other_standing in eligible:
+        if other_cand is winner_cand:
+            continue
+        other_frac = other_standing["min_remaining_fraction"]
+        why = "tie_ladder_order" if other_frac == winner_frac else "lower_remaining_fraction"
+        passed_over.append(
+            {
+                "rung": other_cand.get("rung_id"),
+                "agent": other_cand.get("agent"),
+                "model": other_cand.get("model"),
+                "pool": other_cand.get("pool"),
+                "reason": why,
+                "detail": f"min_remaining_fraction={other_frac:.4f} vs {winner_cand.get('pool')}={winner_frac:.4f}",
+            }
+        )
+
+    pool_read: dict[str, Any] = {
+        "pools": dict(pool_read_pools),
+        "chosen_pool": winner_cand.get("pool"),
+    }
+    if after_refusal_records:
+        pool_read["after_refusal"] = list(after_refusal_records)
+    return winner_cand, pool_read
+
+
 # @beacon[
 #   id=oc-seat-posture@choose_seat,
 #   slice_labels=opc-basic,opc-allocator,opc-pool-choice,
 #   kind=ast,
-#   comment=The one seat chooser on declared facts only (U6-P4, R10, R14): reads Room.program exclusions (expanded via engine.state.sessions), Room.allocator pool closures (programless reads none), and Room.allocator_ladders (program-scoped R14 before global); passes over excluded, unknown-while-excluded, closed-pool, cash, background-Neon (static RB-3 backend_for) and refused rungs, refuses explicit cash/excluded/closed/Neon models without swapping, and never uses bands or posture switches.,
+#   comment=The one seat chooser on declared facts only (U6-P4, R5, R10, R14): reads Room.program exclusions (expanded via engine.state.sessions), Room.allocator pool closures (programless reads none), and Room.allocator_ladders (program-scoped R14 before global); evaluates R5 consecutive same-model same-effort DeepSeek pooled groups by one uncached oc_usage_api.read_provider per candidate pool failing closed (Open Design bound to OpenCode's key only) and picking largest min-remaining fraction with ladder-order ties; passes over excluded, unknown-while-excluded, closed-pool, cash, background-Neon (static RB-3 backend_for) and refused rungs, refuses explicit cash/excluded/closed/Neon models without swapping, and never uses bands or posture switches.,
 # ]
 def choose_seat(
     role: str | None,
@@ -783,9 +1225,91 @@ def choose_seat(
         ]
 
         passed_over: list[dict[str, Any]] = []
-        visited_indices: set[int] = set()
+        pool_read_pools: dict[str, dict[str, Any]] = {}
+        after_refusal_records: list[dict[str, Any]] = []
+        groups = _group_candidates(candidates, catalog=eff_catalog)
+        index_to_group: dict[int, int] = {
+            cand_idx: group_idx for group_idx, group in enumerate(groups) for cand_idx in group
+        }
+        visited_groups: set[int] = set()
 
-        # Requested --agent: if it matches a ladder rung, try that rung first (swap on disallow);
+        def _build_pool_read(chosen_pool: str | None) -> dict[str, Any] | None:
+            if not pool_read_pools and not after_refusal_records:
+                return None
+            out: dict[str, Any] = {"pools": dict(pool_read_pools), "chosen_pool": chosen_pool}
+            if after_refusal_records:
+                out["after_refusal"] = list(after_refusal_records)
+            return out
+
+        def _run_group(group_idx: int) -> SeatChoice | None:
+            visited_groups.add(group_idx)
+            group = groups[group_idx]
+            if len(group) >= 2:
+                winner, pool_read = _evaluate_pooled_group(
+                    group,
+                    candidates,
+                    exclusions=exclusions,
+                    closed_pools=closed_pools,
+                    neon_allowed=neon_allowed,
+                    refused_entries=refused_entries,
+                    catalog=eff_catalog,
+                    passed_over=passed_over,
+                    pool_read_pools=pool_read_pools,
+                    after_refusal_records=after_refusal_records,
+                )
+                if winner is not None:
+                    return SeatChoice(
+                        agent=winner["agent"],
+                        model=winner["model"],
+                        variant=winner["variant"],
+                        pool=winner["pool"],
+                        pool_read=pool_read,
+                        passed_over=tuple(passed_over),
+                        ladder=chosen_ladder_id,
+                        rung=winner["rung_id"],
+                    )
+                return None
+
+            cand = candidates[group[0]]
+            fail = _evaluate_candidate_rules(
+                cand,
+                exclusions=exclusions,
+                closed_pools=closed_pools,
+                neon_allowed=neon_allowed,
+                refused_entries=refused_entries,
+                catalog=eff_catalog,
+            )
+            if fail is None:
+                return SeatChoice(
+                    agent=cand["agent"],
+                    model=cand["model"],
+                    variant=cand["variant"],
+                    pool=cand["pool"],
+                    pool_read=_build_pool_read(None),
+                    passed_over=tuple(passed_over),
+                    ladder=chosen_ladder_id,
+                    rung=cand["rung_id"],
+                )
+            passed_over.append(fail)
+            if fail.get("session") and cand.get("pool"):
+                pool_key = str(cand["pool"])
+                pool_read_pools[pool_key] = {
+                    "standing": "refused",
+                    "reason": fail["reason"],
+                    "detail": fail["detail"],
+                    "session": fail["session"],
+                }
+                after_refusal_records.append(
+                    {
+                        "session": fail["session"],
+                        "pool": pool_key,
+                        "reason": fail["reason"],
+                        "detail": fail["detail"],
+                    }
+                )
+            return None
+
+        # Requested --agent: if it matches a ladder rung, evaluate its rung (or its whole R5 pooled group) first;
         # otherwise test the explicit agent directly and fall through to the ladder walk if disallowed.
         if agent is not None:
             matched_idx = next(
@@ -797,28 +1321,9 @@ def choose_seat(
                 None,
             )
             if matched_idx is not None:
-                visited_indices.add(matched_idx)
-                cand = candidates[matched_idx]
-                fail = _evaluate_candidate_rules(
-                    cand,
-                    exclusions=exclusions,
-                    closed_pools=closed_pools,
-                    neon_allowed=neon_allowed,
-                    refused_entries=refused_entries,
-                    catalog=eff_catalog,
-                )
-                if fail is None:
-                    return SeatChoice(
-                        agent=cand["agent"],
-                        model=cand["model"],
-                        variant=cand["variant"],
-                        pool=cand["pool"],
-                        pool_read=None,
-                        passed_over=tuple(passed_over),
-                        ladder=chosen_ladder_id,
-                        rung=cand["rung_id"],
-                    )
-                passed_over.append(fail)
+                picked = _run_group(index_to_group[matched_idx])
+                if picked is not None:
+                    return picked
             else:
                 req_bare: str | None = None
                 req_var: str | None = variant
@@ -853,30 +1358,12 @@ def choose_seat(
                     )
                 passed_over.append(fail)
 
-        for idx, cand in enumerate(candidates):
-            if idx in visited_indices:
+        for group_idx in range(len(groups)):
+            if group_idx in visited_groups:
                 continue
-            visited_indices.add(idx)
-            fail = _evaluate_candidate_rules(
-                cand,
-                exclusions=exclusions,
-                closed_pools=closed_pools,
-                neon_allowed=neon_allowed,
-                refused_entries=refused_entries,
-                catalog=eff_catalog,
-            )
-            if fail is None:
-                return SeatChoice(
-                    agent=cand["agent"],
-                    model=cand["model"],
-                    variant=cand["variant"],
-                    pool=cand["pool"],
-                    pool_read=None,
-                    passed_over=tuple(passed_over),
-                    ladder=chosen_ladder_id,
-                    rung=cand["rung_id"],
-                )
-            passed_over.append(fail)
+            picked = _run_group(group_idx)
+            if picked is not None:
+                return picked
 
         summary = "; ".join(
             f"{entry.get('rung') or entry.get('agent')} ({entry.get('reason')}: {entry.get('detail')})"
