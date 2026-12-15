@@ -19,6 +19,7 @@ from typing import Any, Callable
 import oc_baton_publish
 
 from ..alloc import schema as alloc_schema
+from ..app import schema as app_schema
 from ..desk import schema as desk_schema
 from ..dev_roots import schema as dev_roots_schema
 from ..login import schema as login_schema
@@ -57,6 +58,7 @@ KEPT_SCHEMA_ENSURERS: tuple[tuple[str, Callable[[Store], Any]], ...] = (
     ("dev_roots", dev_roots_schema.ensure),
     ("snapshots", snapshots_schema.ensure),
     ("login", login_schema.ensure),
+    ("app", app_schema.ensure),
 )
 
 BATON_TABLES: tuple[str, ...] = (

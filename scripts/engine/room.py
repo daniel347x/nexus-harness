@@ -1603,6 +1603,117 @@ class Room:
             return run(snap)
 
     # @beacon[
+    #   id=engine-room@Room.app_pairing_by_credential,
+    #   slice_labels=opc-room-api,opc-data-map,opc-pane,
+    #   kind=ast,
+    #   comment=O(1) credential lookup over partial unique index app_pairings_credential_id returning the 9 verification fields (incl. credential_sha256, never code_sha256) or not_found.,
+    # ]
+    @_query
+    def app_pairing_by_credential(self, credential_id: str, *, tx: Any = None) -> dict[str, Any]:
+        """O(1) lookup by credential_id via app_pairings_credential_id; never returns code_sha256."""
+        cid = _non_empty_str(credential_id, "credential_id")
+        rows = self._sql_read(
+            "SELECT id, device_label, state, credential_id, credential_sha256, "
+            "approved_by, issued_at, revoked_at, revoked_by "
+            "FROM app_pairings INDEXED BY app_pairings_credential_id "
+            "WHERE credential_id = ? AND credential_id IS NOT NULL",
+            (cid,),
+            tx=tx,
+        )
+        if not rows:
+            return self._answer(error=("not_found", f"app pairing credential not found: {cid}"))
+        return self._answer(data=dict(rows[0]))
+
+    # @beacon[
+    #   id=engine-room@Room.app_pairing,
+    #   slice_labels=opc-room-api,opc-data-map,opc-pane,
+    #   kind=ast,
+    #   comment=O(1) PK lookup of one app_pairings row returning metadata only (zero code_sha256 or credential_sha256 hashes) or not_found.,
+    # ]
+    @_query
+    def app_pairing(self, pairing_id: str, *, tx: Any = None) -> dict[str, Any]:
+        """O(1) PK lookup of one device pairing returning metadata only (zero hashes)."""
+        pid = _non_empty_str(pairing_id, "pairing_id")
+        rows = self._sql_read(
+            "SELECT id, device_label, state, credential_id, requested_at, requested_door, "
+            "approved_at, approved_by, issued_at, revoked_at, revoked_by "
+            "FROM app_pairings WHERE id = ?",
+            (pid,),
+            tx=tx,
+        )
+        if not rows:
+            return self._answer(error=("not_found", f"app pairing not found: {pid}"))
+        return self._answer(data=dict(rows[0]))
+
+    # @beacon[
+    #   id=engine-room@Room.app_pairings,
+    #   slice_labels=opc-room-api,opc-data-map,opc-pane,
+    #   kind=ast,
+    #   comment=Bounded keyset-paged device-pairing inventory over app_pairings_state_requested_at ordered (requested_at DESC, id DESC) with limit<=500, zero hashes, and Desk D-447 no-picker refusal (invalid_argument) on 'requested'.,
+    # ]
+    @_query
+    def app_pairings(
+        self,
+        *,
+        states: Sequence[str] = ("approved", "issued", "revoked"),
+        limit: int = 200,
+        cursor: str | None = None,
+        tx: Any = None,
+    ) -> dict[str, Any]:
+        """Bounded device-pairing inventory forbidding 'requested' (Desk D-447) and returning zero hashes."""
+        if isinstance(states, (str, bytes)) or not isinstance(states, Sequence) or len(states) == 0:
+            raise ValueError("states must be a non-empty sequence of pairing states")
+        allowed_set = ("approved", "issued", "revoked")
+        norm_states: list[str] = []
+        for item in states:
+            if not isinstance(item, str) or item not in allowed_set:
+                raise ValueError(
+                    f"states entries must be in {allowed_set!r} ('requested' is forbidden), got {item!r}"
+                )
+            if item not in norm_states:
+                norm_states.append(item)
+        limit = _limit(limit)
+        if limit > 500:
+            raise ValueError("limit must be at most 500")
+        after = _uncursor("app_pairings", cursor)
+        marks = ", ".join("?" for _ in norm_states)
+        cols = (
+            "id, device_label, state, credential_id, requested_at, requested_door, "
+            "approved_at, approved_by, issued_at, revoked_at, revoked_by"
+        )
+        if after is not None:
+            if not (
+                isinstance(after, list)
+                and len(after) == 2
+                and isinstance(after[0], (int, float))
+                and not isinstance(after[0], bool)
+                and math.isfinite(float(after[0]))
+                and isinstance(after[1], str)
+            ):
+                raise ValueError("invalid cursor for this question")
+            cursor_ts, cursor_id = float(after[0]), after[1]
+            rows = self._sql_read(
+                f"SELECT {cols} FROM app_pairings INDEXED BY app_pairings_state_requested_at "
+                f"WHERE state IN ({marks}) AND requested_at <= ? AND (requested_at < ? OR id < ?) "
+                f"ORDER BY requested_at DESC, id DESC LIMIT ?",
+                (*norm_states, cursor_ts, cursor_ts, cursor_id, limit + 1),
+                tx=tx,
+            )
+        else:
+            rows = self._sql_read(
+                f"SELECT {cols} FROM app_pairings INDEXED BY app_pairings_state_requested_at "
+                f"WHERE state IN ({marks}) ORDER BY requested_at DESC, id DESC LIMIT ?",
+                (*norm_states, limit + 1),
+                tx=tx,
+            )
+        more = len(rows) > limit
+        items = [dict(row) for row in rows[:limit]]
+        next_cursor = (
+            _cursor("app_pairings", [items[-1]["requested_at"], items[-1]["id"]]) if (more and items) else None
+        )
+        return self._answer(items=items, more=more, cursor=next_cursor)
+
+    # @beacon[
     #   id=engine-room@Room.open_sessions,
     #   slice_labels=opc-room-api,opc-data-map,
     #   kind=ast,
