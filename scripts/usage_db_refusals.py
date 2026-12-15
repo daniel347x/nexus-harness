@@ -68,9 +68,12 @@ def _unwrap_room_page(resp: Any, op: str) -> tuple[list[dict[str, Any]], bool]:
     if not isinstance(resp, dict):
         raise RuntimeError(f"{op}: unexpected reply {resp!r}")
     if resp.get("ok"):
-        items = list(resp.get("items") or resp.get("data") or [])
-        has_more = resp.get("has_more") if "has_more" in resp else resp.get("more")
-        return items, bool(has_more)
+        items = resp["items"]
+        if not isinstance(items, list):
+            raise RuntimeError(f"{op}: malformed items {type(items).__name__}")
+        has_more = resp["has_more"]
+        _ = resp["next_cursor"]
+        return list(items), bool(has_more)
     err = resp.get("error") or {}
     if isinstance(err, dict) and err.get("code") in ("not_found", "unknown_coverage"):
         return [], False

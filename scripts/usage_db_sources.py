@@ -296,13 +296,17 @@ def discover_sessions(db, room, until: float, *, limit: int = 200) -> dict:
         if not isinstance(resp, dict) or not resp.get("ok"):
             raise _room_error(resp, "Room.sessions_born")
         pages += 1
-        items = resp.get("items") or []
+        items = resp["items"]
+        if not isinstance(items, list):
+            raise RuntimeError(f"Room.sessions_born: malformed items {type(items).__name__}")
         found.extend(items)
-        if not resp.get("more"):
+        has_more = resp["has_more"]
+        next_cursor = resp["next_cursor"]
+        if not has_more:
             break
-        cursor = resp.get("cursor")
-        if not cursor:
-            raise RuntimeError("Room.sessions_born: more=True without cursor")
+        if not next_cursor:
+            raise RuntimeError("Room.sessions_born: has_more=True without next_cursor")
+        cursor = next_cursor
 
     discovered = 0
     now = float(until)
@@ -512,9 +516,12 @@ def _r11_chatgpt_accounts(room, sid: str) -> list[dict[str, Any]]:
         return []
     resp = room.proxy_exchanges(sid)
     if not isinstance(resp, dict):
-        return []
+        raise RuntimeError(f"Room.proxy_exchanges({sid}): unexpected reply {resp!r}")
     if resp.get("ok"):
-        return list(resp.get("items") or resp.get("data") or [])
+        items = resp["items"]
+        if not isinstance(items, list):
+            raise RuntimeError(f"Room.proxy_exchanges({sid}): malformed items {type(items).__name__}")
+        return list(items)
     err = resp.get("error") or {}
     if isinstance(err, dict) and err.get("code") in ("not_found", "unknown_coverage"):
         return []

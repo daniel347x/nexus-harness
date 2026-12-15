@@ -493,11 +493,19 @@ def _r11_claude_account(room, sid: str) -> str | None:
     if room is None or not hasattr(room, "proxy_exchanges"):
         return None
     resp = room.proxy_exchanges(sid)
-    if not isinstance(resp, dict) or not resp.get("ok"):
-        return None
+    if not isinstance(resp, dict):
+        raise RuntimeError(f"Room.proxy_exchanges({sid}): unexpected reply {resp!r}")
+    if not resp.get("ok"):
+        err = resp.get("error") or {}
+        if isinstance(err, dict) and err.get("code") in ("not_found", "unknown_coverage"):
+            return None
+        raise RuntimeError(f"Room.proxy_exchanges({sid}): {err or resp}")
+    items = resp["items"]
+    if not isinstance(items, list):
+        raise RuntimeError(f"Room.proxy_exchanges({sid}): malformed items {type(items).__name__}")
     accounts = {
         r["wire_account_id"]
-        for r in (resp.get("items") or resp.get("data") or [])
+        for r in items
         if r.get("wire_account_id")
     }
     return next(iter(accounts)) if len(accounts) == 1 else None

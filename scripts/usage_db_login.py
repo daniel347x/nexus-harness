@@ -100,7 +100,10 @@ def _unwrap_room_items(resp: Any, op: str) -> list[dict[str, Any]]:
     if not isinstance(resp, dict):
         raise RuntimeError(f"{op}: unexpected reply {resp!r}")
     if resp.get("ok"):
-        return list(resp.get("items") or resp.get("data") or [])
+        items = resp["items"]
+        if not isinstance(items, list):
+            raise RuntimeError(f"{op}: malformed items {type(items).__name__}")
+        return list(items)
     err = resp.get("error") or {}
     if isinstance(err, dict) and err.get("code") in ("not_found", "unknown_coverage"):
         return []
