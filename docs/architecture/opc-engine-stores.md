@@ -1,62 +1,58 @@
-# The three engines' native conversation stores: where our code reads, trims or leaves them
+# The three engines' native conversation stores: readers, archival, and purge rules
 
-**Beacon tag:** `opc-engine-stores`. Neighbours: `opc-trim` and `opc-history` ([opc-trim.md](opc-trim.md): the trim, host-prune and restore paths, R1–R7, `archive.sqlite3` and its locks), `opc-stores` ([opc-stores.md](opc-stores.md): every growing store's writer, retention owner, unit and backup group, our own stores included), `opc-host-store` ([opc-host-store.md](opc-host-store.md): `host.sqlite3`, the host's forgets and compaction), `opc-usage-store` ([opc-usage-store.md](opc-usage-store.md): `usage.sqlite` and the 30-day / 45-day fold of `usage_db_horizon.fold`), `opc-opencode-sessions` ([opc-opencode-sessions.md](opc-opencode-sessions.md)) and `opc-pty` ([opc-pty.md](opc-pty.md): OpenCode's own 7-day release of shell outputs).
-**Code pin:** `28dab6a910b22852c71fc774cf05a14f3e9d78cb`. The code as it is; no planned fix is drawn.
+**Beacon tag:** `opc-engine-stores`.
+**Related diagrams:** [trim and History](opc-trim.md) (`opc-trim`, `opc-history`), [stores and retention](opc-stores.md) (`opc-stores`), [host persistence](opc-host-store.md) (`opc-host-store`), [usage store](opc-usage-store.md) (`opc-usage-store`), [OpenCode sessions](opc-opencode-sessions.md) (`opc-opencode-sessions`), [OpenCode PTY outputs](opc-pty.md) (`opc-pty`).
+**Status:** Drafted against locked Destination 2 contracts at `d2/part2 @ 51fe65433` (tree `2d81d715f86ea29a8df7520d7019a8fa7fcab99d`): Core LOCK `[ap:ZOOST3]`, F2 LOCK `[ap:ZY46P7]`, Unit 7 LOCK `[ap:Z2IMWS]`, Unit 3 `3e`, Unit 9 `9r-a`/`9r-b` (`scripts/{claude,agy,opencode}_records.py`), Dan `[ap:TNKX15]`, and Dan `[ap:HAOAN5]`. Pending `10d` final source-edge check against merged `d2/part2` tip.
 
-**Primary code owners:** `scripts/oc_history.py` (`Sources`), `scripts/history_trim.py` (the three adapters and `_neon_original_members`), `scripts/history_host_prune.py`, `scripts/claude_headless/host.py` (`Host.launch`, `Host.forget` / `run_forgets` / `remove_forget_files`, `Host.forget_neon` / `run_neon_forget` / `remove_neon_files`), `scripts/oc_client.py` and `scripts/oc_sessions.py` (OpenCode's delete), and the direct readers named below.
+All three engines keep their own native conversation storage on disk. Destination 2 keeps strict separation between **state** (`engine.sqlite3`, read via `Room`), **pure conversation readers** (`scripts/{claude,opencode,agy}_records.py`, Unit 9), **reduced History** (`archive.sqlite3`, sole writer Unit 7 `scripts/oc_history.py`), and **first-class F2 purge/archive cleanup** (`scripts/history_trim.py`, Unit 7).
 
-## 1. One picture per engine (at `28dab6a91`)
+## 1. Native stores, pure readers, History capture, and F2 purge paths
 
 ```mermaid
-flowchart TD
-    subgraph CC["Claude Code"]
-        CC_STORE[("the login's folder: ~/.claude for the original login, or the account's config_dir<br/>projects/‹cwd key›/‹uuid›.jsonl and the sibling folder projects/‹cwd key›/‹uuid›/<br/>written by the claude process the host launches (CLAUDE_CONFIG_DIR = config_dir)")]
-        CC_EXPECT["Host.launch records native_transcript_path_expected:<br/>~/.claude/projects/‹cwd, non-alphanumerics as -›/‹uuid›.jsonl<br/>a path computed from the cwd and the UUID, whatever the login's config_dir"]
-        CC_READ["Our readers: oc_history.Sources (globs ~/.claude/projects/*/*.jsonl and */subagents/agent-*.jsonl, reads .meta.json)<br/>the App's reader (claude_reader.py, server.py: a hard-coded /home/daniel347x/.claude/projects or CLAUDE_HISTORY_ROOT)<br/>oc_claude_view · oc_claude_usage and oc_usage_db --projects-root · oc_archive's size · history_restore_proof"]
-        CC_FORGET["Our deleter: Host.forget -> run_forgets<br/>host rows (8 FORGET_TABLES + observations), then off-loop remove_forget_files:<br/>the host run folder · the transcript at native_transcript_path_expected · its sibling folder"]
-        CC_CALLERS["Called by ClaudeTrim.forget (the daily history_trim.run, after a verified original)<br/>and by history_host_prune.prune_host (every 15 minutes, require_export=False)"]
-        CC_STORE --> CC_READ
-        CC_EXPECT --> CC_FORGET --> CC_STORE
-        CC_CALLERS --> CC_FORGET
+flowchart LR
+    subgraph NATIVE["Native Engine Conversation Stores on Disk"]
+        CL_FS["Claude Code<br/>~/.claude/projects/<slug>/<uuid>.jsonl<br/>+ subagents/<agent>.jsonl<br/>rowed path recorded by hook CAS in<br/>sessions.transcript_path (E1)"]
+        OC_FS["OpenCode<br/>~/.local/share/opencode/opencode.db<br/>accessed through OpenCode HTTP API<br/>(GET /api/session, messages, oc_delete, oc_import_session)"]
+        AG_FS["Antigravity (Neon)<br/>~/.gemini/antigravity-cli/<br/>conversations/<cid>.pb · brain/<cid>/ · annotations/<br/>+ host run_dir wire spool (transcript_full.jsonl)<br/>keyed by sessions.engine_session_id"]
     end
 
-    subgraph OC["OpenCode"]
-        OC_STORE[("~/.local/share/opencode: opencode.db and its WAL, storage/, tool-output/, snapshot/<br/>owned by the OpenCode service; every session is written here, ours and Dan's own")]
-        OC_API["Our readers over the service's HTTP API:<br/>oc_history.Sources and oc_client (GET /api/session, /api/session/:id, /message, /status)"]
-        OC_DIRECT["Our direct read-only opens of opencode.db:<br/>manager-v2/updater.py (each 3 s tick) · manager-v2/tool_fetch.py · oc_search · oc_view_now · oc_strands · opencode_parts"]
-        OC_DELETE["Our deleter: one call, DELETE /api/session/:id (OpenCode's own Session.remove, unconditional)<br/>reached from OpenCodeTrim.forget through oc_sessions._delete (after _moved_since_verified, which swallows read errors)<br/>and as oc_client.oc_delete from oc_usage_grok and oc_cache_check"]
-        OC_OWN["OpenCode's own release: shell outputs and finished pipes past 7 days (opc-pty.md)"]
-        OC_STORE --> OC_API
-        OC_STORE --> OC_DIRECT
-        OC_DELETE --> OC_STORE
-        OC_OWN --> OC_STORE
+    subgraph READERS["Pure Engine Readers (Unit 9, 9r-a / 9r-b · read-only, zero state)"]
+        CL_R["scripts/claude_records.py<br/>parses JSONL turns + typed queued_delivery<br/>(zero regex speaker classifiers)"]
+        OC_R["scripts/opencode_records.py<br/>+ opencode_parts.py<br/>reads API / session_part records"]
+        AG_R["scripts/agy_records.py<br/>reads native conversation & host spool<br/>(display & reduced History input only)"]
     end
 
-    subgraph NEON["Antigravity / Neon"]
-        NEON_STORE[("~/.gemini/antigravity-cli: conversations/‹id›.db with -wal and -shm · brain/‹id›/**<br/>annotations/‹id›.pbtxt · the index conversation_summaries.db<br/>cache/conversation_metadata.json · the login file antigravity-oauth-token<br/>written by the agy frontend the host spawns, by a hand-run agy, and by our tests and probes")]
-        NEON_READ["Our readers: the host's antigravity.changes / select (the engine's index, at most 50 pages a run,<br/>cached in archive.sqlite3 neon_inventory) · history_trim._neon_original_members<br/>(a read-only open of conversation_summaries.db, the metadata cache, brain/ and annotations/ files)<br/>adapters/agy_transcript.py · manager-v2/updater.py (the brain root)"]
-        NEON_FORGET["Our deleter: Host.forget_neon -> run_neon_forget -> remove_neon_files<br/>the host run folder claude-headless/antigravity/‹host_uuid›/ and the host rows (6 NEON_FORGET_TABLES);<br/>~/.gemini is never touched"]
-        NEON_INERT["NeonTrim._trim_native_one (UNNAMED_QUIET_DAYS = 30, a file-time quiet rule over a 500-name page)<br/>and NeonTrim.unnamed: inert, gated on forget_native, which the host does not advertise"]
-        NEON_STORE --> NEON_READ
-        NEON_FORGET -. "deletes nothing here" .-> NEON_STORE
-        NEON_INERT -. "never runs" .-> NEON_STORE
+    subgraph HIST["Reduced History · sole writer Unit 7 oc_history.py"]
+        ARCH[("archive.sqlite3<br/>reduced History across all 3 engines<br/>+ Neon reduced-History capture fact<br/>+ usage_db_turns witness")]
     end
+
+    subgraph F2["F2 Purge & Archive Rules · scripts/history_trim.py (Unit 7)"]
+        CL_OC_P["Claude & OpenCode (rowed + foreign:opencode:*)<br/>1) verified .tar.gz + fsync + SHA-256 readback<br/>2) live in-use check across target & siblings<br/>3) exact member delete -> purged<br/>4) full restore supported -> restored"]
+        AG_P["Antigravity / Neon (PURGE-ONLY · Dan [ap:TNKX15])<br/>1) 5-level lock order + F_OFD_SETLK(C.db) final purge capture<br/>2) Unit 7 reduced-History fact verified in archive.sqlite3<br/>3) delete run_dir, brain, annotations, .db last -> purged<br/>ZERO new .tar.gz · ZERO host-assisted native restore<br/>ZERO host.sqlite3 tombstones"]
+        FOR_P["Unowned foreign Claude & Antigravity (Dan [ap:HAOAN5])<br/>unowned/unmarked + live in-use check<br/>-> deleting (members_json) -> plain unlink -> purged<br/>ZERO quarantine folder · ZERO undo moves"]
+    end
+
+    CL_FS --> CL_R --> ARCH
+    OC_FS --> OC_R --> ARCH
+    AG_FS --> AG_R --> ARCH
+    CL_FS --> CL_OC_P
+    OC_FS --> CL_OC_P
+    AG_FS --> AG_P
+    ARCH -. "capture fact verified<br/>before Neon spool purge" .-> AG_P
+    CL_FS -. "unowned foreign:claude:*" .-> FOR_P
+    AG_FS -. "unowned foreign:antigravity:*" .-> FOR_P
 ```
 
-## 2. What is deleted from each engine's store, by whom, on what proof
+## 2. Per-engine storage, reader, backup, and cleanup contract
 
-| | Claude Code | OpenCode | Antigravity / Neon |
+| Dimension | Claude Code | OpenCode | Antigravity (Neon) |
 |---|---|---|---|
-| **Members** | the transcript `projects/‹cwd key›/‹uuid›.jsonl`, its sibling folder `projects/‹cwd key›/‹uuid›/` (`subagents/`, `tool-results/`), and the host's own run folder | the session row and everything OpenCode keeps for it in `opencode.db` and `storage/` | `conversations/‹id›.db` (with `-wal`, `-shm`), `brain/‹id›/`, `annotations/‹id›.pbtxt`, and the rows they keep in the shared index |
-| **What of ours deletes** | `Host.remove_forget_files` (the executor) | OpenCode itself, on our `DELETE /api/session/:id` | nothing: `Host.remove_neon_files` deletes the host run folder only |
-| **On whose decision** | History's: `history_trim.plan` (R1–R7) or `history_host_prune.prune_host`'s four buckets, then `Host.forget`'s own tombstone | History's: `OpenCodeTrim.forget` after `oc_history.verified` | History's decision exists (`NeonTrim.forget`), its effect on the native store does not |
-| **What the file layout is to us** | a path we compute (`native_transcript_path_expected`) and a glob (`Sources.transcripts`) | never a file: the service's API, and `opencode.db` opened read-only by six readers | a read-only copy into a format-2 original (`_neon_original_members`) |
-
-## 3. Honest ledger (at `28dab6a91`)
-
-- **Antigravity's native store only grows.** Nothing of ours deletes from `~/.gemini/antigravity-cli`: the host's forget removes its own run folder and rows and says so in `remove_neon_files`; the native lane (`forget_native`, `restore_native`, `agy_native_vocab`) is unimplemented, so `NeonTrim.unnamed` and `_trim_native_one` never run. Our tests and probes write into the same store (RECON A [ap:O53X44]).
-- **Claude's transcript path is computed, not reported.** `Host.launch` derives `native_transcript_path_expected` from the cwd (non-alphanumerics replaced) and the UUID under the *home* account's `~/.claude/projects`, whatever login the session runs on; History finds transcripts by globbing the folder. Two App readers hold a hard-coded home path.
-- **Our Claude deleter is one host act with two callers** whose proofs differ: the daily trim requires a verified original; the 15-minute host pruner runs with `require_export=False` on minute-based grace floors (30 m Neon, 30 m sealed Claude, 60 m free Claude workers) and a filesystem probe of the host run folder (`_claude_raw_missing`). Both are drawn, refusals included, in [opc-trim.md](opc-trim.md).
-- **OpenCode deletes unconditionally.** `_moved_since_verified` narrows the race before the `DELETE` and swallows read exceptions; a 404 is never read as gone by the trim, and `oc_history.verified` maps a 404 to `source-gone`.
-- **Our own stores** are not drawn here: each one's writer, retention owner and unit is the table in [opc-stores.md](opc-stores.md) (the usage ledger's 30-day and 45-day fold, `Keeper._housekeeping`, the host's `maintain_working_store` and guarded `--compact-store`, the App copy's 30-day `prune_old_sessions`, History kept by design).
-
+| **Native store** | `~/.claude/projects/<slug>/<uuid>.jsonl` (+ subagents) + Claude host `run_dir` | `~/.local/share/opencode/opencode.db` (managed via OpenCode HTTP API) | `~/.gemini/antigravity-cli/{conversations,brain,annotations}` + host `run_dir` wire spool |
+| **Pure reader** | `scripts/claude_records.py` | `scripts/opencode_records.py` + `scripts/opencode_parts.py` | `scripts/agy_records.py` |
+| **Path authority** | `sessions.transcript_path` (written once per generation by hook CAS; zero cwd-slug guesses) + `sessions.run_dir` | `sessions.id` / OpenCode HTTP session id | `sessions.engine_session_id` + `sessions.run_dir` + `sessions.run_scope` |
+| **Reduced History (`archive.sqlite3`)** | Captured by `oc_history.py` via `claude_records.py` | Captured by `oc_history.py` via OpenCode HTTP API | Captured by `oc_history.py` via `agy_records.py`; capture fact read back before purge |
+| **F2 lossless original (`.tar.gz`)** | Yes (verified SHA-256 readback before delete) | Yes (verified SHA-256 readback before delete) | **None** (`[ap:TNKX15]`: purge-only; zero new `antigravity-agy-*.tar.gz`) |
+| **Post-purge restore** | Full restore via `os.link` (`host-record.json` + JSONL) | Full restore parent-first via `oc_import_session` | **Refused** (`antigravity_not_archived`); pre-cutover `antigravity-agy-*.tar.gz` files-only restore stays read-only until aged out (`§7.4:186`) |
+| **Unowned foreign files** | Plain unlink delete after unowned + live-in-use checks (`[ap:HAOAN5]`) | Live HTTP API archive + delete (`foreign:opencode:*`) | Plain unlink delete after unowned + live-in-use checks (`[ap:HAOAN5]`) |
+| **Backup Group C scope (`[ap:TNKX15]`)** | Included (`.claude/projects`, Claude `claude-headless` files) | Handled via OpenCode's own backup group | Raw `conversations`/`brain`/`annotations` and `hooks.bin` excluded; `.config/antigravity` (Group A), rollback binary (Group J), and reduced History (Group D) kept |
+| **State authority** | Never read to decide state | Active list shown only; exact inbox match used solely by pass settler | Never read to decide state; `host.sqlite3` holds zero tombstones |
