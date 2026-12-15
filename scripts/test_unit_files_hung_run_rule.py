@@ -19,6 +19,7 @@ WATCHED_ONESHOT_SERVICES = {
     "oc-vitals.service": 3600,
     "oc-mem-ingest.service": 3600,
     "oc-mem-claims.service": 3600,
+    "oc-optimizer.service": 3600,
 }
 
 USAGE_DB_TIMERS = {
@@ -101,6 +102,15 @@ def test_each_watched_unit_has_literal_basis_and_stop_report():
     assert "OnCalendar=*-*-* *:30:00 UTC" in claims_timer
     assert "Persistent=true" in claims_timer
 
+    # Verify oc-optimizer.service ExecStart and oc-optimizer.timer 6-hourly cadence + Tolerated line (CQ-4).
+    opt_svc = (SYSTEMD_DIR / "oc-optimizer.service").read_text(encoding="utf-8")
+    assert 'ExecStart=/bin/bash "@OC_SH@" optimizer once-over' in opt_svc
+    assert "optimizer sweep" not in opt_svc
+    opt_timer = (SYSTEMD_DIR / "oc-optimizer.timer").read_text(encoding="utf-8")
+    assert "OnCalendar=00/6:07:00" in opt_timer
+    assert "Persistent=false" in opt_timer
+    assert "Tolerated:" in opt_timer and "[ap:HAOAN5]" in opt_timer
+
 
 def test_every_stop_reporter_is_a_listed_system_unit(tmp_path):
     import oc_usage_db
@@ -137,3 +147,107 @@ def test_every_stop_reporter_is_a_listed_system_unit(tmp_path):
     for unit in USAGE_DB_TIMERS:
         assert not (tmp_path / f"{unit}.service").exists()
         assert not (tmp_path / f"{unit}.timer").exists()
+
+
+def test_oc_optimizer_service_and_timer_hung_run_rule():
+    """Unit 9 9a-2: oc-optimizer.service hung-run rule + oc-optimizer.timer 6-hourly cadence (CQ-4)."""
+    svc = (SYSTEMD_DIR / "oc-optimizer.service").read_text(encoding="utf-8")
+    for token in ("/usr/bin/timeout", "ExecStart=-", "|| true", "RuntimeMaxSec=", "WatchdogSec=", "optimizer sweep"):
+        assert token not in svc, f"oc-optimizer.service must not contain {token!r}"
+    assert "Type=oneshot" in svc
+    assert "User=@USER@" in svc and "Group=@USER@" in svc and "Environment=HOME=@HOME@" in svc
+    assert 'ExecStart=/bin/bash "@OC_SH@" optimizer once-over' in svc
+    assert 'ExecStopPost=/bin/bash "@OC_SH@" engine stopped' in svc
+    assert re.search(r"^TimeoutStartSec=3600$", svc, re.M)
+    assert re.search(r"^TimeoutStopSec=3600$", svc, re.M)
+    assert "2026-12-15" in svc
+    assert "[ap:ERSQ0A]" in svc
+    assert "M-6065" in svc and "M-6069" in svc
+    assert "D-460" in svc and "D-481" in svc and "D-504" in svc
+
+    tmr = (SYSTEMD_DIR / "oc-optimizer.timer").read_text(encoding="utf-8")
+    assert "OnCalendar=00/6:07:00" in tmr
+    assert "Persistent=false" in tmr
+    assert "Tolerated:" in tmr and "[ap:HAOAN5]" in tmr
+    assert "every 30 minutes" not in tmr and "optimizer sweep" not in tmr
+
+
+def test_oc_phone_links_continuous_service_and_stop_report(tmp_path, monkeypatch):
+    """Unit 9 9a-2 C3: oc-phone-links.service continuous_service form, system restart, and tmp_path stop-report proof."""
+    import os
+    from types import SimpleNamespace
+
+    import oc_export_relocate as relocate
+    from engine import identity
+    from engine.msg.store import Mail
+    from engine.room import Room
+    from engine.state.schema import ensure as ensure_state
+    from engine.store import Store
+
+    svc = (SYSTEMD_DIR / "oc-phone-links.service").read_text(encoding="utf-8")
+    for forbidden in ("WatchdogSec=", "RuntimeMaxSec=", "TimeoutStartSec=", "default.target", "curl", "wget", "http://"):
+        assert forbidden not in svc, f"oc-phone-links.service must not contain {forbidden!r}"
+    assert "User=@USER@" in svc and "Group=@USER@" in svc and "Environment=HOME=@HOME@" in svc
+    assert 'ExecStart=/bin/bash "@REPO@/scripts/source_entry.sh" --python-isolated scripts/phone_links_server.py' in svc
+    assert 'ExecStopPost=/bin/bash "@OC_SH@" engine stopped' in svc
+    assert "Restart=always" in svc and "RestartSec=5" in svc
+    assert "WantedBy=multi-user.target" in svc
+    assert "Tolerated:" in svc and "§3.14.8" in svc and "[ap:HAOAN5]" in svc
+
+    # SystemdOps.restart_phone_links restarts via system manager (sudo -n systemctl restart), never --user.
+    seen_cmds: list[list[str]] = []
+
+    def fake_run(cmd, **kw):
+        assert "timeout" not in kw
+        seen_cmds.append(list(cmd))
+        return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr(relocate.subprocess, "run", fake_run)
+    ok, msg = relocate.SystemdOps().restart_phone_links()
+    assert ok is True and "restarted oc-phone-links.service" in msg
+    assert seen_cmds == [["sudo", "-n", "systemctl", "restart", "oc-phone-links.service"]]
+
+    monkeypatch.setattr(
+        relocate.subprocess,
+        "run",
+        lambda cmd, **kw: SimpleNamespace(returncode=1, stdout="", stderr="unit failed"),
+    )
+    ok2, msg2 = relocate.SystemdOps().restart_phone_links()
+    assert ok2 is False and "unit failed" in msg2
+
+    # Prove act-1 own_failure stop report with a tmp_path registry copy (repo row stays Unit 2 2f4's).
+    cfg = tmp_path / "field_ownership.toml"
+    cfg.write_text(
+        "extension_fillers = []\n"
+        "message_key_families = []\n\n"
+        "[[non_session_actors]]\n"
+        'id = "job:oc-phone-links"\n'
+        'kind = "job"\n'
+        'unit = "oc-phone-links.service"\n'
+        'acts = ["own_failure"]\n',
+        encoding="utf-8",
+    )
+    cg = tmp_path / "cgroup"
+    cg.write_text("0::/system.slice/oc-phone-links.service\n", encoding="utf-8")
+    ns = tmp_path / "ns_cgroup"
+    os.symlink(identity.INIT_CGROUP_NS, ns)
+    monkeypatch.setattr(identity, "DEFAULT_OWNERSHIP_CONFIG", cfg)
+    monkeypatch.setattr(identity, "DEFAULT_CGROUP_FILE", cg)
+    monkeypatch.setattr(identity, "DEFAULT_NS_LINK", ns)
+    for var in identity.SESSION_ENV_VARS:
+        monkeypatch.delenv(var, raising=False)
+
+    with Store.open(tmp_path / "phone-links-stop.sqlite3") as st:
+        ensure_state(st)
+        row, created = Mail(st).send(
+            kind="notice",
+            to="role:primary",
+            key="unit-stopped:oc-phone-links.service:1",
+            body="oc-phone-links.service exited non-zero",
+            attested_actor=True,
+            act="own_failure",
+            env={},
+        )
+        assert created is True and row["sender"] == "job:oc-phone-links"
+        msgs = Room.over(st).messages(to="role:primary", state="waiting")["items"]
+        assert len(msgs) == 1 and msgs[0]["sender"] == "job:oc-phone-links" and msgs[0]["kind"] == "notice"
