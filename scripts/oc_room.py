@@ -16,25 +16,8 @@ import sys
 import time
 import uuid
 
-from engine.mark import (MarkAddressError, MarkConflictError, MarkMigrationPendingError,
-                         MarkNotFoundError, MarkParityError)
-from engine.alloc import ConflictError, ConductorRetiredError, CoverageError
-from engine.meta import calling_session
-from engine.msg import (CutoverBlocked, InvalidEnvelope, InvalidRecipient, InvalidTransition, Mail, MailNotLive,
-                        UnauthorizedAction)
-from engine.prog import ProgConflict, ProgNotFound, ProgRecords
-from engine.prog.cards import CardsNotMigrated, CardsStore
-from engine.prog.cards_migrate import UnparseableOwedItem
-from engine.prog.bookkeeping import (Bookkeeping, BookkeepingConflict, BookkeepingInvalid,
-                                     BookkeepingNotFound)
-from engine.room import Room, _handle, _mail_summary, _parse_mail_id
-from engine.seats import Seats
-from engine.seats.forks import ForkReports, SeatsConflict, SeatsInvalidForkReport
-from engine.seats.forks_migrate import ForkSourceUnavailable, ForkStillRunning, UnparseableForkReceipt
-from engine.seats.tenures import TenureConflict, TenureNotFound
-from engine.relay.store import (RelayConflict, RelayInvalidRecord, RelayNotFound, RelayNotMigrated, RelayOwnerAlive)
-from engine.store import ProgNotMigrated, StaleBuildError, Store, StoreError
-from actors_vocab import InvalidActorsConfig
+from engine.room import Room
+from engine.store import StaleBuildError, Store, StoreError
 
 
 class _Parser(argparse.ArgumentParser):
@@ -646,7 +629,7 @@ def parser():
         if name == "test-runs":
             read.add_argument("--scope-kind", choices=("landing", "piece_check", "prescreen", "resume"))
     roots = relay_sub.add_parser("roots", parents=[common])
-    roots.add_argument("--session", required=True)
+    roots.add_argument("--chain", required=True)
     series = relay_sub.add_parser("series", parents=[common])
     series.add_argument("--program")
     series.add_argument("--state")
@@ -694,6 +677,8 @@ def _refs(values):
 # ]
 def _caller_identity(room):
     """Attest Room.me's root or bootstrap Manager, standing Desk, or session actor without private tenure reads."""
+    from engine.meta import calling_session
+    from engine.msg import UnauthorizedAction
     sid = calling_session()
     if not sid:
         return None, None
@@ -714,6 +699,7 @@ def _caller_identity(room):
 
 def _settlement_actor(room, args):
     """An agent cannot spoof --by; Dan's direct terminal remains an unrestricted attested terminal."""
+    from engine.msg import UnauthorizedAction
     sid, actor = _caller_identity(room)
     if sid:
         if args.get("by") is not None and args["by"] != actor:
@@ -725,6 +711,8 @@ def _settlement_actor(room, args):
 @contextmanager
 def _mailbox(room):
     """The writable store this Room was read through, with one Mail bound to the same Meta and clock."""
+    from engine.msg import Mail
+    from engine.seats import Seats
     with (Store.open(room.store.path) if room.store.path is not None else nullcontext(room.store)) as store:
         from engine.desk.store import mirror_mail
         from engine.seats import queue as seats_queue, batch as seats_batch
@@ -834,6 +822,8 @@ def _bookkeeping_authority(room, program, a):
 
 def _migration_pending(room):
     """The fail-closed exit-75 answer before cutover, from the one bookkeeping gate."""
+    from engine.prog.bookkeeping import Bookkeeping
+    from engine.store import ProgNotMigrated
     try:
         Bookkeeping.require_migrated(room.store)
     except ProgNotMigrated as error:
@@ -844,6 +834,8 @@ def _migration_pending(room):
 
 def _bookkeeping_ack(room, a):
     """Exit (iii): an operator's explicit acknowledgement of a live baton."""
+    from engine.prog.bookkeeping import Bookkeeping, BookkeepingConflict, BookkeepingInvalid, BookkeepingNotFound
+    from engine.store import ProgNotMigrated
     blocked = _migration_pending(room)
     if blocked is not None:
         return blocked
@@ -869,6 +861,8 @@ def _bookkeeping_ack(room, a):
 
 def _bookkeeping_abandon(room, a):
     """Lock-checked abandonment of one in-progress/unknown journal, gated on its program's authority."""
+    from engine.prog.bookkeeping import Bookkeeping, BookkeepingConflict, BookkeepingInvalid, BookkeepingNotFound
+    from engine.store import ProgNotMigrated
     blocked = _migration_pending(room)
     if blocked is not None:
         return blocked
@@ -897,6 +891,7 @@ def _bookkeeping_abandon(room, a):
 
 def _bookkeeping_reclaim(room, a):
     """The detached reclaim worker's one bounded pass over queued journal directories."""
+    from engine.prog.bookkeeping import Bookkeeping
     blocked = _migration_pending(room)
     if blocked is not None:
         return blocked
@@ -1061,6 +1056,7 @@ def _room_leg(room, a):
 def _room_record(room, a):
     """The typed program-record verbs over ``ProgRecords``: get, list or set (explicit JSON body)."""
     from engine.prog import ProgRecords
+    from engine.room import _handle
     sub = a.get("record_verb")
     program = _handle(a["target"])
     if sub == "get":
@@ -1078,6 +1074,63 @@ def _room_record(room, a):
     record = ProgRecords(room.store).put_typed_record(program, a["kind"], a.get("id") or "current", body,
                                                       expected_version=a.get("expect_version"))
     return room._answer(data=record.to_dict())
+
+
+def _parse_chain(value: str) -> list[str]:
+    """Validate a nearest-first comma-separated chain without changing its entries."""
+    if not isinstance(value, str) or not value:
+        raise ValueError("--chain requires a non-empty comma-separated session chain")
+    parts = value.split(",")
+    if any(not part.strip() for part in parts):
+        raise ValueError("--chain entries must not be empty")
+    return parts
+
+
+def _i15_error(code: str, message: str, *, as_of: float | None = None) -> dict:
+    """Keep named I-4/I-15 failures false and identical in JSON, text and exit selection."""
+    return {"ok": False, "code": code, "message": message,
+            "as_of": time.time() if as_of is None else as_of,
+            "data": None, "items": None, "has_more": False, "next_cursor": None,
+            "error": {"code": code, "message": message}}
+
+
+# @beacon[
+#   id=oc-room@_relay_roots,
+#   slice_labels=opc-room-api,opc-relay-series,
+#   kind=ast,
+#   comment=Adapt the caller's nearest-first chain through Room.session_chain once; separate relay-leg scope from exact series roots and preserve named read failures.,
+# ]
+def _relay_roots(room, args) -> dict:
+    """Read relay-leg scope once, then exact series roots for that matched leg only."""
+    raw_chain = args.get("chain") if isinstance(args, dict) else getattr(args, "chain", None)
+    chain = _parse_chain(raw_chain)
+    chain_ans = room.session_chain(chain)
+    if not chain_ans.get("ok"):
+        code = chain_ans.get("code") or (chain_ans.get("error") or {}).get("code")
+        message = (chain_ans.get("message") if chain_ans.get("message") is not None
+                   else (chain_ans.get("error") or {}).get("message"))
+        if not code or not isinstance(message, str):
+            raise StoreError("Room.session_chain returned a malformed error answer")
+        return _i15_error(code, message, as_of=chain_ans.get("as_of"))
+    row = chain_ans.get("data") or {}
+    if not row.get("found") or row.get("role") != "relay-leg":
+        return room._answer(data={"found": False})
+    leg_id, socket = row["id"], row["socket"]
+    roots_ans = room.relay_roots(leg_id)
+    if not roots_ans.get("ok"):
+        code = roots_ans.get("code") or (roots_ans.get("error") or {}).get("code")
+        message = (roots_ans.get("message") if roots_ans.get("message") is not None
+                   else (roots_ans.get("error") or {}).get("message"))
+        if not code or not isinstance(message, str):
+            raise StoreError("Room.relay_roots returned a malformed error answer")
+        return _i15_error(code, message, as_of=roots_ans.get("as_of"))
+    roots_data = roots_ans.get("data") or {}
+    if roots_data.get("found") is True:
+        roots_found, worktree, scratch = True, roots_data["worktree"], roots_data["scratch"]
+    else:
+        roots_found, worktree, scratch = False, None, None
+    return room._answer(data={"found": True, "leg": leg_id, "socket": socket,
+                              "roots_found": roots_found, "worktree": worktree, "scratch": scratch})
 
 
 def dispatch(room, args):
@@ -1130,6 +1183,7 @@ def dispatch(room, args):
     if verb == "hand-over":
         return _hand_over(room, a)
     if verb == "allocator":
+        from engine.alloc import ConductorRetiredError, CoverageError
         if fresh:
             raise ValueError("allocator reads are index-only")
         target = a.get("target")
@@ -1290,7 +1344,7 @@ def dispatch(room, args):
     if verb == "relay":
         sub = a["relay_verb"]
         if sub == "roots":
-            return room.relay_roots(a["session"])
+            return _relay_roots(room, a)
         if sub == "series":
             return room.relay_series(program_ap=a.get("program"), state=a.get("state"), limit=page["limit"])
         if sub == "handups":
@@ -1324,6 +1378,8 @@ def _prog_records(store, clock):
     silently leaves an open Docket decision behind.
     """
     import engine.prog as prog
+    from engine.msg import Mail
+    from engine.prog import ProgRecords
     from engine.dk import Docket
     from engine.desk.store import mirror_mail
     from engine.seats import load as load_roles, tenures
@@ -1337,6 +1393,8 @@ def _prog_records(store, clock):
 
 def _seal_program(room, args):
     """Seal one program through the atomic program, seats, Mail, Docket and Desk transaction."""
+    from engine.meta import calling_session
+    from engine.prog import ProgRecords
     p = _program_handle(args["target"])
     ProgRecords.require_migrated(room.store)   # exit 75 before any write or the W3-A import below
     sid = calling_session()
@@ -1353,6 +1411,7 @@ def _seal_program(room, args):
 
 def _reopen_program(room, args):
     """Unseal one program in one prog transaction; a raise is reported for the CLI's exit code."""
+    from engine.prog import ProgRecords
     p = _program_handle(args["target"])
     result = ProgRecords(room.store, clock=room.clock).reopen(
         p, by=args.get("by") or "oc_room", via=args.get("via"), strict=bool(args.get("strict")))
@@ -1384,6 +1443,7 @@ def _prog_command(room, args, page):
 
 def _mail_send(room, args):
     """Bind the CLI's flags to one Mail.send on this store, then answer with the committed row."""
+    from engine.room import _mail_summary
     body = _read_text_arg(args["file"])
     key = args.get("key") or f"cli:{uuid.uuid4()}"
     caller_sid, _role = _caller_identity(room)
@@ -1422,6 +1482,7 @@ def _mail_send(room, args):
 
 def _mail_withdraw(room, args):
     """Withdraw one message, by the caller's role when --by is not given."""
+    from engine.room import _mail_summary, _parse_mail_id
     mid = _parse_mail_id(args["target"])
     why = _read_text_arg(args["why_file"]).strip()
     by = _settlement_actor(room, args)
@@ -1432,6 +1493,7 @@ def _mail_withdraw(room, args):
 
 def _mail_answer(room, args):
     """Answer one ask, with the caller's identity as the sender unless the flags say otherwise."""
+    from engine.room import _mail_summary, _parse_mail_id
     mid = _parse_mail_id(args["target"])
     body = _read_text_arg(args["file"])
     caller_sid, caller_role = _caller_identity(room)
@@ -1454,6 +1516,8 @@ def _batch_settle(room, args):
     the batch module's own hook, and the seat role's queue is read on the same store, so every settlement's rows and
     its messages commit in one place. ``--role`` names the role's queue (default ``inbox``); ``--batch-id`` settles
     exactly one replied batch."""
+    from engine.msg import Mail
+    from engine.seats import Seats
     from engine import desk as engine_desk
     from engine.seats import batch as seats_batch, queue as seats_queue
     role = args.get("role") or "inbox"
@@ -1508,7 +1572,7 @@ def _mail_cutover(room, args, verb):
     Every cutover function is reached through the module attribute so a test (or an operator) may swap one
     observation seam without replacing the command."""
     from dataclasses import asdict
-    from engine.msg import cutover
+    from engine.msg import CutoverBlocked, cutover
 
     if verb == "mail-cutover-status":
         return room._answer(data=cutover.cutover_status(room.store))
@@ -1544,6 +1608,7 @@ def _mail_cutover(room, args, verb):
 
 def _mail_resolve(room, args):
     """Resolve one held or uncertain message (``room resolve M-<n> --as … --why-file F``)."""
+    from engine.room import _mail_summary, _parse_mail_id
     mid = _parse_mail_id(args["target"])
     if args.get("why_file") is None:
         raise ValueError("resolving a message needs --why-file F")
@@ -1557,6 +1622,7 @@ def _mail_resolve(room, args):
 
 def _mail_resolve_handover(room, args):
     """Resolve one open handover review from the live qualified holder (or a proved-unheld Manager)."""
+    from engine.room import _parse_mail_id
     target, resolution, evidence_file = args.get("target"), args.get("as_resolution"), args.get("evidence_file")
     if not (target and resolution and evidence_file):
         raise ValueError("mail resolve-handover needs M-<n>, --as handled|moot and --evidence-file F")
@@ -1571,6 +1637,9 @@ def _mail_resolve_handover(room, args):
 
 def _decide(room, args):
     """One docket command on this Room's writable store: open, answer, applied, close or the activation backfill."""
+    from engine.meta import calling_session
+    from engine.msg import Mail, UnauthorizedAction
+    from engine.room import _handle
     from engine.desk import Desk
     from engine.desk.store import mirror_mail
     from engine.dk import (DecisionConflict, DecisionNotFound, Docket, StaleHolderOrRevError,
@@ -1637,6 +1706,7 @@ def _alloc_table(store, table) -> bool:
 
 def _conductor_session(room):
     """The calling Conductor's session when this process is one, else None (Dan, Manager, worker, helper)."""
+    from engine.meta import calling_session
     try:
         sid = calling_session()
     except Exception:  # noqa: BLE001 — an unreadable environment names no session
@@ -1850,6 +1920,10 @@ def _ladder_rungs(ladder_id, args):
 # ]
 def _allocator_sub(room, args, target):
     """Preserve reader errors, check only active holds, and keep directive previews outside the writer context."""
+    from engine.alloc import CoverageError
+    from engine.meta import calling_session
+    from engine.msg import Mail, UnauthorizedAction
+    from engine.room import _mail_summary
     action, entity = args.get("program") or None, args.get("sub")
     limit = args.get("limit")
     if target == "queue":
@@ -2494,7 +2568,7 @@ def _mark_cli(room, args):
 
 def _note_cli(room, args):
     """note put|delete: an explicit writable note write with the prefix stripped from the subject."""
-    from engine.mark import MarkStore
+    from engine.mark import MarkNotFoundError, MarkStore
     action, kind = args["action"], args["kind"]
     subject_id = _subject_id(args["subject"], kind)
     if action == "put":
@@ -2521,7 +2595,7 @@ def _note_cli(room, args):
 
 def _view_cli(room, args):
     """view save|forget: an explicit writable view write."""
-    from engine.mark import MarkStore
+    from engine.mark import MarkNotFoundError, MarkStore
     action = args["action"]
     view_id = args.get("view_id_flag") or args.get("view_id")
     if action == "save":
@@ -2592,6 +2666,7 @@ def _tenure(room, args):
 
 def _tenure_bind(room, args):
     """Bind one tenure, committing any program handover notice in the same transaction and closing the predecessor."""
+    from engine.msg import Mail
     from engine.seats import tenures as tenure_crud
     scope, to = args.get("arg2"), args.get("arg3")
     if not scope or not to:
@@ -2778,6 +2853,7 @@ def _fork_program_items(args):
 
 def _fork_cli(room, args):
     """Read committed fork reports, record a structured report, or run the quarantined cohort importer."""
+    from engine.seats.forks import ForkReports
     sub = args["fork_verb"]
     if sub == "get":
         return room.fork_report(args["fork_session"])
@@ -2801,6 +2877,7 @@ def _fork_cli(room, args):
 
 def _card_cli(room, args):
     """A typed card read or explicit partial upsert; absent optional fields never overwrite stored values."""
+    from engine.prog.cards import CardsStore
     sub = args["card_verb"]
     if sub == "get":
         return room.card(args["program"])
@@ -2828,6 +2905,7 @@ def _cards_migrate_cli(room, args):
 
 def _owed_cli(room, args):
     """Query typed owners or explicitly put/close an Owed item through CardsStore."""
+    from engine.prog.cards import CardsStore
     sub = args["owed_verb"]
     if sub == "list":
         return room.owed(program=args.get("program"), state=args.get("state"), actor=args.get("actor"),
@@ -2880,8 +2958,13 @@ def _t3_lines(answer, verb, at):
                 f" · crashed without report {len(data.get('crashed_unreported') or [])} · as of {at}"]
     if verb == "relay" and "found" in data:
         if not data["found"]:
-            return [f"relay roots · {data.get('reason')} · as of {at}"]
-        return [f"{data['series_ap']} · worktree {data['worktree']} · scratch {data['scratch'] or 'none'} · as of {at}"]
+            return [f"relay roots · no row or not a relay leg · as of {at}"]
+        socket_text = data["socket"] if data.get("socket") is not None else "not recorded"
+        if data.get("roots_found"):
+            scratch_text = data["scratch"] if data.get("scratch") is not None else "none"
+            return [f"relay roots · {data['leg']} · socket {socket_text} · worktree {data['worktree']}"
+                    f" · scratch {scratch_text} · as of {at}"]
+        return [f"relay roots · {data['leg']} · socket {socket_text} · roots not found · as of {at}"]
     if verb == "relay":
         owner = data.get("owner_process")
         lines = [f"{data.get('series')} · {data.get('state')} · owner {owner if owner is not None else '?'}"
@@ -2918,7 +3001,7 @@ def exit_code(answer, verb=None):
     the bookkeeping surface adds 75/4/5 without changing any existing verb's codes."""
 
 
-    code = (answer.get("error") or {}).get("code")
+    code = answer.get("code") or (answer.get("error") or {}).get("code")
     if (answer.get("coverage") or {}).get("store") == "stale_build":
         return 75
     if code in ("stale_build", "mail_not_live", "mark_migration_pending", "prog_migration_pending",
@@ -2950,7 +3033,7 @@ def exit_code(answer, verb=None):
         return 5
     if code in ("conflict", "not_found", "mark_parity_error"):
         return 1
-    if code in ("unknown_coverage", "unauthorized", "stale_holder", "superseded_rev",
+    if code in ("unknown_coverage", "not_known", "unauthorized", "stale_holder", "superseded_rev",
                 "unknown_authority") or (
             verb != "program" and   # a program's projected lifecycle status is not a coverage failure
             str((answer.get("data") or {}).get("status", "")).lower() == "unknown"):
@@ -3432,16 +3515,59 @@ def _allocator_write(args) -> bool:
 #   id=oc-room@main,
 #   slice_labels=opc-room-api,opc-basic,opc-mail,
 #   kind=ast,
-#   comment=Route read-only Room questions and explicit tenure, handover, Mail, batch, Docket, program-record, typed migration, Boom, Mark, close, allocator and Tail Packet 3 (fork, card, cards migrate, owed, reports, bookkeeping-rows, ledger, relay) commands under one JSON envelope with --db pinning and typed exits. Strict readers serve every query and dry run; directive commit pre-flights before Room open and commits atomically; stale-build and migration failures exit 75, missing rows exit 4 and conflicts/refusals exit 5 without YAML/JSON/prose authority fallback.,
+#   comment=Route read-only Room questions and explicit tenure, handover, Mail, batch, Docket, program-record, typed migration, Boom, Mark, close, allocator and Tail Packet 3 commands with --db pinning and typed exits. Parse before legacy imports; isolate chain-based I-15 relay roots through Room's two readers and close before return. Preserve named I-4/I-15 failures: unknown_coverage/not_known exit 5 and escaping StaleBuildError exits 75. Strict readers serve queries and dry runs; directive commit pre-flights before Room open and commits atomically; migration failures exit 75, missing rows exit 4 and conflicts/refusals exit 5 without YAML/JSON/prose authority fallback.,
 # ]
 def main(argv=None):
     """Select a reader or explicit command store (``--db`` pins every verb to that explicit engine store), dispatch once
-    and retain the uniform envelope, including Tail Packet 3's typed fork, card, Owed, report, row and relay verbs."""
+    and retain the uniform envelope, including Tail Packet 3's typed fork, card, Owed, report, row and relay verbs.
+
+    Parse before legacy imports and isolate chain-based I-15 relay roots through Room's two readers. Named I-4/I-15
+    unknown_coverage/not_known failures exit 5; StaleBuildError escaping open exits 75. Close the reader before return.
+    """
     argv = list(sys.argv[1:] if argv is None else argv)
     room, verb, as_json = None, "room", "--json" in argv
     try:
         args = parser().parse_args(argv)
-        verb, as_json = args.verb, getattr(args, "json", False)
+    except SystemExit as exc:
+        return int(exc.code) if isinstance(exc.code, int) else 1
+    except ValueError as error:
+        answer = _i15_error("invalid_argument", str(error))
+        print(json.dumps(answer, ensure_ascii=False) if as_json else present(answer, verb))
+        return exit_code(answer, verb)
+    verb, as_json = args.verb, getattr(args, "json", False)
+    if verb == "relay" and getattr(args, "relay_verb", None) == "roots":
+        try:
+            _parse_chain(args.chain)
+            db_path = getattr(args, "db", None)
+            room = Room.open(db_path) if db_path else Room.open()
+            answer = dispatch(room, args)
+        except ValueError as error:
+            answer = _i15_error("invalid_argument", str(error))
+        except StaleBuildError as error:
+            answer = _i15_error("stale_build", str(error))
+        except (OSError, sqlite3.Error, StoreError) as error:
+            answer = _i15_error("unknown_coverage", str(error))
+        finally:
+            if room is not None:
+                room.store.close()
+        print(json.dumps(answer, ensure_ascii=False) if as_json else present(answer, verb))
+        return exit_code(answer, verb)
+
+    from engine.mark import MarkConflictError, MarkMigrationPendingError, MarkNotFoundError, MarkParityError
+    from engine.alloc import ConflictError
+    from engine.msg import (CutoverBlocked, InvalidEnvelope, InvalidRecipient, InvalidTransition, MailNotLive,
+                            UnauthorizedAction)
+    from engine.prog import ProgConflict, ProgNotFound
+    from engine.prog.cards import CardsNotMigrated
+    from engine.prog.cards_migrate import UnparseableOwedItem
+    from engine.seats.forks import SeatsConflict, SeatsInvalidForkReport
+    from engine.seats.forks_migrate import ForkSourceUnavailable, ForkStillRunning, UnparseableForkReceipt
+    from engine.seats.tenures import TenureConflict, TenureNotFound
+    from engine.relay.store import (RelayConflict, RelayInvalidRecord, RelayNotFound, RelayNotMigrated, RelayOwnerAlive)
+    from engine.store import ProgNotMigrated
+    from actors_vocab import InvalidActorsConfig
+
+    try:
         if (verb == "allocator" and args.target == "directive" and args.program == "commit"
                 and args.sub):
             # Preflight before the pinned Room open; dispatch also fences direct API callers.

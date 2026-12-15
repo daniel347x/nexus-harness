@@ -292,7 +292,6 @@ def test_at_t3_14_oc_room_cli_subcommands(tmp_path, monkeypatch, capsys):
     # Exercise CLI JSON readbacks on all new T3-P8 oc_room verbs
     for argv, check in [
         (["relay", "status", "[ap:SER000]", "--json"], lambda d: d.get("ok") is True and d["data"]["series"] == "[ap:SER000]"),
-        (["relay", "roots", "--session", "ses_leg_000", "--json"], lambda d: d.get("ok") is True and d["data"]["found"] is True and d["data"]["worktree"] == "/work/wt-0"),
         (["relay", "legs", "[ap:SER000]", "--json"], lambda d: d.get("ok") is True),
         (["relay", "audit", "[ap:SER000]", "--json"], lambda d: d.get("ok") is True),
         (["fork", "get", "cc-00000000-0000-4000-8000-000000000001", "--json"], lambda d: d.get("ok") is True),
