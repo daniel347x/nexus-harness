@@ -54,13 +54,6 @@ _INTERNAL_ERROR_CODES = frozenset({
     "question_sha_mismatch",
     "corrupt_answer_chain",
 })
-_CANON_UUID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
-_ACTIVE_ARCHIVE_PHASES: tuple[str, ...] = ("in_progress", "not known")
-_ARCHIVE_OP_COLS = (
-    "id, program, kind, source_handle, target_handle, phase, actor, "
-    "owner_pid, owner_start, owner_boot, prepared_at, observed_at, "
-    "export_path, export_sha256, confirmation_json"
-)
 _ANSWER_CHAIN_MAX_HOPS = 100
 
 _IN_CLOEXEC = 0x00080000
@@ -916,7 +909,7 @@ def _project_report(row: sqlite3.Row) -> dict[str, Any]:
 #   id=engine-room@Room,
 #   slice_labels=opc-room-api,opc-data-map,opc-engine,
 #   kind=ast,
-#   comment=Strictly read-only query authority over core state tables (47 non-secret sessions cols, programs, messages, cutover), core-hook readers (open_state_watch, active_archive_operations[_by_handles], program_archive, active_answer_for/answers_for, recovery_work, halt_recovery_session), off-tx live display reads, and cleaned retained subsystems. Checks Store.check_reader_floors on every call (unlisted-schema StoreError propagates; StaleBuildError returns unknown_coverage), enforces index-bounded queries with zero table scans, refuses unknown_coverage on absent tables with zero _has_table/sqlite_master probes, and never writes or synthesizes defaults.,
+#   comment=Strictly read-only query authority over core state tables (47 non-secret sessions cols, programs, messages, cutover), core-hook readers (open_state_watch, active_answer_for/answers_for, recovery_work, halt_recovery_session), off-tx live display reads, and cleaned retained subsystems. Checks Store.check_reader_floors on every call (unlisted-schema StoreError propagates; StaleBuildError returns unknown_coverage), enforces index-bounded queries with zero table scans, refuses unknown_coverage on absent tables with zero _has_table/sqlite_master probes, and never writes or synthesizes defaults.,
 # ]
 class Room:
     """One strictly read-only query path over engine.sqlite3 (I-4)."""
@@ -1798,144 +1791,6 @@ class Room:
             wake_name="state.wake",
             db_names=frozenset({db_name, f"{db_name}-wal"}),
         )
-
-    # @beacon[
-    #   id=engine-room@Room.active_archive_operations,
-    #   slice_labels=opc-room-api,opc-data-map,
-    #   kind=ast,
-    #   comment=B3 index-bounded active archive_operations reader (CH-A; limit 1..200, optional program [ap:CORE], phase, after_id): runs bounded per-phase index probes over archive_operations_active_phase / archive_operations_active_program with O(limit) visited work and no table-existence probe (absent table returns unknown_coverage).,
-    # ]
-    @_query
-    def active_archive_operations(
-        self,
-        *,
-        limit: int = 50,
-        program: str | None = None,
-        phase: str | None = None,
-        after_id: int = 0,
-        tx: Any = None,
-    ) -> dict[str, Any]:
-        """Bounded read of active ('in_progress', 'not known') rows in operations.archive_operations."""
-        lim = _limit(limit)
-        if lim > 200:
-            raise ValueError("limit must be between 1 and 200")
-        if isinstance(after_id, bool) or not isinstance(after_id, int) or after_id < 0:
-            raise ValueError("after_id must be a non-negative integer")
-        prog_id = _ap_handle(program) if program is not None else None
-        if phase is not None:
-            if not isinstance(phase, str) or phase not in _ACTIVE_ARCHIVE_PHASES:
-                raise ValueError(f"phase must be one of {_ACTIVE_ARCHIVE_PHASES}, got {phase!r}")
-            phases: tuple[str, ...] = (phase,)
-        else:
-            phases = _ACTIVE_ARCHIVE_PHASES
-
-        fetch_lim = lim + 1
-
-        def run(reader: Any) -> dict[str, Any]:
-            by_id: dict[int, dict[str, Any]] = {}
-            for ph in phases:
-                if prog_id is not None:
-                    rows = self._sql_read(
-                        f"SELECT {_ARCHIVE_OP_COLS} FROM archive_operations "
-                        "WHERE program = ? AND program IS NOT NULL "
-                        "AND phase = ? AND phase IN ('in_progress', 'not known') "
-                        "AND id > ? ORDER BY id ASC LIMIT ?",
-                        (prog_id, ph, after_id, fetch_lim),
-                        tx=reader,
-                    )
-                else:
-                    rows = self._sql_read(
-                        f"SELECT {_ARCHIVE_OP_COLS} FROM archive_operations "
-                        "WHERE phase = ? AND phase IN ('in_progress', 'not known') "
-                        "AND id > ? ORDER BY id ASC LIMIT ?",
-                        (ph, after_id, fetch_lim),
-                        tx=reader,
-                    )
-                for r in rows:
-                    by_id[int(r["id"])] = dict(r)
-            ordered = [by_id[mid] for mid in sorted(by_id)]
-            more = len(ordered) > lim
-            items = ordered[:lim]
-            next_cursor = _cursor("active_archive_operations", items[-1]["id"]) if (more and items) else None
-            return self._answer(items=items, more=more, cursor=next_cursor)
-
-        if tx is not None:
-            return run(tx)
-        with self.store.read_snapshot() as snap:
-            return run(snap)
-
-    # @beacon[
-    #   id=engine-room@Room.active_archive_operations_by_handles,
-    #   slice_labels=opc-room-api,opc-data-map,
-    #   kind=ast,
-    #   comment=Sole CH-A handle-set overlap reader over operations.archive_operations: validates every handle as a canonical lowercase 36-char full UUID (invalid_argument otherwise), queries archive_operations_active_source and archive_operations_active_target deduplicated by id ASC, with no table-existence probe (absent table returns unknown_coverage).,
-    # ]
-    @_query
-    def active_archive_operations_by_handles(
-        self,
-        handles: Iterable[str],
-        *,
-        tx: Any = None,
-    ) -> dict[str, Any]:
-        """Bounded overlap lookup of active archive_operations matching canonical lowercase 36-char UUIDs."""
-        if isinstance(handles, (str, bytes)) or not isinstance(handles, Iterable):
-            raise ValueError("handles must be a non-empty collection of canonical lowercase 36-char UUIDs")
-        valid: set[str] = set()
-        for item in handles:
-            if not isinstance(item, str) or not _CANON_UUID_RE.match(item):
-                raise ValueError(f"handle must be a canonical lowercase 36-char UUID, got {item!r}")
-            valid.add(item)
-        if not valid:
-            raise ValueError("handles must be non-empty")
-        unique_handles = sorted(valid)
-
-        def run(reader: Any) -> dict[str, Any]:
-            by_id: dict[int, dict[str, Any]] = {}
-            for start in range(0, len(unique_handles), 500):
-                chunk = unique_handles[start : start + 500]
-                placeholders = ",".join("?" for _ in chunk)
-                for r in self._sql_read(
-                    f"SELECT {_ARCHIVE_OP_COLS} FROM archive_operations "
-                    f"WHERE phase IN ('in_progress', 'not known') AND source_handle IN ({placeholders})",
-                    tuple(chunk),
-                    tx=reader,
-                ):
-                    by_id[int(r["id"])] = dict(r)
-                for r in self._sql_read(
-                    f"SELECT {_ARCHIVE_OP_COLS} FROM archive_operations "
-                    "WHERE target_handle IS NOT NULL AND phase IN ('in_progress', 'not known') "
-                    f"AND target_handle IN ({placeholders})",
-                    tuple(chunk),
-                    tx=reader,
-                ):
-                    by_id[int(r["id"])] = dict(r)
-            items = [by_id[mid] for mid in sorted(by_id)]
-            return self._answer(items=items)
-
-        if tx is not None:
-            return run(tx)
-        with self.store.read_snapshot() as snap:
-            return run(snap)
-
-    # @beacon[
-    #   id=engine-room@Room.program_archive,
-    #   slice_labels=opc-room-api,opc-data-map,
-    #   kind=ast,
-    #   comment=Single PK lookup on operations.program_archives(program) for CH-P X17: validates [ap:CORE], returns data or not_found, and fails closed unknown_coverage when program_archives table is absent (no table-existence probe).,
-    # ]
-    @_query
-    def program_archive(self, program: str, *, tx: Any = None) -> dict[str, Any]:
-        """Single PK lookup of one program's archive receipt in operations.program_archives."""
-        prog_id = _ap_handle(program)
-        rows = self._sql_read(
-            "SELECT program, archive_path, archive_sha256, observed_by, observed_at, basis "
-            "FROM program_archives WHERE program = ?",
-            (prog_id,),
-            tx=tx,
-        )
-        if not rows:
-            return self._answer(error=("not_found", f"no archive record for program {prog_id}"))
-        return self._answer(data=dict(rows[0]))
 
     def _walk_answer_chain(
         self,
