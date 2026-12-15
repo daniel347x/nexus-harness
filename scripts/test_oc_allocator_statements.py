@@ -184,9 +184,8 @@ def test_pin_requires_enabled_and_publishes_room_ladders_mirror():
 def test_hold_and_set_change_only_their_typed_columns_and_refuse_ordinary():
     seed_queue("[ap:PROG01]")
     wf = Mirror()
-    # lines_fixed keeps its integer line-count interface (note: step-4 schema.py:376 CHECK currently limits to 0/1 until DDL widens)
-    assert finish(statements.hold(wf, "[ap:PROG01]", "1")) is True
-    assert rows("alloc_queue")[0]["lines_fixed"] == 1
+    assert finish(statements.hold(wf, "[ap:PROG01]", "3")) is True
+    assert rows("alloc_queue")[0]["lines_fixed"] == 3
     assert rows("alloc_queue")[0]["updated_by"] == "ses_primary"
     assert finish(statements.hold(wf, "[ap:PROG01]", "off")) is True
     assert rows("alloc_queue")[0]["lines_fixed"] is None
