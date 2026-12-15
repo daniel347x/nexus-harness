@@ -12,12 +12,13 @@ calls it, unless someone declares it. The build happens at an exec boundary, nev
     python3 scripts/service_env.py --child CMD [ARG ...]          # exec CMD without any runtime's names
     python3 scripts/service_env.py --check --service NAME         # build without starting anything; exit 2 on an error
 
-An unreadable manager is a named fallback (MANAGER_BASE from the starter, `PATH` from the starter, `fallback` true),
-never an empty environment and never a refusal. An undeclared service name raises KeyError: a programming error.
+An unreadable user manager, OS passwd entry, or WSL interop check raises ServiceEnvironmentError by name
+(fail-closed, with zero starter-environment fallback). An undeclared service name raises KeyError: a programming error.
 """
 from __future__ import annotations
 
 import os
+import pwd
 import shutil
 import subprocess
 import sys
@@ -25,9 +26,10 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import NamedTuple
 
-MANAGER_BASE = ("HOME", "LANG", "LOGNAME", "SHELL", "USER", "XDG_RUNTIME_DIR", "XDG_DATA_DIRS",
-                "DBUS_SESSION_BUS_ADDRESS", "SSH_AUTH_SOCK")
-"""The fixed names source 1 reads from the starter when the user manager cannot be read."""
+
+class ServiceEnvironmentError(RuntimeError):
+    """Raised when a required first-class environment source cannot be read."""
+
 
 _SCRIPTS = str(Path(__file__).resolve().parent)
 if _SCRIPTS not in sys.path:
@@ -51,58 +53,71 @@ class Built(NamedTuple):
 
 
 def _read_manager_env() -> dict[str, str]:
-    """`systemctl --user show-environment`, within 5 s, with XDG_RUNTIME_DIR defaulting to /run/user/‹uid›."""
+    """Read `systemctl --user show-environment` with XDG_RUNTIME_DIR defaulting to /run/user/‹uid›."""
     seed = dict(os.environ)
     seed.setdefault("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}")
-    out = subprocess.run(["systemctl", "--user", "show-environment"], capture_output=True, text=True,
-                         timeout=5, env=seed)
+    try:
+        out = subprocess.run(["systemctl", "--user", "show-environment"], capture_output=True, text=True, env=seed)
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise ServiceEnvironmentError(f"systemctl --user show-environment failed: {exc}") from exc
     if out.returncode != 0:
-        raise OSError(f"systemctl --user show-environment exited {out.returncode}")
+        raise ServiceEnvironmentError(f"systemctl --user show-environment exited {out.returncode}")
     manager: dict[str, str] = {}
     for line in out.stdout.splitlines():
         name, separator, value = line.partition("=")
         if separator and name:
             manager[name] = value
     if not manager:
-        raise OSError("systemctl --user show-environment returned no names")
+        raise ServiceEnvironmentError("systemctl --user show-environment returned no names")
     return manager
 
 
 def _is_wsl() -> bool:
-    """Both signals, because WSLInterop is absent on this WSL2 host and /proc/version alone is not proof of nothing."""
+    """Both signals, because WSLInterop may be absent on WSL2; non-ENOENT/ENOTDIR errors raise ServiceEnvironmentError."""
     try:
-        if _WSL_INTEROP.exists():
-            return True
-    except OSError:
+        _WSL_INTEROP.stat()
+        return True
+    except (FileNotFoundError, NotADirectoryError):
         pass
+    except OSError as exc:
+        raise ServiceEnvironmentError(f"cannot stat {_WSL_INTEROP}: {exc}") from exc
     try:
         version = _PROC_VERSION.read_text(encoding="utf-8", errors="replace").lower()
-    except OSError:
-        return False
+    except OSError as exc:
+        raise ServiceEnvironmentError(f"cannot read {_PROC_VERSION}: {exc}") from exc
     return "microsoft" in version or "wsl" in version
 
 
 def _windows_user_profile() -> Path | None:
-    """The active Windows user profile as a WSL path, or None. stdout only: cmd.exe warns about a UNC cwd on stderr."""
+    """The active Windows user profile as a WSL path, or None strictly when cmd.exe is not installed."""
     try:
-        cmd = _CMD if Path(_CMD).exists() else (shutil.which("cmd.exe") or "")
-        if not cmd:
-            return None
-        out = subprocess.run([cmd, "/c", "echo %USERPROFILE%"], capture_output=True, text=True, env={},
-                             stdin=subprocess.DEVNULL, timeout=5)
-        if out.returncode != 0:
-            return None
-        windows_path = out.stdout.strip("\r\n").strip()
-        if not windows_path.startswith("\\\\") and ":" not in windows_path:
-            return None  # cmd.exe echoed the variable unexpanded, or answered something that is not a path
-        converted = subprocess.run([_WSLPATH, "-u", windows_path], capture_output=True, text=True, env={},
-                                   stdin=subprocess.DEVNULL, timeout=5)
-        unix_path = converted.stdout.strip("\r\n").strip()
-        if converted.returncode != 0 or not unix_path:
-            return None
-        return Path(unix_path)
-    except Exception:
+        os.stat(_CMD)
+        cmd = _CMD
+    except (FileNotFoundError, NotADirectoryError):
+        cmd = shutil.which("cmd.exe") or ""
+    except OSError as exc:
+        raise ServiceEnvironmentError(f"cannot stat {_CMD}: {exc}") from exc
+    if not cmd:
         return None
+    try:
+        out = subprocess.run([cmd, "/c", "echo %USERPROFILE%"], capture_output=True, text=True, env={},
+                             stdin=subprocess.DEVNULL)
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise ServiceEnvironmentError(f"cannot query Windows USERPROFILE via {cmd}: {exc}") from exc
+    if out.returncode != 0:
+        raise ServiceEnvironmentError(f"cmd.exe USERPROFILE query exited {out.returncode}")
+    windows_path = out.stdout.strip("\r\n").strip()
+    if not windows_path.startswith("\\\\") and ":" not in windows_path:
+        raise ServiceEnvironmentError(f"cmd.exe returned non-path USERPROFILE: {windows_path!r}")
+    try:
+        converted = subprocess.run([_WSLPATH, "-u", windows_path], capture_output=True, text=True, env={},
+                                   stdin=subprocess.DEVNULL)
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise ServiceEnvironmentError(f"cannot convert Windows USERPROFILE via {_WSLPATH}: {exc}") from exc
+    unix_path = converted.stdout.strip("\r\n").strip()
+    if converted.returncode != 0 or not unix_path:
+        raise ServiceEnvironmentError(f"wslpath exited {converted.returncode} for Windows USERPROFILE")
+    return Path(unix_path)
 
 
 def _path_tail(surface, *, record: dict) -> list[str]:
@@ -131,22 +146,18 @@ def _path_tail(surface, *, record: dict) -> list[str]:
 #   id=service-env@service_environment,
 #   slice_labels=opc-runtime-compat,opc-runtime-code,
 #   kind=ast,
-#   comment=Builds one service's environment from named sources: the systemd user manager (less every name a runtime's namespace claims), the names the inventory declares for it copied from the starter, a built PATH (local bins, the manager's PATH, and on WSL the declared system and Windows-user tails), and what the start passes. Nothing else is copied; an unreadable manager is a named fallback, never a refusal; names are recorded, never values.,
+#   comment=Builds one service's clean-startup environment fail-closed from systemctl --user show-environment (less runtime namespaces), OS passwd HOME, declared starter names, deterministic PATH (home bins, manager PATH, native_surface base_posix_path, and WSL tails), and explicit extras; raises ServiceEnvironmentError with zero starter fallback.,
 # ]
 def service_environment(service: str, *, starter: Mapping[str, str] | None = None,
                         extra: Mapping[str, str] | None = None) -> Built:
-    """→ Built(env, record) for one service. KeyError for a service the inventory does not declare."""
+    """→ Built(env, record) for one service. KeyError for undeclared service; ServiceEnvironmentError on unreadable sources."""
     surface = _native_surface()
     declaration = surface.service(service)
     starter_env = dict(os.environ if starter is None else starter)
     record: dict = {"service": service, "inventory": surface.revision(), "manager": [], "starter": [],
-                    "built": ["PATH"], "set": [], "fallback": False, "path_skipped": []}
-    try:
-        manager = {name: value for name, value in _read_manager_env().items()
-                   if surface.env_runtime(name) is None}
-    except Exception:  # noqa: BLE001 — an unreadable manager is the named fallback, never a failed start
-        record["fallback"] = True
-        manager = {name: starter_env[name] for name in MANAGER_BASE if name in starter_env}
+                    "built": ["HOME", "PATH"], "set": [], "fallback": False, "path_skipped": []}
+    manager = {name: value for name, value in _read_manager_env().items()
+               if surface.env_runtime(name) is None}
     record["manager"] = sorted(manager)
     env = dict(manager)
     for name in declaration["starter"]:
@@ -154,10 +165,18 @@ def service_environment(service: str, *, starter: Mapping[str, str] | None = Non
             env[name] = starter_env[name]
             record["starter"].append(name)
     record["starter"].sort()
-    home = Path(env.get("HOME") or starter_env.get("HOME") or Path.home())
-    seed_path = manager.get("PATH") or starter_env.get("PATH") or ""
-    parts = [str(home / ".local/bin"), str(home / ".opencode/bin")]
-    parts.extend(seed_path.split(os.pathsep) if seed_path else [])
+    try:
+        pw_entry = pwd.getpwuid(os.getuid())
+    except (KeyError, OSError) as exc:
+        raise ServiceEnvironmentError(f"cannot read OS passwd entry for uid {os.getuid()}: {exc}") from exc
+    home_dir = pw_entry.pw_dir.strip() if isinstance(pw_entry.pw_dir, str) else ""
+    if not home_dir:
+        raise ServiceEnvironmentError(f"OS passwd entry for uid {os.getuid()} has blank home directory")
+    env["HOME"] = home_dir
+    parts: list[str] = [f"{home_dir}/.local/bin", f"{home_dir}/.opencode/bin"]
+    if manager.get("PATH"):
+        parts.extend(manager["PATH"].split(os.pathsep))
+    parts.extend(surface.path_config()["base_posix_path"])
     if _is_wsl():
         parts.extend(_path_tail(surface, record=record))
     built_path: list[str] = []
@@ -236,7 +255,7 @@ def main(argv: list[str] | None = None) -> int:
         try:
             built = service_environment(service)
         except Exception as error:  # noqa: BLE001 — only the inventory and the environment sources can fail here
-            if type(error).__name__ == "InventoryError" or isinstance(error, (OSError, KeyError)):
+            if type(error).__name__ == "InventoryError" or isinstance(error, (ServiceEnvironmentError, OSError, KeyError)):
                 print(f'{type(error).__name__}: {error}', file=sys.stderr)
                 return 2
             raise
