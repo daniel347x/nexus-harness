@@ -1,7 +1,6 @@
 """Room-bounded session discovery, settlement, metadata classification, OpenCode delta ingest, and dated tap ingest.
 
-No folder scans, no host.sqlite3, no opencode.db, no st_mtime, no engine.meta,
-no oc_stamp, no role() heuristics, and no billing-identity hook reader.
+Reads strictly from Room, opencode_records, and dated tap logs with zero folder scans or side-channel stores.
 """
 from __future__ import annotations
 
@@ -63,7 +62,7 @@ def _tap_day(path: Path) -> date | None:
 #   id=usage-db-sources@tap_files,
 #   slice_labels=opc-basic,opc-usage-store,
 #   kind=ast,
-#   comment=List strictly dated openai-usage-YYYY-MM-DD.jsonl tap files sorted by (day, name) with zero st_mtime or legacy undated file support.,
+#   comment=List strictly dated openai-usage-YYYY-MM-DD.jsonl tap files sorted by (day, name) with zero file-time sorting or legacy undated file support.,
 # ]
 def tap_files(path: Path | str = TAP) -> list[Path]:
     """Return dated openai-usage-YYYY-MM-DD.jsonl files sorted deterministically by (day, name)."""
@@ -132,7 +131,7 @@ def _tap_cursor_delete(db, path: Path) -> None:
 #   id=usage-db-sources@retire_tap_files,
 #   slice_labels=opc-basic,opc-usage-store,
 #   kind=ast,
-#   comment=Deletes a dated tap file only after the ledger's own committed tap_state cursor has read it to EOF and its named UTC day has closed (zero st_mtime rule).,
+#   comment=Deletes a dated tap file only after the ledger's own committed tap_state cursor has read it to EOF and its named UTC day has closed (zero file-time age rule).,
 # ]
 def retire_tap_files(db, path: Path | str = TAP, *, today_utc: date | None = None) -> list[str]:
     """Retire dated tap files whose committed cursor reached EOF and whose named UTC day has closed."""
@@ -422,7 +421,7 @@ def settle_sessions(
 #   id=usage-db-sources@classify_sessions,
 #   slice_labels=opc-basic,opc-usage-store,
 #   kind=ast,
-#   comment=Populates ledger sessions and programs tables directly from Room.session and Room.program with zero heuristics, role() inference, oc_stamp, or opencode.db reads.,
+#   comment=Populates ledger sessions and programs tables directly from Room.session and Room.program with zero heuristics or side-channel metadata stores.,
 # ]
 def classify_sessions(db, room) -> dict:
     """Populate sessions and programs metadata strictly from Room; absent fields stay NULL or 'not recorded'."""

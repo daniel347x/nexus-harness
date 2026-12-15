@@ -3,7 +3,7 @@
 Reads strictly Room-discovered Antigravity sessions at their engine-reported
 transcript_full.jsonl via agy_records, validated against model_catalog.neon_transcript_models(),
 with per-session (dev, ino, byte_offset, last_step_index) read marks in ingest_sessions.
-Zero host.sqlite3, zero neon-native-scalars.json cache, zero folder scans, zero swallows.
+Zero legacy host store reads, zero scalar caches, zero folder scans, zero swallows.
 """
 from __future__ import annotations
 

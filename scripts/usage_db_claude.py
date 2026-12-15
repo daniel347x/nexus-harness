@@ -3,9 +3,8 @@
 Reads strictly Room-discovered sessions at their engine-reported transcript_path
 plus sibling <stem>/subagents/agent-<id>.jsonl files via claude_records rules,
 tracking per-file (dev, ino, byte_offset, last_uuid) read marks in ingest_files.
-Never scans ~/.claude/projects, never reads host.sqlite3, never uses st_mtime,
-never splits agentType for effort, never synthesizes 'unknown-sidechain' or 'cc-'
-prefixes, and never re-reads a replaced file from byte 0.
+Never scans project folders, never uses file-time cutoffs, never synthesizes
+sidechain agent ids or session prefixes, and never re-reads a replaced file from byte 0.
 """
 from __future__ import annotations
 
@@ -508,7 +507,7 @@ def _r11_claude_account(room, sid: str) -> str | None:
 #   id=usage-db-claude@ingest_claude,
 #   slice_labels=opc-basic,opc-stores,opc-usage-store,
 #   kind=ast,
-#   comment=Ingests unsettled Claude sessions strictly via Room transcript_path plus sibling subagents/agent-*.jsonl files under per-file ingest_files read marks, maintaining three distinct native populations (calls, record text, tool rows) without folder scans or host.sqlite3.,
+#   comment=Ingests unsettled Claude sessions strictly via Room transcript_path plus sibling subagents/agent-*.jsonl files under per-file ingest_files read marks, maintaining three distinct native populations (calls, record text, tool rows) without folder scans or side-channel stores.,
 # ]
 def ingest_claude(db, room) -> dict:
     """Ingest all unsettled Claude sessions in ingest_sessions from their Room-recorded transcript_path."""

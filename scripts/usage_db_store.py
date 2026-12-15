@@ -646,7 +646,7 @@ def _rebuild_table_dropping(
 #   id=usage-db-store@migrate_v7,
 #   slice_labels=opc-stores,opc-usage-store,
 #   kind=ast,
-#   comment=Explicit one-shot breaking migration to declared v7 schema: atomically drops programs.kind and session_lines.program_shape, ensures ingest_sessions/ingest_files and v7 finality/order-closure columns, rebuilds views, and stamps PRAGMA user_version = 7.,
+#   comment=Explicit one-shot breaking migration to declared v7 schema: atomically drops deprecated program/line columns, ensures ingest_sessions/ingest_files and v7 finality/order-closure columns, rebuilds views, and stamps PRAGMA user_version = 7.,
 # ]
 def migrate_v7(target: sqlite3.Connection | Path | str) -> dict:
     """Explicit one-shot breaking migration to schema v7; idempotent once PRAGMA user_version == 7."""
@@ -675,7 +675,7 @@ def migrate_v7(target: sqlite3.Connection | Path | str) -> dict:
             try:
                 for view in ("usage_totals", "usage_ledger_calls", "call_details", "session_rows", "refusal_details"):
                     db.execute(f"DROP VIEW IF EXISTS {view}")
-                # Breaking drops: programs.kind, session_lines.program_shape, sessions.folded_through.
+                # Breaking drops: deprecated columns removed from programs, session_lines, and sessions.
                 _rebuild_table_dropping(db, "programs", PROGRAM_COLUMNS)
                 _rebuild_table_dropping(db, "session_lines", SESSION_LINE_COLUMNS)
                 _rebuild_table_dropping(db, "sessions", SESSION_COLUMNS)

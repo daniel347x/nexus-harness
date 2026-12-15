@@ -1,7 +1,7 @@
 """Published token-class prices and direct read of OpenCode's declared v2 model catalog.
 
 GLM credits are exact arithmetic; dollars are proxies.
-No snapshot TTL, no process memo, no st_mtime cache, no per-call timeout, and no silent fallback.
+No snapshot TTL, no process memo, no file-time cache, no per-call timeout, and no silent fallback.
 """
 from __future__ import annotations
 
@@ -223,7 +223,7 @@ def _fetch_catalog(url: str):
 #   id=usage-db-prices@load_catalog,
 #   slice_labels=opc-basic,opc-usage-store,opc-provider-billing,
 #   kind=ast,
-#   comment=Reads OpenCode's declared v2 model catalog (or explicit file path) once directly with zero snapshot cache, process memo, st_mtime check, timeout, or fallback; fails loudly with CatalogLoadError.,
+#   comment=Reads OpenCode's declared v2 model catalog (or explicit file path) once directly with zero snapshot cache, process memo, file-time check, timeout, or fallback; fails loudly with CatalogLoadError.,
 # ]
 def load_catalog(path=None, *, url: str | None = None, fetcher=None) -> Catalog:
     """Read the declared model catalog once directly; raise CatalogLoadError on any read or decode failure."""

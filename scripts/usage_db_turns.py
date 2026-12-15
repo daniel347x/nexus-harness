@@ -1,9 +1,8 @@
 """Per-turn and per-tool-call extraction, tool-time taxonomy classification, and History fact projection.
 
 Reads strictly from engine-native records (Claude JSONL via claude_records, OpenCode messages
-via opencode_records/History originals, or stored History bodies). Zero host_receipts, zero
-wording_kind prose classification, zero oc_stamp, zero engine.meta, zero ~/.claude/projects scans,
-zero backfill_turns globs, and zero runtime PRAGMA table_info probes.
+via opencode_records/History originals, or stored History bodies). Zero legacy receipt lookups,
+zero prose classification, zero folder scans, and zero runtime schema probes.
 """
 from __future__ import annotations
 
@@ -613,7 +612,7 @@ def body_items(backend, body):
     return steps, turns, calls, notices
 
 
-# ------------------------------------------------------------------------------------------------ structural facts (zero wording_kind, zero host_receipts)
+# ------------------------------------------------------------------------------------------------ structural facts
 
 
 def _filter_own_steps(session: dict, steps: list[dict]) -> list[dict]:
@@ -628,7 +627,7 @@ def _filter_own_steps(session: dict, steps: list[dict]) -> list[dict]:
 #   id=usage-db-turns@build_facts,
 #   slice_labels=opc-usage-store,
 #   kind=ast,
-#   comment=Builds structural turn and tool_call facts strictly from engine-native records (zero host_receipts, zero wording_kind prose classification, zero oc_stamp).,
+#   comment=Builds structural turn and tool_call facts strictly from engine-native records with zero legacy receipt lookups or prose classification.,
 # ]
 def build_facts(items, *, session: dict, manager: bool = False, source: str = "live") -> dict:
     """Build structural turn and tool_call facts solely from engine records."""
@@ -931,7 +930,7 @@ def normal_code(row_code, sub_code):
 #   id=usage-db-turns@import_read_rows,
 #   slice_labels=opc-usage-store,
 #   kind=ast,
-#   comment=Imports pre-cutover taxonomy read rows from an explicit SQLite source into session_rows_read without PRAGMA table_info probes.,
+#   comment=Imports pre-cutover taxonomy read rows from an explicit SQLite source into session_rows_read without runtime schema probes.,
 # ]
 def import_read_rows(db, path: Path, *, codebook: str = "t3", batch: int = 500) -> dict:
     src = sqlite3.connect(Path(path).expanduser().resolve().as_uri() + "?mode=ro", uri=True, timeout=60)
