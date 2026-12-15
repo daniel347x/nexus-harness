@@ -213,7 +213,7 @@ def test_real_converted_fixtures_enforce_guards_and_teardown_on_standins(tmp_pat
     assert "oc_view" not in conftest._ACTIVE_IMPORT_GUARDS
     assert len(conftest._ACTIVE_IMPORT_GUARDS.get("oc_archive_cut", ())) == 1
     assert len(conftest._ACTIVE_IMPORT_GUARDS.get("oc_export", ())) == 1
-    assert len(conftest._ACTIVE_IMPORT_GUARDS.get("oc_inbox_agent", ())) == 2
+    assert "oc_inbox_agent" not in conftest._ACTIVE_IMPORT_GUARDS
     assert len(conftest._ACTIVE_IMPORT_GUARDS.get("workflowy_endpoint", ())) == 1
     assert len(conftest._ACTIVE_IMPORT_GUARDS.get("oc_common", ())) == 1
 
@@ -238,21 +238,10 @@ def test_real_converted_fixtures_enforce_guards_and_teardown_on_standins(tmp_pat
     with pytest.raises(AttributeError):
         export_cb(types.SimpleNamespace())
 
-    orig_seats = {"live": object()}
-    standin_inbox = types.SimpleNamespace(STATE_DIR=tmp_path / "live-sentinel", _SEATS=orig_seats)
-    inbox_cbs = list(conftest._ACTIVE_IMPORT_GUARDS["oc_inbox_agent"])
-    for cb in inbox_cbs:
-        cb(standin_inbox)
-    assert standin_inbox.STATE_DIR == tmp_path / "inbox-agent"
     assert oc_allocator_agent.STATE_DIR == tmp_path / "allocator-agent"
-    assert standin_inbox._SEATS is not orig_seats
-    assert standin_inbox._SEATS == {}
     assert os.environ["OC_ENGINE_DIR"] == str(tmp_path / "engine")
     assert "OC_STANDING_ROLES" not in os.environ
     assert os.environ["OC_ENGINE_SENDS"] == "off"
-    for cb in inbox_cbs:
-        with pytest.raises(AttributeError):
-            cb(types.SimpleNamespace())
 
     endpoint_cb = conftest._ACTIVE_IMPORT_GUARDS["workflowy_endpoint"][0]
     standin_endpoint = types.SimpleNamespace(DEFAULT_OPENCODE_CONFIG=tmp_path / "live-opencode.json")
@@ -280,29 +269,20 @@ def test_real_converted_fixtures_enforce_guards_and_teardown_on_standins(tmp_pat
             """\
             import os
             from pathlib import Path
-            import sqlite3
             import types
 
             import pytest
 
             import conftest
-            from engine.store import Store
 
 
             @pytest.fixture(scope="module")
             def teardown_observer():
                 state = {}
                 yield state
-                with pytest.raises(sqlite3.ProgrammingError):
-                    state["s1"].db.execute("SELECT 1")
-                with pytest.raises(sqlite3.ProgrammingError):
-                    state["s2"].db.execute("SELECT 1")
-                assert state["opened_ref"] == {}
                 assert state["standin_cut"].DEFAULT_LEDGER_PATH is state["orig_ledger_path"]
                 assert state["standin_export"].DEFAULT_SETTINGS_PATH is state["orig_export_settings"]
                 assert state["standin_export"].DEFAULT_STATUS_PATH is state["orig_export_status"]
-                assert state["standin_inbox"].STATE_DIR is state["orig_state_dir"]
-                assert state["standin_inbox"]._SEATS is state["orig_seats"]
                 assert state["standin_endpoint"].DEFAULT_OPENCODE_CONFIG is state["orig_endpoint_cfg"]
                 assert state["standin_common"]._mcp_url is state["orig_common_url"]
                 assert conftest._ACTIVE_IMPORT_GUARDS == {}
@@ -314,8 +294,6 @@ def test_real_converted_fixtures_enforce_guards_and_teardown_on_standins(tmp_pat
                 orig_ledger_path = object()
                 orig_export_settings = object()
                 orig_export_status = object()
-                orig_state_dir = object()
-                orig_seats = {"sentinel": object()}
                 orig_endpoint_cfg = object()
                 orig_common_url = object()
 
@@ -324,38 +302,22 @@ def test_real_converted_fixtures_enforce_guards_and_teardown_on_standins(tmp_pat
                     DEFAULT_SETTINGS_PATH=orig_export_settings,
                     DEFAULT_STATUS_PATH=orig_export_status,
                 )
-                standin_inbox = types.SimpleNamespace(STATE_DIR=orig_state_dir, _SEATS=orig_seats)
                 standin_endpoint = types.SimpleNamespace(DEFAULT_OPENCODE_CONFIG=orig_endpoint_cfg)
                 standin_common = types.SimpleNamespace(_mcp_url=orig_common_url)
 
                 conftest._ACTIVE_IMPORT_GUARDS["oc_archive_cut"][0](standin_cut)
                 conftest._ACTIVE_IMPORT_GUARDS["oc_export"][0](standin_export)
-                for cb in list(conftest._ACTIVE_IMPORT_GUARDS["oc_inbox_agent"]):
-                    cb(standin_inbox)
                 conftest._ACTIVE_IMPORT_GUARDS["workflowy_endpoint"][0](standin_endpoint)
                 conftest._ACTIVE_IMPORT_GUARDS["oc_common"][0](standin_common)
 
-                s1 = Store.memory()
-                s2 = Store.memory()
-                assert s1.db.execute("SELECT 1").fetchone()[0] == 1
-                assert s2.db.execute("SELECT 1").fetchone()[0] == 1
-                standin_inbox._SEATS["p1"] = types.SimpleNamespace(store=s1)
-                standin_inbox._SEATS["p2"] = types.SimpleNamespace(store=s2)
-
                 teardown_observer.update(
-                    s1=s1,
-                    s2=s2,
-                    opened_ref=standin_inbox._SEATS,
                     standin_cut=standin_cut,
                     standin_export=standin_export,
-                    standin_inbox=standin_inbox,
                     standin_endpoint=standin_endpoint,
                     standin_common=standin_common,
                     orig_ledger_path=orig_ledger_path,
                     orig_export_settings=orig_export_settings,
                     orig_export_status=orig_export_status,
-                    orig_state_dir=orig_state_dir,
-                    orig_seats=orig_seats,
                     orig_endpoint_cfg=orig_endpoint_cfg,
                     orig_common_url=orig_common_url,
                 )
@@ -391,7 +353,7 @@ def test_guarded_modules_stay_unimported_when_unused_in_fresh_pytest_process(tmp
     assert "oc_view" not in conftest._ACTIVE_IMPORT_GUARDS
     assert len(conftest._ACTIVE_IMPORT_GUARDS.get("oc_archive_cut", ())) == 1
     assert len(conftest._ACTIVE_IMPORT_GUARDS.get("oc_export", ())) == 1
-    assert len(conftest._ACTIVE_IMPORT_GUARDS.get("oc_inbox_agent", ())) == 2
+    assert "oc_inbox_agent" not in conftest._ACTIVE_IMPORT_GUARDS
     assert len(conftest._ACTIVE_IMPORT_GUARDS.get("workflowy_endpoint", ())) == 1
     assert len(conftest._ACTIVE_IMPORT_GUARDS.get("oc_common", ())) == 1
 
@@ -413,7 +375,7 @@ def test_guarded_modules_stay_unimported_when_unused_in_fresh_pytest_process(tmp
                 assert "oc_view" not in conftest._ACTIVE_IMPORT_GUARDS
                 assert len(conftest._ACTIVE_IMPORT_GUARDS.get("oc_archive_cut", ())) == 1
                 assert len(conftest._ACTIVE_IMPORT_GUARDS.get("oc_export", ())) == 1
-                assert len(conftest._ACTIVE_IMPORT_GUARDS.get("oc_inbox_agent", ())) == 2
+                assert "oc_inbox_agent" not in conftest._ACTIVE_IMPORT_GUARDS
                 assert len(conftest._ACTIVE_IMPORT_GUARDS.get("workflowy_endpoint", ())) == 1
                 assert len(conftest._ACTIVE_IMPORT_GUARDS.get("oc_common", ())) == 1
                 for name in ("oc_allocator_queue", "oc_archive_cut", "oc_export", "oc_inbox_agent", "workflowy_endpoint", "oc_common"):
