@@ -2431,3 +2431,149 @@ def test_wo7_post_effect_hold_preserves_deleting_tombstone_and_x12_fence(env, mo
     assert [r['target'] for r in sw3['recovered']] == [c_sid]
     assert env.room.purge(c_sid)['data']['state'] == 'purged'
     assert not c_sub.exists()
+
+
+def test_wo8_rowed_opencode_descendants_must_pass_all_facts_and_exact_cas(env, tmp_path, monkeypatch):
+    """WO-8 (F13): rowed OpenCode descendants must pass all §3.9.2 facts including own planned+passed
+    notice on automatic sweeps, never deleting/purged on explicit apply, with exact state CAS."""
+    srv = _LocalOpenCodeServer(tmp_path / 'opencode-wo8')
+    srv.start(monkeypatch)
+    try:
+        parent_id = 'ses_wo8_parent'
+        child_id = 'ses_wo8_parent_child'
+        p_info, p_msgs = _oc_info(parent_id), _oc_messages('w8p')
+        c_info, c_msgs = _oc_info(child_id, parent_id=parent_id), _oc_messages('w8c')
+        srv.put_session(p_info, p_msgs)
+        srv.put_session(c_info, c_msgs)
+
+        env.insert_session(parent_id, engine='opencode')
+        env.insert_session(child_id, engine='opencode')
+        env.close_via_x6(parent_id)
+        env.close_via_x6(child_id)
+
+        oc_sources = history.Sources(projects=env.claude_projects, opencode=oc_client, room=env.room)
+        cap = history.archive(env.con, history.Selection(), sources=oc_sources, room=env.room, settings=env.settings)
+        assert cap['failed'] == 0 and cap['archived'] == 2
+
+        # Helper to set parent planned with a fresh 'passed' notice key.
+        from engine.msg.store import Mail
+        mail = Mail(env.store)
+
+        def _plan_target(tgt: str, nkey: str, *, notice_state: str = 'passed') -> None:
+            with env.store.write(('purge', 'state')) as tx:
+                tx.execute(
+                    "UPDATE purges SET state='planned', planned_at='2026-10-02T00:00:00Z', "
+                    "plan_count=plan_count+1, plan_notice_key=?, ended_at=NULL, why=NULL "
+                    "WHERE target=?",
+                    (nkey, tgt),
+                )
+                mail.send(
+                    kind='notice',
+                    to='role:inbox',
+                    key=nkey,
+                    body=f'plan notice for {tgt}',
+                    delivery='steer',
+                    wake='now',
+                    attested_actor=False,
+                    env={'OPENCODE_SESSION_ID': env.caller_id},
+                    tx=tx,
+                )
+            if notice_state != 'waiting':
+                env.mark_notice(nkey, notice_state)
+
+        kwargs = env.sweep_kwargs(sources=oc_sources, opencode=oc_client)
+
+        # 1. Child in 'pending', 'withdrawn', 'plan_returned', or 'restored' MUST block automatic parent purge.
+        for bad_state in ('pending', 'withdrawn', 'plan_returned', 'restored'):
+            _plan_target(parent_id, f'wo8-p-{bad_state}', notice_state='passed')
+            with env.store.write('purge') as tx:
+                tx.execute(
+                    "UPDATE purges SET state=?, plan_notice_key=NULL, ended_at=NULL, why=NULL "
+                    "WHERE target=?",
+                    (bad_state, child_id),
+                )
+            sw = trim.sweep_purges(**kwargs)
+            assert sw['purged'] == []
+            assert any(
+                w['target'] == parent_id and f'descendant_state:{child_id}:{bad_state}' in w['why']
+                for w in sw['withdrawn']
+            ), (bad_state, sw)
+            assert srv.delete_log == []
+            assert srv.get_session_record(parent_id) is not None
+            assert srv.get_session_record(child_id) is not None
+            if bad_state in ('plan_returned', 'restored'):
+                assert env.room.purge(child_id)['data']['state'] == bad_state
+
+        # 2. Child 'planned' with its OWN notice still 'waiting' MUST block automatic parent purge.
+        _plan_target(parent_id, 'wo8-p-child-wait', notice_state='passed')
+        _plan_target(child_id, 'wo8-c-wait', notice_state='waiting')
+        sw_wait = trim.sweep_purges(**kwargs)
+        assert sw_wait['purged'] == []
+        assert any(
+            w['target'] == parent_id and f'descendant_plan_notice_state:{child_id}:waiting' in w['why']
+            for w in sw_wait['withdrawn']
+        ), sw_wait
+        assert srv.delete_log == []
+
+        # 3. Child in 'deleting' MUST block both automatic and explicit parent purges.
+        _plan_target(parent_id, 'wo8-p-child-del', notice_state='passed')
+        with env.store.write('purge') as tx:
+            tx.execute(
+                "UPDATE purges SET state='deleting', plan_notice_key=NULL, members_json='[]', "
+                "started_at='2026-10-02T00:00:00Z', started_by='job:oc-history-sweep' "
+                "WHERE target=?",
+                (child_id,),
+            )
+        exec_kwargs = env.sweep_kwargs(sources=oc_sources, opencode=oc_client, exports=history.ExportIndex(env.settings))
+        exec_kwargs.pop('env', None)
+        with pytest.raises(trim.PurgeHold, match=f'descendant_deleting:{child_id}'):
+            trim._execute_rowed_purge(
+                parent_id, expected_states=('planned',), automatic=True, caller=env.caller_id, **exec_kwargs,
+            )
+        explicit_del = trim.purge_one(parent_id, **kwargs)
+        assert explicit_del['ok'] is False and explicit_del['reason'] == f'descendant_deleting:{child_id}'
+        assert srv.delete_log == []
+
+        # 4. Explicit purge_one refuses when rowed child is already 'purged'.
+        with env.store.write('purge') as tx:
+            tx.execute(
+                "UPDATE purges SET state='purged', plan_notice_key=NULL, members_json='[]', "
+                "ended_at='2026-10-02T00:00:00Z' WHERE target=?",
+                (child_id,),
+            )
+        explicit_purged = trim.purge_one(parent_id, **kwargs)
+        assert explicit_purged['ok'] is False and explicit_purged['reason'] == f'descendant_already_purged:{child_id}'
+        assert srv.delete_log == []
+
+        # 5. Exact state CAS failure on descendant rolls back parent AND cleans up staged archives.
+        _plan_target(parent_id, 'wo8-p-cas', notice_state='passed')
+        _plan_target(child_id, 'wo8-c-cas', notice_state='passed')
+        orig_verify = trim._verify_all_9_facts_in_tx
+
+        def _tamper_descendant_expected_state(*args, **vkwargs):
+            res = orig_verify(*args, **vkwargs)
+            vd = vkwargs.get('verified_descendants')
+            if isinstance(vd, dict) and child_id in vd:
+                vd[child_id] = 'withdrawn'  # force exact CAS miss on child UPDATE
+            return res
+
+        monkeypatch.setattr(trim, '_verify_all_9_facts_in_tx', _tamper_descendant_expected_state)
+        originals_before = sorted(Path(env.settings.originals_dir).rglob('*.tar.gz')) if Path(env.settings.originals_dir).exists() else []
+        with pytest.raises(trim.PurgeHold, match='cas_lost'):
+            trim._execute_rowed_purge(
+                parent_id, expected_states=('planned',), automatic=True, caller=env.caller_id, **exec_kwargs,
+            )
+        monkeypatch.setattr(trim, '_verify_all_9_facts_in_tx', orig_verify)
+        assert env.room.purge(parent_id)['data']['state'] == 'planned'
+        assert env.room.purge(child_id)['data']['state'] == 'planned'
+        originals_after = sorted(Path(env.settings.originals_dir).rglob('*.tar.gz')) if Path(env.settings.originals_dir).exists() else []
+        assert originals_after == originals_before
+
+        # 6. Both parent and child 'planned' with 'passed' notices -> automatic sweep succeeds leaves-first!
+        sw_ok = trim.sweep_purges(**kwargs)
+        assert any(p['target'] == parent_id for p in sw_ok['purged'])
+        assert srv.delete_log == [child_id, parent_id]
+        assert env.room.purge(parent_id)['data']['state'] == 'purged'
+        assert env.room.purge(child_id)['data']['state'] == 'purged'
+    finally:
+        srv.stop()

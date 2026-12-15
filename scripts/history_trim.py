@@ -2149,6 +2149,7 @@ def _verify_all_9_facts_in_tx(
     require_history_capture=False,
     con=None,
     opencode_descendants=(),
+    verified_descendants=None,
 ):
     """Re-read ALL §3.9.2 facts 1-9 inside BEGIN IMMEDIATE before CAS into 'deleting'."""
     purge_ans = room.purge(target, tx=tx)
@@ -2216,7 +2217,7 @@ def _verify_all_9_facts_in_tx(
         if uses_ans.get('items'):
             raise PurgeHold(f"active_purge_use:{uses_ans['items'][0]['use_id']}")
 
-    # OpenCode rowed descendants must pass §3.9.2 themselves.
+    # OpenCode rowed descendants must pass ALL §3.9.2 facts themselves.
     for desc_id in opencode_descendants:
         if desc_id == target:
             continue
@@ -2231,6 +2232,40 @@ def _verify_all_9_facts_in_tx(
                 raise PurgeHold(f'room_unreadable:purge_uses_active:{desc_id}')
             if du_ans.get('items'):
                 raise PurgeHold(f"descendant_active_purge_use:{desc_id}:{du_ans['items'][0]['use_id']}")
+            dpn_ans = room.purges_by_native('opencode', desc_id, tx=tx)
+            if not isinstance(dpn_ans, dict) or dpn_ans.get('ok') is not True:
+                raise PurgeHold(f'room_unreadable:purges_by_native:{desc_id}')
+            for sib_p in dpn_ans.get('items', ()):
+                if sib_p['target'] != target and sib_p['state'] == 'deleting':
+                    raise PurgeHold(f"descendant_deleting:{sib_p['target']}")
+            dp_ans = room.purge(desc_id, tx=tx)
+            if not isinstance(dp_ans, dict) or dp_ans.get('ok') is not True:
+                if _room_error_code(dp_ans) == 'not_found':
+                    raise PurgeHold(f'descendant_purge_row_missing:{desc_id}')
+                raise PurgeHold(f'room_unreadable:purge:{desc_id}')
+            dprow = dp_ans['data']
+            dstate = dprow['state']
+            if dstate == 'deleting':
+                raise PurgeHold(f'descendant_deleting:{desc_id}')
+            if automatic:
+                if dstate != 'planned':
+                    raise PurgeHold(f'descendant_state:{desc_id}:{dstate}')
+                dpkey = dprow.get('plan_notice_key')
+                if not dpkey:
+                    raise PurgeHold(f'descendant_plan_notice_key_missing:{desc_id}')
+                dmsg_ans = room.message_by_key(dpkey, tx=tx)
+                if not isinstance(dmsg_ans, dict) or dmsg_ans.get('ok') is not True:
+                    raise PurgeHold(f'descendant_plan_notice_not_yet_delivered:{desc_id}')
+                dmstate = dmsg_ans['data']['state']
+                if dmstate != 'passed':
+                    raise PurgeHold(f'descendant_plan_notice_state:{desc_id}:{dmstate}')
+            else:
+                if dstate == 'purged':
+                    raise PurgeHold(f'descendant_already_purged:{desc_id}')
+                if dstate not in ('pending', 'planned', 'withdrawn', 'plan_returned', 'restored'):
+                    raise PurgeHold(f'descendant_state:{desc_id}:{dstate}')
+            if verified_descendants is not None:
+                verified_descendants[desc_id] = dstate
         elif _room_error_code(desc_sess) != 'not_found':
             raise PurgeHold(f'room_unreadable:session:{desc_id}')
 
@@ -2510,14 +2545,15 @@ def _execute_rowed_purge(
 
         root_apath, root_asha = archives[target]
         root_bindings = _opencode_member_bindings(leaves_first, archives)
-        won_cas = False
         descendant_purges = []
+        descendant_states = {}
         try:
             with store.write('purge') as tx:
                 prow, _ = _verify_all_9_facts_in_tx(
                     room, target, tx=tx, automatic=automatic, expected_states=expected_states,
                     current_boot_id=current_boot, boot_id_path=boot_id_path, cgroup_root=cgroup_root,
                     opencode_descendants=parent_first,
+                    verified_descendants=descendant_states,
                 )
                 cur = tx.execute(
                     "UPDATE purges SET state='deleting', archive_path=?, archive_sha256=?, "
@@ -2526,31 +2562,25 @@ def _execute_rowed_purge(
                     (str(root_apath), root_asha, _canonical_json(root_bindings),
                      now_iso, caller, target, prow['state']),
                 )
-                won_cas = cur.rowcount == 1
-                if won_cas:
-                    for desc_id in parent_first:
-                        if desc_id == target:
-                            continue
-                        dp_ans = room.purge(desc_id, tx=tx)
-                        if isinstance(dp_ans, dict) and dp_ans.get('ok') is True:
-                            d_apath, d_asha = archives[desc_id]
-                            d_bindings = _opencode_member_bindings([desc_id], archives)
-                            dcur = tx.execute(
-                                "UPDATE purges SET state='deleting', archive_path=?, archive_sha256=?, "
-                                "members_json=?, started_at=?, started_by=?, ended_at=NULL, why=NULL "
-                                "WHERE target=? AND state IN ('pending','planned','withdrawn','plan_returned','restored')",
-                                (str(d_apath), d_asha, _canonical_json(d_bindings), now_iso, caller, desc_id),
-                            )
-                            if dcur.rowcount == 1:
-                                descendant_purges.append(desc_id)
+                if cur.rowcount != 1:
+                    raise PurgeHold('cas_lost')
+                for desc_id, desc_expected_state in descendant_states.items():
+                    d_apath, d_asha = archives[desc_id]
+                    d_bindings = _opencode_member_bindings([desc_id], archives)
+                    dcur = tx.execute(
+                        "UPDATE purges SET state='deleting', archive_path=?, archive_sha256=?, "
+                        "members_json=?, started_at=?, started_by=?, ended_at=NULL, why=NULL "
+                        "WHERE target=? AND state=?",
+                        (str(d_apath), d_asha, _canonical_json(d_bindings),
+                         now_iso, caller, desc_id, desc_expected_state),
+                    )
+                    if dcur.rowcount != 1:
+                        raise PurgeHold('cas_lost')
+                    descendant_purges.append(desc_id)
         except BaseException:
             for apath, _ in archives.values():
                 _remove_unreferenced_archive(apath)
             raise
-        if not won_cas:
-            for apath, _ in archives.values():
-                _remove_unreferenced_archive(apath)
-            raise PurgeHold('cas_lost')
 
         # Last read before first OpenCode DELETE (§3.9.3:13)
         changed_reason = _opencode_recheck_before_delete(parent_first, updated_by_id, client=client)
