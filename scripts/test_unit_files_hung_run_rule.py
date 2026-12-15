@@ -19,6 +19,7 @@ WATCHED_ONESHOT_SERVICES = {
     "oc-vitals.service": 3600,
     "oc-mem-ingest.service": 3600,
     "oc-mem-claims.service": 3600,
+    "oc-optimizer.service": 3600,
 }
 
 USAGE_DB_TIMERS = {
@@ -101,6 +102,15 @@ def test_each_watched_unit_has_literal_basis_and_stop_report():
     assert "OnCalendar=*-*-* *:30:00 UTC" in claims_timer
     assert "Persistent=true" in claims_timer
 
+    # Verify oc-optimizer.service ExecStart and oc-optimizer.timer 6-hourly cadence + Tolerated line (CQ-4).
+    opt_svc = (SYSTEMD_DIR / "oc-optimizer.service").read_text(encoding="utf-8")
+    assert 'ExecStart=/bin/bash "@OC_SH@" optimizer once-over' in opt_svc
+    assert "optimizer sweep" not in opt_svc
+    opt_timer = (SYSTEMD_DIR / "oc-optimizer.timer").read_text(encoding="utf-8")
+    assert "OnCalendar=00/6:07:00" in opt_timer
+    assert "Persistent=false" in opt_timer
+    assert "Tolerated:" in opt_timer and "[ap:HAOAN5]" in opt_timer
+
 
 def test_every_stop_reporter_is_a_listed_system_unit(tmp_path):
     import oc_usage_db
@@ -137,3 +147,26 @@ def test_every_stop_reporter_is_a_listed_system_unit(tmp_path):
     for unit in USAGE_DB_TIMERS:
         assert not (tmp_path / f"{unit}.service").exists()
         assert not (tmp_path / f"{unit}.timer").exists()
+
+
+def test_oc_optimizer_service_and_timer_hung_run_rule():
+    """Unit 9 9a-2: oc-optimizer.service hung-run rule + oc-optimizer.timer 6-hourly cadence (CQ-4)."""
+    svc = (SYSTEMD_DIR / "oc-optimizer.service").read_text(encoding="utf-8")
+    for token in ("/usr/bin/timeout", "ExecStart=-", "|| true", "RuntimeMaxSec=", "WatchdogSec=", "optimizer sweep"):
+        assert token not in svc, f"oc-optimizer.service must not contain {token!r}"
+    assert "Type=oneshot" in svc
+    assert "User=@USER@" in svc and "Group=@USER@" in svc and "Environment=HOME=@HOME@" in svc
+    assert 'ExecStart=/bin/bash "@OC_SH@" optimizer once-over' in svc
+    assert 'ExecStopPost=/bin/bash "@OC_SH@" engine stopped' in svc
+    assert re.search(r"^TimeoutStartSec=3600$", svc, re.M)
+    assert re.search(r"^TimeoutStopSec=3600$", svc, re.M)
+    assert "2026-12-15" in svc
+    assert "[ap:ERSQ0A]" in svc
+    assert "M-6065" in svc and "M-6069" in svc
+    assert "D-460" in svc and "D-481" in svc and "D-504" in svc
+
+    tmr = (SYSTEMD_DIR / "oc-optimizer.timer").read_text(encoding="utf-8")
+    assert "OnCalendar=00/6:07:00" in tmr
+    assert "Persistent=false" in tmr
+    assert "Tolerated:" in tmr and "[ap:HAOAN5]" in tmr
+    assert "every 30 minutes" not in tmr and "optimizer sweep" not in tmr

@@ -1,10 +1,10 @@
 [Unit]
-Description=The wall-clock optimizer's doorbell every 30 minutes (opencode-companion oc.sh optimizer sweep)
+Description=The wall-clock once-over every six hours (opencode-companion oc.sh optimizer once-over)
 
 [Timer]
-# Installed and started by `oc.sh optimizer install`, a new standing job: only on the Manager's or the Desk's word.
-# Every 30 minutes; not persistent (a sweep missed while the machine was off is simply the next one).
-OnCalendar=*:07/30
+# Installed and started by `oc.sh optimizer install`; fires every six hours, not persistent.
+# Tolerated: a once-over still running after an hour is closed at the next six-hourly tick, not at the minute · accepted under Dan 12-15 ~03:50 EST [ap:HAOAN5] (CQ-4 [ap:VT71R3]).
+OnCalendar=00/6:07:00
 Persistent=false
 AccuracySec=1min
 

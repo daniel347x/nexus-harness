@@ -2,17 +2,22 @@
 from __future__ import annotations
 
 import json
+import os
+import shutil
 from pathlib import Path
 from typing import Any
 
 import pytest
 
 import oc_optimizer as O
+from engine import identity
 from engine.alloc.schema import ensure as ensure_alloc
 from engine.optimizer.schema import ensure as ensure_optimizer
 from engine.room import Room
 from engine.state.schema import ensure as ensure_state
 from engine.store import Store
+
+ROOT = Path(__file__).resolve().parent.parent
 
 P = "[ap:OPT001]"
 OTHER = "[ap:OPT002]"
@@ -317,3 +322,243 @@ def test_done_refusal_prints_code_and_exits_nonzero(store: Store, capsys):
         assert rc != 0
         assert "no_authority" in capsys.readouterr().out
     assert Room.over(store).optimizer_passes(P)["items"] == []
+
+
+# ------------------------------------------------------------------------------ C2: once-over (job:oc-optimizer)
+
+
+def _attest_unit(tmp_path: Path, monkeypatch, *, unit: str) -> None:
+    """Point engine.identity at a tmp_path copy of config/field_ownership.toml and a synthetic systemd cgroup."""
+    cfg = tmp_path / "field_ownership.toml"
+    shutil.copyfile(ROOT / "config/field_ownership.toml", cfg)
+    cg = tmp_path / "cgroup"
+    cg.write_text(f"0::/system.slice/{unit}\n", encoding="utf-8")
+    ns = tmp_path / "ns_cgroup"
+    if not ns.exists():
+        os.symlink(identity.INIT_CGROUP_NS, ns)
+    monkeypatch.setattr(identity, "DEFAULT_OWNERSHIP_CONFIG", cfg)
+    monkeypatch.setattr(identity, "DEFAULT_CGROUP_FILE", cg)
+    monkeypatch.setattr(identity, "DEFAULT_NS_LINK", ns)
+    for var in identity.SESSION_ENV_VARS:
+        monkeypatch.delenv(var, raising=False)
+
+
+def test_once_over_under_one_hour_exits_zero(store: Store, agents_dir: Path, capsys):
+    """Branch 1: an open once-over session under 1 hour exits 0 without closing or starting another."""
+    with store.write("state") as tx:
+        _seed_session(
+            tx,
+            "ses_onceover111111",
+            program=None,
+            row=O.ROW,
+            started_by_job=O.ONCE_OVER_JOB,
+            close_on_done=1,
+            started_at=NOW - 1800.0,
+        )
+    called: list[str] = []
+    rc = O.cmd_once_over(
+        store=store,
+        now=NOW,
+        ladders=LADDERS,
+        bands={"chatgpt": "cold", "claude": "cold", "neon": "cold"},
+        families=FAMILIES,
+        agents=agents_dir,
+        write=lambda *a: called.append("write") or SOCK_AP,
+        quick_start=lambda *a, **kw: called.append("start") or 0,
+        close_engine=lambda *a: called.append("close"),
+    )
+    assert rc == 0
+    assert called == []
+    assert "already running: ses_onceover111111" in capsys.readouterr().out
+    assert Room.over(store).session("ses_onceover111111", live=False)["data"]["close_requested_at"] is None
+
+
+def test_once_over_past_one_hour_closes_and_sends_act2_notice(
+    store: Store, tmp_path: Path, monkeypatch, capsys
+):
+    """Branch 2: an open once-over >= 1 hour closes via listed-job close + sends one act-2 notice to role:primary."""
+    _attest_unit(tmp_path, monkeypatch, unit="oc-optimizer.service")
+    with store.write("state") as tx:
+        _seed_session(
+            tx,
+            "ses_onceover222222",
+            program=None,
+            row=O.ROW,
+            started_by_job=O.ONCE_OVER_JOB,
+            close_on_done=1,
+            started_at=NOW - 3700.0,
+        )
+    closed: list[tuple[str, str]] = []
+    rc = O.cmd_once_over(
+        store=store,
+        now=NOW,
+        env={},
+        close_engine=lambda _st, sid, eng: closed.append((sid, eng)),
+    )
+    assert rc == 0
+    assert closed == [("ses_onceover222222", "opencode")]
+    out = capsys.readouterr().out
+    assert "optimizer-timed-out:ses_onceover222222" in out
+
+    room = Room.over(store)
+    sess = room.session("ses_onceover222222", live=False)["data"]
+    assert sess["close_requested_by"] == O.ONCE_OVER_JOB
+    assert sess["close_requested_at"] == NOW
+
+    msgs = room.messages(to="role:primary", state="waiting")["items"]
+    assert len(msgs) == 1
+    assert msgs[0]["kind"] == "notice"
+    assert msgs[0]["sender"] == O.ONCE_OVER_JOB
+    assert msgs[0]["key"] == "optimizer-timed-out:ses_onceover222222"
+
+
+def test_once_over_refused_close_exits_nonzero_without_notice(
+    store: Store, tmp_path: Path, monkeypatch, capsys
+):
+    """A refused listed-job close prints its refusal code, exits non-zero, and sends no notice."""
+    _attest_unit(tmp_path, monkeypatch, unit="oc-boom.service")  # listed actor lacking 'close' act
+    with store.write("state") as tx:
+        _seed_session(
+            tx,
+            "ses_onceover333333",
+            program=None,
+            row=O.ROW,
+            started_by_job=O.ONCE_OVER_JOB,
+            close_on_done=1,
+            started_at=NOW - 4000.0,
+        )
+    closed: list[str] = []
+    rc = O.cmd_once_over(
+        store=store,
+        now=NOW,
+        env={},
+        close_engine=lambda _st, sid, _eng: closed.append(sid),
+    )
+    assert rc != 0
+    assert "act_not_listed" in capsys.readouterr().out
+    assert closed == []
+    assert Room.over(store).messages(to="role:primary", state="waiting")["items"] == []
+
+
+def test_once_over_skips_fewer_than_two_open_programs(store: Store, agents_dir: Path, capsys):
+    """Branch 3 guard: fewer than 2 open programs in Room skips without writing or starting."""
+    with store.write("state") as tx:
+        tx.execute("UPDATE programs SET lifecycle = 'sealed' WHERE id = ?", (OTHER,))
+    called: list[str] = []
+    rc = O.cmd_once_over(
+        store=store,
+        now=NOW,
+        ladders=LADDERS,
+        bands={"chatgpt": "cold", "claude": "cold", "neon": "cold"},
+        families=FAMILIES,
+        agents=agents_dir,
+        write=lambda *a: called.append("write") or SOCK_AP,
+        quick_start=lambda *a, **kw: called.append("start") or 0,
+    )
+    assert rc == 0
+    assert called == []
+    assert "1 open program(s)" in capsys.readouterr().out
+
+
+def test_once_over_refuses_when_primary_socket_not_recorded(store: Store, agents_dir: Path, capsys):
+    """Missing role:primary holder or null recorded socket refuses primary_socket_not_recorded."""
+    with store.write("state") as tx:
+        tx.execute("UPDATE sessions SET socket = NULL WHERE id = 'ses_mgr11111111111'")
+    called: list[str] = []
+    rc = O.cmd_once_over(
+        store=store,
+        now=NOW,
+        ladders=LADDERS,
+        bands={"chatgpt": "cold", "claude": "cold", "neon": "cold"},
+        families=FAMILIES,
+        agents=agents_dir,
+        write=lambda *a: called.append("write") or SOCK_AP,
+        quick_start=lambda *a, **kw: called.append("start") or 0,
+    )
+    assert rc != 0
+    assert "primary_socket_not_recorded" in capsys.readouterr().out
+    assert called == []
+
+    # Also refuses when role:primary has no holder at all.
+    with store.write("state") as tx:
+        tx.execute("UPDATE sessions SET holds_seat = 0 WHERE id = 'ses_mgr11111111111'")
+    rc2 = O.cmd_once_over(
+        store=store,
+        now=NOW,
+        ladders=LADDERS,
+        bands={"chatgpt": "cold", "claude": "cold", "neon": "cold"},
+        families=FAMILIES,
+        agents=agents_dir,
+        write=lambda *a: called.append("write") or SOCK_AP,
+        quick_start=lambda *a, **kw: called.append("start") or 0,
+    )
+    assert rc2 != 0
+    assert "primary_socket_not_recorded" in capsys.readouterr().out
+    assert called == []
+
+
+def test_once_over_starts_in_process_via_attested_cmd_quick(
+    store: Store, agents_dir: Path, tmp_path: Path, monkeypatch, capsys
+):
+    """Branch 3 start: captures socket beneath role:primary's socket and launches in-process via attested cmd_quick."""
+    import oc_client
+    import oc_seat
+    import oc_seat_posture as posture
+
+    _attest_unit(tmp_path, monkeypatch, unit="oc-optimizer.service")
+    monkeypatch.setattr(posture, "neon_gate_closed", lambda: None)
+
+    captured: dict[str, Any] = {}
+
+    def fake_write(parent, title, content, tags=()):
+        captured.update(parent=parent, title=title, content=content, tags=tags)
+        return SOCK_AP
+
+    # Exercise the real in-process oc_seat.cmd_quick(..., attested_job_start=True) path.
+    monkeypatch.setattr(
+        oc_seat,
+        "choose_seat",
+        lambda **kw: {
+            "agent": kw["agent"],
+            "model": "openai/gpt-6.1",
+            "requested_model": "openai/gpt-6.1",
+            "requested_ladder": None,
+            "requested_rung": None,
+            "variant": "xhigh",
+        },
+    )
+    monkeypatch.setattr(oc_client, "oc_create_session", lambda **kw: {"id": "ses_newonceover111"})
+    catalog = {
+        "models": {"openai/gpt-6.1": {"family": "chatgpt"}},
+        "ladders": {},
+        "rules": {},
+    }
+
+    rc = O.cmd_once_over(
+        store=store,
+        now=NOW,
+        env={},
+        ladders=LADDERS,
+        bands={"chatgpt": "cold", "claude": "hot", "neon": "hot"},
+        families=FAMILIES,
+        agents=agents_dir,
+        write=fake_write,
+        catalog=catalog,
+    )
+    assert rc == 0
+    assert captured["parent"] == "[ap:MGRDK1]"
+    assert "The wall-clock once-over across programs" in captured["content"]
+    assert P in captured["content"] and OTHER in captured["content"] and SEALED not in captured["content"]
+    assert "oc.sh card --done --covers M-‹n› --close" in captured["content"]
+    assert "once-over started" in capsys.readouterr().out
+
+    room = Room.over(store)
+    created = room.session("ses_newonceover111", live=False)["data"]
+    assert created["started_by_job"] == O.ONCE_OVER_JOB
+    assert created["parent"] is None
+    assert created["close_on_done"] == 1
+    assert created["socket"] == SOCK_AP
+    m1s = room.messages(to="ses_newonceover111", state="waiting")["items"]
+    assert len(m1s) == 1
+    assert m1s[0]["sender"] == O.ONCE_OVER_JOB
+    assert m1s[0]["record"] == SOCK_AP

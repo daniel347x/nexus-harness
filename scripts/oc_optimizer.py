@@ -7,6 +7,7 @@
     bash …/oc.sh optimizer skip "[ap:ROOT]" --until 2026-12-05T03:00Z|4h|done --why-file F   ·   --clear
     bash …/oc.sh optimizer release "[ap:ROOT]" --session ID --why-file F
     bash …/oc.sh optimizer status ["[ap:ROOT]"] [--all] [--json]
+    bash …/oc.sh optimizer once-over [--dry-run]
     bash …/oc.sh optimizer digest "[ap:ROOT]" [--since 2026-12-03T16:45Z] [--until 2026-12-04T13:40Z] [--json] [--out DIR]
     bash …/oc.sh optimizer install [--dry-run]
 
@@ -39,7 +40,7 @@ HERE = Path(__file__).resolve().parent
 if str(HERE) not in sys.path:
     sys.path.insert(0, str(HERE))
 
-from published_source import stable_entry  # noqa: E402 — after the path line above
+from published_source import latest_published_root, stable_entry  # noqa: E402 — after the path line above
 
 DIGEST_DIR = Path.home() / ".local/state/opencode-companion/optimizer"
 LAUNCHER = f"bash {stable_entry('scripts/oc.sh', origin=__file__)}"
@@ -88,6 +89,12 @@ DEFAULT_VETO_LADDER = {
 }
 VETO_PAGE = "[ap:QBVKQP]"
 NEXT_RANGE_S = (3600, 12 * 3600)      # `done --next` accepts 1h-12h, or none
+ONCE_OVER_JOB = "job:oc-optimizer"    # listed timer-job actor in config/field_ownership.toml
+ONCE_OVER_CUTOFF_S = 3600             # Dan [ap:MGS0KW]: once-over session 1-hour wall-clock cutoff
+ONCE_OVER_MIN_PROGRAMS = 2            # once-over runs only when at least two programs are open
+FLEET_KIND = "fleet-optimizer"
+FLEET_DOCTRINE = HERE.parent / "agents" / "memory" / f"{FLEET_KIND}.md"
+_DEFAULT_FLEET_DOCTRINE = FLEET_DOCTRINE
 BAND_RANK = {"cold": 0, "on line": 1, "unknown": 2, "hot": 3}
 SEAT_SCRIPT = stable_entry("scripts/oc_seat.sh", origin=__file__)
 AP_IN = re.compile(r"\[ap:([A-Z0-9]{6})\]")
@@ -1891,6 +1898,339 @@ def cmd_status(
         _close_if_owned(active_store, owned)
 
 
+# --------------------------------------------------------------------------------------------- once-over (job:oc-optimizer)
+
+
+def once_over_brief(now: float, rows: list[dict[str, Any]]) -> str:
+    """Compose the once-over brief strictly from Room open-program facts (zero FO-* folder or side state)."""
+    oc = f"bash {stable_entry('scripts/oc.sh', origin=__file__)}"
+    lines = [
+        f"Wall-clock once-over · {_iso(now)}",
+        f"Run every oc_* command as {oc} ‹name›; never python on a script.",
+        "",
+        "## Open programs (Room)",
+    ]
+    for row in rows:
+        done = row.get("last_done") if isinstance(row.get("last_done"), Mapping) else None
+        skip = row.get("last_skip") if isinstance(row.get("last_skip"), Mapping) else None
+        open_clock = [s["id"] for s in row.get("open_clock_passes") or ()]
+        done_desc = (
+            f"last done {done.get('session') or done.get('by')} at {_iso(done.get('at'))}"
+            + (f" · hot list {done['hot_list']}" if done.get("hot_list") else "")
+            + (
+                f" · next_at {_iso(done.get('next_at'))}"
+                if done.get("next_at") is not None
+                else " · next none"
+            )
+            if done
+            else "last done none"
+        )
+        skip_desc = ""
+        if skip and skip.get("kind") == "skip":
+            until = "done" if skip.get("skip_until") is None else str(_iso(skip.get("skip_until")))
+            skip_desc = f" · skip until {until}"
+        open_desc = f" · open clock pass: {', '.join(open_clock)}" if open_clock else ""
+        lines.append(
+            f"- {row['program']} · {(_title(str(row.get('title') or '')) or '—')[:100]} · "
+            f"{row.get('kind') or 'not recorded'} · {done_desc}{skip_desc}{open_desc}"
+        )
+    lines += [
+        "",
+        "## Where to look",
+        f"1. Per-program declarations and open passes: `{oc} optimizer status`.",
+        "2. Each program's `🏎️ Wall-clock hot list` (named beside `last done` above when recorded) and its git worktrees.",
+        f"3. Cross-program traffic and overlaps: `{oc} view --running`, `{oc} search`, `{oc} peek`.",
+        "",
+        "## How to finish",
+        "Write your findings and any rulings sent in `## Result` of this socket, then close yourself with Core's stop verb:",
+        f"   {oc} card --done --covers M-‹n› --close (where M-‹n› is the newest input you handled)",
+    ]
+    return "\n".join(lines)
+
+
+def once_over_prompt(brief: str) -> str:
+    """The once-over socket prompt: agents/memory/fleet-optimizer.md doctrine, then the Room-built brief."""
+    doctrine_path = (
+        FLEET_DOCTRINE
+        if FLEET_DOCTRINE != _DEFAULT_FLEET_DOCTRINE
+        else latest_published_root(__file__) / "agents" / "memory" / f"{FLEET_KIND}.md"
+    )
+    return (
+        "session_role: WALLCLOCK_OPTIMIZER\n\n"
+        + doctrine_path.read_text(encoding="utf-8").rstrip()
+        + "\n\n---\n\n"
+        + brief.rstrip()
+        + "\n"
+    )
+
+
+def _once_over_seat(
+    ladders: dict[str, Any] | None = None,
+    bands: dict[str, str | None] | None = None,
+    families: dict[str, str] | None = None,
+    agents: Path | None = None,
+) -> tuple[dict[str, Any] | None, list[str], str]:
+    from oc_seat_posture import call_families, read_bands, read_ladders
+
+    eff_ladders = read_ladders()[0] if ladders is None else ladders
+    at = None
+    if bands is None:
+        eff_bands, at, _error = read_bands()
+    else:
+        eff_bands = bands
+    eff_families = call_families() if families is None else families
+    seat, passed = choose_seat(eff_ladders, eff_bands, set(), eff_families, agents=agents)
+    return seat, passed, at or "now"
+
+
+def _resolve_manager_dock(room: Any) -> tuple[str | None, str | None]:
+    """Socket parent for the once-over strictly from Room.seat('role:primary') -> holder's recorded `socket`."""
+    seat_ans = room.seat("role:primary")
+    if not isinstance(seat_ans, Mapping) or seat_ans.get("ok") is not True:
+        return None, _room_error(seat_ans if isinstance(seat_ans, Mapping) else {}, "role:primary unreadable")
+    seat_data = seat_ans.get("data") if isinstance(seat_ans.get("data"), Mapping) else {}
+    holder = seat_data.get("holder") if seat_data.get("status") == "held" else None
+    if not isinstance(holder, str) or not holder.strip():
+        return None, "role:primary has no current holder"
+    holder_ans = room.session(holder, live=False)
+    if not isinstance(holder_ans, Mapping) or holder_ans.get("ok") is not True or not isinstance(holder_ans.get("data"), dict):
+        return None, f"role:primary holder {holder} has no readable session row"
+    dock = holder_ans["data"].get("socket")
+    if not isinstance(dock, str) or not dock.strip():
+        return None, f"role:primary holder {holder} has no recorded socket"
+    return _handle(dock), None
+
+
+def _stop_closed_session(store: Any, session_id: str, engine: str, *, host: Any = None) -> None:
+    """Core I-8 close engine step after sessions.request_close (matching oc_seat.cmd_close)."""
+    from engine.state import sessions as state_sessions
+
+    state_sessions.wait_for_no_passing(store, session=session_id)
+    if engine == "opencode":
+        import oc_client
+
+        oc_client.oc_interrupt(session_id)
+    else:
+        import oc_backend
+
+        conn = host if host is not None else oc_backend.connect(require_seats=False, wait=True)
+        conn.call("stop_session", session=session_id, engine=engine)
+
+
+def _default_send_notice(
+    store: Any,
+    *,
+    key: str,
+    body: str,
+    env: Mapping[str, str] | None = None,
+) -> dict[str, Any]:
+    from engine.msg.store import Mail
+
+    row, _created = Mail(store).send(
+        kind="notice",
+        to="role:primary",
+        key=key,
+        body=body,
+        attested_actor=True,
+        act="notice",
+        env=env,
+    )
+    return row
+
+
+# @beacon[
+#   id=oc-optimizer@cmd_once_over,
+#   slice_labels=opc-optimizer-clock,opc-basic,
+#   kind=ast,
+#   comment=oc.sh optimizer once-over [--dry-run] (ExecStart of oc-optimizer.service, attested job:oc-optimizer): reads Room.open_sessions() for started_by_job=='job:oc-optimizer' — exits 0 if open < 1h; if >= 1h (Dan [ap:MGS0KW]), executes listed-job sessions.request_close(..., attested_actor=True) + close engine step + one act-2 Mail.send notice keyed optimizer-timed-out:<sid> to role:primary (exiting non-zero on refusal); else requires >= 2 open Room.programs(), resolves socket parent from Room.seat('role:primary') holder's recorded socket (refusing primary_socket_not_recorded), and launches in-process via oc_seat.cmd_quick(..., attested_job_start=True) with parent=None, close_on_done=1, row=ANALYST.wallclock.,
+# ]
+def cmd_once_over(
+    *,
+    dry_run: bool = False,
+    store: Any = None,
+    room: Any = None,
+    env: Mapping[str, str] | None = None,
+    now: float | None = None,
+    ladders: dict[str, Any] | None = None,
+    bands: dict[str, str | None] | None = None,
+    families: dict[str, str] | None = None,
+    agents: Path | None = None,
+    write: Any = None,
+    quick_start: Any = None,
+    close_engine: Any = None,
+    send_notice: Any = None,
+    host: Any = None,
+    catalog: Mapping[str, Any] | None = None,
+) -> int:
+    from engine.msg.vocab import MailError
+    from engine.state import StateRefused, sessions as state_sessions
+
+    ts = _now() if now is None else float(now)
+    active_store, active_room, owned = _open_store_and_room(store=store, room=room)
+    try:
+        open_ans = active_room.open_sessions(live=False)
+        if not isinstance(open_ans, Mapping) or open_ans.get("ok") is not True:
+            print(f"❌ open_sessions unreadable: {_room_error(open_ans if isinstance(open_ans, Mapping) else {}, 'open_sessions failed')}")
+            return 1
+        once_overs = [s for s in open_ans.get("items") or () if s.get("started_by_job") == ONCE_OVER_JOB]
+        if once_overs:
+            missing = [s for s in once_overs if _number(s.get("started_at")) is None]
+            if missing:
+                print(f"❌ started_at_not_recorded: open once-over session {missing[0]['id']} has no started_at")
+                return 1
+            overdue = [s for s in once_overs if (ts - float(s["started_at"])) >= ONCE_OVER_CUTOFF_S]
+            if overdue:
+                if dry_run:
+                    for s in overdue:
+                        age = ts - float(s["started_at"])
+                        print(
+                            f"🧪 dry run: would close overdue once-over {s['id']} (age {_span(age)} >= 1h) and "
+                            f"send notice optimizer-timed-out:{s['id']} to role:primary"
+                        )
+                    return 0
+                for s in overdue:
+                    sid = s["id"]
+                    engine = str(s.get("engine") or "")
+                    age = ts - float(s["started_at"])
+                    try:
+                        with active_store.write("state") as tx:
+                            state_sessions.request_close(tx, session=sid, attested_actor=True, env=env, now=ts)
+                    except StateRefused as exc:
+                        print(f"❌ {exc.code}: {exc.message}")
+                        return 2
+                    try:
+                        if close_engine is not None:
+                            close_engine(active_store, sid, engine)
+                        else:
+                            _stop_closed_session(active_store, sid, engine, host=host)
+                    except Exception as exc:  # noqa: BLE001 — close_requested_at is durable; surface stop error loudly
+                        print(f"❌ close engine step failed for {sid} ({type(exc).__name__}: {exc})")
+                        return 1
+                    notice_key = f"optimizer-timed-out:{sid}"
+                    notice_body = (
+                        f"Wall-clock once-over session {sid} ({engine}) ran past Dan's 1-hour cutoff ([ap:MGS0KW]; "
+                        f"started {_iso(float(s['started_at']))}, age {_span(age)}) and was closed by {ONCE_OVER_JOB}."
+                    )
+                    try:
+                        (send_notice or _default_send_notice)(
+                            active_store,
+                            key=notice_key,
+                            body=notice_body,
+                            env=env,
+                        )
+                    except (StateRefused, MailError) as exc:
+                        code = getattr(exc, "code", type(exc).__name__)
+                        msg = getattr(exc, "message", str(exc))
+                        print(f"❌ {code}: {msg}")
+                        return 2
+                    print(f"🛑 once-over timed out and closed: {sid} (age {_span(age)}) · notice {notice_key} sent to role:primary")
+                return 0
+            s = once_overs[0]
+            age = ts - float(s["started_at"])
+            print(f"⏳ once-over already running: {s['id']} (started {_iso(float(s['started_at']))}, age {_span(age)} < 1h)")
+            return 0
+
+        try:
+            open_progs = open_programs(active_room, include_sealed=False)
+        except Exception as exc:  # noqa: BLE001 — loud failure
+            print(f"❌ open programs unreadable: {exc}")
+            return 1
+        if len(open_progs) < ONCE_OVER_MIN_PROGRAMS:
+            print(
+                f"⏭️ once-over skipped: {len(open_progs)} open program(s) "
+                f"(requires at least {ONCE_OVER_MIN_PROGRAMS})."
+            )
+            return 0
+
+        manager_dock, dock_err = _resolve_manager_dock(active_room)
+        if not manager_dock:
+            print(f"❌ primary_socket_not_recorded: {dock_err}; nothing started.")
+            return 1
+
+        seat, passed, posture = _once_over_seat(ladders=ladders, bands=bands, families=families, agents=agents)
+        if not seat:
+            print(
+                f"⏳ once-over waiting: no rung of {LADDER} is open "
+                f"({'; '.join(passed) or 'ladder empty'}; posture {posture}). Nothing started."
+            )
+            return 0
+
+        try:
+            rows = [program_status(p["id"], ts, room=active_room, prog_row=p) for p in open_progs]
+        except Exception as exc:  # noqa: BLE001 — loud failure
+            print(f"❌ program status unreadable for once-over: {exc}")
+            return 1
+
+        brief = once_over_brief(ts, rows)
+        prompt = once_over_prompt(brief)
+        title = f"🌐 WALL-CLOCK ONCE-OVER · {time.strftime('%Y-%m-%d %H:%M UTC', time.gmtime(ts))} · {seat['agent']}"
+        if dry_run:
+            print(
+                f"🧪 dry run: would start once-over {seat['agent']} ({seat['tier']}, {seat['family']} {seat['band']}; "
+                f"posture {posture}) beneath {manager_dock} · {len(open_progs)} open programs"
+            )
+            print(f"   socket (not written): {title}")
+            print("   brief:\n" + "\n".join("     │ " + line for line in brief.splitlines()))
+            return 0
+
+        try:
+            socket_ap = (write or write_socket)(manager_dock, title, prompt, ())
+        except Exception as exc:  # noqa: BLE001 — loud failure
+            print(f"❌ once-over socket capture failed beneath {manager_dock} ({' '.join(str(exc).split())[:200]}); nothing started")
+            return 1
+
+        ns = argparse.Namespace(
+            agent=seat["agent"],
+            socket=socket_ap,
+            program=None,
+            parent_seat=None,
+            helper=False,
+            standing_role=None,
+            model=None,
+            variant=None,
+            ladder=None,
+            title=title,
+            row=ROW,
+            target=None,
+            map=None,
+            no_map=True,
+            key=f"once-over:{socket_ap}",
+            queue=False,
+            no_wait=True,
+            no_auto_resume=False,
+            no_chinese=False,
+            allow_gpt62=False,
+            fork_self=False,
+            fork_from=None,
+            before=None,
+        )
+        if quick_start is not None:
+            rc = quick_start(ns, store=active_store, room=active_room, env=env, attested_job_start=True)
+        else:
+            import oc_seat
+
+            try:
+                rc = oc_seat.cmd_quick(
+                    ns,
+                    store=active_store,
+                    room=active_room,
+                    host=host,
+                    catalog=catalog,
+                    env=env,
+                    attested_job_start=True,
+                )
+            except Exception as exc:  # noqa: BLE001 — SeatError or host failure surfaced loudly
+                print(f"❌ once-over launch failed ({exc}); socket {socket_ap} is written")
+                return int(getattr(exc, "exit_code", 1) or 1)
+        if rc != 0:
+            print(f"❌ once-over launch exited {rc}; socket {socket_ap} is written")
+            return int(rc)
+        print(f"🚀 once-over started: {seat['agent']} · socket {socket_ap} beneath {manager_dock} · {len(open_progs)} open programs")
+        return 0
+    finally:
+        _close_if_owned(active_store, owned)
+
+
 # --------------------------------------------------------------------------------------------- install
 
 
@@ -2000,6 +2340,9 @@ def main(argv: list[str] | None = None) -> int:
     st.add_argument("--all", action="store_true", help="include sealed programs")
     st.add_argument("--json", action="store_true")
 
+    oo = sub.add_parser("once-over", help="scheduled once-over tick (job:oc-optimizer): cutoff close or start")
+    oo.add_argument("--dry-run", action="store_true", help="inspect and report only; close, write, and start nothing")
+
     ins = sub.add_parser("install", help="write and enable oc-optimizer.service and .timer (sudo -n)")
     ins.add_argument("--dry-run", action="store_true", help="print the units and the commands; run nothing")
 
@@ -2042,6 +2385,8 @@ def main(argv: list[str] | None = None) -> int:
         return cmd_release(_handle(args.program), args.session, _read_text(args.why_file))
     if args.verb == "status":
         return cmd_status(_handle(args.program) if args.program else None, args.json, show_all=args.all)
+    if args.verb == "once-over":
+        return cmd_once_over(dry_run=args.dry_run)
     if args.verb == "install":
         return install(dry_run=args.dry_run)
 
