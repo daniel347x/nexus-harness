@@ -246,3 +246,546 @@ console.log("companion-schema-and-c1-plugins-ok")
     )
     assert proc.returncode == 0, f"stdout={proc.stdout}\nstderr={proc.stderr}"
     assert "companion-schema-and-c1-plugins-ok" in proc.stdout
+
+
+# ----------------------------------------------------------------------------
+# C2: plugins/relay-leg-guard.ts + plugins/companion-schema.ts (Desk D-642 (2) I-15 + U3H-T1)
+# ----------------------------------------------------------------------------
+
+_EFFECT_NODE_PRELUDE = """
+import assert from "node:assert/strict"
+import { registerHooks } from "node:module"
+
+const effectSource = `
+class FiberInterrupted extends Error { constructor() { super("interrupted"); this.name = "FiberInterrupted" } }
+function make(run) {
+  return {
+    _eff: true,
+    run,
+    pipe(...fns) { return fns.reduce((acc, fn) => fn(acc), this) },
+    *[Symbol.iterator]() { return yield this },
+  }
+}
+export const Effect = {
+  void: make(() => Promise.resolve(undefined)),
+  sync: (fn) => make(() => Promise.resolve().then(fn)),
+  succeed: (v) => make(() => Promise.resolve(v)),
+  fail: (e) => make(() => Promise.reject(e)),
+  promise: (fn) => make(() => Promise.resolve().then(fn)),
+  tryPromise: ({ try: fn, catch: onErr }) => make((rt) =>
+    Promise.resolve().then(() => fn(rt.signal)).catch((e) => Promise.reject(onErr ? onErr(e) : e)),
+  ),
+  map: (fn) => (eff) => make(async (rt) => fn(await eff.run(rt))),
+  flatMap: (fn) => (eff) => make(async (rt) => (await fn(await eff.run(rt))).run(rt)),
+  catch: (fn) => (eff) => make(async (rt) => {
+    try { return await eff.run(rt) } catch (err) {
+      if (err instanceof FiberInterrupted) throw err
+      return await fn(err).run(rt)
+    }
+  }),
+  uninterruptible: (eff) => make((rt) => eff.run({ ...rt, signal: new AbortController().signal, uninterruptible: true })),
+  callback: (register) => make((rt) => new Promise((resolve, reject) => {
+    let done = false
+    const finish = (eff) => {
+      if (done) return
+      done = true
+      rt.signal?.removeEventListener("abort", onAbort)
+      eff.run(rt).then(resolve, reject)
+    }
+    const onAbort = () => {
+      if (done) return
+      done = true
+      reject(new FiberInterrupted())
+    }
+    if (rt.signal?.aborted) { onAbort(); return }
+    rt.signal?.addEventListener("abort", onAbort, { once: true })
+    register(finish)
+  })),
+  acquireRelease: (acquire, release) => make(async (rt) => {
+    const resource = await acquire.run({ ...rt, signal: new AbortController().signal })
+    rt.finalizers.push(() => release(resource).run({ ...rt, signal: new AbortController().signal, finalizers: [] }))
+    return resource
+  }),
+  scoped: (eff) => make(async (rt) => {
+    const finalizers = []
+    try { return await eff.run({ ...rt, finalizers }) } finally {
+      for (let i = finalizers.length - 1; i >= 0; i--) await finalizers[i]()
+    }
+  }),
+  gen: (fn) => make(async (rt) => {
+    const gen = fn()
+    let step = gen.next()
+    while (!step.done) {
+      if (rt.signal?.aborted && !rt.uninterruptible) throw new FiberInterrupted()
+      const yielded = step.value
+      const val = yielded && yielded._eff ? await yielded.run(rt) : await yielded
+      if (rt.signal?.aborted && !rt.uninterruptible) throw new FiberInterrupted()
+      step = gen.next(val)
+    }
+    return step.value
+  }),
+  runPromise: (eff, opts = {}) => eff.run({ signal: opts.signal ?? new AbortController().signal, finalizers: [] }),
+}
+`
+const pluginEffectSource = `
+export const Tool = {
+  Error: class ToolError extends Error {
+    constructor({ message, error } = {}) {
+      super(message)
+      this._tag = "Tool.Error"
+      this.name = "Tool.Error"
+      this.error = error
+    }
+  },
+}
+`
+const adapterSource = `
+import { Effect } from "effect"
+export function fromPromise(plugin) {
+  return {
+    id: plugin.id,
+    effect: (ctx) => Effect.acquireRelease(
+      Effect.promise(() => Promise.resolve(plugin.setup(ctx))),
+      (cleanup) => typeof cleanup === "function" ? Effect.promise(() => Promise.resolve(cleanup())) : Effect.void,
+    ),
+  }
+}
+`
+registerHooks({
+  resolve(specifier, context, nextResolve) {
+    if (specifier === "effect") return { shortCircuit: true, url: "virtual:effect" }
+    if (specifier === "@opencode/plugin/effect") return { shortCircuit: true, url: "virtual:plugin-effect" }
+    if (specifier === "@opencode/plugin/promise/adapter") return { shortCircuit: true, url: "virtual:plugin-adapter" }
+    return nextResolve(specifier, context)
+  },
+  load(url, context, nextLoad) {
+    if (url === "virtual:effect") return { shortCircuit: true, format: "module", source: effectSource }
+    if (url === "virtual:plugin-effect") return { shortCircuit: true, format: "module", source: pluginEffectSource }
+    if (url === "virtual:plugin-adapter") return { shortCircuit: true, format: "module", source: adapterSource }
+    return nextLoad(url, context)
+  },
+})
+const { Effect } = await import("effect")
+const { Tool } = await import("@opencode/plugin/effect")
+"""
+
+
+def _build_temp_room_db(
+    tmp_path: Path,
+    *,
+    sessions: list[tuple[str, str, str | None]],
+    relay_series: list[tuple[str, str, str | None]] = (),
+    relay_legs: list[tuple[str, int, str, str]] = (),
+) -> tuple[Path, Path, Path]:
+    """Create a real tmp_path EngineStore with Room + relay schemas and a logging oc.sh wrapper pinned to --db."""
+    from engine.relay import schema as relay_schema
+    from engine.state import schema as state_schema
+    from engine.store import Store as EngineStore
+
+    db_path = tmp_path / "engine.sqlite3"
+    store = EngineStore.open(db_path)
+    try:
+        state_schema.ensure(store)
+        relay_schema.ensure(store)
+        with store.write("state") as tx:
+            for sid, role, socket in sessions:
+                tx.execute(
+                    "INSERT INTO sessions (id, engine, program, socket, parent, role, holds_seat, covered_seq, close_on_done) "
+                    "VALUES (?, 'opencode', '[ap:T9Z3NQ]', ?, NULL, ?, 0, 0, 0)",
+                    (sid, socket, role),
+                )
+        with store.write("relay") as tx:
+            for series_ap, worktree, scratch in relay_series:
+                tx.execute(
+                    "INSERT INTO relay_series "
+                    "(series_ap, program_ap, standing_prompt_ap, standing_prompt_sha256, worktree_path, scratch_path, state, started_at, updated_at) "
+                    "VALUES (?, '[ap:T9Z3NQ]', '[ap:P10001]', '00', ?, ?, 'running', 1.0, 1.0)",
+                    (series_ap, worktree, scratch),
+                )
+            for series_ap, leg_num, socket_ap, session_id in relay_legs:
+                tx.execute(
+                    "INSERT INTO relay_legs "
+                    "(series_ap, leg_num, phase, role, socket_ap, session_id, status, started_at) "
+                    "VALUES (?, ?, 'build', 'implementer', ?, ?, 'running', 1.0)",
+                    (series_ap, leg_num, socket_ap, session_id),
+                )
+    finally:
+        store.close()
+
+    calls_log = tmp_path / "room-calls.log"
+    oc_sh = tmp_path / "oc-wrapper.sh"
+    oc_sh.write_text(
+        "#!/usr/bin/env bash\n"
+        f'printf "%s\\n" "$*" >> {json.dumps(str(calls_log))}\n'
+        'if [ "$1" = "room" ]; then shift; fi\n'
+        f'exec {json.dumps(sys.executable)} {json.dumps(str(SCRIPTS_DIR / "oc_room.py"))} "$@" --db {json.dumps(str(db_path))}\n',
+        encoding="utf-8",
+    )
+    oc_sh.chmod(0o755)
+    return db_path, oc_sh, calls_log
+
+
+def test_parent_chain_one_call(tmp_path: Path) -> None:
+    """relay-leg-guard gathers parentID chain nearest-first and makes ONE oc.sh room relay roots --chain call via runScopedJSON."""
+    worktree = str((tmp_path / "wt").resolve())
+    scratch = str((tmp_path / "scratch").resolve())
+    (tmp_path / "wt").mkdir()
+    (tmp_path / "scratch").mkdir()
+    _db, oc_sh, calls_log = _build_temp_room_db(
+        tmp_path,
+        sessions=[("ses_leg", "relay-leg", "[ap:LEG001]")],
+        relay_series=[("[ap:SER001]", worktree, scratch)],
+        relay_legs=[("[ap:SER001]", 1, "[ap:LEG001]", "ses_leg")],
+    )
+    view = _stage_bound_view(tmp_path)
+    script = _EFFECT_NODE_PRELUDE + f"""
+const mod = await import({json.dumps(str(view / "plugins" / "relay-leg-guard.ts"))})
+const hooks = {{}}
+const sessions = {{
+  ses_leaf: {{ id: "ses_leaf", parentID: "ses_mid" }},
+  ses_mid: {{ id: "ses_mid", parentID: "ses_leg" }},
+  ses_leg: {{ id: "ses_leg" }},
+}}
+const ctx = {{
+  location: {{ directory: {json.dumps(worktree)} }},
+  session: {{ get: ({{ sessionID }}) => Effect.succeed(sessions[sessionID]) }},
+  tool: {{ hook: (name, cb) => {{ hooks[name] = cb; return Effect.succeed({{ dispose: Effect.void }}) }} }},
+}}
+await Effect.runPromise(mod.default.effect(ctx, {{ ocSh: {json.dumps(str(oc_sh))} }}))
+
+// One shell call with a root-scoped recursive rm inside worktree -> ONE Room call, allowed.
+await Effect.runPromise(hooks["execute.before"]({{
+  tool: "shell", sessionID: "ses_leaf", id: "call_1", messageID: "m1", input: {{ command: "rm -rf ./tmp-sub" }},
+}}))
+// Second shell call outside worktree -> ONE Room call, rejected directly with Tool.Error (nested call id too).
+let err
+try {{
+  await Effect.runPromise(hooks["execute.before"]({{
+    tool: "shell", sessionID: "ses_leaf", id: "call_nested_2", messageID: "m1", input: {{ command: "rm -rf /outside" }},
+  }}))
+}} catch (e) {{ err = e }}
+assert.ok(err instanceof Tool.Error)
+assert.match(err.message, /recursive rm outside the worktree and scratch roots refused/)
+console.log("parent-chain-one-call-ok")
+"""
+    proc = _run_node(script)
+    assert proc.returncode == 0, f"stdout={proc.stdout}\nstderr={proc.stderr}"
+    assert "parent-chain-one-call-ok" in proc.stdout
+    logged = calls_log.read_text(encoding="utf-8").splitlines()
+    assert logged == [
+        "room relay roots --chain ses_leaf,ses_mid,ses_leg --json",
+        "room relay roots --chain ses_leaf,ses_mid,ses_leg --json",
+    ]
+
+
+def test_no_row_is_outside_coverage(tmp_path: Path) -> None:
+    """no_row (found: false from Room) is outside coverage, never 'not ours' or refused."""
+    _db, oc_sh, _log = _build_temp_room_db(tmp_path, sessions=[])
+    view = _stage_bound_view(tmp_path)
+    script = _EFFECT_NODE_PRELUDE + f"""
+const mod = await import({json.dumps(str(view / "plugins" / "relay-leg-guard.ts"))})
+const hooks = {{}}
+const ctx = {{
+  location: {{ directory: "/work/tree" }},
+  session: {{
+    get: ({{ sessionID }}) => Effect.succeed({{
+      id: sessionID,
+      metadata: {{ launcher: "oc_relay", row: "IMPL.primary", kind: "seat" }},
+    }}),
+  }},
+  tool: {{ hook: (name, cb) => {{ hooks[name] = cb; return Effect.succeed({{ dispose: Effect.void }}) }} }},
+}}
+await Effect.runPromise(mod.default.effect(ctx, {{ ocSh: {json.dumps(str(oc_sh))} }}))
+const scope = await Effect.runPromise(mod.relayScope(ctx, "ses_unrowed", {{ ocSh: {json.dumps(str(oc_sh))} }}))
+assert.equal(scope.status, "outside")
+await Effect.runPromise(hooks["execute.before"]({{
+  tool: "shell", sessionID: "ses_unrowed", id: "call_1", messageID: "m1", input: {{ command: "opencode service restart" }},
+}}))
+console.log("no-row-outside-ok")
+"""
+    proc = _run_node(script)
+    assert proc.returncode == 0, f"stdout={proc.stdout}\nstderr={proc.stderr}"
+    assert "no-row-outside-ok" in proc.stdout
+
+
+def test_unknown_coverage_refuses(tmp_path: Path) -> None:
+    """unknown_coverage / not_known / broken Room DB / session.get failure / cycle all fail closed with Tool.Error."""
+    corrupt_db = tmp_path / "corrupt.sqlite3"
+    corrupt_db.write_bytes(b"not-a-sqlite-database")
+    oc_sh = tmp_path / "oc-corrupt.sh"
+    oc_sh.write_text(
+        "#!/usr/bin/env bash\n"
+        'if [ "$1" = "room" ]; then shift; fi\n'
+        f'exec {json.dumps(sys.executable)} {json.dumps(str(SCRIPTS_DIR / "oc_room.py"))} "$@" --db {json.dumps(str(corrupt_db))}\n',
+        encoding="utf-8",
+    )
+    oc_sh.chmod(0o755)
+    view = _stage_bound_view(tmp_path)
+    script = _EFFECT_NODE_PRELUDE + f"""
+const mod = await import({json.dumps(str(view / "plugins" / "relay-leg-guard.ts"))})
+const hooks = {{}}
+const ctx = {{
+  location: {{ directory: "/work/tree" }},
+  session: {{ get: ({{ sessionID }}) => Effect.succeed({{ id: sessionID }}) }},
+  tool: {{ hook: (name, cb) => {{ hooks[name] = cb; return Effect.succeed({{ dispose: Effect.void }}) }} }},
+}}
+// 1. Real oc_room.py against a corrupt DB exits 5 (unknown_coverage) -> Tool.Error.
+await Effect.runPromise(mod.default.effect(ctx, {{ ocSh: {json.dumps(str(oc_sh))} }}))
+let err1
+try {{
+  await Effect.runPromise(hooks["execute.before"]({{
+    tool: "shell", sessionID: "ses_1", id: "call_1", messageID: "m1", input: {{ command: "ls" }},
+  }}))
+}} catch (e) {{ err1 = e }}
+assert.ok(err1 instanceof Tool.Error)
+assert.match(err1.message, /cannot verify relay scope/)
+
+// 2. Explicit not_known answer -> Tool.Error naming not_known.
+const hooks2 = {{}}
+const ctx2 = {{
+  location: {{ directory: "/work/tree" }},
+  session: {{ get: ({{ sessionID }}) => Effect.succeed({{ id: sessionID }}) }},
+  tool: {{ hook: (name, cb) => {{ hooks2[name] = cb; return Effect.succeed({{ dispose: Effect.void }}) }} }},
+}}
+await Effect.runPromise(mod.default.effect(ctx2, {{
+  run: () => Effect.succeed({{ ok: false, code: "not_known", message: "coverage is not known" }}),
+}}))
+let err2
+try {{
+  await Effect.runPromise(hooks2["execute.before"]({{
+    tool: "shell", sessionID: "ses_1", id: "call_2", messageID: "m1", input: {{ command: "pwd" }},
+  }}))
+}} catch (e) {{ err2 = e }}
+assert.ok(err2 instanceof Tool.Error)
+assert.match(err2.message, /not_known/)
+
+// 3. Cycle in parentID -> Tool.Error naming cycle.
+const hooks3 = {{}}
+const ctx3 = {{
+  location: {{ directory: "/work/tree" }},
+  session: {{ get: ({{ sessionID }}) => Effect.succeed({{ id: sessionID, parentID: sessionID === "ses_a" ? "ses_b" : "ses_a" }}) }},
+  tool: {{ hook: (name, cb) => {{ hooks3[name] = cb; return Effect.succeed({{ dispose: Effect.void }}) }} }},
+}}
+await Effect.runPromise(mod.default.effect(ctx3, {{ run: () => Effect.succeed({{ ok: true, data: {{ found: false }} }}) }}))
+let err3
+try {{
+  await Effect.runPromise(hooks3["execute.before"]({{
+    tool: "shell", sessionID: "ses_a", id: "call_3", messageID: "m1", input: {{ command: "pwd" }},
+  }}))
+}} catch (e) {{ err3 = e }}
+assert.ok(err3 instanceof Tool.Error)
+assert.match(err3.message, /cycle/)
+console.log("unknown-coverage-refuses-ok")
+"""
+    proc = _run_node(script)
+    assert proc.returncode == 0, f"stdout={proc.stdout}\nstderr={proc.stderr}"
+    assert "unknown-coverage-refuses-ok" in proc.stdout
+
+
+def test_relay_leg_by_role_only(tmp_path: Path) -> None:
+    """Only a first rowed session with role='relay-leg' enters relay coverage; worker/conductor/auditor stay outside."""
+    worktree = str((tmp_path / "wt").resolve())
+    (tmp_path / "wt").mkdir()
+    _db, oc_sh, _log = _build_temp_room_db(
+        tmp_path,
+        sessions=[
+            ("ses_leg", "relay-leg", "[ap:LEG002]"),
+            ("ses_audit", "relay-audit", "[ap:AUD001]"),
+            ("ses_worker", "worker", "[ap:WRK001]"),
+            ("ses_cond", "conductor", "[ap:CND001]"),
+        ],
+        relay_series=[("[ap:SER002]", worktree, None)],
+        relay_legs=[("[ap:SER002]", 1, "[ap:LEG002]", "ses_leg")],
+    )
+    view = _stage_bound_view(tmp_path)
+    script = _EFFECT_NODE_PRELUDE + f"""
+const mod = await import({json.dumps(str(view / "plugins" / "relay-leg-guard.ts"))})
+const sessions = {{
+  ses_leg: {{ id: "ses_leg", parentID: "ses_cond" }},
+  ses_leg_helper: {{ id: "ses_leg_helper", parentID: "ses_leg" }},
+  ses_audit: {{ id: "ses_audit", parentID: "ses_cond", metadata: {{ launcher: "oc_relay", row: "IMPL.primary" }} }},
+  ses_worker: {{ id: "ses_worker", parentID: "ses_cond", metadata: {{ launcher: "oc_relay", row: "IMPL.primary" }} }},
+  ses_cond: {{ id: "ses_cond" }},
+  ses_worker_under_leg: {{ id: "ses_worker_under_leg", parentID: "ses_leg" }},
+}}
+const ctx = {{
+  location: {{ directory: {json.dumps(worktree)} }},
+  session: {{ get: ({{ sessionID }}) => Effect.succeed(sessions[sessionID]) }},
+}}
+for (const sid of ["ses_leg", "ses_leg_helper"]) {{
+  const s = await Effect.runPromise(mod.relayScope(ctx, sid, {{ ocSh: {json.dumps(str(oc_sh))} }}))
+  assert.equal(s.status, "inside", sid)
+  assert.equal(s.legID, "ses_leg", sid)
+}}
+for (const sid of ["ses_audit", "ses_worker", "ses_cond"]) {{
+  const s = await Effect.runPromise(mod.relayScope(ctx, sid, {{ ocSh: {json.dumps(str(oc_sh))} }}))
+  assert.equal(s.status, "outside", sid)
+}}
+console.log("relay-leg-by-role-only-ok")
+"""
+    proc = _run_node(script)
+    assert proc.returncode == 0, f"stdout={proc.stdout}\nstderr={proc.stderr}"
+    assert "relay-leg-by-role-only-ok" in proc.stdout
+
+
+def test_relay_leg_guard_kill_checks_proc_opencode_session_id_pid_and_pgid_fails_closed(tmp_path: Path) -> None:
+    """U3H-T1: live /proc/<pid> and /proc/<pgid>/stat + environ checks allow own PID/-pgid and fail closed otherwise."""
+    worktree = str((tmp_path / "wt").resolve())
+    (tmp_path / "wt").mkdir()
+    _db, oc_sh, _log = _build_temp_room_db(
+        tmp_path,
+        sessions=[
+            ("ses_own_leg", "relay-leg", "[ap:LEG010]"),
+            ("ses_other_leg", "relay-leg", "[ap:LEG020]"),
+        ],
+        relay_series=[("[ap:SER010]", worktree, None)],
+        relay_legs=[("[ap:SER010]", 1, "[ap:LEG010]", "ses_own_leg")],
+    )
+    view = _stage_bound_view(tmp_path)
+
+    # Spawn three real short-lived processes in their own process groups (start_new_session=True)
+    # so we verify REAL Linux /proc/<id>, /proc/<id>/stat, and /proc/<id>/environ reads.
+    base_env = {k: v for k, v in os.environ.items() if k != "OPENCODE_SESSION_ID"}
+    own_proc = subprocess.Popen(
+        [sys.executable, "-c", "import time; time.sleep(60)"],
+        env={**base_env, "OPENCODE_SESSION_ID": "ses_own_helper"},
+        start_new_session=True,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    other_proc = subprocess.Popen(
+        [sys.executable, "-c", "import time; time.sleep(60)"],
+        env={**base_env, "OPENCODE_SESSION_ID": "ses_other_leg"},
+        start_new_session=True,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    clean_proc = subprocess.Popen(
+        [sys.executable, "-c", "import time; time.sleep(60)"],
+        env=base_env,
+        start_new_session=True,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    try:
+        script = _EFFECT_NODE_PRELUDE + f"""
+const mod = await import({json.dumps(str(view / "plugins" / "relay-leg-guard.ts"))})
+const hooks = {{}}
+const sessions = {{
+  ses_own_leg: {{ id: "ses_own_leg" }},
+  ses_own_helper: {{ id: "ses_own_helper", parentID: "ses_own_leg" }},
+  ses_other_leg: {{ id: "ses_other_leg" }},
+}}
+const ctx = {{
+  location: {{ directory: {json.dumps(worktree)} }},
+  session: {{ get: ({{ sessionID }}) => Effect.succeed(sessions[sessionID]) }},
+  tool: {{ hook: (name, cb) => {{ hooks[name] = cb; return Effect.succeed({{ dispose: Effect.void }}) }} }},
+}}
+await Effect.runPromise(mod.default.effect(ctx, {{ ocSh: {json.dumps(str(oc_sh))} }}))
+
+const runCmd = async (cmd) => {{
+  try {{
+    await Effect.runPromise(hooks["execute.before"]({{
+      tool: "shell", sessionID: "ses_own_leg", id: "call_k", messageID: "m1", input: {{ command: cmd }},
+    }}))
+    return {{ ok: true }}
+  }} catch (err) {{
+    assert.ok(err instanceof Tool.Error, `expected Tool.Error for ${{cmd}}, got ${{err}}`)
+    return {{ ok: false, message: err.message }}
+  }}
+}}
+
+// Real Linux /proc: own helper PID and -PGID (leader pgrp === pgid) are ALLOWED.
+assert.equal((await runCmd("kill -TERM {own_proc.pid}")).ok, true)
+assert.equal((await runCmd("kill -TERM -{own_proc.pid}")).ok, true)
+assert.equal((await runCmd("kill -- -{own_proc.pid}")).ok, true)
+assert.equal((await runCmd("kill -0 {other_proc.pid}")).ok, true)
+assert.equal((await runCmd("kill -l")).ok, true)
+assert.equal((await runCmd("kill -TERM 0")).ok, true)
+
+// Real Linux /proc: broadcast -1, other relay leg PID/-PGID, and sanitized child (no OPENCODE_SESSION_ID) are REFUSED.
+for (const cmd of [
+  "kill -9 -1",
+  "kill -- -1",
+  "kill -TERM {other_proc.pid}",
+  "kill -TERM -{other_proc.pid}",
+  "kill -9 {clean_proc.pid}",
+  "kill -9 -{clean_proc.pid}",
+]) {{
+  const res = await runCmd(cmd)
+  assert.equal(res.ok, false, `expected refusal for ${{cmd}}`)
+}}
+
+// Injected proc seam: pgrp !== pgid (non-leader PGID), UID mismatch, duplicate env, ENOENT all fail closed.
+const hooks2 = {{}}
+const ctx2 = {{
+  location: {{ directory: {json.dumps(worktree)} }},
+  session: {{ get: ({{ sessionID }}) => Effect.succeed(sessions[sessionID]) }},
+  tool: {{ hook: (name, cb) => {{ hooks2[name] = cb; return Effect.succeed({{ dispose: Effect.void }}) }} }},
+}}
+await Effect.runPromise(mod.default.effect(ctx2, {{
+  ocSh: {json.dumps(str(oc_sh))},
+  proc: {{
+    getuid: () => 1000,
+    lstat: (p) => {{
+      if (p === "/proc/7001") return {{ uid: 2000 }}
+      if (p === "/proc/7002" || p === "/proc/7003") return {{ uid: 1000 }}
+      const err = new Error("ENOENT"); err.code = "ENOENT"; throw err
+    }},
+    readFile: (p) => {{
+      if (p === "/proc/7002/stat") return "7002 (child) S 1 9999 1 0 -1"
+      if (p === "/proc/7002/environ") return Buffer.from("OPENCODE_SESSION_ID=ses_own_leg\\0")
+      if (p === "/proc/7003/environ") return Buffer.from("OPENCODE_SESSION_ID=ses_own_leg\\0OPENCODE_SESSION_ID=ses_own_leg\\0")
+      const err = new Error("ENOENT"); err.code = "ENOENT"; throw err
+    }},
+  }},
+}}))
+for (const cmd of ["kill 7001", "kill -9 -7002", "kill 7003", "kill -TERM -7004"]) {{
+  let refused = false
+  try {{
+    await Effect.runPromise(hooks2["execute.before"]({{
+      tool: "shell", sessionID: "ses_own_leg", id: "call_k2", messageID: "m1", input: {{ command: cmd }},
+    }}))
+  }} catch (err) {{
+    assert.ok(err instanceof Tool.Error)
+    refused = true
+  }}
+  assert.equal(refused, true, `expected refusal for ${{cmd}}`)
+}}
+console.log("kill-proc-check-ok")
+"""
+        proc = _run_node(script)
+        assert proc.returncode == 0, f"stdout={proc.stdout}\nstderr={proc.stderr}"
+        assert "kill-proc-check-ok" in proc.stdout
+    finally:
+        for child in (own_proc, other_proc, clean_proc):
+            try:
+                child.kill()
+                child.wait(timeout=5)
+            except OSError:
+                pass
+
+
+def test_relay_leg_guard_no_shell_owners_watch_shells_or_roots_deadline() -> None:
+    """relay-leg-guard.ts and companion-schema.ts carry zero ShellOwners, watchShells, ROOTS_DEADLINE_MS, loadStampRows, or cross-hook refused Map."""
+    guard_src = (WORKTREE_REPO / "plugins" / "relay-leg-guard.ts").read_text(encoding="utf-8")
+    schema_src = (WORKTREE_REPO / "plugins" / "companion-schema.ts").read_text(encoding="utf-8")
+    for forbidden in (
+        "ShellOwners",
+        "watchShells",
+        "ROOTS_DEADLINE_MS",
+        "permission.hook(",
+        "const refused = new Map",
+        "execute.after",
+        "loadStampRows",
+        "stamp_rows",
+        "session.metadata",
+        "metadata.",
+    ):
+        assert forbidden not in guard_src, f"forbidden token {forbidden!r} found in plugins/relay-leg-guard.ts"
+    assert "loadStampRows" not in schema_src
+    assert "stamp_rows" not in schema_src
+

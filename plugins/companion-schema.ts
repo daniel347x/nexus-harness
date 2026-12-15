@@ -225,11 +225,6 @@ export function loadProxyWireContract(): ProxyWireContract {
 
 // ------------------------------------------------------------------------------------ context profiles
 
-/** Temporary bridge export for C1 only; removed in C2 with relay-leg-guard.ts's rebuild. */
-export function loadStampRows<T = Record<string, any>>(): T {
-  return loadSchema<T>("stamp_rows.json", 1, "schema_version")
-}
-
 export interface ContextProfiles extends Record<string, any> {
   schema: string
   profiles: Array<Record<string, any> & { name: string; match: string }>
