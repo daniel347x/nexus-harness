@@ -92,7 +92,7 @@ def test_live_read_error_fails_by_name_not_history(tmp_path: Path) -> None:
         claude_reader.ClaudeReader().events(_facts(broken))
     except claude_records.ClaudeReadError as error:
         assert error.code == "read_failed"
-        assert str(broken) in str(error) and "line 2" in str(error)
+        assert str(broken) in str(error) and error.line == 2
     else:
         raise AssertionError("a malformed live transcript must fail by name, never fall back to History")
     # The recorded facts still say live: the failure was not allowed to change the source.

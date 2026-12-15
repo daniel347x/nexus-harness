@@ -45,7 +45,6 @@ CORE_RE = re.compile(r"^(?:\[ap:)?([A-Z0-9]{3,16})\]?$")
 _PART_RE = re.compile(r"^[A-Za-z0-9_-]{1,256}$")
 _TAG_ID_RE = re.compile(r"^[a-z0-9]{4,24}$")
 _STEP_RE = re.compile(r"^step-(\d+)$")
-_SYNTHETIC_TURN_PREFIXES = ("hist-", "btrd-", "u-", "a-", "s-")
 _GLOBAL_REV_KINDS = (
     "stars",
     "item-favorites",
@@ -134,13 +133,11 @@ def agy_row_uuid(host_sid: str, native_brain_id: str, step_index: int) -> str | 
 #   id=opc-v2@turn_subject,
 #   slice_labels=opc-v2,opc-v2-reader,opc-marks,
 #   kind=ast,
-#   comment=Builds V1's exact canonical turn:<sid>@<message> mark subject for Claude, OpenCode and Neon (the engine passed by its recorded name, never inferred), delegating Neon's row UUIDv5 to agy_records; None when no canonical subject exists.,
+#   comment=Builds V1's canonical turn:<sid>@<message> subject from the explicitly recorded engine and native ids, without a synthetic-id prefix classifier; Neon's row UUIDv5 remains delegated to agy_records.,
 # ]
 def turn_subject(session_id: str, runtime: str, native_id: str | None, native_turn_id: str | None) -> str | None:
     """V1's exact canonical `turn:<sid>@<message>` subject, or None when the turn cannot be canonically keyed."""
     if not isinstance(session_id, str) or not isinstance(native_turn_id, str) or not native_turn_id:
-        return None
-    if native_turn_id.startswith(_SYNTHETIC_TURN_PREFIXES):
         return None
     if runtime == "antigravity":
         if session_id.startswith("agy-native:") or not session_id.startswith("agy-"):

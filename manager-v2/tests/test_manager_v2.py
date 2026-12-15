@@ -204,7 +204,7 @@ def test_turn_subject_identity_is_v1_and_neon_uuid5_is_delegated():
     assert marks_bridge.turn_subject(NEON_SID, "antigravity", native, "step-7") == (
         f"turn:{NEON_SID}@" + agy_records.agy_row_uuid(NEON_SID, native, 7))
     assert marks_bridge.turn_subject("bare-uuid", "claude", None, "msg_1") is None
-    assert marks_bridge.turn_subject(CLAUDE_SID, "claude", None, "synthetic-1") is None
+    assert marks_bridge.turn_subject(CLAUDE_SID, "claude", None, "synthetic-1") == f"turn:{CLAUDE_SID}@synthetic-1"
 
 
 # --------------------------------------------------------------------------- dispatcher

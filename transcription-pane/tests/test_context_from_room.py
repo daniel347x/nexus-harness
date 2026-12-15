@@ -51,6 +51,26 @@ def _facts(path) -> dict:
     return {"id": "cc-" + UUID, "engine_session_id": UUID, "transcript_path": str(path), "copy": "live"}
 
 
+def test_refine_before_cut_uses_the_recorded_conversation(tmp_path):
+    rows = _rows() + [
+        {"type": "user", "uuid": "u-2", "message": {"role": "user", "content": "later question"}},
+        {"type": "assistant", "uuid": "a-2", "message": {
+            "id": "msg_2", "role": "assistant", "content": [{"type": "text", "text": "later answer"}]}},
+    ]
+    reader = claude_reader.ClaudeReader()
+    page = reader.events(_facts(_write(tmp_path, rows)))
+    reply = reader.context(page["targetRef"], 0, history_mode="whole", before="u-2")
+    assert "[USER]\nhello" in reply["text"] and "[ASSISTANT]\nhi" in reply["text"]
+    assert "later question" not in reply["text"] and "later answer" not in reply["text"]
+
+
+def test_refine_before_the_first_record_is_empty(tmp_path):
+    reader = claude_reader.ClaudeReader()
+    page = reader.events(_facts(_write(tmp_path, _rows())))
+    reply = reader.context(page["targetRef"], 0, history_mode="whole", before="u-1")
+    assert reply["text"] == "" and reply["historyBoundaries"] == []
+
+
 def test_conversation_page_carries_no_context_readout(tmp_path: Path) -> None:
     page = claude_reader.ClaudeReader().events(_facts(_write(tmp_path, _rows())))
     assert "contextReadout" not in page and "contextIdentity" not in page

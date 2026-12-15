@@ -141,7 +141,7 @@ def _neon_rows(status: str = "DONE") -> list[dict]:
     return [
         {"step_index": 0, "type": "USER_INPUT", "source": "USER_EXPLICIT",
          "created_at": "2026-12-15T10:00:00Z", "content": [{"text": "go"}]},
-        {"step_index": 1, "type": "GENERIC", "source": "MODEL", "status": "RUNNING",
+        {"step_index": 1, "type": "PLANNER_RESPONSE", "source": "MODEL", "status": "RUNNING",
          "created_at": "2026-12-15T10:00:01Z", "content": [{"text": "working"}]},
         {"step_index": 2, "type": "GENERIC", "source": "MODEL", "status": status,
          "created_at": "2026-12-15T10:00:02Z", "content": [{"text": "settled"}]},

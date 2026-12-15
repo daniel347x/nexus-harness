@@ -255,10 +255,11 @@ def _claude_tool(tool: dict[str, Any]) -> dict[str, Any]:
 
 
 def _claude_reading(row: dict[str, Any], position: str | None) -> tuple[list[tuple[int, dict[str, Any]]], str | None, int]:
-    """Every Claude item with its global position, the new last-record position, and the item count."""
+    """Delegate position and whole-item completion to the one merger, preserving each item's global index."""
     try:
         records = claude_records.read_records(row.get("transcript_path"))
         items = claude_records.merge_answer(records)
+        selected_items = claude_records.merge_answer(records, after_uuid=position) if position is not None else items
     except claude_records.CopyUnavailableError as error:
         raise MarkBridgeError(404, "copy_unavailable", str(error)) from error
     except claude_records.PositionUnknownError as error:
@@ -271,16 +272,8 @@ def _claude_reading(row: dict[str, Any], position: str | None) -> tuple[list[tup
         if isinstance(uuid, str) and uuid:
             position_out = uuid
             break
-    selected: list[int] = list(range(len(items)))
-    if position is not None:
-        anchor = next((i for i, record in enumerate(records) if record.get("uuid") == position), None)
-        if anchor is None:
-            raise MarkBridgeError(409, "position_unknown", f"record {position!r} is not in this transcript")
-        after = {record.get("uuid") for record in records[anchor + 1:] if isinstance(record.get("uuid"), str)}
-        selected = [
-            index for index, item in enumerate(items)
-            if any(uuid in after for uuid in item.get("record_uuids") or ())
-        ]
+    identities = {(item.get("kind"), item.get("id")) for item in selected_items}
+    selected = [index for index, item in enumerate(items) if (item.get("kind"), item.get("id")) in identities]
     total = sum(1 for item in items if item.get("kind") != "orphan_tool_result")
     return [(index, items[index]) for index in selected], position_out, total
 

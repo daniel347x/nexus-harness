@@ -2471,9 +2471,21 @@ class Handler(BaseHTTPRequestHandler):
     def _activity_route(self, path, query):
         if self.command != "GET" or query:
             raise ReaderError(400, "schema", "pane quiet takes one GET without a query")
-        return self._json(200, {**_activity.snapshot(),
+        payload = {**_activity.snapshot(),
             "companion_source": getattr(self.server, "companion_source", None),
-            "nexus_source": getattr(self.server, "nexus_source", None)})
+            "nexus_source": getattr(self.server, "nexus_source", None)}
+        store = getattr(self.server, "source_store", None)
+        if store is not None and callable(getattr(store, "latest_published", None)):
+            plan = self._page_source_plan()
+            payload["page_source"] = {
+                "served_companion_commit": plan["served_companion"]["commit"],
+                "latest_companion_commit": plan["latest_companion"]["commit"],
+                "served_nexus_commit": plan["served_nexus"]["commit"],
+                "latest_nexus_commit": plan["latest_nexus"]["commit"],
+                "restart_required": plan["restart_required"],
+                "changed_server_files": list(plan["changed_server_files"]),
+            }
+        return self._json(200, payload)
 
     # @beacon[
     #   id=opc-pane@Handler._note_writer_route,
