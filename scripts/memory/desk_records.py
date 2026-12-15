@@ -23,8 +23,11 @@ TO_PROGRAM = ("settled", "going-ahead", "decided", "returned")
 CARDS = ("to-dan", "to-manager")
 # Settled without Dan, as `oc.sh desk settled` lists them.
 WITHOUT_DAN = ("settled", "going-ahead", "decided")
-DEFAULT_MODES = {"default": {"bar": [1, 2], "grill": "auto"}, "programs": {}}
 EASTERN = ZoneInfo("America/New_York")
+
+
+class DeskModesUnreadable(RuntimeError):
+    """Raised when Room.desk_modes() cannot be read or omits the required 'default' scope."""
 
 
 def iso(value=None) -> str:
@@ -54,13 +57,61 @@ def date_text(ts, session=None, ref=None) -> str:
     return ", ".join(parts)
 
 
-def load_modes(nexus_path) -> dict:
-    path = Path(nexus_path) / "memory/desk-modes.yaml"
-    return formats.read_modes(path.read_text(encoding="utf-8")) if path.exists() else deepcopy(DEFAULT_MODES)
+def load_modes(cfg_or_room=None, *, room=None) -> dict:
+    """Read Desk modes strictly from Unit 8's Room.desk_modes() facade; refuse desk_modes_unreadable loudly."""
+    if room is None and hasattr(cfg_or_room, "desk_modes") and callable(cfg_or_room.desk_modes):
+        room = cfg_or_room
+    owned = None
+    if room is None:
+        try:
+            from engine.room import Room
+            store_path = cfg_or_room.get("engine_store_path") if isinstance(cfg_or_room, dict) else None
+            room = owned = Room.open(store_path)
+        except Exception as exc:
+            raise DeskModesUnreadable(f"desk_modes_unreadable: {type(exc).__name__}: {exc}") from exc
+    try:
+        modes: dict = {"default": None, "programs": {}}
+        cursor = None
+        while True:
+            try:
+                page = room.desk_modes(limit=200, cursor=cursor)
+            except Exception as exc:
+                raise DeskModesUnreadable(f"desk_modes_unreadable: {type(exc).__name__}: {exc}") from exc
+            if not isinstance(page, dict) or page.get("ok") is False or page.get("error"):
+                err = page.get("error") if isinstance(page, dict) else page
+                raise DeskModesUnreadable(f"desk_modes_unreadable: {err}")
+            for row in page.get("items") or ():
+                if not isinstance(row, dict) or not isinstance(row.get("scope"), str):
+                    raise DeskModesUnreadable("desk_modes_unreadable: malformed desk_modes row")
+                bar = row.get("bar")
+                if not isinstance(bar, list):
+                    raise DeskModesUnreadable(f"desk_modes_unreadable: invalid bar for scope {row['scope']!r}")
+                entry = {
+                    "bar": list(bar),
+                    "grill": row.get("grill_mode"),
+                }
+                if row["scope"] == "default":
+                    modes["default"] = entry
+                else:
+                    modes["programs"][row["scope"]] = entry
+            if not page.get("more"):
+                break
+            nxt = page.get("cursor")
+            if not nxt or nxt == cursor:
+                raise DeskModesUnreadable("desk_modes_unreadable: cursor did not advance")
+            cursor = nxt
+        if modes["default"] is None:
+            raise DeskModesUnreadable("desk_modes_unreadable: missing 'default' scope")
+        return modes
+    finally:
+        if owned is not None:
+            owned.store.close()
 
 
 def mode_for(modes, program=None) -> dict:
-    default = {**DEFAULT_MODES["default"], **(modes.get("default") or {})}
+    if not isinstance(modes, dict) or not isinstance(modes.get("default"), dict):
+        raise DeskModesUnreadable("desk_modes_unreadable: modes missing 'default' scope")
+    default = dict(modes["default"])
     return {**default, **((modes.get("programs") or {}).get(program) or {})}
 
 

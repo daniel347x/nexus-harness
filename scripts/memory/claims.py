@@ -678,53 +678,25 @@ def _close_claims_session(
     env=None,
     close_session=None,
 ) -> dict:
-    """Invoke Core listed-job 'close' on a session with started_by_job='job:oc-mem-claims'."""
+    """Invoke the ONE close act (`oc_seat.cmd_close`) as attested `job:oc-mem-claims`."""
     if close_session is not None:
         return close_session(session_id)
+    import argparse
     import oc_backend
-    import oc_client
-    from engine.room import Room
-    from engine.state import StateRefused, close_write_modules, sessions as state_sessions
-    from engine.store import Store
+    import oc_seat
 
-    owned = None
-    target_store = store_handle
-    target_room = room
-    if target_store is None:
-        owned = Store.open()
-        target_store = owned
-    if target_room is None:
-        target_room = Room(target_store)
     try:
-        sess_ans = target_room.session(session_id, live=False)
-        if not isinstance(sess_ans, dict) or sess_ans.get("ok") is not True or not isinstance(sess_ans.get("data"), dict):
-            err = (sess_ans or {}).get("error") if isinstance(sess_ans, dict) else {}
-            return {
-                "ok": False,
-                "code": (err or {}).get("code") or "no_session_row",
-                "message": (err or {}).get("message") or f"session {session_id!r} has no row",
-            }
-        engine = sess_ans["data"]["engine"]
-        try:
-            with target_store.write(close_write_modules()) as tx:
-                state_sessions.request_close(tx, session=session_id, attested_actor=True, env=env)
-                closed_ans = target_room.session(session_id, tx=tx, live=False)
-        except StateRefused as exc:
-            return {"ok": False, "code": exc.code, "message": exc.message}
-        generation = closed_ans["data"]["generation"]
-        state_sessions.wait_for_no_passing(target_store, session=session_id)
-        if engine == "opencode":
-            oc_client.oc_interrupt(session_id)
-        elif engine == "claude":
-            conn = host if host is not None else oc_backend.HostConnection(oc_backend.host_socket(), wait=True)
-            conn.call("close_session", session_id=session_id, generation=generation)
-        elif engine == "antigravity":
-            conn = host if host is not None else oc_backend.HostConnection(oc_backend.host_socket(), wait=True)
-            conn.call("antigravity", operation="close", session_id=session_id, generation=generation)
-        return {"ok": True, "session": session_id, "engine": engine}
-    finally:
-        if owned is not None:
-            owned.close()
+        rc = oc_seat.cmd_close(
+            argparse.Namespace(sid=session_id),
+            store=store_handle,
+            room=room,
+            host=host,
+            env=env,
+            attested_actor=True,
+        )
+    except oc_backend.SeatError as exc:
+        return {"ok": False, "code": exc.code or "close_refused", "message": str(exc)}
+    return {"ok": rc == 0, "session": session_id, "exit_code": rc}
 
 
 def _window(since, previous, now) -> tuple[int, int]:
