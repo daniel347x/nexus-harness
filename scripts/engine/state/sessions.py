@@ -1382,6 +1382,9 @@ def seat(
         carry_of=None,
         wake=first_input.get("wake"),
         door=first_input.get("door"),
+        original_text=first_input.get("original_text"),
+        reply_segments_json=first_input.get("reply_segments_json"),
+        author_kind=first_input.get("author_kind"),
         now=ts,
         exts=exts,
     )

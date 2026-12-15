@@ -777,7 +777,8 @@ def test_c3_sessions_stop_locked_shape_done_notice_paused_lifecycle_and_x5_order
     cfg = tmp_path / "c3_stop.toml"
     cfg.write_text(
         'message_key_families = []\n\n'
-        f'[[extension_fillers]]\npiece = "F5"\nfactory = "{mod_name}:make_hooks"\ninterfaces = ["X5", "X6", "X7"]\n',
+        f'[[extension_fillers]]\npiece = "F5"\nfactory = "{mod_name}:make_hooks"\ninterfaces = ["X5", "X6", "X7"]\n\n'
+        '[[extension_fillers]]\npiece = "F4"\nfactory = "engine.app.fillers:build_f4_fillers"\ninterfaces = ["X14"]\nstore_modules = []\n',
         encoding="utf-8",
     )
     monkeypatch.setattr(identity, "DEFAULT_OWNERSHIP_CONFIG", cfg)

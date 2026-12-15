@@ -71,8 +71,23 @@ def _write_ownership_toml(
     fillers_toml: str = "extension_fillers = []\n",
     families_toml: str = "message_key_families = []\n",
     extra_actors_toml: str = "",
+    include_f4: bool = True,
 ) -> Path:
     path = tmp_path / name
+    f4_block = (
+        '[[extension_fillers]]\n'
+        'piece = "F4"\n'
+        'factory = "engine.app.fillers:build_f4_fillers"\n'
+        'interfaces = ["X14"]\n'
+        'store_modules = []\n'
+    )
+    if include_f4 and 'piece = "F4"' not in fillers_toml:
+        if fillers_toml.strip() == "extension_fillers = []":
+            fillers_toml = f4_block
+        elif fillers_toml.lstrip().startswith("[["):
+            fillers_toml = fillers_toml.rstrip() + "\n\n" + f4_block
+        else:
+            fillers_toml = f4_block
     actors = (
         '[[non_session_actors]]\n'
         'id = "job:oc-engine-daily"\n'
@@ -1144,15 +1159,19 @@ def test_insert_ring_calls_x12_and_refuses_seat_addressed_m(tmp_path, monkeypatc
 def test_insert_calls_x14_wake_and_door_defaults_now_when_unfilled(tmp_path, monkeypatch):
     store = _open_store()
     try:
-        # 1. Unfilled core TOML -> wake=None defaults to 'now'.
-        empty_cfg = _write_ownership_toml(tmp_path, name="empty_x14.toml")
-        monkeypatch.setattr(identity, "DEFAULT_OWNERSHIP_CONFIG", empty_cfg)
-        with store.write("state") as tx:
-            _seed_session(tx, "ses_w1", role="worker")
-            m_def, _ = messages.insert_message(
-                tx, key="k-default-wake", kind="steer", sender="ses_w1", to="ses_w1", body="hi", delivery="steer", now=100.0
-            )
-            assert m_def["wake"] == "now"
+        # 1. Unfilled core-only TOML (Rule 5: 'app' absent from SCHEMA_CODE_VERSIONS) -> wake=None defaults to 'now'.
+        from engine import store as engine_store_mod
+        core_only_versions = {k: v for k, v in engine_store_mod.SCHEMA_CODE_VERSIONS.items() if k != "app"}
+        empty_cfg = _write_ownership_toml(tmp_path, name="empty_x14.toml", include_f4=False)
+        with monkeypatch.context() as mp:
+            mp.setattr(engine_store_mod, "SCHEMA_CODE_VERSIONS", core_only_versions)
+            mp.setattr(identity, "DEFAULT_OWNERSHIP_CONFIG", empty_cfg)
+            with store.write("state") as tx:
+                _seed_session(tx, "ses_w1", role="worker")
+                m_def, _ = messages.insert_message(
+                    tx, key="k-default-wake", kind="steer", sender="ses_w1", to="ses_w1", body="hi", delivery="steer", now=100.0
+                )
+                assert m_def["wake"] == "now"
 
         # 2. Filled F6 (wake) + F4 (door record) -> X14 wake supplies at:T when wake=None, caller wake overrides, F4 records message_id.
         mod_name = "_test_2c_w_x14"
@@ -1459,14 +1478,14 @@ def test_seal_ends_tenures_closes_open_sessions_calls_x6_x7_and_leaves_passing_r
         mod_name,
         {
             "make_f2": lambda ctx: {"X6": lambda tx, **kw: x6_events.append(kw)},
-            "make_f4": lambda ctx: {"X7": lambda tx, **kw: x7_events.append(kw)},
+            "make_f4": lambda ctx: {"X7": lambda tx, **kw: x7_events.append(kw), "X14": lambda tx, **kw: None},
         },
     )
     cfg = _write_ownership_toml(
         tmp_path,
         fillers_toml=(
             f'[[extension_fillers]]\npiece = "F2"\nfactory = "{mod_name}:make_f2"\ninterfaces = ["X6"]\n\n'
-            f'[[extension_fillers]]\npiece = "F4"\nfactory = "{mod_name}:make_f4"\ninterfaces = ["X7"]\n'
+            f'[[extension_fillers]]\npiece = "F4"\nfactory = "{mod_name}:make_f4"\ninterfaces = ["X7", "X14"]\n'
         ),
     )
     monkeypatch.setattr(identity, "DEFAULT_OWNERSHIP_CONFIG", cfg)
