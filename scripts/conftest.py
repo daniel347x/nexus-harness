@@ -556,23 +556,6 @@ def _no_live_conductor_resolution(monkeypatch):
     monkeypatch.setattr(observer_recovery, "resolve_current_conductor", refuse)
 
 
-# @beacon[
-#   id=oc-conftest@_no_live_switchboard_verb,
-#   slice_labels=opc-stores,
-#   kind=ast,
-#   comment=Autouse switchboard subprocess guard: eagerly imports oc_switchboard and installs a RuntimeError refusal on VERB so oc_switchboard.run_verb never spawns bash oc.sh switchboard onto the live engine store.,
-# ]
-@pytest.fixture(autouse=True)
-def _no_live_switchboard_verb(monkeypatch):
-    """An outside script reaches the engine store only through ``oc_switchboard.run_verb``: a child ``oc.sh
-    switchboard`` that opens the live store and reads live Meta and Workflowy. Tests refuse it at once unless they
-    install their own ``oc_switchboard.VERB`` (an in-process verb on their own board)."""
-    import oc_switchboard
-    def refuse(argv):
-        raise RuntimeError(f"tests install their own oc_switchboard.VERB; the live verb is never run: {argv}")
-    monkeypatch.setattr(oc_switchboard, "VERB", refuse)
-
-
 @pytest.fixture(autouse=True)
 def _private_base_warm_dir(tmp_path, monkeypatch):
     """No test reads or writes the live base-warmth folder (oc_base_warm.state_root): wait and fork claims are

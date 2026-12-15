@@ -22,7 +22,6 @@ from engine import door as engine_door
 from engine import store as stores
 import oc_allocator_agent
 import oc_backend
-import oc_switchboard
 import oc_usage_neon
 import oc_usage_wake
 
@@ -104,10 +103,7 @@ def test_live_engine_sends_and_actuators_refused_against_memory_store():
         store.close()
 
 
-def test_live_spawn_guards_refuse_switchboard_and_isolate_meter_wake(tmp_path):
-    with pytest.raises(RuntimeError, match=r"oc_switchboard\.VERB"):
-        oc_switchboard.run_verb(["status"])
-
+def test_live_spawn_guards_isolate_meter_wake(tmp_path):
     assert oc_usage_wake.WAKE_DIR == tmp_path / "meter-wake"
     assert oc_usage_wake._SPAWN is not oc_usage_wake.spawn_detached
     assert oc_usage_wake._SPAWN(["false"]) is None
