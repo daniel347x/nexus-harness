@@ -477,7 +477,7 @@ def _carry_impl(
 #   id=engine.state.messages@carry,
 #   slice_labels=opc-data-map,opc-program-core,opc-seat-lifecycle,
 #   kind=ast,
-#   comment=Creates one idempotent carry row keyed carry:<row_id> copying root sender, record, and delivery (Design §5.6), skipping superseded roots and honoring sealed-program invariant 9.,
+#   comment=Creates one idempotent carry row keyed carry:<row_id> copying root sender, record, and delivery, skipping superseded roots and returning sealed-program targets as returned/sealed.,
 # ]
 def carry(tx: Any, row_id: int, *, now: float | None = None) -> tuple[dict[str, Any], bool] | None:
     """Create a labelled carry of `row_id`, copying `sender`, `record`, and `delivery` from its root."""

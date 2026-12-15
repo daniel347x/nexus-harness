@@ -778,7 +778,7 @@ def _project_report(row: sqlite3.Row) -> dict[str, Any]:
 #   id=engine-room@Room,
 #   slice_labels=opc-room-api,opc-data-map,opc-engine,
 #   kind=ast,
-#   comment=Strictly read-only I-4 query authority over P2+B3 core state tables (programs, sessions, messages, cutover), §3.2 live display reads (outside transactions), and cleaned retained subsystems (alloc, desk rulings, marks, boom, relay, fork reports, prog cards/records/reports). Checks Store.check_reader_floors on every call (B1 unlisted-schema StoreError propagates; StaleBuildError returns unknown_coverage), enforces index-bounded queries with zero table scans over sessions/messages, refuses unknown_coverage on absent tables with zero table-existence probes, and never writes or synthesizes defaults.,
+#   comment=Strictly read-only query authority over core state tables (programs, sessions, messages, cutover), off-tx live display reads, and cleaned retained subsystems (alloc, desk rulings, marks, boom, relay, fork reports, prog cards/records/reports). Checks Store.check_reader_floors on every call (unlisted-schema StoreError propagates; StaleBuildError returns unknown_coverage), enforces index-bounded queries with zero table scans over sessions or messages, refuses unknown_coverage on absent tables with zero table-existence probes, reads no restore marker, and never writes or synthesizes defaults.,
 # ]
 class Room:
     """One strictly read-only query path over engine.sqlite3 (I-4)."""
@@ -1227,7 +1227,7 @@ class Room:
     #   id=engine-room@Room.session,
     #   slice_labels=opc-room-api,opc-data-map,opc-seat-lifecycle,
     #   kind=ast,
-    #   comment=Read one session strictly by PK sessions(id): projects all 40 non-secret columns (excluding binding_sha256), I-9 process, owes_work via engine.state.sessions.owes_work, passing, waiting_rings, oldest_refused, §3.2 live turn/idle_since/tokens (tx is None and live only), and §3.3 first-match shows with overlays; absent row refuses not_found before calling owes_work.,
+    #   comment=Read one session strictly by PK sessions(id): projects all 40 non-secret columns (excluding binding_sha256), three-value OS process verdict, owes_work via engine.state.sessions.owes_work, passing, waiting_rings, oldest_refused, live turn/idle_since/tokens (tx is None and live only), and first-match shows with overlays; absent row refuses not_found before calling owes_work.,
     # ]
     @_query
     def session(self, session_id: str, *, tx: Any = None, live: bool = True) -> dict[str, Any]:
@@ -1366,7 +1366,7 @@ class Room:
     #   id=engine-room@Room.open_sessions,
     #   slice_labels=opc-room-api,opc-data-map,
     #   kind=ast,
-    #   comment=List unclosed sessions (close_requested_at IS NULL) strictly via locked partial/core indexes (idx_sessions_open_engine_role, idx_sessions_open_parent_role, idx_sessions_socket, idx_sessions_program), excluding binding_sha256 and batching OpenCode active-list reads to at most one call when live and tx is None.,
+    #   comment=List all unclosed sessions (close_requested_at IS NULL, adding engine IN ('claude','opencode','antigravity') when engine/parent/socket/program are omitted) via core indexes (idx_sessions_open_engine_role, idx_sessions_open_parent_role, idx_sessions_socket, idx_sessions_program): fetches and Python-sorts every matching row by id with no limit or cursor, defaults to live=True (projecting process, passing, rings, refused, shows, and at most one batched OpenCode active-list call while skipping OpenCode recent messages), excludes binding_sha256, and omits owes_work.,
     # ]
     @_query
     def open_sessions(

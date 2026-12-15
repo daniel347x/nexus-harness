@@ -230,7 +230,7 @@ def holds(tx: Any, session_id: str, seat: str) -> bool:
 #   id=engine.state.sessions@owes_work,
 #   slice_labels=opc-data-map,opc-program-core,opc-seat-lifecycle,
 #   kind=ast,
-#   comment=Single-source two-probe bounded owes_work implementation shared with Room.session_owes_work (T2BC-1, Design §5.5): probes passing UNIQUE index and idx_messages_owes_work partial index excluding job:oc-base-warm while keeping null-sender carries.,
+#   comment=Single-source two-probe bounded owes_work predicate shared with Room.session_owes_work: probes the passing UNIQUE index and idx_messages_owes_work partial index excluding job:oc-base-warm while keeping null-sender carries.,
 # ]
 def owes_work(tx: Any, session_id: str) -> bool:
     """Return True iff `session_id` has a non-warm `passing` or uncovered `passed` message."""
@@ -1115,7 +1115,7 @@ def _close_session_attested(
 #   id=engine.state.sessions@close_failed_start,
 #   slice_labels=opc-data-map,opc-program-core,opc-seat-lifecycle,
 #   kind=ast,
-#   comment=Claude-host close of its own failed new start (Design §3.1): writes close_requested_by='claude-host' once + bound X6 and returns close_requested_at float.,
+#   comment=Claude-host close of its own failed new start: writes close_requested_by='claude-host' once plus bound X6 (without mutating messages) and returns close_requested_at float.,
 # ]
 def close_failed_start(
     tx: Any,
@@ -1149,7 +1149,7 @@ def _holder_cannot_act(
 #   id=engine.state.sessions@seat,
 #   slice_labels=opc-data-map,opc-program-core,opc-seat-lifecycle,
 #   kind=ast,
-#   comment=Core I-6 seating CAS (Design §3.5): checks all 5 authority cases in tx, program_mismatch/close_requested/X11/X12, bounded O(log N) seat_number max via idx_sessions_seat_seat_number, first_input, carries copying delivery, gone: ring or OpenCode superseded return, optional handoff outgoing close + X6, and X2.,
+#   comment=Core seating CAS: checks all 5 authority cases in tx (via _holder_cannot_act: closed or absent True, OpenCode False, Claude/Antigravity read_process=='gone' only), program_mismatch, close_requested, core X11, and bound X12 session_fence; bounded O(log N) seat_number via idx_sessions_seat_seat_number; inserts first_input; carries only uncovered passed messages addressed to the seat (not direct-session passed messages) copying root sender, record, and delivery; emits gone: ring or OpenCode superseded return; optional handoff_close_outgoing -> X6; and bound X2.,
 # ]
 def seat(
     tx: Any,
@@ -1456,7 +1456,7 @@ def seat(
 #   id=engine.state.sessions@stop,
 #   slice_labels=opc-data-map,opc-program-core,opc-seat-lifecycle,
 #   kind=ast,
-#   comment=Core I-7 stop verb (Design §3.1): no-timeout level wait on passing covers, Store.write(seal_write_modules()) on done, already-covered total no-op FIRST (T2BC-3), covered_seq CAS, stance, quick-lead seal via Room.marks(tx=) before close/close_on_done, owes_work -> X5.,
+#   comment=Core stop verb: no-timeout level wait while covers is passing, Store.write(seal_write_modules()) on done, already-covered total no-op first (leaves stopped_at and hooks untouched), covered_seq CAS (pinned to generation on Claude and Antigravity), program set_stance, quick-lead auto-seal checking Room(tx.store).marks(kind='keep', tx=tx) before own close or close_on_done (X6), and owes_work -> X5.,
 # ]
 def stop(
     store: Any,
@@ -1608,7 +1608,7 @@ def stop(
 #   id=engine.state.sessions@request_close,
 #   slice_labels=opc-data-map,opc-program-core,opc-seat-lifecycle,
 #   kind=ast,
-#   comment=Core I-8 close writer (Design §3.1, T2BC-2): enforces 4 exact close actors incl. attested listed job matching started_by_job (zero timeout code), expect_seat CAS, once-only close_requested_at, and bound X6.,
+#   comment=Core close writer: enforces 4 exact close actors (failed_start_by_host 'claude-host', attested app:* or listed job:* requiring sessions.started_by_job match with zero timeout or cutoff logic, or check_caller session), optional session-only expect_seat CAS, once-only close_requested_at and close_requested_by, and bound X6 without mutating messages (paired with no-timeout wait_for_no_passing).,
 # ]
 def request_close(
     tx: Any,
