@@ -62,6 +62,29 @@ def _caller_binding(env: Mapping[str, Any] | None = None) -> tuple[str, str | No
     return sid, None
 
 
+def _caller_attestation(env: Mapping[str, Any] | None = None) -> tuple[str, dict[str, str]]:
+    """Resolve `(caller_id, caller_env)` carrying strictly I-3 session identity env vars."""
+    check_env = os.environ if env is None else env
+    sid = identity.session_identity(check_env)
+    cc_id = check_env.get("CC_CONTEXT_EXECUTION_ID")
+    agy_id = check_env.get("AGY_CONTEXT_EXECUTION_ID")
+    oc_id = check_env.get("OPENCODE_SESSION_ID")
+    if isinstance(cc_id, str) and cc_id.strip():
+        keys: tuple[str, ...] = ("CC_CONTEXT_EXECUTION_ID", "CC_CONTEXT_GENERATION", "CC_CONTEXT_BINDING")
+    elif isinstance(agy_id, str) and agy_id.strip():
+        keys = ("AGY_CONTEXT_EXECUTION_ID", "AGY_CONTEXT_GENERATION", "AGY_CONTEXT_BINDING")
+    elif isinstance(oc_id, str) and oc_id.strip():
+        keys = ("OPENCODE_SESSION_ID",)
+    else:
+        keys = ()
+    caller_env: dict[str, str] = {}
+    for key in keys:
+        val = check_env.get(key)
+        if isinstance(val, str) and val != "":
+            caller_env[key] = val
+    return sid, caller_env
+
+
 def _validate_session_names(sessions: Sequence[str]) -> list[str]:
     ordered: list[str] = []
     seen: set[str] = set()
@@ -474,15 +497,15 @@ def _cmd_drain(args, *, env: Mapping[str, Any] | None = None) -> int:
 
 
 def _format_gate(result: dict[str, Any]) -> str:
-    gate = result.get("gate") or {}
-    login = result.get("login_account") if isinstance(result.get("login_account"), dict) else {}
-    caller = gate.get("caller") or gate.get("actor") or "not recorded"
-    lines = [
-        f"gate: {gate.get('state')} (epoch={gate.get('epoch')})",
-        f"reason: {gate.get('reason')} · caller: {caller}",
-        f"login_account: {login.get('label') or 'unknown'} ({login.get('identity') or 'unknown'})",
-    ]
-    return "\n".join(lines)
+    gate = result.get("gate")
+    if not isinstance(gate, Mapping):
+        return "gate: not recorded"
+    return "\n".join(
+        [
+            f"gate: {gate.get('state')} (version={gate.get('version')})",
+            f"set_at: {gate.get('set_at') or 'not recorded'} · set_by: {gate.get('set_by') or 'not recorded'}",
+        ]
+    )
 
 
 def _cmd_gate(args, *, env: Mapping[str, Any] | None = None) -> int:
@@ -493,16 +516,28 @@ def _cmd_gate(args, *, env: Mapping[str, Any] | None = None) -> int:
         _emit(_error_payload("invalid_argument", str(exc)), as_json=args.json, render=_format_error)
         return 2
 
+    expected_version = getattr(args, "expected_version", None)
+    if expected_version is not None and (
+        isinstance(expected_version, bool) or not isinstance(expected_version, int) or expected_version < 0
+    ):
+        _emit(
+            _error_payload("invalid_argument", f"--expected-version must be a non-negative integer, got {expected_version!r}"),
+            as_json=args.json,
+            render=_format_error,
+        )
+        return 2
+
     params: dict[str, Any] = {"operation": "neon_gate", "action": action}
     if action in ("close", "open"):
         try:
-            caller_id, binding = _caller_binding(env)
+            caller_id, caller_env = _caller_attestation(env)
         except identity.IdentityRefused as exc:
             _emit(_error_payload(exc.code, exc.message), as_json=args.json, render=_format_error)
             return 1
         params["caller"] = caller_id
-        if binding is not None:
-            params["binding"] = binding
+        params["env"] = caller_env
+        if expected_version is not None:
+            params["expected_version"] = expected_version
 
     from claude_headless import client as host_client
 
@@ -572,15 +607,17 @@ def _build_parser() -> argparse.ArgumentParser:
     p_gate = sub.add_parser("gate", help="Inspect or change the Neon start gate under I-3 caller identity.")
     gate_sub = p_gate.add_subparsers(dest="gate_action", required=True)
 
-    p_gstatus = gate_sub.add_parser("status", help="Show the start gate state and current login account.")
+    p_gstatus = gate_sub.add_parser("status", help="Show the Neon start gate state.")
     p_gstatus.add_argument("--socket", default=None, help="Host socket path override.")
     p_gstatus.add_argument("--json", action="store_true", help="Emit structured JSON.")
 
     p_gclose = gate_sub.add_parser("close", help="Close the Neon start gate under I-3 caller identity.")
+    p_gclose.add_argument("--expected-version", type=int, default=None, help="Optional compare-and-set expected version (0 for first row).")
     p_gclose.add_argument("--socket", default=None, help="Host socket path override.")
     p_gclose.add_argument("--json", action="store_true", help="Emit structured JSON.")
 
     p_gopen = gate_sub.add_parser("open", help="Open the Neon start gate under I-3 caller identity.")
+    p_gopen.add_argument("--expected-version", type=int, default=None, help="Optional compare-and-set expected version (0 for first row).")
     p_gopen.add_argument("--socket", default=None, help="Host socket path override.")
     p_gopen.add_argument("--json", action="store_true", help="Emit structured JSON.")
 
@@ -591,7 +628,7 @@ def _build_parser() -> argparse.ArgumentParser:
 #   id=opc@oc_neon_switch.main,
 #   slice_labels=opc-neon-host,opc-session-lifecycle,opc-runtime-compat,
 #   kind=ast,
-#   comment=Neon account switch CLI on Room + I-3: quiet/check read only operator-named --session S or explicit --program-seats (Room.seat_holders(prefix='program:')) plus fixed NEON_LOGIN_PATH with zero /proc scans or prompt-open refusals; drain and gate close/open attest their caller strictly via I-3 session_identity with zero fallbacks.,
+#   comment=Neon account switch CLI on Room + I-3: quiet/check read only operator-named --session S or explicit --program-seats (Room.seat_holders(prefix='program:')) plus fixed NEON_LOGIN_PATH with zero /proc scans or prompt-open refusals; drain attests caller via I-3; gate status/open/close forwards full I-3 attestation env and optional --expected-version CAS to host neon_gate and formats §3.11 {state, version, set_at, set_by}.,
 # ]
 def main(
     argv: Sequence[str] | None = None,
