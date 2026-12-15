@@ -1,8 +1,8 @@
 [Unit]
-Description=Daily Workflowy archive at 19:00 UTC (opencode-companion oc.sh archive_schedule --apply)
+Description=Daily Workflowy archive at 19:00 UTC (opencode-companion oc.sh archive_daily --apply)
 
 [Timer]
-# Keep in sync with SLOT_UTC in oc_archive_schedule.py. No catch-up: the next run reports a missed slot.
+# Daily 19:00 UTC slot. No catch-up: the next run reports what remains.
 OnCalendar=*-*-* 19:00:00 UTC
 Persistent=false
 AccuracySec=1min
