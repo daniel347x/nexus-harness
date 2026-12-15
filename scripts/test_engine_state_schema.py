@@ -120,7 +120,7 @@ def test_three_tables_and_their_indexes():
             "cutover": ["id", "boot_id", "recorded_at"],
         }
         assert (len(expected_columns["programs"]), len(expected_columns["sessions"]),
-                len(expected_columns["messages"]), len(expected_columns["cutover"])) == (21, 48, 31, 3)
+                len(expected_columns["messages"]), len(expected_columns["cutover"])) == (21, 50, 31, 3)
 
         for table, want_cols in expected_columns.items():
             info = store.read(f"PRAGMA table_info({table})")
@@ -461,7 +461,7 @@ def test_old_build_refused_by_floors(tmp_path: Path, monkeypatch: pytest.MonkeyP
     try:
         raw = sqlite3.connect(path_a)
         raw.execute(
-            "UPDATE engine_schema SET version=3, min_writer_version=3, min_reader_version=3 WHERE name='state'"
+            "UPDATE engine_schema SET version=4, min_writer_version=4, min_reader_version=4 WHERE name='state'"
         )
         raw.commit()
         raw.close()
@@ -469,7 +469,7 @@ def test_old_build_refused_by_floors(tmp_path: Path, monkeypatch: pytest.MonkeyP
         with pytest.raises(StaleBuildError) as open_exc:
             Store.open(path_a)
         assert open_exc.value.schema_name == "state"
-        assert open_exc.value.disk_floor == 3 and open_exc.value.code_version == 2
+        assert open_exc.value.disk_floor == 4 and open_exc.value.code_version == 3
 
         with pytest.raises(StaleBuildError) as reader_exc:
             Store.reader(path_a, raise_on_stale=True)

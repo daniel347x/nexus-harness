@@ -3500,14 +3500,16 @@ def main(argv: list[str] | None = None) -> int:
     """Run one oc_seat command."""
     ap = build_parser()
     a = ap.parse_args(argv)
-    want_json = bool(getattr(a, "json", False)) and a.cmd in ("quick", "dispatch", "fork", "create", "resume")
+    want_receipt = (
+        bool(getattr(a, "json", False)) or oc_receipt._env_receipt_file() is not None
+    ) and a.cmd in ("quick", "dispatch", "fork", "create", "resume")
     rec: dict[str, Any] = {}
     try:
         if a.cmd in ("quick", "dispatch", "fork", "create", "resume"):
             rc = a.fn(a, receipt=rec)
         else:
             rc = a.fn(a)
-        if want_json:
+        if want_receipt:
             outcome = "ok" if rc == 0 else ("unknown" if rc == oc_backend.EXIT_UNKNOWN else "failed")
             err = None if rc == 0 else oc_receipt.make_error("operation_failed", f"exit {rc}")
             oc_receipt.emit_receipt(outcome, error=err, **rec)
@@ -3520,7 +3522,7 @@ def main(argv: list[str] | None = None) -> int:
         return 75
     except oc_backend.SeatError as e:
         rc = oc_backend.report(e)
-        if want_json:
+        if want_receipt:
             outcome = "unknown" if (e.lost or rc == oc_backend.EXIT_UNKNOWN) else "failed"
             oc_receipt.emit_receipt(outcome, error=oc_receipt.make_error(e), **rec)
         return rc
