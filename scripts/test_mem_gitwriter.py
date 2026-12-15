@@ -41,11 +41,11 @@ def test_busy_wait_times_out_queued_and_next_drain_commits(repo, tmp_path):
     req = _seed_req(mw, message="memory test")
     with repo.foreground():
         with pytest.raises(Queued) as exc_info:
-            mw.complete(req["id"], wait_s=0.05)
+            mw.complete(req["id"], wait=False)
         assert exc_info.value.request_id == req["id"]
         assert not (repo.path / "memory/README.md").exists()
     assert gitwriter.read_request(tmp_path / "state", req["id"])["state"] == "pending"
-    done = mw.complete(req["id"], wait_s=5.0)
+    done = mw.complete(req["id"], wait=True)
     assert done["state"] == "done" and done["commit"] == repo.head()
     assert names(repo, done["commit"]) == ["memory/README.md"]
 
@@ -85,107 +85,99 @@ def test_root_readme_is_permitted(repo, tmp_path):
     assert _paths(repo, {"README.md": b"updated root line"}) == ["README.md"]
 
 
-# seats
+def _done_request(state, name, rec):
+    folder = gitwriter.done_dir(state)
+    folder.mkdir(parents=True, exist_ok=True)
+    path = folder / name
+    path.write_text(json.dumps(rec), encoding="utf-8")
+    return path
+
+
+def test_corrupt_request_json_is_loudly_unreadable(tmp_path):
+    state = tmp_path / "state"
+    path = _done_request(state, "000000000001-bad.json",
+                         {"id": "bad", "seq": 1, "state": "pending", "created_at": 1})
+    path.write_text("{not json", encoding="utf-8")
+    with pytest.raises(gitwriter.RequestUnreadableError, match="request_unreadable"):
+        gitwriter.read_request(state, "bad")
+
+
+def test_prune_done_requests_uses_recorded_timestamps_only(tmp_path):
+    state = tmp_path / "state"
+    now = 1_800_000_000.0
+    old_ms = int((now - 2 * 86_400) * 1000)
+    very_old_ms = int((now - 8 * 86_400) * 1000)
+    new_ms = int((now - 60) * 1000)
+    _done_request(state, "000000000001-a.json", {"id": "a", "seq": 1, "state": "done", "finished_at": old_ms})
+    _done_request(state, "000000000002-b.json", {"id": "b", "seq": 2, "state": "done", "finished_at": new_ms})
+    _done_request(state, "000000000003-c.json", {"id": "c", "seq": 3, "state": "failed", "created_at": very_old_ms})
+    _done_request(state, "000000000004-d.json", {"id": "d", "seq": 4, "state": "failed", "created_at": new_ms})
+    _done_request(state, "000000000005-e.json", {"id": "e", "seq": 5, "state": "done"})
+    result = gitwriter.prune_done_requests(state, now=now)
+    assert result["pruned_done"] == 1 and result["pruned_failed"] == 1
+    assert [Path(path).name for path in result["missing_timestamp"]] == ["000000000005-e.json"]
+    assert result["unlink_errors"] == []
+    assert sorted(path.name for path in gitwriter.done_dir(state).iterdir()) == [
+        "000000000002-b.json", "000000000004-d.json", "000000000005-e.json"]
+
+
+# --- memory seats (C2 rebuild): every launch goes through the U2-P5 dispatcher seam.
+
 from memory import seats
 
 
-@pytest.mark.parametrize("kind", ["desk", "proxy", "claim-writer"])
-def test_start_seat_composes_live_prompt_labels_role_and_id(tmp_path, kind):
-    from claude_headless.context import RUNTIME
-
-    agents = tmp_path / "repo/agents/memory"
+def test_start_seat_dispatches_through_u2_p5_with_declared_row(tmp_path):
+    agents = tmp_path / "agents/memory"
     agents.mkdir(parents=True)
-    agent = agents / f"{kind}.md"
-    agent.write_text("You are the memory seat.\n")
-    calls = []
-    choices = []
-    receipt = {"execution_id": "cc-test", "generation": 1, "message_uuid": "message",
-               "acknowledged": True, "receipt": {"accepted": True}}
+    (agents / "desk.md").write_text("You are the memory seat.\n")
+    calls, policy = [], []
 
-    def start(**kwargs):
+    def dispatch(**kwargs):
         calls.append(kwargs)
-        return receipt
+        return {"session": "ses_desk", "message_id": "msg_1", "key": "memory:desk:fixture"}
 
-    def choice(**kwargs):
-        choices.append(kwargs)
-        return {"model": "claude-opus-5-5", "effort": "high"}
-
-    kwargs = dict(model="anthropic/claude-opus-5-5", effort="high", context_target=0.6,
-                  extra_labels={"run": "DK-20261202-111800", "desk": "Desk-014"},
-                  repo_root=tmp_path / "repo", start=start,
-                  new_execution_id=lambda: "cc-test", launch_choice=choice)
-    result = seats.start_seat(kind, tmp_path / "run", "Read this batch.", **kwargs)
-    assert result is receipt
-    assert choices == [{"model": "anthropic/claude-opus-5-5", "variant": "high"}]
-    assert calls == [{
-        "model": "claude-opus-5-5", "effort": "high",
-        "system_prompt": "You are the memory seat.\n\n\n---\n\n" + RUNTIME,
-        "prompt": f"You are the {kind} (session cc-test).\n\nRead this batch.",
-        "role": "worker", "cwd": str(tmp_path / "run"), "execution_id": "cc-test",
-        "context_target": 0.6,
-        "labels": {"kind": kind, "memory_role": kind, "lifetime_class": "job",
-                   "run": "DK-20261202-111800", "desk": "Desk-014"},
-    }]
-    agent.write_text("Updated at call time.")
-    seats.start_seat(kind, tmp_path / "run", lambda eid: f"Use --parent-seat {eid}.", **kwargs)
-    assert calls[-1]["system_prompt"] == "Updated at call time.\n\n---\n\n" + RUNTIME
-    assert "Use --parent-seat cc-test." in calls[-1]["prompt"]
-    assert "cc-test" not in calls[-1]["system_prompt"]
-    assert "message_uuid" not in calls[-1]
-    seats.start_seat(kind, tmp_path / "run", "Pinned first input.", message_uuid="11111111-2222-4333-8444-555555555555",
-                     **kwargs)
-    assert calls[-1]["message_uuid"] == "11111111-2222-4333-8444-555555555555"
+    receipt = seats.start_seat(
+        "desk", tmp_path / "run", "Read this batch.",
+        model="provider/model", repo_root=tmp_path,
+        resolve_backend=lambda target: "opencode",
+        check_policy=lambda **kwargs: policy.append(kwargs),
+        dispatch=dispatch,
+    )
+    assert receipt == {"execution_id": "ses_desk", "session": "ses_desk",
+                       "message_id": "msg_1", "key": "memory:desk:fixture",
+                       "deduped": False, "engine": "opencode"}
+    assert policy == [{"backend": "opencode", "row": "MGR_TOOL", "launcher": "memory.desk"}]
+    sent = calls[0]
+    assert sent["engine"] == "opencode" and sent["row"] == "MGR_TOOL" and sent["role"] == "worker"
+    assert sent["agent"] is None and sent["cwd"] == str(tmp_path / "run")
+    assert sent["target"] == 0.65 and sent["no_wait"] is True and sent["host"] is None
+    assert sent["body"]("ses_desk") == "You are the desk (session ses_desk).\n\nRead this batch."
+    assert sent["system_prompt"].startswith("This is a memory seat, not an ordinary quick worker.")
+    assert "You are the memory seat." in sent["system_prompt"]
+    assert "no Workflowy reporting socket is required" in sent["system_prompt"]
 
 
-def test_start_seat_propagates_start_failure(tmp_path):
+def test_start_seat_refuses_gpt_for_desk_and_proxy(tmp_path):
+    from oc_backend import SeatError
+
+    with pytest.raises(SeatError, match="forbids GPT"):
+        seats.start_seat("proxy", tmp_path / "run", "First message.",
+                         model="openai/gpt-5", repo_root=tmp_path,
+                         resolve_backend=lambda target: "opencode",
+                         check_policy=lambda **kwargs: None,
+                         dispatch=lambda **kwargs: {})
+
+
+def test_start_seat_propagates_dispatch_failure(tmp_path):
     class FakeSeatError(RuntimeError):
         pass
-
-    agent = tmp_path / "agents/memory/desk.md"
-    agent.parent.mkdir(parents=True)
-    agent.write_text("Desk prompt.")
 
     def fail(**kwargs):
         raise FakeSeatError("quota refused")
 
     with pytest.raises(FakeSeatError, match="quota refused"):
-        seats.start_seat("desk", tmp_path / "run", "First message.",
-                         model="anthropic/claude-opus-5-5", effort="xhigh", context_target=0.6,
-                         repo_root=tmp_path, start=fail, new_execution_id=lambda: "cc-failed",
-                         launch_choice=lambda **kw: {"model": "claude-opus-5-5", "effort": "xhigh"})
-
-
-@pytest.mark.parametrize(("who", "record", "expected"), [
-    ({"conversation": None, "kind": "unknown"}, None, "terminal"),
-    ({"conversation": "cc-manager", "kind": "manager", "backend": "claude"}, None, "manager"),
-    ({"conversation": "ses_manager", "kind": "manager", "backend": "opencode"}, None, "manager"),
-    ({"conversation": "cc-desk", "kind": "worker", "backend": "claude"},
-     {"labels": {"kind": "desk", "run": "DK-example"}}, "desk"),
-    ({"conversation": "cc-proxy", "kind": "worker", "backend": "claude"},
-     {"labels": {"kind": "proxy"}}, "proxy"),
-    ({"conversation": "cc-writer", "kind": "worker", "backend": "claude"},
-     {"labels": {"kind": "claim-writer"}}, "claim-writer"),
-    ({"conversation": "cc-other", "kind": "worker", "backend": "claude"},
-     {"labels": {"kind": "future-kind"}}, "future-kind"),
-    ({"conversation": "cc-missing", "kind": "worker", "backend": "claude"}, None, "other"),
-    ({"conversation": "cc-unlabelled", "kind": "worker", "backend": "claude"}, {}, "other"),
-    ({"conversation": "ses_worker", "kind": "worker", "backend": "opencode"},
-     {"labels": {"kind": "desk"}}, "other"),
-])
-def test_caller_categories_and_run_label(who, record, expected):
-    reads = []
-
-    def read(backend, cid):
-        reads.append((backend, cid))
-        return record
-
-    kwargs = {"identity_reader": lambda: who, "record_reader": read}
-    details = seats.caller_details(**kwargs)
-    assert details["category"] == expected
-    assert details["identity"] is who
-    assert details["run"] == ("DK-example" if expected == "desk" else None)
-    assert seats.caller_category(**kwargs) == expected
-    if who.get("conversation") and who.get("kind") != "manager" and who.get("backend") in ("claude", "opencode"):
-        assert reads == [(who["backend"], who["conversation"])] * 2
-    else:
-        assert reads == []
+        seats.start_seat("claim-writer", tmp_path / "run", "First message.",
+                         model="provider/model", repo_root=tmp_path,
+                         system_prompt="Seat prompt.",
+                         resolve_backend=lambda target: "opencode",
+                         check_policy=lambda **kwargs: None, dispatch=fail)

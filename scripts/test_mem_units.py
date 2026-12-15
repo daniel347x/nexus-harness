@@ -20,7 +20,7 @@ def systemd(tmp_path, monkeypatch):
     monkeypatch.setattr(units.grp, "getgrgid", lambda gid: SimpleNamespace(gr_name={2222: "staff"}[gid]))
     run_real = subprocess.run
 
-    def run(argv, *, capture_output, text, timeout):
+    def run(argv, *, capture_output, text):
         box.calls.append(tuple(argv))
         stdout = ""
         if argv[:2] == ["sudo", "-n"]:
@@ -80,8 +80,10 @@ def test_render_units_quotes_the_account_and_checkout(systemd, tmp_path, monkeyp
         assert 'checkout with space%%$$\\"/scripts/oc.sh"' in rendered[name]
         assert str(snap) not in rendered[name]
         assert "@" not in rendered[name]
-    assert ' mem ingest\nTimeoutStartSec=840\n' in rendered[units.UNITS[0]]
-    assert ' mem claims run --no-wait\nTimeoutStartSec=600\n' in rendered[units.UNITS[2]]
+    assert " mem ingest\n" in rendered[units.UNITS[0]]
+    assert "\nTimeoutStartSec=3600\n" in rendered[units.UNITS[0]]
+    assert " mem claims run --no-wait\n" in rendered[units.UNITS[2]]
+    assert "\nTimeoutStartSec=3600\n" in rendered[units.UNITS[2]]
     assert "OnCalendar=*:13/15\nPersistent=true\nAccuracySec=15s\n" in rendered[units.TIMERS[0]]
     # Hourly at :30 UTC, beside the claims day (from 12:30 UTC) of the run's done-today check.
     assert "OnCalendar=*-*-* *:30:00 UTC\nPersistent=true\nAccuracySec=15s\n" in rendered[units.TIMERS[1]]

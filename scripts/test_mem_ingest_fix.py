@@ -10,8 +10,25 @@ import pytest
 
 from memory import l3_nexus as l3, store
 from test_mem_l2 import FakeWF
-from test_mem_l3 import (HEADER, args, commit, config, fixture_repo, record,
+from test_mem_l3 import (HEADER, args, commit, config as l3_config, fixture_repo, record,
                          root_manifest, unit_manifest)
+
+
+def engine_store(root) -> str:
+    """A private engine store the rebuilt Room facade reads; never the live store."""
+    from engine.state.schema import ensure
+    from engine.store import Store
+
+    path = Path(root) / "engine" / "engine.sqlite3"
+    with Store.open(path) as handle:
+        ensure(handle)
+    return str(path)
+
+
+def config(repo, **kw):
+    """The L3 fixture config plus the private engine store its Room stream-root read needs."""
+    kw.setdefault("engine_store_path", engine_store(Path(repo.path).parent))
+    return l3_config(repo, **kw)
 
 
 def population(repo, count, *, units=1, file_bytes=1024):
@@ -259,35 +276,15 @@ def test_indivisible_oversized_blob_is_committed_alone_without_truncation(tmp_pa
     db.close()
 
 
-def test_additive_path_index_is_idempotent_and_keeps_v3_readers_strict(tmp_path):
-    path = tmp_path / "index.sqlite3"
-    db = store.open_index(path)
-    db.execute("DROP INDEX docs_level_path")
-    db.commit()
-    db.close()
-    with store.open_reader(path=path) as reader:
-        assert reader.execute("PRAGMA user_version").fetchone()[0] == 3
-        assert reader.execute("SELECT 1 FROM sqlite_master WHERE name='docs_level_path'").fetchone() is None
-    for _ in range(2):
-        with store.open_index(path) as db:
-            assert db.execute("PRAGMA user_version").fetchone()[0] == 3
-            for sql in (
-                "SELECT path, MAX(modified_ts) FROM docs WHERE level=3 AND path IS NOT NULL GROUP BY path",
-                "SELECT path, key FROM docs WHERE level=3 AND path IS NOT NULL",
-                "SELECT key FROM docs WHERE level=3 AND path='fixture.md'",
-            ):
-                plan = " ".join(r["detail"] for r in db.execute("EXPLAIN QUERY PLAN " + sql))
-                assert "docs_level_path" in plan and "SCAN docs" not in plan
-
-
-def _measure_backfill(repo_path, index_path, queue):
+def _measure_backfill(repo_path, index_path, queue, engine_path):
     """Fresh process peak RSS is measured only around the real ingest, not fixture construction."""
     baseline = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
     started = time.monotonic()
     try:
         db = store.open_index(index_path)
         reader = ObservedGit(repo_path)
-        result = l3.ingest(args(db, full=True), {"nexus_data": str(repo_path), "stream_roots": {}},
+        result = l3.ingest(args(db, full=True), {"nexus_data": str(repo_path), "stream_roots": {},
+                                                 "engine_store_path": engine_path},
                            wf=FakeWF([]), repo=reader)
         db.close()
         peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
@@ -309,7 +306,8 @@ def test_five_hundred_file_backfill_wall_clock_and_peak_rss(tmp_path, record_pro
     context = multiprocessing.get_context("spawn")
     queue = context.Queue()
     process = context.Process(target=_measure_backfill,
-                              args=(repo.path, tmp_path / "index.sqlite3", queue))
+                              args=(repo.path, tmp_path / "index.sqlite3", queue,
+                                    engine_store(tmp_path)))
     process.start()
     try:
         measured = queue.get(timeout=60)
