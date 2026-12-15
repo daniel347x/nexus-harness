@@ -66,7 +66,7 @@ def test_write_takes_one_module():
     assert MODULES == (
         "engine", "state", "seats", "desk", "alloc", "mark", "prog", "relay", "warm",
         "optimizer", "purge", "supervision", "operations", "dev_roots", "snapshots",
-        "login", "app",
+        "login", "app", "refusals",
     )
     assert ALLOWED_MODULE_PAIRS == frozenset({
         ("alloc", "state"),
@@ -406,11 +406,12 @@ def test_unknown_schema_name_refused(tmp_path):
 def test_retired_names_admitted_until_cutover(tmp_path):
     retired_entries = {name: ver for name, (ver, status) in SCHEMA_CODE_VERSIONS.items() if status == "retired"}
     assert len(retired_entries) == 23
-    # Both 12-12 w4e fixture schemas are admitted retired until 7c drops them; login & app landed (kept), neon_gate arrives later.
+    # Both 12-12 w4e fixture schemas are admitted retired until 7c drops them; login, app & refusals landed (kept), neon_gate arrives later.
     assert retired_entries["desk.w4e_fixture"] == 1
     assert retired_entries["mark.w4e_fixture"] == 1
     assert SCHEMA_CODE_VERSIONS["login"] == (1, "kept")
     assert SCHEMA_CODE_VERSIONS["app"] == (1, "kept")
+    assert SCHEMA_CODE_VERSIONS["refusals"] == (1, "kept")
     assert "neon_gate" not in SCHEMA_CODE_VERSIONS
 
     path = tmp_path / "retired.sqlite3"
@@ -446,8 +447,8 @@ def test_retired_names_admitted_until_cutover(tmp_path):
 
 def test_cutover_7a_runs_each_kept_schema(tmp_path):
     """P1 pending check activated in 2h: cutover.apply_7a runs every kept schema built on this branch
-    (18 non-engine kept schemas incl. state v5, desk v4, optimizer v1, supervision v1, purge v1,
-    dev_roots v1, snapshots v1, login v1, app v1, plus engine v11) idempotently with zero baton tables.
+    (19 non-engine kept schemas incl. state v5, desk v4, optimizer v1, supervision v1, purge v1,
+    dev_roots v1, snapshots v1, login v1, app v1, refusals v1, plus engine v11) idempotently with zero baton tables.
     Unbuilt locked schemas (neon_gate, proxy, operations) register in their merges."""
     from engine.state import cutover
 
@@ -458,11 +459,11 @@ def test_cutover_7a_runs_each_kept_schema(tmp_path):
     expected_non_engine_kept = {
         "state", "seats.forks", "desk", "alloc", "mark",
         "prog.records", "prog.boom", "prog.cards", "prog.reports",
-        "relay", "warm", "optimizer", "supervision", "purge", "dev_roots", "snapshots", "login", "app",
+        "relay", "warm", "optimizer", "supervision", "purge", "dev_roots", "snapshots", "login", "app", "refusals",
     }
     expected_kept = {k: v for k, (v, status) in SCHEMA_CODE_VERSIONS.items() if status == "kept"}
     assert set(first["kept_schemas"]) == expected_non_engine_kept == set(expected_kept) - {"engine"}
-    assert len(first["kept_schemas"]) == 18
+    assert len(first["kept_schemas"]) == 19
     assert first["engine_version"] == expected_kept["engine"] == 11
     assert first["engine_floors"] == [11, 10]
     for name in first["kept_schemas"]:
@@ -486,6 +487,7 @@ def test_cutover_7a_runs_each_kept_schema(tmp_path):
         assert rows["snapshots"] == (1, 1, 1)
         assert rows["login"][0] == 1
         assert rows["app"][0] == 1
+        assert rows["refusals"][0] == 1
         for baton in cutover.BATON_TABLES:
             assert not reader.table_exists(baton)
 
@@ -510,6 +512,7 @@ def test_kept_schema_steps_name_no_baton_table():
         "snapshots": ("engine.snapshots.schema", "SNAPSHOTS_SCHEMA"),
         "login": ("engine.login.schema", "LOGIN_SCHEMA"),
         "app": ("engine.app.schema", "APP_SCHEMA"),
+        "refusals": ("engine.refusals.schema", "REFUSALS_SCHEMA"),
     }
     kept_declared = {k for k, (_, status) in SCHEMA_CODE_VERSIONS.items() if status == "kept"}
     assert set(kept_on_branch) | {"warm"} == kept_declared
