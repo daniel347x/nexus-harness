@@ -112,7 +112,7 @@ def _read_warm_row(room: Room, session_id: str, *, tx: Any = None) -> dict[str, 
 #   id=oc-base-warm@arm,
 #   slice_labels=opc-host-store,opc-claude-seats,
 #   kind=ast,
-#   comment=Explicitly arm one open Claude session in warm_bases under Store.write('warm') with I-3 check_caller: sets max_age, until=now+max_age, and set_by, clearing released_at and released_by.,
+#   comment=Explicitly arm one open Claude session in warm_bases under Store.write('warm') after check_caller identity verification and Room.session(live=False) validation: upserts max_age, until=now+max_age, and set_by while clearing released_at and released_by (the sole re-entry after release).,
 # ]
 def arm(
     session_id: str,
@@ -158,7 +158,7 @@ def arm(
 #   id=oc-base-warm@release,
 #   slice_labels=opc-host-store,opc-claude-seats,
 #   kind=ast,
-#   comment=Durably release one Claude session in warm_bases under Store.write('warm') with I-3 check_caller: records released_at and released_by, surviving register_start until an explicit arm.,
+#   comment=Durably release one Claude session (open or close-requested) in warm_bases under Store.write('warm') after check_caller identity verification: inserts a legal release-only row with null max_age/until/set_by when none exists or updates only released_at and released_by on conflict, surviving register_start until an explicit arm.,
 # ]
 def release(
     session_id: str,
@@ -198,7 +198,7 @@ def release(
 #   id=oc-base-warm@register_start,
 #   slice_labels=opc-host-store,opc-claude-seats,
 #   kind=ast,
-#   comment=Post-start warm_bases writer for pre-pass starts (new session) and non-Manager forks (source session): checks I-3 caller identity (no_identity prints a notice and writes nothing; other refusals propagate), validates open Claude target via Room, and applies a CAS upsert WHERE released_at IS NULL preserving prior max_age.,
+#   comment=Post-start warm_bases writer for pre-pass starts (new session) and non-Manager forks (source session; ignores compatibility host/program/owner arguments): checks caller session identity (no_identity prints a notice and writes nothing; other refusals propagate), validates an open Claude target via Room.session(live=False), and applies a CAS upsert WHERE released_at IS NULL preserving prior max_age.,
 # ]
 def register_start(
     host: Any,
@@ -429,7 +429,7 @@ def _evaluate_session(room: Room, session_id: str, *, now: float) -> dict[str, A
 #   id=oc-base-warm@tick_one,
 #   slice_labels=opc-host-store,opc-claude-seats,
 #   kind=ast,
-#   comment=Evaluate one Claude session strictly through Room (warm_bases, waiting rings on held program: seat, program lifecycle, warm messages) under locked rev 18 steps 1-2, and when due send one keyed Mail.send notice (sender=job:oc-base-warm, delivery='queue', wake='now', key='warm:<S>:<prev_id>', attested_actor=True, act='warm_prompt') with zero supersedes and zero host calls.,
+#   comment=Evaluate one Claude session strictly through Room (warm_bases, Room.session live=False, Room.program lifecycle where only sealed stops, waiting rings on held program: seat, and job:oc-base-warm messages; does not read sessions.context_at) and when due (retained, no waiting/passing warm notice, and newest warm created_at absent or >= 50 min old) send one keyed Mail.send notice (sender=job:oc-base-warm, delivery='queue', wake='now', key='warm:<S>:<prev_id>', attested_actor=True, act='warm_prompt') with zero supersedes and zero host calls; tick() enumerates Room.warm_bases() union Claude Room.seat_holders(prefix='program:').,
 # ]
 def tick_one(
     session_id: str,
@@ -735,7 +735,7 @@ def _build_parser() -> argparse.ArgumentParser:
 #   id=oc-base-warm@main,
 #   slice_labels=opc-host-store,opc-claude-seats,
 #   kind=ast,
-#   comment=CLI for oc.sh base_warm on the one store: install/off manage the oc-base-warm system timer (rows stay), arm/release write warm_bases under I-3, status reads Room, and tick sends keyed warm prompts through Mail.send as job:oc-base-warm.,
+#   comment=CLI for oc.sh base_warm on engine.sqlite3: install/off manage the /etc/systemd/system oc-base-warm timer (no start deadline; warm_bases rows stay), arm/release write warm_bases with attested caller identity, status reads Room, and tick evaluates Room.warm_bases() union Claude Room.seat_holders(prefix='program:') and queues warm notices through Mail.send as job:oc-base-warm.,
 # ]
 def main(
     argv: Sequence[str] | None = None,

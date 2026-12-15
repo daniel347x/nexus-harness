@@ -1152,7 +1152,7 @@ def _admission_after_gap(host, eid, method, attempt, *, previous_generation=None
 #   id=oc-claude@start,
 #   slice_labels=opc-basic,opc-claude-seats,
 #   kind=ast,
-#   comment=Start a Claude session or native fork under oc_backend.start_lock and _admission_after_gap: runs account_admission, optional self-fork precheck, quota_guard (forwarding conductor_fork/RESEARCH.explain labels), launch_preconditions, and host.call('launch') with launch_refusal translation; delivers first input (or _start_manager_fork_input for self-forks) and registers fork-base warmth.,
+#   comment=Start a Claude session or native fork under oc_backend.start_lock and _admission_after_gap: runs account_admission, optional self-fork precheck, quota_guard (forwarding conductor_fork/RESEARCH.explain labels), launch_preconditions, and host.call('launch') with launch_refusal translation; delivers first input (or _start_manager_fork_input for self-forks) and calls oc_base_warm.register_start best-effort into warm_bases (warning without failing the start).,
 # ]
 def start(*, model: str, effort: str, system_prompt: str | None, prompt: str | Callable[[], str], role: str, cwd: str,
           socket: str | None = None, program: str | None = None, parent: str | None = None, agent: str | None = None,

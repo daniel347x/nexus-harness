@@ -1150,7 +1150,7 @@ def process_cpu(pid: int, expected: dict | None = None) -> dict:
 #   id=oc-engine@job_readings,
 #   slice_labels=opc-engine,opc-engine-check,
 #   kind=ast,
-#   comment=Read each JOBS service and its own or declared timer, reading journal runs only while that timer is active. Answer rows share one bounded probe per address, including all four Tailscale rows sharing one parallel Windows service/backend/Serve snapshot within TAILSCALE_WAIT. OpenCode CPU uses the answering or remembered PID.,
+#   comment=Read each JOBS service and its own or declared timer, reading journal runs only while that timer is active (note: unported JOBS still lists oc-base-warm with user=True, diverging from rebuilt oc_base_warm.install's /etc/systemd/system unit). Answer rows share one bounded probe per address, including all four Tailscale rows sharing one parallel Windows service/backend/Serve snapshot within TAILSCALE_WAIT. OpenCode CPU uses the answering or remembered PID.,
 # ]
 def job_readings(memory: dict | None = None) -> dict:
     """What systemd says of every job of JOBS → {unit: {service, timer, runs, positions}}: each unit's one reading

@@ -2250,7 +2250,7 @@ def record_process(
 #   id=engine.state.sessions@record_output,
 #   slice_labels=opc-data-map,opc-program-core,opc-seat-lifecycle,
 #   kind=ast,
-#   comment=Core host output-commit CAS enforcing the symmetrical two-case generation fence (active k vs pre-spawn-drain k=g-1): 0-row match writes nothing; matched commit updates read_offset, context, Claude model, coupled Neon messages pinned by passed_to+generation, error notices, and bound X13.,
+#   comment=Core host output-commit CAS enforcing the symmetrical two-case generation fence (active k vs pre-spawn-drain k=g-1): 0-row match writes nothing; matched commit updates read_offset, context_tokens, context_window, context_at, Claude model, coupled Neon messages pinned by passed_to+generation, error notices, and bound X13 hooks (zero production host callers wired yet; Claude host still writes its legacy last_completed_model_call record).,
 # ]
 def record_output(
     tx: Any,

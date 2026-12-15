@@ -1581,7 +1581,7 @@ class NativeSession:
     #   id=opc@NativeSession.project,
     #   slice_labels=opc-claude-seats,opc-claude-host-sessions,
     #   kind=ast,
-    #   comment=Project primary state, receipts, results, billing init, active task inputs, and rate_limit_event frames directly onto host.sqlite3 sessions: rate_limit_event stamps last_rate_limit_{info,cursor,at=time.time(),account,generation} (gated on annual_initialize/financial_route_attention; cleared on annual apiKeySource!=none) and triggers quota_lockout during api_retry.,
+    #   comment=Project primary state, receipts, results, billing init, active task inputs, completed assistant model-call usage (calling completed_call to stamp last_completed_model_call and fork_first_call with preserved measured_at on duplicate message_id or time.time() onto the legacy host record only; not yet connected to core engine.sqlite3 sessions.record_output context_at), and rate_limit_event frames onto the legacy host sessions record (stamping last_rate_limit_* gated on annual_initialize/financial_route_attention and triggering quota_lockout during api_retry).,
     # ]
     def project(self, event, text, cursor):
         from .accounts import ANNUAL_OAUTH
