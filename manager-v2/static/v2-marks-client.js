@@ -171,7 +171,7 @@
   //   id=opc-v2@createMarksClient,
   //   slice_labels=opc-v2,opc-v2-reader,opc-v2-conversation,opc-v2-rounds,opc-marks,
   //   kind=ast,
-  //   comment=Single in-memory browser client over /api/v2/{marks,rounds,managers,notes,decisions} with subscriber fan-out (replacing cross-iframe postMessage sync between conversation and rounds), accurate received/status error classification for C8 note retries, shared floating tag-picker popover, shared C8 standalone inline note editor, and HTTP 503 availability tracking with zero blind mutations.,
+  //   comment=Single in-memory browser client over /api/v2/{marks,rounds,managers,notes,decisions} with subscriber fan-out (replacing cross-iframe postMessage sync between conversation and rounds), accurate received/status error classification for C8 note retries, shared floating tag-picker popover with Escape focus return to its opener, shared C8 standalone inline note editor, and HTTP 503 availability tracking with zero blind mutations.,
   // ]
   function createMarksClient({ baseUrl = '', fetchImpl = null, doc = typeof document !== 'undefined' ? document : null, onExternalNotify = null } = {}) {
     const doFetch = fetchImpl || ((...args) => globalThis.fetch(...args));
@@ -430,7 +430,9 @@
         });
         doc.addEventListener('keydown', e => {
           if (e.key === 'Escape' && popoverEl && !popoverEl.hidden) {
+            const anchorEl = popoverTarget?.anchorEl;
             closeTagPopover();
+            anchorEl?.focus({ preventScroll: true });
           }
         });
       }

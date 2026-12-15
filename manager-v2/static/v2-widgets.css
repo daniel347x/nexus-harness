@@ -67,6 +67,7 @@
   color: inherit;
 }
 
+.v2-mount[hidden],
 .v2-mount [hidden] {
   display: none !important;
 }
