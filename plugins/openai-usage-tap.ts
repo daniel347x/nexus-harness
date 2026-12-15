@@ -8,7 +8,7 @@
  * Emits only what the hook delivers or "not known" (zero hot-load ctx.session.get recovery lookup, zero silent catches).
  */
 import { createHash, randomUUID } from "node:crypto"
-import { appendFile, mkdir, readFile } from "node:fs/promises"
+import { appendFile, link, mkdir, open, readFile, unlink } from "node:fs/promises"
 import { homedir } from "node:os"
 import { join } from "node:path"
 import { isProxyUrl, loadProxyWireContract, loadTransportRoutes } from "./companion-schema.ts"
@@ -145,13 +145,100 @@ function nativeAdmission(event: any) {
   }
 }
 
+export interface ProcessWitnessOptions {
+  procStatPath?: string
+  bootIdPath?: string
+  pid?: number
+}
+
+export interface ProcessWitness {
+  pid: number
+  pid_start: number
+  boot_id: string
+}
+
+/** Capture whole OS I-9 witness (pid, pid_start, boot_id) from /proc/self/stat and boot_id; throws on failure. */
+export async function captureProcessWitness(options: ProcessWitnessOptions = {}): Promise<ProcessWitness> {
+  const statPath = options.procStatPath ?? "/proc/self/stat"
+  const bootIdPath = options.bootIdPath ?? "/proc/sys/kernel/random/boot_id"
+  const pid = options.pid ?? process.pid
+  if (!Number.isInteger(pid) || pid <= 0) {
+    throw new Error(`openai-usage-tap: invalid process pid ${String(pid)}`)
+  }
+  const [statText, bootText] = await Promise.all([readFile(statPath, "utf8"), readFile(bootIdPath, "utf8")])
+  const end = statText.lastIndexOf(")")
+  if (end < 0 || statText.slice(end + 1, end + 2) !== " ") {
+    throw new Error(`openai-usage-tap: malformed process stat at ${statPath}`)
+  }
+  const fields = statText.slice(end + 2).trim().split(/\s+/)
+  if (fields.length < 20) {
+    throw new Error(`openai-usage-tap: incomplete process stat at ${statPath}`)
+  }
+  const rawStart = fields[19]
+  if (!/^\d+$/.test(rawStart)) {
+    throw new Error(`openai-usage-tap: non-numeric start_ticks at ${statPath}: ${rawStart}`)
+  }
+  const pidStart = Number(rawStart)
+  if (!Number.isSafeInteger(pidStart) || pidStart < 0) {
+    throw new Error(`openai-usage-tap: invalid start_ticks at ${statPath}: ${rawStart}`)
+  }
+  const bootId = bootText.trim()
+  if (!bootId) {
+    throw new Error(`openai-usage-tap: empty kernel boot_id at ${bootIdPath}`)
+  }
+  return { pid, pid_start: pidStart, boot_id: bootId }
+}
+
+/** Write immutable <nativeEpoch>/owner.json once atomically (tmp + fsync + hardlink); existing file wins untouched. */
+async function writeImmutableOwnerWitness(
+  directory: string,
+  epoch: string,
+  options: ProcessWitnessOptions = {},
+): Promise<void> {
+  const witness = await captureProcessWitness(options)
+  const ownerPath = join(directory, "owner.json")
+  const tmpPath = join(directory, `.owner.json.${process.pid}.${randomUUID()}.tmp`)
+  const payload =
+    JSON.stringify({
+      schema: 1,
+      native_epoch: epoch,
+      pid: witness.pid,
+      pid_start: witness.pid_start,
+      boot_id: witness.boot_id,
+      created_at: new Date().toISOString(),
+    }) + "\n"
+  const handle = await open(tmpPath, "wx")
+  try {
+    await handle.writeFile(payload, "utf8")
+    await handle.sync()
+  } finally {
+    await handle.close()
+  }
+  try {
+    await link(tmpPath, ownerPath)
+  } catch (error: any) {
+    if (error?.code !== "EEXIST") throw error
+  } finally {
+    try {
+      await unlink(tmpPath)
+    } catch (error: any) {
+      if (error?.code !== "ENOENT") throw error
+    }
+  }
+}
+
 // @beacon[
 //   id=opc-stream@subscribeNative,
 //   slice_labels=opc-basic,opc-proxy-plugins,
 //   kind=ast,
-//   comment=One process observer drains scalar intake to fixed stream-native root (explicit test root only), emits only hook-delivered facts without hot-load ctx.session.get recovery lookups, and surfaces every writer or subscriber error visibly.,
+//   comment=One process observer atomically writes immutable <nativeEpoch>/owner.json carrying whole I-9 (pid, pid_start, boot_id) + created_at before first .jsonl append, drains scalar intake to fixed stream-native root (explicit test root only), emits only hook-delivered facts without hot-load ctx.session.get recovery lookups, and surfaces every writer or subscriber error visibly.,
 // ]
-function subscribeNative(generation: string, pluginHash: string, nativeRoot: string = DEFAULT_NATIVE_ROOT) {
+function subscribeNative(
+  generation: string,
+  pluginHash: string,
+  nativeRoot: string = DEFAULT_NATIVE_ROOT,
+  witnessOptions?: ProcessWitnessOptions,
+) {
   const directory = join(nativeRoot, nativeEpoch)
   const file = join(directory, generation + ".jsonl")
   const owners = new Map<object, any>()
@@ -161,6 +248,7 @@ function subscribeNative(generation: string, pluginHash: string, nativeRoot: str
   const pending: Record<string, unknown>[] = []
   let sequence = 0
   let writing = false
+  let ownerWritten = false
   let stopped = false
   let state = "observing"
   let writerFailed = false
@@ -190,6 +278,10 @@ function subscribeNative(generation: string, pluginHash: string, nativeRoot: str
     writing = true
     try {
       await mkdir(directory, { recursive: true })
+      if (!ownerWritten) {
+        await writeImmutableOwnerWitness(directory, nativeEpoch, witnessOptions)
+        ownerWritten = true
+      }
       while (pending.length) {
         const fact = pending.shift()!
         await appendFile(file, JSON.stringify(fact) + "\n")
@@ -463,12 +555,20 @@ function subscribeNative(generation: string, pluginHash: string, nativeRoot: str
   return observer
 }
 
-export async function setupOpenAIUsageTap(ctx: any, options: { nativeRoot?: string } = {}) {
+export async function setupOpenAIUsageTap(
+  ctx: any,
+  options: { nativeRoot?: string; witnessOptions?: ProcessWitnessOptions } = {},
+) {
   const pluginHash = createHash("sha256").update(await readFile(new URL(import.meta.url))).digest("hex")
   const publisher = await ctx.rpc.register(HANDOFF_RPC, {})
   const native =
     globalState[OBSERVER] ??
-    (globalState[OBSERVER] = subscribeNative(randomUUID(), pluginHash, options.nativeRoot ?? DEFAULT_NATIVE_ROOT))
+    (globalState[OBSERVER] = subscribeNative(
+      randomUUID(),
+      pluginHash,
+      options.nativeRoot ?? DEFAULT_NATIVE_ROOT,
+      options.witnessOptions,
+    ))
   let cleanup: () => Promise<void>
   try {
     cleanup = native.attach(ctx, publisher)
