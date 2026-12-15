@@ -1,219 +1,527 @@
 #!/usr/bin/env python3
-"""Record a stop through the fenced bookkeeping owner and, for a context hand-over, seat its successor."""
+"""oc_handoff.py — Destination 2 cutover Conductor handoff (Design §10.2, Core X11, Desk D-648 point 2).
+
+    oc.sh handoff "[ap:P]" --covers M-<n> --model <provider/model> --variant <level> [--note-file F]
+
+Exact 6-step act:
+  1. Pre-effect refusals (nothing written): caller is one I-3 session holding `program:[ap:P]`
+     (refuses none or several identities), `--model` and `--variant` both given and `--model` has
+     an exact entry in the provider model catalog, `lifecycle == 'open'`, `excluded_families` is
+     recorded, and Core X11 (`sessions.x11_admit_request`) admits `--model` across all three
+     engines (claude, opencode, antigravity — zero engine-name refusal, zero baton check, reads NO
+     program `kind`).
+  2. Outgoing stop: `sessions.stop(store, caller=outgoing, covers=M, kind="handoff")`.
+  3. Start successor with NO input (`role='conductor'`, `parent=outgoing`, `seat=program:[ap:P]`,
+     `holds_seat=0`): on protected Claude awaits host first-generation confirmation + supported
+     route readback + alive process + admitted stored model (zero timeout); on protected Neon
+     verifies immutable setup receipt `sessions.model == requested_model` + alive process; on
+     protected OpenCode verifies `requested_model` via Core X11. Any failure closes successor via
+     Core I-8 and refuses, leaving outgoing seated.
+  4. ONE `sessions.seat(case 1, handoff_close_outgoing=True, first_input=M1[key=f"handoff:{succ}"],
+     protected_proof=...)` transaction running `x11_prove_protected_seating` CAS, carries, and
+     outgoing `close_requested_at`. A losing concurrent act or CAS failure closes its successor via
+     I-8 and refuses.
+  5. Desk D-648 point 2 delivery watch: `oc_seat.await_first_input_delivery` on successor's `M1`
+     (read-only, zero timer/poll) and receipt output.
+  6. Outgoing engine stop via I-8 (`wait_for_no_passing` + stop using `Room.session(outgoing)["engine"]`).
+"""
 from __future__ import annotations
 
 import argparse
-import asyncio
 import json
 import sys
 from pathlib import Path
+from typing import Any, Mapping
 
-from conductor_bookkeeping import (
-    BookkeepingError, BookkeepingRuntime, _journal_values, execute_handoff, parse_handoff_file, plan_handoff,
-)
-from engine.store import ProgNotMigrated
+HERE = Path(__file__).resolve().parent
+if str(HERE) not in sys.path:
+    sys.path.insert(0, str(HERE))
 
-
-def parser():
-    command = argparse.ArgumentParser(description=__doc__)
-    command.add_argument("program", help="The existing program root")
-    command.add_argument("--file", required=True, help="Absolute path to the small UTF-8 hand-over request, or - "
-                                                       "for stdin")
-    command.add_argument("--dry-run", action="store_true", help="Print a concise read-only plan summary (full JSON with --json); write and start nothing")
-    command.add_argument("--json", action="store_true", help="Print the same plan or receipt as JSON")
-    return command
-
-
-async def run(args, *, runtime=None):
-    """The executor checks the old caller's program hold before any stop, tidy or successor effect."""
-    if args.file != "-":
-        path = Path(args.file)
-        if not path.is_absolute():
-            raise BookkeepingError("--file must be an absolute path to the UTF-8 hand-over request, or - for stdin.")
-    try:
-        from oc_common import read_text_source
-        request = parse_handoff_file(read_text_source(args.file, strip=False), args.program)
-    except (OSError, UnicodeError, SystemExit) as error:
-        raise BookkeepingError(f"The hand-over request could not be read: {error}") from error
-    async def carry(owner):
-        operation = plan_handoff if args.dry_run else execute_handoff
-        return await operation(args.program, request, runtime=owner)
-    if runtime is not None:
-        return await carry(runtime)
-    # SealClient is the existing oc_common.WorkflowyHTTP client: fresh connection per request
-    # and no SDK SSE cap, so the complete archive-inclusive inventory reads above the 16 MiB
-    # reply limit and the client survives idle gaps across the self-resume subprocess
-    # (the oc_archive_daily.daily and oc_view_run.owner precedents).
-    from oc_seal import SealClient as Workflowy
-    async with Workflowy() as wf:
-        runtime = BookkeepingRuntime(wf)
-        runtime.engine_authority = True
-        return await carry(runtime)
+import gpt62_launch_guard  # noqa: E402
+import oc_backend  # noqa: E402
+import oc_client  # noqa: E402
+import oc_launch  # noqa: E402
+import oc_receipt  # noqa: E402
+import oc_seat  # noqa: E402
+from engine import identity  # noqa: E402
+from engine.identity import IdentityRefused  # noqa: E402
+from engine.room import Room  # noqa: E402
+from engine.state import StateRefused, sessions as state_sessions  # noqa: E402
+from engine.store import Store, StoreError  # noqa: E402
 
 
-def _fmt_sizes(sizes):
-    state = (sizes or {}).get("state") or {}
-    before, after = state.get("bytes_before_tidy"), state.get("bytes_after_tidy")
-    basis = state.get("after_basis") or "projected"
-    handle = state.get("handle") or "?"
-    line = f"State: {handle} · {before} → {after} B ({basis})"
-    prefixes = (sizes or {}).get("open_unit_prefixes") or []
-    if prefixes:
-        parts = [
-            f"{p['unit']} ({p['prefix']} {p['bytes']} B)" if p.get("prefix") else f"{p['unit']} (no PREFIX)"
-            for p in prefixes
-        ]
-        line += " · prefixes: " + ", ".join(parts)
-    return line
-
-
-def _render_dry_run(plan):
-    from oc_binding import row_session_id
-    session = _journal_values(plan.get("session") or {})
-    num = session.get("number")
-    num_s = f"-{int(num):03d}" if num is not None else "?"
-    sid = row_session_id(session) or "?"
-    st_state = session.get("state") or "?"
-    occasion = (plan.get("input") or {}).get("occasion") or "?"
-    profile = ((plan.get("context") or {}).get("policy") or {}).get("profile") or "?"
-    lines = [
-        "Dry run: no effects.",
-        f"Program: {plan['program']} · state {plan['state']['handle']} · session {num_s} ({sid}, {st_state}) · {occasion} · profile {profile}",
-    ]
-    exp = plan.get("export") or {}
-    st_before = (plan.get("state") or {}).get("value") or {}
-    st_after = (plan.get("state_plan") or {}).get("after") or {}
-    ver = (f" · v{st_before.get('version')} → v{st_after.get('version')}"
-           if "version" in st_before or "version" in st_after else "")
-    sha = f" · export {exp['sha256'][:12]}" if exp.get("sha256") else ""
-    lines.append(_fmt_sizes(plan.get("sizes")) + ver + sha)
-
-    inv_map = (plan.get("inventory") or {}).get("inventory") or {}
-    sp = plan.get("state_plan") or {}
-    unreviewed = list(sp.get("unreviewed_arrivals") or [])
-    retired = [r for r in (sp.get("retired") or []) if r.get("class") != "record"]
-    kept = max(0, len(inv_map) - len(retired) - len(unreviewed))
-    tidy_detail = f"{kept} kept · {len(retired)} retired" + (f" · {len(unreviewed)} unreviewed" if unreviewed else "")
-    lines.append(f"Tidy: {len(inv_map)} items ({tidy_detail})" if inv_map else "Tidy: 0 items")
-    if unreviewed:
-        missing = {key: inv_map[key] for key in unreviewed if key in inv_map}
-        lines.append("Tidy unreviewed: " + json.dumps(missing, ensure_ascii=False))
-
-    log_b = len((plan.get("log") or "").encode("utf-8"))
-    rep_b = len((plan.get("report_note") or "").encode("utf-8"))
-    hum_b = len((plan.get("human_note") or "").encode("utf-8"))
-    rep_mode = f"continue {plan['existing_report']['handle']}" if plan.get("existing_report") else "new"
-    lines.append(f"Pages: log {log_b} B · report ({rep_mode}) {rep_b} B · human {hum_b} B")
-
-    parts = []
-    reg = plan.get("registry_link") or {}
-    if reg.get("number") is not None:
-        parts.append(f"row -{int(reg['number']):03d} → report" + (" · close" if reg.get("close_after_link") else ""))
-    card = plan.get("card") or {}
-    card_s = ", ".join(f"{k} ({len(str(v).encode('utf-8'))} B)" for k, v in card.items()) if card else "none"
-    parts.append(f"card: {card_s}")
-    html = plan.get("html_link") or {}
-    if isinstance(html.get("command"), list) and len(html["command"]) >= 3:
-        parts.append(f"html: {html['command'][2]}")
-    if plan.get("tethers"):
-        parts.append(f"tethers: {len(plan['tethers'])}")
-    if plan.get("development_artifacts"):
-        parts.append(f"artifacts: {len(plan['development_artifacts'])}")
-    if plan.get("halt_pins"):
-        parts.append(f"halt pins: {len(plan['halt_pins'])}")
-    lines.append("Links/card: " + " · ".join(parts))
-
-    sr = plan.get("self_resume") or {}
-    sf = plan.get("startup_facts") or {}
-    if "noop" in sr:
-        lines.append(f"Self-resume: none ({sr['noop']})")
+def _parse_covers(value: int | str) -> int:
+    """Parse `M-<n>` or positive integer `<n>` strictly."""
+    if isinstance(value, bool):
+        raise oc_backend.SeatError("❌ invalid_argument: --covers must be M-<n> or a positive integer", oc_backend.EXIT_ERROR, code="invalid_argument")
+    if isinstance(value, int):
+        mid = value
     else:
-        succ_num = sf.get("successor_number")
-        succ_s = f"-{int(succ_num):03d}" if succ_num is not None else "?"
-        seat = sr.get("successor") or {}
-        seat_s = ""
-        if seat:
-            seat_s = f" · seat {seat.get('model') or 'inherit'}" + (f"#{seat['variant']}" if seat.get("variant") else "")
-        unres = len(sf.get("unresolved") or [])
-        carried = len(((sf.get("return_observations") or {}).get("carried_ids") or []))
-        lines.append(f"Self-resume: exit {sr.get('raw_exit')} · successor {succ_s}{seat_s} · {unres} unresolved · {carried} carried returns")
-        if sr.get("raw_exit") != 0 and sr.get("output"):
-            lines.append(sr["output"])
+        text = str(value or "").strip()
+        if text[:2].lower() == "m-" and text[2:].isdigit():
+            mid = int(text[2:])
+        elif text.isdigit():
+            mid = int(text)
+        else:
+            raise oc_backend.SeatError(
+                f"❌ invalid_argument: --covers must be M-<n> or a positive integer, got {value!r}",
+                oc_backend.EXIT_ERROR,
+                code="invalid_argument",
+            )
+    if mid < 1:
+        raise oc_backend.SeatError(
+            f"❌ invalid_argument: --covers must be positive, got {value!r}",
+            oc_backend.EXIT_ERROR,
+            code="invalid_argument",
+        )
+    return mid
 
-    steps = plan.get("steps") or []
-    lines.append(f"Effects ({len(steps)}): " + " → ".join(steps))
-    return "\n".join(lines)
+
+def _require_model_in_catalog(model: str, catalog: Mapping[str, Any] | None) -> None:
+    """Design §10.2 step 1: `--model` must have an exact entry in the provider model catalog."""
+    if not isinstance(catalog, Mapping) or not isinstance(catalog.get("models"), Mapping):
+        raise oc_backend.SeatError(
+            f"❌ not_proved: provider model catalog is absent; cannot verify {model!r}",
+            oc_backend.EXIT_ERROR,
+            code="not_proved",
+        )
+    entry = catalog["models"].get(model)
+    if not isinstance(entry, Mapping) or not isinstance(entry.get("family"), str) or not entry["family"].strip():
+        raise oc_backend.SeatError(
+            f"❌ model_not_in_catalog: model {model!r} is absent from provider model catalog",
+            oc_backend.EXIT_ERROR,
+            code="model_not_in_catalog",
+        )
 
 
-def render(receipt):
-    if "outcome" not in receipt:
-        return _render_dry_run(receipt)
-    produce = receipt.get("produce") or {}
-    handles = ["Receipt: " + (produce.get("receipt") or "Publication is pending.")]
-    if produce.get("report"):
-        handles.append("Report: " + produce["report"])
-    if produce.get("human"):
-        handles.append("Human: " + produce["human"])
-    lines = [
-        f"Conductor hand-over: {receipt['outcome']} · {receipt['operation']}",
-        " · ".join(handles),
-        "Journal: " + receipt["journal"],
-    ]
-    if receipt.get("sizes"):
-        lines.append(_fmt_sizes(receipt["sizes"]))
-    tidy_inv = (receipt.get("tidy_inventory") or {}).get("inventory") or {}
-    if tidy_inv:
-        lines.append(f"Tidy: {len(tidy_inv)} reviewed")
-    observations = receipt.get("observations", {})
-    lines.append("Return observations: " + observations.get("path", "The path is not yet available."))
-    if observations.get("ids"):
-        lines.append("Emitted or updated ids: " + ", ".join(observations["ids"]))
-    lines += observations.get("limitations", [])
-    successor = receipt.get("successor", {})
-    bound = successor.get("status") == "bound"
-    if bound:
-        lines.append(f"Successor seated: -{successor['number']:03d} ({successor['target']}); ignition and binding established.")
-    elif successor.get("target"):
-        lines.append(f"Successor evidence: {successor['target']} · phase {successor.get('phase', 'unknown')}; reconcile this session.")
-    if not bound:
-        if "raw_exit" in successor:
-            lines.append(f"Self-resume raw exit: {successor['raw_exit']}")
-        if successor.get("output"):
-            lines += ["Self-resume owner output:", successor["output"]]
-    if successor.get("error"):
-        lines.append("Self-resume reconciliation: " + successor["error"])
-    for name, value in receipt.get("pending", {}).items():
-        lines.append(f"Unfinished effect {name}: {value['message']}")
-    if receipt.get("manual_resume"):
-        lines += ["No successor session was created, as established by the launch evidence. Open a fresh session and paste:",
-                  receipt["manual_resume"]]
-    lines.append(receipt["next"])
-    return "\n".join(lines)
+def _stop_engine_process(session_id: str, engine: str, *, host: Any = None) -> None:
+    """Ask the recorded engine to stop `session_id` (Core I-8 engine step)."""
+    if engine == "opencode":
+        oc_client.oc_interrupt(session_id)
+    else:
+        conn = host if host is not None else oc_backend.connect(require_seats=False, wait=True)
+        conn.call("stop_session", session=session_id, engine=engine)
+
+
+def _close_successor_on_failure(
+    store: Store,
+    *,
+    successor_id: str,
+    successor_engine: str,
+    caller_id: str,
+    env: Mapping[str, Any] | None,
+    host: Any = None,
+) -> dict[str, Any]:
+    """Close an unseated/unconfirmed/losing successor via Core I-8 without spoofing any actor."""
+    closed_row = False
+    close_error: str | None = None
+    try:
+        with store.write("state") as tx:
+            state_sessions.request_close(tx, session=successor_id, by=caller_id, env=env)
+        closed_row = True
+        state_sessions.wait_for_no_passing(store, session=successor_id)
+    except (StateRefused, StoreError) as exc:
+        close_error = f"{getattr(exc, 'code', type(exc).__name__)}: {exc}"
+    try:
+        _stop_engine_process(successor_id, successor_engine, host=host)
+    except Exception:  # noqa: BLE001 — best-effort engine stop after refusal
+        pass
+    return {"closed_row": closed_row, "close_error": close_error}
+
+
+def _handoff_m1_body(program: str, seat_number: int, note_text: str | None) -> str:
+    """Compose Design §10.2 step 4's exact M1 opening plus optional verbatim note text."""
+    opening = (
+        f"You are Conductor -{int(seat_number):03d} of {program}. "
+        "Your program keeps your continuation in its own record "
+        "(its ConductorState page, or its root's quick_state block): read it first; "
+        "it says how your program runs. "
+        "What is in flight, what you wait on and what reached you are in Room: "
+        f'oc.sh room program "{program}".'
+    )
+    if note_text:
+        return f"{opening}\n\n{note_text}"
+    return opening
+
+
+def execute_handoff(
+    *,
+    program: str,
+    covers: int | str,
+    model: str | None,
+    variant: str | None,
+    note_file: str | None = None,
+    note_text: str | None = None,
+    allow_gpt62: bool = False,
+    no_wait: bool = False,
+    store: Store | None = None,
+    room: Room | None = None,
+    host: Any = None,
+    catalog: Mapping[str, Any] | None = None,
+    env: Mapping[str, Any] | None = None,
+    now: float | None = None,
+) -> dict[str, Any]:
+    """Execute Design §10.2's exact 6-step C7 Conductor handoff with Core X11 and Desk D-648 point 2."""
+    # ---- Step 1: Pre-effect refusals (nothing written)
+    prog_id = oc_launch.canonical_program(program)
+    covers_id = _parse_covers(covers)
+
+    # I-3 single-session caller identity (refuses none or several identities before any effect).
+    try:
+        caller_id = identity.session_identity(env)
+    except IdentityRefused as err:
+        raise oc_backend.SeatError(f"❌ {err.code}: {err.message}", oc_backend.EXIT_ERROR, code=err.code) from None
+
+    # Required --model and --variant; ONE backend_for call; exact catalog entry required.
+    succ_engine, choice, canonical_model, variant_str = oc_launch._resolve_model_and_engine(
+        model, variant, allow_gpt62=allow_gpt62
+    )
+    eff_catalog = oc_seat.load_provider_catalog() if catalog is None else catalog
+    _require_model_in_catalog(canonical_model, eff_catalog)
+
+    # Read optional --note-file verbatim before any effect.
+    effective_note = note_text
+    if note_file is not None:
+        effective_note = oc_seat.read_text_source(note_file, strip=False, allow_empty=True)
+
+    target_store, target_room, owned = oc_launch._open_store_and_room(store=store, room=room)
+    try:
+        # Verify caller holds program:[ap:P] and read outgoing session's engine from its row.
+        seat_name = f"program:{prog_id}"
+        seat_ans = target_room.seat(seat_name)
+        if not isinstance(seat_ans, dict) or seat_ans.get("ok") is not True:
+            err = (seat_ans or {}).get("error") if isinstance(seat_ans, dict) else {}
+            code = (err or {}).get("code") or "room_error"
+            raise oc_backend.SeatError(
+                f"❌ {code}: {(err or {}).get('message') or f'could not read {seat_name}'}",
+                oc_backend.EXIT_ERROR,
+                code=code,
+            )
+        seat_data = seat_ans["data"]
+        if seat_data.get("status") != "held" or seat_data.get("holder") != caller_id:
+            raise oc_backend.SeatError(
+                f"❌ no_authority: caller {caller_id!r} does not hold {seat_name} (holder: {seat_data.get('holder')!r})",
+                oc_backend.EXIT_ERROR,
+                code="no_authority",
+            )
+        if seat_data.get("close_requested_at") is not None:
+            raise oc_backend.SeatError(
+                f"❌ close_requested: caller {caller_id!r} already has close requested",
+                oc_backend.EXIT_ERROR,
+                code="close_requested",
+            )
+        outgoing_row = oc_seat._require_room_session(target_room, caller_id, live=False)
+        outgoing_engine = outgoing_row["engine"]
+
+        # Read program lifecycle & excluded_families ONLY (NEVER calls Room.program_kind or reads kind!).
+        prog_ans = target_room.program(prog_id, live=False)
+        if not isinstance(prog_ans, dict) or prog_ans.get("ok") is not True:
+            err = (prog_ans or {}).get("error") if isinstance(prog_ans, dict) else {}
+            code = (err or {}).get("code") or "no_program"
+            if code == "not_found":
+                code = "no_program"
+            raise oc_backend.SeatError(
+                f"❌ {code}: {(err or {}).get('message') or f'program {prog_id} has no row'}",
+                oc_backend.EXIT_ERROR,
+                code=code,
+            )
+        prog_row = prog_ans["data"]
+        lifecycle = prog_row.get("lifecycle")
+        if lifecycle == "sealed":
+            raise oc_backend.SeatError(
+                f"❌ sealed: program {prog_id} is sealed; handoff refused before any effect",
+                oc_backend.EXIT_ERROR,
+                code="sealed",
+            )
+        if lifecycle != "open":
+            raise oc_backend.SeatError(
+                f"❌ program_not_open: program {prog_id} lifecycle is {lifecycle!r}, not 'open'",
+                oc_backend.EXIT_ERROR,
+                code="program_not_open",
+            )
+        excluded_families = prog_row.get("excluded_families")
+        if excluded_families is None:
+            raise oc_backend.SeatError(
+                f"❌ not_recorded: exclusions for program {prog_id} are not recorded",
+                oc_backend.EXIT_ERROR,
+                code="not_recorded",
+            )
+        if excluded_families:
+            admit = state_sessions.x11_admit_request(
+                excluded_families,
+                requested_model=canonical_model,
+                catalog=eff_catalog,
+            )
+            if not admit["proved"]:
+                raise oc_backend.SeatError(
+                    f"❌ {admit['code']}: {admit['reason']}",
+                    oc_backend.EXIT_ERROR,
+                    code=admit["code"],
+                )
+
+        # ---- Step 2: Outgoing stop (kind="handoff", covers=M)
+        try:
+            stop_res = state_sessions.stop(
+                target_store,
+                caller=caller_id,
+                covers=covers_id,
+                kind="handoff",
+                env=env,
+                now=now,
+            )
+        except StateRefused as exc:
+            raise oc_backend.SeatError(f"❌ {exc.code}: {exc.message}", oc_backend.EXIT_ERROR, code=exc.code) from None
+
+        # ---- Step 3: Start successor with NO input (role='conductor', parent=outgoing, seat=program:P, holds_seat=0)
+        prior_num = int(seat_data.get("seat_number") or 0)
+        succ_title = f"{prog_id}-{prior_num + 1:03d} · {prog_row.get('title') or prog_id}"
+        succ_id, host_reply = oc_launch._start_conductor_no_input(
+            engine=succ_engine,
+            choice=choice,
+            canonical_model=canonical_model,
+            variant=variant_str,
+            program=prog_id,
+            title=succ_title,
+            parent=caller_id,
+            target=None,
+            excluded_families=excluded_families,
+            host=host,
+        )
+
+        # For OpenCode, commit the successor's `sessions` row now (with holds_seat=0, no input).
+        if succ_engine == "opencode":
+            try:
+                with target_store.write("state") as tx:
+                    start_res = state_sessions.start(
+                        tx,
+                        core_row={
+                            "id": succ_id,
+                            "engine": "opencode",
+                            "program": prog_id,
+                            "program_kind": "program",
+                            "parent": caller_id,
+                            "role": oc_launch.CONDUCTOR_AGENT,
+                            "requested_model": canonical_model,
+                            "seat": seat_name,
+                            "close_on_done": 0,
+                        },
+                        caller_check={"caller": caller_id, "env": env},
+                        start_args={
+                            "role": oc_launch.CONDUCTOR_AGENT,
+                            "program": prog_id,
+                            "seat": seat_name,
+                            "parent": caller_id,
+                            "requested_model": canonical_model,
+                            "variant": variant_str,
+                            "auto_resume_on_mail": 0,
+                        },
+                        post_create_refusal_mode=True,
+                        catalog=eff_catalog,
+                        env=env,
+                        now=now,
+                    )
+                if start_res.get("refused"):
+                    try:
+                        oc_client.oc_interrupt(succ_id)
+                    except Exception:  # noqa: BLE001
+                        pass
+                    raise oc_backend.SeatError(
+                        f"❌ {start_res['code']}: {start_res['message']}",
+                        oc_backend.EXIT_ERROR,
+                        code=start_res["code"],
+                    )
+            except StateRefused as exc:
+                try:
+                    oc_client.oc_interrupt(succ_id)
+                except Exception:  # noqa: BLE001
+                    pass
+                raise oc_backend.SeatError(f"❌ {exc.code}: {exc.message}", oc_backend.EXIT_ERROR, code=exc.code) from None
+
+        # Protected-program step-3 verification across all three engines (zero timeout).
+        # When exclusions == [], protected_proof stays None so if exclusions turn non-empty before step 4,
+        # step 4's x11_prove_protected_seating refuses cleanly and closes the successor.
+        protected_proof: dict[str, Any] | None = None
+        if excluded_families:
+            try:
+                if succ_engine == "opencode":
+                    succ_row = oc_seat._require_room_session(target_room, succ_id, live=False)
+                    if succ_row.get("close_requested_at") is not None:
+                        raise oc_backend.SeatError(
+                            f"❌ close_requested: successor {succ_id} has close requested",
+                            oc_backend.EXIT_ERROR,
+                            code="close_requested",
+                        )
+                    req_m = succ_row.get("requested_model")
+                    admit = state_sessions.x11_admit_request(
+                        excluded_families, requested_model=req_m, catalog=eff_catalog
+                    )
+                    if not admit["proved"]:
+                        raise oc_backend.SeatError(
+                            f"❌ {admit['code']}: {admit['reason']}",
+                            oc_backend.EXIT_ERROR,
+                            code=admit["code"],
+                        )
+                    protected_proof = {"requested_model": req_m}
+                else:
+                    protected_proof = oc_launch._build_protected_proof(
+                        engine=succ_engine,
+                        session_id=succ_id,
+                        canonical_model=canonical_model,
+                        excluded_families=excluded_families,
+                        host_reply=host_reply,
+                        room=target_room,
+                        catalog=eff_catalog,
+                    )
+            except oc_backend.SeatError:
+                _close_successor_on_failure(
+                    target_store,
+                    successor_id=succ_id,
+                    successor_engine=succ_engine,
+                    caller_id=caller_id,
+                    env=env,
+                    host=host,
+                )
+                raise
+
+        # ---- Step 4: ONE sessions.seat(case 1, handoff_close_outgoing=True, M1, protected_proof) transaction
+        m1_key = f"handoff:{succ_id}"
+        try:
+            with target_store.write("state") as tx:
+                prior_row = tx.execute(
+                    "SELECT seat_number FROM sessions WHERE seat = ? AND seat IS NOT NULL ORDER BY seat_number DESC LIMIT 1",
+                    (seat_name,),
+                ).fetchone()
+                next_num = (int(prior_row["seat_number"]) + 1) if prior_row is not None else 1
+                m1_body = _handoff_m1_body(prog_id, next_num, effective_note)
+                seat_res = state_sessions.seat(
+                    tx,
+                    seat=seat_name,
+                    session=succ_id,
+                    expect_holder=caller_id,
+                    first_input={
+                        "key": m1_key,
+                        "kind": "steer",
+                        "sender": caller_id,
+                        "body": m1_body,
+                        "delivery": "steer",
+                    },
+                    caller=caller_id,
+                    env=env,
+                    handoff_close_outgoing=True,
+                    protected_proof=protected_proof,
+                    catalog=eff_catalog,
+                    now=now,
+                )
+        except StateRefused as exc:
+            _close_successor_on_failure(
+                target_store,
+                successor_id=succ_id,
+                successor_engine=succ_engine,
+                caller_id=caller_id,
+                env=env,
+                host=host,
+            )
+            raise oc_backend.SeatError(f"❌ {exc.code}: {exc.message}", oc_backend.EXIT_ERROR, code=exc.code) from None
+
+        # ---- Step 5: Desk D-648 point 2 delivery confirmation on successor's M1 (read-only, zero timer/poll)
+        delivery_res = (
+            None
+            if no_wait
+            else oc_seat.await_first_input_delivery(target_room, seat_res["seat_input"], succ_id)
+        )
+
+        # ---- Step 6: Stop outgoing engine via Core I-8 (wait_for_no_passing + recorded engine stop)
+        state_sessions.wait_for_no_passing(target_store, session=caller_id)
+        _stop_engine_process(caller_id, outgoing_engine, host=host)
+
+        return {
+            "ok": True,
+            "program": prog_id,
+            "outgoing": caller_id,
+            "outgoing_engine": outgoing_engine,
+            "covered_seq": stop_res["covered_seq"],
+            "successor": succ_id,
+            "successor_engine": succ_engine,
+            "model": canonical_model,
+            "variant": variant_str,
+            "seat": seat_name,
+            "seat_number": seat_res["seat_number"],
+            "message_id": seat_res["seat_input"],
+            "m1_key": m1_key,
+            "carries": seat_res["carries"],
+            "delivery": delivery_res,
+        }
+    finally:
+        oc_launch._close_if_owned(target_store, owned)
+
+
+def parser() -> argparse.ArgumentParser:
+    command = argparse.ArgumentParser(
+        prog="oc.sh handoff",
+        description="Execute Design §10.2's cutover Conductor handoff: stop → start → seat(case 1) → confirm M1 → stop outgoing.",
+    )
+    command.add_argument("program", help="The open program root handle, e.g. [ap:T9Z3NQ]")
+    command.add_argument("--covers", required=True, help="Input message ID covered by the outgoing stop (M-<n> or <n>)")
+    command.add_argument("--model", required=True, help="REQUIRED successor provider/model")
+    command.add_argument("--variant", required=True, choices=oc_seat.VARIANTS, help="REQUIRED successor thinking level")
+    command.add_argument("--note-file", help="Optional UTF-8 file (or - for stdin) appended verbatim to successor M1")
+    command.add_argument("--allow-gpt62", action="store_true", help=gpt62_launch_guard.OVERRIDE_HELP)
+    command.add_argument("--no-wait", action="store_true", help="Skip Desk D-648 point 2 M1 delivery watch")
+    command.add_argument("--json", action="store_true", help="Print the handoff receipt as JSON")
+    return command
 
 
 # @beacon[
 #   id=oc-handoff@main,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=The public hand-over adapter delegates writes to execute_handoff; before cutover ProgNotMigrated prints bookkeeping_migration_pending and exits 75, and a retired-Conductor exit 5 propagates before stop or successor effects. Keep read-only dry-run plans, concise receipts, actual successor evidence and existing doubtful-launch recovery.,
+#   comment=CLI entry point for Design §10.2's cutover Conductor handoff: pre-effect I-3/lifecycle/X11 refusals (reading no program kind), outgoing handoff stop, no-input successor start with per-engine protected confirmation, atomic sessions.seat(case 1, handoff_close_outgoing=True, M1), Desk D-648 point 2 M1 delivery watch, and I-8 outgoing engine stop.,
 # ]
-def main(argv=None):
-    """The shared engine owns the operation; this adapter reads, prints and maps exits."""
+def main(
+    argv: list[str] | None = None,
+    *,
+    store: Store | None = None,
+    room: Room | None = None,
+    host: Any = None,
+    catalog: Mapping[str, Any] | None = None,
+    env: Mapping[str, Any] | None = None,
+) -> int:
+    """Parse arguments, run the 6-step §10.2 handoff, and emit a concise or JSON receipt."""
     args = parser().parse_args(argv)
     try:
-        receipt = asyncio.run(run(args))
-    except ProgNotMigrated as error:
-        value = {"outcome": "failed", "step": "check", "code": "bookkeeping_migration_pending",
-                 "message": str(error)}
-        print(json.dumps(value, ensure_ascii=False) if args.json
-              else f"handoff: bookkeeping_migration_pending: {error}", file=sys.stderr)
-        return 75
-    except BookkeepingError as error:
-        value = {"outcome": error.outcome, "step": error.step, "code": error.code, "message": str(error)}
-        print(json.dumps(value, ensure_ascii=False) if args.json else f"handoff: {error.step}: {error}", file=sys.stderr)
-        return 2 if error.step == "check" else 3 if error.outcome == "unknown" else 4
-    print(json.dumps(_journal_values(receipt), ensure_ascii=False, indent=2) if args.json else render(receipt))
-    return 0 if "outcome" not in receipt or receipt["outcome"] == "completed" else 3 if receipt["outcome"] == "unknown" else 4
+        receipt = execute_handoff(
+            program=args.program,
+            covers=args.covers,
+            model=args.model,
+            variant=args.variant,
+            note_file=args.note_file,
+            allow_gpt62=args.allow_gpt62,
+            no_wait=args.no_wait,
+            store=store,
+            room=room,
+            host=host,
+            catalog=catalog,
+            env=env,
+        )
+    except oc_backend.SeatError as err:
+        if args.json:
+            oc_receipt.emit_receipt(
+                "unknown" if (err.lost or err.exit_code == oc_backend.EXIT_UNKNOWN) else "failed",
+                error=oc_receipt.make_error(err),
+                agent="conductor",
+            )
+        else:
+            oc_backend.report(err, sys.stderr)
+        return err.exit_code
+
+    if args.json:
+        print(json.dumps(receipt, ensure_ascii=False))
+    else:
+        print(
+            f"HANDOFF · {receipt['program']} · -{int(receipt['seat_number']):03d} ({receipt['successor']}) "
+            f"· M-{receipt['message_id']} ({receipt['m1_key']}) · {len(receipt['carries'])} carries"
+        )
+    return 0
 
 
 if __name__ == "__main__":
