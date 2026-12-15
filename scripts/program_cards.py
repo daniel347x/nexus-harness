@@ -1350,7 +1350,7 @@ class ProgramCards:
             else:
                 reply = await _call(wf, 'anchor', 'point.capture', {'parent_handle': identity['id'],
                                     'name': f'📇 Card · {program_title(identity["name"])}',
-                                    'content': note, 'tags': [CARD_TAG], 'ap_id': 'auto', 'record_kind': 'card'})
+                                    'content': note, 'tags': [CARD_TAG], 'ap_id': 'auto'})
                 ids = (reply.get('detail') or {}).get('root_node_ids') or []
                 if not ids:
                     raise RuntimeError('card capture acknowledged without its node id')

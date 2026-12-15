@@ -5114,11 +5114,13 @@ class Runtime:
                 conn.rollback()
 
     async def publish_card(self, host_uuid):
-        """Compute one card off the loop, then store it by compare-and-set on the loop. A failure keeps the mark and
-        backs off (1 s, doubling to 60 s); a records write in between keeps it marked for another computation."""
+        """Compute one card off the loop, then store it by compare-and-set on the loop. A failure of either (a store
+        write lost to a locked database included) keeps the mark and backs off (1 s, doubling to 60 s); a records
+        write in between keeps it marked for another computation."""
         try:
             version, body = await asyncio.get_running_loop().run_in_executor(
                 self.card_pool, self.compute_card, host_uuid)
+            stored = version is None or self.store_card(host_uuid, version, body)
         except asyncio.CancelledError:
             raise
         except Exception as error:
@@ -5128,7 +5130,7 @@ class Runtime:
             self.card_mark(host_uuid)
             return False
         self.card_retry.pop(host_uuid, None)
-        if version is None or self.store_card(host_uuid, version, body):
+        if stored:
             return True
         self.card_mark(host_uuid)  # its records moved while it was computed: computed again
         return False

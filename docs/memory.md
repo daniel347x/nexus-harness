@@ -217,8 +217,10 @@ at a qualifying Desk run's finish. While `config/claude-crunch.json` says
 `"desk_reports_auto": false` (Dan's Claude-less days, `scripts/claude_crunch.py`; no such
 file since 2026-12-13, `8cd82b088`, so reports start automatically again),
 that finish still enrolls the run but starts no writer, and the bare
-`oc.sh desk explain` waits; nothing owed is dropped. Any other card can have one on demand:
-**Generate report** in the App, or `oc.sh desk explain DR-…`. They live in
+`oc.sh desk explain --write-report` waits; nothing owed is dropped. Any other card can have one on demand:
+**Generate report** in the App, or `oc.sh desk explain DR-… --write-report`. Plain
+`oc.sh desk explain DR-…` without the flag only prints the stored ruling (the same
+facts as `oc.sh desk history --id DR-…`) and starts nothing. They live in
 the Desk decision reports Dock [ap:S1GYXQ]; the writer follows HTML REPORT
 [ap:JMH50D] §11: background, user story and question first, the answer last.
 
@@ -362,8 +364,17 @@ installing user:
 
 - `oc-mem-ingest.timer` / `.service`: every 15 minutes, at :13, :28, :43 and :58,
   three minutes after History capture. Ingest skips a run already in progress.
-- `oc-mem-claims.timer` / `.service`: daily at 12:30 UTC (07:30 EST), starting
-  `mem claims run --no-wait`. Both timers are persistent.
+- `oc-mem-claims.timer` / `.service`: hourly at :30 UTC, running
+  `mem claims run --no-wait` for one finished run a claims day (a day starts at
+  12:30 UTC, 07:30 EST). Each firing exits at once when a run already finished
+  that day; waits while the newest run's Claude session is alive and under an
+  hour old; closes it through the host past one hour (Dan's cutoff), or finds it
+  gone, marks that run failed, tells the Manager on duty once, and starts again.
+  A refused start (the quota guard) exits 3, which the engine check tells the
+  Manager, and the next hour tries again. The default window starts at the newest
+  finished run, so a cut-off run's days are redone; its claims stay, and the new
+  run reads them in `inventory.md` instead of writing them again. Both timers are
+  persistent.
 
 `oc.sh mem timers --install` writes changed units through `sudo -n` and reloads
 systemd; it does not enable them. `--install --dry-run` prints all four rendered

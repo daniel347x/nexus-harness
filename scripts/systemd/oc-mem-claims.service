@@ -1,5 +1,5 @@
 [Unit]
-Description=Manager memory claim writer: start the nightly run (oc.sh mem claims run)
+Description=Manager memory claim writer: start the day's run unless one finished today (oc.sh mem claims run)
 After=local-fs.target
 
 [Service]

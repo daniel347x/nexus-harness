@@ -883,7 +883,7 @@ async def apply_cut(wf, root, parent, plan, print_next=True):
                         "history ([ap:IABDLR]).")
                 root_tag = record_kinds.program_root_tag()
                 ack = await jcall(wf, "anchor", "dock.create", {"topic": name, "description": note,
-                    "parent_handle": parent["id"], "local": True, "record_kind": "scope",
+                    "parent_handle": parent["id"], "local": True,
                     "extra_tags": [t for t in root.get("tags", []) if t.lstrip("#") != root_tag]})
                 uuid = created_id(ack)
                 if not uuid:
@@ -893,8 +893,7 @@ async def apply_cut(wf, root, parent, plan, print_next=True):
             else:
                 print(f"Resuming earlier-record Dock: {label(dock)}", flush=True)
             if not dock.get("ap_id"):
-                ack = await jcall(wf, "anchor", "point.assign_id", {"node_handle": dock["uuid"], "ap_id": "auto",
-                                                                  "record_kind": "scope"})
+                ack = await jcall(wf, "anchor", "point.assign_id", {"node_handle": dock["uuid"], "ap_id": "auto"})
                 ap = ack.get("ap_id") or (ack.get("detail") or {}).get("ap_id")
                 dock["ap_id"] = (ap if ap.startswith("[ap:") else f"[ap:{ap}]") if ap else dock["uuid"]
             print(f"Earlier record: {dock['ap_id']}", flush=True)
@@ -904,7 +903,7 @@ async def apply_cut(wf, root, parent, plan, print_next=True):
             children = (await peek(wf, dock["uuid"]))["rows"]
             earlier = next((r["uuid"] for r in children if title(r) == EARLIER_WORKING), None)
             if earlier is None:
-                ack = await jcall(wf, "node", "etch", {"parent_handle": dock["uuid"], "record_kind": "note",
+                ack = await jcall(wf, "node", "etch", {"parent_handle": dock["uuid"],
                     "nodes": [{"name": EARLIER_WORKING, "ap_id": "auto"}]})
                 earlier = created_id(ack)
                 if not earlier:

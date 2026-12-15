@@ -2063,10 +2063,11 @@ def _room_names():
 #   id=opc-history@archive,
 #   slice_labels=opc-history,opc-host-callers,
 #   kind=ast,
-#   comment=Capture sweep seal and explicit archive runs census all runtimes through the source readers, with one 50-page Neon feed budget shared with the run's trim phase. Session display names come only from Room.marks(kind="name"), keyed by native UUID and failing closed pre-migration. Each feed page commits with its cursor; selected conversations use the existing reducer and idle cutoff. Publish sessions and units without replacing newer captures and defer publication-locked keys without waiting. A missing Neon transcript is source_gone only for an already archived execution closed with proof; live or unproven absence fails. Pure display fields come from session_display without importing the pane.,
+#   comment=Capture sweep seal and explicit archive runs census all runtimes through the source readers, with one 50-page Neon feed budget shared with the run's trim phase. Session display names come only from Room.marks(kind="name"), keyed by native UUID and failing closed pre-migration. Each feed page commits with its cursor; selected conversations use the existing reducer and idle cutoff. Publish sessions and units without replacing newer captures and defer publication-locked keys without waiting. A missing Neon transcript is source_gone only for an execution closed with proof that is already archived, or whose attested close decider is the collector's setup_failed (closed before its native prompt writer ran, so it never had a transcript); live or unproven absence fails. Pure display fields come from session_display without importing the pane.,
 # ]
 def archive(con, selection, *, sources=None, telemetry=None, settings=None):
-    """Archive selected sources; missing Neon transcripts require a prior copy and ended proof to count as gone."""
+    """Archive selected sources; a missing Neon transcript counts as gone only with ended proof and a prior copy,
+    or ended proof and the collector's attested setup_failed close (it never had a transcript)."""
     settings = settings or oc_history_settings.load()
     sources = sources or Sources()
     sources._history_con, sources._history_writable = con, not selection.dry_run
@@ -2295,7 +2296,7 @@ def archive(con, selection, *, sources=None, telemetry=None, settings=None):
                 try:
                     reduced = sources.antigravity_reduce(record)
                 except FileNotFoundError:
-                    if key in old and _neon_ended(record):
+                    if _neon_ended(record) and (key in old or _neon_closed_at_setup(record)):
                         report['unchanged'] += 1
                         report.setdefault('source_gone', []).append(key)
                         continue
@@ -3475,6 +3476,18 @@ def _neon_live(card_or_answer, *, store_identity=None):
 def _neon_ended(card_or_answer, *, store_identity=None):
     """True only when Neon's current generation is closed with proof on seam 1."""
     return _neon_closed_with_proof(card_or_answer, store_identity=store_identity)
+
+
+def _neon_closed_at_setup(card_or_answer, *, store_identity=None):
+    """True when card/1's close decider is the collector's attested setup_failed.
+
+    The host writes that decider only when setup fails before its native prompt writer runs
+    (``start_failure.never_written``), so such a session never had a transcript to capture.
+    """
+    c1 = _neon_card1(card_or_answer, store_identity=store_identity)
+    close = c1.get('close') if isinstance(c1, dict) and isinstance(c1.get('close'), dict) else {}
+    decider = close.get('decider') if isinstance(close.get('decider'), dict) else {}
+    return (decider.get('kind'), decider.get('ref'), decider.get('attested')) == ('collector', 'setup_failed', True)
 
 
 

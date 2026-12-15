@@ -1165,7 +1165,8 @@ Between the head and the brief, `open` (and each `--reuse`, afresh) lists Dan's 
 `Ruling` nodes and the recorded steers labelled `Dan rules:` / `Dan writes:` in the program, since its last report
 landed, newest first, dated, with handles, each marked when another report's brief quotes it or it was sent to another
 report's writer, and the older ones on one `Earlier` line; the briefing tells the writer to begin there.
-For card-linked reports, use `oc.sh desk explain`: [Manager memory](memory.md#grill-me-and-explanation-reports).
+For card-linked reports, use `oc.sh desk explain DR-… --write-report` (without the flag it only prints the stored
+ruling): [Manager memory](memory.md#grill-me-and-explanation-reports).
 
 On every landing, `land` copies a usable `<section id="lead">` to `lead.json` beside the page
 (keys: `schema`, `markdown`, `chars`, `sha256`, `at`). A `desk` page without a usable lead is refused;
@@ -1915,13 +1916,17 @@ records: watches, commitments, the death and hang signals, and the rules in `con
   children in its existing tracked-root child read, within a pass or two; nested records and outside pages wait at
   most about an hour plus snapshot lag. The same hourly snapshot reconciles every stored AP's `carriers`, `node`
   (only one live carrier) and `seen_at`, never its kind, in stepped 500-row `ap`-ordered transactions over one compact
-  in-memory carrier map dropped when the cycle finishes (inferred kinds past 500 rows step the same way). The step also reads NEXUS journal `births`: explicit
-  `record_kind` values become `source: birth` rows, replacing `inferred` or `backfill`, never `retype` or another
-  birth. An unlisted word is stored as `unknown` with the word retained in `rule`; a derivative copies its source's
-  stored kind. A missing or unreadable birth leaves inference running. `kindless [--since TIME] [--json]` lists
-  kindless program births from the journal, grouped by creator; TIME is epoch seconds or ISO time. It is the
-  evidence for changing NEXUS's `record_kind_policy` from `warn` to `require`. Typing failures are reported without
-  stopping the pass.
+  in-memory carrier map dropped when the cycle finishes (inferred kinds past 500 rows step the same way). The step also reads NEXUS journal `births`: a
+  historical line whose explicit `record_kind` is readable becomes a `source: birth` row, replacing `inferred` or
+  `backfill`, never `retype` or another birth. An unlisted word is stored as `unknown` with the word retained in
+  `rule`; an explicit historical birth row keeps its received provenance, and a historical derivative copies its
+  source's stored kind. NEXUS accepts neither `record_kind` nor birth `refs` — a stale argument is refused as removed /
+  omitted — and its internal kind-inheritance forwarding is gone too; a new birth carries node and AP identity only,
+  so its authoritative received kind is not known, nothing is stored for it, and inference supplies a typed
+  judgment. `kindless [--since TIME]
+  [--json]` lists those kindless program births from the journal, grouped by creator; TIME is epoch seconds or ISO
+  time. It is a historical and creator-side diagnostic, not a lever on NEXUS policy. Typing failures are reported
+  without stopping the pass.
   Reads return no
   stored answer when the Overlay is missing or unreadable, so a caller retains its own Workflowy reading. Nothing
   writes kinds into Workflowy. `anchor_ids` supplies the shared leading-only, case-insensitive AP reader and its

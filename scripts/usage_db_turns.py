@@ -827,10 +827,10 @@ def opencode_facts(sid, info, messages, *, source="live", cutover_flipped_at=Non
 #   id=usage-db-turns@host_receipts,
 #   slice_labels=opc-basic,opc-usage-store,
 #   kind=ast,
-#   comment=Reads Claude host.sqlite3 receipts read-only (mode=ro, 30s) for promoted columns (mail_id, mail_kind, mail_origin, author_kind, stamp_row, recovery_id) with no SQL JSON path; runs Python json.loads(body) on every non-empty body column to extract any legacy nested send stamp.,
+#   comment=Reads Claude host.sqlite3 receipts read-only (mode=ro, 30s) via sid, mid, body with no SQL JSON path; parses the nested send stamp from body JSON when present.,
 # ]
 def host_receipts(host_db, natives):
-    """{native uuid: {input id: receipt facts}} from the host database, read-only; only the facts the turns read."""
+    """{native uuid: {input id: receipt facts}} from the host database, read-only; parses body JSON send stamps."""
     found = {}
     natives = sorted({n for n in natives if n})
     if not natives or host_db is None or not Path(host_db).exists():
@@ -839,22 +839,17 @@ def host_receipts(host_db, natives):
         db.execute("PRAGMA query_only=ON")
         for offset in range(0, len(natives), 400):
             chunk = natives[offset:offset + 400]
-            for sid, mid, mail_id, mail_kind, mail_origin, author_kind, stamp_row, recovery_id, body in db.execute(
-                    "SELECT sid, mid, mail_id, mail_kind, mail_origin, author_kind, stamp_row, recovery_id, body "
+            for sid, mid, body in db.execute(
+                    "SELECT sid, mid, body "
                     "FROM receipts WHERE sid IN (" + ",".join("?" for _ in chunk) + ")", chunk):
                 rec = {}
-                if body:   # a legacy receipt's nested send stamp: read whole, never a SQL JSON path
+                if body:   # receipt's nested send stamp: read whole, never a SQL JSON path
                     try:
                         parsed = json.loads(body)
                     except (ValueError, TypeError):
                         parsed = None
                     if isinstance(parsed, dict) and isinstance(parsed.get("stamp"), dict):
                         rec["stamp"] = parsed["stamp"]
-                for key, value in (("mail_id", mail_id), ("mail_kind", mail_kind), ("mail_origin", mail_origin),
-                                   ("author_kind", author_kind), ("stamp_row", stamp_row),
-                                   ("recovery_id", recovery_id)):
-                    if value is not None:
-                        rec[key] = value
                 found.setdefault(sid, {})[mid] = rec
     return found
 

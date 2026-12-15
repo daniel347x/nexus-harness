@@ -1456,14 +1456,14 @@ async def result_parent(wf, run):
 #   id=oc-view-run@capture,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Captures a text caller's log-kind wait marker in the caller's Manager Session receipt Dock: a typed boom_view_run marker for seat wait --socket, never the account.,
+#   comment=Captures a text caller's wait marker in the caller's Manager Session receipt Dock: a typed boom_view_run marker for seat wait --socket, never the account.,
 # ]
 async def _capture(wf, run):
     """The wait marker AP: a stub with the typed marker (typed_marker), never an account copy."""
     params = {
         "parent_handle": await result_parent(wf, run), "name": "⏳ Boom wait · " + (run.get("title") or run["target"]),
         "content": "Pending local account update. This marker never contains the account; rerun view after waiting."
-                   + "\n\n" + typed_marker(run), "ap_id": "auto", "record_kind": "log"}
+                   + "\n\n" + typed_marker(run), "ap_id": "auto"}
     reply = _reply(await wf.call("anchor", "point.capture", params))
     handle = (reply.get("detail") or {}).get("ap_id") or reply.get("ap_id")
     if not handle:
@@ -1558,7 +1558,7 @@ async def _verified(wf, handle, record, folder) -> bool:
 #   id=oc-view-run@keep_answer,
 #   slice_labels=opc-boom,
 #   kind=ast,
-#   comment=The answer node writer: under each parent, writes one Answer node of record_kind qa per (parent, run) with header, verbatim question and stored answer; an existing node is verified and never duplicated, each new node is recorded and verified by an exact note read, and failures emit a warning line without failing the answer. Called by the detached owner at publication and by --keep-under / --answer RUN.,
+#   comment=The answer node writer ([ap:NO3P6I] §1.3): under each parent, one `🧾 Answer · ‹run› · ‹first words›` Q&A node per (parent, run): its note the header, the question verbatim and after `---` the stored answer byte for byte; an existing node (the slim record's nodes) is verified, never duplicated; each new node recorded in the record at once; verified by an exact note read; a failure is one ⚠️ line, never a failed answer. Called by the detached owner at publication and by the command for a stored answer (--keep-under, --answer RUN).,
 # ]
 async def keep_answer(cache, record_id, parents, *, wf, folder=None) -> list[dict]:
     """Write or verify the answer node of slim record `record_id` under each of `parents` → one row per parent
@@ -1583,7 +1583,7 @@ async def keep_answer(cache, record_id, parents, *, wf, folder=None) -> list[dic
                 if handle is None:
                     reply = _reply(await wf.call("anchor", "point.capture", {
                         "parent_handle": parent, "name": answer_title(record),
-                        "content": answer_note(record, program), "ap_id": "auto", "record_kind": "qa"}))
+                        "content": answer_note(record, program), "ap_id": "auto"}))
                     handle = (reply.get("detail") or {}).get("ap_id") or reply.get("ap_id")
                     if not handle:
                         raise RuntimeError("the capture returned no AP-ID")

@@ -16,22 +16,30 @@ import oc_claude_restart as queue
 
 
 @pytest.mark.parametrize('on_channels', [True, False], ids=['channels', 'pipes'])
-@pytest.mark.parametrize('kind', ['enospc', 'sqlite_full', 'sqlite_full_extended', 'sqlite_io', 'io'])
-def test_only_actual_channel_full_disk_errors_release_without_a_zero_tick(tmp_path, on_channels, kind):
+@pytest.mark.parametrize('kind', ['enospc', 'sqlite_full', 'sqlite_full_extended', 'sqlite_io', 'io',
+                                  'sqlite_busy', 'sqlite_busy_snapshot', 'sqlite_locked'])
+def test_only_actual_channel_full_disk_or_lock_errors_release_without_a_zero_tick(tmp_path, on_channels, kind):
     async def scenario():
         async with running(tmp_path, proof=on_channels) as (host, session):
             if kind.startswith('sqlite_'):
                 error = sqlite3.OperationalError('fixture storage failure, not matched by its words')
                 error.sqlite_errorcode = {'sqlite_full': sqlite3.SQLITE_FULL,
                     'sqlite_full_extended': sqlite3.SQLITE_FULL | 0x100,
-                    'sqlite_io': sqlite3.SQLITE_IOERR}[kind]
+                    'sqlite_io': sqlite3.SQLITE_IOERR,
+                    'sqlite_busy': sqlite3.SQLITE_BUSY,
+                    'sqlite_busy_snapshot': sqlite3.SQLITE_BUSY | 0x200,  # a WAL writer's stale snapshot
+                    'sqlite_locked': sqlite3.SQLITE_LOCKED}[kind]
             else:
                 error = OSError(errno.ENOSPC if kind == 'enospc' else errno.EIO, 'fixture storage failure')
             full = kind in ('enospc', 'sqlite_full', 'sqlite_full_extended')
+            busy = kind in ('sqlite_busy', 'sqlite_busy_snapshot', 'sqlite_locked')
             session.failed_storage(error)
             if on_channels and full:
                 assert session.infrastructure_error == 'SpaceExhausted'
                 assert session.channel_space_loss and session.process.paused
+            elif on_channels and busy:
+                assert session.infrastructure_error == 'StorageBusy' and session.process.paused
+                assert not session.channel_space_loss  # nothing lost: the pause keeps every unread byte
             else:
                 assert session.infrastructure_error == type(error).__name__
             volume = os.statvfs(host.root)
@@ -42,10 +50,38 @@ def test_only_actual_channel_full_disk_errors_release_without_a_zero_tick(tmp_pa
                 assert session.record['retention_gap']['lost_bytes'] == {'stdout': None, 'stderr': None}
                 assert session.record['protocol_attention']
                 assert session.sid not in host.disk_full_sessions
+            elif on_channels and busy:
+                assert not session.infrastructure_error and not session.process.paused
+                assert session.record['state'] != 'infrastructure_error'
+                assert session.record['retention_gap']['infrastructure_error'] == 'StorageBusy'
+                assert session.sid not in host.disk_full_sessions
             else:
                 assert session.infrastructure_error == type(error).__name__
                 session.clear_infrastructure_error('fixture explicit release, not a disk-full auto-release')
             await until(lambda: not session.infrastructure_error)
+    asyncio.run(scenario())
+
+
+def test_a_lock_still_held_at_the_tick_is_retried_quietly_then_released(tmp_path, monkeypatch):
+    async def scenario():
+        async with running(tmp_path) as (host, session):
+            def busy(words):
+                error = sqlite3.OperationalError(words)
+                error.sqlite_errorcode = sqlite3.SQLITE_BUSY
+                return error
+            session.failed_storage(busy('database is locked'))
+            assert session.infrastructure_error == 'StorageBusy'
+            release, failures = session.clear_infrastructure_error, []
+            monkeypatch.setattr(session, 'failed_storage', lambda error: failures.append(error))
+            def still_locked(disposition):
+                raise busy('database is locked')
+            monkeypatch.setattr(session, 'clear_infrastructure_error', still_locked)
+            host.channel_storage_tick()
+            assert session.infrastructure_error == 'StorageBusy' and session.process.paused
+            assert failures == []  # a store still locked is retried next tick, with no new incident
+            monkeypatch.setattr(session, 'clear_infrastructure_error', release)
+            host.channel_storage_tick()
+            assert not session.infrastructure_error and not session.process.paused
     asyncio.run(scenario())
 
 

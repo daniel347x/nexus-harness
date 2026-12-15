@@ -121,10 +121,8 @@ class RecordingRuntime(R.Runtime):
         with self.transport:
             return copy.deepcopy(self.child_rows.get(handle, []))
 
-    def capture(self, parent, name, note, *, record_kind="note"):
+    def capture(self, parent, name, note):
         with self.transport:
-            assert record_kind == ("report" if name.startswith("📊 Series report") else
-                                   "socket" if name.startswith("⏳ ") else "note")
             handle = f"[ap:CAP{len(self.captures):04d}]"
             self.captures.append({"parent": parent, "name": name, "note": note})
             self.names[handle], self.notes[handle] = name, note

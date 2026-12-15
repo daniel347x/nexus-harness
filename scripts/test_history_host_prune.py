@@ -202,6 +202,32 @@ def test_capture_missing_neon_transcript_without_prior_copy_still_fails(tmp_path
         neon.close()
 
 
+def test_capture_missing_neon_transcript_closed_at_setup_is_gone_without_prior_copy(tmp_path):
+    """The host closed it at setup (attested setup_failed) before its native prompt writer ran: nothing to capture."""
+    neon = NeonHostFixture(tmp_path, closed=True)
+    neon.record['close']['decider'] = {'kind': 'collector', 'ref': 'setup_failed', 'attested': True}
+    neon.store.agy_put('execution', neon.host_uuid, neon.record)
+    neon.publish()
+    seed_mark_store()
+    settings = h.oc_history_settings.load()
+    sources = NeonSources(tmp_path, neon)
+    sources.projects.mkdir(parents=True, exist_ok=True)
+    con = h.open_archive(settings.archive_path)
+    try:
+        key = 'antigravity:' + neon.eid
+        current = next(iter(sources.antigravity_list()))
+        assert h._neon_ended(current) and h._neon_closed_at_setup(current)
+        (neon.native_root / 'brain' / neon.native_id /
+         '.system_generated/logs/transcript_full.jsonl').unlink()
+        report = h.capture(con, settings, sources=sources, telemetry=FakeTelemetry())
+        assert report['failed'] == 0 and report['failures'] == []
+        assert report['source_gone'] == [key] and report['written'] == []
+        assert con.execute('SELECT count(*) FROM sessions').fetchone()[0] == 0
+    finally:
+        con.close()
+        neon.close()
+
+
 def test_verified_require_export_false_validates_compact_history_without_monthly_image(tmp_path):
     neon = NeonHostFixture(tmp_path, closed=True)
     con, settings, sources = _archive_neon_compact_only(tmp_path, neon)

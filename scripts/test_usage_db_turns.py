@@ -724,5 +724,121 @@ class ManagerTest(unittest.TestCase):
         self.assertTrue(T.is_manager("claude", {"role": "Manager"}))
         self.assertFalse(T.is_manager("claude", {"role": "worker", "agent": "manager"}))
 
+
+class HostReceipts(unittest.TestCase):
+    """host_receipts reads the current 11-column host.sqlite3 receipts schema (post-4b8caf967)."""
+
+    SCHEMA_11 = """
+        CREATE TABLE receipts(
+            sid TEXT NOT NULL,
+            mid TEXT NOT NULL,
+            body TEXT NOT NULL,
+            body_sha256 TEXT NOT NULL,
+            queued INTEGER NOT NULL DEFAULT 0 CHECK(queued IN (0,1)),
+            accepted_seq INTEGER,
+            created_at REAL NOT NULL,
+            generation INTEGER,
+            delivered_kind TEXT,
+            is_primary INTEGER,
+            delivered_seq INTEGER,
+            PRIMARY KEY(sid, mid)
+        );
+    """
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.host_db = self.root / "host.sqlite3"
+        import oc_stamp
+
+        self.launch, _ = oc_stamp.send_stamp(
+            kind="launch", sender="cc-c", sender_kind="conductor", leg=1,
+            socket="[ap:LEG001]", row="IMPL.primary", line="narrow repair",
+        )
+        self.follow, _ = oc_stamp.send_stamp(
+            kind="follow-up", sender="cc-c", sender_kind="conductor", leg=2,
+            socket="[ap:LEG002]", row="IMPL.repair", line="leg two",
+        )
+        other = "44444444-4444-4444-8444-444444444444"
+        con = sqlite3.connect(self.host_db)
+        con.executescript(self.SCHEMA_11)
+        con.executemany(
+            "INSERT INTO receipts(sid, mid, body, body_sha256, queued, accepted_seq, created_at, "
+            "generation, delivered_kind, is_primary, delivered_seq) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+            [
+                (NATIVE, "a", json.dumps({"original": "go", "stamp": self.launch}), "sha-a", 0, None, S0, 1, "launch", 1, 1),
+                (NATIVE, "b", json.dumps({"original": "leg 2", "stamp": self.follow}), "sha-b", 1, 2, S0 + 5, 1, "steer", 1, 2),
+                (NATIVE, "c", json.dumps({"original": "plain"}), "sha-c", 0, None, S0 + 10, 1, "steer", 0, 3),
+                (NATIVE, "d", "{not-json", "sha-d", 0, None, S0 + 12, 1, None, 0, None),
+                (other, "z", json.dumps({"original": "other", "stamp": self.launch}), "sha-z", 0, None, S0, 1, "launch", 1, 1),
+            ],
+        )
+        con.commit()
+        con.close()
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_host_receipts_reads_current_11_column_schema_and_body_stamps(self):
+        got = T.host_receipts(self.host_db, [NATIVE])
+        self.assertEqual(set(got.keys()), {NATIVE})
+        self.assertEqual(got[NATIVE]["a"], {"stamp": self.launch})
+        self.assertEqual(got[NATIVE]["b"], {"stamp": self.follow})
+        self.assertEqual(got[NATIVE]["c"], {})
+        self.assertEqual(got[NATIVE]["d"], {})
+        for mid in ("a", "b", "c", "d"):
+            for dropped in ("mail_id", "mail_kind", "mail_origin", "author_kind", "stamp_row", "recovery_id"):
+                self.assertNotIn(dropped, got[NATIVE][mid])
+
+    def test_ingest_turns_and_compact_facts_succeed_against_11_column_host_receipts(self):
+        from types import SimpleNamespace
+        import oc_history
+
+        projects = self.root / "projects" / "slug"
+        projects.mkdir(parents=True)
+        transcript = projects / f"{NATIVE}.jsonl"
+        recs = [
+            user(0, "You are a QUICK WORKER", "a"),
+            assistant(1, "m1", stop="end_turn"),
+            user(5, "FOLLOW-UP from your conductor", "b"),
+            assistant(6, "m2", stop="end_turn"),
+            user(10, "Conductor -021 of [ap:T9Z3NQ] writes: check", "c"),
+            assistant(11, "m3", stop="end_turn"),
+        ]
+        transcript.write_bytes(b"".join(lines(*recs)))
+
+        db = connect(self.root / "ledger.sqlite")
+        try:
+            receipt = T.ingest_turns(
+                db, None, {}, self.root / "projects", self.host_db, S0 - 60, S0 + 3600, cutover_flipped_at=None,
+            )
+            self.assertEqual((receipt["claude_sessions"], receipt["turns"]), (1, 3))
+            rows = [
+                tuple(r) for r in db.execute(
+                    "SELECT input_id, kind, kind_source, stamp_row, socket, line FROM turns ORDER BY at"
+                )
+            ]
+            self.assertEqual(rows, [
+                ("a", "launch", "stamp", "IMPL.primary", "[ap:LEG001]", "narrow repair"),
+                ("b", "follow-up", "stamp", "IMPL.repair", "[ap:LEG002]", "leg two"),
+                ("c", "steer", "wording", None, None, None),
+            ])
+        finally:
+            db.close()
+
+        facts = oc_history.compact_facts(
+            "claude", f"claude:{SID}", path=transcript, record={}, sources=SimpleNamespace(host_db=self.host_db),
+        )
+        self.assertIsNotNone(facts)
+        self.assertEqual(
+            [(t["input_id"], t["kind"], t["kind_source"], t["stamp_row"]) for t in facts["turns"]],
+            [
+                ("a", "launch", "stamp", "IMPL.primary"),
+                ("b", "follow-up", "stamp", "IMPL.repair"),
+                ("c", "steer", "wording", None),
+            ],
+        )
+
+
 if __name__ == "__main__":
     unittest.main()

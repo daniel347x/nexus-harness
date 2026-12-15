@@ -858,7 +858,7 @@ def _qfloat(query: dict[str, list[str]], key: str, default: float) -> float:
 #   id=opc-v2@build_server,
 #   slice_labels=opc-v2,opc-v2-reader,
 #   kind=ast,
-#   comment=Wires one V2Reader, one optional V2Updater, one pipe-safe durable _ServerLog, and one hardened V2HTTPServer (128 backlog, loud fault logging) bound strictly to host:port (default 127.0.0.1:9912).,
+#   comment=Takes the next server generation (cursors row server:generation + 1 inside BEGIN IMMEDIATE on its start-up connection) and wires one V2Reader built with that process_generation, one optional V2Updater, one pipe-safe durable _ServerLog, and one hardened V2HTTPServer (128 backlog, loud fault logging) bound strictly to host:port (default 127.0.0.1:9912).,
 # ]
 def build_server(
     *,
@@ -871,15 +871,25 @@ def build_server(
     quiet_logs: bool = False,
     log_file: Path | str | None = None,
 ) -> V2HTTPServer:
-    # Ensure DB schema exists before V2Reader opens its mode=ro connection.
+    # Ensure DB schema exists and take the next server generation before V2Reader opens its mode=ro connection.
     init_conn = v2db.open_rw(db_path)
-    init_conn.close()
+    try:
+        init_conn.execute("BEGIN IMMEDIATE")
+        gen_cur = v2db.get_cursor(init_conn, "server:generation") or {}
+        generation = int(gen_cur.get("generation") or 0) + 1
+        v2db.set_cursor(init_conn, "server:generation", {"generation": generation})
+        init_conn.commit()
+    except Exception:
+        init_conn.rollback()
+        raise
+    finally:
+        init_conn.close()
 
     v2_log = _ServerLog(log_file, quiet_logs=quiet_logs)
     ukw = dict(updater_kwargs or {})
     ukw.setdefault("log_error", v2_log.error)
     raw_engine_db = ukw["engine_db_path"] if "engine_db_path" in ukw else marks_bridge.USE_DEFAULT_ENGINE_DB
-    rdr = v2reader.V2Reader(db_path, engine_db_path=raw_engine_db)
+    rdr = v2reader.V2Reader(db_path, engine_db_path=raw_engine_db, process_generation=generation)
     upd = v2updater.V2Updater(db_path, reader=rdr, tick_seconds=tick_seconds, **ukw) if start_updater else None
 
     httpd = V2HTTPServer((host, int(port)), V2Handler, v2_log=v2_log)

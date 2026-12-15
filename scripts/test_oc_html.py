@@ -91,8 +91,7 @@ class Tree:
             return {'success': True, 'root': deepcopy(self.nodes[nid]), 'export_root_children_status': 'complete',
                     'children': self.kids(nid, params.get('depth'))}
         if (family, verb) == ('anchor', 'point.capture'):
-            assert params['record_kind'] == ('card' if params.get('tags') == ['prog-card'] else 'human')
-            assert params['ap_id'] == 'auto'
+            assert 'record_kind' not in params and params['ap_id'] == 'auto'
             parent = self.resolve(params['parent_handle'])
             nid = f'{len(self.nodes):08x}-0000-4000-8000-000000000000'
             name = params['name'] + ''.join(f' #{t}' for t in params.get('tags') or [])

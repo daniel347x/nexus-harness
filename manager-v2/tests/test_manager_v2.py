@@ -26,6 +26,7 @@ if str(V2_DIR) not in sys.path:
     sys.path.insert(0, str(V2_DIR))
 
 import db as v2db
+import parsers as v2parsers
 import reader as v2reader
 
 
@@ -5168,3 +5169,1321 @@ def test_v2_rounds_pane_clears_removed_last_tag_synchronously_without_touching_o
     rounds.destroy();
     """
     _run_node_js(body)
+
+
+# --------------------------------------------------------------------------- Mid-turn queued messages (UnitSpec [ap:B4WU1H])
+
+
+def _midturn_t1_lines(source_uuid: str, *, attachment_extra: dict | None = None, prompt: str = "mid-turn words") -> list[dict]:
+    """Build T1's canonical Claude JSONL sequence: user u1, assistant m1 tool_use, user tool_result, queued_command attachment, assistant m2."""
+    att = {
+        "type": "queued_command",
+        "prompt": prompt,
+        "commandMode": "prompt",
+    }
+    if source_uuid:
+        att["source_uuid"] = source_uuid
+    if attachment_extra:
+        att.update(attachment_extra)
+    return [
+        {"type": "user", "uuid": "u1", "timestamp": "2026-12-14T14:00:00Z", "message": {"role": "user", "content": "initial ask"}},
+        {
+            "type": "assistant",
+            "uuid": "a1",
+            "timestamp": "2026-12-14T14:00:01Z",
+            "message": {
+                "id": "msg_m1",
+                "role": "assistant",
+                "model": "claude-opus-5-5",
+                "content": [{"type": "tool_use", "id": "toolu_m1", "name": "Bash", "input": {"command": "echo hi"}}],
+            },
+        },
+        {
+            "type": "user",
+            "uuid": "u_tr1",
+            "timestamp": "2026-12-14T14:00:02Z",
+            "message": {
+                "role": "user",
+                "content": [{"type": "tool_result", "tool_use_id": "toolu_m1", "content": "hi", "is_error": False}],
+            },
+        },
+        {
+            "type": "attachment",
+            "uuid": "att-rec-0001",
+            "timestamp": "2026-12-14T14:00:03Z",
+            "isSidechain": False,
+            "attachment": att,
+        },
+        {
+            "type": "assistant",
+            "uuid": "a2",
+            "timestamp": "2026-12-14T14:00:04Z",
+            "message": {
+                "id": "msg_m2",
+                "role": "assistant",
+                "model": "claude-opus-5-5",
+                "content": [{"type": "text", "text": "after mid-turn"}],
+            },
+        },
+    ]
+
+
+def _make_claude_updater_and_reader(tmp_path: Path, claude_root: Path, *, cache_max: int = 20, process_generation: int | None = None):
+    db_path = tmp_path / "v2.sqlite3"
+    rdr_kwargs: dict = {"cache_max": cache_max, "engine_db_path": None}
+    if process_generation is not None:
+        rdr_kwargs["process_generation"] = process_generation
+    rdr = v2reader.V2Reader(db_path, **rdr_kwargs)
+    upd = v2updater.V2Updater(
+        db_path,
+        reader=rdr,
+        claude_roots=(claude_root,),
+        opencode_db_path=tmp_path / "missing.db",
+        agy_brain_root=tmp_path / "no-brain",
+        agy_runs_root=tmp_path / "no-runs",
+        engine_db_path=None,
+    )
+    return db_path, upd, rdr
+
+
+def test_midturn_queued_attachment_becomes_user_turn_in_file_order(tmp_path: Path):
+    """T1: delivered queued_command attachment becomes a user turn in file order keyed by source_uuid."""
+    claude_root = tmp_path / "claude"
+    proj = claude_root / "proj-t1"
+    proj.mkdir(parents=True)
+    uid = "11111111-aaaa-4bbb-8ccc-000000000001"
+    s1 = "aaaaaaaa-1111-4222-8333-000000000001"
+    f = proj / f"{uid}.jsonl"
+    f.write_text("\n".join(json.dumps(x) for x in _midturn_t1_lines(s1)) + "\n", encoding="utf-8")
+
+    db_path, upd, rdr = _make_claude_updater_and_reader(tmp_path, claude_root)
+    try:
+        upd.tick()
+        sid = f"cc-{uid}"
+        ro = v2db.open_ro(db_path)
+        try:
+            rows = ro.execute(
+                "SELECT seq, native_turn_id, role, ts, text, thinking, tools_json FROM turns WHERE session_id = ? ORDER BY seq ASC",
+                (sid,),
+            ).fetchall()
+        finally:
+            ro.close()
+        assert [(r["seq"], r["native_turn_id"], r["role"]) for r in rows] == [
+            (0, "u1", "user"),
+            (1, "msg_m1", "assistant"),
+            (2, s1, "user"),
+            (3, "msg_m2", "assistant"),
+        ]
+        assert rows[2]["text"] == "mid-turn words"
+        assert rows[2]["ts"] == v2parsers.iso_to_ms("2026-12-14T14:00:03Z")
+        assert rows[2]["thinking"] is None
+        assert rows[2]["tools_json"] == rows[0]["tools_json"] and rows[2]["tools_json"] is None
+    finally:
+        upd.stop()
+        rdr.close()
+
+
+def test_midturn_task_notification_attachment_is_a_user_turn(tmp_path: Path):
+    """T2: task-notification queued_command attachment becomes a user turn (parity with between-turn notifications)."""
+    claude_root = tmp_path / "claude"
+    proj = claude_root / "proj-t2"
+    proj.mkdir(parents=True)
+    uid = "11111111-aaaa-4bbb-8ccc-000000000002"
+    s1 = "aaaaaaaa-1111-4222-8333-000000000002"
+    f = proj / f"{uid}.jsonl"
+    lines = _midturn_t1_lines(
+        s1,
+        attachment_extra={"commandMode": "task-notification", "origin": {"kind": "task-notification", "producer": "session-task"}},
+        prompt="<task-notification>done</task-notification>",
+    )
+    f.write_text("\n".join(json.dumps(x) for x in lines) + "\n", encoding="utf-8")
+
+    db_path, upd, rdr = _make_claude_updater_and_reader(tmp_path, claude_root)
+    try:
+        upd.tick()
+        sid = f"cc-{uid}"
+        ro = v2db.open_ro(db_path)
+        try:
+            rows = ro.execute(
+                "SELECT seq, native_turn_id, role, text FROM turns WHERE session_id = ? ORDER BY seq ASC",
+                (sid,),
+            ).fetchall()
+        finally:
+            ro.close()
+        assert [(r["seq"], r["native_turn_id"], r["role"]) for r in rows] == [
+            (0, "u1", "user"),
+            (1, "msg_m1", "assistant"),
+            (2, s1, "user"),
+            (3, "msg_m2", "assistant"),
+        ]
+        assert rows[2]["text"] == "<task-notification>done</task-notification>"
+    finally:
+        upd.stop()
+        rdr.close()
+
+
+def test_midturn_attachment_without_source_uuid_keys_on_record_uuid(tmp_path: Path):
+    """T3: queued_command attachment without source_uuid keys native_turn_id on the record's uuid."""
+    f = tmp_path / "t3.jsonl"
+    r1 = "bbbbbbbb-1111-4222-8333-000000000003"
+    rec = {
+        "type": "attachment",
+        "uuid": r1,
+        "timestamp": "2026-12-14T14:00:05Z",
+        "isSidechain": False,
+        "attachment": {"type": "queued_command", "prompt": "no source uuid", "commandMode": "prompt"},
+    }
+    f.write_text(json.dumps(rec) + "\n", encoding="utf-8")
+    events, _, _, _ = v2parsers.parse_claude_delta(f, 0, None)
+    assert len(events) == 1
+    assert events[0]["kind"] == "turn"
+    assert events[0]["role"] == "user"
+    assert events[0]["native_turn_id"] == r1
+    assert events[0]["text"] == "no source uuid"
+
+
+def test_midturn_sidechain_meta_and_other_attachments_stay_dropped(tmp_path: Path):
+    """T4: sidechain/meta/empty queued attachments, other attachment types, and queue-operation stay dropped."""
+    f = tmp_path / "t4.jsonl"
+    records = [
+        {
+            "type": "attachment",
+            "uuid": "r-sidechain",
+            "timestamp": "2026-12-14T14:01:00Z",
+            "isSidechain": True,
+            "attachment": {"type": "queued_command", "prompt": "sidechain msg", "source_uuid": "s-side"},
+        },
+        {
+            "type": "attachment",
+            "uuid": "r-meta",
+            "timestamp": "2026-12-14T14:01:01Z",
+            "isMeta": True,
+            "attachment": {"type": "queued_command", "prompt": "meta msg", "source_uuid": "s-meta"},
+        },
+        {
+            "type": "attachment",
+            "uuid": "r-empty",
+            "timestamp": "2026-12-14T14:01:02Z",
+            "isSidechain": False,
+            "attachment": {"type": "queued_command", "prompt": "", "source_uuid": "s-empty"},
+        },
+        {
+            "type": "attachment",
+            "uuid": "r-silent",
+            "timestamp": "2026-12-14T14:01:03Z",
+            "attachment": {"type": "silent_turn_reminder", "prompt": "reminder"},
+        },
+        {
+            "type": "attachment",
+            "uuid": "r-edited",
+            "timestamp": "2026-12-14T14:01:04Z",
+            "attachment": {"type": "edited_text_file", "filename": "foo.py"},
+        },
+        {
+            "type": "queue-operation",
+            "operation": "enqueue",
+            "timestamp": "2026-12-14T14:01:05Z",
+            "content": "queued text",
+        },
+    ]
+    f.write_text("\n".join(json.dumps(x) for x in records) + "\n", encoding="utf-8")
+    events, _, _, _ = v2parsers.parse_claude_delta(f, 0, None)
+    assert events == []
+
+
+def test_midturn_turn_served_in_order_by_reader(tmp_path: Path):
+    """T5: V2Reader.get_turns serves the stored mid-turn user turn in order with canonical mark subject."""
+    claude_root = tmp_path / "claude"
+    proj = claude_root / "proj-t5"
+    proj.mkdir(parents=True)
+    uid = "11111111-aaaa-4bbb-8ccc-000000000005"
+    s1 = "aaaaaaaa-1111-4222-8333-000000000005"
+    f = proj / f"{uid}.jsonl"
+    f.write_text("\n".join(json.dumps(x) for x in _midturn_t1_lines(s1)) + "\n", encoding="utf-8")
+
+    _, upd, rdr = _make_claude_updater_and_reader(tmp_path, claude_root)
+    try:
+        upd.tick()
+        sid = f"cc-{uid}"
+        res = rdr.get_turns(sid)
+        assert res is not None and res["turn_count"] == 4
+        turns = res["turns"]
+        assert [(t["seq"], t["native_turn_id"], t["role"]) for t in turns] == [
+            (0, "u1", "user"),
+            (1, "msg_m1", "assistant"),
+            (2, s1, "user"),
+            (3, "msg_m2", "assistant"),
+        ]
+        assert turns[2]["text"] == "mid-turn words"
+        assert turns[2]["subject"] == f"turn:{sid}@{s1}"
+        assert turns[2]["item_key"]
+    finally:
+        upd.stop()
+        rdr.close()
+
+
+def _seed_gen1_pre_rebuild_store(db_path: Path, jsonl_path: Path, uid: str, *, set_old_mtime: bool = False) -> tuple[str, str, int, int]:
+    """Seed a store exactly as parser generation 1 left it for a T1 transcript (u1, msg_m1, msg_m2; no parser key)."""
+    if set_old_mtime:
+        old_ts = time.time() - 7200
+        os.utime(jsonl_path, (old_ts, old_ts))
+    real_path = os.path.realpath(str(jsonl_path))
+    st = os.stat(real_path)
+    sid = f"cc-{uid}"
+    conn = v2db.open_rw(db_path)
+    try:
+        v2db.upsert_session(
+            conn,
+            sid=sid,
+            runtime="claude",
+            native_id=uid,
+            source_path=real_path,
+            title="Pre-rebuild session",
+            state="closed",
+            created_at=1_700_000_000_000,
+            updated_at=int(st.st_mtime * 1000),
+        )
+        v2db.upsert_turn(conn, session_id=sid, role="user", ts=v2parsers.iso_to_ms("2026-12-14T14:00:00Z"), text="initial ask", native_turn_id="u1")
+        v2db.upsert_turn(conn, session_id=sid, role="assistant", ts=v2parsers.iso_to_ms("2026-12-14T14:00:01Z"), text="", native_turn_id="msg_m1")
+        v2db.upsert_turn(conn, session_id=sid, role="assistant", ts=v2parsers.iso_to_ms("2026-12-14T14:00:04Z"), text="after mid-turn", native_turn_id="msg_m2")
+        v2db.set_cursor(conn, f"claude:{real_path}", {"byte_offset": int(st.st_size), "inode": int(st.st_ino)})
+        conn.commit()
+    finally:
+        conn.close()
+    return sid, real_path, int(st.st_size), int(st.st_ino)
+
+
+def test_old_parser_generation_cursor_rebuilds_session_in_file_order(tmp_path: Path):
+    """T6: generation-1 cursor (missing parser key) rebuilds the session in file order via the reset branch."""
+    claude_root = tmp_path / "claude"
+    proj = claude_root / "proj-t6"
+    proj.mkdir(parents=True)
+    uid = "22222222-aaaa-4bbb-8ccc-000000000006"
+    s1 = "aaaaaaaa-2222-4333-8444-000000000006"
+    f = proj / f"{uid}.jsonl"
+    f.write_text("\n".join(json.dumps(x) for x in _midturn_t1_lines(s1)) + "\n", encoding="utf-8")
+
+    db_path = tmp_path / "v2.sqlite3"
+    sid, real_path, _, _ = _seed_gen1_pre_rebuild_store(db_path, f, uid)
+    _, upd, rdr = _make_claude_updater_and_reader(tmp_path, claude_root)
+    try:
+        changed: dict[str, int] = {}
+        resets: set[str] = set()
+        assert upd._ingest_claude_file(Path(real_path), changed, reset_sids=resets) is True
+        upd._conn.commit()
+        assert sid in resets
+        ro = v2db.open_ro(db_path)
+        try:
+            rows = ro.execute(
+                "SELECT seq, native_turn_id, role FROM turns WHERE session_id = ? ORDER BY seq ASC",
+                (sid,),
+            ).fetchall()
+            cur = v2db.get_cursor(ro, f"claude:{real_path}")
+        finally:
+            ro.close()
+        assert [(r["seq"], r["native_turn_id"], r["role"]) for r in rows] == [
+            (0, "u1", "user"),
+            (1, "msg_m1", "assistant"),
+            (2, s1, "user"),
+            (3, "msg_m2", "assistant"),
+        ]
+        assert cur is not None and cur.get("parser") == 2
+    finally:
+        upd.stop()
+        rdr.close()
+
+
+def test_current_parser_generation_cursor_is_a_plain_delta(tmp_path: Path):
+    """T7: a cursor at parser generation 2 takes a plain delta without reset and preserves parser=2."""
+    claude_root = tmp_path / "claude"
+    proj = claude_root / "proj-t7"
+    proj.mkdir(parents=True)
+    uid = "22222222-aaaa-4bbb-8ccc-000000000007"
+    f = proj / f"{uid}.jsonl"
+    f.write_text(_claude_jsonl_line("user", "u1", "2026-12-14T14:00:00Z", "first"), encoding="utf-8")
+
+    db_path, upd, rdr = _make_claude_updater_and_reader(tmp_path, claude_root)
+    try:
+        real_path = os.path.realpath(str(f))
+        st0 = os.stat(real_path)
+        sid = f"cc-{uid}"
+        v2db.upsert_session(upd._conn, sid=sid, runtime="claude", native_id=uid, source_path=real_path, state="open")
+        v2db.upsert_turn(upd._conn, session_id=sid, role="user", ts=1000, text="first", native_turn_id="u1")
+        v2db.set_cursor(upd._conn, f"claude:{real_path}", {"byte_offset": int(st0.st_size), "inode": int(st0.st_ino), "parser": 2})
+        upd._conn.commit()
+
+        with f.open("a", encoding="utf-8") as fh:
+            fh.write(_claude_jsonl_line("user", "u2", "2026-12-14T14:00:05Z", "second"))
+
+        changed: dict[str, int] = {}
+        resets: set[str] = set()
+        assert upd._ingest_claude_file(Path(real_path), changed, reset_sids=resets) is True
+        upd._conn.commit()
+        assert sid not in resets
+        cur = v2db.get_cursor(upd._conn, f"claude:{real_path}")
+        assert cur is not None and cur.get("parser") == 2
+        rows = upd._conn.execute(
+            "SELECT seq, native_turn_id FROM turns WHERE session_id = ? ORDER BY seq ASC",
+            (sid,),
+        ).fetchall()
+        assert [(r["seq"], r["native_turn_id"]) for r in rows] == [(0, "u1"), (1, "u2")]
+    finally:
+        upd.stop()
+        rdr.close()
+
+
+def test_first_ingest_writes_current_parser_generation_without_reset(tmp_path: Path):
+    """T8: first ingest (no cursor) stores turns in order, adds nothing to reset_sids, and writes parser=2."""
+    claude_root = tmp_path / "claude"
+    proj = claude_root / "proj-t8"
+    proj.mkdir(parents=True)
+    uid = "22222222-aaaa-4bbb-8ccc-000000000008"
+    s1 = "aaaaaaaa-2222-4333-8444-000000000008"
+    f = proj / f"{uid}.jsonl"
+    f.write_text("\n".join(json.dumps(x) for x in _midturn_t1_lines(s1)) + "\n", encoding="utf-8")
+
+    _, upd, rdr = _make_claude_updater_and_reader(tmp_path, claude_root)
+    try:
+        real_path = os.path.realpath(str(f))
+        sid = f"cc-{uid}"
+        changed: dict[str, int] = {}
+        resets: set[str] = set()
+        assert upd._ingest_claude_file(Path(real_path), changed, reset_sids=resets) is True
+        upd._conn.commit()
+        assert sid not in resets
+        cur = v2db.get_cursor(upd._conn, f"claude:{real_path}")
+        assert cur is not None and cur.get("parser") == 2
+        rows = upd._conn.execute(
+            "SELECT seq, native_turn_id FROM turns WHERE session_id = ? ORDER BY seq ASC",
+            (sid,),
+        ).fetchall()
+        assert [(r["seq"], r["native_turn_id"]) for r in rows] == [
+            (0, "u1"),
+            (1, "msg_m1"),
+            (2, s1),
+            (3, "msg_m2"),
+        ]
+    finally:
+        upd.stop()
+        rdr.close()
+
+
+def test_rebuild_parse_failure_is_retried_next_tick(tmp_path: Path, monkeypatch):
+    """T9: parse OSError on tick 1 leaves turns and cursor intact and keeps the file selectable for tick 2."""
+    claude_root = tmp_path / "claude"
+    proj = claude_root / "proj-t9"
+    proj.mkdir(parents=True)
+    uid = "22222222-aaaa-4bbb-8ccc-000000000009"
+    s1 = "aaaaaaaa-2222-4333-8444-000000000009"
+    f = proj / f"{uid}.jsonl"
+    f.write_text("\n".join(json.dumps(x) for x in _midturn_t1_lines(s1)) + "\n", encoding="utf-8")
+
+    db_path = tmp_path / "v2.sqlite3"
+    sid, real_path, orig_size, orig_ino = _seed_gen1_pre_rebuild_store(db_path, f, uid, set_old_mtime=True)
+    _, upd, rdr = _make_claude_updater_and_reader(tmp_path, claude_root)
+    try:
+        orig_parse = v2parsers.parse_claude_delta
+
+        def _fail_parse(*args, **kwargs):
+            raise OSError("transient read error")
+
+        monkeypatch.setattr(v2parsers, "parse_claude_delta", _fail_parse)
+        upd.tick()
+
+        ro = v2db.open_ro(db_path)
+        try:
+            rows1 = ro.execute(
+                "SELECT seq, native_turn_id FROM turns WHERE session_id = ? ORDER BY seq ASC",
+                (sid,),
+            ).fetchall()
+            cur1 = v2db.get_cursor(ro, f"claude:{real_path}")
+        finally:
+            ro.close()
+        assert [(r["seq"], r["native_turn_id"]) for r in rows1] == [(0, "u1"), (1, "msg_m1"), (2, "msg_m2")]
+        assert cur1 == {"byte_offset": orig_size, "inode": orig_ino}
+
+        monkeypatch.setattr(v2parsers, "parse_claude_delta", orig_parse)
+        upd.tick()
+
+        ro = v2db.open_ro(db_path)
+        try:
+            rows2 = ro.execute(
+                "SELECT seq, native_turn_id FROM turns WHERE session_id = ? ORDER BY seq ASC",
+                (sid,),
+            ).fetchall()
+            cur2 = v2db.get_cursor(ro, f"claude:{real_path}")
+        finally:
+            ro.close()
+        assert [(r["seq"], r["native_turn_id"]) for r in rows2] == [
+            (0, "u1"),
+            (1, "msg_m1"),
+            (2, s1),
+            (3, "msg_m2"),
+        ]
+        assert cur2 is not None and cur2.get("parser") == 2
+    finally:
+        upd.stop()
+        rdr.close()
+
+
+def test_rebuild_runs_once_per_session(tmp_path: Path):
+    """T10: after a session's rebuild sets parser=2, a second ingest with no file change does not reset or bump rev."""
+    claude_root = tmp_path / "claude"
+    proj = claude_root / "proj-t10"
+    proj.mkdir(parents=True)
+    uid = "22222222-aaaa-4bbb-8ccc-000000000010"
+    s1 = "aaaaaaaa-2222-4333-8444-000000000010"
+    f = proj / f"{uid}.jsonl"
+    f.write_text("\n".join(json.dumps(x) for x in _midturn_t1_lines(s1)) + "\n", encoding="utf-8")
+
+    db_path = tmp_path / "v2.sqlite3"
+    sid, real_path, _, _ = _seed_gen1_pre_rebuild_store(db_path, f, uid)
+    _, upd, rdr = _make_claude_updater_and_reader(tmp_path, claude_root)
+    try:
+        resets1: set[str] = set()
+        assert upd._ingest_claude_file(Path(real_path), {}, reset_sids=resets1) is True
+        upd._conn.commit()
+        assert sid in resets1
+        rev_after_rebuild = int(upd._conn.execute("SELECT rev FROM sessions WHERE id = ?", (sid,)).fetchone()["rev"])
+
+        resets2: set[str] = set()
+        changed2: dict[str, int] = {}
+        assert upd._ingest_claude_file(Path(real_path), changed2, reset_sids=resets2) is True
+        upd._conn.commit()
+        assert resets2 == set()
+        assert changed2 == {}
+        rev_after_second = int(upd._conn.execute("SELECT rev FROM sessions WHERE id = ?", (sid,)).fetchone()["rev"])
+        assert rev_after_second == rev_after_rebuild
+    finally:
+        upd.stop()
+        rdr.close()
+
+
+def test_rolled_back_tick_reselects_its_files(tmp_path: Path):
+    """T11: a tick whose commit raises discards staged skip records so the next tick rebuilds with no file change."""
+    claude_root = tmp_path / "claude"
+    proj = claude_root / "proj-t11"
+    proj.mkdir(parents=True)
+    uid = "22222222-aaaa-4bbb-8ccc-000000000011"
+    s1 = "aaaaaaaa-2222-4333-8444-000000000011"
+    f = proj / f"{uid}.jsonl"
+    f.write_text("\n".join(json.dumps(x) for x in _midturn_t1_lines(s1)) + "\n", encoding="utf-8")
+
+    db_path = tmp_path / "v2.sqlite3"
+    sid, real_path, _, _ = _seed_gen1_pre_rebuild_store(db_path, f, uid, set_old_mtime=True)
+    _, upd, rdr = _make_claude_updater_and_reader(tmp_path, claude_root)
+    real_conn = upd._conn
+
+    class _FailCommitOnceConn:
+        def __init__(self, inner):
+            self._inner = inner
+            self._failed = False
+
+        def commit(self):
+            if not self._failed:
+                self._failed = True
+                raise sqlite3.OperationalError("simulated commit failure")
+            return self._inner.commit()
+
+        def __getattr__(self, name):
+            return getattr(self._inner, name)
+
+    try:
+        upd._conn = _FailCommitOnceConn(real_conn)
+        with pytest.raises(sqlite3.OperationalError, match="simulated commit failure"):
+            upd.tick()
+        upd._conn = real_conn
+
+        upd.tick()
+        ro = v2db.open_ro(db_path)
+        try:
+            rows = ro.execute(
+                "SELECT seq, native_turn_id FROM turns WHERE session_id = ? ORDER BY seq ASC",
+                (sid,),
+            ).fetchall()
+            cur = v2db.get_cursor(ro, f"claude:{real_path}")
+        finally:
+            ro.close()
+        assert [(r["seq"], r["native_turn_id"]) for r in rows] == [
+            (0, "u1"),
+            (1, "msg_m1"),
+            (2, s1),
+            (3, "msg_m2"),
+        ]
+        assert cur is not None and cur.get("parser") == 2
+    finally:
+        upd._conn = real_conn
+        upd.stop()
+        rdr.close()
+
+
+def test_rebuild_never_deletes_rows_another_file_contributed(tmp_path: Path):
+    """T12: I10 refuses rebuild when a session has two Claude cursors, deleting nothing and keeping stored parser values."""
+    claude_root = tmp_path / "claude"
+    proj_a = claude_root / "proj-a"
+    proj_b = claude_root / "proj-b"
+    proj_a.mkdir(parents=True)
+    proj_b.mkdir(parents=True)
+    uid = "22222222-aaaa-4bbb-8ccc-000000000012"
+    s1 = "aaaaaaaa-2222-4333-8444-000000000012"
+    fa = proj_a / f"{uid}.jsonl"
+    fb = proj_b / f"{uid}.jsonl"
+    fa.write_text("\n".join(json.dumps(x) for x in _midturn_t1_lines(s1)) + "\n", encoding="utf-8")
+    fb.write_text(_claude_jsonl_line("user", "u_from_b", "2026-12-14T14:05:00Z", "from second file"), encoding="utf-8")
+
+    real_a = os.path.realpath(str(fa))
+    real_b = os.path.realpath(str(fb))
+    sta = os.stat(real_a)
+    stb = os.stat(real_b)
+    sid = f"cc-{uid}"
+
+    db_path, upd, rdr = _make_claude_updater_and_reader(tmp_path, claude_root)
+    try:
+        v2db.upsert_session(upd._conn, sid=sid, runtime="claude", native_id=uid, source_path=real_b, state="closed")
+        v2db.upsert_turn(upd._conn, session_id=sid, role="user", ts=1000, text="initial ask", native_turn_id="u1")
+        v2db.upsert_turn(upd._conn, session_id=sid, role="user", ts=2000, text="from second file", native_turn_id="u_from_b")
+        v2db.set_cursor(upd._conn, f"claude:{real_a}", {"byte_offset": int(sta.st_size), "inode": int(sta.st_ino)})
+        v2db.set_cursor(upd._conn, f"claude:{real_b}", {"byte_offset": int(stb.st_size), "inode": int(stb.st_ino)})
+        upd._conn.commit()
+
+        resets: set[str] = set()
+        assert upd._ingest_claude_file(Path(real_a), {}, reset_sids=resets) is True
+        assert upd._ingest_claude_file(Path(real_b), {}, reset_sids=resets) is True
+        upd._conn.commit()
+
+        assert resets == set()
+        rows = upd._conn.execute(
+            "SELECT seq, native_turn_id FROM turns WHERE session_id = ? ORDER BY seq ASC",
+            (sid,),
+        ).fetchall()
+        assert [(r["seq"], r["native_turn_id"]) for r in rows] == [(0, "u1"), (1, "u_from_b")]
+        cur_a = v2db.get_cursor(upd._conn, f"claude:{real_a}")
+        cur_b = v2db.get_cursor(upd._conn, f"claude:{real_b}")
+        assert cur_a is not None and "parser" not in cur_a
+        assert cur_b is not None and "parser" not in cur_b
+    finally:
+        upd.stop()
+        rdr.close()
+
+
+def test_on_demand_signature_is_taken_before_the_read(tmp_path: Path, monkeypatch):
+    """T15: _ingest_single takes its file signature before parsing so a line appended after parse is read on the next tick."""
+    claude_root = tmp_path / "claude"
+    proj = claude_root / "proj-t15"
+    proj.mkdir(parents=True)
+    uid = "22222222-aaaa-4bbb-8ccc-000000000015"
+    f = proj / f"{uid}.jsonl"
+    f.write_text(_claude_jsonl_line("user", "u1", "2026-12-14T14:00:00Z", "first"), encoding="utf-8")
+
+    db_path, upd, rdr = _make_claude_updater_and_reader(tmp_path, claude_root)
+    try:
+        upd.tick()
+        sid = f"cc-{uid}"
+        with f.open("a", encoding="utf-8") as fh:
+            fh.write(_claude_jsonl_line("user", "u2", "2026-12-14T14:00:01Z", "second"))
+
+        orig_parse = v2parsers.parse_claude_delta
+        appended = {"done": False}
+
+        def _parse_then_append(path, byte_offset=0, prev_inode=None):
+            res = orig_parse(path, byte_offset, prev_inode)
+            if not appended["done"] and os.path.realpath(str(path)) == os.path.realpath(str(f)):
+                appended["done"] = True
+                with Path(path).open("a", encoding="utf-8") as fh:
+                    fh.write(_claude_jsonl_line("user", "u9", "2026-12-14T14:00:02Z", "raced line"))
+            return res
+
+        monkeypatch.setattr(v2parsers, "parse_claude_delta", _parse_then_append)
+        assert upd.request_ingest(sid) is True
+        monkeypatch.setattr(v2parsers, "parse_claude_delta", orig_parse)
+
+        upd.tick()
+        ro = v2db.open_ro(db_path)
+        try:
+            nids = [r["native_turn_id"] for r in ro.execute("SELECT native_turn_id FROM turns WHERE session_id = ? ORDER BY seq ASC", (sid,)).fetchall()]
+        finally:
+            ro.close()
+        assert nids == ["u1", "u2", "u9"]
+    finally:
+        upd.stop()
+        rdr.close()
+
+
+def test_cursor_only_on_demand_ingest_commits_before_its_signature_publishes(tmp_path: Path):
+    """T16: a cursor-only on-demand ingest commits its cursor advance and publishes its pre-read signature."""
+    claude_root = tmp_path / "claude"
+    proj = claude_root / "proj-t16"
+    proj.mkdir(parents=True)
+    uid = "22222222-aaaa-4bbb-8ccc-000000000016"
+    f = proj / f"{uid}.jsonl"
+    f.write_text(_claude_jsonl_line("user", "u1", "2026-12-14T14:00:00Z", "first"), encoding="utf-8")
+
+    db_path, upd, rdr = _make_claude_updater_and_reader(tmp_path, claude_root)
+    try:
+        upd.tick()
+        sid = f"cc-{uid}"
+        real_path = os.path.realpath(str(f))
+
+        with f.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps({"type": "queue-operation", "operation": "enqueue", "timestamp": "2026-12-14T14:00:05Z"}) + "\n")
+        st_before = os.stat(real_path)
+        expected_sig = (int(st_before.st_ino), int(st_before.st_size), int(st_before.st_mtime_ns))
+
+        assert upd.request_ingest(sid) is True
+        ro = v2db.open_ro(db_path)
+        try:
+            cur = v2db.get_cursor(ro, f"claude:{real_path}")
+        finally:
+            ro.close()
+        assert cur is not None and cur["byte_offset"] == int(st_before.st_size)
+        assert upd._claude_file_stats.get(real_path) == expected_sig
+    finally:
+        upd.stop()
+        rdr.close()
+
+
+def test_failed_on_demand_ingest_leaves_nothing_for_a_later_commit(tmp_path: Path, monkeypatch):
+    """T17: a RuntimeError after a reset delete on the synchronous on-demand route rolls back so a later commit saves nothing."""
+    claude_root = tmp_path / "claude"
+    proj = claude_root / "proj-t17"
+    proj.mkdir(parents=True)
+    uid = "22222222-aaaa-4bbb-8ccc-000000000017"
+    f = proj / f"{uid}.jsonl"
+    f.write_text(
+        _claude_jsonl_line("user", "u1", "2026-12-14T14:00:00Z", "long original user text to allow shrink reset")
+        + _claude_jsonl_line("assistant", "a1", "2026-12-14T14:00:01Z", "long original assistant text"),
+        encoding="utf-8",
+    )
+
+    db_path, upd, rdr = _make_claude_updater_and_reader(tmp_path, claude_root)
+    try:
+        upd.tick()
+        sid = f"cc-{uid}"
+        real_path = os.path.realpath(str(f))
+        orig_cur = v2db.get_cursor(upd._conn, f"claude:{real_path}")
+
+        f.write_text(_claude_jsonl_line("user", "u2", "2026-12-14T14:01:00Z", "short"), encoding="utf-8")
+
+        def _boom(*args, **kwargs):
+            raise RuntimeError("upsert boom")
+
+        monkeypatch.setattr(v2db, "upsert_turn", _boom)
+        with pytest.raises(RuntimeError, match="upsert boom"):
+            upd.request_ingest(sid)
+        upd._conn.commit()
+
+        ro = v2db.open_ro(db_path)
+        try:
+            nids = [r["native_turn_id"] for r in ro.execute("SELECT native_turn_id FROM turns WHERE session_id = ? ORDER BY seq ASC", (sid,)).fetchall()]
+            cur = v2db.get_cursor(ro, f"claude:{real_path}")
+        finally:
+            ro.close()
+        assert nids == ["u1", "msg_a1"]
+        assert cur == orig_cur
+    finally:
+        upd.stop()
+        rdr.close()
+
+
+def test_committed_reset_reaches_cached_reader_when_prune_fails(tmp_path: Path, monkeypatch):
+    """T18: tick notifies the reader immediately after commit, so a failing prune cannot strand a cached clean entry."""
+    claude_root = tmp_path / "claude"
+    proj = claude_root / "proj-t18"
+    proj.mkdir(parents=True)
+    uid = "22222222-aaaa-4bbb-8ccc-000000000018"
+    f = proj / f"{uid}.jsonl"
+    f.write_text(_claude_jsonl_line("user", "u1", "2026-12-14T14:00:00Z", "long original message before shrink"), encoding="utf-8")
+
+    _, upd, rdr = _make_claude_updater_and_reader(tmp_path, claude_root)
+    try:
+        upd.tick()
+        sid = f"cc-{uid}"
+        first = rdr.get_turns(sid)
+        assert first is not None and [t["text"] for t in first["turns"]] == ["long original message before shrink"]
+
+        f.write_text(_claude_jsonl_line("user", "u2", "2026-12-14T14:01:00Z", "short"), encoding="utf-8")
+
+        def _fail_prune():
+            raise RuntimeError("prune exploded")
+
+        monkeypatch.setattr(upd, "_maybe_prune", _fail_prune)
+        with pytest.raises(RuntimeError, match="prune exploded"):
+            upd.tick()
+
+        res = rdr.get_turns(sid, reset_epoch=first["reset_epoch"], rev=first["rev"], after_seq=first["turns"][-1]["seq"])
+        assert res is not None
+        assert res["reset"] is True
+        assert [t["text"] for t in res["turns"]] == ["short"]
+    finally:
+        upd.stop()
+        rdr.close()
+
+
+def test_failed_on_demand_stat_after_reset_commits_nothing(tmp_path: Path, monkeypatch):
+    """T20: an OSError inside _ingest_claude_file after a reset delete propagates out of _ingest_single and rolls back."""
+    claude_root = tmp_path / "claude"
+    proj = claude_root / "proj-t20"
+    proj.mkdir(parents=True)
+    uid = "22222222-aaaa-4bbb-8ccc-000000000020"
+    f = proj / f"{uid}.jsonl"
+    f.write_text(
+        _claude_jsonl_line("user", "u1", "2026-12-14T14:00:00Z", "long original user text for t20 shrink")
+        + _claude_jsonl_line("assistant", "a1", "2026-12-14T14:00:01Z", "long original assistant text for t20"),
+        encoding="utf-8",
+    )
+
+    db_path, upd, rdr = _make_claude_updater_and_reader(tmp_path, claude_root)
+    try:
+        upd.tick()
+        sid = f"cc-{uid}"
+        real_path = os.path.realpath(str(f))
+        orig_cur = v2db.get_cursor(upd._conn, f"claude:{real_path}")
+
+        f.write_text(_claude_jsonl_line("user", "u2", "2026-12-14T14:01:00Z", "short"), encoding="utf-8")
+
+        orig_parse = v2parsers.parse_claude_delta
+        moved = tmp_path / "moved_away.jsonl"
+
+        def _parse_then_move(path, byte_offset=0, prev_inode=None):
+            res = orig_parse(path, byte_offset, prev_inode)
+            if os.path.realpath(str(path)) == real_path and Path(path).exists():
+                Path(path).rename(moved)
+            return res
+
+        monkeypatch.setattr(v2parsers, "parse_claude_delta", _parse_then_move)
+        with pytest.raises(OSError):
+            upd.request_ingest(sid)
+        upd._conn.commit()
+
+        ro = v2db.open_ro(db_path)
+        try:
+            nids = [r["native_turn_id"] for r in ro.execute("SELECT native_turn_id FROM turns WHERE session_id = ? ORDER BY seq ASC", (sid,)).fetchall()]
+            cur = v2db.get_cursor(ro, f"claude:{real_path}")
+        finally:
+            ro.close()
+        assert nids == ["u1", "msg_a1"]
+        assert cur == orig_cur
+    finally:
+        upd.stop()
+        rdr.close()
+
+
+def test_failed_pre_read_stat_keeps_listed_file_selectable(tmp_path: Path, monkeypatch):
+    """T23: PermissionError on a listed file's pre-read stat keeps it on the watchlist so the next tick rebuilds it."""
+    claude_root = tmp_path / "claude"
+    proj = claude_root / "proj-t23"
+    proj.mkdir(parents=True)
+    uid = "22222222-aaaa-4bbb-8ccc-000000000023"
+    s1 = "aaaaaaaa-2222-4333-8444-000000000023"
+    f = proj / f"{uid}.jsonl"
+    f.write_text("\n".join(json.dumps(x) for x in _midturn_t1_lines(s1)) + "\n", encoding="utf-8")
+
+    db_path = tmp_path / "v2.sqlite3"
+    sid, real_path, orig_size, orig_ino = _seed_gen1_pre_rebuild_store(db_path, f, uid, set_old_mtime=True)
+    _, upd, rdr = _make_claude_updater_and_reader(tmp_path, claude_root)
+    try:
+        orig_stat = Path.stat
+        tripped = {"done": False}
+
+        def _stat_fail_once(self, *args, **kwargs):
+            if not tripped["done"] and str(self) == real_path:
+                tripped["done"] = True
+                raise PermissionError("temporary EACCES")
+            return orig_stat(self, *args, **kwargs)
+
+        monkeypatch.setattr(Path, "stat", _stat_fail_once)
+        upd.tick()
+        monkeypatch.setattr(Path, "stat", orig_stat)
+
+        assert tripped["done"] is True
+        ro = v2db.open_ro(db_path)
+        try:
+            rows1 = ro.execute("SELECT seq, native_turn_id FROM turns WHERE session_id = ? ORDER BY seq ASC", (sid,)).fetchall()
+            cur1 = v2db.get_cursor(ro, f"claude:{real_path}")
+        finally:
+            ro.close()
+        assert [(r["seq"], r["native_turn_id"]) for r in rows1] == [(0, "u1"), (1, "msg_m1"), (2, "msg_m2")]
+        assert cur1 == {"byte_offset": orig_size, "inode": orig_ino}
+
+        upd.tick()
+        ro = v2db.open_ro(db_path)
+        try:
+            rows2 = ro.execute("SELECT seq, native_turn_id FROM turns WHERE session_id = ? ORDER BY seq ASC", (sid,)).fetchall()
+            cur2 = v2db.get_cursor(ro, f"claude:{real_path}")
+        finally:
+            ro.close()
+        assert [(r["seq"], r["native_turn_id"]) for r in rows2] == [
+            (0, "u1"),
+            (1, "msg_m1"),
+            (2, s1),
+            (3, "msg_m2"),
+        ]
+        assert cur2 is not None and cur2.get("parser") == 2
+    finally:
+        upd.stop()
+        rdr.close()
+
+
+def test_watched_file_stat_error_keeps_tick_and_file(tmp_path: Path, monkeypatch):
+    """T24: a PermissionError statting one watched file neither rolls back the tick for another file nor drops the errored file."""
+    claude_root = tmp_path / "claude"
+    proj = claude_root / "proj-t24"
+    proj.mkdir(parents=True)
+    uid_a = "22222222-aaaa-4bbb-8ccc-000000000024"
+    uid_b = "22222222-aaaa-4bbb-8ccc-000000000124"
+    fa = proj / f"{uid_a}.jsonl"
+    fb = proj / f"{uid_b}.jsonl"
+    fa.write_text(_claude_jsonl_line("user", "ua1", "2026-12-14T14:00:00Z", "a1"), encoding="utf-8")
+    fb.write_text(_claude_jsonl_line("user", "ub1", "2026-12-14T14:00:00Z", "b1"), encoding="utf-8")
+
+    db_path, upd, rdr = _make_claude_updater_and_reader(tmp_path, claude_root)
+    try:
+        upd.tick()
+        real_a = os.path.realpath(str(fa))
+        sid_a = f"cc-{uid_a}"
+        sid_b = f"cc-{uid_b}"
+        assert real_a in upd._claude_open_paths
+
+        with fa.open("a", encoding="utf-8") as fh:
+            fh.write(_claude_jsonl_line("user", "ua2", "2026-12-14T14:00:05Z", "a2"))
+        with fb.open("a", encoding="utf-8") as fh:
+            fh.write(_claude_jsonl_line("user", "ub2", "2026-12-14T14:00:05Z", "b2"))
+
+        orig_stat = Path.stat
+        tripped = {"done": False}
+
+        def _stat_fail_a_once(self, *args, **kwargs):
+            if not tripped["done"] and str(self) == real_a:
+                tripped["done"] = True
+                raise PermissionError("temporary EACCES on A")
+            return orig_stat(self, *args, **kwargs)
+
+        monkeypatch.setattr(Path, "stat", _stat_fail_a_once)
+        upd.tick()
+        monkeypatch.setattr(Path, "stat", orig_stat)
+
+        assert tripped["done"] is True
+        assert real_a in upd._claude_open_paths
+        ro = v2db.open_ro(db_path)
+        try:
+            b_nids = [r["native_turn_id"] for r in ro.execute("SELECT native_turn_id FROM turns WHERE session_id = ? ORDER BY seq ASC", (sid_b,)).fetchall()]
+        finally:
+            ro.close()
+        assert b_nids == ["ub1", "ub2"]
+
+        upd.tick()
+        ro = v2db.open_ro(db_path)
+        try:
+            a_nids = [r["native_turn_id"] for r in ro.execute("SELECT native_turn_id FROM turns WHERE session_id = ? ORDER BY seq ASC", (sid_a,)).fetchall()]
+        finally:
+            ro.close()
+        assert a_nids == ["ua1", "ua2"]
+    finally:
+        upd.stop()
+        rdr.close()
+
+
+def test_absent_watched_file_leaves_selection_and_returns_with_its_folder(tmp_path: Path):
+    """T25: a watched file renamed out leaves selection on FileNotFoundError and is picked up again when renamed back."""
+    claude_root = tmp_path / "claude"
+    proj = claude_root / "proj-t25"
+    proj.mkdir(parents=True)
+    uid = "22222222-aaaa-4bbb-8ccc-000000000025"
+    f = proj / f"{uid}.jsonl"
+    f.write_text(_claude_jsonl_line("user", "u1", "2026-12-14T14:00:00Z", "before rename"), encoding="utf-8")
+
+    db_path, upd, rdr = _make_claude_updater_and_reader(tmp_path, claude_root)
+    try:
+        upd.tick()
+        sid = f"cc-{uid}"
+        real_f = os.path.realpath(str(f))
+        assert real_f in upd._claude_open_paths
+
+        outside = tmp_path / f"{uid}.jsonl.out"
+        f.rename(outside)
+        upd.tick()
+        assert real_f not in upd._claude_open_paths
+
+        # Ensure directory mtime advances on rename back even on coarse filesystem ticks.
+        prev_dir_mtime = os.stat(proj).st_mtime_ns
+        outside.rename(f)
+        with f.open("a", encoding="utf-8") as fh:
+            fh.write(_claude_jsonl_line("user", "u_back", "2026-12-14T14:01:00Z", "returned"))
+        if os.stat(proj).st_mtime_ns == prev_dir_mtime:
+            os.utime(proj, ns=(prev_dir_mtime + 1_000_000, prev_dir_mtime + 1_000_000))
+
+        upd.tick()
+        ro = v2db.open_ro(db_path)
+        try:
+            nids = [r["native_turn_id"] for r in ro.execute("SELECT native_turn_id FROM turns WHERE session_id = ? ORDER BY seq ASC", (sid,)).fetchall()]
+        finally:
+            ro.close()
+        assert nids == ["u1", "u_back"]
+    finally:
+        upd.stop()
+        rdr.close()
+
+
+def test_exception_mid_pass_reselects_later_listed_files(tmp_path: Path, monkeypatch):
+    """T26: an exception from the first candidate of a newly listed folder discards the staged folder mtime so tick 2 reads both."""
+    claude_root = tmp_path / "claude"
+    proj = claude_root / "proj-t26"
+    proj.mkdir(parents=True)
+    uid1 = "22222222-aaaa-4bbb-8ccc-000000000026"
+    uid2 = "22222222-aaaa-4bbb-8ccc-000000000126"
+    f1 = proj / f"{uid1}.jsonl"
+    f2 = proj / f"{uid2}.jsonl"
+    f1.write_text(_claude_jsonl_line("user", "x1_old", "2026-12-14T12:00:00Z", "x1 old"), encoding="utf-8")
+    f2.write_text(_claude_jsonl_line("user", "x2_old", "2026-12-14T12:00:00Z", "x2 old"), encoding="utf-8")
+
+    db_path = tmp_path / "v2.sqlite3"
+    real1 = os.path.realpath(str(f1))
+    real2 = os.path.realpath(str(f2))
+    st1 = os.stat(real1)
+    st2 = os.stat(real2)
+    sid1 = f"cc-{uid1}"
+    sid2 = f"cc-{uid2}"
+    conn = v2db.open_rw(db_path)
+    try:
+        for sid, uid, rp, st, tid, txt in (
+            (sid1, uid1, real1, st1, "x1_old", "x1 old"),
+            (sid2, uid2, real2, st2, "x2_old", "x2 old"),
+        ):
+            v2db.upsert_session(conn, sid=sid, runtime="claude", native_id=uid, source_path=rp, state="closed")
+            v2db.upsert_turn(conn, session_id=sid, role="user", ts=1000, text=txt, native_turn_id=tid)
+            v2db.set_cursor(conn, f"claude:{rp}", {"byte_offset": int(st.st_size), "inode": int(st.st_ino), "parser": 2})
+        conn.commit()
+    finally:
+        conn.close()
+
+    with f1.open("a", encoding="utf-8") as fh:
+        fh.write(_claude_jsonl_line("user", "x1_new", "2026-12-14T12:05:00Z", "x1 new"))
+    with f2.open("a", encoding="utf-8") as fh:
+        fh.write(_claude_jsonl_line("user", "x2_new", "2026-12-14T12:05:00Z", "x2 new"))
+    old_ts = time.time() - 7200
+    os.utime(f1, (old_ts, old_ts))
+    os.utime(f2, (old_ts, old_ts))
+
+    _, upd, rdr = _make_claude_updater_and_reader(tmp_path, claude_root)
+    try:
+        orig_parse = v2parsers.parse_claude_delta
+        failed_once = {"done": False}
+
+        def _fail_first_parse(*args, **kwargs):
+            if not failed_once["done"]:
+                failed_once["done"] = True
+                raise RuntimeError("mid-pass failure")
+            return orig_parse(*args, **kwargs)
+
+        monkeypatch.setattr(v2parsers, "parse_claude_delta", _fail_first_parse)
+        with pytest.raises(RuntimeError, match="mid-pass failure"):
+            upd.tick()
+        monkeypatch.setattr(v2parsers, "parse_claude_delta", orig_parse)
+
+        ro = v2db.open_ro(db_path)
+        try:
+            n1_mid = [r["native_turn_id"] for r in ro.execute("SELECT native_turn_id FROM turns WHERE session_id = ? ORDER BY seq ASC", (sid1,)).fetchall()]
+            n2_mid = [r["native_turn_id"] for r in ro.execute("SELECT native_turn_id FROM turns WHERE session_id = ? ORDER BY seq ASC", (sid2,)).fetchall()]
+        finally:
+            ro.close()
+        assert n1_mid == ["x1_old"]
+        assert n2_mid == ["x2_old"]
+
+        upd.tick()
+        ro = v2db.open_ro(db_path)
+        try:
+            n1_end = [r["native_turn_id"] for r in ro.execute("SELECT native_turn_id FROM turns WHERE session_id = ? ORDER BY seq ASC", (sid1,)).fetchall()]
+            n2_end = [r["native_turn_id"] for r in ro.execute("SELECT native_turn_id FROM turns WHERE session_id = ? ORDER BY seq ASC", (sid2,)).fetchall()]
+        finally:
+            ro.close()
+        assert n1_end == ["x1_old", "x1_new"]
+        assert n2_end == ["x2_old", "x2_new"]
+    finally:
+        upd.stop()
+        rdr.close()
+
+
+def test_unaccounted_client_rev_is_answered_as_reset(tmp_path: Path):
+    """T13: a client revision outside the reader's retained change floor..published rev answers reset=True from seq 0."""
+    db_path = tmp_path / "v2.sqlite3"
+    sid = "cc-33333333-aaaa-4bbb-8ccc-000000000013"
+    conn = v2db.open_rw(db_path)
+    try:
+        v2db.upsert_session(conn, sid=sid, runtime="claude", native_id=sid[3:], title="Unaccounted rev", state="open")
+        for i in range(12):
+            v2db.upsert_turn(conn, session_id=sid, role="user", ts=1000 + i, text=f"turn {i}", native_turn_id=f"u{i}")
+        conn.commit()
+    finally:
+        conn.close()
+
+    rdr = v2reader.V2Reader(db_path, engine_db_path=None)
+    try:
+        first = rdr.get_turns(sid)
+        assert first is not None and first["turn_count"] == 12
+        old_rev = first["rev"]
+        epoch = first["reset_epoch"]
+
+        # Advance past the 64-entry _rev_changes collapse so floor > old_rev.
+        for _ in range(70):
+            rdr.notify({sid: 11})
+            latest = rdr.get_turns(sid)
+            assert latest is not None
+
+        res = rdr.get_turns(sid, after_seq=11, rev=old_rev, reset_epoch=epoch)
+        assert res is not None
+        assert res["reset"] is True, res
+        assert [t["seq"] for t in res["turns"]] == list(range(12))
+
+        # Also check a client revision strictly newer than the reader's published rev.
+        res_hi = rdr.get_turns(sid, after_seq=11, rev=latest["rev"] + 10, reset_epoch=epoch)
+        assert res_hi is not None
+        assert res_hi["reset"] is True, res_hi
+        assert [t["seq"] for t in res_hi["turns"]] == list(range(12))
+    finally:
+        rdr.close()
+
+
+def test_open_pane_converges_across_restart_rebuild(tmp_path: Path):
+    """T14: a pane holding pre-restart reset_epoch=1 and equal rev/after_seq resets and receives S1 in place after restart+rebuild."""
+    claude_root = tmp_path / "claude"
+    proj = claude_root / "proj-t14"
+    proj.mkdir(parents=True)
+    uid = "33333333-aaaa-4bbb-8ccc-000000000014"
+    s1 = "aaaaaaaa-3333-4444-8555-000000000014"
+    f = proj / f"{uid}.jsonl"
+    f.write_text("\n".join(json.dumps(x) for x in _midturn_t1_lines(s1)) + "\n", encoding="utf-8")
+
+    db_path = tmp_path / "v2.sqlite3"
+    sid, _, _, _ = _seed_gen1_pre_rebuild_store(db_path, f, uid)
+
+    rdr0 = v2reader.V2Reader(db_path, engine_db_path=None, process_generation=0)
+    try:
+        rdr0.notify({sid: 0}, reset_sids={sid})
+        pane_before = rdr0.get_turns(sid)
+        assert pane_before is not None
+        kept_epoch = pane_before["reset_epoch"]
+        assert kept_epoch == 1
+        kept_after_seq = pane_before["turns"][-1]["seq"]
+    finally:
+        rdr0.close()
+
+    _, upd1, rdr1 = _make_claude_updater_and_reader(tmp_path, claude_root, process_generation=1)
+    try:
+        upd1.tick()
+        fresh = rdr1.get_turns(sid)
+        assert fresh is not None
+        published_rev = fresh["rev"]
+
+        # Poll with the new server's exact published rev, plus the pane's kept pre-restart epoch (1) and after_seq.
+        res = rdr1.get_turns(sid, after_seq=kept_after_seq, rev=published_rev, reset_epoch=kept_epoch)
+        assert res is not None
+        assert res["reset"] is True, res
+        assert res["reset_epoch"] == (1 << 32) + 1
+        assert [(t["seq"], t["native_turn_id"], t["role"]) for t in res["turns"]] == [
+            (0, "u1", "user"),
+            (1, "msg_m1", "assistant"),
+            (2, s1, "user"),
+            (3, "msg_m2", "assistant"),
+        ]
+    finally:
+        upd1.stop()
+        rdr1.close()
+
+
+def test_each_server_start_takes_a_new_generation(tmp_path: Path):
+    """T19: build_server increments cursors['server:generation'] inside BEGIN IMMEDIATE and wires V2Reader(process_generation)."""
+    claude_root = tmp_path / "claude"
+    proj = claude_root / "proj-t19"
+    proj.mkdir(parents=True)
+    uid = "33333333-aaaa-4bbb-8ccc-000000000019"
+    f = proj / f"{uid}.jsonl"
+    f.write_text(_claude_jsonl_line("user", "u1", "2026-12-14T14:00:00Z", "hello"), encoding="utf-8")
+
+    db_path, upd, rdr = _make_claude_updater_and_reader(tmp_path, claude_root)
+    try:
+        upd.tick()
+    finally:
+        upd.stop()
+        rdr.close()
+    sid = f"cc-{uid}"
+
+    srv1 = v2server.build_server(
+        host="127.0.0.1",
+        port=0,
+        db_path=db_path,
+        start_updater=False,
+        updater_kwargs={"engine_db_path": None},
+        quiet_logs=True,
+    )
+    try:
+        r1 = srv1.v2_reader.get_turns(sid)
+        assert r1 is not None and r1["reset_epoch"] == 1 * (2**32)
+    finally:
+        srv1.v2_reader.close()
+        srv1.server_close()
+
+    srv2 = v2server.build_server(
+        host="127.0.0.1",
+        port=0,
+        db_path=db_path,
+        start_updater=False,
+        updater_kwargs={"engine_db_path": None},
+        quiet_logs=True,
+    )
+    try:
+        ro = v2db.open_ro(db_path)
+        try:
+            gen_cur = v2db.get_cursor(ro, "server:generation")
+        finally:
+            ro.close()
+        assert gen_cur == {"generation": 2}
+        r2 = srv2.v2_reader.get_turns(sid)
+        assert r2 is not None and r2["reset_epoch"] == 2 * (2**32)
+    finally:
+        srv2.v2_reader.close()
+        srv2.server_close()
+
+
+def test_response_marker_is_never_newer_than_its_turns(tmp_path: Path, monkeypatch):
+    """T21: get_turns samples reset_epoch before obtaining the entry, so a reset notified in between never stamps old turns."""
+    claude_root = tmp_path / "claude"
+    proj = claude_root / "proj-t21"
+    proj.mkdir(parents=True)
+    uid = "33333333-aaaa-4bbb-8ccc-000000000021"
+    f = proj / f"{uid}.jsonl"
+    f.write_text(
+        _claude_jsonl_line("user", "u1", "2026-12-14T14:00:00Z", "first")
+        + _claude_jsonl_line("assistant", "a1", "2026-12-14T14:00:01Z", "reply"),
+        encoding="utf-8",
+    )
+
+    _, upd, rdr = _make_claude_updater_and_reader(tmp_path, claude_root)
+    try:
+        upd.tick()
+        sid = f"cc-{uid}"
+        first = rdr.get_turns(sid)
+        assert first is not None and first["reset_epoch"] == 0
+        pane_rev = first["rev"]
+        pane_after = first["turns"][-1]["seq"]
+
+        orig_load = rdr._load_or_refresh_entry
+        fired = {"done": False}
+
+        def _load_then_notify(*args, **kwargs):
+            entry = orig_load(*args, **kwargs)
+            if not fired["done"]:
+                fired["done"] = True
+                rdr.notify({sid: 0}, reset_sids={sid})
+            return entry
+
+        monkeypatch.setattr(rdr, "_load_or_refresh_entry", _load_then_notify)
+        resp1 = rdr.get_turns(sid, after_seq=pane_after, rev=pane_rev, reset_epoch=first["reset_epoch"])
+        monkeypatch.setattr(rdr, "_load_or_refresh_entry", orig_load)
+
+        assert fired["done"] is True
+        assert resp1 is not None
+        assert resp1["reset_epoch"] == first["reset_epoch"]
+
+        # Remove LRU and _last_rev entries so next load publishes sessions.rev (equal to pane_rev).
+        with rdr._cache_lock:
+            rdr._lru.pop(sid, None)
+            rdr._last_rev.pop(sid, None)
+
+        resp2 = rdr.get_turns(sid, after_seq=pane_after, rev=resp1["rev"], reset_epoch=resp1["reset_epoch"])
+        assert resp2 is not None
+        assert resp2["reset"] is True, resp2
+        assert resp2["reset_epoch"] == first["reset_epoch"] + 1
+    finally:
+        upd.stop()
+        rdr.close()
+
+
+def test_pending_load_across_reset_and_capacity_eviction_keeps_no_old_prefix(tmp_path: Path, monkeypatch):
+    """T22: capacity eviction preserves _dirty_history so a pending load across a reset installs dirty from seq 0."""
+    claude_root = tmp_path / "claude"
+    proj = claude_root / "proj-t22"
+    proj.mkdir(parents=True)
+    uid_a = "33333333-aaaa-4bbb-8ccc-000000000022"
+    uid_b = "33333333-aaaa-4bbb-8ccc-000000000122"
+    fa = proj / f"{uid_a}.jsonl"
+    fb = proj / f"{uid_b}.jsonl"
+    fa.write_text(
+        _claude_jsonl_line("user", "u1", "2026-12-14T14:00:00Z", "u1 long text for shrink")
+        + _claude_jsonl_line("assistant", "a1", "2026-12-14T14:00:01Z", "a1 long text for shrink")
+        + _claude_jsonl_line("user", "u2", "2026-12-14T14:00:02Z", "u2 old turn to be replaced")
+        + _claude_jsonl_line("assistant", "a2", "2026-12-14T14:00:03Z", "a2 long text for shrink")
+        + _claude_jsonl_line("user", "u3", "2026-12-14T14:00:04Z", "u3 trailing turn")
+        + _claude_jsonl_line("assistant", "a3", "2026-12-14T14:00:05Z", "a3 trailing turn"),
+        encoding="utf-8",
+    )
+    fb.write_text(_claude_jsonl_line("user", "ub1", "2026-12-14T14:00:00Z", "session B"), encoding="utf-8")
+
+    db_path, upd, rdr = _make_claude_updater_and_reader(tmp_path, claude_root, cache_max=1)
+    try:
+        upd.tick()
+        sid_a = f"cc-{uid_a}"
+        sid_b = f"cc-{uid_b}"
+        real_a = os.path.realpath(str(fa))
+
+        pane0 = rdr.get_turns(sid_a)
+        assert pane0 is not None and pane0["turn_count"] == 6
+        old_epoch = pane0["reset_epoch"]
+        old_rev = pane0["rev"]
+        old_after = pane0["turns"][-1]["seq"]
+
+        # Mark A's cached entry dirty from seq 3 (keeps old prefix u1, a1, u2).
+        rdr.notify({sid_a: 3})
+
+        # Rewrite A shorter as u1, a1, uX, a2 (shrink reset) and commit without delivering notify yet.
+        fa.write_text(
+            _claude_jsonl_line("user", "u1", "2026-12-14T14:00:00Z", "u1")
+            + _claude_jsonl_line("assistant", "a1", "2026-12-14T14:00:01Z", "a1")
+            + _claude_jsonl_line("user", "uX", "2026-12-14T14:00:02Z", "uX")
+            + _claude_jsonl_line("assistant", "a2", "2026-12-14T14:00:03Z", "a2"),
+            encoding="utf-8",
+        )
+        changed: dict[str, int] = {}
+        resets: set[str] = set()
+        assert upd._ingest_claude_file(Path(real_a), changed, reset_sids=resets) is True
+        upd._conn.commit()
+        assert sid_a in resets
+
+        orig_row_to_turn = v2reader._row_to_turn
+        interleaved = {"done": False}
+
+        def _row_to_turn_with_reset_and_eviction(*args, **kwargs):
+            if not interleaved["done"] and kwargs.get("session_id") == sid_a:
+                interleaved["done"] = True
+                rdr.notify(changed, reset_sids=resets)
+                # Serving B with cache_max=1 capacity-evicts A while A's load is pending.
+                b_res = rdr.get_turns(sid_b)
+                assert b_res is not None
+            return orig_row_to_turn(*args, **kwargs)
+
+        monkeypatch.setattr(v2reader, "_row_to_turn", _row_to_turn_with_reset_and_eviction)
+        resp1 = rdr.get_turns(sid_a, after_seq=old_after, rev=old_rev, reset_epoch=old_epoch)
+        monkeypatch.setattr(v2reader, "_row_to_turn", orig_row_to_turn)
+
+        assert interleaved["done"] is True
+        assert resp1 is not None
+        assert resp1["reset_epoch"] == old_epoch
+
+        resp1_tail = resp1["turns"][-1]["seq"] if resp1["turns"] else -1
+        resp2 = rdr.get_turns(sid_a, after_seq=resp1_tail, rev=resp1["rev"], reset_epoch=resp1["reset_epoch"])
+        assert resp2 is not None
+        assert resp2["reset"] is True, resp2
+
+        ro = v2db.open_ro(db_path)
+        try:
+            sql_rows = ro.execute(
+                "SELECT seq, native_turn_id FROM turns WHERE session_id = ? ORDER BY seq ASC",
+                (sid_a,),
+            ).fetchall()
+        finally:
+            ro.close()
+        expected = [(r["seq"], r["native_turn_id"]) for r in sql_rows]
+        assert expected == [(0, "u1"), (1, "msg_a1"), (2, "uX"), (3, "msg_a2")]
+        assert [(t["seq"], t["native_turn_id"]) for t in resp2["turns"]] == expected
+    finally:
+        upd.stop()
+        rdr.close()

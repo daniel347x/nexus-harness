@@ -83,7 +83,8 @@ def test_render_units_quotes_the_account_and_checkout(systemd, tmp_path, monkeyp
     assert ' mem ingest\nTimeoutStartSec=840\n' in rendered[units.UNITS[0]]
     assert ' mem claims run --no-wait\nTimeoutStartSec=600\n' in rendered[units.UNITS[2]]
     assert "OnCalendar=*:13/15\nPersistent=true\nAccuracySec=15s\n" in rendered[units.TIMERS[0]]
-    assert "OnCalendar=*-*-* 12:30:00 UTC\nPersistent=true\nAccuracySec=15s\n" in rendered[units.TIMERS[1]]
+    # Hourly at :30 UTC, beside the claims day (from 12:30 UTC) of the run's done-today check.
+    assert "OnCalendar=*-*-* *:30:00 UTC\nPersistent=true\nAccuracySec=15s\n" in rendered[units.TIMERS[1]]
 
 
 def test_dry_run_prints_every_rendered_unit_without_sudo(systemd, tmp_path, capsys):

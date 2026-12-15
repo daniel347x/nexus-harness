@@ -518,34 +518,32 @@ async def check(a, job_text: str) -> dict:
 #   id=oc-quick@create_home,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Create a program-kind quick or full root without an automatic star, then capture the verbatim job as socket or spec and the optional shape Brief as brief. Return root and job handles, with the Brief handle on the launch namespace for row 001 and its ignition; the birth card follows the acknowledged canonical root note in write_root. Stars and Keep remain Dan's choices.,
+#   comment=Create a quick or full program root without an automatic star, then capture the verbatim job as a socket or spec and the optional shape Brief; no kind argument reaches NEXUS, only the companion's own tags. Return root and job handles, with the Brief handle on the launch namespace for row 001 and its ignition; the birth card follows the acknowledged canonical root note in write_root. Stars and Keep remain Dan's choices.,
 # ]
 async def create_home(a, job_text: str) -> tuple[str, str, str]:
     """Create an unstarred root, job and optional full Brief → (root AP-ID, root uuid, job AP-ID).
-    Pass each record's kind; keep the optional shape Brief's handle as a.brief_handle for launch."""
+    Keep the optional shape Brief's handle as a.brief_handle for launch."""
     full = getattr(a, "full", False)
     async with Workflowy() as wf:
         j = await wf_call(wf, "anchor", "dock.create", {"name": f"{'PROGRAM' if full else '⚡ QUICK PROGRAM'} · {a.title}", "parent_handle": a.parent,
-                                                         "local": True, "extra_tags": ROOT_TAGS, "record_kind": "program"})
+                                                         "local": True, "extra_tags": ROOT_TAGS})
         root_uuid = ((j.get("detail") or {}).get("root_node_ids") or [None])[0]
         if not root_uuid:
             raise SystemExit(f"❌ dock.create returned no node id: {json.dumps(j)[:300]}")
-        j = await wf_call(wf, "anchor", "point.assign_id", {"node_handle": root_uuid, "ap_id": "auto",
-                                                         "record_kind": "program"})
+        j = await wf_call(wf, "anchor", "point.assign_id", {"node_handle": root_uuid, "ap_id": "auto"})
         root = reply_ap(j)
         if not root:
             raise SystemExit(f"❌ assigning the root's AP-ID returned none (root {root_uuid}): {json.dumps(j)[:300]}")
         j = await wf_call(wf, "anchor", "point.capture", {"parent_handle": root_uuid,
                       "name": f"{'📋 Job' if full else '⚡ QUICK'} · {a.title}", "content": job_text, "ap_id": "auto",
-                      "tags": ["prog-spec--expand"] if full else ["prog-result"],
-                      "record_kind": "spec" if full else "socket"})
+                      "tags": ["prog-spec--expand"] if full else ["prog-result"]})
         job = reply_ap(j)
         if not job:
             raise SystemExit(f"❌ capturing the job returned no AP-ID (root {root}): {json.dumps(j)[:300]}")
         if full and a.brief_text is not None:
             j = await wf_call(wf, "anchor", "point.capture", {"parent_handle": root_uuid,
                       "name": f"📨 Brief · {a.title} · shape · for -001 · rev 1", "content": a.brief_text,
-                      "ap_id": "auto", "tags": ["prog-brief--expand"], "record_kind": "brief"})
+                      "ap_id": "auto", "tags": ["prog-brief--expand"]})
             a.brief_handle = reply_ap(j)
             if not a.brief_handle:
                 raise SystemExit(f"❌ capturing the Brief returned no AP-ID (root {root}): {json.dumps(j)[:300]}")

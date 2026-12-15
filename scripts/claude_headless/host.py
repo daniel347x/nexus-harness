@@ -241,6 +241,15 @@ def released_receipt(receipt):
                 or receipt.get('released_by_operator') or receipt.get('released_as_stale'))
 
 
+STORAGE_BUSY = 'StorageBusy'  # a channel session's store write lost to SQLite lock contention; released by the tick
+
+
+def storage_busy(error):
+    """True for SQLite lock contention (SQLITE_BUSY or SQLITE_LOCKED, extended codes included): transient, not damage."""
+    code = getattr(error, 'sqlite_errorcode', None)
+    return isinstance(code, int) and code & 0xff in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED)
+
+
 def witness(pid):
     """One live process's identity witness in the host's recorded shape, or None when it is not live.
 
@@ -960,10 +969,10 @@ class NativeSession:
     #   id=opc@NativeSession.failed_storage,
     #   slice_labels=opc-basic,opc-claude-restart,
     #   kind=ast,
-    #   comment=Pause channel parsing without losing unread bytes; a real ENOSPC or SQLITE_FULL becomes the existing SpaceExhausted type even before the root tick, so positive space releases it. Other storage errors and the pipe lane keep their existing explicit release.,
+    #   comment=Pause channel parsing without losing unread bytes; retain the originating OS and SQLite error facts in memory even when the incident cannot commit. ENOSPC or SQLITE_FULL becomes SpaceExhausted; SQLITE_BUSY/LOCKED becomes StorageBusy, released by the existing tick once its write commits. Other errors and the pipe lane keep explicit release.,
     # ]
     def failed_storage(self, error):
-        """Record the storage failure; only proved channel disk-full errors join automatic release."""
+        """Record the storage failure; only proved channel disk-full or lock-contention errors join automatic release."""
         if self.on_channels:
             self.process.pause()  # retain every unread byte; release rewinds to committed stream ends
         if not self.infrastructure_error:
@@ -975,13 +984,20 @@ class NativeSession:
         if self.on_channels and full:
             self.channel_space_loss = True
             self.infrastructure_error = channels.SpaceExhausted.__name__
+        elif self.on_channels and storage_busy(error):
+            self.infrastructure_error = STORAGE_BUSY  # nothing lost: unread bytes wait behind the pause
         else:
             self.infrastructure_error = type(error).__name__
         self.record['infrastructure_error'] = self.infrastructure_error
+        self.record['infrastructure_error_detail'] = {
+            'type': type(error).__name__, 'errno': getattr(error, 'errno', None),
+            'sqlite_errorcode': code, 'sqlite_errorname': getattr(error, 'sqlite_errorname', None)}
         self.record['state'] = 'infrastructure_error'
         try:
             self.host.supervisor.incident(self.record, 'infrastructure_error', 'escalate',
-                detail={'failure': self.infrastructure_error, 'durable_acceptance': 'withheld'}, attention=True)
+                detail={'failure': self.infrastructure_error,
+                        'error': self.record['infrastructure_error_detail'],
+                        'durable_acceptance': 'withheld'}, attention=True)
         except Exception:
             # When the store itself is down, the live state is the only truthful surface.
             self.record['incident_unpersisted'] = True
@@ -991,10 +1007,10 @@ class NativeSession:
     #   id=opc@NativeSession.clear_infrastructure_error,
     #   slice_labels=opc-basic,
     #   kind=ast,
-    #   comment=Release storage failure through direct control writes and stream checkpoints; preserve channel rewind, explicit pipe loss, withheld-versus-uncertain inputs and the single native readback without an event append.,
+    #   comment=Commit the release record before clearing the live failure or resuming readers; the existing admission snapshot restores state on rollback so a still-locked store remains retryable. Retain OS and SQLite error facts in the gap, channel rewind, uncertain inputs and the single native readback.,
     # ]
     def clear_infrastructure_error(self, disposition):
-        """Resume durable retention after a storage failure, with the gap journaled, never hidden.
+        """Resume durable retention only after its release record commits; rollback retains the live failure.
 
         Inputs the gap may have answered stay pending (uncertain): ``release_input`` dispositions them. An input
         the writer never wrote is marked ``withheld`` (the process never saw it; it is never sent later). One it wrote,
@@ -1004,6 +1020,7 @@ class NativeSession:
         session's receipts say what is known before any restart; adoption resolves any other input not journaled as
         written the same way, each by its own record and never by its order (:func:`adoption.resolve_unwritten`)."""
         prior = {'infrastructure_error': self.infrastructure_error or self.record.get('infrastructure_error'),
+                 'infrastructure_error_detail': self.record.get('infrastructure_error_detail'),
                  'since': self.record.get('infrastructure_error_at'),
                  'incident_unpersisted': bool(self.record.get('incident_unpersisted')),
                   'lost_bytes': dict(self.lost_bytes), 'withheld_message_uuids': sorted(self.withheld)}
@@ -1034,6 +1051,7 @@ class NativeSession:
                 self.store.put('receipts', self.sid, receipt, mid)
         gap = {**prior, 'cursor': cursor, 'raw_gaps': gaps, 'disposition': disposition}
         values = {'infrastructure_error': None, 'incident_unpersisted': None, 'infrastructure_error_at': None,
+                  'infrastructure_error_detail': None,
                   'state_before_infrastructure_error': None, 'retention_gap': gap}
         if gaps or resync or any(prior['lost_bytes'].values()) or self.channel_space_loss:
             values['protocol_attention'] = True
@@ -1042,10 +1060,14 @@ class NativeSession:
             values['state'] = self.record.get('state_before_infrastructure_error') or 'ready'
         elif not exit_finished:
             values.update(state='exited_draining', owner='draining')  # exited() completes it once drained
+        # update mutates the live record before Store.put. A failed release must not leave
+        # ready/None in memory while the readers remain paused, or the tick loses its retry key.
+        # Reuse the existing record/settlement commit boundary, in both durability modes.
+        with self.admission(True), self.store.batch():
+            self.update(**values)
         self.infrastructure_error = None
         self.stdout_broken, self.stdout_resync = False, resync
         self.lost_bytes, self.withheld, self.unrecorded = {'stdout': 0, 'stderr': 0}, set(), set()
-        self.update(**values)
         if self.on_channels:
             self.process.resume(*ends)
             self.channel_space_loss = False
@@ -5153,10 +5175,10 @@ class Host:
     #   id=opc@Host.channel_storage_tick,
     #   slice_labels=opc-basic,opc-claude-restart,
     #   kind=ast,
-    #   comment=One statvfs per one-second lifecycle tick: zero available bytes pauses live channel readers with unknown loss; positive space releases typed SpaceExhausted failures whether the tick or a native read/write noticed full storage first, retrying a failed release on the next tick.,
+    #   comment=One statvfs per one-second lifecycle tick: zero available bytes pauses live channel readers with unknown loss; positive space releases typed SpaceExhausted failures whether the tick or a native read/write noticed full storage first, and typed StorageBusy (SQLite lock contention) failures, retrying a failed release on the next tick (a store still locked raises no new incident).,
     # ]
     def channel_storage_tick(self):
-        """Observe zero space once per root; release only the existing typed channel disk-full failures."""
+        """Observe zero space once per root; release the typed channel disk-full and lock-contention failures."""
         volume = os.statvfs(self.root)
         empty = volume.f_bavail * volume.f_frsize == 0
         for sid, session in list(self.sessions.items()):
@@ -5178,6 +5200,12 @@ class Host:
                     session.failed_storage(error)
                 else:
                     self.disk_full_sessions.discard(sid)
+            elif (session.infrastructure_error or session.record.get('infrastructure_error')) == STORAGE_BUSY:
+                try:  # the release's own commit is the probe that the lock has gone
+                    session.clear_infrastructure_error('host store lock contention ended (SQLITE_BUSY/LOCKED)')
+                except Exception as error:
+                    if not storage_busy(error):
+                        session.failed_storage(error)  # a different failure keeps its explicit release
         self.disk_full_sessions.intersection_update(self.sessions)
 
     # @beacon[
@@ -5582,6 +5610,33 @@ class Host:
         return SimpleNamespace(sid=sid, store=self.store, record=record,
                                pending=set(record.get('pending_message_uuids') or []))
 
+    # @beacon[
+    #   id=opc@Host.native_session_health,
+    #   slice_labels=opc-host-core,opc-claude-host-sessions,
+    #   kind=ast,
+    #   comment=Read resident Claude session and process objects directly for opt-in core health: actual admission state, storage failure facts, channel pause and exit watcher status. No store read, native control, state repair or second readiness authority.,
+    # ]
+    def native_session_health(self):
+        """The process owner's current facts, not the Reader's last committed session/card."""
+        result = {}
+        for session in self.sessions.values():
+            record, process = session.record, session.process
+            exit_task = getattr(session, '_exit_task', None)
+            result[record['execution_id']] = {
+                'generation': session.generation, 'adopted': getattr(session, 'adopted', False),
+                'record_state': record.get('state'), 'owner': record.get('owner'),
+                'infrastructure_error': session.infrastructure_error,
+                'infrastructure_error_at': record.get('infrastructure_error_at'),
+                'infrastructure_error_detail': copy.deepcopy(record.get('infrastructure_error_detail')),
+                'incident_unpersisted': record.get('incident_unpersisted', False),
+                'process': {'pid': process.pid, 'returncode': process.returncode,
+                    'exit_code_unknown': process.exit_code_unknown if session.on_channels else None,
+                    'channel_readers_paused': process.paused if session.on_channels else None},
+                'exit_task': {'started': exit_task is not None,
+                    'done': exit_task.done() if exit_task is not None else None,
+                    'cancelled': exit_task.cancelled() if exit_task is not None else None}}
+        return result
+
     def state(self, execution_id):
         sid = native_id(execution_id)
         if sid in self.sessions:
@@ -5889,7 +5944,7 @@ class Host:
     #   id=opc@Host.dispatch,
     #   slice_labels=opc-basic,opc-host-core,opc-neon-host,
     #   kind=ast,
-    #   comment=Dispatch core Claude and Antigravity verbs, exact receipts, typed reads, top-level drain alias to Neon and singular incident resolution; self.stopping allows Neon reads and neon_gate(status) but omits delivery; health.implemented still advertises internal/sub-routed names (mcp_status, mcp_reconnect, context_tool_rebind, forget_neon) and stale collection_scope text despite read-only Collector; retired rows/replay/working-store and Neon events/tool_step routes are absent.,
+    #   comment=Dispatch native actuators and typed reads without changing admission policy; core health optionally reads actual resident Claude session and process objects, including failures absent from the store. Keep Neon control reads routable during a stop and omit retired payload routes.,
     # ]
     async def dispatch(self, packet, reply=None):
         """Dispatch each runtime to its owner; surviving typed Neon control reads remain available during a stop."""
@@ -5942,6 +5997,7 @@ class Host:
                             'context_tool_rebind'],
                     'account_admission': 1, 'default_account_switch': 1, 'fork_login': 1, 'seat_fork_login': 1,
                     'workflowy_readiness': 1, 'workflowy_invocation': 1,
+                    'native_sessions_readback': 1,
                     'forget': self.forget_health(),
                     # What this start found: cc- ID lists, each generation in one of them, read by the warm restart.
                     'warm': {key: list(ids) for key, ids in self.warm.items()},
@@ -6023,6 +6079,8 @@ class Host:
                     from .collector import measure_lifecycle_memory
                     answer['lifecycle_memory'] = await asyncio.to_thread(
                         measure_lifecycle_memory, self.collector.memory_snapshot_inputs())
+            if params.get('native_sessions'):
+                answer['native_sessions'] = self.native_session_health()
             for part in self.health_parts:
                 answer.update(part())  # attached modules' health (contract rev 1 §6, §10)
             if getattr(self, 'antigravity', None) is not None:

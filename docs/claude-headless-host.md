@@ -159,6 +159,14 @@ native output loss length unknown. An ENOSPC or SQLite full-disk error noticed b
 or read first carries the same `SpaceExhausted` type. When space returns the tick automatically
 journals and releases these typed failures, sets protocol attention and takes one native readback. Freeing
 space is the only human step. There is no reserve threshold, launch gate, truncation or rotation.
+A channel write that loses SQLite lock contention (`SQLITE_BUSY` or `SQLITE_LOCKED`, as during a warm
+restart's overlap) carries the typed `StorageBusy` instead: nothing is lost, and the same tick releases it
+once the release's own write commits, retrying quietly while the store stays locked. Every other storage
+error keeps its explicit release (`oc.sh seat resolve … --clear-infrastructure`).
+An unsuccessful release keeps its live failure and paused readers intact; neither is cleared before
+the release record commits, so continued contention cannot lose the next tick's retry.
+The original OS/SQLite error type and codes stay in `infrastructure_error_detail`, even if the
+failure's incident cannot commit; a successful release retains them in `retention_gap`.
 A fill-and-free wholly between ticks or during a host gap is not detected. The same holds if the
 disk cannot persist the flip, the host dies, and space is freed in the gap; a missing native reply
 may need a readback or steer. Native transcripts and tools' files are not removed.
@@ -274,7 +282,12 @@ its running tool carries on, and an open Manager turn never holds a restart.
 
 Health `warm` is `{adopted, ended, pipe, uncertain}`, lists of `cc-` IDs found at reconstruction for
 this start. It is not a live exit inventory: a process that later exits can remain in `adopted`.
-Use its exact `state` and process witness for current ownership and exit facts.
+With the Reader enabled, `state` and cards are **committed store projections**, not core memory.
+For the actual Send/close admission state and process object's exit facts, use
+`printf '{"native_sessions":true}' | bash scripts/claude_host.sh call health`
+(`native_sessions_readback: 1` advertises this read). `native_sessions` contains only resident
+Claude generations: record state, infrastructure failure, channel pause, process return code
+and exit watcher status, read directly by their owning core without a native request or repair.
 
 ## Exact local client contract (protocol version 1)
 

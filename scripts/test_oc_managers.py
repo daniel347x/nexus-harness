@@ -105,11 +105,11 @@ def test_a_sub_session_is_pointed_at_the_current_manager_instead(sender, target,
 
 def test_the_other_refusals():
     assert allowed("260", "257-z")["short"] == "folded" and allowed("260", "257-z")["instead"] is None
-    assert allowed("260", "260")["short"] == "yourself" and allowed("260-a", "260-a")["short"] == "yourself"
+    assert allowed("260", "260")["allowed"] and allowed("260-a", "260-a")["allowed"]   # a Manager may steer itself
     assert allowed("260-a", "261")["short"] == "no such session"
     assert allowed(None, "260")["short"] == "sender unknown"
     assert allowed("260-a", "260", current=False)["short"] == "UNKNOWN"
-    assert allowed("260-a", "260a")["allowed"] is False                               # 260a = 260-a: yourself
+    assert allowed("260-a", "260a")["allowed"] is True                                # 260a = 260-a: itself, allowed
 
 
 # ------------------------------------------------------------------------------------ who is sending
@@ -529,7 +529,7 @@ def test_primary_is_the_current_primary_itself_never_the_inbox():
 def test_a_sub_session_open_or_closed_of_any_primary_steers_the_current_primary():
     for sender in ("258-c", "258-b", "260-a"):        # open or closed, of an earlier primary or the current one
         assert oc_managers.steer_rule(duty_state(), sender, "260")["allowed"]
-    assert oc_managers.steer_rule(duty_state(), "260", "260")["short"] == "yourself"   # the primary itself: refused
+    assert oc_managers.steer_rule(duty_state(), "260", "260")["allowed"]   # the primary itself: allowed
 
 
 WATCHES = [{"name": "[ap:PG260B] 🟢 Sub-session 260-b · Residue + Board — watch #mgr-watch", "uuid": "u-260b"}]

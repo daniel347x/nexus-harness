@@ -102,7 +102,7 @@ def test_finish_notice_and_explain_progress_and_abandoned_work(desk, ruling_payl
     report = sweep(desk.store, spawn_fn=lambda *a: spawned.append(a), standing_fn=lambda *a: calls.append(a),
         proc_alive_fn=lambda *a: False, meta_reader=lambda sid: {"state": "ended"}, now_ms=NOW)
     assert report.abandoned == ["DK-abandoned"]
-    assert any(a[-1][-2:] == ["desk", "explain"] for a in spawned)
+    assert any(a[-1][-3:] == ["desk", "explain", "--write-report"] for a in spawned)
     assert any(a[-1][-1] == "notice:" + RUN for a in spawned)
     assert desk.store.read("SELECT accepted, ruling_id FROM desk_run_items WHERE run_id='DK-abandoned'")[0][0] == 1
     assert len(calls) == 1

@@ -157,7 +157,7 @@ flowchart TB
     FINW["Desk.finish_run, one (desk, msg) transaction:<br/>the run's transition and its one card_notice Mail row"]
     MAILBOX[("msg_messages: the one outbox every delivering Desk write commits into")]
     READS["desk cards / settled / history / conversation<br/>read-only on Desk.reader, one WAL snapshot"]
-    EXPL["desk explain: report_* update and its desk_seq_log witness<br/>(owed runs stay enrolled while claude-crunch pauses automatic reports)"]
+    EXPL["desk explain --write-report: report_* update and its desk_seq_log witness<br/>(owed runs stay enrolled while claude-crunch pauses automatic reports)"]
     WAKE["desk wake --at &lt;ISO-UTC&gt;<br/>one kind='wake' Mail row with not_before"]
     L5["level-5 ingest: a detached oc-desk-ingest-&lt;pid&gt;-&lt;hex&gt; child, never awaited"]
     SEAT --> PROXY
@@ -189,7 +189,8 @@ work.
 | `desk finish` | the run and its accepted items, the run's rulings, `config/claude-crunch.json` | `Desk.finish_run`: the run's transition (`state`, `finished_at_ms`, `explain_enrolled_at_ms`) and its one `card_notice` Mail row, in one `(desk, msg)` transaction | SQLite's write lock (30 s busy timeout); the explain is a detached unit it never awaits | a busy timeout surfaces the store error; refused while an accepted item still lacks a ruling (exit 1); an already-finished run is an idempotent retry; a paused automatic report leaves the run enrolled and owed |
 | `desk cards --open`, `desk settled --since`, `desk history --since`/`--id`, `desk conversation` | `Desk.reader` (read-only), the partial indexes `desk_rulings_open_cards` and `desk_rulings_settled`, and `_report_view` for history's JSON | read-only | none | N/A |
 | `desk wake --at` | the body file; `Mail.require_live()` | one `msg_messages` row `kind='wake'` with `not_before` | its own `not_before` | nothing is sent before it; no shell file, timer or second store is written |
-| `desk explain [DR-…]` | the enrolled runs (`desk_runs.explain_*`) or the named rulings, the ruling's report | `desk_rulings.report_*` and its `desk_seq_log` witness | the report model's turn | `desk_reports_auto: false` leaves every enrolled run owed; named ids still run |
+| `desk explain DR-…` | the ruling through the same `Desk.reader` read as `desk history --id` | read-only | none | a missing id prints `· no such ruling` and exits 1; no caller gate, report configuration or writer is consulted |
+| `desk explain --write-report [DR-…]` | the enrolled runs (`desk_runs.explain_*`) or the named rulings, the ruling's report | `desk_rulings.report_*` and its `desk_seq_log` witness | the report model's turn | `desk_reports_auto: false` leaves every enrolled run owed; named ids still run |
 | `desk run` | modes, Dan's recent turns; CAS `offering(T) → claimed(T)` when offered | the run row, `batch.json`/`conversation.md` and the seat's drafts scratch, CAS `claimed(T) → accepted(T) \| released(T)` | the seat's start (`message_uuid=first_input_uuid`) | lost claim → exit 1, no seat started, the run row `withdrawn`; `SeatError` → exit 3, `released`, recorded on the run |
 
 **Where the Desk's writes queue: the Mail mailbox.** A delivering ruling, a card notice and a wake are each one

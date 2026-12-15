@@ -144,8 +144,12 @@ flowchart TD
   maps to an explicit `retention_domain` (`ladder`, `engine`, `usage`, `host`, `nodes`,
   `claude`, `git`, `memory`, `state`, and Library domains). A declared per-asset `retention`
   overrides its domain's `keep` ladder, so Group `P` keeps `6h:4, daily:14, weekly:4` while
-  the 42 GB Group `M` stays `newest: 1`. `plan_thinning` and `plan_library_thinning` run
-  unconditionally post-capture: a latched entry in `receipts/alarms.json` pauses ONLY its own
+  the 42 GB Group `M` stays `newest: 1`. The shared `ladder` keeps
+  `8×15m, 12×hourly, 8×6h, 14×daily`, with weekly and monthly
+  counts explicitly zero (disabled, not an unbounded slice). This applies to all co-resident
+  groups `A/B/C/D/H/I/L/V`; other domains and the Library retain their own schedules.
+  `plan_thinning` and `plan_library_thinning` run unconditionally post-capture: a latched entry
+  in `receipts/alarms.json` pauses ONLY its own
   domain (and dependent Library sets), while every sibling domain continues rotating. Active
   degraded items and single-day missed Git repos hold a **Last-Good Pin** on their newest
   clean snapshot until cleared or ignored. Approved deletes record incremental high-water
@@ -201,8 +205,10 @@ flowchart TD
 ## What grows (bounded)
 
 - `E:\WSL-Backup\` and `ManagerLibrary\system-backup\` grow with the stores they copy; per-domain
-  keep-ladders bound copy counts unconditionally (with `max_removals_per_run=4` per domain), and
-  a shrink alarm latches only its own domain rather than freezing unrelated rotations.
+  keep-ladders limit ordinary retained copy counts (with `max_removals_per_run=4` per domain),
+  not bytes. Dependency closure and Last-Good Pins keep needed copies, and a shrink alarm
+  pauses its own domain's rotation while captures continue; there is no unconditional size
+  ceiling or deletion of Library exports.
 - `~/.local/state/opencode-companion/backup/decisions/` prunes `consumed/` decisions,
   `receipts/`, and applied `shrink-credits.json` entries older than 90 days on write under
   `decisions.lock` (watched by `oc_census` `store:backup-decisions` at 0.1 GB).

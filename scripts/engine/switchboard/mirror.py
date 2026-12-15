@@ -99,8 +99,7 @@ class WorkflowyDoor:
 
     def create(self, parent: str, name: str, note: str) -> str:
         reply = json.loads(self._call("anchor", "point.capture", {"parent_handle": parent, "name": name,
-                                                                    "content": note, "ap_id": "auto",
-                                                                    "record_kind": "log"}))
+                                                                    "content": note, "ap_id": "auto"}))
         ids = ((reply.get("detail") or reply).get("root_node_ids") or [None])
         if not ids[0]:
             raise RuntimeError(f"the mirror node was not created under {parent}: {str(reply)[:200]}")

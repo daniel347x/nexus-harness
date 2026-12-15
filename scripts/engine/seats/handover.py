@@ -239,12 +239,12 @@ async def _read_note(handle: str) -> str:
 
 
 async def _create_page(dock: str, title: str, text: str) -> str:
-    """Create a socket-kind role page once, then fill its own handle by exact edit."""
+    """Create a role page once, then fill its own handle by exact edit."""
     from oc_common import WorkflowyHTTP, find_yaml_key, note_json
     ap, uuid_re = r"\[ap:[A-Za-z0-9]+\]", r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}"
     async with WorkflowyHTTP() as wf:
         raw = await wf.call("anchor", "point.capture", {"parent_handle": dock, "name": title, "content": text,
-                                                       "ap_id": "auto", "record_kind": "socket"})
+                                                       "ap_id": "auto"})
         result = note_json(raw) or {}
         if not result.get("success"):
             raise RuntimeError(f"page creation not acknowledged ({' '.join(str(raw).split())[:240]})")

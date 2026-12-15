@@ -53,7 +53,7 @@ class FakeWF:
         params = dict(params or {})
         self.calls.append((family, verb, params))
         if (family, verb) == ("anchor", "point.capture"):
-            assert params["record_kind"] == "socket" and params["ap_id"] == "auto"
+            assert "record_kind" not in params and params["ap_id"] == "auto"
             self.prompt = params["content"]
             self.captures.append(params)
             socket = self.sockets.pop(0) if self.sockets else "[ap:GATHER]"
@@ -212,7 +212,7 @@ def test_programless_pinned_visible_seat_records_actual_id_before_delivery_and_i
     assert waits == [("ses_ACTUAL_NATIVE_ID", 540)] * 3
     assert wf.calls == [("anchor", "point.capture", {"parent_handle": "[ap:MGRDOC]",
                                                      "name": "🔬 Boom research · Gapless handoff",
-                                                      "content": wf.prompt, "ap_id": "auto", "record_kind": "socket"})]
+                                                      "content": wf.prompt, "ap_id": "auto"})]
     assert result["sessionId"] == "ses_ACTUAL_NATIVE_ID"
     assert result["usage"] == usage
     assert "sealed" not in result["usage"]

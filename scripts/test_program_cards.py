@@ -86,7 +86,7 @@ class Workflowy:
             return json.dumps({'success': True, 'root': self.root, 'children': self.children,
                                'export_root_children_status': 'complete'})
         if (family, verb) == ('anchor', 'point.capture'):
-            assert params['ap_id'] == 'auto' and params['record_kind'] == 'card' and params['tags'] == ['prog-card']
+            assert params['ap_id'] == 'auto' and 'record_kind' not in params and params['tags'] == ['prog-card']
             assert params['parent_handle'] == UUID
             assert not any('#prog-card' in c['name'] for c in self.children), 'duplicate create'
             self.children.append({'id': CARD, 'name': '[ap:CARD01] ' + params['name'] + ' #prog-card', 'note': params['content'],

@@ -3760,8 +3760,7 @@ async def _publish_note(sb, wf, note: dict, *, key: str, by: str, now: float) ->
     state = "adopted" if ap else "recorded"
     if ap is None:
         content = _note_content(note, by=by, now=now)
-        params = {"parent_handle": parent, "name": _note_title(note), "content": content, "ap_id": "auto",
-                  "record_kind": "note"}
+        params = {"parent_handle": parent, "name": _note_title(note), "content": content, "ap_id": "auto"}
         try:
             reply = _reply_of(await wf.call("anchor", "point.capture", params,
                                             invocation_id=_note_invocation(key, "capture")))

@@ -113,4 +113,43 @@ flowchart LR
   2. **Reply/Refine text parsing (`l1_history.py:61-111, 206-226`):** relies on unfenced `\n\n---\n\n`, literal `**↩ REPLY TO AN EARLIER MESSAGE/TOOL CALL.**`, `User says:`, and `Turn id:` prose; Reply context becomes an L3 `reply-context` companion (`author=program-agent`).
   3. **Silent record-kind swallow (`labels.py:128-201`):** `_stored_kind` opens one process-scoped `Store.reader()` (`_KIND_STORE_TRIED`, `atexit`), swallows **every** exception to `None`, and never retries; `kind_of_title` then silently falls through ~30 ordered title-emoji, tag, and path regex rules. L2 (`l2_sessions.py:241-245`) and L3 (`l3_nexus.py:374-399`) also infer `forklift` and `Manager-Session-NNN writes` from titles.
   4. **Desk conversation feed (`manager_turns.py:83-85, 114-154, 542-548`):** discovers live Claude JSONL by sanitizing `cwd` into a `~/.claude/projects/` directory name, asks host `state` for Manager role (`l1_history.py:609-611`), discovers live Neon Managers via `Room.sessions` + `adapters/agy_transcript.read_session` + direct RO `host.sqlite3` `read_synthetic_steps`, and swallows per-source failures so `desk_feed` never raises.
-  5. **Timers:** `oc-mem-ingest.timer` (every 15 min at `:13,:28,:43,:58`, `TimeoutStartSec=840`) and `oc-mem-claims.timer` (daily 12:30 UTC under `claims/run.lock`).
+  5. **Timers (see detail below):** `oc-mem-ingest.timer` (every 15 min at `:13,:28,:43,:58`, `TimeoutStartSec=840`) and `oc-mem-claims.timer` (hourly at `:30` UTC under `claims/run.lock`, one finished run per claims day from 12:30 UTC).
+- `oc-mem-ingest.timer`: every 15 minutes at :13, :28, :43, :58 (`TimeoutStartSec=840`, idle I/O). Levels 1 to 6,
+  App notes, then immediate L1 and L2 vectors and hourly L3 to L6 vectors. After publication, the
+  L5 leg returns exit 75 until the protocol flip; no fallback source is used.
+- `oc-mem-claims.timer`: hourly at :30 UTC, `mem claims run --no-wait` under `claims/run.lock`: one finished run a
+  claims day (from 12:30 UTC). A firing exits at once when one finished that day; a running run whose Claude session
+  the host reports alive waits under an hour and past it is closed through `seat_turn.close` (Dan's one-hour cutoff);
+  a closed or gone run is marked `failed` with one `role:primary` notice (`oc_engine.send`), then a new run starts.
+  The default window anchors on the newest `finished` run only. Its seat writes claims through
+  `MemoryWriter.submit` + `complete`.
+
+## Where it is fragile today
+
+- **The read entry is still a writer's entry (until M1/D-2).** `open_index` opens read-write and commits; on a
+  converted file every open reclaims pages. Remaining `open_index` readers can wait up to 10 s
+  behind an ingest and then fail; `open_reader` avoids that write-lock wait for D-2.
+- **A search can still rebuild `vectors/` (until M1).** One global `vec_generation` is bumped by `store.upsert_doc`
+  when it replaces an existing document, by `embed.save_vectors` when it saves at least one vector, and by `compact`
+  in the new file. The next search then rebuilds each level it scores before it answers: read-only to SQLite, a write
+  to the filesystem, and a read that grows with the level.
+- **Run folders and `ingest.log` still grow (until the D-4 flip and M1's trim).** `oc_desk.main` no longer scans run
+  folders before writes, so historical folders no longer slow Desk commands, but they are not yet packed or trimmed
+  by age before cutover; the terminal-state trim above takes over afterwards. `ingest.log` still
+  grows without bound.
+- **The live Git working copy stays on E: behind 9P until the Manager runs `oc.sh export relocate --to ~/nexus-data --apply`.**
+  S10.5 is landed on `main` (with `gitwriter.recover` / `git-intent.json` deleted); commits move onto Linux ext4 once
+  that one quiet-moment move completes.
+
+Code: `config/memory_vocab.toml` (the closed vocabulary), `scripts/memory/vocab.py` (`load_vocab`,
+`split_doc_key`, `format_doc_key`, `validate_enum`), `scripts/memory/claims_store.py` (`ClaimsStore`,
+`changed_since`, `import_from_git`),
+`scripts/memory/gitwriter.py` (`MemoryWriter`, `drain`, `claim_delivery`, `record_dispatched`,
+`reconcile_delivery`, `resolve_delivery`, `advance_active`, `migrate_unsynced_runs_once`),
+`scripts/memory/l45_files.py` (`claim_document`, `ruling_document`, `ingest_claims`, `ingest_rulings`),
+`scripts/memory/store.py` (`open_index`, `open_reader`, `Index.commit`, `upsert_doc`),
+`scripts/memory/retention.py` (`prune`, `trim_desk_runs`, `cutoff_ms`), `scripts/memory/vectors.py` (`source`,
+`level_matrix`, `build_matrix`, `maintain`), `scripts/oc_mem.py` (`main`, `cmd_ingest`, `status_data`, `append_log`),
+`scripts/oc_desk.py` (`cmd_rule`, `ingest_level5`), `scripts/record_kinds.py` (`retrieval_kind_of`),
+`scripts/memory/labels.py` (`kind_of_title`), `scripts/memory/claims.py`, `scripts/memory/units.py`, units
+`scripts/systemd/oc-mem-{ingest,claims}.{timer,service}`.

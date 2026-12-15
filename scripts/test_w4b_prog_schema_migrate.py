@@ -248,7 +248,7 @@ class Workflowy:
             return json.dumps(dict(success=True, root=self.root, children=self.children,
                                    export_root_children_status="complete"))
         if (family, verb) == ("anchor", "point.capture"):
-            assert params["ap_id"] == "auto" and params["record_kind"] == "card"
+            assert params["ap_id"] == "auto" and "record_kind" not in params
             self.children.append(dict(id=self.card_id, name="[ap:CARD01] " + params["name"] + " #prog-card",
                                       note=params["content"], modifiedAt=self.now, parent_id=self.root_id))
             return json.dumps(dict(success=True, detail=dict(root_node_ids=[self.card_id])))

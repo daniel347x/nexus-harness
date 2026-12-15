@@ -1,4 +1,9 @@
-"""K6 birth arguments, entirely offline: real creators, stubbed daemon clients."""
+"""Creators send NEXUS no birth metadata, entirely offline: real creators, stubbed daemon clients.
+
+NEXUS is standalone Workflowy tooling: companion creators keep their own kinds in Workflowy tags and the
+companion's stores, and never pass ``record_kind`` or birth ``refs`` to a NEXUS create. These tests prove the
+absence at each real creator and, by AST, across every production script's create calls.
+"""
 import ast
 import asyncio
 import copy
@@ -12,6 +17,8 @@ from test_claude_observer_recovery import store as observer_store
 
 
 HERE = Path(__file__).resolve().parent
+BIRTH_ARGUMENTS = ("record_kind", "refs")
+
 
 
 class Daemon:
@@ -39,13 +46,11 @@ class Daemon:
         return self.reply(family, verb, params)
 
 
-@pytest.mark.parametrize("creator,expected", [
-    ("steer", "steer"), ("ask", "qa"), ("seal", "log"),
-    ("relay evidence", "note"), ("relay report", "report"), ("relay socket", "socket"),
-    ("relay dock", "note"), ("role handover", "socket"), ("switchboard", "log"),
-    ("optimizer", "socket"), ("boom socket", "socket"), ("run-on alert", "note"), ("wait marker", "log"),
+@pytest.mark.parametrize("creator", [
+    "steer", "ask", "seal", "relay evidence", "relay report", "relay socket", "relay dock",
+    "role handover", "switchboard", "optimizer", "boom socket", "run-on alert", "wait marker",
 ])
-def test_shared_creators_send_kind_and_auto_id(monkeypatch, creator, expected):
+def test_shared_creators_send_no_birth_arguments_and_keep_auto_id(monkeypatch, creator):
     import oc_common
     import oc_steer
     import oc_seal
@@ -67,10 +72,8 @@ def test_shared_creators_send_kind_and_auto_id(monkeypatch, creator, expected):
         runtime = oc_relay.Runtime()
         if creator == "relay dock":
             assert runtime.create_dock(parent, name, note) == "born-uuid"
-        elif creator == "relay evidence":
-            assert runtime.capture(parent, name, note) == "[ap:BORN01]"
         else:
-            assert runtime.capture(parent, name, note, record_kind=expected) == "[ap:BORN01]"
+            assert runtime.capture(parent, name, note) == "[ap:BORN01]"
     elif creator == "role handover":
         from engine.seats.handover import _create_page
         assert asyncio.run(_create_page(parent, name, note)) == "[ap:BORN01]"
@@ -104,12 +107,12 @@ def test_shared_creators_send_kind_and_auto_id(monkeypatch, creator, expected):
     assert params["parent_handle"] == parent
     if creator != "wait marker":
         assert params.get("content", params.get("description")) == note
-    assert params["record_kind"] == expected
+    assert not set(BIRTH_ARGUMENTS) & set(params)
     assert params["ap_id"] == "auto"
 
 
 @pytest.mark.parametrize("full", [False, True])
-def test_quick_and_full_births_preserve_order_and_name_kinds(monkeypatch, full):
+def test_quick_and_full_births_preserve_order_and_send_no_kind(monkeypatch, full):
     import oc_quick
     daemon = Daemon()
     monkeypatch.setattr(oc_quick, "Workflowy", lambda: daemon)
@@ -124,8 +127,7 @@ def test_quick_and_full_births_preserve_order_and_name_kinds(monkeypatch, full):
     asyncio.run(oc_quick.create_home(args, "The original job.\n"))
     assert [v for _, v, _ in daemon.calls] == (
         ["dock.create", "point.assign_id", "point.capture"] + (["point.capture"] if full else []))
-    assert [p["record_kind"] for _, _, p in daemon.calls] == (
-        ["program", "program", "spec" if full else "socket"] + (["brief"] if full else []))
+    assert all(not set(BIRTH_ARGUMENTS) & set(p) for _, _, p in daemon.calls)
     assert events == []  # The canonical identity has not been written yet.
     assert daemon.calls[2][2]["content"] == "The original job.\n"
     assert all(p["ap_id"] == "auto" for _, v, p in daemon.calls if v != "dock.create")
@@ -137,34 +139,33 @@ def test_quick_and_full_births_preserve_order_and_name_kinds(monkeypatch, full):
                         "kind": "full" if full else "quick"})]
 
 
-@pytest.mark.parametrize("kind", ["log", "socket", "report", "human", "note"])
-def test_bookkeeping_shared_capture_carries_the_callers_kind(tmp_path, kind):
+def test_bookkeeping_shared_capture_sends_no_birth_arguments(tmp_path):
     import conductor_bookkeeping as B
     from test_conductor_bookkeeping_effects import EffectRuntime, journal_for, prepare
     runtime = EffectRuntime()
     journal = journal_for(prepare(runtime), tmp_path)
-    kwargs = {} if kind == "log" else {"record_kind": kind}
     target = asyncio.run(B.capture_artifact(journal, "test birth", runtime=runtime, parent="[ap:PROG]",
-                                            title="The original name", content="The original note.\n", **kwargs))
+                                            title="The original name", content="The original note.\n"))
     captures = [p for f, v, p, _ in runtime.calls if (f, v) == ("anchor", "point.capture")]
     assert len(captures) == 1
-    assert captures[0]["record_kind"] == kind and captures[0]["ap_id"] == "auto"
+    assert not set(BIRTH_ARGUMENTS) & set(captures[0]) and captures[0]["ap_id"] == "auto"
     assert runtime.notes[target][1] == "The original note.\n"
 
 
-def test_step_names_receipt_socket_log_and_human_at_the_daemon(tmp_path):
+def test_step_names_receipt_socket_log_and_human_without_birth_arguments(tmp_path):
     from test_oc_step import StepRuntime, execute, full_job, install, run_block, start_for
     runtime = StepRuntime(tmp_path)
     install(runtime, run_block(next=full_job(), start=start_for()))
     result = execute(runtime)
     assert result["outcome"] == "completed"
     captures = [p for f, v, p, _ in runtime.calls if (f, v) == ("anchor", "point.capture")]
-    assert [p["record_kind"] for p in captures] == ["log", "socket", "log", "human"]
+    assert len(captures) == 4
+    assert all(not set(BIRTH_ARGUMENTS) & set(p) for p in captures)
     assert all(p["ap_id"] == "auto" for p in captures)
 
 
 @pytest.mark.parametrize("kind", ["audit", "spec", "consolidation"])
-def test_next_create_forwards_the_authors_kind_without_guessing(tmp_path, kind):
+def test_next_create_keeps_the_authors_kind_internal_and_sends_none(tmp_path, kind):
     from test_oc_step import StepRuntime, execute, full_job, install, run_block, start_for
     runtime = StepRuntime(tmp_path)
     job = {**full_job(), "record_kind": kind}
@@ -174,58 +175,11 @@ def test_next_create_forwards_the_authors_kind_without_guessing(tmp_path, kind):
     captures = [p for f, v, p, _ in runtime.calls if (f, v) == ("anchor", "point.capture")]
     assigned = [p for p in captures if p["name"] == job["title"]]
     assert len(assigned) == 1
-    assert assigned[0]["record_kind"] == kind and assigned[0]["ap_id"] == "auto"
-
-
-def test_handoff_names_report_human_log_and_working_note_at_the_daemon(tmp_path, monkeypatch):
-    from test_oc_handoff import HandoffRuntime, execute, request_for
-    from engine.prog.bookkeeping import Bookkeeping
-    from engine.store import Store
-    with Store.open() as store:
-        Bookkeeping.ensure(store)
-        Bookkeeping(store).mark_migrated()
-    runtime = HandoffRuntime(tmp_path)
-    existing = set(runtime.notes)
-    read_note = runtime.read_note
-
-    async def artifact_readback(handle):
-        name, note = await read_note(handle)
-        # Capture verification removes the reader's presentation newline. The existing state export,
-        # unlike a new capture, must retain the same raw bytes supplied by this fixture's inventory.
-        return name, "\n" + note if handle not in existing else note
-
-    monkeypatch.setattr(runtime, "read_note", artifact_readback)
-    call = runtime.call
-
-    async def fixture_call(family, verb, params, **kwargs):
-        if (family, verb) == ("node", "scry"):
-            from test_oc_step import earlier_reply
-            assert params["root_handle"] == "[ap:PROG]"
-            return earlier_reply((await runtime.inventory("[ap:PROG]"))["nodes"])
-        return await call(family, verb, params, **kwargs)
-
-    monkeypatch.setattr(runtime, "call", fixture_call)
-    del runtime.notes["[ap:ARTIFACTS]"]
-    del runtime.parents["[ap:ARTIFACTS]"]
-    request = request_for(runtime)
-    request["chat_only_notes"] = [{"class": "fact", "speaker": "Conductor", "time": "2026-12-01T06:00:00Z",
-                                   "text": "The original supporting fact.", "at": "[ap:PROG]"}]
-    request["development_artifacts"] = [{"root": "/tmp/opencode/record-kind-fixture",
-                                         "needs": "The next worker.", "release": "At integration."}]
-    result = execute(runtime, request)
-    assert result["outcome"] == "completed", result.get("pending") or result
-    captures = [p for f, v, p, _ in runtime.calls if (f, v) == ("anchor", "point.capture")]
-    kinds = {p["name"]: p["record_kind"] for p in captures}
-    assert any(name.startswith("Working note") and kind == "note" for name, kind in kinds.items())
-    assert any(name.startswith("Conductor Report") and kind == "report" for name, kind in kinds.items())
-    assert any(name.startswith("🗣️ For the human") and kind == "human" for name, kind in kinds.items())
-    assert any(name.startswith("Conductor log") and kind == "log" for name, kind in kinds.items())
-    assert kinds["🧹 Development artifacts"] == "note"
-    assert all(p["ap_id"] == "auto" for p in captures)
+    assert "record_kind" not in assigned[0] and assigned[0]["ap_id"] == "auto"
 
 
 @pytest.mark.parametrize("forklift", [False, True])
-def test_fork_receipt_and_human_child_name_their_kinds(monkeypatch, tmp_path, forklift):
+def test_fork_receipt_and_human_child_send_no_birth_arguments(monkeypatch, tmp_path, forklift):
     import oc_seat
     from test_oc_seat_manager_fork import report_args
     daemon = Daemon()
@@ -237,10 +191,11 @@ def test_fork_receipt_and_human_child_name_their_kinds(monkeypatch, tmp_path, fo
     monkeypatch.setattr(oc_seat, "receipt_dock", dock)
     monkeypatch.setattr(oc_seat, "launched_conductors", lambda fork: ([], None))
     assert oc_seat.fork_receipt(title="The job", sid="ses_fork", forklift=forklift, session="999") == "[ap:BORN01]"
-    assert daemon.calls[0][2]["record_kind"] == "socket" and daemon.calls[0][2]["ap_id"] == "auto"
+    assert "record_kind" not in daemon.calls[0][2] and daemon.calls[0][2]["ap_id"] == "auto"
     assert oc_seat.cmd_report(report_args(tmp_path, "Answer only.")) == 0
     captures = [p for f, v, p in daemon.calls if (f, v) == ("anchor", "point.capture")]
-    assert [p["record_kind"] for p in captures] == ["socket", "human"]
+    assert len(captures) == 2
+    assert all(not set(BIRTH_ARGUMENTS) & set(p) for p in captures)
     assert all(p["ap_id"] == "auto" for p in captures)
 
 
@@ -270,10 +225,10 @@ def test_ledger_bundle_is_supporting_note_with_auto_id():
     assert asyncio.run(oc_session.ledgers_write(args)) == 0
     captures = [p for f, v, p in reads.calls if (f, v) == ("anchor", "point.capture")]
     assert len(captures) == 1
-    assert captures[0]["record_kind"] == "note" and captures[0]["ap_id"] == "auto"
+    assert "record_kind" not in captures[0] and captures[0]["ap_id"] == "auto"
 
 
-def test_observer_program_pages_are_logs_but_the_master_index_stays_unchanged(observer_store):
+def test_observer_program_pages_and_master_index_send_no_kind(observer_store):
     from test_claude_observer_recovery import SESSION_DOCK, WorkflowyFixture, observation, service
     daemon = WorkflowyFixture(observer_store)
     recovery = service(observer_store, daemon)
@@ -283,12 +238,12 @@ def test_observer_program_pages_are_logs_but_the_master_index_stays_unchanged(ob
     assert len(captures) == 2
     program = next(p for p in captures if p["parent_handle"] == "[ap:PROG1]")
     master = next(p for p in captures if p["parent_handle"] == SESSION_DOCK)
-    assert program["record_kind"] == "log" and "record_kind" not in master
+    assert "record_kind" not in program and "record_kind" not in master
     assert program["ap_id"] == original["pages"]["[ap:PROG1]"]["ap_id"]
     assert master["ap_id"] == original["pages"]["master"]["ap_id"]
 
 
-def test_inbox_digest_creator_passes_log_and_auto_id(monkeypatch):
+def test_inbox_digest_creator_sends_no_birth_arguments(monkeypatch):
     import oc_common
     import oc_inbox_agent
     daemon, state = Daemon(), {"findings": {}}
@@ -303,11 +258,11 @@ def test_inbox_digest_creator_passes_log_and_auto_id(monkeypatch):
     assert oc_inbox_agent.publish("2026-12-05") == "born-uuid"
     assert len(daemon.calls) == 1
     params = daemon.calls[0][2]
-    assert params["record_kind"] == "log" and params["ap_id"] == "auto"
+    assert not set(BIRTH_ARGUMENTS) & set(params) and params["ap_id"] == "auto"
     assert "The original digest." in params["content"]
 
 
-def test_find_socket_creator_passes_socket_and_auto_id(monkeypatch, tmp_path):
+def test_find_socket_creator_sends_no_birth_arguments(monkeypatch, tmp_path):
     import oc_seal
     import oc_view_find
     import oc_view_run
@@ -335,10 +290,10 @@ def test_find_socket_creator_passes_socket_and_auto_id(monkeypatch, tmp_path):
     assert result["state"] == "searching", result
     assert len(daemon.calls) == 1
     params = daemon.calls[0][2]
-    assert params["record_kind"] == "socket" and params["ap_id"] == "auto"
+    assert not set(BIRTH_ARGUMENTS) & set(params) and params["ap_id"] == "auto"
 
 
-def test_boom_nudge_socket_creator_passes_socket_and_auto_id(monkeypatch, tmp_path):
+def test_boom_nudge_sockets_send_no_birth_arguments(monkeypatch, tmp_path):
     import oc_view_research as research
     from seat_turn import TurnEnd
     daemon = Daemon()
@@ -374,12 +329,12 @@ def test_boom_nudge_socket_creator_passes_socket_and_auto_id(monkeypatch, tmp_pa
         log=str(tmp_path / "nudge.log"), seconds=5, rearm=False))
     assert row["nudged"] is True and value.startswith("The deliverable")
     assert len(daemon.calls) == 2
-    assert [p["record_kind"] for _, _, p in daemon.calls] == ["socket", "socket"]
+    assert all(not set(BIRTH_ARGUMENTS) & set(p) for _, _, p in daemon.calls)
     assert all(p["ap_id"] == "auto" for _, _, p in daemon.calls)
     assert daemon.calls[1][2]["name"] == "🔬 Boom research · finish the deliverable"
 
 
-def test_switchboard_return_note_creator_passes_note_and_auto_id(monkeypatch):
+def test_switchboard_return_note_creator_sends_no_birth_arguments(monkeypatch):
     from engine.switchboard import digest, return_lanes
 
     daemon = Daemon()
@@ -408,7 +363,7 @@ def test_switchboard_return_note_creator_passes_note_and_auto_id(monkeypatch):
     assert got["note"] == "[ap:BORN01]"
     captures = [p for f, v, p in daemon.calls if (f, v) == ("anchor", "point.capture")]
     assert len(captures) == 1
-    assert captures[0]["record_kind"] == "note" and captures[0]["ap_id"] == "auto"
+    assert "record_kind" not in captures[0] and captures[0]["ap_id"] == "auto"
 
 
 CREATE_CALLS = frozenset({
@@ -418,14 +373,6 @@ CREATE_CALLS = frozenset({
     ("anchor", "point.assign_id"),
     ("anchor", "point.extract"),
     ("anchor", "point.promote"),
-})
-
-# Creators that write outside programs (Manager Session Docks, carry-forward
-# archives, snapshot/export views), per RECON [ap:Z7QV0K].
-OUTSIDE_PROGRAM_CREATORS = frozenset({
-    "oc_session.py",
-    "oc_carry_forward.py",
-    "oc_sessions.py",
 })
 
 
@@ -473,15 +420,16 @@ def _match_create_call(call: ast.Call) -> tuple[str, str, ast.expr | None] | Non
     return None
 
 
-def _dict_expr_has_record_kind(expr: ast.expr) -> bool:
+def _dict_expr_birth_arguments(expr: ast.expr) -> list[str]:
+    """Every birth-argument key a create payload dict expression spells, keys or dict(...) keywords alike."""
+    found = []
     for nested in ast.walk(expr):
         if isinstance(nested, ast.Dict):
-            if any(isinstance(k, ast.Constant) and k.value == "record_kind" for k in nested.keys):
-                return True
+            found.extend(key.value for key in nested.keys
+                         if isinstance(key, ast.Constant) and key.value in BIRTH_ARGUMENTS)
         elif isinstance(nested, ast.Call) and isinstance(nested.func, ast.Name) and nested.func.id == "dict":
-            if any(kw.arg == "record_kind" for kw in nested.keywords):
-                return True
-    return False
+            found.extend(kw.arg for kw in nested.keywords if kw.arg in BIRTH_ARGUMENTS)
+    return found
 
 
 def _is_dict_expr(expr: ast.expr) -> bool:
@@ -501,10 +449,11 @@ def _iter_scope_body(scope: ast.AST):
         stack.extend(ast.iter_child_nodes(node))
 
 
-def _name_payload_has_kind(name: str, scopes: list[ast.AST]) -> tuple[bool, bool]:
+def _name_payload_birth_arguments(name: str, scopes: list[ast.AST]) -> tuple[bool, list[str]]:
+    """Whether `name` is assigned a dict payload in scope, and every birth argument it gains or carries."""
     for scope in reversed(scopes):
         dicts: list[ast.expr] = []
-        mutated_kind = False
+        mutated: list[str] = []
         for node in _iter_scope_body(scope):
             if isinstance(node, ast.Assign):
                 for target in node.targets:
@@ -512,8 +461,8 @@ def _name_payload_has_kind(name: str, scopes: list[ast.AST]) -> tuple[bool, bool
                         dicts.append(node.value)
                     elif (isinstance(target, ast.Subscript)
                           and isinstance(target.value, ast.Name) and target.value.id == name
-                          and isinstance(target.slice, ast.Constant) and target.slice.value == "record_kind"):
-                        mutated_kind = True
+                          and isinstance(target.slice, ast.Constant) and target.slice.value in BIRTH_ARGUMENTS):
+                        mutated.append(target.slice.value)
             elif isinstance(node, ast.AnnAssign):
                 if (isinstance(node.target, ast.Name) and node.target.id == name
                         and node.value is not None and _is_dict_expr(node.value)):
@@ -521,16 +470,18 @@ def _name_payload_has_kind(name: str, scopes: list[ast.AST]) -> tuple[bool, bool
             elif (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
                   and isinstance(node.func.value, ast.Name) and node.func.value.id == name):
                 if (node.func.attr == "setdefault" and node.args
-                        and isinstance(node.args[0], ast.Constant) and node.args[0].value == "record_kind"):
-                    mutated_kind = True
+                        and isinstance(node.args[0], ast.Constant) and node.args[0].value in BIRTH_ARGUMENTS):
+                    mutated.append(node.args[0].value)
                 elif node.func.attr == "update":
-                    if any(kw.arg == "record_kind" for kw in node.keywords):
-                        mutated_kind = True
-                    elif node.args and _dict_expr_has_record_kind(node.args[0]):
-                        mutated_kind = True
-        if dicts or mutated_kind:
-            return True, mutated_kind or any(_dict_expr_has_record_kind(d) for d in dicts)
-    return False, False
+                    mutated.extend(kw.arg for kw in node.keywords if kw.arg in BIRTH_ARGUMENTS)
+                    if node.args and isinstance(node.args[0], ast.Dict):
+                        mutated.extend(_dict_expr_birth_arguments(node.args[0]))
+        if dicts or mutated:
+            found = list(mutated)
+            for value in dicts:
+                found.extend(_dict_expr_birth_arguments(value))
+            return True, found
+    return False, []
 
 
 def _scan_tree_creates(tree: ast.AST) -> list[dict]:
@@ -544,19 +495,19 @@ def _scan_tree_creates(tree: ast.AST) -> list[dict]:
             if matched is not None:
                 family, verb, payload = matched
                 if payload is None:
-                    has_payload, has_kind = False, False
+                    has_payload, arguments = False, []
                 elif _is_dict_expr(payload):
-                    has_payload, has_kind = True, _dict_expr_has_record_kind(payload)
+                    has_payload, arguments = True, _dict_expr_birth_arguments(payload)
                 elif isinstance(payload, ast.Name):
-                    has_payload, has_kind = _name_payload_has_kind(payload.id, scopes)
+                    has_payload, arguments = _name_payload_birth_arguments(payload.id, scopes)
                 else:
-                    has_payload, has_kind = False, False
+                    has_payload, arguments = False, []
                 found.append({
                     "lineno": node.lineno,
                     "family": family,
                     "verb": verb,
                     "has_payload": has_payload,
-                    "has_record_kind": has_kind,
+                    "birth_arguments": arguments,
                 })
         for child in ast.iter_child_nodes(node):
             visit(child, scopes)
@@ -577,49 +528,50 @@ def _discover_script_creates(root: Path = HERE) -> dict[str, list[dict]]:
     return discovered
 
 
-def test_outside_program_creator_allowlist_is_exact():
+def test_every_discovered_script_create_sends_no_birth_arguments():
     discovered = _discover_script_creates()
-    missing = sorted(OUTSIDE_PROGRAM_CREATORS - set(discovered))
-    assert not missing, f"Allowlisted outside-program creators no longer have discovered creates: {missing}"
-
-
-def test_every_discovered_script_create_names_a_kind():
-    discovered = _discover_script_creates()
-    in_program = {rel: calls for rel, calls in discovered.items() if rel not in OUTSIDE_PROGRAM_CREATORS}
-    assert in_program, "AST scan discovered no in-program Workflowy creators under scripts/."
-    untyped = [
-        (rel, call["lineno"], f"{call['family']}.{call['verb']}",
-         "No create payload found." if not call["has_payload"] else "The creator omitted its record kind.")
-        for rel, calls in sorted(in_program.items())
+    assert discovered, "AST scan discovered no Workflowy creators under scripts/."
+    assert {"oc_quick.py", "oc_relay.py", "conductor_bookkeeping.py"} <= set(discovered)
+    offenders = [
+        (rel, call["lineno"], f"{call['family']}.{call['verb']}", sorted(set(call["birth_arguments"])))
+        for rel, calls in sorted(discovered.items())
         for call in calls
-        if not (call["has_payload"] and call["has_record_kind"])
+        if call["birth_arguments"]
     ]
-    assert not untyped, f"Untyped Workflowy creates discovered under scripts/: {untyped}"
+    assert not offenders, f"Creates still passing NEXUS birth arguments under scripts/: {offenders}"
 
 
-def test_ast_create_scanner_catches_all_six_untyped_verbs_and_isolates_scopes():
+def test_ast_create_scanner_catches_every_birth_argument_and_isolates_scopes():
     samples = [
-        ("anchor", "point.capture", 'wf.call("anchor", "point.capture", {"parent_handle": p})'),
-        ("anchor", "dock.create", 'jcall(wf, "anchor", "dock.create", {"topic": "T"})'),
-        ("node", "etch", 'wf.call("node", "etch", {"parent_handle": p, "nodes": []})'),
-        ("anchor", "point.assign_id", 'wf.call("anchor", "point.assign_id", {"node_handle": p, "ap_id": "auto"})'),
-        ("anchor", "point.extract", 'wf.call("anchor", "point.extract", {"source_handle": p})'),
-        ("anchor", "point.promote", 'wf.call("anchor", "point.promote", {"items": []})'),
-        ("anchor", "point.capture", 'keyed(family="anchor", verb="point.capture", params={"parent_handle": p})'),
+        ("anchor", "point.capture", 'wf.call("anchor", "point.capture", {"parent_handle": p})', []),
+        ("anchor", "point.capture", 'wf.call("anchor", "point.capture", {"parent_handle": p, "record_kind": "note"})',
+         ["record_kind"]),
+        ("anchor", "dock.create", 'jcall(wf, "anchor", "dock.create", {"topic": "T", "refs": {"on": "x"}})',
+         ["refs"]),
+        ("node", "etch", 'wf.call("node", "etch", {"parent_handle": p, "nodes": []})', []),
+        ("anchor", "point.assign_id", 'wf.call("anchor", "point.assign_id", {"node_handle": p, "ap_id": "auto"})', []),
+        ("anchor", "point.extract", 'wf.call("anchor", "point.extract", {"source_handle": p})', []),
+        ("anchor", "point.promote", 'wf.call("anchor", "point.promote", {"items": []})', []),
+        ("anchor", "point.capture", 'keyed(family="anchor", verb="point.capture", params={"parent_handle": p})', []),
+        ("anchor", "point.capture",
+         'wf.call("anchor", "point.capture", dict(parent_handle=p, record_kind="note"))', ["record_kind"]),
     ]
-    for family, verb, snippet in samples:
+    for family, verb, snippet, expected in samples:
         hits = _scan_tree_creates(ast.parse(snippet))
         assert len(hits) == 1, snippet
-        assert (hits[0]["family"], hits[0]["verb"], hits[0]["has_record_kind"]) == (family, verb, False), snippet
+        assert (hits[0]["family"], hits[0]["verb"]) == (family, verb), snippet
+        assert sorted(hits[0]["birth_arguments"]) == sorted(expected), snippet
 
-    # A record_kind in one function's `params` must never mask an untyped `params` in another function.
+    # A birth argument in one function's `params` must never mask an untyped `params` in another function,
+    # and a later mutation of the payload dict is caught.
     scoped = (
         "def ok(wf, p):\n"
         '    params = {"parent_handle": p, "record_kind": "note"}\n'
         '    wf.call("anchor", "point.capture", params)\n'
         "def bad(wf, p):\n"
         '    params = {"parent_handle": p}\n'
+        '    params.setdefault("refs", {"on": "[ap:X]"})\n'
         '    wf.call("anchor", "point.capture", params)\n'
     )
     hits = _scan_tree_creates(ast.parse(scoped))
-    assert [h["has_record_kind"] for h in hits] == [True, False]
+    assert [sorted(h["birth_arguments"]) for h in hits] == [["record_kind"], ["refs"]]

@@ -91,8 +91,8 @@
     "hourly": 12,
     "6h": 8,
     "daily": 14,
-    "weekly": 8,
-    "monthly": 12
+    "weekly": 0,
+    "monthly": 0
   },
   "retention_domains": {
     "ladder": {
@@ -101,8 +101,8 @@
         "hourly": 12,
         "6h": 8,
         "daily": 14,
-        "weekly": 8,
-        "monthly": 12
+        "weekly": 0,
+        "monthly": 0
       },
       "max_removals_per_run": 4
     },
