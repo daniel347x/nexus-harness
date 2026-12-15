@@ -299,19 +299,31 @@ def test_pause_invokes_card_sync_with_caller(tmp_path: Path) -> None:
 
 
 def test_pause_shown_on_card_page_by_sync(tmp_path: Path) -> None:
-    """End-to-end ProgramCards.sync card-page render — named expected-red owned by Unit 5 5c/N2."""
+    """End-to-end card-page render through the real ProgramCards on the seeded private store."""
+    from engine.prog import cards as cards_schema, reports as reports_schema
+    from program_cards import ProgramCards
+
+    class CardWorkflowy(_RecordingWorkflowy):
+        async def call(self, family: str, verb: str, params: dict[str, Any]) -> str:
+            answer = await super().call(family, verb, params)
+            if verb == "point.capture":
+                return json.dumps({"success": True, "detail": {"ap_id": "[ap:PAGE5C]"}})
+            return answer
+
     store = _open_store(tmp_path)
     try:
+        cards_schema.ensure(store)
+        reports_schema.ensure(store)
         _seed_program(store, PROG)
         env = _seed_session(store, "ses_5c_check")
-        wf = _RecordingWorkflowy()
-        # Calls real default ProgramCards().sync(wf, PROG, caller=...) without fake module shims.
+        wf = CardWorkflowy()
+        # The real sync reads the same private Store the pause just wrote.
         rc, data = _run_pause(
             _ns(forever=True, why="waiting on Dan", ref=REF),
             store=store,
             env=env,
             wf=wf,
-            cards_sync=None,
+            cards_sync=ProgramCards(store=store).sync,
         )
         assert rc == 0
         assert data["warnings"] == []
