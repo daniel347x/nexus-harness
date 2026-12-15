@@ -1596,17 +1596,55 @@ def _opencode_recheck_before_delete(parent_first, updated_by_id, *, client):
     return None
 
 
-def _opencode_delete_leaves_first(leaves_first, *, client, retry=False):
-    """DELETE /api/session/:id leaves-first, root last; 404 accepted ONLY on deleting retry."""
-    already_absent = []
+def _opencode_member_bindings(leaves_first, archives):
+    """Build leaves-first durable per-member (id, archive_path, archive_sha256) bindings for purges.members_json."""
+    return [
+        {
+            'id': sid,
+            'archive_path': str(archives[sid][0]),
+            'archive_sha256': archives[sid][1],
+        }
+        for sid in leaves_first
+    ]
+
+
+def _parse_opencode_member_bindings(members_json):
+    """Parse and validate durable OpenCode per-member archive bindings from purges.members_json."""
+    try:
+        raw = json.loads(members_json or '[]')
+    except (ValueError, TypeError) as error:
+        raise PurgeHold(f'opencode_members_binding_invalid:{error}') from None
+    if not isinstance(raw, list) or not raw:
+        raise PurgeHold('opencode_members_binding_invalid:empty')
+    bindings = []
+    seen = set()
+    for entry in raw:
+        if (
+            not isinstance(entry, dict)
+            or not isinstance(entry.get('id'), str) or not entry['id'].strip()
+            or not isinstance(entry.get('archive_path'), str) or not entry['archive_path'].strip()
+            or not isinstance(entry.get('archive_sha256'), str) or not entry['archive_sha256'].strip()
+        ):
+            raise PurgeHold('opencode_members_binding_invalid:malformed_entry')
+        mid = entry['id']
+        if mid in seen:
+            raise PurgeHold(f'opencode_members_binding_invalid:duplicate:{mid}')
+        seen.add(mid)
+        bindings.append({
+            'id': mid,
+            'archive_path': entry['archive_path'],
+            'archive_sha256': entry['archive_sha256'],
+        })
+    return bindings
+
+
+def _opencode_delete_leaves_first(leaves_first, *, client):
+    """DELETE /api/session/:id leaves-first, root last; positive 404 verification on every member."""
     for sid in leaves_first:
         try:
             status, body = client.oc_delete(sid)
         except Exception as error:
             raise PurgeHold(f'opencode_delete_failed:{sid}:{error}') from None
-        if status == 404 and retry:
-            already_absent.append(sid)
-            continue
         if status < 200 or status >= 300:
             raise PurgeHold(f'opencode_delete_http_{status}:{sid}:{body}')
     # Positive end-state check: every member must now return 404.
@@ -1620,7 +1658,146 @@ def _opencode_delete_leaves_first(leaves_first, *, client, retry=False):
         except Exception as error:
             raise PurgeHold(f'opencode_verify_gone_failed:{sid}:{error}') from None
         raise PurgeHold(f'opencode_still_present:{sid}')
-    return already_absent
+    return []
+
+
+def _opencode_recover_deleting(root_id, root_archive_path, root_archive_sha256, members_json, *, client):
+    """Full crash-in-deleting recovery for OpenCode (§3.9.6): verify every member archive and live state
+    against its verified saved original BEFORE issuing any DELETE; any change or live use holds with zero DELETE."""
+    if not root_archive_path:
+        raise PurgeHold('deleting_missing_archive_path')
+    bindings = _parse_opencode_member_bindings(members_json)
+    _verify_archive_file(root_archive_path, root_archive_sha256)
+    verified_originals = {}
+    for entry in bindings:
+        mid = entry['id']
+        orig, _ = _verify_archive_file(entry['archive_path'], entry['archive_sha256'])
+        if orig['info'].get('id') != mid:
+            raise PurgeHold(f'opencode_archive_id_mismatch:{mid}')
+        if mid == root_id and (
+            entry['archive_path'] != root_archive_path
+            or (root_archive_sha256 is not None and entry['archive_sha256'] != root_archive_sha256)
+        ):
+            raise PurgeHold(f'opencode_root_binding_mismatch:{mid}')
+        verified_originals[mid] = orig
+
+    recorded_ids = {entry['id'] for entry in bindings}
+
+    # 1. Active check across all recorded members before any DELETE.
+    try:
+        ok, active = client.oc_status()
+    except Exception as error:
+        raise PurgeHold(f'opencode_active_unreadable:{error}') from None
+    if not ok or not isinstance(active, dict):
+        raise PurgeHold('opencode_active_malformed')
+    for entry in bindings:
+        mid = entry['id']
+        if mid in active:
+            raise PurgeHold(f'opencode_active:{mid}')
+
+    # 2. Active jobs check for root and descendants before any DELETE.
+    try:
+        root_jobs = client.oc_get(f'/api/experimental/job?sessionID={root_id}&descendants=true')
+    except Exception as error:
+        raise PurgeHold(f'opencode_jobs_unreadable:{root_id}:{error}') from None
+    if not isinstance(root_jobs, list):
+        raise PurgeHold(f'opencode_jobs_malformed:{root_id}')
+    if root_jobs:
+        raise PurgeHold(f'opencode_job_active:{root_id}')
+
+    # 3. Per-member live read & comparison against verified saved original BEFORE issuing any DELETE.
+    already_absent = []
+    present_leaves_first = []
+    for entry in bindings:
+        mid = entry['id']
+        try:
+            info = client.oc_session(mid)
+        except oc_client.OpenCodeError as error:
+            if error.status == 404:
+                already_absent.append(mid)
+                continue
+            raise PurgeHold(f'opencode_session_unreadable:{mid}:HTTP_{error.status}') from None
+        except Exception as error:
+            raise PurgeHold(f'opencode_session_unreadable:{mid}:{error}') from None
+
+        if mid != root_id:
+            try:
+                m_jobs = client.oc_get(f'/api/experimental/job?sessionID={mid}&descendants=true')
+            except Exception as error:
+                raise PurgeHold(f'opencode_jobs_unreadable:{mid}:{error}') from None
+            if not isinstance(m_jobs, list):
+                raise PurgeHold(f'opencode_jobs_malformed:{mid}')
+            if m_jobs:
+                raise PurgeHold(f'opencode_job_active:{mid}')
+
+        try:
+            inbox = client.oc_inbox(mid)
+        except Exception as error:
+            raise PurgeHold(f'opencode_inbox_unreadable:{mid}:{error}') from None
+        if not isinstance(inbox, list):
+            raise PurgeHold(f'opencode_inbox_malformed:{mid}')
+        if inbox:
+            raise PurgeHold(f'opencode_inbox_nonempty:{mid}')
+
+        try:
+            msgs = client.oc_messages(mid)
+        except Exception as error:
+            raise PurgeHold(f'opencode_messages_unreadable:{mid}:{error}') from None
+        if not isinstance(info, dict) or info.get('id') != mid or not isinstance(msgs, list):
+            raise PurgeHold(f'opencode_session_malformed:{mid}')
+        times = info.get('time') or {}
+        if times.get('suspended') is not None:
+            raise PurgeHold(f'opencode_suspended:{mid}')
+        for msg in msgs:
+            if not isinstance(msg, dict) or not _original_message_settled(msg):
+                raise PurgeHold(f'opencode_unsettled_message:{mid}')
+
+        try:
+            kids_raw = client.oc_children(mid)
+        except Exception as error:
+            raise PurgeHold(f'opencode_children_unreadable:{mid}:{error}') from None
+        kid_ids = _validate_opencode_children(mid, kids_raw)
+        for kid in kid_ids:
+            if kid not in recorded_ids:
+                raise PurgeHold(f'opencode_unrecorded_child:{mid}:{kid}')
+
+        orig = verified_originals[mid]
+        if (
+            history.opencode_witness(info, msgs) != history.opencode_witness(orig['info'], orig['messages'])
+            or info != orig['info']
+            or msgs != orig['messages']
+        ):
+            raise PurgeHold(f'opencode_live_changed_since_archive:{mid}')
+
+        present_leaves_first.append(mid)
+
+    # 4. Delete ONLY verified-equal present members leaves-first, then positively verify 404 for every member.
+    for mid in present_leaves_first:
+        try:
+            status, body = client.oc_delete(mid)
+        except Exception as error:
+            raise PurgeHold(f'opencode_delete_failed:{mid}:{error}') from None
+        if status == 404:
+            already_absent.append(mid)
+            continue
+        if status < 200 or status >= 300:
+            raise PurgeHold(f'opencode_delete_http_{status}:{mid}:{body}')
+
+    for entry in bindings:
+        mid = entry['id']
+        try:
+            client.oc_session(mid)
+        except oc_client.OpenCodeError as error:
+            if error.status == 404:
+                continue
+            raise PurgeHold(f'opencode_verify_gone_failed:{mid}:HTTP_{error.status}') from None
+        except Exception as error:
+            raise PurgeHold(f'opencode_verify_gone_failed:{mid}:{error}') from None
+        raise PurgeHold(f'opencode_still_present:{mid}')
+
+    for entry in bindings:
+        _verify_archive_file(entry['archive_path'], entry['archive_sha256'])
+    return already_absent, [entry['id'] for entry in bindings]
 
 
 # ------------------------------------------------------------------ Antigravity (Neon) purge-only helpers
@@ -2155,12 +2332,14 @@ def _recover_deleting_rowed(
         return {'target': target, 'engine': engine, 'outcome': 'purged', 'already_absent': already_absent}
 
     if engine == 'opencode':
-        if not prow.get('archive_path'):
-            raise PurgeHold('deleting_missing_archive_path')
-        _verify_archive_file(prow['archive_path'], prow.get('archive_sha256'))
         client = _opencode_client(opencode, sources)
-        already_absent = _opencode_delete_leaves_first(members, client=client, retry=True)
-        _verify_archive_file(prow['archive_path'], prow.get('archive_sha256'))
+        already_absent, _ = _opencode_recover_deleting(
+            target,
+            prow.get('archive_path'),
+            prow.get('archive_sha256'),
+            prow.get('members_json'),
+            client=client,
+        )
         why = ('already_absent:' + ','.join(already_absent)) if already_absent else None
         _commit_purged(store, target, why=why, now_iso=now_iso)
         return {'target': target, 'engine': engine, 'outcome': 'purged', 'already_absent': already_absent}
@@ -2329,6 +2508,7 @@ def _execute_rowed_purge(
             raise
 
         root_apath, root_asha = archives[target]
+        root_bindings = _opencode_member_bindings(leaves_first, archives)
         won_cas = False
         descendant_purges = []
         try:
@@ -2342,7 +2522,7 @@ def _execute_rowed_purge(
                     "UPDATE purges SET state='deleting', archive_path=?, archive_sha256=?, "
                     "members_json=?, started_at=?, started_by=?, ended_at=NULL, why=NULL "
                     "WHERE target=? AND state=?",
-                    (str(root_apath), root_asha, _canonical_json(leaves_first),
+                    (str(root_apath), root_asha, _canonical_json(root_bindings),
                      now_iso, caller, target, prow['state']),
                 )
                 won_cas = cur.rowcount == 1
@@ -2353,11 +2533,12 @@ def _execute_rowed_purge(
                         dp_ans = room.purge(desc_id, tx=tx)
                         if isinstance(dp_ans, dict) and dp_ans.get('ok') is True:
                             d_apath, d_asha = archives[desc_id]
+                            d_bindings = _opencode_member_bindings([desc_id], archives)
                             dcur = tx.execute(
                                 "UPDATE purges SET state='deleting', archive_path=?, archive_sha256=?, "
                                 "members_json=?, started_at=?, started_by=?, ended_at=NULL, why=NULL "
                                 "WHERE target=? AND state IN ('pending','planned','withdrawn','plan_returned','restored')",
-                                (str(d_apath), d_asha, _canonical_json([desc_id]), now_iso, caller, desc_id),
+                                (str(d_apath), d_asha, _canonical_json(d_bindings), now_iso, caller, desc_id),
                             )
                             if dcur.rowcount == 1:
                                 descendant_purges.append(desc_id)
@@ -2378,7 +2559,7 @@ def _execute_rowed_purge(
                 _commit_withdrawn(store, desc_id, ('deleting',), changed_reason, now_iso)
             raise PurgeHold(changed_reason)
 
-        _opencode_delete_leaves_first(leaves_first, client=client, retry=False)
+        _opencode_delete_leaves_first(leaves_first, client=client)
         _verify_archive_file(root_apath, root_asha)
         _commit_purged(store, target, why=None, now_iso=now_iso)
         for desc_id in descendant_purges:
@@ -2795,14 +2976,15 @@ def _execute_foreign_purge(
     if engine == 'opencode':
         client = _opencode_client(opencode, sources)
         if existing is not None and existing['state'] == 'deleting':
-            if not existing.get('archive_path'):
-                raise PurgeHold('deleting_missing_archive_path')
-            _verify_archive_file(existing['archive_path'], existing.get('archive_sha256'))
-            members = json.loads(existing['members_json'] or '[]')
-            already_absent = _opencode_delete_leaves_first(members, client=client, retry=True)
-            _verify_archive_file(existing['archive_path'], existing.get('archive_sha256'))
+            already_absent, member_ids = _opencode_recover_deleting(
+                native_id,
+                existing.get('archive_path'),
+                existing.get('archive_sha256'),
+                existing.get('members_json'),
+                client=client,
+            )
             _commit_purged(store, target, why=('already_absent:' + ','.join(already_absent)) if already_absent else None, now_iso=now_iso)
-            return {'target': target, 'engine': engine, 'outcome': 'purged', 'members': members}
+            return {'target': target, 'engine': engine, 'outcome': 'purged', 'members': member_ids}
 
         # Verify not a descendant of an owned OpenCode session
         try:
@@ -2850,6 +3032,7 @@ def _execute_foreign_purge(
             raise
 
         root_apath, root_asha = archives[native_id]
+        foreign_bindings = _opencode_member_bindings(leaves_first, archives)
         try:
             with store.write('purge') as tx:
                 _check_foreign_unowned_and_unmarked(room, engine, native_id, target, tx=tx)
@@ -2863,7 +3046,7 @@ def _execute_foreign_purge(
                     'archive_sha256=excluded.archive_sha256, members_json=excluded.members_json, '
                     'started_at=excluded.started_at, started_by=excluded.started_by, ended_at=NULL, why=NULL '
                     "WHERE purges.state IN ('withdrawn', 'purged', 'restored')",
-                    (target, native_id, str(root_apath), root_asha, _canonical_json(leaves_first), now_iso, caller),
+                    (target, native_id, str(root_apath), root_asha, _canonical_json(foreign_bindings), now_iso, caller),
                 )
                 row_after = tx.execute('SELECT state FROM purges WHERE target=?', (target,)).fetchone()
                 if row_after is None or row_after['state'] != 'deleting':
@@ -2878,7 +3061,7 @@ def _execute_foreign_purge(
             _commit_withdrawn(store, target, ('deleting',), changed_reason, now_iso)
             raise PurgeHold(changed_reason)
 
-        _opencode_delete_leaves_first(leaves_first, client=client, retry=False)
+        _opencode_delete_leaves_first(leaves_first, client=client)
         _verify_archive_file(root_apath, root_asha)
         _commit_purged(store, target, why=None, now_iso=now_iso)
         return {
@@ -3978,22 +4161,20 @@ def _restore_from_f2_purge(
         return _log_restore(result, settings)
 
     if eng == 'opencode':
-        # Order closure parents-first from members_json (which was stored leaves-first).
-        leaves_first = json.loads(purge_row.get('members_json') or '[]')
-        member_ids = list(reversed(leaves_first)) if leaves_first else [target]
-        if target not in member_ids:
-            member_ids.insert(0, target)
+        # Resolve every member strictly from its durably recorded (archive_path, archive_sha256) binding in members_json.
+        try:
+            bindings = _parse_opencode_member_bindings(purge_row.get('members_json'))
+        except PurgeHold as hold:
+            item = _restore_item({'key': f'opencode:{target}', 'backend': 'opencode'}, apath)
+            item['detail'] = hold.reason
+            result['conversations'].append(item)
+            return _log_restore(result, settings)
         prepared = []
-        for mid in member_ids:
-            m_prow = purge_row if mid == target else _lookup_purge_row_for_restore(room, mid)
-            if m_prow is not None and m_prow.get('archive_path'):
-                m_path = Path(m_prow['archive_path'])
-                m_sha = m_prow.get('archive_sha256')
-            else:
-                arow = con.execute('SELECT * FROM sessions WHERE key=?', (f'opencode:{mid}',)).fetchone() if con else None
-                created = arow['created_at'] if arow is not None else None
-                m_path = history.original_path(settings, {'key': f'opencode:{mid}', 'created_at': created})
-                m_sha = None
+        root_native = purge_row.get('engine_session_id') or target
+        for entry in reversed(bindings):
+            mid = entry['id']
+            m_path = Path(entry['archive_path'])
+            m_sha = entry['archive_sha256']
             try:
                 m_orig, _ = _verify_archive_file(m_path, m_sha)
             except PurgeHold as hold:
@@ -4001,7 +4182,16 @@ def _restore_from_f2_purge(
                 item['detail'] = hold.reason
                 result['conversations'].append(item)
                 return _log_restore(result, settings)
-            prepared.append((mid, m_path, m_orig, m_prow is not None))
+            if mid == target or mid == root_native:
+                m_prow = purge_row
+            else:
+                m_prow = _lookup_purge_row_for_restore(room, mid)
+            purge_target = (
+                m_prow['target']
+                if (m_prow is not None and m_prow.get('state') == 'purged')
+                else None
+            )
+            prepared.append((mid, m_path, m_orig, purge_target))
 
         # Re-sort parents-first using parentID inside session.json so parents ALWAYS import before children.
         by_mid = {mid: item for mid, *item in prepared}
@@ -4027,7 +4217,7 @@ def _restore_from_f2_purge(
             restored_targets = []
             all_ok = True
             for mid in ordered_mids:
-                m_path, m_orig, has_prow = by_mid[mid]
+                m_path, m_orig, purge_target = by_mid[mid]
                 item = _restore_item({'key': f'opencode:{mid}', 'backend': 'opencode'}, m_path)
                 result['conversations'].append(item)
                 try:
@@ -4039,8 +4229,8 @@ def _restore_from_f2_purge(
                 if item['outcome'] not in ('restored', 'already-restored'):
                     all_ok = False
                     break
-                if has_prow:
-                    restored_targets.append(mid)
+                if purge_target is not None:
+                    restored_targets.append(purge_target)
             if all_ok:
                 result['purges_restored'] = _commit_purge_restored(
                     store, restored_targets, caller=caller_id, now_iso=now_iso,

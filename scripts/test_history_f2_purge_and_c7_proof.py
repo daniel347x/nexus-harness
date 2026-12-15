@@ -1672,15 +1672,21 @@ def test_crash_recovery_in_deleting_claude_antigravity_and_opencode(env, tmp_pat
         oc_root = 'ses_crash_root'
         oc_child = 'ses_crash_child'
         r_info, r_msgs = _oc_info(oc_root), _oc_messages('cr')
+        c_info, c_msgs = _oc_info(oc_child, parent_id=oc_root), _oc_messages('cc')
         srv.put_session(r_info, r_msgs)  # child already deleted (returns 404)!
         env.insert_session(oc_root, engine='opencode')
         env.close_via_x6(oc_root)
         oc_apath, oc_asha, _ = trim._build_opencode_original(oc_root, r_info, r_msgs, con=env.con, settings=env.settings)
+        oc_cpath, oc_csha, _ = trim._build_opencode_original(oc_child, c_info, c_msgs, con=env.con, settings=env.settings)
+        oc_bindings = [
+            {'id': oc_child, 'archive_path': str(oc_cpath), 'archive_sha256': oc_csha},
+            {'id': oc_root, 'archive_path': str(oc_apath), 'archive_sha256': oc_asha},
+        ]
         with env.store.write('purge') as tx:
             tx.execute(
                 "UPDATE purges SET state='deleting', archive_path=?, archive_sha256=?, members_json=?, "
                 "started_at='2026-10-01T12:00:00Z', started_by='job:oc-history-sweep' WHERE target=?",
-                (str(oc_apath), oc_asha, trim._canonical_json([oc_child, oc_root]), oc_root),
+                (str(oc_apath), oc_asha, trim._canonical_json(oc_bindings), oc_root),
             )
 
         oc_sources = history.Sources(projects=env.claude_projects, opencode=oc_client, room=env.room)
@@ -2184,5 +2190,187 @@ def test_wo5_fail_closed_topology_ownership_and_opencode_child_reads(env, tmp_pa
                 f_root, pf, ch, client=mal_client, require_history_verified=False,
             )
         assert srv.delete_log == []
+    finally:
+        srv.stop()
+
+
+def test_wo6_opencode_deleting_recovery_verifies_live_and_unrowed_child_repurge_restore(env, tmp_path, monkeypatch):
+    """WO-6 (F7, F10):
+    (a) OpenCode crash-in-deleting recovery holds with zero DELETE when a remaining member gained a new turn
+        or a new unrecorded child after tombstone, and succeeds once unchanged or 404 (rowed and foreign).
+    (b) An OpenCode tree with an unrowed native child absent from archive.sqlite3 binds exact per-member
+        (archive_path, archive_sha256) in purges.members_json across restore -> second purge (p-<nonce>/)
+        -> second restore, restoring the second purge's exact verified child archive."""
+    srv = _LocalOpenCodeServer(tmp_path / 'opencode-wo6')
+    srv.start(monkeypatch)
+    try:
+        oc_sources = history.Sources(projects=env.claude_projects, opencode=oc_client, room=env.room)
+
+        # (a1) Rowed crash-in-deleting: remaining root gains a new turn -> holds with zero DELETE, keeps archives.
+        r1 = 'ses_wo6_rec_root'
+        c1 = 'ses_wo6_rec_child'
+        r1_info, r1_msgs = _oc_info(r1, updated=1_760_000_100_000), _oc_messages('r1')
+        c1_info, c1_msgs = _oc_info(c1, parent_id=r1, updated=1_760_000_100_000), _oc_messages('c1')
+        r1_ap, r1_sha, _ = trim._build_opencode_original(r1, r1_info, r1_msgs, con=env.con, settings=env.settings)
+        c1_ap, c1_sha, _ = trim._build_opencode_original(c1, c1_info, c1_msgs, con=env.con, settings=env.settings)
+        bindings_1 = [
+            {'id': c1, 'archive_path': str(c1_ap), 'archive_sha256': c1_sha},
+            {'id': r1, 'archive_path': str(r1_ap), 'archive_sha256': r1_sha},
+        ]
+        # Child is unchanged, root gained a new turn after tombstone!
+        r1_mut_info = _oc_info(r1, updated=1_760_000_200_000)
+        r1_mut_msgs = r1_msgs + [{'id': 'm_new', 'type': 'user', 'time': {'created': 1_760_000_200_000}, 'text': 'extra'}]
+        srv.put_session(c1_info, c1_msgs)
+        srv.put_session(r1_mut_info, r1_mut_msgs)
+        env.insert_session(r1, engine='opencode')
+        env.close_via_x6(r1)
+        with env.store.write('purge') as tx:
+            tx.execute(
+                "UPDATE purges SET state='deleting', archive_path=?, archive_sha256=?, members_json=?, "
+                "started_at='2026-10-01T12:00:00Z', started_by='job:oc-history-sweep' WHERE target=?",
+                (str(r1_ap), r1_sha, trim._canonical_json(bindings_1), r1),
+            )
+
+        res_turn_hold = trim.purge_one(
+            r1, **env.sweep_kwargs(sources=oc_sources, opencode=oc_client,
+                                   env={'OPENCODE_SESSION_ID': env.caller_id}),
+            require_caller=True,
+        )
+        assert res_turn_hold['ok'] is False
+        assert res_turn_hold['reason'] == f'opencode_live_changed_since_archive:{r1}'
+        assert srv.delete_log == []  # ZERO DELETE even on unchanged child c1!
+        assert Path(r1_ap).is_file() and Path(c1_ap).is_file()
+        assert env.room.purge(r1)['data']['state'] == 'deleting'
+
+        # (a2) Restore original root turn, but add a new unrecorded child -> holds with zero DELETE!
+        srv.put_session(r1_info, r1_msgs)
+        extra_child = 'ses_wo6_unrecorded_kid'
+        srv.put_session(_oc_info(extra_child, parent_id=r1), _oc_messages('extra'))
+        res_kid_hold = trim.purge_one(
+            r1, **env.sweep_kwargs(sources=oc_sources, opencode=oc_client,
+                                   env={'OPENCODE_SESSION_ID': env.caller_id}),
+            require_caller=True,
+        )
+        assert res_kid_hold['ok'] is False
+        assert res_kid_hold['reason'] == f'opencode_unrecorded_child:{r1}:{extra_child}'
+        assert srv.delete_log == []
+
+        # (a3) Foreign crash-in-deleting also holds on unrecorded child with zero DELETE, then succeeds once clean.
+        f1 = 'ses_wo6_f_rec'
+        f1_info, f1_msgs = _oc_info(f1), _oc_messages('f1')
+        f1_ap, f1_sha, _ = trim._build_opencode_original(f1, f1_info, f1_msgs, con=env.con, settings=env.settings)
+        f1_bindings = [{'id': f1, 'archive_path': str(f1_ap), 'archive_sha256': f1_sha}]
+        srv.put_session(f1_info, f1_msgs)
+        f1_kid = 'ses_wo6_f_kid'
+        srv.put_session(_oc_info(f1_kid, parent_id=f1), _oc_messages('fk'))
+        with env.store.write('purge') as tx:
+            tx.execute(
+                "INSERT INTO purges (target, engine, engine_session_id, state, plan_count, "
+                "archive_path, archive_sha256, members_json, started_at, started_by) "
+                "VALUES (?, 'opencode', ?, 'deleting', 0, ?, ?, ?, '2026-10-01T12:00:00Z', ?)",
+                (f'foreign:opencode:{f1}', f1, str(f1_ap), f1_sha, trim._canonical_json(f1_bindings), env.caller_id),
+            )
+        res_f_hold = trim.purge_one(
+            f'foreign:opencode:{f1}',
+            **env.sweep_kwargs(sources=oc_sources, opencode=oc_client,
+                               env={'OPENCODE_SESSION_ID': env.caller_id}),
+            require_caller=True,
+        )
+        assert res_f_hold['ok'] is False
+        assert res_f_hold['reason'] == f'opencode_unrecorded_child:{f1}:{f1_kid}'
+        assert srv.delete_log == []
+
+        # Remove unrecorded children -> both rowed and foreign recoveries succeed cleanly!
+        srv._session_file(extra_child).unlink()
+        srv._session_file(f1_kid).unlink()
+        res_r1_ok = trim.purge_one(
+            r1, **env.sweep_kwargs(sources=oc_sources, opencode=oc_client,
+                                   env={'OPENCODE_SESSION_ID': env.caller_id}),
+            require_caller=True,
+        )
+        assert res_r1_ok['ok'] is True and res_r1_ok['outcome'] == 'purged'
+        assert srv.get_session_record(c1) is None and srv.get_session_record(r1) is None
+        res_f1_ok = trim.purge_one(
+            f'foreign:opencode:{f1}',
+            **env.sweep_kwargs(sources=oc_sources, opencode=oc_client,
+                               env={'OPENCODE_SESSION_ID': env.caller_id}),
+            require_caller=True,
+        )
+        assert res_f1_ok['ok'] is True and res_f1_ok['outcome'] == 'purged'
+        assert srv.get_session_record(f1) is None
+
+        # (b) Unrowed native child ABSENT from archive.sqlite3: purge 1 -> restore 1 -> mutate child ->
+        # purge 2 (stages into p-<nonce>/) -> restore 2 restores the SECOND purge's exact verified child archive!
+        p_id = 'ses_wo6_parent'
+        k_id = 'ses_wo6_unrowed_child'
+        p_info = _oc_info(p_id, updated=1_760_000_100_000)
+        p_msgs = _oc_messages('p1')
+        k_info_v1 = _oc_info(k_id, parent_id=p_id, updated=1_760_000_100_000)
+        k_msgs_v1 = [
+            {'id': 'k_m1', 'type': 'user', 'time': {'created': 1_760_000_000_000}, 'text': 'child v1'},
+            {'id': 'k_m2', 'type': 'assistant', 'time': {'created': 1_760_000_005_000, 'completed': 1_760_000_010_000},
+             'text': 'child reply v1'},
+        ]
+        srv.put_session(p_info, p_msgs)
+        srv.put_session(k_info_v1, k_msgs_v1)
+        env.insert_session(p_id, engine='opencode')
+        env.close_via_x6(p_id)
+        # Confirm child has neither a Room session row nor an archive.sqlite3 row!
+        assert env.room.session(k_id, live=False)['error']['code'] == 'not_found'
+        assert env.con.execute('SELECT 1 FROM sessions WHERE key=?', (f'opencode:{k_id}',)).fetchone() is None
+
+        # Purge 1
+        p1 = trim.purge_one(
+            p_id, **env.sweep_kwargs(sources=oc_sources, opencode=oc_client,
+                                     env={'OPENCODE_SESSION_ID': env.caller_id}),
+            require_caller=True,
+        )
+        assert p1['ok'] is True and p1['outcome'] == 'purged'
+        prow_1 = env.room.purge(p_id)['data']
+        bindings_p1 = json.loads(prow_1['members_json'])
+        assert [b['id'] for b in bindings_p1] == [k_id, p_id]
+        k_apath_1 = bindings_p1[0]['archive_path']
+        k_sha_1 = bindings_p1[0]['archive_sha256']
+        assert Path(k_apath_1).is_file() and k_sha_1
+
+        # Restore 1 (child absent from archive.sqlite3!)
+        rest_1 = trim.restore_purged(
+            p_id, con=env.con, settings=env.settings, sources=oc_sources,
+            room=env.room, store=env.store, env={'OPENCODE_SESSION_ID': env.caller_id},
+            require_caller=True,
+        )
+        assert [c['outcome'] for c in rest_1['conversations']] == ['restored', 'restored']
+        assert srv.get_session_record(k_id)['messages'] == k_msgs_v1
+
+        # Mutate the unrowed child with v2 turn, then Purge 2 -> must publish into p-<nonce>/!
+        k_info_v2 = _oc_info(k_id, parent_id=p_id, updated=1_760_000_300_000)
+        k_msgs_v2 = k_msgs_v1 + [
+            {'id': 'k_m3', 'type': 'user', 'time': {'created': 1_760_000_250_000}, 'text': 'child v2 turn'},
+            {'id': 'k_m4', 'type': 'assistant', 'time': {'created': 1_760_000_260_000, 'completed': 1_760_000_300_000},
+             'text': 'child reply v2'},
+        ]
+        srv.put_session(k_info_v2, k_msgs_v2)
+
+        p2 = trim.purge_one(
+            p_id, **env.sweep_kwargs(sources=oc_sources, opencode=oc_client,
+                                     env={'OPENCODE_SESSION_ID': env.caller_id}),
+            require_caller=True,
+        )
+        assert p2['ok'] is True and p2['outcome'] == 'purged'
+        prow_2 = env.room.purge(p_id)['data']
+        bindings_p2 = json.loads(prow_2['members_json'])
+        k_apath_2 = bindings_p2[0]['archive_path']
+        k_sha_2 = bindings_p2[0]['archive_sha256']
+        assert k_apath_2 != k_apath_1 and '/p-' in k_apath_2
+        assert k_sha_2 != k_sha_1 and Path(k_apath_2).is_file()
+
+        # Restore 2 MUST restore v2 (from k_apath_2 in p-<nonce>/), NOT v1 from canonical path!
+        rest_2 = trim.restore_purged(
+            p_id, con=env.con, settings=env.settings, sources=oc_sources,
+            room=env.room, store=env.store, env={'OPENCODE_SESSION_ID': env.caller_id},
+            require_caller=True,
+        )
+        assert [c['outcome'] for c in rest_2['conversations']] == ['restored', 'restored']
+        assert srv.get_session_record(k_id)['messages'] == k_msgs_v2
     finally:
         srv.stop()
