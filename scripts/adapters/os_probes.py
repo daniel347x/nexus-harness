@@ -13,7 +13,7 @@ import socket
 import stat
 from typing import Any, Sequence
 
-from proc_witness import DEAD_STATES, boot_id, proc_witness, witness_matches
+from engine.state.process import capture_witness
 
 
 PROC = Path("/proc")
@@ -65,7 +65,7 @@ class ProcessSample:
 
 def pid_is_alive(pid: int) -> bool:
     """A live, non-zombie PID, strictly as `proc_witness` reads it (no raw /proc stat, no os.kill)."""
-    return proc_witness(pid, include_boot_id=False) is not None
+    return capture_witness(pid) is not None
 
 
 # @beacon[

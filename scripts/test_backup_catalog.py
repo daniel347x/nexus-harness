@@ -115,19 +115,23 @@ def test_real_config_v2_schema_and_groups(tmp_path):
     assert grp_n.restore["units"] == ["oc-engine.service"]
     assert grp_n.restore["restore_marker"] == ".local/state/opencode-companion/engine/restore-marker.json"
 
-    # Group C: P4 §6.2 .gemini/antigravity-cli optional sources + 3 in-flight excludes.
+    # Group C: Dan [ap:TNKX15] — Claude transcripts & host run folders only; no raw Antigravity CLI stores or hooks.bin.
     grp_c = cat.groups["C"]
     assert grp_c.delta is True
+    assert grp_c.title == "Claude transcripts and host run folders"
+    assert grp_c.sources == (".claude/projects", ".local/state/opencode-companion/claude-headless")
     for gem in (
         ".gemini/antigravity-cli/conversations",
         ".gemini/antigravity-cli/brain",
         ".gemini/antigravity-cli/annotations",
     ):
-        assert gem in grp_c.sources
+        assert gem not in grp_c.sources
         assert gem not in grp_c.required
     assert grp_c.required == (".claude/projects", ".local/state/opencode-companion/claude-headless")
     for inflight in ("antigravity-removing", "antigravity-parked", "antigravity-restoring"):
         assert f".local/state/opencode-companion/claude-headless/{inflight}" in grp_c.exclude
+    assert ".local/state/opencode-companion/claude-headless/antigravity/*/hooks.bin" in grp_c.exclude
+    assert "omit" not in grp_c.library
 
     # Group S: daily delta durable companion state, floor_only.
     grp_s = cat.groups["S"]
